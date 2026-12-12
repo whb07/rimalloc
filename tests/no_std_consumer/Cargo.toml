@@ -1,0 +1,17 @@
+[package]
+name = "rimalloc_no_std_consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone: not a member of the rimalloc package's implicit workspace.
+[workspace]
+
+[dependencies]
+rimalloc = { path = "../.." }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

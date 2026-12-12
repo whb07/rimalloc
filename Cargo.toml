@@ -80,7 +80,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 warnings = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mi_sanitizer_runtime)", "cfg(miri)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mi_sanitizer_runtime)", "cfg(miri)", "cfg(mi_c_artifact)", 'cfg(mi_pal, values("hooks"))'] }
 
 [lints.rustdoc]
 broken_intra_doc_links = "deny"

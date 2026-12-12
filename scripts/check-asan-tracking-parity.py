@@ -92,6 +92,8 @@ def rust_staticlib_asan() -> pathlib.Path:
         "--",
         "--crate-type",
         "staticlib",
+        "--cfg",
+        "mi_c_artifact",
     ]
     run(cargo_staticlib, env=env)
     libs = sorted(

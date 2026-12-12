@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use crate::allocator::arena::{MI_ARENA_BCHUNK_BITS, MI_ARENA_SLICE_SIZE};
 use crate::allocator::init::_mi_preloading;
 use crate::allocator::page::MI_MAX_ALLOC_SIZE;
-use crate::ffi::libc;
+use crate::internal::cstr;
 use crate::internal::MI_GUARDED;
 use crate::internal::atomic::{mi_lock_s, mi_lock_t};
 use crate::internal::bits::{MI_GiB, MI_KiB, MI_MiB, MI_SIZE_BITS};
@@ -447,7 +447,7 @@ fn get_env_value_stack<'a>(suffix: &[u8], value_buf: &'a mut [c_char; 65]) -> Op
         return None;
     }
     if !unsafe {
-        libc::_mi_getenv(
+        cstr::_mi_getenv(
             env_name.as_ptr().cast(),
             value_buf.as_mut_ptr(),
             value_buf.len(),

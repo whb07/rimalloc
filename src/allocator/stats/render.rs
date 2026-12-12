@@ -8,7 +8,7 @@ use crate::allocator::page::{
     MI_LARGE_MAX_OBJ_SIZE, MI_LARGE_PAGE_SIZE, MI_MEDIUM_MAX_OBJ_SIZE, MI_MEDIUM_PAGE_SIZE,
     MI_SMALL_MAX_OBJ_SIZE, MI_SMALL_PAGE_SIZE, mi_good_size_typed,
 };
-use crate::ffi::libc;
+use crate::internal::cstr;
 use crate::ffi::mimalloc::{mi_free, mi_rezalloc};
 use crate::platform::os::_mi_os_numa_node_count;
 use crate::types::{MI_MALLOC_VERSION, mi_output_fun};
@@ -50,7 +50,7 @@ fn format_amount(buf: &mut [c_char; 32], mut n: i64, unit: i64) {
     if pos < base {
         if n != 1 || suffix != "B" {
             let amount_suffix = if n == 0 { "" } else { suffix };
-            libc::mi_vsnprintf_args(buf, format_args!("{n}   {amount_suffix:<3}"));
+            cstr::mi_vsnprintf_args(buf, format_args!("{n}   {amount_suffix:<3}"));
         } else {
             buf[0] = 0;
         }
@@ -81,7 +81,7 @@ fn format_amount(buf: &mut [c_char; 32], mut n: i64, unit: i64) {
                 _ => "G ",
             }
         };
-        libc::mi_vsnprintf_args(buf, format_args!("{whole}.{frac1} {unitdesc:<3}"));
+        cstr::mi_vsnprintf_args(buf, format_args!("{whole}.{frac1} {unitdesc:<3}"));
     }
 }
 
@@ -258,7 +258,7 @@ fn mi_stats_print_bins(
                 "H"
             };
             let mut label = [0 as c_char; 64];
-            libc::mi_vsnprintf_args(
+            cstr::mi_vsnprintf_args(
                 &mut label,
                 format_args!("bin{pagekind:>2}  {:>3}", bin.as_usize()),
             );
@@ -578,7 +578,7 @@ fn mi_json_buf_print_count_bin(
         0
     };
     let mut buf = [0 as c_char; 128];
-    libc::mi_vsnprintf_args(
+    cstr::mi_vsnprintf_args(
         &mut buf,
         format_args!(
             "{prefix}{{ \"total\": {}, \"peak\": {}, \"current\": {}, \"block_size\": {}, \"page_size\": {pagesize} }}{}\n",
@@ -608,7 +608,7 @@ fn mi_json_buf_print_count_cbin(
         _ => " ",
     };
     let mut buf = [0 as c_char; 128];
-    libc::mi_vsnprintf_args(
+    cstr::mi_vsnprintf_args(
         &mut buf,
         format_args!(
             "{prefix}{{ \"total\": {}, \"peak\": {}, \"current\": {}, \"bin\": \"{cbin}\" }}{}\n",
@@ -628,7 +628,7 @@ fn mi_json_buf_print_count(
     add_comma: bool,
 ) {
     let mut buf = [0 as c_char; 128];
-    libc::mi_vsnprintf_args(
+    cstr::mi_vsnprintf_args(
         &mut buf,
         format_args!(
             "{prefix}{{ \"total\": {}, \"peak\": {}, \"current\": {} }}{}\n",
@@ -643,7 +643,7 @@ fn mi_json_buf_print_count(
 
 fn mi_json_buf_print_count_value(hbuf: &mut mi_json_buf_t, name: &str, stat: &mi_stat_count_t) {
     let mut buf = [0 as c_char; 128];
-    libc::mi_vsnprintf_args(&mut buf, format_args!("  \"{name}\": "));
+    cstr::mi_vsnprintf_args(&mut buf, format_args!("  \"{name}\": "));
     mi_json_buf_print(hbuf, c_char_buffer_str(&buf));
     mi_json_buf_print_count(hbuf, "", stat, true);
 }
@@ -651,13 +651,13 @@ fn mi_json_buf_print_count_value(hbuf: &mut mi_json_buf_t, name: &str, stat: &mi
 #[inline(never)]
 fn mi_json_buf_print_value(hbuf: &mut mi_json_buf_t, name: &str, val: i64) {
     let mut buf = [0 as c_char; 128];
-    libc::mi_vsnprintf_args(&mut buf, format_args!("  \"{name}\": {val},\n"));
+    cstr::mi_vsnprintf_args(&mut buf, format_args!("  \"{name}\": {val},\n"));
     mi_json_buf_print(hbuf, c_char_buffer_str(&buf));
 }
 
 fn mi_json_buf_print_size(hbuf: &mut mi_json_buf_t, name: &str, val: usize, add_comma: bool) {
     let mut buf = [0 as c_char; 128];
-    libc::mi_vsnprintf_args(
+    cstr::mi_vsnprintf_args(
         &mut buf,
         format_args!(
             "    \"{name}\": {val}{}\n",

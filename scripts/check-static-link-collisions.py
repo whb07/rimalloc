@@ -27,7 +27,7 @@ def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[st
 
 def rust_staticlib() -> pathlib.Path:
     subprocess.run(
-        ["cargo", "rustc", "--lib", "--", "--crate-type", "staticlib"],
+        ["cargo", "rustc", "--lib", "--", "--crate-type", "staticlib", "--cfg", "mi_c_artifact"],
         cwd=ROOT,
         check=True,
     )

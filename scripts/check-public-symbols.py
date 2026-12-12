@@ -114,7 +114,7 @@ class DynamicManifest:
             "cargo rustc --lib "
             f"--features {self.features} "
             f"--target-dir target/symbol-check/{self.artifact} "
-            "-- --crate-type cdylib"
+            "-- --crate-type cdylib --cfg mi_c_artifact"
         )
 
 
@@ -193,6 +193,8 @@ def rust_staticlib() -> pathlib.Path:
             "--",
             "--crate-type",
             "staticlib",
+            "--cfg",
+            "mi_c_artifact",
         ],
         cwd=ROOT,
         check=True,
@@ -225,6 +227,8 @@ def rust_cdylib(features: str, artifact_name: str) -> pathlib.Path:
             "--",
             "--crate-type",
             "cdylib",
+            "--cfg",
+            "mi_c_artifact",
         ],
         cwd=ROOT,
         check=True,

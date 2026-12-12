@@ -35,8 +35,7 @@ impl fmt::Display for HeapError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for HeapError {}
+impl core::error::Error for HeapError {}
 
 /// Owned mimalloc heap.
 ///

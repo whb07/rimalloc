@@ -25,8 +25,8 @@
 //!
 //! # Features
 //!
-//! - `std`: opt in to `std` for tooling, tests, and benchmarks. Linux builds
-//!   without this feature use `no_std`.
+//! - `std`: link `std` to catch panics from user callbacks. The crate is
+//!   `no_std` on every target without it; it selects no platform code.
 //! - `bench`: enables Criterion benchmarks and implies `std`.
 //! - `compare`: enables comparison-oriented benchmark/test code.
 //! - `bench-diagnostics`: enables benchmark-only hotspot counters.
@@ -204,13 +204,7 @@
 //! ```
 
 #![cfg_attr(mi_sanitizer_runtime, feature(sanitize))]
-#![cfg_attr(
-    all(
-        not(test),
-        any(target_os = "none", all(target_os = "linux", not(feature = "std")))
-    ),
-    no_std
-)]
+#![cfg_attr(not(test), no_std)]
 #![cfg_attr(
     not(test),
     deny(
@@ -223,6 +217,9 @@
 )]
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(rustdoc::bare_urls)]
+
+#[cfg(any(feature = "std", miri))]
+extern crate std;
 
 // Target support, PAL_SPEC.md section 5. A target is claimed by exactly one
 // platform backend or rejected here with one error; `supported_target!` keeps
@@ -375,9 +372,9 @@ pub use safe::{
 ///
 /// # Panic and unwind behavior
 ///
-/// The facade itself does not intentionally panic. `no_std` Linux builds use
-/// the crate panic handler; `std` tooling, tests, docs, and examples use normal
-/// Rust panic behavior outside allocator calls.
+/// The facade itself does not intentionally panic. The crate defines a panic
+/// handler only for standalone C artifacts built without `std`; a Rust binary
+/// that depends on it supplies its own.
 ///
 /// # Thread behavior
 ///
@@ -390,8 +387,8 @@ pub use safe::{
 /// The `secure`, `guarded`, `track-valgrind`, and `track-asan` features may
 /// change allocator hardening or diagnostics, but they do not change the
 /// `GlobalAlloc` ownership, alignment, failure, or deallocation contracts.
-/// The `std` feature affects documentation, examples, tests, and error trait
-/// support, not the `GlobalAlloc` contract.
+/// The `std` feature affects documentation, examples, and tests, not the
+/// `GlobalAlloc` contract.
 ///
 /// ```rust,no_run
 /// use rimalloc::MiMalloc;
@@ -443,7 +440,11 @@ unsafe impl core::alloc::GlobalAlloc for MiMalloc {
     }
 }
 
-#[cfg(all(not(test), target_os = "linux", not(feature = "std")))]
+#[cfg(all(
+    any(feature = "c-abi", mi_c_artifact, mi_internal_c_probe),
+    not(feature = "std"),
+    not(test)
+))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unsafe {
@@ -456,13 +457,21 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     }
 }
 
-#[cfg(all(not(test), target_os = "linux", not(feature = "std")))]
+#[cfg(all(
+    any(feature = "c-abi", mi_c_artifact, mi_internal_c_probe),
+    not(feature = "std"),
+    not(test)
+))]
 unsafe extern "C" {
     #[link_name = "abort"]
     fn c_abort() -> !;
 }
 
-#[cfg(all(not(test), target_os = "linux", not(feature = "std")))]
+#[cfg(all(
+    any(feature = "c-abi", mi_c_artifact, mi_internal_c_probe),
+    not(feature = "std"),
+    not(test)
+))]
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() {
     unsafe { c_abort() }

@@ -395,6 +395,8 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mi_export_libc_aliases)");
     println!("cargo:rustc-check-cfg=cfg(mi_export_cxx_aliases)");
     println!("cargo:rustc-check-cfg=cfg(mi_internal_c_probe)");
+    println!("cargo:rustc-check-cfg=cfg(mi_c_artifact)");
+    println!("cargo:rustc-check-cfg=cfg(mi_pal, values(\"hooks\"))");
     println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
 
     let cxx_shim_linked =

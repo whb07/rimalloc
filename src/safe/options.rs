@@ -27,8 +27,7 @@ impl fmt::Display for OptionError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for OptionError {}
+impl core::error::Error for OptionError {}
 
 /// Safe mimalloc option key.
 ///

@@ -242,6 +242,8 @@ def rust_staticlib() -> pathlib.Path:
             "--",
             "--crate-type",
             "staticlib",
+            "--cfg",
+            "mi_c_artifact",
         ],
         env=env,
     )

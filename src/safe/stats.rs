@@ -40,8 +40,7 @@ impl fmt::Display for StatsError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for StatsError {}
+impl core::error::Error for StatsError {}
 
 /// Typed statistics count.
 ///

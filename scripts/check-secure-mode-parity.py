@@ -224,7 +224,7 @@ def rust_staticlib(features: list[str], name: str) -> pathlib.Path:
     cmd = ["cargo", "rustc"]
     if features:
         cmd.extend(["--features", ",".join(features)])
-    cmd.extend(["--lib", "--", "--crate-type", "staticlib"])
+    cmd.extend(["--lib", "--", "--crate-type", "staticlib", "--cfg", "mi_c_artifact"])
     run(cmd, env=env)
     libs = sorted(
         deps_dir.glob("librimalloc-*.a"),

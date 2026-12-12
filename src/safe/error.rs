@@ -51,8 +51,7 @@ impl fmt::Display for AllocError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for AllocError {}
+impl core::error::Error for AllocError {}
 
 /// Error returned when size/alignment parameters do not form a valid layout.
 ///
@@ -117,8 +116,7 @@ impl fmt::Display for LayoutError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for LayoutError {}
+impl core::error::Error for LayoutError {}
 
 /// Error returned by size/alignment convenience allocation constructors.
 ///
@@ -158,9 +156,8 @@ impl fmt::Display for TryAllocError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for TryAllocError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for TryAllocError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Layout(err) => Some(err),
             Self::Alloc(err) => Some(err),
@@ -196,9 +193,8 @@ impl fmt::Display for ResizeErrorKind {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ResizeErrorKind {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for ResizeErrorKind {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Layout(err) => Some(err),
             Self::Alloc(err) => Some(err),
@@ -266,9 +262,8 @@ impl<A> fmt::Display for ResizeError<A> {
     }
 }
 
-#[cfg(feature = "std")]
-impl<A: fmt::Debug> std::error::Error for ResizeError<A> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl<A: fmt::Debug> core::error::Error for ResizeError<A> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.kind)
     }
 }

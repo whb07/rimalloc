@@ -54,7 +54,7 @@ pub(crate) static mut __mi_theap_main: *mut mi_theap_t = ptr::null_mut();
     all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
     not(any(target_os = "linux", target_os = "macos"))
 ))]
-thread_local! {
+std::thread_local! {
     static THEAP_MAIN: Cell<*mut mi_theap_t> = const { Cell::new(ptr::null_mut()) };
 }
 
@@ -237,7 +237,7 @@ pub(crate) fn fallback_thread_id() -> mi_threadid_t {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_THREAD_ID: AtomicUsize = AtomicUsize::new(8);
-    thread_local! {
+    std::thread_local! {
         static THREAD_ID: Cell<usize> = const { Cell::new(0) };
     }
 

@@ -125,7 +125,7 @@ def rust_staticlib() -> pathlib.Path:
     deps_dir = target_dir / "debug/deps"
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = str(target_dir)
-    run(["cargo", "rustc", "--lib", "--", "--crate-type", "staticlib"], env=env)
+    run(["cargo", "rustc", "--lib", "--", "--crate-type", "staticlib", "--cfg", "mi_c_artifact"], env=env)
     libs = sorted(
         deps_dir.glob("librimalloc-*.a"),
         key=lambda path: path.stat().st_mtime,

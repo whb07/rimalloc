@@ -92,7 +92,7 @@ def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[st
 
 def rust_staticlib_valgrind() -> pathlib.Path:
     target_dir = BUILD_DIR / "rust-target"
-    run(["cargo", "rustc", "--target-dir", str(target_dir), "--features", "track-valgrind", "--lib", "--crate-type", "staticlib"])
+    run(["cargo", "rustc", "--target-dir", str(target_dir), "--features", "track-valgrind", "--lib", "--crate-type", "staticlib", "--", "--cfg", "mi_c_artifact"])
     deps = target_dir / "debug/deps"
     libs = sorted(
         [*deps.glob("librimalloc-*.a"), *deps.glob("librimalloc.a")],

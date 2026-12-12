@@ -103,7 +103,7 @@ static mi_thread_locals_empty: ThreadLocalsEmpty = ThreadLocalsEmpty(mi_thread_l
     not(any(target_os = "linux", target_os = "macos")),
     all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
 ))]
-thread_local! {
+std::thread_local! {
     pub static mi_thread_locals: core::cell::Cell<*mut mi_thread_locals_t> = const { core::cell::Cell::new(ptr::null_mut()) };
 }
 

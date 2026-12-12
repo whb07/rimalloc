@@ -206,7 +206,16 @@ pub struct rusage {
     __reserved: [c_long; 16],
 }
 
+// A `no_std` binary links no C library by default, so name it here. glibc
+// before 2.34 keeps the pthread and dl entry points in separate libraries.
 #[cfg(unix)]
+#[cfg_attr(target_os = "linux", link(name = "c"))]
+#[cfg_attr(
+    all(target_os = "linux", target_env = "gnu"),
+    link(name = "pthread"),
+    link(name = "dl")
+)]
+#[cfg_attr(target_vendor = "apple", link(name = "System"))]
 unsafe extern "C" {
     #[cfg(not(target_vendor = "apple"))]
     fn __errno_location() -> *mut c_int;

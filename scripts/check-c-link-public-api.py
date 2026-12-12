@@ -34,7 +34,7 @@ def public_header_symbols() -> list[str]:
 
 def rust_staticlib() -> pathlib.Path:
     subprocess.run(
-        ["cargo", "rustc", "--lib", "--", "--crate-type", "staticlib"],
+        ["cargo", "rustc", "--lib", "--", "--crate-type", "staticlib", "--cfg", "mi_c_artifact"],
         cwd=ROOT,
         check=True,
     )

@@ -9,7 +9,7 @@ use core::ptr::{NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::allocator::init::{_mi_is_main_thread, _mi_preloading, _mi_thread_id};
-use crate::ffi::libc::_mi_strnlen;
+use crate::internal::cstr::_mi_strnlen;
 use crate::internal::MI_DEBUG;
 use crate::internal::atomic::{mi_lock_acquire, mi_lock_release, mi_lock_s, mi_lock_t};
 use crate::platform::_mi_prim_out_stderr;
@@ -99,7 +99,7 @@ mod recurse_backend {
     mod imp {
         use core::cell::Cell;
 
-        thread_local! {
+        std::thread_local! {
             static RECURSE: Cell<bool> = const { Cell::new(false) };
         }
 

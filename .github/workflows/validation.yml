@@ -120,14 +120,16 @@ jobs:
           SANITIZER_TARGET: aarch64-apple-darwin
         run: scripts/check-sanitizers.sh
 
-  windows:
-    name: Windows smoke validation
-    runs-on: windows-latest
+  compile-matrix:
+    name: Target compile matrix
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
-      - name: Windows allocator tests
-        run: cargo test --quiet --features std
+      - name: Install matrix targets
+        run: scripts/check-compile-matrix.py --list-targets | xargs rustup target add
+      - name: Required, pending, and rejected targets
+        run: scripts/check-compile-matrix.py
 
   safety-stress:
     name: Safety and stress tests

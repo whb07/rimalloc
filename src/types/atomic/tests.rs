@@ -18,7 +18,7 @@ use core::{
 fn linux_mi_lock_matches_pthread_mutex_layout() {
     assert_eq!(
         core::mem::size_of::<mi_lock_t>(),
-        40,
+        core::mem::size_of::<libc::pthread_mutex_t>(),
         "Linux mi_lock_t should match the pthread_mutex_t-backed C layout"
     );
     assert_eq!(

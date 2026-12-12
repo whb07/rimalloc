@@ -204,7 +204,13 @@
 //! ```
 
 #![cfg_attr(mi_sanitizer_runtime, feature(sanitize))]
-#![cfg_attr(all(not(test), target_os = "linux", not(feature = "std")), no_std)]
+#![cfg_attr(
+    all(
+        not(test),
+        any(target_os = "none", all(target_os = "linux", not(feature = "std")))
+    ),
+    no_std
+)]
 #![cfg_attr(
     not(test),
     deny(
@@ -217,6 +223,65 @@
 )]
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(rustdoc::bare_urls)]
+
+// Target support, PAL_SPEC.md section 5. A target is claimed by exactly one
+// platform backend or rejected here with one error; `supported_target!` keeps
+// the rest of the crate out of the build so that error is the only one.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!(
+    "rimalloc does not support this target: only 64-bit targets are supported (PAL_SPEC.md section 5)"
+);
+#[cfg(all(
+    target_pointer_width = "64",
+    not(any(
+        all(
+            target_os = "linux",
+            any(target_env = "gnu", target_env = "musl"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        ),
+        all(
+            target_os = "macos",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))
+))]
+compile_error!(
+    "rimalloc does not support this target: no platform backend claims it (PAL_SPEC.md section 5)"
+);
+
+macro_rules! supported_target {
+    ($($item:item)*) => {
+        $(
+            #[cfg(all(
+                target_pointer_width = "64",
+                any(
+                    all(
+                        target_os = "linux",
+                        any(target_env = "gnu", target_env = "musl"),
+                        any(
+                            target_arch = "x86_64",
+                            target_arch = "aarch64",
+                            target_arch = "riscv64"
+                        )
+                    ),
+                    all(
+                        target_os = "macos",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ),
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                )
+            ))]
+            $item
+        )*
+    };
+}
+
+supported_target! {
 
 pub mod raw;
 pub use ffi::callbacks as unsafe_callbacks;
@@ -401,4 +466,6 @@ unsafe extern "C" {
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() {
     unsafe { c_abort() }
+}
+
 }

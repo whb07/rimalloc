@@ -201,6 +201,9 @@ pub struct rusage {
     pub ru_nsignals: c_long,
     pub ru_nvcsw: c_long,
     pub ru_nivcsw: c_long,
+    /// musl reserves sixteen further words after the kernel's fields.
+    #[cfg(target_env = "musl")]
+    __reserved: [c_long; 16],
 }
 
 #[cfg(unix)]
@@ -1557,6 +1560,9 @@ pub(crate) fn _mi_prim_register_fork_handlers(
 
 #[cfg(all(test, target_os = "macos", not(miri)))]
 mod tests;
+
+#[cfg(all(test, not(miri)))]
+mod bindings;
 
 #[cfg(all(test, not(miri)))]
 mod thread_lifecycle_tests {

@@ -49,11 +49,20 @@ pub struct mi_lock_s {
 
 pub type mi_lock_t = mi_lock_s;
 
+/// Words in the C library's `pthread_mutex_t`: 48 bytes on aarch64 glibc, 40
+/// bytes on x86_64 glibc and on 64-bit musl.
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
+const PTHREAD_MUTEX_WORDS: usize = if cfg!(all(target_env = "gnu", target_arch = "aarch64")) {
+    6
+} else {
+    5
+};
+
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct pthread_mutex_t {
-    __data: [usize; 5],
+    __data: [usize; PTHREAD_MUTEX_WORDS],
 }
 
 /// Lock word of the portable lock: an `os_unfair_lock` on Apple targets, the
@@ -99,7 +108,9 @@ pub type mi_atomic_guard_t = AtomicUsize;
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 impl pthread_mutex_t {
     pub const fn new() -> Self {
-        Self { __data: [0; 5] }
+        Self {
+            __data: [0; PTHREAD_MUTEX_WORDS],
+        }
     }
 }
 

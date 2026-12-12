@@ -58,38 +58,79 @@ def require(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def production_source(text: str) -> str:
-    output: list[str] = []
-    lines = text.splitlines()
-    index = 0
-    pending_cfg_test = False
-    while index < len(lines):
-        line = lines[index]
-        stripped = line.strip()
-        if stripped == "#[cfg(test)]":
-            pending_cfg_test = True
-            index += 1
+def cfg_requires_test(predicate: str) -> bool:
+    """True when a cfg predicate can only hold in a test build."""
+    predicate = predicate.strip()
+    if predicate == "test":
+        return True
+    if predicate.startswith("all(") and predicate.endswith(")"):
+        return any(cfg_requires_test(part) for part in split_top_level(predicate[4:-1]))
+    return False
+
+
+def split_top_level(text: str) -> list[str]:
+    parts, depth, current = [], 0, []
+    for char in text:
+        if char == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
             continue
+        depth += char == "("
+        depth -= char == ")"
+        current.append(char)
+    parts.append("".join(current))
+    return [part for part in (part.strip() for part in parts) if part]
 
-        if pending_cfg_test and re.match(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*(?:;|\{)", stripped):
-            if stripped.endswith(";"):
-                pending_cfg_test = False
-                index += 1
-                continue
 
-            depth = line.count("{") - line.count("}")
+def matching_close(text: str, open_index: int, open_char: str, close_char: str) -> int:
+    depth = 0
+    for index in range(open_index, len(text)):
+        depth += text[index] == open_char
+        depth -= text[index] == close_char
+        if depth == 0:
+            return index
+    return len(text) - 1
+
+
+def item_end(text: str, index: int) -> int:
+    """Index just past the item starting at `index`, attributes included."""
+    while True:
+        while index < len(text) and text[index].isspace():
             index += 1
-            while index < len(lines) and depth > 0:
-                depth += lines[index].count("{") - lines[index].count("}")
-                index += 1
-            pending_cfg_test = False
+        if text.startswith("#[", index):
+            index = matching_close(text, index + 1, "[", "]") + 1
             continue
-
-        pending_cfg_test = False
-        output.append(line)
+        break
+    depth = 0
+    while index < len(text):
+        char = text[index]
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            depth -= 1
+        elif char == ";" and depth == 0:
+            return index + 1
+        elif char == "{" and depth == 0:
+            return matching_close(text, index, "{", "}") + 1
         index += 1
+    return index
 
-    return "\n".join(output)
+
+def production_source(text: str) -> str:
+    """`text` without items that only exist in test builds."""
+    output = []
+    index = 0
+    for match in re.finditer(r"#\[cfg\(", text):
+        if match.start() < index:
+            continue
+        close = matching_close(text, match.end() - 1, "(", ")")
+        if not cfg_requires_test(text[match.end() : close]):
+            continue
+        attribute_end = matching_close(text, match.start() + 1, "[", "]") + 1
+        output.append(text[index : match.start()])
+        index = item_end(text, attribute_end)
+    output.append(text[index:])
+    return "".join(output)
 
 
 def backend_modules_used(text: str) -> set[str]:
@@ -103,6 +144,88 @@ def backend_modules_used(text: str) -> set[str]:
         if module in BACKEND_MODULES:
             modules.add(module)
     return modules
+
+
+# PAL_SPEC.md section 6.4: where target predicates may appear. `src/platform/`
+# is the pre-PAL platform layer and goes away in the final phase.
+PLATFORM_LAYER = ("src/pal/", "src/platform/")
+# Tier C: C ABI symbol aliases and fast-override assembly. `src/lib.rs` holds
+# the supported-target gate.
+TIER_C = {"src/raw/macros.rs"}
+SEAM_EXEMPT = TIER_C | {"src/lib.rs"}
+MIRI_THREAD_LOCAL = "src/pal/tls/std_tls.rs"
+
+OS_ARCH_PREDICATE = re.compile(
+    r"\b(?:target_os|target_vendor|target_env|target_family|target_arch|target_feature|unix|windows)\b"
+)
+
+# Ceilings ratchet: a count above its ceiling fails, and so does a count below
+# it until the ceiling is lowered to match. Both end at zero (gates G3 and G8).
+SEAM_PREDICATE_CEILING = 307
+THREAD_LOCAL_CEILING = 6
+
+
+def production_files() -> list[tuple[str, str]]:
+    files = []
+    for path in sorted((ROOT / "src").rglob("*.rs")):
+        rel = path.relative_to(ROOT).as_posix()
+        if "/tests/" in rel or rel.endswith("/tests.rs") or rel.endswith("/bindings.rs"):
+            continue
+        files.append((rel, production_source(path.read_text())))
+    return files
+
+
+def cfg_predicates(text: str) -> list[str]:
+    """Bodies of every `cfg(..)`, `cfg!(..)` and `cfg_attr(..)` in `text`."""
+    bodies = []
+    for match in re.finditer(r"\bcfg(?:_attr)?!?\(", text):
+        close = matching_close(text, match.end() - 1, "(", ")")
+        bodies.append(re.sub(r'"[^"]*"', '""', text[match.end() : close]))
+    return bodies
+
+
+def seam_predicate_counts() -> dict[str, int]:
+    counts = {}
+    for rel, text in production_files():
+        if rel.startswith(PLATFORM_LAYER) or rel in SEAM_EXEMPT:
+            continue
+        count = sum(len(OS_ARCH_PREDICATE.findall(body)) for body in cfg_predicates(text))
+        if count:
+            counts[rel] = count
+    return counts
+
+
+def thread_local_counts() -> dict[str, int]:
+    counts = {}
+    for rel, text in production_files():
+        code = re.sub(r"//[^\n]*", "", text)
+        count = 0 if rel == MIRI_THREAD_LOCAL else len(re.findall(r"\bthread_local!", code))
+        if count:
+            counts[rel] = count
+    return counts
+
+
+def check_ceiling(name: str, counts: dict[str, int], ceiling: int) -> None:
+    total = sum(counts.values())
+    detail = ", ".join(f"{rel}={count}" for rel, count in sorted(counts.items()))
+    require(total <= ceiling, f"{name}: {total} exceeds the ceiling of {ceiling}: {detail}")
+    require(total == ceiling, f"{name}: {total} is below the ceiling of {ceiling}; lower the ceiling")
+    print(f"ok: {name}: {total} in {len(counts)} file(s) (ceiling {ceiling})")
+
+
+def check_platform_seam() -> None:
+    sample = (
+        "#[cfg(all(\n    test,\n    target_os = \"macos\"\n))]\nmod tests {\n    #[cfg(unix)]\n    fn t() {}\n}\n"
+        "#[cfg(any(windows, target_os = \"linux\"))]\nfn keep() {}\n"
+    )
+    kept = production_source(sample)
+    require("mod tests" not in kept and "fn keep" in kept, "production_source test-cfg stripping regressed")
+    require(
+        sum(len(OS_ARCH_PREDICATE.findall(body)) for body in cfg_predicates(kept)) == 2,
+        "seam predicate counting regressed",
+    )
+    check_ceiling("OS/arch predicates outside the platform layer", seam_predicate_counts(), SEAM_PREDICATE_CEILING)
+    check_ceiling("thread_local! in production code", thread_local_counts(), THREAD_LOCAL_CEILING)
 
 
 def main() -> int:
@@ -138,6 +261,7 @@ def main() -> int:
     print(
         "ok: safe facade imports only the supported backend API roots"
     )
+    check_platform_seam()
     return 0
 
 

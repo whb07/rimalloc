@@ -32,6 +32,7 @@ include = [
   "/BENCHMARK_RESULTS.md",
   "/UPSTREAM_DIFF.md",
   "/TYPES_SPEC.md",
+  "/PAL_SPEC.md",
 ]
 
 [lib]

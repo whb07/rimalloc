@@ -455,6 +455,9 @@ unsafe fn mi_arenas_try_purge(
         return;
     }
 
+    let Some(_fork_gate) = crate::atomic::ForkGateGuard::try_enter() else {
+        return;
+    };
     static PURGE_GUARD: mi_atomic_guard_t = AtomicUsize::new(0);
     crate::atomic::mi_atomic_guard!(ptr::addr_of!(PURGE_GUARD).cast_mut(), {
         if arenas_expire > now {

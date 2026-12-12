@@ -426,31 +426,29 @@ pub(crate) unsafe fn mi_page_usable_size_of_typed(
     block: *const mi_block_t,
     is_guarded: bool,
 ) -> crate::core_types::UsableSize {
-    if MI_PADDING == 0 {
-        let _ = block;
-        let _ = is_guarded;
-        return unsafe { mi_page_usable_block_size(page) };
-    }
-
     if is_guarded {
         let bsize = unsafe { mi_page_block_size(page) };
         let os_page_size = unsafe { _mi_os_page_size_typed().get() };
-        crate::core_types::UsableSize::new(bsize)
+        return crate::core_types::UsableSize::new(bsize)
             .checked_sub(os_page_size)
+            .unwrap_or_else(|_| crate::core_types::UsableSize::new(0));
+    }
+    if MI_PADDING == 0 {
+        let _ = block;
+        return unsafe { mi_page_usable_block_size(page) };
+    }
+
+    let mut bsize = 0usize;
+    let mut delta = 0usize;
+    let ok = unsafe { mi_page_decode_padding(page, block, &mut delta, &mut bsize) };
+    crate::internal::mi_assert_internal!(ok);
+    crate::internal::mi_assert_internal!(delta <= bsize);
+    if ok {
+        crate::core_types::UsableSize::new(bsize)
+            .checked_sub(delta)
             .unwrap_or_else(|_| crate::core_types::UsableSize::new(0))
     } else {
-        let mut bsize = 0usize;
-        let mut delta = 0usize;
-        let ok = unsafe { mi_page_decode_padding(page, block, &mut delta, &mut bsize) };
-        crate::internal::mi_assert_internal!(ok);
-        crate::internal::mi_assert_internal!(delta <= bsize);
-        if ok {
-            crate::core_types::UsableSize::new(bsize)
-                .checked_sub(delta)
-                .unwrap_or_else(|_| crate::core_types::UsableSize::new(0))
-        } else {
-            crate::core_types::UsableSize::new(0)
-        }
+        crate::core_types::UsableSize::new(0)
     }
 }
 
@@ -1232,6 +1230,49 @@ pub(crate) unsafe fn mi_free_if_owned(p: *mut c_void) -> bool {
     true
 }
 
+/// Classify a pointer for the macOS malloc zone, returning `Some(usable_size)`
+/// when `p` points to a valid allocation within the committed block range
+/// (`0..capacity * block_size`) and not strictly inside a guard page, or `None`
+/// for foreign pointers, page headers, or invalid offsets.
+///
+/// # Safety
+/// `p` may be null or arbitrary; registered pages must not be released concurrently.
+#[cfg(any(mi_osx_interpose, all(test, not(miri))))]
+unsafe fn mi_macos_classify_allocation(p: *const c_void) -> Option<usize> {
+    // SAFETY: the registered lookup accepts arbitrary addresses, and a registered page's
+    // initialized geometry stays readable while the caller keeps it live.
+    unsafe {
+        let registered = _mi_safe_ptr_page_registered(p)?;
+        let page = registered.page();
+        let area = page.area()?;
+        if !area.contains(p) {
+            return None;
+        }
+        let block_size = mi_page_block_size(page.as_ptr());
+        let capacity_bytes = (page.capacity().get() as usize).saturating_mul(block_size);
+        let offset_in_page = p.cast::<u8>().offset_from(area.start().as_ptr()) as usize;
+        if offset_in_page >= capacity_bytes {
+            return None;
+        }
+        let user = crate::core_types::UserPtr::new_unchecked(p.cast_mut());
+        let block = mi_page_ptr_unalign_typed(page, user);
+        if !mi_page_has_interior_pointers(page.as_ptr()) && block.as_ptr().cast_const() != p.cast()
+        {
+            return None;
+        }
+        let is_guarded = mi_block_ptr_is_guarded(block.as_ptr(), user.as_ptr());
+        let size = mi_page_usable_size_of_typed(page.as_ptr(), block.as_ptr(), is_guarded);
+        let adjust = user
+            .as_ptr()
+            .cast::<u8>()
+            .offset_from(block.as_ptr().cast::<u8>()) as usize;
+        if adjust > size.get() {
+            return None;
+        }
+        Some(size.get() - adjust)
+    }
+}
+
 /// Returns the usable size of the allocation that starts at `p`, or 0 when `p` is not one.
 ///
 /// Pages that hold over-aligned allocations accept any pointer inside a block, as
@@ -1241,24 +1282,19 @@ pub(crate) unsafe fn mi_free_if_owned(p: *mut c_void) -> bool {
 /// `p` may be null or arbitrary; registered pages must not be released concurrently.
 #[cfg(mi_osx_interpose)]
 pub(crate) unsafe fn mi_allocation_size(p: *const c_void) -> usize {
-    // SAFETY: the registered lookup accepts arbitrary addresses, and a registered page's
-    // initialized geometry stays readable while the caller keeps it live.
-    unsafe {
-        let Some(registered) = _mi_safe_ptr_page_registered(p) else {
-            return 0;
-        };
-        let page = registered.page();
-        if !page.area().is_some_and(|area| area.contains(p)) {
-            return 0;
-        }
-        let user = crate::core_types::UserPtr::new_unchecked(p.cast_mut());
-        if !mi_page_has_interior_pointers(page.as_ptr())
-            && mi_page_ptr_unalign_typed(page, user).as_ptr().cast_const() != p.cast()
-        {
-            return 0;
-        }
-        mi_page_usable_aligned_size_of_typed(page.as_ptr(), p).get()
-    }
+    // SAFETY: forwarded from this function's contract.
+    unsafe { mi_macos_classify_allocation(p).unwrap_or(0) }
+}
+
+/// Returns true when `p` identifies an owned allocation (including zero-usable-size
+/// guarded allocations) within a registered page's committed capacity.
+///
+/// # Safety
+/// `p` may be null or arbitrary; registered pages must not be released concurrently.
+#[cfg(mi_osx_interpose)]
+pub(crate) unsafe fn mi_allocation_is_owned(p: *const c_void) -> bool {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { mi_macos_classify_allocation(p).is_some() }
 }
 
 /// # Safety
@@ -1649,19 +1685,24 @@ mod tests {
                 PointerLookup::Null
             ));
 
-            let mut aligned_non_heap = 0usize;
-            assert!(matches!(
-                mi_validate_pointer(
-                    ptr::addr_of_mut!(aligned_non_heap).cast(),
-                    c"free-test".as_ptr()
-                ),
-                PointerLookup::Invalid
-            ));
+            // Addresses outside the heap are only accepted where the page
+            // lookup is checked. Other release builds require an allocator
+            // pointer, as C does, and fault on anything else.
+            if MI_DEBUG != 0 || cfg!(feature = "secure") || cfg!(target_vendor = "apple") {
+                let mut aligned_non_heap = 0usize;
+                assert!(matches!(
+                    mi_validate_pointer(
+                        ptr::addr_of_mut!(aligned_non_heap).cast(),
+                        c"free-test".as_ptr()
+                    ),
+                    PointerLookup::Invalid
+                ));
 
-            assert!(matches!(
-                mi_validate_pointer(ptr::dangling_mut::<u8>().cast(), c"free-test".as_ptr()),
-                PointerLookup::Invalid
-            ));
+                assert!(matches!(
+                    mi_validate_pointer(ptr::dangling_mut::<u8>().cast(), c"free-test".as_ptr()),
+                    PointerLookup::Invalid
+                ));
+            }
         }
     }
 
@@ -1851,6 +1892,61 @@ mod tests {
             let block = fixture.block(0).as_ptr();
             PagePtr::new_unchecked(page).set_free(AvailableFreeList::from_head(fixture.block(0)));
             assert!(mi_check_is_double_freex(page, block));
+        }
+    }
+
+    /// Property regression: `mi_macos_classify_allocation` must accept live block starts,
+    /// reject non-zero interior offsets on non-interior pages, and reject null/foreign
+    /// pointers across randomized allocation sizes.
+    #[test]
+    #[cfg(not(miri))]
+    fn prop_macos_classify_allocation_rejects_interior_and_foreign_ptrs() {
+        use crate::mimalloc::mi_malloc;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(0xA110_0001);
+        let stack_buf = [0u8; 64];
+
+        // Null and stack/foreign pointers must always be rejected.
+        unsafe {
+            assert_eq!(mi_macos_classify_allocation(ptr::null()), None);
+            assert_eq!(
+                mi_macos_classify_allocation(stack_buf.as_ptr().cast()),
+                None
+            );
+            assert_eq!(
+                mi_macos_classify_allocation(stack_buf.as_ptr().add(17).cast()),
+                None
+            );
+        }
+
+        for _ in 0..96 {
+            let size = match rng.gen_range(0..4) {
+                0 => 0,
+                1 => rng.gen_range(1..=64),
+                2 => rng.gen_range(65..=4096),
+                _ => rng.gen_range(4097..=32_768),
+            };
+            unsafe {
+                let p = mi_malloc(size);
+                assert!(!p.is_null());
+                let page = _mi_ptr_page(p);
+                let classified = mi_macos_classify_allocation(p);
+                let expected_usable = mi_usable_size(p);
+                assert_eq!(classified, Some(expected_usable));
+
+                if !mi_page_has_interior_pointers(page) && expected_usable > 1 {
+                    let interior_off = rng.gen_range(1..expected_usable);
+                    let interior = p.cast::<u8>().add(interior_off).cast::<c_void>();
+                    assert_eq!(
+                        mi_macos_classify_allocation(interior),
+                        None,
+                        "interior offset {interior_off} in size={size} block was falsely accepted"
+                    );
+                }
+                mi_free(p);
+            }
         }
     }
 }

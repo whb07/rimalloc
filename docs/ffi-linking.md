@@ -45,6 +45,12 @@ allocator. The underlying build command is:
 cargo rustc --release --features c-abi --lib --crate-type cdylib
 ```
 
+On Linux the C ABI and interposition cdylibs must be linked by lld: GNU ld
+rejects the crate's export script next to the one rustc passes for a cdylib and
+cannot read the objects of an LTO build. rustc links with its bundled lld by
+default on x86_64; on other Linux architectures the build script selects that
+bundled lld when the toolchain ships it.
+
 Consumers should include headers from `target/release-artifacts/include/` and
 link against the staged `c-abi-cdylib` path recorded in
 `target/release-artifacts/release-artifacts.json`.
@@ -127,19 +133,23 @@ libmalloc. `malloc_size` and `malloc_zone_from_ptr` recognize block starts;
 pages that hold over-aligned or guarded allocations also accept pointers inside
 a block, and freed blocks are not detected. `aligned_alloc` is interposed when
 the deployment target is macOS 10.15 or newer; otherwise libmalloc's
-implementation reaches the zone through its `memalign` callback.
+implementation reaches the zone through its `memalign` callback. Like
+libmalloc, it fails with `EINVAL` for an alignment below `sizeof(void*)` or a
+size that is not a multiple of the alignment.
 
-Allocator locks are quiesced around `fork` by `pthread_atfork` handlers that
-process initialization registers on every Unix target: the prepare handler
-waits until no thread holds an allocator lock and holds new acquisitions until
-the fork completes, so a forked child can allocate even when other threads were
-in allocator slow paths. The zone's `force_lock` and `force_unlock` hooks
-therefore stay no-ops.
+Allocator locks are quiesced around `fork`: a prepare step waits until no
+thread holds an allocator lock and holds new acquisitions until the fork
+completes, so a forked child can allocate even when other threads were in
+allocator slow paths. On Unix targets process initialization registers this
+step as `pthread_atfork` handlers. Under macOS interposition it runs from the
+zone's `force_lock`, `force_unlock` and `reinit_lock` hooks instead, which
+libmalloc calls after libSystem's other fork-prepare steps, so the allocator is
+not closed while dyld or the Objective-C runtime may still need it.
 
 Native C and C++ consumers exercise constructor allocations, size/alignment,
 size classes, zeroing, overflow and errno, zone callbacks and promotion, foreign
-allocations, typed malloc, dlopen libraries, cross-thread frees, a
-single-threaded fork, and statistics at exit:
+allocations, typed malloc, dlopen libraries, cross-thread frees, forks
+while other threads allocate, and statistics at exit:
 
 ```sh
 scripts/check-macos-interpose.py

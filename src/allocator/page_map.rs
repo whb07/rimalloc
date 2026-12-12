@@ -94,6 +94,16 @@ impl PublishedSubmap {
         // the typed index is strictly below `MI_PAGE_MAP_SUB_COUNT`.
         unsafe { NonNull::new_unchecked(self.0.as_ptr().add(index.get())) }
     }
+
+    #[inline(always)]
+    unsafe fn store_release(&self, index: PageMapSubIndex, page: *mut mi_page_t) {
+        // SAFETY: submap slots are read concurrently without a lock by
+        // `_mi_safe_ptr_page_registered` and `_mi_checked_ptr_page`.
+        unsafe {
+            crate::core_types::AtomicPtrField::from_raw(self.slot_ptr(index).as_ptr())
+                .store(page, crate::core_types::MemoryOrder::Release);
+        }
+    }
 }
 
 /// Snapshot of the commit bit covering one typed top-level page-map index.
@@ -308,7 +318,7 @@ unsafe fn mi_page_map_get_idx(page: PagePtr) -> Option<PageMapGetIndex> {
 #[cfg(not(target_pointer_width = "32"))]
 #[inline]
 fn mi_page_map_commit_status(idx: crate::core_types::PageMapIndex) -> PageMapCommitStatus {
-    let commit = mi_page_map_commit.load(Ordering::Relaxed);
+    let commit = mi_page_map_commit.load(Ordering::Acquire);
     PageMapCommitStatus::from_index_and_word(idx, commit)
 }
 
@@ -799,23 +809,22 @@ unsafe fn mi_page_map_ensure_submap_at(
 }
 
 #[cfg(not(target_pointer_width = "32"))]
-unsafe fn mi_page_map_set_range_prim(
-    page: PagePtr,
+unsafe fn mi_page_map_write_range_prim(
+    page: *mut mi_page_t,
     mut idx: crate::core_types::PageMapIndex,
     mut sub_idx: crate::core_types::PageMapSubIndex,
     slice_count: crate::core_types::SliceCount,
 ) -> bool {
-    let page = page.as_ptr();
     let mut slice_count = slice_count.get() as usize;
     while slice_count > 0 {
         let mut map_sub_idx = sub_idx;
         // SAFETY: typed top-level index bounds submap commit/allocation before
-        // page publication, with lifecycle teardown excluded by the caller.
+        // publishing or clearing entries, with lifecycle teardown excluded by the caller.
         let Some(sub) = (unsafe { mi_page_map_ensure_submap_at(idx) }) else {
             return false;
         };
         while slice_count > 0 && map_sub_idx.get() < MI_PAGE_MAP_SUB_COUNT {
-            unsafe { *sub.slot_ptr(map_sub_idx).as_ptr() = page };
+            unsafe { sub.store_release(map_sub_idx, page) };
             slice_count -= 1;
             map_sub_idx = match mi_page_map_sub_index(map_sub_idx.get() + 1) {
                 Some(next) => next,
@@ -835,37 +844,22 @@ unsafe fn mi_page_map_set_range_prim(
 }
 
 #[cfg(not(target_pointer_width = "32"))]
-unsafe fn mi_page_map_clear_range_prim(
-    mut idx: crate::core_types::PageMapIndex,
-    mut sub_idx: crate::core_types::PageMapSubIndex,
+unsafe fn mi_page_map_set_range_prim(
+    page: PagePtr,
+    idx: crate::core_types::PageMapIndex,
+    sub_idx: crate::core_types::PageMapSubIndex,
     slice_count: crate::core_types::SliceCount,
 ) -> bool {
-    let mut slice_count = slice_count.get() as usize;
-    while slice_count > 0 {
-        let mut map_sub_idx = sub_idx;
-        // SAFETY: typed top-level index bounds submap commit/allocation before
-        // clearing entries, with lifecycle teardown excluded by the caller.
-        let Some(sub) = (unsafe { mi_page_map_ensure_submap_at(idx) }) else {
-            return false;
-        };
-        while slice_count > 0 && map_sub_idx.get() < MI_PAGE_MAP_SUB_COUNT {
-            unsafe { *sub.slot_ptr(map_sub_idx).as_ptr() = ptr::null_mut() };
-            slice_count -= 1;
-            map_sub_idx = match mi_page_map_sub_index(map_sub_idx.get() + 1) {
-                Some(next) => next,
-                None => break,
-            };
-        }
-        if slice_count > 0 {
-            let Some(next_idx) = mi_page_map_index(idx.get() + 1) else {
-                crate::internal::mi_assert_internal!(false);
-                return false;
-            };
-            idx = next_idx;
-            sub_idx = unsafe { crate::core_types::PageMapSubIndex::new_unchecked(0) };
-        }
-    }
-    true
+    unsafe { mi_page_map_write_range_prim(page.as_ptr(), idx, sub_idx, slice_count) }
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+unsafe fn mi_page_map_clear_range_prim(
+    idx: crate::core_types::PageMapIndex,
+    sub_idx: crate::core_types::PageMapSubIndex,
+    slice_count: crate::core_types::SliceCount,
+) -> bool {
+    unsafe { mi_page_map_write_range_prim(ptr::null_mut(), idx, sub_idx, slice_count) }
 }
 
 #[cfg(not(target_pointer_width = "32"))]

@@ -4,6 +4,7 @@
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,6 +54,17 @@ static void* worker(void* p) {
     free(q);
   }
   return malloc(257);
+}
+
+static void* fork_worker(void* arg) {
+  _Atomic bool* stop = (_Atomic bool*)arg;
+  while (!atomic_load_explicit(stop, memory_order_relaxed)) {
+    void* q = malloc(128);
+    assert(q != NULL);
+    memset(q, 0x3c, 128);
+    free(q);
+  }
+  return NULL;
 }
 
 int main(int argc, char** argv) {
@@ -111,6 +123,13 @@ int main(int argc, char** argv) {
   assert(p == (void*)(uintptr_t)16 && errno == EDOM);
   volatile size_t invalid_alignment = 3;
   assert(aligned_alloc(invalid_alignment, 96) == NULL && errno == EINVAL);
+  errno = 0;
+  assert(aligned_alloc(sizeof(void*) / 2, sizeof(void*) / 2) == NULL && errno == EINVAL);
+  errno = 0;
+  assert(aligned_alloc(32, 10) == NULL && errno == EINVAL);
+  p = aligned_alloc(16384, 16384);
+  check(p, 16384, 16384);
+  free(p);
   p = valloc(123);
   check(p, 123, (size_t)getpagesize());
   errno = EDOM;
@@ -144,6 +163,9 @@ int main(int argc, char** argv) {
   p = malloc_zone_memalign(zone, 4096, 91);
   check(p, 91, 4096);
   malloc_zone_free(zone, p);
+  assert(malloc_zone_memalign(zone, sizeof(void*) / 2, 16) == NULL);
+  errno = 0;
+  assert(zone->memalign(zone, sizeof(void*) / 2, 16) == NULL && errno == EINVAL);
   p = malloc_zone_valloc(zone, 91);
   check(p, 91, (size_t)getpagesize());
   malloc_zone_free(zone, p);
@@ -211,16 +233,28 @@ int main(int argc, char** argv) {
     check(p, 257, 16);
     free(p);
   }
-  pid_t child = fork();
-  assert(child >= 0);
-  if (child == 0) {
-    p = malloc(73);
-    check(p, 73, 16);
-    free(p);
-    _exit(0);
+  // Exercise Darwin zone fork callbacks while worker threads are actively allocating.
+  static _Atomic bool stop_fork_workers = false;
+  pthread_t fork_workers[4];
+  for (unsigned i = 0; i < 4; ++i) {
+    assert(pthread_create(&fork_workers[i], NULL, fork_worker, &stop_fork_workers) == 0);
   }
-  int status;
-  assert(waitpid(child, &status, 0) == child);
-  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  for (int i = 0; i < 8; ++i) {
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+      p = malloc(73);
+      check(p, 73, 16);
+      free(p);
+      _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+  stop_fork_workers = true;
+  for (unsigned i = 0; i < 4; ++i) {
+    assert(pthread_join(fork_workers[i], NULL) == 0);
+  }
   puts("macOS C interposition: allocations, zones, foreign pointers, threads, and fork passed");
 }

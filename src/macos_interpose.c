@@ -12,6 +12,9 @@
 // Defined in src/platform/macos.rs; each classifies `p` with one page-map lookup.
 bool _mi_macos_free(void* p);
 size_t _mi_macos_size(const void* p);
+bool _mi_macos_owns(const void* p);
+void _mi_macos_fork_prepare(void);
+void _mi_macos_fork_reopen(void);
 
 // libmalloc protects the zone's VM pages when changing its name. Isolate the
 // table so those protection changes cannot cover other allocator globals.
@@ -65,13 +68,13 @@ static void mac_free(void* p) {
 
 static void* mac_realloc(void* p, size_t size) {
   if (p == NULL) return mac_malloc(size);
-  if (!mi_is_in_heap_region(p)) return realloc(p, size);
+  if (!_mi_macos_owns(p)) return realloc(p, size);
   return allocation_result(mi_realloc(p, darwin_request(size)));
 }
 
 static void* mac_reallocf(void* p, size_t size) {
   if (p == NULL) return mac_malloc(size);
-  if (!mi_is_in_heap_region(p)) return reallocf(p, size);
+  if (!_mi_macos_owns(p)) return reallocf(p, size);
   void* q = mi_realloc(p, darwin_request(size));
   if (q == NULL) {
     mi_free(p);
@@ -91,13 +94,23 @@ static int mac_posix_memalign(void** p, size_t alignment, size_t size) {
   return result;
 }
 
-static void* mac_aligned_alloc(size_t alignment, size_t size) {
-  if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+static void* mac_memalign_checked(size_t alignment, size_t size) {
+  if (alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0) {
     errno = EINVAL;
     return NULL;
   }
   return allocation_result(mi_malloc_aligned(size, alignment));
 }
+
+#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500
+static void* mac_aligned_alloc(size_t alignment, size_t size) {
+  if (alignment < sizeof(void*) || (alignment & (alignment - 1)) != 0 || (size % alignment) != 0) {
+    errno = EINVAL;
+    return NULL;
+  }
+  return allocation_result(mi_malloc_aligned(size, alignment));
+}
+#endif
 
 static char* copy_string(const char* s, size_t len) {
   char* p = mac_malloc(len + 1);
@@ -128,7 +141,7 @@ static malloc_zone_t* mac_default_zone(void) {
 }
 
 static malloc_zone_t* mac_zone_from_ptr(const void* p) {
-  return _mi_macos_size(p) != 0 ? &mi_zone : malloc_zone_from_ptr(p);
+  return _mi_macos_owns(p) ? &mi_zone : malloc_zone_from_ptr(p);
 }
 
 static size_t zone_size(malloc_zone_t* zone, const void* p) {
@@ -167,7 +180,7 @@ static void zone_destroy(malloc_zone_t* zone) {
 
 static void* zone_memalign(malloc_zone_t* zone, size_t alignment, size_t size) {
   (void)zone;
-  return mac_aligned_alloc(alignment, size);
+  return mac_memalign_checked(alignment, size);
 }
 
 static unsigned zone_batch_malloc(malloc_zone_t* zone, size_t size, void** results, unsigned count) {
@@ -220,7 +233,8 @@ static void intro_print(malloc_zone_t* zone, boolean_t verbose) {
   mi_stats_print(NULL);
 }
 static void intro_log(malloc_zone_t* zone, void* p) { (void)zone; (void)p; }
-static void intro_lock(malloc_zone_t* zone) { (void)zone; }
+static void intro_force_lock(malloc_zone_t* zone) { (void)zone; _mi_macos_fork_prepare(); }
+static void intro_force_unlock(malloc_zone_t* zone) { (void)zone; _mi_macos_fork_reopen(); }
 static boolean_t intro_locked(malloc_zone_t* zone) { (void)zone; return false; }
 static void intro_statistics(malloc_zone_t* zone, malloc_statistics_t* stats) {
   (void)zone;
@@ -233,11 +247,11 @@ static malloc_introspection_t mi_introspection = {
   .check = intro_check,
   .print = intro_print,
   .log = intro_log,
-  .force_lock = intro_lock,
-  .force_unlock = intro_lock,
+  .force_lock = intro_force_lock,
+  .force_unlock = intro_force_unlock,
   .statistics = intro_statistics,
   .zone_locked = intro_locked,
-  .reinit_lock = intro_lock,
+  .reinit_lock = intro_force_unlock,
 };
 
 static union mac_zone_storage mi_zone_storage = { .zone = {

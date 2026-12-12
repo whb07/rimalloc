@@ -93,13 +93,10 @@ pub(super) unsafe fn push_heap_front(heap: HeapPtr, theap: ThreadHeapPtr) {
 }
 
 /// # Safety
-/// `heap` must own initialized heap metadata, and `theap` must be linked in
-/// that heap's thread-heap list.
-pub(super) unsafe fn remove_from_heap(heap: HeapPtr, theap: ThreadHeapPtr, acquire_lock: bool) {
+/// `heap` must own initialized heap metadata, `heap.thread_heaps_lock()` must
+/// already be held, and `theap` must be linked in that heap's thread-heap list.
+pub(super) unsafe fn remove_from_heap(heap: HeapPtr, theap: ThreadHeapPtr) {
     unsafe {
-        if acquire_lock {
-            mi_lock_acquire(heap.thread_heaps_lock());
-        }
         let next = heap_next(theap);
         let prev = heap_prev(theap);
         if let Some(next) = next {
@@ -113,20 +110,14 @@ pub(super) unsafe fn remove_from_heap(heap: HeapPtr, theap: ThreadHeapPtr, acqui
         }
         set_heap_next(theap, None);
         set_heap_prev(theap, None);
-        if acquire_lock {
-            mi_lock_release(heap.thread_heaps_lock());
-        }
     }
 }
 
 /// # Safety
-/// `tld` must own initialized TLD metadata, and `theap` must be linked in that
-/// TLD's thread-heap list.
-pub(super) unsafe fn remove_from_tld(tld: TldPtr, theap: ThreadHeapPtr, acquire_lock: bool) {
+/// `tld` must own initialized TLD metadata, `tld.thread_heaps_lock()` must
+/// already be held, and `theap` must be linked in that TLD's thread-heap list.
+pub(super) unsafe fn remove_from_tld(tld: TldPtr, theap: ThreadHeapPtr) {
     unsafe {
-        if acquire_lock {
-            mi_lock_acquire(tld.thread_heaps_lock());
-        }
         let next = tld_next(theap);
         let prev = tld_prev(theap);
         if let Some(next) = next {
@@ -140,8 +131,5 @@ pub(super) unsafe fn remove_from_tld(tld: TldPtr, theap: ThreadHeapPtr, acquire_
         }
         set_tld_next(theap, None);
         set_tld_prev(theap, None);
-        if acquire_lock {
-            mi_lock_release(tld.thread_heaps_lock());
-        }
     }
 }

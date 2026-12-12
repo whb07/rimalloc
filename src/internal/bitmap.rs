@@ -792,7 +792,9 @@ unsafe fn mi_bitmap_try_find_and_claim_visit(
                 return true;
             }
             if keep_set {
-                let wasclear = mi_bchunk_set(chunk, cidx, None);
+                // Restore both the chunk bit and its chunkmap summary bit so a
+                // concurrent empty-chunk clear cannot hide this bit from scans.
+                let wasclear = mi_bitmap_set(bitmap, slice_index);
                 crate::internal::mi_debug_assert!(wasclear);
             }
         } else {
@@ -2037,6 +2039,125 @@ mod tests {
             assert!(!mi_bbitmap_try_find_and_clearN(&mut bitmap, 0, 0, &mut idx));
             assert_eq!(idx, usize::MAX);
             assert!(mi_bbitmap_is_setN(&mut bitmap, 0, 4));
+        }
+    }
+
+    /// Property regression: `mi_bitmap_try_find_and_claim_visit` must keep `chunkmap`
+    /// synchronized with every chunk when the visitor preserves a bit (`keep_set = true`).
+    #[test]
+    fn prop_try_find_and_claim_visit_keeps_chunkmap_consistent() {
+        use core::cell::RefCell;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        struct VisitPlan {
+            keep_set: bool,
+            accept: bool,
+            visited: std::vec::Vec<usize>,
+        }
+
+        std::thread_local! {
+            static PLAN: RefCell<VisitPlan> = const {
+                RefCell::new(VisitPlan {
+                    keep_set: false,
+                    accept: false,
+                    visited: std::vec::Vec::new(),
+                })
+            };
+        }
+
+        unsafe extern "C" fn planned_visitor(
+            slice_index: usize,
+            _arena: *mut crate::types::mi_arena_t,
+            keep_set: *mut bool,
+        ) -> bool {
+            PLAN.with(|cell| {
+                let mut plan = cell.borrow_mut();
+                plan.visited.push(slice_index);
+                unsafe { *keep_set = plan.keep_set };
+                plan.accept
+            })
+        }
+
+        for seed in 0..32u64 {
+            let mut rng = StdRng::seed_from_u64(0xB17A_0001 ^ seed);
+            let chunk_count = rng.gen_range(1..=4usize);
+            let total_bits = chunk_count * MI_BCHUNK_BITS;
+
+            let mut bitmap = mi_bitmap_t::default();
+            let mut model = std::vec![false; total_bits];
+            unsafe {
+                mi_bitmap_init(&mut bitmap, total_bits, true);
+            }
+
+            for _ in 0..64 {
+                match rng.gen_range(0..3) {
+                    0 => {
+                        let bit = rng.gen_range(0..total_bits);
+                        unsafe { mi_bitmap_set(&mut bitmap, bit) };
+                        model[bit] = true;
+                    }
+                    1 => {
+                        let bit = rng.gen_range(0..total_bits);
+                        unsafe { mi_bitmap_clear(&mut bitmap, bit) };
+                        model[bit] = false;
+                    }
+                    _ => {
+                        let tseq = ThreadSeq::new(rng.gen_range(0..total_bits));
+                        let accept = rng.gen_bool(0.5);
+                        // Contract: `keep_set = true` is only valid when the visitor declines (`!accept`).
+                        let keep_set = !accept && rng.gen_bool(0.6);
+                        PLAN.with(|cell| {
+                            let mut plan = cell.borrow_mut();
+                            plan.keep_set = keep_set;
+                            plan.accept = accept;
+                            plan.visited.clear();
+                        });
+                        let mut claimed = SliceIndex::new(usize::MAX);
+                        let found = unsafe {
+                            mi_bitmap_try_find_and_claim(
+                                &mut bitmap,
+                                tseq,
+                                &mut claimed,
+                                ThreadLocalClaimCallback::new(planned_visitor),
+                                None,
+                            )
+                        };
+                        let any_set = model.iter().any(|&b| b);
+                        if accept {
+                            assert_eq!(found, any_set);
+                        } else {
+                            assert!(!found);
+                        }
+                        PLAN.with(|cell| {
+                            let plan = cell.borrow();
+                            for &idx in &plan.visited {
+                                assert!(model[idx], "visited clear bit {idx}");
+                                if !keep_set {
+                                    model[idx] = false;
+                                }
+                            }
+                        });
+                    }
+                }
+
+                // Invariant: `chunkmap` bit `c` must be set whenever chunk `c` has any set bit,
+                // and every model-set bit must remain set in the bitmap.
+                for (c, chunk_model) in model.chunks(MI_BCHUNK_BITS).enumerate() {
+                    let chunk_has_set = chunk_model.iter().any(|&b| b);
+                    let chunkmap_bit = mi_bchunk_is_xsetN(MI_BIT_SET, &bitmap.chunkmap, c, 1);
+                    if chunk_has_set {
+                        assert!(
+                            chunkmap_bit,
+                            "seed={seed}: chunk {c} has set bits but chunkmap bit is clear"
+                        );
+                    }
+                    for (off, &expected) in chunk_model.iter().enumerate() {
+                        let bit = c * MI_BCHUNK_BITS + off;
+                        assert_eq!(unsafe { mi_bitmap_is_set(&mut bitmap, bit) }, expected);
+                    }
+                }
+            }
         }
     }
 }

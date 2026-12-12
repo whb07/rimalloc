@@ -29,8 +29,21 @@ fn mi_get_new_handler() -> StdNewHandler {
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
+    // `RTLD_DEFAULT` is `(void*)-2` on Darwin and BSDs, and `NULL` on Linux/Android.
+    const RTLD_DEFAULT: *mut c_void = if cfg!(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )) {
+        (-2isize) as *mut c_void
+    } else {
+        ptr::null_mut()
+    };
+
     // SAFETY: both arguments satisfy the `dlsym` ABI for a process-global symbol lookup.
-    let symbol = unsafe { dlsym(ptr::null_mut(), c"_ZSt15get_new_handlerv".as_ptr()) };
+    let symbol = unsafe { dlsym(RTLD_DEFAULT, c"_ZSt15get_new_handlerv".as_ptr()) };
     if symbol.is_null() {
         None
     } else {

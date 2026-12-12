@@ -106,7 +106,9 @@ pub const MAP_ANONYMOUS: c_int = 0;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub const MAP_NORESERVE: c_int = 0x4000;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(target_os = "macos")]
+pub const MAP_NORESERVE: c_int = 0x0040;
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 pub const MAP_NORESERVE: c_int = 0;
 pub const MAP_PRIVATE: c_int = 0x02;
 pub const PROT_NONE: c_int = 0x00;
@@ -115,7 +117,9 @@ pub const PROT_WRITE: c_int = 0x02;
 pub const O_RDONLY: c_int = 0;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub const O_CLOEXEC: c_int = 0x80000;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(target_os = "macos")]
+pub const O_CLOEXEC: c_int = 0x0100_0000;
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 pub const O_CLOEXEC: c_int = 0;
 pub use crate::types::{EAGAIN, EINVAL, ENOMEM};
 pub const EINTR: c_int = 4;
@@ -210,7 +214,7 @@ unsafe extern "C" {
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> ssize_t;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> ssize_t;
     fn close(fd: c_int) -> c_int;
-    fn sleep(seconds: c_uint) -> c_uint;
+    fn sched_yield() -> c_int;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn access(path: *const c_char, amode: c_int) -> c_int;
     fn sysconf(name: c_int) -> c_long;
@@ -241,6 +245,8 @@ unsafe extern "C" {
         dtor: Option<unsafe extern "C" fn(*mut c_void)>,
     ) -> c_int;
     fn pthread_key_delete(key: pthread_key_t) -> c_int;
+    #[cfg(all(not(miri), target_os = "macos"))]
+    fn pthread_getspecific(key: pthread_key_t) -> *mut c_void;
     fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn syscall(num: c_long, ...) -> c_long;
@@ -249,6 +255,13 @@ unsafe extern "C" {
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn _NSGetEnviron() -> *mut *mut *mut c_char;
+    static mach_task_self_: u32;
+    fn task_info(
+        target_task: u32,
+        flavor: c_int,
+        task_info_out: *mut c_int,
+        task_info_out_cnt: *mut u32,
+    ) -> c_int;
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -489,7 +502,14 @@ pub(crate) unsafe extern "C" fn _mi_prim_mem_init(config: *mut mi_os_mem_config_
                 ptr::addr_of_mut!((*config).physical_memory_in_kib),
             );
         }
-        (*config).large_page_size = MI_UNIX_LARGE_PAGE_SIZE;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            (*config).large_page_size = MI_UNIX_LARGE_PAGE_SIZE;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            (*config).large_page_size = 0;
+        }
         (*config).has_overcommit = unix_detect_overcommit();
         (*config).has_partial_free = true;
         (*config).has_virtual_reserve = true;
@@ -559,7 +579,20 @@ unsafe fn unix_mmap_prim_aligned(
 
 #[inline]
 unsafe fn unix_mmap_fd() -> c_int {
-    -1
+    #[cfg(target_os = "macos")]
+    {
+        // `VM_MAKE_TAG(id)` on Darwin encodes the anonymous VM tag in bits 24..31.
+        // Tags 1..99 are reserved by Apple/LLVM sanitizers; default out-of-range tags to 254.
+        let mut os_tag = crate::allocator::options::mi_option_get(mi_option_t::mi_option_os_tag);
+        if !(100..=255).contains(&os_tag) {
+            os_tag = 254;
+        }
+        (os_tag as c_int) << 24
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        -1
+    }
 }
 
 #[inline]
@@ -925,7 +958,15 @@ pub(crate) unsafe extern "C" fn _mi_prim_alloc_huge_os_pages(
                 }
             }
             if (*addr).is_null() {
-                mi_last_errno()
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    let err = mi_last_errno();
+                    if err != 0 { err } else { ENOMEM }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                {
+                    ENOMEM
+                }
             } else {
                 0
             }
@@ -1102,6 +1143,20 @@ pub(crate) unsafe extern "C" fn _mi_prim_process_info(pinfo: *mut mi_process_inf
         (*pinfo).page_faults = usage.ru_majflt as usize;
         #[cfg(target_os = "macos")]
         {
+            const MACH_TASK_BASIC_INFO: c_int = 20;
+            const MACH_TASK_BASIC_INFO_COUNT: u32 = 12;
+            // `mach_task_basic_info` is 48 bytes (`12 * u32`); `resident_size` (`u64`) is at bytes 8..16.
+            let mut buf = [0u64; 6];
+            let mut count = MACH_TASK_BASIC_INFO_COUNT;
+            if task_info(
+                mach_task_self_,
+                MACH_TASK_BASIC_INFO,
+                buf.as_mut_ptr().cast::<c_int>(),
+                &mut count,
+            ) == 0
+            {
+                (*pinfo).current_rss = buf[1] as usize;
+            }
             (*pinfo).peak_rss = usage.ru_maxrss as usize;
         }
         #[cfg(not(target_os = "macos"))]
@@ -1331,6 +1386,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_thread_done_auto_done() {
     unsafe {
         if _mi_heap_default_key != PTHREAD_KEY_INVALID {
             let _ = pthread_key_delete(_mi_heap_default_key);
+            _mi_heap_default_key = PTHREAD_KEY_INVALID;
         }
     }
 }
@@ -1348,6 +1404,97 @@ pub(crate) unsafe extern "C" fn _mi_prim_thread_associate_default_theap(theap: *
     }
 }
 
+/// Lock-free lazy `pthread_key_t` storage for macOS.
+///
+/// Unlike Rust `thread_local!` (Mach-O TLV / `__tlv_bootstrap`), Darwin
+/// `pthread_getspecific` and `pthread_setspecific` index the fixed per-thread
+/// TSD array directly and never call back into `calloc` during thread startup
+/// or after dyld's `_tlv_exit` runs during thread teardown.
+#[cfg(all(not(miri), target_os = "macos"))]
+pub(crate) struct DarwinPthreadSlot {
+    key: core::sync::atomic::AtomicU64,
+}
+
+#[cfg(all(not(miri), target_os = "macos"))]
+impl DarwinPthreadSlot {
+    const UNINIT: u64 = u64::MAX;
+    const INITIALIZING: u64 = u64::MAX - 1;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            key: core::sync::atomic::AtomicU64::new(Self::UNINIT),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.key.load(Ordering::Acquire) < Self::INITIALIZING
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> *mut c_void {
+        let key = self.key.load(Ordering::Acquire);
+        if key >= Self::INITIALIZING {
+            return ptr::null_mut();
+        }
+        // SAFETY: `key` was created by `pthread_key_create` and remains valid.
+        unsafe { pthread_getspecific(key) }
+    }
+
+    #[inline(never)]
+    fn ensure_key(&self) -> Option<u64> {
+        loop {
+            let key = self.key.load(Ordering::Acquire);
+            if key < Self::INITIALIZING {
+                return Some(key);
+            }
+            if key == Self::UNINIT {
+                if self
+                    .key
+                    .compare_exchange(
+                        Self::UNINIT,
+                        Self::INITIALIZING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    let mut created = Self::UNINIT;
+                    // SAFETY: `pthread_key_t` is `u64` on macOS; `None` destructor keeps
+                    // the slot readable during Darwin pthread teardown.
+                    let ok = unsafe { pthread_key_create(&raw mut created, None) } == 0
+                        && created < Self::INITIALIZING;
+                    if ok {
+                        self.key.store(created, Ordering::Release);
+                        return Some(created);
+                    }
+                    self.key.store(Self::UNINIT, Ordering::Release);
+                    return None;
+                }
+                continue;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, value: *mut c_void) {
+        let key = self.key.load(Ordering::Acquire);
+        let key = if key < Self::INITIALIZING {
+            key
+        } else if value.is_null() {
+            return;
+        } else {
+            let Some(created) = self.ensure_key() else {
+                return;
+            };
+            created
+        };
+        // SAFETY: `key` is a valid pthread TSD key created by `ensure_key`.
+        let _ = unsafe { pthread_setspecific(key, value) };
+    }
+}
+
 /// # Safety
 ///
 /// Must be called only from primitive thread-state queries.
@@ -1362,7 +1509,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_thread_is_in_threadpool() -> bool {
 /// permitted.
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_prim_thread_yield() {
-    let _ = unsafe { sleep(0) };
+    let _ = unsafe { sched_yield() };
 }
 
 /// Registers process-wide `fork` handlers. Failure only leaves `fork` without
@@ -1373,15 +1520,39 @@ pub(crate) fn _mi_prim_register_fork_handlers(
     parent: extern "C" fn(),
     child: extern "C" fn(),
 ) {
-    unsafe extern "C" {
-        fn pthread_atfork(
-            prepare: Option<extern "C" fn()>,
-            parent: Option<extern "C" fn()>,
-            child: Option<extern "C" fn()>,
-        ) -> c_int;
+    // glibc's shared object exports `pthread_atfork` only on its older
+    // architectures. Elsewhere (aarch64, for one) it exists only in
+    // `libc_nonshared.a`, which a `no_std` cdylib does not link, so make the
+    // call that wrapper makes.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            static __dso_handle: *mut c_void;
+            fn __register_atfork(
+                prepare: Option<extern "C" fn()>,
+                parent: Option<extern "C" fn()>,
+                child: Option<extern "C" fn()>,
+                dso_handle: *mut c_void,
+            ) -> c_int;
+        }
+        // SAFETY: the handlers are plain functions of this image, and
+        // `__dso_handle` is the image's handle that the C runtime start files
+        // define (null in an executable), so unloading the image removes them.
+        let _ =
+            unsafe { __register_atfork(Some(prepare), Some(parent), Some(child), __dso_handle) };
     }
-    // SAFETY: the handlers are plain functions that live for the whole process.
-    let _ = unsafe { pthread_atfork(Some(prepare), Some(parent), Some(child)) };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        unsafe extern "C" {
+            fn pthread_atfork(
+                prepare: Option<extern "C" fn()>,
+                parent: Option<extern "C" fn()>,
+                child: Option<extern "C" fn()>,
+            ) -> c_int;
+        }
+        // SAFETY: the handlers are plain functions that live for the whole process.
+        let _ = unsafe { pthread_atfork(Some(prepare), Some(parent), Some(child)) };
+    }
 }
 
 #[cfg(all(test, target_os = "macos", not(miri)))]

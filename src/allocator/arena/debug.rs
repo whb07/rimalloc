@@ -268,7 +268,7 @@ unsafe fn mi_debug_page_state(page: PagePtr) -> (u8, mi_ansi_color_t, isize) {
     // SAFETY: the live page's initialized atomic owner state remains readable for abandoned/local
     // case selection.
     if !unsafe { mi_page_is_abandoned(raw) } {
-        c = _mi_toupper(c as i8) as u8;
+        c = _mi_toupper(c as core::ffi::c_char) as u8;
     }
     // SAFETY: the initialized page's committed accounting remains stable and readable for this
     // diagnostic snapshot.

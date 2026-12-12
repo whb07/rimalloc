@@ -50,7 +50,7 @@ pub(crate) use crate::allocator::init::{
     _mi_theap_guarded_init, _mi_theap_options_init, _mi_thread_done, _mi_thread_id,
 };
 pub(crate) use crate::allocator::page::_mi_deferred_free;
-pub use crate::allocator::page::{MI_LARGE_MAX_OBJ_SIZE, MI_OS_PAGE_SIZE, mi_page_is_abandoned};
+pub use crate::allocator::page::{MI_LARGE_MAX_OBJ_SIZE, mi_page_is_abandoned};
 use crate::allocator::page_map::_mi_page_map_base;
 pub(crate) use crate::allocator::page_map::_mi_safe_ptr_page_registered;
 pub(crate) use crate::allocator::stats::{
@@ -404,14 +404,26 @@ pub unsafe fn _mi_unchecked_ptr_page(p: *const c_void) -> *mut mi_page_t {
 
 #[cfg(not(target_pointer_width = "32"))]
 /// # Safety
+/// `sub` must be a non-null published submap whose slot at `sub_idx` is live.
+#[inline(always)]
+pub(crate) unsafe fn _mi_page_map_sub_load(
+    sub: mi_submap_t,
+    sub_idx: crate::core_types::PageMapSubIndex,
+) -> *mut mi_page_t {
+    unsafe {
+        crate::core_types::AtomicPtrField::from_raw(sub.add(sub_idx.get()))
+            .load(crate::core_types::MemoryOrder::Acquire)
+    }
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+/// # Safety
 /// `p` must be a pointer in the allocator's page-map domain.
 #[inline]
 pub unsafe fn _mi_unchecked_ptr_page(p: *const c_void) -> *mut mi_page_t {
     unsafe {
         let location = crate::core_types::PageMapLocation::from_ptr(p).unwrap_unchecked();
-        _mi_page_map_at(location.index())
-            .add(location.sub_index().get())
-            .read()
+        _mi_page_map_sub_load(_mi_page_map_at(location.index()), location.sub_index())
     }
 }
 
@@ -428,7 +440,7 @@ pub unsafe fn _mi_checked_ptr_page(p: *const c_void) -> *mut mi_page_t {
         if sub.is_null() {
             ptr::null_mut()
         } else {
-            *sub.add(location.sub_index().get())
+            _mi_page_map_sub_load(sub, location.sub_index())
         }
     }
 }

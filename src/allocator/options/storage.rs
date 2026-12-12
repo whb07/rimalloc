@@ -567,21 +567,35 @@ fn parse_option_value(raw: &str, size_in_kib: bool) -> Option<c_long> {
     }
 }
 
-fn mi_option_init(desc: &mut mi_option_desc_t) {
+enum OptionEnvWarning {
+    Deprecated(&'static str, &'static str),
+    Invalid(&'static str),
+}
+
+enum ParsedOptionValue {
+    Initialized(c_long),
+    Defaulted,
+    Uninit,
+}
+
+struct ParsedOptionEnv {
+    parsed: ParsedOptionValue,
+    warning: Option<OptionEnvWarning>,
+}
+
+fn parse_option_from_env(desc: &mi_option_desc_t) -> ParsedOptionEnv {
     let name = unsafe { CStr::from_ptr(desc.name) };
     let name_str = name.to_str().unwrap_or("");
     let mut value_buf = [0 as c_char; 65];
     let mut found = get_env_value_stack(name.to_bytes(), &mut value_buf);
+    let mut warning = None;
 
     if found.is_none() && !desc.legacy_name.is_null() {
         let legacy = unsafe { CStr::from_ptr(desc.legacy_name) };
         let legacy_str = legacy.to_str().unwrap_or("");
         found = get_env_value_stack(legacy.to_bytes(), &mut value_buf);
         if found.is_some() {
-            _mi_warning_message_fmt(format_args!(
-                "environment option \"mimalloc_{}\" is deprecated -- use \"mimalloc_{}\" instead.\n",
-                legacy_str, name_str
-            ));
+            warning = Some(OptionEnvWarning::Deprecated(legacy_str, name_str));
         }
     }
 
@@ -589,10 +603,7 @@ fn mi_option_init(desc: &mut mi_option_desc_t) {
         for legacy in option_extra_legacy_names(desc.option) {
             found = get_env_value_stack(legacy.as_bytes(), &mut value_buf);
             if found.is_some() {
-                _mi_warning_message_fmt(format_args!(
-                    "environment option \"mimalloc_{}\" is deprecated -- use \"mimalloc_{}\" instead.\n",
-                    legacy, name_str
-                ));
+                warning = Some(OptionEnvWarning::Deprecated(legacy, name_str));
                 break;
             }
         }
@@ -600,26 +611,50 @@ fn mi_option_init(desc: &mut mi_option_desc_t) {
 
     if let Some(raw) = found {
         if let Some(value) = parse_option_value(raw, option_has_size_in_kib(desc.option)) {
-            desc.value = value;
-            desc.init = mi_option_init_t::MI_OPTION_INITIALIZED;
+            ParsedOptionEnv {
+                parsed: ParsedOptionValue::Initialized(value),
+                warning,
+            }
         } else {
-            desc.init = mi_option_init_t::MI_OPTION_DEFAULTED;
-            if desc.option == mi_option_t::mi_option_verbose && desc.value == 0 {
-                desc.value = 1;
-                _mi_warning_message_fmt(format_args!(
-                    "environment option mimalloc_{} has an invalid value.\n",
-                    name_str
-                ));
-                desc.value = 0;
-            } else {
-                _mi_warning_message_fmt(format_args!(
-                    "environment option mimalloc_{} has an invalid value.\n",
-                    name_str
-                ));
+            ParsedOptionEnv {
+                parsed: ParsedOptionValue::Defaulted,
+                warning: Some(OptionEnvWarning::Invalid(name_str)),
             }
         }
     } else if !_mi_preloading() {
-        desc.init = mi_option_init_t::MI_OPTION_DEFAULTED;
+        ParsedOptionEnv {
+            parsed: ParsedOptionValue::Defaulted,
+            warning: None,
+        }
+    } else {
+        ParsedOptionEnv {
+            parsed: ParsedOptionValue::Uninit,
+            warning: None,
+        }
+    }
+}
+
+fn set_option_in_table(
+    table: &mut [mi_option_desc_t; MI_OPTION_COUNT],
+    idx: usize,
+    value: c_long,
+) -> Option<(mi_option_t, c_long)> {
+    let option_kind = table[idx].option;
+    table[idx].value = value;
+    table[idx].init = mi_option_init_t::MI_OPTION_INITIALIZED;
+    option_value_store(idx, value);
+    option_init_store(idx, mi_option_init_t::MI_OPTION_INITIALIZED);
+
+    let guarded_min_idx = mi_option_t::mi_option_guarded_min.as_usize();
+    let guarded_max_idx = mi_option_t::mi_option_guarded_max.as_usize();
+    if option_kind == mi_option_t::mi_option_guarded_min && table[guarded_max_idx].value < value {
+        Some((mi_option_t::mi_option_guarded_max, value))
+    } else if option_kind == mi_option_t::mi_option_guarded_max
+        && table[guarded_min_idx].value > value
+    {
+        Some((mi_option_t::mi_option_guarded_min, value))
+    } else {
+        None
     }
 }
 
@@ -640,20 +675,46 @@ pub(super) fn option_get(option: mi_option_t) -> c_long {
     }
 
     if option_init_load(idx) == mi_option_init_t::MI_OPTION_UNINIT {
-        let desc = with_options_table(|table| {
-            if table[idx].init == mi_option_init_t::MI_OPTION_UNINIT {
-                table[idx].init = mi_option_init_t::MI_OPTION_DEFAULTED;
-                option_init_store(idx, mi_option_init_t::MI_OPTION_DEFAULTED);
-                Some(table[idx])
-            } else {
-                None
+        // Parse environment variables before publishing `DEFAULTED`/`INITIALIZED`
+        // so concurrent readers never observe an uninitialized default while env
+        // parsing is in flight, and an explicit concurrent `option_set` is never
+        // clobbered.
+        let parsed = parse_option_from_env(&OPTION_DEFAULTS[idx]);
+        let (won, recurse_adjust) = with_options_table(|table| {
+            if table[idx].init != mi_option_init_t::MI_OPTION_UNINIT {
+                return (false, None);
+            }
+            match parsed.parsed {
+                ParsedOptionValue::Initialized(value) => {
+                    (true, set_option_in_table(table, idx, value))
+                }
+                ParsedOptionValue::Defaulted => {
+                    table[idx].init = mi_option_init_t::MI_OPTION_DEFAULTED;
+                    option_init_store(idx, mi_option_init_t::MI_OPTION_DEFAULTED);
+                    (true, None)
+                }
+                ParsedOptionValue::Uninit => (true, None),
             }
         });
 
-        if let Some(mut desc) = desc {
-            mi_option_init(&mut desc);
-            if desc.init == mi_option_init_t::MI_OPTION_INITIALIZED {
-                option_set(option, desc.value);
+        if let Some((adj_option, adj_value)) = recurse_adjust {
+            option_set(adj_option, adj_value);
+        }
+
+        if won && let Some(warning) = parsed.warning {
+            match warning {
+                OptionEnvWarning::Deprecated(legacy, name) => {
+                    _mi_warning_message_fmt(format_args!(
+                        "environment option \"mimalloc_{}\" is deprecated -- use \"mimalloc_{}\" instead.\n",
+                        legacy, name
+                    ));
+                }
+                OptionEnvWarning::Invalid(name) => {
+                    _mi_warning_message_fmt(format_args!(
+                        "environment option mimalloc_{} has an invalid value.\n",
+                        name
+                    ));
+                }
             }
         }
     }
@@ -693,26 +754,7 @@ pub(super) fn option_set(option: mi_option_t, value: c_long) {
         return;
     }
 
-    let recurse_adjust = with_options_table(|table| {
-        let option_kind = table[idx].option;
-        table[idx].value = value;
-        table[idx].init = mi_option_init_t::MI_OPTION_INITIALIZED;
-        option_value_store(idx, value);
-        option_init_store(idx, mi_option_init_t::MI_OPTION_INITIALIZED);
-
-        let guarded_min_idx = mi_option_t::mi_option_guarded_min.as_usize();
-        let guarded_max_idx = mi_option_t::mi_option_guarded_max.as_usize();
-        if option_kind == mi_option_t::mi_option_guarded_min && table[guarded_max_idx].value < value
-        {
-            Some((mi_option_t::mi_option_guarded_max, value))
-        } else if option_kind == mi_option_t::mi_option_guarded_max
-            && table[guarded_min_idx].value > value
-        {
-            Some((mi_option_t::mi_option_guarded_min, value))
-        } else {
-            None
-        }
-    });
+    let recurse_adjust = with_options_table(|table| set_option_in_table(table, idx, value));
 
     if let Some((option, value)) = recurse_adjust {
         option_set(option, value);

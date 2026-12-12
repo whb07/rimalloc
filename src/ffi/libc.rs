@@ -19,15 +19,17 @@ pub const MI_NEXTC: &str = "c = *in; if (c==0) break; in++;";
 
 #[inline]
 fn as_bytes_ptr(p: *const c_char) -> *const u8 {
-    p as *const u8
+    p.cast::<u8>()
 }
 
 #[inline]
 fn as_bytes_mut_ptr(p: *mut c_char) -> *mut u8 {
-    p as *mut u8
+    p.cast::<u8>()
 }
 
 #[inline(never)]
+// `c_char` is `u8` on some targets, such as aarch64 Linux.
+#[allow(clippy::unnecessary_cast)]
 pub(crate) extern "C" fn _mi_toupper(c: c_char) -> c_char {
     let b = c as u8;
     if b.is_ascii_lowercase() {

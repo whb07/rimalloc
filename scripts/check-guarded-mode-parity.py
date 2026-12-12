@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import os
 import pathlib
+import platform
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -174,29 +176,35 @@ int main(int argc, char** argv) {
 }
 """
 
+GUARD_FAULT_STATUSES = (
+    {-signal.SIGSEGV, -signal.SIGBUS}
+    if platform.system() == "Darwin"
+    else {-signal.SIGSEGV}
+)
+
 CASES = {
     "allocation": {
-        "status": 0,
+        "statuses": {0},
         "stdout": ["guarded_delta=1", "zeroed=1", "end_aligned=1"],
     },
     "sampling": {
-        "status": 0,
+        "statuses": {0},
         "stdout": ["sample_guarded_delta=1", "sample_slots=010"],
     },
     "size-bound": {
-        "status": 0,
+        "statuses": {0},
         "stdout": ["bound_guarded_delta=1"],
     },
     "generic-allocation": {
-        "status": 0,
+        "statuses": {0},
         "stdout": ["generic_guarded_delta=1", "zeroed=1", "end_aligned=1"],
     },
     "fault": {
-        "status": -11,
+        "statuses": GUARD_FAULT_STATUSES,
         "stdout": [],
     },
     "generic-fault": {
-        "status": -11,
+        "statuses": GUARD_FAULT_STATUSES,
         "stdout": [],
     },
 }
@@ -297,9 +305,9 @@ def run_case(binary: pathlib.Path, case: str) -> subprocess.CompletedProcess[str
 
 def validate_case(label: str, completed: subprocess.CompletedProcess[str], case: str) -> None:
     expected = CASES[case]
-    if completed.returncode != expected["status"]:
+    if completed.returncode not in expected["statuses"]:
         raise AssertionError(
-            f"{label} {case}: expected status {expected['status']}, got {completed.returncode}\n"
+            f"{label} {case}: expected status in {sorted(expected['statuses'])}, got {completed.returncode}\n"
             f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
         )
     for needle in expected["stdout"]:

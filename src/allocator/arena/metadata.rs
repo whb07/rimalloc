@@ -269,9 +269,9 @@ unsafe fn mi_arenas_add(
             } {
                 // SAFETY: the published arena retains a live initialized
                 // subproc pointer whose atomic-compatible counter field accepts
-                // this registration increment.
+                // this concurrent registration increment.
                 unsafe {
-                    __mi_stat_counter_increase(
+                    __mi_stat_counter_increase_mt(
                         ptr::addr_of_mut!(
                             (*(*arena.cast::<MiArenaPrefix>()).subproc)
                                 .stats

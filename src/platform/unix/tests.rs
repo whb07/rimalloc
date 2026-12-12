@@ -8,6 +8,8 @@ fn darwin_constants_and_timeval_match_libc() {
     assert_eq!(ENOSYS, libc::ENOSYS);
     assert_eq!(crate::types::EAGAIN, libc::EAGAIN);
     assert_eq!(crate::types::EOVERFLOW, libc::EOVERFLOW);
+    assert_eq!(MAP_NORESERVE, libc::MAP_NORESERVE);
+    assert_eq!(O_CLOEXEC, libc::O_CLOEXEC);
     assert_eq!(size_of::<mi_timeval>(), size_of::<libc::timeval>());
     assert_eq!(align_of::<mi_timeval>(), align_of::<libc::timeval>());
     assert_eq!(
@@ -30,6 +32,7 @@ fn darwin_memory_configuration_matches_host() {
         let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
         let pages = libc::sysconf(libc::_SC_PHYS_PAGES) as usize;
         assert_eq!(config.page_size, page_size);
+        assert_eq!(config.large_page_size, 0);
         assert_eq!(config.alloc_granularity, page_size);
         assert_eq!(config.physical_memory_in_kib, pages * (page_size / 1024));
     }
@@ -45,13 +48,61 @@ fn darwin_process_peak_rss_is_reported_in_bytes() {
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, before.as_mut_ptr()), 0);
         _mi_prim_process_info(&mut info);
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, after.as_mut_ptr()), 0);
+        assert!(info.current_rss > 0);
         assert!(info.peak_rss >= before.assume_init().ru_maxrss as usize);
         assert!(info.peak_rss <= after.assume_init().ru_maxrss as usize);
     }
 }
 
+#[test]
+fn darwin_huge_os_pages_returns_error_not_zero() {
+    let mut is_zero = true;
+    let mut addr = ptr::without_provenance_mut::<c_void>(0x1000);
+    // SAFETY: `is_zero` and `addr` are writable; huge OS pages are unsupported
+    // on Darwin and must report a non-zero error with a cleared output pointer.
+    let err = unsafe {
+        _mi_prim_alloc_huge_os_pages(
+            ptr::null_mut(),
+            1024 * 1024 * 1024,
+            -1,
+            &mut is_zero,
+            &mut addr,
+        )
+    };
+    assert_ne!(err, 0);
+    assert!(addr.is_null());
+}
+
+/// Property regression: Darwin `unix_mmap_fd` must encode valid VM tags (`100..=255`)
+/// as `VM_MAKE_TAG(tag)` (`tag << 24`) and clamp out-of-range tags to `254 << 24`.
+#[test]
+fn prop_darwin_mmap_fd_vm_tag_encoding() {
+    use crate::allocator::options::{mi_option_get, mi_option_set};
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let original = mi_option_get(mi_option_t::mi_option_os_tag);
+    let mut rng = StdRng::seed_from_u64(0xDA2F_0001);
+    for _ in 0..64 {
+        let tag: i64 = match rng.gen_range(0..4) {
+            0 => rng.gen_range(-100..100),
+            1 => rng.gen_range(100..=255),
+            2 => rng.gen_range(256..1000),
+            _ => [99, 100, 254, 255, 256][rng.gen_range(0..5)],
+        };
+        mi_option_set(mi_option_t::mi_option_os_tag, tag as c_long);
+        let fd = unsafe { unix_mmap_fd() };
+        let expected_tag = if (100..=255).contains(&tag) {
+            tag as c_int
+        } else {
+            254
+        };
+        assert_eq!(fd, expected_tag << 24, "wrong VM tag fd for os_tag={tag}");
+    }
+    mi_option_set(mi_option_t::mi_option_os_tag, original);
+}
+
 unsafe extern "C" {
-    static mach_task_self_: u32;
     fn mach_vm_page_query(
         task: u32,
         address: u64,

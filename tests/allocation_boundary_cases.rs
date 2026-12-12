@@ -159,3 +159,41 @@ fn realloc_null_allocates_and_existing_realloc_preserves_prefix() {
         mi_free(q.cast());
     }
 }
+
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn huge_good_size_aligns_to_os_page_size() {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` returns a positive OS page size on Unix.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    assert!(page_size >= 4096 && page_size.is_power_of_two());
+    let req = 16 * 1024 * 1024 + 1;
+    let good = unsafe { mi_good_size(req) };
+    assert!(good >= req);
+    assert_eq!(good % page_size, 0);
+}
+
+#[cfg(feature = "guarded")]
+#[test]
+fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
+    std::thread::spawn(|| unsafe {
+        let theap = mi_theap_get_default();
+        assert!(!theap.is_null());
+        mi_theap_guarded_set_size_bound(theap, 16, 4096);
+        mi_theap_guarded_set_sample_rate(theap, 1, 1);
+
+        let p = mi_malloc(64).cast::<u8>();
+        assert!(!p.is_null());
+        let usable = mi_usable_size(p.cast());
+        assert!(usable >= 64);
+        // Every byte reported by `mi_usable_size` must stay before the trailing guard page.
+        p.write_bytes(0x5a, usable);
+        assert_eq!(*p.add(usable - 1), 0x5a);
+
+        let q = mi_realloc(p.cast(), 128).cast::<u8>();
+        assert!(!q.is_null());
+        assert_eq!(*q.add(63), 0x5a);
+        mi_free(q.cast());
+    })
+    .join()
+    .unwrap();
+}

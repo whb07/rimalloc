@@ -86,12 +86,20 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
         mi_heap_main_init();
         heap = unsafe { mi_subproc_heap_main_raw(subproc) };
     }
-    unsafe {
-        __mi_stat_decrease_mt(
-            ptr::addr_of_mut!((*(heap.cast::<MiHeapMainPrefix>())).stats.threads),
-            1,
-        )
-    };
+    if heap.is_null() {
+        // Custom subprocesses created by `mi_subproc_new()` have no `heap_main`;
+        // fall back to `default_theap->heap` (the main heap whose `threads` stat
+        // was incremented during thread init) instead of dereferencing null.
+        heap = unsafe { crate::internal::_mi_theap_heap(default_theap) };
+    }
+    if !heap.is_null() {
+        unsafe {
+            __mi_stat_decrease_mt(
+                ptr::addr_of_mut!((*(heap.cast::<MiHeapMainPrefix>())).stats.threads),
+                1,
+            )
+        };
+    }
 
     if unsafe { (*tld).thread_id } != crate::platform::_mi_prim_thread_id() {
         return;

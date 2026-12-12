@@ -23,8 +23,14 @@ pub mod windows;
 
 #[cfg(any(
     miri,
-    not(target_os = "linux"),
-    all(feature = "std", not(feature = "tls-shim"))
+    all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
+    all(
+        not(target_os = "linux"),
+        not(all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))
+    )
 ))]
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
@@ -33,6 +39,12 @@ use core::ptr;
 use crate::allocator::heap::{_mi_heap_theap_get_or_init, _mi_heap_theap_get_peek};
 #[cfg(any(miri, not(all(target_os = "linux", target_arch = "x86_64"))))]
 use crate::allocator::init::_mi_theap_empty;
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    target_os = "openbsd",
+    target_os = "android"
+))]
 use crate::allocator::init::{
     _mi_theap_cached_expansion_slot, _mi_theap_cached_key, _mi_theap_cached_slot,
     _mi_theap_default_expansion_slot, _mi_theap_default_key, _mi_theap_default_slot,
@@ -112,8 +124,14 @@ pub(crate) fn mi_set_errno(_err: c_int) {}
 
 #[cfg(any(
     miri,
-    not(target_os = "linux"),
-    all(feature = "std", not(feature = "tls-shim"))
+    all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
+    all(
+        not(target_os = "linux"),
+        not(all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))
+    )
 ))]
 thread_local! {
     static TLS_SLOT_DEFAULT: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
@@ -211,14 +229,18 @@ pub(crate) use unix::{
     _mi_prim_thread_done_auto_done, _mi_prim_thread_init_auto_done,
     _mi_prim_thread_is_in_threadpool, _mi_prim_thread_yield,
 };
-// Miri does not register fork handlers (see `_mi_auto_process_init`).
+// Miri does not register fork handlers, and macOS interpose uses libmalloc's
+// zone introspection fork callbacks (see `_mi_auto_process_init`).
 #[cfg(all(
     not(miri),
     not(windows),
     not(target_os = "emscripten"),
-    not(target_os = "wasi")
+    not(target_os = "wasi"),
+    not(mi_osx_interpose)
 ))]
 pub(crate) use unix::_mi_prim_register_fork_handlers;
+#[cfg(all(not(miri), target_os = "macos"))]
+pub(crate) use unix::DarwinPthreadSlot;
 #[cfg(target_os = "wasi")]
 pub(crate) use wasi::{
     _mi_prim_alloc, _mi_prim_alloc_huge_os_pages, _mi_prim_commit, _mi_prim_decommit,
@@ -469,6 +491,19 @@ pub fn __mi_prim_thread_id() -> mi_threadid_t {
         }
         tid
     }
+    #[cfg(all(not(miri), target_os = "linux", target_arch = "aarch64"))]
+    {
+        let tid: usize;
+        // SAFETY: reading the thread pointer register has no preconditions.
+        unsafe {
+            core::arch::asm!(
+                "mrs {}, tpidr_el0",
+                out(reg) tid,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        tid
+    }
     #[cfg(all(
         not(miri),
         target_os = "macos",
@@ -481,6 +516,7 @@ pub fn __mi_prim_thread_id() -> mi_threadid_t {
     #[cfg(not(any(
         miri,
         all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")),
+        all(target_os = "linux", target_arch = "aarch64"),
         all(
             target_os = "macos",
             any(target_arch = "aarch64", target_arch = "x86_64")
@@ -540,16 +576,17 @@ unsafe fn mi_prim_tls_slot_theap(slot: usize, expansion_slot: usize) -> *mut mi_
 /// empty sentinel, and the raw result does not extend any metadata lifetime.
 #[inline(always)]
 pub unsafe fn _mi_theap_default_raw() -> *mut mi_theap_t {
-    if MI_TLS_MODEL_THREAD_LOCAL {
-        #[cfg(miri)]
-        {
-            TLS_THEAP_DEFAULT.with(Cell::get)
-        }
-        #[cfg(all(
-            not(miri),
-            target_os = "linux",
-            feature = "std",
-            not(feature = "tls-shim")
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        target_os = "openbsd",
+        target_os = "android"
+    )))]
+    {
+        #[cfg(any(
+            miri,
+            not(target_os = "linux"),
+            all(feature = "std", not(feature = "tls-shim"))
         ))]
         {
             TLS_THEAP_DEFAULT.with(Cell::get)
@@ -573,20 +610,29 @@ pub unsafe fn _mi_theap_default_raw() -> *mut mi_theap_t {
         {
             unsafe { _mi_tls_theap_default_get() }
         }
-        #[cfg(not(any(miri, target_os = "linux")))]
-        TLS_THEAP_DEFAULT.with(|cell| cell.get())
-    } else if MI_TLS_MODEL_FIXED_SLOT {
-        mi_prim_tls_slot(MI_TLS_MODEL_FIXED_SLOT_DEFAULT) as *mut mi_theap_t
-    } else if MI_TLS_MODEL_DYNAMIC_WIN32 {
-        unsafe { mi_prim_tls_slot_theap(_mi_theap_default_slot, _mi_theap_default_expansion_slot) }
-    } else if MI_TLS_MODEL_DYNAMIC_PTHREADS {
-        if unsafe { _mi_theap_default_key } == 0 {
-            ptr::null_mut()
+    }
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        target_os = "openbsd",
+        target_os = "android"
+    ))]
+    {
+        if MI_TLS_MODEL_FIXED_SLOT {
+            mi_prim_tls_slot(MI_TLS_MODEL_FIXED_SLOT_DEFAULT) as *mut mi_theap_t
+        } else if MI_TLS_MODEL_DYNAMIC_WIN32 {
+            unsafe {
+                mi_prim_tls_slot_theap(_mi_theap_default_slot, _mi_theap_default_expansion_slot)
+            }
+        } else if MI_TLS_MODEL_DYNAMIC_PTHREADS {
+            if unsafe { _mi_theap_default_key } == 0 {
+                ptr::null_mut()
+            } else {
+                unsafe { _mi_thread_local_get(_mi_theap_default_key) as *mut mi_theap_t }
+            }
         } else {
-            unsafe { _mi_thread_local_get(_mi_theap_default_key) as *mut mi_theap_t }
+            ptr::null_mut()
         }
-    } else {
-        ptr::null_mut()
     }
 }
 
@@ -610,94 +656,86 @@ pub unsafe fn _mi_theap_default() -> *mut mi_theap_t {
 /// caller must treat the returned pointer as allocator-owned thread-local state.
 #[inline]
 pub unsafe fn _mi_theap_cached() -> *mut mi_theap_t {
-    if MI_TLS_MODEL_THREAD_LOCAL {
-        #[cfg(miri)]
-        {
-            let theap = TLS_THEAP_CACHED.with(Cell::get);
-            if theap.is_null() {
-                __mi_theap_empty()
-            } else {
-                theap
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        target_os = "openbsd",
+        target_os = "android"
+    )))]
+    {
+        let theap = {
+            #[cfg(any(
+                miri,
+                not(target_os = "linux"),
+                all(feature = "std", not(feature = "tls-shim"))
+            ))]
+            {
+                TLS_THEAP_CACHED.with(Cell::get)
             }
-        }
-        #[cfg(all(
-            not(miri),
-            target_os = "linux",
-            feature = "std",
-            not(feature = "tls-shim")
-        ))]
-        {
-            let theap = TLS_THEAP_CACHED.with(Cell::get);
-            if theap.is_null() {
-                __mi_theap_empty()
-            } else {
-                theap
+            #[cfg(all(
+                not(miri),
+                target_os = "linux",
+                any(feature = "tls-shim", not(feature = "std")),
+                target_arch = "x86_64",
+                not(target_env = "musl")
+            ))]
+            {
+                unsafe { mi_linux_x64_theap_cached_get() }
             }
-        }
-        #[cfg(all(
-            not(miri),
-            target_os = "linux",
-            any(feature = "tls-shim", not(feature = "std")),
-            target_arch = "x86_64",
-            not(target_env = "musl")
-        ))]
-        {
-            let theap = unsafe { mi_linux_x64_theap_cached_get() };
-            if theap.is_null() {
-                __mi_theap_empty()
-            } else {
-                theap
+            #[cfg(all(
+                not(miri),
+                target_os = "linux",
+                any(feature = "tls-shim", not(feature = "std")),
+                not(all(target_arch = "x86_64", not(target_env = "musl")))
+            ))]
+            {
+                unsafe { _mi_tls_theap_cached_get() }
             }
-        }
-        #[cfg(all(
-            not(miri),
-            target_os = "linux",
-            any(feature = "tls-shim", not(feature = "std")),
-            not(all(target_arch = "x86_64", not(target_env = "musl")))
-        ))]
-        {
-            let theap = unsafe { _mi_tls_theap_cached_get() };
-            if theap.is_null() {
-                __mi_theap_empty()
-            } else {
-                theap
-            }
-        }
-        #[cfg(not(any(miri, target_os = "linux")))]
-        TLS_THEAP_CACHED.with(|cell| {
-            let theap = cell.get();
-            if theap.is_null() {
-                __mi_theap_empty()
-            } else {
-                theap
-            }
-        })
-    } else if MI_TLS_MODEL_FIXED_SLOT {
-        mi_prim_tls_slot(MI_TLS_MODEL_FIXED_SLOT_CACHED) as *mut mi_theap_t
-    } else if MI_TLS_MODEL_DYNAMIC_WIN32 {
-        unsafe { mi_prim_tls_slot_theap(_mi_theap_cached_slot, _mi_theap_cached_expansion_slot) }
-    } else if MI_TLS_MODEL_DYNAMIC_PTHREADS {
-        if unsafe { _mi_theap_cached_key } == 0 {
-            ptr::null_mut()
+        };
+        if theap.is_null() {
+            __mi_theap_empty()
         } else {
-            unsafe { _mi_thread_local_get(_mi_theap_cached_key) as *mut mi_theap_t }
+            theap
         }
-    } else {
-        ptr::null_mut()
+    }
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        target_os = "openbsd",
+        target_os = "android"
+    ))]
+    {
+        if MI_TLS_MODEL_FIXED_SLOT {
+            mi_prim_tls_slot(MI_TLS_MODEL_FIXED_SLOT_CACHED) as *mut mi_theap_t
+        } else if MI_TLS_MODEL_DYNAMIC_WIN32 {
+            unsafe {
+                mi_prim_tls_slot_theap(_mi_theap_cached_slot, _mi_theap_cached_expansion_slot)
+            }
+        } else if MI_TLS_MODEL_DYNAMIC_PTHREADS {
+            if unsafe { _mi_theap_cached_key } == 0 {
+                ptr::null_mut()
+            } else {
+                unsafe { _mi_thread_local_get(_mi_theap_cached_key) as *mut mi_theap_t }
+            }
+        } else {
+            ptr::null_mut()
+        }
     }
 }
 
 #[inline]
 pub(crate) fn mi_prim_thread_local_default_set(theap: Option<ThreadHeapPtr>) {
-    if MI_TLS_MODEL_THREAD_LOCAL {
-        #[cfg(miri)]
-        TLS_THEAP_DEFAULT
-            .with(|cell| cell.set(theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut())));
-        #[cfg(all(
-            not(miri),
-            target_os = "linux",
-            feature = "std",
-            not(feature = "tls-shim")
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        target_os = "openbsd",
+        target_os = "android"
+    )))]
+    {
+        #[cfg(any(
+            miri,
+            not(target_os = "linux"),
+            all(feature = "std", not(feature = "tls-shim"))
         ))]
         TLS_THEAP_DEFAULT
             .with(|cell| cell.set(theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut())));
@@ -720,23 +758,31 @@ pub(crate) fn mi_prim_thread_local_default_set(theap: Option<ThreadHeapPtr>) {
         unsafe {
             _mi_tls_theap_default_set(theap);
         }
-        #[cfg(not(any(miri, target_os = "linux")))]
-        TLS_THEAP_DEFAULT
-            .with(|cell| cell.set(theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut())));
+    }
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        target_os = "openbsd",
+        target_os = "android"
+    ))]
+    {
+        let _ = theap;
     }
 }
 
 #[inline]
 pub(crate) fn mi_prim_thread_local_cached_set(theap: Option<ThreadHeapPtr>) {
-    if MI_TLS_MODEL_THREAD_LOCAL {
-        #[cfg(miri)]
-        TLS_THEAP_CACHED
-            .with(|cell| cell.set(theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut())));
-        #[cfg(all(
-            not(miri),
-            target_os = "linux",
-            feature = "std",
-            not(feature = "tls-shim")
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        target_os = "openbsd",
+        target_os = "android"
+    )))]
+    {
+        #[cfg(any(
+            miri,
+            not(target_os = "linux"),
+            all(feature = "std", not(feature = "tls-shim"))
         ))]
         TLS_THEAP_CACHED
             .with(|cell| cell.set(theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut())));
@@ -759,9 +805,15 @@ pub(crate) fn mi_prim_thread_local_cached_set(theap: Option<ThreadHeapPtr>) {
         unsafe {
             _mi_tls_theap_cached_set(theap);
         }
-        #[cfg(not(any(miri, target_os = "linux")))]
-        TLS_THEAP_CACHED
-            .with(|cell| cell.set(theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut())));
+    }
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        target_os = "openbsd",
+        target_os = "android"
+    ))]
+    {
+        let _ = theap;
     }
 }
 
@@ -860,20 +912,31 @@ pub(crate) static _MI_PROCESS_ATTACH_CTOR: unsafe extern "C" fn() = {
 };
 
 /// Mach-O has no terminator section that runs at exit, so register process
-/// teardown with `atexit`, as clang does for `__attribute__((destructor))`.
+/// teardown with `__cxa_atexit` and `&__dso_handle`, as clang does for
+/// `__attribute__((destructor))` so `dlclose` also runs and unregisters it.
 #[cfg(all(target_vendor = "apple", not(miri)))]
 unsafe extern "C" fn mi_process_attach_darwin() {
     unsafe extern "C" {
-        fn atexit(function: extern "C" fn()) -> c_int;
+        static __dso_handle: u8;
+        fn __cxa_atexit(
+            function: extern "C" fn(*mut c_void),
+            arg: *mut c_void,
+            dso_handle: *const c_void,
+        ) -> c_int;
     }
-    extern "C" fn detach() {
-        // SAFETY: libc runs `atexit` handlers once, during process exit.
+    extern "C" fn detach(_arg: *mut c_void) {
+        // SAFETY: libc runs `__cxa_atexit` handlers once, during image unload or process exit.
         unsafe { mi_process_detach() }
     }
-    // SAFETY: the loader runs this constructor once, before `main`.
+    // SAFETY: the loader runs this constructor once, before `main`, and `__dso_handle`
+    // identifies this Mach-O image.
     unsafe {
         mi_process_attach();
-        atexit(detach);
+        let _ = __cxa_atexit(
+            detach,
+            ptr::null_mut(),
+            ptr::addr_of!(__dso_handle).cast::<c_void>(),
+        );
     }
 }
 

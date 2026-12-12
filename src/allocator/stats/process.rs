@@ -89,9 +89,23 @@ pub(super) unsafe fn mi_process_info_impl(output: ProcessInfoOutput) {
         ..Default::default()
     };
     let subproc = _mi_subproc_main().cast::<MiSubprocStatsPrefix>();
-    if let Some(subproc) = unsafe { subproc.as_ref() } {
-        pinfo.current_commit = subproc.stats.committed.current.max(0) as usize;
-        pinfo.peak_commit = subproc.stats.committed.peak.max(0) as usize;
+    if !subproc.is_null() {
+        // SAFETY: `subproc` is the live process-main subproc prefix whose
+        // `stats.committed` fields are updated atomically across threads.
+        let current = unsafe {
+            crate::atomic::mi_atomic_loadi64_explicit(
+                core::ptr::addr_of!((*subproc).stats.committed.current),
+                crate::atomic::mi_memory_order_e::mi_memory_order_relaxed,
+            )
+        };
+        let peak = unsafe {
+            crate::atomic::mi_atomic_loadi64_explicit(
+                core::ptr::addr_of!((*subproc).stats.committed.peak),
+                crate::atomic::mi_memory_order_e::mi_memory_order_relaxed,
+            )
+        };
+        pinfo.current_commit = current.max(0) as usize;
+        pinfo.peak_commit = peak.max(0) as usize;
     }
     pinfo.current_rss = pinfo.current_commit;
     pinfo.peak_rss = pinfo.peak_commit;

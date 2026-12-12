@@ -91,7 +91,12 @@ fn mi_malloc_is_naturally_aligned(
     let bsize = mi_good_size_typed(requested).get();
     let ok = (bsize <= MI_PAGE_MAX_START_BLOCK_ALIGN2 && _mi_is_power_of_two(bsize))
         || (alignment == MI_PAGE_OSPAGE_BLOCK_ALIGN2
-            && bsize.is_multiple_of(MI_PAGE_OSPAGE_BLOCK_ALIGN2));
+            && bsize.is_multiple_of(MI_PAGE_OSPAGE_BLOCK_ALIGN2))
+        || (alignment <= crate::types::MI_PAGE_ALIGN / 4 && {
+            // SAFETY: OS page size is readable atomically or initialized prior to allocation.
+            let os_page_size = unsafe { crate::os::_mi_os_page_size_typed().get() };
+            alignment == os_page_size && bsize.is_multiple_of(os_page_size)
+        });
     if ok {
         crate::internal::mi_assert_internal!((bsize & (alignment - 1)) == 0);
     }

@@ -2,21 +2,12 @@
 
 #[cfg(any(
     miri,
-    not(all(
-        target_os = "linux",
-        any(feature = "tls-shim", not(feature = "std")),
-        target_arch = "x86_64",
-        not(target_env = "musl")
-    ))
+    all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
+    not(any(target_os = "linux", target_os = "macos"))
 ))]
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr;
-#[cfg(any(
-    miri,
-    not(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))
-))]
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(any(windows, target_os = "openbsd", target_os = "android"))]
 use crate::allocator::options::_mi_error_message_fmt;
@@ -60,26 +51,16 @@ pub(crate) static mut __mi_theap_main: *mut mi_theap_t = ptr::null_mut();
 
 #[cfg(any(
     miri,
-    not(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))
-))]
-static NEXT_THREAD_ID: AtomicUsize = AtomicUsize::new(8);
-
-#[cfg(any(
-    miri,
-    not(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))
-))]
-thread_local! {
-    static THREAD_ID: Cell<usize> = const { Cell::new(0) };
-}
-
-#[cfg(any(
-    miri,
-    not(target_os = "linux"),
-    all(feature = "std", not(feature = "tls-shim"))
+    all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
+    not(any(target_os = "linux", target_os = "macos"))
 ))]
 thread_local! {
     static THEAP_MAIN: Cell<*mut mi_theap_t> = const { Cell::new(ptr::null_mut()) };
 }
+
+#[cfg(all(not(miri), target_os = "macos"))]
+static THEAP_MAIN_SLOT: crate::platform::DarwinPthreadSlot =
+    crate::platform::DarwinPthreadSlot::new();
 
 #[cfg(all(target_os = "linux", any(feature = "tls-shim", not(feature = "std"))))]
 unsafe extern "C" {
@@ -143,15 +124,10 @@ unsafe fn mi_linux_x64_theap_main_set(theap: Option<ThreadHeapPtr>) {
 
 #[inline]
 pub(crate) fn mi_theap_main_tls_peek() -> *mut mi_theap_t {
-    #[cfg(miri)]
-    {
-        THEAP_MAIN.with(Cell::get)
-    }
-    #[cfg(all(
-        not(miri),
-        target_os = "linux",
-        feature = "std",
-        not(feature = "tls-shim")
+    #[cfg(any(
+        miri,
+        all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
+        not(any(target_os = "linux", target_os = "macos"))
     ))]
     {
         THEAP_MAIN.with(Cell::get)
@@ -175,24 +151,34 @@ pub(crate) fn mi_theap_main_tls_peek() -> *mut mi_theap_t {
     unsafe {
         _mi_tls_theap_main_get()
     }
-    #[cfg(not(any(miri, target_os = "linux")))]
+    #[cfg(all(not(miri), target_os = "macos"))]
     {
-        THEAP_MAIN.with(Cell::get)
+        if crate::platform::MI_TLS_MODEL_FIXED_SLOT {
+            // SAFETY: reads the current thread's Darwin TSD default-heap slot.
+            let default = unsafe { crate::platform::_mi_theap_default_raw() };
+            if !default.is_null()
+                // SAFETY: slot holds null, the static empty sentinel, or a live
+                // current-thread heap whose header/heap pointer is valid.
+                && unsafe { crate::internal::mi_theap_is_initialized(default) }
+                && unsafe {
+                    crate::allocator::init::_mi_is_heap_main(crate::internal::_mi_theap_heap(
+                        default,
+                    ))
+                }
+            {
+                return default;
+            }
+        }
+        THEAP_MAIN_SLOT.get().cast::<mi_theap_t>()
     }
 }
 
 #[inline]
 pub(crate) fn mi_theap_main_tls_set(theap: Option<ThreadHeapPtr>) {
-    #[cfg(miri)]
-    {
-        let theap = theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
-        THEAP_MAIN.with(|slot| slot.set(theap));
-    }
-    #[cfg(all(
-        not(miri),
-        target_os = "linux",
-        feature = "std",
-        not(feature = "tls-shim")
+    #[cfg(any(
+        miri,
+        all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
+        not(any(target_os = "linux", target_os = "macos"))
     ))]
     {
         let theap = theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
@@ -217,19 +203,44 @@ pub(crate) fn mi_theap_main_tls_set(theap: Option<ThreadHeapPtr>) {
     unsafe {
         _mi_tls_theap_main_set(theap);
     }
-    #[cfg(not(any(miri, target_os = "linux")))]
+    #[cfg(all(not(miri), target_os = "macos"))]
     {
-        let theap = theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
-        THEAP_MAIN.with(|slot| slot.set(theap));
+        let theap_raw = theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr);
+        if crate::platform::MI_TLS_MODEL_FIXED_SLOT && !THEAP_MAIN_SLOT.is_initialized() {
+            if theap_raw.is_null() {
+                return;
+            }
+            // SAFETY: reads Darwin TSD slot 108 directly.
+            let default = unsafe { crate::platform::_mi_theap_default_raw() };
+            if ptr::eq(default, theap_raw) {
+                return;
+            }
+        }
+        THEAP_MAIN_SLOT.set(theap_raw.cast());
     }
 }
 
 #[inline]
 #[cfg(any(
     miri,
-    not(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))
+    not(any(
+        all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))
 ))]
 pub(crate) fn fallback_thread_id() -> mi_threadid_t {
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_THREAD_ID: AtomicUsize = AtomicUsize::new(8);
+    thread_local! {
+        static THREAD_ID: Cell<usize> = const { Cell::new(0) };
+    }
+
     THREAD_ID.with(|slot| {
         let tid = slot.get();
         if tid != 0 {

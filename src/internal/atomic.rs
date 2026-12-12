@@ -351,16 +351,16 @@ const FORK_GATE_CLOSED: usize = 1 << (usize::BITS - 1);
 
 #[inline]
 fn fork_gate_try_enter() -> bool {
-    let mut state = FORK_GATE.load(Ordering::Relaxed);
+    let mut state = FORK_GATE.load(Ordering::Acquire);
     loop {
-        if state & FORK_GATE_CLOSED != 0 && FORK_OWNER.load(Ordering::Relaxed) != _mi_thread_id() {
+        if state & FORK_GATE_CLOSED != 0 && FORK_OWNER.load(Ordering::Acquire) != _mi_thread_id() {
             return false;
         }
         match FORK_GATE.compare_exchange_weak(
             state,
             state + 1,
             Ordering::Acquire,
-            Ordering::Relaxed,
+            Ordering::Acquire,
         ) {
             Ok(_) => return true,
             Err(current) => state = current,
@@ -370,15 +370,49 @@ fn fork_gate_try_enter() -> bool {
 
 #[inline]
 fn fork_gate_exit() {
-    FORK_GATE.fetch_sub(1, Ordering::Release);
+    let prev = FORK_GATE.fetch_sub(1, Ordering::Release);
+    crate::internal::mi_assert_internal!((prev & !FORK_GATE_CLOSED) > 0);
 }
 
-/// `pthread_atfork` prepare handler: waits until no thread holds an allocator
-/// lock, then keeps other threads from taking one until the fork completes.
+/// RAII scope holding one entry in `FORK_GATE` so non-lock critical sections
+/// such as `PURGE_GUARD` quiesce cleanly across `fork`.
+pub(crate) struct ForkGateGuard;
+
+impl ForkGateGuard {
+    #[inline]
+    pub(crate) fn try_enter() -> Option<Self> {
+        if fork_gate_try_enter() {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ForkGateGuard {
+    #[inline]
+    fn drop(&mut self) {
+        fork_gate_exit();
+    }
+}
+
+/// `pthread_atfork` / Darwin zone `force_lock` prepare handler: waits until no
+/// thread holds an allocator lock, then keeps other threads from taking one
+/// until the fork completes.
 pub(crate) extern "C" fn _mi_fork_prepare() {
-    FORK_OWNER.store(_mi_thread_id(), Ordering::Relaxed);
+    let tid = _mi_thread_id();
+    // Serialize concurrent `fork()` callers before publishing ownership so a
+    // second forking thread cannot overwrite `FORK_OWNER` while the first holds
+    // the closed gate.
+    while FORK_OWNER
+        .compare_exchange_weak(0, tid, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // SAFETY: yielding has no preconditions.
+        unsafe { crate::prim::_mi_prim_thread_yield() };
+    }
     while FORK_GATE
-        .compare_exchange_weak(0, FORK_GATE_CLOSED, Ordering::Acquire, Ordering::Relaxed)
+        .compare_exchange_weak(0, FORK_GATE_CLOSED, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         // SAFETY: yielding has no preconditions.
@@ -386,10 +420,11 @@ pub(crate) extern "C" fn _mi_fork_prepare() {
     }
 }
 
-/// `pthread_atfork` parent and child handler: reopens the gate.
+/// `pthread_atfork` / Darwin zone `force_unlock` & `reinit_lock` handler:
+/// reopens the gate and releases fork-prepare serialization.
 pub(crate) extern "C" fn _mi_fork_reopen() {
-    FORK_OWNER.store(0, Ordering::Relaxed);
     FORK_GATE.store(0, Ordering::Release);
+    FORK_OWNER.store(0, Ordering::Release);
 }
 
 /// # Safety

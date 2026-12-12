@@ -36,6 +36,7 @@ use crate::types::{
     miri,
     not(any(
         all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")),
+        all(target_os = "linux", target_arch = "aarch64"),
         all(
             target_os = "macos",
             any(target_arch = "aarch64", target_arch = "x86_64")
@@ -43,11 +44,17 @@ use crate::types::{
     ))
 ))]
 pub(crate) use tls::fallback_thread_id;
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    target_os = "openbsd",
+    target_os = "android"
+))]
 pub(crate) use tls::{
     _mi_theap_cached_expansion_slot, _mi_theap_cached_key, _mi_theap_cached_slot,
     _mi_theap_default_expansion_slot, _mi_theap_default_key, _mi_theap_default_slot,
-    mi_theap_main_tls_peek, mi_theap_main_tls_set,
 };
+pub(crate) use tls::{mi_theap_main_tls_peek, mi_theap_main_tls_set};
 
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(".hidden _mi_theap_empty");
@@ -452,7 +459,7 @@ static mut heap_main: MiHeapMainPrefix = MiHeapMainPrefix {
 #[unsafe(no_mangle)]
 pub(crate) static mut _mi_cpu_stosb_max: usize = 0;
 
-pub(crate) static mut _mi_process_is_initialized: bool = false;
+static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
 struct MiSubprocPrefix {
@@ -657,21 +664,25 @@ pub(crate) unsafe extern "C" fn _mi_theap_options_init(theap: *mut mi_theap_t) {
 }
 
 fn mi_heap_main_init() {
-    // SAFETY: mutates the statically allocated main heap during one-time lazy init.
-    unsafe {
-        if heap_main.subproc.is_null() {
-            heap_main.subproc = ptr::addr_of_mut!(subproc_main)
-                .cast::<MiSubprocPrefix>()
-                .cast::<mi_subproc_t>();
-            heap_main.theaps = ptr::addr_of_mut!(theap_main);
+    static HEAP_MAIN_INIT: mi_atomic_once_t = mi_atomic_once_s::new();
+    if let Some(_once) =
+        unsafe { mi_atomic_do_once_enter(ptr::addr_of!(HEAP_MAIN_INIT).cast_mut()) }
+    {
+        // SAFETY: serialized one-time initialization of the static main heap
+        // before any concurrent caller observes `HEAP_MAIN_INIT` as complete.
+        unsafe {
+            mi_lock_init(ptr::addr_of_mut!(heap_main.theaps_lock));
+            mi_lock_init(ptr::addr_of_mut!(heap_main.os_abandoned_pages_lock));
+            mi_lock_init(ptr::addr_of_mut!(heap_main.arena_pages_lock));
 
+            heap_main.theaps = ptr::addr_of_mut!(theap_main);
             thread::theap_main_init();
             subproc::main_init();
             thread::tld_main_init();
 
-            mi_lock_init(ptr::addr_of_mut!(heap_main.theaps_lock));
-            mi_lock_init(ptr::addr_of_mut!(heap_main.os_abandoned_pages_lock));
-            mi_lock_init(ptr::addr_of_mut!(heap_main.arena_pages_lock));
+            heap_main.subproc = ptr::addr_of_mut!(subproc_main)
+                .cast::<MiSubprocPrefix>()
+                .cast::<mi_subproc_t>();
         }
     }
 }
@@ -812,7 +823,7 @@ unsafe fn mi_process_init_inner() {
     if let Some(_once) = unsafe { mi_atomic_do_once_enter(ptr::addr_of!(PROCESS_INIT).cast_mut()) }
     {
         unsafe {
-            _mi_process_is_initialized = true;
+            PROCESS_INITIALIZED.store(true, Ordering::Release);
             cpu::mi_detect_cpu_features();
             subproc::main_init();
             crate::allocator::stats::_mi_stats_init();
@@ -859,13 +870,26 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
     {
         unsafe { _mi_fputs(None, ptr::null_mut(), ptr::null(), msg) };
     }
-    unsafe { crate::random::_mi_random_reinit_if_weak(ptr::addr_of_mut!(theap_main.random)) };
+    static MAIN_RANDOM_REINIT: mi_atomic_once_t = mi_atomic_once_s::new();
+    if let Some(_once) =
+        unsafe { mi_atomic_do_once_enter(ptr::addr_of!(MAIN_RANDOM_REINIT).cast_mut()) }
+    {
+        // SAFETY: `MAIN_RANDOM_REINIT` serializes the one reseed of the main
+        // thread heap's random state.
+        unsafe {
+            crate::random::_mi_random_reinit_if_weak(ptr::addr_of_mut!(theap_main.random));
+        }
+    }
     // Registered after initialization: registration may allocate.
+    // On macOS interposition builds, libmalloc drives fork quiescence in
+    // subsystem order through `mi_introspection.{force_lock,force_unlock,reinit_lock}`
+    // instead of `pthread_atfork` (which would run ahead of `libobjc`/`dyld`).
     #[cfg(all(
         not(miri),
         not(windows),
         not(target_os = "emscripten"),
-        not(target_os = "wasi")
+        not(target_os = "wasi"),
+        not(mi_osx_interpose)
     ))]
     {
         static FORK_HANDLERS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -899,7 +923,7 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_done() {
 /// # Safety
 /// Public C ABI wrapper for process-global teardown.
 pub unsafe extern "C" fn mi_process_done() {
-    if !unsafe { _mi_process_is_initialized } {
+    if !PROCESS_INITIALIZED.load(Ordering::Acquire) {
         return;
     }
     if PROCESS_DONE.swap(true, Ordering::AcqRel) {
@@ -948,10 +972,9 @@ mod tests {
             let theap = core::ptr::addr_of!(super::theap_main);
             assert!(super::mi_memid_is_static((*theap).memid));
             assert_ne!((*theap).cookie, 0);
-            let retain = crate::allocator::options::mi_option_get(
-                crate::allocator::options::mi_option_t::mi_option_page_full_retain,
-            )
-            .clamp(-1, 32);
+            let retain = crate::allocator::policy::ActivePolicy::thread_heap_policy()
+                .page_full_retain()
+                .get();
             assert_eq!((*theap).page_full_retain, retain);
         }
     }

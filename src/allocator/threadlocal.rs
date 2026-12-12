@@ -99,12 +99,17 @@ static mi_thread_locals_empty: ThreadLocalsEmpty = ThreadLocalsEmpty(mi_thread_l
 });
 
 #[cfg(any(
-    not(target_os = "linux"),
-    all(feature = "std", not(feature = "tls-shim"))
+    miri,
+    not(any(target_os = "linux", target_os = "macos")),
+    all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
 ))]
 thread_local! {
     pub static mi_thread_locals: core::cell::Cell<*mut mi_thread_locals_t> = const { core::cell::Cell::new(ptr::null_mut()) };
 }
+
+#[cfg(all(not(miri), target_os = "macos"))]
+static mi_thread_locals_slot: crate::platform::DarwinPthreadSlot =
+    crate::platform::DarwinPthreadSlot::new();
 
 #[cfg(all(target_os = "linux", any(feature = "tls-shim", not(feature = "std"))))]
 unsafe extern "C" {
@@ -176,6 +181,7 @@ static mut mi_thread_locals_lock: mi_lock_t = mi_lock_t::new();
 static mi_thread_locals_initialized: AtomicBool = AtomicBool::new(false);
 static mi_thread_locals_free: AtomicPtr<mi_bitmap_t> = AtomicPtr::new(ptr::null_mut());
 static mi_thread_locals_version: AtomicUsize = AtomicUsize::new(0);
+static mi_thread_locals_ever_used: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn thread_locals_ptr() -> *mut mi_thread_locals_t {
@@ -196,8 +202,18 @@ fn thread_locals_ptr() -> *mut mi_thread_locals_t {
     {
         unsafe { _mi_tls_thread_locals_get() }
     }
+    #[cfg(all(not(miri), target_os = "macos"))]
+    {
+        let tls = mi_thread_locals_slot.get().cast::<mi_thread_locals_t>();
+        if tls.is_null() {
+            thread_locals_empty_ptr()
+        } else {
+            tls
+        }
+    }
     #[cfg(any(
-        not(target_os = "linux"),
+        miri,
+        not(any(target_os = "linux", target_os = "macos")),
         all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
     ))]
     {
@@ -231,8 +247,18 @@ fn set_thread_locals_ptr(tls: *mut mi_thread_locals_t) {
     unsafe {
         _mi_tls_thread_locals_set(tls);
     }
+    #[cfg(all(not(miri), target_os = "macos"))]
+    {
+        let stored = if ptr::eq(tls, thread_locals_empty_ptr()) {
+            ptr::null_mut()
+        } else {
+            tls.cast()
+        };
+        mi_thread_locals_slot.set(stored);
+    }
     #[cfg(any(
-        not(target_os = "linux"),
+        miri,
+        not(any(target_os = "linux", target_os = "macos")),
         all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
     ))]
     {
@@ -340,6 +366,7 @@ impl CurrentThreadLocals {
         let ptr = ptr::NonNull::new(tls)?;
         // SAFETY: the allocation is writable and sized for `count` slots.
         unsafe { (*ptr.as_ptr()).count = count };
+        mi_thread_locals_ever_used.store(true, Ordering::Release);
         set_thread_locals_ptr(ptr.as_ptr());
         Some(Self {
             ptr,
@@ -581,6 +608,9 @@ pub extern "C" fn _mi_thread_local_get(key: mi_thread_local_t) -> *mut core::ffi
 
 #[inline(never)]
 pub extern "C" fn _mi_thread_locals_thread_done() {
+    if !mi_thread_locals_ever_used.load(Ordering::Acquire) {
+        return;
+    }
     // SAFETY: thread teardown creates the sole current-thread view and consumes
     // it while releasing any allocated block.
     unsafe { CurrentThreadLocals::current_unchecked() }.release();

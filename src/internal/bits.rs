@@ -48,11 +48,14 @@ pub const __LZCNT__: usize = 1;
 #[cfg(not(target_arch = "x86_64"))]
 pub const __LZCNT__: usize = 0;
 
-#[cfg(target_pointer_width = "64")]
+// Maximum virtual address bits in a user-space pointer, as in `mimalloc/bits.h`:
+// x86-64 canonical user addresses end at 47 bits, other 64-bit targets (such as
+// aarch64 Linux, where mappings reach up to 2^48) use 48.
+#[cfg(target_arch = "x86_64")]
 pub const MI_MAX_VABITS: usize = 47;
-#[cfg(target_pointer_width = "32")]
+#[cfg(all(not(target_arch = "x86_64"), target_pointer_width = "32"))]
 pub const MI_MAX_VABITS: usize = 32;
-#[cfg(not(any(target_pointer_width = "64", target_pointer_width = "32")))]
+#[cfg(all(not(target_arch = "x86_64"), not(target_pointer_width = "32")))]
 pub const MI_MAX_VABITS: usize = 48;
 
 #[cfg(target_pointer_width = "32")]

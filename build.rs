@@ -276,6 +276,26 @@ fn append_export_patterns(exports: &mut String, patterns: &[&str]) {
     }
 }
 
+/// Links with rustc's bundled lld when the toolchain ships it. GNU ld rejects
+/// the export script below next to the one rustc passes for a cdylib, and it
+/// cannot read the bitcode-only objects of an LTO build. lld handles both and
+/// is already rustc's default linker on x86_64 Linux.
+fn link_with_bundled_lld() {
+    let output = Command::new(required_env_os("RUSTC"))
+        .args(["--print", "sysroot"])
+        .output()
+        .expect("failed to query the rustc sysroot");
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let gcc_ld = sysroot
+        .join("lib/rustlib")
+        .join(required_env("HOST"))
+        .join("bin/gcc-ld");
+    if gcc_ld.join("ld.lld").is_file() {
+        println!("cargo:rustc-link-arg=-B{}", gcc_ld.display());
+        println!("cargo:rustc-link-arg=-fuse-ld=lld");
+    }
+}
+
 fn link_linux_cdylib_exports(interpose: bool, cxx_shim_linked: bool) {
     let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
     let version_script = out_dir.join("mimalloc.exports");
@@ -377,18 +397,19 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mi_internal_c_probe)");
     println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
 
-    let cxx_shim_linked = cxx_overrides
-        && !macos_interpose
-        && target_os != "windows"
-        && target_supports_cxx_shim(&target_os);
+    let cxx_shim_linked =
+        cxx_overrides && !apple && target_os != "windows" && target_supports_cxx_shim(&target_os);
     if cxx_shim_linked {
         println!("cargo:rustc-cfg=mi_cxx_shim_linked");
         compile_cxx_new_shim(default_fast_override);
-    } else if cxx_overrides && !macos_interpose && target_os != "windows" {
+    } else if cxx_overrides && !apple && target_os != "windows" {
         println!("cargo:warning=skipping C++ new/delete shim on unsupported target_os={target_os}");
     }
     if target_os == "linux" {
         if c_abi {
+            if target_arch != "x86_64" {
+                link_with_bundled_lld();
+            }
             link_linux_cdylib_exports(interpose, cxx_shim_linked);
         }
         if default_fast_override {

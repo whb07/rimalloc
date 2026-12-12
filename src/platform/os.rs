@@ -237,12 +237,20 @@ impl OsPageRange {
     }
 }
 
-/// Return the address of process-global OS configuration storage.
+static OS_INIT: crate::atomic::mi_atomic_once_t = crate::atomic::mi_atomic_once_s::new();
+
+/// Return the address of process-global OS configuration storage after ensuring
+/// one-time initialization has completed.
 ///
-/// This does not read the mutable static or create a reference; callers must
-/// separately justify every field access through the returned raw pointer.
+/// Early callers such as `mi_valloc`, `mi_pvalloc`, or `mi_good_size` that run
+/// before `_MI_PROCESS_ATTACH_CTOR` still observe the host's real OS page size
+/// (e.g. 16 KiB on Apple Silicon) without racing `_mi_os_init`.
 #[inline]
 fn mi_os_mem_config_ptr() -> *const mi_os_mem_config_t {
+    if OS_INIT.tid.load(Ordering::Acquire) != 1 {
+        // SAFETY: `_mi_os_init` serializes one-time initialization via `OS_INIT`.
+        unsafe { _mi_os_init() };
+    }
     core::ptr::addr_of!(mi_os_mem_config)
 }
 
@@ -427,10 +435,13 @@ pub(crate) unsafe extern "C" fn _mi_os_good_alloc_size(size: usize) -> usize {
 /// concurrent OS allocation or primitive reader becomes reachable.
 #[inline(never)]
 pub unsafe extern "C" fn _mi_os_init() {
-    // SAFETY: the caller provides the unique epoch in which the primitive may
-    // initialize both its dynamic-dispatch statics (including Windows slots)
-    // and this writable configuration output; all are frozen before readers.
-    unsafe { _mi_prim_mem_init(core::ptr::addr_of_mut!(mi_os_mem_config)) };
+    // SAFETY: `OS_INIT` serializes one-time initialization of `mi_os_mem_config`
+    // and platform dynamic-dispatch statics before publishing `OS_INIT.tid = 1`.
+    if let Some(_once) =
+        unsafe { crate::atomic::mi_atomic_do_once_enter(core::ptr::addr_of!(OS_INIT).cast_mut()) }
+    {
+        unsafe { _mi_prim_mem_init(core::ptr::addr_of_mut!(mi_os_mem_config)) };
+    }
 }
 
 /// # Safety
@@ -542,7 +553,9 @@ pub unsafe extern "C" fn _mi_os_secure_guard_page_set_at(
                 };
             }
         }
-        return false;
+        // SAFETY: the caller keeps the unpinned guard page range live and OS
+        // page configuration initialized for this synchronous OS decommit.
+        return unsafe { _mi_os_decommit(addr, _mi_os_secure_guard_page_size()) };
     }
     true
 }
@@ -2622,5 +2635,74 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Property regression: in `--features secure`, `_mi_os_secure_guard_page_set_at`
+    /// must make unpinned OS-backed guard pages inaccessible (not silently no-op)
+    /// and must leave pinned ranges untouched.
+    #[cfg(all(feature = "secure", unix, not(miri)))]
+    #[test]
+    fn prop_secure_guard_page_set_and_reset_fallback() {
+        use crate::internal::memid::mi_memid_t;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        /// Writing to a pipe makes the kernel read the byte at `addr`, so the
+        /// write fails with `EFAULT` exactly when that page is inaccessible.
+        fn is_readable(addr: *const c_void) -> bool {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: `fds` receives two fresh descriptors that are closed
+            // below; an unreadable `addr` makes `write` fail without faulting.
+            unsafe {
+                assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+                let written = libc::write(fds[1], addr, 1);
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+                written == 1
+            }
+        }
+
+        let page_size = unsafe { _mi_os_page_size_typed() }.get();
+        let guard_size = unsafe { _mi_os_secure_guard_page_size() };
+        assert!(guard_size >= page_size);
+
+        let mut rng = StdRng::seed_from_u64(0x5EC0_0001);
+        for _ in 0..16 {
+            let pages = rng.gen_range(2..=6usize);
+            let total_size = pages * guard_size;
+            let mut memid = mi_memid_t::default();
+            // SAFETY: allocates a private OS range owned exclusively by this test.
+            let base = unsafe { _mi_os_alloc(total_size, &mut memid) };
+            assert!(!base.is_null());
+
+            let guard_addr: *mut c_void =
+                unsafe { base.cast::<u8>().add(total_size - guard_size).cast() };
+            let last_guard_byte: *const c_void =
+                unsafe { guard_addr.cast::<u8>().add(guard_size - 1).cast() };
+            let byte_before_guard: *const c_void = unsafe { guard_addr.cast::<u8>().sub(1).cast() };
+            unsafe {
+                guard_addr.cast::<u8>().write_bytes(0xAB, guard_size);
+            }
+
+            // Pinned ranges are skipped and stay accessible.
+            let mut pinned_memid = memid;
+            pinned_memid.is_pinned = true;
+            assert!(unsafe { _mi_os_secure_guard_page_set_at(guard_addr, pinned_memid) });
+            assert!(is_readable(guard_addr));
+
+            // Unpinned OS-backed ranges lose access to exactly the guard page.
+            assert!(unsafe { _mi_os_secure_guard_page_set_at(guard_addr, memid) });
+            assert!(!is_readable(guard_addr));
+            assert!(!is_readable(last_guard_byte));
+            assert!(is_readable(byte_before_guard));
+
+            // Recommit restores read/write access before `_mi_os_free`.
+            assert!(unsafe { _mi_os_commit(guard_addr, guard_size) }.success());
+            unsafe {
+                guard_addr.cast::<u8>().write_bytes(0xCD, guard_size);
+                assert_eq!(*guard_addr.cast::<u8>().add(guard_size - 1), 0xCD);
+                _mi_os_free(base, total_size, memid);
+            }
+        }
     }
 }

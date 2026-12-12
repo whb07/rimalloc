@@ -115,6 +115,20 @@ impl<'a> MiLockGuard<'a> {
             _borrow: PhantomData,
         }
     }
+
+    /// # Safety
+    /// `lock` must refer to a valid allocator lock.
+    #[inline(always)]
+    pub(crate) unsafe fn try_acquire(lock: MiLockPtr) -> Option<Self> {
+        if unsafe { crate::atomic::mi_lock_try_acquire(lock.as_ptr()) } {
+            Some(Self {
+                lock,
+                _borrow: PhantomData,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 impl Drop for MiLockGuard<'_> {

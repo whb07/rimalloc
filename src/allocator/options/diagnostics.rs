@@ -1,10 +1,5 @@
 //! Bounded diagnostic formatting and callback registration/invocation.
 
-#[cfg(any(
-    not(target_os = "linux"),
-    all(feature = "std", not(feature = "tls-shim"))
-))]
-use core::cell::Cell;
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_long, c_void};
 use core::fmt;
@@ -41,19 +36,90 @@ unsafe extern "C" {
     #[link_name = "stderr"]
     static mut C_STDERR: *mut c_void;
 }
-
-#[cfg(any(
-    not(target_os = "linux"),
-    all(feature = "std", not(feature = "tls-shim"))
-))]
-thread_local! {
-    static recurse: Cell<bool> = const { Cell::new(false) };
+#[cfg(target_vendor = "apple")]
+unsafe extern "C" {
+    #[link_name = "__stdoutp"]
+    static mut C_STDOUT: *mut c_void;
+    #[link_name = "__stderrp"]
+    static mut C_STDERR: *mut c_void;
 }
 
-#[cfg(all(target_os = "linux", any(feature = "tls-shim", not(feature = "std"))))]
-unsafe extern "C" {
-    fn _mi_tls_recurse_get() -> c_int;
-    fn _mi_tls_recurse_set(recurse: c_int);
+mod recurse_backend {
+    #[cfg(all(target_os = "linux", any(feature = "tls-shim", not(feature = "std"))))]
+    mod imp {
+        use core::ffi::c_int;
+
+        unsafe extern "C" {
+            fn _mi_tls_recurse_get() -> c_int;
+            fn _mi_tls_recurse_set(recurse: c_int);
+        }
+
+        pub fn enter() -> bool {
+            unsafe {
+                if _mi_tls_recurse_get() != 0 {
+                    false
+                } else {
+                    _mi_tls_recurse_set(1);
+                    true
+                }
+            }
+        }
+
+        pub fn exit() {
+            unsafe { _mi_tls_recurse_set(0) };
+        }
+    }
+
+    #[cfg(all(not(miri), target_os = "macos"))]
+    mod imp {
+        use core::ptr;
+
+        static RECURSE_SLOT: crate::platform::DarwinPthreadSlot =
+            crate::platform::DarwinPthreadSlot::new();
+
+        pub fn enter() -> bool {
+            if !RECURSE_SLOT.get().is_null() {
+                false
+            } else {
+                RECURSE_SLOT.set(ptr::without_provenance_mut(1));
+                true
+            }
+        }
+
+        pub fn exit() {
+            RECURSE_SLOT.set(ptr::null_mut());
+        }
+    }
+
+    #[cfg(any(
+        miri,
+        not(any(target_os = "linux", target_os = "macos")),
+        all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
+    ))]
+    mod imp {
+        use core::cell::Cell;
+
+        thread_local! {
+            static RECURSE: Cell<bool> = const { Cell::new(false) };
+        }
+
+        pub fn enter() -> bool {
+            RECURSE.with(|slot| {
+                if slot.get() {
+                    false
+                } else {
+                    slot.set(true);
+                    true
+                }
+            })
+        }
+
+        pub fn exit() {
+            RECURSE.with(|slot| slot.set(false));
+        }
+    }
+
+    pub(super) use imp::{enter, exit};
 }
 
 struct DelayedOutputBuffer(UnsafeCell<[u8; MI_MAX_DELAY_OUTPUT + 1]>);
@@ -128,12 +194,18 @@ pub(crate) fn restore_error_callback(snapshot: (Option<mi_error_fun>, *mut c_voi
 #[inline]
 fn mi_output_is_c_file(out: mi_output_fun) -> bool {
     let p = OutputCallback::new(Some(out)).storage_ptr();
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "musl")),
+        target_vendor = "apple"
+    ))]
     {
         // SAFETY: C stdout/stderr symbol comparisons stay behind platform-gated libc file handles.
         p == unsafe { C_STDOUT } || p == unsafe { C_STDERR }
     }
-    #[cfg(not(all(target_os = "linux", not(target_env = "musl"))))]
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "musl")),
+        target_vendor = "apple"
+    )))]
     {
         let _ = p;
         false
@@ -229,29 +301,7 @@ fn mi_add_stderr_output() {
 
 #[inline(never)]
 fn mi_recurse_enter_prim() -> bool {
-    #[cfg(all(target_os = "linux", any(feature = "tls-shim", not(feature = "std"))))]
-    unsafe {
-        if _mi_tls_recurse_get() != 0 {
-            false
-        } else {
-            _mi_tls_recurse_set(1);
-            true
-        }
-    }
-    #[cfg(any(
-        not(target_os = "linux"),
-        all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
-    ))]
-    {
-        recurse.with(|slot| {
-            if slot.get() {
-                false
-            } else {
-                slot.set(true);
-                true
-            }
-        })
-    }
+    recurse_backend::enter()
 }
 
 #[inline]
@@ -264,17 +314,7 @@ fn mi_recurse_enter() -> bool {
 
 #[inline(never)]
 fn mi_recurse_exit_prim() {
-    #[cfg(all(target_os = "linux", any(feature = "tls-shim", not(feature = "std"))))]
-    unsafe {
-        _mi_tls_recurse_set(0);
-    }
-    #[cfg(any(
-        not(target_os = "linux"),
-        all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
-    ))]
-    {
-        recurse.with(|slot| slot.set(false));
-    }
+    recurse_backend::exit();
 }
 
 #[inline]
@@ -670,4 +710,28 @@ pub(super) fn configure_error_limits(max_errors: c_long, max_warnings: c_long) {
 
 pub(super) fn add_stderr_output() {
     mi_add_stderr_output();
+}
+
+#[cfg(all(
+    test,
+    not(miri),
+    any(
+        all(target_os = "linux", not(target_env = "musl")),
+        target_vendor = "apple"
+    )
+))]
+mod tests {
+    use super::{C_STDERR, C_STDOUT, mi_output_fun, mi_output_is_c_file};
+
+    #[test]
+    fn recognizes_c_stdio_streams() {
+        // SAFETY: `C_STDOUT` and `C_STDERR` are process-lifetime libc FILE* globals;
+        // `mi_output_is_c_file` only compares addresses and never invokes `out`.
+        unsafe {
+            let stdout_as_fun: mi_output_fun = core::mem::transmute(C_STDOUT);
+            let stderr_as_fun: mi_output_fun = core::mem::transmute(C_STDERR);
+            assert!(mi_output_is_c_file(stdout_as_fun));
+            assert!(mi_output_is_c_file(stderr_as_fun));
+        }
+    }
 }

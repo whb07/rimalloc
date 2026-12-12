@@ -20,8 +20,8 @@ use crate::types::{mi_heap_t, mi_heap_visit_fun, mi_subproc_id_t, mi_subproc_t, 
 
 use super::{
     _mi_theap_default_safe, MiHeapMainPrefix, MiSubprocPrefix, SUBPROC_TOTAL_COUNT,
-    mi_heap_main_init, mi_memid_is_static, mi_subproc_heap_main_raw, mi_subproc_prefix,
-    mi_subproc_prefix_typed, subproc_registry, subprocs_lock, tld_empty,
+    mi_heap_main_init, mi_subproc_heap_main_raw, mi_subproc_prefix, mi_subproc_prefix_typed,
+    subproc_registry, subprocs_lock, tld_empty,
 };
 
 pub(super) unsafe fn heap_main_typed(subproc: BorrowedSubproc) -> Option<HeapPtr> {
@@ -86,25 +86,28 @@ fn main_typed() -> MainSubproc {
 }
 
 pub(super) fn main_init() {
-    // SAFETY: one-time process initialization for local subproc scaffolding.
-    // SAFETY: main subproc and main heap publication initialize process-global static metadata once.
-    unsafe {
-        let main = main_addr();
-        let main_prefix = mi_subproc_prefix(main);
-        if !mi_memid_is_static((*main_prefix).memid) {
+    static SUBPROC_MAIN_INIT: crate::atomic::mi_atomic_once_t =
+        crate::atomic::mi_atomic_once_s::new();
+    if let Some(_once) = unsafe {
+        crate::atomic::mi_atomic_do_once_enter(ptr::addr_of!(SUBPROC_MAIN_INIT).cast_mut())
+    } {
+        // SAFETY: serialized one-time process initialization for main subproc metadata.
+        unsafe {
+            let main = main_addr();
+            let main_prefix = mi_subproc_prefix(main);
             _mi_options_init();
-            (*main_prefix).memid =
-                crate::types::MemId::<crate::types::StaticMem>::static_mem().into_raw();
+            mi_lock_init(ptr::addr_of_mut!((*main_prefix).arena_reserve_lock));
+            mi_lock_init(ptr::addr_of_mut!((*main_prefix).heaps_lock));
+            mi_lock_init(ptr::addr_of_mut!(subprocs_lock));
+            mi_lock_init(ptr::addr_of_mut!(tld_empty.theaps_lock));
             (*main_prefix).heaps = ptr::addr_of_mut!(super::heap_main).cast::<mi_heap_t>();
             (*main_prefix).heap_total_count.store(1, Ordering::Relaxed);
             (*main_prefix).heap_count.store(1, Ordering::Relaxed);
             (*main_prefix).heap_main = ptr::addr_of_mut!(super::heap_main).cast::<mi_heap_t>();
             __mi_stat_increase_mt(ptr::addr_of_mut!((*main_prefix).stats.heaps), 1);
             mi_stats_header_init(ptr::addr_of_mut!((*main_prefix).stats));
-            mi_lock_init(ptr::addr_of_mut!((*main_prefix).arena_reserve_lock));
-            mi_lock_init(ptr::addr_of_mut!((*main_prefix).heaps_lock));
-            mi_lock_init(ptr::addr_of_mut!(subprocs_lock));
-            mi_lock_init(ptr::addr_of_mut!(tld_empty.theaps_lock));
+            (*main_prefix).memid =
+                crate::types::MemId::<crate::types::StaticMem>::static_mem().into_raw();
         }
     }
 }

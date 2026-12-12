@@ -631,9 +631,12 @@ impl ThreadHeapPtr {
     pub(crate) unsafe fn set_tld(self, tld: Option<TldPtr>) {
         let raw = self.as_ptr();
         let tld = tld.map(TldPtr::as_ptr).unwrap_or(ptr::null_mut());
-        // SAFETY: the caller exclusively owns initialization or reassociation
-        // of this live thread heap's TLD field and supplies a live TLD or null.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).tld), tld) };
+        // SAFETY: `(*raw).tld` is read concurrently by `ThreadHeapPtr::state()`
+        // after `heap` is cleared; atomic release publication avoids a data race.
+        unsafe {
+            crate::core_types::AtomicPtrField::from_raw(ptr::addr_of_mut!((*raw).tld))
+                .store(tld, crate::core_types::MemoryOrder::Release);
+        }
     }
 
     /// # Safety

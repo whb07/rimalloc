@@ -158,3 +158,89 @@ same association clear also passed. A deterministic pthread-key regression and
 a maintained concurrent lifecycle test cover the defect. No lock or atomic
 ordering changed, and normalized native allocation/free assembly is unchanged.
 
+### Blocks that are a multiple of the OS page size start on an OS page (C: only guarded builds, otherwise 4 KiB)
+
+Fixed 2026-12-12. C places the first block of a page on an OS-page boundary
+only in guarded builds and only for blocks larger than one OS page; any other
+block size that is a multiple of 4 KiB starts 4 KiB into the page. On a host
+with 16 KiB pages that leaves 16 KiB-multiple blocks 4 KiB-aligned. When the OS
+page size is at most `MI_PAGE_ALIGN / 4` (16 KiB), Rust starts every block size
+that is a multiple of the OS page size on an OS page, in every build, sizes
+singleton pages from that same start, and treats OS-page alignment of such
+sizes as natural in `mi_malloc_is_naturally_aligned`. Larger OS page sizes keep
+C's rules, including the guarded one, which the translation previously lacked.
+
+Compatibility: nothing changes on 4 KiB hosts, where C's 4 KiB rule already
+gives this layout. On 16 KiB hosts the first such block moves from 4 KiB to
+16 KiB into its page, page-aligned requests of page-multiple sizes are no
+longer over-allocated, and guard pages of guarded blocks fall on page
+boundaries. Covered by `prop_aligned_alloc_and_posix_memalign_contracts` and
+`prop_guarded_usable_size_and_realloc_safety`. No benchmark was run.
+
+### Large OS pages are reported unavailable outside Linux and Android (C: 2 MiB on every Unix)
+
+Fixed 2026-12-12. C sets `large_page_size` to 2 MiB on every Unix target. This
+crate requests large pages only through `MAP_HUGETLB`, on Linux and Android, so
+elsewhere the value promised something no allocation could deliver. It is now 0
+there: `_mi_os_large_page_size()` falls back to the OS page size,
+`_mi_os_canuse_large_page` is false, and large OS allocations are no longer
+aligned to 2 MiB. Linux and Android are unchanged. No benchmark was run.
+
+### Guarded blocks never count their guard page as usable (C: only with padding)
+
+Fixed 2026-12-12. Without `MI_PADDING` (a release build with `MI_GUARDED` but
+neither debug nor secure mode), C's `mi_page_usable_size_of` ignores its
+`is_guarded` argument, so `mi_usable_size` of a guarded block includes the
+protected guard page and `mi_realloc` may copy from it. Rust subtracts the guard
+page in every build. Builds with padding are unchanged. The case is exercised
+by `guarded_usable_size_excludes_guard_page_and_realloc_succeeds` and
+`prop_guarded_usable_size_and_realloc_safety` when run as
+`cargo test --release --features guarded`.
+
+### Thread-heap teardown does not block on the second list lock (C: claims the heap, then blocks)
+
+Fixed 2026-12-12. A thread heap is on its heap's list and its thread's list.
+Thread exit holds the thread's lock and needs the heap's; heap deletion holds
+the heap's and needs the thread's. C claims the thread heap by clearing its
+heap pointer and then blocks on the other lock. Rust try-locks the other lock
+before claiming and reports failure, and both callers, which already retried
+after releasing their own lock, retry. The outcome is the same and no thread
+waits for one list lock while holding the other; `heaps_delete_wait` counts the
+additional retries. Covered by
+`concurrent_heap_destroy_and_thread_exit_no_deadlock` and
+`prop_concurrent_heap_default_switching_and_destroy_no_deadlock`.
+
+### A declined abandoned-page claim restores the chunkmap bit (C: only the chunk bit)
+
+Fixed 2026-12-12. `mi_bitmap_try_find_and_claim` clears a bit, offers it to the
+claim callback, and sets it again when the callback declines. C sets only the
+chunk bit. A concurrent scan that found the chunk empty in between may have
+cleared its chunkmap bit, after which the restored bit is invisible to later
+scans and the abandoned page is not found for reclaim. Rust restores through
+`mi_bitmap_set`, which also sets the chunkmap bit. Covered by
+`prop_try_find_and_claim_visit_keeps_chunkmap_consistent`.
+
+### OS memory configuration is initialized on first use (C: at process initialization)
+
+Fixed 2026-12-12. In C, a query that runs before `_mi_os_init` sees the static
+defaults, including a 4 KiB page size. In Rust the first read of the
+configuration runs the one-time initialization, so `mi_good_size`, `mi_valloc`
+and `mi_pvalloc` use the host's page size however early they are called. Each
+configuration read costs one atomic load.
+
+### A thread in a subprocess without a main heap can exit (C: reads the missing heap)
+
+Fixed 2026-12-12. `_mi_thread_done` lowers the thread count on the main heap of
+the thread's subprocess, and a subprocess created by `mi_subproc_new` has none.
+Rust lowers it on the heap of the exiting thread heap instead, which is where
+thread initialization raised it. `mi_heap_main()` on such a thread still aborts
+in debug builds as in C (`scripts/check-subproc-heap-main-baseline.py`).
+Covered by `thread_in_custom_subprocess_exits_cleanly`.
+
+### macOS interposition closes the allocator from the zone's fork hooks (C: the hooks do nothing)
+
+Fixed 2026-12-12. C's zone leaves `force_lock` and `force_unlock` empty. This
+crate quiesces its locks around `fork` (see `docs/ffi-linking.md`), and under
+macOS interposition it does so from `force_lock`, `force_unlock` and
+`reinit_lock` rather than from `pthread_atfork` handlers. The interposition
+consumer in `tests/macos/interpose.c` forks while other threads allocate.

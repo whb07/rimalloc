@@ -10,11 +10,11 @@ use crate::mimalloc::{
 use crate::prim::mi_set_errno;
 use crate::types::{EINVAL, ENOMEM, EOVERFLOW};
 use core::ffi::CStr;
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_char, c_int, c_void};
 use core::{mem::size_of, ptr};
 
 unsafe extern "C" {
-    fn getenv(name: *const i8) -> *const i8;
+    fn getenv(name: *const c_char) -> *const c_char;
 }
 
 #[unsafe(no_mangle)]
@@ -193,7 +193,7 @@ pub unsafe extern "C" fn mi__expand(p: *mut c_void, newsize: usize) -> *mut c_vo
 /// `s` may be null or must point to a readable nul-terminated multibyte string.
 /// The returned pointer, when non-null, must be freed through mimalloc.
 pub unsafe extern "C" fn mi_mbsdup(s: *const u8) -> *mut u8 {
-    unsafe { mi_strdup(s.cast::<i8>()).cast::<u8>() }
+    unsafe { mi_strdup(s.cast::<c_char>()).cast::<u8>() }
 }
 
 #[unsafe(no_mangle)]
@@ -279,9 +279,9 @@ pub unsafe extern "C" fn mi_aligned_recalloc(
 /// `buf` and `size`, when non-null, must be valid for writing one value. `name`
 /// must point to a readable nul-terminated C string.
 pub unsafe extern "C" fn mi_dupenv_s(
-    buf: *mut *mut i8,
+    buf: *mut *mut c_char,
     size: *mut usize,
-    name: *const i8,
+    name: *const c_char,
 ) -> c_int {
     if !size.is_null() {
         unsafe { *size = 0 };

@@ -6755,13 +6755,14 @@ def main(argv: list[str] | None = None) -> int:
         compile_binary(cc, rust_json_bin, [json_capture, rust_lib], ["-DRUST_HELPER_CAPTURE"])
         compile_cxx_binary(cxx, c_cxx_new_handler_bin, [cxx_new_handler_capture, ROOT / "mimalloc-3.3.2/src/static.c"])
         compile_cxx_binary(cxx, rust_cxx_new_handler_bin, [cxx_new_handler_capture, rust_lib])
-        compile_cxx_binary(
-            cxx,
-            c_cxx_override_bin,
-            [cxx_override_capture, ROOT / "mimalloc-3.3.2/src/static.c"],
-            ["-DMI_MALLOC_OVERRIDE"],
-        )
-        compile_cxx_binary(cxx, rust_cxx_override_bin, [cxx_override_capture, rust_lib])
+        if sys.platform == "linux":
+            compile_cxx_binary(
+                cxx,
+                c_cxx_override_bin,
+                [cxx_override_capture, ROOT / "mimalloc-3.3.2/src/static.c"],
+                ["-DMI_MALLOC_OVERRIDE"],
+            )
+            compile_cxx_binary(cxx, rust_cxx_override_bin, [cxx_override_capture, rust_lib])
         compile_cxx_binary(cxx, c_cxx_stl_allocator_bin, [cxx_stl_allocator_capture, ROOT / "mimalloc-3.3.2/src/static.c"])
         compile_cxx_binary(cxx, rust_cxx_stl_allocator_bin, [cxx_stl_allocator_capture, rust_lib])
         compile_binary(cc, c_process_bin, [ROOT / "mimalloc-3.3.2/src/static.c", process_capture])
@@ -6805,13 +6806,14 @@ def main(argv: list[str] | None = None) -> int:
         compile_binary(cc, rust_randomized_bin, [randomized_capture, rust_lib])
         compile_binary(cc, c_huge_os_pages_bin, [ROOT / "mimalloc-3.3.2/src/static.c", huge_os_pages_capture])
         compile_binary(cc, rust_huge_os_pages_bin, [huge_os_pages_capture, rust_lib])
-        compile_binary(
-            cc,
-            c_redirect_static_bin,
-            [ROOT / "mimalloc-3.3.2/src/static.c", redirect_static_capture],
-            ["-DMI_MALLOC_OVERRIDE"],
-        )
-        compile_binary(cc, rust_redirect_static_bin, [redirect_static_capture, rust_lib])
+        if sys.platform == "linux":
+            compile_binary(
+                cc,
+                c_redirect_static_bin,
+                [ROOT / "mimalloc-3.3.2/src/static.c", redirect_static_capture],
+                ["-DMI_MALLOC_OVERRIDE"],
+            )
+            compile_binary(cc, rust_redirect_static_bin, [redirect_static_capture, rust_lib])
 
     if run_dynamic:
         rust_c_abi_shared = rust_c_abi_cdylib()
@@ -6882,14 +6884,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"C++ new-handler parity mismatch: {err}", file=sys.stderr)
         return 1
 
-    try:
-        c_cxx_override = parse_cxx_override_capture(run(c_cxx_override_bin))
-        rust_cxx_override = parse_cxx_override_capture(run(rust_cxx_override_bin))
-        if c_cxx_override != rust_cxx_override:
-            raise AssertionError(f"C={c_cxx_override} Rust={rust_cxx_override}")
-    except AssertionError as err:
-        print(f"C++ override parity mismatch: {err}", file=sys.stderr)
-        return 1
+    if sys.platform == "linux":
+        try:
+            c_cxx_override = parse_cxx_override_capture(run(c_cxx_override_bin))
+            rust_cxx_override = parse_cxx_override_capture(run(rust_cxx_override_bin))
+            if c_cxx_override != rust_cxx_override:
+                raise AssertionError(f"C={c_cxx_override} Rust={rust_cxx_override}")
+        except AssertionError as err:
+            print(f"C++ override parity mismatch: {err}", file=sys.stderr)
+            return 1
 
     try:
         c_cxx_stl_allocator = parse_cxx_stl_allocator_capture(run(c_cxx_stl_allocator_bin))
@@ -6998,11 +7001,12 @@ def main(argv: list[str] | None = None) -> int:
         print(rust_huge_os_pages, file=sys.stderr)
         return 1
 
-    try:
-        validate_static_redirect_capture(c_redirect_static_bin, rust_redirect_static_bin)
-    except AssertionError as err:
-        print(f"static redirection parity mismatch: {err}", file=sys.stderr)
-        return 1
+    if sys.platform == "linux":
+        try:
+            validate_static_redirect_capture(c_redirect_static_bin, rust_redirect_static_bin)
+        except AssertionError as err:
+            print(f"static redirection parity mismatch: {err}", file=sys.stderr)
+            return 1
 
     if run_dynamic:
         assert rust_c_abi_shared is not None
@@ -7033,7 +7037,10 @@ def main(argv: list[str] | None = None) -> int:
     print("ok: C and Rust mimalloc behavior smoke outputs match")
     print("ok: C and Rust mimalloc JSON schemas parse and match")
     print("ok: C and Rust mimalloc C++ new-handler behavior matches")
-    print("ok: C and Rust mimalloc C++ override behavior matches")
+    if sys.platform == "linux":
+        print("ok: C and Rust mimalloc C++ override behavior matches")
+    else:
+        print("skip: static C++ operator new override check (Linux-only; use scripts/check-macos-interpose.py on macOS)")
     print("ok: C and Rust mimalloc C++ STL allocator behavior matches")
     print("ok: C and Rust mimalloc process info is within tolerance")
     print("ok: C and Rust mimalloc environment option parsing matches")
@@ -7048,7 +7055,10 @@ def main(argv: list[str] | None = None) -> int:
     print("ok: C and Rust mimalloc page policy behavior matches")
     print("ok: C and Rust mimalloc seeded randomized allocation behavior matches")
     print("ok: C and Rust mimalloc huge OS page fallback behavior matches")
-    print("ok: C and Rust mimalloc static redirection behavior matches")
+    if sys.platform == "linux":
+        print("ok: C and Rust mimalloc static redirection behavior matches")
+    else:
+        print("skip: static ELF redirection check (Linux-only; use scripts/check-macos-interpose.py on macOS)")
     if run_dynamic:
         print("ok: C and Rust mimalloc dynamic redirection artifact modes match")
         print("ok: C and Rust mimalloc LD_PRELOAD show-stats shutdown behavior matches")

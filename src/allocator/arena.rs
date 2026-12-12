@@ -1593,10 +1593,21 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
     Some(pending)
 }
 
-fn mi_page_block_start(block_size: crate::core_types::BlockSize, os_align: bool) -> usize {
+unsafe fn mi_page_block_start(block_size: crate::core_types::BlockSize, os_align: bool) -> usize {
     let block_size = block_size.get();
     if os_align {
-        MI_PAGE_ALIGN
+        return MI_PAGE_ALIGN;
+    }
+    // SAFETY: allocator OS page configuration is initialized before fresh pages are laid out.
+    let os_page_size = unsafe { crate::os::_mi_os_page_size_typed().get() };
+    if block_size != 0
+        && block_size.is_multiple_of(os_page_size)
+        && (os_page_size <= MI_PAGE_ALIGN / 4
+            || (cfg!(feature = "guarded")
+                && os_page_size <= MI_PAGE_ALIGN
+                && block_size > os_page_size))
+    {
+        _mi_align_up(crate::internal::mi_page_info_size(), os_page_size)
     } else if crate::internal::_mi_is_power_of_two(block_size)
         && block_size <= MI_PAGE_MAX_START_BLOCK_ALIGN2
     {
@@ -1681,7 +1692,8 @@ unsafe fn mi_arenas_page_alloc_fresh(
     }
     if page.is_null() {
         page = slice_start.cast::<mi_page_t>();
-        block_start = mi_page_block_start(block_size, os_align);
+        // SAFETY: allocator OS page configuration is initialized and stable here.
+        block_start = unsafe { mi_page_block_start(block_size, os_align) };
     }
     if page_meta_is_separate {
         // SAFETY: the decoded arena range selected this live separate metadata
@@ -1967,11 +1979,8 @@ unsafe fn mi_arenas_page_singleton_alloc(
     let block_size_raw = block_size.get();
     let block_alignment_raw = block_alignment.get();
     let os_align = block_alignment_raw > MI_PAGE_MAX_OVERALLOC_ALIGN;
-    let info_size = if os_align {
-        MI_PAGE_ALIGN
-    } else {
-        crate::internal::mi_page_info_size()
-    };
+    // SAFETY: allocator OS page configuration is initialized and stable during singleton layout.
+    let info_size = unsafe { mi_page_block_start(block_size, os_align) };
     let Some(full_size) = info_size.checked_add(block_size_raw) else {
         mi_set_errno(ENOMEM);
         return None;

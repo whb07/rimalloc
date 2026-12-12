@@ -1,4 +1,4 @@
-use core::ffi::{c_uchar, c_void};
+use core::ffi::{c_char, c_uchar, c_void};
 use core::ptr;
 use std::ffi::CString;
 use std::os::raw::c_long;
@@ -150,7 +150,7 @@ fn realpath_export_matches_resolved_buffer_and_allocated_result_contracts() {
         let cwd = std::env::current_dir().expect("current dir");
         let cwd = CString::new(cwd.as_os_str().as_encoded_bytes()).expect("cwd has no nul");
 
-        let mut resolved = vec![0_i8; 4096];
+        let mut resolved = vec![0 as c_char; 4096];
         let p = mi_realpath(cwd.as_ptr(), resolved.as_mut_ptr());
         assert_eq!(p, resolved.as_mut_ptr());
 

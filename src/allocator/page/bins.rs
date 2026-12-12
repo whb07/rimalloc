@@ -99,10 +99,9 @@ pub(crate) fn mi_good_size_typed(
         let Ok(padded) = size.checked_padded() else {
             return crate::core_types::GoodSize::new(sz);
         };
-        crate::core_types::GoodSize::new(crate::internal::_mi_align_up(
-            padded.get(),
-            crate::internal::MI_OS_PAGE_SIZE,
-        ))
+        // SAFETY: OS page size is initialized at process startup or read via fallback.
+        let os_page_size = unsafe { crate::os::_mi_os_page_size_typed().get() };
+        crate::core_types::GoodSize::new(crate::internal::_mi_align_up(padded.get(), os_page_size))
     } else {
         crate::core_types::GoodSize::new(sz)
     }

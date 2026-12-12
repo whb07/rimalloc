@@ -278,14 +278,19 @@ impl ThreadHeapPtr {
         }
     }
 
-    /// The thread-local data (`tld`) of this thread-heap. `None` if the tld
-    /// field is null (should not happen for an initialized theap).
+    /// The thread-local data (`tld`) of this thread-heap, loaded with acquire
+    /// ordering so concurrent teardown (`set_tld(None)`) is race-free.
     ///
     /// # Safety
     /// `self` must point to a valid `mi_theap_t`.
     #[inline]
     pub(crate) unsafe fn tld(self) -> Option<TldPtr> {
-        let raw = unsafe { (*self.as_ptr()).tld };
+        let raw = unsafe {
+            crate::core_types::AtomicPtrField::from_raw(core::ptr::addr_of_mut!(
+                (*self.as_ptr()).tld
+            ))
+            .load(crate::core_types::MemoryOrder::Acquire)
+        };
         if raw.is_null() {
             None
         } else {

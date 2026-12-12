@@ -11,7 +11,6 @@ use crate::allocator::alloc::{
     _mi_theap_malloc_guarded, _mi_theap_malloc_zero, _mi_theap_malloc_zero_ex,
     calloc_request_or_report,
 };
-#[cfg(not(mi_c_malloc_fast))]
 use crate::allocator::free::_mi_padding_shrink;
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::page::{
@@ -38,34 +37,6 @@ pub use thread_heap::{
     mi_theap_zalloc_aligned_at,
 };
 pub(crate) use thread_heap::{mi_theap_calloc_aligned_at_req, mi_theap_malloc_zero_aligned_at_req};
-
-#[cfg(mi_c_malloc_fast)]
-#[inline(always)]
-unsafe fn mi_padding_shrink_call(
-    page: *const crate::types::mi_page_t,
-    block: *const mi_block_t,
-    min_size: usize,
-) {
-    unsafe {
-        core::arch::asm!(
-            "call _mi_padding_shrink",
-            in("rdi") page,
-            in("rsi") block,
-            in("rdx") min_size,
-            clobber_abi("C"),
-        );
-    }
-}
-
-#[cfg(not(mi_c_malloc_fast))]
-#[inline(always)]
-unsafe fn mi_padding_shrink_call(
-    page: *const crate::types::mi_page_t,
-    block: *const mi_block_t,
-    min_size: usize,
-) {
-    unsafe { _mi_padding_shrink(page, block, min_size) };
-}
 
 /// Whether plain `malloc` of `size` bytes is aligned to `alignment`.
 ///
@@ -296,7 +267,7 @@ unsafe fn mi_theap_malloc_zero_aligned_at_overalloc(
                 crate::core_types::BlockTag::write_aligned_to(block);
             }
         }
-        unsafe { mi_padding_shrink_call(page, p.cast::<mi_block_t>(), adjust + size) };
+        unsafe { _mi_padding_shrink(page, p.cast::<mi_block_t>(), adjust + size) };
     }
 
     crate::internal::mi_assert_internal!(
@@ -386,18 +357,13 @@ pub unsafe extern "C" fn mi_malloc_aligned(size: usize, alignment: usize) -> *mu
 }
 
 #[cfg(mi_c_malloc_fast)]
-#[unsafe(naked)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mi_malloc_aligned(_size: usize, _alignment: usize) -> *mut c_void {
-    core::arch::naked_asm!(
-        "endbr64",
-        "mov rax, qword ptr [rip + __rimalloc_tls_v1@GOTTPOFF]",
-        "mov rdx, rsi",
-        "mov rsi, rdi",
-        "mov rdi, qword ptr fs:[rax]",
-        "jmp {target}",
-        target = sym mi_theap_malloc_aligned,
-    );
+unsafe extern "C" {
+    /// Defined with the C ABI entry stubs in the fast C override build.
+    ///
+    /// # Safety
+    /// `alignment` must be valid for aligned allocation. Returned memory must be released through
+    /// this allocator.
+    pub fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut c_void;
 }
 
 /// # Safety

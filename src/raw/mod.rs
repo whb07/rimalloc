@@ -52,6 +52,8 @@
 #![allow(unused_imports)]
 #![deny(clippy::must_use_candidate)]
 
+#[cfg(mi_c_malloc_fast)]
+mod fast_override;
 pub(crate) mod macros;
 pub(crate) mod posix;
 

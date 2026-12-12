@@ -151,7 +151,7 @@ def backend_modules_used(text: str) -> set[str]:
 PLATFORM_LAYER = ("src/pal/", "src/platform/")
 # Tier C: C ABI symbol aliases and fast-override assembly. `src/lib.rs` holds
 # the supported-target gate.
-TIER_C = {"src/raw/macros.rs"}
+TIER_C = {"src/raw/macros.rs", "src/raw/fast_override.rs"}
 SEAM_EXEMPT = TIER_C | {"src/lib.rs"}
 MIRI_THREAD_LOCAL = "src/pal/tls/std_tls.rs"
 

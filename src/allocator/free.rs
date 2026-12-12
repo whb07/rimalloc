@@ -40,38 +40,15 @@ use crate::types::{
 use abandoned::collect_after_remote_free;
 
 #[cfg(mi_c_malloc_fast)]
-core::arch::global_asm!(
-    ".hidden _mi_padding_shrink",
-    ".type _mi_padding_shrink,@function",
-    "_mi_padding_shrink:",
-    "ret",
-    ".size _mi_padding_shrink, .-_mi_padding_shrink",
-);
-
-#[cfg(mi_c_malloc_fast)]
-core::arch::global_asm!(
-    ".globl mi_free_size",
-    ".type mi_free_size,@function",
-    ".p2align 4",
-    "mi_free_size:",
-    "endbr64",
-    "jmp mi_free",
-    ".size mi_free_size, .-mi_free_size",
-    ".globl mi_free_size_aligned",
-    ".type mi_free_size_aligned,@function",
-    ".p2align 4",
-    "mi_free_size_aligned:",
-    "endbr64",
-    "jmp mi_free_size",
-    ".size mi_free_size_aligned, .-mi_free_size_aligned",
-    ".globl mi_free_aligned",
-    ".type mi_free_aligned,@function",
-    ".p2align 4",
-    "mi_free_aligned:",
-    "endbr64",
-    "jmp mi_free",
-    ".size mi_free_aligned, .-mi_free_aligned",
-);
+unsafe extern "C" {
+    /// The fast C override build never pads, so its `_mi_padding_shrink` is an
+    /// empty function defined with the C ABI entry stubs.
+    pub(crate) fn _mi_padding_shrink(
+        page: *const mi_page_t,
+        block: *const mi_block_t,
+        min_size: usize,
+    );
+}
 
 /// # Safety
 /// - Pointer validity: `page` must be non-null and point to live initialized

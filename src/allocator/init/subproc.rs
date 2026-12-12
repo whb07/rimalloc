@@ -191,7 +191,7 @@ fn current_typed() -> BorrowedSubproc {
     // thread default slot. A nonnull value was published through the validated
     // default-theap path; thread teardown replaces that slot with the static
     // empty sentinel before releasing any live thread-heap or TLD backing.
-    let theap = unsafe { crate::platform::_mi_theap_default_raw() };
+    let theap = unsafe { crate::allocator::init::_mi_theap_default_raw() };
     let subproc = if theap.is_null() {
         main_typed().ptr()
     } else {
@@ -232,7 +232,7 @@ pub(super) fn heap_main() -> *mut mi_heap_t {
     // SAFETY: every TLS backend only reads the allocator-controlled current-
     // thread default slot. A nonnull value is live current-thread metadata or
     // the static empty sentinel, with an initialized TLD header while published.
-    let theap = unsafe { crate::platform::_mi_theap_default_raw() };
+    let theap = unsafe { crate::allocator::init::_mi_theap_default_raw() };
     let subproc = if theap.is_null() {
         main_addr()
     } else {

@@ -52,15 +52,8 @@ REJECTED_TARGETS = [
 # Rows that do not build yet. Each phase of PAL_SPEC.md section 11 removes the
 # rows it fixes; the table is done when this set is empty.
 PENDING: set[tuple[str, tuple[str, ...]]] = {
-    ("x86_64-unknown-linux-musl", NO_FEATURES),
-    ("riscv64gc-unknown-linux-gnu", NO_FEATURES),
     *[(target, NO_FEATURES) for target in FREESTANDING_GATED],
-    *[
-        (target, features)
-        for target in HOSTED_PORTED
-        if target != "riscv64gc-unknown-linux-gnu"
-        for features in (NO_FEATURES, STD)
-    ],
+    *[(target, features) for target in HOSTED_PORTED for features in (NO_FEATURES, STD)],
 }
 
 

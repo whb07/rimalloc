@@ -25,11 +25,8 @@ use crate::internal::{
     MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED, mi_theap_is_initialized,
 };
 use crate::prim::mi_os_mem_config_t;
-use crate::prim::{
-    _mi_prim_alloc, _mi_prim_alloc_huge_os_pages, _mi_prim_commit, _mi_prim_decommit,
-    _mi_prim_free, _mi_prim_mem_init, _mi_prim_numa_node, _mi_prim_numa_node_count,
-    _mi_prim_protect, _mi_prim_reset, _mi_prim_reuse, _mi_theap_default,
-};
+use crate::prim::{_mi_prim_alloc, _mi_prim_alloc_huge_os_pages, _mi_prim_commit, _mi_prim_decommit, _mi_prim_free, _mi_prim_mem_init, _mi_prim_numa_node, _mi_prim_numa_node_count, _mi_prim_protect, _mi_prim_reset, _mi_prim_reuse};
+use crate::allocator::init::{_mi_theap_default};
 use crate::types::{
     MI_MAX_ARENAS, mi_arena_t, mi_commit_fun_t, mi_heap_t, mi_page_t, mi_subproc_t,
 };

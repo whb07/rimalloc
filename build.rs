@@ -169,40 +169,6 @@ fn compile_macos_interpose() {
     println!("cargo:rustc-link-lib=static:+whole-archive=rimalloc_macos_interpose");
 }
 
-fn compile_tls_shim() {
-    let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
-    let tls_obj = out_dir.join("tls_shim.o");
-    let recurse_obj = out_dir.join("tls_recurse_shim.o");
-    let lib = out_dir.join("librimalloc_tls_shim.a");
-
-    let mut tls_cc = target_compiler("CC", "cc");
-    tls_cc
-        .arg("-c")
-        .arg("src/tls_shim.c")
-        .arg("-o")
-        .arg(&tls_obj)
-        .arg("-O3")
-        .arg("-fPIC");
-    run_tool("TLS shim compiler", "CC", &mut tls_cc);
-
-    let mut recurse_cc = target_compiler("CC", "cc");
-    recurse_cc
-        .arg("-c")
-        .arg("src/tls_recurse_shim.c")
-        .arg("-o")
-        .arg(&recurse_obj)
-        .arg("-O3")
-        .arg("-fPIC");
-    run_tool("TLS recurse shim compiler", "CC", &mut recurse_cc);
-
-    let mut ar = Command::new(tool_from_env("AR", "ar"));
-    ar.arg("crs").arg(&lib).arg(&tls_obj).arg(&recurse_obj);
-    run_tool("TLS shim archiver", "AR", &mut ar);
-
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=rimalloc_tls_shim");
-}
-
 fn without_c_comments(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -334,10 +300,6 @@ fn target_supports_cxx_shim(target_os: &str) -> bool {
     !matches!(target_os, "emscripten" | "wasi")
 }
 
-fn target_supports_tls_shim(target_os: &str) -> bool {
-    target_os == "linux"
-}
-
 fn feature_enabled(name: &str) -> bool {
     env::var_os(format!("CARGO_FEATURE_{name}")).is_some()
 }
@@ -348,9 +310,7 @@ fn main() {
     let profile = required_env("PROFILE");
     let c_abi = feature_enabled("C_ABI") || feature_enabled("INTERPOSE");
     let cxx_overrides = feature_enabled("CXX_OVERRIDES") || feature_enabled("INTERPOSE");
-    let tls_shim = feature_enabled("TLS_SHIM") || feature_enabled("INTERPOSE");
     let interpose = feature_enabled("INTERPOSE");
-    let std = feature_enabled("STD");
     let macos_interpose = target_os == "macos" && interpose;
     // Unix C and Itanium C++ allocator names exported from Rust. Mach-O
     // two-level namespaces bind such definitions only to the defining image's
@@ -372,14 +332,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/track_shim.c");
     println!("cargo:rerun-if-changed=src/macos_interpose.c");
     println!("cargo:rerun-if-changed=src/cxx_new_shim.cpp");
-    println!("cargo:rerun-if-changed=src/tls_shim.c");
-    println!("cargo:rerun-if-changed=src/tls_recurse_shim.c");
     for header in PUBLIC_HEADERS {
         println!("cargo:rerun-if-changed={header}");
     }
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_C_ABI");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_CXX_OVERRIDES");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TLS_SHIM");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_INTERPOSE");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TRACK_VALGRIND");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TRACK_ASAN");
@@ -416,12 +373,6 @@ fn main() {
         }
         if default_fast_override {
             println!("cargo:rustc-cfg=mi_c_malloc_fast");
-        }
-        let needs_c_tls_shim = tls_shim || !std;
-        if needs_c_tls_shim && target_supports_tls_shim(&target_os) {
-            compile_tls_shim();
-        } else if needs_c_tls_shim {
-            println!("cargo:warning=skipping TLS shim on unsupported target_os={target_os}");
         }
     }
     if macos_interpose {

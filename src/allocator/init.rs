@@ -32,27 +32,9 @@ use crate::types::{
     mi_heap_visit_fun, mi_page_queue_t, mi_page_t, mi_random_ctx_t, mi_subproc_id_t, mi_subproc_t,
     mi_theap_t, mi_thread_local_t, mi_threadid_t, mi_tld_t,
 };
-#[cfg(any(
-    miri,
-    not(any(
-        all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")),
-        all(target_os = "linux", target_arch = "aarch64"),
-        all(
-            target_os = "macos",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        )
-    ))
-))]
-pub(crate) use tls::fallback_thread_id;
-#[cfg(any(
-    windows,
-    target_os = "macos",
-    target_os = "openbsd",
-    target_os = "android"
-))]
 pub(crate) use tls::{
-    _mi_theap_cached_expansion_slot, _mi_theap_cached_key, _mi_theap_cached_slot,
-    _mi_theap_default_expansion_slot, _mi_theap_default_key, _mi_theap_default_slot,
+    _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek, _mi_theap_default,
+    _mi_theap_default_raw, _mi_thread_is_initialized, MI_THEAP_INITASNULL,
 };
 pub(crate) use tls::{mi_theap_main_tls_peek, mi_theap_main_tls_set};
 
@@ -833,7 +815,7 @@ unsafe fn mi_process_init_inner() {
             let _ = crate::allocator::page_map::_mi_page_map_init();
             crate::prim::_mi_prim_thread_init_auto_done();
             _mi_theap_default_set(ptr::addr_of_mut!(theap_main));
-            if !crate::prim::_mi_thread_is_initialized() && !thread::init_default().is_null() {
+            if !crate::allocator::init::_mi_thread_is_initialized() && !thread::init_default().is_null() {
                 let heap = mi_heap_main();
                 if !heap.is_null() {
                     __mi_stat_increase_mt(
@@ -851,7 +833,6 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
     OS_PRELOADING.store(false, Ordering::Relaxed);
     unsafe { mi_process_init_inner() };
     mi_heap_main_init();
-    tls::mi_tls_slots_init();
     if OPTIONS_POST_INIT_STATE
         .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
@@ -947,7 +928,6 @@ pub unsafe extern "C" fn mi_process_done() {
                 ptr::null_mut(),
             );
         }
-        tls::mi_tls_slots_done();
         _mi_allocator_done();
         OS_PRELOADING.store(true, Ordering::Relaxed);
     }

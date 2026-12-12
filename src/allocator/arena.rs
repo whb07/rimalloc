@@ -60,7 +60,8 @@ use crate::os::{
     _mi_os_alloc_aligned, _mi_os_alloc_aligned_at_offset, _mi_os_alloc_huge_os_pages,
     _mi_os_minimal_purge_size, _mi_os_numa_node_count,
 };
-use crate::prim::{_mi_page_associated_theap_peek, mi_set_errno};
+use crate::prim::{mi_set_errno};
+use crate::allocator::init::{_mi_page_associated_theap_peek};
 use crate::types::{
     ENOMEM, MI_ARENA_MAX_SIZE, MI_ARENA_MIN_OBJ_SIZE, MI_BIN_COUNT, MI_ENABLE_LARGE_PAGES,
     MI_MAX_ARENAS, MI_PAGE_ALIGN, MI_PAGE_MAX_OVERALLOC_ALIGN, MI_PAGE_MAX_START_BLOCK_ALIGN2,

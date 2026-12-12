@@ -29,7 +29,8 @@ use crate::internal::{
     mi_page_usable_block_size, mi_theap_is_initialized,
 };
 use crate::mimalloc::mi_free;
-use crate::prim::{__mi_theap_empty, _mi_theap_default};
+use crate::prim::{__mi_theap_empty};
+use crate::allocator::init::{_mi_theap_default};
 #[cfg(not(any(target_os = "macos", windows)))]
 use crate::random::_mi_random_init;
 use crate::random::{_mi_random_next, _mi_random_split};

@@ -1,437 +1,163 @@
-//! Thread identity and thread-heap TLS association backends.
+//! Thread identity and the calling thread's heap slots, on the PAL `Tls`
+//! contract.
 
-#[cfg(any(
-    miri,
-    all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
-    not(any(target_os = "linux", target_os = "macos"))
-))]
-use core::cell::Cell;
-use core::ffi::c_void;
 use core::ptr;
 
-#[cfg(any(windows, target_os = "openbsd", target_os = "android"))]
-use crate::allocator::options::_mi_error_message_fmt;
+use crate::allocator::heap::{_mi_heap_theap_get_or_init, _mi_heap_theap_get_peek};
 use crate::allocator::thread_heap::{_mi_theap_incref_typed, mi_theap_decref_inline};
-use crate::internal::atomic::{mi_atomic_do_once_enter, mi_atomic_once_s, mi_atomic_once_t};
-use crate::internal::bits::MI_SIZE_SIZE;
-#[cfg(windows)]
-use crate::platform::MI_TLS_EXPANSION_SLOT;
-#[cfg(windows)]
-use crate::types::EFAULT;
-#[cfg(any(windows, target_os = "openbsd", target_os = "android"))]
-use crate::types::Errno;
-use crate::types::{ThreadHeapLocal, ThreadHeapPtr, ThreadId};
-use crate::types::{mi_theap_t, mi_thread_local_t, mi_threadid_t};
+use crate::pal::{self, ThreadSlot};
+use crate::platform::__mi_theap_empty;
+use crate::types::{MI_THREADID_ABANDONED_MAPPED, mi_heap_t, mi_theap_t, mi_threadid_t};
+use crate::types::{PagePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadId};
 
-const MI_TLS_DIRECT_SLOTS: usize = 64;
-const MI_TLS_EXPANSION_SLOTS: usize = 1024;
-const MI_TLS_DIRECT_FIRST: usize = if MI_SIZE_SIZE == 4 {
-    0x0E10 / MI_SIZE_SIZE
-} else {
-    0x1480 / MI_SIZE_SIZE
-};
-const MI_TLS_INITIAL_SLOT: usize = 5;
-const TLS_OUT_OF_INDEXES: u32 = u32::MAX;
+/// True if the thread-heap slots start null instead of at the empty-heap
+/// sentinel, so readers of the raw slots must handle null.
+pub const MI_THEAP_INITASNULL: bool = pal::TLS_INIT_AS_NULL;
 
-pub(crate) static mut _mi_theap_default_slot: usize = MI_TLS_INITIAL_SLOT;
-pub(crate) static mut _mi_theap_default_expansion_slot: usize = 0;
-pub(crate) static mut _mi_theap_cached_slot: usize = MI_TLS_INITIAL_SLOT;
-pub(crate) static mut _mi_theap_cached_expansion_slot: usize = 0;
-
-#[cfg(windows)]
-static mut mi_tls_raw_index_default: u32 = TLS_OUT_OF_INDEXES;
-#[cfg(windows)]
-static mut mi_tls_raw_index_cached: u32 = TLS_OUT_OF_INDEXES;
-
-pub(crate) static mut _mi_theap_default_key: mi_thread_local_t = 0;
-pub(crate) static mut _mi_theap_cached_key: mi_thread_local_t = 0;
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) static mut __mi_theap_main: *mut mi_theap_t = ptr::null_mut();
-
-#[cfg(any(
-    miri,
-    all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
-    not(any(target_os = "linux", target_os = "macos"))
-))]
-std::thread_local! {
-    static THEAP_MAIN: Cell<*mut mi_theap_t> = const { Cell::new(ptr::null_mut()) };
-}
-
-#[cfg(all(not(miri), target_os = "macos"))]
-static THEAP_MAIN_SLOT: crate::platform::DarwinPthreadSlot =
-    crate::platform::DarwinPthreadSlot::new();
-
-#[cfg(all(target_os = "linux", any(feature = "tls-shim", not(feature = "std"))))]
-unsafe extern "C" {
-    fn _mi_tls_theap_main_get() -> *mut mi_theap_t;
-    #[link_name = "_mi_tls_theap_main_set"]
-    fn _mi_tls_theap_main_set_raw(theap: *mut c_void);
-}
-
-#[cfg(all(target_os = "linux", any(feature = "tls-shim", not(feature = "std"))))]
+/// # Safety
+///
+/// Reads the current thread's raw default thread heap slot. The caller must
+/// tolerate a null result. A nonnull value is allocator-published live
+/// current-thread metadata or the static empty sentinel; both have a readable,
+/// initialized TLD pointer/header while published. Reading fields that require
+/// an initialized heap still requires validating that the value is not the
+/// empty sentinel, and the raw result does not extend any metadata lifetime.
 #[inline(always)]
-unsafe fn _mi_tls_theap_main_set(theap: Option<ThreadHeapPtr>) {
-    let theap = theap
-        .map(ThreadHeapPtr::as_ptr)
-        .unwrap_or(ptr::null_mut())
-        .cast();
-    unsafe { _mi_tls_theap_main_set_raw(theap) };
+pub unsafe fn _mi_theap_default_raw() -> *mut mi_theap_t {
+    pal::tls_get::<{ ThreadSlot::THEAP_DEFAULT }>().cast()
 }
 
-#[cfg(all(
-    not(miri),
-    target_os = "linux",
-    any(feature = "tls-shim", not(feature = "std")),
-    target_arch = "x86_64",
-    not(target_env = "musl")
-))]
-#[inline(always)]
-unsafe fn mi_linux_x64_theap_main_get() -> *mut mi_theap_t {
-    let theap: *mut mi_theap_t;
-    unsafe {
-        core::arch::asm!(
-            "mov {tls_offset}, qword ptr [rip + __mi_theap_main@GOTTPOFF]",
-            "mov {theap}, qword ptr fs:[{tls_offset}]",
-            tls_offset = lateout(reg) _,
-            theap = lateout(reg) theap,
-            options(nostack, preserves_flags, readonly),
-        );
+/// # Safety
+///
+/// Returns the current thread's default thread heap or the empty sentinel. The
+/// caller must treat the returned pointer as allocator-owned thread-local state.
+#[inline]
+pub unsafe fn _mi_theap_default() -> *mut mi_theap_t {
+    let theap = unsafe { _mi_theap_default_raw() };
+    if MI_THEAP_INITASNULL && theap.is_null() {
+        __mi_theap_empty()
+    } else {
+        theap
     }
-    theap
 }
 
-#[cfg(all(
-    not(miri),
-    target_os = "linux",
-    any(feature = "tls-shim", not(feature = "std")),
-    target_arch = "x86_64",
-    not(target_env = "musl")
-))]
-#[inline(always)]
-unsafe fn mi_linux_x64_theap_main_set(theap: Option<ThreadHeapPtr>) {
-    let theap = theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
-    unsafe {
-        core::arch::asm!(
-            "mov {tls_offset}, qword ptr [rip + __mi_theap_main@GOTTPOFF]",
-            "mov qword ptr fs:[{tls_offset}], {theap}",
-            tls_offset = out(reg) _,
-            theap = in(reg) theap,
-            options(nostack, preserves_flags),
-        );
+/// # Safety
+///
+/// Returns the current thread's cached thread heap: null or a heap when
+/// `MI_THEAP_INITASNULL`, otherwise a heap or the empty sentinel. The caller
+/// must treat the returned pointer as allocator-owned thread-local state.
+#[inline]
+pub unsafe fn _mi_theap_cached() -> *mut mi_theap_t {
+    pal::tls_get::<{ ThreadSlot::THEAP_CACHED }>().cast()
+}
+
+/// # Safety
+///
+/// Must be called only after primitive TLS access is valid for the current
+/// thread.
+#[inline]
+pub unsafe fn _mi_thread_is_initialized() -> bool {
+    let theap = unsafe { _mi_theap_default() };
+    !theap.is_null() && unsafe { crate::internal::mi_theap_is_initialized(theap) }
+}
+
+/// # Safety
+///
+/// `heap` must be null or point to a heap object managed by this allocator.
+#[inline]
+pub unsafe fn _mi_heap_theap(heap: *const mi_heap_t) -> *mut mi_theap_t {
+    let theap = unsafe { _mi_theap_cached() };
+    if !theap.is_null() && unsafe { crate::internal::_mi_theap_heap(theap) } == heap.cast_mut() {
+        return theap;
     }
+    unsafe { _mi_heap_theap_get_or_init(heap) }
+}
+
+/// # Safety
+///
+/// `heap` must be null or point to a heap object managed by this allocator.
+#[inline]
+pub unsafe fn _mi_heap_theap_peek(heap: *const mi_heap_t) -> *mut mi_theap_t {
+    let theap = unsafe { _mi_theap_cached() };
+    if !theap.is_null() && unsafe { crate::internal::_mi_theap_heap(theap) } == heap.cast_mut() {
+        return theap;
+    }
+    unsafe { _mi_heap_theap_get_peek(heap) }
+}
+
+/// # Safety
+///
+/// `page` must point to a valid page object managed by this allocator.
+#[inline]
+pub(crate) unsafe fn _mi_page_associated_theap_peek(page: PagePtr) -> Option<ThreadHeapPtr> {
+    let page = page.as_ptr();
+    let heap = unsafe { (*page).heap };
+    let theap = if heap.is_null() {
+        mi_theap_main_tls_peek()
+    } else {
+        unsafe { _mi_heap_theap_peek(heap) }
+    };
+    crate::internal::mi_assert_internal!(
+        theap.is_null()
+            || crate::allocator::init::_mi_thread_id() == unsafe { (*(*theap).tld).thread_id }
+    );
+    ThreadHeapPtr::new(theap)
 }
 
 #[inline]
 pub(crate) fn mi_theap_main_tls_peek() -> *mut mi_theap_t {
-    #[cfg(any(
-        miri,
-        all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
-        not(any(target_os = "linux", target_os = "macos"))
-    ))]
-    {
-        THEAP_MAIN.with(Cell::get)
-    }
-    #[cfg(all(
-        not(miri),
-        target_os = "linux",
-        any(feature = "tls-shim", not(feature = "std")),
-        target_arch = "x86_64",
-        not(target_env = "musl")
-    ))]
-    unsafe {
-        mi_linux_x64_theap_main_get()
-    }
-    #[cfg(all(
-        not(miri),
-        target_os = "linux",
-        any(feature = "tls-shim", not(feature = "std")),
-        not(all(target_arch = "x86_64", not(target_env = "musl")))
-    ))]
-    unsafe {
-        _mi_tls_theap_main_get()
-    }
-    #[cfg(all(not(miri), target_os = "macos"))]
-    {
-        if crate::platform::MI_TLS_MODEL_FIXED_SLOT {
-            // SAFETY: reads the current thread's Darwin TSD default-heap slot.
-            let default = unsafe { crate::platform::_mi_theap_default_raw() };
-            if !default.is_null()
-                // SAFETY: slot holds null, the static empty sentinel, or a live
-                // current-thread heap whose header/heap pointer is valid.
-                && unsafe { crate::internal::mi_theap_is_initialized(default) }
-                && unsafe {
-                    crate::allocator::init::_mi_is_heap_main(crate::internal::_mi_theap_heap(
-                        default,
-                    ))
-                }
-            {
-                return default;
+    if pal::TLS_LAZY_COLD_SLOTS {
+        // The default slot is cheaper than a lazy cold slot and usually holds
+        // the main heap's thread heap already.
+        // SAFETY: reads the current thread's default-heap slot.
+        let default = unsafe { _mi_theap_default_raw() };
+        if !default.is_null()
+            // SAFETY: the slot holds null, the static empty sentinel, or a live
+            // current-thread heap whose header and heap pointer are valid.
+            && unsafe { crate::internal::mi_theap_is_initialized(default) }
+            && unsafe {
+                crate::allocator::init::_mi_is_heap_main(crate::internal::_mi_theap_heap(default))
             }
+        {
+            return default;
         }
-        THEAP_MAIN_SLOT.get().cast::<mi_theap_t>()
     }
+    pal::tls_get::<{ ThreadSlot::THEAP_MAIN }>().cast()
 }
 
 #[inline]
 pub(crate) fn mi_theap_main_tls_set(theap: Option<ThreadHeapPtr>) {
-    #[cfg(any(
-        miri,
-        all(target_os = "linux", feature = "std", not(feature = "tls-shim")),
-        not(any(target_os = "linux", target_os = "macos"))
-    ))]
+    let theap = theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr);
+    if pal::TLS_LAZY_COLD_SLOTS
+        && !pal::tls_slot_exists::<{ ThreadSlot::THEAP_MAIN }>()
+        // Nothing to clear, or `mi_theap_main_tls_peek` finds it in the
+        // default slot: leave the cold slot uncreated.
+        // SAFETY: reads the current thread's default-heap slot.
+        && (theap.is_null() || ptr::eq(unsafe { _mi_theap_default_raw() }, theap))
     {
-        let theap = theap.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
-        THEAP_MAIN.with(|slot| slot.set(theap));
+        return;
     }
-    #[cfg(all(
-        not(miri),
-        target_os = "linux",
-        any(feature = "tls-shim", not(feature = "std")),
-        target_arch = "x86_64",
-        not(target_env = "musl")
-    ))]
-    unsafe {
-        mi_linux_x64_theap_main_set(theap);
-    }
-    #[cfg(all(
-        not(miri),
-        target_os = "linux",
-        any(feature = "tls-shim", not(feature = "std")),
-        not(all(target_arch = "x86_64", not(target_env = "musl")))
-    ))]
-    unsafe {
-        _mi_tls_theap_main_set(theap);
-    }
-    #[cfg(all(not(miri), target_os = "macos"))]
-    {
-        let theap_raw = theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr);
-        if crate::platform::MI_TLS_MODEL_FIXED_SLOT && !THEAP_MAIN_SLOT.is_initialized() {
-            if theap_raw.is_null() {
-                return;
-            }
-            // SAFETY: reads Darwin TSD slot 108 directly.
-            let default = unsafe { crate::platform::_mi_theap_default_raw() };
-            if ptr::eq(default, theap_raw) {
-                return;
-            }
-        }
-        THEAP_MAIN_SLOT.set(theap_raw.cast());
-    }
-}
-
-#[inline]
-#[cfg(any(
-    miri,
-    not(any(
-        all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")),
-        all(target_os = "linux", target_arch = "aarch64"),
-        all(
-            target_os = "macos",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        )
-    ))
-))]
-pub(crate) fn fallback_thread_id() -> mi_threadid_t {
-    use core::cell::Cell;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT_THREAD_ID: AtomicUsize = AtomicUsize::new(8);
-    std::thread_local! {
-        static THREAD_ID: Cell<usize> = const { Cell::new(0) };
-    }
-
-    THREAD_ID.with(|slot| {
-        let tid = slot.get();
-        if tid != 0 {
-            tid
-        } else {
-            let tid = NEXT_THREAD_ID.fetch_add(4, Ordering::Relaxed);
-            slot.set(tid);
-            tid
-        }
-    })
+    pal::tls_set::<{ ThreadSlot::THEAP_MAIN }>(theap.cast());
 }
 
 #[inline]
 pub(super) fn current_thread_id() -> mi_threadid_t {
-    crate::platform::_mi_prim_thread_id()
-}
-
-#[cfg(any(target_os = "openbsd", target_os = "android"))]
-unsafe extern "C" {
-    fn pthread_key_delete(key: mi_thread_local_t) -> i32;
-}
-
-#[cfg(windows)]
-unsafe extern "system" {
-    fn TlsAlloc() -> u32;
-    fn TlsFree(dw_tls_index: u32) -> i32;
-    fn TlsSetValue(dw_tls_index: u32, lp_tls_value: *mut c_void) -> i32;
-}
-
-#[cfg(windows)]
-unsafe fn mi_win_tls_slot_alloc(
-    slot: *mut usize,
-    extended: *mut usize,
-    raw_index: *mut u32,
-) -> bool {
-    let index = unsafe { TlsAlloc() };
-    unsafe { raw_index.write(index) };
-    if index == TLS_OUT_OF_INDEXES {
-        unsafe {
-            extended.write(0);
-            slot.write(0);
-        }
-        false
-    } else if usize::try_from(index)
-        .ok()
-        .is_some_and(|i| i < MI_TLS_DIRECT_SLOTS)
-    {
-        unsafe {
-            extended.write(0);
-            slot.write(index as usize + MI_TLS_DIRECT_FIRST);
-        }
-        true
-    } else if usize::try_from(index)
-        .ok()
-        .is_some_and(|i| i < MI_TLS_DIRECT_SLOTS + MI_TLS_EXPANSION_SLOTS - 1)
-    {
-        unsafe {
-            extended.write(index as usize - MI_TLS_DIRECT_SLOTS);
-            slot.write(MI_TLS_EXPANSION_SLOT);
-        }
-        true
-    } else {
-        unsafe {
-            _mi_error_message_fmt(
-                Errno::EFAULT,
-                format_args!("returned tls index was too high ({})\n", index),
-            );
-            let _ = TlsFree(index);
-            raw_index.write(TLS_OUT_OF_INDEXES);
-            extended.write(0);
-            slot.write(0);
-        }
-        false
-    }
-}
-
-#[cfg(windows)]
-unsafe fn mi_win_tls_slot_free(raw_index: *mut u32) {
-    let index = unsafe { raw_index.read() };
-    if index != TLS_OUT_OF_INDEXES {
-        unsafe {
-            let _ = TlsFree(index);
-            raw_index.write(TLS_OUT_OF_INDEXES);
-        }
-    }
-}
-
-#[cfg(windows)]
-unsafe fn mi_win_tls_slot_set(slot: usize, extended_slot: usize, value: *mut c_void) {
-    crate::internal::mi_assert_internal!(
-        (slot >= MI_TLS_DIRECT_FIRST && slot < MI_TLS_DIRECT_FIRST + MI_TLS_DIRECT_SLOTS)
-            || slot == MI_TLS_EXPANSION_SLOT
-    );
-    if slot < MI_TLS_DIRECT_FIRST + MI_TLS_DIRECT_SLOTS {
-        crate::platform::mi_prim_tls_slot_set(slot, value);
-    } else {
-        crate::internal::mi_assert_internal!(extended_slot < MI_TLS_EXPANSION_SLOTS);
-        let _ = unsafe { TlsSetValue((extended_slot + MI_TLS_DIRECT_SLOTS) as u32, value) };
-    }
-}
-
-#[cfg(not(windows))]
-unsafe fn mi_win_tls_slot_set(_slot: usize, _extended_slot: usize, _value: *mut c_void) {}
-
-#[cfg(any(target_os = "openbsd", target_os = "android"))]
-unsafe fn mi_pthread_key_create(pkey: *mut mi_thread_local_t) -> i32 {
-    let key = crate::allocator::threadlocal::_mi_thread_local_create();
-    if key == 0 {
-        EFAULT
-    } else {
-        unsafe { pkey.write(key) };
-        0
-    }
-}
-
-pub(super) fn mi_tls_slots_init() {
-    static TLS_SLOTS_INIT: mi_atomic_once_t = mi_atomic_once_s::new();
-    if let Some(_once) =
-        unsafe { mi_atomic_do_once_enter(ptr::addr_of!(TLS_SLOTS_INIT).cast_mut()) }
-    {
-        #[cfg(windows)]
-        // SAFETY: one-time initialization of process-global TLS slot metadata.
-        unsafe {
-            let mut ok = mi_win_tls_slot_alloc(
-                ptr::addr_of_mut!(_mi_theap_default_slot),
-                ptr::addr_of_mut!(_mi_theap_default_expansion_slot),
-                ptr::addr_of_mut!(mi_tls_raw_index_default),
-            );
-            if ok {
-                ok = mi_win_tls_slot_alloc(
-                    ptr::addr_of_mut!(_mi_theap_cached_slot),
-                    ptr::addr_of_mut!(_mi_theap_cached_expansion_slot),
-                    ptr::addr_of_mut!(mi_tls_raw_index_cached),
-                );
-            }
-            if !ok {
-                _mi_error_message_fmt(
-                    Errno::EFAULT,
-                    format_args!(
-                        "unable to allocate fast TLS user slot (0x{:x})\n",
-                        _mi_theap_cached_slot
-                    ),
-                );
-            }
-        }
-
-        #[cfg(any(target_os = "openbsd", target_os = "android"))]
-        unsafe {
-            let mut err = mi_pthread_key_create(ptr::addr_of_mut!(_mi_theap_default_key));
-            if err == 0 {
-                err = mi_pthread_key_create(ptr::addr_of_mut!(_mi_theap_cached_key));
-            }
-            if err != 0 {
-                _mi_error_message_fmt(
-                    Errno::EFAULT,
-                    format_args!("unable to allocate pthread keys (error {})\n", err),
-                );
-            }
-        }
-    }
-}
-
-pub(super) fn mi_tls_slots_done() {
-    #[cfg(windows)]
-    unsafe {
-        mi_win_tls_slot_free(ptr::addr_of_mut!(mi_tls_raw_index_default));
-        mi_win_tls_slot_free(ptr::addr_of_mut!(mi_tls_raw_index_cached));
-    }
-
-    #[cfg(any(target_os = "openbsd", target_os = "android"))]
-    unsafe {
-        if _mi_theap_default_key != 0 {
-            let _ = pthread_key_delete(_mi_theap_default_key);
-            _mi_theap_default_key = 0;
-        }
-        if _mi_theap_cached_key != 0 {
-            let _ = pthread_key_delete(_mi_theap_cached_key);
-            _mi_theap_cached_key = 0;
-        }
-    }
+    let tid = pal::_mi_prim_thread_id();
+    crate::internal::mi_debug_assert!(tid > 1);
+    crate::internal::mi_debug_assert!(tid != MI_THREADID_ABANDONED_MAPPED);
+    crate::internal::mi_debug_assert_eq!(tid & 0x03, 0);
+    tid
 }
 
 pub(super) unsafe fn theap_default_set(theap: *mut mi_theap_t) {
-    let theap_old = unsafe { crate::platform::_mi_theap_default() };
+    let theap_old = unsafe { _mi_theap_default() };
     crate::internal::mi_assert_internal!(!theap.is_null());
     crate::internal::mi_assert_internal!(
         unsafe { (*(*theap).tld).thread_id } == 0
             || unsafe { (*(*theap).tld).thread_id } == crate::allocator::init::_mi_thread_id()
     );
     let theap = unsafe { ThreadHeapPtr::new_unchecked(theap) };
-    let current = unsafe { ThreadId::new_unchecked(crate::platform::_mi_prim_thread_id()) };
+    let current = unsafe { ThreadId::new_unchecked(pal::_mi_prim_thread_id()) };
     let theap = match unsafe { theap.try_local(current) } {
         Ok(theap) => theap,
         Err(theap) => unsafe { ThreadHeapLocal::new_unchecked(theap) },
@@ -443,32 +169,7 @@ pub(super) unsafe fn theap_default_set(theap: *mut mi_theap_t) {
 unsafe fn theap_default_set_typed(theap: ThreadHeapLocal, theap_old: Option<ThreadHeapPtr>) {
     let theap_ptr = theap.ptr();
     let theap_raw = theap_ptr.as_ptr();
-    mi_tls_slots_init();
-    if crate::platform::MI_TLS_MODEL_THREAD_LOCAL {
-        crate::platform::mi_prim_thread_local_default_set(Some(theap_ptr));
-    } else if crate::platform::MI_TLS_MODEL_FIXED_SLOT {
-        crate::platform::mi_prim_tls_slot_set(
-            crate::platform::MI_TLS_MODEL_FIXED_SLOT_DEFAULT,
-            theap_raw.cast(),
-        );
-    } else if crate::platform::MI_TLS_MODEL_DYNAMIC_WIN32 {
-        // SAFETY: default thread-heap publication writes the validated local heap pointer into the selected TLS backend.
-        unsafe {
-            mi_win_tls_slot_set(
-                _mi_theap_default_slot,
-                _mi_theap_default_expansion_slot,
-                theap_raw.cast(),
-            );
-        }
-    } else if crate::platform::MI_TLS_MODEL_DYNAMIC_PTHREADS
-        && unsafe { _mi_theap_default_key } != 0
-    {
-        let _ = crate::allocator::threadlocal::_mi_thread_local_set(
-            // SAFETY: default thread-heap publication writes the validated local heap pointer into the selected TLS backend.
-            unsafe { _mi_theap_default_key },
-            theap_raw.cast(),
-        );
-    }
+    pal::tls_set::<{ ThreadSlot::THEAP_DEFAULT }>(theap_raw.cast());
 
     if unsafe { crate::internal::mi_theap_is_initialized(theap_raw) } {
         // SAFETY: default thread-heap publication writes the validated local heap pointer into the selected TLS backend.
@@ -493,12 +194,12 @@ unsafe fn theap_default_set_typed(theap: ThreadHeapLocal, theap_old: Option<Thre
 }
 
 pub(super) unsafe fn theap_cached_set(theap: *mut mi_theap_t) {
-    let prev = unsafe { crate::platform::_mi_theap_cached() };
+    let prev = unsafe { _mi_theap_cached() };
     if ptr::eq(prev, theap) {
         return;
     }
     let theap = ThreadHeapPtr::new(theap).map(|theap| {
-        let current = unsafe { ThreadId::new_unchecked(crate::platform::_mi_prim_thread_id()) };
+        let current = unsafe { ThreadId::new_unchecked(pal::_mi_prim_thread_id()) };
         match unsafe { theap.try_local(current) } {
             Ok(theap) => theap,
             Err(theap) => unsafe { ThreadHeapLocal::new_unchecked(theap) },
@@ -510,32 +211,14 @@ pub(super) unsafe fn theap_cached_set(theap: *mut mi_theap_t) {
 
 unsafe fn theap_cached_set_typed(theap: Option<ThreadHeapLocal>, prev: Option<ThreadHeapPtr>) {
     let theap_ptr = theap.map(ThreadHeapLocal::ptr);
-    let theap_raw = theap_ptr
-        .map(ThreadHeapPtr::as_ptr)
-        .unwrap_or(ptr::null_mut());
-    mi_tls_slots_init();
-    if crate::platform::MI_TLS_MODEL_THREAD_LOCAL {
-        crate::platform::mi_prim_thread_local_cached_set(theap_ptr);
-    } else if crate::platform::MI_TLS_MODEL_FIXED_SLOT {
-        crate::platform::mi_prim_tls_slot_set(
-            crate::platform::MI_TLS_MODEL_FIXED_SLOT_CACHED,
-            theap_raw.cast(),
-        );
-    } else if crate::platform::MI_TLS_MODEL_DYNAMIC_WIN32 {
-        unsafe {
-            mi_win_tls_slot_set(
-                _mi_theap_cached_slot,
-                _mi_theap_cached_expansion_slot,
-                theap_raw.cast(),
-            );
-        }
-    } else if crate::platform::MI_TLS_MODEL_DYNAMIC_PTHREADS && unsafe { _mi_theap_cached_key } != 0
-    {
-        let _ = crate::allocator::threadlocal::_mi_thread_local_set(
-            unsafe { _mi_theap_cached_key },
-            theap_raw.cast(),
-        );
-    }
+    // A slot that starts at the empty sentinel never holds null, so clearing
+    // it stores the sentinel.
+    let stored = match theap_ptr {
+        Some(theap) => theap.as_ptr(),
+        None if MI_THEAP_INITASNULL => ptr::null_mut(),
+        None => __mi_theap_empty(),
+    };
+    pal::tls_set::<{ ThreadSlot::THEAP_CACHED }>(stored.cast());
 
     // SAFETY: TLS now holds the new live thread-heap pointer before its AcqRel
     // increment. The caller retains the new heap's existing reference through

@@ -29,10 +29,8 @@ use crate::internal::{
     mi_page_queue, mi_page_start, mi_page_thread_free, mi_page_usable_block_size,
     mi_theap_is_initialized,
 };
-use crate::prim::{
-    _mi_page_associated_theap_peek, _mi_prim_thread_id, _mi_theap_default,
-    _mi_thread_is_initialized,
-};
+use crate::prim::{_mi_prim_thread_id};
+use crate::allocator::init::{_mi_page_associated_theap_peek, _mi_theap_default, _mi_thread_is_initialized};
 use crate::types::{
     MI_DEBUG_FREED, MI_DEBUG_PADDING, MI_ENCODE_FREELIST, MI_MAX_ALIGN_SIZE, MI_PADDING,
     MI_PADDING_CHECK, MI_PAGE_META_ALIGNED_FREE_SMALL, MI_SMALL_PAGE_SIZE, MI_SMALL_SIZE_MAX,

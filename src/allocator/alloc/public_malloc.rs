@@ -2,7 +2,7 @@ use core::ffi::c_void;
 use core::ptr;
 
 use crate::core_types::BorrowedHeap;
-use crate::prim::_mi_theap_default;
+use crate::allocator::init::_mi_theap_default;
 use crate::types::{mi_heap_t, mi_theap_t};
 
 use super::{

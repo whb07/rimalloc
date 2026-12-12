@@ -10,7 +10,7 @@ use crate::allocator::page::{_mi_theap_or_default_typed, MI_MAX_ALLOC_SIZE};
 use crate::core_types::{BorrowedHeap, ThreadHeapLocal};
 use crate::internal::{_mi_memcpy, _mi_strlen, _mi_strnlen};
 use crate::mimalloc::mi_free;
-use crate::prim::_mi_theap_default;
+use crate::allocator::init::_mi_theap_default;
 #[cfg(all(unix, not(target_os = "wasi")))]
 use crate::prim::mi_set_errno;
 use crate::types::{ENOMEM, mi_heap_t, mi_theap_t};

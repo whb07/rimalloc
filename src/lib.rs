@@ -37,7 +37,6 @@
 //! - `c-header-macros`: exposes raw mimalloc C-header compatibility macros.
 //! - `c-abi`: enables build-script setup for C ABI artifacts.
 //! - `cxx-overrides`: compiles and links C++ operator new/delete overrides.
-//! - `tls-shim`: compiles and links the Linux initial-exec TLS shim.
 //! - `interpose`: enables the aggregate C ABI/interposition build mode.
 //!
 //! When `track-valgrind` and `track-asan` are both enabled by aggregate tooling
@@ -223,7 +222,8 @@ extern crate std;
 
 // Target support, PAL_SPEC.md section 5. A target is claimed by exactly one
 // platform backend or rejected here with one error; `supported_target!` keeps
-// the rest of the crate out of the build so that error is the only one.
+// the rest of the crate out of the build so that error is the only one. The
+// claimed set repeats the backend selection in `src/pal/mod.rs`.
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!(
     "rimalloc does not support this target: only 64-bit targets are supported (PAL_SPEC.md section 5)"
@@ -234,17 +234,12 @@ compile_error!(
         all(
             target_os = "linux",
             any(target_env = "gnu", target_env = "musl"),
-            any(
-                target_arch = "x86_64",
-                target_arch = "aarch64",
-                target_arch = "riscv64"
-            )
+            any(target_arch = "x86_64", target_arch = "aarch64")
         ),
         all(
             target_os = "macos",
             any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        )
     ))
 ))]
 compile_error!(
@@ -260,17 +255,9 @@ macro_rules! supported_target {
                     all(
                         target_os = "linux",
                         any(target_env = "gnu", target_env = "musl"),
-                        any(
-                            target_arch = "x86_64",
-                            target_arch = "aarch64",
-                            target_arch = "riscv64"
-                        )
-                    ),
-                    all(
-                        target_os = "macos",
                         any(target_arch = "x86_64", target_arch = "aarch64")
                     ),
-                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                    all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))
                 )
             ))]
             $item
@@ -286,6 +273,7 @@ pub use ffi::callbacks as unsafe_callbacks;
 mod allocator;
 mod ffi;
 mod internal;
+mod pal;
 mod platform;
 mod safe;
 pub(crate) mod types;

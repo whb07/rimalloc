@@ -25,7 +25,8 @@ use crate::core_types::{
 use crate::internal::{__mi_stat_counter_increase_mt, _mi_is_heap_main, mi_page_heap};
 use crate::mimalloc::{mi_free, mi_heap_zalloc};
 use crate::os::_mi_os_numa_node_count;
-use crate::prim::{_mi_heap_theap, _mi_prim_thread_yield};
+use crate::prim::{_mi_prim_thread_yield};
+use crate::allocator::init::{_mi_heap_theap};
 use crate::types::{mi_arena_id_t, mi_heap_t, mi_page_t, mi_theap_t};
 
 const MI_THEAP_TLS_BUSY: *mut mi_theap_t = core::ptr::dangling_mut::<mi_theap_t>();

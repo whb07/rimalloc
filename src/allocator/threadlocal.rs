@@ -15,6 +15,7 @@ use crate::bitmap::{
 use crate::bits::MI_SIZE_BITS;
 use crate::core_types::{ArenaPtr, SliceIndex, ThreadLocalClaimCallback, ThreadSeq};
 use crate::mimalloc::{mi_free, mi_rezalloc, mi_zalloc_aligned};
+use crate::pal::{self, ThreadSlot};
 use crate::types::{mi_arena_t, mi_thread_local_t, mi_thread_locals_t, mi_tls_slot_t};
 
 #[repr(transparent)]
@@ -74,23 +75,14 @@ pub const MI_TLS_IDX_MASK: usize = (1usize << MI_TLS_IDX_BITS) - 1;
 pub const MI_TLS_IDX_MAX: usize = MI_TLS_IDX_MASK;
 pub const MI_TLS_VERSION_MAX: usize = usize::MAX >> MI_TLS_IDX_BITS;
 
-#[cfg(any(
-    not(target_os = "linux"),
-    all(feature = "std", not(feature = "tls-shim"))
-))]
-struct ThreadLocalsEmpty(mi_thread_locals_t);
+/// The table every thread starts with: no slots. Never written.
+#[repr(transparent)]
+pub(crate) struct ThreadLocalsEmpty(mi_thread_locals_t);
 
-#[cfg(any(
-    not(target_os = "linux"),
-    all(feature = "std", not(feature = "tls-shim"))
-))]
+// SAFETY: the empty table is immutable; its slot pointer is null.
 unsafe impl Sync for ThreadLocalsEmpty {}
 
-#[cfg(any(
-    not(target_os = "linux"),
-    all(feature = "std", not(feature = "tls-shim"))
-))]
-static mi_thread_locals_empty: ThreadLocalsEmpty = ThreadLocalsEmpty(mi_thread_locals_t {
+pub(crate) static mi_thread_locals_empty: ThreadLocalsEmpty = ThreadLocalsEmpty(mi_thread_locals_t {
     count: 0,
     slots: [mi_tls_slot_t {
         version: 0,
@@ -98,83 +90,9 @@ static mi_thread_locals_empty: ThreadLocalsEmpty = ThreadLocalsEmpty(mi_thread_l
     }],
 });
 
-#[cfg(any(
-    miri,
-    not(any(target_os = "linux", target_os = "macos")),
-    all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
-))]
-std::thread_local! {
-    pub static mi_thread_locals: core::cell::Cell<*mut mi_thread_locals_t> = const { core::cell::Cell::new(ptr::null_mut()) };
-}
-
-#[cfg(all(not(miri), target_os = "macos"))]
-static mi_thread_locals_slot: crate::platform::DarwinPthreadSlot =
-    crate::platform::DarwinPthreadSlot::new();
-
-#[cfg(all(target_os = "linux", any(feature = "tls-shim", not(feature = "std"))))]
-unsafe extern "C" {
-    static mi_thread_locals_empty: mi_thread_locals_t;
-    fn _mi_tls_thread_locals_get() -> *mut mi_thread_locals_t;
-    fn _mi_tls_thread_locals_set(tls: *mut mi_thread_locals_t);
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "tls-shim", not(feature = "std")),
-    target_arch = "x86_64",
-    not(target_env = "musl")
-))]
-#[inline(always)]
-unsafe fn mi_linux_x64_thread_locals_get() -> *mut mi_thread_locals_t {
-    let tls: *mut mi_thread_locals_t;
-    unsafe {
-        core::arch::asm!(
-            "mov {tls_offset}, qword ptr [rip + mi_thread_locals@GOTTPOFF]",
-            "mov {tls}, qword ptr fs:[{tls_offset}]",
-            tls_offset = lateout(reg) _,
-            tls = lateout(reg) tls,
-            options(nostack, preserves_flags, readonly),
-        );
-    }
-    tls
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "tls-shim", not(feature = "std")),
-    target_arch = "x86_64",
-    not(target_env = "musl")
-))]
-#[inline(always)]
-unsafe fn mi_linux_x64_thread_locals_set(tls: *mut mi_thread_locals_t) {
-    unsafe {
-        core::arch::asm!(
-            "mov {tls_offset}, qword ptr [rip + mi_thread_locals@GOTTPOFF]",
-            "mov qword ptr fs:[{tls_offset}], {tls}",
-            tls_offset = out(reg) _,
-            tls = in(reg) tls,
-            options(nostack, preserves_flags),
-        );
-    }
-}
-
 #[inline]
 fn thread_locals_empty_ptr() -> *mut mi_thread_locals_t {
-    #[cfg(target_os = "linux")]
-    {
-        #[cfg(any(feature = "tls-shim", not(feature = "std")))]
-        {
-            ptr::addr_of!(mi_thread_locals_empty).cast_mut()
-        }
-        #[cfg(all(feature = "std", not(feature = "tls-shim")))]
-        {
-            ptr::addr_of!(mi_thread_locals_empty.0).cast_mut()
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        ptr::from_ref(&mi_thread_locals_empty.0).cast_mut()
-    }
+    ptr::from_ref(&mi_thread_locals_empty.0).cast_mut()
 }
 
 static mut mi_thread_locals_lock: mi_lock_t = mi_lock_t::new();
@@ -185,85 +103,23 @@ static mi_thread_locals_ever_used: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn thread_locals_ptr() -> *mut mi_thread_locals_t {
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "tls-shim", not(feature = "std")),
-        target_arch = "x86_64",
-        not(target_env = "musl")
-    ))]
-    unsafe {
-        mi_linux_x64_thread_locals_get()
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "tls-shim", not(feature = "std")),
-        not(all(target_arch = "x86_64", not(target_env = "musl")))
-    ))]
-    {
-        unsafe { _mi_tls_thread_locals_get() }
-    }
-    #[cfg(all(not(miri), target_os = "macos"))]
-    {
-        let tls = mi_thread_locals_slot.get().cast::<mi_thread_locals_t>();
-        if tls.is_null() {
-            thread_locals_empty_ptr()
-        } else {
-            tls
-        }
-    }
-    #[cfg(any(
-        miri,
-        not(any(target_os = "linux", target_os = "macos")),
-        all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
-    ))]
-    {
-        mi_thread_locals.with(|slot| {
-            let mut tls = slot.get();
-            if tls.is_null() {
-                tls = thread_locals_empty_ptr();
-                slot.set(tls);
-            }
-            tls
-        })
+    let tls = pal::tls_get::<{ ThreadSlot::THREAD_LOCALS }>().cast::<mi_thread_locals_t>();
+    if pal::TLS_INIT_AS_NULL && tls.is_null() {
+        thread_locals_empty_ptr()
+    } else {
+        tls
     }
 }
 
 #[inline]
 fn set_thread_locals_ptr(tls: *mut mi_thread_locals_t) {
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "tls-shim", not(feature = "std")),
-        target_arch = "x86_64",
-        not(target_env = "musl")
-    ))]
-    unsafe {
-        mi_linux_x64_thread_locals_set(tls);
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "tls-shim", not(feature = "std")),
-        not(all(target_arch = "x86_64", not(target_env = "musl")))
-    ))]
-    unsafe {
-        _mi_tls_thread_locals_set(tls);
-    }
-    #[cfg(all(not(miri), target_os = "macos"))]
-    {
-        let stored = if ptr::eq(tls, thread_locals_empty_ptr()) {
-            ptr::null_mut()
-        } else {
-            tls.cast()
-        };
-        mi_thread_locals_slot.set(stored);
-    }
-    #[cfg(any(
-        miri,
-        not(any(target_os = "linux", target_os = "macos")),
-        all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
-    ))]
-    {
-        mi_thread_locals.with(|slot| slot.set(tls));
-    }
+    // A slot that starts null stands for the empty table as null.
+    let stored = if pal::TLS_INIT_AS_NULL && ptr::eq(tls, thread_locals_empty_ptr()) {
+        ptr::null_mut()
+    } else {
+        tls
+    };
+    pal::tls_set::<{ ThreadSlot::THREAD_LOCALS }>(stored.cast());
 }
 
 struct CurrentThreadLocals {

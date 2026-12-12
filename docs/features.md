@@ -18,9 +18,8 @@ unless the `std` feature is enabled.
   default.
 - `c-abi`: build-script setup for C ABI artifacts.
 - `cxx-overrides`: C++ operator new/delete override shim; implies `c-abi`.
-- `tls-shim`: Linux initial-exec TLS shim; implies `c-abi`.
-- `interpose`: aggregate C ABI/interposition artifact mode; implies `c-abi`,
-  `cxx-overrides`, and `tls-shim`.
+- `interpose`: aggregate C ABI/interposition artifact mode; implies `c-abi`
+  and `cxx-overrides`.
 
 On macOS, `interpose` builds use the SDK malloc-zone shim and libc++
 allocation semantics instead of the Linux C++/TLS shims. See

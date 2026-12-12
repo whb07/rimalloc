@@ -257,8 +257,6 @@ unsafe extern "C" {
         dtor: Option<unsafe extern "C" fn(*mut c_void)>,
     ) -> c_int;
     fn pthread_key_delete(key: pthread_key_t) -> c_int;
-    #[cfg(all(not(miri), target_os = "macos"))]
-    fn pthread_getspecific(key: pthread_key_t) -> *mut c_void;
     fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn syscall(num: c_long, ...) -> c_long;
@@ -1413,97 +1411,6 @@ pub(crate) unsafe extern "C" fn _mi_prim_thread_associate_default_theap(theap: *
         if _mi_heap_default_key != PTHREAD_KEY_INVALID {
             let _ = pthread_setspecific(_mi_heap_default_key, theap.cast::<c_void>());
         }
-    }
-}
-
-/// Lock-free lazy `pthread_key_t` storage for macOS.
-///
-/// Unlike Rust `thread_local!` (Mach-O TLV / `__tlv_bootstrap`), Darwin
-/// `pthread_getspecific` and `pthread_setspecific` index the fixed per-thread
-/// TSD array directly and never call back into `calloc` during thread startup
-/// or after dyld's `_tlv_exit` runs during thread teardown.
-#[cfg(all(not(miri), target_os = "macos"))]
-pub(crate) struct DarwinPthreadSlot {
-    key: core::sync::atomic::AtomicU64,
-}
-
-#[cfg(all(not(miri), target_os = "macos"))]
-impl DarwinPthreadSlot {
-    const UNINIT: u64 = u64::MAX;
-    const INITIALIZING: u64 = u64::MAX - 1;
-
-    pub(crate) const fn new() -> Self {
-        Self {
-            key: core::sync::atomic::AtomicU64::new(Self::UNINIT),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_initialized(&self) -> bool {
-        self.key.load(Ordering::Acquire) < Self::INITIALIZING
-    }
-
-    #[inline]
-    pub(crate) fn get(&self) -> *mut c_void {
-        let key = self.key.load(Ordering::Acquire);
-        if key >= Self::INITIALIZING {
-            return ptr::null_mut();
-        }
-        // SAFETY: `key` was created by `pthread_key_create` and remains valid.
-        unsafe { pthread_getspecific(key) }
-    }
-
-    #[inline(never)]
-    fn ensure_key(&self) -> Option<u64> {
-        loop {
-            let key = self.key.load(Ordering::Acquire);
-            if key < Self::INITIALIZING {
-                return Some(key);
-            }
-            if key == Self::UNINIT {
-                if self
-                    .key
-                    .compare_exchange(
-                        Self::UNINIT,
-                        Self::INITIALIZING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    let mut created = Self::UNINIT;
-                    // SAFETY: `pthread_key_t` is `u64` on macOS; `None` destructor keeps
-                    // the slot readable during Darwin pthread teardown.
-                    let ok = unsafe { pthread_key_create(&raw mut created, None) } == 0
-                        && created < Self::INITIALIZING;
-                    if ok {
-                        self.key.store(created, Ordering::Release);
-                        return Some(created);
-                    }
-                    self.key.store(Self::UNINIT, Ordering::Release);
-                    return None;
-                }
-                continue;
-            }
-            core::hint::spin_loop();
-        }
-    }
-
-    #[inline]
-    pub(crate) fn set(&self, value: *mut c_void) {
-        let key = self.key.load(Ordering::Acquire);
-        let key = if key < Self::INITIALIZING {
-            key
-        } else if value.is_null() {
-            return;
-        } else {
-            let Some(created) = self.ensure_key() else {
-                return;
-            };
-            created
-        };
-        // SAFETY: `key` is a valid pthread TSD key created by `ensure_key`.
-        let _ = unsafe { pthread_setspecific(key, value) };
     }
 }
 

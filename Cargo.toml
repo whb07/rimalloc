@@ -69,10 +69,8 @@ c-header-macros = []
 c-abi = []
 # Compile and link the C++ operator new/delete override shim.
 cxx-overrides = ["c-abi"]
-# Compile and link the Linux initial-exec TLS shim.
-tls-shim = ["c-abi"]
 # Restore the full C ABI/interposition artifact build mode.
-interpose = ["c-abi", "cxx-overrides", "tls-shim"]
+interpose = ["c-abi", "cxx-overrides"]
 [package.metadata.docs.rs]
 features = ["std"]
 rustdoc-args = ["--cfg", "docsrs"]

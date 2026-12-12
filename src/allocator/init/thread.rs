@@ -45,7 +45,7 @@ pub(super) unsafe fn done(theap: *mut mi_theap_t) {
     if default_theap.is_null() {
         default_theap = mi_theap_main_tls_peek();
         if default_theap.is_null() {
-            default_theap = unsafe { crate::platform::_mi_theap_default() };
+            default_theap = unsafe { crate::allocator::init::_mi_theap_default() };
             crate::internal::mi_assert_internal!(
                 default_theap.is_null() || unsafe { _mi_is_theap_main(default_theap) }
             );
@@ -484,7 +484,7 @@ pub(super) fn default_safe() -> *mut mi_theap_t {
     // SAFETY: the bootstrap TLS lookup tolerates unset dynamic keys/slots and
     // normalizes a null current-thread value to the static empty sentinel; any
     // nonnull TLS value is allocator-owned current-thread metadata.
-    let theap = unsafe { crate::platform::_mi_theap_default() };
+    let theap = unsafe { crate::allocator::init::_mi_theap_default() };
     // SAFETY: the allocator-owned TLS value is a static sentinel or live
     // current-thread heap whose heap-pointer field is readable for this probe.
     if unsafe { crate::internal::mi_theap_is_initialized(theap) } {
@@ -495,7 +495,7 @@ pub(super) fn default_safe() -> *mut mi_theap_t {
     // SAFETY: initialization either published this thread's live default heap
     // or left the static empty sentinel when no heap could be provided; the
     // lookup reads only that current-thread slot.
-    let theap = unsafe { crate::platform::_mi_theap_default() };
+    let theap = unsafe { crate::allocator::init::_mi_theap_default() };
     // SAFETY: the post-initialization TLS value is either the live current-thread
     // default heap or the static empty sentinel, and its heap-pointer field is
     // readable for this assertion.
@@ -517,7 +517,7 @@ pub(super) fn main_safe() -> *mut mi_theap_t {
         super::mi_thread_init();
         // SAFETY: initialization published a static sentinel or live current-
         // thread default heap through the allocator-owned TLS slot.
-        theap = unsafe { crate::platform::_mi_theap_default() };
+        theap = unsafe { crate::allocator::init::_mi_theap_default() };
         crate::internal::mi_assert_internal!(!theap.is_null());
         // SAFETY: the allocator-owned TLS value remains live while its
         // initialized heap pointer and process-main identity are inspected.
@@ -549,7 +549,7 @@ pub(super) fn init_default() -> *mut mi_theap_t {
     // primitive and allocator TLS scaffolding, while `init` first completes
     // process initialization. Both are the current thread's initialization
     // epoch; the lookup returns live local metadata or the static empty sentinel.
-    let mut theap = unsafe { crate::platform::_mi_theap_default() };
+    let mut theap = unsafe { crate::allocator::init::_mi_theap_default() };
     // SAFETY: the TLS lookup returns live allocator metadata or the static
     // sentinel, whose initialized heap-pointer field is readable for this probe.
     if unsafe { crate::internal::mi_theap_is_initialized(theap) } {
@@ -687,7 +687,7 @@ unsafe fn theaps_done(tld: TldPtr) {
 
     // SAFETY: teardown published the empty sentinel before releasing heaps and
     // no later phase changes the current thread's default TLS entry.
-    crate::internal::mi_assert_internal!(unsafe { crate::platform::_mi_theap_default() } == empty);
+    crate::internal::mi_assert_internal!(unsafe { crate::allocator::init::_mi_theap_default() } == empty);
     // SAFETY: `empty` is the allocator's live sentinel and its initialized-state
     // probe is valid after all thread heaps have been removed.
     crate::internal::mi_assert_internal!(!unsafe {
@@ -703,7 +703,7 @@ pub(super) fn init() {
     unsafe { super::mi_process_init() };
     // SAFETY: process initialization completed (or another initializer
     // published it); the primitive/TLS query reads current-thread state.
-    if unsafe { crate::platform::_mi_thread_is_initialized() } {
+    if unsafe { crate::allocator::init::_mi_thread_is_initialized() } {
         return;
     }
     if init_default().is_null() {

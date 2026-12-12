@@ -5,7 +5,7 @@ use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::tracking::mi_track_malloc;
 use crate::core_types::Errno;
 use crate::internal::{mi_likely, mi_page_usable_block_size, mi_theap_malloc_use_guarded};
-use crate::prim::MI_THEAP_INITASNULL;
+use crate::allocator::init::MI_THEAP_INITASNULL;
 use crate::types::{MI_SMALL_SIZE_MAX, mi_theap_t};
 
 use super::{

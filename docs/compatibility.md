@@ -103,7 +103,7 @@ scripts/check-layout.sh
 Feature behavior is compatibility-sensitive. Defaults are intentionally empty.
 `std`, `bench`, `compare`, `bench-diagnostics`, `secure`, `guarded`,
 `track-valgrind`, `track-asan`, `c-header-macros`, `c-abi`, `cxx-overrides`,
-`tls-shim`, and `interpose` are documented in `docs/features.md`.
+and `interpose` are documented in `docs/features.md`.
 
 When `track-valgrind` and `track-asan` are both enabled, Valgrind mode takes
 precedence. New features should be additive unless a compile-time conflict is

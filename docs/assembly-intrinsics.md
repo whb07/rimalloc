@@ -14,19 +14,19 @@ benchmark evidence.
 
 ## TLS Accessors
 
-The Linux x86_64 fast path accesses C TLS cells directly with initial-exec TLS
-model symbols:
+Linux keeps its per-thread allocator state in one eight-word thread-local
+block, `__rimalloc_tls_v1`, that `src/pal/tls/elf.rs` defines with
+`global_asm!` in the thread-local data section. The symbol is global and
+hidden. Its slots, in order, are the default thread heap, the cached thread
+heap, the main-heap thread heap, the dynamic thread-local table and the
+diagnostic recursion flag; the heap and table slots start at their empty
+sentinels.
 
-- `__mi_theap_default`
-- `__mi_theap_cached`
-- `__mi_theap_main`
-- `mi_thread_locals`
-
-The C shim in `src/tls_shim.c` owns the hidden TLS storage. Rust accessors in
-`src/platform/mod.rs`, `src/allocator/init.rs`, and
-`src/allocator/threadlocal.rs` use `@GOTTPOFF` loads and `fs:` addressing to
-read or write those cells. Scratch registers for TLS offsets are declared as
-assembly outputs; the call sites must not rely on their prior values.
+The accessors in the same file use the initial-exec model: a `@GOTTPOFF` load
+and `fs:` addressing on x86_64, `:gottprel:` relocations and `tpidr_el0` on
+aarch64. Scratch registers for the offset are declared as assembly outputs; the
+call sites must not rely on their prior values. The C ABI fast paths read slot
+0 of the block directly, so its layout is versioned in the symbol name.
 
 ## Malloc And Free Fast Paths
 

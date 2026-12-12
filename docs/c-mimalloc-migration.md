@@ -93,9 +93,8 @@ Feature choices differ from upstream C build flags:
   hardening/tracking feature modes;
 - `c-abi` prepares C ABI artifacts;
 - `cxx-overrides` adds the C++ operator shim and implies `c-abi`;
-- `tls-shim` adds the Linux initial-exec TLS shim and implies `c-abi`;
 - `interpose` is the aggregate release interposition mode and implies
-  `c-abi`, `cxx-overrides`, and `tls-shim`.
+  `c-abi` and `cxx-overrides`.
 
 Do not infer a stable C ABI, static archive contract, C++ override contract, or
 interposition contract for unsupported platforms. Static archives are

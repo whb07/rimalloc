@@ -5,7 +5,7 @@ use crate::allocator::options::_mi_error_message_fmt;
 use crate::core_types::{BorrowedHeap, Errno};
 use crate::internal::mi_unlikely;
 use crate::mimalloc::mi_malloc_aligned;
-use crate::prim::_mi_theap_default;
+use crate::allocator::init::_mi_theap_default;
 use crate::types::{mi_heap_t, mi_theap_t};
 
 use super::{

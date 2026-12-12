@@ -12,6 +12,7 @@ use crate::allocator::init::{_mi_is_main_thread, _mi_preloading, _mi_thread_id};
 use crate::internal::cstr::_mi_strnlen;
 use crate::internal::MI_DEBUG;
 use crate::internal::atomic::{mi_lock_acquire, mi_lock_release, mi_lock_s, mi_lock_t};
+use crate::pal::{self, ThreadSlot};
 use crate::platform::_mi_prim_out_stderr;
 use crate::types::{
     Errno, ErrorCallback, ErrorCallbackArg, MiLockGuard, MiLockPtr, OutputCallback,
@@ -42,84 +43,6 @@ unsafe extern "C" {
     static mut C_STDOUT: *mut c_void;
     #[link_name = "__stderrp"]
     static mut C_STDERR: *mut c_void;
-}
-
-mod recurse_backend {
-    #[cfg(all(target_os = "linux", any(feature = "tls-shim", not(feature = "std"))))]
-    mod imp {
-        use core::ffi::c_int;
-
-        unsafe extern "C" {
-            fn _mi_tls_recurse_get() -> c_int;
-            fn _mi_tls_recurse_set(recurse: c_int);
-        }
-
-        pub fn enter() -> bool {
-            unsafe {
-                if _mi_tls_recurse_get() != 0 {
-                    false
-                } else {
-                    _mi_tls_recurse_set(1);
-                    true
-                }
-            }
-        }
-
-        pub fn exit() {
-            unsafe { _mi_tls_recurse_set(0) };
-        }
-    }
-
-    #[cfg(all(not(miri), target_os = "macos"))]
-    mod imp {
-        use core::ptr;
-
-        static RECURSE_SLOT: crate::platform::DarwinPthreadSlot =
-            crate::platform::DarwinPthreadSlot::new();
-
-        pub fn enter() -> bool {
-            if !RECURSE_SLOT.get().is_null() {
-                false
-            } else {
-                RECURSE_SLOT.set(ptr::without_provenance_mut(1));
-                true
-            }
-        }
-
-        pub fn exit() {
-            RECURSE_SLOT.set(ptr::null_mut());
-        }
-    }
-
-    #[cfg(any(
-        miri,
-        not(any(target_os = "linux", target_os = "macos")),
-        all(target_os = "linux", feature = "std", not(feature = "tls-shim"))
-    ))]
-    mod imp {
-        use core::cell::Cell;
-
-        std::thread_local! {
-            static RECURSE: Cell<bool> = const { Cell::new(false) };
-        }
-
-        pub fn enter() -> bool {
-            RECURSE.with(|slot| {
-                if slot.get() {
-                    false
-                } else {
-                    slot.set(true);
-                    true
-                }
-            })
-        }
-
-        pub fn exit() {
-            RECURSE.with(|slot| slot.set(false));
-        }
-    }
-
-    pub(super) use imp::{enter, exit};
 }
 
 struct DelayedOutputBuffer(UnsafeCell<[u8; MI_MAX_DELAY_OUTPUT + 1]>);
@@ -301,12 +224,18 @@ fn mi_add_stderr_output() {
 
 #[inline(never)]
 fn mi_recurse_enter_prim() -> bool {
-    recurse_backend::enter()
+    if !pal::tls_get::<{ ThreadSlot::RECURSE }>().is_null() {
+        return false;
+    }
+    pal::tls_set::<{ ThreadSlot::RECURSE }>(ptr::without_provenance_mut(1));
+    true
 }
 
 #[inline]
 fn mi_recurse_enter() -> bool {
-    if cfg!(any(target_vendor = "apple", target_os = "android")) && _mi_preloading() {
+    // A lazy cold slot is created on first use, which is too early while the
+    // process is still loading.
+    if pal::TLS_LAZY_COLD_SLOTS && _mi_preloading() {
         return false;
     }
     mi_recurse_enter_prim()
@@ -314,12 +243,12 @@ fn mi_recurse_enter() -> bool {
 
 #[inline(never)]
 fn mi_recurse_exit_prim() {
-    recurse_backend::exit();
+    pal::tls_set::<{ ThreadSlot::RECURSE }>(ptr::null_mut());
 }
 
 #[inline]
 fn mi_recurse_exit() {
-    if cfg!(any(target_vendor = "apple", target_os = "android")) && _mi_preloading() {
+    if pal::TLS_LAZY_COLD_SLOTS && _mi_preloading() {
         return;
     }
     mi_recurse_exit_prim();

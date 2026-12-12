@@ -2132,7 +2132,7 @@ pub(crate) unsafe fn _mi_theap_or_default_typed(
         crate::allocator::init::mi_thread_init();
         // SAFETY: initialization completed for this thread and its default TLS slot remains stable
         // against concurrent teardown or mutation during this lookup.
-        theap = unsafe { crate::prim::_mi_theap_default() };
+        theap = unsafe { crate::allocator::init::_mi_theap_default() };
         // SAFETY: the default lookup returns a static sentinel or live allocator thread heap, so
         // its heap pointer field is readable for this post-initialization check.
         if !unsafe { mi_theap_is_initialized(theap) } {
@@ -2140,7 +2140,7 @@ pub(crate) unsafe fn _mi_theap_or_default_typed(
         }
         // SAFETY: preserve the original assertion-conditional second default-slot read after
         // successful initialization; the current thread's TLS slot remains stable for both reads.
-        crate::internal::mi_assert_internal!(unsafe { crate::prim::_mi_theap_default() } == theap);
+        crate::internal::mi_assert_internal!(unsafe { crate::allocator::init::_mi_theap_default() } == theap);
     }
     // SAFETY: preserve the original final metadata check; the selected static sentinel or live
     // thread heap remains readable and stable through return.
@@ -2411,7 +2411,7 @@ mod tests {
             let mut live = Vec::with_capacity(1000);
             let warm = _mi_malloc_generic(ptr::null_mut(), 16, 0, ptr::null_mut());
             crate::allocator::free::mi_free(warm);
-            let theap = crate::prim::_mi_theap_default();
+            let theap = crate::allocator::init::_mi_theap_default();
             assert!(mi_theap_is_initialized(theap));
             let interval =
                 crate::allocator::policy::ActivePolicy::generic_maintenance_interval().get();

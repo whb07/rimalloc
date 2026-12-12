@@ -23,7 +23,7 @@ use crate::internal::{
     _mi_align_up_ptr, _mi_is_power_of_two, _mi_memcpy, _mi_memzero, _mi_ptr_page, MI_GUARDED,
     mi_likely, mi_page_set_has_interior_pointers, mi_page_usable_block_size, mi_unlikely,
 };
-use crate::prim::{_mi_heap_theap, _mi_theap_default, MI_THEAP_INITASNULL};
+use crate::allocator::init::{_mi_heap_theap, _mi_theap_default, MI_THEAP_INITASNULL};
 use crate::types::{
     MI_MAX_ALIGN_SIZE, MI_PAGE_MAX_OVERALLOC_ALIGN, MI_PAGE_MAX_START_BLOCK_ALIGN2,
     MI_SMALL_SIZE_MAX, mi_block_t, mi_heap_t, mi_theap_t,
@@ -391,7 +391,7 @@ pub unsafe extern "C" fn mi_malloc_aligned(size: usize, alignment: usize) -> *mu
 pub unsafe extern "C" fn mi_malloc_aligned(_size: usize, _alignment: usize) -> *mut c_void {
     core::arch::naked_asm!(
         "endbr64",
-        "mov rax, qword ptr [rip + __mi_theap_default@GOTTPOFF]",
+        "mov rax, qword ptr [rip + __rimalloc_tls_v1@GOTTPOFF]",
         "mov rdx, rsi",
         "mov rsi, rdi",
         "mov rdi, qword ptr fs:[rax]",

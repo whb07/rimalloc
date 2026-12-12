@@ -943,7 +943,7 @@ fn full_pages_stay_with_a_lone_thread_until_another_thread_runs() {
         .join()
         .unwrap();
         crate::allocator::page::mi_theap_abandon_kept_full_pages(
-            crate::platform::_mi_theap_default(),
+            crate::allocator::init::_mi_theap_default(),
         );
         assert!(crate::allocator::page::mi_page_is_abandoned(page));
 

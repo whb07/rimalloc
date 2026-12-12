@@ -1,0 +1,255 @@
+//! Declarations of the Linux kernel and C library facts the PAL uses. No other
+//! file declares an OS symbol, constant or layout for this backend
+//! (PAL_SPEC.md section 9).
+//!
+//! Kernel ABI facts are keyed by architecture, C library facts by environment
+//! and architecture. A fact with no `cfg` holds on every combination the guard
+//! below admits; `sys_tests.rs` checks all of them against the `libc` crate.
+
+#![allow(non_camel_case_types, non_upper_case_globals)]
+
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
+
+#[cfg(not(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_env = "gnu", target_env = "musl")
+)))]
+compile_error!("src/pal/sys/linux.rs has no bindings for this architecture and C library");
+
+pub(crate) type c_ulong = u64;
+pub(crate) type ssize_t = isize;
+/// C `wchar_t` is 32 bits wide; glibc and musl make it signed on x86-64 and
+/// unsigned on aarch64, which no caller here depends on.
+pub type c_wchar = i32;
+pub(crate) type pthread_key_t = c_uint;
+
+// Kernel: errno.
+pub(crate) const EINTR: c_int = 4;
+pub(crate) const EAGAIN: c_int = 11;
+pub(crate) const ENOMEM: c_int = 12;
+pub(crate) const EFAULT: c_int = 14;
+pub(crate) const EINVAL: c_int = 22;
+pub(crate) const ENOSYS: c_int = 38;
+pub(crate) const EOVERFLOW: c_int = 75;
+
+// Kernel: memory mapping.
+pub(crate) const PROT_NONE: c_int = 0x00;
+pub(crate) const PROT_READ: c_int = 0x01;
+pub(crate) const PROT_WRITE: c_int = 0x02;
+pub(crate) const MAP_PRIVATE: c_int = 0x02;
+pub(crate) const MAP_ANONYMOUS: c_int = 0x20;
+pub(crate) const MAP_NORESERVE: c_int = 0x4000;
+pub(crate) const MAP_HUGETLB: c_int = 0x40000;
+pub(crate) const MAP_HUGE_SHIFT: c_int = 26;
+pub(crate) const MAP_HUGE_2MB: c_int = 21 << MAP_HUGE_SHIFT;
+pub(crate) const MAP_HUGE_1GB: c_int = 30 << MAP_HUGE_SHIFT;
+pub(crate) const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+pub(crate) const MADV_DONTNEED: c_int = 4;
+pub(crate) const MADV_FREE: c_int = 8;
+pub(crate) const MADV_HUGEPAGE: c_int = 14;
+pub(crate) const MADV_COLLAPSE: c_int = 25;
+pub(crate) const MPOL_PREFERRED: c_ulong = 1;
+
+// Kernel: files, clocks, entropy, resource usage.
+pub(crate) const O_RDONLY: c_int = 0;
+pub(crate) const O_CLOEXEC: c_int = 0x80000;
+pub(crate) const R_OK: c_int = 4;
+pub(crate) const CLOCK_MONOTONIC: c_int = 1;
+pub(crate) const GRND_NONBLOCK: c_uint = 1;
+pub(crate) const RUSAGE_SELF: c_int = 0;
+
+// Kernel: futex operations.
+pub(crate) const FUTEX_WAIT_PRIVATE: c_int = 128;
+pub(crate) const FUTEX_WAKE_PRIVATE: c_int = 1 | 128;
+
+// Kernel: system call numbers.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SYS_futex: c_long = 202;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SYS_mbind: c_long = 237;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SYS_getcpu: c_long = 309;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SYS_getrandom: c_long = 318;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const SYS_futex: c_long = 98;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const SYS_mbind: c_long = 235;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const SYS_getcpu: c_long = 168;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const SYS_getrandom: c_long = 278;
+
+// C library: glibc and musl agree on these for both architectures.
+pub(crate) const _SC_PAGESIZE: c_int = 30;
+pub(crate) const _SC_PHYS_PAGES: c_int = 85;
+pub(crate) const _PC_PATH_MAX: c_int = 4;
+pub(crate) const RTLD_DEFAULT: *mut c_void = core::ptr::null_mut();
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct timeval {
+    pub(crate) tv_sec: c_long,
+    pub(crate) tv_usec: c_long,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct timespec {
+    pub(crate) tv_sec: c_long,
+    pub(crate) tv_nsec: c_long,
+}
+
+#[repr(C)]
+#[allow(clippy::struct_field_names)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct rusage {
+    pub(crate) ru_utime: timeval,
+    pub(crate) ru_stime: timeval,
+    pub(crate) ru_maxrss: c_long,
+    pub(crate) ru_ixrss: c_long,
+    pub(crate) ru_idrss: c_long,
+    pub(crate) ru_isrss: c_long,
+    pub(crate) ru_minflt: c_long,
+    pub(crate) ru_majflt: c_long,
+    pub(crate) ru_nswap: c_long,
+    pub(crate) ru_inblock: c_long,
+    pub(crate) ru_oublock: c_long,
+    pub(crate) ru_msgsnd: c_long,
+    pub(crate) ru_msgrcv: c_long,
+    pub(crate) ru_nsignals: c_long,
+    pub(crate) ru_nvcsw: c_long,
+    pub(crate) ru_nivcsw: c_long,
+    /// musl reserves sixteen further words after the kernel's fields.
+    #[cfg(target_env = "musl")]
+    __reserved: [c_long; 16],
+}
+
+// A `no_std` binary links no C library by default, so name it here. glibc
+// before 2.34 keeps the pthread and dl entry points in separate libraries.
+#[link(name = "c")]
+#[cfg_attr(target_env = "gnu", link(name = "pthread"), link(name = "dl"))]
+unsafe extern "C" {
+    pub(crate) fn __errno_location() -> *mut c_int;
+    pub(crate) fn abort() -> !;
+
+    pub(crate) fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: i64,
+    ) -> *mut c_void;
+    pub(crate) fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    pub(crate) fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+    pub(crate) fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+
+    pub(crate) fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+    pub(crate) fn read(fd: c_int, buf: *mut c_void, count: usize) -> ssize_t;
+    pub(crate) fn write(fd: c_int, buf: *const c_void, count: usize) -> ssize_t;
+    pub(crate) fn close(fd: c_int) -> c_int;
+    pub(crate) fn access(path: *const c_char, amode: c_int) -> c_int;
+
+    pub(crate) fn sysconf(name: c_int) -> c_long;
+    pub(crate) fn pathconf(path: *const c_char, name: c_int) -> c_long;
+    pub(crate) fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
+    pub(crate) fn clock_gettime(clk_id: c_int, tp: *mut timespec) -> c_int;
+    pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
+    pub(crate) fn sched_yield() -> c_int;
+    pub(crate) fn syscall(num: c_long, ...) -> c_long;
+    pub(crate) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+
+    pub(crate) fn pthread_key_create(
+        key: *mut pthread_key_t,
+        dtor: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> c_int;
+    pub(crate) fn pthread_key_delete(key: pthread_key_t) -> c_int;
+    pub(crate) fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
+
+    pub(crate) static mut environ: *mut *mut c_char;
+}
+
+// glibc's shared object exports `pthread_atfork` only on its older
+// architectures. Elsewhere (aarch64, for one) it exists only in
+// `libc_nonshared.a`, which a `no_std` cdylib does not link, so glibc builds
+// make the call that wrapper makes.
+#[cfg(target_env = "gnu")]
+unsafe extern "C" {
+    pub(crate) static mut stdout: *mut c_void;
+    pub(crate) static mut stderr: *mut c_void;
+    pub(crate) static __dso_handle: *mut c_void;
+    pub(crate) fn __register_atfork(
+        prepare: Option<extern "C" fn()>,
+        parent: Option<extern "C" fn()>,
+        child: Option<extern "C" fn()>,
+        dso_handle: *mut c_void,
+    ) -> c_int;
+}
+
+#[cfg(target_env = "musl")]
+unsafe extern "C" {
+    pub(crate) fn pthread_atfork(
+        prepare: Option<extern "C" fn()>,
+        parent: Option<extern "C" fn()>,
+        child: Option<extern "C" fn()>,
+    ) -> c_int;
+}
+
+/// The calling thread's `errno` slot.
+#[inline]
+pub(crate) fn errno_location() -> *mut c_int {
+    // SAFETY: the C library returns this thread's writable errno slot.
+    unsafe { __errno_location() }
+}
+
+/// The process environment block.
+#[inline]
+pub(crate) fn environ_block() -> *mut *mut c_char {
+    // SAFETY: reads the C library's `environ` pointer by value.
+    unsafe { environ }
+}
+
+/// `futex(uaddr, op, val, NULL)` made directly, so the calling thread's `errno`
+/// is never written: `free` reaches the lock that uses this, and `free` must
+/// leave `errno` alone. Returns the kernel's result, a negative error number on
+/// failure.
+///
+/// # Safety
+///
+/// `uaddr` must point to a live futex word.
+#[inline]
+pub(crate) unsafe fn futex(uaddr: *const u32, op: c_int, val: u32) -> isize {
+    let result: isize;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the Linux x86-64 system call convention; the kernel clobbers
+    // only `rcx` and `r11`. The timeout argument is null.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_futex as isize => result,
+            in("rdi") uaddr,
+            in("rsi") op as isize,
+            in("rdx") val as usize,
+            in("r10") 0_usize,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the Linux aarch64 system call convention. The timeout argument
+    // is null.
+    unsafe {
+        core::arch::asm!(
+            "svc 0",
+            in("x8") SYS_futex as isize,
+            inlateout("x0") uaddr as isize => result,
+            in("x1") op as isize,
+            in("x2") val as usize,
+            in("x3") 0_usize,
+            options(nostack),
+        );
+    }
+    result
+}

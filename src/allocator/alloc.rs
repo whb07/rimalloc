@@ -48,7 +48,6 @@ pub use public_malloc::{
     mi_heap_malloc, mi_heap_malloc_small, mi_heap_zalloc_small, mi_malloc, mi_malloc_small,
     mi_theap_malloc, mi_theap_malloc_small, mi_theap_zalloc_small, mi_zalloc_small,
 };
-#[cfg(all(unix, not(target_os = "wasi")))]
 #[allow(unused_imports)]
 pub use string_path::{mi_heap_realpath, mi_realpath, mi_theap_realpath};
 #[allow(unused_imports)]

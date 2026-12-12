@@ -1,5 +1,12 @@
 //! Checks the selected backend against the contract (PAL_SPEC.md section 7.1).
 
+#[cfg(all(target_os = "macos", not(miri)))]
+mod apple;
+#[cfg(all(target_os = "macos", not(miri)))]
+mod sys_apple;
+#[cfg(all(target_os = "linux", not(miri)))]
+mod sys_linux;
+
 use core::ffi::c_void;
 use core::ptr;
 
@@ -70,7 +77,7 @@ fn slots_start_at_their_initial_values_on_a_new_thread() {
         assert_eq!(libc::pthread_join(thread, ptr::null_mut()), 0);
     }
 
-    let theap_empty = crate::platform::__mi_theap_empty() as usize;
+    let theap_empty = crate::allocator::init::__mi_theap_empty() as usize;
     let locals_empty = ptr::from_ref(&crate::allocator::threadlocal::mi_thread_locals_empty) as usize;
     let expected = if super::TLS_INIT_AS_NULL {
         [0; ThreadSlot::COUNT]
@@ -120,4 +127,39 @@ fn a_slot_is_private_to_its_thread() {
         assert_eq!(elsewhere, 0);
         assert_eq!(here, ptr::from_mut(&mut marker) as usize);
     });
+}
+
+/// An explicit `mi_thread_done` must disarm the exit hook, or the destructor
+/// would run on a heap that has already been released.
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn explicit_thread_done_disarms_the_exit_hook() {
+    use crate::allocator::init::{mi_thread_done, mi_thread_init};
+
+    let key = super::backend::thread_exit_key();
+    let cleared = run_in_new_thread(move || {
+        let mut cleared = true;
+        for _ in 0..3 {
+            mi_thread_init();
+            // SAFETY: initialization registered the process-lifetime key;
+            // `pthread_getspecific` only reads this thread's value.
+            assert!(!unsafe { libc::pthread_getspecific(key) }.is_null());
+            mi_thread_done();
+            // SAFETY: the key stays registered after thread teardown. Only the
+            // pointer value is inspected, never the released heap.
+            cleared &= unsafe { libc::pthread_getspecific(key) }.is_null();
+        }
+        // Restore a live association even when testing a broken version, so
+        // its stale destructor cannot run while the failure is reported.
+        mi_thread_init();
+        cleared
+    });
+    assert!(cleared, "explicit teardown left a released thread heap armed");
+}
+
+#[cfg(not(miri))]
+#[test]
+fn process_hooks_are_registered_with_the_loader() {
+    assert!(!crate::internal::_mi_preloading());
+    assert!(super::backend::PROCESS_ATTACH as usize != 0);
 }

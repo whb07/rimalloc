@@ -1,8 +1,6 @@
 #![allow(dead_code)]
 
 use core::ffi::{c_char, c_void};
-#[cfg(all(unix, not(target_os = "wasi")))]
-use core::ffi::{c_int, c_long};
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,20 +9,10 @@ use crate::core_types::{BorrowedHeap, ThreadHeapLocal};
 use crate::internal::{_mi_memcpy, _mi_strlen, _mi_strnlen};
 use crate::mimalloc::mi_free;
 use crate::allocator::init::_mi_theap_default;
-#[cfg(all(unix, not(target_os = "wasi")))]
-use crate::prim::mi_set_errno;
+use crate::prim::{mi_set_errno, realpath};
 use crate::types::{ENOMEM, mi_heap_t, mi_theap_t};
 
 use super::{mi_heap_borrowed_theap_local, mi_theap_malloc, mi_zalloc};
-
-// SAFETY: these declarations match the Unix libc signatures. Call sites keep
-// input C strings readable and any nonnull output buffers writable for the
-// duration and extent required by the corresponding libc operation.
-#[cfg(all(unix, not(target_os = "wasi")))]
-unsafe extern "C" {
-    fn pathconf(path: *const c_char, name: c_int) -> c_long;
-    fn realpath(fname: *const c_char, resolved_name: *mut c_char) -> *mut c_char;
-}
 
 /// # Safety
 /// The allocator process/TLS lifecycle must permit current-thread
@@ -235,7 +223,6 @@ pub unsafe extern "C" fn mi_heap_strndup(
     unsafe { mi_theap_strndup_typed(theap, s, n) }
 }
 
-#[cfg(all(unix, not(target_os = "wasi")))]
 fn mi_path_max() -> usize {
     static PATH_MAX: AtomicUsize = AtomicUsize::new(0);
     let pmax = PATH_MAX.load(Ordering::Acquire);
@@ -243,14 +230,7 @@ fn mi_path_max() -> usize {
         return pmax;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const _PC_PATH_MAX: c_int = 4;
-    #[cfg(target_vendor = "apple")]
-    const _PC_PATH_MAX: c_int = 5;
-
-    // SAFETY: the static `"/"` string is NUL-terminated and readable for the
-    // synchronous libc query; `_PC_PATH_MAX` is the target's path-limit key.
-    let m = unsafe { pathconf(c"/".as_ptr(), _PC_PATH_MAX) };
+    let m = crate::prim::path_max();
     let pmax = if m <= 0 {
         4096
     } else if m < 256 {
@@ -264,7 +244,6 @@ fn mi_path_max() -> usize {
     PATH_MAX.load(Ordering::Acquire)
 }
 
-#[cfg(all(unix, not(target_os = "wasi")))]
 /// # Safety
 /// `fname` must be a readable NUL-terminated path. A nonnull `resolved_name`
 /// must satisfy libc `realpath`'s output-buffer requirements. When
@@ -306,7 +285,6 @@ unsafe fn mi_theap_realpath_typed(
     }
 }
 
-#[cfg(all(unix, not(target_os = "wasi")))]
 /// # Safety
 /// `fname` must point to a readable NUL-terminated path. If `resolved_name` is
 /// non-null, it must satisfy libc `realpath`'s output-buffer requirements. When
@@ -347,7 +325,6 @@ pub unsafe extern "C" fn mi_theap_realpath(
     unsafe { mi_theap_realpath_typed(theap, fname, resolved_name) }
 }
 
-#[cfg(all(unix, not(target_os = "wasi")))]
 /// # Safety
 /// `heap` must identify a live initialized heap owned by the current thread,
 /// with a stable thread-heap association and exclusive access to local
@@ -383,7 +360,6 @@ pub unsafe extern "C" fn mi_heap_realpath(
     unsafe { mi_theap_realpath_typed(theap, fname, resolved_name) }
 }
 
-#[cfg(all(unix, not(target_os = "wasi")))]
 /// # Safety
 /// `fname` must point to a readable NUL-terminated path. If `resolved_name` is
 /// non-null, it must satisfy libc `realpath`'s output-buffer requirements. When

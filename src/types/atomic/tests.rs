@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(all(target_os = "linux", not(debug_assertions)))]
-use crate::atomic::mi_lock_t;
 use crate::core_types::{
     LocalFreeList, OwnedAbandonedPage, PageFlags, PageOwnerId, PagePtr, PageThreadId,
     ThreadFreeOwner, ThreadFreeWord,
@@ -12,21 +10,6 @@ use core::{
     ptr::{self, NonNull},
     sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize},
 };
-
-#[cfg(all(target_os = "linux", not(debug_assertions)))]
-#[test]
-fn linux_mi_lock_matches_pthread_mutex_layout() {
-    assert_eq!(
-        core::mem::size_of::<mi_lock_t>(),
-        core::mem::size_of::<libc::pthread_mutex_t>(),
-        "Linux mi_lock_t should match the pthread_mutex_t-backed C layout"
-    );
-    assert_eq!(
-        core::mem::align_of::<mi_lock_t>(),
-        core::mem::align_of::<usize>(),
-        "Linux mi_lock_t should keep pthread mutex alignment"
-    );
-}
 
 #[test]
 fn atomic_usize_field_updates_stack_atomic_word() {

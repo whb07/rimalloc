@@ -119,56 +119,18 @@ pub(super) unsafe fn mi_arena_try_claim_abandoned_at(
         // stable for validation of the typed index.
         slice_index < unsafe { (*arena.cast::<MiArenaPrefix>()).slice_count }
     );
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let page = {
-        let index = slice_index;
-        let page_addr: usize;
-        // SAFETY: the caller guarantees the live arena prefix layout and stable
-        // pages_meta value; the checked index selects either its metadata array
-        // entry or the aligned arena slice without dereferencing the result.
-        unsafe {
-            core::arch::asm!(
-                "mov {page_addr}, qword ptr [{arena} + {pages_meta_offset}]",
-                "test {page_addr}, {page_addr}",
-                "je 2f",
-                "imul {index}, {index}, {page_size}",
-                "add {page_addr}, {index}",
-                "jmp 3f",
-                "2:",
-                "shl {index}, {slice_shift}",
-                "lea {page_addr}, [{arena} + {index}]",
-                "3:",
-                arena = in(reg) arena,
-                index = inout(reg) index => _,
-                page_addr = out(reg) page_addr,
-                pages_meta_offset = const offset_of!(MiArenaPrefix, pages_meta),
-                page_size = const size_of::<mi_page_t>(),
-                slice_shift = const MI_ARENA_SLICE_SIZE.trailing_zeros(),
-                options(nostack, readonly)
-            );
-        }
-        page_addr as *mut mi_page_t
-    };
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let page = {
-        // SAFETY: the caller keeps the initialized pages_meta field readable
-        // and stable for this projection mode snapshot.
-        let pages_meta = unsafe { (*arena.cast::<MiArenaPrefix>()).pages_meta };
-        if !pages_meta.is_null() {
-            // SAFETY: the checked slice index is in bounds for the caller-proven
-            // live separate page-metadata array.
-            unsafe { pages_meta.add(slice_index) }
-        } else {
-            // SAFETY: the caller-proven arena backing covers the checked whole
-            // slice offset and colocates aligned live page metadata there.
-            unsafe {
-                arena
-                    .cast::<u8>()
-                    .add(slice_index * MI_ARENA_SLICE_SIZE)
-                    .cast::<mi_page_t>()
-            }
-        }
-    };
+    // SAFETY: the caller guarantees the live arena prefix layout and stable
+    // pages_meta value; the checked index selects either the entry of its
+    // separate page-metadata array or the aligned arena slice that colocates
+    // the page metadata, without dereferencing the result.
+    let page = unsafe {
+        crate::pal::table_or_inline_element::<
+            { offset_of!(MiArenaPrefix, pages_meta) },
+            { size_of::<mi_page_t>() },
+            { MI_ARENA_SLICE_SIZE.trailing_zeros() },
+        >(arena.cast::<u8>(), slice_index)
+    }
+    .cast::<mi_page_t>();
     // SAFETY: both projection modes produce non-null aligned live page metadata
     // at the caller-proven abandoned slice start.
     let page_ptr = unsafe { PagePtr::new_unchecked(page) };

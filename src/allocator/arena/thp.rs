@@ -19,12 +19,6 @@ const MI_THP_ARENA_THRESHOLD: usize = 32 * MI_MiB;
 static ARENA_PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static THP_ARMED: AtomicBool = AtomicBool::new(false);
 
-/// Whether new OS memory for arenas should ask for transparent huge pages.
-#[inline]
-pub(crate) fn mi_arena_thp_armed() -> bool {
-    THP_ARMED.load(Ordering::Relaxed)
-}
-
 /// Count `bytes` of arena pages handed out, and arm huge pages on first crossing the threshold.
 ///
 /// # Safety
@@ -38,10 +32,7 @@ pub(super) unsafe fn mi_arena_thp_pages_added(subproc: SubprocPtr, bytes: usize)
     if total < MI_THP_ARENA_THRESHOLD || THP_ARMED.swap(true, Ordering::AcqRel) {
         return;
     }
-    #[cfg(any(windows, target_os = "emscripten", target_os = "wasi"))]
-    let _ = subproc;
     // SAFETY: registered arenas stay live, and each arena's header starts its mapping.
-    #[cfg(all(not(windows), not(target_os = "emscripten"), not(target_os = "wasi")))]
     unsafe {
         for index in 0..mi_arenas_get_count_typed(subproc) {
             let Some(index) = ArenaIndex::from_usize(index) else {
@@ -50,7 +41,7 @@ pub(super) unsafe fn mi_arena_thp_pages_added(subproc: SubprocPtr, bytes: usize)
             let arena = mi_arena_from_index_typed(subproc, index);
             if !arena.is_null() {
                 let slices = (*arena.cast::<MiArenaPrefix>()).slice_count;
-                crate::platform::unix::_mi_prim_thp_enable(arena.cast(), mi_size_of_slices(slices));
+                crate::prim::_mi_prim_thp_enable(arena.cast(), mi_size_of_slices(slices));
             }
         }
     }
@@ -71,13 +62,16 @@ mod tests {
     /// holds whatever other tests in the process have allocated).
     #[test]
     fn arena_pages_past_the_threshold_arm_huge_pages() {
+        if !crate::prim::HAS_TRANSPARENT_HUGE_PAGES {
+            return;
+        }
         // SAFETY: each block is allocated and freed once on this thread.
         unsafe {
             let blocks: [*mut c_void; 16] = core::array::from_fn(|_| {
                 crate::allocator::alloc::mi_malloc(MI_THP_ARENA_THRESHOLD / 8)
             });
             assert!(blocks.iter().all(|p| !p.is_null()));
-            assert!(mi_arena_thp_armed());
+            assert!(THP_ARMED.load(Ordering::Relaxed));
             for p in blocks {
                 crate::allocator::free::mi_free(p);
             }

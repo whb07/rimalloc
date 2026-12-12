@@ -4,7 +4,6 @@
 // specific platform startup paths.
 #![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
 
-mod cpu;
 mod subproc;
 mod subproc_registry;
 mod thread;
@@ -34,16 +33,11 @@ use crate::types::{
 };
 pub(crate) use tls::{
     _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek, _mi_theap_default,
-    _mi_theap_default_raw, _mi_thread_is_initialized, MI_THEAP_INITASNULL,
+    __mi_theap_empty, _mi_theap_default_raw, _mi_thread_is_initialized, MI_THEAP_INITASNULL,
 };
 pub(crate) use tls::{mi_theap_main_tls_peek, mi_theap_main_tls_set};
 
-#[cfg(target_os = "linux")]
-core::arch::global_asm!(".hidden _mi_theap_empty");
-#[cfg(target_os = "linux")]
-core::arch::global_asm!(".hidden _mi_cpu_stosb_max");
-#[cfg(target_os = "linux")]
-core::arch::global_asm!(".hidden subproc_main");
+crate::pal::hidden_static!("_mi_theap_empty");
 
 pub const MI_TLD_INVALID: *mut mi_tld_t = core::ptr::dangling_mut::<mi_tld_t>();
 
@@ -107,25 +101,26 @@ static OPTIONS_POST_INIT_STATE: AtomicUsize = AtomicUsize::new(0);
 static PROCESS_DONE: AtomicBool = AtomicBool::new(false);
 static OS_PRELOADING: AtomicBool = AtomicBool::new(true);
 static SUBPROC_TOTAL_COUNT: AtomicUsize = AtomicUsize::new(0);
-#[cfg_attr(target_os = "linux", unsafe(no_mangle))]
-static mut subproc_main: MiSubprocPrefix = MiSubprocPrefix {
-    subproc_seq: 0,
-    next: ptr::null_mut(),
-    prev: ptr::null_mut(),
-    arena_count: AtomicUsize::new(0),
-    arenas: [ptr::null_mut(); MI_MAX_ARENAS],
-    arena_reserve_lock: mi_lock_t::new(),
-    purge_expire: core::sync::atomic::AtomicI64::new(0),
-    heap_main: ptr::null_mut(),
-    heaps: ptr::null_mut(),
-    heaps_lock: mi_lock_t::new(),
-    thread_count: AtomicUsize::new(0),
-    thread_total_count: AtomicUsize::new(0),
-    heap_count: AtomicUsize::new(0),
-    heap_total_count: AtomicUsize::new(0),
-    memid: mi_memid_none(),
-    stats: MI_STATS_NULL(),
-};
+crate::pal::pic_static! {
+    static mut subproc_main: MiSubprocPrefix = MiSubprocPrefix {
+        subproc_seq: 0,
+        next: ptr::null_mut(),
+        prev: ptr::null_mut(),
+        arena_count: AtomicUsize::new(0),
+        arenas: [ptr::null_mut(); MI_MAX_ARENAS],
+        arena_reserve_lock: mi_lock_t::new(),
+        purge_expire: core::sync::atomic::AtomicI64::new(0),
+        heap_main: ptr::null_mut(),
+        heaps: ptr::null_mut(),
+        heaps_lock: mi_lock_t::new(),
+        thread_count: AtomicUsize::new(0),
+        thread_total_count: AtomicUsize::new(0),
+        heap_count: AtomicUsize::new(0),
+        heap_total_count: AtomicUsize::new(0),
+        memid: mi_memid_none(),
+        stats: MI_STATS_NULL(),
+    };
+}
 static mut subprocs: *mut mi_subproc_t = ptr::addr_of_mut!(subproc_main)
     .cast::<MiSubprocPrefix>()
     .cast::<mi_subproc_t>();
@@ -438,9 +433,6 @@ static mut heap_main: MiHeapMainPrefix = MiHeapMainPrefix {
     stats: MI_STATS_NULL(),
 };
 
-#[unsafe(no_mangle)]
-pub(crate) static mut _mi_cpu_stosb_max: usize = 0;
-
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 #[repr(C)]
@@ -556,7 +548,7 @@ pub(crate) extern "C" fn _mi_preloading() -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_is_redirected() -> bool {
-    unsafe { crate::prim::_mi_is_redirected() }
+    crate::prim::_mi_is_redirected()
 }
 
 /// # Safety
@@ -806,7 +798,7 @@ unsafe fn mi_process_init_inner() {
     {
         unsafe {
             PROCESS_INITIALIZED.store(true, Ordering::Release);
-            cpu::mi_detect_cpu_features();
+            crate::pal::cpu_init();
             subproc::main_init();
             crate::allocator::stats::_mi_stats_init();
             crate::os::_mi_os_init();
@@ -840,7 +832,7 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
         _mi_options_post_init();
         OPTIONS_POST_INIT_STATE.store(2, Ordering::Release);
     }
-    if unsafe { crate::prim::_mi_is_redirected() } {
+    if crate::prim::_mi_is_redirected() {
         _mi_verbose_message(format_args!("malloc is redirected.\n"));
     }
     let mut msg: *const c_char = ptr::null();
@@ -865,14 +857,7 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
     // On macOS interposition builds, libmalloc drives fork quiescence in
     // subsystem order through `mi_introspection.{force_lock,force_unlock,reinit_lock}`
     // instead of `pthread_atfork` (which would run ahead of `libobjc`/`dyld`).
-    #[cfg(all(
-        not(miri),
-        not(windows),
-        not(target_os = "emscripten"),
-        not(target_os = "wasi"),
-        not(mi_osx_interpose)
-    ))]
-    {
+    if cfg!(not(mi_osx_interpose)) {
         static FORK_HANDLERS_REGISTERED: AtomicBool = AtomicBool::new(false);
         if !FORK_HANDLERS_REGISTERED.swap(true, Ordering::AcqRel) {
             crate::prim::_mi_prim_register_fork_handlers(
@@ -963,7 +948,7 @@ mod tests {
     #[test]
     fn linux_theap_main_tls_is_thread_local() {
         let previous = super::mi_theap_main_tls_peek();
-        let marker = crate::platform::__mi_theap_empty();
+        let marker = super::__mi_theap_empty();
         let marker_addr = marker as usize;
 
         super::mi_theap_main_tls_set(crate::core_types::ThreadHeapPtr::new(marker));

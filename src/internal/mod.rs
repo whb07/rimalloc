@@ -17,11 +17,7 @@ mod block_link;
 pub(crate) mod cstr;
 #[cfg(feature = "guarded")]
 pub(crate) mod guarded;
-#[cfg(target_arch = "x86_64")]
-mod memcpy;
 pub(crate) mod memid;
-#[cfg(target_arch = "x86_64")]
-pub use memcpy::_mi_memcpy;
 mod page_flags;
 mod page_location;
 mod page_metadata;
@@ -34,9 +30,6 @@ use core::ptr;
 
 pub use self::bits::MI_MiB;
 use self::bits::{MI_MAX_VABITS, MI_PAGE_MAP_FLAT, MI_SIZE_SHIFT};
-#[cfg(not(any(target_os = "macos", windows)))]
-pub(crate) use self::random::_mi_random_init;
-#[cfg(any(target_os = "macos", windows))]
 pub(crate) use self::random::_mi_random_init_weak;
 pub(crate) use crate::allocator::alloc::_mi_page_malloc_zero_typed;
 use crate::allocator::arena::MI_ARENA_SLICE_SIZE;
@@ -63,15 +56,14 @@ pub(crate) use crate::allocator::thread_heap::_mi_theap_random_next;
 use crate::core_types::PageQueuePtr;
 #[cfg(feature = "guarded")]
 use crate::core_types::{GuardedConfig, GuardedDecision};
-pub(crate) use cstr::{_mi_strlcpy, _mi_strlen, _mi_strnicmp, _mi_strnlen, _mi_toupper};
+pub(crate) use cstr::{_mi_strlen, _mi_strnlen, _mi_toupper};
 pub(crate) use crate::platform::os::{
     _mi_os_alloc, _mi_os_commit, _mi_os_commit_ex, _mi_os_free, _mi_os_free_ex,
     _mi_os_good_alloc_size, _mi_os_has_overcommit, _mi_os_has_virtual_reserve,
     _mi_os_page_size_typed, _mi_os_purge_ex, _mi_os_reuse, _mi_os_virtual_address_bits,
 };
-#[cfg(windows)]
-pub(crate) use crate::platform::os::{_mi_os_canuse_large_page, _mi_os_get_aligned_hint};
-pub(crate) use crate::platform::{_mi_allocator_done, _mi_allocator_init};
+pub use crate::pal::{_mi_memcpy, _mi_memset};
+pub(crate) use crate::prim::{_mi_allocator_done, _mi_allocator_init};
 use crate::types::{mi_block_t, mi_heap_t, mi_page_queue_t, mi_page_t, mi_theap_t};
 #[cfg(test)]
 pub use block_link::mi_block_set_nextx;
@@ -104,7 +96,6 @@ pub const MI_TRACK_ENABLED_FULL: usize = 0;
 pub const MI_GUARDED: usize = if cfg!(feature = "guarded") { 1 } else { 0 };
 pub const MI_PAGE_META_IS_SEPARATED: usize = if MI_PAGE_MAP_FLAT != 0 { 0 } else { 1 };
 pub const MI_BIG_ENDIAN: usize = if cfg!(target_endian = "big") { 1 } else { 0 };
-pub const __wasi__: usize = if cfg!(target_os = "wasi") { 1 } else { 0 };
 
 pub const MI_PAGE_MAP_SUB_SHIFT: usize = 13;
 pub const MI_PAGE_MAP_SUB_COUNT: usize = 1usize << MI_PAGE_MAP_SUB_SHIFT;
@@ -452,7 +443,7 @@ pub unsafe fn _mi_ptr_page(p: *const c_void) -> *mut mi_page_t {
         crate::internal::mi_assert_internal!(
             p.is_null() || crate::mimalloc::mi_is_in_heap_region(p)
         );
-        if MI_DEBUG != 0 || MI_SECURE != 0 || cfg!(target_vendor = "apple") {
+        if MI_DEBUG != 0 || MI_SECURE != 0 || crate::prim::HAS_FOREIGN_POINTERS {
             _mi_checked_ptr_page(p)
         } else {
             _mi_unchecked_ptr_page(p)
@@ -581,28 +572,6 @@ pub(crate) unsafe fn mi_theap_malloc_use_guarded(
     }
 }
 
-/// # Safety
-/// `dst..dst + n` must be valid for writes.
-#[inline]
-pub unsafe fn mi_rep_stosb(dst: *mut c_void, val: u8, n: usize) {
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        {
-            core::arch::asm!(
-                "rep stosb",
-                inout("rdi") dst => _,
-                inout("rcx") n => _,
-                in("al") val,
-                options(nostack, preserves_flags),
-            );
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            ptr::write_bytes(dst.cast::<u8>(), val, n);
-        }
-    }
-}
-
 #[inline]
 pub const fn mi_slice_count_of_size(size: usize) -> usize {
     _mi_divide_up(size, MI_ARENA_SLICE_SIZE)
@@ -618,57 +587,6 @@ pub(crate) const fn mi_committed_bytes_of_slices(
     bcount: usize,
 ) -> crate::core_types::CommittedBytes {
     crate::core_types::CommittedBytes::new(mi_size_of_slices(bcount))
-}
-
-#[inline]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-unsafe fn mi_cpu_stosb_max() -> usize {
-    let max: usize;
-    unsafe {
-        core::arch::asm!(
-            "mov {max}, qword ptr [rip + _mi_cpu_stosb_max]",
-            max = lateout(reg) max,
-            options(nostack, readonly, preserves_flags)
-        );
-    }
-    max
-}
-
-#[inline]
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-unsafe fn mi_cpu_stosb_max() -> usize {
-    unsafe { crate::allocator::init::_mi_cpu_stosb_max }
-}
-
-/// # Safety
-/// For `n > 0`, `src` must point to `n` initialized readable bytes and `dst` to
-/// `n` writable bytes; the regions must be disjoint. No alignment is required.
-/// For `n == 0`, neither pointer is accessed and each may be null or dangling.
-#[cfg(not(target_arch = "x86_64"))]
-#[inline]
-pub unsafe fn _mi_memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    // SAFETY: the caller provides the initialized source and disjoint writable
-    // destination ranges required by copy_nonoverlapping.
-    unsafe {
-        ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), n);
-    }
-    dst
-}
-
-/// # Safety
-/// `dst..dst + n` must be valid for writes.
-#[inline]
-pub unsafe fn _mi_memset(dst: *mut c_void, val: i32, n: usize) {
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if n <= mi_cpu_stosb_max() {
-                mi_rep_stosb(dst, val as u8, n);
-                return;
-            }
-        }
-        ptr::write_bytes(dst, val as u8, n);
-    }
 }
 
 /// # Safety

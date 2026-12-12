@@ -13,7 +13,7 @@ use crate::internal::cstr::_mi_strnlen;
 use crate::internal::MI_DEBUG;
 use crate::internal::atomic::{mi_lock_acquire, mi_lock_release, mi_lock_s, mi_lock_t};
 use crate::pal::{self, ThreadSlot};
-use crate::platform::_mi_prim_out_stderr;
+use crate::prim::_mi_prim_out_stderr;
 use crate::types::{
     Errno, ErrorCallback, ErrorCallbackArg, MiLockGuard, MiLockPtr, OutputCallback,
     OutputCallbackArg,
@@ -23,27 +23,6 @@ use crate::types::{MI_MALLOC_VERSION, mi_error_fun, mi_output_fun};
 use super::{mi_option_t, storage};
 
 const MI_MAX_DELAY_OUTPUT: usize = 16 * 1024;
-
-unsafe extern "C" {
-    #[link_name = "abort"]
-    fn c_abort() -> !;
-}
-
-// SAFETY: C stdout/stderr symbol comparisons stay behind platform-gated libc file handles.
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-unsafe extern "C" {
-    #[link_name = "stdout"]
-    static mut C_STDOUT: *mut c_void;
-    #[link_name = "stderr"]
-    static mut C_STDERR: *mut c_void;
-}
-#[cfg(target_vendor = "apple")]
-unsafe extern "C" {
-    #[link_name = "__stdoutp"]
-    static mut C_STDOUT: *mut c_void;
-    #[link_name = "__stderrp"]
-    static mut C_STDERR: *mut c_void;
-}
 
 struct DelayedOutputBuffer(UnsafeCell<[u8; MI_MAX_DELAY_OUTPUT + 1]>);
 
@@ -116,23 +95,7 @@ pub(crate) fn restore_error_callback(snapshot: (Option<mi_error_fun>, *mut c_voi
 
 #[inline]
 fn mi_output_is_c_file(out: mi_output_fun) -> bool {
-    let p = OutputCallback::new(Some(out)).storage_ptr();
-    #[cfg(any(
-        all(target_os = "linux", not(target_env = "musl")),
-        target_vendor = "apple"
-    ))]
-    {
-        // SAFETY: C stdout/stderr symbol comparisons stay behind platform-gated libc file handles.
-        p == unsafe { C_STDOUT } || p == unsafe { C_STDERR }
-    }
-    #[cfg(not(any(
-        all(target_os = "linux", not(target_env = "musl")),
-        target_vendor = "apple"
-    )))]
-    {
-        let _ = p;
-        false
-    }
+    pal::is_stdio_stream(OutputCallback::new(Some(out)).storage_ptr())
 }
 
 // SAFETY: stderr output validates C strings before forwarding to the primitive backend.
@@ -481,7 +444,7 @@ pub(super) unsafe fn error_message(err: c_int, fmt: *const c_char) {
 
 pub(super) fn mi_error_default(err: Errno) {
     if err == Errno::EFAULT && (MI_DEBUG > 0 || cfg!(feature = "secure")) {
-        unsafe { c_abort() };
+        pal::abort();
     }
 }
 
@@ -590,35 +553,18 @@ pub(super) unsafe fn mi_assert_fail(
     } else {
         unsafe { CStr::from_ptr(func).to_str().unwrap_or("") }
     };
-    unsafe {
-        unsafe extern "C" {
-            fn dprintf(
-                fd: core::ffi::c_int,
-                format: *const core::ffi::c_char,
-                ...
-            ) -> core::ffi::c_int;
-        }
-        dprintf(
-            2,
-            c"mimalloc PANIC or ASSERT FAILED: at %s:%d, %s\n  assertion: %s\n".as_ptr(),
-            if fname.is_empty() {
-                c"".as_ptr()
-            } else {
-                fname.as_ptr() as *const _
-            },
-            line,
-            if func.is_empty() {
-                c"".as_ptr()
-            } else {
-                func.as_ptr() as *const _
-            },
-            if assertion.is_empty() {
-                c"".as_ptr()
-            } else {
-                assertion.as_ptr() as *const _
-            },
-        );
-    }
+    // Write the failure straight to the platform's diagnostic output first:
+    // the registered output path below may itself be what is broken.
+    let mut buf = [0 as c_char; 512];
+    crate::internal::cstr::mi_vsnprintf_args(
+        &mut buf,
+        format_args!(
+            "mimalloc PANIC or ASSERT FAILED: at {}:{}, {}\n  assertion: {}\n",
+            fname, line, func, assertion
+        ),
+    );
+    // SAFETY: `mi_vsnprintf_args` nul-terminated `buf`.
+    unsafe { _mi_prim_out_stderr(buf.as_ptr()) };
     _mi_fprintf(
         None,
         ptr::null_mut(),
@@ -627,7 +573,7 @@ pub(super) unsafe fn mi_assert_fail(
             fname, line, func, assertion
         ),
     );
-    unsafe { c_abort() };
+    pal::abort();
 }
 
 pub(super) fn configure_error_limits(max_errors: c_long, max_warnings: c_long) {
@@ -650,15 +596,24 @@ pub(super) fn add_stderr_output() {
     )
 ))]
 mod tests {
-    use super::{C_STDERR, C_STDOUT, mi_output_fun, mi_output_is_c_file};
+    use core::ffi::c_void;
+
+    use super::{mi_output_fun, mi_output_is_c_file};
+
+    unsafe extern "C" {
+        #[cfg_attr(target_vendor = "apple", link_name = "__stdoutp")]
+        static mut stdout: *mut c_void;
+        #[cfg_attr(target_vendor = "apple", link_name = "__stderrp")]
+        static mut stderr: *mut c_void;
+    }
 
     #[test]
     fn recognizes_c_stdio_streams() {
-        // SAFETY: `C_STDOUT` and `C_STDERR` are process-lifetime libc FILE* globals;
+        // SAFETY: `stdout` and `stderr` are process-lifetime libc FILE* globals;
         // `mi_output_is_c_file` only compares addresses and never invokes `out`.
         unsafe {
-            let stdout_as_fun: mi_output_fun = core::mem::transmute(C_STDOUT);
-            let stderr_as_fun: mi_output_fun = core::mem::transmute(C_STDERR);
+            let stdout_as_fun: mi_output_fun = core::mem::transmute(stdout);
+            let stderr_as_fun: mi_output_fun = core::mem::transmute(stderr);
             assert!(mi_output_is_c_file(stdout_as_fun));
             assert!(mi_output_is_c_file(stderr_as_fun));
         }

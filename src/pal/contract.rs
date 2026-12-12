@@ -5,9 +5,25 @@
 //! Dispatch is static; the traits exist so that a backend missing an operation
 //! fails to compile instead of falling through to a default.
 
-use core::ffi::c_void;
+use core::ffi::{c_char, c_int, c_void};
 
-use crate::types::mi_threadid_t;
+use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t, mi_threadid_t};
+
+/// What a backend reports about its memory system; upstream's
+/// `mi_os_mem_config_t`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct mi_os_mem_config_t {
+    pub page_size: usize,
+    pub large_page_size: usize,
+    pub alloc_granularity: usize,
+    pub physical_memory_in_kib: usize,
+    pub virtual_address_bits: usize,
+    pub has_overcommit: bool,
+    pub has_partial_free: bool,
+    pub has_virtual_reserve: bool,
+    pub has_transparent_huge_pages: bool,
+}
 
 /// The words of per-thread allocator state, as `Tls` slot indices.
 pub(crate) struct ThreadSlot;
@@ -59,4 +75,162 @@ pub(crate) trait Tls {
     /// one, with its low two bits clear, and never
     /// `MI_THREADID_ABANDONED_MAPPED`.
     fn thread_id() -> mi_threadid_t;
+}
+
+/// Page-level memory: upstream's `_mi_prim_*` memory set, with its signatures.
+/// Each call returns zero or an error number and leaves `errno` untouched.
+pub(crate) trait Memory {
+    /// True if [`Memory::thp_enable`] can do anything, so the core keeps the
+    /// accounting that decides when to call it.
+    const TRANSPARENT_HUGE_PAGES: bool = false;
+
+    /// True if pointers this allocator did not allocate can reach it, as on
+    /// systems that route every allocator's frees through one entry point.
+    /// Pointer-to-page lookups then check the page map instead of trusting it.
+    const FOREIGN_POINTERS: bool = false;
+
+    /// Default of the `allow_thp` option.
+    const ALLOW_THP_BY_DEFAULT: bool = true;
+
+    /// Default of the `pagemap_commit` option: true where committing the page
+    /// map on demand costs more than committing it up front.
+    const PAGEMAP_COMMIT_BY_DEFAULT: bool = false;
+
+    unsafe fn mem_init(config: *mut mi_os_mem_config_t);
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn alloc(
+        hint_addr: *mut c_void,
+        size: usize,
+        try_alignment: usize,
+        commit: bool,
+        allow_large: bool,
+        is_large: *mut bool,
+        is_zero: *mut bool,
+        addr: *mut *mut c_void,
+    ) -> c_int;
+    unsafe fn free(addr: *mut c_void, size: usize) -> c_int;
+    unsafe fn commit(start: *mut c_void, size: usize, is_zero: *mut bool) -> c_int;
+    unsafe fn decommit(start: *mut c_void, size: usize, needs_recommit: *mut bool) -> c_int;
+    unsafe fn reset(start: *mut c_void, size: usize) -> c_int;
+    unsafe fn reuse(start: *mut c_void, size: usize) -> c_int;
+    unsafe fn protect(start: *mut c_void, size: usize, protect: bool) -> c_int;
+    unsafe fn alloc_huge_os_pages(
+        hint_addr: *mut c_void,
+        size: usize,
+        numa_node: c_int,
+        is_zero: *mut bool,
+        addr: *mut *mut c_void,
+    ) -> c_int;
+
+    /// Asks for transparent huge pages on an existing mapping, and on every
+    /// mapping made from now on. Best effort.
+    unsafe fn thp_enable(_addr: *mut c_void, _size: usize) {}
+}
+
+/// Thread lifecycle. A thread's heap is created lazily on its first
+/// allocation, so only its exit needs the platform.
+pub(crate) trait Threads {
+    /// Arranges for `_mi_thread_done` to run when a thread that has a heap
+    /// exits.
+    unsafe fn exit_hook_install();
+    unsafe fn exit_hook_remove();
+    /// Called when a thread first gets a heap, and with null when it gives the
+    /// heap up.
+    unsafe fn exit_hook_arm(theap: *mut mi_theap_t);
+    fn yield_now();
+    fn is_in_threadpool() -> bool {
+        false
+    }
+}
+
+/// `abort` and the optional services. A backend that lacks a service keeps the
+/// default, and the core behaves correctly with it (PAL_SPEC.md section 7.3).
+pub(crate) trait Services {
+    /// False if [`Services::random_buf`] may allocate or take C library
+    /// locks, so a thread heap being initialized must seed itself weakly and
+    /// reseed once it is usable.
+    const RANDOM_BUF_DURING_HEAP_INIT: bool = true;
+
+    fn abort() -> !;
+
+    /// Milliseconds on a monotonic clock, or `None` without one.
+    fn clock_now_ms() -> Option<mi_msecs_t> {
+        None
+    }
+
+    /// Fills `buf` with entropy. On `false` the core uses its weak seed.
+    unsafe fn random_buf(_buf: *mut c_void, _buf_len: usize) -> bool {
+        false
+    }
+
+    /// Writes a nul-terminated diagnostic message.
+    unsafe fn out_stderr(_msg: *const c_char) {}
+
+    /// True if `stream` is the C library's `stdout` or `stderr`.
+    fn is_stdio_stream(_stream: *mut c_void) -> bool {
+        false
+    }
+
+    /// Copies the value of environment variable `name` into `result`.
+    unsafe fn getenv(_name: *const c_char, _result: *mut c_char, _result_size: usize) -> bool {
+        false
+    }
+
+    fn numa_node() -> usize {
+        0
+    }
+
+    fn numa_node_count() -> usize {
+        1
+    }
+
+    /// Fills in what the platform knows; the core has set its own counters.
+    unsafe fn process_info(_pinfo: *mut mi_process_info_t) {}
+
+    fn set_errno(_err: c_int) {}
+
+    /// C `realpath`: resolves `name` into `resolved`, which the caller sizes
+    /// from [`Services::path_max`]. Null on failure.
+    unsafe fn realpath(_name: *const c_char, _resolved: *mut c_char) -> *mut c_char {
+        core::ptr::null_mut()
+    }
+
+    /// The longest path `realpath` produces, or a value below one if unknown.
+    fn path_max() -> isize {
+        0
+    }
+
+    /// The address of C++ `std::get_new_handler`, or null.
+    fn cxx_get_new_handler() -> *mut c_void {
+        core::ptr::null_mut()
+    }
+
+    /// Registers the allocator's `fork` handlers.
+    fn register_fork_handlers(
+        _prepare: extern "C" fn(),
+        _parent: extern "C" fn(),
+        _child: extern "C" fn(),
+    ) {
+    }
+}
+
+/// The allocator's mutual-exclusion lock. Locks live in statics and inside
+/// allocator metadata, so `INIT` must be a valid unlocked lock that is safe to
+/// move before first use.
+///
+/// # Safety
+///
+/// `lock` and a successful `try_lock` must grant exclusive ownership until the
+/// owner calls `unlock`. No operation may modify the calling thread's `errno`
+/// or re-enter the allocator: `free` takes these locks.
+pub(crate) unsafe trait RawLock: Sized {
+    const INIT: Self;
+
+    fn lock(&self);
+    fn try_lock(&self) -> bool;
+
+    /// # Safety
+    ///
+    /// The calling thread must hold the lock.
+    unsafe fn unlock(&self);
 }

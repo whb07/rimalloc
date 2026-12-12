@@ -13,10 +13,7 @@
 
 use core::ffi::{c_char, c_int, c_long, c_void};
 
-#[cfg(windows)]
-pub type c_wchar = u16;
-#[cfg(not(windows))]
-pub type c_wchar = i32;
+pub use crate::pal::c_wchar;
 
 pub use crate::allocator::options::{
     mi_option_abandoned_page_purge, mi_option_abandoned_reclaim_on_free,

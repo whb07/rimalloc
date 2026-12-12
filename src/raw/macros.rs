@@ -542,7 +542,7 @@ core::arch::global_asm!(
     generic_local = sym crate::allocator::free::mi_free_generic_local,
     generic_mt = sym crate::allocator::free::mi_free_generic_mt,
     malloc_generic = sym crate::allocator::page::_mi_malloc_generic,
-    stosb_max = sym crate::allocator::init::_mi_cpu_stosb_max,
+    stosb_max = sym crate::pal::_mi_cpu_stosb_max,
 );
 
 /// # Safety

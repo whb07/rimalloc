@@ -242,7 +242,7 @@ unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
         }
         // SAFETY: allocator process initialization is complete; the primitive
         // yield retains and dereferences none of the heap/list pointers.
-        unsafe { _mi_prim_thread_yield() };
+        _mi_prim_thread_yield();
     }
 }
 

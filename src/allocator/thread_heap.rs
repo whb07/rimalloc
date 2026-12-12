@@ -29,9 +29,8 @@ use crate::internal::{
     mi_page_usable_block_size, mi_theap_is_initialized,
 };
 use crate::mimalloc::mi_free;
-use crate::prim::{__mi_theap_empty};
+use crate::allocator::init::__mi_theap_empty;
 use crate::allocator::init::{_mi_theap_default};
-#[cfg(not(any(target_os = "macos", windows)))]
 use crate::random::_mi_random_init;
 use crate::random::{_mi_random_next, _mi_random_split};
 use crate::types::{
@@ -1223,11 +1222,10 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
                 ptr::addr_of_mut!((*tld_theaps_head.as_ptr()).random),
                 ptr::addr_of_mut!((*theap_raw).random),
             );
-        } else {
-            #[cfg(any(target_os = "macos", windows))]
-            crate::internal::_mi_random_init_weak(ptr::addr_of_mut!((*theap_raw).random));
-            #[cfg(not(any(target_os = "macos", windows)))]
+        } else if crate::prim::RANDOM_BUF_DURING_HEAP_INIT {
             _mi_random_init(ptr::addr_of_mut!((*theap_raw).random));
+        } else {
+            crate::internal::_mi_random_init_weak(ptr::addr_of_mut!((*theap_raw).random));
         }
         (*theap_raw).cookie = _mi_random_next(ptr::addr_of_mut!((*theap_raw).random)) | 1;
         // SAFETY: the initialized current-thread heap remains exclusively owned

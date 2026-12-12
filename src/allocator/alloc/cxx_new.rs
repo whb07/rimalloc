@@ -1,4 +1,4 @@
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::ptr;
 
 use crate::allocator::options::_mi_error_message_fmt;
@@ -13,37 +13,12 @@ use super::{
     mi_heap_malloc_typed, mi_malloc, mi_realloc, mi_theap_malloc,
 };
 
-unsafe extern "C" {
-    fn abort() -> !;
-}
-
 type StdNewHandler = Option<unsafe extern "C" fn()>;
 
-#[cfg(all(unix, not(target_os = "wasi")))]
 fn mi_get_new_handler() -> StdNewHandler {
     type GetNewHandler = unsafe extern "C" fn() -> StdNewHandler;
 
-    // SAFETY: `dlsym` is declared with the platform C ABI and receives the process-global lookup
-    // handle plus a static NUL-terminated symbol name.
-    unsafe extern "C" {
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-
-    // `RTLD_DEFAULT` is `(void*)-2` on Darwin and BSDs, and `NULL` on Linux/Android.
-    const RTLD_DEFAULT: *mut c_void = if cfg!(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )) {
-        (-2isize) as *mut c_void
-    } else {
-        ptr::null_mut()
-    };
-
-    // SAFETY: both arguments satisfy the `dlsym` ABI for a process-global symbol lookup.
-    let symbol = unsafe { dlsym(RTLD_DEFAULT, c"_ZSt15get_new_handlerv".as_ptr()) };
+    let symbol = crate::prim::cxx_get_new_handler();
     if symbol.is_null() {
         None
     } else {
@@ -53,17 +28,6 @@ fn mi_get_new_handler() -> StdNewHandler {
         // SAFETY: `get_new_handler` was resolved and typed from that exact fixed symbol.
         unsafe { get_new_handler() }
     }
-}
-
-#[cfg(not(all(unix, not(target_os = "wasi"))))]
-#[allow(non_snake_case)]
-fn _ZSt15get_new_handlerv() -> StdNewHandler {
-    None
-}
-
-#[cfg(not(all(unix, not(target_os = "wasi"))))]
-fn mi_get_new_handler() -> StdNewHandler {
-    _ZSt15get_new_handlerv()
 }
 
 /// # Safety
@@ -80,7 +44,7 @@ unsafe fn mi_try_new_handler(nothrow: bool) -> bool {
         _mi_error_message_fmt(Errno::ENOMEM, format_args!("out of memory in 'new'"));
         if !nothrow {
             // SAFETY: the C `abort` function takes no arguments and does not return.
-            unsafe { abort() };
+            crate::prim::abort();
         }
         false
     }

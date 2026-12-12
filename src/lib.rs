@@ -293,7 +293,7 @@ pub(crate) use ffi::{abi, headers, mimalloc};
 pub(crate) use internal::{atomic, bitmap, bits, random};
 
 // Platform compatibility code mirrors upstream `prim` and `os` names.
-pub(crate) use platform as prim;
+pub(crate) use pal as prim;
 pub(crate) use platform::os;
 
 // Internal interposition code retains the translated override-macro path.
@@ -450,19 +450,9 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     not(feature = "std"),
     not(test)
 ))]
-unsafe extern "C" {
-    #[link_name = "abort"]
-    fn c_abort() -> !;
-}
-
-#[cfg(all(
-    any(feature = "c-abi", mi_c_artifact, mi_internal_c_probe),
-    not(feature = "std"),
-    not(test)
-))]
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() {
-    unsafe { c_abort() }
+    pal::abort()
 }
 
 }

@@ -6,9 +6,15 @@ use core::ptr;
 use crate::allocator::heap::{_mi_heap_theap_get_or_init, _mi_heap_theap_get_peek};
 use crate::allocator::thread_heap::{_mi_theap_incref_typed, mi_theap_decref_inline};
 use crate::pal::{self, ThreadSlot};
-use crate::platform::__mi_theap_empty;
 use crate::types::{MI_THREADID_ABANDONED_MAPPED, mi_heap_t, mi_theap_t, mi_threadid_t};
 use crate::types::{PagePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadId};
+
+/// Returns the stable address of the statically initialized empty thread-heap
+/// sentinel. The raw pointer is non-owning and grants no dereference rights.
+#[inline]
+pub fn __mi_theap_empty() -> *mut mi_theap_t {
+    pal::static_addr!(crate::allocator::init::_mi_theap_empty).cast()
+}
 
 /// True if the thread-heap slots start null instead of at the empty-heap
 /// sentinel, so readers of the raw slots must handle null.
@@ -173,7 +179,7 @@ unsafe fn theap_default_set_typed(theap: ThreadHeapLocal, theap_old: Option<Thre
 
     if unsafe { crate::internal::mi_theap_is_initialized(theap_raw) } {
         // SAFETY: default thread-heap publication writes the validated local heap pointer into the selected TLS backend.
-        unsafe { crate::platform::_mi_prim_thread_associate_default_theap(theap_raw) };
+        unsafe { crate::prim::_mi_prim_thread_associate_default_theap(theap_raw) };
         if unsafe {
             crate::allocator::init::_mi_is_heap_main(crate::internal::_mi_theap_heap(theap_raw))
         } {

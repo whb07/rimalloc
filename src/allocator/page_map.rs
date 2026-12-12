@@ -370,11 +370,7 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
     let mut vbits =
         mi_option_get_clamp(mi_option_t::mi_option_max_vabits, 0, MI_SIZE_BITS as i64) as usize;
     if vbits == 0 {
-        vbits = unsafe { _mi_os_virtual_address_bits() };
-        #[cfg(target_arch = "x86_64")]
-        if vbits >= 48 {
-            vbits = 47;
-        }
+        vbits = unsafe { _mi_os_virtual_address_bits() }.min(crate::bits::MI_MAX_VABITS);
     }
     if vbits < MI_ARENA_SLICE_SHIFT {
         vbits = MI_ARENA_SLICE_SHIFT;
@@ -610,11 +606,7 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
     let mut vbits =
         mi_option_get_clamp(mi_option_t::mi_option_max_vabits, 0, MI_SIZE_BITS as i64) as usize;
     if vbits == 0 {
-        vbits = unsafe { _mi_os_virtual_address_bits() };
-        #[cfg(target_arch = "x86_64")]
-        if vbits >= 48 {
-            vbits = 47;
-        }
+        vbits = unsafe { _mi_os_virtual_address_bits() }.min(crate::bits::MI_MAX_VABITS);
     }
     if vbits < MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT {
         vbits = MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT;

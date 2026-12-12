@@ -129,7 +129,7 @@ pub(crate) fn _mi_random_shuffle(mut x: usize) -> usize {
 
 #[inline]
 fn _mi_prim_clock_now() -> mi_msecs_t {
-    unsafe { crate::prim::_mi_prim_clock_now() }
+    crate::prim::_mi_prim_clock_now()
 }
 
 #[inline]
@@ -137,17 +137,9 @@ fn _mi_prim_random_buf(buf: &mut [u8]) -> bool {
     if buf.is_empty() {
         return true;
     }
-    #[cfg(unix)]
-    {
-        // SAFETY: the mutable slice provides live, uniquely writable backing
-        // for exactly `buf.len()` bytes through this synchronous primitive call.
-        unsafe { crate::prim::unix::_mi_prim_random_buf(buf.as_mut_ptr().cast(), buf.len()) }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = buf;
-        false
-    }
+    // SAFETY: the mutable slice provides live, uniquely writable backing
+    // for exactly `buf.len()` bytes through this synchronous primitive call.
+    unsafe { crate::prim::_mi_prim_random_buf(buf.as_mut_ptr().cast(), buf.len()) }
 }
 
 #[inline]

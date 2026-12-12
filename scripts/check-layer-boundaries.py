@@ -161,7 +161,7 @@ OS_ARCH_PREDICATE = re.compile(
 
 # Ceilings ratchet: a count above its ceiling fails, and so does a count below
 # it until the ceiling is lowered to match. Both end at zero (gates G3 and G8).
-SEAM_PREDICATE_CEILING = 180
+SEAM_PREDICATE_CEILING = 0
 THREAD_LOCAL_CEILING = 1
 
 

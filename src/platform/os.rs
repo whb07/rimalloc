@@ -1723,7 +1723,7 @@ pub extern "C" fn _mi_os_numa_node_count() -> i32 {
             // initialization, and excludes concurrent or subsequent mutation of
             // Windows dynamic-dispatch statics. The primitive synchronously owns
             // every syscall/path/output buffer used by this query.
-            let n = unsafe { _mi_prim_numa_node_count() };
+            let n = _mi_prim_numa_node_count();
             if n == 0 || n > i32::MAX as usize {
                 1
             } else {
@@ -1750,7 +1750,7 @@ fn mi_os_numa_node_get() -> i32 {
     // initialization, and excludes concurrent or subsequent mutation of Windows
     // dynamic-dispatch statics. The primitive keeps its processor/node syscall
     // outputs in valid local storage for the synchronous query.
-    let n = unsafe { _mi_prim_numa_node() };
+    let n = _mi_prim_numa_node();
     let mut numa_node = if n < i32::MAX as usize { n as i32 } else { 0 };
     if numa_node >= numa_count {
         numa_node %= numa_count;

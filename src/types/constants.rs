@@ -5,7 +5,7 @@
 #![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
 
 use core::ffi::c_long;
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize};
 
 use crate::allocator::stats::mi_stats_t;
@@ -56,17 +56,7 @@ pub const MI_MAX_ARENAS: usize = 160;
 pub const MI_ARENA_MAX_SIZE: usize =
     crate::bitmap::MI_BITMAP_MAX_BIT_COUNT * crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub const MI_ARENA_BIN_COUNT: usize = MI_BIN_COUNT;
-#[cfg(target_os = "macos")]
-pub const EAGAIN: c_int = 35;
-#[cfg(not(target_os = "macos"))]
-pub const EAGAIN: c_int = 11;
-pub const ENOMEM: c_int = 12;
-pub const EFAULT: c_int = 14;
-pub const EINVAL: c_int = 22;
-#[cfg(target_os = "macos")]
-pub const EOVERFLOW: c_int = 84;
-#[cfg(not(target_os = "macos"))]
-pub const EOVERFLOW: c_int = 75;
+pub(crate) use crate::pal::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
 pub const MI_DEBUG_UNINIT: u8 = 0xD0;
 pub const MI_DEBUG_FREED: u8 = 0xDF;
 pub const MI_DEBUG_PADDING: u8 = 0xDE;

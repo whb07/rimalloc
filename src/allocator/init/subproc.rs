@@ -54,28 +54,9 @@ unsafe fn heap_subproc_raw(heap: *const mi_heap_t) -> *mut mi_subproc_t {
     unsafe { ptr::addr_of!((*(heap.cast::<MiHeapMainPrefix>())).subproc).read_unaligned() }
 }
 
-#[cfg(all(not(miri), target_os = "linux", target_arch = "x86_64"))]
 #[inline(always)]
 fn main_addr() -> *mut mi_subproc_t {
-    let main: *mut mi_subproc_t;
-    // SAFETY: this non-memory-accessing RIP-relative address calculation names
-    // the process-global `subproc_main` static and does not depend on caller state.
-    unsafe {
-        core::arch::asm!(
-            "lea {main}, [rip + subproc_main]",
-            main = lateout(reg) main,
-            options(nostack, preserves_flags)
-        );
-    }
-    main
-}
-
-#[cfg(any(miri, not(all(target_os = "linux", target_arch = "x86_64"))))]
-#[inline(always)]
-fn main_addr() -> *mut mi_subproc_t {
-    ptr::addr_of_mut!(super::subproc_main)
-        .cast::<MiSubprocPrefix>()
-        .cast::<mi_subproc_t>()
+    crate::pal::static_addr!(super::subproc_main).cast::<mi_subproc_t>()
 }
 
 fn main_typed() -> MainSubproc {

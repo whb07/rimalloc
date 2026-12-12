@@ -38,10 +38,10 @@ const MI_DEFAULT_GUARDED_SAMPLE_RATE: c_long = if MI_GUARDED != 0 && !cfg!(debug
 } else {
     0
 };
-const MI_DEFAULT_PAGEMAP_COMMIT: c_long = if cfg!(target_os = "macos") { 1 } else { 0 };
+const MI_DEFAULT_PAGEMAP_COMMIT: c_long = crate::prim::PAGEMAP_COMMIT_BY_DEFAULT as c_long;
 const MI_DEFAULT_PAGE_MAX_RECLAIM: c_long = -1;
 const MI_DEFAULT_PAGE_CROSS_THREAD_MAX_RECLAIM: c_long = 32;
-const MI_DEFAULT_ALLOW_THP: c_long = if cfg!(target_os = "android") { 0 } else { 1 };
+const MI_DEFAULT_ALLOW_THP: c_long = crate::prim::ALLOW_THP_BY_DEFAULT as c_long;
 const fn cstr(bytes: &'static [u8]) -> *const c_char {
     bytes.as_ptr() as *const c_char
 }

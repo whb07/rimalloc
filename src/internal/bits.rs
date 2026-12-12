@@ -33,30 +33,8 @@ pub const MI_KiB: usize = MI_ZU!(1024);
 pub const MI_MiB: usize = MI_KiB * MI_KiB;
 pub const MI_GiB: usize = MI_MiB * MI_KiB;
 
-#[cfg(target_arch = "x86_64")]
-pub const __BMI2__: usize = 1;
-#[cfg(not(target_arch = "x86_64"))]
-pub const __BMI2__: usize = 0;
-
-#[cfg(target_arch = "x86_64")]
-pub const __BMI1__: usize = 1;
-#[cfg(not(target_arch = "x86_64"))]
-pub const __BMI1__: usize = 0;
-
-#[cfg(target_arch = "x86_64")]
-pub const __LZCNT__: usize = 1;
-#[cfg(not(target_arch = "x86_64"))]
-pub const __LZCNT__: usize = 0;
-
-// Maximum virtual address bits in a user-space pointer, as in `mimalloc/bits.h`:
-// x86-64 canonical user addresses end at 47 bits, other 64-bit targets (such as
-// aarch64 Linux, where mappings reach up to 2^48) use 48.
-#[cfg(target_arch = "x86_64")]
-pub const MI_MAX_VABITS: usize = 47;
-#[cfg(all(not(target_arch = "x86_64"), target_pointer_width = "32"))]
-pub const MI_MAX_VABITS: usize = 32;
-#[cfg(all(not(target_arch = "x86_64"), not(target_pointer_width = "32")))]
-pub const MI_MAX_VABITS: usize = 48;
+/// Maximum virtual address bits in a user-space pointer, as in `mimalloc/bits.h`.
+pub const MI_MAX_VABITS: usize = crate::pal::MAX_VABITS;
 
 #[cfg(target_pointer_width = "32")]
 pub const MI_PAGE_MAP_FLAT: usize = 1;

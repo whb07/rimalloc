@@ -1,27 +1,15 @@
-use super::*;
+//! Behaviour of the macOS backend against the running system.
 
-#[test]
-fn darwin_constants_and_timeval_match_libc() {
-    assert_eq!(_SC_PAGESIZE, libc::_SC_PAGESIZE);
-    assert_eq!(_SC_PHYS_PAGES, libc::_SC_PHYS_PAGES);
-    assert_eq!(EAGAIN, libc::EAGAIN);
-    assert_eq!(ENOSYS, libc::ENOSYS);
-    assert_eq!(crate::types::EAGAIN, libc::EAGAIN);
-    assert_eq!(crate::types::EOVERFLOW, libc::EOVERFLOW);
-    assert_eq!(MAP_NORESERVE, libc::MAP_NORESERVE);
-    assert_eq!(O_CLOEXEC, libc::O_CLOEXEC);
-    assert_eq!(size_of::<mi_timeval>(), size_of::<libc::timeval>());
-    assert_eq!(align_of::<mi_timeval>(), align_of::<libc::timeval>());
-    assert_eq!(
-        size_of_val(&mi_timeval::default().tv_usec),
-        size_of::<libc::suseconds_t>()
-    );
-    assert_eq!(size_of::<rusage>(), size_of::<libc::rusage>());
-    assert_eq!(
-        core::mem::offset_of!(rusage, ru_maxrss),
-        core::mem::offset_of!(libc::rusage, ru_maxrss)
-    );
-}
+use core::ffi::{c_int, c_long, c_void};
+use core::ptr;
+
+use crate::allocator::options::mi_option_t;
+use crate::pal::backend::{mmap_tag_fd, sys};
+use crate::pal::{
+    _mi_prim_alloc, _mi_prim_alloc_huge_os_pages, _mi_prim_commit, _mi_prim_decommit,
+    _mi_prim_free, _mi_prim_mem_init, _mi_prim_process_info, _mi_prim_reuse, mi_os_mem_config_t,
+};
+use crate::types::mi_process_info_t;
 
 #[test]
 fn darwin_memory_configuration_matches_host() {
@@ -73,7 +61,7 @@ fn darwin_huge_os_pages_returns_error_not_zero() {
     assert!(addr.is_null());
 }
 
-/// Property regression: Darwin `unix_mmap_fd` must encode valid VM tags (`100..=255`)
+/// Property regression: Darwin `mmap_tag_fd` must encode valid VM tags (`100..=255`)
 /// as `VM_MAKE_TAG(tag)` (`tag << 24`) and clamp out-of-range tags to `254 << 24`.
 #[test]
 fn prop_darwin_mmap_fd_vm_tag_encoding() {
@@ -91,7 +79,7 @@ fn prop_darwin_mmap_fd_vm_tag_encoding() {
             _ => [99, 100, 254, 255, 256][rng.gen_range(0..5)],
         };
         mi_option_set(mi_option_t::mi_option_os_tag, tag as c_long);
-        let fd = unsafe { unix_mmap_fd() };
+        let fd = mmap_tag_fd();
         let expected_tag = if (100..=255).contains(&tag) {
             tag as c_int
         } else {
@@ -117,7 +105,7 @@ fn page_is_reusable(p: *mut c_void) -> bool {
     // SAFETY: query the current task with valid writable scalar output buffers.
     unsafe {
         assert_eq!(
-            mach_vm_page_query(mach_task_self_, p as u64, &mut disposition, &mut refs),
+            mach_vm_page_query(sys::mach_task_self_, p as u64, &mut disposition, &mut refs),
             0
         );
     }

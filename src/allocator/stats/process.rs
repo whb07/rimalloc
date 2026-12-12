@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use crate::allocator::init::_mi_subproc_main;
-use crate::platform::{_mi_prim_clock_now, _mi_prim_process_info};
+use crate::prim::{_mi_prim_clock_now, _mi_prim_process_info};
 use crate::types::mi_process_info_t;
 
 use super::MiSubprocStatsPrefix;
@@ -12,7 +12,7 @@ static CLOCK_DIFF: AtomicI64 = AtomicI64::new(0);
 static PROCESS_START: AtomicI64 = AtomicI64::new(0);
 
 fn clock_now_msecs() -> i64 {
-    unsafe { _mi_prim_clock_now() }
+    _mi_prim_clock_now()
 }
 
 #[inline(never)]

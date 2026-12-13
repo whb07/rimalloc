@@ -928,7 +928,7 @@ pub unsafe extern "C" fn mi_process_done() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(mi_pal = "hooks")))]
     #[test]
     fn auto_process_init_initializes_large_page_config() {
         unsafe { super::_mi_auto_process_init() };

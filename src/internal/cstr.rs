@@ -182,6 +182,9 @@ pub(crate) unsafe extern "C" fn _mi_getenv(
     if name.is_null() || result.is_null() || result_size < 64 {
         return false;
     }
+    if !crate::prim::GETENV_DURING_PRELOAD && crate::allocator::init::_mi_preloading() {
+        return false;
+    }
     unsafe { crate::prim::_mi_prim_getenv(name, result, result_size) }
 }
 

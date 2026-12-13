@@ -8,7 +8,6 @@ use core::ptr;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use super::sys;
-use crate::internal::cstr::{_mi_strlcpy, _mi_strlen, _mi_strnicmp};
 use crate::os::_mi_os_get_aligned_hint;
 use crate::pal::contract::mi_os_mem_config_t;
 use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
@@ -268,8 +267,10 @@ pub(crate) unsafe fn out_stderr(msg: *const c_char) {
 ///
 /// `name` must be null or point to a nul-terminated C string. `result` must be
 /// writable for `result_size` bytes.
+#[cfg(not(target_os = "android"))]
 #[inline]
 pub(crate) unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
+    use crate::internal::cstr::{_mi_strlcpy, _mi_strlen, _mi_strnicmp};
     if name.is_null() {
         return false;
     }

@@ -157,4 +157,57 @@ impl contract::Tls for Tls {
         }
         tid
     }
+
+    #[cfg(target_arch = "riscv64")]
+    #[inline(always)]
+    fn get<const SLOT: usize>() -> *mut c_void {
+        let value: *mut c_void;
+        // SAFETY: the linker resolves the block's offset from the thread
+        // pointer, `tp` is the thread pointer, and `SLOT` is within the block.
+        unsafe {
+            asm!(
+                "la.tls.ie {offset}, __rimalloc_tls_v1",
+                "add {offset}, {offset}, tp",
+                "ld {value}, {slot}({offset})",
+                offset = out(reg) _,
+                value = lateout(reg) value,
+                slot = const SLOT * 8,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+        value
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[inline(always)]
+    fn set<const SLOT: usize>(value: *mut c_void) {
+        // SAFETY: as in `get`; the block belongs to the calling thread.
+        unsafe {
+            asm!(
+                "la.tls.ie {offset}, __rimalloc_tls_v1",
+                "add {offset}, {offset}, tp",
+                "sd {value}, {slot}({offset})",
+                offset = out(reg) _,
+                value = in(reg) value,
+                slot = const SLOT * 8,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    /// The thread pointer.
+    #[cfg(target_arch = "riscv64")]
+    #[inline(always)]
+    fn thread_id() -> mi_threadid_t {
+        let tid: usize;
+        // SAFETY: reading the thread pointer register has no preconditions.
+        unsafe {
+            asm!(
+                "mv {tid}, tp",
+                tid = out(reg) tid,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        tid
+    }
 }

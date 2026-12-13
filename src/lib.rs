@@ -238,6 +238,9 @@ compile_error!(
             any(target_env = "gnu", target_env = "musl"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ),
+        all(target_os = "linux", target_env = "gnu", target_arch = "riscv64"),
+        all(target_os = "android", target_arch = "aarch64"),
+        all(target_os = "freebsd", target_arch = "x86_64"),
         all(
             target_os = "macos",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -266,6 +269,9 @@ macro_rules! supported_target {
                         any(target_env = "gnu", target_env = "musl"),
                         any(target_arch = "x86_64", target_arch = "aarch64")
                     ),
+                    all(target_os = "linux", target_env = "gnu", target_arch = "riscv64"),
+                    all(target_os = "android", target_arch = "aarch64"),
+                    all(target_os = "freebsd", target_arch = "x86_64"),
                     all(
                         target_os = "macos",
                         any(target_arch = "x86_64", target_arch = "aarch64")

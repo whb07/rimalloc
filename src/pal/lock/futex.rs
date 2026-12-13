@@ -1,9 +1,10 @@
-//! A Linux futex mutex.
+//! A mutex on the kernel's wait-on-address primitive: a Linux futex, or
+//! FreeBSD's `_umtx_op`.
 //!
 //! The word is 0 when unlocked, 1 when locked with no waiter, and 2 when
 //! locked with a possible waiter. The uncontended paths are one atomic
-//! exchange each and never enter the kernel. The kernel is called directly,
-//! so `errno` is never touched.
+//! exchange each and never enter the kernel. The backend's `futex_wait` and
+//! `futex_wake` leave `errno` untouched.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -45,14 +46,14 @@ impl Lock {
             // SAFETY: the word outlives the call. The kernel returns at once if
             // it no longer reads `CONTENDED`, and a spurious return only
             // repeats the loop.
-            unsafe { sys::futex(self.0.as_ptr(), sys::FUTEX_WAIT_PRIVATE, CONTENDED) };
+            unsafe { sys::futex_wait(self.0.as_ptr(), CONTENDED) };
         }
     }
 }
 
 // SAFETY: a thread owns the lock from the exchange that moved the word off
-// `UNLOCKED` until its `unlock`, and `sys::futex` neither sets `errno` nor
-// allocates.
+// `UNLOCKED` until its `unlock`, and the wait and wake calls neither set
+// `errno` nor allocate.
 unsafe impl RawLock for Lock {
     const INIT: Self = Self(AtomicU32::new(UNLOCKED));
 
@@ -78,7 +79,7 @@ unsafe impl RawLock for Lock {
     unsafe fn unlock(&self) {
         if self.0.swap(UNLOCKED, Ordering::Release) == CONTENDED {
             // SAFETY: the word outlives the call.
-            unsafe { sys::futex(self.0.as_ptr(), sys::FUTEX_WAKE_PRIVATE, 1) };
+            unsafe { sys::futex_wake(self.0.as_ptr(), 1) };
         }
     }
 }

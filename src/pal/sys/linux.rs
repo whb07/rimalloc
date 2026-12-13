@@ -3,16 +3,23 @@
 //! (PAL_SPEC.md section 9).
 //!
 //! Kernel ABI facts are keyed by architecture, C library facts by environment
-//! and architecture. A fact with no `cfg` holds on every combination the guard
+//! (glibc, musl, or Android's bionic) and architecture. A fact with no `cfg` holds on every combination the guard
 //! below admits; `sys_tests.rs` checks all of them against the `libc` crate.
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
-use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
+use core::ffi::{c_char, c_int, c_long, c_void};
 
-#[cfg(not(all(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    any(target_env = "gnu", target_env = "musl")
+// The combinations every fact below has been checked for. A new one adds its
+// arms, and its name here, before it compiles.
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(target_env = "gnu", target_env = "musl"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "linux", target_env = "gnu", target_arch = "riscv64"),
+    all(target_os = "android", target_arch = "aarch64")
 )))]
 compile_error!("src/pal/sys/linux.rs has no bindings for this architecture and C library");
 
@@ -21,14 +28,19 @@ pub(crate) type ssize_t = isize;
 /// C `wchar_t` is 32 bits wide; glibc and musl make it signed on x86-64 and
 /// unsigned on aarch64, which no caller here depends on.
 pub type c_wchar = i32;
-pub(crate) type pthread_key_t = c_uint;
+#[cfg(target_os = "linux")]
+pub(crate) type pthread_key_t = core::ffi::c_uint;
+#[cfg(target_os = "android")]
+pub(crate) type pthread_key_t = c_int;
 
 // Kernel: errno.
+#[cfg(target_os = "linux")]
 pub(crate) const EINTR: c_int = 4;
 pub(crate) const EAGAIN: c_int = 11;
 pub(crate) const ENOMEM: c_int = 12;
 pub(crate) const EFAULT: c_int = 14;
 pub(crate) const EINVAL: c_int = 22;
+#[cfg(target_os = "linux")]
 pub(crate) const ENOSYS: c_int = 38;
 pub(crate) const EOVERFLOW: c_int = 75;
 
@@ -52,10 +64,12 @@ pub(crate) const MPOL_PREFERRED: c_ulong = 1;
 
 // Kernel: files, clocks, entropy, resource usage.
 pub(crate) const O_RDONLY: c_int = 0;
+#[cfg(target_os = "linux")]
 pub(crate) const O_CLOEXEC: c_int = 0x80000;
 pub(crate) const R_OK: c_int = 4;
 pub(crate) const CLOCK_MONOTONIC: c_int = 1;
-pub(crate) const GRND_NONBLOCK: c_uint = 1;
+#[cfg(target_os = "linux")]
+pub(crate) const GRND_NONBLOCK: core::ffi::c_uint = 1;
 pub(crate) const RUSAGE_SELF: c_int = 0;
 
 // Kernel: futex operations.
@@ -69,21 +83,34 @@ pub(crate) const SYS_futex: c_long = 202;
 pub(crate) const SYS_mbind: c_long = 237;
 #[cfg(target_arch = "x86_64")]
 pub(crate) const SYS_getcpu: c_long = 309;
+#[cfg(target_os = "linux")]
 #[cfg(target_arch = "x86_64")]
 pub(crate) const SYS_getrandom: c_long = 318;
-#[cfg(target_arch = "aarch64")]
+// aarch64 and riscv64 share the kernel's generic system call table.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) const SYS_futex: c_long = 98;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) const SYS_mbind: c_long = 235;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) const SYS_getcpu: c_long = 168;
-#[cfg(target_arch = "aarch64")]
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) const SYS_getrandom: c_long = 278;
 
-// C library: glibc and musl agree on these for both architectures.
+// C library: glibc and musl agree on these for every architecture; bionic
+// numbers `sysconf` names differently.
+#[cfg(target_os = "linux")]
 pub(crate) const _SC_PAGESIZE: c_int = 30;
+#[cfg(target_os = "linux")]
 pub(crate) const _SC_PHYS_PAGES: c_int = 85;
+#[cfg(target_os = "android")]
+pub(crate) const _SC_PAGESIZE: c_int = 39;
+#[cfg(target_os = "android")]
+pub(crate) const _SC_PHYS_PAGES: c_int = 98;
+#[cfg(target_os = "linux")]
 pub(crate) const _PC_PATH_MAX: c_int = 4;
+#[cfg(target_os = "android")]
+pub(crate) const _PC_PATH_MAX: c_int = 5;
 pub(crate) const RTLD_DEFAULT: *mut c_void = core::ptr::null_mut();
 
 #[repr(C)]
@@ -129,7 +156,9 @@ pub(crate) struct rusage {
 // before 2.34 keeps the pthread and dl entry points in separate libraries.
 #[link(name = "c")]
 #[cfg_attr(target_env = "gnu", link(name = "pthread"), link(name = "dl"))]
+#[cfg_attr(target_os = "android", link(name = "dl"))]
 unsafe extern "C" {
+    #[cfg_attr(target_os = "android", link_name = "__errno")]
     pub(crate) fn __errno_location() -> *mut c_int;
     pub(crate) fn abort() -> !;
 
@@ -168,6 +197,7 @@ unsafe extern "C" {
     pub(crate) fn pthread_key_delete(key: pthread_key_t) -> c_int;
     pub(crate) fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
 
+    #[cfg(target_os = "linux")]
     pub(crate) static mut environ: *mut *mut c_char;
 }
 
@@ -188,7 +218,13 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-#[cfg(target_env = "musl")]
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    pub(crate) fn arc4random_buf(buf: *mut c_void, nbytes: usize);
+    pub(crate) fn pthread_getspecific(key: pthread_key_t) -> *mut c_void;
+}
+
+#[cfg(any(target_env = "musl", target_os = "android"))]
 unsafe extern "C" {
     pub(crate) fn pthread_atfork(
         prepare: Option<extern "C" fn()>,
@@ -205,6 +241,7 @@ pub(crate) fn errno_location() -> *mut c_int {
 }
 
 /// The process environment block.
+#[cfg(target_os = "linux")]
 #[inline]
 pub(crate) fn environ_block() -> *mut *mut c_char {
     // SAFETY: reads the C library's `environ` pointer by value.
@@ -238,6 +275,20 @@ pub(crate) unsafe fn futex(uaddr: *const u32, op: c_int, val: u32) -> isize {
             options(nostack),
         );
     }
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: the Linux riscv64 system call convention. The timeout argument
+    // is null.
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a7") SYS_futex as isize,
+            inlateout("a0") uaddr as isize => result,
+            in("a1") op as isize,
+            in("a2") val as usize,
+            in("a3") 0_usize,
+            options(nostack),
+        );
+    }
     #[cfg(target_arch = "aarch64")]
     // SAFETY: the Linux aarch64 system call convention. The timeout argument
     // is null.
@@ -253,4 +304,24 @@ pub(crate) unsafe fn futex(uaddr: *const u32, op: c_int, val: u32) -> isize {
         );
     }
     result
+}
+
+/// Sleeps while `*uaddr == expected`. May return early.
+///
+/// # Safety
+///
+/// `uaddr` must point to a live futex word.
+#[inline]
+pub(crate) unsafe fn futex_wait(uaddr: *const u32, expected: u32) {
+    let _ = unsafe { futex(uaddr, FUTEX_WAIT_PRIVATE, expected) };
+}
+
+/// Wakes up to `count` threads sleeping on `uaddr`.
+///
+/// # Safety
+///
+/// `uaddr` must point to a live futex word.
+#[inline]
+pub(crate) unsafe fn futex_wake(uaddr: *const u32, count: u32) {
+    let _ = unsafe { futex(uaddr, FUTEX_WAKE_PRIVATE, count) };
 }

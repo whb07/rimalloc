@@ -41,10 +41,14 @@ cfg_select! {
         #[cfg(test)]
         pub(crate) use backend::set_platform_in_crate;
     }
-    all(
-        target_os = "linux",
-        any(target_env = "gnu", target_env = "musl"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
+    any(
+        all(
+            target_os = "linux",
+            any(target_env = "gnu", target_env = "musl"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "linux", target_env = "gnu", target_arch = "riscv64"),
+        all(target_os = "android", target_arch = "aarch64")
     ) => {
         #[path = "backend/linux.rs"]
         mod backend;
@@ -55,6 +59,14 @@ cfg_select! {
     }
     all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")) => {
         #[path = "backend/apple.rs"]
+        mod backend;
+        // The C ABI layer's bootstrap allocator maps memory before the
+        // allocator is up.
+        #[allow(unused_imports)]
+        pub(crate) use backend::sys;
+    }
+    all(target_os = "freebsd", target_arch = "x86_64") => {
+        #[path = "backend/freebsd.rs"]
         mod backend;
         // The C ABI layer's bootstrap allocator maps memory before the
         // allocator is up.
@@ -296,6 +308,8 @@ pub(crate) const ARENA_RESERVE_KIB_BY_DEFAULT: usize = <Os as Memory>::ARENA_RES
 pub(crate) const ALLOW_THP_BY_DEFAULT: bool = <Os as Memory>::ALLOW_THP_BY_DEFAULT;
 /// See [`Memory::PAGEMAP_COMMIT_BY_DEFAULT`].
 pub(crate) const PAGEMAP_COMMIT_BY_DEFAULT: bool = <Os as Memory>::PAGEMAP_COMMIT_BY_DEFAULT;
+/// See [`Services::GETENV_DURING_PRELOAD`].
+pub(crate) const GETENV_DURING_PRELOAD: bool = <Os as Services>::GETENV_DURING_PRELOAD;
 /// See [`Services::RANDOM_BUF_DURING_HEAP_INIT`].
 pub(crate) const RANDOM_BUF_DURING_HEAP_INIT: bool = <Os as Services>::RANDOM_BUF_DURING_HEAP_INIT;
 

@@ -6,8 +6,14 @@ mod apple;
 mod hooks_host;
 #[cfg(all(target_os = "macos", not(miri), not(mi_pal = "hooks")))]
 mod sys_apple;
-#[cfg(all(target_os = "linux", not(miri), not(mi_pal = "hooks")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(miri),
+    not(mi_pal = "hooks")
+))]
 mod sys_linux;
+#[cfg(all(target_os = "freebsd", not(miri), not(mi_pal = "hooks")))]
+mod sys_freebsd;
 #[cfg(all(windows, not(miri), not(mi_pal = "hooks")))]
 mod sys_windows;
 

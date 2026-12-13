@@ -207,6 +207,10 @@ pub(crate) trait Services {
         false
     }
 
+    /// False if [`Services::getenv`] must not be called while the process is
+    /// still loading.
+    const GETENV_DURING_PRELOAD: bool = true;
+
     /// Copies the value of environment variable `name` into `result`.
     unsafe fn getenv(_name: *const c_char, _result: *mut c_char, _result_size: usize) -> bool {
         false

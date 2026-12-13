@@ -1,5 +1,6 @@
-//! Linux: ELF thread-local storage defined in assembly, a futex lock, and the
-//! C library for everything else.
+//! Linux, on glibc, musl or Android's bionic: a futex lock, thread-local
+//! storage defined in assembly (in `pthread` keys on bionic), and the C
+//! library for everything else.
 
 #[cfg(not(miri))]
 #[path = "../lock/futex.rs"]
@@ -11,8 +12,11 @@ mod lock;
 mod posix;
 #[path = "../sys/linux.rs"]
 pub(crate) mod sys;
-#[cfg(not(miri))]
+#[cfg(all(not(miri), target_os = "linux"))]
 #[path = "../tls/elf.rs"]
+mod tls;
+#[cfg(all(not(miri), target_os = "android"))]
+#[path = "../tls/pthread_key.rs"]
 mod tls;
 #[cfg(miri)]
 #[path = "../tls/std_tls.rs"]
@@ -48,6 +52,7 @@ fn relax() {
 const LARGE_PAGE_SIZE: usize = 2 * MI_MiB;
 
 static LARGE_PAGE_TRY_OK: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
 static NO_GETRANDOM: AtomicUsize = AtomicUsize::new(0);
 /// Set by the first `thp_enable`: from then on new mappings ask for huge pages.
 static THP_ARMED: AtomicBool = AtomicBool::new(false);
@@ -204,6 +209,7 @@ pub(crate) struct Os;
 
 impl contract::Memory for Os {
     const TRANSPARENT_HUGE_PAGES: bool = true;
+    const ALLOW_THP_BY_DEFAULT: bool = cfg!(not(target_os = "android"));
 
     unsafe fn mem_init(config: *mut mi_os_mem_config_t) {
         if config.is_null() {
@@ -383,6 +389,9 @@ impl contract::Threads for Os {
 }
 
 impl contract::Services for Os {
+    /// bionic's `getenv` is not usable while the process is still loading.
+    const GETENV_DURING_PRELOAD: bool = cfg!(not(target_os = "android"));
+
     fn abort() -> ! {
         // SAFETY: `abort` has no preconditions.
         unsafe { sys::abort() }
@@ -392,6 +401,15 @@ impl contract::Services for Os {
         posix::clock_now_ms()
     }
 
+    #[cfg(target_os = "android")]
+    unsafe fn random_buf(buf: *mut c_void, buf_len: usize) -> bool {
+        if buf_len != 0 {
+            unsafe { sys::arc4random_buf(buf, buf_len) };
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
     unsafe fn random_buf(buf: *mut c_void, buf_len: usize) -> bool {
         if buf_len == 0 {
             return true;
@@ -443,8 +461,35 @@ impl contract::Services for Os {
         stream == unsafe { sys::stdout } || stream == unsafe { sys::stderr }
     }
 
+    #[cfg(target_os = "linux")]
     unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
         unsafe { posix::getenv(name, result, result_size) }
+    }
+
+    /// bionic guards `environ`, so ask its `getenv`, also for the upper-case
+    /// spelling of the name.
+    #[cfg(target_os = "android")]
+    unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
+        use crate::internal::cstr::{_mi_strlcpy, _mi_strnlen, _mi_toupper};
+        if name.is_null() {
+            return false;
+        }
+        unsafe {
+            let mut value = sys::getenv(name);
+            if value.is_null() {
+                let mut upper = [0 as c_char; 65];
+                let len = _mi_strnlen(name, upper.len() - 1);
+                for (index, slot) in upper.iter_mut().take(len).enumerate() {
+                    *slot = _mi_toupper(*name.add(index));
+                }
+                value = sys::getenv(upper.as_ptr());
+            }
+            if value.is_null() || _mi_strnlen(value, result_size) >= result_size {
+                return false;
+            }
+            _mi_strlcpy(result, value, result_size);
+            true
+        }
     }
 
     unsafe fn c_getenv(name: *const c_char) -> *const c_char {
@@ -519,7 +564,7 @@ impl contract::Services for Os {
         let _: c_int = unsafe {
             sys::__register_atfork(Some(prepare), Some(parent), Some(child), sys::__dso_handle)
         };
-        #[cfg(target_env = "musl")]
+        #[cfg(any(target_env = "musl", target_os = "android"))]
         // SAFETY: the handlers are plain functions that live for the whole process.
         let _: c_int = unsafe { sys::pthread_atfork(Some(prepare), Some(parent), Some(child)) };
     }

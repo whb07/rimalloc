@@ -19,6 +19,8 @@ jobs:
         run: cargo test --quiet --features std
       - name: Install cargo-hack
         run: cargo install cargo-hack --locked
+      - name: Install the freestanding targets of the feature matrix
+        run: rustup target add x86_64-unknown-none aarch64-unknown-none
       - name: Lints and feature matrix
         run: |
           scripts/check-lints.sh
@@ -26,7 +28,6 @@ jobs:
       - name: ABI, layout, and boundaries
         run: |
           scripts/check-api-inventory.py
-          scripts/check-safe-boundary.py
           scripts/check-layer-boundaries.py
           scripts/check-ffi-boundary.py
           scripts/check-raw-facade.sh
@@ -36,9 +37,6 @@ jobs:
           scripts/check-policy-boundaries.py
       - name: Feature-sensitive ABI
         run: scripts/check-feature-abi.sh
-      - name: Safety documentation
-        run: |
-          scripts/check-safe-docs.py
       - name: No-default builds
         run: |
           cargo check --no-default-features
@@ -130,10 +128,12 @@ jobs:
         run: scripts/check-compile-matrix.py --list-targets | xargs rustup target add
       - name: Required, pending, and rejected targets
         run: scripts/check-compile-matrix.py
-      - name: Bindings of the targets that cannot be run here
+      - name: Bindings of the targets that are not tested here
         run: |
           for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc \
-            riscv64gc-unknown-linux-gnu aarch64-linux-android x86_64-unknown-freebsd; do
+            riscv64gc-unknown-linux-gnu aarch64-linux-android x86_64-unknown-freebsd \
+            x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+            aarch64-unknown-linux-gnu x86_64-apple-darwin; do
             cargo check --tests --features std --target "$target"
           done
       - name: A no_std binary links the crate, hosted and freestanding

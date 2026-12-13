@@ -19,8 +19,9 @@ All notable changes to this repository should be recorded here.
 - Add the no-OS backend and its embedder interface, `rimalloc::hooks` and
   `set_platform!` (Tier E), for `target_os = "none"` targets.
 - Add Windows MSVC (x86_64, aarch64), riscv64 Linux, Android aarch64 and
-  FreeBSD x86_64 backends. They build and their bindings are verified at
-  compile time; none has been run.
+  FreeBSD x86_64 backends. They build and their constants and layouts are
+  verified at compile time. riscv64's unit tests pass under emulation; the
+  others have never been run.
 - Add compile-matrix, bindings, no-std consumer and hooks-backend gates.
 
 ### Changed

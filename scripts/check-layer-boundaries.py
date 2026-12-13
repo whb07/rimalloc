@@ -168,7 +168,7 @@ def production_files() -> list[tuple[str, str]]:
     files = []
     for path in sorted((ROOT / "src").rglob("*.rs")):
         rel = path.relative_to(ROOT).as_posix()
-        if "/tests/" in rel or rel.endswith("/tests.rs") or rel.endswith("/bindings.rs"):
+        if "/tests/" in rel or rel.endswith("/tests.rs"):
             continue
         files.append((rel, production_source(path.read_text())))
     return files

@@ -72,8 +72,11 @@ ends, and, with no page allocator, donates memory with `hooks::add_region`.
 `PAL_SPEC.md` section 7.5 states the obligations.
 
 Arenas come in units of 32 MiB. A donated region is used in whole arenas after
-the page map that covers it is carved from its front: a 64 MiB region yields
-one 32 MiB arena, about 27 MiB of it allocatable as 1 MiB blocks. With a page
+the page map that covers it is carved from its front. The first region also
+holds the page map's top level, whose size follows the platform's address
+span: 4 MiB at 48 address bits, a few pages at 40 and below. With a 30-bit
+span a 64 MiB region yields one 32 MiB arena, about 27 MiB of it allocatable as 1 MiB
+blocks. A region too small for an arena and its carve is refused untouched. With a page
 allocator, the allocator asks for 32 MiB at a time by default (the
 `arena_reserve` option).
 

@@ -120,7 +120,7 @@ change the maintained-target policy in `docs/platforms.md`.
 
 | Level | Targets | Requirement |
 |---|---|---|
-| Gated | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin` | Builds with no features and with `std`; tests run in CI |
+| Gated | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin` | Builds with no features and with `std`, and its tests have been run (section 14.1). CI tests the two glibc Linux targets and aarch64 macOS; for the musl targets and x86_64 macOS it builds the library and the bindings checks only |
 | Gated (build) | `x86_64-unknown-none`, `aarch64-unknown-none` | Builds with no features in CI. Behaviour is tested through the `hooks` backend forced on a host (section 7.5) |
 | Ported, not yet gated | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `riscv64gc-unknown-linux-gnu`, `aarch64-linux-android`, `x86_64-unknown-freebsd` | Builds with no features and with `std`, and its bindings verify at compile time. Joins the gated set when its tests run in CI |
 | Rejected | Everything else, including all 32-bit targets, WASI and Emscripten | `compile_error!` naming the target and pointing at this document |
@@ -495,7 +495,7 @@ unchanged.
 
 | Backend | Lock | Note |
 |---|---|---|
-| linux | Futex word | Replaces the hand-declared `pthread_mutex_t`. Removes the layout hazard in F10 and the `libpthread` link |
+| linux | Futex word | Replaces the hand-declared `pthread_mutex_t`. Removes the layout hazard in F10. glibc builds still link `libpthread`, for the thread-exit key |
 | freebsd | The same word on `_umtx_op` | `errno` saved and restored around the call |
 | apple | `os_unfair_lock` | Existing behaviour |
 | windows | `SRWLOCK` | Replaces the spinlock fallback |
@@ -568,7 +568,8 @@ macro_rules! set_platform { ($T:ty) => { /* ... */ } }
 The constants are checked when `set_platform!` is expanded: `PAGE_SIZE` a power
 of two of at least 4096, `ADDRESS_BASE` a multiple of 64 KiB,
 `VIRTUAL_ADDRESS_BITS` between 16 and `hooks::MAX_VIRTUAL_ADDRESS_BITS` (47 on
-x86-64, 48 elsewhere), and base plus span not wrapping. A violation fails the
+x86-64 with SSE2, 48 elsewhere, which includes `x86_64-unknown-none`), and base
+plus span not wrapping. A violation fails the
 build.
 
 Whether there is a page allocator is found by asking it for one page, once,
@@ -652,9 +653,20 @@ Core's 64-bit page map indexes addresses relative to an optional base:
   never has to allocate a submap at run time.
 - Arenas come in units of `mi_arena_min_size()`, 32 MiB. A region must leave at
   least that after the carve, and the allocator manages the largest multiple of
-  32 MiB that fits. **Measured:** a 64 MiB region yields one 32 MiB arena, of
-  which 27 to 28 MiB can be allocated as 1 MiB blocks; a 33 MiB region yields
-  the same. Donate `32n + 1` MiB to get `n` arenas.
+  32 MiB that fits. The carve is 64 KiB of submap for every 512 MiB the region
+  spans and, in the first region only, the page map's top level: 8 bytes for
+  every 512 MiB of the address span, which is 4 MiB at 48 address bits, 2 MiB
+  at 47, and a few pages at 40 and below. An embedder that knows its span
+  should set `VIRTUAL_ADDRESS_BITS` accordingly. **Measured** with the 30-bit
+  span of `tests/hooks_fixed_region.rs`: a 64 MiB region yields one 32 MiB
+  arena, of which 27 to 28 MiB can be allocated as 1 MiB blocks.
+- `add_region` checks the size against an upper bound of the carve before it
+  writes anything, so a region it refuses as too small is untouched. The page
+  map is created by the first donation, whether or not the allocator was
+  initialized or asked for memory before it; memory the embedder reports as
+  not zero is cleared where the page map needs zeroes; and the carve is page
+  aligned whatever the region's start address
+  (`tests/hooks_fixed_region_edges.rs`).
 
 A provided `hooks::SingleThreaded` helper implements `thread_context()` with one
 static context for systems with exactly one thread of execution. Selecting it is
@@ -723,9 +735,10 @@ stop depending on the feature.
 
 Check: `cargo hack check --feature-powerset` runs over all pure-Rust features
 (`std`, `secure`, `guarded`, `c-header-macros`, plus `track-valgrind` and
-`track-asan` on native hosted CI with a C compiler) on every gated hosted
-target, and over the `no_std` pure-Rust features (`secure`, `guarded`,
-`c-header-macros`) on every gated freestanding target. F2 is closed.
+`track-asan` on native hosted CI with a C compiler) on the host, and over the
+`no_std` pure-Rust features (`secure`, `guarded`, `c-header-macros`) on both
+freestanding targets, which the script requires to be installed. CI runs it on
+Linux x86_64; it was also run on aarch64 Linux and macOS. F2 is closed.
 
 ### 8.3 Panic handler
 
@@ -819,10 +832,10 @@ requires.
 | G4 no-std consumer | A `#![no_std]` binary with its own `#[panic_handler]` links rimalloc | Fails (F6) | Links and runs on macOS and the four Linux targets; links for both freestanding targets |
 | G5 No C compiler | Default build with `CC=false` | Fails on Linux without `std` | Passes on Linux x86_64 and aarch64 |
 | G6 Feature additivity | `cargo hack check --feature-powerset` per section 8.2 | Linux x86_64 only | Passes on Linux x86_64 and aarch64 hosts, including the freestanding powerset |
-| G7 Bindings | `sys` constants and layouts equal to the reference crate | Known wrong values (F10) | Verified at compile time for all 13 hosted target triples |
+| G7 Bindings | `sys` constants and layouts equal to the reference crate | Known wrong values (F10) | Verified at compile time for all 11 hosted target triples. Function prototypes are not compared, only constants and layouts; the Windows `TEB` offsets and C runtime error numbers are compared with `windows-sys` and `libc` |
 | G8 `thread_local!` | Uses in non-test, non-Miri code | 6 sites | 0 |
 | G9 Hot path | Release assembly of `mi_malloc` and `mi_free` fast paths, and benchmark thresholds | Baseline capture | Linux x86_64: `mi_free` and `mi_route_free` identical; `mi_malloc` and `mi_malloc_small` 7 instructions shorter (the per-call null check is gone); `_mi_theap_malloc_zero` 100 to 92. The benchmark threshold suite was not run (section 14) |
-| G10 Hooks behaviour | Library tests and both embedder modes under `--cfg mi_pal="hooks"` | Not possible | Pass on macOS aarch64 and Linux x86_64 and aarch64, debug and release |
+| G10 Hooks behaviour | Library tests and both embedder modes under `--cfg mi_pal="hooks"` | Not possible | Pass on macOS aarch64 and Linux x86_64 and aarch64, debug and release. The gate fails if a hooks test file runs no tests |
 
 G3 and G8 are enforced by extending `scripts/check-layer-boundaries.py` (updating
 its `production_source()` stripping to handle compound `#[cfg(all(test, ...))]`
@@ -947,7 +960,7 @@ if the architecture is new, a `sys` table verified by G7, and a CI job.
 | R1 | The assembly TLS had only been assembled | Now executed: full suites on four Linux targets, plus the static, `dlopen`, `LD_PRELOAD` and C++ artifact scripts on x86_64 |
 | R2 | Accessors inline into downstream crates and reference a hidden global symbol | Symbol is `.globl` + `.hidden` with a versioned name. `tests/no_std_consumer` and every integration test link against it from another crate |
 | R3 | Futex lock changes contended-path behaviour and must not touch `errno` on `free` | Direct system call; a test asserts `errno` survives; the strace-based syscall parity script passes on aarch64. Only a narrow A/B benchmark was run (section 14) |
-| R4 | Fixed-region and higher-half kernel modes touch page-map indexing and submap growth | Implemented as section 7.5 describes and exercised by `tests/hooks_fixed_region.rs` |
+| R4 | Fixed-region and higher-half kernel modes touch page-map indexing and submap growth | Implemented as section 7.5 describes. Fixed-region mode is exercised by `tests/hooks_fixed_region.rs` (a lower-half base) and `tests/hooks_fixed_region_edges.rs` (the default span); a higher-half base only by the index arithmetic unit tests |
 | R5 | A spinlock on a preemptive kernel can invert priority | Documented obligation; `Platform::relax()` lets the embedder yield |
 | Q1 | Should a default hosted rlib build keep exporting `malloc` and friends (`mi_export_libc_aliases`)? | Unchanged on hosted backends; still needs an owner decision |
 | Q2 | Purge behaviour with no clock | A purge with no clock happens at once; a backend that cannot decommit schedules none |
@@ -957,7 +970,7 @@ if the architecture is new, a `sys` table verified by G7, and a CI job.
 
 | # | Decision | Resolution |
 |---|---|---|
-| D1 | Linux lock: futex word, or pthread mutex with verified layouts | `errno`-preserving futex word, subject to the Phase 3 benchmark gate (verified-pthread fallback) |
+| D1 | Linux lock: futex word, or pthread mutex with verified layouts | `errno`-preserving futex word. The benchmark gate this was subject to has not been run (section 14.2); it rests on one parity measurement |
 | D2 | WASI and Emscripten backends: port or delete | Delete. Neither compiles, both are 32-bit, and nothing tests them |
 | D3 | 32-bit arms in Core: fix or delete | Rejected at compile time since Phase 0; the arms were deleted in Phase 5 |
 | D4 | Remove the `tls-shim` feature outright, or keep it as an empty alias for one release | Remove in Phase 2; the crate is 0.1 |
@@ -974,9 +987,9 @@ if the architecture is new, a `sys` table verified by G7, and a CI job.
 | Target | Evidence |
 |---|---|
 | `aarch64-apple-darwin` | `cargo fmt`, `cargo clippy --workspace --all-targets --all-features`, `cargo test --workspace --all-targets --all-features`, `cargo test --no-default-features`, the DYLD interposition script, the hooks gate, the no-std consumer. Native |
-| `x86_64-apple-darwin` | Builds; the bindings test ran under Rosetta in Phase 0. Not otherwise run |
+| `x86_64-apple-darwin` | Builds, and its bindings checks compile. Not run |
 | `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl` | Test suites in debug and release, with `std` and with no features (8 configurations); the ABI, symbol, layout, feature-powerset, package, FFI-boundary, static-collision, debug-fill, secure, guarded, differential-trace and strace syscall-parity scripts; the hooks gate; the no-std consumer. Native container |
-| `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` | The same 8 test configurations; release artifacts with the C, `dlopen`, `LD_PRELOAD` and C++ consumers; ABI symbols and feature ABI; feature powerset; thread stress; the hot-path assembly capture; the no-std consumer. Emulated container |
+| `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` | The same 8 test configurations; release artifacts with the C, `dlopen`, `LD_PRELOAD` and C++ consumers; ABI symbols and feature ABI; feature powerset; thread stress; the hot-path assembly capture; the hooks gate; the no-std consumer; a default build with `CC=false`. Emulated container |
 | `x86_64-unknown-none`, `aarch64-unknown-none` | Library and a complete embedder binary build and link in debug and release. Not run |
 | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | Library and every test target build; bindings verified at compile time. **Never run** |
 | `riscv64gc-unknown-linux-gnu` | The library's 305 unit tests pass in debug and release under `qemu-user` (cross-linked in the aarch64 container), including the thread-local, thread id and futex tests. Integration tests and artifact scripts not run |
@@ -984,10 +997,28 @@ if the architecture is new, a `sys` table verified by G7, and a CI job.
 
 ### 14.2 What was not verified
 
-- **Windows, Android and FreeBSD have never executed.** Their code
-  type-checks and assembles, and their bindings match the reference crates.
-  Each needs its CI job to pass before it is relied on. riscv64 has run only
+- **Windows, Android and FreeBSD have never executed.** Their code compiles,
+  inline assembly included, and their constants and layouts match the
+  reference crates. Each needs its CI job to pass before it is relied on; the
+  branch has not been pushed, so no CI job has run on it, and the Windows job
+  in the workflow will be that backend's first execution. riscv64 has run only
   under user-mode emulation.
+- **Known gaps in the backends that have never run** (section 14.3 lists what
+  they leave out on purpose):
+  - Android: a process that has no `pthread` key left cannot allocate, and
+    reports nothing; a `fork` while another thread is creating one of the
+    slot keys leaves the child unable to use that slot. The second also
+    applies to the three cold slots on macOS, as it did before this work.
+  - FreeBSD: a library that contains the allocator and is opened with
+    `dlopen` may not fit the loader's static TLS reserve.
+  - Windows: thread-local destructors that run after the allocator's detach
+    callback and allocate again leak that thread's new heap.
+- **Linux `std` builds changed thread-local model.** Before, a build with
+  `std` and without `tls-shim` used `thread_local!` (general-dynamic); every
+  build now uses the initial-exec block, as builds without `std` always did.
+  A shared object that contains the allocator and is opened with `dlopen`
+  therefore takes 64 bytes of the loader's static TLS reserve. This was
+  tested on glibc only.
 - **Benchmarks.** `benchmarks/thresholds.json` was not run: no x86_64 Linux
   hardware was available, only emulation. A cross-thread churn benchmark on
   native aarch64 Linux (8 producer and 8 consumer threads, thread creation
@@ -1015,8 +1046,28 @@ if the architecture is new, a `sys` table verified by G7, and a CI job.
   untouched.
 - The `Tls` trait gained `LAZY_COLD_SLOTS` and `slot_exists`; `Memory`,
   `Threads` and `Services` gained the capability constants listed in 6.4.
-- Windows uses the loader's TLS callback for thread exit, has no large-page or
-  `VirtualAlloc2` support, sets no `errno`, and resolves no C++ new-handler.
+- Windows uses the loader's TLS callbacks (attach early, detach late, as
+  upstream does) for thread and process exit, in executables and DLLs alike.
+  Compared with upstream it has no large-page or `VirtualAlloc2` support, sets
+  no `errno`, resolves no C++ new-handler, does not retry a commit that fails
+  for lack of memory (`retry_on_oom` has no effect), counts NUMA nodes without
+  skipping those that have no processors, ends the process with
+  `TerminateProcess` rather than the C runtime's `abort`, and has no
+  `mi_wdupenv_s`. The C runtime's allocator names (`malloc`, `free`, `_msize`
+  and the rest) are exported only when the build exports libc aliases and
+  links the C runtime statically; with the dynamic runtime they would split
+  the process between two heaps.
+- FreeBSD, compared with upstream, assumes overcommit instead of reading
+  `vm.overcommit`, and has no `MAP_ALIGNED` or `PROT_MAX` mappings, no
+  superpages and no NUMA support.
+- Linux, as before this work, does not disable transparent huge pages with
+  `prctl` when `allow_thp` is off, and reads `/proc` and `/sys` through the C
+  library's `open` rather than raw system calls. Android reports one NUMA node
+  and makes no NUMA system call.
+- Core still selects code with two cfgs that `build.rs` derives from the
+  target: `mi_c_malloc_fast` (the Linux x86-64 fast override) and
+  `mi_osx_interpose`. Gate G3 counts `target_*` predicates, which are zero;
+  it does not count these.
 - `src/ffi/libc.rs` was deleted rather than kept in Tier C: its one function
   had no caller.
 - The fast C override stubs moved to `src/raw/fast_override.rs`, and the macOS
@@ -1043,3 +1094,36 @@ Each was found by a gate this work added, and is fixed:
   on it) and `tests/hooks_context_reuse.rs`.
 - `mi_thread_done()` on a thread that was already released failed an internal
   assertion in debug builds.
+
+A review of the finished branch on 2026-12-12 found these, which are fixed:
+
+- On `hooks`, the static thread heap could be given to two threads: its owner
+  was recorded by the first thread to touch the main heap, and process
+  initialization gave it to the initializing thread without looking
+  (`tests/hooks_main_heap_owner.rs`).
+- In fixed-region mode the page map's top level was used without being
+  cleared when the memory was not zero; `add_region` could refuse a region
+  after putting page map entries in it; a region at an odd address got a
+  misaligned submap; and initializing or allocating before the first donation
+  left the allocator unusable for good
+  (`tests/hooks_fixed_region_edges.rs`). The freestanding consumer's heap was
+  too small to be accepted.
+- Windows: `mi_realpath` told the system a caller's `MAX_PATH` buffer was one
+  byte longer than it is; thread-local slot indexes were never returned at
+  process exit; detach ran before thread-local destructors; `mi_dupenv_s`
+  reported every variable as unset; the C runtime's allocator names were
+  exported from every build; and the `TEB` offsets were "verified" against
+  themselves.
+- `set_platform!` failed to compile when the platform type was named
+  `Platform`.
+- `mi_stats_print(stdout)` on musl called the `FILE` as a function (it did
+  before this work too).
+- A no-OS build still exported `reallocarr`; `_mi_padding_shrink` was a local
+  symbol, so the fast override could not link from several codegen units;
+  FreeBSD exported the empty-heap sentinel the thread-local block refers to;
+  big-endian, UWP and atomics-less targets were accepted; and the refusal to
+  build C shims with the wrong compiler also refused glibc-to-musl builds.
+- The CI workflow called two scripts that do not exist, which stopped its
+  boundary and artifact steps; the freestanding feature powerset was skipped
+  silently where the targets were not installed; and the compile matrix
+  type-checked without assembling the inline assembly.

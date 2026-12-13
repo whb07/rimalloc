@@ -36,6 +36,8 @@ for target in x86_64-unknown-none aarch64-unknown-none; do
     run cargo hack check --lib --target "$target" --feature-powerset \
       --include-features secure,guarded,c-header-macros --no-dev-deps
   else
-    echo "skipping $target: rustup target not installed" >&2
+    echo "the $target rustup target is required for the freestanding feature powerset" >&2
+    echo "install it with: rustup target add $target" >&2
+    exit 1
   fi
 done

@@ -57,9 +57,8 @@ page-size queries, and TLS behavior. Platform-specific intrinsics and syscalls
 belong behind the existing OS/primitive modules; callers should not duplicate
 direct syscall or inline assembly logic outside those boundaries.
 
-Windows, macOS, WASI, Emscripten, and other Unix-like translations are
-source-present but not maintained targets unless `docs/platforms.md` says
-otherwise.
+Windows, macOS, FreeBSD and Android backends are source-present but not
+maintained targets unless `docs/platforms.md` says otherwise.
 
 ## Change Requirements
 

@@ -77,7 +77,8 @@ def targets() -> list[str]:
 
 
 def cargo_check(target: str, features: tuple[str, ...]) -> tuple[bool, list[str]]:
-    command = ["cargo", "check", "--lib", "--quiet", "--message-format=json", "--target", target]
+    # `build`, not `check`: only code generation assembles the inline assembly.
+    command = ["cargo", "build", "--lib", "--quiet", "--message-format=json", "--target", target]
     if features:
         command += ["--features", ",".join(features)]
     result = subprocess.run(command, capture_output=True, text=True, check=False)

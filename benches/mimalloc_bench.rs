@@ -8,7 +8,7 @@
 //! Examples:
 //!   cargo bench --features bench --bench mimalloc_bench -- glibc-simple
 //!   MIMALLOC_BENCH_SCENARIOS=mleak10 cargo bench --features bench --bench mimalloc_bench
-//!   cargo rustc --features interpose --lib --release -- --crate-type cdylib
+//!   cargo build -p rimalloc-capi --features interpose --release
 //!
 //! Useful environment variables:
 //!   MIMALLOC_BENCH_SCENARIOS=glibc-simple,mleak10,xmalloc-testN
@@ -388,21 +388,21 @@ fn ensure_rust_mimalloc(root: &Path) -> PathBuf {
         command
             .current_dir(root)
             .arg("rustc")
+            .arg("-p")
+            .arg("rimalloc-capi")
             .arg("--features")
             .arg("interpose")
-            .arg("--lib")
             .arg("--release")
-            .arg("--")
             .arg("--crate-type")
             .arg("cdylib");
         run_status(
             command,
-            "cargo rustc --features interpose --lib --release -- --crate-type cdylib",
+            "cargo rustc -p rimalloc-capi --features interpose --release --crate-type cdylib",
         );
     }
     find_rust_mimalloc_shared_lib(root).unwrap_or_else(|| {
         panic!(
-            "missing Rust mimalloc cdylib at {} or its release/deps directory; run `cargo rustc --features interpose --lib --release -- --crate-type cdylib` or set MIMALLOC_RUST_LIB",
+            "missing Rust mimalloc cdylib at {} or its release/deps directory; run `cargo build -p rimalloc-capi --features interpose --release` or set MIMALLOC_RUST_LIB",
             lib.display()
         )
     })

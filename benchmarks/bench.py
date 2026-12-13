@@ -241,8 +241,9 @@ def build(jobs: int, harness: bool = True) -> dict:
     environment["CARGO_TARGET_DIR"] = str(cache / "rust-interpose")
     if use_bolt:
         environment["RUSTFLAGS"] = (environment.get("RUSTFLAGS", "") + " " + bolt.LINK_FLAGS).strip()
-    output = execute(["cargo", "rustc", "--locked", "--release", "--features", "interpose",
-                      "--lib", "--jobs", str(jobs), "--message-format=json-render-diagnostics",
+    output = execute(["cargo", "rustc", "-p", "rimalloc-capi", "--locked", "--release",
+                      "--features", "interpose", "--jobs", str(jobs),
+                      "--message-format=json-render-diagnostics",
                       "--crate-type", "cdylib"], cache / "rust.log", environment)
     rust_library = cargo_artifact(output, "rimalloc", shared=True)
     if use_bolt:
@@ -540,7 +541,10 @@ def baseline_library(revision: str, jobs: int) -> Path:
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         environment = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / "target/bench-screen/target")}
-        output = execute(["cargo", "rustc", "--locked", "--release", "--features", "interpose", "--lib",
+        # Commits from before the C artifact had its own crate build it from
+        # the library.
+        package = ["-p", "rimalloc-capi"] if (worktree / "capi/Cargo.toml").is_file() else ["--lib"]
+        output = execute(["cargo", "rustc", *package, "--locked", "--release", "--features", "interpose",
                           "--jobs", str(jobs), "--message-format=json-render-diagnostics", "--crate-type", "cdylib"],
                          cache / "build.log", environment, worktree)
         shutil.copy2(cargo_artifact(output, "rimalloc", shared=True), library)

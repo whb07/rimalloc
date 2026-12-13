@@ -1,5 +1,10 @@
-// Apple targets override C malloc only through the `interpose` malloc zone.
-#![cfg(any(not(target_vendor = "apple"), feature = "interpose"))]
+// These tests need the C library's `malloc` to be this allocator: a build
+// that exports the libc names, or, on Apple targets, the `interpose` malloc
+// zone. A `c-abi` build without `interpose` overrides nothing.
+#![cfg(any(
+    mi_export_libc_aliases,
+    all(target_vendor = "apple", feature = "interpose")
+))]
 
 #[path = "original_testhelper.rs"]
 mod original_testhelper;

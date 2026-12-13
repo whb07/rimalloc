@@ -5,26 +5,23 @@ must build an explicit C ABI artifact or use scripts/build-release-artifacts.py.
 Dynamic C ABI example:
 
   rm -rf target/c-api-example
-  cargo rustc --features c-abi --lib --release \
-    --target-dir target/c-api-example/dynamic \
-    -- --crate-type cdylib
+  cargo build -p rimalloc-capi --features c-abi --release \
+    --target-dir target/c-api-example/dynamic
   cc examples/c_api.c \
     -Imimalloc-3.3.2/include \
-    target/c-api-example/dynamic/release/deps/librimalloc-*.so \
-    -Wl,-rpath,"$PWD/target/c-api-example/dynamic/release/deps" \
+    target/c-api-example/dynamic/release/librimalloc.so \
+    -Wl,-rpath,"$PWD/target/c-api-example/dynamic/release" \
     -pthread -ldl -lm \
     -o target/c-api-example/c_api_dynamic
   target/c-api-example/c_api_dynamic
 
 Static C ABI preview example:
 
-  RUSTFLAGS='-C lto=off -C linker-plugin-lto=no -C embed-bitcode=no' \
-  cargo rustc --features c-abi --lib --release \
-    --target-dir target/c-api-example/static \
-    -- --crate-type staticlib
+  cargo build -p rimalloc-capi --features c-abi --release \
+    --target-dir target/c-api-example/static
   cc examples/c_api.c \
     -Imimalloc-3.3.2/include \
-    target/c-api-example/static/release/deps/librimalloc-*.a \
+    target/c-api-example/static/release/librimalloc.a \
     -pthread -ldl -lm \
     -o target/c-api-example/c_api_static
   target/c-api-example/c_api_static

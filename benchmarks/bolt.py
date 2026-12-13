@@ -72,7 +72,8 @@ def profile(driver, jobs: int, output: Path) -> None:
     target = ROOT / "target/bolt-profile"
     environment = {**os.environ, "CARGO_TARGET_DIR": str(target),
                    "RUSTFLAGS": (os.environ.get("RUSTFLAGS", "") + " " + LINK_FLAGS).strip()}
-    built = driver.execute(["cargo", "rustc", "--locked", "--release", "--features", "interpose", "--lib",
+    built = driver.execute(["cargo", "rustc", "-p", "rimalloc-capi", "--locked", "--release",
+                            "--features", "interpose",
                             "--jobs", str(jobs), "--message-format=json-render-diagnostics", "--crate-type", "cdylib"],
                            target / "build.log", environment)
     library = driver.cargo_artifact(built, "rimalloc", shared=True)

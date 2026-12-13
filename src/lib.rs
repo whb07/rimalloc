@@ -10,10 +10,11 @@
 //!
 //! - an `rlib` with a deliberately small Rust-facing surface.
 //!
-//! Build the dynamic C ABI/interposition artifact explicitly:
+//! The C ABI/interposition artifacts are built by the repository's `capi`
+//! crate, which links this one:
 //!
 //! ```text
-//! cargo rustc --features interpose --lib --release -- --crate-type cdylib
+//! cargo build -p rimalloc-capi --release --features interpose
 //! ```
 //!
 //! Use [`MiMalloc`] as a global allocator when a Rust `GlobalAlloc` facade is
@@ -405,9 +406,9 @@ pub use safe::{
 ///
 /// # Panic and unwind behavior
 ///
-/// The facade itself does not intentionally panic. The crate defines a panic
-/// handler only for standalone C artifacts built without `std`; a Rust binary
-/// that depends on it supplies its own.
+/// The facade itself does not intentionally panic. The crate defines no panic
+/// handler; a Rust binary that depends on it supplies its own, or uses the
+/// standard library's.
 ///
 /// # Thread behavior
 ///

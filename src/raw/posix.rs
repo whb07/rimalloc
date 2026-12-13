@@ -13,10 +13,6 @@ use core::ffi::CStr;
 use core::ffi::{c_char, c_int, c_void};
 use core::{mem::size_of, ptr};
 
-unsafe extern "C" {
-    fn getenv(name: *const c_char) -> *const c_char;
-}
-
 #[unsafe(no_mangle)]
 /// # Safety
 ///
@@ -289,7 +285,7 @@ pub unsafe extern "C" fn mi_dupenv_s(
     if buf.is_null() || name.is_null() {
         return EINVAL;
     }
-    let value = unsafe { getenv(name) };
+    let value = unsafe { crate::prim::c_getenv(name) };
     if value.is_null() {
         unsafe { *buf = ptr::null_mut() };
         return 0;

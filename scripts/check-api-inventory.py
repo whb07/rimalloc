@@ -12,6 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 TIER_SU_SNAPSHOT = ROOT / "docs/api-snapshots/tier-s-u.txt"
 
 EXPECTED_ROOT_ITEMS = {
+    "hooks",
     "raw",
     "unsafe_callbacks",
     "MiMalloc",
@@ -46,7 +47,12 @@ EXPECTED_RAW_DEFAULT_MODULES = {
 
 TIER_U_ROOT_ITEMS = {"unsafe_callbacks"}
 TIER_R_ROOT_ITEMS = {"raw"}
-TIER_S_ROOT_ITEMS = EXPECTED_ROOT_ITEMS - TIER_U_ROOT_ITEMS - TIER_R_ROOT_ITEMS
+# The embedder interface exists only on the no-OS backend, so it is not part
+# of the Tier S/U snapshot that every target shares.
+TIER_E_ROOT_ITEMS = {"hooks"}
+TIER_S_ROOT_ITEMS = (
+    EXPECTED_ROOT_ITEMS - TIER_U_ROOT_ITEMS - TIER_R_ROOT_ITEMS - TIER_E_ROOT_ITEMS
+)
 
 PRIVATE_RAW_IMPLEMENTATION_MODULES = {
     "alloc",
@@ -135,6 +141,7 @@ EXPECTED_EXPORTED_MACROS_BY_TIER = {
         "strdup",
         "valloc",
     },
+    "tier-e-embedder": {"set_platform"},
 }
 
 C_HEADER_MACRO_TIERS = {
@@ -147,6 +154,7 @@ C_HEADER_MACROS = set().union(
 EXPECTED_MACRO_SOURCE_BY_TIER = {
     "tier-r-typed-allocation": pathlib.Path("src/ffi/abi.rs"),
     "tier-r-header-override": pathlib.Path("src/ffi/headers.rs"),
+    "tier-e-embedder": pathlib.Path("src/pal/backend/hooks.rs"),
 }
 C_SHAPED_NAME = re.compile(
     r"^(?:_?mi_|malloc|calloc|realloc|free|operator)",
@@ -177,6 +185,7 @@ def root_public_items(lib_rs: str) -> set[str]:
         flags=re.M,
     ):
         items.add(alias)
+    items.update(re.findall(r"^pub use\s+[A-Za-z0-9_:]+::([A-Za-z0-9_]+)\s*;", lib_rs, flags=re.M))
 
     return items
 
@@ -486,6 +495,12 @@ def main() -> int:
         require(
             f"`unsafe_callbacks::{item}`: Tier U" in api_doc,
             f"docs/api-inventory.md must classify unsafe_callbacks::{item} as Tier U",
+        )
+
+    for item in sorted(TIER_E_ROOT_ITEMS):
+        require(
+            f"`{item}`: Tier E" in api_doc,
+            f"docs/api-inventory.md must classify {item} as Tier E",
         )
 
     for macro_tier, macros in EXPECTED_EXPORTED_MACROS_BY_TIER.items():

@@ -603,8 +603,12 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
         return false;
     }
 
-    let mut vbits =
-        mi_option_get_clamp(mi_option_t::mi_option_max_vabits, 0, MI_SIZE_BITS as i64) as usize;
+    // A platform with an address base fixes the mapped span itself.
+    let mut vbits = if crate::pal::HAS_ADDRESS_BASE {
+        0
+    } else {
+        mi_option_get_clamp(mi_option_t::mi_option_max_vabits, 0, MI_SIZE_BITS as i64) as usize
+    };
     if vbits == 0 {
         vbits = unsafe { _mi_os_virtual_address_bits() }.min(crate::bits::MI_MAX_VABITS);
     }
@@ -686,6 +690,41 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
     crate::internal::mi_assert_internal!(
         unsafe { crate::internal::_mi_ptr_page(ptr::null()) }.is_null()
     );
+    true
+}
+
+/// Publishes every submap covering `start..start + len`, so that registering a
+/// page in that range never has to allocate one. Returns false if the range is
+/// outside the page map or a submap cannot be allocated.
+///
+/// # Safety
+///
+/// The page map must be initialized and not concurrently destroyed.
+#[cfg(not(target_pointer_width = "32"))]
+pub(crate) unsafe fn _mi_page_map_ensure_range(start: *const c_void, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if unsafe { _mi_page_map }.is_null() {
+        return false;
+    }
+    let (Some(first), Some(last)) = (
+        PageMapLocation::from_ptr(start),
+        PageMapLocation::from_ptr(start.wrapping_byte_add(len - 1)),
+    ) else {
+        return false;
+    };
+    for idx in first.index().get()..=last.index().get() {
+        if idx >= unsafe { mi_page_map_count } {
+            return false;
+        }
+        let Some(idx) = mi_page_map_index(idx) else {
+            return false;
+        };
+        if unsafe { mi_page_map_ensure_submap_at(idx) }.is_none() {
+            return false;
+        }
+    }
     true
 }
 

@@ -9,7 +9,7 @@ mod memcpy;
 
 pub use memcpy::_mi_memcpy;
 
-/// The address of an unmangled `static` declared with `hidden_static!`, as a
+/// The address of an unmangled `static` given hidden visibility, as a
 /// `*mut u8`. On ELF this is one RIP-relative `lea`, where the compiler would
 /// load the address from the GOT.
 #[cfg(all(target_os = "linux", not(miri)))]
@@ -36,7 +36,7 @@ macro_rules! static_addr {
 }
 pub(crate) use static_addr;
 
-/// The value of a `usize` static declared with `hidden_static!`.
+/// The value of an unmangled `usize` static given hidden visibility.
 #[cfg(all(target_os = "linux", not(miri)))]
 macro_rules! static_load_usize {
     ($static:path) => {{
@@ -60,20 +60,6 @@ macro_rules! static_load_usize {
         unsafe { $static }
     };
 }
-
-/// Gives the unmangled static named here hidden visibility, which is what lets
-/// `static_addr!` address it RIP-relative in a shared object.
-#[cfg(target_os = "linux")]
-macro_rules! hidden_static {
-    ($name:literal) => {
-        core::arch::global_asm!(concat!(".hidden ", $name));
-    };
-}
-#[cfg(not(target_os = "linux"))]
-macro_rules! hidden_static {
-    ($name:literal) => {};
-}
-pub(crate) use hidden_static;
 
 /// Defines a `static mut` that `static_addr!` addresses RIP-relative: unmangled
 /// and hidden on ELF, an ordinary static elsewhere.
@@ -103,12 +89,13 @@ pub(crate) const MAX_VABITS: usize = 47;
 /// CPU with fast short `rep stosb`. The C ABI fast paths read it by name.
 #[unsafe(no_mangle)]
 pub(crate) static mut _mi_cpu_stosb_max: usize = 0;
-hidden_static!("_mi_cpu_stosb_max");
+crate::pal::hidden_static!("_mi_cpu_stosb_max");
 
 /// Detects CPU features the fast paths use. Called once, during process
 /// initialization, before any other thread runs allocator code.
 pub(crate) fn cpu_init() {
-    #[cfg(not(miri))]
+    // With no OS the embedder owns the CPU's feature state: nothing is probed.
+    #[cfg(not(any(miri, mi_pal = "hooks", target_os = "none")))]
     {
         use core::arch::x86_64::__cpuid_count;
         // SAFETY: CPUID is available on every x86-64 CPU; any leaf and subleaf

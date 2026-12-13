@@ -89,6 +89,19 @@ pub(crate) trait Memory {
     /// Pointer-to-page lookups then check the page map instead of trusting it.
     const FOREIGN_POINTERS: bool = false;
 
+    /// True if the page map covers `[address_base, address_base +
+    /// address_span)` instead of the low addresses up to the platform's
+    /// virtual address width.
+    const ADDRESS_BASE: bool = false;
+
+    /// False if `decommit` and `reset` cannot give memory back, so the core
+    /// schedules no purges.
+    const CAN_DECOMMIT: bool = true;
+
+    /// Default of the `arena_reserve` option, in KiB: how much address space
+    /// an arena reserves at a time.
+    const ARENA_RESERVE_KIB_BY_DEFAULT: usize = 1024 * 1024;
+
     /// Default of the `allow_thp` option.
     const ALLOW_THP_BY_DEFAULT: bool = true;
 
@@ -97,6 +110,23 @@ pub(crate) trait Memory {
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = false;
 
     unsafe fn mem_init(config: *mut mi_os_mem_config_t);
+
+    /// False if `alloc` can never succeed, so the core serves only from
+    /// memory it has been given.
+    fn os_alloc_available() -> bool {
+        true
+    }
+
+    /// The lowest address the page map covers when [`Memory::ADDRESS_BASE`].
+    fn address_base() -> usize {
+        0
+    }
+
+    /// The bytes above `address_base` the page map covers when
+    /// [`Memory::ADDRESS_BASE`].
+    fn address_span() -> usize {
+        usize::MAX
+    }
     #[allow(clippy::too_many_arguments)]
     unsafe fn alloc(
         hint_addr: *mut c_void,
@@ -130,6 +160,12 @@ pub(crate) trait Memory {
 /// Thread lifecycle. A thread's heap is created lazily on its first
 /// allocation, so only its exit needs the platform.
 pub(crate) trait Threads {
+    /// True if the thread that initializes the allocator outlives every
+    /// other, as a process's main thread does, and so may own the static main
+    /// thread heap. False where any thread can exit and have its identity
+    /// reused: every thread then gets an ordinary heap, torn down on exit.
+    const MAIN_THREAD: bool = true;
+
     /// Arranges for `_mi_thread_done` to run when a thread that has a heap
     /// exits.
     unsafe fn exit_hook_install();
@@ -174,6 +210,12 @@ pub(crate) trait Services {
     /// Copies the value of environment variable `name` into `result`.
     unsafe fn getenv(_name: *const c_char, _result: *mut c_char, _result_size: usize) -> bool {
         false
+    }
+
+    /// C `getenv`: the value of `name` in the process environment, or null.
+    /// The allocator's own options use [`Services::getenv`] instead.
+    unsafe fn c_getenv(_name: *const c_char) -> *const c_char {
+        core::ptr::null()
     }
 
     fn numa_node() -> usize {

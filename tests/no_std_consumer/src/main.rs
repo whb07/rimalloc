@@ -24,6 +24,7 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 
 /// Precompiled `core` refers to this symbol even in a binary that aborts on
 /// panic.
+#[cfg(not(target_os = "none"))]
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() {}
 
@@ -47,7 +48,50 @@ fn exercise() -> bool {
     *boxed == 42 && values.iter().sum::<usize>() == 4095 * 4096 / 2
 }
 
+#[cfg(not(target_os = "none"))]
 #[unsafe(no_mangle)]
 extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     if exercise() { 0 } else { 1 }
+}
+
+/// With no operating system the binary is the embedder: it registers a
+/// platform, donates a region, and only then allocates.
+#[cfg(target_os = "none")]
+mod board {
+    use core::ptr::NonNull;
+
+    use rimalloc::hooks::{self, Platform, SingleThreaded, ThreadContext};
+
+    struct Board;
+
+    // SAFETY: this image has one thread of execution and no interrupt handler
+    // that allocates. It has no page allocator; the one region it donates is
+    // its own static storage.
+    unsafe impl Platform for Board {
+        fn thread_context() -> NonNull<ThreadContext> {
+            // SAFETY: see above.
+            unsafe { SingleThreaded::thread_context() }
+        }
+    }
+
+    rimalloc::set_platform!(Board);
+
+    /// One 32 MiB arena and the page map that covers it.
+    const HEAP_SIZE: usize = 34 << 20;
+
+    static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
+
+    #[unsafe(no_mangle)]
+    extern "C" fn _start() -> ! {
+        // SAFETY: `HEAP` is zeroed static storage that nothing else uses.
+        let donated = unsafe {
+            hooks::add_region(NonNull::new_unchecked((&raw mut HEAP).cast()), HEAP_SIZE, true)
+        };
+        let passed = donated && super::exercise();
+        loop {
+            // A debugger or emulator reads the result from this spot.
+            core::hint::black_box(passed);
+            core::hint::spin_loop();
+        }
+    }
 }

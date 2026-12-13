@@ -1,10 +1,12 @@
 //! Checks the selected backend against the contract (PAL_SPEC.md section 7.1).
 
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(all(target_os = "macos", not(miri), not(mi_pal = "hooks")))]
 mod apple;
-#[cfg(all(target_os = "macos", not(miri)))]
+#[cfg(mi_pal = "hooks")]
+mod hooks_host;
+#[cfg(all(target_os = "macos", not(miri), not(mi_pal = "hooks")))]
 mod sys_apple;
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(target_os = "linux", not(miri), not(mi_pal = "hooks")))]
 mod sys_linux;
 
 use core::ffi::c_void;
@@ -131,7 +133,7 @@ fn a_slot_is_private_to_its_thread() {
 
 /// An explicit `mi_thread_done` must disarm the exit hook, or the destructor
 /// would run on a heap that has already been released.
-#[cfg(all(unix, not(miri)))]
+#[cfg(all(unix, not(miri), not(mi_pal = "hooks")))]
 #[test]
 fn explicit_thread_done_disarms_the_exit_hook() {
     use crate::allocator::init::{mi_thread_done, mi_thread_init};
@@ -157,7 +159,7 @@ fn explicit_thread_done_disarms_the_exit_hook() {
     assert!(cleared, "explicit teardown left a released thread heap armed");
 }
 
-#[cfg(not(miri))]
+#[cfg(not(any(miri, mi_pal = "hooks")))]
 #[test]
 fn process_hooks_are_registered_with_the_loader() {
     assert!(!crate::internal::_mi_preloading());

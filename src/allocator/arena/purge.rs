@@ -18,7 +18,7 @@ unsafe fn mi_arena_schedule_purge(arena: ArenaPtr, range: crate::core_types::Sli
     // SAFETY: the typed arena remains live during scheduling, so its initialized
     // immutable allocation policy may be read before any purge bitmap mutation.
     let is_pinned = unsafe { (*arena.cast::<MiArenaPrefix>()).memid.is_pinned };
-    if is_pinned || delay < 0 || _mi_preloading() {
+    if is_pinned || delay < 0 || _mi_preloading() || !crate::prim::CAN_DECOMMIT {
         return;
     }
     // SAFETY: the initialized free bitmap covers `range`; scheduling begins while its allocated
@@ -30,14 +30,20 @@ unsafe fn mi_arena_schedule_purge(arena: ArenaPtr, range: crate::core_types::Sli
             slice_count,
         )
     });
-    if delay == 0 {
+    // Without a clock a delayed purge would never expire, so purge now.
+    let now = if delay == 0 {
+        None
+    } else {
+        crate::prim::clock_now_ms()
+    };
+    let Some(now) = now else {
         // SAFETY: the live non-pinned arena and allocated in-bounds range satisfy immediate purge;
         // teardown and reuse remain excluded by the scheduling contract.
         unsafe { mi_arena_purge(arena_ptr, range) };
         return;
-    }
+    };
 
-    let expire = crate::allocator::stats::_mi_clock_now() + delay as i64;
+    let expire = now + delay as i64;
     let mut expire0 = 0i64;
     // SAFETY: the arena expiration field is aligned, initialized, and live; this atomic CAS
     // publishes the first delayed expiration.

@@ -35,6 +35,13 @@ pub(crate) use tls::Tls;
 #[cfg(test)]
 pub(crate) use posix::thread_exit_key;
 
+/// What a spinlock waiter does between attempts.
+#[cfg(miri)]
+#[inline]
+fn relax() {
+    core::hint::spin_loop();
+}
+
 /// The `fd` argument of an anonymous `mmap` carries the VM tag on Darwin:
 /// `VM_MAKE_TAG(id)` puts it in bits 24..31. Tags 1..99 are reserved by Apple
 /// and the LLVM sanitizers; an out-of-range option falls back to 254.
@@ -221,6 +228,10 @@ impl contract::Services for Os {
 
     unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
         unsafe { posix::getenv(name, result, result_size) }
+    }
+
+    unsafe fn c_getenv(name: *const c_char) -> *const c_char {
+        unsafe { sys::getenv(name) }
     }
 
     unsafe fn process_info(pinfo: *mut mi_process_info_t) {

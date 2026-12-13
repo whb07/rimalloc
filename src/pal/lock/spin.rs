@@ -1,4 +1,5 @@
 //! A test-and-test-and-set spinlock, for targets with nothing to block on.
+//! A waiter calls the backend's `relax` between attempts.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -22,7 +23,7 @@ unsafe impl RawLock for Lock {
         {
             // Waiters spin on a shared read, not on the exchange.
             while self.0.load(Ordering::Relaxed) != 0 {
-                core::hint::spin_loop();
+                super::relax();
             }
         }
     }

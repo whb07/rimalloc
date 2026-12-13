@@ -590,6 +590,7 @@ pub(super) fn add_stderr_output() {
 #[cfg(all(
     test,
     not(miri),
+    not(mi_pal = "hooks"),
     any(
         all(target_os = "linux", not(target_env = "musl")),
         target_vendor = "apple"

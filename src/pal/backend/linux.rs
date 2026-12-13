@@ -38,6 +38,13 @@ pub(crate) use tls::Tls;
 #[cfg(test)]
 pub(crate) use posix::thread_exit_key;
 
+/// What a spinlock waiter does between attempts.
+#[cfg(miri)]
+#[inline]
+fn relax() {
+    core::hint::spin_loop();
+}
+
 const LARGE_PAGE_SIZE: usize = 2 * MI_MiB;
 
 static LARGE_PAGE_TRY_OK: AtomicUsize = AtomicUsize::new(0);
@@ -438,6 +445,10 @@ impl contract::Services for Os {
 
     unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
         unsafe { posix::getenv(name, result, result_size) }
+    }
+
+    unsafe fn c_getenv(name: *const c_char) -> *const c_char {
+        unsafe { sys::getenv(name) }
     }
 
     fn numa_node() -> usize {

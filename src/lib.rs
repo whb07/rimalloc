@@ -231,6 +231,8 @@ compile_error!(
 #[cfg(all(
     target_pointer_width = "64",
     not(any(
+        mi_pal = "hooks",
+        target_os = "none",
         all(
             target_os = "linux",
             any(target_env = "gnu", target_env = "musl"),
@@ -252,6 +254,8 @@ macro_rules! supported_target {
             #[cfg(all(
                 target_pointer_width = "64",
                 any(
+                    mi_pal = "hooks",
+                    target_os = "none",
                     all(
                         target_os = "linux",
                         any(target_env = "gnu", target_env = "musl"),
@@ -269,6 +273,11 @@ supported_target! {
 
 pub mod raw;
 pub use ffi::callbacks as unsafe_callbacks;
+
+/// The embedder interface of the no-OS backend, selected on `target_os =
+/// "none"` targets or with `--cfg mi_pal="hooks"`. See `PAL_SPEC.md`.
+#[cfg(any(mi_pal = "hooks", target_os = "none"))]
+pub use pal::hooks;
 
 mod allocator;
 mod ffi;

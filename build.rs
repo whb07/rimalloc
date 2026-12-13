@@ -318,9 +318,28 @@ fn main() {
     // libSystem buffer would leak and realloc() would fail. Apple targets
     // override through the `interpose` malloc zone instead.
     let apple = required_env("CARGO_CFG_TARGET_VENDOR") == "apple";
-    let export_libc_aliases = !apple && (!c_abi || interpose);
-    let export_cxx_aliases = !apple && (!c_abi || cxx_overrides);
+    // The no-OS backend has no C library to stand in for: it exports no libc
+    // or C++ allocator names and builds none of the hosted C glue.
+    let hooks = target_os == "none" || env::var("CARGO_CFG_MI_PAL").as_deref() == Ok("hooks");
+    if hooks {
+        for (feature, name) in [
+            ("C_ABI", "c-abi"),
+            ("CXX_OVERRIDES", "cxx-overrides"),
+            ("INTERPOSE", "interpose"),
+            ("TRACK_VALGRIND", "track-valgrind"),
+            ("TRACK_ASAN", "track-asan"),
+        ] {
+            assert!(
+                !feature_enabled(feature),
+                "the `{name}` feature needs a hosted target; it cannot be combined with the no-OS \
+                 backend (target_os = \"none\" or --cfg mi_pal=\"hooks\")"
+            );
+        }
+    }
+    let export_libc_aliases = !hooks && !apple && (!c_abi || interpose);
+    let export_cxx_aliases = !hooks && !apple && (!c_abi || cxx_overrides);
     let default_fast_override = target_os == "linux"
+        && !hooks
         && profile == "release"
         && target_arch == "x86_64"
         && interpose
@@ -342,6 +361,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TRACK_ASAN");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SECURE");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_GUARDED");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_MI_PAL");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=AR");

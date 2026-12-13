@@ -225,7 +225,29 @@ impl PageMapLocation {
 impl PageMapLocation {
     #[inline(always)]
     pub(crate) fn from_ptr(ptr: *const c_void) -> Option<Self> {
-        let slice = super::ptr::ptr_exposed_addr(ptr) >> crate::internal::MI_ARENA_SLICE_SHIFT;
+        let addr = super::ptr::ptr_exposed_addr(ptr);
+        if crate::pal::HAS_ADDRESS_BASE {
+            Self::from_based_addr(addr, crate::pal::address_base(), crate::pal::address_span())
+        } else {
+            Self::from_offset(addr)
+        }
+    }
+
+    /// The location of `addr` in a map that covers `span` bytes from `base`.
+    /// Anything outside, the null pointer included, has none.
+    #[inline(always)]
+    fn from_based_addr(addr: usize, base: usize, span: usize) -> Option<Self> {
+        let offset = addr.wrapping_sub(base);
+        if offset >= span {
+            return None;
+        }
+        Self::from_offset(offset)
+    }
+
+    /// The location `offset` bytes above the start of the map.
+    #[inline(always)]
+    fn from_offset(offset: usize) -> Option<Self> {
+        let slice = offset >> crate::internal::MI_ARENA_SLICE_SHIFT;
         let index =
             super::scalar::PageMapIndex::new(slice / crate::internal::MI_PAGE_MAP_SUB_COUNT)?;
         let sub_index = PageMapSubIndex::new(slice % crate::internal::MI_PAGE_MAP_SUB_COUNT)?;

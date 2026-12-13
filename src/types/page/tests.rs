@@ -225,3 +225,53 @@ fn page_map_location_spans_the_complete_flat_map() {
         super::super::scalar::PageMapFlatIndex::COUNT - 1
     );
 }
+
+/// A map based in the higher half covers exactly its span: canonical kernel
+/// addresses index from zero, and the null pointer, user addresses and
+/// everything past the span have no location.
+#[cfg(not(target_pointer_width = "32"))]
+#[test]
+fn page_map_location_rebases_higher_half_addresses() {
+    const BASE: usize = 0xffff_8000_0000_0000;
+    const SPAN: usize = 1 << 30;
+    let slice = 1usize << crate::internal::MI_ARENA_SLICE_SHIFT;
+    let sub_count = crate::internal::MI_PAGE_MAP_SUB_COUNT;
+    let at = |addr: usize| {
+        PageMapLocation::from_based_addr(addr, BASE, SPAN)
+            .map(|location| (location.index().get(), location.sub_index().get()))
+    };
+
+    assert_eq!(at(BASE), Some((0, 0)));
+    assert_eq!(at(BASE + slice - 1), Some((0, 0)));
+    assert_eq!(at(BASE + slice), Some((0, 1)));
+    assert_eq!(at(BASE + sub_count * slice), Some((1, 0)));
+    assert_eq!(at(BASE + SPAN - 1), Some((1, sub_count - 1)));
+
+    assert_eq!(at(BASE + SPAN), None);
+    assert_eq!(at(usize::MAX), None);
+    assert_eq!(at(BASE - 1), None);
+    assert_eq!(at(0x7fff_ffff_f000), None);
+    assert_eq!(at(0), None);
+}
+
+/// A base in the lower half, as for firmware that manages physical memory
+/// above its own image.
+#[cfg(not(target_pointer_width = "32"))]
+#[test]
+fn page_map_location_rebases_lower_half_addresses() {
+    const BASE: usize = 0x4000_0000;
+    const SPAN: usize = 1 << 29;
+    let at = |addr: usize| {
+        PageMapLocation::from_based_addr(addr, BASE, SPAN)
+            .map(|location| (location.index().get(), location.sub_index().get()))
+    };
+
+    assert_eq!(at(BASE), Some((0, 0)));
+    assert_eq!(
+        at(BASE + SPAN - 1),
+        Some((0, crate::internal::MI_PAGE_MAP_SUB_COUNT - 1))
+    );
+    assert_eq!(at(BASE + SPAN), None);
+    assert_eq!(at(BASE - 1), None);
+    assert_eq!(at(0), None);
+}

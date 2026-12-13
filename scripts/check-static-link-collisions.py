@@ -11,7 +11,7 @@ import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BUILD_DIR = ROOT / "target/static-link-collisions"
-INTERNAL_COLLISION_SYMBOL = "_mi_tls_theap_default_get"
+INTERNAL_COLLISION_SYMBOL = "_mi_theap_empty"
 
 
 def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:

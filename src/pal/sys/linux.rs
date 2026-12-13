@@ -151,6 +151,7 @@ unsafe extern "C" {
     pub(crate) fn close(fd: c_int) -> c_int;
     pub(crate) fn access(path: *const c_char, amode: c_int) -> c_int;
 
+    pub(crate) fn getenv(name: *const c_char) -> *const c_char;
     pub(crate) fn sysconf(name: c_int) -> c_long;
     pub(crate) fn pathconf(path: *const c_char, name: c_int) -> c_long;
     pub(crate) fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;

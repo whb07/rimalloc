@@ -802,11 +802,19 @@ unsafe fn mi_process_init_inner() {
             subproc::main_init();
             crate::allocator::stats::_mi_stats_init();
             crate::os::_mi_os_init();
+            if !crate::prim::os_alloc_available() {
+                // Nothing to ask for memory: serve only from what was donated.
+                crate::allocator::options::mi_option_enable(
+                    mi_option_t::mi_option_disallow_os_alloc,
+                );
+            }
             mi_heap_main_init();
             crate::allocator::threadlocal::_mi_thread_locals_init();
             let _ = crate::allocator::page_map::_mi_page_map_init();
             crate::prim::_mi_prim_thread_init_auto_done();
-            _mi_theap_default_set(ptr::addr_of_mut!(theap_main));
+            if crate::prim::HAS_MAIN_THREAD {
+                _mi_theap_default_set(ptr::addr_of_mut!(theap_main));
+            }
             if !crate::allocator::init::_mi_thread_is_initialized() && !thread::init_default().is_null() {
                 let heap = mi_heap_main();
                 if !heap.is_null() {

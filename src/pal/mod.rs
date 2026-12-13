@@ -34,6 +34,13 @@ macro_rules! cfg_select {
 }
 
 cfg_select! {
+    any(mi_pal = "hooks", target_os = "none") => {
+        #[path = "backend/hooks.rs"]
+        mod backend;
+        pub use backend::api as hooks;
+        #[cfg(test)]
+        pub(crate) use backend::set_platform_in_crate;
+    }
     all(
         target_os = "linux",
         any(target_env = "gnu", target_env = "musl"),
@@ -54,7 +61,8 @@ cfg_select! {
 }
 
 cfg_select! {
-    target_arch = "x86_64" => {
+    // The x86-64 copy is written with SSE2, which kernel targets leave off.
+    all(target_arch = "x86_64", target_feature = "sse2") => {
         #[path = "arch/x86_64.rs"]
         mod arch;
     }
@@ -65,9 +73,21 @@ cfg_select! {
 }
 
 pub use arch::{_mi_memcpy, _mi_memset};
-pub(crate) use arch::{
-    MAX_VABITS, cpu_init, hidden_static, pic_static, static_addr, table_or_inline_element,
-};
+pub(crate) use arch::{MAX_VABITS, cpu_init, pic_static, static_addr, table_or_inline_element};
+
+/// Gives the unmangled static named here hidden visibility, so that it never
+/// leaves the linked image and `static_addr!` may address it directly.
+#[cfg(target_os = "linux")]
+macro_rules! hidden_static {
+    ($name:literal) => {
+        core::arch::global_asm!(concat!(".hidden ", $name));
+    };
+}
+#[cfg(not(target_os = "linux"))]
+macro_rules! hidden_static {
+    ($name:literal) => {};
+}
+pub(crate) use hidden_static;
 #[cfg(mi_c_malloc_fast)]
 pub(crate) use arch::_mi_cpu_stosb_max;
 pub use backend::c_wchar;
@@ -105,6 +125,24 @@ pub(crate) fn _mi_prim_thread_id() -> mi_threadid_t {
 // Memory: upstream's primitive names and signatures. The ones the C parity
 // probes call directly keep an unmangled name under `mi_internal_c_probe`.
 
+/// See [`Memory::os_alloc_available`].
+#[inline(always)]
+pub(crate) fn os_alloc_available() -> bool {
+    <Os as Memory>::os_alloc_available()
+}
+
+/// See [`Memory::address_base`].
+#[inline(always)]
+pub(crate) fn address_base() -> usize {
+    <Os as Memory>::address_base()
+}
+
+/// See [`Memory::address_span`].
+#[inline(always)]
+pub(crate) fn address_span() -> usize {
+    <Os as Memory>::address_span()
+}
+
 /// # Safety
 ///
 /// `config`, when non-null, must point to writable configuration storage.
@@ -117,7 +155,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_mem_init(config: *mut mi_os_mem_config_
 ///
 /// `is_large`, `is_zero` and `addr`, when non-null, must be writable for the
 /// duration of the call.
-#[inline(always)]
+#[cfg_attr(not(mi_internal_c_probe), inline(always))]
 #[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn _mi_prim_alloc(
@@ -147,7 +185,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_alloc(
 /// # Safety
 ///
 /// `addr..addr + size` must be a range `_mi_prim_alloc` returned.
-#[inline(always)]
+#[cfg_attr(not(mi_internal_c_probe), inline(always))]
 #[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 pub(crate) unsafe extern "C" fn _mi_prim_free(addr: *mut c_void, size: usize) -> c_int {
     unsafe { <Os as Memory>::free(addr, size) }
@@ -157,7 +195,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_free(addr: *mut c_void, size: usize) ->
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
 /// `is_zero`, when non-null, must be writable.
-#[inline(always)]
+#[cfg_attr(not(mi_internal_c_probe), inline(always))]
 #[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 pub(crate) unsafe extern "C" fn _mi_prim_commit(
     start: *mut c_void,
@@ -171,7 +209,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_commit(
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
 /// `needs_recommit`, when non-null, must be writable.
-#[inline(always)]
+#[cfg_attr(not(mi_internal_c_probe), inline(always))]
 #[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 pub(crate) unsafe extern "C" fn _mi_prim_decommit(
     start: *mut c_void,
@@ -184,7 +222,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_decommit(
 /// # Safety
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
-#[inline(always)]
+#[cfg_attr(not(mi_internal_c_probe), inline(always))]
 #[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 pub(crate) unsafe extern "C" fn _mi_prim_reset(start: *mut c_void, size: usize) -> c_int {
     unsafe { <Os as Memory>::reset(start, size) }
@@ -201,7 +239,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_reuse(start: *mut c_void, size: usize) 
 /// # Safety
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
-#[inline(always)]
+#[cfg_attr(not(mi_internal_c_probe), inline(always))]
 #[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 pub(crate) unsafe extern "C" fn _mi_prim_protect(
     start: *mut c_void,
@@ -228,8 +266,16 @@ pub(crate) unsafe extern "C" fn _mi_prim_alloc_huge_os_pages(
 
 /// See [`Memory::TRANSPARENT_HUGE_PAGES`].
 pub(crate) const HAS_TRANSPARENT_HUGE_PAGES: bool = <Os as Memory>::TRANSPARENT_HUGE_PAGES;
+/// See [`Memory::ADDRESS_BASE`].
+pub(crate) const HAS_ADDRESS_BASE: bool = <Os as Memory>::ADDRESS_BASE;
+/// See [`Memory::CAN_DECOMMIT`].
+pub(crate) const CAN_DECOMMIT: bool = <Os as Memory>::CAN_DECOMMIT;
 /// See [`Memory::FOREIGN_POINTERS`].
 pub(crate) const HAS_FOREIGN_POINTERS: bool = <Os as Memory>::FOREIGN_POINTERS;
+/// See [`Threads::MAIN_THREAD`].
+pub(crate) const HAS_MAIN_THREAD: bool = <Os as Threads>::MAIN_THREAD;
+/// See [`Memory::ARENA_RESERVE_KIB_BY_DEFAULT`].
+pub(crate) const ARENA_RESERVE_KIB_BY_DEFAULT: usize = <Os as Memory>::ARENA_RESERVE_KIB_BY_DEFAULT;
 /// See [`Memory::ALLOW_THP_BY_DEFAULT`].
 pub(crate) const ALLOW_THP_BY_DEFAULT: bool = <Os as Memory>::ALLOW_THP_BY_DEFAULT;
 /// See [`Memory::PAGEMAP_COMMIT_BY_DEFAULT`].
@@ -339,6 +385,16 @@ pub(crate) unsafe extern "C" fn _mi_prim_getenv(
     unsafe { <Os as Services>::getenv(name, result, result_size) }
 }
 
+/// See [`Services::c_getenv`].
+///
+/// # Safety
+///
+/// `name` must point to a nul-terminated C string.
+#[inline(always)]
+pub(crate) unsafe fn c_getenv(name: *const c_char) -> *const c_char {
+    unsafe { <Os as Services>::c_getenv(name) }
+}
+
 #[inline(always)]
 pub(crate) fn _mi_prim_numa_node() -> usize {
     <Os as Services>::numa_node()
@@ -423,12 +479,13 @@ pub(crate) unsafe fn _mi_allocator_init(message: *mut *const c_char) -> bool {
 #[inline(always)]
 pub(crate) fn _mi_allocator_done() {}
 
-// Process lifecycle: the entry points a backend's loader hooks call.
+// Process lifecycle: the entry points a hosted backend's loader hooks call.
 
 /// # Safety
 ///
 /// Must be called only by the process attach constructor or an equivalent
 /// process initialization path.
+#[allow(dead_code)] // No loader runs hooks on the no-OS backend.
 #[inline(never)]
 pub(crate) unsafe extern "C" fn mi_process_attach() {
     unsafe { crate::internal::_mi_auto_process_init() }
@@ -438,6 +495,7 @@ pub(crate) unsafe extern "C" fn mi_process_attach() {
 ///
 /// Must be called only by the process detach destructor or an equivalent
 /// process teardown path.
+#[allow(dead_code)] // No loader runs hooks on the no-OS backend.
 #[inline(never)]
 pub(crate) unsafe extern "C" fn mi_process_detach() {
     unsafe { crate::internal::_mi_auto_process_done() }

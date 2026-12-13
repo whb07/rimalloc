@@ -23,7 +23,7 @@ const MI_DEFAULT_SHOW_ERRORS: c_long = if cfg!(debug_assertions) { 1 } else { 0 
 const MI_DEFAULT_VERBOSE: c_long = 0;
 const MI_DEFAULT_ARENA_EAGER_COMMIT: c_long = 2;
 const MI_DEFAULT_ARENA_RESERVE: c_long = if cfg!(target_pointer_width = "64") {
-    (1024 * 1024) as c_long
+    crate::prim::ARENA_RESERVE_KIB_BY_DEFAULT as c_long
 } else {
     (128 * 1024) as c_long
 };

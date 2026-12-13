@@ -10,6 +10,8 @@ implementation internals.
   not C-shaped raw API.
 - Tier R: raw Rust facade, unsafe and unstable unless explicitly versioned.
 - Tier C: exported C ABI and raw layout compatibility surface.
+- Tier E: embedder interface of the no-OS backend, present only when that
+  backend is selected.
 - Tier I: internal implementation surface, not public API.
 
 ## Crate Root
@@ -28,6 +30,8 @@ implementation internals.
   Tier S Rust-native error/status types for the safe API.
 - `raw`: Tier R explicit C-shaped compatibility facade.
 - `unsafe_callbacks`: Tier U unsafe Rust callback guard namespace.
+- `hooks`: Tier E embedder interface, exported only on `target_os = "none"`
+  targets and under `--cfg mi_pal="hooks"`.
 
 Implementation modules such as allocation, page, heap, arena, OS, primitive,
 thread-local, and strict-type internals are crate-private and must not be
@@ -179,6 +183,32 @@ allocator activity outside the registering scope.
 Nested guards must be dropped in LIFO order. Concurrent registration,
 restoration, or callback entry for the borrowed closure remains the caller's
 obligation.
+
+## Tier E Embedder Interface
+
+Tier E is the public unsafe Rust API through which an embedder runs the
+allocator with no operating system (`PAL_SPEC.md` section 7.5). It exists only
+on the no-OS backend, so it is outside the Tier S/U snapshot that every target
+shares. It is unstable until an external embedder has used it.
+
+- `hooks::Platform`: unsafe trait the embedder implements: the calling
+  thread's context, an optional page allocator, the address span, and optional
+  clock, entropy, diagnostic and abort hooks.
+- `hooks::ThreadContext`: opaque per-thread allocator state; all-zero is its
+  initial state and its address is the thread's identity.
+- `hooks::OsAllocation`: a page range returned by `Platform::os_alloc`. Its
+  fields are public because the embedder constructs it.
+- `hooks::SingleThreaded`: the one context of a single-threaded system.
+- `hooks::init`, `hooks::add_region`, `hooks::thread_exit`: the lifecycle calls
+  the embedder makes.
+- `hooks::MAX_VIRTUAL_ADDRESS_BITS`: the widest address span on this
+  architecture.
+
+Macro tier: `tier-e-embedder`
+
+- `set_platform!`: registers the binary's `hooks::Platform` by defining the
+  `__rimalloc_hooks_v1_*` symbols the backend links against. It also defines
+  the hidden `hooks::PlatformConfig` static, which is not for direct use.
 
 ## Raw Rust Facade
 

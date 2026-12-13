@@ -362,7 +362,13 @@ pub(super) fn tld_main_init() {
     // SAFETY: TLD allocation/free and per-thread metadata counters use typed TLD and subproc witnesses.
     unsafe {
         if tld_main.thread_id == 0 {
-            tld_main.thread_id = crate::prim::_mi_prim_thread_id();
+            tld_main.thread_id = if crate::prim::HAS_MAIN_THREAD {
+                crate::prim::_mi_prim_thread_id()
+            } else {
+                // No thread is the main thread: name an id no thread can
+                // have, the address of this static.
+                ptr::addr_of!(tld_main) as usize
+            };
             mi_lock_init(ptr::addr_of_mut!(tld_main.theaps_lock));
         }
     }

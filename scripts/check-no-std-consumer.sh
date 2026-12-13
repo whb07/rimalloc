@@ -13,5 +13,6 @@ run cargo run --quiet --manifest-path "$manifest" --target-dir "$target_dir"
 run cargo run --quiet --release --manifest-path "$manifest" --target-dir "$target_dir"
 for target in "$@"; do
   run cargo build --quiet --manifest-path "$manifest" --target-dir "$target_dir" --target "$target"
+  run cargo build --quiet --release --manifest-path "$manifest" --target-dir "$target_dir" --target "$target"
 done
 echo "ok: no_std consumer links rimalloc"

@@ -39,8 +39,11 @@ EXPORT_FILE_CLASSIFICATION = {
     "src/allocator/page_map.rs": "c-abi-internal-classified",
     "src/allocator/page_map/lookup.rs": "c-abi-internal-classified",
     "src/platform/macos.rs": "runtime-boundary",
-    "src/platform/mod.rs": "runtime-boundary",
-    "src/platform/unix.rs": "runtime-boundary",
+    "src/pal/mod.rs": "runtime-boundary",
+    "src/pal/arch/x86_64.rs": "runtime-boundary",
+    "src/pal/backend/hooks.rs": "embedder-hooks",
+    "src/pal/tls/elf.rs": "runtime-boundary",
+    "src/raw/fast_override.rs": "malloc-cxx-override",
     "src/allocator/stats.rs": "c-abi",
     "src/allocator/thread_heap.rs": "c-abi-internal-classified",
 }

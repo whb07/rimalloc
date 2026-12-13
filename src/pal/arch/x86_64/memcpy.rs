@@ -13,13 +13,21 @@ const AVX2_AVAILABLE: u8 = 2;
 #[cfg(not(target_feature = "avx2"))]
 static AVX2_STATE: AtomicU8 = AtomicU8::new(AVX2_UNKNOWN);
 
-#[cfg(all(not(target_feature = "avx2"), miri))]
+// Miri cannot run CPUID, and with no OS the embedder owns the CPU's vector
+// state: AVX2 is then used only if the target enables it statically.
+#[cfg(all(
+    not(target_feature = "avx2"),
+    any(miri, mi_pal = "hooks", target_os = "none")
+))]
 #[inline]
 fn detect_avx2() -> bool {
     false
 }
 
-#[cfg(all(not(target_feature = "avx2"), not(miri)))]
+#[cfg(all(
+    not(target_feature = "avx2"),
+    not(any(miri, mi_pal = "hooks", target_os = "none"))
+))]
 #[cold]
 #[inline(never)]
 fn detect_avx2() -> bool {
@@ -909,7 +917,10 @@ pub unsafe fn _mi_memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut
 mod tests {
     use super::*;
 
-    #[cfg(all(not(miri), not(target_feature = "avx2")))]
+    #[cfg(all(
+        not(any(miri, mi_pal = "hooks", target_os = "none")),
+        not(target_feature = "avx2")
+    ))]
     #[test]
     fn avx2_probe_matches_standard_runtime_detection() {
         assert_eq!(detect_avx2(), std::is_x86_feature_detected!("avx2"));

@@ -10,7 +10,7 @@ pub const MI_TRACK_ETW: usize = 0;
 
 pub const MI_TRACK_ENABLED: usize = MI_TRACK_VALGRIND | MI_TRACK_ASAN;
 // At most one tracking tool is active (checked by the all-features build).
-const _: () = assert!(MI_TRACK_VALGRIND + MI_TRACK_ASAN <= 1);
+const _: () = assert!(MI_TRACK_VALGRIND == 0 || MI_TRACK_ASAN == 0);
 
 #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
 unsafe extern "C" {

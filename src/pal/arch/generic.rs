@@ -64,13 +64,6 @@ macro_rules! static_addr {
 }
 pub(crate) use static_addr;
 
-/// Declares that `static_addr!` will be used on the unmangled static named
-/// here. Nothing to do on this architecture.
-macro_rules! hidden_static {
-    ($name:literal) => {};
-}
-pub(crate) use hidden_static;
-
 /// Defines a `static mut` that `static_addr!` addresses. An ordinary static on
 /// this architecture.
 macro_rules! pic_static {

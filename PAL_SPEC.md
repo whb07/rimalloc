@@ -1038,6 +1038,8 @@ Each was found by a gate this work added, and is fixed:
   was torn down, so the next allocation on that thread (or on a thread given
   the same id) dereferenced null. C 3.3.2 has the same defect. The static heap
   is now handed out only while it is live (`UPSTREAM_DIFF.md`); regression
-  tests: `tests/main_thread_teardown.rs` and `tests/hooks_context_reuse.rs`.
+  tests: `tests/main_thread_teardown.rs`, `tests/main_thread_exit.rs` (the main
+  thread exits with `pthread_exit` and another library's destructor allocates
+  on it) and `tests/hooks_context_reuse.rs`.
 - `mi_thread_done()` on a thread that was already released failed an internal
   assertion in debug builds.

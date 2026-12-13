@@ -178,10 +178,15 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Threading",
 ] }
 
-# Runs on the process's main thread, which the test harness does not use.
+# These run on the process's main thread, which the test harness does not use.
 [[test]]
 name = "main_thread_teardown"
 path = "tests/main_thread_teardown.rs"
+harness = false
+
+[[test]]
+name = "main_thread_exit"
+path = "tests/main_thread_exit.rs"
 harness = false
 
 [[bench]]

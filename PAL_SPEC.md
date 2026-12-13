@@ -997,7 +997,10 @@ if the architecture is new, a `sys` table verified by G7, and a CI job.
 - **Behavioural parity on aarch64 Linux fails the same way at the baseline
   commit** (`os_fallback unexpected errno`, C 22 against Rust 0). It was not
   introduced here and was not fixed.
-- **Miri and the sanitizer jobs were not run.**
+- **Miri** ran through `scripts/check-miri.sh` on macOS aarch64 (stacked
+  borrows), and a subset including the PAL contract tests was interpreted for
+  x86_64 and aarch64 Linux and x86_64 macOS. The tree-borrows and
+  strict-provenance variants, and the **sanitizer jobs, were not run**.
 - **Bare metal.** The hooks backend has run only on a host.
 
 ### 14.3 Departures from the plan

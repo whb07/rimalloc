@@ -92,6 +92,7 @@ crate::pal::hidden_static!("_mi_cpu_stosb_max");
 /// - AMD Zen 3+: `vendor.ecx == "cAMD"` (`0x444d_4163`) and FSRM
 ///   (`CPUID.(EAX=7, ECX=0):EDX[4]`).
 /// - Intel Sapphire Rapids+ / FSRS: `CPUID.(EAX=7, ECX=1):EAX[11]`.
+#[cfg(any(test, not(any(miri, mi_pal = "hooks", target_os = "none"))))]
 #[inline]
 const fn should_enable_stosb(
     max_basic_leaf: u32,

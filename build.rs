@@ -112,15 +112,39 @@ fn compile_cxx_new_shim(fast_new: bool) {
     println!("cargo:rustc-link-lib=static:+whole-archive=rimalloc_cxx_new_shim");
 }
 
-/// A C or C++ compiler command for Cargo's target. On macOS `cc` otherwise
-/// builds for the host architecture and running OS version, so pass the target
-/// architecture and rustc's deployment target to match the Rust objects.
+/// A C or C++ compiler command for Cargo's target.
+///
+/// A compiler named for the target (`CC_<triple>`, as the `cc` crate spells
+/// it) wins, then `CC`. With neither, the default compiler is used only when
+/// it can produce objects for the target: when not cross-compiling, or on
+/// macOS, whose compiler builds for either Apple architecture. Otherwise the
+/// build stops, because the host's compiler would silently build the shim for
+/// the wrong target.
+///
+/// On macOS `cc` builds for the host architecture and running OS version, so
+/// the target architecture and rustc's deployment target are passed to match
+/// the Rust objects.
 fn target_compiler(tool_env: &str, default: &str) -> Command {
-    let mut compiler = Command::new(tool_from_env(tool_env, default));
-    if required_env("CARGO_CFG_TARGET_OS") != "macos" {
+    let target = required_env("TARGET");
+    let host = required_env("HOST");
+    let target_macos = required_env("CARGO_CFG_TARGET_OS") == "macos";
+    let target_tool_env = format!("{tool_env}_{}", target.replace('-', "_"));
+    println!("cargo:rerun-if-env-changed={target_tool_env}");
+    let tool = env::var_os(&target_tool_env).or_else(|| env::var_os(tool_env));
+    let default_reaches_target =
+        target == host || (target_macos && host.ends_with("-apple-darwin"));
+    let mut compiler = match tool {
+        Some(tool) => Command::new(tool),
+        None if default_reaches_target => Command::new(default),
+        None => panic!(
+            "building the C/C++ shim for {target} on {host} needs a compiler for {target}: \
+             set {target_tool_env} (or {tool_env}) to one. The host's `{default}` would build \
+             it for the wrong target."
+        ),
+    };
+    if !target_macos {
         return compiler;
     }
-    let target = required_env("TARGET");
     let mut rustc = Command::new(tool_from_env("RUSTC", "rustc"));
     rustc.args(["--print", "deployment-target", "--target", &target]);
     let output = rustc

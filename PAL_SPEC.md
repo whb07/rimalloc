@@ -748,10 +748,11 @@ F6 is closed.
   `mi_c_malloc_fast` when `CARGO_CFG_TARGET_OS == "none"` or
   `CARGO_CFG_MI_PAL == "hooks"`, and rejects hosted C/C++ shim features there.
 - The remaining C/C++ compiles (C++ new/delete shim, macOS interposition,
-  tracking shim) keep invoking the tools directly, but must pass the target
-  triple to the compiler for every target, not only macOS, or fail with a clear
-  remediation message when cross-compiling without a target-capable compiler.
-  F11 is closed.
+  tracking shim) keep invoking the tools directly. The compiler is `CC_<triple>`
+  if set, then `CC`. With neither, the default `cc` is used only when it can
+  build for the target (a native build, or between the two Apple
+  architectures); any other cross build stops with a message naming the
+  variable to set, instead of compiling the shim for the host. F11 is closed.
 
 ### 8.5 Tier U, Tier R, and Tier C
 

@@ -1,19 +1,46 @@
-//! Passes the linker what the allocator's build script prepared for a shared
-//! library: Cargo applies a build script's linker arguments only to its own
-//! package, and this package is the one that is linked.
+//! Links the shared library with what the allocator's build script prepared:
+//! Cargo applies a build script's linker arguments only to its own package,
+//! and this package is the one that is linked.
 
 use std::env;
+use std::path::PathBuf;
+use std::process::Command;
 
 fn main() {
-    // rustc's bundled lld, where the allocator found the system linker
-    // unsuitable.
-    if let Ok(dir) = env::var("DEP_RIMALLOC_LLD_DIR") {
-        println!("cargo:rustc-cdylib-link-arg=-B{dir}");
-        println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
+    // Whether the allocator links the standard library, which then supplies
+    // the panic handler. The allocator knows; this crate's own feature list
+    // would only know what was asked for through it.
+    println!("cargo:rustc-check-cfg=cfg(allocator_std)");
+    if env::var_os("DEP_RIMALLOC_STD").is_some() {
+        println!("cargo:rustc-cfg=allocator_std");
     }
-    // The symbols a shared library exports.
-    if let Ok(script) = env::var("DEP_RIMALLOC_VERSION_SCRIPT") {
-        println!("cargo:rustc-cdylib-link-arg=-Wl,--undefined-version");
-        println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script={script}");
+
+    // The symbols a Linux shared library exports.
+    let Some(script) = env::var_os("DEP_RIMALLOC_VERSION_SCRIPT") else {
+        return;
+    };
+    let script = PathBuf::from(script);
+    // GNU ld rejects this export script next to the one rustc passes for a
+    // cdylib, and cannot read the bitcode-only objects of an LTO build. lld
+    // handles both; rustc already links with it on x86_64 Linux and ships it
+    // elsewhere.
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
+        let sysroot = Command::new(env::var_os("RUSTC").expect("RUSTC"))
+            .args(["--print", "sysroot"])
+            .output()
+            .expect("failed to query the rustc sysroot");
+        let gcc_ld = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim())
+            .join("lib/rustlib")
+            .join(env::var("HOST").expect("HOST"))
+            .join("bin/gcc-ld");
+        if gcc_ld.join("ld.lld").is_file() {
+            println!("cargo:rustc-cdylib-link-arg=-B{}", gcc_ld.display());
+            println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
+        }
     }
+    println!("cargo:rustc-cdylib-link-arg=-Wl,--undefined-version");
+    println!(
+        "cargo:rustc-cdylib-link-arg=-Wl,--version-script={}",
+        script.display()
+    );
 }

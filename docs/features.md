@@ -18,10 +18,10 @@ code.
 - `c-header-macros`: Rust macro translations of mimalloc C header
   convenience macros. This is Tier R raw compatibility surface and is off by
   default.
-- `c-abi`: build-script setup for C ABI artifacts.
+- `c-abi`: exports the C `mi_*` API unmangled.
 - `cxx-overrides`: C++ operator new/delete override shim; implies `c-abi`.
-- `interpose`: aggregate C ABI/interposition artifact mode; implies `c-abi`
-  and `cxx-overrides`.
+- `interpose`: `c-abi` and `cxx-overrides`, plus the C library's allocator
+  names.
 
 On macOS, `interpose` builds use the SDK malloc-zone shim and libc++
 allocation semantics instead of the Linux C++ override shim. See

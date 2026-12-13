@@ -63,13 +63,7 @@ def build_ld_preload_probe(
             cwd=ROOT,
             env=environment,
         )
-        libraries = list((artifact_dir / "release").glob("librimalloc*.so"))
-        libraries.extend(
-            (artifact_dir / "release" / "deps").glob("librimalloc*.so")
-        )
-        if not libraries:
-            raise SystemExit("release interpose cdylib was not produced")
-        library = max(libraries, key=lambda path: path.stat().st_mtime)
+        library = artifact_dir / "release" / "librimalloc.so"
         deployed_library = artifact_dir / "interpose-cdylib.so"
         shutil.copy2(library, deployed_library)
     else:

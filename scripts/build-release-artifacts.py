@@ -101,7 +101,7 @@ def package_version() -> str:
     metadata = json.loads(
         command_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])
     )
-    return metadata["packages"][0]["version"]
+    return next(p["version"] for p in metadata["packages"] if p["name"] == CRATE_NAME)
 
 
 def cargo_metadata_all_features() -> dict[str, object]:
@@ -112,45 +112,21 @@ def cargo_metadata_all_features() -> dict[str, object]:
     )
 
 
-def release_dirs(target_dir: pathlib.Path, target_triple: str) -> list[pathlib.Path]:
-    if os.environ.get("CARGO_BUILD_TARGET"):
-        release = target_dir / target_triple / "release"
-    else:
-        release = target_dir / "release"
-    return [release, release / "deps"]
-
-
-def newest(paths: list[pathlib.Path], description: str) -> pathlib.Path:
-    existing = [path for path in paths if path.exists()]
-    if not existing:
-        raise SystemExit(f"no artifact found for {description}")
-    return max(existing, key=lambda path: path.stat().st_mtime)
+ARTIFACT_FILES = {
+    "rlib": [f"lib{CRATE_NAME}.rlib"],
+    "staticlib": [f"lib{CRATE_NAME}.a", f"{CRATE_NAME}.lib"],
+    "cdylib": [f"lib{CRATE_NAME}.so", f"lib{CRATE_NAME}.dylib", f"{CRATE_NAME}.dll"],
+}
 
 
 def find_artifact(target_dir: pathlib.Path, target_triple: str, crate_type: str) -> pathlib.Path:
-    dirs = release_dirs(target_dir, target_triple)
-    candidates: list[pathlib.Path] = []
-    if crate_type == "rlib":
-        for directory in dirs:
-            candidates.extend(directory.glob(f"lib{CRATE_NAME}*.rlib"))
-    elif crate_type == "staticlib":
-        for directory in dirs:
-            candidates.extend(directory.glob(f"lib{CRATE_NAME}*.a"))
-    elif crate_type == "cdylib":
-        patterns = [
-            f"lib{CRATE_NAME}.so",
-            f"lib{CRATE_NAME}*.so",
-            f"lib{CRATE_NAME}.dylib",
-            f"lib{CRATE_NAME}*.dylib",
-            f"{CRATE_NAME}.dll",
-            f"{CRATE_NAME}*.dll",
-        ]
-        for directory in dirs:
-            for pattern in patterns:
-                candidates.extend(directory.glob(pattern))
-    else:
-        raise SystemExit(f"unsupported crate type: {crate_type}")
-    return newest(candidates, crate_type)
+    release = target_dir / "release"
+    if os.environ.get("CARGO_BUILD_TARGET"):
+        release = target_dir / target_triple / "release"
+    for name in ARTIFACT_FILES[crate_type]:
+        if (release / name).is_file():
+            return release / name
+    raise SystemExit(f"no {crate_type} artifact found in {release}")
 
 
 def sha256(path: pathlib.Path) -> str:
@@ -840,17 +816,7 @@ def artifact_specs() -> list[dict[str, object]]:
             "name": "c-abi-cdylib",
             "features": ["c-abi"],
             "crate_type": "cdylib",
-            "command": [
-                "cargo",
-                "rustc",
-                "-p",
-                "rimalloc-capi",
-                "--release",
-                "--features",
-                "c-abi",
-                "--crate-type",
-                "cdylib",
-            ],
+            "command": ["cargo", "build", "-p", "rimalloc-capi", "--release", "--features", "c-abi"],
             "output_name": "rimalloc-c-abi-cdylib",
             "manifest_kind": "cdylib",
         },
@@ -858,17 +824,7 @@ def artifact_specs() -> list[dict[str, object]]:
             "name": "c-abi-static-preview",
             "features": ["c-abi"],
             "crate_type": "staticlib",
-            "command": [
-                "cargo",
-                "rustc",
-                "-p",
-                "rimalloc-capi",
-                "--release",
-                "--features",
-                "c-abi",
-                "--crate-type",
-                "staticlib",
-            ],
+            "command": ["cargo", "build", "-p", "rimalloc-capi", "--release", "--features", "c-abi"],
             "output_name": "rimalloc-c-abi-static-preview",
             "manifest_kind": "staticlib",
         },
@@ -876,17 +832,7 @@ def artifact_specs() -> list[dict[str, object]]:
             "name": "interpose-cdylib",
             "features": ["interpose"],
             "crate_type": "cdylib",
-            "command": [
-                "cargo",
-                "rustc",
-                "-p",
-                "rimalloc-capi",
-                "--release",
-                "--features",
-                "interpose",
-                "--crate-type",
-                "cdylib",
-            ],
+            "command": ["cargo", "build", "-p", "rimalloc-capi", "--release", "--features", "interpose"],
             "output_name": "rimalloc-interpose-cdylib",
             "manifest_kind": "cdylib",
         },
@@ -894,17 +840,7 @@ def artifact_specs() -> list[dict[str, object]]:
             "name": "interpose-static-preview",
             "features": ["interpose"],
             "crate_type": "staticlib",
-            "command": [
-                "cargo",
-                "rustc",
-                "-p",
-                "rimalloc-capi",
-                "--release",
-                "--features",
-                "interpose",
-                "--crate-type",
-                "staticlib",
-            ],
+            "command": ["cargo", "build", "-p", "rimalloc-capi", "--release", "--features", "interpose"],
             "output_name": "rimalloc-interpose-static-preview",
             "manifest_kind": "staticlib",
         },
@@ -945,13 +881,10 @@ def build_artifacts(out_dir: pathlib.Path) -> dict[str, object]:
 
     for spec in artifact_specs():
         name = str(spec["name"])
-        target_dir = build_root / name
+        # One build of a feature set yields both of its libraries.
+        target_dir = build_root / ("-".join(spec["features"]) or name)
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = str(target_dir)
-        rustflags = list(spec.get("rustflags", []))
-        if rustflags:
-            existing = env.get("RUSTFLAGS")
-            env["RUSTFLAGS"] = " ".join([*([] if existing is None else [existing]), *rustflags])
         command = list(spec["command"])
         run(command, env=env)
 
@@ -966,7 +899,6 @@ def build_artifacts(out_dir: pathlib.Path) -> dict[str, object]:
             "build_command": command,
             "cargo_target_dir": display_path(target_dir),
             "path": display_path(copied),
-            "rustflags": rustflags,
             "source_path": display_path(source),
             "sha256": sha256(copied),
         }

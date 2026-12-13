@@ -31,18 +31,7 @@ def rust_staticlib() -> pathlib.Path:
         cwd=ROOT,
         check=True,
     )
-    libs = sorted(
-        [
-            *(ROOT / "target/debug/deps").glob("librimalloc-*.a"),
-            *(ROOT / "target/debug/deps").glob("librimalloc.a"),
-            *(ROOT / "target/debug").glob("librimalloc.a"),
-        ],
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit("no Rust staticlib artifact found")
-    return libs[0]
+    return ROOT / "target/debug" / "librimalloc.a"
 
 
 def write_sources() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:

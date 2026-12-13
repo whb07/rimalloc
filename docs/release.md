@@ -168,9 +168,8 @@ scripts/build-release-artifacts.py
 ```
 
 The script builds the Rust `rlib`, `c-abi` cdylib, `c-abi` staticlib preview,
-`interpose` cdylib, and `interpose` staticlib preview using separate
-`CARGO_TARGET_DIR` values. Static preview artifacts are built with native-object
-rustflags so C linker smoke tests do not depend on LLVM bitcode support. It
+`interpose` cdylib, and `interpose` staticlib preview, one build of the `capi`
+crate per feature set. It
 copies outputs under
 `target/release-artifacts/artifacts/`, stages `mimalloc.h`,
 `mimalloc-stats.h`, `mimalloc-override.h`, and `mimalloc-new-delete.h` under

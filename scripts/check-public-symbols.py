@@ -197,18 +197,7 @@ def rust_staticlib() -> pathlib.Path:
         cwd=ROOT,
         check=True,
     )
-    libs = sorted(
-        [
-            *target_dir.glob("debug/deps/librimalloc-*.a"),
-            *target_dir.glob("debug/deps/librimalloc.a"),
-            *target_dir.glob("debug/librimalloc.a"),
-        ],
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit("no Rust staticlib artifact found")
-    return libs[0]
+    return target_dir / "debug" / "librimalloc.a"
 
 
 def rust_cdylib(features: str, artifact_name: str) -> pathlib.Path:
@@ -229,17 +218,7 @@ def rust_cdylib(features: str, artifact_name: str) -> pathlib.Path:
         cwd=ROOT,
         check=True,
     )
-    libs = sorted(
-        [
-            *target_dir.glob("debug/deps/librimalloc*.so"),
-            *target_dir.glob("debug/librimalloc.so"),
-        ],
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit("no Rust cdylib artifact found")
-    return libs[0]
+    return target_dir / "debug" / "librimalloc.so"
 
 
 def exported_symbols(staticlib: pathlib.Path) -> set[str]:

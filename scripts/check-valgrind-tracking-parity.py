@@ -93,15 +93,7 @@ def run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[st
 def rust_staticlib_valgrind() -> pathlib.Path:
     target_dir = BUILD_DIR / "rust-target"
     run(["cargo", "rustc", "-p", "rimalloc-capi", "--target-dir", str(target_dir), "--features", "track-valgrind", "--crate-type", "staticlib"])
-    deps = target_dir / "debug/deps"
-    libs = sorted(
-        [*deps.glob("librimalloc-*.a"), *deps.glob("librimalloc.a")],
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit("no Rust Valgrind staticlib artifact found")
-    return libs[0]
+    return target_dir / "debug" / "librimalloc.a"
 
 
 def c_mimalloc_object(cc: str) -> pathlib.Path:

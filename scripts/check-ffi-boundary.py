@@ -151,25 +151,9 @@ def main() -> int:
     )
 
     build_rs = (ROOT / "build.rs").read_text()
-    capi_build_rs = (ROOT / "capi/build.rs").read_text()
     require(
         "c_abi" in build_rs and "cargo:version_script=" in build_rs,
         "build.rs must prepare the Linux cdylib linker version script in the C ABI build mode",
-    )
-    require(
-        "rustc-link-arg" not in build_rs,
-        "build.rs must leave linker arguments to the crate that links the C artifact",
-    )
-    require(
-        "DEP_RIMALLOC_VERSION_SCRIPT" in capi_build_rs
-        and "rustc-cdylib-link-arg" in capi_build_rs
-        and "--version-script" in capi_build_rs,
-        "capi/build.rs must pass the version script to the shared library's link",
-    )
-    lib_rs = (ROOT / "src/lib.rs").read_text()
-    require(
-        "#[panic_handler]" not in lib_rs and "rust_eh_personality" not in lib_rs,
-        "the allocator library must not define a panic handler: the C artifact crate does",
     )
     for pattern in VERSION_SCRIPT_PATTERNS:
         require(

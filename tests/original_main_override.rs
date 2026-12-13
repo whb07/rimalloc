@@ -1,10 +1,7 @@
 // These tests need the C library's `malloc` to be this allocator: a build
-// that exports the libc names, or, on Apple targets, the `interpose` malloc
-// zone. A `c-abi` build without `interpose` overrides nothing.
-#![cfg(any(
-    mi_export_libc_aliases,
-    all(target_vendor = "apple", feature = "interpose")
-))]
+// that exports the libc names, or, on macOS, the `interpose` malloc zone. A
+// `c-abi` build without `interpose` overrides nothing.
+#![cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
 
 #[path = "original_testhelper.rs"]
 mod original_testhelper;

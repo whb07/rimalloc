@@ -5530,43 +5530,20 @@ def rust_staticlib() -> pathlib.Path:
         check=True,
         env=env,
     )
-    libs = sorted(
-        [
-            *(ROOT / "target/debug/deps").glob("librimalloc-*.a"),
-            *(ROOT / "target/debug/deps").glob("librimalloc.a"),
-            *(ROOT / "target/debug").glob("librimalloc.a"),
-        ],
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit("no Rust staticlib artifact found")
-    return libs[0]
+    return ROOT / "target/debug" / "librimalloc.a"
 
 
 def rust_staticlib_release() -> pathlib.Path:
     env = os.environ.copy()
     rustflags = env.get("RUSTFLAGS", "")
-    native_object_flags = "-C lto=off -C linker-plugin-lto=no -C embed-bitcode=no"
-    env["RUSTFLAGS"] = f"{rustflags} --cfg mi_internal_c_probe {native_object_flags}".strip()
+    env["RUSTFLAGS"] = f"{rustflags} --cfg mi_internal_c_probe".strip()
     subprocess.run(
         ["cargo", "rustc", "-p", "rimalloc-capi", "--release", "--crate-type", "staticlib"],
         cwd=ROOT,
         check=True,
         env=env,
     )
-    libs = sorted(
-        [
-            *(ROOT / "target/release/deps").glob("librimalloc-*.a"),
-            *(ROOT / "target/release/deps").glob("librimalloc.a"),
-            *(ROOT / "target/release").glob("librimalloc.a"),
-        ],
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit("no Rust release staticlib artifact found")
-    return libs[0]
+    return ROOT / "target/release" / "librimalloc.a"
 
 
 def rust_cdylib_artifact(name: str, features: str) -> pathlib.Path:
@@ -5579,18 +5556,7 @@ def rust_cdylib_artifact(name: str, features: str) -> pathlib.Path:
         check=True,
         env=env,
     )
-    libs = sorted(
-        [
-            *(target_dir / "debug/deps").glob("librimalloc-*.so"),
-            *(target_dir / "debug/deps").glob("librimalloc.so"),
-            *(target_dir / "debug").glob("librimalloc.so"),
-        ],
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit(f"no Rust {name} cdylib artifact found")
-    return libs[0]
+    return target_dir / "debug" / "librimalloc.so"
 
 
 def rust_c_abi_cdylib() -> pathlib.Path:

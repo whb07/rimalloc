@@ -80,7 +80,6 @@ def run(
 
 def rust_staticlib_asan() -> pathlib.Path:
     target_dir = BUILD_DIR / "rust-target"
-    deps_dir = target_dir / "debug/deps"
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = str(target_dir)
     cargo_staticlib = [
@@ -94,22 +93,7 @@ def rust_staticlib_asan() -> pathlib.Path:
         "staticlib",
     ]
     run(cargo_staticlib, env=env)
-    libs = sorted(
-        deps_dir.glob("librimalloc-*.a"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        run(["cargo", "clean", "-p", "rimalloc"], env=env)
-        run(cargo_staticlib, env=env)
-        libs = sorted(
-            deps_dir.glob("librimalloc-*.a"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-    if not libs:
-        raise SystemExit("no Rust ASAN staticlib artifact found")
-    return libs[0]
+    return target_dir / "debug" / "librimalloc.a"
 
 
 def c_mimalloc_object(cc: str) -> pathlib.Path:

@@ -218,7 +218,6 @@ def run(
 
 def rust_staticlib(features: list[str], name: str) -> pathlib.Path:
     target_dir = BUILD_DIR / f"rust-target-{name}"
-    deps_dir = target_dir / "debug/deps"
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = str(target_dir)
     cmd = ["cargo", "rustc", "-p", "rimalloc-capi"]
@@ -226,14 +225,7 @@ def rust_staticlib(features: list[str], name: str) -> pathlib.Path:
         cmd.extend(["--features", ",".join(features)])
     cmd.extend(["--crate-type", "staticlib"])
     run(cmd, env=env)
-    libs = sorted(
-        deps_dir.glob("librimalloc-*.a"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit(f"no Rust {name} staticlib artifact found")
-    return libs[0]
+    return target_dir / "debug" / "librimalloc.a"
 
 
 def c_mimalloc_object(cc: str, secure: bool) -> pathlib.Path:

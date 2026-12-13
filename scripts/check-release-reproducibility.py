@@ -103,7 +103,6 @@ def artifact_inventory(manifest: dict[str, object]) -> list[dict[str, object]]:
                 "crate_type": artifact["crate_type"],
                 "features": artifact["features"],
                 "path": artifact["path"],
-                "rustflags": artifact["rustflags"],
                 "target_triple": manifest["target_triple"],
                 "profile": manifest["profile"],
                 "rustc": manifest["rustc"],

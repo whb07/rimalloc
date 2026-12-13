@@ -64,10 +64,6 @@ def rust_staticlib(*, release: bool = False, secure: bool = False) -> pathlib.Pa
     env = os.environ.copy()
     rustflags = env.get("RUSTFLAGS", "")
     env["RUSTFLAGS"] = f"{rustflags} --cfg mi_internal_c_probe".strip()
-    if release:
-        # The external C linker needs native archive members, as in the release
-        # behavioral-parity probe; fat-LTO archives can contain LLVM bitcode.
-        env["RUSTFLAGS"] += " -C lto=off -C linker-plugin-lto=no -C embed-bitcode=no"
     suffix = ("-release" if release else "") + ("-secure" if secure else "")
     target_dir = BUILD_DIR / f"rust-target{suffix}"
     subprocess.run(
@@ -87,14 +83,7 @@ def rust_staticlib(*, release: bool = False, secure: bool = False) -> pathlib.Pa
         env=env,
         check=True,
     )
-    libs = sorted(
-        (target_dir / ("release" if release else "debug") / "deps").glob("librimalloc-*.a"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit("no Rust staticlib artifact found")
-    return libs[0]
+    return target_dir / ("release" if release else "debug") / "librimalloc.a"
 
 
 def compile_binary(

@@ -44,11 +44,11 @@ crate-type = ["rlib"]
 # `capi` builds the C artifacts. The others are standalone builds.
 [workspace]
 members = ["capi"]
-exclude = ["fuzz", "tests/no_std_consumer"]
+exclude = ["fuzz"]
 
 [features]
-# Default features are intentionally empty so Linux cdylib builds can stay
-# `no_std` unless tooling explicitly opts into `std`.
+# Default features are intentionally empty: the crate is `no_std` unless a
+# build opts into `std`.
 default = []
 # Enable Valgrind tracking shims. When enabled together with `track-asan`
 # through aggregate tooling builds, Valgrind mode takes precedence.
@@ -78,7 +78,7 @@ c-header-macros = []
 c-abi = []
 # Compile and link the C++ operator new/delete override shim.
 cxx-overrides = ["c-abi"]
-# Restore the full C ABI/interposition artifact build mode.
+# The C ABI, the C++ overrides, and the C library's allocator names.
 interpose = ["c-abi", "cxx-overrides"]
 [package.metadata.docs.rs]
 features = ["std"]

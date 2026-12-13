@@ -60,14 +60,7 @@ def rust_staticlib() -> pathlib.Path:
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = str(target_dir)
     run(["cargo", "rustc", "-p", "rimalloc-capi", "--crate-type", "staticlib"], env=env)
-    libs = sorted(
-        (target_dir / "debug/deps").glob("librimalloc-*.a"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit("no Rust staticlib artifact found")
-    return libs[0]
+    return target_dir / "debug" / "librimalloc.a"
 
 
 def compile_probe(cxx: str, output: pathlib.Path, objects: list[pathlib.Path]) -> None:

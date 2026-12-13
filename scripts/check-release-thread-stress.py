@@ -421,16 +421,7 @@ def build_c_abi_cdylib() -> pathlib.Path:
         ],
         env=env,
     )
-
-    candidates = sorted(
-        list((target_dir / "release").glob("librimalloc*.so"))
-        + list((target_dir / "release/deps").glob("librimalloc*.so")),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not candidates:
-        raise SystemExit("no release c-abi cdylib artifact found")
-    return candidates[0]
+    return target_dir / "release" / "librimalloc.so"
 
 
 def compile_probe(compiler: str, cdylib: pathlib.Path) -> pathlib.Path:

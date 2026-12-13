@@ -339,38 +339,6 @@ fn cargo_target_dir(root: &Path) -> PathBuf {
     )
 }
 
-fn find_rust_mimalloc_shared_lib(root: &Path) -> Option<PathBuf> {
-    let release_dir = cargo_target_dir(root).join("release");
-    let root_artifact = release_dir.join("librimalloc.so");
-    if root_artifact.exists() {
-        return Some(root_artifact);
-    }
-
-    let deps_dir = release_dir.join("deps");
-    let entries = std::fs::read_dir(deps_dir).ok()?;
-    let mut candidates: Vec<_> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.starts_with("librimalloc-")
-                        && Path::new(name)
-                            .extension()
-                            .is_some_and(|extension| extension.eq_ignore_ascii_case("so"))
-                })
-        })
-        .collect();
-
-    candidates.sort_by_key(|path| {
-        std::fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-    });
-    candidates.pop()
-}
-
 fn ensure_rust_mimalloc(root: &Path) -> PathBuf {
     if let Some(path) = env::var_os("MIMALLOC_RUST_LIB") {
         let path = PathBuf::from(path);
@@ -387,25 +355,23 @@ fn ensure_rust_mimalloc(root: &Path) -> PathBuf {
         let mut command = Command::new("cargo");
         command
             .current_dir(root)
-            .arg("rustc")
+            .arg("build")
             .arg("-p")
             .arg("rimalloc-capi")
             .arg("--features")
             .arg("interpose")
-            .arg("--release")
-            .arg("--crate-type")
-            .arg("cdylib");
+            .arg("--release");
         run_status(
             command,
-            "cargo rustc -p rimalloc-capi --features interpose --release --crate-type cdylib",
+            "cargo build -p rimalloc-capi --features interpose --release",
         );
     }
-    find_rust_mimalloc_shared_lib(root).unwrap_or_else(|| {
-        panic!(
-            "missing Rust mimalloc cdylib at {} or its release/deps directory; run `cargo build -p rimalloc-capi --features interpose --release` or set MIMALLOC_RUST_LIB",
-            lib.display()
-        )
-    })
+    assert!(
+        lib.exists(),
+        "missing Rust mimalloc cdylib at {}; run `cargo build -p rimalloc-capi --features interpose --release` or set MIMALLOC_RUST_LIB",
+        lib.display()
+    );
+    lib
 }
 
 fn ensure_c_mimalloc(root: &Path) -> PathBuf {

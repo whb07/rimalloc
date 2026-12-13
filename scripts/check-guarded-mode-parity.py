@@ -229,7 +229,6 @@ def run(
 
 def rust_staticlib() -> pathlib.Path:
     target_dir = BUILD_DIR / "rust-target"
-    deps_dir = target_dir / "debug/deps"
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = str(target_dir)
     run(
@@ -245,14 +244,7 @@ def rust_staticlib() -> pathlib.Path:
         ],
         env=env,
     )
-    libs = sorted(
-        deps_dir.glob("librimalloc-*.a"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit("no Rust staticlib artifact found")
-    return libs[0]
+    return target_dir / "debug" / "librimalloc.a"
 
 
 def c_mimalloc_object(cc: str) -> pathlib.Path:

@@ -764,10 +764,11 @@ The library defines neither `#[panic_handler]` nor `rust_eh_personality`, with
 any feature set. A lang item belongs to the final artifact, and the C
 artifacts have a crate of their own for it: `capi` (package `rimalloc-capi`,
 library name `rimalloc`, crate types `cdylib` and `staticlib`). It links the
-allocator, defines the two items when built without `std`, forwards the
-allocator's features one for one, and passes the shared library's linker
-arguments, which the allocator's `build.rs` prepares and hands over as `links`
-metadata (`DEP_RIMALLOC_VERSION_SCRIPT`, `DEP_RIMALLOC_LLD_DIR`). Every
+allocator, defines the two items unless the allocator links `std`, forwards
+the allocator's artifact features, and links the shared library with the
+export script the allocator's `build.rs` writes. The allocator hands over the
+script's path, and whether it links `std`, as `links` metadata
+(`DEP_RIMALLOC_VERSION_SCRIPT`, `DEP_RIMALLOC_STD`). Every
 artifact is built with `cargo build -p rimalloc-capi` or
 `cargo rustc -p rimalloc-capi --crate-type ...`.
 

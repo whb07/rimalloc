@@ -3,9 +3,6 @@ name = "rimalloc-capi"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
-description = "The C library of rimalloc: the static and shared artifacts C and C++ programs link"
-license = "MIT"
-repository = "https://github.com/whb07/rimalloc"
 publish = false
 
 # The artifacts keep the library's name: librimalloc.a, librimalloc.so,
@@ -29,7 +26,6 @@ secure = ["allocator/secure"]
 guarded = ["allocator/guarded"]
 track-valgrind = ["allocator/track-valgrind"]
 track-asan = ["allocator/track-asan"]
-bench-diagnostics = ["allocator/bench-diagnostics"]
 
 [dependencies]
 allocator = { package = "rimalloc", path = "..", default-features = false }

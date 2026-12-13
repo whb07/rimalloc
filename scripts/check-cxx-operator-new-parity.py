@@ -148,14 +148,7 @@ def rust_staticlib() -> pathlib.Path:
         ],
         env=env,
     )
-    libs = sorted(
-        (target_dir / "debug/deps").glob("librimalloc-*.a"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not libs:
-        raise SystemExit("no Rust staticlib artifact found")
-    return libs[0]
+    return target_dir / "debug" / "librimalloc.a"
 
 
 def c_static_object(cxx: str) -> pathlib.Path:

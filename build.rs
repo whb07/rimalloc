@@ -273,30 +273,10 @@ fn append_export_patterns(exports: &mut String, patterns: &[&str]) {
     }
 }
 
-/// Tells the crate that links the shared library (`capi`) to use rustc's
-/// bundled lld when the toolchain ships it. GNU ld rejects the export script
-/// below next to the one rustc passes for a cdylib, and it cannot read the
-/// bitcode-only objects of an LTO build. lld handles both and is already
-/// rustc's default linker on x86_64 Linux.
-fn link_with_bundled_lld() {
-    let output = Command::new(required_env_os("RUSTC"))
-        .args(["--print", "sysroot"])
-        .output()
-        .expect("failed to query the rustc sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let gcc_ld = sysroot
-        .join("lib/rustlib")
-        .join(required_env("HOST"))
-        .join("bin/gcc-ld");
-    if gcc_ld.join("ld.lld").is_file() {
-        println!("cargo:lld_dir={}", gcc_ld.display());
-    }
-}
-
 /// Writes the list of symbols a shared library exports, and tells the crate
 /// that links one (`capi`) where it is. Cargo applies a build script's linker
 /// arguments only to its own package, so they are passed on as metadata.
-fn link_linux_cdylib_exports(interpose: bool, cxx_shim_linked: bool) {
+fn write_linux_cdylib_exports(interpose: bool, cxx_shim_linked: bool) {
     let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
     let version_script = out_dir.join("mimalloc.exports");
     let mut exports = String::from(
@@ -414,10 +394,7 @@ fn main() {
     }
     if target_os == "linux" {
         if c_abi {
-            if target_arch != "x86_64" {
-                link_with_bundled_lld();
-            }
-            link_linux_cdylib_exports(interpose, cxx_shim_linked);
+            write_linux_cdylib_exports(interpose, cxx_shim_linked);
         }
         if default_fast_override {
             println!("cargo:rustc-cfg=mi_c_malloc_fast");
@@ -432,6 +409,12 @@ fn main() {
     }
     if export_cxx_aliases {
         println!("cargo:rustc-cfg=mi_export_cxx_aliases");
+    }
+
+    // The crate that builds the C artifact defines the panic handler unless
+    // this one links the standard library, whichever crate asked for it.
+    if feature_enabled("STD") {
+        println!("cargo:std=1");
     }
 
     let valgrind = env::var_os("CARGO_FEATURE_TRACK_VALGRIND").is_some();

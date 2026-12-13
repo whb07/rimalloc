@@ -63,10 +63,7 @@ def build_rust_allocator(target_dir: pathlib.Path) -> pathlib.Path:
         cwd=ROOT,
         env={**os.environ, "CARGO_TARGET_DIR": str(target_dir)},
     )
-    libraries = sorted((target_dir / "release" / "deps").glob("librimalloc-*.so"))
-    if not libraries:
-        raise RuntimeError("cargo did not produce the rimalloc cdylib")
-    return libraries[-1].resolve()
+    return (target_dir / "release" / "librimalloc.so").resolve()
 
 
 def main() -> int:

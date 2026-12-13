@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
-# Standalone: not a member of the rimalloc package's implicit workspace.
+# Standalone: not a member of the rimalloc workspace.
 [workspace]
 
 [dependencies]

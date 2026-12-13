@@ -1,10 +1,10 @@
 //! Mechanical Rust translation foundation for mimalloc 3.3.2.
 //!
 //! This crate provides safe Rust allocation, heap, options, statistics, and
-//! process-info facades over a translated mimalloc allocator. It can also build
-//! an explicit mimalloc-compatible C ABI/interposition artifact. Borrowed
-//! callback guards live under [`unsafe_callbacks`] because they require
-//! process-global safety obligations.
+//! process-info facades over a translated mimalloc allocator. The repository's
+//! `capi` crate builds the mimalloc-compatible C ABI/interposition artifacts
+//! from it. Borrowed callback guards live under [`unsafe_callbacks`] because
+//! they require process-global safety obligations.
 //!
 //! The default library build produces:
 //!
@@ -45,9 +45,10 @@
 //! - `track-valgrind`: enables Valgrind tracking shims.
 //! - `track-asan`: enables ASan tracking shims.
 //! - `c-header-macros`: exposes raw mimalloc C-header compatibility macros.
-//! - `c-abi`: enables build-script setup for C ABI artifacts.
+//! - `c-abi`: exports the C `mi_*` API unmangled.
 //! - `cxx-overrides`: compiles and links C++ operator new/delete overrides.
-//! - `interpose`: enables the aggregate C ABI/interposition build mode.
+//! - `interpose`: `c-abi` and `cxx-overrides`, plus the C library's allocator
+//!   names.
 //!
 //! When `track-valgrind` and `track-asan` are both enabled by aggregate tooling
 //! builds, Valgrind mode takes precedence.
@@ -294,21 +295,7 @@ pub mod __artifact {
     /// Reports a Rust panic as a failed internal assertion and ends the
     /// process.
     pub fn panic() -> ! {
-        // SAFETY: both strings are nul-terminated; a null function name is
-        // allowed.
-        unsafe {
-            crate::allocator::options::_mi_assert_fail(
-                c"panic".as_ptr(),
-                c"rust".as_ptr(),
-                0,
-                core::ptr::null(),
-            )
-        }
-    }
-
-    /// Ends the process abnormally.
-    pub fn abort() -> ! {
-        crate::pal::abort()
+        crate::internal::_mi_rust_assert_fail(c"panic".as_ptr(), c"rust".as_ptr(), 0)
     }
 }
 

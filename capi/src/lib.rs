@@ -18,7 +18,7 @@ extern crate allocator;
 
 /// A panic in the allocator is a failed internal assertion: report it and end
 /// the process, without unwinding into C.
-#[cfg(not(feature = "std"))]
+#[cfg(not(allocator_std))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     allocator::__artifact::panic()
@@ -26,8 +26,8 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 
 /// The unwinding personality the precompiled core library refers to. Nothing
 /// unwinds through this library.
-#[cfg(not(feature = "std"))]
+#[cfg(not(allocator_std))]
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() {
-    allocator::__artifact::abort()
+    allocator::__artifact::panic()
 }

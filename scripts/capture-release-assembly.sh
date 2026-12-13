@@ -27,18 +27,6 @@ do
 done
 
 if [[ -z "$artifact" ]]; then
-  artifact="$(
-    find "$build_dir/release/deps" -maxdepth 1 -type f \
-      \( -name 'librimalloc*.so' \
-      -o -name 'librimalloc*.dylib' \
-      -o -name 'rimalloc*.dll' \) \
-      -printf '%T@ %p\n' 2>/dev/null \
-      | sort -nr \
-      | sed -n '1s/^[^ ]* //p'
-  )"
-fi
-
-if [[ -z "$artifact" ]]; then
   printf 'error: release dynamic library artifact not found\n' >&2
   exit 1
 fi

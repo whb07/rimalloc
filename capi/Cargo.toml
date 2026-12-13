@@ -1,0 +1,35 @@
+[package]
+name = "rimalloc-capi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "The C library of rimalloc: the static and shared artifacts C and C++ programs link"
+license = "MIT"
+repository = "https://github.com/whb07/rimalloc"
+publish = false
+
+# The artifacts keep the library's name: librimalloc.a, librimalloc.so,
+# librimalloc.dylib, rimalloc.dll.
+[lib]
+name = "rimalloc"
+crate-type = ["cdylib", "staticlib"]
+test = false
+doctest = false
+bench = false
+
+# Each feature is the allocator's feature of the same name; see the root
+# manifest. There are no defaults: an artifact has exactly what its build
+# command asks for.
+[features]
+std = ["allocator/std"]
+c-abi = ["allocator/c-abi"]
+cxx-overrides = ["allocator/cxx-overrides"]
+interpose = ["allocator/interpose"]
+secure = ["allocator/secure"]
+guarded = ["allocator/guarded"]
+track-valgrind = ["allocator/track-valgrind"]
+track-asan = ["allocator/track-asan"]
+bench-diagnostics = ["allocator/bench-diagnostics"]
+
+[dependencies]
+allocator = { package = "rimalloc", path = "..", default-features = false }

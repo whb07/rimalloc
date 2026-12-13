@@ -15,11 +15,16 @@ The default library build produces:
 
 - an `rlib` for Rust integration, tests, benchmarks, and examples.
 
-The dynamic C ABI/interposition artifact is opt-in:
+The C artifacts (a shared and a static library) are built by a separate crate
+of this repository, `capi`, so that the library itself stays an ordinary Rust
+dependency:
 
 ```sh
-cargo rustc --features interpose --lib --release --crate-type cdylib
+cargo build -p rimalloc-capi --release --features interpose
 ```
+
+This writes `librimalloc.so` (`.dylib` on macOS) and `librimalloc.a` to
+`target/release`.
 
 ## Choose a Path
 
@@ -67,7 +72,7 @@ Use the opt-in C ABI artifact when you need mimalloc-compatible dynamic symbols
 or `LD_PRELOAD`/malloc-family interposition:
 
 ```sh
-cargo rustc --features interpose --lib --release --crate-type cdylib
+cargo build -p rimalloc-capi --release --features interpose
 ```
 
 Production C ABI libraries, C headers, link metadata, checksums, and ABI

@@ -50,8 +50,7 @@ def main():
                  str(ROOT / f"tests/macos/interpose.{language}"), "-o", str(binary)])
             consumers.append(binary)
         for features in ["interpose", "interpose,secure,guarded"]:
-            # Cargo must know the final crate type to select proper fat LTO.
-            run(["cargo", "rustc", "--target-dir", str(target), "--release", "--lib",
+            run(["cargo", "rustc", "-p", "rimalloc-capi", "--target-dir", str(target), "--release",
                  "--features", features, "--crate-type", "cdylib"])
             dylib = target / "release/librimalloc.dylib"
             exports = subprocess.check_output(["nm", "-gU", str(dylib)], text=True)

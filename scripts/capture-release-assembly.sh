@@ -12,7 +12,7 @@ build_dir="$out_dir/build"
 objdump_tool="${MIMALLOC_OBJDUMP:-objdump}"
 nm_tool="${MIMALLOC_NM:-nm}"
 
-run cargo rustc --target-dir "$build_dir" --release --features c-abi --lib -- --crate-type cdylib
+run cargo rustc -p rimalloc-capi --target-dir "$build_dir" --release --features c-abi --crate-type cdylib
 
 artifact=""
 for candidate in \

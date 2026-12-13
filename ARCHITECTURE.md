@@ -38,6 +38,12 @@ keeping translated allocator code close enough to upstream to audit.
   ABI/layout drift, feature behavior, concurrency protocols, and behavioral
   parity.
 
+The C artifacts are a separate crate, `capi/`. It adds no code to the
+allocator: it exists to be the final artifact (a static and a shared library
+named `rimalloc`), which is the one place a panic handler may be defined and
+the one link the export script applies to. The allocator's `build.rs` prepares
+that script and hands its path to `capi/build.rs` as `links` metadata.
+
 ## Boundary Rules
 
 Tier S may call Tier I only through reviewed backend contacts that enforce

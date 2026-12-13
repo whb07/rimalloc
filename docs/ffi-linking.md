@@ -42,8 +42,12 @@ consumer needs explicit mimalloc `mi_*` symbols without replacing the process
 allocator. The underlying build command is:
 
 ```sh
-cargo rustc --release --features c-abi --lib --crate-type cdylib
+cargo build -p rimalloc-capi --release --features c-abi
 ```
+
+The `capi` crate of the repository is the C library: it links the allocator
+and, being the final artifact, defines what a panic does. The command writes
+`librimalloc.so` (`.dylib` on macOS) and `librimalloc.a` to `target/release`.
 
 On Linux the C ABI and interposition cdylibs must be linked by lld: GNU ld
 rejects the crate's export script next to the one rustc passes for a cdylib and
@@ -78,13 +82,12 @@ source-build experiments, and static archive audits, but they are not a
 production-supported FFI distribution artifact until the static symbol
 contract, collision tests, and checked static manifests are complete.
 
-The release artifact script builds the preview static archives as native-object
-archives so focused C consumer smoke tests can link them with the platform C
+The preview static archives hold native objects, optimized across the whole
+library like the shared one, so C consumers can link them with the platform C
 linker. The underlying C ABI preview build command is:
 
 ```sh
-RUSTFLAGS="-C lto=off -C linker-plugin-lto=no -C embed-bitcode=no" \
-  cargo rustc --release --features c-abi --lib -- --crate-type staticlib
+cargo rustc -p rimalloc-capi --release --features c-abi --crate-type staticlib
 ```
 
 Static preview consumers must link the archive directly and provide the
@@ -108,12 +111,11 @@ That script builds and runs C consumers against both `c-abi-static-preview` and
 Build a release dylib from the repository, then inject it into a native program:
 
 ```sh
-cargo rustc --features interpose --lib --release --crate-type cdylib
+cargo build -p rimalloc-capi --release --features interpose
 DYLD_INSERT_LIBRARIES="$PWD/target/release/librimalloc.dylib" ./program
 ```
 
-Pass `--crate-type` to Cargo, before any `--` separator, so Cargo selects the
-correct LTO mode. `DYLD_FORCE_FLAT_NAMESPACE` is not needed. macOS may block or
+`DYLD_FORCE_FLAT_NAMESPACE` is not needed. macOS may block or
 strip loader injection for protected programs and hardened applications without
 the relevant entitlements; use a program that permits dynamic-library injection.
 
@@ -169,7 +171,7 @@ Use the release payload's `interpose-cdylib` artifact when the process allocator
 must be replaced through ELF interposition. The underlying build command is:
 
 ```sh
-cargo rustc --features interpose --lib --release --crate-type cdylib
+cargo build -p rimalloc-capi --release --features interpose
 ```
 
 Run the target program with the staged interpose cdylib in `LD_PRELOAD`:

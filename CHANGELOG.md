@@ -28,6 +28,14 @@ All notable changes to this repository should be recorded here.
 
 ### Changed
 
+- The C artifacts are built by a new crate of the repository, `capi`
+  (`cargo build -p rimalloc-capi --release --features interpose`), which owns
+  the panic handler. The library no longer defines one under any feature, so
+  `c-abi`, `cxx-overrides` and `interpose` are additive and any Rust program
+  can link the crate with them on. The old command
+  (`cargo rustc --features interpose --lib --crate-type cdylib`) no longer
+  produces an artifact without `std`. Exported symbols are unchanged; the
+  release static library is now optimized across the whole library.
 - The crate is `#![no_std]` on every target; the `std` feature only adds panic
   catching around user callbacks. Error types implement `core::error::Error`
   unconditionally.

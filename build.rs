@@ -273,10 +273,11 @@ fn append_export_patterns(exports: &mut String, patterns: &[&str]) {
     }
 }
 
-/// Links with rustc's bundled lld when the toolchain ships it. GNU ld rejects
-/// the export script below next to the one rustc passes for a cdylib, and it
-/// cannot read the bitcode-only objects of an LTO build. lld handles both and
-/// is already rustc's default linker on x86_64 Linux.
+/// Tells the crate that links the shared library (`capi`) to use rustc's
+/// bundled lld when the toolchain ships it. GNU ld rejects the export script
+/// below next to the one rustc passes for a cdylib, and it cannot read the
+/// bitcode-only objects of an LTO build. lld handles both and is already
+/// rustc's default linker on x86_64 Linux.
 fn link_with_bundled_lld() {
     let output = Command::new(required_env_os("RUSTC"))
         .args(["--print", "sysroot"])
@@ -288,11 +289,13 @@ fn link_with_bundled_lld() {
         .join(required_env("HOST"))
         .join("bin/gcc-ld");
     if gcc_ld.join("ld.lld").is_file() {
-        println!("cargo:rustc-link-arg=-B{}", gcc_ld.display());
-        println!("cargo:rustc-link-arg=-fuse-ld=lld");
+        println!("cargo:lld_dir={}", gcc_ld.display());
     }
 }
 
+/// Writes the list of symbols a shared library exports, and tells the crate
+/// that links one (`capi`) where it is. Cargo applies a build script's linker
+/// arguments only to its own package, so they are passed on as metadata.
 fn link_linux_cdylib_exports(interpose: bool, cxx_shim_linked: bool) {
     let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
     let version_script = out_dir.join("mimalloc.exports");
@@ -320,11 +323,7 @@ fn link_linux_cdylib_exports(interpose: bool, cxx_shim_linked: bool) {
     );
 
     std::fs::write(&version_script, exports).expect("failed to write Linux export script");
-    println!("cargo:rustc-link-arg=-Wl,--undefined-version");
-    println!(
-        "cargo:rustc-link-arg=-Wl,--version-script={}",
-        version_script.display()
-    );
+    println!("cargo:version_script={}", version_script.display());
 }
 
 fn feature_enabled(name: &str) -> bool {
@@ -405,7 +404,6 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mi_export_libc_aliases)");
     println!("cargo:rustc-check-cfg=cfg(mi_export_cxx_aliases)");
     println!("cargo:rustc-check-cfg=cfg(mi_internal_c_probe)");
-    println!("cargo:rustc-check-cfg=cfg(mi_c_artifact)");
     println!("cargo:rustc-check-cfg=cfg(mi_pal, values(\"hooks\"))");
     println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
 

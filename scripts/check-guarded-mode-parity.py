@@ -236,14 +236,12 @@ def rust_staticlib() -> pathlib.Path:
         [
             "cargo",
             "rustc",
+            "-p",
+            "rimalloc-capi",
             "--features",
             "guarded",
-            "--lib",
-            "--",
             "--crate-type",
             "staticlib",
-            "--cfg",
-            "mi_c_artifact",
         ],
         env=env,
     )

@@ -53,7 +53,7 @@ cargo check --features "std c-header-macros"
 cargo check --features "std c-abi"
 cargo check --examples --features std
 cargo doc --no-deps --no-default-features
-cargo rustc --features interpose --lib --release --crate-type cdylib
+cargo build -p rimalloc-capi --release --features interpose
 cargo check --benches --features bench
 cargo check --benches --features "bench compare"
 cargo hack check --feature-powerset --exclude-features bench,compare,default,interpose --no-dev-deps

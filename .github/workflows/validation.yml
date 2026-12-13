@@ -48,7 +48,7 @@ jobs:
       - name: Rust facade and C ABI artifact modes
         run: |
           cargo check --features std
-          cargo rustc --features interpose --lib --release -- --crate-type cdylib
+          cargo build -p rimalloc-capi --features interpose --release
       - name: Build release artifacts for C/C++ consumers
         run: scripts/build-release-artifacts.py
       - name: C consumers for c-abi and interpose static/dynamic artifacts

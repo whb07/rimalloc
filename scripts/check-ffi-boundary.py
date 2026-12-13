@@ -30,7 +30,7 @@ EXPORT_FILE_CLASSIFICATION = {
     "src/allocator/free.rs": "c-abi",
     "src/allocator/heap.rs": "c-abi",
     "src/allocator/init.rs": "runtime-boundary",
-    "src/lib.rs": "panic-runtime-boundary",
+    "capi/src/lib.rs": "panic-runtime-boundary",
     "src/allocator/options.rs": "c-abi",
     "src/allocator/os.rs": "c-abi-internal-classified",
     "src/allocator/page/bins.rs": "c-abi",
@@ -117,7 +117,7 @@ def main() -> int:
     occurrences: list[tuple[str, int, str, str]] = []
     reentry_offenders: list[str] = []
     reentry_allowlisted: list[tuple[str, int, str]] = []
-    for path in sorted((ROOT / "src").rglob("*.rs")):
+    for path in sorted([*(ROOT / "src").rglob("*.rs"), *(ROOT / "capi/src").rglob("*.rs")]):
         rel = path.relative_to(ROOT).as_posix()
         text = path.read_text()
         if not any(pattern.search(text) for pattern in EXPORT_PATTERNS):
@@ -151,12 +151,25 @@ def main() -> int:
     )
 
     build_rs = (ROOT / "build.rs").read_text()
+    capi_build_rs = (ROOT / "capi/build.rs").read_text()
     require(
-        "c_abi" in build_rs
-        and "version_script" in build_rs
-        and "rustc-link-arg" in build_rs
-        and "--version-script" in build_rs,
-        "build.rs must gate the Linux cdylib linker version script on the C ABI build mode",
+        "c_abi" in build_rs and "cargo:version_script=" in build_rs,
+        "build.rs must prepare the Linux cdylib linker version script in the C ABI build mode",
+    )
+    require(
+        "rustc-link-arg" not in build_rs,
+        "build.rs must leave linker arguments to the crate that links the C artifact",
+    )
+    require(
+        "DEP_RIMALLOC_VERSION_SCRIPT" in capi_build_rs
+        and "rustc-cdylib-link-arg" in capi_build_rs
+        and "--version-script" in capi_build_rs,
+        "capi/build.rs must pass the version script to the shared library's link",
+    )
+    lib_rs = (ROOT / "src/lib.rs").read_text()
+    require(
+        "#[panic_handler]" not in lib_rs and "rust_eh_personality" not in lib_rs,
+        "the allocator library must not define a panic handler: the C artifact crate does",
     )
     for pattern in VERSION_SCRIPT_PATTERNS:
         require(

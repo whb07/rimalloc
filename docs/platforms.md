@@ -179,9 +179,9 @@ smoke-tested only, not maintained.
 The crate is `#![no_std]` outside test builds on every target. The `std`
 feature links `std` and only adds panic catching around user callbacks; it
 selects no platform code. A `#![no_std]` binary with its own panic handler can
-depend on the crate (`scripts/check-no-std-consumer.sh`): the crate defines a
-panic handler only for standalone C artifacts (`c-abi`, or the `mi_c_artifact`
-cfg) built without `std`.
+depend on the crate, with any of its features
+(`scripts/check-no-std-consumer.sh`): the crate never defines a panic handler.
+The C artifacts are built by the `capi` crate, which does.
 
 Hosted backends call the system C library, which does not conflict with
 `no_std`. A default build needs no C compiler.

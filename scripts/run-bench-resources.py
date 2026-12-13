@@ -57,8 +57,7 @@ def build_ld_preload_probe(
         environment = {**os.environ, "CARGO_TARGET_DIR": str(artifact_dir)}
         subprocess.run(
             [
-                "cargo", "rustc", "--release", "--features", "interpose", "--lib", "--",
-                "--crate-type", "cdylib",
+                "cargo", "rustc", "-p", "rimalloc-capi", "--release", "--features", "interpose", "--crate-type", "cdylib",
             ],
             check=True,
             cwd=ROOT,

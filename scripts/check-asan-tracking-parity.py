@@ -86,14 +86,12 @@ def rust_staticlib_asan() -> pathlib.Path:
     cargo_staticlib = [
         "cargo",
         "rustc",
+        "-p",
+        "rimalloc-capi",
         "--features",
         "track-asan",
-        "--lib",
-        "--",
         "--crate-type",
         "staticlib",
-        "--cfg",
-        "mi_c_artifact",
     ]
     run(cargo_staticlib, env=env)
     libs = sorted(

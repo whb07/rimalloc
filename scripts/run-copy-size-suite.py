@@ -56,8 +56,8 @@ def build_tracer(library: pathlib.Path) -> None:
 def build_rust_allocator(target_dir: pathlib.Path) -> pathlib.Path:
     subprocess.run(
         [
-            "cargo", "rustc", "--features", "interpose", "--lib", "--release",
-            "--", "--crate-type", "cdylib",
+            "cargo", "rustc", "-p", "rimalloc-capi", "--features", "interpose", "--release",
+            "--crate-type", "cdylib",
         ],
         check=True,
         cwd=ROOT,

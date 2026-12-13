@@ -286,6 +286,31 @@ supported_target! {
 pub mod raw;
 pub use ffi::callbacks as unsafe_callbacks;
 
+/// What the crate that builds the C artifact needs from the allocator to
+/// define that artifact's panic behavior. Not part of the API.
+#[doc(hidden)]
+pub mod __artifact {
+    /// Reports a Rust panic as a failed internal assertion and ends the
+    /// process.
+    pub fn panic() -> ! {
+        // SAFETY: both strings are nul-terminated; a null function name is
+        // allowed.
+        unsafe {
+            crate::allocator::options::_mi_assert_fail(
+                c"panic".as_ptr(),
+                c"rust".as_ptr(),
+                0,
+                core::ptr::null(),
+            )
+        }
+    }
+
+    /// Ends the process abnormally.
+    pub fn abort() -> ! {
+        crate::pal::abort()
+    }
+}
+
 /// The embedder interface of the no-OS backend, selected on `target_os =
 /// "none"` targets or with `--cfg mi_pal="hooks"`. See `PAL_SPEC.md`.
 #[cfg(any(mi_pal = "hooks", target_os = "none"))]
@@ -446,35 +471,6 @@ unsafe impl core::alloc::GlobalAlloc for MiMalloc {
             }
         }
     }
-}
-
-#[cfg(all(
-    any(feature = "c-abi", mi_c_artifact, mi_internal_c_probe),
-    not(feature = "std"),
-    not(test),
-    not(miri)
-))]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    unsafe {
-        allocator::options::_mi_assert_fail(
-            c"panic".as_ptr(),
-            c"rust".as_ptr(),
-            0,
-            core::ptr::null(),
-        )
-    }
-}
-
-#[cfg(all(
-    any(feature = "c-abi", mi_c_artifact, mi_internal_c_probe),
-    not(feature = "std"),
-    not(test),
-    not(miri)
-))]
-#[unsafe(no_mangle)]
-extern "C" fn rust_eh_personality() {
-    pal::abort()
 }
 
 }

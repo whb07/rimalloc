@@ -397,11 +397,11 @@ targets and are not presented as normal library APIs in rustdoc.
 
 ## C ABI Symbols
 
-The Tier C surface is exported by the opt-in `cdylib` artifact built with the
-explicit interposition feature set:
+The Tier C surface is exported by the `cdylib` artifact that the `capi` crate
+builds with the explicit interposition feature set:
 
 ```sh
-cargo rustc --features interpose --lib --release --crate-type cdylib
+cargo build -p rimalloc-capi --release --features interpose
 ```
 
 The authoritative local checks are:

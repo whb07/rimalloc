@@ -227,9 +227,9 @@ sibling modules, `src/lib.rs` gates the internal module tree on the supported
 `compile_error!` required by G2.
 
 The override is a compiler cfg, `--cfg mi_pal="hooks"`, not a Cargo feature.
-Selecting a backend is not additive, and Cargo features must be. Both `mi_pal`
-and `mi_c_artifact` (section 8.3) are declared in `[lints.rust] unexpected_cfgs`
-and `build.rs` `rustc-check-cfg` next to the existing `mi_*` cfgs.
+Selecting a backend is not additive, and Cargo features must be. `mi_pal` is
+declared in `[lints.rust] unexpected_cfgs` and `build.rs` `rustc-check-cfg`
+next to the existing `mi_*` cfgs.
 Its purpose is to run the freestanding backend on a hosted CI machine, and to
 let custom OS targets that do not report `target_os = "none"` opt in.
 
@@ -760,15 +760,25 @@ Linux x86_64; it was also run on aarch64 Linux and macOS. F2 is closed.
 
 ### 8.3 Panic handler
 
-`#[panic_handler]` and `rust_eh_personality` (calling `pal::abort()`) are
-compiled only for standalone C `cdylib` and `staticlib` artifacts built without
-`std`:
-`all(any(feature = "c-abi", mi_c_artifact, mi_internal_c_probe), not(feature = "std"), not(test))`.
-A plain no-std Rust `rlib` dependency build defines neither. Existing symbol and
-parity scripts that build `--crate-type staticlib` without `c-abi` or
-`mi_internal_c_probe` pass `--cfg mi_c_artifact`, and Rust integration test
-runs that enable `c-abi` or `interpose` also enable `std` (matching CI today).
-F6 is closed.
+The library defines neither `#[panic_handler]` nor `rust_eh_personality`, with
+any feature set. A lang item belongs to the final artifact, and the C
+artifacts have a crate of their own for it: `capi` (package `rimalloc-capi`,
+library name `rimalloc`, crate types `cdylib` and `staticlib`). It links the
+allocator, defines the two items when built without `std`, forwards the
+allocator's features one for one, and passes the shared library's linker
+arguments, which the allocator's `build.rs` prepares and hands over as `links`
+metadata (`DEP_RIMALLOC_VERSION_SCRIPT`, `DEP_RIMALLOC_LLD_DIR`). Every
+artifact is built with `cargo build -p rimalloc-capi` or
+`cargo rustc -p rimalloc-capi --crate-type ...`.
+
+As first implemented, the library defined the two items itself under
+`any(feature = "c-abi", mi_c_artifact, mi_internal_c_probe)` without `std`.
+That made `c-abi` non-additive: a program with its own handler, or any `std`
+program, could not link the crate with `c-abi` on. The `mi_c_artifact` cfg is
+gone with it. Artifacts built the new way export the same symbols, need the
+same libraries and have the same hot-path instructions as before on Linux
+x86_64 and aarch64; the release static library is now optimized across the
+whole library, which the old command could not ask Cargo for. F6 is closed.
 
 ### 8.4 `build.rs`
 
@@ -893,8 +903,8 @@ kept as the record of how the tree got here.
 
 1. Move pure-Rust string/format helpers out of `src/ffi/libc.rs` into
    `src/internal/` without `CStr::to_string_lossy`. Apply sections 8.1, 8.2 and
-   8.3, adding `--cfg mi_c_artifact` to internal non-`c-abi` `staticlib` check
-   scripts (`check-public-symbols.py`, tracking parity scripts, etc.).
+   8.3 (as first implemented: `--cfg mi_c_artifact` on internal non-`c-abi`
+   `staticlib` builds; since replaced by the `capi` crate).
 2. Add the `#![no_std]` consumer test binary (G4), structured so workspace
    `--all-targets --all-features` commands remain green.
    Verify: G4 and G6 on Linux gnu and macOS; `scripts/check-abi-symbols.sh` and

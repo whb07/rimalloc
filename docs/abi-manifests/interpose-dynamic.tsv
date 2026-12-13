@@ -1,6 +1,6 @@
 # rimalloc dynamic ABI manifest
 # artifact: interpose
-# build-command: cargo rustc --lib --features interpose --target-dir target/symbol-check/interpose -- --crate-type cdylib
+# build-command: cargo rustc -p rimalloc-capi --features interpose --target-dir target/symbol-check/interpose --crate-type cdylib
 # columns: symbol	binding	visibility	version	type
 symbol	binding	visibility	version	type
 _ZdaPv	GLOBAL	DEFAULT	-	FUNC

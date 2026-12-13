@@ -1,10 +1,10 @@
 # ABI Policy
 
 Default Cargo library builds produce an `rlib` with an explicit Rust `raw`
-facade. The dynamic C ABI/interposition artifact is opt-in:
+facade. The C ABI/interposition artifacts are built by the `capi` crate:
 
 ```sh
-cargo rustc --features interpose --lib --release --crate-type cdylib
+cargo build -p rimalloc-capi --release --features interpose
 ```
 
 The raw Rust facade lives under `rimalloc::raw` and mirrors the C

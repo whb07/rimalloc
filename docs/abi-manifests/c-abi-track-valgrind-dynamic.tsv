@@ -1,6 +1,6 @@
 # rimalloc dynamic ABI manifest
 # artifact: c-abi-track-valgrind
-# build-command: cargo rustc --lib --features c-abi track-valgrind --target-dir target/symbol-check/c-abi-track-valgrind -- --crate-type cdylib
+# build-command: cargo rustc -p rimalloc-capi --features c-abi track-valgrind --target-dir target/symbol-check/c-abi-track-valgrind --crate-type cdylib
 # columns: symbol	binding	visibility	version	type
 symbol	binding	visibility	version	type
 mi__expand	GLOBAL	DEFAULT	-	FUNC

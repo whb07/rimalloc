@@ -411,11 +411,11 @@ def build_c_abi_cdylib() -> pathlib.Path:
         [
             "cargo",
             "rustc",
+            "-p",
+            "rimalloc-capi",
             "--features",
             "c-abi",
-            "--lib",
             "--release",
-            "--",
             "--crate-type",
             "cdylib",
         ],

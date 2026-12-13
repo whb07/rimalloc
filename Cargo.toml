@@ -10,6 +10,9 @@ readme = "README.md"
 documentation = "https://docs.rs/rimalloc"
 keywords = ["allocator", "mimalloc", "ffi", "no-std"]
 categories = ["memory-management", "external-ffi-bindings"]
+# Lets the build script hand what it prepares for a shared library (the export
+# script, the linker choice) to the build script of the crate that links one.
+links = "rimalloc"
 include = [
   "/Cargo.toml",
   "/Cargo.lock",
@@ -38,6 +41,11 @@ include = [
 [lib]
 crate-type = ["rlib"]
 
+# `capi` builds the C artifacts. The others are standalone builds.
+[workspace]
+members = ["capi"]
+exclude = ["fuzz", "tests/no_std_consumer"]
+
 [features]
 # Default features are intentionally empty so Linux cdylib builds can stay
 # `no_std` unless tooling explicitly opts into `std`.
@@ -63,9 +71,10 @@ bench-diagnostics = ["std"]
 # Expose Rust macro translations of mimalloc C header convenience macros.
 # These are raw Tier R compatibility helpers, not the default safe Rust API.
 c-header-macros = []
-# Enable build-script setup for C ABI artifacts. Cargo crate types are selected
-# by the build command; use `cargo rustc --features interpose --lib --crate-type cdylib`
-# for the malloc-interposing shared library.
+# Export the C `mi_*` API unmangled and prepare the shared library's export
+# list. The artifacts themselves are built by the `capi` crate:
+# `cargo build -p rimalloc-capi --release --features interpose` for the
+# malloc-interposing shared library.
 c-abi = []
 # Compile and link the C++ operator new/delete override shim.
 cxx-overrides = ["c-abi"]
@@ -78,7 +87,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 warnings = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mi_sanitizer_runtime)", "cfg(miri)", "cfg(mi_c_artifact)", 'cfg(mi_pal, values("hooks"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mi_sanitizer_runtime)", "cfg(miri)", 'cfg(mi_pal, values("hooks"))'] }
 
 [lints.rustdoc]
 broken_intra_doc_links = "deny"

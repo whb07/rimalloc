@@ -111,10 +111,10 @@ class DynamicManifest:
     @property
     def build_command(self) -> str:
         return (
-            "cargo rustc --lib "
+            "cargo rustc -p rimalloc-capi "
             f"--features {self.features} "
             f"--target-dir target/symbol-check/{self.artifact} "
-            "-- --crate-type cdylib"
+            "--crate-type cdylib"
         )
 
 
@@ -186,15 +186,13 @@ def rust_staticlib() -> pathlib.Path:
         [
             "cargo",
             "rustc",
-            "--lib",
+            "-p",
+            "rimalloc-capi",
             "--target-dir",
             str(target_dir),
             *feature_args(),
-            "--",
             "--crate-type",
             "staticlib",
-            "--cfg",
-            "mi_c_artifact",
         ],
         cwd=ROOT,
         check=True,
@@ -219,12 +217,12 @@ def rust_cdylib(features: str, artifact_name: str) -> pathlib.Path:
         [
             "cargo",
             "rustc",
-            "--lib",
+            "-p",
+            "rimalloc-capi",
             "--features",
             features,
             "--target-dir",
             str(target_dir),
-            "--",
             "--crate-type",
             "cdylib",
         ],

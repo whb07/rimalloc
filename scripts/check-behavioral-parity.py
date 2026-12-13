@@ -5525,7 +5525,7 @@ def rust_staticlib() -> pathlib.Path:
     rustflags = env.get("RUSTFLAGS", "")
     env["RUSTFLAGS"] = f"{rustflags} --cfg mi_internal_c_probe".strip()
     subprocess.run(
-        ["cargo", "rustc", "--lib", "--", "--crate-type", "staticlib", "--cfg", "mi_c_artifact"],
+        ["cargo", "rustc", "-p", "rimalloc-capi", "--crate-type", "staticlib"],
         cwd=ROOT,
         check=True,
         env=env,
@@ -5550,7 +5550,7 @@ def rust_staticlib_release() -> pathlib.Path:
     native_object_flags = "-C lto=off -C linker-plugin-lto=no -C embed-bitcode=no"
     env["RUSTFLAGS"] = f"{rustflags} --cfg mi_internal_c_probe {native_object_flags}".strip()
     subprocess.run(
-        ["cargo", "rustc", "--release", "--lib", "--", "--crate-type", "staticlib", "--cfg", "mi_c_artifact"],
+        ["cargo", "rustc", "-p", "rimalloc-capi", "--release", "--crate-type", "staticlib"],
         cwd=ROOT,
         check=True,
         env=env,
@@ -5574,7 +5574,7 @@ def rust_cdylib_artifact(name: str, features: str) -> pathlib.Path:
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     subprocess.run(
-        ["cargo", "rustc", "--features", features, "--lib", "--", "--crate-type", "cdylib", "--cfg", "mi_c_artifact"],
+        ["cargo", "rustc", "-p", "rimalloc-capi", "--features", features, "--crate-type", "cdylib"],
         cwd=ROOT,
         check=True,
         env=env,

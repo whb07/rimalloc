@@ -139,10 +139,10 @@ def rust_staticlib() -> pathlib.Path:
         [
             "cargo",
             "rustc",
+            "-p",
+            "rimalloc-capi",
             "--features",
             "cxx-overrides",
-            "--lib",
-            "--",
             "--crate-type",
             "staticlib",
         ],

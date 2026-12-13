@@ -160,12 +160,6 @@ pub(crate) trait Memory {
 /// Thread lifecycle. A thread's heap is created lazily on its first
 /// allocation, so only its exit needs the platform.
 pub(crate) trait Threads {
-    /// True if the thread that initializes the allocator outlives every
-    /// other, as a process's main thread does, and so may own the static main
-    /// thread heap. False where any thread can exit and have its identity
-    /// reused: every thread then gets an ordinary heap, torn down on exit.
-    const MAIN_THREAD: bool = true;
-
     /// Arranges for `_mi_thread_done` to run when a thread that has a heap
     /// exits.
     unsafe fn exit_hook_install();

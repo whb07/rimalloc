@@ -289,8 +289,6 @@ impl contract::Memory for Os {
 }
 
 impl contract::Threads for Os {
-    const MAIN_THREAD: bool = false;
-
     // The embedder calls `hooks::thread_exit`; there is nothing to install.
 
     unsafe fn exit_hook_install() {}

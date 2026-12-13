@@ -121,6 +121,22 @@ Redis and other single-threaded programs now use the configured
 `page_full_retain`. Evidence: native screen +0.27% geomean (all within
 +/-1.4%), Nginx throughput +0.5% to +1.0% at equal PSS.
 
+### The main thread can be released and re-initialized (C 3.3.2: null dereference)
+
+Fixed 2026-12-12. C hands the statically allocated main thread heap to any
+thread whose id equals `tld_main.thread_id`. `mi_thread_done` on that thread
+detaches the heap (`_mi_theap_free` clears its `heap` and `tld`) but the id
+still matches, so its next allocation is handed the detached static heap and
+dereferences null; so is a later thread that the platform gives the same id
+(a reused Windows TEB, or a reused context on the no-OS backend). Rust hands
+the static heap out only while it is still attached: it serves one thread
+lifetime, and afterwards that thread gets a heap from the ordinary path, like
+every other thread. The second `mi_thread_done` in a row, which failed an
+internal assertion in debug builds of both, is ignored as documented.
+
+Compatibility: a main thread that calls `mi_thread_done` and allocates again
+counts as a second thread for the single-thread optimization below.
+
 ### Full pages stay with their owner while only one thread uses the allocator (C: always abandoned)
 
 Adopted 2026-10-15 by owner decision (`PERFORMANCE_WORKLOG.md` X31). C

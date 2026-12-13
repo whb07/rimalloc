@@ -812,9 +812,7 @@ unsafe fn mi_process_init_inner() {
             crate::allocator::threadlocal::_mi_thread_locals_init();
             let _ = crate::allocator::page_map::_mi_page_map_init();
             crate::prim::_mi_prim_thread_init_auto_done();
-            if crate::prim::HAS_MAIN_THREAD {
-                _mi_theap_default_set(ptr::addr_of_mut!(theap_main));
-            }
+            _mi_theap_default_set(ptr::addr_of_mut!(theap_main));
             if !crate::allocator::init::_mi_thread_is_initialized() && !thread::init_default().is_null() {
                 let heap = mi_heap_main();
                 if !heap.is_null() {

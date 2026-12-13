@@ -46,8 +46,10 @@ pub(super) unsafe fn done(theap: *mut mi_theap_t) {
         default_theap = mi_theap_main_tls_peek();
         if default_theap.is_null() {
             default_theap = unsafe { crate::allocator::init::_mi_theap_default() };
+            // A thread that is already released has the empty sentinel here.
             crate::internal::mi_assert_internal!(
-                default_theap.is_null() || unsafe { _mi_is_theap_main(default_theap) }
+                !unsafe { crate::internal::mi_theap_is_initialized(default_theap) }
+                    || unsafe { _mi_is_theap_main(default_theap) }
             );
         }
     }
@@ -362,13 +364,7 @@ pub(super) fn tld_main_init() {
     // SAFETY: TLD allocation/free and per-thread metadata counters use typed TLD and subproc witnesses.
     unsafe {
         if tld_main.thread_id == 0 {
-            tld_main.thread_id = if crate::prim::HAS_MAIN_THREAD {
-                crate::prim::_mi_prim_thread_id()
-            } else {
-                // No thread is the main thread: name an id no thread can
-                // have, the address of this static.
-                ptr::addr_of!(tld_main) as usize
-            };
+            tld_main.thread_id = crate::prim::_mi_prim_thread_id();
             mi_lock_init(ptr::addr_of_mut!(tld_main.theaps_lock));
         }
     }
@@ -562,9 +558,21 @@ pub(super) fn init_default() -> *mut mi_theap_t {
     if unsafe { crate::internal::mi_theap_is_initialized(theap) } {
         return theap;
     }
+    // The statically allocated thread heap serves one thread lifetime: the
+    // first one of the thread that initialized the process. Releasing it
+    // detaches it for good (`_mi_theap_free` clears its heap), so its own
+    // state, not the thread's identity, says whether it can be handed out.
+    // After that the main thread, or a later thread the platform gives the
+    // same id, gets an ordinary heap like any other thread.
+    let mut static_theap = ptr::null_mut();
     if mi_is_main_thread_fast() {
         mi_heap_main_init();
-        theap = ptr::addr_of_mut!(theap_main);
+        static_theap = ptr::addr_of_mut!(theap_main);
+    }
+    // SAFETY: null, or the static, which is always readable and whose heap
+    // pointer is only ever cleared, atomically.
+    if unsafe { crate::internal::mi_theap_is_initialized(static_theap) } {
+        theap = static_theap;
     } else {
         let tld = tld_alloc_non_main(
             ptr::addr_of_mut!(subproc_main)
@@ -592,7 +600,7 @@ pub(super) fn init_default() -> *mut mi_theap_t {
         }
         theap = new_theap;
     }
-    // SAFETY: `theap` is the initialized static main thread heap or the newly
+    // SAFETY: `theap` is the live static main thread heap or the newly
     // created heap for this current thread. This lifecycle epoch exclusively
     // owns publication to the current thread's default TLS slot.
     unsafe { _mi_theap_default_set(theap) };

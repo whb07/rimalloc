@@ -56,6 +56,10 @@ All notable changes to this repository should be recorded here.
 
 ### Fixed
 
+- The main thread can call `mi_thread_done` and allocate again. Before, as in
+  C mimalloc 3.3.2, that dereferenced null, and so did a thread reusing the
+  main thread's id. Calling `mi_thread_done` twice no longer fails a debug
+  assertion.
 - Enable native macOS DYLD interposition with an SDK-defined malloc zone,
   ownership-aware system allocator fallback, correct errno and alignment
   behavior, and libc++ new/delete semantics. Add C/C++ injection tests for

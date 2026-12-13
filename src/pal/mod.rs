@@ -300,8 +300,6 @@ pub(crate) const HAS_ADDRESS_BASE: bool = <Os as Memory>::ADDRESS_BASE;
 pub(crate) const CAN_DECOMMIT: bool = <Os as Memory>::CAN_DECOMMIT;
 /// See [`Memory::FOREIGN_POINTERS`].
 pub(crate) const HAS_FOREIGN_POINTERS: bool = <Os as Memory>::FOREIGN_POINTERS;
-/// See [`Threads::MAIN_THREAD`].
-pub(crate) const HAS_MAIN_THREAD: bool = <Os as Threads>::MAIN_THREAD;
 /// See [`Memory::ARENA_RESERVE_KIB_BY_DEFAULT`].
 pub(crate) const ARENA_RESERVE_KIB_BY_DEFAULT: usize = <Os as Memory>::ARENA_RESERVE_KIB_BY_DEFAULT;
 /// See [`Memory::ALLOW_THP_BY_DEFAULT`].

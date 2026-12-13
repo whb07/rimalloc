@@ -253,7 +253,7 @@ Core asks the PAL questions through capability constants or PAL calls instead of
 testing the target, for example `pal::HAS_ADDRESS_BASE` rather than
 `cfg!(target_os = "none")`. The constants are `TLS_INIT_AS_NULL`,
 `TLS_LAZY_COLD_SLOTS`, `HAS_ADDRESS_BASE`, `CAN_DECOMMIT`,
-`HAS_FOREIGN_POINTERS`, `HAS_MAIN_THREAD`, `HAS_TRANSPARENT_HUGE_PAGES`,
+`HAS_FOREIGN_POINTERS`, `HAS_TRANSPARENT_HUGE_PAGES`,
 `ALLOW_THP_BY_DEFAULT`, `PAGEMAP_COMMIT_BY_DEFAULT`,
 `ARENA_RESERVE_KIB_BY_DEFAULT`, `GETENV_DURING_PRELOAD` and
 `RANDOM_BUF_DURING_HEAP_INIT`; each is an associated constant with a default in
@@ -430,11 +430,11 @@ allocation. Only exit needs the platform.
 | windows | The loader's thread-detach notification, through the image's TLS callback table (upstream's default; no FLS index) |
 | hooks | The embedder calls `rimalloc::hooks::thread_exit()` (section 7.5) |
 
-`Threads::MAIN_THREAD` says whether the thread that initializes the allocator
-outlives every other and so may own the static main thread heap. It is false on
-`hooks`, where that thread can exit and have its context address reused: there
-every thread, the first included, gets an ordinary heap that is torn down on
-exit.
+No backend says which thread is the main one. The thread that initializes the
+allocator gets the statically allocated thread heap for one lifetime: once that
+thread is released, the static heap is never handed out again, and the same
+thread, or a later one the platform gives the same id, gets an ordinary heap.
+So a thread may exit and have its identity reused on every backend.
 
 ### 7.3 Memory, abort, and the optional services
 
@@ -617,7 +617,7 @@ Entry points the embedder calls:
 | Capability | Implementation |
 |---|---|
 | `Tls` | Slots live in `ThreadContext`. `INIT_AS_NULL = true`. Thread id is the context address |
-| `Threads` | No exit hook to install; the context records the heap to tear down, and `thread_exit()` runs `_mi_thread_done` on it, then zeroes the context. `MAIN_THREAD = false` |
+| `Threads` | No exit hook to install; the context records the heap to tear down, and `thread_exit()` runs `_mi_thread_done` on it, then zeroes the context |
 | `RawLock` | Spinlock calling `Platform::relax()` while waiting |
 | Memory | `os_alloc`/`os_free` if provided. Otherwise `mi_option_disallow_os_alloc` is enabled and allocation is served from donated regions only |
 | Commit, decommit, reset, protect | No-ops; config reports memory as always committed, no overcommit, no partial free. `CAN_DECOMMIT = false`, so no purge is scheduled |
@@ -965,7 +965,7 @@ if the architecture is new, a `sys` table verified by G7, and a CI job.
 | D6 | Higher-half kernel virtual addresses on `hooks` | Support via `Platform::ADDRESS_BASE` rebasing (`HAS_ADDRESS_BASE = false` on hosted targets so G9 pays zero instructions) |
 | D7 | Android thread-local storage | `pthread` keys, not the assembly block: bionic gives a library opened at run time no initial-exec storage |
 | D8 | Windows thread exit | The loader's TLS callback, as upstream does by default, instead of an FLS index |
-| D9 | The thread that initializes the allocator on `hooks` | Not a main thread: it gets an ordinary heap, so it may exit and its context be reused |
+| D9 | The thread that initializes the allocator | It owns the static thread heap for one lifetime on every backend. Once released, it or a thread reusing its id gets an ordinary heap, so no backend needs to declare whether it has a main thread |
 
 ## 14. Implementation record
 
@@ -1033,7 +1033,11 @@ Each was found by a gate this work added, and is fixed:
 - `_PC_PATH_MAX` was wrong for bionic.
 - `mi_malloc` on Linux null-checked the default heap on every call although
   the slot can never be null there.
-- The main thread could not be torn down and re-initialized: `theap_main`
-  stayed bound to a thread id after its teardown. On hosted targets that only
-  happens at process exit; on `hooks` it is avoided by `MAIN_THREAD = false`.
-  The hosted case is unchanged and still open.
+- The main thread could not be released and re-initialized: the static thread
+  heap was handed out by thread id, and the id still matched after the heap
+  was torn down, so the next allocation on that thread (or on a thread given
+  the same id) dereferenced null. C 3.3.2 has the same defect. The static heap
+  is now handed out only while it is live (`UPSTREAM_DIFF.md`); regression
+  tests: `tests/main_thread_teardown.rs` and `tests/hooks_context_reuse.rs`.
+- `mi_thread_done()` on a thread that was already released failed an internal
+  assertion in debug builds.

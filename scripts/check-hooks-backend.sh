@@ -12,6 +12,6 @@ target_dir="${CARGO_TARGET_DIR:-target}/hooks"
 
 for profile in "" --release; do
   run cargo test --quiet --target-dir "$target_dir" $profile --features std \
-    --lib --test hooks_os_alloc --test hooks_fixed_region
+    --lib --test hooks_os_alloc --test hooks_fixed_region --test hooks_context_reuse
 done
 echo "ok: hooks backend"

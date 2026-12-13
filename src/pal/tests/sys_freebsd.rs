@@ -2,12 +2,12 @@
 //! gate G7). The checks are constant assertions, so building the tests for the
 //! target verifies them.
 
-use core::ffi::c_int;
 use core::mem::{align_of, offset_of, size_of};
 
 use crate::pal::backend::sys;
 
 const _: () = {
+    assert!(sys::EINTR == libc::EINTR);
     assert!(sys::EAGAIN == libc::EAGAIN);
     assert!(sys::ENOMEM == libc::ENOMEM);
     assert!(sys::EFAULT == libc::EFAULT);
@@ -20,7 +20,7 @@ const _: () = {
     assert!(sys::MAP_ANONYMOUS == libc::MAP_ANON);
     assert!(sys::MADV_DONTNEED == libc::MADV_DONTNEED);
     assert!(sys::MADV_FREE == libc::MADV_FREE);
-    assert!(sys::CLOCK_MONOTONIC == libc::CLOCK_MONOTONIC as c_int);
+    assert!(sys::CLOCK_MONOTONIC == libc::CLOCK_MONOTONIC);
     assert!(sys::RUSAGE_SELF == libc::RUSAGE_SELF);
     assert!(sys::_SC_PAGESIZE == libc::_SC_PAGESIZE);
     assert!(sys::_SC_PHYS_PAGES == libc::_SC_PHYS_PAGES);

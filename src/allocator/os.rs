@@ -402,13 +402,10 @@ pub unsafe extern "C" fn _mi_os_canuse_large_page(size: usize, alignment: usize)
         && alignment.is_multiple_of(large_page_size)
 }
 
-/// # Safety
-/// The OS memory configuration must contain a nonzero page size and must not be
-/// concurrently rewritten by `_mi_os_init`.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_good_alloc_size(size: usize) -> usize {
-    let align_size = if size < 512 * MI_KiB {
-        unsafe { _mi_os_page_size_typed().get() }
+#[inline]
+fn good_alloc_size_for_page_size(size: usize, os_page_size: usize) -> usize {
+    let tier = if size < 512 * MI_KiB {
+        os_page_size
     } else if size < 2 * MI_MiB {
         64 * MI_KiB
     } else if size < 8 * MI_MiB {
@@ -418,11 +415,20 @@ pub(crate) unsafe extern "C" fn _mi_os_good_alloc_size(size: usize) -> usize {
     } else {
         4 * MI_MiB
     };
+    let align_size = tier.max(os_page_size);
     if size >= usize::MAX - align_size {
         size
     } else {
         _mi_align_up(size, align_size)
     }
+}
+
+/// # Safety
+/// The OS memory configuration must contain a nonzero page size and must not be
+/// concurrently rewritten by `_mi_os_init`.
+#[inline(never)]
+pub(crate) unsafe extern "C" fn _mi_os_good_alloc_size(size: usize) -> usize {
+    good_alloc_size_for_page_size(size, unsafe { _mi_os_page_size_typed().get() })
 }
 
 /// # Safety
@@ -2597,6 +2603,45 @@ mod tests {
         };
         assert!(memid.pinned.0);
         assert!(matches!(memid.kind, OsMemKind::Normal));
+    }
+
+    #[test]
+    fn prop_good_alloc_size_is_always_multiple_of_page_size() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(0x05A1_10C1);
+        for shift in 12..=22 {
+            let page_size = 1usize << shift; // 4 KiB ..= 4 MiB
+            for &size in &[
+                1,
+                page_size - 1,
+                page_size,
+                page_size + 1,
+                512 * MI_KiB,
+                2 * MI_MiB + 64 * MI_KiB,
+                8 * MI_MiB + 1,
+                32 * MI_MiB + 1,
+            ] {
+                let good = good_alloc_size_for_page_size(size, page_size);
+                assert!(good >= size, "size={size} page_size={page_size}");
+                assert_eq!(
+                    good % page_size,
+                    0,
+                    "good={good:#x} not multiple of page_size={page_size:#x} for size={size:#x}"
+                );
+            }
+            for _ in 0..64 {
+                let size = rng.gen_range(1..=(64 * MI_MiB));
+                let good = good_alloc_size_for_page_size(size, page_size);
+                assert!(good >= size);
+                assert_eq!(good % page_size, 0);
+            }
+            assert_eq!(
+                good_alloc_size_for_page_size(usize::MAX, page_size),
+                usize::MAX
+            );
+        }
     }
 
     #[test]

@@ -22,7 +22,9 @@ All notable changes to this repository should be recorded here.
   FreeBSD x86_64 backends. They build and their constants and layouts are
   verified at compile time. riscv64's unit tests pass under emulation; the
   others have never been run.
-- Add compile-matrix, bindings, no-std consumer and hooks-backend gates.
+- Add compile-matrix, bindings, no-std consumer and hooks-backend gates, and a
+  Windows-only `windows-sys` dev-dependency to verify `src/pal/sys/windows.rs`
+  constants and struct layouts at compile time.
 
 ### Changed
 

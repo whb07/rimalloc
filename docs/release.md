@@ -342,9 +342,9 @@ Before publishing or tagging a release:
    previous release evidence, noisy watch items, release-blocking regressions,
    and links to raw Criterion summaries or threshold CSV artifacts.
 33. Update release notes with the unsupported-target triage language from
-   `docs/platforms.md`; do not market Linux aarch64, macOS, Windows, WASI,
-   Emscripten, or other source-present targets as maintained unless that
-   platform completed the promotion checklist.
+   `docs/platforms.md`; do not market Linux aarch64, macOS, Windows, FreeBSD,
+   Android, riscv64 Linux, or freestanding `hooks` targets as maintained unless
+   that platform completed the promotion checklist.
 34. Update `CHANGELOG.md`, `README.md`, and compatibility notes, and link the
    release notes to `BENCHMARK_RESULTS.md` or the attached performance report.
 

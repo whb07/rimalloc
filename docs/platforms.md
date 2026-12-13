@@ -76,7 +76,9 @@ the page map that covers it is carved from its front. The first region also
 holds the page map's top level, whose size follows the platform's address
 span: 4 MiB at 48 address bits, a few pages at 40 and below. With a 30-bit
 span a 64 MiB region yields one 32 MiB arena, about 27 MiB of it allocatable as 1 MiB
-blocks. A region too small for an arena and its carve is refused untouched. With a page
+blocks. A region out of bounds or too small for an arena and its carve is
+refused untouched (if the 160-arena table is full, `add_region` returns `false`
+and the region may already hold page-map entries and must not be reused). With a page
 allocator, the allocator asks for 32 MiB at a time by default (the
 `arena_reserve` option).
 
@@ -132,11 +134,11 @@ checklist:
 
 ```text
 Linux x86_64 GNU is the only maintained target. Linux aarch64, macOS, Windows,
-WASI, Emscripten, and other source-present targets are smoke-tested or
-source-present only unless promoted in docs/platforms.md. Reports on those
-targets are triaged as portability issues and are not release blockers unless
-they reproduce on Linux x86_64 GNU or expose a cross-platform safety/security
-bug.
+FreeBSD, Android, riscv64 Linux, and freestanding `hooks` targets are
+smoke-tested or source-present only unless promoted in docs/platforms.md.
+Reports on those targets are triaged as portability issues and are not release
+blockers unless they reproduce on Linux x86_64 GNU or expose a cross-platform
+safety/security bug.
 ```
 
 ## Platform Promotion Checklist

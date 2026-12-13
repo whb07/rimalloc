@@ -38,7 +38,7 @@
 //!   `no_std` on every target without it; it selects no platform code.
 //! - `bench`: enables Criterion benchmarks and implies `std`.
 //! - `compare`: enables comparison-oriented benchmark/test code.
-//! - `bench-diagnostics`: enables benchmark-only hotspot counters.
+//! - `bench-diagnostics`: enables benchmark-only hotspot counters and implies `std`.
 //! - `secure`: enables secure-mode padding and encoded free lists.
 //! - `guarded`: enables guarded allocation sampling.
 //! - `track-valgrind`: enables Valgrind tracking shims.
@@ -233,48 +233,24 @@ extern crate std;
 // platform backend or rejected here with one error; `supported_target!` keeps
 // the rest of the crate out of the build so that error is the only one. The
 // claimed set repeats the backend selection in `src/pal/mod.rs`.
-#[cfg(not(target_pointer_width = "64"))]
-compile_error!(
-    "rimalloc does not support this target: only 64-bit targets are supported (PAL_SPEC.md section 5)"
-);
-#[cfg(all(
-    target_pointer_width = "64",
-    not(all(
-        target_endian = "little",
-        target_has_atomic = "64",
-        any(
-            mi_pal = "hooks",
-            target_os = "none",
-            all(
-                target_os = "linux",
-                any(target_env = "gnu", target_env = "musl"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            all(target_os = "linux", target_env = "gnu", target_arch = "riscv64"),
-            all(target_os = "android", target_arch = "aarch64"),
-            all(target_os = "freebsd", target_arch = "x86_64"),
-            all(
-                target_os = "macos",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ),
-            all(
-                windows,
-                target_env = "msvc",
-                not(target_vendor = "uwp"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            )
-        )
-    ))
-))]
-compile_error!(
-    "rimalloc does not support this target: no platform backend claims it (PAL_SPEC.md section 5)"
-);
-
 macro_rules! supported_target {
-    ($($item:item)*) => {
+    (@emit $claimed:meta; $($item:item)*) => {
+        #[cfg(not(target_pointer_width = "64"))]
+        compile_error!(
+            "rimalloc does not support this target: only 64-bit targets are supported (PAL_SPEC.md section 5)"
+        );
+        #[cfg(all(target_pointer_width = "64", not($claimed)))]
+        compile_error!(
+            "rimalloc does not support this target: no platform backend claims it (PAL_SPEC.md section 5)"
+        );
         $(
-            #[cfg(all(
-                target_pointer_width = "64",
+            #[cfg(all(target_pointer_width = "64", $claimed))]
+            $item
+        )*
+    };
+    ($($item:item)*) => {
+        supported_target! {
+            @emit all(
                 target_endian = "little",
                 target_has_atomic = "64",
                 any(
@@ -299,9 +275,9 @@ macro_rules! supported_target {
                         any(target_arch = "x86_64", target_arch = "aarch64")
                     )
                 )
-            ))]
-            $item
-        )*
+            );
+            $($item)*
+        }
     };
 }
 
@@ -475,7 +451,8 @@ unsafe impl core::alloc::GlobalAlloc for MiMalloc {
 #[cfg(all(
     any(feature = "c-abi", mi_c_artifact, mi_internal_c_probe),
     not(feature = "std"),
-    not(test)
+    not(test),
+    not(miri)
 ))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -492,7 +469,8 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 #[cfg(all(
     any(feature = "c-abi", mi_c_artifact, mi_internal_c_probe),
     not(feature = "std"),
-    not(test)
+    not(test),
+    not(miri)
 ))]
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() {

@@ -76,6 +76,7 @@ cfg_select! {
     all(
         windows,
         target_env = "msvc",
+        not(target_vendor = "uwp"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ) => {
         #[path = "backend/windows.rs"]
@@ -101,7 +102,15 @@ cfg_select! {
 }
 
 pub use arch::{_mi_memcpy, _mi_memset};
-pub(crate) use arch::{MAX_VABITS, cpu_init, pic_static, static_addr, table_or_inline_element};
+pub(crate) use arch::{cpu_init, pic_static, static_addr, table_or_inline_element};
+
+/// Highest virtual address bits of a user-space pointer: x86-64 canonical
+/// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).
+pub(crate) const MAX_VABITS: usize = if cfg!(target_arch = "x86_64") {
+    47
+} else {
+    48
+};
 
 /// Gives the unmangled static named here hidden visibility, so that it never
 /// leaves the linked image: `static_addr!` may then address it directly, and
@@ -382,6 +391,12 @@ pub(crate) fn clock_now_ms() -> Option<mi_msecs_t> {
 #[inline(always)]
 pub(crate) fn _mi_prim_clock_now() -> mi_msecs_t {
     clock_now_ms().unwrap_or(0)
+}
+
+/// See [`Services::random_buf_ready`].
+#[inline(always)]
+pub(crate) fn random_buf_ready() -> bool {
+    <Os as Services>::random_buf_ready()
 }
 
 /// # Safety

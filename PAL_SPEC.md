@@ -36,8 +36,8 @@ the fastest mechanism the target has.
 | Core | `src/allocator/`, `src/internal/`, `src/types/`, `src/safe/`. Allocator logic, internal helpers, and typed safe wrappers. |
 | Tier U / R | `src/ffi/callbacks.rs` (`unsafe_callbacks`), `src/raw/`, `src/ffi/abi.rs`, `src/ffi/headers.rs`. Rust-callable unsafe callback and raw `mi_*` facades; `no_std` on every backend. |
 | PAL | `src/pal/`. The only code that knows which OS or CPU it is on. |
-| Backend | One PAL implementation: `linux`, `apple`, `windows`, `hooks`. |
-| Hosted | A target with an OS and a C runtime (Linux, macOS, Windows). |
+| Backend | One PAL implementation: `linux`, `apple`, `freebsd`, `windows`, `hooks`. |
+| Hosted | A target with an OS and a C runtime (Linux, Android, FreeBSD, macOS, Windows). |
 | Freestanding | A target with no OS: `target_os = "none"`. |
 | Embedder | The kernel, unikernel, hypervisor or firmware that links rimalloc on a freestanding target and implements the hooks. |
 | Tier C | The C ABI artifact and interposition surface: `c-abi`, `cxx-overrides` and `interpose` features, `malloc`/C++ symbol aliases (`src/raw/macros.rs`), the C/C++ shims (`src/cxx_new_shim.cpp`, `src/macos_interpose.c`, `src/track_shim.c`), C artifact panic/personality glue, and `build.rs` link glue. Hosted only. |
@@ -123,7 +123,7 @@ change the maintained-target policy in `docs/platforms.md`.
 | Gated | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin` | Builds with no features and with `std`, and its tests have been run (section 14.1). CI tests the two glibc Linux targets and aarch64 macOS; for the musl targets and x86_64 macOS it builds the library and the bindings checks only |
 | Gated (build) | `x86_64-unknown-none`, `aarch64-unknown-none` | Builds with no features in CI. Behaviour is tested through the `hooks` backend forced on a host (section 7.5) |
 | Ported, not yet gated | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `riscv64gc-unknown-linux-gnu`, `aarch64-linux-android`, `x86_64-unknown-freebsd` | Builds with no features and with `std`, and its bindings verify at compile time. Joins the gated set when its tests run in CI |
-| Rejected | Everything else, including all 32-bit targets, WASI and Emscripten | `compile_error!` naming the target and pointing at this document |
+| Rejected | Everything else, including all 32-bit targets, WASI and Emscripten | `compile_error!` pointing at this document |
 
 Rule: a target is either selected by exactly one backend or rejected with one
 clear error. There is no catch-all arm that compiles "something" for an
@@ -143,9 +143,9 @@ unknown target.
         v   one contract, upstream prim names
    PAL              src/pal/mod.rs selects one backend
         |
-   +----+--------+-----------+-----------+
-   linux       apple       windows      hooks
-   |             |            |           |
+   +----+--------+-----------+-----------+-----------+
+   linux       apple      freebsd     windows      hooks
+   |             |           |           |           |
    shared building blocks: tls/*, lock/*, arch/*, sys/*
         |
         v
@@ -307,6 +307,8 @@ pub(crate) trait Tls {
     fn set<const SLOT: usize>(value: *mut c_void);
     /// False only while a lazy cold slot has never been set on any thread.
     fn slot_exists<const SLOT: usize>() -> bool { true }
+    /// Releases backend-owned process-wide TLS keys during destructive teardown.
+    fn process_done() {}
     fn thread_id() -> mi_threadid_t;
 }
 ```
@@ -486,7 +488,6 @@ pub(crate) unsafe trait RawLock: Sized {
     fn lock(&self);
     fn try_lock(&self) -> bool;
     unsafe fn unlock(&self);
-    unsafe fn destroy(&mut self) {}
 }
 ```
 
@@ -566,11 +567,10 @@ macro_rules! set_platform { ($T:ty) => { /* ... */ } }
 ```
 
 The constants are checked when `set_platform!` is expanded: `PAGE_SIZE` a power
-of two of at least 4096, `ADDRESS_BASE` a multiple of 64 KiB,
-`VIRTUAL_ADDRESS_BITS` between 16 and `hooks::MAX_VIRTUAL_ADDRESS_BITS` (47 on
-x86-64 with SSE2, 48 elsewhere, which includes `x86_64-unknown-none`), and base
-plus span not wrapping. A violation fails the
-build.
+of two between 4096 and 65536 (at most 16384 with `feature = "secure"`),
+`ADDRESS_BASE` a multiple of 64 KiB, `VIRTUAL_ADDRESS_BITS` between 16 and
+`hooks::MAX_VIRTUAL_ADDRESS_BITS` (47 on x86-64, 48 elsewhere), and base plus
+span not wrapping. A violation fails the build.
 
 Whether there is a page allocator is found by asking it for one page, once,
 and giving the page back; an embedder cannot override `os_alloc` and forget to
@@ -587,9 +587,9 @@ Entry points the embedder calls:
 
 | Function | When |
 |---|---|
-| `hooks::init()` | Optional. Forces process initialisation at a known point; in fixed-region mode, call `add_region` first (which initialises on first donation) |
-| `unsafe fn hooks::add_region(start: NonNull<u8>, len: usize, is_zero: bool) -> bool` | Donates committed memory. Required at least once in fixed-region mode before `init()` or the first allocation; may be called multiple times |
-| `unsafe fn hooks::thread_exit()` | Required, on each thread that allocated, before its `ThreadContext` is freed or reused |
+| `hooks::init()` | Optional. Forces process initialisation at a known point; in fixed-region mode, allocation fails until a region is donated with `add_region`, before or after this call |
+| `unsafe fn hooks::add_region(start: NonNull<u8>, len: usize, is_zero: bool) -> bool` | Donates committed memory. Required at least once in fixed-region mode before the first allocation (before or after `init()`); may be called multiple times |
+| `unsafe fn hooks::thread_exit()` | Required, on each thread that called any allocator or `hooks` function (including `init` and `add_region`), before its `ThreadContext` is freed or reused |
 
 #### Obligations (these are why the trait and lifecycle calls are `unsafe`)
 
@@ -600,18 +600,28 @@ Entry points the embedder calls:
 2. The returned address does not change during a single allocator call. A
    kernel that uses per-CPU contexts must not migrate or preempt onto the same
    context mid-call.
-3. `thread_exit()` is called on the exiting thread before its context address
-   can be observed by another thread. The context's address is the thread id;
-   reusing it without `thread_exit()` makes a new thread impersonate the old
-   one's page ownership, which is memory-unsafe, not just a leak.
-4. The allocator is not re-entrant. Interrupt handlers that can interrupt
-   allocator code must not allocate on the same context.
+3. `thread_exit()` is called on each exiting thread that invoked any allocator
+   or `hooks` function (including `init` and `add_region`, which may attach the
+   static thread heap) before its context is freed or reused. The context's
+   address is the thread id; reusing it without `thread_exit()` makes a new
+   thread impersonate the old one's page ownership, which is memory-unsafe, not
+   just a leak.
+4. The allocator is not re-entrant, and it takes locks. Code that can interrupt
+   an allocator call, such as an interrupt handler, must not call the allocator
+   at all — not even to free, and not even on a context of its own — or it will
+   wait forever for a lock the interrupted code holds.
 5. Every range returned by `os_alloc` or passed to `add_region` is committed,
    writable, exclusively owned by the allocator until freed (`os_free`) or
    process end (`add_region`), accurately reports `is_zero`, and lies within
    `[ADDRESS_BASE, ADDRESS_BASE + (1 << VIRTUAL_ADDRESS_BITS))` without
-   wrapping `usize::MAX`.
-6. No `Platform` method allocates from this allocator.
+   wrapping `usize::MAX`. Every range returned by `os_alloc` must also be
+   aligned to at least `PAGE_SIZE` (returning a less aligned range than
+   requested is only valid when `align > PAGE_SIZE`).
+6. No `Platform` method allocates from this allocator, and no method unwinds.
+7. A thread waiting in `Platform::relax()` lets the thread that holds the lock
+   run. The default only spins, which suffices when threads are preempted or
+   run on separate processors; a cooperative or strict-priority scheduler must
+   yield to the holder, which may be inside `os_alloc`.
 
 #### How the backend uses them
 
@@ -661,7 +671,11 @@ Core's 64-bit page map indexes addresses relative to an optional base:
   span of `tests/hooks_fixed_region.rs`: a 64 MiB region yields one 32 MiB
   arena, of which 27 to 28 MiB can be allocated as 1 MiB blocks.
 - `add_region` checks the size against an upper bound of the carve before it
-  writes anything, so a region it refuses as too small is untouched. The page
+  writes anything, so a region it refuses as out of bounds or too small is
+  untouched. If the allocator has no room for another arena (it holds 160
+  arenas, and a region larger than 2 GiB takes more than one), `add_region`
+  also returns `false`, and in that one case the region may already hold page
+  map entries and must not be reused. The page
   map is created by the first donation, whether or not the allocator was
   initialized or asked for memory before it; memory the embedder reports as
   not zero is cleared where the page map needs zeroes; and the carve is page
@@ -698,7 +712,11 @@ With `--cfg mi_pal="hooks"` on a POSIX host, a test embedder
   alongside the page allocator;
 - `tests/hooks_fixed_region.rs`: no page allocator, `ADDRESS_BASE =
   0x1000_0000_0000` with a 30-bit span, two donated regions, exhaustion and
-  reuse.
+  reuse;
+- `tests/hooks_fixed_region_edges.rs`, `tests/hooks_context_reuse.rs`, and
+  `tests/hooks_main_heap_owner.rs`: fixed-region edge cases, thread-context
+  reuse after `thread_exit()`, and single ownership of the static main thread
+  heap.
 
 Unit tests in `src/types/page/tests.rs` cover higher-half and lower-half
 indexing of `PageMapLocation`. That is the behavioural evidence for the
@@ -764,9 +782,10 @@ F6 is closed.
 - The remaining C/C++ compiles (C++ new/delete shim, macOS interposition,
   tracking shim) keep invoking the tools directly. The compiler is `CC_<triple>`
   if set, then `CC`. With neither, the default `cc` is used only when it can
-  build for the target (a native build, or between the two Apple
-  architectures); any other cross build stops with a message naming the
-  variable to set, instead of compiling the shim for the host. F11 is closed.
+  build for the target (a native build, between the two Apple architectures,
+  or between Linux glibc and musl on the same architecture); any other cross
+  build stops with a message naming the variable to set, instead of compiling
+  the shim for the host. F11 is closed.
 
 ### 8.5 Tier U, Tier R, and Tier C
 
@@ -840,7 +859,7 @@ requires.
 G3 and G8 are enforced by extending `scripts/check-layer-boundaries.py` (updating
 its `production_source()` stripping to handle compound `#[cfg(all(test, ...))]`
 test modules as well as plain `#[cfg(test)]`). G1 and G2 are one CI job that
-runs `cargo check --lib --target` over the lists in section 5.
+runs `cargo build --lib --target` over the lists in section 5.
 
 ## 11. Migration plan
 
@@ -1018,7 +1037,13 @@ if the architecture is new, a `sys` table verified by G7, and a CI job.
   build now uses the initial-exec block, as builds without `std` always did.
   A shared object that contains the allocator and is opened with `dlopen`
   therefore takes 64 bytes of the loader's static TLS reserve. This was
-  tested on glibc only.
+  tested on glibc only; musl's dynamic linker provides no static TLS surplus,
+  so musl builds support static linking, `DT_NEEDED`, and `LD_PRELOAD`, not
+  `dlopen` of a shared object containing rimalloc.
+- **Unloading a `cdylib` with `dlclose` before `fork` on macOS or Android.**
+  `libSystem` and bionic's `pthread_atfork` do not unregister handlers on
+  image unload, so unloading a shared library containing rimalloc and later
+  calling `fork()` is unsupported on those targets.
 - **Benchmarks.** `benchmarks/thresholds.json` was not run: no x86_64 Linux
   hardware was available, only emulation. A cross-thread churn benchmark on
   native aarch64 Linux (8 producer and 8 consumer threads, thread creation
@@ -1046,17 +1071,17 @@ if the architecture is new, a `sys` table verified by G7, and a CI job.
   untouched.
 - The `Tls` trait gained `LAZY_COLD_SLOTS` and `slot_exists`; `Memory`,
   `Threads` and `Services` gained the capability constants listed in 6.4.
-- Windows uses the loader's TLS callbacks (attach early, detach late, as
-  upstream does) for thread and process exit, in executables and DLLs alike.
-  Compared with upstream it has no large-page or `VirtualAlloc2` support, sets
-  no `errno`, resolves no C++ new-handler, does not retry a commit that fails
-  for lack of memory (`retry_on_oom` has no effect), counts NUMA nodes without
-  skipping those that have no processors, ends the process with
-  `TerminateProcess` rather than the C runtime's `abort`, and has no
-  `mi_wdupenv_s`. The C runtime's allocator names (`malloc`, `free`, `_msize`
-  and the rest) are exported only when the build exports libc aliases and
-  links the C runtime statically; with the dynamic runtime they would split
-  the process between two heaps.
+- Windows uses the loader's TLS callbacks (attach early in `.CRT$XLB`, detach
+  late in `.CRT$XLY` for executables, and `.CRT$XIB` `atexit` deferral for DLLs
+  so detach runs after DLL static destructors, as upstream does). Compared with
+  upstream it has no large-page or `VirtualAlloc2` support, resolves no C++
+  new-handler, does not retry a commit that fails for lack of memory
+  (`retry_on_oom` has no effect), counts NUMA nodes without skipping those that
+  have no processors, ends the process with `TerminateProcess` rather than the
+  C runtime's `abort`, and has no `mi_wdupenv_s`. The C runtime's allocator
+  names (`malloc`, `free`, `_msize` and the rest) are exported only when the
+  build exports libc aliases and links the C runtime statically; with the
+  dynamic runtime they would split the process between two heaps.
 - FreeBSD, compared with upstream, assumes overcommit instead of reading
   `vm.overcommit`, and has no `MAP_ALIGNED` or `PROT_MAX` mappings, no
   superpages and no NUMA support.

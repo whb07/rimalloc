@@ -22,7 +22,6 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
 use crate::allocator::options::{mi_option_get, mi_option_t};
-use crate::internal::{MI_DEBUG, MI_SECURE};
 use crate::os::{_mi_os_has_overcommit, _mi_os_page_size_typed};
 use crate::pal::contract::{self, mi_os_mem_config_t};
 use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
@@ -136,15 +135,7 @@ impl contract::Memory for Os {
             if err != 0 {
                 err = posix::madvise(start, size, sys::MADV_DONTNEED);
             }
-            if !needs_recommit.is_null() {
-                if MI_DEBUG == 0 && MI_SECURE <= 2 {
-                    *needs_recommit = false;
-                } else {
-                    *needs_recommit = true;
-                    let _ = posix::mprotect(start, size, sys::PROT_NONE);
-                }
-            }
-            err
+            posix::finish_decommit(start, size, err, needs_recommit)
         }
     }
 
@@ -289,7 +280,9 @@ impl contract::Services for Os {
 // The loader runs the allocator's process hooks through this section. Mach-O
 // has no terminator section that runs at exit, so teardown is registered with
 // `__cxa_atexit` and `&__dso_handle`, as clang does for
-// `__attribute__((destructor))` so `dlclose` also runs and unregisters it.
+// `__attribute__((destructor))`. Unloading a `cdylib` with `dlclose` before
+// `fork` is unsupported because libSystem's `pthread_atfork` does not
+// unregister handlers on image unload (PAL_SPEC.md section 14.2).
 #[cfg(not(miri))]
 #[used]
 #[unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")]

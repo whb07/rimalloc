@@ -44,7 +44,7 @@ mod unix {
                 mi_free(p.cast());
             }
         }
-        if ROUNDS_RUN.fetch_add(1, Ordering::Relaxed) + 1 < ROUNDS {
+        if ROUNDS_RUN.fetch_add(1, Ordering::Release) + 1 < ROUNDS {
             // A value left in the key has the destructor called again.
             // SAFETY: the key is the live one this destructor belongs to.
             unsafe {
@@ -56,7 +56,7 @@ mod unix {
     /// Runs on after the main thread has gone, and ends the process.
     fn worker(from_main: usize) {
         let deadline = Instant::now() + Duration::from_secs(60);
-        while ROUNDS_RUN.load(Ordering::Relaxed) < ROUNDS {
+        while ROUNDS_RUN.load(Ordering::Acquire) < ROUNDS {
             if Instant::now() > deadline {
                 eprintln!("the destructor on the exiting main thread did not finish");
                 std::process::exit(1);

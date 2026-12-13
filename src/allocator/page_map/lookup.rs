@@ -22,17 +22,16 @@ pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<Re
     if p.is_null() {
         return None;
     }
-    // With an address base the location itself is bounded to the mapped span.
-    if !crate::pal::HAS_ADDRESS_BASE && p >= unsafe { mi_page_map_max_address } {
-        return None;
-    }
-    let Some(location) = PageMapLocation::from_ptr(p) else {
-        crate::internal::mi_assert_internal!(crate::pal::HAS_ADDRESS_BASE);
-        return None;
-    };
+    let location = PageMapLocation::from_ptr(p)?;
     let idx = location.index();
     let sub_idx = location.sub_index();
+    // Acquire on `mi_page_map_commit` synchronizes with `_mi_page_map_init`'s
+    // Release store after `_mi_page_map`, `mi_page_map_count`, and `sub0` have
+    // all been initialized.
     if !mi_page_map_commit_status(idx).is_committed() {
+        return None;
+    }
+    if idx.get() >= unsafe { mi_page_map_count } {
         return None;
     }
     let sub = unsafe { _mi_page_map_at(idx) };

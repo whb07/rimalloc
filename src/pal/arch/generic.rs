@@ -4,9 +4,6 @@
 use core::ffi::c_void;
 use core::ptr;
 
-/// Highest virtual address bits of a user-space pointer.
-pub(crate) const MAX_VABITS: usize = 48;
-
 /// Detects CPU features the fast paths use. There are none here.
 #[inline]
 pub(crate) fn cpu_init() {}
@@ -17,17 +14,22 @@ pub(crate) fn cpu_init() {}
 /// For `n == 0`, neither pointer is accessed and each may be null or dangling.
 #[inline]
 pub unsafe fn _mi_memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    // SAFETY: the caller provides the initialized source and disjoint writable
-    // destination ranges required by copy_nonoverlapping.
-    unsafe { ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), n) };
+    if n != 0 {
+        // SAFETY: for `n > 0`, the caller provides the initialized source and
+        // disjoint writable destination ranges required by `copy_nonoverlapping`.
+        unsafe { ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), n) };
+    }
     dst
 }
 
 /// # Safety
-/// `dst..dst + n` must be valid for writes.
+/// For `n > 0`, `dst..dst + n` must be valid for writes. For `n == 0`, `dst` is
+/// not accessed and may be null or dangling.
 #[inline]
 pub unsafe fn _mi_memset(dst: *mut c_void, val: i32, n: usize) {
-    unsafe { ptr::write_bytes(dst.cast::<u8>(), val as u8, n) };
+    if n != 0 {
+        unsafe { ptr::write_bytes(dst.cast::<u8>(), val as u8, n) };
+    }
 }
 
 /// The element `index` of the array whose address is stored `TABLE_OFFSET`

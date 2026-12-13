@@ -331,7 +331,7 @@ def main() -> int:
                 message="pointer-to-atomic casts must stay in atomic owners",
             )
 
-        if rel.startswith(("src/allocator/", "src/internal/", "src/platform/", "src/types/")):
+        if rel.startswith(("src/allocator/", "src/internal/", "src/pal/", "src/types/")):
             add_pattern_violations(
                 violations,
                 rel=rel,

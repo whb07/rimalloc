@@ -3,6 +3,7 @@
 
 use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::AtomicUsize;
 
 #[path = "x86_64/memcpy.rs"]
 mod memcpy;
@@ -22,7 +23,7 @@ macro_rules! static_addr {
                 "lea {address}, [rip + {symbol}]",
                 address = lateout(reg) address,
                 symbol = sym $static,
-                options(nostack, preserves_flags)
+                options(nomem, nostack, preserves_flags)
             );
         }
         address
@@ -56,20 +57,19 @@ macro_rules! static_load_usize {
 #[cfg(all(not(target_os = "linux"), not(miri)))]
 macro_rules! static_load_usize {
     ($static:path) => {
-        // SAFETY: reads an initialized `usize` static by value.
-        unsafe { $static }
+        $static.load(core::sync::atomic::Ordering::Relaxed)
     };
 }
 
-/// Defines a `static mut` that `static_addr!` addresses RIP-relative: unmangled
-/// and hidden on ELF, an ordinary static elsewhere.
+/// Defines a `static mut` that `static_addr!` addresses RIP-relative: hidden
+/// with a crate-private link name on ELF, an ordinary static elsewhere.
 #[cfg(target_os = "linux")]
 macro_rules! pic_static {
     ($(#[$meta:meta])* $vis:vis static mut $name:ident: $ty:ty = $init:expr;) => {
         $(#[$meta])*
-        #[unsafe(no_mangle)]
+        #[unsafe(export_name = concat!("__rimalloc_", stringify!($name)))]
         $vis static mut $name: $ty = $init;
-        core::arch::global_asm!(concat!(".hidden ", stringify!($name)));
+        core::arch::global_asm!(concat!(".hidden __rimalloc_", stringify!($name)));
     };
 }
 #[cfg(not(target_os = "linux"))]
@@ -81,34 +81,64 @@ macro_rules! pic_static {
 }
 pub(crate) use pic_static;
 
-/// Highest virtual address bits of a user-space pointer: x86-64 canonical
-/// user addresses end at 47 bits.
-pub(crate) const MAX_VABITS: usize = 47;
-
 /// The longest fill `rep stosb` should handle: zero until `cpu_init` finds a
 /// CPU with fast short `rep stosb`. The C ABI fast paths read it by name.
 #[unsafe(no_mangle)]
-pub(crate) static mut _mi_cpu_stosb_max: usize = 0;
+pub(crate) static _mi_cpu_stosb_max: AtomicUsize = AtomicUsize::new(0);
 crate::pal::hidden_static!("_mi_cpu_stosb_max");
 
-/// Detects CPU features the fast paths use. Called once, during process
-/// initialization, before any other thread runs allocator code.
+/// Decides from CPUID register values whether short `rep stosb` is fast.
+///
+/// - AMD Zen 3+: `vendor.ecx == "cAMD"` (`0x444d_4163`) and FSRM
+///   (`CPUID.(EAX=7, ECX=0):EDX[4]`).
+/// - Intel Sapphire Rapids+ / FSRS: `CPUID.(EAX=7, ECX=1):EAX[11]`.
+#[inline]
+const fn should_enable_stosb(
+    max_basic_leaf: u32,
+    vendor_ecx: u32,
+    leaf7_max_subleaf: u32,
+    leaf7_edx: u32,
+    leaf7_1_eax: u32,
+) -> bool {
+    if max_basic_leaf < 7 {
+        return false;
+    }
+    let amd = vendor_ecx == 0x444d_4163;
+    let fsrm = (leaf7_edx & (1 << 4)) != 0;
+    let fsrs = leaf7_max_subleaf >= 1 && (leaf7_1_eax & (1 << 11)) != 0;
+    fsrs || (amd && fsrm)
+}
+
+/// Detects CPU features the fast paths use. Called once during process
+/// initialization.
 pub(crate) fn cpu_init() {
     // With no OS the embedder owns the CPU's feature state: nothing is probed.
     #[cfg(not(any(miri, mi_pal = "hooks", target_os = "none")))]
     {
         use core::arch::x86_64::__cpuid_count;
-        // SAFETY: CPUID is available on every x86-64 CPU; any leaf and subleaf
-        // is defined and accesses no memory.
-        let (vendor, leaf7, leaf7_1) =
-            unsafe { (__cpuid_count(0, 0), __cpuid_count(7, 0), __cpuid_count(7, 1)) };
-        let amd = vendor.ecx == 0x444d_4163;
-        let fsrm = (leaf7.edx & (1 << 4)) != 0;
-        let fsrs = (leaf7_1.ebx & (1 << 11)) != 0;
-        if fsrs || (amd && fsrm) {
-            // SAFETY: process initialization is single-threaded here; the
-            // threshold is published before allocator readers proceed.
-            unsafe { _mi_cpu_stosb_max = 127 };
+        // SAFETY: CPUID is available on every x86-64 CPU; leaf 0 reports the
+        // highest supported basic leaf, and leaves 7/0 and 7/1 are queried
+        // only when supported.
+        let vendor = unsafe { __cpuid_count(0, 0) };
+        let (leaf7_max_subleaf, leaf7_edx, leaf7_1_eax) = if vendor.eax >= 7 {
+            let leaf7 = unsafe { __cpuid_count(7, 0) };
+            let leaf7_1_eax = if leaf7.eax >= 1 {
+                unsafe { __cpuid_count(7, 1) }.eax
+            } else {
+                0
+            };
+            (leaf7.eax, leaf7.edx, leaf7_1_eax)
+        } else {
+            (0, 0, 0)
+        };
+        if should_enable_stosb(
+            vendor.eax,
+            vendor.ecx,
+            leaf7_max_subleaf,
+            leaf7_edx,
+            leaf7_1_eax,
+        ) {
+            _mi_cpu_stosb_max.store(127, core::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -136,9 +166,13 @@ unsafe fn rep_stosb(dst: *mut c_void, val: u8, n: usize) {
 }
 
 /// # Safety
-/// `dst..dst + n` must be valid for writes.
+/// For `n > 0`, `dst..dst + n` must be valid for writes. For `n == 0`, `dst` is
+/// not accessed and may be null or dangling.
 #[inline]
 pub unsafe fn _mi_memset(dst: *mut c_void, val: i32, n: usize) {
+    if n == 0 {
+        return;
+    }
     unsafe {
         #[cfg(not(miri))]
         if n <= stosb_max() {
@@ -165,7 +199,7 @@ pub(crate) unsafe fn table_or_inline_element<
     base: *mut u8,
     index: usize,
 ) -> *mut u8 {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(miri)))]
     {
         let address: usize;
         // SAFETY: the caller keeps the pointer at `base + TABLE_OFFSET`
@@ -193,7 +227,7 @@ pub(crate) unsafe fn table_or_inline_element<
         }
         address as *mut u8
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(miri))))]
     unsafe {
         let table = base.add(TABLE_OFFSET).cast::<*mut u8>().read();
         if table.is_null() {
@@ -201,5 +235,31 @@ pub(crate) unsafe fn table_or_inline_element<
         } else {
             table.add(index * ELEMENT_SIZE)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_enable_stosb;
+
+    #[test]
+    fn cpuid_stosb_respects_leaf_bounds_and_fsrs_eax_bit11() {
+        const AMD_ECX: u32 = 0x444d_4163;
+        const INTEL_ECX: u32 = 0x6c65_746e;
+        const FSRM: u32 = 1 << 4;
+        const FSRS: u32 = 1 << 11;
+
+        // Basic leaf < 7 must never enable short `rep stosb` even with all bits set.
+        assert!(!should_enable_stosb(6, AMD_ECX, 1, u32::MAX, u32::MAX));
+        assert!(!should_enable_stosb(0, INTEL_ECX, 1, u32::MAX, u32::MAX));
+
+        // Intel with FSRS (leaf 7, subleaf 1, EAX[11]) enables stosb only when subleaf 1 exists.
+        assert!(!should_enable_stosb(7, INTEL_ECX, 0, FSRM, FSRS));
+        assert!(should_enable_stosb(7, INTEL_ECX, 1, 0, FSRS));
+        assert!(!should_enable_stosb(7, INTEL_ECX, 1, FSRM, 0));
+
+        // AMD with FSRM enables stosb even without subleaf 1.
+        assert!(should_enable_stosb(7, AMD_ECX, 0, FSRM, 0));
+        assert!(!should_enable_stosb(7, AMD_ECX, 0, 0, 0));
     }
 }

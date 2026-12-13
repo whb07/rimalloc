@@ -38,6 +38,12 @@ impl contract::Tls for Tls {
         KEYS[SLOT].exists()
     }
 
+    fn process_done() {
+        for key in &KEYS {
+            key.delete();
+        }
+    }
+
     /// The thread pointer.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]

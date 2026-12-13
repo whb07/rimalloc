@@ -631,7 +631,7 @@ unsafe fn theaps_done(tld: TldPtr) {
     unsafe {
         crate::prim::_mi_prim_thread_associate_default_theap(ptr::null_mut());
         _mi_theap_default_set(empty);
-        _mi_theap_cached_set(empty);
+        _mi_theap_cached_set(ptr::null_mut());
         mi_theap_main_tls_set(None);
     }
 

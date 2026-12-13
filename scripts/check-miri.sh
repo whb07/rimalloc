@@ -49,6 +49,10 @@ if (($# > 0)); then
 else
   filters=(
     allocator::alloc::tests::
+    allocator::init::tls::tests::
+    allocator::os::tests::prop_good_alloc_size_is_always_multiple_of_page_size
+    allocator::page_map::tests::
+    pal::tests::
     types::arena::
     types::atomic::
     types::callbacks::

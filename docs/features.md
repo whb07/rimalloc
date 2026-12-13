@@ -10,7 +10,7 @@ code.
   callback. Examples and tooling require it. This is opt-in.
 - `bench`: Criterion benchmarks; implies `std`.
 - `compare`: comparison benchmark/test code.
-- `bench-diagnostics`: benchmark-only hotspot counters for local profiling.
+- `bench-diagnostics`: benchmark-only hotspot counters for local profiling; implies `std`.
 - `secure`: secure-mode padding and encoded free lists.
 - `guarded`: guarded allocation sampling.
 - `track-valgrind`: Valgrind tracking shims.
@@ -24,7 +24,7 @@ code.
   and `cxx-overrides`.
 
 On macOS, `interpose` builds use the SDK malloc-zone shim and libc++
-allocation semantics instead of the Linux C++/TLS shims. See
+allocation semantics instead of the Linux C++ override shim. See
 [macOS DYLD interposition](ffi-linking.md#macos-dyld-interposition). Apple
 targets never export libc or C++ allocator names from Rust: Mach-O two-level
 namespaces would bind them only to the defining image's own calls, so a

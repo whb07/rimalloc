@@ -240,10 +240,11 @@ pub(super) fn heap_main() -> *mut mi_heap_t {
 }
 
 pub(super) unsafe fn is_heap_main(heap: *const mi_heap_t) -> bool {
-    let subproc = unsafe { heap_subproc_raw(heap) };
+    let mut subproc = unsafe { heap_subproc_raw(heap) };
     let mut main_heap = unsafe { mi_subproc_heap_main_raw(subproc) };
     if main_heap.is_null() {
         mi_heap_main_init();
+        subproc = unsafe { heap_subproc_raw(heap) };
         main_heap = unsafe { mi_subproc_heap_main_raw(subproc) };
     }
     ptr::eq(main_heap, heap.cast_mut())
@@ -254,13 +255,7 @@ pub(super) unsafe fn is_theap_main(theap: *const mi_theap_t) -> bool {
         return false;
     }
     let heap = unsafe { crate::internal::_mi_theap_heap(theap) };
-    let subproc = unsafe { heap_subproc_raw(heap) };
-    let mut main_heap = unsafe { mi_subproc_heap_main_raw(subproc) };
-    if main_heap.is_null() {
-        mi_heap_main_init();
-        main_heap = unsafe { mi_subproc_heap_main_raw(subproc) };
-    }
-    ptr::eq(main_heap, heap)
+    unsafe { is_heap_main(heap) }
 }
 
 /// Allocate, initialize, and publish a new subprocess, returning its opaque ID.

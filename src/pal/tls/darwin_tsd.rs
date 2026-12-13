@@ -1,10 +1,12 @@
 //! Darwin thread-specific data.
 //!
 //! The two hot slots are fixed entries of the per-thread TSD array, as upstream
-//! mimalloc uses on macOS: slots 108 and 109, reserved for the retired
-//! Objective-C collector. The cold slots are `pthread` keys created on first
-//! use. Unlike Mach-O thread-local variables, neither path calls back into
-//! `malloc` during thread startup or after dyld's `_tlv_exit` in teardown.
+//! mimalloc 3.3.2 uses on macOS: slots 108 and 109 (reserved in Apple's
+//! `tsd_private.h` as `__PTK_FRAMEWORK_SWIFT_KEY8/9`, unused by current Swift
+//! runtimes; retired ObjC GC used slots 80..89). The cold slots are `pthread`
+//! keys created on first use. Unlike Mach-O thread-local variables, neither
+//! path calls back into `malloc` during thread startup or after dyld's
+//! `_tlv_exit` in teardown.
 
 use core::arch::asm;
 use core::ffi::c_void;
@@ -83,8 +85,13 @@ static THEAP_MAIN: LazyKey = LazyKey::new();
 static THREAD_LOCALS: LazyKey = LazyKey::new();
 static RECURSE: LazyKey = LazyKey::new();
 
+const _: () = assert!(ThreadSlot::COUNT == 5);
+
 #[inline(always)]
 fn cold_key<const SLOT: usize>() -> &'static LazyKey {
+    const {
+        assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+    }
     match SLOT {
         ThreadSlot::THEAP_MAIN => &THEAP_MAIN,
         ThreadSlot::THREAD_LOCALS => &THREAD_LOCALS,
@@ -122,6 +129,12 @@ impl contract::Tls for Tls {
             ThreadSlot::THEAP_DEFAULT | ThreadSlot::THEAP_CACHED => true,
             _ => cold_key::<SLOT>().exists(),
         }
+    }
+
+    fn process_done() {
+        THEAP_MAIN.delete();
+        THREAD_LOCALS.delete();
+        RECURSE.delete();
     }
 
     /// The thread's `pthread_t`, which TSD entry 0 holds.

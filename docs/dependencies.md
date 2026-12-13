@@ -20,7 +20,8 @@ Normal dependencies are intentionally empty. Adding one requires documenting:
 
 Development dependencies are allowed for tests, benchmarks, and tooling when
 they do not affect release allocator behavior. Current dev dependencies are
-Criterion, libc, Loom, and Rand.
+Criterion, libc, Loom, Rand, `static_assertions`, and (on Windows targets)
+`windows-sys` for compile-time verification of `src/pal/sys/windows.rs`.
 
 ## Release Dependency Report
 

@@ -29,7 +29,6 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::allocator::arena::MI_ARENA_SLICE_ALIGN;
 use crate::allocator::options::{_mi_warning_message_fmt, mi_option_is_enabled, mi_option_t};
 use crate::bits::{MI_GiB, MI_MiB};
-use crate::internal::{MI_DEBUG, MI_SECURE};
 use crate::os::{_mi_os_canuse_large_page, _mi_os_has_overcommit, _mi_os_page_size_typed};
 use crate::pal::contract::{self, mi_os_mem_config_t};
 use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
@@ -62,11 +61,21 @@ static THP_ARMED: AtomicBool = AtomicBool::new(false);
 fn read_file(path: &core::ffi::CStr, buf: &mut [u8]) -> Option<usize> {
     // SAFETY: `path` is nul-terminated and `buf` is writable for its length.
     unsafe {
-        let fd = sys::open(path.as_ptr(), sys::O_RDONLY);
-        if fd < 0 {
-            return None;
-        }
-        let nread = sys::read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len());
+        let fd = loop {
+            let fd = sys::open(path.as_ptr(), sys::O_RDONLY | sys::O_CLOEXEC);
+            if fd >= 0 {
+                break fd;
+            }
+            if posix::last_errno() != sys::EINTR {
+                return None;
+            }
+        };
+        let nread = loop {
+            let nread = sys::read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len());
+            if nread >= 0 || posix::last_errno() != sys::EINTR {
+                break nread;
+            }
+        };
         let _ = sys::close(fd);
         usize::try_from(nread).ok().filter(|nread| *nread > 0)
     }
@@ -150,15 +159,9 @@ unsafe fn mmap(
                     )
                 };
             }
-            if large_only {
+            if large_only || !p.is_null() {
                 if !is_large.is_null() {
                     unsafe { *is_large = !p.is_null() };
-                }
-                return p;
-            }
-            if !p.is_null() {
-                if !is_large.is_null() {
-                    unsafe { *is_large = true };
                 }
                 return p;
             }
@@ -278,15 +281,7 @@ impl contract::Memory for Os {
     unsafe fn decommit(start: *mut c_void, size: usize, needs_recommit: *mut bool) -> c_int {
         unsafe {
             let err = posix::madvise(start, size, sys::MADV_DONTNEED);
-            if !needs_recommit.is_null() {
-                if MI_DEBUG == 0 && MI_SECURE <= 2 {
-                    *needs_recommit = false;
-                } else {
-                    *needs_recommit = true;
-                    let _ = posix::mprotect(start, size, sys::PROT_NONE);
-                }
-            }
-            err
+            posix::finish_decommit(start, size, err, needs_recommit)
         }
     }
 
@@ -328,18 +323,16 @@ impl contract::Memory for Os {
             );
             if cfg!(not(target_os = "android"))
                 && !(*addr).is_null()
-                && numa_node >= 0
-                && (numa_node as usize) < (8 * usize::BITS as usize)
+                && let Some((numa_mask, maxnode)) = mbind_node_mask(numa_node)
             {
-                let numa_mask: sys::c_ulong = 1u64 << (numa_node as u32);
                 let err = sys::syscall(
                     sys::SYS_mbind,
                     *addr,
                     size as sys::c_ulong,
                     sys::MPOL_PREFERRED,
                     &raw const numa_mask,
-                    (8 * usize::BITS as usize) as sys::c_ulong,
-                    0 as core::ffi::c_uint,
+                    maxnode,
+                    0 as sys::c_ulong,
                 );
                 if err != 0 {
                     let errno = posix::last_errno();
@@ -416,7 +409,9 @@ impl contract::Services for Os {
             return true;
         }
         if NO_GETRANDOM.load(Ordering::Acquire) == 0 {
-            let ret = unsafe { sys::syscall(sys::SYS_getrandom, buf, buf_len, sys::GRND_NONBLOCK) };
+            let ret = unsafe {
+                sys::syscall(sys::SYS_getrandom, buf, buf_len, sys::GRND_NONBLOCK)
+            };
             if ret >= 0 {
                 return ret as usize == buf_len;
             }
@@ -439,7 +434,10 @@ impl contract::Services for Os {
                     buf_len - count,
                 )
             };
-            if ret <= 0 {
+            if ret == 0 {
+                break;
+            }
+            if ret < 0 {
                 let err = posix::last_errno();
                 if err != sys::EAGAIN && err != sys::EINTR {
                     break;
@@ -460,6 +458,41 @@ impl contract::Services for Os {
     fn is_stdio_stream(stream: *mut c_void) -> bool {
         // SAFETY: reads the C library's `FILE*` globals by value.
         stream == unsafe { sys::stdout } || stream == unsafe { sys::stderr }
+    }
+
+    #[cfg(target_os = "android")]
+    fn is_stdio_stream(stream: *mut c_void) -> bool {
+        use core::ffi::CStr;
+        use core::sync::atomic::AtomicPtr;
+
+        const UNRESOLVED: *mut *mut c_void = ptr::without_provenance_mut(1);
+        static STDOUT_SYM: AtomicPtr<*mut c_void> = AtomicPtr::new(UNRESOLVED);
+        static STDERR_SYM: AtomicPtr<*mut c_void> = AtomicPtr::new(UNRESOLVED);
+
+        fn resolve(cache: &AtomicPtr<*mut c_void>, name: &CStr) -> *mut *mut c_void {
+            let sym = cache.load(Ordering::Acquire);
+            if sym != UNRESOLVED {
+                return sym;
+            }
+            // SAFETY: bionic exports `stdout` and `stderr` as `FILE*` globals on
+            // API >= 23; `dlsym` returns their address (`*mut *mut c_void`) or
+            // null on older APIs.
+            let sym = unsafe { sys::dlsym(sys::RTLD_DEFAULT, name.as_ptr()).cast::<*mut c_void>() };
+            cache.store(sym, Ordering::Release);
+            sym
+        }
+
+        if stream.is_null() {
+            return false;
+        }
+        let stdout_sym = resolve(&STDOUT_SYM, c"stdout");
+        // SAFETY: `resolve` returned either null or the address of bionic's `FILE*` global.
+        if !stdout_sym.is_null() && stream == unsafe { *stdout_sym } {
+            return true;
+        }
+        let stderr_sym = resolve(&STDERR_SYM, c"stderr");
+        // SAFETY: as above.
+        !stderr_sym.is_null() && stream == unsafe { *stderr_sym }
     }
 
     #[cfg(target_os = "linux")]
@@ -504,9 +537,10 @@ impl contract::Services for Os {
         if cfg!(target_os = "android") {
             return 0;
         }
-        let mut node: sys::c_ulong = 0;
-        let mut ncpu: sys::c_ulong = 0;
-        // SAFETY: `getcpu` writes the two words it is given; the cache argument is unused.
+        let mut node: core::ffi::c_uint = 0;
+        let mut ncpu: core::ffi::c_uint = 0;
+        // SAFETY: Linux `getcpu(2)` writes two `unsigned int` values; the
+        // cache argument is unused.
         let err = unsafe {
             sys::syscall(
                 sys::SYS_getcpu,
@@ -580,6 +614,21 @@ impl contract::Services for Os {
     }
 }
 
+/// Builds the single-word `nodemask` and `maxnode` arguments for Linux
+/// `mbind(2)`. Linux's `get_nodes()` decrements `maxnode` before computing
+/// `BITS_TO_LONGS(maxnode - 1)`, so passing `65` covers nodes `0..64` while
+/// reading exactly one 8-byte `unsigned long`.
+#[inline]
+const fn mbind_node_mask(numa_node: c_int) -> Option<(sys::c_ulong, sys::c_ulong)> {
+    if numa_node < 0 || (numa_node as usize) >= sys::c_ulong::BITS as usize {
+        return None;
+    }
+    Some((
+        1u64 << (numa_node as u32),
+        (sys::c_ulong::BITS as sys::c_ulong) + 1,
+    ))
+}
+
 // The loader runs the allocator's process hooks through these sections.
 #[cfg(not(miri))]
 #[used]
@@ -592,3 +641,26 @@ pub(crate) static PROCESS_ATTACH: unsafe extern "C" fn() = crate::pal::mi_proces
 pub(crate) static PROCESS_DETACH: unsafe extern "C" fn() = crate::pal::mi_process_detach;
 
 const _: () = assert!(size_of::<c_long>() == 8);
+
+#[cfg(test)]
+mod tests {
+    use super::mbind_node_mask;
+
+    #[test]
+    fn mbind_node_mask_covers_exact_64_bit_word() {
+        assert_eq!(mbind_node_mask(-1), None);
+        assert_eq!(mbind_node_mask(i32::MIN), None);
+        assert_eq!(mbind_node_mask(0), Some((1, 65)));
+        assert_eq!(mbind_node_mask(63), Some((1u64 << 63, 65)));
+        assert_eq!(mbind_node_mask(64), None);
+        assert_eq!(mbind_node_mask(511), None);
+        assert_eq!(mbind_node_mask(i32::MAX), None);
+        for node in 0..64 {
+            let (mask, maxnode) = mbind_node_mask(node).expect("0..64 valid");
+            assert_eq!(mask, 1u64 << node);
+            assert_eq!(maxnode, 65);
+            // Linux kernel `BITS_TO_LONGS(maxnode - 1)` must equal 1 word.
+            assert_eq!((maxnode - 1).div_ceil(64), 1);
+        }
+    }
+}

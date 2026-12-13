@@ -2,13 +2,11 @@
 //! gate G7). The checks are constant assertions, so building the tests for a
 //! target verifies them.
 
-use core::ffi::c_int;
 use core::mem::{align_of, offset_of, size_of};
 
 use crate::pal::backend::sys;
 
 const _: () = {
-    #[cfg(target_os = "linux")]
     assert!(sys::EINTR == libc::EINTR);
     assert!(sys::EAGAIN == libc::EAGAIN);
     assert!(sys::ENOMEM == libc::ENOMEM);
@@ -32,15 +30,17 @@ const _: () = {
     assert!(sys::MADV_DONTNEED == libc::MADV_DONTNEED);
     assert!(sys::MADV_FREE == libc::MADV_FREE);
     assert!(sys::MADV_HUGEPAGE == libc::MADV_HUGEPAGE);
-    // The `libc` crate has no `MADV_COLLAPSE` for musl; the value is the
-    // kernel's on every architecture.
+    // The `libc` crate defines `MADV_COLLAPSE` on glibc only; musl and bionic
+    // omit it, and the value is the kernel's on every architecture.
+    #[cfg(target_env = "gnu")]
+    assert!(sys::MADV_COLLAPSE == libc::MADV_COLLAPSE);
+    #[cfg(not(target_env = "gnu"))]
     assert!(sys::MADV_COLLAPSE == 25);
     assert!(sys::MPOL_PREFERRED == libc::MPOL_PREFERRED as sys::c_ulong);
     assert!(sys::O_RDONLY == libc::O_RDONLY);
-    #[cfg(target_os = "linux")]
     assert!(sys::O_CLOEXEC == libc::O_CLOEXEC);
     assert!(sys::R_OK == libc::R_OK);
-    assert!(sys::CLOCK_MONOTONIC == libc::CLOCK_MONOTONIC as c_int);
+    assert!(sys::CLOCK_MONOTONIC == libc::CLOCK_MONOTONIC);
     #[cfg(target_os = "linux")]
     assert!(sys::GRND_NONBLOCK == libc::GRND_NONBLOCK);
     assert!(sys::RUSAGE_SELF == libc::RUSAGE_SELF);

@@ -7,7 +7,9 @@ use core::mem::{align_of, offset_of, size_of};
 use windows_sys::Win32::Foundation as foundation;
 use windows_sys::Win32::Security::Cryptography as cryptography;
 use windows_sys::Win32::System::Console as console;
+use windows_sys::Win32::System::Diagnostics::Debug as debug;
 use windows_sys::Win32::System::Kernel as kernel;
+use windows_sys::Win32::System::LibraryLoader as library_loader;
 use windows_sys::Win32::System::Memory as memory;
 use windows_sys::Win32::System::ProcessStatus as process_status;
 use windows_sys::Win32::System::SystemInformation as system_information;
@@ -37,6 +39,17 @@ const _: () = {
     assert!(sys::DLL_PROCESS_DETACH == system_services::DLL_PROCESS_DETACH);
     assert!(sys::DLL_PROCESS_ATTACH == system_services::DLL_PROCESS_ATTACH);
     assert!(sys::DLL_THREAD_DETACH == system_services::DLL_THREAD_DETACH);
+    assert!(sys::IMAGE_DOS_SIGNATURE == system_services::IMAGE_DOS_SIGNATURE);
+    assert!(sys::IMAGE_NT_SIGNATURE == system_services::IMAGE_NT_SIGNATURE);
+    assert!(sys::IMAGE_FILE_DLL == debug::IMAGE_FILE_DLL);
+    assert!(
+        sys::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+            == library_loader::GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+    );
+    assert!(
+        sys::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+            == library_loader::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+    );
 
     assert!(size_of::<sys::BOOL>() == size_of::<windows_sys::core::BOOL>());
     assert!(size_of::<sys::HANDLE>() == size_of::<foundation::HANDLE>());
@@ -112,10 +125,13 @@ const _: () = {
     );
 };
 
-// The offsets `tls::windows_teb` reads, against the system's `TEB`.
+// The offsets `tls::windows_teb` and `is_in_threadpool` read, against the system's `TEB`.
 const _: () = {
     assert!(sys::TEB_TLS_SLOTS == core::mem::offset_of!(threading::TEB, TlsSlots));
     assert!(sys::TEB_TLS_EXPANSION_SLOTS == core::mem::offset_of!(threading::TEB, TlsExpansionSlots));
+    // `ThreadPoolData` is omitted from WinSDK's public `TEB` declaration and
+    // sits one pointer immediately before `TlsExpansionSlots`.
+    assert!(sys::TEB_THREAD_POOL_DATA + size_of::<usize>() == sys::TEB_TLS_EXPANSION_SLOTS);
     // The direct slots end before the expansion pointer begins.
     assert!(
         sys::TEB_TLS_SLOTS + sys::TLS_DIRECT_SLOTS as usize * size_of::<usize>()

@@ -132,15 +132,15 @@ expectations, sealing, blanket impl coherence, and object-safety decisions.
   when the raw process-info API reports zero; `page_faults()` returns a direct
   count because zero is a valid observed count.
 - `AllocError`: `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `Display`, and
-  `std::error::Error` when `std` is enabled.
+  `core::error::Error`.
 - `LayoutError`: `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `Display`, and
-  `std::error::Error` when `std` is enabled.
+  `core::error::Error`.
 - `ResizeError`, `ResizeErrorKind`, `HeapError`, `OptionError`, and
   `StatsError`: typed failure states for safe allocation, heap, option, and
-  stats APIs; implement `Display` and `std::error::Error` when `std` is enabled
-  where owned allocation preservation permits.
+  stats APIs; implement `Display` and `core::error::Error` where owned
+  allocation preservation permits.
 - `TryAllocError`: `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `Display`, and
-  `std::error::Error` when `std` is enabled.
+  `core::error::Error`.
 
 ## Public Enum Exhaustiveness
 

@@ -37,7 +37,6 @@ pub(crate) type pthread_key_t = core::ffi::c_uint;
 pub(crate) type pthread_key_t = c_int;
 
 // Kernel: errno.
-#[cfg(target_os = "linux")]
 pub(crate) const EINTR: c_int = 4;
 pub(crate) const EAGAIN: c_int = 11;
 pub(crate) const ENOMEM: c_int = 12;
@@ -67,10 +66,10 @@ pub(crate) const MPOL_PREFERRED: c_ulong = 1;
 
 // Kernel: files, clocks, entropy, resource usage.
 pub(crate) const O_RDONLY: c_int = 0;
-#[cfg(target_os = "linux")]
 pub(crate) const O_CLOEXEC: c_int = 0x80000;
 pub(crate) const R_OK: c_int = 4;
-pub(crate) const CLOCK_MONOTONIC: c_int = 1;
+pub(crate) type clockid_t = c_int;
+pub(crate) const CLOCK_MONOTONIC: clockid_t = 1;
 #[cfg(target_os = "linux")]
 pub(crate) const GRND_NONBLOCK: core::ffi::c_uint = 1;
 pub(crate) const RUSAGE_SELF: c_int = 0;
@@ -187,7 +186,7 @@ unsafe extern "C" {
     pub(crate) fn sysconf(name: c_int) -> c_long;
     pub(crate) fn pathconf(path: *const c_char, name: c_int) -> c_long;
     pub(crate) fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
-    pub(crate) fn clock_gettime(clk_id: c_int, tp: *mut timespec) -> c_int;
+    pub(crate) fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> c_int;
     pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
     pub(crate) fn sched_yield() -> c_int;
     pub(crate) fn syscall(num: c_long, ...) -> c_long;

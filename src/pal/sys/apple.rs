@@ -18,6 +18,7 @@ pub(crate) type ssize_t = isize;
 pub type c_wchar = i32;
 pub(crate) type pthread_key_t = c_ulong;
 
+pub(crate) const EINTR: c_int = 4;
 pub(crate) const EAGAIN: c_int = 35;
 pub(crate) const ENOMEM: c_int = 12;
 pub(crate) const EFAULT: c_int = 14;
@@ -36,7 +37,8 @@ pub(crate) const MADV_FREE: c_int = 5;
 pub(crate) const MADV_FREE_REUSABLE: c_int = 7;
 pub(crate) const MADV_FREE_REUSE: c_int = 8;
 
-pub(crate) const CLOCK_MONOTONIC: c_int = 6;
+pub(crate) type clockid_t = core::ffi::c_uint;
+pub(crate) const CLOCK_MONOTONIC: clockid_t = 6;
 pub(crate) const RUSAGE_SELF: c_int = 0;
 pub(crate) const _SC_PAGESIZE: c_int = 29;
 pub(crate) const _SC_PHYS_PAGES: c_int = 200;
@@ -106,7 +108,7 @@ unsafe extern "C" {
     pub(crate) fn sysconf(name: c_int) -> c_long;
     pub(crate) fn pathconf(path: *const c_char, name: c_int) -> c_long;
     pub(crate) fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
-    pub(crate) fn clock_gettime(clk_id: c_int, tp: *mut timespec) -> c_int;
+    pub(crate) fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> c_int;
     pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
     pub(crate) fn sched_yield() -> c_int;
     pub(crate) fn arc4random_buf(buf: *mut c_void, nbytes: usize);

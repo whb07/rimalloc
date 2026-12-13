@@ -10,6 +10,9 @@ use crate::pal::contract::RawLock;
 #[derive(Debug)]
 pub(crate) struct Lock(sys::SRWLOCK);
 
+// SAFETY: an `SRWLOCK` is an opaque synchronization primitive safe to move
+// across threads when unlocked and shared by reference across threads.
+unsafe impl Send for Lock {}
 // SAFETY: the kernel synchronizes every access to the lock word.
 unsafe impl Sync for Lock {}
 

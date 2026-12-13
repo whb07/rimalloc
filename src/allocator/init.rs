@@ -835,6 +835,28 @@ unsafe fn mi_process_init_inner() {
     }
 }
 
+/// Reseeds `theap_main.random` once using the platform's cryptographic entropy
+/// source as soon as the platform reports it safe to call.
+///
+/// # Safety
+///
+/// Must be called after `mi_process_init_inner()` has initialized `theap_main`.
+pub(crate) unsafe fn _mi_reinit_main_random_if_weak() {
+    if !crate::pal::random_buf_ready() {
+        return;
+    }
+    static MAIN_RANDOM_REINIT: mi_atomic_once_t = mi_atomic_once_s::new();
+    if let Some(_once) =
+        unsafe { mi_atomic_do_once_enter(ptr::addr_of!(MAIN_RANDOM_REINIT).cast_mut()) }
+    {
+        // SAFETY: `MAIN_RANDOM_REINIT` serializes the one reseed of the main
+        // thread heap's random state.
+        unsafe {
+            crate::random::_mi_random_reinit_if_weak(ptr::addr_of_mut!(theap_main.random));
+        }
+    }
+}
+
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
     OS_PRELOADING.store(false, Ordering::Relaxed);
@@ -858,16 +880,8 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
     {
         unsafe { _mi_fputs(None, ptr::null_mut(), ptr::null(), msg) };
     }
-    static MAIN_RANDOM_REINIT: mi_atomic_once_t = mi_atomic_once_s::new();
-    if let Some(_once) =
-        unsafe { mi_atomic_do_once_enter(ptr::addr_of!(MAIN_RANDOM_REINIT).cast_mut()) }
-    {
-        // SAFETY: `MAIN_RANDOM_REINIT` serializes the one reseed of the main
-        // thread heap's random state.
-        unsafe {
-            crate::random::_mi_random_reinit_if_weak(ptr::addr_of_mut!(theap_main.random));
-        }
-    }
+    // SAFETY: `mi_process_init_inner()` initialized `theap_main` above.
+    unsafe { _mi_reinit_main_random_if_weak() };
     // Registered after initialization: registration may allocate.
     // On macOS interposition builds, libmalloc drives fork quiescence in
     // subsystem order through `mi_introspection.{force_lock,force_unlock,reinit_lock}`
@@ -912,9 +926,10 @@ pub unsafe extern "C" fn mi_process_done() {
     }
 
     unsafe {
+        let destroy_on_exit = mi_option_is_enabled(mi_option_t::mi_option_destroy_on_exit);
         crate::allocator::threadlocal::_mi_thread_locals_done();
-        crate::prim::_mi_prim_thread_done_auto_done();
-        if mi_option_is_enabled(mi_option_t::mi_option_destroy_on_exit) {
+        if destroy_on_exit {
+            crate::prim::_mi_prim_thread_done_auto_done();
             subproc::unsafe_destroy_all();
         } else {
             crate::allocator::stats::mi_heap_stats_merge_to_subproc(mi_heap_main());
@@ -928,7 +943,12 @@ pub unsafe extern "C" fn mi_process_done() {
                 ptr::null_mut(),
             );
         }
-        crate::pal::tls_process_done();
+        // Only release process-wide TLS keys/indices when the caller opted into
+        // destructive teardown; during normal exit detached threads and later
+        // destructors may still invoke the allocator.
+        if destroy_on_exit {
+            crate::pal::tls_process_done();
+        }
         _mi_allocator_done();
         OS_PRELOADING.store(true, Ordering::Relaxed);
     }

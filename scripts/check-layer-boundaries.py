@@ -40,7 +40,7 @@ BACKEND_MODULES = {
     "os",
     "page",
     "page_map",
-    "platform",
+    "pal",
     "prim",
     "raw",
     "static_c",
@@ -50,7 +50,7 @@ BACKEND_MODULES = {
     "types",
 }
 
-OWNING_BACKEND_ROOTS = {"allocator", "ffi", "internal", "platform", "raw"}
+OWNING_BACKEND_ROOTS = {"allocator", "ffi", "internal", "pal", "raw"}
 
 
 def require(condition: bool, message: str) -> None:

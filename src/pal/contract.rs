@@ -193,6 +193,13 @@ pub(crate) trait Services {
         None
     }
 
+    /// False while a system loader lock makes [`Services::random_buf`] unsafe
+    /// to call yet, so process init defers one-time reseeding until after
+    /// loader attach finishes.
+    fn random_buf_ready() -> bool {
+        true
+    }
+
     /// Fills `buf` with entropy. On `false` the core uses its weak seed.
     unsafe fn random_buf(_buf: *mut c_void, _buf_len: usize) -> bool {
         false

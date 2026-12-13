@@ -35,7 +35,7 @@ fn exercise() -> bool {
     let Ok(allocation) = Allocation::zeroed(layout) else {
         return false;
     };
-    if allocation.len() != 64 {
+    if allocation.len() != 64 || !allocation.as_bytes().iter().all(|&byte| byte == 0) {
         return false;
     }
     drop(allocation);

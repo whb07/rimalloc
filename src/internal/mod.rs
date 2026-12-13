@@ -348,8 +348,7 @@ pub(crate) unsafe fn _mi_theap_get_free_small_page_typed(
 /// # Safety
 /// The page map must be initialized and remain live for the returned load.
 /// `idx` must also be below the active runtime page-map count and identify a
-/// committed top-level slot, as established by a registered range or an
-/// address below `mi_page_map_max_address`.
+/// committed top-level slot.
 #[inline]
 pub unsafe fn _mi_page_map_at(idx: crate::core_types::PageMapPrimaryIndex) -> mi_submap_t {
     unsafe {
@@ -385,20 +384,13 @@ pub unsafe fn _mi_unchecked_ptr_page(p: *const c_void) -> *mut mi_page_t {
 }
 
 /// # Safety
-/// `p` must be a pointer in the allocator's page-map domain.
+/// `p` may be null or arbitrary. Concurrent unsafe page-map destruction must be
+/// excluded while this lookup runs.
 #[inline]
 pub unsafe fn _mi_checked_ptr_page(p: *const c_void) -> *mut mi_page_t {
-    unsafe {
-        let Some(location) = crate::core_types::PageMapLocation::from_ptr(p) else {
-            return ptr::null_mut();
-        };
-        let sub = _mi_page_map_at(location.index());
-        if sub.is_null() {
-            ptr::null_mut()
-        } else {
-            _mi_page_map_sub_load(sub, location.sub_index())
-        }
-    }
+    unsafe { crate::allocator::page_map::_mi_safe_ptr_page_registered(p) }
+        .map(|registered| registered.page().as_ptr())
+        .unwrap_or(ptr::null_mut())
 }
 
 /// # Safety

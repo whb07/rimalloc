@@ -178,9 +178,8 @@ Run the target program with the staged interpose cdylib in `LD_PRELOAD`:
 LD_PRELOAD=/path/to/librimalloc-interpose-cdylib.so ./program
 ```
 
-The interpose feature enables the C ABI, malloc-family override exports, the C++
-operator override shim, and the TLS shim required by the optimized Linux
-interposition path.
+The interpose feature enables the C ABI, malloc-family override exports, and
+the C++ operator override shim required by the Linux interposition path.
 
 The focused validation for this mode is:
 

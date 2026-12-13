@@ -64,10 +64,29 @@ impl LazyKey {
                     #[allow(clippy::unnecessary_cast)] // The key's width is the C library's.
                     let created = created as u64;
                     if ok && created < Self::INITIALIZING {
-                        self.key.store(created, Ordering::Release);
-                        return Some(created);
+                        if self
+                            .key
+                            .compare_exchange(
+                                Self::INITIALIZING,
+                                created,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            return Some(created);
+                        }
+                        // SAFETY: `delete()` raced with key creation; drop the
+                        // unpublished key instead of overwriting a newer one.
+                        let _ = unsafe { sys::pthread_key_delete(created as sys::pthread_key_t) };
+                        continue;
                     }
-                    self.key.store(Self::UNINIT, Ordering::Release);
+                    let _ = self.key.compare_exchange(
+                        Self::INITIALIZING,
+                        Self::UNINIT,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                     return None;
                 }
                 continue;
@@ -91,5 +110,14 @@ impl LazyKey {
         };
         // SAFETY: `key` is a valid pthread key created by `ensure_key`.
         let _ = unsafe { sys::pthread_setspecific(key as sys::pthread_key_t, value) };
+    }
+
+    /// Releases the underlying `pthread` key at process/library teardown.
+    pub(super) fn delete(&self) {
+        let key = self.key.swap(Self::UNINIT, Ordering::AcqRel);
+        if key < Self::INITIALIZING {
+            // SAFETY: `key` came from `pthread_key_create` and is deleted once.
+            let _ = unsafe { sys::pthread_key_delete(key as sys::pthread_key_t) };
+        }
     }
 }

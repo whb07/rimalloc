@@ -536,7 +536,7 @@ def main() -> int:
         f"ok: public API inventory covers {len(actual_root)} crate-root items "
         f"{len(actual_raw)} default raw facade modules, and "
         f"{len(actual_default_macros)} default macros / "
-        f"{len(actual_macros)} Tier R c-header-macros feature macros"
+        f"{len(C_HEADER_MACROS)} Tier R c-header-macros feature macros"
     )
     return 0
 

@@ -1663,7 +1663,7 @@ mod tests {
             // Addresses outside the heap are only accepted where the page
             // lookup is checked. Other release builds require an allocator
             // pointer, as C does, and fault on anything else.
-            if MI_DEBUG != 0 || cfg!(feature = "secure") || cfg!(target_vendor = "apple") {
+            if MI_DEBUG != 0 || cfg!(feature = "secure") || crate::prim::HAS_FOREIGN_POINTERS {
                 let mut aligned_non_heap = 0usize;
                 assert!(matches!(
                     mi_validate_pointer(

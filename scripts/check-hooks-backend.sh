@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # PAL_SPEC.md gate G10: the no-OS backend, forced on this host with
 # `--cfg mi_pal="hooks"`, passes the library's unit tests on a page-allocator
-# embedder and the two embedder integration tests (page allocator, and a fixed
-# region with a non-zero address base).
+# embedder and the five embedder integration tests (page allocator, fixed
+# regions, edge cases, context reuse, and main-heap ownership).
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd_repo_root

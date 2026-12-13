@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile matrix gate for PAL_SPEC.md (G1 and G2).
 
-Each row names a target, a feature set and what `cargo check --lib` must do:
+Each row names a target, a feature set and what `cargo build --lib` must do:
 
 - `required`: the build must succeed.
 - `expected-fail`: the build is known broken and must still fail. A row that

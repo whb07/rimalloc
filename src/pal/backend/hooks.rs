@@ -79,8 +79,9 @@ fn address_span() -> usize {
 }
 
 const OS_ALLOC_UNKNOWN: u8 = 0;
-const OS_ALLOC_PRESENT: u8 = 1;
-const OS_ALLOC_ABSENT: u8 = 2;
+const OS_ALLOC_PROBING: u8 = 1;
+const OS_ALLOC_PRESENT: u8 = 2;
+const OS_ALLOC_ABSENT: u8 = 3;
 
 static OS_ALLOC: AtomicU8 = AtomicU8::new(OS_ALLOC_UNKNOWN);
 
@@ -88,31 +89,44 @@ static OS_ALLOC: AtomicU8 = AtomicU8::new(OS_ALLOC_UNKNOWN);
 /// for one page, once; without a page allocator the allocator serves only
 /// from donated regions.
 fn has_os_alloc() -> bool {
-    match OS_ALLOC.load(Ordering::Acquire) {
-        OS_ALLOC_PRESENT => true,
-        OS_ALLOC_ABSENT => false,
-        _ => {
-            let page = config().page_size;
-            // SAFETY: `set_platform!` defines these symbols; the probe page is
-            // returned unused.
-            let present = unsafe {
-                match platform::__rimalloc_hooks_v1_os_alloc(page, page) {
-                    Some(allocation) => {
-                        platform::__rimalloc_hooks_v1_os_free(allocation.ptr, page);
-                        true
-                    }
-                    None => false,
+    loop {
+        match OS_ALLOC.load(Ordering::Acquire) {
+            OS_ALLOC_PRESENT => return true,
+            OS_ALLOC_ABSENT => return false,
+            OS_ALLOC_UNKNOWN => {
+                if OS_ALLOC
+                    .compare_exchange(
+                        OS_ALLOC_UNKNOWN,
+                        OS_ALLOC_PROBING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    let page = config().page_size;
+                    // SAFETY: `set_platform!` defines these symbols; the probe
+                    // page is returned unused.
+                    let present = unsafe {
+                        match platform::__rimalloc_hooks_v1_os_alloc(page, page) {
+                            Some(allocation) => {
+                                platform::__rimalloc_hooks_v1_os_free(allocation.ptr, page);
+                                true
+                            }
+                            None => false,
+                        }
+                    };
+                    OS_ALLOC.store(
+                        if present {
+                            OS_ALLOC_PRESENT
+                        } else {
+                            OS_ALLOC_ABSENT
+                        },
+                        Ordering::Release,
+                    );
+                    return present;
                 }
-            };
-            OS_ALLOC.store(
-                if present {
-                    OS_ALLOC_PRESENT
-                } else {
-                    OS_ALLOC_ABSENT
-                },
-                Ordering::Release,
-            );
-            present
+            }
+            _ => relax(),
         }
     }
 }
@@ -205,7 +219,9 @@ impl contract::Memory for Os {
             carved
         } else if has_os_alloc() {
             // SAFETY: `set_platform!` defines this symbol from `Platform::os_alloc`.
-            match unsafe { platform::__rimalloc_hooks_v1_os_alloc(size, try_alignment.max(1)) } {
+            match unsafe {
+                platform::__rimalloc_hooks_v1_os_alloc(size, try_alignment.max(config().page_size))
+            } {
                 Some(allocation) => (allocation.ptr.as_ptr().cast::<c_void>(), allocation.is_zero),
                 None => (ptr::null_mut(), false),
             }
@@ -382,10 +398,12 @@ pub mod api {
     /// 2. The returned address does not change during a single allocator call.
     ///    A kernel that uses per-CPU contexts must not migrate, or preempt onto
     ///    the same context, in the middle of a call.
-    /// 3. [`thread_exit`] is called on a thread that has allocated before its
-    ///    context is freed or reused. The context's address is the thread id:
-    ///    reusing it without `thread_exit` makes a new thread impersonate the
-    ///    old one's page ownership, which is memory-unsafe, not just a leak.
+    /// 3. [`thread_exit`] is called on any thread that has invoked an allocator
+    ///    or `hooks` function (including [`init`] and [`add_region`], which
+    ///    may attach the static thread heap) before its context is freed or
+    ///    reused. The context's address is the thread id: reusing it without
+    ///    `thread_exit` makes a new thread impersonate the old one's page
+    ///    ownership, which is memory-unsafe, not just a leak.
     /// 4. The allocator is not re-entrant, and it takes locks. Code that can
     ///    interrupt an allocator call, such as an interrupt handler, must not
     ///    call the allocator at all, not even to free, and not even on a
@@ -396,6 +414,10 @@ pub mod api {
     ///    allocator until it is passed to [`os_free`](Platform::os_free) (or,
     ///    for a donated region, forever), reports `is_zero` truthfully, and
     ///    lies within `[ADDRESS_BASE, ADDRESS_BASE + 2^VIRTUAL_ADDRESS_BITS)`.
+    ///    Every range returned by [`os_alloc`](Platform::os_alloc) must also
+    ///    be aligned to at least [`PAGE_SIZE`](Platform::PAGE_SIZE) (returning
+    ///    a less aligned range than requested is only valid when
+    ///    `align > PAGE_SIZE`).
     /// 6. No method allocates from this allocator, and no method unwinds.
     /// 7. A thread waiting in [`relax`](Platform::relax) lets the thread that
     ///    holds the lock run. The default only spins, which is enough when
@@ -406,8 +428,10 @@ pub mod api {
         /// The calling thread's context.
         fn thread_context() -> NonNull<ThreadContext>;
 
-        /// Allocates `size` bytes of pages, ideally aligned to `align` (a
-        /// power of two); the allocator copes with a less aligned range by
+        /// Allocates `size` bytes of pages, aligned to at least
+        /// [`PAGE_SIZE`](Platform::PAGE_SIZE) and ideally to `align` (a power
+        /// of two, always at least `PAGE_SIZE`); when `align > PAGE_SIZE`, the
+        /// allocator copes with a less aligned (still page-aligned) range by
         /// asking for a larger one. Returning `None` always, as the default
         /// does, selects fixed-region mode: the allocator then serves only
         /// from memory donated with [`add_region`]. The allocator decides
@@ -429,7 +453,8 @@ pub mod api {
         /// start and size.
         unsafe fn os_free(_ptr: NonNull<u8>, _size: usize) {}
 
-        /// The size of a page. A power of two, at least 4096.
+        /// The size of a page. A power of two between 4 KiB and 64 KiB (at
+        /// most 16 KiB when the `secure` feature is enabled).
         const PAGE_SIZE: usize = 4096;
 
         /// The lowest address the allocator manages: for example
@@ -476,10 +501,17 @@ pub mod api {
     #[doc(hidden)]
     #[derive(Debug)]
     pub struct PlatformConfig {
-        pub page_size: usize,
-        pub address_base: usize,
-        pub address_span: usize,
+        pub(crate) page_size: usize,
+        pub(crate) address_base: usize,
+        pub(crate) address_span: usize,
     }
+
+    /// Largest `Platform::PAGE_SIZE` the allocator core supports.
+    const MAX_PAGE_SIZE: usize = if cfg!(feature = "secure") {
+        16 * 1024
+    } else {
+        MI_ARENA_SLICE_ALIGN
+    };
 
     impl PlatformConfig {
         /// Checks the constants of `P` at compile time.
@@ -491,8 +523,10 @@ pub mod api {
         #[must_use]
         pub const fn of<P: Platform>() -> Self {
             assert!(
-                P::PAGE_SIZE.is_power_of_two() && P::PAGE_SIZE >= 4096,
-                "Platform::PAGE_SIZE must be a power of two of at least 4096"
+                P::PAGE_SIZE.is_power_of_two()
+                    && P::PAGE_SIZE >= 4096
+                    && P::PAGE_SIZE <= MAX_PAGE_SIZE,
+                "Platform::PAGE_SIZE must be a power of two between 4096 and 65536 (at most 16384 with `secure`)"
             );
             assert!(
                 P::VIRTUAL_ADDRESS_BITS >= 16 && P::VIRTUAL_ADDRESS_BITS <= MAX_VIRTUAL_ADDRESS_BITS,
@@ -554,7 +588,8 @@ pub mod api {
     /// span (4 MiB at 48 address bits), so a small
     /// [`VIRTUAL_ADDRESS_BITS`](Platform::VIRTUAL_ADDRESS_BITS) leaves more
     /// of the first region usable. If the allocator has no room for another
-    /// region (it takes 160) the call also returns false, and in that one
+    /// arena (it holds 160 arenas, and a donated region larger than 2 GiB
+    /// takes more than one) the call also returns false, and in that one
     /// case the region may already hold page map entries and must not be
     /// reused.
     ///
@@ -563,18 +598,11 @@ pub mod api {
     /// `start..start + len` must satisfy obligation 5 of [`Platform`], and
     /// `is_zero` must be true only if every byte of it is zero.
     pub unsafe fn add_region(start: NonNull<u8>, len: usize, is_zero: bool) -> bool {
-        let begin = start.as_ptr() as usize;
-        let end = match begin.checked_add(len) {
-            Some(end) => end,
-            // The region ends at the top of the address space: its last,
-            // partial slice is left unused.
-            None if begin.checked_add(len - 1).is_some() => usize::MAX & !(MI_ARENA_SLICE_ALIGN - 1),
-            None => return false,
-        };
-        let base = address_base();
-        if begin < base || end - base > address_span() {
+        let Some((begin, end)) =
+            super::region_bounds(start.as_ptr() as usize, len, address_base(), address_span())
+        else {
             return false;
-        }
+        };
         // Needs no memory: without a page allocator the page map waits for
         // the first region.
         init();
@@ -582,12 +610,9 @@ pub mod api {
         REGION_LOCK.lock();
         let fixed_region = !has_os_alloc();
         let arena_end = end & !(MI_ARENA_SLICE_ALIGN - 1);
-        let holds_an_arena = |arena_begin: usize| {
-            arena_begin
-                .checked_next_multiple_of(MI_ARENA_SLICE_ALIGN)
-                .is_some_and(|arena_begin| {
-                    arena_end > arena_begin && arena_end - arena_begin >= MI_ARENA_MIN_SIZE
-                })
+        let aligned_arena_begin = |from: usize| {
+            from.checked_next_multiple_of(MI_ARENA_SLICE_ALIGN)
+                .filter(|&b| arena_end > b && arena_end - b >= MI_ARENA_MIN_SIZE)
         };
         // Refuse a region that is too small before anything is put in it.
         let reserve = if fixed_region {
@@ -596,7 +621,11 @@ pub mod api {
         } else {
             0
         };
-        if !begin.checked_add(reserve).is_some_and(holds_an_arena) {
+        if begin
+            .checked_add(reserve)
+            .and_then(aligned_arena_begin)
+            .is_none()
+        {
             // SAFETY: this thread took the lock above.
             unsafe { REGION_LOCK.unlock() };
             return false;
@@ -623,24 +652,24 @@ pub mod api {
             begin
         };
 
-        let arena_begin = arena_begin.next_multiple_of(MI_ARENA_SLICE_ALIGN);
         let managed = mapped
-            && holds_an_arena(arena_begin)
-            // SAFETY: the caller donates this committed, exclusively owned
-            // range, which the page map now covers. It is pinned: the
-            // allocator never decommits or returns it.
-            && unsafe {
-                crate::allocator::arena::mi_manage_os_memory_ex(
-                    core::ptr::with_exposed_provenance_mut(arena_begin),
-                    arena_end - arena_begin,
-                    true,
-                    true,
-                    is_zero,
-                    -1,
-                    false,
-                    core::ptr::null_mut(),
-                )
-            };
+            && aligned_arena_begin(arena_begin).is_some_and(|arena_begin| {
+                // SAFETY: the caller donates this committed, exclusively owned
+                // range, which the page map now covers. It is pinned: the
+                // allocator never decommits or returns it.
+                unsafe {
+                    crate::allocator::arena::mi_manage_os_memory_ex(
+                        core::ptr::with_exposed_provenance_mut(arena_begin),
+                        arena_end - arena_begin,
+                        true,
+                        true,
+                        is_zero,
+                        -1,
+                        false,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
         // SAFETY: this thread took the lock above.
         unsafe { REGION_LOCK.unlock() };
         managed
@@ -685,15 +714,18 @@ macro_rules! set_platform {
 
             #[unsafe(no_mangle)]
             fn __rimalloc_hooks_v1_os_alloc(
-                size: usize,
-                align: usize,
+                size: ::core::primitive::usize,
+                align: ::core::primitive::usize,
             ) -> ::core::option::Option<$crate::hooks::OsAllocation> {
                 // SAFETY: only the allocator calls this symbol.
                 unsafe { <$platform as $crate::hooks::Platform>::os_alloc(size, align) }
             }
 
             #[unsafe(no_mangle)]
-            fn __rimalloc_hooks_v1_os_free(ptr: ::core::ptr::NonNull<u8>, size: usize) {
+            fn __rimalloc_hooks_v1_os_free(
+                ptr: ::core::ptr::NonNull<::core::primitive::u8>,
+                size: ::core::primitive::usize,
+            ) {
                 // SAFETY: only the allocator calls this symbol, with a range
                 // `os_alloc` returned.
                 unsafe { <$platform as $crate::hooks::Platform>::os_free(ptr, size) }
@@ -705,17 +737,19 @@ macro_rules! set_platform {
             }
 
             #[unsafe(no_mangle)]
-            fn __rimalloc_hooks_v1_clock_ms() -> ::core::option::Option<u64> {
+            fn __rimalloc_hooks_v1_clock_ms() -> ::core::option::Option<::core::primitive::u64> {
                 <$platform as $crate::hooks::Platform>::clock_ms()
             }
 
             #[unsafe(no_mangle)]
-            fn __rimalloc_hooks_v1_entropy(buf: &mut [u8]) -> bool {
+            fn __rimalloc_hooks_v1_entropy(
+                buf: &mut [::core::primitive::u8],
+            ) -> ::core::primitive::bool {
                 <$platform as $crate::hooks::Platform>::entropy(buf)
             }
 
             #[unsafe(no_mangle)]
-            fn __rimalloc_hooks_v1_diagnostic(msg: &[u8]) {
+            fn __rimalloc_hooks_v1_diagnostic(msg: &[::core::primitive::u8]) {
                 <$platform as $crate::hooks::Platform>::diagnostic(msg)
             }
 
@@ -727,7 +761,90 @@ macro_rules! set_platform {
     };
 }
 
+/// Validates `[begin, begin + len)` against `[base, base + span)`, trimming
+/// any trailing sub-slice when a region ends at `2^64`. Returns `None` if the
+/// range wraps, is empty after trimming (`end <= begin`), or leaves the span.
+pub(crate) const fn region_bounds(
+    begin: usize,
+    len: usize,
+    base: usize,
+    span: usize,
+) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+    let end = match begin.checked_add(len) {
+        Some(end) => end,
+        // The region ends at the top of the address space: its last, partial
+        // slice is left unused.
+        None if begin.checked_add(len - 1).is_some() => usize::MAX & !(MI_ARENA_SLICE_ALIGN - 1),
+        None => return None,
+    };
+    if end <= begin || begin < base || end - base > span {
+        return None;
+    }
+    Some((begin, end))
+}
+
 // `crate::set_platform!` cannot name an exported macro from inside the crate
 // that defines it, so the crate's own tests use this alias.
 #[cfg(test)]
 pub(crate) use set_platform as set_platform_in_crate;
+
+#[cfg(test)]
+mod tests {
+    use super::{MI_ARENA_SLICE_ALIGN, region_bounds};
+
+    #[test]
+    fn region_bounds_rejects_top_of_space_sub_slice_without_underflow() {
+        const BASE: usize = 0xffff_8000_0000_0000;
+        const SPAN: usize = 1usize << 47;
+        // Ends at 2^64 with `begin` inside the final 64 KiB slice.
+        assert_eq!(region_bounds(0xffff_ffff_ffff_1000, 0xf000, BASE, SPAN), None);
+        assert_eq!(region_bounds(usize::MAX, 1, BASE, SPAN), None);
+        // Starts before the final 64 KiB slice and reaches 2^64: accepted,
+        // with `end` trimmed to the last whole 64 KiB slice boundary.
+        let top_slice = usize::MAX & !(MI_ARENA_SLICE_ALIGN - 1);
+        assert_eq!(
+            region_bounds(top_slice - MI_ARENA_SLICE_ALIGN, 2 * MI_ARENA_SLICE_ALIGN, BASE, SPAN),
+            Some((top_slice - MI_ARENA_SLICE_ALIGN, top_slice))
+        );
+    }
+
+    #[test]
+    fn prop_region_bounds_invariants() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(0x400E_5001);
+        let spans = [
+            (0usize, 1usize << 47),
+            (0x4000_0000usize, 1usize << 30),
+            (0xffff_8000_0000_0000usize, 1usize << 47),
+        ];
+        for &(base, span) in &spans {
+            for _ in 0..256 {
+                let begin = match rng.gen_range(0..5) {
+                    0 => usize::MAX.wrapping_sub(rng.gen_range(0..=(2 * MI_ARENA_SLICE_ALIGN))),
+                    1 => base.wrapping_add(rng.gen_range(0..=span.min(1 << 32))),
+                    2 => base.wrapping_sub(rng.gen_range(0..=4096)),
+                    _ => rng.r#gen::<usize>(),
+                };
+                let len = match rng.gen_range(0..5) {
+                    0 => 0,
+                    1 => (usize::MAX - begin).wrapping_add(1), // exact wrap to 2^64 if begin > 0
+                    2 => rng.gen_range(1..=(4 * MI_ARENA_SLICE_ALIGN)),
+                    3 => usize::MAX,
+                    _ => rng.r#gen::<usize>(),
+                };
+                if let Some((b, e)) = region_bounds(begin, len, base, span) {
+                    assert_eq!(b, begin);
+                    assert!(e > b, "empty or inverted bounds: {b:#x}..{e:#x}");
+                    assert!(b >= base);
+                    assert!(e - base <= span);
+                    assert!(e - b <= len);
+                }
+            }
+        }
+    }
+}

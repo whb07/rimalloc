@@ -22,7 +22,6 @@ mod tls;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
-use crate::internal::{MI_DEBUG, MI_SECURE};
 use crate::os::_mi_os_page_size_typed;
 use crate::pal::contract::{self, mi_os_mem_config_t};
 use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
@@ -115,16 +114,10 @@ impl contract::Memory for Os {
 
     unsafe fn decommit(start: *mut c_void, size: usize, needs_recommit: *mut bool) -> c_int {
         unsafe {
-            let err = posix::madvise(start, size, sys::MADV_DONTNEED);
-            if !needs_recommit.is_null() {
-                if MI_DEBUG == 0 && MI_SECURE <= 2 {
-                    *needs_recommit = false;
-                } else {
-                    *needs_recommit = true;
-                    let _ = posix::mprotect(start, size, sys::PROT_NONE);
-                }
-            }
-            err
+            // FreeBSD's `MADV_DONTNEED` preserves page contents and swaps them
+            // out under pressure; `MADV_FREE` discards anonymous pages.
+            let err = posix::madvise_retry_eagain(start, size, sys::MADV_FREE);
+            posix::finish_decommit(start, size, err, needs_recommit)
         }
     }
 

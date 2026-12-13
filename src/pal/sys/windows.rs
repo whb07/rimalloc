@@ -5,6 +5,7 @@
 // Win32 spells its names this way.
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 #![allow(clippy::upper_case_acronyms)]
+#![cfg_attr(miri, allow(dead_code))]
 
 use core::ffi::{c_char, c_int, c_void};
 
@@ -44,6 +45,12 @@ pub(crate) const MAX_PATH: usize = 260;
 pub(crate) const DLL_PROCESS_DETACH: DWORD = 0;
 pub(crate) const DLL_PROCESS_ATTACH: DWORD = 1;
 pub(crate) const DLL_THREAD_DETACH: DWORD = 3;
+
+pub(crate) const IMAGE_DOS_SIGNATURE: u16 = 0x5a4d;
+pub(crate) const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550;
+pub(crate) const IMAGE_FILE_DLL: u16 = 0x2000;
+pub(crate) const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: DWORD = 0x0000_0002;
+pub(crate) const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: DWORD = 0x0000_0004;
 
 /// Offsets into the thread environment block, the same on x64 and ARM64:
 /// `TlsSlots[64]` and the pointer to the 1024 expansion slots.
@@ -123,6 +130,12 @@ pub(crate) struct SRWLOCK {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub(crate) fn GetLastError() -> DWORD;
+    pub(crate) fn SetLastError(err: DWORD);
+    pub(crate) fn GetModuleHandleExA(
+        flags: DWORD,
+        module_name: *const c_char,
+        module: *mut *mut c_void,
+    ) -> BOOL;
     pub(crate) fn GetSystemInfo(info: *mut SYSTEM_INFO);
     pub(crate) fn GetPhysicallyInstalledSystemMemory(total_kib: *mut u64) -> BOOL;
 
@@ -213,6 +226,12 @@ unsafe extern "system" {
 unsafe extern "C" {
     /// The C runtime's `getenv`, for the C `mi_dupenv_s`.
     pub(crate) fn getenv(name: *const c_char) -> *mut c_char;
+    /// UCRT standard streams (`1` = `stdout`, `2` = `stderr`).
+    pub(crate) fn __acrt_iob_func(index: u32) -> *mut c_void;
+    /// UCRT thread-local `errno` slot.
+    pub(crate) fn _errno() -> *mut c_int;
+    /// Registers a process-exit callback in the current module's CRT table.
+    pub(crate) fn atexit(func: extern "C" fn()) -> c_int;
 
     /// The image's TLS directory. Referring to it makes the linker emit the
     /// directory, without which the loader runs no TLS callbacks.

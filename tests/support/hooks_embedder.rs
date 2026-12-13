@@ -61,6 +61,10 @@ pub fn thread_context() -> NonNull<ThreadContext> {
 
 /// `size` bytes of fresh pages aligned to `align`.
 pub fn os_alloc(size: usize, align: usize) -> Option<OsAllocation> {
+    assert!(
+        align >= 4096 && align.is_power_of_two(),
+        "os_alloc must receive a power-of-two alignment of at least Platform::PAGE_SIZE (got {align})"
+    );
     let page = page_size();
     let align = align.max(page);
     let reserve = size.checked_add(align)?;

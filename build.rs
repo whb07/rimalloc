@@ -128,14 +128,18 @@ fn compile_cxx_new_shim(fast_new: bool) {
 fn target_compiler(tool_env: &str, default: &str) -> Command {
     let target = required_env("TARGET");
     let host = required_env("HOST");
-    let target_macos = required_env("CARGO_CFG_TARGET_OS") == "macos";
+    let target_os = required_env("CARGO_CFG_TARGET_OS");
+    let target_macos = target_os == "macos";
     let target_tool_env = format!("{tool_env}_{}", target.replace('-', "_"));
     println!("cargo:rerun-if-env-changed={target_tool_env}");
     let tool = env::var_os(&target_tool_env).or_else(|| env::var_os(tool_env));
     let same_arch = target.split('-').next() == host.split('-').next();
     let default_reaches_target = target == host
         || (target_macos && host.ends_with("-apple-darwin"))
-        || (same_arch && target.contains("-linux-") && host.contains("-linux-"));
+        || (same_arch
+            && target_os == "linux"
+            && host.contains("-linux-")
+            && !host.ends_with("-android"));
     let mut compiler = match tool {
         Some(tool) => Command::new(tool),
         None if default_reaches_target => Command::new(default),
@@ -323,10 +327,6 @@ fn link_linux_cdylib_exports(interpose: bool, cxx_shim_linked: bool) {
     );
 }
 
-fn target_supports_cxx_shim(target_os: &str) -> bool {
-    !matches!(target_os, "emscripten" | "wasi")
-}
-
 fn feature_enabled(name: &str) -> bool {
     env::var_os(format!("CARGO_FEATURE_{name}")).is_some()
 }
@@ -370,6 +370,9 @@ fn main() {
         && profile == "release"
         && target_arch == "x86_64"
         && interpose
+        && env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none()
+        && env::var_os("CARGO_CFG_MI_SANITIZER_RUNTIME").is_none()
+        && env::var_os("CARGO_FEATURE_BENCH_DIAGNOSTICS").is_none()
         && env::var_os("CARGO_FEATURE_SECURE").is_none()
         && env::var_os("CARGO_FEATURE_GUARDED").is_none()
         && env::var_os("CARGO_FEATURE_TRACK_VALGRIND").is_none()
@@ -388,6 +391,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TRACK_ASAN");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SECURE");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_GUARDED");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BENCH_DIAGNOSTICS");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_DEBUG_ASSERTIONS");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_MI_SANITIZER_RUNTIME");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_MI_PAL");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=CXX");
@@ -403,13 +409,10 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mi_pal, values(\"hooks\"))");
     println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
 
-    let cxx_shim_linked =
-        cxx_overrides && !apple && target_os != "windows" && target_supports_cxx_shim(&target_os);
+    let cxx_shim_linked = cxx_overrides && !apple && target_os != "windows";
     if cxx_shim_linked {
         println!("cargo:rustc-cfg=mi_cxx_shim_linked");
         compile_cxx_new_shim(default_fast_override);
-    } else if cxx_overrides && !apple && target_os != "windows" {
-        println!("cargo:warning=skipping C++ new/delete shim on unsupported target_os={target_os}");
     }
     if target_os == "linux" {
         if c_abi {

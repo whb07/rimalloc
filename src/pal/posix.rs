@@ -5,9 +5,10 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::mem::MaybeUninit;
 use core::ptr;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use super::sys;
+use crate::internal::{MI_DEBUG, MI_SECURE};
 use crate::os::_mi_os_get_aligned_hint;
 use crate::pal::contract::mi_os_mem_config_t;
 use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
@@ -172,6 +173,41 @@ pub(crate) unsafe fn protect(start: *mut c_void, size: usize, protect: bool) -> 
     unsafe { mprotect(start, size, prot) }
 }
 
+/// Completes a Unix `decommit` after the backend's `madvise` call: reports
+/// whether the caller must recommit and, in debug or high-secure builds,
+/// guards successfully decommitted pages with `PROT_NONE`.
+///
+/// # Safety
+///
+/// `start..start + size` must be a range the backend mapped. `needs_recommit`,
+/// when non-null, must be writable.
+#[inline]
+pub(crate) unsafe fn finish_decommit(
+    start: *mut c_void,
+    size: usize,
+    err: c_int,
+    needs_recommit: *mut bool,
+) -> c_int {
+    if !needs_recommit.is_null() {
+        if err != 0 || (MI_DEBUG == 0 && MI_SECURE <= 2) {
+            unsafe { *needs_recommit = false };
+        } else {
+            unsafe { *needs_recommit = true };
+            let _ = unsafe { mprotect(start, size, sys::PROT_NONE) };
+        }
+    }
+    err
+}
+
+#[inline]
+pub(crate) unsafe fn madvise_retry_eagain(start: *mut c_void, size: usize, advice: c_int) -> c_int {
+    let mut err = unsafe { madvise(start, size, advice) };
+    while err == sys::EAGAIN {
+        err = unsafe { madvise(start, size, advice) };
+    }
+    err
+}
+
 /// `MADV_FREE`, falling back for good to `MADV_DONTNEED` on a kernel without
 /// it.
 ///
@@ -181,17 +217,13 @@ pub(crate) unsafe fn protect(start: *mut c_void, size: usize, protect: bool) -> 
 #[inline]
 pub(crate) unsafe fn reset(start: *mut c_void, size: usize) -> c_int {
     static ADVICE: AtomicI32 = AtomicI32::new(sys::MADV_FREE);
-    let mut advice = ADVICE.load(Ordering::Relaxed);
-    if advice == 0 {
-        advice = sys::MADV_DONTNEED;
-    }
-    let mut err = unsafe { madvise(start, size, advice) };
-    while err == sys::EAGAIN {
-        err = unsafe { madvise(start, size, advice) };
-    }
+    let advice = ADVICE.load(Ordering::Relaxed);
+    let mut err = unsafe { madvise_retry_eagain(start, size, advice) };
     if err == sys::EINVAL && advice == sys::MADV_FREE {
-        ADVICE.store(sys::MADV_DONTNEED, Ordering::Release);
-        err = unsafe { madvise(start, size, sys::MADV_DONTNEED) };
+        err = unsafe { madvise_retry_eagain(start, size, sys::MADV_DONTNEED) };
+        if err == 0 {
+            ADVICE.store(sys::MADV_DONTNEED, Ordering::Release);
+        }
     }
     err
 }
@@ -243,6 +275,7 @@ pub(crate) unsafe fn out_stderr(msg: *const c_char) {
     if msg.is_null() {
         return;
     }
+    let saved_errno = last_errno();
     let bytes = unsafe { CStr::from_ptr(msg) }.to_bytes();
     let mut written = 0usize;
     while written < bytes.len() {
@@ -253,11 +286,18 @@ pub(crate) unsafe fn out_stderr(msg: *const c_char) {
                 bytes.len() - written,
             )
         };
-        if n <= 0 {
-            return;
+        if n < 0 {
+            if last_errno() == sys::EINTR {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
         }
         written += n as usize;
     }
+    set_errno(saved_errno);
 }
 
 /// Looks `name` up in the environment block directly, case-insensitively: the
@@ -295,10 +335,10 @@ pub(crate) unsafe fn getenv(name: *const c_char, result: *mut c_char, result_siz
     false
 }
 
-const PTHREAD_KEY_INVALID: sys::pthread_key_t = sys::pthread_key_t::MAX;
+const PTHREAD_KEY_INVALID: u64 = u64::MAX;
 
 /// The key whose destructor runs `_mi_thread_done` for an exiting thread.
-static mut THREAD_EXIT_KEY: sys::pthread_key_t = PTHREAD_KEY_INVALID;
+static THREAD_EXIT_KEY: AtomicU64 = AtomicU64::new(PTHREAD_KEY_INVALID);
 
 unsafe extern "C" fn thread_exit_destructor(value: *mut c_void) {
     if !value.is_null() {
@@ -312,22 +352,30 @@ unsafe extern "C" fn thread_exit_destructor(value: *mut c_void) {
 #[inline]
 pub(crate) unsafe fn exit_hook_install() {
     unsafe {
-        crate::internal::mi_assert_internal!(THREAD_EXIT_KEY == PTHREAD_KEY_INVALID);
-        let _ = sys::pthread_key_create(&raw mut THREAD_EXIT_KEY, Some(thread_exit_destructor));
+        crate::internal::mi_assert_internal!(
+            THREAD_EXIT_KEY.load(Ordering::Acquire) == PTHREAD_KEY_INVALID
+        );
+        let mut created: sys::pthread_key_t = 0;
+        if sys::pthread_key_create(&raw mut created, Some(thread_exit_destructor)) == 0 {
+            #[allow(clippy::unnecessary_cast)]
+            let created = created as u64;
+            if created != PTHREAD_KEY_INVALID {
+                THREAD_EXIT_KEY.store(created, Ordering::Release);
+            }
+        }
     }
 }
 
 /// # Safety
 ///
-/// Must be called during process teardown, with no other thread arming the
-/// hook.
+/// Must be called during process teardown.
 #[inline]
 pub(crate) unsafe fn exit_hook_remove() {
-    unsafe {
-        if THREAD_EXIT_KEY != PTHREAD_KEY_INVALID {
-            let _ = sys::pthread_key_delete(THREAD_EXIT_KEY);
-            THREAD_EXIT_KEY = PTHREAD_KEY_INVALID;
-        }
+    let key = THREAD_EXIT_KEY.swap(PTHREAD_KEY_INVALID, Ordering::AcqRel);
+    if key != PTHREAD_KEY_INVALID {
+        // SAFETY: `key` came from `pthread_key_create` and is invalidated
+        // before deletion so concurrent threads cannot arm a deleted key.
+        let _ = unsafe { sys::pthread_key_delete(key as sys::pthread_key_t) };
     }
 }
 
@@ -337,17 +385,16 @@ pub(crate) unsafe fn exit_hook_remove() {
 /// thread exits or re-arms the hook.
 #[inline]
 pub(crate) unsafe fn exit_hook_arm(theap: *mut mi_theap_t) {
-    unsafe {
-        if THREAD_EXIT_KEY != PTHREAD_KEY_INVALID {
-            let _ = sys::pthread_setspecific(THREAD_EXIT_KEY, theap.cast::<c_void>());
-        }
+    let key = THREAD_EXIT_KEY.load(Ordering::Acquire);
+    if key != PTHREAD_KEY_INVALID {
+        // SAFETY: `key` was published by `exit_hook_install`.
+        let _ = unsafe { sys::pthread_setspecific(key as sys::pthread_key_t, theap.cast::<c_void>()) };
     }
 }
 
 #[cfg(all(test, not(miri)))]
 pub(crate) fn thread_exit_key() -> sys::pthread_key_t {
-    // SAFETY: reads the key by value.
-    unsafe { THREAD_EXIT_KEY }
+    THREAD_EXIT_KEY.load(Ordering::Acquire) as sys::pthread_key_t
 }
 
 #[inline]

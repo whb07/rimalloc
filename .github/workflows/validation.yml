@@ -15,8 +15,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.92.0
       - name: Formatting
         run: scripts/check-fmt.sh
-      - name: Test std surface
-        run: cargo test --quiet --features std
+      - name: Test default and std surfaces
+        run: |
+          cargo test --quiet --no-default-features
+          cargo test --quiet --features std
+      - name: Documentation and doctests
+        run: scripts/check-docs.sh
       - name: Install cargo-hack
         run: cargo install cargo-hack --locked
       - name: Install the freestanding targets of the feature matrix
@@ -101,6 +105,8 @@ jobs:
         run: cargo test --release --features std --lib --tests
       - name: Optimized tests with the promoted malloc zone
         run: cargo test --release --features std,interpose --lib --tests
+      - name: A no_std binary links the crate on macOS
+        run: scripts/check-no-std-consumer.sh
       - name: DYLD interposition with native C and C++ consumers
         run: scripts/check-macos-interpose.py
       - name: C header layout parity
@@ -149,6 +155,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.92.0
       - name: Unit tests and both embedder modes on the hooks backend
         run: scripts/check-hooks-backend.sh
+      - name: Hooks rustdoc and intra-doc links
+        env:
+          RUSTDOCFLAGS: --cfg mi_pal="hooks" -D warnings
+        run: cargo doc --no-deps --no-default-features --target-dir target/hooks-doc
 
   windows:
     name: Windows smoke validation

@@ -56,6 +56,11 @@ mod unix_bootstrap {
     }
 
     #[cfg(not(mi_sanitizer_runtime))]
+    static BOOTSTRAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(mi_sanitizer_runtime)]
+    static mut BOOTSTRAP_COUNT: usize = 0;
+
+    #[cfg(not(mi_sanitizer_runtime))]
     static BOOTSTRAP_PTRS: [AtomicUsize; BOOTSTRAP_SLOT_COUNT] =
         [const { AtomicUsize::new(0) }; BOOTSTRAP_SLOT_COUNT];
     #[cfg(mi_sanitizer_runtime)]
@@ -78,6 +83,7 @@ mod unix_bootstrap {
             while i < BOOTSTRAP_SLOT_COUNT {
                 if BOOTSTRAP_PTRS[i] == 0 {
                     BOOTSTRAP_PTRS[i] = value;
+                    BOOTSTRAP_COUNT += 1;
                     return true;
                 }
                 i += 1;
@@ -89,22 +95,27 @@ mod unix_bootstrap {
     #[cfg(not(mi_sanitizer_runtime))]
     fn register(p: *mut c_void) -> bool {
         let value = ptr_exposed_addr(p);
+        // Increment before inserting so `BOOTSTRAP_COUNT` is always at least
+        // the number of registered slots visible to `contains`/`unregister`.
+        BOOTSTRAP_COUNT.fetch_add(1, Ordering::AcqRel);
         let mut i = 0;
         while i < BOOTSTRAP_SLOT_COUNT {
-            if BOOTSTRAP_PTRS[i]
-                .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+            if BOOTSTRAP_PTRS[i].load(Ordering::Relaxed) == 0
+                && BOOTSTRAP_PTRS[i]
+                    .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
             {
                 return true;
             }
             i += 1;
         }
+        BOOTSTRAP_COUNT.fetch_sub(1, Ordering::Release);
         false
     }
 
     #[cfg(mi_sanitizer_runtime)]
     pub(crate) fn contains(p: *const c_void) -> bool {
-        if p.is_null() {
+        if p.is_null() || unsafe { BOOTSTRAP_COUNT } == 0 {
             return false;
         }
         let value = ptr_exposed_addr(p);
@@ -122,7 +133,7 @@ mod unix_bootstrap {
 
     #[cfg(not(mi_sanitizer_runtime))]
     pub(crate) fn contains(p: *const c_void) -> bool {
-        if p.is_null() {
+        if p.is_null() || BOOTSTRAP_COUNT.load(Ordering::Acquire) == 0 {
             return false;
         }
         let value = ptr_exposed_addr(p);
@@ -138,7 +149,7 @@ mod unix_bootstrap {
 
     #[cfg(mi_sanitizer_runtime)]
     fn unregister(p: *mut c_void) -> bool {
-        if p.is_null() {
+        if p.is_null() || unsafe { BOOTSTRAP_COUNT } == 0 {
             return false;
         }
         let value = ptr_exposed_addr(p);
@@ -147,6 +158,7 @@ mod unix_bootstrap {
             while i < BOOTSTRAP_SLOT_COUNT {
                 if BOOTSTRAP_PTRS[i] == value {
                     BOOTSTRAP_PTRS[i] = 0;
+                    BOOTSTRAP_COUNT -= 1;
                     return true;
                 }
                 i += 1;
@@ -157,16 +169,18 @@ mod unix_bootstrap {
 
     #[cfg(not(mi_sanitizer_runtime))]
     fn unregister(p: *mut c_void) -> bool {
-        if p.is_null() {
+        if p.is_null() || BOOTSTRAP_COUNT.load(Ordering::Acquire) == 0 {
             return false;
         }
         let value = ptr_exposed_addr(p);
         let mut i = 0;
         while i < BOOTSTRAP_SLOT_COUNT {
-            if BOOTSTRAP_PTRS[i]
-                .compare_exchange(value, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+            if BOOTSTRAP_PTRS[i].load(Ordering::Relaxed) == value
+                && BOOTSTRAP_PTRS[i]
+                    .compare_exchange(value, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
             {
+                BOOTSTRAP_COUNT.fetch_sub(1, Ordering::Release);
                 return true;
             }
             i += 1;
@@ -220,17 +234,17 @@ mod unix_bootstrap {
         unsafe { malloc(total) }
     }
 
-    pub(crate) unsafe fn usable_size(p: *const c_void) -> usize {
+    pub(crate) unsafe fn usable_size(p: *const c_void) -> Option<usize> {
         if !contains(p) {
-            return 0;
+            return None;
         }
         unsafe {
             let header = header_from_user(p.cast_mut());
-            if (*header).magic == BOOTSTRAP_MAGIC {
+            Some(if (*header).magic == BOOTSTRAP_MAGIC {
                 (*header).requested
             } else {
                 0
-            }
+            })
         }
     }
 
@@ -311,6 +325,18 @@ pub unsafe extern "C" fn mi_cxx_new_fast_64(_size: usize) -> *mut c_void {
 #[cfg(mi_c_malloc_fast)]
 core::arch::global_asm!(".globl _Znam", ".type _Znam,@function", ".set _Znam, _Znwm",);
 
+#[cfg(all(not(windows), mi_c_malloc_fast))]
+#[cold]
+#[inline(never)]
+extern "C" fn mi_calloc_overflow_slow() -> *mut c_void {
+    crate::allocator::options::_mi_error_message_fmt(
+        crate::core_types::Errno::EOVERFLOW,
+        format_args!("calloc allocation request overflow\n"),
+    );
+    crate::prim::mi_set_errno(crate::types::ENOMEM);
+    core::ptr::null_mut()
+}
+
 // Keep the fast override entrypoints on the validated cache-line layout. The
 // sized-delete stubs below remove an extra Rust call frame; this pad avoids
 // regressing Redis while preserving the larson win from the stubs. Anchor the
@@ -325,6 +351,8 @@ core::arch::global_asm!(
     ".p2align 4",
     "free:",
     "endbr64",
+    "test rdi, rdi",
+    "je 3f",
     "mov rax, qword ptr [rip + {page_map}]",
     "mov rdx, rdi",
     "mov rsi, rdi",
@@ -407,6 +435,7 @@ core::arch::global_asm!(
     ".type _ZdaPvmSt11align_val_t,@function",
     ".set _ZdaPvmSt11align_val_t, _ZdlPvmSt11align_val_t",
     ".fill 0x520,1,0x90",
+    ".p2align 6",
     ".globl malloc",
     ".type malloc,@function",
     ".p2align 4",
@@ -475,8 +504,7 @@ core::arch::global_asm!(
     "mov edx, 1",
     "jmp {malloc_generic}",
     ".Lmi_calloc_overflow:",
-    "xor eax, eax",
-    "ret",
+    "jmp {calloc_overflow}",
     ".Lmi_calloc_zero:",
     "cmp qword ptr [rip + {stosb_max}], rcx",
     "jb .Lmi_calloc_memset",
@@ -506,6 +534,7 @@ core::arch::global_asm!(
     generic_local = sym crate::allocator::free::mi_free_generic_local,
     generic_mt = sym crate::allocator::free::mi_free_generic_mt,
     malloc_generic = sym crate::allocator::page::_mi_malloc_generic,
+    calloc_overflow = sym mi_calloc_overflow_slow,
     stosb_max = sym crate::pal::_mi_cpu_stosb_max,
 );
 
@@ -1016,9 +1045,8 @@ pub unsafe fn mi_unix_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
         if p.is_null() {
             return mi_unix_malloc(newsize);
         }
-        #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
-        if unix_bootstrap::contains(p) {
-            let oldsize = unix_bootstrap::usable_size(p);
+        #[cfg(all(target_family = "unix", not(mi_pal = "hooks"), not(mi_c_malloc_fast)))]
+        if let Some(oldsize) = unix_bootstrap::usable_size(p) {
             if newsize == 0 {
                 let _ = unix_bootstrap::free(p);
                 return core::ptr::null_mut();
@@ -1153,9 +1181,9 @@ pub unsafe extern "C" fn mi_unix_reallocf_export(p: *mut c_void, newsize: usize)
 #[cfg_attr(mi_sanitizer_runtime, sanitize(address = "off"))]
 pub unsafe fn mi_unix_malloc_size(p: *const c_void) -> usize {
     unsafe {
-        #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
-        if unix_bootstrap::contains(p) {
-            return unix_bootstrap::usable_size(p);
+        #[cfg(all(target_family = "unix", not(mi_pal = "hooks"), not(mi_c_malloc_fast)))]
+        if let Some(size) = unix_bootstrap::usable_size(p) {
+            return size;
         }
         crate::mimalloc::mi_usable_size(p)
     }
@@ -1358,6 +1386,7 @@ pub unsafe extern "C" fn mi_unix_reallocarray_export(
 
 #[cfg(all(
     target_os = "linux",
+    mi_export_libc_aliases,
     not(mi_pal = "hooks"),
     not(mi_sanitizer_runtime),
     not(miri)
@@ -1367,41 +1396,6 @@ core::arch::global_asm!(
     ".type reallocarr,@function",
     ".set reallocarr, mi_reallocarr",
 );
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[inline]
-pub unsafe fn mi_wasi_libc_malloc(size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_malloc(size) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[inline]
-pub unsafe fn mi_wasi_libc_calloc(count: usize, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_calloc(count, size) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[inline]
-pub unsafe fn mi_wasi_libc_realloc(p: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_realloc(p, size) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[inline]
-pub unsafe fn mi_wasi_libc_free(p: *mut c_void) {
-    unsafe { crate::mimalloc::mi_free(p) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[inline]
-pub unsafe fn mi_wasi_libc_memalign(alignment: usize, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_memalign(alignment, size) }
-}
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
@@ -1512,7 +1506,7 @@ mod tests {
             let p = unix_bootstrap::malloc(17);
             assert!(!p.is_null());
             assert!(unix_bootstrap::contains(p));
-            assert_eq!(unix_bootstrap::usable_size(p), 17);
+            assert_eq!(unix_bootstrap::usable_size(p), Some(17));
             p.cast::<u8>().write(0xa5);
             assert!(unix_bootstrap::free(p));
             assert!(!unix_bootstrap::contains(p));

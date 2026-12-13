@@ -171,30 +171,6 @@ pub unsafe extern "C" fn mi_atomic_maxi64_relaxed(p: *mut i64, x: i64) {
     }
 }
 
-/// # Safety
-///
-/// `lock` must point to a valid allocator lock object.
-#[inline]
-unsafe fn mi_lock_try_acquire_raw(lock: *mut mi_lock_t) -> bool {
-    unsafe { (*lock).lock.try_lock() }
-}
-
-/// # Safety
-///
-/// `lock` must point to a valid allocator lock object.
-#[inline]
-unsafe fn mi_lock_acquire_raw(lock: *mut mi_lock_t) {
-    unsafe { (*lock).lock.lock() };
-}
-
-/// # Safety
-///
-/// `lock` must point to a valid acquired allocator lock object.
-#[inline]
-unsafe fn mi_lock_release_raw(lock: *mut mi_lock_t) {
-    unsafe { (*lock).lock.unlock() };
-}
-
 // Fork gate. Every held allocator lock holds an entry in `FORK_GATE`. Before
 // `fork`, `_mi_fork_prepare` waits until no thread holds an allocator lock and
 // closes the gate, so the child never inherits a lock owned by a thread that
@@ -290,7 +266,7 @@ pub unsafe extern "C" fn mi_lock_try_acquire(lock: *mut mi_lock_t) -> bool {
     if !fork_gate_try_enter() {
         return false;
     }
-    let acquired = unsafe { mi_lock_try_acquire_raw(lock) };
+    let acquired = unsafe { (*lock).lock.try_lock() };
     if !acquired {
         fork_gate_exit();
     }
@@ -305,14 +281,14 @@ pub unsafe extern "C" fn mi_lock_acquire(lock: *mut mi_lock_t) {
         // SAFETY: yielding has no preconditions.
         crate::prim::_mi_prim_thread_yield();
     }
-    unsafe { mi_lock_acquire_raw(lock) };
+    unsafe { (*lock).lock.lock() };
 }
 
 /// # Safety
 ///
 /// `lock` must point to a valid lock acquired by the current thread.
 pub unsafe extern "C" fn mi_lock_release(lock: *mut mi_lock_t) {
-    unsafe { mi_lock_release_raw(lock) };
+    unsafe { (*lock).lock.unlock() };
     fork_gate_exit();
 }
 

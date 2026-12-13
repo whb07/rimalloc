@@ -16,7 +16,7 @@ ALLOWED_SAFE_BACKENDS = {
     "allocator::options",
     "allocator::stats",
     "ffi::mimalloc",
-    "platform::os",
+    "allocator::os",
     "types",
 }
 
@@ -146,12 +146,11 @@ def backend_modules_used(text: str) -> set[str]:
     return modules
 
 
-# PAL_SPEC.md section 6.4: where target predicates may appear. `src/platform/`
-# is the pre-PAL platform layer and goes away in the final phase.
-PLATFORM_LAYER = ("src/pal/", "src/platform/")
+# PAL_SPEC.md section 6.4: where target predicates may appear.
+PLATFORM_LAYER = ("src/pal/",)
 # Tier C: C ABI symbol aliases and fast-override assembly. `src/lib.rs` holds
 # the supported-target gate.
-TIER_C = {"src/raw/macros.rs", "src/raw/fast_override.rs"}
+TIER_C = {"src/raw/macros.rs", "src/raw/fast_override.rs", "src/raw/macos_interpose.rs"}
 SEAM_EXEMPT = TIER_C | {"src/lib.rs"}
 MIRI_THREAD_LOCAL = "src/pal/tls/std_tls.rs"
 
@@ -162,7 +161,7 @@ OS_ARCH_PREDICATE = re.compile(
 # Ceilings ratchet: a count above its ceiling fails, and so does a count below
 # it until the ceiling is lowered to match. Both end at zero (gates G3 and G8).
 SEAM_PREDICATE_CEILING = 0
-THREAD_LOCAL_CEILING = 1
+THREAD_LOCAL_CEILING = 0
 
 
 def production_files() -> list[tuple[str, str]]:

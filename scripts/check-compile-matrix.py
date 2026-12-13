@@ -52,7 +52,12 @@ REJECTED_TARGETS = [
 # Rows that do not build yet. Each phase of PAL_SPEC.md section 11 removes the
 # rows it fixes; the table is done when this set is empty.
 PENDING: set[tuple[str, tuple[str, ...]]] = {
-    *[(target, features) for target in HOSTED_PORTED for features in (NO_FEATURES, STD)],
+    *[
+        (target, features)
+        for target in HOSTED_PORTED
+        if "windows" not in target
+        for features in (NO_FEATURES, STD)
+    ],
 }
 
 

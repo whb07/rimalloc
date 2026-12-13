@@ -48,9 +48,25 @@ cfg_select! {
     ) => {
         #[path = "backend/linux.rs"]
         mod backend;
+        // The C ABI layer's bootstrap allocator maps memory before the
+        // allocator is up.
+        #[allow(unused_imports)]
+        pub(crate) use backend::sys;
     }
     all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")) => {
         #[path = "backend/apple.rs"]
+        mod backend;
+        // The C ABI layer's bootstrap allocator maps memory before the
+        // allocator is up.
+        #[allow(unused_imports)]
+        pub(crate) use backend::sys;
+    }
+    all(
+        windows,
+        target_env = "msvc",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ) => {
+        #[path = "backend/windows.rs"]
         mod backend;
     }
     _ => {

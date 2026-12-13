@@ -1,0 +1,242 @@
+//! Declarations of the Win32 facts the PAL uses. No other file declares an OS
+//! symbol, constant or layout for this backend (PAL_SPEC.md section 9).
+//! `sys_windows.rs` checks them against the `windows-sys` crate.
+
+// Win32 spells its names this way.
+#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
+#![allow(clippy::upper_case_acronyms)]
+
+use core::ffi::{c_char, c_int, c_void};
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("src/pal/sys/windows.rs has no bindings for this architecture");
+
+pub(crate) type BOOL = i32;
+pub(crate) type DWORD = u32;
+pub(crate) type HANDLE = *mut c_void;
+/// C `wchar_t`: a UTF-16 code unit.
+pub type c_wchar = u16;
+
+// The C runtime's `errno` values, which the allocator reports errors with.
+pub(crate) const EAGAIN: c_int = 11;
+pub(crate) const ENOMEM: c_int = 12;
+pub(crate) const EFAULT: c_int = 14;
+pub(crate) const EINVAL: c_int = 22;
+pub(crate) const EOVERFLOW: c_int = 132;
+
+pub(crate) const ERROR_INVALID_PARAMETER: DWORD = 87;
+pub(crate) const ERROR_INVALID_ADDRESS: DWORD = 487;
+
+pub(crate) const MEM_COMMIT: DWORD = 0x1000;
+pub(crate) const MEM_RESERVE: DWORD = 0x2000;
+pub(crate) const MEM_DECOMMIT: DWORD = 0x4000;
+pub(crate) const MEM_RELEASE: DWORD = 0x8000;
+pub(crate) const MEM_RESET: DWORD = 0x8_0000;
+pub(crate) const PAGE_NOACCESS: DWORD = 0x01;
+pub(crate) const PAGE_READWRITE: DWORD = 0x04;
+
+pub(crate) const STD_ERROR_HANDLE: DWORD = -12_i32 as DWORD;
+pub(crate) const INVALID_HANDLE_VALUE: HANDLE = usize::MAX as HANDLE;
+pub(crate) const TLS_OUT_OF_INDEXES: DWORD = DWORD::MAX;
+pub(crate) const BCRYPT_USE_SYSTEM_PREFERRED_RNG: DWORD = 2;
+pub(crate) const MAX_PATH: usize = 260;
+
+pub(crate) const DLL_PROCESS_DETACH: DWORD = 0;
+pub(crate) const DLL_PROCESS_ATTACH: DWORD = 1;
+pub(crate) const DLL_THREAD_DETACH: DWORD = 3;
+
+/// Offsets into the thread environment block, the same on x64 and ARM64:
+/// `TlsSlots[64]` and the pointer to the 1024 expansion slots.
+pub(crate) const TEB_TLS_SLOTS: usize = 0x1480;
+pub(crate) const TEB_TLS_EXPANSION_SLOTS: usize = 0x1780;
+pub(crate) const TLS_DIRECT_SLOTS: DWORD = 64;
+/// `TEB.ThreadPoolData`, non-null on a thread-pool worker.
+pub(crate) const TEB_THREAD_POOL_DATA: usize = 0x1778;
+pub(crate) const TLS_EXPANSION_SLOTS: DWORD = 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SYSTEM_INFO {
+    pub(crate) wProcessorArchitecture: u16,
+    pub(crate) wReserved: u16,
+    pub(crate) dwPageSize: DWORD,
+    pub(crate) lpMinimumApplicationAddress: *mut c_void,
+    pub(crate) lpMaximumApplicationAddress: *mut c_void,
+    pub(crate) dwActiveProcessorMask: usize,
+    pub(crate) dwNumberOfProcessors: DWORD,
+    pub(crate) dwProcessorType: DWORD,
+    pub(crate) dwAllocationGranularity: DWORD,
+    pub(crate) wProcessorLevel: u16,
+    pub(crate) wProcessorRevision: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MEMORY_BASIC_INFORMATION {
+    pub(crate) BaseAddress: *mut c_void,
+    pub(crate) AllocationBase: *mut c_void,
+    pub(crate) AllocationProtect: DWORD,
+    pub(crate) PartitionId: u16,
+    pub(crate) RegionSize: usize,
+    pub(crate) State: DWORD,
+    pub(crate) Protect: DWORD,
+    pub(crate) Type: DWORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FILETIME {
+    pub(crate) dwLowDateTime: DWORD,
+    pub(crate) dwHighDateTime: DWORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PROCESS_MEMORY_COUNTERS {
+    pub(crate) cb: DWORD,
+    pub(crate) PageFaultCount: DWORD,
+    pub(crate) PeakWorkingSetSize: usize,
+    pub(crate) WorkingSetSize: usize,
+    pub(crate) QuotaPeakPagedPoolUsage: usize,
+    pub(crate) QuotaPagedPoolUsage: usize,
+    pub(crate) QuotaPeakNonPagedPoolUsage: usize,
+    pub(crate) QuotaNonPagedPoolUsage: usize,
+    pub(crate) PagefileUsage: usize,
+    pub(crate) PeakPagefileUsage: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PROCESSOR_NUMBER {
+    pub(crate) Group: u16,
+    pub(crate) Number: u8,
+    pub(crate) Reserved: u8,
+}
+
+/// An `SRWLOCK`: one pointer-sized word, zero when unlocked.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct SRWLOCK {
+    pub(crate) Ptr: core::cell::UnsafeCell<*mut c_void>,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub(crate) fn GetLastError() -> DWORD;
+    pub(crate) fn GetSystemInfo(info: *mut SYSTEM_INFO);
+    pub(crate) fn GetPhysicallyInstalledSystemMemory(total_kib: *mut u64) -> BOOL;
+
+    pub(crate) fn VirtualAlloc(
+        addr: *mut c_void,
+        size: usize,
+        allocation_type: DWORD,
+        protect: DWORD,
+    ) -> *mut c_void;
+    pub(crate) fn VirtualFree(addr: *mut c_void, size: usize, free_type: DWORD) -> BOOL;
+    pub(crate) fn VirtualQuery(
+        addr: *const c_void,
+        info: *mut MEMORY_BASIC_INFORMATION,
+        length: usize,
+    ) -> usize;
+    pub(crate) fn VirtualProtect(
+        addr: *mut c_void,
+        size: usize,
+        new_protect: DWORD,
+        old_protect: *mut DWORD,
+    ) -> BOOL;
+
+    pub(crate) fn TlsAlloc() -> DWORD;
+    pub(crate) fn TlsFree(index: DWORD) -> BOOL;
+    pub(crate) fn TlsSetValue(index: DWORD, value: *mut c_void) -> BOOL;
+
+    pub(crate) fn AcquireSRWLockExclusive(lock: *mut SRWLOCK);
+    pub(crate) fn TryAcquireSRWLockExclusive(lock: *mut SRWLOCK) -> u8;
+    pub(crate) fn ReleaseSRWLockExclusive(lock: *mut SRWLOCK);
+
+    pub(crate) fn SwitchToThread() -> BOOL;
+    pub(crate) fn QueryPerformanceCounter(count: *mut i64) -> BOOL;
+    pub(crate) fn QueryPerformanceFrequency(frequency: *mut i64) -> BOOL;
+
+    pub(crate) fn GetStdHandle(std_handle: DWORD) -> HANDLE;
+    pub(crate) fn WriteFile(
+        file: HANDLE,
+        buffer: *const u8,
+        bytes_to_write: DWORD,
+        bytes_written: *mut DWORD,
+        overlapped: *mut c_void,
+    ) -> BOOL;
+    pub(crate) fn GetEnvironmentVariableA(
+        name: *const c_char,
+        buffer: *mut c_char,
+        size: DWORD,
+    ) -> DWORD;
+    pub(crate) fn GetFullPathNameA(
+        file_name: *const c_char,
+        buffer_length: DWORD,
+        buffer: *mut c_char,
+        file_part: *mut *mut c_char,
+    ) -> DWORD;
+
+    pub(crate) fn GetCurrentProcess() -> HANDLE;
+    pub(crate) fn TerminateProcess(process: HANDLE, exit_code: u32) -> BOOL;
+    pub(crate) fn GetProcessTimes(
+        process: HANDLE,
+        creation_time: *mut FILETIME,
+        exit_time: *mut FILETIME,
+        kernel_time: *mut FILETIME,
+        user_time: *mut FILETIME,
+    ) -> BOOL;
+    pub(crate) fn K32GetProcessMemoryInfo(
+        process: HANDLE,
+        counters: *mut PROCESS_MEMORY_COUNTERS,
+        size: DWORD,
+    ) -> BOOL;
+
+    pub(crate) fn GetCurrentProcessorNumberEx(processor: *mut PROCESSOR_NUMBER);
+    pub(crate) fn GetNumaProcessorNodeEx(
+        processor: *const PROCESSOR_NUMBER,
+        node: *mut u16,
+    ) -> BOOL;
+    pub(crate) fn GetNumaHighestNodeNumber(highest_node: *mut u32) -> BOOL;
+}
+
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    pub(crate) fn BCryptGenRandom(
+        algorithm: *mut c_void,
+        buffer: *mut u8,
+        size: u32,
+        flags: DWORD,
+    ) -> i32;
+}
+
+unsafe extern "C" {
+    /// The image's TLS directory. Referring to it makes the linker emit the
+    /// directory, without which the loader runs no TLS callbacks.
+    pub(crate) static _tls_used: u8;
+}
+
+/// The thread environment block of the calling thread.
+#[inline(always)]
+pub(crate) fn teb() -> *mut u8 {
+    let teb: *mut u8;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `gs:[0x30]` holds the TEB's own address (`NT_TIB.Self`).
+    unsafe {
+        core::arch::asm!(
+            "mov {teb}, qword ptr gs:[0x30]",
+            teb = out(reg) teb,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Windows reserves `x18` for the TEB pointer.
+    unsafe {
+        core::arch::asm!(
+            "mov {teb}, x18",
+            teb = out(reg) teb,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    teb
+}

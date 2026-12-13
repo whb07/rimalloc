@@ -1608,14 +1608,7 @@ fn mi_os_huge_reservation_end(start: usize, size: ReservedBytes) -> Option<usize
 
 #[inline]
 fn mi_os_claim_huge_pages(pages: usize) -> Option<(usize, ReservedBytes)> {
-    #[cfg(target_pointer_width = "32")]
-    let _ = pages;
-    #[cfg(target_pointer_width = "32")]
-    {
-        return None;
-    }
 
-    #[cfg(not(target_pointer_width = "32"))]
     {
         let size = mi_os_huge_reservation_size(pages)?;
         let mut huge_start = MI_HUGE_START.load(Ordering::Relaxed);

@@ -10,19 +10,9 @@ macro_rules! MI_ZU {
     };
 }
 
-#[cfg(target_pointer_width = "64")]
 pub const MI_INTPTR_SHIFT: usize = 3;
-#[cfg(target_pointer_width = "32")]
-pub const MI_INTPTR_SHIFT: usize = 2;
-#[cfg(not(any(target_pointer_width = "64", target_pointer_width = "32")))]
-pub const MI_INTPTR_SHIFT: usize = 4;
 
-#[cfg(target_pointer_width = "64")]
 pub const MI_SIZE_SHIFT: usize = 3;
-#[cfg(target_pointer_width = "32")]
-pub const MI_SIZE_SHIFT: usize = 2;
-#[cfg(not(any(target_pointer_width = "64", target_pointer_width = "32")))]
-pub const MI_SIZE_SHIFT: usize = 4;
 
 pub const MI_INTPTR_SIZE: usize = 1 << MI_INTPTR_SHIFT;
 pub const MI_SIZE_SIZE: usize = 1 << MI_SIZE_SHIFT;
@@ -36,9 +26,6 @@ pub const MI_GiB: usize = MI_MiB * MI_KiB;
 /// Maximum virtual address bits in a user-space pointer, as in `mimalloc/bits.h`.
 pub const MI_MAX_VABITS: usize = crate::pal::MAX_VABITS;
 
-#[cfg(target_pointer_width = "32")]
-pub const MI_PAGE_MAP_FLAT: usize = 1;
-#[cfg(not(target_pointer_width = "32"))]
 pub const MI_PAGE_MAP_FLAT: usize = 0;
 
 #[inline]

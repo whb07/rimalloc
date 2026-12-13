@@ -343,10 +343,10 @@ pub(super) unsafe fn mi_arena_initialize(
 
     // SAFETY: arena initialization runs after OS configuration initialization;
     // these snapshots remain stable while the metadata layout is calculated.
-    let os_page_size = unsafe { crate::platform::os::_mi_os_page_size_typed() };
+    let os_page_size = unsafe { crate::os::_mi_os_page_size_typed() };
     // SAFETY: the same initialized OS configuration supplies the secure guard
     // contribution for this one layout calculation.
-    let secure_guard_size = unsafe { crate::platform::os::_mi_os_secure_guard_page_size() };
+    let secure_guard_size = unsafe { crate::os::_mi_os_secure_guard_page_size() };
     let (info_slices, bitmap_base) =
         mi_arena_info_slices_needed(slice_count, os_page_size, secure_guard_size);
     if slice_count_usize < info_slices + 1 {
@@ -400,7 +400,7 @@ pub(super) unsafe fn mi_arena_initialize(
         // SAFETY: the committed unpinned backing covers all metadata slices;
         // their one-past address is valid for installing the configured guard.
         unsafe {
-            crate::platform::os::_mi_os_secure_guard_page_set_before(
+            crate::os::_mi_os_secure_guard_page_set_before(
                 arena
                     .cast::<u8>()
                     .add(mi_size_of_slices(info_slices))
@@ -432,7 +432,7 @@ pub(super) unsafe fn mi_arena_initialize(
         let numa_node = if numa_node.is_any()
             && mi_option_is_enabled(mi_option_t::mi_option_arena_is_numa_local)
         {
-            crate::platform::os::_mi_os_numa_node_typed()
+            crate::os::_mi_os_numa_node_typed()
         } else {
             numa_node
         };

@@ -1,5 +1,8 @@
-use core::ffi::{c_char, c_uchar, c_void};
+#[cfg(unix)]
+use core::ffi::c_char;
+use core::ffi::{c_uchar, c_void};
 use core::ptr;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::os::raw::c_long;
 

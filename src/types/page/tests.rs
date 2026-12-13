@@ -116,9 +116,6 @@ fn registered_page_range_preserves_registration_domain() {
     let mut raw = MaybeUninit::<crate::types::mi_page_t>::zeroed();
     let page = unsafe { PagePtr::new_unchecked(raw.as_mut_ptr()) };
     let index = PageMapPrimaryIndex::new(7).expect("valid page-map index");
-    #[cfg(target_pointer_width = "32")]
-    let sub_index = PageMapSubIndex::new(0).expect("flat page maps use sub-index zero");
-    #[cfg(not(target_pointer_width = "32"))]
     let sub_index = PageMapSubIndex::new(3).expect("valid page-map sub-index");
     let slice_count = SliceCount::from_usize(5).expect("valid slice count");
 
@@ -133,40 +130,23 @@ fn registered_page_range_preserves_registration_domain() {
 #[test]
 fn page_map_location_maps_null_and_slice_edges() {
     let slice_size = 1usize << crate::internal::MI_ARENA_SLICE_SHIFT;
-    #[cfg(target_pointer_width = "32")]
-    let zero = PageMapLocation::from_ptr(core::ptr::null());
-    #[cfg(not(target_pointer_width = "32"))]
     let zero = PageMapLocation::from_ptr(core::ptr::null()).expect("null slot is representable");
     assert_eq!(zero.index().get(), 0);
-    #[cfg(not(target_pointer_width = "32"))]
     assert_eq!(zero.sub_index().get(), 0);
 
-    #[cfg(target_pointer_width = "32")]
-    let before_edge = PageMapLocation::from_ptr(core::ptr::without_provenance(slice_size - 1));
-    #[cfg(not(target_pointer_width = "32"))]
     let before_edge = PageMapLocation::from_ptr(core::ptr::without_provenance(slice_size - 1))
         .expect("last byte of zero slice is representable");
     assert_eq!(before_edge.index().get(), 0);
-    #[cfg(not(target_pointer_width = "32"))]
     assert_eq!(before_edge.sub_index().get(), 0);
 
-    #[cfg(target_pointer_width = "32")]
-    let at_edge = PageMapLocation::from_ptr(core::ptr::without_provenance(slice_size));
-    #[cfg(not(target_pointer_width = "32"))]
     let at_edge = PageMapLocation::from_ptr(core::ptr::without_provenance(slice_size))
         .expect("first byte of next slice is representable");
-    #[cfg(target_pointer_width = "32")]
-    {
-        assert_eq!(at_edge.index().get(), 1);
-    }
-    #[cfg(not(target_pointer_width = "32"))]
     {
         assert_eq!(at_edge.index().get(), 0);
         assert_eq!(at_edge.sub_index().get(), 1);
     }
 }
 
-#[cfg(not(target_pointer_width = "32"))]
 #[test]
 fn page_map_location_handles_submap_rollover_and_domain_end() {
     let slice_shift = crate::internal::MI_ARENA_SLICE_SHIFT;
@@ -204,32 +184,10 @@ fn page_map_location_handles_submap_rollover_and_domain_end() {
     assert!(PageMapLocation::from_ptr(core::ptr::without_provenance(usize::MAX)).is_none());
 }
 
-#[cfg(target_pointer_width = "32")]
-#[test]
-fn page_map_location_spans_the_complete_flat_map() {
-    assert!(super::super::scalar::PageMapFlatIndex::new(16).is_some());
-    assert!(
-        super::super::scalar::PageMapFlatIndex::new(
-            super::super::scalar::PageMapFlatIndex::COUNT - 1
-        )
-        .is_some()
-    );
-    assert!(
-        super::super::scalar::PageMapFlatIndex::new(super::super::scalar::PageMapFlatIndex::COUNT)
-            .is_none()
-    );
-
-    let max = PageMapLocation::from_ptr(core::ptr::without_provenance(usize::MAX));
-    assert_eq!(
-        max.index().get(),
-        super::super::scalar::PageMapFlatIndex::COUNT - 1
-    );
-}
 
 /// A map based in the higher half covers exactly its span: canonical kernel
 /// addresses index from zero, and the null pointer, user addresses and
 /// everything past the span have no location.
-#[cfg(not(target_pointer_width = "32"))]
 #[test]
 fn page_map_location_rebases_higher_half_addresses() {
     const BASE: usize = 0xffff_8000_0000_0000;
@@ -256,7 +214,6 @@ fn page_map_location_rebases_higher_half_addresses() {
 
 /// A base in the lower half, as for firmware that manages physical memory
 /// above its own image.
-#[cfg(not(target_pointer_width = "32"))]
 #[test]
 fn page_map_location_rebases_lower_half_addresses() {
     const BASE: usize = 0x4000_0000;

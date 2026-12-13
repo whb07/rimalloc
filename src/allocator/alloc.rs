@@ -33,7 +33,8 @@ use crate::types::{
 mod cxx_new;
 mod public_malloc;
 mod string_path;
-#[cfg(test)]
+// Every test here drives a child process through Unix APIs.
+#[cfg(all(test, unix))]
 mod tests;
 mod zeroed;
 #[allow(unused_imports)]

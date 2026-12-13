@@ -430,7 +430,7 @@ fn tld_alloc_non_main_typed(main_subproc: SubprocPtr) -> Option<TldPtr> {
         tld.set_thread_heaps(None);
         mi_lock_init(tld.thread_heaps_lock());
         tld.set_subproc(Some(main_subproc));
-        tld.set_numa_node(crate::platform::os::_mi_os_numa_node_typed());
+        tld.set_numa_node(crate::os::_mi_os_numa_node_typed());
         tld.set_thread_id(Some(ThreadId::new_unchecked(
             crate::prim::_mi_prim_thread_id(),
         )));

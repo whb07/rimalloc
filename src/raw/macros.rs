@@ -29,11 +29,14 @@ pub use linux_libc::{
     mi_linux_posix_memalign,
 };
 
-#[cfg(all(target_family = "unix", not(mi_c_malloc_fast)))]
+#[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
 #[cfg_attr(mi_sanitizer_runtime, sanitize(address = "off"))]
 mod unix_bootstrap {
     use crate::core_types::ptr_exposed_addr;
-    use core::ffi::{c_int, c_void};
+    use crate::pal::sys::{
+        MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE, mmap, munmap,
+    };
+    use core::ffi::c_void;
     use core::ptr;
     #[cfg(not(mi_sanitizer_runtime))]
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -44,33 +47,6 @@ mod unix_bootstrap {
     #[cfg(not(mi_sanitizer_runtime))]
     const BOOTSTRAP_SLOT_COUNT: usize = 256;
     const BOOTSTRAP_MAGIC: usize = 0x6d69_626f;
-    const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const MAP_ANONYMOUS: c_int = 0x20;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    const MAP_ANONYMOUS: c_int = 0x1000;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    )))]
-    const MAP_ANONYMOUS: c_int = 0;
-
-    const MAP_PRIVATE: c_int = 0x02;
-    const PROT_READ: c_int = 0x01;
-    const PROT_WRITE: c_int = 0x02;
-
     #[repr(C, align(16))]
     struct BootstrapHeader {
         magic: usize,
@@ -84,18 +60,6 @@ mod unix_bootstrap {
         [const { AtomicUsize::new(0) }; BOOTSTRAP_SLOT_COUNT];
     #[cfg(mi_sanitizer_runtime)]
     static mut BOOTSTRAP_PTRS: [usize; BOOTSTRAP_SLOT_COUNT] = [0; BOOTSTRAP_SLOT_COUNT];
-
-    unsafe extern "C" {
-        fn mmap(
-            addr: *mut c_void,
-            len: usize,
-            prot: c_int,
-            flags: c_int,
-            fd: c_int,
-            offset: i64,
-        ) -> *mut c_void;
-        fn munmap(addr: *mut c_void, len: usize) -> c_int;
-    }
 
     #[inline]
     unsafe fn header_from_user(p: *mut c_void) -> *mut BootstrapHeader {
@@ -873,10 +837,6 @@ pub unsafe extern "C" fn mi_cxx_delete_array_aligned_nothrow(
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(any(
-    target_pointer_width = "64",
-    all(target_pointer_width = "32", target_os = "emscripten")
-))]
 #[cfg_attr(
     all(
         not(windows),
@@ -892,10 +852,6 @@ pub unsafe extern "C" fn mi_cxx_new_64(n: usize) -> *mut c_void {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(any(
-    target_pointer_width = "64",
-    all(target_pointer_width = "32", target_os = "emscripten")
-))]
 #[cfg_attr(
     all(
         not(windows),
@@ -911,10 +867,6 @@ pub unsafe extern "C" fn mi_cxx_new_array_64(n: usize) -> *mut c_void {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(any(
-    target_pointer_width = "64",
-    all(target_pointer_width = "32", target_os = "emscripten")
-))]
 #[cfg_attr(
     all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
     unsafe(export_name = "_ZnwmRKSt9nothrow_t")
@@ -926,10 +878,6 @@ pub unsafe extern "C" fn mi_cxx_new_64_nothrow(n: usize, tag: mi_nothrow_t) -> *
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(any(
-    target_pointer_width = "64",
-    all(target_pointer_width = "32", target_os = "emscripten")
-))]
 #[cfg_attr(
     all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
     unsafe(export_name = "_ZnamRKSt9nothrow_t")
@@ -941,10 +889,6 @@ pub unsafe extern "C" fn mi_cxx_new_array_64_nothrow(n: usize, tag: mi_nothrow_t
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(any(
-    target_pointer_width = "64",
-    all(target_pointer_width = "32", target_os = "emscripten")
-))]
 #[cfg_attr(
     all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
     unsafe(export_name = "_ZnwmSt11align_val_t")
@@ -955,10 +899,6 @@ pub unsafe extern "C" fn mi_cxx_new_64_aligned(n: usize, al: usize) -> *mut c_vo
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(any(
-    target_pointer_width = "64",
-    all(target_pointer_width = "32", target_os = "emscripten")
-))]
 #[cfg_attr(
     all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
     unsafe(export_name = "_ZnamSt11align_val_t")
@@ -969,10 +909,6 @@ pub unsafe extern "C" fn mi_cxx_new_array_64_aligned(n: usize, al: usize) -> *mu
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(any(
-    target_pointer_width = "64",
-    all(target_pointer_width = "32", target_os = "emscripten")
-))]
 #[cfg_attr(
     all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
     unsafe(export_name = "_ZnwmSt11align_val_tRKSt9nothrow_t")
@@ -988,10 +924,6 @@ pub unsafe extern "C" fn mi_cxx_new_64_aligned_nothrow(
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(any(
-    target_pointer_width = "64",
-    all(target_pointer_width = "32", target_os = "emscripten")
-))]
 #[cfg_attr(
     all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
     unsafe(export_name = "_ZnamSt11align_val_tRKSt9nothrow_t")
@@ -1007,117 +939,17 @@ pub unsafe extern "C" fn mi_cxx_new_array_64_aligned_nothrow(
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_pointer_width = "32", not(target_os = "emscripten")))]
-#[cfg_attr(
-    all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
-    unsafe(export_name = "_Znwj")
-)]
-pub unsafe extern "C" fn mi_cxx_new_32(n: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_new(n) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_pointer_width = "32", not(target_os = "emscripten")))]
-#[cfg_attr(
-    all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
-    unsafe(export_name = "_Znaj")
-)]
-pub unsafe extern "C" fn mi_cxx_new_array_32(n: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_new(n) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_pointer_width = "32", not(target_os = "emscripten")))]
-#[cfg_attr(
-    all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
-    unsafe(export_name = "_ZnwjRKSt9nothrow_t")
-)]
-pub unsafe extern "C" fn mi_cxx_new_32_nothrow(n: usize, tag: mi_nothrow_t) -> *mut c_void {
-    crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_new_nothrow(n) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_pointer_width = "32", not(target_os = "emscripten")))]
-#[cfg_attr(
-    all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
-    unsafe(export_name = "_ZnajRKSt9nothrow_t")
-)]
-pub unsafe extern "C" fn mi_cxx_new_array_32_nothrow(n: usize, tag: mi_nothrow_t) -> *mut c_void {
-    crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_new_nothrow(n) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_pointer_width = "32", not(target_os = "emscripten")))]
-#[cfg_attr(
-    all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
-    unsafe(export_name = "_ZnwjSt11align_val_t")
-)]
-pub unsafe extern "C" fn mi_cxx_new_32_aligned(n: usize, al: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_new_aligned(n, al) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_pointer_width = "32", not(target_os = "emscripten")))]
-#[cfg_attr(
-    all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
-    unsafe(export_name = "_ZnajSt11align_val_t")
-)]
-pub unsafe extern "C" fn mi_cxx_new_array_32_aligned(n: usize, al: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_new_aligned(n, al) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_pointer_width = "32", not(target_os = "emscripten")))]
-#[cfg_attr(
-    all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
-    unsafe(export_name = "_ZnwjSt11align_val_tRKSt9nothrow_t")
-)]
-pub unsafe extern "C" fn mi_cxx_new_32_aligned_nothrow(
-    n: usize,
-    al: usize,
-    tag: mi_nothrow_t,
-) -> *mut c_void {
-    crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_new_aligned_nothrow(n, al) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_pointer_width = "32", not(target_os = "emscripten")))]
-#[cfg_attr(
-    all(not(windows), not(mi_cxx_shim_linked), mi_export_cxx_aliases),
-    unsafe(export_name = "_ZnajSt11align_val_tRKSt9nothrow_t")
-)]
-pub unsafe extern "C" fn mi_cxx_new_array_32_aligned_nothrow(
-    n: usize,
-    al: usize,
-    tag: mi_nothrow_t,
-) -> *mut c_void {
-    crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_new_aligned_nothrow(n, al) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 #[cfg_attr(mi_sanitizer_runtime, sanitize(address = "off"))]
 pub unsafe fn mi_unix_malloc(size: usize) -> *mut c_void {
     unsafe {
-        #[cfg(all(mi_sanitizer_runtime, target_family = "unix", not(mi_c_malloc_fast)))]
+        #[cfg(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
         {
             unix_bootstrap::malloc(size)
         }
-        #[cfg(not(all(mi_sanitizer_runtime, target_family = "unix", not(mi_c_malloc_fast))))]
+        #[cfg(not(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast))))]
         {
-            #[cfg(all(target_family = "unix", not(mi_c_malloc_fast)))]
+            #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
             if crate::internal::_mi_preloading() {
                 return unix_bootstrap::malloc(size);
             }
@@ -1146,13 +978,13 @@ pub unsafe extern "C" fn mi_unix_malloc_export(size: usize) -> *mut c_void {
 #[cfg_attr(mi_sanitizer_runtime, sanitize(address = "off"))]
 pub unsafe fn mi_unix_calloc(count: usize, size: usize) -> *mut c_void {
     unsafe {
-        #[cfg(all(mi_sanitizer_runtime, target_family = "unix", not(mi_c_malloc_fast)))]
+        #[cfg(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
         {
             unix_bootstrap::calloc(count, size)
         }
-        #[cfg(not(all(mi_sanitizer_runtime, target_family = "unix", not(mi_c_malloc_fast))))]
+        #[cfg(not(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast))))]
         {
-            #[cfg(all(target_family = "unix", not(mi_c_malloc_fast)))]
+            #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
             if crate::internal::_mi_preloading() {
                 return unix_bootstrap::calloc(count, size);
             }
@@ -1184,7 +1016,7 @@ pub unsafe fn mi_unix_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
         if p.is_null() {
             return mi_unix_malloc(newsize);
         }
-        #[cfg(all(target_family = "unix", not(mi_c_malloc_fast)))]
+        #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
         if unix_bootstrap::contains(p) {
             let oldsize = unix_bootstrap::usable_size(p);
             if newsize == 0 {
@@ -1228,20 +1060,20 @@ pub unsafe fn mi_unix_free(p: *mut c_void) {
         if p.is_null() {
             return;
         }
-        #[cfg(all(mi_sanitizer_runtime, target_family = "unix", not(mi_c_malloc_fast)))]
+        #[cfg(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
         {
             let _ = unix_bootstrap::free(p);
             return;
         }
         #[cfg(all(
             not(mi_sanitizer_runtime),
-            target_family = "unix",
+            all(target_family = "unix", not(mi_pal = "hooks")),
             not(mi_c_malloc_fast)
         ))]
         if !unix_bootstrap::free(p) {
             crate::mimalloc::mi_free(p);
         }
-        #[cfg(not(all(target_family = "unix", not(mi_c_malloc_fast))))]
+        #[cfg(not(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast))))]
         {
             crate::mimalloc::mi_free(p);
         }
@@ -1321,7 +1153,7 @@ pub unsafe extern "C" fn mi_unix_reallocf_export(p: *mut c_void, newsize: usize)
 #[cfg_attr(mi_sanitizer_runtime, sanitize(address = "off"))]
 pub unsafe fn mi_unix_malloc_size(p: *const c_void) -> usize {
     unsafe {
-        #[cfg(all(target_family = "unix", not(mi_c_malloc_fast)))]
+        #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
         if unix_bootstrap::contains(p) {
             return unix_bootstrap::usable_size(p);
         }
@@ -1540,25 +1372,9 @@ pub unsafe fn mi_wasi_libc_malloc(size: usize) -> *mut c_void {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_os = "wasi", not(mi_c_malloc_fast)))]
-#[unsafe(export_name = "__libc_malloc")]
-pub unsafe extern "C" fn mi_wasi_libc_malloc_export(size: usize) -> *mut c_void {
-    unsafe { mi_wasi_libc_malloc(size) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_wasi_libc_calloc(count: usize, size: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_calloc(count, size) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_os = "wasi", not(mi_c_malloc_fast)))]
-#[unsafe(export_name = "__libc_calloc")]
-pub unsafe extern "C" fn mi_wasi_libc_calloc_export(count: usize, size: usize) -> *mut c_void {
-    unsafe { mi_wasi_libc_calloc(count, size) }
 }
 
 /// # Safety
@@ -1570,14 +1386,6 @@ pub unsafe fn mi_wasi_libc_realloc(p: *mut c_void, size: usize) -> *mut c_void {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(target_os = "wasi")]
-#[unsafe(export_name = "__libc_realloc")]
-pub unsafe extern "C" fn mi_wasi_libc_realloc_export(p: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { mi_wasi_libc_realloc(p, size) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_wasi_libc_free(p: *mut c_void) {
     unsafe { crate::mimalloc::mi_free(p) }
@@ -1585,28 +1393,9 @@ pub unsafe fn mi_wasi_libc_free(p: *mut c_void) {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(all(target_os = "wasi", not(mi_c_malloc_fast)))]
-#[unsafe(export_name = "__libc_free")]
-pub unsafe extern "C" fn mi_wasi_libc_free_export(p: *mut c_void) {
-    unsafe { mi_wasi_libc_free(p) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_wasi_libc_memalign(alignment: usize, size: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_memalign(alignment, size) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(target_os = "wasi")]
-#[unsafe(export_name = "__libc_memalign")]
-pub unsafe extern "C" fn mi_wasi_libc_memalign_export(
-    alignment: usize,
-    size: usize,
-) -> *mut c_void {
-    unsafe { mi_wasi_libc_memalign(alignment, size) }
 }
 
 /// # Safety
@@ -1708,7 +1497,7 @@ pub unsafe extern "C" fn mi_linux_posix_memalign_export(
     unsafe { mi_linux_posix_memalign(p, alignment, size) }
 }
 
-#[cfg(all(test, target_family = "unix", not(mi_c_malloc_fast)))]
+#[cfg(all(test, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
 mod tests {
     use super::*;
 

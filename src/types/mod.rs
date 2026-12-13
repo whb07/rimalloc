@@ -26,11 +26,6 @@ pub(crate) use ptr::{
     ptr_addr_diff, ptr_align_down, ptr_align_up, ptr_exposed_addr, ptr_is_aligned,
 };
 
-#[cfg(all(test, target_pointer_width = "32"))]
-pub(crate) use scalar::PageMapFlatIndex;
-#[cfg(all(test, target_pointer_width = "32"))]
-pub(crate) use scalar::PageMapIndex;
-#[cfg(not(target_pointer_width = "32"))]
 pub(crate) use scalar::PageMapIndex;
 pub(crate) use scalar::{
     Alignment, AlignmentOffset, ArenaIndex, BatchLen, Bin, BlockSize, DirectBin, EffectiveSize,

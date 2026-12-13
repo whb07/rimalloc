@@ -241,6 +241,11 @@ compile_error!(
         all(
             target_os = "macos",
             any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(
+            windows,
+            target_env = "msvc",
+            any(target_arch = "x86_64", target_arch = "aarch64")
         )
     ))
 ))]
@@ -261,7 +266,15 @@ macro_rules! supported_target {
                         any(target_env = "gnu", target_env = "musl"),
                         any(target_arch = "x86_64", target_arch = "aarch64")
                     ),
-                    all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))
+                    all(
+                        target_os = "macos",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ),
+                    all(
+                        windows,
+                        target_env = "msvc",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
                 )
             ))]
             $item
@@ -283,7 +296,6 @@ mod allocator;
 mod ffi;
 mod internal;
 mod pal;
-mod platform;
 mod safe;
 pub(crate) mod types;
 
@@ -303,7 +315,7 @@ pub(crate) use internal::{atomic, bitmap, bits, random};
 
 // Platform compatibility code mirrors upstream `prim` and `os` names.
 pub(crate) use pal as prim;
-pub(crate) use platform::os;
+pub(crate) use allocator::os;
 
 // Internal interposition code retains the translated override-macro path.
 #[allow(unused_imports)] // Used only by target-specific override expansions.

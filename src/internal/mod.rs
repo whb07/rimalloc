@@ -57,7 +57,7 @@ use crate::core_types::PageQueuePtr;
 #[cfg(feature = "guarded")]
 use crate::core_types::{GuardedConfig, GuardedDecision};
 pub(crate) use cstr::{_mi_strlen, _mi_strnlen, _mi_toupper};
-pub(crate) use crate::platform::os::{
+pub(crate) use crate::os::{
     _mi_os_alloc, _mi_os_commit, _mi_os_commit_ex, _mi_os_free, _mi_os_free_ex,
     _mi_os_good_alloc_size, _mi_os_has_overcommit, _mi_os_has_virtual_reserve,
     _mi_os_page_size_typed, _mi_os_purge_ex, _mi_os_reuse, _mi_os_virtual_address_bits,
@@ -345,7 +345,6 @@ pub(crate) unsafe fn _mi_theap_get_free_small_page_typed(
     }
 }
 
-#[cfg(not(target_pointer_width = "32"))]
 /// # Safety
 /// The page map must be initialized and remain live for the returned load.
 /// `idx` must also be below the active runtime page-map count and identify a
@@ -359,40 +358,9 @@ pub unsafe fn _mi_page_map_at(idx: crate::core_types::PageMapPrimaryIndex) -> mi
     }
 }
 
-#[cfg(target_pointer_width = "32")]
-/// # Safety
-/// `p` must be a pointer in the allocator's page-map domain, and `valid` must be null or writable.
-#[inline]
-pub unsafe fn _mi_ptr_page_ex(p: *const c_void, valid: *mut bool) -> *mut mi_page_t {
-    let location = crate::core_types::PageMapLocation::from_ptr(p);
-    let idx = location.index().get();
-    let ofs = *_mi_page_map_base().add(idx) as usize;
-    if !valid.is_null() {
-        *valid = ofs != 0;
-    }
-    (((crate::core_types::ptr_exposed_addr(p) >> MI_ARENA_SLICE_SHIFT) + 1 - ofs)
-        << MI_ARENA_SLICE_SHIFT) as *mut mi_page_t
-}
 
-#[cfg(target_pointer_width = "32")]
-/// # Safety
-/// `p` must be a pointer in the allocator's page-map domain.
-#[inline]
-pub unsafe fn _mi_checked_ptr_page(p: *const c_void) -> *mut mi_page_t {
-    let mut valid = false;
-    let page = _mi_ptr_page_ex(p, &mut valid);
-    if valid { page } else { ptr::null_mut() }
-}
 
-#[cfg(target_pointer_width = "32")]
-/// # Safety
-/// `p` must be a pointer in the allocator's page-map domain.
-#[inline]
-pub unsafe fn _mi_unchecked_ptr_page(p: *const c_void) -> *mut mi_page_t {
-    _mi_ptr_page_ex(p, ptr::null_mut())
-}
 
-#[cfg(not(target_pointer_width = "32"))]
 /// # Safety
 /// `sub` must be a non-null published submap whose slot at `sub_idx` is live.
 #[inline(always)]
@@ -406,7 +374,6 @@ pub(crate) unsafe fn _mi_page_map_sub_load(
     }
 }
 
-#[cfg(not(target_pointer_width = "32"))]
 /// # Safety
 /// `p` must be a pointer in the allocator's page-map domain.
 #[inline]
@@ -417,7 +384,6 @@ pub unsafe fn _mi_unchecked_ptr_page(p: *const c_void) -> *mut mi_page_t {
     }
 }
 
-#[cfg(not(target_pointer_width = "32"))]
 /// # Safety
 /// `p` must be a pointer in the allocator's page-map domain.
 #[inline]

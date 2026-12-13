@@ -337,7 +337,7 @@ impl ProcessInfo {
                 &mut page_faults,
             );
         }
-        let page_size = unsafe { crate::platform::os::_mi_os_page_size() };
+        let page_size = unsafe { crate::allocator::os::_mi_os_page_size() };
         Self {
             elapsed_msecs,
             user_msecs,

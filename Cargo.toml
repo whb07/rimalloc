@@ -163,6 +163,21 @@ loom = "0.7.2"
 rand = "0.8"
 static_assertions = "1"
 
+# The reference the Windows bindings in `src/pal/sys/windows.rs` are checked
+# against, as `libc` is for the Unix backends.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_System_Console",
+  "Win32_System_Kernel",
+  "Win32_System_Memory",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+] }
+
 [[bench]]
 name = "workloads"
 path = "benches/workloads.rs"

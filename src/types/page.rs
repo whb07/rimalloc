@@ -191,37 +191,12 @@ pub(crate) enum FreePathKind {
 
 /// Typed page-map coordinates derived from an arbitrary address without
 /// dereferencing it.
-#[cfg(target_pointer_width = "32")]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct PageMapLocation {
-    index: PageMapPrimaryIndex,
-}
-
-#[cfg(not(target_pointer_width = "32"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct PageMapLocation {
     index: PageMapPrimaryIndex,
     sub_index: PageMapSubIndex,
 }
 
-#[cfg(target_pointer_width = "32")]
-impl PageMapLocation {
-    #[inline(always)]
-    pub(crate) fn from_ptr(ptr: *const c_void) -> Self {
-        let raw = super::ptr::ptr_exposed_addr(ptr) >> crate::internal::MI_ARENA_SLICE_SHIFT;
-        // Every address representable by a 32-bit pointer maps to one of the
-        // complete flat map's slots.
-        let index = super::scalar::PageMapFlatIndex(raw);
-        Self { index }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn index(self) -> PageMapPrimaryIndex {
-        self.index
-    }
-}
-
-#[cfg(not(target_pointer_width = "32"))]
 impl PageMapLocation {
     #[inline(always)]
     pub(crate) fn from_ptr(ptr: *const c_void) -> Option<Self> {

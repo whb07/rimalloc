@@ -10,7 +10,7 @@ use crate::allocator::page::{
 };
 use crate::internal::cstr;
 use crate::ffi::mimalloc::{mi_free, mi_rezalloc};
-use crate::platform::os::_mi_os_numa_node_count;
+use crate::os::_mi_os_numa_node_count;
 use crate::types::{MI_MALLOC_VERSION, mi_output_fun};
 use crate::types::{RequestedSize, StatsBin};
 

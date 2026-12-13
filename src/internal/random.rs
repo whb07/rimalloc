@@ -108,21 +108,12 @@ pub(crate) fn _mi_random_shuffle(mut x: usize) -> usize {
     if x == 0 {
         x = 17;
     }
-    #[cfg(target_pointer_width = "64")]
     {
         x ^= x >> 30;
         x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
         x ^= x >> 27;
         x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
         x ^= x >> 31;
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        x ^= x >> 16;
-        x = x.wrapping_mul(0x7feb_352d);
-        x ^= x >> 15;
-        x = x.wrapping_mul(0x846c_a68b);
-        x ^= x >> 16;
     }
     x
 }
@@ -197,9 +188,6 @@ pub(crate) unsafe extern "C" fn _mi_random_next(ctx: *mut mi_random_ctx_t) -> us
     let ctx = unsafe { &mut *ctx };
     crate::internal::mi_debug_assert!(mi_random_is_initialized(ctx));
     loop {
-        #[cfg(target_pointer_width = "32")]
-        let r = chacha_next32(ctx) as usize;
-        #[cfg(target_pointer_width = "64")]
         let r = ((chacha_next32(ctx) as usize) << 32) | (chacha_next32(ctx) as usize);
         if r != 0 {
             return r;

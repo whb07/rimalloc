@@ -138,11 +138,8 @@ macro_rules! define_bitmap_types {
     };
 }
 
-#[cfg(target_pointer_width = "64")]
 define_bitmap_types!(64);
 
-#[cfg(target_pointer_width = "32")]
-define_bitmap_types!(32);
 
 /// # Safety
 /// `bitmap` must point to an initialized `mi_bitmap_t`.

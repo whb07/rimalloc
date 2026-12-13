@@ -8,6 +8,8 @@ mod hooks_host;
 mod sys_apple;
 #[cfg(all(target_os = "linux", not(miri), not(mi_pal = "hooks")))]
 mod sys_linux;
+#[cfg(all(windows, not(miri), not(mi_pal = "hooks")))]
+mod sys_windows;
 
 use core::ffi::c_void;
 use core::ptr;
@@ -62,6 +64,7 @@ fn thread_id_meets_the_contract() {
 /// allocated; `std::thread` allocates first, which initializes the thread's
 /// heap on targets where this test binary's `malloc` is the allocator under
 /// test.
+#[cfg(unix)]
 #[test]
 fn slots_start_at_their_initial_values_on_a_new_thread() {
     extern "C" fn read_slots(out: *mut c_void) -> *mut c_void {

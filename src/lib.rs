@@ -23,6 +23,15 @@
 //! compatibility surface. Implementation modules are crate-private so internal
 //! translation structure does not become an accidental SemVer contract.
 //!
+//! # Targets
+//!
+//! The crate is `no_std`. One platform backend is selected per target: Linux
+//! (glibc, musl, Android), macOS, FreeBSD, Windows, or none at all. On a
+//! target with no operating system the embedder supplies memory and thread
+//! lifecycle through the `hooks` module, which exists only there. Any other
+//! target is rejected at compile time. `PAL_SPEC.md` in the repository lists
+//! the targets and what has been verified on each.
+//!
 //! # Features
 //!
 //! - `std`: link `std` to catch panics from user callbacks. The crate is

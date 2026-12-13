@@ -29,23 +29,55 @@ Assumptions:
 - page-size and huge-page behavior matching the translated upstream Linux path.
 - benchmark evidence is gathered on this tier unless a report says otherwise.
 
-## Source-Present But Not Maintained Yet
+## Other Targets
 
-The source tree still contains translated platform code for Linux aarch64,
-macOS, Windows, WASI, Emscripten, and other Unix-like targets. Those targets
-are source-present only unless this document explicitly promotes them. They are
-not claimed as maintained Rust targets until they have parity tests, ABI/layout
-evidence, platform-specific CI or local verification, and documented
-benchmark/security coverage.
+Every target the crate builds for is claimed by exactly one backend of the
+platform abstraction layer in `src/pal/`; any other target fails with a single
+`compile_error!`. `PAL_SPEC.md` is the design, and its section 14 records what
+has been verified on each target.
 
-CI may run smoke validation for Linux aarch64, macOS, and Windows. Those jobs
-check that the source keeps compiling and basic allocator tests run, but they do
-not by themselves promote those platforms to maintained targets.
-The current workflow labels those jobs as:
+| Target | Backend | Status |
+| --- | --- | --- |
+| `x86_64-unknown-linux-gnu` | `linux` | Maintained (above) |
+| `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | `linux` | Builds and passes the test suite; not maintained |
+| `aarch64-apple-darwin`, `x86_64-apple-darwin` | `apple` | Builds; `aarch64` passes the test suite and DYLD interposition; not maintained |
+| `x86_64-unknown-none`, `aarch64-unknown-none` | `hooks` | Builds and links; behaviour is tested by forcing the backend on a host |
+| `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | `windows` | Builds; never run |
+| `riscv64gc-unknown-linux-gnu`, `aarch64-linux-android` | `linux` | Builds; never run |
+| `x86_64-unknown-freebsd` | `freebsd` | Builds; never run |
+| 32-bit targets, WASI, Emscripten, everything else | none | Rejected at compile time |
+
+A target that builds is not a maintained target. Promotion still requires the
+checklist below.
+
+CI runs smoke validation for Linux aarch64 and macOS, and a compile matrix
+(`scripts/check-compile-matrix.py`) that builds every target above and checks
+that unsupported ones are rejected with one error. The workflow labels those
+jobs as:
 
 - `Linux aarch64 smoke validation`
 - `macOS ARM64 allocator validation`
+- `Target compile matrix`
+- `No-OS backend on a host`
 - `Windows smoke validation`
+
+## No Operating System
+
+On `target_os = "none"` targets the crate selects the `hooks` backend and
+exports `rimalloc::hooks`. The embedder implements `hooks::Platform` (the
+calling thread's context, an optional page allocator, the address span),
+registers it with `set_platform!`, calls `hooks::thread_exit()` when a thread
+ends, and, with no page allocator, donates memory with `hooks::add_region`.
+`PAL_SPEC.md` section 7.5 states the obligations.
+
+Arenas come in units of 32 MiB. A donated region is used in whole arenas after
+the page map that covers it is carved from its front: a 64 MiB region yields
+one 32 MiB arena, about 27 MiB of it allocatable as 1 MiB blocks. With a page
+allocator, the allocator asks for 32 MiB at a time by default (the
+`arena_reserve` option).
+
+`scripts/check-hooks-backend.sh` runs the backend on a POSIX host with
+`--cfg mi_pal="hooks"`.
 
 ## macOS ARM64 Rust Validation
 
@@ -138,19 +170,15 @@ smoke-tested only, not maintained.
 
 ## no_std
 
-Linux non-test builds use `no_std` when `std` is not enabled. The exact crate
-attribute is:
+The crate is `#![no_std]` outside test builds on every target. The `std`
+feature links `std` and only adds panic catching around user callbacks; it
+selects no platform code. A `#![no_std]` binary with its own panic handler can
+depend on the crate (`scripts/check-no-std-consumer.sh`): the crate defines a
+panic handler only for standalone C artifacts (`c-abi`, or the `mi_c_artifact`
+cfg) built without `std`.
 
-```rust
-all(
-    not(test),
-    target_os = "linux",
-    not(feature = "std")
-)
-```
-
-The `std` feature is intended for tests, examples, docs, tooling, and
-benchmarks.
+Hosted backends call the system C library, which does not conflict with
+`no_std`. A default build needs no C compiler.
 
 ## Build Tools
 

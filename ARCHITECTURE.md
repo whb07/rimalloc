@@ -19,12 +19,21 @@ keeping translated allocator code close enough to upstream to audit.
 - Tier C, exported C ABI: exported symbols implemented through `src/ffi/`,
   translated raw modules, explicit interposition shims, and build-mode glue.
   Dynamic exports are validated separately from Rust module visibility.
+- Tier E, embedder interface: `rimalloc::hooks` and `set_platform!`, exported
+  only by the no-OS backend. An embedder implements `hooks::Platform` to run
+  the allocator with no operating system.
 - Tier I, internal implementation: `src/allocator/`, `src/types/`,
-  `src/internal/`, and `src/platform/`. These modules carry allocator state,
-  translated helpers, strict wrapper types, platform calls, atomics, and
-  provenance-sensitive code. They are not public API.
+  `src/internal/`, and `src/pal/`. These modules carry allocator state,
+  translated helpers, strict wrapper types, atomics, and provenance-sensitive
+  code. They are not public API.
+- Platform abstraction layer: `src/pal/` is the only code that knows which
+  operating system or CPU it is built for. It selects one backend (`linux`,
+  `apple`, `freebsd`, `windows`, or `hooks` for no OS) and exposes it to the
+  rest of the crate through one contract. The allocator core contains no
+  target predicates. `PAL_SPEC.md` is the design and its verification record.
 - Build glue: `build.rs` owns C ABI and interposition build setup, including
-  optional C/C++ shims, TLS shims, export scripts, and linker flags.
+  optional C/C++ shims, export scripts, and linker flags. A default build runs
+  no C compiler.
 - Policy gates: `scripts/` and focused tests enforce public boundaries,
   ABI/layout drift, feature behavior, concurrency protocols, and behavioral
   parity.
@@ -63,10 +72,11 @@ Start with these owners instead of searching the whole tree:
 | Free routing | `src/allocator/free.rs`; abandoned-page routing in `src/allocator/free/abandoned.rs` |
 | Page lifecycle and queues | `src/allocator/page.rs` and its `page/` children |
 | Arena lifecycle and OS-backed regions | `src/allocator/arena.rs` and its `arena/` children, especially `metadata.rs`, `os_memory.rs`, `purge.rs`, and `abandoned.rs` |
-| Process, thread, TLS, and subprocess initialization | `src/allocator/init.rs` orchestrates; `init/cpu.rs`, `init/thread.rs`, `init/tls.rs`, `init/subproc.rs`, and `init/subproc_registry.rs` own the component lifecycles |
+| Process, thread, TLS, and subprocess initialization | `src/allocator/init.rs` orchestrates; `init/thread.rs`, `init/tls.rs`, `init/subproc.rs`, and `init/subproc_registry.rs` own the component lifecycles |
 | Options and diagnostics policy | `src/allocator/options.rs` orchestrates; `options/storage.rs` owns option state and `options/diagnostics.rs` owns output/callback handling; Rust facade in `src/safe/options.rs` |
 | Statistics mutation, aggregation, and rendering | `src/allocator/stats.rs` owns ABI/orchestration; `stats/counters.rs`, `stats/process.rs`, and `stats/render.rs` own their operation families; Rust snapshots in `src/safe/stats.rs` |
-| Maintained Linux platform primitives | `src/platform/os.rs`, dispatched through `src/platform/mod.rs` and `src/platform/unix.rs` |
+| OS memory policy (translated `os.c`) | `src/allocator/os.rs`, on the primitives in `src/pal/mod.rs` |
+| Platform primitives, thread-local storage, locks, architecture code | `src/pal/`: `contract.rs` is the contract, `backend/` its implementations, `sys/` the only OS declarations |
 
 Public boundary detail lives in the [API inventory](docs/api-inventory.md),
 hot-path evidence rules live in the [performance policy](docs/performance.md),

@@ -240,7 +240,7 @@ move can happen later only with the same parity evidence and inventory checks.
 | New public-header macro translations or header-level compatibility helpers | `src/ffi/headers.rs`, exposed through `raw::headers` when they are part of the raw header mirror |
 | New exported C ABI implementations or symbol aliases | the matching classified implementation file checked by `scripts/check-ffi-boundary.py`; update that script if a new export file is introduced |
 | New malloc-family or C++ override symbols | `src/raw/macros.rs` or a classified platform override file |
-| New runtime, init, assembly, or platform ABI shims | `src/allocator/init.rs`, `src/platform/mod.rs`, a platform-specific `src/platform/*.rs` file, or another file classified by `scripts/check-ffi-boundary.py` |
+| New runtime, init, assembly, or platform ABI shims | `src/allocator/init.rs`, `src/pal/mod.rs`, a backend file under `src/pal/`, or another file classified by `scripts/check-ffi-boundary.py` |
 | New internal C-shaped compatibility alias needed by translated code | `src/ffi/mimalloc.rs` or a private translated module, not the default `raw` facade |
 | New allocator implementation logic | private allocator modules such as `alloc`, `free`, `heap`, `page`, `arena`, `os`, or `threadlocal`; do not re-export it from default `raw` |
 

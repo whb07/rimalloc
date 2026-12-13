@@ -13,8 +13,24 @@ All notable changes to this repository should be recorded here.
 - Add the explicit `raw` compatibility facade for C-shaped Rust access.
 - Add package metadata, project documentation, and initial policy documents.
 
+- Add the platform abstraction layer (`src/pal/`, `PAL_SPEC.md`): one backend
+  selected per target, the allocator core free of target predicates, and
+  thread-local storage defined in assembly on ELF targets.
+- Add the no-OS backend and its embedder interface, `rimalloc::hooks` and
+  `set_platform!` (Tier E), for `target_os = "none"` targets.
+- Add Windows MSVC (x86_64, aarch64), riscv64 Linux, Android aarch64 and
+  FreeBSD x86_64 backends. They build and their bindings are verified at
+  compile time; none has been run.
+- Add compile-matrix, bindings, no-std consumer and hooks-backend gates.
+
 ### Changed
 
+- The crate is `#![no_std]` on every target; the `std` feature only adds panic
+  catching around user callbacks. Error types implement `core::error::Error`
+  unconditionally.
+- The allocator lock on Linux is a futex word instead of a pthread mutex, in
+  debug and release alike.
+- A default build no longer needs a C compiler.
 - Make implementation modules private at the crate root so translated internal
   structure does not become accidental Rust API.
 - Narrow the default `raw` facade to public C-header-compatible paths:
@@ -24,6 +40,9 @@ All notable changes to this repository should be recorded here.
 
 ### Removed
 
+- Remove the `tls-shim` feature and the C thread-local shims it compiled.
+- Remove 32-bit, WASI and Emscripten support: those targets are rejected at
+  compile time.
 - Remove broad implementation-module exposure from the `raw` facade. Use root
   `raw::mi_*`, `raw::abi`, `raw::mimalloc`, or `raw::headers` for supported raw
   C-header compatibility paths.

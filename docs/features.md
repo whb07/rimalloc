@@ -1,11 +1,13 @@
 # Feature Policy
 
-Default features are intentionally empty. Linux non-test builds use `no_std`
-unless the `std` feature is enabled.
+Default features are intentionally empty. The crate is `no_std` on every target
+outside test builds; the `std` feature links `std` and selects no platform
+code.
 
 ## Features
 
-- `std`: tooling, tests, docs, and examples support. This is opt-in.
+- `std`: links `std`, which lets the unsafe callback guards catch a panicking
+  callback. Examples and tooling require it. This is opt-in.
 - `bench`: Criterion benchmarks; implies `std`.
 - `compare`: comparison benchmark/test code.
 - `bench-diagnostics`: benchmark-only hotspot counters for local profiling.

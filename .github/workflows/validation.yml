@@ -130,6 +130,34 @@ jobs:
         run: scripts/check-compile-matrix.py --list-targets | xargs rustup target add
       - name: Required, pending, and rejected targets
         run: scripts/check-compile-matrix.py
+      - name: Bindings of the targets that cannot be run here
+        run: |
+          for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc \
+            riscv64gc-unknown-linux-gnu aarch64-linux-android x86_64-unknown-freebsd; do
+            cargo check --tests --features std --target "$target"
+          done
+      - name: A no_std binary links the crate, hosted and freestanding
+        run: scripts/check-no-std-consumer.sh x86_64-unknown-linux-musl x86_64-unknown-none aarch64-unknown-none
+      - name: A default build needs no C compiler
+        run: CC=false CXX=false cargo build --lib --release
+
+  hooks-backend:
+    name: No-OS backend on a host
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - name: Unit tests and both embedder modes on the hooks backend
+        run: scripts/check-hooks-backend.sh
+
+  windows:
+    name: Windows smoke validation
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - name: Windows allocator tests
+        run: cargo test --quiet --features std
 
   safety-stress:
     name: Safety and stress tests

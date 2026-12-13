@@ -150,8 +150,17 @@ dependencies, supported combinations, and verification commands.
 
 ## Supported Targets
 
-See `docs/platforms.md` for the maintained-target and artifact-status matrix,
-and `docs/limitations.md` for current caveats.
+The crate is `#![no_std]` on every target; the `std` feature is optional. One
+platform backend is selected per target: Linux (glibc, musl, Android), macOS,
+FreeBSD, Windows, or, on a target with no operating system, a backend whose
+memory and thread lifecycle the embedder supplies through `rimalloc::hooks`.
+Any other target is rejected at compile time. Only Linux x86_64 GNU is a
+maintained target, and several backends build but have never been run.
+
+See `docs/platforms.md` for the target table and the maintained-target and
+artifact-status matrix, `PAL_SPEC.md` for the platform layer's design and what
+has been verified on each target, and `docs/limitations.md` for current
+caveats.
 
 ## Verification
 

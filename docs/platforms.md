@@ -43,7 +43,8 @@ has been verified on each target.
 | `aarch64-apple-darwin`, `x86_64-apple-darwin` | `apple` | Builds; `aarch64` passes the test suite and DYLD interposition; not maintained |
 | `x86_64-unknown-none`, `aarch64-unknown-none` | `hooks` | Builds and links; behaviour is tested by forcing the backend on a host |
 | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | `windows` | Builds; never run |
-| `riscv64gc-unknown-linux-gnu`, `aarch64-linux-android` | `linux` | Builds; never run |
+| `riscv64gc-unknown-linux-gnu` | `linux` | Builds; unit tests pass under user-mode emulation |
+| `aarch64-linux-android` | `linux` | Builds; never run |
 | `x86_64-unknown-freebsd` | `freebsd` | Builds; never run |
 | 32-bit targets, WASI, Emscripten, everything else | none | Rejected at compile time |
 

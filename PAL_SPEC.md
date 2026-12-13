@@ -122,7 +122,7 @@ change the maintained-target policy in `docs/platforms.md`.
 |---|---|---|
 | Gated | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin` | Builds with no features and with `std`; tests run in CI |
 | Gated (build) | `x86_64-unknown-none`, `aarch64-unknown-none` | Builds with no features in CI. Behaviour is tested through the `hooks` backend forced on a host (section 7.5) |
-| Ported, not yet run | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `riscv64gc-unknown-linux-gnu`, `aarch64-linux-android`, `x86_64-unknown-freebsd` | Builds with no features and with `std`, and its bindings verify at compile time. Joins the gated set when its tests have run |
+| Ported, not yet gated | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `riscv64gc-unknown-linux-gnu`, `aarch64-linux-android`, `x86_64-unknown-freebsd` | Builds with no features and with `std`, and its bindings verify at compile time. Joins the gated set when its tests run in CI |
 | Rejected | Everything else, including all 32-bit targets, WASI and Emscripten | `compile_error!` naming the target and pointing at this document |
 
 Rule: a target is either selected by exactly one backend or rejected with one
@@ -386,7 +386,8 @@ suite runs on this storage in debug and release, with and without `std`; a
 test reads a new thread's slots from a raw `pthread` start routine before it
 has allocated and finds the sentinels; and the `c-abi` and `interpose`
 artifacts pass the static, `dlopen`, `LD_PRELOAD` and C++ consumer scripts on
-x86_64. The riscv64 and FreeBSD sequences assemble and are not run.
+x86_64. The riscv64 sequence passes the unit tests under `qemu-user`; the
+FreeBSD build uses the x86_64 sequence and has not been run.
 
 Android does not use this backend's storage: bionic's loader gives a library
 opened at run time no initial-exec thread-local space, so `tls::pthread_key`
@@ -978,13 +979,15 @@ if the architecture is new, a `sys` table verified by G7, and a CI job.
 | `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` | The same 8 test configurations; release artifacts with the C, `dlopen`, `LD_PRELOAD` and C++ consumers; ABI symbols and feature ABI; feature powerset; thread stress; the hot-path assembly capture; the no-std consumer. Emulated container |
 | `x86_64-unknown-none`, `aarch64-unknown-none` | Library and a complete embedder binary build and link in debug and release. Not run |
 | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | Library and every test target build; bindings verified at compile time. **Never run** |
-| `riscv64gc-unknown-linux-gnu`, `aarch64-linux-android`, `x86_64-unknown-freebsd` | Library and every test target build; bindings verified at compile time. **Never run** |
+| `riscv64gc-unknown-linux-gnu` | The library's 305 unit tests pass in debug and release under `qemu-user` (cross-linked in the aarch64 container), including the thread-local, thread id and futex tests. Integration tests and artifact scripts not run |
+| `aarch64-linux-android`, `x86_64-unknown-freebsd` | Library and every test target build; bindings verified at compile time. **Never run** |
 
 ### 14.2 What was not verified
 
-- **Windows, Android, FreeBSD and riscv64 have never executed.** Their code
+- **Windows, Android and FreeBSD have never executed.** Their code
   type-checks and assembles, and their bindings match the reference crates.
-  Each needs its CI job to pass before it is relied on.
+  Each needs its CI job to pass before it is relied on. riscv64 has run only
+  under user-mode emulation.
 - **Benchmarks.** `benchmarks/thresholds.json` was not run: no x86_64 Linux
   hardware was available, only emulation. A cross-thread churn benchmark on
   native aarch64 Linux (8 producer and 8 consumer threads, thread creation

@@ -204,6 +204,14 @@ unsafe extern "C" {
     pub(crate) static mut environ: *mut *mut c_char;
 }
 
+// The C library's standard streams, to recognize a `FILE*` passed where an
+// output function is expected (upstream's legacy `mi_stats_print(stdout)`).
+#[cfg(target_env = "musl")]
+unsafe extern "C" {
+    pub(crate) static stdout: *mut c_void;
+    pub(crate) static stderr: *mut c_void;
+}
+
 // glibc's shared object exports `pthread_atfork` only on its older
 // architectures. Elsewhere (aarch64, for one) it exists only in
 // `libc_nonshared.a`, which a `no_std` cdylib does not link, so glibc builds

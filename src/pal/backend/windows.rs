@@ -17,9 +17,9 @@ use core::mem::MaybeUninit;
 use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use crate::allocator::arena::MI_ARENA_SLICE_ALIGN;
 use crate::os::_mi_os_get_aligned_hint;
 use crate::pal::contract::{self, mi_os_mem_config_t};
+use crate::bits::MI_MiB;
 use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
 
 pub(crate) use lock::Lock;
@@ -140,7 +140,7 @@ impl contract::Memory for Os {
                     size_of::<sys::MEMORY_BASIC_INFORMATION>(),
                 );
                 let base = info.assume_init().AllocationBase;
-                if base < addr && (addr as usize) - (base as usize) < MI_ARENA_SLICE_ALIGN {
+                if base < addr && (addr as usize) - (base as usize) < 4 * MI_MiB {
                     error = if sys::VirtualFree(base, 0, sys::MEM_RELEASE) != 0 {
                         0
                     } else {
@@ -333,6 +333,11 @@ impl contract::Services for Os {
         }
     }
 
+    unsafe fn c_getenv(name: *const c_char) -> *const c_char {
+        // SAFETY: the caller passes a nul-terminated name.
+        unsafe { sys::getenv(name) }
+    }
+
     unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
         if name.is_null() || result.is_null() || result_size == 0 {
             return false;
@@ -410,9 +415,10 @@ impl contract::Services for Os {
     unsafe fn realpath(name: *const c_char, resolved: *mut c_char) -> *mut c_char {
         // SAFETY: the caller sized `resolved` from `path_max`.
         let len = unsafe {
-            sys::GetFullPathNameA(name, sys::MAX_PATH as u32 + 1, resolved, ptr::null_mut())
+            sys::GetFullPathNameA(name, sys::MAX_PATH as u32, resolved, ptr::null_mut())
         };
-        if len == 0 || len as usize > sys::MAX_PATH {
+        // A path that does not fit is reported as the size it needs.
+        if len == 0 || len as usize >= sys::MAX_PATH {
             ptr::null_mut()
         } else {
             resolved
@@ -424,21 +430,27 @@ impl contract::Services for Os {
     }
 }
 
-/// The loader calls this for process and thread attach and detach. It stands
-/// in the image's TLS callback table, which exists for images with a TLS
-/// directory.
-unsafe extern "system" fn loader_callback(
-    _module: *mut c_void,
-    reason: u32,
-    _reserved: *mut c_void,
-) {
+// The loader calls the entries of the image's TLS callback table, which
+// exists for images with a TLS directory, for process and thread attach and
+// detach. As upstream does, attach is taken from an early entry, before other
+// initializers, and detach from a late one, after the thread-local
+// destructors of the C runtime and of Rust's standard library, which may
+// still allocate and free.
+
+unsafe extern "system" fn loader_attach(_module: *mut c_void, reason: u32, _reserved: *mut c_void) {
     // Make the linker keep the TLS directory.
     core::hint::black_box(&raw const sys::_tls_used);
+    if reason == sys::DLL_PROCESS_ATTACH {
+        // SAFETY: the loader calls this once, before any other thread runs.
+        unsafe { crate::pal::mi_process_attach() };
+    }
+}
+
+unsafe extern "system" fn loader_detach(_module: *mut c_void, reason: u32, _reserved: *mut c_void) {
     // SAFETY: the loader serializes these notifications; thread detach runs on
     // the exiting thread.
     unsafe {
         match reason {
-            sys::DLL_PROCESS_ATTACH => crate::pal::mi_process_attach(),
             sys::DLL_PROCESS_DETACH => crate::pal::mi_process_detach(),
             sys::DLL_THREAD_DETACH => crate::internal::_mi_thread_done(ptr::null_mut()),
             _ => {}
@@ -449,4 +461,9 @@ unsafe extern "system" fn loader_callback(
 #[used]
 #[unsafe(link_section = ".CRT$XLB")]
 pub(crate) static PROCESS_ATTACH: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) =
-    loader_callback;
+    loader_attach;
+
+#[used]
+#[unsafe(link_section = ".CRT$XLY")]
+pub(crate) static PROCESS_DETACH: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) =
+    loader_detach;

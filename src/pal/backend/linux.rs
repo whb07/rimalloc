@@ -326,7 +326,8 @@ impl contract::Memory for Os {
                 true,
                 &raw mut is_large,
             );
-            if !(*addr).is_null()
+            if cfg!(not(target_os = "android"))
+                && !(*addr).is_null()
                 && numa_node >= 0
                 && (numa_node as usize) < (8 * usize::BITS as usize)
             {
@@ -455,7 +456,7 @@ impl contract::Services for Os {
         unsafe { posix::out_stderr(msg) };
     }
 
-    #[cfg(target_env = "gnu")]
+    #[cfg(any(target_env = "gnu", target_env = "musl"))]
     fn is_stdio_stream(stream: *mut c_void) -> bool {
         // SAFETY: reads the C library's `FILE*` globals by value.
         stream == unsafe { sys::stdout } || stream == unsafe { sys::stderr }
@@ -496,7 +497,13 @@ impl contract::Services for Os {
         unsafe { sys::getenv(name) }
     }
 
+    // Android has one node: its sandbox need not allow the NUMA system calls,
+    // and upstream makes none there.
+
     fn numa_node() -> usize {
+        if cfg!(target_os = "android") {
+            return 0;
+        }
         let mut node: sys::c_ulong = 0;
         let mut ncpu: sys::c_ulong = 0;
         // SAFETY: `getcpu` writes the two words it is given; the cache argument is unused.
@@ -512,6 +519,9 @@ impl contract::Services for Os {
     }
 
     fn numa_node_count() -> usize {
+        if cfg!(target_os = "android") {
+            return 1;
+        }
         let mut node: usize = 0;
         let mut buf = [0 as c_char; 128];
         while node < 256 {

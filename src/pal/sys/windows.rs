@@ -211,6 +211,9 @@ unsafe extern "system" {
 }
 
 unsafe extern "C" {
+    /// The C runtime's `getenv`, for the C `mi_dupenv_s`.
+    pub(crate) fn getenv(name: *const c_char) -> *mut c_char;
+
     /// The image's TLS directory. Referring to it makes the linker emit the
     /// directory, without which the loader runs no TLS callbacks.
     pub(crate) static _tls_used: u8;

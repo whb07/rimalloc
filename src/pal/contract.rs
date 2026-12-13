@@ -71,6 +71,9 @@ pub(crate) trait Tls {
         true
     }
 
+    /// Returns what the slots took from the process, at process exit.
+    fn process_done() {}
+
     /// Unique among live threads, stable for the thread's life, greater than
     /// one, with its low two bits clear, and never
     /// `MI_THREADID_ABANDONED_MAPPED`.
@@ -78,7 +81,9 @@ pub(crate) trait Tls {
 }
 
 /// Page-level memory: upstream's `_mi_prim_*` memory set, with its signatures.
-/// Each call returns zero or an error number and leaves `errno` untouched.
+/// Each call returns zero or an error number. The calls a `free` can reach
+/// (`free`, `decommit`, `reset`, `protect`) leave `errno` as they found it;
+/// an allocation may change it, as `malloc` may.
 pub(crate) trait Memory {
     /// True if [`Memory::thp_enable`] can do anything, so the core keeps the
     /// accounting that decides when to call it.

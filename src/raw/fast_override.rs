@@ -5,6 +5,8 @@
 use core::ffi::c_void;
 
 core::arch::global_asm!(
+    // Global, so that other codegen units of the crate can call it.
+    ".globl _mi_padding_shrink",
     ".hidden _mi_padding_shrink",
     ".type _mi_padding_shrink,@function",
     "_mi_padding_shrink:",

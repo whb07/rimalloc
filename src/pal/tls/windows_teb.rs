@@ -51,6 +51,16 @@ pub(crate) struct Tls;
 impl contract::Tls for Tls {
     const INIT_AS_NULL: bool = true;
 
+    fn process_done() {
+        for index in &INDEX {
+            let index = index.swap(sys::TLS_OUT_OF_INDEXES, Ordering::AcqRel);
+            if index != sys::TLS_OUT_OF_INDEXES {
+                // SAFETY: `index` came from `TlsAlloc` and is freed once.
+                let _ = unsafe { sys::TlsFree(index) };
+            }
+        }
+    }
+
     #[inline(always)]
     fn get<const SLOT: usize>() -> *mut c_void {
         let index = INDEX[SLOT].load(Ordering::Relaxed);

@@ -810,9 +810,18 @@ unsafe fn mi_process_init_inner() {
             }
             mi_heap_main_init();
             crate::allocator::threadlocal::_mi_thread_locals_init();
-            let _ = crate::allocator::page_map::_mi_page_map_init();
+            // With no page allocator the page map is carved from the first
+            // donated region, when one arrives.
+            if crate::prim::os_alloc_available() {
+                let _ = crate::allocator::page_map::_mi_page_map_init();
+            }
             crate::prim::_mi_prim_thread_init_auto_done();
-            _mi_theap_default_set(ptr::addr_of_mut!(theap_main));
+            // The static thread heap belongs to the thread recorded as its
+            // owner, which is this one unless another thread touched the main
+            // heap first; this thread then gets an ordinary heap below.
+            if mi_is_main_thread_fast() {
+                _mi_theap_default_set(ptr::addr_of_mut!(theap_main));
+            }
             if !crate::allocator::init::_mi_thread_is_initialized() && !thread::init_default().is_null() {
                 let heap = mi_heap_main();
                 if !heap.is_null() {
@@ -919,6 +928,7 @@ pub unsafe extern "C" fn mi_process_done() {
                 ptr::null_mut(),
             );
         }
+        crate::pal::tls_process_done();
         _mi_allocator_done();
         OS_PRELOADING.store(true, Ordering::Relaxed);
     }

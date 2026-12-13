@@ -135,7 +135,9 @@ fn carve(size: usize, align: usize) -> Option<(*mut c_void, bool)> {
         return None;
     }
     let cursor = CARVE_CURSOR.load(Ordering::Relaxed);
-    let start = cursor.checked_next_multiple_of(align.max(1))?;
+    // Page-aligned, as a page allocator's memory is: a donated region may
+    // start at any address.
+    let start = cursor.checked_next_multiple_of(align.max(config().page_size))?;
     let end = start.checked_add(size)?;
     if end > CARVE_END.load(Ordering::Relaxed) {
         return None;
@@ -384,14 +386,22 @@ pub mod api {
     ///    context is freed or reused. The context's address is the thread id:
     ///    reusing it without `thread_exit` makes a new thread impersonate the
     ///    old one's page ownership, which is memory-unsafe, not just a leak.
-    /// 4. The allocator is not re-entrant. An interrupt handler that can
-    ///    interrupt allocator code must not allocate on the same context.
+    /// 4. The allocator is not re-entrant, and it takes locks. Code that can
+    ///    interrupt an allocator call, such as an interrupt handler, must not
+    ///    call the allocator at all, not even to free, and not even on a
+    ///    context of its own: it would wait forever for a lock the code it
+    ///    interrupted holds.
     /// 5. Every range returned by [`os_alloc`](Platform::os_alloc) or passed
     ///    to [`add_region`] is committed, writable, owned exclusively by the
     ///    allocator until it is passed to [`os_free`](Platform::os_free) (or,
     ///    for a donated region, forever), reports `is_zero` truthfully, and
     ///    lies within `[ADDRESS_BASE, ADDRESS_BASE + 2^VIRTUAL_ADDRESS_BITS)`.
-    /// 6. No method allocates from this allocator.
+    /// 6. No method allocates from this allocator, and no method unwinds.
+    /// 7. A thread waiting in [`relax`](Platform::relax) lets the thread that
+    ///    holds the lock run. The default only spins, which is enough when
+    ///    threads are preempted or run on separate processors. A cooperative
+    ///    or strict-priority scheduler must yield to the holder, which may be
+    ///    inside [`os_alloc`](Platform::os_alloc).
     pub unsafe trait Platform {
         /// The calling thread's context.
         fn thread_context() -> NonNull<ThreadContext>;
@@ -400,7 +410,9 @@ pub mod api {
         /// power of two); the allocator copes with a less aligned range by
         /// asking for a larger one. Returning `None` always, as the default
         /// does, selects fixed-region mode: the allocator then serves only
-        /// from memory donated with [`add_region`].
+        /// from memory donated with [`add_region`]. The allocator decides
+        /// this once, from the first call (a request for one page): a page
+        /// allocator must be able to serve that call.
         ///
         /// # Safety
         ///
@@ -431,8 +443,8 @@ pub mod api {
         /// map.
         const VIRTUAL_ADDRESS_BITS: usize = MAX_VIRTUAL_ADDRESS_BITS;
 
-        /// Called by a thread waiting for an allocator lock. A preemptive
-        /// kernel can yield here.
+        /// Called by a thread waiting for an allocator lock; see obligation
+        /// 7.
         fn relax() {
             core::hint::spin_loop();
         }
@@ -521,20 +533,30 @@ pub mod api {
     }
 
     /// Initializes the allocator now instead of on the first allocation. In
-    /// fixed-region mode, donate a region with [`add_region`] first.
+    /// fixed-region mode allocation fails until a region has been donated
+    /// with [`add_region`], before or after this call.
     pub fn init() {
         // SAFETY: process initialization runs once and is safe to request
         // from any thread.
         unsafe { crate::allocator::init::mi_process_init() };
     }
 
-    /// Donates `len` bytes at `start` to the allocator, forever. Returns
-    /// false, leaving the region untouched by later allocation, if it is
-    /// outside the platform's address span or too small to hold an arena.
+    /// Donates `len` bytes at `start` to the allocator, forever.
     ///
-    /// In fixed-region mode the first donation must come before the first
-    /// allocation and before [`init`]; this call initializes the allocator.
-    /// Part of each region there holds the page map that covers it.
+    /// Returns false, leaving the region untouched, if it is outside the
+    /// platform's address span or too small. A region is usable in 32 MiB
+    /// arenas, so it must hold at least one, after its start is rounded up
+    /// and its end rounded down to 64 KiB.
+    ///
+    /// In fixed-region mode each region must also hold the part of the page
+    /// map that covers it: 64 KiB for every 512 MiB it spans, and, in the
+    /// first region, 8 bytes for every 512 MiB of the platform's address
+    /// span (4 MiB at 48 address bits), so a small
+    /// [`VIRTUAL_ADDRESS_BITS`](Platform::VIRTUAL_ADDRESS_BITS) leaves more
+    /// of the first region usable. If the allocator has no room for another
+    /// region (it takes 160) the call also returns false, and in that one
+    /// case the region may already hold page map entries and must not be
+    /// reused.
     ///
     /// # Safety
     ///
@@ -542,28 +564,57 @@ pub mod api {
     /// `is_zero` must be true only if every byte of it is zero.
     pub unsafe fn add_region(start: NonNull<u8>, len: usize, is_zero: bool) -> bool {
         let begin = start.as_ptr() as usize;
-        let Some(end) = begin.checked_add(len) else {
-            return false;
+        let end = match begin.checked_add(len) {
+            Some(end) => end,
+            // The region ends at the top of the address space: its last,
+            // partial slice is left unused.
+            None if begin.checked_add(len - 1).is_some() => usize::MAX & !(MI_ARENA_SLICE_ALIGN - 1),
+            None => return false,
         };
         let base = address_base();
         if begin < base || end - base > address_span() {
             return false;
         }
+        // Needs no memory: without a page allocator the page map waits for
+        // the first region.
+        init();
 
         REGION_LOCK.lock();
         let fixed_region = !has_os_alloc();
+        let arena_end = end & !(MI_ARENA_SLICE_ALIGN - 1);
+        let holds_an_arena = |arena_begin: usize| {
+            arena_begin
+                .checked_next_multiple_of(MI_ARENA_SLICE_ALIGN)
+                .is_some_and(|arena_begin| {
+                    arena_end > arena_begin && arena_end - arena_begin >= MI_ARENA_MIN_SIZE
+                })
+        };
+        // Refuse a region that is too small before anything is put in it.
+        let reserve = if fixed_region {
+            // SAFETY: `init` set up the platform's memory configuration.
+            unsafe { crate::allocator::page_map::_mi_page_map_reserve_bound(end - begin) }
+        } else {
+            0
+        };
+        if !begin.checked_add(reserve).is_some_and(holds_an_arena) {
+            // SAFETY: this thread took the lock above.
+            unsafe { REGION_LOCK.unlock() };
+            return false;
+        }
+
         if fixed_region {
-            // The allocator's own requests come out of this region until it is
-            // set up: first the page map itself, then the submaps covering it.
+            // The page map's own requests come out of the front of this
+            // region: the map itself for the first region, then the submaps
+            // covering the region.
             CARVE_CURSOR.store(begin, Ordering::Relaxed);
             CARVE_END.store(end, Ordering::Relaxed);
             CARVE_IS_ZERO.store(u8::from(is_zero), Ordering::Relaxed);
             CARVE_OWNER.store(super::Tls::thread_id(), Ordering::Release);
         }
-        init();
-        // SAFETY: the page map is initialized and the caller owns the range.
+        // SAFETY: the process is initialized, the caller owns the range, and
+        // the lock keeps other threads from creating the page map.
         let mapped = unsafe {
-            crate::allocator::page_map::_mi_page_map_ensure_range(start.as_ptr().cast(), len)
+            crate::allocator::page_map::_mi_page_map_ensure_range(start.as_ptr().cast(), end - begin)
         };
         let arena_begin = if fixed_region {
             CARVE_OWNER.store(0, Ordering::Release);
@@ -573,10 +624,8 @@ pub mod api {
         };
 
         let arena_begin = arena_begin.next_multiple_of(MI_ARENA_SLICE_ALIGN);
-        let arena_end = end & !(MI_ARENA_SLICE_ALIGN - 1);
         let managed = mapped
-            && arena_end > arena_begin
-            && arena_end - arena_begin >= MI_ARENA_MIN_SIZE
+            && holds_an_arena(arena_begin)
             // SAFETY: the caller donates this committed, exclusively owned
             // range, which the page map now covers. It is pinned: the
             // allocator never decommits or returns it.
@@ -624,55 +673,55 @@ pub mod api {
 macro_rules! set_platform {
     ($platform:ty) => {
         const _: () = {
-            use ::core::option::Option;
-            use ::core::ptr::NonNull;
-            use $crate::hooks::{OsAllocation, Platform, PlatformConfig, ThreadContext};
+            #[unsafe(no_mangle)]
+            static __rimalloc_hooks_v1_config: $crate::hooks::PlatformConfig =
+                $crate::hooks::PlatformConfig::of::<$platform>();
 
             #[unsafe(no_mangle)]
-            static __rimalloc_hooks_v1_config: PlatformConfig =
-                PlatformConfig::of::<$platform>();
-
-            #[unsafe(no_mangle)]
-            fn __rimalloc_hooks_v1_thread_context() -> NonNull<ThreadContext> {
-                <$platform as Platform>::thread_context()
+            fn __rimalloc_hooks_v1_thread_context()
+            -> ::core::ptr::NonNull<$crate::hooks::ThreadContext> {
+                <$platform as $crate::hooks::Platform>::thread_context()
             }
 
             #[unsafe(no_mangle)]
-            fn __rimalloc_hooks_v1_os_alloc(size: usize, align: usize) -> Option<OsAllocation> {
+            fn __rimalloc_hooks_v1_os_alloc(
+                size: usize,
+                align: usize,
+            ) -> ::core::option::Option<$crate::hooks::OsAllocation> {
                 // SAFETY: only the allocator calls this symbol.
-                unsafe { <$platform as Platform>::os_alloc(size, align) }
+                unsafe { <$platform as $crate::hooks::Platform>::os_alloc(size, align) }
             }
 
             #[unsafe(no_mangle)]
-            fn __rimalloc_hooks_v1_os_free(ptr: NonNull<u8>, size: usize) {
+            fn __rimalloc_hooks_v1_os_free(ptr: ::core::ptr::NonNull<u8>, size: usize) {
                 // SAFETY: only the allocator calls this symbol, with a range
                 // `os_alloc` returned.
-                unsafe { <$platform as Platform>::os_free(ptr, size) }
+                unsafe { <$platform as $crate::hooks::Platform>::os_free(ptr, size) }
             }
 
             #[unsafe(no_mangle)]
             fn __rimalloc_hooks_v1_relax() {
-                <$platform as Platform>::relax()
+                <$platform as $crate::hooks::Platform>::relax()
             }
 
             #[unsafe(no_mangle)]
-            fn __rimalloc_hooks_v1_clock_ms() -> Option<u64> {
-                <$platform as Platform>::clock_ms()
+            fn __rimalloc_hooks_v1_clock_ms() -> ::core::option::Option<u64> {
+                <$platform as $crate::hooks::Platform>::clock_ms()
             }
 
             #[unsafe(no_mangle)]
             fn __rimalloc_hooks_v1_entropy(buf: &mut [u8]) -> bool {
-                <$platform as Platform>::entropy(buf)
+                <$platform as $crate::hooks::Platform>::entropy(buf)
             }
 
             #[unsafe(no_mangle)]
             fn __rimalloc_hooks_v1_diagnostic(msg: &[u8]) {
-                <$platform as Platform>::diagnostic(msg)
+                <$platform as $crate::hooks::Platform>::diagnostic(msg)
             }
 
             #[unsafe(no_mangle)]
             fn __rimalloc_hooks_v1_abort() -> ! {
-                <$platform as Platform>::abort()
+                <$platform as $crate::hooks::Platform>::abort()
             }
         };
     };

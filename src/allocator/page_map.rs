@@ -295,6 +295,55 @@ unsafe fn mi_page_map_ensure_committed(
     Some(unsafe { CommittedSubmapSlot::from_raw(_mi_page_map_at(idx)) })
 }
 
+/// The number of address bits the page map covers.
+fn mi_page_map_vbits() -> usize {
+    // A platform with an address base fixes the mapped span itself.
+    let mut vbits = if crate::pal::HAS_ADDRESS_BASE {
+        0
+    } else {
+        mi_option_get_clamp(mi_option_t::mi_option_max_vabits, 0, MI_SIZE_BITS as core::ffi::c_long) as usize
+    };
+    if vbits == 0 {
+        vbits = unsafe { _mi_os_virtual_address_bits() }.min(crate::bits::MI_MAX_VABITS);
+    }
+    vbits.max(MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT)
+}
+
+/// The size of the page map's top level for `vbits` address bits.
+fn mi_page_map_top_size(vbits: usize) -> usize {
+    let count = 1usize << (vbits - MI_PAGE_MAP_SUB_SHIFT - MI_ARENA_SLICE_SHIFT);
+    _mi_align_up(
+        count * core::mem::size_of::<mi_submap_t>(),
+        unsafe { crate::os::_mi_os_page_size_typed().get() },
+    )
+}
+
+/// An upper bound on the memory the page map requests from the platform to
+/// cover a range of `len` bytes: the map itself while it does not exist, and
+/// a submap for each top-level entry the range can touch.
+///
+/// # Safety
+///
+/// The platform's memory configuration must be initialized.
+pub(crate) unsafe fn _mi_page_map_reserve_bound(len: usize) -> usize {
+    let os_page_size = unsafe { crate::os::_mi_os_page_size_typed().get() };
+    // Each request is rounded as the platform layer rounds it, and may start
+    // on the next page boundary.
+    let request = |size: usize| {
+        _mi_align_up(unsafe { crate::os::_mi_os_good_alloc_size(size) }, os_page_size)
+    };
+    let top = if unsafe { _mi_page_map }.is_null() {
+        request(mi_page_map_top_size(mi_page_map_vbits()) + MI_PAGE_MAP_SUB_SIZE)
+    } else {
+        0
+    };
+    // A range that is not aligned to an entry's span touches one entry more.
+    let entries = (len.saturating_sub(1) >> (MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT)) + 2;
+    os_page_size
+        .saturating_add(top)
+        .saturating_add(entries.saturating_mul(request(MI_PAGE_MAP_SUB_SIZE)))
+}
+
 /// # Safety
 ///
 /// Must be called during allocator initialization before concurrent page-map
@@ -305,19 +354,7 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
         return false;
     }
 
-    // A platform with an address base fixes the mapped span itself.
-    let mut vbits = if crate::pal::HAS_ADDRESS_BASE {
-        0
-    } else {
-        mi_option_get_clamp(mi_option_t::mi_option_max_vabits, 0, MI_SIZE_BITS as core::ffi::c_long) as usize
-    };
-    if vbits == 0 {
-        vbits = unsafe { _mi_os_virtual_address_bits() }.min(crate::bits::MI_MAX_VABITS);
-    }
-    if vbits < MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT {
-        vbits = MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT;
-    }
-
+    let vbits = mi_page_map_vbits();
     unsafe {
         mi_page_map_max_address = if vbits >= MI_SIZE_BITS {
             (usize::MAX - (1usize << MI_ARENA_SLICE_SHIFT) + 1) as *mut c_void
@@ -328,11 +365,7 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
     }
     crate::internal::mi_assert!(unsafe { mi_page_map_count } <= MI_PAGE_MAP_COUNT);
 
-    let os_page_size = unsafe { crate::os::_mi_os_page_size_typed().get() };
-    let page_map_size = _mi_align_up(
-        unsafe { mi_page_map_count } * core::mem::size_of::<mi_submap_t>(),
-        os_page_size,
-    );
+    let page_map_size = mi_page_map_top_size(vbits);
     let submap_size = MI_PAGE_MAP_SUB_SIZE;
     let reserve_size = page_map_size + submap_size;
     let commit = page_map_size <= 64 * MI_KiB
@@ -396,17 +429,19 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
 }
 
 /// Publishes every submap covering `start..start + len`, so that registering a
-/// page in that range never has to allocate one. Returns false if the range is
-/// outside the page map or a submap cannot be allocated.
+/// page in that range never has to allocate one, creating the page map first
+/// if it does not exist. Returns false if the range is outside the page map
+/// or the memory cannot be allocated.
 ///
 /// # Safety
 ///
-/// The page map must be initialized and not concurrently destroyed.
+/// The process must be initialized, the page map not concurrently destroyed,
+/// and no other thread creating it.
 pub(crate) unsafe fn _mi_page_map_ensure_range(start: *const c_void, len: usize) -> bool {
     if len == 0 {
         return true;
     }
-    if unsafe { _mi_page_map }.is_null() {
+    if unsafe { _mi_page_map }.is_null() && !unsafe { _mi_page_map_init() } {
         return false;
     }
     let (Some(first), Some(last)) = (

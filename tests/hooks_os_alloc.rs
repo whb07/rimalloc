@@ -151,15 +151,24 @@ fn a_donated_region_is_served_alongside_the_page_allocator() {
     // SAFETY: the mapping is fresh, zeroed, and never used by anything else.
     assert!(unsafe { hooks::add_region(region.ptr, REGION, true) });
 
+    // The allocator fills the arenas it has, the donated one among them,
+    // before it asks the page allocator for another.
+    let in_region = |p: *mut u8| {
+        let start = region.ptr.as_ptr() as usize;
+        (start..start + REGION).contains(&(p as usize))
+    };
     // SAFETY: each block is used within its size and freed once.
     unsafe {
-        let blocks: Vec<_> = (0..64).map(|_| mi_malloc(256 << 10).cast::<u8>()).collect();
-        assert!(blocks.iter().all(|p| !p.is_null()));
-        for (index, p) in blocks.iter().enumerate() {
-            fill(*p, 256 << 10, index as u8);
+        let mut blocks = Vec::new();
+        while !blocks.iter().copied().any(in_region) {
+            assert!(blocks.len() < 512, "the donated region was never used");
+            let p = mi_malloc(1 << 20).cast::<u8>();
+            assert!(!p.is_null());
+            fill(p, 1 << 20, blocks.len() as u8);
+            blocks.push(p);
         }
         for (index, p) in blocks.into_iter().enumerate() {
-            assert!(holds(p, 256 << 10, index as u8));
+            assert!(holds(p, 1 << 20, index as u8));
             mi_free(p.cast());
         }
     }

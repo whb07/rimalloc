@@ -112,20 +112,28 @@ const _: () = {
     );
 };
 
-/// The offsets `tls::windows_teb` reads are the documented `TEB` layout:
-/// 64 direct TLS slots, then, after the fields between them, the pointer to
-/// the expansion slots.
-#[test]
-fn teb_offsets_are_consistent() {
-    assert_eq!(sys::TLS_DIRECT_SLOTS, 64);
-    assert_eq!(sys::TLS_EXPANSION_SLOTS, 1024);
-    assert_eq!(sys::TEB_TLS_SLOTS, 0x1480);
-    assert_eq!(sys::TEB_TLS_EXPANSION_SLOTS, 0x1780);
-    assert_eq!(
-        sys::TEB_TLS_SLOTS + 64 * size_of::<usize>(),
-        0x1680,
-        "the direct slots end before the expansion pointer"
+// The offsets `tls::windows_teb` reads, against the system's `TEB`.
+const _: () = {
+    assert!(sys::TEB_TLS_SLOTS == core::mem::offset_of!(threading::TEB, TlsSlots));
+    assert!(sys::TEB_TLS_EXPANSION_SLOTS == core::mem::offset_of!(threading::TEB, TlsExpansionSlots));
+    // The direct slots end before the expansion pointer begins.
+    assert!(
+        sys::TEB_TLS_SLOTS + sys::TLS_DIRECT_SLOTS as usize * size_of::<usize>()
+            <= sys::TEB_TLS_EXPANSION_SLOTS
     );
+};
+
+// The C runtime's error numbers.
+const _: () = {
+    assert!(sys::EAGAIN == libc::EAGAIN);
+    assert!(sys::ENOMEM == libc::ENOMEM);
+    assert!(sys::EFAULT == libc::EFAULT);
+    assert!(sys::EINVAL == libc::EINVAL);
+    assert!(sys::EOVERFLOW == libc::EOVERFLOW);
+};
+
+#[test]
+fn the_teb_is_readable_and_handles_match() {
     assert!(!sys::teb().is_null());
     assert_eq!(
         sys::INVALID_HANDLE_VALUE as usize,

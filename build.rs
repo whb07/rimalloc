@@ -116,10 +116,11 @@ fn compile_cxx_new_shim(fast_new: bool) {
 ///
 /// A compiler named for the target (`CC_<triple>`, as the `cc` crate spells
 /// it) wins, then `CC`. With neither, the default compiler is used only when
-/// it can produce objects for the target: when not cross-compiling, or on
-/// macOS, whose compiler builds for either Apple architecture. Otherwise the
-/// build stops, because the host's compiler would silently build the shim for
-/// the wrong target.
+/// it can produce objects for the target: when not cross-compiling, between
+/// Linux C libraries on one architecture (the shims need only C symbols every
+/// C library has), or on macOS, whose compiler builds for either Apple
+/// architecture. Otherwise the build stops, because the host's compiler would
+/// silently build the shim for the wrong target.
 ///
 /// On macOS `cc` builds for the host architecture and running OS version, so
 /// the target architecture and rustc's deployment target are passed to match
@@ -131,8 +132,10 @@ fn target_compiler(tool_env: &str, default: &str) -> Command {
     let target_tool_env = format!("{tool_env}_{}", target.replace('-', "_"));
     println!("cargo:rerun-if-env-changed={target_tool_env}");
     let tool = env::var_os(&target_tool_env).or_else(|| env::var_os(tool_env));
-    let default_reaches_target =
-        target == host || (target_macos && host.ends_with("-apple-darwin"));
+    let same_arch = target.split('-').next() == host.split('-').next();
+    let default_reaches_target = target == host
+        || (target_macos && host.ends_with("-apple-darwin"))
+        || (same_arch && target.contains("-linux-") && host.contains("-linux-"));
     let mut compiler = match tool {
         Some(tool) => Command::new(tool),
         None if default_reaches_target => Command::new(default),

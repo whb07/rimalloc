@@ -239,25 +239,30 @@ compile_error!(
 );
 #[cfg(all(
     target_pointer_width = "64",
-    not(any(
-        mi_pal = "hooks",
-        target_os = "none",
-        all(
-            target_os = "linux",
-            any(target_env = "gnu", target_env = "musl"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(target_os = "linux", target_env = "gnu", target_arch = "riscv64"),
-        all(target_os = "android", target_arch = "aarch64"),
-        all(target_os = "freebsd", target_arch = "x86_64"),
-        all(
-            target_os = "macos",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        all(
-            windows,
-            target_env = "msvc",
-            any(target_arch = "x86_64", target_arch = "aarch64")
+    not(all(
+        target_endian = "little",
+        target_has_atomic = "64",
+        any(
+            mi_pal = "hooks",
+            target_os = "none",
+            all(
+                target_os = "linux",
+                any(target_env = "gnu", target_env = "musl"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(target_os = "linux", target_env = "gnu", target_arch = "riscv64"),
+            all(target_os = "android", target_arch = "aarch64"),
+            all(target_os = "freebsd", target_arch = "x86_64"),
+            all(
+                target_os = "macos",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(
+                windows,
+                target_env = "msvc",
+                not(target_vendor = "uwp"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         )
     ))
 ))]
@@ -270,6 +275,8 @@ macro_rules! supported_target {
         $(
             #[cfg(all(
                 target_pointer_width = "64",
+                target_endian = "little",
+                target_has_atomic = "64",
                 any(
                     mi_pal = "hooks",
                     target_os = "none",
@@ -288,6 +295,7 @@ macro_rules! supported_target {
                     all(
                         windows,
                         target_env = "msvc",
+                        not(target_vendor = "uwp"),
                         any(target_arch = "x86_64", target_arch = "aarch64")
                     )
                 )

@@ -521,7 +521,7 @@ pub unsafe extern "C" fn mi_malloc_size_checked(p: *mut c_void) -> usize {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _expand(block: *mut c_void, size: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_expand(block, size) }
@@ -529,7 +529,7 @@ pub unsafe extern "C" fn _expand(block: *mut c_void, size: usize) -> *mut c_void
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _msize_base(block: *mut c_void) -> usize {
     unsafe { crate::mimalloc::mi_malloc_size(block) }
@@ -537,7 +537,7 @@ pub unsafe extern "C" fn _msize_base(block: *mut c_void) -> usize {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _msize(block: *mut c_void) -> usize {
     unsafe { crate::mimalloc::mi_malloc_size(block) }
@@ -545,7 +545,7 @@ pub unsafe extern "C" fn _msize(block: *mut c_void) -> usize {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _free_base(block: *mut c_void) {
     unsafe { crate::mimalloc::mi_free(block) }
@@ -553,7 +553,7 @@ pub unsafe extern "C" fn _free_base(block: *mut c_void) {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(block: *mut c_void) {
     unsafe { crate::mimalloc::mi_free(block) }
@@ -561,7 +561,7 @@ pub unsafe extern "C" fn free(block: *mut c_void) {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_malloc(size) }
@@ -569,7 +569,7 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _malloc_base(size: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_malloc(size) }
@@ -577,7 +577,7 @@ pub unsafe extern "C" fn _malloc_base(size: usize) -> *mut c_void {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _realloc_base(block: *mut c_void, size: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_realloc(block, size) }
@@ -585,7 +585,7 @@ pub unsafe extern "C" fn _realloc_base(block: *mut c_void, size: usize) -> *mut 
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_realloc(block, size) }
@@ -593,7 +593,7 @@ pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _calloc_base(count: usize, size: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_calloc(count, size) }
@@ -601,7 +601,7 @@ pub unsafe extern "C" fn _calloc_base(count: usize, size: usize) -> *mut c_void 
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_calloc(count, size) }
@@ -609,7 +609,7 @@ pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _recalloc_base(
     block: *mut c_void,
@@ -621,7 +621,7 @@ pub unsafe extern "C" fn _recalloc_base(
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _recalloc(block: *mut c_void, count: usize, size: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_recalloc(block, count, size) }
@@ -629,7 +629,7 @@ pub unsafe extern "C" fn _recalloc(block: *mut c_void, count: usize, size: usize
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
     unsafe { crate::mimalloc::mi_free(block) }
@@ -637,7 +637,7 @@ pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
     unsafe { crate::mimalloc::mi_malloc_aligned(size, alignment) }
@@ -645,7 +645,7 @@ pub unsafe extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> *mut 
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_offset_malloc(
     size: usize,
@@ -657,7 +657,7 @@ pub unsafe extern "C" fn _aligned_offset_malloc(
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_msize(
     block: *mut c_void,
@@ -671,7 +671,7 @@ pub unsafe extern "C" fn _aligned_msize(
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_offset_realloc(
     block: *mut c_void,
@@ -684,7 +684,7 @@ pub unsafe extern "C" fn _aligned_offset_realloc(
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_offset_recalloc(
     block: *mut c_void,
@@ -698,7 +698,7 @@ pub unsafe extern "C" fn _aligned_offset_recalloc(
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_realloc(
     block: *mut c_void,
@@ -710,7 +710,7 @@ pub unsafe extern "C" fn _aligned_realloc(
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[cfg(windows)]
+#[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_recalloc(
     block: *mut c_void,
@@ -1356,7 +1356,12 @@ pub unsafe extern "C" fn mi_unix_reallocarray_export(
     unsafe { mi_unix_reallocarray(p, count, size) }
 }
 
-#[cfg(all(target_os = "linux", not(mi_sanitizer_runtime), not(miri)))]
+#[cfg(all(
+    target_os = "linux",
+    not(mi_pal = "hooks"),
+    not(mi_sanitizer_runtime),
+    not(miri)
+))]
 core::arch::global_asm!(
     ".weak reallocarr",
     ".type reallocarr,@function",

@@ -104,14 +104,15 @@ pub use arch::{_mi_memcpy, _mi_memset};
 pub(crate) use arch::{MAX_VABITS, cpu_init, pic_static, static_addr, table_or_inline_element};
 
 /// Gives the unmangled static named here hidden visibility, so that it never
-/// leaves the linked image and `static_addr!` may address it directly.
-#[cfg(target_os = "linux")]
+/// leaves the linked image: `static_addr!` may then address it directly, and
+/// the thread-local block's initial image binds to this image's copy.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 macro_rules! hidden_static {
     ($name:literal) => {
         core::arch::global_asm!(concat!(".hidden ", $name));
     };
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 macro_rules! hidden_static {
     ($name:literal) => {};
 }
@@ -142,6 +143,11 @@ pub(crate) fn tls_set<const SLOT: usize>(value: *mut c_void) {
 #[inline(always)]
 pub(crate) fn tls_slot_exists<const SLOT: usize>() -> bool {
     <backend::Tls as Tls>::slot_exists::<SLOT>()
+}
+
+/// See [`Tls::process_done`].
+pub(crate) fn tls_process_done() {
+    <backend::Tls as Tls>::process_done();
 }
 
 /// The calling thread's id; see [`Tls::thread_id`].

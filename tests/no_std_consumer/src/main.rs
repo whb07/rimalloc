@@ -77,7 +77,7 @@ mod board {
     rimalloc::set_platform!(Board);
 
     /// One 32 MiB arena and the page map that covers it.
-    const HEAP_SIZE: usize = 34 << 20;
+    const HEAP_SIZE: usize = 40 << 20;
 
     static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
 

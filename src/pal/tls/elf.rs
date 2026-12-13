@@ -15,9 +15,11 @@ const _: () = assert!(ThreadSlot::COUNT <= 8 && size_of::<usize>() == 8);
 const _: () = assert!(ThreadSlot::THEAP_DEFAULT == 0 && ThreadSlot::THEAP_CACHED == 1);
 const _: () = assert!(ThreadSlot::THEAP_MAIN == 2 && ThreadSlot::THREAD_LOCALS == 3);
 
-// The block: eight words, one cache line. The heap and thread-local-table
-// slots start at their empty sentinels so the allocation fast path needs no
-// null check. The symbol is global so accessors inlined into other crates can
+// The block: eight words, aligned as a pointer is. A stricter alignment than
+// the process's static thread-local area has (16 bytes on aarch64 glibc)
+// makes the loader refuse to `dlopen` a library that holds this block. The
+// heap and thread-local-table slots start at their empty sentinels so the
+// allocation fast path needs no null check. The symbol is global so accessors inlined into other crates can
 // name it, hidden so it never leaves the linked image, and versioned because
 // its layout is shared with the C ABI fast-path assembly (slot 0 at offset 0).
 global_asm!(
@@ -26,7 +28,7 @@ global_asm!(
     ".hidden __rimalloc_tls_v1",
     ".type __rimalloc_tls_v1,%tls_object",
     ".size __rimalloc_tls_v1,64",
-    ".p2align 6",
+    ".p2align 3",
     "__rimalloc_tls_v1:",
     ".quad {theap_empty}",
     ".quad {theap_empty}",

@@ -82,6 +82,18 @@ jobs:
         run: cargo test --quiet --features std
       - name: Layout matrix
         run: scripts/check-layout.sh
+      # The loader's rules for a library's thread-local storage differ by
+      # architecture: these consumers load and link the real artifacts.
+      - name: Build release artifacts for C/C++ consumers
+        run: scripts/build-release-artifacts.py
+      - name: C, dlopen, LD_PRELOAD and C++ consumers of the artifacts
+        env:
+          RIMALLOC_REUSE_RELEASE_ARTIFACTS: "1"
+        run: |
+          scripts/check-release-artifact-consumer.py
+          scripts/check-release-dlopen.py
+          scripts/check-release-ld-preload.py
+          scripts/check-release-cxx-artifacts.py
 
   macos:
     name: macOS ARM64 allocator validation

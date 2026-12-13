@@ -1130,6 +1130,13 @@ Each was found by a gate this work added, and is fixed:
   on it) and `tests/hooks_context_reuse.rs`.
 - `mi_thread_done()` on a thread that was already released failed an internal
   assertion in debug builds.
+- The thread-local block was aligned to 64 bytes instead of the 8 this
+  document specifies. glibc refuses to `dlopen` a library whose initial-exec
+  block is aligned more strictly than the process's static thread-local area,
+  which is 16 bytes on aarch64, so the shared library could be preloaded and
+  linked there but not opened at run time. x86-64, where that area is aligned
+  to 64, hid it, and only x86-64 ran the `dlopen` consumer; the aarch64 CI job
+  runs the artifact consumers now.
 
 A review of the finished branch on 2026-12-12 found these, which are fixed:
 

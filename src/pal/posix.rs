@@ -344,7 +344,7 @@ pub(crate) unsafe fn exit_hook_arm(theap: *mut mi_theap_t) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 pub(crate) fn thread_exit_key() -> sys::pthread_key_t {
     // SAFETY: reads the key by value.
     unsafe { THREAD_EXIT_KEY }

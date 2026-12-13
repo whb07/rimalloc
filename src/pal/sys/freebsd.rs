@@ -4,6 +4,9 @@
 //! crate.
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
+// Miri substitutes the thread-local and lock building blocks, which leaves
+// their bindings unused.
+#![cfg_attr(miri, allow(dead_code))]
 
 use core::ffi::{c_char, c_int, c_long, c_void};
 

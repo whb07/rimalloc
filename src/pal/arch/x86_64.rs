@@ -53,7 +53,7 @@ macro_rules! static_load_usize {
         value
     }};
 }
-#[cfg(not(all(target_os = "linux", not(miri))))]
+#[cfg(all(not(target_os = "linux"), not(miri)))]
 macro_rules! static_load_usize {
     ($static:path) => {
         // SAFETY: reads an initialized `usize` static by value.

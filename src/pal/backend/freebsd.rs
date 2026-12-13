@@ -32,7 +32,7 @@ pub use sys::c_wchar;
 pub(crate) use sys::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
 pub(crate) use tls::Tls;
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
 
 /// What a spinlock waiter does between attempts.

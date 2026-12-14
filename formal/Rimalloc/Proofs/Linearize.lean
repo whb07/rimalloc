@@ -117,11 +117,10 @@ theorem free_step (L : Layout c) (inv : Inv c s) {s' : State} {p : PageId} {b : 
       · exact Or.inl e
     exact ⟨q, i, ((h q i).2 ⟨h1, h2, this⟩).1, ((h q i).2 ⟨h1, h2, this⟩).2, rfl⟩
 
-/-- **Linearizability.** From a reachable state, every step is one contract
-step (`alloc`, `freeLocal`, `push`) or invisible to the contract. -/
-theorem linearizes (L : Layout c) (hs : Sufficient ord) (hr : Reachable c ord s) {a : Act}
+/-- Every step from a state satisfying the invariant is one contract step
+(`alloc`, `freeLocal`, `push`) or invisible to the contract. -/
+theorem linearizes_of_inv (L : Layout c) (inv : Model.Inv c s) {a : Act}
     (h : step c ord s a = some o) : Linearizes L s a o.s := by
-  have inv := reachable_inv hs hr
   cases a with
   | alloc t p =>
     simp only [step] at h
@@ -248,17 +247,25 @@ theorem linearizes (L : Layout c) (hs : Sufficient ord) (hr : Reachable c ord s)
            | (simp [e]; done)
            | (subst e; grind))
 
+/-- **Linearizability.** From a reachable state, every step is one contract
+step (`alloc`, `freeLocal`, `push`) or invisible to the contract. -/
+theorem linearizes (L : Layout c) (hs : Sufficient ord) (hr : Reachable c ord s) {a : Act}
+    (h : step c ord s a = some o) : Linearizes L s a o.s :=
+  linearizes_of_inv L (reachable_inv hs hr) h
+
 /-- Every reachable state's live allocations are pairwise disjoint and
 non-empty. -/
-theorem absL_wf (L : Layout c) (hs : Sufficient ord) (hr : Reachable c ord s) :
-    (absL L s).WF := by
-  have inv := reachable_inv hs hr
+theorem absL_wf_of_inv (L : Layout c) (inv : Model.Inv c s) : (absL L s).WF := by
   refine ⟨fun x ⟨p, b, _, _, e⟩ => e ▸ (L.geom p).pos, fun x y ⟨p, i, h1, h2, ex⟩ ⟨q, j, h3, h4, ey⟩ ne => ?_⟩
   subst ex ey
   refine L.block_disjoint (allocated_lt inv h1 h2) (allocated_lt inv h3 h4) ?_
   by_cases e : p = q
   · subst e; exact Or.inr fun e' => ne (e' ▸ rfl)
   · exact Or.inl e
+
+theorem absL_wf (L : Layout c) (hs : Sufficient ord) (hr : Reachable c ord s) :
+    (absL L s).WF :=
+  absL_wf_of_inv L (reachable_inv hs hr)
 
 end Rimalloc.Proofs
 

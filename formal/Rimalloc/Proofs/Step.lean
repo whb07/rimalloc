@@ -25,18 +25,6 @@ theorem upd_apply {α β : Type} [DecidableEq α] (f : α → β) (a : α) (v : 
 
 @[simp] theorem View.join_apply (v w : View) (l : Loc) : v.join w l = (v l || w l) := rfl
 
-/-- The page a location belongs to. -/
-def Loc.page : Loc → PageId
-  | .fields p => p
-  | .hdr p => p
-  | .blk p _ => p
-  | .acc _ p => p
-
-@[simp] theorem Loc.page_fields (p : PageId) : (Loc.fields p).page = p := rfl
-@[simp] theorem Loc.page_hdr (p : PageId) : (Loc.hdr p).page = p := rfl
-@[simp] theorem Loc.page_blk (p : PageId) (i : Nat) : (Loc.blk p i).page = p := rfl
-@[simp] theorem Loc.page_acc (t : Tid) (p : PageId) : (Loc.acc t p).page = p := rfl
-
 namespace Out
 
 variable (o : Out) (t : Tid) (l : Loc)
@@ -198,6 +186,7 @@ theorem Frame.pageInv {c : Cfg} {s s' : State} {q : PageId} (f : Frame s s' q)
   · exact h.allocUser
   · exact h.notStranded
   · intro t b hb; rw [f.anchor] at hb; exact h.anchor t b hb
+  · intro t b hb; rw [f.anchor] at hb; exact h.anchorMode t b hb
   · intro t ht
     have := h.ownFields t ht
     exact ⟨f.view _ _ rfl this.1, f.view _ _ rfl this.2⟩

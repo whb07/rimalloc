@@ -54,6 +54,7 @@ structure PageInv (c : Cfg) (s : State) (p : PageId) : Prop where
   allocUser : s.mode p ≠ .dead → ∀ b ∈ (s.page p).allocated, s.user p b ≠ none
   notStranded : s.mode p ≠ .dead → s.holder p = none → (s.page p).allocated ≠ []
   anchor : ∀ t b, s.anchor t p = some b → s.holder p = some t ∧ b ∈ (s.page p).tf
+  anchorMode : ∀ t b, s.anchor t p = some b → s.mode p = .abandoned ∨ s.mode p = .mapped
   -- Publication.
   ownFields : ∀ t, s.holder p = some t →
     s.view t (.fields p) = true ∧ s.view t (.hdr p) = true

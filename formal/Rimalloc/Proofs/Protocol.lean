@@ -110,7 +110,8 @@ macro "frame_tac" : tactic => `(tactic| (
 set_option hygiene false in
 macro "unpack" h:ident : tactic => `(tactic| (
   obtain ⟨live, deadHolder, bitMapped, theapHolder, claimedHolder, holderLt, claimer,
-      claimerUnique, waitEnds, userAlloc, allocUser, notStranded, anchor, ownFields, ownBlocks,
+      claimerUnique, waitEnds, userAlloc, allocUser, notStranded, anchor, anchorMode, ownFields,
+      ownBlocks,
       tfBlocks, freeFields, freeBlocks, anchorBlocks, userView, claimerHdr, claimerBit, bitHdr,
       accHeld, accFree, deadArena⟩ := $h
   simp only [Claiming, BitCov] at *))
@@ -407,6 +408,14 @@ theorem step_push {t : Tid} {p : PageId} {b : Nat} (hs : Sufficient ord) (inv : 
       have er := fun x => pinv.mem_erase_allocated (b := b) (x := x)
       have dc := drop_afterIdx_cons_self b (s.page p).tf
       have dn := fun a (h : a ≠ b) => drop_afterIdx_cons (s.page p).tf h
+      have hmode : s.holder p = none → s.mode p = .abandoned ∨ s.mode p = .mapped := by
+        intro h0
+        cases hm : s.mode p with
+        | dead => exact absurd hm nd
+        | theap u => have := hp.theapHolder u hm; simp_all
+        | claimed => have := hp.claimedHolder hm; simp_all
+        | abandoned => simp
+        | mapped => simp
       have ha := inv.ownAcc
       refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
       · step_simp; grind [hp.userView b t gu]

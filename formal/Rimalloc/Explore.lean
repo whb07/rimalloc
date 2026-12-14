@@ -1,4 +1,5 @@
 import Rimalloc.Model.Invariant
+import Rimalloc.Model.Heap
 import Std.Data.HashMap
 
 /-!
@@ -31,7 +32,7 @@ structure Inst where
   pages : Nat
   blocks : Nat
 
-def Inst.cfg (i : Inst) : Cfg := ⟨i.threads, i.blocks⟩
+def Inst.cfg (i : Inst) : Cfg := ⟨i.threads, i.blocks, i.pages⟩
 
 def Inst.locs (i : Inst) : List Loc :=
   (List.range i.pages).flatMap fun p => pageLocs i.cfg p ++ accLocs i.cfg p
@@ -152,23 +153,29 @@ def violation (i : Inst) (s : State) : Option String := Id.run do
   return none
 
 
-/-- A step function, possibly broken on purpose. -/
-abbrev StepFn := Cfg → Orders → State → Act → Option Out
+/-- A system to explore: its initial state, its actions, its step function
+and its checks, with a finite key for each state. -/
+structure Sys (S A K : Type) [BEq K] [Hashable K] where
+  init : S
+  acts : List A
+  next : S → A → Option (S × Bool)
+  key : S → K
+  unkey : K → S
+  bad : S → Option String
 
-structure Result where
+structure Result (A : Type) where
   states : Nat
-  failure : Option (String × List Act)
+  failure : Option (String × List A)
 
 /-- Breadth-first search of all reachable states, up to `limit` states. -/
-def explore (i : Inst) (stepFn : StepFn) (ord : Orders) (limit : Nat := 3000000) : IO Result := do
-  let acts := actions i
-  let s0 := State.init
-  let k0 := snap i s0
-  let mut parent : Std.HashMap Snap (Option (Snap × Act)) := Std.HashMap.emptyWithCapacity 1024
+def explore {S A K : Type} [BEq K] [Hashable K] (sys : Sys S A K) (limit : Nat := 3000000) :
+    IO (Result A) := do
+  let k0 := sys.key sys.init
+  let mut parent : Std.HashMap K (Option (K × A)) := Std.HashMap.emptyWithCapacity 1024
   parent := parent.insert k0 none
-  let mut frontier : Array Snap := #[k0]
-  let trace := fun (parent : Std.HashMap Snap (Option (Snap × Act))) (k : Snap) => Id.run do
-    let mut out : List Act := []
+  let mut frontier : Array K := #[k0]
+  let trace := fun (parent : Std.HashMap K (Option (K × A))) (k : K) => Id.run do
+    let mut out : List A := []
     let mut cur := k
     for _ in List.range 10000 do
       match parent.getD cur none with
@@ -176,20 +183,19 @@ def explore (i : Inst) (stepFn : StepFn) (ord : Orders) (limit : Nat := 3000000)
       | none => break
     return out
   while !frontier.isEmpty do
-    let mut next : Array Snap := #[]
+    let mut next : Array K := #[]
     for k in frontier do
-      let s := unsnap i k
-      for a in acts do
-        match stepFn i.cfg ord s a with
+      let s := sys.unkey k
+      for a in sys.acts do
+        match sys.next s a with
         | none => pure ()
-        | some o =>
-          if o.race then
+        | some (s', race) =>
+          if race then
             return { states := parent.size, failure := some ("data race", trace parent k ++ [a]) }
-          let k' := snap i o.s
+          let k' := sys.key s'
           if !parent.contains k' then
             parent := parent.insert k' (some (k, a))
-            let s' := unsnap i k'
-            if let some msg := violation i s' then
+            if let some msg := sys.bad (sys.unkey k') then
               return { states := parent.size, failure := some (msg, trace parent k') }
             if parent.size ≥ limit then
               return { states := parent.size, failure := some ("state limit reached", []) }
@@ -198,6 +204,17 @@ def explore (i : Inst) (stepFn : StepFn) (ord : Orders) (limit : Nat := 3000000)
     if (← IO.getEnv "EXPLORE_VERBOSE").isSome then
       IO.eprintln s!"  layer done: {parent.size} states, frontier {frontier.size}"
   return { states := parent.size, failure := none }
+
+/-- A step function of the page protocol, possibly broken on purpose. -/
+abbrev StepFn := Cfg → Orders → State → Act → Option Out
+
+def coreSys (i : Inst) (stepFn : StepFn) (ord : Orders) : Sys State Act Snap where
+  init := State.init
+  acts := actions i
+  next s a := (stepFn i.cfg ord s a).map fun o => (o.s, o.race)
+  key := snap i
+  unkey := unsnap i
+  bad := violation i
 
 def weaken (ord : Orders) (site : Site) (dropAcq : Bool) : Orders := fun x =>
   if x = site then
@@ -224,42 +241,186 @@ def brokenUnmap : StepFn := fun c ord s a =>
     else none
   | _ => step c ord s a
 
-def showTrace (tr : List Act) : String :=
+/-! ## Heaps -/
+
+structure HSnap where
+  core : Snap
+  heapOfs : Array Nat
+  heaps : Array HeapState
+  deriving BEq, Hashable
+
+/-- Heap 0 is the main heap, heap 1 the one deleted. -/
+def heapIds : List Nat := [0, 1]
+
+def hsnap (i : Inst) (s : HState) : HSnap :=
+  { core := snap i s.toState
+    heapOfs := ((List.range i.pages).map s.heapOf).toArray
+    heaps := (heapIds.map s.heap).toArray }
+
+def hunsnap (i : Inst) (n : HSnap) : HState :=
+  { unsnap i n.core with
+    heapOf := fun p => n.heapOfs.getD p 0
+    heap := fun h => n.heaps.getD h .live }
+
+def hactions (i : Inst) : List HAct := Id.run do
+  let mut out := ((actions i).filter fun a => match a with | .init _ _ => false | _ => true).map .core
+  for t in List.range i.threads do
+    for p in List.range i.pages do
+      for h in heapIds do
+        out := out ++ [.init t p h]
+      out := out ++ [.delClaim t p, .delMove t p, .delDestroy t p]
+    out := out ++ [.delStart t 1 false, .delStart t 1 true, .delFinish t 1]
+  return out
+
+/-- The page-protocol checks, and those of the heap walk. -/
+def hviolation (i : Inst) (s : HState) : Option String := Id.run do
+  if let some msg := violation i s.toState then return some msg
+  for p in List.range i.pages do
+    if s.mode p ≠ .dead then
+      match s.heap (s.heapOf p) with
+      | .deleted => return some s!"live page {p} in a deleted heap"
+      | .deleting d _ =>
+        for t in List.range i.threads do
+          if s.pc t = .claiming p ∨ s.pc t = .rearm p then
+            return some s!"thread {t} claims page {p} of a heap being deleted"
+          if s.anchor t p ≠ none ∧ t ≠ d then
+            return some s!"thread {t} is collecting page {p} of a heap being deleted"
+        match s.holder p, s.mode p with
+        | some t, .theap t' => if t ≠ d ∧ t ≠ t' then return some s!"page {p} held by {t} during delete"
+        | some t, _ => if t ≠ d then
+            return some s!"abandoned page {p} held by {t} during delete: the walk's claim fails"
+        | none, _ => pure ()
+      | .live => pure ()
+  return none
+
+abbrev HStepFn := Cfg → Orders → HState → HAct → Option HOut
+
+def heapSys (i : Inst) (stepFn : HStepFn) : Sys HState HAct HSnap where
+  init := HState.init
+  acts := hactions i
+  next s a := (stepFn i.cfg mimallocOrders s a).map fun o => (o.s, o.race)
+  key := hsnap i
+  unkey := hunsnap i
+  bad := hviolation i
+
+/-- Run a page-protocol step on a page of a heap being deleted, as if the
+heap were live. -/
+def bypass (c : Cfg) (ord : Orders) (s : HState) (a : Act) : Option HOut :=
+  match s.heap (s.heapOf a.page) with
+  | .deleting _ _ => (step c ord s.toState a).map fun o => ⟨s.withCore o.s, o.race⟩
+  | _ => hstep c ord s (.core a)
+
+/-- Broken on purpose: the program frees a block of the heap during the walk. -/
+def freeDuringDelete : HStepFn := fun c ord s a =>
+  match a with
+  | .core (.push t p b) => bypass c ord s (.push t p b)
+  | .core (.freeLocal t p b) => bypass c ord s (.freeLocal t p b)
+  | _ => hstep c ord s a
+
+/-- Broken on purpose: another thread frees a block of the heap through the
+atomic protocol (a remote free) during the walk. -/
+def pushDuringDelete : HStepFn := fun c ord s a =>
+  match a with
+  | .core (.push t p b) => bypass c ord s (.push t p b)
+  | _ => hstep c ord s a
+
+/-- Broken on purpose: a thread allocates in the heap during the walk. -/
+def allocDuringDelete : HStepFn := fun c ord s a =>
+  match a with
+  | .core (.alloc t p) => bypass c ord s (.alloc t p)
+  | .core (.extend t p n) => bypass c ord s (.extend t p n)
+  | .core (.find t p) => bypass c ord s (.find t p)
+  | .core (.claim t p) => bypass c ord s (.claim t p)
+  | .core (.rearm t p) => bypass c ord s (.rearm t p)
+  | _ => hstep c ord s a
+
+/-- Broken on purpose: the walk starts while an allocation or free in the
+heap is in progress. -/
+def notQuiescent : HStepFn := fun c ord s a =>
+  match a with
+  | .delStart d h destroy =>
+    if h ≠ 0 ∧ s.heap h = .live ∧ d < c.threads then
+      some ⟨{ s with
+        heap := upd s.heap h (.deleting d destroy)
+        view := upd s.view d (fun l => s.view d l || inHeap c s h l) }, false⟩
+    else none
+  | _ => hstep c ord s a
+
+/-- Broken on purpose: nothing makes the threads' earlier work on the heap
+visible to the deleting thread. -/
+def noHandOver : HStepFn := fun c ord s a =>
+  match a with
+  | .delStart d h destroy =>
+    if h ≠ 0 ∧ s.heap h = .live ∧ d < c.threads ∧ quiescent c s h then
+      some ⟨{ s with heap := upd s.heap h (.deleting d destroy) }, false⟩
+    else none
+  | _ => hstep c ord s a
+
+/-- Broken on purpose: the program uses a block of a heap being destroyed. -/
+def useDuringDestroy : HStepFn := fun c ord s a =>
+  match a with
+  | .core (.use t p b) => bypass c ord s (.use t p b)
+  | _ => hstep c ord s a
+
+def showTrace {A : Type} [Repr A] (tr : List A) : String :=
   String.intercalate "\n      " (tr.map fun a => reprStr a)
 
-def main : IO UInt32 := do
+def main (args : List String) : IO UInt32 := do
   let inst : Inst := ⟨2, 1, 2⟩
   let mut failed := false
-  IO.println s!"instance: {inst.threads} threads, {inst.pages} page, {inst.blocks} blocks"
-  for (name, ord) in [("mimalloc orderings", mimallocOrders), ("required orderings", requiredOrders)] do
-    let r ← explore inst step ord
-    match r.failure with
-    | none => IO.println s!"[ok] {name}: {r.states} states, no race, invariants hold"
-    | some (msg, tr) =>
-      failed := true
-      IO.println s!"[FAIL] {name}: {msg} after {r.states} states\n      {showTrace tr}"
-  IO.println "\nweakening one required ordering at a time:"
-  for site in Site.all do
-    for dropAcq in [true, false] do
-      let base := mimallocOrders site
-      if (dropAcq && base.acq) || (!dropAcq && base.rel) then
-        let r ← explore inst step (weaken mimallocOrders site dropAcq)
-        let what := if dropAcq then "acquire" else "release"
-        let needed := if dropAcq then (requiredOrders site).acq else (requiredOrders site).rel
-        match r.failure, needed with
-        | some ("data race", tr), true =>
-          IO.println s!"  [needed] {reprStr site} {what}: race in {tr.length} steps\n      {showTrace tr}"
-        | none, false =>
-          IO.println s!"  [not needed] {reprStr site} {what}: no race in {r.states} states"
-        | some (msg, _), _ =>
-          failed := true
-          IO.println s!"  [FAIL] {reprStr site} without {what}: {msg}"
-        | none, true =>
-          failed := true
-          IO.println s!"  [FAIL] {reprStr site} {what} is in requiredOrders but no race was found"
-  IO.println "\nbroken protocols must be caught:"
-  for (name, fn) in [("push ignores the owned bit", brokenPush), ("unabandon does not wait", brokenUnmap)] do
-    let r ← explore inst fn mimallocOrders
+  let core := !args.contains "--heap-only"
+  if core then
+   IO.println s!"instance: {inst.threads} threads, {inst.pages} page, {inst.blocks} blocks"
+   for (name, ord) in [("mimalloc orderings", mimallocOrders), ("required orderings", requiredOrders)] do
+     let r ← explore (coreSys inst step ord)
+     match r.failure with
+     | none => IO.println s!"[ok] {name}: {r.states} states, no race, invariants hold"
+     | some (msg, tr) =>
+       failed := true
+       IO.println s!"[FAIL] {name}: {msg} after {r.states} states\n      {showTrace tr}"
+   IO.println "\nweakening one required ordering at a time:"
+   for site in Site.all do
+     for dropAcq in [true, false] do
+       let base := mimallocOrders site
+       if (dropAcq && base.acq) || (!dropAcq && base.rel) then
+         let r ← explore (coreSys inst step (weaken mimallocOrders site dropAcq))
+         let what := if dropAcq then "acquire" else "release"
+         let needed := if dropAcq then (requiredOrders site).acq else (requiredOrders site).rel
+         match r.failure, needed with
+         | some ("data race", tr), true =>
+           IO.println s!"  [needed] {reprStr site} {what}: race in {tr.length} steps\n      {showTrace tr}"
+         | none, false =>
+           IO.println s!"  [not needed] {reprStr site} {what}: no race in {r.states} states"
+         | some (msg, _), _ =>
+           failed := true
+           IO.println s!"  [FAIL] {reprStr site} without {what}: {msg}"
+         | none, true =>
+           failed := true
+           IO.println s!"  [FAIL] {reprStr site} {what} is in requiredOrders but no race was found"
+   IO.println "\nbroken protocols must be caught:"
+   for (name, fn) in [("push ignores the owned bit", brokenPush), ("unabandon does not wait", brokenUnmap)] do
+     let r ← explore (coreSys inst fn mimallocOrders)
+     match r.failure with
+     | some (msg, tr) => IO.println s!"  [caught] {name}: {msg}\n      {showTrace tr}"
+     | none =>
+       failed := true
+       IO.println s!"  [MISSED] {name}"
+  let hinst : Inst := ⟨2, 1, 2⟩
+  IO.println s!"\nheap delete and destroy ({hinst.threads} threads, {hinst.pages} page, {hinst.blocks} blocks, main heap and one more):"
+  let r ← explore (heapSys hinst hstep)
+  match r.failure with
+  | none => IO.println s!"  [ok] {r.states} states, no race, invariants hold"
+  | some (msg, tr) =>
+    failed := true
+    IO.println s!"  [FAIL] {msg} after {r.states} states\n      {showTrace tr}"
+  IO.println "\neach part of the heap precondition is needed:"
+  for (name, fn) in [("a block is freed during the walk", freeDuringDelete),
+      ("a block is freed remotely (atomic push only) during the walk", pushDuringDelete),
+      ("the heap is allocated in during the walk", allocDuringDelete),
+      ("the walk starts while a free or claim is in progress", notQuiescent),
+      ("earlier work on the heap is not handed over", noHandOver),
+      ("a block is used while the heap is destroyed", useDuringDestroy)] do
+    let r ← explore (heapSys hinst fn)
     match r.failure with
     | some (msg, tr) => IO.println s!"  [caught] {name}: {msg}\n      {showTrace tr}"
     | none =>
@@ -269,4 +430,4 @@ def main : IO UInt32 := do
 
 end Rimalloc.Explore
 
-def main : IO UInt32 := Rimalloc.Explore.main
+def main (args : List String) : IO UInt32 := Rimalloc.Explore.main args

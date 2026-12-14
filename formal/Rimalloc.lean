@@ -9,3 +9,5 @@ import Rimalloc.Proofs.Protocol
 import Rimalloc.Proofs.Linearize
 import Rimalloc.Model.Arena
 import Rimalloc.Proofs.Arena
+import Rimalloc.Model.Heap
+import Rimalloc.Proofs.Heap

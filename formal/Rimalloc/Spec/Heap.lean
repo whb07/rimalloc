@@ -12,6 +12,8 @@ free lists or threads: a heap is just the set of live allocations.
 * `realloc` is a free of the old allocation and a malloc of a new one, done
   as one step (the new one may reuse the old address). Block contents are not
   modelled.
+* `freeMany` frees several live allocations at once (`mi_heap_destroy`
+  frees every block of a page in one step).
 
 A concurrent model refines this contract when each of its atomic steps is
 either invisible here or exactly one contract step (`Refines`). For a model
@@ -59,6 +61,7 @@ inductive Op
   | malloc (size align : Nat) (result : Option Alloc)
   | free (addr : Nat)
   | realloc (addr size : Nat) (result : Option Alloc)
+  | freeMany (allocs : List Alloc)
   deriving Repr
 
 /-- `Step h op h'`: what one operation may do to the heap. -/
@@ -79,6 +82,8 @@ inductive Step : Heap → Op → Heap → Prop
       Step h (.realloc a.addr size (some r)) h'
   | reallocFail {h h' : Heap} {a : Alloc} {size : Nat} :
       h a → (∀ x, h' x ↔ h x) → Step h (.realloc a.addr size none) h'
+  | freeMany {h h' : Heap} {as : List Alloc} :
+      (∀ a ∈ as, h a) → (∀ x, h' x ↔ h x ∧ x ∉ as) → Step h (.freeMany as) h'
 
 /-- Every contract step keeps the heap well formed. -/
 theorem Step.wf {h h' : Heap} {op : Op} (s : Step h op h') (wf : h.WF) : h'.WF := by
@@ -112,6 +117,9 @@ theorem Step.wf {h h' : Heap} {op : Op} (s : Step h op h') (wf : h.WF) : h'.WF :
   | reallocFail _ e =>
     exact ⟨fun x hx => wf.pos x ((e x).1 hx),
       fun x y hx hy ne => wf.disjoint x y ((e x).1 hx) ((e y).1 hy) ne⟩
+  | freeMany _ e =>
+    exact ⟨fun x hx => wf.pos x ((e x).1 hx).1,
+      fun x y hx hy ne => wf.disjoint x y ((e x).1 hx).1 ((e y).1 hy).1 ne⟩
 
 /-- A labelled transition system refines the contract through the
 abstraction `abs` when each step either leaves the abstract heap unchanged

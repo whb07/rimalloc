@@ -121,6 +121,18 @@ inductive Loc
   | acc (t : Tid) (p : PageId)
   deriving DecidableEq, Repr, Hashable
 
+/-- The page a location belongs to. -/
+def Loc.page : Loc → PageId
+  | .fields p => p
+  | .hdr p => p
+  | .blk p _ => p
+  | .acc _ p => p
+
+@[simp] theorem Loc.page_fields (p : PageId) : (Loc.fields p).page = p := rfl
+@[simp] theorem Loc.page_hdr (p : PageId) : (Loc.hdr p).page = p := rfl
+@[simp] theorem Loc.page_blk (p : PageId) (i : Nat) : (Loc.blk p i).page = p := rfl
+@[simp] theorem Loc.page_acc (t : Tid) (p : PageId) : (Loc.acc t p).page = p := rfl
+
 /-- Which latest writes a thread (or a message) has seen. -/
 abbrev View := Loc → Bool
 
@@ -150,11 +162,13 @@ inductive Pc
   | rearm (p : PageId)
   deriving DecidableEq, Repr, Hashable
 
-/-- Size of a model instance: thread ids are below `threads`, and every
-page has `blocks` blocks. -/
+/-- Size of a model instance: thread ids are below `threads`, every page has
+`blocks` blocks, and heaps use page ids below `pages` (the page protocol
+alone does not bound them). -/
 structure Cfg where
   threads : Nat
   blocks : Nat
+  pages : Nat
 
 /-- The global state. -/
 structure State where

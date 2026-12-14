@@ -1,0 +1,11 @@
+import Lake
+open Lake DSL
+
+package rimalloc where
+  leanOptions := #[⟨`autoImplicit, false⟩]
+
+@[default_target]
+lean_lib Rimalloc
+
+lean_exe explore where
+  root := `Rimalloc.Explore

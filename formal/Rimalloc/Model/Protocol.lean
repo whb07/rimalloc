@@ -59,6 +59,19 @@ abbrev PageId := Nat
 def upd {α β : Type} [DecidableEq α] (f : α → β) (a : α) (v : β) : α → β :=
   fun x => if x = a then v else f x
 
+@[simp] theorem upd_same {α β : Type} [DecidableEq α] (f : α → β) (a : α) (v : β) :
+    upd f a v a = v := by simp [upd]
+
+@[simp] theorem upd_ne {α β : Type} [DecidableEq α] (f : α → β) {a x : α} (v : β) (h : x ≠ a) :
+    upd f a v x = f x := by simp [upd, h]
+
+theorem ite_app {α β : Type} {c : Prop} [Decidable c] (f g : α → β) (x : α) :
+    (if c then f else g) x = if c then f x else g x := by
+  split <;> rfl
+
+theorem upd_apply {α β : Type} [DecidableEq α] (f : α → β) (a : α) (v : β) (x : α) :
+    upd f a v x = if x = a then v else f x := rfl
+
 /-- Memory ordering of one atomic read-modify-write. -/
 structure Ord where
   acq : Bool
@@ -329,14 +342,6 @@ inductive Act
   /-- Set the bit again after a failed claim. -/
   | rearm (t : Tid) (p : PageId)
   deriving DecidableEq, Repr
-
-/-- The thread taking a step of the page protocol. -/
-def Act.actor : Act → Tid
-  | .init t _ _ _ _ _ | .release t _ | .alloc t _ _ _ _ | .markInterior t _ _ | .clearInterior t _
-  | .freeLocal t _ _ _ | .collect t _ | .collectPartly t _
-  | .moveLocal t _ | .extend t _ _ | .abandon t _ | .map t _ | .unmap t _ | .reclaim t _
-  | .unown t _ | .push t _ _ | .use t _ _ | .handoff t _ _ _ | .find t _ | .claim t _
-  | .rearm t _ => t
 
 /-- The page a step of the page protocol is about. -/
 def Act.page : Act → PageId

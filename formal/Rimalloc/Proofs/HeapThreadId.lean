@@ -35,16 +35,9 @@ def XWit (s : HState) (l : Loc) : Prop :=
 theorem XWit.core {s : HState} {x : State}
     (hm : (∀ p, (s.xhist p).length ≤ (x.xhist p).length) ∧
       ∀ u p j, j < (s.xhist p).length → s.view u (.xw p j) = true → x.view u (.xw p j) = true)
-    (heap : HeapId → HeapState) (he : heap = s.heap) (l : Loc) (w : XWit s l) :
-    ∃ h d k, heap h = .deleting d k ∧ x.view d l = true ∧
-      ∃ p j, l = .xw p j ∧ j < (x.xhist p).length ∧
-        (s.heapOf p = h ∨ s.movedFrom p = some h) := by
+    (l : Loc) (w : XWit s l) : XWit (s.withCore x) l := by
   obtain ⟨h, d, k, e, v, p, j, rfl, hj, hp⟩ := w
-  exact ⟨h, d, k, he ▸ e, hm.2 d p j hj v, p, j, rfl, Nat.lt_of_lt_of_le hj (hm.1 p), hp⟩
-
-theorem frame_of_views {s : State} {v : Tid → View} (q : PageId)
-    (hv : ∀ t l, s.view t l = true → v t l = true) : Frame s { s with view := v } q := by
-  constructor <;> intros <;> simp_all
+  exact ⟨h, d, k, e, hm.2 d p j hj v, p, j, rfl, Nat.lt_of_lt_of_le hj (hm.1 p), hp⟩
 
 set_option hygiene false in
 /-- A heap step keeps the deleting threads' witnesses. -/
@@ -54,7 +47,7 @@ macro "xwit_tac" : tactic => `(tactic| (
     simp only [HState.withCore_toState, HState.withCore_heapOf, HState.withCore_movedFrom] <;>
     step_simp <;> (try simp_all) <;> grind))
 
-set_option maxHeartbeats 4000000 in
+set_option maxHeartbeats 1000000 in
 /-- **Every step with heaps keeps the thread-id words' invariant.** -/
 theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c s)
     (xi : ∀ p, XPage c s.toState (XWit s) p) {a : HAct} (h : hstep c ord s a = some o) :
@@ -65,7 +58,7 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
     split at h
     · obtain ⟨o', ho', rfl⟩ := Option.map_eq_some_iff.1 h
       intro p
-      exact xpage_step hs inv.core xi (XWit.core (step_xmono ho') _ rfl) ho' p
+      exact xpage_step hs inv.core xi (XWit.core (step_xmono ho')) ho' p
     · cases h
   | init t p hh os st n bs bo =>
     simp only [hstep] at h
@@ -90,7 +83,7 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
     · rename_i g; obtain ⟨g0, g1, -⟩ := g
       cases h
       intro q
-      refine XPage.frame (frame_of_views q fun t l hv => ?_) (fun l w => ?_) (xi q)
+      refine XPage.frame (Frame.of_views q fun t l hv => ?_) (fun l w => ?_) (xi q)
       · simp only [upd_apply]; split <;> simp_all
       · obtain ⟨h', d', k', e, v, p, j, rfl, hj, hown⟩ := w
         have ne : h' ≠ hh := by intro e'; subst e'; rw [g1] at e; cases e
@@ -106,36 +99,29 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
         cases h
         intro q
         have x := xi q
-        have fr : Frame s.toState { s with
-            heap := upd s.heap hh .deleted
-            view := fun u => (s.view u).join (s.view d) }.toState q := by
-          constructor <;> intros <;> simp_all [View.join_apply]
-        refine ⟨?_, ?_, ?_, ?_, ?_, ?_, fun k' t hk ht => ?_, ?_⟩
-        · exact (XPage.frame fr (W' := fun _ => True) (fun _ _ => trivial) x).unborn
-        · exact (XPage.frame fr (W' := fun _ => True) (fun _ _ => trivial) x).ownLt
-        · exact (XPage.frame fr (W' := fun _ => True) (fun _ _ => trivial) x).run
-        · exact (XPage.frame fr (W' := fun _ => True) (fun _ _ => trivial) x).modeW
-        · exact (XPage.frame fr (W' := fun _ => True) (fun _ _ => trivial) x).ownX
-        · exact (XPage.frame fr (W' := fun _ => True) (fun _ _ => trivial) x).freeX
-        · obtain ⟨j, h1, h2, h3⟩ := x.stale k' t hk ht
-          refine ⟨j, h1, h2, ?_⟩
-          rcases h3 with h3 | ⟨h', d'', k'', e, v, w⟩
-          · exact Or.inl (by simp [View.join_apply, h3])
-          · by_cases eh : h' = hh
-            · subst eh; rw [hdel] at e; cases e
-              exact Or.inl (by simp [View.join_apply, v])
-            · exact Or.inr ⟨h', d'', k'', by simp [eh, e],
-                by simp [View.join_apply, v], w⟩
-        · exact (XPage.frame fr (W' := fun _ => True) (fun _ _ => trivial) x).interior
+        have fr := Frame.of_views (s := s.toState) (v := fun u => (s.view u).join (s.view d)) q
+          (fun t l hv => by simp [View.join_apply, hv])
+        have xf := XPage.frame fr (W' := fun _ => True) (fun _ _ => trivial) x
+        refine ⟨xf.unborn, xf.ownLt, xf.run, xf.modeW, xf.ownX, xf.freeX, fun k' t hk ht => ?_,
+          xf.interior⟩
+        obtain ⟨j, h1, h2, h3⟩ := x.stale k' t hk ht
+        refine ⟨j, h1, h2, ?_⟩
+        rcases h3 with h3 | ⟨h', d'', k'', e, v, w⟩
+        · exact Or.inl (by simp [View.join_apply, h3])
+        · by_cases eh : h' = hh
+          · subst eh; rw [hdel] at e; cases e
+            exact Or.inl (by simp [View.join_apply, v])
+          · exact Or.inr ⟨h', d'', k'', by simp [eh, e],
+              by simp [View.join_apply, v], w⟩
       · cases h
     all_goals cases h
   | delMove d p =>
+    have hfr := fun q (hq : q ≠ p) => hstep_frame (q := q) h (by simp [HAct.page?, hq.symm])
     simp only [hstep] at h
     split at h
     · rename_i g; obtain ⟨hst, gh, gm⟩ := g
       cases h
       have hne0 : s.heapOf p ≠ 0 := (inv.deleting _ _ _ hst).1
-      intro q
       have hW : ∀ l, XWit s l → XWit { s.withCore ((⟨s.toState, false⟩ : Out).touch d (.fields p)).s with
           heapOf := upd s.heapOf p 0
           movedFrom := upd s.movedFrom p (some (s.heapOf p)) } l := by
@@ -147,33 +133,32 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
           · exact Or.inr (by simp)
           · exact absurd ((inv.page r).movedMain h' hmf) hne0
         · simp [er, hown]
+      intro q
       by_cases e : q = p
       · subst e
         have xp := xi q
         apply XPage.nowrite xp hW <;> (try intros) <;> step_simp <;> simp_all [xp.ownX]
-      · exact XPage.frame (by
-          constructor <;> (intros; try (cases (‹Loc›))) <;> step_simp <;> (try simp_all) <;>
-            grind) hW (xi q)
+      · exact XPage.frame (hfr q e) hW (xi q)
     · cases h
   | delDestroy d p =>
+    have hfr := fun q (hq : q ≠ p) => hstep_frame (q := q) h (by simp [HAct.page?, hq.symm])
     simp only [hstep] at h
     split at h
     · rename_i g; obtain ⟨hst, gh, gm⟩ := g
+      have hW : ∀ l, XWit s l → XWit o.s l := by cases h; xwit_tac
       cases h
       intro q
       by_cases e : q = p
       · subst e
-        apply XPage.nowrite (xi q) (by xwit_tac)
+        apply XPage.nowrite (xi q) hW
         all_goals (try simp only [HState.withCore_toState])
         all_goals (try step_simp)
         all_goals (try intros)
-        all_goals first | (simp_all; done) | ((repeat' split) <;> simp_all; done) | grind
-      · exact XPage.frame (by
-          constructor <;> (intros; try (cases (‹Loc›))) <;>
-            (try simp only [HState.withCore_toState]) <;> step_simp <;> (try simp_all) <;>
-            grind) (by xwit_tac) (xi q)
+        all_goals first | rfl | assumption | grind | ((repeat' split) <;> grind) | (simp_all; done)
+      · exact XPage.frame (hfr q e) hW (xi q)
     · cases h
   | delClaim d p =>
+    have hfr := fun q (hq : q ≠ p) => hstep_frame (q := q) h (by simp [HAct.page?, hq.symm])
     simp only [hstep] at h
     split at h
     · rename_i d' k hst
@@ -188,6 +173,7 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
         split at h
         · -- a page in a theap: the walk writes "abandoned" into its word
           rename_i t' hm
+          have hW : ∀ l, XWit s l → XWit o.s l := by cases h; xwit_tac
           cases h
           intro q
           by_cases e : q = p
@@ -198,7 +184,7 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
             have md := xp.modeW hd
             rw [hm] at lt md
             apply XPage.ownerWrite (t := d)
-              (w := { xat s.toState q ((s.xhist q).length - 1) with tid := none }) xp (by xwit_tac)
+              (w := { xat s.toState q ((s.xhist q).length - 1) with tid := none }) xp hW
             · constructor <;> simp only [HState.withCore_toState] <;> xwrite_tac
             · simp only [HState.withCore_toState]; xwrite_tac
             · simp only [HState.withCore_toState]; xwrite_tac
@@ -209,12 +195,10 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
                 ?_, Or.inl (by simp)⟩ <;> step_simp <;> simp
             · xwrite_tac
             · simp only [HState.withCore_toState]; xwrite_tac
-          · exact XPage.frame (by
-              constructor <;> (intros; try (cases (‹Loc›))) <;>
-                (try simp only [HState.withCore_toState]) <;> step_simp <;> (try simp_all) <;>
-                grind) (by xwit_tac) (xi q)
+          · exact XPage.frame (hfr q e) hW (xi q)
         · -- an abandoned page: the walk only sets the owned bit
           rename_i hm
+          have hW : ∀ l, XWit s l → XWit o.s l := by cases h; xwit_tac
           cases h
           intro q
           by_cases e : q = p
@@ -228,15 +212,12 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
                 · exact absurd h (hm t)
             have fx := fun e => freeX gm e
             have ox := ownX d
-            apply XPage.nowrite xp (by xwit_tac)
+            apply XPage.nowrite xp hW
             all_goals (try simp only [HState.withCore_toState])
             all_goals (try step_simp)
             all_goals (try intros)
-            all_goals first | grind | ((repeat' split) <;> grind)
-          · exact XPage.frame (by
-              constructor <;> (intros; try (cases (‹Loc›))) <;>
-                (try simp only [HState.withCore_toState]) <;> step_simp <;> (try simp_all) <;>
-                grind) (by xwit_tac) (xi q)
+            all_goals first | rfl | assumption | grind | ((repeat' split) <;> grind)
+          · exact XPage.frame (hfr q e) hW (xi q)
       · cases h
     all_goals cases h
 

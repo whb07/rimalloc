@@ -14,7 +14,7 @@ orderings.
 cd formal
 lake build            # every theorem; fails on any error
 grep -rn "sorry\|admit" Rimalloc   # must print nothing
-lake exe explore      # bounded exploration (~22 min; ~17 min in parallel with --core-only / --heap-only)
+lake exe explore      # bounded exploration (~15 min; ~11 min in parallel with --core-only / --heap-only)
 ```
 
 The toolchain is pinned in `lean-toolchain` (Lean 4.36.0, installed by

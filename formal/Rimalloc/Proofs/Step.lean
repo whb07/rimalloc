@@ -11,19 +11,6 @@ keeps the invariant of every other page.
 
 namespace Rimalloc.Model
 
-@[simp] theorem upd_same {α β : Type} [DecidableEq α] (f : α → β) (a : α) (v : β) :
-    upd f a v a = v := by simp [upd]
-
-@[simp] theorem upd_ne {α β : Type} [DecidableEq α] (f : α → β) {a x : α} (v : β) (h : x ≠ a) :
-    upd f a v x = f x := by simp [upd, h]
-
-theorem ite_app {α β : Type} {c : Prop} [Decidable c] (f g : α → β) (x : α) :
-    (if c then f else g) x = if c then f x else g x := by
-  split <;> rfl
-
-theorem upd_apply {α β : Type} [DecidableEq α] (f : α → β) (a : α) (v : β) (x : α) :
-    upd f a v x = if x = a then v else f x := rfl
-
 @[simp] theorem View.join_apply (v w : View) (l : Loc) : v.join w l = (v l || w l) := rfl
 
 namespace Out
@@ -164,6 +151,10 @@ structure Frame (s s' : State) (q : PageId) : Prop where
   xhist : s'.xhist q = s.xhist q
   xown : s'.xown q = s.xown q
   pending : s'.pending q = s.pending q
+
+theorem Frame.of_views {s : State} {v : Tid → View} (q : PageId)
+    (hv : ∀ t l, s.view t l = true → v t l = true) : Frame s { s with view := v } q := by
+  constructor <;> intros <;> simp_all
 
 theorem Frame.claimingP {s s' : State} {q : PageId} (f : Frame s s' q) (t : Tid) :
     Claiming s' t q ↔ Claiming s t q := by
@@ -623,12 +614,6 @@ variable (f : XWord → XWord) (k : Nat)
   obtain ⟨a, r⟩ := ord; cases a <;> cases r <;> rfl
 @[simp, xsimp] theorem xappend_xown : (o.xappend t p f).s.xown = o.s.xown := rfl
 @[simp, xsimp] theorem xread_xown : (o.xread t p k).s.xown = o.s.xown := rfl
-@[simp] theorem checkAll_xown' : (o.checkAll t ls).s.xown = o.s.xown := by simp
-
-theorem xwrite_eq : o.xwrite t p f =
-    { o.xappend t p f with s := { (o.xappend t p f).s with
-        xown := upd o.s.xown p (o.s.xhist p).length } } := rfl
-
 
 @[simp, xsimp] theorem xwrite_race : (o.xwrite t p f).race = o.race := rfl
 @[simp, xsimp] theorem xwrite_view : (o.xwrite t p f).s.view = (o.xappend t p f).s.view := rfl

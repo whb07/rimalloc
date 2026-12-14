@@ -75,6 +75,77 @@ theorem HPageInv.frame {s s' : HState} {q : PageId} (f : Frame s.toState s'.toSt
   · exact h.notClaimed d k hd
   · exact h.movedMain h' hm'
 
+/-- A dead page satisfies `HPageInv` vacuously, given `movedMain`. -/
+theorem HPageInv.of_dead {s : HState} {q : PageId} (hd : s.mode q = .dead)
+    (hm : ∀ h, s.movedFrom q = some h → s.heapOf q = 0) : HPageInv c s q :=
+  ⟨fun _ => hd, fun _ => hd, fun _ _ _ _ hm' => absurd hd hm', fun _ _ _ _ hm' => absurd hd hm',
+    fun _ _ _ hm' => absurd hd hm', fun _ _ _ hm' => absurd hd hm',
+    fun _ _ _ hm' => absurd hd hm', fun _ _ _ hm' => absurd hd hm',
+    fun _ _ _ => by rw [hd]; simp, hm⟩
+
+/-- A page in a live heap satisfies `HPageInv` from `bound` and `movedMain` alone. -/
+theorem HPageInv.of_live {s : HState} {q : PageId} (hl : s.heap (s.heapOf q) = .live)
+    (hb : c.pages ≤ q → s.mode q = .dead)
+    (hm : ∀ h, s.movedFrom q = some h → s.heapOf q = 0) : HPageInv c s q :=
+  ⟨hb, fun h => by simp [hl] at h, fun _ _ _ h => by simp [hl] at h,
+    fun _ _ _ h => by simp [hl] at h, fun _ _ h => by simp [hl] at h,
+    fun _ _ h => by simp [hl] at h, fun _ _ h => by simp [hl] at h,
+    fun _ _ h => by simp [hl] at h, fun _ _ h => by simp [hl] at h, hm⟩
+
+set_option hygiene false in
+macro "unpackH" h:ident : tactic => `(tactic| (
+  obtain ⟨hbound, hdeletedDead, hnoClaimer, hholderDel, hfreshFields, hfreshAcc, hfreshBlk,
+    hnoOS, hnotClaimed, hmovedMain⟩ := $h
+  simp only [Claiming] at hnoClaimer))
+
+macro "hpage_tac" : tactic => `(tactic| (
+  constructor <;> (try simp only [HState.withCore_toState, HState.withCore_heapOf,
+    HState.withCore_heap, HState.withCore_os, HState.withCore_movedFrom, Claiming]) <;>
+    (try step_simp) <;> grind))
+
+/-- The target page of a heap action, if any (`delStart`/`delFinish` touch only views/heaps). -/
+def HAct.page? : HAct → Option PageId
+  | .core a => some a.page
+  | .init _ p _ _ _ _ _ _ => some p
+  | .delClaim _ p | .delMove _ p | .delDestroy _ p => some p
+  | .delStart _ _ _ | .delFinish _ _ => none
+
+/-- Every heap step leaves every page other than its target page alone. -/
+theorem hstep_frame {s : HState} {o : HOut} {a : HAct} (h : hstep c ord s a = some o)
+    {q : PageId} (hq : a.page? ≠ some q) : Frame s.toState o.s.toState q := by
+  cases a with
+  | core ca =>
+    simp only [hstep] at h; split at h
+    · obtain ⟨o', ho', rfl⟩ := Option.map_eq_some_iff.1 h
+      exact step_frame ho' (fun e => hq (by simp [HAct.page?, e]))
+    · cases h
+  | init t p hh os st n bs bo =>
+    simp only [hstep] at h; split at h
+    · obtain ⟨o', ho', rfl⟩ := Option.map_eq_some_iff.1 h
+      exact step_frame ho' (fun e => hq (by simp [HAct.page?, Act.page] at *; exact e.symm))
+    · cases h
+  | delStart d hh k =>
+    simp only [hstep] at h; split at h
+    · cases h
+      exact Frame.of_views q (fun t l hv => by simp only [upd_apply]; split <;> simp_all)
+    · cases h
+  | delFinish d hh =>
+    simp only [hstep] at h; split at h
+    · split at h
+      · cases h
+        exact Frame.of_views q (fun t l hv => by simp [View.join_apply, hv])
+      · cases h
+    all_goals cases h
+  | delClaim d p | delMove d p | delDestroy d p =>
+    have hqp : q ≠ p := fun e => hq (by simp [HAct.page?, e])
+    simp only [hstep] at h
+    repeat' split at h
+    all_goals first
+      | (cases h; done)
+      | (cases h
+         constructor <;> intros <;> (try simp only [HState.withCore_toState]) <;> step_simp <;>
+           first | rfl | assumption | (simp only [hqp, ↓reduceIte]; rfl) | grind [Loc.page])
+
 theorem allowed_not_init {s : HState} {a : Act} (h : allowed s a = true) :
     ∀ t p st n bs bo, a ≠ .init t p st n bs bo := by
   rintro t p st n bs bo rfl; simp [allowed] at h
@@ -105,45 +176,23 @@ theorem hstep_core (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c s
       have dead := step_dead inv.core ho' (allowed_not_init hal) (p := a.page)
       cases hst : s.heap (s.heapOf a.page) with
       | live =>
-        exact ⟨fun hb => by simp only [HState.withCore_toState]; exact dead (hq.bound hb),
-          fun hd => by simp [hst] at hd, fun d k t hd => by simp [hst] at hd,
-          fun d k t hd => by simp [hst] at hd, fun d k hd => by simp [hst] at hd,
-          fun d k hd => by simp [hst] at hd, fun d k hd => by simp [hst] at hd,
-          fun d k hd => by simp [hst] at hd, fun d k hd => by simp [hst] at hd,
-          hq.movedMain⟩
+        exact HPageInv.of_live hst
+          (fun hb => by simp only [HState.withCore_toState]; exact dead (hq.bound hb)) hq.movedMain
       | deleted =>
-        have d0 := dead (hq.deletedDead hst)
-        exact ⟨fun _ => d0, fun _ => d0, fun _ _ _ _ hm => absurd d0 hm,
-          fun _ _ _ _ hm => absurd d0 hm, fun _ _ _ hm => absurd d0 hm,
-          fun _ _ _ hm => absurd d0 hm, fun _ _ _ hm => absurd d0 hm,
-          fun _ _ _ hm => absurd d0 hm, fun _ _ hd => by simp [hst] at hd,
-          hq.movedMain⟩
+        exact HPageInv.of_dead (dead (hq.deletedDead hst)) hq.movedMain
       | deleting d k =>
         have pi := inv.core.page a.page
-        have hb := hq.bound; have hdd := hq.deletedDead; have hnc := hq.noClaimer
-        have hhd := hq.holderDel; have hff := hq.freshFields; have hfa := hq.freshAcc
-        have hfb := hq.freshBlk; have hos := hq.noOS; have hncl := hq.notClaimed
-        have hmv := hq.movedMain
+        unpackH hq
         have ua := pi.userAlloc
-        simp only [Claiming] at hnc
         rcases allowed_deleting hst hal with ⟨p, rfl⟩ | ⟨p, rfl⟩ | ⟨hk, ⟨t, p, b, rfl⟩ | ⟨t, u, p, b, rfl⟩⟩
         all_goals simp only [Act.page] at *
         all_goals simp only [step] at ho'
         all_goals (repeat' split at ho')
         all_goals first
           | (cases ho'; done)
-          | (cases ho'
-             constructor <;> (try simp only [HState.withCore_toState, HState.withCore_heapOf,
-               HState.withCore_heap, HState.withCore_os, HState.withCore_movedFrom, Claiming]) <;>
-               (try step_simp) <;> grind)
+          | (cases ho'; hpage_tac)
     · exact HPageInv.frame (step_frame ho' e) rfl rfl rfl rfl hq
   · cases h
-
-set_option hygiene false in
-macro "unpackH" h:ident : tactic => `(tactic| (
-  obtain ⟨hbound, hdeletedDead, hnoClaimer, hholderDel, hfreshFields, hfreshAcc, hfreshBlk,
-    hnoOS, hnotClaimed, hmovedMain⟩ := $h
-  simp only [Claiming] at hnoClaimer))
 
 theorem quiescent_spec {s : HState} {h : HeapId} (hq : quiescent c s h = true) {p : PageId}
     (hp : p < c.pages) (hh : s.heapOf p = h) (hm : s.mode p ≠ .dead) :
@@ -172,11 +221,8 @@ theorem hstep_init (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c s
     refine ⟨race, ⟨cinv, fun q => ?_, inv.deleting, inv.main⟩⟩
     by_cases e : q = p
     · subst e
-      exact ⟨fun hb => absurd g2 (Nat.not_lt.2 hb), fun hd => by simp [g1] at hd,
-        fun d k t hd => by simp [g1] at hd, fun d k t hd => by simp [g1] at hd,
-        fun d k hd => by simp [g1] at hd, fun d k hd => by simp [g1] at hd,
-        fun d k hd => by simp [g1] at hd, fun d k hd => by simp [g1] at hd,
-        fun d k hd => by simp [g1] at hd, fun _ hm => by simp at hm⟩
+      exact HPageInv.of_live (by simp [g1]) (fun hb => absurd g2 (Nat.not_lt.2 hb))
+        (fun _ hm => by simp at hm)
     · exact HPageInv.frame
         (s' := { s.withCore o'.s with
           heapOf := upd s.heapOf p hh, os := upd s.os p os,
@@ -192,9 +238,8 @@ theorem hstep_delStart {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {h : H
     cases hst
     have fr : ∀ q, Frame s.toState { s with
         heap := upd s.heap h (.deleting d k)
-        view := upd s.view d (fun l => s.view d l || inHeap c s h l) }.toState q := by
-      intro q
-      constructor <;> (intros; try (cases (‹Loc›))) <;> (try simp_all [upd_apply, ite_app]) <;> grind
+        view := upd s.view d (fun l => s.view d l || inHeap c s h l) }.toState q :=
+      fun q => Frame.of_views q (fun t l hv => by simp only [upd_apply]; split <;> simp_all)
     refine ⟨rfl, ⟨⟨fun q => (fr q).pageInv (inv.core.page q),
       fun j => ⟨(inv.core.slice j).owner, (inv.core.slice j).cover, (inv.core.slice j).last,
         (inv.core.slice j).free, (inv.core.slice j).reg⟩, fun t p => ?_⟩,
@@ -285,51 +330,35 @@ macro "hslices_tac" : tactic => `(tactic| (
   all_goals (try step_simp)
   all_goals grind [Loc.page]))
 
-macro "hframe_tac" : tactic => `(tactic| (
-  intro q hq
-  have hq' := Ne.symm hq
-  constructor <;> (intros; try (cases (‹Loc›))) <;>
-    (try simp only [HState.withCore_toState, HState.withCore_heapOf, HState.withCore_heap,
-      HState.withCore_os, HState.withCore_movedFrom]) <;>
-    step_simp <;> (try simp_all) <;> grind))
-
-macro "hpage_tac" : tactic => `(tactic| (
-  constructor <;> (try simp only [HState.withCore_toState, HState.withCore_heapOf,
-    HState.withCore_heap, HState.withCore_os, HState.withCore_movedFrom, Claiming]) <;>
-    (try step_simp) <;> grind))
-
-theorem hq_notClaimed_helper {s : HState} (inv : HInv c s) {p : PageId} {d : Tid} {k : Bool}
-    (hst : s.heap (s.heapOf p) = .deleting d k) : s.mode p ≠ .claimed :=
-  (inv.page p).notClaimed d k hst
-
 set_option maxHeartbeats 2000000 in
 theorem hstep_delClaim {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {p : PageId}
     (h : hstep c ord s (.delClaim d p) = some o) : o.race = false ∧ HInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => hstep_frame (q := q) h (by simp [HAct.page?, hq.symm])
   simp only [hstep] at h
   split at h
   · rename_i d' k hst
     split at h
     · rename_i g; obtain ⟨rfl, gm, gos, gh⟩ := g
       have hdl := (inv.deleting _ _ _ hst).2
-      have hncl := hq_notClaimed_helper inv hst
       have hq := inv.page p
+      have hncl := hq.notClaimed d k hst
       have pi := inv.core.page p
       have ha := inv.core.ownAcc
-      have hff := hq.freshFields d k hst gm
-      have hfa := hq.freshAcc d k hst gm
-      have hfb := hq.freshBlk d k hst gm
-      have hhd := hq.holderDel d k
-      have hnc := hq.noClaimer d k
       obtain ⟨pinv, pres⟩ := pi.live gm
       have tna := fun x (m : x ∈ (s.page p).tf) => pinv.tf_not_allocated m
       have tlt := fun x (m : x ∈ (s.page p).tf) => pres ▸ pinv.tf_lt m
-      have hst' := hst
       split at h
       all_goals
         cases h
-        refine ⟨by step_simp; grind, HInv.of_page_step p inv ?_ (by hframe_tac) ?_ ?_ rfl
+        refine ⟨by step_simp; grind [hq.freshFields d k hst gm, hq.holderDel d k],
+          HInv.of_page_step p inv ?_ hfr ?_ ?_ rfl
           (fun _ _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl) (by hslices_tac)⟩
-        · unpack pi; hpage_tac
+        · have hff := hq.freshFields d k hst gm
+          have hfa := hq.freshAcc d k hst gm
+          have hfb := hq.freshBlk d k hst gm
+          have hhd := hq.holderDel d k
+          have hnc := hq.noClaimer d k
+          unpack pi; hpage_tac
         · intro t' p'; simp only [HState.withCore_toState]; step_simp; grind
         · unpackH hq; hpage_tac
     · cases h
@@ -337,6 +366,7 @@ theorem hstep_delClaim {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {p : P
 
 theorem hstep_delMove {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {p : PageId}
     (h : hstep c ord s (.delMove d p) = some o) : o.race = false ∧ HInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => hstep_frame (q := q) h (by simp [HAct.page?, hq.symm])
   simp only [hstep] at h
   split at h
   · rename_i g; obtain ⟨hst, gh, gm⟩ := g
@@ -346,18 +376,18 @@ theorem hstep_delMove {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {p : Pa
     have ha := inv.core.ownAcc
     have hm0 := inv.main
     have gnd : s.mode p ≠ .dead := by rw [gm]; simp
-    refine ⟨by step_simp; exact (pi.ownFields d gh).1, HInv.of_page_step p inv ?_ (by hframe_tac) ?_ ?_ rfl
+    refine ⟨by step_simp; exact (pi.ownFields d gh).1, HInv.of_page_step p inv ?_ hfr ?_ ?_ rfl
       (fun q e => by simp [e]) (fun _ _ => rfl) (fun q e => by simp [e]) (by hslices_tac)⟩
     · unpack pi; hpage_tac
     · intro t' p'; simp only [HState.withCore_toState]; step_simp; grind
-    · unpackH hq; constructor <;> simp [hm0, gm] <;> grind
+    · exact HPageInv.of_live (by simp [hm0]) (fun hb => absurd (hq.bound hb) gnd)
+        (fun _ _ => by simp)
   · cases h
 
 /-- Destroying a page frees its slices; the deleting thread has seen every
 location of the page, so the slices' messages carry them. -/
 theorem slices_destroy (hs : Sufficient ord) {s : HState} (inv : HInv c s) {d : Tid} {p : PageId}
-    (hst : s.heap (s.heapOf p) = .deleting d true) (gh : s.holder p = some d)
-    (gm : s.mode p = .abandoned) (j : Nat) :
+    (hst : s.heap (s.heapOf p) = .deleting d true) (gm : s.mode p = .abandoned) (j : Nat) :
     let js := sliceRange (s.area p).1 (s.area p).2
     let o : Out := (⟨s.toState, false⟩ : Out).touchAll d [.fields p, .hdr p]
     let o := o.rmwSlices (ord .pageFree) d js
@@ -369,11 +399,9 @@ theorem slices_destroy (hs : Sufficient ord) {s : HState} (inv : HInv c s) {d : 
         sliceOwner := fun j => if j ∈ js then none else o.s.sliceOwner j
         pmap := fun j => if j ∈ sliceRange (s.area p).1 (s.preg p) then none else o.s.pmap j
         }).toState j := by
-  have hR : (ord .pageFree).rel = true := hs.rel rfl
   intro js o o'
   have nd : s.mode p ≠ .dead := by rw [gm]; simp
   have hq := inv.page p
-  have si := inv.core.slice j
   have seen : ∀ l ∈ locs c p, l = .fields p ∨ l = .hdr p ∨ s.view d l = true := by
     intro l hl
     simp only [locs, pageLocs, accLocs, List.mem_append, List.mem_cons, List.mem_map,
@@ -383,48 +411,12 @@ theorem slices_destroy (hs : Sufficient ord) {s : HState} (inv : HInv c s) {d : 
     · exact Or.inl rfl
     · exact Or.inr (Or.inr (hq.freshBlk d true hst nd b hb (Or.inr rfl)))
     · exact Or.inr (Or.inr (hq.freshAcc d true hst nd u hu))
-  refine ⟨fun q hq' => ?_, fun q hq' hj => ?_, fun q hq' => ?_, fun hf q hq' => ?_, fun q => ?_⟩
-  rotate_left 4
-  · have := reg_release inv.core nd j q
-    simp only [HState.withCore_toState, o', o]; step_simp; simpa [upd_apply] using this
-  all_goals simp only [HState.withCore_toState, o', o] at * <;> step_simp_all
-  · split at hq'
-    · cases hq'
-    · rename_i hj
-      obtain ⟨h1, h2, h3⟩ := si.owner q hq'
-      have qp : q ≠ p := by intro e; subst e; exact hj h2
-      simp [qp, h1, h2, h3]
-  · by_cases e : q = p
-    · subst e; simp at hq'
-    · have h1 : s.mode q ≠ .dead := by simpa [e] using hq'
-      have := si.cover q h1 hj
-      have hj' : j ∉ js := by
-        intro m
-        have hp' := si.cover p nd m
-        rw [this] at hp'
-        cases hp'; exact e rfl
-      simp [hj', this]
-  · exact si.last q hq'
-  · by_cases hj : j ∈ js
-    · have own := si.cover p nd hj
-      have := (si.owner p own).2.2
-      rw [this] at hq'; cases hq'
-      refine ⟨by simp, fun l hl => ?_⟩
-      simp only [hj, hR, true_and, ↓reduceIte]
-      rcases seen l hl with rfl | rfl | e <;> simp_all
-    · simp only [hj, ↓reduceIte] at hf
-      obtain ⟨h1, h2⟩ := si.free hf q hq'
-      have qp : q ≠ p := by intro e; subst e; exact nd h1
-      refine ⟨by simp [qp, h1], fun l hl => ?_⟩
-      have lp := mem_pageLocs hl
-      have hfp : l ≠ .fields p := by intro e; subst e; exact qp lp.symm
-      have hhp : l ≠ .hdr p := by intro e; subst e; exact qp lp.symm
-      simp [hj, hfp, hhp, h2 l hl]
+  exact slices_freePage hs inv.core nd seen (by simp only [HState.withCore_toState, o', o, js]; step_simp) j
 
 theorem hstep_delDestroy (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c s)
     {d : Tid} {p : PageId}
     (h : hstep c ord s (.delDestroy d p) = some o) : o.race = false ∧ HInv c o.s := by
-  have hR : (ord .pageFree).rel = true := hs.rel rfl
+  have hfr := fun q (hq : q ≠ p) => hstep_frame (q := q) h (by simp [HAct.page?, hq.symm])
   simp only [hstep] at h
   split at h
   · rename_i g; obtain ⟨hst, gh, gm⟩ := g
@@ -432,17 +424,11 @@ theorem hstep_delDestroy (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HI
     have hq := inv.page p
     have pi := inv.core.page p
     have ha := inv.core.ownAcc
-    have gnd : s.mode p ≠ .dead := by rw [gm]; simp
-    have hff := hq.freshFields d true hst gnd
-    have hfa := hq.freshAcc d true hst gnd
-    have hfb := hq.freshBlk d true hst gnd
-    have hhd := hq.holderDel d true
-    have hnc := hq.noClaimer d true
-    refine ⟨by step_simp; exact pi.ownFields d gh, HInv.of_page_step p inv ?_ (by hframe_tac) ?_ ?_ rfl
-      (fun _ _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl) (fun j => slices_destroy hs inv hst gh gm j)⟩
+    refine ⟨by step_simp; exact pi.ownFields d gh, HInv.of_page_step p inv ?_ hfr ?_ ?_ rfl
+      (fun _ _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl) (fun j => slices_destroy hs inv hst gm j)⟩
     · unpack pi; hpage_tac
     · intro t' p'; simp only [HState.withCore_toState]; step_simp; grind
-    · unpackH hq; hpage_tac
+    · exact HPageInv.of_dead (by simp) hq.movedMain
   · cases h
 
 theorem hstep_delFinish {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {h : HeapId}
@@ -459,9 +445,8 @@ theorem hstep_delFinish {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {h : 
       -- every thread now has seen what the deleting thread has seen
       have fr : ∀ q, Frame s.toState { s with
           heap := upd s.heap h .deleted
-          view := fun u => (s.view u).join (s.view d) }.toState q := by
-        intro q
-        constructor <;> intros <;> simp_all [View.join_apply]
+          view := fun u => (s.view u).join (s.view d) }.toState q :=
+        fun q => Frame.of_views q (fun t l hv => by simp [View.join_apply, hv])
       have core : Inv c { s with
           heap := upd s.heap h .deleted
           view := fun u => (s.view u).join (s.view d) }.toState :=
@@ -482,11 +467,7 @@ theorem hstep_delFinish {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {h : 
                 have := hq.noOS _ _ (by rw [e]; exact hdel) hm
                 simp [this] at n
             · exact hq.bound (Nat.le_of_not_lt ql)
-          exact ⟨fun _ => dead, fun _ => dead, fun _ _ _ _ hm => absurd dead hm,
-            fun _ _ _ _ hm => absurd dead hm, fun _ _ _ hm => absurd dead hm,
-            fun _ _ _ hm => absurd dead hm, fun _ _ _ hm => absurd dead hm,
-            fun _ _ _ hm => absurd dead hm, fun _ _ hd => by simp [e] at hd,
-            hq.movedMain⟩
+          exact HPageInv.of_dead dead hq.movedMain
         · exact HPageInv.frame (fr q) rfl (by simp [e]) rfl rfl hq
       · simp only [upd_apply] at hd
         split at hd
@@ -515,9 +496,9 @@ theorem hstep_preserves (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HIn
   | delDestroy d p => exact hstep_delDestroy hs inv h
   | delFinish d hh => exact hstep_delFinish inv h
 
-theorem hinv_init (c : Cfg) : HInv c HState.init := by
-  refine ⟨inv_init c, fun p => ?_, fun h d k hd => by simp [HState.init] at hd, rfl⟩
-  constructor <;> intros <;> simp_all [HState.init, State.init]
+theorem hinv_init (c : Cfg) : HInv c HState.init :=
+  ⟨inv_init c, fun _ => HPageInv.of_dead rfl (fun _ h => by simp [HState.init] at h),
+    fun _ _ _ hd => by simp [HState.init] at hd, rfl⟩
 
 /-- The states the model with heaps can reach. -/
 inductive HReachable (c : Cfg) (ord : Orders) : HState → Prop

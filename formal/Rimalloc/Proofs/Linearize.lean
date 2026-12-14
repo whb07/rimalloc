@@ -75,11 +75,11 @@ theorem slices_disjoint (inv : Inv c s) {p q : PageId} (hp : s.mode p ≠ .dead)
   intro hn
   obtain ⟨-, -, -, np, -⟩ := (inv.page p).geom hp
   obtain ⟨-, -, -, nq, -⟩ := (inv.page q).geom hq
-  have j := max (s.area p).1 (s.area q).1
-  have hjp : max (s.area p).1 (s.area q).1 ∈ sliceRange (s.area p).1 (s.area p).2 := by
-    simp only [sliceRange, List.mem_range']; refine ⟨max (s.area p).1 (s.area q).1 - (s.area p).1, ?_, ?_⟩ <;> omega
-  have hjq : max (s.area p).1 (s.area q).1 ∈ sliceRange (s.area q).1 (s.area q).2 := by
-    simp only [sliceRange, List.mem_range']; refine ⟨max (s.area p).1 (s.area q).1 - (s.area q).1, ?_, ?_⟩ <;> omega
+  let j := max (s.area p).1 (s.area q).1
+  have hjp : j ∈ sliceRange (s.area p).1 (s.area p).2 := by
+    simp only [sliceRange, List.mem_range']; refine ⟨j - (s.area p).1, ?_, ?_⟩ <;> omega
+  have hjq : j ∈ sliceRange (s.area q).1 (s.area q).2 := by
+    simp only [sliceRange, List.mem_range']; refine ⟨j - (s.area q).1, ?_, ?_⟩ <;> omega
   have e1 := (inv.slice _).cover p hp hjp
   have e2 := (inv.slice _).cover q hq hjq
   rw [e1] at e2; cases e2; exact ne rfl
@@ -230,17 +230,6 @@ theorem linearizes_of_inv (inv : Model.Inv c s) {a : Act}
             Out.touchAll_uadj, Out.touchAll_area, Out.touchAll_boff, upd_apply, ↓reduceIte] at d ⊢
           omega
         · intro x
-          have eqU : ∀ q i, (q ≠ p ∨ i ≠ b) → userAt c
-              ((⟨s, false⟩ : Out).touchAll t [.fields p, .blk p b]).s q i = userAt c s q i ∧
-              (if q = p then upd (s.uadj p) b adj else s.uadj q) i = s.uadj q i := by
-            intro q i ne
-            refine ⟨by simp [userAt, blockAt], ?_⟩
-            by_cases e : q = p
-            · subst e; simp only [↓reduceIte, upd_apply]
-              rcases ne with ne | ne
-              · exact absurd rfl ne
-              · simp [ne]
-            · simp [e]
           simp only [absL, userAt, blockAt, Out.map_s, Out.touchAll_page, Out.touchAll_mode,
             Out.touchAll_area, Out.touchAll_bsize, Out.touchAll_boff, Out.touchAll_uadj,
             upd_apply]
@@ -256,18 +245,11 @@ theorem linearizes_of_inv (inv : Model.Inv c s) {a : Act}
                 simp [ne]
             · simp only [e, ↓reduceIte] at h2 h1; exact Or.inl ⟨q, i, h1, h2, by simp [e]⟩
           · rintro (⟨q, i, h1, h2, rfl⟩ | rfl)
-            · refine ⟨q, i, ?_, ?_, ?_⟩
-              · by_cases e : q = p
-                · subst e; simpa using nd
-                · simpa [e] using h1
-              · by_cases e : q = p
-                · subst e; simp [h2]
-                · simp [e, h2]
-              · by_cases e : q = p
-                · subst e
-                  have ne : i ≠ b := fun e' => hnb (e' ▸ h2)
-                  simp [ne]
-                · simp [e]
+            · by_cases e : q = p
+              · subst e
+                have ne : i ≠ b := fun e' => hnb (e' ▸ h2)
+                exact ⟨q, i, by simpa using nd, by simp [h2], by simp [ne]⟩
+              · exact ⟨q, i, by simpa [e] using h1, by simp [e, h2], by simp [e]⟩
             · exact ⟨p, b, by simpa using nd, by simp, by simp⟩
       · cases h
     · cases h

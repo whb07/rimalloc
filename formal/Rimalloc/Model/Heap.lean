@@ -58,6 +58,10 @@ inductive HeapState
   | deleted
   deriving DecidableEq, Repr, Hashable
 
+@[simp] def HeapState.isDeleting : HeapState → Bool
+  | .deleting _ _ => true
+  | _ => false
+
 /-- The state of the page protocol, plus which heap each page belongs to
 (`page->heap`) and the state of each heap. -/
 structure HState extends State where
@@ -83,7 +87,7 @@ def HState.init : HState :=
 /-- True when `p` was moved out of a heap whose delete has not yet finished. -/
 def movedDeleting (s : HState) (p : PageId) : Bool :=
   match s.movedFrom p with
-  | some h => match s.heap h with | .deleting _ _ => true | _ => false
+  | some h => (s.heap h).isDeleting
   | none => false
 
 /-- Which steps of the page protocol a heap's state allows. Page

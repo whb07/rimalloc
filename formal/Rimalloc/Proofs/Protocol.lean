@@ -107,18 +107,12 @@ macro "step_simp" : tactic => `(tactic| simp only [Out.map_s, Out.map_race,
   Page.moveLocal_capacity, Page.moveLocal_reserved, List.take_zero, List.drop_zero,
   Loc.blk.injEq, Loc.acc.injEq, Loc.fields.injEq, Loc.hdr.injEq, reduceCtorEq,
   Pc.claiming.injEq, Pc.rearm.injEq, Mode.theap.injEq, Option.some.injEq, exists_eq_right,
-  exists_eq_left, Nat.one_mul, decide_true, decide_false, and_self, and_false, false_and, exists_false, List.not_mem_nil, not_false_eq_true, false_or, or_false,
+  exists_eq_left, Nat.one_mul, decide_true, decide_false, and_self, and_false, false_and, exists_false, List.not_mem_nil, false_or, or_false,
   ↓reduceIte, ite_true, ite_false, true_and, and_true, not_true_eq_false, not_false_eq_true,
   xsimp, Out.acqView_apply, upd_apply, ite_app, View.join_apply, Claiming, BitCov,
   pageLocs, accLocs, blkLocs, List.mem_cons, List.mem_map, List.mem_append, List.mem_range,
   List.any_cons, List.any_nil, List.any_map, List.any_eq_false, Bool.or_false,
   Bool.false_or, Bool.not_eq_true', Bool.not_eq_false', Bool.or_eq_false_iff, ne_eq])
-
-/-- A step leaves every other page alone. -/
-macro "frame_tac" : tactic => `(tactic| (
-  intro q hq
-  have hq' := Ne.symm hq
-  constructor <;> (intros; try (cases (‹Loc›))) <;> step_simp <;> (try simp_all) <;> grind))
 
 set_option hygiene false in
 macro "unpack" h:ident : tactic => `(tactic| (
@@ -131,15 +125,27 @@ macro "unpack" h:ident : tactic => `(tactic| (
 
 variable {c : Cfg} {ord : Orders} {s : State} {o : Out}
 
+set_option maxHeartbeats 1000000 in
+/-- A step of the page protocol leaves every other page alone. -/
+theorem step_frame {a : Act} (h : step c ord s a = some o) {q : PageId} (hq : q ≠ a.page) :
+    Frame s o.s q := by
+  cases a <;> simp only [Act.page] at hq <;> simp only [step] at h <;> (repeat' split at h) <;>
+    first
+      | (cases h; done)
+      | (cases h
+         constructor <;> intros <;> step_simp <;>
+           first | rfl | assumption | (simp only [hq, ↓reduceIte]; rfl) | grind [Loc.page])
+
 /-! ## The actions -/
 
 theorem step_abandon {t : Tid} {p : PageId} (inv : Inv c s)
     (h : step c ord s (.abandon t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gh, gm⟩ := g; cases h
     refine ⟨by step_simp; exact ((inv.page p).ownFields t gh).1,
-      Inv.of_step p inv ?_ (by frame_tac) (by intro t' p'; step_simp; simp [inv.ownAcc])⟩
+      Inv.of_step p inv ?_ hfr (by intro t' p'; step_simp; simp [inv.ownAcc])⟩
     have hp := inv.page p; unpack hp
     constructor <;> (try step_simp) <;> grind
   · cases h
@@ -157,6 +163,7 @@ theorem live_of_user {p : PageId} {t : Tid} {b : Nat} (hp : PageInv c s p) (h : 
 
 theorem step_init {t : Tid} {p : PageId} {st n bs bo : Nat} (hs : Sufficient ord) (inv : Inv c s)
     (h : step c ord s (.init t p st n bs bo) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   have hA : (ord .pageAlloc).acq = true := hs.acq rfl
   simp only [step] at h
   split at h
@@ -177,7 +184,7 @@ theorem step_init {t : Tid} {p : PageId} {st n bs bo : Nat} (hs : Sufficient ord
       fun u v hv => gfresh u _ (by simp [locs, accLocs, hv])
     have ie := inv_empty c.blocks
     have ha := inv.ownAcc
-    refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
     · step_simp
       simp only [hA, ↓reduceIte, Bool.or_eq_true, List.any_eq_true]
       refine ⟨fun l hl hf => ?_, by simp [gfH], by simp [gfF], fun i hi => by simp [gfB _ i hi]⟩
@@ -190,9 +197,9 @@ theorem step_init {t : Tid} {p : PageId} {st n bs bo : Nat} (hs : Sufficient ord
     · intro t' p'; step_simp; grind
   · cases h
 
-theorem step_release {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
+theorem step_release {t : Tid} {p : PageId} (inv : Inv c s)
     (h : step c ord s (.release t p) = some o) : o.race = false ∧ PInv c o.s := by
-  have hR : (ord .pageFree).rel = true := hs.rel rfl
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gh, gm, gu⟩ := g; cases h
@@ -200,7 +207,7 @@ theorem step_release {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s
     obtain ⟨nd, pinv, pres⟩ := live_of_holder hp gh
     have ⟨ha0, ht0⟩ := pinv.used_zero gu
     have ha := inv.ownAcc
-    refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
     · step_simp; exact hp.ownFields t gh
     · unpack hp
       constructor <;> (try step_simp) <;> grind
@@ -210,6 +217,7 @@ theorem step_release {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s
 theorem step_alloc {t : Tid} {p : PageId} (inv : Inv c s)
     {size align adj : Nat} (h : step c ord s (.alloc t p size align adj) = some o) :
     o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i b pg heq
@@ -224,7 +232,7 @@ theorem step_alloc {t : Tid} {p : PageId} (inv : Inv c s)
       have hba : b ∉ (s.page p).allocated := fun m => pinv.free_not_allocated hb m
       have hblt : b < c.blocks := pres ▸ pinv.free_lt hb
       have ha := inv.ownAcc
-      refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+      refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
       · step_simp; exact ⟨(hp.ownFields t gh).1, hp.ownBlocks t gh b hblt hba hbt⟩
       · unpack hp
         constructor <;> (try step_simp) <;> grind
@@ -236,12 +244,13 @@ theorem step_alloc {t : Tid} {p : PageId} (inv : Inv c s)
 the thread-id word. -/
 theorem step_markInterior {t : Tid} {p : PageId} {b : Nat} (inv : Inv c s)
     (h : step c ord s (.markInterior t p b) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gu, -⟩ := g; cases h
     have hp := inv.page p
     have ha := inv.ownAcc
-    refine ⟨by step_simp; exact (hp.userView b t gu).2, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨by step_simp; exact (hp.userView b t gu).2, Inv.of_step p inv ?_ hfr ?_⟩
     · unpack hp
       constructor <;> (try step_simp) <;> grind
     · intro t' p'; step_simp; grind
@@ -249,12 +258,13 @@ theorem step_markInterior {t : Tid} {p : PageId} {b : Nat} (inv : Inv c s)
 
 theorem step_clearInterior {t : Tid} {p : PageId} (inv : Inv c s)
     (h : step c ord s (.clearInterior t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gh, -⟩ := g; cases h
     have hp := inv.page p
     have ha := inv.ownAcc
-    refine ⟨by step_simp; exact (hp.ownFields t gh).2, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨by step_simp; exact (hp.ownFields t gh).2, Inv.of_step p inv ?_ hfr ?_⟩
     · unpack hp
       constructor <;> (try step_simp) <;> grind
     · intro t' p'; step_simp; grind
@@ -263,6 +273,7 @@ theorem step_clearInterior {t : Tid} {p : PageId} (inv : Inv c s)
 theorem step_freeLocal {t : Tid} {p : PageId} {b k : Nat} (inv : Inv c s)
     (gh : s.holder p = some t) (h : step c ord s (.freeLocal t p b k) = some o) :
     o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gu, -⟩ := g
@@ -277,7 +288,7 @@ theorem step_freeLocal {t : Tid} {p : PageId} {b k : Nat} (inv : Inv c s)
       have hblt : b < c.blocks := pres ▸ pinv.allocated_lt hb
       have er := fun x => pinv.mem_erase_allocated (b := b) (x := x)
       have ha := inv.ownAcc
-      refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+      refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
       · step_simp; exact ⟨(hp.userView b t gu).1, (hp.ownFields t gh).1⟩
       · unpack hp
         constructor <;> (try step_simp) <;> grind
@@ -287,6 +298,7 @@ theorem step_freeLocal {t : Tid} {p : PageId} {b k : Nat} (inv : Inv c s)
 
 theorem step_collect {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
     (h : step c ord s (.collect t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   have hA : (ord .collect).acq = true := hs.acq rfl
   simp only [step] at h
   split at h
@@ -297,7 +309,7 @@ theorem step_collect {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s
     have tlt := fun x (m : x ∈ (s.page p).tf) => pres ▸ pinv.tf_lt m
     have tna := fun x (m : x ∈ (s.page p).tf) => pinv.tf_not_allocated m
     have ha := inv.ownAcc
-    refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
     · step_simp; unpack hp; grind
     · unpack hp
       constructor <;> (try step_simp) <;> grind
@@ -306,6 +318,7 @@ theorem step_collect {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s
 
 theorem step_collectPartly {t : Tid} {p : PageId} (inv : Inv c s)
     (h : step c ord s (.collectPartly t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i b hb
@@ -325,7 +338,7 @@ theorem step_collectPartly {t : Tid} {p : PageId} (inv : Inv c s)
       have mtt := fun x (m : x ∈ (s.page p).tf.take (afterIdx b (s.page p).tf)) =>
         List.mem_of_mem_take m
       have ha := inv.ownAcc
-      refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+      refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
       · step_simp; unpack hp; grind
       · unpack hp
         constructor <;> (try step_simp) <;> grind
@@ -335,6 +348,7 @@ theorem step_collectPartly {t : Tid} {p : PageId} (inv : Inv c s)
 
 theorem step_moveLocal {t : Tid} {p : PageId} (inv : Inv c s)
     (h : step c ord s (.moveLocal t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i gh; cases h
@@ -345,7 +359,7 @@ theorem step_moveLocal {t : Tid} {p : PageId} (inv : Inv c s)
     have lnt := fun x (m : x ∈ (s.page p).localFree) => pinv.localFree_not_tf m
     have lna := fun x (m : x ∈ (s.page p).localFree) => pinv.localFree_not_allocated m
     have ha := inv.ownAcc
-    refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
     · step_simp; unpack hp; grind
     · unpack hp
       constructor <;> (try step_simp) <;> grind
@@ -354,6 +368,7 @@ theorem step_moveLocal {t : Tid} {p : PageId} (inv : Inv c s)
 
 theorem step_extend {t : Tid} {p : PageId} {n : Nat} (inv : Inv c s)
     (h : step c ord s (.extend t p n) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i gh
@@ -367,7 +382,7 @@ theorem step_extend {t : Tid} {p : PageId} {n : Nat} (inv : Inv c s)
       have nm := fun i (hi : (s.page p).capacity ≤ i) => pinv.not_mem_of_capacity_le hi
       simp only [blocks, List.mem_append, not_or] at nm
       have ha := inv.ownAcc
-      refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+      refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
       · step_simp; unpack hp; simp only [List.mem_range'] at *; grind
       · unpack hp
         constructor
@@ -384,13 +399,14 @@ theorem step_extend {t : Tid} {p : PageId} {n : Nat} (inv : Inv c s)
 
 theorem step_map {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
     (h : step c ord s (.map t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   have hR : (ord .mapSet).rel = true := hs.rel rfl
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gh, gm⟩ := g; cases h
     have hp := inv.page p
     have ha := inv.ownAcc
-    refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
     · step_simp; exact (hp.ownFields t gh).1
     · unpack hp
       constructor <;> (try step_simp) <;> grind
@@ -399,13 +415,14 @@ theorem step_map {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
 
 theorem step_unmap {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
     (h : step c ord s (.unmap t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   have hA : (ord .unmapClear).acq = true := hs.acq rfl
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gh, gm, gb⟩ := g; cases h
     have hp := inv.page p
     have ha := inv.ownAcc
-    refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
     · step_simp; grind [(hp.ownFields t gh).1]
     · unpack hp
       constructor <;> (try step_simp) <;> grind
@@ -414,12 +431,13 @@ theorem step_unmap {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
 
 theorem step_reclaim {t : Tid} {p : PageId} (inv : Inv c s)
     (h : step c ord s (.reclaim t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gh, gm⟩ := g; cases h
     have hp := inv.page p
     have ha := inv.ownAcc
-    refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
     · step_simp; exact (hp.ownFields t gh).1
     · unpack hp
       constructor <;> (try step_simp) <;> grind
@@ -428,6 +446,7 @@ theorem step_reclaim {t : Tid} {p : PageId} (inv : Inv c s)
 
 theorem step_unown {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
     (h : step c ord s (.unown t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   have hR : (ord .unown).rel = true := hs.rel rfl
   simp only [step] at h
   split at h
@@ -436,7 +455,7 @@ theorem step_unown {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
     obtain ⟨nd, pinv, pres⟩ := live_of_holder hp gh
     have hne := pinv.allocated_ne_nil gu
     have ha := inv.ownAcc
-    refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
     · step_simp; grind [hp.ownFields t gh]
     · unpack hp
       constructor <;> (try step_simp) <;> grind
@@ -446,6 +465,7 @@ theorem step_unown {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
 set_option maxHeartbeats 1000000 in
 theorem step_push {t : Tid} {p : PageId} {b : Nat} (hs : Sufficient ord) (inv : Inv c s)
     (h : step c ord s (.push t p b) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   have hA : (ord .push).acq = true := hs.acq rfl
   have hR : (ord .push).rel = true := hs.rel rfl
   simp only [step] at h
@@ -474,7 +494,7 @@ theorem step_push {t : Tid} {p : PageId} {b : Nat} (hs : Sufficient ord) (inv : 
         | abandoned => simp
         | mapped => simp
       have ha := inv.ownAcc
-      refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+      refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
       · step_simp; grind [hp.userView b t gu]
       · unpack hp
         cases hh : s.holder p <;>
@@ -486,6 +506,7 @@ theorem step_push {t : Tid} {p : PageId} {b : Nat} (hs : Sufficient ord) (inv : 
 
 theorem step_use {t : Tid} {p : PageId} {b : Nat} (inv : Inv c s)
     (h : step c ord s (.use t p b) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gu, -⟩ := g; cases h
@@ -494,7 +515,7 @@ theorem step_use {t : Tid} {p : PageId} {b : Nat} (inv : Inv c s)
     have hb := (hp.userAlloc b t gu).1
     have hbt : b ∉ (s.page p).tf := fun m => pinv.tf_not_allocated m hb
     have ha := inv.ownAcc
-    refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨?_, Inv.of_step p inv ?_ hfr ?_⟩
     · step_simp; exact (hp.userView b t gu).1
     · unpack hp
       constructor <;> (try step_simp) <;> grind
@@ -503,12 +524,13 @@ theorem step_use {t : Tid} {p : PageId} {b : Nat} (inv : Inv c s)
 
 theorem step_handoff {t u : Tid} {p : PageId} {b : Nat} (inv : Inv c s)
     (h : step c ord s (.handoff t u p b) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gu, -, gt⟩ := g; cases h
     have hp := inv.page p
     have ha := inv.ownAcc
-    refine ⟨rfl, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨rfl, Inv.of_step p inv ?_ hfr ?_⟩
     · unpack hp
       constructor <;> (try step_simp) <;> grind
     · intro t' p'; step_simp; grind
@@ -516,21 +538,22 @@ theorem step_handoff {t u : Tid} {p : PageId} {b : Nat} (inv : Inv c s)
 
 theorem step_find {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
     (h : step c ord s (.find t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   have hA : (ord .findClear).acq = true := hs.acq rfl
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gt, gp, gb⟩ := g; cases h
     have hp := inv.page p
     have ha := inv.ownAcc
-    refine ⟨by step_simp, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨by step_simp, Inv.of_step p inv ?_ hfr ?_⟩
     · unpack hp
       constructor <;> (try step_simp) <;> grind
     · intro t' p'; step_simp; grind
   · cases h
 
-set_option maxHeartbeats 1000000 in
 theorem step_claim {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
     (h : step c ord s (.claim t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   have hA : (ord .claim).acq = true := hs.acq rfl
   simp only [step] at h
   split at h
@@ -545,12 +568,12 @@ theorem step_claim {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
       obtain ⟨pinv, pres⟩ := (inv.page p).live (by rw [hm]; simp)
       have tlt := fun x (m : x ∈ (s.page p).tf) => pres ▸ pinv.tf_lt m
       have tna := fun x (m : x ∈ (s.page p).tf) => pinv.tf_not_allocated m
-      refine ⟨by step_simp; grind, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+      refine ⟨by step_simp; grind, Inv.of_step p inv ?_ hfr ?_⟩
       · unpack hp
         constructor <;> (try step_simp) <;> grind
       · intro t' p'; step_simp; grind
     · rename_i hn; cases h
-      refine ⟨by step_simp; grind, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+      refine ⟨by step_simp; grind, Inv.of_step p inv ?_ hfr ?_⟩
       · unpack hp
         constructor <;> (try step_simp) <;> grind
       · intro t' p'; step_simp; grind
@@ -558,28 +581,18 @@ theorem step_claim {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
 
 theorem step_rearm {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s)
     (h : step c ord s (.rearm t p) = some o) : o.race = false ∧ PInv c o.s := by
+  have hfr := fun q (hq : q ≠ p) => step_frame h hq
   have hR : (ord .rearm).rel = true := hs.rel rfl
   simp only [step] at h
   split at h
   · rename_i gp; cases h
     have hp := inv.page p
     have ha := inv.ownAcc
-    refine ⟨by step_simp, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
+    refine ⟨by step_simp, Inv.of_step p inv ?_ hfr ?_⟩
     · unpack hp
       constructor <;> (try step_simp) <;> grind
     · intro t' p'; step_simp; grind
   · cases h
-
-set_option maxHeartbeats 4000000 in
-/-- A step of the page protocol leaves every other page alone. -/
-theorem step_frame {a : Act} (h : step c ord s a = some o) {q : PageId} (hq : q ≠ a.page) :
-    Frame s o.s q := by
-  have hq' := Ne.symm hq
-  cases a <;> simp only [Act.page] at hq hq' <;> simp only [step] at h <;> (repeat' split at h) <;>
-    first
-      | (cases h; done)
-      | (cases h
-         constructor <;> (intros; try (cases (‹Loc›))) <;> step_simp <;> (try simp_all) <;> grind)
 
 /-- No step of the page protocol but `init` brings a dead page to life. -/
 theorem step_dead (inv : Inv c s) {a : Act} (h : step c ord s a = some o)
@@ -779,16 +792,70 @@ theorem reg_release (inv : Inv c s) {p : PageId} (nd : s.mode p ≠ .dead) (j q 
     · subst e; simp [hj]
     · simp [e]
 
+/-- Freeing a live page's slices (shared by `release` and `delDestroy`): once
+the freeing thread has seen every location of `p`, the released slices' messages
+carry all accesses to `p` and the page map unregisters `p`. -/
+theorem slices_freePage (hs : Sufficient ord) (inv : Inv c s) {t : Tid} {p : PageId}
+    {s' : State} (nd : s.mode p ≠ .dead)
+    (seen : ∀ l ∈ locs c p, l = .fields p ∨ l = .hdr p ∨ s.view t l = true)
+    (hupd : let js := sliceRange (s.area p).1 (s.area p).2
+      let o := ((⟨s, false⟩ : Out).touchAll t [.fields p, .hdr p]).rmwSlices (ord .pageFree) t js
+      s'.mode = upd o.s.mode p .dead ∧ s'.born = o.s.born ∧ s'.area = o.s.area ∧ s'.preg = o.s.preg ∧
+      s'.sliceOwner = (fun j => if j ∈ js then none else o.s.sliceOwner j) ∧
+      s'.lastOcc = o.s.lastOcc ∧ s'.msgSlice = o.s.msgSlice ∧
+      s'.pmap = (fun j => if j ∈ sliceRange (s.area p).1 (s.preg p) then none else o.s.pmap j))
+    (j : Nat) : SliceInv c s' j := by
+  have hR : (ord .pageFree).rel = true := hs.rel rfl
+  obtain ⟨hm', hb', ha', hpr', hso', hlo', hms', hpm'⟩ := hupd
+  have si := inv.slice j
+  refine ⟨fun q hq => ?_, fun q hq hj => ?_, fun q hq => ?_, fun hf q hq => ?_, fun q => ?_⟩
+  rotate_left 4
+  · rw [hpm', hm', ha', hpr']
+    have := reg_release inv nd j q
+    step_simp; simpa [upd_apply] using this
+  all_goals (try simp only [hm', hb', ha', hpr', hso', hlo', hms', hpm'] at *)
+  all_goals step_simp_all
+  · split at hq
+    · cases hq
+    · rename_i hj
+      obtain ⟨h1, h2, h3⟩ := si.owner q hq
+      have qp : q ≠ p := by intro e; subst e; exact hj h2
+      simp [qp, h1, h2, h3]
+  · by_cases e : q = p
+    · subst e; simp at hq
+    · have h1 : s.mode q ≠ .dead := by simpa [upd_apply, e] using hq
+      have := si.cover q h1 hj
+      have hj' : j ∉ sliceRange (s.area p).1 (s.area p).2 := by
+        intro m
+        have hp' := si.cover p nd m
+        rw [this] at hp'
+        cases hp'; exact e rfl
+      simp [hj', this]
+  · exact si.last q hq
+  · by_cases hj : j ∈ sliceRange (s.area p).1 (s.area p).2
+    · have own := si.cover p nd hj
+      have := (si.owner p own).2.2
+      rw [this] at hq; cases hq
+      refine ⟨by simp, fun l hl => ?_⟩
+      simp only [hj, hR, true_and, ↓reduceIte]
+      rcases seen l hl with rfl | rfl | e <;> simp_all
+    · simp only [hj, ↓reduceIte] at hf
+      obtain ⟨h1, h2⟩ := si.free hf q hq
+      have qp : q ≠ p := by intro e; subst e; exact nd h1
+      refine ⟨by simp [qp, h1], fun l hl => ?_⟩
+      have lp := mem_pageLocs hl
+      have hfp : l ≠ .fields p := by intro e; subst e; exact qp lp.symm
+      have hhp : l ≠ .hdr p := by intro e; subst e; exact qp lp.symm
+      simp [hj, hfp, hhp, h2 l hl]
+
 theorem slices_release (hs : Sufficient ord) (inv : Inv c s) {t : Tid} {p : PageId}
     (h : step c ord s (.release t p) = some o) (j : Nat) : SliceInv c o.s j := by
-  have hR : (ord .pageFree).rel = true := hs.rel rfl
   simp only [step] at h
   split at h
   · rename_i g; obtain ⟨gh, gm, gu⟩ := g; cases h
     have hp := inv.page p
-    obtain ⟨nd, pinv, pres⟩ := live_of_holder hp gh
+    obtain ⟨nd, pinv, _⟩ := live_of_holder hp gh
     obtain ⟨ha0, ht0⟩ := pinv.used_zero gu
-    have si := inv.slice j
     -- the releasing thread has seen every location of the page
     have seen : ∀ l ∈ locs c p, l = .fields p ∨ l = .hdr p ∨ s.view t l = true := by
       intro l hl
@@ -804,44 +871,7 @@ theorem slices_release (hs : Sufficient ord) (inv : Inv c s) {t : Tid} {p : Page
         · rcases gm with e | e <;> rw [e] at hm <;> cases hm
         · have := (hp.claimer w hw).2.1
           rcases gm with e | e <;> rw [e] at this <;> cases this
-    refine ⟨fun q hq => ?_, fun q hq hj => ?_, fun q hq => ?_, fun hf q hq => ?_, fun q => ?_⟩
-    rotate_left 4
-    · have := reg_release inv nd j q
-      step_simp; simpa [upd_apply] using this
-    all_goals step_simp_all
-    · split at hq
-      · cases hq
-      · rename_i hj
-        obtain ⟨h1, h2, h3⟩ := si.owner q hq
-        have qp : q ≠ p := by
-          intro e; subst e; exact hj h2
-        simp [qp, h1, h2, h3]
-    · by_cases e : q = p
-      · subst e; simp at hq
-      · have h1 : s.mode q ≠ .dead := by simpa [upd_apply, e] using hq
-        have := si.cover q h1 hj
-        have hj' : j ∉ sliceRange (s.area p).1 (s.area p).2 := by
-          intro m
-          have hp' := si.cover p nd m
-          rw [this] at hp'
-          cases hp'; exact e rfl
-        simp [hj', this]
-    · exact si.last q hq
-    · by_cases hj : j ∈ sliceRange (s.area p).1 (s.area p).2
-      · have own := si.cover p nd hj
-        have := (si.owner p own).2.2
-        rw [this] at hq; cases hq
-        refine ⟨by simp, fun l hl => ?_⟩
-        simp only [hj, hR, true_and, ↓reduceIte]
-        rcases seen l hl with rfl | rfl | e <;> simp_all
-      · simp only [hj, ↓reduceIte] at hf
-        obtain ⟨h1, h2⟩ := si.free hf q hq
-        have qp : q ≠ p := by intro e; subst e; exact nd h1
-        refine ⟨by simp [qp, h1], fun l hl => ?_⟩
-        have lp := mem_pageLocs hl
-        have hfp : l ≠ .fields p := by intro e; subst e; exact qp lp.symm
-        have hhp : l ≠ .hdr p := by intro e; subst e; exact qp lp.symm
-        simp [hj, hfp, hhp, h2 l hl]
+    exact slices_freePage hs inv nd seen (by step_simp) j
   · cases h
 
 /-! ## The whole model -/
@@ -855,7 +885,7 @@ theorem step_preserves (hs : Sufficient ord) (inv : Inv c s) {a : Act}
   have pinv : o.race = false ∧ PInv c o.s := by
     cases a with
     | init t p st n bs bo => exact step_init hs inv h
-    | release t p => exact step_release hs inv h
+    | release t p => exact step_release inv h
     | alloc t p size align adj => exact step_alloc inv h
     | markInterior t p b => exact step_markInterior inv h
     | clearInterior t p => exact step_clearInterior inv h

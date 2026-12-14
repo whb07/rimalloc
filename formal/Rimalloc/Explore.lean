@@ -32,6 +32,8 @@ namespace Rimalloc.Explore
 
 open Rimalloc.Model
 
+private instance : Inhabited Loc := ⟨.hdr 0⟩
+
 /-- The size of an explored instance. -/
 structure Inst where
   threads : Nat
@@ -56,124 +58,200 @@ structure Inst where
 def Inst.cfg (i : Inst) : Cfg :=
   ⟨i.threads, i.blocks, i.pages, i.slices, i.sliceSize.getD i.blocks, i.slices⟩
 
-def Inst.locs (i : Inst) : List Loc :=
-  (List.range i.pages).flatMap fun p => pageLocs i.cfg p ++ accLocs i.cfg p
+/-- Precomputed geometry and location tables for an `Inst`, built once outside
+the BFS loop so hot paths avoid allocating `Cfg` or `Loc` values. -/
+structure InstPlan where
+  inst : Inst
+  cfg : Cfg
+  per : Nat
+  nl : Nat
+  nm : Nat
+  locs : Array Loc
+  xwLocs : Array Loc
 
-/-- A state tabulated over the instance's finite domain. -/
+def Inst.plan (i : Inst) : InstPlan :=
+  let cfg := i.cfg
+  let per := 2 + i.blocks + i.threads
+  let nl := i.pages * per
+  let nm := 2 * i.pages + i.slices
+  let locsArr := Id.run do
+    let mut out : Array Loc := Array.emptyWithCapacity nl
+    for p in [:i.pages] do
+      for l in locs cfg p do
+        out := out.push l
+    return out
+  let xwArr := Id.run do
+    let mut out : Array Loc := Array.emptyWithCapacity (i.pages * i.xcap)
+    for p in [:i.pages] do
+      for k in [:i.xcap] do
+        out := out.push (.xw p k)
+    return out
+  { inst := i, cfg, per, nl, nm, locs := locsArr, xwLocs := xwArr }
+
+/-- A state tabulated over the instance's finite domain. Boolean tables are
+packed into `Nat` bitmasks: `bits`/`born`/`pendings` store `true` as bit 1,
+while view/message tables (`views`, `msgs`, `slicemsgs`, `xviews`, `xmsgs`)
+store `false` as bit 1 so unseen/default `true` entries are zero bits. -/
 structure Snap where
   pages : Array Page
   modes : Array Mode
   holders : Array (Option Nat)
-  bits : Array Bool
+  bits : Nat
   pcs : Array Pc
   anchors : Array (Option Nat)
   users : Array (Option Nat)
-  views : Array Bool
-  msgs : Array Bool
-  born : Array Bool
+  views : Nat
+  msgs : Nat
+  born : Nat
   areas : Array (Nat × Nat)
   bsizes : Array Nat
   priors : Array (List Nat)
   owners : Array (Option Nat)
   lastOccs : Array (Option Nat)
-  slicemsgs : Array Bool
+  slicemsgs : Nat
   xhists : Array (List XWord)
   xowns : Array Nat
   boffs : Array Nat
   uadjs : Array Nat
-  pendings : Array Bool
+  pendings : Nat
   pmaps : Array (Option Nat)
   pregs : Array Nat
-  /-- Views and messages of the thread-id words' writes; `true` for writes
-  not made yet, which a write resets. -/
-  xviews : Array Bool
-  xmsgs : Array Bool
+  xviews : Nat
+  xmsgs : Nat
   deriving BEq, Hashable
 
-def snap (i : Inst) (s : State) : Snap :=
-  let ps := List.range i.pages
-  let ts := List.range i.threads
-  let ls := i.locs
-  { pages := (ps.map s.page).toArray
-    modes := (ps.map s.mode).toArray
-    holders := (ps.map s.holder).toArray
-    bits := (ps.map s.bit).toArray
-    pcs := (ts.map s.pc).toArray
-    anchors := (ts.flatMap fun t => ps.map (s.anchor t)).toArray
-    users := (ps.flatMap fun p => (List.range i.blocks).map (s.user p)).toArray
-    views := (ts.flatMap fun t => ls.map (s.view t)).toArray
-    msgs := (ps.flatMap fun p => ls.flatMap fun l => [s.msgTf p l, s.msgBit p l]).toArray
-    born := (ps.map s.born).toArray
-    areas := (ps.map s.area).toArray
-    bsizes := (ps.map s.bsize).toArray
-    priors := (ps.map s.prior).toArray
-    owners := ((List.range i.slices).map s.sliceOwner).toArray
-    lastOccs := ((List.range i.slices).map s.lastOcc).toArray
-    slicemsgs := ((List.range i.slices).flatMap fun j => ls.map (s.msgSlice j)).toArray
-    xhists := (ps.map s.xhist).toArray
-    xowns := (ps.map s.xown).toArray
-    boffs := (ps.map s.boff).toArray
-    uadjs := (ps.flatMap fun p => (List.range i.blocks).map (s.uadj p)).toArray
-    pendings := (ps.flatMap fun p => (List.range i.blocks).map (s.pending p)).toArray
-    pmaps := ((List.range i.slices).map s.pmap).toArray
-    pregs := (ps.map s.preg).toArray
-    xviews := (ts.flatMap fun t => ps.flatMap fun p => (List.range i.xcap).map fun k =>
-      if k < (s.xhist p).length then s.view t (.xw p k) else true).toArray
-    xmsgs := (ps.flatMap fun p => (List.range i.xcap).flatMap fun k =>
-      if k < (s.xhist p).length then
-        (ps.flatMap fun q => [s.msgTf q (.xw p k), s.msgBit q (.xw p k)]) ++
-          (List.range i.slices).map fun j => s.msgSlice j (.xw p k)
-      else List.replicate (2 * i.pages + i.slices) true).toArray }
+def snap (plan : InstPlan) (s : State) : Snap := Id.run do
+  let i := plan.inst
+  let nl := plan.nl
+  let nm := plan.nm
+  let locsArr := plan.locs
+  let xwArr := plan.xwLocs
+  let pages := Array.ofFn (n := i.pages) fun p => s.page p.1
+  let modes := Array.ofFn (n := i.pages) fun p => s.mode p.1
+  let holders := Array.ofFn (n := i.pages) fun p => s.holder p.1
+  let pcs := Array.ofFn (n := i.threads) fun t => s.pc t.1
+  let areas := Array.ofFn (n := i.pages) fun p => s.area p.1
+  let bsizes := Array.ofFn (n := i.pages) fun p => s.bsize p.1
+  let priors := Array.ofFn (n := i.pages) fun p => s.prior p.1
+  let owners := Array.ofFn (n := i.slices) fun j => s.sliceOwner j.1
+  let lastOccs := Array.ofFn (n := i.slices) fun j => s.lastOcc j.1
+  let boffs := Array.ofFn (n := i.pages) fun p => s.boff p.1
+  let pmaps := Array.ofFn (n := i.slices) fun j => s.pmap j.1
+  let pregs := Array.ofFn (n := i.pages) fun p => s.preg p.1
+  let mut bits : Nat := 0
+  let mut born : Nat := 0
+  for p in [:i.pages] do
+    if s.bit p then bits := bits ||| (1 <<< p)
+    if s.born p then born := born ||| (1 <<< p)
+  let mut anchors : Array (Option Nat) := Array.emptyWithCapacity (i.threads * i.pages)
+  for t in [:i.threads] do
+    for p in [:i.pages] do
+      anchors := anchors.push (s.anchor t p)
+  let mut users : Array (Option Nat) := Array.emptyWithCapacity (i.pages * i.blocks)
+  let mut uadjs : Array Nat := Array.emptyWithCapacity (i.pages * i.blocks)
+  let mut pendings : Nat := 0
+  for p in [:i.pages] do
+    let pbase := p * i.blocks
+    for b in [:i.blocks] do
+      users := users.push (s.user p b)
+      uadjs := uadjs.push (s.uadj p b)
+      if s.pending p b then pendings := pendings ||| (1 <<< (pbase + b))
+  let mut views : Nat := 0
+  for t in [:i.threads] do
+    let tbase := t * nl
+    for k in [:nl] do
+      if !s.view t locsArr[k]! then views := views ||| (1 <<< (tbase + k))
+  let mut msgs : Nat := 0
+  for q in [:i.pages] do
+    let qbase := q * nl
+    for k in [:nl] do
+      let l := locsArr[k]!
+      let idx := (qbase + k) * 2
+      if !s.msgTf q l then msgs := msgs ||| (1 <<< idx)
+      if !s.msgBit q l then msgs := msgs ||| (1 <<< (idx + 1))
+  let mut slicemsgs : Nat := 0
+  for j in [:i.slices] do
+    let jbase := j * nl
+    for k in [:nl] do
+      if !s.msgSlice j locsArr[k]! then slicemsgs := slicemsgs ||| (1 <<< (jbase + k))
+  let (xhists, xowns, xviews, xmsgs) :=
+    if i.xfull then Id.run do
+      let xhists := Array.ofFn (n := i.pages) fun p => s.xhist p.1
+      let xowns := Array.ofFn (n := i.pages) fun p => s.xown p.1
+      let mut xviews : Nat := 0
+      let mut xmsgs : Nat := 0
+      for p in [:i.pages] do
+        let len := min xhists[p]!.length i.xcap
+        let pbase := p * i.xcap
+        for k in [:len] do
+          let x := pbase + k
+          let loc := xwArr[x]!
+          for t in [:i.threads] do
+            if !s.view t loc then xviews := xviews ||| (1 <<< (t * i.pages * i.xcap + x))
+          let mbase := x * nm
+          for q in [:i.pages] do
+            if !s.msgTf q loc then xmsgs := xmsgs ||| (1 <<< (mbase + 2 * q))
+            if !s.msgBit q loc then xmsgs := xmsgs ||| (1 <<< (mbase + 2 * q + 1))
+          for j in [:i.slices] do
+            if !s.msgSlice j loc then xmsgs := xmsgs ||| (1 <<< (mbase + 2 * i.pages + j))
+      return (xhists, xowns, xviews, xmsgs)
+    else
+      let xhists := Array.ofFn (n := i.pages) fun p =>
+        match (s.xhist p.1).getLast? with | some w => [w] | none => []
+      (xhists, Array.replicate i.pages 0, 0, 0)
+  return ⟨pages, modes, holders, bits, pcs, anchors, users, views, msgs, born,
+    areas, bsizes, priors, owners, lastOccs, slicemsgs, xhists, xowns, boffs,
+    uadjs, pendings, pmaps, pregs, xviews, xmsgs⟩
 
-/-- Rebuild a state from its table, so that its functions are array
+@[inline] private def lookupLoc (i : Inst) (per : Nat) (l : Loc)
+    (onXw : Nat → Bool) (onLoc : Nat → Bool) : Bool :=
+  match l with
+  | .xw p k => if p < i.pages && k < i.xcap then onXw (p * i.xcap + k) else true
+  | .hdr p => if p < i.pages then onLoc (p * per) else true
+  | .fields p => if p < i.pages then onLoc (p * per + 1) else true
+  | .blk p b => if p < i.pages && b < i.blocks then onLoc (p * per + 2 + b) else true
+  | .acc t p => if p < i.pages && t < i.threads then onLoc (p * per + 2 + i.blocks + t) else true
+
+/-- Rebuild a state from its table, so that its functions are array/bitmask
 lookups instead of ever longer chains of updates. -/
-def unsnap (i : Inst) (n : Snap) : State :=
-  let per := 2 + i.blocks + i.threads
-  let nl := i.pages * per
-  let li (l : Loc) : Option Nat := match l with
-    | .hdr p => if p < i.pages then some (p * per) else none
-    | .fields p => if p < i.pages then some (p * per + 1) else none
-    | .blk p b => if p < i.pages ∧ b < i.blocks then some (p * per + 2 + b) else none
-    | .acc t p => if p < i.pages ∧ t < i.threads then some (p * per + 2 + i.blocks + t) else none
-    | .xw _ _ => none
-  let nm := 2 * i.pages + i.slices
-  let xi (p k : Nat) : Option Nat := if p < i.pages ∧ k < i.xcap then some (p * i.xcap + k) else none
+def unsnap (plan : InstPlan) (n : Snap) : State :=
+  let i := plan.inst
+  let per := plan.per
+  let nl := plan.nl
+  let nm := plan.nm
+  let xstride := i.pages * i.xcap
   { page := fun p => n.pages.getD p (Page.empty 0)
     mode := fun p => n.modes.getD p .dead
     holder := fun p => n.holders.getD p none
-    bit := fun p => n.bits.getD p false
+    bit := fun p => n.bits.testBit p
     pc := fun t => n.pcs.getD t .idle
     anchor := fun t p => if p < i.pages then n.anchors.getD (t * i.pages + p) none else none
     user := fun p b => if b < i.blocks then n.users.getD (p * i.blocks + b) none else none
-    view := fun t l => match l with
-      | .xw p k => match xi p k with
-        | some x => n.xviews.getD (t * i.pages * i.xcap + x) true
-        | none => true
-      | _ => match li l with
-        | some k => n.views.getD (t * nl + k) true
-        | none => true
-    msgTf := fun q l => match l with
-      | .xw p k => match xi p k with
-        | some x => n.xmsgs.getD (x * nm + 2 * q) true
-        | none => true
-      | _ => match li l with
-        | some k => n.msgs.getD ((q * nl + k) * 2) true
-        | none => true
-    msgBit := fun q l => match l with
-      | .xw p k => match xi p k with
-        | some x => n.xmsgs.getD (x * nm + 2 * q + 1) true
-        | none => true
-      | _ => match li l with
-        | some k => n.msgs.getD ((q * nl + k) * 2 + 1) true
-        | none => true
-    msgSlice := fun j l => match l with
-      | .xw p k => match xi p k with
-        | some x => n.xmsgs.getD (x * nm + 2 * i.pages + j) true
-        | none => true
-      | _ => match li l with
-        | some k => n.slicemsgs.getD (j * nl + k) true
-        | none => true
-    born := fun p => n.born.getD p false
+    view := fun t l =>
+      if t < i.threads then
+        lookupLoc i per l
+          (fun x => !n.xviews.testBit (t * xstride + x))
+          (fun k => !n.views.testBit (t * nl + k))
+      else true
+    msgTf := fun q l =>
+      if q < i.pages then
+        lookupLoc i per l
+          (fun x => !n.xmsgs.testBit (x * nm + 2 * q))
+          (fun k => !n.msgs.testBit ((q * nl + k) * 2))
+      else true
+    msgBit := fun q l =>
+      if q < i.pages then
+        lookupLoc i per l
+          (fun x => !n.xmsgs.testBit (x * nm + 2 * q + 1))
+          (fun k => !n.msgs.testBit ((q * nl + k) * 2 + 1))
+      else true
+    msgSlice := fun j l =>
+      if j < i.slices then
+        lookupLoc i per l
+          (fun x => !n.xmsgs.testBit (x * nm + 2 * i.pages + j))
+          (fun k => !n.slicemsgs.testBit (j * nl + k))
+      else true
+    born := fun p => n.born.testBit p
     area := fun p => n.areas.getD p (0, 0)
     bsize := fun p => n.bsizes.getD p 0
     prior := fun p => n.priors.getD p []
@@ -183,97 +261,131 @@ def unsnap (i : Inst) (n : Snap) : State :=
     xown := fun p => n.xowns.getD p 0
     boff := fun p => n.boffs.getD p 0
     uadj := fun p b => if b < i.blocks then n.uadjs.getD (p * i.blocks + b) 0 else 0
-    pending := fun p b => if b < i.blocks then n.pendings.getD (p * i.blocks + b) false else false
+    pending := fun p b => if b < i.blocks then n.pendings.testBit (p * i.blocks + b) else false
     pmap := fun j => n.pmaps.getD j none
     preg := fun p => n.pregs.getD p 0 }
 
-def actions (i : Inst) : List Act := Id.run do
-  let mut out := []
-  for t in List.range i.threads do
-    for p in List.range i.pages do
-      for st in List.range i.slices do
-        for n in List.range (i.slices - st) do
+def actions (i : Inst) : Array Act := Id.run do
+  let mut out : Array Act := #[]
+  for t in [:i.threads] do
+    for p in [:i.pages] do
+      for st in [:i.slices] do
+        for n in [:i.slices - st] do
           for bs in i.bsizes do
-            out := out ++ [.init t p st (n + 1) bs 0]
+            out := out.push (.init t p st (n + 1) bs 0)
       for adj in i.adjs do
-        out := out ++ [.alloc t p 1 1 adj]
-      out := out ++ [.release t p, .collect t p, .collectPartly t p, .clearInterior t p,
-        .moveLocal t p, .abandon t p, .map t p, .unmap t p, .reclaim t p, .unown t p,
-        .find t p, .claim t p, .rearm t p]
-      for n in List.range i.blocks do
-        out := out ++ [.extend t p (n + 1)]
-      for b in List.range i.blocks do
-        out := out ++ [.push t p b, .use t p b, .markInterior t p b]
-        for k in List.range i.xcap do
-          out := out ++ [.freeLocal t p b k]
-        for u in List.range i.threads do
-          if u ≠ t then out := out ++ [.handoff t u p b]
+        out := out.push (.alloc t p 1 1 adj)
+      for a in #[.release t p, .collect t p, .collectPartly t p, .clearInterior t p,
+          .moveLocal t p, .abandon t p, .map t p, .unmap t p, .reclaim t p, .unown t p,
+          .find t p, .claim t p, .rearm t p] do
+        out := out.push a
+      for n in [:i.blocks] do
+        out := out.push (.extend t p (n + 1))
+      for b in [:i.blocks] do
+        out := out.push (.push t p b)
+        out := out.push (.use t p b)
+        out := out.push (.markInterior t p b)
+        for k in [:i.xcap] do
+          out := out.push (.freeLocal t p b k)
+        for u in [:i.threads] do
+          if u ≠ t then out := out.push (.handoff t u p b)
   return out
 
 /-- What a relaxed load of the thread-id word may decide (`ThreadId`):
 `own p` checks that only the holder reads its own id on page `p`. -/
-def xviolation (i : Inst) (own : PageId → Bool) (s : State) : Option String := Id.run do
-  for p in List.range i.pages do
+def xviolation (plan : InstPlan) (own : PageId → Bool) (s : State) : Option String := Id.run do
+  let i := plan.inst
+  let xwArr := plan.xwLocs
+  for p in [:i.pages] do
     if s.mode p ≠ .dead then
-      for t in List.range i.threads do
-        for k in List.range (s.xhist p).length do
-          if XReadable s t p k then
-            let w := xat s p k
-            if own p ∧ w.tid = some t ∧ ¬(s.holder p = some t ∧ s.mode p = .theap t) then
+      let xh := s.xhist p
+      let len := xh.length
+      if len > 0 then
+        let pbase := p * i.xcap
+        let mode := s.mode p
+        let holder := s.holder p
+        let ownP := own p
+        for t in [:i.threads] do
+          let mut minK : Nat := 0
+          for off in [:len] do
+            let j := len - 1 - off
+            let loc := if j < i.xcap then xwArr[pbase + j]! else .xw p j
+            if s.view t loc then
+              minK := j
+              break
+          let mut k := minK
+          for w in xh.drop minK do
+            if ownP && w.tid = some t && !(holder = some t && mode = .theap t) then
               return some s!"thread {t} reads its own id (write {k}) in page {p}'s word without holding the page: its local free would race"
-            if s.holder p = some t ∧ (w.tid ≠ (s.mode p).owner ∨ w.mapped ≠ (s.mode p).isMappedW) then
+            if holder = some t && (w.tid ≠ mode.owner || w.mapped ≠ mode.isMappedW) then
               return some s!"the holder {t} of page {p} reads a stale owner or mapped flag (write {k})"
-            for b in List.range i.blocks do
-              if s.user p b = some t ∧ !s.pending p b ∧ 0 < s.uadj p b ∧ !w.interior then
+            for b in [:i.blocks] do
+              if s.user p b = some t && !s.pending p b && 0 < s.uadj p b && !w.interior then
                 return some s!"thread {t} holds an interior pointer into page {p} but reads the interior flag clear"
-  for j in List.range i.slices do
-    for q in List.range i.pages do
-      if (s.pmap j = some q) ≠ (s.mode q ≠ .dead ∧ j ∈ sliceRange (s.area q).1 (s.preg q)) then
+            k := k + 1
+  for j in [:i.slices] do
+    let pm := s.pmap j
+    for q in [:i.pages] do
+      let st := (s.area q).1
+      if (pm = some q) ≠ (s.mode q ≠ .dead ∧ st ≤ j ∧ j < st + s.preg q) then
         return some s!"the page map entry of slice {j} is wrong for page {q}"
   return none
 
 /-- The protocol invariants, checked on every reachable state. Returns the
 first one that fails. -/
-def violation (i : Inst) (s : State) (own : PageId → Bool := fun _ => true) : Option String := Id.run do
-  if let some msg := xviolation i own s then return some msg
-  let ts := List.range i.threads
-  for j in List.range i.slices do
+def violation (plan : InstPlan) (s : State) (own : PageId → Bool := fun _ => true) :
+    Option String := Id.run do
+  if let some msg := xviolation plan own s then return some msg
+  let i := plan.inst
+  let locsArr := plan.locs
+  for j in [:i.slices] do
     match s.sliceOwner j with
     | some p =>
       if s.mode p = .dead then return some s!"slice {j} held by dead page {p}"
-      if j ∉ sliceRange (s.area p).1 (s.area p).2 then
+      let (st, n) := s.area p
+      if !(st ≤ j && j < st + n) then
         return some s!"slice {j} held by page {p} outside its run"
     | none =>
       if let some q := s.lastOcc j then
-        if (locs i.cfg q).any fun l => !s.msgSlice j l then
+        if q < i.pages then
+          let qbase := q * plan.per
+          for off in [:plan.per] do
+            if !s.msgSlice j locsArr[qbase + off]! then
+              return some s!"free slice {j} does not carry every access to its last page {q}: the next page on it would race"
+        else if (locs plan.cfg q).any fun l => !s.msgSlice j l then
           return some s!"free slice {j} does not carry every access to its last page {q}: the next page on it would race"
-  for p in List.range i.pages do
+  for p in [:i.pages] do
     if s.mode p ≠ .dead then
-      for j in sliceRange (s.area p).1 (s.area p).2 do
+      let (st, n) := s.area p
+      for j in [st : st + n] do
         if s.sliceOwner j ≠ some p then return some s!"live page {p} does not hold its slice {j}"
-  for p in List.range i.pages do
+  for p in [:i.pages] do
     let pg := s.page p
-    let readers := ts.filter fun t => s.pc t = .claiming p ∨ s.pc t = .rearm p
-    if readers.length > 1 then return some s!"two claimers on page {p}"
-    if s.bit p ∧ s.mode p ≠ .mapped then return some s!"bit set but page {p} not mapped"
-    if !readers.isEmpty ∧ (s.mode p ≠ .mapped ∨ s.bit p) then
+    let mut readers : Nat := 0
+    for t in [:i.threads] do
+      if s.pc t = .claiming p || s.pc t = .rearm p then readers := readers + 1
+    if readers > 1 then return some s!"two claimers on page {p}"
+    if s.bit p && s.mode p ≠ .mapped then return some s!"bit set but page {p} not mapped"
+    if readers > 0 && (s.mode p ≠ .mapped || s.bit p) then
       return some s!"claimer on page {p} that is not mapped with its bit clear"
-    if s.mode p = .mapped ∧ !s.bit p ∧ readers.isEmpty then
+    if s.mode p = .mapped && !s.bit p && readers = 0 then
       return some s!"page {p} mapped with its bit clear and no claimer: unabandon would wait forever"
     match s.mode p with
     | .dead =>
       if s.holder p ≠ none then return some s!"dead page {p} has a holder"
-      if (List.range i.blocks).any (fun b => s.user p b ≠ none) then
-        return some s!"dead page {p} has a block in use"
+      for b in [:i.blocks] do
+        if s.user p b ≠ none then
+          return some s!"dead page {p} has a block in use"
     | m =>
-      for b in List.range i.blocks do
+      for b in [:i.blocks] do
         if (s.user p b).isSome ≠ decide (b ∈ pg.allocated) then
           return some s!"page {p} block {b}: user and allocated disagree"
       if pg.used ≠ pg.allocated.length + pg.tf.length then
         return some s!"page {p} lost its used count"
-      if (List.range (i.blocks + 1)).any fun b =>
-          pg.blocks.count b ≠ (if b < pg.capacity then 1 else 0) then
-        return some s!"page {p} lost its partition invariant"
+      for b in [:i.blocks + 1] do
+        let cnt := pg.free.count b + pg.localFree.count b + pg.tf.count b + pg.allocated.count b
+        if cnt ≠ (if b < pg.capacity then 1 else 0) then
+          return some s!"page {p} lost its partition invariant"
       match m, s.holder p with
       | .theap t, h => if h ≠ some t then return some s!"page {p} in theap {t} but held by {h}"
       | .claimed, none => return some s!"claimed page {p} has no holder"
@@ -281,8 +393,8 @@ def violation (i : Inst) (s : State) (own : PageId → Bool := fun _ => true) : 
         if pg.allocated.isEmpty then
           return some s!"page {p} has no holder and no allocated block: stranded"
       | _, _ => pure ()
-  for t in ts do
-    for p in List.range i.pages do
+  for t in [:i.threads] do
+    for p in [:i.pages] do
       match s.anchor t p with
       | some b =>
         if s.holder p ≠ some t then return some s!"thread {t} has an anchor in page {p} it does not hold"
@@ -295,7 +407,7 @@ def violation (i : Inst) (s : State) (own : PageId → Bool := fun _ => true) : 
 and its checks, with a finite key for each state. -/
 structure Sys (S A K : Type) [BEq K] [Hashable K] where
   init : S
-  acts : List A
+  acts : Array A
   next : S → A → Option (S × Bool)
   key : S → K
   unkey : K → S
@@ -305,69 +417,75 @@ structure Result (A : Type) where
   states : Nat
   failure : Option (String × List A)
 
+private def tracePath {A K : Type} [BEq K] [Hashable K]
+    (parent : Std.HashMap K (Option (K × A))) (k : K) : List A := Id.run do
+  let mut out : List A := []
+  let mut cur := k
+  for _ in [:10000] do
+    match parent.getD cur none with
+    | some (pk, a) => out := a :: out; cur := pk
+    | none => break
+  return out
+
+@[specialize] private def expandLayer {S A K : Type} [BEq K] [Hashable K]
+    (sys : Sys S A K) (limit : Nat) (frontier : Array K)
+    (parent : Std.HashMap K (Option (K × A))) :
+    Std.HashMap K (Option (K × A)) × Array K × Option (String × List A) := Id.run do
+  let mut parent := parent
+  let mut next : Array K := Array.emptyWithCapacity frontier.size
+  for k in frontier do
+    let s := sys.unkey k
+    for a in sys.acts do
+      match sys.next s a with
+      | none => pure ()
+      | some (s', race) =>
+        if race then
+          return (parent, next, some ("data race", tracePath parent k ++ [a]))
+        let k' := sys.key s'
+        let (seen, parent') := parent.containsThenInsertIfNew k' (some (k, a))
+        parent := parent'
+        if !seen then
+          if let some msg := sys.bad (sys.unkey k') then
+            return (parent, next, some (msg, tracePath parent k'))
+          if parent.size ≥ limit then
+            return (parent, next, some ("state limit reached", []))
+          next := next.push k'
+  return (parent, next, none)
+
 /-- Breadth-first search of all reachable states, up to `limit` states. -/
-def explore {S A K : Type} [BEq K] [Hashable K] (sys : Sys S A K) (limit : Nat := 3000000) :
-    IO (Result A) := do
+@[specialize] def explore {S A K : Type} [BEq K] [Hashable K] (sys : Sys S A K)
+    (limit : Nat := 3000000) : IO (Result A) := do
+  let verbose := (← IO.getEnv "EXPLORE_VERBOSE").isSome
   let k0 := sys.key sys.init
   let mut parent : Std.HashMap K (Option (K × A)) := Std.HashMap.emptyWithCapacity 1024
   parent := parent.insert k0 none
   let mut frontier : Array K := #[k0]
-  let trace := fun (parent : Std.HashMap K (Option (K × A))) (k : K) => Id.run do
-    let mut out : List A := []
-    let mut cur := k
-    for _ in List.range 10000 do
-      match parent.getD cur none with
-      | some (pk, a) => out := a :: out; cur := pk
-      | none => break
-    return out
   while !frontier.isEmpty do
-    let mut next : Array K := #[]
-    for k in frontier do
-      let s := sys.unkey k
-      for a in sys.acts do
-        match sys.next s a with
-        | none => pure ()
-        | some (s', race) =>
-          if race then
-            return { states := parent.size, failure := some ("data race", trace parent k ++ [a]) }
-          let k' := sys.key s'
-          if !parent.contains k' then
-            parent := parent.insert k' (some (k, a))
-            if let some msg := sys.bad (sys.unkey k') then
-              return { states := parent.size, failure := some (msg, trace parent k') }
-            if parent.size ≥ limit then
-              return { states := parent.size, failure := some ("state limit reached", []) }
-            next := next.push k'
+    let (parent', next, fail) := expandLayer sys limit frontier parent
+    parent := parent'
+    if let some f := fail then
+      return { states := parent.size, failure := some f }
     frontier := next
-    if (← IO.getEnv "EXPLORE_VERBOSE").isSome then
+    if verbose then
       IO.eprintln s!"  layer done: {parent.size} states, frontier {frontier.size}"
   return { states := parent.size, failure := none }
 
 /-- A step function of the page protocol, possibly broken on purpose. -/
 abbrev StepFn := Cfg → Orders → State → Act → Option Out
 
-/-- Each page's word history collapsed to its latest write, which every
-thread and message has seen. -/
-def collapse (s : State) : State :=
-  let xw : Loc → Bool := fun l => match l with | .xw _ _ => true | _ => false
-  { s with
-    xhist := fun p => match (s.xhist p).getLast? with | some w => [w] | none => []
-    xown := fun _ => 0
-    view := fun t l => xw l || s.view t l
-    msgTf := fun q l => xw l || s.msgTf q l
-    msgBit := fun q l => xw l || s.msgBit q l
-    msgSlice := fun j l => xw l || s.msgSlice j l }
+@[inline] private def xhistExceeds (pages xcap : Nat) (xhist : PageId → List XWord) : Bool :=
+  Nat.any pages fun p _ => (xhist p).length > xcap
 
-def coreSys (i : Inst) (stepFn : StepFn) (ord : Orders) : Sys State Act Snap where
-  init := State.init
-  acts := actions i
-  next s a := match stepFn i.cfg ord s a with
-    | some o => if (List.range i.pages).any (fun p => (o.s.xhist p).length > i.xcap) then none
-      else some (o.s, o.race)
-    | none => none
-  key s := snap i (if i.xfull then s else collapse s)
-  unkey := unsnap i
-  bad := violation i
+def coreSys (i : Inst) (stepFn : StepFn) (ord : Orders) : Sys State Act Snap :=
+  let plan := i.plan
+  { init := State.init
+    acts := actions i
+    next := fun s a => match stepFn plan.cfg ord s a with
+      | some o => if xhistExceeds i.pages i.xcap o.s.xhist then none else some (o.s, o.race)
+      | none => none
+    key := snap plan
+    unkey := unsnap plan
+    bad := violation plan }
 
 def weaken (ord : Orders) (site : Site) (dropAcq : Bool) : Orders := fun x =>
   if x = site then
@@ -399,153 +517,161 @@ any write in the page's history, ignoring what the thread already knows is
 overwritten (violating modification-order coherence). -/
 def incoherentFree : StepFn := fun c ord s a =>
   match a with
-  | .freeLocal t p b k =>
-    if s.user p b = some t ∧ s.pending p b = false ∧ k < (s.xhist p).length ∧
-        (xat s p k).tid = some t then
-      match (s.page p).freeLocal b with
-      | some pg =>
-        let o : Out := (⟨s, false⟩ : Out).xread t p k
-        let o := o.touchAll t [.blk p b, .fields p]
-        some (o.map fun s => { s with
-          page := upd s.page p pg
-          user := upd s.user p (upd (s.user p) b none) })
-      | none => none
-    else none
+  | .freeLocal t p _ _ =>
+    let s' := { s with view := upd s.view t fun l =>
+      match l with | .xw q _ => if q = p then false else s.view t l | _ => s.view t l }
+    (step c ord s' a).map fun o =>
+      { o with s := { o.s with view := upd o.s.view t ((o.s.view t).join (s.view t)) } }
   | _ => step c ord s a
 
 /-! ## Heaps -/
+
+abbrev HStepFn := Cfg → Orders → HState → HAct → Option HOut
 
 structure HSnap where
   core : Snap
   heapOfs : Array Nat
   heaps : Array HeapState
-  oss : Array Bool
+  oss : Nat
   movedFroms : Array (Option Nat)
   deriving BEq, Hashable
 
 /-- Heap 0 is the main heap, heap 1 the one deleted. -/
 def heapIds : List Nat := [0, 1]
 
-def hsnap (i : Inst) (s : HState) : HSnap :=
-  { core := snap i s.toState
-    heapOfs := ((List.range i.pages).map s.heapOf).toArray
-    heaps := (heapIds.map s.heap).toArray
-    oss := ((List.range i.pages).map s.os).toArray
-    movedFroms := ((List.range i.pages).map s.movedFrom).toArray }
+def hsnap (plan : InstPlan) (s : HState) : HSnap := Id.run do
+  let i := plan.inst
+  let mut oss : Nat := 0
+  for p in [:i.pages] do
+    if s.os p then oss := oss ||| (1 <<< p)
+  return { core := snap plan s.toState
+           heapOfs := Array.ofFn (n := i.pages) fun p => s.heapOf p.1
+           heaps := #[s.heap 0, s.heap 1]
+           oss
+           movedFroms := Array.ofFn (n := i.pages) fun p => s.movedFrom p.1 }
 
-def hunsnap (i : Inst) (n : HSnap) : HState :=
-  { unsnap i n.core with
+def hunsnap (plan : InstPlan) (n : HSnap) : HState :=
+  { unsnap plan n.core with
     heapOf := fun p => n.heapOfs.getD p 0
     heap := fun h => n.heaps.getD h .live
-    os := fun p => n.oss.getD p false
+    os := fun p => n.oss.testBit p
     movedFrom := fun p => n.movedFroms.getD p none }
 
-def hactions (i : Inst) : List HAct := Id.run do
-  let mut out := ((actions i).filter fun a => match a with | .init _ _ _ _ _ _ => false | _ => true).map .core
-  for t in List.range i.threads do
-    for p in List.range i.pages do
+def hactions (i : Inst) : Array HAct := Id.run do
+  let mut out : Array HAct := #[]
+  for a in actions i do
+    match a with
+    | .init .. => pure ()
+    | _ => out := out.push (.core a)
+  for t in [:i.threads] do
+    for p in [:i.pages] do
       for h in heapIds do
-        for st in List.range i.slices do
-          for n in List.range (i.slices - st) do
+        for st in [:i.slices] do
+          for n in [:i.slices - st] do
             for bs in i.bsizes do
-              out := out ++ [.init t p h false st (n + 1) bs 0, .init t p h true st (n + 1) bs 0]
-      out := out ++ [.delClaim t p, .delMove t p, .delDestroy t p]
-    out := out ++ [.delStart t 1 false, .delStart t 1 true, .delFinish t 1]
+              out := out.push (.init t p h false st (n + 1) bs 0)
+              out := out.push (.init t p h true st (n + 1) bs 0)
+      out := out.push (.delClaim t p)
+      out := out.push (.delMove t p)
+      out := out.push (.delDestroy t p)
+    out := out.push (.delStart t 1 false)
+    out := out.push (.delStart t 1 true)
+    out := out.push (.delFinish t 1)
   return out
 
 /-- Can thread `d`, by steps of its walk alone, finish deleting heap `h`? -/
-def canFinish (i : Inst) (stepFn : Cfg → Orders → HState → HAct → Option HOut) (s : HState)
+def canFinish (plan : InstPlan) (stepFn : HStepFn) (s : HState)
     (d : Tid) (h : HeapId) : Bool := Id.run do
-  let walk : List HAct := (List.range i.pages).flatMap (fun p =>
-    [.delClaim d p, .delMove d p, .delDestroy d p, .core (.unmap d p), .core (.release d p)])
-    ++ [.delFinish d h]
+  if let some o := stepFn plan.cfg mimallocOrders s (.delFinish d h) then
+    if o.s.heap h = .deleted then return true
+  let i := plan.inst
   let mut seen : Std.HashMap HSnap Unit := {}
   let mut todo : Array HState := #[s]
-  for _ in List.range 1000 do
+  for _ in [:1000] do
     match todo.back? with
     | none => return false
     | some cur =>
       todo := todo.pop
       if cur.heap h = .deleted then return true
-      for a in walk do
-        if let some o := stepFn i.cfg mimallocOrders cur a then
-          let k := hsnap i o.s
-          if !seen.contains k then
-            seen := seen.insert k ()
-            todo := todo.push o.s
+      if let some o := stepFn plan.cfg mimallocOrders cur (.delFinish d h) then
+        if o.s.heap h = .deleted then return true
+        let k := hsnap plan o.s
+        let (has, seen') := seen.containsThenInsertIfNew k ()
+        seen := seen'
+        if !has then todo := todo.push o.s
+      for p in [:i.pages] do
+        for a in #[HAct.delClaim d p, .delMove d p, .delDestroy d p,
+            .core (.unmap d p), .core (.release d p)] do
+          if let some o := stepFn plan.cfg mimallocOrders cur a then
+            if o.s.heap h = .deleted then return true
+            let k := hsnap plan o.s
+            let (has, seen') := seen.containsThenInsertIfNew k ()
+            seen := seen'
+            if !has then todo := todo.push o.s
   return false
 
 /-- The page-protocol checks, and those of the heap walk. -/
-def hviolation (i : Inst) (stepFn : Cfg → Orders → HState → HAct → Option HOut) (s : HState) :
+def hviolation (plan : InstPlan) (stepFn : HStepFn) (s : HState) :
     Option String := Id.run do
   let ownCheck : PageId → Bool := fun p =>
-    (match s.heap (s.heapOf p) with | .deleting _ _ => false | _ => true) &&
-    !movedDeleting s p
-  if let some msg := violation i s.toState ownCheck then return some msg
+    !(s.heap (s.heapOf p)).isDeleting && !movedDeleting s p
+  if let some msg := violation plan s.toState ownCheck then return some msg
   for h in heapIds do
     if let .deleting d _ := s.heap h then
-      if !canFinish i stepFn s d h then return some s!"the walk of heap {h} cannot finish"
-  for p in List.range i.pages do
+      if !canFinish plan stepFn s d h then return some s!"the walk of heap {h} cannot finish"
+  let i := plan.inst
+  for p in [:i.pages] do
     if s.mode p ≠ .dead then
       match s.heap (s.heapOf p) with
       | .deleted => return some s!"live page {p} in a deleted heap"
       | .deleting d _ =>
-        for t in List.range i.threads do
-          if s.pc t = .claiming p ∨ s.pc t = .rearm p then
+        for t in [:i.threads] do
+          if s.pc t = .claiming p || s.pc t = .rearm p then
             return some s!"thread {t} claims page {p} of a heap being deleted"
-          if s.anchor t p ≠ none ∧ t ≠ d then
+          if s.anchor t p ≠ none && t ≠ d then
             return some s!"thread {t} is collecting page {p} of a heap being deleted"
         match s.holder p, s.mode p with
-        | some t, .theap t' => if t ≠ d ∧ t ≠ t' then return some s!"page {p} held by {t} during delete"
+        | some t, .theap t' => if t ≠ d && t ≠ t' then return some s!"page {p} held by {t} during delete"
         | some t, _ => if t ≠ d then
             return some s!"abandoned page {p} held by {t} during delete: the walk's claim fails"
         | none, _ => pure ()
       | .live => pure ()
   return none
 
-abbrev HStepFn := Cfg → Orders → HState → HAct → Option HOut
+def heapSys (i : Inst) (stepFn : HStepFn) : Sys HState HAct HSnap :=
+  let plan := i.plan
+  { init := HState.init
+    acts := hactions i
+    next := fun s a => match stepFn plan.cfg mimallocOrders s a with
+      | some o => if xhistExceeds i.pages i.xcap o.s.xhist then none else some (o.s, o.race)
+      | none => none
+    key := hsnap plan
+    unkey := hunsnap plan
+    bad := hviolation plan stepFn }
 
-def heapSys (i : Inst) (stepFn : HStepFn) : Sys HState HAct HSnap where
-  init := HState.init
-  acts := hactions i
-  next s a := match stepFn i.cfg mimallocOrders s a with
-    | some o => if (List.range i.pages).any (fun p => (o.s.xhist p).length > i.xcap) then none
-      else some (o.s, o.race)
-    | none => none
-  key := hsnap i
-  unkey := hunsnap i
-  bad := hviolation i stepFn
-
-/-- Run a page-protocol step on a page of a heap being deleted, as if the
-heap were live. -/
-def bypass (c : Cfg) (ord : Orders) (s : HState) (a : Act) : Option HOut :=
-  match s.heap (s.heapOf a.page) with
-  | .deleting _ _ => (step c ord s.toState a).map fun o => ⟨s.withCore o.s, o.race⟩
-  | _ => hstep c ord s (.core a)
+/-- Run selected core steps directly on `step` when `cond` holds, bypassing
+`allowed`. -/
+def bypassWhen (cond : HState → Act → Bool) : HStepFn := fun c ord s a =>
+  match a with
+  | .core ca =>
+    if cond s ca then (step c ord s.toState ca).map fun o => ⟨s.withCore o.s, o.race⟩
+    else hstep c ord s a
+  | _ => hstep c ord s a
 
 /-- Broken on purpose: the program frees a block of the heap during the walk. -/
-def freeDuringDelete : HStepFn := fun c ord s a =>
-  match a with
-  | .core (.push t p b) => bypass c ord s (.push t p b)
-  | .core (.freeLocal t p b k) => bypass c ord s (.freeLocal t p b k)
-  | _ => hstep c ord s a
+def freeDuringDelete : HStepFn := bypassWhen fun s a =>
+  (s.heap (s.heapOf a.page)).isDeleting && match a with
+    | .push .. | .freeLocal .. => true | _ => false
 
 /-- Broken on purpose: another thread frees a block of the heap through the
 atomic protocol (a remote free) during the walk. -/
-def pushDuringDelete : HStepFn := fun c ord s a =>
-  match a with
-  | .core (.push t p b) => bypass c ord s (.push t p b)
-  | _ => hstep c ord s a
+def pushDuringDelete : HStepFn := bypassWhen fun s a =>
+  (s.heap (s.heapOf a.page)).isDeleting && match a with | .push .. => true | _ => false
 
 /-- Broken on purpose: a thread allocates in the heap during the walk. -/
-def allocDuringDelete : HStepFn := fun c ord s a =>
-  match a with
-  | .core (.alloc t p sz al adj) => bypass c ord s (.alloc t p sz al adj)
-  | .core (.extend t p n) => bypass c ord s (.extend t p n)
-  | .core (.find t p) => bypass c ord s (.find t p)
-  | .core (.claim t p) => bypass c ord s (.claim t p)
-  | .core (.rearm t p) => bypass c ord s (.rearm t p)
-  | _ => hstep c ord s a
+def allocDuringDelete : HStepFn := bypassWhen fun s a =>
+  (s.heap (s.heapOf a.page)).isDeleting && match a with
+    | .alloc .. | .extend .. | .find .. | .claim .. | .rearm .. => true | _ => false
 
 /-- Broken on purpose: the walk starts while an allocation or free in the
 heap is in progress. -/
@@ -563,13 +689,8 @@ def notQuiescent : HStepFn := fun c ord s a =>
 page, which it will not visit. -/
 def osPageLeft : HStepFn := fun c ord s a =>
   match a with
-  | .delStart d h destroy =>
-    let s' := { s with os := fun _ => false }
-    if h ≠ 0 ∧ s.heap h = .live ∧ d < c.threads ∧ quiescent c s' h then
-      some ⟨{ s with
-        heap := upd s.heap h (.deleting d destroy)
-        view := upd s.view d (fun l => s.view d l || inHeap c s h l) }, false⟩
-    else none
+  | .delStart .. =>
+    (hstep c ord { s with os := fun _ => false } a).map fun o => ⟨{ o.s with os := s.os }, o.race⟩
   | _ => hstep c ord s a
 
 /-- Broken on purpose: the walk refuses pages the deleting thread already
@@ -583,34 +704,24 @@ def skipOwnPages : HStepFn := fun c ord s a =>
 visible to the deleting thread. -/
 def noHandOver : HStepFn := fun c ord s a =>
   match a with
-  | .delStart d h destroy =>
-    if h ≠ 0 ∧ s.heap h = .live ∧ d < c.threads ∧ quiescent c s h then
-      some ⟨{ s with heap := upd s.heap h (.deleting d destroy) }, false⟩
-    else none
+  | .delStart .. => (hstep c ord s a).map fun o => ⟨{ o.s with view := s.view }, o.race⟩
   | _ => hstep c ord s a
 
 /-- Broken on purpose: the program uses a block of a heap being destroyed. -/
-def useDuringDestroy : HStepFn := fun c ord s a =>
-  match a with
-  | .core (.use t p b) => bypass c ord s (.use t p b)
-  | _ => hstep c ord s a
+def useDuringDestroy : HStepFn := bypassWhen fun s a =>
+  (s.heap (s.heapOf a.page)).isDeleting && match a with | .use .. => true | _ => false
 
 /-- Broken on purpose: the program frees a block of a page already moved to
 the main heap while the delete is still in progress (violates the moved-page
 part of heap precondition 3). -/
-def freeMovedDuringDelete : HStepFn := fun c ord s a =>
-  match a with
-  | .core (.freeLocal t p b k) =>
-    if movedDeleting s p then
-      (step c ord s.toState (.freeLocal t p b k)).map fun o => ⟨s.withCore o.s, o.race⟩
-    else hstep c ord s a
-  | _ => hstep c ord s a
+def freeMovedDuringDelete : HStepFn := bypassWhen fun s a =>
+  match a with | .freeLocal _ p _ _ => movedDeleting s p | _ => false
 
 /-- Broken on purpose: threads do not synchronise with the end of a delete
 (violates heap precondition 4). -/
 def noDeleteEndSync : HStepFn := fun c ord s a =>
   match a with
-  | .delFinish _ _ =>
+  | .delFinish .. =>
     (hstep c ord s a).map fun o => ⟨{ o.s with view := s.view }, o.race⟩
   | _ => hstep c ord s a
 
@@ -623,8 +734,8 @@ def main (args : List String) : IO UInt32 := do
   let instA : Inst := { threads := 2, pages := 1, blocks := 2, slices := 1 }
   let inst : Inst := { threads := 2, pages := 2, blocks := 1, slices := 1, xfull := false }
   let mut failed := false
-  -- The heap runs reach about 3.7 million states; `--limit N` sets their
-  -- state limit.
+  -- The heap run reaches ~4.16 million states; `--limit N` sets its state
+  -- limit.
   let limit := match args.dropWhile (· ≠ "--limit") with
     | _ :: n :: _ => n.toNat?.getD 6000000
     | _ => 6000000

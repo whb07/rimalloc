@@ -1,5 +1,4 @@
 import Rimalloc.Model.Arena
-import Rimalloc.Proofs.Step
 
 /-!
 # L3: slice claims are exclusive, and only a slice's owner changes it
@@ -21,40 +20,43 @@ theorem inv_init (cm : Nat → Bool) : Inv (State.init cm) := by
   refine ⟨fun i => ?_, fun i a h => ?_, fun a i h => ?_, fun a _ _ _ _ h => ?_, fun a _ _ _ h => ?_,
     fun a _ _ _ h => ?_⟩ <;> simp_all [State.init, Covers]
 
-macro "arena_tac" : tactic => `(tactic| (
-  constructor <;> intros <;> simp_all [upd_apply, Covers] <;> (repeat' split) <;>
-    simp_all [Covers] <;> grind [Covers]))
+/-- Updating agent `a`'s phase without changing which slices it covers keeps
+`Inv`, given the local bounds for the new phase. -/
+private theorem Inv.upd_pc {s : State} (inv : Inv s) (a : Agent) (pc' : Pc)
+    (hcov : ∀ i, Covers pc' i ↔ Covers (s.pc a) i)
+    (hcl : ∀ st n k pu, pc' = .claiming st n k pu → k < n)
+    (hfl : ∀ st n k, pc' = .freeing st n k → k < n)
+    (hop : ∀ st n pu, pc' = .owns st n pu → 0 < n) :
+    Inv { s with pc := upd s.pc a pc' } := by
+  obtain ⟨hf, hoc, hco, hcl0, hfl0, hop0⟩ := inv
+  refine ⟨hf, fun i b hb => ?_, fun b i hb => ?_, fun b st' n' k' pu' hb => ?_,
+    fun b st' n' k' hb => ?_, fun b st' n' pu' hb => ?_⟩
+  · by_cases eb : b = a
+    · subst eb; simpa [upd_apply, hcov] using hoc i b hb
+    · simpa [upd_apply, eb] using hoc i b hb
+  · by_cases eb : b = a
+    · subst eb; exact hco b i ((hcov i).1 (by simpa [upd_apply] using hb))
+    · exact hco b i (by simpa [upd_apply, eb] using hb)
+  · by_cases eb : b = a
+    · subst eb; exact hcl st' n' k' pu' (by simpa [upd_apply] using hb)
+    · exact hcl0 b st' n' k' pu' (by simpa [upd_apply, eb] using hb)
+  · by_cases eb : b = a
+    · subst eb; exact hfl st' n' k' (by simpa [upd_apply] using hb)
+    · exact hfl0 b st' n' k' (by simpa [upd_apply, eb] using hb)
+  · by_cases eb : b = a
+    · subst eb; exact hop st' n' pu' (by simpa [upd_apply] using hb)
+    · exact hop0 b st' n' pu' (by simpa [upd_apply, eb] using hb)
 
 theorem step_inv {s s' : State} {a : Act} (inv : Inv s) (h : step s a = some s') : Inv s' := by
-  obtain ⟨hf, hoc, hco, hcl, hfl, hop⟩ := inv
+  have ⟨hf, hoc, hco, hcl, hfl, hop⟩ := inv
   cases a with
   | start a st n pu =>
     simp only [step] at h
     split at h
     · rename_i g; obtain ⟨g1, g2⟩ := g; cases h
-      constructor
-      · simpa using hf
-      · intro i b hb
-        have := hoc i b hb
-        by_cases e : b = a
-        · subst e; rw [g1] at this; exact this.elim
-        · simpa [upd_apply, e] using this
-      · intro b i hb
-        by_cases e : b = a
-        · subst e; simp [Covers] at hb; omega
-        · exact hco b i (by simpa [upd_apply, e] using hb)
-      · intro b st' n' k pu' hb
-        by_cases e : b = a
-        · subst e; simp at hb; omega
-        · exact hcl b st' n' k pu' (by simpa [upd_apply, e] using hb)
-      · intro b st' n' k hb
-        by_cases e : b = a
-        · subst e; simp  at hb
-        · exact hfl b st' n' k (by simpa [upd_apply, e] using hb)
-      · intro b st' n' pu' hb
-        by_cases e : b = a
-        · subst e; simp  at hb
-        · exact hop b st' n' pu' (by simpa [upd_apply, e] using hb)
+      exact inv.upd_pc a _ (fun i => by rw [g1]; simp [Covers])
+        (fun _ _ _ _ he => by cases he; omega) (fun _ _ _ he => by cases he)
+        (fun _ _ _ he => by cases he)
     · cases h
   | claimNext a =>
     simp only [step] at h
@@ -101,24 +103,9 @@ theorem step_inv {s s' : State} {a : Act} (inv : Inv s) (h : step s a = some s')
             split at hb <;> simp at hb <;> omega
           · exact hop b st' n' pu' (by simpa [upd_apply, eb] using hb)
       · cases h
-        refine ⟨hf, fun i b hb => ?_, fun b i hb => ?_, fun b st' n' k' pu' hb => ?_,
-          fun b st' n' k' hb => ?_, fun b st' n' pu' hb => ?_⟩
-        · have := hoc i b hb
-          by_cases eb : b = a
-          · subst eb; rw [hpc] at this; simpa [upd_apply, Covers] using this
-          · simpa [upd_apply, eb] using this
-        · by_cases eb : b = a
-          · subst eb; apply hco b i; rw [hpc]; simpa [upd_apply, Covers] using hb
-          · exact hco b i (by simpa [upd_apply, eb] using hb)
-        · by_cases eb : b = a
-          · subst eb; simp  at hb
-          · exact hcl b st' n' k' pu' (by simpa [upd_apply, eb] using hb)
-        · by_cases eb : b = a
-          · subst eb; simp  at hb
-          · exact hfl b st' n' k' (by simpa [upd_apply, eb] using hb)
-        · by_cases eb : b = a
-          · subst eb; simp  at hb
-          · exact hop b st' n' pu' (by simpa [upd_apply, eb] using hb)
+        exact inv.upd_pc a _ (fun i => by rw [hpc]; simp [Covers])
+          (fun _ _ _ _ he => by cases he) (fun _ _ _ he => by cases he)
+          (fun _ _ _ he => by cases he)
     all_goals cases h
   | rollbackNext a =>
     simp only [step] at h
@@ -153,24 +140,9 @@ theorem step_inv {s s' : State} {a : Act} (inv : Inv s) (h : step s a = some s')
         · subst eb; simp  at hb
         · exact hop b st' n' pu' (by simpa [upd_apply, eb] using hb)
     · rename_i st hpc; cases h
-      refine ⟨hf, fun i b hb => ?_, fun b i hb => ?_, fun b st' n' k' pu' hb => ?_,
-        fun b st' n' k' hb => ?_, fun b st' n' pu' hb => ?_⟩
-      · have := hoc i b hb
-        by_cases eb : b = a
-        · subst eb; rw [hpc] at this; simp [Covers] at this; omega
-        · simpa [upd_apply, eb] using this
-      · by_cases eb : b = a
-        · subst eb; simp [Covers] at hb
-        · exact hco b i (by simpa [upd_apply, eb] using hb)
-      · by_cases eb : b = a
-        · subst eb; simp  at hb
-        · exact hcl b st' n' k' pu' (by simpa [upd_apply, eb] using hb)
-      · by_cases eb : b = a
-        · subst eb; simp  at hb
-        · exact hfl b st' n' k' (by simpa [upd_apply, eb] using hb)
-      · by_cases eb : b = a
-        · subst eb; simp  at hb
-        · exact hop b st' n' pu' (by simpa [upd_apply, eb] using hb)
+      exact inv.upd_pc a _ (fun i => by rw [hpc]; simp [Covers])
+        (fun _ _ _ _ he => by cases he) (fun _ _ _ he => by cases he)
+        (fun _ _ _ he => by cases he)
     · cases h
   | commit a i v =>
     simp only [step] at h
@@ -184,24 +156,9 @@ theorem step_inv {s s' : State} {a : Act} (inv : Inv s) (h : step s a = some s')
     split at h
     · rename_i st n pu hpc; cases h
       have hn := hop a st n pu hpc
-      refine ⟨hf, fun i b hb => ?_, fun b i hb => ?_, fun b st' n' k' pu' hb => ?_,
-        fun b st' n' k' hb => ?_, fun b st' n' pu' hb => ?_⟩
-      · have := hoc i b hb
-        by_cases eb : b = a
-        · subst eb; rw [hpc] at this; simpa [upd_apply, Covers] using this
-        · simpa [upd_apply, eb] using this
-      · by_cases eb : b = a
-        · subst eb; apply hco b i; rw [hpc]; simpa [upd_apply, Covers] using hb
-        · exact hco b i (by simpa [upd_apply, eb] using hb)
-      · by_cases eb : b = a
-        · subst eb; simp  at hb
-        · exact hcl b st' n' k' pu' (by simpa [upd_apply, eb] using hb)
-      · by_cases eb : b = a
-        · subst eb; simp  at hb; omega
-        · exact hfl b st' n' k' (by simpa [upd_apply, eb] using hb)
-      · by_cases eb : b = a
-        · subst eb; simp  at hb
-        · exact hop b st' n' pu' (by simpa [upd_apply, eb] using hb)
+      exact inv.upd_pc a _ (fun i => by rw [hpc]; simp [Covers])
+        (fun _ _ _ _ he => by cases he) (fun _ _ _ he => by cases he; omega)
+        (fun _ _ _ he => by cases he)
     · cases h
   | freeNext a =>
     simp only [step] at h
@@ -270,7 +227,6 @@ no other agent's step can take it. -/
 theorem owner_stable {s s' : State} (inv : Inv s) {a : Act} (h : step s a = some s')
     {i : Nat} {b : Agent} (hi : s.owner i = some b) (ne : a.agent ≠ b) :
     s'.owner i = some b := by
-  have hcov := inv.owner_covers i b hi
   cases a with
   | start a' _ _ _ =>
     simp only [step] at h; split at h

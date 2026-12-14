@@ -302,15 +302,13 @@ The two versions differ in where the damage lands and how visible it is.
 rimalloc's `mi_assert_internal!(false)` flags the misuse in debug builds,
 where C stays silent. In release builds both fail silently.
 
-Possible changes (1 is done; 2 and 3 are not made and not modelled):
+Possible further changes (not made and not modelled):
 
-1. **Document the precondition** in the `# Safety` comments of
-   `mi_heap_delete`, `mi_heap_destroy` and `mi_heap_delete_pages`. *(Done.)*
-2. **Make a failed claim fatal in release builds** (report the error and
+1. **Make a failed claim fatal in release builds** (report the error and
    abort). A failed claim of an abandoned page proves the contract was
    broken, and delete is not a hot path, so stopping the program is better
    than silent corruption. It is a behaviour change from mimalloc.
-3. **Wait for T and retry.** This does not work as it stands: T may free the
+2. **Wait for T and retry.** This does not work as it stands: T may free the
    page in the meantime, so the walk would touch freed memory, or T may
    abandon the page back into the heap being deleted. It would need a new
    hand-over protocol, which would have to be modelled first.

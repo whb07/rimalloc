@@ -1,4 +1,4 @@
-import Rimalloc.Proofs.Arena
+import Rimalloc.Model.Arena
 import Rimalloc.Proofs.Protocol
 
 /-!
@@ -55,25 +55,50 @@ theorem mem_sliceRange {st n j : Nat} : j ∈ sliceRange st n ↔ st ≤ j ∧ j
   · rintro ⟨i, hi, rfl⟩; omega
   · intro h; exact ⟨j - st, by omega, by omega⟩
 
+/-- When agent `a` neither starts nor ends in `owns`, and `owner` changes only
+between `none` and `some a`, abstract slice ownership is unchanged. -/
+private theorem absOwn_stutter {s s' : State} (a : Agent)
+    (h1 : ∀ st n pu, s.pc a ≠ .owns st n pu)
+    (h2 : ∀ st n pu, s'.pc a ≠ .owns st n pu)
+    (hpc : ∀ b, b ≠ a → s'.pc b = s.pc b)
+    (hown : ∀ j, s'.owner j = s.owner j ∨
+      ((s'.owner j = none ∨ s'.owner j = some a) ∧ (s.owner j = none ∨ s.owner j = some a))) :
+    absOwn s' = absOwn s := by
+  have eval (st : State) (hst : ∀ st' n pu, st.pc a ≠ .owns st' n pu) (j : Nat)
+      (ho : st.owner j = none ∨ st.owner j = some a) : absOwn st j = none := by
+    simp only [absOwn]
+    rcases ho with h | h
+    · simp [h]
+    · cases hp : st.pc a with
+      | owns st' n pu => exact absurd hp (hst st' n pu)
+      | _ => simp [h, hp]
+  funext j
+  rcases hown j with heq | ⟨hn', hn⟩
+  · simp only [absOwn, heq]
+    cases ho : s.owner j with
+    | none => rfl
+    | some b =>
+      by_cases eb : b = a
+      · subst eb
+        cases hpa : s.pc b with
+        | owns st' n pu => exact absurd hpa (h1 st' n pu)
+        | _ =>
+          cases hpb : s'.pc b with
+          | owns st' n pu => exact absurd hpb (h2 st' n pu)
+          | _ => simp [hpa, hpb]
+      · simp [hpc b eb]
+  · rw [eval s' h2 j hn', eval s h1 j hn]
+
 /-- **The bit-by-bit claim implements an atomic slice allocator.** -/
 theorem arena_refines {s s' : State} {a : Act} (inv : Inv s) (h : step s a = some s') :
     absOwn s' = absOwn s ∨ AStep (absOwn s) (absOwn s') := by
-  have inv' := step_inv inv h
   -- Who holds what, abstractly, only changes when an agent enters or leaves `owns`.
   cases a with
   | start a st n pu =>
     simp only [step] at h; split at h
     · rename_i g; cases h
-      left; funext j
-      simp only [absOwn]
-      cases ho : s.owner j with
-      | none => rfl
-      | some b =>
-        by_cases e : b = a
-        · subst e
-          have := inv.owner_covers j b ho
-          rw [g.1] at this; exact this.elim
-        · simp [e]
+      left; exact absOwn_stutter a (by simp [g.1]) (by simp) (fun b eb => by simp [eb])
+        (fun _ => Or.inl rfl)
     · cases h
   | claimNext a =>
     simp only [step] at h; split at h
@@ -89,7 +114,6 @@ theorem arena_refines {s s' : State} {a : Act} (inv : Inv s) (h : step s a = som
             cases ho : s.owner j with
             | none => rfl
             | some b =>
-              have hc := inv.owner_covers j b ho
               by_cases e : b = a
               · subst e; simp [hpc]
               · -- b holds j, but so would a (j is in a's claim) or j is the free slice
@@ -119,43 +143,23 @@ theorem arena_refines {s s' : State} {a : Act} (inv : Inv s) (h : step s a = som
                   have := inv.owner_covers j b ho
                   rw [hpc] at this; simp [Covers] at this; omega
                 · simp [eb]
-        · left; funext j
-          simp only [absOwn, upd_apply, hlast, ↓reduceIte]
-          by_cases e : j = st + k
-          · subst e; simp [hno]
-          · simp only [e, ↓reduceIte]
-            cases ho : s.owner j with
-            | none => rfl
-            | some b =>
-              by_cases eb : b = a
-              · subst eb; simp [hpc]
-              · simp [eb]
+        · left; exact absOwn_stutter a (by simp [hpc]) (by simp [hlast]) (fun b eb => by simp [eb])
+            (fun j => by by_cases e : j = st + k; · exact Or.inr ⟨Or.inr (by simp [e]), Or.inl (e ▸ hno)⟩
+                         · exact Or.inl (by simp [e]))
       · cases h
-        left; funext j
-        simp only [absOwn, upd_apply]
-        cases ho : s.owner j with
-        | none => rfl
-        | some b => by_cases eb : b = a <;> simp [eb, hpc]
+        left; exact absOwn_stutter a (by simp [hpc]) (by simp) (fun b eb => by simp [eb])
+          (fun _ => Or.inl rfl)
     all_goals cases h
   | rollbackNext a =>
     simp only [step] at h; split at h
     · rename_i st k hpc; cases h
-      left; funext j
-      simp only [absOwn, upd_apply]
-      by_cases e : j = st + k
-      · subst e
-        have := inv.covers_owner a (st + k) (by rw [hpc]; simp [Covers])
-        simp [this, hpc]
-      · simp only [e, ↓reduceIte]
-        cases ho : s.owner j with
-        | none => rfl
-        | some b => by_cases eb : b = a <;> simp [eb, hpc]
+      have hown := inv.covers_owner a (st + k) (by rw [hpc]; simp [Covers])
+      left; exact absOwn_stutter a (by simp [hpc]) (by simp) (fun b eb => by simp [eb])
+        (fun j => by by_cases e : j = st + k; · exact Or.inr ⟨Or.inl (by simp [e]), Or.inr (e ▸ hown)⟩
+                     · exact Or.inl (by simp [e]))
     · rename_i st hpc; cases h
-      left; funext j
-      simp only [absOwn, upd_apply]
-      cases ho : s.owner j with
-      | none => rfl
-      | some b => by_cases eb : b = a <;> simp [eb, hpc]
+      left; exact absOwn_stutter a (by simp [hpc]) (by simp) (fun b eb => by simp [eb])
+        (fun _ => Or.inl rfl)
     · cases h
   | commit a i v =>
     simp only [step] at h; split at h
@@ -202,19 +206,11 @@ theorem arena_refines {s s' : State} {a : Act} (inv : Inv s) (h : step s a = som
     · rename_i st n k hpc
       split at h
       · rename_i hk; cases h
-        left; funext j
-        simp only [absOwn, upd_apply]
-        by_cases e : j = st + k
-        · subst e
-          have := inv.covers_owner a (st + k) (by rw [hpc]; simp [Covers]; omega)
-          simp [this, hpc]
-        · simp only [e, ↓reduceIte]
-          cases ho : s.owner j with
-          | none => rfl
-          | some b =>
-            by_cases eb : b = a
-            · subst eb; by_cases hkn : k + 1 = n <;> simp [hkn, hpc]
-            · simp [eb]
+        have hown := inv.covers_owner a (st + k) (by rw [hpc]; simp [Covers]; omega)
+        left; exact absOwn_stutter a (by simp [hpc])
+          (by by_cases hkn : k + 1 = n <;> simp [hkn]) (fun b eb => by simp [eb])
+          (fun j => by by_cases e : j = st + k; · exact Or.inr ⟨Or.inl (by simp [e]), Or.inr (e ▸ hown)⟩
+                       · exact Or.inl (by simp [e]))
       · cases h
     · cases h
 

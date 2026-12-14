@@ -70,9 +70,6 @@ theorem getD_append_lt {l : List XWord} {w d : XWord} {j : Nat} (h : j < l.lengt
     (l ++ [w]).getD j d = l.getD j d := by
   simp [List.getD_eq_getElem?_getD, List.getElem?_append_left h]
 
-theorem getD_append_len {l : List XWord} {w d : XWord} : (l ++ [w]).getD l.length d = w := by
-  simp [List.getD_eq_getElem?_getD]
-
 theorem getLast_getD {l : List XWord} {d : XWord} :
     l.getLast?.getD d = l.getD (l.length - 1) d := by
   rcases List.eq_nil_or_concat l with rfl | ⟨l', w, rfl⟩
@@ -269,12 +266,13 @@ macro "xnowrite" : tactic => `(tactic| (
   all_goals (try intros)
   all_goals (try simp only [Mode.owner, Mode.isMappedW] at *)
   all_goals first
-    | (simp_all; done)
-    | ((repeat' split) <;> simp_all; done)
+    | rfl
+    | assumption
     | grind
-    | ((repeat' split) <;> grind)))
+    | ((repeat' split) <;> grind)
+    | (simp_all; done)
+    | ((repeat' split) <;> simp_all; done)))
 
-set_option maxHeartbeats 4000000 in
 /-- Steps that do not write the acting page's word keep its invariant. -/
 theorem xpage_nowrite_steps (hs : Sufficient ord) (inv : Inv c s) (xi : ∀ p, XPage c s W p)
     (hW : ∀ l, W l → W' l) {a : Act} (h : step c ord s a = some o)
@@ -346,12 +344,13 @@ macro "xwrite_tac" : tactic => `(tactic| (
   all_goals (try simp only [xat_last, Mode.owner, Mode.isMappedW] at *)
   all_goals (try intros)
   all_goals first
-    | (simp_all; done)
-    | ((repeat' split) <;> simp_all; done)
+    | rfl
+    | assumption
     | grind
-    | ((repeat' split) <;> grind)))
+    | ((repeat' split) <;> grind)
+    | (simp_all; done)
+    | ((repeat' split) <;> simp_all; done)))
 
-set_option maxHeartbeats 4000000 in
 /-- Steps that write the acting page's word keep its invariant. -/
 theorem xpage_own_page (hs : Sufficient ord) (inv : Inv c s) (xi : ∀ p, XPage c s W p)
     (hW : ∀ l, W l → W' l) {a : Act} (h : step c ord s a = some o) :
@@ -464,7 +463,6 @@ theorem xpage_own_page (hs : Sufficient ord) (inv : Inv c s) (xi : ∀ p, XPage 
         (fun _ _ e => by cases e) (fun _ _ e => by cases e) (fun _ _ e => by cases e)
         (fun _ _ e => by cases e) (fun _ _ _ e => by cases e) (fun _ _ e => by cases e)
 
-set_option maxHeartbeats 4000000 in
 /-- A step only appends to the words' histories, and every thread keeps
 having seen the writes it had seen. -/
 theorem step_xmono {a : Act} (h : step c ord s a = some o) :
@@ -475,10 +473,7 @@ theorem step_xmono {a : Act} (h : step c ord s a = some o) :
       | (cases h; done)
       | (cases h
          refine ⟨fun q => ?_, fun u q j hj hv => ?_⟩ <;> step_simp <;>
-           first
-             | (simp_all; done)
-             | ((repeat' split) <;> simp_all <;> omega)
-             | grind)
+           first | rfl | assumption | grind)
 
 /-- **Every step keeps the thread-id word's invariant**, for any witnesses
 `W` that the step keeps. -/
@@ -502,7 +497,6 @@ of a live page holds the page, in its theap. -/
 theorem free_local_owner_of {p : PageId} {t : Tid} {k : Nat} (x : XPage c s W p)
     (pi : PageInv c s p) (hW : ∀ j, ¬W (.xw p j)) (hd : s.mode p ≠ .dead) (hr : XReadable s t p k)
     (ht : (xat s p k).tid = some t) : s.holder p = some t ∧ s.mode p = .theap t := by
-  have hb := (pi.geom hd).1
   by_cases hk : k < s.xown p
   · obtain ⟨j, h1, h2, h3⟩ := x.stale k t hk ht
     rcases h3 with h3 | h3

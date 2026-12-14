@@ -172,12 +172,8 @@ theorem closed_xappend (o : Out) (t : Tid) (p : PageId) (f : XWord → XWord)
   simp [hl]
 
 theorem closed_xwrite (o : Out) (t : Tid) (p : PageId) (f : XWord → XWord)
-    (hc : AllClosed c o.s) : AllClosed c (o.xwrite t p f).s := by
-  have h := closed_xappend (c := c) o t p f hc
-  exact ⟨fun u => Closed.congr rfl (fun _ _ => rfl) (h.view u),
-    fun r => Closed.congr rfl (fun _ _ => rfl) (h.msgTf r),
-    fun r => Closed.congr rfl (fun _ _ => rfl) (h.msgBit r),
-    fun j => Closed.congr rfl (fun _ _ => rfl) (h.msgSlice j)⟩
+    (hc : AllClosed c o.s) : AllClosed c (o.xwrite t p f).s :=
+  closed_fields (closed_xappend (c := c) o t p f hc) rfl rfl rfl rfl rfl
 
 theorem closed_xread (o : Out) (t : Tid) (p : PageId) (k : Nat)
     (hc : AllClosed c o.s) : AllClosed c (o.xread t p k).s := by
@@ -187,9 +183,6 @@ theorem closed_xread (o : Out) (t : Tid) (p : PageId) (k : Nat)
   split
   · rename_i h; exact absurd h.2 (hl p k)
   · rfl
-
-theorem closed_checkAll (o : Out) (t : Tid) (ls : List Loc) (hc : AllClosed c o.s) :
-    AllClosed c (o.checkAll t ls).s := by rw [checkAll_s]; exact hc
 
 /-- An acquire joins a closed message into a closed view. -/
 theorem closed_acq (o : Out) (t : Tid) (m : View) (hc : AllClosed c o.s) (hm : Closed c o.s m) :
@@ -326,7 +319,6 @@ macro "closed_tac" : tactic => `(tactic| (
     | (race_simp; grind)
     | (intro l hl; race_simp; grind)))
 
-set_option maxHeartbeats 4000000 in
 /-- Every step but `init` keeps the reuse invariant. -/
 theorem reuse_step_noninit (hs : Sufficient ord) (inv : Inv c s)
     (xi : ∀ p, XPage c s (fun _ => False) p) (ri : ReuseInv c s) {a : Act}

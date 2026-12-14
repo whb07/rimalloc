@@ -52,8 +52,8 @@ permissive heap-delete safety comments; both have been fixed in Rust.
 
 `lake exe explore` (`Rimalloc/Explore.lean`) enumerates every reachable state
 of small instances of the Lean model by breadth-first search. The core and
-heap parts ran in parallel (`--core-only` in 17m04s, `--heap-only` in 5m14s;
-about 22 minutes sequentially).
+heap parts ran in parallel (`--core-only` in 10m45s, `--heap-only` in 3m48s;
+about 14.5 minutes sequentially).
 
 | Instance | Shape | Word history | Used for | States |
 | --- | --- | --- | --- | --- |
@@ -137,8 +137,9 @@ walk can finish.
 
 ## What could be removed, and what must not
 
-Nine ordering halves can be dropped at the modelled sites; nothing else in
-the hot paths can, and one rimalloc write must be strengthened.
+Nine ordering halves can be dropped at the modelled sites (subject to the
+bitmap caveats below); nothing else in the hot paths can, and one rimalloc
+write (`store_owner`) was strengthened to a relaxed CAS loop.
 
 ### Ordering halves the model does not need (with bitmap caveats)
 
@@ -245,15 +246,10 @@ claims rest on the Lean proofs, and the link to the Rust code is review only.
 
 ## Next steps
 
-1. ~~Fix `store_owner` to a `fetch_or` (or CAS loop) as in C, and add a loom
-   test: a mapping thread against a concurrent
-   `set_flags(HAS_INTERIOR_POINTERS)`.~~ *(Done.)*
-2. Turn the explorer's traces for the 11 needed halves into loom tests
+1. Turn the explorer's traces for the 11 needed halves into loom tests
    against the Rust atomics, so a relaxed ordering fails CI with the exact
    interleaving.
-3. Only then, if AArch64 benchmarks show a gain, consider relaxing the three
+2. Only then, if AArch64 benchmarks show a gain, consider relaxing the three
    `xthread_free` halves (`collect`, `claim`, `unown`) one site at a time after
    checking unmodelled fields (`page->theap`, stats); do not relax the six
    bitmap halves without first modelling `bfield`/`chunkmap`/purge.
-4. ~~Fix the safety comments on `mi_heap_delete_pages` and the public heap
-   contracts, including heap precondition part 4.~~ *(Done.)*

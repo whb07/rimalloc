@@ -74,17 +74,6 @@ pub unsafe extern "C" fn mi_pvalloc(size: usize) -> *mut c_void {
     unsafe { mi_malloc_aligned(asize, psize) }
 }
 
-/// # Safety
-///
-/// The returned pointer, when non-null, must be released through
-/// mimalloc-compatible free APIs.
-#[cfg(mi_export_libc_aliases)]
-pub unsafe extern "C" fn mi_aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
-    let p = unsafe { mi_malloc_aligned(size, alignment) };
-    crate::internal::mi_assert_internal!(_mi_is_aligned(p, alignment));
-    p
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

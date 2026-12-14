@@ -8,7 +8,6 @@ mod macos_interpose;
 #[cfg(any(
     test,
     mi_c_malloc_fast,
-    mi_cxx_shim_linked,
     mi_export_libc_aliases,
     mi_export_msvc_aliases,
     mi_export_cxx_aliases

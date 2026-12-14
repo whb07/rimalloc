@@ -26,8 +26,8 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::allocator::options::{_mi_warning_message_fmt, mi_option_is_enabled, mi_option_t};
-use crate::bits::{MI_GiB, MI_MiB};
+use crate::allocator::options::{mi_option_is_enabled, mi_option_t};
+use crate::bits::MI_MiB;
 use crate::os::{_mi_os_canuse_large_page, _mi_os_has_overcommit, _mi_os_page_size_typed};
 use crate::pal::contract::{self, mi_os_mem_config_t};
 use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
@@ -100,7 +100,6 @@ unsafe fn mmap(
     size: usize,
     try_alignment: usize,
     protect_flags: c_int,
-    large_only: bool,
     allow_large: bool,
     is_large: *mut bool,
 ) -> *mut c_void {
@@ -112,12 +111,11 @@ unsafe fn mmap(
         flags |= sys::MAP_NORESERVE;
     }
     if allow_large
-        && (large_only
-            || (unsafe { _mi_os_canuse_large_page(size, try_alignment) }
-                && mi_option_is_enabled(mi_option_t::mi_option_allow_large_os_pages)))
+        && unsafe { _mi_os_canuse_large_page(size, try_alignment) }
+        && mi_option_is_enabled(mi_option_t::mi_option_allow_large_os_pages)
     {
         let try_ok = LARGE_PAGE_TRY_OK.load(Ordering::Acquire);
-        if !large_only && try_ok > 0 {
+        if try_ok > 0 {
             let _ = LARGE_PAGE_TRY_OK.compare_exchange(
                 try_ok,
                 try_ok - 1,
@@ -125,41 +123,13 @@ unsafe fn mmap(
                 Ordering::Acquire,
             );
         } else {
-            let lflags = (flags & !sys::MAP_NORESERVE) | sys::MAP_HUGETLB;
-            let mut p = ptr::null_mut();
-            if large_only && size.is_multiple_of(MI_GiB) {
-                p = unsafe {
-                    posix::mmap_aligned(
-                        addr,
-                        size,
-                        try_alignment,
-                        protect_flags,
-                        lflags | sys::MAP_HUGE_1GB,
-                        -1,
-                    )
-                };
-                if p.is_null() {
-                    _mi_warning_message_fmt(format_args!(
-                        "unable to allocate huge (1GiB) page, trying large (2MiB) pages instead (errno: {})\n",
-                        posix::last_errno()
-                    ));
-                }
-            }
-            if p.is_null() {
-                p = unsafe {
-                    posix::mmap_aligned(
-                        addr,
-                        size,
-                        try_alignment,
-                        protect_flags,
-                        lflags | sys::MAP_HUGE_2MB,
-                        -1,
-                    )
-                };
-            }
-            if large_only || !p.is_null() {
+            let lflags = (flags & !sys::MAP_NORESERVE) | sys::MAP_HUGETLB | sys::MAP_HUGE_2MB;
+            let p = unsafe {
+                posix::mmap_aligned(addr, size, try_alignment, protect_flags, lflags, -1)
+            };
+            if !p.is_null() {
                 if !is_large.is_null() {
-                    unsafe { *is_large = !p.is_null() };
+                    unsafe { *is_large = true };
                 }
                 return p;
             }
@@ -257,7 +227,6 @@ impl contract::Memory for Os {
                 size,
                 try_alignment,
                 protect_flags,
-                false,
                 allow_large,
                 is_large,
             );

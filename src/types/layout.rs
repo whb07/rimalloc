@@ -169,6 +169,26 @@ impl LayoutRequest {
             zeroed,
         }
     }
+
+    pub(crate) fn requested(self) -> RequestedSize {
+        self.requested
+    }
+    /// The padded size (`requested + MI_PADDING_SIZE`), computed once at
+    /// construction via `RequestedSize::checked_padded`. Lower layers that need
+    /// the padded size should read this instead of re-adding `MI_PADDING_SIZE`.
+    pub(crate) fn padded(self) -> PaddedSize {
+        self.padded
+    }
+    /// The effective size after mimalloc's zero-size normalization (never zero).
+    pub(crate) fn effective(self) -> EffectiveSize {
+        self.effective
+    }
+    pub(crate) fn zeroed(self) -> Zeroed {
+        self.zeroed
+    }
+    pub(crate) fn alignment(self) -> MaybeAlignment {
+        self.alignment
+    }
 }
 
 #[cfg(any(
@@ -198,6 +218,15 @@ impl CallocRequest {
     pub(crate) fn from_checked_total(total_size: usize) -> Result<Self, LayoutError> {
         let layout = LayoutRequest::zalloc(total_size)?;
         Ok(Self { layout })
+    }
+
+    #[cfg(any(test, mi_export_msvc_aliases))]
+    pub(crate) fn total(self) -> RequestedSize {
+        self.layout.requested()
+    }
+
+    pub(crate) fn layout(self) -> LayoutRequest {
+        self.layout
     }
 }
 
@@ -341,42 +370,6 @@ impl MallocGenericFlags {
     #[inline(always)]
     pub(crate) fn huge_alignment(self) -> MaybeHugeAlignment {
         MaybeHugeAlignment(self.0 & !Self::ZERO_BIT)
-    }
-}
-impl LayoutRequest {
-    pub(crate) fn requested(self) -> RequestedSize {
-        self.requested
-    }
-    /// The padded size (`requested + MI_PADDING_SIZE`), computed once at
-    /// construction via `RequestedSize::checked_padded`. Lower layers that need
-    /// the padded size should read this instead of re-adding `MI_PADDING_SIZE`.
-    pub(crate) fn padded(self) -> PaddedSize {
-        self.padded
-    }
-    /// The effective size after mimalloc's zero-size normalization (never zero).
-    pub(crate) fn effective(self) -> EffectiveSize {
-        self.effective
-    }
-    pub(crate) fn zeroed(self) -> Zeroed {
-        self.zeroed
-    }
-    pub(crate) fn alignment(self) -> MaybeAlignment {
-        self.alignment
-    }
-}
-
-#[cfg(any(
-    test,
-    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
-    mi_export_msvc_aliases
-))]
-impl CallocRequest {
-    #[cfg(any(test, mi_export_msvc_aliases))]
-    pub(crate) fn total(self) -> RequestedSize {
-        self.layout.requested()
-    }
-    pub(crate) fn layout(self) -> LayoutRequest {
-        self.layout
     }
 }
 

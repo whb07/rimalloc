@@ -222,7 +222,6 @@ impl GuardedDecision {
         }
     }
 
-    #[cfg(test)]
     #[inline(always)]
     pub(crate) const fn is_guarded(self) -> bool {
         matches!(self, Self::UseGuarded { .. })

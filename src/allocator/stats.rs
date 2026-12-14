@@ -465,12 +465,7 @@ impl MiStatsSummary {
 
     #[inline]
     unsafe fn load_i64_relaxed(ptr: *const i64) -> i64 {
-        unsafe {
-            crate::atomic::mi_atomic_loadi64_explicit(
-                ptr,
-                crate::atomic::mi_memory_order_e::mi_memory_order_relaxed,
-            )
-        }
+        unsafe { crate::atomic::mi_atomic_loadi64_relaxed(ptr) }
     }
 
     #[inline]
@@ -571,13 +566,7 @@ pub unsafe extern "C" fn mi_subproc_stats_print_out(
     let mut stats = MI_STATS_NULL();
     unsafe {
         if mi_subproc_stats_get(subproc_id, ptr::addr_of_mut!(stats)) {
-            _mi_stats_print(
-                "subproc",
-                crate::core_types::SubprocSeq::new((*subproc).subproc_seq).get(),
-                ptr::addr_of!(stats),
-                out,
-                arg,
-            );
+            _mi_stats_print((*subproc).subproc_seq, &stats, out, arg);
         }
     }
 }

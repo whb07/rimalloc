@@ -123,25 +123,6 @@ impl EncodedPtr<mi_block_t> {
         crate::internal::mi_ptr_decode(null_context, self.word, keys.as_raw()).cast()
     }
 
-    /// Encode a raw block pointer using a raw null context.
-    ///
-    /// # Safety
-    /// `null_context` and `keys` must belong to the page that owns this block
-    /// link.
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) unsafe fn encode_block_raw(
-        block: *const mi_block_t,
-        null_context: *const c_void,
-        keys: PageKeys,
-    ) -> Self {
-        let word = crate::internal::mi_ptr_encode(null_context, block.cast(), keys.as_raw());
-        Self {
-            word,
-            _ty: PhantomData,
-        }
-    }
-
     /// Decode an encoded block-pointer word back to a `BlockPtr`.
     ///
     /// Returns `None` if the decoded value is the page's null sentinel. This is

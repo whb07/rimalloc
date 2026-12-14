@@ -174,25 +174,6 @@ static mut mi_page_map_memid: mi_memid_t = mi_memid_t {
 static mut mi_page_map_lock: mi_lock_t = mi_lock_t::new();
 static mi_page_map_commit: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-#[inline]
-fn mi_memid_os_base_size(memid: mi_memid_t) -> (*mut c_void, usize) {
-    match crate::core_types::MemId::view(memid) {
-        crate::core_types::MemIdView::Os(os) => (
-            os.base.map(|p| p.as_ptr()).unwrap_or(ptr::null_mut()),
-            os.size.get(),
-        ),
-        crate::core_types::MemIdView::External(external) => (
-            external.base.map(|p| p.as_ptr()).unwrap_or(ptr::null_mut()),
-            external.size.get(),
-        ),
-        _ => {
-            crate::internal::mi_assert_internal!(false);
-            (ptr::null_mut(), 0)
-        }
-    }
-}
-
 #[inline]
 fn mi_page_map_cannot_commit() {
     _mi_warning_message_fmt(format_args!(
@@ -534,7 +515,14 @@ pub(crate) unsafe extern "C" fn _mi_page_map_unsafe_destroy(subproc: *mut mi_sub
             }
         }
     }
-    let (_, size) = mi_memid_os_base_size(unsafe { mi_page_map_memid });
+    let size = match crate::core_types::MemId::view(unsafe { mi_page_map_memid }) {
+        crate::core_types::MemIdView::Os(os) => os.size.get(),
+        crate::core_types::MemIdView::External(external) => external.size.get(),
+        _ => {
+            crate::internal::mi_assert_internal!(false);
+            0
+        }
+    };
     mi_page_map_commit.store(0, Ordering::Release);
     _mi_page_map.store(ptr::null_mut(), Ordering::Release);
     unsafe {

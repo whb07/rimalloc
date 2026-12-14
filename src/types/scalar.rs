@@ -29,12 +29,6 @@ impl Errno {
 
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) const fn new(err: c_int) -> Self {
-        Self(err)
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
     pub(crate) const fn get(self) -> c_int {
         self.0
     }
@@ -602,25 +596,6 @@ impl HeapSeq {
     }
 }
 
-/// Per-subprocess sequence number used for diagnostics.
-#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct SubprocSeq(usize);
-
-#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
-impl SubprocSeq {
-    #[inline(always)]
-    pub(crate) const fn new(seq: usize) -> Self {
-        Self(seq)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-}
-
 /// Count of arenas registered with a subprocess.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -784,11 +759,7 @@ impl StatsBin {
     pub(crate) const unsafe fn new_unchecked(index: u16) -> Self {
         Self(index)
     }
-    #[cfg(any(
-        test,
-        all(not(mi_pal = "hooks"), not(miri)),
-        feature = "bench-diagnostics"
-    ))]
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) const fn get(self) -> u16 {
         self.0

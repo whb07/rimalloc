@@ -7,12 +7,6 @@ use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use crate::allocator::init::_mi_thread_id;
 use crate::pal::{self, RawLock as _};
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum mi_memory_order_e {
-    mi_memory_order_relaxed = 0,
-}
-
 /// The allocator's lock: the platform's `RawLock`.
 #[repr(C)]
 #[derive(Debug)]
@@ -104,13 +98,6 @@ macro_rules! mi_atomic_guard {
 pub(crate) use mi_atomic_guard;
 
 #[inline]
-fn load_order(order: mi_memory_order_e) -> Ordering {
-    match order {
-        mi_memory_order_e::mi_memory_order_relaxed => Ordering::Relaxed,
-    }
-}
-
-#[inline]
 unsafe fn atomic_i64<'a>(p: *mut i64) -> &'a AtomicI64 {
     unsafe { &*(p as *mut AtomicI64) }
 }
@@ -123,8 +110,8 @@ unsafe fn atomic_i64_const<'a>(p: *const i64) -> &'a AtomicI64 {
 /// # Safety
 ///
 /// `p` must point to valid `i64` storage that is only accessed atomically.
-pub unsafe extern "C" fn mi_atomic_loadi64_explicit(p: *const i64, mo: mi_memory_order_e) -> i64 {
-    unsafe { atomic_i64_const(p) }.load(load_order(mo))
+pub unsafe fn mi_atomic_loadi64_relaxed(p: *const i64) -> i64 {
+    unsafe { atomic_i64_const(p) }.load(Ordering::Relaxed)
 }
 
 /// # Safety

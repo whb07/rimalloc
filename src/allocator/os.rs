@@ -13,8 +13,6 @@ use crate::allocator::options::{
 };
 use crate::allocator::stats::mi_stats_t;
 use crate::atomic::mi_lock_t;
-#[cfg(not(mi_pal = "hooks"))]
-use crate::bits::MI_GiB;
 use crate::bits::{MI_INTPTR_SIZE, MI_KiB, MI_MAX_VABITS, MI_MiB};
 use crate::core_types::{
     BorrowedSubproc, CommittedBytes, InitiallyZero, MemId, MemIdView, OsMem, OsMemId, OsMemPtr,
@@ -26,15 +24,11 @@ use crate::internal::{
     _mi_align_up_ptr, _mi_is_power_of_two, _mi_memzero_aligned, _mi_preloading, _mi_subproc,
     MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED,
 };
-#[cfg(not(mi_pal = "hooks"))]
-use crate::internal::mi_theap_is_initialized;
 use crate::prim::mi_os_mem_config_t;
 use crate::prim::{
     _mi_prim_alloc, _mi_prim_commit, _mi_prim_decommit, _mi_prim_free, _mi_prim_mem_init,
     _mi_prim_numa_node, _mi_prim_numa_node_count, _mi_prim_protect, _mi_prim_reset, _mi_prim_reuse,
 };
-#[cfg(not(mi_pal = "hooks"))]
-use crate::allocator::init::{_mi_theap_default};
 use crate::types::{
     MI_MAX_ARENAS, mi_arena_t, mi_commit_fun_t, mi_heap_t, mi_page_t, mi_subproc_t,
 };
@@ -47,17 +41,6 @@ pub const MI_DEFAULT_PHYSICAL_MEMORY_IN_KIB: usize = if MI_INTPTR_SIZE < 8 {
     MI_DEFAULT_PHYSICAL_MEMORY_IN_KIB_32_GIB
 };
 
-#[cfg(not(mi_pal = "hooks"))]
-pub const MI_HINT_ALIGN: usize = 4usize << 20;
-#[cfg(not(mi_pal = "hooks"))]
-pub const MI_HINT_BASE: usize = 2usize << 40;
-#[cfg(not(mi_pal = "hooks"))]
-pub const MI_HINT_AREA: usize = 4usize << 40;
-#[cfg(not(mi_pal = "hooks"))]
-pub const MI_HINT_MAX: usize = 30usize << 40;
-
-#[cfg(not(mi_pal = "hooks"))]
-static ALIGNED_BASE: AtomicUsize = AtomicUsize::new(0);
 static MI_NUMA_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// A successful primitive OS allocation result.
@@ -464,6 +447,16 @@ pub unsafe extern "C" fn _mi_os_init() {
 #[cfg(not(mi_pal = "hooks"))]
 #[inline(never)]
 pub unsafe extern "C" fn _mi_os_get_aligned_hint(try_alignment: usize, size: usize) -> *mut c_void {
+    use crate::allocator::init::_mi_theap_default;
+    use crate::bits::MI_GiB;
+    use crate::internal::mi_theap_is_initialized;
+
+    const MI_HINT_ALIGN: usize = 4usize << 20;
+    const MI_HINT_BASE: usize = 2usize << 40;
+    const MI_HINT_AREA: usize = 4usize << 40;
+    const MI_HINT_MAX: usize = 30usize << 40;
+    static ALIGNED_BASE: AtomicUsize = AtomicUsize::new(0);
+
     // SAFETY: the caller keeps initialized configuration stable while this
     // scalar field is read.
     if MI_INTPTR_SIZE < 8 || try_alignment <= unsafe { (*mi_os_mem_config_ptr()).alloc_granularity }

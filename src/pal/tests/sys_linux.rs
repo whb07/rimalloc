@@ -26,7 +26,6 @@ const _: () = {
     // The `libc` crate has no named huge-page sizes for bionic; they are the
     // kernel's `log2(size) << MAP_HUGE_SHIFT`.
     assert!(sys::MAP_HUGE_2MB == 21 << libc::MAP_HUGE_SHIFT);
-    assert!(sys::MAP_HUGE_1GB == 30 << libc::MAP_HUGE_SHIFT);
     assert!(sys::MADV_DONTNEED == libc::MADV_DONTNEED);
     assert!(sys::MADV_FREE == libc::MADV_FREE);
     assert!(sys::MADV_HUGEPAGE == libc::MADV_HUGEPAGE);

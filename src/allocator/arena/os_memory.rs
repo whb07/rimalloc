@@ -257,8 +257,6 @@ pub(super) unsafe fn mi_arena_reserve(
             numa_node,
             crate::types::InitiallyCommitted(arena_commit),
             crate::types::AllowPinned::new(allow_large),
-            crate::types::Exclusive::new(false),
-            ptr::null_mut(),
         )
     };
     if err != 0 {
@@ -297,8 +295,6 @@ pub(super) unsafe fn mi_arena_reserve(
                     numa_node,
                     crate::types::InitiallyCommitted(arena_commit),
                     crate::types::AllowPinned::new(allow_large),
-                    crate::types::Exclusive::new(false),
-                    ptr::null_mut(),
                 )
             };
             if err != 0 && adjust {
@@ -321,28 +317,19 @@ pub(super) unsafe fn mi_arena_reserve(
 /// # Safety
 /// `subproc` must remain live with an initialized registry and statistics.
 /// Allocator OS configuration and primitive callbacks must remain valid for
-/// allocation, registration, and rollback. If non-null, `arena_id` must be
-/// aligned and uniquely writable for one identifier. Registry/subprocess
-/// teardown must not race; successful registration transfers backing lifetime
-/// management to the arena registry.
+/// allocation, registration, and rollback. Registry/subprocess teardown must
+/// not race; successful registration transfers backing lifetime management to
+/// the arena registry.
 unsafe fn mi_reserve_os_memory_ex2(
     subproc: SubprocPtr,
     size: crate::types::ReservedBytes,
     numa_node: crate::types::NumaNode,
     commit: crate::types::InitiallyCommitted,
     allow_large: crate::types::AllowPinned,
-    exclusive: crate::types::Exclusive,
-    arena_id: *mut mi_arena_id_t,
 ) -> c_int {
     let subproc = subproc.as_ptr();
     let commit = commit.0;
     let allow_large = allow_large.get();
-    let exclusive = exclusive.get();
-    if !arena_id.is_null() {
-        // SAFETY: the caller keeps the optional arena-id output aligned and
-        // uniquely writable for initialization.
-        unsafe { *arena_id = _mi_arena_id_none() };
-    }
 
     if size.get() == 0 {
         return ENOMEM;
@@ -364,18 +351,18 @@ unsafe fn mi_reserve_os_memory_ex2(
     }
 
     // SAFETY: the fresh OS allocation and MemId describe the exact live backing;
-    // the subprocess registry and optional output remain valid for registration.
+    // the subprocess registry remains valid for registration.
     if unsafe {
         mi_manage_os_memory_ex2(
             SubprocPtr::new_unchecked(subproc),
             OsMemPtr::new_unchecked(start),
             crate::types::ReservedBytes::new(size),
             numa_node,
-            crate::types::Exclusive::new(exclusive),
+            crate::types::Exclusive::new(false),
             memid,
             None,
             ptr::null_mut(),
-            arena_id,
+            ptr::null_mut(),
         )
     } {
         crate::allocator::options::_mi_verbose_message(format_args!(
@@ -410,41 +397,26 @@ unsafe fn mi_reserve_os_memory_ex2(
     }
 }
 
-/// # Safety
-/// If non-null, `arena_id` must be aligned and uniquely writable for one
-/// identifier for the duration of the call.
-// SAFETY: this exported name and C signature match the public mimalloc reserve ABI.
-pub unsafe extern "C" fn mi_reserve_os_memory_ex(
+/// Reserve OS memory and register it in the active subprocess arena registry.
+pub(crate) extern "C" fn mi_reserve_os_memory(
     size: usize,
     commit: bool,
     allow_large: bool,
-    exclusive: bool,
-    arena_id: *mut mi_arena_id_t,
 ) -> c_int {
     // Ensure OS page-size/overcommit/virtual-reserve configuration and the main
     // subprocess registry are initialized before allocating OS arenas.
-    // SAFETY: `mi_process_init` is idempotent and thread-safe.
-    unsafe { crate::allocator::init::mi_process_init() };
-    // SAFETY: the optional output validity is the public contract; the active
+    // SAFETY: `mi_process_init` is idempotent and thread-safe, and the active
     // subprocess and OS state are allocator-owned and remain live for the call.
     unsafe {
+        crate::allocator::init::mi_process_init();
         mi_reserve_os_memory_ex2(
             SubprocPtr::new_unchecked(_mi_subproc()),
             crate::types::ReservedBytes::new(size),
             crate::types::NumaNode::any(),
             crate::types::InitiallyCommitted(commit),
             crate::types::AllowPinned::new(allow_large),
-            crate::types::Exclusive::new(exclusive),
-            arena_id,
         )
     }
-}
-
-/// Reserve OS memory and register it in the active subprocess arena registry.
-pub extern "C" fn mi_reserve_os_memory(size: usize, commit: bool, allow_large: bool) -> c_int {
-    // SAFETY: this value-only wrapper supplies no output pointer; the public
-    // reserve boundary owns the active-subprocess lookup and registration.
-    unsafe { mi_reserve_os_memory_ex(size, commit, allow_large, false, ptr::null_mut()) }
 }
 
 /// Register caller-managed backing as one or more arenas.

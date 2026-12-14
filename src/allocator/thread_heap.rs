@@ -32,7 +32,7 @@ use crate::random::_mi_random_init;
 use crate::random::{_mi_random_next, _mi_random_split};
 use crate::types::{
     MI_ARENA_MIN_OBJ_SIZE, MI_BIN_COUNT, MI_BIN_FULL, MI_SMALL_PAGE_SIZE, mi_heap_area_t,
-    mi_heap_t, mi_page_queue_t, mi_page_t, mi_theap_t, mi_tld_t,
+    mi_heap_t, mi_theap_t, mi_tld_t,
 };
 
 #[repr(C)]
@@ -44,66 +44,6 @@ enum mi_collect_t {
 }
 
 pub const MI_MAX_BLOCKS: usize = MI_SMALL_PAGE_SIZE / core::mem::size_of::<*const c_void>();
-
-/// # Safety
-///
-/// The callback receives allocator-owned thread-heap, queue, and current-page
-/// pointers that are valid only for the synchronous invocation. `arg1` and
-/// `arg2` must satisfy the callback's contract and remain valid through that
-/// invocation. After the traversal has captured the current page's successor,
-/// a callback may detach and terminally consume only that current page,
-/// including its queue endpoints/count and the successor's predecessor link.
-/// It must not invalidate the captured successor, change its forward link or
-/// the remaining unvisited forward chain, or relink the current page into that
-/// chain. The callback must not unwind across the C ABI or incompatibly reenter
-/// page traversal.
-pub type theap_page_visitor_fun = unsafe extern "C" fn(
-    theap: *mut mi_theap_t,
-    pq: *mut mi_page_queue_t,
-    page: *mut mi_page_t,
-    arg1: *mut c_void,
-    arg2: *mut c_void,
-) -> bool;
-
-#[derive(Clone, Copy)]
-struct TheapPageVisitCallback(theap_page_visitor_fun);
-
-impl TheapPageVisitCallback {
-    /// # Safety
-    /// The visitor, opaque arguments, heap, queue, and current page must meet
-    /// `theap_page_visitor_fun`'s synchronous callback contract. The raw
-    /// pointers are not retained after this call.
-    #[inline(always)]
-    fn new(visitor: Option<theap_page_visitor_fun>) -> Option<Self> {
-        visitor.map(Self)
-    }
-
-    #[inline(always)]
-    unsafe fn invoke(
-        self,
-        theap: ThreadHeapPtr,
-        queue: PageQueuePtr,
-        page: PagePtr,
-        state: TheapPageVisitState,
-    ) -> bool {
-        unsafe {
-            (self.0)(
-                theap.as_ptr(),
-                queue.as_ptr(),
-                page.as_ptr(),
-                state.arg1,
-                state.arg2,
-            )
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TheapPageVisitState {
-    visitor: Option<TheapPageVisitCallback>,
-    arg1: *mut c_void,
-    arg2: *mut c_void,
-}
 
 /// # Safety
 ///
@@ -349,7 +289,7 @@ pub(crate) unsafe fn visit_page_blocks(
 unsafe fn mi_theap_visit_pages_typed(
     theap: ThreadHeapPtr,
     include_full: bool,
-    state: TheapPageVisitState,
+    mut visitor: impl FnMut(ThreadHeapPtr, PageQueuePtr, PagePtr) -> bool,
 ) -> bool {
     let theap_ptr = theap.as_ptr();
     // SAFETY: the contract keeps this initialized heap's page-count field live
@@ -391,12 +331,7 @@ unsafe fn mi_theap_visit_pages_typed(
             if crate::internal::MI_DEBUG > 1 {
                 count += 1;
             }
-            if let Some(visitor) = state.visitor
-                // SAFETY: `next` was captured first. The callback, opaque arguments, current page,
-                // queue, and heap remain live for this synchronous invocation and the contract
-                // permits only current-page detach/consumption while preserving the successor.
-                && !unsafe { visitor.invoke(theap, queue, current, state) }
-            {
+            if !visitor(theap, queue, current) {
                 return false;
             }
             page = next;
@@ -409,62 +344,12 @@ unsafe fn mi_theap_visit_pages_typed(
     true
 }
 
-/// # Safety
-///
-/// `theap`, `pq`, and `page` must be valid allocator objects from the same
-/// thread heap.
-pub unsafe extern "C" fn mi_theap_page_is_valid(
-    theap: *mut mi_theap_t,
-    pq: *mut mi_page_queue_t,
-    page: *mut mi_page_t,
-    arg1: *mut c_void,
-    arg2: *mut c_void,
-) -> bool {
-    unsafe {
-        crate::internal::MI_UNUSED(&arg1);
-        crate::internal::MI_UNUSED(&arg2);
-        crate::internal::MI_UNUSED(&pq);
-        let theap = ThreadHeapPtr::new_unchecked(theap);
-        let page = PagePtr::new_unchecked(page);
-        mi_theap_page_is_valid_typed(theap, page)
-    }
-}
-
 unsafe fn mi_theap_page_is_valid_typed(theap: ThreadHeapPtr, page: PagePtr) -> bool {
     unsafe {
         let page = page.as_ptr();
         crate::internal::mi_assert_internal!(mi_page_theap(page) == theap.as_ptr());
         crate::internal::mi_assert_expensive!(_mi_page_is_valid(page));
         true
-    }
-}
-
-/// # Safety
-///
-/// `theap` must be the current-thread-local owner of the live initialized
-/// `page`, and `pq` must be that page's compatible normal, huge, or full queue.
-/// The caller must exclusively own local mutation of the heap TLD, queue links,
-/// page free lists, capacity/countdown fields, and stats; protocol remote-free
-/// publication may continue only through allocator atomics. Page metadata,
-/// geometry, backing, arena/MemId, heap/TLD, and queue storage must remain live
-/// and stable; the page must not be retired before collection. `arg_collect`
-/// must be nonnull, aligned, readable initialized `mi_collect_t` storage. Arena,
-/// purge, commit, tracking, and diagnostic callbacks and opaque arguments must
-/// remain synchronously valid, exclude incompatible reentry, and not unwind.
-pub unsafe extern "C" fn mi_theap_page_collect(
-    theap: *mut mi_theap_t,
-    pq: *mut mi_page_queue_t,
-    page: *mut mi_page_t,
-    arg_collect: *mut c_void,
-    arg2: *mut c_void,
-) -> bool {
-    unsafe {
-        crate::internal::MI_UNUSED(&arg2);
-        let theap = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
-        let queue = PageQueuePtr::new_unchecked(pq);
-        let page = PagePtr::new_unchecked(page);
-        let collect = *arg_collect.cast::<mi_collect_t>();
-        mi_theap_page_collect_typed(theap, queue, page, collect)
     }
 }
 
@@ -615,18 +500,12 @@ pub unsafe fn mi_theap_is_valid(theap: *mut mi_theap_t) -> bool {
 /// diagnostics must remain valid, must not unwind, and must not incompatibly
 /// reenter page, queue, or heap mutation.
 unsafe fn mi_theap_is_valid_typed(theap: ThreadHeapPtr) -> bool {
-    let state = TheapPageVisitState {
-        visitor: TheapPageVisitCallback::new(Some(mi_theap_page_is_valid)),
-        arg1: core::ptr::null_mut(),
-        arg2: core::ptr::null_mut(),
-    };
-
     // SAFETY: the contract keeps the live heap, complete queue table, every linked page, geometry,
-    // and backing stable while the fixed internal callback synchronously checks page ownership.
-    // Its null opaque arguments are unused and it is not retained. Protocol remote frees do not
-    // mutate the topology inspected by this traversal.
+    // and backing stable while the closure synchronously checks page ownership.
     unsafe {
-        mi_theap_visit_pages_typed(theap, true, state);
+        mi_theap_visit_pages_typed(theap, true, |theap, _queue, page| {
+            mi_theap_page_is_valid_typed(theap, page)
+        });
     }
 
     // SAFETY: the caller holds current-thread local ownership or the exclusive lifecycle access
@@ -679,7 +558,7 @@ unsafe fn mi_theap_merge_stats_typed(theap: ThreadHeapPtr) {
 /// opaque argument must remain valid for synchronous invocation on this thread,
 /// tolerate allocator reentry, preserve the thread heap, TLD, page topology,
 /// arena state, and stats needed by all later phases, and must not unwind.
-unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, mut collect: mi_collect_t) {
+unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: mi_collect_t) {
     let theap_ptr = theap.ptr();
     let theap_raw = theap_ptr.as_ptr();
 
@@ -690,25 +569,21 @@ unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, mut collect: mi_coll
     }
 
     let force = collect as i32 >= mi_collect_t::MI_FORCE as i32;
-    // SAFETY: the local/exclusive lifecycle epoch and callback contract permit
-    // deferred processing followed by retired-page collection. The deferred
-    // callback is synchronous and must preserve the topology consumed by the
-    // immediately following retirement phase.
+    // SAFETY: the local/exclusive lifecycle epoch permits heartbeat advancement
+    // followed by retired-page collection.
     unsafe {
-        _mi_deferred_free(theap_raw, force);
+        _mi_deferred_free(theap_raw);
         _mi_theap_collect_retired(theap_raw, force);
     }
 
-    let state = TheapPageVisitState {
-        visitor: TheapPageVisitCallback::new(Some(mi_theap_page_collect)),
-        arg1: core::ptr::addr_of_mut!(collect).cast(),
-        arg2: core::ptr::null_mut(),
-    };
-    // SAFETY: retired collection has completed. The caller still exclusively
-    // owns the live queues/pages, while the synchronous adapter and stack-local
-    // collect argument remain valid for every page callback and are not retained.
+    // SAFETY: retired collection has completed and the caller exclusively owns
+    // the live queues and pages during synchronous page collection.
     unsafe {
-        mi_theap_visit_pages_typed(theap_ptr, collect != mi_collect_t::MI_NORMAL, state);
+        mi_theap_visit_pages_typed(
+            theap_ptr,
+            collect != mi_collect_t::MI_NORMAL,
+            |_theap_ptr, queue, page| mi_theap_page_collect_typed(theap, queue, page, collect),
+        );
     }
 
     // SAFETY: page traversal has returned and its callbacks preserve the live
@@ -1387,7 +1262,7 @@ unsafe fn _mi_theap_free_typed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::mi_block_t;
+    use crate::types::{mi_block_t, mi_page_queue_t, mi_page_t};
     use core::mem::{MaybeUninit, align_of};
 
     struct PageTraversalFixture {
@@ -1410,51 +1285,37 @@ mod tests {
         }
     }
 
-    /// # Safety
-    /// `theap`, `pq`, and `page` must be the live stack-local traversal fixture,
-    /// and `arg1` must point exclusively to its live `PageTraversalFixture`.
-    /// When `detach_first` is set, the first page must have a live successor in
-    /// the supplied queue and the fixture must exclusively own all affected
-    /// heap, queue, and link fields. The callback is synchronous and must not
-    /// retain pointers for dereference after it returns or unwind; it records
-    /// page and queue addresses only as non-dereferenced identities for the
-    /// test assertions.
-    unsafe extern "C" fn record_page_traversal(
-        theap: *mut mi_theap_t,
-        pq: *mut mi_page_queue_t,
-        page: *mut mi_page_t,
-        arg1: *mut c_void,
-        _arg2: *mut c_void,
+    unsafe fn record_page_traversal(
+        fixture: &mut PageTraversalFixture,
+        theap: ThreadHeapPtr,
+        queue: PageQueuePtr,
+        current: PagePtr,
     ) -> bool {
-        // SAFETY: the test call satisfies the callback contract and keeps all
-        // stack-local metadata exclusively live through this invocation.
         unsafe {
-            let fixture = &mut *arg1.cast::<PageTraversalFixture>();
             let index = fixture.len;
             if index >= fixture.seen_pages.len() {
                 return false;
             }
-            fixture.seen_pages[index] = page;
-            fixture.seen_queues[index] = pq;
+            fixture.seen_pages[index] = current.as_ptr();
+            fixture.seen_queues[index] = queue.as_ptr();
             fixture.len += 1;
 
             if fixture.detach_first && index == 0 {
-                let queue = PageQueuePtr::new_unchecked(pq);
-                let current = PagePtr::new_unchecked(page);
                 let Some(successor) = current.queue_next() else {
                     return false;
                 };
                 let queue_count = queue.count().get();
-                let page_count = (*theap).page_count;
+                let theap_raw = theap.as_ptr();
+                let page_count = (*theap_raw).page_count;
                 if queue_count == 0 || page_count == 0 {
                     return false;
-                }
+                };
                 queue.set_first(Some(successor));
                 successor.set_queue_prev(None);
                 current.set_queue_next(None);
                 current.set_queue_prev(None);
                 queue.set_count(crate::core_types::PageQueueCount::new(queue_count - 1));
-                (*theap).page_count = page_count - 1;
+                (*theap_raw).page_count = page_count - 1;
             }
 
             match fixture.stop_after {
@@ -1527,12 +1388,9 @@ mod tests {
             full_queue.set_count(crate::core_types::PageQueueCount::new(1));
 
             let mut normal_only = PageTraversalFixture::new(None, false);
-            let normal_state = TheapPageVisitState {
-                visitor: TheapPageVisitCallback::new(Some(record_page_traversal)),
-                arg1: ptr::addr_of_mut!(normal_only).cast(),
-                arg2: ptr::null_mut(),
-            };
-            assert!(mi_theap_visit_pages_typed(theap, false, normal_state));
+            assert!(mi_theap_visit_pages_typed(theap, false, |t, q, p| {
+                record_page_traversal(&mut normal_only, t, q, p)
+            }));
             assert_eq!(normal_only.len, 2);
             assert_eq!(&normal_only.seen_pages[..2], &[first_raw, second_raw]);
             assert_eq!(
@@ -1541,32 +1399,23 @@ mod tests {
             );
 
             let mut with_full = PageTraversalFixture::new(None, false);
-            let full_state = TheapPageVisitState {
-                visitor: TheapPageVisitCallback::new(Some(record_page_traversal)),
-                arg1: ptr::addr_of_mut!(with_full).cast(),
-                arg2: ptr::null_mut(),
-            };
-            assert!(mi_theap_visit_pages_typed(theap, true, full_state));
+            assert!(mi_theap_visit_pages_typed(theap, true, |t, q, p| {
+                record_page_traversal(&mut with_full, t, q, p)
+            }));
             assert_eq!(with_full.len, 3);
             assert_eq!(with_full.seen_pages, [first_raw, second_raw, full_raw]);
 
             let mut stopped = PageTraversalFixture::new(Some(2), false);
-            let stopped_state = TheapPageVisitState {
-                visitor: TheapPageVisitCallback::new(Some(record_page_traversal)),
-                arg1: ptr::addr_of_mut!(stopped).cast(),
-                arg2: ptr::null_mut(),
-            };
-            assert!(!mi_theap_visit_pages_typed(theap, true, stopped_state));
+            assert!(!mi_theap_visit_pages_typed(theap, true, |t, q, p| {
+                record_page_traversal(&mut stopped, t, q, p)
+            }));
             assert_eq!(stopped.len, 2);
             assert_eq!(&stopped.seen_pages[..2], &[first_raw, second_raw]);
 
             let mut detached = PageTraversalFixture::new(None, true);
-            let detached_state = TheapPageVisitState {
-                visitor: TheapPageVisitCallback::new(Some(record_page_traversal)),
-                arg1: ptr::addr_of_mut!(detached).cast(),
-                arg2: ptr::null_mut(),
-            };
-            assert!(mi_theap_visit_pages_typed(theap, true, detached_state));
+            assert!(mi_theap_visit_pages_typed(theap, true, |t, q, p| {
+                record_page_traversal(&mut detached, t, q, p)
+            }));
             assert_eq!(detached.seen_pages, [first_raw, second_raw, full_raw]);
             assert_eq!(normal_queue.first(), Some(second));
             assert_eq!(normal_queue.last(), Some(second));

@@ -221,7 +221,7 @@ def dead_code_suppressions(rel: str, prod_text: str) -> list[str]:
     return found
 
 
-def check_dead_code_suppressions() -> None:
+def check_dead_code_suppressions(files: list[tuple[str, str]]) -> None:
     synthetic_bad = production_source(
         '#![allow(dead_code)]\n'
         '#[allow(\n    non_camel_case_types,\n    dead_code\n)]\nmod m;\n'
@@ -248,9 +248,7 @@ def check_dead_code_suppressions() -> None:
     )
 
     offenders = []
-    scanned = 0
-    for rel, prod_text in production_files(("src", "capi/src")):
-        scanned += 1
+    for rel, prod_text in files:
         hits = dead_code_suppressions(rel, prod_text)
         if hits:
             offenders.append(f"{rel}: {', '.join(hits)}")
@@ -261,7 +259,7 @@ def check_dead_code_suppressions() -> None:
         + "\n  ".join(offenders),
     )
     print(
-        f"ok: zero dead_code / unused_imports suppressions across {scanned} production file(s)"
+        f"ok: zero dead_code / unused_imports suppressions across {len(files)} production file(s)"
     )
 
 
@@ -274,9 +272,9 @@ def cfg_predicates(text: str) -> list[str]:
     return bodies
 
 
-def seam_predicate_counts() -> dict[str, int]:
+def seam_predicate_counts(src_files: list[tuple[str, str]]) -> dict[str, int]:
     counts = {}
-    for rel, text in production_files():
+    for rel, text in src_files:
         if rel.startswith(PLATFORM_LAYER) or rel in SEAM_EXEMPT:
             continue
         count = sum(len(OS_ARCH_PREDICATE.findall(body)) for body in cfg_predicates(text))
@@ -285,10 +283,10 @@ def seam_predicate_counts() -> dict[str, int]:
     return counts
 
 
-def thread_local_counts() -> dict[str, int]:
+def thread_local_counts(src_files: list[tuple[str, str]]) -> dict[str, int]:
     counts = {}
-    for rel, text in production_files():
-        code = re.sub(r"//[^\n]*", "", text)
+    for rel, text in src_files:
+        code = strip_strings_and_comments(text)
         count = 0 if rel == MIRI_THREAD_LOCAL else len(re.findall(r"\bthread_local!", code))
         if count:
             counts[rel] = count
@@ -303,7 +301,7 @@ def check_ceiling(name: str, counts: dict[str, int], ceiling: int) -> None:
     print(f"ok: {name}: {total} in {len(counts)} file(s) (ceiling {ceiling})")
 
 
-def check_platform_seam() -> None:
+def check_platform_seam(src_files: list[tuple[str, str]]) -> None:
     sample = (
         "#[cfg(all(\n    test,\n    target_os = \"macos\"\n))]\nmod tests {\n    #[cfg(unix)]\n    fn t() {}\n}\n"
         "#[cfg(any(windows, target_os = \"linux\"))]\nfn keep() {}\n"
@@ -314,20 +312,26 @@ def check_platform_seam() -> None:
         sum(len(OS_ARCH_PREDICATE.findall(body)) for body in cfg_predicates(kept)) == 2,
         "seam predicate counting regressed",
     )
-    check_ceiling("OS/arch predicates outside the platform layer", seam_predicate_counts(), SEAM_PREDICATE_CEILING)
-    check_ceiling("thread_local! in production code", thread_local_counts(), THREAD_LOCAL_CEILING)
+    check_ceiling(
+        "OS/arch predicates outside the platform layer",
+        seam_predicate_counts(src_files),
+        SEAM_PREDICATE_CEILING,
+    )
+    check_ceiling(
+        "thread_local! in production code",
+        thread_local_counts(src_files),
+        THREAD_LOCAL_CEILING,
+    )
 
 
 def main() -> int:
-    safe_files = sorted(
-        rel
-        for path in (ROOT / "src/safe").glob("*.rs")
-        if (rel := path.relative_to(ROOT).as_posix()) != "src/safe/tests.rs"
-    )
+    src_files = production_files()
+    capi_files = production_files(("capi/src",))
 
     offenders = []
-    for rel in safe_files:
-        text = production_source((ROOT / rel).read_text())
+    for rel, text in src_files:
+        if pathlib.Path(rel).parent != pathlib.Path("src/safe"):
+            continue
         actual = backend_modules_used(text)
         forbidden = actual - ALLOWED_SAFE_BACKENDS
         if forbidden:
@@ -351,8 +355,8 @@ def main() -> int:
     print(
         "ok: safe facade imports only the supported backend API roots"
     )
-    check_platform_seam()
-    check_dead_code_suppressions()
+    check_platform_seam(src_files)
+    check_dead_code_suppressions([*src_files, *capi_files])
     return 0
 
 

@@ -50,8 +50,6 @@ fn callback_wrappers_match_raw_layout() {
         align_of::<ThreadLocalClaimCallback>(),
         align_of::<mi_claim_fun_t>()
     );
-    assert_eq!(size_of::<CallbackArg>(), size_of::<*mut c_void>());
-    assert_eq!(align_of::<CallbackArg>(), align_of::<*mut c_void>());
     assert_eq!(size_of::<OutputCallbackArg>(), size_of::<*mut c_void>());
     assert_eq!(align_of::<OutputCallbackArg>(), align_of::<*mut c_void>());
     assert_eq!(size_of::<HeapVisitCallbackArg>(), size_of::<*mut c_void>());
@@ -82,20 +80,12 @@ fn callback_wrappers_preserve_raw_values() {
     assert!(OutputCallback::none().storage_ptr().is_null());
 
     let mut value = 0usize;
-    let arg = CallbackArg::from_raw(core::ptr::addr_of_mut!(value).cast());
-    assert_eq!(arg.as_ptr(), core::ptr::addr_of_mut!(value).cast());
-    assert!(CallbackArg::null().as_ptr().is_null());
-
-    let output_arg = OutputCallbackArg::from_raw(arg.as_ptr());
-    assert_eq!(output_arg.as_ptr(), arg.as_ptr());
-    assert_eq!(
-        HeapVisitCallbackArg::from_raw(arg.as_ptr()).as_ptr(),
-        arg.as_ptr()
-    );
-    assert_eq!(
-        BlockVisitCallbackArg::from_raw(arg.as_ptr()).as_ptr(),
-        arg.as_ptr()
-    );
+    let raw_arg: *mut c_void = core::ptr::addr_of_mut!(value).cast();
+    let output_arg = OutputCallbackArg::from_raw(raw_arg);
+    assert_eq!(output_arg.as_ptr(), raw_arg);
+    assert!(OutputCallbackArg::null().as_ptr().is_null());
+    assert_eq!(HeapVisitCallbackArg::from_raw(raw_arg).as_ptr(), raw_arg);
+    assert_eq!(BlockVisitCallbackArg::from_raw(raw_arg).as_ptr(), raw_arg);
 }
 
 #[test]

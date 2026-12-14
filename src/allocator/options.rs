@@ -8,9 +8,9 @@ mod storage;
 use core::ffi::{c_char, c_long};
 
 #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-pub(crate) use diagnostics::_mi_fprintf;
+pub(crate) use diagnostics::{_mi_fprintf, _mi_fputs};
 pub(crate) use diagnostics::{
-    _mi_error_message_fmt, _mi_fputs, _mi_verbose_message, _mi_warning_message_fmt,
+    _mi_error_message_fmt, _mi_verbose_message, _mi_warning_message_fmt,
 };
 
 #[repr(transparent)]

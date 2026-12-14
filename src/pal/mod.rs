@@ -54,38 +54,14 @@ cfg_select! {
     ) => {
         #[path = "backend/linux.rs"]
         mod backend;
-        // The C ABI layer's bootstrap allocator maps memory before the
-        // allocator is up.
-        #[cfg(all(
-            not(mi_c_malloc_fast),
-            not(miri),
-            any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
-        ))]
-        pub(crate) use backend::sys;
     }
     all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")) => {
         #[path = "backend/apple.rs"]
         mod backend;
-        // The C ABI layer's bootstrap allocator maps memory before the
-        // allocator is up.
-        #[cfg(all(
-            not(mi_c_malloc_fast),
-            not(miri),
-            any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
-        ))]
-        pub(crate) use backend::sys;
     }
     all(target_os = "freebsd", target_arch = "x86_64") => {
         #[path = "backend/freebsd.rs"]
         mod backend;
-        // The C ABI layer's bootstrap allocator maps memory before the
-        // allocator is up.
-        #[cfg(all(
-            not(mi_c_malloc_fast),
-            not(miri),
-            any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
-        ))]
-        pub(crate) use backend::sys;
     }
     all(
         windows,
@@ -102,6 +78,16 @@ cfg_select! {
         );
     }
 }
+
+// The C ABI layer's bootstrap allocator maps memory before the allocator is up.
+#[cfg(all(
+    unix,
+    not(mi_pal = "hooks"),
+    not(mi_c_malloc_fast),
+    not(miri),
+    any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
+))]
+pub(crate) use backend::sys;
 
 cfg_select! {
     // The x86-64 copy is written with SSE2, which kernel targets leave off.
@@ -506,27 +492,6 @@ pub(crate) fn _mi_prim_register_fork_handlers(
     }
 }
 
-/// True if the platform redirects the C allocator to this one by patching
-/// the process (upstream's Windows redirection). No backend does.
-#[inline(always)]
-pub(crate) fn _mi_is_redirected() -> bool {
-    false
-}
-
-/// Platform allocator setup; `message`, when non-null, receives a diagnostic
-/// string or null. Nothing to do on any current backend.
-///
-/// # Safety
-///
-/// `message`, when non-null, must be writable.
-#[inline(always)]
-pub(crate) unsafe fn _mi_allocator_init(message: *mut *const c_char) -> bool {
-    if !message.is_null() {
-        unsafe { *message = core::ptr::null() };
-    }
-    true
-}
-
 // Process lifecycle: the entry points a hosted backend's loader hooks call.
 
 /// # Safety
@@ -536,7 +501,7 @@ pub(crate) unsafe fn _mi_allocator_init(message: *mut *const c_char) -> bool {
 #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn mi_process_attach() {
-    unsafe { crate::internal::_mi_auto_process_init() }
+    unsafe { crate::allocator::init::_mi_auto_process_init() }
 }
 
 /// # Safety
@@ -546,7 +511,7 @@ pub(crate) unsafe extern "C" fn mi_process_attach() {
 #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn mi_process_detach() {
-    unsafe { crate::internal::_mi_auto_process_done() }
+    unsafe { crate::allocator::init::_mi_auto_process_done() }
 }
 
 #[cfg(test)]

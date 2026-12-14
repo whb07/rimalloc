@@ -2,29 +2,14 @@
 
 use core::{mem::size_of, ptr};
 
-#[cfg(any(
-    test,
-    all(not(mi_pal = "hooks"), not(miri)),
-    feature = "bench-diagnostics"
-))]
-use crate::allocator::init::MI_STATS_NULL;
 #[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 use crate::allocator::page::_mi_bin_size;
 use crate::internal::_mi_memzero;
 use crate::internal::atomic::{
-    mi_atomic_addi64_relaxed, mi_atomic_loadi64_explicit, mi_atomic_maxi64_relaxed,
-    mi_memory_order_e,
+    mi_atomic_addi64_relaxed, mi_atomic_loadi64_relaxed, mi_atomic_maxi64_relaxed,
 };
-#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
-use crate::types::Bin;
 use crate::types::{MI_STAT, StatsBin};
 
-#[cfg(any(
-    test,
-    all(not(mi_pal = "hooks"), not(miri)),
-    feature = "bench-diagnostics"
-))]
-use super::MI_CHUNKBIN_COUNT;
 use super::{MI_BIN_HUGE, MI_STAT_VERSION, mi_stat_count_t, mi_stat_counter_t, mi_stats_t};
 
 /// # Safety
@@ -77,7 +62,7 @@ pub(super) fn stats_get_bin_size(bin: usize) -> usize {
 
 #[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 pub(super) fn mi_stats_get_bin_size_typed(bin: StatsBin) -> usize {
-    _mi_bin_size(stats_bin_as_bin(bin).as_usize())
+    _mi_bin_size(bin.as_usize())
 }
 
 /// # Safety
@@ -306,21 +291,12 @@ pub(super) unsafe fn mi_stat_count_add_mt(stat: *mut mi_stat_count_t, src: *cons
         return;
     }
     unsafe {
-        let total = mi_atomic_loadi64_explicit(
-            ptr::addr_of!((*src).total),
-            mi_memory_order_e::mi_memory_order_relaxed,
-        );
+        let total = mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).total));
         if total != 0 {
             mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).total), total);
         }
-        let current = mi_atomic_loadi64_explicit(
-            ptr::addr_of!((*src).current),
-            mi_memory_order_e::mi_memory_order_relaxed,
-        );
-        let peak = mi_atomic_loadi64_explicit(
-            ptr::addr_of!((*src).peak),
-            mi_memory_order_e::mi_memory_order_relaxed,
-        );
+        let current = mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).current));
+        let peak = mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).peak));
         let prev_current = mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).current), current);
         mi_atomic_maxi64_relaxed(ptr::addr_of_mut!((*stat).peak), prev_current + peak);
     }
@@ -340,10 +316,7 @@ unsafe fn mi_stat_counter_add_mt(stat: *mut mi_stat_counter_t, src: *const mi_st
         return;
     }
     unsafe {
-        let total = mi_atomic_loadi64_explicit(
-            ptr::addr_of!((*src).total),
-            mi_memory_order_e::mi_memory_order_relaxed,
-        );
+        let total = mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).total));
         if total != 0 {
             mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).total), total);
         }
@@ -420,175 +393,138 @@ pub(super) unsafe extern "C" fn mi_stats_add(stats: *mut mi_stats_t, src: *const
     }
 }
 
-/// # Safety
-/// - Pointer validity: `stats_to` non-null aligned writable `mi_stats_t`;
-///   `stats_from` may be null or live aligned initialized stats.
-/// - Lifetime: `stats_to` live for write; `stats_from` live if non-null.
-/// - Aliasing: `stats_to` exclusive for final `ptr::write`.
-/// - Initialization: `stats_to` size/version validated; source immutable
-///   size field.
-/// - Ownership: caller retains; no allocation.
-/// - Threading: source counters either exclusive or atomic protocol.
-/// - Unwind: must not unwind.
 #[cfg(any(
     test,
     all(not(mi_pal = "hooks"), not(miri)),
     feature = "bench-diagnostics"
 ))]
-pub(super) unsafe fn mi_stats_copy(
-    stats_to: *mut mi_stats_t,
-    stats_from: *const mi_stats_t,
-) -> bool {
-    if stats_to.is_null() {
-        return false;
-    }
-    let (to_size, to_version) = unsafe { ((*stats_to).size, (*stats_to).version) };
-    if to_size != size_of::<mi_stats_t>() || to_version != MI_STAT_VERSION || stats_from.is_null() {
-        return false;
-    }
-    let from_size = unsafe { (*stats_from).size };
-    if from_size != to_size {
-        return false;
+mod snapshot {
+    use core::{mem::size_of, ptr};
+
+    use crate::allocator::init::MI_STATS_NULL;
+    use crate::internal::atomic::mi_atomic_loadi64_relaxed;
+
+    use super::super::MI_CHUNKBIN_COUNT;
+    use super::{MI_BIN_HUGE, MI_STAT_VERSION, mi_stat_count_t, mi_stat_counter_t, mi_stats_t};
+
+    /// # Safety
+    /// `stats_to` must be non-null aligned writable `mi_stats_t`; `stats_from`
+    /// may be null or live aligned initialized stats whose counters follow the
+    /// atomic stats protocol.
+    pub(in crate::allocator::stats) unsafe fn mi_stats_copy(
+        stats_to: *mut mi_stats_t,
+        stats_from: *const mi_stats_t,
+    ) -> bool {
+        if stats_to.is_null() {
+            return false;
+        }
+        let (to_size, to_version) = unsafe { ((*stats_to).size, (*stats_to).version) };
+        if to_size != size_of::<mi_stats_t>()
+            || to_version != MI_STAT_VERSION
+            || stats_from.is_null()
+        {
+            return false;
+        }
+        let from_size = unsafe { (*stats_from).size };
+        if from_size != to_size {
+            return false;
+        }
+
+        let snapshot = unsafe { mi_stats_snapshot_atomic(stats_from) };
+        unsafe { ptr::write(stats_to, snapshot) };
+        true
     }
 
-    let snapshot = unsafe { mi_stats_snapshot_atomic(stats_from) };
-    unsafe { ptr::write(stats_to, snapshot) };
-    true
-}
+    /// # Safety
+    /// `stats_from` must be non-null aligned initialized `mi_stats_t` whose
+    /// counters are either exclusively stable or follow the atomic stats protocol.
+    pub(super) unsafe fn mi_stats_snapshot_atomic(stats_from: *const mi_stats_t) -> mi_stats_t {
+        let (from_size, from_version) = unsafe { ((*stats_from).size, (*stats_from).version) };
+        let mut snapshot = MI_STATS_NULL();
+        snapshot.size = from_size;
+        snapshot.version = from_version;
+        macro_rules! snapshot_stat_fields {
+            ($($kind:ident $field:ident,)*) => {
+                $(snapshot_stat_fields!(@ $kind $field);)*
+            };
+            (@ count $field:ident) => {
+                snapshot.$field =
+                    unsafe { mi_stat_count_snapshot(ptr::addr_of!((*stats_from).$field)) };
+            };
+            (@ counter $field:ident) => {
+                snapshot.$field =
+                    unsafe { mi_stat_counter_snapshot(ptr::addr_of!((*stats_from).$field)) };
+            };
+        }
+        mi_stat_fields!(snapshot_stat_fields);
 
-/// # Safety
-/// - Pointer validity: `stats_from` non-null aligned initialized `mi_stats_t`.
-/// - Lifetime: live for snapshot duration.
-/// - Aliasing: source read via `addr_of!`, no exclusive alias needed.
-/// - Initialization: source header and counter fields initialized.
-/// - Ownership: caller retains.
-/// - Threading: counters either exclusive or atomic protocol during snapshot.
-/// - Unwind: must not unwind.
-#[cfg(any(
-    test,
-    all(not(mi_pal = "hooks"), not(miri)),
-    feature = "bench-diagnostics"
-))]
-pub(super) unsafe fn mi_stats_snapshot_atomic(stats_from: *const mi_stats_t) -> mi_stats_t {
-    let (from_size, from_version) = unsafe { ((*stats_from).size, (*stats_from).version) };
-    let mut snapshot = MI_STATS_NULL();
-    snapshot.size = from_size;
-    snapshot.version = from_version;
-    macro_rules! snapshot_stat_fields {
-        ($($kind:ident $field:ident,)*) => {
-            $(snapshot_stat_fields!(@ $kind $field);)*
-        };
-        (@ count $field:ident) => {
-            snapshot.$field =
-                unsafe { mi_stat_count_snapshot(ptr::addr_of!((*stats_from).$field)) };
-        };
-        (@ counter $field:ident) => {
-            snapshot.$field =
-                unsafe { mi_stat_counter_snapshot(ptr::addr_of!((*stats_from).$field)) };
-        };
+        for i in 0..snapshot._stat_reserved.len() {
+            snapshot._stat_reserved[i] = unsafe {
+                mi_stat_count_snapshot(
+                    ptr::addr_of!((*stats_from)._stat_reserved)
+                        .cast::<mi_stat_count_t>()
+                        .add(i),
+                )
+            };
+        }
+        for i in 0..snapshot._stat_counter_reserved.len() {
+            snapshot._stat_counter_reserved[i] = unsafe {
+                mi_stat_counter_snapshot(
+                    ptr::addr_of!((*stats_from)._stat_counter_reserved)
+                        .cast::<mi_stat_counter_t>()
+                        .add(i),
+                )
+            };
+        }
+        for i in 0..=MI_BIN_HUGE {
+            unsafe {
+                snapshot.malloc_bins[i] = mi_stat_count_snapshot(
+                    ptr::addr_of!((*stats_from).malloc_bins)
+                        .cast::<mi_stat_count_t>()
+                        .add(i),
+                );
+                snapshot.page_bins[i] = mi_stat_count_snapshot(
+                    ptr::addr_of!((*stats_from).page_bins)
+                        .cast::<mi_stat_count_t>()
+                        .add(i),
+                );
+            }
+        }
+        for i in 0..MI_CHUNKBIN_COUNT {
+            snapshot.chunk_bins[i] = unsafe {
+                mi_stat_count_snapshot(
+                    ptr::addr_of!((*stats_from).chunk_bins)
+                        .cast::<mi_stat_count_t>()
+                        .add(i),
+                )
+            };
+        }
+        snapshot
     }
-    mi_stat_fields!(snapshot_stat_fields);
 
-    for i in 0..snapshot._stat_reserved.len() {
-        snapshot._stat_reserved[i] = unsafe {
-            mi_stat_count_snapshot(
-                ptr::addr_of!((*stats_from)._stat_reserved)
-                    .cast::<mi_stat_count_t>()
-                    .add(i),
-            )
-        };
-    }
-    for i in 0..snapshot._stat_counter_reserved.len() {
-        snapshot._stat_counter_reserved[i] = unsafe {
-            mi_stat_counter_snapshot(
-                ptr::addr_of!((*stats_from)._stat_counter_reserved)
-                    .cast::<mi_stat_counter_t>()
-                    .add(i),
-            )
-        };
-    }
-    for i in 0..=MI_BIN_HUGE {
+    unsafe fn mi_stat_count_snapshot(src: *const mi_stat_count_t) -> mi_stat_count_t {
         unsafe {
-            snapshot.malloc_bins[i] = mi_stat_count_snapshot(
-                ptr::addr_of!((*stats_from).malloc_bins)
-                    .cast::<mi_stat_count_t>()
-                    .add(i),
-            );
-            snapshot.page_bins[i] = mi_stat_count_snapshot(
-                ptr::addr_of!((*stats_from).page_bins)
-                    .cast::<mi_stat_count_t>()
-                    .add(i),
-            );
+            mi_stat_count_t {
+                total: mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).total)),
+                peak: mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).peak)),
+                current: mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).current)),
+            }
         }
     }
-    for i in 0..MI_CHUNKBIN_COUNT {
-        snapshot.chunk_bins[i] = unsafe {
-            mi_stat_count_snapshot(
-                ptr::addr_of!((*stats_from).chunk_bins)
-                    .cast::<mi_stat_count_t>()
-                    .add(i),
-            )
-        };
+
+    unsafe fn mi_stat_counter_snapshot(src: *const mi_stat_counter_t) -> mi_stat_counter_t {
+        mi_stat_counter_t {
+            total: unsafe { mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).total)) },
+        }
     }
-    snapshot
 }
 
-/// # Safety
-/// - Pointer validity: `src` non-null, aligned for `mi_stat_count_t`, valid
-///   for `total`/`peak`/`current`.
-/// - Lifetime: live for this operation.
-/// - Aliasing: reads via `addr_of!` without shared alias.
-/// - Initialization: atomic-compatible initialized fields.
-/// - Ownership: caller retains.
-/// - Threading: either exclusive or atomic protocol for concurrent access.
-/// - Unwind: must not unwind.
 #[cfg(any(
     test,
     all(not(mi_pal = "hooks"), not(miri)),
     feature = "bench-diagnostics"
 ))]
-unsafe fn mi_stat_count_snapshot(src: *const mi_stat_count_t) -> mi_stat_count_t {
-    unsafe {
-        mi_stat_count_t {
-            total: mi_atomic_loadi64_explicit(
-                ptr::addr_of!((*src).total),
-                mi_memory_order_e::mi_memory_order_relaxed,
-            ),
-            peak: mi_atomic_loadi64_explicit(
-                ptr::addr_of!((*src).peak),
-                mi_memory_order_e::mi_memory_order_relaxed,
-            ),
-            current: mi_atomic_loadi64_explicit(
-                ptr::addr_of!((*src).current),
-                mi_memory_order_e::mi_memory_order_relaxed,
-            ),
-        }
-    }
-}
-
-/// # Safety
-/// - Pointer validity: `src` non-null, aligned for `mi_stat_counter_t`.
-/// - Lifetime: live.
-/// - Aliasing: `addr_of!` read.
-/// - Initialization: atomic-compatible `total`.
-/// - Ownership: caller retains.
-/// - Threading: exclusive or atomic protocol.
-/// - Unwind: must not unwind.
-#[cfg(any(
-    test,
-    all(not(mi_pal = "hooks"), not(miri)),
-    feature = "bench-diagnostics"
-))]
-unsafe fn mi_stat_counter_snapshot(src: *const mi_stat_counter_t) -> mi_stat_counter_t {
-    mi_stat_counter_t {
-        total: unsafe {
-            mi_atomic_loadi64_explicit(
-                ptr::addr_of!((*src).total),
-                mi_memory_order_e::mi_memory_order_relaxed,
-            )
-        },
-    }
-}
+pub(super) use snapshot::mi_stats_copy;
 
 /// # Safety
 /// - Pointer validity: `to` must be non-null, aligned for `mi_stats_t`,
@@ -624,21 +560,17 @@ pub(super) fn stats_bin_iter() -> impl Iterator<Item = StatsBin> {
     })
 }
 
-#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
-#[inline(always)]
-fn stats_bin_as_bin(bin: StatsBin) -> Bin {
-    unsafe { Bin::new_unchecked(bin.get()) }
-}
-
 #[cfg(test)]
 mod tests {
     use core::{cell::UnsafeCell, ptr};
     use std::sync::Arc;
 
+    use crate::allocator::init::MI_STATS_NULL;
+
+    use super::snapshot::mi_stats_snapshot_atomic;
     use super::{
         __mi_stat_adjust_decrease_mt, __mi_stat_adjust_increase_mt, __mi_stat_decrease_mt,
-        __mi_stat_increase_mt, MI_STATS_NULL, mi_stat_count_t, mi_stats_copy,
-        mi_stats_snapshot_atomic,
+        __mi_stat_increase_mt, mi_stat_count_t, mi_stats_copy,
     };
 
     struct SharedStatCount(UnsafeCell<mi_stat_count_t>);

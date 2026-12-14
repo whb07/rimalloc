@@ -5,7 +5,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-use crate::allocator::arena::_mi_arenas_unsafe_destroy_all;
+use crate::allocator::arena::mi_arenas_unsafe_destroy;
 #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 use crate::allocator::heap::{_mi_heap_force_destroy, mi_heap_destroy};
 use crate::allocator::options::_mi_options_init;
@@ -13,7 +13,7 @@ use crate::allocator::stats::{__mi_stat_increase_mt, mi_stats_header_init};
 use crate::internal::atomic::mi_lock_init;
 use crate::types::{
     BorrowedSubproc, HeapPtr, HeapVisitCallback, HeapVisitCallbackArg, MainSubproc, MiLockGuard,
-    SubprocPtr, TldPtr,
+    SubprocPtr,
 };
 use crate::types::{mi_heap_t, mi_heap_visit_fun, mi_subproc_id_t, mi_subproc_t, mi_theap_t};
 
@@ -84,7 +84,6 @@ pub(super) unsafe fn unsafe_destroy_all() {
         return;
     }
     let subproc = main_typed().ptr();
-    let subproc_raw = subproc.as_ptr();
     let subproc_prefix = mi_subproc_prefix_typed(subproc);
     let borrowed_subproc = unsafe { BorrowedSubproc::new(subproc) };
     loop {
@@ -106,83 +105,29 @@ pub(super) unsafe fn unsafe_destroy_all() {
     }
 
     unsafe {
-        _mi_arenas_unsafe_destroy_all(subproc_raw);
-        crate::allocator::page_map::_mi_page_map_unsafe_destroy(subproc_raw);
+        mi_arenas_unsafe_destroy(subproc);
+        crate::allocator::page_map::_mi_page_map_unsafe_destroy(subproc.as_ptr());
     }
 }
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-pub(super) fn main_ptr() -> *mut mi_subproc_t {
+pub(super) fn current_ptr() -> *mut mi_subproc_t {
     main_typed().ptr().as_ptr()
 }
 
-fn current_typed() -> BorrowedSubproc {
-    // SAFETY: every TLS backend only reads the allocator-controlled current-
-    // thread default slot. A nonnull value was published through the validated
-    // default-theap path; thread teardown replaces that slot with the static
-    // empty sentinel before releasing any live thread-heap or TLD backing.
-    let theap = unsafe { crate::allocator::init::_mi_theap_default_raw() };
-    let subproc = if theap.is_null() {
-        main_typed().ptr()
-    } else {
-        // SAFETY: a nonnull TLS value is either live current-thread metadata,
-        // whose initialized TLD remains live while published, or
-        // `_mi_theap_empty`. The sentinel's `tld` field statically points to
-        // `tld_empty`, whose initialized `subproc` field statically points to
-        // `subproc_main`; both TLD pointers are nonnull and properly aligned.
-        let tld = unsafe { TldPtr::new_unchecked((*theap).tld) };
-        // SAFETY: the preceding live-or-static TLD proof keeps its initialized
-        // subproc header readable. A missing association falls back to the
-        // process-lifetime main subproc without another TLS access.
-        unsafe { tld.subproc() }.unwrap_or_else(|| main_typed().ptr())
-    };
-    // SAFETY: `subproc` is either the process-lifetime main static or the live
-    // registry-owned subprocess associated with the published current TLD.
-    // This non-owning witness is used only for the immediate accessor result.
-    unsafe { BorrowedSubproc::new(subproc) }
-}
-
-pub(super) fn current_ptr() -> *mut mi_subproc_t {
-    current_typed().ptr().as_ptr()
-}
-
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-pub(super) fn main_id() -> mi_subproc_id_t {
+pub(super) fn current_id() -> mi_subproc_id_t {
     to_id(Some(main_typed().ptr()))
 }
 
-pub(super) fn current_id() -> mi_subproc_id_t {
-    to_id(Some(current_typed().ptr()))
-}
-
-/// Returns the current subprocess main heap, attempting the existing lazy
-/// process-main initialization when needed. The raw result is non-owning and
-/// grants no dereference rights; it may remain null when a custom subprocess
-/// has no registered main heap.
+/// Returns the process-main subprocess's main heap, performing lazy one-time
+/// main-heap initialization when needed. The raw result is non-owning and
+/// grants no dereference rights.
 pub(super) fn heap_main() -> *mut mi_heap_t {
-    // SAFETY: every TLS backend only reads the allocator-controlled current-
-    // thread default slot. A nonnull value is live current-thread metadata or
-    // the static empty sentinel, with an initialized TLD header while published.
-    let theap = unsafe { crate::allocator::init::_mi_theap_default_raw() };
-    let subproc = if theap.is_null() {
-        main_addr()
-    } else {
-        // SAFETY: the preceding live-or-static-sentinel proof keeps the TLD
-        // pointer and its initialized subproc association readable here.
-        let tld = unsafe { (*theap).tld };
-        // SAFETY: live current-thread metadata keeps its associated subprocess
-        // live, while the sentinel TLD statically names the process main subproc.
-        unsafe { (*tld).subproc }
-    };
-    // SAFETY: `subproc` is the process main static or the live subprocess
-    // associated with the published current TLD, and remains readable through
-    // this immediate main-heap load.
+    let subproc = main_addr();
+    // SAFETY: `subproc` is the process-lifetime `subproc_main` static.
     let mut heap = unsafe { mi_subproc_heap_main_raw(subproc) };
     if heap.is_null() {
         mi_heap_main_init();
-        // SAFETY: the initialization attempt preserves the same live subprocess
-        // association for this immediate second pointer-value read; the result
-        // may remain null for a custom subprocess without a registered heap.
+        // SAFETY: `mi_heap_main_init` initializes `subproc_main.heap_main`.
         heap = unsafe { mi_subproc_heap_main_raw(subproc) };
         crate::internal::mi_assert_internal!(!heap.is_null());
     }

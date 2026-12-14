@@ -277,7 +277,6 @@ pub struct mi_tld_s {
     pub subproc: *mut mi_subproc_t,
     pub theaps: *mut mi_theap_t,
     pub theaps_lock: mi_lock_t,
-    pub recurse: bool,
     pub is_in_threadpool: bool,
     pub memid: crate::internal::memid::mi_memid_t,
 }

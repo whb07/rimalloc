@@ -35,7 +35,6 @@ fn scalar_constructors_preserve_zero_and_upper_bound_values() {
     assert_eq!(NumaNode::new(i32::MIN).get(), i32::MIN);
     assert_eq!(ThreadSeq::new(usize::MAX).get(), usize::MAX);
     assert_eq!(HeapSeq::new(usize::MAX).get(), usize::MAX);
-    assert_eq!(SubprocSeq::new(usize::MAX).get(), usize::MAX);
     assert_eq!(Heartbeat::new(u64::MAX).get(), u64::MAX);
     assert_eq!(SliceIndex::new(usize::MAX).get(), usize::MAX);
     assert_eq!(GoodSize::new(usize::MAX).get(), usize::MAX);
@@ -167,7 +166,6 @@ fn numa_node_models_any_and_normalized_affinity() {
 fn sequence_domains_preserve_raw_values() {
     assert_eq!(ThreadSeq::new(11).get(), 11);
     assert_eq!(HeapSeq::new(13).get(), 13);
-    assert_eq!(SubprocSeq::new(17).get(), 17);
     assert_eq!(ArenaCount::new(19).get(), 19);
 }
 
@@ -185,7 +183,6 @@ fn os_page_size_preserves_nonzero_raw_value() {
 
 #[test]
 fn errno_preserves_raw_error_codes() {
-    assert_eq!(Errno::new(crate::types::EINVAL).get(), crate::types::EINVAL);
     assert_eq!(Errno::EAGAIN.get(), crate::types::EAGAIN);
     assert_eq!(Errno::ENOMEM.get(), crate::types::ENOMEM);
     assert_eq!(Errno::EFAULT.get(), crate::types::EFAULT);

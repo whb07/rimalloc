@@ -52,7 +52,6 @@ pub(crate) const MAP_NORESERVE: c_int = 0x4000;
 pub(crate) const MAP_HUGETLB: c_int = 0x40000;
 pub(crate) const MAP_HUGE_SHIFT: c_int = 26;
 pub(crate) const MAP_HUGE_2MB: c_int = 21 << MAP_HUGE_SHIFT;
-pub(crate) const MAP_HUGE_1GB: c_int = 30 << MAP_HUGE_SHIFT;
 pub(crate) const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 pub(crate) const MADV_DONTNEED: c_int = 4;
 pub(crate) const MADV_FREE: c_int = 8;

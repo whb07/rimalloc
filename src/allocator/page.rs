@@ -2325,7 +2325,7 @@ unsafe fn malloc_generic_body<const COUNTED: bool>(
         {
             (*raw_theap).generic_collect_count += (*raw_theap).generic_count;
             (*raw_theap).generic_count = 0;
-            _mi_deferred_free(raw_theap, false);
+            _mi_deferred_free(raw_theap);
             _mi_theap_collect_retired(raw_theap, false);
             mi_theap_abandon_kept_full_pages(raw_theap);
 

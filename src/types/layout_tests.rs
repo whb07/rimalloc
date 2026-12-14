@@ -100,8 +100,7 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(NumaNode, i32);
     assert_layout!(ThreadSeq, usize);
     assert_layout!(HeapSeq, usize);
-    assert_layout!(SubprocSeq, usize);
-    assert_layout!(Heartbeat, u64);
+    assert_layout!(scalar::Heartbeat, u64);
     assert_layout!(OsPageSize, NonZeroUsize);
     assert_layout!(Errno, core::ffi::c_int);
     assert_layout!(PageMapIndex, usize);
@@ -166,6 +165,9 @@ fn packed_and_atomic_wrappers_match_raw_layout() {
     assert_layout!(BlockTag, usize);
     #[cfg(feature = "guarded")]
     {
+        use crate::internal::guarded::{
+            GuardedSampleCount, GuardedSampleRate, GuardedSizeMax, GuardedSizeMin,
+        };
         assert_layout!(GuardedSizeMin, usize);
         assert_layout!(GuardedSizeMax, usize);
         assert_layout!(GuardedSampleRate, usize);

@@ -29,7 +29,7 @@ pub const MI_THEAP_INITASNULL: bool = pal::TLS_INIT_AS_NULL;
 /// an initialized heap still requires validating that the value is not the
 /// empty sentinel, and the raw result does not extend any metadata lifetime.
 #[inline(always)]
-pub unsafe fn _mi_theap_default_raw() -> *mut mi_theap_t {
+unsafe fn _mi_theap_default_raw() -> *mut mi_theap_t {
     pal::tls_get::<{ ThreadSlot::THEAP_DEFAULT }>().cast()
 }
 

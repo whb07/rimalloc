@@ -7,11 +7,11 @@ use crate::allocator::options::{_mi_fprintf, _mi_fputs};
 use crate::allocator::page::{MI_LARGE_MAX_OBJ_SIZE, MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE};
 use crate::internal::cstr;
 use crate::os::_mi_os_numa_node_count;
-use crate::types::{StatsBin, mi_output_fun};
+use crate::types::mi_output_fun;
 
-use super::counters::{mi_stats_get_bin_size_typed, mi_stats_snapshot_atomic, stats_bin_iter};
-use super::process::{ProcessInfoOutput, mi_process_info_impl};
-use super::{MI_BIN_HUGE, mi_stat_count_t, mi_stat_counter_t, mi_stats_t};
+use super::counters::{mi_stats_get_bin_size_typed, stats_bin_iter};
+use super::process::process_info;
+use super::{mi_stat_count_t, mi_stat_counter_t, mi_stats_t};
 
 #[repr(C)]
 struct buffered_s {
@@ -230,12 +230,11 @@ fn mi_print_header(name: &str, out: Option<mi_output_fun>, arg: *mut c_void) {
 
 fn mi_stats_print_bins(
     bins: &[mi_stat_count_t],
-    max: StatsBin,
     out: Option<mi_output_fun>,
     arg: *mut c_void,
 ) -> bool {
     let mut found = false;
-    for bin in stats_bin_iter().take(max.as_usize() + 1) {
+    for bin in stats_bin_iter() {
         let stat = &bins[bin.as_usize()];
         if stat.total > 0 {
             found = true;
@@ -301,25 +300,14 @@ unsafe extern "C" fn mi_buffered_out(msg: *const c_char, arg: *mut c_void) {
 }
 
 /// # Safety
-/// `stats` must be null or point to live, aligned initialized stats. During the snapshot, each
-/// source counter must either be exclusively stable or have all concurrent access use the atomic
-/// stats protocol. A non-null output callback and `arg0` must remain valid for synchronous
+/// A non-null output callback and `arg0` must remain valid for synchronous
 /// invocation and the callback must not unwind.
 pub(super) unsafe fn _mi_stats_print(
-    name: &str,
     id: usize,
-    stats: *const mi_stats_t,
+    stats: &mi_stats_t,
     out0: Option<mi_output_fun>,
     arg0: *mut c_void,
 ) {
-    if stats.is_null() {
-        return;
-    }
-    // SAFETY: the caller keeps the non-null source live and each counter is either exclusively
-    // stable or accessed concurrently only through the atomic stats protocol.
-    let snapshot = unsafe { mi_stats_snapshot_atomic(stats) };
-    let stats = &snapshot;
-
     let mut buf = [0 as c_char; 256];
     let mut buffer = buffered_t {
         out: out0,
@@ -332,16 +320,11 @@ pub(super) unsafe fn _mi_stats_print(
     let out: Option<mi_output_fun> = Some(mi_buffered_out as mi_output_fun);
     let arg = (&mut buffer as *mut buffered_t).cast::<c_void>();
 
-    _mi_fprintf(out, arg, format_args!("{name} {id}\n"));
+    _mi_fprintf(out, arg, format_args!("subproc {id}\n"));
 
     if stats.malloc_normal.total + stats.malloc_huge.total != 0 {
         mi_print_header("blocks", out, arg);
-        mi_stats_print_bins(
-            &stats.malloc_bins,
-            unsafe { StatsBin::new_unchecked(MI_BIN_HUGE as u16) },
-            out,
-            arg,
-        );
+        mi_stats_print_bins(&stats.malloc_bins, out, arg);
         mi_stat_print(
             &stats.malloc_normal,
             "binned",
@@ -423,44 +406,21 @@ pub(super) unsafe fn _mi_stats_print(
             arg,
             format_args!("  {:<10}: {:>5}\n", "numa nodes", _mi_os_numa_node_count()),
         );
-        unsafe { mi_process_info_print_out_impl(out, arg) };
+        mi_process_info_print_out(out, arg);
     }
     _mi_fprintf(out, arg, format_args!("\n"));
 }
 
-#[inline(always)]
-/// # Safety
-/// A non-null output callback and `arg` must remain valid for synchronous invocation and the
-/// callback must not unwind.
-pub(super) unsafe fn mi_process_info_print_out_impl(out: Option<mi_output_fun>, arg: *mut c_void) {
-    let mut elapsed = 0usize;
-    let mut user_time = 0usize;
-    let mut sys_time = 0usize;
-    let mut current_rss = 0usize;
-    let mut peak_rss = 0usize;
-    let mut current_commit = 0usize;
-    let mut peak_commit = 0usize;
-    let mut page_faults = 0usize;
-    unsafe {
-        mi_process_info_impl(ProcessInfoOutput {
-            elapsed_msecs: &mut elapsed,
-            user_msecs: &mut user_time,
-            system_msecs: &mut sys_time,
-            current_rss: &mut current_rss,
-            peak_rss: &mut peak_rss,
-            current_commit: &mut current_commit,
-            peak_commit: &mut peak_commit,
-            page_faults: &mut page_faults,
-        });
-    }
+fn mi_process_info_print_out(out: Option<mi_output_fun>, arg: *mut c_void) {
+    let info = process_info();
     _mi_fprintf(
         out,
         arg,
         format_args!(
             "  {:<10}: {:>5}.{:03} s\n",
             "elapsed",
-            elapsed / 1000,
-            elapsed % 1000
+            info.elapsed_msecs / 1000,
+            info.elapsed_msecs % 1000
         ),
     );
     _mi_fprintf(
@@ -469,17 +429,17 @@ pub(super) unsafe fn mi_process_info_print_out_impl(out: Option<mi_output_fun>, 
         format_args!(
             "  {:<10}: user: {}.{:03} s, system: {}.{:03} s, faults: {}, peak rss: ",
             "process",
-            user_time / 1000,
-            user_time % 1000,
-            sys_time / 1000,
-            sys_time % 1000,
-            page_faults
+            info.user_msecs / 1000,
+            info.user_msecs % 1000,
+            info.system_msecs / 1000,
+            info.system_msecs % 1000,
+            info.page_faults
         ),
     );
-    mi_printf_amount(peak_rss as i64, 1, out, arg, c"%s".as_ptr());
-    if peak_commit > 0 {
+    mi_printf_amount(info.peak_rss as i64, 1, out, arg, c"%s".as_ptr());
+    if info.peak_commit > 0 {
         _mi_fprintf(out, arg, format_args!(", peak commit: "));
-        mi_printf_amount(peak_commit as i64, 1, out, arg, c"%s".as_ptr());
+        mi_printf_amount(info.peak_commit as i64, 1, out, arg, c"%s".as_ptr());
     }
     _mi_fprintf(out, arg, format_args!("\n"));
 }

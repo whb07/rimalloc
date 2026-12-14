@@ -135,7 +135,7 @@ use ids::{
     mi_page_memid_is_arena,
 };
 #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-use metadata::mi_arenas_unsafe_destroy;
+pub(crate) use metadata::mi_arenas_unsafe_destroy;
 use os_memory::{
     ArenaOsAllocRequest, mi_arena_commit, mi_arena_os_alloc_aligned, mi_arena_reserve,
     mi_write_arena_os_allocation_result,
@@ -901,19 +901,6 @@ unsafe fn mi_arenas_try_find_free(
         );
     }
     found
-}
-
-/// # Safety
-/// Caller must ensure `subproc` is valid and destruction is only used in the same narrow cases
-/// as the original C implementation.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_arenas_unsafe_destroy_all(subproc: *mut mi_subproc_t) {
-    let Some(subproc) = SubprocPtr::new(subproc) else {
-        crate::internal::mi_assert_internal!(false);
-        return;
-    };
-    unsafe { mi_arenas_unsafe_destroy(subproc) };
 }
 
 #[allow(clippy::too_many_arguments)]

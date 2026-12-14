@@ -5,8 +5,6 @@
 use core::ffi::c_void;
 use core::mem::size_of;
 
-#[cfg(mi_export_msvc_aliases)]
-use crate::allocator::alloc::calloc_request_or_report;
 use crate::allocator::alloc::{
     _mi_theap_malloc_guarded, _mi_theap_malloc_zero, _mi_theap_malloc_zero_ex,
 };
@@ -356,27 +354,6 @@ unsafe fn mi_theap_malloc_zero_aligned_at_generic(
     }
 
     unsafe { mi_theap_malloc_zero_aligned_at_overalloc(theap, layout, alignment, offset, usable) }
-}
-
-/// # Safety
-/// `alignment` must be valid for aligned allocation. Returned memory must be released through this
-/// allocator.
-#[cfg(mi_export_msvc_aliases)]
-pub unsafe extern "C" fn mi_malloc_aligned_at(
-    size: usize,
-    alignment: usize,
-    offset: usize,
-) -> *mut c_void {
-    unsafe {
-        mi_theap_malloc_zero_aligned_at(
-            _mi_theap_default(),
-            size,
-            alignment,
-            offset,
-            false,
-            core::ptr::null_mut(),
-        )
-    }
 }
 
 /// # Safety
@@ -742,63 +719,6 @@ pub unsafe fn mi_theap_realloc_aligned_at(
     unsafe { mi_theap_realloc_zero_aligned_at_req(theap, request, alignment, offset) }
 }
 
-#[cfg(mi_export_msvc_aliases)]
-#[inline]
-/// # Safety
-/// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
-/// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
-/// valid for aligned allocation.
-pub unsafe fn mi_theap_recalloc_aligned_at(
-    theap: *mut mi_theap_t,
-    p: *mut c_void,
-    newcount: usize,
-    size: usize,
-    alignment: usize,
-    offset: usize,
-) -> *mut c_void {
-    let Some(request) = calloc_request_or_report(newcount, size) else {
-        return core::ptr::null_mut();
-    };
-    if can_use_unaligned_realloc(p, request.total().get(), alignment, offset) {
-        return unsafe {
-            crate::allocator::alloc::mi_theap_realloc_layout(theap, p, request.layout())
-        };
-    }
-    let Some(alignment_typed) = crate::core_types::Alignment::new(alignment) else {
-        return core::ptr::null_mut();
-    };
-    let offset = crate::core_types::AlignmentOffset::new(offset);
-    let Ok(layout) = crate::core_types::LayoutRequest::aligned_at(
-        request.total().get(),
-        alignment,
-        offset,
-        crate::core_types::Zeroed::Yes,
-    ) else {
-        return core::ptr::null_mut();
-    };
-    let Some(realloc_request) = (unsafe {
-        crate::allocator::alloc::mi_realloc_request_from_ptr(p, layout, core::ptr::null_mut())
-    }) else {
-        return core::ptr::null_mut();
-    };
-    unsafe {
-        mi_theap_realloc_zero_aligned_at_req(theap, realloc_request, alignment_typed, offset)
-    }
-}
-
-/// # Safety
-/// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
-/// valid for aligned allocation.
-#[cfg(mi_export_msvc_aliases)]
-pub unsafe extern "C" fn mi_realloc_aligned_at(
-    p: *mut c_void,
-    newsize: usize,
-    alignment: usize,
-    offset: usize,
-) -> *mut c_void {
-    unsafe { mi_theap_realloc_aligned_at(_mi_theap_default(), p, newsize, alignment, offset) }
-}
-
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
 /// valid for aligned allocation.
@@ -810,34 +730,122 @@ pub unsafe extern "C" fn mi_realloc_aligned(
     unsafe { mi_theap_realloc_aligned_at(_mi_theap_default(), p, newsize, alignment, 0) }
 }
 
-/// # Safety
-/// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
-/// valid for aligned allocation.
 #[cfg(mi_export_msvc_aliases)]
-pub unsafe extern "C" fn mi_recalloc_aligned_at(
-    p: *mut c_void,
-    newcount: usize,
-    size: usize,
-    alignment: usize,
-    offset: usize,
-) -> *mut c_void {
-    unsafe {
-        mi_theap_recalloc_aligned_at(_mi_theap_default(), p, newcount, size, alignment, offset)
+mod msvc_aliases {
+    use core::ffi::c_void;
+
+    use crate::allocator::alloc::calloc_request_or_report;
+    use crate::allocator::init::_mi_theap_default;
+    use crate::types::mi_theap_t;
+
+    use super::{
+        can_use_unaligned_realloc, mi_theap_malloc_zero_aligned_at, mi_theap_realloc_aligned_at,
+        mi_theap_realloc_zero_aligned_at_req,
+    };
+
+    /// # Safety
+    /// `alignment` must be valid for aligned allocation. Returned memory must be released through
+    /// this allocator.
+    pub(crate) unsafe extern "C" fn mi_malloc_aligned_at(
+        size: usize,
+        alignment: usize,
+        offset: usize,
+    ) -> *mut c_void {
+        unsafe {
+            mi_theap_malloc_zero_aligned_at(
+                _mi_theap_default(),
+                size,
+                alignment,
+                offset,
+                false,
+                core::ptr::null_mut(),
+            )
+        }
+    }
+
+    #[inline]
+    unsafe fn mi_theap_recalloc_aligned_at(
+        theap: *mut mi_theap_t,
+        p: *mut c_void,
+        newcount: usize,
+        size: usize,
+        alignment: usize,
+        offset: usize,
+    ) -> *mut c_void {
+        let Some(request) = calloc_request_or_report(newcount, size) else {
+            return core::ptr::null_mut();
+        };
+        if can_use_unaligned_realloc(p, request.total().get(), alignment, offset) {
+            return unsafe {
+                crate::allocator::alloc::mi_theap_realloc_layout(theap, p, request.layout())
+            };
+        }
+        let Some(alignment_typed) = crate::core_types::Alignment::new(alignment) else {
+            return core::ptr::null_mut();
+        };
+        let offset = crate::core_types::AlignmentOffset::new(offset);
+        let Ok(layout) = crate::core_types::LayoutRequest::aligned_at(
+            request.total().get(),
+            alignment,
+            offset,
+            crate::core_types::Zeroed::Yes,
+        ) else {
+            return core::ptr::null_mut();
+        };
+        let Some(realloc_request) = (unsafe {
+            crate::allocator::alloc::mi_realloc_request_from_ptr(p, layout, core::ptr::null_mut())
+        }) else {
+            return core::ptr::null_mut();
+        };
+        unsafe {
+            mi_theap_realloc_zero_aligned_at_req(theap, realloc_request, alignment_typed, offset)
+        }
+    }
+
+    /// # Safety
+    /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
+    /// valid for aligned allocation.
+    pub(crate) unsafe extern "C" fn mi_realloc_aligned_at(
+        p: *mut c_void,
+        newsize: usize,
+        alignment: usize,
+        offset: usize,
+    ) -> *mut c_void {
+        unsafe { mi_theap_realloc_aligned_at(_mi_theap_default(), p, newsize, alignment, offset) }
+    }
+
+    /// # Safety
+    /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
+    /// valid for aligned allocation.
+    pub(crate) unsafe extern "C" fn mi_recalloc_aligned_at(
+        p: *mut c_void,
+        newcount: usize,
+        size: usize,
+        alignment: usize,
+        offset: usize,
+    ) -> *mut c_void {
+        unsafe {
+            mi_theap_recalloc_aligned_at(_mi_theap_default(), p, newcount, size, alignment, offset)
+        }
+    }
+
+    /// # Safety
+    /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
+    /// valid for aligned allocation.
+    pub(crate) unsafe extern "C" fn mi_recalloc_aligned(
+        p: *mut c_void,
+        newcount: usize,
+        size: usize,
+        alignment: usize,
+    ) -> *mut c_void {
+        unsafe { mi_theap_recalloc_aligned_at(_mi_theap_default(), p, newcount, size, alignment, 0) }
     }
 }
 
-/// # Safety
-/// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
-/// valid for aligned allocation.
 #[cfg(mi_export_msvc_aliases)]
-pub unsafe extern "C" fn mi_recalloc_aligned(
-    p: *mut c_void,
-    newcount: usize,
-    size: usize,
-    alignment: usize,
-) -> *mut c_void {
-    unsafe { mi_theap_recalloc_aligned_at(_mi_theap_default(), p, newcount, size, alignment, 0) }
-}
+pub(crate) use msvc_aliases::{
+    mi_malloc_aligned_at, mi_realloc_aligned_at, mi_recalloc_aligned, mi_recalloc_aligned_at,
+};
 
 /// # Safety
 /// `heap` must be a valid heap pointer. `p` must be null or a pointer previously returned by this

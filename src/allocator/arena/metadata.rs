@@ -136,7 +136,7 @@ pub(super) unsafe fn mi_arena_pages_alloc(
 /// or accounting. Every published arena prefix and OS MemId must remain valid;
 /// OS-owned arena backing must be releasable exactly once by this operation.
 #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-pub(super) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
+pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
     let subproc_ptr = subproc;
     let subproc = subproc.as_ptr();
     // SAFETY: exclusive teardown keeps the live subproc's initialized arena

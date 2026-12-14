@@ -27,8 +27,8 @@ use crate::types::{mi_subproc_t, mi_theap_t, mi_tld_t};
 use super::{
     _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, MI_TLD_INVALID,
     MiHeapMainPrefix, MiSubprocPrefix, mi_heap_main, mi_heap_main_init, mi_is_main_thread_fast,
-    mi_memid_is_static, mi_subproc_heap_main_raw, mi_subproc_prefix, mi_theap_main_tls_peek,
-    mi_theap_main_tls_set, subproc_main, theap_main, tld_main,
+    mi_memid_is_static, mi_subproc_prefix, mi_theap_main_tls_peek, mi_theap_main_tls_set,
+    subproc_main, theap_main, tld_main,
 };
 
 /// # Safety
@@ -80,18 +80,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
 
     let default_theap = default_theap.ptr().as_ptr();
     let tld = unsafe { (*default_theap).tld };
-    let subproc = unsafe { (*tld).subproc };
-    let mut heap = unsafe { mi_subproc_heap_main_raw(subproc) };
-    if heap.is_null() {
-        mi_heap_main_init();
-        heap = unsafe { mi_subproc_heap_main_raw(subproc) };
-    }
-    if heap.is_null() {
-        // Custom subprocesses created by `mi_subproc_new()` have no `heap_main`;
-        // fall back to `default_theap->heap` (the main heap whose `threads` stat
-        // was incremented during thread init) instead of dereferencing null.
-        heap = unsafe { crate::internal::_mi_theap_heap(default_theap) };
-    }
+    let heap = mi_heap_main();
     if !heap.is_null() {
         unsafe {
             __mi_stat_decrease_mt(
@@ -290,20 +279,15 @@ pub(super) fn theap_main_init() {
 }
 
 #[inline(always)]
-fn tld_alloc_non_main(main_subproc: *mut mi_subproc_t) -> *mut mi_tld_t {
-    let Some(main_subproc) = SubprocPtr::new(main_subproc) else {
-        return ptr::null_mut();
-    };
-    tld_alloc_non_main_typed(main_subproc)
-        .map(TldPtr::as_ptr)
-        .unwrap_or(ptr::null_mut())
-}
-
-#[inline(always)]
-fn tld_alloc_non_main_typed(main_subproc: SubprocPtr) -> Option<TldPtr> {
-    // SAFETY: allocates a fresh zeroed tld block and initializes its local fields.
-    // SAFETY: TLD allocation/free and per-thread metadata counters use typed TLD and subproc witnesses.
+fn tld_alloc_non_main() -> *mut mi_tld_t {
+    // SAFETY: `subproc_main` is the non-null process-lifetime static subprocess,
+    // and `_mi_meta_zalloc` allocates a fresh zeroed TLD block.
     unsafe {
+        let main_subproc = SubprocPtr::new_unchecked(
+            ptr::addr_of_mut!(subproc_main)
+                .cast::<MiSubprocPrefix>()
+                .cast::<mi_subproc_t>(),
+        );
         let mut memid = mi_memid_t::default();
         let tld_raw =
             _mi_meta_zalloc(size_of::<mi_tld_t>(), ptr::addr_of_mut!(memid)).cast::<mi_tld_t>();
@@ -312,7 +296,7 @@ fn tld_alloc_non_main_typed(main_subproc: SubprocPtr) -> Option<TldPtr> {
                 Errno::ENOMEM,
                 format_args!("unable to allocate memory for thread local data\n"),
             );
-            return None;
+            return ptr::null_mut();
         };
         ptr::write(tld.memid_ptr(), memid);
         tld.set_thread_heaps(None);
@@ -331,7 +315,7 @@ fn tld_alloc_non_main_typed(main_subproc: SubprocPtr) -> Option<TldPtr> {
             .thread_count_cell()
             .fetch_add(1, Ordering::Relaxed);
         crate::allocator::page::MI_PROCESS_MULTI_THREADED.store(true, Ordering::Relaxed);
-        Some(tld)
+        tld.as_ptr()
     }
 }
 
@@ -449,11 +433,7 @@ pub(super) fn init_default() -> *mut mi_theap_t {
     if unsafe { crate::internal::mi_theap_is_initialized(static_theap) } {
         theap = static_theap;
     } else {
-        let tld = tld_alloc_non_main(
-            ptr::addr_of_mut!(subproc_main)
-                .cast::<MiSubprocPrefix>()
-                .cast::<mi_subproc_t>(),
-        );
+        let tld = tld_alloc_non_main();
         if tld.is_null() {
             return ptr::null_mut();
         }

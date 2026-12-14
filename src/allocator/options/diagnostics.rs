@@ -31,7 +31,6 @@ static out_buf: DelayedOutputBuffer =
 static out_len: AtomicUsize = AtomicUsize::new(0);
 static mut out_buf_lock: mi_lock_t = mi_lock_s::new();
 static mi_out_default: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-static mi_out_arg: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static mi_max_error_count: AtomicIsize = AtomicIsize::new(16);
 static mi_max_warning_count: AtomicIsize = AtomicIsize::new(16);
 static error_count: AtomicUsize = AtomicUsize::new(0);
@@ -86,55 +85,23 @@ unsafe extern "C" fn mi_out_buf(msg: *const c_char, arg: *mut c_void) {
     unsafe { mi_lock_release(addr_of_mut!(out_buf_lock)) };
 }
 
-fn mi_out_buf_flush(out: OutputCallback, no_more_buf: bool, arg: OutputCallbackArg) {
+fn mi_out_buf_flush(out: OutputCallback) {
     // Intentionally holds the output buffer lock while invoking `out`, matching
     // the existing delayed-output flush semantics.
     unsafe { mi_lock_acquire(addr_of_mut!(out_buf_lock)) };
-    let mut count = out_len.fetch_add(
-        if no_more_buf { MI_MAX_DELAY_OUTPUT } else { 1 },
-        Ordering::AcqRel,
-    );
-    if count > MI_MAX_DELAY_OUTPUT {
-        count = MI_MAX_DELAY_OUTPUT;
-    }
+    let count = out_len
+        .fetch_add(MI_MAX_DELAY_OUTPUT, Ordering::AcqRel)
+        .min(MI_MAX_DELAY_OUTPUT);
     let buf = unsafe { &mut *out_buf.0.get() };
     buf[count] = 0;
-    unsafe { out.invoke(buf.as_ptr().cast::<c_char>(), arg) };
-    if !no_more_buf {
-        buf[count] = b'\n';
-    }
+    unsafe { out.invoke(buf.as_ptr().cast::<c_char>(), OutputCallbackArg::null()) };
     unsafe { mi_lock_release(addr_of_mut!(out_buf_lock)) };
 }
 
-unsafe extern "C" fn mi_out_buf_stderr(msg: *const c_char, arg: *mut c_void) {
-    // SAFETY: stderr output validates C strings before forwarding to the primitive backend.
-    unsafe { mi_out_stderr(msg, arg) };
-    unsafe { mi_out_buf(msg, arg) };
-}
-
-fn mi_out_get_default(parg: Option<&mut OutputCallbackArg>) -> OutputCallback {
-    if let Some(arg) = parg {
-        *arg = OutputCallbackArg::from_raw(mi_out_arg.load(Ordering::Acquire));
-    }
+fn mi_out_get_default() -> OutputCallback {
     let callback =
         unsafe { OutputCallback::from_storage_ptr(mi_out_default.load(Ordering::Acquire)) };
     OutputCallback::new(callback.raw().or(Some(mi_out_buf)))
-}
-
-fn mi_add_stderr_output() {
-    if !mi_out_default.load(Ordering::Acquire).is_null() {
-        return;
-    }
-    mi_out_buf_flush(
-        OutputCallback::new(Some(mi_out_stderr)),
-        false,
-        OutputCallbackArg::null(),
-    );
-    mi_out_default.store(
-        OutputCallback::new(Some(mi_out_buf_stderr)).storage_ptr(),
-        Ordering::Release,
-    );
-    mi_out_arg.store(ptr::null_mut(), Ordering::Release);
 }
 
 #[inline(never)]
@@ -188,8 +155,8 @@ pub(crate) unsafe extern "C" fn _mi_fputs(
         if !mi_recurse_enter() {
             return;
         }
-        let mut default_arg = OutputCallbackArg::null();
-        let default_out = mi_out_get_default(Some(&mut default_arg));
+        let default_out = mi_out_get_default();
+        let default_arg = OutputCallbackArg::null();
         if !prefix.is_null() {
             unsafe { default_out.invoke(prefix, default_arg) };
         }
@@ -294,11 +261,6 @@ fn mi_vfprintf_thread(
 }
 
 #[inline(never)]
-pub(crate) fn _mi_raw_message(args: fmt::Arguments<'_>) {
-    mi_vfprintf(None, ptr::null_mut(), ptr::null(), args);
-}
-
-#[inline(never)]
 pub(crate) fn _mi_verbose_message(args: fmt::Arguments<'_>) {
     if !option_is_enabled(mi_option_t::mi_option_verbose) {
         return;
@@ -347,23 +309,15 @@ pub(super) fn mi_error_default(err: Errno) {
     }
 }
 
-pub(super) fn mi_options_print_out(out: Option<mi_output_fun>, arg: *mut c_void) {
-    let (out, arg) = if let Some(out) = out {
-        (out, arg)
-    } else {
-        let mut default_arg = OutputCallbackArg::null();
-        let default_out = mi_out_get_default(Some(&mut default_arg));
-        (
-            default_out.raw().unwrap_or(mi_out_buf),
-            default_arg.as_ptr(),
-        )
-    };
+pub(super) fn mi_options_print() {
+    let out = Some(mi_out_get_default().raw().unwrap_or(mi_out_buf));
+    let arg = ptr::null_mut();
 
     let vermajor = MI_MALLOC_VERSION / 10000;
     let verminor = (MI_MALLOC_VERSION % 10000) / 100;
     let verpatch = MI_MALLOC_VERSION % 100;
     _mi_fprintf(
-        Some(out),
+        out,
         arg,
         format_args!("v{vermajor}.{verminor}.{verpatch} (Rust translation)\n"),
     );
@@ -375,7 +329,7 @@ pub(super) fn mi_options_print_out(out: Option<mi_output_fun>, arg: *mut c_void)
         // SAFETY: option names are static ASCII strings from the translated option table.
         let name = unsafe { core::str::from_utf8_unchecked(CStr::from_ptr(desc.name).to_bytes()) };
         _mi_fprintf(
-            Some(out),
+            out,
             arg,
             format_args!(
                 "option '{name}': {value} {}\n",
@@ -389,24 +343,20 @@ pub(super) fn mi_options_print_out(out: Option<mi_output_fun>, arg: *mut c_void)
     }
 
     _mi_fprintf(
-        Some(out),
+        out,
         arg,
         format_args!(
             "debug level : {}\n",
             if cfg!(debug_assertions) { 2 } else { 0 }
         ),
     );
-    _mi_fprintf(Some(out), arg, format_args!("secure level: 0\n"));
-    _mi_fprintf(Some(out), arg, format_args!("mem tracking: false\n"));
+    _mi_fprintf(out, arg, format_args!("secure level: 0\n"));
+    _mi_fprintf(out, arg, format_args!("mem tracking: false\n"));
     if option_get(mi_option_t::mi_option_guarded_sample_rate) != 0 {
-        _mi_fprintf(Some(out), arg, format_args!("guarded build: enabled\n"));
+        _mi_fprintf(out, arg, format_args!("guarded build: enabled\n"));
     } else {
-        _mi_fprintf(Some(out), arg, format_args!("guarded build: disabled\n"));
+        _mi_fprintf(out, arg, format_args!("guarded build: disabled\n"));
     }
-}
-
-pub(super) fn mi_options_print() {
-    mi_options_print_out(None, ptr::null_mut());
 }
 
 /// # Safety
@@ -466,7 +416,12 @@ pub(super) fn configure_error_limits(max_errors: c_long, max_warnings: c_long) {
 }
 
 pub(super) fn add_stderr_output() {
-    mi_add_stderr_output();
+    if !mi_out_default.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    let stderr_out = OutputCallback::new(Some(mi_out_stderr));
+    mi_out_buf_flush(stderr_out);
+    mi_out_default.store(stderr_out.storage_ptr(), Ordering::Release);
 }
 
 #[cfg(all(

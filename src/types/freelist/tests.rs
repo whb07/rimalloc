@@ -69,16 +69,18 @@ fn default_freelist_links_are_raw_pointers() {
         return;
     }
 
-    let keys = [0x1234usize, 0x5678usize];
-    let raw_next = 0x1234_5678usize as *mut crate::types::mi_block_t;
+    let page = core::mem::MaybeUninit::<crate::types::mi_page_t>::zeroed();
+    let first_target = crate::types::mi_block_t::default();
+    let raw_next = ptr::addr_of!(first_target).cast_mut();
     let mut block = crate::types::mi_block_t {
         next: raw_next as usize,
     };
 
-    let decoded = unsafe { crate::internal::mi_block_nextx(ptr::null(), &block, &keys) };
+    let decoded = unsafe { crate::internal::mi_block_next(page.as_ptr(), &block) };
     assert_eq!(decoded, raw_next);
 
-    let replacement = 0x8765_4321usize as *const crate::types::mi_block_t;
-    unsafe { crate::internal::mi_block_set_nextx(ptr::null(), &mut block, replacement, &keys) };
+    let second_target = crate::types::mi_block_t::default();
+    let replacement = ptr::addr_of!(second_target);
+    unsafe { crate::internal::mi_block_set_next(page.as_ptr(), &mut block, replacement) };
     assert_eq!(block.next, replacement as usize);
 }

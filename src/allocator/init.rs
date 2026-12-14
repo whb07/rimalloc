@@ -5,34 +5,30 @@
 mod subproc;
 mod thread;
 mod tls;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-use crate::allocator::options::mi_option_get;
-use crate::allocator::options::{
-    _mi_fputs, _mi_options_post_init, _mi_verbose_message, mi_option_is_enabled,
-    mi_option_t,
-};
+use crate::allocator::options::{mi_option_get, mi_option_is_enabled};
+use crate::allocator::options::{_mi_options_post_init, mi_option_t};
 use crate::allocator::stats::{__mi_stat_increase_mt, mi_stat_count_t, mi_stats_t};
 use crate::atomic::{
     mi_atomic_do_once_enter, mi_atomic_once_s, mi_atomic_once_t, mi_lock_init, mi_lock_t,
 };
 use crate::core_types::{BorrowedSubproc, HeapPtr, SubprocPtr};
 use crate::internal::memid::mi_memid_t;
-use crate::internal::_mi_allocator_init;
 use crate::types::{
     MI_BIN_COUNT, MI_BIN_FULL, MI_BIN_HUGE, MI_MAX_ARENAS, MI_PAGES_DIRECT, mi_heap_t,
     mi_heap_visit_fun, mi_page_queue_t, mi_page_t, mi_random_ctx_t, mi_subproc_id_t, mi_subproc_t,
     mi_theap_t, mi_thread_local_t, mi_threadid_t, mi_tld_t,
 };
 pub(crate) use tls::{
-    _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek, _mi_theap_default,
-    __mi_theap_empty, _mi_theap_default_raw, _mi_thread_is_initialized, MI_THEAP_INITASNULL,
+    __mi_theap_empty, _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek,
+    _mi_theap_default, _mi_thread_is_initialized, MI_THEAP_INITASNULL, mi_theap_main_tls_peek,
+    mi_theap_main_tls_set,
 };
-pub(crate) use tls::{mi_theap_main_tls_peek, mi_theap_main_tls_set};
 
 pub const MI_TLD_INVALID: *mut mi_tld_t = core::ptr::dangling_mut::<mi_tld_t>();
 
@@ -125,7 +121,6 @@ static mut tld_empty: mi_tld_t = mi_tld_t {
         .cast::<mi_subproc_t>(),
     theaps: ptr::null_mut(),
     theaps_lock: mi_lock_t::new(),
-    recurse: false,
     is_in_threadpool: false,
     memid: mi_memid_static(),
 };
@@ -157,7 +152,6 @@ static mut tld_main: mi_tld_t = mi_tld_t {
     subproc: ptr::addr_of_mut!(subproc_main).cast::<mi_subproc_t>(),
     theaps: ptr::addr_of_mut!(theap_main),
     theaps_lock: mi_lock_t::new(),
-    recurse: false,
     is_in_threadpool: false,
     memid: mi_memid_static(),
 };
@@ -470,14 +464,6 @@ unsafe fn mi_subproc_heap_main_raw(subproc: *mut mi_subproc_t) -> *mut mi_heap_t
         .unwrap_or(ptr::null_mut())
 }
 
-/// Convert a possibly null subprocess pointer value into its opaque ID without
-/// dereferencing or validating it. The returned ID conveys no liveness or
-/// dereference permission and is only interpreted by subprocess entrypoints.
-#[inline(never)]
-pub(crate) extern "C" fn _mi_subproc_to_id(subproc: *mut mi_subproc_t) -> mi_subproc_id_t {
-    subproc::to_id(SubprocPtr::new(subproc))
-}
-
 #[inline(never)]
 pub(crate) extern "C" fn _mi_thread_id() -> mi_threadid_t {
     tls::current_thread_id()
@@ -558,15 +544,6 @@ fn mi_heap_main_init() {
     }
 }
 
-/// Returns the address of the process-global main subproc metadata. The raw
-/// pointer carries no dereference permission; its address remains stable for
-/// the process lifetime.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-#[inline(never)]
-pub(crate) extern "C" fn _mi_subproc_main() -> *mut mi_subproc_t {
-    subproc::main_ptr()
-}
-
 pub(crate) unsafe extern "C" fn _mi_theap_default_set(theap: *mut mi_theap_t) {
     unsafe { tls::theap_default_set(theap) };
 }
@@ -599,13 +576,6 @@ pub(crate) extern "C" fn _mi_theap_main_safe() -> *mut mi_theap_t {
 #[inline(never)]
 pub(crate) extern "C" fn _mi_subproc() -> *mut mi_subproc_t {
     subproc::current_ptr()
-}
-
-// SAFETY: this is the crate's unique definition of the C ABI symbol.
-/// Returns an opaque identifier for the process-global main subproc.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-pub extern "C" fn mi_subproc_main() -> mi_subproc_id_t {
-    subproc::main_id()
 }
 
 // SAFETY: this is the crate's unique definition of the C ABI symbol.
@@ -726,17 +696,6 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
         _mi_options_post_init();
         OPTIONS_POST_INIT_STATE.store(2, Ordering::Release);
     }
-    if crate::prim::_mi_is_redirected() {
-        _mi_verbose_message(format_args!("malloc is redirected.\n"));
-    }
-    let mut msg: *const c_char = ptr::null();
-    unsafe { _mi_allocator_init(ptr::addr_of_mut!(msg)) };
-    if !msg.is_null()
-        && (mi_option_is_enabled(mi_option_t::mi_option_verbose)
-            || mi_option_is_enabled(mi_option_t::mi_option_show_errors))
-    {
-        unsafe { _mi_fputs(None, ptr::null_mut(), ptr::null(), msg) };
-    }
     // SAFETY: `mi_process_init_inner()` initialized `theap_main` above.
     unsafe { _mi_reinit_main_random_if_weak() };
     // Registered after initialization: registration may allocate.
@@ -794,7 +753,7 @@ pub unsafe extern "C" fn mi_process_done() {
             || mi_option_is_enabled(mi_option_t::mi_option_verbose)
         {
             crate::allocator::stats::mi_subproc_stats_print_out(
-                mi_subproc_main(),
+                mi_subproc_current(),
                 None,
                 ptr::null_mut(),
             );

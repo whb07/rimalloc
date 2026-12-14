@@ -26,18 +26,13 @@ pub(crate) use ptr::{
     ptr_align_down, ptr_align_up, ptr_exposed_addr, ptr_is_aligned,
 };
 
-pub(crate) use scalar::PageMapIndex;
 pub(crate) use scalar::{
     Alignment, AlignmentOffset, ArenaIndex, BatchLen, Bin, BlockSize, DirectBin, EffectiveSize,
     Errno, GoodSize, HeapSeq, MaybeAlignment, NumaNode, OsPageSize, PaddedSize, PageCapacity,
-    PageMapPrimaryIndex, PageMapSubIndex, PageQueueCount, PageReclaimLimit, PageReclaimOnFree,
-    RequestedSize, ReservedBlockCount, RetireExpire, SliceCount, SliceIndex, StatsBin, ThreadSeq,
-    UsableOut, UsableSize, UsedBlockCount,
+    PageMapIndex, PageMapPrimaryIndex, PageMapSubIndex, PageQueueCount, PageReclaimLimit,
+    PageReclaimOnFree, RequestedSize, ReservedBlockCount, RetireExpire, SliceCount, SliceIndex,
+    StatsBin, ThreadSeq, UsableOut, UsableSize, UsedBlockCount,
 };
-#[cfg(test)]
-pub(crate) use scalar::Heartbeat;
-#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
-pub(crate) use scalar::SubprocSeq;
 
 #[cfg(any(
     test,
@@ -86,11 +81,7 @@ pub(crate) use freelist_wrappers::{
 pub(crate) use free_actions::LocalFreeMode;
 
 #[cfg(feature = "guarded")]
-pub(crate) use crate::internal::guarded::{GuardedConfig, GuardedDecision};
-#[cfg(all(test, feature = "guarded"))]
-pub(crate) use crate::internal::guarded::{
-    GuardedSampleCount, GuardedSampleRate, GuardedSizeMax, GuardedSizeMin,
-};
+pub(crate) use crate::internal::guarded::GuardedConfig;
 
 pub(crate) use page_queues::{
     FullPageQueue, FullQueue, HugePageQueue, NormalPageQueue, NormalQueue, QueuedPage,

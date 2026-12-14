@@ -20,32 +20,6 @@ impl MemKindCode {
     pub(crate) const ARENA: Self = Self(7);
 }
 
-/// A typed interpretation of a MemKindCode.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum MemKind {
-    None,
-    External,
-    Static,
-    Meta,
-    Os,
-    Arena,
-    Unknown(MemKindCode),
-}
-
-impl From<MemKindCode> for MemKind {
-    fn from(code: MemKindCode) -> Self {
-        match code {
-            MemKindCode::NONE => Self::None,
-            MemKindCode::EXTERNAL => Self::External,
-            MemKindCode::STATIC => Self::Static,
-            MemKindCode::META => Self::Meta,
-            MemKindCode::OS => Self::Os,
-            MemKindCode::ARENA => Self::Arena,
-            _ => Self::Unknown(code),
-        }
-    }
-}
-
 pub(crate) enum AnyMem {}
 pub(crate) enum NoneMem {}
 #[cfg(any(test, mi_pal = "hooks"))]
@@ -81,17 +55,17 @@ pub(crate) enum MemIdView {
 impl MemId<AnyMem> {
     pub(crate) fn view(raw: crate::internal::memid::mi_memid_t) -> MemIdView {
         let code = MemKindCode(raw.memkind as i32);
-        match MemKind::from(code) {
-            MemKind::None => MemIdView::None,
-            MemKind::External => {
+        match code {
+            MemKindCode::NONE => MemIdView::None,
+            MemKindCode::EXTERNAL => {
                 let os = unsafe { raw.mem.os };
                 MemIdView::External(ExternalMemId {
                     base: OsMemPtr::new(os.base),
                     size: ReservedBytes::new(os.size),
                 })
             }
-            MemKind::Static => MemIdView::Static,
-            MemKind::Meta => {
+            MemKindCode::STATIC => MemIdView::Static,
+            MemKindCode::META => {
                 let m = unsafe { raw.mem.meta };
                 let Some(block_count) = core::num::NonZeroU32::new(m.block_count) else {
                     return MemIdView::Unknown(code);
@@ -105,7 +79,7 @@ impl MemId<AnyMem> {
                     block_count,
                 })
             }
-            MemKind::Os => {
+            MemKindCode::OS => {
                 let os = unsafe { raw.mem.os };
                 MemIdView::Os(OsMemId {
                     base: OsMemPtr::new(os.base),
@@ -115,7 +89,7 @@ impl MemId<AnyMem> {
                     pinned: Pinned(raw.is_pinned),
                 })
             }
-            MemKind::Arena => {
+            MemKindCode::ARENA => {
                 let a = unsafe { raw.mem.arena };
                 let Some(arena) = ArenaPtr::new(a.arena) else {
                     return MemIdView::Unknown(code);
@@ -125,7 +99,7 @@ impl MemId<AnyMem> {
                 };
                 MemIdView::Arena(ArenaMemId { arena, range })
             }
-            MemKind::Unknown(c) => MemIdView::Unknown(c),
+            _ => MemIdView::Unknown(code),
         }
     }
 }
@@ -143,7 +117,7 @@ impl MemId<NoneMem> {
                 is_pinned: false,
                 initially_committed: false,
                 initially_zero: false,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_NONE as _,
+                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_NONE,
             },
             _kind: PhantomData,
         }
@@ -163,7 +137,7 @@ impl MemId<StaticMem> {
                 is_pinned: false,
                 initially_committed: false,
                 initially_zero: false,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_STATIC as _,
+                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_STATIC,
             },
             _kind: PhantomData,
         }
@@ -216,7 +190,7 @@ impl MemId<ExternalMem> {
                 is_pinned: pinned.0,
                 initially_committed: committed.0,
                 initially_zero: zero.0,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_EXTERNAL as _,
+                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_EXTERNAL,
             },
             _kind: PhantomData,
         }
@@ -243,7 +217,7 @@ impl MemId<ArenaMem> {
                 is_pinned: pinned.0,
                 initially_committed: committed.0,
                 initially_zero: zero.0,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA as _,
+                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA,
             },
             _kind: PhantomData,
         }
@@ -268,7 +242,7 @@ impl MemId<MetaMem> {
                 is_pinned: true,
                 initially_committed: true,
                 initially_zero: true,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_META as _,
+                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_META,
             },
             _kind: PhantomData,
         }

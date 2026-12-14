@@ -6,43 +6,21 @@ use super::constants::{
     mi_block_visit_fun, mi_claim_fun_t, mi_heap_area_t, mi_heap_visit_fun, mi_output_fun,
 };
 
-/// Opaque callback argument passed back to C callback trampolines.
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(crate) struct CallbackArg(*mut c_void);
-
-impl CallbackArg {
-    #[inline(always)]
-    pub(crate) const fn null() -> Self {
-        Self(core::ptr::null_mut())
-    }
-
-    #[inline(always)]
-    pub(crate) const fn from_raw(arg: *mut c_void) -> Self {
-        Self(arg)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn as_ptr(self) -> *mut c_void {
-        self.0
-    }
-}
-
 macro_rules! callback_arg_wrapper {
     ($name:ident) => {
         #[repr(transparent)]
         #[derive(Clone, Copy)]
-        pub(crate) struct $name(CallbackArg);
+        pub(crate) struct $name(*mut c_void);
 
         impl $name {
             #[inline(always)]
             pub(crate) const fn from_raw(arg: *mut c_void) -> Self {
-                Self(CallbackArg::from_raw(arg))
+                Self(arg)
             }
 
             #[inline(always)]
             pub(crate) const fn as_ptr(self) -> *mut c_void {
-                self.0.as_ptr()
+                self.0
             }
         }
     };
@@ -55,7 +33,7 @@ callback_arg_wrapper!(BlockVisitCallbackArg);
 impl OutputCallbackArg {
     #[inline(always)]
     pub(crate) const fn null() -> Self {
-        Self(CallbackArg::null())
+        Self(core::ptr::null_mut())
     }
 }
 
@@ -88,16 +66,7 @@ impl OutputCallback {
     pub(crate) const fn none() -> Self {
         Self(None)
     }
-}
 
-impl HeapVisitCallback {
-    #[inline(always)]
-    pub(crate) const fn is_some(self) -> bool {
-        self.0.is_some()
-    }
-}
-
-impl OutputCallback {
     #[inline(always)]
     pub(crate) fn storage_ptr(self) -> *mut c_void {
         match self.raw() {
@@ -125,6 +94,11 @@ impl OutputCallback {
 }
 
 impl HeapVisitCallback {
+    #[inline(always)]
+    pub(crate) const fn is_some(self) -> bool {
+        self.0.is_some()
+    }
+
     #[inline(always)]
     pub(crate) unsafe fn invoke(self, heap: HeapPtr, arg: HeapVisitCallbackArg) -> bool {
         match self.raw() {

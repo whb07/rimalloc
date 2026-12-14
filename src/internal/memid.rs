@@ -75,11 +75,8 @@ pub struct mi_memid_t {
 
 #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline]
-pub fn mi_memid_is_os(memid: mi_memid_t) -> bool {
-    matches!(
-        crate::core_types::MemId::view(memid),
-        crate::core_types::MemIdView::Os(_)
-    )
+pub const fn mi_memid_is_os(memid: mi_memid_t) -> bool {
+    matches!(memid.memkind, mi_memkind_t::MI_MEM_OS)
 }
 
 /// Returns the inert memid sentinel.

@@ -4,20 +4,6 @@ use core::mem::MaybeUninit;
 use core::ptr;
 
 #[test]
-fn memkind_code_maps_known_and_unknown_values() {
-    assert_eq!(MemKind::from(MemKindCode::NONE), MemKind::None);
-    assert_eq!(MemKind::from(MemKindCode::EXTERNAL), MemKind::External);
-    assert_eq!(MemKind::from(MemKindCode::STATIC), MemKind::Static);
-    assert_eq!(MemKind::from(MemKindCode::META), MemKind::Meta);
-    assert_eq!(MemKind::from(MemKindCode::OS), MemKind::Os);
-    assert_eq!(MemKind::from(MemKindCode::ARENA), MemKind::Arena);
-    assert_eq!(
-        MemKind::from(MemKindCode(99)),
-        MemKind::Unknown(MemKindCode(99))
-    );
-}
-
-#[test]
 fn os_memid_round_trips_through_view() {
     let mut byte = 0u8;
     let base = unsafe { OsMemPtr::new_unchecked((&mut byte as *mut u8).cast::<c_void>()) };
@@ -108,7 +94,7 @@ fn memid_view_returns_unknown_for_null_meta_or_arena_union_pointers() {
         is_pinned: true,
         initially_committed: true,
         initially_zero: true,
-        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_META as _,
+        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_META,
     };
     let MemIdView::Unknown(code) = MemId::<AnyMem>::view(null_meta) else {
         panic!("expected unknown view for null meta page");
@@ -126,7 +112,7 @@ fn memid_view_returns_unknown_for_null_meta_or_arena_union_pointers() {
         is_pinned: false,
         initially_committed: false,
         initially_zero: false,
-        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA as _,
+        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA,
     };
     let MemIdView::Unknown(code) = MemId::<AnyMem>::view(null_arena) else {
         panic!("expected unknown view for null arena pointer");
@@ -150,7 +136,7 @@ fn memid_view_returns_unknown_for_invalid_arena_slice_range() {
         is_pinned: false,
         initially_committed: false,
         initially_zero: false,
-        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA as _,
+        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA,
     };
     let MemIdView::Unknown(code) = MemId::<AnyMem>::view(zero_count) else {
         panic!("expected unknown view for zero arena slice count");
@@ -168,7 +154,7 @@ fn memid_view_returns_unknown_for_invalid_arena_slice_range() {
         is_pinned: false,
         initially_committed: false,
         initially_zero: false,
-        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA as _,
+        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA,
     };
     let MemIdView::Unknown(code) = MemId::<AnyMem>::view(overflow) else {
         panic!("expected unknown view for overflowing arena slice range");

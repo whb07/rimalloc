@@ -13,7 +13,6 @@
 #else
 #  define VALGRIND_MALLOCLIKE_BLOCK(p, size, rzB, is_zeroed) ((void)0)
 #  define VALGRIND_FREELIKE_BLOCK(p, rzB) ((void)0)
-#  define VALGRIND_RESIZEINPLACE_BLOCK(p, old_size, new_size, rzB) ((void)0)
 #  define VALGRIND_MAKE_MEM_DEFINED(p, size) ((void)0)
 #  define VALGRIND_MAKE_MEM_UNDEFINED(p, size) ((void)0)
 #  define VALGRIND_MAKE_MEM_NOACCESS(p, size) ((void)0)

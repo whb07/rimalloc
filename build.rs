@@ -339,10 +339,9 @@ fn main() {
     // Never export libc or C++ allocator symbols in default Rust `rlib` builds,
     // or when running under a compiler sanitizer runtime (`mi_sanitizer_runtime`),
     // where partial C++ / libc symbol exports would split allocations across heaps.
-    let export_libc_aliases =
-        !hooks && !apple && target_os != "windows" && !sanitizer_runtime && interpose;
-    let export_cxx_aliases =
-        !hooks && !apple && target_os != "windows" && !sanitizer_runtime && cxx_overrides;
+    let unix_alias_target = !hooks && !apple && target_os != "windows" && !sanitizer_runtime;
+    let export_libc_aliases = unix_alias_target && interpose;
+    let export_cxx_aliases = unix_alias_target && cxx_overrides;
     let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let export_msvc_aliases = !hooks
         && target_os == "windows"
@@ -387,7 +386,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AR");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rustc-check-cfg=cfg(mi_c_malloc_fast)");
-    println!("cargo:rustc-check-cfg=cfg(mi_cxx_shim_linked)");
     println!("cargo:rustc-check-cfg=cfg(mi_osx_interpose)");
     println!("cargo:rustc-check-cfg=cfg(mi_export_libc_aliases)");
     println!("cargo:rustc-check-cfg=cfg(mi_export_msvc_aliases)");
@@ -399,9 +397,8 @@ fn main() {
         println!("cargo:rustc-cfg=mi_pal=\"hooks\"");
     }
 
-    let cxx_shim_linked = cxx_overrides && !apple && !sanitizer_runtime && target_os != "windows";
-    if cxx_shim_linked {
-        println!("cargo:rustc-cfg=mi_cxx_shim_linked");
+    if export_cxx_aliases {
+        println!("cargo:rustc-cfg=mi_export_cxx_aliases");
         compile_cxx_new_shim(default_fast_override);
     }
     if matches!(target_os.as_str(), "linux" | "android" | "freebsd") && c_abi {
@@ -422,9 +419,6 @@ fn main() {
     }
     if export_msvc_aliases {
         println!("cargo:rustc-cfg=mi_export_msvc_aliases");
-    }
-    if export_cxx_aliases {
-        println!("cargo:rustc-cfg=mi_export_cxx_aliases");
     }
 
     // The crate that builds the C artifact defines the panic handler unless

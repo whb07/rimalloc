@@ -275,19 +275,3 @@ pub(crate) unsafe extern "C" fn _mi_meta_free(p: *mut c_void, size: usize, memid
         }
     }
 }
-
-/// # Safety
-///
-/// `p` may be any pointer-sized value. The meta-page list must not be
-/// concurrently destroyed while the lookup runs.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_meta_is_meta_page(p: *mut c_void) -> bool {
-    let mut mpage = mi_meta_page_list_head();
-    while !mpage.is_null() {
-        if mpage.cast::<c_void>() == p {
-            return true;
-        }
-        mpage = unsafe { mi_meta_page_next(mpage) };
-    }
-    false
-}

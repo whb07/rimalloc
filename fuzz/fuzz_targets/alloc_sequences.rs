@@ -1,42 +1,39 @@
-use core::ffi::c_void;
-use core::ptr;
+use core::alloc::Layout;
+use core::ptr::NonNull;
 use std::env;
 use std::fs;
-use std::os::raw::c_long;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use rimalloc::StatsSnapshot;
-use rimalloc::raw::mimalloc::*;
+use rimalloc::{Config, Heap, Rimalloc, Stats};
 
 const MAX_BLOCKS: usize = 64;
 const MAX_TRACKED_SIZE: usize = 1 << 20;
 
 #[derive(Clone, Copy)]
 struct Block {
-    ptr: *mut c_void,
-    len: usize,
-    alignment: Option<usize>,
+    ptr: NonNull<u8>,
+    layout: Layout,
     pattern: u8,
     heap_owned: bool,
 }
 
 impl Block {
-    unsafe fn assert_invariants(self, heap: *mut mi_heap_t) {
-        assert!(!self.ptr.is_null());
-        assert!(unsafe { mi_usable_size(self.ptr) } >= self.len);
-        if let Some(alignment) = self.alignment {
-            assert_eq!(self.ptr as usize % alignment, 0);
-        }
+    unsafe fn assert_invariants(self, heap: &Heap) {
+        assert!(unsafe { Rimalloc.usable_size(self.ptr) } >= self.layout.size());
+        assert_eq!(self.ptr.as_ptr() as usize % self.layout.align(), 0);
         if self.heap_owned {
-            assert!(unsafe { mi_heap_contains(heap, self.ptr) });
+            assert!(heap.owns(self.ptr.as_ptr()));
+        } else {
+            assert!(Rimalloc.owns(self.ptr.as_ptr()));
         }
-        let bytes = unsafe { core::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) };
+        let bytes = unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size()) };
         assert!(bytes.iter().all(|byte| *byte == self.pattern));
     }
 
     unsafe fn fill(self) {
-        let bytes = unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<u8>(), self.len) };
+        let bytes =
+            unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) };
         bytes.fill(self.pattern);
     }
 }
@@ -59,17 +56,17 @@ impl<'a> Program<'a> {
 
     fn size(&mut self) -> usize {
         match self.next().unwrap_or(0) % 9 {
-            0 => 0,
-            1 => 1,
-            2 => 8,
-            3 => 64,
+            0 => 1,
+            1 => 8,
+            2 => 64,
+            3 => 256,
             4 => 4096,
             5 => 65_536,
             6 => MAX_TRACKED_SIZE,
             _ => {
                 let lo = self.next().unwrap_or(0) as usize;
                 let hi = self.next().unwrap_or(0) as usize;
-                ((hi << 8) | lo) % MAX_TRACKED_SIZE
+                (((hi << 8) | lo) % MAX_TRACKED_SIZE).max(1)
             }
         }
     }
@@ -87,67 +84,56 @@ impl<'a> Program<'a> {
     }
 }
 
-struct ShowErrorsGuard(c_long);
+struct ShowErrorsGuard(bool);
 
 impl ShowErrorsGuard {
-    unsafe fn disabled() -> Self {
-        let option = mi_option_t::mi_option_show_errors;
-        let previous = unsafe { mi_option_get(option) };
-        unsafe { mi_option_set(option, 0) };
+    fn disabled() -> Self {
+        let previous = Config::show_errors();
+        Config::set_show_errors(false);
         Self(previous)
     }
 }
 
 impl Drop for ShowErrorsGuard {
     fn drop(&mut self) {
-        unsafe { mi_option_set(mi_option_t::mi_option_show_errors, self.0) };
+        Config::set_show_errors(self.0);
     }
 }
 
 struct Harness {
-    heap: *mut mi_heap_t,
+    heap: Heap,
     blocks: Vec<Block>,
     pattern: u8,
 }
 
 impl Harness {
-    unsafe fn new() -> Option<Self> {
-        let heap = unsafe { mi_heap_new() };
-        if heap.is_null() {
-            None
-        } else {
-            Some(Self {
-                heap,
-                blocks: Vec::new(),
-                pattern: 1,
-            })
-        }
+    fn new() -> Option<Self> {
+        Some(Self {
+            heap: Heap::new().ok()?,
+            blocks: Vec::new(),
+            pattern: 1,
+        })
     }
 
     unsafe fn push(&mut self, block: Block) {
         unsafe { block.fill() };
-        unsafe { block.assert_invariants(self.heap) };
+        unsafe { block.assert_invariants(&self.heap) };
         self.blocks.push(block);
     }
 
-    unsafe fn allocate(
-        &mut self,
-        ptr: *mut c_void,
-        len: usize,
-        alignment: Option<usize>,
-        heap_owned: bool,
-    ) {
-        if ptr.is_null() || self.blocks.len() >= MAX_BLOCKS {
-            if !ptr.is_null() {
-                unsafe { mi_free(ptr) };
+    unsafe fn track(&mut self, ptr: NonNull<u8>, layout: Layout, heap_owned: bool) {
+        if self.blocks.len() >= MAX_BLOCKS {
+            if heap_owned {
+                unsafe { self.heap.deallocate(ptr, layout) };
+            } else {
+                unsafe { Rimalloc.deallocate(ptr, layout) };
             }
             return;
         }
         unsafe {
             self.push(Block {
                 ptr,
-                len,
-                alignment,
+                layout,
                 pattern: self.pattern,
                 heap_owned,
             })
@@ -156,143 +142,151 @@ impl Harness {
 
     unsafe fn assert_all(&self) {
         for &block in &self.blocks {
-            unsafe { block.assert_invariants(self.heap) };
+            unsafe { block.assert_invariants(&self.heap) };
         }
-        assert!(StatsSnapshot::capture().is_ok());
+        let stats = Stats::capture();
+        assert!(stats.peak_committed_bytes >= stats.committed_bytes);
     }
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
         for block in self.blocks.drain(..) {
-            unsafe { mi_free(block.ptr) };
+            if block.heap_owned {
+                unsafe { self.heap.deallocate(block.ptr, block.layout) };
+            } else {
+                unsafe { Rimalloc.deallocate(block.ptr, block.layout) };
+            }
         }
-        unsafe { mi_heap_delete(self.heap) };
     }
 }
 
-unsafe fn assert_zeroed(ptr: *mut c_void, len: usize) {
-    let bytes = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+unsafe fn assert_zeroed(ptr: NonNull<u8>, len: usize) {
+    let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
     assert!(bytes.iter().all(|byte| *byte == 0));
 }
 
 unsafe fn run_input(input: &[u8]) {
-    let _quiet_expected_errors = unsafe { ShowErrorsGuard::disabled() };
-    let Some(mut harness) = (unsafe { Harness::new() }) else {
+    let _quiet_expected_errors = ShowErrorsGuard::disabled();
+    let Some(mut harness) = Harness::new() else {
         return;
     };
     let mut program = Program::new(input);
 
     while let Some(op) = program.next() {
         harness.pattern = harness.pattern.wrapping_add(1).max(1);
-        match op % 15 {
+        match op % 12 {
             0 => {
-                let len = program.size();
-                let ptr = unsafe { mi_malloc(len) };
-                unsafe { harness.allocate(ptr, len, None, false) };
+                let layout = Layout::from_size_align(program.size(), 8).unwrap();
+                if let Ok(slice) = Rimalloc.allocate(layout) {
+                    unsafe { harness.track(slice.cast(), layout, false) };
+                }
             }
             1 => {
-                let len = program.size();
-                let ptr = unsafe { mi_zalloc(len) };
-                if !ptr.is_null() {
-                    unsafe { assert_zeroed(ptr, len) };
+                let layout = Layout::from_size_align(program.size(), 8).unwrap();
+                if let Ok(slice) = Rimalloc.allocate_zeroed(layout) {
+                    unsafe { assert_zeroed(slice.cast(), layout.size()) };
+                    unsafe { harness.track(slice.cast(), layout, false) };
                 }
-                unsafe { harness.allocate(ptr, len, None, false) };
             }
             2 => {
-                let count = program.size().min(4096);
-                let size = program.size().min(4096);
-                let ptr = unsafe { mi_calloc(count, size) };
-                if let Some(len) = count.checked_mul(size) {
-                    if !ptr.is_null() {
-                        unsafe { assert_zeroed(ptr, len) };
-                    }
-                    unsafe { harness.allocate(ptr, len, None, false) };
-                } else {
-                    assert!(ptr.is_null());
+                let layout = Layout::from_size_align(program.size(), program.alignment()).unwrap();
+                if let Ok(slice) = Rimalloc.allocate(layout) {
+                    unsafe { harness.track(slice.cast(), layout, false) };
                 }
             }
             3 => {
-                let len = program.size();
-                let alignment = program.alignment();
-                let ptr = unsafe { mi_malloc_aligned(len, alignment) };
-                unsafe { harness.allocate(ptr, len, Some(alignment), false) };
+                let layout = Layout::from_size_align(program.size(), 8).unwrap();
+                if let Ok(slice) = harness.heap.allocate(layout) {
+                    unsafe { harness.track(slice.cast(), layout, true) };
+                }
             }
             4 => {
-                let len = program.size();
-                let ptr = unsafe { mi_heap_malloc(harness.heap, len) };
-                unsafe { harness.allocate(ptr, len, None, true) };
+                let layout = Layout::from_size_align(program.size(), program.alignment()).unwrap();
+                if let Ok(slice) = harness.heap.allocate_zeroed(layout) {
+                    unsafe { assert_zeroed(slice.cast(), layout.size()) };
+                    unsafe { harness.track(slice.cast(), layout, true) };
+                }
             }
             5 => {
-                let len = program.size();
-                let alignment = program.alignment();
-                let ptr = unsafe { mi_heap_malloc_aligned(harness.heap, len, alignment) };
-                unsafe { harness.allocate(ptr, len, Some(alignment), true) };
-            }
-            6 => {
                 if let Some(index) = program.index(harness.blocks.len()) {
                     let block = harness.blocks.swap_remove(index);
-                    unsafe { block.assert_invariants(harness.heap) };
-                    unsafe { mi_free(block.ptr) };
-                }
-            }
-            7 | 8 => {
-                if let Some(index) = program.index(harness.blocks.len()) {
-                    let block = harness.blocks.swap_remove(index);
-                    if block.alignment.is_some() {
-                        harness.blocks.push(block);
-                        continue;
-                    }
-                    let old_len = block.len;
-                    let new_len = program.size();
-                    unsafe { block.assert_invariants(harness.heap) };
-                    let ptr = if op % 15 == 7 {
-                        unsafe { mi_realloc(block.ptr, new_len) }
+                    unsafe { block.assert_invariants(&harness.heap) };
+                    if block.heap_owned {
+                        unsafe { harness.heap.deallocate(block.ptr, block.layout) };
                     } else {
-                        unsafe { mi_rezalloc(block.ptr, new_len) }
-                    };
-                    if ptr.is_null() {
-                        harness.blocks.push(block);
-                        continue;
+                        unsafe { Rimalloc.deallocate(block.ptr, block.layout) };
                     }
-                    let preserved = old_len.min(new_len);
-                    let bytes = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), preserved) };
-                    assert!(bytes.iter().all(|byte| *byte == block.pattern));
-                    unsafe { harness.allocate(ptr, new_len, None, false) };
                 }
             }
-            9 => {
-                unsafe { mi_collect(false) };
+            6 | 7 => {
+                if let Some(index) = program.index(harness.blocks.len()) {
+                    let block = harness.blocks.swap_remove(index);
+                    unsafe { block.assert_invariants(&harness.heap) };
+                    let old_len = block.layout.size();
+                    let new_len = program.size();
+                    let new_layout =
+                        Layout::from_size_align(new_len, block.layout.align()).unwrap();
+                    let res = if new_len >= old_len {
+                        if op % 12 == 6 {
+                            if block.heap_owned {
+                                unsafe { harness.heap.grow(block.ptr, block.layout, new_layout) }
+                            } else {
+                                unsafe { Rimalloc.grow(block.ptr, block.layout, new_layout) }
+                            }
+                        } else if block.heap_owned {
+                            unsafe {
+                                harness
+                                    .heap
+                                    .grow_zeroed(block.ptr, block.layout, new_layout)
+                            }
+                        } else {
+                            unsafe { Rimalloc.grow_zeroed(block.ptr, block.layout, new_layout) }
+                        }
+                    } else if block.heap_owned {
+                        unsafe { harness.heap.shrink(block.ptr, block.layout, new_layout) }
+                    } else {
+                        unsafe { Rimalloc.shrink(block.ptr, block.layout, new_layout) }
+                    };
+                    let Ok(slice) = res else {
+                        harness.blocks.push(block);
+                        continue;
+                    };
+                    let preserved = old_len.min(new_len);
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), preserved)
+                    };
+                    assert!(bytes.iter().all(|byte| *byte == block.pattern));
+                    unsafe { harness.track(slice.cast(), new_layout, block.heap_owned) };
+                }
+            }
+            8 => {
+                Rimalloc.collect(false);
                 unsafe { harness.assert_all() };
             }
-            10 => {
-                let len = program.size();
-                let ptr = unsafe { mi_realloc(ptr::null_mut(), len) };
-                if !ptr.is_null() {
-                    assert!(unsafe { mi_usable_size(ptr) } >= len);
-                    unsafe { mi_free(ptr) };
-                }
-            }
-            11 => {
-                unsafe { mi_free(ptr::null_mut()) };
-                assert!(unsafe { mi_mallocn(usize::MAX, 2) }.is_null());
-                assert!(unsafe { mi_calloc(usize::MAX, 2) }.is_null());
-            }
-            12 => {
+            9 => {
                 if let Some(index) = program.index(harness.blocks.len()) {
                     let block = harness.blocks.swap_remove(index);
-                    unsafe { block.assert_invariants(harness.heap) };
-                    let addr = block.ptr as usize;
-                    thread::spawn(move || unsafe { mi_free(addr as *mut c_void) })
+                    if block.heap_owned {
+                        harness.blocks.push(block);
+                    } else {
+                        unsafe { block.assert_invariants(&harness.heap) };
+                        let addr = block.ptr.as_ptr() as usize;
+                        let layout = block.layout;
+                        thread::spawn(move || unsafe {
+                            Rimalloc.deallocate(NonNull::new_unchecked(addr as *mut u8), layout);
+                        })
                         .join()
                         .expect("cross-thread free worker");
+                    }
                 }
             }
-            13 => {
-                assert!(StatsSnapshot::capture().is_ok());
+            10 => {
+                let stats = Stats::capture();
+                assert!(stats.peak_reserved_bytes >= stats.reserved_bytes);
             }
             _ => {
-                unsafe { mi_heap_collect(harness.heap, false) };
+                harness.heap.collect(false);
                 unsafe { harness.assert_all() };
             }
         }

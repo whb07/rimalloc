@@ -1,40 +1,31 @@
+use core::alloc::Layout;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use rimalloc::raw::{
-    MI_STAT_VERSION, mi_free, mi_malloc, mi_process_init, mi_stats_get, mi_stats_t,
-};
-
-fn initialized_stats() -> mi_stats_t {
-    mi_stats_t {
-        size: core::mem::size_of::<mi_stats_t>(),
-        version: MI_STAT_VERSION,
-        ..Default::default()
-    }
-}
+use rimalloc::{Rimalloc, Stats};
 
 fn prewarm_allocator_state() {
     for size in [1usize, 32, 64, 128, 1024, 4096, 64 * 1024, 1024 * 1024] {
-        let p = unsafe { mi_malloc(size) };
-        assert!(!p.is_null());
-        unsafe { mi_free(p) };
+        let layout = Layout::from_size_align(size, 8).unwrap();
+        let slice = Rimalloc.allocate(layout).expect("warmup alloc");
+        // SAFETY: live allocation matching `layout`.
+        unsafe { Rimalloc.deallocate(slice.cast(), layout) };
     }
 
-    let worker = thread::spawn(|| unsafe {
-        let p = mi_malloc(128);
-        assert!(!p.is_null());
-        mi_free(p);
+    let worker = thread::spawn(|| {
+        let layout = Layout::from_size_align(128, 8).unwrap();
+        let slice = Rimalloc.allocate(layout).expect("worker warmup");
+        // SAFETY: live allocation matching `layout`.
+        unsafe { Rimalloc.deallocate(slice.cast(), layout) };
     });
     worker.join().unwrap();
 }
 
 #[test]
 fn joined_worker_threads_return_current_thread_stats_to_main() {
-    unsafe { mi_process_init() };
     prewarm_allocator_state();
 
-    let mut before = initialized_stats();
-    assert!(unsafe { mi_stats_get(&mut before) });
+    let before = Stats::capture();
 
     const THREADS: usize = 64;
     let barrier = Arc::new(Barrier::new(THREADS));
@@ -42,11 +33,12 @@ fn joined_worker_threads_return_current_thread_stats_to_main() {
 
     for i in 0..THREADS {
         let barrier = Arc::clone(&barrier);
-        workers.push(thread::spawn(move || unsafe {
-            let p = mi_malloc(32 + (i % 17));
-            assert!(!p.is_null());
+        workers.push(thread::spawn(move || {
+            let layout = Layout::from_size_align(32 + (i % 17), 8).unwrap();
+            let slice = Rimalloc.allocate(layout).expect("worker alloc");
             barrier.wait();
-            mi_free(p);
+            // SAFETY: live allocation matching `layout`.
+            unsafe { Rimalloc.deallocate(slice.cast(), layout) };
         }));
     }
 
@@ -54,7 +46,6 @@ fn joined_worker_threads_return_current_thread_stats_to_main() {
         worker.join().unwrap();
     }
 
-    let mut stats = initialized_stats();
-    assert!(unsafe { mi_stats_get(&mut stats) });
-    assert_eq!(stats.threads.current, before.threads.current);
+    let stats = Stats::capture();
+    assert_eq!(stats.active_threads, before.active_threads);
 }

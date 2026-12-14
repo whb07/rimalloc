@@ -1,229 +1,128 @@
 # rimalloc
 
-Mechanical Rust translation foundation for mimalloc 3.3.2.
+Fast, `no_std`, zero-dependency Rust allocator with a kernel-ready freestanding
+backend and an optional sealed C/interposition library (`rimalloc-capi`).
 
-Use this crate in one of three ways:
+## Highlights
 
-1. as a Rust global allocator,
-2. through safe Rust-owned byte, heap, stats, and options wrappers,
-3. as an explicit mimalloc-compatible C ABI/interposition artifact.
+- **Minimalist Rust API (5 types):** `Rimalloc`, `Heap`, `Stats`, `Config`,
+  `AllocError`. Zero runtime `[dependencies]`.
+- **Zero-export Rust core `rlib`:** A default `rimalloc` Rust library exports
+  **0** unmangled C, libc, or C++ symbols.
+- **Sealed 14-symbol C API (`include/rimalloc.h`):** Built explicitly via
+  `rimalloc-capi`, with strict ELF `--version-script` and Mach-O
+  `-exported_symbols_list` allowlists.
+- **Drop-in C/C++ interposition:** `LD_PRELOAD` on Linux and
+  `DYLD_INSERT_LIBRARIES` / default malloc zone on macOS via
+  `rimalloc-capi --features interpose`.
+- **Kernel-ready freestanding backend (`rimalloc::hooks`):** IRQ/preemption-safe
+  `lock_enter`/`lock_exit`, configurable arenas down to 2 MiB, opt-in
+  `os_decommit`/`os_commit`, lock-free `try_alloc_atomic`, and a bare-metal
+  AArch64 kernel test booted in QEMU.
 
-The crate also exposes a raw C-shaped Rust facade for low-level integration, but
-that surface is unsafe and unstable as a Rust path API.
-
-The default library build produces:
-
-- an `rlib` for Rust integration, tests, benchmarks, and examples.
-
-The C artifacts (a shared and a static library) are built by a separate crate
-of this repository, `capi`, so that the library itself stays an ordinary Rust
-dependency:
-
-```sh
-cargo build -p rimalloc-capi --release --features interpose
-```
-
-This writes `librimalloc.so` (`.dylib` on macOS) and `librimalloc.a` to
-`target/release`.
-
-## Choose a Path
+## Usage
 
 ### 1. Rust Global Allocator
 
-Use `MiMalloc` when you want Rust standard-library allocations in the process to
-go through this allocator:
-
 ```rust
-use rimalloc::MiMalloc;
+use rimalloc::Rimalloc;
 
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: Rimalloc = Rimalloc;
 ```
 
-### 2. Safe Rust Owned Bytes, Heaps, Stats, and Options
-
-Use the safe facade when you want Rust-native ownership and typed errors instead
-of C null/error conventions:
+### 2. Direct Allocation, Isolated Heaps, Stats, and Config
 
 ```rust
 use core::alloc::Layout;
-use rimalloc::{Allocation, GlobalOptions, Heap, OptionKey, StatsSnapshot};
+use rimalloc::{Config, Heap, Rimalloc, Stats};
 
 let layout = Layout::from_size_align(128, 16).unwrap();
-let allocation = Allocation::zeroed(layout).unwrap();
-assert_eq!(allocation.len(), 128);
+let block = Rimalloc.allocate_zeroed(layout).unwrap();
+assert!(Rimalloc.owns(block.as_ptr().cast::<u8>()));
+unsafe { Rimalloc.deallocate(block.cast(), layout) };
 
+// Isolated heap: dropping `heap` bulk-frees all surviving allocations at once.
 let heap = Heap::new().unwrap();
-let heap_allocation = heap.allocate_zeroed(Layout::from_size_align(64, 16).unwrap()).unwrap();
-assert_eq!(heap_allocation.len(), 64);
+let _tmp = heap.allocate_zeroed(layout).unwrap();
+drop(heap);
 
-let _max_warnings = GlobalOptions::get(OptionKey::MaxWarnings);
-let _stats = StatsSnapshot::capture().unwrap();
+let _purge_ms = Config::purge_delay_ms();
+let stats = Stats::capture();
+assert!(stats.peak_committed_bytes >= stats.committed_bytes);
 ```
 
-The safe API intentionally owns bytes, not arbitrary Rust objects. Object
-ownership APIs such as `MiBox<T>` are deferred until construction failure,
-destructor behavior, panic behavior, heap ownership, and threading traits have a
-separate design.
+### 3. Bare-Metal / Kernel Embedder (`target_os = "none"` or `--cfg mi_pal="hooks"`)
 
-### 3. C ABI Artifact and Interposition
+On freestanding targets, `rimalloc` exposes `rimalloc::hooks` and
+`rimalloc::set_platform!`. Implement `hooks::Platform` (per-CPU/thread context,
+optional `os_alloc`/`os_free`/`os_decommit`/`os_commit`, `lock_enter`/`lock_exit`
+for IRQ/preemption masking, and `MIN_ARENA_SIZE` down to 2 MiB), register it
+with `set_platform!`, and donate memory with `hooks::add_region` (or supply
+`os_alloc`). Use `Rimalloc::try_alloc_atomic` / `hooks::try_alloc_atomic` for
+lock-free allocations inside IRQ or atomic contexts.
 
-Use the opt-in C ABI artifact when you need mimalloc-compatible dynamic symbols
-or `LD_PRELOAD`/malloc-family interposition:
+See `tests/bare_metal_kernel/src/main.rs` for a complete EL1 AArch64 kernel
+booted on QEMU (`scripts/check-bare-metal-qemu.sh`).
+
+### 4. Sealed C API & Drop-in Interposition (`rimalloc-capi`)
+
+Build the 14-symbol C library (`include/rimalloc.h`) or the drop-in
+`LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` interposition library explicitly via
+the workspace `rimalloc-capi` crate:
 
 ```sh
+# Sealed 14-symbol C API (rimalloc_*)
+cargo build -p rimalloc-capi --release --features c-abi
+
+# Drop-in libc + C++ interposition + rimalloc_* C API
 cargo build -p rimalloc-capi --release --features interpose
 ```
 
-Production C ABI libraries, C headers, link metadata, checksums, and ABI
-manifests are shipped as GitHub release assets built from the tagged repository
-checkout. The crates.io package is the Rust library distribution.
-
-See `docs/ffi-linking.md`, `docs/c-mimalloc-migration.md`, `docs/abi.md`, and
-`docs/release.md` for artifact modes, headers, link metadata, migration from C
-mimalloc, symbol policy, and release validation.
-
-### Unsafe Raw Facade
-
-Use `rimalloc::raw` only when you can uphold mimalloc's pointer,
-layout, alignment, allocation-origin, lifetime, nullability, and threading
-rules. The raw Rust path surface is not stabilized as a Rust SemVer API.
-
-```rust
-unsafe {
-    let p = rimalloc::raw::mi_malloc(64);
-    rimalloc::raw::mi_free(p);
-}
-```
-
-## Distribution Model
-
-The crates.io package is the Rust library distribution. Production C ABI
-libraries, C headers, link metadata, checksums, and ABI manifests are shipped as
-GitHub release assets built from the tagged repository checkout, not as files
-generated from the crates.io package. Repo-only release scripts and vendored C
-headers are intentionally outside the crate package, so FFI asset production
-uses the full release checkout and the commands documented in
-`docs/ffi-linking.md` and `docs/release.md`.
-
-The C ABI compatibility surface and the crate-root safe Rust facade are both
-tracked by API snapshots, layout, symbol, lint, package, and benchmark gates.
-
-## API Surfaces
-
-- Safe Rust facade: crate-root `MiMalloc`, owned allocation wrappers, heap
-  wrappers, supported options, non-printing stats snapshots, process
-  information, and their typed error/status types.
-- Unsafe-adjacent Rust callbacks: `rimalloc::unsafe_callbacks`,
-  borrowed RAII callback guards with process-global synchronization and lifetime
-  obligations.
-- Raw Rust facade: `rimalloc::raw`, a C-shaped Rust path for
-  low-level tests, benchmarks, and integration code that can uphold mimalloc's
-  unsafe pointer and lifetime contracts. The raw Rust path surface is not
-  stabilized as a Rust SemVer API yet.
-- Dynamic C ABI: the opt-in `cdylib` export surface, which preserves
-  mimalloc-compatible C symbols, layouts, callbacks, and calling conventions
-  when built with the explicit interposition feature set. This is tracked
-  separately from Rust SemVer.
-- Static C archive: preview-only for repository parity and source-build
-  experiments until the static archive symbol contract, collision behavior,
-  and release manifests are frozen. It is not a production-supported FFI
-  artifact in the current release policy.
-
-See `docs/rust-safety-model.md`, `docs/abi.md`, `docs/ffi-linking.md`, and
-`docs/api-inventory.md` for the current boundary policy and inventory. The crate
-does not currently publish an `allocator-api` trait integration layer.
-
-## Status
-
-This crate is pre-release at version `0.1.0` and is configured for packaging.
-The crate root exposes only the intended safe Rust facade, the explicit
-`unsafe_callbacks` namespace, and the `raw` facade; implementation modules are
-private so translation structure does not become an accidental SemVer contract.
-
-The maintained-target and artifact-status matrix is owned by
-`docs/platforms.md`.
-
-The raw Rust facade is unstable as a Rust path surface; use it only behind an
-explicit unsafe boundary and expect inventory or migration notes before treating
-paths as stable.
+Artifacts are written to `target/release/` (`librimalloc.so` / `librimalloc.dylib`
+and `librimalloc.a`). See [docs/abi.md](docs/abi.md),
+[docs/ffi-linking.md](docs/ffi-linking.md), and
+[docs/c-mimalloc-migration.md](docs/c-mimalloc-migration.md).
 
 ## Features
 
-Default features are empty. `docs/features.md` owns feature semantics,
-dependencies, supported combinations, and verification commands.
+Default features are empty (`#![no_std]` on every target, zero C compiler
+required). See [docs/features.md](docs/features.md) for the full feature table
+(`std`, `secure`, `guarded`, `track-valgrind`, `track-asan`, `c-abi`,
+`cxx-overrides`, `interpose`, `bench`, `compare`, `bench-diagnostics`).
 
 ## Supported Targets
 
-The crate is `#![no_std]` on every target; the `std` feature is optional. One
-platform backend is selected per target: Linux (glibc, musl, Android), macOS,
-FreeBSD, Windows, or, on a target with no operating system, a backend whose
-memory and thread lifecycle the embedder supplies through `rimalloc::hooks`.
-Any other target is rejected at compile time. Only Linux x86_64 GNU is a
-maintained target, and several backends build but have never been run.
-
-See `docs/platforms.md` for the target table and the maintained-target and
-artifact-status matrix.
+The crate is `#![no_std]` on every target. `src/pal/` selects one backend per
+target (`linux`, `apple`, `freebsd`, `windows`, or `hooks` for freestanding
+`target_os = "none"`). See [docs/platforms.md](docs/platforms.md) for the target
+matrix and validation status.
 
 ## Verification
 
-Common local checks:
-
 ```sh
+# Full local verification suite
 scripts/check-local.sh
-```
 
-Individual entrypoints are available under `scripts/` for formatting, lints,
-feature sweeps, ABI symbols, layout, docs, packaging, benchmark smoke/full
-runs, Miri, sanitizers, and environment capture.
-
-For direct Clippy runs, use the full workspace command:
-
-```sh
+# Direct Rust checks
+cargo fmt --all
 cargo clippy --workspace --all-targets --all-features
+cargo test --workspace --all-targets --all-features
+
+# Symbol hygiene, hooks backend, and bare-metal QEMU kernel
+scripts/check-symbols.py
+scripts/check-hooks-backend.sh
+scripts/check-bare-metal-qemu.sh
 ```
 
-Lint levels are defined in `Cargo.toml`, so plain `cargo clippy` uses the same
-deny policy for Cargo's default target/feature selection. The
-`scripts/check-lints.sh` entrypoint remains the compatibility sweep for the
-tracked feature matrix.
-
-Run `./benchmarks/bench.py` for the core Rust/C comparison, or add `run --full`
-for all native scenarios plus Redis and RocksDB (which downloads and builds
-them). Build, report, smoke, and release commands are
-documented in [the benchmark guide](benchmarks/README.md).
-
-Benchmark policy and thresholds are documented in `docs/performance.md`.
-Performance-sensitive changes should include fresh results for the changed
-benchmark set and a full report when hot paths or allocator-wide behavior can
-move.
-
-Release evidence uses clean, artifact-specific target directories and records
-provenance, Criterion median/p95 gates, and fresh-process resource metrics. The
-public `MiMalloc` facade and raw C-shaped facade are labeled and measured
-separately; results from default and interpose modes are never cross-compared.
-
-Additional reference documents live under `docs/`, including API inventory,
-ABI, Rust safety model, Rust style, assembly and platform intrinsics, features,
-FFI linking, C mimalloc migration, memory ordering, performance, platforms,
-release, strict types, testing and hardening, and unsafe-code policy. Concrete
-local differences from upstream mimalloc are tracked in `UPSTREAM_DIFF.md`.
-
-## Examples
-
-Compiled examples live under `examples/` and cover the small Rust facade plus
-the explicit raw C-shaped API:
+Examples live under `examples/`:
 
 ```sh
-cargo check --examples --features std
 cargo run --example global_allocator --features std
-cargo run --example allocation --features std
+cargo run --example heap --features std
+cargo run --example stats --features std
 ```
 
-## Safety Model
-
-See `docs/rust-safety-model.md` for the Rust-facing safety model. In short,
-safe wrappers are added only where ownership, initialization, heap lifetime,
-nullability, threading, callback, and raw pointer invariants can be upheld
-without caller discipline. `raw` mirrors a C allocator API and remains unsafe
-and unstable as a Rust path surface.
+See [ARCHITECTURE.md](ARCHITECTURE.md), [docs/api-inventory.md](docs/api-inventory.md),
+[docs/rust-safety-model.md](docs/rust-safety-model.md),
+[docs/performance.md](docs/performance.md), and [docs/testing.md](docs/testing.md).

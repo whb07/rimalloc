@@ -1,7 +1,7 @@
-use rimalloc::MiMalloc;
+use rimalloc::Rimalloc;
 
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: Rimalloc = Rimalloc;
 
 #[repr(align(4096))]
 struct PageAligned([u8; 64]);

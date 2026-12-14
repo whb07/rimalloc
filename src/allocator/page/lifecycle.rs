@@ -361,7 +361,7 @@ mod tests {
         let mut blocks = [ptr::null_mut::<mi_block_t>(); 16];
         unsafe {
             for block in &mut blocks {
-                *block = crate::mimalloc::mi_malloc(core::mem::size_of::<mi_block_t>()).cast();
+                *block = crate::allocator::alloc::mi_malloc(core::mem::size_of::<mi_block_t>()).cast();
                 assert!(!block.is_null());
             }
             let mut chosen = None;
@@ -392,7 +392,7 @@ mod tests {
             );
             published.leave_published();
             for block in blocks {
-                crate::mimalloc::mi_free(block.cast());
+                crate::allocator::free::mi_free(block.cast());
             }
         }
     }

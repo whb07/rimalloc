@@ -13,7 +13,7 @@ use crate::core_types::{
 };
 use crate::internal::memid::mi_memid_t;
 use crate::internal::mi_theap_is_initialized;
-use crate::mimalloc::{mi_heap_main, mi_subproc_current, mi_subproc_visit_heaps};
+use crate::allocator::init::{mi_heap_main, mi_subproc_current, mi_subproc_visit_heaps};
 use crate::allocator::init::{_mi_heap_theap_peek, _mi_theap_default};
 use crate::types::{
     MI_BIN_COUNT, MI_MAX_ARENAS, MI_STAT, mi_heap_t, mi_heap_visit_fun, mi_output_fun, mi_page_t,

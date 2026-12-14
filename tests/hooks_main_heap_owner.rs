@@ -1,18 +1,16 @@
-//! The no-OS backend when the thread that first touches the main heap is not
-//! the thread that initializes the allocator: the two must not end up on the
-//! same thread heap. Build with `--cfg mi_pal="hooks"`.
-//!
-//! One test in its own binary, so that its threads are the first to reach the
-//! allocator.
+//! The no-OS backend when the thread that first touches allocator state is not
+//! the thread that initializes the allocator: the two must not end up sharing
+//! the same thread heap or colliding on allocations. Build with
+//! `--cfg mi_pal="hooks"`.
 
 #![cfg(mi_pal = "hooks")]
 
+use core::alloc::Layout;
 use core::ptr::NonNull;
 use std::sync::mpsc;
 use std::thread;
 
-use rimalloc::hooks;
-use rimalloc::raw::{mi_free, mi_heap_main, mi_malloc, mi_theap_get_default};
+use rimalloc::{Rimalloc, Stats, hooks};
 
 #[path = "support/hooks_embedder.rs"]
 mod embedder;
@@ -51,53 +49,74 @@ unsafe impl hooks::Platform for Host {
 rimalloc::set_platform!(Host);
 
 #[test]
-fn the_first_thread_to_see_the_main_heap_does_not_share_it() {
+fn the_first_thread_to_touch_allocator_does_not_share_thread_heap_with_initializer() {
     let (go, wait) = mpsc::channel::<()>();
-    let (report, reported) = mpsc::channel::<usize>();
+    let (report, reported) = mpsc::channel::<(usize, u64)>();
 
-    // This thread looks at the main heap before anything is initialized, and
-    // allocates only later.
+    // This thread queries allocator state before `hooks::init`, then allocates
+    // after another thread has run `hooks::init`.
     let looker = thread::spawn(move || {
-        // SAFETY: the heap handle is only looked at.
-        assert!(!unsafe { mi_heap_main() }.is_null());
-        report.send(0).expect("report");
+        let _ = Rimalloc.owns(core::ptr::null());
+        report.send((0, 0)).expect("report");
         wait.recv().expect("go");
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        let slice = Rimalloc.allocate(layout).expect("looker alloc");
+        let p = slice.as_ptr().cast::<u8>();
         // SAFETY: the block is written within its size and freed once.
         unsafe {
-            let p = mi_malloc(16).cast::<u8>();
-            assert!(!p.is_null());
-            p.write_bytes(1, 16);
-            report
-                .send(mi_theap_get_default() as usize)
-                .expect("report");
-            mi_free(p.cast());
+            p.write_bytes(0x11, 64);
+            let active = Stats::capture().active_threads;
+            report.send((p as usize, active)).expect("report");
+            assert!(
+                core::slice::from_raw_parts(p, 64)
+                    .iter()
+                    .all(|&b| b == 0x11)
+            );
+            Rimalloc.deallocate(slice.cast(), layout);
         }
     });
     reported.recv().expect("looker");
 
-    // Another thread initializes the allocator and allocates.
-    let (initializer_heap, block) = thread::spawn(|| {
+    // Another thread initializes the allocator and allocates while `looker` waits.
+    let (init_done, init_wait) = mpsc::channel::<()>();
+    let (init_tx, init_rx) = mpsc::channel::<usize>();
+    let initializer = thread::spawn(move || {
         hooks::init();
-        // SAFETY: the block is written within its size; the test frees it.
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        let slice = Rimalloc.allocate(layout).expect("initializer alloc");
+        let p = slice.as_ptr().cast::<u8>();
+        // SAFETY: the block is written within its size; held live until `init_wait`.
+        unsafe { p.write_bytes(0x22, 64) };
+        init_tx.send(p as usize).expect("send");
+        init_wait.recv().expect("release");
         unsafe {
-            let p = mi_malloc(16).cast::<u8>();
-            assert!(!p.is_null());
-            p.write_bytes(2, 16);
-            (mi_theap_get_default() as usize, p as usize)
+            assert!(
+                core::slice::from_raw_parts(p, 64)
+                    .iter()
+                    .all(|&b| b == 0x22)
+            );
+            Rimalloc.deallocate(slice.cast(), layout);
         }
-    })
-    .join()
-    .expect("initializer");
+    });
+    let init_ptr = init_rx.recv().expect("init_ptr");
 
     go.send(()).expect("go");
-    let looker_heap = reported.recv().expect("looker");
+    let (looker_ptr, active_threads) = reported.recv().expect("looker");
     looker.join().expect("looker");
+    init_done.send(()).expect("release");
+    initializer.join().expect("initializer");
 
-    assert_ne!(initializer_heap, 0);
+    assert_ne!(init_ptr, 0);
+    assert_ne!(looker_ptr, 0);
     assert_ne!(
-        looker_heap, initializer_heap,
-        "two threads were given the same thread heap"
+        looker_ptr, init_ptr,
+        "two threads received overlapping live allocations"
     );
-    // SAFETY: the initializer's block is live and freed once.
-    unsafe { mi_free(block as *mut u8 as *mut _) };
+    // The initializing thread owns the static main thread heap (not counted in
+    // dynamic `active_threads`), so `active_threads >= 1` proves `looker` got
+    // its own distinct thread heap rather than sharing the main thread heap.
+    assert!(
+        active_threads >= 1,
+        "expected looker to get a distinct non-main thread heap, got active_threads={active_threads}"
+    );
 }

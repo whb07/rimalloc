@@ -4,7 +4,7 @@ use super::*;
 fn internal_layout_error_is_distinct_from_public_safe_error() {
     assert_ne!(
         core::any::TypeId::of::<LayoutError>(),
-        core::any::TypeId::of::<crate::safe::LayoutError>()
+        core::any::TypeId::of::<crate::safe::AllocError>()
     );
 }
 

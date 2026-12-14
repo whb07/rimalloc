@@ -1,102 +1,48 @@
 # Migration Guide from C mimalloc
 
-This guide maps common C mimalloc integration patterns to the supported
-rimalloc Rust and FFI surfaces.
+`rimalloc` does not mirror mimalloc's 200+ `mi_*` C symbol surface. Instead,
+it ships a five-type Rust API (`Rimalloc`, `Heap`, `Stats`, `Config`,
+`AllocError`), a sealed 14-symbol `rimalloc_*` C API (`include/rimalloc.h`), and
+drop-in `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` libc + C++ interposition via
+`rimalloc-capi`.
 
-Use `docs/api-inventory.md` for compatibility tiers, `docs/abi.md` for C ABI
-layout, symbol, and callback rules, and `docs/ffi-linking.md` for release
-artifacts.
+## Rust Migration
 
-## Header to Artifact Map
-
-The crates.io package is the Rust library distribution. C headers and linkable
-C ABI artifacts are release assets built from the tagged repository checkout
-with `scripts/build-release-artifacts.py`.
-
-| C mimalloc header | rimalloc release artifact path |
+| C mimalloc / old pattern | `rimalloc` Rust API |
 | --- | --- |
-| `mimalloc.h` | Core C ABI declarations for `c-abi-cdylib`, `interpose-cdylib`, and preview static artifacts. |
-| `mimalloc-stats.h` | Stats declarations shipped with the same C ABI artifacts. |
-| `mimalloc-override.h` | Interposition declarations for `interpose-cdylib` and `interpose-static-preview`. |
-| `mimalloc-new-delete.h` | C++ operator new/delete override declarations for interpose artifacts. |
+| `#[global_allocator]` | `#[global_allocator] static GLOBAL: Rimalloc = Rimalloc;` |
+| `mi_malloc` / `mi_zalloc` / `mi_malloc_aligned` | `Rimalloc.allocate(layout)` / `Rimalloc.allocate_zeroed(layout)` |
+| `mi_realloc` / `mi_rezalloc` / `mi_realloc_aligned` | `Rimalloc.grow(...)` / `Rimalloc.grow_zeroed(...)` / `Rimalloc.shrink(...)` |
+| `mi_free` | `Rimalloc.deallocate(ptr, layout)` |
+| `mi_usable_size` / `mi_is_in_heap_region` | `Rimalloc.usable_size(ptr)` / `Rimalloc.owns(ptr)` |
+| `mi_collect` | `Rimalloc.collect(force)` |
+| `mi_heap_new` / `mi_heap_destroy` / `mi_heap_delete` | `Heap::new()` / `drop(heap)` / `heap.abandon()` |
+| `mi_option_get` / `mi_option_set` / `mi_reserve_os_memory` | `Config::*` typed getters/setters and `Config::reserve_os_memory(...)` |
+| `mi_stats_get` | `Stats::capture()` |
+| Lock-free IRQ / atomic fast-path allocation | `Rimalloc.try_alloc_atomic(layout)` / `Rimalloc.try_alloc_zeroed_atomic(layout)` |
 
-Use `c-abi-cdylib` for explicit `mi_*` calls without replacing the process
-allocator. Use `interpose-cdylib` for `LD_PRELOAD`, malloc-family override, and
-C++ operator override scenarios. Static archives are preview-only.
+## C & C++ Migration (`rimalloc-capi` + `include/rimalloc.h`)
 
-## Allocation and Free APIs
+Build the C library explicitly via `rimalloc-capi`:
 
-Choose the Rust surface by ownership model, not by C function spelling.
+```sh
+# 14-symbol sealed C API (rimalloc_*)
+cargo build -p rimalloc-capi --release --features c-abi
 
-| C pattern | Rust or FFI choice |
+# Drop-in libc malloc/calloc/realloc/free + C++ operator new/delete interposition
+cargo build -p rimalloc-capi --release --features interpose
+```
+
+| C mimalloc call | `include/rimalloc.h` (`rimalloc-capi`) |
 | --- | --- |
-| Process-wide allocator replacement | `#[global_allocator] static GLOBAL: MiMalloc = MiMalloc;` |
-| `mi_malloc`, `mi_zalloc`, `mi_calloc`, `mi_realloc`, `mi_free` for Rust-owned bytes | `Allocation` or `InitializedAllocation`, which free on drop and return typed errors. |
-| Heap-scoped `mi_heap_*` allocation with Rust-owned bytes | `Heap`, `HeapRef`, `MainHeap`, `HeapAllocation`, or `InitializedHeapAllocation`. |
-| Exact C pointer behavior, null returns, or ownership crossing a C boundary | `rimalloc::raw` or the release C ABI artifact. |
-| C macro compatibility | `raw::headers` with the `c-header-macros` feature when the macro is intentionally part of the raw header mirror. |
+| `mi_malloc` / `mi_calloc` / `mi_realloc` / `mi_free` | `rimalloc_malloc` / `rimalloc_calloc` / `rimalloc_realloc` / `rimalloc_free` |
+| `mi_malloc_aligned` | `rimalloc_aligned_alloc` |
+| `mi_usable_size` / `mi_is_in_heap_region` | `rimalloc_usable_size` / `rimalloc_owns` |
+| `mi_collect` | `rimalloc_collect` |
+| `mi_heap_new` / `mi_heap_destroy` / `mi_heap_malloc` / `mi_heap_malloc_aligned` | `rimalloc_heap_new` / `rimalloc_heap_destroy` / `rimalloc_heap_alloc` / `rimalloc_heap_alloc_aligned` |
+| `mi_stats_get` / `mi_version` | `rimalloc_stats_get` / `rimalloc_version` |
 
-Prefer safe Rust allocation wrappers when the allocation is owned by Rust code.
-They encode layout, initialization, and drop behavior directly and avoid raw
-pointer ownership transfer. Use the raw facade only when the caller can uphold
-the same pointer provenance, allocation-origin, alignment, lifetime,
-nullability, and threading rules as the C API.
-
-## Callback Migration
-
-C callback registration remains process-global. The raw callback declarations
-mirror upstream C signatures and nullable callback slots in `docs/abi.md`.
-Callbacks must not unwind across the C ABI boundary.
-
-`rimalloc::unsafe_callbacks` currently provides Tier U borrowed Rust
-guards for:
-
-- `unsafe_callbacks::ErrorCallbackGuard` over `mi_register_error`;
-- `unsafe_callbacks::DeferredFreeCallbackGuard` over
-  `mi_register_deferred_free`.
-
-These guards restore the previous registration on drop and catch Rust panics
-before returning through the callback ABI in `std` and test builds. Their
-constructors are unsafe because callers must serialize registration,
-restoration, and callback entry for the borrowed closure.
-Nested guards must be dropped in LIFO order.
-
-Output callbacks, heap visitors, block visitors, and managed-memory commit
-callbacks remain raw C-shaped APIs until their recursion, traversal lifetime,
-and process-global behavior can be modeled as a Rust API.
-
-## Options and Statistics
-
-Use safe wrappers for supported non-pointer operations:
-
-| C API family | Safe Rust choice | Raw/FFI choice |
-| --- | --- | --- |
-| `mi_option_get`, `mi_option_set`, related option APIs | `GlobalOptions` and `OptionKey` with `OptionError` for invalid, immutable, or unsupported options. | `rimalloc::raw` or the C ABI artifact for exact C option values and null/error behavior. |
-| `mi_stats_*` non-printing snapshots | `StatsSnapshot`, `StatCount`, and `StatTotal`. | `rimalloc::raw` or the C ABI artifact for printing callbacks and exact C stats APIs. |
-| `mi_process_info` | `ProcessInfo`, which maps unavailable size totals to `None`. | Raw C API when C out-pointer behavior is required. |
-
-Safe stats wrappers intentionally avoid exposing raw allocator metadata pointers
-or printing callback lifetimes.
-
-## Unsupported Platform and Feature Differences
-
-The maintained release target is Linux x86_64 GNU. Other upstream mimalloc
-platform code may be present in the translation, but source presence is not a
-maintained platform promise. See `docs/platforms.md` before relying on a
-non-maintained platform.
-
-Feature choices differ from upstream C build flags:
-
-- default features are empty;
-- `std` is for tooling, tests, examples, and benchmarks;
-- `secure`, `guarded`, `track-valgrind`, and `track-asan` are explicit
-  hardening/tracking feature modes;
-- `c-abi` prepares C ABI artifacts;
-- `cxx-overrides` adds the C++ operator shim and implies `c-abi`;
-- `interpose` is the aggregate release interposition mode and implies
-  `c-abi` and `cxx-overrides`.
-
-Do not infer a stable C ABI, static archive contract, C++ override contract, or
-interposition contract for unsupported platforms. Static archives are
-preview-only until the static symbol contract, collision tests, and checked
-static manifests are complete.
+For drop-in replacement of standard `malloc`/`free` and C++ `new`/`delete`
+without code changes, use the `interpose` artifact with `LD_PRELOAD` (Linux) or
+`DYLD_INSERT_LIBRARIES` / static linking (macOS). See [docs/abi.md](abi.md) and
+[docs/ffi-linking.md](ffi-linking.md).

@@ -586,16 +586,6 @@ impl HeapPtr {
     }
 
     /// # Safety
-    /// The heap pointer must refer to writable heap metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_numa_node(self, node: NumaNode) {
-        let raw = self.as_ptr();
-        // SAFETY: the caller exclusively owns this live heap policy update;
-        // `node` supplies the initialized NUMA value for the field.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).numa_node), node.get()) };
-    }
-
-    /// # Safety
     /// The heap pointer must refer to heap metadata whose lock field is valid.
     #[inline(always)]
     pub(crate) unsafe fn arena_pages_lock(self) -> MiLockPtr {
@@ -1098,20 +1088,6 @@ impl PageQueuePtr {
 }
 
 define_ptr_wrapper!(UserPtr, c_void, "Non-null pointer returned to/from user");
-define_ptr_wrapper!(
-    InteriorUserPtr,
-    c_void,
-    "User pointer may not equal block start",
-    no_unchecked
-);
-
-impl InteriorUserPtr {
-    #[inline(always)]
-    pub(crate) fn as_u8_ptr(self) -> *mut u8 {
-        self.as_ptr().cast::<u8>()
-    }
-}
-
 define_ptr_wrapper!(PageStart, u8, "Start of page block area", no_new);
 define_ptr_wrapper!(SliceStart, u8, "Aligned arena slice start", no_new);
 define_ptr_wrapper!(OsMemPtr, c_void, "OS allocation base");

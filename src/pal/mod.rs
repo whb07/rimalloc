@@ -135,7 +135,6 @@ macro_rules! elf_hidden_static {
 pub(crate) use elf_hidden_static;
 #[cfg(mi_c_malloc_fast)]
 pub(crate) use arch::_mi_cpu_stosb_max;
-pub use backend::c_wchar;
 pub(crate) use backend::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW, Lock};
 
 /// See [`Tls::INIT_AS_NULL`].
@@ -441,16 +440,6 @@ pub(crate) unsafe extern "C" fn _mi_prim_getenv(
     result_size: usize,
 ) -> bool {
     unsafe { <Os as Services>::getenv(name, result, result_size) }
-}
-
-/// See [`Services::c_getenv`].
-///
-/// # Safety
-///
-/// `name` must point to a nul-terminated C string.
-#[inline(always)]
-pub(crate) unsafe fn c_getenv(name: *const c_char) -> *const c_char {
-    unsafe { <Os as Services>::c_getenv(name) }
 }
 
 #[inline(always)]

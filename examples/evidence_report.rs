@@ -1,9 +1,11 @@
 //! Emits one machine-readable evidence sample. Run with
 //! `cargo run --release --features "std bench-diagnostics" --example evidence_report`.
 
+use core::alloc::Layout;
 #[cfg(feature = "bench-diagnostics")]
 use core::ffi::c_char;
-use rimalloc::{Allocation, StatsSnapshot};
+use core::ptr::NonNull;
+use rimalloc::{Rimalloc, Stats};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -13,6 +15,36 @@ unsafe extern "C" {
     fn mi_bench_diagnostics_reset();
     fn mi_bench_diagnostics_json(buf: *mut c_char, len: usize) -> usize;
     fn mi_bench_page_occupancy(used_bytes: *mut usize, capacity_bytes: *mut usize) -> bool;
+}
+
+struct Block {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: `Rimalloc` supports cross-thread deallocation of uniquely owned blocks.
+unsafe impl Send for Block {}
+
+impl Block {
+    fn new_bytes(size: usize) -> Self {
+        let layout = Layout::from_size_align(size, 8).expect("valid layout");
+        let slice = Rimalloc.allocate(layout).expect("evidence allocation");
+        Self {
+            ptr: slice.cast(),
+            layout,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.layout.size()
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `Rimalloc.allocate(self.layout)`.
+        unsafe { Rimalloc.deallocate(self.ptr, self.layout) };
+    }
 }
 
 fn percentile(samples: &mut [u64], numerator: usize, denominator: usize) -> u64 {
@@ -42,7 +74,7 @@ fn main() {
     for index in 0..20_000 {
         let size = 8 + (index * 131 % 8192);
         let started = Instant::now();
-        let allocation = Allocation::new_bytes(size).expect("evidence allocation");
+        let allocation = Block::new_bytes(size);
         drop(allocation);
         samples.push(started.elapsed().as_nanos() as u64);
     }
@@ -50,10 +82,7 @@ fn main() {
     let (allocation_tx, allocation_rx) = mpsc::sync_channel(1);
     let owner = thread::spawn(move || {
         while let Ok(size) = request_rx.recv() {
-            if allocation_tx
-                .send(Allocation::new_bytes(size).unwrap())
-                .is_err()
-            {
+            if allocation_tx.send(Block::new_bytes(size)).is_err() {
                 break;
             }
         }
@@ -79,7 +108,7 @@ fn main() {
             let barrier = Arc::clone(&barrier);
             let latency_tx = latency_tx.clone();
             thread::spawn(move || {
-                let allocations: Vec<Allocation> = rx.recv().unwrap();
+                let allocations: Vec<Block> = rx.recv().unwrap();
                 barrier.wait();
                 let latencies: Vec<_> = allocations
                     .into_iter()
@@ -95,7 +124,7 @@ fn main() {
         .collect();
     for (worker, sender) in concurrent_senders.iter().enumerate() {
         let allocations = (0..4096)
-            .map(|index| Allocation::new_bytes(64 + (index + worker) % 64).unwrap())
+            .map(|index| Block::new_bytes(64 + (index + worker) % 64))
             .collect();
         sender.send(allocations).unwrap();
     }
@@ -107,14 +136,12 @@ fn main() {
     for worker in concurrent_workers {
         worker.join().unwrap();
     }
-    // SAFETY: force collection has no pointer arguments and runs after all
-    // remote-free workers have joined.
-    unsafe { rimalloc::raw::mi_collect(true) };
+    Rimalloc.collect(true);
     let live: Vec<_> = (0..4096)
-        .map(|index| Allocation::new_bytes(8 + index % 8192).expect("live evidence allocation"))
+        .map(|index| Block::new_bytes(8 + index % 8192))
         .collect();
-    let live_requested_bytes: usize = live.iter().map(Allocation::len).sum();
-    let stats = StatsSnapshot::capture().expect("statistics snapshot");
+    let live_requested_bytes: usize = live.iter().map(Block::len).sum();
+    let stats = Stats::capture();
     let usage_after = usage();
     #[cfg(feature = "bench-diagnostics")]
     let diagnostics = {
@@ -138,12 +165,6 @@ fn main() {
     } else {
         0.0
     };
-    let search_count = stats.page_search_count().get();
-    let search_length = if search_count == 0 {
-        0.0
-    } else {
-        stats.page_searches_total().get() as f64 / search_count as f64
-    };
     let p99 = percentile(&mut samples, 99, 100);
     let p999 = percentile(&mut samples, 999, 1000);
     let remote_p99 = percentile(&mut remote_samples, 99, 100);
@@ -151,16 +172,15 @@ fn main() {
     let concurrent_remote_p99 = percentile(&mut concurrent_remote_samples, 99, 100);
     let concurrent_remote_p999 = percentile(&mut concurrent_remote_samples, 999, 1000);
     println!(
-        "{{\"schema\":1,\"artifact_mode\":\"default-rust\",\"peak_rss_kib\":{},\"baseline_peak_rss_kib\":{},\"peak_rss_delta_kib\":{},\"committed_bytes\":{},\"live_requested_bytes\":{},\"page_occupancy\":{},\"page_occupied_bytes\":{},\"page_capacity_bytes\":{},\"page_search_length\":{},\"minor_page_faults\":{},\"major_page_faults\":{},\"sampled_alloc_free_p99_ns\":{},\"sampled_alloc_free_p999_ns\":{},\"sampled_remote_free_p99_ns\":{},\"sampled_remote_free_p999_ns\":{},\"sampled_concurrent_remote_free_p99_ns\":{},\"sampled_concurrent_remote_free_p999_ns\":{},\"allocator\":{}}}",
+        "{{\"schema\":1,\"artifact_mode\":\"default-rust\",\"peak_rss_kib\":{},\"baseline_peak_rss_kib\":{},\"peak_rss_delta_kib\":{},\"committed_bytes\":{},\"live_requested_bytes\":{},\"page_occupancy\":{},\"page_occupied_bytes\":{},\"page_capacity_bytes\":{},\"minor_page_faults\":{},\"major_page_faults\":{},\"sampled_alloc_free_p99_ns\":{},\"sampled_alloc_free_p999_ns\":{},\"sampled_remote_free_p99_ns\":{},\"sampled_remote_free_p999_ns\":{},\"sampled_concurrent_remote_free_p99_ns\":{},\"sampled_concurrent_remote_free_p999_ns\":{},\"allocator\":{}}}",
         usage_after.ru_maxrss,
         usage_before.ru_maxrss,
         usage_after.ru_maxrss.saturating_sub(usage_before.ru_maxrss),
-        stats.committed_current().get(),
+        stats.committed_bytes,
         live_requested_bytes,
         occupancy_ratio,
         occupied_bytes,
         capacity_bytes,
-        search_length,
         usage_after.ru_minflt.saturating_sub(usage_before.ru_minflt),
         usage_after.ru_majflt.saturating_sub(usage_before.ru_majflt),
         p99,

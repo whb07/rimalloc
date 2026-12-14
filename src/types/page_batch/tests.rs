@@ -15,13 +15,13 @@ impl SyntheticPage {
     fn new(used: u16) -> Self {
         unsafe {
             let page_storage: *mut mi_page_t =
-                crate::mimalloc::mi_zalloc(core::mem::size_of::<mi_page_t>()).cast();
+                crate::allocator::alloc::mi_zalloc(core::mem::size_of::<mi_page_t>()).cast();
             let blocks: *mut mi_block_t =
-                crate::mimalloc::mi_zalloc(SYNTHETIC_CAPACITY * core::mem::size_of::<mi_block_t>())
+                crate::allocator::alloc::mi_zalloc(SYNTHETIC_CAPACITY * core::mem::size_of::<mi_block_t>())
                     .cast();
             if page_storage.is_null() || blocks.is_null() {
-                crate::mimalloc::mi_free(blocks.cast());
-                crate::mimalloc::mi_free(page_storage.cast());
+                crate::allocator::free::mi_free(blocks.cast());
+                crate::allocator::free::mi_free(page_storage.cast());
                 panic!("synthetic page allocation failed");
             }
             Self {
@@ -102,8 +102,8 @@ impl SyntheticPage {
 impl Drop for SyntheticPage {
     fn drop(&mut self) {
         unsafe {
-            crate::mimalloc::mi_free(self.blocks.cast());
-            crate::mimalloc::mi_free(self.page_storage.cast());
+            crate::allocator::free::mi_free(self.blocks.cast());
+            crate::allocator::free::mi_free(self.page_storage.cast());
         }
     }
 }
@@ -231,7 +231,7 @@ impl SamePageBlocks {
             let mut selected_page: *mut mi_page_t = core::ptr::null_mut();
 
             while selected_len < required {
-                let block = crate::mimalloc::mi_malloc(16).cast::<mi_block_t>();
+                let block = crate::allocator::alloc::mi_malloc(16).cast::<mi_block_t>();
                 assert!(!block.is_null());
                 assert!(
                     all_len < MAX_TRACKED_BLOCKS,
@@ -324,10 +324,10 @@ impl Drop for SamePageBlocks {
     fn drop(&mut self) {
         unsafe {
             for &block in &self.all[..self.all_len] {
-                crate::mimalloc::mi_free(block.cast());
+                crate::allocator::free::mi_free(block.cast());
             }
             if !self.heap.is_null() {
-                crate::mimalloc::mi_heap_delete(self.heap);
+                crate::allocator::heap::mi_heap_delete(self.heap);
             }
         }
     }
@@ -446,7 +446,7 @@ fn capacity_bound_rejects_cycles_self_loops_and_duplicate_nodes() {
 fn rejects_a_link_to_a_different_page_without_following_it() {
     unsafe {
         let first = SamePageBlocks::new(1);
-        let foreign_raw = crate::mimalloc::mi_malloc(32768).cast::<mi_block_t>();
+        let foreign_raw = crate::allocator::alloc::mi_malloc(32768).cast::<mi_block_t>();
         assert!(!foreign_raw.is_null());
         assert_ne!(
             crate::internal::_mi_ptr_page(foreign_raw.cast()),
@@ -458,7 +458,7 @@ fn rejects_a_link_to_a_different_page_without_following_it() {
             scan_detached_chain(first.page, first.block(0), first.page.capacity()).unwrap_err(),
             BatchValidationError::DifferentPage
         );
-        crate::mimalloc::mi_free(foreign_raw.cast());
+        crate::allocator::free::mi_free(foreign_raw.cast());
     }
 }
 

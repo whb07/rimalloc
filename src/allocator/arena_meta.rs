@@ -21,7 +21,7 @@ use crate::internal::{
     _mi_align_down_ptr, _mi_align_up, _mi_arenas_alloc_aligned, _mi_arenas_free, _mi_divide_up,
     _mi_is_aligned, _mi_memzero_aligned, _mi_os_alloc, MI_SECURE,
 };
-use crate::mimalloc::mi_heap_main;
+use crate::allocator::init::mi_heap_main;
 use crate::os::{
     _mi_os_secure_guard_page_set_at, _mi_os_secure_guard_page_set_before,
     _mi_os_secure_guard_page_size,

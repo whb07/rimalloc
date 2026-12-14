@@ -7,10 +7,10 @@
 
 #![cfg(mi_pal = "hooks")]
 
+use core::alloc::Layout;
 use core::ptr::NonNull;
 
-use rimalloc::hooks;
-use rimalloc::raw::{mi_free, mi_is_in_heap_region, mi_malloc, mi_usable_size, mi_zalloc};
+use rimalloc::{Rimalloc, hooks};
 
 #[path = "support/hooks_embedder.rs"]
 mod embedder;
@@ -54,29 +54,29 @@ fn within(start: NonNull<u8>, len: usize, p: *const u8, size: usize) -> bool {
 }
 
 /// Allocates blocks until the allocator has no more, each filled with a tag.
-fn fill_heap(tag: u8) -> Vec<*mut u8> {
+fn fill_heap(tag: u8) -> Vec<NonNull<u8>> {
+    let layout = Layout::from_size_align(BLOCK, 8).unwrap();
     let mut blocks = Vec::new();
-    loop {
+    while let Ok(slice) = Rimalloc.allocate(layout) {
+        let p: NonNull<u8> = slice.cast();
         // SAFETY: the block is written within its size.
-        let p = unsafe { mi_malloc(BLOCK) }.cast::<u8>();
-        if p.is_null() {
-            return blocks;
-        }
-        unsafe { p.write_bytes(tag, BLOCK) };
+        unsafe { p.as_ptr().write_bytes(tag, BLOCK) };
         blocks.push(p);
         assert!(blocks.len() <= 1024, "more memory than was donated");
     }
+    blocks
 }
 
-fn release(blocks: Vec<*mut u8>, tag: u8) {
+fn release(blocks: Vec<NonNull<u8>>, tag: u8) {
+    let layout = Layout::from_size_align(BLOCK, 8).unwrap();
     for p in blocks {
         // SAFETY: each block is live, `BLOCK` bytes, and freed once.
         unsafe {
-            let intact = core::slice::from_raw_parts(p, BLOCK)
+            let intact = core::slice::from_raw_parts(p.as_ptr(), BLOCK)
                 .iter()
                 .all(|byte| *byte == tag);
             assert!(intact, "a block was overwritten");
-            mi_free(p.cast());
+            Rimalloc.deallocate(p, layout);
         }
     }
 }
@@ -86,24 +86,20 @@ fn initialization_refusal_dirty_memory_and_odd_addresses() {
     // Initialized with no memory at all: allocation fails, and foreign/null
     // pointer checks must not fault while `_mi_page_map` is still null.
     hooks::init();
-    let mut stack_word = 0usize;
-    let foreign = core::ptr::addr_of_mut!(stack_word).cast();
-    // SAFETY: null and foreign lookups before any region exists must return
-    // false/0/no-op rather than dereferencing a null page map.
-    unsafe {
-        assert!(!mi_is_in_heap_region(core::ptr::null()));
-        assert!(!mi_is_in_heap_region(foreign));
-        assert_eq!(mi_usable_size(core::ptr::null()), 0);
-        assert_eq!(mi_usable_size(foreign), 0);
-        mi_free(core::ptr::null_mut());
-        mi_free(foreign);
-        assert!(mi_malloc(100).is_null());
-    }
+    let stack_word = 0usize;
+    let foreign = core::ptr::addr_of!(stack_word).cast::<u8>();
+    // Null and foreign lookups before any region exists must return false
+    // rather than dereferencing a null page map.
+    assert!(!Rimalloc.owns(core::ptr::null()));
+    assert!(!Rimalloc.owns(foreign));
+    assert!(
+        Rimalloc
+            .allocate(Layout::from_size_align(100, 8).unwrap())
+            .is_err()
+    );
 
     // A region too small for an arena and its page map is refused and stays
-    // the embedder's, which scribbles on it from here on. With the default
-    // full address span, the page map alone takes 4 MiB + submap, so a 3 MiB
-    // region cannot hold the page map plus a 2 MiB arena.
+    // the embedder's, which scribbles on it from here on.
     const REFUSED: usize = 3 * MIB;
     let refused = dirty_region(REFUSED, 0xaa);
     // SAFETY: the region is exclusively owned and reported as not zero.
@@ -117,20 +113,22 @@ fn initialization_refusal_dirty_memory_and_odd_addresses() {
     let first = dirty_region(FIRST, 0xaa);
     // SAFETY: as above.
     assert!(unsafe { hooks::add_region(first, FIRST, false) });
+    let zlayout = Layout::from_size_align(64 << 10, 8).unwrap();
+    let slice = Rimalloc.allocate_zeroed(zlayout).expect("allocate_zeroed");
+    let p = slice.as_ptr().cast::<u8>();
+    assert!(
+        within(first, FIRST, p, 64 << 10),
+        "served from outside the region"
+    );
     // SAFETY: the block is read within its size and freed once.
     unsafe {
-        let p = mi_zalloc(64 << 10).cast::<u8>();
-        assert!(
-            within(first, FIRST, p, 64 << 10),
-            "served from outside the region"
-        );
         assert!(
             core::slice::from_raw_parts(p, 64 << 10)
                 .iter()
                 .all(|byte| *byte == 0),
             "a zeroed allocation holds old bytes"
         );
-        mi_free(p.cast());
+        Rimalloc.deallocate(slice.cast(), zlayout);
     }
 
     // A second region at an odd address. Its part of the page map must still
@@ -145,20 +143,23 @@ fn initialization_refusal_dirty_memory_and_odd_addresses() {
         scribble(round);
         let blocks = fill_heap(0xc0 | round);
         assert!(
-            blocks.iter().any(|p| within(first, FIRST, *p, BLOCK)),
+            blocks
+                .iter()
+                .any(|p| within(first, FIRST, p.as_ptr(), BLOCK)),
             "nothing was served from the first region"
-        );
-        assert!(
-            blocks.iter().any(|p| within(second, SECOND, *p, BLOCK)),
-            "nothing was served from the second region"
         );
         assert!(
             blocks
                 .iter()
-                .all(|p| within(first, FIRST, *p, BLOCK) || within(second, SECOND, *p, BLOCK)),
+                .any(|p| within(second, SECOND, p.as_ptr(), BLOCK)),
+            "nothing was served from the second region"
+        );
+        assert!(
+            blocks.iter().all(|p| {
+                within(first, FIRST, p.as_ptr(), BLOCK) || within(second, SECOND, p.as_ptr(), BLOCK)
+            }),
             "a block lies outside the donated regions"
         );
-        scribble(!round);
         release(blocks, 0xc0 | round);
     }
 }

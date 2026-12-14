@@ -113,11 +113,6 @@ pub(crate) struct ValidPointerLookup {
 
 impl ValidPointerLookup {
     #[inline(always)]
-    pub(crate) fn page(&self) -> PagePtr {
-        self.page
-    }
-
-    #[inline(always)]
     pub(crate) fn into_parts(self) -> (UserPtr, PagePtr, PointerLocation) {
         (self.user, self.page, self.location)
     }

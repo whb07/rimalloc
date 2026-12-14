@@ -43,7 +43,7 @@ REENTRY_PATTERNS = [
     re.compile(r"\b(?:crate|\$crate)::abi::mi_[A-Za-z0-9_]+\s*\("),
 ]
 
-REENTRY_ALLOWED_FILES = {"src/ffi/abi.rs", "src/ffi/headers.rs"}
+REENTRY_ALLOWED_FILES: set[str] = set()
 
 
 def require(condition: bool, message: str) -> None:

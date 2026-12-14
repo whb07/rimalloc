@@ -27,7 +27,6 @@ use crate::pal::contract::{self, mi_os_mem_config_t};
 use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
 
 pub(crate) use lock::Lock;
-pub use sys::c_wchar;
 pub(crate) use sys::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
 pub(crate) use tls::Tls;
 
@@ -219,10 +218,6 @@ impl contract::Services for Os {
 
     unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
         unsafe { posix::getenv(name, result, result_size) }
-    }
-
-    unsafe fn c_getenv(name: *const c_char) -> *const c_char {
-        unsafe { sys::getenv(name) }
     }
 
     unsafe fn process_info(pinfo: *mut mi_process_info_t) {

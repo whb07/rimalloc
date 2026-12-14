@@ -2,16 +2,40 @@
 
 #![cfg(feature = "std")]
 
-use rimalloc::Allocation;
+use core::alloc::Layout;
+use core::ptr::NonNull;
+use rimalloc::Rimalloc;
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 
 const TRANSFERS: usize = 256;
 const ROUNDS: usize = 16;
 
-fn batch(seed: usize) -> Vec<Allocation> {
+struct Block {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: `Rimalloc` supports cross-thread deallocation of uniquely owned blocks.
+unsafe impl Send for Block {}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `Rimalloc::allocate(self.layout)`.
+        unsafe { Rimalloc.deallocate(self.ptr, self.layout) };
+    }
+}
+
+fn batch(seed: usize) -> Vec<Block> {
     (0..TRANSFERS)
-        .map(|index| Allocation::new_bytes(8 + (index + seed) % 2048).unwrap())
+        .map(|index| {
+            let layout = Layout::from_size_align(8 + (index + seed) % 2048, 8).unwrap();
+            let slice = Rimalloc.allocate(layout).unwrap();
+            Block {
+                ptr: slice.cast(),
+                layout,
+            }
+        })
         .collect()
 }
 

@@ -16,14 +16,39 @@
 
 use core::ffi::{c_char, c_int, c_void};
 
+#[allow(unused_imports)]
+mod mi_ops {
+    pub(super) use crate::allocator::aligned::mi_malloc_aligned;
+    #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
+    pub(super) use crate::allocator::aligned::{
+        mi_malloc_aligned_at, mi_realloc_aligned, mi_realloc_aligned_at, mi_recalloc_aligned,
+        mi_recalloc_aligned_at,
+    };
+    pub(super) use crate::allocator::alloc::{
+        mi_calloc, mi_malloc, mi_malloc_good_size, mi_new, mi_new_aligned, mi_new_aligned_nothrow,
+        mi_new_nothrow, mi_realloc, mi_strdup, mi_strndup,
+    };
+    #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
+    pub(super) use crate::allocator::alloc::{mi_expand, mi_recalloc};
+    pub(super) use crate::allocator::free::{
+        mi_free, mi_free_aligned, mi_free_size, mi_free_size_aligned, mi_usable_size,
+    };
+    pub(super) use crate::allocator::page_map::lookup::mi_is_in_heap_region;
+    pub(super) use crate::raw::posix::{
+        mi_aligned_alloc, mi_memalign, mi_posix_memalign, mi_pvalloc, mi_valloc,
+    };
+}
+
 pub type mi_nothrow_t = *mut c_void;
 
 #[cfg(target_os = "macos")]
 pub const MI_OSX_ZONE: usize = 0;
 
+#[cfg(all(target_os = "linux", not(mi_sanitizer_runtime), not(miri)))]
 mod linux_libc;
 
-pub use linux_libc::{
+#[cfg(all(target_os = "linux", not(mi_sanitizer_runtime), not(miri)))]
+use linux_libc::{
     mi_linux_libc_calloc, mi_linux_libc_cfree, mi_linux_libc_free, mi_linux_libc_malloc,
     mi_linux_libc_memalign, mi_linux_libc_pvalloc, mi_linux_libc_realloc, mi_linux_libc_valloc,
     mi_linux_posix_memalign,
@@ -567,10 +592,10 @@ core::arch::global_asm!(
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 pub unsafe extern "C" fn mi_malloc_size_checked(p: *mut c_void) -> usize {
-    if !unsafe { crate::mimalloc::mi_is_in_heap_region(p.cast_const()) } {
+    if !unsafe { mi_ops::mi_is_in_heap_region(p.cast_const()) } {
         return 0;
     }
-    unsafe { crate::mimalloc::mi_usable_size(p.cast_const()) }
+    unsafe { mi_ops::mi_usable_size(p.cast_const()) }
 }
 
 /// # Safety
@@ -578,7 +603,7 @@ pub unsafe extern "C" fn mi_malloc_size_checked(p: *mut c_void) -> usize {
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _expand(block: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_expand(block, size) }
+    unsafe { mi_ops::mi_expand(block, size) }
 }
 
 /// # Safety
@@ -586,7 +611,7 @@ pub unsafe extern "C" fn _expand(block: *mut c_void, size: usize) -> *mut c_void
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _msize_base(block: *mut c_void) -> usize {
-    unsafe { crate::mimalloc::mi_malloc_size(block) }
+    unsafe { mi_ops::mi_usable_size(block) }
 }
 
 /// # Safety
@@ -594,7 +619,7 @@ pub unsafe extern "C" fn _msize_base(block: *mut c_void) -> usize {
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _msize(block: *mut c_void) -> usize {
-    unsafe { crate::mimalloc::mi_malloc_size(block) }
+    unsafe { mi_ops::mi_usable_size(block) }
 }
 
 /// # Safety
@@ -602,7 +627,7 @@ pub unsafe extern "C" fn _msize(block: *mut c_void) -> usize {
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _free_base(block: *mut c_void) {
-    unsafe { crate::mimalloc::mi_free(block) }
+    unsafe { mi_ops::mi_free(block) }
 }
 
 /// # Safety
@@ -610,7 +635,7 @@ pub unsafe extern "C" fn _free_base(block: *mut c_void) {
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(block: *mut c_void) {
-    unsafe { crate::mimalloc::mi_free(block) }
+    unsafe { mi_ops::mi_free(block) }
 }
 
 /// # Safety
@@ -618,7 +643,7 @@ pub unsafe extern "C" fn free(block: *mut c_void) {
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_malloc(size) }
+    unsafe { mi_ops::mi_malloc(size) }
 }
 
 /// # Safety
@@ -626,7 +651,7 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _malloc_base(size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_malloc(size) }
+    unsafe { mi_ops::mi_malloc(size) }
 }
 
 /// # Safety
@@ -634,7 +659,7 @@ pub unsafe extern "C" fn _malloc_base(size: usize) -> *mut c_void {
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _realloc_base(block: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_realloc(block, size) }
+    unsafe { mi_ops::mi_realloc(block, size) }
 }
 
 /// # Safety
@@ -642,7 +667,7 @@ pub unsafe extern "C" fn _realloc_base(block: *mut c_void, size: usize) -> *mut 
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_realloc(block, size) }
+    unsafe { mi_ops::mi_realloc(block, size) }
 }
 
 /// # Safety
@@ -650,7 +675,7 @@ pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _calloc_base(count: usize, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_calloc(count, size) }
+    unsafe { mi_ops::mi_calloc(count, size) }
 }
 
 /// # Safety
@@ -658,7 +683,7 @@ pub unsafe extern "C" fn _calloc_base(count: usize, size: usize) -> *mut c_void 
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_calloc(count, size) }
+    unsafe { mi_ops::mi_calloc(count, size) }
 }
 
 /// # Safety
@@ -670,7 +695,7 @@ pub unsafe extern "C" fn _recalloc_base(
     count: usize,
     size: usize,
 ) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_recalloc(block, count, size) }
+    unsafe { mi_ops::mi_recalloc(block, count, size) }
 }
 
 /// # Safety
@@ -678,7 +703,7 @@ pub unsafe extern "C" fn _recalloc_base(
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _recalloc(block: *mut c_void, count: usize, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_recalloc(block, count, size) }
+    unsafe { mi_ops::mi_recalloc(block, count, size) }
 }
 
 /// # Safety
@@ -686,7 +711,7 @@ pub unsafe extern "C" fn _recalloc(block: *mut c_void, count: usize, size: usize
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
-    unsafe { crate::mimalloc::mi_free(block) }
+    unsafe { mi_ops::mi_free(block) }
 }
 
 /// # Safety
@@ -694,7 +719,7 @@ pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_malloc_aligned(size, alignment) }
+    unsafe { mi_ops::mi_malloc_aligned(size, alignment) }
 }
 
 /// # Safety
@@ -706,7 +731,7 @@ pub unsafe extern "C" fn _aligned_offset_malloc(
     alignment: usize,
     offset: usize,
 ) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_malloc_aligned_at(size, alignment, offset) }
+    unsafe { mi_ops::mi_malloc_aligned_at(size, alignment, offset) }
 }
 
 /// # Safety
@@ -720,7 +745,7 @@ pub unsafe extern "C" fn _aligned_msize(
 ) -> usize {
     crate::internal::MI_UNUSED(&alignment);
     crate::internal::MI_UNUSED(&offset);
-    unsafe { crate::mimalloc::mi_malloc_size(block) }
+    unsafe { mi_ops::mi_usable_size(block) }
 }
 
 /// # Safety
@@ -733,7 +758,7 @@ pub unsafe extern "C" fn _aligned_offset_realloc(
     alignment: usize,
     offset: usize,
 ) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_realloc_aligned_at(block, size, alignment, offset) }
+    unsafe { mi_ops::mi_realloc_aligned_at(block, size, alignment, offset) }
 }
 
 /// # Safety
@@ -747,7 +772,7 @@ pub unsafe extern "C" fn _aligned_offset_recalloc(
     alignment: usize,
     offset: usize,
 ) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_recalloc_aligned_at(block, count, size, alignment, offset) }
+    unsafe { mi_ops::mi_recalloc_aligned_at(block, count, size, alignment, offset) }
 }
 
 /// # Safety
@@ -759,7 +784,7 @@ pub unsafe extern "C" fn _aligned_realloc(
     size: usize,
     alignment: usize,
 ) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_realloc_aligned(block, size, alignment) }
+    unsafe { mi_ops::mi_realloc_aligned(block, size, alignment) }
 }
 
 /// # Safety
@@ -772,7 +797,7 @@ pub unsafe extern "C" fn _aligned_recalloc(
     size: usize,
     alignment: usize,
 ) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_recalloc_aligned(block, count, size, alignment) }
+    unsafe { mi_ops::mi_recalloc_aligned(block, count, size, alignment) }
 }
 
 /// # Safety
@@ -780,7 +805,7 @@ pub unsafe extern "C" fn _aligned_recalloc(
 #[cfg(all(not(windows), not(mi_c_malloc_fast)))]
 #[cfg_attr(mi_export_cxx_aliases, unsafe(export_name = "_ZdlPv"))]
 pub unsafe extern "C" fn mi_cxx_delete(p: *mut c_void) {
-    unsafe { crate::mimalloc::mi_free(p) }
+    unsafe { mi_ops::mi_free(p) }
 }
 
 /// # Safety
@@ -788,7 +813,7 @@ pub unsafe extern "C" fn mi_cxx_delete(p: *mut c_void) {
 #[cfg(all(not(windows), not(mi_c_malloc_fast)))]
 #[cfg_attr(mi_export_cxx_aliases, unsafe(export_name = "_ZdaPv"))]
 pub unsafe extern "C" fn mi_cxx_delete_array(p: *mut c_void) {
-    unsafe { crate::mimalloc::mi_free(p) }
+    unsafe { mi_ops::mi_free(p) }
 }
 
 /// # Safety
@@ -796,7 +821,7 @@ pub unsafe extern "C" fn mi_cxx_delete_array(p: *mut c_void) {
 #[cfg(all(not(windows), not(mi_c_malloc_fast)))]
 #[cfg_attr(mi_export_cxx_aliases, unsafe(export_name = "_ZdlPvm"))]
 pub unsafe extern "C" fn mi_cxx_delete_sized(p: *mut c_void, n: usize) {
-    unsafe { crate::mimalloc::mi_free_size(p, n) }
+    unsafe { mi_ops::mi_free_size(p, n) }
 }
 
 /// # Safety
@@ -804,7 +829,7 @@ pub unsafe extern "C" fn mi_cxx_delete_sized(p: *mut c_void, n: usize) {
 #[cfg(all(not(windows), not(mi_c_malloc_fast)))]
 #[cfg_attr(mi_export_cxx_aliases, unsafe(export_name = "_ZdaPvm"))]
 pub unsafe extern "C" fn mi_cxx_delete_array_sized(p: *mut c_void, n: usize) {
-    unsafe { crate::mimalloc::mi_free_size(p, n) }
+    unsafe { mi_ops::mi_free_size(p, n) }
 }
 
 /// # Safety
@@ -812,7 +837,7 @@ pub unsafe extern "C" fn mi_cxx_delete_array_sized(p: *mut c_void, n: usize) {
 #[cfg(not(windows))]
 #[cfg_attr(mi_export_cxx_aliases, unsafe(export_name = "_ZdlPvSt11align_val_t"))]
 pub unsafe extern "C" fn mi_cxx_delete_aligned(p: *mut c_void, al: usize) {
-    unsafe { crate::mimalloc::mi_free_aligned(p, al) }
+    unsafe { mi_ops::mi_free_aligned(p, al) }
 }
 
 /// # Safety
@@ -820,7 +845,7 @@ pub unsafe extern "C" fn mi_cxx_delete_aligned(p: *mut c_void, al: usize) {
 #[cfg(not(windows))]
 #[cfg_attr(mi_export_cxx_aliases, unsafe(export_name = "_ZdaPvSt11align_val_t"))]
 pub unsafe extern "C" fn mi_cxx_delete_array_aligned(p: *mut c_void, al: usize) {
-    unsafe { crate::mimalloc::mi_free_aligned(p, al) }
+    unsafe { mi_ops::mi_free_aligned(p, al) }
 }
 
 /// # Safety
@@ -828,7 +853,7 @@ pub unsafe extern "C" fn mi_cxx_delete_array_aligned(p: *mut c_void, al: usize) 
 #[cfg(all(not(windows), not(mi_c_malloc_fast)))]
 #[cfg_attr(mi_export_cxx_aliases, unsafe(export_name = "_ZdlPvmSt11align_val_t"))]
 pub unsafe extern "C" fn mi_cxx_delete_sized_aligned(p: *mut c_void, n: usize, al: usize) {
-    unsafe { crate::mimalloc::mi_free_size_aligned(p, n, al) }
+    unsafe { mi_ops::mi_free_size_aligned(p, n, al) }
 }
 
 /// # Safety
@@ -836,7 +861,7 @@ pub unsafe extern "C" fn mi_cxx_delete_sized_aligned(p: *mut c_void, n: usize, a
 #[cfg(all(not(windows), not(mi_c_malloc_fast)))]
 #[cfg_attr(mi_export_cxx_aliases, unsafe(export_name = "_ZdaPvmSt11align_val_t"))]
 pub unsafe extern "C" fn mi_cxx_delete_array_sized_aligned(p: *mut c_void, n: usize, al: usize) {
-    unsafe { crate::mimalloc::mi_free_size_aligned(p, n, al) }
+    unsafe { mi_ops::mi_free_size_aligned(p, n, al) }
 }
 
 /// # Safety
@@ -845,7 +870,7 @@ pub unsafe extern "C" fn mi_cxx_delete_array_sized_aligned(p: *mut c_void, n: us
 #[cfg_attr(mi_export_cxx_aliases, unsafe(export_name = "_ZdlPvRKSt9nothrow_t"))]
 pub unsafe extern "C" fn mi_cxx_delete_nothrow(p: *mut c_void, tag: mi_nothrow_t) {
     crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_free(p) }
+    unsafe { mi_ops::mi_free(p) }
 }
 
 /// # Safety
@@ -854,7 +879,7 @@ pub unsafe extern "C" fn mi_cxx_delete_nothrow(p: *mut c_void, tag: mi_nothrow_t
 #[cfg_attr(mi_export_cxx_aliases, unsafe(export_name = "_ZdaPvRKSt9nothrow_t"))]
 pub unsafe extern "C" fn mi_cxx_delete_array_nothrow(p: *mut c_void, tag: mi_nothrow_t) {
     crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_free(p) }
+    unsafe { mi_ops::mi_free(p) }
 }
 
 /// # Safety
@@ -870,7 +895,7 @@ pub unsafe extern "C" fn mi_cxx_delete_aligned_nothrow(
     tag: mi_nothrow_t,
 ) {
     crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_free_aligned(p, al) }
+    unsafe { mi_ops::mi_free_aligned(p, al) }
 }
 
 /// # Safety
@@ -886,7 +911,7 @@ pub unsafe extern "C" fn mi_cxx_delete_array_aligned_nothrow(
     tag: mi_nothrow_t,
 ) {
     crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_free_aligned(p, al) }
+    unsafe { mi_ops::mi_free_aligned(p, al) }
 }
 
 /// # Safety
@@ -901,7 +926,7 @@ pub unsafe extern "C" fn mi_cxx_delete_array_aligned_nothrow(
     unsafe(export_name = "_Znwm")
 )]
 pub unsafe extern "C" fn mi_cxx_new_64(n: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_new(n) }
+    unsafe { mi_ops::mi_new(n) }
 }
 
 /// # Safety
@@ -916,7 +941,7 @@ pub unsafe extern "C" fn mi_cxx_new_64(n: usize) -> *mut c_void {
     unsafe(export_name = "_Znam")
 )]
 pub unsafe extern "C" fn mi_cxx_new_array_64(n: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_new(n) }
+    unsafe { mi_ops::mi_new(n) }
 }
 
 /// # Safety
@@ -927,7 +952,7 @@ pub unsafe extern "C" fn mi_cxx_new_array_64(n: usize) -> *mut c_void {
 )]
 pub unsafe extern "C" fn mi_cxx_new_64_nothrow(n: usize, tag: mi_nothrow_t) -> *mut c_void {
     crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_new_nothrow(n) }
+    unsafe { mi_ops::mi_new_nothrow(n) }
 }
 
 /// # Safety
@@ -938,7 +963,7 @@ pub unsafe extern "C" fn mi_cxx_new_64_nothrow(n: usize, tag: mi_nothrow_t) -> *
 )]
 pub unsafe extern "C" fn mi_cxx_new_array_64_nothrow(n: usize, tag: mi_nothrow_t) -> *mut c_void {
     crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_new_nothrow(n) }
+    unsafe { mi_ops::mi_new_nothrow(n) }
 }
 
 /// # Safety
@@ -948,7 +973,7 @@ pub unsafe extern "C" fn mi_cxx_new_array_64_nothrow(n: usize, tag: mi_nothrow_t
     unsafe(export_name = "_ZnwmSt11align_val_t")
 )]
 pub unsafe extern "C" fn mi_cxx_new_64_aligned(n: usize, al: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_new_aligned(n, al) }
+    unsafe { mi_ops::mi_new_aligned(n, al) }
 }
 
 /// # Safety
@@ -958,7 +983,7 @@ pub unsafe extern "C" fn mi_cxx_new_64_aligned(n: usize, al: usize) -> *mut c_vo
     unsafe(export_name = "_ZnamSt11align_val_t")
 )]
 pub unsafe extern "C" fn mi_cxx_new_array_64_aligned(n: usize, al: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_new_aligned(n, al) }
+    unsafe { mi_ops::mi_new_aligned(n, al) }
 }
 
 /// # Safety
@@ -973,7 +998,7 @@ pub unsafe extern "C" fn mi_cxx_new_64_aligned_nothrow(
     tag: mi_nothrow_t,
 ) -> *mut c_void {
     crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_new_aligned_nothrow(n, al) }
+    unsafe { mi_ops::mi_new_aligned_nothrow(n, al) }
 }
 
 /// # Safety
@@ -988,7 +1013,7 @@ pub unsafe extern "C" fn mi_cxx_new_array_64_aligned_nothrow(
     tag: mi_nothrow_t,
 ) -> *mut c_void {
     crate::internal::MI_UNUSED(&tag);
-    unsafe { crate::mimalloc::mi_new_aligned_nothrow(n, al) }
+    unsafe { mi_ops::mi_new_aligned_nothrow(n, al) }
 }
 
 /// # Safety
@@ -996,19 +1021,17 @@ pub unsafe extern "C" fn mi_cxx_new_array_64_aligned_nothrow(
 #[inline]
 #[cfg_attr(mi_sanitizer_runtime, sanitize(address = "off"))]
 pub unsafe fn mi_unix_malloc(size: usize) -> *mut c_void {
-    unsafe {
-        #[cfg(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
-        {
-            unix_bootstrap::malloc(size)
+    #[cfg(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
+    {
+        unsafe { unix_bootstrap::malloc(size) }
+    }
+    #[cfg(not(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast))))]
+    {
+        #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
+        if crate::internal::_mi_preloading() {
+            return unsafe { unix_bootstrap::malloc(size) };
         }
-        #[cfg(not(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast))))]
-        {
-            #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
-            if crate::internal::_mi_preloading() {
-                return unix_bootstrap::malloc(size);
-            }
-            crate::mimalloc::mi_malloc(size)
-        }
+        mi_ops::mi_malloc(size)
     }
 }
 
@@ -1031,19 +1054,17 @@ pub unsafe extern "C" fn mi_unix_malloc_export(size: usize) -> *mut c_void {
 #[inline]
 #[cfg_attr(mi_sanitizer_runtime, sanitize(address = "off"))]
 pub unsafe fn mi_unix_calloc(count: usize, size: usize) -> *mut c_void {
-    unsafe {
-        #[cfg(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
-        {
-            unix_bootstrap::calloc(count, size)
+    #[cfg(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
+    {
+        unsafe { unix_bootstrap::calloc(count, size) }
+    }
+    #[cfg(not(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast))))]
+    {
+        #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
+        if crate::internal::_mi_preloading() {
+            return unsafe { unix_bootstrap::calloc(count, size) };
         }
-        #[cfg(not(all(mi_sanitizer_runtime, all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast))))]
-        {
-            #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
-            if crate::internal::_mi_preloading() {
-                return unix_bootstrap::calloc(count, size);
-            }
-            crate::mimalloc::mi_calloc(count, size)
-        }
+        mi_ops::mi_calloc(count, size)
     }
 }
 
@@ -1079,7 +1100,7 @@ pub unsafe fn mi_unix_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
             let newp = if crate::internal::_mi_preloading() {
                 unix_bootstrap::malloc(newsize)
             } else {
-                crate::mimalloc::mi_malloc(newsize)
+                mi_ops::mi_malloc(newsize)
             };
             if !newp.is_null() {
                 core::ptr::copy_nonoverlapping(
@@ -1091,7 +1112,7 @@ pub unsafe fn mi_unix_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
             }
             return newp;
         }
-        crate::mimalloc::mi_realloc(p, newsize)
+        mi_ops::mi_realloc(p, newsize)
     }
 }
 
@@ -1124,11 +1145,11 @@ pub unsafe fn mi_unix_free(p: *mut c_void) {
             not(mi_c_malloc_fast)
         ))]
         if !unix_bootstrap::free(p) {
-            crate::mimalloc::mi_free(p);
+            mi_ops::mi_free(p);
         }
         #[cfg(not(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast))))]
         {
-            crate::mimalloc::mi_free(p);
+            mi_ops::mi_free(p);
         }
     }
 }
@@ -1151,14 +1172,14 @@ pub unsafe extern "C" fn mi_unix_free_export(p: *mut c_void) {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_unix_strdup(s: *const c_char) -> *mut c_char {
-    unsafe { crate::mimalloc::mi_strdup(s) }
+    unsafe { mi_ops::mi_strdup(s) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_unix_strndup(s: *const c_char, n: usize) -> *mut c_char {
-    unsafe { crate::mimalloc::mi_strndup(s, n) }
+    unsafe { mi_ops::mi_strndup(s, n) }
 }
 
 /// # Safety
@@ -1194,7 +1215,7 @@ pub unsafe fn mi_unix_malloc_size(p: *const c_void) -> usize {
         if let Some(size) = unix_bootstrap::usable_size(p) {
             return size;
         }
-        crate::mimalloc::mi_usable_size(p)
+        mi_ops::mi_usable_size(p)
     }
 }
 
@@ -1219,7 +1240,7 @@ pub unsafe fn mi_unix_malloc_usable_size(p: *const c_void) -> usize {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_unix_malloc_good_size(size: usize) -> usize {
-    unsafe { crate::mimalloc::mi_malloc_good_size(size) }
+    mi_ops::mi_malloc_good_size(size)
 }
 
 /// # Safety
@@ -1243,7 +1264,7 @@ pub unsafe extern "C" fn mi_unix_malloc_usable_size_export(p: *const c_void) -> 
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_unix_valloc(size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_valloc(size) }
+    unsafe { mi_ops::mi_valloc(size) }
 }
 
 /// # Safety
@@ -1265,7 +1286,7 @@ pub unsafe fn mi_unix_vfree(p: *mut c_void) {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_unix_posix_memalign(p: *mut *mut c_void, alignment: usize, size: usize) -> c_int {
-    unsafe { crate::mimalloc::mi_posix_memalign(p, alignment, size) }
+    unsafe { mi_ops::mi_posix_memalign(p, alignment, size) }
 }
 
 /// # Safety
@@ -1284,7 +1305,7 @@ pub unsafe extern "C" fn mi_unix_posix_memalign_export(
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_unix_aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_aligned_alloc(alignment, size) }
+    unsafe { mi_ops::mi_aligned_alloc(alignment, size) }
 }
 
 /// # Safety
@@ -1317,7 +1338,7 @@ pub unsafe extern "C" fn mi_unix_cfree_export(p: *mut c_void) {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_unix_pvalloc(size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_pvalloc(size) }
+    unsafe { mi_ops::mi_pvalloc(size) }
 }
 
 /// # Safety
@@ -1332,7 +1353,7 @@ pub unsafe extern "C" fn mi_unix_pvalloc_export(size: usize) -> *mut c_void {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_unix_memalign(alignment: usize, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_memalign(alignment, size) }
+    unsafe { mi_ops::mi_memalign(alignment, size) }
 }
 
 /// # Safety
@@ -1347,7 +1368,7 @@ pub unsafe extern "C" fn mi_unix_memalign_export(alignment: usize, size: usize) 
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_unix_aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_malloc_aligned(size, alignment) }
+    unsafe { mi_ops::mi_malloc_aligned(size, alignment) }
 }
 
 /// # Safety

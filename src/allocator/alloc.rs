@@ -4,6 +4,7 @@ use core::ffi::{c_char, c_void};
 use core::mem::size_of;
 use core::ptr;
 
+#[allow(unused_imports)]
 use crate::allocator::free::_mi_usable_size_typed;
 use crate::allocator::init::{_mi_theap_empty, _mi_theap_empty_wrong};
 use crate::allocator::options::{_mi_error_message_fmt, mi_option_is_enabled, mi_option_t};
@@ -23,7 +24,7 @@ use crate::internal::{
     mi_page_set_has_interior_pointers, mi_page_slice_start, mi_page_start,
     mi_page_usable_block_size, mi_theap_is_initialized, mi_theap_malloc_use_guarded, mi_unlikely,
 };
-use crate::mimalloc::mi_free;
+use crate::allocator::free::mi_free;
 use crate::allocator::init::{_mi_heap_theap, _mi_theap_default, MI_THEAP_INITASNULL};
 use crate::types::{
     MI_DEBUG_UNINIT, MI_MAX_ALIGN_SIZE, MI_PADDING, MI_PADDING_CHECK, MI_PADDING_SIZE,
@@ -38,25 +39,17 @@ pub(crate) mod string_path;
 mod tests;
 pub(crate) mod zeroed;
 #[allow(unused_imports)]
-pub use cxx_new::{
-    mi_heap_alloc_new, mi_heap_alloc_new_n, mi_new, mi_new_aligned, mi_new_aligned_nothrow,
-    mi_new_n, mi_new_nothrow, mi_new_realloc, mi_new_reallocn,
-};
+pub use cxx_new::{mi_new, mi_new_aligned, mi_new_aligned_nothrow, mi_new_nothrow};
 #[allow(unused_imports)]
 pub(crate) use cxx_new::{mi_theap_alloc_new, mi_theap_try_new};
 #[allow(unused_imports)]
-pub use public_malloc::{
-    mi_heap_malloc, mi_heap_malloc_small, mi_heap_zalloc_small, mi_malloc, mi_malloc_small,
-    mi_theap_malloc, mi_theap_malloc_small, mi_theap_zalloc_small, mi_zalloc_small,
-};
+pub use public_malloc::{mi_heap_malloc, mi_malloc, mi_theap_malloc};
 #[allow(unused_imports)]
 pub use string_path::{mi_heap_realpath, mi_realpath, mi_theap_realpath};
 #[allow(unused_imports)]
 pub use string_path::{mi_heap_strdup, mi_heap_strndup, mi_strdup, mi_strndup};
 #[allow(unused_imports)]
-pub use zeroed::{
-    mi_calloc, mi_heap_calloc, mi_heap_zalloc, mi_theap_calloc, mi_theap_zalloc, mi_zalloc,
-};
+pub use zeroed::{mi_calloc, mi_heap_zalloc, mi_zalloc};
 
 /// # Safety
 /// `local_theap` must be the live current-thread heap that owns `available`; its
@@ -549,7 +542,6 @@ unsafe fn mi_theap_malloc_zero_fast(
 /// The calling thread/CPU must have exclusive access to its local thread heap
 /// (no concurrent re-entry onto the same thread context). Returned pointers
 /// must be freed through this allocator.
-#[allow(dead_code)]
 pub(crate) unsafe fn try_alloc_local_fast(
     layout: core::alloc::Layout,
     zero: bool,
@@ -829,186 +821,8 @@ pub(crate) fn calloc_request_or_report(
     crate::core_types::CallocRequest::from_checked_total(total.get()).ok()
 }
 
-fn alloc_product_or_report(count: usize, size: usize) -> Option<crate::core_types::AllocProduct> {
-    let count = crate::core_types::ItemCount::new(count);
-    let size = crate::core_types::RequestedSize::new(size);
-    let total = product_size_or_report(count, size)?;
-    crate::core_types::AllocProduct::from_checked_total(total.get()).ok()
-}
-
-/// # Safety
-/// `size` must not exceed `MI_SMALL_SIZE_MAX`. If nonnull, `usable` must be
-/// aligned and uniquely writable for one `usize` throughout the call.
-pub unsafe extern "C" fn mi_umalloc_small(size: usize, usable: *mut usize) -> *mut c_void {
-    // SAFETY: the caller-provided bound/output contract and allocator lifecycle
-    // keep the default heap's local allocation state exclusively owned and the
-    // optional result slot writable through the small allocation.
-    unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), size, false, usable) }
-}
-
-/// # Safety
-/// `size` must not exceed `MI_SMALL_SIZE_MAX`. If nonnull, `usable` must be
-/// aligned and uniquely writable for one `usize` throughout the call.
-pub unsafe extern "C" fn mi_uzalloc_small(size: usize, usable: *mut usize) -> *mut c_void {
-    // SAFETY: the caller-provided bound/output contract and allocator lifecycle
-    // keep the default heap's local allocation state exclusively owned and the
-    // optional result slot writable through the zeroing small allocation.
-    unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), size, true, usable) }
-}
-
-/// # Safety
-/// `theap` must be null, one of the allocator's static empty/wrong-thread
-/// sentinels, or a live aligned allocator current-thread heap whose `heap`
-/// pointer field is initialized and readable. Any nonnull input metadata must
-/// remain live and readable through resolution. The process/TLS lifecycle must
-/// permit current-thread initialization and default-heap lookup. After
-/// successful resolution, the selected heap's local TLD, direct cache, page
-/// queues, free lists, statistics, and guarded-allocation sampling state must be
-/// exclusively mutable for this call; protocol atomic remote-free publication is
-/// permitted. Page-map, arena, backing-memory, allocator-configuration, and
-/// lifecycle state must remain initialized and stable.
-/// Any initialization, deferred-free, collection, arena, guarded-allocation,
-/// tracking, or diagnostic callbacks and their opaque arguments reached
-/// synchronously must remain valid, must not incompatibly reenter local heap
-/// state, and must not unwind. If nonnull, `usable` must be aligned and uniquely
-/// writable for one `usize` throughout the call and must not overlap allocator
-/// metadata.
-pub unsafe extern "C" fn mi_theap_umalloc(
-    theap: *mut mi_theap_t,
-    size: usize,
-    usable: *mut usize,
-) -> *mut c_void {
-    if theap.is_null() && MI_THEAP_INITASNULL {
-        // SAFETY: the raw-boundary contract permits the configured lazy-null
-        // resolver state and keeps the optional result slot writable through
-        // this terminal unaligned allocation dispatch.
-        return unsafe { _mi_theap_malloc_zero_ex(theap, size, false, 0, usable) };
-    }
-    let Some(layout) = malloc_layout_or_report(size, false) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: the raw-boundary contract limits `theap` to resolver-accepted
-    // states, keeps any nonnull metadata readable through its probe, and permits
-    // current-thread initialization and default-heap lookup.
-    let Some(theap) = (unsafe { _mi_theap_or_default_typed(theap) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: successful resolution supplies an initialized nonnull
-    // current-thread heap. The caller keeps local state exclusive, callbacks
-    // valid and non-unwinding, and `usable` writable through this terminal
-    // unaligned allocation dispatch.
-    unsafe { mi_theap_umalloc_typed(ThreadHeapLocal::new_unchecked(theap), layout, usable) }
-}
-
-/// # Safety
-/// `theap` must identify a live current-thread heap. The caller must have
-/// exclusive mutation rights over its local allocation state; protocol atomic
-/// remote-free publication is permitted. If nonnull, `usable` must be aligned
-/// and uniquely writable for one `usize` throughout the call.
-unsafe fn mi_theap_umalloc_typed(
-    theap: ThreadHeapLocal,
-    layout: crate::core_types::LayoutRequest,
-    usable: *mut usize,
-) -> *mut c_void {
-    // SAFETY: the caller keeps the current-thread local allocation state
-    // exclusive and the optional output writable; `layout` is already validated
-    // and the outlined dispatch retains those facts for the synchronous call.
-    unsafe { _mi_theap_malloc_zero_typed(theap, layout, usable) }
-}
-
-/// # Safety
-/// If nonnull, `usable` must be aligned and uniquely writable for one `usize` when accessed. A
-/// nonnull result is allocator-owned and may be released with `mi_free`.
-pub unsafe extern "C" fn mi_umalloc(size: usize, usable: *mut usize) -> *mut c_void {
-    // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
-    // local allocation mutation; the caller supplies the optional usable-size output storage.
-    unsafe { mi_theap_umalloc(_mi_theap_default(), size, usable) }
-}
-
-/// # Safety
-/// If nonnull, `usable` must be aligned and uniquely writable for one `usize` when accessed. A
-/// nonnull result is allocator-owned, contains zeroed requested bytes, and may be released with
-/// `mi_free`.
-pub unsafe extern "C" fn mi_uzalloc(size: usize, usable: *mut usize) -> *mut c_void {
-    // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
-    // local allocation mutation; the caller supplies the optional usable-size output storage.
-    unsafe { _mi_theap_malloc_zero_ex(_mi_theap_default(), size, true, 0, usable) }
-}
-
-/// # Safety
-/// If nonnull, `usable` must be aligned and uniquely writable for one `usize` when accessed.
-/// Product overflow returns null without touching `usable`. A nonnull result is allocator-owned,
-/// contains zeroed requested bytes, and may be released with `mi_free`.
-pub unsafe extern "C" fn mi_ucalloc(count: usize, size: usize, usable: *mut usize) -> *mut c_void {
-    if let Some(req) = calloc_request_or_report(count, size) {
-        // SAFETY: the checked calloc request supplies the zeroed requested size, and the caller
-        // keeps the optional usable-size output aligned and uniquely writable at its access.
-        unsafe { mi_uzalloc(req.layout().requested().get(), usable) }
-    } else {
-        ptr::null_mut()
-    }
-}
-
 pub extern "C" fn mi_malloc_good_size(size: usize) -> usize {
     mi_good_size_typed(crate::core_types::RequestedSize::new(size)).get()
-}
-
-/// A nonnull result is allocator-owned and may be released with `mi_free`.
-pub extern "C" fn mi_mallocn(count: usize, size: usize) -> *mut c_void {
-    let Some(req) = alloc_product_or_report(count, size) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: allocator lifecycle supplies the supported default-heap state;
-    // this resolves it once after checked-product validation and before dispatch.
-    let Some(theap) = (unsafe { _mi_theap_or_default_typed(_mi_theap_default()) }) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: resolution establishes the live current-thread heap witness; the
-    // allocator lifecycle supplies its exclusive local allocation state. `req`
-    // retains its complete checked product layout and `Zeroed::No` policy; no
-    // usable-size output is requested.
-    unsafe {
-        _mi_theap_malloc_zero_typed(
-            ThreadHeapLocal::new_unchecked(theap),
-            req.layout(),
-            ptr::null_mut(),
-        )
-    }
-}
-
-/// # Safety
-/// If nonnull, `heap` must identify live initialized current-thread heap
-/// metadata with a stable association to its thread heap. The caller must keep
-/// the selected local TLD, direct cache, page queues, free lists, statistics,
-/// and guarded-allocation sampling state exclusively mutable for this call;
-/// protocol atomic remote-free publication is permitted. Page-map, arena,
-/// backing-memory, allocator-configuration, and lifecycle state must remain
-/// initialized and stable. Any synchronous collection, deferred-free, arena,
-/// guarded-allocation, tracking, or diagnostic callbacks and opaque arguments
-/// reached during allocation must remain valid, must not incompatibly reenter
-/// local heap state, and must not unwind. A nonnull result is allocator-owned
-/// and may be released with `mi_free`.
-pub unsafe extern "C" fn mi_heap_mallocn(
-    heap: *mut mi_heap_t,
-    count: usize,
-    size: usize,
-) -> *mut c_void {
-    // SAFETY: the raw-boundary contract keeps any nonnull heap metadata live,
-    // current-thread owned, and stable through this classification.
-    let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
-        return core::ptr::null_mut();
-    };
-    let Some(req) = alloc_product_or_report(count, size) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: the caller keeps the heap and its current-thread association live
-    // and stable while the local thread-heap witness is projected.
-    let Some(theap) = (unsafe { mi_heap_borrowed_theap_local(heap) }) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: the caller keeps the localized heap's allocation state exclusive,
-    // stable, and callback-safe through this terminal allocation dispatch.
-    unsafe { _mi_theap_malloc_zero_typed(theap, req.layout(), ptr::null_mut()) }
 }
 
 /// # Safety
@@ -1016,6 +830,7 @@ pub unsafe extern "C" fn mi_heap_mallocn(
 /// allocator, not yet freed, and valid for this operation. Its page and
 /// allocation metadata must remain stable for this call, with no concurrent
 /// free or reallocation of `p`.
+#[allow(dead_code)]
 pub unsafe extern "C" fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
     if MI_PADDING != 0 {
         let _ = p;
@@ -1184,7 +999,7 @@ unsafe fn mi_theap_realloc_validated_core(
 
     // SAFETY: the caller keeps the current-thread heap's local allocation state
     // exclusive, `layout` is validated, and `usable_post` is valid when accessed.
-    let newp = unsafe { mi_theap_umalloc_typed(theap, layout, usable_post) };
+    let newp = unsafe { _mi_theap_malloc_zero_typed(theap, layout, usable_post) };
     if mi_likely(!newp.is_null()) {
         let preserve =
             old.map(|old| crate::core_types::PreserveBytes::new(old.usable(), new_requested));
@@ -1315,77 +1130,6 @@ pub(crate) unsafe fn mi_realloc_request_from_user(
 }
 
 /// # Safety
-/// `theap` may be null only where the supported lazy/default heap protocol
-/// accepts it; otherwise it must be a supported static sentinel or a live
-/// initialized current-thread heap whose metadata remains readable through
-/// resolution. Process and TLS initialization/default lookup must be permitted.
-/// After resolution, the selected heap's local TLD, direct cache, page queues,
-/// free lists, statistics, and guarded-allocation sampling state must be
-/// exclusively mutable for this call; protocol atomic remote-free publication
-/// is permitted. Page-map, arena, backing-memory, allocator-configuration, and
-/// lifecycle state must remain initialized and stable. `p` must be null or a
-/// live allocation returned by this allocator whose page-map registration, page
-/// and block metadata, and backing remain stable, without concurrent free,
-/// realloc, or teardown, until this call returns or consumes it. Synchronous
-/// initialization, deferred-free, collection, arena, guarded-allocation,
-/// tracking, or diagnostic callbacks and their opaque arguments must remain
-/// valid, must not incompatibly reenter local heap state, and must not unwind.
-/// Invalid layout or pointer validation returns null without consuming `p`.
-/// Heap-localization or allocation failure also leaves it live. In-place success
-/// returns the still-live old allocation; moved success frees it and returns the
-/// new allocation with its preserved prefix.
-pub unsafe extern "C" fn mi_theap_realloc(
-    theap: *mut mi_theap_t,
-    p: *mut c_void,
-    newsize: usize,
-) -> *mut c_void {
-    let Some(layout) = malloc_layout_or_report(newsize, false) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: the caller keeps any nonnull old allocation and its metadata
-    // stable through validation; the null output requires no writable storage.
-    let Some(old) = (unsafe { mi_realloc_old_from_ptr(p, ptr::null_mut()) }) else {
-        return ptr::null_mut();
-    };
-    if theap.is_null() && MI_THEAP_INITASNULL {
-        // SAFETY: the supported lazy-null protocol keeps the selected default
-        // heap live and current-thread local while it is resolved.
-        let Some(theap) = (unsafe { _mi_theap_or_default_typed(theap) }) else {
-            return ptr::null_mut();
-        };
-        // SAFETY: successful localization proves the live current-thread heap;
-        // the caller preserves its exclusive allocation state and `old` remains
-        // stable through the terminal realloc disposition.
-        return unsafe {
-            mi_theap_realloc_validated_core(
-                ThreadHeapLocal::new_unchecked(theap),
-                old,
-                layout,
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-    }
-    // SAFETY: the caller keeps the supported raw heap state live and
-    // current-thread local while the resolver localizes it.
-    let Some(theap) = (unsafe { _mi_theap_or_default_typed(theap) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: successful localization proves the live current-thread heap; the
-    // caller preserves its exclusive allocation state and `old` remains stable
-    // through the terminal realloc disposition.
-    unsafe {
-        mi_theap_realloc_validated_core(
-            ThreadHeapLocal::new_unchecked(theap),
-            old,
-            layout,
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-    }
-}
-
-/// # Safety
 /// `theap` must remain a live current-thread heap with exclusive mutation of its local allocation
 /// state; protocol atomic remote-free publication is permitted. If `req` contains an old
 /// allocation, it and its page and block metadata must remain live and stable, without concurrent
@@ -1512,214 +1256,9 @@ unsafe fn mi_theap_realloc_request_raw(
 }
 
 /// # Safety
-/// `theap` must remain a live current-thread heap with exclusive mutation of its local allocation
-/// state; protocol atomic remote-free publication is permitted. `req` must retain
-/// `product.layout()` as its full checked new layout and its non-zeroing new-tail policy. If `req`
-/// contains an old allocation, that allocation and its page and block metadata must remain live
-/// and stable, without concurrent free or realloc, until this call returns or consumes it; the
-/// request does not extend those lifetimes. Allocation failure leaves the old allocation live,
-/// in-place success returns it, and moved success copies the preserved prefix, frees the old
-/// allocation, and returns the new one.
-unsafe fn mi_theap_reallocn_req(
-    theap: ThreadHeapLocal,
-    product: crate::core_types::AllocProduct,
-    req: crate::core_types::ReallocRequest,
-) -> *mut c_void {
-    crate::internal::mi_debug_assert!(
-        product.layout().requested().get() == req.new_layout().requested().get()
-    );
-    // SAFETY: the caller keeps the current-thread heap locally exclusive and any old allocation
-    // metadata stable through disposition. The caller preserves the full checked-product layout
-    // and non-zeroing policy in the request; the assertion cross-checks its requested size.
-    unsafe { mi_theap_realloc_typed(theap, req) }
-}
-
-/// # Safety
-/// `theap` may be null only where the supported lazy/default heap protocol accepts it; otherwise
-/// it must resolve to a live initialized current-thread heap with exclusive local allocation
-/// mutation and no concurrent teardown or non-protocol mutation. Protocol atomic remote-free
-/// publication is permitted. `p` must be null or identify a live allocator allocation whose page
-/// and block metadata remain stable, without concurrent free or realloc, until this operation
-/// returns or consumes it. The internally constructed request does not extend those lifetimes and
-/// must retain the full checked `req` layout and its non-zeroing new-tail policy.
-/// Request-validation or heap-localization failure returns null with the old allocation live.
-/// Allocation failure also leaves it live; in-place success returns it; moved success copies the
-/// preserved prefix, frees it, and returns the new allocation.
-unsafe fn mi_theap_reallocn_req_raw(
-    theap: *mut mi_theap_t,
-    p: *mut c_void,
-    req: crate::core_types::AllocProduct,
-) -> *mut c_void {
-    // SAFETY: the caller keeps the optional old allocation metadata stable while the checked
-    // product layout is attached; the null output pointer requires no writable storage.
-    let Some(realloc_req) =
-        (unsafe { mi_realloc_request_from_ptr(p, req.layout(), ptr::null_mut()) })
-    else {
-        return ptr::null_mut();
-    };
-    if theap.is_null() && MI_THEAP_INITASNULL {
-        // SAFETY: the supported lazy-null heap protocol receives the validated request while any
-        // old allocation remains live and stable through its allocation disposition.
-        return unsafe {
-            mi_theap_realloc_request_raw(theap, realloc_req, ptr::null_mut(), ptr::null_mut())
-        };
-    }
-    // SAFETY: the raw heap satisfies the supported default/live current-thread protocol;
-    // localization failure does not consume the validated old allocation.
-    let Some(theap) = (unsafe { _mi_theap_or_default_typed(theap) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: localization establishes the current-thread heap witness and exclusive local
-    // mutation. The request retains the full checked product layout and non-zeroing policy, and
-    // any old allocation remains stable through the typed disposition.
-    unsafe { mi_theap_reallocn_req(ThreadHeapLocal::new_unchecked(theap), req, realloc_req) }
-}
-
-/// # Safety
-/// `theap` must remain a live current-thread local heap through the call, with exclusive mutation
-/// of its local allocation state; protocol atomic remote-free publication is permitted. If `req`
-/// contains an old allocation, that allocation and its page and block metadata must remain live
-/// and stable, without concurrent free or realloc, until this call returns or consumes it. The
-/// request does not extend those lifetimes. An in-place success returns the still-live old
-/// allocation. A moved success frees the old allocation inside typed realloc and returns the new
-/// allocation. Core allocation failure leaves the old allocation live, and this helper then frees
-/// a nonnull old allocation exactly once.
-unsafe fn mi_theap_reallocf_req(
-    theap: ThreadHeapLocal,
-    req: crate::core_types::ReallocRequest,
-) -> *mut c_void {
-    let p = req.ptr().map(|ptr| ptr.as_ptr()).unwrap_or(ptr::null_mut());
-    // SAFETY: the caller supplies current-thread exclusive local heap access and keeps any old
-    // allocation metadata stable through this typed realloc disposition.
-    let newp = unsafe { mi_theap_realloc_typed(theap, req) };
-    if newp.is_null() && !p.is_null() {
-        // SAFETY: a failed typed realloc leaves the old allocation live; this is the reallocf
-        // operation's single terminal free of that allocation.
-        unsafe { mi_free(p) };
-    }
-    newp
-}
-
-/// # Safety
-/// `theap` may be null only where the supported default/lazy heap protocol accepts it; otherwise
-/// it must resolve to a live initialized heap owned by the current thread, with exclusive local
-/// allocation mutation and no concurrent teardown or non-protocol mutation. Protocol atomic
-/// remote-free publication is permitted. `p` must be null or identify a live allocator allocation
-/// whose page and block metadata remain stable, without concurrent free or realloc, until this
-/// operation returns or consumes it. The internally constructed request does not extend those
-/// lifetimes. Request-validation failure and ordinary heap-localization failure return null while
-/// leaving `p` live. In either the lazy or localized path, an in-place success returns the
-/// still-live old allocation, while a moved success frees the old allocation inside typed realloc
-/// and returns the new allocation. Lazy-dispatch or typed allocation failure frees nonnull `p`
-/// exactly once.
-unsafe fn mi_theap_reallocf_req_raw(
-    theap: *mut mi_theap_t,
-    p: *mut c_void,
-    layout: crate::core_types::LayoutRequest,
-) -> *mut c_void {
-    // SAFETY: the caller keeps the optional old allocation and its metadata live and stable while
-    // this request is validated; the null output pointer requires no writable storage.
-    let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, ptr::null_mut()) }) else {
-        return ptr::null_mut();
-    };
-    if theap.is_null() && MI_THEAP_INITASNULL {
-        // SAFETY: the supported lazy-null heap protocol dispatches the validated request. Failure
-        // leaves a nonnull old allocation live, and this epoch then performs its single final free.
-        unsafe {
-            let newp = mi_theap_realloc_request_raw(theap, req, ptr::null_mut(), ptr::null_mut());
-            if newp.is_null() && !p.is_null() {
-                mi_free(p);
-            }
-            return newp;
-        }
-    }
-    // SAFETY: a nonnull/default heap accepted by this path remains live and current-thread local;
-    // localization failure returns without consuming the old allocation.
-    let Some(theap) = (unsafe { _mi_theap_or_default_typed(theap) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: successful localization establishes the live current-thread local heap witness. The
-    // caller keeps its local state exclusive and the request's old allocation stable through the
-    // typed reallocf operation, which performs the sole failure free.
-    unsafe { mi_theap_reallocf_req(ThreadHeapLocal::new_unchecked(theap), req) }
-}
-
-/// # Safety
-/// `theap` must remain a live current-thread heap with exclusive mutation of its local allocation
-/// state; protocol atomic remote-free publication is permitted. `req.layout()` and
-/// `realloc_req.new_layout()` must describe the same requested size, and the realloc request must
-/// retain the calloc layout's zero-new-tail policy. If `realloc_req` contains an old allocation,
-/// it and its page and block metadata must remain live and stable, without concurrent free or
-/// realloc, until this call returns or consumes it; the request does not extend those lifetimes.
-/// Allocation failure leaves the old allocation live and in-place success returns it. Moved
-/// success returns a new allocation with the preserved prefix and zeroed new tail after freeing
-/// the old allocation.
-unsafe fn mi_theap_recalloc(
-    theap: ThreadHeapLocal,
-    req: crate::core_types::CallocRequest,
-    realloc_req: crate::core_types::ReallocRequest,
-) -> *mut c_void {
-    crate::internal::mi_debug_assert!(
-        req.layout().requested().get() == realloc_req.new_layout().requested().get()
-    );
-    // SAFETY: the caller keeps the current-thread heap locally exclusive and any old allocation
-    // metadata stable through disposition. The caller preserves the checked calloc layout and
-    // zero-new-tail policy in the request; the assertion cross-checks its requested size.
-    unsafe { mi_theap_realloc_typed(theap, realloc_req) }
-}
-
-/// # Safety
-/// `theap` may be null only where the supported lazy/default heap protocol accepts it; otherwise
-/// it must resolve to a live initialized current-thread heap with exclusive local allocation
-/// mutation and no concurrent teardown or non-protocol mutation. Protocol atomic remote-free
-/// publication is permitted. `p` must be null or identify a live allocator allocation whose page
-/// and block metadata remain stable, without concurrent free or realloc, until this operation
-/// returns or consumes it. The internally constructed request does not extend those lifetimes and
-/// must retain `req`'s checked layout and zero-new-tail policy. Request-validation or
-/// heap-localization failure returns null with the old allocation live. Allocation failure also
-/// leaves it live and in-place success returns it. Moved success returns a new allocation with the
-/// preserved prefix and zeroed new tail after freeing the old allocation.
-unsafe fn mi_theap_recalloc_raw(
-    theap: *mut mi_theap_t,
-    p: *mut c_void,
-    req: crate::core_types::CallocRequest,
-) -> *mut c_void {
-    // SAFETY: the caller keeps the optional old allocation metadata stable while the checked
-    // calloc layout and zero-new-tail policy are attached; no output storage is requested.
-    let Some(realloc_req) =
-        (unsafe { mi_realloc_request_from_ptr(p, req.layout(), ptr::null_mut()) })
-    else {
-        return ptr::null_mut();
-    };
-    if theap.is_null() && MI_THEAP_INITASNULL {
-        // SAFETY: the supported lazy-null heap protocol receives the validated zero-tail request
-        // while any old allocation remains live and stable through its allocation disposition.
-        return unsafe {
-            mi_theap_realloc_request_raw(theap, realloc_req, ptr::null_mut(), ptr::null_mut())
-        };
-    }
-    // SAFETY: the raw heap satisfies the supported default/live current-thread protocol;
-    // localization failure does not consume the validated old allocation.
-    let Some(theap) = (unsafe { _mi_theap_or_default_typed(theap) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: localization establishes the current-thread heap witness and exclusive local
-    // mutation. The request retains the checked calloc layout and zero-tail policy, and any old
-    // allocation remains stable through the typed disposition.
-    unsafe { mi_theap_recalloc(ThreadHeapLocal::new_unchecked(theap), req, realloc_req) }
-}
-
-/// # Safety
-/// `p` must be null or identify a live allocation returned by this allocator. Its page and block
-/// metadata must remain stable, without concurrent free or realloc, until this operation returns
-/// or consumes it. Invalid layout, pointer validation, heap localization, or allocation failure
-/// returns null with the old allocation live. A null `p` requests a new allocation. In-place
-/// success returns the still-live old allocation; moved success returns the new allocation with
-/// the preserved prefix after freeing the old.
+/// `p` must be null or identify a live allocation returned by this allocator.
 pub unsafe extern "C" fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
     if let Ok(layout) = crate::core_types::LayoutRequest::malloc(newsize) {
-        // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
-        // local mutation. The caller keeps the optional old allocation stable through disposition.
         unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, layout) }
     } else {
         core::ptr::null_mut()
@@ -1727,80 +1266,9 @@ pub unsafe extern "C" fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_vo
 }
 
 /// # Safety
-/// `p` must be null or identify a live allocation returned by this allocator. Its page and block
-/// metadata must remain stable, without concurrent free or realloc, until this operation returns
-/// or consumes it. Product overflow returns null with the old allocation live. Request-validation,
-/// heap-localization, or allocation failure also leaves it live. A null `p` requests a new checked-
-/// product allocation. In-place success returns the still-live old allocation; moved success
-/// copies the preserved prefix, frees the old allocation, and returns the new one.
-pub unsafe extern "C" fn mi_reallocn(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
-    if let Some(req) = alloc_product_or_report(count, size) {
-        // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
-        // local mutation. The caller keeps the optional old allocation stable through the checked-
-        // product disposition.
-        unsafe { mi_theap_reallocn_req_raw(_mi_theap_default(), p, req) }
-    } else {
-        core::ptr::null_mut()
-    }
-}
-
-/// # Safety
-/// `p` must be null or a pointer previously returned by this allocator. Non-null usable outputs
-/// must be writable for one `usize` each.
-pub unsafe extern "C" fn mi_urealloc(
-    p: *mut c_void,
-    newsize: usize,
-    usable_pre: *mut usize,
-    usable_post: *mut usize,
-) -> *mut c_void {
-    unsafe {
-        _mi_theap_realloc_zero(
-            _mi_theap_default(),
-            p,
-            newsize,
-            false,
-            usable_pre,
-            usable_post,
-        )
-    }
-}
-
-/// # Safety
-/// `p` must be null or identify a live allocation returned by this allocator. Its page and block
-/// metadata must remain stable, without concurrent free or realloc, until this operation returns
-/// or consumes it. Invalid layout frees nonnull `p` exactly once. Request-validation or heap-
-/// localization failure returns null while leaving it live; allocation failure frees it exactly
-/// once. A null `p` requests a new allocation. In-place success returns the still-live old
-/// allocation; moved success returns the new allocation with the preserved prefix after freeing
-/// the old, with no additional free here.
-pub unsafe extern "C" fn mi_reallocf(p: *mut c_void, newsize: usize) -> *mut c_void {
-    if let Ok(layout) = crate::core_types::LayoutRequest::malloc(newsize) {
-        // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
-        // local mutation. The caller keeps the optional old allocation stable and permits the
-        // reallocf helper's documented allocation-failure free.
-        unsafe { mi_theap_reallocf_req_raw(_mi_theap_default(), p, layout) }
-    } else {
-        if !p.is_null() {
-            // SAFETY: invalid layout is the reallocf operation's single terminal free of the live
-            // nonnull old allocator allocation supplied by the caller.
-            unsafe { crate::allocator::free::mi_free(p) };
-        }
-        core::ptr::null_mut()
-    }
-}
-
-/// # Safety
-/// `p` must be null or identify a live allocation returned by this allocator. Its page and block
-/// metadata must remain stable, without concurrent free or realloc, until this operation returns
-/// or consumes it. Invalid layout, pointer validation, heap localization, or allocation failure
-/// returns null with the old allocation live. A null `p` requests a new zeroed allocation. In-place
-/// success returns the still-live old allocation; moved success returns a new allocation with the
-/// preserved prefix and zeroed new tail after freeing the old.
+/// `p` must be null or identify a live allocation returned by this allocator.
 pub unsafe extern "C" fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_void {
     if let Ok(layout) = crate::core_types::LayoutRequest::zalloc(newsize) {
-        // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
-        // local mutation. The caller keeps the optional old allocation stable, and the validated
-        // layout carries the zero-new-tail policy through disposition.
         unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, layout) }
     } else {
         core::ptr::null_mut()
@@ -1808,278 +1276,36 @@ pub unsafe extern "C" fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_v
 }
 
 /// # Safety
-/// `p` must be null or identify a live allocation returned by this allocator. Its page and block
-/// metadata must remain stable, without concurrent free or realloc, until this operation returns
-/// or consumes it. Product overflow returns null with the old allocation live. Request-validation,
-/// heap-localization, or allocation failure also leaves it live. A null `p` requests a new checked
-/// zeroed allocation. In-place success returns the still-live old allocation. Moved success returns
-/// a new allocation with the preserved prefix and zeroed new tail after freeing the old allocation.
+/// `p` must be null or identify a live allocation returned by this allocator.
+#[allow(dead_code)]
 pub unsafe extern "C" fn mi_recalloc(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
     let Some(req) = calloc_request_or_report(count, size) else {
         return ptr::null_mut();
     };
-    // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
-    // local mutation. The caller keeps the optional old allocation stable through the checked
-    // calloc disposition, and `req` carries the zero-new-tail policy.
-    unsafe { mi_theap_recalloc_raw(_mi_theap_default(), p, req) }
+    unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, req.layout()) }
 }
 
 /// # Safety
 /// Null `heap` returns null. If nonnull, `heap` must identify a live initialized
-/// heap owned by the current thread, with a stable heap-to-thread-heap
-/// association and no concurrent teardown, reassignment, or non-protocol
-/// mutation. The caller must keep the selected local TLD, direct cache, page
-/// queues, free lists, statistics, and guarded-allocation sampling state
-/// exclusively mutable; protocol atomic remote-free publication is permitted.
-/// `p` must be null or a live allocation returned by this allocator whose
-/// page-map registration, page and block metadata, and backing remain stable
-/// without concurrent free, realloc, or teardown until this call returns or
-/// consumes it. Page-map, arena, allocator configuration, and lifecycle state
-/// must remain initialized and stable. Synchronous initialization,
-/// deferred-free, collection, arena, guarded-allocation, tracking, or
-/// diagnostic callbacks and their opaque arguments must remain valid, must not
-/// incompatibly reenter local heap state, and must not unwind. A null `p`
-/// requests a new allocation. Invalid layout, request validation, heap
-/// localization, or allocation failure returns null with a nonnull `p` live; an
-/// in-place success returns it, while a moved success frees it once after
-/// copying its preserved prefix.
+/// heap owned by the current thread. `p` must be null or a live allocation.
 pub unsafe extern "C" fn mi_heap_realloc(
     heap: *mut mi_heap_t,
     p: *mut c_void,
     newsize: usize,
 ) -> *mut c_void {
-    // SAFETY: the caller proves that nonnull `heap` is live initialized heap
-    // metadata; this operation only classifies that raw pointer.
     let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
         return core::ptr::null_mut();
     };
     let Ok(layout) = crate::core_types::LayoutRequest::malloc(newsize) else {
         return core::ptr::null_mut();
     };
-    // SAFETY: the caller keeps any nonnull old allocation and its metadata
-    // stable through validation; the null output requires no writable storage.
     let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, ptr::null_mut()) }) else {
         return core::ptr::null_mut();
     };
-    // SAFETY: the caller keeps the classified heap current-thread owned with a
-    // stable association while the resolver localizes it.
     let Some(theap) = (unsafe { mi_heap_borrowed_theap_local(heap) }) else {
         return core::ptr::null_mut();
     };
-    // SAFETY: successful localization proves the live current-thread heap; the
-    // caller preserves its exclusive allocation state and the request's old
-    // allocation remains stable through the terminal realloc disposition.
     unsafe { mi_theap_realloc_typed(theap, req) }
-}
-
-/// # Safety
-/// A null `heap` returns null without inspecting or consuming `p`. If nonnull,
-/// `heap` must identify a live initialized heap owned by the current thread and
-/// remain stable without concurrent teardown, reassignment, or non-protocol
-/// mutation. The caller must exclusively own its local TLD, cache, queues,
-/// free-lists, guarded sampling, and statistics mutation; protocol atomic
-/// remote-free publication is permitted. The heap's page map, arena, backing,
-/// configuration, and lifecycle state must remain initialized and stable.
-///
-/// `p` must be null or a live allocation returned by this allocator, with stable
-/// page, block, and backing metadata and no concurrent free, realloc, or
-/// teardown. Allocation, initialization, deferred-free, collection, arena,
-/// guarded-allocation, tracking, and diagnostic callbacks and opaque arguments
-/// must remain valid, non-reentrant for this allocation state, and non-unwinding.
-///
-/// Product overflow or invalid layout returns null and leaves a nonnull `p`
-/// live. A null `p` requests a new allocation. Request validation, heap
-/// localization, and allocation failure leave a nonnull `p` live; in-place
-/// success returns it, while moved success copies the preserved prefix and frees
-/// it exactly once.
-pub unsafe extern "C" fn mi_heap_reallocn(
-    heap: *mut mi_heap_t,
-    p: *mut c_void,
-    count: usize,
-    size: usize,
-) -> *mut c_void {
-    // SAFETY: a nonnull raw heap is caller-proven live and current-thread owned;
-    // this only classifies it and a null heap returns before inspecting `p`.
-    let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
-        return ptr::null_mut();
-    };
-    let Some(product) = alloc_product_or_report(count, size) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: the caller keeps the optional old allocation and diagnostic path
-    // live; validation preserves it on failure and packages it only on success.
-    let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, product.layout(), ptr::null_mut()) })
-    else {
-        return ptr::null_mut();
-    };
-    // SAFETY: the caller keeps the classified heap associated with its current
-    // thread and exclusively available for this allocation operation.
-    let Some(theap) = (unsafe { mi_heap_borrowed_theap_local(heap) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: `req` was constructed immediately above from `product.layout()`,
-    // so it retains that identical checked-product layout and `Zeroed::No`
-    // policy. The localized heap and caller-proven old allocation remain live
-    // and stable through the terminal reallocn disposition.
-    unsafe { mi_theap_reallocn_req(theap, product, req) }
-}
-
-/// # Safety
-/// A null `heap` returns null without inspecting or consuming `p`. If nonnull,
-/// `heap` must identify a live initialized heap owned by the current thread and
-/// remain stable without concurrent teardown or non-protocol mutation. The
-/// caller must exclusively own its local TLD, cache, queue, free-list, guarded
-/// sampling, and statistics mutation; protocol atomic remote-free publication
-/// is permitted. The heap's page map, arena, backing, configuration, and
-/// lifecycle state must remain initialized and stable.
-///
-/// `p` must be null or a live allocation returned by this allocator, with stable
-/// page, block, and backing metadata and no concurrent free, realloc, or
-/// teardown. Allocation, initialization, deferred-free, collection, arena,
-/// guarded-allocation, tracking, and diagnostic callbacks and opaque arguments
-/// must remain valid, non-reentrant for this allocation state, and non-unwinding.
-///
-/// Invalid layout frees a nonnull `p` exactly once after heap classification;
-/// request-validation and heap-localization failure leave it live. A null `p`
-/// requests a new allocation. After a valid request, allocation failure frees a
-/// nonnull old allocation exactly once; in-place success returns it, while moved
-/// success copies the preserved prefix and frees it exactly once.
-pub unsafe extern "C" fn mi_heap_reallocf(
-    heap: *mut mi_heap_t,
-    p: *mut c_void,
-    newsize: usize,
-) -> *mut c_void {
-    // SAFETY: a nonnull raw heap is caller-proven live and current-thread owned;
-    // this only classifies that pointer and returns before touching `p` for null.
-    let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
-        return core::ptr::null_mut();
-    };
-    let Ok(layout) = crate::core_types::LayoutRequest::malloc(newsize) else {
-        if !p.is_null() {
-            // SAFETY: after successful heap classification, the caller-proven
-            // live old allocation is consumed exactly once on this layout-failure
-            // path, with no later access through `p`.
-            unsafe { crate::allocator::free::mi_free(p) };
-        }
-        return core::ptr::null_mut();
-    };
-    // SAFETY: the optional old allocation and diagnostic path are caller-proven
-    // live; validation retains it on failure and packages it only on success.
-    let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, ptr::null_mut()) }) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: the caller keeps the classified heap associated with its current
-    // thread and exclusively available for this allocation operation.
-    let Some(theap) = (unsafe { mi_heap_borrowed_theap_local(heap) }) else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: the localized heap and validated request retain the documented
-    // reallocf ownership protocol, including its terminal free on allocation
-    // failure for a nonnull old allocation.
-    unsafe { mi_theap_reallocf_req(theap, req) }
-}
-
-/// # Safety
-/// A null `heap` returns null without inspecting or consuming `p`. If nonnull,
-/// `heap` must identify a live initialized heap owned by the current thread and
-/// remain stable without concurrent teardown, reassignment, or non-protocol
-/// mutation. The caller must exclusively own its local TLD, cache, queues,
-/// free-lists, guarded sampling, and statistics mutation; protocol atomic
-/// remote-free publication is permitted. The heap's page map, arena, backing,
-/// configuration, and lifecycle state must remain initialized and stable.
-///
-/// `p` must be null or a live allocation returned by this allocator, with stable
-/// page, block, and backing metadata and no concurrent free, realloc, or
-/// teardown. Allocation, initialization, deferred-free, collection, arena,
-/// guarded-allocation, tracking, and diagnostic callbacks and opaque arguments
-/// must remain valid, non-reentrant for this allocation state, and non-unwinding.
-///
-/// Invalid layout, request validation, heap localization, or allocation failure
-/// returns null without consuming a nonnull `p`. A null `p` requests a new
-/// zeroed allocation. In-place success returns a nonnull old allocation; moved
-/// success copies its preserved prefix, zeroes the newly added bytes, and frees
-/// it exactly once.
-pub unsafe extern "C" fn mi_heap_rezalloc(
-    heap: *mut mi_heap_t,
-    p: *mut c_void,
-    newsize: usize,
-) -> *mut c_void {
-    // SAFETY: a nonnull raw heap is caller-proven live and current-thread owned;
-    // this only classifies it and a null heap returns before inspecting `p`.
-    let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
-        return ptr::null_mut();
-    };
-    let Ok(layout) = crate::core_types::LayoutRequest::zalloc(newsize) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: the caller keeps the optional old allocation and diagnostic path
-    // live; validation preserves it on failure and packages it only on success.
-    let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, ptr::null_mut()) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: the caller keeps the classified heap associated with its current
-    // thread and exclusively available for this allocation operation.
-    let Some(theap) = (unsafe { mi_heap_borrowed_theap_local(heap) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: `req` was constructed immediately above from this
-    // `LayoutRequest::zalloc` layout, so it retains that identical layout and
-    // `Zeroed::Yes` policy. The localized heap and caller-proven old allocation
-    // remain live and stable through terminal disposition.
-    unsafe { mi_theap_realloc_typed(theap, req) }
-}
-
-/// # Safety
-/// A null `heap` returns null without inspecting or consuming `p`. If nonnull,
-/// `heap` must identify a live initialized heap owned by the current thread and
-/// remain stable without concurrent teardown, reassignment, or non-protocol
-/// mutation. The caller must exclusively own its local TLD, cache, queues,
-/// free-lists, guarded sampling, and statistics mutation; protocol atomic
-/// remote-free publication is permitted. The heap's page map, arena, backing,
-/// configuration, and lifecycle state must remain initialized and stable.
-///
-/// `p` must be null or a live allocation returned by this allocator, with stable
-/// page, block, and backing metadata and no concurrent free, realloc, or
-/// teardown. Allocation, initialization, deferred-free, collection, arena,
-/// guarded-allocation, tracking, and diagnostic callbacks and opaque arguments
-/// must remain valid, non-reentrant for this allocation state, and non-unwinding.
-///
-/// Product or layout validation, request validation, heap localization, or
-/// allocation failure returns null without consuming a nonnull `p`. A null `p`
-/// requests a new zeroed allocation. In-place success returns a nonnull old
-/// allocation; moved success copies its preserved prefix, zeroes the newly added
-/// bytes, and frees it exactly once.
-pub unsafe extern "C" fn mi_heap_recalloc(
-    heap: *mut mi_heap_t,
-    p: *mut c_void,
-    count: usize,
-    size: usize,
-) -> *mut c_void {
-    // SAFETY: a nonnull raw heap is caller-proven live and current-thread owned;
-    // this only classifies it and a null heap returns before inspecting `p`.
-    let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
-        return ptr::null_mut();
-    };
-    let Some(req) = calloc_request_or_report(count, size) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: the caller keeps the optional old allocation and diagnostic path
-    // live; validation preserves it on failure and packages it only on success.
-    let Some(realloc_req) =
-        (unsafe { mi_realloc_request_from_ptr(p, req.layout(), ptr::null_mut()) })
-    else {
-        return ptr::null_mut();
-    };
-    // SAFETY: the caller keeps the classified heap associated with its current
-    // thread and exclusively available for this allocation operation.
-    let Some(theap) = (unsafe { mi_heap_borrowed_theap_local(heap) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: `realloc_req` was constructed immediately above from
-    // `req.layout()`, so both retain the identical checked product layout and
-    // `Zeroed::Yes` policy. The localized heap and caller-proven old allocation
-    // remain live and stable through terminal recalloc disposition.
-    unsafe { mi_theap_recalloc(theap, req, realloc_req) }
 }
 
 /// # Safety

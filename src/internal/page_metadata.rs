@@ -32,7 +32,7 @@ pub unsafe fn mi_page_heap(page: *const mi_page_t) -> *mut mi_heap_t {
     unsafe {
         let mut heap = (*page).heap;
         if crate::internal::mi_likely(heap.is_null()) {
-            heap = crate::mimalloc::mi_heap_main();
+            heap = crate::allocator::init::mi_heap_main();
         }
         crate::internal::mi_assert_internal!(!heap.is_null());
         heap

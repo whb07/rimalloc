@@ -34,7 +34,6 @@ use crate::pal::contract::{self, mi_os_mem_config_t};
 use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
 
 pub(crate) use lock::Lock;
-pub use sys::c_wchar;
 pub(crate) use sys::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
 pub(crate) use tls::Tls;
 
@@ -524,10 +523,6 @@ impl contract::Services for Os {
             _mi_strlcpy(result, value, result_size);
             true
         }
-    }
-
-    unsafe fn c_getenv(name: *const c_char) -> *const c_char {
-        unsafe { sys::getenv(name) }
     }
 
     // Android has one node: its sandbox need not allow the NUMA system calls,

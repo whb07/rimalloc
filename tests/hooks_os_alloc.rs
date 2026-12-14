@@ -3,14 +3,12 @@
 
 #![cfg(mi_pal = "hooks")]
 
+use core::alloc::Layout;
 use core::ptr::NonNull;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use rimalloc::hooks;
-use rimalloc::raw::{
-    mi_free, mi_is_in_heap_region, mi_malloc, mi_realloc, mi_usable_size, mi_zalloc,
-};
+use rimalloc::{Rimalloc, hooks};
 
 #[path = "support/hooks_embedder.rs"]
 mod embedder;
@@ -67,26 +65,30 @@ fn allocations_of_every_size_class_round_trip() {
             .into_iter()
             .enumerate()
         {
-            let p = mi_malloc(size).cast::<u8>();
-            assert!(!p.is_null(), "malloc({size})");
-            assert!(mi_usable_size(p.cast()) >= size);
-            assert!(mi_is_in_heap_region(p.cast()));
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            let slice = Rimalloc.allocate(layout).expect("allocate");
+            let p = slice.as_ptr().cast::<u8>();
+            assert!(Rimalloc.usable_size(slice.cast()) >= size);
+            assert!(Rimalloc.owns(p));
             fill(p, size, index as u8);
-            let grown = mi_realloc(p.cast(), size * 2).cast::<u8>();
-            assert!(!grown.is_null(), "realloc({size})");
-            assert!(holds(grown, size, index as u8));
-            mi_free(grown.cast());
+            let grown_layout = Layout::from_size_align(size * 2, 8).unwrap();
+            let grown = Rimalloc
+                .grow(slice.cast(), layout, grown_layout)
+                .expect("grow");
+            let gp = grown.as_ptr().cast::<u8>();
+            assert!(holds(gp, size, index as u8));
+            Rimalloc.deallocate(grown.cast(), grown_layout);
         }
 
-        let zeroed = mi_zalloc(4096).cast::<u8>();
-        assert!(holds(zeroed, 4096, 0));
-        mi_free(zeroed.cast());
+        let zlayout = Layout::from_size_align(4096, 8).unwrap();
+        let zeroed = Rimalloc.allocate_zeroed(zlayout).expect("allocate_zeroed");
+        assert!(holds(zeroed.as_ptr().cast::<u8>(), 4096, 0));
+        Rimalloc.deallocate(zeroed.cast(), zlayout);
 
-        // Neither is in the page map; both are no-ops or `false`, not faults.
-        mi_free(core::ptr::null_mut());
-        assert!(!mi_is_in_heap_region(core::ptr::null()));
+        // Neither is in the page map; both return `false`/0, not faults.
+        assert!(!Rimalloc.owns(core::ptr::null()));
         let stack = 0_u64;
-        assert!(!mi_is_in_heap_region((&raw const stack).cast()));
+        assert!(!Rimalloc.owns((&raw const stack).cast()));
     }
 }
 
@@ -105,9 +107,10 @@ fn blocks_cross_threads_and_outlive_the_thread_that_made_them() {
                     (0..BLOCKS)
                         .map(|block| {
                             let size = 16 + (id * 37 + block * 11 + round) % 2048;
+                            let layout = Layout::from_size_align(size, 8).unwrap();
+                            let slice = Rimalloc.allocate(layout).expect("alloc");
+                            let p = slice.as_ptr().cast::<u8>();
                             // SAFETY: the block is written within its size.
-                            let p = unsafe { mi_malloc(size) }.cast::<u8>();
-                            assert!(!p.is_null());
                             unsafe { fill(p, size, id as u8) };
                             (p as usize, size, id as u8)
                         })
@@ -128,11 +131,12 @@ fn blocks_cross_threads_and_outlive_the_thread_that_made_them() {
             .map(|chunk| {
                 thread::spawn(move || {
                     for (p, size, tag) in chunk {
-                        let p = p as *mut u8;
+                        let p = NonNull::new(p as *mut u8).unwrap();
+                        let layout = Layout::from_size_align(size, 8).unwrap();
                         // SAFETY: each block is still live and freed once.
                         unsafe {
-                            assert!(holds(p, size, tag), "block was overwritten");
-                            mi_free(p.cast());
+                            assert!(holds(p.as_ptr(), size, tag), "block was overwritten");
+                            Rimalloc.deallocate(p, layout);
                         }
                     }
                 })
@@ -153,23 +157,24 @@ fn a_donated_region_is_served_alongside_the_page_allocator() {
 
     // The allocator fills the arenas it has, the donated one among them,
     // before it asks the page allocator for another.
-    let in_region = |p: *mut u8| {
+    let in_region = |p: NonNull<u8>| {
         let start = region.ptr.as_ptr() as usize;
-        (start..start + REGION).contains(&(p as usize))
+        (start..start + REGION).contains(&(p.as_ptr() as usize))
     };
+    let layout = Layout::from_size_align(1 << 20, 8).unwrap();
     // SAFETY: each block is used within its size and freed once.
     unsafe {
         let mut blocks = Vec::new();
         while !blocks.iter().copied().any(in_region) {
             assert!(blocks.len() < 512, "the donated region was never used");
-            let p = mi_malloc(1 << 20).cast::<u8>();
-            assert!(!p.is_null());
-            fill(p, 1 << 20, blocks.len() as u8);
+            let slice = Rimalloc.allocate(layout).expect("alloc");
+            let p: NonNull<u8> = slice.cast();
+            fill(p.as_ptr(), 1 << 20, blocks.len() as u8);
             blocks.push(p);
         }
         for (index, p) in blocks.into_iter().enumerate() {
-            assert!(holds(p, 1 << 20, index as u8));
-            mi_free(p.cast());
+            assert!(holds(p.as_ptr(), 1 << 20, index as u8));
+            Rimalloc.deallocate(p, layout);
         }
     }
 }

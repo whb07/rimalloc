@@ -233,12 +233,6 @@ pub(crate) trait Services {
         false
     }
 
-    /// C `getenv`: the value of `name` in the process environment, or null.
-    /// The allocator's own options use [`Services::getenv`] instead.
-    unsafe fn c_getenv(_name: *const c_char) -> *const c_char {
-        core::ptr::null()
-    }
-
     fn numa_node() -> usize {
         0
     }

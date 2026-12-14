@@ -13,11 +13,13 @@ fn main() {}
 
 #[cfg(unix)]
 mod unix {
+    use core::alloc::Layout;
     use core::ffi::{c_char, c_int, c_void};
+    use core::ptr::NonNull;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use rimalloc::raw::{mi_free, mi_malloc};
+    use rimalloc::Rimalloc;
 
     unsafe extern "C-unwind" {
         fn pthread_exit(value: *mut c_void) -> !;
@@ -34,14 +36,18 @@ mod unix {
 
     /// Allocates, as a library releasing its per-thread state may.
     unsafe extern "C" fn other_library_destructor(value: *mut c_void) {
-        // SAFETY: the block is written within its size and freed once.
-        unsafe {
-            let p = mi_malloc(128).cast::<u8>();
-            if p.is_null() {
+        let layout = Layout::from_size_align(128, 8).unwrap();
+        match Rimalloc.allocate(layout) {
+            Ok(slice) => {
+                // SAFETY: the block is written within its size and freed once.
+                unsafe {
+                    let p = slice.as_ptr().cast::<u8>();
+                    p.write_bytes(0x5a, 128);
+                    Rimalloc.deallocate(slice.cast(), layout);
+                }
+            }
+            Err(_) => {
                 ALLOCATION_FAILED.store(true, Ordering::Relaxed);
-            } else {
-                p.write_bytes(0x5a, 128);
-                mi_free(p.cast());
             }
         }
         if ROUNDS_RUN.fetch_add(1, Ordering::Release) + 1 < ROUNDS {
@@ -68,17 +74,18 @@ mod unix {
             std::process::exit(1);
         }
         // A block the main thread made outlives it and is freed here.
-        let from_main = from_main as *mut u8;
+        let layout = Layout::from_size_align(4096, 8).unwrap();
+        let from_main = NonNull::new(from_main as *mut u8).unwrap();
         // SAFETY: the block is live, 4096 bytes, and freed once.
         unsafe {
-            let intact = core::slice::from_raw_parts(from_main, 4096)
+            let intact = core::slice::from_raw_parts(from_main.as_ptr(), 4096)
                 .iter()
                 .all(|byte| *byte == 0x11);
             if !intact {
                 eprintln!("a block of the exited main thread was overwritten");
                 std::process::exit(1);
             }
-            mi_free(from_main.cast());
+            Rimalloc.deallocate(from_main, layout);
         }
         println!("ok: the main thread exited and its destructors allocated {ROUNDS} times");
         std::process::exit(0);
@@ -93,10 +100,11 @@ mod unix {
         // SAFETY: `getauxval` takes a scalar key.
         assert_ne!(unsafe { libc::getauxval(libc::AT_PAGESZ) }, 0);
 
+        let layout = Layout::from_size_align(4096, 8).unwrap();
+        let slice = Rimalloc.allocate(layout).expect("main allocation");
         // SAFETY: the block is written within its size; the worker frees it.
         let from_main = unsafe {
-            let p = mi_malloc(4096).cast::<u8>();
-            assert!(!p.is_null());
+            let p = slice.as_ptr().cast::<u8>();
             p.write_bytes(0x11, 4096);
             p as usize
         };

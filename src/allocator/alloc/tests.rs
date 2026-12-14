@@ -13,22 +13,10 @@ fn empty_wrong() -> *mut mi_theap_t {
 
 // Every small entry point on the inline fast path. On a fresh thread both the default heap and
 // the explicit `_mi_theap_empty` are the uninitialized empty sentinel.
-const SMALL_ENTRIES: [(&str, Entry, bool); 12] = [
+const SMALL_ENTRIES: [(&str, Entry, bool); 5] = [
     ("mi_malloc", |n| mi_malloc(n), false),
     ("mi_zalloc", |n| mi_zalloc(n), true),
     ("mi_calloc", |n| mi_calloc(1, n), true),
-    ("mi_malloc_small", |n| unsafe { mi_malloc_small(n) }, false),
-    ("mi_zalloc_small", |n| unsafe { mi_zalloc_small(n) }, true),
-    (
-        "mi_umalloc_small",
-        |n| unsafe { mi_umalloc_small(n, ptr::null_mut()) },
-        false,
-    ),
-    (
-        "mi_uzalloc_small",
-        |n| unsafe { mi_uzalloc_small(n, ptr::null_mut()) },
-        true,
-    ),
     (
         "mi_theap_malloc(default)",
         |n| unsafe { mi_theap_malloc(_mi_theap_default(), n) },
@@ -38,21 +26,6 @@ const SMALL_ENTRIES: [(&str, Entry, bool); 12] = [
         "mi_theap_malloc(empty)",
         |n| unsafe { mi_theap_malloc(empty(), n) },
         false,
-    ),
-    (
-        "mi_theap_zalloc(empty)",
-        |n| unsafe { mi_theap_zalloc(empty(), n) },
-        true,
-    ),
-    (
-        "mi_theap_malloc_small(empty)",
-        |n| unsafe { mi_theap_malloc_small(empty(), n) },
-        false,
-    ),
-    (
-        "mi_theap_zalloc_small(empty)",
-        |n| unsafe { mi_theap_zalloc_small(empty(), n) },
-        true,
     ),
 ];
 
@@ -144,15 +117,67 @@ fn first_small_allocation_on_a_thread_resolves_the_empty_sentinel() {
 #[test]
 fn small_allocation_from_the_wrong_thread_sentinel_returns_null() {
     let before = sentinel_state(empty_wrong());
-    let entries: [unsafe fn(*mut mi_theap_t, usize) -> *mut c_void; 4] = [
-        |t, n| unsafe { mi_theap_malloc(t, n) },
-        |t, n| unsafe { mi_theap_zalloc(t, n) },
-        |t, n| unsafe { mi_theap_malloc_small(t, n) },
-        |t, n| unsafe { mi_theap_zalloc_small(t, n) },
-    ];
+    let entries: [unsafe fn(*mut mi_theap_t, usize) -> *mut c_void; 1] =
+        [|t, n| unsafe { mi_theap_malloc(t, n) }];
     for entry in entries {
         // SAFETY: the wrong-thread sentinel is a supported input; it resolves to no heap.
         assert!(unsafe { entry(empty_wrong(), 64) }.is_null());
     }
     assert_eq!(sentinel_state(empty_wrong()), before);
+}
+
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[test]
+fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
+    let os_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    assert!(os_page >= 4096 && os_page.is_power_of_two());
+    let mut prev = 0usize;
+    for req in [
+        0usize,
+        1,
+        8,
+        64,
+        os_page - 1,
+        os_page,
+        os_page + 1,
+        65_536,
+        1_048_576,
+        16 * 1024 * 1024 - 1,
+        16 * 1024 * 1024,
+        16 * 1024 * 1024 + 1,
+    ] {
+        let good = crate::allocator::page::bins::mi_good_size(req);
+        assert!(good >= req.max(core::mem::size_of::<usize>()));
+        assert!(good >= prev);
+        if req >= 16 * 1024 * 1024 {
+            assert_eq!(good % os_page, 0);
+        }
+        prev = good;
+    }
+}
+
+#[cfg(all(feature = "guarded", not(miri)))]
+#[test]
+fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
+    std::thread::spawn(|| unsafe {
+        let theap = crate::allocator::init::_mi_theap_default();
+        assert!(!theap.is_null());
+        crate::allocator::init::mi_theap_guarded_set_size_bound(theap, 16, 4096);
+        crate::allocator::init::mi_theap_guarded_set_sample_rate(theap, 1, 1);
+
+        let p = mi_malloc(64).cast::<u8>();
+        assert!(!p.is_null());
+        let usable = crate::allocator::free::mi_usable_size(p.cast());
+        assert!(usable >= 64);
+        // Writing the entire reported usable span must never hit the trailing guard page.
+        p.write_bytes(0x5a, usable);
+        assert_eq!(*p.add(usable - 1), 0x5a);
+
+        let q = mi_realloc(p.cast(), 128).cast::<u8>();
+        assert!(!q.is_null());
+        assert_eq!(*q.add(63), 0x5a);
+        mi_free(q.cast());
+    })
+    .join()
+    .unwrap();
 }

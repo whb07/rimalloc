@@ -42,15 +42,6 @@ fn scalar_constructors_preserve_zero_and_upper_bound_values() {
 }
 
 #[test]
-fn slice_index_checked_add_reports_overflow() {
-    assert_eq!(
-        SliceIndex::new(3).checked_add(4).map(SliceIndex::get),
-        Some(7)
-    );
-    assert_eq!(SliceIndex::new(usize::MAX).checked_add(1), None);
-}
-
-#[test]
 fn scalar_constructor_boundaries_cover_overflow_and_limits() {
     let max_power_of_two = 1usize << (usize::BITS - 1);
     assert_eq!(
@@ -170,8 +161,6 @@ fn numa_node_models_any_and_normalized_affinity() {
     assert!(any.is_suitable_for(node));
     assert!(NumaNode::new(5).is_suitable_for(node));
     assert!(!NumaNode::new(4).is_suitable_for(node));
-    assert_eq!(node.normalize(4).get(), 1);
-    assert_eq!(node.normalize(0).get(), -1);
 }
 
 #[test]

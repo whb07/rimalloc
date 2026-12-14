@@ -56,10 +56,7 @@ pub(crate) use counts::{
     mi_page_set_reserved_count, mi_page_set_used_count, mi_page_used_count,
 };
 pub use counts::{mi_page_queue_is_full, mi_page_queue_is_huge, mi_page_queue_is_special};
-pub use deferred::mi_register_deferred_free;
-pub(crate) use deferred::{
-    _mi_deferred_free, registered_deferred_free_callback, restore_deferred_free_callback,
-};
+pub(crate) use deferred::_mi_deferred_free;
 pub use flags::{
     mi_page_is_abandoned, mi_page_is_huge, mi_page_is_in_full, mi_page_set_in_full,
     mi_page_set_theap, mi_page_theap,
@@ -2332,7 +2329,7 @@ unsafe fn malloc_generic_body<const COUNTED: bool>(
             let generic_collect = crate::allocator::policy::ActivePolicy::generic_collect_limit();
             if generic_collect.reached_by((*raw_theap).generic_collect_count) {
                 (*raw_theap).generic_collect_count = 0;
-                crate::mimalloc::mi_theap_collect(raw_theap, false);
+                crate::allocator::thread_heap::mi_theap_collect(raw_theap, false);
             }
         }
         local_theap
@@ -2344,7 +2341,7 @@ unsafe fn malloc_generic_body<const COUNTED: bool>(
     let available = unsafe {
         let mut available = mi_find_page_typed(local_theap, layout.padded(), huge_alignment);
         if available.is_none() {
-            crate::mimalloc::mi_theap_collect(local_theap.ptr().as_ptr(), true);
+            crate::allocator::thread_heap::mi_theap_collect(local_theap.ptr().as_ptr(), true);
             available = mi_find_page_typed(local_theap, layout.padded(), huge_alignment);
         }
         available

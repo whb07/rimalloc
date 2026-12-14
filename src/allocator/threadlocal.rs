@@ -14,7 +14,9 @@ use crate::bitmap::{
 };
 use crate::bits::MI_SIZE_BITS;
 use crate::core_types::{ArenaPtr, SliceIndex, ThreadLocalClaimCallback, ThreadSeq};
-use crate::mimalloc::{mi_free, mi_rezalloc, mi_zalloc_aligned};
+use crate::allocator::aligned::mi_zalloc_aligned;
+use crate::allocator::alloc::mi_rezalloc;
+use crate::allocator::free::mi_free;
 use crate::pal::{self, ThreadSlot};
 use crate::types::{mi_arena_t, mi_thread_local_t, mi_thread_locals_t, mi_tls_slot_t};
 

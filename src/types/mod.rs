@@ -21,9 +21,9 @@ pub(crate) mod validation_extra;
 pub use constants::*;
 
 pub(crate) use ptr::{
-    ArenaPtr, BlockPtr, HeapPtr, InteriorUserPtr, OsMemPtr, PageBlockLayout, PageBlockRange,
-    PageConstPtr, PagePtr, PageQueuePtr, SliceStart, SubprocPtr, ThreadHeapPtr, TldPtr, UserPtr,
-    ptr_addr_diff, ptr_align_down, ptr_align_up, ptr_exposed_addr, ptr_is_aligned,
+    ArenaPtr, BlockPtr, HeapPtr, OsMemPtr, PageBlockLayout, PageBlockRange, PageConstPtr, PagePtr,
+    PageQueuePtr, SliceStart, SubprocPtr, ThreadHeapPtr, TldPtr, UserPtr, ptr_addr_diff,
+    ptr_align_down, ptr_align_up, ptr_exposed_addr, ptr_is_aligned,
 };
 
 pub(crate) use scalar::PageMapIndex;
@@ -36,8 +36,8 @@ pub(crate) use scalar::{
 };
 
 pub(crate) use layout::{
-    AllocProduct, CallocRequest, ItemCount, LayoutRequest, MallocGenericFlags, MaybeHugeAlignment,
-    OldAllocation, PreserveBytes, ReallocRequest, Zeroed,
+    CallocRequest, ItemCount, LayoutRequest, MallocGenericFlags, MaybeHugeAlignment, OldAllocation,
+    PreserveBytes, ReallocRequest, Zeroed,
 };
 
 pub(crate) use page::{
@@ -52,10 +52,12 @@ pub(crate) use validation::{
     ValidatedFreeParts, WasGuarded,
 };
 
+#[allow(unused_imports)]
+pub(crate) use memid::ExternalMem;
 pub(crate) use memid::{
-    ArenaMem, ArenaMemId, BlockIndex, CommittedBytes, ExternalMem, InitiallyCommitted,
-    InitiallyZero, MemId, MemIdView, MemKindCode, MetaMem, NoneMem, OsMem, OsMemId, OsMemKind,
-    Pinned, ReservedBytes, StaticMem,
+    ArenaMem, ArenaMemId, BlockIndex, CommittedBytes, InitiallyCommitted, InitiallyZero, MemId,
+    MemIdView, MemKindCode, MetaMem, NoneMem, OsMem, OsMemId, OsMemKind, Pinned, ReservedBytes,
+    StaticMem,
 };
 
 pub(crate) use page_states::{

@@ -28,9 +28,6 @@ compile_error!("src/pal/sys/linux.rs has no bindings for this architecture and C
 
 pub(crate) type c_ulong = u64;
 pub(crate) type ssize_t = isize;
-/// C `wchar_t` is 32 bits wide; glibc and musl make it signed on x86-64 and
-/// unsigned on aarch64, which no caller here depends on.
-pub type c_wchar = i32;
 #[cfg(target_os = "linux")]
 pub(crate) type pthread_key_t = core::ffi::c_uint;
 #[cfg(target_os = "android")]
@@ -182,6 +179,7 @@ unsafe extern "C" {
     pub(crate) fn close(fd: c_int) -> c_int;
     pub(crate) fn access(path: *const c_char, amode: c_int) -> c_int;
 
+    #[cfg(target_os = "android")]
     pub(crate) fn getenv(name: *const c_char) -> *const c_char;
     pub(crate) fn sysconf(name: c_int) -> c_long;
     pub(crate) fn pathconf(path: *const c_char, name: c_int) -> c_long;

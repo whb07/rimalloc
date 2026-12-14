@@ -1,360 +1,56 @@
 # Release Policy
 
-This repository is pre-release at version `0.1.0`, with packaging enabled.
+This repository is pre-release at version `0.1.0`.
 
 ## Supported Version Policy
 
 `SECURITY.md` is the authoritative supported-version policy. Before the first
 published release, security fixes apply to `master`. After releases exist, the
-latest published release line receives security patch releases, older release
-lines are unsupported unless release notes explicitly announce extended support,
-and release candidate or other pre-release branches stop receiving fixes when
-the final release is published, a newer candidate supersedes them, or the
-candidate is abandoned.
+latest published release line receives security patch releases unless release
+notes explicitly announce extended support.
 
-Release notes for every security fix must identify the affected versions, the
-first fixed version, and whether the fix shipped as a patch release on a
-supported line or requires upgrading to a newer line.
+## Public Contract
 
-## Production Contract
+`docs/api-inventory.md` is the authoritative public API inventory and
+`docs/api-snapshots/tier-s-u.txt` is the checked API snapshot:
 
-`docs/api-inventory.md` is the authoritative public API inventory for release
-signoff unless a future release explicitly introduces a separate
-`PUBLIC_API.md`. Release review must treat any mismatch between that inventory
-and the source as release-blocking until the inventory, compatibility policy,
-and API/ABI checks agree.
+- **Rust library (`rimalloc`):** five core types (`Rimalloc`, `Heap`, `Stats`,
+  `Config`, `AllocError`) with zero runtime dependencies and zero unmangled C
+  exports in default `rlib` builds.
+- **Freestanding / kernel embedder (`hooks`, `set_platform!`):** present on
+  `target_os = "none"` and `--cfg mi_pal="hooks"`.
+- **Sealed C ABI (`rimalloc-capi` + `include/rimalloc.h`):** 14 `rimalloc_*`
+  symbols under `--features c-abi`, plus platform libc/C++ interposition under
+  `--features interpose`.
 
-The production contract is split into compatibility tiers:
-
-- Tier S is the only stable safe Rust API surface.
-- Tier U is public unsafe Rust API. It receives Rust SemVer review, but it is
-  not Tier S and callers must uphold the documented unsafe obligations.
-- Tier R is the unsafe raw Rust facade. It remains Rust-path unstable unless a
-  later version explicitly stabilizes a subset.
-- Tier C is a C ABI contract only. It does not imply Rust ABI, Rust layout, or
-  Rust module-path stability.
-- Tier E is the public unsafe embedder interface (`rimalloc::hooks`,
-  `set_platform!`) for no-OS targets; it is unstable until externally exercised.
-- Tier I is private implementation machinery and is not public API.
-
-Release signoff must confirm that no new crate-root public item was added
-without inventory classification, compatibility review, and corresponding API
-snapshot updates.
-
-`docs/platforms.md` owns the maintained-target and artifact-status matrix used
-for release qualification.
-
-## Raw Facade Release Policy
-
-The current release policy keeps the public `raw` module available as Tier R.
-It is explicitly unsafe and Rust-path unstable. It exists for C-header parity,
-repository tests, benchmarks, and low-level integrations that can uphold the
-same pointer ownership, lifetime, layout, alignment, threading, and callback
-contracts as the C API. Keeping `raw` available does not stabilize translated
-implementation module paths or Rust layouts.
-
-## Tier S/U API Diff Snapshot
-
-Tier S and Tier U Rust source compatibility is tracked with
-`docs/api-snapshots/tier-s-u.txt`. The checked snapshot excludes Tier R raw
-paths and Tier C ABI symbols because those surfaces have separate raw-facade,
-symbol, and layout checks.
-
-After an intentional Tier S or Tier U API change, regenerate and review the
-snapshot:
+After any intentional public API change, regenerate and review the snapshot and
+update `CHANGELOG.md`:
 
 ```sh
 scripts/check-api-inventory.py --write-tier-su-snapshot
 scripts/check-api-inventory.py
 ```
 
-For release review against a previous tag:
+## Distribution Model
 
-```sh
-git show <previous-tag>:docs/api-snapshots/tier-s-u.txt > /tmp/previous-tier-s-u.txt
-diff -u /tmp/previous-tier-s-u.txt docs/api-snapshots/tier-s-u.txt
-```
+- **crates.io (`rimalloc`):** the pure `#![no_std]` zero-dependency Rust
+  allocator library, validated by `scripts/check-package.sh`.
+- **GitHub release assets (`rimalloc-capi`):** built from the tagged checkout
+  with `scripts/build-release-artifacts.py`, shipping `include/rimalloc.h`,
+  `librimalloc.so` / `librimalloc.dylib` (`c-abi` and `interpose`), preview
+  static archives, link metadata, and checksums.
 
-Any diff must be classified in `CHANGELOG.md` and reviewed against
-`docs/api-inventory.md`.
+## Release Checklist
 
-This snapshot review also applies to style-only refactors that touch
-`src/lib.rs`, `src/safe`, `src/ffi/callbacks.rs`, `src/raw`, or exported
-macros. Those changes can accidentally move, rename, or expose Rust items even
-when the intent is cleanup. Before merge, classify any public change as Tier S,
-Tier U, Tier R, or Tier C and add a changelog entry for intentional
-compatibility-sensitive changes.
+Before tagging a release:
 
-Before publishing a release, also run SemVer tooling against the previous
-published Rust API baseline, for example:
-
-```sh
-cargo semver-checks check-release
-```
-
-The SemVer tool result supplements the checked Tier S/U snapshot; it does not
-replace the Tier R raw-facade, Tier C ABI, layout, symbol, and feature checks.
-
-## Dynamic ABI Manifests
-
-Tier C dynamic exports are tracked with checked manifests under
-`docs/abi-manifests/` for the `c-abi` and `interpose` cdylib artifacts. Each
-manifest records the artifact build command plus symbol name, binding,
-visibility, version, and type.
-
-After an intentional dynamic ABI change, regenerate and review the manifests:
-
-```sh
-scripts/check-public-symbols.py --write-dynamic-manifests
-scripts/check-abi-symbols.sh
-```
-
-Any manifest diff must be classified in `CHANGELOG.md` and reviewed against
-`docs/abi.md`.
-
-For release review against a previous tag:
-
-```sh
-scripts/check-abi-diff.py --previous-ref <previous-tag>
-```
-
-For release review against an unpacked previous release asset directory:
-
-```sh
-scripts/check-abi-diff.py --previous-dir <previous-release>/abi-manifests
-```
-
-The diff check compares every checked manifest under `docs/abi-manifests/`.
-That includes current cdylib manifests and any staticlib manifests added by the
-static artifact policy. It classifies added, removed, possible-renamed,
-visibility-changed, binding-changed, version-changed, and type-changed symbols.
-Every intentional symbol change must be recorded in the changelog ABI section
-with `ABI-CHANGE: <manifest> <symbol>`, or with
-`ABI-CHANGE: <manifest> *` for an explicitly reviewed full-manifest baseline
-or broad artifact-mode update.
-
-## Static Archive Policy
-
-The `staticlib` artifact is preview-only for the current release policy. It may
-be built for repository parity checks, local source-build experiments, and
-static archive audits, but it is not a production-supported FFI distribution
-artifact until the static symbol contract, collision tests, and checked static
-manifests are complete.
-
-Release notes and release artifact names must make this visible. If static
-archives are attached for evaluation before the production policy changes, use
-a preview-marked name such as `rimalloc-static-preview` and state
-that the archive is not a stable static ABI.
-
-## FFI Artifact Distribution
-
-The chosen distribution model is a crates.io Rust crate plus GitHub release
-assets for FFI consumers. The crates.io package is the Rust library
-distribution and is validated by `scripts/check-package.sh`. Production C ABI
-libraries, C headers, link metadata, checksums, ABI manifests, and
-reproducibility notes are built from the tagged repository checkout and
-attached to the GitHub release.
-
-This model is intentional because repo-only release scripts, the `capi` crate
-(`publish = false`), and the vendored C headers under `mimalloc-3.3.2/include/`
-are not included in the crate package. FFI asset production therefore uses the
-full release checkout, not the published crate tarball.
-
-Build release library artifacts with:
-
-```sh
-scripts/build-release-artifacts.py
-```
-
-The script builds the Rust `rlib`, `c-abi` cdylib, `c-abi` staticlib preview,
-`interpose` cdylib, and `interpose` staticlib preview, one build of the `capi`
-crate per feature set. It
-copies outputs under
-`target/release-artifacts/artifacts/`, stages `mimalloc.h`,
-`mimalloc-stats.h`, `mimalloc-override.h`, and `mimalloc-new-delete.h` under
-`target/release-artifacts/include/`, generates
-`lib/pkgconfig/rimalloc.pc` and
-`lib/cmake/rimalloc/rimalloc-config.cmake`, and writes
-`target/release-artifacts/release-artifacts.json` with each artifact path,
-header path, link metadata path, feature set, target triple, release profile,
-rustc version, and SHA-256 checksum.
-
-The dry run also writes release integrity files:
-
-- `target/release-artifacts/SHA256SUMS` for every staged release file outside
-  the temporary build directory.
-- `target/release-artifacts/SHA256SUMS.sig`, an SSH Ed25519 detached signature
-  over `SHA256SUMS`.
-- `target/release-artifacts/integrity/abi-symbols/*.tsv` for every staged
-  cdylib/staticlib artifact.
-- `target/release-artifacts/integrity/signing/release-signing.pub` and
-  `target/release-artifacts/integrity/signing/release-allowed-signers`, used by
-  the dry-run signature verification path.
-- `target/release-artifacts/integrity/environment.txt`, captured with
-  `scripts/env-info.sh`.
-- `target/release-artifacts/integrity/benchmark-evidence.md`, which points to
-  `docs/performance.md` and the required benchmark commands.
-- `target/release-artifacts/integrity/dependencies.md`, generated from
-  `cargo metadata --locked --format-version 1 --all-features` and native tool
-  probes for the release dependency/build-tool report (runtime `[dependencies]`
-  is intentionally empty).
-
-Source tags use signed annotated Git tags (`git tag -s` with `gpg.format=ssh`),
-while binary release assets authenticate `SHA256SUMS` with an SSH Ed25519
-detached signature (namespace `file`, default identity `rimalloc_release`).
-Published releases must set `RIMALLOC_RELEASE_SIGNING_KEY` to the
-maintainer-controlled release SSH Ed25519 key (and optionally
-`RIMALLOC_RELEASE_SIGNING_IDENTITY`); without it, dry runs generate an
-ephemeral test-only key. Verify a staged signature with:
-
-```sh
-ssh-keygen -Y verify \
-  -f target/release-artifacts/integrity/signing/release-allowed-signers \
-  -I rimalloc_release \
-  -n file \
-  -s target/release-artifacts/SHA256SUMS.sig \
-  < target/release-artifacts/SHA256SUMS
-sha256sum -c target/release-artifacts/SHA256SUMS
-```
-
-Build release assets from a clean checkout on the pinned `rust-toolchain.toml`
-toolchain (`git status --short` empty, `cargo fetch --locked`).
-
-Validate staged C consumers for dynamic and static `c-abi` and `interpose`
-artifact modes without repository include paths:
-
-```sh
-scripts/check-release-artifact-consumer.py
-```
-
-Validate pkg-config and CMake consumers from a temporary directory outside the
-repository:
-
-```sh
-scripts/check-release-link-metadata.py
-```
-
-Validate release integrity files from a fresh dry run:
-
-```sh
-scripts/check-release-integrity.py
-```
-
-Validate artifact names and ABI symbol manifests from two fresh tracked-file
-checkouts:
-
-```sh
-scripts/check-release-reproducibility.py
-```
-
-Validate focused dynamic loading and interposition behavior:
-
-```sh
-scripts/check-release-dlopen.py
-scripts/check-release-ld-preload.py
-```
-
-Validate C++ operator new/delete release artifact behavior:
-
-```sh
-scripts/check-release-cxx-artifacts.py
-```
-
-The validation workflow in `.github/workflows/validation.yml` is the required
-pre-tag gate. Before creating a release tag, these jobs must be green for the
-release commit:
-
-- `linux-x86_64` (`Linux x86_64 full validation`)
-- `linux-aarch64` (`Linux aarch64 smoke validation`)
-- `macos` (`macOS ARM64 allocator validation`)
-- `compile-matrix` (`Target compile matrix`)
-- `hooks-backend` (`No-OS backend on a host`)
-- `windows` (`Windows smoke validation`)
-- `safety-stress` (`Safety and stress tests`)
-- `miri` (`Miri core unsafe validation`)
-- `address-sanitizer` (`AddressSanitizer`)
-- `thread-sanitizer` (`ThreadSanitizer`)
-- `valgrind` (`Valgrind tracking parity`)
-
-Before publishing or tagging a release:
-
-1. Confirm public Rust API inventory (`scripts/check-api-inventory.py`).
-2. Confirm `SECURITY.md` and this release policy agree on the supported release
-   line, whether older lines receive fixes, and when pre-release branches stop
-   receiving fixes.
-3. Run `scripts/check-ffi-boundary.py`.
-4. Run `scripts/check-local.sh`.
-5. Confirm feature/no-std coverage includes `cargo check --lib
-   --no-default-features`, `cargo doc --no-deps --no-default-features`, and
-   `cargo check --examples --features std` through the feature and docs gates.
-6. Run `scripts/check-abi-symbols.sh` for exported C symbol inventory.
-7. Run `scripts/check-abi-diff.py --previous-ref <previous-tag>` for Tier C
-   release-to-release ABI review.
-8. Run `cargo semver-checks check-release` or equivalent Rust SemVer tooling
-   against the previous published crate baseline, and keep the result with the
-   release evidence.
-9. Run `scripts/check-static-link-collisions.py` for preview static archive
-   link and collision evidence.
-10. Run `scripts/check-release-artifact-consumer.py` and
-    `scripts/check-release-link-metadata.py`.
-11. Run `scripts/check-release-dlopen.py`, `scripts/check-release-ld-preload.py`,
-    and `scripts/check-release-cxx-artifacts.py`.
-12. Run `scripts/check-release-integrity.py` with `RIMALLOC_RELEASE_SIGNING_KEY`
-    set, confirm `SHA256SUMS.sig` verifies, and record the public key
-    fingerprint from `release-artifacts.json` in the release notes.
-13. Confirm `target/release-artifacts/integrity/dependencies.md` is staged and
-    attach or link it from the release notes.
-14. Run `scripts/check-release-reproducibility.py` and confirm the second
-    checkout reproduces artifact names and ABI symbol manifests.
-15. Create and verify the signed annotated source tag with the release SSH
-    signing key.
-16. Run `scripts/check-layout.sh` and boundary checks
-    (`scripts/check-strict-types.py`, `scripts/check-layer-boundaries.py`,
-    `scripts/check-ffi-boundary.py`).
-17. Run `scripts/check-release-thread-stress.py`, `scripts/check-safety-stress.sh`,
-    `bash scripts/check-miri-all.sh`, ASan/TSan (`scripts/check-sanitizers.sh`),
-    and `scripts/check-valgrind-tracking-parity.py`.
-18. Before a release candidate, run `scripts/check-bench-full.sh` and
-    `scripts/env-info.sh`, attach the benchmark evidence bundle and summary
-    (geomean Rust/C ratios, hot-path deltas, noisy watch items, release-blocking
-    regressions, and raw Criterion/CSV artifacts) to the release notes per
-    `docs/performance.md`.
-19. For new strict internal wrappers on allocator hot paths, verify with
-    `scripts/capture-release-assembly.sh` that no extra branch, call, memory
-    traffic, stack spill, or panic/formatting slow path was introduced without
-    measured justification.
-20. Update release notes with the unsupported-target triage language from
-    `docs/platforms.md`, and update `CHANGELOG.md` and `README.md`.
-
-SemVer applies separately to safe Rust API, raw Rust facade, C ABI, raw layout,
-feature behavior, MSRV, and supported target tiers (`docs/api-inventory.md`).
-
-## Staged Documentation Gates
-
-The crate denies broken rustdoc links and warns on bare URLs today. A global
-`missing_docs` warning or deny gate is intentionally staged. Before enabling
-that lint globally:
-
-1. Keep raw internals private according to [strict-types.md](strict-types.md).
-2. Confirm every Tier S safe Rust item has examples and error/panic notes.
-3. Confirm every public unsafe Tier R item has a `# Safety` section or is kept
-   out of the public raw facade.
-4. Run `scripts/check-docs.sh`.
-
-Related reference documents:
-
-- `docs/api-inventory.md`
-- `docs/abi.md`
-- `docs/ffi-linking.md`
-- `docs/c-mimalloc-migration.md`
-- `docs/assembly-intrinsics.md`
-- `docs/features.md`
-- `docs/memory-ordering.md`
-- `docs/platforms.md`
-- `docs/performance.md`
-- `docs/rust-safety-model.md`
-- `docs/rust-style.md`
-- `docs/testing.md`
-- `docs/strict-types.md`
-- `docs/unsafe-audit.md`
-- `../UPSTREAM_DIFF.md`
+1. `scripts/check-local.sh` passes cleanly (formatting, tests, examples, API
+   inventory, layer/FFI/strict-type/policy boundaries, feature matrix, Clippy,
+   symbol hygiene, docs/doctests, packaging).
+2. `scripts/check-hooks-backend.sh`, `scripts/check-bare-metal-qemu.sh`,
+   `scripts/check-no-std-consumer.sh`, and `scripts/check-compile-matrix.py`
+   pass.
+3. Platform consumer checks pass (`scripts/check-release-thread-stress.py`,
+   `scripts/check-macos-interpose.py` on macOS, and the Linux release artifact
+   consumer/dlopen/`LD_PRELOAD`/C++ scripts on Linux).
+4. `CHANGELOG.md` documents all user-visible API, ABI, and behavior changes.

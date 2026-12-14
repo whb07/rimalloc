@@ -1,17 +1,17 @@
 use core::alloc::{GlobalAlloc, Layout};
 
-use rimalloc::MiMalloc;
+use rimalloc::Rimalloc;
 
 fn assert_traits<T: GlobalAlloc + Copy + Clone + Default + core::fmt::Debug + Send + Sync>() {}
 
 #[test]
-fn mimalloc_facade_has_expected_traits() {
-    assert_traits::<MiMalloc>();
-    let allocator = MiMalloc;
+fn rimalloc_facade_has_expected_traits() {
+    assert_traits::<Rimalloc>();
+    let allocator = Rimalloc;
     let copied = allocator;
     let cloned = allocator;
-    let defaulted = MiMalloc;
-    assert_eq!(format!("{:?}", copied), "MiMalloc");
+    let defaulted = Rimalloc;
+    assert_eq!(format!("{:?}", copied), "Rimalloc");
     let _ = (cloned, defaulted);
 }
 
@@ -21,7 +21,7 @@ fn alloc_returns_requested_alignment() {
 
     for alignment in alignments {
         let layout = Layout::from_size_align(257, alignment).expect("layout");
-        let ptr = unsafe { MiMalloc.alloc(layout) };
+        let ptr = unsafe { Rimalloc.alloc(layout) };
         assert!(
             !ptr.is_null(),
             "allocation failed for alignment {alignment}"
@@ -31,7 +31,7 @@ fn alloc_returns_requested_alignment() {
             0,
             "pointer was not aligned to {alignment}"
         );
-        unsafe { MiMalloc.dealloc(ptr, layout) };
+        unsafe { Rimalloc.dealloc(ptr, layout) };
     }
 }
 
@@ -47,7 +47,7 @@ fn realloc_preserves_contents_when_growing_and_shrinking() {
 
 fn realloc_case(old_size: usize, new_size: usize, alignment: usize) {
     let old_layout = Layout::from_size_align(old_size, alignment).expect("old layout");
-    let ptr = unsafe { MiMalloc.alloc(old_layout) };
+    let ptr = unsafe { Rimalloc.alloc(old_layout) };
     assert!(!ptr.is_null(), "initial allocation failed");
     assert_eq!(ptr as usize % alignment, 0);
 
@@ -55,7 +55,7 @@ fn realloc_case(old_size: usize, new_size: usize, alignment: usize) {
         unsafe { ptr.add(offset).write((offset % 251) as u8) };
     }
 
-    let new_ptr = unsafe { MiMalloc.realloc(ptr, old_layout, new_size) };
+    let new_ptr = unsafe { Rimalloc.realloc(ptr, old_layout, new_size) };
     assert!(!new_ptr.is_null(), "reallocation failed");
     assert_eq!(new_ptr as usize % alignment, 0);
 
@@ -65,7 +65,7 @@ fn realloc_case(old_size: usize, new_size: usize, alignment: usize) {
     }
 
     let new_layout = Layout::from_size_align(new_size, alignment).expect("new layout");
-    unsafe { MiMalloc.dealloc(new_ptr, new_layout) };
+    unsafe { Rimalloc.dealloc(new_ptr, new_layout) };
 }
 
 #[test]
@@ -76,9 +76,9 @@ fn tiny_allocations_preserve_alignment_without_debug_padding() {
             for zeroed in [false, true] {
                 let pointers: [_; 32] = core::array::from_fn(|_| unsafe {
                     if zeroed {
-                        MiMalloc.alloc_zeroed(layout)
+                        Rimalloc.alloc_zeroed(layout)
                     } else {
-                        MiMalloc.alloc(layout)
+                        Rimalloc.alloc(layout)
                     }
                 });
                 for p in pointers {
@@ -95,7 +95,7 @@ fn tiny_allocations_preserve_alignment_without_debug_padding() {
                                 .all(|&b| b == 0)
                         );
                     }
-                    unsafe { MiMalloc.dealloc(p, layout) };
+                    unsafe { Rimalloc.dealloc(p, layout) };
                 }
             }
             realloc_case(128, size, alignment);

@@ -44,26 +44,26 @@ pub unsafe fn mi_linux_libc_cfree(p: *mut c_void) {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_linux_libc_valloc(size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_valloc(size) }
+    unsafe { crate::raw::posix::mi_valloc(size) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_linux_libc_pvalloc(size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_pvalloc(size) }
+    unsafe { crate::raw::posix::mi_pvalloc(size) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_linux_libc_memalign(alignment: usize, size: usize) -> *mut c_void {
-    unsafe { crate::mimalloc::mi_memalign(alignment, size) }
+    unsafe { crate::raw::posix::mi_memalign(alignment, size) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
 pub unsafe fn mi_linux_posix_memalign(p: *mut *mut c_void, alignment: usize, size: usize) -> c_int {
-    unsafe { crate::mimalloc::mi_posix_memalign(p, alignment, size) }
+    unsafe { crate::raw::posix::mi_posix_memalign(p, alignment, size) }
 }

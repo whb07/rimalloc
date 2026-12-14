@@ -13,9 +13,9 @@ case "$sanitizer" in
     test_args=(
       --features std
       --test allocation_boundary_cases
-      --test aligned_exports
       --test oversize_allocations
       --test fuzz_alloc_sequences
+      --test property_regression
       --test thread_stats_regression
       --test thread_lifecycle
       --test mimalloc_global_alloc
@@ -26,7 +26,7 @@ case "$sanitizer" in
     rustflags="${RUSTFLAGS:-} --cfg mi_sanitizer_runtime -Zsanitizer=thread -Zunstable-options -Cpanic=immediate-abort"
     test_args=(
       --features std
-      --test original_test_stress
+      --test property_regression
       --test thread_stats_regression
       --test thread_lifecycle
       --test fuzz_alloc_sequences

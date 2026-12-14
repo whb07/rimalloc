@@ -53,7 +53,6 @@ const _: () = {
 
     assert!(size_of::<sys::BOOL>() == size_of::<windows_sys::core::BOOL>());
     assert!(size_of::<sys::HANDLE>() == size_of::<foundation::HANDLE>());
-    assert!(size_of::<sys::c_wchar>() == 2);
 
     assert!(
         size_of::<sys::SYSTEM_INFO>() == size_of::<system_information::SYSTEM_INFO>()

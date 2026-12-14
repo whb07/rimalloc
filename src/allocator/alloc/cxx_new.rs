@@ -1,17 +1,14 @@
 use core::ffi::c_void;
 use core::ptr;
 
-use crate::allocator::options::_mi_error_message_fmt;
-use crate::core_types::{BorrowedHeap, Errno};
-use crate::internal::mi_unlikely;
-use crate::mimalloc::mi_malloc_aligned;
+use crate::allocator::aligned::mi_malloc_aligned;
 use crate::allocator::init::_mi_theap_default;
-use crate::types::{mi_heap_t, mi_theap_t};
+use crate::allocator::options::_mi_error_message_fmt;
+use crate::core_types::Errno;
+use crate::internal::mi_unlikely;
+use crate::types::mi_theap_t;
 
-use super::{
-    alignment_or_report, alloc_product_or_report, mi_heap_borrowed_theap_local,
-    mi_heap_malloc_typed, mi_malloc, mi_realloc, mi_theap_malloc,
-};
+use super::{alignment_or_report, mi_malloc, mi_theap_malloc};
 
 type StdNewHandler = Option<unsafe extern "C" fn()>;
 
@@ -84,26 +81,6 @@ unsafe extern "C" fn mi_try_new(size: usize, nothrow: bool) -> *mut c_void {
 }
 
 /// # Safety
-/// `heap` must remain live and current-thread local while it is projected to its thread heap, whose
-/// allocation state is mutated exclusively by this call. Any nonnull C++ new-handler returned
-/// during a retry must remain synchronously callable with the declared ABI and must not unwind
-/// across this Rust/C ABI boundary.
-unsafe fn mi_heap_try_new_typed(
-    heap: BorrowedHeap,
-    size: crate::core_types::RequestedSize,
-    nothrow: bool,
-) -> *mut c_void {
-    // SAFETY: the caller supplies the live local heap epoch and guarantees every runtime-provided
-    // handler is live, ABI-compatible, and non-unwinding for each synchronous retry.
-    unsafe {
-        let Some(theap) = mi_heap_borrowed_theap_local(heap) else {
-            return ptr::null_mut();
-        };
-        mi_theap_try_new(theap.ptr().as_ptr(), size.get(), nothrow)
-    }
-}
-
-/// # Safety
 /// `theap` must be null only as a supported default/lazy sentinel, or name a live current-thread
 /// heap whose local allocation state may be mutated exclusively by this call. Any nonnull C++
 /// new-handler returned during a retry must remain synchronously callable with the declared ABI and
@@ -132,130 +109,6 @@ pub unsafe extern "C" fn mi_new(size: usize) -> *mut c_void {
     // SAFETY: the caller supplies the default-heap allocation epoch and guarantees any
     // runtime-provided handler is live, ABI-compatible, and non-unwinding for synchronous retry.
     unsafe { mi_theap_alloc_new(_mi_theap_default(), size) }
-}
-
-/// # Safety
-/// `heap` must name a live current-thread heap whose local allocation state may be mutated
-/// exclusively by this call. Any nonnull C++ new-handler returned during a retry must remain
-/// synchronously callable with the declared ABI and must not unwind across this Rust/C ABI boundary.
-/// A nonnull result is allocator-owned and may be released through this allocator.
-pub unsafe extern "C" fn mi_heap_alloc_new(heap: *mut mi_heap_t, size: usize) -> *mut c_void {
-    // SAFETY: the caller guarantees `heap` names a live heap for this classification and subsequent
-    // synchronous allocation attempt; a null or unsupported value is rejected without dereference.
-    let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
-        return ptr::null_mut();
-    };
-    let size = crate::core_types::RequestedSize::new(size);
-    // SAFETY: the caller supplies the live current-thread heap epoch and guarantees any
-    // runtime-provided handler is live, ABI-compatible, and non-unwinding for synchronous retry.
-    unsafe { mi_heap_alloc_new_typed(heap, size) }
-}
-
-/// # Safety
-/// `heap` must remain live and current-thread local while its allocation state is mutated exclusively
-/// by this call. Any nonnull C++ new-handler returned during a retry must remain synchronously
-/// callable with the declared ABI and must not unwind across this Rust/C ABI boundary.
-unsafe fn mi_heap_alloc_new_typed(
-    heap: BorrowedHeap,
-    size: crate::core_types::RequestedSize,
-) -> *mut c_void {
-    // SAFETY: the caller supplies the live local heap epoch and guarantees every runtime-provided
-    // handler is live, ABI-compatible, and non-unwinding for synchronous retry.
-    unsafe {
-        let Ok(layout) = crate::core_types::LayoutRequest::malloc(size.get()) else {
-            return mi_heap_try_new_typed(heap, size, false);
-        };
-        let p = mi_heap_malloc_typed(heap, layout);
-        if mi_unlikely(p.is_null()) {
-            mi_heap_try_new_typed(heap, size, false)
-        } else {
-            p
-        }
-    }
-}
-
-/// # Safety
-/// `theap` must be null only as a supported default/lazy sentinel, or name a live current-thread
-/// heap whose local allocation state may be mutated exclusively by this call. Any nonnull C++
-/// new-handler returned during a retry must remain synchronously callable with the declared ABI and
-/// must not unwind across this Rust/C ABI boundary.
-unsafe fn mi_theap_alloc_new_n(
-    theap: *mut mi_theap_t,
-    req: crate::core_types::AllocProduct,
-) -> *mut c_void {
-    // SAFETY: the caller supplies the heap dispatch/local-mutation epoch and guarantees any
-    // runtime-provided handler is live, ABI-compatible, and non-unwinding for synchronous retry.
-    unsafe { mi_theap_alloc_new(theap, req.total().get()) }
-}
-
-/// # Safety
-/// Any nonnull C++ new-handler returned for a synchronous overflow or allocation retry must remain
-/// live, use the declared ABI, and not unwind across this Rust/C ABI boundary. A nonnull result is
-/// allocator-owned and may be released through this allocator.
-pub unsafe extern "C" fn mi_new_n(count: usize, size: usize) -> *mut c_void {
-    match alloc_product_or_report(count, size) {
-        Some(req) => {
-            // SAFETY: the caller supplies the default-heap allocation epoch and guarantees any
-            // runtime-provided handler is live, ABI-compatible, and non-unwinding for retry.
-            unsafe { mi_theap_alloc_new_n(_mi_theap_default(), req) }
-        }
-        None => {
-            // SAFETY: the caller guarantees the process runtime's handler, if any, is live,
-            // ABI-compatible, and non-unwinding for this synchronous overflow attempt.
-            unsafe { mi_try_new_handler(false) };
-            ptr::null_mut()
-        }
-    }
-}
-
-/// # Safety
-/// `heap` must name a live current-thread heap whose local allocation state may be mutated
-/// exclusively by this call. Any nonnull C++ new-handler returned for the synchronous overflow or
-/// allocation retry must remain live, use the declared ABI, and not unwind across this Rust/C ABI
-/// boundary. A nonnull result is allocator-owned and may be released through this allocator.
-pub unsafe extern "C" fn mi_heap_alloc_new_n(
-    heap: *mut mi_heap_t,
-    count: usize,
-    size: usize,
-) -> *mut c_void {
-    unsafe {
-        let Some(heap) = BorrowedHeap::from_allocation_raw(heap) else {
-            return ptr::null_mut();
-        };
-        match alloc_product_or_report(count, size) {
-            Some(req) => {
-                // SAFETY: the caller supplies the live current-thread heap epoch and guarantees any
-                // runtime-provided handler is live, ABI-compatible, and non-unwinding for retry.
-                mi_heap_alloc_new_n_typed(heap, req)
-            }
-            None => {
-                // SAFETY: the caller guarantees the process runtime's handler, if any, is live,
-                // ABI-compatible, and non-unwinding for this synchronous overflow attempt.
-                mi_try_new_handler(false);
-                ptr::null_mut()
-            }
-        }
-    }
-}
-
-/// # Safety
-/// `heap` must remain live and current-thread local while its allocation state is mutated exclusively
-/// by this call. Any nonnull C++ new-handler returned during a retry must remain synchronously
-/// callable with the declared ABI and must not unwind across this Rust/C ABI boundary.
-unsafe fn mi_heap_alloc_new_n_typed(
-    heap: BorrowedHeap,
-    req: crate::core_types::AllocProduct,
-) -> *mut c_void {
-    // SAFETY: the caller supplies the live local heap epoch and guarantees every runtime-provided
-    // handler is live, ABI-compatible, and non-unwinding for synchronous retry.
-    unsafe {
-        let p = mi_heap_malloc_typed(heap, req.layout());
-        if mi_unlikely(p.is_null()) {
-            mi_heap_try_new_typed(heap, req.total(), false)
-        } else {
-            p
-        }
-    }
 }
 
 /// # Safety
@@ -337,51 +190,6 @@ unsafe fn mi_new_aligned_nothrow_typed(
             if !p.is_null() || !mi_try_new_handler(true) {
                 return p;
             }
-        }
-    }
-}
-
-/// # Safety
-/// `p` must be null or a live allocation returned by this allocator, with no concurrent free or
-/// realloc for the duration of the call. Any nonnull C++ new-handler returned during a retry must
-/// remain synchronously callable with the declared ABI and must not unwind across this Rust/C ABI
-/// boundary.
-pub unsafe extern "C" fn mi_new_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
-    let mut q: *mut c_void;
-    loop {
-        // SAFETY: the caller keeps `p` null or live and stable against concurrent free/realloc for
-        // this attempt; failure leaves the old allocation live for a possible retry.
-        q = unsafe { mi_realloc(p, newsize) };
-        // SAFETY: the caller guarantees each runtime-provided handler is live, ABI-compatible, and
-        // non-unwinding for this synchronous retry after allocation failure.
-        if !q.is_null() || !unsafe { mi_try_new_handler(false) } {
-            return q;
-        }
-    }
-}
-
-/// # Safety
-/// `p` must be null or a live allocation returned by this allocator, with no concurrent free or
-/// realloc for the duration of the call. Any nonnull C++ new-handler returned for the synchronous
-/// overflow or allocation retry must remain live, use the declared ABI, and not unwind across this
-/// Rust/C ABI boundary.
-pub unsafe extern "C" fn mi_new_reallocn(
-    p: *mut c_void,
-    newcount: usize,
-    size: usize,
-) -> *mut c_void {
-    match alloc_product_or_report(newcount, size) {
-        Some(req) => {
-            // SAFETY: the caller keeps `p` live through the delegated realloc policy and every
-            // runtime-provided retry handler live, ABI-compatible, and non-unwinding; `req.total()`
-            // is the exact checked product whose allocation layout was validated above.
-            unsafe { mi_new_realloc(p, req.total().get()) }
-        }
-        None => {
-            // SAFETY: the caller guarantees the process runtime's handler, if any, is live,
-            // ABI-compatible, and non-unwinding for this synchronous overflow attempt.
-            unsafe { mi_try_new_handler(false) };
-            ptr::null_mut()
         }
     }
 }

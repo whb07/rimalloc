@@ -11,12 +11,13 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 ALLOWED_SAFE_BACKENDS = {
     "allocator::aligned",
     "allocator::alloc",
+    "allocator::arena",
+    "allocator::free",
     "allocator::heap",
     "allocator::init",
     "allocator::options",
     "allocator::stats",
-    "ffi::mimalloc",
-    "allocator::os",
+    "allocator::thread_heap",
     "types",
 }
 
@@ -138,7 +139,7 @@ def backend_modules_used(text: str) -> set[str]:
     for match in re.finditer(r"\bcrate::([A-Za-z_][A-Za-z0-9_]*)::", text):
         module = match.group(1)
         if module in OWNING_BACKEND_ROOTS:
-            owner = re.match(r"([A-Za-z_][A-Za-z0-9_]*)::", text[match.end() :])
+            owner = re.match(r"([a-z][a-z0-9_]*)(?:::|;|\s+as\b)", text[match.end() :])
             modules.add(module if owner is None else f"{module}::{owner.group(1)}")
             continue
         if module in BACKEND_MODULES:

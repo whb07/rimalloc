@@ -9,8 +9,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::cell::Cell;
 
+use rimalloc::Rimalloc;
 use rimalloc::hooks::{self, Platform as _};
-use rimalloc::raw::{mi_free, mi_malloc, mi_usable_size};
 
 #[path = "support/hooks_embedder.rs"]
 mod embedder;
@@ -111,6 +111,7 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
     let small_layout = Layout::from_size_align(64, 16).unwrap();
     let enters_before = LOCK_ENTER_CALLS.load(Ordering::Relaxed);
     assert!(unsafe { hooks::try_alloc_atomic(small_layout) }.is_none());
+    assert!(unsafe { Rimalloc.try_alloc_atomic(small_layout) }.is_none());
     assert_eq!(LOCK_ENTER_CALLS.load(Ordering::Relaxed), enters_before);
 
     // Donate only 4 MiB total (far below the old 32 MiB minimum!).
@@ -129,18 +130,17 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
     IRQ_DEPTH.with(|d| assert_eq!(d.get(), 0));
 
     // Warm the current thread's local small page for 64-byte blocks.
-    let warm = unsafe { mi_malloc(64) };
-    assert!(!warm.is_null());
-    unsafe { mi_free(warm) };
+    let warm = Rimalloc.allocate(small_layout).expect("warmup");
+    unsafe { Rimalloc.deallocate(warm.cast(), small_layout) };
 
     // Now `try_alloc_atomic` and `try_alloc_zeroed_atomic` must succeed with
     // ZERO lock_enter calls!
     let enters = LOCK_ENTER_CALLS.load(Ordering::Relaxed);
     let p1 = unsafe { hooks::try_alloc_atomic(small_layout) }.expect("atomic fast path hit");
     assert_eq!(p1.as_ptr() as usize % 16, 0);
-    assert!(unsafe { mi_usable_size(p1.as_ptr().cast()) } >= 64);
+    assert!(unsafe { Rimalloc.usable_size(p1) } >= 64);
 
-    let p2 = unsafe { hooks::try_alloc_zeroed_atomic(small_layout) }
+    let p2 = unsafe { Rimalloc.try_alloc_zeroed_atomic(small_layout) }
         .expect("atomic zeroed fast path hit");
     assert_eq!(p2.as_ptr() as usize % 16, 0);
     let bytes = unsafe { core::slice::from_raw_parts(p2.as_ptr(), 64) };
@@ -159,19 +159,19 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
     );
 
     unsafe {
-        mi_free(p1.as_ptr().cast());
-        mi_free(p2.as_ptr().cast());
+        Rimalloc.deallocate(p1, small_layout);
+        Rimalloc.deallocate(p2, small_layout);
     }
 
     // Verify > 3 MiB of the 4 MiB region is usable (using 4000-byte blocks so
     // debug padding still fits inside the 4 KiB size class).
+    let block_layout = Layout::from_size_align(4000, 8).unwrap();
     let mut blocks = Vec::new();
     for _ in 0..1024 {
-        let p = unsafe { mi_malloc(4000) };
-        if p.is_null() {
+        let Ok(slice) = Rimalloc.allocate(block_layout) else {
             break;
-        }
-        blocks.push(p);
+        };
+        blocks.push(slice.cast::<u8>());
     }
     assert!(
         blocks.len() * 4000 >= 3 << 20,
@@ -179,7 +179,7 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
         (blocks.len() * 4000) / 1024
     );
     for p in blocks {
-        unsafe { mi_free(p) };
+        unsafe { Rimalloc.deallocate(p, block_layout) };
     }
 
     assert_eq!(

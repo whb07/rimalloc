@@ -2,6 +2,7 @@
 //! not exist in the child.
 #![cfg(all(unix, not(miri)))]
 
+use core::alloc::Layout;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -9,20 +10,17 @@ use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use rimalloc::raw::mimalloc::*;
+use rimalloc::{Heap, Rimalloc};
 
-/// Creates and deletes a heap with live blocks, taking the heap-list and page
+/// Creates and abandons a heap with a live block, taking the heap-list and page
 /// locks that the child below needs as well.
 fn churn_heap() {
-    // SAFETY: every block belongs to the fresh heap and is freed exactly once.
-    unsafe {
-        let heap = mi_heap_new();
-        assert!(!heap.is_null());
-        let block = mi_heap_malloc(heap, 64);
-        assert!(!block.is_null());
-        mi_free(block);
-        mi_heap_delete(heap);
-    }
+    let heap = Heap::new().expect("heap");
+    let layout = Layout::from_size_align(64, 8).unwrap();
+    let block = heap.allocate(layout).expect("heap alloc");
+    // SAFETY: `block` belongs to `heap` and is freed once.
+    unsafe { heap.deallocate(block.cast(), layout) };
+    heap.abandon();
 }
 
 fn wait_with_timeout(pid: libc::pid_t, timeout: Duration) -> Option<libc::c_int> {
@@ -108,14 +106,12 @@ fn forked_child_can_allocate_while_parent_threads_hold_locks() {
 #[test]
 fn prop_concurrent_fork_and_purge_never_deadlocks() {
     fn child_alloc_and_collect() {
+        let layout = Layout::from_size_align(256, 8).unwrap();
+        let slice = Rimalloc.allocate(layout).expect("child alloc");
         // SAFETY: allocation is owned by the child and freed once before collecting.
-        unsafe {
-            let p = mi_malloc(256);
-            assert!(!p.is_null());
-            mi_free(p);
-            // Must not block on a stuck `PURGE_GUARD` inherited from parent.
-            mi_collect(true);
-        }
+        unsafe { Rimalloc.deallocate(slice.cast(), layout) };
+        // Must not block on a stuck `PURGE_GUARD` inherited from parent.
+        Rimalloc.collect(true);
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -126,15 +122,13 @@ fn prop_concurrent_fork_and_purge_never_deadlocks() {
                 let mut rng = StdRng::seed_from_u64(0xF02C_0001 ^ seed);
                 while !stop.load(Ordering::Relaxed) {
                     let size = 1usize << rng.gen_range(5..=14);
+                    let layout = Layout::from_size_align(size, 8).unwrap();
+                    let slice = Rimalloc.allocate(layout).expect("worker alloc");
                     // SAFETY: allocation is owned by this worker and freed once.
-                    unsafe {
-                        let p = mi_malloc(size);
-                        assert!(!p.is_null());
-                        mi_free(p);
-                        if rng.gen_bool(0.25) {
-                            // Repeatedly enters `mi_arenas_try_purge` / `PURGE_GUARD`.
-                            mi_collect(true);
-                        }
+                    unsafe { Rimalloc.deallocate(slice.cast(), layout) };
+                    if rng.gen_bool(0.25) {
+                        // Repeatedly enters `mi_arenas_try_purge` / `PURGE_GUARD`.
+                        Rimalloc.collect(true);
                     }
                 }
             })
@@ -161,6 +155,6 @@ fn prop_concurrent_fork_and_purge_never_deadlocks() {
     }
     assert_eq!(
         total_hung, 0,
-        "{total_hung} forked children hung across concurrent fork + purge"
+        "{total_hung} forked children deadlocked under concurrent fork+purge"
     );
 }

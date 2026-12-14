@@ -36,9 +36,7 @@ use crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub(crate) use crate::allocator::arena::{
     _mi_arena_memid_is_suitable, _mi_arenas_alloc, _mi_arenas_alloc_aligned, _mi_arenas_free,
 };
-pub(crate) use crate::allocator::arena_meta::{
-    _mi_meta_free, _mi_meta_is_meta_page, _mi_meta_zalloc,
-};
+pub(crate) use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
 pub(crate) use crate::allocator::init::{
     _mi_auto_process_done, _mi_auto_process_init, _mi_is_heap_main, _mi_preloading, _mi_subproc,
     _mi_theap_guarded_init, _mi_theap_options_init, _mi_thread_done, _mi_thread_id,
@@ -56,7 +54,7 @@ pub(crate) use crate::allocator::thread_heap::_mi_theap_random_next;
 use crate::core_types::PageQueuePtr;
 #[cfg(feature = "guarded")]
 use crate::core_types::{GuardedConfig, GuardedDecision};
-pub(crate) use cstr::{_mi_strlen, _mi_strnlen, _mi_toupper};
+pub(crate) use cstr::{_mi_strlen, _mi_strnlen};
 pub(crate) use crate::os::{
     _mi_os_alloc, _mi_os_commit, _mi_os_commit_ex, _mi_os_free, _mi_os_free_ex,
     _mi_os_good_alloc_size, _mi_os_has_overcommit, _mi_os_has_virtual_reserve,
@@ -399,7 +397,7 @@ pub unsafe fn _mi_checked_ptr_page(p: *const c_void) -> *mut mi_page_t {
 pub unsafe fn _mi_ptr_page(p: *const c_void) -> *mut mi_page_t {
     unsafe {
         crate::internal::mi_assert_internal!(
-            p.is_null() || crate::mimalloc::mi_is_in_heap_region(p)
+            p.is_null() || crate::allocator::page_map::lookup::mi_is_in_heap_region(p)
         );
         if MI_DEBUG != 0 || MI_SECURE != 0 || crate::prim::HAS_FOREIGN_POINTERS {
             _mi_checked_ptr_page(p)

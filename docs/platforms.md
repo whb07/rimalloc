@@ -1,194 +1,78 @@
 # Platform Support
 
-The maintained target for this port is currently Linux x86_64 GNU.
+The maintained target for release FFI artifacts is Linux x86_64 GNU.
 
-Production status:
-
-- Supported: Tier S safe Rust facade, Tier U unsafe callback guards, and Tier C
-  dynamic C ABI release artifacts `c-abi-cdylib` and `interpose-cdylib`.
-- Preview-only: staticlib release artifacts `c-abi-static-preview` and
-  `interpose-static-preview`.
-- Unstable: Tier R raw Rust facade path stability, translated implementation
-  modules, internal strict types, extension ABI, and static archive internal
-  symbols.
-- Unsupported: source-present non-maintained platforms are not release artifact
-  targets.
-- Maintained target: Linux x86_64 GNU only.
-
-## Tier 1
-
-### Linux x86_64 GNU
-
-Maintained for local development and release evidence.
-
-Assumptions:
-
-- ELF dynamic linking and Linux symbol visibility.
-- pthread-compatible locking and TLS behavior.
-- mmap, munmap, mprotect, madvise, getrandom or `/dev/urandom`, and libc errno.
-- page-size and huge-page behavior matching the translated upstream Linux path.
-- benchmark evidence is gathered on this tier unless a report says otherwise.
-
-## Other Targets
+## Target Matrix
 
 Every target the crate builds for is claimed by exactly one backend of the
-platform abstraction layer in `src/pal/`; any other target fails with a single
-`compile_error!`. The table below records what has been verified on each target.
+Platform Abstraction Layer in `src/pal/`; any other target fails with a single
+`compile_error!`.
 
 | Target | Backend | Status |
 | --- | --- | --- |
-| `x86_64-unknown-linux-gnu` | `linux` | Maintained (above) |
-| `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | `linux` | Builds and passes the test suite; not maintained |
-| `aarch64-apple-darwin`, `x86_64-apple-darwin` | `apple` | Builds; `aarch64` passes the test suite and DYLD interposition; not maintained |
-| `x86_64-unknown-none`, `aarch64-unknown-none` | `hooks` | Builds and links; behaviour is tested by forcing the backend on a host |
-| `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | `windows` | Builds; never run |
+| `x86_64-unknown-linux-gnu` | `linux` | Maintained |
+| `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | `linux` | Builds and passes the test suite |
+| `aarch64-apple-darwin`, `x86_64-apple-darwin` | `apple` | Builds; `aarch64` passes Rust suite, `rimalloc-capi` symbol hygiene, and DYLD interposition |
+| `aarch64-unknown-none`, `x86_64-unknown-none` | `hooks` | Builds and links; `aarch64-unknown-none` boots and passes a real bare-metal EL1 kernel in QEMU (`scripts/check-bare-metal-qemu.sh`); full `hooks` suite runs on host via `scripts/check-hooks-backend.sh` |
+| `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | `windows` | Builds; bindings checked against `windows-sys` |
 | `riscv64gc-unknown-linux-gnu` | `linux` | Builds; unit tests pass under user-mode emulation |
-| `aarch64-linux-android` | `linux` | Builds; never run |
-| `x86_64-unknown-freebsd` | `freebsd` | Builds; never run |
+| `aarch64-linux-android` | `linux` | Builds |
+| `x86_64-unknown-freebsd` | `freebsd` | Builds |
 | 32-bit targets, WASI, Emscripten, everything else | none | Rejected at compile time |
 
-A target that builds is not a maintained target. Promotion still requires the
-checklist below.
+`scripts/check-compile-matrix.py` compiles every target above and verifies that
+unsupported targets are rejected with a single `compile_error!`.
 
-CI runs smoke validation for Linux aarch64 and macOS, and a compile matrix
-(`scripts/check-compile-matrix.py`) that builds every target above and checks
-that unsupported ones are rejected with one error. The workflow labels those
-jobs as:
+## Freestanding / Kernel Backend (`hooks`)
 
-- `Linux aarch64 smoke validation`
-- `macOS ARM64 allocator validation`
-- `Target compile matrix`
-- `No-OS backend on a host`
-- `Windows smoke validation`
+On `target_os = "none"` targets (or on a hosted target with `--cfg mi_pal="hooks"`),
+the crate selects the `hooks` backend and exports `rimalloc::hooks` and
+`rimalloc::set_platform!`.
 
-## No Operating System
+Key kernel capabilities on `hooks::Platform`:
 
-On `target_os = "none"` targets the crate selects the `hooks` backend and
-exports `rimalloc::hooks`. The embedder implements `hooks::Platform` (the
-calling thread's context, an optional page allocator, the address span),
-registers it with `set_platform!`, calls `hooks::thread_exit()` when a thread
-ends, and, with no page allocator, donates memory with `hooks::add_region`.
-See the `rimalloc::hooks::Platform` rustdoc for safety obligations.
+- **IRQ / preemption-safe spinlocks:** `lock_enter() -> usize` and
+  `unsafe fn lock_exit(state: usize)` wrap every internal spinlock (releasing
+  the saved IRQ/preemption state while spinning on contention and restoring
+  tokens LIFO).
+- **Configurable small arenas:** `Platform::MIN_ARENA_SIZE` defaults to **2 MiB**
+  (any 64 KiB multiple in `[2 MiB, 32 MiB]`), enabling fixed-region kernel heaps
+  as small as 4 MiB (vs. the 32 MiB hosted arena floor).
+- **Opt-in virtual memory reclaim:** set `Platform::CAN_DECOMMIT = true` and
+  implement `os_decommit` / `os_commit` to unmap idle 64 KiB arena slices and
+  recommit them on demand.
+- **Lock-free atomic fast path:** `Rimalloc::try_alloc_atomic` /
+  `hooks::try_alloc_atomic` (and zeroed variants) serve small allocations from
+  the calling CPU/thread's local page free list with zero locks and zero
+  `os_alloc` calls.
+- **Bare-metal QEMU verification:** `tests/bare_metal_kernel/` boots an EL1
+  AArch64 kernel on QEMU `virt` (`-m 32M`) with a 4 MiB dirty RAM heap, real
+  hardware `DAIF` IRQ masking, `alloc::{Box, Vec, String, BTreeMap}`, aligned
+  zeroed allocations, and zero-lock `try_alloc_atomic`
+  (`scripts/check-bare-metal-qemu.sh`).
 
-Arenas come in units of 32 MiB. A donated region is used in whole arenas after
-the page map that covers it is carved from its front. The first region also
-holds the page map's top level, whose size follows the platform's address
-span: 4 MiB at 48 address bits, a few pages at 40 and below. With a 30-bit
-span a 64 MiB region yields one 32 MiB arena, about 27 MiB of it allocatable as 1 MiB
-blocks. A region out of bounds or too small for an arena and its carve is
-refused untouched (if the 160-arena table is full, `add_region` returns `false`
-and the region may already hold page-map entries and must not be reused). With a page
-allocator, the allocator asks for 32 MiB at a time by default (the
-`arena_reserve` option).
+`scripts/check-hooks-backend.sh` runs the host-emulated `hooks` unit and
+integration suite in debug and release modes.
 
-`scripts/check-hooks-backend.sh` runs the backend on a POSIX host with
-`--cfg mi_pal="hooks"`.
+## macOS ARM64 Validation
 
-## macOS ARM64 Rust Validation
+Validated locally on `aarch64-apple-darwin` (16 KiB OS pages) covering default
+and `--all-features` tests, `Rimalloc`/`Heap` aligned allocations, symbol
+hygiene (`scripts/check-symbols.py`), release thread stress
+(`scripts/check-release-thread-stress.py`), and C/C++ DYLD and static malloc
+zone interposition (`scripts/check-macos-interpose.py`).
 
-The Rust allocator is validated locally on `aarch64-apple-darwin` with Rust
-1.92.0, Darwin 25.4.0, and 16 KiB OS pages. The macOS ARM64 CI job runs default
-and all-feature debug tests, release Rust tests with and without `interpose`,
-Clippy, C header layout parity,
-and native AddressSanitizer and ThreadSanitizer checks. Native regression tests
-cover process initialization, thread identity, OS page size and physical memory
-discovery, Darwin constants and `timeval` layout, peak RSS units, and kernel reusable-page
-state across decommit/reuse. Release tests cover small allocations whose
-alignment exceeds their size, including zeroed allocation and reallocation,
-through both `MiMalloc` and the safe heap API.
+As on Darwin libmalloc, the default and cached thread heaps live in Darwin TSD
+slots 108 and 109 and the thread id is read from slot 0, avoiding re-entrant
+dyld lazy TLS initialization during allocation.
 
-As in upstream mimalloc, the default and cached thread heaps live in Darwin TSD
-slots 108 and 109 and the thread id is read from slot 0, on arm64 and x86_64.
-Unlike a Rust thread local, these slots exist before a thread's first
-allocation, so the allocation path never calls back into `malloc` through
-dyld's lazy thread-local setup. The x86_64 build is tested under Rosetta 2,
-which does not emulate reusable-page accounting; that kernel check is skipped
-when the process is translated.
+## no_std & Build Tools
 
-To reproduce the native sanitizer checks:
+The crate is `#![no_std]` outside test builds on every target and never defines
+a panic handler (the `rimalloc-capi` crate owns the panic handler for C
+artifacts). `scripts/check-no-std-consumer.sh` verifies linking a `#![no_std]`
+binary against `rimalloc`.
 
-```sh
-SANITIZER=address SANITIZER_TARGET=aarch64-apple-darwin scripts/check-sanitizers.sh
-SANITIZER=thread SANITIZER_TARGET=aarch64-apple-darwin scripts/check-sanitizers.sh
-```
-
-Source-built dylibs also support DYLD interposition, and statically linked
-`interpose` programs are overridden through the default malloc zone, with C and
-C++ consumer validation in `scripts/check-macos-interpose.py`. See
-[macOS DYLD interposition](ffi-linking.md#macos-dyld-interposition) for the build
-command, tested behavior, and zone introspection limitations. This does not
-promote macOS into the Linux release-asset packaging pipeline.
-
-The Linux-only shared-library comparison benchmark skips on macOS; portable
-benchmark smoke tests run, but comparative macOS performance has not been
-established. Current RSS still uses allocator committed bytes as an estimate;
-peak RSS is queried from the OS. Valgrind tracking falls back to no-op shims
-when Valgrind headers are absent, so an all-features pass is not Valgrind evidence.
-
-## Unsupported Target Reports
-
-Release notes must not market source-present or smoke-only targets as
-maintained. Use this language unless a platform has completed the promotion
-checklist:
-
-```text
-Linux x86_64 GNU is the only maintained target. Linux aarch64, macOS, Windows,
-FreeBSD, Android, riscv64 Linux, and freestanding `hooks` targets are
-smoke-tested or source-present only unless promoted in docs/platforms.md.
-Reports on those targets are triaged as portability issues and are not release
-blockers unless they reproduce on Linux x86_64 GNU or expose a cross-platform
-safety/security bug.
-```
-
-## Platform Promotion Checklist
-
-A source-present platform can be promoted to maintained target status only when
-the release owner records all of the following evidence in this document or a
-linked release signoff artifact:
-
-- Compile and test CI for the platform, including the default library build and
-  the relevant feature combinations for that target.
-- ABI/layout checks where the platform has a C ABI story, including
-  `scripts/check-layout.sh` or a platform-specific equivalent that verifies
-  public `repr(C)` layouts, constants, callback signatures, and symbol
-  expectations.
-- C and C++ link tests where FFI artifacts are claimed, including consumer
-  coverage equivalent to `scripts/check-release-artifact-consumer.py`,
-  `scripts/check-release-link-metadata.py`,
-  `scripts/check-release-dlopen.py`,
-  `scripts/check-release-ld-preload.py`, and
-  `scripts/check-release-cxx-artifacts.py` when those modes apply.
-- Sanitizer or equivalent hardening evidence, such as ASan/TSan, Miri,
-  Valgrind, platform-native memory diagnostics, or a written explanation for
-  why the platform cannot run those tools with comparable coverage.
-- Platform primitive audit covering allocator OS calls, TLS, locking, entropy,
-  stderr/output routing, page-size discovery, huge-page behavior, and dynamic
-  loader behavior for that platform.
-- Benchmark evidence on the promoted platform, or an explicit performance
-  caveat stating which workloads lack measurement and why promotion is still
-  acceptable.
-- Documented limitations covering unsupported features, smoke-only paths,
-  required toolchains, known behavioral divergences, and release triage policy.
-
-Until every checklist item is complete, the platform remains source-present or
-smoke-tested only, not maintained.
-
-## no_std
-
-The crate is `#![no_std]` outside test builds on every target. The `std`
-feature links `std` and only adds panic catching around user callbacks; it
-selects no platform code. A `#![no_std]` binary with its own panic handler can
-depend on the crate, with any of its features
-(`scripts/check-no-std-consumer.sh`): the crate never defines a panic handler.
-The C artifacts are built by the `capi` crate, which does.
-
-Hosted backends call the system C library, which does not conflict with
-`no_std`. A default build needs no C compiler.
-
-## Build Tools
-
-`build.rs` intentionally invokes the platform C compiler, C++ compiler, and
-archiver directly through `CC`, `CXX`, and `AR` environment variables, defaulting
-to `cc`, `c++`, and `ar`. This keeps the C/C++ shim build behavior explicit for
-ABI interposition work. `scripts/check-build-tools.sh` verifies that missing
-tools fail with actionable remediation hints.
+Default Rust builds invoke no C compiler. C/C++ shims (`interpose`,
+`cxx-overrides`, `track-valgrind`, `track-asan`) invoke `CC`, `CXX`, and `AR`
+directly via `build.rs` (`scripts/check-build-tools.sh`).

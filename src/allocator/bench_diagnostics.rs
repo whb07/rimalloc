@@ -408,17 +408,17 @@ impl PageBatchBenchFixture {
         };
         let block_count = len + destination_len;
         let page_storage =
-            unsafe { crate::mimalloc::mi_zalloc(mem::size_of::<mi_page_t>()) }.cast::<mi_page_t>();
+            crate::allocator::alloc::mi_zalloc(mem::size_of::<mi_page_t>()).cast::<mi_page_t>();
         let blocks =
-            unsafe { crate::mimalloc::mi_zalloc(block_count * mem::size_of::<mi_block_t>()) }
+            crate::allocator::alloc::mi_zalloc(block_count * mem::size_of::<mi_block_t>())
                 .cast::<mi_block_t>();
         let fixture_storage =
-            unsafe { crate::mimalloc::mi_zalloc(mem::size_of::<Self>()) }.cast::<Self>();
+            crate::allocator::alloc::mi_zalloc(mem::size_of::<Self>()).cast::<Self>();
         if page_storage.is_null() || blocks.is_null() || fixture_storage.is_null() {
             unsafe {
-                crate::mimalloc::mi_free(fixture_storage.cast());
-                crate::mimalloc::mi_free(blocks.cast());
-                crate::mimalloc::mi_free(page_storage.cast());
+                crate::allocator::free::mi_free(fixture_storage.cast());
+                crate::allocator::free::mi_free(blocks.cast());
+                crate::allocator::free::mi_free(page_storage.cast());
             }
             return ptr::null_mut();
         }
@@ -582,9 +582,9 @@ pub unsafe extern "C" fn mi_bench_page_batch_fixture_destroy(fixture: *mut c_voi
     unsafe {
         let page_storage = (*fixture).page_storage;
         let blocks = (*fixture).blocks;
-        crate::mimalloc::mi_free(blocks.cast());
-        crate::mimalloc::mi_free(page_storage.cast());
-        crate::mimalloc::mi_free(fixture.cast());
+        crate::allocator::free::mi_free(blocks.cast());
+        crate::allocator::free::mi_free(page_storage.cast());
+        crate::allocator::free::mi_free(fixture.cast());
     }
 }
 

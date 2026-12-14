@@ -34,7 +34,7 @@ run cargo hack check --feature-powerset --exclude-features bench,compare,default
 for target in x86_64-unknown-none aarch64-unknown-none; do
   if rustup target list --installed | grep -qx "$target"; then
     run cargo hack check --lib --target "$target" --feature-powerset \
-      --include-features secure,guarded,c-header-macros --no-dev-deps
+      --include-features secure,guarded --no-dev-deps
   else
     echo "the $target rustup target is required for the freestanding feature powerset" >&2
     echo "install it with: rustup target add $target" >&2

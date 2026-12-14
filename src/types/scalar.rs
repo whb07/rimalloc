@@ -564,15 +564,6 @@ impl NumaNode {
     pub(crate) const fn is_suitable_for(self, requested: Self) -> bool {
         requested.is_any() || self.is_any() || self.0 == requested.0
     }
-
-    #[inline(always)]
-    pub(crate) fn normalize(self, count: i32) -> Self {
-        if self.is_any() || count <= 0 {
-            Self::any()
-        } else {
-            Self(self.0 % count)
-        }
-    }
 }
 
 /// Per-thread sequence number used for arena cycling and diagnostics.
@@ -829,10 +820,6 @@ impl SliceIndex {
     #[inline(always)]
     pub(crate) const fn new(idx: usize) -> Self {
         Self(idx)
-    }
-    #[inline(always)]
-    pub(crate) fn checked_add(self, offset: usize) -> Option<Self> {
-        self.0.checked_add(offset).map(Self)
     }
     #[inline(always)]
     pub(crate) const fn get(self) -> usize {

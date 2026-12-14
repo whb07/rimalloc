@@ -22,10 +22,10 @@ use core::panic::PanicInfo;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use rimalloc::{MiMalloc, hooks};
+use rimalloc::{Rimalloc, hooks};
 
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: Rimalloc = Rimalloc;
 
 /// QEMU `virt` PL011 UART0 base address.
 const UART0_DR: *mut u8 = 0x0900_0000 as *mut u8;

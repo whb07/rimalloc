@@ -19,12 +19,10 @@ use crate::allocator::threadlocal::{
     _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get, _mi_thread_local_set,
 };
 use crate::atomic::{mi_lock_acquire, mi_lock_done, mi_lock_init, mi_lock_release};
-use crate::core_types::{
-    BorrowedHeap, Errno, HeapPtr, MainHeap, OwnedHeap, PagePtr, SubprocPtr, ThreadHeapPtr,
-};
+use crate::core_types::{Errno, HeapPtr, MainHeap, OwnedHeap, SubprocPtr, ThreadHeapPtr};
 use crate::internal::{__mi_stat_counter_increase_mt, _mi_is_heap_main, mi_page_heap};
-use crate::mimalloc::{mi_free, mi_heap_zalloc};
-use crate::os::_mi_os_numa_node_count;
+use crate::allocator::alloc::mi_heap_zalloc;
+use crate::allocator::free::mi_free;
 use crate::prim::{_mi_prim_thread_yield};
 use crate::allocator::init::{_mi_heap_theap};
 use crate::types::{mi_arena_id_t, mi_heap_t, mi_page_t, mi_theap_t};
@@ -49,33 +47,6 @@ pub unsafe extern "C" fn mi_heap_theap(heap: *mut mi_heap_t) -> *mut mi_theap_t 
 pub(crate) unsafe fn mi_heap_theap_typed(heap: Option<HeapPtr>) -> Option<ThreadHeapPtr> {
     let heap = heap.map(HeapPtr::as_ptr).unwrap_or(ptr::null_mut());
     ThreadHeapPtr::new(unsafe { _mi_heap_theap(heap) })
-}
-
-/// # Safety
-///
-/// `heap` may be null to select the main heap. Otherwise it must point to a
-/// live heap whose NUMA affinity may be mutated by the caller.
-pub unsafe extern "C" fn mi_heap_set_numa_affinity(heap: *mut mi_heap_t, numa_node: i32) {
-    let heap = if heap.is_null() {
-        HeapPtr::new(mi_heap_main())
-    } else {
-        HeapPtr::new(heap)
-    };
-    unsafe {
-        let Some(heap) = heap else {
-            return;
-        };
-        mi_heap_set_numa_affinity_typed(heap, crate::core_types::NumaNode::new(numa_node));
-    }
-}
-
-/// # Safety
-///
-/// `heap` must point to live heap metadata whose NUMA affinity may be mutated.
-#[inline]
-unsafe fn mi_heap_set_numa_affinity_typed(heap: HeapPtr, numa_node: crate::core_types::NumaNode) {
-    let numa_count = _mi_os_numa_node_count();
-    unsafe { heap.set_numa_node(numa_node.normalize(numa_count)) };
 }
 
 /// # Safety
@@ -432,101 +403,6 @@ pub unsafe extern "C" fn mi_heap_contains(heap: *const mi_heap_t, p: *const c_vo
 /// page lookup, such as an allocation pointer or supported interior pointer.
 pub unsafe extern "C" fn mi_check_owned(p: *const c_void) -> bool {
     unsafe { mi_any_heap_contains(p) }
-}
-
-/// Returns false for full pages (`used == capacity`) and pages whose capacity
-/// has not reached their reservation (`capacity < reserved`).
-///
-/// # Safety
-///
-/// `p` may be null or arbitrary for the registered page-map lookup. The page
-/// map and any resolved page backing must remain live and initialized through
-/// the query. A resolved page must have stable counts satisfying
-/// `used <= capacity <= reserved`, stable queue links, and a stable live heap
-/// association. A non-null `heap` must remain live and initialized. Page/heap
-/// teardown, reassignment, queue relink, and non-protocol metadata mutation must
-/// not race; protocol remote-free publication is permitted while these
-/// inspected fields stay stable. No pointer or witness is retained.
-pub unsafe extern "C" fn mi_unsafe_heap_page_is_under_utilized(
-    heap: *mut mi_heap_t,
-    p: *mut c_void,
-    perc_threshold: usize,
-) -> bool {
-    if p.is_null() {
-        return false;
-    }
-    let heap = if heap.is_null() {
-        None
-    } else {
-        // SAFETY: the caller keeps this non-null heap live and initialized for
-        // the synchronous identity comparison; the witness is not retained.
-        unsafe { BorrowedHeap::from_lookup_raw(heap) }
-    };
-    // SAFETY: the caller keeps the initialized page map and any registered
-    // backing reached from arbitrary `p` live through the query.
-    let page = unsafe { _mi_safe_ptr_page(p) };
-    let Some(page) = PagePtr::new(page) else {
-        return false;
-    };
-    // SAFETY: a non-null lookup result names caller-stabilized initialized page
-    // metadata with the count, queue, and heap-association invariants required
-    // by the typed query; the optional heap is likewise live and stable.
-    unsafe { mi_unsafe_heap_page_is_under_utilized_typed(heap, page, perc_threshold) }
-}
-
-/// Inspect utilization and optional heap ownership for a mapped page.
-/// Full pages and pages with capacity below their reservation are not treated
-/// as under-utilized.
-///
-/// # Safety
-/// `page` must remain live and initialized with stable counts satisfying
-/// `used <= capacity <= reserved`, stable queue links, and a stable live heap
-/// association. If present, `heap` must remain live and initialized. Page/heap
-/// teardown, reassignment, queue relink, and non-protocol metadata mutation must
-/// not race; protocol remote-free publication is permitted while these fields
-/// remain stable. Neither witness is retained.
-#[inline]
-unsafe fn mi_unsafe_heap_page_is_under_utilized_typed(
-    heap: Option<BorrowedHeap>,
-    page: PagePtr,
-    perc_threshold: usize,
-) -> bool {
-    let page_raw = page.as_ptr();
-    // SAFETY: the caller keeps the live initialized page and the coupled count
-    // fields stable with `used <= capacity <= reserved` for this ordered
-    // snapshot. Preserve the historical used, capacity, then reserved reads.
-    let (used, capacity, reserved) = unsafe {
-        (
-            crate::allocator::page::mi_page_used_count(page_raw),
-            crate::allocator::page::mi_page_capacity_count(page_raw),
-            crate::allocator::page::mi_page_reserved_count(page_raw),
-        )
-    };
-    if used.get() == capacity.get() || capacity.get() < reserved.get() {
-        return false;
-    }
-    // SAFETY: the caller keeps the live page's initialized queue links stable
-    // through this read; the returned link is tested only for absence.
-    if unsafe { page.queue_prev().is_none() } {
-        return false;
-    }
-
-    // SAFETY: the caller keeps the page's live heap association stable; the
-    // owner lookup is synchronous and its result is not retained.
-    let page_heap = unsafe { mi_page_heap(page_raw) };
-    let Some(page_heap) = HeapPtr::new(page_heap) else {
-        return false;
-    };
-    if let Some(heap) = heap
-        && !core::ptr::eq(page_heap.as_ptr(), heap.ptr().as_ptr())
-    {
-        return false;
-    }
-
-    if perc_threshold >= 100 {
-        return true;
-    }
-    perc_threshold >= ((100usize * used.as_usize()) / capacity.as_usize())
 }
 
 /// # Safety

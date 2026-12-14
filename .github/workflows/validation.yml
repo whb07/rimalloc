@@ -34,7 +34,6 @@ jobs:
           scripts/check-api-inventory.py
           scripts/check-layer-boundaries.py
           scripts/check-ffi-boundary.py
-          scripts/check-raw-facade.sh
           scripts/check-symbols.py
           scripts/check-strict-types.py
           scripts/check-policy-boundaries.py

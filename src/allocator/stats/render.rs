@@ -9,7 +9,8 @@ use crate::allocator::page::{
     MI_SMALL_MAX_OBJ_SIZE, MI_SMALL_PAGE_SIZE, mi_good_size_typed,
 };
 use crate::internal::cstr;
-use crate::ffi::mimalloc::{mi_free, mi_rezalloc};
+use crate::allocator::alloc::mi_rezalloc;
+use crate::allocator::free::mi_free;
 use crate::os::_mi_os_numa_node_count;
 use crate::types::{MI_MALLOC_VERSION, mi_output_fun};
 use crate::types::{RequestedSize, StatsBin};

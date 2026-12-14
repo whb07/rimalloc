@@ -1,43 +1,10 @@
-//! Mechanical translation of `src/alloc-posix.c`.
+//! POSIX aligned-allocation helpers for C/libc interposition.
 
-use crate::internal::{
-    _mi_align_up, _mi_is_aligned, _mi_is_power_of_two, _mi_memcpy, mi_mul_overflow,
-};
-use crate::mimalloc::{
-    c_wchar, mi_expand, mi_free, mi_is_in_heap_region, mi_malloc, mi_malloc_aligned, mi_realloc,
-    mi_strdup, mi_usable_size,
-};
-use crate::prim::mi_set_errno;
-use crate::types::{EINVAL, ENOMEM, EOVERFLOW};
-use core::ffi::CStr;
-use core::ffi::{c_char, c_int, c_void};
+use crate::allocator::aligned::mi_malloc_aligned;
+use crate::internal::{_mi_align_up, _mi_is_aligned, _mi_is_power_of_two};
+use crate::types::{EINVAL, ENOMEM};
+use core::ffi::{c_int, c_void};
 use core::{mem::size_of, ptr};
-
-/// # Safety
-///
-/// `p` may be null or must be a pointer previously returned by mimalloc or a
-/// compatible allocation entry point.
-pub unsafe extern "C" fn mi_malloc_usable_size(p: *const c_void) -> usize {
-    unsafe { mi_usable_size(p) }
-}
-
-/// # Safety
-///
-/// `p` may be null or must be a pointer previously returned by mimalloc or a
-/// compatible allocation entry point.
-pub unsafe extern "C" fn mi_malloc_size(p: *const c_void) -> usize {
-    unsafe { mi_usable_size(p) }
-}
-
-/// # Safety
-///
-/// `p` may be null. A non-null pointer must be suitable for mimalloc heap-region
-/// inspection and, when owned by mimalloc, valid to free.
-pub unsafe extern "C" fn mi_cfree(p: *mut c_void) {
-    if unsafe { mi_is_in_heap_region(p.cast_const()) } {
-        unsafe { mi_free(p) };
-    }
-}
 
 /// # Safety
 ///
@@ -107,180 +74,32 @@ pub unsafe extern "C" fn mi_aligned_alloc(alignment: usize, size: usize) -> *mut
     p
 }
 
-/// # Safety
-///
-/// `p` may be null or must be a pointer previously returned by mimalloc or a
-/// compatible allocation entry point. The returned pointer, when non-null, must
-/// be released through mimalloc-compatible free APIs.
-pub unsafe extern "C" fn mi_reallocarray(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
-    if let Ok(req) = crate::core_types::CallocRequest::new(count, size) {
-        let newp = unsafe { mi_realloc(p, req.total().get()) };
-        if newp.is_null() {
-            mi_set_errno(ENOMEM);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allocator::free::{mi_free, mi_usable_size};
+
+    #[test]
+    fn posix_memalign_enforces_alignment_and_rejects_invalid_alignments() {
+        for exp in 3..=14 {
+            let align = 1usize << exp;
+            let mut out = ptr::null_mut();
+            let rc = unsafe { mi_posix_memalign(&mut out, align, align * 2) };
+            assert_eq!(rc, 0);
+            assert!(!out.is_null());
+            assert_eq!((out as usize) % align, 0);
+            assert!(unsafe { mi_usable_size(out) } >= align * 2);
+            unsafe { mi_free(out) };
         }
-        newp
-    } else {
-        mi_set_errno(EOVERFLOW);
-        ptr::null_mut()
-    }
-}
 
-/// # Safety
-///
-/// `ptrp` must be valid for reading and writing one pointer. `*ptrp` may be
-/// null or must be a mimalloc-compatible allocation pointer.
-pub unsafe extern "C" fn mi_reallocarr(ptrp: *mut *mut c_void, count: usize, size: usize) -> c_int {
-    crate::internal::mi_assert!(size != 0);
-    crate::internal::mi_assert!(!ptrp.is_null());
-    if ptrp.is_null() || size == 0 {
-        mi_set_errno(EINVAL);
-        return EINVAL;
+        let sentinel = ptr::without_provenance_mut::<c_void>(0x1234);
+        for bad_align in [0usize, 1, 2, 3, 4, 12, 24, 48] {
+            if bad_align >= size_of::<*mut c_void>() && bad_align.is_power_of_two() {
+                continue;
+            }
+            let mut out = sentinel;
+            assert_eq!(unsafe { mi_posix_memalign(&mut out, bad_align, 64) }, EINVAL);
+            assert_eq!(out, sentinel);
+        }
     }
-
-    let Ok(req) = crate::core_types::CallocRequest::new(count, size) else {
-        mi_set_errno(EOVERFLOW);
-        return EOVERFLOW;
-    };
-    let total = req.total().get();
-
-    if total == 0 {
-        let oldp = unsafe { *ptrp };
-        unsafe { mi_free(oldp) };
-        unsafe { *ptrp = ptr::null_mut() };
-        return 0;
-    }
-
-    let oldp = unsafe { *ptrp };
-    let newp = unsafe { mi_realloc(oldp, total) };
-    if newp.is_null() {
-        mi_set_errno(ENOMEM);
-        return ENOMEM;
-    }
-    unsafe { *ptrp = newp };
-    0
-}
-
-/// # Safety
-///
-/// `p` may be null or must be a pointer previously returned by mimalloc or a
-/// compatible allocation entry point.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn mi__expand(p: *mut c_void, newsize: usize) -> *mut c_void {
-    let res = unsafe { mi_expand(p, newsize) };
-    if res.is_null() {
-        mi_set_errno(ENOMEM);
-    }
-    res
-}
-
-/// # Safety
-///
-/// `s` may be null or must point to a readable nul-terminated multibyte string.
-/// The returned pointer, when non-null, must be freed through mimalloc.
-pub unsafe extern "C" fn mi_mbsdup(s: *const u8) -> *mut u8 {
-    unsafe { mi_strdup(s.cast::<c_char>()).cast::<u8>() }
-}
-
-/// # Safety
-///
-/// `s` may be null or must point to a readable nul-terminated wide string. The
-/// returned pointer, when non-null, must be freed through mimalloc.
-pub unsafe extern "C" fn mi_wcsdup(s: *const c_wchar) -> *mut c_wchar {
-    if s.is_null() {
-        return ptr::null_mut();
-    }
-    let mut wlen = 0usize;
-    while unsafe { *s.add(wlen) } != 0 && wlen < isize::MAX as usize {
-        wlen += 1;
-    }
-    let mut size = 0usize;
-    if mi_mul_overflow(wlen + 1, size_of::<c_wchar>(), &mut size) || size > isize::MAX as usize {
-        return ptr::null_mut();
-    }
-    let p = unsafe { mi_malloc(size) }.cast::<c_wchar>();
-    if !p.is_null() {
-        unsafe { _mi_memcpy(p.cast::<c_void>(), s.cast::<c_void>(), size) };
-    }
-    p
-}
-
-/// # Safety
-///
-/// `buf` and `size`, when non-null, must be valid for writing one value.
-/// `_name`, when non-null, must point to a readable nul-terminated wide string.
-pub unsafe extern "C" fn mi_wdupenv_s(
-    buf: *mut *mut c_wchar,
-    size: *mut usize,
-    _name: *const c_wchar,
-) -> c_int {
-    if !size.is_null() {
-        unsafe { *size = 0 };
-    }
-    if buf.is_null() || _name.is_null() {
-        return EINVAL;
-    }
-    unsafe { *buf = ptr::null_mut() };
-    EINVAL
-}
-
-/// # Safety
-///
-/// `p` may be null or must be a mimalloc-compatible allocation pointer. The
-/// returned pointer, when non-null, must be released through mimalloc-compatible
-/// free APIs.
-pub unsafe extern "C" fn mi_aligned_offset_recalloc(
-    p: *mut c_void,
-    newcount: usize,
-    size: usize,
-    alignment: usize,
-    offset: usize,
-) -> *mut c_void {
-    unsafe {
-        crate::allocator::aligned::mi_recalloc_aligned_at(p, newcount, size, alignment, offset)
-    }
-}
-
-/// # Safety
-///
-/// `p` may be null or must be a mimalloc-compatible allocation pointer. The
-/// returned pointer, when non-null, must be released through mimalloc-compatible
-/// free APIs.
-pub unsafe extern "C" fn mi_aligned_recalloc(
-    p: *mut c_void,
-    newcount: usize,
-    size: usize,
-    alignment: usize,
-) -> *mut c_void {
-    unsafe { crate::allocator::aligned::mi_recalloc_aligned(p, newcount, size, alignment) }
-}
-
-/// # Safety
-///
-/// `buf` and `size`, when non-null, must be valid for writing one value. `name`
-/// must point to a readable nul-terminated C string.
-pub unsafe extern "C" fn mi_dupenv_s(
-    buf: *mut *mut c_char,
-    size: *mut usize,
-    name: *const c_char,
-) -> c_int {
-    if !size.is_null() {
-        unsafe { *size = 0 };
-    }
-    if buf.is_null() || name.is_null() {
-        return EINVAL;
-    }
-    let value = unsafe { crate::prim::c_getenv(name) };
-    if value.is_null() {
-        unsafe { *buf = ptr::null_mut() };
-        return 0;
-    }
-    let dup = unsafe { mi_strdup(value) };
-    unsafe { *buf = dup };
-    if dup.is_null() {
-        return ENOMEM;
-    }
-    if !size.is_null() {
-        unsafe { *size = CStr::from_ptr(value).to_bytes_with_nul().len() };
-    }
-    0
 }

@@ -1,7 +1,7 @@
-use rimalloc::MiMalloc;
+use rimalloc::Rimalloc;
 
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: Rimalloc = Rimalloc;
 
 fn main() {
     let mut values = Vec::with_capacity(16);

@@ -57,6 +57,7 @@ impl From<MemKindCode> for MemKind {
 
 pub(crate) enum AnyMem {}
 pub(crate) enum NoneMem {}
+#[allow(dead_code)]
 pub(crate) enum ExternalMem {}
 pub(crate) enum StaticMem {}
 pub(crate) enum MetaMem {}
@@ -236,6 +237,7 @@ impl MemId<OsMem> {
     }
 }
 
+#[allow(dead_code)]
 impl MemId<ExternalMem> {
     pub(crate) fn external(
         base: Option<OsMemPtr>,

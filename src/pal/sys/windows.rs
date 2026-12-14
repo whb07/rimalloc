@@ -15,8 +15,6 @@ compile_error!("src/pal/sys/windows.rs has no bindings for this architecture");
 pub(crate) type BOOL = i32;
 pub(crate) type DWORD = u32;
 pub(crate) type HANDLE = *mut c_void;
-/// C `wchar_t`: a UTF-16 code unit.
-pub type c_wchar = u16;
 
 // The C runtime's `errno` values, which the allocator reports errors with.
 pub(crate) const EAGAIN: c_int = 11;
@@ -224,8 +222,6 @@ unsafe extern "system" {
 }
 
 unsafe extern "C" {
-    /// The C runtime's `getenv`, for the C `mi_dupenv_s`.
-    pub(crate) fn getenv(name: *const c_char) -> *mut c_char;
     /// UCRT standard streams (`1` = `stdout`, `2` = `stderr`).
     pub(crate) fn __acrt_iob_func(index: u32) -> *mut c_void;
     /// UCRT thread-local `errno` slot.

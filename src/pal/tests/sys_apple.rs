@@ -32,8 +32,6 @@ const _: () = {
     assert!(sys::MACH_TASK_BASIC_INFO_COUNT == libc::MACH_TASK_BASIC_INFO_COUNT);
     assert!(size_of::<sys::c_ulong>() == size_of::<libc::c_ulong>());
     assert!(size_of::<sys::ssize_t>() == size_of::<libc::ssize_t>());
-    assert!(size_of::<sys::c_wchar>() == size_of::<libc::wchar_t>());
-    assert!(align_of::<sys::c_wchar>() == align_of::<libc::wchar_t>());
     assert!(size_of::<sys::pthread_key_t>() == size_of::<libc::pthread_key_t>());
     assert!(align_of::<sys::pthread_key_t>() == align_of::<libc::pthread_key_t>());
     assert!(size_of::<u32>() == size_of::<libc::os_unfair_lock>());

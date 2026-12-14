@@ -90,15 +90,18 @@ EOF
 
 std_consumer='
 use core::alloc::Layout;
-use rimalloc::{Allocation, MiMalloc};
+use rimalloc::{Heap, Rimalloc};
 
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: Rimalloc = Rimalloc;
 
 fn main() {
     let layout = Layout::from_size_align(64, 8).unwrap();
-    let allocation = Allocation::zeroed(layout).unwrap();
-    assert_eq!(allocation.len(), 64);
+    let block = Rimalloc.allocate_zeroed(layout).unwrap();
+    assert_eq!(block.len(), 64);
+    unsafe { Rimalloc.deallocate(block.cast(), layout) };
+    let heap = Heap::new().unwrap();
+    let _ = heap.allocate(layout).unwrap();
     let value = Box::new(42usize);
     assert_eq!(*value, 42);
 }
@@ -108,11 +111,14 @@ default_consumer='
 #![no_std]
 
 use core::alloc::Layout;
-use rimalloc::Allocation;
+use rimalloc::Rimalloc;
 
 pub fn allocate_len() -> Option<usize> {
     let layout = Layout::from_size_align(32, 8).ok()?;
-    Allocation::zeroed(layout).ok().map(|allocation| allocation.len())
+    let block = Rimalloc.allocate_zeroed(layout).ok()?;
+    let len = block.len();
+    unsafe { Rimalloc.deallocate(block.cast(), layout) };
+    Some(len)
 }
 '
 

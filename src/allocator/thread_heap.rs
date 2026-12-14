@@ -28,7 +28,7 @@ use crate::internal::{
     _mi_theap_guarded_init, _mi_theap_heap, _mi_theap_options_init, mi_page_all_free, mi_page_heap,
     mi_page_usable_block_size, mi_theap_is_initialized,
 };
-use crate::mimalloc::mi_free;
+use crate::allocator::free::mi_free;
 use crate::allocator::init::__mi_theap_empty;
 use crate::allocator::init::{_mi_theap_default};
 use crate::random::_mi_random_init;

@@ -27,10 +27,6 @@ pub(crate) const EFAULT: c_int = 14;
 pub(crate) const EINVAL: c_int = 22;
 pub(crate) const EOVERFLOW: c_int = 75;
 
-/// C `wchar_t` for the raw facade's wide-string helpers.
-#[allow(non_camel_case_types)]
-pub type c_wchar = i32;
-
 /// IRQ- and preemption-aware test-and-test-and-set spinlock for freestanding
 /// targets. Calls [`Platform::lock_enter`] before attempting acquisition and
 /// releases the saved state via [`Platform::lock_exit`] both when spinning on

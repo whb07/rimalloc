@@ -7,11 +7,11 @@
 
 #![cfg(mi_pal = "hooks")]
 
+use core::alloc::Layout;
 use core::ptr::NonNull;
 use std::thread;
 
-use rimalloc::hooks;
-use rimalloc::raw::{mi_free, mi_malloc};
+use rimalloc::{Rimalloc, hooks};
 
 #[path = "support/hooks_embedder.rs"]
 mod embedder;
@@ -63,20 +63,22 @@ fn the_initializing_thread_exits_and_its_context_is_reused() {
                 hooks::init();
             }
             for (p, size, tag) in left {
-                let p = p as *mut u8;
+                let p = NonNull::new(p as *mut u8).unwrap();
+                let layout = Layout::from_size_align(size, 8).unwrap();
                 // SAFETY: the block is live, `size` bytes, and freed once.
                 unsafe {
-                    let intact = core::slice::from_raw_parts(p, size)
+                    let intact = core::slice::from_raw_parts(p.as_ptr(), size)
                         .iter()
                         .all(|byte| *byte == tag);
                     assert!(intact, "block from round {tag} was overwritten");
-                    mi_free(p.cast());
+                    Rimalloc.deallocate(p, layout);
                 }
             }
             let made = SIZES.map(|size| {
+                let layout = Layout::from_size_align(size, 8).unwrap();
+                let slice = Rimalloc.allocate(layout).expect("allocate");
+                let p = slice.as_ptr().cast::<u8>();
                 // SAFETY: the block is written within its size.
-                let p = unsafe { mi_malloc(size) }.cast::<u8>();
-                assert!(!p.is_null(), "allocation of {size} bytes failed");
                 unsafe { p.write_bytes(round, size) };
                 (p as usize, size, round)
             });

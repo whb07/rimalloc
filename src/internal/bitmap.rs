@@ -40,7 +40,6 @@ use bfield::{
     mi_bfield_foreach_bit, mi_bfield_mask,
 };
 use chunk_bits::{mi_bchunk_is_xsetNC, mi_bchunk_popcountNC};
-pub use chunkmap::mi_bbitmap_debug_get_bin;
 use chunkmap::{
     mi_bbitmap_chunkmap_set, mi_bbitmap_chunkmap_try_clear, mi_bbitmap_set_chunk_bin,
     mi_bitmap_chunkmap_set, mi_bitmap_chunkmap_try_clear, mi_chunkbin_inc, mi_chunkbin_of,

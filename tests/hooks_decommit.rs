@@ -3,11 +3,12 @@
 
 #![cfg(mi_pal = "hooks")]
 
+use core::alloc::Layout;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use rimalloc::Rimalloc;
 use rimalloc::hooks::{self, OsAllocation};
-use rimalloc::raw::{mi_collect, mi_free, mi_malloc, mi_zalloc};
 
 #[path = "support/hooks_embedder.rs"]
 mod embedder;
@@ -60,7 +61,7 @@ unsafe impl hooks::Platform for VmKernel {
         };
         assert_eq!(rc, 0, "mprotect(PROT_READ|PROT_WRITE) failed");
         // Fill with non-zero bytes and report `is_zero = false` so we prove
-        // the allocator zeroes on `mi_zalloc` instead of trusting stale RAM!
+        // the allocator zeroes on `allocate_zeroed` instead of trusting stale RAM!
         unsafe { ptr.as_ptr().write_bytes(0xCC, size) };
         Some(false)
     }
@@ -84,17 +85,18 @@ rimalloc::set_platform!(VmKernel);
 fn os_decommit_reclaims_idle_slices_and_os_commit_restores_them() {
     // Allocate enough blocks to populate several 64 KiB arena slices, then free
     // them and force collection so the purge path invokes `os_decommit`.
+    let layout = Layout::from_size_align(64 * 1024, 8).unwrap();
     let mut ptrs = Vec::new();
     for _ in 0..16 {
-        let p = unsafe { mi_malloc(64 * 1024) }.cast::<u8>();
-        assert!(!p.is_null());
+        let slice = Rimalloc.allocate(layout).expect("allocate");
+        let p = slice.as_ptr().cast::<u8>();
         unsafe { p.write_bytes(0x55, 64 * 1024) };
-        ptrs.push(p);
+        ptrs.push(slice.cast::<u8>());
     }
     for p in ptrs.drain(..) {
-        unsafe { mi_free(p.cast()) };
+        unsafe { Rimalloc.deallocate(p, layout) };
     }
-    unsafe { mi_collect(true) };
+    Rimalloc.collect(true);
 
     assert!(
         DECOMMIT_CALLS.load(Ordering::Relaxed) > 0,
@@ -108,14 +110,14 @@ fn os_decommit_reclaims_idle_slices_and_os_commit_restores_them() {
     // Re-allocating zeroed blocks from the same arena must recommit the
     // PROT_NONE slices via `os_commit` and zero the 0xCC fill pattern!
     for _ in 0..16 {
-        let p = unsafe { mi_zalloc(64 * 1024) }.cast::<u8>();
-        assert!(!p.is_null());
-        let slice = unsafe { core::slice::from_raw_parts(p, 64 * 1024) };
+        let slice = Rimalloc.allocate_zeroed(layout).expect("allocate_zeroed");
+        let p = slice.as_ptr().cast::<u8>();
+        let bytes = unsafe { core::slice::from_raw_parts(p, 64 * 1024) };
         assert!(
-            slice.iter().all(|&b| b == 0),
+            bytes.iter().all(|&b| b == 0),
             "recommitted memory must be zeroed when os_commit reports is_zero = false"
         );
-        ptrs.push(p);
+        ptrs.push(slice.cast::<u8>());
     }
     assert!(
         COMMIT_CALLS.load(Ordering::Relaxed) > 0,
@@ -124,6 +126,6 @@ fn os_decommit_reclaims_idle_slices_and_os_commit_restores_them() {
     assert!(COMMIT_BYTES.load(Ordering::Relaxed) >= 64 * 1024);
 
     for p in ptrs {
-        unsafe { mi_free(p.cast()) };
+        unsafe { Rimalloc.deallocate(p, layout) };
     }
 }

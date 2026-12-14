@@ -6,64 +6,42 @@ All notable changes to this repository should be recorded here.
 
 ### Added
 
-- Define the crate as a dual C ABI allocator artifact and experimental Rust
-  library facade.
-- Add the narrow safe Rust facade: `MiMalloc`, `Allocation`, `AllocError`,
-  `LayoutError`, and `TryAllocError`.
-- Add the explicit `raw` compatibility facade for C-shaped Rust access.
-- Add package metadata, project documentation, and initial policy documents.
-
-- Add the platform abstraction layer (`src/pal/`): one backend
-  selected per target, the allocator core free of target predicates, and
-  thread-local storage defined in assembly on ELF targets.
-- Add the no-OS backend and its embedder interface, `rimalloc::hooks` and
-  `set_platform!` (Tier E), for `target_os = "none"` targets.
-- Add Windows MSVC (x86_64, aarch64), riscv64 Linux, Android aarch64 and
-  FreeBSD x86_64 backends. They build and their constants and layouts are
-  verified at compile time. riscv64's unit tests pass under emulation; the
-  others have never been run.
-- Add compile-matrix, bindings, no-std consumer and hooks-backend gates, and a
-  Windows-only `windows-sys` dev-dependency to verify `src/pal/sys/windows.rs`
-  constants and struct layouts at compile time.
+- Minimalist five-type Rust public API (`Rimalloc`, `Heap`, `Stats`, `Config`,
+  `AllocError`) with zero runtime `[dependencies]` and zero unmangled C exports
+  in default `rlib` builds.
+- Sealed 14-symbol `rimalloc_*` C API (`include/rimalloc.h`) exported by
+  `rimalloc-capi` with strict ELF `--version-script` and Mach-O
+  `-exported_symbols_list` allowlists, plus `scripts/check-symbols.py`.
+- Kernel-ready `hooks::Platform` upgrades: IRQ/preemption-safe
+  `lock_enter`/`lock_exit` spinlock hooks, configurable arenas down to 2 MiB
+  (`MIN_ARENA_SIZE`), opt-in `os_decommit`/`os_commit` (`CAN_DECOMMIT`), and
+  lock-free `try_alloc_atomic` / `try_alloc_zeroed_atomic`.
+- Real bare-metal AArch64 (`aarch64-unknown-none`) kernel test booted on QEMU
+  (`tests/bare_metal_kernel/`, `scripts/check-bare-metal-qemu.sh`).
+- Platform Abstraction Layer (`src/pal/`): one backend selected per target
+  (`linux`, `apple`, `freebsd`, `windows`, `hooks`), zero OS/arch predicates in
+  the allocator core, and assembly TLS on ELF targets.
 
 ### Changed
 
-- The C artifacts are built by a new crate of the repository, `capi`
-  (`cargo build -p rimalloc-capi --release --features interpose`), which owns
-  the panic handler. The library no longer defines one under any feature, so
-  `c-abi`, `cxx-overrides` and `interpose` are additive and any Rust program
-  can link the crate with them on. The old command
-  (`cargo rustc --features interpose --lib --crate-type cdylib`) no longer
-  produces an artifact without `std`. Exported symbols are unchanged; the
-  release static library is now optimized across the whole library.
-- The crate is `#![no_std]` on every target; the `std` feature only adds panic
-  catching around user callbacks. Error types implement `core::error::Error`
-  unconditionally.
-- The allocator lock on Linux is a futex word instead of a pthread mutex, in
-  debug and release alike.
-- A default build no longer needs a C compiler.
-- Make implementation modules private at the crate root so translated internal
-  structure does not become accidental Rust API.
-- Narrow the default `raw` facade to public C-header-compatible paths:
-  `raw::mi_*`, `raw::abi`, `raw::mimalloc`, and `raw::headers`.
-- Keep the public `raw` module as an unsafe, Rust-path-unstable Tier R facade
-  for C-header parity, repository tests, benchmarks, and low-level integrations.
+- Replaced the old C-mimalloc parity Rust surface (`MiMalloc`, `Allocation`,
+  `GlobalOptions`, `OptionKey`, `StatsSnapshot`, `unsafe_callbacks`,
+  `rimalloc::raw`, and `c-header-macros`) with the minimalist five-type API
+  (`Rimalloc`, `Heap`, `Stats`, `Config`, `AllocError`).
+- Stripped all 200+ `mi_*` C-mimalloc parity exports; `rimalloc-capi` now
+  exports only the 14 `rimalloc_*` symbols (`--features c-abi`) plus platform
+  libc/C++ interposition allowlists (`--features interpose`).
+- The crate is `#![no_std]` on every target; `rimalloc-capi` owns the panic
+  handler for C artifacts so `rimalloc` never defines one.
+- A default build requires no C compiler and produces zero unmangled exports.
 
 ### Removed
 
-- Remove the `tls-shim` feature and the C thread-local shims it compiled.
-- Remove 32-bit, WASI and Emscripten support: those targets are rejected at
-  compile time.
-- Remove broad implementation-module exposure from the `raw` facade. Use root
-  `raw::mi_*`, `raw::abi`, `raw::mimalloc`, or `raw::headers` for supported raw
-  C-header compatibility paths.
-- Remove the pre-release `Options` compatibility alias. Use `GlobalOptions` for
-  supported process-global allocator option access.
-- Remove the pre-release `Allocation::into_initialized` and
-  `InitializedAllocation::into_initialized` methods. `Allocation::zeroed` and
-  `Allocation::zeroed_with_size_align` now return `InitializedAllocation`
-  directly, and callers that initialize uninitialized allocation bytes through
-  raw pointers should use unsafe `Allocation::assume_initialized`.
+- Removed `rimalloc::raw`, `rimalloc::unsafe_callbacks`, `src/ffi/`,
+  `c-header-macros`, all 200+ `mi_*` exports, `mi_reserve_huge_os_pages`
+  (removing the last floating-point code from core), PAL `c_getenv`/`c_wchar`,
+  `src/allocator/arena/debug.rs`, and unused C-mimalloc parity wrappers.
+- Removed 32-bit, WASI, and Emscripten targets (rejected at compile time).
 
 ### Fixed
 

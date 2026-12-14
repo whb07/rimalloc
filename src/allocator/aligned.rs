@@ -153,7 +153,7 @@ unsafe fn mi_theap_malloc_guarded_aligned(
     unsafe {
         mi_track_align(base, p, p as usize - base as usize, size);
     }
-    crate::internal::mi_assert_internal!(unsafe { crate::mimalloc::mi_usable_size(p) } >= size);
+    crate::internal::mi_assert_internal!(unsafe { crate::allocator::free::mi_usable_size(p) } >= size);
     crate::internal::mi_assert_internal!(crate::internal::_mi_is_aligned(p, alignment));
     p
 }
@@ -277,15 +277,15 @@ unsafe fn mi_theap_malloc_zero_aligned_at_overalloc(
         ((aligned_p as usize) + offset_raw).is_multiple_of(alignment_raw)
     );
     crate::internal::mi_assert_internal!(
-        unsafe { crate::mimalloc::mi_usable_size(aligned_p) } >= size
+        unsafe { crate::allocator::free::mi_usable_size(aligned_p) } >= size
     );
     crate::internal::mi_assert_internal!(
-        unsafe { crate::mimalloc::mi_usable_size(p) }
-            == unsafe { crate::mimalloc::mi_usable_size(aligned_p) } + adjust
+        unsafe { crate::allocator::free::mi_usable_size(p) }
+            == unsafe { crate::allocator::free::mi_usable_size(aligned_p) } + adjust
     );
 
     if p != aligned_p {
-        let usable_size = unsafe { crate::mimalloc::mi_usable_size(aligned_p) };
+        let usable_size = unsafe { crate::allocator::free::mi_usable_size(aligned_p) };
         unsafe { mi_track_align(p, aligned_p, adjust, usable_size) };
     }
     aligned_p
@@ -329,7 +329,7 @@ unsafe fn mi_theap_malloc_zero_aligned_at_generic(
             return p;
         }
         crate::internal::mi_assert!(false);
-        unsafe { crate::mimalloc::mi_free(p) };
+        unsafe { crate::allocator::free::mi_free(p) };
     }
 
     unsafe { mi_theap_malloc_zero_aligned_at_overalloc(theap, layout, alignment, offset, usable) }
@@ -692,7 +692,7 @@ unsafe fn mi_theap_realloc_zero_aligned_at_req(
         }
         unsafe {
             _mi_memcpy(newp, p, preserve.get());
-            crate::mimalloc::mi_free(p);
+            crate::allocator::free::mi_free(p);
         }
     }
     newp

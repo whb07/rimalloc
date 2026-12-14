@@ -3,7 +3,7 @@ name = "rimalloc"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
-description = "Mechanical Rust translation foundation for mimalloc 3.3.2"
+description = "Fast no_std Rust allocator with kernel hooks and optional C interposition"
 license = "MIT"
 repository = "https://github.com/whb07/rimalloc"
 readme = "README.md"
@@ -65,9 +65,6 @@ compare = []
 # Enable benchmark-only hotspot counters. This is intended for local profiling
 # builds and is compiled out unless explicitly requested.
 bench-diagnostics = ["std"]
-# Expose Rust macro translations of mimalloc C header convenience macros.
-# These are raw Tier R compatibility helpers, not the default safe Rust API.
-c-header-macros = []
 # Prepare the shared library's symbol export list for the minimal `rimalloc_*`
 # C API (`include/rimalloc.h`). The C artifacts themselves are built by the
 # `rimalloc-capi` crate:
@@ -187,12 +184,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Threading",
 ] }
 
-# These run on the process's main thread, which the test harness does not use.
-[[test]]
-name = "main_thread_teardown"
-path = "tests/main_thread_teardown.rs"
-harness = false
-
+# Runs on the process's main thread, which the test harness does not use.
 [[test]]
 name = "main_thread_exit"
 path = "tests/main_thread_exit.rs"
@@ -235,24 +227,19 @@ harness = false
 required-features = ["bench"]
 
 [[example]]
-name = "aligned"
-path = "examples/aligned.rs"
+name = "global_allocator"
+path = "examples/global_allocator.rs"
 required-features = ["std"]
 
 [[example]]
-name = "allocation"
-path = "examples/allocation.rs"
+name = "heap"
+path = "examples/heap.rs"
 required-features = ["std"]
 
 [[example]]
-name = "ffi"
-path = "examples/ffi.rs"
+name = "stats"
+path = "examples/stats.rs"
 required-features = ["std"]
-
-[[example]]
-name = "evidence_report"
-path = "examples/evidence_report.rs"
-required-features = ["std", "bench-diagnostics"]
 
 [[example]]
 name = "benchmark_probe"
@@ -260,36 +247,6 @@ path = "examples/benchmark_probe.rs"
 required-features = ["std"]
 
 [[example]]
-name = "global_allocator"
-path = "examples/global_allocator.rs"
-required-features = ["std"]
-
-[[example]]
-name = "raw_heap"
-path = "examples/raw_heap.rs"
-required-features = ["std"]
-
-[[example]]
-name = "raw_options"
-path = "examples/raw_options.rs"
-required-features = ["std"]
-
-[[example]]
-name = "raw_stats"
-path = "examples/raw_stats.rs"
-required-features = ["std"]
-
-[[example]]
-name = "safe_heap"
-path = "examples/safe_heap.rs"
-required-features = ["std"]
-
-[[example]]
-name = "safe_options"
-path = "examples/safe_options.rs"
-required-features = ["std"]
-
-[[example]]
-name = "safe_stats"
-path = "examples/safe_stats.rs"
-required-features = ["std"]
+name = "evidence_report"
+path = "examples/evidence_report.rs"
+required-features = ["std", "bench-diagnostics"]

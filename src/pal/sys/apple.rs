@@ -14,8 +14,6 @@ compile_error!("src/pal/sys/apple.rs has no bindings for this architecture");
 
 pub(crate) type c_ulong = u64;
 pub(crate) type ssize_t = isize;
-/// C `wchar_t`.
-pub type c_wchar = i32;
 pub(crate) type pthread_key_t = c_ulong;
 
 pub(crate) const EINTR: c_int = 4;
@@ -104,7 +102,6 @@ unsafe extern "C" {
     pub(crate) fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
 
     pub(crate) fn write(fd: c_int, buf: *const c_void, count: usize) -> ssize_t;
-    pub(crate) fn getenv(name: *const c_char) -> *const c_char;
     pub(crate) fn sysconf(name: c_int) -> c_long;
     pub(crate) fn pathconf(path: *const c_char, name: c_int) -> c_long;
     pub(crate) fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;

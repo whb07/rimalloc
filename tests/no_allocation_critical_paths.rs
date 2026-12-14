@@ -1,10 +1,9 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::ffi::c_void;
 use std::alloc::System;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rimalloc::raw::mimalloc::*;
+use rimalloc::{Heap, Rimalloc, Stats};
 
 struct DetectingAllocator;
 
@@ -55,134 +54,102 @@ impl Drop for CriticalPathGuard {
     }
 }
 
-fn assert_no_global_allocations(name: &str, f: unsafe fn() -> bool) {
+fn assert_no_global_allocations(name: &str, f: fn() -> bool) {
     IN_CRITICAL_PATH.with(|flag| flag.set(false));
     GLOBAL_ALLOC_CALLS.store(0, Ordering::Relaxed);
 
     let ok = {
         let _guard = CriticalPathGuard::enter();
-        unsafe { f() }
+        f()
     };
 
     assert!(ok, "{name} failed");
     assert_eq!(GLOBAL_ALLOC_CALLS.load(Ordering::Relaxed), 0, "{name}");
 }
 
-unsafe fn malloc_free_roundtrip() -> bool {
-    let p = unsafe { mi_malloc(64) };
-    if p.is_null() {
+fn alloc_free_roundtrip() -> bool {
+    let layout = Layout::from_size_align(64, 8).unwrap();
+    let Ok(slice) = Rimalloc.allocate(layout) else {
         return false;
-    }
-    unsafe { mi_free(p) };
+    };
+    unsafe { Rimalloc.deallocate(slice.cast(), layout) };
     true
 }
 
-unsafe fn small_malloc_free_roundtrip() -> bool {
-    let p = unsafe { mi_malloc_small(32) };
-    if p.is_null() {
+fn small_alloc_free_roundtrip() -> bool {
+    let layout = Layout::from_size_align(32, 8).unwrap();
+    let Ok(slice) = Rimalloc.allocate(layout) else {
         return false;
-    }
-    unsafe { mi_free_small(p) };
+    };
+    unsafe { Rimalloc.deallocate(slice.cast(), layout) };
     true
 }
 
-unsafe fn aligned_malloc_free_roundtrip() -> bool {
-    let p = unsafe { mi_malloc_aligned(128, 64) };
-    if p.is_null() || !(p as usize).is_multiple_of(64) {
+fn aligned_alloc_free_roundtrip() -> bool {
+    let layout = Layout::from_size_align(128, 64).unwrap();
+    let Ok(slice) = Rimalloc.allocate(layout) else {
         return false;
-    }
-    unsafe { mi_free(p) };
+    };
+    let ok = (slice.as_ptr().cast::<u8>() as usize).is_multiple_of(64);
+    unsafe { Rimalloc.deallocate(slice.cast(), layout) };
+    ok
+}
+
+fn grow_zeroed_roundtrip() -> bool {
+    let old = Layout::from_size_align(32, 8).unwrap();
+    let new = Layout::from_size_align(96, 8).unwrap();
+    let Ok(slice) = Rimalloc.allocate(old) else {
+        return false;
+    };
+    let Ok(grown) = (unsafe { Rimalloc.grow_zeroed(slice.cast(), old, new) }) else {
+        unsafe { Rimalloc.deallocate(slice.cast(), old) };
+        return false;
+    };
+    unsafe { Rimalloc.deallocate(grown.cast(), new) };
     true
 }
 
-unsafe fn realloc_roundtrip() -> bool {
-    let p = unsafe { mi_malloc(32) };
-    if p.is_null() {
+fn zalloc_aligned_free_roundtrip() -> bool {
+    let layout = Layout::from_size_align(128, 64).unwrap();
+    let Ok(slice) = Rimalloc.allocate_zeroed(layout) else {
         return false;
-    }
-    let q = unsafe { mi_rezalloc(p, 96) };
-    if q.is_null() {
-        unsafe { mi_free(p) };
-        return false;
-    }
-    unsafe { mi_free(q) };
-    true
+    };
+    let ok = (slice.as_ptr().cast::<u8>() as usize).is_multiple_of(64);
+    unsafe { Rimalloc.deallocate(slice.cast(), layout) };
+    ok
 }
 
-unsafe fn calloc_free_roundtrip() -> bool {
-    let p = unsafe { mi_calloc(4, 16) };
-    if p.is_null() {
+fn heap_lifecycle_roundtrip() -> bool {
+    let Ok(heap) = Heap::new() else {
         return false;
-    }
-    unsafe { mi_free(p) };
-    true
+    };
+    let layout = Layout::from_size_align(80, 8).unwrap();
+    let Ok(slice) = heap.allocate(layout) else {
+        return false;
+    };
+    let owned = heap.owns(slice.as_ptr().cast::<u8>());
+    let global_owned = Rimalloc.owns(slice.as_ptr().cast::<u8>());
+    unsafe { heap.deallocate(slice.cast(), layout) };
+    drop(heap);
+    owned && global_owned
 }
 
-unsafe fn zalloc_aligned_free_roundtrip() -> bool {
-    let p = unsafe { mi_zalloc_aligned(128, 64) };
-    if p.is_null() || !(p as usize).is_multiple_of(64) {
-        return false;
-    }
-    unsafe { mi_free(p) };
-    true
-}
-
-unsafe fn heap_lifecycle_roundtrip() -> bool {
-    let heap = unsafe { mi_heap_new() };
-    if heap.is_null() {
-        return false;
-    }
-    let p = unsafe { mi_heap_malloc(heap, 80) };
-    if p.is_null() {
-        unsafe { mi_heap_delete(heap) };
-        return false;
-    }
-    unsafe {
-        mi_free(p.cast::<c_void>());
-        mi_heap_delete(heap);
-    }
-    true
-}
-
-unsafe fn heap_lookup_roundtrip() -> bool {
-    let heap = unsafe { mi_heap_new() };
-    if heap.is_null() {
-        return false;
-    }
-    let p = unsafe { mi_heap_malloc(heap, 80) };
-    if p.is_null() {
-        unsafe { mi_heap_delete(heap) };
-        return false;
-    }
-
-    let theap = unsafe { mi_heap_theap(heap) };
-    let contains = unsafe { mi_heap_contains(heap, p) };
-    let any = unsafe { mi_any_heap_contains(p) };
-    let under_utilized = unsafe { mi_unsafe_heap_page_is_under_utilized(heap, p, 100) };
-    core::hint::black_box(under_utilized);
-
-    unsafe {
-        mi_free(p.cast::<c_void>());
-        mi_heap_delete(heap);
-    }
-    !theap.is_null() && contains && any
+fn stats_capture_roundtrip() -> bool {
+    let stats = Stats::capture();
+    stats.peak_committed_bytes >= stats.committed_bytes
 }
 
 #[test]
 fn allocator_critical_paths_do_not_use_rust_global_allocator() {
-    unsafe {
-        mi_process_init();
-        let warmup = mi_malloc(16);
-        assert!(!warmup.is_null());
-        mi_free(warmup);
-    }
+    let warmup_layout = Layout::from_size_align(16, 8).unwrap();
+    let warmup = Rimalloc.allocate(warmup_layout).expect("warmup");
+    unsafe { Rimalloc.deallocate(warmup.cast(), warmup_layout) };
 
-    assert_no_global_allocations("mi_malloc/mi_free", malloc_free_roundtrip);
-    assert_no_global_allocations("mi_malloc_small/mi_free_small", small_malloc_free_roundtrip);
-    assert_no_global_allocations("mi_malloc_aligned/mi_free", aligned_malloc_free_roundtrip);
-    assert_no_global_allocations("mi_calloc/mi_free", calloc_free_roundtrip);
-    assert_no_global_allocations("mi_rezalloc/mi_free", realloc_roundtrip);
-    assert_no_global_allocations("mi_zalloc_aligned/mi_free", zalloc_aligned_free_roundtrip);
-    assert_no_global_allocations("mi_heap_new/mi_heap_delete", heap_lifecycle_roundtrip);
-    assert_no_global_allocations("heap lookup helpers", heap_lookup_roundtrip);
+    assert_no_global_allocations("Rimalloc::allocate/deallocate", alloc_free_roundtrip);
+    assert_no_global_allocations("small allocate/deallocate", small_alloc_free_roundtrip);
+    assert_no_global_allocations("aligned allocate/deallocate", aligned_alloc_free_roundtrip);
+    assert_no_global_allocations("Rimalloc::grow_zeroed", grow_zeroed_roundtrip);
+    assert_no_global_allocations("aligned allocate_zeroed", zalloc_aligned_free_roundtrip);
+    assert_no_global_allocations("Heap lifecycle + owns", heap_lifecycle_roundtrip);
+    assert_no_global_allocations("Stats::capture", stats_capture_roundtrip);
 }

@@ -10,10 +10,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 
-use rimalloc::{Allocation, MiMalloc};
+use rimalloc::Rimalloc;
 
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: Rimalloc = Rimalloc;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -32,13 +32,19 @@ fn exercise() -> bool {
     let Ok(layout) = Layout::from_size_align(64, 8) else {
         return false;
     };
-    let Ok(allocation) = Allocation::zeroed(layout) else {
+    let Ok(slice) = Rimalloc.allocate_zeroed(layout) else {
         return false;
     };
-    if allocation.len() != 64 || !allocation.as_bytes().iter().all(|&byte| byte == 0) {
+    // SAFETY: `slice` is a live zeroed allocation of `layout`.
+    let zeroed_ok = unsafe {
+        let bytes = core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len());
+        let ok = bytes.len() == 64 && bytes.iter().all(|&byte| byte == 0);
+        Rimalloc.deallocate(slice.cast(), layout);
+        ok
+    };
+    if !zeroed_ok {
         return false;
     }
-    drop(allocation);
 
     let boxed = Box::new(42_usize);
     let mut values = Vec::new();

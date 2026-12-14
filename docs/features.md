@@ -1,70 +1,41 @@
 # Feature Policy
 
-Default features are intentionally empty. The crate is `no_std` on every target
-outside test builds; the `std` feature links `std` and selects no platform
-code.
+Default features are intentionally empty (`#![no_std]` on every target, zero
+runtime dependencies, no C compiler required).
 
 ## Features
 
-- `std`: links `std`, which lets the unsafe callback guards catch a panicking
-  callback. Examples and tooling require it. This is opt-in.
+- `std`: links `std` (needed by examples, tests, and benchmarks; selects no
+  platform backend code).
 - `bench`: Criterion benchmarks; implies `std`.
-- `compare`: comparison benchmark/test code.
-- `bench-diagnostics`: benchmark-only hotspot counters for local profiling; implies `std`.
-- `secure`: secure-mode padding and encoded free lists.
-- `guarded`: guarded allocation sampling.
+- `compare`: comparison benchmark code against the system allocator.
+- `bench-diagnostics`: benchmark-only hotspot counters and page-batch fixture
+  hooks for local profiling; implies `std`.
+- `secure`: secure-mode guard/padding checks and encoded free lists.
+- `guarded`: guarded allocation sampling (places trailing `PROT_NONE` guard
+  pages on sampled allocations).
 - `track-valgrind`: Valgrind tracking shims.
 - `track-asan`: ASan tracking shims.
-- `c-header-macros`: Rust macro translations of mimalloc C header
-  convenience macros. This is Tier R raw compatibility surface and is off by
-  default.
-- `c-abi`: exports the C `mi_*` API unmangled.
-- `cxx-overrides`: C++ operator new/delete override shim; implies `c-abi`.
-- `interpose`: `c-abi` and `cxx-overrides`, plus the C library's allocator
-  names.
+- `c-abi`: enables the sealed 14-symbol `rimalloc_*` C API (`include/rimalloc.h`)
+  when building `rimalloc-capi`.
+- `cxx-overrides`: enables C++ `operator new` / `operator delete` override shims;
+  implies `c-abi`.
+- `interpose`: enables `c-abi`, `cxx-overrides`, and platform libc allocator
+  interposition (`LD_PRELOAD` on Linux, default malloc zone + DYLD interpose on
+  macOS).
 
-On macOS, `interpose` builds use the SDK malloc-zone shim and libc++
-allocation semantics instead of the Linux C++ override shim. See
-[macOS DYLD interposition](ffi-linking.md#macos-dyld-interposition). Apple
-targets never export libc or C++ allocator names from Rust: Mach-O two-level
-namespaces would bind them only to the defining image's own calls, so a
-program would free and reallocate libSystem buffers with the wrong allocator.
-Without `interpose`, use `MiMalloc` or the `mi_*` API directly.
+On macOS, `interpose` builds use the SDK malloc-zone shim and libc++ allocation
+semantics instead of exporting raw libc/C++ symbols from Rust (Mach-O two-level
+namespaces would otherwise bind them inconsistently). See
+[macOS DYLD interposition](ffi-linking.md#macos-dyld-interposition). Without
+`interpose`, use `Rimalloc` or the `rimalloc_*` C API directly.
 
 When `track-valgrind` and `track-asan` are both enabled by aggregate tooling
 builds, Valgrind mode takes precedence.
 
 ## Feature Sweep
 
-Run tracking features separately and in the aggregate all-features combination:
-
-```sh
-cargo check
-cargo check --lib --no-default-features
-cargo check --features std
-cargo check --features secure
-cargo check --features guarded
-cargo check --features compare
-cargo check --features track-valgrind
-cargo check --features track-asan
-cargo check --features "track-valgrind track-asan"
-cargo check --features "secure guarded std"
-cargo check --features "std c-header-macros"
-cargo check --features "std c-abi"
-cargo check --examples --features std
-cargo doc --no-deps --no-default-features
-cargo build -p rimalloc-capi --release --features interpose
-cargo check --benches --features bench
-cargo check --benches --features "bench compare"
-cargo hack check --feature-powerset --exclude-features bench,compare,default,interpose --no-dev-deps
-```
-
-The powerset check covers the library/runtime feature combinations. `bench` and
-`compare` stay in explicit benchmark-target checks because they exercise
-benchmark-only code paths, `interpose` is checked with the explicit cdylib build
-command, and `default` is intentionally empty.
-
-Repository examples are `std`-only executable targets and each Rust example in
-`Cargo.toml` uses `required-features = ["std"]`. The default no-std contract is
-checked through the library build and no-default rustdoc generation, while
-doctests and examples are checked explicitly under `std`.
+Run `scripts/check-features.sh` to validate individual features, `rimalloc-capi`
+interpose builds, the hosted `cargo-hack` feature powerset, and the freestanding
+(`x86_64-unknown-none`, `aarch64-unknown-none`) pure-Rust powerset (`secure`,
+`guarded`).

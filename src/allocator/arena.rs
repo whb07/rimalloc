@@ -13,50 +13,43 @@ use crate::allocator::page::{
     MI_MEDIUM_PAGE_SIZE, MI_PAGE_OSPAGE_BLOCK_ALIGN2, MI_SMALL_MAX_OBJ_SIZE, MI_SMALL_PAGE_SIZE,
     mi_bin_from_block_size, mi_page_set_theap,
 };
-use crate::allocator::page_map::{
-    _mi_page_map_register, _mi_page_map_unregister, _mi_safe_ptr_page,
-};
-use crate::allocator::stats::{
-    MI_CBIN_HUGE, MI_CBIN_LARGE, MI_CBIN_MEDIUM, MI_CBIN_OTHER, MI_CBIN_SMALL,
-};
+use crate::allocator::page_map::{_mi_page_map_register, _mi_page_map_unregister};
 use crate::allocator::thread_heap::{heap_area_for_page, visit_page_blocks};
 use crate::allocator::tracking::{mi_track_mem_defined, mi_track_mem_undefined};
 use crate::atomic::{mi_atomic_guard_t, mi_lock_acquire, mi_lock_release};
 use crate::bitmap::{
-    _mi_bitmap_forall_setc_rangesn, MI_BCHUNK_BITS, MI_BCHUNK_FIELDS, MI_BCHUNK_SIZE,
-    MI_BFIELD_BITS, MI_BITMAP_MAX_BIT_COUNT, mi_bbitmap_bsr_inv, mi_bbitmap_chunk_count,
-    mi_bbitmap_debug_get_bin, mi_bbitmap_init, mi_bbitmap_is_clearN, mi_bbitmap_is_setN,
-    mi_bbitmap_setN, mi_bbitmap_size, mi_bbitmap_t, mi_bbitmap_try_clearNC,
-    mi_bbitmap_try_find_and_clearN, mi_bbitmap_unsafe_setN, mi_bchunkmap_t, mi_bitmap_clear,
-    mi_bitmap_clear_once_set, mi_bitmap_clearN, mi_bitmap_forall_set_typed, mi_bitmap_init,
-    mi_bitmap_is_all_clear, mi_bitmap_is_clearN, mi_bitmap_is_set, mi_bitmap_is_setN,
-    mi_bitmap_popcountN, mi_bitmap_set, mi_bitmap_setN, mi_bitmap_size, mi_bitmap_t,
-    mi_bitmap_try_find_and_claim, mi_bitmap_unsafe_setN,
+    _mi_bitmap_forall_setc_rangesn, MI_BCHUNK_BITS, MI_BCHUNK_SIZE, MI_BITMAP_MAX_BIT_COUNT,
+    mi_bbitmap_init, mi_bbitmap_is_clearN, mi_bbitmap_setN, mi_bbitmap_size, mi_bbitmap_t,
+    mi_bbitmap_try_clearNC, mi_bbitmap_try_find_and_clearN, mi_bbitmap_unsafe_setN,
+    mi_bitmap_clear, mi_bitmap_clear_once_set, mi_bitmap_clearN, mi_bitmap_forall_set_typed,
+    mi_bitmap_init, mi_bitmap_is_all_clear, mi_bitmap_is_clearN, mi_bitmap_is_set,
+    mi_bitmap_is_setN, mi_bitmap_popcountN, mi_bitmap_set, mi_bitmap_setN, mi_bitmap_size,
+    mi_bitmap_t, mi_bitmap_try_find_and_claim, mi_bitmap_unsafe_setN,
 };
 use crate::bits::{MI_INTPTR_BITS, MI_MiB};
 use crate::core_types::{
     ArenaIndex, ArenaPtr, BlockVisitCallback, BlockVisitCallbackArg, BorrowedHeap, Errno, HeapPtr,
-    InteriorUserPtr, MiLockGuard, OsMemPtr, OwnedHeap, PagePtr, ReservedBytes, SliceCount,
-    SliceIndex, SubprocPtr, ThreadLocalClaimCallback,
+    MiLockGuard, OsMemPtr, OwnedHeap, PagePtr, SliceCount, SliceIndex, SubprocPtr,
+    ThreadLocalClaimCallback,
 };
 use crate::internal::memid::{mi_memid_is_os, mi_memid_t};
 use crate::internal::{
     __mi_stat_adjust_decrease, __mi_stat_adjust_decrease_mt, __mi_stat_adjust_increase_mt,
     __mi_stat_counter_increase, __mi_stat_counter_increase_mt, __mi_stat_decrease,
     __mi_stat_decrease_mt, __mi_stat_increase, __mi_stat_increase_mt, _mi_align_up, _mi_clamp,
-    _mi_divide_up, _mi_is_heap_main, _mi_meta_free, _mi_meta_is_meta_page, _mi_os_commit,
-    _mi_os_commit_ex, _mi_os_free, _mi_os_free_ex, _mi_os_has_overcommit,
-    _mi_os_has_virtual_reserve, _mi_os_reuse, _mi_preloading, _mi_subproc, _mi_theap_heap,
-    _mi_thread_id, _mi_toupper, MI_DEBUG, mi_mem_is_zero, mi_mul_overflow, mi_page_all_free,
-    mi_page_block_size, mi_page_block_size_typed, mi_page_clear_abandoned_mapped,
-    mi_page_committed_typed, mi_page_heap, mi_page_is_abandoned, mi_page_is_abandoned_mapped,
-    mi_page_is_full, mi_page_is_owned, mi_page_is_singleton, mi_page_meta_is_separated,
+    _mi_divide_up, _mi_is_heap_main, _mi_meta_free, _mi_os_commit, _mi_os_commit_ex, _mi_os_free,
+    _mi_os_free_ex, _mi_os_has_overcommit, _mi_os_has_virtual_reserve, _mi_os_reuse,
+    _mi_preloading, _mi_subproc, _mi_theap_heap, _mi_thread_id, MI_DEBUG, mi_mem_is_zero,
+    mi_mul_overflow, mi_page_all_free, mi_page_block_size, mi_page_block_size_typed,
+    mi_page_clear_abandoned_mapped, mi_page_heap, mi_page_is_abandoned,
+    mi_page_is_abandoned_mapped, mi_page_is_owned, mi_page_is_singleton, mi_page_meta_is_separated,
     mi_page_slice_start, mi_page_start, mi_size_of_slices, mi_slice_count_of_size,
 };
-use crate::mimalloc::{mi_heap_main, mi_heap_theap, mi_heap_zalloc_aligned};
+use crate::allocator::aligned::mi_heap_zalloc_aligned;
+use crate::allocator::heap::mi_heap_theap;
+use crate::allocator::init::mi_heap_main;
 use crate::os::{
-    _mi_os_alloc_aligned, _mi_os_alloc_aligned_at_offset, _mi_os_alloc_huge_os_pages,
-    _mi_os_minimal_purge_size, _mi_os_numa_node_count,
+    _mi_os_alloc_aligned, _mi_os_alloc_aligned_at_offset, _mi_os_minimal_purge_size,
 };
 use crate::prim::{mi_set_errno};
 use crate::allocator::init::{_mi_page_associated_theap_peek};
@@ -111,7 +104,6 @@ const MI_LARGE_PAGE_SLICE_COUNT: crate::core_types::SliceCount = {
 };
 
 mod abandoned;
-pub(crate) mod debug;
 pub(crate) mod geometry;
 pub(crate) mod heap_pages;
 mod ids;
@@ -127,9 +119,8 @@ use abandoned::{
     mi_arena_try_claim_abandoned, mi_heap_ensure_arena_pages_from_raw, mi_page_is_full_local,
 };
 use geometry::{
-    PageArenaMembership, mi_arena_info_slices, mi_arena_page_at_slice,
-    mi_arena_range_is_after_info_slices, mi_arena_size, mi_arena_slice_start, mi_arena_start,
-    mi_heap_arena_pages, mi_heap_has_page,
+    PageArenaMembership, mi_arena_page_at_slice, mi_arena_range_is_after_info_slices,
+    mi_arena_size, mi_arena_slice_start, mi_arena_start, mi_heap_arena_pages, mi_heap_has_page,
 };
 pub(crate) use heap_pages::{_mi_heap_destroy_pages, _mi_heap_move_pages};
 pub(crate) use ids::{_mi_arena_from_id, _mi_arena_id_none, _mi_arena_memid_is_suitable};
@@ -143,11 +134,8 @@ use os_memory::{
     mi_write_arena_os_allocation_result,
 };
 #[allow(unused_imports)]
-pub use os_memory::{
-    mi_manage_memory, mi_manage_os_memory, mi_manage_os_memory_ex, mi_reserve_huge_os_pages_at,
-    mi_reserve_huge_os_pages_at_ex, mi_reserve_huge_os_pages_interleave, mi_reserve_os_memory,
-    mi_reserve_os_memory_ex,
-};
+pub(crate) use os_memory::mi_manage_os_memory_ex;
+pub(crate) use os_memory::mi_reserve_os_memory;
 use prefix::{
     MiArenaPagesPrefix, MiArenaPrefix, MiHeapPrefix, MiSubprocPrefix, mi_arena_from_index_typed,
     mi_arena_index, mi_arena_pages_t, mi_heap_abandoned_count, mi_heap_arena_page_cell,
@@ -2395,6 +2383,7 @@ pub(crate) unsafe fn _mi_arenas_page_try_reabandon_to_mapped_arena(
 #[cfg(test)]
 mod claim_tests {
     use super::*;
+    use crate::bitmap::mi_bbitmap_is_setN;
     use core::mem::MaybeUninit;
     use std::alloc::{Layout, alloc_zeroed, dealloc};
 

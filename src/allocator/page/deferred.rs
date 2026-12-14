@@ -90,28 +90,3 @@ pub unsafe extern "C" fn mi_register_deferred_free(
             .store(f, crate::core_types::MemoryOrder::Release);
     }
 }
-
-/// # Safety
-/// The returned callback snapshot is process-global state and must only be used
-/// by tests or guards that restore it with compatible serialization.
-pub(crate) unsafe fn registered_deferred_free_callback()
--> (Option<mi_deferred_free_fun>, *mut c_void) {
-    unsafe {
-        let fun_ptr = crate::core_types::AtomicPtrField::from_raw(ptr::addr_of_mut!(deferred_free))
-            .load(crate::core_types::MemoryOrder::Acquire);
-        let callback = crate::core_types::DeferredFreeCallback::from_storage_ptr(fun_ptr);
-        let arg = crate::core_types::AtomicPtrField::from_raw(ptr::addr_of_mut!(deferred_arg))
-            .load(crate::core_types::MemoryOrder::Acquire);
-        (callback.raw(), arg)
-    }
-}
-
-/// # Safety
-/// `snapshot` must have come from `registered_deferred_free_callback` or an
-/// equivalent process-global callback registration snapshot.
-pub(crate) unsafe fn restore_deferred_free_callback(
-    snapshot: (Option<mi_deferred_free_fun>, *mut c_void),
-) {
-    let (fun, arg) = snapshot;
-    unsafe { mi_register_deferred_free(fun, arg) };
-}

@@ -191,6 +191,7 @@ pub(crate) struct CallocRequest {
 }
 
 impl CallocRequest {
+    #[cfg(test)]
     pub(crate) fn new(count: usize, size: usize) -> Result<Self, LayoutError> {
         let total_size = count.checked_mul(size).ok_or(LayoutError::SizeOverflow)?;
         Self::from_checked_total(total_size)
@@ -200,20 +201,6 @@ impl CallocRequest {
     #[inline]
     pub(crate) fn from_checked_total(total_size: usize) -> Result<Self, LayoutError> {
         let layout = LayoutRequest::zalloc(total_size)?;
-        Ok(Self { layout })
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct AllocProduct {
-    layout: LayoutRequest,
-}
-
-impl AllocProduct {
-    /// Builds a non-zeroing request for a precomputed total size.
-    #[inline]
-    pub(crate) fn from_checked_total(total_size: usize) -> Result<Self, LayoutError> {
-        let layout = LayoutRequest::malloc(total_size)?;
         Ok(Self { layout })
     }
 }
@@ -383,15 +370,6 @@ impl LayoutRequest {
 }
 
 impl CallocRequest {
-    pub(crate) fn total(self) -> RequestedSize {
-        self.layout.requested()
-    }
-    pub(crate) fn layout(self) -> LayoutRequest {
-        self.layout
-    }
-}
-
-impl AllocProduct {
     pub(crate) fn total(self) -> RequestedSize {
         self.layout.requested()
     }

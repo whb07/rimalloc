@@ -1,6 +1,6 @@
 //! Runs one allocator resource scenario and emits one JSON-lines record.
 
-use rimalloc::{MiMalloc, ProcessInfo, StatsSnapshot};
+use rimalloc::{Rimalloc, Stats};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::env;
 use std::fs::OpenOptions;
@@ -28,28 +28,21 @@ impl ProbeAllocator {
 
     unsafe fn allocate(self, layout: Layout) -> *mut u8 {
         match self {
-            Self::Public => unsafe { MiMalloc.alloc(layout) },
-            Self::Raw if layout.align() <= 16 => unsafe {
-                rimalloc::raw::mi_malloc(layout.size()).cast()
-            },
-            Self::Raw => unsafe {
-                rimalloc::raw::mi_malloc_aligned(layout.size(), layout.align()).cast()
-            },
+            Self::Public | Self::Raw => unsafe { Rimalloc.alloc(layout) },
             Self::System => unsafe { System.alloc(layout) },
         }
     }
 
     unsafe fn deallocate(self, pointer: *mut u8, layout: Layout) {
         match self {
-            Self::Public => unsafe { MiMalloc.dealloc(pointer, layout) },
-            Self::Raw => unsafe { rimalloc::raw::mi_free(pointer.cast()) },
+            Self::Public | Self::Raw => unsafe { Rimalloc.dealloc(pointer, layout) },
             Self::System => unsafe { System.dealloc(pointer, layout) },
         }
     }
 }
 
 #[derive(Clone)]
-struct Config {
+struct ProbeConfig {
     scenario: String,
     allocator_name: String,
     allocator: ProbeAllocator,
@@ -79,9 +72,9 @@ fn number<T: std::str::FromStr>(name: &str, default: &str) -> T {
         .unwrap_or_else(|_| panic!("invalid {name}"))
 }
 
-fn config() -> Config {
+fn config() -> ProbeConfig {
     let allocator_name = value("MIMALLOC_PROBE_ALLOCATOR", "rimalloc_public");
-    Config {
+    ProbeConfig {
         scenario: value("MIMALLOC_PROBE_SCENARIO", "alloc_free"),
         allocator: ProbeAllocator::parse(&allocator_name),
         allocator_name,
@@ -114,26 +107,28 @@ fn free_batch(allocator: ProbeAllocator, allocations: ProbeBatch) {
     }
 }
 
-fn local_alloc_free(config: &Config, layout: Layout) -> usize {
+fn local_alloc_free(config: &ProbeConfig, layout: Layout) -> usize {
     let mut completed = 0usize;
     let mut peak = 0usize;
     while completed < config.operations {
-        let count = config.live_set.min(config.operations - completed).max(1);
-        let allocations = allocate_batch(config.allocator, layout, count);
-        peak = peak.max(count.saturating_mul(config.size));
-        free_batch(config.allocator, allocations);
+        let count = (config.operations - completed).min(config.live_set);
+        let batch = allocate_batch(config.allocator, layout, count);
+        peak = peak.max(count * layout.size());
+        free_batch(config.allocator, batch);
         completed += count;
     }
     peak
 }
 
-fn remote_free_1x1(config: &Config, layout: Layout) -> usize {
-    let (command_tx, command_rx) = mpsc::sync_channel::<usize>(1);
-    let (allocation_tx, allocation_rx) = mpsc::sync_channel(1);
+fn remote_free_1x1(config: &ProbeConfig, layout: Layout) -> usize {
+    let batch_size = config.live_set.min(config.operations);
+    let rounds = config.operations.div_ceil(batch_size);
     let allocator = config.allocator;
+    let (request_tx, request_rx) = mpsc::sync_channel::<usize>(1);
+    let (batch_tx, batch_rx) = mpsc::sync_channel::<ProbeBatch>(1);
     let owner = thread::spawn(move || {
-        while let Ok(count) = command_rx.recv() {
-            if allocation_tx
+        while let Ok(count) = request_rx.recv() {
+            if batch_tx
                 .send(allocate_batch(allocator, layout, count))
                 .is_err()
             {
@@ -143,24 +138,46 @@ fn remote_free_1x1(config: &Config, layout: Layout) -> usize {
     });
     let mut completed = 0usize;
     let mut peak = 0usize;
-    while completed < config.operations {
-        let count = config.live_set.min(config.operations - completed).max(1);
-        command_tx.send(count).expect("request remote batch");
-        let allocations = allocation_rx.recv().expect("receive remote batch");
-        peak = peak.max(count.saturating_mul(config.size));
-        free_batch(config.allocator, allocations);
+    for _ in 0..rounds {
+        let count = (config.operations - completed).min(batch_size);
+        request_tx.send(count).expect("request probe batch");
+        let batch = batch_rx.recv().expect("receive probe batch");
+        peak = peak.max(count * layout.size());
+        free_batch(allocator, batch);
         completed += count;
     }
-    drop(command_tx);
+    drop(request_tx);
     owner.join().expect("probe owner thread");
     peak
 }
 
-fn option_json(value: Option<usize>) -> String {
+#[cfg(unix)]
+fn process_usage() -> (Option<u64>, u64) {
+    let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
+    let ok = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0;
+    if !ok {
+        return (None, 0);
+    }
+    let usage = unsafe { usage.assume_init() };
+    let rss_bytes = if cfg!(target_os = "macos") {
+        usage.ru_maxrss as u64
+    } else {
+        (usage.ru_maxrss as u64).saturating_mul(1024)
+    };
+    let faults = (usage.ru_minflt + usage.ru_majflt).max(0) as u64;
+    (Some(rss_bytes), faults)
+}
+
+#[cfg(not(unix))]
+fn process_usage() -> (Option<u64>, u64) {
+    (None, 0)
+}
+
+fn option_json(value: Option<u64>) -> String {
     value.map_or_else(|| "null".to_owned(), |number| number.to_string())
 }
 
-fn stat_json(stats: Option<&StatsSnapshot>, value: impl FnOnce(&StatsSnapshot) -> usize) -> String {
+fn stat_json(stats: Option<&Stats>, value: impl FnOnce(&Stats) -> u64) -> String {
     stats.map_or_else(|| "null".to_owned(), |snapshot| value(snapshot).to_string())
 }
 
@@ -174,10 +191,9 @@ fn main() {
     assert!(config.live_set > 0, "live set must be nonzero");
     let layout =
         Layout::from_size_align(config.size, config.alignment).expect("valid probe layout");
-    let process_start = ProcessInfo::current();
-    let allocator_start = (!matches!(config.allocator, ProbeAllocator::System))
-        .then(|| StatsSnapshot::capture().ok())
-        .flatten();
+    let (rss_start, faults_start) = process_usage();
+    let allocator_start =
+        (!matches!(config.allocator, ProbeAllocator::System)).then(Stats::capture);
     let started = Instant::now();
     let logical_peak = match config.scenario.as_str() {
         "alloc_free" => local_alloc_free(&config, layout),
@@ -186,16 +202,11 @@ fn main() {
     };
     let wall_ns = started.elapsed().as_nanos();
     if !matches!(config.allocator, ProbeAllocator::System) {
-        unsafe { rimalloc::raw::mi_collect(true) };
+        Rimalloc.collect(true);
     }
-    let process_end = ProcessInfo::current();
-    let allocator_end = (!matches!(config.allocator, ProbeAllocator::System))
-        .then(|| StatsSnapshot::capture().ok())
-        .flatten();
-    let page_faults_delta = process_end
-        .page_faults()
-        .get()
-        .saturating_sub(process_start.page_faults().get());
+    let (rss_end, faults_end) = process_usage();
+    let allocator_end = (!matches!(config.allocator, ProbeAllocator::System)).then(Stats::capture);
+    let page_faults_delta = faults_end.saturating_sub(faults_start);
     let operations_per_second = config.operations as f64 * 1_000_000_000.0 / wall_ns as f64;
     let features = config
         .features
@@ -231,35 +242,21 @@ fn main() {
         wall_ns,
         operations_per_second,
         logical_peak,
-        option_json(process_start.current_rss().map(|value| value.get())),
-        option_json(process_end.current_rss().map(|value| value.get())),
-        option_json(process_end.peak_rss().map(|value| value.get())),
-        option_json(process_start.current_commit().map(|value| value.get())),
-        option_json(process_end.current_commit().map(|value| value.get())),
-        option_json(process_end.peak_commit().map(|value| value.get())),
+        option_json(rss_start),
+        option_json(rss_end),
+        option_json(rss_end),
+        stat_json(allocator_start.as_ref(), |stats| stats.committed_bytes),
+        stat_json(allocator_end.as_ref(), |stats| stats.committed_bytes),
+        stat_json(allocator_end.as_ref(), |stats| stats.peak_committed_bytes),
         page_faults_delta,
-        stat_json(allocator_start.as_ref(), |stats| stats
-            .reserved_current()
-            .get()),
-        stat_json(allocator_end.as_ref(), |stats| stats
-            .reserved_current()
-            .get()),
-        stat_json(allocator_end.as_ref(), |stats| stats.reserved_peak().get()),
-        stat_json(allocator_start.as_ref(), |stats| stats
-            .committed_current()
-            .get()),
-        stat_json(allocator_end.as_ref(), |stats| stats
-            .committed_current()
-            .get()),
-        stat_json(allocator_end.as_ref(), |stats| stats.committed_peak().get()),
-        stat_json(
-            allocator_end.as_ref(),
-            |stats| stats.pages_current().get().max(0) as usize
-        ),
-        stat_json(
-            allocator_end.as_ref(),
-            |stats| stats.pages_abandoned_current().get().max(0) as usize
-        ),
+        stat_json(allocator_start.as_ref(), |stats| stats.reserved_bytes),
+        stat_json(allocator_end.as_ref(), |stats| stats.reserved_bytes),
+        stat_json(allocator_end.as_ref(), |stats| stats.peak_reserved_bytes),
+        stat_json(allocator_start.as_ref(), |stats| stats.committed_bytes),
+        stat_json(allocator_end.as_ref(), |stats| stats.committed_bytes),
+        stat_json(allocator_end.as_ref(), |stats| stats.peak_committed_bytes),
+        stat_json(allocator_end.as_ref(), |stats| stats.pages_active),
+        stat_json(allocator_end.as_ref(), |stats| stats.pages_abandoned),
     );
     if let Some(path) = env::var_os("MIMALLOC_PROBE_OUTPUT") {
         let mut output = OpenOptions::new()

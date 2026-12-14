@@ -7,11 +7,12 @@
 
 #![cfg(mi_pal = "hooks")]
 
+use core::alloc::Layout;
 use core::ptr::NonNull;
 use std::thread;
 
+use rimalloc::Rimalloc;
 use rimalloc::hooks::{self, Platform as _};
-use rimalloc::raw::{mi_free, mi_is_in_heap_region, mi_malloc, mi_usable_size};
 
 #[path = "support/hooks_embedder.rs"]
 mod embedder;
@@ -83,21 +84,18 @@ fn in_range(start: NonNull<u8>, size: usize, p: *const u8, len: usize) -> bool {
     (p as usize) >= start && (p as usize) + len <= start + size
 }
 
+const BLOCK: usize = 1 << 20;
+
 /// Allocates `BLOCK`-byte blocks until the allocator has no more.
-fn fill_heap() -> Vec<*mut u8> {
+fn fill_heap() -> Vec<NonNull<u8>> {
+    let layout = Layout::from_size_align(BLOCK, 8).unwrap();
     let mut blocks = Vec::new();
-    loop {
-        // SAFETY: the caller frees each block once.
-        let p = unsafe { mi_malloc(BLOCK) }.cast::<u8>();
-        if p.is_null() {
-            return blocks;
-        }
-        blocks.push(p);
+    while let Ok(slice) = Rimalloc.allocate(layout) {
+        blocks.push(slice.cast());
         assert!(blocks.len() <= 1024, "more memory than was donated");
     }
+    blocks
 }
-
-const BLOCK: usize = 1 << 20;
 
 #[test]
 fn a_donated_region_is_the_whole_heap() {
@@ -117,19 +115,19 @@ fn a_donated_region_is_the_whole_heap() {
     // SAFETY: each block is used within its size and freed once.
     unsafe {
         // Null and foreign pointers are outside the based page map.
-        mi_free(core::ptr::null_mut());
-        assert!(!mi_is_in_heap_region(core::ptr::null()));
+        assert!(!Rimalloc.owns(core::ptr::null()));
         let stack = 0_u64;
-        assert!(!mi_is_in_heap_region((&raw const stack).cast()));
+        assert!(!Rimalloc.owns((&raw const stack).cast()));
 
         for size in [1, 64, 4096, 1 << 20, 8 << 20] {
-            let p = mi_malloc(size).cast::<u8>();
-            assert!(!p.is_null(), "malloc({size})");
-            assert!(in_region(region, p, size), "malloc({size}) left the region");
-            assert!(mi_is_in_heap_region(p.cast()));
-            assert!(mi_usable_size(p.cast()) >= size);
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            let slice = Rimalloc.allocate(layout).expect("allocate");
+            let p = slice.as_ptr().cast::<u8>();
+            assert!(in_region(region, p, size), "alloc({size}) left the region");
+            assert!(Rimalloc.owns(p));
+            assert!(Rimalloc.usable_size(slice.cast()) >= size);
             p.write_bytes(0xA5, size);
-            mi_free(p.cast());
+            Rimalloc.deallocate(slice.cast(), layout);
         }
     }
 
@@ -140,13 +138,14 @@ fn a_donated_region_is_the_whole_heap() {
                 let region = NonNull::new(region_addr() as *mut u8).expect("region");
                 for round in 0..64 {
                     let size = 32 + (usize::from(id) * 131 + round * 17) % 4096;
+                    let layout = Layout::from_size_align(size, 8).unwrap();
+                    let slice = Rimalloc.allocate(layout).expect("worker alloc");
+                    let p = slice.as_ptr().cast::<u8>();
+                    assert!(in_region(region, p, size));
                     // SAFETY: the block is used within its size and freed once.
                     unsafe {
-                        let p = mi_malloc(size).cast::<u8>();
-                        assert!(!p.is_null());
-                        assert!(in_region(region, p, size));
                         p.write_bytes(id, size);
-                        mi_free(p.cast());
+                        Rimalloc.deallocate(slice.cast(), layout);
                     }
                 }
             })
@@ -160,13 +159,8 @@ fn a_donated_region_is_the_whole_heap() {
         worker.join().expect("worker thread");
     }
 
-    // The region is all there is: allocation fails cleanly when it is full.
-    // Arenas come in units of 32 MiB, so of the 64 MiB the allocator manages
-    // the 32 MiB that fit after the page map covering the region is carved
-    // from its front; the arena's own bookkeeping and the first thread's heap
-    // come out of that.
     let blocks = fill_heap();
-    assert!(blocks.iter().all(|p| in_region(region, *p, BLOCK)));
+    assert!(blocks.iter().all(|p| in_region(region, p.as_ptr(), BLOCK)));
     let usable = blocks.len() * BLOCK;
     println!(
         "fixed region: {} MiB donated, {} MiB allocatable as 1 MiB blocks",
@@ -178,29 +172,31 @@ fn a_donated_region_is_the_whole_heap() {
         "only {usable} bytes of the region are usable"
     );
 
-    // A second donation, sized to hold a whole arena after its share of the
-    // page map, extends the heap.
     const SECOND: usize = (32 << 20) + (1 << 20);
     let second = map_region(SECOND);
     // SAFETY: the region is fresh, zeroed, inside the span and unused.
     assert!(unsafe { hooks::add_region(second, SECOND, true) });
     let more = fill_heap();
-    assert!(more.iter().all(|p| in_range(second, SECOND, *p, BLOCK)));
+    assert!(
+        more.iter()
+            .all(|p| in_range(second, SECOND, p.as_ptr(), BLOCK))
+    );
     assert!(
         more.len() * BLOCK >= 24 << 20,
         "only {} more blocks after the second donation",
         more.len()
     );
 
-    // Freed memory is available again.
+    let block_layout = Layout::from_size_align(BLOCK, 8).unwrap();
     // SAFETY: each block is freed once.
     unsafe {
         for p in blocks.into_iter().chain(more) {
-            mi_free(p.cast());
+            Rimalloc.deallocate(p, block_layout);
         }
-        let again = mi_malloc(BLOCK);
-        assert!(!again.is_null(), "freed memory was not reusable");
-        mi_free(again);
+        let again = Rimalloc
+            .allocate(block_layout)
+            .expect("freed memory was not reusable");
+        Rimalloc.deallocate(again.cast(), block_layout);
     }
 }
 

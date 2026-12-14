@@ -19,9 +19,8 @@ use crate::allocator::tracking::{mi_track_free_size, mi_track_mem_defined, mi_tr
 use crate::bits::MI_INTPTR_SIZE;
 use crate::core_types::Errno;
 use crate::internal::{
-    __mi_stat_counter_increase, __mi_stat_decrease, _mi_align_down_ptr,
-    _mi_arena_memid_is_suitable, _mi_is_power_of_two, _mi_memset_aligned, _mi_os_page_size_typed,
-    _mi_ptr_page, _mi_safe_ptr_page_registered, _mi_theap_heap, MI_DEBUG, MI_GUARDED,
+    __mi_stat_counter_increase, __mi_stat_decrease, _mi_arena_memid_is_suitable,
+    _mi_is_power_of_two, _mi_memset_aligned, _mi_os_page_size_typed, _mi_ptr_page, _mi_safe_ptr_page_registered, _mi_theap_heap, MI_DEBUG, MI_GUARDED,
     MI_LARGE_MAX_OBJ_SIZE, MI_MiB, MI_SECURE, MI_TRACK_ENABLED, mi_block_next, mi_block_nextx,
     mi_block_ptr_is_guarded, mi_block_set_next_typed, mi_is_in_same_page, mi_page_all_free,
     mi_page_block_size, mi_page_has_interior_pointers, mi_page_is_abandoned_mapped,
@@ -33,8 +32,7 @@ use crate::prim::{_mi_prim_thread_id};
 use crate::allocator::init::{_mi_page_associated_theap_peek, _mi_theap_default, _mi_thread_is_initialized};
 use crate::types::{
     MI_DEBUG_FREED, MI_DEBUG_PADDING, MI_ENCODE_FREELIST, MI_MAX_ALIGN_SIZE, MI_PADDING,
-    MI_PADDING_CHECK, MI_PAGE_META_ALIGNED_FREE_SMALL, MI_SMALL_PAGE_SIZE, MI_SMALL_SIZE_MAX,
-    mi_block_t, mi_page_t, mi_theap_t,
+    MI_PADDING_CHECK, mi_block_t, mi_page_t, mi_theap_t,
 };
 
 use abandoned::collect_after_remote_free;
@@ -582,7 +580,7 @@ pub(crate) unsafe fn mi_free_block_mt(
     unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
 
     if MI_DEBUG > 0 && MI_TRACK_ENABLED == 0 && !was_guarded {
-        let mut dbgsize = unsafe { crate::mimalloc::mi_usable_size(block.cast::<c_void>()) };
+        let mut dbgsize = unsafe { crate::allocator::free::mi_usable_size(block.cast::<c_void>()) };
         if dbgsize > MI_MiB {
             dbgsize = MI_MiB;
         }
@@ -1506,43 +1504,6 @@ pub unsafe extern "C" fn mi_free_aligned(p: *mut c_void, alignment: usize) {
     }
 }
 
-/// # Safety
-/// `p` must be null or a pointer previously returned by this allocator and not yet freed. If
-/// `usable` is non-null it must be writable for one `usize`.
-pub unsafe extern "C" fn mi_ufree(p: *mut c_void, usable: *mut usize) {
-    unsafe {
-        mi_route_free(p, c"mi_ufree".as_ptr(), usable);
-    }
-}
-
-/// # Safety
-/// `p` must be null or a small allocation pointer previously returned by this allocator.
-pub unsafe extern "C" fn mi_free_small(p: *mut c_void) {
-    unsafe {
-        if MI_PAGE_META_ALIGNED_FREE_SMALL == 0 || MI_GUARDED != 0 {
-            mi_free(p);
-            return;
-        }
-
-        let page = _mi_align_down_ptr(p, MI_SMALL_PAGE_SIZE).cast::<mi_page_t>();
-        crate::internal::mi_assert!(if let crate::core_types::PointerLookup::Valid(valid) =
-            mi_validate_pointer(p, c"mi_free_small".as_ptr())
-        {
-            page == valid.page().as_ptr()
-        } else {
-            false
-        });
-        crate::internal::mi_assert!(
-            page.cast::<c_void>()
-                == _mi_align_down_ptr(mi_page_start(page).cast(), MI_SMALL_PAGE_SIZE)
-        );
-        crate::internal::mi_assert!(
-            crate::core_types::PagePtr::new_unchecked(page).block_size_raw() <= MI_SMALL_SIZE_MAX
-        );
-        mi_route_free(p, c"mi_free_small".as_ptr(), ptr::null_mut());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1806,7 +1767,8 @@ mod tests {
     #[test]
     fn free_routes_flagged_pages_through_generic_free() {
         use crate::allocator::page::mi_page_is_in_full;
-        use crate::mimalloc::{mi_malloc, mi_malloc_aligned};
+        use crate::allocator::aligned::mi_malloc_aligned;
+        use crate::allocator::alloc::mi_malloc;
         unsafe {
             // Interior pointers: an over-aligned small allocation lands inside its block.
             let mut aligned = std::vec::Vec::new();
@@ -1870,7 +1832,7 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn prop_macos_classify_allocation_rejects_interior_and_foreign_ptrs() {
-        use crate::mimalloc::mi_malloc;
+        use crate::allocator::alloc::mi_malloc;
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
 

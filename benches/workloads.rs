@@ -4,7 +4,7 @@
 //! Allocator workload benchmarks for rimalloc.
 //!
 //! Mirrors the workload shape from yet-another-mimalloc-rs and measures the
-//! crate's public `MiMalloc` `GlobalAlloc` facade.
+//! crate's public `Rimalloc` `GlobalAlloc` facade.
 //!
 //! Run with: `cargo bench --features bench`
 //! Compare against system: add `--features bench,compare`

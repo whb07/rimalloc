@@ -174,3 +174,79 @@ theorem Inv.used_zero {p : Page} (inv : p.Inv) (h : p.used = 0) :
   constructor <;> apply List.eq_nil_of_length_eq_zero <;> omega
 
 end Rimalloc.Model.Page
+
+namespace Rimalloc.Model.Page
+
+open List
+
+/-! ## A block is in at most one list -/
+
+private theorem Inv.two_lists {p : Page} (inv : p.Inv) {i : Nat}
+    (h : 2 ≤ (p.free.count i + p.localFree.count i) + (p.tf.count i + p.allocated.count i)) :
+    False := by
+  have := inv.count_le_one i
+  simp only [blocks, count_append] at this
+  omega
+
+theorem Inv.tf_not_allocated {p : Page} (inv : p.Inv) {i : Nat} (h1 : i ∈ p.tf)
+    (h2 : i ∈ p.allocated) : False := by
+  have := (count_pos_iff (a := i)).2 h1; have := (count_pos_iff (a := i)).2 h2
+  exact inv.two_lists (i := i) (by omega)
+
+theorem Inv.free_not_tf {p : Page} (inv : p.Inv) {i : Nat} (h1 : i ∈ p.free)
+    (h2 : i ∈ p.tf) : False := by
+  have := (count_pos_iff (a := i)).2 h1; have := (count_pos_iff (a := i)).2 h2
+  exact inv.two_lists (i := i) (by omega)
+
+theorem Inv.localFree_not_tf {p : Page} (inv : p.Inv) {i : Nat} (h1 : i ∈ p.localFree)
+    (h2 : i ∈ p.tf) : False := by
+  have := (count_pos_iff (a := i)).2 h1; have := (count_pos_iff (a := i)).2 h2
+  exact inv.two_lists (i := i) (by omega)
+
+theorem Inv.localFree_not_allocated {p : Page} (inv : p.Inv) {i : Nat} (h1 : i ∈ p.localFree)
+    (h2 : i ∈ p.allocated) : False := by
+  have := (count_pos_iff (a := i)).2 h1; have := (count_pos_iff (a := i)).2 h2
+  exact inv.two_lists (i := i) (by omega)
+
+theorem Inv.free_lt {p : Page} (inv : p.Inv) {i : Nat} (h : i ∈ p.free) : i < p.reserved :=
+  Nat.lt_of_lt_of_le (inv.lt_capacity (mem_blocks_of_free h)) inv.cap
+
+theorem Inv.localFree_lt {p : Page} (inv : p.Inv) {i : Nat} (h : i ∈ p.localFree) :
+    i < p.reserved :=
+  Nat.lt_of_lt_of_le (inv.lt_capacity (mem_blocks_of_localFree h)) inv.cap
+
+theorem Inv.tf_lt {p : Page} (inv : p.Inv) {i : Nat} (h : i ∈ p.tf) : i < p.reserved :=
+  Nat.lt_of_lt_of_le (inv.lt_capacity (mem_blocks_of_tf h)) inv.cap
+
+theorem Inv.allocated_lt {p : Page} (inv : p.Inv) {i : Nat} (h : i ∈ p.allocated) :
+    i < p.reserved :=
+  Nat.lt_of_lt_of_le (inv.lt_capacity (mem_blocks_of_allocated h)) inv.cap
+
+/-- Blocks past `capacity` are in no list. -/
+theorem Inv.not_mem_of_capacity_le {p : Page} (inv : p.Inv) {i : Nat} (h : p.capacity ≤ i) :
+    i ∉ p.blocks := fun m => Nat.lt_irrefl _ (Nat.lt_of_lt_of_le (inv.lt_capacity m) h)
+
+theorem Inv.allocated_ne_nil {p : Page} (inv : p.Inv) (h : p.tf.length < p.used) :
+    p.allocated ≠ [] := by
+  intro e; have := inv.used; simp [e] at this; omega
+
+end Rimalloc.Model.Page
+
+namespace Rimalloc.Model.Page
+
+variable (n : Nat) (p : Page)
+
+@[simp] theorem collectFrom_free : (p.collectFrom n).free = p.free := rfl
+@[simp] theorem collectFrom_localFree : (p.collectFrom n).localFree = p.tf.drop n ++ p.localFree := rfl
+@[simp] theorem collectFrom_tf : (p.collectFrom n).tf = p.tf.take n := rfl
+@[simp] theorem collectFrom_allocated : (p.collectFrom n).allocated = p.allocated := rfl
+@[simp] theorem collectFrom_capacity : (p.collectFrom n).capacity = p.capacity := rfl
+@[simp] theorem collectFrom_reserved : (p.collectFrom n).reserved = p.reserved := rfl
+@[simp] theorem moveLocal_free : p.moveLocal.free = p.localFree ++ p.free := rfl
+@[simp] theorem moveLocal_localFree : p.moveLocal.localFree = [] := rfl
+@[simp] theorem moveLocal_tf : p.moveLocal.tf = p.tf := rfl
+@[simp] theorem moveLocal_allocated : p.moveLocal.allocated = p.allocated := rfl
+@[simp] theorem moveLocal_capacity : p.moveLocal.capacity = p.capacity := rfl
+@[simp] theorem moveLocal_reserved : p.moveLocal.reserved = p.reserved := rfl
+
+end Rimalloc.Model.Page

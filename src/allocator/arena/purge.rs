@@ -37,7 +37,7 @@ unsafe fn mi_arena_schedule_purge(arena: ArenaPtr, range: crate::core_types::Sli
     // thrash `os_decommit`/`os_commit`; explicit `collect(true)` (`force = true`)
     // purges every queued slice immediately.
     let expire = match crate::pal::clock_now_ms() {
-        Some(now) => now.saturating_add(delay as i64),
+        Some(now) => now.saturating_add(delay),
         None => i64::MAX,
     };
     let mut expire0 = 0i64;
@@ -157,9 +157,8 @@ pub(crate) unsafe fn _mi_arenas_free(
     }
 }
 
-fn mi_arena_purge_delay() -> c_long {
-    mi_option_get(mi_option_t::mi_option_purge_delay)
-        .saturating_mul(mi_option_get(mi_option_t::mi_option_arena_purge_mult))
+fn mi_arena_purge_delay() -> i64 {
+    option_get(OptionId::PurgeDelay).saturating_mul(option_get(OptionId::ArenaPurgeMult))
 }
 
 #[inline(never)]

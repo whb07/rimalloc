@@ -27,7 +27,7 @@ use crate::pal::contract::{
     PageAccess,
 };
 #[cfg(not(miri))]
-use crate::types::mi_process_info_t;
+use crate::pal::contract::ProcessInfo;
 use crate::types::{mi_msecs_t, mi_theap_t};
 
 pub(crate) use lock::Lock;
@@ -140,7 +140,7 @@ impl contract::Services for Os {
     }
 
     #[cfg(not(miri))]
-    fn process_info(pinfo: &mut mi_process_info_t) {
+    fn process_info(pinfo: &mut ProcessInfo) {
         posix::process_info_kib(pinfo);
     }
 

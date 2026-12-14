@@ -10,9 +10,8 @@ pub(crate) mod guarded;
 pub(crate) mod random;
 pub(crate) mod stack_str;
 
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::mem::size_of;
-use core::ptr;
 
 pub const MI_DEBUG: usize = if cfg!(debug_assertions) { 2 } else { 0 };
 pub const MI_SECURE: usize = if cfg!(feature = "secure") { 4 } else { 0 };
@@ -21,25 +20,21 @@ pub const MI_GUARDED: usize = if cfg!(feature = "guarded") { 1 } else { 0 };
 pub const MI_PAGE_META_IS_SEPARATED: usize = 1;
 
 #[cold]
-pub(crate) fn _mi_rust_assert_fail(assertion: *const c_char, fname: *const c_char, line: u32) -> ! {
-    unsafe { crate::allocator::options::_mi_assert_fail(assertion, fname, line, ptr::null()) }
+pub(crate) fn _mi_rust_assert_fail(assertion: &str, fname: &str, line: u32) -> ! {
+    crate::allocator::options::assert_fail(assertion, fname, line, None)
 }
 
 macro_rules! mi_debug_assert {
     ($expr:expr $(,)?) => {{
         if cfg!(debug_assertions) && !$expr {
-            $crate::internal::_mi_rust_assert_fail(
-                concat!(stringify!($expr), "\0").as_ptr().cast(),
-                concat!(file!(), "\0").as_ptr().cast(),
-                line!(),
-            )
+            $crate::internal::_mi_rust_assert_fail(stringify!($expr), file!(), line!())
         }
     }};
     ($expr:expr, $msg:literal $(,)?) => {{
         if cfg!(debug_assertions) && !$expr {
             $crate::internal::_mi_rust_assert_fail(
-                concat!(stringify!($expr), ": ", $msg, "\0").as_ptr().cast(),
-                concat!(file!(), "\0").as_ptr().cast(),
+                concat!(stringify!($expr), ": ", $msg),
+                file!(),
                 line!(),
             )
         }
@@ -54,10 +49,8 @@ macro_rules! mi_debug_assert_eq {
             let right = &$right;
             if !(*left == *right) {
                 $crate::internal::_mi_rust_assert_fail(
-                    concat!(stringify!($left), " == ", stringify!($right), "\0")
-                        .as_ptr()
-                        .cast(),
-                    concat!(file!(), "\0").as_ptr().cast(),
+                    concat!(stringify!($left), " == ", stringify!($right)),
+                    file!(),
                     line!(),
                 )
             }
@@ -69,17 +62,8 @@ macro_rules! mi_debug_assert_eq {
             let right = &$right;
             if !(*left == *right) {
                 $crate::internal::_mi_rust_assert_fail(
-                    concat!(
-                        stringify!($left),
-                        " == ",
-                        stringify!($right),
-                        ": ",
-                        $msg,
-                        "\0"
-                    )
-                    .as_ptr()
-                    .cast(),
-                    concat!(file!(), "\0").as_ptr().cast(),
+                    concat!(stringify!($left), " == ", stringify!($right), ": ", $msg),
+                    file!(),
                     line!(),
                 )
             }

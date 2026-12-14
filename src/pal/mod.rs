@@ -10,12 +10,12 @@ use core::ffi::{CStr, c_int, c_void};
 use core::ptr::NonNull;
 
 use backend::Os;
+#[cfg(mi_os_process)]
+pub(crate) use contract::ProcessInfo;
 pub(crate) use contract::{
     CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, Memory, OsAlloc, OsAllocRequest,
     OsError, OsMemConfig, PageAccess, RawLock, Services, ThreadSlot, Threads, Tls,
 };
-#[cfg(mi_os_process)]
-use crate::types::mi_process_info_t;
 use crate::types::{ThreadId, mi_msecs_t, mi_theap_t};
 
 /// Expands the items of the first arm whose predicate holds, like the unstable
@@ -449,7 +449,7 @@ pub(crate) fn numa_node_count() -> usize {
 
 #[cfg(mi_os_process)]
 #[inline(always)]
-pub(crate) fn process_info(pinfo: &mut mi_process_info_t) {
+pub(crate) fn process_info(pinfo: &mut ProcessInfo) {
     <Os as Services>::process_info(pinfo);
 }
 

@@ -6,10 +6,9 @@ use core::ptr;
 
 use crate::pal::backend::{mmap_tag_fd, sys};
 use crate::pal::{
-    CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, alloc, commit, decommit, free,
-    mem_init, process_info, reuse,
+    CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, ProcessInfo, alloc, commit,
+    decommit, free, mem_init, process_info, reuse,
 };
-use crate::types::mi_process_info_t;
 
 #[test]
 fn darwin_memory_configuration_matches_host() {
@@ -26,7 +25,7 @@ fn darwin_memory_configuration_matches_host() {
 fn darwin_process_peak_rss_is_reported_in_bytes() {
     let mut before = core::mem::MaybeUninit::<libc::rusage>::uninit();
     let mut after = core::mem::MaybeUninit::<libc::rusage>::uninit();
-    let mut info = mi_process_info_t::default();
+    let mut info = ProcessInfo::default();
     // SAFETY: both rusage buffers are writable and have the required layout.
     unsafe {
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, before.as_mut_ptr()), 0);

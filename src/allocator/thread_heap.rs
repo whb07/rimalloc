@@ -12,7 +12,6 @@ use crate::allocator::page::{
     _mi_page_abandon_internal, _mi_page_free_active_internal, _mi_page_free_collect,
     _mi_page_free_full_internal, _mi_theap_collect_retired, mi_page_theap,
 };
-use crate::allocator::stats::{__mi_stat_decrease_mt, __mi_stat_increase_mt, _mi_stats_merge_into};
 use crate::core_types::{
     Bin, Errno, HeapPtr,
     PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr};
@@ -315,7 +314,7 @@ unsafe fn mi_theap_merge_stats_typed(theap: ThreadHeapPtr) {
         let theap_raw = theap.as_ptr();
         crate::internal::mi_assert_internal!(mi_theap_is_initialized(theap_raw));
         let heap = HeapPtr::new_unchecked(_mi_theap_heap(theap_raw).cast::<mi_heap_t>());
-        _mi_stats_merge_into(heap.stats(), theap.stats());
+        (*heap.stats()).merge_local(&mut *theap.stats());
     }
 }
 
@@ -474,9 +473,6 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
         theap.refcount_cell().store_seq_cst(1);
         theap.set_tld(Some(tld));
         theap.set_heap(Some(heap));
-        crate::internal::mi_assert_internal!(
-            (*theap_raw).stats.size == size_of::<crate::allocator::stats::mi_stats_t>()
-        );
     }
 
     // SAFETY: the newly initialized metadata and live TLD are still exclusively
@@ -522,7 +518,7 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
         // option storage and diagnostics are valid and non-unwinding, and
         // incompatible reentry is excluded.
         _mi_theap_guarded_init(theap_raw);
-        __mi_stat_increase_mt(ptr::addr_of_mut!((*_mi_subproc()).stats.theaps), 1);
+        (*_mi_subproc()).stats.theaps.increase(1);
     }
 
     // SAFETY: initialization and accounting are complete; the caller owns the
@@ -648,7 +644,7 @@ unsafe fn mi_theap_free_mem_typed(
     // the live subprocess stats field supports its atomic update. This remains
     // ordered before every terminal backing-release branch.
     unsafe {
-        __mi_stat_decrease_mt(ptr::addr_of_mut!((*_mi_subproc()).stats.theaps), 1);
+        (*_mi_subproc()).stats.theaps.decrease(1);
     }
 
     match memid {
@@ -788,10 +784,7 @@ unsafe fn mi_theap_detach_pages_for_heap_teardown(theap_ptr: ThreadHeapPtr, heap
                 page_ptr.set_queue_prev(None);
                 crate::allocator::page::mi_page_set_in_full(page, false);
                 crate::allocator::page::mi_page_set_theap(page, ptr::null_mut());
-                crate::allocator::stats::__mi_stat_increase(
-                    ptr::addr_of_mut!((*theap).stats.pages_abandoned),
-                    1,
-                );
+                (*theap).stats.pages_abandoned.increase(1);
                 if !(*page).memid.is_arena() {
                     crate::allocator::arena::_mi_arenas_os_abandoned_push(heap_ptr, page_ptr);
                 }
@@ -895,10 +888,7 @@ unsafe fn _mi_theap_free_typed(
         // SAFETY: successful detach exclusively owns this source stats reset, and
         // the associated heap's atomic destination stats remain live for the merge.
         unsafe {
-            _mi_stats_merge_into(
-                ptr::addr_of_mut!((*heap).stats),
-                ptr::addr_of_mut!((*theap).stats),
-            );
+            (*heap).stats.merge_local(&mut (*theap).stats);
         }
 
         // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are now held.

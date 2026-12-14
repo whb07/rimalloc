@@ -278,16 +278,7 @@ unsafe fn mi_arenas_add(
                 // SAFETY: the published arena retains a live initialized
                 // subproc pointer whose atomic-compatible counter field accepts
                 // this concurrent registration increment.
-                unsafe {
-                    __mi_stat_counter_increase_mt(
-                        ptr::addr_of_mut!(
-                            (*(*arena).subproc)
-                                .stats
-                                .arena_count
-                        ),
-                        1,
-                    )
-                };
+                unsafe { (*(*arena).subproc).stats.arena_count.increase(1) };
                 return true;
             }
         }
@@ -403,9 +394,7 @@ pub(super) unsafe fn mi_arena_initialize(
         (*arena).memid = memid;
         (*arena).slice_count = slice_count_usize;
         (*arena).info_slices = info_slices;
-        let numa_node = if numa_node.is_any()
-            && mi_option_is_enabled(mi_option_t::mi_option_arena_is_numa_local)
-        {
+        let numa_node = if numa_node.is_any() && option_is_enabled(OptionId::ArenaIsNumaLocal) {
             crate::allocator::os::_mi_os_numa_node_typed()
         } else {
             numa_node

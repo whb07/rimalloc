@@ -9,9 +9,48 @@ use core::fmt;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
-#[cfg(mi_os_process)]
-use crate::types::mi_process_info_t;
 use crate::types::{ThreadId, mi_msecs_t, mi_theap_t};
+
+/// Process-level timing and memory counters filled by the platform backend.
+#[cfg(mi_os_process)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProcessInfo {
+    pub elapsed: mi_msecs_t,
+    pub utime: mi_msecs_t,
+    pub stime: mi_msecs_t,
+    pub current_rss: usize,
+    pub peak_rss: usize,
+    pub current_commit: usize,
+    pub peak_commit: usize,
+    pub page_faults: usize,
+}
+
+#[cfg(mi_os_process)]
+impl ProcessInfo {
+    #[inline]
+    fn clamp_msecs(value: mi_msecs_t) -> usize {
+        if value <= 0 {
+            0
+        } else {
+            value.min(isize::MAX as i64) as usize
+        }
+    }
+
+    #[inline]
+    pub(crate) fn elapsed_msecs(&self) -> usize {
+        Self::clamp_msecs(self.elapsed)
+    }
+
+    #[inline]
+    pub(crate) fn user_msecs(&self) -> usize {
+        Self::clamp_msecs(self.utime)
+    }
+
+    #[inline]
+    pub(crate) fn system_msecs(&self) -> usize {
+        Self::clamp_msecs(self.stime)
+    }
+}
 
 /// An OS/platform error code returned by a failed PAL memory operation.
 #[repr(transparent)]
@@ -324,7 +363,7 @@ pub(crate) trait Services {
 
     /// Fills in what the platform knows; the core has set its own counters.
     #[cfg(mi_os_process)]
-    fn process_info(_pinfo: &mut mi_process_info_t) {}
+    fn process_info(_pinfo: &mut ProcessInfo) {}
 
     #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {

@@ -10,15 +10,15 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 #[cfg(mi_os_process)]
-use crate::allocator::options::{mi_option_get, mi_option_is_enabled};
-use crate::allocator::options::{_mi_options_post_init, mi_option_t};
-use crate::allocator::stats::{__mi_stat_increase_mt, mi_stat_count_t, mi_stats_t};
+use crate::allocator::options::{option_get, option_is_enabled};
+use crate::allocator::options::{OptionId, options_post_init};
+use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
 use crate::core_types::{BorrowedSubproc, HeapPtr, SubprocPtr};
 use crate::core_types::MemId;
 use crate::internal::random::RandomCtx;
 use crate::types::{
-    MI_BIN_COUNT, MI_BIN_FULL, MI_BIN_HUGE, MI_MAX_ARENAS, MI_PAGES_DIRECT, mi_heap_t,
+    MI_BIN_COUNT, MI_BIN_FULL, MI_MAX_ARENAS, MI_PAGES_DIRECT, mi_heap_t,
     mi_page_queue_t, mi_page_t, mi_subproc_t, mi_theap_t, mi_threadid_t, mi_tld_t,
 };
 pub(crate) use tls::{
@@ -51,31 +51,6 @@ pub const fn QNULL(sz: usize) -> mi_page_queue_t {
     }
 }
 
-#[allow(non_snake_case)]
-pub const fn MI_STATS_NULL() -> mi_stats_t {
-    const ZERO_COUNT: mi_stat_count_t = mi_stat_count_t {
-        total: 0,
-        peak: 0,
-        current: 0,
-    };
-    const ZERO_COUNTER: crate::allocator::stats::mi_stat_counter_t =
-        crate::allocator::stats::mi_stat_counter_t { total: 0 };
-    macro_rules! stats_null {
-        ($($kind:ident $field:ident,)*) => {
-            mi_stats_t {
-                size: size_of::<mi_stats_t>(),
-                version: crate::allocator::stats::MI_STAT_VERSION,
-                $($field: stats_null!(@ $kind),)*
-                malloc_bins: [ZERO_COUNT; MI_BIN_HUGE + 1],
-                page_bins: [ZERO_COUNT; MI_BIN_HUGE + 1],
-            }
-        };
-        (@ count) => { ZERO_COUNT };
-        (@ counter) => { ZERO_COUNTER };
-    }
-    crate::allocator::stats::mi_stat_fields!(stats_null)
-}
-
 static PROCESS_INIT: ReentrantOnce = ReentrantOnce::new();
 static OPTIONS_POST_INIT: ReentrantOnce = ReentrantOnce::new();
 static MAIN_THREAD_ID: AtomicUsize = AtomicUsize::new(0);
@@ -95,7 +70,7 @@ crate::pal::elf_hidden_static! {
         heap_count: AtomicUsize::new(0),
         heap_total_count: AtomicUsize::new(0),
         memid: mi_memid_none(),
-        stats: MI_STATS_NULL(),
+        stats: AtomicStats::new(),
     });
 }
 
@@ -279,7 +254,7 @@ crate::pal::elf_hidden_static! {
         pages_free_direct: MI_SMALL_PAGES_EMPTY(),
         pages: MI_PAGE_QUEUES_EMPTY(),
         memid: mi_memid_static(),
-        stats: MI_STATS_NULL(),
+        stats: LocalStats::new(),
     };
 }
 
@@ -314,7 +289,7 @@ static theap_main: SyncCell<mi_theap_t> = SyncCell::new(mi_theap_t {
     pages_free_direct: MI_SMALL_PAGES_EMPTY(),
     pages: MI_PAGE_QUEUES_EMPTY(),
     memid: mi_memid_static(),
-    stats: MI_STATS_NULL(),
+    stats: LocalStats::new(),
 });
 
 static heap_main: SyncCell<mi_heap_t> = SyncCell::new(mi_heap_t {
@@ -330,7 +305,7 @@ static heap_main: SyncCell<mi_heap_t> = SyncCell::new(mi_heap_t {
     os_abandoned_pages_lock: AllocLock::new(),
     arena_pages: [const { AtomicPtr::new(ptr::null_mut()) }; MI_MAX_ARENAS],
     arena_pages_lock: AllocLock::new(),
-    stats: MI_STATS_NULL(),
+    stats: AtomicStats::new(),
 });
 
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -497,9 +472,7 @@ unsafe fn mi_process_init_inner() {
             crate::allocator::os::_mi_os_init();
             if !crate::pal::os_alloc_available() {
                 // Nothing to ask for memory: serve only from what was donated.
-                crate::allocator::options::mi_option_enable(
-                    mi_option_t::mi_option_disallow_os_alloc,
-                );
+                crate::allocator::options::option_enable(OptionId::DisallowOsAlloc);
             }
             mi_heap_main_init();
             // With no page allocator the page map is carved from the first
@@ -517,7 +490,7 @@ unsafe fn mi_process_init_inner() {
             {
                 let heap = mi_heap_main();
                 if !heap.is_null() {
-                    __mi_stat_increase_mt(ptr::addr_of_mut!((*heap).stats.threads), 1);
+                    (*heap).stats.threads.increase(1);
                 }
             }
         }
@@ -549,7 +522,7 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
     OS_PRELOADING.store(false, Ordering::Relaxed);
     unsafe { mi_process_init_inner() };
     mi_heap_main_init();
-    OPTIONS_POST_INIT.call_once(|| _mi_options_post_init());
+    OPTIONS_POST_INIT.call_once(options_post_init);
     // SAFETY: `mi_process_init_inner()` initialized `theap_main` above.
     unsafe { _mi_reinit_main_random_if_weak() };
     // Registered after initialization: registration may allocate.
@@ -577,7 +550,7 @@ pub unsafe extern "C" fn mi_process_init() {
 #[cfg(mi_os_process)]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_auto_process_done() {
-    if mi_option_get(mi_option_t::mi_option_destroy_on_exit) > 1 {
+    if option_get(OptionId::DestroyOnExit) > 1 {
         return;
     }
     unsafe { mi_process_done() };
@@ -631,7 +604,7 @@ pub unsafe extern "C" fn mi_process_done() {
     }
 
     unsafe {
-        let destroy_on_exit = mi_option_is_enabled(mi_option_t::mi_option_destroy_on_exit);
+        let destroy_on_exit = option_is_enabled(OptionId::DestroyOnExit);
         crate::allocator::threadlocal::_mi_thread_locals_done();
         if destroy_on_exit {
             crate::pal::thread_exit_hook_remove();
@@ -641,9 +614,7 @@ pub unsafe extern "C" fn mi_process_done() {
         // heap's, which outlives them; fold those into the subprocess either
         // way, so that the exit statistics include them.
         crate::allocator::stats::mi_heap_stats_merge_to_subproc(mi_heap_main());
-        if mi_option_is_enabled(mi_option_t::mi_option_show_stats)
-            || mi_option_is_enabled(mi_option_t::mi_option_verbose)
-        {
+        if option_is_enabled(OptionId::ShowStats) || option_is_enabled(OptionId::Verbose) {
             crate::allocator::stats::mi_subproc_stats_print();
         }
         // Only release process-wide TLS keys/indices when the caller opted into
@@ -720,8 +691,8 @@ mod tests {
         }
         unsafe {
             super::mi_process_init();
-            crate::allocator::options::mi_option_enable(
-                crate::allocator::options::mi_option_t::mi_option_destroy_on_exit,
+            crate::allocator::options::option_enable(
+                crate::allocator::options::OptionId::DestroyOnExit,
             );
             super::mi_process_done();
             let state = mi_interposed_alloc();

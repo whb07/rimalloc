@@ -10,16 +10,16 @@ import re
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 POLICY_ROOT = ROOT / "src" / "allocator" / "policy"
 SCOPED_OPTIONS = (
-    "mi_option_generic_collect",
-    "mi_option_page_reclaim_on_free",
-    "mi_option_page_full_retain",
-    "mi_option_page_max_candidates",
-    "mi_option_page_max_reclaim",
-    "mi_option_page_cross_thread_max_reclaim",
+    "GenericCollect",
+    "PageReclaimOnFree",
+    "PageFullRetain",
+    "PageMaxCandidates",
+    "PageMaxReclaim",
+    "PageCrossThreadMaxReclaim",
 )
 OPTION_READ_RE = re.compile(
-    r"(?:_mi_option_get_fast|mi_option_get|mi_option_get_clamp)\s*\([^;]*?"
-    + r"(?:" + "|".join(SCOPED_OPTIONS) + r")",
+    r"(?:option_get_fast|option_get|option_get_clamp)\s*\([^;]*?"
+    + r"OptionId::(?:" + "|".join(SCOPED_OPTIONS) + r")",
     re.DOTALL,
 )
 OLD_CONSTANT_RE = re.compile(r"\b(?:MI_MAX_EXTEND_SIZE|MI_MIN_EXTEND|MI_RETIRE_CYCLES)\b")

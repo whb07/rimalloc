@@ -3,13 +3,13 @@
 use core::{fmt, str};
 
 use crate::allocator::options::_mi_fputs;
+use crate::allocator::os::_mi_os_numa_node_count;
 use crate::allocator::page::{MI_LARGE_MAX_OBJ_SIZE, MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE};
 use crate::internal::stack_str::StackStr;
-use crate::allocator::os::_mi_os_numa_node_count;
 
-use super::counters::{mi_stats_get_bin_size_typed, stats_bin_iter};
+use super::counters::{stats_bin_iter, stats_get_bin_size_typed};
 use super::process::process_info;
-use super::{mi_stat_count_t, mi_stat_counter_t, mi_stats_t};
+use super::{LocalStats, StatCount, StatCounter};
 
 /// Collects the statistics text and hands it to the diagnostic output a line
 /// at a time.
@@ -47,12 +47,39 @@ impl fmt::Write for LineOut {
     }
 }
 
-fn format_amount(mut n: i64, unit: i64) -> StackStr<32> {
-    let suffix = if unit <= 0 { " " } else { "B" };
-    let base = if unit == 0 { 1000 } else { 1024 };
-    if unit > 0 {
-        n = n.saturating_mul(unit);
-    }
+/// How an amount value is scaled and formatted.
+#[derive(Clone, Copy)]
+enum AmountScale {
+    /// Dimensionless count (base 1000: K/M/G, blank small unit suffix).
+    Count,
+    /// Byte total scaled by `factor` (base 1024: B/KiB/MiB/GiB).
+    Bytes(i64),
+    /// Byte total with no "B" suffix for sub-KiB values (base 1024).
+    BytesNoSuffix,
+}
+
+/// How a full [`StatCount`] row (peak/total/current/block/total#/status) is rendered.
+#[derive(Clone, Copy)]
+enum StatUnit {
+    /// Plain dimensionless count (omits block/total#/status columns).
+    Count,
+    /// Byte counter with blank block/total# columns and status column.
+    Bytes,
+    /// Byte counter without a "B" suffix on sub-KiB values and blank block/total# columns.
+    BytesNoSuffix,
+    /// Block counter where each block is `block_size` bytes (prints block & total# columns).
+    Blocks(i64),
+}
+
+fn format_amount(mut n: i64, scale: AmountScale) -> StackStr<32> {
+    let (suffix, base) = match scale {
+        AmountScale::Count => (" ", 1000),
+        AmountScale::Bytes(factor) => {
+            n = n.saturating_mul(factor);
+            ("B", 1024)
+        }
+        AmountScale::BytesNoSuffix => (" ", 1024),
+    };
 
     let pos = if n < 0 { n.saturating_neg() } else { n };
     if pos < base {
@@ -93,8 +120,8 @@ fn format_amount(mut n: i64, unit: i64) -> StackStr<32> {
     }
 }
 
-fn mi_printf_amount(n: i64, unit: i64, out: &mut LineOut, padded: bool) {
-    let rendered = format_amount(n, unit);
+fn print_amount(n: i64, scale: AmountScale, out: &mut LineOut, padded: bool) {
+    let rendered = format_amount(n, scale);
     let rendered = rendered.as_str();
     if padded {
         out.print(format_args!("{rendered:>12}"));
@@ -103,130 +130,102 @@ fn mi_printf_amount(n: i64, unit: i64, out: &mut LineOut, padded: bool) {
     }
 }
 
-fn mi_print_amount(n: i64, unit: i64, out: &mut LineOut) {
-    mi_printf_amount(n, unit, out, true);
-}
-
-fn mi_print_count(n: i64, unit: i64, out: &mut LineOut) {
-    if unit == 1 {
-        out.print(format_args!("{:>12}", " "));
-    } else {
-        mi_print_amount(n, 0, out);
-    }
-}
-
-fn mi_stat_print_ex(
-    stat: &mi_stat_count_t,
+fn stat_print_ex(
+    stat: &StatCount,
     msg: &str,
-    unit: i64,
+    unit: StatUnit,
     out: &mut LineOut,
     notok: Option<&str>,
 ) {
     out.print(format_args!("  {msg:<10}:"));
-    if unit != 0 {
-        if unit > 0 {
-            mi_print_amount(stat.peak, unit, out);
-            mi_print_amount(stat.total, unit, out);
-            mi_print_amount(stat.current, unit, out);
-            mi_print_amount(unit, 1, out);
-            mi_print_count(stat.total, unit, out);
-        } else {
-            mi_print_amount(stat.peak, -1, out);
-            mi_print_amount(stat.total, -1, out);
-            mi_print_amount(stat.current, -1, out);
-            if unit == -1 {
-                out.print(format_args!("{:>24}", ""));
+    match unit {
+        StatUnit::Count => {
+            print_amount(stat.peak, AmountScale::Count, out, true);
+            print_amount(stat.total, AmountScale::Count, out, true);
+            print_amount(stat.current, AmountScale::Count, out, true);
+            out.print(format_args!("\n"));
+        }
+        StatUnit::Bytes | StatUnit::BytesNoSuffix | StatUnit::Blocks(_) => {
+            match unit {
+                StatUnit::Bytes => {
+                    print_amount(stat.peak, AmountScale::Bytes(1), out, true);
+                    print_amount(stat.total, AmountScale::Bytes(1), out, true);
+                    print_amount(stat.current, AmountScale::Bytes(1), out, true);
+                    out.print(format_args!("{:>24}", ""));
+                }
+                StatUnit::BytesNoSuffix => {
+                    print_amount(stat.peak, AmountScale::BytesNoSuffix, out, true);
+                    print_amount(stat.total, AmountScale::BytesNoSuffix, out, true);
+                    print_amount(stat.current, AmountScale::BytesNoSuffix, out, true);
+                    out.print(format_args!("{:>24}", ""));
+                }
+                StatUnit::Blocks(block_size) => {
+                    let scale = AmountScale::Bytes(block_size);
+                    print_amount(stat.peak, scale, out, true);
+                    print_amount(stat.total, scale, out, true);
+                    print_amount(stat.current, scale, out, true);
+                    print_amount(block_size, AmountScale::Bytes(1), out, true);
+                    if block_size == 1 {
+                        out.print(format_args!("{:>12}", " "));
+                    } else {
+                        print_amount(stat.total, AmountScale::Count, out, true);
+                    }
+                }
+                StatUnit::Count => unreachable!(),
+            }
+            if stat.current != 0 {
+                out.print(format_args!("  {}\n", notok.unwrap_or("not all freed")));
             } else {
-                mi_print_amount(-unit, 1, out);
-                mi_print_count(stat.total / -unit, 0, out);
+                out.print(format_args!("  ok\n"));
             }
         }
-        if stat.current != 0 {
-            out.print(format_args!("  {}\n", notok.unwrap_or("not all freed")),
-            );
-        } else {
-            out.print(format_args!("  ok\n"));
-        }
-    } else {
-        mi_print_amount(stat.peak, 0, out);
-        mi_print_amount(stat.total, 0, out);
-        mi_print_amount(stat.current, 0, out);
-        out.print(format_args!("\n"));
     }
 }
 
-fn mi_stat_print(
-    stat: &mi_stat_count_t,
-    msg: &str,
-    unit: i64,
-    out: &mut LineOut,
-) {
-    mi_stat_print_ex(stat, msg, unit, out, None);
+fn stat_print(stat: &StatCount, msg: &str, unit: StatUnit, out: &mut LineOut) {
+    stat_print_ex(stat, msg, unit, out, None);
 }
 
-fn mi_stat_total_print(
-    stat: &mi_stat_count_t,
-    msg: &str,
-    unit: i64,
-    out: &mut LineOut,
-) {
+fn stat_total_print(stat: &StatCount, msg: &str, scale: AmountScale, out: &mut LineOut) {
     out.print(format_args!("  {msg:<10}:"));
     out.print(format_args!("{:>12}", " "));
-    mi_print_amount(stat.total, unit, out);
+    print_amount(stat.total, scale, out, true);
     out.print(format_args!("\n"));
 }
 
-fn mi_stat_counter_print(
-    stat: &mi_stat_counter_t,
-    msg: &str,
-    out: &mut LineOut,
-) {
+fn stat_counter_print(stat: &StatCounter, msg: &str, out: &mut LineOut) {
     out.print(format_args!("  {msg:<10}:"));
-    mi_print_amount(stat.total, 0, out);
+    print_amount(stat.total, AmountScale::Count, out, true);
     out.print(format_args!("\n"));
 }
 
-fn mi_stat_counter_print_size(
-    stat: &mi_stat_counter_t,
-    msg: &str,
-    out: &mut LineOut,
-) {
+fn stat_counter_print_size(stat: &StatCounter, msg: &str, out: &mut LineOut) {
     out.print(format_args!("  {msg:<10}:"));
-    mi_print_amount(stat.total, 1, out);
+    print_amount(stat.total, AmountScale::Bytes(1), out, true);
     out.print(format_args!("\n"));
 }
 
-fn mi_stat_average_print(
-    count: i64,
-    total: i64,
-    msg: &str,
-    out: &mut LineOut,
-) {
+fn stat_average_print(count: i64, total: i64, msg: &str, out: &mut LineOut) {
     let avg_tens = if count == 0 { 0 } else { total * 10 / count };
     let avg_whole = avg_tens / 10;
     let avg_frac1 = avg_tens % 10;
-    out.print(format_args!("  {msg:<10}: {avg_whole:>5}.{avg_frac1} avg\n"),
-    );
+    out.print(format_args!("  {msg:<10}: {avg_whole:>5}.{avg_frac1} avg\n"));
 }
 
-fn mi_print_header(name: &str, out: &mut LineOut) {
+fn print_header(name: &str, out: &mut LineOut) {
     out.print(format_args!(
-            " {name:<11} {:>11} {:>11} {:>11} {:>11} {:>11}\n",
-            "peak   ", "total   ", "current   ", "block   ", "total#   "
-        ),
-    );
+        " {name:<11} {:>11} {:>11} {:>11} {:>11} {:>11}\n",
+        "peak   ", "total   ", "current   ", "block   ", "total#   "
+    ));
 }
 
-fn mi_stats_print_bins(
-    bins: &[mi_stat_count_t],
-    out: &mut LineOut,
-) -> bool {
+fn stats_print_bins(bins: &[StatCount], out: &mut LineOut) -> bool {
     let mut found = false;
     for bin in stats_bin_iter() {
         let stat = &bins[bin.as_usize()];
         if stat.total > 0 {
             found = true;
-            let unit = mi_stats_get_bin_size_typed(bin);
+            let unit = stats_get_bin_size_typed(bin);
             let pagekind = if unit <= MI_SMALL_MAX_OBJ_SIZE {
                 "S"
             } else if unit <= MI_MEDIUM_MAX_OBJ_SIZE {
@@ -236,8 +235,9 @@ fn mi_stats_print_bins(
             } else {
                 "H"
             };
-            let label = StackStr::<64>::format(format_args!("bin{pagekind:>2}  {:>3}", bin.as_usize()));
-            mi_stat_print(stat, label.as_str(), unit as i64, out);
+            let label =
+                StackStr::<64>::format(format_args!("bin{pagekind:>2}  {:>3}", bin.as_usize()));
+            stat_print(stat, label.as_str(), StatUnit::Blocks(unit as i64), out);
         }
     }
     if found {
@@ -246,7 +246,7 @@ fn mi_stats_print_bins(
     found
 }
 
-pub(super) fn _mi_stats_print(stats: &mi_stats_t) {
+pub(super) fn stats_print(stats: &LocalStats) {
     let out = &mut LineOut {
         buf: [0; 256],
         used: 0,
@@ -255,29 +255,29 @@ pub(super) fn _mi_stats_print(stats: &mi_stats_t) {
     out.print(format_args!("subproc 0\n"));
 
     if stats.malloc_normal.total + stats.malloc_huge.total != 0 {
-        mi_print_header("blocks", out);
-        mi_stats_print_bins(&stats.malloc_bins, out);
-        mi_stat_print(
+        print_header("blocks", out);
+        stats_print_bins(&stats.malloc_bins, out);
+        stat_print(
             &stats.malloc_normal,
             "binned",
             if stats.malloc_normal_count.total == 0 {
-                -1
+                StatUnit::BytesNoSuffix
             } else {
-                1
+                StatUnit::Bytes
             },
             out,
         );
-        mi_stat_print(
+        stat_print(
             &stats.malloc_huge,
             "huge",
             if stats.malloc_huge_count.total == 0 {
-                -1
+                StatUnit::BytesNoSuffix
             } else {
-                1
+                StatUnit::Bytes
             },
             out,
         );
-        let mut total = mi_stat_count_t {
+        let mut total = StatCount {
             current: stats.malloc_normal.current + stats.malloc_huge.current,
             total: stats.malloc_normal.total + stats.malloc_huge.total,
             peak: stats.malloc_normal.peak,
@@ -285,22 +285,27 @@ pub(super) fn _mi_stats_print(stats: &mi_stats_t) {
         total.peak = total
             .peak
             .max(stats.malloc_normal.current + stats.malloc_huge.peak);
-        mi_stat_print_ex(&total, "total", 1, out, Some(""));
-        mi_stat_total_print(&stats.malloc_requested, "malloc req", 1, out);
+        stat_print_ex(&total, "total", StatUnit::Bytes, out, Some(""));
+        stat_total_print(
+            &stats.malloc_requested,
+            "malloc req",
+            AmountScale::Bytes(1),
+            out,
+        );
         out.print(format_args!("\n"));
     }
 
     if stats.pages.total != 0 {
-        mi_print_header("pages", out);
-        mi_stat_print_ex(&stats.page_committed, "touched", 1, out, Some(""));
-        mi_stat_print(&stats.pages, "pages", 0, out);
-        mi_stat_print(&stats.pages_abandoned, "abandoned", 0, out);
-        mi_stat_counter_print(&stats.pages_reclaim_on_alloc, "reclaima", out);
-        mi_stat_counter_print(&stats.pages_reclaim_on_free, "reclaimf", out);
-        mi_stat_counter_print(&stats.pages_reabandon_full, "reabandon", out);
-        mi_stat_counter_print(&stats.pages_extended, "extended", out);
-        mi_stat_counter_print(&stats.pages_retire, "retire", out);
-        mi_stat_average_print(
+        print_header("pages", out);
+        stat_print_ex(&stats.page_committed, "touched", StatUnit::Bytes, out, Some(""));
+        stat_print(&stats.pages, "pages", StatUnit::Count, out);
+        stat_print(&stats.pages_abandoned, "abandoned", StatUnit::Count, out);
+        stat_counter_print(&stats.pages_reclaim_on_alloc, "reclaima", out);
+        stat_counter_print(&stats.pages_reclaim_on_free, "reclaimf", out);
+        stat_counter_print(&stats.pages_reabandon_full, "reabandon", out);
+        stat_counter_print(&stats.pages_extended, "extended", out);
+        stat_counter_print(&stats.pages_retire, "retire", out);
+        stat_average_print(
             stats.page_searches_count.total,
             stats.page_searches.total,
             "searches",
@@ -310,54 +315,58 @@ pub(super) fn _mi_stats_print(stats: &mi_stats_t) {
     }
 
     if stats.arena_count.total > 0 {
-        mi_print_header("arenas", out);
-        mi_stat_print_ex(&stats.reserved, "reserved", 1, out, Some(""));
-        mi_stat_print_ex(&stats.committed, "committed", 1, out, Some(""));
-        mi_stat_counter_print_size(&stats.reset, "reset", out);
-        mi_stat_counter_print_size(&stats.purged, "purged", out);
-        mi_stat_counter_print(&stats.arena_count, "arenas", out);
-        mi_stat_counter_print(&stats.mmap_calls, "mmaps", out);
-        mi_stat_counter_print(&stats.commit_calls, "commits", out);
-        mi_stat_counter_print(&stats.reset_calls, "resets", out);
-        mi_stat_counter_print(&stats.purge_calls, "purges", out);
-        mi_stat_counter_print(&stats.malloc_guarded_count, "guarded", out);
-        mi_stat_print_ex(&stats.theaps, "theaps", 0, out, Some(""));
-        mi_stat_print_ex(&stats.heaps, "heaps", 0, out, Some(""));
-        mi_stat_counter_print(&stats.heaps_delete_wait, "heap waits", out);
+        print_header("arenas", out);
+        stat_print_ex(&stats.reserved, "reserved", StatUnit::Bytes, out, Some(""));
+        stat_print_ex(&stats.committed, "committed", StatUnit::Bytes, out, Some(""));
+        stat_counter_print_size(&stats.reset, "reset", out);
+        stat_counter_print_size(&stats.purged, "purged", out);
+        stat_counter_print(&stats.arena_count, "arenas", out);
+        stat_counter_print(&stats.mmap_calls, "mmaps", out);
+        stat_counter_print(&stats.commit_calls, "commits", out);
+        stat_counter_print(&stats.reset_calls, "resets", out);
+        stat_counter_print(&stats.purge_calls, "purges", out);
+        stat_counter_print(&stats.malloc_guarded_count, "guarded", out);
+        stat_print_ex(&stats.theaps, "theaps", StatUnit::Count, out, Some(""));
+        stat_print_ex(&stats.heaps, "heaps", StatUnit::Count, out, Some(""));
+        stat_counter_print(&stats.heaps_delete_wait, "heap waits", out);
         out.print(format_args!("\n"));
 
-        mi_print_header("process", out);
-        mi_stat_print_ex(&stats.threads, "threads", 0, out, Some(""));
-        out.print(format_args!("  {:<10}: {:>5}\n", "numa nodes", _mi_os_numa_node_count()),
-        );
-        mi_process_info_print_out(out);
+        print_header("process", out);
+        stat_print_ex(&stats.threads, "threads", StatUnit::Count, out, Some(""));
+        out.print(format_args!(
+            "  {:<10}: {:>5}\n",
+            "numa nodes",
+            _mi_os_numa_node_count()
+        ));
+        process_info_print_out(out);
     }
     out.print(format_args!("\n"));
 }
 
-fn mi_process_info_print_out(out: &mut LineOut) {
+fn process_info_print_out(out: &mut LineOut) {
     let info = process_info();
+    let elapsed_msecs = info.elapsed_msecs();
+    let user_msecs = info.user_msecs();
+    let system_msecs = info.system_msecs();
     out.print(format_args!(
-            "  {:<10}: {:>5}.{:03} s\n",
-            "elapsed",
-            info.elapsed_msecs / 1000,
-            info.elapsed_msecs % 1000
-        ),
-    );
+        "  {:<10}: {:>5}.{:03} s\n",
+        "elapsed",
+        elapsed_msecs / 1000,
+        elapsed_msecs % 1000
+    ));
     out.print(format_args!(
-            "  {:<10}: user: {}.{:03} s, system: {}.{:03} s, faults: {}, peak rss: ",
-            "process",
-            info.user_msecs / 1000,
-            info.user_msecs % 1000,
-            info.system_msecs / 1000,
-            info.system_msecs % 1000,
-            info.page_faults
-        ),
-    );
-    mi_printf_amount(info.peak_rss as i64, 1, out, false);
+        "  {:<10}: user: {}.{:03} s, system: {}.{:03} s, faults: {}, peak rss: ",
+        "process",
+        user_msecs / 1000,
+        user_msecs % 1000,
+        system_msecs / 1000,
+        system_msecs % 1000,
+        info.page_faults
+    ));
+    print_amount(info.peak_rss as i64, AmountScale::Bytes(1), out, false);
     if info.peak_commit > 0 {
         out.print(format_args!(", peak commit: "));
-        mi_printf_amount(info.peak_commit as i64, 1, out, false);
+        print_amount(info.peak_commit as i64, AmountScale::Bytes(1), out, false);
     }
     out.print(format_args!("\n"));
 }

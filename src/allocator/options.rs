@@ -1,145 +1,181 @@
-//! Allocator option ABI and policy/reporting orchestration.
-
-#![allow(non_camel_case_types, non_upper_case_globals)]
+//! Allocator option identifiers, storage accessors, and diagnostic reporting.
 
 mod diagnostics;
 mod storage;
 
-use core::ffi::{c_char, c_long};
-
 #[cfg(mi_os_process)]
 pub(crate) use diagnostics::_mi_fputs;
 pub(crate) use diagnostics::{
-    _mi_error_message_fmt, _mi_verbose_message, _mi_warning_message_fmt,
+    _mi_error_message_fmt, _mi_verbose_message, _mi_warning_message_fmt, assert_fail,
 };
 
-#[repr(transparent)]
+#[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct mi_option_t(i32);
+pub(crate) enum OptionId {
+    ShowErrors = 0,
+    ShowStats = 1,
+    Verbose = 2,
+    ArenaEagerCommit = 3,
+    PurgeDecommits = 4,
+    AllowLargeOsPages = 5,
+    PurgeDelay = 6,
+    UseNumaNodes = 7,
+    DisallowOsAlloc = 8,
+    OsTag = 9,
+    MaxErrors = 10,
+    MaxWarnings = 11,
+    DestroyOnExit = 12,
+    ArenaReserve = 13,
+    ArenaPurgeMult = 14,
+    DisallowArenaAlloc = 15,
+    GuardedMin = 16,
+    GuardedMax = 17,
+    GuardedPrecise = 18,
+    GuardedSampleRate = 19,
+    GuardedSampleSeed = 20,
+    GenericCollect = 21,
+    PageReclaimOnFree = 22,
+    PageFullRetain = 23,
+    PageMaxCandidates = 24,
+    MaxVaBits = 25,
+    PageMapCommit = 26,
+    PageCommitOnDemand = 27,
+    PageMaxReclaim = 28,
+    PageCrossThreadMaxReclaim = 29,
+    AllowThp = 30,
+    MinimalPurgeSize = 31,
+    ArenaMaxObjectSize = 32,
+    ArenaIsNumaLocal = 33,
+}
 
-impl mi_option_t {
-    pub const mi_option_show_errors: Self = Self(0);
-    pub const mi_option_show_stats: Self = Self(1);
-    pub const mi_option_verbose: Self = Self(2);
-    pub const mi_option_arena_eager_commit: Self = Self(3);
-    pub const mi_option_purge_decommits: Self = Self(4);
-    pub const mi_option_allow_large_os_pages: Self = Self(5);
-    pub const mi_option_purge_delay: Self = Self(6);
-    pub const mi_option_use_numa_nodes: Self = Self(7);
-    pub const mi_option_disallow_os_alloc: Self = Self(8);
-    pub const mi_option_os_tag: Self = Self(9);
-    pub const mi_option_max_errors: Self = Self(10);
-    pub const mi_option_max_warnings: Self = Self(11);
-    pub const mi_option_destroy_on_exit: Self = Self(12);
-    pub const mi_option_arena_reserve: Self = Self(13);
-    pub const mi_option_arena_purge_mult: Self = Self(14);
-    pub const mi_option_disallow_arena_alloc: Self = Self(15);
-    pub const mi_option_guarded_min: Self = Self(16);
-    pub const mi_option_guarded_max: Self = Self(17);
-    pub const mi_option_guarded_precise: Self = Self(18);
-    pub const mi_option_guarded_sample_rate: Self = Self(19);
-    pub const mi_option_guarded_sample_seed: Self = Self(20);
-    pub const mi_option_generic_collect: Self = Self(21);
-    pub const mi_option_page_reclaim_on_free: Self = Self(22);
-    pub const mi_option_page_full_retain: Self = Self(23);
-    pub const mi_option_page_max_candidates: Self = Self(24);
-    pub const mi_option_max_vabits: Self = Self(25);
-    pub const mi_option_pagemap_commit: Self = Self(26);
-    pub const mi_option_page_commit_on_demand: Self = Self(27);
-    pub const mi_option_page_max_reclaim: Self = Self(28);
-    pub const mi_option_page_cross_thread_max_reclaim: Self = Self(29);
-    pub const mi_option_allow_thp: Self = Self(30);
-    pub const mi_option_minimal_purge_size: Self = Self(31);
-    pub const mi_option_arena_max_object_size: Self = Self(32);
-    pub const mi_option_arena_is_numa_local: Self = Self(33);
-    pub const _mi_option_last: Self = Self(34);
+impl OptionId {
+    pub(crate) const COUNT: usize = 34;
 
-    #[inline]
-    pub const fn from_raw(raw: i32) -> Self {
-        Self(raw)
-    }
+    pub(crate) const ALL: [Self; Self::COUNT] = [
+        Self::ShowErrors,
+        Self::ShowStats,
+        Self::Verbose,
+        Self::ArenaEagerCommit,
+        Self::PurgeDecommits,
+        Self::AllowLargeOsPages,
+        Self::PurgeDelay,
+        Self::UseNumaNodes,
+        Self::DisallowOsAlloc,
+        Self::OsTag,
+        Self::MaxErrors,
+        Self::MaxWarnings,
+        Self::DestroyOnExit,
+        Self::ArenaReserve,
+        Self::ArenaPurgeMult,
+        Self::DisallowArenaAlloc,
+        Self::GuardedMin,
+        Self::GuardedMax,
+        Self::GuardedPrecise,
+        Self::GuardedSampleRate,
+        Self::GuardedSampleSeed,
+        Self::GenericCollect,
+        Self::PageReclaimOnFree,
+        Self::PageFullRetain,
+        Self::PageMaxCandidates,
+        Self::MaxVaBits,
+        Self::PageMapCommit,
+        Self::PageCommitOnDemand,
+        Self::PageMaxReclaim,
+        Self::PageCrossThreadMaxReclaim,
+        Self::AllowThp,
+        Self::MinimalPurgeSize,
+        Self::ArenaMaxObjectSize,
+        Self::ArenaIsNumaLocal,
+    ];
 
-    #[inline]
-    pub const fn as_usize(self) -> usize {
-        self.0 as usize
+    #[inline(always)]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
     }
 }
 
-const MI_OPTION_COUNT: usize = mi_option_t::_mi_option_last.as_usize();
+/// Interpreted arena eager-commit policy from [`OptionId::ArenaEagerCommit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EagerCommitMode {
+    Disabled,
+    Enabled,
+    Auto,
+}
 
 #[inline]
-pub(crate) extern "C" fn _mi_option_get_fast(option: mi_option_t) -> c_long {
+pub(crate) fn option_get_fast(option: OptionId) -> i64 {
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::option_read(option);
     storage::option_get_fast(option)
 }
 
-pub extern "C" fn mi_option_get(option: mi_option_t) -> c_long {
+#[inline]
+pub(crate) fn option_get(option: OptionId) -> i64 {
     storage::option_get(option)
 }
 
-pub extern "C" fn mi_option_get_clamp(option: mi_option_t, min: c_long, max: c_long) -> c_long {
+#[inline]
+pub(crate) fn option_get_clamp(option: OptionId, min: i64, max: i64) -> i64 {
     storage::option_get_clamp(option, min, max)
 }
 
-pub extern "C" fn mi_option_get_size(option: mi_option_t) -> usize {
+#[inline]
+pub(crate) fn option_get_size(option: OptionId) -> usize {
     storage::option_get_size(option)
 }
 
-pub extern "C" fn mi_option_set(option: mi_option_t, value: c_long) {
+#[inline]
+pub(crate) fn option_set(option: OptionId, value: i64) {
     storage::option_set(option, value);
 }
 
-pub extern "C" fn mi_option_is_enabled(option: mi_option_t) -> bool {
+#[inline]
+pub(crate) fn option_is_enabled(option: OptionId) -> bool {
     storage::option_is_enabled(option)
 }
 
-pub extern "C" fn mi_option_set_enabled(option: mi_option_t, enable: bool) {
+#[inline]
+pub(crate) fn option_set_enabled(option: OptionId, enable: bool) {
     storage::option_set_enabled(option, enable);
 }
 
-pub extern "C" fn mi_option_enable(option: mi_option_t) {
+#[inline]
+pub(crate) fn option_enable(option: OptionId) {
     storage::option_enable(option);
 }
 
-pub extern "C" fn mi_option_disable(option: mi_option_t) {
+#[inline]
+pub(crate) fn option_disable(option: OptionId) {
     storage::option_disable(option);
 }
 
-pub extern "C" fn mi_options_print() {
-    diagnostics::mi_options_print();
+#[inline]
+pub(crate) fn option_eager_commit_mode() -> EagerCommitMode {
+    match option_get(OptionId::ArenaEagerCommit) {
+        2 => EagerCommitMode::Auto,
+        1 => EagerCommitMode::Enabled,
+        _ => EagerCommitMode::Disabled,
+    }
 }
 
-/// # Safety
-///
-/// `assertion`, `fname`, and `func`, when non-null, must point to valid
-/// nul-terminated C strings. This function aborts and does not return.
-#[cold]
-pub unsafe extern "C" fn _mi_assert_fail(
-    assertion: *const c_char,
-    fname: *const c_char,
-    line: u32,
-    func: *const c_char,
-) -> ! {
-    // SAFETY: the caller guarantees that every non-null argument is a valid C string.
-    unsafe { diagnostics::mi_assert_fail(assertion, fname, line, func) }
+pub(crate) fn options_print() {
+    diagnostics::options_print();
 }
 
 #[inline(never)]
-pub(crate) extern "C" fn _mi_options_init() {
-    for index in 0..storage::option_count() {
-        let _ = mi_option_get(storage::option_at(index));
+pub(crate) fn options_init() {
+    for option in OptionId::ALL {
+        let _ = option_get(option);
     }
 
     diagnostics::configure_error_limits(
-        mi_option_get(mi_option_t::mi_option_max_errors),
-        mi_option_get(mi_option_t::mi_option_max_warnings),
+        option_get(OptionId::MaxErrors),
+        option_get(OptionId::MaxWarnings),
     );
 
-    if mi_option_get(mi_option_t::mi_option_guarded_sample_rate) > 0
-        && mi_option_is_enabled(mi_option_t::mi_option_allow_large_os_pages)
+    if option_get(OptionId::GuardedSampleRate) > 0 && option_is_enabled(OptionId::AllowLargeOsPages)
     {
-        mi_option_disable(mi_option_t::mi_option_allow_large_os_pages);
+        option_disable(OptionId::AllowLargeOsPages);
         _mi_warning_message_fmt(format_args!(
             "option 'allow_large_os_pages' is disabled to allow for guarded objects\n"
         ));
@@ -147,10 +183,10 @@ pub(crate) extern "C" fn _mi_options_init() {
 }
 
 #[inline(never)]
-pub(crate) extern "C" fn _mi_options_post_init() {
+pub(crate) fn options_post_init() {
     diagnostics::add_stderr_output();
-    if mi_option_is_enabled(mi_option_t::mi_option_verbose) {
-        mi_options_print();
+    if option_is_enabled(OptionId::Verbose) {
+        options_print();
     }
 }
 
@@ -169,14 +205,12 @@ mod tests {
             "allocator::options::tests::mimalloc_assert_fail_aborts_instead_of_unwinding";
 
         if std::env::var_os(CHILD_ENV).is_some() {
-            unsafe {
-                _mi_assert_fail(
-                    c"false".as_ptr(),
-                    c"options.rs".as_ptr(),
-                    line!(),
-                    c"mimalloc_assert_fail_aborts_instead_of_unwinding".as_ptr(),
-                )
-            };
+            assert_fail(
+                "false",
+                "options.rs",
+                line!(),
+                Some("mimalloc_assert_fail_aborts_instead_of_unwinding"),
+            );
         }
 
         let current_exe = std::env::current_exe().expect("current test executable path");

@@ -348,11 +348,11 @@ fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
     use core::alloc::Layout;
 
     let _guard = GUARDED_OPTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = crate::allocator::options::mi_option_get(
-        crate::allocator::options::mi_option_t::mi_option_guarded_precise,
+    let prev = crate::allocator::options::option_get(
+        crate::allocator::options::OptionId::GuardedPrecise,
     );
-    crate::allocator::options::mi_option_set_enabled(
-        crate::allocator::options::mi_option_t::mi_option_guarded_precise,
+    crate::allocator::options::option_set_enabled(
+        crate::allocator::options::OptionId::GuardedPrecise,
         true,
     );
     let result = std::thread::spawn(|| unsafe {
@@ -391,8 +391,8 @@ fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
         crate::__capi::free_sized(realigned, 16, 16);
     })
     .join();
-    crate::allocator::options::mi_option_set(
-        crate::allocator::options::mi_option_t::mi_option_guarded_precise,
+    crate::allocator::options::option_set(
+        crate::allocator::options::OptionId::GuardedPrecise,
         prev,
     );
     result.unwrap();

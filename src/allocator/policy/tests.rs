@@ -1,5 +1,3 @@
-use core::ffi::c_long;
-
 use crate::allocator::page::{MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE};
 use crate::core_types::{
     BlockSize, PageCapacity, PageReclaimLimit, ReservedBlockCount, UsedBlockCount,
@@ -8,8 +6,8 @@ use crate::core_types::{
 use super::compat::MIN_EXTEND;
 use super::{CompatPolicy, reference};
 
-const OPTION_VALUES: [c_long; 13] = [
-    c_long::MIN,
+const OPTION_VALUES: [i64; 13] = [
+    i64::MIN,
     -2,
     -1,
     0,
@@ -21,7 +19,7 @@ const OPTION_VALUES: [c_long; 13] = [
     1000,
     10_000,
     1_000_000,
-    c_long::MAX,
+    i64::MAX,
 ];
 
 fn block_size(value: usize) -> BlockSize {

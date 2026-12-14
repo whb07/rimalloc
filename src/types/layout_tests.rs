@@ -85,8 +85,8 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(Alignment, NonZeroUsize);
     assert_layout!(AlignmentOffset, usize);
     assert_layout!(PageQueueCount, usize);
-    assert_layout!(PageReclaimOnFree, core::ffi::c_long);
-    assert_layout!(PageReclaimLimit, core::ffi::c_long);
+    assert_layout!(PageReclaimOnFree, i64);
+    assert_layout!(PageReclaimLimit, i64);
     assert_layout!(UsedBlockCount, u16);
     assert_layout!(BatchLen, core::num::NonZeroU16);
     assert_layout!(PageCapacity, u16);

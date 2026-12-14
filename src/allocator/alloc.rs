@@ -7,7 +7,7 @@ use core::ptr;
 #[cfg(mi_export_msvc_aliases)]
 use crate::allocator::free::_mi_usable_size_typed;
 use crate::allocator::init::_mi_theap_empty;
-use crate::allocator::options::{_mi_error_message_fmt, mi_option_is_enabled, mi_option_t};
+use crate::allocator::options::{_mi_error_message_fmt, OptionId, option_is_enabled};
 use crate::allocator::page::{
     _mi_malloc_generic_typed, _mi_theap_or_default_typed, MI_MAX_ALLOC_SIZE, mi_bin_from_usable,
 };
@@ -19,7 +19,6 @@ use crate::allocator::init::_mi_thread_id;
 use crate::allocator::os::_mi_os_page_size_typed;
 use crate::allocator::page::{mi_page_block_size, mi_page_heap, mi_page_set_has_interior_pointers, mi_page_slice_start, mi_page_start, mi_page_usable_block_size};
 use crate::allocator::page_map::_mi_ptr_page;
-use crate::allocator::stats::{__mi_stat_adjust_decrease, __mi_stat_counter_increase, __mi_stat_increase};
 use crate::allocator::thread_heap::{_mi_theap_get_free_small_page_typed, _mi_theap_heap, mi_theap_is_initialized, mi_theap_malloc_use_guarded};
 use crate::internal::{_mi_align_up, _mi_is_aligned, MI_GUARDED};
 use crate::pal::memcpy_fast;
@@ -208,25 +207,12 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
     if MI_STAT > 0 && bsize <= MI_LARGE_MAX_OBJ_SIZE {
         // SAFETY: `local_theap` grants exclusive current-thread access to its
         // live local statistics for this allocation.
-        unsafe { __mi_stat_increase(ptr::addr_of_mut!((*theap).stats.malloc_normal), bsize) };
+        unsafe { (*theap).stats.malloc_normal.increase(bsize) };
         if MI_STAT > 1 {
-            // SAFETY: the same exclusive local-statistics access covers the
-            // ordered count update.
-            unsafe {
-                __mi_stat_counter_increase(ptr::addr_of_mut!((*theap).stats.malloc_normal_count), 1)
-            };
+            unsafe { (*theap).stats.malloc_normal_count.increase(1) };
             let bin = mi_bin_from_usable(usable_size).as_usize();
-            // SAFETY: `bin` is derived from the page's usable block size and
-            // indexes the live heap's exclusively mutable statistics array.
-            unsafe { __mi_stat_increase(ptr::addr_of_mut!((*theap).stats.malloc_bins[bin]), 1) };
-            // SAFETY: the fitting padded size makes the requested-size
-            // subtraction valid, and local statistics are exclusively mutable.
-            unsafe {
-                __mi_stat_increase(
-                    ptr::addr_of_mut!((*theap).stats.malloc_requested),
-                    size - MI_PADDING_SIZE,
-                )
-            };
+            unsafe { (*theap).stats.malloc_bins[bin].increase(1) };
+            unsafe { (*theap).stats.malloc_requested.increase(size - MI_PADDING_SIZE) };
         }
     }
 
@@ -1499,7 +1485,7 @@ pub(crate) unsafe extern "C" fn _mi_theap_malloc_guarded(
     // SAFETY: allocator initialization keeps this nonzero OS-page configuration
     // frozen and readable for guarded allocation.
     let os_page_size = _mi_os_page_size_typed().get();
-    let precise = mi_option_is_enabled(mi_option_t::mi_option_guarded_precise);
+    let precise = option_is_enabled(OptionId::GuardedPrecise);
     let obj_size = if precise {
         size
     } else {
@@ -1577,26 +1563,11 @@ pub(crate) unsafe extern "C" fn _mi_theap_malloc_guarded(
     // SAFETY: allocator lifecycle keeps the selected default heap live; this
     // current-thread epoch exclusively updates its guarded/requested statistics.
     if unsafe { mi_theap_is_initialized(stats_theap) } {
-        // SAFETY: the repeated initialized-state check proves the selected
-        // statistics field is live for this exclusive guarded-count increment.
-        unsafe {
-            __mi_stat_counter_increase(
-                ptr::addr_of_mut!((*stats_theap).stats.malloc_guarded_count),
-                1,
-            );
-        }
+        unsafe { (*stats_theap).stats.malloc_guarded_count.increase(1) };
         if MI_STAT > 1 {
-            // SAFETY: the same exclusive statistics epoch updates requested
-            // bytes in the original decrease-then-increase order.
             unsafe {
-                __mi_stat_adjust_decrease(
-                    ptr::addr_of_mut!((*stats_theap).stats.malloc_requested),
-                    req_size,
-                );
-                __mi_stat_increase(
-                    ptr::addr_of_mut!((*stats_theap).stats.malloc_requested),
-                    size,
-                );
+                (*stats_theap).stats.malloc_requested.adjust_decrease(req_size);
+                (*stats_theap).stats.malloc_requested.increase(size);
             }
         }
     }

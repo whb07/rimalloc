@@ -79,7 +79,7 @@ pub(super) unsafe fn mi_arena_os_alloc_aligned(
     allow_large: bool,
 ) -> Result<(NonNull<c_void>, crate::core_types::MemId), crate::core_types::MemId> {
     let mut memid = crate::core_types::MemId::none();
-    if mi_option_is_enabled(mi_option_t::mi_option_disallow_os_alloc) {
+    if option_is_enabled(OptionId::DisallowOsAlloc) {
         mi_set_errno(ENOMEM);
         return Err(memid);
     }
@@ -156,7 +156,7 @@ pub(super) unsafe fn mi_arena_reserve(
         return false;
     }
 
-    let mut arena_reserve = mi_option_get_size(mi_option_t::mi_option_arena_reserve);
+    let mut arena_reserve = option_get_size(OptionId::ArenaReserve);
     if arena_reserve == 0 {
         return false;
     }
@@ -214,10 +214,10 @@ pub(super) unsafe fn mi_arena_reserve(
         // SAFETY: the live subprocess committed counter is atomic-compatible;
         // this pre-adjustment prevents double charging eager overcommit.
         unsafe {
-            __mi_stat_adjust_decrease_mt(
-                ptr::addr_of_mut!((*subproc).stats.committed),
-                crate::types::CommittedBytes::new(arena_reserve).get(),
-            );
+            (*subproc)
+                .stats
+                .committed
+                .adjust_decrease(crate::types::CommittedBytes::new(arena_reserve).get());
         }
     }
 
@@ -237,10 +237,10 @@ pub(super) unsafe fn mi_arena_reserve(
             // SAFETY: failed registration did not consume the pre-adjustment;
             // restore it through the subprocess's atomic-compatible counter.
             unsafe {
-                __mi_stat_adjust_increase_mt(
-                    ptr::addr_of_mut!((*subproc).stats.committed),
-                    crate::types::CommittedBytes::new(arena_reserve).get(),
-                );
+                (*subproc)
+                    .stats
+                    .committed
+                    .adjust_increase(crate::types::CommittedBytes::new(arena_reserve).get());
             }
         }
         let small_arena_reserve = if min_reserve < MI_ARENA_MIN_SIZE {
@@ -253,10 +253,10 @@ pub(super) unsafe fn mi_arena_reserve(
                 // SAFETY: the smaller eager-overcommit retry needs the same
                 // atomic pre-adjustment against the live subprocess counter.
                 unsafe {
-                    __mi_stat_adjust_decrease_mt(
-                        ptr::addr_of_mut!((*subproc).stats.committed),
-                        crate::types::CommittedBytes::new(small_arena_reserve).get(),
-                    );
+                    (*subproc)
+                        .stats
+                        .committed
+                        .adjust_decrease(crate::types::CommittedBytes::new(small_arena_reserve).get());
                 }
             }
             // SAFETY: the reserve lock and function contract remain in force
@@ -274,10 +274,10 @@ pub(super) unsafe fn mi_arena_reserve(
                 // SAFETY: failed smaller registration leaves its pre-adjustment
                 // unconsumed, so restore the live atomic-compatible counter.
                 unsafe {
-                    __mi_stat_adjust_increase_mt(
-                        ptr::addr_of_mut!((*subproc).stats.committed),
-                        crate::types::CommittedBytes::new(small_arena_reserve).get(),
-                    );
+                    (*subproc)
+                        .stats
+                        .committed
+                        .adjust_increase(crate::types::CommittedBytes::new(small_arena_reserve).get());
                 }
             }
         }
@@ -375,14 +375,12 @@ unsafe fn mi_reserve_os_memory_ex2(
 ///
 /// The OS configuration this reads is final once the process is initialized.
 pub(crate) fn mi_arena_eager_commit() -> bool {
-    match mi_option_get(mi_option_t::mi_option_arena_eager_commit) {
-        2 => {
-            // SAFETY: reads one initialized boolean of the OS configuration.
-            let overcommit = _mi_os_has_overcommit();
-            overcommit || mi_option_is_enabled(mi_option_t::mi_option_allow_large_os_pages)
+    match option_eager_commit_mode() {
+        EagerCommitMode::Auto => {
+            _mi_os_has_overcommit() || option_is_enabled(OptionId::AllowLargeOsPages)
         }
-        1 => true,
-        _ => false,
+        EagerCommitMode::Enabled => true,
+        EagerCommitMode::Disabled => false,
     }
 }
 

@@ -19,7 +19,7 @@ use super::scalar::{
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
-use crate::allocator::stats::mi_stats_t;
+use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::AllocLock;
 use super::memid::MemId;
 
@@ -605,11 +605,11 @@ impl HeapPtr {
     /// # Safety
     /// The heap pointer must refer to heap metadata whose stats field is valid.
     #[inline(always)]
-    pub(crate) unsafe fn stats(self) -> *mut mi_stats_t {
+    pub(crate) unsafe fn stats(self) -> *const AtomicStats {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the heap allocation live and in bounds;
         // projecting its initialized stats field creates only a raw pointer.
-        unsafe { ptr::addr_of_mut!((*raw).stats) }
+        unsafe { ptr::addr_of!((*raw).stats) }
     }
 }
 
@@ -728,7 +728,7 @@ impl ThreadHeapPtr {
     /// The thread-heap pointer must refer to thread-heap metadata whose stats
     /// field is valid.
     #[inline(always)]
-    pub(crate) unsafe fn stats(self) -> *mut mi_stats_t {
+    pub(crate) unsafe fn stats(self) -> *mut LocalStats {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the thread heap allocation live and in bounds;
         // projecting its initialized stats field creates only a raw pointer.
@@ -960,11 +960,11 @@ impl SubprocPtr {
     /// # Safety
     /// The subproc pointer must refer to subproc metadata whose stats field is valid.
     #[inline(always)]
-    pub(crate) unsafe fn stats(self) -> *mut mi_stats_t {
+    pub(crate) unsafe fn stats(self) -> *const AtomicStats {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the subprocess live and in bounds; projecting
         // its initialized stats field creates only a raw pointer.
-        unsafe { ptr::addr_of_mut!((*raw).stats) }
+        unsafe { ptr::addr_of!((*raw).stats) }
     }
 }
 define_ptr_wrapper!(PageQueuePtr, mi_page_queue_t, "Non-null page queue", no_new);

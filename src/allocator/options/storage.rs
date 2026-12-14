@@ -1,343 +1,235 @@
 //! Option descriptors, atomic values, environment parsing, and mutation.
 
-use core::cell::UnsafeCell;
-use core::ffi::{CStr, c_char, c_long};
-use core::ptr;
-use core::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use core::ffi::CStr;
+use core::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
 use crate::allocator::arena::{MI_ARENA_BCHUNK_BITS, MI_ARENA_SLICE_SIZE};
 use crate::allocator::init::_mi_preloading;
 use crate::allocator::page::MI_MAX_ALLOC_SIZE;
 use crate::internal::MI_GUARDED;
 use crate::internal::atomic::AllocLock;
-use crate::types::{MI_GiB, MI_KiB, MI_MiB, MI_SIZE_BITS, mi_option_desc_t, mi_option_init_t};
+use crate::types::{MI_GiB, MI_KiB, MI_MiB, MI_SIZE_BITS};
 
+use super::OptionId;
 use super::diagnostics::_mi_warning_message_fmt;
-use super::{MI_OPTION_COUNT, mi_option_t};
 
-const MI_DEFAULT_SHOW_ERRORS: c_long = if cfg!(debug_assertions) { 1 } else { 0 };
-const MI_DEFAULT_VERBOSE: c_long = 0;
-const MI_DEFAULT_ARENA_EAGER_COMMIT: c_long = 2;
-const MI_DEFAULT_ARENA_RESERVE: c_long = if cfg!(target_pointer_width = "64") {
-    crate::pal::ARENA_RESERVE_KIB_BY_DEFAULT as c_long
-} else {
-    (128 * 1024) as c_long
-};
-const MI_DEFAULT_ARENA_MAX_OBJECT_SIZE: c_long =
-    ((MI_SIZE_BITS * MI_ARENA_BCHUNK_BITS * MI_ARENA_SLICE_SIZE) / MI_KiB) as c_long;
-const MI_DEFAULT_DISALLOW_ARENA_ALLOC: c_long = 0;
-const MI_DEFAULT_ALLOW_LARGE_OS_PAGES: c_long = 0;
-const MI_DEFAULT_GUARDED_SAMPLE_RATE: c_long = if MI_GUARDED != 0 && !cfg!(debug_assertions) {
+const DEFAULT_SHOW_ERRORS: i64 = if cfg!(debug_assertions) { 1 } else { 0 };
+const DEFAULT_VERBOSE: i64 = 0;
+const DEFAULT_ARENA_EAGER_COMMIT: i64 = 2;
+const DEFAULT_ARENA_RESERVE: i64 = crate::pal::ARENA_RESERVE_KIB_BY_DEFAULT as i64;
+const DEFAULT_ARENA_MAX_OBJECT_SIZE: i64 =
+    ((MI_SIZE_BITS * MI_ARENA_BCHUNK_BITS * MI_ARENA_SLICE_SIZE) / MI_KiB) as i64;
+const DEFAULT_DISALLOW_ARENA_ALLOC: i64 = 0;
+const DEFAULT_ALLOW_LARGE_OS_PAGES: i64 = 0;
+const DEFAULT_GUARDED_SAMPLE_RATE: i64 = if MI_GUARDED != 0 && !cfg!(debug_assertions) {
     4000
 } else {
     0
 };
-const MI_DEFAULT_PAGEMAP_COMMIT: c_long = crate::pal::PAGEMAP_COMMIT_BY_DEFAULT as c_long;
-const MI_DEFAULT_PAGE_MAX_RECLAIM: c_long = -1;
-const MI_DEFAULT_PAGE_CROSS_THREAD_MAX_RECLAIM: c_long = 32;
-const MI_DEFAULT_ALLOW_THP: c_long = crate::pal::ALLOW_THP_BY_DEFAULT as c_long;
-const fn cstr(bytes: &'static [u8]) -> *const c_char {
-    bytes.as_ptr() as *const c_char
+const DEFAULT_PAGEMAP_COMMIT: i64 = crate::pal::PAGEMAP_COMMIT_BY_DEFAULT as i64;
+const DEFAULT_PAGE_MAX_RECLAIM: i64 = -1;
+const DEFAULT_PAGE_CROSS_THREAD_MAX_RECLAIM: i64 = 32;
+const DEFAULT_ALLOW_THP: i64 = crate::pal::ALLOW_THP_BY_DEFAULT as i64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OptionUnit {
+    Raw,
+    KiB,
 }
 
-macro_rules! MI_OPTION {
-    ($value:expr, $init:expr, $option:ident, $name:literal) => {
-        mi_option_desc_t {
-            value: $value as c_long,
-            init: $init,
-            option: mi_option_t::$option,
-            name: cstr(concat!($name, "\0").as_bytes()),
-            legacy_name: ptr::null(),
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OptionSpec {
+    pub(super) option: OptionId,
+    pub(super) default: i64,
+    pub(super) unit: OptionUnit,
+    pub(super) name: &'static str,
+    pub(super) legacy_name: Option<&'static str>,
+}
+
+impl OptionSpec {
+    const fn raw(option: OptionId, default: i64, name: &'static str) -> Self {
+        Self {
+            option,
+            default,
+            unit: OptionUnit::Raw,
+            name,
+            legacy_name: None,
         }
-    };
-}
+    }
 
-macro_rules! MI_OPTION_LEGACY {
-    ($value:expr, $init:expr, $option:ident, $name:literal, $legacy:literal) => {
-        mi_option_desc_t {
-            value: $value as c_long,
-            init: $init,
-            option: mi_option_t::$option,
-            name: cstr(concat!($name, "\0").as_bytes()),
-            legacy_name: cstr(concat!($legacy, "\0").as_bytes()),
+    const fn raw_legacy(
+        option: OptionId,
+        default: i64,
+        name: &'static str,
+        legacy: &'static str,
+    ) -> Self {
+        Self {
+            option,
+            default,
+            unit: OptionUnit::Raw,
+            name,
+            legacy_name: Some(legacy),
         }
-    };
+    }
+
+    const fn kib(option: OptionId, default: i64, name: &'static str) -> Self {
+        Self {
+            option,
+            default,
+            unit: OptionUnit::KiB,
+            name,
+            legacy_name: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn uses_kib(self) -> bool {
+        matches!(self.unit, OptionUnit::KiB)
+    }
 }
 
-static OPTION_VALUES: [AtomicIsize; MI_OPTION_COUNT] = {
-    let mut values = [const { AtomicIsize::new(0) }; MI_OPTION_COUNT];
+/// Compile-time option metadata and defaults, indexed by [`OptionId::index`].
+const OPTION_SPECS: [OptionSpec; OptionId::COUNT] = [
+    OptionSpec::raw(OptionId::ShowErrors, DEFAULT_SHOW_ERRORS, "show_errors"),
+    OptionSpec::raw(OptionId::ShowStats, 0, "show_stats"),
+    OptionSpec::raw(OptionId::Verbose, DEFAULT_VERBOSE, "verbose"),
+    OptionSpec::raw_legacy(
+        OptionId::ArenaEagerCommit,
+        DEFAULT_ARENA_EAGER_COMMIT,
+        "arena_eager_commit",
+        "eager_region_commit",
+    ),
+    OptionSpec::raw_legacy(
+        OptionId::PurgeDecommits,
+        1,
+        "purge_decommits",
+        "reset_decommits",
+    ),
+    OptionSpec::raw_legacy(
+        OptionId::AllowLargeOsPages,
+        DEFAULT_ALLOW_LARGE_OS_PAGES,
+        "allow_large_os_pages",
+        "large_os_pages",
+    ),
+    OptionSpec::raw_legacy(OptionId::PurgeDelay, 1000, "purge_delay", "reset_delay"),
+    OptionSpec::raw(OptionId::UseNumaNodes, 0, "use_numa_nodes"),
+    OptionSpec::raw_legacy(
+        OptionId::DisallowOsAlloc,
+        0,
+        "disallow_os_alloc",
+        "limit_os_alloc",
+    ),
+    OptionSpec::raw(OptionId::OsTag, 100, "os_tag"),
+    OptionSpec::raw(OptionId::MaxErrors, 32, "max_errors"),
+    OptionSpec::raw(OptionId::MaxWarnings, 32, "max_warnings"),
+    OptionSpec::raw(OptionId::DestroyOnExit, 0, "destroy_on_exit"),
+    OptionSpec::kib(OptionId::ArenaReserve, DEFAULT_ARENA_RESERVE, "arena_reserve"),
+    OptionSpec::raw(OptionId::ArenaPurgeMult, 1, "arena_purge_mult"),
+    OptionSpec::raw(
+        OptionId::DisallowArenaAlloc,
+        DEFAULT_DISALLOW_ARENA_ALLOC,
+        "disallow_arena_alloc",
+    ),
+    OptionSpec::raw(OptionId::GuardedMin, 0, "guarded_min"),
+    OptionSpec::raw(OptionId::GuardedMax, MI_GiB as i64, "guarded_max"),
+    OptionSpec::raw(OptionId::GuardedPrecise, 0, "guarded_precise"),
+    OptionSpec::raw(
+        OptionId::GuardedSampleRate,
+        DEFAULT_GUARDED_SAMPLE_RATE,
+        "guarded_sample_rate",
+    ),
+    OptionSpec::raw(OptionId::GuardedSampleSeed, 0, "guarded_sample_seed"),
+    OptionSpec::raw(OptionId::GenericCollect, 10000, "generic_collect"),
+    OptionSpec::raw_legacy(
+        OptionId::PageReclaimOnFree,
+        0,
+        "page_reclaim_on_free",
+        "abandoned_reclaim_on_free",
+    ),
+    OptionSpec::raw(OptionId::PageFullRetain, 0, "page_full_retain"),
+    OptionSpec::raw(OptionId::PageMaxCandidates, 4, "page_max_candidates"),
+    OptionSpec::raw(OptionId::MaxVaBits, 0, "max_vabits"),
+    OptionSpec::raw(OptionId::PageMapCommit, DEFAULT_PAGEMAP_COMMIT, "pagemap_commit"),
+    OptionSpec::raw(OptionId::PageCommitOnDemand, 0, "page_commit_on_demand"),
+    OptionSpec::raw(
+        OptionId::PageMaxReclaim,
+        DEFAULT_PAGE_MAX_RECLAIM,
+        "page_max_reclaim",
+    ),
+    OptionSpec::raw(
+        OptionId::PageCrossThreadMaxReclaim,
+        DEFAULT_PAGE_CROSS_THREAD_MAX_RECLAIM,
+        "page_cross_thread_max_reclaim",
+    ),
+    OptionSpec::raw(OptionId::AllowThp, DEFAULT_ALLOW_THP, "allow_thp"),
+    OptionSpec::kib(OptionId::MinimalPurgeSize, 0, "minimal_purge_size"),
+    OptionSpec::kib(
+        OptionId::ArenaMaxObjectSize,
+        DEFAULT_ARENA_MAX_OBJECT_SIZE,
+        "arena_max_object_size",
+    ),
+    OptionSpec::raw(OptionId::ArenaIsNumaLocal, 0, "arena_is_numa_local"),
+];
+
+const _: () = {
     let mut i = 0;
-    while i < MI_OPTION_COUNT {
-        values[i] = AtomicIsize::new(OPTION_DEFAULTS[i].value as isize);
+    while i < OptionId::COUNT {
+        assert!(OPTION_SPECS[i].option.index() == i);
+        assert!(OptionId::ALL[i].index() == i);
+        i += 1;
+    }
+};
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptionInit {
+    Uninit = 0,
+    Defaulted = 1,
+    Initialized = 2,
+}
+
+static OPTION_VALUES: [AtomicI64; OptionId::COUNT] = {
+    let mut values = [const { AtomicI64::new(0) }; OptionId::COUNT];
+    let mut i = 0;
+    while i < OptionId::COUNT {
+        values[i] = AtomicI64::new(OPTION_SPECS[i].default);
         i += 1;
     }
     values
 };
 
-static OPTION_INITS: [AtomicU8; MI_OPTION_COUNT] =
-    [const { AtomicU8::new(mi_option_init_t::MI_OPTION_UNINIT as u8) }; MI_OPTION_COUNT];
-
-struct LockedOptions(UnsafeCell<[mi_option_desc_t; MI_OPTION_COUNT]>);
-
-// SAFETY: every mutable table access is serialized by `OPTIONS_LOCK`.
-unsafe impl Sync for LockedOptions {}
+static OPTION_INITS: [AtomicU8; OptionId::COUNT] =
+    [const { AtomicU8::new(OptionInit::Uninit as u8) }; OptionId::COUNT];
 
 static OPTIONS_LOCK: AllocLock = AllocLock::new();
-static OPTIONS: LockedOptions = LockedOptions(UnsafeCell::new(OPTION_DEFAULTS));
-
-/// Compile-time option defaults, indexed by `mi_option_t`.
-const OPTION_DEFAULTS: [mi_option_desc_t; MI_OPTION_COUNT] = [
-    MI_OPTION!(
-        MI_DEFAULT_SHOW_ERRORS,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_show_errors,
-        "show_errors"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_show_stats,
-        "show_stats"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_VERBOSE,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_verbose,
-        "verbose"
-    ),
-    MI_OPTION_LEGACY!(
-        MI_DEFAULT_ARENA_EAGER_COMMIT,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_arena_eager_commit,
-        "arena_eager_commit",
-        "eager_region_commit"
-    ),
-    MI_OPTION_LEGACY!(
-        1,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_purge_decommits,
-        "purge_decommits",
-        "reset_decommits"
-    ),
-    MI_OPTION_LEGACY!(
-        MI_DEFAULT_ALLOW_LARGE_OS_PAGES,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_allow_large_os_pages,
-        "allow_large_os_pages",
-        "large_os_pages"
-    ),
-    MI_OPTION_LEGACY!(
-        1000,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_purge_delay,
-        "purge_delay",
-        "reset_delay"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_use_numa_nodes,
-        "use_numa_nodes"
-    ),
-    MI_OPTION_LEGACY!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_disallow_os_alloc,
-        "disallow_os_alloc",
-        "limit_os_alloc"
-    ),
-    MI_OPTION!(
-        100,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_os_tag,
-        "os_tag"
-    ),
-    MI_OPTION!(
-        32,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_max_errors,
-        "max_errors"
-    ),
-    MI_OPTION!(
-        32,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_max_warnings,
-        "max_warnings"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_destroy_on_exit,
-        "destroy_on_exit"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_ARENA_RESERVE,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_arena_reserve,
-        "arena_reserve"
-    ),
-    MI_OPTION!(
-        1,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_arena_purge_mult,
-        "arena_purge_mult"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_DISALLOW_ARENA_ALLOC,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_disallow_arena_alloc,
-        "disallow_arena_alloc"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_guarded_min,
-        "guarded_min"
-    ),
-    MI_OPTION!(
-        MI_GiB as c_long,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_guarded_max,
-        "guarded_max"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_guarded_precise,
-        "guarded_precise"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_GUARDED_SAMPLE_RATE,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_guarded_sample_rate,
-        "guarded_sample_rate"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_guarded_sample_seed,
-        "guarded_sample_seed"
-    ),
-    MI_OPTION!(
-        10000,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_generic_collect,
-        "generic_collect"
-    ),
-    MI_OPTION_LEGACY!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_page_reclaim_on_free,
-        "page_reclaim_on_free",
-        "abandoned_reclaim_on_free"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_page_full_retain,
-        "page_full_retain"
-    ),
-    MI_OPTION!(
-        4,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_page_max_candidates,
-        "page_max_candidates"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_max_vabits,
-        "max_vabits"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_PAGEMAP_COMMIT,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_pagemap_commit,
-        "pagemap_commit"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_page_commit_on_demand,
-        "page_commit_on_demand"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_PAGE_MAX_RECLAIM,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_page_max_reclaim,
-        "page_max_reclaim"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_PAGE_CROSS_THREAD_MAX_RECLAIM,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_page_cross_thread_max_reclaim,
-        "page_cross_thread_max_reclaim"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_ALLOW_THP,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_allow_thp,
-        "allow_thp"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_minimal_purge_size,
-        "minimal_purge_size"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_ARENA_MAX_OBJECT_SIZE,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_arena_max_object_size,
-        "arena_max_object_size"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_arena_is_numa_local,
-        "arena_is_numa_local"
-    ),
-];
 
 #[inline]
-fn with_options_table<R>(f: impl FnOnce(&mut [mi_option_desc_t; MI_OPTION_COUNT]) -> R) -> R {
-    let _lock = OPTIONS_LOCK.lock();
-    // SAFETY: `OPTIONS_LOCK` serializes all mutable access to `OPTIONS`.
-    f(unsafe { &mut *OPTIONS.0.get() })
+fn option_value_load(option: OptionId) -> i64 {
+    OPTION_VALUES[option.index()].load(Ordering::Relaxed)
 }
 
 #[inline]
-fn option_value_load(idx: usize) -> c_long {
-    OPTION_VALUES[idx].load(Ordering::Relaxed) as c_long
+fn option_value_store(option: OptionId, value: i64) {
+    OPTION_VALUES[option.index()].store(value, Ordering::Relaxed);
 }
 
 #[inline]
-fn option_value_store(idx: usize, value: c_long) {
-    OPTION_VALUES[idx].store(value as isize, Ordering::Relaxed);
-}
-
-#[inline]
-fn option_init_load(idx: usize) -> mi_option_init_t {
-    match OPTION_INITS[idx].load(Ordering::Acquire) {
-        2 => mi_option_init_t::MI_OPTION_INITIALIZED,
-        1 => mi_option_init_t::MI_OPTION_DEFAULTED,
-        _ => mi_option_init_t::MI_OPTION_UNINIT,
+fn option_init_load(option: OptionId) -> OptionInit {
+    match OPTION_INITS[option.index()].load(Ordering::Acquire) {
+        2 => OptionInit::Initialized,
+        1 => OptionInit::Defaulted,
+        _ => OptionInit::Uninit,
     }
 }
 
 #[inline]
-fn option_init_store(idx: usize, init: mi_option_init_t) {
-    OPTION_INITS[idx].store(init as u8, Ordering::Release);
+fn option_init_store(option: OptionId, init: OptionInit) {
+    OPTION_INITS[option.index()].store(init as u8, Ordering::Release);
 }
 
 #[inline]
-fn option_has_size_in_kib(option: mi_option_t) -> bool {
-    matches!(
-        option,
-        mi_option_t::mi_option_arena_reserve
-            | mi_option_t::mi_option_minimal_purge_size
-            | mi_option_t::mi_option_arena_max_object_size
-    )
+pub(super) const fn option_spec(option: OptionId) -> &'static OptionSpec {
+    &OPTION_SPECS[option.index()]
 }
 
 fn build_mimalloc_env_name(buf: &mut [u8; 65], suffix: &[u8]) -> bool {
@@ -367,7 +259,7 @@ fn get_env_value_stack<'a>(suffix: &[u8], value_buf: &'a mut [u8; 65]) -> Option
 }
 
 #[inline]
-fn parse_long_prefix(s: &str) -> Option<(i128, &str)> {
+fn parse_i64_prefix(s: &str) -> Option<(i128, &str)> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -388,13 +280,7 @@ fn parse_long_prefix(s: &str) -> Option<(i128, &str)> {
     Some((value, &s[i..]))
 }
 
-#[inline]
-fn option_from_index(i: usize) -> mi_option_t {
-    crate::internal::mi_debug_assert!(i < MI_OPTION_COUNT);
-    mi_option_t::from_raw(i as i32)
-}
-
-fn parse_option_value(raw: &str, size_in_kib: bool) -> Option<c_long> {
+fn parse_option_value(raw: &str, unit: OptionUnit) -> Option<i64> {
     if raw.is_empty()
         || raw == "1"
         || raw.eq_ignore_ascii_case("TRUE")
@@ -411,33 +297,34 @@ fn parse_option_value(raw: &str, size_in_kib: bool) -> Option<c_long> {
         return Some(0);
     }
 
-    let (mut value, mut rest) = parse_long_prefix(raw)?;
-    if size_in_kib {
+    let (mut value, mut rest) = parse_i64_prefix(raw)?;
+    if matches!(unit, OptionUnit::KiB) {
         let mut size = if value < 0 { 0usize } else { value as usize };
         let mut overflow = false;
-        let suffix = rest.as_bytes().first().map(|b| b.to_ascii_uppercase());
-        if suffix == Some(b'K') {
-            rest = &rest[1..];
-        } else if suffix == Some(b'M') {
-            overflow = size.checked_mul(MI_KiB).is_none();
-            if !overflow {
-                size *= MI_KiB;
+        match rest.as_bytes().first().map(u8::to_ascii_uppercase) {
+            Some(b'K') => rest = &rest[1..],
+            Some(b'M') => {
+                match size.checked_mul(MI_KiB) {
+                    Some(scaled) => size = scaled,
+                    None => overflow = true,
+                }
+                rest = &rest[1..];
             }
-            rest = &rest[1..];
-        } else if suffix == Some(b'G') {
-            overflow = size.checked_mul(MI_MiB).is_none();
-            if !overflow {
-                size *= MI_MiB;
+            Some(b'G') => {
+                match size.checked_mul(MI_MiB) {
+                    Some(scaled) => size = scaled,
+                    None => overflow = true,
+                }
+                rest = &rest[1..];
             }
-            rest = &rest[1..];
-        } else if suffix == Some(b'T') {
-            overflow = size.checked_mul(MI_GiB).is_none();
-            if !overflow {
-                size *= MI_GiB;
+            Some(b'T') => {
+                match size.checked_mul(MI_GiB) {
+                    Some(scaled) => size = scaled,
+                    None => overflow = true,
+                }
+                rest = &rest[1..];
             }
-            rest = &rest[1..];
-        } else {
-            size = size.div_ceil(MI_KiB);
+            _ => size = size.div_ceil(MI_KiB),
         }
         if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("IB") {
             rest = &rest[2..];
@@ -456,7 +343,7 @@ fn parse_option_value(raw: &str, size_in_kib: bool) -> Option<c_long> {
     }
 
     if rest.is_empty() {
-        Some(value.clamp(c_long::MIN as i128, c_long::MAX as i128) as c_long)
+        Some(value.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
     } else {
         None
     }
@@ -468,7 +355,7 @@ enum OptionEnvWarning {
 }
 
 enum ParsedOptionValue {
-    Initialized(c_long),
+    Initialized(i64),
     Defaulted,
     Uninit,
 }
@@ -478,24 +365,22 @@ struct ParsedOptionEnv {
     warning: Option<OptionEnvWarning>,
 }
 
-fn parse_option_from_env(desc: &mi_option_desc_t) -> ParsedOptionEnv {
-    let name = unsafe { CStr::from_ptr(desc.name) };
-    let name_str = name.to_str().unwrap_or("");
+fn parse_option_from_env(spec: &OptionSpec) -> ParsedOptionEnv {
     let mut value_buf = [0u8; 65];
-    let mut found = get_env_value_stack(name.to_bytes(), &mut value_buf);
+    let mut found = get_env_value_stack(spec.name.as_bytes(), &mut value_buf);
     let mut warning = None;
 
-    if found.is_none() && !desc.legacy_name.is_null() {
-        let legacy = unsafe { CStr::from_ptr(desc.legacy_name) };
-        let legacy_str = legacy.to_str().unwrap_or("");
-        found = get_env_value_stack(legacy.to_bytes(), &mut value_buf);
+    if found.is_none()
+        && let Some(legacy) = spec.legacy_name
+    {
+        found = get_env_value_stack(legacy.as_bytes(), &mut value_buf);
         if found.is_some() {
-            warning = Some(OptionEnvWarning::Deprecated(legacy_str, name_str));
+            warning = Some(OptionEnvWarning::Deprecated(legacy, spec.name));
         }
     }
 
     if let Some(raw) = found {
-        if let Some(value) = parse_option_value(raw, option_has_size_in_kib(desc.option)) {
+        if let Some(value) = parse_option_value(raw, spec.unit) {
             ParsedOptionEnv {
                 parsed: ParsedOptionValue::Initialized(value),
                 warning,
@@ -503,7 +388,7 @@ fn parse_option_from_env(desc: &mi_option_desc_t) -> ParsedOptionEnv {
         } else {
             ParsedOptionEnv {
                 parsed: ParsedOptionValue::Defaulted,
-                warning: Some(OptionEnvWarning::Invalid(name_str)),
+                warning: Some(OptionEnvWarning::Invalid(spec.name)),
             }
         }
     } else if !_mi_preloading() {
@@ -519,161 +404,109 @@ fn parse_option_from_env(desc: &mi_option_desc_t) -> ParsedOptionEnv {
     }
 }
 
-fn set_option_in_table(
-    table: &mut [mi_option_desc_t; MI_OPTION_COUNT],
-    idx: usize,
-    value: c_long,
-) -> Option<(mi_option_t, c_long)> {
-    let option_kind = table[idx].option;
-    table[idx].value = value;
-    table[idx].init = mi_option_init_t::MI_OPTION_INITIALIZED;
-    option_value_store(idx, value);
-    option_init_store(idx, mi_option_init_t::MI_OPTION_INITIALIZED);
+/// Stores `value` for `option` while holding `OPTIONS_LOCK`, clamping the
+/// paired `GuardedMin`/`GuardedMax` bound inline under the same lock so no
+/// concurrent reader or writer observes an inverted range.
+fn set_option_locked(option: OptionId, value: i64) {
+    option_value_store(option, value);
+    option_init_store(option, OptionInit::Initialized);
 
-    let guarded_min_idx = mi_option_t::mi_option_guarded_min.as_usize();
-    let guarded_max_idx = mi_option_t::mi_option_guarded_max.as_usize();
-    if option_kind == mi_option_t::mi_option_guarded_min && table[guarded_max_idx].value < value {
-        Some((mi_option_t::mi_option_guarded_max, value))
-    } else if option_kind == mi_option_t::mi_option_guarded_max
-        && table[guarded_min_idx].value > value
-    {
-        Some((mi_option_t::mi_option_guarded_min, value))
-    } else {
-        None
-    }
-}
-
-pub(super) fn option_get_fast(option: mi_option_t) -> c_long {
-    let idx = option.as_usize();
-    crate::internal::mi_assert!(idx < MI_OPTION_COUNT);
-    if idx >= MI_OPTION_COUNT {
-        return 0;
-    }
-    option_value_load(idx)
-}
-
-pub(super) fn option_get(option: mi_option_t) -> c_long {
-    let idx = option.as_usize();
-    crate::internal::mi_assert!(idx < MI_OPTION_COUNT);
-    if idx >= MI_OPTION_COUNT {
-        return 0;
-    }
-
-    if option_init_load(idx) == mi_option_init_t::MI_OPTION_UNINIT {
-        // Parse environment variables before publishing `DEFAULTED`/`INITIALIZED`
-        // so concurrent readers never observe an uninitialized default while env
-        // parsing is in flight, and an explicit concurrent `option_set` is never
-        // clobbered.
-        let parsed = parse_option_from_env(&OPTION_DEFAULTS[idx]);
-        let (won, recurse_adjust) = with_options_table(|table| {
-            if table[idx].init != mi_option_init_t::MI_OPTION_UNINIT {
-                return (false, None);
-            }
-            match parsed.parsed {
-                ParsedOptionValue::Initialized(value) => {
-                    (true, set_option_in_table(table, idx, value))
-                }
-                ParsedOptionValue::Defaulted => {
-                    table[idx].init = mi_option_init_t::MI_OPTION_DEFAULTED;
-                    option_init_store(idx, mi_option_init_t::MI_OPTION_DEFAULTED);
-                    (true, None)
-                }
-                ParsedOptionValue::Uninit => (true, None),
-            }
-        });
-
-        if let Some((adj_option, adj_value)) = recurse_adjust {
-            option_set(adj_option, adj_value);
+    match option {
+        OptionId::GuardedMin if option_value_load(OptionId::GuardedMax) < value => {
+            option_value_store(OptionId::GuardedMax, value);
+            option_init_store(OptionId::GuardedMax, OptionInit::Initialized);
         }
+        OptionId::GuardedMax if option_value_load(OptionId::GuardedMin) > value => {
+            option_value_store(OptionId::GuardedMin, value);
+            option_init_store(OptionId::GuardedMin, OptionInit::Initialized);
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+pub(super) fn option_get_fast(option: OptionId) -> i64 {
+    option_value_load(option)
+}
+
+pub(super) fn option_get(option: OptionId) -> i64 {
+    if option_init_load(option) == OptionInit::Uninit {
+        // Parse environment variables outside the lock before publishing
+        // `Defaulted`/`Initialized`, so concurrent readers never observe an
+        // in-flight default and an explicit `option_set` is never clobbered.
+        let parsed = parse_option_from_env(option_spec(option));
+        let won = {
+            let _lock = OPTIONS_LOCK.lock();
+            if option_init_load(option) != OptionInit::Uninit {
+                false
+            } else {
+                match parsed.parsed {
+                    ParsedOptionValue::Initialized(value) => set_option_locked(option, value),
+                    ParsedOptionValue::Defaulted => {
+                        option_init_store(option, OptionInit::Defaulted);
+                    }
+                    ParsedOptionValue::Uninit => {}
+                }
+                true
+            }
+        };
 
         if won && let Some(warning) = parsed.warning {
             match warning {
                 OptionEnvWarning::Deprecated(legacy, name) => {
                     _mi_warning_message_fmt(format_args!(
-                        "environment option \"mimalloc_{}\" is deprecated -- use \"mimalloc_{}\" instead.\n",
-                        legacy, name
+                        "environment option \"mimalloc_{legacy}\" is deprecated -- use \"mimalloc_{name}\" instead.\n"
                     ));
                 }
                 OptionEnvWarning::Invalid(name) => {
                     _mi_warning_message_fmt(format_args!(
-                        "environment option mimalloc_{} has an invalid value.\n",
-                        name
+                        "environment option mimalloc_{name} has an invalid value.\n"
                     ));
                 }
             }
         }
     }
 
-    option_value_load(idx)
+    option_value_load(option)
 }
 
-pub(super) fn option_get_clamp(option: mi_option_t, min: c_long, max: c_long) -> c_long {
-    let x = option_get(option);
-    if x < min {
-        min
-    } else if x > max {
-        max
-    } else {
-        x
-    }
+pub(super) fn option_get_clamp(option: OptionId, min: i64, max: i64) -> i64 {
+    option_get(option).clamp(min, max)
 }
 
-pub(super) fn option_get_size(option: mi_option_t) -> usize {
+pub(super) fn option_get_size(option: OptionId) -> usize {
     let x = option_get(option);
     let mut size = if x < 0 { 0 } else { x as usize };
-    if option_has_size_in_kib(option) {
+    if option_spec(option).uses_kib() {
         match size.checked_mul(MI_KiB) {
-            Some(bytes) if bytes <= MI_MAX_ALLOC_SIZE => {
-                size = bytes;
-            }
+            Some(bytes) if bytes <= MI_MAX_ALLOC_SIZE => size = bytes,
             _ => size = MI_MAX_ALLOC_SIZE,
         }
     }
     size
 }
 
-pub(super) fn option_set(option: mi_option_t, value: c_long) {
-    let idx = option.as_usize();
-    crate::internal::mi_assert!(idx < MI_OPTION_COUNT);
-    if idx >= MI_OPTION_COUNT {
-        return;
-    }
-
-    let recurse_adjust = with_options_table(|table| set_option_in_table(table, idx, value));
-
-    if let Some((option, value)) = recurse_adjust {
-        option_set(option, value);
-    }
+pub(super) fn option_set(option: OptionId, value: i64) {
+    let _lock = OPTIONS_LOCK.lock();
+    set_option_locked(option, value);
 }
 
-pub(super) fn option_is_enabled(option: mi_option_t) -> bool {
+#[inline]
+pub(super) fn option_is_enabled(option: OptionId) -> bool {
     option_get(option) != 0
 }
 
-pub(super) fn option_set_enabled(option: mi_option_t, enable: bool) {
-    option_set(option, if enable { 1 } else { 0 });
+#[inline]
+pub(super) fn option_set_enabled(option: OptionId, enable: bool) {
+    option_set(option, i64::from(enable));
 }
 
-pub(super) fn option_enable(option: mi_option_t) {
+#[inline]
+pub(super) fn option_enable(option: OptionId) {
     option_set_enabled(option, true);
 }
 
-pub(super) fn option_disable(option: mi_option_t) {
+#[inline]
+pub(super) fn option_disable(option: OptionId) {
     option_set_enabled(option, false);
-}
-
-pub(super) fn option_count() -> usize {
-    MI_OPTION_COUNT
-}
-
-pub(super) fn option_at(index: usize) -> mi_option_t {
-    option_from_index(index)
-}
-
-pub(super) fn option_descriptor(index: usize) -> mi_option_desc_t {
-    with_options_table(|table| table[index])
-}
-
-pub(super) fn option_uses_kib(option: mi_option_t) -> bool {
-    option_has_size_in_kib(option)
 }

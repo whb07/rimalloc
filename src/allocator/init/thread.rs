@@ -1,7 +1,5 @@
 //! Per-thread heap initialization and teardown lifecycle.
 
-#[cfg(feature = "guarded")]
-use core::ffi::c_long;
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
@@ -9,10 +7,7 @@ use core::sync::atomic::Ordering;
 
 use crate::allocator::options::_mi_error_message_fmt;
 #[cfg(feature = "guarded")]
-use crate::allocator::options::mi_option_get_clamp;
-#[cfg(feature = "guarded")]
-use crate::allocator::options::{mi_option_get, mi_option_t};
-use crate::allocator::stats::{__mi_stat_decrease_mt, __mi_stat_increase_mt};
+use crate::allocator::options::{OptionId, option_get, option_get_clamp};
 use crate::allocator::thread_heap::{_mi_theap_collect_abandon, _mi_theap_create, _mi_theap_free};
 use crate::internal::atomic::AllocLock;
 use crate::core_types::MemId;
@@ -81,9 +76,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
     let tld = unsafe { (*default_theap).tld };
     let heap = mi_heap_main();
     if !heap.is_null() {
-        unsafe {
-            __mi_stat_decrease_mt(ptr::addr_of_mut!((*heap).stats.threads), 1)
-        };
+        unsafe { (*heap).stats.threads.decrease(1) };
     }
 
     if unsafe { (*tld).thread_id } != crate::pal::thread_id().get() {
@@ -131,11 +124,10 @@ pub(super) unsafe fn guarded_init(theap: *mut mi_theap_t) {
         };
 
         let sample_rate =
-            mi_option_get_clamp(mi_option_t::mi_option_guarded_sample_rate, 0, c_long::MAX)
-                as usize;
+            option_get_clamp(OptionId::GuardedSampleRate, 0, i64::MAX) as usize;
         let mut sample_count = sample_rate;
         if sample_rate > 1 {
-            let seed = mi_option_get(mi_option_t::mi_option_guarded_sample_seed) as usize;
+            let seed = option_get(OptionId::GuardedSampleSeed) as usize;
             // SAFETY: locality classification above proves current-thread
             // ownership, and the contract grants exclusive access to the live
             // heap's random state when the configured seed requests one.
@@ -146,10 +138,8 @@ pub(super) unsafe fn guarded_init(theap: *mut mi_theap_t) {
             };
             sample_count = (seed % sample_rate) + 1;
         }
-        let size_min =
-            mi_option_get_clamp(mi_option_t::mi_option_guarded_min, 0, c_long::MAX) as usize;
-        let size_max =
-            mi_option_get_clamp(mi_option_t::mi_option_guarded_max, 0, c_long::MAX) as usize;
+        let size_min = option_get_clamp(OptionId::GuardedMin, 0, i64::MAX) as usize;
+        let size_max = option_get_clamp(OptionId::GuardedMax, 0, i64::MAX) as usize;
         let config = GuardedConfig::from_clamped_raw(
             size_min,
             if size_min > size_max {
@@ -503,12 +493,7 @@ unsafe fn theaps_done(tld: TldPtr) {
             let subproc = unsafe { tld.subproc().unwrap_unchecked() };
             // SAFETY: the subprocess stats remain live atomic-compatible storage;
             // this diagnostic update does not mutate the protected TLD list.
-            unsafe {
-                crate::allocator::stats::__mi_stat_counter_increase_mt(
-                    ptr::addr_of_mut!((*subproc.stats()).heaps_delete_wait),
-                    1,
-                )
-            };
+            unsafe { (*subproc.stats()).heaps_delete_wait.increase(1) };
             // SAFETY: the primitive yield has completed process initialization
             // and performs no access through the retained TLD or heap pointers.
             crate::pal::thread_yield();
@@ -547,7 +532,5 @@ pub(super) fn init() {
     let heap = mi_heap_main();
     // SAFETY: `heap` is the live subprocess main-heap prefix; its atomic thread
     // statistic is initialized and remains valid during this lifecycle update.
-    unsafe {
-        __mi_stat_increase_mt(ptr::addr_of_mut!((*heap).stats.threads), 1)
-    };
+    unsafe { (*heap).stats.threads.increase(1) };
 }

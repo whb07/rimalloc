@@ -1,12 +1,13 @@
 //! Arena management
 
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_int, c_void};
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
 use crate::allocator::options::{
-    mi_option_get, mi_option_get_size, mi_option_is_enabled, mi_option_t,
+    EagerCommitMode, OptionId, option_eager_commit_mode, option_get, option_get_size,
+    option_is_enabled,
 };
 use crate::allocator::page::{
     _mi_page_stats_bin, MI_LARGE_MAX_OBJ_SIZE, MI_LARGE_PAGE_SIZE, MI_MEDIUM_MAX_OBJ_SIZE,
@@ -27,7 +28,6 @@ use crate::allocator::arena_meta::_mi_meta_free;
 use crate::allocator::init::{_mi_is_heap_main, _mi_preloading, _mi_subproc, _mi_thread_id};
 use crate::allocator::os::{_mi_os_commit, _mi_os_commit_ex, _mi_os_free, _mi_os_free_ex, _mi_os_has_overcommit, _mi_os_has_virtual_reserve, _mi_os_reuse};
 use crate::allocator::page::{mi_page_all_free, mi_page_block_size, mi_page_block_size_typed, mi_page_clear_abandoned_mapped, mi_page_heap, mi_page_is_abandoned, mi_page_is_abandoned_mapped, mi_page_is_owned, mi_page_is_singleton, mi_page_meta_is_separated, mi_page_slice_start, mi_page_start};
-use crate::allocator::stats::{__mi_stat_adjust_decrease, __mi_stat_adjust_decrease_mt, __mi_stat_adjust_increase_mt, __mi_stat_counter_increase, __mi_stat_counter_increase_mt, __mi_stat_decrease, __mi_stat_decrease_mt, __mi_stat_increase, __mi_stat_increase_mt};
 use crate::allocator::thread_heap::_mi_theap_heap;
 use crate::internal::{_mi_align_up, MI_DEBUG, mi_mem_is_zero};
 use crate::allocator::aligned::mi_heap_zalloc_aligned;
@@ -166,7 +166,7 @@ unsafe fn mi_arenas_get_count_typed(subproc: SubprocPtr) -> usize {
 
 fn mi_arena_max_object_size() -> usize {
     let max_size = _mi_align_up(
-        mi_option_get_size(mi_option_t::mi_option_arena_max_object_size),
+        option_get_size(OptionId::ArenaMaxObjectSize),
         MI_ARENA_SLICE_SIZE,
     );
     if max_size <= MI_ARENA_MIN_OBJ_SIZE {
@@ -545,11 +545,11 @@ unsafe fn mi_arena_try_alloc_at(
         if first_use_of_committed > 0 {
             // SAFETY: the live arena's subprocess statistics are updated atomically.
             unsafe {
-                __mi_stat_increase_mt(
-                    ptr::addr_of_mut!((*(*arena).subproc).stats.committed),
-                    crate::allocator::arena::mi_committed_bytes_of_slices(first_use_of_committed).get(),
-                )
-            };
+                (*(*arena).subproc).stats.committed.increase(
+                    crate::allocator::arena::mi_committed_bytes_of_slices(first_use_of_committed)
+                        .get(),
+                );
+            }
         }
 
         crate::internal::mi_assert_internal!(slices_committed.all_set(slice_index, slice_count));
@@ -571,11 +571,11 @@ unsafe fn mi_arena_try_alloc_at(
                 .already_set;
             slices_committed.clear_range(slice_index, slice_count);
             unsafe {
-                __mi_stat_adjust_decrease_mt(
-                    ptr::addr_of_mut!((*(*arena).subproc).stats.committed),
-                    crate::allocator::arena::mi_committed_bytes_of_slices(already_committed_count).get(),
-                )
-            };
+                (*(*arena).subproc).stats.committed.adjust_decrease(
+                    crate::allocator::arena::mi_committed_bytes_of_slices(already_committed_count)
+                        .get(),
+                );
+            }
         }
     }
 
@@ -873,7 +873,7 @@ unsafe fn mi_arenas_try_alloc(
     if _mi_preloading() {
         return None;
     }
-    if mi_option_is_enabled(mi_option_t::mi_option_disallow_os_alloc) {
+    if option_is_enabled(OptionId::DisallowOsAlloc) {
         return None;
     }
 
@@ -961,7 +961,7 @@ unsafe fn mi_arenas_alloc_aligned_typed(args: ArenaAllocTypedArgs) -> *mut c_voi
     let size = layout.requested();
     let alignment = layout.alignment();
 
-    if !mi_option_is_enabled(mi_option_t::mi_option_disallow_arena_alloc)
+    if !option_is_enabled(OptionId::DisallowArenaAlloc)
         && size.get() >= MI_ARENA_MIN_OBJ_SIZE
         && size.get() <= mi_arena_max_object_size()
         && alignment.get() <= MI_ARENA_SLICE_ALIGN
@@ -1150,11 +1150,8 @@ unsafe fn mi_arenas_page_try_find_abandoned(
                 page,
             ));
             mi_heap_abandoned_count(heap, bin).fetch_sub_relaxed(1);
-            (*theap).stats.pages_reclaim_on_alloc.total += 1;
-            crate::allocator::stats::__mi_stat_decrease(
-                ptr::addr_of_mut!((*theap).stats.pages_abandoned),
-                1,
-            );
+            (*theap).stats.pages_reclaim_on_alloc.increase(1);
+            (*theap).stats.pages_abandoned.decrease(1);
             crate::allocator::raw_bridge::assume_owned_abandoned_page(page)
         };
         let page_raw = owned_page.page().as_ptr();
@@ -1248,7 +1245,7 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
 
     let slice_count_usize = slice_count.get() as usize;
     let alloc_size = mi_size_of_slices(slice_count_usize);
-    let arena_pending = if !mi_option_is_enabled(mi_option_t::mi_option_disallow_arena_alloc)
+    let arena_pending = if !option_is_enabled(OptionId::DisallowArenaAlloc)
         && !os_align
         && slice_count_usize <= mi_arena_max_object_size() / MI_ARENA_SLICE_SIZE
     {
@@ -1584,9 +1581,9 @@ unsafe fn mi_arenas_page_alloc_fresh(
     // registration now stabilizes the initialized page metadata used to select
     // and increment its exact page-bin counters.
     unsafe {
-        __mi_stat_increase(ptr::addr_of_mut!((*theap).stats.pages), 1);
+        (*theap).stats.pages.increase(1);
         let stats_bin = _mi_page_stats_bin(page);
-        __mi_stat_increase(ptr::addr_of_mut!((*theap).stats.page_bins[stats_bin]), 1);
+        (*theap).stats.page_bins[stats_bin].increase(1);
     };
 
     crate::internal::mi_assert_internal!(crate::internal::_mi_is_aligned(
@@ -1686,7 +1683,7 @@ unsafe fn mi_arenas_page_regular_alloc(
     }
 
     let commit_on_demand =
-        crate::allocator::options::mi_option_get(mi_option_t::mi_option_page_commit_on_demand);
+        option_get(OptionId::PageCommitOnDemand);
     let slice_count_usize = slice_count.get() as usize;
     let commit = slice_count_usize <= mi_slice_count_of_size(MI_PAGE_MIN_COMMIT_SIZE)
         // SAFETY: allocator OS configuration remains initialized and stable for
@@ -1930,14 +1927,8 @@ pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
         // SAFETY: the supplied current-thread stats owner remains live and
         // exclusively mutable; preserve bin-before-pages decrement order.
         unsafe {
-            crate::allocator::stats::__mi_stat_decrease(
-                ptr::addr_of_mut!((*current_theapx).stats.page_bins[stats_bin]),
-                1,
-            );
-            crate::allocator::stats::__mi_stat_decrease(
-                ptr::addr_of_mut!((*current_theapx).stats.pages),
-                1,
-            );
+            (*current_theapx).stats.page_bins[stats_bin].decrease(1);
+            (*current_theapx).stats.pages.decrease(1);
         }
     } else {
         // SAFETY: the page's initialized heap association remains live and
@@ -1946,11 +1937,8 @@ pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
         // SAFETY: the owning heap's atomic statistics remain live; preserve
         // bin-before-pages decrement order under the MT protocol.
         unsafe {
-            crate::allocator::stats::__mi_stat_decrease_mt(
-                ptr::addr_of_mut!((*heap).stats.page_bins[stats_bin]),
-                1,
-            );
-            crate::allocator::stats::__mi_stat_decrease_mt(ptr::addr_of_mut!((*heap).stats.pages), 1);
+            (*heap).stats.page_bins[stats_bin].decrease(1);
+            (*heap).stats.pages.decrease(1);
         }
     }
 
@@ -2023,12 +2011,10 @@ pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
                 // SAFETY: the live arena names its live subprocess statistics;
                 // atomically remove the partial committed tail after bitmap publication.
                 unsafe {
-                    crate::allocator::stats::__mi_stat_decrease_mt(
-                        ptr::addr_of_mut!(
-                            (*(*arena).subproc).stats.committed
-                        ),
-                        crate::core_types::CommittedBytes::new(extra).get(),
-                    );
+                    (*(*arena).subproc)
+                        .stats
+                        .committed
+                        .decrease(crate::core_types::CommittedBytes::new(extra).get());
                 }
             }
         } else {
@@ -2136,8 +2122,8 @@ pub(crate) unsafe fn _mi_arenas_page_try_reabandon_to_mapped_arena(
         };
         let theap = theap.as_ptr();
 
-        __mi_stat_counter_increase(ptr::addr_of_mut!((*theap).stats.pages_reabandon_full), 1);
-        __mi_stat_adjust_decrease(ptr::addr_of_mut!((*theap).stats.pages_abandoned), 1);
+        (*theap).stats.pages_reabandon_full.increase(1);
+        (*theap).stats.pages_abandoned.adjust_decrease(1);
         // Consume claimed ownership through publication or terminal release.
         let outcome = _mi_arenas_page_abandon_internal(
             page,

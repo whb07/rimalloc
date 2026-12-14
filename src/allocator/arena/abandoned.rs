@@ -381,12 +381,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         unsafe { mi_heap_abandoned_count(heap, bin).fetch_add_relaxed(1) };
         // SAFETY: current_theap is the live current-thread stats owner and this
         // transition has exclusive non-atomic access to its counter.
-        unsafe {
-            __mi_stat_increase(
-                ptr::addr_of_mut!((*current_theap_raw).stats.pages_abandoned),
-                1,
-            )
-        };
+        unsafe { (*current_theap_raw).stats.pages_abandoned.increase(1) };
     } else {
         if !is_arena {
             // SAFETY: `heap` owns this live detached non-arena page; tracking
@@ -396,12 +391,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         }
         // SAFETY: current_theap remains the live current-thread stats owner and
         // exclusively updates its local abandoned-page count.
-        unsafe {
-            __mi_stat_increase(
-                ptr::addr_of_mut!((*current_theap_raw).stats.pages_abandoned),
-                1,
-            )
-        };
+        unsafe { (*current_theap_raw).stats.pages_abandoned.increase(1) };
     }
     // SAFETY: current_theap_raw is the same live current-thread local heap
     // consumed at entry and remains valid through synchronous publication.
@@ -521,15 +511,10 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
     if !current_theapx.is_null() {
         // SAFETY: current_theapx is the live current-thread stats owner and this
         // transition exclusively updates its non-atomic abandoned count.
-        unsafe {
-            __mi_stat_decrease(
-                ptr::addr_of_mut!((*current_theapx).stats.pages_abandoned),
-                1,
-            )
-        };
+        unsafe { (*current_theapx).stats.pages_abandoned.decrease(1) };
     } else {
         // SAFETY: without a current local owner, the live heap's aligned shared
         // abandoned counter is updated only through the MT atomic helper.
-        unsafe { __mi_stat_decrease_mt(ptr::addr_of_mut!((*heap).stats.pages_abandoned), 1) };
+        unsafe { (*heap).stats.pages_abandoned.decrease(1) };
     }
 }

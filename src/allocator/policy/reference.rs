@@ -1,5 +1,3 @@
-use core::ffi::c_long;
-
 pub(super) const fn extend_count(
     raw_block_size: usize,
     raw_capacity: u16,
@@ -27,10 +25,10 @@ pub(super) const fn retire_expire(raw_block_size: usize, small_max: usize) -> u8
 }
 
 pub(super) const fn thread_heap_options(
-    reclaim_on_free: c_long,
-    full_retain: c_long,
+    reclaim_on_free: i64,
+    full_retain: i64,
     in_thread_pool: bool,
-) -> (bool, bool, c_long) {
+) -> (bool, bool, i64) {
     let mut retain = if full_retain < -1 {
         -1
     } else if full_retain > 32 {

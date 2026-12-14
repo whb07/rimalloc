@@ -7,8 +7,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::allocator::arena::mi_arenas_unsafe_destroy;
 #[cfg(mi_os_process)]
 use crate::allocator::heap::{_mi_heap_force_destroy, mi_heap_destroy};
-use crate::allocator::options::_mi_options_init;
-use crate::allocator::stats::{__mi_stat_increase_mt, mi_stats_header_init};
+use crate::allocator::options::options_init;
 use crate::internal::atomic::ReentrantOnce;
 use crate::types::{BorrowedSubproc, HeapPtr, MainSubproc, SubprocPtr};
 use crate::types::{mi_heap_t, mi_subproc_t, mi_theap_t};
@@ -41,15 +40,13 @@ pub(super) fn main_init() {
         // SAFETY: serialized one-time process initialization for main subproc metadata.
         unsafe {
             let main = main_addr();
-            _mi_options_init();
+            options_init();
             (*main).heaps = super::heap_main.as_ptr();
             (*main).heap_total_count.store(1, Ordering::Relaxed);
             (*main).heap_count.store(1, Ordering::Relaxed);
             (*main).heap_main = super::heap_main.as_ptr();
-            __mi_stat_increase_mt(ptr::addr_of_mut!((*main).stats.heaps), 1);
-            mi_stats_header_init(ptr::addr_of_mut!((*main).stats));
-            (*main).memid =
-                crate::types::MemId::static_mem();
+            (*main).stats.heaps.increase(1);
+            (*main).memid = crate::types::MemId::static_mem();
         }
     });
 }

@@ -5,13 +5,13 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::num::NonZeroUsize;
-use core::ptr::{self, NonNull};
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 use crate::allocator::options::{
-    _mi_verbose_message, _mi_warning_message_fmt, mi_option_get, mi_option_get_size,
-    mi_option_is_enabled, mi_option_t,
+    _mi_verbose_message, _mi_warning_message_fmt, OptionId, option_get, option_get_size,
+    option_is_enabled,
 };
 use crate::internal::atomic::ReentrantOnce;
 use crate::types::{MI_KiB, MI_MAX_VABITS, MI_MiB};
@@ -20,7 +20,6 @@ use crate::core_types::{
     ReservedBytes, SubprocPtr, ptr_exposed_addr,
 };
 use crate::allocator::init::{_mi_preloading, _mi_subproc};
-use crate::allocator::stats::{__mi_stat_counter_increase_mt, __mi_stat_decrease_mt, __mi_stat_increase_mt};
 use crate::internal::{_mi_align_up, _mi_align_up_ptr, MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED};
 use crate::pal::{self, CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, PageAccess};
 use crate::types::mi_subproc_t;
@@ -119,7 +118,7 @@ impl OsMemConfigCell {
     #[inline(never)]
     fn init_slow(&self) {
         self.once.call_once(|| {
-            let allow_thp = mi_option_is_enabled(mi_option_t::mi_option_allow_thp);
+            let allow_thp = option_is_enabled(OptionId::AllowThp);
             let mut cfg = DEFAULT_OS_MEM_CONFIG;
             pal::mem_init(&mut cfg, allow_thp);
             // SAFETY: initializing a stack-local copy avoids any aliasing
@@ -308,12 +307,10 @@ pub(crate) fn _mi_os_large_page_size() -> usize {
 
 #[inline]
 pub(crate) fn _mi_os_minimal_purge_size() -> usize {
-    let minsize = mi_option_get_size(mi_option_t::mi_option_minimal_purge_size);
+    let minsize = option_get_size(OptionId::MinimalPurgeSize);
     if minsize != 0 {
         _mi_align_up(minsize, _mi_os_page_size_typed().get())
-    } else if os_mem_config().has_transparent_huge_pages
-        && mi_option_get(mi_option_t::mi_option_allow_thp) == 2
-    {
+    } else if os_mem_config().has_transparent_huge_pages && option_get(OptionId::AllowThp) == 2 {
         _mi_os_large_page_size()
     } else {
         _mi_os_page_size_typed().get()
@@ -504,8 +501,7 @@ pub(crate) unsafe fn _mi_os_commit_ex(
     unsafe {
         let subproc = _mi_subproc();
         if !subproc.is_null() {
-            let stats = ptr::addr_of_mut!((*subproc).stats);
-            __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).commit_calls), 1);
+            (*subproc).stats.commit_calls.increase(1);
         }
 
         let Some(range) =
@@ -522,8 +518,7 @@ pub(crate) unsafe fn _mi_os_commit_ex(
         match pal::commit(range.start_non_null(), csize) {
             Ok(outcome) => {
                 if !subproc.is_null() {
-                    let stats = ptr::addr_of_mut!((*subproc).stats);
-                    __mi_stat_increase_mt(ptr::addr_of_mut!((*stats).committed), stat_size.get());
+                    (*subproc).stats.committed.increase(stat_size.get());
                 }
                 OsCommitResult {
                     success: true,
@@ -580,11 +575,7 @@ unsafe fn mi_os_decommit_ex(
                 if outcome.needs_recommit {
                     let subproc = _mi_subproc();
                     if !subproc.is_null() {
-                        let stats = ptr::addr_of_mut!((*subproc).stats);
-                        __mi_stat_decrease_mt(
-                            ptr::addr_of_mut!((*stats).committed),
-                            stat_size.get(),
-                        );
+                        (*subproc).stats.committed.decrease(stat_size.get());
                     }
                 }
                 Some(OsDecommitResult {
@@ -639,9 +630,8 @@ pub unsafe extern "C" fn _mi_os_reset(addr: *mut c_void, size: usize) -> bool {
         // SAFETY: the live subprocess prefix contains aligned atomic statistics;
         // all concurrent accesses to these fields use the atomic MT protocol.
         unsafe {
-            let stats = ptr::addr_of_mut!((*subproc).stats);
-            __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).reset), csize);
-            __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).reset_calls), 1);
+            (*subproc).stats.reset.increase(csize);
+            (*subproc).stats.reset_calls.increase(1);
         }
     }
 
@@ -693,7 +683,7 @@ pub(crate) unsafe extern "C" fn _mi_os_reuse(addr: *mut c_void, size: usize) {
 /// configuration must be initialized. When the decommit branch is selected,
 /// all of `size` must be committed bytes charged to the caller.
 pub(crate) unsafe fn _mi_os_purge(p: *mut c_void, size: usize) -> bool {
-    if mi_option_get(mi_option_t::mi_option_purge_delay) < 0 {
+    if option_get(OptionId::PurgeDelay) < 0 {
         return false;
     }
 
@@ -702,13 +692,12 @@ pub(crate) unsafe fn _mi_os_purge(p: *mut c_void, size: usize) -> bool {
     unsafe {
         let subproc = _mi_subproc();
         if !subproc.is_null() {
-            let stats = ptr::addr_of_mut!((*subproc).stats);
-            __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).purge_calls), 1);
-            __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).purged), size);
+            (*subproc).stats.purge_calls.increase(1);
+            (*subproc).stats.purged.increase(size);
         }
     }
 
-    if mi_option_is_enabled(mi_option_t::mi_option_purge_decommits) && !_mi_preloading() {
+    if option_is_enabled(OptionId::PurgeDecommits) && !_mi_preloading() {
         // SAFETY: the caller exclusively controls the live reserved range and
         // supplies its exact committed-byte accounting for OS decommit.
         return unsafe { mi_os_decommit_ex(p, size, CommittedBytes::new(size)) }
@@ -815,11 +804,11 @@ unsafe fn mi_os_prim_free_range(
             SubprocPtr::new(_mi_subproc()).map(|subproc| BorrowedSubproc::new(subproc))
         };
         if let Some(subproc) = subproc {
-            let stats = ptr::addr_of_mut!((*subproc.ptr().as_ptr()).stats);
+            let stats = &(*subproc.ptr().as_ptr()).stats;
             if !commit_size.is_zero() {
-                __mi_stat_decrease_mt(ptr::addr_of_mut!((*stats).committed), commit_size.get());
+                stats.committed.decrease(commit_size.get());
             }
-            __mi_stat_decrease_mt(ptr::addr_of_mut!((*stats).reserved), size.get());
+            stats.reserved.decrease(size.get());
         }
     }
 }
@@ -1095,11 +1084,11 @@ unsafe fn mi_os_prim_alloc(
             overcommit: _mi_os_has_overcommit(),
             large_pages: LargePageRequest {
                 explicit_hugetlb: large_page_eligible
-                    && mi_option_is_enabled(mi_option_t::mi_option_allow_large_os_pages),
+                    && option_is_enabled(OptionId::AllowLargeOsPages),
                 transparent_huge_pages: large_page_eligible
-                    && mi_option_is_enabled(mi_option_t::mi_option_allow_thp),
+                    && option_is_enabled(OptionId::AllowThp),
             },
-            os_tag: mi_option_get(mi_option_t::mi_option_os_tag) as i64,
+            os_tag: option_get(OptionId::OsTag),
         };
         let result = pal::alloc(req);
         if let Err(err) = result {
@@ -1113,14 +1102,14 @@ unsafe fn mi_os_prim_alloc(
 
         let subproc = _mi_subproc();
         if !subproc.is_null() {
-            let stats = ptr::addr_of_mut!((*subproc).stats);
-            __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).mmap_calls), 1);
+            let stats = &(*subproc).stats;
+            stats.mmap_calls.increase(1);
             if result.is_ok() {
                 let reserved = ReservedBytes::new(size);
-                __mi_stat_increase_mt(ptr::addr_of_mut!((*stats).reserved), reserved.get());
+                stats.reserved.increase(reserved.get());
                 if commit {
                     let committed = CommittedBytes::new(size);
-                    __mi_stat_increase_mt(ptr::addr_of_mut!((*stats).committed), committed.get());
+                    stats.committed.increase(committed.get());
                 }
             }
         }
@@ -1532,8 +1521,7 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
             unsafe {
                 let subproc = _mi_subproc();
                 if !subproc.is_null() {
-                    let stats = ptr::addr_of_mut!((*subproc).stats);
-                    __mi_stat_decrease_mt(ptr::addr_of_mut!((*stats).committed), dsize);
+                    (*subproc).stats.committed.decrease(dsize);
                 }
             }
         }
@@ -1550,7 +1538,7 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
 pub extern "C" fn _mi_os_numa_node_count() -> i32 {
     let mut count = MI_NUMA_NODE_COUNT.load(Ordering::Acquire);
     if count == 0 {
-        let ncount = mi_option_get(mi_option_t::mi_option_use_numa_nodes);
+        let ncount = option_get(OptionId::UseNumaNodes);
         count = if ncount > 0 && ncount < i32::MAX as _ {
             ncount as usize
         } else {
@@ -1615,6 +1603,7 @@ pub(crate) fn _mi_os_numa_node_typed() -> crate::core_types::NumaNode {
 #[cfg(test)]
 mod tests {
     use core::mem::size_of;
+    use core::ptr;
 
     use super::*;
     use crate::core_types::{InitiallyCommitted, InitiallyZero, Pinned};

@@ -7,7 +7,6 @@ use core::ptr;
 use core::sync::atomic::Ordering;
 
 use crate::core_types::{HeapPtr, SubprocPtr};
-use crate::allocator::stats::{__mi_stat_decrease_mt, __mi_stat_increase_mt};
 
 #[inline(always)]
 unsafe fn heap_next(heap: HeapPtr) -> Option<HeapPtr> {
@@ -50,7 +49,7 @@ pub(super) unsafe fn push_front(subproc: SubprocPtr, heap: HeapPtr) {
         }
 
         subproc.heap_count_cell().fetch_add(1, Ordering::Relaxed);
-        __mi_stat_increase_mt(ptr::addr_of_mut!((*subproc.stats()).heaps), 1);
+        (*subproc.stats()).heaps.increase(1);
     }
 }
 
@@ -60,7 +59,7 @@ pub(super) unsafe fn push_front(subproc: SubprocPtr, heap: HeapPtr) {
 pub(super) unsafe fn remove(subproc: SubprocPtr, heap: HeapPtr) {
     unsafe {
         subproc.heap_count_cell().fetch_sub(1, Ordering::Relaxed);
-        __mi_stat_decrease_mt(ptr::addr_of_mut!((*subproc.stats()).heaps), 1);
+        (*subproc.stats()).heaps.decrease(1);
 
         let _guard = subproc.heaps_lock().lock();
         let next = heap_next(heap);

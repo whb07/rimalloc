@@ -21,7 +21,6 @@ use crate::allocator::alloc::_mi_page_malloc_zero_typed;
 use crate::allocator::init::_mi_is_heap_main;
 use crate::allocator::os::{_mi_os_commit, _mi_os_good_alloc_size, _mi_os_page_size_typed};
 use crate::allocator::page_map::_mi_ptr_page;
-use crate::allocator::stats::{__mi_stat_counter_increase, __mi_stat_increase};
 use crate::allocator::thread_heap::{_mi_theap_heap, _mi_theap_random_next, mi_theap_is_initialized};
 use crate::internal::{_mi_align_up, _mi_wsize_from_size, MI_SECURE};
 use crate::types::freelist_wrappers::mi_page_set_keys;
@@ -434,7 +433,7 @@ pub(crate) unsafe fn _mi_page_retire_internal(
         unsafe {
             let theap = mi_page_theap(retired_raw);
             if MI_STAT > 0 {
-                __mi_stat_counter_increase(ptr::addr_of_mut!((*theap).stats.pages_retire), 1);
+                (*theap).stats.pages_retire.increase(1);
             }
             let block_size = retired_page.block_size();
             mi_page_set_retire_expire(
@@ -886,9 +885,7 @@ unsafe fn mi_page_extend_free_typed(
     if MI_STAT > 0 {
         // SAFETY: the caller exclusively owns this live current-thread heap's statistics. Preserve
         // the pages-extended counter update before any free-list or capacity publication.
-        unsafe {
-            __mi_stat_counter_increase(ptr::addr_of_mut!((*theap).stats.pages_extended), 1);
-        }
+        unsafe { (*theap).stats.pages_extended.increase(1) };
     }
 
     if extend < MI_MIN_SLICES || MI_SECURE < 2 {
@@ -913,10 +910,10 @@ unsafe fn mi_page_extend_free_typed(
         // SAFETY: capacity publication is complete and the caller still exclusively owns the live
         // heap statistics. Preserve the page-committed byte update after capacity.
         unsafe {
-            __mi_stat_increase(
-                ptr::addr_of_mut!((*theap).stats.page_committed),
-                crate::core_types::CommittedBytes::new(extend * bsize).get(),
-            );
+            (*theap)
+                .stats
+                .page_committed
+                .increase(crate::core_types::CommittedBytes::new(extend * bsize).get());
         }
     }
 
@@ -1673,11 +1670,8 @@ unsafe fn mi_page_queue_find_free_ex_active(
     // SAFETY: the caller exclusively owns this live heap's local search statistics. Preserve the
     // page-search total update before the search-count update in one coherent accounting epoch.
     unsafe {
-        __mi_stat_counter_increase(
-            ptr::addr_of_mut!((*theap_raw).stats.page_searches),
-            count.get(),
-        );
-        __mi_stat_counter_increase(ptr::addr_of_mut!((*theap_raw).stats.page_searches_count), 1);
+        (*theap_raw).stats.page_searches.increase(count.get());
+        (*theap_raw).stats.page_searches_count.increase(1);
     }
 
     if !page_candidate.is_null() {
@@ -1895,11 +1889,8 @@ unsafe fn mi_huge_page_alloc_typed(
         // returned page metadata stable. Preserve the second block-size read and bytes update before
         // the count update in one coherent statistics epoch.
         unsafe {
-            __mi_stat_increase(
-                ptr::addr_of_mut!((*theap).stats.malloc_huge),
-                mi_page_block_size(page),
-            );
-            __mi_stat_counter_increase(ptr::addr_of_mut!((*theap).stats.malloc_huge_count), 1);
+            (*theap).stats.malloc_huge.increase(mi_page_block_size(page));
+            (*theap).stats.malloc_huge_count.increase(1);
         }
     }
     active.try_available().ok()

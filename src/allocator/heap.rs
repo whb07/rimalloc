@@ -12,7 +12,6 @@ use crate::allocator::init::{
 };
 use crate::allocator::options::{_mi_error_message_fmt, _mi_warning_message_fmt};
 use crate::allocator::page_map::_mi_safe_ptr_page;
-use crate::allocator::stats::{_mi_stats_merge_into, mi_stats_header_init};
 use crate::allocator::thread_heap::{_mi_theap_create, _mi_theap_free};
 use crate::allocator::threadlocal::{
     _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get,
@@ -23,7 +22,6 @@ use crate::internal::atomic::AllocLock;
 use crate::core_types::MainHeap;
 use crate::core_types::{Errno, HeapPtr, OwnedHeap, SubprocPtr};
 use crate::allocator::init::_mi_is_heap_main;
-use crate::allocator::stats::__mi_stat_counter_increase_mt;
 use crate::allocator::alloc::mi_heap_zalloc;
 use crate::allocator::free::mi_free;
 use crate::pal;
@@ -75,7 +73,6 @@ pub unsafe extern "C" fn mi_heap_new() -> *mut mi_heap_t {
                 .fetch_add(1, Ordering::Relaxed),
         )
         .get();
-        mi_stats_header_init(ptr::addr_of_mut!((*heap).stats));
         ptr::addr_of_mut!((*heap).theaps_lock).write(AllocLock::new());
         ptr::addr_of_mut!((*heap).os_abandoned_pages_lock).write(AllocLock::new());
         ptr::addr_of_mut!((*heap).arena_pages_lock).write(AllocLock::new());
@@ -139,7 +136,7 @@ unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
         // SAFETY: the exclusive teardown epoch keeps the heap's atomic wait
         // counter live; this update occurs after releasing the list lock.
         unsafe {
-            __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*heap).stats.heaps_delete_wait), 1);
+            (*heap).stats.heaps_delete_wait.increase(1);
         }
         // SAFETY: allocator process initialization is complete; the primitive
         // yield retains and dereferences none of the heap/list pointers.
@@ -187,10 +184,7 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
     // mutation began. The live main heap remains the destination for the
     // destructive source-stat merge.
     unsafe {
-        _mi_stats_merge_into(
-            ptr::addr_of_mut!((*mi_heap_main()).stats),
-            ptr::addr_of_mut!((*heap_raw).stats),
-        );
+        (*mi_heap_main()).stats.merge_atomic(&(*heap_raw).stats);
     }
 
     // SAFETY: the heap is now drained, merged, and unlinked. Its TLS key and
@@ -572,7 +566,7 @@ mod regression_tests {
             .unwrap();
         }
         let (stats_abandoned, bin_abandoned_sum) = unsafe {
-            let stats_abandoned = (*heap).stats.pages_abandoned.current;
+            let stats_abandoned = (*heap).stats.pages_abandoned.current();
             let bin_abandoned_sum: usize = (*heap)
                 .abandoned_count
                 .iter()

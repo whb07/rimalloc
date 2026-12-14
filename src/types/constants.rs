@@ -2,11 +2,10 @@
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
-use core::ffi::c_long;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize};
 
-use crate::allocator::stats::mi_stats_t;
+use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::mi_lock_t;
 use crate::internal::MI_DEBUG;
 use crate::internal::random::RandomCtx;
@@ -116,20 +115,6 @@ pub const MI_PADDING_WSIZE: usize = if MI_PADDING_SIZE == 0 {
     MI_PADDING_SIZE.div_ceil(core::mem::size_of::<*const c_void>())
 };
 
-#[cfg(mi_os_process)]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_process_info_t {
-    pub elapsed: mi_msecs_t,
-    pub utime: mi_msecs_t,
-    pub stime: mi_msecs_t,
-    pub current_rss: usize,
-    pub peak_rss: usize,
-    pub current_commit: usize,
-    pub peak_commit: usize,
-    pub page_faults: usize,
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct mi_page_queue_t {
@@ -177,7 +162,7 @@ pub struct mi_subproc_s {
     pub heap_count: AtomicUsize,
     pub heap_total_count: AtomicUsize,
     pub memid: crate::types::MemId,
-    pub stats: mi_stats_t,
+    pub stats: AtomicStats,
 }
 
 pub type mi_subproc_t = mi_subproc_s;
@@ -229,7 +214,7 @@ pub struct mi_heap_s {
     pub os_abandoned_pages_lock: mi_lock_t,
     pub arena_pages: [AtomicPtr<c_void>; MI_MAX_ARENAS],
     pub arena_pages_lock: mi_lock_t,
-    pub stats: mi_stats_t,
+    pub stats: AtomicStats,
 }
 
 pub type mi_heap_t = mi_heap_s;
@@ -276,13 +261,13 @@ pub struct mi_theap_s {
     pub page_retired_min: usize,
     pub page_retired_max: usize,
     pub pages_full_size: usize,
-    pub generic_count: c_long,
-    pub generic_collect_count: c_long,
+    pub generic_count: i64,
+    pub generic_collect_count: i64,
     pub tnext: *mut mi_theap_t,
     pub tprev: *mut mi_theap_t,
     pub hnext: *mut mi_theap_t,
     pub hprev: *mut mi_theap_t,
-    pub page_full_retain: c_long,
+    pub page_full_retain: i64,
     pub allow_page_reclaim: bool,
     pub allow_page_abandon: bool,
     #[cfg(feature = "guarded")]
@@ -296,7 +281,7 @@ pub struct mi_theap_s {
     pub pages_free_direct: [*mut mi_page_t; MI_PAGES_DIRECT],
     pub pages: [mi_page_queue_t; MI_BIN_COUNT],
     pub memid: crate::types::MemId,
-    pub stats: mi_stats_t,
+    pub stats: LocalStats,
 }
 
 unsafe impl Sync for mi_theap_s {}
@@ -313,27 +298,6 @@ pub struct mi_tls_slot_t {
 pub struct mi_thread_locals_t {
     pub count: usize,
     pub slots: [mi_tls_slot_t; 1],
-}
-
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum mi_option_init_e {
-    #[default]
-    MI_OPTION_UNINIT = 0,
-    MI_OPTION_DEFAULTED = 1,
-    MI_OPTION_INITIALIZED = 2,
-}
-
-pub type mi_option_init_t = mi_option_init_e;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct mi_option_desc_t {
-    pub value: c_long,
-    pub init: mi_option_init_t,
-    pub option: crate::allocator::options::mi_option_t,
-    pub name: *const c_char,
-    pub legacy_name: *const c_char,
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use crate::allocator::arena::{
     _mi_arenas_page_free_internal, _mi_arenas_page_try_reabandon_to_mapped_arena,
     _mi_arenas_page_unabandon_internal,
 };
-use crate::allocator::options::{_mi_error_message_fmt, mi_option_is_enabled, mi_option_t};
+use crate::allocator::options::{_mi_error_message_fmt, OptionId, option_is_enabled};
 use crate::allocator::page::{
     _mi_page_retire_internal, _mi_page_unfull_internal, _mi_theap_page_reclaim,
     MI_MEDIUM_MAX_OBJ_SIZE, mi_bin_from_usable, mi_page_is_abandoned, mi_page_is_huge,
@@ -21,7 +21,6 @@ use crate::core_types::Errno;
 use crate::allocator::os::_mi_os_page_size_typed;
 use crate::allocator::page::{mi_block_ptr_is_guarded, mi_page_all_free, mi_page_block_size, mi_page_has_interior_pointers, mi_page_is_abandoned_mapped, mi_page_is_full, mi_page_is_mostly_used, mi_page_is_owned, mi_page_is_singleton, mi_page_queue, mi_page_start, mi_page_thread_free, mi_page_usable_block_size};
 use crate::allocator::page_map::{_mi_ptr_page, _mi_safe_ptr_page_registered};
-use crate::allocator::stats::{__mi_stat_counter_increase, __mi_stat_decrease};
 use crate::allocator::thread_heap::mi_theap_is_initialized;
 use crate::internal::{MI_DEBUG, MI_GUARDED, MI_SECURE, MI_TRACK_ENABLED};
 use crate::types::{MI_LARGE_MAX_OBJ_SIZE, MI_MiB};
@@ -446,26 +445,14 @@ pub unsafe fn mi_stat_free(page: *const mi_page_t, block: *const mi_block_t) {
 
     let bsize = unsafe { mi_page_usable_block_size(page) };
     if bsize.get() <= MI_LARGE_MAX_OBJ_SIZE {
-        unsafe {
-            __mi_stat_decrease(ptr::addr_of_mut!((*theap).stats.malloc_normal), bsize.get());
-        }
+        unsafe { (*theap).stats.malloc_normal.decrease(bsize.get()) };
         if crate::types::MI_STAT > 1 {
             let bin = mi_bin_from_usable(bsize);
-            unsafe {
-                __mi_stat_decrease(
-                    ptr::addr_of_mut!((*theap).stats.malloc_bins[bin.as_usize()]),
-                    1,
-                );
-            }
+            unsafe { (*theap).stats.malloc_bins[bin.as_usize()].decrease(1) };
         }
     } else {
         let page_block_size = unsafe { mi_page_block_size(page) };
-        unsafe {
-            __mi_stat_decrease(
-                ptr::addr_of_mut!((*theap).stats.malloc_huge),
-                page_block_size,
-            );
-        }
+        unsafe { (*theap).stats.malloc_huge.decrease(page_block_size) };
     }
 }
 
@@ -894,7 +881,7 @@ pub(crate) unsafe fn mi_validate_pointer(
 
     if (MI_DEBUG != 0 || cfg!(feature = "secure"))
         && ((p as usize) & (MI_INTPTR_SIZE - 1)) != 0
-        && !mi_option_is_enabled(mi_option_t::mi_option_guarded_precise)
+        && !option_is_enabled(OptionId::GuardedPrecise)
     {
         // SAFETY: this diagnostic branch is the first access to `msg`; the
         // caller keeps its NUL-terminated bytes live, and the synchronous error
@@ -1570,22 +1557,22 @@ mod tests {
     }
 
     struct ShowErrorsGuard {
-        previous: core::ffi::c_long,
+        previous: i64,
     }
 
     impl ShowErrorsGuard {
         fn disabled() -> Self {
-            let option = crate::allocator::options::mi_option_t::mi_option_show_errors;
-            let previous = crate::allocator::options::mi_option_get(option);
-            crate::allocator::options::mi_option_set(option, 0);
+            let option = crate::allocator::options::OptionId::ShowErrors;
+            let previous = crate::allocator::options::option_get(option);
+            crate::allocator::options::option_set(option, 0);
             Self { previous }
         }
     }
 
     impl Drop for ShowErrorsGuard {
         fn drop(&mut self) {
-            crate::allocator::options::mi_option_set(
-                crate::allocator::options::mi_option_t::mi_option_show_errors,
+            crate::allocator::options::option_set(
+                crate::allocator::options::OptionId::ShowErrors,
                 self.previous,
             );
         }

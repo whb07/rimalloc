@@ -1,40 +1,23 @@
-//! Statistics
+//! Process, heap, and thread-local allocator statistics.
 
-#![allow(non_camel_case_types, non_upper_case_globals)]
-
-use core::{mem::size_of, ptr};
+use core::mem::size_of;
+use core::ptr;
 
 #[cfg(mi_os_process)]
 use crate::allocator::init::mi_heap_main;
 use crate::allocator::init::{_mi_heap_theap_peek, mi_visit_heaps};
-#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-use crate::core_types::{BorrowedHeap, HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
 use crate::allocator::thread_heap::mi_theap_is_initialized;
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
+use crate::core_types::{BorrowedHeap, HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
+#[cfg(mi_os_process)]
 use crate::types::mi_heap_t;
 
-pub const MI_STAT_VERSION: usize = 5;
 pub const MI_BIN_HUGE: usize = 73;
 pub const MI_LARGE_MAX_OBJ_WSIZE: usize = 8192 * size_of::<usize>();
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_stat_count_t {
-    pub total: i64,
-    pub peak: i64,
-    pub current: i64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_stat_counter_t {
-    pub total: i64,
-}
-
-/// Upstream `MI_STAT_FIELDS()` X-macro: invokes `$callback!` once with every scalar statistic of
-/// `mi_stats_t` in declaration order, each tagged `count` (`mi_stat_count_t`) or `counter`
-/// (`mi_stat_counter_t`).
-macro_rules! mi_stat_fields {
+/// Single source of truth for every scalar statistic field, tagged `count`
+/// (current/peak/total) or `counter` (monotonic total).
+macro_rules! for_each_stat_field {
     ($callback:ident) => {
         $callback! {
             count pages,
@@ -72,165 +55,74 @@ macro_rules! mi_stat_fields {
         }
     };
 }
-pub(crate) use mi_stat_fields;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct mi_stats_t {
-    pub size: usize,
-    pub version: usize,
-
-    pub pages: mi_stat_count_t,
-    pub reserved: mi_stat_count_t,
-    pub committed: mi_stat_count_t,
-    pub reset: mi_stat_counter_t,
-    pub purged: mi_stat_counter_t,
-    pub page_committed: mi_stat_count_t,
-    pub pages_abandoned: mi_stat_count_t,
-    pub threads: mi_stat_count_t,
-    pub malloc_normal: mi_stat_count_t,
-    pub malloc_huge: mi_stat_count_t,
-    pub malloc_requested: mi_stat_count_t,
-
-    pub mmap_calls: mi_stat_counter_t,
-    pub commit_calls: mi_stat_counter_t,
-    pub reset_calls: mi_stat_counter_t,
-    pub purge_calls: mi_stat_counter_t,
-    pub arena_count: mi_stat_counter_t,
-    pub malloc_normal_count: mi_stat_counter_t,
-    pub malloc_huge_count: mi_stat_counter_t,
-    pub malloc_guarded_count: mi_stat_counter_t,
-
-    pub pages_extended: mi_stat_counter_t,
-    pub pages_retire: mi_stat_counter_t,
-    pub page_searches: mi_stat_counter_t,
-    pub page_searches_count: mi_stat_counter_t,
-
-    pub heaps: mi_stat_count_t,
-    pub theaps: mi_stat_count_t,
-    pub pages_reclaim_on_alloc: mi_stat_counter_t,
-    pub pages_reclaim_on_free: mi_stat_counter_t,
-    pub pages_reabandon_full: mi_stat_counter_t,
-    pub heaps_delete_wait: mi_stat_counter_t,
-
-    pub malloc_bins: [mi_stat_count_t; MI_BIN_HUGE + 1],
-    pub page_bins: [mi_stat_count_t; MI_BIN_HUGE + 1],
-}
-
-// The hand-written `mi_stats_t` must declare exactly the `mi_stat_fields!` list, contiguously and
-// in the same order (the field set and kinds are also checked by the `MI_STATS_NULL` literal).
-macro_rules! assert_stat_fields_layout {
-    ($($kind:ident $field:ident,)*) => {
-        const _: () = {
-            let mut offset = core::mem::offset_of!(mi_stats_t, version) + size_of::<usize>();
-            $(
-                assert!(core::mem::offset_of!(mi_stats_t, $field) == offset);
-                offset += assert_stat_fields_layout!(@ $kind);
-            )*
-            assert!(offset == core::mem::offset_of!(mi_stats_t, malloc_bins));
-        };
-    };
-    (@ count) => { size_of::<mi_stat_count_t>() };
-    (@ counter) => { size_of::<mi_stat_counter_t>() };
-}
-mi_stat_fields!(assert_stat_fields_layout);
-
-impl Default for mi_stats_t {
-    fn default() -> Self {
-        // SAFETY: `mi_stats_t` is plain old data; all-zero bytes are valid for every field.
-        unsafe { core::mem::zeroed() }
-    }
-}
 
 mod counters;
 mod process;
 #[cfg(mi_os_process)]
 mod render;
 
+pub(crate) use counters::{AtomicStats, LocalStats};
 #[cfg(mi_os_process)]
-use crate::allocator::init::MI_STATS_NULL;
-pub(crate) use counters::{
-    __mi_stat_adjust_decrease, __mi_stat_adjust_decrease_mt, __mi_stat_adjust_increase_mt,
-    __mi_stat_counter_increase, __mi_stat_counter_increase_mt, __mi_stat_decrease,
-    __mi_stat_decrease_mt, __mi_stat_increase, __mi_stat_increase_mt, _mi_stats_merge_into,
-};
-#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-use counters::{mi_stats_add, mi_stats_copy};
-pub use counters::mi_stats_header_init;
-#[cfg(feature = "bench-diagnostics")]
-pub(crate) use counters::mi_stats_init;
+pub(crate) use counters::{StatCount, StatCounter};
 pub(crate) use process::_mi_clock_now;
 #[cfg(mi_os_process)]
 pub(crate) use process::_mi_stats_init;
 #[cfg(mi_os_process)]
-use render::_mi_stats_print;
+use render::stats_print;
 
 #[cfg(feature = "bench-diagnostics")]
-pub extern "C" fn mi_stats_get_bin_size(bin: usize) -> usize {
+pub(crate) fn stats_get_bin_size(bin: usize) -> usize {
     counters::stats_get_bin_size(bin)
 }
 
 /// # Safety
 /// `theap` must remain a live initialized current-thread local thread heap with a live associated
-/// heap. Its local statistics must be exclusively accessible, the heap destination statistics must
-/// remain atomic-compatible, and neither allocation nor their association may be torn down during
-/// the destructive merge. Protocol atomic updates to the heap destination are permitted.
+/// heap. Its local statistics must be exclusively accessible, and neither allocation nor their
+/// association may be torn down during the merge.
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-unsafe fn mi_stats_merge_local_theap_to_heap(theap: ThreadHeapLocal) -> *const mi_stats_t {
+unsafe fn merge_local_theap_to_heap<'a>(theap: ThreadHeapLocal) -> Option<&'a AtomicStats> {
     // SAFETY: the contract keeps the provided current-local thread heap and its association live.
     let Some(heap) = (unsafe { theap.ptr().heap() }) else {
         crate::internal::mi_assert_internal!(false);
-        return core::ptr::null();
+        return None;
     };
-    // SAFETY: the local witness provides exclusive readable/writable source statistics.
-    let stats = unsafe { ptr::addr_of_mut!((*theap.ptr().as_ptr()).stats) };
-    // SAFETY: the associated heap remains live with atomic-compatible destination statistics.
-    let heap_stats = unsafe { ptr::addr_of_mut!((*heap.as_ptr()).stats) };
-    // SAFETY: the source is exclusively owned by this thread; the destination remains live and all
-    // concurrent destination access uses the atomic statistics protocol.
-    unsafe { _mi_stats_merge_into(heap_stats, stats) };
-    heap_stats.cast_const()
+    // SAFETY: the local witness provides exclusive mutable access to thread-heap stats, and the
+    // associated heap remains live with interior-mutable `AtomicStats`.
+    let local_stats = unsafe { &mut *ptr::addr_of_mut!((*theap.ptr().as_ptr()).stats) };
+    let heap_stats = unsafe { &*ptr::addr_of!((*heap.as_ptr()).stats) };
+    heap_stats.merge_local(local_stats);
+    Some(heap_stats)
 }
 
 /// # Safety
 /// `heap` must remain live and initialized without teardown or reassociation. If it has a local
 /// thread heap, that thread heap must be current-thread owned and exclusively accessible for its
-/// destructive stats merge. Heap statistics must remain atomic-compatible; protocol atomic updates
-/// are permitted.
+/// stats merge.
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-unsafe fn mi_heap_get_stats_borrowed(heap: BorrowedHeap) -> *const mi_stats_t {
+unsafe fn heap_stats_borrowed<'a>(heap: BorrowedHeap) -> Option<&'a AtomicStats> {
     let heap = heap.ptr();
     // SAFETY: reading current-thread initialization state does not access the borrowed heap.
     if !unsafe { crate::allocator::init::_mi_thread_is_initialized() } {
-        // SAFETY: the borrowed heap remains live; raw projection avoids a shared reference to its
-        // concurrently atomically updated statistics.
-        return unsafe { ptr::addr_of!((*heap.as_ptr()).stats) };
+        // SAFETY: `heap` remains live for `'a`; `AtomicStats` permits shared concurrent reads.
+        return Some(unsafe { &*ptr::addr_of!((*heap.as_ptr()).stats) });
     }
     // SAFETY: the borrowed live heap remains associated while its current-thread theap is queried.
     let theap = unsafe { _mi_heap_theap_peek(heap.as_ptr()) };
     if theap.is_null() {
-        // SAFETY: the borrowed heap remains live; raw projection avoids a shared reference to its
-        // concurrently atomically updated statistics.
-        unsafe { ptr::addr_of!((*heap.as_ptr()).stats) }
+        Some(unsafe { &*ptr::addr_of!((*heap.as_ptr()).stats) })
     } else {
-        // SAFETY: `_mi_heap_theap_peek` returned this current thread's live
-        // local thread heap for the borrowed heap.
+        // SAFETY: `_mi_heap_theap_peek` returned this current thread's live local thread heap.
         let theap = unsafe { ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap)) };
-        // SAFETY: the current-local witness keeps the thread-heap source exclusive, while the
-        // borrowed associated heap and its atomic-compatible destination remain live.
-        unsafe { mi_stats_merge_local_theap_to_heap(theap) }
+        unsafe { merge_local_theap_to_heap(theap) }
     }
 }
 
 /// # Safety
 /// `heap` must be null or identify a live initialized heap with a live associated subprocess.
-/// The heap stats source must be exclusively available: no counter updates, other merge/reset, or
-/// teardown may race the destructive merge and zeroing. Concurrent access to the subprocess
-/// destination is permitted only through the atomic stats protocol.
 #[cfg(mi_os_process)]
-pub unsafe extern "C" fn mi_heap_stats_merge_to_subproc(heap: *mut mi_heap_t) {
+pub(crate) unsafe fn mi_heap_stats_merge_to_subproc(heap: *mut mi_heap_t) {
     let heap = if heap.is_null() {
-        // SAFETY: the runtime keeps the initialized main heap live for this destructive merge.
+        // SAFETY: the runtime keeps the initialized main heap live.
         unsafe { HeapPtr::new_unchecked(mi_heap_main()) }
     } else {
         // SAFETY: the caller supplies the non-null live initialized heap.
@@ -241,38 +133,29 @@ pub unsafe extern "C" fn mi_heap_stats_merge_to_subproc(heap: *mut mi_heap_t) {
         crate::internal::mi_assert_internal!(false);
         return;
     };
-    // SAFETY: the caller keeps the source heap stats exclusively available for
-    // destructive merge and the matching subprocess destination live.
+    // SAFETY: both subprocess and heap remain live; `AtomicStats::merge_atomic` uses atomic ops.
     unsafe {
-        _mi_stats_merge_into(
-            subproc.stats(),
-            BorrowedHeap::new_unchecked(heap).ptr().stats(),
-        )
-    };
+        (*subproc.stats()).merge_atomic(&*heap.stats());
+    }
 }
 
-/// # Safety
-/// `subproc_id` must identify a live initialized subprocess whose registry, heaps, and stats remain
-/// allocated during synchronous traversal; registry teardown must not race this call. `stats` must
-/// point to a live, aligned, exclusively writable initialized `mi_stats_t` that does not overlap a
-/// source stats object. Protocol atomic counter updates are permitted.
+/// Captures a complete process-wide statistics snapshot across the main
+/// subprocess and all live heaps (merging the calling thread's local counters).
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-pub(crate) unsafe fn mi_subproc_stats_get(stats: *mut mi_stats_t) -> bool {
-    if stats.is_null() {
-        return false;
-    }
+pub(crate) fn subproc_stats_snapshot() -> LocalStats {
     let subproc = crate::allocator::init::_mi_subproc();
+    // SAFETY: `_mi_subproc()` returns the live process-main subprocess; `AtomicStats` supports
+    // concurrent relaxed snapshots.
+    let mut stats = unsafe { (*subproc).stats.snapshot() };
     unsafe {
-        if !mi_stats_copy(stats, ptr::addr_of!((*subproc).stats)) {
-            return false;
-        }
         mi_visit_heaps(|heap| {
-            let heap_stats = mi_heap_get_stats_borrowed(BorrowedHeap::new_unchecked(heap));
-            mi_stats_add(stats, heap_stats);
+            if let Some(heap_stats) = heap_stats_borrowed(BorrowedHeap::new_unchecked(heap)) {
+                stats.add_atomic(heap_stats);
+            }
             true
         });
     }
-    true
+    stats
 }
 
 /// Lightweight scalar summary of process-wide allocator statistics.
@@ -326,41 +209,30 @@ impl MiStatsSummary {
     }
 
     #[inline]
-    unsafe fn load_i64_relaxed(ptr: *const i64) -> i64 {
-        unsafe { crate::internal::atomic::mi_atomic_loadi64_relaxed(ptr) }
-    }
-
-    #[inline]
-    unsafe fn snapshot_from(src: *const mi_stats_t) -> Self {
-        unsafe {
-            Self {
-                reserved_current: Self::load_i64_relaxed(ptr::addr_of!((*src).reserved.current)),
-                reserved_peak: Self::load_i64_relaxed(ptr::addr_of!((*src).reserved.peak)),
-                committed_current: Self::load_i64_relaxed(ptr::addr_of!((*src).committed.current)),
-                committed_peak: Self::load_i64_relaxed(ptr::addr_of!((*src).committed.peak)),
-                pages_current: Self::load_i64_relaxed(ptr::addr_of!((*src).pages.current)),
-                pages_abandoned_current: Self::load_i64_relaxed(ptr::addr_of!(
-                    (*src).pages_abandoned.current
-                )),
-                arena_count_total: Self::load_i64_relaxed(ptr::addr_of!((*src).arena_count.total)),
-                threads_current: Self::load_i64_relaxed(ptr::addr_of!((*src).threads.current)),
-            }
+    fn from_atomic(src: &AtomicStats) -> Self {
+        Self {
+            reserved_current: src.reserved.current(),
+            reserved_peak: src.reserved.peak(),
+            committed_current: src.committed.current(),
+            committed_peak: src.committed.peak(),
+            pages_current: src.pages.current(),
+            pages_abandoned_current: src.pages_abandoned.current(),
+            arena_count_total: src.arena_count.total(),
+            threads_current: src.threads.current(),
         }
     }
 
     #[inline]
-    unsafe fn local_from(src: *const mi_stats_t) -> Self {
-        unsafe {
-            Self {
-                reserved_current: (*src).reserved.current,
-                reserved_peak: (*src).reserved.peak,
-                committed_current: (*src).committed.current,
-                committed_peak: (*src).committed.peak,
-                pages_current: (*src).pages.current,
-                pages_abandoned_current: (*src).pages_abandoned.current,
-                arena_count_total: (*src).arena_count.total,
-                threads_current: (*src).threads.current,
-            }
+    fn from_local(src: &LocalStats) -> Self {
+        Self {
+            reserved_current: src.reserved.current,
+            reserved_peak: src.reserved.peak,
+            committed_current: src.committed.current,
+            committed_peak: src.committed.peak,
+            pages_current: src.pages.current,
+            pages_abandoned_current: src.pages_abandoned.current,
+            arena_count_total: src.arena_count.total,
+            threads_current: src.threads.current,
         }
     }
 }
@@ -372,9 +244,8 @@ pub(crate) fn mi_stats_summary_get() -> Option<MiStatsSummary> {
     if subproc.is_null() {
         return None;
     }
-    // SAFETY: `subproc` is the live main subprocess; its stats fields use the
-    // atomic statistics protocol.
-    let mut summary = unsafe { MiStatsSummary::snapshot_from(ptr::addr_of!((*subproc).stats)) };
+    // SAFETY: `subproc` is the live main subprocess; `AtomicStats` supports shared reads.
+    let mut summary = MiStatsSummary::from_atomic(unsafe { &*ptr::addr_of!((*subproc).stats) });
     // Whether the calling thread has unflushed statistics of its own to add.
     // This never initializes the thread.
     let thread_initialized = unsafe { crate::allocator::init::_mi_thread_is_initialized() };
@@ -382,13 +253,12 @@ pub(crate) fn mi_stats_summary_get() -> Option<MiStatsSummary> {
         mi_visit_heaps(|heap| {
             let heap = heap.as_ptr();
             // SAFETY: the walk keeps `heap` live; its counters are read atomically.
-            let heap_stats = ptr::addr_of!((*heap).stats);
-            summary.merge(MiStatsSummary::snapshot_from(heap_stats));
+            summary.merge(MiStatsSummary::from_atomic(&*ptr::addr_of!((*heap).stats)));
             if thread_initialized {
                 let theap = _mi_heap_theap_peek(heap.cast_const());
                 if mi_theap_is_initialized(theap) {
                     // SAFETY: `theap` belongs exclusively to the calling thread.
-                    summary.merge(MiStatsSummary::local_from(ptr::addr_of!((*theap).stats)));
+                    summary.merge(MiStatsSummary::from_local(&*ptr::addr_of!((*theap).stats)));
                 }
             }
             true
@@ -404,15 +274,8 @@ pub(crate) fn mi_stats_summary_get() -> Option<MiStatsSummary> {
 }
 
 /// Prints the statistics of the process to the diagnostic output.
-///
-/// # Safety
-/// Must not race process teardown.
 #[cfg(mi_os_process)]
-pub(crate) unsafe fn mi_subproc_stats_print() {
-    let mut stats = MI_STATS_NULL();
-    unsafe {
-        if mi_subproc_stats_get(ptr::addr_of_mut!(stats)) {
-            _mi_stats_print(&stats);
-        }
-    }
+pub(crate) fn mi_subproc_stats_print() {
+    let stats = subproc_stats_snapshot();
+    stats_print(&stats);
 }

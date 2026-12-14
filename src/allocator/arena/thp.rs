@@ -41,8 +41,8 @@ pub(super) unsafe fn mi_arena_thp_pages_added(subproc: SubprocPtr, bytes: usize)
             let arena = mi_arena_from_index_typed(subproc, index);
             if let Some(arena_ptr) = core::ptr::NonNull::new(arena.cast::<u8>()) {
                 let slices = (*arena).slice_count;
-                let allow_thp = crate::allocator::options::mi_option_is_enabled(
-                    crate::allocator::options::mi_option_t::mi_option_allow_thp,
+                let allow_thp = crate::allocator::options::option_is_enabled(
+                    crate::allocator::options::OptionId::AllowThp,
                 );
                 crate::pal::thp_enable(arena_ptr, mi_size_of_slices(slices), allow_thp);
             }

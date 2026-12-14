@@ -1,526 +1,382 @@
-//! Statistics counter initialization, mutation, and aggregation.
+//! Local and atomic statistics counters, generated from a single field list.
 
-use core::{mem::size_of, ptr};
+use core::ptr;
+use core::sync::atomic::{AtomicI64, Ordering};
 
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
 use crate::allocator::page::_mi_bin_size;
-use crate::pal::memset_fast;
-use crate::internal::atomic::{
-    mi_atomic_addi64_relaxed, mi_atomic_loadi64_relaxed, mi_atomic_maxi64_relaxed,
-};
-use crate::types::{MI_STAT, StatsBin};
+use crate::types::MI_STAT;
+#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
+use crate::types::StatsBin;
 
-use super::{MI_BIN_HUGE, MI_STAT_VERSION, mi_stat_count_t, mi_stat_counter_t, mi_stats_t};
+use super::MI_BIN_HUGE;
 
-/// # Safety
-/// - Pointer validity: `stats` must be non-null, properly aligned for
-///   `mi_stats_t`, and valid for writes to `size` and `version`.
-/// - Lifetime: `stats` must remain live for the duration of the call.
-/// - Aliasing: `stats` must be exclusively writable for these header fields;
-///   no concurrent access to `size`/`version` may occur.
-/// - Initialization: storage must be allocated for `mi_stats_t` (may be
-///   uninitialized beyond the header) and writable for `usize` header fields.
-/// - Ownership: caller retains ownership; this function does not allocate or
-///   free.
-/// - Threading: caller must synchronize concurrent access to `stats`; no
-///   internal synchronization is performed.
-/// - Unwind: must not unwind.
-pub unsafe fn mi_stats_header_init(stats: *mut mi_stats_t) {
-    unsafe {
-        (*stats).size = core::mem::size_of::<mi_stats_t>();
-        (*stats).version = MI_STAT_VERSION;
+/// Non-atomic current/peak/total counter for thread-local stats and snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatCount {
+    pub total: i64,
+    pub peak: i64,
+    pub current: i64,
+}
+
+impl StatCount {
+    pub(crate) const ZERO: Self = Self {
+        total: 0,
+        peak: 0,
+        current: 0,
+    };
+
+    #[inline]
+    fn update(&mut self, amount: i64) {
+        if amount == 0 {
+            return;
+        }
+        self.current += amount;
+        if self.current > self.peak {
+            self.peak = self.current;
+        }
+        if amount > 0 {
+            self.total += amount;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn increase(&mut self, amount: usize) {
+        self.update(amount as i64);
+    }
+
+    #[inline]
+    pub(crate) fn decrease(&mut self, amount: usize) {
+        self.update(-(amount as i64));
+    }
+
+    #[inline]
+    pub(crate) fn adjust_decrease(&mut self, amount: usize) {
+        let delta = -(amount as i64);
+        if delta == 0 {
+            return;
+        }
+        self.current += delta;
+        self.total += delta;
+    }
+
+    #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+    #[inline]
+    pub(crate) fn add(&mut self, src: Self) {
+        if src.total != 0 {
+            self.total += src.total;
+        }
+        let prev_current = self.current;
+        self.current = prev_current + src.current;
+        let candidate_peak = prev_current + src.peak;
+        if candidate_peak > self.peak {
+            self.peak = candidate_peak;
+        }
     }
 }
 
-/// # Safety
-/// - Pointer validity: `stats` must be non-null, aligned for `mi_stats_t`,
-///   and valid for `size_of::<mi_stats_t>` bytes.
-/// - Lifetime: `stats` must remain live for the whole call.
-/// - Aliasing: `stats` must be exclusively writable; no other pointer may
-///   access it concurrently.
-/// - Initialization: allocated storage is zeroed before header initialization.
-/// - Ownership: caller retains ownership.
-/// - Threading: caller must prevent concurrent access to `stats`.
-/// - Unwind: must not unwind.
-#[cfg(feature = "bench-diagnostics")]
-pub unsafe fn mi_stats_init(stats: *mut mi_stats_t) {
-    unsafe {
-        ptr::write_bytes(stats, 0, 1);
+/// Non-atomic monotonic counter for thread-local stats and snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatCounter {
+    pub total: i64,
+}
+
+impl StatCounter {
+    pub(crate) const ZERO: Self = Self { total: 0 };
+
+    #[inline]
+    pub(crate) fn increase(&mut self, amount: usize) {
+        self.total += amount as i64;
     }
-    unsafe {
-        mi_stats_header_init(stats);
+
+    #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+    #[inline]
+    pub(crate) fn add(&mut self, src: Self) {
+        if src.total != 0 {
+            self.total += src.total;
+        }
     }
 }
+
+/// Atomic current/peak/total counter for shared subprocess and heap statistics.
+#[derive(Debug)]
+pub(crate) struct AtomicStatCount {
+    total: AtomicI64,
+    peak: AtomicI64,
+    current: AtomicI64,
+}
+
+impl AtomicStatCount {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            total: AtomicI64::new(0),
+            peak: AtomicI64::new(0),
+            current: AtomicI64::new(0),
+        }
+    }
+
+    #[inline]
+    fn update(&self, amount: i64) {
+        if amount == 0 {
+            return;
+        }
+        let prev = self.current.fetch_add(amount, Ordering::Relaxed);
+        let next = prev + amount;
+        if self.peak.load(Ordering::Relaxed) < next {
+            self.peak.fetch_max(next, Ordering::Release);
+        }
+        if amount > 0 {
+            self.total.fetch_add(amount, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn adjust(&self, amount: i64) {
+        if amount == 0 {
+            return;
+        }
+        self.current.fetch_add(amount, Ordering::Relaxed);
+        self.total.fetch_add(amount, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn increase(&self, amount: usize) {
+        self.update(amount as i64);
+    }
+
+    #[inline]
+    pub(crate) fn decrease(&self, amount: usize) {
+        self.update(-(amount as i64));
+    }
+
+    #[inline]
+    pub(crate) fn adjust_increase(&self, amount: usize) {
+        self.adjust(amount as i64);
+    }
+
+    #[inline]
+    pub(crate) fn adjust_decrease(&self, amount: usize) {
+        self.adjust(-(amount as i64));
+    }
+
+    #[inline]
+    pub(crate) fn add(&self, src: StatCount) {
+        if src.total != 0 {
+            self.total.fetch_add(src.total, Ordering::Relaxed);
+        }
+        let prev_current = self.current.fetch_add(src.current, Ordering::Relaxed);
+        let candidate_peak = prev_current + src.peak;
+        if self.peak.load(Ordering::Relaxed) < candidate_peak {
+            self.peak.fetch_max(candidate_peak, Ordering::Release);
+        }
+    }
+
+    #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+    #[inline]
+    pub(crate) fn snapshot(&self) -> StatCount {
+        StatCount {
+            total: self.total.load(Ordering::Relaxed),
+            peak: self.peak.load(Ordering::Relaxed),
+            current: self.current.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take(&self) -> StatCount {
+        StatCount {
+            total: self.total.swap(0, Ordering::Relaxed),
+            peak: self.peak.swap(0, Ordering::Relaxed),
+            current: self.current.swap(0, Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn current(&self) -> i64 {
+        self.current.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn peak(&self) -> i64 {
+        self.peak.load(Ordering::Relaxed)
+    }
+}
+
+/// Atomic monotonic counter for shared subprocess and heap statistics.
+#[derive(Debug)]
+pub(crate) struct AtomicStatCounter {
+    total: AtomicI64,
+}
+
+impl AtomicStatCounter {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            total: AtomicI64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn increase(&self, amount: usize) {
+        self.total.fetch_add(amount as i64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn add(&self, src: StatCounter) {
+        if src.total != 0 {
+            self.total.fetch_add(src.total, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+    #[inline]
+    pub(crate) fn snapshot(&self) -> StatCounter {
+        StatCounter {
+            total: self.total.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take(&self) -> StatCounter {
+        StatCounter {
+            total: self.total.swap(0, Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn total(&self) -> i64 {
+        self.total.load(Ordering::Relaxed)
+    }
+}
+
+macro_rules! define_stats_structs {
+    ($($kind:ident $field:ident,)*) => {
+        /// Thread-local (non-atomic) statistics and snapshot container.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) struct LocalStats {
+            $(pub $field: define_stats_structs!(@local_ty $kind),)*
+            pub malloc_bins: [StatCount; MI_BIN_HUGE + 1],
+            pub page_bins: [StatCount; MI_BIN_HUGE + 1],
+        }
+
+        impl LocalStats {
+            pub(crate) const fn new() -> Self {
+                Self {
+                    $($field: define_stats_structs!(@local_zero $kind),)*
+                    malloc_bins: [StatCount::ZERO; MI_BIN_HUGE + 1],
+                    page_bins: [StatCount::ZERO; MI_BIN_HUGE + 1],
+                }
+            }
+
+            #[inline]
+            pub(crate) fn reset(&mut self) {
+                *self = Self::new();
+            }
+
+            #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+            pub(crate) fn add_atomic(&mut self, src: &AtomicStats) {
+                $(self.$field.add(src.$field.snapshot());)*
+                if MI_STAT > 1 {
+                    for (dst, src) in self.malloc_bins.iter_mut().zip(src.malloc_bins.iter()) {
+                        dst.add(src.snapshot());
+                    }
+                }
+                for (dst, src) in self.page_bins.iter_mut().zip(src.page_bins.iter()) {
+                    dst.add(src.snapshot());
+                }
+            }
+        }
+
+        impl Default for LocalStats {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        /// Shared interior-mutable atomic statistics stored on subprocesses and heaps.
+        #[derive(Debug)]
+        pub(crate) struct AtomicStats {
+            $(pub $field: define_stats_structs!(@atomic_ty $kind),)*
+            pub malloc_bins: [AtomicStatCount; MI_BIN_HUGE + 1],
+            pub page_bins: [AtomicStatCount; MI_BIN_HUGE + 1],
+        }
+
+        impl AtomicStats {
+            pub(crate) const fn new() -> Self {
+                Self {
+                    $($field: define_stats_structs!(@atomic_zero $kind),)*
+                    malloc_bins: [const { AtomicStatCount::new() }; MI_BIN_HUGE + 1],
+                    page_bins: [const { AtomicStatCount::new() }; MI_BIN_HUGE + 1],
+                }
+            }
+
+            #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+            pub(crate) fn snapshot(&self) -> LocalStats {
+                let mut out = LocalStats::new();
+                $(out.$field = self.$field.snapshot();)*
+                for (dst, src) in out.malloc_bins.iter_mut().zip(self.malloc_bins.iter()) {
+                    *dst = src.snapshot();
+                }
+                for (dst, src) in out.page_bins.iter_mut().zip(self.page_bins.iter()) {
+                    *dst = src.snapshot();
+                }
+                out
+            }
+
+            /// Folds `from` into `self` atomically and resets `from` to zero.
+            pub(crate) fn merge_local(&self, from: &mut LocalStats) {
+                $(self.$field.add(from.$field);)*
+                if MI_STAT > 1 {
+                    for (dst, &src) in self.malloc_bins.iter().zip(from.malloc_bins.iter()) {
+                        dst.add(src);
+                    }
+                }
+                for (dst, &src) in self.page_bins.iter().zip(from.page_bins.iter()) {
+                    dst.add(src);
+                }
+                from.reset();
+            }
+
+            /// Drains `from` atomically into `self`, leaving `from` zeroed.
+            pub(crate) fn merge_atomic(&self, from: &AtomicStats) {
+                if ptr::eq(self, from) {
+                    return;
+                }
+                $(self.$field.add(from.$field.take());)*
+                if MI_STAT > 1 {
+                    for (dst, src) in self.malloc_bins.iter().zip(from.malloc_bins.iter()) {
+                        dst.add(src.take());
+                    }
+                }
+                for (dst, src) in self.page_bins.iter().zip(from.page_bins.iter()) {
+                    dst.add(src.take());
+                }
+            }
+        }
+    };
+    (@local_ty count) => { StatCount };
+    (@local_ty counter) => { StatCounter };
+    (@local_zero count) => { StatCount::ZERO };
+    (@local_zero counter) => { StatCounter::ZERO };
+    (@atomic_ty count) => { AtomicStatCount };
+    (@atomic_ty counter) => { AtomicStatCounter };
+    (@atomic_zero count) => { AtomicStatCount::new() };
+    (@atomic_zero counter) => { AtomicStatCounter::new() };
+}
+
+for_each_stat_field!(define_stats_structs);
 
 #[cfg(feature = "bench-diagnostics")]
 pub(super) fn stats_get_bin_size(bin: usize) -> usize {
     u16::try_from(bin)
         .ok()
         .and_then(StatsBin::new)
-        .map_or(0, mi_stats_get_bin_size_typed)
+        .map_or(0, stats_get_bin_size_typed)
 }
 
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-pub(super) fn mi_stats_get_bin_size_typed(bin: StatsBin) -> usize {
+pub(super) fn stats_get_bin_size_typed(bin: StatsBin) -> usize {
     _mi_bin_size(bin.as_usize())
-}
-
-/// # Safety
-/// - Pointer validity: `stat` must be non-null, aligned for
-///   `mi_stat_count_t`, and valid for `current`/`peak`/`total`.
-/// - Lifetime: `stat` must remain live for the call.
-/// - Aliasing: no exclusive reference may alias `stat`; atomic field
-///   projection via `addr_of_mut!` avoids creating `&mut`.
-/// - Initialization: `stat` fields must be initialized atomic-compatible
-///   `i64` storage.
-/// - Ownership: caller retains ownership.
-/// - Threading: every concurrent access to `stat` fields must use the atomic
-///   statistics protocol (relaxed atomics).
-/// - Unwind: must not unwind.
-unsafe fn mi_stat_update_mt(stat: *mut mi_stat_count_t, amount: i64) {
-    if amount == 0 {
-        return;
-    }
-    unsafe {
-        let current = mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).current), amount);
-        mi_atomic_maxi64_relaxed(ptr::addr_of_mut!((*stat).peak), current + amount);
-        if amount > 0 {
-            mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).total), amount);
-        }
-    }
-}
-
-fn mi_stat_update(stat: &mut mi_stat_count_t, amount: i64) {
-    if amount == 0 {
-        return;
-    }
-    stat.current += amount;
-    if stat.current > stat.peak {
-        stat.peak = stat.current;
-    }
-    if amount > 0 {
-        stat.total += amount;
-    }
-}
-
-/// # Safety
-/// - Pointer validity: `stat` must be non-null, aligned for
-///   `mi_stat_counter_t`, and valid for `total`.
-/// - Lifetime: `stat` must remain live for the call.
-/// - Aliasing: no concurrent exclusive access; atomic projection avoids
-///   exclusive alias.
-/// - Initialization: `total` must be atomic-compatible initialized storage.
-/// - Ownership: caller retains ownership.
-/// - Threading: all concurrent access must be atomic (relaxed).
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn __mi_stat_counter_increase_mt(
-    stat: *mut mi_stat_counter_t,
-    amount: usize,
-) {
-    unsafe {
-        mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).total), amount as i64);
-    }
-}
-
-/// # Safety
-/// - Pointer validity: `stat` must be non-null, aligned for
-///   `mi_stat_counter_t`, and valid for `total`.
-/// - Lifetime: `stat` must be live for the call.
-/// - Aliasing: `stat` must be exclusively writable for this non-atomic update.
-/// - Initialization: storage must be initialized.
-/// - Ownership: caller retains ownership.
-/// - Threading: caller must ensure no concurrent access to `stat`.
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn __mi_stat_counter_increase(
-    stat: *mut mi_stat_counter_t,
-    amount: usize,
-) {
-    unsafe {
-        (*stat).total += amount as i64;
-    }
-}
-
-/// # Safety
-/// - Pointer validity: `stat` must be non-null, aligned for
-///   `mi_stat_count_t`, and valid for count fields.
-/// - Lifetime: live for the call.
-/// - Aliasing: atomic projection without exclusive alias.
-/// - Initialization: atomic-compatible fields.
-/// - Ownership: caller retains ownership.
-/// - Threading: all concurrent access must use atomic protocol.
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn __mi_stat_increase_mt(stat: *mut mi_stat_count_t, amount: usize) {
-    unsafe { mi_stat_update_mt(stat, amount as i64) };
-}
-
-/// # Safety
-/// - Pointer validity: `stat` non-null, aligned, writable count storage.
-/// - Lifetime: live for the call.
-/// - Aliasing: exclusive writable.
-/// - Initialization: initialized fields.
-/// - Ownership: caller retains ownership.
-/// - Threading: no concurrent access to `stat`.
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn __mi_stat_increase(stat: *mut mi_stat_count_t, amount: usize) {
-    unsafe { mi_stat_update(&mut *stat, amount as i64) };
-}
-
-/// # Safety
-/// - Pointer validity: `stat` non-null, aligned, atomic-compatible count
-///   storage.
-/// - Lifetime: live for call.
-/// - Aliasing: atomic projection.
-/// - Initialization: atomic-compatible fields.
-/// - Ownership: caller retains ownership.
-/// - Threading: atomic protocol for all concurrent access.
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn __mi_stat_decrease_mt(stat: *mut mi_stat_count_t, amount: usize) {
-    unsafe { mi_stat_update_mt(stat, -(amount as i64)) };
-}
-
-/// # Safety
-/// - Pointer validity: `stat` non-null, aligned, writable.
-/// - Lifetime: live.
-/// - Aliasing: exclusive.
-/// - Initialization: initialized.
-/// - Ownership: retained by caller.
-/// - Threading: no concurrent access.
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn __mi_stat_decrease(stat: *mut mi_stat_count_t, amount: usize) {
-    unsafe { mi_stat_update(&mut *stat, -(amount as i64)) };
-}
-
-/// # Safety
-/// - Pointer validity: `stat` non-null, aligned, atomic-compatible.
-/// - Lifetime: live.
-/// - Aliasing: atomic projection avoids exclusive alias.
-/// - Initialization: atomic-compatible `current`/`total`.
-/// - Ownership: caller retains.
-/// - Threading: atomic protocol.
-/// - Unwind: must not unwind.
-unsafe fn mi_stat_adjust_mt(stat: *mut mi_stat_count_t, amount: i64) {
-    if amount == 0 {
-        return;
-    }
-    unsafe {
-        mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).current), amount);
-        mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).total), amount);
-    }
-}
-
-fn mi_stat_adjust(stat: &mut mi_stat_count_t, amount: i64) {
-    if amount == 0 {
-        return;
-    }
-    stat.current += amount;
-    stat.total += amount;
-}
-
-/// # Safety
-/// - Pointer validity: `stat` must be non-null, aligned for
-///   `mi_stat_count_t`, and valid for `current`/`total`.
-/// - Lifetime: live for the call.
-/// - Aliasing: atomic projection without exclusive alias.
-/// - Initialization: atomic-compatible fields.
-/// - Ownership: caller retains ownership.
-/// - Threading: all concurrent access must use the atomic protocol; this
-///   helper updates `current` and `total` without peak tracking.
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn __mi_stat_adjust_increase_mt(
-    stat: *mut mi_stat_count_t,
-    amount: usize,
-) {
-    unsafe { mi_stat_adjust_mt(stat, amount as i64) };
-}
-
-/// # Safety
-/// - Pointer validity: `stat` non-null, aligned, atomic-compatible count
-///   storage for `current`/`total`.
-/// - Lifetime: live.
-/// - Aliasing: atomic projection.
-/// - Initialization: atomic-compatible fields.
-/// - Ownership: caller retains.
-/// - Threading: atomic protocol.
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn __mi_stat_adjust_decrease_mt(
-    stat: *mut mi_stat_count_t,
-    amount: usize,
-) {
-    unsafe { mi_stat_adjust_mt(stat, -(amount as i64)) };
-}
-
-/// # Safety
-/// - Pointer validity: `stat` non-null, aligned, writable.
-/// - Lifetime: live.
-/// - Aliasing: exclusive.
-/// - Initialization: initialized.
-/// - Ownership: retained.
-/// - Threading: exclusive, no concurrent access.
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn __mi_stat_adjust_decrease(
-    stat: *mut mi_stat_count_t,
-    amount: usize,
-) {
-    unsafe { mi_stat_adjust(&mut *stat, -(amount as i64)) };
-}
-
-/// # Safety
-/// - Pointer validity: `stat` and `src` must be non-null, aligned for
-///   `mi_stat_count_t`, and valid for their fields.
-/// - Lifetime: both pointers must remain live for the call.
-/// - Aliasing: `stat` must be writable and distinct-checked; `src` is read
-///   via `addr_of!` without creating a shared reference.
-/// - Initialization: both counters must be atomic-compatible initialized
-///   storage.
-/// - Ownership: caller retains both; no transfer.
-/// - Threading: every concurrent access to either counter must use the atomic
-///   statistics protocol; loads are relaxed and need not be coherent across
-///   fields.
-/// - Unwind: must not unwind.
-pub(super) unsafe fn mi_stat_count_add_mt(stat: *mut mi_stat_count_t, src: *const mi_stat_count_t) {
-    if ptr::eq(stat.cast_const(), src) {
-        return;
-    }
-    unsafe {
-        let total = mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).total));
-        if total != 0 {
-            mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).total), total);
-        }
-        let current = mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).current));
-        let peak = mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).peak));
-        let prev_current = mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).current), current);
-        mi_atomic_maxi64_relaxed(ptr::addr_of_mut!((*stat).peak), prev_current + peak);
-    }
-}
-
-/// # Safety
-/// - Pointer validity: `stat` and `src` non-null, aligned for
-///   `mi_stat_counter_t`, valid for `total`.
-/// - Lifetime: both live for the call.
-/// - Aliasing: `stat` writable, `src` read via `addr_of!`.
-/// - Initialization: atomic-compatible.
-/// - Ownership: caller retains.
-/// - Threading: atomic protocol for concurrent access.
-/// - Unwind: must not unwind.
-unsafe fn mi_stat_counter_add_mt(stat: *mut mi_stat_counter_t, src: *const mi_stat_counter_t) {
-    if ptr::eq(stat.cast_const(), src) {
-        return;
-    }
-    unsafe {
-        let total = mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).total));
-        if total != 0 {
-            mi_atomic_addi64_relaxed(ptr::addr_of_mut!((*stat).total), total);
-        }
-    }
-}
-
-/// # Safety
-/// - Pointer validity: `stats` and `src` must be null-checked before use;
-///   when non-null they must be valid, aligned `mi_stats_t` storage; `stats`
-///   writable.
-/// - Lifetime: both must remain live for the call.
-/// - Aliasing: `stats` and `src` must not overlap when both non-null; caller
-///   checks self-add.
-/// - Initialization: `mi_stats_t` instances must be initialized header-wise but
-///   counters are atomic-compatible.
-/// - Ownership: caller retains.
-/// - Threading: each counter is either exclusively stable or accessed
-///   concurrently only via atomic stats protocol.
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(super) unsafe extern "C" fn mi_stats_add(stats: *mut mi_stats_t, src: *const mi_stats_t) {
-    if stats.is_null() || src.is_null() || ptr::eq(stats.cast_const(), src) {
-        return;
-    }
-    macro_rules! add_stat_fields {
-        ($($kind:ident $field:ident,)*) => {
-            $(add_stat_fields!(@ $kind $field);)*
-        };
-        (@ count $field:ident) => {
-            unsafe {
-                mi_stat_count_add_mt(
-                    ptr::addr_of_mut!((*stats).$field),
-                    ptr::addr_of!((*src).$field),
-                )
-            }
-        };
-        (@ counter $field:ident) => {
-            unsafe {
-                mi_stat_counter_add_mt(
-                    ptr::addr_of_mut!((*stats).$field),
-                    ptr::addr_of!((*src).$field),
-                )
-            }
-        };
-    }
-    mi_stat_fields!(add_stat_fields);
-
-    if MI_STAT > 1 {
-        let stats_malloc_bins =
-            unsafe { ptr::addr_of_mut!((*stats).malloc_bins).cast::<mi_stat_count_t>() };
-        let src_malloc_bins =
-            unsafe { ptr::addr_of!((*src).malloc_bins).cast::<mi_stat_count_t>() };
-        for i in 0..=MI_BIN_HUGE {
-            let bin = unsafe { StatsBin::new_unchecked(i as u16) };
-            unsafe {
-                mi_stat_count_add_mt(
-                    stats_malloc_bins.add(bin.as_usize()),
-                    src_malloc_bins.add(bin.as_usize()),
-                )
-            };
-        }
-    }
-    let stats_page_bins =
-        unsafe { ptr::addr_of_mut!((*stats).page_bins).cast::<mi_stat_count_t>() };
-    let src_page_bins = unsafe { ptr::addr_of!((*src).page_bins).cast::<mi_stat_count_t>() };
-    for i in 0..=MI_BIN_HUGE {
-        let bin = unsafe { StatsBin::new_unchecked(i as u16) };
-        unsafe {
-            mi_stat_count_add_mt(
-                stats_page_bins.add(bin.as_usize()),
-                src_page_bins.add(bin.as_usize()),
-            )
-        };
-    }
-}
-
-#[cfg(any(
-    test,
-    mi_os_process,
-    feature = "bench-diagnostics"
-))]
-mod snapshot {
-    use core::{mem::size_of, ptr};
-
-    use crate::allocator::init::MI_STATS_NULL;
-    use crate::internal::atomic::mi_atomic_loadi64_relaxed;
-
-    use super::{MI_BIN_HUGE, MI_STAT_VERSION, mi_stat_count_t, mi_stat_counter_t, mi_stats_t};
-
-    /// # Safety
-    /// `stats_to` must be non-null aligned writable `mi_stats_t`; `stats_from`
-    /// may be null or live aligned initialized stats whose counters follow the
-    /// atomic stats protocol.
-    pub(in crate::allocator::stats) unsafe fn mi_stats_copy(
-        stats_to: *mut mi_stats_t,
-        stats_from: *const mi_stats_t,
-    ) -> bool {
-        if stats_to.is_null() {
-            return false;
-        }
-        let (to_size, to_version) = unsafe { ((*stats_to).size, (*stats_to).version) };
-        if to_size != size_of::<mi_stats_t>()
-            || to_version != MI_STAT_VERSION
-            || stats_from.is_null()
-        {
-            return false;
-        }
-        let from_size = unsafe { (*stats_from).size };
-        if from_size != to_size {
-            return false;
-        }
-
-        let snapshot = unsafe { mi_stats_snapshot_atomic(stats_from) };
-        unsafe { ptr::write(stats_to, snapshot) };
-        true
-    }
-
-    /// # Safety
-    /// `stats_from` must be non-null aligned initialized `mi_stats_t` whose
-    /// counters are either exclusively stable or follow the atomic stats protocol.
-    pub(super) unsafe fn mi_stats_snapshot_atomic(stats_from: *const mi_stats_t) -> mi_stats_t {
-        let (from_size, from_version) = unsafe { ((*stats_from).size, (*stats_from).version) };
-        let mut snapshot = MI_STATS_NULL();
-        snapshot.size = from_size;
-        snapshot.version = from_version;
-        macro_rules! snapshot_stat_fields {
-            ($($kind:ident $field:ident,)*) => {
-                $(snapshot_stat_fields!(@ $kind $field);)*
-            };
-            (@ count $field:ident) => {
-                snapshot.$field =
-                    unsafe { mi_stat_count_snapshot(ptr::addr_of!((*stats_from).$field)) };
-            };
-            (@ counter $field:ident) => {
-                snapshot.$field =
-                    unsafe { mi_stat_counter_snapshot(ptr::addr_of!((*stats_from).$field)) };
-            };
-        }
-        mi_stat_fields!(snapshot_stat_fields);
-
-        for i in 0..=MI_BIN_HUGE {
-            unsafe {
-                snapshot.malloc_bins[i] = mi_stat_count_snapshot(
-                    ptr::addr_of!((*stats_from).malloc_bins)
-                        .cast::<mi_stat_count_t>()
-                        .add(i),
-                );
-                snapshot.page_bins[i] = mi_stat_count_snapshot(
-                    ptr::addr_of!((*stats_from).page_bins)
-                        .cast::<mi_stat_count_t>()
-                        .add(i),
-                );
-            }
-        }
-        snapshot
-    }
-
-    unsafe fn mi_stat_count_snapshot(src: *const mi_stat_count_t) -> mi_stat_count_t {
-        unsafe {
-            mi_stat_count_t {
-                total: mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).total)),
-                peak: mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).peak)),
-                current: mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).current)),
-            }
-        }
-    }
-
-    unsafe fn mi_stat_counter_snapshot(src: *const mi_stat_counter_t) -> mi_stat_counter_t {
-        mi_stat_counter_t {
-            total: unsafe { mi_atomic_loadi64_relaxed(ptr::addr_of!((*src).total)) },
-        }
-    }
-}
-
-#[cfg(any(
-    test,
-    mi_os_process,
-    feature = "bench-diagnostics"
-))]
-pub(super) use snapshot::mi_stats_copy;
-
-/// # Safety
-/// - Pointer validity: `to` must be non-null, aligned for `mi_stats_t`,
-///   valid for all counters; `from` must be non-null, aligned, writable.
-/// - Lifetime: both remain live for the call.
-/// - Aliasing: `to` and `from` must not alias; `to` is atomic-compatible,
-///   `from` is exclusively owned for zeroing.
-/// - Initialization: both `mi_stats_t` are initialized with valid headers.
-/// - Ownership: caller retains both; `from` is reset to zero on return.
-/// - Threading: `to` counters may be concurrently updated only via atomic
-///   protocol; `from` must have no concurrent access.
-/// - Unwind: must not unwind.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_stats_merge_into(to: *mut mi_stats_t, from: *mut mi_stats_t) {
-    crate::internal::mi_assert_internal!(!to.is_null() && !from.is_null());
-    if core::ptr::eq(to, from) {
-        return;
-    }
-    unsafe {
-        mi_stats_add(to, from);
-    }
-    unsafe {
-        memset_fast(from.cast::<u8>(), 0, size_of::<mi_stats_t>());
-    }
 }
 
 #[cfg(mi_os_process)]
@@ -528,131 +384,116 @@ pub(crate) unsafe extern "C" fn _mi_stats_merge_into(to: *mut mi_stats_t, from: 
 pub(super) fn stats_bin_iter() -> impl Iterator<Item = StatsBin> {
     (0..=MI_BIN_HUGE).map(|index| {
         crate::internal::mi_debug_assert!(u16::try_from(index).is_ok());
+        // SAFETY: `index <= MI_BIN_HUGE`, which is `StatsBin`'s exact inclusive upper bound.
         unsafe { StatsBin::new_unchecked(index as u16) }
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use core::{cell::UnsafeCell, ptr};
     use std::sync::Arc;
 
-    use crate::allocator::init::MI_STATS_NULL;
-
-    use super::snapshot::mi_stats_snapshot_atomic;
-    use super::{
-        __mi_stat_adjust_decrease_mt, __mi_stat_adjust_increase_mt, __mi_stat_decrease_mt,
-        __mi_stat_increase_mt, mi_stat_count_t, mi_stats_copy,
-    };
-
-    struct SharedStatCount(UnsafeCell<mi_stat_count_t>);
-
-    // SAFETY: concurrent access in this test is restricted to the MT helpers,
-    // which access each counter field atomically. Reads occur only after join.
-    unsafe impl Sync for SharedStatCount {}
+    use super::{AtomicStatCount, AtomicStats, LocalStats, StatCount};
 
     #[test]
     fn mt_stat_updates_share_atomic_fields() {
         const THREADS: usize = 2;
         const ITERATIONS: usize = 8;
 
-        let stat = Arc::new(SharedStatCount(UnsafeCell::new(mi_stat_count_t::default())));
+        let stat = Arc::new(AtomicStatCount::new());
         std::thread::scope(|scope| {
             for _ in 0..THREADS {
                 let stat = Arc::clone(&stat);
                 scope.spawn(move || {
                     for _ in 0..ITERATIONS {
-                        // SAFETY: `stat` remains live through the scoped join and
-                        // all concurrent access uses the atomic MT helper.
-                        unsafe { __mi_stat_increase_mt(stat.0.get(), 1) };
+                        stat.increase(1);
                     }
                 });
             }
         });
 
-        // SAFETY: both scoped threads have joined, so no concurrent access remains.
-        let stat = unsafe { &*stat.0.get() };
+        let snap = stat.snapshot();
         let expected = (THREADS * ITERATIONS) as i64;
-        assert_eq!(stat.current, expected);
-        assert_eq!(stat.total, expected);
-        assert_eq!(stat.peak, expected);
+        assert_eq!(snap.current, expected);
+        assert_eq!(snap.total, expected);
+        assert_eq!(snap.peak, expected);
     }
 
     #[test]
     fn mt_stat_adjustments_update_the_intended_fields() {
-        let mut stat = mi_stat_count_t::default();
-        let stat_ptr = ptr::addr_of_mut!(stat);
+        let stat = AtomicStatCount::new();
+        stat.adjust_increase(3);
+        stat.increase(2);
+        stat.decrease(1);
+        stat.adjust_decrease(1);
 
-        // SAFETY: `stat_ptr` designates live, exclusively owned counter storage.
-        unsafe {
-            __mi_stat_adjust_increase_mt(stat_ptr, 3);
-            __mi_stat_increase_mt(stat_ptr, 2);
-            __mi_stat_decrease_mt(stat_ptr, 1);
-            __mi_stat_adjust_decrease_mt(stat_ptr, 1);
-        }
-
-        assert_eq!(stat.current, 3);
-        assert_eq!(stat.total, 4);
-        assert_eq!(stat.peak, 5);
+        let snap = stat.snapshot();
+        assert_eq!(snap.current, 3);
+        assert_eq!(snap.total, 4);
+        assert_eq!(snap.peak, 5);
     }
 
     #[test]
     fn atomic_snapshot_covers_both_bin_families() {
-        let source = UnsafeCell::new(MI_STATS_NULL());
-        let source_raw = source.get();
-        // SAFETY: this is the fixture's only raw pointer and all initialization completes before
-        // the atomic snapshot starts; no overlapping reference is created.
-        unsafe {
-            (*source_raw).malloc_bins[3] = mi_stat_count_t {
-                current: 23,
-                total: 29,
-                peak: 31,
-            };
-            (*source_raw).page_bins[4].total = 37;
-        }
-        let mut snapshot = MI_STATS_NULL();
+        let source = AtomicStats::new();
+        source.malloc_bins[3].add(StatCount {
+            current: 23,
+            total: 29,
+            peak: 31,
+        });
+        source.page_bins[4].increase(37);
 
-        // SAFETY: both values are live and aligned; the destination is exclusive and the source
-        // has no concurrent access while the snapshot helper performs its atomic field loads.
-        assert!(unsafe { mi_stats_copy(ptr::addr_of_mut!(snapshot), source_raw.cast_const()) });
-
+        let snapshot = source.snapshot();
         assert_eq!(snapshot.malloc_bins[3].peak, 31);
         assert_eq!(snapshot.page_bins[4].total, 37);
     }
 
     #[test]
-    fn atomic_snapshot_preserves_source_header_version() {
-        let source = UnsafeCell::new(MI_STATS_NULL());
-        let source_raw = source.get();
-        // SAFETY: this is the fixture's only raw pointer and initialization precedes the snapshot.
-        unsafe { (*source_raw).version = super::MI_STAT_VERSION.wrapping_add(1) };
-        let mut snapshot = MI_STATS_NULL();
+    fn merge_local_folds_and_resets_source() {
+        let dest = AtomicStats::new();
+        let mut local = LocalStats::new();
+        local.pages.increase(5);
+        local.page_bins[2].increase(3);
 
-        // SAFETY: both values are live and aligned; the destination is exclusive and the source
-        // has no concurrent access while its header and fields are sampled.
-        assert!(unsafe { mi_stats_copy(ptr::addr_of_mut!(snapshot), source_raw.cast_const()) });
-        // SAFETY: the snapshot has completed and no mutation or other access overlaps this read.
-        let source = unsafe { &*source_raw };
-        assert_eq!(snapshot.size, source.size);
-        assert_eq!(snapshot.version, source.version);
+        dest.merge_local(&mut local);
+
+        assert_eq!(local, LocalStats::new());
+        let snap = dest.snapshot();
+        assert_eq!(snap.pages.current, 5);
+        assert_eq!(snap.pages.peak, 5);
+        assert_eq!(snap.page_bins[2].total, 3);
     }
 
     #[test]
-    fn atomic_snapshot_accepts_legacy_zero_header_for_rendering() {
-        let source = UnsafeCell::new(MI_STATS_NULL());
-        let source_raw = source.get();
-        // SAFETY: this is the fixture's only raw pointer and initialization precedes the snapshot.
-        unsafe {
-            (*source_raw).size = 0;
-            (*source_raw).version = 0;
-            (*source_raw).malloc_normal.total = 7;
-        }
+    fn merge_atomic_drains_source_and_ignores_self_merge() {
+        let src = AtomicStats::new();
+        let dst = AtomicStats::new();
+        src.pages.increase(7);
+        src.merge_atomic(&src);
+        assert_eq!(src.pages.current(), 7);
 
-        // SAFETY: the source remains live and exclusive, with raw provenance suitable for the
-        // atomic-compatible field loads used by allocator rendering.
-        let snapshot = unsafe { mi_stats_snapshot_atomic(source_raw.cast_const()) };
-        assert_eq!(snapshot.size, 0);
-        assert_eq!(snapshot.version, 0);
-        assert_eq!(snapshot.malloc_normal.total, 7);
+        dst.merge_atomic(&src);
+        assert_eq!(src.pages.current(), 0);
+        assert_eq!(dst.pages.current(), 7);
+    }
+
+    #[test]
+    fn local_stats_add_atomic_accumulates_peaks_and_bins() {
+        let mut acc = LocalStats::new();
+        acc.reserved.increase(100);
+        acc.page_bins[1].increase(2);
+
+        let other = AtomicStats::new();
+        other.reserved.increase(50);
+        other.reserved.decrease(20);
+        other.page_bins[1].increase(3);
+        other.mmap_calls.increase(4);
+
+        acc.add_atomic(&other);
+        assert_eq!(acc.reserved.current, 130);
+        assert_eq!(acc.reserved.peak, 150);
+        assert_eq!(acc.reserved.total, 150);
+        assert_eq!(acc.page_bins[1].total, 5);
+        assert_eq!(acc.mmap_calls.total, 4);
     }
 }

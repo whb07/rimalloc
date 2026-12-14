@@ -5,7 +5,7 @@
 //! for call sites that have already proved the scalar domain.
 
 use core::{
-    ffi::{c_int, c_long},
+    ffi::c_int,
     num::{NonZeroU16, NonZeroU32, NonZeroUsize},
 };
 
@@ -314,11 +314,11 @@ impl PageQueueCount {
 /// Value of the `page_reclaim_on_free` option after raw option lookup.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct PageReclaimOnFree(c_long);
+pub(crate) struct PageReclaimOnFree(i64);
 
 impl PageReclaimOnFree {
     #[inline(always)]
-    pub(crate) const fn new(value: c_long) -> Self {
+    pub(crate) const fn new(value: i64) -> Self {
         Self(value)
     }
 
@@ -336,11 +336,11 @@ impl PageReclaimOnFree {
 /// Maximum reclaim scan limit for page queues; negative means disabled.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct PageReclaimLimit(c_long);
+pub(crate) struct PageReclaimLimit(i64);
 
 impl PageReclaimLimit {
     #[inline(always)]
-    pub(crate) const fn new(value: c_long) -> Self {
+    pub(crate) const fn new(value: i64) -> Self {
         Self(value)
     }
 

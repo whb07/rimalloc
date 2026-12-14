@@ -1,7 +1,6 @@
-use core::ffi::c_long;
 use core::num::NonZeroU16;
 
-use crate::allocator::options::{_mi_option_get_fast, mi_option_get, mi_option_t};
+use crate::allocator::options::{OptionId, option_get, option_get_fast};
 use crate::allocator::page::MI_SMALL_MAX_OBJ_SIZE;
 use crate::core_types::{
     BlockSize, PageCapacity, PageReclaimLimit, PageReclaimOnFree, ReservedBlockCount, RetireExpire,
@@ -23,7 +22,7 @@ pub(super) const MIN_EXTEND: usize = if crate::internal::MI_SECURE != 0 {
     1
 };
 
-const fn clamp_long(value: c_long, min: c_long, max: c_long) -> c_long {
+const fn clamp_i64(value: i64, min: i64, max: i64) -> i64 {
     if value < min {
         min
     } else if value > max {
@@ -41,29 +40,29 @@ impl CompatPolicy {
 
     #[inline(always)]
     pub(crate) fn generic_collect_limit() -> GenericMaintenanceInterval {
-        Self::generic_collect_limit_from_raw(mi_option_get(mi_option_t::mi_option_generic_collect))
+        Self::generic_collect_limit_from_raw(option_get(OptionId::GenericCollect))
     }
 
-    pub(super) const fn generic_collect_limit_from_raw(raw: c_long) -> GenericMaintenanceInterval {
-        GenericMaintenanceInterval::new(clamp_long(raw, 1, 1_000_000))
+    pub(super) const fn generic_collect_limit_from_raw(raw: i64) -> GenericMaintenanceInterval {
+        GenericMaintenanceInterval::new(clamp_i64(raw, 1, 1_000_000))
     }
 
     #[inline]
     pub(crate) fn thread_heap_policy() -> ThreadHeapPolicy {
-        let reclaim_on_free = mi_option_get(mi_option_t::mi_option_page_reclaim_on_free);
-        let full_retain = mi_option_get(mi_option_t::mi_option_page_full_retain);
+        let reclaim_on_free = option_get(OptionId::PageReclaimOnFree);
+        let full_retain = option_get(OptionId::PageFullRetain);
         Self::thread_heap_policy_from_raw(reclaim_on_free, full_retain, full_retain)
     }
 
     pub(super) const fn thread_heap_policy_from_raw(
-        reclaim_on_free: c_long,
-        allow_abandon: c_long,
-        full_retain: c_long,
+        reclaim_on_free: i64,
+        allow_abandon: i64,
+        full_retain: i64,
     ) -> ThreadHeapPolicy {
         ThreadHeapPolicy::new(
             reclaim_on_free >= 0,
             allow_abandon >= 0,
-            PageFullRetain::new(clamp_long(full_retain, -1, 32)),
+            PageFullRetain::new(clamp_i64(full_retain, -1, 32)),
         )
     }
 
@@ -117,12 +116,10 @@ impl CompatPolicy {
 
     #[inline(always)]
     pub(crate) fn page_candidate_limit() -> PageReclaimLimit {
-        Self::page_candidate_limit_from_raw(_mi_option_get_fast(
-            mi_option_t::mi_option_page_max_candidates,
-        ))
+        Self::page_candidate_limit_from_raw(option_get_fast(OptionId::PageMaxCandidates))
     }
 
-    pub(super) const fn page_candidate_limit_from_raw(raw: c_long) -> PageReclaimLimit {
+    pub(super) const fn page_candidate_limit_from_raw(raw: i64) -> PageReclaimLimit {
         PageReclaimLimit::new(raw)
     }
 
@@ -137,27 +134,25 @@ impl CompatPolicy {
 
     #[inline(always)]
     pub(crate) fn reclaim_on_free_mode() -> PageReclaimOnFree {
-        Self::reclaim_on_free_mode_from_raw(_mi_option_get_fast(
-            mi_option_t::mi_option_page_reclaim_on_free,
-        ))
+        Self::reclaim_on_free_mode_from_raw(option_get_fast(OptionId::PageReclaimOnFree))
     }
 
-    pub(super) const fn reclaim_on_free_mode_from_raw(raw: c_long) -> PageReclaimOnFree {
+    pub(super) const fn reclaim_on_free_mode_from_raw(raw: i64) -> PageReclaimOnFree {
         PageReclaimOnFree::new(raw)
     }
 
     #[inline(always)]
     pub(crate) fn reclaim_limit(context: ReclaimContext) -> PageReclaimLimit {
         let option = match context {
-            ReclaimContext::SameThreadHeap => mi_option_t::mi_option_page_max_reclaim,
+            ReclaimContext::SameThreadHeap => OptionId::PageMaxReclaim,
             ReclaimContext::CrossThreadHeap | ReclaimContext::ThreadPool => {
-                mi_option_t::mi_option_page_cross_thread_max_reclaim
+                OptionId::PageCrossThreadMaxReclaim
             }
         };
-        Self::reclaim_limit_from_raw(_mi_option_get_fast(option))
+        Self::reclaim_limit_from_raw(option_get_fast(option))
     }
 
-    pub(super) const fn reclaim_limit_from_raw(raw: c_long) -> PageReclaimLimit {
+    pub(super) const fn reclaim_limit_from_raw(raw: i64) -> PageReclaimLimit {
         PageReclaimLimit::new(raw)
     }
 

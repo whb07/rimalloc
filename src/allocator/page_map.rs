@@ -8,8 +8,7 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 use crate::allocator::options::{
-    _mi_error_message_fmt, _mi_warning_message_fmt, mi_option_get_clamp, mi_option_is_enabled,
-    mi_option_t,
+    _mi_error_message_fmt, _mi_warning_message_fmt, OptionId, option_get_clamp, option_is_enabled,
 };
 use crate::allocator::page::MI_LARGE_PAGE_SIZE;
 use crate::internal::atomic::AllocMutex;
@@ -343,11 +342,7 @@ fn mi_page_map_vbits() -> usize {
     let mut vbits = if crate::pal::HAS_ADDRESS_BASE {
         0
     } else {
-        mi_option_get_clamp(
-            mi_option_t::mi_option_max_vabits,
-            0,
-            MI_MAX_VABITS as core::ffi::c_long,
-        ) as usize
+        option_get_clamp(OptionId::MaxVaBits, 0, MI_MAX_VABITS as i64) as usize
     };
     if vbits == 0 {
         vbits = _mi_os_virtual_address_bits().min(MI_MAX_VABITS);
@@ -411,7 +406,7 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
     let submap_size = MI_PAGE_MAP_SUB_SIZE;
     let reserve_size = page_map_size + submap_size;
     let commit = page_map_size <= 64 * MI_KiB
-        || mi_option_is_enabled(mi_option_t::mi_option_pagemap_commit)
+        || option_is_enabled(OptionId::PageMapCommit)
         || _mi_os_has_overcommit();
 
     let mut memid = MemId::none();

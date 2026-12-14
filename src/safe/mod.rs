@@ -731,18 +731,13 @@ impl Config {
     #[inline]
     #[must_use]
     pub fn purge_delay_ms() -> i64 {
-        options::mi_option_get(options::mi_option_t::mi_option_purge_delay) as i64
+        options::option_get(options::OptionId::PurgeDelay)
     }
 
     /// Sets the purge delay in milliseconds (`0` = immediate, `< 0` = disabled).
     #[inline]
     pub fn set_purge_delay_ms(delay_ms: i64) {
-        let clamped = core::ffi::c_long::try_from(delay_ms).unwrap_or(if delay_ms < 0 {
-            core::ffi::c_long::MIN
-        } else {
-            core::ffi::c_long::MAX
-        });
-        options::mi_option_set(options::mi_option_t::mi_option_purge_delay, clamped);
+        options::option_set(options::OptionId::PurgeDelay, delay_ms);
     }
 
     /// Whether newly reserved memory is eagerly committed.
@@ -763,62 +758,59 @@ impl Config {
     /// Forces eager commit on or off, replacing the platform default.
     #[inline]
     pub fn set_eager_commit(enable: bool) {
-        options::mi_option_set_enabled(options::mi_option_t::mi_option_arena_eager_commit, enable);
+        options::option_set_enabled(options::OptionId::ArenaEagerCommit, enable);
     }
 
     /// Whether explicit huge / large OS pages are permitted.
     #[inline]
     #[must_use]
     pub fn allow_large_os_pages() -> bool {
-        options::mi_option_is_enabled(options::mi_option_t::mi_option_allow_large_os_pages)
+        options::option_is_enabled(options::OptionId::AllowLargeOsPages)
     }
 
     /// Enables or disables explicit large OS pages.
     #[inline]
     pub fn set_allow_large_os_pages(enable: bool) {
-        options::mi_option_set_enabled(
-            options::mi_option_t::mi_option_allow_large_os_pages,
-            enable,
-        );
+        options::option_set_enabled(options::OptionId::AllowLargeOsPages, enable);
     }
 
     /// Whether transparent huge pages (THP) may be requested on supporting OSes.
     #[inline]
     #[must_use]
     pub fn allow_thp() -> bool {
-        options::mi_option_is_enabled(options::mi_option_t::mi_option_allow_thp)
+        options::option_is_enabled(options::OptionId::AllowThp)
     }
 
     /// Enables or disables transparent huge pages.
     #[inline]
     pub fn set_allow_thp(enable: bool) {
-        options::mi_option_set_enabled(options::mi_option_t::mi_option_allow_thp, enable);
+        options::option_set_enabled(options::OptionId::AllowThp, enable);
     }
 
     /// Whether allocator errors are printed to diagnostic output.
     #[inline]
     #[must_use]
     pub fn show_errors() -> bool {
-        options::mi_option_is_enabled(options::mi_option_t::mi_option_show_errors)
+        options::option_is_enabled(options::OptionId::ShowErrors)
     }
 
     /// Enables or disables diagnostic error output.
     #[inline]
     pub fn set_show_errors(enable: bool) {
-        options::mi_option_set_enabled(options::mi_option_t::mi_option_show_errors, enable);
+        options::option_set_enabled(options::OptionId::ShowErrors, enable);
     }
 
     /// Whether allocator statistics are printed on process exit.
     #[inline]
     #[must_use]
     pub fn show_stats_on_exit() -> bool {
-        options::mi_option_is_enabled(options::mi_option_t::mi_option_show_stats)
+        options::option_is_enabled(options::OptionId::ShowStats)
     }
 
     /// Enables or disables process-exit statistics output.
     #[inline]
     pub fn set_show_stats_on_exit(enable: bool) {
-        options::mi_option_set_enabled(options::mi_option_t::mi_option_show_stats, enable);
+        options::option_set_enabled(options::OptionId::ShowStats, enable);
     }
 
     /// Pre-reserves `bytes` of OS arena memory up front.
@@ -1365,12 +1357,7 @@ mod tests {
         // before, which are counted on first use.
         #[cfg(not(mi_pal = "hooks"))]
         if crate::pal::can_decommit() {
-            let purged_bytes = || unsafe {
-                let mut stats = crate::allocator::stats::mi_stats_t::default();
-                crate::allocator::stats::mi_stats_header_init(&mut stats);
-                assert!(crate::allocator::stats::mi_subproc_stats_get(&mut stats));
-                stats.purged.total
-            };
+            let purged_bytes = || crate::allocator::stats::subproc_stats_snapshot().purged.total;
             Rimalloc.collect(true);
             let idle = Stats::capture().committed_bytes;
             Config::set_purge_delay_ms(60_000);

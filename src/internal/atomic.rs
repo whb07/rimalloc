@@ -4,7 +4,7 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::allocator::init::_mi_thread_id;
 use crate::pal::{self, RawLock as _};
@@ -260,40 +260,6 @@ impl ReentrantOnce {
             _guard: guard,
         };
         f();
-    }
-}
-
-#[inline]
-unsafe fn atomic_i64<'a>(p: *mut i64) -> &'a AtomicI64 {
-    unsafe { &*(p as *mut AtomicI64) }
-}
-
-#[inline]
-unsafe fn atomic_i64_const<'a>(p: *const i64) -> &'a AtomicI64 {
-    unsafe { &*(p as *const AtomicI64) }
-}
-
-/// # Safety
-///
-/// `p` must point to valid `i64` storage that is only accessed atomically.
-pub unsafe fn mi_atomic_loadi64_relaxed(p: *const i64) -> i64 {
-    unsafe { atomic_i64_const(p) }.load(Ordering::Relaxed)
-}
-
-/// # Safety
-///
-/// `p` must point to valid `i64` storage that is only accessed atomically.
-pub unsafe extern "C" fn mi_atomic_addi64_relaxed(p: *mut i64, add: i64) -> i64 {
-    unsafe { atomic_i64(p) }.fetch_add(add, Ordering::Relaxed)
-}
-
-/// # Safety
-///
-/// `p` must point to valid `i64` storage that is only accessed atomically.
-pub unsafe extern "C" fn mi_atomic_maxi64_relaxed(p: *mut i64, x: i64) {
-    let atomic = unsafe { atomic_i64(p) };
-    if atomic.load(Ordering::Relaxed) < x {
-        atomic.fetch_max(x, Ordering::Release);
     }
 }
 

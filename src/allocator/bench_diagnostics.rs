@@ -9,7 +9,7 @@ use core::mem;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::allocator::options::mi_option_t;
+use crate::allocator::options::OptionId;
 use crate::types::{mi_block_t, mi_page_t};
 
 macro_rules! counters {
@@ -360,18 +360,14 @@ pub(crate) fn bitmap_find_clear(result: bool) {
 }
 
 #[inline(always)]
-pub(crate) fn option_read(option: mi_option_t) {
+pub(crate) fn option_read(option: OptionId) {
     inc(Counter::OptionReadsTotal, 1);
-    let counter = if option == mi_option_t::mi_option_page_reclaim_on_free {
-        Some(Counter::OptionReadsPageReclaimOnFree)
-    } else if option == mi_option_t::mi_option_page_max_reclaim {
-        Some(Counter::OptionReadsPageMaxReclaim)
-    } else if option == mi_option_t::mi_option_page_cross_thread_max_reclaim {
-        Some(Counter::OptionReadsPageCrossThreadMaxReclaim)
-    } else if option == mi_option_t::mi_option_page_max_candidates {
-        Some(Counter::OptionReadsPageMaxCandidates)
-    } else {
-        None
+    let counter = match option {
+        OptionId::PageReclaimOnFree => Some(Counter::OptionReadsPageReclaimOnFree),
+        OptionId::PageMaxReclaim => Some(Counter::OptionReadsPageMaxReclaim),
+        OptionId::PageCrossThreadMaxReclaim => Some(Counter::OptionReadsPageCrossThreadMaxReclaim),
+        OptionId::PageMaxCandidates => Some(Counter::OptionReadsPageMaxCandidates),
+        _ => None,
     };
     if let Some(counter) = counter {
         inc(counter, 1);
@@ -654,18 +650,12 @@ pub unsafe extern "C" fn mi_bench_page_occupancy(
     if used_bytes_out.is_null() || capacity_bytes_out.is_null() {
         return false;
     }
-    let mut stats = crate::allocator::stats::mi_stats_t::default();
-    unsafe {
-        crate::allocator::stats::mi_stats_init(ptr::addr_of_mut!(stats));
-        crate::allocator::init::mi_thread_init();
-        if !crate::allocator::stats::mi_subproc_stats_get(ptr::addr_of_mut!(stats)) {
-            return false;
-        }
-    }
+    crate::allocator::init::mi_thread_init();
+    let stats = crate::allocator::stats::subproc_stats_snapshot();
     let mut used_bytes = 0usize;
     let mut capacity_bytes = 0usize;
     for bin in 0..crate::types::MI_BIN_HUGE {
-        let block_size = crate::allocator::stats::mi_stats_get_bin_size(bin);
+        let block_size = crate::allocator::stats::stats_get_bin_size(bin);
         let page_size = if block_size <= crate::allocator::page::MI_SMALL_MAX_OBJ_SIZE {
             crate::types::MI_SMALL_PAGE_SIZE
         } else if block_size <= crate::allocator::page::MI_MEDIUM_MAX_OBJ_SIZE {

@@ -12,9 +12,9 @@ use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use super::sys;
 use crate::internal::{MI_DEBUG, MI_SECURE};
-use crate::pal::contract::{CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess};
 #[cfg(not(miri))]
-use crate::types::mi_process_info_t;
+use crate::pal::contract::ProcessInfo;
+use crate::pal::contract::{CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess};
 use crate::types::{mi_msecs_t, mi_theap_t};
 
 /// Saves and restores the calling thread's `errno` on drop.
@@ -254,7 +254,7 @@ pub(crate) fn timeval_ms(tv: &sys::timeval) -> mi_msecs_t {
 /// usage record for the backend's own resident-size accounting.
 #[cfg(not(miri))]
 #[inline]
-pub(crate) fn process_info_rusage(pinfo: &mut mi_process_info_t) -> Option<sys::rusage> {
+pub(crate) fn process_info_rusage(pinfo: &mut ProcessInfo) -> Option<sys::rusage> {
     let mut usage = sys::rusage::default();
     // SAFETY: `usage` is writable storage for one `rusage`.
     if unsafe { sys::getrusage(sys::RUSAGE_SELF, &raw mut usage) } != 0 {
@@ -270,7 +270,7 @@ pub(crate) fn process_info_rusage(pinfo: &mut mi_process_info_t) -> Option<sys::
 /// `ru_maxrss` is reported in KiB.
 #[cfg(all(not(miri), any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
 #[inline]
-pub(crate) fn process_info_kib(pinfo: &mut mi_process_info_t) {
+pub(crate) fn process_info_kib(pinfo: &mut ProcessInfo) {
     if let Some(usage) = process_info_rusage(pinfo) {
         pinfo.peak_rss = (usage.ru_maxrss as usize).saturating_mul(1024);
     }

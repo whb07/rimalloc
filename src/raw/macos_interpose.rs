@@ -115,9 +115,7 @@ pub unsafe extern "C" fn __rimalloc_macos_in_heap_region(p: *const c_void) -> bo
 /// Must not race with allocator teardown.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_stats_print() {
-    unsafe {
-        crate::allocator::stats::mi_subproc_stats_print()
-    }
+    crate::allocator::stats::mi_subproc_stats_print()
 }
 
 /// # Safety

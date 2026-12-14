@@ -2,98 +2,80 @@
 
 use crate::pal;
 
-#[inline(never)]
-pub(crate) extern "C" fn _mi_clock_now() -> i64 {
+#[inline]
+pub(crate) fn _mi_clock_now() -> i64 {
     pal::clock_now()
 }
 
 #[cfg(mi_os_process)]
 mod hosted {
+    use core::ptr;
     use core::sync::atomic::{AtomicI64, Ordering};
 
     use crate::allocator::init::_mi_subproc;
-    use crate::pal;
-    use crate::types::mi_process_info_t;
+    use crate::pal::{self, ProcessInfo};
 
     use super::_mi_clock_now;
 
-    static CLOCK_DIFF: AtomicI64 = AtomicI64::new(0);
-    static PROCESS_START: AtomicI64 = AtomicI64::new(0);
+    const CLOCK_UNINIT: i64 = i64::MIN;
 
-    #[inline(never)]
-    fn _mi_clock_start() -> i64 {
-        let current = CLOCK_DIFF.load(Ordering::Relaxed);
-        if current == 0 {
+    static CLOCK_DIFF: AtomicI64 = AtomicI64::new(CLOCK_UNINIT);
+    static PROCESS_START: AtomicI64 = AtomicI64::new(CLOCK_UNINIT);
+
+    fn clock_start() -> i64 {
+        if CLOCK_DIFF.load(Ordering::Relaxed) == CLOCK_UNINIT {
             let t0 = _mi_clock_now();
-            let diff = _mi_clock_now() - t0;
-            let _ = CLOCK_DIFF.compare_exchange(0, diff, Ordering::Relaxed, Ordering::Relaxed);
+            let diff = _mi_clock_now().saturating_sub(t0);
+            let _ = CLOCK_DIFF.compare_exchange(
+                CLOCK_UNINIT,
+                diff,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         }
         _mi_clock_now()
     }
 
-    #[inline(never)]
-    pub(crate) extern "C" fn _mi_stats_init() {
-        if PROCESS_START.load(Ordering::Relaxed) == 0 {
-            let start = _mi_clock_start();
-            let _ = PROCESS_START.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
+    pub(crate) fn _mi_stats_init() {
+        if PROCESS_START.load(Ordering::Relaxed) == CLOCK_UNINIT {
+            let start = clock_start();
+            let _ = PROCESS_START.compare_exchange(
+                CLOCK_UNINIT,
+                start,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         }
     }
 
-    pub(in crate::allocator::stats) struct ProcessInfo {
-        pub elapsed_msecs: usize,
-        pub user_msecs: usize,
-        pub system_msecs: usize,
-        pub peak_rss: usize,
-        pub peak_commit: usize,
-        pub page_faults: usize,
-    }
-
-    #[inline(never)]
     fn clock_end(start: i64) -> i64 {
-        _mi_clock_now() - start - CLOCK_DIFF.load(Ordering::Relaxed)
-    }
-
-    fn clamp_msecs_to_size(value: i64) -> usize {
-        if value <= 0 {
-            0
-        } else {
-            value.min(isize::MAX as i64) as usize
+        if start == CLOCK_UNINIT {
+            return 0;
         }
+        let diff = match CLOCK_DIFF.load(Ordering::Relaxed) {
+            CLOCK_UNINIT => 0,
+            d => d,
+        };
+        _mi_clock_now().saturating_sub(start).saturating_sub(diff)
     }
 
     pub(in crate::allocator::stats) fn process_info() -> ProcessInfo {
-        let mut pinfo = mi_process_info_t {
+        let mut pinfo = ProcessInfo {
             elapsed: clock_end(PROCESS_START.load(Ordering::Relaxed)),
             ..Default::default()
         };
         let subproc = _mi_subproc();
         if !subproc.is_null() {
-            // SAFETY: `subproc` is the live process-main subproc prefix whose
-            // `stats.committed` fields are updated atomically across threads.
-            let current = unsafe {
-                crate::internal::atomic::mi_atomic_loadi64_relaxed(core::ptr::addr_of!(
-                    (*subproc).stats.committed.current
-                ))
-            };
-            let peak = unsafe {
-                crate::internal::atomic::mi_atomic_loadi64_relaxed(core::ptr::addr_of!(
-                    (*subproc).stats.committed.peak
-                ))
-            };
-            pinfo.current_commit = current.max(0) as usize;
-            pinfo.peak_commit = peak.max(0) as usize;
+            // SAFETY: `subproc` is the live process-main subprocess; `AtomicStats` supports
+            // concurrent relaxed reads.
+            let committed = unsafe { &*ptr::addr_of!((*subproc).stats.committed) };
+            pinfo.current_commit = committed.current().max(0) as usize;
+            pinfo.peak_commit = committed.peak().max(0) as usize;
         }
         pinfo.current_rss = pinfo.current_commit;
         pinfo.peak_rss = pinfo.peak_commit;
         pal::process_info(&mut pinfo);
-        ProcessInfo {
-            elapsed_msecs: clamp_msecs_to_size(pinfo.elapsed),
-            user_msecs: clamp_msecs_to_size(pinfo.utime),
-            system_msecs: clamp_msecs_to_size(pinfo.stime),
-            peak_rss: pinfo.peak_rss,
-            peak_commit: pinfo.peak_commit,
-            page_faults: pinfo.page_faults,
-        }
+        pinfo
     }
 }
 

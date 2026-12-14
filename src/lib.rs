@@ -163,7 +163,7 @@ pub mod __artifact {
     /// Reports a Rust panic as a failed internal assertion and ends the
     /// process.
     pub fn panic() -> ! {
-        crate::internal::_mi_rust_assert_fail(c"panic".as_ptr(), c"rust".as_ptr(), 0)
+        crate::internal::_mi_rust_assert_fail("panic", "rust", 0)
     }
 }
 

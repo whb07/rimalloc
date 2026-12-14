@@ -139,11 +139,19 @@ impl AtomicThreadFree {
         self.0
     }
 
-    pub(crate) fn load_relaxed(self) -> ThreadFreeWord {
+    /// # Safety
+    /// `self` must point to a live page's `xthread_free` field.
+    pub(crate) unsafe fn load_relaxed(self) -> ThreadFreeWord {
         ThreadFreeWord::from_raw(unsafe { self.field().load(Ordering::Relaxed) })
     }
 
-    pub(crate) fn try_push(self, expected: ThreadFreeWord, block: BlockPtr) -> RemotePushResult {
+    /// # Safety
+    /// `self` must point to a live page's `xthread_free` field.
+    pub(crate) unsafe fn try_push(
+        self,
+        expected: ThreadFreeWord,
+        block: BlockPtr,
+    ) -> RemotePushResult {
         let new_tf = ThreadFreeWord::from_parts(Some(block), ThreadFreeOwner::Owned);
         let mut raw_expected = expected.raw();
         if unsafe {

@@ -34,6 +34,24 @@ pub(super) unsafe fn mi_page_memid_is_arena(page: *const mi_page_t) -> bool {
     )
 }
 
+fn page_full_size_from_base(
+    page_raw: *const mi_page_t,
+    base: Option<crate::core_types::OsMemPtr>,
+    os_size: usize,
+) -> crate::core_types::ReservedBytes {
+    let Some(base) = base else {
+        return crate::core_types::ReservedBytes::new(0);
+    };
+    let base_addr = base.as_ptr().addr();
+    let page_addr = page_raw.addr();
+    crate::internal::mi_assert_internal!(base_addr <= page_addr);
+    let Some(presize) = page_addr.checked_sub(base_addr) else {
+        return crate::core_types::ReservedBytes::new(0);
+    };
+    crate::internal::mi_assert_internal!(os_size >= presize);
+    crate::core_types::ReservedBytes::new(os_size.saturating_sub(presize))
+}
+
 pub(super) unsafe fn mi_page_full_size(page: PagePtr) -> crate::core_types::ReservedBytes {
     let page_raw = page.as_ptr();
     let memid = unsafe { (*page_raw).memid };
@@ -43,40 +61,10 @@ pub(super) unsafe fn mi_page_full_size(page: PagePtr) -> crate::core_types::Rese
             crate::core_types::ReservedBytes::new(range.count_usize() * MI_ARENA_SLICE_SIZE)
         }
         crate::core_types::MemIdView::Os(os) => {
-            let base = os
-                .base
-                .map(|p| p.as_ptr())
-                .unwrap_or(core::ptr::null_mut())
-                .cast::<u8>();
-            let os_size = os.size;
-
-            let page_ptr = page_raw.cast::<u8>();
-            crate::internal::mi_assert_internal!(base <= page_ptr);
-            let presize = unsafe { page_ptr.offset_from(base) };
-            crate::internal::mi_assert_internal!(os_size.get() as isize >= presize);
-            if presize > os_size.get() as isize {
-                crate::core_types::ReservedBytes::new(0)
-            } else {
-                crate::core_types::ReservedBytes::new(os_size.get() - presize as usize)
-            }
+            page_full_size_from_base(page_raw, os.base, os.size.get())
         }
         crate::core_types::MemIdView::External(external) => {
-            let base = external
-                .base
-                .map(|p| p.as_ptr())
-                .unwrap_or(core::ptr::null_mut())
-                .cast::<u8>();
-            let os_size = external.size.get();
-
-            let page_ptr = page_raw.cast::<u8>();
-            crate::internal::mi_assert_internal!(base <= page_ptr);
-            let presize = unsafe { page_ptr.offset_from(base) };
-            crate::internal::mi_assert_internal!(os_size as isize >= presize);
-            if presize > os_size as isize {
-                crate::core_types::ReservedBytes::new(0)
-            } else {
-                crate::core_types::ReservedBytes::new(os_size - presize as usize)
-            }
+            page_full_size_from_base(page_raw, external.base, external.size.get())
         }
         _ => crate::core_types::ReservedBytes::new(0),
     }

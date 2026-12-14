@@ -126,17 +126,20 @@ pub(crate) unsafe fn _mi_page_unfull_internal(
         let theap = mi_page_theap(page);
         let theap_ptr = ThreadHeapPtr::new_unchecked(theap);
         let pqfull = theap_ptr.page_queue(Bin::new_unchecked(MI_BIN_FULL as u16));
-        mi_page_set_in_full(page, false);
-        let pq = mi_theap_page_queue_of(theap, page);
-        mi_page_set_in_full(page, true);
+        let target_bin = if mi_page_is_huge(page) {
+            Bin::new_unchecked(crate::types::MI_BIN_HUGE as u16)
+        } else {
+            mi_bin_from_block_size(crate::core_types::BlockSize::new_unchecked(
+                mi_page_block_size(page),
+            ))
+        };
+        let pq = theap_ptr.page_queue(target_bin);
         let from = crate::core_types::FullPageQueue::new_unchecked(pqfull);
         let queued = crate::core_types::QueuedPage::<crate::core_types::FullQueue>::new_unchecked(
             page_wrapper,
             from,
         );
-        let to = crate::core_types::NormalPageQueue::new_unchecked(
-            crate::core_types::PageQueuePtr::new_unchecked(pq),
-        );
+        let to = crate::core_types::NormalPageQueue::new_unchecked(pq);
         queued.unfull(to)
     }
 }
@@ -1252,11 +1255,10 @@ pub(crate) unsafe fn mi_page_init_typed(
     // SAFETY: the page's live atomic owner word remains claimed throughout initialization. This read
     // remains assertion-only and precedes the explicit relaxed snapshot below.
     crate::internal::mi_assert_internal!(unsafe { crate::internal::mi_page_is_owned(page) });
-    // SAFETY: the live initialized atomic thread-free word remains available for exactly one Relaxed
-    // snapshot, with protocol publication excluded by the sole fresh-page capability.
-    let thread_free = unsafe { page_ptr.thread_free_cell().load_relaxed() };
+    // SAFETY: the live initialized atomic thread-free word remains available for a Relaxed
+    // snapshot in debug assertions, with protocol publication excluded by the sole fresh-page capability.
     crate::internal::mi_assert_internal!(
-        thread_free
+        unsafe { page_ptr.thread_free_cell().load_relaxed() }
             == crate::core_types::ThreadFreeWord::from_parts(
                 None,
                 crate::core_types::ThreadFreeOwner::Owned

@@ -66,14 +66,18 @@ pub(crate) struct SliceRange {
 }
 
 impl SliceRange {
-    pub(crate) fn new(start: usize, count: usize, arena: ArenaPtr) -> Result<Self, SliceError> {
+    pub(crate) fn new(
+        start: usize,
+        count: usize,
+        arena_slices: SliceCount,
+    ) -> Result<Self, SliceError> {
         let start_u32: u32 = start.try_into().map_err(|_| SliceError::Overflow)?;
         let count_u32: u32 = count.try_into().map_err(|_| SliceError::Overflow)?;
         let nz_count = NonZeroU32::new(count_u32).ok_or(SliceError::Overflow)?;
         let end = start_u32
             .checked_add(count_u32)
             .ok_or(SliceError::Overflow)?;
-        if end > unsafe { arena.slice_count().get() } {
+        if end > arena_slices.get() {
             return Err(SliceError::OutOfBounds);
         }
 

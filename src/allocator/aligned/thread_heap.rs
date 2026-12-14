@@ -64,7 +64,7 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at_req(
         if let Some(available) = available {
             let page_ptr = available.page();
             let free = unsafe { page_ptr.free_raw() };
-            if mi_likely(((free as usize) + offset_raw) & align_mask == 0) {
+            if mi_likely(free.addr().wrapping_add(offset_raw) & align_mask == 0) {
                 unsafe {
                     crate::core_types::UsableOut::new(usable)
                         .write_if_present(mi_page_usable_block_size(page_ptr.as_ptr()));
@@ -83,7 +83,7 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at_req(
                 };
                 crate::internal::mi_assert_internal!(!p.is_null());
                 crate::internal::mi_assert_internal!(
-                    ((p as usize) + offset_raw).is_multiple_of(alignment_raw)
+                    p.addr().wrapping_add(offset_raw).is_multiple_of(alignment_raw)
                 );
                 unsafe { mi_track_malloc(p, size, zero) };
                 return p;

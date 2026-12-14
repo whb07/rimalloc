@@ -3,7 +3,7 @@
 use crate::allocator::aligned::mi_malloc_aligned;
 #[cfg(mi_export_libc_aliases)]
 use crate::internal::_mi_align_up;
-use crate::internal::{_mi_is_aligned, _mi_is_power_of_two};
+use crate::internal::_mi_is_aligned;
 use crate::types::{EINVAL, ENOMEM};
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
@@ -25,7 +25,7 @@ pub unsafe extern "C" fn mi_posix_memalign(
     if !alignment.is_multiple_of(size_of::<*mut c_void>()) {
         return EINVAL;
     }
-    if alignment == 0 || !_mi_is_power_of_two(alignment) {
+    if !alignment.is_power_of_two() {
         return EINVAL;
     }
     let saved_errno = crate::prim::mi_get_errno();

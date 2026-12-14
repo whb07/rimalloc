@@ -38,7 +38,7 @@ pub(crate) fn os_status(call: impl FnOnce() -> c_int) -> c_int {
     }
     let err = last_errno();
     set_errno(saved);
-    err
+    if err == 0 { sys::EINVAL } else { err }
 }
 
 /// Fills in the page size and physical memory, which every POSIX system
@@ -178,13 +178,12 @@ pub(crate) unsafe fn finish_decommit(
     err: c_int,
     needs_recommit: *mut bool,
 ) -> c_int {
+    let guarded = err == 0 && (MI_DEBUG != 0 || MI_SECURE != 0);
     if !needs_recommit.is_null() {
-        if err != 0 || (MI_DEBUG == 0 && MI_SECURE == 0) {
-            unsafe { *needs_recommit = false };
-        } else {
-            unsafe { *needs_recommit = true };
-            let _ = unsafe { mprotect(start, size, sys::PROT_NONE) };
-        }
+        unsafe { *needs_recommit = guarded };
+    }
+    if guarded {
+        let _ = unsafe { mprotect(start, size, sys::PROT_NONE) };
     }
     err
 }

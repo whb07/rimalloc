@@ -342,8 +342,12 @@ unsafe extern "C" fn mi_arena_try_purge_visitor(
         crate::internal::mi_assert_internal!(false);
         return true;
     };
-    let Some(range) = crate::core_types::SliceRange::new(slice_index, slice_count, arena_ptr).ok()
-    else {
+    let Some(range) = crate::core_types::SliceRange::new(
+        slice_index,
+        slice_count,
+        unsafe { arena_ptr.slice_count() },
+    )
+    .ok() else {
         crate::internal::mi_assert_internal!(false);
         return true;
     };

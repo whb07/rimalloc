@@ -16,7 +16,7 @@ use crate::allocator::page::{
 use crate::allocator::tracking::mi_track_align;
 use crate::core_types::{BorrowedHeap, Errno};
 use crate::internal::{
-    _mi_align_up_ptr, _mi_is_power_of_two, _mi_memcpy, _mi_ptr_page, MI_GUARDED,
+    _mi_align_up_ptr, _mi_memcpy, _mi_ptr_page, MI_GUARDED,
     mi_likely, mi_page_set_has_interior_pointers, mi_page_usable_block_size, mi_unlikely,
 };
 use crate::allocator::init::{_mi_heap_theap, _mi_theap_default, MI_THEAP_INITASNULL};
@@ -74,7 +74,7 @@ fn mi_malloc_is_naturally_aligned(
         return false;
     }
     let bsize = mi_good_size_typed(requested).get();
-    let ok = (bsize <= MI_PAGE_MAX_START_BLOCK_ALIGN2 && _mi_is_power_of_two(bsize))
+    let ok = (bsize <= MI_PAGE_MAX_START_BLOCK_ALIGN2 && bsize.is_power_of_two())
         || (alignment == MI_PAGE_OSPAGE_BLOCK_ALIGN2
             && bsize.is_multiple_of(MI_PAGE_OSPAGE_BLOCK_ALIGN2))
         || (alignment <= crate::types::MI_PAGE_ALIGN / 4 && {
@@ -219,7 +219,7 @@ unsafe fn mi_theap_malloc_zero_aligned_at_overalloc(
     let offset_raw = offset.get();
     let zero = layout.zeroed() == crate::core_types::Zeroed::Yes;
     crate::internal::mi_assert_internal!(size <= (MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE));
-    crate::internal::mi_assert_internal!(alignment_raw != 0 && _mi_is_power_of_two(alignment_raw));
+    crate::internal::mi_assert_internal!(alignment_raw.is_power_of_two());
 
     let p: *mut c_void;
     let oversize: usize;
@@ -263,14 +263,14 @@ unsafe fn mi_theap_malloc_zero_aligned_at_overalloc(
     }
 
     let align_mask = alignment_raw - 1;
-    let poffset = (p as usize + offset_raw) & align_mask;
+    let poffset = p.addr().wrapping_add(offset_raw) & align_mask;
     let adjust = if poffset == 0 {
         0
     } else {
         alignment_raw - poffset
     };
     crate::internal::mi_assert_internal!(adjust < alignment_raw);
-    let aligned_p = (p as usize + adjust) as *mut c_void;
+    let aligned_p = unsafe { p.cast::<u8>().add(adjust) }.cast::<c_void>();
 
     let page = unsafe { _mi_ptr_page(p) };
     if aligned_p != p {
@@ -291,7 +291,7 @@ unsafe fn mi_theap_malloc_zero_aligned_at_overalloc(
         unsafe { mi_page_usable_block_size(page) }.get() >= adjust + size
     );
     crate::internal::mi_assert_internal!(
-        ((aligned_p as usize) + offset_raw).is_multiple_of(alignment_raw)
+        aligned_p.addr().wrapping_add(offset_raw).is_multiple_of(alignment_raw)
     );
     crate::internal::mi_assert_internal!(
         unsafe { crate::allocator::free::mi_usable_size(aligned_p) } >= size
@@ -302,7 +302,8 @@ unsafe fn mi_theap_malloc_zero_aligned_at_overalloc(
     );
 
     if p != aligned_p {
-        let usable_size = unsafe { crate::allocator::free::mi_usable_size(aligned_p) };
+        let usable_size =
+            unsafe { crate::allocator::free::_mi_usable_size_typed(aligned_p, page) }.get();
         unsafe { mi_track_align(p, aligned_p, adjust, usable_size) };
         if !usable.is_null() {
             // SAFETY: caller supplied uniquely writable `usable` storage; update
@@ -326,7 +327,7 @@ unsafe fn mi_theap_malloc_zero_aligned_at_generic(
     let size = layout.requested().get();
     let alignment_raw = alignment.get();
     let offset_raw = offset.get();
-    crate::internal::mi_assert_internal!(alignment_raw != 0 && _mi_is_power_of_two(alignment_raw));
+    crate::internal::mi_assert_internal!(alignment_raw.is_power_of_two());
     if mi_unlikely(size > (MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE)) {
         _mi_error_message_fmt(
             Errno::EOVERFLOW,
@@ -440,7 +441,7 @@ fn can_use_unaligned_realloc(
     alignment: usize,
     offset: usize,
 ) -> bool {
-    _mi_is_power_of_two(alignment)
+    alignment.is_power_of_two()
         && alignment <= size_of::<usize>()
         && offset == 0
         && (p.is_null() || (p as usize).is_multiple_of(alignment))

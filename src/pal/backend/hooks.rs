@@ -414,7 +414,7 @@ impl contract::Threads for Os {
     unsafe fn exit_hook_install() {}
 
     unsafe fn exit_hook_arm(theap: *mut mi_theap_t) {
-        tls::set_word(tls::EXIT_HEAP, theap as usize);
+        tls::set_word(tls::EXIT_HEAP, theap.cast());
     }
 
     fn yield_now() {
@@ -945,7 +945,7 @@ pub mod api {
     /// Must be called on the exiting thread, after its last allocator call
     /// and before its context is freed or reused.
     pub unsafe fn thread_exit() {
-        let theap = tls::word(tls::EXIT_HEAP) as *mut crate::types::mi_theap_t;
+        let theap = tls::word(tls::EXIT_HEAP).cast::<crate::types::mi_theap_t>();
         if !theap.is_null() {
             // SAFETY: `theap` is the heap this thread armed, still live.
             unsafe { crate::internal::_mi_thread_done(theap) };

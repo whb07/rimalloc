@@ -69,18 +69,20 @@ impl RequestedSize {
 
     /// Padded size without overflow checking (branchless in release).
     ///
-    /// # Safety (invariant)
+    /// # Safety
     ///
     /// The caller must guarantee `self.get() + MI_PADDING_SIZE` does not overflow
     /// and is non-zero. On the small allocation path this holds because
-    /// `size <= MI_SMALL_SIZE_MAX` (≤ 1024) and `MI_PADDING_SIZE` is tiny; on
-    /// other paths where overflow is possible, use `checked_padded` instead.
-    /// A `debug_assert!` catches violations in debug builds.
+    /// `size <= MI_SMALL_SIZE_MAX` (≤ 1024) and `size > 0`; on other paths where
+    /// zero or overflow is possible, use `checked_padded` instead.
     #[inline(always)]
-    pub(crate) fn padded_unchecked(self) -> PaddedSize {
+    pub(crate) unsafe fn padded_unchecked(self) -> PaddedSize {
         crate::internal::mi_debug_assert!(
-            self.0.checked_add(crate::types::MI_PADDING_SIZE).is_some(),
-            "requested size + padding must not overflow"
+            matches!(
+                self.0.checked_add(crate::types::MI_PADDING_SIZE),
+                Some(sum) if sum > 0
+            ),
+            "requested size + padding must be non-zero and not overflow"
         );
         unsafe { PaddedSize::new_unchecked(self.0.wrapping_add(crate::types::MI_PADDING_SIZE)) }
     }

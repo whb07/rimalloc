@@ -19,7 +19,7 @@ use crate::allocator::tracking::{mi_track_free_size, mi_track_mem_defined, mi_tr
 use crate::bits::MI_INTPTR_SIZE;
 use crate::core_types::Errno;
 use crate::internal::{
-    __mi_stat_counter_increase, __mi_stat_decrease, _mi_is_power_of_two, _mi_memset_aligned, _mi_os_page_size_typed, _mi_ptr_page, _mi_safe_ptr_page_registered, MI_DEBUG, MI_GUARDED,
+    __mi_stat_counter_increase, __mi_stat_decrease, _mi_memset_aligned, _mi_os_page_size_typed, _mi_ptr_page, _mi_safe_ptr_page_registered, MI_DEBUG, MI_GUARDED,
     MI_LARGE_MAX_OBJ_SIZE, MI_MiB, MI_SECURE, MI_TRACK_ENABLED, mi_block_next, mi_block_nextx,
     mi_block_ptr_is_guarded, mi_block_set_next_typed, mi_is_in_same_page, mi_page_all_free,
     mi_page_block_size, mi_page_has_interior_pointers, mi_page_is_abandoned_mapped,
@@ -34,18 +34,6 @@ use crate::types::{
 };
 
 use abandoned::collect_after_remote_free;
-
-#[cfg(mi_c_malloc_fast)]
-unsafe extern "C" {
-    /// The fast C override build never pads, so its `_mi_padding_shrink` is an
-    /// empty hidden function defined with the fast-override assembly stubs.
-    #[link_name = "__rimalloc_padding_shrink"]
-    pub(crate) fn _mi_padding_shrink(
-        page: *const mi_page_t,
-        block: *const mi_block_t,
-        min_size: usize,
-    );
-}
 
 /// # Safety
 /// - Pointer validity: `page` must be non-null and point to live initialized
@@ -105,7 +93,7 @@ unsafe fn mi_page_ptr_unalign_typed(
             .offset_from(mi_page_start(page.as_ptr())) as usize
     };
     let block_size = unsafe { mi_page_block_size(page.as_ptr()) };
-    let adjust = if _mi_is_power_of_two(block_size) {
+    let adjust = if block_size.is_power_of_two() {
         diff & (block_size - 1)
     } else {
         diff % block_size
@@ -198,8 +186,7 @@ unsafe fn mi_page_decode_padding(
     canary_ok && *delta <= *bsize
 }
 
-#[cfg(not(mi_c_malloc_fast))]
-#[inline(never)]
+#[inline]
 /// Shrink the logical padding delta so at least `min_size` bytes are reported
 /// usable when the page's physical block size permits it.
 ///
@@ -211,7 +198,7 @@ unsafe fn mi_page_decode_padding(
 /// stable with no concurrent free or realloc. If shrinking is required,
 /// `bsize - min_size` must fit the padding trailer's `u32` delta field, as it
 /// does for allocator-produced aligned allocation layouts.
-pub(crate) unsafe extern "C" fn _mi_padding_shrink(
+pub(crate) unsafe fn _mi_padding_shrink(
     page: *const mi_page_t,
     block: *const mi_block_t,
     min_size: usize,
@@ -578,20 +565,17 @@ pub(crate) unsafe fn mi_free_block_mt(
     unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
 
     if MI_DEBUG > 0 && MI_TRACK_ENABLED == 0 && !was_guarded {
-        let mut dbgsize = unsafe { crate::allocator::free::mi_usable_size(block.cast::<c_void>()) };
-        if dbgsize > MI_MiB {
-            dbgsize = MI_MiB;
-        }
+        let dbgsize = usable.min(MI_MiB);
         unsafe {
             _mi_memset_aligned(block.cast::<c_void>(), MI_DEBUG_FREED as i32, dbgsize);
         }
     }
 
     let atomic_tf = unsafe { page_ptr.thread_free_cell() };
-    let mut expected = atomic_tf.load_relaxed();
+    let mut expected = unsafe { atomic_tf.load_relaxed() };
     let (previous, published) = loop {
         unsafe { mi_block_set_next_typed(page_ptr, bp, expected.head()) };
-        match atomic_tf.try_push(expected, bp) {
+        match unsafe { atomic_tf.try_push(expected, bp) } {
             crate::core_types::RemotePushResult::Published { previous, head } => {
                 break (previous, head);
             }
@@ -1485,7 +1469,7 @@ pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
 pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize) {
     unsafe {
         crate::internal::mi_assert!(
-            crate::internal::_mi_is_power_of_two(alignment)
+            alignment.is_power_of_two()
                 && (p.is_null() || (p as usize).is_multiple_of(alignment))
         );
         mi_free_size(p, size);
@@ -1498,7 +1482,7 @@ pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, align
 pub unsafe extern "C" fn mi_free_aligned(p: *mut c_void, alignment: usize) {
     unsafe {
         crate::internal::mi_assert!(
-            crate::internal::_mi_is_power_of_two(alignment)
+            alignment.is_power_of_two()
                 && (p.is_null() || (p as usize).is_multiple_of(alignment))
         );
         mi_free(p);

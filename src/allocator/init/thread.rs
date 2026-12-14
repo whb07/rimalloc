@@ -168,7 +168,6 @@ pub(super) unsafe fn guarded_init(theap: *mut mi_theap_t) {
     #[cfg(not(feature = "guarded"))]
     {
         let _ = theap;
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 }
 

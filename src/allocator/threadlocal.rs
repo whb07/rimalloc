@@ -440,6 +440,27 @@ pub extern "C" fn _mi_thread_locals_done() {
     }
 }
 
+/// Ensures this thread's slot array can store `key` without writing a value.
+#[inline(never)]
+pub(crate) fn _mi_thread_local_reserve(key: mi_thread_local_t) -> bool {
+    crate::internal::mi_debug_assert!(key != 0);
+    let idx = mi_key_index(key);
+    let has_slot = {
+        // SAFETY: this entry creates the sole operation-scoped view of the
+        // current thread's stable TLS pointer.
+        let tls = unsafe { CurrentThreadLocals::current_unchecked() };
+        idx.get() < tls.count()
+    };
+    if has_slot {
+        return true;
+    }
+    // SAFETY: this slow entry holds the only current-thread view and consumes
+    // it through expansion before the TLS pointer can change.
+    unsafe { CurrentThreadLocals::current_unchecked() }
+        .expand_to_include(idx)
+        .is_some()
+}
+
 #[inline(never)]
 pub extern "C" fn _mi_thread_local_set(
     key: mi_thread_local_t,

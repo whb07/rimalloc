@@ -4,9 +4,9 @@
 //! on, so the embedder tells the allocator where the calling thread's
 //! [`ThreadContext`] is. The context's address doubles as the thread id.
 
-use core::cell::UnsafeCell;
+use core::cell::Cell;
 use core::ffi::c_void;
-use core::ptr::NonNull;
+use core::ptr::{self, NonNull};
 
 use super::platform;
 use crate::pal::contract::{self, ThreadSlot};
@@ -27,7 +27,7 @@ const _: () = assert!(EXIT_HEAP < WORDS);
 /// move while its thread can allocate.
 #[repr(C, align(64))]
 pub struct ThreadContext {
-    words: UnsafeCell<[usize; WORDS]>,
+    words: [Cell<*mut c_void>; WORDS],
 }
 
 // SAFETY: the allocator reads and writes a context only on the thread whose
@@ -39,7 +39,7 @@ impl ThreadContext {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            words: UnsafeCell::new([0; WORDS]),
+            words: [const { Cell::new(ptr::null_mut()) }; WORDS],
         }
     }
 }
@@ -63,26 +63,28 @@ fn current() -> NonNull<ThreadContext> {
     unsafe { platform::__rimalloc_hooks_v1_thread_context() }
 }
 
-/// Reads word `index` of the calling thread's context.
+/// Reads pointer slot `index` of the calling thread's context.
 #[inline(always)]
-pub(super) fn word(index: usize) -> usize {
+pub(super) fn word(index: usize) -> *mut c_void {
     // SAFETY: the embedder returns the calling thread's live context, which
     // only this thread accesses.
-    unsafe { (*current().as_ref().words.get())[index] }
+    unsafe { current().as_ref() }.words[index].get()
 }
 
-/// Writes word `index` of the calling thread's context.
+/// Writes pointer slot `index` of the calling thread's context.
 #[inline(always)]
-pub(super) fn set_word(index: usize, value: usize) {
+pub(super) fn set_word(index: usize, value: *mut c_void) {
     // SAFETY: as in `word`.
-    unsafe { (*current().as_ref().words.get())[index] = value };
+    unsafe { current().as_ref() }.words[index].set(value);
 }
 
-/// Returns the calling thread's context to its initial all-zero state.
+/// Returns the calling thread's context to its initial all-null state.
 #[inline]
 pub(super) fn clear() {
     // SAFETY: as in `word`.
-    unsafe { *current().as_ref().words.get() = [0; WORDS] };
+    for cell in &unsafe { current().as_ref() }.words {
+        cell.set(ptr::null_mut());
+    }
 }
 
 pub(crate) struct Tls;
@@ -92,17 +94,23 @@ impl contract::Tls for Tls {
 
     #[inline(always)]
     fn get<const SLOT: usize>() -> *mut c_void {
-        word(SLOT) as *mut c_void
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
+        word(SLOT)
     }
 
     #[inline(always)]
     fn set<const SLOT: usize>(value: *mut c_void) {
-        set_word(SLOT, value as usize);
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
+        set_word(SLOT, value);
     }
 
     /// The address of the thread's context.
     #[inline(always)]
     fn thread_id() -> mi_threadid_t {
-        current().as_ptr() as mi_threadid_t
+        current().as_ptr().addr() as mi_threadid_t
     }
 }

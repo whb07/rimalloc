@@ -7,7 +7,7 @@ use crate::allocator::heap::{_mi_heap_theap_get_or_init, _mi_heap_theap_get_peek
 use crate::allocator::thread_heap::{_mi_theap_incref_typed, mi_theap_decref_inline};
 use crate::pal::{self, ThreadSlot};
 use crate::types::{MI_THREADID_ABANDONED_MAPPED, mi_heap_t, mi_theap_t, mi_threadid_t};
-use crate::types::{PagePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadId};
+use crate::types::{PagePtr, ThreadHeapPtr};
 
 /// Returns the stable address of the statically initialized empty thread-heap
 /// sentinel. The raw pointer is non-owning and grants no dereference rights.
@@ -164,17 +164,10 @@ pub(super) unsafe fn theap_default_set(theap: *mut mi_theap_t) {
             || unsafe { (*(*theap).tld).thread_id } == crate::allocator::init::_mi_thread_id()
     );
     let theap = unsafe { ThreadHeapPtr::new_unchecked(theap) };
-    let current = unsafe { ThreadId::new_unchecked(pal::_mi_prim_thread_id()) };
-    let theap = match unsafe { theap.try_local(current) } {
-        Ok(theap) => theap,
-        Err(theap) => unsafe { ThreadHeapLocal::new_unchecked(theap) },
-    };
-
     unsafe { theap_default_set_typed(theap, ThreadHeapPtr::new(theap_old)) };
 }
 
-unsafe fn theap_default_set_typed(theap: ThreadHeapLocal, theap_old: Option<ThreadHeapPtr>) {
-    let theap_ptr = theap.ptr();
+unsafe fn theap_default_set_typed(theap_ptr: ThreadHeapPtr, theap_old: Option<ThreadHeapPtr>) {
     let theap_raw = theap_ptr.as_ptr();
     let new_heap = unsafe { crate::internal::_mi_theap_heap(theap_raw) };
     pal::tls_set::<{ ThreadSlot::THEAP_DEFAULT }>(theap_raw.cast());
@@ -213,20 +206,12 @@ pub(super) unsafe fn theap_cached_set(theap: *mut mi_theap_t) {
     if ptr::eq(prev, stored) {
         return;
     }
-    let theap = ThreadHeapPtr::new(theap).map(|theap| {
-        let current = unsafe { ThreadId::new_unchecked(pal::_mi_prim_thread_id()) };
-        match unsafe { theap.try_local(current) } {
-            Ok(theap) => theap,
-            Err(theap) => unsafe { ThreadHeapLocal::new_unchecked(theap) },
-        }
-    });
-
-    unsafe { theap_cached_set_typed(stored, theap, ThreadHeapPtr::new(prev)) };
+    unsafe { theap_cached_set_typed(stored, ThreadHeapPtr::new(theap), ThreadHeapPtr::new(prev)) };
 }
 
 unsafe fn theap_cached_set_typed(
     stored: *mut mi_theap_t,
-    theap: Option<ThreadHeapLocal>,
+    theap: Option<ThreadHeapPtr>,
     prev: Option<ThreadHeapPtr>,
 ) {
     pal::tls_set::<{ ThreadSlot::THEAP_CACHED }>(stored.cast());
@@ -238,7 +223,7 @@ unsafe fn theap_cached_set_typed(
     // is not accessed afterward.
     unsafe {
         if let Some(theap) = theap {
-            _mi_theap_incref_typed(theap.ptr());
+            _mi_theap_incref_typed(theap);
         }
         if let Some(prev) = prev {
             mi_theap_decref_inline(prev);

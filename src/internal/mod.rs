@@ -51,7 +51,7 @@ use crate::core_types::PageQueuePtr;
 #[cfg(feature = "guarded")]
 use self::guarded::GuardedConfig;
 pub(crate) use crate::os::{
-    _mi_os_alloc, _mi_os_commit, _mi_os_commit_ex, _mi_os_free, _mi_os_free_ex,
+    _mi_os_commit, _mi_os_commit_ex, _mi_os_free, _mi_os_free_ex,
     _mi_os_good_alloc_size, _mi_os_has_overcommit, _mi_os_has_virtual_reserve,
     _mi_os_page_size_typed, _mi_os_purge, _mi_os_reuse, _mi_os_virtual_address_bits,
 };
@@ -107,8 +107,14 @@ macro_rules! mi_debug_assert {
             )
         }
     }};
-    ($expr:expr, $($arg:tt)+) => {{
-        $crate::internal::mi_debug_assert!($expr);
+    ($expr:expr, $msg:literal $(,)?) => {{
+        if $crate::internal::MI_DEBUG > 0 && !$expr {
+            $crate::internal::_mi_rust_assert_fail(
+                concat!(stringify!($expr), ": ", $msg, "\0").as_ptr().cast(),
+                concat!(file!(), "\0").as_ptr().cast(),
+                line!(),
+            )
+        }
     }};
 }
 pub(crate) use mi_debug_assert;
@@ -129,8 +135,27 @@ macro_rules! mi_debug_assert_eq {
             }
         }
     }};
-    ($left:expr, $right:expr, $($arg:tt)+) => {{
-        $crate::internal::mi_debug_assert_eq!($left, $right);
+    ($left:expr, $right:expr, $msg:literal $(,)?) => {{
+        if $crate::internal::MI_DEBUG > 0 {
+            let left = &$left;
+            let right = &$right;
+            if !(*left == *right) {
+                $crate::internal::_mi_rust_assert_fail(
+                    concat!(
+                        stringify!($left),
+                        " == ",
+                        stringify!($right),
+                        ": ",
+                        $msg,
+                        "\0"
+                    )
+                    .as_ptr()
+                    .cast(),
+                    concat!(file!(), "\0").as_ptr().cast(),
+                    line!(),
+                )
+            }
+        }
     }};
 }
 pub(crate) use mi_debug_assert_eq;
@@ -141,9 +166,9 @@ macro_rules! mi_assert {
             $crate::internal::mi_debug_assert!($expr);
         }
     }};
-    ($expr:expr, $($arg:tt)+) => {{
+    ($expr:expr, $msg:literal $(,)?) => {{
         if $crate::internal::MI_DEBUG > 0 {
-            $crate::internal::mi_debug_assert!($expr, $($arg)+);
+            $crate::internal::mi_debug_assert!($expr, $msg);
         }
     }};
 }
@@ -184,11 +209,6 @@ pub const fn MI_UNUSED<T>(_x: &T) {}
 
 #[inline]
 pub const fn MI_UNUSED_RELEASE<T>(_x: &T) {}
-
-#[inline]
-pub const fn _mi_is_power_of_two(x: usize) -> bool {
-    (x & x.wrapping_sub(1)) == 0
-}
 
 #[inline]
 pub fn _mi_is_aligned(p: *const c_void, alignment: usize) -> bool {

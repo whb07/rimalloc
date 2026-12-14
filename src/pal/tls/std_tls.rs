@@ -22,11 +22,17 @@ impl contract::Tls for Tls {
 
     #[inline]
     fn get<const SLOT: usize>() -> *mut c_void {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         SLOTS.with(|slots| slots[SLOT].get())
     }
 
     #[inline]
     fn set<const SLOT: usize>(value: *mut c_void) {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         SLOTS.with(|slots| slots[SLOT].set(value));
     }
 

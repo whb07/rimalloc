@@ -129,13 +129,13 @@ pub unsafe fn mi_track_malloc(p: *mut c_void, reqsize: usize, zero: bool) {
         if MI_TRACK_ENABLED != 0 {
             unsafe { mi_track_malloc_size(p, reqsize, usable, zero) };
         }
+    } else if MI_TRACK_ENABLED != 0 {
+        let usable = unsafe { crate::allocator::free::mi_usable_size(p.cast_const()) };
+        crate::internal::mi_assert_internal!(usable >= reqsize);
+        unsafe { mi_track_malloc_size(p, reqsize, usable, zero) };
     } else {
         crate::internal::mi_assert_internal!(
             unsafe { crate::allocator::free::mi_usable_size(p.cast_const()) } >= reqsize
         );
-        if MI_TRACK_ENABLED != 0 {
-            let size = unsafe { crate::allocator::free::mi_usable_size(p.cast_const()) };
-            unsafe { mi_track_malloc_size(p, reqsize, size, zero) };
-        }
     }
 }

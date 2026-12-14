@@ -37,7 +37,6 @@ impl MainHeap {
 }
 
 #[repr(transparent)]
-#[derive(Clone, Copy)]
 pub(crate) struct OwnedHeap(HeapPtr);
 
 impl OwnedHeap {
@@ -63,7 +62,7 @@ impl OwnedHeap {
     }
 
     #[inline(always)]
-    pub(crate) fn ptr(self) -> HeapPtr {
+    pub(crate) fn ptr(&self) -> HeapPtr {
         self.0
     }
 }

@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn page_arena_membership_rejects_invalid_states_and_preserves_exact_range() {
-        let mut bitmap = MaybeUninit::<mi_bitmap_t>::zeroed();
+        let mut bitmap = crate::bitmap::TestBitmap::<1>::zeroed();
         let mut arena_pages = MaybeUninit::<mi_arena_pages_t>::zeroed();
         let mut arena = MaybeUninit::<mi_arena_t>::zeroed();
         let mut heap = MaybeUninit::<mi_heap_t>::zeroed();
@@ -250,7 +250,8 @@ mod tests {
             (*arena_raw).arena_idx = 0;
             (*arena_raw).slice_count = 16;
             let arena_ptr = ArenaPtr::new_unchecked(arena_raw);
-            let range = crate::types::SliceRange::new(5, 2, arena_ptr).unwrap();
+            let range =
+                crate::types::SliceRange::new(5, 2, arena_ptr.slice_count()).unwrap();
             let arena_memid = crate::types::MemId::<crate::types::ArenaMem>::arena(
                 arena_ptr,
                 range,

@@ -26,14 +26,3 @@ const _: () = {
     assert!(offset_of!(mi_page_t, xthread_free) == 0x20);
     assert!(offset_of!(mi_page_t, block_size) == 0x28);
 };
-
-core::arch::global_asm!(
-    // Global + hidden so other codegen units of the crate can call it without
-    // exporting a symbol from the linked library.
-    ".globl __rimalloc_padding_shrink",
-    ".hidden __rimalloc_padding_shrink",
-    ".type __rimalloc_padding_shrink,@function",
-    "__rimalloc_padding_shrink:",
-    "ret",
-    ".size __rimalloc_padding_shrink, .-__rimalloc_padding_shrink",
-);

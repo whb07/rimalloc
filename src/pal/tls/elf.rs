@@ -51,6 +51,9 @@ impl contract::Tls for Tls {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn get<const SLOT: usize>() -> *mut c_void {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         let value: *mut c_void;
         // SAFETY: the linker resolves the block's offset from the thread
         // pointer, FS is the thread pointer, and `SLOT` is within the block.
@@ -70,6 +73,9 @@ impl contract::Tls for Tls {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn set<const SLOT: usize>(value: *mut c_void) {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         // SAFETY: as in `get`; the block belongs to the calling thread.
         unsafe {
             asm!(
@@ -103,6 +109,9 @@ impl contract::Tls for Tls {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn get<const SLOT: usize>() -> *mut c_void {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         let value: *mut c_void;
         // SAFETY: the linker resolves the block's offset from the thread
         // pointer, TPIDR_EL0 is the thread pointer, and `SLOT` is within the
@@ -127,6 +136,9 @@ impl contract::Tls for Tls {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn set<const SLOT: usize>(value: *mut c_void) {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         // SAFETY: as in `get`; the block belongs to the calling thread.
         unsafe {
             asm!(
@@ -163,6 +175,9 @@ impl contract::Tls for Tls {
     #[cfg(target_arch = "riscv64")]
     #[inline(always)]
     fn get<const SLOT: usize>() -> *mut c_void {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         let value: *mut c_void;
         // SAFETY: the linker resolves the block's offset from the thread
         // pointer, `tp` is the thread pointer, and `SLOT` is within the block.
@@ -183,6 +198,9 @@ impl contract::Tls for Tls {
     #[cfg(target_arch = "riscv64")]
     #[inline(always)]
     fn set<const SLOT: usize>(value: *mut c_void) {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         // SAFETY: as in `get`; the block belongs to the calling thread.
         unsafe {
             asm!(

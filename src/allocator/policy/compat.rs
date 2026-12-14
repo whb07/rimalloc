@@ -51,9 +51,8 @@ impl CompatPolicy {
     #[inline]
     pub(crate) fn thread_heap_policy() -> ThreadHeapPolicy {
         let reclaim_on_free = mi_option_get(mi_option_t::mi_option_page_reclaim_on_free);
-        let allow_abandon = mi_option_get(mi_option_t::mi_option_page_full_retain);
         let full_retain = mi_option_get(mi_option_t::mi_option_page_full_retain);
-        Self::thread_heap_policy_from_raw(reclaim_on_free, allow_abandon, full_retain)
+        Self::thread_heap_policy_from_raw(reclaim_on_free, full_retain, full_retain)
     }
 
     pub(super) const fn thread_heap_policy_from_raw(

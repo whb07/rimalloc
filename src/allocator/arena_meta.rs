@@ -17,12 +17,12 @@ use crate::core_types::{BlockIndex, MemId, MetaMem};
 use crate::internal::memid::mi_memid_t;
 use crate::internal::{
     _mi_align_down_ptr, _mi_align_up, _mi_arenas_alloc_aligned, _mi_arenas_free, _mi_divide_up,
-    _mi_is_aligned, _mi_memzero_aligned, _mi_os_alloc, MI_SECURE,
+    _mi_is_aligned, _mi_memzero_aligned, MI_SECURE,
 };
 use crate::allocator::init::mi_heap_main;
 use crate::os::{
     _mi_os_secure_guard_page_set_at, _mi_os_secure_guard_page_set_before,
-    _mi_os_secure_guard_page_size,
+    _mi_os_secure_guard_page_size, _mi_os_zalloc,
 };
 
 mod pages;
@@ -76,21 +76,13 @@ unsafe fn mi_meta_memid(
 /// # Safety
 ///
 /// `p` must point inside a meta allocation managed by the arena-meta allocator.
-/// If `block_idx` is non-null, it must be valid for writing one `usize`.
 #[inline]
-pub unsafe fn mi_meta_page_of_ptr(p: *mut c_void, block_idx: *mut usize) -> *mut mi_meta_page_t {
-    let mpage = unsafe {
+pub unsafe fn mi_meta_page_of_ptr(p: *mut c_void) -> *mut mi_meta_page_t {
+    unsafe {
         (_mi_align_down_ptr(p, MI_ARENA_SLICE_ALIGN).cast::<u8>())
             .add(_mi_os_secure_guard_page_size())
             .cast::<mi_meta_page_t>()
-    };
-    if !block_idx.is_null() {
-        unsafe {
-            *block_idx =
-                (p.cast::<u8>().offset_from(mpage.cast::<u8>()) as usize) / MI_META_BLOCK_SIZE;
-        }
     }
-    mpage
 }
 
 /// # Safety
@@ -116,9 +108,7 @@ pub unsafe fn mi_meta_block_start(
             .add(block_idx * MI_META_BLOCK_SIZE)
             .cast::<c_void>()
     };
-    crate::internal::mi_assert_internal!(
-        mpage == unsafe { mi_meta_page_of_ptr(p, ptr::null_mut()) }
-    );
+    crate::internal::mi_assert_internal!(mpage == unsafe { mi_meta_page_of_ptr(p) });
     p
 }
 
@@ -230,7 +220,7 @@ pub(crate) unsafe extern "C" fn _mi_meta_zalloc(
             }
         }
 
-        _mi_os_alloc(size, pmemid)
+        _mi_os_zalloc(size, pmemid)
     }
 }
 
@@ -251,7 +241,7 @@ pub(crate) unsafe extern "C" fn _mi_meta_free(p: *mut c_void, size: usize, memid
             crate::internal::mi_assert_internal!(
                 _mi_divide_up(size, MI_META_BLOCK_SIZE) == block_count
             );
-            crate::internal::mi_assert_internal!(mi_meta_page_of_ptr(p, ptr::null_mut()) == mpage);
+            crate::internal::mi_assert_internal!(mi_meta_page_of_ptr(p) == mpage);
             crate::internal::mi_assert_internal!(
                 block_idx + block_count <= MI_META_BLOCKS_PER_PAGE
             );

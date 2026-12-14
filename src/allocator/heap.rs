@@ -15,7 +15,8 @@ use crate::allocator::page_map::_mi_safe_ptr_page;
 use crate::allocator::stats::{_mi_stats_merge_into, mi_stats_header_init};
 use crate::allocator::thread_heap::{_mi_theap_create, _mi_theap_free};
 use crate::allocator::threadlocal::{
-    _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get, _mi_thread_local_set,
+    _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get,
+    _mi_thread_local_reserve, _mi_thread_local_set,
 };
 use crate::atomic::{mi_lock_acquire, mi_lock_done, mi_lock_init, mi_lock_release};
 #[cfg(mi_os_process)]
@@ -26,8 +27,6 @@ use crate::allocator::alloc::mi_heap_zalloc;
 use crate::allocator::free::mi_free;
 use crate::prim::{_mi_prim_thread_yield};
 use crate::types::{mi_heap_t, mi_theap_t};
-
-const MI_THEAP_TLS_BUSY: *mut mi_theap_t = core::ptr::dangling_mut::<mi_theap_t>();
 
 /// # Safety
 ///
@@ -373,14 +372,10 @@ unsafe extern "C" fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap
     // initialized and stable for the current-thread lookup.
     let mut theap = _mi_thread_local_get(unsafe { (*heap).theap }).cast::<mi_theap_t>();
     if theap.is_null() {
-        // Publishing BUSY reserves this current-thread slot before allocation;
-        // the safe TLS boundary reports whether backing could be acquired.
-        if !_mi_thread_local_set(
-            // SAFETY: the caller keeps the live heap's reserved TLS key stable
-            // through this current-thread publication.
-            unsafe { (*heap).theap },
-            MI_THEAP_TLS_BUSY.cast::<c_void>(),
-        ) {
+        // Reserve this current-thread slot before allocating the thread heap
+        // so final publication cannot fail due to slot-table growth.
+        let key = unsafe { (*heap).theap };
+        if !_mi_thread_local_reserve(key) {
             _mi_error_message_fmt(
                 Errno::EFAULT,
                 format_args!("unable to allocate memory for thread local storage\n"),
@@ -391,14 +386,6 @@ unsafe extern "C" fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap
         // theap creation, and the constructor's callbacks are synchronous and
         // obey the no-incompatible-reentry/no-unwind contract.
         theap = unsafe { _mi_theap_create(heap, (*_mi_theap_default_safe()).tld) };
-        // Publish either the initialized result or null. In particular, create
-        // failure clears BUSY before the diagnostic callback can run.
-        _mi_thread_local_set(
-            // SAFETY: the caller keeps the live heap's reserved TLS key stable
-            // through this terminal current-thread publication.
-            unsafe { (*heap).theap },
-            theap.cast::<c_void>(),
-        );
         if theap.is_null() {
             _mi_error_message_fmt(
                 Errno::EFAULT,
@@ -406,6 +393,8 @@ unsafe extern "C" fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap
             );
             return ptr::null_mut();
         }
+        let published = _mi_thread_local_set(key, theap.cast::<c_void>());
+        crate::internal::mi_assert_internal!(published);
     }
     theap
 }

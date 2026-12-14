@@ -210,7 +210,8 @@ impl ClaimedArenaSlices {
             return None;
         }
 
-        let Ok(range) = crate::core_types::SliceRange::new(start, count, arena) else {
+        let arena_slices = unsafe { arena.slice_count() };
+        let Ok(range) = crate::core_types::SliceRange::new(start, count, arena_slices) else {
             crate::internal::mi_assert_internal!(false);
             // SAFETY: the successful bitmap claim above owns this exact range,
             // so failure to represent it must return those bits before exit.
@@ -503,9 +504,11 @@ unsafe fn mi_arena_try_alloc_at(
     if commit {
         if already_committed < slice_count {
             let commit_run = |run_start: usize, run_len: usize, is_zero_out: &mut bool| -> bool {
-                let Ok(sub_range) =
-                    crate::core_types::SliceRange::new(run_start, run_len, arena_ptr)
-                else {
+                let Ok(sub_range) = crate::core_types::SliceRange::new(
+                    run_start,
+                    run_len,
+                    unsafe { arena_ptr.slice_count() },
+                ) else {
                     crate::internal::mi_assert_internal!(false);
                     return false;
                 };
@@ -1440,7 +1443,7 @@ unsafe fn mi_page_block_start(block_size: crate::core_types::BlockSize, os_align
                 && block_size > os_page_size))
     {
         _mi_align_up(crate::internal::mi_page_info_size(), os_page_size)
-    } else if crate::internal::_mi_is_power_of_two(block_size)
+    } else if block_size.is_power_of_two()
         && block_size <= MI_PAGE_MAX_START_BLOCK_ALIGN2
     {
         _mi_align_up(crate::internal::mi_page_info_size(), block_size)
@@ -1510,7 +1513,7 @@ unsafe fn mi_arenas_page_alloc_fresh(
                 block_start = 0;
                 if block_size_raw >= size_of::<usize>()
                     && block_size_raw <= MI_PAGE_BLOCK_START_MAX_OFFSET
-                    && crate::internal::_mi_is_power_of_two(block_size_raw)
+                    && block_size_raw.is_power_of_two()
                 {
                     block_start += block_size_raw;
                 }
@@ -1854,9 +1857,7 @@ pub(crate) unsafe fn _mi_arenas_page_alloc(
     let block_size_raw = block_size.get();
     let block_alignment_raw = block_alignment.get();
     let allocation = if block_alignment_raw > MI_PAGE_MAX_OVERALLOC_ALIGN {
-        crate::internal::mi_assert_internal!(crate::internal::_mi_is_power_of_two(
-            block_alignment_raw
-        ));
+        crate::internal::mi_assert_internal!(block_alignment_raw.is_power_of_two());
         // SAFETY: the outer contract keeps the thread heap, registry/backing,
         // page map, OS state, and callbacks live for singleton initialization.
         unsafe { mi_arenas_page_singleton_alloc(owner, block_size, block_alignment) }
@@ -2268,9 +2269,8 @@ pub(crate) unsafe fn _mi_arenas_page_try_reabandon_to_mapped_arena(
 #[cfg(test)]
 mod claim_tests {
     use super::*;
-    use crate::bitmap::mi_bbitmap_is_setN;
+    use crate::bitmap::{TestBinnedBitmap, TestBitmap, mi_bbitmap_is_setN};
     use core::mem::MaybeUninit;
-    use std::alloc::{Layout, alloc_zeroed, dealloc};
 
     #[test]
     fn arena_start_index_stays_inside_the_typed_cycle_domain() {
@@ -2348,12 +2348,10 @@ mod claim_tests {
     }
 
     fn with_claim_fixture(test: impl FnOnce(ArenaPtr, *mut mi_bbitmap_t)) {
-        let layout = Layout::new::<mi_bbitmap_t>();
-        // SAFETY: the allocated bitmap and stack arena remain live throughout
-        // `test`; all initialized free bits are restored before deallocation.
+        let mut bitmap_storage = TestBinnedBitmap::<1>::zeroed();
+        let bitmap = bitmap_storage.as_mut_ptr();
+        // SAFETY: the stack bitmap and arena remain live throughout `test`.
         unsafe {
-            let bitmap = alloc_zeroed(layout).cast::<mi_bbitmap_t>();
-            assert!(!bitmap.is_null());
             mi_bbitmap_init(bitmap, 16, true);
             assert!(mi_bbitmap_setN(bitmap, 5, 3));
 
@@ -2364,7 +2362,6 @@ mod claim_tests {
             let arena = ArenaPtr::new_unchecked(arena_raw);
 
             test(arena, bitmap);
-            dealloc(bitmap.cast(), layout);
         }
     }
 
@@ -2422,12 +2419,11 @@ mod claim_tests {
     #[cfg(not(miri))]
     #[test]
     fn pending_fresh_page_rollback_clears_heap_bit_and_separate_metadata() {
-        let bitmap_layout = Layout::new::<mi_bitmap_t>();
+        let mut bitmap_storage = TestBitmap::<1>::zeroed();
+        let bitmap = bitmap_storage.as_mut_ptr();
         // SAFETY: all raw fixtures are initialized and remain live through the
         // pending transaction; the None memid makes backing release a no-op.
         unsafe {
-            let bitmap = alloc_zeroed(bitmap_layout).cast::<mi_bitmap_t>();
-            assert!(!bitmap.is_null());
             mi_bitmap_init(bitmap, 16, true);
 
             let mut arena_pages = MaybeUninit::<mi_arena_pages_t>::zeroed();
@@ -2460,18 +2456,16 @@ mod claim_tests {
             drop(reused);
             assert!(mi_bitmap_is_clearN(bitmap, 5, 1));
             assert_eq!((*page_meta.as_ptr()).block_size, 0);
-            dealloc(bitmap.cast(), bitmap_layout);
         }
     }
 
     #[test]
     fn pending_fresh_page_drop_restores_heap_bit_for_reuse() {
-        let bitmap_layout = Layout::new::<mi_bitmap_t>();
+        let mut bitmap_storage = TestBitmap::<1>::zeroed();
+        let bitmap = bitmap_storage.as_mut_ptr();
         // SAFETY: raw bitmap fixtures remain initialized and live through both
         // pending transactions; the None memid makes backing release a no-op.
         unsafe {
-            let bitmap = alloc_zeroed(bitmap_layout).cast::<mi_bitmap_t>();
-            assert!(!bitmap.is_null());
             mi_bitmap_init(bitmap, 16, true);
             let mut arena_pages = MaybeUninit::<mi_arena_pages_t>::zeroed();
             ptr::addr_of_mut!((*arena_pages.as_mut_ptr()).pages).write(bitmap);
@@ -2490,8 +2484,6 @@ mod claim_tests {
                 drop(pending);
                 assert!(mi_bitmap_is_clearN(bitmap, 5, 1));
             }
-
-            dealloc(bitmap.cast(), bitmap_layout);
         }
     }
 }

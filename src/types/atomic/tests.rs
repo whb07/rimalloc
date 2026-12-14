@@ -164,8 +164,8 @@ fn atomic_thread_free_claims_and_releases_ownership_bit() {
         (&atomic as *const AtomicUsize).cast_mut().cast::<usize>(),
     ));
 
-    assert!(!field.load_relaxed().is_owned());
     unsafe {
+        assert!(!field.load_relaxed().is_owned());
         assert!(field.claim_acq_rel());
         assert!(field.load_relaxed().is_owned());
         assert!(!field.claim_acq_rel());
@@ -192,7 +192,7 @@ fn atomic_thread_free_take_head_preserves_owner_bit() {
     let list = unsafe { field.detach_head() };
     assert_eq!(list.head().map(BlockPtr::as_ptr), Some(head.as_ptr()));
 
-    let remaining = field.load_relaxed();
+    let remaining = unsafe { field.load_relaxed() };
     assert!(remaining.is_owned());
     assert!(remaining.head().is_none());
 }
@@ -209,7 +209,7 @@ fn remote_push_publishes_head_and_atomic_detach_owns_it() {
     let field = unsafe { page.thread_free_cell() };
 
     let published = loop {
-        match field.try_push(initial, block) {
+        match unsafe { field.try_push(initial, block) } {
             RemotePushResult::Published { previous, head } => {
                 assert_eq!(previous.raw(), initial.raw());
                 assert_eq!(head.head().as_ptr(), block.as_ptr());
@@ -228,7 +228,7 @@ fn remote_push_publishes_head_and_atomic_detach_owns_it() {
 
     let detached = unsafe { field.detach_head() };
     assert_eq!(detached.head().map(BlockPtr::as_ptr), Some(block.as_ptr()));
-    assert!(field.load_relaxed().head().is_none());
+    assert!(unsafe { field.load_relaxed() }.head().is_none());
 }
 
 #[test]
@@ -243,12 +243,12 @@ fn remote_push_retry_returns_observation_without_consuming_block() {
     let page = unsafe { PagePtr::new_unchecked(raw_page) };
     let field = unsafe { page.thread_free_cell() };
 
-    match field.try_push(stale, block) {
+    match unsafe { field.try_push(stale, block) } {
         RemotePushResult::Retry { observed } => assert_eq!(observed.raw(), live.raw()),
         RemotePushResult::Published { .. } => panic!("stale CAS must retry"),
     }
     assert_eq!(block.as_ptr(), ptr::addr_of_mut!(raw_block));
-    assert_eq!(field.load_relaxed().raw(), live.raw());
+    assert_eq!(unsafe { field.load_relaxed() }.raw(), live.raw());
 }
 
 #[test]

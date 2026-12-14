@@ -19,7 +19,7 @@ use crate::core_types::{
 use crate::internal::memid::{_mi_memid_none, mi_memid_t};
 use crate::internal::{
     __mi_stat_counter_increase_mt, __mi_stat_decrease_mt, __mi_stat_increase_mt, _mi_align_up,
-    _mi_align_up_ptr, _mi_is_power_of_two, _mi_memzero_aligned, _mi_preloading, _mi_subproc,
+    _mi_align_up_ptr, _mi_memzero_aligned, _mi_preloading, _mi_subproc,
     MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED,
 };
 use crate::prim::mi_os_mem_config_t;
@@ -1090,7 +1090,7 @@ unsafe fn mi_os_prim_alloc(
         let large_page_size = (*mi_os_mem_config_ptr()).large_page_size;
         if large_page_size > 0
             && size >= 8 * large_page_size
-            && _mi_is_power_of_two(try_alignment)
+            && try_alignment.is_power_of_two()
             && try_alignment < large_page_size
         {
             try_alignment = large_page_size;

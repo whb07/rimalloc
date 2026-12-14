@@ -53,78 +53,147 @@ pub type mi_xset_t = bool;
 pub const MI_BIT_SET: mi_xset_t = true;
 pub const MI_BIT_CLEAR: mi_xset_t = false;
 
-macro_rules! define_bitmap_types {
-    ($align:literal) => {
-        #[repr(C, align($align))]
-        #[derive(Debug)]
-        pub struct mi_bchunk_s {
-            pub bfields: [AtomicUsize; MI_BCHUNK_FIELDS],
-        }
-
-        impl Default for mi_bchunk_s {
-            fn default() -> Self {
-                Self {
-                    bfields: core::array::from_fn(|_| AtomicUsize::new(0)),
-                }
-            }
-        }
-
-        pub type mi_bchunk_t = mi_bchunk_s;
-        pub type mi_bchunkmap_t = mi_bchunk_t;
-
-        #[repr(C, align($align))]
-        #[derive(Debug)]
-        pub struct mi_bitmap_s {
-            pub chunk_count: AtomicUsize,
-            pub _padding: [usize; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 1],
-            pub chunkmap: mi_bchunkmap_t,
-            pub chunks: [mi_bchunk_t; MI_BITMAP_MAX_CHUNK_COUNT],
-        }
-
-        impl Default for mi_bitmap_s {
-            fn default() -> Self {
-                Self {
-                    chunk_count: AtomicUsize::new(0),
-                    _padding: [0; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 1],
-                    chunkmap: Default::default(),
-                    chunks: core::array::from_fn(|_| Default::default()),
-                }
-            }
-        }
-
-        pub type mi_bitmap_t = mi_bitmap_s;
-
-        #[repr(C, align($align))]
-        #[derive(Debug)]
-        pub struct mi_bbitmap_s {
-            pub chunk_count: AtomicUsize,
-            pub chunk_max_accessed: AtomicUsize,
-            pub bit_count: AtomicUsize,
-            pub _padding: [usize; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 3],
-            pub chunkmap: mi_bchunkmap_t,
-            pub chunkmap_bins: [mi_bchunkmap_t; MI_CBIN_COUNT as usize - 1],
-            pub chunks: [mi_bchunk_t; MI_BITMAP_MAX_CHUNK_COUNT],
-        }
-
-        impl Default for mi_bbitmap_s {
-            fn default() -> Self {
-                Self {
-                    chunk_count: AtomicUsize::new(0),
-                    chunk_max_accessed: AtomicUsize::new(0),
-                    bit_count: AtomicUsize::new(0),
-                    _padding: [0; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 3],
-                    chunkmap: Default::default(),
-                    chunkmap_bins: core::array::from_fn(|_| Default::default()),
-                    chunks: core::array::from_fn(|_| Default::default()),
-                }
-            }
-        }
-
-        pub type mi_bbitmap_t = mi_bbitmap_s;
-    };
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub struct mi_bchunk_s {
+    pub bfields: [AtomicUsize; MI_BCHUNK_FIELDS],
 }
 
-define_bitmap_types!(64);
+impl Default for mi_bchunk_s {
+    fn default() -> Self {
+        Self {
+            bfields: core::array::from_fn(|_| AtomicUsize::new(0)),
+        }
+    }
+}
+
+pub type mi_bchunk_t = mi_bchunk_s;
+pub type mi_bchunkmap_t = mi_bchunk_t;
+
+/// Fixed 128-byte header of a compact variable-length bitmap; `chunk_count`
+/// trailing `mi_bchunk_t` elements follow immediately after this header in the
+/// same allocation.
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub struct mi_bitmap_s {
+    pub chunk_count: AtomicUsize,
+    pub _padding: [usize; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 1],
+    pub chunkmap: mi_bchunkmap_t,
+}
+
+pub type mi_bitmap_t = mi_bitmap_s;
+
+/// Fixed 448-byte header of a compact variable-length binned bitmap;
+/// `chunk_count` trailing `mi_bchunk_t` elements follow immediately after this
+/// header in the same allocation.
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub struct mi_bbitmap_s {
+    pub chunk_count: AtomicUsize,
+    pub chunk_max_accessed: AtomicUsize,
+    pub bit_count: AtomicUsize,
+    pub _padding: [usize; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 3],
+    pub chunkmap: mi_bchunkmap_t,
+    pub chunkmap_bins: [mi_bchunkmap_t; MI_CBIN_COUNT as usize - 1],
+}
+
+pub type mi_bbitmap_t = mi_bbitmap_s;
+
+const _: () = {
+    assert!(core::mem::size_of::<mi_bitmap_t>() == 2 * MI_BCHUNK_SIZE);
+    assert!(
+        core::mem::size_of::<mi_bbitmap_t>() == (MI_CBIN_COUNT as usize + 1) * MI_BCHUNK_SIZE
+    );
+};
+
+#[cfg(test)]
+#[repr(C, align(64))]
+pub(crate) struct TestBitmap<const CHUNKS: usize = 4> {
+    header: mi_bitmap_t,
+    _chunks: [mi_bchunk_t; CHUNKS],
+}
+
+#[cfg(test)]
+impl<const CHUNKS: usize> TestBitmap<CHUNKS> {
+    pub(crate) fn zeroed() -> Self {
+        Self {
+            header: mi_bitmap_t {
+                chunk_count: AtomicUsize::new(0),
+                _padding: [0; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 1],
+                chunkmap: mi_bchunk_t::default(),
+            },
+            _chunks: core::array::from_fn(|_| mi_bchunk_t::default()),
+        }
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut mi_bitmap_t {
+        // Cast from the outer `TestBitmap` so provenance covers both the header
+        // and the trailing chunks.
+        ptr::from_mut(self).cast::<mi_bitmap_t>()
+    }
+
+    pub(crate) fn chunkmap(&self) -> &mi_bchunkmap_t {
+        &self.header.chunkmap
+    }
+}
+
+#[cfg(test)]
+#[repr(C, align(64))]
+pub(crate) struct TestBinnedBitmap<const CHUNKS: usize = 4> {
+    header: mi_bbitmap_t,
+    _chunks: [mi_bchunk_t; CHUNKS],
+}
+
+#[cfg(test)]
+impl<const CHUNKS: usize> TestBinnedBitmap<CHUNKS> {
+    pub(crate) fn zeroed() -> Self {
+        Self {
+            header: mi_bbitmap_t {
+                chunk_count: AtomicUsize::new(0),
+                chunk_max_accessed: AtomicUsize::new(0),
+                bit_count: AtomicUsize::new(0),
+                _padding: [0; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 3],
+                chunkmap: mi_bchunk_t::default(),
+                chunkmap_bins: core::array::from_fn(|_| mi_bchunk_t::default()),
+            },
+            _chunks: core::array::from_fn(|_| mi_bchunk_t::default()),
+        }
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut mi_bbitmap_t {
+        ptr::from_mut(self).cast::<mi_bbitmap_t>()
+    }
+
+    pub(crate) fn chunkmap(&self) -> &mi_bchunkmap_t {
+        &self.header.chunkmap
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn mi_bitmap_chunks_ptr(bitmap: *const mi_bitmap_t) -> *const mi_bchunk_t {
+    unsafe { bitmap.add(1).cast::<mi_bchunk_t>() }
+}
+
+#[inline(always)]
+pub(super) unsafe fn mi_bitmap_chunk<'a>(
+    bitmap: *const mi_bitmap_t,
+    chunk_idx: usize,
+) -> &'a mi_bchunk_t {
+    unsafe { &*mi_bitmap_chunks_ptr(bitmap).add(chunk_idx) }
+}
+
+#[inline(always)]
+pub(super) unsafe fn mi_bbitmap_chunks_ptr(bbitmap: *const mi_bbitmap_t) -> *const mi_bchunk_t {
+    unsafe { bbitmap.add(1).cast::<mi_bchunk_t>() }
+}
+
+#[inline(always)]
+pub(super) unsafe fn mi_bbitmap_chunk<'a>(
+    bbitmap: *const mi_bbitmap_t,
+    chunk_idx: usize,
+) -> &'a mi_bchunk_t {
+    unsafe { &*mi_bbitmap_chunks_ptr(bbitmap).add(chunk_idx) }
+}
 
 
 /// # Safety
@@ -235,7 +304,7 @@ fn mi_bchunk_xsetNC(
             mi_bfield_atomic_clear_mask(&chunk.bfields[field], mask, Some(&mut all_clear))
         };
         crate::internal::mi_debug_assert!(
-            (transition && already_set == 0) || (!transition && already_set > 0) || set
+            (transition && already_set == 0) || (!transition && already_set > 0) || !set
         );
         all_transition &= transition;
         total_already_set += already_set;
@@ -528,7 +597,7 @@ fn mi_bchunk_try_find_and_clear8(chunk: &mi_bchunk_t, pidx: &mut usize) -> bool 
 }
 
 #[inline(never)]
-fn mi_bchunk_try_find_and_clearNX(chunk: &mut mi_bchunk_t, n: usize, pidx: &mut usize) -> bool {
+fn mi_bchunk_try_find_and_clearNX(chunk: &mi_bchunk_t, n: usize, pidx: &mut usize) -> bool {
     if n == 0 || n > MI_BFIELD_BITS {
         return false;
     }
@@ -578,7 +647,7 @@ fn mi_bchunk_try_find_and_clearNX(chunk: &mut mi_bchunk_t, n: usize, pidx: &mut 
 
 #[inline(never)]
 #[allow(clippy::many_single_char_names)]
-fn mi_bchunk_try_find_and_clearNC(chunk: &mut mi_bchunk_t, n: usize, pidx: &mut usize) -> bool {
+fn mi_bchunk_try_find_and_clearNC(chunk: &mi_bchunk_t, n: usize, pidx: &mut usize) -> bool {
     if n == 0 || n > MI_BCHUNK_BITS {
         return false;
     }
@@ -742,7 +811,7 @@ unsafe fn mi_bitmap_try_find_and_claim_visit(
         let claim_fun = arg1 as *mut ThreadLocalClaimCallback;
         let claim_data = &mut *(arg2 as *mut mi_claim_fun_data_t);
         let _irq_guard = crate::pal::IrqGuard::enter();
-        let chunk = &(*bitmap).chunks[chunk_idx];
+        let chunk = mi_bitmap_chunk(bitmap, chunk_idx);
         let mut cidx = 0usize;
         if mi_bchunk_try_find_and_clear(chunk, &mut cidx) {
             let slice_index = (chunk_idx * MI_BCHUNK_BITS) + cidx;
@@ -760,7 +829,7 @@ unsafe fn mi_bitmap_try_find_and_claim_visit(
                 crate::internal::mi_debug_assert!(wasclear);
             }
         } else {
-            mi_bitmap_chunkmap_try_clear(&mut *bitmap, chunk_idx);
+            mi_bitmap_chunkmap_try_clear(bitmap, chunk_idx);
         }
         false
     }
@@ -855,12 +924,12 @@ fn mi_bchunks_unsafe_setN(
     let mut chunk_idx = idx / MI_BCHUNK_BITS;
     let cidx = idx % MI_BCHUNK_BITS;
     let ccount = (cidx + n).div_ceil(MI_BCHUNK_BITS);
-    mi_bchunk_setN(unsafe { &mut *cmap.add(0) }, chunk_idx, ccount, None);
+    mi_bchunk_setN(unsafe { &*cmap }, chunk_idx, ccount, None);
     let mut m = MI_BCHUNK_BITS - cidx;
     if m > n {
         m = n;
     }
-    mi_bchunk_setN(unsafe { &mut *chunks.add(chunk_idx) }, cidx, m, None);
+    mi_bchunk_setN(unsafe { &*chunks.add(chunk_idx) }, cidx, m, None);
     chunk_idx += 1;
     n -= m;
     let mid_chunks = n / MI_BCHUNK_BITS;
@@ -877,7 +946,7 @@ fn mi_bchunks_unsafe_setN(
     }
     if n > 0 {
         crate::internal::mi_debug_assert!(n < MI_BCHUNK_BITS);
-        mi_bchunk_setN(unsafe { &mut *chunks.add(chunk_idx) }, 0, n, None);
+        mi_bchunk_setN(unsafe { &*chunks.add(chunk_idx) }, 0, n, None);
     }
 }
 
@@ -889,8 +958,8 @@ pub unsafe fn mi_bitmap_unsafe_setN(bitmap: *mut mi_bitmap_t, idx: usize, n: usi
         crate::internal::mi_debug_assert!(n > 0);
         crate::internal::mi_debug_assert!(idx + n <= mi_bitmap_max_bits(bitmap));
         mi_bchunks_unsafe_setN(
-            (*bitmap).chunks.as_mut_ptr(),
-            &mut (*bitmap).chunkmap,
+            mi_bitmap_chunks_ptr(bitmap).cast_mut(),
+            ptr::addr_of_mut!((*bitmap).chunkmap),
             idx,
             n,
         );
@@ -929,13 +998,13 @@ pub unsafe fn mi_bitmap_setN(
             };
             let mut _already_set = 0usize;
             were_allclear &= mi_bchunk_setN(
-                &(*bitmap).chunks[chunk_idx],
+                mi_bitmap_chunk(bitmap, chunk_idx),
                 cidx,
                 m,
                 Some(&mut _already_set),
             );
             already_set += _already_set;
-            mi_bitmap_chunkmap_set(&mut *bitmap, chunk_idx);
+            mi_bitmap_chunkmap_set(bitmap, chunk_idx);
             n -= m;
             cidx = 0;
             chunk_idx += 1;
@@ -972,13 +1041,13 @@ pub unsafe fn mi_bitmap_clearN(bitmap: *mut mi_bitmap_t, idx: usize, mut n: usiz
             };
             let mut maybe_all_clear = false;
             were_allset &= mi_bchunk_clearN(
-                &(*bitmap).chunks[chunk_idx],
+                mi_bitmap_chunk(bitmap, chunk_idx),
                 cidx,
                 m,
                 Some(&mut maybe_all_clear),
             );
             if maybe_all_clear {
-                mi_bitmap_chunkmap_try_clear(&mut *bitmap, chunk_idx);
+                mi_bitmap_chunkmap_try_clear(bitmap, chunk_idx);
             }
             n -= m;
             cidx = 0;
@@ -1025,7 +1094,7 @@ pub unsafe fn mi_bitmap_popcountN(bitmap: *mut mi_bitmap_t, idx: usize, mut n: u
             } else {
                 n
             };
-            popcount += mi_bchunk_popcountN(&(*bitmap).chunks[chunk_idx], cidx, m);
+            popcount += mi_bchunk_popcountN(mi_bitmap_chunk(bitmap, chunk_idx), cidx, m);
             n -= m;
             cidx = 0;
             chunk_idx += 1;
@@ -1062,7 +1131,7 @@ pub unsafe fn mi_bitmap_is_xsetN(
             } else {
                 n
             };
-            xset &= mi_bchunk_is_xsetN(set, &(*bitmap).chunks[chunk_idx], cidx, m);
+            xset &= mi_bchunk_is_xsetN(set, mi_bitmap_chunk(bitmap, chunk_idx), cidx, m);
             n -= m;
             cidx = 0;
             chunk_idx += 1;
@@ -1116,7 +1185,7 @@ where
         let field_idx = cidx / MI_BFIELD_BITS;
         let bit_offset = cidx % MI_BFIELD_BITS;
         let bits_in_word = (MI_BFIELD_BITS - bit_offset).min(end - cur);
-        let raw = unsafe { (*bitmap).chunks[chunk_idx].bfields[field_idx].load(Ordering::Relaxed) };
+        let raw = unsafe { mi_bitmap_chunk(bitmap, chunk_idx).bfields[field_idx].load(Ordering::Relaxed) };
         let matching = if target_set { raw } else { !raw };
         let mut rem = matching >> bit_offset;
         let mut pos = 0usize;
@@ -1175,7 +1244,7 @@ pub unsafe fn mi_bitmap_clear_once_set(bitmap: *mut mi_bitmap_t, idx: usize) {
         let chunk_idx = idx / MI_BCHUNK_BITS;
         let cidx = idx % MI_BCHUNK_BITS;
         crate::internal::mi_debug_assert!(chunk_idx < mi_bitmap_chunk_count(bitmap));
-        mi_bchunk_clear_once_set(&(*bitmap).chunks[chunk_idx], cidx);
+        mi_bchunk_clear_once_set(mi_bitmap_chunk(bitmap, chunk_idx), cidx);
     }
 }
 
@@ -1192,7 +1261,7 @@ pub unsafe fn mi_bitmap_popcount(bitmap: *mut mi_bitmap_t) -> usize {
             let mut cmap_idx = 0usize;
             while mi_bfield_foreach_bit(&mut cmap_entry, &mut cmap_idx) {
                 let chunk_idx = (i * MI_BFIELD_BITS) + cmap_idx;
-                popcount += mi_bchunk_popcount(&(*bitmap).chunks[chunk_idx]);
+                popcount += mi_bchunk_popcount(mi_bitmap_chunk(bitmap, chunk_idx));
             }
         }
         popcount
@@ -1217,7 +1286,7 @@ pub(crate) unsafe fn mi_bitmap_forall_set_typed(
             let mut cmap_idx = 0usize;
             while mi_bfield_foreach_bit(&mut cmap_entry, &mut cmap_idx) {
                 let chunk_idx = (i * MI_BFIELD_BITS) + cmap_idx;
-                let chunk = &(*bitmap).chunks[chunk_idx];
+                let chunk = mi_bitmap_chunk(bitmap, chunk_idx);
                 for j in 0..MI_BCHUNK_FIELDS {
                     let base_idx = (chunk_idx * MI_BCHUNK_BITS) + (j * MI_BFIELD_BITS);
                     let mut b = chunk.bfields[j].load(Ordering::Relaxed);
@@ -1252,7 +1321,7 @@ pub(crate) unsafe fn mi_bitmap_forall_setc_ranges_typed(
             let mut cmap_idx = 0usize;
             while mi_bfield_foreach_bit(&mut cmap_entry, &mut cmap_idx) {
                 let chunk_idx = (i * MI_BFIELD_BITS) + cmap_idx;
-                let chunk = &(*bitmap).chunks[chunk_idx];
+                let chunk = mi_bitmap_chunk(bitmap, chunk_idx);
                 for j in 0..MI_BCHUNK_FIELDS {
                     let base_idx = (chunk_idx * MI_BCHUNK_BITS) + (j * MI_BFIELD_BITS);
                     let mut b = chunk.bfields[j].swap(0, Ordering::Relaxed);
@@ -1338,7 +1407,7 @@ pub(crate) unsafe fn mi_bitmap_forall_setc_rangesn_typed(
             let mut cmap_idx = 0usize;
             while mi_bfield_foreach_bit(&mut cmap_entry, &mut cmap_idx) {
                 let chunk_idx = (i * MI_BFIELD_BITS) + cmap_idx;
-                let chunk = &(*bitmap).chunks[chunk_idx];
+                let chunk = mi_bitmap_chunk(bitmap, chunk_idx);
                 for j in 0..MI_BCHUNK_FIELDS {
                     let base_idx = (chunk_idx * MI_BCHUNK_BITS) + (j * MI_BFIELD_BITS);
                     let b = chunk.bfields[j].swap(0, Ordering::Relaxed);
@@ -1433,8 +1502,8 @@ pub unsafe fn mi_bbitmap_unsafe_setN(bbitmap: *mut mi_bbitmap_t, idx: usize, n: 
         crate::internal::mi_debug_assert!(n > 0);
         crate::internal::mi_debug_assert!(idx + n <= mi_bbitmap_max_bits(bbitmap));
         mi_bchunks_unsafe_setN(
-            (*bbitmap).chunks.as_mut_ptr(),
-            &mut (*bbitmap).chunkmap,
+            mi_bbitmap_chunks_ptr(bbitmap).cast_mut(),
+            ptr::addr_of_mut!((*bbitmap).chunkmap),
             idx,
             n,
         );
@@ -1464,8 +1533,8 @@ pub unsafe fn mi_bbitmap_setN(bbitmap: *mut mi_bbitmap_t, idx: usize, mut n: usi
             } else {
                 n
             };
-            were_allclear &= mi_bchunk_setN(&(*bbitmap).chunks[chunk_idx], cidx, m, None);
-            mi_bbitmap_chunkmap_set(&mut *bbitmap, chunk_idx, true);
+            were_allclear &= mi_bchunk_setN(mi_bbitmap_chunk(bbitmap, chunk_idx), cidx, m, None);
+            mi_bbitmap_chunkmap_set(bbitmap, chunk_idx, true);
             n -= m;
             cidx = 0;
             chunk_idx += 1;
@@ -1491,13 +1560,13 @@ pub unsafe fn mi_bbitmap_try_clearNC(bbitmap: *mut mi_bbitmap_t, idx: usize, n: 
         }
         let mut maybe_all_clear = false;
         let cleared = mi_bchunk_try_clearN(
-            &(*bbitmap).chunks[chunk_idx],
+            mi_bbitmap_chunk(bbitmap, chunk_idx),
             cidx,
             n,
             Some(&mut maybe_all_clear),
         );
         if cleared && maybe_all_clear {
-            mi_bbitmap_chunkmap_try_clear(&mut *bbitmap, chunk_idx);
+            mi_bbitmap_chunkmap_try_clear(bbitmap, chunk_idx);
         }
         cleared
     }
@@ -1531,7 +1600,7 @@ pub unsafe fn mi_bbitmap_is_xsetN(
             } else {
                 n
             };
-            xset &= mi_bchunk_is_xsetN(set, &(*bbitmap).chunks[chunk_idx], cidx, m);
+            xset &= mi_bchunk_is_xsetN(set, mi_bbitmap_chunk(bbitmap, chunk_idx), cidx, m);
             n -= m;
             cidx = 0;
             chunk_idx += 1;
@@ -1556,13 +1625,13 @@ pub unsafe fn mi_bbitmap_is_clearN(bbitmap: *mut mi_bbitmap_t, idx: usize, n: us
 }
 
 #[inline]
-fn mi_bchunk_try_find_and_clear_1(chunk: &mut mi_bchunk_t, n: usize, pidx: &mut usize) -> bool {
+fn mi_bchunk_try_find_and_clear_1(chunk: &mi_bchunk_t, n: usize, pidx: &mut usize) -> bool {
     crate::internal::mi_debug_assert!(n == 1);
     mi_bchunk_try_find_and_clear(chunk, pidx)
 }
 
 #[inline]
-fn mi_bchunk_try_find_and_clear_8(chunk: &mut mi_bchunk_t, n: usize, pidx: &mut usize) -> bool {
+fn mi_bchunk_try_find_and_clear_8(chunk: &mi_bchunk_t, n: usize, pidx: &mut usize) -> bool {
     crate::internal::mi_debug_assert!(n == 8);
     mi_bchunk_try_find_and_clear8(chunk, pidx)
 }
@@ -1578,7 +1647,7 @@ unsafe fn mi_bbitmap_try_find_and_clear_generic<F>(
     on_find: F,
 ) -> bool
 where
-    F: Fn(&mut mi_bchunk_t, usize, &mut usize) -> bool,
+    F: Fn(&mi_bchunk_t, usize, &mut usize) -> bool,
 {
     unsafe {
         let chunk_count = mi_bbitmap_chunk_count(bbitmap);
@@ -1600,13 +1669,13 @@ where
                 if chunk_idx >= chunk_count {
                     return true;
                 }
-                let chunk = &mut (*bbitmap).chunks[chunk_idx];
+                let chunk = mi_bbitmap_chunk(bbitmap, chunk_idx);
                 let mut cidx = 0usize;
                 if on_find(chunk, n, &mut cidx) {
                     if cidx == 0 && ibin == MI_CBIN_NONE {
                         let valid_bits = (*bbitmap).bit_count.load(Ordering::Relaxed);
                         if valid_bits == 0 || (chunk_idx + 1) * MI_BCHUNK_BITS <= valid_bits {
-                            mi_bbitmap_set_chunk_bin(&mut *bbitmap, chunk_idx, bbin);
+                            mi_bbitmap_set_chunk_bin(bbitmap, chunk_idx, bbin);
                         }
                     }
                     *pidx = (chunk_idx * MI_BCHUNK_BITS) + cidx;
@@ -1614,7 +1683,7 @@ where
                     claimed = true;
                     return false;
                 }
-                mi_bbitmap_chunkmap_try_clear(&mut *bbitmap, chunk_idx);
+                mi_bbitmap_chunkmap_try_clear(bbitmap, chunk_idx);
                 true
             });
             claimed
@@ -1777,14 +1846,14 @@ pub unsafe fn mi_bbitmap_try_find_and_clearNC(
 }
 
 #[inline]
-fn mi_bchunk_try_clearN_(bbitmap: &mut mi_bbitmap_t, chunk_idx: usize, n: usize) -> bool {
+unsafe fn mi_bchunk_try_clearN_(bbitmap: *const mi_bbitmap_t, chunk_idx: usize, n: usize) -> bool {
     crate::internal::mi_debug_assert!(
         (chunk_idx * MI_BCHUNK_BITS) + n <= unsafe { mi_bbitmap_max_bits(bbitmap) }
     );
     let mut m = n;
     let mut count = 0usize;
     while m > 0 {
-        let chunk = &mut bbitmap.chunks[chunk_idx + count];
+        let chunk = unsafe { mi_bbitmap_chunk(bbitmap, chunk_idx + count) };
         if !mi_bchunk_try_clearN(
             chunk,
             0,
@@ -1797,7 +1866,7 @@ fn mi_bchunk_try_clearN_(bbitmap: &mut mi_bbitmap_t, chunk_idx: usize, n: usize)
         ) {
             while count > 0 {
                 count -= 1;
-                let chunk = &mut bbitmap.chunks[chunk_idx + count];
+                let chunk = unsafe { mi_bbitmap_chunk(bbitmap, chunk_idx + count) };
                 mi_bchunk_setN(chunk, 0, MI_BCHUNK_BITS, None);
             }
             return false;
@@ -1829,7 +1898,7 @@ pub unsafe fn mi_bbitmap_try_find_and_clearN_(
         while chunk_idx <= chunk_max - chunk_req {
             let mut count = 0usize;
             while chunk_idx + count < chunk_max {
-                let chunk = &mut (*bbitmap).chunks[chunk_idx + count];
+                let chunk = mi_bbitmap_chunk(bbitmap, chunk_idx + count);
                 if !mi_bchunk_all_are_set_relaxed(chunk) {
                     break;
                 }
@@ -1838,10 +1907,10 @@ pub unsafe fn mi_bbitmap_try_find_and_clearN_(
                     break;
                 }
             }
-            if count == chunk_req && mi_bchunk_try_clearN_(&mut *bbitmap, chunk_idx, n) {
+            if count == chunk_req && mi_bchunk_try_clearN_(bbitmap, chunk_idx, n) {
                 *pidx = chunk_idx * MI_BCHUNK_BITS;
                 for i in 0..count {
-                    mi_bbitmap_set_chunk_bin(&mut *bbitmap, chunk_idx + i, MI_CBIN_HUGE);
+                    mi_bbitmap_set_chunk_bin(bbitmap, chunk_idx + i, MI_CBIN_HUGE);
                 }
                 crate::internal::mi_debug_assert!(*pidx + n <= mi_bbitmap_max_bits(bbitmap));
                 return true;
@@ -1933,38 +2002,40 @@ mod tests {
 
     #[test]
     fn bitmap_set_clear_tracks_existing_bits() {
-        let mut bitmap = mi_bitmap_t::default();
+        let mut storage = TestBitmap::<2>::zeroed();
+        let bitmap = storage.as_mut_ptr();
         unsafe {
-            mi_bitmap_init(&mut bitmap, 1024, true);
-            assert!(mi_bitmap_is_all_clear(&mut bitmap));
+            mi_bitmap_init(bitmap, 1024, true);
+            assert!(mi_bitmap_is_all_clear(bitmap));
 
             let mut already_set = usize::MAX;
-            assert!(mi_bitmap_setN(&mut bitmap, 10, 3, &mut already_set));
+            assert!(mi_bitmap_setN(bitmap, 10, 3, &mut already_set));
             assert_eq!(already_set, 0);
-            assert!(mi_bitmap_is_setN(&mut bitmap, 10, 3));
-            assert_eq!(mi_bitmap_popcount(&mut bitmap), 3);
+            assert!(mi_bitmap_is_setN(bitmap, 10, 3));
+            assert_eq!(mi_bitmap_popcount(bitmap), 3);
 
             already_set = 0;
-            assert!(!mi_bitmap_setN(&mut bitmap, 11, 2, &mut already_set));
+            assert!(!mi_bitmap_setN(bitmap, 11, 2, &mut already_set));
             assert_eq!(already_set, 2);
-            assert_eq!(mi_bitmap_popcount(&mut bitmap), 3);
+            assert_eq!(mi_bitmap_popcount(bitmap), 3);
 
-            assert!(mi_bitmap_clearN(&mut bitmap, 11, 2));
-            assert!(mi_bitmap_is_set(&mut bitmap, 10));
-            assert!(mi_bitmap_is_clearN(&mut bitmap, 11, 2));
-            assert_eq!(mi_bitmap_popcount(&mut bitmap), 1);
+            assert!(mi_bitmap_clearN(bitmap, 11, 2));
+            assert!(mi_bitmap_is_set(bitmap, 10));
+            assert!(mi_bitmap_is_clearN(bitmap, 11, 2));
+            assert_eq!(mi_bitmap_popcount(bitmap), 1);
         }
     }
 
     #[test]
     fn bitmap_traversal_visits_bits_and_ranges() {
-        let mut bitmap = mi_bitmap_t::default();
+        let mut storage = TestBitmap::<2>::zeroed();
+        let bitmap = storage.as_mut_ptr();
         let mut visits = VisitLog::default();
         unsafe {
-            mi_bitmap_init(&mut bitmap, 1024, true);
-            assert!(mi_bitmap_setN(&mut bitmap, 2, 3, core::ptr::null_mut()));
+            mi_bitmap_init(bitmap, 1024, true);
+            assert!(mi_bitmap_setN(bitmap, 2, 3, core::ptr::null_mut()));
             assert!(mi_bitmap_forall_set_typed(
-                &mut bitmap,
+                bitmap,
                 record_visit,
                 None,
                 (&mut visits as *mut VisitLog).cast::<core::ffi::c_void>(),
@@ -1972,40 +2043,42 @@ mod tests {
         }
         assert_eq!(visits.as_slice(), &[(2, 1), (3, 1), (4, 1)]);
 
-        let mut range_bitmap = mi_bitmap_t::default();
+        let mut range_storage = TestBitmap::<2>::zeroed();
+        let range_bitmap = range_storage.as_mut_ptr();
         let mut ranges = VisitLog::default();
         unsafe {
-            mi_bitmap_init(&mut range_bitmap, 1024, true);
+            mi_bitmap_init(range_bitmap, 1024, true);
             assert!(mi_bitmap_setN(
-                &mut range_bitmap,
+                range_bitmap,
                 16,
                 4,
                 core::ptr::null_mut()
             ));
             assert!(mi_bitmap_forall_setc_ranges_typed(
-                &mut range_bitmap,
+                range_bitmap,
                 record_visit,
                 None,
                 (&mut ranges as *mut VisitLog).cast::<core::ffi::c_void>(),
             ));
-            assert!(mi_bitmap_is_all_clear(&mut range_bitmap));
+            assert!(mi_bitmap_is_all_clear(range_bitmap));
         }
         assert_eq!(ranges.as_slice(), &[(16, 4)]);
     }
 
     #[test]
     fn bbitmap_find_and_clear_claims_one_range() {
-        let mut bitmap = mi_bbitmap_t::default();
+        let mut storage = TestBinnedBitmap::<2>::zeroed();
+        let bitmap = storage.as_mut_ptr();
         unsafe {
-            mi_bbitmap_init(&mut bitmap, 1024, true);
-            assert!(mi_bbitmap_setN(&mut bitmap, 0, 4));
+            mi_bbitmap_init(bitmap, 1024, true);
+            assert!(mi_bbitmap_setN(bitmap, 0, 4));
 
             let mut idx = usize::MAX;
-            assert!(mi_bbitmap_try_find_and_clearN(&mut bitmap, 0, 1, &mut idx));
+            assert!(mi_bbitmap_try_find_and_clearN(bitmap, 0, 1, &mut idx));
             assert_eq!(idx, 0);
 
             let remaining = (0..4)
-                .filter(|i| mi_bbitmap_is_setN(&mut bitmap, *i, 1))
+                .filter(|i| mi_bbitmap_is_setN(bitmap, *i, 1))
                 .count();
             assert_eq!(remaining, 3);
         }
@@ -2013,15 +2086,16 @@ mod tests {
 
     #[test]
     fn bbitmap_find_and_clear_rejects_empty_request() {
-        let mut bitmap = mi_bbitmap_t::default();
+        let mut storage = TestBinnedBitmap::<2>::zeroed();
+        let bitmap = storage.as_mut_ptr();
         unsafe {
-            mi_bbitmap_init(&mut bitmap, 1024, true);
-            assert!(mi_bbitmap_setN(&mut bitmap, 0, 4));
+            mi_bbitmap_init(bitmap, 1024, true);
+            assert!(mi_bbitmap_setN(bitmap, 0, 4));
 
             let mut idx = usize::MAX;
-            assert!(!mi_bbitmap_try_find_and_clearN(&mut bitmap, 0, 0, &mut idx));
+            assert!(!mi_bbitmap_try_find_and_clearN(bitmap, 0, 0, &mut idx));
             assert_eq!(idx, usize::MAX);
-            assert!(mi_bbitmap_is_setN(&mut bitmap, 0, 4));
+            assert!(mi_bbitmap_is_setN(bitmap, 0, 4));
         }
     }
 
@@ -2067,22 +2141,23 @@ mod tests {
             let chunk_count = rng.gen_range(1..=4usize);
             let total_bits = chunk_count * MI_BCHUNK_BITS;
 
-            let mut bitmap = mi_bitmap_t::default();
+            let mut storage = TestBitmap::<4>::zeroed();
+            let bitmap = storage.as_mut_ptr();
             let mut model = std::vec![false; total_bits];
             unsafe {
-                mi_bitmap_init(&mut bitmap, total_bits, true);
+                mi_bitmap_init(bitmap, total_bits, true);
             }
 
             for _ in 0..64 {
                 match rng.gen_range(0..3) {
                     0 => {
                         let bit = rng.gen_range(0..total_bits);
-                        unsafe { mi_bitmap_set(&mut bitmap, bit) };
+                        unsafe { mi_bitmap_set(bitmap, bit) };
                         model[bit] = true;
                     }
                     1 => {
                         let bit = rng.gen_range(0..total_bits);
-                        unsafe { mi_bitmap_clear(&mut bitmap, bit) };
+                        unsafe { mi_bitmap_clear(bitmap, bit) };
                         model[bit] = false;
                     }
                     _ => {
@@ -2099,7 +2174,7 @@ mod tests {
                         let mut claimed = SliceIndex::new(usize::MAX);
                         let found = unsafe {
                             mi_bitmap_try_find_and_claim(
-                                &mut bitmap,
+                                bitmap,
                                 tseq,
                                 &mut claimed,
                                 ThreadLocalClaimCallback::new(planned_visitor),
@@ -2128,7 +2203,7 @@ mod tests {
                 // and every model-set bit must remain set in the bitmap.
                 for (c, chunk_model) in model.chunks(MI_BCHUNK_BITS).enumerate() {
                     let chunk_has_set = chunk_model.iter().any(|&b| b);
-                    let chunkmap_bit = mi_bchunk_is_xsetN(MI_BIT_SET, &bitmap.chunkmap, c, 1);
+                    let chunkmap_bit = mi_bchunk_is_xsetN(MI_BIT_SET, storage.chunkmap(), c, 1);
                     if chunk_has_set {
                         assert!(
                             chunkmap_bit,
@@ -2137,7 +2212,7 @@ mod tests {
                     }
                     for (off, &expected) in chunk_model.iter().enumerate() {
                         let bit = c * MI_BCHUNK_BITS + off;
-                        assert_eq!(unsafe { mi_bitmap_is_set(&mut bitmap, bit) }, expected);
+                        assert_eq!(unsafe { mi_bitmap_is_set(bitmap, bit) }, expected);
                     }
                 }
             }
@@ -2146,21 +2221,22 @@ mod tests {
 
     #[test]
     fn bbitmap_unsafe_set_n_sets_final_chunkmap_bit_when_tail_fits_in_cidx() {
-        let mut bbitmap = Box::<mi_bbitmap_t>::default();
+        let mut storage = TestBinnedBitmap::<2>::zeroed();
+        let bbitmap = storage.as_mut_ptr();
         let slice_count = MI_BCHUNK_BITS + 2; // 514 slices on 64-bit
         let info_slices = 2;
-        unsafe { mi_bbitmap_init(&mut *bbitmap, slice_count, true) };
-        unsafe { mi_bbitmap_unsafe_setN(&mut *bbitmap, info_slices, slice_count - info_slices) };
+        unsafe { mi_bbitmap_init(bbitmap, slice_count, true) };
+        unsafe { mi_bbitmap_unsafe_setN(bbitmap, info_slices, slice_count - info_slices) };
 
         // Chunk 1 (slices 512..514) must be marked in `chunkmap` and claimable.
-        assert!(mi_bchunk_is_xsetN(MI_BIT_SET, &bbitmap.chunkmap, 1, 1));
+        assert!(mi_bchunk_is_xsetN(MI_BIT_SET, storage.chunkmap(), 1, 1));
 
         // Claim all slices in chunk 0 first, then verify chunk 1's 2 slices are discoverable.
         let mut claimed = 0usize;
         for _ in 0..(slice_count - info_slices) {
             let mut idx = usize::MAX;
             assert!(
-                unsafe { mi_bbitmap_try_find_and_clear(&mut *bbitmap, 0, &mut idx) },
+                unsafe { mi_bbitmap_try_find_and_clear(bbitmap, 0, &mut idx) },
                 "expected to claim all {} free slices, stopped at {claimed}",
                 slice_count - info_slices
             );
@@ -2172,22 +2248,23 @@ mod tests {
 
     #[test]
     fn partial_trailing_chunk_is_not_stranded_after_medium_alloc() {
-        let mut bbitmap = Box::<mi_bbitmap_t>::default();
+        let mut storage = TestBinnedBitmap::<2>::zeroed();
+        let bbitmap = storage.as_mut_ptr();
         let slice_count = MI_BCHUNK_BITS + 16; // 528 slices -> chunk 1 has 16 valid bits
-        unsafe { mi_bbitmap_init(&mut *bbitmap, slice_count, true) };
+        unsafe { mi_bbitmap_init(bbitmap, slice_count, true) };
         // Populate only chunk 1 (slices 512..528) so allocations hit chunk 1 at cidx == 0.
-        unsafe { mi_bbitmap_unsafe_setN(&mut *bbitmap, MI_BCHUNK_BITS, 16) };
+        unsafe { mi_bbitmap_unsafe_setN(bbitmap, MI_BCHUNK_BITS, 16) };
 
         let mut medium_idx = usize::MAX;
-        assert!(unsafe { mi_bbitmap_try_find_and_clear8(&mut *bbitmap, 0, &mut medium_idx) });
+        assert!(unsafe { mi_bbitmap_try_find_and_clear8(bbitmap, 0, &mut medium_idx) });
         assert_eq!(medium_idx, MI_BCHUNK_BITS);
 
         // Free those 8 slices back; chunk 1 must remain reachable by MI_CBIN_SMALL (n = 1).
-        unsafe { mi_bbitmap_setN(&mut *bbitmap, medium_idx, 8) };
+        unsafe { mi_bbitmap_setN(bbitmap, medium_idx, 8) };
 
         let mut small_idx = usize::MAX;
         assert!(
-            unsafe { mi_bbitmap_try_find_and_clear(&mut *bbitmap, 0, &mut small_idx) },
+            unsafe { mi_bbitmap_try_find_and_clear(bbitmap, 0, &mut small_idx) },
             "partial trailing chunk must remain reachable by MI_CBIN_SMALL after medium free"
         );
         assert!(small_idx >= MI_BCHUNK_BITS && small_idx < slice_count);
@@ -2195,16 +2272,17 @@ mod tests {
 
     #[test]
     fn bitmap_for_each_run_spans_words_and_chunks() {
-        let mut bitmap = Box::<mi_bitmap_t>::default();
-        unsafe { mi_bitmap_init(&mut *bitmap, MI_BCHUNK_BITS * 2, true) };
+        let mut storage = TestBitmap::<2>::zeroed();
+        let bitmap = storage.as_mut_ptr();
+        unsafe { mi_bitmap_init(bitmap, MI_BCHUNK_BITS * 2, true) };
         // Set runs crossing a 64-bit bfield boundary (60..70) and a 512-bit chunk boundary (508..518).
         unsafe {
-            mi_bitmap_setN(&mut *bitmap, 60, 10, ptr::null_mut());
-            mi_bitmap_setN(&mut *bitmap, 508, 10, ptr::null_mut());
+            mi_bitmap_setN(bitmap, 60, 10, ptr::null_mut());
+            mi_bitmap_setN(bitmap, 508, 10, ptr::null_mut());
         }
         let mut set_runs = std::vec::Vec::new();
         let completed = unsafe {
-            mi_bitmap_for_each_run(&mut *bitmap, 58, 464, true, |s, len| {
+            mi_bitmap_for_each_run(bitmap, 58, 464, true, |s, len| {
                 set_runs.push((s, len));
                 true
             })
@@ -2214,7 +2292,7 @@ mod tests {
 
         let mut clear_runs = std::vec::Vec::new();
         let completed = unsafe {
-            mi_bitmap_for_each_run(&mut *bitmap, 58, 464, false, |s, len| {
+            mi_bitmap_for_each_run(bitmap, 58, 464, false, |s, len| {
                 clear_runs.push((s, len));
                 true
             })
@@ -2225,7 +2303,7 @@ mod tests {
         // Verify early termination returns `false` and stops scanning.
         let mut seen = 0usize;
         let completed = unsafe {
-            mi_bitmap_for_each_run(&mut *bitmap, 58, 464, true, |_, _| {
+            mi_bitmap_for_each_run(bitmap, 58, 464, true, |_, _| {
                 seen += 1;
                 false
             })

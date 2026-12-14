@@ -103,6 +103,9 @@ impl contract::Tls for Tls {
     const LAZY_COLD_SLOTS: bool = true;
 
     fn slot_exists<const SLOT: usize>() -> bool {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         INDEX[SLOT].load(Ordering::Acquire) != sys::TLS_OUT_OF_INDEXES
     }
 
@@ -118,6 +121,9 @@ impl contract::Tls for Tls {
 
     #[inline(always)]
     fn get<const SLOT: usize>() -> *mut c_void {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         // Acquire pairs with `allocate_index`'s AcqRel CAS so any prior
         // `TlsFree` zeroing of a recycled slot happens before our TEB read.
         let index = INDEX[SLOT].load(Ordering::Acquire);
@@ -135,6 +141,9 @@ impl contract::Tls for Tls {
 
     #[inline]
     fn set<const SLOT: usize>(value: *mut c_void) {
+        const {
+            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+        }
         let mut index = INDEX[SLOT].load(Ordering::Acquire);
         if index == sys::TLS_OUT_OF_INDEXES {
             if value.is_null() {

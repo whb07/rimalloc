@@ -156,7 +156,7 @@ unsafe fn release_abandoned_ownership(
                 Ok(disposition) => return disposition,
                 Err(page) => page,
             };
-            tf_expect = atomic_tf.load_relaxed();
+            tf_expect = unsafe { atomic_tf.load_relaxed() };
         }
         crate::internal::mi_assert_internal!(tf_expect.head().is_none());
         #[cfg(feature = "bench-diagnostics")]
@@ -317,20 +317,18 @@ pub(super) unsafe fn collect_after_remote_free(
     // SAFETY: the unique claim keeps this page's initialized state, backing,
     // owner word, and block-size field live and stable while protocol remote
     // pushes may prepend to the published chain.
-    let (page_raw, block_size) = unsafe {
+    let (page_raw, block_size_typed) = unsafe {
         let page_raw = page.page().as_ptr();
-        let block_size = page.page().block_size_raw();
+        let block_size = page.page().block_size();
         crate::internal::mi_assert_internal!(mi_page_is_owned(page_raw));
         crate::internal::mi_assert_internal!(mi_page_is_abandoned(page_raw));
         (page_raw, block_size)
     };
+    let block_size = block_size_typed.get();
 
     let mt_free = published.head();
-    let expected_thread_free = match crate::allocator::policy::ActivePolicy::remote_collect_mode(
-        // SAFETY: the claim keeps the initialized block-size field readable.
-        // This second read intentionally remains at the original policy point.
-        unsafe { page.page().block_size() },
-    ) {
+    let expected_thread_free =
+        match crate::allocator::policy::ActivePolicy::remote_collect_mode(block_size_typed) {
         crate::allocator::policy::RemoteCollectMode::PartialKeepPublishedHead => {
             // SAFETY: the claimed owner and matching captured publication keep
             // its link and tail structurally valid. Newer pushes may prepend but

@@ -37,7 +37,7 @@ pub(super) unsafe fn mi_abandoned_page_unown(
     // SAFETY: the caller keeps the page's aligned atomic thread-free field live
     // under the remote-publication protocol.
     let atomic_tf = unsafe { page_ptr.thread_free_cell() };
-    let mut tf_old = atomic_tf.load_relaxed();
+    let mut tf_old = unsafe { atomic_tf.load_relaxed() };
     loop {
         crate::internal::mi_assert_internal!(tf_old.is_owned());
         while tf_old.head().is_some() {
@@ -90,7 +90,7 @@ pub(super) unsafe fn mi_abandoned_page_unown(
                 let _ = destroyed.page();
                 return crate::types::PageAbandonOutcome::Destroyed;
             }
-            tf_old = atomic_tf.load_relaxed();
+            tf_old = unsafe { atomic_tf.load_relaxed() };
         }
         crate::internal::mi_assert_internal!(tf_old.head().is_none());
         // SAFETY: the live atomic remains claimed with the expected stable
@@ -225,7 +225,8 @@ unsafe fn mi_heap_ensure_arena_pages(
                 // SAFETY: the caller keeps the live arena's initialized nonzero
                 // slice count stable while constructing its complete table range.
                 let slice_count = unsafe { arena.slice_count() };
-                let Ok(range) = crate::types::SliceRange::new(0, slice_count.get() as usize, arena)
+                let Ok(range) =
+                    crate::types::SliceRange::new(0, slice_count.get() as usize, slice_count)
                 else {
                     crate::internal::mi_assert_internal!(false);
                     return ptr::null_mut();

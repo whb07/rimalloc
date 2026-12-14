@@ -221,12 +221,15 @@ impl contract::Memory for Os {
         let _preserve = PreserveLastError::enter();
         // SAFETY: the range lies in a region `alloc` reserved.
         unsafe {
-            if !needs_recommit.is_null() {
-                *needs_recommit = true;
-            }
             if sys::VirtualFree(start, size, sys::MEM_DECOMMIT) != 0 {
+                if !needs_recommit.is_null() {
+                    *needs_recommit = true;
+                }
                 0
             } else {
+                if !needs_recommit.is_null() {
+                    *needs_recommit = false;
+                }
                 last_error()
             }
         }

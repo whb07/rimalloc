@@ -113,23 +113,6 @@ impl GuardedConfig {
         }
     }
 
-    /// # Safety
-    /// `size_min <= size_max` must hold.
-    #[inline(always)]
-    pub(crate) const unsafe fn new_unchecked(
-        size_min: GuardedSizeMin,
-        size_max: GuardedSizeMax,
-        sample_rate: GuardedSampleRate,
-        sample_count: GuardedSampleCount,
-    ) -> Self {
-        Self {
-            size_min,
-            size_max,
-            sample_rate,
-            sample_count,
-        }
-    }
-
     #[inline(always)]
     pub(crate) const fn from_clamped_raw(
         size_min: usize,
@@ -143,13 +126,11 @@ impl GuardedConfig {
         } else {
             GuardedSizeMax::new(size_max)
         };
-        unsafe {
-            Self::new_unchecked(
-                size_min,
-                size_max,
-                GuardedSampleRate::new(sample_rate),
-                GuardedSampleCount::new(sample_count),
-            )
+        Self {
+            size_min,
+            size_max,
+            sample_rate: GuardedSampleRate::new(sample_rate),
+            sample_count: GuardedSampleCount::new(sample_count),
         }
     }
 

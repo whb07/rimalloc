@@ -406,7 +406,9 @@ unsafe fn mi_theap_malloc_small_zero_typed(
     // normalized to non-zero above, so the sum cannot overflow or yield zero.
     // The preceding bound and normalization establish the branchless padded
     // size calculation's representability and nonzero requirements.
-    let padded = crate::core_types::RequestedSize::new(size).padded_unchecked();
+    // SAFETY: `size <= MI_SMALL_SIZE_MAX` and `size > 0`, so `size + MI_PADDING_SIZE`
+    // is strictly positive and cannot overflow.
+    let padded = unsafe { crate::core_types::RequestedSize::new(size).padded_unchecked() };
     // SAFETY: the caller keeps the live current-thread heap's initialized direct
     // cache locally owned; `padded` derives from the bounded normalized request.
     let available = unsafe { _mi_theap_get_free_small_page_typed(local_theap, padded) };
@@ -665,7 +667,9 @@ pub(crate) unsafe fn try_alloc_local_fast(
     // returns `None` without any atomic Acquire load.
     let theap = unsafe { crate::allocator::init::_mi_theap_default() };
     let theap_ptr = ThreadHeapPtr::new(theap)?;
-    let padded_lookup = crate::core_types::RequestedSize::new(effective).padded_unchecked();
+    // SAFETY: `0 < effective <= MI_SMALL_SIZE_MAX`, so adding padding is non-zero and cannot overflow.
+    let padded_lookup =
+        unsafe { crate::core_types::RequestedSize::new(effective).padded_unchecked() };
     // SAFETY: `theap_ptr` is either an initialized local thread heap or a static
     // empty sentinel whose `pages_free_direct` entries are only read here.
     let local_theap = unsafe { ThreadHeapLocal::new_unchecked(theap_ptr) };
@@ -680,7 +684,8 @@ pub(crate) unsafe fn try_alloc_local_fast(
     if (free as usize) & (align - 1) != 0 {
         return None;
     }
-    let padded_req = crate::core_types::RequestedSize::new(size).padded_unchecked();
+    // SAFETY: `0 < size <= effective <= MI_SMALL_SIZE_MAX`, so adding padding is non-zero and cannot overflow.
+    let padded_req = unsafe { crate::core_types::RequestedSize::new(size).padded_unchecked() };
     // SAFETY: `available` witnesses a non-empty local free list with block size
     // `>= padded_lookup >= padded_req`, and the head block satisfies `align`.
     let p = unsafe {

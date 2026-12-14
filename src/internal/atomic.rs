@@ -126,12 +126,8 @@ pub unsafe extern "C" fn mi_atomic_addi64_relaxed(p: *mut i64, add: i64) -> i64 
 /// `p` must point to valid `i64` storage that is only accessed atomically.
 pub unsafe extern "C" fn mi_atomic_maxi64_relaxed(p: *mut i64, x: i64) {
     let atomic = unsafe { atomic_i64(p) };
-    let mut current = atomic.load(Ordering::Relaxed);
-    while current < x {
-        match atomic.compare_exchange_weak(current, x, Ordering::Release, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(next) => current = next,
-        }
+    if atomic.load(Ordering::Relaxed) < x {
+        atomic.fetch_max(x, Ordering::Release);
     }
 }
 
@@ -286,7 +282,7 @@ pub unsafe extern "C" fn _mi_atomic_once_enter(once: *mut mi_atomic_once_t) -> b
         return false;
     }
 
-    unsafe { mi_lock_acquire(&mut (*once).lock) };
+    unsafe { mi_lock_acquire(core::ptr::addr_of_mut!((*once).lock)) };
     let expected = 0usize;
     if unsafe {
         (*once)
@@ -296,7 +292,7 @@ pub unsafe extern "C" fn _mi_atomic_once_enter(once: *mut mi_atomic_once_t) -> b
     } {
         true
     } else {
-        unsafe { mi_lock_release(&mut (*once).lock) };
+        unsafe { mi_lock_release(core::ptr::addr_of_mut!((*once).lock)) };
         false
     }
 }
@@ -309,6 +305,6 @@ pub unsafe extern "C" fn _mi_atomic_once_enter(once: *mut mi_atomic_once_t) -> b
 pub unsafe extern "C" fn _mi_atomic_once_release(once: *mut mi_atomic_once_t) {
     if unsafe { (*once).tid.load(Ordering::Acquire) } > 1 {
         unsafe { (*once).tid.store(1, Ordering::Release) };
-        unsafe { mi_lock_release(&mut (*once).lock) };
+        unsafe { mi_lock_release(core::ptr::addr_of_mut!((*once).lock)) };
     }
 }

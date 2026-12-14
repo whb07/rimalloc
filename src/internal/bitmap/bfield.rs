@@ -120,12 +120,7 @@ pub(super) fn mi_bfield_atomic_set_mask(
     already_set: Option<&mut usize>,
 ) -> bool {
     crate::internal::mi_debug_assert!(mask != 0);
-    let mut old = b.load(Ordering::Relaxed);
-    while let Err(actual) =
-        b.compare_exchange_weak(old, old | mask, Ordering::AcqRel, Ordering::Acquire)
-    {
-        old = actual;
-    }
+    let old = b.fetch_or(mask, Ordering::AcqRel);
     if let Some(already_set) = already_set {
         *already_set = mi_bfield_popcount(old & mask);
     }
@@ -139,12 +134,7 @@ pub(super) fn mi_bfield_atomic_clear_mask(
     all_clear: Option<&mut bool>,
 ) -> bool {
     crate::internal::mi_debug_assert!(mask != 0);
-    let mut old = b.load(Ordering::Relaxed);
-    while let Err(actual) =
-        b.compare_exchange_weak(old, old & !mask, Ordering::AcqRel, Ordering::Acquire)
-    {
-        old = actual;
-    }
+    let old = b.fetch_and(!mask, Ordering::AcqRel);
     if let Some(all_clear) = all_clear {
         *all_clear = (old & !mask) == 0;
     }

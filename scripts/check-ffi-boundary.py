@@ -43,8 +43,6 @@ REENTRY_PATTERNS = [
     re.compile(r"\b(?:crate|\$crate)::abi::mi_[A-Za-z0-9_]+\s*\("),
 ]
 
-REENTRY_ALLOWED_FILES: set[str] = set()
-
 
 def require(condition: bool, message: str) -> None:
     if not condition:
@@ -77,7 +75,6 @@ def main() -> int:
     classified: dict[str, int] = {}
     occurrences: list[tuple[str, int, str, str]] = []
     reentry_offenders: list[str] = []
-    reentry_allowlisted: list[tuple[str, int, str]] = []
     for path in sorted([*(ROOT / "src").rglob("*.rs"), *(ROOT / "capi/src").rglob("*.rs")]):
         rel = path.relative_to(ROOT).as_posix()
         text = path.read_text()
@@ -94,11 +91,7 @@ def main() -> int:
                         occurrences.append((rel, line_number, classification, line.strip()))
 
         for line_number, line in source_lines(text):
-            if not any(pattern.search(line) for pattern in REENTRY_PATTERNS):
-                continue
-            if rel in REENTRY_ALLOWED_FILES:
-                reentry_allowlisted.append((rel, line_number, line.strip()))
-            else:
+            if any(pattern.search(line) for pattern in REENTRY_PATTERNS):
                 reentry_offenders.append(f"{rel}:{line_number}: {line.strip()}")
 
     require(
@@ -107,7 +100,7 @@ def main() -> int:
     )
     require(
         not reentry_offenders,
-        "internal source re-enters public raw/ABI mi_* functions outside allowlist:\n"
+        "internal source re-enters public raw/ABI mi_* functions:\n"
         + "\n".join(reentry_offenders),
     )
 
@@ -121,15 +114,12 @@ def main() -> int:
     if args.list:
         for rel, line_number, classification, line in occurrences:
             print(f"{rel}:{line_number}: {classification}: {line}")
-        for rel, line_number, line in reentry_allowlisted:
-            print(f"{rel}:{line_number}: c-header-macro-reentry: {line}")
 
     summary = ", ".join(f"{name}={count}" for name, count in sorted(classified.items()))
     print(
         "ok: FFI/export boundary attributes limited to "
         f"{len(EXPORT_FILE_CLASSIFICATION)} classified files ({summary}); "
-        f"{len(occurrences)} export sites checked; "
-        f"{len(reentry_allowlisted)} public raw/ABI re-entry sites allowlisted"
+        f"{len(occurrences)} export sites checked"
     )
     return 0
 

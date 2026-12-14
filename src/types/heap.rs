@@ -82,13 +82,6 @@ impl BorrowedHeap {
     }
 
     /// # Safety
-    /// `heap` must be null or point to a live heap returned by a raw heap lookup.
-    #[inline(always)]
-    pub(crate) unsafe fn from_lookup_raw(heap: *mut mi_heap_t) -> Option<Self> {
-        HeapPtr::new(heap).map(Self)
-    }
-
-    /// # Safety
     /// `heap` must point to a live heap borrowed for the duration of the current
     /// allocator operation.
     #[inline(always)]

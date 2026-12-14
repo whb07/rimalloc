@@ -222,16 +222,6 @@ mod cxx_fast_new {
         fn __rimalloc_cxx_new_slow(size: usize) -> *mut c_void;
     }
 
-    #[inline(never)]
-    unsafe extern "C" fn mi_cxx_new_fast_slow(
-        theap: *mut crate::types::mi_theap_t,
-        size: usize,
-        nothrow: bool,
-    ) -> *mut c_void {
-        let _ = (theap, nothrow);
-        unsafe { __rimalloc_cxx_new_slow(size) }
-    }
-
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(naked)]
@@ -256,9 +246,9 @@ mod cxx_fast_new {
             "mov qword ptr [rax], 0",
             "ret",
             "2:",
-            "xor edx, edx",
-            "jmp {try_new}",
-            try_new = sym mi_cxx_new_fast_slow,
+            "mov rdi, rsi",
+            "jmp {new_slow}",
+            new_slow = sym __rimalloc_cxx_new_slow,
         );
     }
 

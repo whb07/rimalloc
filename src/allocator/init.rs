@@ -5,7 +5,6 @@
 mod subproc;
 mod thread;
 mod tls;
-use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
@@ -22,7 +21,8 @@ use crate::internal::memid::mi_memid_t;
 use crate::types::{
     MI_BIN_COUNT, MI_BIN_FULL, MI_BIN_HUGE, MI_MAX_ARENAS, MI_PAGES_DIRECT, mi_heap_t,
     mi_page_queue_t, mi_page_t, mi_random_ctx_t, mi_subproc_t,
-    mi_theap_t, mi_thread_local_t, mi_threadid_t, mi_tld_t};
+    mi_theap_t, mi_threadid_t, mi_tld_t,
+};
 pub(crate) use tls::{
     __mi_theap_empty, _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek,
     _mi_theap_default, _mi_thread_is_initialized, MI_THEAP_INITASNULL, mi_theap_main_tls_peek,
@@ -85,8 +85,8 @@ static OPTIONS_POST_INIT_STATE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(mi_os_process)]
 static PROCESS_DONE: AtomicBool = AtomicBool::new(false);
 static OS_PRELOADING: AtomicBool = AtomicBool::new(true);
-crate::pal::pic_static! {
-    static mut subproc_main: MiSubprocPrefix = MiSubprocPrefix {
+crate::pal::elf_hidden_static! {
+    static mut subproc_main: mi_subproc_t = mi_subproc_t {
         arena_count: AtomicUsize::new(0),
         arenas: [ptr::null_mut(); MI_MAX_ARENAS],
         arena_reserve_lock: mi_lock_t::new(),
@@ -106,37 +106,18 @@ static mut tld_empty: mi_tld_t = mi_tld_t {
     thread_id: 0,
     thread_seq: 0,
     numa_node: 0,
-    subproc: ptr::addr_of_mut!(subproc_main)
-        .cast::<MiSubprocPrefix>()
-        .cast::<mi_subproc_t>(),
+    subproc: ptr::addr_of_mut!(subproc_main),
     theaps: ptr::null_mut(),
     theaps_lock: mi_lock_t::new(),
     is_in_threadpool: false,
     memid: mi_memid_static(),
 };
 
-#[repr(C)]
-pub struct MiHeapMainPrefix {
-    subproc: *mut mi_subproc_t,
-    heap_seq: usize,
-    next: *mut mi_heap_t,
-    prev: *mut mi_heap_t,
-    theap: mi_thread_local_t,
-    theaps: *mut mi_theap_t,
-    theaps_lock: mi_lock_t,
-    abandoned_count: [AtomicUsize; MI_BIN_COUNT],
-    os_abandoned_pages: *mut mi_page_t,
-    os_abandoned_pages_lock: mi_lock_t,
-    arena_pages: [AtomicPtr<c_void>; MI_MAX_ARENAS],
-    arena_pages_lock: mi_lock_t,
-    stats: mi_stats_t,
-}
-
 static mut tld_main: mi_tld_t = mi_tld_t {
     thread_id: 0,
     thread_seq: 0,
     numa_node: 0,
-    subproc: ptr::addr_of_mut!(subproc_main).cast::<mi_subproc_t>(),
+    subproc: ptr::addr_of_mut!(subproc_main),
     theaps: ptr::addr_of_mut!(theap_main),
     theaps_lock: mi_lock_t::new(),
     is_in_threadpool: false,
@@ -348,7 +329,7 @@ pub(crate) static mut _mi_theap_empty_wrong: mi_theap_t = mi_theap_t {
 
 static mut theap_main: mi_theap_t = mi_theap_t {
     tld: ptr::addr_of_mut!(tld_main),
-    heap: ptr::addr_of_mut!(heap_main).cast::<mi_heap_t>(),
+    heap: ptr::addr_of_mut!(heap_main),
     refcount: 1,
     heartbeat: 0,
     cookie: 0,
@@ -387,7 +368,7 @@ static mut theap_main: mi_theap_t = mi_theap_t {
     stats: MI_STATS_NULL(),
 };
 
-static mut heap_main: MiHeapMainPrefix = MiHeapMainPrefix {
+static mut heap_main: mi_heap_t = mi_heap_t {
     subproc: ptr::null_mut(),
     heap_seq: 0,
     next: ptr::null_mut(),
@@ -404,35 +385,6 @@ static mut heap_main: MiHeapMainPrefix = MiHeapMainPrefix {
 };
 
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
-
-#[repr(C)]
-struct MiSubprocPrefix {
-    arena_count: AtomicUsize,
-    arenas: [*mut c_void; MI_MAX_ARENAS],
-    arena_reserve_lock: mi_lock_t,
-    purge_expire: core::sync::atomic::AtomicI64,
-    heap_main: *mut mi_heap_t,
-    heaps: *mut mi_heap_t,
-    heaps_lock: mi_lock_t,
-    thread_total_count: AtomicUsize,
-    heap_count: AtomicUsize,
-    heap_total_count: AtomicUsize,
-    memid: mi_memid_t,
-    stats: mi_stats_t,
-}
-
-/// Project a possibly null or dangling subprocess pointer to the corresponding
-/// prefix address without accessing it. The raw result grants no validity,
-/// liveness, or dereference permission.
-fn mi_subproc_prefix(subproc: *mut mi_subproc_t) -> *mut MiSubprocPrefix {
-    subproc.cast::<MiSubprocPrefix>()
-}
-
-/// Project a non-null subprocess pointer to its internal prefix address.
-/// The returned raw pointer conveys no liveness or dereference permission.
-fn mi_subproc_prefix_typed(subproc: SubprocPtr) -> *mut MiSubprocPrefix {
-    subproc.as_ptr().cast::<MiSubprocPrefix>()
-}
 
 unsafe fn mi_subproc_heap_main_raw(subproc: *mut mi_subproc_t) -> *mut mi_heap_t {
     let Some(subproc) = SubprocPtr::new(subproc) else {
@@ -517,9 +469,7 @@ fn mi_heap_main_init() {
             subproc::main_init();
             thread::tld_main_init();
 
-            heap_main.subproc = ptr::addr_of_mut!(subproc_main)
-                .cast::<MiSubprocPrefix>()
-                .cast::<mi_subproc_t>();
+            heap_main.subproc = ptr::addr_of_mut!(subproc_main);
         }
     }
 }
@@ -599,6 +549,7 @@ unsafe fn mi_process_init_inner() {
             PROCESS_INITIALIZED.store(true, Ordering::Release);
             crate::pal::cpu_init();
             subproc::main_init();
+            #[cfg(mi_os_process)]
             crate::allocator::stats::_mi_stats_init();
             crate::os::_mi_os_init();
             if !crate::prim::os_alloc_available() {
@@ -623,10 +574,7 @@ unsafe fn mi_process_init_inner() {
             {
                 let heap = mi_heap_main();
                 if !heap.is_null() {
-                    __mi_stat_increase_mt(
-                        ptr::addr_of_mut!((*(heap.cast::<MiHeapMainPrefix>())).stats.threads),
-                        1,
-                    );
+                    __mi_stat_increase_mt(ptr::addr_of_mut!((*heap).stats.threads), 1);
                 }
             }
         }

@@ -8,16 +8,6 @@ use core::ffi::c_char;
 use core::fmt;
 use core::ptr;
 
-#[inline]
-fn as_bytes_ptr(p: *const c_char) -> *const u8 {
-    p.cast::<u8>()
-}
-
-#[inline]
-fn as_bytes_mut_ptr(p: *mut c_char) -> *mut u8 {
-    p.cast::<u8>()
-}
-
 #[inline(never)]
 // `c_char` is `u8` on some targets, such as aarch64 Linux.
 #[allow(clippy::unnecessary_cast)]
@@ -42,8 +32,8 @@ pub(crate) unsafe extern "C" fn _mi_strnicmp(s: *const c_char, t: *const c_char,
     }
     let mut i = 0usize;
     while i < n {
-        let a = unsafe { *as_bytes_ptr(s).add(i) };
-        let b = unsafe { *as_bytes_ptr(t).add(i) };
+        let a = unsafe { *s.cast::<u8>().add(i) };
+        let b = unsafe { *t.cast::<u8>().add(i) };
         if _mi_toupper(a as c_char) != _mi_toupper(b as c_char) {
             return (a as i32) - (b as i32);
         }
@@ -70,8 +60,8 @@ pub(crate) unsafe extern "C" fn _mi_strlcpy(
     }
     let src_bytes = unsafe { CStr::from_ptr(src) }.to_bytes();
     let n = min(src_bytes.len(), dest_size - 1);
-    unsafe { ptr::copy_nonoverlapping(src_bytes.as_ptr(), as_bytes_mut_ptr(dest), n) };
-    unsafe { *as_bytes_mut_ptr(dest).add(n) = 0 };
+    unsafe { ptr::copy_nonoverlapping(src_bytes.as_ptr(), dest.cast::<u8>(), n) };
+    unsafe { *dest.cast::<u8>().add(n) = 0 };
 }
 
 /// # Safety
@@ -84,7 +74,7 @@ pub(crate) unsafe extern "C" fn _mi_strnlen(s: *const c_char, max_len: usize) ->
         return 0;
     }
     let mut len = 0usize;
-    while len < max_len && unsafe { *as_bytes_ptr(s).add(len) } != 0 {
+    while len < max_len && unsafe { *s.cast::<u8>().add(len) } != 0 {
         len += 1;
     }
     len
@@ -143,7 +133,7 @@ pub(crate) fn mi_vsnprintf_args(buf: &mut [c_char], args: fmt::Arguments<'_>) ->
     }
 
     let mut out = FixedBuffer {
-        ptr: as_bytes_mut_ptr(buf.as_mut_ptr()),
+        ptr: buf.as_mut_ptr().cast::<u8>(),
         cap: buf.len() - 1,
         used: 0,
     };

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use rimalloc::{Config, Heap, Rimalloc, Stats};
+use rimalloc::{AllocError, Config, Heap, Rimalloc, Stats};
 
 const MAX_BLOCKS: usize = 64;
 const MAX_TRACKED_SIZE: usize = 1 << 20;
@@ -35,6 +35,33 @@ impl Block {
         let bytes =
             unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) };
         bytes.fill(self.pattern);
+    }
+
+    unsafe fn deallocate(self, heap: &Heap) {
+        if self.heap_owned {
+            unsafe { heap.deallocate(self.ptr, self.layout) };
+        } else {
+            unsafe { Rimalloc.deallocate(self.ptr, self.layout) };
+        }
+    }
+
+    unsafe fn resize(
+        self,
+        heap: &Heap,
+        new_layout: Layout,
+        zeroed: bool,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let growing = new_layout.size() >= self.layout.size();
+        match (self.heap_owned, growing, zeroed) {
+            (true, true, true) => unsafe { heap.grow_zeroed(self.ptr, self.layout, new_layout) },
+            (true, true, false) => unsafe { heap.grow(self.ptr, self.layout, new_layout) },
+            (true, false, _) => unsafe { heap.shrink(self.ptr, self.layout, new_layout) },
+            (false, true, true) => unsafe {
+                Rimalloc.grow_zeroed(self.ptr, self.layout, new_layout)
+            },
+            (false, true, false) => unsafe { Rimalloc.grow(self.ptr, self.layout, new_layout) },
+            (false, false, _) => unsafe { Rimalloc.shrink(self.ptr, self.layout, new_layout) },
+        }
     }
 }
 
@@ -122,22 +149,17 @@ impl Harness {
     }
 
     unsafe fn track(&mut self, ptr: NonNull<u8>, layout: Layout, heap_owned: bool) {
+        let block = Block {
+            ptr,
+            layout,
+            pattern: self.pattern,
+            heap_owned,
+        };
         if self.blocks.len() >= MAX_BLOCKS {
-            if heap_owned {
-                unsafe { self.heap.deallocate(ptr, layout) };
-            } else {
-                unsafe { Rimalloc.deallocate(ptr, layout) };
-            }
+            unsafe { block.deallocate(&self.heap) };
             return;
         }
-        unsafe {
-            self.push(Block {
-                ptr,
-                layout,
-                pattern: self.pattern,
-                heap_owned,
-            })
-        };
+        unsafe { self.push(block) };
     }
 
     unsafe fn assert_all(&self) {
@@ -152,11 +174,7 @@ impl Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         for block in self.blocks.drain(..) {
-            if block.heap_owned {
-                unsafe { self.heap.deallocate(block.ptr, block.layout) };
-            } else {
-                unsafe { Rimalloc.deallocate(block.ptr, block.layout) };
-            }
+            unsafe { block.deallocate(&self.heap) };
         }
     }
 }
@@ -212,11 +230,7 @@ unsafe fn run_input(input: &[u8]) {
                 if let Some(index) = program.index(harness.blocks.len()) {
                     let block = harness.blocks.swap_remove(index);
                     unsafe { block.assert_invariants(&harness.heap) };
-                    if block.heap_owned {
-                        unsafe { harness.heap.deallocate(block.ptr, block.layout) };
-                    } else {
-                        unsafe { Rimalloc.deallocate(block.ptr, block.layout) };
-                    }
+                    unsafe { block.deallocate(&harness.heap) };
                 }
             }
             6 | 7 => {
@@ -227,27 +241,7 @@ unsafe fn run_input(input: &[u8]) {
                     let new_len = program.size();
                     let new_layout =
                         Layout::from_size_align(new_len, block.layout.align()).unwrap();
-                    let res = if new_len >= old_len {
-                        if op % 12 == 6 {
-                            if block.heap_owned {
-                                unsafe { harness.heap.grow(block.ptr, block.layout, new_layout) }
-                            } else {
-                                unsafe { Rimalloc.grow(block.ptr, block.layout, new_layout) }
-                            }
-                        } else if block.heap_owned {
-                            unsafe {
-                                harness
-                                    .heap
-                                    .grow_zeroed(block.ptr, block.layout, new_layout)
-                            }
-                        } else {
-                            unsafe { Rimalloc.grow_zeroed(block.ptr, block.layout, new_layout) }
-                        }
-                    } else if block.heap_owned {
-                        unsafe { harness.heap.shrink(block.ptr, block.layout, new_layout) }
-                    } else {
-                        unsafe { Rimalloc.shrink(block.ptr, block.layout, new_layout) }
-                    };
+                    let res = unsafe { block.resize(&harness.heap, new_layout, op % 12 == 7) };
                     let Ok(slice) = res else {
                         harness.blocks.push(block);
                         continue;

@@ -221,10 +221,6 @@ fn option_json(value: Option<u64>) -> String {
     value.map_or_else(|| "null".to_owned(), |number| number.to_string())
 }
 
-fn stat_json(stats: Option<&Stats>, value: impl FnOnce(&Stats) -> u64) -> String {
-    stats.map_or_else(|| "null".to_owned(), |snapshot| value(snapshot).to_string())
-}
-
 fn json_string(value: &str) -> String {
     format!("{:?}", value)
 }
@@ -293,14 +289,14 @@ fn main() {
         option_json(usage_end.commit_current),
         option_json(usage_end.commit_peak),
         page_faults_delta,
-        stat_json(allocator_start.as_ref(), |stats| stats.reserved_bytes),
-        stat_json(allocator_end.as_ref(), |stats| stats.reserved_bytes),
-        stat_json(allocator_end.as_ref(), |stats| stats.peak_reserved_bytes),
-        stat_json(allocator_start.as_ref(), |stats| stats.committed_bytes),
-        stat_json(allocator_end.as_ref(), |stats| stats.committed_bytes),
-        stat_json(allocator_end.as_ref(), |stats| stats.peak_committed_bytes),
-        stat_json(allocator_end.as_ref(), |stats| stats.pages_active),
-        stat_json(allocator_end.as_ref(), |stats| stats.pages_abandoned),
+        option_json(allocator_start.map(|stats| stats.reserved_bytes)),
+        option_json(allocator_end.map(|stats| stats.reserved_bytes)),
+        option_json(allocator_end.map(|stats| stats.peak_reserved_bytes)),
+        option_json(allocator_start.map(|stats| stats.committed_bytes)),
+        option_json(allocator_end.map(|stats| stats.committed_bytes)),
+        option_json(allocator_end.map(|stats| stats.peak_committed_bytes)),
+        option_json(allocator_end.map(|stats| stats.pages_active)),
+        option_json(allocator_end.map(|stats| stats.pages_abandoned)),
     );
     if let Some(path) = env::var_os("MIMALLOC_PROBE_OUTPUT") {
         let mut output = OpenOptions::new()

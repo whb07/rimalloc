@@ -102,7 +102,7 @@ cfg_select! {
 }
 
 pub use arch::{_mi_memcpy, _mi_memset};
-pub(crate) use arch::{cpu_init, pic_static, static_addr, table_or_inline_element};
+pub(crate) use arch::{cpu_init, static_addr, table_or_inline_element};
 
 /// Highest virtual address bits of a user-space pointer: x86-64 canonical
 /// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).
@@ -215,7 +215,7 @@ pub(crate) fn address_span() -> usize {
 ///
 /// `config`, when non-null, must point to writable configuration storage.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_mem_init(config: *mut mi_os_mem_config_t) {
+pub(crate) unsafe fn _mi_prim_mem_init(config: *mut mi_os_mem_config_t) {
     unsafe { <Os as Memory>::mem_init(config) }
 }
 
@@ -225,7 +225,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_mem_init(config: *mut mi_os_mem_config_
 /// duration of the call.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe extern "C" fn _mi_prim_alloc(
+pub(crate) unsafe fn _mi_prim_alloc(
     size: usize,
     try_alignment: usize,
     commit: bool,
@@ -251,7 +251,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_alloc(
 ///
 /// `addr..addr + size` must be a range `_mi_prim_alloc` returned.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_free(addr: *mut c_void, size: usize) -> c_int {
+pub(crate) unsafe fn _mi_prim_free(addr: *mut c_void, size: usize) -> c_int {
     unsafe { <Os as Memory>::free(addr, size) }
 }
 
@@ -260,7 +260,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_free(addr: *mut c_void, size: usize) ->
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
 /// `is_zero`, when non-null, must be writable.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_commit(
+pub(crate) unsafe fn _mi_prim_commit(
     start: *mut c_void,
     size: usize,
     is_zero: *mut bool,
@@ -273,7 +273,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_commit(
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
 /// `needs_recommit`, when non-null, must be writable.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_decommit(
+pub(crate) unsafe fn _mi_prim_decommit(
     start: *mut c_void,
     size: usize,
     needs_recommit: *mut bool,
@@ -285,7 +285,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_decommit(
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_reset(start: *mut c_void, size: usize) -> c_int {
+pub(crate) unsafe fn _mi_prim_reset(start: *mut c_void, size: usize) -> c_int {
     unsafe { <Os as Memory>::reset(start, size) }
 }
 
@@ -293,7 +293,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_reset(start: *mut c_void, size: usize) 
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_reuse(start: *mut c_void, size: usize) -> c_int {
+pub(crate) unsafe fn _mi_prim_reuse(start: *mut c_void, size: usize) -> c_int {
     unsafe { <Os as Memory>::reuse(start, size) }
 }
 
@@ -301,7 +301,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_reuse(start: *mut c_void, size: usize) 
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_protect(
+pub(crate) unsafe fn _mi_prim_protect(
     start: *mut c_void,
     size: usize,
     protect: bool,
@@ -353,7 +353,7 @@ pub(crate) unsafe fn _mi_prim_thp_enable(addr: *mut c_void, size: usize) {
 ///
 /// Must be called once, during process initialization.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_thread_init_auto_done() {
+pub(crate) unsafe fn _mi_prim_thread_init_auto_done() {
     unsafe { <Os as Threads>::exit_hook_install() }
 }
 
@@ -362,7 +362,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_thread_init_auto_done() {
 /// Must be called during process teardown.
 #[cfg(mi_os_process)]
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_thread_done_auto_done() {
+pub(crate) unsafe fn _mi_prim_thread_done_auto_done() {
     unsafe { <Os as Threads>::exit_hook_remove() }
 }
 
@@ -371,7 +371,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_thread_done_auto_done() {
 /// `theap` must be null or a thread heap that stays live until the calling
 /// thread exits or associates another.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_thread_associate_default_theap(theap: *mut mi_theap_t) {
+pub(crate) unsafe fn _mi_prim_thread_associate_default_theap(theap: *mut mi_theap_t) {
     unsafe { <Os as Threads>::exit_hook_arm(theap) }
 }
 
@@ -415,7 +415,7 @@ pub(crate) fn random_buf_ready() -> bool {
 ///
 /// `buf` must be writable for `buf_len` bytes.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_random_buf(buf: *mut c_void, buf_len: usize) -> bool {
+pub(crate) unsafe fn _mi_prim_random_buf(buf: *mut c_void, buf_len: usize) -> bool {
     unsafe { <Os as Services>::random_buf(buf, buf_len) }
 }
 
@@ -423,7 +423,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_random_buf(buf: *mut c_void, buf_len: u
 ///
 /// `msg` must be null or point to a nul-terminated C string.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_out_stderr(msg: *const c_char) {
+pub(crate) unsafe fn _mi_prim_out_stderr(msg: *const c_char) {
     unsafe { <Os as Services>::out_stderr(msg) }
 }
 
@@ -432,7 +432,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_out_stderr(msg: *const c_char) {
 /// `name` must be null or point to a nul-terminated C string. `result` must be
 /// writable for `result_size` bytes.
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_getenv(
+pub(crate) unsafe fn _mi_prim_getenv(
     name: *const c_char,
     result: *mut c_char,
     result_size: usize,
@@ -455,7 +455,7 @@ pub(crate) fn _mi_prim_numa_node_count() -> usize {
 /// `pinfo`, when non-null, must point to writable process-info storage.
 #[cfg(mi_os_process)]
 #[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_process_info(pinfo: *mut mi_process_info_t) {
+pub(crate) unsafe fn _mi_prim_process_info(pinfo: *mut mi_process_info_t) {
     unsafe { <Os as Services>::process_info(pinfo) }
 }
 

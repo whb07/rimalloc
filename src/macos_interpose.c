@@ -102,10 +102,7 @@ static void* mac_valloc(size_t size) {
 }
 
 static int mac_posix_memalign(void** p, size_t alignment, size_t size) {
-  int saved_errno = errno;
-  int result = __rimalloc_macos_posix_memalign(p, alignment, size);
-  errno = saved_errno;
-  return result;
+  return __rimalloc_macos_posix_memalign(p, alignment, size);
 }
 
 static void* mac_memalign_checked(size_t alignment, size_t size) {

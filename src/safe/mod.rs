@@ -38,23 +38,6 @@ fn dangling_for(layout: Layout) -> NonNull<u8> {
 }
 
 #[inline]
-unsafe fn alloc_raw(layout: Layout, zero: bool) -> *mut u8 {
-    unsafe {
-        if aligned::mi_malloc_satisfies_alignment(layout.size(), layout.align()) {
-            if zero {
-                alloc::mi_zalloc(layout.size()).cast()
-            } else {
-                alloc::mi_malloc(layout.size()).cast()
-            }
-        } else if zero {
-            aligned::mi_zalloc_aligned(layout.size(), layout.align()).cast()
-        } else {
-            aligned::mi_malloc_aligned(layout.size(), layout.align()).cast()
-        }
-    }
-}
-
-#[inline]
 unsafe fn dealloc_raw(ptr: *mut u8, layout: Layout) {
     // SAFETY: caller proves `ptr` is a live allocation from this allocator
     // matching `layout`; `mi_free_size_aligned` validates size and alignment
@@ -76,20 +59,21 @@ unsafe fn finish_slice(
 
 /// Allocates `size > 0` bytes aligned to the power of two `align`, from `heap`
 /// or from the calling thread's default heap, and stores the block's usable
-/// size in `usable` where the allocation path knows it.
+/// size in `usable` (when non-null) where the allocation path knows it.
 ///
 /// This is the one place that chooses between the plain and the aligned
 /// allocation paths.
 ///
 /// # Safety
 /// `heap`, if any, must be a live heap that the calling thread may allocate from.
+/// If `usable` is non-null it must be writable for one `usize`.
 #[inline]
 pub(crate) unsafe fn alloc_routed(
     heap: Option<NonNull<mi_heap_t>>,
     size: usize,
     align: usize,
     zero: bool,
-    usable: &mut usize,
+    usable: *mut usize,
 ) -> *mut u8 {
     let natural = aligned::mi_malloc_satisfies_alignment(size, align);
     unsafe {
@@ -199,8 +183,15 @@ unsafe fn resize_in(
     ptr: NonNull<u8>,
     old_layout: Layout,
     new_layout: Layout,
-    copy_len: usize,
 ) -> Result<NonNull<[u8]>, AllocError> {
+    if old_layout.size() == 0 {
+        return allocate_in(heap_ptr, new_layout, false);
+    }
+    if new_layout.size() == 0 {
+        // SAFETY: `old_layout.size() > 0` and caller proves `ptr` is live.
+        unsafe { dealloc_raw(ptr.as_ptr(), old_layout) };
+        return Ok(NonNull::slice_from_raw_parts(dangling_for(new_layout), 0));
+    }
     if old_layout == new_layout {
         return unsafe { finish_slice(ptr.as_ptr(), 0, new_layout.size()) };
     }
@@ -221,6 +212,7 @@ unsafe fn resize_in(
         };
         return unsafe { finish_slice(raw, usable_post, new_layout.size()) };
     }
+    let copy_len = old_layout.size().min(new_layout.size());
     unsafe { alloc_copy_dealloc(heap_ptr, ptr, old_layout, new_layout, copy_len, false) }
 }
 
@@ -354,10 +346,7 @@ impl Rimalloc {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new_layout.size() >= old_layout.size());
-        if old_layout.size() == 0 {
-            return self.allocate(new_layout);
-        }
-        unsafe { resize_in(None, ptr, old_layout, new_layout, old_layout.size()) }
+        unsafe { resize_in(None, ptr, old_layout, new_layout) }
     }
 
     /// Like [`grow`](Self::grow), zero-initializing bytes in
@@ -392,12 +381,7 @@ impl Rimalloc {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new_layout.size() <= old_layout.size());
-        if new_layout.size() == 0 {
-            // SAFETY: forwarded from caller contract.
-            unsafe { self.deallocate(ptr, old_layout) };
-            return Ok(NonNull::slice_from_raw_parts(dangling_for(new_layout), 0));
-        }
-        unsafe { resize_in(None, ptr, old_layout, new_layout, new_layout.size()) }
+        unsafe { resize_in(None, ptr, old_layout, new_layout) }
     }
 
     /// Lock-free, non-allocating fast-path allocation from the current thread's
@@ -484,13 +468,13 @@ unsafe impl GlobalAlloc for Rimalloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: `GlobalAlloc::alloc` guarantees `layout.size() > 0`.
-        unsafe { alloc_raw(layout, false) }
+        unsafe { alloc_routed(None, layout.size(), layout.align(), false, ptr::null_mut()) }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: `GlobalAlloc::alloc_zeroed` guarantees `layout.size() > 0`.
-        unsafe { alloc_raw(layout, true) }
+        unsafe { alloc_routed(None, layout.size(), layout.align(), true, ptr::null_mut()) }
     }
 
     #[inline]
@@ -596,10 +580,7 @@ impl Heap {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new_layout.size() >= old_layout.size());
-        if old_layout.size() == 0 {
-            return self.allocate(new_layout);
-        }
-        unsafe { resize_in(Some(self.ptr), ptr, old_layout, new_layout, old_layout.size()) }
+        unsafe { resize_in(Some(self.ptr), ptr, old_layout, new_layout) }
     }
 
     /// Like [`grow`](Self::grow), zero-initializing newly added bytes.
@@ -632,12 +613,7 @@ impl Heap {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new_layout.size() <= old_layout.size());
-        if new_layout.size() == 0 {
-            // SAFETY: forwarded from caller contract.
-            unsafe { self.deallocate(ptr, old_layout) };
-            return Ok(NonNull::slice_from_raw_parts(dangling_for(new_layout), 0));
-        }
-        unsafe { resize_in(Some(self.ptr), ptr, old_layout, new_layout, new_layout.size()) }
+        unsafe { resize_in(Some(self.ptr), ptr, old_layout, new_layout) }
     }
 
     /// Returns `true` if `ptr` maps to a registered allocator page slice

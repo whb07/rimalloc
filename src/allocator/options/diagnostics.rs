@@ -3,7 +3,6 @@
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_long};
 use core::fmt;
-use core::fmt::Write as _;
 use core::ptr;
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
@@ -11,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use crate::allocator::init::{_mi_is_main_thread, _mi_preloading, _mi_thread_id};
 use crate::internal::MI_DEBUG;
 use crate::internal::atomic::{mi_lock_acquire, mi_lock_release, mi_lock_s, mi_lock_t};
-use crate::internal::cstr::_mi_strnlen;
+use crate::internal::cstr::mi_vsnprintf_args;
 use crate::pal::{self, ThreadSlot};
 use crate::prim::_mi_prim_out_stderr;
 use crate::types::{Errno};
@@ -130,10 +129,6 @@ fn mi_recurse_exit() {
     mi_recurse_exit_prim();
 }
 
-/// # Safety
-///
-/// `prefix` and `message`, when non-null, must point to valid nul-terminated
-/// C strings. If `out` is supplied, it must be callable with `arg`.
 /// Writes `prefix`, if any, and `message` as one diagnostic message.
 ///
 /// # Safety
@@ -153,87 +148,42 @@ pub(crate) unsafe fn _mi_fputs(prefix: *const c_char, message: *const c_char) {
     mi_recurse_exit();
 }
 
-pub(crate) fn _mi_fprintf(args: fmt::Arguments<'_>) {
-    let mut text = StackMessage::new();
-    if fmt::write(&mut text, args).is_ok() {
-        unsafe { _mi_fputs(ptr::null(), text.as_c_ptr()) };
-    }
+fn _mi_fprintf(args: fmt::Arguments<'_>) {
+    let mut text = [0 as c_char; 1024];
+    mi_vsnprintf_args(&mut text, args);
+    // SAFETY: `mi_vsnprintf_args` nul-terminated `text`.
+    unsafe { _mi_fputs(ptr::null(), text.as_ptr()) };
 }
 
-struct StackMessage {
-    bytes: [u8; 1024],
-    len: usize,
-}
-
-impl StackMessage {
-    fn new() -> Self {
-        Self {
-            bytes: [0; 1024],
-            len: 0,
-        }
-    }
-
-    fn as_c_ptr(&mut self) -> *const c_char {
-        self.bytes[self.len] = 0;
-        self.bytes.as_ptr().cast()
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        let capacity = self.bytes.len() - 1;
-        if self.len >= capacity {
-            return;
-        }
-        let available = capacity - self.len;
-        let copy = bytes.len().min(available);
-        self.bytes[self.len..self.len + copy].copy_from_slice(&bytes[..copy]);
-        self.len += copy;
-    }
-}
-
-impl fmt::Write for StackMessage {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.write_bytes(s.as_bytes());
-        Ok(())
-    }
-}
-
-fn mi_vfprintf(
-    prefix: *const c_char,
-    args: fmt::Arguments<'_>,
-) {
-    let mut text = StackMessage::new();
+fn mi_vfprintf(prefix: *const c_char, args: fmt::Arguments<'_>) {
+    let mut text = [0 as c_char; 1024];
     if !mi_recurse_enter() {
         return;
     }
-    let wrote = text.write_fmt(args).is_ok();
+    mi_vsnprintf_args(&mut text, args);
     mi_recurse_exit();
-    if !wrote {
-        return;
-    }
-    unsafe { _mi_fputs(prefix, text.as_c_ptr()) };
+    // SAFETY: `mi_vsnprintf_args` nul-terminated `text`.
+    unsafe { _mi_fputs(prefix, text.as_ptr()) };
 }
 
 /// Calls `f` with `prefix`, extended by the thread id when not on the main thread.
-fn with_thread_prefix(prefix: *const c_char, f: impl FnOnce(*const c_char)) {
-    if !prefix.is_null() {
-        let prefix_len = unsafe { _mi_strnlen(prefix, 33) };
-        if prefix_len <= 32 && !_mi_is_main_thread() {
-            let mut tprefix = StackMessage::new();
-            let prefix_bytes =
-                unsafe { core::slice::from_raw_parts(prefix.cast::<u8>(), prefix_len) };
-            tprefix.write_bytes(prefix_bytes);
-            let _ = write!(tprefix, "thread 0x{:x}: ", _mi_thread_id() as usize);
-            f(tprefix.as_c_ptr());
-            return;
-        }
+fn with_thread_prefix(prefix: &CStr, f: impl FnOnce(*const c_char)) {
+    if !_mi_is_main_thread()
+        && let Ok(prefix_str) = prefix.to_str()
+        && prefix_str.len() <= 32
+    {
+        let mut tprefix = [0 as c_char; 64];
+        mi_vsnprintf_args(
+            &mut tprefix,
+            format_args!("{prefix_str}thread 0x{:x}: ", _mi_thread_id() as usize),
+        );
+        f(tprefix.as_ptr());
+        return;
     }
-    f(prefix);
+    f(prefix.as_ptr());
 }
 
-fn mi_vfprintf_thread(
-    prefix: *const c_char,
-    args: fmt::Arguments<'_>,
-) {
+fn mi_vfprintf_thread(prefix: &CStr, args: fmt::Arguments<'_>) {
     with_thread_prefix(prefix, |prefix| mi_vfprintf(prefix, args));
 }
 
@@ -263,7 +213,7 @@ fn mi_show_error_message(args: fmt::Arguments<'_>) {
     if !mi_should_show(&mi_max_error_count, &error_count) {
         return;
     }
-    mi_vfprintf_thread(c"mimalloc: error: ".as_ptr(), args);
+    mi_vfprintf_thread(c"mimalloc: error: ", args);
 }
 
 #[inline(never)]
@@ -271,7 +221,7 @@ pub(crate) fn _mi_warning_message_fmt(args: fmt::Arguments<'_>) {
     if !mi_should_show(&mi_max_warning_count, &warning_count) {
         return;
     }
-    mi_vfprintf_thread(c"mimalloc: warning: ".as_ptr(), args);
+    mi_vfprintf_thread(c"mimalloc: warning: ", args);
 }
 
 #[inline(never)]
@@ -362,7 +312,7 @@ pub(super) unsafe fn mi_assert_fail(
     // Write the failure straight to the platform's diagnostic output first:
     // the registered output path below may itself be what is broken.
     let mut buf = [0 as c_char; 512];
-    crate::internal::cstr::mi_vsnprintf_args(
+    mi_vsnprintf_args(
         &mut buf,
         format_args!(
             "mimalloc PANIC or ASSERT FAILED: at {}:{}, {}\n  assertion: {}\n",

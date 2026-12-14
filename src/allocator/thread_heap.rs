@@ -14,7 +14,7 @@ use crate::allocator::page::{
 };
 use crate::allocator::stats::{__mi_stat_decrease_mt, __mi_stat_increase_mt, _mi_stats_merge_into};
 use crate::core_types::{
-    Bin, BorrowedHeap, Errno, HeapPtr,
+    Bin, Errno, HeapPtr,
     PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr};
 use crate::internal::memid::mi_memid_t;
 use crate::internal::{
@@ -442,41 +442,8 @@ pub unsafe extern "C" fn mi_collect(force: bool) {
 /// `heap` must be null or point to a heap managed by this allocator.
 pub unsafe extern "C" fn mi_heap_collect(heap: *mut mi_heap_t, force: bool) {
     unsafe {
-        mi_heap_collect_typed(BorrowedHeap::from_lookup_raw(heap), force);
+        mi_theap_collect(crate::allocator::init::_mi_heap_theap(heap), force);
     }
-}
-
-/// # Safety
-///
-/// `heap` must be `None` or identify a live allocator heap whose associated
-/// thread heap is under current-thread local ownership or exclusive teardown
-/// ownership. The associated thread heap's TLD, backing heap, queues, pages,
-/// and registered deferred-free callback state must remain valid as required
-/// by `mi_theap_collect_ex_typed`. No concurrent destroy or queue relinking is
-/// permitted; protocol remote frees remain allowed.
-#[inline]
-unsafe fn mi_heap_collect_typed(heap: Option<BorrowedHeap>, force: bool) {
-    // SAFETY: the caller keeps the optional heap live while its associated
-    // thread heap is resolved.
-    let Some(theap) =
-        (unsafe { crate::allocator::heap::mi_heap_theap_typed(heap.map(BorrowedHeap::ptr)) })
-    else {
-        return;
-    };
-    // SAFETY: the caller keeps the associated thread heap live and stable
-    // while its initialized state is read.
-    if !unsafe { mi_theap_is_initialized(theap.as_ptr()) } {
-        return;
-    }
-    let collect = if force {
-        mi_collect_t::MI_FORCE
-    } else {
-        mi_collect_t::MI_NORMAL
-    };
-    // SAFETY: the caller's ownership proves the initialized associated thread
-    // heap is local for this operation, and the collection core's lifecycle
-    // and callback requirements hold for the selected mode.
-    unsafe { mi_theap_collect_ex_typed(ThreadHeapLocal::new_unchecked(theap), collect) };
 }
 
 /// Initialize and publish newly allocated thread-heap metadata.

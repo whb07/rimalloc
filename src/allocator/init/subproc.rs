@@ -15,22 +15,19 @@ use crate::types::{
     SubprocPtr};
 use crate::types::{mi_heap_t, mi_subproc_t, mi_theap_t};
 
-use super::{
-    MiHeapMainPrefix, mi_heap_main_init, mi_subproc_heap_main_raw, mi_subproc_prefix,
-    mi_subproc_prefix_typed, tld_empty,
-};
+use super::{mi_heap_main_init, mi_subproc_heap_main_raw, tld_empty};
 
 static SUBPROC_MAIN_DESTROYED: AtomicBool = AtomicBool::new(false);
 
 pub(super) unsafe fn heap_main_typed(subproc: BorrowedSubproc) -> Option<HeapPtr> {
-    let subproc = mi_subproc_prefix_typed(subproc.ptr());
+    let subproc = subproc.ptr().as_ptr();
     // SAFETY: subproc main-heap loads preserve typed subproc and heap witnesses.
     HeapPtr::new(unsafe { ptr::addr_of!((*subproc).heap_main).read_unaligned() })
 }
 
 unsafe fn heap_subproc_raw(heap: *const mi_heap_t) -> *mut mi_subproc_t {
     // SAFETY: subproc main-heap loads preserve typed subproc and heap witnesses.
-    unsafe { ptr::addr_of!((*(heap.cast::<MiHeapMainPrefix>())).subproc).read_unaligned() }
+    unsafe { ptr::addr_of!((*heap).subproc).read_unaligned() }
 }
 
 #[inline(always)]
@@ -54,18 +51,17 @@ pub(super) fn main_init() {
         // SAFETY: serialized one-time process initialization for main subproc metadata.
         unsafe {
             let main = main_addr();
-            let main_prefix = mi_subproc_prefix(main);
             _mi_options_init();
-            mi_lock_init(ptr::addr_of_mut!((*main_prefix).arena_reserve_lock));
-            mi_lock_init(ptr::addr_of_mut!((*main_prefix).heaps_lock));
+            mi_lock_init(ptr::addr_of_mut!((*main).arena_reserve_lock));
+            mi_lock_init(ptr::addr_of_mut!((*main).heaps_lock));
             mi_lock_init(ptr::addr_of_mut!(tld_empty.theaps_lock));
-            (*main_prefix).heaps = ptr::addr_of_mut!(super::heap_main).cast::<mi_heap_t>();
-            (*main_prefix).heap_total_count.store(1, Ordering::Relaxed);
-            (*main_prefix).heap_count.store(1, Ordering::Relaxed);
-            (*main_prefix).heap_main = ptr::addr_of_mut!(super::heap_main).cast::<mi_heap_t>();
-            __mi_stat_increase_mt(ptr::addr_of_mut!((*main_prefix).stats.heaps), 1);
-            mi_stats_header_init(ptr::addr_of_mut!((*main_prefix).stats));
-            (*main_prefix).memid =
+            (*main).heaps = ptr::addr_of_mut!(super::heap_main);
+            (*main).heap_total_count.store(1, Ordering::Relaxed);
+            (*main).heap_count.store(1, Ordering::Relaxed);
+            (*main).heap_main = ptr::addr_of_mut!(super::heap_main);
+            __mi_stat_increase_mt(ptr::addr_of_mut!((*main).stats.heaps), 1);
+            mi_stats_header_init(ptr::addr_of_mut!((*main).stats));
+            (*main).memid =
                 crate::types::MemId::<crate::types::StaticMem>::static_mem().into_raw();
         }
     }
@@ -87,11 +83,10 @@ pub(super) unsafe fn unsafe_destroy_all() {
         return;
     }
     let subproc = main_typed().ptr();
-    let subproc_prefix = mi_subproc_prefix_typed(subproc);
     let borrowed_subproc = unsafe { BorrowedSubproc::new(subproc) };
     loop {
         let heaps_lock = unsafe { MiLockGuard::acquire(subproc.heaps_lock()) };
-        let heap = unsafe { (*subproc_prefix).heaps };
+        let heap = unsafe { (*subproc.as_ptr()).heaps };
         drop(heaps_lock);
         if heap.is_null() {
             break;
@@ -171,7 +166,7 @@ pub(super) unsafe fn visit_heaps(mut visit: impl FnMut(HeapPtr) -> bool) -> bool
     while let Some(current) = heap
         && ok
     {
-        let next = unsafe { (*(current.as_ptr().cast::<MiHeapMainPrefix>())).next };
+        let next = unsafe { (*current.as_ptr()).next };
         ok = visit(current);
         heap = HeapPtr::new(next);
     }

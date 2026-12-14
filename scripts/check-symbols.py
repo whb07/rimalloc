@@ -7,7 +7,6 @@ from __future__ import annotations
 import os
 import pathlib
 import platform
-import re
 import subprocess
 import sys
 import tempfile
@@ -243,12 +242,6 @@ def check_capi_cdylib(
         f"  missing: {missing}\n"
         f"  extra:   {extra}"
     )
-    forbidden = [
-        s
-        for s in actual
-        if s.startswith(("mi_", "_mi_", "__rimalloc_")) or s == "rust_eh_personality"
-    ]
-    assert not forbidden, f"cdylib ({features}) leaked forbidden symbols: {sorted(forbidden)}"
     return lib
 
 

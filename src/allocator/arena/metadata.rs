@@ -184,7 +184,7 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
             }
             // SAFETY: the removed arena remains live with initialized stable
             // MemId while teardown decides whether it owns OS backing.
-            if mi_memid_is_os(unsafe { (*arena.cast::<MiArenaPrefix>()).memid }) {
+            if mi_memid_is_os(unsafe { (*arena).memid }) {
                 // SAFETY: this OS-owned arena was unlinked exactly once; its
                 // live prefix provides matching base, size, MemId, and subproc
                 // for final committed backing release.
@@ -195,7 +195,7 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
                             .cast::<c_void>(),
                         mi_arena_size(ArenaPtr::new_unchecked(arena)).get(),
                         true,
-                        (*arena.cast::<MiArenaPrefix>()).memid,
+                        (*arena).memid,
                         subproc,
                     );
                 }
@@ -207,7 +207,7 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
     // field; all registry cells above are already cleared before publishing zero.
     let _ = unsafe {
         crate::types::AtomicUsizeField::from_raw(
-            ptr::addr_of_mut!((*subproc.cast::<MiSubprocPrefix>()).arena_count).cast::<usize>(),
+            ptr::addr_of_mut!((*subproc).arena_count).cast::<usize>(),
         )
         .compare_exchange_acq_rel(&mut expected, 0)
     };
@@ -263,7 +263,7 @@ unsafe fn mi_arenas_add(
         // acq-rel CAS reserves one new table slot under the registry protocol.
         if unsafe {
             crate::types::AtomicUsizeField::from_raw(
-                ptr::addr_of_mut!((*subproc.cast::<MiSubprocPrefix>()).arena_count).cast::<usize>(),
+                ptr::addr_of_mut!((*subproc).arena_count).cast::<usize>(),
             )
             .compare_exchange_acq_rel(&mut count, next_count)
         } {
@@ -287,7 +287,7 @@ unsafe fn mi_arenas_add(
                 unsafe {
                     __mi_stat_counter_increase_mt(
                         ptr::addr_of_mut!(
-                            (*(*arena.cast::<MiArenaPrefix>()).subproc)
+                            (*(*arena).subproc)
                                 .stats
                                 .arena_count
                         ),
@@ -302,8 +302,8 @@ unsafe fn mi_arenas_add(
     // SAFETY: publication failed, so the arena prefix remains exclusively
     // caller-owned and its index/subproc fields may be reset before rollback.
     unsafe {
-        (*arena.cast::<MiArenaPrefix>()).arena_idx = 0;
-        (*arena.cast::<MiArenaPrefix>()).subproc = ptr::null_mut();
+        (*arena).arena_idx = 0;
+        (*arena).subproc = ptr::null_mut();
     }
     false
 }
@@ -408,10 +408,10 @@ pub(super) unsafe fn mi_arena_initialize(
     // exclusively unpublished; initialize every arena-prefix field before any
     // registry release publication can expose it.
     unsafe {
-        (*arena.cast::<MiArenaPrefix>()).subproc = subproc_raw;
-        (*arena.cast::<MiArenaPrefix>()).memid = memid;
-        (*arena.cast::<MiArenaPrefix>()).slice_count = slice_count_usize;
-        (*arena.cast::<MiArenaPrefix>()).info_slices = info_slices;
+        (*arena).subproc = subproc_raw;
+        (*arena).memid = memid;
+        (*arena).slice_count = slice_count_usize;
+        (*arena).info_slices = info_slices;
         let numa_node = if numa_node.is_any()
             && mi_option_is_enabled(mi_option_t::mi_option_arena_is_numa_local)
         {
@@ -421,8 +421,8 @@ pub(super) unsafe fn mi_arena_initialize(
         };
         // This unpublished arena is exclusively initialized here; write the
         // complete typed NUMA value before registry publication.
-        (*arena.cast::<MiArenaPrefix>()).numa_node = numa_node.get();
-        (*arena.cast::<MiArenaPrefix>())
+        (*arena).numa_node = numa_node.get();
+        (*arena)
             .purge_expire
             .store(0, Ordering::Relaxed);
     }
@@ -437,35 +437,35 @@ pub(super) unsafe fn mi_arena_initialize(
     // SAFETY: the layout calculation reserves the first aligned zeroed region
     // for the free-slice bbitmap; arena prefix and cursor are exclusively owned.
     unsafe {
-        (*arena.cast::<MiArenaPrefix>()).slices_free = mi_arena_bbitmap_init(slice_count, &mut base)
+        (*arena).slices_free = mi_arena_bbitmap_init(slice_count, &mut base)
     };
     // SAFETY: the cursor now identifies the next aligned zeroed region reserved
     // for the committed-slice bitmap under exclusive initialization.
     unsafe {
-        (*arena.cast::<MiArenaPrefix>()).slices_committed =
+        (*arena).slices_committed =
             mi_arena_bitmap_init(slice_count, &mut base)
     };
     // SAFETY: the cursor now identifies the next aligned zeroed region reserved
     // for the dirty-slice bitmap under exclusive initialization.
     unsafe {
-        (*arena.cast::<MiArenaPrefix>()).slices_dirty = mi_arena_bitmap_init(slice_count, &mut base)
+        (*arena).slices_dirty = mi_arena_bitmap_init(slice_count, &mut base)
     };
     // SAFETY: the cursor now identifies the next aligned zeroed region reserved
     // for the purge-slice bitmap under exclusive initialization.
     unsafe {
-        (*arena.cast::<MiArenaPrefix>()).slices_purge = mi_arena_bitmap_init(slice_count, &mut base)
+        (*arena).slices_purge = mi_arena_bitmap_init(slice_count, &mut base)
     };
     // SAFETY: the cursor now identifies the aligned zeroed main page bitmap in
     // the validated metadata layout; arena publication has not occurred.
     unsafe {
-        (*arena.cast::<MiArenaPrefix>()).pages_main.pages =
+        (*arena).pages_main.pages =
             mi_arena_bitmap_init(slice_count, &mut base)
     };
     for i in 0..MI_ARENA_BIN_COUNT {
         // SAFETY: each checked bin consumes its distinct aligned zeroed bitmap
         // region from the validated layout under exclusive initialization.
         unsafe {
-            (*arena.cast::<MiArenaPrefix>()).pages_main.pages_abandoned[i] =
+            (*arena).pages_main.pages_abandoned[i] =
                 mi_arena_bitmap_init(slice_count, &mut base)
         };
     }
@@ -474,13 +474,13 @@ pub(super) unsafe fn mi_arena_initialize(
         // aligned mi_page_t array with one entry per slice; cursor advancement
         // remains within the metadata prefix.
         unsafe {
-            (*arena.cast::<MiArenaPrefix>()).pages_meta = base.cast::<mi_page_t>();
+            (*arena).pages_meta = base.cast::<mi_page_t>();
             base = base.add(slice_count_usize * size_of::<mi_page_t>());
         }
     } else {
         // SAFETY: this unpublished prefix is exclusively writable; null is the
         // complete initialized representation for colocated page metadata.
-        unsafe { (*arena.cast::<MiArenaPrefix>()).pages_meta = ptr::null_mut() };
+        unsafe { (*arena).pages_meta = ptr::null_mut() };
     }
     crate::internal::mi_assert_internal!(
         mi_size_of_slices(info_slices)
@@ -499,9 +499,9 @@ pub(super) unsafe fn mi_arena_initialize(
     // nonempty suffix after info_slices is in bounds and exclusively unpublished.
     unsafe {
         mi_bbitmap_unsafe_setN(
-            (*arena.cast::<MiArenaPrefix>()).slices_free,
+            (*arena).slices_free,
             info_slices,
-            (*arena.cast::<MiArenaPrefix>()).slice_count - info_slices,
+            (*arena).slice_count - info_slices,
         )
     };
     if memid.initially_committed {
@@ -509,9 +509,9 @@ pub(super) unsafe fn mi_arena_initialize(
         // MemId proves every backing slice was initially committed.
         unsafe {
             mi_bitmap_unsafe_setN(
-                (*arena.cast::<MiArenaPrefix>()).slices_committed,
+                (*arena).slices_committed,
                 0,
-                (*arena.cast::<MiArenaPrefix>()).slice_count,
+                (*arena).slice_count,
             )
         };
     }
@@ -520,9 +520,9 @@ pub(super) unsafe fn mi_arena_initialize(
         // MemId proves the caller-provided backing was not initially zero.
         unsafe {
             mi_bitmap_unsafe_setN(
-                (*arena.cast::<MiArenaPrefix>()).slices_dirty,
+                (*arena).slices_dirty,
                 0,
-                (*arena.cast::<MiArenaPrefix>()).slice_count,
+                (*arena).slice_count,
             )
         };
     }

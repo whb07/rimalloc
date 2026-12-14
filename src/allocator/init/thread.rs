@@ -22,12 +22,13 @@ use crate::types::{
 };
 #[cfg(feature = "guarded")]
 use crate::types::GuardedConfig;
-use crate::types::{mi_subproc_t, mi_theap_t, mi_tld_t};
+use crate::types::{mi_theap_t, mi_tld_t};
 
 use super::{
-    _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, MiHeapMainPrefix, MiSubprocPrefix, mi_heap_main, mi_heap_main_init, mi_is_main_thread_fast,
-    mi_memid_is_static, mi_theap_main_tls_peek, mi_theap_main_tls_set,
-    subproc_main, theap_main, tld_main};
+    _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, mi_heap_main,
+    mi_heap_main_init, mi_is_main_thread_fast, mi_memid_is_static, mi_theap_main_tls_peek,
+    mi_theap_main_tls_set, subproc_main, theap_main, tld_main,
+};
 
 /// # Safety
 ///
@@ -81,10 +82,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
     let heap = mi_heap_main();
     if !heap.is_null() {
         unsafe {
-            __mi_stat_decrease_mt(
-                ptr::addr_of_mut!((*(heap.cast::<MiHeapMainPrefix>())).stats.threads),
-                1,
-            )
+            __mi_stat_decrease_mt(ptr::addr_of_mut!((*heap).stats.threads), 1)
         };
     }
 
@@ -281,11 +279,7 @@ fn tld_alloc_non_main() -> *mut mi_tld_t {
     // SAFETY: `subproc_main` is the non-null process-lifetime static subprocess,
     // and `_mi_meta_zalloc` allocates a fresh zeroed TLD block.
     unsafe {
-        let main_subproc = SubprocPtr::new_unchecked(
-            ptr::addr_of_mut!(subproc_main)
-                .cast::<MiSubprocPrefix>()
-                .cast::<mi_subproc_t>(),
-        );
+        let main_subproc = SubprocPtr::new_unchecked(ptr::addr_of_mut!(subproc_main));
         let mut memid = mi_memid_t::default();
         let tld_raw =
             _mi_meta_zalloc(size_of::<mi_tld_t>(), ptr::addr_of_mut!(memid)).cast::<mi_tld_t>();
@@ -574,9 +568,6 @@ pub(super) fn init() {
     // SAFETY: `heap` is the live subprocess main-heap prefix; its atomic thread
     // statistic is initialized and remains valid during this lifecycle update.
     unsafe {
-        __mi_stat_increase_mt(
-            ptr::addr_of_mut!((*(heap.cast::<MiHeapMainPrefix>())).stats.threads),
-            1,
-        )
+        __mi_stat_increase_mt(ptr::addr_of_mut!((*heap).stats.threads), 1)
     };
 }

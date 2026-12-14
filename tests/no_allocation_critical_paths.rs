@@ -54,7 +54,7 @@ impl Drop for CriticalPathGuard {
     }
 }
 
-fn assert_no_global_allocations(name: &str, f: fn() -> bool) {
+fn assert_no_global_allocations(name: &str, f: impl FnOnce() -> bool) {
     IN_CRITICAL_PATH.with(|flag| flag.set(false));
     GLOBAL_ALLOC_CALLS.store(0, Ordering::Relaxed);
 
@@ -67,30 +67,17 @@ fn assert_no_global_allocations(name: &str, f: fn() -> bool) {
     assert_eq!(GLOBAL_ALLOC_CALLS.load(Ordering::Relaxed), 0, "{name}");
 }
 
-fn alloc_free_roundtrip() -> bool {
-    let layout = Layout::from_size_align(64, 8).unwrap();
-    let Ok(slice) = Rimalloc.allocate(layout) else {
+fn alloc_roundtrip(size: usize, align: usize, zeroed: bool) -> bool {
+    let layout = Layout::from_size_align(size, align).unwrap();
+    let res = if zeroed {
+        Rimalloc.allocate_zeroed(layout)
+    } else {
+        Rimalloc.allocate(layout)
+    };
+    let Ok(slice) = res else {
         return false;
     };
-    unsafe { Rimalloc.deallocate(slice.cast(), layout) };
-    true
-}
-
-fn small_alloc_free_roundtrip() -> bool {
-    let layout = Layout::from_size_align(32, 8).unwrap();
-    let Ok(slice) = Rimalloc.allocate(layout) else {
-        return false;
-    };
-    unsafe { Rimalloc.deallocate(slice.cast(), layout) };
-    true
-}
-
-fn aligned_alloc_free_roundtrip() -> bool {
-    let layout = Layout::from_size_align(128, 64).unwrap();
-    let Ok(slice) = Rimalloc.allocate(layout) else {
-        return false;
-    };
-    let ok = (slice.as_ptr().cast::<u8>() as usize).is_multiple_of(64);
+    let ok = (slice.as_ptr().cast::<u8>() as usize).is_multiple_of(align);
     unsafe { Rimalloc.deallocate(slice.cast(), layout) };
     ok
 }
@@ -107,16 +94,6 @@ fn grow_zeroed_roundtrip() -> bool {
     };
     unsafe { Rimalloc.deallocate(grown.cast(), new) };
     true
-}
-
-fn zalloc_aligned_free_roundtrip() -> bool {
-    let layout = Layout::from_size_align(128, 64).unwrap();
-    let Ok(slice) = Rimalloc.allocate_zeroed(layout) else {
-        return false;
-    };
-    let ok = (slice.as_ptr().cast::<u8>() as usize).is_multiple_of(64);
-    unsafe { Rimalloc.deallocate(slice.cast(), layout) };
-    ok
 }
 
 fn heap_lifecycle_roundtrip() -> bool {
@@ -145,11 +122,17 @@ fn allocator_critical_paths_do_not_use_rust_global_allocator() {
     let warmup = Rimalloc.allocate(warmup_layout).expect("warmup");
     unsafe { Rimalloc.deallocate(warmup.cast(), warmup_layout) };
 
-    assert_no_global_allocations("Rimalloc::allocate/deallocate", alloc_free_roundtrip);
-    assert_no_global_allocations("small allocate/deallocate", small_alloc_free_roundtrip);
-    assert_no_global_allocations("aligned allocate/deallocate", aligned_alloc_free_roundtrip);
+    assert_no_global_allocations("Rimalloc::allocate/deallocate", || {
+        alloc_roundtrip(64, 8, false)
+    });
+    assert_no_global_allocations("small allocate/deallocate", || {
+        alloc_roundtrip(32, 8, false)
+    });
+    assert_no_global_allocations("aligned allocate/deallocate", || {
+        alloc_roundtrip(128, 64, false)
+    });
     assert_no_global_allocations("Rimalloc::grow_zeroed", grow_zeroed_roundtrip);
-    assert_no_global_allocations("aligned allocate_zeroed", zalloc_aligned_free_roundtrip);
+    assert_no_global_allocations("aligned allocate_zeroed", || alloc_roundtrip(128, 64, true));
     assert_no_global_allocations("Heap lifecycle + owns", heap_lifecycle_roundtrip);
     assert_no_global_allocations("Stats::capture", stats_capture_roundtrip);
 }

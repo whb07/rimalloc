@@ -105,52 +105,62 @@ fn run_tool(description: &str, tool_env: &str, command: &mut Command) {
     );
 }
 
-fn compile_track_shim(define: &str) {
+fn compile_static_shim(
+    stem: &str,
+    tool_env: &str,
+    default_tool: &str,
+    description: &str,
+    source: &str,
+    flags: &[&str],
+    whole_archive: bool,
+) {
     let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
-    let obj = out_dir.join("track_shim.o");
-    let lib = out_dir.join("librimalloc_track_shim.a");
+    let obj = out_dir.join(format!("{stem}.o"));
+    let lib = out_dir.join(format!("librimalloc_{stem}.a"));
 
-    let mut cc = target_compiler("CC", "cc");
-    cc.arg("-c")
-        .arg("src/track_shim.c")
-        .arg("-o")
-        .arg(&obj)
-        .arg("-fPIC")
-        .arg(format!("-D{define}"));
-    run_tool("C track shim compiler", "CC", &mut cc);
+    let mut compiler = target_compiler(tool_env, default_tool);
+    compiler.args(flags).args(["-c", source, "-o"]).arg(&obj);
+    run_tool(&format!("{description} compiler"), tool_env, &mut compiler);
 
     let mut ar = Command::new(tool_from_env("AR", "ar"));
     ar.arg("crs").arg(&lib).arg(&obj);
-    run_tool("track shim archiver", "AR", &mut ar);
+    run_tool(&format!("{description} archiver"), "AR", &mut ar);
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=rimalloc_track_shim");
+    if whole_archive {
+        println!("cargo:rustc-link-lib=static:+whole-archive=rimalloc_{stem}");
+    } else {
+        println!("cargo:rustc-link-lib=static=rimalloc_{stem}");
+    }
+}
+
+fn compile_track_shim(define: &str) {
+    let define_flag = format!("-D{define}");
+    compile_static_shim(
+        "track_shim",
+        "CC",
+        "cc",
+        "track shim",
+        "src/track_shim.c",
+        &["-fPIC", &define_flag],
+        false,
+    );
 }
 
 fn compile_cxx_new_shim(fast_new: bool) {
-    let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
-    let obj = out_dir.join("cxx_new_shim.o");
-    let lib = out_dir.join("librimalloc_cxx_new_shim.a");
-
-    let mut cxx = target_compiler("CXX", "c++");
-    cxx.arg("-std=c++17");
+    let mut flags = vec!["-std=c++17", "-O3", "-fPIC"];
     if fast_new {
-        cxx.arg("-DMI_CXX_USE_FAST_NEW=1");
+        flags.push("-DMI_CXX_USE_FAST_NEW=1");
     }
-    cxx.arg("-c")
-        .arg("src/cxx_new_shim.cpp")
-        .arg("-o")
-        .arg(&obj)
-        .arg("-O3")
-        .arg("-fPIC");
-    run_tool("C++ new/delete shim compiler", "CXX", &mut cxx);
-
-    let mut ar = Command::new(tool_from_env("AR", "ar"));
-    ar.arg("crs").arg(&lib).arg(&obj);
-    run_tool("C++ new/delete shim archiver", "AR", &mut ar);
-
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static:+whole-archive=rimalloc_cxx_new_shim");
+    compile_static_shim(
+        "cxx_new_shim",
+        "CXX",
+        "c++",
+        "C++ new/delete shim",
+        "src/cxx_new_shim.cpp",
+        &flags,
+        true,
+    );
 }
 
 /// A C or C++ compiler command for Cargo's target.
@@ -218,21 +228,17 @@ fn target_compiler(tool_env: &str, default: &str) -> Command {
 }
 
 fn compile_macos_interpose() {
-    let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
-    let obj = out_dir.join("macos_interpose.o");
-    let lib = out_dir.join("librimalloc_macos_interpose.a");
-    let mut cc = target_compiler("CC", "cc");
     // Warnings are not fatal here: a newer SDK must not break downstream builds.
     // scripts/check-macos-interpose.py compiles this file with -Werror.
-    cc.args(["-std=c11", "-O3", "-fPIC", "-Wall", "-Wextra"])
-        .args(["-c", "src/macos_interpose.c", "-o"])
-        .arg(&obj);
-    run_tool("macOS interposition compiler", "CC", &mut cc);
-    let mut ar = Command::new(tool_from_env("AR", "ar"));
-    ar.arg("crs").arg(&lib).arg(&obj);
-    run_tool("macOS interposition archiver", "AR", &mut ar);
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static:+whole-archive=rimalloc_macos_interpose");
+    compile_static_shim(
+        "macos_interpose",
+        "CC",
+        "cc",
+        "macOS interposition",
+        "src/macos_interpose.c",
+        &["-std=c11", "-O3", "-fPIC", "-Wall", "-Wextra"],
+        true,
+    );
 }
 
 fn append_elf_exports(exports: &mut String, symbols: &[&str]) {
@@ -320,7 +326,8 @@ fn main() {
     let apple = required_env("CARGO_CFG_TARGET_VENDOR") == "apple";
     // The no-OS backend has no C library to stand in for: it exports no libc
     // or C++ allocator names and builds none of the hosted C glue.
-    let hooks = target_os == "none" || env::var("CARGO_CFG_MI_PAL").as_deref() == Ok("hooks");
+    let hooks_backend = env::var("CARGO_CFG_MI_PAL").as_deref() == Ok("hooks");
+    let hooks = target_os == "none" || hooks_backend;
     if hooks {
         for (feature, name) in [
             ("C_ABI", "c-abi"),
@@ -395,7 +402,6 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mi_os_process)");
     println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
 
-    let hooks_backend = env::var("CARGO_CFG_MI_PAL").as_deref() == Ok("hooks");
     if target_os == "none" && !hooks_backend {
         println!("cargo:rustc-cfg=mi_pal=\"hooks\"");
     }
@@ -403,7 +409,7 @@ fn main() {
     // process teardown, exit statistics and process information, and tests may
     // spawn children. Not so on the no-OS backend, nor under Miri. `src/lib.rs`
     // rejects a build where this disagrees with the flags the compiler was given.
-    if target_os != "none" && !hooks_backend && env::var_os("CARGO_CFG_MIRI").is_none() {
+    if !hooks && env::var_os("CARGO_CFG_MIRI").is_none() {
         println!("cargo:rustc-cfg=mi_os_process");
     }
 

@@ -30,6 +30,14 @@ use crate::types::{
     MI_SMALL_SIZE_MAX, MI_STAT, mi_block_t, mi_heap_t, mi_theap_t,
 };
 
+#[cfg(any(
+    test,
+    feature = "bench",
+    mi_export_libc_aliases,
+    mi_export_cxx_aliases,
+    mi_export_msvc_aliases,
+    mi_osx_interpose
+))]
 pub(crate) mod public_malloc;
 // Every test here drives a child process through Unix APIs.
 #[cfg(all(test, unix))]
@@ -89,14 +97,29 @@ mod realloc_tests {
     }
 }
 pub(crate) mod zeroed;
-pub use public_malloc::{mi_malloc};
+#[cfg(any(
+    test,
+    feature = "bench",
+    mi_export_libc_aliases,
+    mi_export_cxx_aliases,
+    mi_export_msvc_aliases,
+    mi_osx_interpose
+))]
+pub use public_malloc::mi_malloc;
 #[cfg(any(
     test,
     all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
     mi_export_msvc_aliases
 ))]
 pub use zeroed::mi_calloc;
-pub use zeroed::{mi_heap_zalloc, mi_zalloc};
+pub use zeroed::mi_heap_zalloc;
+#[cfg(any(
+    test,
+    feature = "bench",
+    feature = "bench-diagnostics",
+    mi_osx_interpose
+))]
+pub use zeroed::mi_zalloc;
 
 /// # Safety
 /// `local_theap` must be the live current-thread heap that owns `available`; its
@@ -1271,8 +1294,13 @@ pub unsafe extern "C" fn mi_recalloc(p: *mut c_void, count: usize, size: usize) 
 ///
 /// # Safety
 /// Caller must release any non-null pointer through this allocator.
+/// If `usable` is non-null it must be writable for one `usize`.
 #[inline]
-pub(crate) unsafe fn alloc_with_usable(size: usize, zero: bool, usable: &mut usize) -> *mut c_void {
+pub(crate) unsafe fn alloc_with_usable(
+    size: usize,
+    zero: bool,
+    usable: *mut usize,
+) -> *mut c_void {
     unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), size, zero, usable) }
 }
 
@@ -1281,12 +1309,13 @@ pub(crate) unsafe fn alloc_with_usable(size: usize, zero: bool, usable: &mut usi
 ///
 /// # Safety
 /// `heap` must be a live initialized heap owned by the calling thread.
+/// If `usable` is non-null it must be writable for one `usize`.
 #[inline]
 pub(crate) unsafe fn heap_alloc_with_usable(
     heap: *mut mi_heap_t,
     size: usize,
     zero: bool,
-    usable: &mut usize,
+    usable: *mut usize,
 ) -> *mut c_void {
     let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
         return ptr::null_mut();

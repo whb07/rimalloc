@@ -16,9 +16,6 @@ use crate::types::{mi_msecs_t, mi_theap_t};
 pub(crate) use lock::Lock;
 pub(crate) use tls::Tls;
 
-/// Smallest arena size supported on the freestanding `hooks` backend (2 MiB).
-pub(crate) const HOOKS_MIN_ARENA_FLOOR: usize = 2 * 1024 * 1024;
-
 // The allocator reports its own errors with these numbers; there is no C
 // library `errno` to match.
 pub(crate) const EAGAIN: c_int = 11;
@@ -265,7 +262,7 @@ impl contract::Memory for Os {
     /// A freestanding page allocator hands out committed memory, so default
     /// arena reservation starts at the 2 MiB floor (clamped up to
     /// `Platform::MIN_ARENA_SIZE` when reserving).
-    const ARENA_RESERVE_KIB_BY_DEFAULT: usize = HOOKS_MIN_ARENA_FLOOR / 1024;
+    const ARENA_RESERVE_KIB_BY_DEFAULT: usize = api::MIN_ARENA_SIZE_FLOOR / 1024;
     /// The null pointer and anything else outside the configured span reach
     /// page lookups, which must therefore check.
     const FOREIGN_POINTERS: bool = true;
@@ -478,9 +475,9 @@ pub mod api {
     use core::ptr::NonNull;
 
     use super::{
-        CARVE_CURSOR, CARVE_END, CARVE_IS_ZERO, CARVE_OWNER, HOOKS_MIN_ARENA_FLOOR,
-        MI_ARENA_MIN_SIZE, MI_ARENA_SLICE_ALIGN, Ordering, REGION_LOCK, address_base, address_span,
-        config, has_os_alloc, tls,
+        CARVE_CURSOR, CARVE_END, CARVE_IS_ZERO, CARVE_OWNER, MI_ARENA_MIN_SIZE,
+        MI_ARENA_SLICE_ALIGN, Ordering, REGION_LOCK, address_base, address_span, config,
+        has_os_alloc, tls,
     };
     use crate::pal::contract::{RawLock as _, Tls as _};
 
@@ -491,7 +488,7 @@ pub mod api {
     pub const MAX_VIRTUAL_ADDRESS_BITS: usize = crate::pal::MAX_VABITS;
 
     /// Minimum supported value of [`Platform::MIN_ARENA_SIZE`] (2 MiB).
-    pub const MIN_ARENA_SIZE_FLOOR: usize = HOOKS_MIN_ARENA_FLOOR;
+    pub const MIN_ARENA_SIZE_FLOOR: usize = 2 * 1024 * 1024;
 
     /// Maximum supported value of [`Platform::MIN_ARENA_SIZE`] (32 MiB).
     pub const MAX_ARENA_SIZE_FLOOR: usize = MI_ARENA_MIN_SIZE;

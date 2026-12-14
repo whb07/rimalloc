@@ -81,14 +81,10 @@ fn main_heap_cannot_create_owned_delete_witness() {
 }
 
 #[test]
-fn borrowed_heap_raw_constructors_reject_null_and_preserve_heap() {
+fn borrowed_heap_raw_constructor_rejects_null_and_preserves_heap() {
     assert!(
         unsafe { BorrowedHeap::from_allocation_raw(core::ptr::null_mut()) }.is_none(),
         "allocation raw constructor should reject null heaps"
-    );
-    assert!(
-        unsafe { BorrowedHeap::from_lookup_raw(core::ptr::null_mut()) }.is_none(),
-        "lookup raw constructor should preserve failed heap lookups"
     );
 
     let main_raw = mi_heap_main();
@@ -98,8 +94,8 @@ fn borrowed_heap_raw_constructors_reject_null_and_preserve_heap() {
 
     let owned_raw = unsafe { mi_heap_new() };
     assert!(!owned_raw.is_null());
-    let owned = unsafe { BorrowedHeap::from_lookup_raw(owned_raw) }
-        .expect("looked-up non-main heap can be borrowed");
+    let owned = unsafe { BorrowedHeap::from_allocation_raw(owned_raw) }
+        .expect("non-main heap can be borrowed for allocation");
     assert_eq!(owned.ptr().as_ptr(), owned_raw);
     unsafe { mi_heap_destroy(owned_raw) };
 }

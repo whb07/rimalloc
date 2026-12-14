@@ -1,25 +1,25 @@
 //! Heap-owned OS abandoned-page list helpers.
 //!
 //! Non-arena abandoned pages use `mi_page_t.next/prev` as a per-heap list while
-//! `MiHeapPrefix::os_abandoned_pages_lock` is held. Keep that raw list protocol
+//! `mi_heap_t::os_abandoned_pages_lock` is held. Keep that raw list protocol
 //! local to this module.
 
 use super::*;
 
 #[inline(always)]
 unsafe fn lock(heap: HeapPtr) -> *mut crate::atomic::mi_lock_t {
-    unsafe { ptr::addr_of_mut!((*heap.as_ptr().cast::<MiHeapPrefix>()).os_abandoned_pages_lock) }
+    unsafe { ptr::addr_of_mut!((*heap.as_ptr()).os_abandoned_pages_lock) }
 }
 
 #[inline(always)]
 unsafe fn head(heap: HeapPtr) -> Option<PagePtr> {
-    unsafe { PagePtr::new((*heap.as_ptr().cast::<MiHeapPrefix>()).os_abandoned_pages) }
+    unsafe { PagePtr::new((*heap.as_ptr()).os_abandoned_pages) }
 }
 
 #[inline(always)]
 unsafe fn set_head(heap: HeapPtr, page: Option<PagePtr>) {
     unsafe {
-        (*heap.as_ptr().cast::<MiHeapPrefix>()).os_abandoned_pages =
+        (*heap.as_ptr()).os_abandoned_pages =
             page.map(PagePtr::as_ptr).unwrap_or(ptr::null_mut());
     }
 }

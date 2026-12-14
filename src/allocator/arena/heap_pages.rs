@@ -244,7 +244,7 @@ pub(crate) unsafe fn _mi_heap_contains_page_local(
         if arena_pages.is_null() {
             return true;
         }
-        let arena_raw = arena.as_ptr().cast::<MiArenaPrefix>();
+        let arena_raw = arena.as_ptr();
         // SAFETY: registered arena geometry (`slice_count`, `pages_meta`, start)
         // is immutable after registration.
         let (slice_count, base, stride) = unsafe {

@@ -13,6 +13,34 @@ struct Block {
     from_heap: bool,
 }
 
+impl Block {
+    unsafe fn deallocate(self, heap: &Heap) {
+        if self.from_heap {
+            unsafe { heap.deallocate(self.ptr, self.layout) };
+        } else {
+            unsafe { Rimalloc.deallocate(self.ptr, self.layout) };
+        }
+    }
+
+    unsafe fn resize(self, heap: &Heap, new_layout: Layout) -> NonNull<[u8]> {
+        let growing = new_layout.size() >= self.layout.size();
+        match (self.from_heap, growing) {
+            (true, true) => {
+                unsafe { heap.grow(self.ptr, self.layout, new_layout) }.expect("heap grow")
+            }
+            (true, false) => {
+                unsafe { heap.shrink(self.ptr, self.layout, new_layout) }.expect("heap shrink")
+            }
+            (false, true) => {
+                unsafe { Rimalloc.grow(self.ptr, self.layout, new_layout) }.expect("grow")
+            }
+            (false, false) => {
+                unsafe { Rimalloc.shrink(self.ptr, self.layout, new_layout) }.expect("shrink")
+            }
+        }
+    }
+}
+
 unsafe fn fill_block(block: Block) {
     let bytes = unsafe { core::slice::from_raw_parts_mut(block.ptr.as_ptr(), block.layout.size()) };
     bytes.fill(block.pattern);
@@ -37,59 +65,41 @@ unsafe fn assert_zeroed(ptr: NonNull<u8>, len: usize) {
 
 unsafe fn allocate_block(rng: &mut StdRng, heap: &Heap, pattern: u8) -> Block {
     let len = rng.gen_range(1..=4096);
-    match rng.gen_range(0..4) {
+    let (slice, layout, from_heap) = match rng.gen_range(0..4) {
         0 => {
             let layout = Layout::from_size_align(len, 8).unwrap();
-            let slice = Rimalloc.allocate(layout).expect("allocate");
-            let block = Block {
-                ptr: slice.cast(),
-                layout,
-                pattern,
-                from_heap: false,
-            };
-            unsafe { fill_block(block) };
-            block
+            (Rimalloc.allocate(layout).expect("allocate"), layout, false)
         }
         1 => {
             let layout = Layout::from_size_align(len, 8).unwrap();
             let slice = Rimalloc.allocate_zeroed(layout).expect("allocate_zeroed");
             unsafe { assert_zeroed(slice.cast(), len) };
-            let block = Block {
-                ptr: slice.cast(),
-                layout,
-                pattern,
-                from_heap: false,
-            };
-            unsafe { fill_block(block) };
-            block
+            (slice, layout, false)
         }
         2 => {
             let alignment = 1usize << rng.gen_range(3..=10);
             let layout = Layout::from_size_align(len, alignment).unwrap();
-            let slice = Rimalloc.allocate(layout).expect("aligned allocate");
-            let block = Block {
-                ptr: slice.cast(),
+            (
+                Rimalloc.allocate(layout).expect("aligned allocate"),
                 layout,
-                pattern,
-                from_heap: false,
-            };
-            unsafe { fill_block(block) };
-            block
+                false,
+            )
         }
         _ => {
             let layout = Layout::from_size_align(len, 8).unwrap();
             let slice = heap.allocate(layout).expect("heap allocate");
             assert!(heap.owns(slice.as_ptr().cast::<u8>()));
-            let block = Block {
-                ptr: slice.cast(),
-                layout,
-                pattern,
-                from_heap: true,
-            };
-            unsafe { fill_block(block) };
-            block
+            (slice, layout, true)
         }
-    }
+    };
+    let block = Block {
+        ptr: slice.cast(),
+        layout,
+        pattern,
+        from_heap,
+    };
+    unsafe { fill_block(block) };
+    block
 }
 
 unsafe fn reallocate_block(rng: &mut StdRng, heap: &Heap, mut block: Block) -> Block {
@@ -100,17 +110,7 @@ unsafe fn reallocate_block(rng: &mut StdRng, heap: &Heap, mut block: Block) -> B
 
     let new_len = rng.gen_range(1..=8192);
     let new_layout = Layout::from_size_align(new_len, old_layout.align()).unwrap();
-    let new_slice = if new_len >= old_layout.size() {
-        if block.from_heap {
-            unsafe { heap.grow(block.ptr, old_layout, new_layout) }.expect("heap grow")
-        } else {
-            unsafe { Rimalloc.grow(block.ptr, old_layout, new_layout) }.expect("grow")
-        }
-    } else if block.from_heap {
-        unsafe { heap.shrink(block.ptr, old_layout, new_layout) }.expect("heap shrink")
-    } else {
-        unsafe { Rimalloc.shrink(block.ptr, old_layout, new_layout) }.expect("shrink")
-    };
+    let new_slice = unsafe { block.resize(heap, new_layout) };
 
     let preserved = old_layout.size().min(new_len);
     let new_bytes =
@@ -137,11 +137,7 @@ unsafe fn run_seed(seed: u64) {
                 let idx = rng.gen_range(0..blocks.len());
                 let block = blocks.swap_remove(idx);
                 unsafe { assert_block(block, &heap) };
-                if block.from_heap {
-                    unsafe { heap.deallocate(block.ptr, block.layout) };
-                } else {
-                    unsafe { Rimalloc.deallocate(block.ptr, block.layout) };
-                }
+                unsafe { block.deallocate(&heap) };
             }
             75..=89 if !blocks.is_empty() => {
                 let idx = rng.gen_range(0..blocks.len());
@@ -158,11 +154,7 @@ unsafe fn run_seed(seed: u64) {
 
     for block in blocks {
         unsafe { assert_block(block, &heap) };
-        if block.from_heap {
-            unsafe { heap.deallocate(block.ptr, block.layout) };
-        } else {
-            unsafe { Rimalloc.deallocate(block.ptr, block.layout) };
-        }
+        unsafe { block.deallocate(&heap) };
     }
 }
 

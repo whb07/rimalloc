@@ -65,13 +65,3 @@ macro_rules! static_addr {
     };
 }
 pub(crate) use static_addr;
-
-/// Defines a `static mut` that `static_addr!` addresses. An ordinary static on
-/// this architecture.
-macro_rules! pic_static {
-    ($(#[$meta:meta])* $vis:vis static mut $name:ident: $ty:ty = $init:expr;) => {
-        $(#[$meta])*
-        $vis static mut $name: $ty = $init;
-    };
-}
-pub(crate) use pic_static;

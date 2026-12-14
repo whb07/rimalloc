@@ -168,19 +168,14 @@ def main() -> None:
                     raise SystemExit(
                         f"expected Valgrind to flag `{case}` (exit 99), got {res.returncode}\n{res.stderr}"
                     )
-                if expected_marker and expected_marker not in res.stderr:
-                    raise SystemExit(
-                        f"expected `{expected_marker}` in Valgrind output for `{case}`\n{res.stderr}"
-                    )
-            else:
-                if res.returncode != 0:
-                    raise SystemExit(
-                        f"unexpected Valgrind error on `{case}` (exit {res.returncode})\n{res.stderr}"
-                    )
-                if expected_marker and expected_marker not in res.stderr:
-                    raise SystemExit(
-                        f"expected `{expected_marker}` in Valgrind output for `{case}`\n{res.stderr}"
-                    )
+            elif res.returncode != 0:
+                raise SystemExit(
+                    f"unexpected Valgrind error on `{case}` (exit {res.returncode})\n{res.stderr}"
+                )
+            if expected_marker and expected_marker not in res.stderr:
+                raise SystemExit(
+                    f"expected `{expected_marker}` in Valgrind output for `{case}`\n{res.stderr}"
+                )
             print(f"ok: valgrind `{case}`")
     print("ok: Valgrind tracking verified clean, zalloc-defined, uninit, use-after-free, and leak cases")
 

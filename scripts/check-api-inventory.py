@@ -33,19 +33,6 @@ EXPECTED_EXPORTED_MACROS = {
     "set_platform",
 }
 
-FORBIDDEN_ROOT_ITEMS = {
-    "raw",
-    "unsafe_callbacks",
-    "MiMalloc",
-    "Allocation",
-    "allocator",
-    "ffi",
-    "internal",
-    "pal",
-    "safe",
-    "types",
-}
-
 
 def require(condition: bool, message: str) -> None:
     if not condition:
@@ -186,8 +173,6 @@ def main() -> int:
         hidden == DOC_HIDDEN_ROOT_MODULES,
         f"doc(hidden) crate root modules drifted: actual={sorted(hidden)}, expected={sorted(DOC_HIDDEN_ROOT_MODULES)}",
     )
-    leaked = (visible | hidden) & FORBIDDEN_ROOT_ITEMS
-    require(not leaked, f"forbidden legacy/internal items at crate root: {sorted(leaked)}")
 
     actual_macros = parse_macro_exports()
     require(

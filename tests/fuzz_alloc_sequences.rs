@@ -1,7 +1,7 @@
 use core::alloc::Layout;
 use core::ptr::NonNull;
 
-use rimalloc::{Config, Heap, Rimalloc};
+use rimalloc::{AllocError, Config, Heap, Rimalloc};
 
 struct ShowErrorsGuard(bool);
 
@@ -45,6 +45,33 @@ impl Block {
             unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) };
         bytes.fill(self.pattern);
     }
+
+    unsafe fn deallocate(self, heap: &Heap) {
+        if self.heap_owned {
+            unsafe { heap.deallocate(self.ptr, self.layout) };
+        } else {
+            unsafe { Rimalloc.deallocate(self.ptr, self.layout) };
+        }
+    }
+
+    unsafe fn resize(
+        self,
+        heap: &Heap,
+        new_layout: Layout,
+        zeroed: bool,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let growing = new_layout.size() >= self.layout.size();
+        match (self.heap_owned, growing, zeroed) {
+            (true, true, true) => unsafe { heap.grow_zeroed(self.ptr, self.layout, new_layout) },
+            (true, true, false) => unsafe { heap.grow(self.ptr, self.layout, new_layout) },
+            (true, false, _) => unsafe { heap.shrink(self.ptr, self.layout, new_layout) },
+            (false, true, true) => unsafe {
+                Rimalloc.grow_zeroed(self.ptr, self.layout, new_layout)
+            },
+            (false, true, false) => unsafe { Rimalloc.grow(self.ptr, self.layout, new_layout) },
+            (false, false, _) => unsafe { Rimalloc.shrink(self.ptr, self.layout, new_layout) },
+        }
+    }
 }
 
 struct Program<'a> {
@@ -87,7 +114,20 @@ unsafe fn assert_zeroed(ptr: NonNull<u8>, len: usize) {
     assert!(bytes.iter().all(|byte| *byte == 0));
 }
 
-unsafe fn push_block(blocks: &mut Vec<Block>, heap: &Heap, block: Block) {
+unsafe fn push_block(
+    blocks: &mut Vec<Block>,
+    heap: &Heap,
+    ptr: NonNull<u8>,
+    layout: Layout,
+    pattern: u8,
+    heap_owned: bool,
+) {
+    let block = Block {
+        ptr,
+        layout,
+        pattern,
+        heap_owned,
+    };
     unsafe { block.fill() };
     unsafe { block.assert_invariants(heap) };
     blocks.push(block);
@@ -106,96 +146,37 @@ unsafe fn run_program(input: &[u8]) {
             0 if blocks.len() < 48 => {
                 let layout = Layout::from_size_align(program.size(4096), 8).unwrap();
                 let slice = Rimalloc.allocate(layout).expect("allocate");
-                unsafe {
-                    push_block(
-                        &mut blocks,
-                        &heap,
-                        Block {
-                            ptr: slice.cast(),
-                            layout,
-                            pattern,
-                            heap_owned: false,
-                        },
-                    )
-                };
+                unsafe { push_block(&mut blocks, &heap, slice.cast(), layout, pattern, false) };
             }
             1 if blocks.len() < 48 => {
                 let layout = Layout::from_size_align(program.size(4096), 8).unwrap();
                 let slice = Rimalloc.allocate_zeroed(layout).expect("allocate_zeroed");
                 unsafe { assert_zeroed(slice.cast(), layout.size()) };
-                unsafe {
-                    push_block(
-                        &mut blocks,
-                        &heap,
-                        Block {
-                            ptr: slice.cast(),
-                            layout,
-                            pattern,
-                            heap_owned: false,
-                        },
-                    )
-                };
+                unsafe { push_block(&mut blocks, &heap, slice.cast(), layout, pattern, false) };
             }
             2 if blocks.len() < 48 => {
                 let alignment = program.alignment();
                 let layout = Layout::from_size_align(program.size(4096), alignment).unwrap();
                 let slice = Rimalloc.allocate(layout).expect("aligned allocate");
-                unsafe {
-                    push_block(
-                        &mut blocks,
-                        &heap,
-                        Block {
-                            ptr: slice.cast(),
-                            layout,
-                            pattern,
-                            heap_owned: false,
-                        },
-                    )
-                };
+                unsafe { push_block(&mut blocks, &heap, slice.cast(), layout, pattern, false) };
             }
             3 if blocks.len() < 48 => {
                 let layout = Layout::from_size_align(program.size(4096), 8).unwrap();
                 let slice = heap.allocate(layout).expect("heap allocate");
-                unsafe {
-                    push_block(
-                        &mut blocks,
-                        &heap,
-                        Block {
-                            ptr: slice.cast(),
-                            layout,
-                            pattern,
-                            heap_owned: true,
-                        },
-                    )
-                };
+                unsafe { push_block(&mut blocks, &heap, slice.cast(), layout, pattern, true) };
             }
             4 if blocks.len() < 48 => {
                 let alignment = program.alignment();
                 let layout = Layout::from_size_align(program.size(4096), alignment).unwrap();
                 let slice = heap.allocate_zeroed(layout).expect("heap aligned zeroed");
                 unsafe { assert_zeroed(slice.cast(), layout.size()) };
-                unsafe {
-                    push_block(
-                        &mut blocks,
-                        &heap,
-                        Block {
-                            ptr: slice.cast(),
-                            layout,
-                            pattern,
-                            heap_owned: true,
-                        },
-                    )
-                };
+                unsafe { push_block(&mut blocks, &heap, slice.cast(), layout, pattern, true) };
             }
             5 => {
                 if let Some(idx) = program.index(blocks.len()) {
                     let block = blocks.swap_remove(idx);
                     unsafe { block.assert_invariants(&heap) };
-                    if block.heap_owned {
-                        unsafe { heap.deallocate(block.ptr, block.layout) };
-                    } else {
-                        unsafe { Rimalloc.deallocate(block.ptr, block.layout) };
-                    }
+                    unsafe { block.deallocate(&heap) };
                 }
             }
             6 => {
@@ -206,30 +187,22 @@ unsafe fn run_program(input: &[u8]) {
                     let new_len = program.size(8192);
                     let new_layout =
                         Layout::from_size_align(new_len, block.layout.align()).unwrap();
-                    let new_slice = if new_len >= old_len {
-                        if block.heap_owned {
-                            unsafe { heap.grow(block.ptr, block.layout, new_layout) }.unwrap()
-                        } else {
-                            unsafe { Rimalloc.grow(block.ptr, block.layout, new_layout) }.unwrap()
-                        }
-                    } else if block.heap_owned {
-                        unsafe { heap.shrink(block.ptr, block.layout, new_layout) }.unwrap()
-                    } else {
-                        unsafe { Rimalloc.shrink(block.ptr, block.layout, new_layout) }.unwrap()
-                    };
+                    let new_slice = unsafe { block.resize(&heap, new_layout, false) }.unwrap();
                     let preserved = old_len.min(new_len);
                     let bytes = unsafe {
                         core::slice::from_raw_parts(new_slice.as_ptr().cast::<u8>(), preserved)
                     };
                     assert!(bytes.iter().all(|byte| *byte == block.pattern));
-                    let updated = Block {
-                        ptr: new_slice.cast(),
-                        layout: new_layout,
-                        pattern,
-                        heap_owned: block.heap_owned,
+                    unsafe {
+                        push_block(
+                            &mut blocks,
+                            &heap,
+                            new_slice.cast(),
+                            new_layout,
+                            pattern,
+                            block.heap_owned,
+                        )
                     };
-                    unsafe { updated.fill() };
-                    blocks.push(updated);
                 }
             }
             7 => {
@@ -240,12 +213,7 @@ unsafe fn run_program(input: &[u8]) {
                     let new_len = old_len + program.size(4096);
                     let new_layout =
                         Layout::from_size_align(new_len, block.layout.align()).unwrap();
-                    let new_slice = if block.heap_owned {
-                        unsafe { heap.grow_zeroed(block.ptr, block.layout, new_layout) }.unwrap()
-                    } else {
-                        unsafe { Rimalloc.grow_zeroed(block.ptr, block.layout, new_layout) }
-                            .unwrap()
-                    };
+                    let new_slice = unsafe { block.resize(&heap, new_layout, true) }.unwrap();
                     let base = new_slice.as_ptr().cast::<u8>();
                     let prefix = unsafe { core::slice::from_raw_parts(base, old_len) };
                     assert!(prefix.iter().all(|byte| *byte == block.pattern));
@@ -253,14 +221,16 @@ unsafe fn run_program(input: &[u8]) {
                         core::slice::from_raw_parts(base.add(old_len), new_len - old_len)
                     };
                     assert!(tail.iter().all(|byte| *byte == 0));
-                    let updated = Block {
-                        ptr: new_slice.cast(),
-                        layout: new_layout,
-                        pattern,
-                        heap_owned: block.heap_owned,
+                    unsafe {
+                        push_block(
+                            &mut blocks,
+                            &heap,
+                            new_slice.cast(),
+                            new_layout,
+                            pattern,
+                            block.heap_owned,
+                        )
                     };
-                    unsafe { updated.fill() };
-                    blocks.push(updated);
                 }
             }
             8 => {
@@ -293,11 +263,7 @@ unsafe fn run_program(input: &[u8]) {
 
     for block in blocks {
         unsafe { block.assert_invariants(&heap) };
-        if block.heap_owned {
-            unsafe { heap.deallocate(block.ptr, block.layout) };
-        } else {
-            unsafe { Rimalloc.deallocate(block.ptr, block.layout) };
-        }
+        unsafe { block.deallocate(&heap) };
     }
 }
 

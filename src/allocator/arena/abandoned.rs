@@ -117,7 +117,7 @@ pub(super) unsafe fn mi_arena_try_claim_abandoned_at(
     crate::internal::mi_assert_internal!(
         // SAFETY: the caller keeps the live arena's initialized slice count
         // stable for validation of the typed index.
-        slice_index < unsafe { (*arena.cast::<MiArenaPrefix>()).slice_count }
+        slice_index < unsafe { (*arena).slice_count }
     );
     // SAFETY: the caller guarantees the live arena prefix layout and stable
     // pages_meta value; the checked index selects either the entry of its
@@ -125,7 +125,7 @@ pub(super) unsafe fn mi_arena_try_claim_abandoned_at(
     // the page metadata, without dereferencing the result.
     let page = unsafe {
         crate::pal::table_or_inline_element::<
-            { offset_of!(MiArenaPrefix, pages_meta) },
+            { offset_of!(mi_arena_t, pages_meta) },
             { size_of::<mi_page_t>() },
             { MI_ARENA_SLICE_SIZE.trailing_zeros() },
         >(arena.cast::<u8>(), slice_index)
@@ -220,7 +220,7 @@ unsafe fn mi_heap_ensure_arena_pages(
                 // SAFETY: the live main arena owns an initialized embedded page
                 // table; lock ownership excludes concurrent publication.
                 arena_pages =
-                    unsafe { ptr::addr_of_mut!((*arena_raw.cast::<MiArenaPrefix>()).pages_main) };
+                    unsafe { ptr::addr_of_mut!((*arena_raw).pages_main) };
             } else {
                 // SAFETY: the caller keeps the live arena's initialized nonzero
                 // slice count stable while constructing its complete table range.
@@ -367,7 +367,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         // bbitmap, which remains stable and must still mark these slices in use.
         crate::internal::mi_assert_internal!(unsafe {
             mi_bbitmap_is_clearN(
-                (*arena.cast::<MiArenaPrefix>()).slices_free,
+                (*arena).slices_free,
                 slice_index,
                 slice_count,
             )
@@ -381,7 +381,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
                 // exact membership range and remains readable during claim.
                 || unsafe {
                     mi_bitmap_is_setN(
-                        (*arena.cast::<MiArenaPrefix>()).slices_committed,
+                        (*arena).slices_committed,
                         slice_index,
                         slice_count,
                     )
@@ -391,7 +391,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         // membership range and remains readable during publication.
         crate::internal::mi_assert_internal!(unsafe {
             mi_bitmap_is_setN(
-                (*arena.cast::<MiArenaPrefix>()).slices_dirty,
+                (*arena).slices_dirty,
                 slice_index,
                 slice_count,
             )
@@ -523,7 +523,7 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
         // which must still mark the owned page's slices unavailable.
         crate::internal::mi_assert_internal!(unsafe {
             mi_bbitmap_is_clearN(
-                (*arena.cast::<MiArenaPrefix>()).slices_free,
+                (*arena).slices_free,
                 slice_index,
                 slice_count,
             )
@@ -537,7 +537,7 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
                 // membership range and remains readable during removal.
                 || unsafe {
                     mi_bitmap_is_setN(
-                        (*arena.cast::<MiArenaPrefix>()).slices_committed,
+                        (*arena).slices_committed,
                         slice_index,
                         slice_count,
                     )

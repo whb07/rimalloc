@@ -101,29 +101,19 @@ fn format_amount(buf: &mut [c_char; 32], mut n: i64, unit: i64) {
     }
 }
 
-fn mi_printf_amount(
-    n: i64,
-    unit: i64,
-    out: &mut LineOut,
-    fmt: *const c_char,
-) {
+fn mi_printf_amount(n: i64, unit: i64, out: &mut LineOut, padded: bool) {
     let mut buf = [0 as c_char; 32];
     format_amount(&mut buf, n, unit);
     let rendered = c_char_buffer_str(&buf);
-    if fmt.is_null() {
+    if padded {
         out.print(format_args!("{rendered:>12}"));
-        return;
-    }
-    let fmt_bytes = unsafe { CStr::from_ptr(fmt) }.to_bytes();
-    if fmt_bytes == b"%s" {
-        out.print(format_args!("{rendered}"));
     } else {
-        out.print(format_args!("{rendered:>12}"));
+        out.print(format_args!("{rendered}"));
     }
 }
 
 fn mi_print_amount(n: i64, unit: i64, out: &mut LineOut) {
-    mi_printf_amount(n, unit, out, ptr::null());
+    mi_printf_amount(n, unit, out, true);
 }
 
 fn mi_print_count(n: i64, unit: i64, out: &mut LineOut) {
@@ -377,10 +367,10 @@ fn mi_process_info_print_out(out: &mut LineOut) {
             info.page_faults
         ),
     );
-    mi_printf_amount(info.peak_rss as i64, 1, out, c"%s".as_ptr());
+    mi_printf_amount(info.peak_rss as i64, 1, out, false);
     if info.peak_commit > 0 {
         out.print(format_args!(", peak commit: "));
-        mi_printf_amount(info.peak_commit as i64, 1, out, c"%s".as_ptr());
+        mi_printf_amount(info.peak_commit as i64, 1, out, false);
     }
     out.print(format_args!("\n"));
 }

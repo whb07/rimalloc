@@ -208,7 +208,7 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         let heap = crate::allocator::heap::mi_heap_new();
         assert!(!heap.is_null());
         // The first allocation creates the heap's thread heap.
-        assert!(!heap_alloc_with_usable(heap, 3000, false, &mut 0).is_null());
+        assert!(!heap_alloc_with_usable(heap, 3000, false, ptr::null_mut()).is_null());
         let theap = crate::allocator::init::_mi_heap_theap_peek(heap);
         assert!(mi_theap_is_initialized(theap));
         (*theap).guarded_size_min = 1;
@@ -219,7 +219,7 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         let mut block_size = 0;
         let mut guarded = Vec::new();
         for _ in 0..4 {
-            let p = heap_alloc_with_usable(heap, 3000, false, &mut 0);
+            let p = heap_alloc_with_usable(heap, 3000, false, ptr::null_mut());
             assert!(!p.is_null());
             let page = crate::internal::_mi_ptr_page(p);
             assert!(crate::internal::mi_page_has_interior_pointers(page));

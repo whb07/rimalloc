@@ -40,7 +40,7 @@ pub(super) unsafe fn mi_arena_thp_pages_added(subproc: SubprocPtr, bytes: usize)
             };
             let arena = mi_arena_from_index_typed(subproc, index);
             if !arena.is_null() {
-                let slices = (*arena.cast::<MiArenaPrefix>()).slice_count;
+                let slices = (*arena).slice_count;
                 crate::prim::_mi_prim_thp_enable(arena.cast(), mi_size_of_slices(slices));
             }
         }

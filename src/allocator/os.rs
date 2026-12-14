@@ -4,15 +4,13 @@
 
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 use crate::allocator::options::{
     _mi_verbose_message, _mi_warning_message_fmt, mi_option_get, mi_option_get_size,
     mi_option_is_enabled, mi_option_t,
 };
-use crate::allocator::stats::mi_stats_t;
-use crate::atomic::mi_lock_t;
 use crate::bits::{MI_KiB, MI_MAX_VABITS, MI_MiB};
 use crate::core_types::{
     BorrowedSubproc, CommittedBytes, InitiallyZero, MemId, MemIdView, OsMem, OsMemId, OsMemPtr,
@@ -29,8 +27,7 @@ use crate::prim::{
     _mi_prim_alloc, _mi_prim_commit, _mi_prim_decommit, _mi_prim_free, _mi_prim_mem_init,
     _mi_prim_numa_node, _mi_prim_numa_node_count, _mi_prim_protect, _mi_prim_reset, _mi_prim_reuse,
 };
-use crate::types::{
-    MI_MAX_ARENAS, mi_heap_t, mi_subproc_t};
+use crate::types::mi_subproc_t;
 
 
 static MI_NUMA_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -234,22 +231,6 @@ fn mi_os_mem_config_ptr() -> *const mi_os_mem_config_t {
         unsafe { _mi_os_init() };
     }
     core::ptr::addr_of!(mi_os_mem_config)
-}
-
-#[repr(C)]
-struct MiSubprocStatsPrefix {
-    arena_count: AtomicUsize,
-    arenas: [*mut c_void; MI_MAX_ARENAS],
-    arena_reserve_lock: mi_lock_t,
-    purge_expire: AtomicI64,
-    heap_main: *mut mi_heap_t,
-    heaps: *mut mi_heap_t,
-    heaps_lock: mi_lock_t,
-    thread_total_count: AtomicUsize,
-    heap_count: AtomicUsize,
-    heap_total_count: AtomicUsize,
-    memid: mi_memid_t,
-    stats: mi_stats_t,
 }
 
 /// # Safety
@@ -545,7 +526,7 @@ pub(crate) unsafe fn _mi_os_commit_ex(
     unsafe {
         let subproc = _mi_subproc();
         if !subproc.is_null() {
-            let stats = ptr::addr_of_mut!((*subproc.cast::<MiSubprocStatsPrefix>()).stats);
+            let stats = ptr::addr_of_mut!((*subproc).stats);
             __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).commit_calls), 1);
         }
 
@@ -573,7 +554,7 @@ pub(crate) unsafe fn _mi_os_commit_ex(
             };
         }
         if !subproc.is_null() {
-            let stats = ptr::addr_of_mut!((*subproc.cast::<MiSubprocStatsPrefix>()).stats);
+            let stats = ptr::addr_of_mut!((*subproc).stats);
             __mi_stat_increase_mt(ptr::addr_of_mut!((*stats).committed), stat_size.get());
         }
         OsCommitResult {
@@ -625,7 +606,7 @@ unsafe fn mi_os_decommit_ex(
         } else if needs_recommit {
             let subproc = _mi_subproc();
             if !subproc.is_null() {
-                let stats = ptr::addr_of_mut!((*subproc.cast::<MiSubprocStatsPrefix>()).stats);
+                let stats = ptr::addr_of_mut!((*subproc).stats);
                 __mi_stat_decrease_mt(ptr::addr_of_mut!((*stats).committed), stat_size.get());
             }
         }
@@ -670,7 +651,7 @@ pub unsafe extern "C" fn _mi_os_reset(addr: *mut c_void, size: usize) -> bool {
         // SAFETY: the live subprocess prefix contains aligned atomic statistics;
         // all concurrent accesses to these fields use the atomic MT protocol.
         unsafe {
-            let stats = ptr::addr_of_mut!((*subproc.cast::<MiSubprocStatsPrefix>()).stats);
+            let stats = ptr::addr_of_mut!((*subproc).stats);
             __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).reset), csize);
             __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).reset_calls), 1);
         }
@@ -737,7 +718,7 @@ pub(crate) unsafe fn _mi_os_purge(p: *mut c_void, size: usize) -> bool {
     unsafe {
         let subproc = _mi_subproc();
         if !subproc.is_null() {
-            let stats = ptr::addr_of_mut!((*subproc.cast::<MiSubprocStatsPrefix>()).stats);
+            let stats = ptr::addr_of_mut!((*subproc).stats);
             __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).purge_calls), 1);
             __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).purged), size);
         }
@@ -854,8 +835,7 @@ unsafe fn mi_os_prim_free_range(
             SubprocPtr::new(_mi_subproc()).map(|subproc| BorrowedSubproc::new(subproc))
         };
         if let Some(subproc) = subproc {
-            let stats =
-                ptr::addr_of_mut!((*subproc.ptr().as_ptr().cast::<MiSubprocStatsPrefix>()).stats);
+            let stats = ptr::addr_of_mut!((*subproc.ptr().as_ptr()).stats);
             if !commit_size.is_zero() {
                 __mi_stat_decrease_mt(ptr::addr_of_mut!((*stats).committed), commit_size.get());
             }
@@ -1144,7 +1124,7 @@ unsafe fn mi_os_prim_alloc(
         let p = NonNull::new(p);
         let subproc = _mi_subproc();
         if !subproc.is_null() {
-            let stats = ptr::addr_of_mut!((*subproc.cast::<MiSubprocStatsPrefix>()).stats);
+            let stats = ptr::addr_of_mut!((*subproc).stats);
             __mi_stat_counter_increase_mt(ptr::addr_of_mut!((*stats).mmap_calls), 1);
             if p.is_some() {
                 let reserved = ReservedBytes::new(size);
@@ -1575,7 +1555,7 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
             unsafe {
                 let subproc = _mi_subproc();
                 if !subproc.is_null() {
-                    let stats = ptr::addr_of_mut!((*subproc.cast::<MiSubprocStatsPrefix>()).stats);
+                    let stats = ptr::addr_of_mut!((*subproc).stats);
                     __mi_stat_decrease_mt(ptr::addr_of_mut!((*stats).committed), dsize);
                 }
             }

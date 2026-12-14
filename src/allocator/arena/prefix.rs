@@ -1,34 +1,18 @@
 use super::*;
 
-#[repr(C)]
-pub(super) struct MiHeapPrefix {
-    pub(super) subproc: *mut mi_subproc_t,
-    pub(super) heap_seq: usize,
-    pub(super) next: *mut mi_heap_t,
-    pub(super) prev: *mut mi_heap_t,
-    pub(super) theap: mi_thread_local_t,
-    pub(super) theaps: *mut mi_theap_t,
-    pub(super) theaps_lock: crate::atomic::mi_lock_t,
-    pub(super) abandoned_count: [AtomicUsize; MI_BIN_COUNT],
-    pub(super) os_abandoned_pages: *mut mi_page_t,
-    pub(super) os_abandoned_pages_lock: crate::atomic::mi_lock_t,
-    pub(super) arena_pages: [AtomicPtr<c_void>; MI_MAX_ARENAS],
-    pub(super) arena_pages_lock: crate::atomic::mi_lock_t,
-}
-
 pub(super) unsafe fn mi_heap_abandoned_count(
     heap: *mut mi_heap_t,
     bin: crate::core_types::Bin,
 ) -> crate::core_types::AtomicAbandonedCount {
     unsafe {
         crate::core_types::AtomicAbandonedCount::from_cell(ptr::addr_of!(
-            (*heap.cast::<MiHeapPrefix>()).abandoned_count[bin.as_usize()]
+            (*heap).abandoned_count[bin.as_usize()]
         ))
     }
 }
 
 pub(super) unsafe fn mi_arena_index(arena: *mut mi_arena_t) -> crate::core_types::ArenaIndex {
-    let arena_idx = unsafe { (*arena.cast::<MiArenaPrefix>()).arena_idx };
+    let arena_idx = unsafe { (*arena).arena_idx };
     crate::internal::mi_assert!(arena_idx < MI_MAX_ARENAS);
     unsafe { crate::core_types::ArenaIndex::new_unchecked(arena_idx as u16) }
 }
@@ -40,22 +24,9 @@ pub(super) unsafe fn mi_heap_arena_page_cell(
     let heap = heap.ptr().as_ptr();
     unsafe {
         crate::core_types::AtomicArenaPage::from_cell(ptr::addr_of!(
-            (*heap.cast::<MiHeapPrefix>()).arena_pages[arena_idx.get() as usize]
+            (*heap).arena_pages[arena_idx.get() as usize]
         ))
     }
-}
-
-#[repr(C)]
-pub(super) struct MiSubprocPrefix {
-    pub(super) arena_count: AtomicUsize,
-    pub(super) arenas: [*mut mi_arena_t; MI_MAX_ARENAS],
-    pub(super) arena_reserve_lock: crate::atomic::mi_lock_t,
-    pub(super) purge_expire: AtomicI64,
-    pub(super) heap_main: *mut mi_heap_t,
-    pub(super) heaps: *mut mi_heap_t,
-    pub(super) heaps_lock: crate::atomic::mi_lock_t,
-    pub(super) thread_total_count: AtomicUsize,
-    pub(super) heap_count: AtomicUsize,
 }
 
 pub(super) unsafe fn mi_subproc_arena_cell(
@@ -64,7 +35,7 @@ pub(super) unsafe fn mi_subproc_arena_cell(
 ) -> crate::core_types::AtomicPtrField<mi_arena_t> {
     unsafe {
         crate::core_types::AtomicPtrField::from_raw(ptr::addr_of_mut!(
-            (*subproc.cast::<MiSubprocPrefix>()).arenas[arena_idx.get() as usize]
+            (*subproc).arenas[arena_idx.get() as usize]
         ))
     }
 }
@@ -87,29 +58,3 @@ pub(super) unsafe fn mi_arena_from_index_typed(
             .load(crate::core_types::MemoryOrder::Acquire)
     }
 }
-
-#[repr(C)]
-pub(super) struct MiArenaPrefix {
-    pub(super) memid: crate::internal::memid::mi_memid_t,
-    pub(super) subproc: *mut mi_subproc_t,
-    pub(super) arena_idx: usize,
-    pub(super) slice_count: usize,
-    pub(super) info_slices: usize,
-    pub(super) numa_node: i32,
-    pub(super) purge_expire: AtomicI64,
-    pub(super) slices_free: *mut crate::bitmap::mi_bbitmap_t,
-    pub(super) slices_committed: *mut crate::bitmap::mi_bitmap_t,
-    pub(super) slices_dirty: *mut crate::bitmap::mi_bitmap_t,
-    pub(super) slices_purge: *mut crate::bitmap::mi_bitmap_t,
-    pub(super) pages_meta: *mut mi_page_t,
-    pub(super) pages_main: MiArenaPagesPrefix,
-}
-
-#[repr(C)]
-pub(super) struct MiArenaPagesPrefix {
-    pub(super) pages: *mut mi_bitmap_t,
-    pub(super) pages_abandoned: [*mut mi_bitmap_t; MI_ARENA_BIN_COUNT],
-}
-
-#[allow(non_camel_case_types)]
-pub(super) type mi_arena_pages_t = MiArenaPagesPrefix;

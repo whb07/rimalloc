@@ -1,46 +1,43 @@
 //! Process timing and operating-system information collection.
 
-use core::sync::atomic::{AtomicI64, Ordering};
-
 use crate::prim::_mi_prim_clock_now;
-
-static CLOCK_DIFF: AtomicI64 = AtomicI64::new(0);
-static PROCESS_START: AtomicI64 = AtomicI64::new(0);
 
 #[inline(never)]
 pub(crate) extern "C" fn _mi_clock_now() -> i64 {
     _mi_prim_clock_now()
 }
 
-#[inline(never)]
-fn _mi_clock_start() -> i64 {
-    let current = CLOCK_DIFF.load(Ordering::Relaxed);
-    if current == 0 {
-        let t0 = _mi_clock_now();
-        let diff = _mi_clock_now() - t0;
-        let _ = CLOCK_DIFF.compare_exchange(0, diff, Ordering::Relaxed, Ordering::Relaxed);
-    }
-    _mi_clock_now()
-}
-
-#[inline(never)]
-pub(crate) extern "C" fn _mi_stats_init() {
-    if PROCESS_START.load(Ordering::Relaxed) == 0 {
-        let start = _mi_clock_start();
-        let _ = PROCESS_START.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
-    }
-}
-
 #[cfg(mi_os_process)]
 mod hosted {
-    use core::sync::atomic::Ordering;
+    use core::sync::atomic::{AtomicI64, Ordering};
 
     use crate::allocator::init::_mi_subproc;
     use crate::prim::_mi_prim_process_info;
     use crate::types::mi_process_info_t;
 
-    use super::super::MiSubprocStatsPrefix;
-    use super::{CLOCK_DIFF, PROCESS_START, _mi_clock_now};
+    use super::_mi_clock_now;
+
+    static CLOCK_DIFF: AtomicI64 = AtomicI64::new(0);
+    static PROCESS_START: AtomicI64 = AtomicI64::new(0);
+
+    #[inline(never)]
+    fn _mi_clock_start() -> i64 {
+        let current = CLOCK_DIFF.load(Ordering::Relaxed);
+        if current == 0 {
+            let t0 = _mi_clock_now();
+            let diff = _mi_clock_now() - t0;
+            let _ = CLOCK_DIFF.compare_exchange(0, diff, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        _mi_clock_now()
+    }
+
+    #[inline(never)]
+    pub(crate) extern "C" fn _mi_stats_init() {
+        if PROCESS_START.load(Ordering::Relaxed) == 0 {
+            let start = _mi_clock_start();
+            let _ = PROCESS_START.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
 
     pub(in crate::allocator::stats) struct ProcessInfo {
         pub elapsed_msecs: usize,
@@ -69,7 +66,7 @@ mod hosted {
             elapsed: clock_end(PROCESS_START.load(Ordering::Relaxed)),
             ..Default::default()
         };
-        let subproc = _mi_subproc().cast::<MiSubprocStatsPrefix>();
+        let subproc = _mi_subproc();
         if !subproc.is_null() {
             // SAFETY: `subproc` is the live process-main subproc prefix whose
             // `stats.committed` fields are updated atomically across threads.
@@ -102,5 +99,7 @@ mod hosted {
     }
 }
 
+#[cfg(mi_os_process)]
+pub(crate) use hosted::_mi_stats_init;
 #[cfg(mi_os_process)]
 pub(super) use hosted::process_info;

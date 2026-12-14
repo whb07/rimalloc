@@ -61,26 +61,6 @@ macro_rules! static_load_usize {
     };
 }
 
-/// Defines a `static mut` that `static_addr!` addresses RIP-relative: hidden
-/// with a crate-private link name on ELF, an ordinary static elsewhere.
-#[cfg(target_os = "linux")]
-macro_rules! pic_static {
-    ($(#[$meta:meta])* $vis:vis static mut $name:ident: $ty:ty = $init:expr;) => {
-        $(#[$meta])*
-        #[unsafe(export_name = concat!("__rimalloc_", stringify!($name)))]
-        $vis static mut $name: $ty = $init;
-        core::arch::global_asm!(concat!(".hidden __rimalloc_", stringify!($name)));
-    };
-}
-#[cfg(not(target_os = "linux"))]
-macro_rules! pic_static {
-    ($(#[$meta:meta])* $vis:vis static mut $name:ident: $ty:ty = $init:expr;) => {
-        $(#[$meta])*
-        $vis static mut $name: $ty = $init;
-    };
-}
-pub(crate) use pic_static;
-
 /// The longest fill `rep stosb` should handle: zero until `cpu_init` finds a
 /// CPU with fast short `rep stosb`. On Linux the x86-64 fast paths address it
 /// RIP-relative with hidden visibility.

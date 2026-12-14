@@ -211,8 +211,7 @@ pub mod __capi {
         let Some(align) = valid_align(align) else {
             return ptr::null_mut();
         };
-        let mut usable = 0;
-        unsafe { crate::safe::alloc_routed(heap, size, align, zero, &mut usable).cast() }
+        unsafe { crate::safe::alloc_routed(heap, size, align, zero, ptr::null_mut()).cast() }
     }
 
     #[inline]

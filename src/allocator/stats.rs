@@ -2,20 +2,16 @@
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize};
 use core::{mem::size_of, ptr};
 
 #[cfg(mi_os_process)]
 use crate::allocator::init::mi_heap_main;
 use crate::allocator::init::{_mi_heap_theap_peek, mi_visit_heaps};
-use crate::atomic::mi_lock_t;
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
 use crate::core_types::{BorrowedHeap, HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
-use crate::internal::memid::mi_memid_t;
 use crate::internal::mi_theap_is_initialized;
-use crate::types::{
-    MI_BIN_COUNT, MI_MAX_ARENAS, mi_heap_t, mi_page_t, mi_subproc_t, mi_theap_t};
+#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
+use crate::types::mi_heap_t;
 
 pub const MI_STAT_VERSION: usize = 5;
 pub const MI_BIN_HUGE: usize = 73;
@@ -185,46 +181,15 @@ use counters::{mi_stats_add, mi_stats_copy};
 pub use counters::mi_stats_header_init;
 #[cfg(feature = "bench-diagnostics")]
 pub(crate) use counters::mi_stats_init;
-pub(crate) use process::{_mi_clock_now, _mi_stats_init};
+pub(crate) use process::_mi_clock_now;
+#[cfg(mi_os_process)]
+pub(crate) use process::_mi_stats_init;
 #[cfg(mi_os_process)]
 use render::_mi_stats_print;
 
 #[cfg(feature = "bench-diagnostics")]
 pub extern "C" fn mi_stats_get_bin_size(bin: usize) -> usize {
     counters::stats_get_bin_size(bin)
-}
-
-#[repr(C)]
-struct MiHeapStatsPrefix {
-    subproc: *mut mi_subproc_t,
-    heap_seq: usize,
-    next: *mut mi_heap_t,
-    prev: *mut mi_heap_t,
-    theap: usize,
-    theaps: *mut mi_theap_t,
-    theaps_lock: mi_lock_t,
-    abandoned_count: [AtomicUsize; MI_BIN_COUNT],
-    os_abandoned_pages: *mut mi_page_t,
-    os_abandoned_pages_lock: mi_lock_t,
-    arena_pages: [AtomicPtr<c_void>; MI_MAX_ARENAS],
-    arena_pages_lock: mi_lock_t,
-    stats: mi_stats_t,
-}
-
-#[repr(C)]
-struct MiSubprocStatsPrefix {
-    arena_count: AtomicUsize,
-    arenas: [*mut c_void; MI_MAX_ARENAS],
-    arena_reserve_lock: mi_lock_t,
-    purge_expire: AtomicI64,
-    heap_main: *mut mi_heap_t,
-    heaps: *mut mi_heap_t,
-    heaps_lock: mi_lock_t,
-    thread_total_count: AtomicUsize,
-    heap_count: AtomicUsize,
-    heap_total_count: AtomicUsize,
-    memid: mi_memid_t,
-    stats: mi_stats_t,
 }
 
 /// # Safety
@@ -242,8 +207,7 @@ unsafe fn mi_stats_merge_local_theap_to_heap(theap: ThreadHeapLocal) -> *const m
     // SAFETY: the local witness provides exclusive readable/writable source statistics.
     let stats = unsafe { ptr::addr_of_mut!((*theap.ptr().as_ptr()).stats) };
     // SAFETY: the associated heap remains live with atomic-compatible destination statistics.
-    let heap_stats =
-        unsafe { ptr::addr_of_mut!((*heap.as_ptr().cast::<MiHeapStatsPrefix>()).stats) };
+    let heap_stats = unsafe { ptr::addr_of_mut!((*heap.as_ptr()).stats) };
     // SAFETY: the source is exclusively owned by this thread; the destination remains live and all
     // concurrent destination access uses the atomic statistics protocol.
     unsafe { _mi_stats_merge_into(heap_stats, stats) };
@@ -262,14 +226,14 @@ unsafe fn mi_heap_get_stats_borrowed(heap: BorrowedHeap) -> *const mi_stats_t {
     if !unsafe { crate::allocator::init::_mi_thread_is_initialized() } {
         // SAFETY: the borrowed heap remains live; raw projection avoids a shared reference to its
         // concurrently atomically updated statistics.
-        return unsafe { ptr::addr_of!((*heap.as_ptr().cast::<MiHeapStatsPrefix>()).stats) };
+        return unsafe { ptr::addr_of!((*heap.as_ptr()).stats) };
     }
     // SAFETY: the borrowed live heap remains associated while its current-thread theap is queried.
     let theap = unsafe { _mi_heap_theap_peek(heap.as_ptr()) };
     if theap.is_null() {
         // SAFETY: the borrowed heap remains live; raw projection avoids a shared reference to its
         // concurrently atomically updated statistics.
-        unsafe { ptr::addr_of!((*heap.as_ptr().cast::<MiHeapStatsPrefix>()).stats) }
+        unsafe { ptr::addr_of!((*heap.as_ptr()).stats) }
     } else {
         // SAFETY: `_mi_heap_theap_peek` returned this current thread's live
         // local thread heap for the borrowed heap.
@@ -319,7 +283,7 @@ pub(crate) unsafe fn mi_subproc_stats_get(stats: *mut mi_stats_t) -> bool {
     if stats.is_null() {
         return false;
     }
-    let subproc = crate::allocator::init::_mi_subproc().cast::<MiSubprocStatsPrefix>();
+    let subproc = crate::allocator::init::_mi_subproc();
     unsafe {
         if !mi_stats_copy(stats, ptr::addr_of!((*subproc).stats)) {
             return false;
@@ -426,7 +390,7 @@ impl MiStatsSummary {
 /// Captures a lightweight scalar summary of the current subprocess's allocator
 /// statistics without initializing a thread heap or scanning bin histograms.
 pub(crate) fn mi_stats_summary_get() -> Option<MiStatsSummary> {
-    let subproc = crate::allocator::init::_mi_subproc().cast::<MiSubprocStatsPrefix>();
+    let subproc = crate::allocator::init::_mi_subproc();
     if subproc.is_null() {
         return None;
     }
@@ -440,7 +404,7 @@ pub(crate) fn mi_stats_summary_get() -> Option<MiStatsSummary> {
         mi_visit_heaps(|heap| {
             let heap = heap.as_ptr();
             // SAFETY: the walk keeps `heap` live; its counters are read atomically.
-            let heap_stats = ptr::addr_of!((*heap.cast::<MiHeapStatsPrefix>()).stats);
+            let heap_stats = ptr::addr_of!((*heap).stats);
             summary.merge(MiStatsSummary::snapshot_from(heap_stats));
             if thread_initialized {
                 let theap = _mi_heap_theap_peek(heap.cast_const());

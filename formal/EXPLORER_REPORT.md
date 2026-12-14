@@ -1,14 +1,15 @@
 # Explorer run report: rimalloc Lean model
 
-2026-12-14 (post-review model & Rust fixes on `lean-mimalloc`).
+2026-12-14 (rebased onto `rimalloc` v2 `origin/master` `dfc8b873`).
 
 The full bounded run passed every check: no race, no broken invariant, and
 every deliberately broken variant was caught. It also shows that 9 of
 mimalloc's 20 acquire/release halves at the modelled sites are not needed
 *within the Lean model* (see caveats below before relaxing any bitmap site in
 rimalloc). Checking rimalloc against the model's assumptions found one real
-bug (`store_owner` could lose the has-interior-pointers flag) and overly
-permissive heap-delete safety comments; both have been fixed in Rust.
+bug (`store_owner` could lose the has-interior-pointers flag) and stale
+heap-teardown safety comments permitting remote frees; both have been fixed in
+Rust.
 
 > **Changes incorporated into this run (relative to the earlier `379be0d7` run):**
 > - **Fixed in Rust:** `AtomicPageThreadId::store_owner`
@@ -16,57 +17,58 @@ permissive heap-delete safety comments; both have been fixed in Rust.
 >   `store_owner_racing_with_interior_flag_preserves_both`
 >   (`src/types/atomic/concurrency_models.rs`). The `# Safety` comments in
 >   `src/allocator/arena/heap_pages.rs` and `src/allocator/heap.rs` now document
->   the full heap delete/destroy precondition (including part 4).
-> - **Hardened in Lean:** `Out.rmwTf` now checks `hdr` visibility before
->   acquire; `step .release` excludes `.claimed`; `Arena.step .commit` checks
->   the local claimed range rather than ghost `owner`; `freeLocal` drops the
->   ghost holder check so `step` and `hstep` model C's relaxed-load decision
->   directly; `HState` tracks `movedFrom` per page so `hfree_local_owner` holds
->   on unrelated heaps during a delete; and `Explore.lean` removes the redundant
->   `decisionOnly`/`hdecision` passes, adds `freeMovedDuringDelete` and
->   `noDeleteEndSync`, and raises `instI` to `xcap := 5` under both
->   `mimallocOrders` and `requiredOrders`.
+>   the full `rimalloc` v2 heap-destroy precondition (removing stale comments
+>   that permitted concurrent remote frees).
+> - **Aligned with `rimalloc` v2 & hardened in Lean:** `Out.rmwTf` now checks
+>   `hdr` visibility before acquire; `step .release` excludes `.claimed`;
+>   `Arena.step .commit` checks the local claimed range rather than ghost
+>   `owner`; `freeLocal` drops the ghost holder check so `step` and `hstep`
+>   model the relaxed-load decision directly; `Model/Heap.lean` directly models
+>   `rimalloc` v2's destroy-only teardown with unconditional OS-page destruction
+>   and no post-destroy barrier (`hfree_local_owner` holds on every live page of
+>   unrelated heaps); and `Explore.lean` raises `instI` to `xcap := 5` under
+>   both `mimallocOrders` and `requiredOrders` and replaces the old delete/OS
+>   precondition checks with `skipOsPages`.
 
 ## Summary
 
 - **Model as written:** all instances are race-free and keep every invariant,
   from `385,895` states (instance A, mimalloc orderings) and `1,008,741` /
-  `1,408,077` states (instance I at `xcap = 5`) to `4,163,404` states (heap
-  delete and destroy).
+  `1,408,077` states (instance I at `xcap = 5`) to `2,336,660` states
+  (`rimalloc` v2 heap destroy with arena and OS-backed pages).
 - **Orderings:** exactly the 11 halves in `requiredOrders` produce a race (or
   a broken slice-reuse invariant) when dropped. The other 9 halves mimalloc
   uses (it uses acquire-release at all 10 sites) produce none in the Lean model.
 - **The thread-id word:** `step` and `hstep` themselves decide the local free
   path from a relaxed load of `xthread_id` alone (no ghost holder guard), and
   are race-free in every instance, heaps included.
-- **Heap precondition:** all 10 precondition drops are caught, including
-  freeing into an already-moved page during a delete (`freeMovedDuringDelete`)
-  and missing sync with the delete's end (`noDeleteEndSync`, part 4).
+- **Heap destroy precondition:** all 8 broken variants are caught, including
+  skipping OS-backed pages (`skipOsPages`), skipping own-theap pages
+  (`skipOwnPages`), and concurrent remote frees (`pushDuringDestroy`).
 - **Broken protocols:** a push that ignores the owned bit, an unabandon that
   does not wait, and an incoherent word load (`incoherentFree`) are all caught.
 - **rimalloc fixes:** `AtomicPageThreadId::store_owner` is now a relaxed CAS
-  loop (Loom-tested), and heap-delete safety comments match the full
+  loop (Loom-tested), and heap-destroy safety comments match the full
   precondition.
 
 ## What was run
 
 `lake exe explore` (`Rimalloc/Explore.lean`) enumerates every reachable state
-of small instances of the Lean model by breadth-first search. The core and
-heap parts ran in parallel (`--core-only` in 10m45s, `--heap-only` in 3m48s;
-about 14.5 minutes sequentially).
+of small instances of the Lean model by breadth-first search (`--core-only` in
+10m45s, `--heap-only` in 2m03s including build; ~13 minutes sequentially).
 
 | Instance | Shape | Word history | Used for | States |
 | --- | --- | --- | --- | --- |
 | A | 2 threads, 1 page id, 2 blocks, 1 slice | full, up to 3 writes per page | invariants, word-decided `freeLocal`, `incoherentFree` | 385,895 (mimalloc orderings), 671,241 (required) |
 | B | 2 threads, 2 page ids on 1 slice, 1 block | collapsed to the latest write | slice reuse, the 20 ordering drops, `brokenPush`/`brokenUnmap` | 784,573 (mimalloc), 1,361,049 (required) |
 | I | 2 threads, 1 page of one 2-byte block on two 1-byte slices | full, up to 5 writes (`xcap = 5`) | interior pointers, full abandon/map/reclaim cycles, pointer resolution | 1,008,741 (mimalloc), 1,408,077 (required) |
-| Heap | 2 threads, 1 page, 2 blocks, main heap and one more | full, up to 3 writes | delete and destroy, per-page `movedFrom`/`ownCheck`, 10 precondition drops | 4,163,404 |
+| Heap | 2 threads, 1 page, 2 blocks, arena + OS pages, main heap and one more | full, up to 3 writes | `rimalloc` v2 destroy, per-page `ownCheck`, 8 broken variants | 2,336,660 |
 
 On every state the explorer checks the protocol invariants that the proofs
 establish in general. It also checks what the thread-id word decides: own id
-implies holder (per-page on heaps whenever the page is neither in nor moved
-from a currently-deleting heap), holder reads exact, interior flag seen. And it
-checks that the page map names exactly the live pages' registered slices.
+implies holder (on heaps, for every live page outside a currently-destroying
+heap), holder reads exact, interior flag seen. And it checks that the page map
+names exactly the live pages' registered slices.
 
 ## Results
 
@@ -103,7 +105,7 @@ abandoned page. The collect needs acquire, not release.
   interior flag set.
 - Deciding the local free from a relaxed load of `xthread_id` alone is now
   built directly into `step` and `hstep`, and is race-free on A, B, I, and
-  Heap (4,163,404 states). This matches `free_local_owner` and
+  Heap (2,336,660 states). This matches `free_local_owner` and
   `hfree_local_owner`.
 - A load that may return a write the thread already knows is overwritten
   (`incoherentFree`) is caught: the thread frees locally into a page it gave
@@ -117,23 +119,21 @@ abandoned page. The collect needs acquire, not release.
 | Unabandon does not wait for the bit | a claimer on a page that is no longer mapped with its bit clear |
 | The word's load ignores coherence (`incoherentFree`) | page with no holder and no allocated block: stranded |
 
-### Heap precondition
+### Heap destroy precondition (`rimalloc` v2)
 
-All 10 precondition drops are caught, and from every state of a delete the
-walk can finish.
+All 8 broken variants are caught, and from every state of a destroy (arena or
+OS-backed pages) the walk can finish.
 
-| Dropped | Caught as |
+| Broken variant | Caught as |
 | --- | --- |
-| no free during the walk | data race |
-| … including remote (atomic) frees | a thread collects a page of the heap being deleted |
-| no free into an already-moved page during the walk (`freeMovedDuringDelete`) | data race (after `delClaim` + `delMove`, stale-id `freeLocal` races with the walk) |
-| no allocation during the walk | data race |
-| quiescent at the start | the walk's claim fails on a held abandoned page |
-| no live OS page | a live page is left in the freed heap |
-| the walk may claim the deleting thread's own pages | the walk cannot finish |
-| earlier work handed over | data race |
-| no use of blocks while destroying | a freed slice misses an access to its last page |
-| threads sync with the delete's end (`noDeleteEndSync`, part 4) | a thread reads its own stale id after the delete: `init`, `delStart`, `delClaim`, `delMove`, `delFinish` |
+| a block is freed during the walk (`freeDuringDestroy`) | data race |
+| a block is freed remotely during the walk (`pushDuringDestroy`) | a thread collects a page of the heap being destroyed |
+| the heap is allocated in during the walk (`allocDuringDestroy`) | data race |
+| the walk starts while a free or claim is in progress (`notQuiescent`) | the walk's claim fails on a held abandoned page |
+| the walk skips OS-backed pages (`skipOsPages`) | a live page is left in the freed heap |
+| the walk cannot claim the destroying thread's own pages (`skipOwnPages`) | the walk cannot finish |
+| earlier work on the heap is not handed over (`noHandOver`) | data race |
+| a block is used while the heap is destroyed (`useDuringDestroy`) | a freed slice misses an access to its last page |
 
 ## What could be removed, and what must not
 
@@ -154,7 +154,7 @@ needed.
 | `unown` | AcqRel | Release | `AtomicThreadFree::release_acq_rel` |
 | `mapSet` | AcqRel | Release | `mi_bitmap_set` on `pages_abandoned` |
 | `findClear` | AcqRel | Acquire | `mi_bitmap_try_find_and_claim` |
-| `rearm` | AcqRel | Release | `mi_bitmap_set` in `mi_bitmap_try_find_and_claim_visit` (`src/internal/bitmap.rs:794`) |
+| `rearm` | AcqRel | Release | `mi_bitmap_set` in `mi_bitmap_try_find_and_claim_visit` (`src/internal/bitmap.rs:759`) |
 | `unmapClear` | AcqRel | Acquire | `mi_bitmap_clear_once_set` |
 | `pageFree` | AcqRel | Release | `mi_bbitmap_setN` on `slices_free` |
 | `pageAlloc` | AcqRel | Acquire | `mi_bbitmap_try_find_and_clearN` |
@@ -195,7 +195,7 @@ keep it unless that is checked.
 - Unabandon's wait for the bit (`mi_bitmap_clear_once_set`): without it the
   run finds a claimer on an unmapped page.
 - The abandoned-mapped flag being set before the bitmap bit's release.
-- Each part of the heap precondition, including the new part 4.
+- Each part of the heap destroy precondition, plus walking OS-backed pages.
 
 ### Fixed: `store_owner` could lose the interior flag
 

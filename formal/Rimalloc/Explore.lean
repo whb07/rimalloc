@@ -533,10 +533,9 @@ structure HSnap where
   heapOfs : Array Nat
   heaps : Array HeapState
   oss : Nat
-  movedFroms : Array (Option Nat)
   deriving BEq, Hashable
 
-/-- Heap 0 is the main heap, heap 1 the one deleted. -/
+/-- Heap 0 is the main heap, heap 1 the one destroyed. -/
 def heapIds : List Nat := [0, 1]
 
 def hsnap (plan : InstPlan) (s : HState) : HSnap := Id.run do
@@ -547,15 +546,13 @@ def hsnap (plan : InstPlan) (s : HState) : HSnap := Id.run do
   return { core := snap plan s.toState
            heapOfs := Array.ofFn (n := i.pages) fun p => s.heapOf p.1
            heaps := #[s.heap 0, s.heap 1]
-           oss
-           movedFroms := Array.ofFn (n := i.pages) fun p => s.movedFrom p.1 }
+           oss }
 
 def hunsnap (plan : InstPlan) (n : HSnap) : HState :=
   { unsnap plan n.core with
     heapOf := fun p => n.heapOfs.getD p 0
     heap := fun h => n.heaps.getD h .live
-    os := fun p => n.oss.testBit p
-    movedFrom := fun p => n.movedFroms.getD p none }
+    os := fun p => n.oss.testBit p }
 
 def hactions (i : Inst) : Array HAct := Id.run do
   let mut out : Array HAct := #[]
@@ -572,14 +569,12 @@ def hactions (i : Inst) : Array HAct := Id.run do
               out := out.push (.init t p h false st (n + 1) bs 0)
               out := out.push (.init t p h true st (n + 1) bs 0)
       out := out.push (.delClaim t p)
-      out := out.push (.delMove t p)
       out := out.push (.delDestroy t p)
-    out := out.push (.delStart t 1 false)
-    out := out.push (.delStart t 1 true)
+    out := out.push (.delStart t 1)
     out := out.push (.delFinish t 1)
   return out
 
-/-- Can thread `d`, by steps of its walk alone, finish deleting heap `h`? -/
+/-- Can thread `d`, by steps of its walk alone, finish destroying heap `h`? -/
 def canFinish (plan : InstPlan) (stepFn : HStepFn) (s : HState)
     (d : Tid) (h : HeapId) : Bool := Id.run do
   if let some o := stepFn plan.cfg mimallocOrders s (.delFinish d h) then
@@ -600,7 +595,7 @@ def canFinish (plan : InstPlan) (stepFn : HStepFn) (s : HState)
         seen := seen'
         if !has then todo := todo.push o.s
       for p in [:i.pages] do
-        for a in #[HAct.delClaim d p, .delMove d p, .delDestroy d p,
+        for a in #[HAct.delClaim d p, .delDestroy d p,
             .core (.unmap d p), .core (.release d p)] do
           if let some o := stepFn plan.cfg mimallocOrders cur a then
             if o.s.heap h = .deleted then return true
@@ -610,30 +605,29 @@ def canFinish (plan : InstPlan) (stepFn : HStepFn) (s : HState)
             if !has then todo := todo.push o.s
   return false
 
-/-- The page-protocol checks, and those of the heap walk. -/
+/-- The page-protocol checks, and those of the heap destroy walk. -/
 def hviolation (plan : InstPlan) (stepFn : HStepFn) (s : HState) :
     Option String := Id.run do
-  let ownCheck : PageId → Bool := fun p =>
-    !(s.heap (s.heapOf p)).isDeleting && !movedDeleting s p
+  let ownCheck : PageId → Bool := fun p => !(s.heap (s.heapOf p)).isDestroying
   if let some msg := violation plan s.toState ownCheck then return some msg
   for h in heapIds do
-    if let .deleting d _ := s.heap h then
+    if let .destroying d := s.heap h then
       if !canFinish plan stepFn s d h then return some s!"the walk of heap {h} cannot finish"
   let i := plan.inst
   for p in [:i.pages] do
     if s.mode p ≠ .dead then
       match s.heap (s.heapOf p) with
       | .deleted => return some s!"live page {p} in a deleted heap"
-      | .deleting d _ =>
+      | .destroying d =>
         for t in [:i.threads] do
           if s.pc t = .claiming p || s.pc t = .rearm p then
-            return some s!"thread {t} claims page {p} of a heap being deleted"
+            return some s!"thread {t} claims page {p} of a heap being destroyed"
           if s.anchor t p ≠ none && t ≠ d then
-            return some s!"thread {t} is collecting page {p} of a heap being deleted"
+            return some s!"thread {t} is collecting page {p} of a heap being destroyed"
         match s.holder p, s.mode p with
-        | some t, .theap t' => if t ≠ d && t ≠ t' then return some s!"page {p} held by {t} during delete"
+        | some t, .theap t' => if t ≠ d && t ≠ t' then return some s!"page {p} held by {t} during destroy"
         | some t, _ => if t ≠ d then
-            return some s!"abandoned page {p} held by {t} during delete: the walk's claim fails"
+            return some s!"abandoned page {p} held by {t} during destroy: the walk's claim fails"
         | none, _ => pure ()
       | .live => pure ()
   return none
@@ -659,41 +653,49 @@ def bypassWhen (cond : HState → Act → Bool) : HStepFn := fun c ord s a =>
   | _ => hstep c ord s a
 
 /-- Broken on purpose: the program frees a block of the heap during the walk. -/
-def freeDuringDelete : HStepFn := bypassWhen fun s a =>
-  (s.heap (s.heapOf a.page)).isDeleting && match a with
+def freeDuringDestroy : HStepFn := bypassWhen fun s a =>
+  (s.heap (s.heapOf a.page)).isDestroying && match a with
     | .push .. | .freeLocal .. => true | _ => false
 
 /-- Broken on purpose: another thread frees a block of the heap through the
 atomic protocol (a remote free) during the walk. -/
-def pushDuringDelete : HStepFn := bypassWhen fun s a =>
-  (s.heap (s.heapOf a.page)).isDeleting && match a with | .push .. => true | _ => false
+def pushDuringDestroy : HStepFn := bypassWhen fun s a =>
+  (s.heap (s.heapOf a.page)).isDestroying && match a with | .push .. => true | _ => false
 
 /-- Broken on purpose: a thread allocates in the heap during the walk. -/
-def allocDuringDelete : HStepFn := bypassWhen fun s a =>
-  (s.heap (s.heapOf a.page)).isDeleting && match a with
+def allocDuringDestroy : HStepFn := bypassWhen fun s a =>
+  (s.heap (s.heapOf a.page)).isDestroying && match a with
     | .alloc .. | .extend .. | .find .. | .claim .. | .rearm .. => true | _ => false
 
 /-- Broken on purpose: the walk starts while an allocation or free in the
 heap is in progress. -/
 def notQuiescent : HStepFn := fun c ord s a =>
   match a with
-  | .delStart d h destroy =>
+  | .delStart d h =>
     if h ≠ 0 ∧ s.heap h = .live ∧ d < c.threads then
       some ⟨{ s with
-        heap := upd s.heap h (.deleting d destroy)
+        heap := upd s.heap h (.destroying d)
         view := upd s.view d (fun l => s.view d l || inHeap c s h l) }, false⟩
     else none
   | _ => hstep c ord s a
 
-/-- Broken on purpose: the walk starts while the heap still has a live OS
-page, which it will not visit. -/
-def osPageLeft : HStepFn := fun c ord s a =>
+/-- Broken on purpose: the walk skips OS-backed pages (as upstream mimalloc
+3.3.2 does when `visit_abandoned` is off), leaving a live OS page in the freed
+heap. -/
+def skipOsPages : HStepFn := fun c ord s a =>
   match a with
-  | .delStart .. =>
-    (hstep c ord { s with os := fun _ => false } a).map fun o => ⟨{ o.s with os := s.os }, o.race⟩
+  | .delClaim _ p => if s.os p then none else hstep c ord s a
+  | .delFinish d h =>
+    match s.heap h with
+    | .destroying d' =>
+      if d = d' ∧ ((List.range c.pages).all fun p =>
+          !(s.heapOf p == h) || s.mode p == .dead || s.os p) then
+        some ⟨{ s with heap := upd s.heap h .deleted }, false⟩
+      else none
+    | _ => none
   | _ => hstep c ord s a
 
-/-- Broken on purpose: the walk refuses pages the deleting thread already
+/-- Broken on purpose: the walk refuses pages the destroying thread already
 holds, so it cannot take over pages from its own theap. -/
 def skipOwnPages : HStepFn := fun c ord s a =>
   match a with
@@ -701,7 +703,7 @@ def skipOwnPages : HStepFn := fun c ord s a =>
   | _ => hstep c ord s a
 
 /-- Broken on purpose: nothing makes the threads' earlier work on the heap
-visible to the deleting thread. -/
+visible to the destroying thread. -/
 def noHandOver : HStepFn := fun c ord s a =>
   match a with
   | .delStart .. => (hstep c ord s a).map fun o => ⟨{ o.s with view := s.view }, o.race⟩
@@ -709,21 +711,7 @@ def noHandOver : HStepFn := fun c ord s a =>
 
 /-- Broken on purpose: the program uses a block of a heap being destroyed. -/
 def useDuringDestroy : HStepFn := bypassWhen fun s a =>
-  (s.heap (s.heapOf a.page)).isDeleting && match a with | .use .. => true | _ => false
-
-/-- Broken on purpose: the program frees a block of a page already moved to
-the main heap while the delete is still in progress (violates the moved-page
-part of heap precondition 3). -/
-def freeMovedDuringDelete : HStepFn := bypassWhen fun s a =>
-  match a with | .freeLocal _ p _ _ => movedDeleting s p | _ => false
-
-/-- Broken on purpose: threads do not synchronise with the end of a delete
-(violates heap precondition 4). -/
-def noDeleteEndSync : HStepFn := fun c ord s a =>
-  match a with
-  | .delFinish .. =>
-    (hstep c ord s a).map fun o => ⟨{ o.s with view := s.view }, o.race⟩
-  | _ => hstep c ord s a
+  (s.heap (s.heapOf a.page)).isDestroying && match a with | .use .. => true | _ => false
 
 def showTrace {A : Type} [Repr A] (tr : List A) : String :=
   String.intercalate "\n      " (tr.map fun a => reprStr a)
@@ -795,24 +783,22 @@ def main (args : List String) : IO UInt32 := do
        IO.println s!"  [MISSED] {name}"
   if args.contains "--core-only" then return if failed then 1 else 0
   let hinst : Inst := { threads := 2, pages := 1, blocks := 2, slices := 1 }
-  IO.println s!"\nheap delete and destroy ({hinst.threads} threads, {hinst.pages} page, {hinst.blocks} blocks, main heap and one more):"
+  IO.println s!"\nheap destroy ({hinst.threads} threads, {hinst.pages} page, {hinst.blocks} blocks, arena + OS pages, main heap and one more):"
   let r ← explore (heapSys hinst hstep) limit
   match r.failure with
   | none => IO.println s!"  [ok] as modelled: {r.states} states, no race, invariants hold"
   | some (msg, tr) =>
     failed := true
     IO.println s!"  [FAIL] as modelled: {msg} after {r.states} states\n      {showTrace tr}"
-  IO.println "\neach part of the heap precondition is needed, and the walk must be able to finish:"
-  for (name, fn) in [("a block is freed during the walk", freeDuringDelete),
-      ("a block is freed remotely (atomic push only) during the walk", pushDuringDelete),
-      ("a block of an already-moved page is freed during the walk", freeMovedDuringDelete),
-      ("the heap is allocated in during the walk", allocDuringDelete),
+  IO.println "\neach part of the heap destroy precondition is needed, and the walk must handle OS and own pages:"
+  for (name, fn) in [("a block is freed during the walk", freeDuringDestroy),
+      ("a block is freed remotely (atomic push only) during the walk", pushDuringDestroy),
+      ("the heap is allocated in during the walk", allocDuringDestroy),
       ("the walk starts while a free or claim is in progress", notQuiescent),
-      ("the walk starts while the heap has a live OS page", osPageLeft),
-      ("the walk cannot claim the deleting thread's own pages", skipOwnPages),
+      ("the walk skips OS-backed pages", skipOsPages),
+      ("the walk cannot claim the destroying thread's own pages", skipOwnPages),
       ("earlier work on the heap is not handed over", noHandOver),
-      ("a block is used while the heap is destroyed", useDuringDestroy),
-      ("threads do not sync with the delete's end", noDeleteEndSync)] do
+      ("a block is used while the heap is destroyed", useDuringDestroy)] do
     let r ← explore (heapSys hinst fn) limit
     match r.failure with
     | some (msg, tr) => IO.println s!"  [caught] {name}: {msg}\n      {showTrace tr}"

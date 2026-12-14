@@ -275,7 +275,8 @@ fn append_export_patterns(exports: &mut String, patterns: &[&str]) {
 
 /// Writes the list of symbols a shared library exports, and tells the crate
 /// that links one (`capi`) where it is. Cargo applies a build script's linker
-/// arguments only to its own package, so they are passed on as metadata.
+/// arguments only to its own package, so the script's path is passed on as
+/// metadata.
 fn write_linux_cdylib_exports(interpose: bool, cxx_shim_linked: bool) {
     let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
     let version_script = out_dir.join("mimalloc.exports");

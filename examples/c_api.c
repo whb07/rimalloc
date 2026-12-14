@@ -6,11 +6,11 @@ Dynamic C ABI example:
 
   rm -rf target/c-api-example
   cargo build -p rimalloc-capi --features c-abi --release \
-    --target-dir target/c-api-example/dynamic
+    --target-dir target/c-api-example
   cc examples/c_api.c \
     -Imimalloc-3.3.2/include \
-    target/c-api-example/dynamic/release/librimalloc.so \
-    -Wl,-rpath,"$PWD/target/c-api-example/dynamic/release" \
+    target/c-api-example/release/librimalloc.so \
+    -Wl,-rpath,"$PWD/target/c-api-example/release" \
     -pthread -ldl -lm \
     -o target/c-api-example/c_api_dynamic
   target/c-api-example/c_api_dynamic
@@ -18,10 +18,10 @@ Dynamic C ABI example:
 Static C ABI preview example:
 
   cargo build -p rimalloc-capi --features c-abi --release \
-    --target-dir target/c-api-example/static
+    --target-dir target/c-api-example
   cc examples/c_api.c \
     -Imimalloc-3.3.2/include \
-    target/c-api-example/static/release/librimalloc.a \
+    target/c-api-example/release/librimalloc.a \
     -pthread -ldl -lm \
     -o target/c-api-example/c_api_static
   target/c-api-example/c_api_static

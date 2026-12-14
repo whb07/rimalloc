@@ -879,14 +879,18 @@ def build_artifacts(out_dir: pathlib.Path) -> dict[str, object]:
     build_root.mkdir(parents=True, exist_ok=True)
     headers.extend(copy_headers(include_dir))
 
+    built: set[tuple[pathlib.Path, tuple[str, ...]]] = set()
     for spec in artifact_specs():
         name = str(spec["name"])
         # One build of a feature set yields both of its libraries.
         target_dir = build_root / ("-".join(spec["features"]) or name)
-        env = os.environ.copy()
-        env["CARGO_TARGET_DIR"] = str(target_dir)
         command = list(spec["command"])
-        run(command, env=env)
+        build_key = (target_dir, tuple(command))
+        if build_key not in built:
+            env = os.environ.copy()
+            env["CARGO_TARGET_DIR"] = str(target_dir)
+            run(command, env=env)
+            built.add(build_key)
 
         crate_type = str(spec["crate_type"] or "rlib")
         source = find_artifact(target_dir, target_triple, crate_type)

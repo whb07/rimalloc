@@ -10,8 +10,8 @@ readme = "README.md"
 documentation = "https://docs.rs/rimalloc"
 keywords = ["allocator", "mimalloc", "ffi", "no-std"]
 categories = ["memory-management", "external-ffi-bindings"]
-# Lets the build script hand what it prepares for a shared library (the export
-# script, the linker choice) to the build script of the crate that links one.
+# Lets the build script hand the Linux export script path and `std` status to
+# the build script of the crate that links the C artifacts (`capi`).
 links = "rimalloc"
 include = [
   "/Cargo.toml",

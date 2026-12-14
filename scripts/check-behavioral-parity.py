@@ -5520,30 +5520,25 @@ int main(int argc, char** argv) {
 """
 
 
-def rust_staticlib() -> pathlib.Path:
+def rust_staticlib(*, release: bool = False) -> pathlib.Path:
     env = os.environ.copy()
     rustflags = env.get("RUSTFLAGS", "")
     env["RUSTFLAGS"] = f"{rustflags} --cfg mi_internal_c_probe".strip()
     subprocess.run(
-        ["cargo", "rustc", "-p", "rimalloc-capi", "--crate-type", "staticlib"],
+        [
+            "cargo",
+            "rustc",
+            "-p",
+            "rimalloc-capi",
+            *(["--release"] if release else []),
+            "--crate-type",
+            "staticlib",
+        ],
         cwd=ROOT,
         check=True,
         env=env,
     )
-    return ROOT / "target/debug" / "librimalloc.a"
-
-
-def rust_staticlib_release() -> pathlib.Path:
-    env = os.environ.copy()
-    rustflags = env.get("RUSTFLAGS", "")
-    env["RUSTFLAGS"] = f"{rustflags} --cfg mi_internal_c_probe".strip()
-    subprocess.run(
-        ["cargo", "rustc", "-p", "rimalloc-capi", "--release", "--crate-type", "staticlib"],
-        cwd=ROOT,
-        check=True,
-        env=env,
-    )
-    return ROOT / "target/release" / "librimalloc.a"
+    return ROOT / ("target/release" if release else "target/debug") / "librimalloc.a"
 
 
 def rust_cdylib_artifact(name: str, features: str) -> pathlib.Path:
@@ -6714,7 +6709,7 @@ def main(argv: list[str] | None = None) -> int:
     if run_core:
         assert cxx is not None
         rust_lib = rust_staticlib()
-        rust_release_lib = rust_staticlib_release()
+        rust_release_lib = rust_staticlib(release=True)
         compile_binary(cc, c_bin, [ROOT / "mimalloc-3.3.2/src/static.c", scenario])
         compile_binary(cc, rust_bin, [scenario, rust_lib])
         compile_binary(cc, c_json_bin, [ROOT / "mimalloc-3.3.2/src/static.c", json_capture])

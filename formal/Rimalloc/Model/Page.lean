@@ -70,9 +70,9 @@ def pushTF (b : Nat) (p : Page) : Option Page :=
 
 /-- The owner collects `tf` from position `n` on: blocks `tf.drop n` move to
 `localFree` and `tf.take n` stays. `n = 0` is the full, atomic collection
-(`mi_page_thread_free_collect`). `n = 1` is `_mi_page_free_collect_partly`,
-which leaves the head on `tf` because other threads may still be pushing on
-top of it. -/
+(`mi_page_thread_free_collect`). `_mi_page_free_collect_partly` collects
+below the block the thread pushed itself: other threads may have pushed on
+top of it, so that is `n = 1 +` its position (`Model.afterIdx`). -/
 def collectFrom (n : Nat) (p : Page) : Page :=
   { p with tf := p.tf.take n, localFree := p.tf.drop n ++ p.localFree,
            used := p.used - (p.tf.drop n).length }

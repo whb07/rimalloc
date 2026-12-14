@@ -316,24 +316,37 @@ theorem owner_stable {s s' : State} (inv : Inv s) {a : Act} (h : step s a = some
       · cases h
     · cases h
 
-/-- **Only a slice's owner commits or decommits it.** A purge decommits
-only slices it has claimed, so never a slice in use, and a slice committed
-for a page stays committed while the page holds it. -/
-theorem committed_stable {s s' : State} {a : Act} (h : step s a = some s')
-    {i : Nat} {b : Agent} (hi : s.owner i = some b) (ne : a.agent ≠ b) :
-    s'.committed i = s.committed i := by
+/-- **Only a slice's owner commits or decommits it.** Any step that changes
+slice `i`'s commit bit is taken by the agent that has cleared `i`'s free bit.
+So a purge decommits only slices it has claimed, never a slice in use, and a
+slice committed for a page stays committed while the page holds it. The
+commit step's guard says so; this theorem shows no other step writes the
+bit. -/
+theorem committed_only_owner {s s' : State} {a : Act} (h : step s a = some s')
+    {i : Nat} (hc : s'.committed i ≠ s.committed i) : s.owner i = some a.agent := by
   cases a with
   | commit a' j v =>
     simp only [step] at h; split at h
     · split at h
       · rename_i ho; cases h
-        have : i ≠ j := by intro e; subst e; rw [ho] at hi; cases hi; exact ne rfl
-        simp [this]
+        by_cases e : i = j
+        · subst e; exact ho
+        · simp [e] at hc
       · cases h
     · cases h
   | start | claimNext | rollbackNext | release | freeNext =>
     simp only [step] at h
     repeat' split at h
-    all_goals (cases h; try rfl)
+    all_goals (cases h; try exact absurd rfl hc)
+
+/-- A slice someone else holds keeps its commit bit. -/
+theorem committed_stable {s s' : State} {a : Act} (h : step s a = some s')
+    {i : Nat} {b : Agent} (hi : s.owner i = some b) (ne : a.agent ≠ b) :
+    s'.committed i = s.committed i := by
+  apply Classical.byContradiction
+  intro hc
+  rw [committed_only_owner h hc] at hi
+  cases hi
+  exact ne rfl
 
 end Rimalloc.Model.Arena

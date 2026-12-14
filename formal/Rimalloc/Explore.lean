@@ -247,6 +247,7 @@ structure HSnap where
   core : Snap
   heapOfs : Array Nat
   heaps : Array HeapState
+  oss : Array Bool
   deriving BEq, Hashable
 
 /-- Heap 0 is the main heap, heap 1 the one deleted. -/
@@ -255,26 +256,54 @@ def heapIds : List Nat := [0, 1]
 def hsnap (i : Inst) (s : HState) : HSnap :=
   { core := snap i s.toState
     heapOfs := ((List.range i.pages).map s.heapOf).toArray
-    heaps := (heapIds.map s.heap).toArray }
+    heaps := (heapIds.map s.heap).toArray
+    oss := ((List.range i.pages).map s.os).toArray }
 
 def hunsnap (i : Inst) (n : HSnap) : HState :=
   { unsnap i n.core with
     heapOf := fun p => n.heapOfs.getD p 0
-    heap := fun h => n.heaps.getD h .live }
+    heap := fun h => n.heaps.getD h .live
+    os := fun p => n.oss.getD p false }
 
 def hactions (i : Inst) : List HAct := Id.run do
   let mut out := ((actions i).filter fun a => match a with | .init _ _ => false | _ => true).map .core
   for t in List.range i.threads do
     for p in List.range i.pages do
       for h in heapIds do
-        out := out ++ [.init t p h]
+        out := out ++ [.init t p h false, .init t p h true]
       out := out ++ [.delClaim t p, .delMove t p, .delDestroy t p]
     out := out ++ [.delStart t 1 false, .delStart t 1 true, .delFinish t 1]
   return out
 
+/-- Can thread `d`, by steps of its walk alone, finish deleting heap `h`? -/
+def canFinish (i : Inst) (stepFn : Cfg → Orders → HState → HAct → Option HOut) (s : HState)
+    (d : Tid) (h : HeapId) : Bool := Id.run do
+  let walk : List HAct := (List.range i.pages).flatMap (fun p =>
+    [.delClaim d p, .delMove d p, .delDestroy d p, .core (.unmap d p), .core (.release d p)])
+    ++ [.delFinish d h]
+  let mut seen : Std.HashMap HSnap Unit := {}
+  let mut todo : Array HState := #[s]
+  for _ in List.range 1000 do
+    match todo.back? with
+    | none => return false
+    | some cur =>
+      todo := todo.pop
+      if cur.heap h = .deleted then return true
+      for a in walk do
+        if let some o := stepFn i.cfg mimallocOrders cur a then
+          let k := hsnap i o.s
+          if !seen.contains k then
+            seen := seen.insert k ()
+            todo := todo.push o.s
+  return false
+
 /-- The page-protocol checks, and those of the heap walk. -/
-def hviolation (i : Inst) (s : HState) : Option String := Id.run do
+def hviolation (i : Inst) (stepFn : Cfg → Orders → HState → HAct → Option HOut) (s : HState) :
+    Option String := Id.run do
   if let some msg := violation i s.toState then return some msg
+  for h in heapIds do
+    if let .deleting d _ := s.heap h then
+      if !canFinish i stepFn s d h then return some s!"the walk of heap {h} cannot finish"
   for p in List.range i.pages do
     if s.mode p ≠ .dead then
       match s.heap (s.heapOf p) with
@@ -301,7 +330,7 @@ def heapSys (i : Inst) (stepFn : HStepFn) : Sys HState HAct HSnap where
   next s a := (stepFn i.cfg mimallocOrders s a).map fun o => (o.s, o.race)
   key := hsnap i
   unkey := hunsnap i
-  bad := hviolation i
+  bad := hviolation i stepFn
 
 /-- Run a page-protocol step on a page of a heap being deleted, as if the
 heap were live. -/
@@ -344,6 +373,26 @@ def notQuiescent : HStepFn := fun c ord s a =>
         heap := upd s.heap h (.deleting d destroy)
         view := upd s.view d (fun l => s.view d l || inHeap c s h l) }, false⟩
     else none
+  | _ => hstep c ord s a
+
+/-- Broken on purpose: the walk starts while the heap still has a live OS
+page, which it will not visit. -/
+def osPageLeft : HStepFn := fun c ord s a =>
+  match a with
+  | .delStart d h destroy =>
+    let s' := { s with os := fun _ => false }
+    if h ≠ 0 ∧ s.heap h = .live ∧ d < c.threads ∧ quiescent c s' h then
+      some ⟨{ s with
+        heap := upd s.heap h (.deleting d destroy)
+        view := upd s.view d (fun l => s.view d l || inHeap c s h l) }, false⟩
+    else none
+  | _ => hstep c ord s a
+
+/-- Broken on purpose: the walk refuses pages the deleting thread already
+holds, so it cannot take over pages from its own theap. -/
+def skipOwnPages : HStepFn := fun c ord s a =>
+  match a with
+  | .delClaim d p => if s.holder p = some d then none else hstep c ord s a
   | _ => hstep c ord s a
 
 /-- Broken on purpose: nothing makes the threads' earlier work on the heap
@@ -413,11 +462,13 @@ def main (args : List String) : IO UInt32 := do
   | some (msg, tr) =>
     failed := true
     IO.println s!"  [FAIL] {msg} after {r.states} states\n      {showTrace tr}"
-  IO.println "\neach part of the heap precondition is needed:"
+  IO.println "\neach part of the heap precondition is needed, and the walk must be able to finish:"
   for (name, fn) in [("a block is freed during the walk", freeDuringDelete),
       ("a block is freed remotely (atomic push only) during the walk", pushDuringDelete),
       ("the heap is allocated in during the walk", allocDuringDelete),
       ("the walk starts while a free or claim is in progress", notQuiescent),
+      ("the walk starts while the heap has a live OS page", osPageLeft),
+      ("the walk cannot claim the deleting thread's own pages", skipOwnPages),
       ("earlier work on the heap is not handed over", noHandOver),
       ("a block is used while the heap is destroyed", useDuringDestroy)] do
     let r ← explore (heapSys hinst fn)

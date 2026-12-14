@@ -25,7 +25,8 @@ shows that each part of it is needed:
 
 * **Quiescent at the start (`delStart`).** No allocation or free in the heap
   is in progress: every abandoned page is unowned, and no thread is
-  claiming one. Every earlier access to the heap's pages happens before the
+  claiming one. And no OS page of the heap is live: the walk does not visit
+  them, so one would be left behind in the freed heap. Every earlier access to the heap's pages happens before the
   delete. The model grants this hand-over to the deleting thread (its view
   sees the heap's pages); in a program it is the caller's synchronization,
   such as joining or signalling the threads that used the heap.
@@ -58,8 +59,13 @@ inductive HeapState
 structure HState extends State where
   heapOf : PageId → HeapId
   heap : HeapId → HeapState
+  /-- The page's memory came straight from the OS, not from an arena
+  (`page->memid.memkind != MI_MEM_ARENA`): huge alignments, objects larger
+  than an arena allows, or arena exhaustion. -/
+  os : PageId → Bool
 
-def HState.init : HState := { State.init with heapOf := fun _ => 0, heap := fun _ => .live }
+def HState.init : HState :=
+  { State.init with heapOf := fun _ => 0, heap := fun _ => .live, os := fun _ => false }
 
 /-- The thread taking a step of the page protocol. -/
 def Act.actor : Act → Tid
@@ -76,14 +82,18 @@ def Act.page : Act → PageId
   | .rearm _ p => p
 
 /-- Which steps of the page protocol a heap's state allows. Page
-initialisation goes through `HAct.init`. While a heap is deleted, only the
-deleting thread acts on its pages, and only to take a page out of the
+initialisation goes through `HAct.init`. An OS page is never put in an
+abandoned bitmap (`_mi_arenas_page_abandon`). While a heap is deleted, only
+the deleting thread acts on its pages, and only to take a page out of the
 abandoned bitmap or to free an empty page. The program may still use the
 heap's blocks unless the heap is destroyed. -/
 def allowed (s : HState) (a : Act) : Bool :=
   match a with
   | .init _ _ => false
-  | _ =>
+  | .map _ p => !s.os p && allowedHeap s a
+  | _ => allowedHeap s a
+where
+  allowedHeap (s : HState) (a : Act) : Bool :=
     match s.heap (s.heapOf a.page) with
     | .deleting d destroy =>
       match a with
@@ -97,11 +107,15 @@ def Mode.isTheap : Mode → Bool
   | _ => false
 
 /-- No allocation or free in heap `h` is in progress: each live page of `h`
-is in a theap or unowned, and no thread is claiming it. -/
+is in a theap or unowned, and no thread is claiming it. And the heap has no
+live OS page: the walk only visits arena pages (`_mi_heap_visit_blocks` walks
+each arena's `pages` bitmap, and OS pages are listed only when the
+`visit_abandoned` option is on), so an OS page would be left in the freed
+heap. -/
 def quiescent (c : Cfg) (s : HState) (h : HeapId) : Bool :=
   (List.range c.pages).all fun p =>
     !(s.heapOf p == h && s.mode p != .dead) ||
-    ((s.holder p == none || (s.mode p).isTheap) &&
+    (!s.os p && (s.holder p == none || (s.mode p).isTheap) &&
      (List.range c.threads).all fun t => !(s.pc t == .claiming p || s.pc t == .rearm p))
 
 /-- `l` is a location of a live page of heap `h`. -/
@@ -111,20 +125,22 @@ def inHeap (c : Cfg) (s : HState) (h : HeapId) (l : Loc) : Bool :=
 inductive HAct
   /-- A step of the page protocol, if the heap allows it. -/
   | core (a : Act)
-  /-- Thread `t` allocates page `p` for its theap of live heap `h`. -/
-  | init (t : Tid) (p : PageId) (h : HeapId)
+  /-- Thread `t` allocates page `p` for its theap of live heap `h`, from an
+  arena or (`os`) straight from the OS. -/
+  | init (t : Tid) (p : PageId) (h : HeapId) (os : Bool)
   /-- `mi_heap_delete` (`destroy = false`) or `mi_heap_destroy` begins, and
   frees the heap's theaps. -/
   | delStart (d : Tid) (h : HeapId) (destroy : Bool)
-  /-- The walk sets the owned bit of a page, ignoring the result, and takes
-  it out of its theap. -/
+  /-- The walk sets the owned bit of an arena page, ignoring the result, and
+  takes it out of its theap. For a page in the deleting thread's own theap,
+  setting the bit changes nothing. -/
   | delClaim (d : Tid) (p : PageId)
   /-- Delete: move a claimed, unmapped page to the main heap. The walk then
   abandons it there (`map`, `unown`, …). -/
   | delMove (d : Tid) (p : PageId)
   /-- Destroy: free a claimed, unmapped page with its blocks. -/
   | delDestroy (d : Tid) (p : PageId)
-  /-- The walk is done: no live page is left in the heap. -/
+  /-- The walk is done: no live arena page is left in the heap. -/
   | delFinish (d : Tid) (h : HeapId)
   deriving DecidableEq, Repr
 
@@ -133,17 +149,17 @@ structure HOut where
   race : Bool
 
 def HState.withCore (s : HState) (s' : State) : HState :=
-  { s' with heapOf := s.heapOf, heap := s.heap }
+  { s' with heapOf := s.heapOf, heap := s.heap, os := s.os }
 
 def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
   | .core a =>
     if allowed s a then
       (step c ord s.toState a).map fun o => ⟨s.withCore o.s, o.race⟩
     else none
-  | .init t p h =>
+  | .init t p h os =>
     if s.heap h = .live ∧ p < c.pages then
       (step c ord s.toState (.init t p)).map fun o =>
-        ⟨{ s.withCore o.s with heapOf := upd s.heapOf p h }, o.race⟩
+        ⟨{ s.withCore o.s with heapOf := upd s.heapOf p h, os := upd s.os p os }, o.race⟩
     else none
   | .delStart d h destroy =>
     if h ≠ 0 ∧ s.heap h = .live ∧ d < c.threads ∧ quiescent c s h then
@@ -154,7 +170,8 @@ def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
   | .delClaim d p =>
     match s.heap (s.heapOf p) with
     | .deleting d' _ =>
-      if d = d' ∧ s.mode p ≠ .dead ∧ s.holder p ≠ some d then
+      if d = d' ∧ s.mode p ≠ .dead ∧ s.os p = false ∧
+          (s.holder p ≠ some d ∨ s.mode p = .theap d) then
         let o : Out := (⟨s.toState, false⟩ : Out).rmwTf (ord .claim) d p
         let o := match s.mode p with
           | .theap _ => (o.touch d (.fields p)).map fun s => { s with mode := upd s.mode p .abandoned }
@@ -180,7 +197,8 @@ def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
   | .delFinish d h =>
     match s.heap h with
     | .deleting d' _ =>
-      if d = d' ∧ ((List.range c.pages).all fun p => !(s.heapOf p == h) || s.mode p == .dead) then
+      if d = d' ∧ ((List.range c.pages).all fun p =>
+          !(s.heapOf p == h) || s.mode p == .dead || s.os p) then
         some ⟨{ s with heap := upd s.heap h .deleted }, false⟩
       else none
     | _ => none

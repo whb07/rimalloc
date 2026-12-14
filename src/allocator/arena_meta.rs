@@ -95,7 +95,7 @@ pub unsafe fn mi_meta_block_start(
     block_index: BlockIndex,
 ) -> *mut c_void {
     let block_idx = block_index.0 as usize;
-    let guard_size = unsafe { _mi_os_secure_guard_page_size() };
+    let guard_size = _mi_os_secure_guard_page_size();
     crate::internal::mi_assert_internal!(_mi_is_aligned(
         unsafe { mpage.cast::<u8>().sub(guard_size).cast() },
         MI_ARENA_SLICE_ALIGN

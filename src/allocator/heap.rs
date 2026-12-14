@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 
 use crate::allocator::arena::_mi_heap_destroy_pages;
 use crate::allocator::init::{
-    _mi_theap_cached_set, _mi_theap_default_safe, _mi_theap_empty_wrong, mi_heap_main,
+    _mi_theap_cached_set, _mi_theap_default_safe, mi_heap_main,
 };
 use crate::allocator::options::{_mi_error_message_fmt, _mi_warning_message_fmt};
 use crate::allocator::page_map::_mi_safe_ptr_page;
@@ -18,7 +18,7 @@ use crate::allocator::threadlocal::{
     _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get,
     _mi_thread_local_reserve, _mi_thread_local_set,
 };
-use crate::atomic::{mi_lock_acquire, mi_lock_done, mi_lock_init, mi_lock_release};
+use crate::atomic::AllocLock;
 #[cfg(mi_os_process)]
 use crate::core_types::MainHeap;
 use crate::core_types::{Errno, HeapPtr, OwnedHeap, SubprocPtr};
@@ -75,9 +75,9 @@ pub unsafe extern "C" fn mi_heap_new() -> *mut mi_heap_t {
         )
         .get();
         mi_stats_header_init(ptr::addr_of_mut!((*heap).stats));
-        mi_lock_init(ptr::addr_of_mut!((*heap).theaps_lock));
-        mi_lock_init(ptr::addr_of_mut!((*heap).os_abandoned_pages_lock));
-        mi_lock_init(ptr::addr_of_mut!((*heap).arena_pages_lock));
+        ptr::addr_of_mut!((*heap).theaps_lock).write(AllocLock::new());
+        ptr::addr_of_mut!((*heap).os_abandoned_pages_lock).write(AllocLock::new());
+        ptr::addr_of_mut!((*heap).arena_pages_lock).write(AllocLock::new());
     }
 
     // SAFETY: initialization above produced a fully initialized, still-unlinked
@@ -115,7 +115,7 @@ unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
         // call, and the lock is released before any retry accounting or yield.
         let all_freed = unsafe {
             let mut all_freed = true;
-            mi_lock_acquire(ptr::addr_of_mut!((*heap).theaps_lock));
+            let _lock = (*heap).theaps_lock.lock();
             let mut theap = (*heap).theaps;
             while !theap.is_null() {
                 let next = (*theap).hnext;
@@ -124,7 +124,6 @@ unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
                 }
                 theap = next;
             }
-            mi_lock_release(ptr::addr_of_mut!((*heap).theaps_lock));
             all_freed
         };
 
@@ -173,14 +172,13 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
     // afterward.
     unsafe {
         crate::internal::mi_assert_internal!(!heap_raw.is_null() && !_mi_is_heap_main(heap_raw));
-        mi_lock_acquire(ptr::addr_of_mut!((*heap_raw).arena_pages_lock));
+        let _lock = (*heap_raw).arena_pages_lock.lock();
         for arena_pages in &mut (*heap_raw).arena_pages {
             let pages = arena_pages.swap(ptr::null_mut(), Ordering::Relaxed);
             if !pages.is_null() {
                 mi_free(pages);
             }
         }
-        mi_lock_release(ptr::addr_of_mut!((*heap_raw).arena_pages_lock));
     }
 
     // SAFETY: all heap pages/theaps are already drained and `heap` was already
@@ -201,9 +199,6 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
     // backing, so no access through `heap_raw` or `heap` follows this block.
     unsafe {
         _mi_thread_local_free((*heap_raw).theap);
-        mi_lock_done(ptr::addr_of_mut!((*heap_raw).theaps_lock));
-        mi_lock_done(ptr::addr_of_mut!((*heap_raw).os_abandoned_pages_lock));
-        mi_lock_done(ptr::addr_of_mut!((*heap_raw).arena_pages_lock));
         mi_free(heap_raw.cast::<c_void>());
     }
 }
@@ -341,7 +336,7 @@ unsafe extern "C" fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap
     // SAFETY: the caller stabilizes this live heap's identity and initialized
     // metadata for the main-heap classification; no TLS or teardown mutation
     // races this lookup.
-    if unsafe { _mi_is_heap_main(heap) } {
+    if _mi_is_heap_main(heap) {
         let theap = crate::allocator::init::_mi_theap_main_safe();
         crate::internal::mi_assert_internal!(
             !theap.is_null()
@@ -419,18 +414,16 @@ pub(crate) unsafe extern "C" fn _mi_heap_theap_get_peek(heap: *const mi_heap_t) 
 /// `heap` may be null or point to a live heap. Non-main heaps must have a valid
 /// thread-local slot and must not be concurrently destroyed.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_heap_theap_get_or_init(
+pub(crate) unsafe fn _mi_heap_theap_get_or_init(
     heap: *const mi_heap_t,
-) -> *mut mi_theap_t {
+) -> Option<crate::core_types::ThreadHeapPtr> {
     let mut theap = unsafe { _mi_heap_theap_get_peek(heap) };
     if theap.is_null() {
         theap = unsafe { mi_heap_init_theap(heap) };
-        if theap.is_null() {
-            return ptr::addr_of_mut!(_mi_theap_empty_wrong);
-        }
     }
-    unsafe { _mi_theap_cached_set(theap) };
-    theap
+    let theap_ptr = crate::core_types::ThreadHeapPtr::new(theap)?;
+    unsafe { _mi_theap_cached_set(theap_ptr.as_ptr()) };
+    Some(theap_ptr)
 }
 
 #[cfg(all(test, feature = "std", mi_os_process))]

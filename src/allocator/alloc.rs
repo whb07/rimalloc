@@ -6,7 +6,7 @@ use core::ptr;
 
 #[cfg(mi_export_msvc_aliases)]
 use crate::allocator::free::_mi_usable_size_typed;
-use crate::allocator::init::{_mi_theap_empty, _mi_theap_empty_wrong};
+use crate::allocator::init::_mi_theap_empty;
 use crate::allocator::options::{_mi_error_message_fmt, mi_option_is_enabled, mi_option_t};
 use crate::allocator::page::{
     _mi_malloc_generic_typed, _mi_theap_or_default_typed, MI_MAX_ALLOC_SIZE, mi_bin_from_usable,
@@ -616,8 +616,7 @@ unsafe fn mi_theap_malloc_zero_fast(
         crate::internal::mi_debug_assert!(
             // SAFETY: the contract keeps a nonnull `theap` readable for the probe.
             unsafe { mi_theap_is_initialized(theap) }
-                || ptr::eq(theap, ptr::addr_of_mut!(_mi_theap_empty))
-                || ptr::eq(theap, ptr::addr_of_mut!(_mi_theap_empty_wrong))
+                || ptr::eq(theap, ptr::addr_of!(_mi_theap_empty))
         );
         // SAFETY: a nonnull `theap` under this contract is a live current-thread heap or a
         // sentinel, which `mi_theap_malloc_small_zero_typed` accepts; the request is bounded.
@@ -708,15 +707,9 @@ pub(crate) unsafe fn try_alloc_local_fast(
 /// teardown for the returned local witness's use.
 unsafe fn mi_heap_borrowed_theap_local(heap: BorrowedHeap) -> Option<ThreadHeapLocal> {
     // SAFETY: the caller keeps the heap and association live and current-thread
-    // owned while the raw thread heap is resolved and classified.
-    let theap = unsafe { _mi_heap_theap(heap.ptr().as_ptr()) };
-    if ptr::eq(theap, ptr::addr_of_mut!(_mi_theap_empty_wrong)) {
-        return None;
-    }
-    let theap = ThreadHeapPtr::new(theap)?;
-    // SAFETY: `_mi_heap_theap` resolved this live current-thread association,
-    // and the wrong-thread sentinel was rejected before constructing the local
-    // witness. The caller keeps the association stable through its use.
+    // owned while the thread heap is resolved.
+    let theap = unsafe { _mi_heap_theap(heap.ptr().as_ptr()) }?;
+    // SAFETY: `_mi_heap_theap` resolved this live current-thread association.
     Some(unsafe { ThreadHeapLocal::new_unchecked(theap) })
 }
 
@@ -1443,7 +1436,7 @@ unsafe fn mi_block_ptr_set_guarded(
     let block_size = unsafe { mi_page_block_size(page) };
     // SAFETY: allocator initialization keeps this nonzero OS-page configuration
     // frozen and readable for the guarded allocation operation.
-    let os_page_size = unsafe { _mi_os_page_size_typed().get() };
+    let os_page_size = _mi_os_page_size_typed().get();
     crate::internal::mi_assert_internal!(
         block_size >= obj_size + os_page_size + size_of::<mi_block_t>()
     );
@@ -1532,7 +1525,7 @@ pub(crate) unsafe extern "C" fn _mi_theap_malloc_guarded(
 
     // SAFETY: allocator initialization keeps this nonzero OS-page configuration
     // frozen and readable for guarded allocation.
-    let os_page_size = unsafe { _mi_os_page_size_typed().get() };
+    let os_page_size = _mi_os_page_size_typed().get();
     let precise = mi_option_is_enabled(mi_option_t::mi_option_guarded_precise);
     let obj_size = if precise {
         size

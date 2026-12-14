@@ -403,7 +403,7 @@ unsafe fn mi_arena_try_purge(arena: ArenaPtr, now: mi_msecs_t, force: bool) -> c
     };
     let mut any_purged = false;
     // SAFETY: OS purge configuration is initialized and stable during arena collection.
-    let minslices = mi_slice_count_of_size(unsafe { _mi_os_minimal_purge_size() });
+    let minslices = mi_slice_count_of_size(_mi_os_minimal_purge_size());
     // SAFETY: the initialized purge bitmap belongs to this live arena; visitation is synchronous,
     // and `any_purged`, arena backing, and callback state remain valid throughout.
     unsafe {
@@ -462,8 +462,11 @@ unsafe fn mi_arenas_try_purge(
     let Some(_fork_gate) = crate::atomic::ForkGateGuard::try_enter() else {
         return;
     };
-    static PURGE_GUARD: mi_atomic_guard_t = AtomicUsize::new(0);
-    crate::atomic::mi_atomic_guard!(ptr::addr_of!(PURGE_GUARD).cast_mut(), {
+    static PURGE_GUARD: crate::atomic::AtomicTryLock = crate::atomic::AtomicTryLock::new();
+    let Some(_purge_guard) = PURGE_GUARD.try_lock() else {
+        return;
+    };
+    {
         if arenas_expire > now && arenas_expire != i64::MAX {
             // SAFETY: the subprocess expiration field stays live; the purge guard serializes this
             // policy update and release publishes the shortened delay.
@@ -529,7 +532,7 @@ unsafe fn mi_arenas_try_purge(
                 .store(0, crate::core_types::MemoryOrder::Release)
             };
         }
-    });
+    }
 }
 
 /// # Safety

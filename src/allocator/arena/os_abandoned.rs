@@ -7,8 +7,8 @@
 use super::*;
 
 #[inline(always)]
-unsafe fn lock(heap: HeapPtr) -> *mut crate::atomic::mi_lock_t {
-    unsafe { ptr::addr_of_mut!((*heap.as_ptr()).os_abandoned_pages_lock) }
+unsafe fn lock<'a>(heap: HeapPtr) -> &'a crate::atomic::AllocLock {
+    unsafe { heap.os_abandoned_pages_lock() }
 }
 
 #[inline(always)]
@@ -53,7 +53,7 @@ unsafe fn set_page_prev(page: PagePtr, prev: Option<PagePtr>) {
 /// page whose list links are currently clear.
 pub(super) unsafe fn push_front(heap: HeapPtr, page: PagePtr) {
     unsafe {
-        mi_lock_acquire(lock(heap));
+        let _guard = lock(heap).lock();
         let first = head(heap);
         set_page_prev(page, None);
         set_page_next(page, first);
@@ -61,7 +61,6 @@ pub(super) unsafe fn push_front(heap: HeapPtr, page: PagePtr) {
             set_page_prev(first, Some(page));
         }
         set_head(heap, Some(page));
-        mi_lock_release(lock(heap));
     }
 }
 
@@ -70,7 +69,7 @@ pub(super) unsafe fn push_front(heap: HeapPtr, page: PagePtr) {
 /// heap's OS abandoned-page list or have already-clear list links.
 pub(super) unsafe fn remove(heap: HeapPtr, page: PagePtr) {
     unsafe {
-        mi_lock_acquire(lock(heap));
+        let _guard = lock(heap).lock();
         let prev = page_prev(page);
         let next = page_next(page);
         if let Some(prev) = prev {
@@ -84,7 +83,6 @@ pub(super) unsafe fn remove(heap: HeapPtr, page: PagePtr) {
         }
         set_page_next(page, None);
         set_page_prev(page, None);
-        mi_lock_release(lock(heap));
     }
 }
 
@@ -93,10 +91,8 @@ pub(super) unsafe fn remove(heap: HeapPtr, page: PagePtr) {
 /// the list head after acquiring and releasing the heap abandoned-page lock.
 pub(super) unsafe fn first_snapshot(heap: HeapPtr) -> Option<PagePtr> {
     unsafe {
-        mi_lock_acquire(lock(heap));
-        let page = head(heap);
-        mi_lock_release(lock(heap));
-        page
+        let _guard = lock(heap).lock();
+        head(heap)
     }
 }
 
@@ -104,10 +100,8 @@ pub(super) unsafe fn first_snapshot(heap: HeapPtr) -> Option<PagePtr> {
 /// `heap` must wrap valid heap metadata.
 pub(super) unsafe fn is_empty(heap: HeapPtr) -> bool {
     unsafe {
-        mi_lock_acquire(lock(heap));
-        let empty = head(heap).is_none();
-        mi_lock_release(lock(heap));
-        empty
+        let _guard = lock(heap).lock();
+        head(heap).is_none()
     }
 }
 
@@ -116,7 +110,7 @@ pub(super) unsafe fn is_empty(heap: HeapPtr) -> bool {
 /// opaque address identity and is never dereferenced.
 pub(super) unsafe fn contains(heap: HeapPtr, target: PagePtr) -> bool {
     unsafe {
-        mi_lock_acquire(lock(heap));
+        let _guard = lock(heap).lock();
         let mut cur = head(heap);
         let mut found = false;
         while let Some(page) = cur {
@@ -126,7 +120,6 @@ pub(super) unsafe fn contains(heap: HeapPtr, target: PagePtr) -> bool {
             }
             cur = page_next(page);
         }
-        mi_lock_release(lock(heap));
         found
     }
 }

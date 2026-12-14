@@ -209,14 +209,14 @@ unsafe fn mi_heap_ensure_arena_pages(
     if arena_pages.is_null() {
         // SAFETY: the caller keeps this heap's initialized arena-pages lock live;
         // holding it serializes table allocation and publication.
-        let _lock = unsafe { MiLockGuard::acquire(heap.ptr().arena_pages_lock()) };
+        let _lock = unsafe { heap.ptr().arena_pages_lock() }.lock();
         // SAFETY: under the live heap lock, recheck the matching atomic table
         // cell after acquiring prior publication.
         arena_pages = unsafe { mi_heap_arena_pages(heap, arena) };
         if arena_pages.is_null() {
             // SAFETY: the caller keeps the initialized heap identity stable;
             // this predicate only compares it with the live main heap.
-            if unsafe { _mi_is_heap_main(heap_raw) } {
+            if _mi_is_heap_main(heap_raw) {
                 // SAFETY: the live main arena owns an initialized embedded page
                 // table; lock ownership excludes concurrent publication.
                 arena_pages =
@@ -246,7 +246,7 @@ unsafe fn mi_heap_ensure_arena_pages(
     }
     // SAFETY: the live heap identity remains stable; main heaps must always use
     // their non-null embedded table after locked initialization.
-    if unsafe { _mi_is_heap_main(heap_raw) } {
+    if _mi_is_heap_main(heap_raw) {
         crate::internal::mi_assert!(!arena_pages.is_null());
     }
     arena_pages

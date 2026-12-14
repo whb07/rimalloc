@@ -3,7 +3,6 @@
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_long};
 use core::ptr;
-use core::ptr::{NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 
 use crate::allocator::arena::{MI_ARENA_BCHUNK_BITS, MI_ARENA_SLICE_SIZE};
@@ -11,9 +10,8 @@ use crate::allocator::init::_mi_preloading;
 use crate::allocator::page::MI_MAX_ALLOC_SIZE;
 use crate::internal::cstr;
 use crate::internal::MI_GUARDED;
-use crate::internal::atomic::{mi_lock_s, mi_lock_t};
+use crate::internal::atomic::AllocLock;
 use crate::internal::bits::{MI_GiB, MI_KiB, MI_MiB, MI_SIZE_BITS};
-use crate::types::{MiLockGuard, MiLockPtr};
 use crate::types::{mi_option_desc_t, mi_option_init_t};
 
 use super::diagnostics::_mi_warning_message_fmt;
@@ -83,10 +81,10 @@ static OPTION_INITS: [AtomicU8; MI_OPTION_COUNT] =
 
 struct LockedOptions(UnsafeCell<[mi_option_desc_t; MI_OPTION_COUNT]>);
 
-// SAFETY: every mutable table access is serialized by `options_lock`.
+// SAFETY: every mutable table access is serialized by `OPTIONS_LOCK`.
 unsafe impl Sync for LockedOptions {}
 
-static mut options_lock: mi_lock_t = mi_lock_s::new();
+static OPTIONS_LOCK: AllocLock = AllocLock::new();
 static OPTIONS: LockedOptions = LockedOptions(UnsafeCell::new(OPTION_DEFAULTS));
 
 /// Compile-time option defaults, indexed by `mi_option_t`.
@@ -305,11 +303,9 @@ const OPTION_DEFAULTS: [mi_option_desc_t; MI_OPTION_COUNT] = [
 
 #[inline]
 fn with_options_table<R>(f: impl FnOnce(&mut [mi_option_desc_t; MI_OPTION_COUNT]) -> R) -> R {
-    unsafe {
-        let lock = MiLockPtr::from_nonnull(NonNull::new_unchecked(addr_of_mut!(options_lock)));
-        let _lock = MiLockGuard::acquire(lock);
-        f(&mut *OPTIONS.0.get())
-    }
+    let _lock = OPTIONS_LOCK.lock();
+    // SAFETY: `OPTIONS_LOCK` serializes all mutable access to `OPTIONS`.
+    f(unsafe { &mut *OPTIONS.0.get() })
 }
 
 #[inline]

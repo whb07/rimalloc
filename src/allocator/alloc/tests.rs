@@ -5,11 +5,7 @@ use crate::internal::mi_theap_is_initialized;
 type Entry = unsafe fn(usize) -> *mut c_void;
 
 fn empty() -> *mut mi_theap_t {
-    ptr::addr_of_mut!(_mi_theap_empty)
-}
-
-fn empty_wrong() -> *mut mi_theap_t {
-    ptr::addr_of_mut!(_mi_theap_empty_wrong)
+    ptr::addr_of!(_mi_theap_empty).cast_mut()
 }
 
 // Every small entry point on the inline fast path. On a fresh thread both the default heap and
@@ -107,24 +103,10 @@ fn first_alloc_on_fresh_thread(entry: Entry, zeroed: bool) -> Option<&'static st
 )]
 fn first_small_allocation_on_a_thread_resolves_the_empty_sentinel() {
     let empty_before = sentinel_state(empty());
-    let wrong_before = sentinel_state(empty_wrong());
     for (name, entry, zeroed) in SMALL_ENTRIES {
         assert_eq!(first_alloc_on_fresh_thread(entry, zeroed), None, "{name}");
     }
     assert_eq!(sentinel_state(empty()), empty_before);
-    assert_eq!(sentinel_state(empty_wrong()), wrong_before);
-}
-
-#[test]
-fn small_allocation_from_the_wrong_thread_sentinel_returns_null() {
-    let before = sentinel_state(empty_wrong());
-    let entries: [unsafe fn(*mut mi_theap_t, usize) -> *mut c_void; 1] =
-        [|t, n| unsafe { mi_theap_malloc(t, n) }];
-    for entry in entries {
-        // SAFETY: the wrong-thread sentinel is a supported input; it resolves to no heap.
-        assert!(unsafe { entry(empty_wrong(), 64) }.is_null());
-    }
-    assert_eq!(sentinel_state(empty_wrong()), before);
 }
 
 // The no-OS backend has no `errno`.
@@ -149,7 +131,7 @@ fn realloc_of_an_unallocatable_size_sets_enomem_and_keeps_the_block() {
 #[test]
 fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
     unsafe { crate::allocator::init::mi_process_init() };
-    let os_page = unsafe { crate::os::_mi_os_page_size() };
+    let os_page = crate::os::_mi_os_page_size();
     assert!(os_page >= 4096 && os_page.is_power_of_two());
     let mut prev = 0usize;
     for req in [

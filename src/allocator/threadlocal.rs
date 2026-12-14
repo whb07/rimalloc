@@ -7,9 +7,7 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
-#[cfg(mi_os_process)]
-use crate::atomic::mi_lock_done;
-use crate::atomic::{mi_lock_acquire, mi_lock_init, mi_lock_release, mi_lock_t};
+use crate::atomic::AllocLock;
 use crate::bitmap::{
     MI_BCHUNK_SIZE, mi_bitmap_init, mi_bitmap_max_bits, mi_bitmap_set, mi_bitmap_size, mi_bitmap_t,
     mi_bitmap_try_find_and_claim, mi_bitmap_unsafe_setN,
@@ -99,8 +97,7 @@ fn thread_locals_empty_ptr() -> *mut mi_thread_locals_t {
     ptr::from_ref(&mi_thread_locals_empty.0).cast_mut()
 }
 
-static mut mi_thread_locals_lock: mi_lock_t = mi_lock_t::new();
-static mi_thread_locals_initialized: AtomicBool = AtomicBool::new(false);
+static THREAD_LOCALS_LOCK: AllocLock = AllocLock::new();
 static mi_thread_locals_free: AtomicPtr<mi_bitmap_t> = AtomicPtr::new(ptr::null_mut());
 static mi_thread_locals_version: AtomicUsize = AtomicUsize::new(0);
 static mi_thread_locals_ever_used: AtomicBool = AtomicBool::new(false);
@@ -405,38 +402,18 @@ fn mi_thread_local_create_expand() -> bool {
     true
 }
 
-#[inline(never)]
-pub extern "C" fn _mi_thread_locals_init() {
-    if mi_thread_locals_initialized
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        unsafe {
-            mi_lock_init(ptr::addr_of_mut!(mi_thread_locals_lock));
-        }
-        mi_thread_locals_free.store(ptr::null_mut(), Ordering::Relaxed);
-        mi_thread_locals_version.store(0, Ordering::Relaxed);
-    }
-}
-
 #[cfg(mi_os_process)]
 #[inline(never)]
 pub extern "C" fn _mi_thread_locals_done() {
     if mi_thread_locals_free.load(Ordering::Acquire).is_null() {
         return;
     }
-    unsafe {
-        mi_lock_acquire(ptr::addr_of_mut!(mi_thread_locals_lock));
-    }
+    let _guard = THREAD_LOCALS_LOCK.lock();
     let slots = mi_thread_locals_free.swap(ptr::null_mut(), Ordering::AcqRel);
     if !slots.is_null() {
         unsafe {
             mi_free(slots.cast());
         }
-    }
-    unsafe {
-        mi_lock_release(ptr::addr_of_mut!(mi_thread_locals_lock));
-        mi_lock_done(ptr::addr_of_mut!(mi_thread_locals_lock));
     }
 }
 
@@ -499,16 +476,10 @@ pub extern "C" fn _mi_thread_locals_thread_done() {
 }
 
 pub extern "C" fn _mi_thread_local_create() -> mi_thread_local_t {
-    _mi_thread_locals_init();
-    unsafe {
-        mi_lock_acquire(ptr::addr_of_mut!(mi_thread_locals_lock));
-    }
+    let _guard = THREAD_LOCALS_LOCK.lock();
     let mut key = mi_thread_local_claim();
     if key == 0 && mi_thread_local_create_expand() {
         key = mi_thread_local_claim();
-    }
-    unsafe {
-        mi_lock_release(ptr::addr_of_mut!(mi_thread_locals_lock));
     }
     key
 }
@@ -519,17 +490,12 @@ pub extern "C" fn _mi_thread_local_free(key: mi_thread_local_t) {
         return;
     }
     let idx = mi_key_index(key);
-    unsafe {
-        mi_lock_acquire(ptr::addr_of_mut!(mi_thread_locals_lock));
-    }
+    let _guard = THREAD_LOCALS_LOCK.lock();
     let slots = mi_thread_locals_free.load(Ordering::Acquire);
     if !slots.is_null() && idx.get() < unsafe { mi_bitmap_max_bits(slots) } {
         unsafe {
             mi_bitmap_set(slots, idx.get());
         }
-    }
-    unsafe {
-        mi_lock_release(ptr::addr_of_mut!(mi_thread_locals_lock));
     }
 }
 

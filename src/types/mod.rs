@@ -98,9 +98,8 @@ pub(crate) mod atomic;
 mod heap;
 
 pub(crate) use atomic::{
-    AtomicAbandonedCount, AtomicArenaPage, AtomicGuard, AtomicI64Field, AtomicPtrField,
-    AtomicUsizeField, DetachedRemoteList, MemoryOrder, MiLockGuard, MiLockPtr, OnceGuard,
-    OnceStatePtr, PublishedRemoteHead, RemotePushResult,
+    AtomicAbandonedCount, AtomicArenaPage, AtomicI64Field, AtomicPtrField, AtomicUsizeField,
+    DetachedRemoteList, MemoryOrder, PublishedRemoteHead, RemotePushResult,
 };
 mod padding;
 

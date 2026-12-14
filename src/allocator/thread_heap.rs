@@ -442,7 +442,9 @@ pub unsafe extern "C" fn mi_collect(force: bool) {
 /// `heap` must be null or point to a heap managed by this allocator.
 pub unsafe extern "C" fn mi_heap_collect(heap: *mut mi_heap_t, force: bool) {
     unsafe {
-        mi_theap_collect(crate::allocator::init::_mi_heap_theap(heap), force);
+        if let Some(theap) = crate::allocator::init::_mi_heap_theap(heap) {
+            mi_theap_collect(theap.as_ptr(), force);
+        }
     }
 }
 
@@ -867,10 +869,7 @@ unsafe fn _mi_theap_free_typed(
             let Some(heap_ptr) = (unsafe { theap_ptr.heap() }) else {
                 return false;
             };
-            let lock = unsafe { ptr::NonNull::new_unchecked(heap_ptr.thread_heaps_lock()) };
-            let Some(guard) = (unsafe {
-                crate::types::MiLockGuard::try_acquire(crate::types::MiLockPtr::from_nonnull(lock))
-            }) else {
+            let Some(guard) = (unsafe { heap_ptr.thread_heaps_lock() }).try_lock() else {
                 return false;
             };
             Some(guard)
@@ -884,10 +883,7 @@ unsafe fn _mi_theap_free_typed(
             let Some(tld_ptr) = (unsafe { theap_ptr.tld() }) else {
                 return false;
             };
-            let lock = unsafe { ptr::NonNull::new_unchecked(tld_ptr.thread_heaps_lock()) };
-            let Some(guard) = (unsafe {
-                crate::types::MiLockGuard::try_acquire(crate::types::MiLockPtr::from_nonnull(lock))
-            }) else {
+            let Some(guard) = (unsafe { tld_ptr.thread_heaps_lock() }).try_lock() else {
                 return false;
             };
             (Some(tld_ptr), Some(guard))

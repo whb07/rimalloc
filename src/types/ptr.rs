@@ -4,7 +4,6 @@
 
 use super::atomic::{
     AtomicPageThreadId, AtomicThreadFree, AtomicThreadHeapRefcount, AtomicUsizeField, MemoryOrder,
-    MiLockPtr,
 };
 use super::constants::{
     mi_arena_t, mi_block_t, mi_heap_t, mi_page_queue_t, mi_page_t, mi_subproc_t, mi_theap_t,
@@ -20,7 +19,7 @@ use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 use crate::allocator::stats::mi_stats_t;
-use crate::atomic::mi_lock_t;
+use crate::atomic::AllocLock;
 use crate::internal::memid::mi_memid_t;
 
 macro_rules! define_ptr_wrapper {
@@ -576,25 +575,30 @@ impl HeapPtr {
     }
 
     /// # Safety
-    /// The heap pointer must refer to heap metadata whose lock field is valid.
+    /// The heap pointer must refer to live heap metadata whose lock field stays
+    /// valid for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn thread_heaps_lock(self) -> *mut mi_lock_t {
+    pub(crate) unsafe fn thread_heaps_lock<'a>(self) -> &'a AllocLock {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the heap allocation live and in bounds;
-        // projecting its aligned initialized lock field creates no reference.
-        unsafe { ptr::addr_of_mut!((*raw).theaps_lock) }
+        unsafe { &(*raw).theaps_lock }
     }
 
     /// # Safety
-    /// The heap pointer must refer to heap metadata whose lock field is valid.
+    /// The heap pointer must refer to live heap metadata whose lock field stays
+    /// valid for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn arena_pages_lock(self) -> MiLockPtr {
+    pub(crate) unsafe fn arena_pages_lock<'a>(self) -> &'a AllocLock {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the heap allocation live and in bounds; its
-        // aligned embedded arena-pages lock therefore has a non-null field address.
-        MiLockPtr::from_nonnull(unsafe {
-            NonNull::new_unchecked(ptr::addr_of_mut!((*raw).arena_pages_lock))
-        })
+        unsafe { &(*raw).arena_pages_lock }
+    }
+
+    /// # Safety
+    /// The heap pointer must refer to live heap metadata whose lock field stays
+    /// valid for `'a`.
+    #[inline(always)]
+    pub(crate) unsafe fn os_abandoned_pages_lock<'a>(self) -> &'a AllocLock {
+        let raw = self.as_ptr();
+        unsafe { &(*raw).os_abandoned_pages_lock }
     }
 
     /// # Safety
@@ -818,13 +822,12 @@ impl TldPtr {
     }
 
     /// # Safety
-    /// The TLD pointer must refer to thread-local metadata whose lock field is valid.
+    /// The TLD pointer must refer to live thread-local metadata whose lock
+    /// field stays valid for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn thread_heaps_lock(self) -> *mut mi_lock_t {
+    pub(crate) unsafe fn thread_heaps_lock<'a>(self) -> &'a AllocLock {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the TLD allocation live and in bounds;
-        // projecting its aligned initialized lock field creates no reference.
-        unsafe { ptr::addr_of_mut!((*raw).theaps_lock) }
+        unsafe { &(*raw).theaps_lock }
     }
 
     /// # Safety
@@ -893,15 +896,12 @@ impl SubprocPtr {
     }
 
     /// # Safety
-    /// The subproc pointer must refer to subproc metadata whose lock field is valid.
+    /// The subproc pointer must refer to live subproc metadata whose lock field
+    /// stays valid for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn arena_reserve_lock(self) -> MiLockPtr {
+    pub(crate) unsafe fn arena_reserve_lock<'a>(self) -> &'a AllocLock {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the subprocess live and in bounds; its
-        // aligned embedded reserve lock therefore has a non-null field address.
-        MiLockPtr::from_nonnull(unsafe {
-            NonNull::new_unchecked(ptr::addr_of_mut!((*raw).arena_reserve_lock))
-        })
+        unsafe { &(*raw).arena_reserve_lock }
     }
 
     /// # Safety
@@ -926,15 +926,12 @@ impl SubprocPtr {
     }
 
     /// # Safety
-    /// The subproc pointer must refer to subproc metadata whose lock field is valid.
+    /// The subproc pointer must refer to live subproc metadata whose lock field
+    /// stays valid for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn heaps_lock(self) -> MiLockPtr {
+    pub(crate) unsafe fn heaps_lock<'a>(self) -> &'a AllocLock {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the subprocess live and in bounds; its
-        // aligned embedded heaps lock therefore has a non-null field address.
-        MiLockPtr::from_nonnull(unsafe {
-            NonNull::new_unchecked(ptr::addr_of_mut!((*raw).heaps_lock))
-        })
+        unsafe { &(*raw).heaps_lock }
     }
 
     /// # Safety

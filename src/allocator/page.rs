@@ -10,7 +10,7 @@ use crate::allocator::arena::{
     _mi_arenas_collect, _mi_arenas_page_abandon_internal, _mi_arenas_page_alloc,
     _mi_arenas_page_free_typed, MI_ARENA_SLICE_ALIGN,
 };
-use crate::allocator::init::{_mi_page_empty, _mi_theap_empty_wrong};
+use crate::allocator::init::_mi_page_empty;
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::tracking::{
     MI_TRACK_ENABLED, mi_track_mem_defined, mi_track_mem_noaccess, mi_track_mem_undefined,
@@ -852,8 +852,7 @@ unsafe fn mi_page_extend_free_typed(
             // SAFETY: initialized OS configuration remains stable through this assertion-only page
             // size read.
             crate::internal::mi_assert_internal!(
-                (needed_commit - committed.get())
-                    .is_multiple_of(unsafe { _mi_os_page_size_typed().get() })
+                (needed_commit - committed.get()).is_multiple_of(_mi_os_page_size_typed().get())
             );
             // SAFETY: this coherent commit-and-publication epoch covers a page-backed range derived
             // from the stable slice geometry. OS configuration, current-subprocess accounting, and
@@ -1179,7 +1178,7 @@ pub(crate) unsafe fn mi_page_init_typed(
     let heap = unsafe { _mi_theap_heap(theap) };
     // SAFETY: the returned heap pointer remains live and initialized for this main-heap identity
     // classification, which retains its original position before both page metadata writes.
-    let is_heap_main = unsafe { _mi_is_heap_main(heap) };
+    let is_heap_main = _mi_is_heap_main(heap);
     let page_heap = if is_heap_main { ptr::null_mut() } else { heap };
     // SAFETY: `page_uninit` is the sole capability for this live detached page. Publish the selected
     // heap field before its thread-heap owner, preserving the initialization order exactly.
@@ -2130,9 +2129,6 @@ pub(crate) unsafe fn _mi_theap_or_default_typed(
     // SAFETY: the input contract limits `theap` to null, static allocator sentinels, or live
     // readable allocator metadata, so the initialization probe may read its heap pointer field.
     if !unsafe { mi_theap_is_initialized(theap) } {
-        if ptr::eq(theap, ptr::addr_of_mut!(_mi_theap_empty_wrong)) {
-            return None;
-        }
         crate::allocator::init::mi_thread_init();
         // SAFETY: initialization completed for this thread and its default TLS slot remains stable
         // against concurrent teardown or mutation during this lookup.
@@ -2476,7 +2472,7 @@ mod tests {
             for p in live {
                 crate::allocator::free::mi_free(p);
             }
-            let empty = ptr::addr_of_mut!(crate::allocator::init::_mi_theap_empty);
+            let empty = ptr::addr_of!(crate::allocator::init::_mi_theap_empty).cast_mut();
             let before = (*empty).generic_count;
             let p = _mi_malloc_generic(empty, 8192, 0, ptr::null_mut());
             assert!(!p.is_null());

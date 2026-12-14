@@ -14,7 +14,7 @@ use crate::allocator::options::mi_option_get_clamp;
 use crate::allocator::options::{mi_option_get, mi_option_t};
 use crate::allocator::stats::{__mi_stat_decrease_mt, __mi_stat_increase_mt};
 use crate::allocator::thread_heap::{_mi_theap_collect_abandon, _mi_theap_create, _mi_theap_free};
-use crate::internal::atomic::{mi_lock_acquire, mi_lock_done, mi_lock_init, mi_lock_release};
+use crate::internal::atomic::AllocLock;
 use crate::internal::memid::mi_memid_t;
 use crate::internal::{_mi_meta_free, _mi_meta_zalloc};
 use crate::types::{
@@ -25,9 +25,9 @@ use crate::types::GuardedConfig;
 use crate::types::{mi_theap_t, mi_tld_t};
 
 use super::{
-    _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, mi_heap_main,
-    mi_heap_main_init, mi_is_main_thread_fast, mi_memid_is_static, mi_theap_main_tls_peek,
-    mi_theap_main_tls_set, subproc_main, theap_main, tld_main,
+    MAIN_THREAD_ID, _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, mi_heap_main,
+    mi_heap_main_init, mi_is_main_thread_fast, mi_theap_main_tls_peek, mi_theap_main_tls_set,
+    theap_main, tld_main,
 };
 
 /// # Safety
@@ -236,40 +236,27 @@ unsafe fn options_init_typed(theap: ThreadHeapLocal) {
 }
 
 pub(super) fn tld_main_init() {
-    // SAFETY: mutates the statically allocated main-thread tld during one-time lazy init.
-    // SAFETY: TLD allocation/free and per-thread metadata counters use typed TLD and subproc witnesses.
+    // SAFETY: called strictly once inside `HEAP_MAIN_INIT` before any reader
+    // observes `MAIN_THREAD_ID != 0`.
+    let tid = crate::prim::_mi_prim_thread_id();
     unsafe {
-        if tld_main.thread_id == 0 {
-            tld_main.thread_id = crate::prim::_mi_prim_thread_id();
-            mi_lock_init(ptr::addr_of_mut!(tld_main.theaps_lock));
-        }
+        (*tld_main.as_ptr()).thread_id = tid;
     }
+    MAIN_THREAD_ID.store(tid, Ordering::Release);
 }
 
 pub(super) fn theap_main_init() {
-    // SAFETY: mutates the statically allocated main theap during one-time lazy init.
-    // SAFETY: main thread-heap static metadata is initialized once before publication.
+    // SAFETY: called strictly once inside `HEAP_MAIN_INIT` before publication.
+    let theap = theap_main.as_ptr();
     unsafe {
-        if !mi_memid_is_static(theap_main.memid) {
-            theap_main.memid =
-                crate::types::MemId::<crate::types::StaticMem>::static_mem().into_raw();
-            if crate::prim::RANDOM_BUF_DURING_HEAP_INIT {
-                crate::random::_mi_random_init(ptr::addr_of_mut!(theap_main.random));
-            } else {
-                crate::internal::_mi_random_init_weak(ptr::addr_of_mut!(theap_main.random));
-            }
-            theap_main.cookie =
-                crate::internal::_mi_theap_random_next(ptr::addr_of_mut!(theap_main));
-            // SAFETY: one-time main-heap initialization owns this live static
-            // metadata and its policy fields. Option storage and diagnostics
-            // remain valid and non-unwinding, and no incompatible reentry,
-            // allocation, or teardown can observe it before publication.
-            super::_mi_theap_options_init(ptr::addr_of_mut!(theap_main));
-            // SAFETY: the same unpublished current-thread static remains live
-            // with exclusive guarded/random configuration access, after options
-            // initialization and before any allocator use.
-            super::_mi_theap_guarded_init(ptr::addr_of_mut!(theap_main));
+        if crate::prim::RANDOM_BUF_DURING_HEAP_INIT {
+            crate::random::_mi_random_init(ptr::addr_of_mut!((*theap).random));
+        } else {
+            crate::internal::_mi_random_init_weak(ptr::addr_of_mut!((*theap).random));
         }
+        (*theap).cookie = crate::internal::_mi_theap_random_next(theap);
+        super::_mi_theap_options_init(theap);
+        super::_mi_theap_guarded_init(theap);
     }
 }
 
@@ -278,7 +265,7 @@ fn tld_alloc_non_main() -> *mut mi_tld_t {
     // SAFETY: `subproc_main` is the non-null process-lifetime static subprocess,
     // and `_mi_meta_zalloc` allocates a fresh zeroed TLD block.
     unsafe {
-        let main_subproc = SubprocPtr::new_unchecked(ptr::addr_of_mut!(subproc_main));
+        let main_subproc = SubprocPtr::new_unchecked(super::subproc::main_addr());
         let mut memid = mi_memid_t::default();
         let tld_raw =
             _mi_meta_zalloc(size_of::<mi_tld_t>(), ptr::addr_of_mut!(memid)).cast::<mi_tld_t>();
@@ -291,7 +278,7 @@ fn tld_alloc_non_main() -> *mut mi_tld_t {
         };
         ptr::write(tld.memid_ptr(), memid);
         tld.set_thread_heaps(None);
-        mi_lock_init(tld.thread_heaps_lock());
+        ptr::addr_of_mut!((*tld_raw).theaps_lock).write(AllocLock::new());
         tld.set_subproc(Some(main_subproc));
         tld.set_numa_node(crate::os::_mi_os_numa_node_typed());
         tld.set_thread_id(Some(ThreadId::new_unchecked(
@@ -313,10 +300,8 @@ fn tld_free(tld: *mut mi_tld_t) {
         return;
     }
     // SAFETY: `tld` must point to a valid local `mi_tld_t`.
-    // SAFETY: TLD allocation/free and per-thread metadata counters use typed TLD and subproc witnesses.
     unsafe {
-        mi_lock_done(ptr::addr_of_mut!((*tld).theaps_lock));
-        if !ptr::eq(tld, ptr::addr_of_mut!(tld_main)) {
+        if !ptr::eq(tld, tld_main.as_ptr()) {
             _mi_meta_free(tld.cast::<c_void>(), size_of::<mi_tld_t>(), (*tld).memid);
         }
     }
@@ -410,7 +395,7 @@ pub(super) fn init_default() -> *mut mi_theap_t {
     let mut static_theap = ptr::null_mut();
     if mi_is_main_thread_fast() {
         mi_heap_main_init();
-        static_theap = ptr::addr_of_mut!(theap_main);
+        static_theap = theap_main.as_ptr();
     }
     // SAFETY: null, or the static, which is always readable and whose heap
     // pointer is only ever cleared, atomically.
@@ -479,7 +464,7 @@ unsafe fn theaps_done(tld: TldPtr) {
     // before callback-capable abandonment; abandonment preserves list links
     // while draining the current node's pages.
     unsafe {
-        mi_lock_acquire(tld.thread_heaps_lock());
+        let _guard = tld.thread_heaps_lock().lock();
         let mut theap = tld
             .thread_heaps()
             .map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr);
@@ -489,7 +474,6 @@ unsafe fn theaps_done(tld: TldPtr) {
             crate::internal::mi_assert_internal!((*theap).page_count == 0);
             theap = next;
         }
-        mi_lock_release(tld.thread_heaps_lock());
     }
 
     loop {
@@ -500,7 +484,7 @@ unsafe fn theaps_done(tld: TldPtr) {
         // list lock is acquired by the callee (`true`) and this TLD list lock is
         // already held (`false`). No current-node access follows the call.
         unsafe {
-            mi_lock_acquire(tld.thread_heaps_lock());
+            let _guard = tld.thread_heaps_lock().lock();
             let mut theap = tld
                 .thread_heaps()
                 .map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr);
@@ -512,7 +496,6 @@ unsafe fn theaps_done(tld: TldPtr) {
                 }
                 theap = next;
             }
-            mi_lock_release(tld.thread_heaps_lock());
         }
 
         if !all_freed {

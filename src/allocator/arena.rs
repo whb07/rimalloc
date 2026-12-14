@@ -3,7 +3,7 @@
 use core::ffi::{c_int, c_long, c_void};
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::allocator::options::{
     mi_option_get, mi_option_get_size, mi_option_is_enabled, mi_option_t,
@@ -15,7 +15,6 @@ use crate::allocator::page::{
 };
 use crate::allocator::page_map::{_mi_page_map_register, _mi_page_map_unregister};
 use crate::allocator::tracking::{mi_track_mem_defined, mi_track_mem_undefined};
-use crate::atomic::{mi_atomic_guard_t, mi_lock_acquire, mi_lock_release};
 use crate::bitmap::{
     _mi_bitmap_forall_setc_rangesn, MI_BCHUNK_BITS, MI_BCHUNK_SIZE, MI_BITMAP_MAX_BIT_COUNT,
     mi_bbitmap_init, mi_bbitmap_is_clearN, mi_bbitmap_setN, mi_bbitmap_size, mi_bbitmap_t,
@@ -27,9 +26,9 @@ use crate::bitmap::{
 };
 use crate::bits::{MI_INTPTR_BITS, MI_MiB};
 use crate::core_types::{
-    ArenaIndex, ArenaPtr, BorrowedHeap, Errno, HeapPtr,
-    MiLockGuard, OsMemPtr, OwnedHeap, PagePtr, SliceCount, SliceIndex, SubprocPtr,
-    ThreadLocalClaimCallback};
+    ArenaIndex, ArenaPtr, BorrowedHeap, Errno, HeapPtr, OsMemPtr, OwnedHeap, PagePtr, SliceCount,
+    SliceIndex, SubprocPtr, ThreadLocalClaimCallback,
+};
 #[cfg(mi_os_process)]
 use crate::internal::memid::mi_memid_is_os;
 use crate::internal::memid::mi_memid_t;
@@ -463,7 +462,7 @@ unsafe fn mi_arena_try_alloc_at(
     };
     let mut first_use_of_committed = 0usize;
     if already_committed > 0
-        && unsafe { _mi_os_has_overcommit() }
+        && _mi_os_has_overcommit()
         && !unsafe { (*arena).memid.is_pinned }
     {
         if !initially_zero {
@@ -945,7 +944,7 @@ unsafe fn mi_arenas_try_alloc(
     {
         // SAFETY: the live subprocess owns this initialized reserve lock; the guard serializes
         // registry growth and releases the same lock at scope exit.
-        let _lock = unsafe { MiLockGuard::acquire(subproc.arena_reserve_lock()) };
+        let _lock = unsafe { subproc.arena_reserve_lock() }.lock();
         // SAFETY: the held reserve lock stabilizes registry growth while the live subprocess count
         // is compared with the pre-lock snapshot.
         if arena_count == unsafe { mi_arenas_get_count_typed(subproc) } {
@@ -1434,7 +1433,7 @@ unsafe fn mi_page_block_start(block_size: crate::core_types::BlockSize, os_align
         return MI_PAGE_ALIGN;
     }
     // SAFETY: allocator OS page configuration is initialized before fresh pages are laid out.
-    let os_page_size = unsafe { crate::os::_mi_os_page_size_typed().get() };
+    let os_page_size = crate::os::_mi_os_page_size_typed().get();
     if block_size != 0
         && block_size.is_multiple_of(os_page_size)
         && (os_page_size <= MI_PAGE_ALIGN / 4
@@ -1770,7 +1769,7 @@ unsafe fn mi_arenas_page_regular_alloc(
     let commit = slice_count_usize <= mi_slice_count_of_size(MI_PAGE_MIN_COMMIT_SIZE)
         // SAFETY: allocator OS configuration remains initialized and stable for
         // this policy read during fresh-page selection.
-        || (commit_on_demand == 2 && unsafe { _mi_os_has_overcommit() })
+        || (commit_on_demand == 2 && _mi_os_has_overcommit())
         || commit_on_demand == 0;
     // SAFETY: the regular-allocation contract keeps the current thread heap,
     // backing transaction, page map, and callbacks live; zero alignment selects

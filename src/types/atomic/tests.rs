@@ -7,7 +7,7 @@ use crate::types::{mi_block_t, mi_page_t};
 use core::{
     ffi::c_void,
     mem::MaybeUninit,
-    ptr::{self, NonNull},
+    ptr,
     sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize},
 };
 
@@ -311,50 +311,50 @@ fn atomic_thread_heap_refcount_uses_acq_rel_operations() {
 }
 
 #[test]
-fn atomic_guard_acquires_once_and_releases_on_drop() {
-    let atomic = AtomicUsize::new(0);
-    let field =
-        AtomicUsizeField::from_raw((&atomic as *const AtomicUsize).cast_mut().cast::<usize>());
+fn atomic_try_lock_acquires_once_and_releases_on_drop() {
+    let lock = crate::atomic::AtomicTryLock::new();
+    let guard = lock.try_lock().expect("first acquire succeeds");
+    assert!(lock.try_lock().is_none());
 
-    unsafe {
-        let guard = AtomicGuard::try_acquire(field).expect("first acquire succeeds");
-        assert_eq!(atomic.load(Ordering::Acquire), 1);
-        assert!(AtomicGuard::try_acquire(field).is_none());
-
-        drop(guard);
-        assert_eq!(atomic.load(Ordering::Acquire), 0);
-        assert!(AtomicGuard::try_acquire(field).is_some());
-    }
+    drop(guard);
+    assert!(lock.try_lock().is_some());
 }
 
 #[test]
-fn once_guard_enters_once_and_releases_on_drop() {
-    let mut once = crate::atomic::mi_atomic_once_t::new();
-    let state = OnceStatePtr::from_raw(ptr::addr_of_mut!(once).cast::<usize>());
+fn reentrant_once_runs_once_and_permits_same_thread_reentrancy() {
+    let once = crate::atomic::ReentrantOnce::new();
+    let mut runs = 0usize;
+    assert!(!once.is_done());
 
-    unsafe {
-        let guard = OnceGuard::try_enter(state).expect("first enter succeeds");
-        assert!(once.tid.load(Ordering::Acquire) > 1);
-        assert!(OnceGuard::try_enter(state).is_none());
+    once.call_once(|| {
+        runs += 1;
+        // Same-thread reentrant call must return immediately without deadlocking.
+        once.call_once(|| {
+            runs += 100;
+        });
+    });
 
-        drop(guard);
-        assert_eq!(once.tid.load(Ordering::Acquire), 1);
-        assert!(OnceGuard::try_enter(state).is_none());
-    }
+    assert!(once.is_done());
+    assert_eq!(runs, 1);
+    once.call_once(|| {
+        runs += 10;
+    });
+    assert_eq!(runs, 1);
 }
 
 #[test]
-fn mi_lock_guard_acquires_and_releases_on_drop() {
-    let mut lock = crate::atomic::mi_lock_t::new();
-    let lock_ptr =
-        MiLockPtr::from_nonnull(unsafe { NonNull::new_unchecked(ptr::addr_of_mut!(lock)) });
+fn alloc_lock_and_mutex_acquire_and_release_on_drop() {
+    let lock = crate::atomic::AllocLock::new();
+    let guard = lock.lock();
+    assert!(lock.try_lock().is_none());
+    drop(guard);
+    let guard = lock.try_lock().expect("lock released on drop");
+    drop(guard);
 
-    unsafe {
-        let guard = MiLockGuard::acquire(lock_ptr);
-        assert!(!crate::atomic::mi_lock_try_acquire(lock_ptr.as_ptr()));
-
-        drop(guard);
-        assert!(crate::atomic::mi_lock_try_acquire(lock_ptr.as_ptr()));
-        crate::atomic::mi_lock_release(lock_ptr.as_ptr());
+    let mutex = crate::atomic::AllocMutex::new(41usize);
+    {
+        let mut value = mutex.lock();
+        *value += 1;
     }
+    assert_eq!(*mutex.lock(), 42);
 }

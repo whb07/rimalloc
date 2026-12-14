@@ -6,7 +6,6 @@
 
 use core::ptr;
 
-use crate::atomic::{mi_lock_acquire, mi_lock_release};
 use crate::core_types::{HeapPtr, ThreadHeapPtr, TldPtr};
 
 #[inline(always)]
@@ -62,7 +61,7 @@ unsafe fn set_tld_prev(theap: ThreadHeapPtr, prev: Option<ThreadHeapPtr>) {
 /// with clear TLD-list links.
 pub(super) unsafe fn push_tld_front(tld: TldPtr, theap: ThreadHeapPtr) -> Option<ThreadHeapPtr> {
     unsafe {
-        mi_lock_acquire(tld.thread_heaps_lock());
+        let _guard = tld.thread_heaps_lock().lock();
         let first = tld.thread_heaps();
         set_tld_prev(theap, None);
         set_tld_next(theap, first);
@@ -70,7 +69,6 @@ pub(super) unsafe fn push_tld_front(tld: TldPtr, theap: ThreadHeapPtr) -> Option
             set_tld_prev(first, Some(theap));
         }
         tld.set_thread_heaps(Some(theap));
-        mi_lock_release(tld.thread_heaps_lock());
         first
     }
 }
@@ -80,7 +78,7 @@ pub(super) unsafe fn push_tld_front(tld: TldPtr, theap: ThreadHeapPtr) -> Option
 /// with clear heap-list links.
 pub(super) unsafe fn push_heap_front(heap: HeapPtr, theap: ThreadHeapPtr) {
     unsafe {
-        mi_lock_acquire(heap.thread_heaps_lock());
+        let _guard = heap.thread_heaps_lock().lock();
         let first = heap.thread_heaps();
         set_heap_prev(theap, None);
         set_heap_next(theap, first);
@@ -88,7 +86,6 @@ pub(super) unsafe fn push_heap_front(heap: HeapPtr, theap: ThreadHeapPtr) {
             set_heap_prev(first, Some(theap));
         }
         heap.set_thread_heaps(Some(theap));
-        mi_lock_release(heap.thread_heaps_lock());
     }
 }
 

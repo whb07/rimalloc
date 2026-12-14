@@ -108,7 +108,7 @@ unsafe fn mmap(
         unsafe { *is_large = false };
     }
     let mut flags = sys::MAP_PRIVATE | sys::MAP_ANONYMOUS;
-    if unsafe { _mi_os_has_overcommit() } {
+    if _mi_os_has_overcommit() {
         flags |= sys::MAP_NORESERVE;
     }
     if allow_large

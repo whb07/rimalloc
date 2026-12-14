@@ -285,8 +285,9 @@ impl SamePageBlocks {
                 // Disable guarded sampling on this fixture's private thread heap so
                 // filling a full 4096-block page never diverts a sampled block onto
                 // a separate guarded page mid-fill.
-                let theap = crate::allocator::init::_mi_heap_theap(heap);
-                assert!(!theap.is_null(), "heap has a thread heap");
+                let theap = crate::allocator::init::_mi_heap_theap(heap)
+                    .expect("heap has a thread heap")
+                    .as_ptr();
                 (*theap).guarded_sample_rate = 0;
                 (*theap).guarded_sample_count = 0;
             }

@@ -387,7 +387,7 @@ pub(crate) unsafe fn mi_page_usable_size_of_typed(
 ) -> crate::core_types::UsableSize {
     if is_guarded {
         let bsize = unsafe { mi_page_block_size(page) };
-        let os_page_size = unsafe { _mi_os_page_size_typed().get() };
+        let os_page_size = _mi_os_page_size_typed().get();
         return crate::core_types::UsableSize::new(bsize)
             .checked_sub(os_page_size)
             .unwrap_or_else(|_| crate::core_types::UsableSize::new(0));
@@ -634,7 +634,7 @@ unsafe fn mi_block_unguard(
     });
 
     let bsize = unsafe { mi_page_block_size(page_raw) };
-    let psize = unsafe { _mi_os_page_size_typed().get() };
+    let psize = _mi_os_page_size_typed().get();
     crate::internal::mi_assert_internal!(bsize > psize);
     crate::internal::mi_assert_internal!(unsafe { !(*page_raw).memid.is_pinned });
 

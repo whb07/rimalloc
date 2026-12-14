@@ -56,9 +56,9 @@ pub(super) fn mi_arena_info_slices_needed(
 ///
 /// # Safety
 /// The OS memory configuration must be initialized.
-pub(crate) unsafe fn mi_arena_max_slice_count() -> usize {
-    let os_page_size = unsafe { crate::os::_mi_os_page_size_typed() };
-    let secure_guard_size = unsafe { crate::os::_mi_os_secure_guard_page_size() };
+pub(crate) fn mi_arena_max_slice_count() -> usize {
+    let os_page_size = crate::os::_mi_os_page_size_typed();
+    let secure_guard_size = crate::os::_mi_os_secure_guard_page_size();
     let mut slice_count = MI_BITMAP_MAX_BIT_COUNT;
     while slice_count > MI_BCHUNK_BITS {
         let Some(typed) = crate::types::SliceCount::from_usize(slice_count) else {
@@ -342,12 +342,8 @@ pub(super) unsafe fn mi_arena_initialize(
         return ptr::null_mut();
     }
 
-    // SAFETY: arena initialization runs after OS configuration initialization;
-    // these snapshots remain stable while the metadata layout is calculated.
-    let os_page_size = unsafe { crate::os::_mi_os_page_size_typed() };
-    // SAFETY: the same initialized OS configuration supplies the secure guard
-    // contribution for this one layout calculation.
-    let secure_guard_size = unsafe { crate::os::_mi_os_secure_guard_page_size() };
+    let os_page_size = crate::os::_mi_os_page_size_typed();
+    let secure_guard_size = crate::os::_mi_os_secure_guard_page_size();
     let (info_slices, bitmap_base) =
         mi_arena_info_slices_needed(slice_count, os_page_size, secure_guard_size);
     if slice_count_usize < info_slices + 1 {

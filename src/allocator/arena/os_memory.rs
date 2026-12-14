@@ -163,7 +163,7 @@ pub(super) unsafe fn mi_arena_reserve(
 
     // SAFETY: allocator OS configuration is initialized and stable while the
     // reserve policy snapshots virtual-reservation support.
-    if !unsafe { _mi_os_has_virtual_reserve() } {
+    if !_mi_os_has_virtual_reserve() {
         arena_reserve /= 4;
     }
     arena_reserve = _mi_align_up(arena_reserve, MI_ARENA_SLICE_SIZE);
@@ -195,7 +195,7 @@ pub(super) unsafe fn mi_arena_reserve(
     }
 
     // SAFETY: arenas are reserved after the OS configuration is initialized.
-    let max_reserve = mi_size_of_slices(unsafe { mi_arena_max_slice_count() });
+    let max_reserve = mi_size_of_slices(mi_arena_max_slice_count());
     if arena_reserve < min_reserve {
         arena_reserve = min_reserve;
     } else if arena_reserve > max_reserve {
@@ -207,7 +207,7 @@ pub(super) unsafe fn mi_arena_reserve(
 
     // SAFETY: allocator OS configuration remains initialized while eager-commit
     // policy snapshots overcommit support.
-    let overcommit = unsafe { _mi_os_has_overcommit() };
+    let overcommit = _mi_os_has_overcommit();
     let arena_commit = mi_arena_eager_commit();
 
     let adjust = overcommit && arena_commit;
@@ -313,7 +313,7 @@ unsafe fn mi_reserve_os_memory_ex2(
     };
     // SAFETY: `mi_reserve_os_memory` initializes the process, and with it the OS configuration.
     if size < crate::prim::arena_min_size()
-        || size > mi_size_of_slices(unsafe { mi_arena_max_slice_count() })
+        || size > mi_size_of_slices(mi_arena_max_slice_count())
     {
         return ENOMEM;
     }
@@ -379,7 +379,7 @@ pub(crate) fn mi_arena_eager_commit() -> bool {
     match mi_option_get(mi_option_t::mi_option_arena_eager_commit) {
         2 => {
             // SAFETY: reads one initialized boolean of the OS configuration.
-            let overcommit = unsafe { _mi_os_has_overcommit() };
+            let overcommit = _mi_os_has_overcommit();
             overcommit || mi_option_is_enabled(mi_option_t::mi_option_allow_large_os_pages)
         }
         1 => true,
@@ -448,7 +448,7 @@ unsafe fn mi_manage_os_memory_ex2(
     let slice_count =
         crate::internal::_mi_align_down(size / MI_ARENA_SLICE_SIZE, slice_granularity);
     // SAFETY: memory is managed after the OS configuration is initialized.
-    if slice_count > unsafe { mi_arena_max_slice_count() } {
+    if slice_count > mi_arena_max_slice_count() {
         crate::allocator::options::_mi_warning_message_fmt(format_args!(
             "cannot use OS memory since it is too large for one arena (size {} MiB)\n",
             size / crate::internal::bits::MI_MiB

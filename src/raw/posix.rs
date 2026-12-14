@@ -65,7 +65,7 @@ pub unsafe extern "C" fn mi_valloc(size: usize) -> *mut c_void {
 /// mimalloc-compatible free APIs.
 #[cfg(mi_export_libc_aliases)]
 pub unsafe extern "C" fn mi_pvalloc(size: usize) -> *mut c_void {
-    let psize = unsafe { crate::os::_mi_os_page_size_typed().get() };
+    let psize = crate::os::_mi_os_page_size_typed().get();
     if size >= usize::MAX - psize {
         crate::prim::mi_set_errno(ENOMEM);
         return ptr::null_mut();

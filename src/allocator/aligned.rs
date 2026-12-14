@@ -78,8 +78,7 @@ fn mi_malloc_is_naturally_aligned(
         || (alignment == MI_PAGE_OSPAGE_BLOCK_ALIGN2
             && bsize.is_multiple_of(MI_PAGE_OSPAGE_BLOCK_ALIGN2))
         || (alignment <= crate::types::MI_PAGE_ALIGN / 4 && {
-            // SAFETY: OS page size is readable atomically or initialized prior to allocation.
-            let os_page_size = unsafe { crate::os::_mi_os_page_size_typed().get() };
+            let os_page_size = crate::os::_mi_os_page_size_typed().get();
             alignment == os_page_size && bsize.is_multiple_of(os_page_size)
         });
     if ok {
@@ -406,9 +405,18 @@ pub unsafe extern "C" fn mi_heap_zalloc_aligned(
     let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
         return core::ptr::null_mut();
     };
-    let theap = unsafe { _mi_heap_theap(heap.ptr().as_ptr()) };
+    let Some(theap) = (unsafe { _mi_heap_theap(heap.ptr().as_ptr()) }) else {
+        return core::ptr::null_mut();
+    };
     unsafe {
-        mi_theap_malloc_zero_aligned_at(theap, size, alignment, 0, true, core::ptr::null_mut())
+        mi_theap_malloc_zero_aligned_at(
+            theap.as_ptr(),
+            size,
+            alignment,
+            0,
+            true,
+            core::ptr::null_mut(),
+        )
     }
 }
 
@@ -581,8 +589,10 @@ pub(crate) unsafe fn heap_alloc_aligned_with_usable(
     let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
         return core::ptr::null_mut();
     };
-    let theap = unsafe { _mi_heap_theap(heap.ptr().as_ptr()) };
-    unsafe { mi_theap_malloc_zero_aligned_at(theap, size, alignment, 0, zero, usable) }
+    let Some(theap) = (unsafe { _mi_heap_theap(heap.ptr().as_ptr()) }) else {
+        return core::ptr::null_mut();
+    };
+    unsafe { mi_theap_malloc_zero_aligned_at(theap.as_ptr(), size, alignment, 0, zero, usable) }
 }
 
 #[inline]
@@ -670,8 +680,19 @@ pub(crate) unsafe fn heap_realloc_aligned_with_usable(
     let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
         return (core::ptr::null_mut(), 0, 0);
     };
-    let theap = unsafe { _mi_heap_theap(heap.ptr().as_ptr()) };
-    unsafe { theap_realloc_aligned_with_usable(theap, p, newsize, alignment, zero, in_place_grow) }
+    let Some(theap) = (unsafe { _mi_heap_theap(heap.ptr().as_ptr()) }) else {
+        return (core::ptr::null_mut(), 0, 0);
+    };
+    unsafe {
+        theap_realloc_aligned_with_usable(
+            theap.as_ptr(),
+            p,
+            newsize,
+            alignment,
+            zero,
+            in_place_grow,
+        )
+    }
 }
 
 #[cfg(any(feature = "bench", mi_export_msvc_aliases))]

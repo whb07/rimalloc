@@ -870,7 +870,7 @@ pub mod api {
         // Refuse a region that is too small before anything is put in it.
         let reserve = if fixed_region {
             // SAFETY: `init` set up the platform's memory configuration.
-            unsafe { crate::allocator::page_map::_mi_page_map_reserve_bound(end - begin) }
+            crate::allocator::page_map::_mi_page_map_reserve_bound(end - begin)
         } else {
             0
         };
@@ -909,8 +909,7 @@ pub mod api {
         // tail too small to be an arena is left unused.
         let managed = mapped
             && aligned_arena_begin(arena_begin).is_some_and(|mut arena_begin| {
-                // SAFETY: `init` has initialized the memory configuration.
-                let max_arena = unsafe { crate::allocator::arena::mi_arena_max_slice_count() }
+                let max_arena = crate::allocator::arena::mi_arena_max_slice_count()
                     * crate::allocator::arena::MI_ARENA_SLICE_SIZE;
                 loop {
                     let len = (arena_end - arena_begin).min(max_arena);

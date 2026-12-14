@@ -70,11 +70,11 @@ pub unsafe fn _mi_thread_is_initialized() -> bool {
 ///
 /// `heap` must be null or point to a heap object managed by this allocator.
 #[inline]
-pub unsafe fn _mi_heap_theap(heap: *const mi_heap_t) -> *mut mi_theap_t {
+pub(crate) unsafe fn _mi_heap_theap(heap: *const mi_heap_t) -> Option<ThreadHeapPtr> {
     if !heap.is_null() {
         let theap = unsafe { _mi_theap_cached() };
         if !theap.is_null() && unsafe { crate::internal::_mi_theap_heap(theap) } == heap.cast_mut() {
-            return theap;
+            return ThreadHeapPtr::new(theap);
         }
     }
     unsafe { _mi_heap_theap_get_or_init(heap) }
@@ -124,7 +124,7 @@ pub(crate) fn mi_theap_main_tls_peek() -> *mut mi_theap_t {
             // SAFETY: the slot holds null, the static empty sentinel, or a live
             // current-thread heap whose header and heap pointer are valid.
             let heap = unsafe { crate::internal::_mi_theap_heap(default) };
-            if !heap.is_null() && unsafe { crate::allocator::init::_mi_is_heap_main(heap) } {
+            if !heap.is_null() && crate::allocator::init::_mi_is_heap_main(heap) {
                 return default;
             }
         }
@@ -175,7 +175,7 @@ unsafe fn theap_default_set_typed(theap_ptr: ThreadHeapPtr, theap_old: Option<Th
     if !new_heap.is_null() {
         // SAFETY: default thread-heap publication writes the validated local heap pointer into the selected TLS backend.
         unsafe { crate::prim::_mi_prim_thread_associate_default_theap(theap_raw) };
-        if unsafe { crate::allocator::init::_mi_is_heap_main(new_heap) } {
+        if crate::allocator::init::_mi_is_heap_main(new_heap) {
             mi_theap_main_tls_set(Some(theap_ptr));
         } else if let Some(theap_old) = theap_old {
             // Switching away from the main thread heap to another live default
@@ -184,8 +184,7 @@ unsafe fn theap_default_set_typed(theap_ptr: ThreadHeapPtr, theap_old: Option<Th
             // thread teardown, or lazy-key backends allocate `THEAP_MAIN`
             // inside the exit destructor right before `theaps_done` clears it.
             let old_heap = unsafe { crate::internal::_mi_theap_heap(theap_old.as_ptr()) };
-            if !old_heap.is_null() && unsafe { crate::allocator::init::_mi_is_heap_main(old_heap) }
-            {
+            if !old_heap.is_null() && crate::allocator::init::_mi_is_heap_main(old_heap) {
                 mi_theap_main_tls_set(Some(theap_old));
             }
         }
@@ -249,7 +248,7 @@ mod tests {
         // OS init (works on `hooks` and under Miri on every target).
         // SAFETY: `empty` is the static initialized sentinel.
         let mut local_main = unsafe { ptr::read(empty) };
-        local_main.heap = ptr::addr_of_mut!(crate::allocator::init::heap_main).cast::<mi_heap_t>();
+        local_main.heap = crate::allocator::init::heap_main.as_ptr();
         let expected_main = &raw mut local_main;
         // Simulate `INIT_AS_NULL = false`: `THEAP_CACHED` holds `_mi_theap_empty`
         // (non-null, with `.heap == null`) while `THEAP_MAIN` holds the thread's

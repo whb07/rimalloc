@@ -6,7 +6,6 @@
 use core::ptr;
 use core::sync::atomic::Ordering;
 
-use crate::atomic::{mi_lock_acquire, mi_lock_release};
 use crate::core_types::{HeapPtr, SubprocPtr};
 use crate::internal::{__mi_stat_decrease_mt, __mi_stat_increase_mt};
 
@@ -39,15 +38,16 @@ unsafe fn set_heap_prev(heap: HeapPtr, prev: Option<HeapPtr>) {
 /// freshly initialized heap whose subprocess list links are not yet published.
 pub(super) unsafe fn push_front(subproc: SubprocPtr, heap: HeapPtr) {
     unsafe {
-        mi_lock_acquire(subproc.heaps_lock().as_ptr());
-        let first = subproc.heaps();
-        set_heap_prev(heap, None);
-        set_heap_next(heap, first);
-        if let Some(first) = first {
-            set_heap_prev(first, Some(heap));
+        {
+            let _guard = subproc.heaps_lock().lock();
+            let first = subproc.heaps();
+            set_heap_prev(heap, None);
+            set_heap_next(heap, first);
+            if let Some(first) = first {
+                set_heap_prev(first, Some(heap));
+            }
+            subproc.set_heaps(Some(heap));
         }
-        subproc.set_heaps(Some(heap));
-        mi_lock_release(subproc.heaps_lock().as_ptr());
 
         subproc.heap_count_cell().fetch_add(1, Ordering::Relaxed);
         __mi_stat_increase_mt(ptr::addr_of_mut!((*subproc.stats()).heaps), 1);
@@ -62,7 +62,7 @@ pub(super) unsafe fn remove(subproc: SubprocPtr, heap: HeapPtr) {
         subproc.heap_count_cell().fetch_sub(1, Ordering::Relaxed);
         __mi_stat_decrease_mt(ptr::addr_of_mut!((*subproc.stats()).heaps), 1);
 
-        mi_lock_acquire(subproc.heaps_lock().as_ptr());
+        let _guard = subproc.heaps_lock().lock();
         let next = heap_next(heap);
         let prev = heap_prev(heap);
         if let Some(next) = next {
@@ -73,6 +73,5 @@ pub(super) unsafe fn remove(subproc: SubprocPtr, heap: HeapPtr) {
         } else {
             subproc.set_heaps(next);
         }
-        mi_lock_release(subproc.heaps_lock().as_ptr());
     }
 }

@@ -1,36 +1,42 @@
 //! Bounded diagnostic formatting and callback registration/invocation.
 
-use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_long};
 use core::fmt;
 use core::ptr;
-use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 use crate::allocator::init::{_mi_is_main_thread, _mi_preloading, _mi_thread_id};
 use crate::internal::MI_DEBUG;
-use crate::internal::atomic::{mi_lock_acquire, mi_lock_release, mi_lock_s, mi_lock_t};
+use crate::internal::atomic::AllocMutex;
 use crate::internal::cstr::mi_vsnprintf_args;
 use crate::pal::{self, ThreadSlot};
 use crate::prim::_mi_prim_out_stderr;
-use crate::types::{Errno};
-use crate::types::{MI_MALLOC_VERSION};
+use crate::types::Errno;
+use crate::types::MI_MALLOC_VERSION;
 
 use super::{mi_option_t, storage};
 
 const MI_MAX_DELAY_OUTPUT: usize = 16 * 1024;
 
-struct DelayedOutputBuffer(UnsafeCell<[u8; MI_MAX_DELAY_OUTPUT + 1]>);
+struct DelayedOutput {
+    buf: [u8; MI_MAX_DELAY_OUTPUT + 1],
+    len: usize,
+    flushed: bool,
+}
 
-// SAFETY: every access to the buffer is serialized by `out_buf_lock`.
-unsafe impl Sync for DelayedOutputBuffer {}
+impl DelayedOutput {
+    const fn new() -> Self {
+        Self {
+            buf: [0; MI_MAX_DELAY_OUTPUT + 1],
+            len: 0,
+            flushed: false,
+        }
+    }
+}
 
-static out_buf: DelayedOutputBuffer =
-    DelayedOutputBuffer(UnsafeCell::new([0; MI_MAX_DELAY_OUTPUT + 1]));
-static out_len: AtomicUsize = AtomicUsize::new(0);
-static mut out_buf_lock: mi_lock_t = mi_lock_s::new();
+static DELAYED_OUTPUT: AllocMutex<DelayedOutput> = AllocMutex::new(DelayedOutput::new());
 /// Whether messages go to the platform's diagnostic output. Until then they
-/// are kept in `out_buf`.
+/// are kept in `DELAYED_OUTPUT`.
 static out_to_stderr: AtomicBool = AtomicBool::new(false);
 static mi_max_error_count: AtomicIsize = AtomicIsize::new(16);
 static mi_max_warning_count: AtomicIsize = AtomicIsize::new(16);
@@ -46,7 +52,7 @@ fn option_is_enabled(option: mi_option_t) -> bool {
 }
 
 unsafe fn mi_out_buf(msg: *const c_char) {
-    if msg.is_null() || out_len.load(Ordering::Acquire) >= MI_MAX_DELAY_OUTPUT {
+    if msg.is_null() {
         return;
     }
 
@@ -56,31 +62,42 @@ unsafe fn mi_out_buf(msg: *const c_char) {
         return;
     }
 
-    // Manual lock handling keeps this translated callback buffer path close to
-    // upstream and makes the callback-holding lifetime explicit.
-    unsafe { mi_lock_acquire(addr_of_mut!(out_buf_lock)) };
-    let start = out_len.fetch_add(n, Ordering::AcqRel);
-    if start < MI_MAX_DELAY_OUTPUT {
-        if start + n >= MI_MAX_DELAY_OUTPUT {
-            n = MI_MAX_DELAY_OUTPUT - start - 1;
+    let already_flushed = {
+        let mut delayed = DELAYED_OUTPUT.lock();
+        if delayed.flushed {
+            true
+        } else {
+            let start = delayed.len;
+            if start < MI_MAX_DELAY_OUTPUT {
+                if start + n >= MI_MAX_DELAY_OUTPUT {
+                    n = MI_MAX_DELAY_OUTPUT - start - 1;
+                }
+                delayed.buf[start..start + n].copy_from_slice(&msg_bytes[..n]);
+                delayed.len = start + n;
+            }
+            false
         }
-        let buf = unsafe { &mut *out_buf.0.get() };
-        buf[start..start + n].copy_from_slice(&msg_bytes[..n]);
+    };
+    if already_flushed {
+        unsafe { mi_out_stderr(msg) };
     }
-    unsafe { mi_lock_release(addr_of_mut!(out_buf_lock)) };
 }
 
-/// Writes the delayed messages to the platform's diagnostic output, and every
-/// message after them directly.
+/// Writes the delayed messages to the platform's diagnostic output, and marks
+/// all subsequent messages to go directly to stderr while still under lock so
+/// concurrent callers cannot drop messages during the transition.
 fn mi_out_buf_flush() {
-    unsafe { mi_lock_acquire(addr_of_mut!(out_buf_lock)) };
-    let count = out_len
-        .fetch_add(MI_MAX_DELAY_OUTPUT, Ordering::AcqRel)
-        .min(MI_MAX_DELAY_OUTPUT);
-    let buf = unsafe { &mut *out_buf.0.get() };
-    buf[count] = 0;
-    unsafe { mi_out_stderr(buf.as_ptr().cast::<c_char>()) };
-    unsafe { mi_lock_release(addr_of_mut!(out_buf_lock)) };
+    let mut delayed = DELAYED_OUTPUT.lock();
+    if delayed.flushed {
+        return;
+    }
+    let count = delayed.len.min(MI_MAX_DELAY_OUTPUT);
+    delayed.buf[count] = 0;
+    delayed.flushed = true;
+    out_to_stderr.store(true, Ordering::Release);
+    if count > 0 {
+        unsafe { mi_out_stderr(delayed.buf.as_ptr().cast::<c_char>()) };
+    }
 }
 
 unsafe fn mi_out_stderr(msg: *const c_char) {
@@ -342,5 +359,4 @@ pub(super) fn add_stderr_output() {
         return;
     }
     mi_out_buf_flush();
-    out_to_stderr.store(true, Ordering::Release);
 }

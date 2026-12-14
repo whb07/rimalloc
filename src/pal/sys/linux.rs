@@ -178,7 +178,7 @@ unsafe extern "C" {
     pub(crate) fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
 
     #[cfg(target_os = "linux")]
-    pub(crate) static mut environ: *mut *mut c_char;
+    pub(crate) static environ: *mut *mut c_char;
 }
 
 // glibc's shared object exports `pthread_atfork` only on its older

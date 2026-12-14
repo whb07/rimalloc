@@ -203,7 +203,7 @@ unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
 
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_heap_destroy_pages(heap_from: *mut mi_heap_t) {
-    if unsafe { _mi_is_heap_main(heap_from) } {
+    if _mi_is_heap_main(heap_from) {
         return;
     }
     let Some(heap_from) = HeapPtr::new(heap_from) else {

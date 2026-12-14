@@ -2,6 +2,7 @@
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +12,7 @@ use crate::allocator::options::{
     _mi_verbose_message, _mi_warning_message_fmt, mi_option_get, mi_option_get_size,
     mi_option_is_enabled, mi_option_t,
 };
+use crate::atomic::ReentrantOnce;
 use crate::bits::{MI_KiB, MI_MAX_VABITS, MI_MiB};
 use crate::core_types::{
     BorrowedSubproc, CommittedBytes, InitiallyZero, MemId, MemIdView, OsMem, OsMemId, OsMemPtr,
@@ -81,7 +83,7 @@ struct OsDecommitResult {
     needs_recommit: bool,
 }
 
-static mut mi_os_mem_config: mi_os_mem_config_t = mi_os_mem_config_t {
+const DEFAULT_OS_MEM_CONFIG: mi_os_mem_config_t = mi_os_mem_config_t {
     page_size: 4096,
     large_page_size: 0,
     alloc_granularity: 4096,
@@ -91,6 +93,51 @@ static mut mi_os_mem_config: mi_os_mem_config_t = mi_os_mem_config_t {
     has_virtual_reserve: true,
     has_transparent_huge_pages: false,
 };
+
+struct OsMemConfigCell {
+    once: ReentrantOnce,
+    config: UnsafeCell<mi_os_mem_config_t>,
+}
+
+// SAFETY: `config` is initialized once inside `once.call_once` before
+// `once.is_done()` becomes true, and is strictly read-only thereafter.
+unsafe impl Sync for OsMemConfigCell {}
+
+impl OsMemConfigCell {
+    const fn new() -> Self {
+        Self {
+            once: ReentrantOnce::new(),
+            config: UnsafeCell::new(DEFAULT_OS_MEM_CONFIG),
+        }
+    }
+
+    #[inline]
+    fn get(&self) -> &mi_os_mem_config_t {
+        if !self.once.is_done() {
+            self.init_slow();
+        }
+        // SAFETY: `init_slow` published the initialized configuration before
+        // returning; no further writes occur.
+        unsafe { &*self.config.get() }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slow(&self) {
+        self.once.call_once(|| {
+            let mut cfg = DEFAULT_OS_MEM_CONFIG;
+            // SAFETY: initializing a stack-local copy avoids any aliasing
+            // hazard if initialization ever re-enters; the single write below
+            // happens before `ReentrantOnce` publishes completion.
+            unsafe {
+                _mi_prim_mem_init(&mut cfg);
+                *self.config.get() = cfg;
+            }
+        });
+    }
+}
+
+static OS_MEM_CONFIG: OsMemConfigCell = OsMemConfigCell::new();
 
 /// A checked power-of-two OS allocation alignment normalized to whole pages.
 #[repr(transparent)]
@@ -216,126 +263,80 @@ impl OsPageRange {
     }
 }
 
-static OS_INIT: crate::atomic::mi_atomic_once_t = crate::atomic::mi_atomic_once_s::new();
-
-/// Return the address of process-global OS configuration storage after ensuring
-/// one-time initialization has completed.
+/// Return the initialized process-global OS memory configuration.
 ///
 /// Early callers such as `mi_valloc`, `mi_pvalloc`, or `mi_good_size` that run
 /// before `_MI_PROCESS_ATTACH_CTOR` still observe the host's real OS page size
 /// (e.g. 16 KiB on Apple Silicon) without racing `_mi_os_init`.
 #[inline]
-fn mi_os_mem_config_ptr() -> *const mi_os_mem_config_t {
-    if OS_INIT.tid.load(Ordering::Acquire) != 1 {
-        // SAFETY: `_mi_os_init` serializes one-time initialization via `OS_INIT`.
-        unsafe { _mi_os_init() };
-    }
-    core::ptr::addr_of!(mi_os_mem_config)
+fn os_mem_config() -> &'static mi_os_mem_config_t {
+    OS_MEM_CONFIG.get()
 }
 
-/// # Safety
-/// The process OS configuration must not be concurrently rewritten by `_mi_os_init`.
 #[inline]
-pub(crate) unsafe extern "C" fn _mi_os_has_overcommit() -> bool {
-    // SAFETY: the caller excludes configuration mutation while this initialized
-    // boolean field is read through the raw static address.
-    unsafe { (*mi_os_mem_config_ptr()).has_overcommit }
+pub(crate) fn _mi_os_has_overcommit() -> bool {
+    os_mem_config().has_overcommit
 }
 
-/// # Safety
-/// The process OS configuration must not be concurrently rewritten by `_mi_os_init`.
 #[inline]
-pub(crate) unsafe extern "C" fn _mi_os_has_virtual_reserve() -> bool {
-    // SAFETY: the caller excludes configuration mutation while this initialized
-    // boolean field is read through the raw static address.
-    unsafe { (*mi_os_mem_config_ptr()).has_virtual_reserve }
+pub(crate) fn _mi_os_has_virtual_reserve() -> bool {
+    os_mem_config().has_virtual_reserve
 }
 
-/// # Safety
-/// The process OS configuration must not be concurrently rewritten by `_mi_os_init`.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_page_size() -> usize {
-    // SAFETY: the caller excludes configuration mutation while the initialized
-    // page-size field is read through the raw static address.
-    unsafe { (*mi_os_mem_config_ptr()).page_size }
-}
-
-/// # Safety
-/// The OS memory configuration must contain a nonzero page size and must not be
-/// concurrently rewritten by `_mi_os_init`.
 #[inline]
-pub(crate) unsafe fn _mi_os_page_size_typed() -> crate::core_types::OsPageSize {
-    // SAFETY: this function's contract keeps initialized configuration stable.
-    let page_size = unsafe { _mi_os_page_size() };
+pub(crate) fn _mi_os_page_size() -> usize {
+    os_mem_config().page_size
+}
+
+#[inline]
+pub(crate) fn _mi_os_page_size_typed() -> crate::core_types::OsPageSize {
+    let page_size = _mi_os_page_size();
     crate::internal::mi_assert_internal!(page_size > 0);
     // SAFETY: primitive initialization and the assertion establish nonzero size.
     unsafe { crate::core_types::OsPageSize::new_unchecked(page_size) }
 }
 
-/// # Safety
-/// The OS memory configuration must be initialized and must not be concurrently
-/// rewritten by `_mi_os_init`.
-#[inline(never)]
-pub unsafe extern "C" fn _mi_os_large_page_size() -> usize {
-    // SAFETY: the caller keeps initialized OS configuration stable for this read.
-    let large = unsafe { (*mi_os_mem_config_ptr()).large_page_size };
+#[inline]
+pub(crate) fn _mi_os_large_page_size() -> usize {
+    let large = os_mem_config().large_page_size;
     if large != 0 {
         large
     } else {
-        unsafe { _mi_os_page_size_typed().get() }
+        _mi_os_page_size_typed().get()
     }
 }
 
-/// # Safety
-/// The OS memory configuration and options state must be initialized; OS
-/// configuration must not be concurrently rewritten by `_mi_os_init`.
-#[inline(never)]
-pub unsafe extern "C" fn _mi_os_minimal_purge_size() -> usize {
+#[inline]
+pub(crate) fn _mi_os_minimal_purge_size() -> usize {
     let minsize = mi_option_get_size(mi_option_t::mi_option_minimal_purge_size);
     if minsize != 0 {
-        _mi_align_up(minsize, unsafe { _mi_os_page_size_typed().get() })
+        _mi_align_up(minsize, _mi_os_page_size_typed().get())
+    } else if os_mem_config().has_transparent_huge_pages
+        && mi_option_get(mi_option_t::mi_option_allow_thp) == 2
+    {
+        _mi_os_large_page_size()
     } else {
-        // SAFETY: the caller keeps initialized OS configuration stable while
-        // the transparent-huge-page policy field is read.
-        let has_transparent_huge_pages =
-            unsafe { (*mi_os_mem_config_ptr()).has_transparent_huge_pages };
-        if has_transparent_huge_pages && mi_option_get(mi_option_t::mi_option_allow_thp) == 2 {
-            unsafe { _mi_os_large_page_size() }
-        } else {
-            unsafe { _mi_os_page_size_typed().get() }
-        }
+        _mi_os_page_size_typed().get()
     }
 }
 
-/// # Safety
-/// The OS memory configuration must be initialized and must not be concurrently
-/// rewritten by `_mi_os_init`.
-#[inline(never)]
-pub unsafe extern "C" fn _mi_os_guard_page_size() -> usize {
-    let gsize = unsafe { _mi_os_page_size_typed().get() };
+#[inline]
+pub(crate) fn _mi_os_guard_page_size() -> usize {
+    let gsize = _mi_os_page_size_typed().get();
     crate::internal::mi_debug_assert!(gsize <= (MI_ARENA_SLICE_SIZE / 4));
     gsize
 }
 
-/// # Safety
-/// The OS memory configuration must be initialized and must not be concurrently
-/// rewritten by `_mi_os_init`.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_virtual_address_bits() -> usize {
-    // SAFETY: the caller excludes configuration mutation while this initialized
-    // scalar field is read through the raw static address.
-    let vbits = unsafe { (*mi_os_mem_config_ptr()).virtual_address_bits };
+#[inline]
+pub(crate) fn _mi_os_virtual_address_bits() -> usize {
+    let vbits = os_mem_config().virtual_address_bits;
     crate::internal::mi_debug_assert!(vbits <= MI_MAX_VABITS);
     vbits
 }
 
-/// # Safety
-/// The OS memory configuration must be initialized and must not be concurrently
-/// rewritten by `_mi_os_init`.
-#[inline(never)]
-pub unsafe extern "C" fn _mi_os_canuse_large_page(size: usize, alignment: usize) -> bool {
-    // SAFETY: the caller keeps initialized OS configuration stable for this read.
-    let large_page_size = unsafe { (*mi_os_mem_config_ptr()).large_page_size };
+#[inline]
+pub(crate) fn _mi_os_canuse_large_page(size: usize, alignment: usize) -> bool {
+    let large_page_size = os_mem_config().large_page_size;
     large_page_size != 0
         && size.is_multiple_of(large_page_size)
         && alignment.is_multiple_of(large_page_size)
@@ -362,28 +363,14 @@ fn good_alloc_size_for_page_size(size: usize, os_page_size: usize) -> usize {
     }
 }
 
-/// # Safety
-/// The OS memory configuration must contain a nonzero page size and must not be
-/// concurrently rewritten by `_mi_os_init`.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_good_alloc_size(size: usize) -> usize {
-    good_alloc_size_for_page_size(size, unsafe { _mi_os_page_size_typed().get() })
+#[inline]
+pub(crate) fn _mi_os_good_alloc_size(size: usize) -> usize {
+    good_alloc_size_for_page_size(size, _mi_os_page_size_typed().get())
 }
 
-/// # Safety
-/// Must be called during process initialization while the global OS
-/// configuration and primitive dynamic-dispatch statics are uniquely writable.
-/// Initialization must complete and those statics must be frozen before any
-/// concurrent OS allocation or primitive reader becomes reachable.
-#[inline(never)]
-pub unsafe extern "C" fn _mi_os_init() {
-    // SAFETY: `OS_INIT` serializes one-time initialization of `mi_os_mem_config`
-    // and platform dynamic-dispatch statics before publishing `OS_INIT.tid = 1`.
-    if let Some(_once) =
-        unsafe { crate::atomic::mi_atomic_do_once_enter(core::ptr::addr_of!(OS_INIT).cast_mut()) }
-    {
-        unsafe { _mi_prim_mem_init(core::ptr::addr_of_mut!(mi_os_mem_config)) };
-    }
+#[inline]
+pub(crate) fn _mi_os_init() {
+    let _ = OS_MEM_CONFIG.get();
 }
 
 /// # Safety
@@ -403,14 +390,10 @@ pub unsafe extern "C" fn _mi_os_get_aligned_hint(try_alignment: usize, size: usi
     const MI_HINT_MAX: usize = 30usize << 40;
     static ALIGNED_BASE: AtomicUsize = AtomicUsize::new(0);
 
-    // SAFETY: the caller keeps initialized configuration stable while this
-    // scalar field is read.
-    if MI_INTPTR_SIZE < 8 || try_alignment <= unsafe { (*mi_os_mem_config_ptr()).alloc_granularity }
-    {
+    if MI_INTPTR_SIZE < 8 || try_alignment <= os_mem_config().alloc_granularity {
         return core::ptr::null_mut();
     }
-    // SAFETY: the caller keeps the initialized virtual-address width stable.
-    let virtual_address_bits = unsafe { (*mi_os_mem_config_ptr()).virtual_address_bits };
+    let virtual_address_bits = os_mem_config().virtual_address_bits;
     if try_alignment > MI_HINT_ALIGN || virtual_address_bits < 46 {
         return core::ptr::null_mut();
     }
@@ -451,15 +434,11 @@ pub unsafe extern "C" fn _mi_os_get_aligned_hint(try_alignment: usize, size: usi
     hint as *mut c_void
 }
 
-/// # Safety
-/// OS page configuration must be initialized and stable for this query.
-#[inline(never)]
+#[inline]
 #[allow(clippy::absurd_extreme_comparisons)]
-pub unsafe extern "C" fn _mi_os_secure_guard_page_size() -> usize {
+pub(crate) fn _mi_os_secure_guard_page_size() -> usize {
     if MI_SECURE > 0 {
-        // SAFETY: the caller keeps initialized page configuration stable for
-        // this guard-size query.
-        unsafe { _mi_os_guard_page_size() }
+        _mi_os_guard_page_size()
     } else {
         0
     }
@@ -637,7 +616,7 @@ pub unsafe extern "C" fn _mi_os_decommit(addr: *mut c_void, size: usize) -> bool
 pub unsafe extern "C" fn _mi_os_reset(addr: *mut c_void, size: usize) -> bool {
     // SAFETY: the caller keeps initialized OS page configuration stable while
     // the contained reset geometry is derived.
-    let page_size = unsafe { _mi_os_page_size_typed() };
+    let page_size = _mi_os_page_size_typed();
     let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size) else {
         return true;
     };
@@ -684,9 +663,8 @@ pub unsafe extern "C" fn _mi_os_reset(addr: *mut c_void, size: usize) -> bool {
 pub(crate) unsafe extern "C" fn _mi_os_reuse(addr: *mut c_void, size: usize) {
     // SAFETY: the caller keeps initialized page configuration stable while the
     // contained reuse geometry is derived.
-    let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), unsafe {
-        _mi_os_page_size_typed()
-    }) else {
+    let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), _mi_os_page_size_typed())
+    else {
         return;
     };
     let start = range.start();
@@ -748,9 +726,8 @@ pub(crate) unsafe fn _mi_os_purge(p: *mut c_void, size: usize) -> bool {
 unsafe fn mi_os_protectx(addr: *mut c_void, size: usize, protect: bool) -> bool {
     // SAFETY: the caller keeps initialized page configuration stable while the
     // contained protection geometry is derived.
-    let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), unsafe {
-        _mi_os_page_size_typed()
-    }) else {
+    let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), _mi_os_page_size_typed())
+    else {
         return false;
     };
     let start = range.start();
@@ -895,11 +872,9 @@ enum OsCommitChargeMode {
 }
 
 impl OsCommitChargeMode {
-    /// # Safety
-    /// OS memory configuration must be initialized and remain stable.
     #[inline]
-    unsafe fn current() -> Self {
-        let cfg = unsafe { &*mi_os_mem_config_ptr() };
+    fn current() -> Self {
+        let cfg = os_mem_config();
         if cfg.has_partial_free || cfg.has_virtual_reserve {
             Self::UsableSubrange
         } else {
@@ -1087,7 +1062,7 @@ unsafe fn mi_os_prim_alloc(
             try_alignment = 1;
         }
 
-        let large_page_size = (*mi_os_mem_config_ptr()).large_page_size;
+        let large_page_size = os_mem_config().large_page_size;
         if large_page_size > 0
             && size >= 8 * large_page_size
             && try_alignment.is_power_of_two()
@@ -1166,22 +1141,17 @@ unsafe fn mi_os_alloc_aligned_memid(
     // committed whatever was asked. Record that, so a caller zeroes memory the
     // platform did not report as zero instead of expecting a later commit to
     // produce zeroes, and `os_commit` is only called after a real decommit.
-    let has_virtual_reserve = unsafe { _mi_os_has_virtual_reserve() };
+    let has_virtual_reserve = _mi_os_has_virtual_reserve();
     let commit = commit || !crate::prim::can_decommit() || !has_virtual_reserve;
 
     // SAFETY: initialized stable OS configuration supplies the page size used
     // by allocation-size normalization.
-    let size = unsafe { _mi_os_good_alloc_size(size) };
-    // SAFETY: the same stable configuration contains a nonzero page size.
-    let os_page_size = unsafe { _mi_os_page_size_typed() };
+    let size = _mi_os_good_alloc_size(size);
+    let os_page_size = _mi_os_page_size_typed();
     let alignment = OsAlignment::normalized(alignment, os_page_size)?;
 
-    // SAFETY: allocator initialization populated alloc_granularity and the
-    // caller excludes concurrent configuration mutation.
-    let try_direct_alloc = unsafe {
-        alignment.get() <= (*mi_os_mem_config_ptr()).alloc_granularity
-            || alignment.get() <= size / 4
-    };
+    let try_direct_alloc =
+        alignment.get() <= os_mem_config().alloc_granularity || alignment.get() <= size / 4;
 
     let mut os_is_large = false;
     let mut os_is_zero = false;
@@ -1221,9 +1191,7 @@ unsafe fn mi_os_alloc_aligned_memid(
             };
         }
         let over_size = alignment.overreserve(size)?;
-        // SAFETY: initialized stable OS configuration supplies the primitive's
-        // partial-free capability used to select the fallback transaction.
-        if unsafe { !(*mi_os_mem_config_ptr()).has_partial_free } {
+        if !os_mem_config().has_partial_free {
             // Without virtual reserve, `os_alloc` always returns committed
             // memory (`commit` is forced true above) and `os_commit` is only
             // valid after an explicit decommit; charge the full `over_size`
@@ -1281,7 +1249,7 @@ unsafe fn mi_os_alloc_aligned_memid(
             let pre_size = aligned_p as usize - p as usize;
             // SAFETY: stable initialized page size rounds the retained middle;
             // checked over-reservation bounds the result within `over_size`.
-            let mid_size = unsafe { _mi_align_up(size, _mi_os_page_size_typed().get()) };
+            let mid_size = _mi_align_up(size, _mi_os_page_size_typed().get());
             let post_size = over_size - pre_size - mid_size;
 
             if pre_size > 0 {
@@ -1344,7 +1312,7 @@ unsafe fn mi_os_alloc_committed(size: usize) -> Option<CommittedOsAllocation> {
     }
     // SAFETY: stable initialized OS configuration supplies the page size used
     // to normalize this nonzero allocation request.
-    let size = unsafe { _mi_os_good_alloc_size(size) };
+    let size = _mi_os_good_alloc_size(size);
     // SAFETY: normalized `size` is a nonzero page multiple, and the caller keeps
     // primitive configuration and subprocess statistics live for the attempt.
     let allocation = unsafe { mi_os_prim_alloc(size, 0, true, false) };
@@ -1503,7 +1471,7 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
             *memid = _mi_memid_none();
         }
     }
-    let os_page_size = unsafe { _mi_os_page_size_typed() };
+    let os_page_size = _mi_os_page_size_typed();
     if memid.is_null() || offset > size {
         return core::ptr::null_mut();
     }
@@ -1534,7 +1502,7 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
         crate::internal::_mi_is_aligned(p.cast::<u8>().add(offset).cast(), alignment.get())
     });
     if commit
-        && unsafe { OsCommitChargeMode::current() } == OsCommitChargeMode::UsableSubrange
+        && OsCommitChargeMode::current() == OsCommitChargeMode::UsableSubrange
         && extra >= os_page_size.get()
         && let Some(range) = OsPageRange::covering(start, ReservedBytes::new(extra), os_page_size)
     {
@@ -2271,8 +2239,8 @@ mod tests {
             }
         }
 
-        let page_size = unsafe { _mi_os_page_size_typed() }.get();
-        let guard_size = unsafe { _mi_os_secure_guard_page_size() };
+        let page_size = _mi_os_page_size_typed().get();
+        let guard_size = _mi_os_secure_guard_page_size();
         assert!(guard_size >= page_size);
 
         let mut rng = StdRng::seed_from_u64(0x5EC0_0001);

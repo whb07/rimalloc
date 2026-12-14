@@ -112,24 +112,24 @@ pub(crate) const MAX_VABITS: usize = if cfg!(target_arch = "x86_64") {
     48
 };
 
-/// Defines a `static mut` with hidden visibility and a crate-private link name
+/// Defines a `static` with hidden visibility and a crate-private link name
 /// on ELF targets (Linux, FreeBSD) so `static_addr!` and the ELF TLS block
 /// bind directly to this image's copy without exporting a symbol. On other
 /// targets it expands to an ordinary Rust static.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 macro_rules! elf_hidden_static {
-    ($(#[$meta:meta])* $vis:vis static mut $name:ident: $ty:ty = $init:expr;) => {
+    ($(#[$meta:meta])* $vis:vis static $name:ident: $ty:ty = $init:expr;) => {
         $(#[$meta])*
         #[unsafe(export_name = concat!("__rimalloc_", stringify!($name)))]
-        $vis static mut $name: $ty = $init;
+        $vis static $name: $ty = $init;
         core::arch::global_asm!(concat!(".hidden __rimalloc_", stringify!($name)));
     };
 }
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 macro_rules! elf_hidden_static {
-    ($(#[$meta:meta])* $vis:vis static mut $name:ident: $ty:ty = $init:expr;) => {
+    ($(#[$meta:meta])* $vis:vis static $name:ident: $ty:ty = $init:expr;) => {
         $(#[$meta])*
-        $vis static mut $name: $ty = $init;
+        $vis static $name: $ty = $init;
     };
 }
 pub(crate) use elf_hidden_static;

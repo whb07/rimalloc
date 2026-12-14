@@ -49,5 +49,4 @@ const _: () = {
 #[test]
 fn pointer_constants_match_libc() {
     assert_eq!(sys::MAP_FAILED, libc::MAP_FAILED);
-    assert_eq!(sys::RTLD_DEFAULT, libc::RTLD_DEFAULT);
 }

@@ -17,10 +17,7 @@ impl MemKindCode {
     pub(crate) const STATIC: Self = Self(2);
     pub(crate) const META: Self = Self(3);
     pub(crate) const OS: Self = Self(4);
-    pub(crate) const OS_HUGE: Self = Self(5);
-    pub(crate) const OS_REMAP: Self = Self(6);
     pub(crate) const ARENA: Self = Self(7);
-    pub(crate) const HEAP_MAIN: Self = Self(8);
 }
 
 /// A typed interpretation of a MemKindCode.
@@ -31,10 +28,7 @@ pub(crate) enum MemKind {
     Static,
     Meta,
     Os,
-    OsHuge,
-    OsRemap,
     Arena,
-    HeapMain,
     Unknown(MemKindCode),
 }
 
@@ -46,10 +40,7 @@ impl From<MemKindCode> for MemKind {
             MemKindCode::STATIC => Self::Static,
             MemKindCode::META => Self::Meta,
             MemKindCode::OS => Self::Os,
-            MemKindCode::OS_HUGE => Self::OsHuge,
-            MemKindCode::OS_REMAP => Self::OsRemap,
             MemKindCode::ARENA => Self::Arena,
-            MemKindCode::HEAP_MAIN => Self::HeapMain,
             _ => Self::Unknown(code),
         }
     }
@@ -57,7 +48,7 @@ impl From<MemKindCode> for MemKind {
 
 pub(crate) enum AnyMem {}
 pub(crate) enum NoneMem {}
-#[allow(dead_code)]
+#[cfg(any(test, mi_pal = "hooks"))]
 pub(crate) enum ExternalMem {}
 pub(crate) enum StaticMem {}
 pub(crate) enum MetaMem {}
@@ -84,7 +75,6 @@ pub(crate) enum MemIdView {
     Meta(MetaMemId),
     Os(OsMemId),
     Arena(ArenaMemId),
-    HeapMain,
     Unknown(MemKindCode),
 }
 
@@ -115,7 +105,7 @@ impl MemId<AnyMem> {
                     block_count,
                 })
             }
-            MemKind::Os | MemKind::OsHuge | MemKind::OsRemap => {
+            MemKind::Os => {
                 let os = unsafe { raw.mem.os };
                 MemIdView::Os(OsMemId {
                     base: OsMemPtr::new(os.base),
@@ -123,11 +113,6 @@ impl MemId<AnyMem> {
                     initially_committed: InitiallyCommitted(raw.initially_committed),
                     initially_zero: InitiallyZero(raw.initially_zero),
                     pinned: Pinned(raw.is_pinned),
-                    kind: match MemKind::from(code) {
-                        MemKind::OsHuge => OsMemKind::Huge,
-                        MemKind::OsRemap => OsMemKind::Remap,
-                        _ => OsMemKind::Normal,
-                    },
                 })
             }
             MemKind::Arena => {
@@ -140,7 +125,6 @@ impl MemId<AnyMem> {
                 };
                 MemIdView::Arena(ArenaMemId { arena, range })
             }
-            MemKind::HeapMain => MemIdView::HeapMain,
             MemKind::Unknown(c) => MemIdView::Unknown(c),
         }
     }
@@ -194,27 +178,6 @@ impl MemId<OsMem> {
         zero: InitiallyZero,
         pinned: Pinned,
     ) -> Self {
-        Self::os_with_kind(base, size, committed, zero, pinned, OsMemKind::Normal)
-    }
-
-    pub(crate) fn os_huge(
-        base: Option<OsMemPtr>,
-        size: ReservedBytes,
-        committed: InitiallyCommitted,
-        zero: InitiallyZero,
-        pinned: Pinned,
-    ) -> Self {
-        Self::os_with_kind(base, size, committed, zero, pinned, OsMemKind::Huge)
-    }
-
-    fn os_with_kind(
-        base: Option<OsMemPtr>,
-        size: ReservedBytes,
-        committed: InitiallyCommitted,
-        zero: InitiallyZero,
-        pinned: Pinned,
-        kind: OsMemKind,
-    ) -> Self {
         Self {
             raw: crate::internal::memid::mi_memid_t {
                 mem: crate::internal::memid::mi_memid_mem_t {
@@ -226,18 +189,14 @@ impl MemId<OsMem> {
                 is_pinned: pinned.0,
                 initially_committed: committed.0,
                 initially_zero: zero.0,
-                memkind: match kind {
-                    OsMemKind::Normal => crate::internal::memid::mi_memkind_t::MI_MEM_OS,
-                    OsMemKind::Huge => crate::internal::memid::mi_memkind_t::MI_MEM_OS_HUGE,
-                    OsMemKind::Remap => crate::internal::memid::mi_memkind_t::MI_MEM_OS_REMAP,
-                },
+                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_OS,
             },
             _kind: PhantomData,
         }
     }
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, mi_pal = "hooks"))]
 impl MemId<ExternalMem> {
     pub(crate) fn external(
         base: Option<OsMemPtr>,
@@ -369,13 +328,6 @@ pub(crate) struct OsMemId {
     pub(crate) initially_committed: InitiallyCommitted,
     pub(crate) initially_zero: InitiallyZero,
     pub(crate) pinned: Pinned,
-    pub(crate) kind: OsMemKind,
-}
-
-pub(crate) enum OsMemKind {
-    Normal,
-    Huge,
-    Remap,
 }
 
 pub(crate) struct ExternalMemId {

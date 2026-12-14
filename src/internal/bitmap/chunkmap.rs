@@ -7,9 +7,9 @@ use crate::allocator::stats::{
 use crate::types::MI_ENABLE_LARGE_PAGES;
 
 use super::{
-    MI_BCHUNK_BITS, MI_BFIELD_BITS, MI_BIT_SET, mi_bbitmap_chunk_count, mi_bbitmap_t,
-    mi_bchunk_all_are_clear_relaxed, mi_bchunk_all_are_set_relaxed, mi_bchunk_clear,
-    mi_bchunk_is_xsetN, mi_bchunk_set, mi_bchunk_t, mi_bitmap_chunk_count, mi_bitmap_t,
+    MI_BCHUNK_BITS, MI_BFIELD_BITS, mi_bbitmap_chunk_count, mi_bbitmap_t,
+    mi_bchunk_all_are_clear_relaxed, mi_bchunk_all_are_set_relaxed, mi_bchunk_clear, mi_bchunk_set,
+    mi_bitmap_chunk_count, mi_bitmap_t,
 };
 
 #[inline]
@@ -120,26 +120,5 @@ pub(super) fn mi_chunkbin_of(slice_count: usize) -> mi_chunkbin_t {
         MI_CBIN_HUGE
     } else {
         MI_CBIN_OTHER
-    }
-}
-
-/// # Safety
-/// `chunkmap_bins` must point to at least `MI_CBIN_COUNT - 1` initialized bitmap chunks, and
-/// `chunk_idx` must be a valid bit index for those chunks.
-#[inline(never)]
-pub unsafe fn mi_bbitmap_debug_get_bin(
-    chunkmap_bins: *const mi_bchunk_t,
-    chunk_idx: usize,
-) -> mi_chunkbin_t {
-    unsafe {
-        let chunkmap_bins = core::slice::from_raw_parts(chunkmap_bins, MI_CBIN_COUNT as usize - 1);
-        let mut ibin = MI_CBIN_SMALL;
-        while (ibin as i32) < (MI_CBIN_NONE as i32) {
-            if mi_bchunk_is_xsetN(MI_BIT_SET, &chunkmap_bins[ibin as usize], chunk_idx, 1) {
-                return ibin;
-            }
-            ibin = mi_chunkbin_inc(ibin);
-        }
-        MI_CBIN_NONE
     }
 }

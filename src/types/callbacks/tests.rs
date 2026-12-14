@@ -1,17 +1,8 @@
 use super::*;
 use core::mem::{MaybeUninit, align_of, size_of};
 
-struct DeferredInvocation {
-    force: bool,
-    heartbeat: u64,
-}
-
 struct OutputInvocation {
     msg: *const core::ffi::c_char,
-}
-
-struct ErrorInvocation {
-    err: i32,
 }
 
 struct HeapVisitInvocation {
@@ -28,28 +19,12 @@ struct BlockVisitInvocation {
 #[test]
 fn callback_wrappers_match_raw_layout() {
     assert_eq!(
-        size_of::<DeferredFreeCallback>(),
-        size_of::<Option<mi_deferred_free_fun>>()
-    );
-    assert_eq!(
-        align_of::<DeferredFreeCallback>(),
-        align_of::<Option<mi_deferred_free_fun>>()
-    );
-    assert_eq!(
         size_of::<OutputCallback>(),
         size_of::<Option<mi_output_fun>>()
     );
     assert_eq!(
         align_of::<OutputCallback>(),
         align_of::<Option<mi_output_fun>>()
-    );
-    assert_eq!(
-        size_of::<ErrorCallback>(),
-        size_of::<Option<mi_error_fun>>()
-    );
-    assert_eq!(
-        align_of::<ErrorCallback>(),
-        align_of::<Option<mi_error_fun>>()
     );
     assert_eq!(
         size_of::<HeapVisitCallback>(),
@@ -77,18 +52,8 @@ fn callback_wrappers_match_raw_layout() {
     );
     assert_eq!(size_of::<CallbackArg>(), size_of::<*mut c_void>());
     assert_eq!(align_of::<CallbackArg>(), align_of::<*mut c_void>());
-    assert_eq!(
-        size_of::<DeferredFreeCallbackArg>(),
-        size_of::<*mut c_void>()
-    );
-    assert_eq!(
-        align_of::<DeferredFreeCallbackArg>(),
-        align_of::<*mut c_void>()
-    );
     assert_eq!(size_of::<OutputCallbackArg>(), size_of::<*mut c_void>());
     assert_eq!(align_of::<OutputCallbackArg>(), align_of::<*mut c_void>());
-    assert_eq!(size_of::<ErrorCallbackArg>(), size_of::<*mut c_void>());
-    assert_eq!(align_of::<ErrorCallbackArg>(), align_of::<*mut c_void>());
     assert_eq!(size_of::<HeapVisitCallbackArg>(), size_of::<*mut c_void>());
     assert_eq!(
         align_of::<HeapVisitCallbackArg>(),
@@ -106,20 +71,15 @@ fn callback_wrappers_preserve_raw_values() {
     unsafe extern "C" fn output(msg: *const core::ffi::c_char, arg: *mut c_void) {
         let _ = (msg, arg);
     }
-    unsafe extern "C" fn error(err: i32, arg: *mut c_void) {
-        let _ = (err, arg);
-    }
-    unsafe extern "C" fn deferred(force: bool, heartbeat: u64, arg: *mut c_void) {
-        let _ = (force, heartbeat, arg);
-    }
 
-    assert!(OutputCallback::new(Some(output)).raw().is_some());
-    assert!(ErrorCallback::new(Some(error)).raw().is_some());
-    let deferred_callback = DeferredFreeCallback::new(Some(deferred));
-    let deferred_storage = deferred_callback.storage_ptr();
-    assert!(!deferred_storage.is_null());
-    assert!(unsafe { DeferredFreeCallback::from_storage_ptr(deferred_storage) }.is_some());
-    assert!(DeferredFreeCallback::none().storage_ptr().is_null());
+    let output_callback = OutputCallback::new(Some(output));
+    assert!(output_callback.raw().is_some());
+    let output_storage = output_callback.storage_ptr();
+    assert!(!output_storage.is_null());
+    assert!(unsafe { OutputCallback::from_storage_ptr(output_storage) }
+        .raw()
+        .is_some());
+    assert!(OutputCallback::none().storage_ptr().is_null());
 
     let mut value = 0usize;
     let arg = CallbackArg::from_raw(core::ptr::addr_of_mut!(value).cast());
@@ -128,10 +88,6 @@ fn callback_wrappers_preserve_raw_values() {
 
     let output_arg = OutputCallbackArg::from_raw(arg.as_ptr());
     assert_eq!(output_arg.as_ptr(), arg.as_ptr());
-    assert_eq!(
-        ErrorCallbackArg::from_raw(arg.as_ptr()).as_ptr(),
-        arg.as_ptr()
-    );
     assert_eq!(
         HeapVisitCallbackArg::from_raw(arg.as_ptr()).as_ptr(),
         arg.as_ptr()
@@ -144,22 +100,9 @@ fn callback_wrappers_preserve_raw_values() {
 
 #[test]
 fn callback_wrappers_invoke_local_callbacks() {
-    unsafe extern "C" fn deferred(force: bool, heartbeat: u64, arg: *mut c_void) {
-        unsafe {
-            core::ptr::addr_of_mut!((*arg.cast::<DeferredInvocation>()).force).write(force);
-            core::ptr::addr_of_mut!((*arg.cast::<DeferredInvocation>()).heartbeat).write(heartbeat);
-        }
-    }
-
     unsafe extern "C" fn output(msg: *const core::ffi::c_char, arg: *mut c_void) {
         unsafe {
             core::ptr::addr_of_mut!((*arg.cast::<OutputInvocation>()).msg).write(msg);
-        }
-    }
-
-    unsafe extern "C" fn error(err: i32, arg: *mut c_void) {
-        unsafe {
-            core::ptr::addr_of_mut!((*arg.cast::<ErrorInvocation>()).err).write(err);
         }
     }
 
@@ -196,20 +139,6 @@ fn callback_wrappers_invoke_local_callbacks() {
         slice_index == 99 && !arena.is_null()
     }
 
-    let mut deferred_state = DeferredInvocation {
-        force: false,
-        heartbeat: 0,
-    };
-    unsafe {
-        DeferredFreeCallback::new(Some(deferred)).invoke(
-            true,
-            Heartbeat::new(73),
-            DeferredFreeCallbackArg::from_raw(core::ptr::addr_of_mut!(deferred_state).cast()),
-        );
-    }
-    assert!(deferred_state.force);
-    assert_eq!(deferred_state.heartbeat, 73);
-
     let msg = c"callback-wrapper".as_ptr();
     let mut output_state = OutputInvocation {
         msg: core::ptr::null(),
@@ -221,15 +150,6 @@ fn callback_wrappers_invoke_local_callbacks() {
         );
     }
     assert_eq!(output_state.msg, msg);
-
-    let mut error_state = ErrorInvocation { err: 0 };
-    unsafe {
-        ErrorCallback::new(Some(error)).invoke(
-            12,
-            ErrorCallbackArg::from_raw(core::ptr::addr_of_mut!(error_state).cast()),
-        );
-    }
-    assert_eq!(error_state.err, 12);
 
     let mut heap = MaybeUninit::<crate::types::mi_heap_t>::zeroed();
     let heap = HeapPtr::new(heap.as_mut_ptr()).unwrap();

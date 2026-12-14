@@ -29,10 +29,6 @@ RIMALLOC_TRACK_HIDDEN void _mi_track_free_size_shim(void* p, size_t size) {
   VALGRIND_FREELIKE_BLOCK(p, 0);
 }
 
-RIMALLOC_TRACK_HIDDEN void _mi_track_resize_shim(void* p, size_t oldsize, size_t newsize) {
-  VALGRIND_RESIZEINPLACE_BLOCK(p, oldsize, newsize, 0);
-}
-
 RIMALLOC_TRACK_HIDDEN void _mi_track_mem_defined_shim(void* p, size_t size) {
   VALGRIND_MAKE_MEM_DEFINED(p, size);
 }
@@ -132,11 +128,6 @@ RIMALLOC_TRACK_HIDDEN void _mi_track_malloc_size_shim(void* p, size_t reqsize, s
 
 RIMALLOC_TRACK_HIDDEN void _mi_track_free_size_shim(void* p, size_t size) {
   mi_asan_poison(p, size);
-}
-
-RIMALLOC_TRACK_HIDDEN void _mi_track_resize_shim(void* p, size_t oldsize, size_t newsize) {
-  mi_asan_poison(p, oldsize);
-  mi_asan_unpoison(p, newsize);
 }
 
 RIMALLOC_TRACK_HIDDEN void _mi_track_mem_defined_shim(void* p, size_t size) {

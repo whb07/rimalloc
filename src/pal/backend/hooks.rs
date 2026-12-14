@@ -410,33 +410,12 @@ impl contract::Memory for Os {
     unsafe fn protect(_start: *mut c_void, _size: usize, _protect: bool) -> c_int {
         0
     }
-
-    unsafe fn alloc_huge_os_pages(
-        _hint_addr: *mut c_void,
-        _size: usize,
-        _numa_node: c_int,
-        is_zero: *mut bool,
-        addr: *mut *mut c_void,
-    ) -> c_int {
-        // SAFETY: the caller keeps the nonnull out-pointers writable.
-        unsafe {
-            if !is_zero.is_null() {
-                *is_zero = false;
-            }
-            if !addr.is_null() {
-                *addr = ptr::null_mut();
-            }
-        }
-        ENOMEM
-    }
 }
 
 impl contract::Threads for Os {
     // The embedder calls `hooks::thread_exit`; there is nothing to install.
 
     unsafe fn exit_hook_install() {}
-
-    unsafe fn exit_hook_remove() {}
 
     unsafe fn exit_hook_arm(theap: *mut mi_theap_t) {
         tls::set_word(tls::EXIT_HEAP, theap as usize);

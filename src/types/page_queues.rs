@@ -305,29 +305,5 @@ impl QueuedPage<FullQueue> {
     }
 }
 
-const _: unsafe fn(PageQueuePtr) -> Option<NormalPageQueue> = NormalPageQueue::new;
-const _: unsafe fn(PageQueuePtr) -> Option<HugePageQueue> = HugePageQueue::new;
-const _: unsafe fn(PageQueuePtr) -> Option<FullPageQueue> = FullPageQueue::new;
-const _: unsafe fn(
-    crate::core_types::ActivePage,
-    NormalPageQueue,
-) -> Result<QueuedPage<NormalQueue>, crate::core_types::ActivePage> =
-    QueuedPage::<NormalQueue>::try_queue;
-const _: unsafe fn(
-    crate::core_types::FullPage,
-    FullPageQueue,
-) -> Result<QueuedPage<FullQueue>, crate::core_types::FullPage> =
-    QueuedPage::<FullQueue>::try_queue_full;
-const _: unsafe fn(QueuedPage<FullQueue>, NormalPageQueue) -> crate::core_types::ActivePage =
-    QueuedPage::<FullQueue>::unfull;
-const _: unsafe fn(QueuedPage<FullQueue>) -> crate::core_types::ActivePage =
-    QueuedPage::<FullQueue>::remove;
-const _: unsafe fn(QueuedPage<NormalQueue>) -> crate::core_types::ActivePage =
-    QueuedPage::<NormalQueue>::remove;
-const _: unsafe fn(QueuedPage<NormalQueue>, FullPageQueue) -> crate::core_types::FullPage =
-    QueuedPage::<NormalQueue>::into_full;
-const _: fn(&QueuedPage<NormalQueue>) -> PagePtr = QueuedPage::<NormalQueue>::page;
-const _: fn(&QueuedPage<FullQueue>) -> PagePtr = QueuedPage::<FullQueue>::page;
-
 #[cfg(test)]
 mod tests;

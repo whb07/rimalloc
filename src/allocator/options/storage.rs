@@ -761,21 +761,6 @@ pub(super) fn option_set(option: mi_option_t, value: c_long) {
     }
 }
 
-pub(super) fn option_set_default(option: mi_option_t, value: c_long) {
-    let idx = option.as_usize();
-    crate::internal::mi_assert!(idx < MI_OPTION_COUNT);
-    if idx >= MI_OPTION_COUNT {
-        return;
-    }
-    with_options_table(|table| {
-        let desc = &mut table[idx];
-        if desc.init != mi_option_init_t::MI_OPTION_INITIALIZED {
-            desc.value = value;
-            option_value_store(idx, value);
-        }
-    });
-}
-
 pub(super) fn option_is_enabled(option: mi_option_t) -> bool {
     option_get(option) != 0
 }
@@ -784,20 +769,12 @@ pub(super) fn option_set_enabled(option: mi_option_t, enable: bool) {
     option_set(option, if enable { 1 } else { 0 });
 }
 
-pub(super) fn option_set_enabled_default(option: mi_option_t, enable: bool) {
-    option_set_default(option, if enable { 1 } else { 0 });
-}
-
 pub(super) fn option_enable(option: mi_option_t) {
     option_set_enabled(option, true);
 }
 
 pub(super) fn option_disable(option: mi_option_t) {
     option_set_enabled(option, false);
-}
-
-pub(super) const fn option_default(option: mi_option_t) -> c_long {
-    OPTION_DEFAULTS[option.as_usize()].value
 }
 
 pub(super) fn option_count() -> usize {

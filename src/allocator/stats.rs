@@ -1,29 +1,30 @@
 //! Statistics
 
-// Retains upstream stats aliases and header marker constants for C parity.
-#![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
+#![allow(non_camel_case_types, non_upper_case_globals)]
 
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize};
 use core::{mem::size_of, ptr};
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+use crate::allocator::init::mi_heap_main;
+use crate::allocator::init::{_mi_heap_theap_peek, mi_subproc_current, mi_subproc_visit_heaps};
 use crate::atomic::mi_lock_t;
-use crate::core_types::{
-    BorrowedHeap, HeapPtr, OutputCallback, OutputCallbackArg, ThreadHeapLocal, ThreadHeapPtr,
-};
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
+use crate::core_types::{BorrowedHeap, HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
 use crate::internal::memid::mi_memid_t;
 use crate::internal::mi_theap_is_initialized;
-use crate::allocator::init::{mi_heap_main, mi_subproc_current, mi_subproc_visit_heaps};
-use crate::allocator::init::{_mi_heap_theap_peek, _mi_theap_default};
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+use crate::types::mi_output_fun;
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
+use crate::types::mi_subproc_id_t;
 use crate::types::{
-    MI_BIN_COUNT, MI_MAX_ARENAS, MI_STAT, mi_heap_t, mi_heap_visit_fun, mi_output_fun, mi_page_t,
-    mi_subproc_id_t, mi_subproc_t, mi_theap_t,
+    MI_BIN_COUNT, MI_MAX_ARENAS, mi_heap_t, mi_heap_visit_fun, mi_page_t, mi_subproc_t, mi_theap_t,
 };
 
 pub const MI_STAT_VERSION: usize = 5;
 pub const MI_BIN_HUGE: usize = 73;
 pub const MI_LARGE_MAX_OBJ_WSIZE: usize = 8192 * size_of::<usize>();
-pub const MIMALLOC_STATS_H: () = ();
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,14 +33,12 @@ pub struct mi_stat_count_t {
     pub peak: i64,
     pub current: i64,
 }
-pub type mi_stat_count_s = mi_stat_count_t;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct mi_stat_counter_t {
     pub total: i64,
 }
-pub type mi_stat_counter_s = mi_stat_counter_t;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,14 +63,6 @@ pub const MI_CBIN_NONE: mi_chunkbin_t = mi_chunkbin_e::MI_CBIN_NONE;
 pub const MI_CBIN_COUNT: mi_chunkbin_t = mi_chunkbin_e::MI_CBIN_COUNT;
 
 const MI_CHUNKBIN_COUNT: usize = mi_chunkbin_e::MI_CBIN_COUNT as usize;
-const MI_CHUNKBINS: [mi_chunkbin_t; MI_CHUNKBIN_COUNT] = [
-    mi_chunkbin_e::MI_CBIN_SMALL,
-    mi_chunkbin_e::MI_CBIN_OTHER,
-    mi_chunkbin_e::MI_CBIN_MEDIUM,
-    mi_chunkbin_e::MI_CBIN_LARGE,
-    mi_chunkbin_e::MI_CBIN_HUGE,
-    mi_chunkbin_e::MI_CBIN_NONE,
-];
 
 /// Upstream `MI_STAT_FIELDS()` X-macro: invokes `$callback!` once with every scalar statistic of
 /// `mi_stats_t` in declaration order, each tagged `count` (`mi_stat_count_t`) or `counter`
@@ -178,7 +169,6 @@ pub struct mi_stats_t {
     pub page_bins: [mi_stat_count_t; MI_BIN_HUGE + 1],
     pub chunk_bins: [mi_stat_count_t; MI_CHUNKBIN_COUNT],
 }
-pub type mi_stats_s = mi_stats_t;
 
 // The hand-written `mi_stats_t` must declare exactly the `mi_stat_fields!` list, contiguously and
 // in the same order (the field set and kinds are also checked by the `MI_STATS_NULL` literal).
@@ -207,132 +197,28 @@ impl Default for mi_stats_t {
 
 mod counters;
 mod process;
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 mod render;
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 use crate::allocator::init::MI_STATS_NULL;
 pub(crate) use counters::{
     __mi_stat_adjust_decrease, __mi_stat_adjust_decrease_mt, __mi_stat_adjust_increase_mt,
     __mi_stat_counter_increase, __mi_stat_counter_increase_mt, __mi_stat_decrease,
     __mi_stat_decrease_mt, __mi_stat_increase, __mi_stat_increase_mt, _mi_stats_merge_into,
 };
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 use counters::{mi_stats_add, mi_stats_copy};
 pub use counters::mi_stats_header_init;
 #[cfg(feature = "bench-diagnostics")]
 pub(crate) use counters::mi_stats_init;
-pub(crate) use process::{_mi_clock_end, _mi_clock_now, _mi_clock_start, _mi_stats_init};
+pub(crate) use process::{_mi_clock_now, _mi_stats_init};
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 use render::_mi_stats_print;
 
+#[cfg(feature = "bench-diagnostics")]
 pub extern "C" fn mi_stats_get_bin_size(bin: usize) -> usize {
     counters::stats_get_bin_size(bin)
-}
-
-/// # Safety
-/// Any non-null output pointers must be valid for writing one `usize`.
-pub unsafe extern "C" fn mi_process_info(
-    elapsed_msecs: *mut usize,
-    user_msecs: *mut usize,
-    system_msecs: *mut usize,
-    current_rss: *mut usize,
-    peak_rss: *mut usize,
-    current_commit: *mut usize,
-    peak_commit: *mut usize,
-    page_faults: *mut usize,
-) {
-    // SAFETY: the compatibility boundary forwards the caller's output-pointer contract.
-    unsafe {
-        process::mi_process_info_impl(process::ProcessInfoOutput {
-            elapsed_msecs,
-            user_msecs,
-            system_msecs,
-            current_rss,
-            peak_rss,
-            current_commit,
-            peak_commit,
-            page_faults,
-        })
-    }
-}
-
-/// # Safety
-/// Output callbacks and argument pointers must follow the C ABI contract when non-null.
-pub unsafe extern "C" fn mi_process_info_print_out(out: Option<mi_output_fun>, arg: *mut c_void) {
-    // SAFETY: the compatibility boundary forwards the callback contract.
-    unsafe { render::mi_process_info_print_out_impl(out, arg) }
-}
-
-pub extern "C" fn mi_process_info_print() {
-    render::mi_process_info_print_impl()
-}
-
-/// # Safety
-/// `stats` must be null or point to a live, aligned initialized `mi_stats_t` that remains readable
-/// and stable against mutation during the initial value copy. If `output_buf` is non-null it must be
-/// uniquely writable for `output_size` bytes for the duration of this call.
-pub unsafe extern "C" fn mi_stats_get_json_from(
-    stats: *const mi_stats_t,
-    output_size: usize,
-    output_buf: *mut c_char,
-) -> *mut c_char {
-    // SAFETY: the compatibility boundary forwards the caller's stats and buffer contracts.
-    unsafe { render::mi_stats_get_json_from_impl(stats, output_size, output_buf) }
-}
-
-/// # Safety
-/// `subproc_id` must identify a live subproc. If `buf` is non-null it must be writable for
-/// `buf_size` bytes.
-pub unsafe extern "C" fn mi_subproc_stats_get_json(
-    subproc_id: mi_subproc_id_t,
-    buf_size: usize,
-    buf: *mut c_char,
-) -> *mut c_char {
-    let mut stats = MI_STATS_NULL();
-    // SAFETY: the compatibility boundary validates the live subproc before rendering its snapshot.
-    unsafe {
-        if !mi_subproc_stats_get(subproc_id, ptr::addr_of_mut!(stats)) {
-            return ptr::null_mut();
-        }
-        mi_stats_get_json_from(ptr::addr_of!(stats), buf_size, buf)
-    }
-}
-
-/// # Safety
-/// `heap` must be null or identify a live initialized heap that is not torn down or reassociated
-/// during this call. Any associated local thread heap must be current-thread owned and exclusively
-/// available for destructive stats merge. If `buf` is non-null it must be uniquely writable for
-/// `buf_size` bytes for the duration of this call.
-pub unsafe extern "C" fn mi_heap_stats_get_json(
-    heap: *mut mi_heap_t,
-    buf_size: usize,
-    buf: *mut c_char,
-) -> *mut c_char {
-    let mut stats = MI_STATS_NULL();
-    // SAFETY: the caller keeps the heap live and any current-local source exclusive while its live
-    // counters are atomically copied into the stack snapshot; null retains main-heap semantics.
-    if !unsafe { mi_heap_stats_get(heap, ptr::addr_of_mut!(stats)) } {
-        return ptr::null_mut();
-    }
-    // SAFETY: `stats` is a stable initialized stack value and the caller supplies the output buffer.
-    unsafe { mi_stats_get_json_from(ptr::addr_of!(stats), buf_size, buf) }
-}
-
-/// # Safety
-/// If `buf` is non-null it must be writable for `buf_size` bytes.
-pub unsafe extern "C" fn mi_stats_get_json(buf_size: usize, buf: *mut c_char) -> *mut c_char {
-    // SAFETY: the current subproc is live and the caller provides the output buffer contract.
-    unsafe { mi_subproc_stats_get_json(mi_subproc_current(), buf_size, buf) }
-}
-
-/// # Safety
-/// `stats` must be null or point to a live, aligned initialized `mi_stats_t` that remains readable
-/// and stable against mutation during the initial value copy. If `buf` is non-null it must be
-/// uniquely writable for `buf_size` bytes for the duration of this call.
-pub unsafe extern "C" fn mi_stats_as_json(
-    stats: *mut mi_stats_t,
-    buf_size: usize,
-    buf: *mut c_char,
-) -> *mut c_char {
-    // SAFETY: the compatibility boundary forwards the caller's stats and buffer contracts.
-    unsafe { mi_stats_get_json_from(stats.cast_const(), buf_size, buf) }
 }
 
 #[repr(C)]
@@ -375,36 +261,12 @@ struct MiSubprocStatsPrefix {
     stats: mi_stats_t,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct mi_heap_print_visit_info_s {
-    pub out: Option<mi_output_fun>,
-    pub out_arg: *mut c_void,
-}
-
-pub type mi_heap_print_visit_info_t = mi_heap_print_visit_info_s;
-
-#[derive(Clone, Copy)]
-struct HeapPrintVisitInfo {
-    out: OutputCallback,
-    out_arg: OutputCallbackArg,
-}
-
-impl HeapPrintVisitInfo {
-    #[inline(always)]
-    fn from_raw(info: &mi_heap_print_visit_info_t) -> Self {
-        Self {
-            out: OutputCallback::new(info.out),
-            out_arg: OutputCallbackArg::from_raw(info.out_arg),
-        }
-    }
-}
-
 /// # Safety
 /// `theap` must remain a live initialized current-thread local thread heap with a live associated
 /// heap. Its local statistics must be exclusively accessible, the heap destination statistics must
 /// remain atomic-compatible, and neither allocation nor their association may be torn down during
 /// the destructive merge. Protocol atomic updates to the heap destination are permitted.
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 unsafe fn mi_stats_merge_local_theap_to_heap(theap: ThreadHeapLocal) -> *const mi_stats_t {
     // SAFETY: the contract keeps the provided current-local thread heap and its association live.
     let Some(heap) = (unsafe { theap.ptr().heap() }) else {
@@ -427,6 +289,7 @@ unsafe fn mi_stats_merge_local_theap_to_heap(theap: ThreadHeapLocal) -> *const m
 /// thread heap, that thread heap must be current-thread owned and exclusively accessible for its
 /// destructive stats merge. Heap statistics must remain atomic-compatible; protocol atomic updates
 /// are permitted.
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 unsafe fn mi_heap_get_stats_borrowed(heap: BorrowedHeap) -> *const mi_stats_t {
     let heap = heap.ptr();
     // SAFETY: reading current-thread initialization state does not access the borrowed heap.
@@ -456,6 +319,7 @@ unsafe fn mi_heap_get_stats_borrowed(heap: BorrowedHeap) -> *const mi_stats_t {
 /// The heap stats source must be exclusively available: no counter updates, other merge/reset, or
 /// teardown may race the destructive merge and zeroing. Concurrent access to the subprocess
 /// destination is permitted only through the atomic stats protocol.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 pub unsafe extern "C" fn mi_heap_stats_merge_to_subproc(heap: *mut mi_heap_t) {
     let heap = if heap.is_null() {
         // SAFETY: the runtime keeps the initialized main heap live for this destructive merge.
@@ -480,118 +344,12 @@ pub unsafe extern "C" fn mi_heap_stats_merge_to_subproc(heap: *mut mi_heap_t) {
 }
 
 /// # Safety
-/// The process-default heap, current-local thread heap, and subprocess must remain live. The caller
-/// must exclude concurrent main-heap counter updates, merge/reset operations, and teardown while
-/// its statistics are destructively merged and zeroed. Concurrent subprocess destination updates
-/// are permitted only through the atomic stats protocol.
-pub unsafe extern "C" fn mi_stats_reset() {
-    // SAFETY: the contract keeps the default thread heap live for this initialization query.
-    if !unsafe { mi_theap_is_initialized(_mi_theap_default()) } {
-        return;
-    }
-    // SAFETY: the initialized runtime keeps the main heap live through the merge/reset epoch.
-    let heap = unsafe { HeapPtr::new_unchecked(mi_heap_main()) };
-    // SAFETY: current-thread stats may be destructively merged into the live
-    // main heap before its source counters are reset.
-    let _ = unsafe { mi_heap_get_stats_borrowed(BorrowedHeap::new_unchecked(heap)) };
-    // SAFETY: the contract excludes main-heap updates and teardown while the live heap source is
-    // destructively merged into its live atomic subprocess destination.
-    unsafe { mi_heap_stats_merge_to_subproc(heap.as_ptr()) };
-}
-
-/// # Safety
-/// The process-default heap, current-local thread heap, and subprocess must remain live. The caller
-/// must exclude concurrent main-heap counter updates, merge/reset operations, and teardown while
-/// its statistics are destructively merged and zeroed. Concurrent subprocess destination updates
-/// are permitted only through the atomic stats protocol.
-pub unsafe extern "C" fn mi_stats_merge() {
-    // SAFETY: merging is identical to `mi_stats_reset` and forwards the same caller contract.
-    unsafe { mi_stats_reset() };
-}
-
-/// # Safety
-/// `heap` must be null or identify a live initialized heap that remains allocated and associated
-/// during the snapshot. Any current-local thread heap must be exclusively available for destructive
-/// merge. A non-null output callback and its opaque argument must remain valid for synchronous
-/// invocation and the callback must not unwind.
-pub unsafe extern "C" fn mi_heap_stats_print_out(
-    heap: *mut mi_heap_t,
-    out: Option<mi_output_fun>,
-    arg: *mut c_void,
-) {
-    let heap = if heap.is_null() {
-        // SAFETY: the runtime keeps the initialized main heap live during this synchronous print.
-        unsafe { HeapPtr::new_unchecked(mi_heap_main()) }
-    } else {
-        // SAFETY: the caller supplies the non-null live initialized heap.
-        unsafe { HeapPtr::new_unchecked(heap) }
-    };
-    // SAFETY: the caller contract supplies the heap/current-local merge epoch and callback validity;
-    // the raw values are wrapped only for this synchronous dispatch.
-    unsafe {
-        mi_heap_stats_print_out_typed(
-            BorrowedHeap::new_unchecked(heap),
-            OutputCallback::new(out),
-            OutputCallbackArg::from_raw(arg),
-        )
-    };
-}
-
-/// # Safety
-/// `heap` must remain live and initialized without teardown or reassociation. Any associated local
-/// thread heap must be current-thread owned and exclusive for destructive merge; concurrent heap
-/// counter updates must use the atomic stats protocol. A non-null output callback and its opaque
-/// argument must remain valid for synchronous invocation and must not unwind. While invoked from a
-/// subprocess heap traversal, it must not reenter operations that create, destroy, or relink heaps
-/// in that subprocess.
-unsafe fn mi_heap_stats_print_out_typed(
-    heap: BorrowedHeap,
-    out: OutputCallback,
-    arg: OutputCallbackArg,
-) {
-    let heap_ptr = heap.ptr();
-    let heap_prefix = heap_ptr.as_ptr().cast::<MiHeapStatsPrefix>();
-    // SAFETY: the borrowed heap remains live and any current-local source is exclusively merged.
-    // `_mi_stats_print` atomically snapshots the returned heap counters before its first callback.
-    let heap_stats = unsafe { mi_heap_get_stats_borrowed(heap) };
-    // SAFETY: the heap stats and sequence prefix remain live while `_mi_stats_print` takes its
-    // atomic snapshot; the caller-provided callback/argument contract is forwarded unchanged.
-    unsafe {
-        _mi_stats_print(
-            "heap",
-            crate::core_types::HeapSeq::new((*heap_prefix).heap_seq).get(),
-            heap_stats,
-            out.raw(),
-            arg.as_ptr(),
-        )
-    };
-}
-
-/// # Safety
-/// `heap` must identify a live initialized heap held stable by the subprocess heap traversal.
-/// `arg` must point to a live readable `mi_heap_print_visit_info_t` for this synchronous call. Its
-/// output callback and opaque argument must satisfy `mi_heap_stats_print_out_typed`; the callback
-/// must not unwind or reenter subprocess heap-registry mutation while the traversal lock is held.
-#[inline(never)]
-unsafe extern "C" fn mi_heap_print_visitor(heap: *mut mi_heap_t, arg: *mut c_void) -> bool {
-    // SAFETY: the visitor contract keeps this internal stack visit-info readable until return; the
-    // temporary reference and copied adapter do not escape this invocation.
-    let vinfo =
-        HeapPrintVisitInfo::from_raw(unsafe { &*(arg.cast::<mi_heap_print_visit_info_t>()) });
-    // SAFETY: the traversal keeps the non-null heap live; this witness is used synchronously only.
-    let heap = unsafe { BorrowedHeap::new_unchecked(HeapPtr::new_unchecked(heap)) };
-    // SAFETY: the traversal contract keeps the borrowed heap and internal copied adapter live for
-    // this call; the opaque output argument is governed solely by its caller-provided contract.
-    unsafe { mi_heap_stats_print_out_typed(heap, vinfo.out, vinfo.out_arg) };
-    true
-}
-
-/// # Safety
 /// `heap` must identify a live initialized heap held stable by the subprocess heap traversal, with
 /// any local thread-heap stats exclusively mergeable by this thread. `arg` must point to one live,
 /// aligned, exclusively writable initialized `mi_stats_t` accumulator. Heap stats fields may be
 /// concurrently updated during this call only through the atomic stats protocol. This C callback
 /// must not unwind.
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 #[inline(never)]
 unsafe extern "C" fn mi_heap_aggregate_visitor(heap: *mut mi_heap_t, arg: *mut c_void) -> bool {
     // SAFETY: the visitor caller supplies one aligned uniquely writable stats
@@ -609,64 +367,11 @@ unsafe extern "C" fn mi_heap_aggregate_visitor(heap: *mut mi_heap_t, arg: *mut c
 }
 
 /// # Safety
-/// `subproc_id` must identify a live initialized subprocess whose heap registry, heaps, and stats
-/// remain allocated during the traversal. Its registry must not be torn down concurrently. A
-/// non-null output callback and its opaque argument must remain valid for synchronous invocation
-/// and must not unwind. During per-heap callbacks it must not reenter operations that create,
-/// destroy, or relink heaps in this subprocess because its heap lock is held.
-pub unsafe extern "C" fn mi_subproc_heap_stats_print_out(
-    subproc_id: mi_subproc_id_t,
-    out: Option<mi_output_fun>,
-    arg: *mut c_void,
-) {
-    let subproc = subproc_id.as_ptr::<MiSubprocStatsPrefix>();
-    if subproc.is_null() {
-        return;
-    }
-    let mut vinfo = mi_heap_print_visit_info_t { out, out_arg: arg };
-    // SAFETY: the caller keeps the subprocess registry stable; `vinfo` is uniquely live through the
-    // synchronous locked traversal and the callback/output contracts forbid unwind and reentry.
-    unsafe {
-        mi_subproc_visit_heaps(
-            subproc_id,
-            Some(mi_heap_print_visitor as mi_heap_visit_fun),
-            ptr::addr_of_mut!(vinfo).cast(),
-        );
-        _mi_stats_print(
-            "subproc",
-            crate::core_types::SubprocSeq::new((*subproc).subproc_seq).get(),
-            ptr::addr_of!((*subproc).stats),
-            out,
-            arg,
-        );
-    }
-}
-
-/// # Safety
-/// `subproc_id` must identify a live initialized subprocess whose stats storage remains allocated;
-/// protocol atomic counter updates are permitted. `stats` must point to a live, aligned,
-/// exclusively writable initialized `mi_stats_t` and must not overlap the subprocess stats.
-pub unsafe extern "C" fn mi_subproc_stats_get_exclusive(
-    subproc_id: mi_subproc_id_t,
-    stats: *mut mi_stats_t,
-) -> bool {
-    if stats.is_null() {
-        return false;
-    }
-    let subproc = subproc_id.as_ptr::<MiSubprocStatsPrefix>();
-    if subproc.is_null() {
-        return false;
-    }
-    // SAFETY: the destination is exclusive and initialized; the live subprocess source is sampled
-    // with atomic field loads and does not overlap it.
-    unsafe { mi_stats_copy(stats, ptr::addr_of!((*subproc).stats)) }
-}
-
-/// # Safety
 /// `subproc_id` must identify a live initialized subprocess whose registry, heaps, and stats remain
 /// allocated during synchronous traversal; registry teardown must not race this call. `stats` must
 /// point to a live, aligned, exclusively writable initialized `mi_stats_t` that does not overlap a
 /// source stats object. Protocol atomic counter updates are permitted.
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 pub unsafe extern "C" fn mi_subproc_stats_get(
     subproc_id: mi_subproc_id_t,
     stats: *mut mi_stats_t,
@@ -698,6 +403,10 @@ pub unsafe extern "C" fn mi_subproc_stats_get(
 /// not overlap allocator-owned source statistics. The current subprocess and its heap registry must
 /// remain live without teardown during the synchronous snapshot; protocol atomic updates are
 /// permitted.
+#[cfg(any(
+    all(test, not(mi_pal = "hooks"), not(miri)),
+    feature = "bench-diagnostics"
+))]
 pub unsafe extern "C" fn mi_stats_get(stats: *mut mi_stats_t) -> bool {
     // SAFETY: the current subprocess, heap registry, and exclusive destination satisfy the delegated
     // synchronous snapshot contract.
@@ -848,40 +557,8 @@ pub(crate) fn mi_stats_summary_get() -> Option<MiStatsSummary> {
 }
 
 /// # Safety
-/// `heap` must be null or identify a live initialized heap that is not torn down or reassociated
-/// during this call. Any associated local thread heap must be current-thread owned and exclusively
-/// available for destructive stats merge. `stats` must point to a live, aligned, exclusively
-/// writable initialized `mi_stats_t` that does not overlap the heap stats. Protocol atomic updates
-/// to heap counters are permitted.
-pub unsafe extern "C" fn mi_heap_stats_get(heap: *mut mi_heap_t, stats: *mut mi_stats_t) -> bool {
-    if stats.is_null() {
-        return false;
-    }
-    let heap = if heap.is_null() {
-        // SAFETY: the runtime keeps the initialized main heap live during this snapshot.
-        unsafe { HeapPtr::new_unchecked(mi_heap_main()) }
-    } else {
-        // SAFETY: the caller supplies the non-null live initialized heap.
-        unsafe { HeapPtr::new_unchecked(heap) }
-    };
-    // SAFETY: the raw contract keeps the destination exclusively writable and
-    // the borrowed heap live while current-thread stats are merged and copied.
-    unsafe {
-        mi_stats_copy(
-            stats,
-            mi_heap_get_stats_borrowed(BorrowedHeap::new_unchecked(heap)),
-        )
-    }
-}
-
-/// # Safety
-/// May collect current-thread allocator state and must not race with allocator teardown.
-pub unsafe extern "C" fn mi_collect_reduce(_target_thread_owned: usize) {
-    unsafe { crate::allocator::thread_heap::mi_collect(false) };
-}
-
-/// # Safety
 /// `subproc_id` must identify a live subproc and any output callback must obey the C ABI.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 pub unsafe extern "C" fn mi_subproc_stats_print_out(
     subproc_id: mi_subproc_id_t,
     out: Option<mi_output_fun>,
@@ -907,12 +584,14 @@ pub unsafe extern "C" fn mi_subproc_stats_print_out(
 
 /// # Safety
 /// Any output callback must obey the C ABI.
+#[cfg(mi_osx_interpose)]
 pub unsafe extern "C" fn mi_stats_print_out(out: Option<mi_output_fun>, arg: *mut c_void) {
     unsafe { mi_subproc_stats_print_out(mi_subproc_current(), out, arg) };
 }
 
 /// # Safety
 /// `out`, when non-null, must be a valid `mi_output_fun` callback pointer encoded as `void*`.
+#[cfg(mi_osx_interpose)]
 pub unsafe extern "C" fn mi_stats_print(out: *mut c_void) {
     let out_fun = if out.is_null() {
         None
@@ -921,31 +600,4 @@ pub unsafe extern "C" fn mi_stats_print(out: *mut c_void) {
         Some(unsafe { core::mem::transmute::<*mut c_void, mi_output_fun>(out) })
     };
     unsafe { mi_stats_print_out(out_fun, ptr::null_mut()) };
-}
-
-/// # Safety
-/// Any output callback must obey the C ABI.
-pub unsafe extern "C" fn mi_thread_stats_print_out(out: Option<mi_output_fun>, arg: *mut c_void) {
-    let theap = unsafe { _mi_theap_default() };
-    if theap.is_null() || !unsafe { mi_theap_is_initialized(theap) } {
-        return;
-    }
-    let theap_ptr = unsafe { ThreadHeapPtr::new_unchecked(theap) };
-    let Some(heap) = (unsafe { theap_ptr.heap() }) else {
-        crate::internal::mi_assert_internal!(false);
-        return;
-    };
-    let heap_seq = crate::core_types::HeapSeq::new(unsafe {
-        (*heap.as_ptr().cast::<MiHeapStatsPrefix>()).heap_seq
-    });
-    unsafe {
-        _mi_stats_print(
-            "heap",
-            heap_seq.get(),
-            ptr::addr_of!((*theap).stats),
-            out,
-            arg,
-        );
-        mi_stats_merge_local_theap_to_heap(ThreadHeapLocal::new_unchecked(theap_ptr));
-    }
 }

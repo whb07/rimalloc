@@ -10,10 +10,7 @@ fn memkind_code_maps_known_and_unknown_values() {
     assert_eq!(MemKind::from(MemKindCode::STATIC), MemKind::Static);
     assert_eq!(MemKind::from(MemKindCode::META), MemKind::Meta);
     assert_eq!(MemKind::from(MemKindCode::OS), MemKind::Os);
-    assert_eq!(MemKind::from(MemKindCode::OS_HUGE), MemKind::OsHuge);
-    assert_eq!(MemKind::from(MemKindCode::OS_REMAP), MemKind::OsRemap);
     assert_eq!(MemKind::from(MemKindCode::ARENA), MemKind::Arena);
-    assert_eq!(MemKind::from(MemKindCode::HEAP_MAIN), MemKind::HeapMain);
     assert_eq!(
         MemKind::from(MemKindCode(99)),
         MemKind::Unknown(MemKindCode(99))
@@ -37,50 +34,9 @@ fn os_memid_round_trips_through_view() {
     };
     assert_eq!(view.base.map(OsMemPtr::as_ptr), Some(base.as_ptr()));
     assert_eq!(view.size.get(), 2048);
-    assert!(matches!(view.kind, OsMemKind::Normal));
-
-    let memid = MemId::<OsMem>::os_huge(
-        Some(base),
-        ReservedBytes::new(4096),
-        InitiallyCommitted(true),
-        InitiallyZero(false),
-        Pinned(true),
-    );
-
-    let MemIdView::Os(view) = MemId::<AnyMem>::view(memid.into_raw()) else {
-        panic!("expected OS memid view");
-    };
-    assert_eq!(view.base.map(OsMemPtr::as_ptr), Some(base.as_ptr()));
-    assert_eq!(view.size.get(), 4096);
-    assert!(view.initially_committed.0);
-    assert!(!view.initially_zero.0);
-    assert!(view.pinned.0);
-    assert!(matches!(view.kind, OsMemKind::Huge));
-}
-
-#[test]
-fn raw_os_remap_memid_maps_to_remap_view() {
-    let mut byte = 0u8;
-    let base = (&mut byte as *mut u8).cast::<c_void>();
-    let raw = crate::internal::memid::mi_memid_t {
-        mem: crate::internal::memid::mi_memid_mem_t {
-            os: crate::internal::memid::mi_memid_os_info_t { base, size: 6144 },
-        },
-        is_pinned: true,
-        initially_committed: false,
-        initially_zero: true,
-        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_OS_REMAP as _,
-    };
-
-    let MemIdView::Os(view) = MemId::<AnyMem>::view(raw) else {
-        panic!("expected remapped OS memid view");
-    };
-    assert_eq!(view.base.map(OsMemPtr::as_ptr), Some(base));
-    assert_eq!(view.size.get(), 6144);
     assert!(!view.initially_committed.0);
     assert!(view.initially_zero.0);
-    assert!(view.pinned.0);
-    assert!(matches!(view.kind, OsMemKind::Remap));
+    assert!(!view.pinned.0);
 }
 
 #[test]

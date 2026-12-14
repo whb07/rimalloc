@@ -171,25 +171,21 @@ impl LayoutRequest {
     }
 }
 
-/// Represents the number of items for `calloc`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ItemCount(pub(crate) usize);
-
-impl ItemCount {
-    pub(crate) fn new(count: usize) -> Self {
-        Self(count)
-    }
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-}
-
+#[cfg(any(
+    test,
+    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
+    mi_export_msvc_aliases
+))]
 #[derive(Clone, Copy)]
 pub(crate) struct CallocRequest {
     layout: LayoutRequest,
 }
 
+#[cfg(any(
+    test,
+    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
+    mi_export_msvc_aliases
+))]
 impl CallocRequest {
     #[cfg(test)]
     pub(crate) fn new(count: usize, size: usize) -> Result<Self, LayoutError> {
@@ -369,7 +365,13 @@ impl LayoutRequest {
     }
 }
 
+#[cfg(any(
+    test,
+    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
+    mi_export_msvc_aliases
+))]
 impl CallocRequest {
+    #[cfg(any(test, mi_export_msvc_aliases))]
     pub(crate) fn total(self) -> RequestedSize {
         self.layout.requested()
     }

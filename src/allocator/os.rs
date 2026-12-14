@@ -11,21 +11,29 @@ use crate::allocator::options::{
     _mi_verbose_message, _mi_warning_message_fmt, mi_option_get, mi_option_get_size,
     mi_option_is_enabled, mi_option_t,
 };
-use crate::allocator::stats::{_mi_clock_end, _mi_clock_start, mi_stats_t};
+use crate::allocator::stats::mi_stats_t;
 use crate::atomic::mi_lock_t;
-use crate::bits::{MI_GiB, MI_INTPTR_SIZE, MI_KiB, MI_MAX_VABITS, MI_MiB};
+#[cfg(not(mi_pal = "hooks"))]
+use crate::bits::MI_GiB;
+use crate::bits::{MI_INTPTR_SIZE, MI_KiB, MI_MAX_VABITS, MI_MiB};
 use crate::core_types::{
-    BorrowedSubproc, CommittedBytes, InitiallyZero, MemId, MemIdView, OsMem, OsMemId, OsMemKind,
-    OsMemPtr, OsPageSize, Pinned, ReservedBytes, SubprocPtr, ptr_exposed_addr,
+    BorrowedSubproc, CommittedBytes, InitiallyZero, MemId, MemIdView, OsMem, OsMemId, OsMemPtr,
+    OsPageSize, Pinned, ReservedBytes, SubprocPtr, ptr_exposed_addr,
 };
 use crate::internal::memid::{_mi_memid_none, mi_memid_t};
 use crate::internal::{
     __mi_stat_counter_increase_mt, __mi_stat_decrease_mt, __mi_stat_increase_mt, _mi_align_up,
     _mi_align_up_ptr, _mi_is_power_of_two, _mi_memzero_aligned, _mi_preloading, _mi_subproc,
-    MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED, mi_theap_is_initialized,
+    MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED,
 };
+#[cfg(not(mi_pal = "hooks"))]
+use crate::internal::mi_theap_is_initialized;
 use crate::prim::mi_os_mem_config_t;
-use crate::prim::{_mi_prim_alloc, _mi_prim_alloc_huge_os_pages, _mi_prim_commit, _mi_prim_decommit, _mi_prim_free, _mi_prim_mem_init, _mi_prim_numa_node, _mi_prim_numa_node_count, _mi_prim_protect, _mi_prim_reset, _mi_prim_reuse};
+use crate::prim::{
+    _mi_prim_alloc, _mi_prim_commit, _mi_prim_decommit, _mi_prim_free, _mi_prim_mem_init,
+    _mi_prim_numa_node, _mi_prim_numa_node_count, _mi_prim_protect, _mi_prim_reset, _mi_prim_reuse,
+};
+#[cfg(not(mi_pal = "hooks"))]
 use crate::allocator::init::{_mi_theap_default};
 use crate::types::{
     MI_MAX_ARENAS, mi_arena_t, mi_commit_fun_t, mi_heap_t, mi_page_t, mi_subproc_t,
@@ -39,14 +47,17 @@ pub const MI_DEFAULT_PHYSICAL_MEMORY_IN_KIB: usize = if MI_INTPTR_SIZE < 8 {
     MI_DEFAULT_PHYSICAL_MEMORY_IN_KIB_32_GIB
 };
 
+#[cfg(not(mi_pal = "hooks"))]
 pub const MI_HINT_ALIGN: usize = 4usize << 20;
+#[cfg(not(mi_pal = "hooks"))]
 pub const MI_HINT_BASE: usize = 2usize << 40;
+#[cfg(not(mi_pal = "hooks"))]
 pub const MI_HINT_AREA: usize = 4usize << 40;
+#[cfg(not(mi_pal = "hooks"))]
 pub const MI_HINT_MAX: usize = 30usize << 40;
-pub const MI_HUGE_OS_PAGE_SIZE: usize = MI_GiB;
 
+#[cfg(not(mi_pal = "hooks"))]
 static ALIGNED_BASE: AtomicUsize = AtomicUsize::new(0);
-static MI_HUGE_START: AtomicUsize = AtomicUsize::new(0);
 static MI_NUMA_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// A successful primitive OS allocation result.
@@ -450,6 +461,7 @@ pub unsafe extern "C" fn _mi_os_init() {
 /// OS configuration must be initialized and stable. In secure or release
 /// builds, the current thread's default heap must remain live and initialized
 /// while its random state is advanced.
+#[cfg(not(mi_pal = "hooks"))]
 #[inline(never)]
 pub unsafe extern "C" fn _mi_os_get_aligned_hint(try_alignment: usize, size: usize) -> *mut c_void {
     // SAFETY: the caller keeps initialized configuration stable while this
@@ -978,15 +990,9 @@ pub(crate) unsafe extern "C" fn _mi_os_free_ex(
 /// A validated OS allocation backing range and its primitive-free dispatch plan.
 ///
 /// This is geometry only and does not prove allocation ownership or liveness.
-enum OsFreeBackingRange {
-    Huge {
-        base: OsMemPtr,
-        size: ReservedBytes,
-    },
-    Primitive {
-        memid: OsMemId,
-        committed: CommittedBytes,
-    },
+struct OsFreeBackingRange {
+    memid: OsMemId,
+    committed: CommittedBytes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1094,24 +1100,16 @@ impl OsFreeBackingRange {
         };
 
         let size = ReservedBytes::new(backing_size);
-        if matches!(&os.kind, OsMemKind::Huge) {
-            if !os.pinned.0 {
-                return None;
-            }
-            Some(Self::Huge { base, size })
-        } else {
-            Some(Self::Primitive {
-                memid: OsMemId {
-                    base: Some(base),
-                    size,
-                    initially_committed: os.initially_committed,
-                    initially_zero: os.initially_zero,
-                    pinned: os.pinned,
-                    kind: OsMemKind::Normal,
-                },
-                committed: CommittedBytes::new(committed),
-            })
-        }
+        Some(Self {
+            memid: OsMemId {
+                base: Some(base),
+                size,
+                initially_committed: os.initially_committed,
+                initially_zero: os.initially_zero,
+                pinned: os.pinned,
+            },
+            committed: CommittedBytes::new(committed),
+        })
     }
 }
 
@@ -1150,15 +1148,11 @@ unsafe fn _mi_os_free_ex_typed(
         );
         crate::internal::mi_assert_internal!(range.is_some());
         let Some(range) = range else { return };
-        match range {
-            OsFreeBackingRange::Huge { base, size } => {
-                mi_os_free_huge_os_pages(Some(base), size, subproc);
-            }
-            OsFreeBackingRange::Primitive { memid, committed } => {
-                let addr = memid.base.and_then(|base| NonNull::new(base.as_ptr()));
-                mi_os_prim_free_range(addr, memid.size, committed, subproc);
-            }
-        }
+        let addr = range
+            .memid
+            .base
+            .and_then(|base| NonNull::new(base.as_ptr()));
+        mi_os_prim_free_range(addr, range.memid.size, range.committed, subproc);
     }
 }
 
@@ -1682,111 +1676,6 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
     p
 }
 
-#[inline]
-fn mi_os_huge_reservation_size(pages: usize) -> Option<ReservedBytes> {
-    pages
-        .checked_mul(MI_HUGE_OS_PAGE_SIZE)
-        .map(ReservedBytes::new)
-}
-
-#[inline]
-fn mi_os_huge_reservation_end(start: usize, size: ReservedBytes) -> Option<usize> {
-    start.checked_add(size.get())
-}
-
-#[inline]
-fn mi_os_claim_huge_pages(pages: usize) -> Option<(usize, ReservedBytes)> {
-
-    {
-        let size = mi_os_huge_reservation_size(pages)?;
-        let mut huge_start = MI_HUGE_START.load(Ordering::Relaxed);
-        loop {
-            let mut start = huge_start;
-            if start == 0 {
-                start = 8usize << 40;
-                if MI_SECURE != 0 || MI_DEBUG == 0 {
-                    // SAFETY: process initialization publishes the default
-                    // thread-heap pointer before huge reservations can run.
-                    let theap = unsafe { _mi_theap_default() };
-                    // SAFETY: `theap` is the live process-default metadata;
-                    // this predicate only reads its initialized-state marker.
-                    if unsafe { crate::internal::mi_theap_is_initialized(theap) } {
-                        // SAFETY: the preceding predicate established initialized
-                        // default-thread-heap random state for this synchronous use.
-                        let r = unsafe { crate::internal::_mi_theap_random_next(theap) };
-                        let random_offset = MI_HUGE_OS_PAGE_SIZE * ((r >> 17) & 0x0FFF);
-                        start = start.checked_add(random_offset)?;
-                    } else {
-                        _mi_warning_message_fmt(format_args!(
-                            "failed to randomize the start address of huge pages allocation ({} bytes at {:p})",
-                            size.get(),
-                            ptr::without_provenance_mut::<c_void>(start)
-                        ));
-                    }
-                }
-            }
-            let end = mi_os_huge_reservation_end(start, size)?;
-            match MI_HUGE_START.compare_exchange_weak(
-                huge_start,
-                end,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some((start, size)),
-                Err(current) => huge_start = current,
-            }
-        }
-    }
-}
-
-/// Release a contiguous huge-page backing one primitive page at a time.
-///
-/// # Safety
-/// When present, `p` and `size` must describe a live contiguous backing made of
-/// whole `MI_HUGE_OS_PAGE_SIZE` primitive mappings, each releasable exactly once.
-/// The range must not be concurrently used, reused, or freed. A supplied
-/// `subproc` must remain live and own all reserved/committed accounting;
-/// otherwise current-subprocess lookup must remain valid. OS configuration and
-/// primitive dispatch must remain initialized and stable. `None` or zero size is
-/// accepted as a no-op.
-#[inline]
-unsafe fn mi_os_free_huge_os_pages(
-    p: Option<OsMemPtr>,
-    size: ReservedBytes,
-    subproc: Option<BorrowedSubproc>,
-) {
-    let mut size = size.get();
-    let Some(p) = p else {
-        return;
-    };
-    if size == 0 {
-        return;
-    }
-    // SAFETY: the caller keeps each separately mapped huge page, primitive
-    // dispatch, and accounting subprocess valid through ordered page release.
-    // Huge-page allocation used these same scalar addresses as primitive hints;
-    // no provenance from one released mapping is reused for the next mapping.
-    unsafe {
-        let mut address = ptr_exposed_addr(p.as_ptr());
-        while size >= MI_HUGE_OS_PAGE_SIZE {
-            mi_os_prim_free_range(
-                NonNull::new(ptr::without_provenance_mut::<c_void>(address)),
-                ReservedBytes::new(MI_HUGE_OS_PAGE_SIZE),
-                CommittedBytes::new(MI_HUGE_OS_PAGE_SIZE),
-                subproc,
-            );
-            size -= MI_HUGE_OS_PAGE_SIZE;
-            if size != 0 {
-                let Some(next) = address.checked_add(MI_HUGE_OS_PAGE_SIZE) else {
-                    crate::internal::mi_assert_internal!(false);
-                    return;
-                };
-                address = next;
-            }
-        }
-    }
-}
-
 /// Return the process-wide NUMA node count, initializing its atomic cache when needed.
 ///
 /// The allocator lifecycle completes `_mi_os_init` and primitive dispatch
@@ -1858,224 +1747,6 @@ pub(crate) fn _mi_os_numa_node_typed() -> crate::core_types::NumaNode {
     crate::core_types::NumaNode::new(_mi_os_numa_node())
 }
 
-/// # Safety
-/// `memid` must be non-null, aligned, and uniquely writable for one memory ID.
-/// Any non-null `pages_reserved` and `psize` outputs must likewise be aligned
-/// and uniquely writable for one `usize`. The returned memory must be released
-/// through the matching OS huge-page free path.
-// SAFETY: this internal ABI boundary initializes each caller-provided output,
-// then publishes only successfully mapped contiguous huge pages and their MemId.
-pub unsafe extern "C" fn _mi_os_alloc_huge_os_pages(
-    pages: usize,
-    numa_node: i32,
-    max_msecs: i64,
-    pages_reserved: *mut usize,
-    psize: *mut usize,
-    memid: *mut mi_memid_t,
-) -> *mut c_void {
-    // SAFETY: the caller keeps every non-null output uniquely writable for the
-    // transaction; primitive mappings are accessed only through their returned
-    // ranges, and successful pages remain live through MemId publication.
-    unsafe {
-        if !memid.is_null() {
-            *memid = _mi_memid_none();
-        }
-        if !psize.is_null() {
-            *psize = 0;
-        }
-        if !pages_reserved.is_null() {
-            *pages_reserved = 0;
-        }
-        if memid.is_null() {
-            return ptr::null_mut();
-        }
-        let Some((start, size)) = mi_os_claim_huge_pages(pages) else {
-            return ptr::null_mut();
-        };
-
-        let start_t = _mi_clock_start();
-        let mut page = 0usize;
-        let mut all_zero = true;
-        let mut mapped_start = None;
-        let mut mapped_start_address = None;
-        while page < pages {
-            let offset = page * MI_HUGE_OS_PAGE_SIZE;
-            let addr = ptr::without_provenance_mut::<c_void>(start + offset);
-            let mut is_zero = false;
-            let mut p: *mut c_void = ptr::null_mut();
-            let err = _mi_prim_alloc_huge_os_pages(
-                addr,
-                MI_HUGE_OS_PAGE_SIZE,
-                numa_node,
-                &mut is_zero,
-                &mut p,
-            );
-            if !is_zero {
-                all_zero = false;
-            }
-            if err != 0 {
-                _mi_warning_message_fmt(format_args!(
-                    "unable to allocate huge OS page (error: {} (0x{:x}), address: {:p}, size: {:x} bytes)\n",
-                    err, err, addr, MI_HUGE_OS_PAGE_SIZE
-                ));
-                break;
-            }
-            if p != addr {
-                if !p.is_null() {
-                    _mi_warning_message_fmt(format_args!(
-                        "could not allocate contiguous huge OS page {} at {:p}\n",
-                        page, addr
-                    ));
-                    // SAFETY: the primitive returned this committed mapping, but
-                    // allocator statistics have not yet recorded it; release it
-                    // directly so no uncharged counters are decremented.
-                    let free_err = _mi_prim_free(p, MI_HUGE_OS_PAGE_SIZE);
-                    if free_err != 0 {
-                        _mi_warning_message_fmt(format_args!(
-                            "unable to free OS memory (error: {} (0x{:x}), size: 0x{:x} bytes, address: {:p})\n",
-                            free_err, free_err, MI_HUGE_OS_PAGE_SIZE, p
-                        ));
-                    }
-                }
-                break;
-            }
-
-            let mapped = NonNull::new(p);
-            crate::internal::mi_assert_internal!(mapped.is_some());
-            let Some(mapped) = mapped else { break };
-            if page == 0 {
-                mapped_start = Some(mapped);
-                mapped_start_address = Some(ptr_exposed_addr(mapped.as_ptr()));
-            }
-            crate::internal::mi_assert_internal!(mapped_start.is_some());
-            crate::internal::mi_assert_internal!(
-                ptr_exposed_addr(mapped.as_ptr()) == mapped_start_address.unwrap_or(start) + offset
-            );
-
-            page += 1;
-            let subproc = _mi_subproc();
-            if !subproc.is_null() {
-                let stats = ptr::addr_of_mut!((*subproc.cast::<MiSubprocStatsPrefix>()).stats);
-                let committed = CommittedBytes::new(MI_HUGE_OS_PAGE_SIZE);
-                let reserved = ReservedBytes::new(MI_HUGE_OS_PAGE_SIZE);
-                __mi_stat_increase_mt(ptr::addr_of_mut!((*stats).committed), committed.get());
-                __mi_stat_increase_mt(ptr::addr_of_mut!((*stats).reserved), reserved.get());
-            }
-
-            if max_msecs > 0 {
-                let mut elapsed = _mi_clock_end(start_t);
-                if page >= 1 {
-                    let estimate = (elapsed / (page as i64 + 1)) * pages as i64;
-                    if estimate > 2 * max_msecs {
-                        elapsed = max_msecs + 1;
-                    }
-                }
-                if elapsed > max_msecs {
-                    _mi_warning_message_fmt(format_args!(
-                        "huge OS page allocation timed out (after allocating {} page(s))\n",
-                        page
-                    ));
-                    break;
-                }
-            }
-        }
-
-        let allocated = page * MI_HUGE_OS_PAGE_SIZE;
-        crate::internal::mi_assert_internal!(allocated <= size.get());
-        if !pages_reserved.is_null() {
-            *pages_reserved = page;
-        }
-        if !psize.is_null() {
-            *psize = allocated;
-        }
-        let Some(mapped_start) = mapped_start else {
-            return ptr::null_mut();
-        };
-        crate::internal::mi_assert_internal!(page != 0);
-        *memid = crate::core_types::MemId::<crate::core_types::OsMem>::os_huge(
-            crate::core_types::OsMemPtr::new(mapped_start.as_ptr()),
-            crate::core_types::ReservedBytes::new(allocated),
-            crate::core_types::InitiallyCommitted(true),
-            crate::core_types::InitiallyZero(all_zero),
-            crate::core_types::Pinned(true),
-        )
-        .into_raw();
-        crate::internal::mi_assert!((*memid).is_pinned);
-        mapped_start.as_ptr()
-    }
-}
-
-/// # Safety
-/// OS configuration, primitive callbacks, and current subprocess statistics
-/// must remain live and initialized. Each optional output must be null or point
-/// to aligned writable storage for its type. A successful returned mapping must
-/// remain live until the caller releases it through `mi_os_free`. On success,
-/// `base` and `full_size` receive the backing release range, which may differ
-/// from the returned usable address; the caller must release that backing
-/// accordingly. On failure, all optional outputs remain untouched.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-unsafe fn mi_os_alloc_aligned_ex(
-    size: usize,
-    alignment: usize,
-    commit: bool,
-    allow_large: bool,
-    is_committed: *mut bool,
-    is_pinned: *mut bool,
-    base: *mut *mut c_void,
-    full_size: *mut usize,
-) -> *mut c_void {
-    // SAFETY: the exported boundary keeps primitive configuration and
-    // subprocess state live while producing matching mapping metadata.
-    let Some((p, memid)) =
-        (unsafe { mi_os_alloc_aligned_memid(size, alignment, commit, allow_large) })
-    else {
-        return core::ptr::null_mut();
-    };
-    let memid = memid.into_raw();
-    if !is_committed.is_null() {
-        // SAFETY: the contract makes this optional bool output writable.
-        unsafe { *is_committed = memid.initially_committed };
-    }
-    if !is_pinned.is_null() {
-        // SAFETY: the contract makes this optional bool output writable.
-        unsafe { *is_pinned = memid.is_pinned };
-    }
-    if !base.is_null()
-        || !full_size.is_null()
-        || (memid.initially_committed && !memid.initially_zero)
-    {
-        let (os_base, os_size) = match crate::core_types::MemId::view(memid) {
-            crate::core_types::MemIdView::Os(os) => (
-                os.base.map(|p| p.as_ptr()).unwrap_or(core::ptr::null_mut()),
-                os.size.get(),
-            ),
-            crate::core_types::MemIdView::External(external) => (
-                external
-                    .base
-                    .map(|p| p.as_ptr())
-                    .unwrap_or(core::ptr::null_mut()),
-                external.size.get(),
-            ),
-            _ => (core::ptr::null_mut(), 0),
-        };
-        if !base.is_null() {
-            // SAFETY: the contract makes this optional pointer output writable.
-            unsafe { *base = os_base };
-        }
-        if !full_size.is_null() {
-            // SAFETY: the contract makes this optional size output writable.
-            unsafe { *full_size = os_size };
-        }
-        if memid.initially_committed && !memid.initially_zero {
-            // SAFETY: the successful MemId identifies the full live writable
-            // backing range, which requires explicit zeroing for this API.
-            unsafe { _mi_memzero_aligned(os_base, os_size) };
-        }
-    }
-    p.as_ptr()
-}
-
 #[cfg(test)]
 mod tests {
     use core::mem::size_of;
@@ -2111,34 +1782,19 @@ mod tests {
             assert!(alignment.is_power_of_two());
 
             let alloc_and_check = || {
-                let mut base = ptr::null_mut();
-                let mut full_size = 0;
-                let p = mi_os_alloc_aligned_ex(
-                    size,
-                    alignment,
-                    true,
-                    false,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut base,
-                    &mut full_size,
-                );
+                let mut memid = _mi_memid_none();
+                let p = _mi_os_alloc_aligned(size, alignment, true, false, &mut memid);
                 assert!(!p.is_null());
-                assert_eq!(p, base);
-                assert_eq!(full_size, size);
+                let MemIdView::Os(os) = MemId::view(memid) else {
+                    panic!("expected OS memid");
+                };
+                assert_eq!(os.base.map(OsMemPtr::as_ptr), Some(p));
+                assert_eq!(os.size.get(), size);
                 assert_eq!((p as usize) % alignment, 0);
-                p
+                (p, memid)
             };
 
-            let free_os = |p: *mut c_void| {
-                let memid = crate::core_types::MemId::<crate::core_types::OsMem>::os(
-                    crate::core_types::OsMemPtr::new(p),
-                    crate::core_types::ReservedBytes::new(size),
-                    InitiallyCommitted(true),
-                    InitiallyZero(false),
-                    Pinned(false),
-                )
-                .into_raw();
+            let free_os = |(p, memid): (*mut c_void, mi_memid_t)| {
                 _mi_os_free(p, size, memid);
             };
 
@@ -2227,34 +1883,6 @@ mod tests {
     }
 
     #[test]
-    fn huge_page_reservation_geometry_rejects_overflow() {
-        assert_eq!(mi_os_huge_reservation_size(0), Some(ReservedBytes::new(0)));
-        let one = mi_os_huge_reservation_size(1).unwrap();
-        assert_eq!(one, ReservedBytes::new(MI_HUGE_OS_PAGE_SIZE));
-        assert!(mi_os_huge_reservation_size(usize::MAX).is_none());
-
-        assert_eq!(
-            mi_os_huge_reservation_end(usize::MAX - one.get(), one),
-            Some(usize::MAX)
-        );
-        assert!(mi_os_huge_reservation_end(usize::MAX - one.get() + 1, one).is_none());
-    }
-
-    #[test]
-    fn huge_page_allocation_rejects_null_memid_before_primitive_work() {
-        let mut pages_reserved = usize::MAX;
-        let mut size = usize::MAX;
-        // SAFETY: the optional outputs are uniquely writable; a null mandatory
-        // MemId is intentionally supplied to exercise preflight rejection.
-        let result = unsafe {
-            _mi_os_alloc_huge_os_pages(1, 0, 0, &mut pages_reserved, &mut size, ptr::null_mut())
-        };
-        assert!(result.is_null());
-        assert_eq!(pages_reserved, 0);
-        assert_eq!(size, 0);
-    }
-
-    #[test]
     fn os_commit_no_effective_range_reports_success_without_zeroing() {
         // SAFETY: null and empty input is the documented no-op case; default OS
         // configuration and subprocess statistics remain live for the call.
@@ -2311,15 +1939,11 @@ mod tests {
             initially_committed: InitiallyCommitted(true),
             initially_zero: InitiallyZero(false),
             pinned: Pinned(false),
-            kind: OsMemKind::Normal,
         }
     }
 
     fn primitive_plan(range: OsFreeBackingRange) -> (OsMemPtr, ReservedBytes, CommittedBytes) {
-        let OsFreeBackingRange::Primitive { memid, committed } = range else {
-            panic!("expected primitive OS free plan")
-        };
-        (memid.base.unwrap(), memid.size, committed)
+        (range.memid.base.unwrap(), range.memid.size, range.committed)
     }
 
     #[test]
@@ -2648,47 +2272,11 @@ mod tests {
     }
 
     #[test]
-    fn os_free_backing_range_validates_primitive_dispatch_kind() {
+    fn os_free_backing_range_preserves_pinned_flag() {
         let page = page_size(16);
         let mut storage = [0u8; 128];
         let base = aligned_ptr(&mut storage, page.get());
         let usable = NonNull::new(base);
-
-        let mut huge = os_memid(base, 64);
-        huge.kind = OsMemKind::Huge;
-        huge.pinned = Pinned(true);
-        let plan = OsFreeBackingRange::from_usable(
-            usable,
-            ReservedBytes::new(16),
-            huge,
-            ReservedBytes::new(64),
-            true,
-            page,
-        )
-        .unwrap();
-        let OsFreeBackingRange::Huge {
-            base: huge_base,
-            size: huge_size,
-        } = plan
-        else {
-            panic!("expected huge OS free plan")
-        };
-        assert_eq!(huge_base.as_ptr(), base);
-        assert_eq!(huge_size, ReservedBytes::new(64));
-
-        let mut unpinned_huge = os_memid(base, 64);
-        unpinned_huge.kind = OsMemKind::Huge;
-        assert!(
-            OsFreeBackingRange::from_usable(
-                usable,
-                ReservedBytes::new(16),
-                unpinned_huge,
-                ReservedBytes::new(64),
-                true,
-                page,
-            )
-            .is_none()
-        );
 
         let mut pinned_normal = os_memid(base, 64);
         pinned_normal.pinned = Pinned(true);
@@ -2701,11 +2289,7 @@ mod tests {
             page,
         )
         .unwrap();
-        let OsFreeBackingRange::Primitive { memid, .. } = plan else {
-            panic!("expected primitive OS free plan")
-        };
-        assert!(memid.pinned.0);
-        assert!(matches!(memid.kind, OsMemKind::Normal));
+        assert!(plan.memid.pinned.0);
     }
 
     #[test]

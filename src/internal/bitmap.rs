@@ -1,13 +1,6 @@
 //! Bitmap, page-map, page-queue, arena metadata
 
-// Retains upstream bitmap sizing constants and optional SIMD scaffolding used
-// by selected arena configurations.
-#![allow(
-    dead_code,
-    non_camel_case_types,
-    non_snake_case,
-    non_upper_case_globals
-)]
+#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 use core::ffi::c_void;
 use core::ptr;
@@ -15,21 +8,18 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::allocator::arena::MI_ARENA_BCHUNK_BITS;
 use crate::allocator::stats::{MI_CBIN_COUNT, MI_CBIN_HUGE, MI_CBIN_NONE, MI_CBIN_SMALL};
-use crate::bits::{MI_SIZE_BITS, MI_SIZE_SHIFT, MI_SIZE_SIZE, mi_ctz, mi_popcount};
+use crate::bits::{MI_SIZE_SHIFT, MI_SIZE_SIZE, mi_ctz, mi_popcount};
 use crate::core_types::{
     ArenaPtr, SliceCount, SliceIndex, SliceRange, ThreadLocalClaimCallback, ThreadSeq,
 };
 use crate::types::{mi_arena_t, mi_forall_set_fun_t};
-
-pub const MI_BITMAP_H: usize = 1;
-pub const MI_OPT_SIMD: usize = 0;
 
 mod bfield;
 mod chunk_bits;
 mod chunkmap;
 pub use bfield::{
     mi_bfield_all_set, mi_bfield_clear_least_bit, mi_bfield_clz, mi_bfield_ctz, mi_bfield_one,
-    mi_bfield_popcount, mi_bfield_zero,
+    mi_bfield_popcount,
 };
 use bfield::{
     mi_bfield_atomic_clear, mi_bfield_atomic_clear_mask, mi_bfield_atomic_clear_once_set,
@@ -47,7 +37,6 @@ use chunkmap::{
 
 pub const MI_BFIELD_BITS_SHIFT: usize = MI_SIZE_SHIFT + 3;
 pub const MI_BFIELD_BITS: usize = 1 << MI_BFIELD_BITS_SHIFT;
-pub const MI_BFIELD_SIZE: usize = MI_BFIELD_BITS / 8;
 pub const MI_BFIELD_LO_BIT8: usize = (!0usize) / 0xFF;
 pub const MI_BFIELD_HI_BIT8: usize = MI_BFIELD_LO_BIT8 << 7;
 
@@ -57,11 +46,7 @@ pub const MI_BCHUNK_FIELDS: usize = MI_BCHUNK_BITS / MI_BFIELD_BITS;
 pub const MI_BCHUNKMAP_BITS: usize = MI_BCHUNK_BITS;
 
 pub const MI_BITMAP_MAX_CHUNK_COUNT: usize = MI_BCHUNKMAP_BITS;
-pub const MI_BITMAP_MIN_CHUNK_COUNT: usize = 1;
-pub const MI_BITMAP_DEFAULT_CHUNK_COUNT: usize = if MI_SIZE_BITS > 32 { 64 } else { 1 };
 pub const MI_BITMAP_MAX_BIT_COUNT: usize = MI_BITMAP_MAX_CHUNK_COUNT * MI_BCHUNK_BITS;
-pub const MI_BITMAP_MIN_BIT_COUNT: usize = MI_BITMAP_MIN_CHUNK_COUNT * MI_BCHUNK_BITS;
-pub const MI_BITMAP_DEFAULT_BIT_COUNT: usize = MI_BITMAP_DEFAULT_CHUNK_COUNT * MI_BCHUNK_BITS;
 
 pub type mi_bfield_t = usize;
 pub type mi_xset_t = bool;
@@ -664,32 +649,7 @@ fn mi_bchunk_all_are_set_relaxed(chunk: &mi_bchunk_t) -> bool {
     true
 }
 
-#[inline]
-fn mi_bchunk_bsr(chunk: &mi_bchunk_t, pidx: &mut usize) -> bool {
-    for i in (0..MI_BCHUNK_FIELDS).rev() {
-        let b = chunk.bfields[i].load(Ordering::Relaxed);
-        let mut idx = 0usize;
-        if mi_bfield_find_highest_bit(b, &mut idx) {
-            *pidx = (i * MI_BFIELD_BITS) + idx;
-            return true;
-        }
-    }
-    false
-}
-
-#[inline]
-fn mi_bchunk_bsr_inv(chunk: &mi_bchunk_t, pidx: &mut usize) -> bool {
-    for i in (0..MI_BCHUNK_FIELDS).rev() {
-        let b = chunk.bfields[i].load(Ordering::Relaxed);
-        let mut idx = 0usize;
-        if mi_bfield_find_highest_bit(!b, &mut idx) {
-            *pidx = (i * MI_BFIELD_BITS) + idx;
-            return true;
-        }
-    }
-    false
-}
-
+#[cfg(test)]
 #[inline]
 fn mi_bchunk_popcount(chunk: &mi_bchunk_t) -> usize {
     let mut popcount = 0usize;
@@ -1199,13 +1159,6 @@ pub unsafe fn mi_bitmap_is_set(bitmap: *mut mi_bitmap_t, idx: usize) -> bool {
 }
 
 /// # Safety
-/// `bitmap` must point to an initialized bitmap, and `idx` must be a valid bit index.
-#[inline(never)]
-pub unsafe fn mi_bitmap_is_clear(bitmap: *mut mi_bitmap_t, idx: usize) -> bool {
-    unsafe { mi_bitmap_is_clearN(bitmap, idx, 1) }
-}
-
-/// # Safety
 /// `bitmap` must point to an initialized bitmap.
 #[inline(never)]
 pub unsafe fn mi_bitmap_is_all_clear(bitmap: *mut mi_bitmap_t) -> bool {
@@ -1227,29 +1180,8 @@ pub unsafe fn mi_bitmap_clear_once_set(bitmap: *mut mi_bitmap_t, idx: usize) {
 }
 
 /// # Safety
-/// `bitmap` must point to an initialized bitmap and `idx` must be valid for a `usize` write.
-#[inline(never)]
-pub unsafe fn mi_bitmap_bsr(bitmap: *mut mi_bitmap_t, idx: *mut usize) -> bool {
-    unsafe {
-        let chunkmap_max = mi_bitmap_chunk_count(bitmap).div_ceil(MI_BFIELD_BITS);
-        for i in (0..chunkmap_max).rev() {
-            let cmap = (*bitmap).chunkmap.bfields[i].load(Ordering::Relaxed);
-            let mut cmap_idx = 0usize;
-            if mi_bfield_find_highest_bit(cmap, &mut cmap_idx) {
-                let chunk_idx = (i * MI_BFIELD_BITS) + cmap_idx;
-                let mut cidx = 0usize;
-                if mi_bchunk_bsr(&(*bitmap).chunks[chunk_idx], &mut cidx) {
-                    *idx = (chunk_idx * MI_BCHUNK_BITS) + cidx;
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
-/// # Safety
 /// `bitmap` must point to an initialized bitmap.
+#[cfg(test)]
 #[inline(never)]
 pub unsafe fn mi_bitmap_popcount(bitmap: *mut mi_bitmap_t) -> usize {
     unsafe {
@@ -1534,35 +1466,6 @@ pub unsafe fn mi_bbitmap_unsafe_setN(bbitmap: *mut mi_bbitmap_t, idx: usize, n: 
 }
 
 /// # Safety
-/// `bbitmap` must point to an initialized bbitmap and `idx` must be valid for a `usize` write.
-#[inline(never)]
-pub unsafe fn mi_bbitmap_bsr_inv(bbitmap: *mut mi_bbitmap_t, idx: *mut usize) -> bool {
-    unsafe {
-        let chunk_count = mi_bbitmap_chunk_count(bbitmap);
-        let chunkmap_max = chunk_count.div_ceil(MI_BFIELD_BITS);
-        let mut skip_at_top = chunk_count % MI_BFIELD_BITS;
-        for i in (0..chunkmap_max).rev() {
-            let mut cmap = (*bbitmap).chunkmap.bfields[i].load(Ordering::Relaxed);
-            if skip_at_top > 0 {
-                let mask_top = (!mi_bfield_zero()) << (MI_BFIELD_BITS - skip_at_top);
-                skip_at_top = 0;
-                cmap |= mask_top;
-            }
-            let mut cmap_idx = 0usize;
-            if mi_bfield_find_highest_bit(!cmap, &mut cmap_idx) {
-                let chunk_idx = (i * MI_BFIELD_BITS) + cmap_idx;
-                let mut cidx = 0usize;
-                if mi_bchunk_bsr_inv(&(*bbitmap).chunks[chunk_idx], &mut cidx) {
-                    *idx = (chunk_idx * MI_BCHUNK_BITS) + cidx;
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
-/// # Safety
 /// `bbitmap` must point to an initialized bbitmap.
 #[inline(never)]
 pub unsafe fn mi_bbitmap_setN(bbitmap: *mut mi_bbitmap_t, idx: usize, mut n: usize) -> bool {
@@ -1663,6 +1566,7 @@ pub unsafe fn mi_bbitmap_is_xsetN(
 
 /// # Safety
 /// `bbitmap` must point to an initialized bbitmap.
+#[cfg(test)]
 #[inline]
 pub unsafe fn mi_bbitmap_is_setN(bbitmap: *mut mi_bbitmap_t, idx: usize, n: usize) -> bool {
     unsafe { mi_bbitmap_is_xsetN(MI_BIT_SET, bbitmap, idx, n) }
@@ -2017,9 +1921,6 @@ pub unsafe fn mi_bbitmap_try_find_and_clearN(
         found
     }
 }
-
-type mi_bchunk_xsetNC_fun_t =
-    fn(mi_xset_t, &mi_bchunk_t, usize, usize, Option<&mut usize>, Option<&mut bool>) -> bool;
 
 #[cfg(test)]
 mod tests {

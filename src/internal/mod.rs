@@ -1,9 +1,6 @@
 //! Mechanical translation of `include/mimalloc/internal.h`.
 
-// Retains upstream internal macro aliases and inline helpers for ABI/layout
-// parity across platform and feature combinations.
 #![allow(
-    dead_code,
     non_camel_case_types,
     non_snake_case,
     non_upper_case_globals,
@@ -37,9 +34,11 @@ pub(crate) use crate::allocator::arena::{
     _mi_arena_memid_is_suitable, _mi_arenas_alloc, _mi_arenas_alloc_aligned, _mi_arenas_free,
 };
 pub(crate) use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+pub(crate) use crate::allocator::init::{_mi_auto_process_done, _mi_auto_process_init};
 pub(crate) use crate::allocator::init::{
-    _mi_auto_process_done, _mi_auto_process_init, _mi_is_heap_main, _mi_preloading, _mi_subproc,
-    _mi_theap_guarded_init, _mi_theap_options_init, _mi_thread_done, _mi_thread_id,
+    _mi_is_heap_main, _mi_preloading, _mi_subproc, _mi_theap_guarded_init, _mi_theap_options_init,
+    _mi_thread_done, _mi_thread_id,
 };
 pub(crate) use crate::allocator::page::_mi_deferred_free;
 pub use crate::allocator::page::{MI_LARGE_MAX_OBJ_SIZE, mi_page_is_abandoned};
@@ -60,7 +59,7 @@ pub(crate) use crate::os::{
     _mi_os_page_size_typed, _mi_os_purge_ex, _mi_os_reuse, _mi_os_virtual_address_bits,
 };
 pub use crate::pal::{_mi_memcpy, _mi_memset};
-pub(crate) use crate::prim::{_mi_allocator_done, _mi_allocator_init};
+pub(crate) use crate::prim::_mi_allocator_init;
 use crate::types::{mi_block_t, mi_heap_t, mi_page_queue_t, mi_page_t, mi_theap_t};
 #[cfg(test)]
 pub use block_link::mi_block_set_nextx;
@@ -87,9 +86,7 @@ pub(crate) use page_metadata::{
 
 pub const MI_DEBUG: usize = if cfg!(debug_assertions) { 2 } else { 0 };
 pub const MI_SECURE: usize = if cfg!(feature = "secure") { 4 } else { 0 };
-pub const MI_TRACK_ASAN: usize = crate::allocator::tracking::MI_TRACK_ASAN;
 pub const MI_TRACK_ENABLED: usize = crate::allocator::tracking::MI_TRACK_ENABLED;
-pub const MI_TRACK_ENABLED_FULL: usize = 0;
 pub const MI_GUARDED: usize = if cfg!(feature = "guarded") { 1 } else { 0 };
 pub const MI_PAGE_META_IS_SEPARATED: usize = if MI_PAGE_MAP_FLAT != 0 { 0 } else { 1 };
 pub const MI_BIG_ENDIAN: usize = if cfg!(target_endian = "big") { 1 } else { 0 };
@@ -177,7 +174,6 @@ macro_rules! mi_assert_expensive {
 pub(crate) use mi_assert_expensive;
 
 pub const MI_ARENA_SLICE_SHIFT: usize = 13 + MI_SIZE_SHIFT;
-pub const MI_BCHUNK_BITS_SHIFT: usize = 6 + MI_SIZE_SHIFT;
 
 #[inline]
 pub const fn mi_unlikely(x: bool) -> bool {

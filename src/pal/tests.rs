@@ -145,7 +145,7 @@ fn a_slot_is_private_to_its_thread() {
 #[cfg(all(unix, not(miri), not(mi_pal = "hooks")))]
 #[test]
 fn explicit_thread_done_disarms_the_exit_hook() {
-    use crate::allocator::init::{mi_thread_done, mi_thread_init};
+    use crate::allocator::init::{_mi_thread_done, mi_thread_init};
 
     let key = super::backend::thread_exit_key();
     let cleared = run_in_new_thread(move || {
@@ -155,7 +155,7 @@ fn explicit_thread_done_disarms_the_exit_hook() {
             // SAFETY: initialization registered the process-lifetime key;
             // `pthread_getspecific` only reads this thread's value.
             assert!(!unsafe { libc::pthread_getspecific(key) }.is_null());
-            mi_thread_done();
+            unsafe { _mi_thread_done(core::ptr::null_mut()) };
             // SAFETY: the key stays registered after thread teardown. Only the
             // pointer value is inspected, never the released heap.
             cleared &= unsafe { libc::pthread_getspecific(key) }.is_null();

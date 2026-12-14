@@ -1,10 +1,14 @@
 //! POSIX aligned-allocation helpers for C/libc interposition.
 
 use crate::allocator::aligned::mi_malloc_aligned;
-use crate::internal::{_mi_align_up, _mi_is_aligned, _mi_is_power_of_two};
+#[cfg(mi_export_libc_aliases)]
+use crate::internal::_mi_align_up;
+use crate::internal::{_mi_is_aligned, _mi_is_power_of_two};
 use crate::types::{EINVAL, ENOMEM};
 use core::ffi::{c_int, c_void};
-use core::{mem::size_of, ptr};
+use core::mem::size_of;
+#[cfg(any(test, mi_export_libc_aliases))]
+use core::ptr;
 
 /// # Safety
 ///
@@ -39,6 +43,7 @@ pub unsafe extern "C" fn mi_posix_memalign(
 ///
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
+#[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
 pub unsafe extern "C" fn mi_memalign(alignment: usize, size: usize) -> *mut c_void {
     let p = unsafe { mi_malloc_aligned(size, alignment) };
     crate::internal::mi_assert_internal!(_mi_is_aligned(p, alignment));
@@ -49,6 +54,7 @@ pub unsafe extern "C" fn mi_memalign(alignment: usize, size: usize) -> *mut c_vo
 ///
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
+#[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
 pub unsafe extern "C" fn mi_valloc(size: usize) -> *mut c_void {
     unsafe { mi_memalign(crate::os::_mi_os_page_size_typed().get(), size) }
 }
@@ -57,6 +63,7 @@ pub unsafe extern "C" fn mi_valloc(size: usize) -> *mut c_void {
 ///
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
+#[cfg(mi_export_libc_aliases)]
 pub unsafe extern "C" fn mi_pvalloc(size: usize) -> *mut c_void {
     let psize = unsafe { crate::os::_mi_os_page_size_typed().get() };
     if size >= usize::MAX - psize {
@@ -71,6 +78,7 @@ pub unsafe extern "C" fn mi_pvalloc(size: usize) -> *mut c_void {
 ///
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
+#[cfg(mi_export_libc_aliases)]
 pub unsafe extern "C" fn mi_aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
     let p = unsafe { mi_malloc_aligned(size, alignment) };
     crate::internal::mi_assert_internal!(_mi_is_aligned(p, alignment));

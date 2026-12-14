@@ -19,7 +19,9 @@ use crate::allocator::threadlocal::{
     _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get, _mi_thread_local_set,
 };
 use crate::atomic::{mi_lock_acquire, mi_lock_done, mi_lock_init, mi_lock_release};
-use crate::core_types::{Errno, HeapPtr, MainHeap, OwnedHeap, SubprocPtr, ThreadHeapPtr};
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+use crate::core_types::MainHeap;
+use crate::core_types::{Errno, HeapPtr, OwnedHeap, SubprocPtr, ThreadHeapPtr};
 use crate::internal::{__mi_stat_counter_increase_mt, _mi_is_heap_main};
 use crate::allocator::alloc::mi_heap_zalloc;
 use crate::allocator::free::mi_free;
@@ -299,6 +301,7 @@ pub unsafe extern "C" fn mi_heap_delete(heap: *mut mi_heap_t) {
 ///
 /// `heap` may be null. A non-null heap must be live and must not be accessed
 /// after destruction starts, except through allocator teardown internals.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_heap_force_destroy(heap: *mut mi_heap_t) {
     let Some(heap) = HeapPtr::new(heap) else {
@@ -322,6 +325,7 @@ pub(crate) unsafe extern "C" fn _mi_heap_force_destroy(heap: *mut mi_heap_t) {
 /// process/subprocess teardown epoch: no new attachment, allocation, queue/list
 /// relink, or competing destroy may occur. Protocol remote-free publication may
 /// complete only as permitted by the page-destroy traversal contract.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline]
 unsafe fn mi_heap_force_destroy_main(heap: MainHeap) {
     let heap = heap.ptr();
@@ -538,7 +542,7 @@ mod regression_tests {
     use crate::allocator::alloc::{mi_heap_malloc, mi_malloc, mi_realloc};
     use crate::allocator::free::{mi_free, mi_usable_size};
     use crate::allocator::heap::{mi_heap_destroy, mi_heap_new};
-    use crate::allocator::init::{mi_process_init, mi_thread_done, mi_thread_init};
+    use crate::allocator::init::{_mi_thread_done, mi_process_init, mi_thread_init};
     use crate::types::mi_heap_t;
 
     #[test]
@@ -565,10 +569,12 @@ mod regression_tests {
             unsafe { mi_process_init() };
             let kept = tagged(4096, 0x11);
             for round in 0..4u8 {
-                // Calling `mi_thread_done` twice and continuing to allocate must
+                // Calling `_mi_thread_done` twice and continuing to allocate must
                 // re-initialize cleanly without crashing or leaking.
-                mi_thread_done();
-                mi_thread_done();
+                unsafe {
+                    _mi_thread_done(core::ptr::null_mut());
+                    _mi_thread_done(core::ptr::null_mut());
+                }
                 if round % 2 == 1 {
                     mi_thread_init();
                 }
@@ -645,8 +651,6 @@ mod regression_tests {
 
     #[test]
     fn short_lived_threads_do_not_abandon_pages() {
-        use crate::allocator::stats::{mi_heap_stats_get, mi_stats_header_init, mi_stats_t};
-
         unsafe { mi_process_init() };
         // Measure on a private heap so parallel tests in the same binary cannot
         // perturb `pages_abandoned`.
@@ -671,54 +675,20 @@ mod regression_tests {
             .join()
             .unwrap();
         }
-        let mut stats = mi_stats_t::default();
-        unsafe {
-            mi_stats_header_init(&mut stats);
-            assert!(mi_heap_stats_get(heap, &mut stats));
+        let (stats_abandoned, bin_abandoned_sum) = unsafe {
+            let stats_abandoned = (*heap).stats.pages_abandoned.current;
+            let bin_abandoned_sum: usize = (*heap)
+                .abandoned_count
+                .iter()
+                .map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
+                .sum();
             mi_heap_destroy(heap);
-        }
+            (stats_abandoned, bin_abandoned_sum)
+        };
         assert_eq!(
-            stats.pages_abandoned.current, 0,
+            stats_abandoned, 0,
             "short-lived threads that free all blocks must not accumulate abandoned pages"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn thread_in_custom_subprocess_exits_cleanly() {
-        use crate::allocator::init::{
-            mi_subproc_add_current_thread, mi_subproc_destroy, mi_subproc_new,
-        };
-        use crate::types::mi_subproc_id_t;
-
-        extern "C" fn worker(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
-            unsafe {
-                mi_subproc_add_current_thread(*arg.cast::<mi_subproc_id_t>());
-                let p = mi_malloc(64).cast::<u8>();
-                if p.is_null() {
-                    return core::ptr::null_mut();
-                }
-                p.write_bytes(0x5a, 64);
-                mi_free(p.cast());
-            }
-            arg
-        }
-
-        unsafe { mi_process_init() };
-        let mut subproc = mi_subproc_new();
-        let arg = (&raw mut subproc).cast::<core::ffi::c_void>();
-        for _ in 0..8 {
-            unsafe {
-                let mut thread: libc::pthread_t = core::mem::zeroed();
-                assert_eq!(
-                    libc::pthread_create(&mut thread, core::ptr::null(), worker, arg),
-                    0
-                );
-                let mut result = core::ptr::null_mut();
-                assert_eq!(libc::pthread_join(thread, &mut result), 0);
-                assert_eq!(result, arg, "worker failed to allocate");
-            }
-        }
-        unsafe { mi_subproc_destroy(subproc) };
+        assert_eq!(bin_abandoned_sum, 0);
     }
 }

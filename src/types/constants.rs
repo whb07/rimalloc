@@ -1,8 +1,6 @@
 //! Core internal layouts, structs, typedefs, metadata
 
-// Retains upstream C layout aliases and marker constants for ABI/layout parity
-// even when Rust callers use narrower facade types.
-#![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
+#![allow(non_camel_case_types, non_upper_case_globals)]
 
 use core::ffi::c_long;
 use core::ffi::{c_char, c_void};
@@ -13,10 +11,8 @@ use crate::atomic::mi_lock_t;
 pub use crate::atomic::mi_lock_t as mi_lock_t_pub;
 use crate::internal::MI_DEBUG;
 
-pub const MI_TYPES_H: () = ();
 pub const MI_MAX_ALIGN_SIZE: usize = 16;
 
-pub const MI_SECURE: usize = crate::internal::MI_SECURE;
 pub const MI_STAT: usize = if MI_DEBUG > 0 || cfg!(feature = "bench-diagnostics") {
     2
 } else {
@@ -26,7 +22,6 @@ pub const MI_PADDING: usize = if cfg!(feature = "secure")
     || MI_DEBUG >= 1
     || crate::allocator::tracking::MI_TRACK_VALGRIND != 0
     || crate::allocator::tracking::MI_TRACK_ASAN != 0
-    || crate::allocator::tracking::MI_TRACK_ETW != 0
 {
     1
 } else {
@@ -71,7 +66,6 @@ pub const MI_BIN_COUNT: usize = MI_BIN_FULL + 1;
 pub const MI_PAGE_IN_FULL_QUEUE: usize = 0x01;
 pub const MI_PAGE_HAS_INTERIOR_POINTERS: usize = 0x02;
 pub const MI_PAGE_FLAG_MASK: usize = 0x03;
-pub const MI_THREADID_ABANDONED: usize = 0;
 pub const MI_THREADID_ABANDONED_MAPPED: usize = MI_PAGE_FLAG_MASK + 1;
 pub const MI_PAGES_DIRECT: usize = MI_SMALL_WSIZE_MAX + MI_PADDING_WSIZE + 1;
 pub const MI_SMALL_PAGE_SIZE: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
@@ -85,7 +79,6 @@ pub const MI_LARGE_MAX_OBJ_SIZE: usize = if MI_ENABLE_LARGE_PAGES != 0 {
 pub const MI_LARGE_MAX_OBJ_WSIZE: usize = MI_LARGE_MAX_OBJ_SIZE / core::mem::size_of::<usize>();
 
 pub type mi_arena_id_t = *mut c_void;
-pub type mi_memkind_e = crate::internal::memid::mi_memkind_t;
 pub type mi_threadid_t = usize;
 pub type mi_msecs_t = i64;
 pub type mi_thread_local_t = usize;
@@ -110,6 +103,7 @@ pub const MI_PADDING_WSIZE: usize = if MI_PADDING_SIZE == 0 {
     MI_PADDING_SIZE.div_ceil(core::mem::size_of::<*const c_void>())
 };
 
+#[cfg(not(mi_pal = "hooks"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct mi_process_info_t {
@@ -141,17 +135,6 @@ pub struct mi_page_queue_t {
     pub block_size: usize,
 }
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum mi_page_kind_e {
-    MI_PAGE_SMALL = 0,
-    MI_PAGE_MEDIUM = 1,
-    MI_PAGE_LARGE = 2,
-    MI_PAGE_SINGLETON = 3,
-}
-
-pub type mi_page_kind_t = mi_page_kind_e;
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct mi_block_s {
@@ -181,17 +164,6 @@ pub struct mi_heap_area_t {
     pub reserved1: *mut c_void,
 }
 
-/// Deferred-free callback registered through `mi_register_deferred_free`.
-///
-/// Nullability: the registration function accepts `None` to clear the callback;
-/// `arg` may be null and is passed back opaquely. Lifetime: the function
-/// pointer and `arg` must remain valid until replaced or cleared. Threading:
-/// mimalloc may invoke this from allocator activity on a thread using the
-/// registered hook. Reentrancy: allocator calls from the callback follow the C
-/// contract and are parity-tested, but callback code must tolerate allocator
-/// reentry. Unwind: the callback must not panic or unwind across the C ABI.
-pub type mi_deferred_free_fun = unsafe extern "C" fn(force: bool, heartbeat: u64, arg: *mut c_void);
-
 /// Output callback used by registered output and `*_print_out` APIs.
 ///
 /// Nullability: registrations and direct print APIs accept `None`; `msg` is a
@@ -204,17 +176,6 @@ pub type mi_deferred_free_fun = unsafe extern "C" fn(force: bool, heartbeat: u64
 /// tolerate allocator reentry. Unwind: the callback must not panic or unwind
 /// across the C ABI.
 pub type mi_output_fun = unsafe extern "C" fn(msg: *const c_char, arg: *mut c_void);
-
-/// Error callback registered through `mi_register_error`.
-///
-/// Nullability: the registration function accepts `None` to clear the callback;
-/// `arg` may be null and is passed back opaquely. Lifetime: the function
-/// pointer and `arg` must remain valid until replaced or cleared. Threading:
-/// mimalloc may invoke this from any thread reporting an allocator error.
-/// Reentrancy: allocator calls from the callback follow the C contract and are
-/// parity-tested, but callback code must tolerate allocator reentry. Unwind:
-/// the callback must not panic or unwind across the C ABI.
-pub type mi_error_fun = unsafe extern "C" fn(err: i32, arg: *mut c_void);
 
 /// Heap-visitor callback used by subprocess heap traversal.
 ///
@@ -496,10 +457,7 @@ impl mi_subproc_id_t {
 mod tests {
     use core::mem::{offset_of, size_of};
 
-    use super::{
-        MI_ENCODE_FREELIST, MI_PADDING, MI_PADDING_CHECK, MI_SECURE, mi_page_s, mi_page_t,
-        mi_theap_s,
-    };
+    use super::{MI_ENCODE_FREELIST, MI_PADDING, MI_PADDING_CHECK, mi_page_s, mi_page_t, mi_theap_s};
 
     fn assert_sync<T: Sync>() -> usize {
         core::mem::size_of::<T>()
@@ -515,13 +473,11 @@ mod tests {
     fn secure_feature_constants_follow_c_mode_rules() {
         if cfg!(feature = "secure") {
             assert_eq!(crate::internal::MI_SECURE, 4);
-            assert_eq!(MI_SECURE, 4);
             assert_eq!(MI_PADDING, 1);
             assert_eq!(MI_PADDING_CHECK, 1);
             assert_eq!(MI_ENCODE_FREELIST, 1);
         } else {
             assert_eq!(crate::internal::MI_SECURE, 0);
-            assert_eq!(MI_SECURE, 0);
         }
     }
 

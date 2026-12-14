@@ -33,6 +33,7 @@ impl PublishedRemoteHead {
     /// # Safety
     /// `head` must be the head still published in a valid page's thread-free
     /// word at a documented raw compatibility ingress.
+    #[cfg(any(test, mi_c_malloc_fast))]
     #[inline(always)]
     pub(crate) unsafe fn from_raw_compat(head: BlockPtr) -> Self {
         Self(head)

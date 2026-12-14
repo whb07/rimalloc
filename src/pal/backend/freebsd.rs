@@ -20,7 +20,6 @@ mod tls;
 mod tls;
 
 use core::ffi::{c_char, c_int, c_void};
-use core::ptr;
 
 use crate::os::_mi_os_page_size_typed;
 use crate::pal::contract::{self, mi_os_mem_config_t};
@@ -131,25 +130,6 @@ impl contract::Memory for Os {
     unsafe fn protect(start: *mut c_void, size: usize, protect: bool) -> c_int {
         unsafe { posix::protect(start, size, protect) }
     }
-
-    /// Huge OS pages are not requested on FreeBSD.
-    unsafe fn alloc_huge_os_pages(
-        _hint_addr: *mut c_void,
-        _size: usize,
-        _numa_node: c_int,
-        is_zero: *mut bool,
-        addr: *mut *mut c_void,
-    ) -> c_int {
-        unsafe {
-            if !is_zero.is_null() {
-                *is_zero = true;
-            }
-            if !addr.is_null() {
-                *addr = ptr::null_mut();
-            }
-        }
-        sys::ENOMEM
-    }
 }
 
 impl contract::Threads for Os {
@@ -157,6 +137,7 @@ impl contract::Threads for Os {
         unsafe { posix::exit_hook_install() };
     }
 
+    #[cfg(not(miri))]
     unsafe fn exit_hook_remove() {
         unsafe { posix::exit_hook_remove() };
     }
@@ -211,16 +192,13 @@ impl contract::Services for Os {
         }
     }
 
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {
         posix::last_errno()
     }
 
     fn set_errno(err: c_int) {
         posix::set_errno(err);
-    }
-
-    fn cxx_get_new_handler() -> *mut c_void {
-        posix::cxx_get_new_handler()
     }
 
     fn register_fork_handlers(

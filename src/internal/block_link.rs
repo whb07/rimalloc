@@ -230,6 +230,7 @@ pub(crate) unsafe fn mi_block_set_nextx_typed(
 /// `next` must be null or an aligned block in that same list domain. The caller
 /// must permit the balanced tracking transition and exclude concurrent link,
 /// key, or backing mutation/destruction.
+#[cfg(test)]
 #[inline]
 pub unsafe fn mi_block_set_nextx(
     null: *const c_void,

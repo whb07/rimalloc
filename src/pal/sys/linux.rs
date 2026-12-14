@@ -26,7 +26,6 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 )))]
 compile_error!("src/pal/sys/linux.rs has no bindings for this architecture and C library");
 
-pub(crate) type c_ulong = u64;
 pub(crate) type ssize_t = isize;
 #[cfg(target_os = "linux")]
 pub(crate) type pthread_key_t = core::ffi::c_uint;
@@ -59,7 +58,6 @@ pub(crate) const MADV_DONTNEED: c_int = 4;
 pub(crate) const MADV_FREE: c_int = 8;
 pub(crate) const MADV_HUGEPAGE: c_int = 14;
 pub(crate) const MADV_COLLAPSE: c_int = 25;
-pub(crate) const MPOL_PREFERRED: c_ulong = 1;
 
 // Kernel: files, clocks, entropy, resource usage.
 pub(crate) const O_RDONLY: c_int = 0;
@@ -79,8 +77,6 @@ pub(crate) const FUTEX_WAKE_PRIVATE: c_int = 1 | 128;
 #[cfg(target_arch = "x86_64")]
 pub(crate) const SYS_futex: c_long = 202;
 #[cfg(target_arch = "x86_64")]
-pub(crate) const SYS_mbind: c_long = 237;
-#[cfg(target_arch = "x86_64")]
 pub(crate) const SYS_getcpu: c_long = 309;
 #[cfg(target_os = "linux")]
 #[cfg(target_arch = "x86_64")]
@@ -88,8 +84,6 @@ pub(crate) const SYS_getrandom: c_long = 318;
 // aarch64 and riscv64 share the kernel's generic system call table.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) const SYS_futex: c_long = 98;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub(crate) const SYS_mbind: c_long = 235;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) const SYS_getcpu: c_long = 168;
 #[cfg(target_os = "linux")]
@@ -106,6 +100,7 @@ pub(crate) const _SC_PHYS_PAGES: c_int = 85;
 pub(crate) const _SC_PAGESIZE: c_int = 39;
 #[cfg(target_os = "android")]
 pub(crate) const _SC_PHYS_PAGES: c_int = 98;
+#[cfg(target_os = "android")]
 pub(crate) const RTLD_DEFAULT: *mut c_void = core::ptr::null_mut();
 
 #[repr(C)]
@@ -182,6 +177,7 @@ unsafe extern "C" {
     pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
     pub(crate) fn sched_yield() -> c_int;
     pub(crate) fn syscall(num: c_long, ...) -> c_long;
+    #[cfg(target_os = "android")]
     pub(crate) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 
     pub(crate) fn pthread_key_create(

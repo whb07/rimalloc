@@ -16,14 +16,12 @@ use crate::types::mi_arena_t;
 pub enum mi_memkind_t {
     #[default]
     MI_MEM_NONE = 0,
+    #[cfg(any(test, mi_pal = "hooks"))]
     MI_MEM_EXTERNAL = 1,
     MI_MEM_STATIC = 2,
     MI_MEM_META = 3,
     MI_MEM_OS = 4,
-    MI_MEM_OS_HUGE = 5,
-    MI_MEM_OS_REMAP = 6,
     MI_MEM_ARENA = 7,
-    MI_MEM_HEAP_MAIN = 8,
 }
 
 #[repr(C)]
@@ -32,7 +30,6 @@ pub struct mi_memid_os_info_t {
     pub base: *mut c_void,
     pub size: usize,
 }
-pub type mi_memid_os_info = mi_memid_os_info_t;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,7 +46,6 @@ pub struct mi_memid_meta_info_t {
     pub block_index: u32,
     pub block_count: u32,
 }
-pub type mi_memid_meta_info = mi_memid_meta_info_t;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -77,6 +73,7 @@ pub struct mi_memid_t {
     pub initially_zero: bool,
 }
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline]
 pub fn mi_memid_is_os(memid: mi_memid_t) -> bool {
     matches!(
@@ -93,6 +90,7 @@ pub const fn _mi_memid_none() -> mi_memid_t {
 
 /// # Safety
 /// `base..base + size` must describe the reserved OS memory region represented by the returned id.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline]
 pub unsafe fn _mi_memid_create_os(
     base: *mut c_void,

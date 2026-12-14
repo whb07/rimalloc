@@ -6,7 +6,6 @@ use core::ffi::c_void;
 pub const MI_TRACK_VALGRIND: usize = cfg!(feature = "track-valgrind") as usize;
 pub const MI_TRACK_ASAN: usize =
     cfg!(all(feature = "track-asan", not(feature = "track-valgrind"))) as usize;
-pub const MI_TRACK_ETW: usize = 0;
 
 pub const MI_TRACK_ENABLED: usize = MI_TRACK_VALGRIND | MI_TRACK_ASAN;
 // At most one tracking tool is active (checked by the all-features build).
@@ -16,7 +15,6 @@ const _: () = assert!(MI_TRACK_VALGRIND == 0 || MI_TRACK_ASAN == 0);
 unsafe extern "C" {
     fn _mi_track_malloc_size_shim(p: *mut c_void, reqsize: usize, size: usize, zero: bool);
     fn _mi_track_free_size_shim(p: *mut c_void, size: usize);
-    fn _mi_track_resize_shim(p: *mut c_void, oldsize: usize, newsize: usize);
     fn _mi_track_mem_defined_shim(p: *mut c_void, size: usize);
     fn _mi_track_mem_undefined_shim(p: *mut c_void, size: usize);
     fn _mi_track_mem_noaccess_shim(p: *mut c_void, size: usize);
@@ -106,46 +104,12 @@ pub unsafe fn mi_track_mem_noaccess(p: *mut c_void, size: usize) {
 
 /// # Safety
 ///
-/// `p..p + oldsize` must describe the old tracked allocation, and
-/// `p..p + newsize` must describe its resized range.
-#[inline]
-#[allow(dead_code)]
-pub unsafe fn mi_track_resize(p: *mut c_void, oldsize: usize, newsize: usize) {
-    #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
-    unsafe {
-        _mi_track_resize_shim(p, oldsize, newsize);
-    }
-
-    #[cfg(not(any(feature = "track-valgrind", feature = "track-asan")))]
-    {
-        unsafe { mi_track_free_size(p, oldsize) };
-        unsafe { mi_track_malloc(p, newsize, false) };
-    }
-}
-
-/// # Safety
-///
 /// `p..p + offset` must describe the leading inaccessible part of an aligned
 /// allocation reported to the tracking backend.
 #[inline]
 pub unsafe fn mi_track_align(p: *mut c_void, _alignedp: *mut c_void, offset: usize, _size: usize) {
     unsafe { mi_track_mem_noaccess(p, offset) };
 }
-
-/// # Safety
-///
-/// Must be called according to the allocator tracking backend lifecycle.
-#[inline]
-#[allow(dead_code)]
-pub unsafe fn mi_track_init() {}
-
-/// # Safety
-///
-/// Must be called according to the allocator tracking backend lifecycle, after
-/// tracking users have stopped.
-#[inline]
-#[allow(dead_code)]
-pub unsafe fn mi_track_done() {}
 
 /// # Safety
 ///

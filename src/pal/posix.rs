@@ -369,6 +369,7 @@ pub(crate) unsafe fn exit_hook_install() {
 /// # Safety
 ///
 /// Must be called during process teardown.
+#[cfg(not(miri))]
 #[inline]
 pub(crate) unsafe fn exit_hook_remove() {
     let key = THREAD_EXIT_KEY.swap(PTHREAD_KEY_INVALID, Ordering::AcqRel);
@@ -401,10 +402,4 @@ pub(crate) fn thread_exit_key() -> sys::pthread_key_t {
 pub(crate) fn yield_now() {
     // SAFETY: `sched_yield` has no preconditions.
     let _ = unsafe { sys::sched_yield() };
-}
-
-#[inline]
-pub(crate) fn cxx_get_new_handler() -> *mut c_void {
-    // SAFETY: a process-global lookup of a nul-terminated symbol name.
-    unsafe { sys::dlsym(sys::RTLD_DEFAULT, c"_ZSt15get_new_handlerv".as_ptr()) }
 }

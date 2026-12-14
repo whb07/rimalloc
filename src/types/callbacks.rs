@@ -1,11 +1,9 @@
 use core::ffi::{c_char, c_void};
 
 use super::ptr::{ArenaPtr, HeapPtr};
-use super::scalar::Heartbeat;
 
 use super::constants::{
-    mi_block_visit_fun, mi_claim_fun_t, mi_deferred_free_fun, mi_error_fun, mi_heap_area_t,
-    mi_heap_visit_fun, mi_output_fun,
+    mi_block_visit_fun, mi_claim_fun_t, mi_heap_area_t, mi_heap_visit_fun, mi_output_fun,
 };
 
 /// Opaque callback argument passed back to C callback trampolines.
@@ -50,9 +48,7 @@ macro_rules! callback_arg_wrapper {
     };
 }
 
-callback_arg_wrapper!(DeferredFreeCallbackArg);
 callback_arg_wrapper!(OutputCallbackArg);
-callback_arg_wrapper!(ErrorCallbackArg);
 callback_arg_wrapper!(HeapVisitCallbackArg);
 callback_arg_wrapper!(BlockVisitCallbackArg);
 
@@ -83,23 +79,9 @@ macro_rules! optional_callback_wrapper {
     };
 }
 
-optional_callback_wrapper!(DeferredFreeCallback, mi_deferred_free_fun);
 optional_callback_wrapper!(OutputCallback, mi_output_fun);
-optional_callback_wrapper!(ErrorCallback, mi_error_fun);
 optional_callback_wrapper!(HeapVisitCallback, mi_heap_visit_fun);
 optional_callback_wrapper!(BlockVisitCallback, mi_block_visit_fun);
-
-impl DeferredFreeCallback {
-    #[inline(always)]
-    pub(crate) const fn none() -> Self {
-        Self(None)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_some(self) -> bool {
-        self.0.is_some()
-    }
-}
 
 impl OutputCallback {
     #[inline(always)]
@@ -108,54 +90,10 @@ impl OutputCallback {
     }
 }
 
-impl ErrorCallback {
-    #[inline(always)]
-    pub(crate) const fn none() -> Self {
-        Self(None)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_some(self) -> bool {
-        self.0.is_some()
-    }
-}
-
 impl HeapVisitCallback {
     #[inline(always)]
     pub(crate) const fn is_some(self) -> bool {
         self.0.is_some()
-    }
-}
-
-impl DeferredFreeCallback {
-    #[inline(always)]
-    pub(crate) fn storage_ptr(self) -> *mut c_void {
-        match self.raw() {
-            Some(fun) => fun as *const () as *mut c_void,
-            None => core::ptr::null_mut(),
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) unsafe fn from_storage_ptr(ptr: *mut c_void) -> Self {
-        if ptr.is_null() {
-            Self::none()
-        } else {
-            let fun = unsafe { core::mem::transmute::<*mut c_void, mi_deferred_free_fun>(ptr) };
-            Self::new(Some(fun))
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) unsafe fn invoke(
-        self,
-        force: bool,
-        heartbeat: Heartbeat,
-        arg: DeferredFreeCallbackArg,
-    ) {
-        if let Some(fun) = self.raw() {
-            unsafe { fun(force, heartbeat.get(), arg.as_ptr()) };
-        }
     }
 }
 
@@ -182,15 +120,6 @@ impl OutputCallback {
     pub(crate) unsafe fn invoke(self, message: *const c_char, arg: OutputCallbackArg) {
         if let Some(fun) = self.raw() {
             unsafe { fun(message, arg.as_ptr()) };
-        }
-    }
-}
-
-impl ErrorCallback {
-    #[inline(always)]
-    pub(crate) unsafe fn invoke(self, err: i32, arg: ErrorCallbackArg) {
-        if let Some(fun) = self.raw() {
-            unsafe { fun(err, arg.as_ptr()) };
         }
     }
 }

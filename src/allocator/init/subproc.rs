@@ -1,17 +1,16 @@
 //! Subprocess lifecycle and main-heap association.
 
 use core::ffi::c_void;
-use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 use crate::allocator::arena::_mi_arenas_unsafe_destroy_all;
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 use crate::allocator::heap::{_mi_heap_force_destroy, mi_heap_destroy};
-use crate::allocator::options::{_mi_options_init, _mi_warning_message_fmt};
-use crate::allocator::stats::{__mi_stat_increase_mt, _mi_stats_merge_into, mi_stats_header_init};
-use crate::internal::atomic::{mi_lock_done, mi_lock_init};
-use crate::internal::memid::mi_memid_t;
-use crate::internal::{_mi_meta_free, _mi_meta_zalloc};
+use crate::allocator::options::_mi_options_init;
+use crate::allocator::stats::{__mi_stat_increase_mt, mi_stats_header_init};
+use crate::internal::atomic::mi_lock_init;
 use crate::types::{
     BorrowedSubproc, HeapPtr, HeapVisitCallback, HeapVisitCallbackArg, MainSubproc, MiLockGuard,
     SubprocPtr, TldPtr,
@@ -19,10 +18,11 @@ use crate::types::{
 use crate::types::{mi_heap_t, mi_heap_visit_fun, mi_subproc_id_t, mi_subproc_t, mi_theap_t};
 
 use super::{
-    _mi_theap_default_safe, MiHeapMainPrefix, MiSubprocPrefix, SUBPROC_TOTAL_COUNT,
-    mi_heap_main_init, mi_subproc_heap_main_raw, mi_subproc_prefix, mi_subproc_prefix_typed,
-    subproc_registry, subprocs_lock, tld_empty,
+    MiHeapMainPrefix, mi_heap_main_init, mi_subproc_heap_main_raw, mi_subproc_prefix,
+    mi_subproc_prefix_typed, tld_empty,
 };
+
+static SUBPROC_MAIN_DESTROYED: AtomicBool = AtomicBool::new(false);
 
 pub(super) unsafe fn heap_main_typed(subproc: BorrowedSubproc) -> Option<HeapPtr> {
     let subproc = mi_subproc_prefix_typed(subproc.ptr());
@@ -32,21 +32,6 @@ pub(super) unsafe fn heap_main_typed(subproc: BorrowedSubproc) -> Option<HeapPtr
 
 pub(super) fn to_id(subproc: Option<SubprocPtr>) -> mi_subproc_id_t {
     mi_subproc_id_t::from_ptr(subproc.map(SubprocPtr::as_ptr).unwrap_or(ptr::null_mut()))
-}
-
-unsafe fn destroy_meta(subproc: SubprocPtr) {
-    let subproc = mi_subproc_prefix_typed(subproc);
-    // SAFETY: `subproc` points to metadata allocated by `mi_subproc_new`.
-    // SAFETY: the detached token grants exclusive ownership of this metadata.
-    unsafe {
-        mi_lock_done(ptr::addr_of_mut!((*subproc).arena_reserve_lock));
-        mi_lock_done(ptr::addr_of_mut!((*subproc).heaps_lock));
-        _mi_meta_free(
-            subproc.cast(),
-            size_of::<MiSubprocPrefix>(),
-            (*subproc).memid,
-        );
-    }
 }
 
 unsafe fn heap_subproc_raw(heap: *const mi_heap_t) -> *mut mi_subproc_t {
@@ -79,7 +64,6 @@ pub(super) fn main_init() {
             _mi_options_init();
             mi_lock_init(ptr::addr_of_mut!((*main_prefix).arena_reserve_lock));
             mi_lock_init(ptr::addr_of_mut!((*main_prefix).heaps_lock));
-            mi_lock_init(ptr::addr_of_mut!(subprocs_lock));
             mi_lock_init(ptr::addr_of_mut!(tld_empty.theaps_lock));
             (*main_prefix).heaps = ptr::addr_of_mut!(super::heap_main).cast::<mi_heap_t>();
             (*main_prefix).heap_total_count.store(1, Ordering::Relaxed);
@@ -93,11 +77,14 @@ pub(super) fn main_init() {
     }
 }
 
-unsafe fn destroy_detached(detached: subproc_registry::DetachedSubproc) {
-    let subproc = detached.ptr();
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+pub(super) unsafe fn unsafe_destroy_all() {
+    main_init();
+    if SUBPROC_MAIN_DESTROYED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let subproc = main_typed().ptr();
     let subproc_raw = subproc.as_ptr();
-    let main_subproc = main_typed().ptr();
-    let is_main = ptr::eq(subproc_raw, main_subproc.as_ptr());
     let subproc_prefix = mi_subproc_prefix_typed(subproc);
     let borrowed_subproc = unsafe { BorrowedSubproc::new(subproc) };
     loop {
@@ -118,51 +105,13 @@ unsafe fn destroy_detached(detached: subproc_registry::DetachedSubproc) {
         }
     }
 
-    {
-        let subproc = subproc_raw;
-        unsafe { _mi_arenas_unsafe_destroy_all(subproc) };
-    }
-
-    if is_main {
-        let subproc = subproc_raw;
-        unsafe { crate::allocator::page_map::_mi_page_map_unsafe_destroy(subproc) };
-    } else {
-        let main_subproc = mi_subproc_prefix_typed(main_subproc);
-        // SAFETY: subproc thread/heap counters and stats merges use typed subproc metadata witnesses.
-        unsafe {
-            _mi_stats_merge_into(
-                ptr::addr_of_mut!((*main_subproc).stats),
-                ptr::addr_of_mut!((*subproc_prefix).stats),
-            );
-            destroy_meta(subproc);
-        }
+    unsafe {
+        _mi_arenas_unsafe_destroy_all(subproc_raw);
+        crate::allocator::page_map::_mi_page_map_unsafe_destroy(subproc_raw);
     }
 }
 
-pub(super) unsafe fn unsafe_destroy_all() {
-    main_init();
-    let main_subproc = super::_mi_subproc_main();
-    // SAFETY: registry teardown walks remaining subprocs while holding the registry lock.
-    // SAFETY: `main_init` initialized the registry lock.
-    let registry = unsafe { subproc_registry::SubprocRegistryGuard::acquire() };
-    while let Some(detached) = registry.detach_first_except(main_subproc) {
-        // SAFETY: the detached token proves this live node was unlinked once;
-        // retaining the guard preserves the existing destroy-all lock order.
-        unsafe { destroy_detached(detached) };
-    }
-    drop(registry);
-
-    // Preserve the existing final main-subproc detach after all other nodes.
-    // SAFETY: `main_init` initialized the registry lock.
-    let registry = unsafe { subproc_registry::SubprocRegistryGuard::acquire() };
-    let main = registry.detach(main_subproc);
-    drop(registry);
-    if let Some(main) = main {
-        // SAFETY: the detached token proves main was linked and unlinked once.
-        unsafe { destroy_detached(main) };
-    }
-}
-
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 pub(super) fn main_ptr() -> *mut mi_subproc_t {
     main_typed().ptr().as_ptr()
 }
@@ -197,6 +146,7 @@ pub(super) fn current_ptr() -> *mut mi_subproc_t {
     current_typed().ptr().as_ptr()
 }
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 pub(super) fn main_id() -> mi_subproc_id_t {
     to_id(Some(main_typed().ptr()))
 }
@@ -258,98 +208,6 @@ pub(super) unsafe fn is_theap_main(theap: *const mi_theap_t) -> bool {
     unsafe { is_heap_main(heap) }
 }
 
-/// Allocate, initialize, and publish a new subprocess, returning its opaque ID.
-/// A null ID reports metadata-allocation failure.
-pub(super) fn new() -> mi_subproc_id_t {
-    main_init();
-    let seq = SUBPROC_TOTAL_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut memid = mi_memid_t::default();
-    // SAFETY: `memid` is writable for the allocation result. The allocator's
-    // process lifecycle and metadata callbacks remain initialized and do not
-    // unwind or incompatibly reenter subprocess creation during this call.
-    let subproc_ptr = unsafe {
-        _mi_meta_zalloc(size_of::<MiSubprocPrefix>(), ptr::addr_of_mut!(memid))
-            .cast::<MiSubprocPrefix>()
-    };
-    if subproc_ptr.is_null() {
-        return super::_mi_subproc_to_id(ptr::null_mut());
-    }
-    // SAFETY: `_mi_meta_zalloc` returned writable storage for the complete
-    // prefix and `memid` describes that backing. The node remains unpublished
-    // and exclusively owned while its initialized value is written.
-    unsafe {
-        subproc_ptr.write(MiSubprocPrefix::new_with_memid(
-            crate::types::SubprocSeq::new(seq),
-            memid,
-        ))
-    };
-    // SAFETY: both lock words belong to the initialized, unpublished prefix and
-    // have not previously been initialized or exposed to another thread.
-    unsafe {
-        mi_lock_init(ptr::addr_of_mut!((*subproc_ptr).arena_reserve_lock));
-        mi_lock_init(ptr::addr_of_mut!((*subproc_ptr).heaps_lock));
-    }
-    // SAFETY: `main_init` initialized the registry lock.
-    let registry = unsafe { subproc_registry::SubprocRegistryGuard::acquire() };
-    // SAFETY: the nonnull prefix is fully initialized and still unlinked. The
-    // registry guard serializes its one-time intrusive-list publication; the
-    // metadata backing remains live until a later successful detach destroys it.
-    unsafe {
-        registry.push_front(SubprocPtr::new_unchecked(
-            subproc_ptr.cast::<mi_subproc_t>(),
-        ))
-    };
-    super::_mi_subproc_to_id(subproc_ptr.cast::<mi_subproc_t>())
-}
-
-pub(super) unsafe fn destroy(subproc_id: mi_subproc_id_t) {
-    main_init();
-    let candidate = subproc_id.as_ptr::<mi_subproc_t>();
-    if candidate.is_null() || ptr::eq(candidate, main_addr()) {
-        return;
-    }
-    // SAFETY: `main_init` initialized the registry lock.
-    let registry = unsafe { subproc_registry::SubprocRegistryGuard::acquire() };
-    let detached = registry.detach(candidate);
-    drop(registry);
-    if let Some(detached) = detached {
-        // SAFETY: the detached token proves the opaque ID named a live linked
-        // node and that it was unlinked exactly once.
-        unsafe { destroy_detached(detached) };
-    }
-}
-
-pub(super) unsafe fn add_current_thread(subproc_id: mi_subproc_id_t) {
-    let candidate = subproc_id.as_ptr::<mi_subproc_t>();
-    if candidate.is_null() {
-        return;
-    }
-    let theap = _mi_theap_default_safe();
-    if theap.is_null() {
-        return;
-    }
-    // SAFETY: subproc thread/heap counters and stats merges use typed subproc metadata witnesses.
-    let Some(tld) = TldPtr::new(unsafe { (*theap).tld }) else {
-        return;
-    };
-    let main = main_typed();
-    // SAFETY: `_mi_theap_default_safe` returned the current thread's live,
-    // writable TLD, which presently must belong to main for reassignment.
-    let result = unsafe {
-        let registry = subproc_registry::SubprocRegistryGuard::acquire();
-        registry.assign_current_thread(candidate, tld, main)
-    };
-    if matches!(
-        result,
-        subproc_registry::AssignCurrentThreadResult::AlreadyAssigned
-    ) {
-        _mi_warning_message_fmt(format_args!(
-            "unable to add thread to the subprocess as it was already in another subprocess (id: {:?})\n",
-            candidate
-        ));
-    }
-}
-
 pub(super) unsafe fn visit_heaps(
     subproc_id: mi_subproc_id_t,
     visitor: Option<mi_heap_visit_fun>,
@@ -358,24 +216,26 @@ pub(super) unsafe fn visit_heaps(
     let visitor = HeapVisitCallback::new(visitor);
     if !visitor.is_some() {
         return false;
-    };
+    }
     let arg = HeapVisitCallbackArg::from_raw(arg);
     let candidate = subproc_id.as_ptr::<mi_subproc_t>();
     if candidate.is_null() {
         return false;
     }
     main_init();
-    // SAFETY: `main_init` initialized the registry lock. Acquiring the heap
-    // lock before releasing it hands target liveness to the returned token.
-    let registry = unsafe { subproc_registry::SubprocRegistryGuard::acquire() };
-    let Some(heaps) = registry.lock_heaps(candidate) else {
+    if !ptr::eq(candidate, main_addr()) || SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire) {
         return false;
-    };
-    // SAFETY: the public entrypoint requires a valid callback and argument for
-    // this call, including its reentrancy and no-unwind obligations. Keep
-    // `registry` alive until `heaps.visit` releases `heaps_lock` so nested
-    // `hooks::Lock` guards always unlock in strict LIFO order.
-    let ok = unsafe { heaps.visit(visitor, arg) };
-    drop(registry);
+    }
+    let subproc = main_typed().ptr();
+    let _heaps_lock = unsafe { MiLockGuard::acquire(subproc.heaps_lock()) };
+    let mut heap = unsafe { subproc.heaps() };
+    let mut ok = true;
+    while let Some(current) = heap
+        && ok
+    {
+        let next = unsafe { (*(current.as_ptr().cast::<MiHeapMainPrefix>())).next };
+        ok = unsafe { visitor.invoke(current, arg) };
+        heap = HeapPtr::new(next);
+    }
     ok
 }

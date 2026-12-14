@@ -4,13 +4,12 @@ use core::ffi::{c_char, c_void};
 use core::mem::size_of;
 use core::ptr;
 
-#[allow(unused_imports)]
+#[cfg(mi_export_msvc_aliases)]
 use crate::allocator::free::_mi_usable_size_typed;
 use crate::allocator::init::{_mi_theap_empty, _mi_theap_empty_wrong};
 use crate::allocator::options::{_mi_error_message_fmt, mi_option_is_enabled, mi_option_t};
 use crate::allocator::page::{
     _mi_malloc_generic_typed, _mi_theap_or_default_typed, MI_MAX_ALLOC_SIZE, mi_bin_from_usable,
-    mi_good_size_typed,
 };
 use crate::allocator::tracking::{
     MI_TRACK_ENABLED, mi_track_align, mi_track_malloc, mi_track_mem_defined, mi_track_mem_undefined,
@@ -31,20 +30,19 @@ use crate::types::{
     MI_SMALL_SIZE_MAX, MI_STAT, mi_block_t, mi_heap_t, mi_theap_t,
 };
 
-pub(crate) mod cxx_new;
 pub(crate) mod public_malloc;
 // Every test here drives a child process through Unix APIs.
 #[cfg(all(test, unix))]
 mod tests;
 pub(crate) mod zeroed;
-#[allow(unused_imports)]
-pub use cxx_new::{mi_new, mi_new_aligned, mi_new_aligned_nothrow, mi_new_nothrow};
-#[allow(unused_imports)]
-pub(crate) use cxx_new::{mi_theap_alloc_new, mi_theap_try_new};
-#[allow(unused_imports)]
-pub use public_malloc::{mi_heap_malloc, mi_malloc, mi_theap_malloc};
-#[allow(unused_imports)]
-pub use zeroed::{mi_calloc, mi_heap_zalloc, mi_zalloc};
+pub use public_malloc::{mi_heap_malloc, mi_malloc};
+#[cfg(any(
+    test,
+    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
+    mi_export_msvc_aliases
+))]
+pub use zeroed::mi_calloc;
+pub use zeroed::{mi_heap_zalloc, mi_zalloc};
 
 /// # Safety
 /// `local_theap` must be the live current-thread heap that owns `available`; its
@@ -453,21 +451,6 @@ fn maybe_alignment_or_report(alignment: usize) -> Option<crate::core_types::Mayb
     Some(alignment)
 }
 
-fn alignment_or_report(size: usize, alignment: usize) -> Option<crate::core_types::Alignment> {
-    let Some(alignment) = crate::core_types::Alignment::new(alignment) else {
-        if crate::internal::MI_DEBUG > 0 {
-            _mi_error_message_fmt(
-                Errno::EOVERFLOW,
-                format_args!(
-                    "aligned allocation requires the alignment to be a power-of-two (size {size}, alignment {alignment})\n"
-                ),
-            );
-        }
-        return None;
-    };
-    Some(alignment)
-}
-
 fn malloc_layout_or_report(size: usize, zero: bool) -> Option<crate::core_types::LayoutRequest> {
     let layout = match crate::core_types::Zeroed::from_bool(zero) {
         crate::core_types::Zeroed::No => crate::core_types::LayoutRequest::malloc(size),
@@ -800,12 +783,15 @@ unsafe fn mi_heap_malloc_typed(
     unsafe { _mi_theap_malloc_zero_typed(theap, layout, ptr::null_mut()) }
 }
 
-fn product_size_or_report(
-    count: crate::core_types::ItemCount,
-    size: crate::core_types::RequestedSize,
-) -> Option<crate::core_types::RequestedSize> {
-    let count = count.get();
-    let size = size.get();
+#[cfg(any(
+    test,
+    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
+    mi_export_msvc_aliases
+))]
+pub(crate) fn calloc_request_or_report(
+    count: usize,
+    size: usize,
+) -> Option<crate::core_types::CallocRequest> {
     let total = if count == 1 {
         size
     } else if let Some(total) = count.checked_mul(size) {
@@ -818,31 +804,17 @@ fn product_size_or_report(
         );
         return None;
     };
-    Some(crate::core_types::RequestedSize::new(total))
-}
-
-pub(crate) fn calloc_request_or_report(
-    count: usize,
-    size: usize,
-) -> Option<crate::core_types::CallocRequest> {
-    let count = crate::core_types::ItemCount::new(count);
-    let size = crate::core_types::RequestedSize::new(size);
-    let total = product_size_or_report(count, size)?;
-    match crate::core_types::CallocRequest::from_checked_total(total.get()) {
+    match crate::core_types::CallocRequest::from_checked_total(total) {
         Ok(req) => Some(req),
         Err(_) => {
             crate::prim::mi_set_errno(crate::types::ENOMEM);
             _mi_error_message_fmt(
                 Errno::EOVERFLOW,
-                format_args!("allocation request is too large ({} bytes)\n", total.get()),
+                format_args!("allocation request is too large ({total} bytes)\n"),
             );
             None
         }
     }
-}
-
-pub extern "C" fn mi_malloc_good_size(size: usize) -> usize {
-    mi_good_size_typed(crate::core_types::RequestedSize::new(size)).get()
 }
 
 /// # Safety
@@ -850,7 +822,7 @@ pub extern "C" fn mi_malloc_good_size(size: usize) -> usize {
 /// allocator, not yet freed, and valid for this operation. Its page and
 /// allocation metadata must remain stable for this call, with no concurrent
 /// free or reallocation of `p`.
-#[allow(dead_code)]
+#[cfg(mi_export_msvc_aliases)]
 pub unsafe extern "C" fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
     if MI_PADDING != 0 {
         let _ = p;
@@ -1244,7 +1216,7 @@ pub unsafe extern "C" fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_v
 
 /// # Safety
 /// `p` must be null or identify a live allocation returned by this allocator.
-#[allow(dead_code)]
+#[cfg(mi_export_msvc_aliases)]
 pub unsafe extern "C" fn mi_recalloc(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
     let Some(req) = calloc_request_or_report(count, size) else {
         return ptr::null_mut();

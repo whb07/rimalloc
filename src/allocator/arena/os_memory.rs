@@ -594,7 +594,7 @@ unsafe fn mi_manage_os_memory_ex2(
 /// pinned, and zero flags must describe it accurately. If non-null, `arena_id`
 /// must be aligned and uniquely writable for one identifier. Backing teardown
 /// and non-protocol mutation must not race allocator use.
-#[allow(dead_code)]
+#[cfg(mi_pal = "hooks")]
 pub unsafe extern "C" fn mi_manage_os_memory_ex(
     start: *mut c_void,
     size: usize,

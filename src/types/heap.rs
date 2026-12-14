@@ -4,10 +4,12 @@ use super::constants::mi_heap_t;
 use super::page_states::ThreadHeapLocal;
 use super::ptr::{HeapPtr, SubprocPtr, ThreadHeapPtr, TldPtr};
 
+#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub(crate) struct MainHeap(HeapPtr);
 
+#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
 impl MainHeap {
     /// # Safety
     /// `heap` must point to initialized heap metadata.
@@ -22,6 +24,7 @@ impl MainHeap {
 
     /// # Safety
     /// `heap` must point to the process main heap.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn new_unchecked(heap: HeapPtr) -> Self {
         Self(heap)
@@ -53,6 +56,7 @@ impl OwnedHeap {
     /// # Safety
     /// `heap` must point to a non-main heap owned by the current deletion or
     /// destruction path.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn new_unchecked(heap: HeapPtr) -> Self {
         Self(heap)
@@ -98,21 +102,6 @@ impl BorrowedHeap {
     }
 }
 
-const _: unsafe fn(HeapPtr) -> Option<MainHeap> = MainHeap::new;
-const _: unsafe fn(HeapPtr) -> MainHeap = MainHeap::new_unchecked;
-const _: fn(MainHeap) -> HeapPtr = MainHeap::ptr;
-const _: unsafe fn(HeapPtr) -> Option<OwnedHeap> = OwnedHeap::new;
-const _: unsafe fn(HeapPtr) -> OwnedHeap = OwnedHeap::new_unchecked;
-const _: fn(OwnedHeap) -> HeapPtr = OwnedHeap::ptr;
-const _: unsafe fn(*mut mi_heap_t) -> Option<BorrowedHeap> = BorrowedHeap::from_allocation_raw;
-const _: unsafe fn(*mut mi_heap_t) -> Option<BorrowedHeap> = BorrowedHeap::from_lookup_raw;
-const _: unsafe fn(HeapPtr) -> BorrowedHeap = BorrowedHeap::new_unchecked;
-const _: fn(BorrowedHeap) -> HeapPtr = BorrowedHeap::ptr;
-const _: unsafe fn(ThreadHeapPtr) -> Option<ThreadHeapBorrowed> = ThreadHeapBorrowed::new;
-const _: unsafe fn(ThreadHeapPtr) -> ThreadHeapBorrowed = ThreadHeapBorrowed::new_unchecked;
-const _: fn(ThreadHeapBorrowed) -> ThreadHeapPtr = ThreadHeapBorrowed::ptr;
-const _: unsafe fn(ThreadHeapPtr) -> ThreadHeapState = ThreadHeapPtr::state;
-
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadHeapBorrowed(ThreadHeapPtr);
@@ -127,6 +116,7 @@ pub(crate) enum ThreadHeapState {
 impl ThreadHeapBorrowed {
     /// # Safety
     /// `theap` must point to thread-heap metadata owned by this allocator.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn new(theap: ThreadHeapPtr) -> Option<Self> {
         if unsafe { theap.heap() }.is_some() {
@@ -180,9 +170,6 @@ impl MainSubproc {
     }
 }
 
-const _: unsafe fn(SubprocPtr) -> MainSubproc = MainSubproc::new_unchecked;
-const _: fn(MainSubproc) -> SubprocPtr = MainSubproc::ptr;
-
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub(crate) struct BorrowedSubproc(SubprocPtr);
@@ -201,9 +188,6 @@ impl BorrowedSubproc {
         self.0
     }
 }
-
-const _: unsafe fn(SubprocPtr) -> BorrowedSubproc = BorrowedSubproc::new;
-const _: fn(BorrowedSubproc) -> SubprocPtr = BorrowedSubproc::ptr;
 
 impl ThreadHeapPtr {
     /// # Safety

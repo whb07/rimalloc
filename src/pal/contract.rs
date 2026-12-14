@@ -7,7 +7,9 @@
 
 use core::ffi::{c_char, c_int, c_void};
 
-use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t, mi_threadid_t};
+#[cfg(not(mi_pal = "hooks"))]
+use crate::types::mi_process_info_t;
+use crate::types::{mi_msecs_t, mi_theap_t, mi_threadid_t};
 
 /// What a backend reports about its memory system; upstream's
 /// `mi_os_mem_config_t`.
@@ -41,8 +43,7 @@ impl ThreadSlot {
     pub(crate) const THREAD_LOCALS: usize = 3;
     /// Diagnostic output recursion flag. Starts zero.
     pub(crate) const RECURSE: usize = 4;
-    /// Not every backend sizes a block from this.
-    #[allow(dead_code)]
+    /// Total number of thread-local slots.
     pub(crate) const COUNT: usize = 5;
 }
 
@@ -72,6 +73,7 @@ pub(crate) trait Tls {
     }
 
     /// Returns what the slots took from the process, at process exit.
+    #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
     fn process_done() {}
 
     /// Unique among live threads, stable for the thread's life, greater than
@@ -160,13 +162,6 @@ pub(crate) trait Memory {
     unsafe fn reset(start: *mut c_void, size: usize) -> c_int;
     unsafe fn reuse(start: *mut c_void, size: usize) -> c_int;
     unsafe fn protect(start: *mut c_void, size: usize, protect: bool) -> c_int;
-    unsafe fn alloc_huge_os_pages(
-        hint_addr: *mut c_void,
-        size: usize,
-        numa_node: c_int,
-        is_zero: *mut bool,
-        addr: *mut *mut c_void,
-    ) -> c_int;
 
     /// Asks for transparent huge pages on an existing mapping, and on every
     /// mapping made from now on. Best effort.
@@ -179,6 +174,7 @@ pub(crate) trait Threads {
     /// Arranges for `_mi_thread_done` to run when a thread that has a heap
     /// exits.
     unsafe fn exit_hook_install();
+    #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
     unsafe fn exit_hook_remove();
     /// Called when a thread first gets a heap, and with null when it gives the
     /// heap up.
@@ -242,18 +238,15 @@ pub(crate) trait Services {
     }
 
     /// Fills in what the platform knows; the core has set its own counters.
+    #[cfg(not(mi_pal = "hooks"))]
     unsafe fn process_info(_pinfo: *mut mi_process_info_t) {}
 
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {
         0
     }
 
     fn set_errno(_err: c_int) {}
-
-    /// The address of C++ `std::get_new_handler`, or null.
-    fn cxx_get_new_handler() -> *mut c_void {
-        core::ptr::null_mut()
-    }
 
     /// Registers the allocator's `fork` handlers.
     fn register_fork_handlers(

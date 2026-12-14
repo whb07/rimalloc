@@ -1,17 +1,16 @@
 //! Allocator option ABI and policy/reporting orchestration.
 
-// Retains upstream option aliases for C header compatibility.
-#![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
+#![allow(non_camel_case_types, non_upper_case_globals)]
 
 mod diagnostics;
 mod storage;
 
-use core::ffi::{c_char, c_int, c_long, c_void};
+use core::ffi::{c_char, c_long};
 
-use crate::types::{MI_MALLOC_VERSION, mi_error_fun, mi_output_fun};
-
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+pub(crate) use diagnostics::_mi_fprintf;
 pub(crate) use diagnostics::{
-    _mi_error_message_fmt, _mi_fprintf, _mi_fputs, _mi_verbose_message, _mi_warning_message_fmt,
+    _mi_error_message_fmt, _mi_fputs, _mi_verbose_message, _mi_warning_message_fmt,
 };
 
 #[repr(transparent)]
@@ -74,78 +73,18 @@ impl mi_option_t {
     }
 
     #[inline]
-    pub const fn as_i32(self) -> i32 {
-        self.0
-    }
-
-    #[inline]
     pub const fn as_usize(self) -> usize {
         self.0 as usize
     }
 }
 
-pub type mi_option_e = mi_option_t;
-
-pub const mi_option_eager_commit: mi_option_t = mi_option_t::mi_option_deprecated_eager_commit;
-pub const mi_option_eager_commit_delay: mi_option_t =
-    mi_option_t::mi_option_deprecated_eager_commit_delay;
-pub const mi_option_abandoned_page_purge: mi_option_t =
-    mi_option_t::mi_option_deprecated_abandoned_page_purge;
-pub const mi_option_abandoned_reclaim_on_free: mi_option_t =
-    mi_option_t::mi_option_page_reclaim_on_free;
-pub const mi_option_max_segment_reclaim: mi_option_t =
-    mi_option_t::mi_option_deprecated_max_segment_reclaim;
-pub const mi_option_purge_extend_delay: mi_option_t =
-    mi_option_t::mi_option_deprecated_purge_extend_delay;
-pub const mi_option_decommit_extend_delay: mi_option_t =
-    mi_option_t::mi_option_deprecated_purge_extend_delay;
-pub const mi_option_large_os_pages: mi_option_t = mi_option_t::mi_option_allow_large_os_pages;
-pub const mi_option_eager_region_commit: mi_option_t = mi_option_t::mi_option_arena_eager_commit;
-pub const mi_option_reset_decommits: mi_option_t = mi_option_t::mi_option_purge_decommits;
-pub const mi_option_reset_delay: mi_option_t = mi_option_t::mi_option_purge_delay;
-pub const mi_option_limit_os_alloc: mi_option_t = mi_option_t::mi_option_disallow_os_alloc;
-
 const MI_OPTION_COUNT: usize = mi_option_t::_mi_option_last.as_usize();
-
-pub extern "C" fn mi_version() -> i32 {
-    MI_MALLOC_VERSION
-}
-
-pub extern "C" fn mi_register_output(out: Option<mi_output_fun>, arg: *mut c_void) {
-    diagnostics::mi_register_output(out, arg);
-}
-
-pub extern "C" fn mi_register_error(fun: Option<mi_error_fun>, arg: *mut c_void) {
-    diagnostics::mi_register_error(fun, arg);
-}
-
-/// # Safety
-/// Matches the internal C helper surface for static C probes. Extra varargs are ignored here.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_warning_message(fmt: *const c_char) {
-    // SAFETY: the caller provides the same C string required by the diagnostic implementation.
-    unsafe { diagnostics::warning_message(fmt) };
-}
-
-/// # Safety
-/// Matches the internal C helper surface for static C probes. Extra varargs are ignored here.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_error_message(err: c_int, fmt: *const c_char) {
-    // SAFETY: the caller provides the same C string required by the diagnostic implementation.
-    unsafe { diagnostics::error_message(err, fmt) };
-}
 
 #[inline]
 pub(crate) extern "C" fn _mi_option_get_fast(option: mi_option_t) -> c_long {
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::option_read(option);
     storage::option_get_fast(option)
-}
-
-/// Returns the compile-time default value of `option`.
-#[inline]
-pub(crate) const fn option_default(option: mi_option_t) -> c_long {
-    storage::option_default(option)
 }
 
 pub extern "C" fn mi_option_get(option: mi_option_t) -> c_long {
@@ -164,10 +103,6 @@ pub extern "C" fn mi_option_set(option: mi_option_t, value: c_long) {
     storage::option_set(option, value);
 }
 
-pub extern "C" fn mi_option_set_default(option: mi_option_t, value: c_long) {
-    storage::option_set_default(option, value);
-}
-
 pub extern "C" fn mi_option_is_enabled(option: mi_option_t) -> bool {
     storage::option_is_enabled(option)
 }
@@ -176,20 +111,12 @@ pub extern "C" fn mi_option_set_enabled(option: mi_option_t, enable: bool) {
     storage::option_set_enabled(option, enable);
 }
 
-pub extern "C" fn mi_option_set_enabled_default(option: mi_option_t, enable: bool) {
-    storage::option_set_enabled_default(option, enable);
-}
-
 pub extern "C" fn mi_option_enable(option: mi_option_t) {
     storage::option_enable(option);
 }
 
 pub extern "C" fn mi_option_disable(option: mi_option_t) {
     storage::option_disable(option);
-}
-
-pub extern "C" fn mi_options_print_out(out: Option<mi_output_fun>, arg: *mut c_void) {
-    diagnostics::mi_options_print_out(out, arg);
 }
 
 pub extern "C" fn mi_options_print() {

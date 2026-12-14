@@ -21,9 +21,7 @@ use crate::types::{
     Errno, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, ThreadId, TldPtr,
 };
 #[cfg(feature = "guarded")]
-use crate::types::{
-    GuardedConfig, GuardedSampleCount, GuardedSampleRate, GuardedSizeMax, GuardedSizeMin,
-};
+use crate::types::GuardedConfig;
 use crate::types::{mi_subproc_t, mi_theap_t, mi_tld_t};
 
 use super::{
@@ -116,112 +114,6 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
     // teardown contract, including exclusive list mutation and callback rules.
     unsafe { theaps_done(tld_ptr) };
     tld_free(tld);
-}
-
-#[cfg(feature = "guarded")]
-/// Apply the guarded sampling configuration to a current-thread heap.
-///
-/// # Safety
-/// `theap` may be null. A nonnull value must remain live initialized allocator
-/// metadata with stable heap/TLD ownership through the locality probe. If it
-/// belongs to the current thread, guarded sampling fields and any random state
-/// accessed for a zero seed must be exclusively mutable for this call;
-/// incompatible reentry, concurrent local allocation/configuration, and
-/// teardown are excluded. Protocol remote-free publication remains permitted.
-pub(super) unsafe fn guarded_set_sample_rate(
-    theap: *mut mi_theap_t,
-    sample_rate: usize,
-    seed: usize,
-) {
-    let Some(theap) = ThreadHeapPtr::new(theap) else {
-        return;
-    };
-    // SAFETY: the raw contract keeps the nonnull thread heap, its stable TLD
-    // association, and ownership metadata live through classification. The
-    // primitive supplies the executing thread's valid allocator thread ID; on
-    // successful locality classification the caller grants exclusive guarded
-    // configuration/random-state mutation to the typed operation.
-    unsafe {
-        let current = ThreadId::new_unchecked(crate::prim::_mi_prim_thread_id());
-        if let Ok(theap) = theap.try_local(current) {
-            guarded_set_sample_rate_typed(theap, GuardedSampleRate::new(sample_rate), seed);
-        }
-    }
-}
-
-#[cfg(feature = "guarded")]
-/// # Safety
-/// `theap` must remain a live current-thread heap with exclusive access to its
-/// guarded sampling fields and, when a zero seed and rate greater than one need
-/// a random value, its initialized random state.
-unsafe fn guarded_set_sample_rate_typed(
-    theap: ThreadHeapLocal,
-    sample_rate: GuardedSampleRate,
-    seed: usize,
-) {
-    let theap = theap.ptr().as_ptr();
-    // SAFETY: the typed witness and function contract keep the guarded fields
-    // exclusively writable. A random draw occurs only for a zero seed and rate
-    // greater than one, which also makes the modulo divisor nonzero.
-    unsafe {
-        (*theap).guarded_sample_rate = sample_rate.get();
-        let mut sample_count = GuardedSampleCount::new(sample_rate.get());
-        if sample_rate.get() > 1 {
-            let seed = if seed == 0 {
-                crate::internal::_mi_theap_random_next(theap)
-            } else {
-                seed
-            };
-            sample_count = GuardedSampleCount::new((seed % sample_rate.get()) + 1);
-        }
-        (*theap).guarded_sample_count = sample_count.get();
-    }
-}
-
-#[cfg(feature = "guarded")]
-/// Apply guarded size bounds to a current-thread heap.
-///
-/// # Safety
-/// `theap` may be null. A nonnull value must remain live initialized allocator
-/// metadata with stable heap/TLD ownership through the locality probe. If it
-/// belongs to the current thread, its guarded size fields must be exclusively
-/// mutable for this call; incompatible reentry, concurrent local allocation or
-/// configuration, and teardown are excluded. Protocol remote-free publication
-/// remains permitted.
-pub(super) unsafe fn guarded_set_size_bound(theap: *mut mi_theap_t, min: usize, max: usize) {
-    let Some(theap) = ThreadHeapPtr::new(theap) else {
-        return;
-    };
-    // SAFETY: the raw contract keeps the nonnull heap and stable TLD ownership
-    // metadata live through classification. The primitive supplies the current
-    // allocator thread ID; a successful classification grants exclusive guarded
-    // size-field mutation to the typed operation.
-    unsafe {
-        let current = ThreadId::new_unchecked(crate::prim::_mi_prim_thread_id());
-        if let Ok(theap) = theap.try_local(current) {
-            let min = GuardedSizeMin::new(min);
-            let max = GuardedSizeMax::new(if min.get() > max { min.get() } else { max });
-            guarded_set_size_bound_typed(theap, min, max);
-        }
-    }
-}
-
-#[cfg(feature = "guarded")]
-/// # Safety
-/// `theap` must remain a live current-thread heap with exclusive access to its
-/// guarded size-bound fields. `min <= max` must hold.
-unsafe fn guarded_set_size_bound_typed(
-    theap: ThreadHeapLocal,
-    min: GuardedSizeMin,
-    max: GuardedSizeMax,
-) {
-    let theap = theap.ptr().as_ptr();
-    // SAFETY: the typed witness and contract keep both guarded size fields
-    // exclusively writable, and the caller supplies the ordered bounds.
-    unsafe {
-        (*theap).guarded_size_min = min.get();
-        (*theap).guarded_size_max = max.get();
-    }
 }
 
 /// Initialize guarded configuration for a current-thread heap.
@@ -460,23 +352,6 @@ fn tld_free(tld: *mut mi_tld_t) {
             _mi_meta_free(tld.cast::<c_void>(), size_of::<mi_tld_t>(), (*tld).memid);
         }
     }
-}
-
-/// Mark the current thread's allocator metadata as belonging to a threadpool.
-/// If current-thread initialization cannot provide a live thread heap, this is
-/// a no-op.
-pub(super) fn set_in_threadpool() {
-    let theap = super::_mi_theap_default_safe();
-    // SAFETY: the safe default lookup returns an allocator-owned live heap or a
-    // static uninitialized sentinel; probing the heap pointer distinguishes
-    // those cases before any TLD projection.
-    if !unsafe { crate::internal::mi_theap_is_initialized(theap) } {
-        return;
-    }
-    // SAFETY: successful initialization proves this is the current thread's
-    // live nonsentinel heap with initialized TLD metadata; only this thread
-    // mutates its threadpool flag during the thread lifecycle.
-    unsafe { (*(*theap).tld).is_in_threadpool = true };
 }
 
 /// Return the allocator-managed default thread heap for the current thread,

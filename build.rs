@@ -339,8 +339,18 @@ fn main() {
     // Never export libc or C++ allocator symbols in default Rust `rlib` builds,
     // or when running under a compiler sanitizer runtime (`mi_sanitizer_runtime`),
     // where partial C++ / libc symbol exports would split allocations across heaps.
-    let export_libc_aliases = !hooks && !apple && !sanitizer_runtime && interpose;
-    let export_cxx_aliases = !hooks && !apple && !sanitizer_runtime && cxx_overrides;
+    let export_libc_aliases =
+        !hooks && !apple && target_os != "windows" && !sanitizer_runtime && interpose;
+    let export_cxx_aliases =
+        !hooks && !apple && target_os != "windows" && !sanitizer_runtime && cxx_overrides;
+    let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let export_msvc_aliases = !hooks
+        && target_os == "windows"
+        && target_features
+            .split(',')
+            .any(|feature| feature == "crt-static")
+        && !sanitizer_runtime
+        && interpose;
     let bench_diagnostics = feature_enabled("BENCH_DIAGNOSTICS");
     let valgrind = feature_enabled("TRACK_VALGRIND");
     let asan = feature_enabled("TRACK_ASAN");
@@ -357,6 +367,7 @@ fn main() {
         && !valgrind
         && !asan;
 
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/track_shim.c");
     println!("cargo:rerun-if-changed=src/macos_interpose.c");
     println!("cargo:rerun-if-changed=src/cxx_new_shim.cpp");
@@ -379,9 +390,14 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mi_cxx_shim_linked)");
     println!("cargo:rustc-check-cfg=cfg(mi_osx_interpose)");
     println!("cargo:rustc-check-cfg=cfg(mi_export_libc_aliases)");
+    println!("cargo:rustc-check-cfg=cfg(mi_export_msvc_aliases)");
     println!("cargo:rustc-check-cfg=cfg(mi_export_cxx_aliases)");
     println!("cargo:rustc-check-cfg=cfg(mi_pal, values(\"hooks\"))");
     println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
+
+    if target_os == "none" && env::var("CARGO_CFG_MI_PAL").as_deref() != Ok("hooks") {
+        println!("cargo:rustc-cfg=mi_pal=\"hooks\"");
+    }
 
     let cxx_shim_linked = cxx_overrides && !apple && !sanitizer_runtime && target_os != "windows";
     if cxx_shim_linked {
@@ -403,6 +419,9 @@ fn main() {
     }
     if export_libc_aliases {
         println!("cargo:rustc-cfg=mi_export_libc_aliases");
+    }
+    if export_msvc_aliases {
+        println!("cargo:rustc-cfg=mi_export_msvc_aliases");
     }
     if export_cxx_aliases {
         println!("cargo:rustc-cfg=mi_export_cxx_aliases");

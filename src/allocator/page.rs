@@ -1,8 +1,6 @@
 //! Page management
 
-// Retains upstream page helpers and constants used by selected debug,
-// collection, and feature paths outside the routine Rust test target.
-#![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
+#![allow(non_camel_case_types, non_upper_case_globals)]
 
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -45,6 +43,7 @@ mod lifecycle;
 mod queues;
 mod stats_bin;
 mod validation;
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 pub use bins::_mi_bin_size;
 pub(crate) use bins::{mi_bin_from_block_size, mi_bin_from_usable, mi_good_size_typed};
 use counts::{
@@ -61,7 +60,6 @@ pub use flags::{
     mi_page_is_abandoned, mi_page_is_huge, mi_page_is_in_full, mi_page_set_in_full,
     mi_page_set_theap, mi_page_theap,
 };
-#[allow(unused_imports)]
 pub use lifecycle::_mi_page_free_collect;
 #[cfg(test)]
 pub(crate) use lifecycle::collect_page_free_lists_local;
@@ -80,7 +78,6 @@ use queues::{
     mi_page_queue_push_typed, mi_theap_contains_queue, mi_theap_direct_cache_start,
     mi_theap_queue_index,
 };
-#[allow(unused_imports)]
 pub use stats_bin::_mi_page_stats_bin;
 pub(crate) use stats_bin::mi_page_bin_typed;
 pub use validation::_mi_page_is_valid;

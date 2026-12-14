@@ -1,15 +1,12 @@
 //! C string and fixed-buffer formatting helpers.
 
-// Retains upstream libc helper names; not every helper is used on every target.
-#![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
+#![allow(non_camel_case_types, non_upper_case_globals)]
 
 use core::cmp::min;
 use core::ffi::CStr;
 use core::ffi::c_char;
 use core::fmt;
 use core::ptr;
-
-pub const MI_NEXTC: &str = "c = *in; if (c==0) break; in++;";
 
 #[inline]
 fn as_bytes_ptr(p: *const c_char) -> *const u8 {

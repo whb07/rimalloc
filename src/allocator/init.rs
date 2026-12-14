@@ -1,11 +1,8 @@
 //! Global / thread initialization
 
-// Retains translated TLS/stat initialization macros that are active only on
-// specific platform startup paths.
-#![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
+#![allow(non_camel_case_types, non_upper_case_globals)]
 
 mod subproc;
-mod subproc_registry;
 mod thread;
 mod tls;
 use core::ffi::{c_char, c_void};
@@ -13,19 +10,19 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+use crate::allocator::options::mi_option_get;
 use crate::allocator::options::{
-    _mi_fputs, _mi_options_post_init, _mi_verbose_message, mi_option_get, mi_option_is_enabled,
+    _mi_fputs, _mi_options_post_init, _mi_verbose_message, mi_option_is_enabled,
     mi_option_t,
 };
-use crate::allocator::stats::{
-    __mi_stat_increase_mt, mi_stat_count_t, mi_stats_header_init, mi_stats_t,
-};
+use crate::allocator::stats::{__mi_stat_increase_mt, mi_stat_count_t, mi_stats_t};
 use crate::atomic::{
     mi_atomic_do_once_enter, mi_atomic_once_s, mi_atomic_once_t, mi_lock_init, mi_lock_t,
 };
 use crate::core_types::{BorrowedSubproc, HeapPtr, SubprocPtr};
 use crate::internal::memid::mi_memid_t;
-use crate::internal::{_mi_allocator_done, _mi_allocator_init};
+use crate::internal::_mi_allocator_init;
 use crate::types::{
     MI_BIN_COUNT, MI_BIN_FULL, MI_BIN_HUGE, MI_MAX_ARENAS, MI_PAGES_DIRECT, mi_heap_t,
     mi_heap_visit_fun, mi_page_queue_t, mi_page_t, mi_random_ctx_t, mi_subproc_id_t, mi_subproc_t,
@@ -93,12 +90,11 @@ pub const fn MI_STATS_NULL() -> mi_stats_t {
     crate::allocator::stats::mi_stat_fields!(stats_null)
 }
 
-static mut subprocs_lock: mi_lock_t = mi_lock_t::new();
 static PROCESS_INIT: mi_atomic_once_t = mi_atomic_once_s::new();
 static OPTIONS_POST_INIT_STATE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 static PROCESS_DONE: AtomicBool = AtomicBool::new(false);
 static OS_PRELOADING: AtomicBool = AtomicBool::new(true);
-static SUBPROC_TOTAL_COUNT: AtomicUsize = AtomicUsize::new(0);
 crate::pal::pic_static! {
     static mut subproc_main: MiSubprocPrefix = MiSubprocPrefix {
         subproc_seq: 0,
@@ -119,9 +115,6 @@ crate::pal::pic_static! {
         stats: MI_STATS_NULL(),
     };
 }
-static mut subprocs: *mut mi_subproc_t = ptr::addr_of_mut!(subproc_main)
-    .cast::<MiSubprocPrefix>()
-    .cast::<mi_subproc_t>();
 
 static mut tld_empty: mi_tld_t = mi_tld_t {
     thread_id: 0,
@@ -454,32 +447,6 @@ struct MiSubprocPrefix {
     stats: mi_stats_t,
 }
 
-impl MiSubprocPrefix {
-    fn new_with_memid(seq: crate::core_types::SubprocSeq, memid: mi_memid_t) -> Self {
-        let mut stats = mi_stats_t::default();
-        // SAFETY: `stats` points to a valid local `mi_stats_t`.
-        unsafe { mi_stats_header_init(&mut stats) };
-        Self {
-            subproc_seq: seq.get(),
-            next: ptr::null_mut(),
-            prev: ptr::null_mut(),
-            arena_count: AtomicUsize::new(0),
-            arenas: [ptr::null_mut(); MI_MAX_ARENAS],
-            arena_reserve_lock: mi_lock_t::new(),
-            purge_expire: core::sync::atomic::AtomicI64::new(0),
-            heap_main: ptr::null_mut(),
-            heaps: ptr::null_mut(),
-            heaps_lock: mi_lock_t::new(),
-            thread_count: AtomicUsize::new(0),
-            thread_total_count: AtomicUsize::new(0),
-            heap_count: AtomicUsize::new(0),
-            heap_total_count: AtomicUsize::new(0),
-            memid,
-            stats,
-        }
-    }
-}
-
 /// Project a possibly null or dangling subprocess pointer to the corresponding
 /// prefix address without accessing it. The raw result grants no validity,
 /// liveness, or dereference permission.
@@ -527,14 +494,6 @@ pub extern "C" fn _mi_is_main_thread() -> bool {
     mi_is_main_thread_fast()
 }
 
-/// Release allocator thread-local state for the current thread. Repeated calls
-/// after the thread is already uninitialized are ignored.
-pub extern "C" fn mi_thread_done() {
-    // SAFETY: the null raw argument selects the current thread's allocator TLS;
-    // the internal boundary validates locality and state before teardown.
-    unsafe { crate::internal::_mi_thread_done(ptr::null_mut()) };
-}
-
 pub(crate) unsafe extern "C" fn _mi_thread_done(theap: *mut mi_theap_t) {
     unsafe { thread::done(theap) };
 }
@@ -542,63 +501,6 @@ pub(crate) unsafe extern "C" fn _mi_thread_done(theap: *mut mi_theap_t) {
 #[inline(never)]
 pub(crate) extern "C" fn _mi_preloading() -> bool {
     OS_PRELOADING.load(Ordering::Relaxed)
-}
-
-pub extern "C" fn mi_is_redirected() -> bool {
-    crate::prim::_mi_is_redirected()
-}
-
-/// # Safety
-/// `theap` may be null. A nonnull value must remain live initialized allocator
-/// metadata with stable heap/TLD ownership through the locality probe. If it is
-/// current-thread local, its guarded sampling fields and any random state used
-/// for a zero seed must be exclusively mutable; incompatible reentry, concurrent
-/// local allocation/configuration, and teardown are excluded. Protocol remote
-/// frees remain permitted.
-pub unsafe extern "C" fn mi_theap_guarded_set_sample_rate(
-    theap: *mut mi_theap_t,
-    sample_rate: usize,
-    seed: usize,
-) {
-    #[cfg(feature = "guarded")]
-    // SAFETY: the public contract keeps any nonnull heap and its ownership
-    // metadata live through the internal locality probe and grants exclusive
-    // local guarded/random mutation when classification succeeds.
-    unsafe {
-        thread::guarded_set_sample_rate(theap, sample_rate, seed)
-    };
-    #[cfg(not(feature = "guarded"))]
-    {
-        let _ = theap;
-        let _ = sample_rate;
-        let _ = seed;
-    }
-}
-
-/// # Safety
-/// `theap` may be null. A nonnull value must remain live initialized allocator
-/// metadata with stable heap/TLD ownership through the locality probe. If it is
-/// current-thread local, its guarded size fields must be exclusively mutable;
-/// incompatible reentry, concurrent local allocation/configuration, and
-/// teardown are excluded. Protocol remote frees remain permitted.
-pub unsafe extern "C" fn mi_theap_guarded_set_size_bound(
-    theap: *mut mi_theap_t,
-    min: usize,
-    max: usize,
-) {
-    #[cfg(feature = "guarded")]
-    // SAFETY: the public contract keeps any nonnull heap and its ownership
-    // metadata live through the internal locality probe and grants exclusive
-    // local guarded-size mutation when classification succeeds.
-    unsafe {
-        thread::guarded_set_size_bound(theap, min, max)
-    };
-    #[cfg(not(feature = "guarded"))]
-    {
-        let _ = theap;
-        let _ = min;
-        let _ = max;
-    }
 }
 
 /// # Safety
@@ -659,6 +561,7 @@ fn mi_heap_main_init() {
 /// Returns the address of the process-global main subproc metadata. The raw
 /// pointer carries no dereference permission; its address remains stable for
 /// the process lifetime.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(never)]
 pub(crate) extern "C" fn _mi_subproc_main() -> *mut mi_subproc_t {
     subproc::main_ptr()
@@ -671,12 +574,6 @@ pub(crate) unsafe extern "C" fn _mi_theap_default_set(theap: *mut mi_theap_t) {
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_theap_cached_set(theap: *mut mi_theap_t) {
     unsafe { tls::theap_cached_set(theap) };
-}
-
-/// Mark the current thread-local allocator state as belonging to a threadpool
-/// thread. This is a no-op if thread initialization cannot provide that state.
-pub extern "C" fn mi_thread_set_in_threadpool() {
-    thread::set_in_threadpool();
 }
 
 /// Returns the current-thread default theap after successful initialization, or
@@ -706,6 +603,7 @@ pub(crate) extern "C" fn _mi_subproc() -> *mut mi_subproc_t {
 
 // SAFETY: this is the crate's unique definition of the C ABI symbol.
 /// Returns an opaque identifier for the process-global main subproc.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 pub extern "C" fn mi_subproc_main() -> mi_subproc_id_t {
     subproc::main_id()
 }
@@ -741,31 +639,6 @@ pub(crate) unsafe extern "C" fn _mi_is_theap_main(theap: *const mi_theap_t) -> b
 /// already set up. Initialization failure leaves the thread uninitialized.
 pub extern "C" fn mi_thread_init() {
     thread::init();
-}
-
-/// Allocate a subprocess and return its opaque identifier, or a null identifier
-/// if its metadata allocation fails. A nonnull identifier may only be passed
-/// back to this crate's subprocess functions.
-pub extern "C" fn mi_subproc_new() -> mi_subproc_id_t {
-    subproc::new()
-}
-
-/// # Safety
-/// `subproc_id` must identify a subproc created by this crate.
-pub unsafe extern "C" fn mi_subproc_destroy(subproc_id: mi_subproc_id_t) {
-    unsafe { subproc::destroy(subproc_id) };
-}
-
-/// # Safety
-/// Same requirements as `mi_subproc_destroy`.
-pub unsafe extern "C" fn mi_subproc_delete(subproc_id: mi_subproc_id_t) {
-    unsafe { mi_subproc_destroy(subproc_id) };
-}
-
-/// # Safety
-/// `subproc_id` must identify a local subproc created by this crate.
-pub unsafe extern "C" fn mi_subproc_add_current_thread(subproc_id: mi_subproc_id_t) {
-    unsafe { subproc::add_current_thread(subproc_id) };
 }
 
 /// # Safety
@@ -888,6 +761,7 @@ pub unsafe extern "C" fn mi_process_init() {
     unsafe { _mi_auto_process_init() };
 }
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_auto_process_done() {
     if mi_option_get(mi_option_t::mi_option_destroy_on_exit) > 1 {
@@ -898,6 +772,7 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_done() {
 
 /// # Safety
 /// Public C ABI wrapper for process-global teardown.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 pub unsafe extern "C" fn mi_process_done() {
     if !PROCESS_INITIALIZED.load(Ordering::Acquire) {
         return;
@@ -930,7 +805,6 @@ pub unsafe extern "C" fn mi_process_done() {
         if destroy_on_exit {
             crate::pal::tls_process_done();
         }
-        _mi_allocator_done();
         OS_PRELOADING.store(true, Ordering::Relaxed);
     }
 }

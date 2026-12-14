@@ -26,7 +26,6 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::allocator::arena::MI_ARENA_SLICE_ALIGN;
 use crate::allocator::options::{_mi_warning_message_fmt, mi_option_is_enabled, mi_option_t};
 use crate::bits::{MI_GiB, MI_MiB};
 use crate::os::{_mi_os_canuse_large_page, _mi_os_has_overcommit, _mi_os_page_size_typed};
@@ -296,60 +295,6 @@ impl contract::Memory for Os {
         unsafe { posix::protect(start, size, protect) }
     }
 
-    unsafe fn alloc_huge_os_pages(
-        hint_addr: *mut c_void,
-        size: usize,
-        numa_node: c_int,
-        is_zero: *mut bool,
-        addr: *mut *mut c_void,
-    ) -> c_int {
-        unsafe {
-            let mut is_large = true;
-            if !is_zero.is_null() {
-                *is_zero = true;
-            }
-            if addr.is_null() {
-                return sys::ENOMEM;
-            }
-            *addr = mmap(
-                hint_addr,
-                size,
-                MI_ARENA_SLICE_ALIGN,
-                sys::PROT_READ | sys::PROT_WRITE,
-                true,
-                true,
-                &raw mut is_large,
-            );
-            if cfg!(not(target_os = "android"))
-                && !(*addr).is_null()
-                && let Some((numa_mask, maxnode)) = mbind_node_mask(numa_node)
-            {
-                let err = sys::syscall(
-                    sys::SYS_mbind,
-                    *addr,
-                    size as sys::c_ulong,
-                    sys::MPOL_PREFERRED,
-                    &raw const numa_mask,
-                    maxnode,
-                    0 as sys::c_ulong,
-                );
-                if err != 0 {
-                    let errno = posix::last_errno();
-                    _mi_warning_message_fmt(format_args!(
-                        "failed to bind huge (1GiB) pages to numa node {} (error: {} (0x{:x}))\n",
-                        numa_node, errno, errno
-                    ));
-                }
-            }
-            if (*addr).is_null() {
-                let err = posix::last_errno();
-                if err != 0 { err } else { sys::ENOMEM }
-            } else {
-                0
-            }
-        }
-    }
-
     unsafe fn thp_enable(addr: *mut c_void, size: usize) {
         THP_ARMED.store(true, Ordering::Relaxed);
         if mi_option_is_enabled(mi_option_t::mi_option_allow_thp) {
@@ -368,6 +313,7 @@ impl contract::Threads for Os {
         unsafe { posix::exit_hook_install() };
     }
 
+    #[cfg(not(miri))]
     unsafe fn exit_hook_remove() {
         unsafe { posix::exit_hook_remove() };
     }
@@ -575,16 +521,13 @@ impl contract::Services for Os {
         }
     }
 
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {
         posix::last_errno()
     }
 
     fn set_errno(err: c_int) {
         posix::set_errno(err);
-    }
-
-    fn cxx_get_new_handler() -> *mut c_void {
-        posix::cxx_get_new_handler()
     }
 
     fn register_fork_handlers(
@@ -605,21 +548,6 @@ impl contract::Services for Os {
     }
 }
 
-/// Builds the single-word `nodemask` and `maxnode` arguments for Linux
-/// `mbind(2)`. Linux's `get_nodes()` decrements `maxnode` before computing
-/// `BITS_TO_LONGS(maxnode - 1)`, so passing `65` covers nodes `0..64` while
-/// reading exactly one 8-byte `unsigned long`.
-#[inline]
-const fn mbind_node_mask(numa_node: c_int) -> Option<(sys::c_ulong, sys::c_ulong)> {
-    if numa_node < 0 || (numa_node as usize) >= sys::c_ulong::BITS as usize {
-        return None;
-    }
-    Some((
-        1u64 << (numa_node as u32),
-        (sys::c_ulong::BITS as sys::c_ulong) + 1,
-    ))
-}
-
 // The loader runs the allocator's process hooks through these sections.
 #[cfg(not(miri))]
 #[used]
@@ -632,26 +560,3 @@ pub(crate) static PROCESS_ATTACH: unsafe extern "C" fn() = crate::pal::mi_proces
 pub(crate) static PROCESS_DETACH: unsafe extern "C" fn() = crate::pal::mi_process_detach;
 
 const _: () = assert!(size_of::<c_long>() == 8);
-
-#[cfg(test)]
-mod tests {
-    use super::mbind_node_mask;
-
-    #[test]
-    fn mbind_node_mask_covers_exact_64_bit_word() {
-        assert_eq!(mbind_node_mask(-1), None);
-        assert_eq!(mbind_node_mask(i32::MIN), None);
-        assert_eq!(mbind_node_mask(0), Some((1, 65)));
-        assert_eq!(mbind_node_mask(63), Some((1u64 << 63, 65)));
-        assert_eq!(mbind_node_mask(64), None);
-        assert_eq!(mbind_node_mask(511), None);
-        assert_eq!(mbind_node_mask(i32::MAX), None);
-        for node in 0..64 {
-            let (mask, maxnode) = mbind_node_mask(node).expect("0..64 valid");
-            assert_eq!(mask, 1u64 << node);
-            assert_eq!(maxnode, 65);
-            // Linux kernel `BITS_TO_LONGS(maxnode - 1)` must equal 1 word.
-            assert_eq!((maxnode - 1).div_ceil(64), 1);
-        }
-    }
-}

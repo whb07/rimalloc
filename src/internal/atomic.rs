@@ -1,36 +1,17 @@
 //! Atomic and bit primitives
 
-// Retains the upstream C atomic facade and memory-order helpers; not every
-// translated intrinsic is used on every Rust target or feature set.
-#![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
+#![allow(non_camel_case_types, non_upper_case_globals)]
 
 use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use crate::allocator::init::_mi_thread_id;
 use crate::pal::{self, RawLock as _};
 
-pub const MI_ATOMIC_H: () = ();
-pub const WIN32_LEAN_AND_MEAN: () = ();
-pub const MI_USE_PTHREADS: () = ();
-pub const _Atomic: () = ();
-pub const mi_atomic: () = ();
-pub const mi_memory_order: () = ();
-pub const MI_ATOMIC_VAR_INIT: () = ();
-pub const MI_MSC_64: () = ();
-pub const mi_lock: () = ();
-
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum mi_memory_order_e {
     mi_memory_order_relaxed = 0,
-    mi_memory_order_consume = 1,
-    mi_memory_order_acquire = 2,
-    mi_memory_order_release = 3,
-    mi_memory_order_acq_rel = 4,
-    mi_memory_order_seq_cst = 5,
 }
-
-pub type mi_memory_order = mi_memory_order_e;
 
 /// The allocator's lock: the platform's `RawLock`.
 #[repr(C)]
@@ -54,8 +35,6 @@ impl Default for mi_lock_s {
         Self::new()
     }
 }
-
-pub static MI_LOCK_INITIALIZER: mi_lock_t = mi_lock_s::new();
 
 pub type mi_atomic_guard_t = AtomicUsize;
 
@@ -128,8 +107,6 @@ pub(crate) use mi_atomic_guard;
 fn load_order(order: mi_memory_order_e) -> Ordering {
     match order {
         mi_memory_order_e::mi_memory_order_relaxed => Ordering::Relaxed,
-        mi_memory_order_e::mi_memory_order_seq_cst => Ordering::SeqCst,
-        _ => Ordering::Acquire,
     }
 }
 

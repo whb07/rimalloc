@@ -5,10 +5,13 @@ use crate::allocator::init::_mi_theap_default;
 use crate::core_types::BorrowedHeap;
 use crate::types::mi_heap_t;
 
-use super::{
-    calloc_request_or_report, malloc_layout_or_report, mi_heap_malloc_typed,
-    mi_theap_malloc_zero_fast,
-};
+#[cfg(any(
+    test,
+    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
+    mi_export_msvc_aliases
+))]
+use super::calloc_request_or_report;
+use super::{malloc_layout_or_report, mi_heap_malloc_typed, mi_theap_malloc_zero_fast};
 
 /// Allocate and zero `size` bytes from the current thread's default heap.
 ///
@@ -37,7 +40,11 @@ pub unsafe extern "C" fn mi_heap_zalloc(heap: *mut mi_heap_t, size: usize) -> *m
 /// current thread's default heap.
 ///
 /// A nonnull result is allocator-owned and may be released with `mi_free`.
-#[allow(dead_code)]
+#[cfg(any(
+    test,
+    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
+    mi_export_msvc_aliases
+))]
 pub extern "C" fn mi_calloc(count: usize, size: usize) -> *mut c_void {
     if let Some(req) = calloc_request_or_report(count, size) {
         unsafe {

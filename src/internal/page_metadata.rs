@@ -1,4 +1,4 @@
-use crate::types::{mi_heap_t, mi_page_t, mi_tld_t};
+use crate::types::{mi_heap_t, mi_page_t};
 
 #[inline]
 pub(crate) unsafe fn mi_page_block_size_typed(
@@ -12,17 +12,6 @@ pub(crate) unsafe fn mi_page_block_size_typed(
 #[inline]
 pub unsafe fn mi_page_block_size(page: *const mi_page_t) -> usize {
     unsafe { mi_page_block_size_typed(page).get() }
-}
-
-/// # Safety
-/// `page` must point to non-abandoned page metadata with a valid owning thread heap.
-#[inline]
-pub unsafe fn mi_page_tld(page: *const mi_page_t) -> *mut mi_tld_t {
-    unsafe {
-        crate::internal::mi_assert_internal!(!crate::allocator::page::mi_page_is_abandoned(page));
-        crate::internal::mi_assert_internal!(!(*page).theap.is_null());
-        (*(*page).theap).tld
-    }
 }
 
 /// # Safety
@@ -78,13 +67,6 @@ pub(crate) unsafe fn mi_page_committed_typed(
             (*page).slice_committed - super::page_location::mi_page_slice_offset_of(page, 0)
         })
     }
-}
-
-/// # Safety
-/// `page` must point to page metadata owned by this allocator.
-#[inline]
-pub unsafe fn mi_page_committed(page: *const mi_page_t) -> usize {
-    unsafe { mi_page_committed_typed(page).get() }
 }
 
 /// # Safety

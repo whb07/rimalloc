@@ -164,15 +164,105 @@ OS_ARCH_PREDICATE = re.compile(
 SEAM_PREDICATE_CEILING = 0
 THREAD_LOCAL_CEILING = 0
 
+DEAD_CODE_SUPPRESSION = re.compile(
+    r"\b(?:allow|expect)\s*\([^)]*\b(?:dead_code|unused_imports)\b"
+)
+FAKE_FN_PTR_USE = re.compile(
+    r"\bconst\s+_:\s*(?:unsafe\s+)?(?:extern\s+\"\"?\s+)?fn\s*\("
+)
+MIRI_SYS_EXEMPTION = re.compile(
+    r"cfg_attr\s*\(\s*miri\s*,\s*allow\s*\(\s*dead_code\s*\)\s*\)"
+)
 
-def production_files() -> list[tuple[str, str]]:
+
+def production_files(roots: tuple[str, ...] = ("src",)) -> list[tuple[str, str]]:
     files = []
-    for path in sorted((ROOT / "src").rglob("*.rs")):
-        rel = path.relative_to(ROOT).as_posix()
-        if "/tests/" in rel or rel.endswith("/tests.rs"):
+    for root in roots:
+        root_dir = ROOT / root
+        if not root_dir.exists():
             continue
-        files.append((rel, production_source(path.read_text())))
+        for path in sorted(root_dir.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if "/tests/" in rel or rel.endswith("/tests.rs"):
+                continue
+            files.append((rel, production_source(path.read_text())))
     return files
+
+
+def strip_strings_and_comments(text: str) -> str:
+    without_raw = re.sub(r'b?r(#*)"[\s\S]*?"\1', '""', text)
+    without_str = re.sub(r'b?"(?:\\.|[^"\\])*"', '""', without_raw)
+    without_block = re.sub(r"/\*[\s\S]*?\*/", "", without_str)
+    return re.sub(r"//[^\n]*", "", without_block)
+
+
+def dead_code_suppressions(rel: str, prod_text: str) -> list[str]:
+    """Return disallowed `dead_code` / `unused_imports` suppressions in `prod_text`."""
+    code = strip_strings_and_comments(prod_text)
+    found = []
+    index = 0
+    for match in re.finditer(r"#!?\[", code):
+        if match.start() < index:
+            continue
+        open_bracket = match.end() - 1
+        close = matching_close(code, open_bracket, "[", "]")
+        index = close + 1
+        body = re.sub(r"\s+", " ", code[open_bracket + 1 : close]).strip()
+        if not DEAD_CODE_SUPPRESSION.search(body):
+            continue
+        if rel.startswith("src/pal/sys/") and MIRI_SYS_EXEMPTION.fullmatch(body):
+            continue
+        prefix = "#!" if match.group(0) == "#![" else "#"
+        found.append(f"{prefix}[{body}]")
+    for match in FAKE_FN_PTR_USE.finditer(code):
+        stmt_end = code.find(";", match.start())
+        snippet = code[match.start() : (stmt_end + 1 if stmt_end != -1 else match.end())]
+        found.append(re.sub(r"\s+", " ", snippet).strip())
+    return found
+
+
+def check_dead_code_suppressions() -> None:
+    synthetic_bad = production_source(
+        '#![allow(dead_code)]\n'
+        '#[allow(\n    non_camel_case_types,\n    dead_code\n)]\nmod m;\n'
+        '#[allow(unused_imports)]\nuse core::ptr;\n'
+        '#[cfg_attr(not(test), allow(dead_code))]\nfn f() {}\n'
+        '#[expect(dead_code)]\nfn g() {}\n'
+        '#![cfg_attr(miri, allow(dead_code))]\n'
+        'const _: unsafe extern "C" fn() = f;\n'
+        '// #[allow(dead_code)]\n'
+        'const DOC: &str = "#![allow(dead_code)]";\n'
+        '#[cfg(test)]\n#[allow(dead_code)]\nfn test_only() {}\n'
+    )
+    require(
+        len(dead_code_suppressions("src/allocator/alloc.rs", synthetic_bad)) == 7,
+        "dead_code suppression detector regressed on synthetic violations",
+    )
+    require(
+        dead_code_suppressions(
+            "src/pal/sys/linux.rs",
+            production_source("#![cfg_attr(miri, allow(dead_code))]\n"),
+        )
+        == [],
+        "dead_code suppression detector rejected Miri PAL sys exemption",
+    )
+
+    offenders = []
+    scanned = 0
+    for rel, prod_text in production_files(("src", "capi/src")):
+        scanned += 1
+        hits = dead_code_suppressions(rel, prod_text)
+        if hits:
+            offenders.append(f"{rel}: {', '.join(hits)}")
+    require(
+        not offenders,
+        "dead_code / unused_imports suppressions are banned in production code; "
+        "delete unreachable items or scope them with narrow #[cfg(...)]:\n  "
+        + "\n  ".join(offenders),
+    )
+    print(
+        f"ok: zero dead_code / unused_imports suppressions across {scanned} production file(s)"
+    )
 
 
 def cfg_predicates(text: str) -> list[str]:
@@ -262,6 +352,7 @@ def main() -> int:
         "ok: safe facade imports only the supported backend API roots"
     )
     check_platform_seam()
+    check_dead_code_suppressions()
     return 0
 
 

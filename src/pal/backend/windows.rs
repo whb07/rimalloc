@@ -265,25 +265,6 @@ impl contract::Memory for Os {
             last_error()
         }
     }
-
-    unsafe fn alloc_huge_os_pages(
-        _hint_addr: *mut c_void,
-        _size: usize,
-        _numa_node: c_int,
-        is_zero: *mut bool,
-        addr: *mut *mut c_void,
-    ) -> c_int {
-        // SAFETY: the caller keeps the nonnull out-pointers writable.
-        unsafe {
-            if !is_zero.is_null() {
-                *is_zero = false;
-            }
-            if !addr.is_null() {
-                *addr = ptr::null_mut();
-            }
-        }
-        sys::ENOMEM
-    }
 }
 
 impl contract::Threads for Os {
@@ -295,6 +276,7 @@ impl contract::Threads for Os {
         tls::Tls::init_hot_slots();
     }
 
+    #[cfg(not(miri))]
     unsafe fn exit_hook_remove() {}
 
     unsafe fn exit_hook_arm(_theap: *mut mi_theap_t) {}
@@ -429,6 +411,7 @@ impl contract::Services for Os {
         unsafe { stream == sys::__acrt_iob_func(1) || stream == sys::__acrt_iob_func(2) }
     }
 
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {
         // SAFETY: UCRT's `_errno()` returns this thread's errno slot.
         let slot = unsafe { sys::_errno() };

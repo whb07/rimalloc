@@ -12,7 +12,9 @@ use backend::Os;
 use contract::{Memory, Services, Threads, Tls};
 pub(crate) use contract::{RawLock, ThreadSlot, mi_os_mem_config_t};
 
-use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t, mi_threadid_t};
+#[cfg(all(not(mi_pal = "hooks"), any(test, not(miri))))]
+use crate::types::mi_process_info_t;
+use crate::types::{mi_msecs_t, mi_theap_t, mi_threadid_t};
 
 /// Expands the items of the first arm whose predicate holds, like the unstable
 /// `core::cfg_select!`. Arms cannot overlap and the `_` arm catches the rest.
@@ -54,7 +56,11 @@ cfg_select! {
         mod backend;
         // The C ABI layer's bootstrap allocator maps memory before the
         // allocator is up.
-        #[allow(unused_imports)]
+        #[cfg(all(
+            not(mi_c_malloc_fast),
+            not(miri),
+            any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
+        ))]
         pub(crate) use backend::sys;
     }
     all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")) => {
@@ -62,7 +68,11 @@ cfg_select! {
         mod backend;
         // The C ABI layer's bootstrap allocator maps memory before the
         // allocator is up.
-        #[allow(unused_imports)]
+        #[cfg(all(
+            not(mi_c_malloc_fast),
+            not(miri),
+            any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
+        ))]
         pub(crate) use backend::sys;
     }
     all(target_os = "freebsd", target_arch = "x86_64") => {
@@ -70,7 +80,11 @@ cfg_select! {
         mod backend;
         // The C ABI layer's bootstrap allocator maps memory before the
         // allocator is up.
-        #[allow(unused_imports)]
+        #[cfg(all(
+            not(mi_c_malloc_fast),
+            not(miri),
+            any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
+        ))]
         pub(crate) use backend::sys;
     }
     all(
@@ -180,6 +194,7 @@ pub(crate) fn tls_slot_exists<const SLOT: usize>() -> bool {
 }
 
 /// See [`Tls::process_done`].
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 pub(crate) fn tls_process_done() {
     <backend::Tls as Tls>::process_done();
 }
@@ -310,21 +325,6 @@ pub(crate) unsafe extern "C" fn _mi_prim_protect(
     unsafe { <Os as Memory>::protect(start, size, protect) }
 }
 
-/// # Safety
-///
-/// `is_zero` and `addr`, when non-null, must be writable for the duration of
-/// the call.
-#[inline(always)]
-pub(crate) unsafe extern "C" fn _mi_prim_alloc_huge_os_pages(
-    hint_addr: *mut c_void,
-    size: usize,
-    numa_node: c_int,
-    is_zero: *mut bool,
-    addr: *mut *mut c_void,
-) -> c_int {
-    unsafe { <Os as Memory>::alloc_huge_os_pages(hint_addr, size, numa_node, is_zero, addr) }
-}
-
 /// See [`Memory::TRANSPARENT_HUGE_PAGES`].
 pub(crate) const HAS_TRANSPARENT_HUGE_PAGES: bool = <Os as Memory>::TRANSPARENT_HUGE_PAGES;
 /// See [`Memory::ADDRESS_BASE`].
@@ -376,6 +376,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_thread_init_auto_done() {
 /// # Safety
 ///
 /// Must be called during process teardown.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(always)]
 pub(crate) unsafe extern "C" fn _mi_prim_thread_done_auto_done() {
     unsafe { <Os as Threads>::exit_hook_remove() }
@@ -474,12 +475,14 @@ pub(crate) fn _mi_prim_numa_node_count() -> usize {
 /// # Safety
 ///
 /// `pinfo`, when non-null, must point to writable process-info storage.
+#[cfg(all(not(mi_pal = "hooks"), any(test, not(miri))))]
 #[inline(always)]
 pub(crate) unsafe extern "C" fn _mi_prim_process_info(pinfo: *mut mi_process_info_t) {
     unsafe { <Os as Services>::process_info(pinfo) }
 }
 
 /// Reads the calling thread's `errno`, where there is one (`0` otherwise).
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
 #[inline(always)]
 pub(crate) fn mi_get_errno() -> c_int {
     <Os as Services>::get_errno()
@@ -489,12 +492,6 @@ pub(crate) fn mi_get_errno() -> c_int {
 #[inline(always)]
 pub(crate) fn mi_set_errno(err: c_int) {
     <Os as Services>::set_errno(err);
-}
-
-/// See [`Services::cxx_get_new_handler`].
-#[inline(always)]
-pub(crate) fn cxx_get_new_handler() -> *mut c_void {
-    <Os as Services>::cxx_get_new_handler()
 }
 
 /// See [`Services::register_fork_handlers`]. Miri has no `fork`.
@@ -530,17 +527,13 @@ pub(crate) unsafe fn _mi_allocator_init(message: *mut *const c_char) -> bool {
     true
 }
 
-/// Platform allocator teardown. Nothing to do on any current backend.
-#[inline(always)]
-pub(crate) fn _mi_allocator_done() {}
-
 // Process lifecycle: the entry points a hosted backend's loader hooks call.
 
 /// # Safety
 ///
 /// Must be called only by the process attach constructor or an equivalent
 /// process initialization path.
-#[allow(dead_code)] // No loader runs hooks on the no-OS backend.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn mi_process_attach() {
     unsafe { crate::internal::_mi_auto_process_init() }
@@ -550,7 +543,7 @@ pub(crate) unsafe extern "C" fn mi_process_attach() {
 ///
 /// Must be called only by the process detach destructor or an equivalent
 /// process teardown path.
-#[allow(dead_code)] // No loader runs hooks on the no-OS backend.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn mi_process_detach() {
     unsafe { crate::internal::_mi_auto_process_done() }

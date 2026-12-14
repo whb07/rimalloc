@@ -1028,7 +1028,7 @@ mod tests {
             // allocate through rimalloc before the closure runs; explicitly
             // tear down the thread's allocator state so we always test the
             // uninitialized -> `Stats::capture()` -> still uninitialized path.
-            crate::allocator::init::mi_thread_done();
+            unsafe { crate::allocator::init::_mi_thread_done(core::ptr::null_mut()) };
             assert!(!unsafe { crate::allocator::init::_mi_thread_is_initialized() });
             let stats = Stats::capture();
             assert!(stats.peak_reserved_bytes >= stats.reserved_bytes);

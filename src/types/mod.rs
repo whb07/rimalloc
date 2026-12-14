@@ -29,15 +29,25 @@ pub(crate) use ptr::{
 pub(crate) use scalar::PageMapIndex;
 pub(crate) use scalar::{
     Alignment, AlignmentOffset, ArenaIndex, BatchLen, Bin, BlockSize, DirectBin, EffectiveSize,
-    Errno, GoodSize, HeapSeq, Heartbeat, MaybeAlignment, NumaNode, OsPageSize, PaddedSize,
-    PageCapacity, PageMapPrimaryIndex, PageMapSubIndex, PageQueueCount, PageReclaimLimit,
-    PageReclaimOnFree, RequestedSize, ReservedBlockCount, RetireExpire, SliceCount, SliceIndex,
-    StatsBin, SubprocSeq, ThreadSeq, UsableOut, UsableSize, UsedBlockCount,
+    Errno, GoodSize, HeapSeq, MaybeAlignment, NumaNode, OsPageSize, PaddedSize, PageCapacity,
+    PageMapPrimaryIndex, PageMapSubIndex, PageQueueCount, PageReclaimLimit, PageReclaimOnFree,
+    RequestedSize, ReservedBlockCount, RetireExpire, SliceCount, SliceIndex, StatsBin, ThreadSeq,
+    UsableOut, UsableSize, UsedBlockCount,
 };
+#[cfg(test)]
+pub(crate) use scalar::Heartbeat;
+#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
+pub(crate) use scalar::SubprocSeq;
 
+#[cfg(any(
+    test,
+    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
+    mi_export_msvc_aliases
+))]
+pub(crate) use layout::CallocRequest;
 pub(crate) use layout::{
-    CallocRequest, ItemCount, LayoutRequest, MallocGenericFlags, MaybeHugeAlignment, OldAllocation,
-    PreserveBytes, ReallocRequest, Zeroed,
+    LayoutRequest, MallocGenericFlags, MaybeHugeAlignment, OldAllocation, PreserveBytes,
+    ReallocRequest, Zeroed,
 };
 
 pub(crate) use page::{
@@ -52,12 +62,11 @@ pub(crate) use validation::{
     ValidatedFreeParts, WasGuarded,
 };
 
-#[allow(unused_imports)]
+#[cfg(mi_pal = "hooks")]
 pub(crate) use memid::ExternalMem;
 pub(crate) use memid::{
     ArenaMem, ArenaMemId, BlockIndex, CommittedBytes, InitiallyCommitted, InitiallyZero, MemId,
-    MemIdView, MemKindCode, MetaMem, NoneMem, OsMem, OsMemId, OsMemKind, Pinned, ReservedBytes,
-    StaticMem,
+    MemIdView, MemKindCode, MetaMem, NoneMem, OsMem, OsMemId, Pinned, ReservedBytes, StaticMem,
 };
 
 pub(crate) use page_states::{
@@ -77,24 +86,24 @@ pub(crate) use freelist_wrappers::{
 pub(crate) use free_actions::LocalFreeMode;
 
 #[cfg(feature = "guarded")]
+pub(crate) use crate::internal::guarded::{GuardedConfig, GuardedDecision};
+#[cfg(all(test, feature = "guarded"))]
 pub(crate) use crate::internal::guarded::{
-    GuardedConfig, GuardedDecision, GuardedSampleCount, GuardedSampleRate, GuardedSizeMax,
-    GuardedSizeMin,
+    GuardedSampleCount, GuardedSampleRate, GuardedSizeMax, GuardedSizeMin,
 };
 
 pub(crate) use page_queues::{
     FullPageQueue, FullQueue, HugePageQueue, NormalPageQueue, NormalQueue, QueuedPage,
 };
 
-pub(crate) use heap::{
-    BorrowedHeap, BorrowedSubproc, MainHeap, MainSubproc, OwnedHeap, ThreadHeapState,
-};
+#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
+pub(crate) use heap::MainHeap;
+pub(crate) use heap::{BorrowedHeap, BorrowedSubproc, MainSubproc, OwnedHeap, ThreadHeapState};
 
 pub(crate) use arena::{AllowPinned, ArenaAllocation, Exclusive, MatchNuma, SliceRange};
 pub(crate) use callbacks::{
-    BlockVisitCallback, BlockVisitCallbackArg, DeferredFreeCallback, DeferredFreeCallbackArg,
-    ErrorCallback, ErrorCallbackArg, HeapVisitCallback, HeapVisitCallbackArg, OutputCallback,
-    OutputCallbackArg, ThreadLocalClaimCallback,
+    BlockVisitCallback, BlockVisitCallbackArg, HeapVisitCallback, HeapVisitCallbackArg,
+    OutputCallback, OutputCallbackArg, ThreadLocalClaimCallback,
 };
 pub(crate) mod atomic;
 mod heap;

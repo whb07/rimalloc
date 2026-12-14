@@ -1,3 +1,4 @@
+use super::public_malloc::mi_theap_malloc;
 use super::*;
 use crate::internal::mi_theap_is_initialized;
 
@@ -167,10 +168,13 @@ fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
 
     let _guard = GUARDED_OPTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::thread::spawn(|| unsafe {
+        crate::allocator::init::mi_thread_init();
         let theap = crate::allocator::init::_mi_theap_default();
         assert!(!theap.is_null());
-        crate::allocator::init::mi_theap_guarded_set_size_bound(theap, 1, 131_072);
-        crate::allocator::init::mi_theap_guarded_set_sample_rate(theap, 1, 1);
+        (*theap).guarded_size_min = 1;
+        (*theap).guarded_size_max = 131_072;
+        (*theap).guarded_sample_rate = 1;
+        (*theap).guarded_sample_count = 1;
 
         // Exercise multi-size, unaligned, aligned, zeroed, and realloc (grow/shrink)
         // under guarded pages (guards against trailing PROT_NONE faults in --release
@@ -249,10 +253,13 @@ fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
         true,
     );
     let result = std::thread::spawn(|| unsafe {
+        crate::allocator::init::mi_thread_init();
         let theap = crate::allocator::init::_mi_theap_default();
         assert!(!theap.is_null());
-        crate::allocator::init::mi_theap_guarded_set_size_bound(theap, 1, 4096);
-        crate::allocator::init::mi_theap_guarded_set_sample_rate(theap, 1, 1);
+        (*theap).guarded_size_min = 1;
+        (*theap).guarded_size_max = 4096;
+        (*theap).guarded_sample_rate = 1;
+        (*theap).guarded_sample_count = 1;
 
         // Unpadded sizes where `align <= 16 && align <= size && size % align != 0`
         // must still return properly aligned pointers (both Rust and C API).

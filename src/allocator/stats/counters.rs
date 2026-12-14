@@ -2,19 +2,30 @@
 
 use core::{mem::size_of, ptr};
 
+#[cfg(any(
+    test,
+    all(not(mi_pal = "hooks"), not(miri)),
+    feature = "bench-diagnostics"
+))]
 use crate::allocator::init::MI_STATS_NULL;
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 use crate::allocator::page::_mi_bin_size;
 use crate::internal::_mi_memzero;
 use crate::internal::atomic::{
     mi_atomic_addi64_relaxed, mi_atomic_loadi64_explicit, mi_atomic_maxi64_relaxed,
     mi_memory_order_e,
 };
-use crate::types::{Bin, StatsBin};
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
+use crate::types::Bin;
+use crate::types::{MI_STAT, StatsBin};
 
-use super::{
-    MI_BIN_HUGE, MI_CHUNKBIN_COUNT, MI_STAT, MI_STAT_VERSION, mi_stat_count_t, mi_stat_counter_t,
-    mi_stats_t,
-};
+#[cfg(any(
+    test,
+    all(not(mi_pal = "hooks"), not(miri)),
+    feature = "bench-diagnostics"
+))]
+use super::MI_CHUNKBIN_COUNT;
+use super::{MI_BIN_HUGE, MI_STAT_VERSION, mi_stat_count_t, mi_stat_counter_t, mi_stats_t};
 
 /// # Safety
 /// - Pointer validity: `stats` must be non-null, properly aligned for
@@ -46,6 +57,7 @@ pub unsafe fn mi_stats_header_init(stats: *mut mi_stats_t) {
 /// - Ownership: caller retains ownership.
 /// - Threading: caller must prevent concurrent access to `stats`.
 /// - Unwind: must not unwind.
+#[cfg(feature = "bench-diagnostics")]
 pub unsafe fn mi_stats_init(stats: *mut mi_stats_t) {
     unsafe {
         ptr::write_bytes(stats, 0, 1);
@@ -55,6 +67,7 @@ pub unsafe fn mi_stats_init(stats: *mut mi_stats_t) {
     }
 }
 
+#[cfg(feature = "bench-diagnostics")]
 pub(super) fn stats_get_bin_size(bin: usize) -> usize {
     u16::try_from(bin)
         .ok()
@@ -62,6 +75,7 @@ pub(super) fn stats_get_bin_size(bin: usize) -> usize {
         .map_or(0, mi_stats_get_bin_size_typed)
 }
 
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 pub(super) fn mi_stats_get_bin_size_typed(bin: StatsBin) -> usize {
     _mi_bin_size(stats_bin_as_bin(bin).as_usize())
 }
@@ -416,6 +430,11 @@ pub(super) unsafe extern "C" fn mi_stats_add(stats: *mut mi_stats_t, src: *const
 /// - Ownership: caller retains; no allocation.
 /// - Threading: source counters either exclusive or atomic protocol.
 /// - Unwind: must not unwind.
+#[cfg(any(
+    test,
+    all(not(mi_pal = "hooks"), not(miri)),
+    feature = "bench-diagnostics"
+))]
 pub(super) unsafe fn mi_stats_copy(
     stats_to: *mut mi_stats_t,
     stats_from: *const mi_stats_t,
@@ -445,6 +464,11 @@ pub(super) unsafe fn mi_stats_copy(
 /// - Ownership: caller retains.
 /// - Threading: counters either exclusive or atomic protocol during snapshot.
 /// - Unwind: must not unwind.
+#[cfg(any(
+    test,
+    all(not(mi_pal = "hooks"), not(miri)),
+    feature = "bench-diagnostics"
+))]
 pub(super) unsafe fn mi_stats_snapshot_atomic(stats_from: *const mi_stats_t) -> mi_stats_t {
     let (from_size, from_version) = unsafe { ((*stats_from).size, (*stats_from).version) };
     let mut snapshot = MI_STATS_NULL();
@@ -518,6 +542,11 @@ pub(super) unsafe fn mi_stats_snapshot_atomic(stats_from: *const mi_stats_t) -> 
 /// - Ownership: caller retains.
 /// - Threading: either exclusive or atomic protocol for concurrent access.
 /// - Unwind: must not unwind.
+#[cfg(any(
+    test,
+    all(not(mi_pal = "hooks"), not(miri)),
+    feature = "bench-diagnostics"
+))]
 unsafe fn mi_stat_count_snapshot(src: *const mi_stat_count_t) -> mi_stat_count_t {
     unsafe {
         mi_stat_count_t {
@@ -545,6 +574,11 @@ unsafe fn mi_stat_count_snapshot(src: *const mi_stat_count_t) -> mi_stat_count_t
 /// - Ownership: caller retains.
 /// - Threading: exclusive or atomic protocol.
 /// - Unwind: must not unwind.
+#[cfg(any(
+    test,
+    all(not(mi_pal = "hooks"), not(miri)),
+    feature = "bench-diagnostics"
+))]
 unsafe fn mi_stat_counter_snapshot(src: *const mi_stat_counter_t) -> mi_stat_counter_t {
     mi_stat_counter_t {
         total: unsafe {
@@ -581,6 +615,7 @@ pub(crate) unsafe extern "C" fn _mi_stats_merge_into(to: *mut mi_stats_t, from: 
     }
 }
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(always)]
 pub(super) fn stats_bin_iter() -> impl Iterator<Item = StatsBin> {
     (0..=MI_BIN_HUGE).map(|index| {
@@ -589,6 +624,7 @@ pub(super) fn stats_bin_iter() -> impl Iterator<Item = StatsBin> {
     })
 }
 
+#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
 #[inline(always)]
 fn stats_bin_as_bin(bin: StatsBin) -> Bin {
     unsafe { Bin::new_unchecked(bin.get()) }

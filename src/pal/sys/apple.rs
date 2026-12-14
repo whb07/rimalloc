@@ -40,7 +40,6 @@ pub(crate) const CLOCK_MONOTONIC: clockid_t = 6;
 pub(crate) const RUSAGE_SELF: c_int = 0;
 pub(crate) const _SC_PAGESIZE: c_int = 29;
 pub(crate) const _SC_PHYS_PAGES: c_int = 200;
-pub(crate) const RTLD_DEFAULT: *mut c_void = -2_isize as *mut c_void;
 
 pub(crate) const MACH_TASK_BASIC_INFO: c_int = 20;
 /// `sizeof(mach_task_basic_info) / sizeof(natural_t)`.
@@ -106,7 +105,6 @@ unsafe extern "C" {
     pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
     pub(crate) fn sched_yield() -> c_int;
     pub(crate) fn arc4random_buf(buf: *mut c_void, nbytes: usize);
-    pub(crate) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 
     pub(crate) fn pthread_key_create(
         key: *mut pthread_key_t,

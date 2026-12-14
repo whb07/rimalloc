@@ -13,11 +13,14 @@ use crate::allocator::options::{
     mi_option_t,
 };
 use crate::allocator::page::MI_LARGE_PAGE_SIZE;
-use crate::atomic::{mi_lock_done, mi_lock_t};
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+use crate::atomic::mi_lock_done;
+use crate::atomic::mi_lock_t;
 use crate::bitmap::MI_BFIELD_BITS;
 use crate::bits::MI_KiB;
 use crate::bits::MI_PAGE_MAP_FLAT;
 use crate::core_types::{Errno, PageMapLocation, PagePtr, RegisteredPageRange, SliceCount};
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 use crate::internal::memid::_mi_memid_create_os;
 use crate::internal::memid::{
     _mi_memid_none, mi_memid_mem_t, mi_memid_os_info_t, mi_memid_t, mi_memkind_t,
@@ -26,14 +29,18 @@ use crate::internal::{
     _mi_align_up, _mi_os_free, _mi_os_has_overcommit, _mi_page_map_at, MI_PAGE_MAP_COUNT,
     MI_PAGE_MAP_SUB_SHIFT, mi_submap_t,
 };
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+use crate::internal::_mi_os_free_ex;
 use crate::internal::{
-    _mi_is_aligned, _mi_memzero_aligned, _mi_os_commit, _mi_os_free_ex,
+    _mi_is_aligned, _mi_memzero_aligned, _mi_os_commit,
     _mi_os_virtual_address_bits, MI_ARENA_SLICE_SHIFT, MI_PAGE_MAP_SUB_COUNT, mi_page_slice_start,
     mi_slice_count_of_size,
 };
 use crate::os::_mi_os_alloc_aligned;
 use crate::os::_mi_os_zalloc;
-use crate::types::{MI_PAGE_ALIGN, mi_page_t, mi_subproc_t};
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+use crate::types::mi_subproc_t;
+use crate::types::{MI_PAGE_ALIGN, mi_page_t};
 use crate::types::{MiLockGuard, MiLockPtr, PageMapSubIndex};
 
 pub(crate) mod lookup;
@@ -167,6 +174,7 @@ static mut mi_page_map_memid: mi_memid_t = mi_memid_t {
 static mut mi_page_map_lock: mi_lock_t = mi_lock_t::new();
 static mi_page_map_commit: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline]
 fn mi_memid_os_base_size(memid: mi_memid_t) -> (*mut c_void, usize) {
     match crate::core_types::MemId::view(memid) {
@@ -485,6 +493,7 @@ pub(crate) unsafe fn _mi_page_map_ensure_range(start: *const c_void, len: usize)
 ///
 /// `subproc` must point to the live sub-process owning the page-map memory.
 /// No concurrent page-map users may remain.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_page_map_unsafe_destroy(subproc: *mut mi_subproc_t) {
     let base = _mi_page_map.load(Ordering::Acquire);

@@ -32,7 +32,9 @@ use crate::core_types::{
     MiLockGuard, OsMemPtr, OwnedHeap, PagePtr, SliceCount, SliceIndex, SubprocPtr,
     ThreadLocalClaimCallback,
 };
-use crate::internal::memid::{mi_memid_is_os, mi_memid_t};
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+use crate::internal::memid::mi_memid_is_os;
+use crate::internal::memid::mi_memid_t;
 use crate::internal::{
     __mi_stat_adjust_decrease, __mi_stat_adjust_decrease_mt, __mi_stat_adjust_increase_mt,
     __mi_stat_counter_increase, __mi_stat_counter_increase_mt, __mi_stat_decrease,
@@ -118,9 +120,11 @@ pub(crate) use abandoned::{_mi_arenas_page_abandon_internal, _mi_arenas_page_una
 use abandoned::{
     mi_arena_try_claim_abandoned, mi_heap_ensure_arena_pages_from_raw, mi_page_is_full_local,
 };
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+use geometry::mi_arena_size;
 use geometry::{
     PageArenaMembership, mi_arena_page_at_slice, mi_arena_range_is_after_info_slices,
-    mi_arena_size, mi_arena_slice_start, mi_arena_start, mi_heap_arena_pages, mi_heap_has_page,
+    mi_arena_slice_start, mi_arena_start, mi_heap_arena_pages, mi_heap_has_page,
 };
 pub(crate) use heap_pages::{
     _mi_heap_contains_page_local, _mi_heap_destroy_pages, _mi_heap_move_pages,
@@ -130,12 +134,13 @@ use ids::{
     mi_arena_id_from_arena_typed, mi_arena_is_suitable, mi_memid_create_arena, mi_page_full_size,
     mi_page_memid_is_arena,
 };
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 use metadata::mi_arenas_unsafe_destroy;
 use os_memory::{
     ArenaOsAllocRequest, mi_arena_commit, mi_arena_os_alloc_aligned, mi_arena_reserve,
     mi_write_arena_os_allocation_result,
 };
-#[allow(unused_imports)]
+#[cfg(mi_pal = "hooks")]
 pub(crate) use os_memory::mi_manage_os_memory_ex;
 pub(crate) use os_memory::mi_reserve_os_memory;
 use prefix::{
@@ -901,6 +906,7 @@ unsafe fn mi_arenas_try_find_free(
 /// # Safety
 /// Caller must ensure `subproc` is valid and destruction is only used in the same narrow cases
 /// as the original C implementation.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_arenas_unsafe_destroy_all(subproc: *mut mi_subproc_t) {
     let Some(subproc) = SubprocPtr::new(subproc) else {

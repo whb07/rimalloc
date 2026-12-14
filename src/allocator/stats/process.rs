@@ -2,10 +2,15 @@
 
 use core::sync::atomic::{AtomicI64, Ordering};
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 use crate::allocator::init::_mi_subproc_main;
-use crate::prim::{_mi_prim_clock_now, _mi_prim_process_info};
+use crate::prim::_mi_prim_clock_now;
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+use crate::prim::_mi_prim_process_info;
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 use crate::types::mi_process_info_t;
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 use super::MiSubprocStatsPrefix;
 
 static CLOCK_DIFF: AtomicI64 = AtomicI64::new(0);
@@ -21,7 +26,7 @@ pub(crate) extern "C" fn _mi_clock_now() -> i64 {
 }
 
 #[inline(never)]
-pub(crate) extern "C" fn _mi_clock_start() -> i64 {
+fn _mi_clock_start() -> i64 {
     let current = CLOCK_DIFF.load(Ordering::Relaxed);
     if current == 0 {
         let t0 = _mi_clock_now();
@@ -31,8 +36,9 @@ pub(crate) extern "C" fn _mi_clock_start() -> i64 {
     _mi_clock_now()
 }
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(never)]
-pub(crate) extern "C" fn _mi_clock_end(start: i64) -> i64 {
+fn _mi_clock_end(start: i64) -> i64 {
     _mi_clock_now() - start - CLOCK_DIFF.load(Ordering::Relaxed)
 }
 
@@ -44,6 +50,7 @@ pub(crate) extern "C" fn _mi_stats_init() {
     }
 }
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 fn clamp_msecs_to_size(value: i64) -> usize {
     if value <= 0 {
         0
@@ -52,6 +59,7 @@ fn clamp_msecs_to_size(value: i64) -> usize {
     }
 }
 
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 pub(super) struct ProcessInfoOutput {
     pub(super) elapsed_msecs: *mut usize,
     pub(super) user_msecs: *mut usize,
@@ -82,6 +90,7 @@ pub(super) struct ProcessInfoOutput {
 ///   concurrent stats updates; the platform primitive is thread-safe.
 /// - Unwind: this function does not unwind; the platform primitive must not
 ///   unwind across the FFI boundary.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[inline(always)]
 pub(super) unsafe fn mi_process_info_impl(output: ProcessInfoOutput) {
     let mut pinfo = mi_process_info_t {

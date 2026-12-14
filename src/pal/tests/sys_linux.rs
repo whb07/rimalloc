@@ -36,7 +36,6 @@ const _: () = {
     assert!(sys::MADV_COLLAPSE == libc::MADV_COLLAPSE);
     #[cfg(not(target_env = "gnu"))]
     assert!(sys::MADV_COLLAPSE == 25);
-    assert!(sys::MPOL_PREFERRED == libc::MPOL_PREFERRED as sys::c_ulong);
     assert!(sys::O_RDONLY == libc::O_RDONLY);
     assert!(sys::O_CLOEXEC == libc::O_CLOEXEC);
     assert!(sys::R_OK == libc::R_OK);
@@ -47,13 +46,11 @@ const _: () = {
     assert!(sys::FUTEX_WAIT_PRIVATE == libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG);
     assert!(sys::FUTEX_WAKE_PRIVATE == libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG);
     assert!(sys::SYS_futex == libc::SYS_futex);
-    assert!(sys::SYS_mbind == libc::SYS_mbind);
     assert!(sys::SYS_getcpu == libc::SYS_getcpu);
     #[cfg(target_os = "linux")]
     assert!(sys::SYS_getrandom == libc::SYS_getrandom);
     assert!(sys::_SC_PAGESIZE == libc::_SC_PAGESIZE);
     assert!(sys::_SC_PHYS_PAGES == libc::_SC_PHYS_PAGES);
-    assert!(size_of::<sys::c_ulong>() == size_of::<libc::c_ulong>());
     assert!(size_of::<sys::ssize_t>() == size_of::<libc::ssize_t>());
     assert!(size_of::<sys::pthread_key_t>() == size_of::<libc::pthread_key_t>());
     assert!(align_of::<sys::pthread_key_t>() == align_of::<libc::pthread_key_t>());
@@ -78,6 +75,7 @@ const _: () = {
 #[test]
 fn pointer_constants_match_libc() {
     assert_eq!(sys::MAP_FAILED, libc::MAP_FAILED);
+    #[cfg(target_os = "android")]
     assert_eq!(sys::RTLD_DEFAULT, libc::RTLD_DEFAULT);
 }
 

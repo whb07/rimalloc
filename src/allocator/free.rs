@@ -1357,6 +1357,7 @@ pub unsafe extern "C" fn mi_free(p: *mut c_void) {
     }
 }
 
+#[cfg(mi_c_malloc_fast)]
 #[cold]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn mi_free_try_collect_mt(
@@ -1377,8 +1378,6 @@ pub(crate) unsafe extern "C" fn mi_free_try_collect_mt(
         .discard();
     }
 }
-
-const _: unsafe extern "C" fn(*mut mi_page_t, *mut mi_block_t) = mi_free_try_collect_mt;
 
 /// # Safety
 /// `page` must identify the live page containing the nonnull allocation address `p`. The page's
@@ -1482,9 +1481,6 @@ pub unsafe extern "C" fn mi_usable_size(p: *const c_void) -> usize {
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator and not yet freed.
-// Retained as an exported C ABI free-size symbol; release cdylib builds may
-// reference it only from external dynamic callers or assembly aliases.
-#[allow(dead_code)]
 #[inline]
 pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
     unsafe {
@@ -1499,9 +1495,6 @@ pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator with the given alignment.
-// Retained as an exported C ABI free-size-aligned symbol; release cdylib builds
-// may reference it only from external dynamic callers or assembly aliases.
-#[allow(dead_code)]
 #[inline]
 pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize) {
     unsafe {
@@ -1515,9 +1508,7 @@ pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, align
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator with the given alignment.
-// Retained as an exported C ABI aligned-free symbol; release cdylib builds may
-// reference it only from external dynamic callers or assembly aliases.
-#[allow(dead_code)]
+#[cfg(mi_export_cxx_aliases)]
 pub unsafe extern "C" fn mi_free_aligned(p: *mut c_void, alignment: usize) {
     unsafe {
         crate::internal::mi_assert!(

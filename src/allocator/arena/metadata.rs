@@ -135,6 +135,7 @@ pub(super) unsafe fn mi_arena_pages_alloc(
 /// thread may concurrently inspect or mutate its arena registry, arenas, pages,
 /// or accounting. Every published arena prefix and OS MemId must remain valid;
 /// OS-owned arena backing must be releasable exactly once by this operation.
+#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 pub(super) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
     let subproc_ptr = subproc;
     let subproc = subproc.as_ptr();

@@ -1,24 +1,21 @@
 //! Bounded diagnostic formatting and callback registration/invocation.
 
 use core::cell::UnsafeCell;
-use core::ffi::{CStr, c_char, c_int, c_long, c_void};
+use core::ffi::{CStr, c_char, c_long, c_void};
 use core::fmt;
 use core::fmt::Write as _;
 use core::ptr;
-use core::ptr::{NonNull, addr_of_mut};
+use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::allocator::init::{_mi_is_main_thread, _mi_preloading, _mi_thread_id};
-use crate::internal::cstr::_mi_strnlen;
 use crate::internal::MI_DEBUG;
 use crate::internal::atomic::{mi_lock_acquire, mi_lock_release, mi_lock_s, mi_lock_t};
+use crate::internal::cstr::_mi_strnlen;
 use crate::pal::{self, ThreadSlot};
 use crate::prim::_mi_prim_out_stderr;
-use crate::types::{
-    Errno, ErrorCallback, ErrorCallbackArg, MiLockGuard, MiLockPtr, OutputCallback,
-    OutputCallbackArg,
-};
-use crate::types::{MI_MALLOC_VERSION, mi_error_fun, mi_output_fun};
+use crate::types::{Errno, OutputCallback, OutputCallbackArg};
+use crate::types::{MI_MALLOC_VERSION, mi_output_fun};
 
 use super::{mi_option_t, storage};
 
@@ -46,36 +43,6 @@ fn option_get(option: mi_option_t) -> c_long {
 
 fn option_is_enabled(option: mi_option_t) -> bool {
     storage::option_is_enabled(option)
-}
-
-struct LockedErrorHandler(UnsafeCell<ErrorCallback>);
-
-// SAFETY: every access to the callback is serialized by `mi_error_handler_lock`.
-unsafe impl Sync for LockedErrorHandler {}
-
-static mut mi_error_handler_lock: mi_lock_t = mi_lock_s::new();
-static mi_error_handler: LockedErrorHandler =
-    LockedErrorHandler(UnsafeCell::new(ErrorCallback::none()));
-static mi_error_arg: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-
-#[inline]
-fn error_handler_load() -> ErrorCallback {
-    unsafe {
-        let lock =
-            MiLockPtr::from_nonnull(NonNull::new_unchecked(addr_of_mut!(mi_error_handler_lock)));
-        let _lock = MiLockGuard::acquire(lock);
-        *mi_error_handler.0.get()
-    }
-}
-
-#[inline]
-fn error_handler_store(fun: ErrorCallback) {
-    unsafe {
-        let lock =
-            MiLockPtr::from_nonnull(NonNull::new_unchecked(addr_of_mut!(mi_error_handler_lock)));
-        let _lock = MiLockGuard::acquire(lock);
-        *mi_error_handler.0.get() = fun;
-    }
 }
 
 #[inline]
@@ -326,20 +293,6 @@ fn mi_vfprintf_thread(
     with_thread_prefix(prefix, |prefix| mi_vfprintf(out, arg, prefix, args));
 }
 
-fn mi_vfputs_thread(
-    out: Option<mi_output_fun>,
-    arg: *mut c_void,
-    prefix: *const c_char,
-    message: *const c_char,
-) {
-    if message.is_null() {
-        return;
-    }
-    with_thread_prefix(prefix, |prefix| unsafe {
-        _mi_fputs(out, arg, prefix, message)
-    });
-}
-
 #[inline(never)]
 pub(crate) fn _mi_raw_message(args: fmt::Arguments<'_>) {
     mi_vfprintf(None, ptr::null_mut(), ptr::null(), args);
@@ -374,18 +327,6 @@ fn mi_show_error_message(args: fmt::Arguments<'_>) {
     mi_vfprintf_thread(None, ptr::null_mut(), c"mimalloc: error: ".as_ptr(), args);
 }
 
-fn mi_show_error_message_raw(message: *const c_char) {
-    if !mi_should_show(&mi_max_error_count, &error_count) {
-        return;
-    }
-    mi_vfputs_thread(
-        None,
-        ptr::null_mut(),
-        c"mimalloc: error: ".as_ptr(),
-        message,
-    );
-}
-
 #[inline(never)]
 pub(crate) fn _mi_warning_message_fmt(args: fmt::Arguments<'_>) {
     if !mi_should_show(&mi_max_warning_count, &warning_count) {
@@ -395,59 +336,15 @@ pub(crate) fn _mi_warning_message_fmt(args: fmt::Arguments<'_>) {
 }
 
 #[inline(never)]
-pub(super) unsafe fn warning_message(fmt: *const c_char) {
-    if !mi_should_show(&mi_max_warning_count, &warning_count) {
-        return;
-    }
-    mi_vfputs_thread(None, ptr::null_mut(), c"mimalloc: warning: ".as_ptr(), fmt);
-}
-
-#[inline(never)]
 pub(crate) fn _mi_error_message_fmt(err: Errno, args: fmt::Arguments<'_>) {
     mi_show_error_message(args);
-    let handler = error_handler_load();
-    let arg = ErrorCallbackArg::from_raw(mi_error_arg.load(Ordering::Acquire));
-    if handler.is_some() {
-        unsafe { handler.invoke(err.get(), arg) };
-    } else {
-        mi_error_default(err);
-    }
-}
-
-#[inline(never)]
-pub(super) unsafe fn error_message(err: c_int, fmt: *const c_char) {
-    let err = Errno::new(err);
-    mi_show_error_message_raw(fmt);
-    let handler = error_handler_load();
-    let arg = ErrorCallbackArg::from_raw(mi_error_arg.load(Ordering::Acquire));
-    if handler.is_some() {
-        unsafe { handler.invoke(err.get(), arg) };
-    } else {
-        mi_error_default(err);
-    }
+    mi_error_default(err);
 }
 
 pub(super) fn mi_error_default(err: Errno) {
     if err == Errno::EFAULT && (MI_DEBUG > 0 || cfg!(feature = "secure")) {
         pal::abort();
     }
-}
-
-pub(super) fn mi_register_output(out: Option<mi_output_fun>, arg: *mut c_void) {
-    let callback = OutputCallback::new(Some(out.unwrap_or(mi_out_stderr)));
-    let arg = OutputCallbackArg::from_raw(arg);
-    mi_out_default.store(callback.storage_ptr(), Ordering::Release);
-    mi_out_arg.store(arg.as_ptr(), Ordering::Release);
-    if let Some(out) = out {
-        mi_out_buf_flush(OutputCallback::new(Some(out)), true, arg);
-    }
-}
-
-pub(super) fn mi_register_error(fun: Option<mi_error_fun>, arg: *mut c_void) {
-    let callback = ErrorCallback::new(fun);
-    let arg = ErrorCallbackArg::from_raw(arg);
-    error_handler_store(callback);
-    mi_error_arg.store(arg.as_ptr(), Ordering::Release);
 }
 
 pub(super) fn mi_options_print_out(out: Option<mi_output_fun>, arg: *mut c_void) {

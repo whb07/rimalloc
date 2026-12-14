@@ -6,8 +6,8 @@ use core::ptr;
 use crate::allocator::options::mi_option_t;
 use crate::pal::backend::{mmap_tag_fd, sys};
 use crate::pal::{
-    _mi_prim_alloc, _mi_prim_alloc_huge_os_pages, _mi_prim_commit, _mi_prim_decommit,
-    _mi_prim_free, _mi_prim_mem_init, _mi_prim_process_info, _mi_prim_reuse, mi_os_mem_config_t,
+    _mi_prim_alloc, _mi_prim_commit, _mi_prim_decommit, _mi_prim_free, _mi_prim_mem_init,
+    _mi_prim_process_info, _mi_prim_reuse, mi_os_mem_config_t,
 };
 use crate::types::mi_process_info_t;
 
@@ -40,25 +40,6 @@ fn darwin_process_peak_rss_is_reported_in_bytes() {
         assert!(info.peak_rss >= before.assume_init().ru_maxrss as usize);
         assert!(info.peak_rss <= after.assume_init().ru_maxrss as usize);
     }
-}
-
-#[test]
-fn darwin_huge_os_pages_returns_error_not_zero() {
-    let mut is_zero = true;
-    let mut addr = ptr::without_provenance_mut::<c_void>(0x1000);
-    // SAFETY: `is_zero` and `addr` are writable; huge OS pages are unsupported
-    // on Darwin and must report a non-zero error with a cleared output pointer.
-    let err = unsafe {
-        _mi_prim_alloc_huge_os_pages(
-            ptr::null_mut(),
-            1024 * 1024 * 1024,
-            -1,
-            &mut is_zero,
-            &mut addr,
-        )
-    };
-    assert_ne!(err, 0);
-    assert!(addr.is_null());
 }
 
 /// Property regression: Darwin `mmap_tag_fd` must encode valid VM tags (`100..=255`)

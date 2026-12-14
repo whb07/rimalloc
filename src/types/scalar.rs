@@ -27,11 +27,13 @@ impl Errno {
     pub(crate) const EINVAL: Self = Self(crate::types::EINVAL);
     pub(crate) const EOVERFLOW: Self = Self(crate::types::EOVERFLOW);
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) const fn new(err: c_int) -> Self {
         Self(err)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) const fn get(self) -> c_int {
         self.0
@@ -601,10 +603,12 @@ impl HeapSeq {
 }
 
 /// Per-subprocess sequence number used for diagnostics.
+#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct SubprocSeq(usize);
 
+#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
 impl SubprocSeq {
     #[inline(always)]
     pub(crate) const fn new(seq: usize) -> Self {
@@ -765,6 +769,7 @@ impl Bin {
 pub(crate) struct StatsBin(u16);
 
 impl StatsBin {
+    #[cfg(any(test, feature = "bench-diagnostics"))]
     #[inline(always)]
     pub(crate) const fn new(index: u16) -> Option<Self> {
         if (index as usize) <= crate::allocator::stats::MI_BIN_HUGE {
@@ -779,6 +784,11 @@ impl StatsBin {
     pub(crate) const unsafe fn new_unchecked(index: u16) -> Self {
         Self(index)
     }
+    #[cfg(any(
+        test,
+        all(not(mi_pal = "hooks"), not(miri)),
+        feature = "bench-diagnostics"
+    ))]
     #[inline(always)]
     pub(crate) const fn get(self) -> u16 {
         self.0

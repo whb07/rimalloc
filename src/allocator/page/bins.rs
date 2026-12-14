@@ -107,6 +107,11 @@ pub(crate) fn mi_good_size_typed(
     }
 }
 
+#[cfg(any(
+    all(test, not(mi_pal = "hooks"), not(miri)),
+    mi_export_libc_aliases,
+    mi_osx_interpose
+))]
 pub extern "C" fn mi_good_size(size: usize) -> usize {
     mi_good_size_typed(crate::core_types::RequestedSize::new(size)).get()
 }

@@ -1,8 +1,6 @@
 //! Mechanical translation of the early `src/theap.c` helper slice.
 
-// Retains translated thread-heap helper variants used by selected lifecycle
-// paths and upstream parity checks.
-#![allow(dead_code, non_camel_case_types)]
+#![allow(non_camel_case_types)]
 
 mod lists;
 
@@ -23,19 +21,18 @@ use crate::core_types::{
 };
 use crate::internal::memid::mi_memid_t;
 use crate::internal::{
-    _mi_align_up, _mi_arenas_alloc, _mi_arenas_free, _mi_deferred_free, _mi_divide_up,
-    _mi_is_heap_main, _mi_memcpy, _mi_meta_free, _mi_meta_zalloc, _mi_subproc,
-    _mi_theap_guarded_init, _mi_theap_heap, _mi_theap_options_init, mi_page_all_free, mi_page_heap,
-    mi_page_usable_block_size, mi_theap_is_initialized,
+    _mi_align_up, _mi_arenas_alloc, _mi_arenas_free, _mi_deferred_free, _mi_divide_up, _mi_memcpy,
+    _mi_meta_free, _mi_meta_zalloc, _mi_subproc, _mi_theap_guarded_init, _mi_theap_heap,
+    _mi_theap_options_init, mi_page_all_free, mi_page_heap, mi_page_usable_block_size,
+    mi_theap_is_initialized,
 };
-use crate::allocator::free::mi_free;
 use crate::allocator::init::__mi_theap_empty;
 use crate::allocator::init::{_mi_theap_default};
 use crate::random::_mi_random_init;
 use crate::random::{_mi_random_next, _mi_random_split};
 use crate::types::{
-    MI_ARENA_MIN_OBJ_SIZE, MI_BIN_COUNT, MI_BIN_FULL, MI_SMALL_PAGE_SIZE, mi_block_visit_fun,
-    mi_heap_area_t, mi_heap_t, mi_page_queue_t, mi_page_t, mi_theap_t, mi_tld_t,
+    MI_ARENA_MIN_OBJ_SIZE, MI_BIN_COUNT, MI_BIN_FULL, MI_SMALL_PAGE_SIZE, mi_heap_area_t,
+    mi_heap_t, mi_page_queue_t, mi_page_t, mi_theap_t, mi_tld_t,
 };
 
 #[repr(C)]
@@ -107,70 +104,6 @@ struct TheapPageVisitState {
     arg1: *mut c_void,
     arg2: *mut c_void,
 }
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct mi_theap_area_ex_s {
-    pub area: mi_heap_area_t,
-    pub page: *mut mi_page_t,
-}
-
-pub type mi_theap_area_ex_t = mi_theap_area_ex_s;
-
-/// # Safety
-///
-/// The callback receives allocator-owned thread-heap and area pointers that
-/// that are valid only for the synchronous invocation. `arg` must satisfy the
-/// callback's contract and remain valid through that invocation. The callback
-/// must not unwind across the C ABI.
-pub type mi_theap_area_visit_fun = unsafe extern "C" fn(
-    theap: *const mi_theap_t,
-    area: *const mi_theap_area_ex_t,
-    arg: *mut c_void,
-) -> bool;
-
-#[derive(Clone, Copy)]
-struct TheapAreaVisitCallback(mi_theap_area_visit_fun);
-
-impl TheapAreaVisitCallback {
-    /// # Safety
-    /// `vfun` must be nonnull, properly aligned, initialized, and readable as
-    /// an `mi_theap_area_visit_fun` slot for this copy. The stored callback
-    /// must have the declared ABI and remain valid for every later invocation.
-    #[inline(always)]
-    unsafe fn from_raw_slot(vfun: *mut c_void) -> Self {
-        // SAFETY: the caller keeps this function-pointer slot live, aligned,
-        // initialized, and readable for the exact typed copy.
-        unsafe { Self(*vfun.cast::<mi_theap_area_visit_fun>()) }
-    }
-
-    /// # Safety
-    /// `theap` must remain live and initialized, `area` must be nonnull,
-    /// aligned, initialized callback storage valid for the synchronous call,
-    /// and `arg` must satisfy the callback's opaque-argument contract. The
-    /// callback must not retain `area`, incompatibly reenter the traversal, or
-    /// unwind across its C ABI.
-    #[inline(always)]
-    unsafe fn invoke(
-        self,
-        theap: ThreadHeapPtr,
-        area: *const mi_theap_area_ex_t,
-        arg: *mut c_void,
-    ) -> bool {
-        // SAFETY: the caller supplies the live heap, synchronous initialized
-        // area storage, opaque argument, and callback ABI/lifetime guarantees.
-        unsafe { (self.0)(theap.as_ptr().cast_const(), area, arg) }
-    }
-}
-
-#[repr(C)]
-struct mi_visit_blocks_args_s {
-    visit_blocks: bool,
-    visitor: BlockVisitCallback,
-    arg: BlockVisitCallbackArg,
-}
-
-type mi_visit_blocks_args_t = mi_visit_blocks_args_s;
 
 /// # Safety
 ///
@@ -389,218 +322,6 @@ pub(crate) unsafe fn visit_page_blocks(
         }
     }
     result
-}
-
-/// # Safety
-/// `theap`, `pq`, and `page` must be nonnull live allocator metadata from one
-/// initialized thread heap reached by its synchronous page traversal. The
-/// current thread or an exclusive initialization/teardown owner must keep the
-/// page association, counts, geometry, and backing stable through callback
-/// return. `vfun` must be nonnull, aligned, initialized, readable
-/// `mi_theap_area_visit_fun` storage that remains live for this invocation;
-/// `arg` must satisfy that callback's contract. The callback must not retain
-/// stack area storage, incompatibly reenter the traversal, or unwind.
-unsafe extern "C" fn mi_theap_visit_areas_page(
-    theap: *mut mi_theap_t,
-    pq: *mut mi_page_queue_t,
-    page: *mut mi_page_t,
-    vfun: *mut c_void,
-    arg: *mut c_void,
-) -> bool {
-    crate::internal::MI_UNUSED(&pq);
-    // SAFETY: the page traversal supplies nonnull same-heap metadata and a
-    // live initialized callback slot. The typed worker receives the complete
-    // page/backing/callback lifetime and non-reentry contract unchanged.
-    unsafe {
-        let theap = ThreadHeapPtr::new_unchecked(theap);
-        let page = PagePtr::new_unchecked(page);
-        let visitor = TheapAreaVisitCallback::from_raw_slot(vfun);
-        mi_theap_visit_areas_page_typed(theap, page, visitor, arg)
-    }
-}
-
-/// Visit one page through the internal extended-area callback.
-///
-/// # Safety
-/// `theap` must identify the live initialized owner of `page`. The current
-/// thread or an exclusive initialization/teardown owner must keep the page's
-/// association, counts, geometry, and backing stable through the synchronous
-/// callback. `visitor` must remain valid with the declared ABI and `arg` must
-/// satisfy its opaque-argument contract. During the callback it must not write
-/// the stack-local extended area (`area` or `page`), incompatibly reenter this
-/// traversal, or invalidate the page/backing/geometry. A `true` result must
-/// preserve the allocation snapshot needed by any later block walk. It must
-/// not retain the stack-local area or unwind across the C ABI.
-unsafe fn mi_theap_visit_areas_page_typed(
-    theap: ThreadHeapPtr,
-    page: PagePtr,
-    visitor: TheapAreaVisitCallback,
-    arg: *mut c_void,
-) -> bool {
-    // SAFETY: the traversal contract keeps the page's initialized heap
-    // association live and stable for this same-owner assertion.
-    crate::internal::mi_assert_internal!(unsafe { mi_page_theap(page.as_ptr()) == theap.as_ptr() });
-    // SAFETY: the caller keeps the page metadata, counts, geometry, and block
-    // backing live and stable through construction and callback return.
-    let Some(area) = (unsafe { heap_area_for_page(page) }) else {
-        crate::internal::mi_assert_internal!(false);
-        return false;
-    };
-    let xarea = mi_theap_area_ex_t {
-        area,
-        page: page.as_ptr(),
-    };
-    // SAFETY: `xarea` is initialized stack-local storage matching this live
-    // page, while the callback and opaque argument remain valid synchronously.
-    unsafe { visitor.invoke(theap, ptr::addr_of!(xarea), arg) }
-}
-
-/// # Safety
-///
-/// When non-null, `theap` must point to a live initialized thread heap whose
-/// current thread (or exclusive initialization/teardown owner) may mutate local
-/// page free lists and metadata, and whose page backing and geometry remain
-/// valid through the synchronous traversal. When present, `visitor` and `arg`
-/// must satisfy the area callback contract for that traversal, and the callback
-/// must not unwind across the C ABI or incompatibly reenter the page traversal.
-unsafe fn mi_theap_visit_areas(
-    theap: *const mi_theap_t,
-    visitor: Option<mi_theap_area_visit_fun>,
-    arg: *mut c_void,
-) -> bool {
-    let Some(visitor) = visitor else {
-        return false;
-    };
-    let mut visitor = visitor;
-    let visitor_arg = ptr::addr_of_mut!(visitor).cast();
-    let page_visitor = Some(mi_theap_visit_areas_page as theap_page_visitor_fun);
-
-    // SAFETY: the caller supplies the live initialized heap and keeps the
-    // opaque callback argument valid. The synchronous internal adapter does
-    // not retain its stack-local `visitor_arg` slot.
-    unsafe { mi_theap_visit_pages(theap.cast_mut(), page_visitor, true, visitor_arg, arg) }
-}
-
-/// # Safety
-/// `theap` must be nonnull and identify the live initialized thread heap that
-/// owns the page represented by `xarea`. `xarea` and `arg` must be nonnull,
-/// aligned, initialized, respectively readable area and dispatch storage for
-/// this synchronous invocation; neither may be concurrently mutated. Their
-/// page, counts, geometry, backing, heap association, callback values, and
-/// opaque argument must remain live through return. During the callback, it
-/// must not directly or indirectly write the internal dispatch storage or
-/// either field of the current extended area, incompatibly reenter traversal,
-/// or invalidate the current page, its backing/geometry, or the later block
-/// walk. A `true` result must preserve those values for that walk. It must not
-/// retain stack-local storage or unwind across the C ABI.
-#[inline(never)]
-unsafe extern "C" fn mi_theap_area_visitor(
-    theap: *const mi_theap_t,
-    xarea: *const mi_theap_area_ex_t,
-    arg: *mut c_void,
-) -> bool {
-    // SAFETY: the callback contract keeps `theap`, `xarea`, and `arg` aligned,
-    // initialized, and live. Read only the fields needed for the first callback;
-    // later traversal state is deliberately not read before it returns.
-    let continue_visit = unsafe {
-        let args = arg.cast::<mi_visit_blocks_args_t>();
-        (*args).visitor.invoke(
-            HeapPtr::new_unchecked(_mi_theap_heap(theap.cast_mut())),
-            ptr::addr_of!((*xarea).area),
-            ptr::null_mut(),
-            (*xarea).area.block_size,
-            (*args).arg,
-        )
-    };
-    if !continue_visit {
-        return false;
-    }
-    // SAFETY: a continuing callback preserves this initialized dispatch slot
-    // and the exact original post-callback read of its `visit_blocks` flag.
-    if unsafe { (*arg.cast::<mi_visit_blocks_args_t>()).visit_blocks } {
-        // SAFETY: the callback contract and its true result preserve the live
-        // matching area/page, callback, opaque argument, backing, and geometry.
-        // These fields are intentionally reread only after the first callback.
-        unsafe {
-            let args = arg.cast::<mi_visit_blocks_args_t>();
-            visit_page_blocks(
-                &(*xarea).area,
-                PagePtr::new_unchecked((*xarea).page),
-                (*args).visitor,
-                (*args).arg,
-            )
-        }
-    } else {
-        true
-    }
-}
-
-/// # Safety
-///
-/// `theap`, when non-null, must point to a live initialized thread heap whose
-/// current thread (or exclusive initialization/teardown owner) may mutate local
-/// queues/free lists and metadata, and whose page backing and geometry remain
-/// valid through the synchronous traversal. `visitor`, when present, and `arg`
-/// must satisfy the block callback contract for every invocation and remain
-/// valid until traversal returns. During invocation it must not write the
-/// current area descriptor, unwind across the C ABI, or incompatibly reenter
-/// page traversal. A callback that returns `true` may allocate and change
-/// availability, but must not free or invalidate the current page's snapshotted
-/// allocation state, backing, block geometry, or later callback blocks.
-pub unsafe extern "C" fn mi_theap_visit_blocks(
-    theap: *const mi_theap_t,
-    visit_blocks: bool,
-    visitor: Option<mi_block_visit_fun>,
-    arg: *mut c_void,
-) -> bool {
-    let Some(visitor) = visitor else {
-        return false;
-    };
-    let mut args = mi_visit_blocks_args_t {
-        visit_blocks,
-        visitor: BlockVisitCallback::new(Some(visitor)),
-        arg: BlockVisitCallbackArg::from_raw(arg),
-    };
-    let args_ptr = ptr::addr_of_mut!(args).cast::<c_void>();
-
-    // SAFETY: the public contract supplies the live heap, callback, and
-    // callback argument. The traversal is synchronous, so the stack-local
-    // dispatch state at `args_ptr` remains live for every callback invocation.
-    unsafe { mi_theap_visit_areas(theap, Some(mi_theap_area_visitor), args_ptr) }
-}
-
-/// # Safety
-///
-/// When non-null, `theap` must point to a live initialized thread heap whose
-/// current thread (or exclusive initialization/teardown owner) may mutate local
-/// queues/free lists and metadata, and whose queue storage, page backing, and
-/// page geometry remain valid through the synchronous traversal. When present,
-/// `fn_page`, `arg1`, and `arg2` must satisfy the page callback contract for
-/// every invocation and remain valid until traversal returns. The callback must
-/// not unwind across the C ABI or incompatibly reenter page traversal. After a
-/// successor has been captured, it may detach and terminally consume only the
-/// current page, while preserving the successor and the remaining unvisited
-/// forward chain. A null `theap` returns `false` without invoking the callback.
-pub unsafe fn mi_theap_visit_pages(
-    theap: *mut mi_theap_t,
-    fn_page: Option<theap_page_visitor_fun>,
-    include_full: bool,
-    arg1: *mut c_void,
-    arg2: *mut c_void,
-) -> bool {
-    let Some(theap) = ThreadHeapPtr::new(theap) else {
-        return false;
-    };
-    let state = TheapPageVisitState {
-        visitor: TheapPageVisitCallback::new(fn_page),
-        arg1,
-        arg2,
-    };
-
-    // SAFETY: the caller supplies the live initialized heap and keeps `arg1`
-    // and `arg2` valid under the callback contract. The typed traversal does
-    // not itself retain the operation-local callback state.
-    unsafe { mi_theap_visit_pages_typed(theap, include_full, state) }
 }
 
 /// Traverse the selected page queues of one thread heap.
@@ -1110,43 +831,6 @@ unsafe fn mi_heap_collect_typed(heap: Option<BorrowedHeap>, force: bool) {
     unsafe { mi_theap_collect_ex_typed(ThreadHeapLocal::new_unchecked(theap), collect) };
 }
 
-/// # Safety
-///
-/// Must be called only after allocator process/thread initialization has made
-/// the default thread heap accessible.
-pub unsafe extern "C" fn mi_theap_get_default() -> *mut mi_theap_t {
-    unsafe {
-        let mut theap = _mi_theap_default();
-        if !mi_theap_is_initialized(theap) {
-            crate::allocator::init::mi_thread_init();
-            theap = _mi_theap_default();
-            crate::internal::mi_assert_internal!(mi_theap_is_initialized(theap));
-        }
-        theap
-    }
-}
-
-/// # Safety
-///
-/// `theap`, when non-null, must point to a valid initialized thread heap whose
-/// lifetime covers subsequent default-thread-heap use.
-pub unsafe extern "C" fn mi_theap_set_default(theap: *mut mi_theap_t) -> *mut mi_theap_t {
-    unsafe {
-        let old = mi_theap_get_default();
-        if !theap.is_null() {
-            let theap = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
-            mi_theap_set_default_typed(theap);
-        }
-        old
-    }
-}
-
-unsafe fn mi_theap_set_default_typed(theap: ThreadHeapLocal) {
-    unsafe {
-        crate::allocator::init::_mi_theap_default_set(theap.ptr().as_ptr());
-    }
-}
-
 /// Initialize and publish newly allocated thread-heap metadata.
 ///
 /// # Safety
@@ -1408,17 +1092,6 @@ unsafe fn mi_theap_free_mem_typed(
     }
 
     match memid {
-        crate::core_types::MemIdView::HeapMain => {
-            // SAFETY: the matching HeapMain MemId identifies the main-heap
-            // allocation at `raw`. The assertion reads metadata before the
-            // terminal free; no thread-heap field is accessed afterward.
-            unsafe {
-                crate::internal::mi_assert_internal!(_mi_is_heap_main(
-                    _mi_theap_heap(raw).cast_const()
-                ));
-                mi_free(raw.cast());
-            }
-        }
         crate::core_types::MemIdView::Meta(_) => {
             // SAFETY: the matching Meta MemId and original metadata size name
             // the exact live meta allocation. This terminal call consumes its
@@ -1788,28 +1461,6 @@ mod tests {
                 Some(stop_after) => fixture.len < stop_after,
                 None => true,
             }
-        }
-    }
-
-    #[test]
-    fn visit_dispatch_rejects_null_heap_and_missing_callbacks() {
-        // SAFETY: all three entry points explicitly accept null heaps and
-        // absent callbacks without dereferencing either raw argument.
-        unsafe {
-            assert!(!mi_theap_visit_areas(ptr::null(), None, ptr::null_mut()));
-            assert!(!mi_theap_visit_blocks(
-                ptr::null(),
-                false,
-                None,
-                ptr::null_mut()
-            ));
-            assert!(!mi_theap_visit_pages(
-                ptr::null_mut(),
-                None,
-                false,
-                ptr::null_mut(),
-                ptr::null_mut()
-            ));
         }
     }
 

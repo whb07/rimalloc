@@ -1,8 +1,6 @@
 //! Mechanical translation of `src/arena-meta.c`.
 
-// Retains upstream arena metadata constants for C layout/parity even when the
-// current Rust target does not reference every translated macro.
-#![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
+#![allow(non_camel_case_types, non_upper_case_globals)]
 
 use core::ffi::c_void;
 use core::mem::offset_of;
@@ -34,7 +32,6 @@ use pages::{
 };
 
 pub const MI_META_BLOCK_SIZE: usize = 1 << (16 - MI_BFIELD_BITS_SHIFT);
-pub const MI_META_BLOCK_ALIGN: usize = MI_META_BLOCK_SIZE;
 pub const MI_META_BLOCKS_PER_PAGE: usize = MI_META_PAGE_SIZE / MI_META_BLOCK_SIZE;
 pub const MI_META_MAX_SIZE: usize = MI_BCHUNK_SIZE * MI_META_BLOCK_SIZE;
 

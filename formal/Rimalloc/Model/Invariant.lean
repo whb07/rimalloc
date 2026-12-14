@@ -3,8 +3,9 @@ import Rimalloc.Model.Protocol
 /-!
 # The protocol invariant
 
-`PageInv c s p` is what holds of page `p` in every reachable state; `Inv`
-adds the one per-thread fact. `Rimalloc.Proofs.Protocol` proves it is
+`PageInv c s p` is what holds of page `p` in every reachable state,
+`SliceInv c s j` what holds of arena slice `j`; `Inv` adds one per-thread
+fact. `Rimalloc.Proofs.Protocol` proves it is
 inductive and that no step races while it holds. The structural part reads
 as the rules of the protocol:
 
@@ -79,11 +80,33 @@ structure PageInv (c : Cfg) (s : State) (p : PageId) : Prop where
     BitCov c s p u
   accFree : s.mode p ≠ .dead → s.holder p = none → ∀ u < c.threads,
     s.msgTf p (.acc u p) = true ∨ BitCov c s p u
-  deadArena : s.mode p = .dead → ∀ l ∈ pageLocs c p ++ accLocs c p, s.msgArena p l = true
+  /-- A page id not used yet: dead, with no prior pages, and nobody has
+  written its memory locations. -/
+  unborn : s.born p = false →
+    s.mode p = .dead ∧ s.prior p = [] ∧ ∀ t, ∀ l ∈ locs c p, s.view t l = true
+  /-- A live page has a sensible geometry inside the arena. -/
+  geom : s.mode p ≠ .dead → s.born p = true ∧ 0 < s.bsize p ∧
+    c.blocks * s.bsize p ≤ (s.area p).2 * c.sliceSize ∧ 0 < (s.area p).2 ∧
+    (s.area p).1 + (s.area p).2 ≤ c.slices
+
+/-- What holds of slice `j` of the arena. A held slice belongs to a live
+page whose run contains it, and every slice of a live page is held by it. A
+free slice's last page is dead, and the slice's message carries every
+location of that page: whoever claims the slice next has seen every access
+to the memory's previous page. -/
+structure SliceInv (c : Cfg) (s : State) (j : Nat) : Prop where
+  owner : ∀ p, s.sliceOwner j = some p →
+    s.mode p ≠ .dead ∧ j ∈ sliceRange (s.area p).1 (s.area p).2 ∧ s.lastOcc j = some p
+  cover : ∀ p, s.mode p ≠ .dead → j ∈ sliceRange (s.area p).1 (s.area p).2 →
+    s.sliceOwner j = some p
+  last : ∀ q, s.lastOcc j = some q → s.born q = true
+  free : s.sliceOwner j = none → ∀ q, s.lastOcc j = some q →
+    s.mode q = .dead ∧ ∀ l ∈ locs c q, s.msgSlice j l = true
 
 /-- The invariant of the whole state. -/
 structure Inv (c : Cfg) (s : State) : Prop where
   page : ∀ p, PageInv c s p
+  slice : ∀ j, SliceInv c s j
   /-- Only `t` writes `acc t p`, so `t` always has its latest write. -/
   ownAcc : ∀ t p, s.view t (.acc t p) = true
 

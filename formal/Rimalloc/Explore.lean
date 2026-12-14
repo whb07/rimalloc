@@ -6,17 +6,23 @@ import Std.Data.HashMap
 # Bounded exhaustive exploration of the L2 model
 
 `lake exe explore` enumerates every reachable state of small instances of
-`Rimalloc.Model.step` (a few threads, pages and blocks) and checks:
+`Rimalloc.Model.step` (a few threads, page ids, blocks and slices) and
+checks:
 
 * no step races (the publication views);
-* the protocol invariants that `Rimalloc.Proofs.Protocol` proves in general.
+* the protocol invariants that `Rimalloc.Proofs.Protocol` proves in general,
+  including that a free slice's message carries every access to its last page.
 
-It then drops one acquire or release at a time from mimalloc's orderings
-and checks that a race appears exactly when the dropped ordering is in
-`requiredOrders`. Each race is printed as a trace: it shows why that ordering
-is needed. `Rimalloc.Proofs.Protocol` proves that `requiredOrders` suffices
-for every instance size. Last, it checks that deliberately broken protocols
-are caught.
+It then drops one acquire or release at a time from mimalloc's orderings,
+and checks that a race or a broken invariant appears exactly when the dropped
+ordering is in `requiredOrders`. It prints each failure as a trace: the trace
+shows why that ordering is needed. `Rimalloc.Proofs.Protocol` proves that
+`requiredOrders` suffices for every instance size.
+
+It also checks that deliberately broken protocols are caught. Last, it
+explores the model with heaps (`Rimalloc.Model.hstep`). Each part of the heap
+precondition, dropped in turn, must be caught, and from every state of a
+delete the walk must be able to finish.
 
 This is a sanity check of the model, not a proof: it only looks at small
 instances.
@@ -31,8 +37,12 @@ structure Inst where
   threads : Nat
   pages : Nat
   blocks : Nat
+  slices : Nat
+  /-- Block sizes a page may be created with. -/
+  bsizes : List Nat := [1]
 
-def Inst.cfg (i : Inst) : Cfg := ⟨i.threads, i.blocks, i.pages⟩
+/-- Each slice holds `blocks` bytes, so a one-slice page fits blocks of size 1. -/
+def Inst.cfg (i : Inst) : Cfg := ⟨i.threads, i.blocks, i.pages, i.slices, i.blocks⟩
 
 def Inst.locs (i : Inst) : List Loc :=
   (List.range i.pages).flatMap fun p => pageLocs i.cfg p ++ accLocs i.cfg p
@@ -48,6 +58,13 @@ structure Snap where
   users : Array (Option Nat)
   views : Array Bool
   msgs : Array Bool
+  born : Array Bool
+  areas : Array (Nat × Nat)
+  bsizes : Array Nat
+  priors : Array (List Nat)
+  owners : Array (Option Nat)
+  lastOccs : Array (Option Nat)
+  slicemsgs : Array Bool
   deriving BEq, Hashable
 
 def snap (i : Inst) (s : State) : Snap :=
@@ -62,7 +79,14 @@ def snap (i : Inst) (s : State) : Snap :=
     anchors := (ts.flatMap fun t => ps.map (s.anchor t)).toArray
     users := (ps.flatMap fun p => (List.range i.blocks).map (s.user p)).toArray
     views := (ts.flatMap fun t => ls.map (s.view t)).toArray
-    msgs := (ps.flatMap fun p => ls.flatMap fun l => [s.msgTf p l, s.msgBit p l, s.msgArena p l]).toArray }
+    msgs := (ps.flatMap fun p => ls.flatMap fun l => [s.msgTf p l, s.msgBit p l]).toArray
+    born := (ps.map s.born).toArray
+    areas := (ps.map s.area).toArray
+    bsizes := (ps.map s.bsize).toArray
+    priors := (ps.map s.prior).toArray
+    owners := ((List.range i.slices).map s.sliceOwner).toArray
+    lastOccs := ((List.range i.slices).map s.lastOcc).toArray
+    slicemsgs := ((List.range i.slices).flatMap fun j => ls.map (s.msgSlice j)).toArray }
 
 /-- Rebuild a state from its table, so that its functions are array
 lookups instead of ever longer chains of updates. -/
@@ -85,20 +109,30 @@ def unsnap (i : Inst) (n : Snap) : State :=
       | some k => n.views.getD (t * nl + k) true
       | none => true
     msgTf := fun p l => match li l with
-      | some k => n.msgs.getD ((p * nl + k) * 3) true
+      | some k => n.msgs.getD ((p * nl + k) * 2) true
       | none => true
     msgBit := fun p l => match li l with
-      | some k => n.msgs.getD ((p * nl + k) * 3 + 1) true
+      | some k => n.msgs.getD ((p * nl + k) * 2 + 1) true
       | none => true
-    msgArena := fun p l => match li l with
-      | some k => n.msgs.getD ((p * nl + k) * 3 + 2) true
-      | none => true }
+    msgSlice := fun j l => match li l with
+      | some k => n.slicemsgs.getD (j * nl + k) true
+      | none => true
+    born := fun p => n.born.getD p false
+    area := fun p => n.areas.getD p (0, 0)
+    bsize := fun p => n.bsizes.getD p 0
+    prior := fun p => n.priors.getD p []
+    sliceOwner := fun j => n.owners.getD j none
+    lastOcc := fun j => n.lastOccs.getD j none }
 
 def actions (i : Inst) : List Act := Id.run do
   let mut out := []
   for t in List.range i.threads do
     for p in List.range i.pages do
-      out := out ++ [.init t p, .release t p, .alloc t p, .collect t p, .collectPartly t p,
+      for st in List.range i.slices do
+        for n in List.range (i.slices - st) do
+          for bs in i.bsizes do
+            out := out ++ [.init t p st (n + 1) bs]
+      out := out ++ [.release t p, .alloc t p 1 1, .collect t p, .collectPartly t p,
         .moveLocal t p, .abandon t p, .map t p, .unmap t p, .reclaim t p, .unown t p,
         .find t p, .claim t p, .rearm t p]
       for n in List.range i.blocks do
@@ -113,6 +147,20 @@ def actions (i : Inst) : List Act := Id.run do
 first one that fails. -/
 def violation (i : Inst) (s : State) : Option String := Id.run do
   let ts := List.range i.threads
+  for j in List.range i.slices do
+    match s.sliceOwner j with
+    | some p =>
+      if s.mode p = .dead then return some s!"slice {j} held by dead page {p}"
+      if j ∉ sliceRange (s.area p).1 (s.area p).2 then
+        return some s!"slice {j} held by page {p} outside its run"
+    | none =>
+      if let some q := s.lastOcc j then
+        if (locs i.cfg q).any fun l => !s.msgSlice j l then
+          return some s!"free slice {j} does not carry every access to its last page {q}: the next page on it would race"
+  for p in List.range i.pages do
+    if s.mode p ≠ .dead then
+      for j in sliceRange (s.area p).1 (s.area p).2 do
+        if s.sliceOwner j ≠ some p then return some s!"live page {p} does not hold its slice {j}"
   for p in List.range i.pages do
     let pg := s.page p
     let readers := ts.filter fun t => s.pc t = .claiming p ∨ s.pc t = .rearm p
@@ -266,11 +314,14 @@ def hunsnap (i : Inst) (n : HSnap) : HState :=
     os := fun p => n.oss.getD p false }
 
 def hactions (i : Inst) : List HAct := Id.run do
-  let mut out := ((actions i).filter fun a => match a with | .init _ _ => false | _ => true).map .core
+  let mut out := ((actions i).filter fun a => match a with | .init _ _ _ _ _ => false | _ => true).map .core
   for t in List.range i.threads do
     for p in List.range i.pages do
       for h in heapIds do
-        out := out ++ [.init t p h false, .init t p h true]
+        for st in List.range i.slices do
+          for n in List.range (i.slices - st) do
+            for bs in i.bsizes do
+              out := out ++ [.init t p h false st (n + 1) bs, .init t p h true st (n + 1) bs]
       out := out ++ [.delClaim t p, .delMove t p, .delDestroy t p]
     out := out ++ [.delStart t 1 false, .delStart t 1 true, .delFinish t 1]
   return out
@@ -356,7 +407,7 @@ def pushDuringDelete : HStepFn := fun c ord s a =>
 /-- Broken on purpose: a thread allocates in the heap during the walk. -/
 def allocDuringDelete : HStepFn := fun c ord s a =>
   match a with
-  | .core (.alloc t p) => bypass c ord s (.alloc t p)
+  | .core (.alloc t p sz al) => bypass c ord s (.alloc t p sz al)
   | .core (.extend t p n) => bypass c ord s (.extend t p n)
   | .core (.find t p) => bypass c ord s (.find t p)
   | .core (.claim t p) => bypass c ord s (.claim t p)
@@ -415,19 +466,24 @@ def showTrace {A : Type} [Repr A] (tr : List A) : String :=
   String.intercalate "\n      " (tr.map fun a => reprStr a)
 
 def main (args : List String) : IO UInt32 := do
-  let inst : Inst := ⟨2, 1, 2⟩
+  -- A: one page, two blocks. B: two page ids on one slice, so a page's
+  -- memory is reused by the next page.
+  let instA : Inst := { threads := 2, pages := 1, blocks := 2, slices := 1 }
+  let inst : Inst := { threads := 2, pages := 2, blocks := 1, slices := 1 }
   let mut failed := false
   let core := !args.contains "--heap-only"
   if core then
-   IO.println s!"instance: {inst.threads} threads, {inst.pages} page, {inst.blocks} blocks"
-   for (name, ord) in [("mimalloc orderings", mimallocOrders), ("required orderings", requiredOrders)] do
-     let r ← explore (coreSys inst step ord)
+   IO.println "instance A: 2 threads, 1 page id, 2 blocks; B: 2 threads, 2 page ids on 1 slice, 1 block"
+   for (name, i, ord) in [("A, mimalloc orderings", instA, mimallocOrders),
+       ("A, required orderings", instA, requiredOrders), ("B, mimalloc orderings", inst, mimallocOrders),
+       ("B, required orderings", inst, requiredOrders)] do
+     let r ← explore (coreSys i step ord)
      match r.failure with
      | none => IO.println s!"[ok] {name}: {r.states} states, no race, invariants hold"
      | some (msg, tr) =>
        failed := true
        IO.println s!"[FAIL] {name}: {msg} after {r.states} states\n      {showTrace tr}"
-   IO.println "\nweakening one required ordering at a time:"
+   IO.println "\nweakening one required ordering at a time (instance B):"
    for site in Site.all do
      for dropAcq in [true, false] do
        let base := mimallocOrders site
@@ -436,11 +492,11 @@ def main (args : List String) : IO UInt32 := do
          let what := if dropAcq then "acquire" else "release"
          let needed := if dropAcq then (requiredOrders site).acq else (requiredOrders site).rel
          match r.failure, needed with
-         | some ("data race", tr), true =>
-           IO.println s!"  [needed] {reprStr site} {what}: race in {tr.length} steps\n      {showTrace tr}"
+         | some (msg, tr), true =>
+           IO.println s!"  [needed] {reprStr site} {what}: {msg} in {tr.length} steps\n      {showTrace tr}"
          | none, false =>
            IO.println s!"  [not needed] {reprStr site} {what}: no race in {r.states} states"
-         | some (msg, _), _ =>
+         | some (msg, _), false =>
            failed := true
            IO.println s!"  [FAIL] {reprStr site} without {what}: {msg}"
          | none, true =>
@@ -454,7 +510,7 @@ def main (args : List String) : IO UInt32 := do
      | none =>
        failed := true
        IO.println s!"  [MISSED] {name}"
-  let hinst : Inst := ⟨2, 1, 2⟩
+  let hinst : Inst := { threads := 2, pages := 1, blocks := 2, slices := 1 }
   IO.println s!"\nheap delete and destroy ({hinst.threads} threads, {hinst.pages} page, {hinst.blocks} blocks, main heap and one more):"
   let r ← explore (heapSys hinst hstep)
   match r.failure with

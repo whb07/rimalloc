@@ -11,3 +11,5 @@ import Rimalloc.Model.Arena
 import Rimalloc.Proofs.Arena
 import Rimalloc.Model.Heap
 import Rimalloc.Proofs.Heap
+import Rimalloc.Proofs.Slices
+import Rimalloc.Proofs.Reuse

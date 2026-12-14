@@ -91,7 +91,8 @@ inductive Site
   | unmapClear
   /-- `_mi_arenas_page_free`: give the page's slices back to the arena. -/
   | pageFree
-  /-- Arena page allocation: claim free slices for a new page. -/
+  /-- Arena page allocation: claim free slices for a new page
+  (`mi_bbitmap_try_find_and_clearN`). -/
   | pageAlloc
   deriving DecidableEq, Repr
 
@@ -163,12 +164,15 @@ inductive Pc
   deriving DecidableEq, Repr, Hashable
 
 /-- Size of a model instance: thread ids are below `threads`, every page has
-`blocks` blocks, and heaps use page ids below `pages` (the page protocol
-alone does not bound them). -/
+`blocks` blocks, heaps use page ids below `pages` (the page protocol alone
+does not bound them), and the arena has `slices` slices of `sliceSize`
+bytes. -/
 structure Cfg where
   threads : Nat
   blocks : Nat
   pages : Nat
+  slices : Nat
+  sliceSize : Nat
 
 /-- The global state. -/
 structure State where
@@ -188,7 +192,23 @@ structure State where
   view : Tid → View
   msgTf : PageId → View
   msgBit : PageId → View
-  msgArena : PageId → View
+  /-- What the arena's slice bitmap publishes, per slice: the view of the
+  thread that last freed the slice (`mi_bbitmap_setN`, release). -/
+  msgSlice : Nat → View
+  /-- The page id has been used. A page id names one page for its whole
+  life; a new page on reused slices gets a new id. -/
+  born : PageId → Bool
+  /-- The run of slices the page lives on: first slice and count. -/
+  area : PageId → Nat × Nat
+  /-- The page's block size. -/
+  bsize : PageId → Nat
+  /-- Which page holds each slice: the arena's `slices_free` bitmap with the
+  owner's name, and the page map (`_mi_page_map_register`). -/
+  sliceOwner : Nat → Option PageId
+  /-- The last page that lived on each slice. Ghost. -/
+  lastOcc : Nat → Option PageId
+  /-- The pages that lived on this page's slices just before it. Ghost. -/
+  prior : PageId → List PageId
 
 /-- The initial state: no pages, nothing written yet. -/
 def State.init : State where
@@ -202,16 +222,24 @@ def State.init : State where
   view := fun _ _ => true
   msgTf := fun _ _ => true
   msgBit := fun _ _ => true
-  msgArena := fun _ _ => true
+  msgSlice := fun _ _ => true
+  born := fun _ => false
+  area := fun _ => (0, 0)
+  bsize := fun _ => 0
+  sliceOwner := fun _ => none
+  lastOcc := fun _ => none
+  prior := fun _ => []
 
 /-- The actions. `t` is always the acting thread. -/
 inductive Act
-  /-- Allocate dead slice `p` as a fresh page of `t`'s theap. -/
-  | init (t : Tid) (p : PageId)
+  /-- Claim free slices `st .. st+n-1` and make them page `p` of `t`'s theap,
+  with blocks of `bs` bytes. `p` is a page id never used before. -/
+  | init (t : Tid) (p : PageId) (st n bs : Nat)
   /-- The holder unregisters an empty page and frees it back to the arena. -/
   | release (t : Tid) (p : PageId)
-  /-- The holder pops a block off `free` for the program in `t`. -/
-  | alloc (t : Tid) (p : PageId)
+  /-- The holder pops a block off `free` for the program in `t`, for a request
+  of `size` bytes aligned to `align`. -/
+  | alloc (t : Tid) (p : PageId) (size align : Nat)
   /-- The holder frees a block the program in `t` holds onto `localFree`. -/
   | freeLocal (t : Tid) (p : PageId) (b : Nat)
   /-- The holder takes all of `tf` with an atomic swap. -/
@@ -244,6 +272,20 @@ inductive Act
   | rearm (t : Tid) (p : PageId)
   deriving DecidableEq, Repr
 
+/-- The thread taking a step of the page protocol. -/
+def Act.actor : Act → Tid
+  | .init t _ _ _ _ | .release t _ | .alloc t _ _ _ | .freeLocal t _ _ | .collect t _ | .collectPartly t _
+  | .moveLocal t _ | .extend t _ _ | .abandon t _ | .map t _ | .unmap t _ | .reclaim t _
+  | .unown t _ | .push t _ _ | .use t _ _ | .handoff t _ _ _ | .find t _ | .claim t _
+  | .rearm t _ => t
+
+/-- The page a step of the page protocol is about. -/
+def Act.page : Act → PageId
+  | .init _ p _ _ _ | .release _ p | .alloc _ p _ _ | .freeLocal _ p _ | .collect _ p | .collectPartly _ p
+  | .moveLocal _ p | .extend _ p _ | .abandon _ p | .map _ p | .unmap _ p | .reclaim _ p
+  | .unown _ p | .push _ p _ | .use _ p _ | .handoff _ _ p _ | .find _ p | .claim _ p
+  | .rearm _ p => p
+
 /-- A state in the middle of a step, with a flag that records a race. -/
 structure Out where
   s : State
@@ -260,7 +302,7 @@ def touch (o : Out) (t : Tid) (l : Loc) : Out :=
       view := fun u k => if k = l then decide (u = t) else o.s.view u k
       msgTf := fun p k => if k = l then false else o.s.msgTf p k
       msgBit := fun p k => if k = l then false else o.s.msgBit p k
-      msgArena := fun p k => if k = l then false else o.s.msgArena p k } }
+      msgSlice := fun j k => if k = l then false else o.s.msgSlice j k } }
 
 def touchAll (o : Out) (t : Tid) (ls : List Loc) : Out := ls.foldl (fun o l => o.touch t l) o
 
@@ -282,10 +324,15 @@ def rmwBit (o : Out) (ord : Ord) (t : Tid) (p : PageId) : Out :=
   let o := if ord.acq then { o with s := { o.s with view := upd o.s.view t ((o.s.view t).join (o.s.msgBit p)) } } else o
   if ord.rel then { o with s := { o.s with msgBit := upd o.s.msgBit p ((o.s.msgBit p).join (o.s.view t)) } } else o
 
-/-- An atomic read-modify-write on the arena's slice bitmap for `p`. -/
-def rmwArena (o : Out) (ord : Ord) (t : Tid) (p : PageId) : Out :=
-  let o := if ord.acq then { o with s := { o.s with view := upd o.s.view t ((o.s.view t).join (o.s.msgArena p)) } } else o
-  if ord.rel then { o with s := { o.s with msgArena := upd o.s.msgArena p ((o.s.msgArena p).join (o.s.view t)) } } else o
+/-- Atomic read-modify-writes on the arena's slice bitmap, one for each
+slice in `js` (claiming or freeing a run of slices). -/
+def rmwSlices (o : Out) (ord : Ord) (t : Tid) (js : List Nat) : Out :=
+  let o := if ord.acq then
+    { o with s := { o.s with view := upd o.s.view t (fun l => o.s.view t l || js.any fun j => o.s.msgSlice j l) } }
+  else o
+  if ord.rel then
+    { o with s := { o.s with msgSlice := fun j => if j ∈ js then (o.s.msgSlice j).join (o.s.view t) else o.s.msgSlice j } }
+  else o
 
 def map (o : Out) (f : State → State) : Out := { o with s := f o.s }
 
@@ -300,37 +347,54 @@ def accLocs (c : Cfg) (p : PageId) : List Loc := (List.range c.threads).map (Loc
 
 def blkLocs (p : PageId) (bs : List Nat) : List Loc := bs.map (Loc.blk p)
 
+/-- Every location of page `p`. -/
+def locs (c : Cfg) (p : PageId) : List Loc := pageLocs c p ++ accLocs c p
+
+/-- Slices `st .. st+n-1`. -/
+def sliceRange (st n : Nat) : List Nat := List.range' st n
+
 /-- Position just after block `b` in a list (for `collectPartly`). -/
 def afterIdx (b : Nat) (l : List Nat) : Nat := l.idxOf b + 1
 
 /-- One step. `none` when the action is not enabled. The `Bool` is `true`
 when the step races. -/
 def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
-  | .init t p =>
-    if t < c.threads ∧ s.mode p = .dead then
+  | .init t p st n bs =>
+    if t < c.threads ∧ s.born p = false ∧ 0 < n ∧ st + n ≤ c.slices ∧ 0 < bs ∧
+        c.blocks * bs ≤ n * c.sliceSize ∧ (sliceRange st n).all (fun j => s.sliceOwner j == none) then
+      let qs := (sliceRange st n).filterMap s.lastOcc
       let o : Out := ⟨s, false⟩
-      let o := o.rmwArena (ord .pageAlloc) t p
-      let o := o.checkAll t (accLocs c p)
+      let o := o.rmwSlices (ord .pageAlloc) t (sliceRange st n)
+      let o := o.checkAll t (qs.flatMap (locs c))
       let o := o.touchAll t (pageLocs c p)
       some (o.map fun s => { s with
         page := upd s.page p (Page.empty c.blocks)
         mode := upd s.mode p (.theap t)
         holder := upd s.holder p (some t)
         user := upd s.user p (fun _ => none)
-        msgTf := upd s.msgTf p (fun _ => false) })
+        msgTf := upd s.msgTf p (fun _ => false)
+        born := upd s.born p true
+        area := upd s.area p (st, n)
+        bsize := upd s.bsize p bs
+        sliceOwner := fun j => if j ∈ sliceRange st n then some p else s.sliceOwner j
+        lastOcc := fun j => if j ∈ sliceRange st n then some p else s.lastOcc j
+        prior := upd s.prior p qs })
     else none
   | .release t p =>
     if s.holder p = some t ∧ (s.mode p = .theap t ∨ s.mode p = .abandoned ∨ s.mode p = .claimed)
         ∧ (s.page p).used = 0 then
+      let js := sliceRange (s.area p).1 (s.area p).2
       let o : Out := (⟨s, false⟩ : Out).touchAll t [.fields p, .hdr p]
-      let o := o.rmwArena (ord .pageFree) t p
+      let o := o.rmwSlices (ord .pageFree) t js
       some (o.map fun s => { s with
         mode := upd s.mode p .dead
         holder := upd s.holder p none
-        anchor := upd s.anchor t (upd (s.anchor t) p none) })
+        anchor := upd s.anchor t (upd (s.anchor t) p none)
+        sliceOwner := fun j => if j ∈ js then none else s.sliceOwner j })
     else none
-  | .alloc t p =>
-    if s.holder p = some t then
+  | .alloc t p size align =>
+    if s.holder p = some t ∧ size ≤ s.bsize p ∧ align ∣ (s.area p).1 * c.sliceSize ∧
+        align ∣ s.bsize p then
       match (s.page p).alloc with
       | some (b, pg) =>
         let o : Out := (⟨s, false⟩ : Out).touchAll t [.fields p, .blk p b]

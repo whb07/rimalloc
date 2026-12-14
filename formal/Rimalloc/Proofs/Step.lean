@@ -36,8 +36,8 @@ variable (o : Out) (t : Tid) (l : Loc)
     (o.touch t l).s.msgTf p k = if k = l then false else o.s.msgTf p k := rfl
 @[simp] theorem touch_msgBit (p : PageId) (k : Loc) :
     (o.touch t l).s.msgBit p k = if k = l then false else o.s.msgBit p k := rfl
-@[simp] theorem touch_msgArena (p : PageId) (k : Loc) :
-    (o.touch t l).s.msgArena p k = if k = l then false else o.s.msgArena p k := rfl
+@[simp] theorem touch_msgSlice (p : PageId) (k : Loc) :
+    (o.touch t l).s.msgSlice p k = if k = l then false else o.s.msgSlice p k := rfl
 @[simp] theorem touch_page : (o.touch t l).s.page = o.s.page := rfl
 @[simp] theorem touch_mode : (o.touch t l).s.mode = o.s.mode := rfl
 @[simp] theorem touch_holder : (o.touch t l).s.holder = o.s.holder := rfl
@@ -62,7 +62,7 @@ theorem touchAll_spec (ls : List Loc) :
     (∀ u k, (o.touchAll t ls).s.view u k = if k ∈ ls then decide (u = t) else o.s.view u k) ∧
     (∀ p k, (o.touchAll t ls).s.msgTf p k = if k ∈ ls then false else o.s.msgTf p k) ∧
     (∀ p k, (o.touchAll t ls).s.msgBit p k = if k ∈ ls then false else o.s.msgBit p k) ∧
-    (∀ p k, (o.touchAll t ls).s.msgArena p k = if k ∈ ls then false else o.s.msgArena p k) ∧
+    (∀ p k, (o.touchAll t ls).s.msgSlice p k = if k ∈ ls then false else o.s.msgSlice p k) ∧
     (o.touchAll t ls).s.page = o.s.page ∧ (o.touchAll t ls).s.mode = o.s.mode ∧
     (o.touchAll t ls).s.holder = o.s.holder ∧ (o.touchAll t ls).s.bit = o.s.bit ∧
     (o.touchAll t ls).s.pc = o.s.pc ∧ (o.touchAll t ls).s.anchor = o.s.anchor ∧
@@ -97,8 +97,8 @@ variable (ls : List Loc)
 @[simp] theorem touchAll_msgBit (p : PageId) (k : Loc) :
     (o.touchAll t ls).s.msgBit p k = if k ∈ ls then false else o.s.msgBit p k :=
   (o.touchAll_spec t ls).2.2.1 p k
-@[simp] theorem touchAll_msgArena (p : PageId) (k : Loc) :
-    (o.touchAll t ls).s.msgArena p k = if k ∈ ls then false else o.s.msgArena p k :=
+@[simp] theorem touchAll_msgSlice (p : PageId) (k : Loc) :
+    (o.touchAll t ls).s.msgSlice p k = if k ∈ ls then false else o.s.msgSlice p k :=
   (o.touchAll_spec t ls).2.2.2.1 p k
 @[simp] theorem touchAll_page : (o.touchAll t ls).s.page = o.s.page :=
   (o.touchAll_spec t ls).2.2.2.2.1
@@ -151,7 +151,11 @@ structure Frame (s s' : State) (q : PageId) : Prop where
   rearm : ∀ t, s'.pc t = .rearm q ↔ s.pc t = .rearm q
   msgTf : ∀ l, l.page = q → s'.msgTf q l = s.msgTf q l
   msgBit : ∀ l, l.page = q → s'.msgBit q l = s.msgBit q l
-  msgArena : ∀ l, l.page = q → s'.msgArena q l = s.msgArena q l
+  born : s'.born q = s.born q
+  area : s'.area q = s.area q
+  bsize : s'.bsize q = s.bsize q
+  prior : s'.prior q = s.prior q
+  msgSlice : ∀ j l, l.page = q → s.msgSlice j l = true → s'.msgSlice j l = true
   view : ∀ t l, l.page = q → s.view t l = true → s'.view t l = true
 
 theorem Frame.claimingP {s s' : State} {q : PageId} (f : Frame s s' q) (t : Tid) :
@@ -220,8 +224,13 @@ theorem Frame.pageInv {c : Cfg} {s s' : State} {q : PageId} (f : Frame s s' q)
     rcases h.accFree hd hn u hu with e | e
     · exact Or.inl ((f.msgTf _ rfl).trans e)
     · exact Or.inr (bitcov u e)
-  · intro hd l hl
-    exact (f.msgArena _ (mem_pageLocs hl)).trans (h.deadArena hd l hl)
+  · intro hb
+    rw [f.born] at hb
+    obtain ⟨h1, h2, h3⟩ := h.unborn hb
+    exact ⟨h1, f.prior ▸ h2, fun t l hl => f.view _ _ (mem_pageLocs hl) (h3 t l hl)⟩
+  · intro hd
+    rw [f.born, f.bsize, f.area]
+    exact h.geom hd
 
 
 /-! ## Atomic read-modify-writes -/
@@ -243,7 +252,7 @@ theorem rmwTf_spec :
          (if k = .acc t p then true else acqView o.s ord t (o.s.msgTf p) t k))
       else if k = .acc t p then false else o.s.msgTf q k) ∧
     (∀ q k, (o.rmwTf ord t p).s.msgBit q k = if k = .acc t p then false else o.s.msgBit q k) ∧
-    (∀ q k, (o.rmwTf ord t p).s.msgArena q k = if k = .acc t p then false else o.s.msgArena q k) ∧
+    (∀ q k, (o.rmwTf ord t p).s.msgSlice q k = if k = .acc t p then false else o.s.msgSlice q k) ∧
     (o.rmwTf ord t p).s.page = o.s.page ∧ (o.rmwTf ord t p).s.mode = o.s.mode ∧
     (o.rmwTf ord t p).s.holder = o.s.holder ∧ (o.rmwTf ord t p).s.bit = o.s.bit ∧
     (o.rmwTf ord t p).s.pc = o.s.pc ∧ (o.rmwTf ord t p).s.anchor = o.s.anchor ∧
@@ -268,8 +277,8 @@ theorem rmwTf_spec :
 @[simp] theorem rmwTf_msgBit (q : PageId) (k : Loc) :
     (o.rmwTf ord t p).s.msgBit q k = if k = .acc t p then false else o.s.msgBit q k :=
   (o.rmwTf_spec ord t p).2.2.1 q k
-@[simp] theorem rmwTf_msgArena (q : PageId) (k : Loc) :
-    (o.rmwTf ord t p).s.msgArena q k = if k = .acc t p then false else o.s.msgArena q k :=
+@[simp] theorem rmwTf_msgSlice (q : PageId) (k : Loc) :
+    (o.rmwTf ord t p).s.msgSlice q k = if k = .acc t p then false else o.s.msgSlice q k :=
   (o.rmwTf_spec ord t p).2.2.2.1 q k
 @[simp] theorem rmwTf_page : (o.rmwTf ord t p).s.page = o.s.page := (o.rmwTf_spec ord t p).2.2.2.2.1
 @[simp] theorem rmwTf_mode : (o.rmwTf ord t p).s.mode = o.s.mode :=
@@ -295,7 +304,7 @@ theorem rmwBit_spec :
     (∀ u k, (o.rmwBit ord t p).s.view u k = acqView o.s ord t (o.s.msgBit p) u k) ∧
     (∀ q k, (o.rmwBit ord t p).s.msgBit q k = if ord.rel = true ∧ q = p then
         (o.s.msgBit p k || acqView o.s ord t (o.s.msgBit p) t k) else o.s.msgBit q k) ∧
-    (o.rmwBit ord t p).s.msgTf = o.s.msgTf ∧ (o.rmwBit ord t p).s.msgArena = o.s.msgArena ∧
+    (o.rmwBit ord t p).s.msgTf = o.s.msgTf ∧ (o.rmwBit ord t p).s.msgSlice = o.s.msgSlice ∧
     (o.rmwBit ord t p).s.page = o.s.page ∧ (o.rmwBit ord t p).s.mode = o.s.mode ∧
     (o.rmwBit ord t p).s.holder = o.s.holder ∧ (o.rmwBit ord t p).s.bit = o.s.bit ∧
     (o.rmwBit ord t p).s.pc = o.s.pc ∧ (o.rmwBit ord t p).s.anchor = o.s.anchor ∧
@@ -313,7 +322,7 @@ theorem rmwBit_spec :
       (o.s.msgBit p k || acqView o.s ord t (o.s.msgBit p) t k) else o.s.msgBit q k :=
   (o.rmwBit_spec ord t p).2.1 q k
 @[simp] theorem rmwBit_msgTf : (o.rmwBit ord t p).s.msgTf = o.s.msgTf := (o.rmwBit_spec ord t p).2.2.1
-@[simp] theorem rmwBit_msgArena : (o.rmwBit ord t p).s.msgArena = o.s.msgArena :=
+@[simp] theorem rmwBit_msgSlice : (o.rmwBit ord t p).s.msgSlice = o.s.msgSlice :=
   (o.rmwBit_spec ord t p).2.2.2.1
 @[simp] theorem rmwBit_page : (o.rmwBit ord t p).s.page = o.s.page :=
   (o.rmwBit_spec ord t p).2.2.2.2.1
@@ -332,46 +341,141 @@ theorem rmwBit_spec :
 @[simp] theorem rmwBit_race : (o.rmwBit ord t p).race = o.race :=
   (o.rmwBit_spec ord t p).2.2.2.2.2.2.2.2.2.2.2
 
-theorem rmwArena_spec :
-    (∀ u k, (o.rmwArena ord t p).s.view u k = acqView o.s ord t (o.s.msgArena p) u k) ∧
-    (∀ q k, (o.rmwArena ord t p).s.msgArena q k = if ord.rel = true ∧ q = p then
-        (o.s.msgArena p k || acqView o.s ord t (o.s.msgArena p) t k) else o.s.msgArena q k) ∧
-    (o.rmwArena ord t p).s.msgTf = o.s.msgTf ∧ (o.rmwArena ord t p).s.msgBit = o.s.msgBit ∧
-    (o.rmwArena ord t p).s.page = o.s.page ∧ (o.rmwArena ord t p).s.mode = o.s.mode ∧
-    (o.rmwArena ord t p).s.holder = o.s.holder ∧ (o.rmwArena ord t p).s.bit = o.s.bit ∧
-    (o.rmwArena ord t p).s.pc = o.s.pc ∧ (o.rmwArena ord t p).s.anchor = o.s.anchor ∧
-    (o.rmwArena ord t p).s.user = o.s.user ∧ (o.rmwArena ord t p).race = o.race := by
+theorem rmwSlices_spec (js : List Nat) :
+    (∀ u k, (o.rmwSlices ord t js).s.view u k =
+      if ord.acq = true ∧ u = t then (o.s.view t k || js.any fun j => o.s.msgSlice j k)
+      else o.s.view u k) ∧
+    (∀ j k, (o.rmwSlices ord t js).s.msgSlice j k =
+      if ord.rel = true ∧ j ∈ js then
+        (o.s.msgSlice j k ||
+          (if ord.acq = true then (o.s.view t k || js.any fun j => o.s.msgSlice j k) else o.s.view t k))
+      else o.s.msgSlice j k) ∧
+    (o.rmwSlices ord t js).s.msgTf = o.s.msgTf ∧ (o.rmwSlices ord t js).s.msgBit = o.s.msgBit ∧
+    (o.rmwSlices ord t js).s.page = o.s.page ∧ (o.rmwSlices ord t js).s.mode = o.s.mode ∧
+    (o.rmwSlices ord t js).s.holder = o.s.holder ∧ (o.rmwSlices ord t js).s.bit = o.s.bit ∧
+    (o.rmwSlices ord t js).s.pc = o.s.pc ∧ (o.rmwSlices ord t js).s.anchor = o.s.anchor ∧
+    (o.rmwSlices ord t js).s.user = o.s.user ∧ (o.rmwSlices ord t js).s.born = o.s.born ∧
+    (o.rmwSlices ord t js).s.area = o.s.area ∧ (o.rmwSlices ord t js).s.bsize = o.s.bsize ∧
+    (o.rmwSlices ord t js).s.sliceOwner = o.s.sliceOwner ∧
+    (o.rmwSlices ord t js).s.lastOcc = o.s.lastOcc ∧ (o.rmwSlices ord t js).s.prior = o.s.prior ∧
+    (o.rmwSlices ord t js).race = o.race := by
   obtain ⟨a, r⟩ := ord
   cases a <;> cases r <;>
-    refine ⟨fun u k => ?_, fun q k => ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ <;>
-    simp [rmwArena, acqView, upd_apply] <;> (repeat' split) <;> simp_all
+    refine ⟨fun u k => ?_, fun j k => ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+      rfl, rfl, rfl, rfl⟩ <;>
+    simp [rmwSlices, upd_apply] <;> (repeat' split) <;> simp_all
 
-@[simp] theorem rmwArena_view (u : Tid) (k : Loc) :
-    (o.rmwArena ord t p).s.view u k = acqView o.s ord t (o.s.msgArena p) u k :=
-  (o.rmwArena_spec ord t p).1 u k
-@[simp] theorem rmwArena_msgArena (q : PageId) (k : Loc) :
-    (o.rmwArena ord t p).s.msgArena q k = if ord.rel = true ∧ q = p then
-      (o.s.msgArena p k || acqView o.s ord t (o.s.msgArena p) t k) else o.s.msgArena q k :=
-  (o.rmwArena_spec ord t p).2.1 q k
-@[simp] theorem rmwArena_msgTf : (o.rmwArena ord t p).s.msgTf = o.s.msgTf := (o.rmwArena_spec ord t p).2.2.1
-@[simp] theorem rmwArena_msgBit : (o.rmwArena ord t p).s.msgBit = o.s.msgBit :=
-  (o.rmwArena_spec ord t p).2.2.2.1
-@[simp] theorem rmwArena_page : (o.rmwArena ord t p).s.page = o.s.page :=
-  (o.rmwArena_spec ord t p).2.2.2.2.1
-@[simp] theorem rmwArena_mode : (o.rmwArena ord t p).s.mode = o.s.mode :=
-  (o.rmwArena_spec ord t p).2.2.2.2.2.1
-@[simp] theorem rmwArena_holder : (o.rmwArena ord t p).s.holder = o.s.holder :=
-  (o.rmwArena_spec ord t p).2.2.2.2.2.2.1
-@[simp] theorem rmwArena_bit : (o.rmwArena ord t p).s.bit = o.s.bit :=
-  (o.rmwArena_spec ord t p).2.2.2.2.2.2.2.1
-@[simp] theorem rmwArena_pc : (o.rmwArena ord t p).s.pc = o.s.pc :=
-  (o.rmwArena_spec ord t p).2.2.2.2.2.2.2.2.1
-@[simp] theorem rmwArena_anchor : (o.rmwArena ord t p).s.anchor = o.s.anchor :=
-  (o.rmwArena_spec ord t p).2.2.2.2.2.2.2.2.2.1
-@[simp] theorem rmwArena_user : (o.rmwArena ord t p).s.user = o.s.user :=
-  (o.rmwArena_spec ord t p).2.2.2.2.2.2.2.2.2.2.1
-@[simp] theorem rmwArena_race : (o.rmwArena ord t p).race = o.race :=
-  (o.rmwArena_spec ord t p).2.2.2.2.2.2.2.2.2.2.2
+variable (js : List Nat)
+
+@[simp] theorem rmwSlices_view (u : Tid) (k : Loc) :
+    (o.rmwSlices ord t js).s.view u k =
+      if ord.acq = true ∧ u = t then (o.s.view t k || js.any fun j => o.s.msgSlice j k)
+      else o.s.view u k := (o.rmwSlices_spec ord t js).1 u k
+@[simp] theorem rmwSlices_msgSlice (j : Nat) (k : Loc) :
+    (o.rmwSlices ord t js).s.msgSlice j k =
+      if ord.rel = true ∧ j ∈ js then
+        (o.s.msgSlice j k ||
+          (if ord.acq = true then (o.s.view t k || js.any fun j => o.s.msgSlice j k) else o.s.view t k))
+      else o.s.msgSlice j k := (o.rmwSlices_spec ord t js).2.1 j k
+@[simp] theorem rmwSlices_msgTf : (o.rmwSlices ord t js).s.msgTf = o.s.msgTf :=
+  (o.rmwSlices_spec ord t js).2.2.1
+@[simp] theorem rmwSlices_msgBit : (o.rmwSlices ord t js).s.msgBit = o.s.msgBit :=
+  (o.rmwSlices_spec ord t js).2.2.2.1
+@[simp] theorem rmwSlices_page : (o.rmwSlices ord t js).s.page = o.s.page :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.1
+@[simp] theorem rmwSlices_mode : (o.rmwSlices ord t js).s.mode = o.s.mode :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.1
+@[simp] theorem rmwSlices_holder : (o.rmwSlices ord t js).s.holder = o.s.holder :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_bit : (o.rmwSlices ord t js).s.bit = o.s.bit :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_pc : (o.rmwSlices ord t js).s.pc = o.s.pc :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_anchor : (o.rmwSlices ord t js).s.anchor = o.s.anchor :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_user : (o.rmwSlices ord t js).s.user = o.s.user :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_born : (o.rmwSlices ord t js).s.born = o.s.born :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_area : (o.rmwSlices ord t js).s.area = o.s.area :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_bsize : (o.rmwSlices ord t js).s.bsize = o.s.bsize :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_sliceOwner : (o.rmwSlices ord t js).s.sliceOwner = o.s.sliceOwner :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_lastOcc : (o.rmwSlices ord t js).s.lastOcc = o.s.lastOcc :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_prior : (o.rmwSlices ord t js).s.prior = o.s.prior :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+@[simp] theorem rmwSlices_race : (o.rmwSlices ord t js).race = o.race :=
+  (o.rmwSlices_spec ord t js).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+
+end Out
+
+namespace Out
+
+variable (o : Out) (ord : Ord) (t : Tid) (l : Loc) (ls : List Loc)
+
+theorem touchAll_field {α : Type} (f : State → α) (hf : ∀ (o : Out) (l : Loc), f (o.touch t l).s = f o.s) :
+    f (o.touchAll t ls).s = f o.s := by
+  induction ls generalizing o with
+  | nil => rfl
+  | cons l ls ih => rw [touchAll_cons, ih (o.touch t l), hf]
+
+@[simp] theorem touch_born : (o.touch t l).s.born = o.s.born := rfl
+@[simp] theorem touch_area : (o.touch t l).s.area = o.s.area := rfl
+@[simp] theorem touch_bsize : (o.touch t l).s.bsize = o.s.bsize := rfl
+@[simp] theorem touch_sliceOwner : (o.touch t l).s.sliceOwner = o.s.sliceOwner := rfl
+@[simp] theorem touch_lastOcc : (o.touch t l).s.lastOcc = o.s.lastOcc := rfl
+@[simp] theorem touch_prior : (o.touch t l).s.prior = o.s.prior := rfl
+@[simp] theorem touchAll_born : (o.touchAll t ls).s.born = o.s.born :=
+  touchAll_field o t ls (·.born) fun _ _ => rfl
+@[simp] theorem touchAll_area : (o.touchAll t ls).s.area = o.s.area :=
+  touchAll_field o t ls (·.area) fun _ _ => rfl
+@[simp] theorem touchAll_bsize : (o.touchAll t ls).s.bsize = o.s.bsize :=
+  touchAll_field o t ls (·.bsize) fun _ _ => rfl
+@[simp] theorem touchAll_sliceOwner : (o.touchAll t ls).s.sliceOwner = o.s.sliceOwner :=
+  touchAll_field o t ls (·.sliceOwner) fun _ _ => rfl
+@[simp] theorem touchAll_lastOcc : (o.touchAll t ls).s.lastOcc = o.s.lastOcc :=
+  touchAll_field o t ls (·.lastOcc) fun _ _ => rfl
+@[simp] theorem touchAll_prior : (o.touchAll t ls).s.prior = o.s.prior :=
+  touchAll_field o t ls (·.prior) fun _ _ => rfl
+
+variable (p : PageId)
+
+theorem rmwTf_fields :
+    (o.rmwTf ord t p).s.born = o.s.born ∧ (o.rmwTf ord t p).s.area = o.s.area ∧
+    (o.rmwTf ord t p).s.bsize = o.s.bsize ∧ (o.rmwTf ord t p).s.sliceOwner = o.s.sliceOwner ∧
+    (o.rmwTf ord t p).s.lastOcc = o.s.lastOcc ∧ (o.rmwTf ord t p).s.prior = o.s.prior := by
+  obtain ⟨a, r⟩ := ord
+  cases a <;> cases r <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+@[simp] theorem rmwTf_born : (o.rmwTf ord t p).s.born = o.s.born := (o.rmwTf_fields ord t p).1
+@[simp] theorem rmwTf_area : (o.rmwTf ord t p).s.area = o.s.area := (o.rmwTf_fields ord t p).2.1
+@[simp] theorem rmwTf_bsize : (o.rmwTf ord t p).s.bsize = o.s.bsize := (o.rmwTf_fields ord t p).2.2.1
+@[simp] theorem rmwTf_sliceOwner : (o.rmwTf ord t p).s.sliceOwner = o.s.sliceOwner :=
+  (o.rmwTf_fields ord t p).2.2.2.1
+@[simp] theorem rmwTf_lastOcc : (o.rmwTf ord t p).s.lastOcc = o.s.lastOcc :=
+  (o.rmwTf_fields ord t p).2.2.2.2.1
+@[simp] theorem rmwTf_prior : (o.rmwTf ord t p).s.prior = o.s.prior :=
+  (o.rmwTf_fields ord t p).2.2.2.2.2
+
+theorem rmwBit_fields :
+    (o.rmwBit ord t p).s.born = o.s.born ∧ (o.rmwBit ord t p).s.area = o.s.area ∧
+    (o.rmwBit ord t p).s.bsize = o.s.bsize ∧ (o.rmwBit ord t p).s.sliceOwner = o.s.sliceOwner ∧
+    (o.rmwBit ord t p).s.lastOcc = o.s.lastOcc ∧ (o.rmwBit ord t p).s.prior = o.s.prior := by
+  obtain ⟨a, r⟩ := ord
+  cases a <;> cases r <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+@[simp] theorem rmwBit_born : (o.rmwBit ord t p).s.born = o.s.born := (o.rmwBit_fields ord t p).1
+@[simp] theorem rmwBit_area : (o.rmwBit ord t p).s.area = o.s.area := (o.rmwBit_fields ord t p).2.1
+@[simp] theorem rmwBit_bsize : (o.rmwBit ord t p).s.bsize = o.s.bsize := (o.rmwBit_fields ord t p).2.2.1
+@[simp] theorem rmwBit_sliceOwner : (o.rmwBit ord t p).s.sliceOwner = o.s.sliceOwner :=
+  (o.rmwBit_fields ord t p).2.2.2.1
+@[simp] theorem rmwBit_lastOcc : (o.rmwBit ord t p).s.lastOcc = o.s.lastOcc :=
+  (o.rmwBit_fields ord t p).2.2.2.2.1
+@[simp] theorem rmwBit_prior : (o.rmwBit ord t p).s.prior = o.s.prior :=
+  (o.rmwBit_fields ord t p).2.2.2.2.2
 
 end Out
 

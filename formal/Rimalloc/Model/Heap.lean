@@ -67,20 +67,6 @@ structure HState extends State where
 def HState.init : HState :=
   { State.init with heapOf := fun _ => 0, heap := fun _ => .live, os := fun _ => false }
 
-/-- The thread taking a step of the page protocol. -/
-def Act.actor : Act → Tid
-  | .init t _ | .release t _ | .alloc t _ | .freeLocal t _ _ | .collect t _ | .collectPartly t _
-  | .moveLocal t _ | .extend t _ _ | .abandon t _ | .map t _ | .unmap t _ | .reclaim t _
-  | .unown t _ | .push t _ _ | .use t _ _ | .handoff t _ _ _ | .find t _ | .claim t _
-  | .rearm t _ => t
-
-/-- The page a step of the page protocol is about. -/
-def Act.page : Act → PageId
-  | .init _ p | .release _ p | .alloc _ p | .freeLocal _ p _ | .collect _ p | .collectPartly _ p
-  | .moveLocal _ p | .extend _ p _ | .abandon _ p | .map _ p | .unmap _ p | .reclaim _ p
-  | .unown _ p | .push _ p _ | .use _ p _ | .handoff _ _ p _ | .find _ p | .claim _ p
-  | .rearm _ p => p
-
 /-- Which steps of the page protocol a heap's state allows. Page
 initialisation goes through `HAct.init`. An OS page is never put in an
 abandoned bitmap (`_mi_arenas_page_abandon`). While a heap is deleted, only
@@ -89,7 +75,7 @@ abandoned bitmap or to free an empty page. The program may still use the
 heap's blocks unless the heap is destroyed. -/
 def allowed (s : HState) (a : Act) : Bool :=
   match a with
-  | .init _ _ => false
+  | .init _ _ _ _ _ => false
   | .map _ p => !s.os p && allowedHeap s a
   | _ => allowedHeap s a
 where
@@ -126,8 +112,9 @@ inductive HAct
   /-- A step of the page protocol, if the heap allows it. -/
   | core (a : Act)
   /-- Thread `t` allocates page `p` for its theap of live heap `h`, from an
-  arena or (`os`) straight from the OS. -/
-  | init (t : Tid) (p : PageId) (h : HeapId) (os : Bool)
+  arena or (`os`) straight from the OS, on slices `st .. st+n-1` with blocks
+  of `bs` bytes. -/
+  | init (t : Tid) (p : PageId) (h : HeapId) (os : Bool) (st n bs : Nat)
   /-- `mi_heap_delete` (`destroy = false`) or `mi_heap_destroy` begins, and
   frees the heap's theaps. -/
   | delStart (d : Tid) (h : HeapId) (destroy : Bool)
@@ -156,9 +143,9 @@ def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
     if allowed s a then
       (step c ord s.toState a).map fun o => ⟨s.withCore o.s, o.race⟩
     else none
-  | .init t p h os =>
+  | .init t p h os st n bs =>
     if s.heap h = .live ∧ p < c.pages then
-      (step c ord s.toState (.init t p)).map fun o =>
+      (step c ord s.toState (.init t p st n bs)).map fun o =>
         ⟨{ s.withCore o.s with heapOf := upd s.heapOf p h, os := upd s.os p os }, o.race⟩
     else none
   | .delStart d h destroy =>
@@ -186,13 +173,15 @@ def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
     else none
   | .delDestroy d p =>
     if s.heap (s.heapOf p) = .deleting d true ∧ s.holder p = some d ∧ s.mode p = .abandoned then
+      let js := sliceRange (s.area p).1 (s.area p).2
       let o : Out := (⟨s.toState, false⟩ : Out).touchAll d [.fields p, .hdr p]
-      let o := o.rmwArena (ord .pageFree) d p
+      let o := o.rmwSlices (ord .pageFree) d js
       some ⟨s.withCore { o.s with
         mode := upd o.s.mode p .dead
         holder := upd o.s.holder p none
         user := upd o.s.user p (fun _ => none)
-        anchor := upd o.s.anchor d (upd (o.s.anchor d) p none) }, o.race⟩
+        anchor := upd o.s.anchor d (upd (o.s.anchor d) p none)
+        sliceOwner := fun j => if j ∈ js then none else o.s.sliceOwner j }, o.race⟩
     else none
   | .delFinish d h =>
     match s.heap h with

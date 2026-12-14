@@ -13,8 +13,8 @@ before taking the step; the proofs rely on it.
 
 | Act | Guard | mimalloc 3.3.2 | rimalloc |
 |---|---|---|---|
-| `init` | slices claimed from the arena | `_mi_arenas_page_alloc`, `mi_page_init`, `_mi_page_map_register` | `src/allocator/arena.rs` (`_mi_arenas_page_alloc`), `src/allocator/page_map.rs` |
-| `release` | holder; not mapped; `used == 0` | `_mi_arenas_page_free`, `_mi_page_map_unregister` | `src/allocator/arena.rs` (`_mi_arenas_page_free`), `src/allocator/page_map.rs` |
+| `init` | a run of free slices; a page id never used | `_mi_arenas_page_alloc` → `mi_bbitmap_try_find_and_clearN` (acquire), `mi_page_init`, `_mi_page_map_register` | `src/allocator/arena.rs` (`_mi_arenas_page_alloc`, `mi_arena_try_alloc_at`), `src/allocator/page_map.rs` |
+| `release` | holder; not mapped; `used == 0` | `_mi_arenas_page_free`, `_mi_page_map_unregister`, then `mi_bbitmap_setN` on its slices (release) | `src/allocator/arena.rs` (`_mi_arenas_page_free`), `src/allocator/page_map.rs` |
 | `alloc` | holder | `_mi_page_malloc` (`alloc.c`) | `src/allocator/alloc.rs` (`_mi_page_malloc_zero_typed`) |
 | `freeLocal` | holder frees a block it uses | `mi_free_block_local` (`free.c`) | `src/allocator/free.rs` |
 | `push` | the program holds the block | `mi_free_block_mt` CAS: always sets the owned bit; takes the page if the bit was clear | `src/allocator/free.rs` (`mi_free_block_mt`), `AtomicThreadFree::try_push` |
@@ -37,8 +37,29 @@ before taking the step; the proofs rely on it.
 - **`unown` needs `tf.length < used`.** In other words, at least one block must
   still be allocated outside the thread-free list. Otherwise no future free
   takes the page and it is stranded (`notStranded`). The C code ensures this
-  by collecting until the list is empty or the page is all free. In the
-  partial-collect path it does so by collecting fully when `used == 1`.
+  with the unown CAS itself. `mi_abandoned_page_unown` only releases with an
+  empty list after collecting, and `mi_abandoned_page_unown_from_free` expects
+  exactly `(mt_free, owned)` (`free.c:278`): if any block was pushed on top, the
+  CAS fails and the loop collects fully first. (Collecting fully when
+  `used == 1` in `_mi_page_free_collect_partly` is a separate shortcut.) The
+  Rust code passes the same expected word (`collect_after_remote_free` →
+  `release_abandoned_ownership`). A change that reloads the head before that
+  CAS would strand pages.
+- **Two relaxed loads decide safety, and the model does not check them.**
+  The model uses ghost state for both:
+  - `mi_free_ex` takes the local, non-atomic free path when a relaxed load of
+    `xthread_id` equals the current thread's id (`free.c:185`). That is
+    sound because only the thread that last wrote its own id into the word can
+    read it back, and every other change to the word is an atomic
+    read-modify-write.
+  - `_mi_arenas_page_unabandon` clears the bitmap bit only if a relaxed load
+    says the page is abandoned-mapped (`arena.c:1199`). That is sound because
+    the flag is set before the bit, by the holder, and changed only by the
+    holder.
+
+  Keep `xthread_id` updates atomic (`mi_page_set_theap` is a CAS, because
+  `mi_page_set_has_interior_pointers` may run on another thread). Never cache
+  the thread id or the mapped flag in a plain field.
 - **A claimed page is never unowned.** It must be reclaimed or released
   (`unown` excludes `claimed`). Unowning it would leave a page flagged as mapped
   that is in no bitmap, and the next `unmap` would wait forever (`waitEnds`).
@@ -99,19 +120,25 @@ Each transition was compared against the C and the Rust code.
   that the entry's write happens before a free of a block of the page, which
   the block's hand-off already gives (`userView`: `hdr`), so a relaxed store
   would also be enough.
-- No divergence from the modelled protocol was found.
+- **One divergence, and rimalloc is better.** On a failed claim, C sets
+  only the chunk bit again (`bitmap.c:1327-1328`), not the summary bit in the
+  bitmap's chunkmap. A concurrent `mi_bitmap_chunkmap_try_clear` can then hide
+  a mapped page from allocation searches. That affects memory reuse, not
+  safety. rimalloc restores both (`src/internal/bitmap.rs:791-794`). The
+  model's `find` ignores the chunkmap.
+- Otherwise no divergence from the modelled protocol was found.
 
 ## Heaps (`Model/Heap.lean`)
 
 | HAct | Guard | mimalloc 3.3.2 | rimalloc |
 |---|---|---|---|
-| `init` | the heap is live | `_mi_arenas_page_alloc` for a theap of that heap | `src/allocator/arena.rs` |
+| `init` | the heap is live; `os` marks a page straight from the OS | `_mi_arenas_page_alloc` for a theap of that heap | `src/allocator/arena.rs` |
 | `delStart` | heap quiescent; earlier work handed over | `mi_heap_delete` / `mi_heap_destroy` → `mi_heap_free_theaps` (`heap.c`) | `src/allocator/heap.rs` |
-| `delClaim` | page of the heap, not yet claimed by the walk | `mi_heap_delete_page`: `mi_page_claim_ownership` (result ignored), then `mi_page_set_theap(page, NULL)` for theap pages | `src/allocator/arena/heap_pages.rs` (`mi_heap_delete_page`) |
+| `delClaim` | arena page of the heap, not yet claimed by the walk (a page in the deleting thread's own theap included) | `mi_heap_delete_page`: `mi_page_claim_ownership` (result ignored), then `mi_page_set_theap(page, NULL)` for theap pages | `src/allocator/arena/heap_pages.rs` (`mi_heap_delete_page`) |
 | core `unmap`, `release` | the walk holds the page | `_mi_arenas_page_unabandon`; `_mi_arenas_page_free` when `used == 0` | same |
 | `delMove` | delete; held, abandoned, unmapped | `page->heap = heap_target` and the `pages` bitmaps; then `_mi_arenas_page_abandon` in the target (core `map`, `unown`) | same |
 | `delDestroy` | destroy; held, abandoned, unmapped | `page->used = 0; _mi_arenas_page_free` | same |
-| `delFinish` | no live page left in the heap | `mi_heap_free` | `src/allocator/heap.rs` |
+| `delFinish` | no live arena page left in the heap | `mi_heap_free` | `src/allocator/heap.rs` |
 
 While a heap is being deleted, `allowed` lets only the deleting thread act on
 its pages, and only with `unmap` and `release`. The program may use the
@@ -127,8 +154,14 @@ heap's blocks during a delete, but not during a destroy.
 | … including remote frees | a remote free takes the owned bit of an unowned abandoned page; the walk's claim then fails |
 | no allocation in the heap during the walk | extending or allocating in a page races with the walk |
 | quiescent at the start | a page held mid-abandon makes the walk's claim fail |
+| no live OS page | the walk never visits it, and it is left live in the freed heap |
 | earlier work handed over | the walk races with the theap owner's earlier writes to page fields |
-| no use of blocks while destroying | the freed page's slices are reused while the program still writes a block |
+| no use of blocks while destroying | the freed slices no longer carry every access to the page, so the next page there would race |
+
+The explorer also checks that the walk can always finish. Before this was
+fixed, the walk refused pages the deleting thread already held, so a thread
+could not delete a heap it had allocated in. `delete_progress` now proves
+that the walk can always take a step.
 
 ### Review findings
 
@@ -147,9 +180,23 @@ heap's blocks during a delete, but not during a destroy.
   `src/allocator/heap.rs` ("no … other heap use") should say explicitly
   that this includes freeing the heap's blocks, from any thread.
   `mi_heap_destroy` needs the same, plus no use of the blocks afterwards.
-- **The safe API meets the precondition.** `Heap` is `!Send` and `!Sync`,
-  and its allocations borrow it. So `Heap::drop` runs on the only thread
-  that used the heap, after every allocation from it is gone.
+- **The safe API meets the precondition.** `Heap`, `HeapRef` and their
+  allocations are `!Send` and `!Sync`, and the allocations borrow the heap.
+  So `Heap::drop` (a delete) runs on the only thread that used the heap,
+  after every allocation from it is freed or forgotten. A forgotten
+  allocation (`mem::forget` is safe) is a leak, not a race. If the forgotten
+  allocation lives on an OS page (alignment above 64 KiB), it breaks the
+  "no live OS page" part of the precondition (README).
+- **OS pages are not walked, in C or in rimalloc.** OS pages never enter a
+  heap's `pages` bitmap, and the abandoned-OS list is kept only with
+  `visit_abandoned`, which is off by default (`options.c:153-157`,
+  `arena.c:1147`). The heap is freed with such a page still live. In C, a later
+  local free can then reach the freed theap and heap. When `visit_abandoned` is
+  on and the walk does reach an OS page with blocks still in use, there are
+  two failure modes:
+  - C dereferences a null arena (`arena.c:2336`).
+  - rimalloc's `PageArenaMembership::from_page` returns `None` and the walk
+    stops (`heap_pages.rs:351`). This is a second "stop the walk" path.
 - **Freed theaps keep stale page pointers.** The C walk notes "yikes.. better
   not to try to access this from a thread later on": a freed theap's queues
   still point at moved pages. The model assumes a thread never uses a freed
@@ -172,7 +219,11 @@ the page, in one of three ways:
 The explorer's "remote frees" and "quiescent at the start" traces reach
 exactly this state.
 
-**mimalloc carries on.** The walk and T both hold the page:
+**mimalloc carries on, and can hang.** If T claimed the page from the
+bitmap, T left the bit clear and the page flagged as mapped until it
+reclaims it (`arena.c:635-638`). The walk's unabandon then waits in
+`mi_bitmap_clear_once_set` for a bit nobody will set, and the walk spins
+forever. Otherwise, the walk and T both hold the page:
 
 - Both write the page's fields (free lists, `used`, queue links): a data race.
 - Both may free the page. The walk frees it on a stale `used == 0` or moves
@@ -186,12 +237,17 @@ exactly this state.
 - T reads `page->heap` to reclaim or re-abandon the page while that heap is
   being freed.
 
-The damage is confined to one page, but it is silent. The `mi_page_is_owned`
-assertion after the claim passes, because the bit is set either way. The
-rest of the walk is unaffected.
+Where the walk does not hang, the damage is confined to one page, but it is
+silent. The `mi_page_is_owned` assertion after the claim passes, because the
+bit is set either way.
 
-**rimalloc stops the walk.** The contested page is left to T, so there is
-no race on that page. But returning `false` ends the whole traversal: the
+**rimalloc stops the walk, if it sees the failure.** rimalloc reads
+`mi_page_is_abandoned` *before* it claims (`heap_pages.rs:295-303`). If T has
+already reclaimed the page into its theap, the walk takes the theap branch:
+it ignores the claim result and calls `set_theap(NULL)`, then moves or frees a
+page T is using, exactly as C does. Only when the read comes before T's
+reclaim does rimalloc see the failed claim. In that case the contested page
+is left to T, so there is no race on that page. But returning `false` ends the whole traversal: the
 rest of this arena's bitmap, every later arena and the OS-abandoned list are
 all skipped. `mi_heap_delete_pages` discards the result (`let _ =`), and
 `mi_heap_delete` / `mi_heap_destroy` then free the heap anyway, including its
@@ -239,3 +295,16 @@ Possible changes. These are not made, and the second and third are not modelled:
   `mi_arena_try_purge_range` and `mi_arena_purge`
   (`src/internal/bitmap.rs`, `src/allocator/arena.rs`,
   `src/allocator/arena/purge.rs`).
+  - Real claims never cross a 512-bit chunk; the model allows any range,
+    which is a superset.
+  - The chunkmap is only a search hint, so it does not affect exclusivity.
+  - Every write to `slices_committed` is made by whoever holds the range in
+    `slices_free`. I checked `arena.c:253`, `292-293`, `1092`, `2036-2048` and
+    arena initialisation at `1573`. The lazy page commit (`page.c:669`) does not
+    touch the bitmap.
+- `Proofs/Slices.lean`: the page model's `init` and `release` are exactly
+  atomic claims and frees of slice runs, and `arena_refines` shows the
+  bit-by-bit claim of `Model/Arena.lean` implements those.
+- `Proofs/Reuse.lean`: whoever has seen a page's memory has seen every access
+  to the pages that held its slices before. Together with the slice
+  invariant, this covers reuse of freed slices by pages of any size.

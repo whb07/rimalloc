@@ -1598,6 +1598,27 @@ unsafe fn _mi_theap_free_typed(
             (None, None)
         };
 
+        // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are held here,
+        // excluding any concurrent `theaps_done` or `mi_heap_free_theaps_in`.
+        // If this thread heap still owns active pages (for example full
+        // singleton OS-backed pages retained in single-threaded mode, or any
+        // active pages during `mi_heap_delete`/`mi_heap_destroy`), abandon or
+        // free them BEFORE detaching `theap->heap` and releasing `theap` so no
+        // OS-backed page is orphaned with a dangling `page->theap` pointer.
+        if unsafe { !(*theap).heap.is_null() && (*theap).page_count > 0 } {
+            unsafe {
+                _mi_theap_collect_retired(theap, true);
+                let mut collect = mi_collect_t::MI_ABANDON;
+                let state = TheapPageVisitState {
+                    visitor: TheapPageVisitCallback::new(Some(mi_theap_page_collect)),
+                    arg1: core::ptr::addr_of_mut!(collect).cast(),
+                    arg2: core::ptr::null_mut(),
+                };
+                mi_theap_visit_pages_typed(theap_ptr, true, state);
+                crate::internal::mi_assert_internal!((*theap).page_count == 0);
+            }
+        }
+
         // SAFETY: the heap pointer field is live atomic-compatible storage. The
         // AcqRel exchange is the unique detach claim; null reports a prior detach.
         let heap = unsafe {

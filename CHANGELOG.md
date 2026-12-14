@@ -92,16 +92,17 @@ All notable changes to this repository should be recorded here.
 
 ### Safety
 
-- Document the safe API boundary, raw caller obligations, FFI unwind boundary,
-  callback obligations, and deferred safe heap/stats/options wrappers.
-- Add safe facade tests for `MiMalloc` global allocation, `Allocation`, raw
-  pointer escape hatches, and feature interactions.
+- Document the safe Rust API boundary, FFI unwind boundary, and `hooks::Platform`
+  safety obligations (`docs/rust-safety-model.md`, `docs/unsafe-audit.md`).
+- Guarantee zero-dereference safe `Rimalloc::owns` and `Heap::owns` checks,
+  safe OS-backed page migration on `Heap::abandon`, and initialized/checked
+  `Config::reserve_os_memory`.
 
 ### ABI
 
-- Preserve mimalloc-compatible dynamic C ABI symbols and public C layouts.
-- Classify the raw Rust facade separately from the dynamic C ABI; raw Rust path
-  cleanup is not a C ABI symbol removal.
+- Keep the default Rust `rlib` at 0 unmangled C exports and seal `rimalloc-capi`
+  behind the 14-symbol `rimalloc_*` C API (`include/rimalloc.h`), with explicit
+  libc/C++ interposition opt-in under `--features interpose`.
 - Mark static archive artifacts preview-only until the static symbol contract,
   collision behavior, and checked static manifests are completed.
 
@@ -111,8 +112,6 @@ All notable changes to this repository should be recorded here.
   persistent remote-free topologies, explicit public/raw facade labels,
   fresh-process resource records, provenance manifests, and a reviewed
   artifact-aware median/p95 baseline.
-- No allocator hotpath behavior is intentionally changed by the safe API/raw
-  facade split.
 - Benchmark and profiling policy is documented in `docs/performance.md`.
 - Release notes must attach or link a performance summary covering geomean
   Rust/C ratios, hot-path deltas, noisy watch items, release-blocking
@@ -120,5 +119,6 @@ All notable changes to this repository should be recorded here.
 
 ### Documentation
 
-- Add `docs/abi.md`, `docs/api-inventory.md`, `docs/rust-safety-model.md`, and
-  `docs/unsafe-audit.md` coverage for the safe API/raw facade split.
+- Update `docs/abi.md`, `docs/api-inventory.md`, `docs/ffi-linking.md`,
+  `docs/c-mimalloc-migration.md`, `docs/rust-safety-model.md`, and
+  `docs/unsafe-audit.md` for the five-type Rust API and 14-symbol C API.

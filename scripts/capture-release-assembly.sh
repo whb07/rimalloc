@@ -61,7 +61,7 @@ resolve_symbol_range() {
         next
       }
 
-      if (!found && (name == symbol || name ~ ("::" symbol "$"))) {
+      if (!found && (name == symbol || name == ("_" symbol) || name ~ ("::" symbol "(::h[[:xdigit:]]+)?$"))) {
         start = addr
         found = 1
       }
@@ -107,9 +107,8 @@ capture_symbol() {
   printf 'captured %s -> %s\n' "$symbol" "$out_file"
 }
 
-capture_symbol mi_malloc
-capture_symbol mi_malloc_small
-capture_symbol mi_free
+capture_symbol rimalloc_alloc
+capture_symbol rimalloc_free
 capture_symbol mi_route_free
 capture_symbol mi_route_free mi_free_block_local \
   'mi_free_block_local is inlined into this emitted caller'

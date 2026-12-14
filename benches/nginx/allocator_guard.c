@@ -22,7 +22,8 @@ __attribute__((constructor)) static void check(void) {
     }
     void* p=malloc(64); if (!p) _exit(121);
     memset(p,0x5a,64); p=realloc(p,128); if (!p || ((unsigned char*)p)[0]!=0x5a) _exit(121);
-    bool (*owned)(const void*) = (bool(*)(const void*))dlsym(RTLD_DEFAULT,"mi_check_owned");
+    bool (*owned)(const void*) = (bool(*)(const void*))dlsym(RTLD_DEFAULT,"rimalloc_owns");
+    if (!owned) owned = (bool(*)(const void*))dlsym(RTLD_DEFAULT,"mi_check_owned");
     if (owned && !owned(p)) _exit(121);
     free(p); p=NULL;
     if(posix_memalign(&p,64,128) || !p || ((size_t)p % 64) || malloc_usable_size(p)<128) _exit(121);

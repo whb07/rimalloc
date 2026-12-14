@@ -216,7 +216,9 @@ pub(crate) use counters::{
     __mi_stat_decrease_mt, __mi_stat_increase, __mi_stat_increase_mt, _mi_stats_merge_into,
 };
 use counters::{mi_stats_add, mi_stats_copy};
-pub use counters::{mi_stats_header_init, mi_stats_init};
+pub use counters::mi_stats_header_init;
+#[cfg(feature = "bench-diagnostics")]
+pub(crate) use counters::mi_stats_init;
 pub(crate) use process::{_mi_clock_end, _mi_clock_now, _mi_clock_start, _mi_stats_init};
 use render::_mi_stats_print;
 
@@ -700,6 +702,149 @@ pub unsafe extern "C" fn mi_stats_get(stats: *mut mi_stats_t) -> bool {
     // SAFETY: the current subprocess, heap registry, and exclusive destination satisfy the delegated
     // synchronous snapshot contract.
     unsafe { mi_subproc_stats_get(mi_subproc_current(), stats) }
+}
+
+/// Lightweight scalar summary of process-wide allocator statistics.
+///
+/// Captures only the 8 scalar fields surfaced by [`crate::Stats`] and C
+/// `rimalloc_stats`, avoiding 4 KiB stack allocation, double zeroing,
+/// thread initialization side effects, and 500+ bin histogram atomic RMWs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MiStatsSummary {
+    pub(crate) reserved_current: i64,
+    pub(crate) reserved_peak: i64,
+    pub(crate) committed_current: i64,
+    pub(crate) committed_peak: i64,
+    pub(crate) pages_current: i64,
+    pub(crate) pages_abandoned_current: i64,
+    pub(crate) arena_count_total: i64,
+    pub(crate) threads_current: i64,
+}
+
+impl MiStatsSummary {
+    #[inline]
+    fn add_peak(cur: &mut i64, peak: &mut i64, src_cur: i64, src_peak: i64) {
+        let prev = *cur;
+        *cur = prev.wrapping_add(src_cur);
+        let candidate_peak = prev.wrapping_add(src_peak);
+        if candidate_peak > *peak {
+            *peak = candidate_peak;
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        Self::add_peak(
+            &mut self.reserved_current,
+            &mut self.reserved_peak,
+            other.reserved_current,
+            other.reserved_peak,
+        );
+        Self::add_peak(
+            &mut self.committed_current,
+            &mut self.committed_peak,
+            other.committed_current,
+            other.committed_peak,
+        );
+        self.pages_current = self.pages_current.wrapping_add(other.pages_current);
+        self.pages_abandoned_current = self
+            .pages_abandoned_current
+            .wrapping_add(other.pages_abandoned_current);
+        self.arena_count_total = self.arena_count_total.wrapping_add(other.arena_count_total);
+        self.threads_current = self.threads_current.wrapping_add(other.threads_current);
+    }
+
+    #[inline]
+    unsafe fn load_i64_relaxed(ptr: *const i64) -> i64 {
+        unsafe {
+            crate::atomic::mi_atomic_loadi64_explicit(
+                ptr,
+                crate::atomic::mi_memory_order_e::mi_memory_order_relaxed,
+            )
+        }
+    }
+
+    #[inline]
+    unsafe fn snapshot_from(src: *const mi_stats_t) -> Self {
+        unsafe {
+            Self {
+                reserved_current: Self::load_i64_relaxed(ptr::addr_of!((*src).reserved.current)),
+                reserved_peak: Self::load_i64_relaxed(ptr::addr_of!((*src).reserved.peak)),
+                committed_current: Self::load_i64_relaxed(ptr::addr_of!((*src).committed.current)),
+                committed_peak: Self::load_i64_relaxed(ptr::addr_of!((*src).committed.peak)),
+                pages_current: Self::load_i64_relaxed(ptr::addr_of!((*src).pages.current)),
+                pages_abandoned_current: Self::load_i64_relaxed(ptr::addr_of!(
+                    (*src).pages_abandoned.current
+                )),
+                arena_count_total: Self::load_i64_relaxed(ptr::addr_of!((*src).arena_count.total)),
+                threads_current: Self::load_i64_relaxed(ptr::addr_of!((*src).threads.current)),
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn local_from(src: *const mi_stats_t) -> Self {
+        unsafe {
+            Self {
+                reserved_current: (*src).reserved.current,
+                reserved_peak: (*src).reserved.peak,
+                committed_current: (*src).committed.current,
+                committed_peak: (*src).committed.peak,
+                pages_current: (*src).pages.current,
+                pages_abandoned_current: (*src).pages_abandoned.current,
+                arena_count_total: (*src).arena_count.total,
+                threads_current: (*src).threads.current,
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn mi_heap_summary_visitor(heap: *mut mi_heap_t, arg: *mut c_void) -> bool {
+    if heap.is_null() || arg.is_null() {
+        return true;
+    }
+    let summary = unsafe { &mut *arg.cast::<MiStatsSummary>() };
+    let heap_stats = unsafe { ptr::addr_of!((*heap.cast::<MiHeapStatsPrefix>()).stats) };
+    // SAFETY: `heap` is kept live by `mi_subproc_visit_heaps`; counters are read atomically.
+    summary.merge(unsafe { MiStatsSummary::snapshot_from(heap_stats) });
+    // Non-destructively include any unflushed current-thread local stats ONLY if
+    // the calling thread is already initialized (never trigger `mi_thread_init`).
+    if unsafe { crate::allocator::init::_mi_thread_is_initialized() } {
+        let theap = unsafe { _mi_heap_theap_peek(heap.cast_const()) };
+        if unsafe { mi_theap_is_initialized(theap) } {
+            let theap_stats = unsafe { ptr::addr_of!((*theap).stats) };
+            // SAFETY: `theap` belongs exclusively to the calling thread.
+            summary.merge(unsafe { MiStatsSummary::local_from(theap_stats) });
+        }
+    }
+    true
+}
+
+/// Captures a lightweight scalar summary of the current subprocess's allocator
+/// statistics without initializing a thread heap or scanning bin histograms.
+pub(crate) fn mi_stats_summary_get() -> Option<MiStatsSummary> {
+    let subproc_id = mi_subproc_current();
+    let subproc = subproc_id.as_ptr::<MiSubprocStatsPrefix>();
+    if subproc.is_null() {
+        return None;
+    }
+    // SAFETY: `subproc` is the live current subprocess; its stats fields use the
+    // atomic statistics protocol and `mi_subproc_visit_heaps` ensures main_init().
+    let mut summary = unsafe { MiStatsSummary::snapshot_from(ptr::addr_of!((*subproc).stats)) };
+    unsafe {
+        mi_subproc_visit_heaps(
+            subproc_id,
+            Some(mi_heap_summary_visitor as mi_heap_visit_fun),
+            ptr::addr_of_mut!(summary).cast(),
+        );
+    }
+    if summary.reserved_peak < summary.reserved_current {
+        summary.reserved_peak = summary.reserved_current;
+    }
+    if summary.committed_peak < summary.committed_current {
+        summary.committed_peak = summary.committed_current;
+    }
+    Some(summary)
 }
 
 /// # Safety

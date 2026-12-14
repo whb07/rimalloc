@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 
 typedef struct {
@@ -19,9 +20,7 @@ typedef struct {
   size_t page_faults;
 } process_snapshot_t;
 
-typedef void (*mi_process_info_fn)(size_t *, size_t *, size_t *, size_t *,
-                                   size_t *, size_t *, size_t *, size_t *);
-typedef bool (*mi_check_owned_fn)(const void *);
+typedef bool (*owns_fn)(const void *);
 
 typedef struct {
   pthread_mutex_t mutex;
@@ -49,11 +48,44 @@ static size_t env_size(const char *name, size_t fallback) {
   return (size_t)value;
 }
 
-static process_snapshot_t snapshot(mi_process_info_fn process_info) {
+static int parse_kib_field(const char *line, const char *key, size_t key_len,
+                           size_t *out) {
+  if (strncmp(line, key, key_len) != 0) return 0;
+  unsigned long long kib = 0;
+  if (sscanf(line + key_len, " %llu", &kib) == 1) {
+    *out = (size_t)kib * 1024u;
+  }
+  return 1;
+}
+
+static process_snapshot_t snapshot(void) {
   process_snapshot_t result = {0};
-  process_info(NULL, NULL, NULL, &result.rss_current, &result.rss_peak,
-               &result.commit_current, &result.commit_peak,
-               &result.page_faults);
+  struct rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#ifdef __APPLE__
+    result.rss_peak = (size_t)usage.ru_maxrss;
+#else
+    result.rss_peak = (size_t)usage.ru_maxrss * 1024u;
+#endif
+    result.page_faults = (size_t)(usage.ru_minflt + usage.ru_majflt);
+  }
+  size_t rss = 0, hwm = 0, data = 0, peak = 0;
+  FILE *f = fopen("/proc/self/status", "r");
+  if (f != NULL) {
+    char line[256];
+    int found = 0;
+    while (found < 4 && fgets(line, sizeof(line), f) != NULL) {
+      found += parse_kib_field(line, "VmRSS:", 6, &rss) ||
+               parse_kib_field(line, "VmHWM:", 6, &hwm) ||
+               parse_kib_field(line, "VmData:", 7, &data) ||
+               parse_kib_field(line, "VmPeak:", 7, &peak);
+    }
+    fclose(f);
+  }
+  result.rss_current = rss ? rss : result.rss_peak;
+  if (hwm) result.rss_peak = hwm;
+  result.commit_current = data ? data : result.rss_current;
+  result.commit_peak = peak ? peak : result.rss_peak;
   return result;
 }
 
@@ -160,18 +192,13 @@ int main(void) {
     fputs("missing or invalid probe configuration\n", stderr);
     return 2;
   }
-  dlerror();
-  mi_process_info_fn process_info =
-      (mi_process_info_fn)dlsym(RTLD_DEFAULT, "mi_process_info");
-  if (dlerror() != NULL || process_info == NULL) {
-    fputs("preloaded allocator does not export mi_process_info\n", stderr);
-    return 2;
+  owns_fn check_owned = (owns_fn)dlsym(RTLD_DEFAULT, "rimalloc_owns");
+  if (check_owned == NULL) {
+    check_owned = (owns_fn)dlsym(RTLD_DEFAULT, "mi_check_owned");
   }
-  dlerror();
-  mi_check_owned_fn check_owned =
-      (mi_check_owned_fn)dlsym(RTLD_DEFAULT, "mi_check_owned");
-  if (dlerror() != NULL || check_owned == NULL) {
-    fputs("preloaded allocator does not export mi_check_owned\n", stderr);
+  if (check_owned == NULL) {
+    fputs("preloaded allocator does not export rimalloc_owns or mi_check_owned\n",
+          stderr);
     return 2;
   }
   void *ownership_probe = NULL;
@@ -197,7 +224,7 @@ int main(void) {
   int remote = strcmp(scenario, "remote_free_1x1") == 0;
   if (remote && pthread_create(&owner, NULL, remote_owner, &fixture) != 0) return 2;
 
-  process_snapshot_t start = snapshot(process_info);
+  process_snapshot_t start = snapshot();
   uint64_t started = monotonic_ns();
   size_t logical_peak;
   if (strcmp(scenario, "alloc_free") == 0) {
@@ -209,7 +236,7 @@ int main(void) {
     return 2;
   }
   uint64_t wall_ns = monotonic_ns() - started;
-  process_snapshot_t end = snapshot(process_info);
+  process_snapshot_t end = snapshot();
 
   if (remote) {
     pthread_mutex_lock(&fixture.mutex);

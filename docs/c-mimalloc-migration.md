@@ -35,12 +35,16 @@ cargo build -p rimalloc-capi --release --features interpose
 
 | C mimalloc call | `include/rimalloc.h` (`rimalloc-capi`) |
 | --- | --- |
-| `mi_malloc` / `mi_calloc` / `mi_realloc` / `mi_free` | `rimalloc_malloc` / `rimalloc_calloc` / `rimalloc_realloc` / `rimalloc_free` |
-| `mi_malloc_aligned` | `rimalloc_aligned_alloc` |
-| `mi_usable_size` / `mi_is_in_heap_region` | `rimalloc_usable_size` / `rimalloc_owns` |
-| `mi_collect` | `rimalloc_collect` |
-| `mi_heap_new` / `mi_heap_destroy` / `mi_heap_malloc` / `mi_heap_malloc_aligned` | `rimalloc_heap_new` / `rimalloc_heap_destroy` / `rimalloc_heap_alloc` / `rimalloc_heap_alloc_aligned` |
-| `mi_stats_get` / `mi_version` | `rimalloc_stats_get` / `rimalloc_version` |
+| `mi_malloc(n)` / `mi_malloc_aligned(n, a)` | `rimalloc_alloc(n, 0)` / `rimalloc_alloc(n, a)` |
+| `mi_zalloc(n)` / `mi_zalloc_aligned(n, a)` | `rimalloc_zalloc(n, 0)` / `rimalloc_zalloc(n, a)` |
+| `mi_realloc(p, n)` / `mi_realloc_aligned(p, n, a)` | `rimalloc_realloc(p, n, 0)` / `rimalloc_realloc(p, n, a)` |
+| `mi_free(p)` / `mi_free_size_aligned(p, n, a)` | `rimalloc_free(p)` / `rimalloc_free_sized(p, n, a)` |
+| `mi_usable_size(p)` / `mi_check_owned(p)` | `rimalloc_usable_size(p)` / `rimalloc_owns(p)` |
+| `mi_collect(force)` / `mi_stats_get(...)` | `rimalloc_collect(force)` / `rimalloc_stats(&out)` |
+| `mi_heap_new()` / `mi_heap_destroy(h)` | `rimalloc_heap_new()` / `rimalloc_heap_destroy(h)` |
+| `mi_heap_malloc(h, n)` / `mi_heap_malloc_aligned(h, n, a)` | `rimalloc_heap_alloc(h, n, 0)` / `rimalloc_heap_alloc(h, n, a)` |
+| `mi_heap_zalloc(h, n)` / `mi_heap_zalloc_aligned(h, n, a)` | `rimalloc_heap_zalloc(h, n, 0)` / `rimalloc_heap_zalloc(h, n, a)` |
+| `mi_heap_realloc(h, p, n)` / `mi_heap_realloc_aligned(h, p, n, a)` | `rimalloc_heap_realloc(h, p, n, 0)` / `rimalloc_heap_realloc(h, p, n, a)` |
 
 For drop-in replacement of standard `malloc`/`free` and C++ `new`/`delete`
 without code changes, use the `interpose` artifact with `LD_PRELOAD` (Linux) or

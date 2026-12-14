@@ -26,6 +26,7 @@ secure = ["allocator/secure"]
 guarded = ["allocator/guarded"]
 track-valgrind = ["allocator/track-valgrind"]
 track-asan = ["allocator/track-asan"]
+bench-diagnostics = ["allocator/bench-diagnostics"]
 
 [dependencies]
-allocator = { package = "rimalloc", path = "..", default-features = false }
+allocator = { package = "rimalloc", path = "..", default-features = false, features = ["c-abi"] }

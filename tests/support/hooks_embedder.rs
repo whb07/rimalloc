@@ -107,6 +107,32 @@ pub fn os_free(ptr: NonNull<u8>, size: usize) {
     unsafe { libc::munmap(ptr.as_ptr().cast(), size.next_multiple_of(page_size())) };
 }
 
+/// Maps `len` bytes at a hinted slot inside `[base, base + slots * step)`.
+pub fn map_in_span(base: usize, step: usize, slots: usize, len: usize) -> NonNull<u8> {
+    for slot in 0..slots {
+        let hint = base + slot * step;
+        // SAFETY: anonymous private mapping at a hinted address without
+        // `MAP_FIXED`, so the kernel never replaces an existing mapping.
+        let p = unsafe {
+            libc::mmap(
+                ptr::with_exposed_provenance_mut(hint),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED, "mmap failed");
+        if p as usize == hint {
+            return NonNull::new(p.cast()).expect("non-null mmap");
+        }
+        // SAFETY: freeing the mapping just created outside the requested slot.
+        unsafe { libc::munmap(p, len) };
+    }
+    panic!("host could not map memory inside the configured address span");
+}
+
 pub fn page_size() -> usize {
     // SAFETY: `sysconf` takes a scalar query identifier.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }

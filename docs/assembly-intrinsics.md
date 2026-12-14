@@ -81,10 +81,10 @@ move.
 Relevant local checks are:
 
 ```sh
-scripts/check-abi-symbols.sh
-scripts/check-layout.sh
+scripts/check-symbols.py
+scripts/check-strict-types.py
 cargo test --workspace --all-targets --all-features
 ```
 
-The ABI and layout checks inspect built artifacts. Targeted unit and integration
-tests exercise the fallback and feature-gated paths.
+The symbol check inspects built `rlib` and `rimalloc-capi` artifacts. Targeted
+unit and integration tests exercise the fallback and feature-gated paths.

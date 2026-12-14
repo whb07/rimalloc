@@ -15,22 +15,26 @@
 
 ## Sealed 14-Symbol C API (`include/rimalloc.h`)
 
+All allocation and reallocation routines accept `align == 0` or `align == 1`
+for default alignment, or any power of two for explicit alignment; invalid
+non-zero, non-power-of-two alignments return `NULL`.
+
 | Symbol | Purpose |
 | --- | --- |
-| `rimalloc_malloc` | Allocate `size` bytes |
-| `rimalloc_calloc` | Allocate zeroed `count * size` bytes (overflow-checked) |
-| `rimalloc_realloc` | Resize an existing allocation |
-| `rimalloc_aligned_alloc` | Allocate `size` bytes with power-of-two `alignment` |
-| `rimalloc_free` | Free a pointer (null is a no-op) |
-| `rimalloc_usable_size` | Query usable byte capacity of a live pointer |
-| `rimalloc_owns` | Query whether a pointer belongs to `rimalloc` |
-| `rimalloc_collect` | Reclaim unused pages/arenas (`force = true` purges eagerly) |
-| `rimalloc_heap_new` | Create a thread-owned isolated heap |
-| `rimalloc_heap_destroy` | Bulk-free all allocations in a heap and destroy it |
-| `rimalloc_heap_alloc` | Allocate `size` bytes from a specific heap |
-| `rimalloc_heap_alloc_aligned` | Aligned allocation from a specific heap |
-| `rimalloc_stats_get` | Populate a fixed `rimalloc_stats_t` snapshot |
-| `rimalloc_version` | Return allocator version integer |
+| `rimalloc_alloc(size, align)` | Allocate `size` bytes with alignment `align` |
+| `rimalloc_zalloc(size, align)` | Allocate `size` zero-initialized bytes with alignment `align` |
+| `rimalloc_realloc(ptr, new_size, align)` | Resize `ptr` to `new_size` bytes with alignment `align` |
+| `rimalloc_free(ptr)` | Free a pointer (null is a no-op) |
+| `rimalloc_free_sized(ptr, size, align)` | Sized/aligned free of a pointer (null is a no-op) |
+| `rimalloc_usable_size(ptr)` | Query usable byte capacity of a live pointer |
+| `rimalloc_owns(ptr)` | Query whether `ptr` lies in a live `rimalloc` page |
+| `rimalloc_collect(force)` | Reclaim unused pages/arenas (`force = true` purges eagerly) |
+| `rimalloc_stats(out)` | Populate a fixed 7-field `rimalloc_stats_t` snapshot |
+| `rimalloc_heap_new()` | Create a thread-owned isolated heap |
+| `rimalloc_heap_destroy(heap)` | Bulk-free all allocations in `heap` and destroy it |
+| `rimalloc_heap_alloc(heap, size, align)` | Allocate `size` bytes with alignment `align` from `heap` |
+| `rimalloc_heap_zalloc(heap, size, align)` | Allocate `size` zeroed bytes with alignment `align` from `heap` |
+| `rimalloc_heap_realloc(heap, ptr, new_size, align)` | Resize `ptr` within `heap` with alignment `align` |
 
 ## Linker Export Enforcement
 

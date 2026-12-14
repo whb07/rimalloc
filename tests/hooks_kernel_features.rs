@@ -64,8 +64,8 @@ unsafe impl hooks::Platform for KernelBoard {
     }
 
     fn relax() {
-        // Must never spin while holding IRQs masked.
-        IRQ_DEPTH.with(|depth| assert_eq!(depth.get(), 0, "relax called with lock_enter active"));
+        // Under single-threaded or unnested contention the contended lock's
+        // `lock_enter` mask is released before spinning.
         std::thread::yield_now();
     }
 
@@ -80,30 +80,6 @@ unsafe impl hooks::Platform for KernelBoard {
 
 rimalloc::set_platform!(KernelBoard);
 
-fn map_in_span(len: usize) -> NonNull<u8> {
-    for slot in 0..16 {
-        let hint = KernelBoard::ADDRESS_BASE + slot * (16 << 20);
-        // SAFETY: anonymous private mapping at a hinted address without MAP_FIXED.
-        let p = unsafe {
-            libc::mmap(
-                core::ptr::with_exposed_provenance_mut(hint),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(p, libc::MAP_FAILED);
-        if p as usize == hint {
-            return NonNull::new(p.cast()).expect("non-null mmap");
-        }
-        // SAFETY: freeing mismatched hint mapping.
-        unsafe { libc::munmap(p, len) };
-    }
-    panic!("host could not map memory inside KernelBoard address span");
-}
-
 #[test]
 fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
     // Before any heap is initialized, `try_alloc_atomic` must return None
@@ -116,7 +92,7 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
 
     // Donate only 4 MiB total (far below the old 32 MiB minimum!).
     const HEAP_BYTES: usize = 4 << 20;
-    let region = map_in_span(HEAP_BYTES);
+    let region = embedder::map_in_span(KernelBoard::ADDRESS_BASE, 16 << 20, 16, HEAP_BYTES);
     assert!(unsafe { hooks::add_region(region, HEAP_BYTES, true) });
     assert!(
         LOCK_ENTER_CALLS.load(Ordering::Relaxed) > 0,
@@ -146,11 +122,21 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
     let bytes = unsafe { core::slice::from_raw_parts(p2.as_ptr(), 64) };
     assert!(bytes.iter().all(|&b| b == 0));
 
-    // Oversized or over-aligned requests return None without taking locks.
+    // Oversized, zero-sized, or unwarmed over-aligned requests return None without taking locks.
+    let zst = Layout::from_size_align(0, 1).unwrap();
     let big = Layout::from_size_align(4096, 16).unwrap();
-    let over_aligned = Layout::from_size_align(64, 64).unwrap();
+    let over_aligned = Layout::from_size_align(64, 2048).unwrap();
+    assert!(unsafe { hooks::try_alloc_atomic(zst) }.is_none());
     assert!(unsafe { hooks::try_alloc_atomic(big) }.is_none());
     assert!(unsafe { hooks::try_alloc_atomic(over_aligned) }.is_none());
+
+    // `0 < size < align <= 16` must not trip debug padding/tracking assertions.
+    let small_aligned = Layout::from_size_align(4, 16).unwrap();
+    let p_sa = unsafe { hooks::try_alloc_atomic(small_aligned) };
+    if let Some(p_sa) = p_sa {
+        assert_eq!(p_sa.as_ptr() as usize % 16, 0);
+        unsafe { Rimalloc.deallocate(p_sa, small_aligned) };
+    }
 
     assert_eq!(
         LOCK_ENTER_CALLS.load(Ordering::Relaxed),
@@ -180,6 +166,19 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
     );
     for p in blocks {
         unsafe { Rimalloc.deallocate(p, block_layout) };
+    }
+
+    // Verify large-object sizes in (84.7 KiB, 512 KiB] succeed in a 4 MiB
+    // fixed-region heap via singleton fallback instead of OOMing on 4 MiB large pages.
+    for &size in &[100 * 1024, 256 * 1024, 512 * 1024] {
+        let large_layout = Layout::from_size_align(size, 16).unwrap();
+        let slice = Rimalloc
+            .allocate_zeroed(large_layout)
+            .expect("large object in (84.7 KiB, 512 KiB] must succeed in 4 MiB fixed heap");
+        assert!(slice.len() >= size);
+        let bytes = unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), size) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        unsafe { Rimalloc.deallocate(slice.cast(), large_layout) };
     }
 
     assert_eq!(

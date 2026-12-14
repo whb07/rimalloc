@@ -38,8 +38,9 @@ Key integration suites under `tests/`:
   `try_alloc_atomic`.
 - `scripts/check-no-std-consumer.sh`: builds and runs `tests/no_std_consumer/`
   linking `rimalloc` into a `#![no_std]` binary with its own panic handler.
-- `scripts/check-compile-matrix.py`: cross-compiles all 17 supported targets and
-  confirms unsupported targets fail with a single `compile_error!`.
+- `scripts/check-compile-matrix.py`: cross-compiles all 13 supported targets and
+  confirms all 4 unsupported targets (17 targets total) fail with a single
+  `compile_error!`.
 
 ## API, Symbol, and Layer Audits
 

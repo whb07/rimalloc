@@ -1,11 +1,13 @@
 //! Bare-metal AArch64 (`aarch64-unknown-none`) kernel test for `rimalloc` on
 //! QEMU's `virt` machine.
 //!
-//! Boots at EL1 with zero OS, enables FP/SIMD, zeros `.bss`, donates a 4 MiB
-//! RAM region to `rimalloc`, uses real hardware `DAIF` IRQ masking in
-//! `Platform::lock_enter`/`lock_exit`, exercises `alloc::{Box, Vec, String,
-//! BTreeMap}`, over-aligned allocations, and lock-free `try_alloc_atomic`, then
-//! exits QEMU cleanly via ARM64 semihosting.
+//! Boots at EL1 with zero OS, enables FP/SIMD and a minimal Stage-1 identity-
+//! mapped MMU (Normal Inner-Shareable WB-WA RAM so ARMv8 exclusive atomics
+//! `ldxr`/`stxr` are architecturally valid on real silicon), zeros `.bss`,
+//! donates a 4 MiB RAM region to `rimalloc`, uses real hardware `DAIF` IRQ
+//! masking in `Platform::lock_enter`/`lock_exit`, exercises `alloc::{Box, Vec,
+//! String, BTreeMap}`, over-aligned and large-object allocations, and lock-free
+//! `try_alloc_atomic`, then exits QEMU cleanly via ARM64 semihosting.
 
 #![no_std]
 #![no_main]
@@ -63,8 +65,16 @@ fn semihosting_exit(code: usize) -> ! {
 fn read_daif() -> usize {
     let daif: usize;
     // SAFETY: reading DAIF at EL1 is side-effect-free.
-    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack)) };
+    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
     daif
+}
+
+#[inline(always)]
+fn read_sctlr_el1() -> usize {
+    let sctlr: usize;
+    // SAFETY: reading SCTLR_EL1 at EL1 is side-effect-free.
+    unsafe { asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack, preserves_flags)) };
+    sctlr
 }
 
 struct VirtKernel;
@@ -85,8 +95,9 @@ unsafe impl hooks::Platform for VirtKernel {
 
     fn lock_enter() -> usize {
         let saved = read_daif();
-        // SAFETY: masking IRQ (bit 1 of DAIFSet = #2) at EL1.
-        unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
+        // SAFETY: masking IRQ (bit 1 of DAIFSet = #2) at EL1. Omit `nomem` so
+        // the compiler acts as a full memory barrier around IRQ masking.
+        unsafe { asm!("msr daifset, #2", options(nostack, preserves_flags)) };
         LOCK_ENTERS.fetch_add(1, Ordering::Relaxed);
         saved
     }
@@ -94,7 +105,8 @@ unsafe impl hooks::Platform for VirtKernel {
     unsafe fn lock_exit(state: usize) {
         LOCK_EXITS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: restoring the exact DAIF value captured by `lock_enter`.
-        unsafe { asm!("msr daif, {}", in(reg) state, options(nomem, nostack)) };
+        // Omit `nomem` so critical-section accesses cannot sink past unmasking.
+        unsafe { asm!("msr daif, {}", in(reg) state, options(nostack, preserves_flags)) };
     }
 
     fn diagnostic(msg: &[u8]) {
@@ -120,6 +132,33 @@ _start:
     msr cpacr_el1, x0
     isb
 
+    // Enable Stage-1 EL1 identity-mapped MMU so RAM (0x4000_0000..0x8000_0000)
+    // is Normal Inner-Shareable Write-Back Cacheable (required by ARMv8-A for
+    // `ldxr`/`stxr` exclusive atomics on real silicon) and 0x0000_0000..0x4000_0000
+    // (PL011 UART0) is Device-nGnRnE.
+    // MAIR_EL1: Attr0 = 0x00 (Device-nGnRnE), Attr1 = 0xFF (Normal WB-WA).
+    mov x0, #0xff00
+    msr mair_el1, x0
+
+    // TCR_EL1: T0SZ=25 (39-bit VA, L1 1 GiB blocks), 4 KiB granule (TG0=0),
+    // IRGN0=WB-WA (1), ORGN0=WB-WA (1), SH0=Inner-Shareable (3), EPD1=1, IPS=40-bit (2).
+    ldr x0, =0x0000000200803519
+    msr tcr_el1, x0
+
+    adrp x0, __boot_l1_table
+    add x0, x0, :lo12:__boot_l1_table
+    msr ttbr0_el1, x0
+    tlbi vmalle1
+    dsb ish
+    isb
+
+    mrs x0, sctlr_el1
+    orr x0, x0, #(1 << 0)   // M: enable Stage-1 MMU
+    orr x0, x0, #(1 << 2)   // C: enable data cache
+    orr x0, x0, #(1 << 12)  // I: enable instruction cache
+    msr sctlr_el1, x0
+    isb
+
     // Clear DAIF IRQ mask so we can verify real hardware IRQ save/restore.
     msr daifclr, #2
 
@@ -140,6 +179,15 @@ _start:
 3:
     wfe
     b 3b
+
+.section .rodata.boot_tables, "a"
+.balign 4096
+__boot_l1_table:
+    // Entry 0: 0x0000_0000..0x3FFF_FFFF — 1 GiB Device-nGnRnE block (UXN|PXN|AF|Attr0|Block)
+    .quad 0x0060000000000401
+    // Entry 1: 0x4000_0000..0x7FFF_FFFF — 1 GiB Normal WB-WA Inner-Shareable block (AF|SH=3|Attr1|Block)
+    .quad 0x0000000040000705
+    .fill 510, 8, 0
 "#
 );
 
@@ -152,7 +200,9 @@ unsafe extern "C" {
 extern "C" fn kmain() -> ! {
     uart_writeln("rimalloc bare-metal aarch64 kernel starting...");
 
-    // Unmask check: IRQ bit (bit 7 in DAIF) starts clear.
+    // Verify Stage-1 MMU is active (Normal memory for exclusive atomics) and
+    // IRQ bit (bit 7 in DAIF) starts clear.
+    assert_eq!(read_sctlr_el1() & 1, 1, "Stage-1 EL1 MMU must be enabled");
     assert_eq!(read_daif() & (1 << 7), 0, "IRQ bit should start clear");
 
     // Donate the 4 MiB static RAM region (intentionally marked dirty/non-zero
@@ -198,7 +248,7 @@ extern "C" fn kmain() -> ! {
     drop(vec);
     drop(boxed);
 
-    // 2. Over-aligned allocations (64 B, 256 B, 4 KiB).
+    // 2. Over-aligned allocations (64 B, 256 B, 4 KiB) and large object in (84.7 KiB, 512 KiB].
     for align in [64usize, 256, 4096] {
         let layout = Layout::from_size_align(align * 2, align).unwrap();
         let ptr = unsafe { GLOBAL.alloc_zeroed(layout) };
@@ -208,6 +258,13 @@ extern "C" fn kmain() -> ! {
         assert!(slice.iter().all(|&b| b == 0), "alloc_zeroed not zeroed");
         unsafe { GLOBAL.dealloc(ptr, layout) };
     }
+    let large_layout = Layout::from_size_align(256 * 1024, 16).unwrap();
+    let large_ptr = unsafe { GLOBAL.alloc_zeroed(large_layout) };
+    assert!(!large_ptr.is_null(), "256 KiB alloc in 4 MiB bare-metal heap failed");
+    assert!(unsafe { core::slice::from_raw_parts(large_ptr, 256 * 1024) }
+        .iter()
+        .all(|&b| b == 0));
+    unsafe { GLOBAL.dealloc(large_ptr, large_layout) };
 
     // 3. Lock-free `try_alloc_atomic` / `try_alloc_zeroed_atomic`.
     let small = Layout::from_size_align(64, 16).unwrap();

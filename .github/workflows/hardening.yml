@@ -28,13 +28,14 @@ jobs:
         run: SANITIZER_TOOLCHAIN=nightly scripts/check-sanitizers.sh
 
   valgrind-tracking:
-    name: Valgrind tracking parity
+    name: Valgrind tracking
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
       - name: Install Valgrind
         run: |
           sudo apt-get update
           sudo apt-get install -y valgrind
-      - name: Run Valgrind tracking parity
-        run: scripts/check-valgrind-tracking-parity.py
+      - name: Run Valgrind tracking check
+        run: scripts/check-valgrind-tracking.py

@@ -280,6 +280,14 @@ impl SamePageBlocks {
         unsafe {
             let heap = crate::allocator::heap::mi_heap_new();
             assert!(!heap.is_null());
+            #[cfg(feature = "guarded")]
+            {
+                // Disable guarded sampling on this fixture's private thread heap so
+                // filling a full 4096-block page never diverts a sampled block onto
+                // a separate guarded page mid-fill.
+                let theap = crate::allocator::heap::mi_heap_theap(heap);
+                crate::allocator::init::mi_theap_guarded_set_sample_rate(theap, 0, 0);
+            }
             let first = crate::allocator::alloc::mi_heap_malloc(heap, 16).cast::<mi_block_t>();
             assert!(!first.is_null());
             let page = crate::internal::_mi_ptr_page(first.cast());

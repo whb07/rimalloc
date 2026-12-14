@@ -38,8 +38,8 @@ The staged binary artifacts are:
 ## Dynamic C ABI Linking
 
 Use the release payload's `c-abi-cdylib` artifact when a C or C-compatible
-consumer needs explicit mimalloc `mi_*` symbols without replacing the process
-allocator. The underlying build command is:
+consumer needs explicit `rimalloc_*` symbols (`include/rimalloc.h`) without
+replacing the process allocator. The underlying build command is:
 
 ```sh
 cargo build -p rimalloc-capi --release --features c-abi
@@ -72,8 +72,8 @@ scripts/check-release-dlopen.py
 ```
 
 `check-release-dlopen.py` verifies that `dlopen` of the clean C ABI cdylib
-resolves representative `mi_*` symbols and does not redirect plain libc
-`malloc` by loading the library alone.
+resolves the sealed `rimalloc_*` symbols, does not export legacy `mi_*` symbols,
+and does not redirect plain libc `malloc` by loading the library alone.
 
 ## Static C ABI Linking
 
@@ -177,7 +177,7 @@ cargo build -p rimalloc-capi --release --features interpose
 Run the target program with the staged interpose cdylib in `LD_PRELOAD`:
 
 ```sh
-LD_PRELOAD=/path/to/librimalloc-interpose-cdylib.so ./program
+LD_PRELOAD=/path/to/rimalloc-interpose-cdylib.so ./program
 ```
 
 The interpose feature enables the C ABI, malloc-family override exports, and
@@ -190,7 +190,7 @@ scripts/check-release-ld-preload.py
 ```
 
 That script compiles a C probe, runs it under `LD_PRELOAD`, verifies
-malloc-family allocation ownership through `mi_check_owned`, checks
+malloc-family allocation ownership through `rimalloc_owns`, checks
 alignment-sensitive allocation APIs, and verifies shutdown stats when
 `mimalloc_show_stats=1`.
 
@@ -204,8 +204,10 @@ The lower-level `cxx-overrides` feature depends on `c-abi`, but release
 metadata exposes the supported C++ override path through the interpose artifact
 names and the `rimalloc::interpose` CMake target.
 
-The C++ header for this mode is `mimalloc-new-delete.h`. The focused validation
-is:
+C++ consumers do not need a custom header: standard `<new>` calls resolve
+directly to the interposed Itanium `operator new`/`delete` symbols exported by
+`interpose-cdylib` (and `rimalloc.h` remains available for explicit `rimalloc_*`
+calls). The focused validation is:
 
 ```sh
 scripts/check-release-cxx-artifacts.py
@@ -218,12 +220,10 @@ scalar, array, nothrow, sized delete, aligned allocation, aligned object, and
 
 ## Headers and Link Metadata
 
-The staged headers are:
+The staged header is:
 
-- `mimalloc.h` for the core C API.
-- `mimalloc-stats.h` for stats APIs.
-- `mimalloc-override.h` for C interposition users.
-- `mimalloc-new-delete.h` for C++ operator new/delete users.
+- `rimalloc.h` for the sealed 14-symbol `rimalloc_*` C API (`rimalloc_stats_t`,
+  `rimalloc_heap_t`, allocation, reallocation, ownership, collection, and stats).
 
 The staged link metadata is:
 

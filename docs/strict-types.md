@@ -1,9 +1,9 @@
 # Strict Internal Types
 
 The crate-private types under `src/types/` encode allocator invariants without
-changing the C ABI or hot-path representation. Raw C layouts remain in
-`src/types/constants.rs`; the public C-shaped surface remains under `raw` and
-`ffi`.
+changing the C ABI or hot-path representation. Internal C-shaped layouts remain
+in `src/types/constants.rs`; the sealed public C surface lives in
+`include/rimalloc.h` and `capi/`.
 
 ## Design rules
 
@@ -46,6 +46,6 @@ Run:
 
 ```sh
 scripts/check-strict-types.py
-scripts/check-layout.sh
+scripts/check-symbols.py
 cargo test --lib --all-features
 ```

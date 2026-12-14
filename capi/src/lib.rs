@@ -187,7 +187,10 @@ extern "C" fn rust_eh_personality() {
     allocator::__artifact::panic()
 }
 
-#[cfg(all(not(allocator_std), any(target_os = "linux", target_os = "freebsd")))]
+#[cfg(all(
+    not(allocator_std),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
 core::arch::global_asm!(".hidden rust_eh_personality");
 
 #[cfg(all(not(allocator_std), target_vendor = "apple"))]

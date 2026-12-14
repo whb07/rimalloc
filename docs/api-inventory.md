@@ -54,9 +54,11 @@ When the `hooks` backend is selected, the crate root additionally exports:
 
 ## Hidden Internal Bridges
 
-Two `#[doc(hidden)]` crate-root modules exist strictly for workspace glue and
+Three `#[doc(hidden)]` crate-root modules exist strictly for workspace glue and
 are not public API:
 
+- `__artifact`: internal panic-abort bridge for `#![no_std]` `rimalloc-capi`
+  artifacts.
 - `__capi`: internal bridge consumed by the workspace `rimalloc-capi` crate.
 - `__bench`: benchmark fixture hooks gated on `feature = "bench"` (and
   `bench-diagnostics` for page-batch fixtures).

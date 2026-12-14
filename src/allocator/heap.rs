@@ -20,12 +20,12 @@ use crate::allocator::threadlocal::{
 };
 use crate::atomic::{mi_lock_acquire, mi_lock_done, mi_lock_init, mi_lock_release};
 use crate::core_types::{Errno, HeapPtr, MainHeap, OwnedHeap, SubprocPtr, ThreadHeapPtr};
-use crate::internal::{__mi_stat_counter_increase_mt, _mi_is_heap_main, mi_page_heap};
+use crate::internal::{__mi_stat_counter_increase_mt, _mi_is_heap_main};
 use crate::allocator::alloc::mi_heap_zalloc;
 use crate::allocator::free::mi_free;
 use crate::prim::{_mi_prim_thread_yield};
 use crate::allocator::init::{_mi_heap_theap};
-use crate::types::{mi_arena_id_t, mi_heap_t, mi_page_t, mi_theap_t};
+use crate::types::{mi_arena_id_t, mi_heap_t, mi_theap_t};
 
 const MI_THEAP_TLS_BUSY: *mut mi_theap_t = core::ptr::dangling_mut::<mi_theap_t>();
 
@@ -366,35 +366,40 @@ pub unsafe extern "C" fn mi_heap_destroy(heap: *mut mi_heap_t) {
 
 /// # Safety
 ///
-/// `p` may be null. A non-null pointer must be suitable for mimalloc's safe
-/// page lookup, such as an allocation pointer or supported interior pointer.
-pub unsafe extern "C" fn mi_heap_of(p: *const c_void) -> *mut mi_heap_t {
-    let page: *mut mi_page_t = unsafe { _mi_safe_ptr_page(p) };
-    if page.is_null() {
-        return ptr::null_mut();
-    }
-    unsafe { mi_page_heap(page) }
-}
-
-/// # Safety
-///
-/// `p` may be null. A non-null pointer must be suitable for mimalloc's safe
-/// page lookup, such as an allocation pointer or supported interior pointer.
+/// `p` may be null or arbitrary. Process teardown must not race this lookup.
 pub unsafe extern "C" fn mi_any_heap_contains(p: *const c_void) -> bool {
-    unsafe { !mi_heap_of(p).is_null() }
+    // Only read the immortal atomic page map; never dereference the returned
+    // page metadata pointer, which could be unmapped concurrently by another
+    // thread.
+    !unsafe { _mi_safe_ptr_page(p) }.is_null()
 }
 
 /// # Safety
 ///
-/// `heap` may be null to select the main heap. Non-null heap and pointer
-/// arguments must remain valid for allocator ownership inspection.
+/// `heap` may be null to select the main heap. Non-null `heap` must remain live
+/// for this call, and any active thread heap for `heap` must be exclusively
+/// owned by the calling thread. `p` may be null or arbitrary.
 pub unsafe extern "C" fn mi_heap_contains(heap: *const mi_heap_t, p: *const c_void) -> bool {
+    let Some(target_page) = crate::core_types::PagePtr::new(unsafe { _mi_safe_ptr_page(p) })
+    else {
+        return false;
+    };
     let heap = if heap.is_null() {
         mi_heap_main()
     } else {
         heap.cast_mut()
     };
-    core::ptr::eq(heap.cast_const(), unsafe { mi_heap_of(p) })
+    let Some(heap_ptr) = HeapPtr::new(heap) else {
+        return false;
+    };
+    // SAFETY: `heap_ptr` is live and `_mi_heap_contains_page_local` never
+    // dereferences `target_page`.
+    unsafe {
+        crate::allocator::arena::_mi_heap_contains_page_local(
+            crate::types::BorrowedHeap::new_unchecked(heap_ptr),
+            target_page,
+        )
+    }
 }
 
 /// # Safety
@@ -526,4 +531,197 @@ pub(crate) unsafe extern "C" fn _mi_heap_theap_get_or_init(
     }
     unsafe { _mi_theap_cached_set(theap) };
     theap
+}
+
+#[cfg(all(test, feature = "std", not(mi_pal = "hooks"), not(miri)))]
+mod regression_tests {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use crate::allocator::alloc::{mi_heap_malloc, mi_malloc, mi_realloc};
+    use crate::allocator::free::{mi_free, mi_usable_size};
+    use crate::allocator::heap::{mi_heap_destroy, mi_heap_new};
+    use crate::allocator::init::{mi_process_init, mi_thread_done, mi_thread_init};
+    use crate::types::mi_heap_t;
+
+    #[test]
+    fn double_thread_done_and_realloc_succeeds() {
+        const SIZES: [usize; 6] = [1, 24, 512, 8 << 10, 200 << 10, 3 << 20];
+        let tagged = |size: usize, tag: u8| -> *mut u8 {
+            unsafe {
+                let p = mi_malloc(size).cast::<u8>();
+                assert!(!p.is_null(), "allocation of {size} bytes failed");
+                assert!(mi_usable_size(p.cast()) >= size);
+                p.write_bytes(tag, size);
+                p
+            }
+        };
+        let release = |p: *mut u8, size: usize, tag: u8| unsafe {
+            let intact = core::slice::from_raw_parts(p, size)
+                .iter()
+                .all(|&b| b == tag);
+            assert!(intact, "block of {size} bytes was overwritten");
+            mi_free(p.cast());
+        };
+
+        thread::spawn(move || {
+            unsafe { mi_process_init() };
+            let kept = tagged(4096, 0x11);
+            for round in 0..4u8 {
+                // Calling `mi_thread_done` twice and continuing to allocate must
+                // re-initialize cleanly without crashing or leaking.
+                mi_thread_done();
+                mi_thread_done();
+                if round % 2 == 1 {
+                    mi_thread_init();
+                }
+                let blocks = SIZES.map(|size| (tagged(size, round), size));
+                let grown = unsafe { mi_realloc(tagged(24, 0x77).cast(), 64 << 10) }.cast::<u8>();
+                assert!(!grown.is_null());
+                release(grown, 24, 0x77);
+
+                let workers: Vec<_> = blocks
+                    .map(|(p, size)| (p as usize, size))
+                    .into_iter()
+                    .map(|(p, size)| {
+                        thread::spawn(move || {
+                            let own = SIZES.map(|sz| (tagged(sz, 0xee), sz));
+                            release(p as *mut u8, size, round);
+                            for (q, sz) in own {
+                                release(q, sz, 0xee);
+                            }
+                        })
+                    })
+                    .collect();
+                let local = SIZES.map(|size| (tagged(size, 0x55), size));
+                for w in workers {
+                    w.join().unwrap();
+                }
+                for (p, size) in local {
+                    release(p, size, 0x55);
+                }
+
+                unsafe {
+                    let heap = mi_heap_new();
+                    assert!(!heap.is_null());
+                    let p = mi_heap_malloc(heap, 100).cast::<u8>();
+                    assert!(!p.is_null());
+                    p.write_bytes(1, 100);
+                    mi_heap_destroy(heap);
+                }
+            }
+            release(kept, 4096, 0x11);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn concurrent_heap_destroy_and_thread_exit_no_deadlock() {
+        unsafe { mi_process_init() };
+        for _ in 0..32 {
+            let heap = unsafe { mi_heap_new() };
+            assert!(!heap.is_null());
+            let heap_addr = heap as usize;
+            let ready = Arc::new(Barrier::new(5));
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    let ready = Arc::clone(&ready);
+                    thread::spawn(move || {
+                        let heap = heap_addr as *mut mi_heap_t;
+                        unsafe {
+                            let p = mi_heap_malloc(heap, 64);
+                            assert!(!p.is_null());
+                            mi_free(p);
+                        }
+                        ready.wait();
+                    })
+                })
+                .collect();
+            ready.wait();
+            unsafe { mi_heap_destroy(heap) };
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn short_lived_threads_do_not_abandon_pages() {
+        use crate::allocator::stats::{mi_heap_stats_get, mi_stats_header_init, mi_stats_t};
+
+        unsafe { mi_process_init() };
+        // Measure on a private heap so parallel tests in the same binary cannot
+        // perturb `pages_abandoned`.
+        let heap = unsafe { mi_heap_new() };
+        assert!(!heap.is_null());
+        let heap_addr = heap as usize;
+        for round in 0..32usize {
+            thread::spawn(move || unsafe {
+                let heap = heap_addr as *mut mi_heap_t;
+                let mut live = Vec::with_capacity(16);
+                for i in 0..16usize {
+                    let size = 16 + ((round * 37 + i * 131) % 2048);
+                    let p = mi_heap_malloc(heap, size).cast::<u8>();
+                    assert!(!p.is_null());
+                    p.write_bytes(0x77, size);
+                    live.push(p);
+                }
+                for p in live {
+                    mi_free(p.cast());
+                }
+            })
+            .join()
+            .unwrap();
+        }
+        let mut stats = mi_stats_t::default();
+        unsafe {
+            mi_stats_header_init(&mut stats);
+            assert!(mi_heap_stats_get(heap, &mut stats));
+            mi_heap_destroy(heap);
+        }
+        assert_eq!(
+            stats.pages_abandoned.current, 0,
+            "short-lived threads that free all blocks must not accumulate abandoned pages"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_in_custom_subprocess_exits_cleanly() {
+        use crate::allocator::init::{
+            mi_subproc_add_current_thread, mi_subproc_destroy, mi_subproc_new,
+        };
+        use crate::types::mi_subproc_id_t;
+
+        extern "C" fn worker(arg: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+            unsafe {
+                mi_subproc_add_current_thread(*arg.cast::<mi_subproc_id_t>());
+                let p = mi_malloc(64).cast::<u8>();
+                if p.is_null() {
+                    return core::ptr::null_mut();
+                }
+                p.write_bytes(0x5a, 64);
+                mi_free(p.cast());
+            }
+            arg
+        }
+
+        unsafe { mi_process_init() };
+        let mut subproc = mi_subproc_new();
+        let arg = (&raw mut subproc).cast::<core::ffi::c_void>();
+        for _ in 0..8 {
+            unsafe {
+                let mut thread: libc::pthread_t = core::mem::zeroed();
+                assert_eq!(
+                    libc::pthread_create(&mut thread, core::ptr::null(), worker, arg),
+                    0
+                );
+                let mut result = core::ptr::null_mut();
+                assert_eq!(libc::pthread_join(thread, &mut result), 0);
+                assert_eq!(result, arg, "worker failed to allocate");
+            }
+        }
+        unsafe { mi_subproc_destroy(subproc) };
+    }
 }

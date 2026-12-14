@@ -11,16 +11,14 @@ use std::time::Instant;
 
 #[derive(Clone, Copy)]
 enum ProbeAllocator {
-    Public,
-    Raw,
+    Rimalloc,
     System,
 }
 
 impl ProbeAllocator {
     fn parse(value: &str) -> Self {
         match value {
-            "rimalloc_public" => Self::Public,
-            "rimalloc_raw" => Self::Raw,
+            "rimalloc_public" | "rimalloc_raw" => Self::Rimalloc,
             "system" => Self::System,
             _ => panic!("unsupported probe allocator: {value}"),
         }
@@ -28,14 +26,14 @@ impl ProbeAllocator {
 
     unsafe fn allocate(self, layout: Layout) -> *mut u8 {
         match self {
-            Self::Public | Self::Raw => unsafe { Rimalloc.alloc(layout) },
+            Self::Rimalloc => unsafe { Rimalloc.alloc(layout) },
             Self::System => unsafe { System.alloc(layout) },
         }
     }
 
     unsafe fn deallocate(self, pointer: *mut u8, layout: Layout) {
         match self {
-            Self::Public | Self::Raw => unsafe { Rimalloc.dealloc(pointer, layout) },
+            Self::Rimalloc => unsafe { Rimalloc.dealloc(pointer, layout) },
             Self::System => unsafe { System.dealloc(pointer, layout) },
         }
     }
@@ -121,8 +119,6 @@ fn local_alloc_free(config: &ProbeConfig, layout: Layout) -> usize {
 }
 
 fn remote_free_1x1(config: &ProbeConfig, layout: Layout) -> usize {
-    let batch_size = config.live_set.min(config.operations);
-    let rounds = config.operations.div_ceil(batch_size);
     let allocator = config.allocator;
     let (request_tx, request_rx) = mpsc::sync_channel::<usize>(1);
     let (batch_tx, batch_rx) = mpsc::sync_channel::<ProbeBatch>(1);
@@ -138,8 +134,8 @@ fn remote_free_1x1(config: &ProbeConfig, layout: Layout) -> usize {
     });
     let mut completed = 0usize;
     let mut peak = 0usize;
-    for _ in 0..rounds {
-        let count = (config.operations - completed).min(batch_size);
+    while completed < config.operations {
+        let count = (config.operations - completed).min(config.live_set);
         request_tx.send(count).expect("request probe batch");
         let batch = batch_rx.recv().expect("receive probe batch");
         peak = peak.max(count * layout.size());
@@ -151,26 +147,74 @@ fn remote_free_1x1(config: &ProbeConfig, layout: Layout) -> usize {
     peak
 }
 
+#[derive(Clone, Copy, Default)]
+struct ProcessUsage {
+    rss_current: Option<u64>,
+    rss_peak: Option<u64>,
+    commit_current: Option<u64>,
+    commit_peak: Option<u64>,
+    faults: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_status_kib(contents: &str, key: &str) -> Option<u64> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
-fn process_usage() -> (Option<u64>, u64) {
+fn process_usage() -> ProcessUsage {
     let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
     let ok = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0;
-    if !ok {
-        return (None, 0);
-    }
-    let usage = unsafe { usage.assume_init() };
-    let rss_bytes = if cfg!(target_os = "macos") {
-        usage.ru_maxrss as u64
+    let (rusage_peak, faults) = if ok {
+        let usage = unsafe { usage.assume_init() };
+        let peak = if cfg!(target_os = "macos") {
+            usage.ru_maxrss as u64
+        } else {
+            (usage.ru_maxrss as u64).saturating_mul(1024)
+        };
+        let faults = (usage.ru_minflt + usage.ru_majflt).max(0) as u64;
+        (Some(peak), faults)
     } else {
-        (usage.ru_maxrss as u64).saturating_mul(1024)
+        (None, 0)
     };
-    let faults = (usage.ru_minflt + usage.ru_majflt).max(0) as u64;
-    (Some(rss_bytes), faults)
+
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let rss_current = parse_proc_status_kib(&status, "VmRSS:").or(rusage_peak);
+        let rss_peak = parse_proc_status_kib(&status, "VmHWM:").or(rusage_peak);
+        let commit_current = parse_proc_status_kib(&status, "VmData:")
+            .or_else(|| parse_proc_status_kib(&status, "VmSize:"))
+            .or(rss_current);
+        let commit_peak = parse_proc_status_kib(&status, "VmPeak:")
+            .or(commit_current)
+            .or(rss_peak);
+        return ProcessUsage {
+            rss_current,
+            rss_peak,
+            commit_current,
+            commit_peak,
+            faults,
+        };
+    }
+
+    ProcessUsage {
+        rss_current: rusage_peak,
+        rss_peak: rusage_peak,
+        commit_current: rusage_peak,
+        commit_peak: rusage_peak,
+        faults,
+    }
 }
 
 #[cfg(not(unix))]
-fn process_usage() -> (Option<u64>, u64) {
-    (None, 0)
+fn process_usage() -> ProcessUsage {
+    ProcessUsage::default()
 }
 
 fn option_json(value: Option<u64>) -> String {
@@ -191,9 +235,9 @@ fn main() {
     assert!(config.live_set > 0, "live set must be nonzero");
     let layout =
         Layout::from_size_align(config.size, config.alignment).expect("valid probe layout");
-    let (rss_start, faults_start) = process_usage();
-    let allocator_start =
-        (!matches!(config.allocator, ProbeAllocator::System)).then(Stats::capture);
+    let use_rimalloc = matches!(config.allocator, ProbeAllocator::Rimalloc);
+    let usage_start = process_usage();
+    let allocator_start = use_rimalloc.then(Stats::capture);
     let started = Instant::now();
     let logical_peak = match config.scenario.as_str() {
         "alloc_free" => local_alloc_free(&config, layout),
@@ -201,12 +245,12 @@ fn main() {
         scenario => panic!("unsupported probe scenario: {scenario}"),
     };
     let wall_ns = started.elapsed().as_nanos();
-    if !matches!(config.allocator, ProbeAllocator::System) {
+    if use_rimalloc {
         Rimalloc.collect(true);
     }
-    let (rss_end, faults_end) = process_usage();
-    let allocator_end = (!matches!(config.allocator, ProbeAllocator::System)).then(Stats::capture);
-    let page_faults_delta = faults_end.saturating_sub(faults_start);
+    let usage_end = process_usage();
+    let allocator_end = use_rimalloc.then(Stats::capture);
+    let page_faults_delta = usage_end.faults.saturating_sub(usage_start.faults);
     let operations_per_second = config.operations as f64 * 1_000_000_000.0 / wall_ns as f64;
     let features = config
         .features
@@ -242,12 +286,12 @@ fn main() {
         wall_ns,
         operations_per_second,
         logical_peak,
-        option_json(rss_start),
-        option_json(rss_end),
-        option_json(rss_end),
-        stat_json(allocator_start.as_ref(), |stats| stats.committed_bytes),
-        stat_json(allocator_end.as_ref(), |stats| stats.committed_bytes),
-        stat_json(allocator_end.as_ref(), |stats| stats.peak_committed_bytes),
+        option_json(usage_start.rss_current),
+        option_json(usage_end.rss_current),
+        option_json(usage_end.rss_peak),
+        option_json(usage_start.commit_current),
+        option_json(usage_end.commit_current),
+        option_json(usage_end.commit_peak),
         page_faults_delta,
         stat_json(allocator_start.as_ref(), |stats| stats.reserved_bytes),
         stat_json(allocator_end.as_ref(), |stats| stats.reserved_bytes),

@@ -1352,6 +1352,7 @@ pub(crate) unsafe fn mi_route_usable_size(p: *const c_void, msg: *const c_char) 
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator and not yet freed.
+#[inline]
 pub unsafe extern "C" fn mi_free(p: *mut c_void) {
     unsafe {
         mi_route_free(p, c"mi_free".as_ptr(), ptr::null_mut());
@@ -1458,6 +1459,23 @@ pub(crate) unsafe fn _mi_usable_size_typed(
     }
 }
 
+/// Resolve the exact user-visible usable byte capacity of a newly allocated or
+/// reallocated pointer, avoiding a redundant page-map lookup when neither
+/// padding nor guard pages alter the core block usable size.
+///
+/// # Safety
+/// `p` must be a live non-null pointer just returned by this allocator, and
+/// `core_usable` must be the block usable size reported by the core allocator
+/// (or `0` if unavailable).
+#[inline]
+pub(crate) unsafe fn resolve_usable(p: *const c_void, core_usable: usize) -> usize {
+    if crate::types::MI_PADDING == 0 && MI_GUARDED == 0 && core_usable != 0 {
+        core_usable
+    } else {
+        unsafe { mi_usable_size(p) }
+    }
+}
+
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator.
 pub unsafe extern "C" fn mi_usable_size(p: *const c_void) -> usize {
@@ -1469,6 +1487,7 @@ pub unsafe extern "C" fn mi_usable_size(p: *const c_void) -> usize {
 // Retained as an exported C ABI free-size symbol; release cdylib builds may
 // reference it only from external dynamic callers or assembly aliases.
 #[allow(dead_code)]
+#[inline]
 pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
     unsafe {
         let _ = size;
@@ -1485,6 +1504,7 @@ pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
 // Retained as an exported C ABI free-size-aligned symbol; release cdylib builds
 // may reference it only from external dynamic callers or assembly aliases.
 #[allow(dead_code)]
+#[inline]
 pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize) {
     unsafe {
         crate::internal::mi_assert!(alignment != 0 && (p as usize).is_multiple_of(alignment));

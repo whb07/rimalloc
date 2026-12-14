@@ -30,20 +30,20 @@ unsafe fn mi_arena_schedule_purge(arena: ArenaPtr, range: crate::core_types::Sli
             slice_count,
         )
     });
-    // Without a clock a delayed purge would never expire, so purge now.
-    let now = if delay == 0 {
-        None
-    } else {
-        crate::prim::clock_now_ms()
-    };
-    let Some(now) = now else {
+    if delay == 0 {
         // SAFETY: the live non-pinned arena and allocated in-bounds range satisfy immediate purge;
         // teardown and reuse remain excluded by the scheduling contract.
         unsafe { mi_arena_purge(arena_ptr, range) };
         return;
+    }
+    // Without a monotonic clock, keep slices queued in `slices_purge` with a
+    // sentinel expiration (`i64::MAX`) so steady-state frees do not synchronously
+    // thrash `os_decommit`/`os_commit`; explicit `collect(true)` (`force = true`)
+    // purges every queued slice immediately.
+    let expire = match crate::prim::clock_now_ms() {
+        Some(now) => now.saturating_add(delay as i64),
+        None => i64::MAX,
     };
-
-    let expire = now + delay as i64;
     let mut expire0 = 0i64;
     // SAFETY: the arena expiration field is aligned, initialized, and live; this atomic CAS
     // publishes the first delayed expiration.
@@ -199,52 +199,66 @@ unsafe fn mi_arena_purge(arena: ArenaPtr, range: crate::core_types::SliceRange) 
         )
     });
 
-    let size = mi_size_of_slices(slice_count);
-    // SAFETY: the live arena backing covers the validated range, so projecting its first slice
-    // yields the exact OS purge address.
-    let p = unsafe {
-        mi_arena_slice_start(arena_ptr, range.start())
-            .as_ptr()
-            .cast::<c_void>()
-    };
-    let mut already_committed = 0usize;
-    // SAFETY: the initialized committed bitmap covers the free-bitmap-claimed `range`; the atomic
-    // set temporarily normalizes its commitment and reports the prior committed count locally.
-    unsafe {
-        mi_bitmap_setN(
-            (*arena.cast::<MiArenaPrefix>()).slices_committed,
-            slice_index,
-            slice_count,
-            &mut already_committed,
-        )
-    };
-    let all_committed = already_committed == slice_count;
-    // SAFETY: `p` and `size` name the validated live backing range, committed accounting comes from
-    // the bitmap snapshot, and the arena's callback/argument remain valid and non-unwinding.
-    let needs_recommit = unsafe {
-        crate::internal::_mi_os_purge_ex(
-            p,
-            size,
-            all_committed,
-            mi_size_of_slices(already_committed),
-            (*arena.cast::<MiArenaPrefix>()).commit_fun,
-            (*arena.cast::<MiArenaPrefix>()).commit_fun_arg,
-        )
-    };
-
-    if needs_recommit || !all_committed {
-        // SAFETY: the initialized committed bitmap still covers the range; purge either requires
-        // recommit or found a partial prior commitment, so clearing publishes the exact state.
-        unsafe {
-            mi_bitmap_clearN(
-                (*arena.cast::<MiArenaPrefix>()).slices_committed,
-                slice_index,
-                slice_count,
-            )
-        };
+    let slices_committed = unsafe { (*arena.cast::<MiArenaPrefix>()).slices_committed };
+    let commit_fun = unsafe { (*arena.cast::<MiArenaPrefix>()).commit_fun };
+    let commit_fun_arg = unsafe { (*arena.cast::<MiArenaPrefix>()).commit_fun_arg };
+    // SAFETY: the initialized committed bitmap covers the free-bitmap-claimed `range`.
+    let already_committed =
+        unsafe { mi_bitmap_popcountN(slices_committed, slice_index, slice_count) };
+    if already_committed == 0 {
+        return false;
     }
 
-    needs_recommit
+    let purge_run = |run_start: usize, run_len: usize| -> bool {
+        let run_size = mi_size_of_slices(run_len);
+        // SAFETY: `run_start..run_start + run_len` lies within `range`.
+        let run_p = unsafe {
+            mi_arena_slice_start(arena_ptr, crate::core_types::SliceIndex::new(run_start))
+                .as_ptr()
+                .cast::<c_void>()
+        };
+        // SAFETY: `run_p..run_p + run_size` is a contiguous committed sub-run of `range`,
+        // and the arena's callback/argument remain valid and non-unwinding.
+        let decommitted = unsafe {
+            crate::internal::_mi_os_purge_ex(
+                run_p,
+                run_size,
+                true,
+                run_size,
+                commit_fun,
+                commit_fun_arg,
+            )
+        };
+        if decommitted {
+            // SAFETY: this sub-run was decommitted; clear only its committed bits.
+            unsafe { mi_bitmap_clearN(slices_committed, run_start, run_len) };
+        }
+        decommitted
+    };
+
+    if already_committed == slice_count {
+        return purge_run(slice_index, slice_count);
+    }
+
+    // Mixed committed/decommitted range: purge only the committed sub-runs so
+    // `Platform::os_decommit` never receives already-decommitted slices, and
+    // only clear committed bits for sub-runs that actually decommitted.
+    let mut all_decommitted = true;
+    unsafe {
+        mi_bitmap_for_each_run(
+            slices_committed,
+            slice_index,
+            slice_count,
+            true,
+            |run_start, run_len| {
+                if !purge_run(run_start, run_len) {
+                    all_decommitted = false;
+                }
+                true
+            },
+        );
+    }
+    all_decommitted
 }
 
 /// # Safety
@@ -466,7 +480,7 @@ unsafe fn mi_arenas_try_purge(
     };
     static PURGE_GUARD: mi_atomic_guard_t = AtomicUsize::new(0);
     crate::atomic::mi_atomic_guard!(ptr::addr_of!(PURGE_GUARD).cast_mut(), {
-        if arenas_expire > now {
+        if arenas_expire > now && arenas_expire != i64::MAX {
             // SAFETY: the subprocess expiration field stays live; the purge guard serializes this
             // policy update and release publishes the shortened delay.
             unsafe {

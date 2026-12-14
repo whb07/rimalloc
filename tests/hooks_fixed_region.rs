@@ -51,28 +51,7 @@ rimalloc::set_platform!(Board);
 
 /// Maps `len` bytes somewhere in the board's address span.
 fn map_region(len: usize) -> NonNull<u8> {
-    for slot in 0..8 {
-        let hint = Board::ADDRESS_BASE + slot * (128 << 20);
-        // SAFETY: an anonymous private mapping at a hinted address. Without
-        // `MAP_FIXED` the kernel never replaces an existing mapping.
-        let p = unsafe {
-            libc::mmap(
-                core::ptr::with_exposed_provenance_mut(hint),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(p, libc::MAP_FAILED, "mmap failed");
-        if p as usize == hint {
-            return NonNull::new(p.cast()).expect("mapping");
-        }
-        // SAFETY: the mapping just made, elsewhere than asked.
-        unsafe { libc::munmap(p, len) };
-    }
-    panic!("the host would not map memory in the board's address span");
+    embedder::map_in_span(Board::ADDRESS_BASE, 128 << 20, 8, len)
 }
 
 fn in_region(region: NonNull<u8>, p: *const u8, len: usize) -> bool {

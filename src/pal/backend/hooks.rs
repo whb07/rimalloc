@@ -42,6 +42,27 @@ mod lock {
         saved_state: AtomicUsize,
     }
 
+    impl Lock {
+        #[inline]
+        fn try_acquire(&self) -> bool {
+            let state = super::lock_enter();
+            if self
+                .locked
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.saved_state.store(state, Ordering::Relaxed);
+                true
+            } else {
+                // Release IRQ/preemption mask before returning or spinning again
+                // so interrupts and the lock holder can make progress.
+                // SAFETY: `state` came directly from `lock_enter` above.
+                unsafe { super::lock_exit(state) };
+                false
+            }
+        }
+    }
+
     // SAFETY: `locked == 1` grants exclusive ownership of the lock and its
     // `saved_state` slot until `unlock` stores `0` with Release ordering.
     unsafe impl RawLock for Lock {
@@ -53,40 +74,21 @@ mod lock {
         #[inline]
         fn lock(&self) {
             loop {
-                let state = super::lock_enter();
-                if self
-                    .locked
-                    .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    self.saved_state.store(state, Ordering::Relaxed);
-                    return;
-                }
-                // Release IRQ/preemption mask while waiting so interrupts and
-                // the lock holder can make progress.
-                // SAFETY: `state` came directly from `lock_enter` above.
-                unsafe { super::lock_exit(state) };
+                // Read-only TTAS spin before masking IRQs or issuing an RMW CAS
+                // so contended waiters do not bounce the lock cache line or
+                // repeatedly toggle local interrupts.
                 while self.locked.load(Ordering::Relaxed) != 0 {
                     super::relax();
+                }
+                if self.try_acquire() {
+                    return;
                 }
             }
         }
 
         #[inline]
         fn try_lock(&self) -> bool {
-            let state = super::lock_enter();
-            if self
-                .locked
-                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                self.saved_state.store(state, Ordering::Relaxed);
-                true
-            } else {
-                // SAFETY: `state` came directly from `lock_enter` above.
-                unsafe { super::lock_exit(state) };
-                false
-            }
+            self.locked.load(Ordering::Relaxed) == 0 && self.try_acquire()
         }
 
         #[inline]
@@ -360,58 +362,36 @@ impl contract::Memory for Os {
     }
 
     unsafe fn commit(start: *mut c_void, size: usize, is_zero: *mut bool) -> c_int {
-        if !config().can_decommit || size == 0 {
-            if !is_zero.is_null() {
-                // SAFETY: the caller keeps the nonnull `is_zero` writable.
-                unsafe { *is_zero = false };
+        let (zero, err) = if !config().can_decommit || size == 0 {
+            (false, 0)
+        } else if let Some(ptr) = NonNull::new(start.cast::<u8>()) {
+            // SAFETY: `start..start + size` is a previously decommitted sub-range
+            // of an `os_alloc` allocation.
+            match unsafe { platform::__rimalloc_hooks_v1_os_commit(ptr, size) } {
+                Some(zero) => (zero, 0),
+                None => (false, ENOMEM),
             }
-            return 0;
-        }
-        let Some(ptr) = NonNull::new(start.cast::<u8>()) else {
-            if !is_zero.is_null() {
-                // SAFETY: the caller keeps the nonnull `is_zero` writable.
-                unsafe { *is_zero = false };
-            }
-            return ENOMEM;
+        } else {
+            (false, ENOMEM)
         };
-        // SAFETY: `start..start + size` is a previously decommitted sub-range
-        // of an `os_alloc` allocation.
-        match unsafe { platform::__rimalloc_hooks_v1_os_commit(ptr, size) } {
-            Some(zero) => {
-                if !is_zero.is_null() {
-                    // SAFETY: the caller keeps the nonnull `is_zero` writable.
-                    unsafe { *is_zero = zero };
-                }
-                0
-            }
-            None => {
-                if !is_zero.is_null() {
-                    // SAFETY: the caller keeps the nonnull `is_zero` writable.
-                    unsafe { *is_zero = false };
-                }
-                ENOMEM
-            }
+        if !is_zero.is_null() {
+            // SAFETY: the caller keeps the nonnull `is_zero` writable.
+            unsafe { *is_zero = zero };
         }
+        err
     }
 
     unsafe fn decommit(start: *mut c_void, size: usize, needs_recommit: *mut bool) -> c_int {
-        if !config().can_decommit || size == 0 {
-            if !needs_recommit.is_null() {
-                // SAFETY: the caller keeps the nonnull `needs_recommit` writable.
-                unsafe { *needs_recommit = false };
-            }
-            return 0;
-        }
-        let Some(ptr) = NonNull::new(start.cast::<u8>()) else {
-            if !needs_recommit.is_null() {
-                // SAFETY: the caller keeps the nonnull `needs_recommit` writable.
-                unsafe { *needs_recommit = false };
-            }
-            return 0;
+        let decommitted = if config().can_decommit
+            && size != 0
+            && let Some(ptr) = NonNull::new(start.cast::<u8>())
+        {
+            // SAFETY: `start..start + size` is a page-aligned sub-range of an
+            // active `os_alloc` allocation.
+            unsafe { platform::__rimalloc_hooks_v1_os_decommit(ptr, size) }
+        } else {
+            false
         };
-        // SAFETY: `start..start + size` is a page-aligned sub-range of an
-        // active `os_alloc` allocation.
-        let decommitted = unsafe { platform::__rimalloc_hooks_v1_os_decommit(ptr, size) };
         if !needs_recommit.is_null() {
             // SAFETY: the caller keeps the nonnull `needs_recommit` writable.
             unsafe { *needs_recommit = decommitted };
@@ -609,6 +589,13 @@ pub mod api {
         /// Set to `true` when [`os_decommit`](Platform::os_decommit) and
         /// [`os_commit`](Platform::os_commit) can reclaim and recommit physical
         /// backing for sub-ranges of [`os_alloc`](Platform::os_alloc) arenas.
+        ///
+        /// When [`clock_ms`](Platform::clock_ms) returns `Some(ms)`, idle arena
+        /// slices purge automatically after `Config::purge_delay_ms()`. When
+        /// `clock_ms` returns `None`, idle slices remain cached during normal
+        /// execution (avoiding synchronous `os_decommit`/`os_commit` thrashing)
+        /// and are purged on `Rimalloc.collect(true)` or when
+        /// `Config::set_purge_delay_ms(0)` is configured.
         const CAN_DECOMMIT: bool = false;
 
         /// Reclaims physical backing for the page-aligned sub-range
@@ -680,11 +667,18 @@ pub mod api {
 
         /// Called by a thread waiting for an allocator lock; see obligation
         /// 7.
+        ///
+        /// The contended lock's own [`lock_enter`](Platform::lock_enter) guard
+        /// is always released before calling `relax()`, though an outer lock's
+        /// `lock_enter` mask may still be active during nested-lock contention.
         fn relax() {
             core::hint::spin_loop();
         }
 
-        /// Milliseconds on a monotonic clock, or `None` without one.
+        /// Milliseconds on a monotonic clock, or `None` without one. When
+        /// `None` and [`CAN_DECOMMIT`](Platform::CAN_DECOMMIT) is `true`,
+        /// delayed purges wait for `Rimalloc.collect(true)` unless
+        /// `Config::set_purge_delay_ms(0)` is configured.
         fn clock_ms() -> Option<u64> {
             None
         }
@@ -803,16 +797,18 @@ pub mod api {
     /// style).
     ///
     /// Never acquires a spinlock, never calls [`Platform::os_alloc`], and never
-    /// initializes a thread heap. Returns `None` if the calling context's heap
-    /// is uninitialized, if `layout` exceeds the fast-path small bounds (up to
-    /// 1024 bytes and 16-byte alignment), or if the local page free list for
-    /// that size class is currently empty.
+    /// initializes a thread heap. Returns `None` if `layout.size() == 0`, if
+    /// the calling context's heap is uninitialized, if `max(size, align)`
+    /// exceeds the fast-path small bound (1024 bytes), if the local page free
+    /// list for that size class is currently empty, or if the head block does
+    /// not satisfy `layout.align()`.
     ///
     /// # Safety
     ///
     /// The caller must hold exclusive access to its [`ThreadContext`] (no
     /// concurrent re-entry onto the same context), and any returned pointer
     /// must be released through this allocator.
+    #[inline]
     #[must_use]
     pub unsafe fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
         // SAFETY: caller upholds exclusive access to the calling context.
@@ -824,6 +820,7 @@ pub mod api {
     /// # Safety
     ///
     /// Same safety contract as [`try_alloc_atomic`].
+    #[inline]
     #[must_use]
     pub unsafe fn try_alloc_zeroed_atomic(layout: Layout) -> Option<NonNull<u8>> {
         // SAFETY: caller upholds exclusive access to the calling context.
@@ -863,8 +860,11 @@ pub mod api {
         init();
 
         let min_arena = config().min_arena_size;
-        REGION_LOCK.lock();
+        // Probe `os_alloc` mode before acquiring `REGION_LOCK` so probing never
+        // invokes `Platform::os_alloc` or spins in `relax()` while holding the
+        // region lock and its IRQ mask.
         let fixed_region = !has_os_alloc();
+        REGION_LOCK.lock();
         let arena_end = end & !(MI_ARENA_SLICE_ALIGN - 1);
         let aligned_arena_begin = |from: usize| {
             from.checked_next_multiple_of(MI_ARENA_SLICE_ALIGN)

@@ -189,7 +189,7 @@ pub(crate) unsafe fn finish_decommit(
     needs_recommit: *mut bool,
 ) -> c_int {
     if !needs_recommit.is_null() {
-        if err != 0 || (MI_DEBUG == 0 && MI_SECURE <= 2) {
+        if err != 0 || (MI_DEBUG == 0 && MI_SECURE == 0) {
             unsafe { *needs_recommit = false };
         } else {
             unsafe { *needs_recommit = true };

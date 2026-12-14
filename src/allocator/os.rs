@@ -1225,7 +1225,8 @@ unsafe fn mi_os_alloc_aligned_memid(
     // committed whatever was asked. Record that, so a caller zeroes memory the
     // platform did not report as zero instead of expecting a later commit to
     // produce zeroes, and `os_commit` is only called after a real decommit.
-    let commit = commit || !crate::prim::can_decommit() || !unsafe { _mi_os_has_virtual_reserve() };
+    let has_virtual_reserve = unsafe { _mi_os_has_virtual_reserve() };
+    let commit = commit || !crate::prim::can_decommit() || !has_virtual_reserve;
 
     // SAFETY: initialized stable OS configuration supplies the page size used
     // by allocation-size normalization.
@@ -1282,9 +1283,14 @@ unsafe fn mi_os_alloc_aligned_memid(
         // SAFETY: initialized stable OS configuration supplies the primitive's
         // partial-free capability used to select the fallback transaction.
         if unsafe { !(*mi_os_mem_config_ptr()).has_partial_free } {
+            // Without virtual reserve, `os_alloc` always returns committed
+            // memory (`commit` is forced true above) and `os_commit` is only
+            // valid after an explicit decommit; charge the full `over_size`
+            // directly. With virtual reserve, reserve uncommitted and commit
+            // only the aligned `p..p+size` sub-range when requested.
             // SAFETY: checked `over_size` remains a nonzero page multiple; OS
             // configuration and subprocess statistics are live for the attempt.
-            let allocation = unsafe { mi_os_prim_alloc(over_size, 1, false, false) };
+            let allocation = unsafe { mi_os_prim_alloc(over_size, 1, !has_virtual_reserve, false) };
             let PrimitiveOsAllocation {
                 base,
                 initially_zero,
@@ -1298,20 +1304,24 @@ unsafe fn mi_os_alloc_aligned_memid(
             os_size = over_size;
             p = _mi_align_up_ptr(p, alignment.get());
 
-            // SAFETY: `p..p+size` lies within the live uncommitted over-reserve;
-            // successful commitment charges exactly `size` bytes.
-            if commit && !unsafe { _mi_os_commit(p, size) }.success() {
-                // SAFETY: commit failure leaves the full over-reserve releasable
-                // with zero committed-byte accounting.
-                unsafe {
-                    mi_os_prim_free_range(
-                        NonNull::new(os_base),
-                        ReservedBytes::new(over_size),
-                        CommittedBytes::new(0),
-                        None,
-                    )
-                };
-                return None;
+            if has_virtual_reserve && commit {
+                // SAFETY: `p..p+size` lies within the live uncommitted over-reserve;
+                // successful commitment charges exactly `size` bytes.
+                let commit_res = unsafe { _mi_os_commit(p, size) };
+                if !commit_res.success() {
+                    // SAFETY: commit failure leaves the full over-reserve releasable
+                    // with zero committed-byte accounting.
+                    unsafe {
+                        mi_os_prim_free_range(
+                            NonNull::new(os_base),
+                            ReservedBytes::new(over_size),
+                            CommittedBytes::new(0),
+                            None,
+                        )
+                    };
+                    return None;
+                }
+                os_is_zero = commit_res.initially_zero().0;
             }
         } else {
             // SAFETY: checked `over_size` remains a nonzero page multiple; OS
@@ -2005,6 +2015,23 @@ mod tests {
     #[cfg(all(unix, not(mi_pal = "hooks"), not(miri)))]
     #[test]
     fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
+        const CHILD_ENV: &str = "RIMALLOC_TEST_OS_TRIM_STATS_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Process-wide OS stats are shared across parallel `--lib` tests;
+            // isolate in a dedicated child process so we can assert exact balance.
+            let exe = std::env::current_exe().expect("current test binary");
+            let status = std::process::Command::new(exe)
+                .env(CHILD_ENV, "1")
+                .args([
+                    "--exact",
+                    "allocator::os::tests::committed_aligned_os_trim_balances_reserved_and_committed_stats",
+                    "--nocapture",
+                ])
+                .status()
+                .expect("spawn os trim stats child");
+            assert!(status.success(), "os trim stats child failed: {status}");
+            return;
+        }
         unsafe {
             crate::allocator::init::mi_process_init();
             let page = _mi_os_page_size_typed().get();
@@ -2048,7 +2075,7 @@ mod tests {
             free_os(alloc_and_check());
 
             let mut baseline = crate::allocator::stats::mi_stats_t::default();
-            crate::allocator::stats::mi_stats_init(&mut baseline);
+            crate::allocator::stats::mi_stats_header_init(&mut baseline);
             assert!(crate::allocator::stats::mi_stats_get(&mut baseline));
 
             // Repeating 16 rounds would leak 16 * 256 * page_size if over-aligned
@@ -2059,22 +2086,55 @@ mod tests {
             }
 
             let mut after = crate::allocator::stats::mi_stats_t::default();
-            crate::allocator::stats::mi_stats_init(&mut after);
+            crate::allocator::stats::mi_stats_header_init(&mut after);
             assert!(crate::allocator::stats::mi_stats_get(&mut after));
-            assert!(
-                (after.reserved.current - baseline.reserved.current).unsigned_abs()
-                    < alignment as u64,
-                "reserved bytes drifted across aligned OS trim rounds: before={}, after={}",
-                baseline.reserved.current,
-                after.reserved.current,
+            assert_eq!(
+                after.reserved.current, baseline.reserved.current,
+                "reserved bytes drifted across aligned OS trim rounds",
             );
-            assert!(
-                (after.committed.current - baseline.committed.current).unsigned_abs()
-                    < alignment as u64,
-                "committed bytes drifted across aligned OS trim rounds: before={}, after={}",
-                baseline.committed.current,
-                after.committed.current,
+            assert_eq!(
+                after.committed.current, baseline.committed.current,
+                "committed bytes drifted across aligned OS trim rounds",
             );
+        }
+    }
+
+    #[cfg(all(unix, not(mi_pal = "hooks"), not(miri)))]
+    #[test]
+    fn unix_prim_decommit_and_recommit_round_trip() {
+        unsafe {
+            crate::allocator::init::mi_process_init();
+            let page_size = _mi_os_page_size_typed().get();
+            let size = page_size * 4;
+            let mut is_large = false;
+            let mut is_zero = false;
+            let mut addr = core::ptr::null_mut();
+            let err = _mi_prim_alloc(
+                core::ptr::null_mut(),
+                size,
+                page_size,
+                true,
+                false,
+                &mut is_large,
+                &mut is_zero,
+                &mut addr,
+            );
+            assert_eq!(err, 0);
+            assert!(!addr.is_null());
+
+            // Dirty the mapping, decommit the middle two pages, then recommit and verify writable.
+            addr.cast::<u8>().write_bytes(0xAB, size);
+            let mid = addr.cast::<u8>().add(page_size).cast::<c_void>();
+            let mid_size = page_size * 2;
+            let mut needs_recommit = false;
+            assert_eq!(_mi_prim_decommit(mid, mid_size, &mut needs_recommit), 0);
+            if needs_recommit {
+                let mut commit_zero = false;
+                assert_eq!(_mi_prim_commit(mid, mid_size, &mut commit_zero), 0);
+            }
+            mid.cast::<u8>().write_bytes(0x55, mid_size);
+            assert_eq!(*mid.cast::<u8>().add(mid_size - 1), 0x55);
+            assert_eq!(_mi_prim_free(addr, size), 0);
         }
     }
 

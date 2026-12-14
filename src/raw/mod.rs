@@ -5,5 +5,5 @@
 mod fast_override;
 #[cfg(mi_osx_interpose)]
 mod macos_interpose;
-pub(crate) mod macros;
-pub(crate) mod posix;
+mod macros;
+mod posix;

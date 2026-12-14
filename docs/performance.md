@@ -117,13 +117,10 @@ examined per page search. On Linux, the report's RSS values are KiB from
 `getrusage`; `live_requested_bytes` is tracked from the reporter's live set
 instead of mimalloc's cumulative requested-byte statistic.
 
-The randomized C/Rust differential trace includes ordinary allocation,
-alignment, realloc, heap allocation, owner-exit remote free, heap destruction,
-and forced collection transitions:
-
-```sh
-scripts/check-differential-trace.py
-```
+Randomized allocator sequence, alignment, realloc, heap, owner-exit remote
+free, heap destruction, and forced collection invariants are covered by
+`tests/property_alloc_sequences.rs`, `tests/property_regression.rs`, and
+`tests/fuzz_alloc_sequences.rs` (`scripts/check-safety-stress.sh`).
 
 ## Build Mode Comparability
 

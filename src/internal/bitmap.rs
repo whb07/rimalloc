@@ -114,7 +114,8 @@ macro_rules! define_bitmap_types {
         pub struct mi_bbitmap_s {
             pub chunk_count: AtomicUsize,
             pub chunk_max_accessed: AtomicUsize,
-            pub _padding: [usize; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 2],
+            pub bit_count: AtomicUsize,
+            pub _padding: [usize; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 3],
             pub chunkmap: mi_bchunkmap_t,
             pub chunkmap_bins: [mi_bchunkmap_t; MI_CBIN_COUNT as usize - 1],
             pub chunks: [mi_bchunk_t; MI_BITMAP_MAX_CHUNK_COUNT],
@@ -125,7 +126,8 @@ macro_rules! define_bitmap_types {
                 Self {
                     chunk_count: AtomicUsize::new(0),
                     chunk_max_accessed: AtomicUsize::new(0),
-                    _padding: [0; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 2],
+                    bit_count: AtomicUsize::new(0),
+                    _padding: [0; MI_BCHUNK_SIZE / MI_SIZE_SIZE - 3],
                     chunkmap: Default::default(),
                     chunkmap_bins: core::array::from_fn(|_| Default::default()),
                     chunks: core::array::from_fn(|_| Default::default()),
@@ -888,7 +890,7 @@ fn mi_bchunks_unsafe_setN(
     crate::internal::mi_debug_assert!(n > 0);
     let mut chunk_idx = idx / MI_BCHUNK_BITS;
     let cidx = idx % MI_BCHUNK_BITS;
-    let ccount = n.div_ceil(MI_BCHUNK_BITS);
+    let ccount = (cidx + n).div_ceil(MI_BCHUNK_BITS);
     mi_bchunk_setN(unsafe { &mut *cmap.add(0) }, chunk_idx, ccount, None);
     let mut m = MI_BCHUNK_BITS - cidx;
     if m > n {
@@ -1117,6 +1119,72 @@ pub unsafe fn mi_bitmap_is_setN(bitmap: *mut mi_bitmap_t, idx: usize, n: usize) 
 #[inline(never)]
 pub unsafe fn mi_bitmap_is_clearN(bitmap: *mut mi_bitmap_t, idx: usize, n: usize) -> bool {
     unsafe { mi_bitmap_is_xsetN(MI_BIT_CLEAR, bitmap, idx, n) }
+}
+
+/// Calls `f(run_start, run_len)` for each maximal contiguous run of bits in
+/// `idx..idx + n` whose state equals `target_set`.
+///
+/// Stops early and returns `false` if `f` returns `false`; otherwise returns
+/// `true`.
+///
+/// # Safety
+/// `bitmap` must point to an initialized bitmap covering `idx..idx + n`.
+pub unsafe fn mi_bitmap_for_each_run<F>(
+    bitmap: *mut mi_bitmap_t,
+    idx: usize,
+    n: usize,
+    target_set: bool,
+    mut f: F,
+) -> bool
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    if n == 0 {
+        return true;
+    }
+    let end = idx + n;
+    crate::internal::mi_debug_assert!(end <= unsafe { mi_bitmap_max_bits(bitmap) });
+    let mut cur = idx;
+    let mut run_start: Option<usize> = None;
+    while cur < end {
+        let chunk_idx = cur / MI_BCHUNK_BITS;
+        let cidx = cur % MI_BCHUNK_BITS;
+        let field_idx = cidx / MI_BFIELD_BITS;
+        let bit_offset = cidx % MI_BFIELD_BITS;
+        let bits_in_word = (MI_BFIELD_BITS - bit_offset).min(end - cur);
+        let raw = unsafe { (*bitmap).chunks[chunk_idx].bfields[field_idx].load(Ordering::Relaxed) };
+        let matching = if target_set { raw } else { !raw };
+        let mut rem = matching >> bit_offset;
+        let mut pos = 0usize;
+        while pos < bits_in_word {
+            let left = bits_in_word - pos;
+            if let Some(start) = run_start {
+                let ones = (!rem).trailing_zeros() as usize;
+                let step = ones.min(left);
+                pos += step;
+                if step < left {
+                    if !f(start, cur + pos - start) {
+                        return false;
+                    }
+                    run_start = None;
+                    rem >>= step;
+                }
+            } else {
+                let zeros = rem.trailing_zeros() as usize;
+                let step = zeros.min(left);
+                pos += step;
+                if step < left {
+                    run_start = Some(cur + pos);
+                    rem >>= step;
+                }
+            }
+        }
+        cur += bits_in_word;
+    }
+    if let Some(start) = run_start {
+        return f(start, end - start);
+    }
+    true
 }
 
 /// # Safety
@@ -1436,6 +1504,7 @@ pub unsafe fn mi_bbitmap_init(
             ptr::write_bytes(bbitmap.cast::<u8>(), 0, size);
         }
         (*bbitmap).chunk_count.store(chunk_count, Ordering::Release);
+        (*bbitmap).bit_count.store(bit_count, Ordering::Release);
         crate::internal::mi_debug_assert!(
             mi_bbitmap_chunk_count(bbitmap) <= MI_BITMAP_MAX_CHUNK_COUNT
         );
@@ -1674,7 +1743,11 @@ where
                         let mut cidx = 0usize;
                         if on_find(chunk, n, &mut cidx) {
                             if cidx == 0 && ibin == MI_CBIN_NONE {
-                                mi_bbitmap_set_chunk_bin(&mut *bbitmap, chunk_idx, bbin);
+                                let valid_bits = (*bbitmap).bit_count.load(Ordering::Relaxed);
+                                if valid_bits == 0 || (chunk_idx + 1) * MI_BCHUNK_BITS <= valid_bits
+                                {
+                                    mi_bbitmap_set_chunk_bin(&mut *bbitmap, chunk_idx, bbin);
+                                }
                             }
                             *pidx = (chunk_idx * MI_BCHUNK_BITS) + cidx;
                             crate::internal::mi_debug_assert!(
@@ -2155,5 +2228,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bbitmap_unsafe_set_n_sets_final_chunkmap_bit_when_tail_fits_in_cidx() {
+        let mut bbitmap = Box::<mi_bbitmap_t>::default();
+        let slice_count = MI_BCHUNK_BITS + 2; // 514 slices on 64-bit
+        let info_slices = 2;
+        unsafe { mi_bbitmap_init(&mut *bbitmap, slice_count, true) };
+        unsafe { mi_bbitmap_unsafe_setN(&mut *bbitmap, info_slices, slice_count - info_slices) };
+
+        // Chunk 1 (slices 512..514) must be marked in `chunkmap` and claimable.
+        assert!(mi_bchunk_is_xsetN(MI_BIT_SET, &bbitmap.chunkmap, 1, 1));
+
+        // Claim all slices in chunk 0 first, then verify chunk 1's 2 slices are discoverable.
+        let mut claimed = 0usize;
+        for _ in 0..(slice_count - info_slices) {
+            let mut idx = usize::MAX;
+            assert!(
+                unsafe { mi_bbitmap_try_find_and_clear(&mut *bbitmap, 0, &mut idx) },
+                "expected to claim all {} free slices, stopped at {claimed}",
+                slice_count - info_slices
+            );
+            assert!(idx >= info_slices && idx < slice_count);
+            claimed += 1;
+        }
+        assert_eq!(claimed, slice_count - info_slices);
+    }
+
+    #[test]
+    fn partial_trailing_chunk_is_not_stranded_after_medium_alloc() {
+        let mut bbitmap = Box::<mi_bbitmap_t>::default();
+        let slice_count = MI_BCHUNK_BITS + 16; // 528 slices -> chunk 1 has 16 valid bits
+        unsafe { mi_bbitmap_init(&mut *bbitmap, slice_count, true) };
+        // Populate only chunk 1 (slices 512..528) so allocations hit chunk 1 at cidx == 0.
+        unsafe { mi_bbitmap_unsafe_setN(&mut *bbitmap, MI_BCHUNK_BITS, 16) };
+
+        let mut medium_idx = usize::MAX;
+        assert!(unsafe { mi_bbitmap_try_find_and_clear8(&mut *bbitmap, 0, &mut medium_idx) });
+        assert_eq!(medium_idx, MI_BCHUNK_BITS);
+
+        // Free those 8 slices back; chunk 1 must remain reachable by MI_CBIN_SMALL (n = 1).
+        unsafe { mi_bbitmap_setN(&mut *bbitmap, medium_idx, 8) };
+
+        let mut small_idx = usize::MAX;
+        assert!(
+            unsafe { mi_bbitmap_try_find_and_clear(&mut *bbitmap, 0, &mut small_idx) },
+            "partial trailing chunk must remain reachable by MI_CBIN_SMALL after medium free"
+        );
+        assert!(small_idx >= MI_BCHUNK_BITS && small_idx < slice_count);
+    }
+
+    #[test]
+    fn bitmap_for_each_run_spans_words_and_chunks() {
+        let mut bitmap = Box::<mi_bitmap_t>::default();
+        unsafe { mi_bitmap_init(&mut *bitmap, MI_BCHUNK_BITS * 2, true) };
+        // Set runs crossing a 64-bit bfield boundary (60..70) and a 512-bit chunk boundary (508..518).
+        unsafe {
+            mi_bitmap_setN(&mut *bitmap, 60, 10, ptr::null_mut());
+            mi_bitmap_setN(&mut *bitmap, 508, 10, ptr::null_mut());
+        }
+        let mut set_runs = std::vec::Vec::new();
+        let completed = unsafe {
+            mi_bitmap_for_each_run(&mut *bitmap, 58, 464, true, |s, len| {
+                set_runs.push((s, len));
+                true
+            })
+        };
+        assert!(completed);
+        assert_eq!(set_runs, std::vec![(60, 10), (508, 10)]);
+
+        let mut clear_runs = std::vec::Vec::new();
+        let completed = unsafe {
+            mi_bitmap_for_each_run(&mut *bitmap, 58, 464, false, |s, len| {
+                clear_runs.push((s, len));
+                true
+            })
+        };
+        assert!(completed);
+        assert_eq!(clear_runs, std::vec![(58, 2), (70, 438), (518, 4)]);
+
+        // Verify early termination returns `false` and stops scanning.
+        let mut seen = 0usize;
+        let completed = unsafe {
+            mi_bitmap_for_each_run(&mut *bitmap, 58, 464, true, |_, _| {
+                seen += 1;
+                false
+            })
+        };
+        assert!(!completed);
+        assert_eq!(seen, 1);
     }
 }

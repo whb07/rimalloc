@@ -2,9 +2,9 @@
 
 ## Compatibility Surface
 
-- [ ] Safe Rust API
-- [ ] Raw Rust facade
-- [ ] C ABI symbols/layout
+- [ ] Safe Rust API (`Rimalloc`, `Heap`, `Stats`, `Config`, `AllocError`)
+- [ ] `hooks` embedder interface (`hooks::Platform`, `set_platform!`)
+- [ ] C ABI (`include/rimalloc.h`, `rimalloc-capi`)
 - [ ] Internal-only
 
 ## Safety
@@ -19,7 +19,7 @@
 - [ ] `cargo test --quiet`
 - [ ] `scripts/check-features.sh`
 - [ ] `scripts/check-lints.sh`
-- [ ] `scripts/check-layout.sh`
+- [ ] `scripts/check-symbols.py`
 - [ ] `scripts/check-package.sh`
 
 ## Benchmarks

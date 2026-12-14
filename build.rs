@@ -248,9 +248,21 @@ fn append_elf_exports(exports: &mut String, symbols: &[&str]) {
     }
 }
 
+/// Internal benchmark diagnostics symbols exported only when explicitly built
+/// with `--features bench-diagnostics` for `scripts/run-page-batch-diagnostics.py`.
+const BENCH_DIAGNOSTICS_EXPORTS: [&str; 7] = [
+    "mi_bench_page_batch_fixture_new",
+    "mi_bench_page_batch_fixture_prepare",
+    "mi_bench_page_batch_fixture_run",
+    "mi_bench_page_batch_fixture_destroy",
+    "mi_bench_diagnostics_reset",
+    "mi_bench_page_occupancy",
+    "mi_bench_diagnostics_json",
+];
+
 /// Writes the exact symbol allowlist a Linux shared library exports, and hands
 /// its path to `rimalloc-capi`'s build script via Cargo links metadata.
-fn write_linux_cdylib_exports(interpose: bool, cxx_overrides: bool) {
+fn write_linux_cdylib_exports(interpose: bool, cxx_overrides: bool, bench_diagnostics: bool) {
     let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
     let version_script = out_dir.join("rimalloc.exports");
     let mut exports = String::from("{\n  global:\n");
@@ -261,6 +273,9 @@ fn write_linux_cdylib_exports(interpose: bool, cxx_overrides: bool) {
     if interpose {
         append_elf_exports(&mut exports, &LINUX_LIBC_EXPORTS);
     }
+    if bench_diagnostics {
+        append_elf_exports(&mut exports, &BENCH_DIAGNOSTICS_EXPORTS);
+    }
     exports.push_str("  local:\n    *;\n};\n");
 
     std::fs::write(&version_script, exports).expect("failed to write Linux export script");
@@ -269,7 +284,7 @@ fn write_linux_cdylib_exports(interpose: bool, cxx_overrides: bool) {
 
 /// Writes the exact Mach-O `-exported_symbols_list` (leading underscores) for
 /// macOS shared libraries so only the public `rimalloc_*` C API is exported.
-fn write_apple_cdylib_exports() {
+fn write_apple_cdylib_exports(bench_diagnostics: bool) {
     let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
     let export_list = out_dir.join("rimalloc.apple.exports");
     let mut exports = String::new();
@@ -277,6 +292,13 @@ fn write_apple_cdylib_exports() {
         exports.push('_');
         exports.push_str(symbol);
         exports.push('\n');
+    }
+    if bench_diagnostics {
+        for symbol in BENCH_DIAGNOSTICS_EXPORTS {
+            exports.push('_');
+            exports.push_str(symbol);
+            exports.push('\n');
+        }
     }
     std::fs::write(&export_list, exports).expect("failed to write Apple export list");
     println!("cargo:apple_exports={}", export_list.display());
@@ -322,6 +344,9 @@ fn main() {
     // Only explicit `interpose` / `cxx-overrides` artifacts opt into overrides.
     let export_libc_aliases = !hooks && !apple && interpose;
     let export_cxx_aliases = !hooks && !apple && cxx_overrides;
+    let bench_diagnostics = feature_enabled("BENCH_DIAGNOSTICS");
+    let valgrind = feature_enabled("TRACK_VALGRIND");
+    let asan = feature_enabled("TRACK_ASAN");
     let default_fast_override = target_os == "linux"
         && !hooks
         && profile == "release"
@@ -329,11 +354,11 @@ fn main() {
         && interpose
         && env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none()
         && env::var_os("CARGO_CFG_MI_SANITIZER_RUNTIME").is_none()
-        && env::var_os("CARGO_FEATURE_BENCH_DIAGNOSTICS").is_none()
-        && env::var_os("CARGO_FEATURE_SECURE").is_none()
-        && env::var_os("CARGO_FEATURE_GUARDED").is_none()
-        && env::var_os("CARGO_FEATURE_TRACK_VALGRIND").is_none()
-        && env::var_os("CARGO_FEATURE_TRACK_ASAN").is_none();
+        && !bench_diagnostics
+        && !feature_enabled("SECURE")
+        && !feature_enabled("GUARDED")
+        && !valgrind
+        && !asan;
 
     println!("cargo:rerun-if-changed=src/track_shim.c");
     println!("cargo:rerun-if-changed=src/macos_interpose.c");
@@ -366,16 +391,14 @@ fn main() {
         println!("cargo:rustc-cfg=mi_cxx_shim_linked");
         compile_cxx_new_shim(default_fast_override);
     }
-    if target_os == "linux" {
-        if c_abi {
-            write_linux_cdylib_exports(interpose, cxx_overrides);
-        }
-        if default_fast_override {
-            println!("cargo:rustc-cfg=mi_c_malloc_fast");
-        }
+    if matches!(target_os.as_str(), "linux" | "android" | "freebsd") && c_abi {
+        write_linux_cdylib_exports(interpose, cxx_overrides, bench_diagnostics);
+    }
+    if default_fast_override {
+        println!("cargo:rustc-cfg=mi_c_malloc_fast");
     }
     if apple && c_abi {
-        write_apple_cdylib_exports();
+        write_apple_cdylib_exports(bench_diagnostics);
     }
     if macos_interpose {
         println!("cargo:rustc-cfg=mi_osx_interpose");
@@ -393,9 +416,6 @@ fn main() {
     if feature_enabled("STD") {
         println!("cargo:std=1");
     }
-
-    let valgrind = env::var_os("CARGO_FEATURE_TRACK_VALGRIND").is_some();
-    let asan = env::var_os("CARGO_FEATURE_TRACK_ASAN").is_some();
 
     match (valgrind, asan) {
         (true, _) => compile_track_shim(&["MI_TRACK_VALGRIND=1"], &[]),

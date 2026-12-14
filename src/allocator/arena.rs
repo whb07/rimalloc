@@ -21,10 +21,10 @@ use crate::bitmap::{
     _mi_bitmap_forall_setc_rangesn, MI_BCHUNK_BITS, MI_BCHUNK_SIZE, MI_BITMAP_MAX_BIT_COUNT,
     mi_bbitmap_init, mi_bbitmap_is_clearN, mi_bbitmap_setN, mi_bbitmap_size, mi_bbitmap_t,
     mi_bbitmap_try_clearNC, mi_bbitmap_try_find_and_clearN, mi_bbitmap_unsafe_setN,
-    mi_bitmap_clear, mi_bitmap_clear_once_set, mi_bitmap_clearN, mi_bitmap_forall_set_typed,
-    mi_bitmap_init, mi_bitmap_is_all_clear, mi_bitmap_is_clearN, mi_bitmap_is_set,
-    mi_bitmap_is_setN, mi_bitmap_popcountN, mi_bitmap_set, mi_bitmap_setN, mi_bitmap_size,
-    mi_bitmap_t, mi_bitmap_try_find_and_claim, mi_bitmap_unsafe_setN,
+    mi_bitmap_clear, mi_bitmap_clear_once_set, mi_bitmap_clearN, mi_bitmap_for_each_run,
+    mi_bitmap_forall_set_typed, mi_bitmap_init, mi_bitmap_is_all_clear, mi_bitmap_is_clearN,
+    mi_bitmap_is_set, mi_bitmap_is_setN, mi_bitmap_popcountN, mi_bitmap_set, mi_bitmap_setN,
+    mi_bitmap_size, mi_bitmap_t, mi_bitmap_try_find_and_claim, mi_bitmap_unsafe_setN,
 };
 use crate::bits::{MI_INTPTR_BITS, MI_MiB};
 use crate::core_types::{
@@ -122,7 +122,9 @@ use geometry::{
     PageArenaMembership, mi_arena_page_at_slice, mi_arena_range_is_after_info_slices,
     mi_arena_size, mi_arena_slice_start, mi_arena_start, mi_heap_arena_pages, mi_heap_has_page,
 };
-pub(crate) use heap_pages::{_mi_heap_destroy_pages, _mi_heap_move_pages};
+pub(crate) use heap_pages::{
+    _mi_heap_contains_page_local, _mi_heap_destroy_pages, _mi_heap_move_pages,
+};
 pub(crate) use ids::{_mi_arena_from_id, _mi_arena_id_none, _mi_arena_memid_is_suitable};
 use ids::{
     mi_arena_id_from_arena_typed, mi_arena_is_suitable, mi_memid_create_arena, mi_page_full_size,
@@ -463,37 +465,61 @@ unsafe fn mi_arena_try_alloc_at(
     }
 
     if commit {
-        let already_committed = unsafe {
-            mi_bitmap_popcountN(
-                (*arena.cast::<MiArenaPrefix>()).slices_committed,
-                slice_index,
-                slice_count,
-            )
-        };
+        let slices_committed = unsafe { (*arena.cast::<MiArenaPrefix>()).slices_committed };
+        let already_committed =
+            unsafe { mi_bitmap_popcountN(slices_committed, slice_index, slice_count) };
         if already_committed < slice_count {
-            let mut commit_zero = false;
-            if !unsafe {
-                mi_arena_commit(
-                    arena_ptr,
-                    range,
-                    crate::core_types::CommittedBytes::new(mi_size_of_slices(slice_count)),
-                    &mut commit_zero,
-                    crate::internal::mi_committed_bytes_of_slices(slice_count - already_committed),
-                )
-            } {
-                return None;
-            }
-            if commit_zero {
-                claim.memid_mut().initially_zero = true;
-            }
-            unsafe {
-                mi_bitmap_setN(
-                    (*arena.cast::<MiArenaPrefix>()).slices_committed,
-                    slice_index,
-                    slice_count,
-                    ptr::null_mut(),
-                )
+            let commit_run = |run_start: usize, run_len: usize, is_zero_out: &mut bool| -> bool {
+                let Ok(sub_range) =
+                    crate::core_types::SliceRange::new(run_start, run_len, arena_ptr)
+                else {
+                    crate::internal::mi_assert_internal!(false);
+                    return false;
+                };
+                if !unsafe {
+                    mi_arena_commit(
+                        arena_ptr,
+                        sub_range,
+                        crate::core_types::CommittedBytes::new(mi_size_of_slices(run_len)),
+                        is_zero_out,
+                        crate::internal::mi_committed_bytes_of_slices(run_len),
+                    )
+                } {
+                    return false;
+                }
+                unsafe { mi_bitmap_setN(slices_committed, run_start, run_len, ptr::null_mut()) };
+                true
             };
+
+            if already_committed == 0 {
+                let mut commit_zero = false;
+                if !commit_run(slice_index, slice_count, &mut commit_zero) {
+                    return None;
+                }
+                if commit_zero {
+                    claim.memid_mut().initially_zero = true;
+                }
+            } else {
+                // Mixed committed/decommitted range: commit only the truly
+                // uncommitted sub-runs so `Platform::os_commit` never receives
+                // already-committed slices, and never mark the whole range
+                // `initially_zero` (already-committed slices may contain stale bytes).
+                let ok = unsafe {
+                    mi_bitmap_for_each_run(
+                        slices_committed,
+                        slice_index,
+                        slice_count,
+                        false,
+                        |run_start, run_len| {
+                            let mut sub_zero = false;
+                            commit_run(run_start, run_len, &mut sub_zero)
+                        },
+                    )
+                };
+                if !ok {
+                    return None;
+                }
+            }
             if MI_DEBUG > 1
                 && claim.memid().initially_zero
                 && !unsafe { mi_mem_is_zero(p.as_ptr(), mi_size_of_slices(slice_count)) }
@@ -1966,7 +1992,12 @@ pub(crate) unsafe fn _mi_arenas_page_alloc(
     } else if block_size_raw <= MI_MEDIUM_MAX_OBJ_SIZE {
         unsafe { mi_arenas_page_regular_alloc(owner, MI_MEDIUM_PAGE_SLICE_COUNT, block_size) }
     } else if MI_ENABLE_LARGE_PAGES != 0 && block_size_raw <= MI_LARGE_MAX_OBJ_SIZE {
+        // Fall back to a singleton page when an arena cannot fit a full 4 MiB
+        // large page (for example 2-4 MiB fixed-region kernel heaps).
         unsafe { mi_arenas_page_regular_alloc(owner, MI_LARGE_PAGE_SLICE_COUNT, block_size) }
+            .or_else(|| unsafe {
+                mi_arenas_page_singleton_alloc(owner, block_size, block_alignment)
+            })
     } else {
         // SAFETY: the outer contract keeps the thread heap, registry/backing,
         // page map, OS state, and callbacks live for singleton initialization.

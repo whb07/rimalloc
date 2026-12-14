@@ -14,7 +14,10 @@ __attribute__((constructor)) static void check_allocator(void) {
   Dl_info info;
   char wanted[4096], actual[4096];
   void* malloc_symbol = dlsym(RTLD_DEFAULT, "malloc");
-  bool (*owned)(const void*) = (bool (*)(const void*))dlsym(RTLD_DEFAULT, "mi_check_owned");
+  bool (*owned)(const void*) = (bool (*)(const void*))dlsym(RTLD_DEFAULT, "rimalloc_owns");
+  if (!owned) {
+    owned = (bool (*)(const void*))dlsym(RTLD_DEFAULT, "mi_check_owned");
+  }
   void* (*allocate)(size_t) = (void* (*)(size_t))malloc_symbol;
   void (*release)(void*) = (void (*)(void*))dlsym(RTLD_DEFAULT, "free");
   // "glibc" expects malloc from libc itself; other names are the preloaded library's path.

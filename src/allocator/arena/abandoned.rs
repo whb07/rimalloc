@@ -421,9 +421,10 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
             )
         };
     } else {
-        if !is_arena && mi_option_is_enabled(mi_option_t::mi_option_visit_abandoned) {
-            // SAFETY: `heap` owns this live detached non-arena page; the helper
-            // serializes its OS-abandoned list and keeps backing stable.
+        if !is_arena {
+            // SAFETY: `heap` owns this live detached non-arena page; tracking
+            // every OS-backed abandoned page guarantees `Heap::drop`,
+            // `Heap::abandon`, and `Heap::owns` never miss or leak OS pages.
             unsafe { os_abandoned::push_front(HeapPtr::new_unchecked(heap), page_ptr) };
         }
         // SAFETY: current_theap remains the live current-thread stats owner and
@@ -553,7 +554,7 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
         // SAFETY: the live heap and checked bin select the matching atomic
         // mapped-abandoned counter decremented after bitmap removal.
         unsafe { mi_heap_abandoned_count(heap, bin).fetch_sub_relaxed(1) };
-    } else if !is_arena && mi_option_is_enabled(mi_option_t::mi_option_visit_abandoned) {
+    } else if !is_arena {
         // SAFETY: `heap` owns this live claimed non-arena page; the helper
         // serializes removal from its OS-abandoned list before claim release.
         unsafe { os_abandoned::remove(HeapPtr::new_unchecked(heap), page_ptr) };

@@ -229,7 +229,8 @@ pub mod __capi {
         };
         unsafe {
             if align == 1
-                || crate::allocator::aligned::mi_malloc_satisfies_alignment(new_size, align)
+                || (crate::allocator::aligned::mi_malloc_satisfies_alignment(new_size, align)
+                    && (p.is_null() || (p as usize).is_multiple_of(align)))
             {
                 crate::allocator::alloc::mi_realloc(p, new_size)
             } else {
@@ -250,16 +251,7 @@ pub mod __capi {
     /// matching `size` and `align`.
     #[inline]
     pub unsafe fn free_sized(p: *mut c_void, size: usize, align: usize) {
-        if p.is_null() {
-            return;
-        }
-        unsafe {
-            if align <= 1 {
-                crate::allocator::free::mi_free_size(p, size);
-            } else {
-                crate::allocator::free::mi_free_size_aligned(p, size, align);
-            }
-        }
+        unsafe { crate::allocator::free::mi_free_size_aligned(p, size, align.max(1)) }
     }
 
     /// # Safety
@@ -316,9 +308,7 @@ pub mod __capi {
     /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
     pub unsafe fn heap_destroy(heap: *mut RawHeap) {
-        if !heap.is_null() {
-            unsafe { crate::allocator::heap::mi_heap_destroy(heap) };
-        }
+        unsafe { crate::allocator::heap::mi_heap_destroy(heap) }
     }
 
     /// # Safety
@@ -368,7 +358,8 @@ pub mod __capi {
         };
         unsafe {
             if align == 1
-                || crate::allocator::aligned::mi_malloc_satisfies_alignment(new_size, align)
+                || (crate::allocator::aligned::mi_malloc_satisfies_alignment(new_size, align)
+                    && (p.is_null() || (p as usize).is_multiple_of(align)))
             {
                 crate::allocator::alloc::mi_heap_realloc(heap, p, new_size)
             } else {
@@ -394,19 +385,27 @@ pub(crate) mod types;
 #[cfg(feature = "bench")]
 #[doc(hidden)]
 pub mod __bench {
+    pub use crate::allocator::aligned::{
+        mi_malloc_aligned, mi_realloc_aligned, mi_zalloc_aligned,
+    };
+    pub use crate::allocator::alloc::{mi_malloc, mi_realloc, mi_zalloc};
+    pub use crate::allocator::free::mi_free;
     pub use crate::internal::_mi_memcpy;
     #[cfg(feature = "bench-diagnostics")]
     pub use crate::allocator::bench_diagnostics::{
         mi_bench_page_batch_fixture_destroy, mi_bench_page_batch_fixture_new,
         mi_bench_page_batch_fixture_prepare, mi_bench_page_batch_fixture_run,
     };
+
+    #[inline(always)]
+    pub const fn satisfies_alignment(size: usize, alignment: usize) -> bool {
+        crate::allocator::aligned::mi_malloc_satisfies_alignment(size, alignment)
+    }
 }
 
 pub(crate) use internal::{atomic, bitmap, bits, random};
 pub(crate) use pal as prim;
 pub(crate) use allocator::os;
-#[allow(unused_imports)]
-pub(crate) use raw::macros as alloc_override;
 pub(crate) use types as core_types;
 
 pub use safe::{AllocError, Config, Heap, Rimalloc, Stats};

@@ -14,7 +14,6 @@ use crate::allocator::alloc;
 use crate::allocator::arena;
 use crate::allocator::free;
 use crate::allocator::heap;
-use crate::allocator::init;
 use crate::allocator::options;
 use crate::allocator::stats;
 use crate::allocator::thread_heap;
@@ -57,20 +56,15 @@ unsafe fn alloc_raw(layout: Layout, zero: bool) -> *mut u8 {
 
 #[inline]
 unsafe fn dealloc_raw(ptr: *mut u8, layout: Layout) {
-    if ptr.is_null() {
-        return;
-    }
-    unsafe {
-        if aligned::mi_malloc_satisfies_alignment(layout.size(), layout.align()) {
-            free::mi_free_size(ptr.cast(), layout.size());
-        } else {
-            free::mi_free_size_aligned(ptr.cast(), layout.size(), layout.align());
-        }
-    }
+    // SAFETY: caller proves `ptr` is a live allocation from this allocator
+    // matching `layout`; `mi_free_size_aligned` validates size and alignment
+    // only when `MI_DEBUG != 0` and inlines straight to `mi_free` in release.
+    unsafe { free::mi_free_size_aligned(ptr.cast(), layout.size(), layout.align()) };
 }
 
 #[inline]
 unsafe fn realloc_same_align(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    debug_assert!((ptr as usize).is_multiple_of(layout.align()));
     unsafe {
         if aligned::mi_malloc_satisfies_alignment(new_size, layout.align()) {
             alloc::mi_realloc(ptr.cast(), new_size).cast()
@@ -81,11 +75,193 @@ unsafe fn realloc_same_align(ptr: *mut u8, layout: Layout, new_size: usize) -> *
 }
 
 #[inline]
-unsafe fn finish_slice(raw: *mut u8, min_size: usize) -> Result<NonNull<[u8]>, AllocError> {
+unsafe fn finish_slice(
+    raw: *mut u8,
+    usable: usize,
+    min_size: usize,
+) -> Result<NonNull<[u8]>, AllocError> {
     let ptr = NonNull::new(raw).ok_or(AllocError)?;
     // SAFETY: `ptr` is a live allocation just returned by this allocator.
-    let usable = unsafe { free::mi_usable_size(ptr.as_ptr().cast()) }.max(min_size);
-    Ok(NonNull::slice_from_raw_parts(ptr, usable))
+    let len = unsafe { free::resolve_usable(ptr.as_ptr().cast(), usable) }.max(min_size);
+    Ok(NonNull::slice_from_raw_parts(ptr, len))
+}
+
+#[inline]
+fn allocate_in(
+    heap_ptr: Option<NonNull<mi_heap_t>>,
+    layout: Layout,
+    zero: bool,
+) -> Result<NonNull<[u8]>, AllocError> {
+    if layout.size() == 0 {
+        return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
+    }
+    let mut usable = 0usize;
+    let natural = aligned::mi_malloc_satisfies_alignment(layout.size(), layout.align());
+    // SAFETY: `layout.size() > 0`, `layout.align()` is a power of two, and any
+    // `Some(h)` is a live heap owned by the calling thread.
+    let raw: *mut u8 = unsafe {
+        match (heap_ptr, natural) {
+            (None, true) => alloc::alloc_with_usable(layout.size(), zero, &mut usable).cast(),
+            (None, false) => {
+                aligned::alloc_aligned_with_usable(layout.size(), layout.align(), zero, &mut usable)
+                    .cast()
+            }
+            (Some(h), true) => {
+                alloc::heap_alloc_with_usable(h.as_ptr(), layout.size(), zero, &mut usable).cast()
+            }
+            (Some(h), false) => aligned::heap_alloc_aligned_with_usable(
+                h.as_ptr(),
+                layout.size(),
+                layout.align(),
+                zero,
+                &mut usable,
+            )
+            .cast(),
+        }
+    };
+    unsafe { finish_slice(raw, usable, layout.size()) }
+}
+
+#[inline]
+unsafe fn realloc_in(
+    heap_ptr: Option<NonNull<mi_heap_t>>,
+    ptr: NonNull<u8>,
+    new_layout: Layout,
+    zero: bool,
+) -> (*mut u8, usize, usize) {
+    debug_assert!((ptr.as_ptr() as usize).is_multiple_of(new_layout.align()));
+    let mut usable_pre = 0usize;
+    let mut usable_post = 0usize;
+    let natural = aligned::mi_malloc_satisfies_alignment(new_layout.size(), new_layout.align());
+    // SAFETY: caller proves `ptr` is live in `heap_ptr` and already satisfies `new_layout.align()`.
+    let raw: *mut u8 = unsafe {
+        match (heap_ptr, natural) {
+            (None, true) => alloc::realloc_with_usable(
+                ptr.as_ptr().cast(),
+                new_layout.size(),
+                zero,
+                &mut usable_pre,
+                &mut usable_post,
+            )
+            .cast(),
+            (None, false) => aligned::realloc_aligned_with_usable(
+                ptr.as_ptr().cast(),
+                new_layout.size(),
+                new_layout.align(),
+                zero,
+                &mut usable_pre,
+                &mut usable_post,
+            )
+            .cast(),
+            (Some(h), true) => alloc::heap_realloc_with_usable(
+                h.as_ptr(),
+                ptr.as_ptr().cast(),
+                new_layout.size(),
+                zero,
+                &mut usable_pre,
+                &mut usable_post,
+            )
+            .cast(),
+            (Some(h), false) => aligned::heap_realloc_aligned_with_usable(
+                h.as_ptr(),
+                ptr.as_ptr().cast(),
+                new_layout.size(),
+                new_layout.align(),
+                zero,
+                &mut usable_pre,
+                &mut usable_post,
+            )
+            .cast(),
+        }
+    };
+    (raw, usable_pre, usable_post)
+}
+
+#[inline]
+unsafe fn alloc_copy_dealloc(
+    heap_ptr: Option<NonNull<mi_heap_t>>,
+    ptr: NonNull<u8>,
+    old_layout: Layout,
+    new_layout: Layout,
+    copy_len: usize,
+    zero: bool,
+) -> Result<NonNull<[u8]>, AllocError> {
+    let new_slice = allocate_in(heap_ptr, new_layout, zero)?;
+    // SAFETY: old and new allocations do not overlap and are valid for `copy_len` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(ptr.as_ptr(), new_slice.as_ptr().cast::<u8>(), copy_len);
+        dealloc_raw(ptr.as_ptr(), old_layout);
+    }
+    Ok(new_slice)
+}
+
+#[inline]
+unsafe fn resize_in(
+    heap_ptr: Option<NonNull<mi_heap_t>>,
+    ptr: NonNull<u8>,
+    old_layout: Layout,
+    new_layout: Layout,
+    copy_len: usize,
+) -> Result<NonNull<[u8]>, AllocError> {
+    if old_layout == new_layout {
+        return unsafe { finish_slice(ptr.as_ptr(), 0, new_layout.size()) };
+    }
+    if new_layout.align() <= old_layout.align()
+        || (ptr.as_ptr() as usize).is_multiple_of(new_layout.align())
+    {
+        // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`.
+        let (raw, _, usable_post) = unsafe { realloc_in(heap_ptr, ptr, new_layout, false) };
+        return unsafe { finish_slice(raw, usable_post, new_layout.size()) };
+    }
+    unsafe { alloc_copy_dealloc(heap_ptr, ptr, old_layout, new_layout, copy_len, false) }
+}
+
+#[inline]
+unsafe fn grow_zeroed_in(
+    heap_ptr: Option<NonNull<mi_heap_t>>,
+    ptr: NonNull<u8>,
+    old_layout: Layout,
+    new_layout: Layout,
+) -> Result<NonNull<[u8]>, AllocError> {
+    if old_layout.size() == 0 {
+        return allocate_in(heap_ptr, new_layout, true);
+    }
+    if new_layout.align() <= old_layout.align()
+        || (ptr.as_ptr() as usize).is_multiple_of(new_layout.align())
+    {
+        // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`.
+        // Zero-aware realloc keeps freshly mapped OS zero pages demand-zeroed when moving.
+        let (raw, usable_pre, usable_post) = unsafe { realloc_in(heap_ptr, ptr, new_layout, true) };
+        let grown = unsafe { finish_slice(raw, usable_post, new_layout.size())? };
+        let new_len = grown.len();
+        // Stayed in place: zero newly exposed bytes up to usable capacity.
+        // Moved to a newly zeroed block: only clear copied old slack beyond `old_layout.size()`.
+        let zero_end = if raw == ptr.as_ptr() {
+            new_len
+        } else {
+            usable_pre.min(new_layout.size()).min(new_len)
+        };
+        if zero_end > old_layout.size() {
+            // SAFETY: `raw` is valid for `new_len >= zero_end >= old_layout.size()` bytes.
+            unsafe {
+                raw.add(old_layout.size())
+                    .write_bytes(0, zero_end - old_layout.size());
+            }
+        }
+        return Ok(grown);
+    }
+    // Tighter alignment not satisfied by `ptr`: allocate_zeroed preserves OS
+    // demand-zeroing on fresh pages without eagerly zeroing the tail.
+    unsafe {
+        alloc_copy_dealloc(
+            heap_ptr,
+            ptr,
+            old_layout,
+            new_layout,
+            old_layout.size(),
+            true,
+        )
+    }
 }
 
 /// Process-wide `rimalloc` allocator handle.
@@ -116,21 +292,13 @@ impl Rimalloc {
     /// length is the actual usable capacity (`>= layout.size()`).
     #[inline]
     pub fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        if layout.size() == 0 {
-            return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
-        }
-        // SAFETY: `layout.size() > 0` and `layout.align()` is a power of two.
-        unsafe { finish_slice(alloc_raw(layout, false), layout.size()) }
+        allocate_in(None, layout, false)
     }
 
     /// Allocates a zero-initialized block satisfying `layout`.
     #[inline]
     pub fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        if layout.size() == 0 {
-            return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
-        }
-        // SAFETY: `layout.size() > 0` and `layout.align()` is a power of two.
-        unsafe { finish_slice(alloc_raw(layout, true), layout.size()) }
+        allocate_in(None, layout, true)
     }
 
     /// Deallocates a block previously returned by [`Rimalloc`].
@@ -168,22 +336,7 @@ impl Rimalloc {
         if old_layout.size() == 0 {
             return self.allocate(new_layout);
         }
-        if new_layout.align() == old_layout.align() {
-            // SAFETY: caller proves `ptr` is live with `old_layout`.
-            let raw = unsafe { realloc_same_align(ptr.as_ptr(), new_layout, new_layout.size()) };
-            return unsafe { finish_slice(raw, new_layout.size()) };
-        }
-        let new_slice = self.allocate(new_layout)?;
-        // SAFETY: old and new allocations do not overlap and are valid for `old_layout.size()`.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                ptr.as_ptr(),
-                new_slice.as_ptr().cast::<u8>(),
-                old_layout.size(),
-            );
-            self.deallocate(ptr, old_layout);
-        }
-        Ok(new_slice)
+        unsafe { resize_in(None, ptr, old_layout, new_layout, old_layout.size()) }
     }
 
     /// Like [`grow`](Self::grow), zero-initializing bytes in
@@ -200,23 +353,7 @@ impl Rimalloc {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new_layout.size() >= old_layout.size());
-        if old_layout.size() == 0 {
-            return self.allocate_zeroed(new_layout);
-        }
-        // SAFETY: forwarded from caller contract.
-        let grown = unsafe { self.grow(ptr, old_layout, new_layout)? };
-        let new_len = grown.len();
-        if new_len > old_layout.size() {
-            // SAFETY: `grown` is uniquely writable across `0..new_len`.
-            unsafe {
-                grown
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(old_layout.size())
-                    .write_bytes(0, new_len - old_layout.size());
-            }
-        }
-        Ok(grown)
+        unsafe { grow_zeroed_in(None, ptr, old_layout, new_layout) }
     }
 
     /// Shrinks an existing allocation to `new_layout` (`new_layout.size() <=
@@ -239,22 +376,7 @@ impl Rimalloc {
             unsafe { self.deallocate(ptr, old_layout) };
             return Ok(NonNull::slice_from_raw_parts(dangling_for(new_layout), 0));
         }
-        if new_layout.align() == old_layout.align() {
-            // SAFETY: caller proves `ptr` is live with `old_layout`.
-            let raw = unsafe { realloc_same_align(ptr.as_ptr(), new_layout, new_layout.size()) };
-            return unsafe { finish_slice(raw, new_layout.size()) };
-        }
-        let new_slice = self.allocate(new_layout)?;
-        // SAFETY: old and new allocations do not overlap and are valid for `new_layout.size()`.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                ptr.as_ptr(),
-                new_slice.as_ptr().cast::<u8>(),
-                new_layout.size(),
-            );
-            self.deallocate(ptr, old_layout);
-        }
-        Ok(new_slice)
+        unsafe { resize_in(None, ptr, old_layout, new_layout, new_layout.size()) }
     }
 
     /// Lock-free, non-allocating fast-path allocation from the current thread's
@@ -301,12 +423,17 @@ impl Rimalloc {
         unsafe { free::mi_usable_size(ptr.as_ptr().cast()) }
     }
 
-    /// Returns `true` if `ptr` points to an active allocation owned by
-    /// `rimalloc`.
+    /// Returns `true` if `ptr` lies within a live allocator page currently
+    /// managed by `rimalloc`.
+    ///
+    /// This performs a lock-free page-map membership check and does not test
+    /// whether an individual block inside a live page has already been freed.
     #[inline]
     #[must_use]
     pub fn owns(&self, ptr: *const u8) -> bool {
-        // SAFETY: `mi_check_owned` accepts null and arbitrary foreign pointers.
+        // SAFETY: `mi_check_owned` reads only the immortal atomic page map and
+        // accepts null and arbitrary foreign pointers without dereferencing
+        // page metadata.
         unsafe { heap::mi_check_owned(ptr.cast()) }
     }
 
@@ -386,37 +513,13 @@ impl Heap {
     /// Allocates a block satisfying `layout` from this heap.
     #[inline]
     pub fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        if layout.size() == 0 {
-            return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
-        }
-        // SAFETY: `self.ptr` is a live heap owned by the calling thread.
-        let raw = unsafe {
-            if aligned::mi_malloc_satisfies_alignment(layout.size(), layout.align()) {
-                alloc::mi_heap_malloc(self.ptr.as_ptr(), layout.size()).cast::<u8>()
-            } else {
-                aligned::mi_heap_malloc_aligned(self.ptr.as_ptr(), layout.size(), layout.align())
-                    .cast::<u8>()
-            }
-        };
-        unsafe { finish_slice(raw, layout.size()) }
+        allocate_in(Some(self.ptr), layout, false)
     }
 
     /// Allocates a zero-initialized block satisfying `layout` from this heap.
     #[inline]
     pub fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        if layout.size() == 0 {
-            return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
-        }
-        // SAFETY: `self.ptr` is a live heap owned by the calling thread.
-        let raw = unsafe {
-            if aligned::mi_malloc_satisfies_alignment(layout.size(), layout.align()) {
-                alloc::mi_heap_zalloc(self.ptr.as_ptr(), layout.size()).cast::<u8>()
-            } else {
-                aligned::mi_heap_zalloc_aligned(self.ptr.as_ptr(), layout.size(), layout.align())
-                    .cast::<u8>()
-            }
-        };
-        unsafe { finish_slice(raw, layout.size()) }
+        allocate_in(Some(self.ptr), layout, true)
     }
 
     /// Deallocates a block previously allocated from this heap.
@@ -451,35 +554,7 @@ impl Heap {
         if old_layout.size() == 0 {
             return self.allocate(new_layout);
         }
-        if new_layout.align() == old_layout.align() {
-            // SAFETY: `self.ptr` is live and `ptr` belongs to this heap.
-            let raw = unsafe {
-                if aligned::mi_malloc_satisfies_alignment(new_layout.size(), new_layout.align()) {
-                    alloc::mi_heap_realloc(self.ptr.as_ptr(), ptr.as_ptr().cast(), new_layout.size())
-                        .cast::<u8>()
-                } else {
-                    aligned::mi_heap_realloc_aligned(
-                        self.ptr.as_ptr(),
-                        ptr.as_ptr().cast(),
-                        new_layout.size(),
-                        new_layout.align(),
-                    )
-                    .cast::<u8>()
-                }
-            };
-            return unsafe { finish_slice(raw, new_layout.size()) };
-        }
-        let new_slice = self.allocate(new_layout)?;
-        // SAFETY: old and new allocations do not overlap and are valid for `old_layout.size()`.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                ptr.as_ptr(),
-                new_slice.as_ptr().cast::<u8>(),
-                old_layout.size(),
-            );
-            self.deallocate(ptr, old_layout);
-        }
-        Ok(new_slice)
+        unsafe { resize_in(Some(self.ptr), ptr, old_layout, new_layout, old_layout.size()) }
     }
 
     /// Like [`grow`](Self::grow), zero-initializing newly added bytes.
@@ -495,23 +570,7 @@ impl Heap {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new_layout.size() >= old_layout.size());
-        if old_layout.size() == 0 {
-            return self.allocate_zeroed(new_layout);
-        }
-        // SAFETY: forwarded from caller contract.
-        let grown = unsafe { self.grow(ptr, old_layout, new_layout)? };
-        let new_len = grown.len();
-        if new_len > old_layout.size() {
-            // SAFETY: `grown` is uniquely writable across `0..new_len`.
-            unsafe {
-                grown
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(old_layout.size())
-                    .write_bytes(0, new_len - old_layout.size());
-            }
-        }
-        Ok(grown)
+        unsafe { grow_zeroed_in(Some(self.ptr), ptr, old_layout, new_layout) }
     }
 
     /// Shrinks an existing allocation from this heap to `new_layout`.
@@ -533,43 +592,22 @@ impl Heap {
             unsafe { self.deallocate(ptr, old_layout) };
             return Ok(NonNull::slice_from_raw_parts(dangling_for(new_layout), 0));
         }
-        if new_layout.align() == old_layout.align() {
-            // SAFETY: `self.ptr` is live and `ptr` belongs to this heap.
-            let raw = unsafe {
-                if aligned::mi_malloc_satisfies_alignment(new_layout.size(), new_layout.align()) {
-                    alloc::mi_heap_realloc(self.ptr.as_ptr(), ptr.as_ptr().cast(), new_layout.size())
-                        .cast::<u8>()
-                } else {
-                    aligned::mi_heap_realloc_aligned(
-                        self.ptr.as_ptr(),
-                        ptr.as_ptr().cast(),
-                        new_layout.size(),
-                        new_layout.align(),
-                    )
-                    .cast::<u8>()
-                }
-            };
-            return unsafe { finish_slice(raw, new_layout.size()) };
-        }
-        let new_slice = self.allocate(new_layout)?;
-        // SAFETY: old and new allocations do not overlap and are valid for `new_layout.size()`.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                ptr.as_ptr(),
-                new_slice.as_ptr().cast::<u8>(),
-                new_layout.size(),
-            );
-            self.deallocate(ptr, old_layout);
-        }
-        Ok(new_slice)
+        unsafe { resize_in(Some(self.ptr), ptr, old_layout, new_layout, new_layout.size()) }
     }
 
-    /// Returns `true` if `ptr` points to a live allocation belonging to this
-    /// heap.
+    /// Returns `true` if `ptr` lies within a live allocator page currently
+    /// owned by this heap.
+    ///
+    /// This checks page-level ownership without dereferencing foreign page
+    /// metadata and does not test whether an individual block inside a live
+    /// page has already been freed.
     #[inline]
     #[must_use]
     pub fn owns(&self, ptr: *const u8) -> bool {
-        // SAFETY: `self.ptr` is live and `mi_heap_contains` accepts arbitrary `ptr`.
+        // SAFETY: `self.ptr` is live, `Heap` is `!Send`/`!Sync` so any active
+        // thread heap belongs exclusively to the calling thread, and
+        // `mi_heap_contains` accepts arbitrary `ptr` without dereferencing
+        // foreign page metadata.
         unsafe { heap::mi_heap_contains(self.ptr.as_ptr().cast_const(), ptr.cast()) }
     }
 
@@ -631,6 +669,9 @@ pub struct Stats {
 
 impl Stats {
     /// Captures a point-in-time snapshot of process-wide allocator statistics.
+    ///
+    /// Does not initialize a thread heap if the calling thread has not
+    /// allocated from `rimalloc`.
     #[inline]
     pub fn capture() -> Self {
         #[inline]
@@ -638,22 +679,18 @@ impl Stats {
             if v <= 0 { 0 } else { v as u64 }
         }
 
-        let mut raw = stats::mi_stats_t::default();
-        // SAFETY: `raw` is stack-local writable storage.
-        unsafe { stats::mi_stats_init(ptr::addr_of_mut!(raw)) };
-        init::mi_thread_init();
-        if !unsafe { stats::mi_stats_get(ptr::addr_of_mut!(raw)) } {
+        let Some(raw) = stats::mi_stats_summary_get() else {
             return Self::default();
-        }
+        };
         Self {
-            reserved_bytes: clamp_u64(raw.reserved.current),
-            peak_reserved_bytes: clamp_u64(raw.reserved.peak),
-            committed_bytes: clamp_u64(raw.committed.current),
-            peak_committed_bytes: clamp_u64(raw.committed.peak),
-            pages_active: clamp_u64(raw.pages.current),
-            pages_abandoned: clamp_u64(raw.pages_abandoned.current),
-            arena_count: clamp_u64(raw.arena_count.total),
-            active_threads: clamp_u64(raw.threads.current),
+            reserved_bytes: clamp_u64(raw.reserved_current),
+            peak_reserved_bytes: clamp_u64(raw.reserved_peak),
+            committed_bytes: clamp_u64(raw.committed_current),
+            peak_committed_bytes: clamp_u64(raw.committed_peak),
+            pages_active: clamp_u64(raw.pages_current),
+            pages_abandoned: clamp_u64(raw.pages_abandoned_current),
+            arena_count: clamp_u64(raw.arena_count_total),
+            active_threads: clamp_u64(raw.threads_current),
         }
     }
 }
@@ -683,10 +720,12 @@ impl Config {
     /// Sets the purge delay in milliseconds (`0` = immediate, `< 0` = disabled).
     #[inline]
     pub fn set_purge_delay_ms(delay_ms: i64) {
-        options::mi_option_set(
-            options::mi_option_t::mi_option_purge_delay,
-            delay_ms as core::ffi::c_long,
-        );
+        let clamped = core::ffi::c_long::try_from(delay_ms).unwrap_or(if delay_ms < 0 {
+            core::ffi::c_long::MIN
+        } else {
+            core::ffi::c_long::MAX
+        });
+        options::mi_option_set(options::mi_option_t::mi_option_purge_delay, clamped);
     }
 
     /// Whether newly reserved memory is eagerly committed.
@@ -880,5 +919,198 @@ mod tests {
 
         let err = AllocError;
         assert_eq!(err, AllocError);
+    }
+
+    #[test]
+    fn heap_abandon_preserves_os_backed_allocations() {
+        let heap = Heap::new().unwrap();
+        // Alignment > 64 KiB (MI_ARENA_SLICE_ALIGN) forces direct OS-backed singleton pages.
+        let layout = Layout::from_size_align(64, 128 * 1024).unwrap();
+        let b1 = heap.allocate_zeroed(layout).unwrap();
+        let b2 = heap.allocate_zeroed(layout).unwrap();
+        assert!(heap.owns(b1.as_ptr().cast()));
+        assert!(heap.owns(b2.as_ptr().cast()));
+        unsafe {
+            b1.as_ptr().cast::<u8>().write_bytes(0xA1, 64);
+            b2.as_ptr().cast::<u8>().write_bytes(0xB2, 64);
+        }
+
+        heap.abandon();
+
+        assert!(Rimalloc.owns(b1.as_ptr().cast()));
+        assert!(Rimalloc.owns(b2.as_ptr().cast()));
+        unsafe {
+            assert!(
+                core::slice::from_raw_parts(b1.as_ptr().cast::<u8>(), 64)
+                    .iter()
+                    .all(|&b| b == 0xA1)
+            );
+            assert!(
+                core::slice::from_raw_parts(b2.as_ptr().cast::<u8>(), 64)
+                    .iter()
+                    .all(|&b| b == 0xB2)
+            );
+            Rimalloc.deallocate(b1.cast(), layout);
+            Rimalloc.deallocate(b2.cast(), layout);
+        }
+    }
+
+    #[cfg(all(feature = "std", not(miri)))]
+    #[test]
+    fn owns_is_safe_under_concurrent_os_page_teardown() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let addr = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let addr_reader = Arc::clone(&addr);
+        let done_reader = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let local_heap = Heap::new().unwrap();
+            let probe = local_heap
+                .allocate(Layout::from_size_align(64, 16).unwrap())
+                .unwrap();
+            while !done_reader.load(Ordering::Acquire) {
+                let p = addr_reader.load(Ordering::Acquire) as *const u8;
+                let _ = Rimalloc.owns(p);
+                assert!(!local_heap.owns(p));
+                assert!(local_heap.owns(probe.as_ptr().cast()));
+            }
+            unsafe {
+                local_heap.deallocate(probe.cast(), Layout::from_size_align(64, 16).unwrap())
+            };
+        });
+
+        let os_layout = Layout::from_size_align(64, 128 * 1024).unwrap();
+        for _ in 0..64 {
+            let heap = Heap::new().unwrap();
+            let block = heap.allocate(os_layout).unwrap();
+            addr.store(block.as_ptr().cast::<u8>() as usize, Ordering::Release);
+            std::thread::yield_now();
+            drop(heap);
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn stats_capture_does_not_initialize_fresh_thread() {
+        std::thread::spawn(|| {
+            // Under `--features interpose`, `std::thread::spawn` itself may
+            // allocate through rimalloc before the closure runs; explicitly
+            // tear down the thread's allocator state so we always test the
+            // uninitialized -> `Stats::capture()` -> still uninitialized path.
+            crate::allocator::init::mi_thread_done();
+            assert!(!unsafe { crate::allocator::init::_mi_thread_is_initialized() });
+            let stats = Stats::capture();
+            assert!(stats.peak_reserved_bytes >= stats.reserved_bytes);
+            assert!(stats.peak_committed_bytes >= stats.committed_bytes);
+            assert!(!unsafe { crate::allocator::init::_mi_thread_is_initialized() });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn config_setters_and_reserve_os_memory_bounds() {
+        // Reserve rejects zero and overflow without panicking.
+        assert_eq!(Config::reserve_os_memory(0, false, false), Err(AllocError));
+        assert_eq!(
+            Config::reserve_os_memory(usize::MAX, false, false),
+            Err(AllocError)
+        );
+        assert_eq!(
+            Config::reserve_os_memory(usize::MAX - 1024, false, false),
+            Err(AllocError)
+        );
+
+        let prev_delay = Config::purge_delay_ms();
+        Config::set_purge_delay_ms(50);
+        assert_eq!(Config::purge_delay_ms(), 50);
+        Config::set_purge_delay_ms(i64::MAX);
+        assert!(Config::purge_delay_ms() > 0);
+        Config::set_purge_delay_ms(i64::MIN);
+        assert!(Config::purge_delay_ms() < 0);
+        Config::set_purge_delay_ms(prev_delay);
+
+        let prev_eager = Config::eager_commit();
+        Config::set_eager_commit(!prev_eager);
+        assert_eq!(Config::eager_commit(), !prev_eager);
+        Config::set_eager_commit(prev_eager);
+
+        let prev_large = Config::allow_large_os_pages();
+        Config::set_allow_large_os_pages(!prev_large);
+        assert_eq!(Config::allow_large_os_pages(), !prev_large);
+        Config::set_allow_large_os_pages(prev_large);
+
+        let prev_thp = Config::allow_thp();
+        Config::set_allow_thp(!prev_thp);
+        assert_eq!(Config::allow_thp(), !prev_thp);
+        Config::set_allow_thp(prev_thp);
+
+        let prev_stats = Config::show_stats_on_exit();
+        Config::set_show_stats_on_exit(!prev_stats);
+        assert_eq!(Config::show_stats_on_exit(), !prev_stats);
+        Config::set_show_stats_on_exit(prev_stats);
+    }
+
+    #[test]
+    fn try_alloc_atomic_handles_zst_and_sub_align_layouts() {
+        let alloc = Rimalloc;
+        // Warm up the 16-byte / 32-byte and 64-byte bins.
+        let warm16 = Layout::from_size_align(16, 16).unwrap();
+        let w16 = alloc.allocate(warm16).unwrap();
+        unsafe { alloc.deallocate(w16.cast(), warm16) };
+
+        // Zero-sized layouts must return None rather than leaking a real block.
+        for &align in &[1usize, 2, 4, 8, 16] {
+            let zst = Layout::from_size_align(0, align).unwrap();
+            assert!(unsafe { alloc.try_alloc_atomic(zst) }.is_none());
+            assert!(unsafe { alloc.try_alloc_zeroed_atomic(zst) }.is_none());
+        }
+
+        // `0 < size < align <= 16` must succeed cleanly without tripping MI_PADDING assertions.
+        for &(size, align) in &[(1usize, 8usize), (4, 16), (12, 16)] {
+            let layout = Layout::from_size_align(size, align).unwrap();
+            if let Some(p) = unsafe { alloc.try_alloc_zeroed_atomic(layout) } {
+                assert_eq!(p.as_ptr() as usize % align, 0);
+                unsafe {
+                    assert!(core::slice::from_raw_parts(p.as_ptr(), size).iter().all(|&b| b == 0));
+                    alloc.deallocate(p, layout);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grow_zeroed_clears_old_slack_and_preserves_prefix() {
+        let alloc = Rimalloc;
+        let l1 = Layout::from_size_align(20, 8).unwrap();
+        let b1 = alloc.allocate(l1).unwrap();
+        let b1_len = b1.len();
+        unsafe {
+            // Fill the ENTIRE usable span (including slack beyond 20 bytes) with 0xDD.
+            b1.as_ptr().cast::<u8>().write_bytes(0xDD, b1_len);
+        }
+        // Grow within same or larger class via grow_zeroed; bytes 20..new_len MUST be zero.
+        let l2 = Layout::from_size_align(28, 8).unwrap();
+        let b2 = unsafe { alloc.grow_zeroed(b1.cast(), l1, l2).unwrap() };
+        unsafe {
+            let s = core::slice::from_raw_parts(b2.as_ptr().cast::<u8>(), b2.len());
+            assert!(s[..20].iter().all(|&b| b == 0xDD));
+            assert!(s[20..].iter().all(|&b| b == 0));
+            // Fill again and force a move across size classes with alignment relaxation.
+            b2.as_ptr().cast::<u8>().write_bytes(0xEE, b2.len());
+        }
+        let l3 = Layout::from_size_align(512, 4).unwrap();
+        let b3 = unsafe { alloc.grow_zeroed(b2.cast(), l2, l3).unwrap() };
+        unsafe {
+            let s = core::slice::from_raw_parts(b3.as_ptr().cast::<u8>(), b3.len());
+            assert!(s[..28].iter().all(|&b| b == 0xEE));
+            assert!(s[28..].iter().all(|&b| b == 0));
+            alloc.deallocate(b3.cast(), l3);
+        }
     }
 }

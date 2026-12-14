@@ -1,6 +1,22 @@
 // Linux architectural probes. Harness storage uses the system allocator; only
-// explicit calls through Api use the allocator under test. See benches/README.md.
+// explicit calls through Api use the allocator under test. Supports both the
+// sealed v2 `rimalloc_*` C ABI (`include/rimalloc.h`) and upstream C `mi_*`.
+#if __has_include("mimalloc.h")
 #include "mimalloc.h"
+#else
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef struct mi_heap_s mi_heap_t;
+typedef struct mi_heap_area_s mi_heap_area_t;
+typedef bool (*mi_block_visit_fun)(const mi_heap_t*, const mi_heap_area_t*, void*, size_t, void*);
+typedef enum mi_option_e {
+  mi_option_purge_delay = 15,
+  mi_option_arena_purge_mult = 23,
+  mi_option_page_full_retain = 29,
+  mi_option_allow_thp = 35,
+} mi_option_t;
+#endif
 #include <algorithm>
 #include <barrier>
 #include <chrono>
@@ -15,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -30,36 +47,72 @@ static size_t os_page;
 
 struct Api {
   void* handle;
-  decltype(&mi_malloc) alloc;
-  decltype(&mi_free) free;
-  decltype(&mi_collect) collect;
-  decltype(&mi_thread_done) thread_done;
-  decltype(&mi_heap_new) heap_new;
-  decltype(&mi_heap_malloc) heap_alloc;
-  decltype(&mi_heap_delete) heap_delete;
-  decltype(&mi_heap_collect) heap_collect;
-  decltype(&mi_heap_visit_blocks) visit;
-  decltype(&mi_option_get) option_get;
-  decltype(&mi_option_set) option_set;
-  template<class T> T symbol(const char* name) {
+  void* (*raw_rimalloc_alloc)(size_t, size_t) = nullptr;
+  void* (*raw_rimalloc_heap_alloc)(mi_heap_t*, size_t, size_t) = nullptr;
+  void* (*raw_mi_malloc)(size_t) = nullptr;
+  void* (*raw_mi_heap_malloc)(mi_heap_t*, size_t) = nullptr;
+  void (*free)(void*) = nullptr;
+  void (*collect)(bool) = nullptr;
+  void (*raw_thread_init)() = nullptr;
+  void (*raw_thread_done)() = nullptr;
+  mi_heap_t* (*heap_new)() = nullptr;
+  void (*heap_delete)(mi_heap_t*) = nullptr;
+  void (*raw_heap_collect)(mi_heap_t*, bool) = nullptr;
+  bool (*visit)(const mi_heap_t*, bool, mi_block_visit_fun, void*) = nullptr;
+  long (*raw_option_get)(mi_option_t) = nullptr;
+  void (*raw_option_set)(mi_option_t, long) = nullptr;
+
+  template<class T> void load(T& field, const char* name, bool required = true) {
     auto p = dlsym(handle, name);
-    if (!p) throw std::runtime_error(std::string("missing allocator symbol: ") + name);
-    return reinterpret_cast<T>(p);
+    if (required && !p) throw std::runtime_error(std::string("missing allocator symbol: ") + name);
+    field = reinterpret_cast<T>(p);
   }
+
+  void* alloc(size_t size) const {
+    return raw_rimalloc_alloc ? raw_rimalloc_alloc(size, 0) : raw_mi_malloc(size);
+  }
+  void thread_init() const { if (raw_thread_init) raw_thread_init(); }
+  void thread_done() const { if (raw_thread_done) raw_thread_done(); }
+  void* heap_alloc(mi_heap_t* h, size_t size) const {
+    return raw_rimalloc_heap_alloc ? raw_rimalloc_heap_alloc(h, size, 0) : raw_mi_heap_malloc(h, size);
+  }
+  void heap_collect(mi_heap_t* h, bool force) const {
+    if (raw_heap_collect) raw_heap_collect(h, force);
+    else collect(force);
+  }
+  long option_get(mi_option_t opt) const { return raw_option_get ? raw_option_get(opt) : -1; }
+  void option_set(mi_option_t opt, long val) const { if (raw_option_set) raw_option_set(opt, val); }
+
   explicit Api(const std::string& path) {
     handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle) throw std::runtime_error(dlerror());
-#define LOAD(field, name) field = symbol<decltype(field)>(#name)
-    LOAD(alloc, mi_malloc); LOAD(free, mi_free); LOAD(collect, mi_collect);
-    LOAD(thread_done, mi_thread_done); LOAD(heap_new, mi_heap_new);
-    LOAD(heap_alloc, mi_heap_malloc); LOAD(heap_delete, mi_heap_delete);
-    LOAD(heap_collect, mi_heap_collect);
-    LOAD(visit, mi_heap_visit_blocks); LOAD(option_get, mi_option_get);
-    LOAD(option_set, mi_option_set);
-#undef LOAD
+    load(raw_rimalloc_alloc, "rimalloc_alloc", false);
+    if (raw_rimalloc_alloc) {
+      load(free, "rimalloc_free");
+      load(collect, "rimalloc_collect");
+      load(heap_new, "rimalloc_heap_new");
+      load(raw_rimalloc_heap_alloc, "rimalloc_heap_alloc");
+      load(heap_delete, "rimalloc_heap_destroy");
+    } else {
+      load(raw_mi_malloc, "mi_malloc");
+      load(free, "mi_free");
+      load(collect, "mi_collect");
+      load(raw_thread_init, "mi_thread_init", false);
+      load(raw_thread_done, "mi_thread_done");
+      load(heap_new, "mi_heap_new");
+      load(raw_mi_heap_malloc, "mi_heap_malloc");
+      load(heap_delete, "mi_heap_delete");
+      load(raw_heap_collect, "mi_heap_collect");
+      load(visit, "mi_heap_visit_blocks");
+      load(raw_option_get, "mi_option_get");
+      load(raw_option_set, "mi_option_set");
+    }
     // Reject a dependency's symbols (e.g. an accidental system mimalloc).
+    void* primary_alloc = raw_rimalloc_alloc
+        ? reinterpret_cast<void*>(raw_rimalloc_alloc)
+        : reinterpret_cast<void*>(raw_mi_malloc);
     Dl_info owner{};
-    for (auto address : {reinterpret_cast<void*>(alloc), reinterpret_cast<void*>(free)}) {
+    for (auto address : {primary_alloc, reinterpret_cast<void*>(free)}) {
       if (!dladdr(address, &owner)) throw std::runtime_error("cannot identify allocator symbol");
       char requested[4096], actual[4096];
       if (!realpath(path.c_str(), requested) || !realpath(owner.dli_fname, actual) ||
@@ -128,6 +181,24 @@ static bool page_visitor(const mi_heap_t*, const mi_heap_area_t*, void* block, s
   }
   return true;
 }
+static Pages group_pages(Api& api, mi_heap_t* heap, const std::vector<void*>& all) {
+  Pages pages;
+  if (api.visit) {
+    if (!api.visit(heap, true, page_visitor, &pages)) throw std::runtime_error("heap visitor failed");
+    pages.erase(std::remove_if(pages.begin(), pages.end(), [](const auto& p) { return p.empty(); }), pages.end());
+    return pages;
+  }
+  // Fallback for sealed `rimalloc_*` C ABI without `mi_heap_visit_blocks`:
+  // group blocks by 64 KiB allocator slice address.
+  std::unordered_map<uintptr_t, size_t> slice_to_idx;
+  for (void* p : all) {
+    uintptr_t slice = reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(65536 - 1);
+    auto [it, inserted] = slice_to_idx.emplace(slice, pages.size());
+    if (inserted) pages.emplace_back();
+    pages[it->second].push_back(p);
+  }
+  return pages;
+}
 static void occupancy(Api& api, const Config& c) {
   auto heap = api.heap_new();
   if (!heap) throw std::runtime_error("heap creation failed");
@@ -135,10 +206,8 @@ static void occupancy(Api& api, const Config& c) {
   auto before = snapshot(); auto start = Clock::now();
   allocate(api, all, c.block, heap);
   const auto fill_ns = elapsed(start);
-  Pages pages;
-  if (!api.visit(heap, true, page_visitor, &pages)) throw std::runtime_error("heap visitor failed");
+  Pages pages = group_pages(api, heap, all);
   size_t visited = 0;
-  pages.erase(std::remove_if(pages.begin(), pages.end(), [](const auto& p) { return p.empty(); }), pages.end());
   for (auto& page : pages) visited += page.size();
   if (visited != all.size() || pages.empty()) throw std::runtime_error("heap visitor allocation count mismatch");
   emit("filled", 0, fill_ns, all.size(), all.size() * c.block, before, pages.size());
@@ -166,11 +235,8 @@ static void occupancy(Api& api, const Config& c) {
   std::vector<void*> packed(pages.size());
   before = snapshot(); start = Clock::now(); allocate(api, packed, c.block, heap);
   const double packed_ns = elapsed(start);
-  Pages packed_pages;
-  if (!api.visit(heap, true, page_visitor, &packed_pages)) throw std::runtime_error("heap visitor failed");
-  size_t occupied = 0;
-  for (const auto& page : packed_pages) occupied += !page.empty();
-  emit("packed-same-live", 0, packed_ns, packed.size(), packed.size() * c.block, before, occupied);
+  Pages packed_pages = group_pages(api, heap, packed);
+  emit("packed-same-live", 0, packed_ns, packed.size(), packed.size() * c.block, before, packed_pages.size());
   verify(packed, c.block); release(api, packed); api.heap_delete(heap); api.collect(true);
 }
 
@@ -251,7 +317,6 @@ static void churn(Api& api, const Config& c) {
 // X33: all four arms have the same initialized owner/helper history. The
 // controller samples /proc externally and acknowledges each phase on stdin.
 static void burst_idle(Api& api, const Config& c) {
-  const auto thread_init = api.symbol<decltype(&mi_thread_init)>("mi_thread_init");
   std::vector<void*> pool(c.bytes / c.block, nullptr);
   const bool empty = c.action == "empty";
   const size_t count = empty ? 0 : pool.size();
@@ -262,7 +327,7 @@ static void burst_idle(Api& api, const Config& c) {
     double work_ns = 0;
   } owner, helper;
   auto work = [&](Worker& worker) {
-    thread_init();
+    api.thread_init();
     worker.sync.arrive_and_wait();
     for (;;) {
       worker.sync.arrive_and_wait();

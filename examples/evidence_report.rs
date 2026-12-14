@@ -64,6 +64,20 @@ fn usage() -> libc::rusage {
     unsafe { usage.assume_init() }
 }
 
+fn json_u64_field(json: &str, key: &str) -> u64 {
+    let needle = format!("\"{key}\":");
+    let Some(pos) = json.find(&needle) else {
+        return 0;
+    };
+    let rest = &json[pos + needle.len()..];
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().unwrap_or(0)
+}
+
 fn main() {
     let usage_before = usage();
     #[cfg(feature = "bench-diagnostics")]
@@ -165,6 +179,13 @@ fn main() {
     } else {
         0.0
     };
+    let searches = json_u64_field(&diagnostics, "page_queue_searches");
+    let candidates = json_u64_field(&diagnostics, "page_queue_candidates_scanned");
+    let page_search_length = if searches > 0 {
+        candidates as f64 / searches as f64
+    } else {
+        0.0
+    };
     let p99 = percentile(&mut samples, 99, 100);
     let p999 = percentile(&mut samples, 999, 1000);
     let remote_p99 = percentile(&mut remote_samples, 99, 100);
@@ -172,7 +193,7 @@ fn main() {
     let concurrent_remote_p99 = percentile(&mut concurrent_remote_samples, 99, 100);
     let concurrent_remote_p999 = percentile(&mut concurrent_remote_samples, 999, 1000);
     println!(
-        "{{\"schema\":1,\"artifact_mode\":\"default-rust\",\"peak_rss_kib\":{},\"baseline_peak_rss_kib\":{},\"peak_rss_delta_kib\":{},\"committed_bytes\":{},\"live_requested_bytes\":{},\"page_occupancy\":{},\"page_occupied_bytes\":{},\"page_capacity_bytes\":{},\"minor_page_faults\":{},\"major_page_faults\":{},\"sampled_alloc_free_p99_ns\":{},\"sampled_alloc_free_p999_ns\":{},\"sampled_remote_free_p99_ns\":{},\"sampled_remote_free_p999_ns\":{},\"sampled_concurrent_remote_free_p99_ns\":{},\"sampled_concurrent_remote_free_p999_ns\":{},\"allocator\":{}}}",
+        "{{\"schema\":1,\"artifact_mode\":\"default-rust\",\"peak_rss_kib\":{},\"baseline_peak_rss_kib\":{},\"peak_rss_delta_kib\":{},\"committed_bytes\":{},\"live_requested_bytes\":{},\"page_occupancy\":{},\"page_occupied_bytes\":{},\"page_capacity_bytes\":{},\"page_search_length\":{},\"minor_page_faults\":{},\"major_page_faults\":{},\"sampled_alloc_free_p99_ns\":{},\"sampled_alloc_free_p999_ns\":{},\"sampled_remote_free_p99_ns\":{},\"sampled_remote_free_p999_ns\":{},\"sampled_concurrent_remote_free_p99_ns\":{},\"sampled_concurrent_remote_free_p999_ns\":{},\"allocator\":{}}}",
         usage_after.ru_maxrss,
         usage_before.ru_maxrss,
         usage_after.ru_maxrss.saturating_sub(usage_before.ru_maxrss),
@@ -181,6 +202,7 @@ fn main() {
         occupancy_ratio,
         occupied_bytes,
         capacity_bytes,
+        page_search_length,
         usage_after.ru_minflt.saturating_sub(usage_before.ru_minflt),
         usage_after.ru_majflt.saturating_sub(usage_before.ru_majflt),
         p99,

@@ -199,7 +199,15 @@ pub(super) unsafe fn mi_arena_reserve(
 
     let min_reserve = crate::prim::arena_min_size();
     let req_align = min_reserve.min(MI_ARENA_MAX_CHUNK_OBJ_SIZE);
-    let req_size = _mi_align_up(req_size.saturating_add(req_align), req_align);
+    // Keep standard 32 MiB+ arenas adding a full chunk headroom, while small
+    // kernel arenas (`min_reserve < 32 MiB`) add only slice/metadata slack so a
+    // small-page request reserves `min_reserve` (e.g. 2 MiB) instead of `2 * min_reserve`.
+    let meta_headroom = if min_reserve < MI_ARENA_MIN_SIZE {
+        MI_ARENA_SLICE_SIZE * 2
+    } else {
+        req_align
+    };
+    let req_size = _mi_align_up(req_size.saturating_add(meta_headroom), req_align);
     if arena_reserve < req_size {
         arena_reserve = req_size;
     }
@@ -261,8 +269,12 @@ pub(super) unsafe fn mi_arena_reserve(
                 );
             }
         }
-        let small_arena_reserve = (4 * min_reserve).min(4 * MI_ARENA_MIN_SIZE);
-        if arena_reserve > small_arena_reserve && small_arena_reserve > req_size {
+        let small_arena_reserve = if min_reserve < MI_ARENA_MIN_SIZE {
+            min_reserve
+        } else {
+            4 * MI_ARENA_MIN_SIZE
+        };
+        if arena_reserve > small_arena_reserve && small_arena_reserve >= req_size {
             if adjust {
                 // SAFETY: the smaller eager-overcommit retry needs the same
                 // atomic pre-adjustment against the live subprocess counter.
@@ -329,7 +341,12 @@ unsafe fn mi_reserve_os_memory_ex2(
         unsafe { *arena_id = _mi_arena_id_none() };
     }
 
-    let size = _mi_align_up(size.get(), MI_ARENA_SLICE_SIZE);
+    if size.get() == 0 {
+        return ENOMEM;
+    }
+    let Some(size) = size.get().checked_next_multiple_of(MI_ARENA_SLICE_SIZE) else {
+        return ENOMEM;
+    };
     let mut memid = crate::core_types::MemId::<crate::core_types::NoneMem>::none().into_raw();
     // SAFETY: allocator OS state is initialized; the local MemId output is
     // uniquely writable and will remain paired with this allocation.
@@ -388,6 +405,10 @@ pub unsafe extern "C" fn mi_reserve_os_memory_ex(
     exclusive: bool,
     arena_id: *mut mi_arena_id_t,
 ) -> c_int {
+    // Ensure OS page-size/overcommit/virtual-reserve configuration and the main
+    // subprocess registry are initialized before allocating OS arenas.
+    // SAFETY: `mi_process_init` is idempotent and thread-safe.
+    unsafe { crate::allocator::init::mi_process_init() };
     // SAFETY: the optional output validity is the public contract; the active
     // subprocess and OS state are allocator-owned and remain live for the call.
     unsafe {
@@ -460,6 +481,16 @@ unsafe fn mi_manage_os_memory_ex2(
     };
     let mut total_slice_count =
         crate::internal::_mi_align_down(size / MI_ARENA_SLICE_SIZE, slice_granularity);
+    // When splitting a large region (> MI_BITMAP_MAX_BIT_COUNT slices) with
+    // `slice_granularity = 1`, trim any trailing remainder smaller than
+    // `min_arena_size` up front so `mi_arena_initialize` never receives an
+    // undersized tail arena.
+    if total_slice_count > MI_BITMAP_MAX_BIT_COUNT {
+        let tail = total_slice_count % MI_BITMAP_MAX_BIT_COUNT;
+        if tail > 0 && mi_size_of_slices(tail) < min_arena_size {
+            total_slice_count -= tail;
+        }
+    }
     let total_size = mi_size_of_slices(total_slice_count);
     if total_size < min_arena_size {
         crate::allocator::options::_mi_warning_message_fmt(format_args!(

@@ -129,7 +129,8 @@ fn small_allocation_from_the_wrong_thread_sentinel_returns_null() {
 #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
 #[test]
 fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
-    let os_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    unsafe { crate::allocator::init::mi_process_init() };
+    let os_page = unsafe { crate::os::_mi_os_page_size() };
     assert!(os_page >= 4096 && os_page.is_power_of_two());
     let mut prev = 0usize;
     for req in [
@@ -157,27 +158,132 @@ fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
 }
 
 #[cfg(all(feature = "guarded", not(miri)))]
+static GUARDED_OPTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(feature = "guarded", not(miri)))]
 #[test]
 fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
+    use core::alloc::Layout;
+
+    let _guard = GUARDED_OPTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::thread::spawn(|| unsafe {
         let theap = crate::allocator::init::_mi_theap_default();
         assert!(!theap.is_null());
-        crate::allocator::init::mi_theap_guarded_set_size_bound(theap, 16, 4096);
+        crate::allocator::init::mi_theap_guarded_set_size_bound(theap, 1, 131_072);
         crate::allocator::init::mi_theap_guarded_set_sample_rate(theap, 1, 1);
 
-        let p = mi_malloc(64).cast::<u8>();
-        assert!(!p.is_null());
-        let usable = crate::allocator::free::mi_usable_size(p.cast());
-        assert!(usable >= 64);
-        // Writing the entire reported usable span must never hit the trailing guard page.
-        p.write_bytes(0x5a, usable);
-        assert_eq!(*p.add(usable - 1), 0x5a);
+        // Exercise multi-size, unaligned, aligned, zeroed, and realloc (grow/shrink)
+        // under guarded pages (guards against trailing PROT_NONE faults in --release
+        // --features guarded without secure).
+        let mut seed = 0x5EED_60A4_D00Du64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
 
-        let q = mi_realloc(p.cast(), 128).cast::<u8>();
-        assert!(!q.is_null());
-        assert_eq!(*q.add(63), 0x5a);
-        mi_free(q.cast());
+        for idx in 0..48usize {
+            let size = match idx % 6 {
+                0 => 1 + (next_u64() as usize % 64),
+                1 => 65 + (next_u64() as usize % 512),
+                2 => 513 + (next_u64() as usize % 4096),
+                3 => 4096 + (next_u64() as usize % 8192),
+                4 => 16_384 + (next_u64() as usize % 49_152),
+                _ => 65_536 + (next_u64() as usize % 65_536),
+            };
+            let align = 1usize << (idx % 6); // 1, 2, 4, 8, 16, 32
+            let layout = Layout::from_size_align(size, align).unwrap();
+            let block = if idx % 2 == 0 {
+                crate::Rimalloc.allocate_zeroed(layout).unwrap()
+            } else {
+                crate::Rimalloc.allocate(layout).unwrap()
+            };
+            let p = block.as_ptr().cast::<u8>();
+            assert_eq!(p as usize % align, 0);
+            let usable = crate::Rimalloc.usable_size(block.cast());
+            assert!(usable >= size);
+            assert_eq!(usable, block.len());
+            if idx % 2 == 0 {
+                assert!(core::slice::from_raw_parts(p, size).iter().all(|&b| b == 0));
+            }
+            // Writing the entire reported usable span must never touch the trailing guard page.
+            p.write_bytes(0x5a, usable);
+            assert_eq!(*p.add(usable - 1), 0x5a);
+
+            let new_size = if idx % 3 == 0 {
+                (size / 2).max(1)
+            } else {
+                size + 64 + (next_u64() as usize % 2048)
+            };
+            let new_layout = Layout::from_size_align(new_size, align).unwrap();
+            let resized = if new_size >= size {
+                crate::Rimalloc.grow(block.cast(), layout, new_layout).unwrap()
+            } else {
+                crate::Rimalloc
+                    .shrink(block.cast(), layout, new_layout)
+                    .unwrap()
+            };
+            let q = resized.as_ptr().cast::<u8>();
+            assert_eq!(q as usize % align, 0);
+            let keep = size.min(new_size);
+            assert!(core::slice::from_raw_parts(q, keep).iter().all(|&b| b == 0x5a));
+            crate::Rimalloc.deallocate(resized.cast(), new_layout);
+        }
     })
     .join()
     .unwrap();
+}
+
+#[cfg(all(feature = "guarded", not(miri)))]
+#[test]
+fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
+    use core::alloc::Layout;
+
+    let _guard = GUARDED_OPTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = crate::allocator::options::mi_option_get(
+        crate::allocator::options::mi_option_t::mi_option_guarded_precise,
+    );
+    crate::allocator::options::mi_option_set_enabled(
+        crate::allocator::options::mi_option_t::mi_option_guarded_precise,
+        true,
+    );
+    let result = std::thread::spawn(|| unsafe {
+        let theap = crate::allocator::init::_mi_theap_default();
+        assert!(!theap.is_null());
+        crate::allocator::init::mi_theap_guarded_set_size_bound(theap, 1, 4096);
+        crate::allocator::init::mi_theap_guarded_set_sample_rate(theap, 1, 1);
+
+        // Unpadded sizes where `align <= 16 && align <= size && size % align != 0`
+        // must still return properly aligned pointers (both Rust and C API).
+        for &(size, align) in &[(12usize, 8usize), (17, 16), (19, 4), (25, 8)] {
+            let layout = Layout::from_size_align(size, align).unwrap();
+            let b = crate::Rimalloc.allocate_zeroed(layout).unwrap();
+            assert_eq!(b.as_ptr().cast::<u8>() as usize % align, 0);
+            let shrink_l = Layout::from_size_align(size.saturating_sub(5).max(1), align).unwrap();
+            let s = crate::Rimalloc.shrink(b.cast(), layout, shrink_l).unwrap();
+            assert_eq!(s.as_ptr().cast::<u8>() as usize % align, 0);
+            crate::Rimalloc.deallocate(s.cast(), shrink_l);
+
+            let c_ptr = crate::__capi::alloc(size, align);
+            assert!(!c_ptr.is_null());
+            assert_eq!(c_ptr as usize % align, 0);
+            crate::__capi::free_sized(c_ptr, size, align);
+        }
+
+        // Reallocating an unaligned guarded pointer (`align = 1`, odd address)
+        // with explicit `align = 16` must realign instead of keeping the odd pointer.
+        let unaligned = crate::__capi::alloc(17, 1);
+        assert!(!unaligned.is_null());
+        let realigned = crate::__capi::realloc(unaligned, 16, 16);
+        assert!(!realigned.is_null());
+        assert_eq!(realigned as usize % 16, 0);
+        crate::__capi::free_sized(realigned, 16, 16);
+    })
+    .join();
+    crate::allocator::options::mi_option_set(
+        crate::allocator::options::mi_option_t::mi_option_guarded_precise,
+        prev,
+    );
+    result.unwrap();
 }

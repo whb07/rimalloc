@@ -19,6 +19,10 @@ jobs:
         run: |
           cargo test --quiet --no-default-features
           cargo test --quiet --features std
+      - name: Release guarded and secure tests
+        run: |
+          cargo test --quiet --release --lib --tests --features std,guarded
+          cargo test --quiet --release --lib --tests --features std,secure
       - name: Documentation and doctests
         run: scripts/check-docs.sh
       - name: Install cargo-hack

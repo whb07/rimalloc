@@ -2,67 +2,49 @@
 use std::alloc::System;
 use std::alloc::{GlobalAlloc, Layout};
 
-pub struct PublicMiMalloc;
 pub struct RawMiMalloc;
-#[cfg(feature = "compare")]
-pub struct SystemAllocator;
 
-pub static PUBLIC_MIMALLOC: PublicMiMalloc = PublicMiMalloc;
+pub static PUBLIC_MIMALLOC: rimalloc::Rimalloc = rimalloc::Rimalloc;
 pub static RAW_MIMALLOC: RawMiMalloc = RawMiMalloc;
 #[cfg(feature = "compare")]
-pub static SYSTEM_ALLOCATOR: SystemAllocator = SystemAllocator;
-
-unsafe impl GlobalAlloc for PublicMiMalloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { rimalloc::Rimalloc.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        unsafe { rimalloc::Rimalloc.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { rimalloc::Rimalloc.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        unsafe { rimalloc::Rimalloc.realloc(ptr, layout, new_size) }
-    }
-}
+pub static SYSTEM_ALLOCATOR: System = System;
 
 unsafe impl GlobalAlloc for RawMiMalloc {
+    #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { rimalloc::Rimalloc.alloc(layout) }
+        unsafe {
+            if rimalloc::__bench::satisfies_alignment(layout.size(), layout.align()) {
+                rimalloc::__bench::mi_malloc(layout.size()).cast()
+            } else {
+                rimalloc::__bench::mi_malloc_aligned(layout.size(), layout.align()).cast()
+            }
+        }
     }
 
+    #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        unsafe { rimalloc::Rimalloc.alloc_zeroed(layout) }
+        unsafe {
+            if rimalloc::__bench::satisfies_alignment(layout.size(), layout.align()) {
+                rimalloc::__bench::mi_zalloc(layout.size()).cast()
+            } else {
+                rimalloc::__bench::mi_zalloc_aligned(layout.size(), layout.align()).cast()
+            }
+        }
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { rimalloc::Rimalloc.dealloc(ptr, layout) };
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+        unsafe { rimalloc::__bench::mi_free(ptr.cast()) };
     }
 
+    #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        unsafe { rimalloc::Rimalloc.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[cfg(feature = "compare")]
-unsafe impl GlobalAlloc for SystemAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        unsafe { System.realloc(ptr, layout, new_size) }
+        unsafe {
+            if rimalloc::__bench::satisfies_alignment(new_size, layout.align()) {
+                rimalloc::__bench::mi_realloc(ptr.cast(), new_size).cast()
+            } else {
+                rimalloc::__bench::mi_realloc_aligned(ptr.cast(), new_size, layout.align()).cast()
+            }
+        }
     }
 }

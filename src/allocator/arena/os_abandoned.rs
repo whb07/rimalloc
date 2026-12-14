@@ -110,3 +110,23 @@ pub(super) unsafe fn is_empty(heap: HeapPtr) -> bool {
         empty
     }
 }
+
+/// # Safety
+/// `heap` must wrap valid heap metadata. `target` is treated strictly as an
+/// opaque address identity and is never dereferenced.
+pub(super) unsafe fn contains(heap: HeapPtr, target: PagePtr) -> bool {
+    unsafe {
+        mi_lock_acquire(lock(heap));
+        let mut cur = head(heap);
+        let mut found = false;
+        while let Some(page) = cur {
+            if page == target {
+                found = true;
+                break;
+            }
+            cur = page_next(page);
+        }
+        mi_lock_release(lock(heap));
+        found
+    }
+}

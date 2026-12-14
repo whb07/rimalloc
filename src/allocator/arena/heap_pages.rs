@@ -278,50 +278,56 @@ unsafe extern "C" fn mi_heap_delete_page(
         // SAFETY: active ownership keeps this page's initialized block-size classification stable
         // while selecting its source and target stats bin.
         let sbin = unsafe { _mi_page_stats_bin(page) };
-        // SAFETY: exclusive deletion and the active owner bit keep the live page, MemId, heap
-        // association, arena table, and start bit stable through this operation-scoped snapshot.
-        let Some(membership) = (unsafe { PageArenaMembership::from_page(page_ptr) }) else {
-            crate::internal::mi_assert_internal!(false);
-            return false;
-        };
-        let arena_id = membership.arena().as_ptr();
-        let slice_index = membership.range().start_usize();
-        let arena_pages = membership.arena_pages().as_ptr();
-        // SAFETY: the operation-scoped membership snapshot validated this exact live source table
-        // and start bit; exclusive transfer owns clearing its page publication.
-        unsafe { mi_bitmap_clear((*arena_pages).pages, slice_index) };
         let heap = heap as *mut mi_heap_t;
+        // SAFETY: active ownership stabilizes this page's MemId through source-to-target
+        // transfer. Arena pages move their per-heap arena-page bitmap publication; direct
+        // OS-backed pages have no arena bitmap and are linked onto `heap_target`'s
+        // `os_abandoned_pages` list by `_mi_arenas_page_abandon` below.
+        if unsafe { mi_page_memid_is_arena(page) } {
+            // SAFETY: exclusive deletion and the active owner bit keep the live page, MemId, heap
+            // association, arena table, and start bit stable through this operation-scoped snapshot.
+            let Some(membership) = (unsafe { PageArenaMembership::from_page(page_ptr) }) else {
+                crate::internal::mi_assert_internal!(false);
+                return false;
+            };
+            let arena_id = membership.arena().as_ptr();
+            let slice_index = membership.range().start_usize();
+            let arena_pages = membership.arena_pages().as_ptr();
+            // SAFETY: the operation-scoped membership snapshot validated this exact live source table
+            // and start bit; exclusive transfer owns clearing its page publication.
+            unsafe { mi_bitmap_clear((*arena_pages).pages, slice_index) };
+            // SAFETY: the non-null live target heap and registered arena remain stable; this resolves
+            // or creates the target's initialized arena-page table before transfer publication.
+            let mut arena_pages_target =
+                unsafe { mi_heap_ensure_arena_pages_from_raw(heap_target, arena_id) };
+            if arena_pages_target.is_null() {
+                heap_target = crate::allocator::init::mi_heap_main();
+                // SAFETY: the fallback main heap is live initialized allocator metadata, so its owning
+                // thread-heap prefix is readable for target stats.
+                theap_target = unsafe { mi_heap_theap(heap_target) };
+                // SAFETY: the live fallback main heap can resolve/create the table for this registered
+                // arena; transfer remains exclusive and arena identity stable.
+                arena_pages_target =
+                    unsafe { mi_heap_ensure_arena_pages_from_raw(heap_target, arena_id) };
+                crate::internal::mi_assert_internal!(!arena_pages_target.is_null());
+            }
+            // SAFETY: the non-null target table and bitmap remain live and cover `slice_index`; this
+            // reads the required clear state before publication.
+            crate::internal::mi_assert_internal!(unsafe {
+                !mi_bitmap_is_set((*arena_pages_target).pages, slice_index)
+            });
+            // SAFETY: the live initialized target bitmap covers this validated start bit and is clear;
+            // exclusive transfer publishes it before page ownership changes.
+            unsafe { mi_bitmap_set((*arena_pages_target).pages, slice_index) };
+        }
         // SAFETY: exclusive deletion keeps the live source heap and its aligned initialized stats
         // storage valid; MT helpers preserve the shared stats protocol.
         unsafe {
             __mi_stat_decrease_mt(ptr::addr_of_mut!((*heap).stats.page_bins[sbin]), 1);
             __mi_stat_decrease_mt(ptr::addr_of_mut!((*heap).stats.pages), 1);
         }
-        // SAFETY: the non-null live target heap and registered arena remain stable; this resolves
-        // or creates the target's initialized arena-page table before transfer publication.
-        let mut arena_pages_target =
-            unsafe { mi_heap_ensure_arena_pages_from_raw(heap_target, arena_id) };
-        if arena_pages_target.is_null() {
-            heap_target = crate::allocator::init::mi_heap_main();
-            // SAFETY: the fallback main heap is live initialized allocator metadata, so its owning
-            // thread-heap prefix is readable for target stats.
-            theap_target = unsafe { mi_heap_theap(heap_target) };
-            // SAFETY: the live fallback main heap can resolve/create the table for this registered
-            // arena; transfer remains exclusive and arena identity stable.
-            arena_pages_target =
-                unsafe { mi_heap_ensure_arena_pages_from_raw(heap_target, arena_id) };
-            crate::internal::mi_assert_internal!(!arena_pages_target.is_null());
-        }
-        // SAFETY: the non-null target table and bitmap remain live and cover `slice_index`; this
-        // reads the required clear state before publication.
-        crate::internal::mi_assert_internal!(unsafe {
-            !mi_bitmap_is_set((*arena_pages_target).pages, slice_index)
-        });
-        // SAFETY: the live initialized target bitmap covers this validated start bit and is clear;
-        // exclusive transfer publishes it before page ownership changes.
-        unsafe { mi_bitmap_set((*arena_pages_target).pages, slice_index) };
         // SAFETY: the claimed detached page metadata is exclusively writable and the target heap
-        // remains live; bitmap publication above precedes reassignment.
+        // remains live; any arena bitmap publication above precedes reassignment.
         unsafe { (*page).heap = heap_target };
         // SAFETY: the live target thread heap owns aligned initialized stats storage; exclusive
         // transfer updates the matching bin and page totals after heap reassignment.
@@ -330,7 +336,8 @@ unsafe extern "C" fn mi_heap_delete_page(
             __mi_stat_increase(ptr::addr_of_mut!((*theap_target).stats.pages), 1);
         }
         // SAFETY: the page retains its active owner bit after reassignment and target publication;
-        // the live target thread heap owns stats while raw abandon completes mapped publication.
+        // the live target thread heap owns stats while raw abandon completes mapped or OS-abandoned
+        // publication.
         let _ = unsafe { _mi_arenas_page_abandon(page, theap_target) };
     }
     true
@@ -457,4 +464,104 @@ pub(crate) unsafe extern "C" fn _mi_heap_destroy_pages(heap_from: *mut mi_heap_t
     // SAFETY: owned non-main heap can be drained into the free path; null target selects
     // destruction rather than transfer.
     unsafe { mi_heap_delete_pages(heap_from, ptr::null_mut()) };
+}
+
+/// Checks whether `target_page` belongs to `heap` without ever dereferencing
+/// `target_page`.
+///
+/// This makes ownership queries immune to concurrent unmapping or reuse of
+/// foreign pages returned by a lockless page-map lookup.
+///
+/// # Safety
+/// `heap` must be a live initialized heap whose active thread heap (if any) is
+/// exclusively owned by the calling thread (as guaranteed by Rust's `!Send`/
+/// `!Sync` `Heap`), and process teardown must not race this call. `target_page`
+/// is used solely as an address identity and is never dereferenced.
+pub(crate) unsafe fn _mi_heap_contains_page_local(
+    heap: BorrowedHeap,
+    target_page: PagePtr,
+) -> bool {
+    let target_addr = target_page.as_ptr() as usize;
+    let heap_ptr = heap.ptr();
+    let heap_raw = heap_ptr.as_ptr();
+
+    // 1. Check all arena-backed pages registered to this heap via its per-arena
+    // bitmaps (atomic reads; never touches `target_page`).
+    let mut found = false;
+    let mut check_arena = |arena: ArenaPtr| {
+        // SAFETY: `heap` and every registered arena remain live for this lookup.
+        let arena_pages = unsafe { mi_heap_arena_pages(heap, arena) };
+        if arena_pages.is_null() {
+            return true;
+        }
+        let arena_raw = arena.as_ptr().cast::<MiArenaPrefix>();
+        // SAFETY: registered arena geometry (`slice_count`, `pages_meta`, start)
+        // is immutable after registration.
+        let (slice_count, base, stride) = unsafe {
+            let slice_count = (*arena_raw).slice_count;
+            let pages_meta = (*arena_raw).pages_meta;
+            if !pages_meta.is_null() {
+                (slice_count, pages_meta as usize, size_of::<mi_page_t>())
+            } else {
+                (
+                    slice_count,
+                    mi_arena_start(arena).as_ptr() as usize,
+                    MI_ARENA_SLICE_SIZE,
+                )
+            }
+        };
+        if let Some(offset) = target_addr.checked_sub(base)
+            && offset.is_multiple_of(stride)
+        {
+            let slice_index = offset / stride;
+            if slice_index < slice_count
+                // SAFETY: `arena_pages.pages` covers `0..slice_count` and uses atomic loads.
+                && unsafe { mi_bitmap_is_set((*arena_pages).pages, slice_index) }
+            {
+                found = true;
+                return false;
+            }
+        }
+        true
+    };
+    // SAFETY: `heap` is live and its subprocess arena registry stays live for the scan.
+    unsafe {
+        mi_forall_arenas(
+            heap,
+            None,
+            crate::core_types::ThreadSeq::new(0),
+            &mut check_arena,
+        );
+    }
+    if found {
+        return true;
+    }
+
+    // 2. Check active (potentially OS-backed) pages on the calling thread's
+    // local thread heap for `heap` without initializing a new thread heap.
+    // SAFETY: reading thread-initialization state and peeking the current
+    // thread's own `theap` for `heap` is exclusively thread-local.
+    if unsafe { crate::allocator::init::_mi_thread_is_initialized() } {
+        let theap = unsafe { crate::allocator::init::_mi_heap_theap_peek(heap_raw) };
+        if unsafe { crate::internal::mi_theap_is_initialized(theap) && (*theap).page_count > 0 } {
+            let target_raw = target_page.as_ptr();
+            for bin in 0..MI_BIN_COUNT {
+                // SAFETY: `theap` is exclusively owned by the calling thread,
+                // so every page on its queues is live and cannot be unmapped
+                // concurrently.
+                let mut cur = unsafe { (*theap).pages[bin].first };
+                while !cur.is_null() {
+                    if ptr::eq(cur, target_raw) {
+                        return true;
+                    }
+                    cur = unsafe { (*cur).next };
+                }
+            }
+        }
+    }
+
+    // 3. Check abandoned OS-backed pages under `heap`'s OS-abandoned lock.
+    // SAFETY: `heap_ptr` is live and `os_abandoned::contains` holds the list lock
+    // while comparing pointer identities without dereferencing `target_page`.
+    unsafe { super::os_abandoned::contains(heap_ptr, target_page) }
 }

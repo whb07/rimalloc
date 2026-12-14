@@ -14,26 +14,24 @@
     non_upper_case_globals
 )]
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_int, c_void};
 
 #[allow(unused_imports)]
 mod mi_ops {
-    pub(super) use crate::allocator::aligned::mi_malloc_aligned;
     #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
     pub(super) use crate::allocator::aligned::{
-        mi_malloc_aligned_at, mi_realloc_aligned, mi_realloc_aligned_at, mi_recalloc_aligned,
-        mi_recalloc_aligned_at,
+        mi_malloc_aligned, mi_malloc_aligned_at, mi_realloc_aligned, mi_realloc_aligned_at,
+        mi_recalloc_aligned, mi_recalloc_aligned_at,
     };
     pub(super) use crate::allocator::alloc::{
         mi_calloc, mi_malloc, mi_malloc_good_size, mi_new, mi_new_aligned, mi_new_aligned_nothrow,
-        mi_new_nothrow, mi_realloc, mi_strdup, mi_strndup,
+        mi_new_nothrow, mi_realloc,
     };
     #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
     pub(super) use crate::allocator::alloc::{mi_expand, mi_recalloc};
     pub(super) use crate::allocator::free::{
         mi_free, mi_free_aligned, mi_free_size, mi_free_size_aligned, mi_usable_size,
     };
-    pub(super) use crate::allocator::page_map::lookup::mi_is_in_heap_region;
     pub(super) use crate::raw::posix::{
         mi_aligned_alloc, mi_memalign, mi_posix_memalign, mi_pvalloc, mi_valloc,
     };
@@ -41,17 +39,20 @@ mod mi_ops {
 
 pub type mi_nothrow_t = *mut c_void;
 
-#[cfg(target_os = "macos")]
-pub const MI_OSX_ZONE: usize = 0;
-
 #[cfg(all(target_os = "linux", not(mi_sanitizer_runtime), not(miri)))]
 mod linux_libc;
 
+#[cfg(all(
+    target_os = "linux",
+    not(mi_c_malloc_fast),
+    not(mi_sanitizer_runtime),
+    not(miri)
+))]
+use linux_libc::{mi_linux_libc_calloc, mi_linux_libc_free, mi_linux_libc_malloc};
 #[cfg(all(target_os = "linux", not(mi_sanitizer_runtime), not(miri)))]
 use linux_libc::{
-    mi_linux_libc_calloc, mi_linux_libc_cfree, mi_linux_libc_free, mi_linux_libc_malloc,
-    mi_linux_libc_memalign, mi_linux_libc_pvalloc, mi_linux_libc_realloc, mi_linux_libc_valloc,
-    mi_linux_posix_memalign,
+    mi_linux_libc_cfree, mi_linux_libc_memalign, mi_linux_libc_pvalloc, mi_linux_libc_realloc,
+    mi_linux_libc_valloc, mi_linux_posix_memalign,
 };
 
 #[cfg(all(all(target_family = "unix", not(mi_pal = "hooks")), not(mi_c_malloc_fast)))]
@@ -328,7 +329,7 @@ mod cxx_shim_bridge {
         unsafe { crate::allocator::alloc::mi_new_aligned_nothrow(size, alignment) }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     core::arch::global_asm!(
         ".hidden __rimalloc_cxx_malloc",
         ".hidden __rimalloc_cxx_malloc_aligned",
@@ -591,15 +592,6 @@ core::arch::global_asm!(
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-pub unsafe extern "C" fn mi_malloc_size_checked(p: *mut c_void) -> usize {
-    if !unsafe { mi_ops::mi_is_in_heap_region(p.cast_const()) } {
-        return 0;
-    }
-    unsafe { mi_ops::mi_usable_size(p.cast_const()) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _expand(block: *mut c_void, size: usize) -> *mut c_void {
@@ -643,7 +635,7 @@ pub unsafe extern "C" fn free(block: *mut c_void) {
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
-    unsafe { mi_ops::mi_malloc(size) }
+    mi_ops::mi_malloc(size)
 }
 
 /// # Safety
@@ -651,7 +643,7 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _malloc_base(size: usize) -> *mut c_void {
-    unsafe { mi_ops::mi_malloc(size) }
+    mi_ops::mi_malloc(size)
 }
 
 /// # Safety
@@ -675,7 +667,7 @@ pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _calloc_base(count: usize, size: usize) -> *mut c_void {
-    unsafe { mi_ops::mi_calloc(count, size) }
+    mi_ops::mi_calloc(count, size)
 }
 
 /// # Safety
@@ -683,7 +675,7 @@ pub unsafe extern "C" fn _calloc_base(count: usize, size: usize) -> *mut c_void 
 #[cfg(all(windows, mi_export_libc_aliases, target_feature = "crt-static"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
-    unsafe { mi_ops::mi_calloc(count, size) }
+    mi_ops::mi_calloc(count, size)
 }
 
 /// # Safety
@@ -1171,20 +1163,6 @@ pub unsafe extern "C" fn mi_unix_free_export(p: *mut c_void) {
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
-pub unsafe fn mi_unix_strdup(s: *const c_char) -> *mut c_char {
-    unsafe { mi_ops::mi_strdup(s) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[inline]
-pub unsafe fn mi_unix_strndup(s: *const c_char, n: usize) -> *mut c_char {
-    unsafe { mi_ops::mi_strndup(s, n) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[inline]
 #[cfg_attr(mi_sanitizer_runtime, sanitize(address = "off"))]
 pub unsafe fn mi_unix_reallocf(p: *mut c_void, newsize: usize) -> *mut c_void {
     unsafe {
@@ -1278,13 +1256,6 @@ pub unsafe extern "C" fn mi_unix_valloc_export(size: usize) -> *mut c_void {
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[inline]
-pub unsafe fn mi_unix_vfree(p: *mut c_void) {
-    unsafe { mi_unix_free(p) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[inline]
 pub unsafe fn mi_unix_posix_memalign(p: *mut *mut c_void, alignment: usize, size: usize) -> c_int {
     unsafe { mi_ops::mi_posix_memalign(p, alignment, size) }
 }
@@ -1362,13 +1333,6 @@ pub unsafe fn mi_unix_memalign(alignment: usize, size: usize) -> *mut c_void {
 #[cfg_attr(mi_export_libc_aliases, unsafe(export_name = "memalign"))]
 pub unsafe extern "C" fn mi_unix_memalign_export(alignment: usize, size: usize) -> *mut c_void {
     unsafe { mi_unix_memalign(alignment, size) }
-}
-
-/// # Safety
-/// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-#[inline]
-pub unsafe fn mi_unix_aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
-    unsafe { mi_ops::mi_malloc_aligned(size, alignment) }
 }
 
 /// # Safety

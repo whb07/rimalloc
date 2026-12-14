@@ -39,9 +39,8 @@ REQUIRED_MODES = {
 }
 COMMON_FILES = {"manifest.json", "environment.txt", "commands.txt"}
 ASSEMBLY_SYMBOLS = {
-    "mi_malloc.asm",
-    "mi_malloc_small.asm",
-    "mi_free.asm",
+    "rimalloc_alloc.asm",
+    "rimalloc_free.asm",
     "mi_route_free.asm",
     "mi_free_block_local.asm",
     "_mi_theap_malloc_zero.asm",

@@ -28,11 +28,9 @@ added here with its compatibility and benchmark evidence.
 
 `mi_new`, `mi_new_n`, `mi_heap_alloc_new`, and `mi_heap_alloc_new_n` run
 installed `std::new_handler` callbacks, but abort on unrecoverable OOM instead
-of throwing `std::bad_alloc` across an `extern "C"` Rust boundary. Global C++
-`operator new`/`delete` overrides are implemented in the C++ shim
-(`src/cxx_new_shim.cpp`) and throw `std::bad_alloc` like upstream C mimalloc.
-Covered by `scripts/check-cxx-bad-alloc-divergence.py` and
-`scripts/check-cxx-operator-new-parity.py`.
+of throwing `std::bad_alloc` across an `extern "C"` Rust boundary. Global C++ `operator new`/`delete` overrides are implemented in the C++ shim
+(`src/cxx_new_shim.cpp`) and throw `std::bad_alloc` like upstream C mimalloc
+(verified by `scripts/check-release-cxx-artifacts.py`).
 
 ### `page_full_retain` defaults to 0 (C mimalloc: 2)
 
@@ -49,10 +47,8 @@ over 15 interleaved runs, 95% CI [-3.7%, +3.9%]; Nginx (18 cases) +0.5%
 throughput; architecture probes within 0.25 MiB RSS with identical occupied
 pages. C and Rust differential allocation traces still match.
 
-Compatibility: only the default changes. `MIMALLOC_PAGE_FULL_RETAIN=2` restores
-C's behavior, and `scripts/check-behavioral-parity.py` checks Rust against C
-under equal option values (`DOCUMENTED_OPTION_DEFAULTS` gives C Rust's default
-for comparison and adds a `c_defaults` case running both with C's value).
+Compatibility: only the default changes; `MIMALLOC_PAGE_FULL_RETAIN=2` restores
+C's behavior.
 
 ### Owner frees are reused first (C: after the page's free list runs dry)
 
@@ -81,10 +77,8 @@ cost. TechEmpower plaintext +1.1% over 6 interleaved rounds; Nginx (18 cases)
 +0.6% throughput geomean.
 
 Compatibility: allocation order for a size class differs from C after owner
-frees. `scripts/check-behavioral-parity.py` allows one case,
-`theap_wrong_thread_malloc_aligned_status`: a debug-build wrong-thread
-allocation is caught only on the generic path, which C reaches and Rust, with a
-free block available, does not.
+frees (a debug-build wrong-thread allocation is caught only on the generic path,
+which C reaches and Rust, with a free block available, does not).
 
 ### Transparent huge pages are requested only for large heaps (C: for every arena)
 
@@ -257,8 +251,7 @@ configuration read costs one atomic load.
 Fixed 2026-12-12. `_mi_thread_done` lowers the thread count on the main heap of
 the thread's subprocess, and a subprocess created by `mi_subproc_new` has none.
 Rust lowers it on the heap of the exiting thread heap instead, which is where
-thread initialization raised it. `mi_heap_main()` on such a thread still aborts
-in debug builds as in C (`scripts/check-subproc-heap-main-baseline.py`).
+thread initialization raised it. `mi_heap_main()` on such a thread still aborts in debug builds as in C.
 Covered by `thread_in_custom_subprocess_exits_cleanly`.
 
 ### macOS interposition closes the allocator from the zone's fork hooks (C: the hooks do nothing)

@@ -137,4 +137,8 @@ run env RUSTDOCFLAGS="--cfg docsrs" cargo doc \
   --no-deps \
   --features std
 
-run python3 scripts/check-package-ffi-consumer.py
+if [[ "$(uname -s)" == "Linux" ]]; then
+  run python3 scripts/check-package-ffi-consumer.py
+else
+  printf 'skipping Linux ELF release FFI consumer check on %s\n' "$(uname -s)"
+fi

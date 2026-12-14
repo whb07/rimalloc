@@ -265,7 +265,7 @@ theorem rmwTf_spec :
     (o.rmwTf ord t p).s.holder = o.s.holder ∧ (o.rmwTf ord t p).s.bit = o.s.bit ∧
     (o.rmwTf ord t p).s.pc = o.s.pc ∧ (o.rmwTf ord t p).s.anchor = o.s.anchor ∧
     (o.rmwTf ord t p).s.user = o.s.user ∧
-    (o.rmwTf ord t p).race = (o.race || !acqView o.s ord t (o.s.msgTf p) t (.hdr p) ||
+    (o.rmwTf ord t p).race = (o.race || !o.s.view t (.hdr p) ||
       !acqView o.s ord t (o.s.msgTf p) t (.acc t p)) := by
   obtain ⟨a, r⟩ := ord
   cases a <;> cases r <;>
@@ -302,7 +302,7 @@ theorem rmwTf_spec :
 @[simp] theorem rmwTf_user : (o.rmwTf ord t p).s.user = o.s.user :=
   (o.rmwTf_spec ord t p).2.2.2.2.2.2.2.2.2.2.1
 @[simp] theorem rmwTf_race : (o.rmwTf ord t p).race = (o.race ||
-    !acqView o.s ord t (o.s.msgTf p) t (.hdr p) || !acqView o.s ord t (o.s.msgTf p) t (.acc t p)) :=
+    !o.s.view t (.hdr p) || !acqView o.s ord t (o.s.msgTf p) t (.acc t p)) :=
   (o.rmwTf_spec ord t p).2.2.2.2.2.2.2.2.2.2.2
 
 @[simp] theorem acqView_apply (s : State) (m : View) (u : Tid) (k : Loc) :

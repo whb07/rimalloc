@@ -44,16 +44,26 @@ impl AtomicPageThreadId {
         PageThreadId::new(old)
     }
 
-    /// Release ownership of the page by writing the owner-encoding of `owner`
-    /// (clearing the live thread id, preserving flag bits) with a relaxed store.
-    /// Used when a thread abandons a page.
+    /// Update the owner encoding of `xthread_id` while atomically preserving
+    /// any concurrently updated flag bits (such as `HAS_INTERIOR_POINTERS`).
     #[inline(always)]
     pub(crate) fn store_owner(&self, owner: PageOwnerId) {
-        let current = self.0.load(Ordering::Relaxed);
-        // `with_owner` preserves the existing flag bits, so no separate
-        // `.with_flags(...)` is needed.
-        let new = PageThreadId::new(current).with_owner(owner);
-        self.0.store(new.raw(), Ordering::Relaxed);
+        let mut raw_current = self.0.load(Ordering::Relaxed);
+        loop {
+            // `with_owner` preserves the existing flag bits from the observed
+            // word; retrying on mismatch avoids clobbering concurrent `set_flags`
+            // read-modify-writes.
+            let new = PageThreadId::new(raw_current).with_owner(owner);
+            match self.0.compare_exchange_weak(
+                raw_current,
+                new.raw(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => raw_current = actual,
+            }
+        }
     }
 
     /// Release-CAS the page's tagged thread id from `expected` to `new`.

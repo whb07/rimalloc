@@ -1,4 +1,4 @@
-use crate::types::{ThreadFreeOwner, ThreadFreeWord};
+use crate::types::{PageFlags, PageOwnerId, PageThreadId, ThreadFreeOwner, ThreadFreeWord};
 use loom::sync::atomic::{AtomicUsize as LoomAtomicUsize, Ordering as LoomOrdering};
 use loom::thread;
 
@@ -322,5 +322,46 @@ fn release_ownership_racing_with_push_preserves_heads() {
             &mut seen,
         );
         assert_eq!(seen, [true, true]);
+    });
+}
+
+fn store_owner_word(cell: &LoomAtomicUsize, owner: PageOwnerId) {
+    let mut current = cell.load(LoomOrdering::Relaxed);
+    loop {
+        let new = PageThreadId::new(current).with_owner(owner).raw();
+        match cell.compare_exchange_weak(current, new, LoomOrdering::Relaxed, LoomOrdering::Relaxed)
+        {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+#[test]
+fn store_owner_racing_with_interior_flag_preserves_both() {
+    loom::model(|| {
+        let initial = PageThreadId::from_parts(PageOwnerId::Abandoned, PageFlags::from_low_bits(0));
+        let cell = loom::sync::Arc::new(LoomAtomicUsize::new(initial.raw()));
+
+        let map_owner = {
+            let cell = loom::sync::Arc::clone(&cell);
+            thread::spawn(move || store_owner_word(&cell, PageOwnerId::AbandonedMapped))
+        };
+        let mark_interior = {
+            let cell = loom::sync::Arc::clone(&cell);
+            thread::spawn(move || {
+                cell.fetch_or(
+                    PageFlags::HAS_INTERIOR_POINTERS.bits(),
+                    LoomOrdering::Relaxed,
+                );
+            })
+        };
+
+        map_owner.join().expect("map owner thread failed");
+        mark_interior.join().expect("mark interior thread failed");
+
+        let final_tid = PageThreadId::new(cell.load(LoomOrdering::Acquire));
+        assert!(final_tid.is_abandoned_mapped());
+        assert!(final_tid.flags().contains(PageFlags::HAS_INTERIOR_POINTERS));
     });
 }

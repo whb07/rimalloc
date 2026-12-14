@@ -99,8 +99,8 @@ def step (s : State) : Act → Option State
     | _ => none
   | .commit a i v =>
     match s.pc a with
-    | .owns _ _ _ =>
-      if s.owner i = some a then some { s with committed := upd s.committed i v } else none
+    | .owns st n _ =>
+      if st ≤ i ∧ i < st + n then some { s with committed := upd s.committed i v } else none
     | _ => none
   | .release a =>
     match s.pc a with

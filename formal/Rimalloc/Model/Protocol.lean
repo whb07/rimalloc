@@ -372,10 +372,12 @@ def check (o : Out) (t : Tid) (l : Loc) : Out := { o with race := o.race || !o.s
 def checkAll (o : Out) (t : Tid) (ls : List Loc) : Out := ls.foldl (fun o l => o.check t l) o
 
 /-- An atomic read-modify-write on page `p`'s `xthread_free`. The access
-itself must not race with the plain write that initialised the header. -/
+itself must not race with the plain write that initialised the header, so the
+header check runs before any acquire from `xthread_free`. -/
 def rmwTf (o : Out) (ord : Ord) (t : Tid) (p : PageId) : Out :=
+  let o := o.check t (.hdr p)
   let o := if ord.acq then { o with s := { o.s with view := upd o.s.view t ((o.s.view t).join (o.s.msgTf p)) } } else o
-  let o := (o.check t (.hdr p)).touch t (.acc t p)
+  let o := o.touch t (.acc t p)
   if ord.rel then { o with s := { o.s with msgTf := upd o.s.msgTf p ((o.s.msgTf p).join (o.s.view t)) } } else o
 
 /-- An atomic read-modify-write on page `p`'s abandoned bit. The bitmap is
@@ -492,7 +494,7 @@ def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
       some (o.xwrite t p (fun _ => ⟨some t, false, false⟩))
     else none
   | .release t p =>
-    if s.holder p = some t ∧ (s.mode p = .theap t ∨ s.mode p = .abandoned ∨ s.mode p = .claimed)
+    if s.holder p = some t ∧ (s.mode p = .theap t ∨ s.mode p = .abandoned)
         ∧ (s.page p).used = 0 then
       let js := sliceRange (s.area p).1 (s.area p).2
       let o : Out := (⟨s, false⟩ : Out).touchAll t [.fields p, .hdr p]
@@ -530,7 +532,7 @@ def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
       some (o.xappend t p fun w => { w with interior := false })
     else none
   | .freeLocal t p b k =>
-    if s.holder p = some t ∧ s.user p b = some t ∧ s.pending p b = false ∧
+    if s.user p b = some t ∧ s.pending p b = false ∧
         XReadable s t p k ∧ (xat s p k).tid = some t then
       match (s.page p).freeLocal b with
       | some pg =>

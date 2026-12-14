@@ -1,4 +1,4 @@
-import Rimalloc.Proofs.Protocol
+import Rimalloc.Proofs.ThreadId
 import Rimalloc.Proofs.Refine
 
 /-!
@@ -274,11 +274,11 @@ theorem linearizes_of_inv (inv : Model.Inv c s) {a : Act}
   | freeLocal t p b k =>
     simp only [step] at h
     split at h
-    · rename_i g; obtain ⟨gh, gu, -⟩ := g
+    · rename_i g; obtain ⟨gu, -⟩ := g
       split at h
       · rename_i pg heq
         cases h
-        obtain ⟨nd, pinv, pres⟩ := live_of_holder (inv.page p) gh
+        obtain ⟨nd, pinv, pres⟩ := live_of_user (inv.page p) gu
         obtain ⟨hb, rfl⟩ := Page.freeLocal_eq heq
         refine free_step inv nd hb (fun q i => ?_) (hg fun _ _ _ _ _ e => by cases e)
         simp only [Out.map_s, Out.touchAll_page, Out.touchAll_mode, Out.xread_page,
@@ -419,5 +419,55 @@ theorem pageMap_sound (hs : Sufficient ord) (hr : Reachable c ord s) {p : PageId
     (ha : (blockAt c s p b).addr ≤ a ∧ a < (blockAt c s p b).addr + (blockAt c s p b).size) :
     pageOf c s a = some p :=
   pageMap_sound_of_inv (reachable_inv hs hr) nd hb ha
+
+/-! ## From a pointer back to its block -/
+
+/-- Where page `p`'s first block starts (`mi_page_start`). -/
+def pageStart (c : Cfg) (s : State) (p : PageId) : Nat := (s.area p).1 * c.sliceSize + s.boff p
+
+/-- `_mi_page_ptr_unalign` if the interior flag is set, else the pointer. -/
+def unalign (c : Cfg) (s : State) (p : PageId) (a : Nat) (interior : Bool) : Nat :=
+  if interior then a - (a - pageStart c s p) % s.bsize p else a
+
+/-- **A freed pointer resolves to its block.** For a pointer the program
+holds, the page map names its page, and the free path, rounding down when it
+reads the interior flag, finds the start of its block. -/
+theorem free_resolves_of {W : Loc → Prop} {p : PageId} {b : Nat} {u : Tid} {k : Nat} (inv : Inv c s)
+    (x : XPage c s W p) (hu : s.user p b = some u) (hp : s.pending p b = false)
+    (hr : XReadable s u p k) :
+    s.pmap ((userAt c s p b).addr / c.sliceSize) = some p ∧
+    unalign c s p (userAt c s p b).addr (xat s p k).interior = (blockAt c s p b).addr := by
+  obtain ⟨hb, hd, -⟩ := (inv.page p).userAlloc b u hu
+  obtain ⟨hlt, hin⟩ := (inv.page p).adjIn b hb
+  refine ⟨?_, ?_⟩
+  · have zpos : 0 < c.sliceSize := by
+      apply Nat.pos_of_ne_zero; intro z; simp [z] at hin
+    apply ((inv.slice _).reg p).2
+    refine ⟨hd, ?_⟩
+    simp only [sliceRange, List.mem_range', userAt, blockAt]
+    refine ⟨(s.boff p + b * s.bsize p + s.uadj p b) / c.sliceSize, ?_, ?_⟩
+    · exact (Nat.div_lt_iff_lt_mul zpos).2 hin
+    · rw [show (s.area p).1 * c.sliceSize + s.boff p + b * s.bsize p + s.uadj p b =
+          (s.boff p + b * s.bsize p + s.uadj p b) + c.sliceSize * (s.area p).1 by
+          rw [Nat.mul_comm]; omega]
+      rw [Nat.add_mul_div_left _ _ zpos]; omega
+  · unfold unalign
+    split
+    · have e : (userAt c s p b).addr - pageStart c s p = s.uadj p b + s.bsize p * b := by
+        simp only [userAt, blockAt, pageStart]; rw [Nat.mul_comm (s.bsize p) b]; omega
+      rw [e, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlt]
+      simp only [userAt]; omega
+    · rename_i hi
+      have : s.uadj p b = 0 := by
+        apply Classical.byContradiction; intro hz
+        exact hi (interior_seen_of x hu hp (Nat.pos_of_ne_zero hz) hr)
+      simp [userAt, this]
+
+theorem free_resolves (hs : Sufficient ord) (hr : Reachable c ord s) {p : PageId} {b : Nat}
+    {u : Tid} {k : Nat} (hu : s.user p b = some u) (hp : s.pending p b = false)
+    (hrd : XReadable s u p k) :
+    s.pmap ((userAt c s p b).addr / c.sliceSize) = some p ∧
+    unalign c s p (userAt c s p b).addr (xat s p k).interior = (blockAt c s p b).addr :=
+  free_resolves_of (reachable_inv hs hr) (reachable_xpage hs hr p) hu hp hrd
 
 end Rimalloc.Proofs

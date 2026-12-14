@@ -67,16 +67,34 @@ structure HState extends State where
   (`page->memid.memkind != MI_MEM_ARENA`): huge alignments, objects larger
   than an arena allows, or arena exhaustion. -/
   os : PageId → Bool
+  /-- If a heap delete moved this page to the main heap, the heap it came
+  from. While that heap's delete is still in progress (`deleting`), frees into
+  the page remain forbidden by heap precondition 3, and former theap owners
+  may still read their own stale id until `delFinish`. Ghost. -/
+  movedFrom : PageId → Option HeapId
 
 def HState.init : HState :=
-  { State.init with heapOf := fun _ => 0, heap := fun _ => .live, os := fun _ => false }
+  { State.init with
+    heapOf := fun _ => 0
+    heap := fun _ => .live
+    os := fun _ => false
+    movedFrom := fun _ => none }
+
+/-- True when `p` was moved out of a heap whose delete has not yet finished. -/
+def movedDeleting (s : HState) (p : PageId) : Bool :=
+  match s.movedFrom p with
+  | some h => match s.heap h with | .deleting _ _ => true | _ => false
+  | none => false
 
 /-- Which steps of the page protocol a heap's state allows. Page
 initialisation goes through `HAct.init`. An OS page is never put in an
 abandoned bitmap (`_mi_arenas_page_abandon`). While a heap is deleted, only
 the deleting thread acts on its pages, and only to take a page out of the
 abandoned bitmap or to free an empty page. The program may still use the
-heap's blocks unless the heap is destroyed. -/
+heap's blocks unless the heap is destroyed. Once the walk moves a page to the
+main heap (`delMove`), freeing its blocks remains forbidden until the delete
+returns (`delFinish`); unrelated heaps (including the main heap's own pages)
+are unaffected. -/
 def allowed (s : HState) (a : Act) : Bool :=
   match a with
   | .init _ _ _ _ _ _ => false
@@ -90,7 +108,12 @@ where
       | .unmap t _ | .release t _ => t == d
       | .use _ _ _ | .handoff _ _ _ _ => !destroy
       | _ => false
-    | _ => true
+    | _ =>
+      if movedDeleting s a.page then
+        match a with
+        | .freeLocal _ _ _ _ | .push _ _ _ => false
+        | _ => true
+      else true
 
 def Mode.isTheap : Mode → Bool
   | .theap _ => true
@@ -141,7 +164,7 @@ structure HOut where
   race : Bool
 
 def HState.withCore (s : HState) (s' : State) : HState :=
-  { s' with heapOf := s.heapOf, heap := s.heap, os := s.os }
+  { s' with heapOf := s.heapOf, heap := s.heap, os := s.os, movedFrom := s.movedFrom }
 
 def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
   | .core a =>
@@ -151,7 +174,9 @@ def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
   | .init t p h os st n bs bo =>
     if s.heap h = .live ∧ p < c.pages then
       (step c ord s.toState (.init t p st n bs bo)).map fun o =>
-        ⟨{ s.withCore o.s with heapOf := upd s.heapOf p h, os := upd s.os p os }, o.race⟩
+        ⟨{ s.withCore o.s with
+            heapOf := upd s.heapOf p h, os := upd s.os p os,
+            movedFrom := upd s.movedFrom p none }, o.race⟩
     else none
   | .delStart d h destroy =>
     if h ≠ 0 ∧ s.heap h = .live ∧ d < c.threads ∧ quiescent c s h then
@@ -175,7 +200,9 @@ def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
   | .delMove d p =>
     if s.heap (s.heapOf p) = .deleting d false ∧ s.holder p = some d ∧ s.mode p = .abandoned then
       let o : Out := (⟨s.toState, false⟩ : Out).touch d (.fields p)
-      some ⟨{ s.withCore o.s with heapOf := upd s.heapOf p 0 }, o.race⟩
+      some ⟨{ s.withCore o.s with
+        heapOf := upd s.heapOf p 0
+        movedFrom := upd s.movedFrom p (some (s.heapOf p)) }, o.race⟩
     else none
   | .delDestroy d p =>
     if s.heap (s.heapOf p) = .deleting d true ∧ s.holder p = some d ∧ s.mode p = .abandoned then

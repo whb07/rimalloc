@@ -1,4 +1,4 @@
-import Rimalloc.Proofs.Protocol
+import Rimalloc.Proofs.ThreadId
 
 /-!
 # Reusing slices does not race
@@ -240,11 +240,11 @@ theorem closed_rmwTf (o : Out) (ord : Ord) (t : Tid) (p : PageId) (hc : AllClose
   · exact closed_touch _ t _ (closed_check _ t _ hc) hf hn
   · apply closed_relTf
     exact closed_touch _ t _ (closed_check _ t _ hc) hf hn
-  · apply closed_touch _ t _ (closed_check _ t _ (closed_acq o t _ hc (hc.msgTf p)))
+  · apply closed_touch _ t _ (closed_acq (o.check t (.hdr p)) t _ (closed_check o t _ hc) (hc.msgTf p))
     · simp [hf]
     · exact hn
   · apply closed_relTf
-    apply closed_touch _ t _ (closed_check _ t _ (closed_acq o t _ hc (hc.msgTf p)))
+    apply closed_touch _ t _ (closed_acq (o.check t (.hdr p)) t _ (closed_check o t _ hc) (hc.msgTf p))
     · simp [hf]
     · exact hn
 
@@ -328,10 +328,11 @@ macro "closed_tac" : tactic => `(tactic| (
 
 set_option maxHeartbeats 4000000 in
 /-- Every step but `init` keeps the reuse invariant. -/
-theorem reuse_step_noninit (hs : Sufficient ord) (inv : Inv c s) (ri : ReuseInv c s) {a : Act}
+theorem reuse_step_noninit (hs : Sufficient ord) (inv : Inv c s)
+    (xi : ∀ p, XPage c s (fun _ => False) p) (ri : ReuseInv c s) {a : Act}
     (h : step c ord s a = some o) (hi : ∀ t p st n bs bo, a ≠ .init t p st n bs bo) : ReuseInv c o.s := by
   have hl := step_live inv h hi
-  have hr := (step_preserves hs inv h).1
+  have hr := (step_preserves hs inv (Rimalloc.Proofs.freeLocal_holder_of inv xi h fun _ _ _ _ _ _ e => e) h).1
   have ha := inv.ownAcc
   have hpr : o.s.prior = s.prior := by
     cases a with
@@ -492,7 +493,7 @@ theorem reachable_reuse (hs : Sufficient ord) (h : Reachable c ord s) : ReuseInv
     by_cases hi : ∃ t p st n bs bo, a = .init t p st n bs bo
     · obtain ⟨t, p, st, n, bs, bo, rfl⟩ := hi
       exact reuse_step_init hs (reachable_inv hs hr) ih hst
-    · exact reuse_step_noninit hs (reachable_inv hs hr) ih hst
+    · exact reuse_step_noninit hs (reachable_inv hs hr) (Rimalloc.Proofs.reachable_xpage hs hr) ih hst
         (fun t p st n bs bo e => hi ⟨t, p, st, n, bs, bo, e⟩)
 
 end Rimalloc.Model

@@ -261,10 +261,11 @@ theorem step_clearInterior {t : Tid} {p : PageId} (inv : Inv c s)
   · cases h
 
 theorem step_freeLocal {t : Tid} {p : PageId} {b k : Nat} (inv : Inv c s)
-    (h : step c ord s (.freeLocal t p b k) = some o) : o.race = false ∧ PInv c o.s := by
+    (gh : s.holder p = some t) (h : step c ord s (.freeLocal t p b k) = some o) :
+    o.race = false ∧ PInv c o.s := by
   simp only [step] at h
   split at h
-  · rename_i g; obtain ⟨gh, gu, -⟩ := g
+  · rename_i g; obtain ⟨gu, -⟩ := g
     split at h
     · rename_i pg heq
       cases h
@@ -800,9 +801,9 @@ theorem slices_release (hs : Sufficient ord) (inv : Inv c s) {t : Tid} {p : Page
       · rcases hp.accHeld t gh u hu with e | ⟨_, e⟩ | ⟨hm, _⟩ | ⟨w, _, hw, _⟩
         · exact Or.inr (Or.inr e)
         · exact absurd ht0 e
-        · rcases gm with e | e | e <;> rw [e] at hm <;> cases hm
+        · rcases gm with e | e <;> rw [e] at hm <;> cases hm
         · have := (hp.claimer w hw).2.1
-          rcases gm with e | e | e <;> rw [e] at this <;> cases this
+          rcases gm with e | e <;> rw [e] at this <;> cases this
     refine ⟨fun q hq => ?_, fun q hq hj => ?_, fun q hq => ?_, fun hf q hq => ?_, fun q => ?_⟩
     rotate_left 4
     · have := reg_release inv nd j q
@@ -845,8 +846,11 @@ theorem slices_release (hs : Sufficient ord) (inv : Inv c s) {t : Tid} {p : Page
 
 /-! ## The whole model -/
 
-/-- **Every step keeps the invariant and does not race.** -/
+/-- **Every step keeps the invariant and does not race**, given that a local
+free decided by `xthread_id` is taken by the page's holder (discharged from
+`XPage` in `Rimalloc.Proofs.ThreadId` and `Rimalloc.Proofs.HeapThreadId`). -/
 theorem step_preserves (hs : Sufficient ord) (inv : Inv c s) {a : Act}
+    (hfl : ∀ t p b k, a = .freeLocal t p b k → s.holder p = some t)
     (h : step c ord s a = some o) : o.race = false ∧ Inv c o.s := by
   have pinv : o.race = false ∧ PInv c o.s := by
     cases a with
@@ -855,7 +859,7 @@ theorem step_preserves (hs : Sufficient ord) (inv : Inv c s) {a : Act}
     | alloc t p size align adj => exact step_alloc inv h
     | markInterior t p b => exact step_markInterior inv h
     | clearInterior t p => exact step_clearInterior inv h
-    | freeLocal t p b k => exact step_freeLocal inv h
+    | freeLocal t p b k => exact step_freeLocal inv (hfl t p b k rfl) h
     | collect t p => exact step_collect hs inv h
     | collectPartly t p => exact step_collectPartly inv h
     | moveLocal t p => exact step_moveLocal inv h
@@ -890,16 +894,6 @@ inductive Reachable (c : Cfg) (ord : Orders) : State → Prop
   | init : Reachable c ord State.init
   | step {s : State} {o : Out} {a : Act} :
       Reachable c ord s → step c ord s a = some o → Reachable c ord o.s
-
-theorem reachable_inv (hs : Sufficient ord) (h : Reachable c ord s) : Inv c s := by
-  induction h with
-  | init => exact inv_init c
-  | step _ hst ih => exact (step_preserves hs ih hst).2
-
-/-- **No reachable step races**, with any orderings at least `requiredOrders`. -/
-theorem reachable_raceFree (hs : Sufficient ord) (h : Reachable c ord s) {a : Act}
-    (hst : step c ord s a = some o) : o.race = false :=
-  (step_preserves hs (reachable_inv hs h) hst).1
 
 theorem requiredOrders_sufficient : Sufficient requiredOrders := by
   intro x; cases x <;> simp [requiredOrders]

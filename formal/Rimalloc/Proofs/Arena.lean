@@ -318,19 +318,20 @@ theorem owner_stable {s s' : State} (inv : Inv s) {a : Act} (h : step s a = some
 
 /-- **Only a slice's owner commits or decommits it.** Any step that changes
 slice `i`'s commit bit is taken by the agent that has cleared `i`'s free bit.
-So a purge decommits only slices it has claimed, never a slice in use, and a
-slice committed for a page stays committed while the page holds it. The
-commit step's guard says so; this theorem shows no other step writes the
-bit. -/
-theorem committed_only_owner {s s' : State} {a : Act} (h : step s a = some s')
+`commit` checks only the range `st .. st + n - 1` recorded in the agent's local
+state; the slice invariant guarantees that agent still owns every slice in that
+range. So a purge decommits only slices it has claimed, never a slice in use,
+and a slice committed for a page stays committed while the page holds it. -/
+theorem committed_only_owner {s s' : State} (inv : Inv s) {a : Act} (h : step s a = some s')
     {i : Nat} (hc : s'.committed i ≠ s.committed i) : s.owner i = some a.agent := by
   cases a with
   | commit a' j v =>
     simp only [step] at h; split at h
-    · split at h
-      · rename_i ho; cases h
+    · rename_i st n pu hpc
+      split at h
+      · rename_i hrange; cases h
         by_cases e : i = j
-        · subst e; exact ho
+        · subst e; exact inv.covers_owner a' i (by rw [hpc]; exact hrange)
         · simp [e] at hc
       · cases h
     · cases h
@@ -340,12 +341,12 @@ theorem committed_only_owner {s s' : State} {a : Act} (h : step s a = some s')
     all_goals (cases h; try exact absurd rfl hc)
 
 /-- A slice someone else holds keeps its commit bit. -/
-theorem committed_stable {s s' : State} {a : Act} (h : step s a = some s')
+theorem committed_stable {s s' : State} (inv : Inv s) {a : Act} (h : step s a = some s')
     {i : Nat} {b : Agent} (hi : s.owner i = some b) (ne : a.agent ≠ b) :
     s'.committed i = s.committed i := by
   apply Classical.byContradiction
   intro hc
-  rw [committed_only_owner h hc] at hi
+  rw [committed_only_owner inv h hc] at hi
   cases hi
   exact ne rfl
 

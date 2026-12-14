@@ -14,7 +14,7 @@ orderings.
 cd formal
 lake build            # every theorem; fails on any error
 grep -rn "sorry\|admit" Rimalloc   # must print nothing
-lake exe explore      # bounded exploration, about 6 minutes
+lake exe explore      # bounded exploration (~22 min; ~17 min in parallel with --core-only / --heap-only)
 ```
 
 The toolchain is pinned in `lean-toolchain` (Lean 4.36.0, installed by
@@ -26,12 +26,12 @@ The toolchain is pinned in `lean-toolchain` (Lean 4.36.0, installed by
 |---|---|---|
 | L0 contract | `Spec/Heap.lean` | `Step.wf`: malloc, free, realloc and bulk free keep live allocations non-empty and disjoint |
 | L1 one page | `Model/Page.lean`, `Proofs/PageInv.lean`, `Proofs/Refine.lean` | `inv_*`: every block is in exactly one of free, local free, thread-free or allocated, and `used` is exact; `refines`: a page implements the contract for requests that fit it |
-| L2 threads and slices | `Model/Protocol.lean`, `Model/Invariant.lean`, `Proofs/Step.lean`, `Proofs/Protocol.lean` | `reachable_inv`, `reachable_raceFree`: for any number of threads, blocks and slices and any orderings at least `requiredOrders` (mimalloc's: `mimallocOrders_sufficient`), the invariant holds and no step accesses memory whose latest write it has not seen |
+| L2 threads and slices | `Model/Protocol.lean`, `Model/Invariant.lean`, `Proofs/Step.lean`, `Proofs/Protocol.lean`, `Proofs/ThreadId.lean` | `reachable_inv`, `reachable_raceFree`: for any number of threads, blocks and slices and any orderings at least `requiredOrders` (mimalloc's: `mimallocOrders_sufficient`), the invariant holds and no step accesses memory whose latest write it has not seen — including `freeLocal` decided solely by a relaxed load of `xthread_id` |
 | Reuse | `Proofs/Reuse.lean` | `reachable_reuse`: pages are placed on any free slices, a released page's slices are reused by pages of any geometry, and whoever has seen a location of a page's memory has seen every location of the pages that held its slices before |
-| L2 → L0 | `Proofs/Linearize.lean` | `linearizes`: every step is one contract step or invisible to the contract (the contract sees, for each allocated block, the memory from the pointer handed out, possibly into the block, to the block's end); `absL_wf`: live allocations never overlap, which follows from slice ownership; `pageMap_sound`: the slice owners name the right page for every byte of a live block |
-| Thread-id word and addresses | `Proofs/ThreadId.lean`, `Proofs/HeapThreadId.lean` | `free_local_owner`: a thread whose relaxed load of `xthread_id` returns its own id holds the page, in its theap, so `mi_free`'s local path is safe; `holder_reads_exact`: the holder's relaxed load gives the page's current owner and abandoned-mapped flag; `free_resolves`: for every pointer the program holds, including over-aligned interior ones, the page map names its page and `_mi_page_ptr_unalign` (taken when the load shows the interior flag) finds the start of its block; with heaps, the same (`hfree_local_owner` only once no delete is in progress) |
-| L3 arena | `Model/Arena.lean`, `Proofs/Arena.lean`, `Proofs/Slices.lean` | `owns_disjoint`, `owner_stable`: slice claims are exclusive even though they clear and roll back one bit at a time; `committed_only_owner`: only a slice's owner commits or decommits it; `arena_refines`, `init_claims`, `release_frees`: the bit-by-bit claim implements the atomic slice claims the page model uses |
-| Heaps | `Model/Heap.lean`, `Proofs/Heap.lean` | `hreachable_inv`, `hreachable_raceFree`: `mi_heap_delete` and `mi_heap_destroy` keep every invariant and never race, under the precondition stated as guards; `delete_progress`: the walk can always take a step or finish; `delete_claim_unowned`: its claim of an abandoned page never fails; `hlinearizes`: a delete is invisible to the contract and a destroy frees each page's live blocks in one step |
+| L2 → L0 | `Proofs/Linearize.lean` | `linearizes`: every step is one contract step or invisible to the contract (the contract sees, for each allocated block, the memory from the pointer handed out, possibly into the block, to the block's end); `absL_wf`: live allocations never overlap, which follows from slice ownership; `pageMap_sound`: the slice owners name the right page for every byte of a live block; `free_resolves`: for every pointer the program holds, including over-aligned interior ones, the page map names its page and `_mi_page_ptr_unalign` (taken when the load shows the interior flag) finds the start of its block |
+| Thread-id word | `Proofs/ThreadId.lean`, `Proofs/HeapThreadId.lean` | `free_local_owner`: a thread whose relaxed load of `xthread_id` returns its own id holds the page, in its theap, so `mi_free`'s local path is safe; `holder_reads_exact` / `holder_mapped_iff`: the holder's relaxed load gives the page's current owner and (for non-claimed pages) abandoned-mapped state; with heaps, `hfree_local_owner` holds per page whenever the page is neither in nor moved from a currently-deleting heap |
+| L3 arena | `Model/Arena.lean`, `Proofs/Arena.lean`, `Proofs/Slices.lean` | `owns_disjoint`, `owner_stable`: slice claims are exclusive even though they clear and roll back one bit at a time; `committed_only_owner`: committing within a claimed range only ever touches slices owned by that agent (derived from `Inv`, not a ghost guard); `arena_refines`, `init_claims`, `release_frees`: the bit-by-bit claim implements the atomic slice claims the page model uses |
+| Heaps | `Model/Heap.lean`, `Proofs/Heap.lean`, `Proofs/HeapThreadId.lean` | `hreachable_inv`, `hreachable_raceFree`: `mi_heap_delete` and `mi_heap_destroy` keep every invariant and never race (including `freeLocal` decided by `xthread_id` alone), under the precondition stated as guards; `delete_progress`: the walk can always take a step or finish; `delete_claim_unowned`: its claim of an abandoned page never fails; `hlinearizes`: a delete is invisible to the contract and a destroy frees each page's live blocks in one step |
 
 The invariants also give:
 
@@ -63,9 +63,13 @@ The invariants also give:
   (`alloc`'s guard). For huge pages the map registers only a prefix
   (`mi_page_map_get_idx`), so this is an obligation on the huge-alignment
   path, not a theorem.
-- `freeLocal` keeps the ghost holder check next to the C decision (a relaxed
-  load naming the thread). `free_local_owner` shows the decision implies the
-  check; the explorer runs the decision alone too.
+- `requiredOrders` relaxes six bitmap ordering halves (`mapSet`, `findClear`,
+  `rearm`, `unmapClear`, `pageFree`, `pageAlloc`) relative to `AcqRel`, but the
+  model treats each bit independently and omits shared 64-bit `bfield` words,
+  the bitmap `chunkmap` Dekker synchronisation (`src/internal/bitmap/chunkmap.rs`),
+  and purge / `slices_committed` / `slices_dirty` interactions. Do not treat
+  those six bitmap relaxations as proved safe for rimalloc without modelling
+  the real bitmap and chunkmap protocol.
 - The start of a heap delete gives the deleting thread every location of the
   heap's live pages. C needs the program's synchronisation only for the theap
   owners' plain writes, and for destroy the writes to blocks. C orders the rest
@@ -73,7 +77,9 @@ The invariants also give:
   own orderings are not checked.
 - `pageMap_sound` is about the slice owners and covers every byte of a live
   block. The real page map (`pmap`) is what `free_resolves` uses; it covers
-  the pointers the program holds.
+  the pointers the program holds. Checked arbitrary-pointer lookups
+  (`_mi_safe_ptr_page_registered`, `mi_heap_of`, etc.) are outside the model
+  and still require release-acquire ordering on page-map entries.
 
 ## The heap precondition
 
@@ -106,23 +112,27 @@ During a delete, the program may keep reading and writing the heap's blocks.
 
 ## The bounded explorer
 
-`lake exe explore` enumerates every reachable state of two small instances of
-the page model: A has one page id and two blocks, and B has two page ids on
-one slice, so the second page reuses the first one's memory. It drops each
-acquire and each release of mimalloc's orderings in turn, on instance B. A
-race must appear exactly when the dropped ordering is in `requiredOrders`,
-and the explorer prints that race as a short trace: that trace is *why* the
-ordering is needed. Two deliberately broken protocols must be caught. It then
-explores the model with heaps and drops each part of the heap precondition
-in turn. Each drop must be caught, and from every
-state of a delete the walk must be able to finish. It also checks the thread-id word theorems on every state, runs the local
-free decided by the word alone (instance A, and an instance with interior
-pointers), and must catch a load that ignores coherence, a free during a
-delete and a missing sync with the delete's end. Each page's word history is
-cut off after three writes to keep the instances finite, and on instance B,
-which checks the orderings, it is collapsed to its latest write. The whole
-run takes about 25 minutes; `lake exe explore --core-only` and `--heap-only`
-run one part each, and can run in parallel.
+`lake exe explore` enumerates every reachable state of small instances of the
+page model: A has one page id and two blocks, B has two page ids on one slice
+so the second page reuses the first one's memory, and I has one 2-byte block on
+two 1-byte slices with interior pointers (checked under both `mimallocOrders`
+and `requiredOrders`, with `xcap := 5` to cover a full abandon/map/reclaim +
+interior-flag write cycle). Both `step` and `hstep` decide `freeLocal` solely
+from the relaxed load of `xthread_id`. It drops each acquire and each release
+of mimalloc's orderings in turn on instance B: a race must appear exactly when
+the dropped ordering is in `requiredOrders`, and the explorer prints that race
+as a short trace (note that because B has 1 block and a collapsed word history,
+non-empty-tail `collectPartly` and non-empty-`tf` `unown` are covered by the
+general Lean proofs rather than exercised by the B ordering sweep). Three deliberately
+broken core protocols (ignoring the owned bit, unabandon not waiting, and an
+incoherent word load) must be caught. It then explores the model with heaps
+and drops each part of the heap precondition in turn — including freeing into a
+page already moved to the main heap during a delete (`freeMovedDuringDelete`)
+and missing sync with the delete's end (`noDeleteEndSync`). Each drop must be
+caught, and from every state of a delete the walk must be able to finish. On A
+and the heap instance each page's word history is cut off after three writes to
+keep the instances finite. `lake exe explore --core-only` and `--heap-only` run
+one part each, and can run in parallel.
 
 Pages of different geometries sharing slices are covered by the proofs but
 not explored: instances where pages coexist on several slices exceed four

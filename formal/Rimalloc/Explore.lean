@@ -211,15 +211,15 @@ def actions (i : Inst) : List Act := Id.run do
   return out
 
 /-- What a relaxed load of the thread-id word may decide (`ThreadId`):
-`own` also checks that only the holder reads its own id. -/
-def xviolation (i : Inst) (own : Bool) (s : State) : Option String := Id.run do
+`own p` checks that only the holder reads its own id on page `p`. -/
+def xviolation (i : Inst) (own : PageId → Bool) (s : State) : Option String := Id.run do
   for p in List.range i.pages do
     if s.mode p ≠ .dead then
       for t in List.range i.threads do
         for k in List.range (s.xhist p).length do
           if XReadable s t p k then
             let w := xat s p k
-            if own ∧ w.tid = some t ∧ ¬(s.holder p = some t ∧ s.mode p = .theap t) then
+            if own p ∧ w.tid = some t ∧ ¬(s.holder p = some t ∧ s.mode p = .theap t) then
               return some s!"thread {t} reads its own id (write {k}) in page {p}'s word without holding the page: its local free would race"
             if s.holder p = some t ∧ (w.tid ≠ (s.mode p).owner ∨ w.mapped ≠ (s.mode p).isMappedW) then
               return some s!"the holder {t} of page {p} reads a stale owner or mapped flag (write {k})"
@@ -234,7 +234,7 @@ def xviolation (i : Inst) (own : Bool) (s : State) : Option String := Id.run do
 
 /-- The protocol invariants, checked on every reachable state. Returns the
 first one that fails. -/
-def violation (i : Inst) (s : State) (own : Bool := true) : Option String := Id.run do
+def violation (i : Inst) (s : State) (own : PageId → Bool := fun _ => true) : Option String := Id.run do
   if let some msg := xviolation i own s then return some msg
   let ts := List.range i.threads
   for j in List.range i.slices do
@@ -394,27 +394,23 @@ def brokenUnmap : StepFn := fun c ord s a =>
     else none
   | _ => step c ord s a
 
-/-- `mi_free`'s local path, decided by a relaxed load of the thread-id word
-alone (no ghost holder check). `coherent = false` lets the load return any
-write, ignoring what the thread has already seen. -/
-def decisionFree (coherent : Bool) (s : State) (t : Tid) (p : PageId) (b k : Nat) : Option Out :=
-  if s.user p b = some t ∧ s.pending p b = false ∧
-      (if coherent then XReadable s t p k else k < (s.xhist p).length) ∧
-      (xat s p k).tid = some t then
-    match (s.page p).freeLocal b with
-    | some pg =>
-      let o : Out := (⟨s, false⟩ : Out).xread t p k
-      let o := o.touchAll t [.blk p b, .fields p]
-      some (o.map fun s => { s with
-        page := upd s.page p pg
-        user := upd s.user p (upd (s.user p) b none) })
-    | none => none
-  else none
-
-/-- The local free path as C decides it. -/
-def decisionOnly (coherent : Bool) : StepFn := fun c ord s a =>
+/-- Broken on purpose: `mi_free`'s local-path load of `xthread_id` may return
+any write in the page's history, ignoring what the thread already knows is
+overwritten (violating modification-order coherence). -/
+def incoherentFree : StepFn := fun c ord s a =>
   match a with
-  | .freeLocal t p b k => decisionFree coherent s t p b k
+  | .freeLocal t p b k =>
+    if s.user p b = some t ∧ s.pending p b = false ∧ k < (s.xhist p).length ∧
+        (xat s p k).tid = some t then
+      match (s.page p).freeLocal b with
+      | some pg =>
+        let o : Out := (⟨s, false⟩ : Out).xread t p k
+        let o := o.touchAll t [.blk p b, .fields p]
+        some (o.map fun s => { s with
+          page := upd s.page p pg
+          user := upd s.user p (upd (s.user p) b none) })
+      | none => none
+    else none
   | _ => step c ord s a
 
 /-! ## Heaps -/
@@ -424,6 +420,7 @@ structure HSnap where
   heapOfs : Array Nat
   heaps : Array HeapState
   oss : Array Bool
+  movedFroms : Array (Option Nat)
   deriving BEq, Hashable
 
 /-- Heap 0 is the main heap, heap 1 the one deleted. -/
@@ -433,13 +430,15 @@ def hsnap (i : Inst) (s : HState) : HSnap :=
   { core := snap i s.toState
     heapOfs := ((List.range i.pages).map s.heapOf).toArray
     heaps := (heapIds.map s.heap).toArray
-    oss := ((List.range i.pages).map s.os).toArray }
+    oss := ((List.range i.pages).map s.os).toArray
+    movedFroms := ((List.range i.pages).map s.movedFrom).toArray }
 
 def hunsnap (i : Inst) (n : HSnap) : HState :=
   { unsnap i n.core with
     heapOf := fun p => n.heapOfs.getD p 0
     heap := fun h => n.heaps.getD h .live
-    os := fun p => n.oss.getD p false }
+    os := fun p => n.oss.getD p false
+    movedFrom := fun p => n.movedFroms.getD p none }
 
 def hactions (i : Inst) : List HAct := Id.run do
   let mut out := ((actions i).filter fun a => match a with | .init _ _ _ _ _ _ => false | _ => true).map .core
@@ -479,8 +478,10 @@ def canFinish (i : Inst) (stepFn : Cfg → Orders → HState → HAct → Option
 /-- The page-protocol checks, and those of the heap walk. -/
 def hviolation (i : Inst) (stepFn : Cfg → Orders → HState → HAct → Option HOut) (s : HState) :
     Option String := Id.run do
-  let quiet := heapIds.all fun h => match s.heap h with | .deleting _ _ => false | _ => true
-  if let some msg := violation i s.toState quiet then return some msg
+  let ownCheck : PageId → Bool := fun p =>
+    (match s.heap (s.heapOf p) with | .deleting _ _ => false | _ => true) &&
+    !movedDeleting s p
+  if let some msg := violation i s.toState ownCheck then return some msg
   for h in heapIds do
     if let .deleting d _ := s.heap h then
       if !canFinish i stepFn s d h then return some s!"the walk of heap {h} cannot finish"
@@ -594,18 +595,23 @@ def useDuringDestroy : HStepFn := fun c ord s a =>
   | .core (.use t p b) => bypass c ord s (.use t p b)
   | _ => hstep c ord s a
 
-/-- The local free path decided by the thread-id word alone, with the heap's
-rules otherwise. -/
-def hdecision (quietFrees barrier : Bool) : HStepFn := fun c ord s a =>
-  let deleting := [0, 1].any fun h => match s.heap h with | .deleting _ _ => true | _ => false
+/-- Broken on purpose: the program frees a block of a page already moved to
+the main heap while the delete is still in progress (violates the moved-page
+part of heap precondition 3). -/
+def freeMovedDuringDelete : HStepFn := fun c ord s a =>
   match a with
   | .core (.freeLocal t p b k) =>
-    if allowed s (.freeLocal t p b k) ∧ ¬(quietFrees ∧ deleting) then
-      (decisionFree true s.toState t p b k).map fun o => ⟨s.withCore o.s, o.race⟩
-    else none
+    if movedDeleting s p then
+      (step c ord s.toState (.freeLocal t p b k)).map fun o => ⟨s.withCore o.s, o.race⟩
+    else hstep c ord s a
+  | _ => hstep c ord s a
+
+/-- Broken on purpose: threads do not synchronise with the end of a delete
+(violates heap precondition 4). -/
+def noDeleteEndSync : HStepFn := fun c ord s a =>
+  match a with
   | .delFinish _ _ =>
-    if barrier then hstep c ord s a
-    else (hstep c ord s a).map fun o => ⟨{ o.s with view := s.view }, o.race⟩
+    (hstep c ord s a).map fun o => ⟨{ o.s with view := s.view }, o.race⟩
   | _ => hstep c ord s a
 
 def showTrace {A : Type} [Repr A] (tr : List A) : String :=
@@ -654,13 +660,13 @@ def main (args : List String) : IO UInt32 := do
            failed := true
            IO.println s!"  [FAIL] {reprStr site} {what} is in requiredOrders but no race was found"
    -- I: blocks of 2 bytes on 1-byte slices, so an allocation may point 1
-   -- byte into its block (an interior pointer).
-   let instI : Inst := { threads := 2, pages := 1, blocks := 1, slices := 2, bsizes := [2], sliceSize := some 1, adjs := [0, 1] }
-   IO.println "\nthe thread-id word (instance A, and I: 2 threads, 1 page of one 2-byte block on two 1-byte slices, interior pointers):"
-   for (name, i, fn) in [("I, interior pointers", instI, step),
-       ("A, the local free decided by the word alone", instA, decisionOnly true),
-       ("I, the local free decided by the word alone", instI, decisionOnly true)] do
-     let r ← explore (coreSys i fn mimallocOrders)
+   -- byte into its block (an interior pointer). `xcap := 5` covers a full
+   -- init → abandon → map → unmap/reclaim + markInterior write cycle.
+   let instI : Inst := { threads := 2, pages := 1, blocks := 1, slices := 2, bsizes := [2], sliceSize := some 1, adjs := [0, 1], xcap := 5 }
+   IO.println "\nthe thread-id word and interior pointers (instance I: 2 threads, 1 page of one 2-byte block on two 1-byte slices, xcap 5):"
+   for (name, i, ord) in [("I, mimalloc orderings", instI, mimallocOrders),
+       ("I, required orderings", instI, requiredOrders)] do
+     let r ← explore (coreSys i step ord)
      match r.failure with
      | none => IO.println s!"  [ok] {name}: {r.states} states, no race, invariants hold"
      | some (msg, tr) =>
@@ -669,7 +675,7 @@ def main (args : List String) : IO UInt32 := do
    IO.println "\nbroken protocols must be caught:"
    for (name, i, fn) in [("push ignores the owned bit", inst, brokenPush),
        ("unabandon does not wait", inst, brokenUnmap),
-       ("the word's load may return a write the thread knows is overwritten", instA, decisionOnly false)] do
+       ("the word's load may return a write the thread knows is overwritten", instA, incoherentFree)] do
      let r ← explore (coreSys i fn mimallocOrders)
      match r.failure with
      | some (msg, tr) => IO.println s!"  [caught] {name}: {msg}\n      {showTrace tr}"
@@ -679,24 +685,23 @@ def main (args : List String) : IO UInt32 := do
   if args.contains "--core-only" then return if failed then 1 else 0
   let hinst : Inst := { threads := 2, pages := 1, blocks := 2, slices := 1 }
   IO.println s!"\nheap delete and destroy ({hinst.threads} threads, {hinst.pages} page, {hinst.blocks} blocks, main heap and one more):"
-  for (name, fn) in [("as modelled", hstep), ("the local free decided by the word alone", hdecision true true)] do
-    let r ← explore (heapSys hinst fn) limit
-    match r.failure with
-    | none => IO.println s!"  [ok] {name}: {r.states} states, no race, invariants hold"
-    | some (msg, tr) =>
-      failed := true
-      IO.println s!"  [FAIL] {name}: {msg} after {r.states} states\n      {showTrace tr}"
+  let r ← explore (heapSys hinst hstep) limit
+  match r.failure with
+  | none => IO.println s!"  [ok] as modelled: {r.states} states, no race, invariants hold"
+  | some (msg, tr) =>
+    failed := true
+    IO.println s!"  [FAIL] as modelled: {msg} after {r.states} states\n      {showTrace tr}"
   IO.println "\neach part of the heap precondition is needed, and the walk must be able to finish:"
   for (name, fn) in [("a block is freed during the walk", freeDuringDelete),
       ("a block is freed remotely (atomic push only) during the walk", pushDuringDelete),
+      ("a block of an already-moved page is freed during the walk", freeMovedDuringDelete),
       ("the heap is allocated in during the walk", allocDuringDelete),
       ("the walk starts while a free or claim is in progress", notQuiescent),
       ("the walk starts while the heap has a live OS page", osPageLeft),
       ("the walk cannot claim the deleting thread's own pages", skipOwnPages),
       ("earlier work on the heap is not handed over", noHandOver),
       ("a block is used while the heap is destroyed", useDuringDestroy),
-      ("with the word deciding local frees, a block is freed during the walk", hdecision false true),
-      ("with the word deciding local frees, threads do not sync with the delete's end", hdecision true false)] do
+      ("threads do not sync with the delete's end", noDeleteEndSync)] do
     let r ← explore (heapSys hinst fn) limit
     match r.failure with
     | some (msg, tr) => IO.println s!"  [caught] {name}: {msg}\n      {showTrace tr}"

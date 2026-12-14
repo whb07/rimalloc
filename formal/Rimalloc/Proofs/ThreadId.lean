@@ -1,4 +1,4 @@
-import Rimalloc.Proofs.Linearize
+import Rimalloc.Proofs.Protocol
 
 /-!
 # The thread-id word and the free decision
@@ -492,15 +492,6 @@ theorem xpage_step (hs : Sufficient ord) (inv : Inv c s) (xi : ∀ p, XPage c s 
 theorem xpage_init (c : Cfg) (W : Loc → Prop) (p : PageId) : XPage c State.init W p := by
   constructor <;> intros <;> simp_all [State.init]
 
-/-- In every reachable state the thread-id words satisfy their invariant
-(with no extra witnesses). -/
-theorem reachable_xpage (hs : Sufficient ord) {s : State} (hr : Reachable c ord s) (p : PageId) :
-    XPage c s (fun _ => False) p := by
-  induction hr generalizing p with
-  | init => exact xpage_init c _ p
-  | step hr h ih =>
-    exact xpage_step hs (reachable_inv hs hr) ih (fun _ e => e) h p
-
 /-! ## What a relaxed load of the word may decide -/
 
 theorem Mode.owner_eq_some {m : Mode} {t : Tid} : m.owner = some t ↔ m = .theap t := by
@@ -509,17 +500,46 @@ theorem Mode.owner_eq_some {m : Mode} {t : Tid} : m.owner = some t ↔ m = .thea
 /-- The local free path is safe: a thread that reads its own id in the word
 of a live page holds the page, in its theap. -/
 theorem free_local_owner_of {p : PageId} {t : Tid} {k : Nat} (x : XPage c s W p)
-    (pi : PageInv c s p) (hW : ∀ l, ¬W l) (hd : s.mode p ≠ .dead) (hr : XReadable s t p k)
+    (pi : PageInv c s p) (hW : ∀ j, ¬W (.xw p j)) (hd : s.mode p ≠ .dead) (hr : XReadable s t p k)
     (ht : (xat s p k).tid = some t) : s.holder p = some t ∧ s.mode p = .theap t := by
   have hb := (pi.geom hd).1
   by_cases hk : k < s.xown p
   · obtain ⟨j, h1, h2, h3⟩ := x.stale k t hk ht
     rcases h3 with h3 | h3
     · have := hr.2 j h2 h3; omega
-    · exact absurd h3 (hW _)
+    · exact absurd h3 (hW j)
   · have := (x.run k (by omega) hr.1).1
     rw [this, (x.modeW hd).1, Mode.owner_eq_some] at ht
     exact ⟨pi.theapHolder t ht, ht⟩
+
+/-- Discharges `step_preserves`'s holder requirement for `freeLocal` from the
+thread-id word invariant whenever page `p` has no extra stale-id witnesses. -/
+theorem freeLocal_holder_of (inv : Inv c s) (xi : ∀ p, XPage c s W p) {a : Act}
+    (h : step c ord s a = some o)
+    (hW : ∀ t p b k, a = .freeLocal t p b k → ∀ j, ¬W (.xw p j)) :
+    ∀ t p b k, a = .freeLocal t p b k → s.holder p = some t := by
+  rintro t p b k rfl
+  simp only [step] at h
+  split at h
+  · rename_i g; obtain ⟨gu, -, hrd, ht⟩ := g
+    exact (free_local_owner_of (xi p) (inv.page p) (hW t p b k rfl)
+      ((inv.page p).userAlloc b t gu).2.1 hrd ht).1
+  · cases h
+
+/-- In every reachable state both `Inv` and the thread-id words' invariant hold
+(with no extra witnesses), even though `freeLocal` checks only `xthread_id`. -/
+theorem reachable_inv_xpage (hs : Sufficient ord) {s : State} (hr : Reachable c ord s) :
+    Inv c s ∧ ∀ p, XPage c s (fun _ => False) p := by
+  induction hr with
+  | init => exact ⟨inv_init c, fun p => xpage_init c _ p⟩
+  | step hr h ih =>
+    obtain ⟨inv, xi⟩ := ih
+    refine ⟨(step_preserves hs inv (freeLocal_holder_of inv xi h fun _ _ _ _ _ _ e => e) h).2,
+      fun p => xpage_step hs inv xi (fun _ e => e) h p⟩
+
+theorem reachable_xpage (hs : Sufficient ord) {s : State} (hr : Reachable c ord s) (p : PageId) :
+    XPage c s (fun _ => False) p :=
+  (reachable_inv_xpage hs hr).2 p
 
 /-- The holder's relaxed load returns the page's current owner and mapped
 flag. -/
@@ -534,6 +554,19 @@ theorem holder_reads_exact_of {p : PageId} {t : Tid} {k : Nat} (x : XPage c s W 
   obtain ⟨m1, m2⟩ := x.modeW hd
   exact ⟨r1.trans m1, r2.trans m2⟩
 
+/-- For a holder whose page is not freshly claimed from the abandoned bitmap
+(where the flag stays set until `reclaim` even though the bitmap bit is already
+clear), the relaxed load's `mapped` flag is true iff the page is in the
+abandoned bitmap (`mode = .mapped`). This is what `_mi_arenas_page_unabandon`
+relies on. -/
+theorem holder_mapped_iff_of {p : PageId} {t : Tid} {k : Nat} (x : XPage c s W p)
+    (pi : PageInv c s p) (hh : s.holder p = some t) (hncl : s.mode p ≠ .claimed)
+    (hr : XReadable s t p k) :
+    (xat s p k).mapped = true ↔ s.mode p = .mapped := by
+  have hm := (holder_reads_exact_of x pi hh hr).2
+  rw [hm]
+  cases e : s.mode p <;> simp_all [Mode.isMappedW]
+
 /-- A thread holding an over-aligned pointer reads the interior flag set. -/
 theorem interior_seen_of {p : PageId} {b : Nat} {u : Tid} {k : Nat} (x : XPage c s W p)
     (hu : s.user p b = some u) (hp : s.pending p b = false) (ha : 0 < s.uadj p b)
@@ -541,50 +574,18 @@ theorem interior_seen_of {p : PageId} {b : Nat} {u : Tid} {k : Nat} (x : XPage c
   obtain ⟨i, h1, h2, h3⟩ := x.interior b u hu hp ha
   exact h3 k (hr.2 i h1 h2) hr.1
 
-/-! ## From a pointer back to its block -/
-
-/-- Where page `p`'s first block starts (`mi_page_start`). -/
-def pageStart (c : Cfg) (s : State) (p : PageId) : Nat := (s.area p).1 * c.sliceSize + s.boff p
-
-/-- `_mi_page_ptr_unalign` if the interior flag is set, else the pointer. -/
-def unalign (c : Cfg) (s : State) (p : PageId) (a : Nat) (interior : Bool) : Nat :=
-  if interior then a - (a - pageStart c s p) % s.bsize p else a
-
-/-- **A freed pointer resolves to its block.** For a pointer the program
-holds, the page map names its page, and the free path, rounding down when it
-reads the interior flag, finds the start of its block. -/
-theorem free_resolves_of {p : PageId} {b : Nat} {u : Tid} {k : Nat} (inv : Inv c s)
-    (x : XPage c s W p) (hu : s.user p b = some u) (hp : s.pending p b = false)
-    (hr : XReadable s u p k) :
-    s.pmap ((userAt c s p b).addr / c.sliceSize) = some p ∧
-    unalign c s p (userAt c s p b).addr (xat s p k).interior = (blockAt c s p b).addr := by
-  obtain ⟨hb, hd, -⟩ := (inv.page p).userAlloc b u hu
-  obtain ⟨hlt, hin⟩ := (inv.page p).adjIn b hb
-  refine ⟨?_, ?_⟩
-  · have zpos : 0 < c.sliceSize := by
-      apply Nat.pos_of_ne_zero; intro z; simp [z] at hin
-    apply ((inv.slice _).reg p).2
-    refine ⟨hd, ?_⟩
-    simp only [sliceRange, List.mem_range', userAt, blockAt]
-    refine ⟨(s.boff p + b * s.bsize p + s.uadj p b) / c.sliceSize, ?_, ?_⟩
-    · exact (Nat.div_lt_iff_lt_mul zpos).2 hin
-    · rw [show (s.area p).1 * c.sliceSize + s.boff p + b * s.bsize p + s.uadj p b =
-          (s.boff p + b * s.bsize p + s.uadj p b) + c.sliceSize * (s.area p).1 by
-          rw [Nat.mul_comm]; omega]
-      rw [Nat.add_mul_div_left _ _ zpos]; omega
-  · unfold unalign
-    split
-    · have e : (userAt c s p b).addr - pageStart c s p = s.uadj p b + s.bsize p * b := by
-        simp only [userAt, blockAt, pageStart]; rw [Nat.mul_comm (s.bsize p) b]; omega
-      rw [e, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlt]
-      simp only [userAt]; omega
-    · rename_i hi
-      have : s.uadj p b = 0 := by
-        apply Classical.byContradiction; intro hz
-        exact hi (interior_seen_of x hu hp (Nat.pos_of_ne_zero hz) hr)
-      simp [userAt, this]
-
 /-! ## In every reachable state -/
+
+theorem _root_.Rimalloc.Model.reachable_inv (hs : Sufficient ord) (hr : Reachable c ord s) :
+    Inv c s :=
+  (reachable_inv_xpage hs hr).1
+
+/-- **No reachable step races**, with any orderings at least `requiredOrders`
+and `freeLocal` decided by a relaxed load of `xthread_id` alone. -/
+theorem _root_.Rimalloc.Model.reachable_raceFree (hs : Sufficient ord) (hr : Reachable c ord s)
+    {a : Act} (hst : step c ord s a = some o) : o.race = false := by
+  obtain ⟨inv, xi⟩ := reachable_inv_xpage hs hr
+  exact (step_preserves hs inv (freeLocal_holder_of inv xi hst fun _ _ _ _ _ _ e => e) hst).1
 
 theorem free_local_owner (hs : Sufficient ord) (hr : Reachable c ord s) {p : PageId} {b : Nat}
     {t : Tid} {k : Nat} (hu : s.user p b = some t) (hrd : XReadable s t p k)
@@ -597,11 +598,10 @@ theorem holder_reads_exact (hs : Sufficient ord) (hr : Reachable c ord s) {p : P
     (xat s p k).tid = (s.mode p).owner ∧ (xat s p k).mapped = (s.mode p).isMappedW :=
   holder_reads_exact_of (reachable_xpage hs hr p) ((reachable_inv hs hr).page p) hh hrd
 
-theorem free_resolves (hs : Sufficient ord) (hr : Reachable c ord s) {p : PageId} {b : Nat}
-    {u : Tid} {k : Nat} (hu : s.user p b = some u) (hp : s.pending p b = false)
-    (hrd : XReadable s u p k) :
-    s.pmap ((userAt c s p b).addr / c.sliceSize) = some p ∧
-    unalign c s p (userAt c s p b).addr (xat s p k).interior = (blockAt c s p b).addr :=
-  free_resolves_of (reachable_inv hs hr) (reachable_xpage hs hr p) hu hp hrd
+theorem holder_mapped_iff (hs : Sufficient ord) (hr : Reachable c ord s) {p : PageId}
+    {t : Tid} {k : Nat} (hh : s.holder p = some t) (hncl : s.mode p ≠ .claimed)
+    (hrd : XReadable s t p k) :
+    (xat s p k).mapped = true ↔ s.mode p = .mapped :=
+  holder_mapped_iff_of (reachable_xpage hs hr p) ((reachable_inv hs hr).page p) hh hncl hrd
 
 end Rimalloc.Proofs

@@ -196,7 +196,11 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
 ///
 /// # Safety
 ///
-/// `heap` must be null or the live main heap during exclusive process teardown.
+/// `heap` must be null or the live main heap during quiescent, exclusive
+/// process teardown: all prior operations and block reads/writes on the main
+/// heap must happen-before this call, and no allocation, attachment, claim,
+/// local or remote free, queue/list relink, block read/write, or competing
+/// destroy may overlap it.
 #[cfg(mi_os_process)]
 #[inline(never)]
 pub(crate) unsafe fn _mi_heap_force_destroy(heap: *mut HeapMeta) {
@@ -215,7 +219,12 @@ pub(crate) unsafe fn _mi_heap_force_destroy(heap: *mut HeapMeta) {
 /// # Safety
 ///
 /// `heap` may be null. A non-null heap must be live, must not be the main heap,
-/// and must not be used again after this call returns.
+/// and must be quiescent for exclusive destruction:
+/// - All prior allocations, frees, claims, and reads/writes to blocks in `heap`
+///   must happen-before this call.
+/// - No allocation, claim, local or remote free, or read/write of any block
+///   from `heap` may overlap this call, and neither `heap` nor any block
+///   allocated from it may be used again after this call returns.
 pub(crate) unsafe fn mi_heap_destroy(heap: *mut HeapMeta) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;

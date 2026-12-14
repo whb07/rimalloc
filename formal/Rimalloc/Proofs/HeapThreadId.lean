@@ -22,10 +22,14 @@ open Rimalloc.Model
 
 variable {c : Cfg} {ord : Orders}
 
-/-- Writes to thread-id words that a thread deleting a heap has seen. -/
+/-- Writes to thread-id words of pages belonging to (or moved out of) a heap
+currently being deleted, seen by its deleting thread. Scoped per page so that
+unrelated heaps (including untouched main-heap pages) carry no stale-id
+witnesses even while another heap is being deleted. -/
 def XWit (s : HState) (l : Loc) : Prop :=
   ∃ h d k, s.heap h = .deleting d k ∧ s.view d l = true ∧
-    ∃ p j, l = .xw p j ∧ j < (s.xhist p).length
+    ∃ p j, l = .xw p j ∧ j < (s.xhist p).length ∧
+      (s.heapOf p = h ∨ s.movedFrom p = some h)
 
 /-- A step of the page protocol keeps those witnesses. -/
 theorem XWit.core {s : HState} {x : State}
@@ -33,26 +37,22 @@ theorem XWit.core {s : HState} {x : State}
       ∀ u p j, j < (s.xhist p).length → s.view u (.xw p j) = true → x.view u (.xw p j) = true)
     (heap : HeapId → HeapState) (he : heap = s.heap) (l : Loc) (w : XWit s l) :
     ∃ h d k, heap h = .deleting d k ∧ x.view d l = true ∧
-      ∃ p j, l = .xw p j ∧ j < (x.xhist p).length := by
-  obtain ⟨h, d, k, e, v, p, j, rfl, hj⟩ := w
-  exact ⟨h, d, k, he ▸ e, hm.2 d p j hj v, p, j, rfl, Nat.lt_of_lt_of_le hj (hm.1 p)⟩
+      ∃ p j, l = .xw p j ∧ j < (x.xhist p).length ∧
+        (s.heapOf p = h ∨ s.movedFrom p = some h) := by
+  obtain ⟨h, d, k, e, v, p, j, rfl, hj, hp⟩ := w
+  exact ⟨h, d, k, he ▸ e, hm.2 d p j hj v, p, j, rfl, Nat.lt_of_lt_of_le hj (hm.1 p), hp⟩
 
 theorem frame_of_views {s : State} {v : Tid → View} (q : PageId)
     (hv : ∀ t l, s.view t l = true → v t l = true) : Frame s { s with view := v } q := by
   constructor <;> intros <;> simp_all
 
-/-- What a deleting thread has seen of a page it walks: the owner's last
-write. -/
-def XDel (s : HState) (p : PageId) : Prop :=
-  ∀ d k, s.heap (s.heapOf p) = .deleting d k → s.mode p ≠ .dead →
-    s.view d (.xw p (s.xown p)) = true
-
 set_option hygiene false in
 /-- A heap step keeps the deleting threads' witnesses. -/
 macro "xwit_tac" : tactic => `(tactic| (
-  rintro l ⟨h', d', k', e, v, r, j, rfl, hj⟩
-  refine ⟨h', d', k', e, ?_, r, j, rfl, ?_⟩ <;>
-    simp only [HState.withCore_toState] <;> step_simp <;> (try simp_all) <;> grind))
+  rintro l ⟨h', d', k', e, v, r, j, rfl, hj, hown⟩
+  refine ⟨h', d', k', e, ?_, r, j, rfl, ?_, hown⟩ <;>
+    simp only [HState.withCore_toState, HState.withCore_heapOf, HState.withCore_movedFrom] <;>
+    step_simp <;> (try simp_all) <;> grind))
 
 set_option maxHeartbeats 4000000 in
 /-- **Every step with heaps keeps the thread-id words' invariant.** -/
@@ -71,8 +71,18 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
     simp only [hstep] at h
     split at h
     · obtain ⟨o', ho', rfl⟩ := Option.map_eq_some_iff.1 h
+      have hborn : s.born p = false := by
+        simp only [step] at ho'; split at ho'
+        · rename_i g; exact g.2.1
+        · cases ho'
+      have hxh0 : (s.xhist p).length = 0 := by rw [(xi p).unborn hborn]; rfl
       intro q
-      exact xpage_step hs inv.core xi (XWit.core (step_xmono ho') _ rfl) ho' q
+      refine xpage_step hs inv.core xi (fun l w => ?_) ho' q
+      obtain ⟨h', d', k', e, v, r, j, rfl, hj, hown⟩ := w
+      have ne : r ≠ p := by intro er; subst er; omega
+      have hm := step_xmono ho'
+      exact ⟨h', d', k', e, hm.2 d' r j hj v, r, j, rfl, Nat.lt_of_lt_of_le hj (hm.1 r),
+        by simp [ne, hown]⟩
     · cases h
   | delStart d hh k =>
     simp only [hstep] at h
@@ -82,9 +92,9 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
       intro q
       refine XPage.frame (frame_of_views q fun t l hv => ?_) (fun l w => ?_) (xi q)
       · simp only [upd_apply]; split <;> simp_all
-      · obtain ⟨h', d', k', e, v, p, j, rfl, hj⟩ := w
+      · obtain ⟨h', d', k', e, v, p, j, rfl, hj, hown⟩ := w
         have ne : h' ≠ hh := by intro e'; subst e'; rw [g1] at e; cases e
-        refine ⟨h', d', k', by simp [ne, e], ?_, p, j, rfl, hj⟩
+        refine ⟨h', d', k', by simp [ne, e], ?_, p, j, rfl, hj, hown⟩
         simp only [upd_apply]; split <;> simp_all
     · cases h
   | delFinish d hh =>
@@ -124,11 +134,19 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
     split at h
     · rename_i g; obtain ⟨hst, gh, gm⟩ := g
       cases h
+      have hne0 : s.heapOf p ≠ 0 := (inv.deleting _ _ _ hst).1
       intro q
       have hW : ∀ l, XWit s l → XWit { s.withCore ((⟨s.toState, false⟩ : Out).touch d (.fields p)).s with
-          heapOf := upd s.heapOf p 0 } l := by
-        rintro l ⟨h', d', k', e, v, r, j, rfl, hj⟩
-        exact ⟨h', d', k', e, by step_simp; simp [v], r, j, rfl, by step_simp; exact hj⟩
+          heapOf := upd s.heapOf p 0
+          movedFrom := upd s.movedFrom p (some (s.heapOf p)) } l := by
+        rintro l ⟨h', d', k', e, v, r, j, rfl, hj, hown⟩
+        refine ⟨h', d', k', e, by step_simp; simp [v], r, j, rfl, by step_simp; exact hj, ?_⟩
+        by_cases er : r = p
+        · subst er
+          rcases hown with rfl | hmf
+          · exact Or.inr (by simp)
+          · exact absurd ((inv.page r).movedMain h' hmf) hne0
+        · simp [er, hown]
       by_cases e : q = p
       · subst e
         have xp := xi q
@@ -187,8 +205,8 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
             · simp only [HState.withCore_toState]; xwrite_tac
             · -- the old owner has not seen this write; the deleting thread has
               intro _ u _
-              refine Or.inr ⟨s.heapOf q, d, k, by simpa using hst, ?_, q, (s.xhist q).length, rfl, ?_⟩ <;>
-                step_simp <;> simp
+              refine Or.inr ⟨s.heapOf q, d, k, by simpa using hst, ?_, q, (s.xhist q).length, rfl,
+                ?_, Or.inl (by simp)⟩ <;> step_simp <;> simp
             · xwrite_tac
             · simp only [HState.withCore_toState]; xwrite_tac
           · exact XPage.frame (by
@@ -222,20 +240,98 @@ theorem hxpage_step (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c 
       · cases h
     all_goals cases h
 
-theorem hreachable_xpage (hs : Sufficient ord) {s : HState} (hr : HReachable c ord s)
-    (p : PageId) : XPage c s.toState (XWit s) p := by
-  induction hr generalizing p with
-  | init => exact xpage_init c _ p
-  | step hr h ih => exact hxpage_step hs (hreachable_inv hs hr) ih h p
+/-- A page that is neither in a deleting heap nor moved out of a still-deleting
+heap carries no `XWit` stale-id witness. -/
+theorem not_xwit_of_not_deleting {s : HState} {p : PageId}
+    (hnd : ∀ d k, s.heap (s.heapOf p) ≠ .deleting d k)
+    (hnm : movedDeleting s p = false) (j : Nat) : ¬XWit s (.xw p j) := by
+  rintro ⟨h, d, k, hdel, _, r, j', heq, _, hown⟩
+  cases heq
+  rcases hown with rfl | hmf
+  · exact hnd d k hdel
+  · simp [movedDeleting, hmf, hdel] at hnm
 
-/-- **The local free path is safe once no delete is in progress.** -/
+/-- Discharges `hstep_preserves`'s holder requirement for `freeLocal`: when
+`allowed` enables `.freeLocal`, page `p` is neither in a deleting heap nor
+moved from a still-deleting one, so `XPage` implies `s.holder p = some t`. -/
+theorem hfreeLocal_holder_of {s : HState} {o : HOut} (inv : HInv c s)
+    (xi : ∀ p, XPage c s.toState (XWit s) p) {a : HAct} (h : hstep c ord s a = some o) :
+    ∀ t p b k, a = .core (.freeLocal t p b k) → s.holder p = some t := by
+  rintro t p b k rfl
+  simp only [hstep] at h
+  split at h
+  · rename_i hal
+    obtain ⟨o', ho', _⟩ := Option.map_eq_some_iff.1 h
+    have hnd : ∀ d dk, s.heap (s.heapOf p) ≠ .deleting d dk := by
+      intro d dk he
+      simp [allowed, allowed.allowedHeap, Act.page, he] at hal
+    have hnm : movedDeleting s p = false := by
+      cases hm : movedDeleting s p with
+      | false => rfl
+      | true =>
+        simp only [allowed, allowed.allowedHeap, Act.page] at hal
+        cases he : s.heap (s.heapOf p) with
+        | deleting d dk => exact absurd he (hnd d dk)
+        | live => simp [hm] at hal
+        | deleted => simp [hm] at hal
+    exact freeLocal_holder_of inv.core xi ho' (fun _ _ _ _ e j => by
+      cases e; exact not_xwit_of_not_deleting hnd hnm j) t p b k rfl
+  · cases h
+
+/-- In every reachable state with heaps, both `HInv` and the scoped thread-id
+word invariant hold, even though `freeLocal` checks only `xthread_id`. -/
+theorem hreachable_inv_xpage (hs : Sufficient ord) {s : HState} (hr : HReachable c ord s) :
+    HInv c s ∧ ∀ p, XPage c s.toState (XWit s) p := by
+  induction hr with
+  | init => exact ⟨hinv_init c, fun p => xpage_init c _ p⟩
+  | step hr h ih =>
+    obtain ⟨inv, xi⟩ := ih
+    exact ⟨(hstep_preserves hs inv (hfreeLocal_holder_of inv xi h) h).2,
+      hxpage_step hs inv xi h⟩
+
+theorem _root_.Rimalloc.Model.hreachable_inv (hs : Sufficient ord) {s : HState}
+    (hr : HReachable c ord s) : HInv c s :=
+  (hreachable_inv_xpage hs hr).1
+
+/-- **No reachable step races**, including every step of a heap delete or
+destroy and `freeLocal` decided by a relaxed load of `xthread_id` alone. -/
+theorem _root_.Rimalloc.Model.hreachable_raceFree (hs : Sufficient ord) {s : HState}
+    (hr : HReachable c ord s) {a : HAct} {o : HOut} (hst : hstep c ord s a = some o) :
+    o.race = false := by
+  obtain ⟨inv, xi⟩ := hreachable_inv_xpage hs hr
+  exact (hstep_preserves hs inv (hfreeLocal_holder_of inv xi hst) hst).1
+
+theorem _root_.Rimalloc.Model.delete_claim_unowned (hs : Sufficient ord) {s : HState}
+    (hr : HReachable c ord s) {p : PageId} {d : Tid} {k : Bool}
+    (hd : s.heap (s.heapOf p) = .deleting d k)
+    (hm : s.mode p = .abandoned ∨ s.mode p = .mapped) : s.holder p = none ∨ s.holder p = some d :=
+  delete_claim_unowned_of_inv (hreachable_inv hs hr) hd hm
+
+theorem _root_.Rimalloc.Model.delete_progress (hs : Sufficient ord) {s : HState}
+    (hr : HReachable c ord s) {h : HeapId} {d : Tid} {k : Bool} (hd : s.heap h = .deleting d k) :
+    ∃ a, WalkStep d h a ∧ (hstep c ord s a).isSome :=
+  delete_progress_of_inv (hreachable_inv hs hr) hd
+
+theorem hlinearizes (hs : Sufficient ord) {s : HState} (hr : HReachable c ord s)
+    {a : HAct} {o : HOut} (h : hstep c ord s a = some o) : HLinearizes c s a o.s :=
+  hlinearizes_of_inv (hreachable_inv hs hr) h
+
+theorem hreachable_xpage (hs : Sufficient ord) {s : HState} (hr : HReachable c ord s)
+    (p : PageId) : XPage c s.toState (XWit s) p :=
+  (hreachable_inv_xpage hs hr).2 p
+
+/-- **The local free path is safe for any page not in (or moved out of) a
+currently-deleting heap.** Even while another heap is being deleted, local
+frees on unrelated heaps (including untouched main-heap pages) are safe. -/
 theorem hfree_local_owner (hs : Sufficient ord) {s : HState} (hr : HReachable c ord s)
-    (hnd : ∀ h d k, s.heap h ≠ .deleting d k) {p : PageId} {b : Nat} {t : Tid} {k : Nat}
+    {p : PageId} {b : Nat} {t : Tid} {k : Nat}
+    (hnd : ∀ d dk, s.heap (s.heapOf p) ≠ .deleting d dk)
+    (hnm : movedDeleting s p = false)
     (hu : s.user p b = some t) (hrd : XReadable s.toState t p k)
     (ht : (xat s.toState p k).tid = some t) : s.holder p = some t ∧ s.mode p = .theap t := by
   have inv := hreachable_inv hs hr
   exact free_local_owner_of (hreachable_xpage hs hr p) (inv.core.page p)
-    (fun _ ⟨h, d, k, e, _⟩ => hnd h d k e) ((inv.core.page p).userAlloc b t hu).2.1 hrd ht
+    (not_xwit_of_not_deleting hnd hnm) ((inv.core.page p).userAlloc b t hu).2.1 hrd ht
 
 /-- The holder's reads, and resolving a freed pointer, are exact with heaps
 too, delete or not. -/
@@ -245,6 +341,12 @@ theorem hholder_reads_exact (hs : Sufficient ord) {s : HState} (hr : HReachable 
     (xat s.toState p k).tid = (s.mode p).owner ∧
       (xat s.toState p k).mapped = (s.mode p).isMappedW :=
   holder_reads_exact_of (hreachable_xpage hs hr p) ((hreachable_inv hs hr).core.page p) hh hrd
+
+theorem hholder_mapped_iff (hs : Sufficient ord) {s : HState} (hr : HReachable c ord s)
+    {p : PageId} {t : Tid} {k : Nat} (hh : s.holder p = some t) (hncl : s.mode p ≠ .claimed)
+    (hrd : XReadable s.toState t p k) :
+    (xat s.toState p k).mapped = true ↔ s.mode p = .mapped :=
+  holder_mapped_iff_of (hreachable_xpage hs hr p) ((hreachable_inv hs hr).core.page p) hh hncl hrd
 
 theorem hfree_resolves (hs : Sufficient ord) {s : HState} (hr : HReachable c ord s)
     {p : PageId} {b : Nat} {u : Tid} {k : Nat} (hu : s.user p b = some u)

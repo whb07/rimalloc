@@ -41,10 +41,12 @@ unsafe fn mi_page_unguard_remaining_blocks(page: *mut Page) {
 /// still allocated in it.
 ///
 /// # Safety
-/// `page_ptr` must be a live page of a heap in its exclusive destroy epoch: no
-/// allocation, queue or list relink, heap reassignment, competing teardown, or
-/// free of one of the heap's blocks may overlap this call. A remote free that
-/// published before the epoch began is collected here.
+/// `page_ptr` must be a live page of a heap in a quiescent, exclusive destroy
+/// epoch: all prior allocations, frees, claims, and block reads/writes on this
+/// heap must happen-before the epoch begins, and no allocation, claim, queue or
+/// list relink, heap reassignment, competing teardown, block read/write, or
+/// local or remote free of one of the heap's blocks may overlap this call. A
+/// remote free that published before the epoch began is collected here.
 unsafe fn mi_heap_destroy_page(page_ptr: PagePtr) {
     let page = page_ptr.as_ptr();
     // SAFETY: the destroy epoch keeps this page's initialized owner state stable for
@@ -79,8 +81,8 @@ unsafe fn mi_heap_destroy_page(page_ptr: PagePtr) {
         // heap deletion; this RMW must acquire its owner bit before any metadata mutation.
         let atomic = unsafe { page_ptr.thread_free_cell() };
         // SAFETY: `atomic` is the matching live thread-free field. This idempotent fetch-or retains
-        // an existing local owner bit or sets it; exclusive heap deletion excludes a competing
-        // owner transition while protocol remote-head publication remains permitted.
+        // an existing local owner bit or sets it; quiescent exclusive heap destruction excludes any
+        // competing thread-free transition.
         let _ = atomic.claim_acq_rel();
         // SAFETY: the active owner bit plus exclusive heap deletion authorizes detaching the live
         // page's queue links and publishing its abandoned thread-heap state.
@@ -116,9 +118,12 @@ unsafe fn mi_heap_destroy_page(page_ptr: PagePtr) {
 /// Releases every page of `heap`: those in its arenas, then its OS-backed abandoned ones.
 ///
 /// # Safety
-/// `heap` must be live in its exclusive destroy epoch (see [`mi_heap_destroy_page`]), with all of
-/// its thread heaps already freed and its arena-page tables, OS-abandoned list, and page backing
-/// live for this synchronous traversal.
+/// `heap` must be live in a quiescent, exclusive destroy epoch (see
+/// [`mi_heap_destroy_page`]), with all prior operations and block reads/writes
+/// synchronized before the epoch, all thread heaps already detached and freed,
+/// no overlapping allocation, claim, local or remote free, or block access, and
+/// its arena-page tables, OS-abandoned list, and page backing live for this
+/// synchronous traversal.
 #[inline(never)]
 pub(crate) unsafe fn _mi_heap_destroy_pages(heap: &OwnedHeap) {
     let heap_ptr = heap.ptr();
@@ -177,6 +182,7 @@ pub(crate) unsafe fn _mi_heap_destroy_pages(heap: &OwnedHeap) {
         }
     }
 }
+
 
 /// Checks whether `target_page` belongs to `heap` without ever dereferencing
 /// `target_page`.

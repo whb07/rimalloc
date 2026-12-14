@@ -1,27 +1,25 @@
 //! Behaviour of the macOS backend against the running system.
 
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_int, c_void};
+use core::num::NonZeroUsize;
 use core::ptr;
 
-use crate::allocator::options::mi_option_t;
 use crate::pal::backend::{mmap_tag_fd, sys};
 use crate::pal::{
-    _mi_prim_alloc, _mi_prim_commit, _mi_prim_decommit, _mi_prim_free, _mi_prim_mem_init,
-    _mi_prim_process_info, _mi_prim_reuse, mi_os_mem_config_t,
+    CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, alloc, commit, decommit, free,
+    mem_init, process_info, reuse,
 };
 use crate::types::mi_process_info_t;
 
 #[test]
 fn darwin_memory_configuration_matches_host() {
-    let mut config = mi_os_mem_config_t::default();
-    // SAFETY: config is writable; sysconf takes scalar query identifiers.
-    unsafe {
-        _mi_prim_mem_init(&mut config);
-        let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-        assert_eq!(config.page_size, page_size);
-        assert_eq!(config.large_page_size, 0);
-        assert_eq!(config.alloc_granularity, page_size);
-    }
+    let mut config = OsMemConfig::default();
+    mem_init(&mut config, false);
+    // SAFETY: sysconf takes scalar query identifiers.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    assert_eq!(config.page_size, page_size);
+    assert_eq!(config.large_page_size, 0);
+    assert_eq!(config.alloc_granularity, page_size);
 }
 
 #[test]
@@ -29,10 +27,10 @@ fn darwin_process_peak_rss_is_reported_in_bytes() {
     let mut before = core::mem::MaybeUninit::<libc::rusage>::uninit();
     let mut after = core::mem::MaybeUninit::<libc::rusage>::uninit();
     let mut info = mi_process_info_t::default();
-    // SAFETY: all three output buffers are writable and have the required layouts.
+    // SAFETY: both rusage buffers are writable and have the required layout.
     unsafe {
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, before.as_mut_ptr()), 0);
-        _mi_prim_process_info(&mut info);
+        process_info(&mut info);
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, after.as_mut_ptr()), 0);
         assert!(info.current_rss > 0);
         assert!(info.peak_rss >= before.assume_init().ru_maxrss as usize);
@@ -44,11 +42,9 @@ fn darwin_process_peak_rss_is_reported_in_bytes() {
 /// as `VM_MAKE_TAG(tag)` (`tag << 24`) and clamp out-of-range tags to `254 << 24`.
 #[test]
 fn prop_darwin_mmap_fd_vm_tag_encoding() {
-    use crate::allocator::options::{mi_option_get, mi_option_set};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
-    let original = mi_option_get(mi_option_t::mi_option_os_tag);
     let mut rng = StdRng::seed_from_u64(0xDA2F_0001);
     for _ in 0..64 {
         let tag: i64 = match rng.gen_range(0..4) {
@@ -57,8 +53,7 @@ fn prop_darwin_mmap_fd_vm_tag_encoding() {
             2 => rng.gen_range(256..1000),
             _ => [99, 100, 254, 255, 256][rng.gen_range(0..5)],
         };
-        mi_option_set(mi_option_t::mi_option_os_tag, tag as c_long);
-        let fd = mmap_tag_fd();
+        let fd = mmap_tag_fd(tag);
         let expected_tag = if (100..=255).contains(&tag) {
             tag as c_int
         } else {
@@ -66,7 +61,6 @@ fn prop_darwin_mmap_fd_vm_tag_encoding() {
         };
         assert_eq!(fd, expected_tag << 24, "wrong VM tag fd for os_tag={tag}");
     }
-    mi_option_set(mi_option_t::mi_option_os_tag, original);
 }
 
 unsafe extern "C" {
@@ -113,35 +107,29 @@ fn darwin_decommit_marks_pages_reusable_and_reuse_clears_it() {
     // SAFETY: the test owns the complete mapping and releases it exactly once.
     unsafe {
         let size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-        let mut p = ptr::null_mut();
-        let mut large = false;
-        let mut zero = false;
-        assert_eq!(
-            _mi_prim_alloc(
-                size,
-                size,
-                true,
-                false,
-                &mut large,
-                &mut zero,
-                &mut p
-            ),
-            0
-        );
-        assert!(!p.is_null());
-        p.cast::<u8>().write_bytes(0xa5, size);
-        assert!(!page_is_reusable(p));
-        let mut needs_recommit = false;
-        assert_eq!(_mi_prim_decommit(p, size, &mut needs_recommit), 0);
-        let reusable = page_is_reusable(p);
-        if needs_recommit {
-            assert_eq!(_mi_prim_commit(p, size, &mut zero), 0);
+        let req = OsAllocRequest {
+            size: NonZeroUsize::new(size).unwrap(),
+            try_alignment: NonZeroUsize::new(size).unwrap(),
+            commit: CommitMode::Commit,
+            hint: None,
+            overcommit: true,
+            large_pages: LargePageRequest::default(),
+            os_tag: 254,
+        };
+        let mapped = alloc(req).expect("Darwin alloc must succeed");
+        let p = mapped.ptr;
+        p.as_ptr().write_bytes(0xa5, size);
+        assert!(!page_is_reusable(p.as_ptr().cast::<c_void>()));
+        let outcome = decommit(p, size).expect("Darwin decommit must succeed");
+        let reusable = page_is_reusable(p.as_ptr().cast::<c_void>());
+        if outcome.needs_recommit {
+            commit(p, size).expect("Darwin commit must succeed");
         }
-        assert_eq!(_mi_prim_reuse(p, size), 0);
-        let reused = !page_is_reusable(p);
-        p.cast::<u8>().write_bytes(0x5a, size);
-        assert_eq!(p.cast::<u8>().add(size - 1).read(), 0x5a);
-        assert_eq!(_mi_prim_free(p, size), 0);
+        reuse(p, size).expect("Darwin reuse must succeed");
+        let reused = !page_is_reusable(p.as_ptr().cast::<c_void>());
+        p.as_ptr().write_bytes(0x5a, size);
+        assert_eq!(p.as_ptr().add(size - 1).read(), 0x5a);
+        free(p, size).expect("Darwin free must succeed");
         if !is_translated() {
             assert!(reusable, "decommitted pages must be reclaimable by Darwin");
             assert!(reused, "reuse must restore normal page accounting");

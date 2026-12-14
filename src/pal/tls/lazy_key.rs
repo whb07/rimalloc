@@ -61,8 +61,7 @@ impl LazyKey {
                     // SAFETY: `created` is writable; a `None` destructor keeps
                     // the slot readable during thread teardown.
                     let ok = unsafe { sys::pthread_key_create(&raw mut created, None) } == 0;
-                    #[allow(clippy::unnecessary_cast)] // The key's width is the C library's.
-                    let created = created as u64;
+                    let created = super::super::posix::encode_pthread_key(created);
                     if ok && created < Self::INITIALIZING {
                         if self
                             .key

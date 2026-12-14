@@ -16,7 +16,7 @@ use crate::allocator::page::{
 use crate::allocator::tracking::mi_track_align;
 use crate::core_types::{BorrowedHeap, Errno};
 use crate::internal::{
-    _mi_align_up_ptr, _mi_memcpy, _mi_ptr_page, MI_GUARDED,
+    _mi_align_up_ptr, _mi_ptr_page, MI_GUARDED, memcpy_fast,
     mi_likely, mi_page_set_has_interior_pointers, mi_page_usable_block_size, mi_unlikely,
 };
 use crate::allocator::init::{_mi_heap_theap, _mi_theap_default, MI_THEAP_INITASNULL};
@@ -98,7 +98,7 @@ fn aligned_layout_or_report(
     crate::core_types::AlignmentOffset,
 )> {
     let Some(alignment) = crate::core_types::Alignment::new(alignment) else {
-        crate::prim::mi_set_errno(crate::types::EINVAL);
+        crate::pal::set_errno(crate::types::EINVAL);
         if crate::internal::MI_DEBUG > 0 {
             _mi_error_message_fmt(
                 Errno::EOVERFLOW,
@@ -118,7 +118,7 @@ fn aligned_layout_or_report(
     match crate::core_types::LayoutRequest::aligned_at(size, alignment.get(), offset, zeroed) {
         Ok(layout) => Some((layout, alignment, offset)),
         Err(_) => {
-            crate::prim::mi_set_errno(crate::types::ENOMEM);
+            crate::pal::set_errno(crate::types::ENOMEM);
             _mi_error_message_fmt(
                 Errno::EOVERFLOW,
                 format_args!(
@@ -547,7 +547,7 @@ unsafe fn mi_theap_realloc_zero_aligned_at_req_usable(
         }
         unsafe {
             crate::allocator::tracking::mi_track_mem_defined(p, copysize);
-            _mi_memcpy(newp, p, copysize);
+            memcpy_fast(newp.cast::<u8>(), p.cast::<u8>(), copysize);
             crate::allocator::free::mi_free(p);
         }
     }

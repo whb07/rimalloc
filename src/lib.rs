@@ -377,7 +377,20 @@ pub mod __bench {
     };
     pub use crate::allocator::alloc::{mi_malloc, mi_realloc, mi_zalloc};
     pub use crate::allocator::free::mi_free;
-    pub use crate::internal::_mi_memcpy;
+    /// Bench-only wrapper over [`crate::pal::memcpy_fast`].
+    ///
+    /// # Safety
+    /// Same contract as `memcpy`: for `n > 0`, `dst` and `src` must be valid
+    /// non-overlapping regions of at least `n` bytes.
+    #[inline(always)]
+    pub unsafe fn _mi_memcpy(
+        dst: *mut core::ffi::c_void,
+        src: *const core::ffi::c_void,
+        n: usize,
+    ) -> *mut core::ffi::c_void {
+        unsafe { crate::pal::memcpy_fast(dst.cast::<u8>(), src.cast::<u8>(), n) };
+        dst
+    }
     #[cfg(feature = "bench-diagnostics")]
     pub use crate::allocator::bench_diagnostics::{
         mi_bench_page_batch_fixture_destroy, mi_bench_page_batch_fixture_new,
@@ -391,7 +404,6 @@ pub mod __bench {
 }
 
 pub(crate) use internal::{atomic, bitmap, bits, random};
-pub(crate) use pal as prim;
 pub(crate) use allocator::os;
 pub(crate) use types as core_types;
 

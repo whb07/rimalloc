@@ -5,12 +5,15 @@
 #[path = "../tls/context.rs"]
 mod tls;
 
-use core::ffi::{CStr, c_char, c_int, c_void};
+use core::ffi::{c_int, c_void};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use crate::allocator::arena::{MI_ARENA_MIN_SIZE, MI_ARENA_SLICE_ALIGN};
-use crate::pal::contract::{self, RawLock as _, mi_os_mem_config_t};
+use crate::pal::contract::{
+    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
+    PageAccess, RawLock as _,
+};
 use crate::types::{mi_msecs_t, mi_theap_t};
 
 pub(crate) use lock::Lock;
@@ -235,9 +238,9 @@ static CARVE_END: AtomicUsize = AtomicUsize::new(0);
 static CARVE_IS_ZERO: AtomicU8 = AtomicU8::new(0);
 static CARVE_OWNER: AtomicUsize = AtomicUsize::new(0);
 
-fn carve(size: usize, align: usize) -> Option<(*mut c_void, bool)> {
+fn carve(size: usize, align: usize) -> Option<(NonNull<u8>, bool)> {
     use contract::Tls as _;
-    if CARVE_OWNER.load(Ordering::Acquire) != Tls::thread_id() {
+    if CARVE_OWNER.load(Ordering::Acquire) != Tls::thread_id().get() {
         return None;
     }
     let cursor = CARVE_CURSOR.load(Ordering::Relaxed);
@@ -248,17 +251,16 @@ fn carve(size: usize, align: usize) -> Option<(*mut c_void, bool)> {
     if end > CARVE_END.load(Ordering::Relaxed) {
         return None;
     }
+    let ptr = NonNull::new(ptr::with_exposed_provenance_mut(start))?;
     CARVE_CURSOR.store(end, Ordering::Relaxed);
-    Some((
-        ptr::with_exposed_provenance_mut(start),
-        CARVE_IS_ZERO.load(Ordering::Relaxed) != 0,
-    ))
+    Some((ptr, CARVE_IS_ZERO.load(Ordering::Relaxed) != 0))
 }
 
 pub(crate) struct Os;
 
 impl contract::Memory for Os {
     const ADDRESS_BASE: bool = true;
+    const SUPPORTS_ALIGNED_HINT: bool = false;
     /// A freestanding page allocator hands out committed memory, so default
     /// arena reservation starts at the 2 MiB floor (clamped up to
     /// `Platform::MIN_ARENA_SIZE` when reserving).
@@ -277,22 +279,16 @@ impl contract::Memory for Os {
         config().min_arena_size
     }
 
-    unsafe fn mem_init(config_out: *mut mi_os_mem_config_t) {
-        if config_out.is_null() {
-            return;
-        }
+    fn mem_init(config_out: &mut OsMemConfig, _allow_thp: bool) {
         let config = config();
-        // SAFETY: the caller keeps the nonnull `config_out` writable.
-        unsafe {
-            (*config_out).page_size = config.page_size;
-            (*config_out).alloc_granularity = config.page_size;
-            (*config_out).large_page_size = 0;
-            (*config_out).virtual_address_bits = config.address_span.trailing_zeros() as usize;
-            (*config_out).has_overcommit = false;
-            (*config_out).has_partial_free = false;
-            (*config_out).has_virtual_reserve = false;
-            (*config_out).has_transparent_huge_pages = false;
-        }
+        config_out.page_size = config.page_size;
+        config_out.alloc_granularity = config.page_size;
+        config_out.large_page_size = 0;
+        config_out.virtual_address_bits = config.address_span.trailing_zeros() as usize;
+        config_out.has_overcommit = false;
+        config_out.has_partial_free = false;
+        config_out.has_virtual_reserve = false;
+        config_out.has_transparent_huge_pages = false;
     }
 
     fn os_alloc_available() -> bool {
@@ -307,104 +303,74 @@ impl contract::Memory for Os {
         address_span()
     }
 
-    unsafe fn alloc(
-        size: usize,
-        try_alignment: usize,
-        _commit: bool,
-        _allow_large: bool,
-        is_large: *mut bool,
-        is_zero: *mut bool,
-        addr: *mut *mut c_void,
-    ) -> c_int {
-        let (p, zero) = if let Some(carved) = carve(size, try_alignment) {
-            carved
-        } else if has_os_alloc() {
+    unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+        let size = req.size.get();
+        let try_alignment = req.try_alignment.get();
+        if let Some((ptr, is_zero)) = carve(size, try_alignment) {
+            return Ok(OsAlloc {
+                ptr,
+                is_large: false,
+                is_zero,
+            });
+        }
+        if has_os_alloc() {
             // SAFETY: `set_platform!` defines this symbol from `Platform::os_alloc`.
-            match unsafe {
+            if let Some(allocation) = unsafe {
                 platform::__rimalloc_hooks_v1_os_alloc(size, try_alignment.max(config().page_size))
             } {
-                Some(allocation) => (allocation.ptr.as_ptr().cast::<c_void>(), allocation.is_zero),
-                None => (ptr::null_mut(), false),
-            }
-        } else {
-            (ptr::null_mut(), false)
-        };
-        // SAFETY: the caller keeps the nonnull out-pointers writable.
-        unsafe {
-            if !is_large.is_null() {
-                *is_large = false;
-            }
-            if !is_zero.is_null() {
-                *is_zero = zero;
-            }
-            if !addr.is_null() {
-                *addr = p;
+                return Ok(OsAlloc {
+                    ptr: allocation.ptr,
+                    is_large: false,
+                    is_zero: allocation.is_zero,
+                });
             }
         }
-        if p.is_null() { ENOMEM } else { 0 }
+        Err(OsError::new(ENOMEM))
     }
 
     /// Memory carved from a donated region belongs to the allocator until the
     /// process ends, so only a page allocator's memory is returned.
-    unsafe fn free(addr: *mut c_void, size: usize) -> c_int {
-        if size != 0
-            && has_os_alloc()
-            && let Some(addr) = NonNull::new(addr.cast::<u8>())
-        {
+    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
+        if size != 0 && has_os_alloc() {
             // SAFETY: `addr..addr + size` is a range `os_alloc` returned.
             unsafe { platform::__rimalloc_hooks_v1_os_free(addr, size) };
         }
-        0
+        Ok(())
     }
 
-    unsafe fn commit(start: *mut c_void, size: usize, is_zero: *mut bool) -> c_int {
-        let (zero, err) = if !config().can_decommit || size == 0 {
-            (false, 0)
-        } else if let Some(ptr) = NonNull::new(start.cast::<u8>()) {
-            // SAFETY: `start..start + size` is a previously decommitted sub-range
-            // of an `os_alloc` allocation.
-            match unsafe { platform::__rimalloc_hooks_v1_os_commit(ptr, size) } {
-                Some(zero) => (zero, 0),
-                None => (false, ENOMEM),
-            }
-        } else {
-            (false, ENOMEM)
-        };
-        if !is_zero.is_null() {
-            // SAFETY: the caller keeps the nonnull `is_zero` writable.
-            unsafe { *is_zero = zero };
+    unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
+        if !config().can_decommit || size == 0 {
+            return Ok(CommitOutcome { is_zero: false });
         }
-        err
+        // SAFETY: `start..start + size` is a previously decommitted sub-range
+        // of an `os_alloc` allocation.
+        match unsafe { platform::__rimalloc_hooks_v1_os_commit(start, size) } {
+            Some(is_zero) => Ok(CommitOutcome { is_zero }),
+            None => Err(OsError::new(ENOMEM)),
+        }
     }
 
-    unsafe fn decommit(start: *mut c_void, size: usize, needs_recommit: *mut bool) -> c_int {
-        let decommitted = if config().can_decommit
-            && size != 0
-            && let Some(ptr) = NonNull::new(start.cast::<u8>())
-        {
+    unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
+        let needs_recommit = if config().can_decommit && size != 0 {
             // SAFETY: `start..start + size` is a page-aligned sub-range of an
             // active `os_alloc` allocation.
-            unsafe { platform::__rimalloc_hooks_v1_os_decommit(ptr, size) }
+            unsafe { platform::__rimalloc_hooks_v1_os_decommit(start, size) }
         } else {
             false
         };
-        if !needs_recommit.is_null() {
-            // SAFETY: the caller keeps the nonnull `needs_recommit` writable.
-            unsafe { *needs_recommit = decommitted };
-        }
-        0
+        Ok(DecommitOutcome { needs_recommit })
     }
 
-    unsafe fn reset(_start: *mut c_void, _size: usize) -> c_int {
-        0
+    unsafe fn reset(_start: NonNull<u8>, _size: usize) -> Result<(), OsError> {
+        Ok(())
     }
 
-    unsafe fn reuse(_start: *mut c_void, _size: usize) -> c_int {
-        0
-    }
-
-    unsafe fn protect(_start: *mut c_void, _size: usize, _protect: bool) -> c_int {
-        0
+    unsafe fn protect(
+        _start: NonNull<u8>,
+        _size: usize,
+        _access: PageAccess,
+    ) -> Result<(), OsError> {
+        Ok(())
     }
 }
 
@@ -413,8 +379,11 @@ impl contract::Threads for Os {
 
     unsafe fn exit_hook_install() {}
 
-    unsafe fn exit_hook_arm(theap: *mut mi_theap_t) {
-        tls::set_word(tls::EXIT_HEAP, theap.cast());
+    unsafe fn exit_hook_arm(theap: Option<NonNull<mi_theap_t>>) {
+        tls::set_word(
+            tls::EXIT_HEAP,
+            theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<c_void>()),
+        );
     }
 
     fn yield_now() {
@@ -423,6 +392,8 @@ impl contract::Threads for Os {
 }
 
 impl contract::Services for Os {
+    type IrqState = usize;
+
     fn abort() -> ! {
         // SAFETY: `set_platform!` defines this symbol from `Platform::abort`.
         unsafe { platform::__rimalloc_hooks_v1_abort() }
@@ -445,27 +416,20 @@ impl contract::Services for Os {
         unsafe { lock_exit(state) };
     }
 
-    unsafe fn random_buf(buf: *mut c_void, buf_len: usize) -> bool {
-        if buf_len == 0 {
+    fn random_buf(buf: &mut [u8]) -> bool {
+        if buf.is_empty() {
             return true;
         }
-        // SAFETY: the caller keeps `buf` writable for `buf_len` bytes;
-        // `set_platform!` defines the symbol from `Platform::entropy`.
-        unsafe {
-            platform::__rimalloc_hooks_v1_entropy(core::slice::from_raw_parts_mut(
-                buf.cast::<u8>(),
-                buf_len,
-            ))
-        }
+        // SAFETY: `set_platform!` defines this symbol from `Platform::entropy`.
+        unsafe { platform::__rimalloc_hooks_v1_entropy(buf) }
     }
 
-    unsafe fn out_stderr(msg: *const c_char) {
-        if msg.is_null() {
+    fn write_stderr(msg: &[u8]) {
+        if msg.is_empty() {
             return;
         }
-        // SAFETY: the caller passes a nul-terminated string; `set_platform!`
-        // defines the symbol from `Platform::diagnostic`.
-        unsafe { platform::__rimalloc_hooks_v1_diagnostic(CStr::from_ptr(msg).to_bytes()) };
+        // SAFETY: `set_platform!` defines this symbol from `Platform::diagnostic`.
+        unsafe { platform::__rimalloc_hooks_v1_diagnostic(msg) };
     }
 }
 
@@ -891,7 +855,7 @@ pub mod api {
             CARVE_CURSOR.store(begin, Ordering::Relaxed);
             CARVE_END.store(end, Ordering::Relaxed);
             CARVE_IS_ZERO.store(u8::from(is_zero), Ordering::Relaxed);
-            CARVE_OWNER.store(super::Tls::thread_id(), Ordering::Release);
+            CARVE_OWNER.store(super::Tls::thread_id().get(), Ordering::Release);
         }
         // SAFETY: the process is initialized, the caller owns the range, and
         // the lock keeps other threads from creating the page map.

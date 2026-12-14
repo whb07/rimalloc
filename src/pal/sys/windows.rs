@@ -35,7 +35,7 @@ pub(crate) const PAGE_NOACCESS: DWORD = 0x01;
 pub(crate) const PAGE_READWRITE: DWORD = 0x04;
 
 pub(crate) const STD_ERROR_HANDLE: DWORD = -12_i32 as DWORD;
-pub(crate) const INVALID_HANDLE_VALUE: HANDLE = usize::MAX as HANDLE;
+pub(crate) const INVALID_HANDLE_VALUE: HANDLE = core::ptr::without_provenance_mut(usize::MAX);
 pub(crate) const TLS_OUT_OF_INDEXES: DWORD = DWORD::MAX;
 pub(crate) const BCRYPT_USE_SYSTEM_PREFERRED_RNG: DWORD = 2;
 
@@ -119,9 +119,9 @@ pub(crate) struct PROCESSOR_NUMBER {
 
 /// An `SRWLOCK`: one pointer-sized word, zero when unlocked.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct SRWLOCK {
-    pub(crate) Ptr: core::cell::UnsafeCell<*mut c_void>,
+    pub(crate) Ptr: *mut c_void,
 }
 
 #[link(name = "kernel32")]
@@ -247,4 +247,15 @@ pub(crate) fn teb() -> *mut u8 {
         );
     }
     teb
+}
+
+/// Reads `TEB.ThreadPoolData` for the calling thread.
+///
+/// # Safety
+///
+/// The calling thread must have a live TEB.
+#[inline(always)]
+pub(crate) unsafe fn teb_thread_pool_data() -> *mut c_void {
+    // SAFETY: `TEB_THREAD_POOL_DATA` is a pointer-sized slot in the live TEB.
+    unsafe { teb().add(TEB_THREAD_POOL_DATA).cast::<*mut c_void>().read() }
 }

@@ -330,7 +330,7 @@ pub(super) unsafe fn mi_arena_initialize(
     let slice_count_usize = slice_count.get() as usize;
     crate::internal::mi_assert_internal!((start as usize).is_multiple_of(MI_ARENA_SLICE_ALIGN));
     crate::internal::mi_assert_internal!(
-        mi_size_of_slices(slice_count_usize) >= crate::prim::arena_min_size()
+        mi_size_of_slices(slice_count_usize) >= crate::pal::arena_min_size()
     );
 
     if slice_count_usize > MI_BITMAP_MAX_BIT_COUNT {

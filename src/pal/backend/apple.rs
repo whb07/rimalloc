@@ -18,11 +18,13 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{CStr, c_int, c_void};
+use core::ptr::NonNull;
 
-use crate::allocator::options::{mi_option_get, mi_option_t};
-use crate::os::{_mi_os_has_overcommit, _mi_os_page_size_typed};
-use crate::pal::contract::{self, mi_os_mem_config_t};
+use crate::pal::contract::{
+    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
+    PageAccess,
+};
 #[cfg(not(miri))]
 use crate::types::mi_process_info_t;
 use crate::types::{mi_msecs_t, mi_theap_t};
@@ -34,22 +36,16 @@ pub(crate) use tls::Tls;
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
 
-/// What a spinlock waiter does between attempts.
-#[cfg(miri)]
-#[inline]
-fn relax() {
-    core::hint::spin_loop();
-}
-
 /// The `fd` argument of an anonymous `mmap` carries the VM tag on Darwin:
 /// `VM_MAKE_TAG(id)` puts it in bits 24..31. Tags 1..99 are reserved by Apple
 /// and the LLVM sanitizers; an out-of-range option falls back to 254.
-pub(crate) fn mmap_tag_fd() -> c_int {
-    let mut os_tag = mi_option_get(mi_option_t::mi_option_os_tag);
-    if !(100..=255).contains(&os_tag) {
-        os_tag = 254;
-    }
-    (os_tag as c_int) << 24
+pub(crate) const fn mmap_tag_fd(os_tag: i64) -> c_int {
+    let tag = if os_tag >= 100 && os_tag <= 255 {
+        os_tag as c_int
+    } else {
+        254
+    };
+    tag << 24
 }
 
 pub(crate) struct Os;
@@ -58,95 +54,68 @@ impl contract::Memory for Os {
     const FOREIGN_POINTERS: bool = true;
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
 
-    unsafe fn mem_init(config: *mut mi_os_mem_config_t) {
-        if config.is_null() {
-            return;
-        }
-        // SAFETY: the caller keeps the nonnull `config` writable.
-        unsafe {
-            posix::mem_init_page_size(config);
-            (*config).large_page_size = 0;
-            (*config).has_overcommit = true;
-            (*config).has_partial_free = true;
-            (*config).has_virtual_reserve = true;
-            (*config).has_transparent_huge_pages = false;
-        }
+    fn mem_init(config: &mut OsMemConfig, _allow_thp: bool) {
+        posix::mem_init_page_size(config);
+        config.large_page_size = 0;
+        config.has_overcommit = true;
+        config.has_partial_free = true;
+        config.has_virtual_reserve = true;
+        config.has_transparent_huge_pages = false;
     }
 
-    unsafe fn alloc(
-        size: usize,
-        try_alignment: usize,
-        commit: bool,
-        allow_large: bool,
-        is_large: *mut bool,
-        is_zero: *mut bool,
-        addr: *mut *mut c_void,
-    ) -> c_int {
-        unsafe {
-            crate::internal::mi_assert_internal!(
-                size > 0 && size.is_multiple_of(_mi_os_page_size_typed().get())
-            );
-            crate::internal::mi_assert_internal!(commit || !allow_large);
-            crate::internal::mi_assert_internal!(try_alignment > 0);
-            if !is_zero.is_null() {
-                *is_zero = true;
-            }
-            // macOS has no large pages to offer.
-            if !is_large.is_null() {
-                *is_large = false;
-            }
-            let protect_flags = if commit {
-                sys::PROT_READ | sys::PROT_WRITE
-            } else {
-                sys::PROT_NONE
-            };
-            let mut flags = sys::MAP_PRIVATE | sys::MAP_ANONYMOUS;
-            if _mi_os_has_overcommit() {
-                flags |= sys::MAP_NORESERVE;
-            }
-            let p = posix::mmap_aligned(
-                size,
-                try_alignment,
+    unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+        let protect_flags = match req.commit {
+            crate::pal::CommitMode::Commit => sys::PROT_READ | sys::PROT_WRITE,
+            crate::pal::CommitMode::ReserveOnly => sys::PROT_NONE,
+        };
+        let mut flags = sys::MAP_PRIVATE | sys::MAP_ANONYMOUS;
+        if req.overcommit {
+            flags |= sys::MAP_NORESERVE;
+        }
+        let ptr = unsafe {
+            posix::mmap_anonymous(
+                req.hint,
+                req.size.get(),
                 protect_flags,
                 flags,
-                mmap_tag_fd(),
-            );
-            if !addr.is_null() {
-                *addr = p;
-            }
-            if p.is_null() { posix::last_errno() } else { 0 }
-        }
+                mmap_tag_fd(req.os_tag),
+            )
+        }?;
+        // macOS has no large pages to offer.
+        Ok(OsAlloc {
+            ptr,
+            is_large: false,
+            is_zero: true,
+        })
     }
 
-    unsafe fn free(addr: *mut c_void, size: usize) -> c_int {
+    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
         unsafe { posix::free(addr, size) }
     }
 
-    unsafe fn commit(start: *mut c_void, size: usize, is_zero: *mut bool) -> c_int {
-        unsafe { posix::commit(start, size, is_zero) }
+    unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
+        unsafe { posix::commit(start, size) }
     }
 
-    unsafe fn decommit(start: *mut c_void, size: usize, needs_recommit: *mut bool) -> c_int {
+    unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
         unsafe {
             // Darwin accounts these pages as reusable immediately, unlike MADV_DONTNEED.
-            let mut err = posix::madvise(start, size, sys::MADV_FREE_REUSABLE);
-            if err != 0 {
-                err = posix::madvise(start, size, sys::MADV_DONTNEED);
-            }
-            posix::finish_decommit(start, size, err, needs_recommit)
+            let res = posix::madvise(start, size, sys::MADV_FREE_REUSABLE)
+                .or_else(|_| posix::madvise(start, size, sys::MADV_DONTNEED));
+            posix::finish_decommit(start, size, res)
         }
     }
 
-    unsafe fn reset(start: *mut c_void, size: usize) -> c_int {
+    unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsError> {
         unsafe { posix::reset(start, size) }
     }
 
-    unsafe fn reuse(start: *mut c_void, size: usize) -> c_int {
+    unsafe fn reuse(start: NonNull<u8>, size: usize) -> Result<(), OsError> {
         unsafe { posix::madvise(start, size, sys::MADV_FREE_REUSE) }
     }
 
-    unsafe fn protect(start: *mut c_void, size: usize, protect: bool) -> c_int {
-        unsafe { posix::protect(start, size, protect) }
+    unsafe fn protect(start: NonNull<u8>, size: usize, access: PageAccess) -> Result<(), OsError> {
+        unsafe { posix::protect(start, size, access) }
     }
 }
 
@@ -160,7 +129,7 @@ impl contract::Threads for Os {
         unsafe { posix::exit_hook_remove() };
     }
 
-    unsafe fn exit_hook_arm(theap: *mut mi_theap_t) {
+    unsafe fn exit_hook_arm(theap: Option<NonNull<mi_theap_t>>) {
         unsafe { posix::exit_hook_arm(theap) };
     }
 
@@ -170,6 +139,8 @@ impl contract::Threads for Os {
 }
 
 impl contract::Services for Os {
+    type IrqState = ();
+
     const RANDOM_BUF_DURING_HEAP_INIT: bool = false;
 
     fn abort() -> ! {
@@ -181,46 +152,43 @@ impl contract::Services for Os {
         posix::clock_now_ms()
     }
 
-    unsafe fn random_buf(buf: *mut c_void, buf_len: usize) -> bool {
-        if buf_len != 0 {
-            unsafe { sys::arc4random_buf(buf, buf_len) };
+    fn random_buf(buf: &mut [u8]) -> bool {
+        if !buf.is_empty() {
+            // SAFETY: `buf` is writable for `buf.len()` bytes.
+            unsafe { sys::arc4random_buf(buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
         }
         true
     }
 
-    unsafe fn out_stderr(msg: *const c_char) {
-        unsafe { posix::out_stderr(msg) };
+    fn write_stderr(msg: &[u8]) {
+        posix::write_stderr(msg);
     }
 
-    unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
-        unsafe { posix::getenv(name, result, result_size) }
+    fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
+        posix::getenv(name, result)
     }
 
     #[cfg(not(miri))]
-    unsafe fn process_info(pinfo: *mut mi_process_info_t) {
-        if pinfo.is_null() {
+    fn process_info(pinfo: &mut mi_process_info_t) {
+        let Some(usage) = posix::process_info_rusage(pinfo) else {
             return;
-        }
-        // SAFETY: the caller keeps the nonnull `pinfo` writable.
-        unsafe {
-            let Some(usage) = posix::process_info_rusage(pinfo) else {
-                return;
-            };
-            // `mach_task_basic_info` is 48 bytes (`12 * u32`); `resident_size` (`u64`) is at bytes 8..16.
-            let mut buf = [0u64; 6];
-            let mut count = sys::MACH_TASK_BASIC_INFO_COUNT;
-            if sys::task_info(
+        };
+        let mut info = sys::mach_task_basic_info::default();
+        let mut count = sys::MACH_TASK_BASIC_INFO_COUNT;
+        // SAFETY: `info` has the exact layout and count for `MACH_TASK_BASIC_INFO`.
+        if unsafe {
+            sys::task_info(
                 sys::mach_task_self_,
                 sys::MACH_TASK_BASIC_INFO,
-                buf.as_mut_ptr().cast::<c_int>(),
+                (&raw mut info).cast::<c_int>(),
                 &raw mut count,
-            ) == 0
-            {
-                (*pinfo).current_rss = buf[1] as usize;
-            }
-            // Darwin reports the peak resident size in bytes.
-            (*pinfo).peak_rss = usage.ru_maxrss as usize;
+            )
+        } == 0
+        {
+            pinfo.current_rss = info.resident_size as usize;
         }
+        // Darwin reports the peak resident size in bytes.
+        pinfo.peak_rss = usage.ru_maxrss as usize;
     }
 
     #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
@@ -240,6 +208,12 @@ impl contract::Services for Os {
         // SAFETY: the handlers are plain functions that live for the whole process.
         let _ = unsafe { sys::pthread_atfork(Some(prepare), Some(parent), Some(child)) };
     }
+
+    #[inline(always)]
+    fn irq_enter() {}
+
+    #[inline(always)]
+    unsafe fn irq_exit(_state: ()) {}
 }
 
 // The loader runs the allocator's process hooks through this section. Mach-O

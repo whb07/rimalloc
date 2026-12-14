@@ -22,14 +22,15 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
-use core::ffi::{c_char, c_int, c_long, c_void};
-use core::ptr;
+use core::ffi::{CStr, c_char, c_int, c_long, c_void};
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::allocator::options::{mi_option_is_enabled, mi_option_t};
 use crate::bits::MI_MiB;
-use crate::os::{_mi_os_canuse_large_page, _mi_os_has_overcommit, _mi_os_page_size_typed};
-use crate::pal::contract::{self, mi_os_mem_config_t};
+use crate::pal::contract::{
+    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
+    PageAccess,
+};
 #[cfg(not(miri))]
 use crate::types::mi_process_info_t;
 use crate::types::{mi_msecs_t, mi_theap_t};
@@ -41,44 +42,56 @@ pub(crate) use tls::Tls;
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
 
-/// What a spinlock waiter does between attempts.
-#[cfg(miri)]
-#[inline]
-fn relax() {
-    core::hint::spin_loop();
-}
-
 const LARGE_PAGE_SIZE: usize = 2 * MI_MiB;
 
 static LARGE_PAGE_TRY_OK: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
-static NO_GETRANDOM: AtomicUsize = AtomicUsize::new(0);
+static NO_GETRANDOM: AtomicBool = AtomicBool::new(false);
 /// Set by the first `thp_enable`: from then on new mappings ask for huge pages.
 static THP_ARMED: AtomicBool = AtomicBool::new(false);
 
-/// Reads the start of a `/proc` or `/sys` file into `buf` and returns the
-/// byte count, or `None` if it cannot be opened or read.
-fn read_file(path: &core::ffi::CStr, buf: &mut [u8]) -> Option<usize> {
-    // SAFETY: `path` is nul-terminated and `buf` is writable for its length.
-    unsafe {
-        let fd = loop {
-            let fd = sys::open(path.as_ptr(), sys::O_RDONLY | sys::O_CLOEXEC);
+/// RAII wrapper around a Linux file descriptor closed on drop.
+struct OwnedFd(c_int);
+
+impl OwnedFd {
+    fn open_readonly(path: &CStr) -> Option<Self> {
+        loop {
+            // SAFETY: `path` is nul-terminated.
+            let fd = unsafe { sys::open(path.as_ptr(), sys::O_RDONLY | sys::O_CLOEXEC) };
             if fd >= 0 {
-                break fd;
+                return Some(Self(fd));
             }
             if posix::last_errno() != sys::EINTR {
                 return None;
             }
-        };
-        let nread = loop {
-            let nread = sys::read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len());
-            if nread >= 0 || posix::last_errno() != sys::EINTR {
-                break nread;
-            }
-        };
-        let _ = sys::close(fd);
-        usize::try_from(nread).ok().filter(|nread| *nread > 0)
+        }
     }
+
+    fn read_once(&self, buf: &mut [u8]) -> isize {
+        loop {
+            // SAFETY: `self.0` is an open fd and `buf` is writable for `buf.len()`.
+            let nread = unsafe { sys::read(self.0, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+            if nread >= 0 || posix::last_errno() != sys::EINTR {
+                return nread;
+            }
+        }
+    }
+}
+
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is owned exclusively by this guard.
+        let _ = unsafe { sys::close(self.0) };
+    }
+}
+
+/// Reads the start of a `/proc` or `/sys` file into `buf` and returns the
+/// byte count, or `None` if it cannot be opened or read.
+fn read_file(path: &CStr, buf: &mut [u8]) -> Option<usize> {
+    let fd = OwnedFd::open_readonly(path)?;
+    usize::try_from(fd.read_once(buf))
+        .ok()
+        .filter(|&nread| nread > 0)
 }
 
 fn detect_overcommit() -> bool {
@@ -97,24 +110,13 @@ fn detect_thp() -> bool {
     }
 }
 
-unsafe fn mmap(
-    size: usize,
-    try_alignment: usize,
-    protect_flags: c_int,
-    allow_large: bool,
-    is_large: *mut bool,
-) -> *mut c_void {
-    if !is_large.is_null() {
-        unsafe { *is_large = false };
-    }
+unsafe fn mmap(req: OsAllocRequest, protect_flags: c_int) -> Result<OsAlloc, OsError> {
+    let size = req.size.get();
     let mut flags = sys::MAP_PRIVATE | sys::MAP_ANONYMOUS;
-    if _mi_os_has_overcommit() {
+    if req.overcommit {
         flags |= sys::MAP_NORESERVE;
     }
-    if allow_large
-        && unsafe { _mi_os_canuse_large_page(size, try_alignment) }
-        && mi_option_is_enabled(mi_option_t::mi_option_allow_large_os_pages)
-    {
+    if req.large_pages.explicit_hugetlb {
         let try_ok = LARGE_PAGE_TRY_OK.load(Ordering::Acquire);
         if try_ok > 0 {
             let _ = LARGE_PAGE_TRY_OK.compare_exchange(
@@ -125,56 +127,48 @@ unsafe fn mmap(
             );
         } else {
             let lflags = (flags & !sys::MAP_NORESERVE) | sys::MAP_HUGETLB | sys::MAP_HUGE_2MB;
-            let p = unsafe {
-                posix::mmap_aligned(size, try_alignment, protect_flags, lflags, -1)
-            };
-            if !p.is_null() {
-                if !is_large.is_null() {
-                    unsafe { *is_large = true };
-                }
-                return p;
+            if let Ok(ptr) =
+                unsafe { posix::mmap_anonymous(req.hint, size, protect_flags, lflags, -1) }
+            {
+                return Ok(OsAlloc {
+                    ptr,
+                    is_large: true,
+                    is_zero: true,
+                });
             }
             LARGE_PAGE_TRY_OK.store(8, Ordering::Release);
         }
     }
-    let p = unsafe { posix::mmap_aligned(size, try_alignment, protect_flags, flags, -1) };
-    if !p.is_null()
-        && allow_large
-        && mi_option_is_enabled(mi_option_t::mi_option_allow_thp)
-        && THP_ARMED.load(Ordering::Relaxed)
-        && unsafe { _mi_os_canuse_large_page(size, try_alignment) }
-    {
-        let _ = unsafe { posix::madvise(p, size, sys::MADV_HUGEPAGE) };
+    let ptr = unsafe { posix::mmap_anonymous(req.hint, size, protect_flags, flags, -1) }?;
+    if req.large_pages.transparent_huge_pages && THP_ARMED.load(Ordering::Relaxed) {
+        let _ = unsafe { posix::madvise(ptr, size, sys::MADV_HUGEPAGE) };
     }
-    p
+    Ok(OsAlloc {
+        ptr,
+        is_large: false,
+        is_zero: true,
+    })
 }
 
-fn numa_node_path(node: usize, buf: &mut [c_char; 128]) -> *const c_char {
-    let prefix = b"/sys/devices/system/node/node";
-    let mut pos = 0usize;
-    while pos < prefix.len() {
-        buf[pos] = prefix[pos] as c_char;
-        pos += 1;
-    }
-
-    let mut n = node + 1;
+fn numa_node_path(node: usize, buf: &mut [u8; 64]) -> *const c_char {
+    const PREFIX: &[u8] = b"/sys/devices/system/node/node";
+    buf[..PREFIX.len()].copy_from_slice(PREFIX);
     let mut digits = [0u8; 20];
-    let mut digit_count = 0usize;
+    let mut n = node + 1;
+    let mut i = digits.len();
     loop {
-        digits[digit_count] = b'0' + (n % 10) as u8;
-        digit_count += 1;
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    while digit_count > 0 {
-        digit_count -= 1;
-        buf[pos] = digits[digit_count] as c_char;
-        pos += 1;
-    }
-    buf[pos] = 0;
-    buf.as_ptr()
+    let num = &digits[i..];
+    let end = PREFIX.len() + num.len();
+    buf[PREFIX.len()..end].copy_from_slice(num);
+    buf[end] = 0;
+    buf.as_ptr().cast::<c_char>()
 }
 
 pub(crate) struct Os;
@@ -183,89 +177,49 @@ impl contract::Memory for Os {
     const TRANSPARENT_HUGE_PAGES: bool = true;
     const ALLOW_THP_BY_DEFAULT: bool = cfg!(not(target_os = "android"));
 
-    unsafe fn mem_init(config: *mut mi_os_mem_config_t) {
-        if config.is_null() {
-            return;
-        }
-        // SAFETY: the caller keeps the nonnull `config` writable.
-        unsafe {
-            posix::mem_init_page_size(config);
-            (*config).large_page_size = LARGE_PAGE_SIZE;
-            (*config).has_overcommit = detect_overcommit();
-            (*config).has_partial_free = true;
-            (*config).has_virtual_reserve = true;
-            (*config).has_transparent_huge_pages =
-                detect_thp() && mi_option_is_enabled(mi_option_t::mi_option_allow_thp);
-        }
+    fn mem_init(config: &mut OsMemConfig, allow_thp: bool) {
+        posix::mem_init_page_size(config);
+        config.large_page_size = LARGE_PAGE_SIZE;
+        config.has_overcommit = detect_overcommit();
+        config.has_partial_free = true;
+        config.has_virtual_reserve = true;
+        config.has_transparent_huge_pages = allow_thp && detect_thp();
     }
 
-    unsafe fn alloc(
-        size: usize,
-        try_alignment: usize,
-        commit: bool,
-        allow_large: bool,
-        is_large: *mut bool,
-        is_zero: *mut bool,
-        addr: *mut *mut c_void,
-    ) -> c_int {
-        unsafe {
-            crate::internal::mi_assert_internal!(
-                size > 0 && size.is_multiple_of(_mi_os_page_size_typed().get())
-            );
-            crate::internal::mi_assert_internal!(commit || !allow_large);
-            crate::internal::mi_assert_internal!(try_alignment > 0);
-            if !is_zero.is_null() {
-                *is_zero = true;
-            }
-            let protect_flags = if commit {
-                sys::PROT_READ | sys::PROT_WRITE
-            } else {
-                sys::PROT_NONE
-            };
-            let p = mmap(
-                size,
-                try_alignment,
-                protect_flags,
-                allow_large,
-                is_large,
-            );
-            if !addr.is_null() {
-                *addr = p;
-            }
-            if p.is_null() { posix::last_errno() } else { 0 }
-        }
+    unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+        let protect_flags = match req.commit {
+            crate::pal::CommitMode::Commit => sys::PROT_READ | sys::PROT_WRITE,
+            crate::pal::CommitMode::ReserveOnly => sys::PROT_NONE,
+        };
+        unsafe { mmap(req, protect_flags) }
     }
 
-    unsafe fn free(addr: *mut c_void, size: usize) -> c_int {
+    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
         unsafe { posix::free(addr, size) }
     }
 
-    unsafe fn commit(start: *mut c_void, size: usize, is_zero: *mut bool) -> c_int {
-        unsafe { posix::commit(start, size, is_zero) }
+    unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
+        unsafe { posix::commit(start, size) }
     }
 
-    unsafe fn decommit(start: *mut c_void, size: usize, needs_recommit: *mut bool) -> c_int {
+    unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
         unsafe {
-            let err = posix::madvise(start, size, sys::MADV_DONTNEED);
-            posix::finish_decommit(start, size, err, needs_recommit)
+            let res = posix::madvise(start, size, sys::MADV_DONTNEED);
+            posix::finish_decommit(start, size, res)
         }
     }
 
-    unsafe fn reset(start: *mut c_void, size: usize) -> c_int {
+    unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsError> {
         unsafe { posix::reset(start, size) }
     }
 
-    unsafe fn reuse(_start: *mut c_void, _size: usize) -> c_int {
-        0
+    unsafe fn protect(start: NonNull<u8>, size: usize, access: PageAccess) -> Result<(), OsError> {
+        unsafe { posix::protect(start, size, access) }
     }
 
-    unsafe fn protect(start: *mut c_void, size: usize, protect: bool) -> c_int {
-        unsafe { posix::protect(start, size, protect) }
-    }
-
-    unsafe fn thp_enable(addr: *mut c_void, size: usize) {
+    unsafe fn thp_enable(addr: NonNull<u8>, size: usize, allow_thp: bool) {
         THP_ARMED.store(true, Ordering::Relaxed);
-        if mi_option_is_enabled(mi_option_t::mi_option_allow_thp) {
+        if allow_thp {
             // Best effort, invisible to the caller: a range that cannot take huge pages (memory the
             // application handed to the allocator, or a kernel before 6.1 for the collapse) leaves
             // `errno` as it was, because `posix::madvise` restores it.
@@ -286,7 +240,7 @@ impl contract::Threads for Os {
         unsafe { posix::exit_hook_remove() };
     }
 
-    unsafe fn exit_hook_arm(theap: *mut mi_theap_t) {
+    unsafe fn exit_hook_arm(theap: Option<NonNull<mi_theap_t>>) {
         unsafe { posix::exit_hook_arm(theap) };
     }
 
@@ -296,6 +250,8 @@ impl contract::Threads for Os {
 }
 
 impl contract::Services for Os {
+    type IrqState = ();
+
     /// bionic's `getenv` is not usable while the process is still loading.
     const GETENV_DURING_PRELOAD: bool = cfg!(not(target_os = "android"));
 
@@ -309,93 +265,93 @@ impl contract::Services for Os {
     }
 
     #[cfg(target_os = "android")]
-    unsafe fn random_buf(buf: *mut c_void, buf_len: usize) -> bool {
-        if buf_len != 0 {
-            unsafe { sys::arc4random_buf(buf, buf_len) };
+    fn random_buf(buf: &mut [u8]) -> bool {
+        if !buf.is_empty() {
+            // SAFETY: `buf` is writable for `buf.len()` bytes.
+            unsafe { sys::arc4random_buf(buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
         }
         true
     }
 
     #[cfg(target_os = "linux")]
-    unsafe fn random_buf(buf: *mut c_void, buf_len: usize) -> bool {
-        if buf_len == 0 {
+    fn random_buf(buf: &mut [u8]) -> bool {
+        if buf.is_empty() {
             return true;
         }
-        if NO_GETRANDOM.load(Ordering::Acquire) == 0 {
+        if !NO_GETRANDOM.load(Ordering::Acquire) {
+            // SAFETY: `buf` is writable for `buf.len()` bytes.
             let ret = unsafe {
-                sys::syscall(sys::SYS_getrandom, buf, buf_len, sys::GRND_NONBLOCK)
+                sys::syscall(
+                    sys::SYS_getrandom,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf.len(),
+                    sys::GRND_NONBLOCK,
+                )
             };
             if ret >= 0 {
-                return ret as usize == buf_len;
+                return ret as usize == buf.len();
             }
             if posix::last_errno() != sys::ENOSYS {
                 return false;
             }
-            NO_GETRANDOM.store(1, Ordering::Release);
+            NO_GETRANDOM.store(true, Ordering::Release);
         }
 
-        let fd = unsafe { sys::open(c"/dev/urandom".as_ptr(), sys::O_RDONLY | sys::O_CLOEXEC) };
-        if fd < 0 {
+        let Some(fd) = OwnedFd::open_readonly(c"/dev/urandom") else {
             return false;
-        }
+        };
         let mut count = 0usize;
-        while count < buf_len {
-            let ret = unsafe {
-                sys::read(
-                    fd,
-                    buf.cast::<u8>().add(count).cast::<c_void>(),
-                    buf_len - count,
-                )
-            };
+        while count < buf.len() {
+            let ret = fd.read_once(&mut buf[count..]);
             if ret == 0 {
                 break;
             }
             if ret < 0 {
-                let err = posix::last_errno();
-                if err != sys::EAGAIN && err != sys::EINTR {
+                if posix::last_errno() != sys::EAGAIN {
                     break;
                 }
             } else {
                 count += ret as usize;
             }
         }
-        let _ = unsafe { sys::close(fd) };
-        count == buf_len
+        count == buf.len()
     }
 
-    unsafe fn out_stderr(msg: *const c_char) {
-        unsafe { posix::out_stderr(msg) };
+    fn write_stderr(msg: &[u8]) {
+        posix::write_stderr(msg);
     }
 
     #[cfg(target_os = "linux")]
-    unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
-        unsafe { posix::getenv(name, result, result_size) }
+    fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
+        posix::getenv(name, result)
     }
 
     /// bionic guards `environ`, so ask its `getenv`, also for the upper-case
     /// spelling of the name.
     #[cfg(target_os = "android")]
-    unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
-        use crate::internal::cstr::{_mi_strlcpy, _mi_strnlen, _mi_toupper};
-        if name.is_null() {
-            return false;
-        }
-        unsafe {
-            let mut value = sys::getenv(name);
-            if value.is_null() {
-                let mut upper = [0 as c_char; 65];
-                let len = _mi_strnlen(name, upper.len() - 1);
-                for (index, slot) in upper.iter_mut().take(len).enumerate() {
-                    *slot = _mi_toupper(*name.add(index));
-                }
-                value = sys::getenv(upper.as_ptr());
+    fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
+        // SAFETY: `name` is nul-terminated.
+        let mut value = unsafe { sys::getenv(name.as_ptr()) };
+        if value.is_null() {
+            let bytes = name.to_bytes();
+            let len = bytes.len().min(64);
+            let mut upper = [0u8; 65];
+            for (dst, &src) in upper[..len].iter_mut().zip(&bytes[..len]) {
+                *dst = src.to_ascii_uppercase();
             }
-            if value.is_null() || _mi_strnlen(value, result_size) >= result_size {
-                return false;
-            }
-            _mi_strlcpy(result, value, result_size);
-            true
+            // SAFETY: `upper` is nul-terminated at `upper[len]`.
+            value = unsafe { sys::getenv(upper.as_ptr().cast::<c_char>()) };
         }
+        if value.is_null() {
+            return None;
+        }
+        // SAFETY: `sys::getenv` returned a valid nul-terminated C string.
+        let val_bytes = unsafe { CStr::from_ptr(value) }.to_bytes();
+        if val_bytes.len() > result.len() {
+            return None;
+        }
+        result[..val_bytes.len()].copy_from_slice(val_bytes);
+        Some(val_bytes.len())
     }
 
     // Android has one node: its sandbox need not allow the NUMA system calls,
@@ -425,7 +381,7 @@ impl contract::Services for Os {
             return 1;
         }
         let mut node: usize = 0;
-        let mut buf = [0 as c_char; 128];
+        let mut buf = [0u8; 64];
         while node < 256 {
             let path = numa_node_path(node, &mut buf);
             // SAFETY: `path` is the nul-terminated string in `buf`.
@@ -438,15 +394,8 @@ impl contract::Services for Os {
     }
 
     #[cfg(not(miri))]
-    unsafe fn process_info(pinfo: *mut mi_process_info_t) {
-        if pinfo.is_null() {
-            return;
-        }
-        // SAFETY: the caller keeps the nonnull `pinfo` writable.
-        if let Some(usage) = unsafe { posix::process_info_rusage(pinfo) } {
-            // Linux reports the peak resident size in KiB.
-            unsafe { (*pinfo).peak_rss = (usage.ru_maxrss as usize).saturating_mul(1024) };
-        }
+    fn process_info(pinfo: &mut mi_process_info_t) {
+        posix::process_info_kib(pinfo);
     }
 
     #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
@@ -474,6 +423,12 @@ impl contract::Services for Os {
         // SAFETY: the handlers are plain functions that live for the whole process.
         let _: c_int = unsafe { sys::pthread_atfork(Some(prepare), Some(parent), Some(child)) };
     }
+
+    #[inline(always)]
+    fn irq_enter() {}
+
+    #[inline(always)]
+    unsafe fn irq_exit(_state: ()) {}
 }
 
 // The loader runs the allocator's process hooks through these sections.

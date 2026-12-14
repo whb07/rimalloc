@@ -10,7 +10,6 @@ use crate::internal::MI_DEBUG;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::cstr::mi_vsnprintf_args;
 use crate::pal::{self, ThreadSlot};
-use crate::prim::_mi_prim_out_stderr;
 use crate::types::Errno;
 use crate::types::MI_MALLOC_VERSION;
 
@@ -101,8 +100,11 @@ fn mi_out_buf_flush() {
 }
 
 unsafe fn mi_out_stderr(msg: *const c_char) {
-    if !msg.is_null() && unsafe { *msg } != 0 {
-        unsafe { _mi_prim_out_stderr(msg) };
+    if !msg.is_null() {
+        let bytes = unsafe { CStr::from_ptr(msg) }.to_bytes();
+        if !bytes.is_empty() {
+            pal::write_stderr(bytes);
+        }
     }
 }
 
@@ -329,15 +331,16 @@ pub(super) unsafe fn mi_assert_fail(
     // Write the failure straight to the platform's diagnostic output first:
     // the registered output path below may itself be what is broken.
     let mut buf = [0 as c_char; 512];
-    mi_vsnprintf_args(
+    let written = mi_vsnprintf_args(
         &mut buf,
         format_args!(
             "mimalloc PANIC or ASSERT FAILED: at {}:{}, {}\n  assertion: {}\n",
             fname, line, func, assertion
         ),
-    );
-    // SAFETY: `mi_vsnprintf_args` nul-terminated `buf`.
-    unsafe { _mi_prim_out_stderr(buf.as_ptr()) };
+    ) as usize;
+    // SAFETY: `mi_vsnprintf_args` wrote `written` initialized bytes into `buf`.
+    let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), written) };
+    pal::write_stderr(bytes);
     _mi_fprintf(
         format_args!(
             "mimalloc: assertion failed: at \"{}\":{}, {}\n  assertion: \"{}\"\n",

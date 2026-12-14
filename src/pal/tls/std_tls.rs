@@ -7,7 +7,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::pal::contract::{self, ThreadSlot};
-use crate::types::mi_threadid_t;
+use crate::types::ThreadId;
 
 std::thread_local! {
     static SLOTS: [Cell<*mut c_void>; ThreadSlot::COUNT] =
@@ -37,15 +37,18 @@ impl contract::Tls for Tls {
     }
 
     #[inline]
-    fn thread_id() -> mi_threadid_t {
+    fn thread_id() -> ThreadId {
         static NEXT_THREAD_ID: AtomicUsize = AtomicUsize::new(8);
-        THREAD_ID.with(|slot| {
+        let tid = THREAD_ID.with(|slot| {
             let mut tid = slot.get();
             if tid == 0 {
                 tid = NEXT_THREAD_ID.fetch_add(4, Ordering::Relaxed);
                 slot.set(tid);
             }
             tid
-        })
+        });
+        // SAFETY: `NEXT_THREAD_ID` starts at 8 and steps by 4, so every
+        // generated id exceeds 1 and has its low two bits clear.
+        unsafe { ThreadId::new_unchecked(tid) }
     }
 }

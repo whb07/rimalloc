@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::sys;
 use crate::pal::contract::{self, ThreadSlot};
-use crate::types::mi_threadid_t;
+use crate::types::ThreadId;
 
 /// The `TlsAlloc` index of each slot; `TLS_OUT_OF_INDEXES` until first written.
 static INDEX: [AtomicU32; ThreadSlot::COUNT] =
@@ -86,21 +86,19 @@ unsafe fn teb_slot_ptr(index: u32) -> *mut *mut c_void {
 
 pub(crate) struct Tls;
 
-impl Tls {
+impl contract::Tls for Tls {
+    const INIT_AS_NULL: bool = true;
+    const LAZY_COLD_SLOTS: bool = true;
+
     /// Allocates the hot-path TLS indices up front during process attach so
     /// first use and thread teardown never need `TlsAlloc` for them.
-    pub(crate) fn init_hot_slots() {
+    fn process_init() {
         for slot in [ThreadSlot::THEAP_DEFAULT, ThreadSlot::THEAP_CACHED] {
             if INDEX[slot].load(Ordering::Acquire) == sys::TLS_OUT_OF_INDEXES {
                 let _ = allocate_index(slot);
             }
         }
     }
-}
-
-impl contract::Tls for Tls {
-    const INIT_AS_NULL: bool = true;
-    const LAZY_COLD_SLOTS: bool = true;
 
     fn slot_exists<const SLOT: usize>() -> bool {
         const {
@@ -175,7 +173,9 @@ impl contract::Tls for Tls {
     }
 
     #[inline(always)]
-    fn thread_id() -> mi_threadid_t {
-        sys::teb() as mi_threadid_t
+    fn thread_id() -> ThreadId {
+        // SAFETY: the Windows TEB is non-null and page-aligned, so its address
+        // exceeds 1 with its low two bits clear.
+        unsafe { ThreadId::new_unchecked(sys::teb() as usize) }
     }
 }

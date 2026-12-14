@@ -26,7 +26,7 @@ use crate::internal::{
     mi_page_is_full, mi_page_is_mostly_used, mi_page_is_owned, mi_page_is_singleton, mi_page_keys,
     mi_page_queue, mi_page_start, mi_page_thread_free, mi_page_usable_block_size,
     mi_theap_is_initialized};
-use crate::prim::{_mi_prim_thread_id};
+use crate::pal;
 use crate::allocator::init::{_mi_page_associated_theap_peek, _mi_theap_default, _mi_thread_is_initialized};
 use crate::types::{
     MI_DEBUG_FREED, MI_DEBUG_PADDING, MI_ENCODE_FREELIST, MI_MAX_ALIGN_SIZE, MI_PADDING,
@@ -968,7 +968,7 @@ unsafe fn mi_free_validated(validated: crate::core_types::ValidatedFree) {
     // SAFETY: the primitive returns the executing thread id, and the validated page's owner word
     // remains live and protocol-stable while it is loaded and classified exactly once.
     let route = unsafe {
-        let current_tid = crate::core_types::ThreadId::new_unchecked(_mi_prim_thread_id());
+        let current_tid = pal::thread_id();
         parts.page.snapshot_free_route(current_tid)
     };
 
@@ -1031,7 +1031,7 @@ unsafe fn mi_free_fast_page(p: *mut c_void, page_ptr: crate::core_types::PagePtr
     // epoch. The release configuration excludes guarded, padded, and diagnostic pointer adjustment;
     // local mutation is exclusive and foreign publication uses the page's atomic protocol.
     unsafe {
-        let current = crate::core_types::ThreadId::new_unchecked(_mi_prim_thread_id());
+        let current = pal::thread_id();
         let block = crate::core_types::BlockForFree::from_block_start_unchecked(
             crate::core_types::BlockPtr::new_unchecked(p.cast()),
         );
@@ -1603,7 +1603,7 @@ mod tests {
             // Addresses outside the heap are only accepted where the page
             // lookup is checked. Other release builds require an allocator
             // pointer, as C does, and fault on anything else.
-            if MI_DEBUG != 0 || cfg!(feature = "secure") || crate::prim::HAS_FOREIGN_POINTERS {
+            if MI_DEBUG != 0 || cfg!(feature = "secure") || pal::HAS_FOREIGN_POINTERS {
                 let mut aligned_non_heap = 0usize;
                 assert!(matches!(
                     mi_validate_pointer(

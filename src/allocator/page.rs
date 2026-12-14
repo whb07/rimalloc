@@ -2351,7 +2351,7 @@ unsafe fn malloc_generic_body<const COUNTED: bool>(
     };
 
     let Some(available) = available else {
-        crate::prim::mi_set_errno(crate::types::ENOMEM);
+        crate::pal::set_errno(crate::types::ENOMEM);
         let req_size = size.wrapping_sub(MI_PADDING_SIZE);
         _mi_error_message_fmt(
             Errno::ENOMEM,

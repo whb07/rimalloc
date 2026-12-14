@@ -402,10 +402,7 @@ impl PageBatchBenchFixture {
         {
             return ptr::null_mut();
         }
-        let Some(thread_id) = crate::core_types::ThreadId::new(crate::prim::_mi_prim_thread_id())
-        else {
-            return ptr::null_mut();
-        };
+        let thread_id = crate::pal::thread_id();
         let block_count = len + destination_len;
         let page_storage =
             crate::allocator::alloc::mi_zalloc(mem::size_of::<mi_page_t>()).cast::<mi_page_t>();
@@ -622,14 +619,14 @@ pub(crate) mod test_support {
     }
 
     pub(super) fn enabled() -> bool {
-        ENABLED_THREAD.load(Ordering::Relaxed) == crate::prim::_mi_prim_thread_id()
+        ENABLED_THREAD.load(Ordering::Relaxed) == crate::pal::thread_id().get()
     }
 
     pub(crate) fn lock() -> Guard {
         let lock = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ENABLED_THREAD.store(crate::prim::_mi_prim_thread_id(), Ordering::Relaxed);
+        ENABLED_THREAD.store(crate::pal::thread_id().get(), Ordering::Relaxed);
         Guard { _lock: lock }
     }
 }

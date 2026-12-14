@@ -10,7 +10,7 @@ use core::ptr::{self, NonNull};
 
 use super::platform;
 use crate::pal::contract::{self, ThreadSlot};
-use crate::types::mi_threadid_t;
+use crate::types::ThreadId;
 
 /// Words in a context: the five slots, the armed exit heap, and two spare.
 const WORDS: usize = 8;
@@ -110,7 +110,9 @@ impl contract::Tls for Tls {
 
     /// The address of the thread's context.
     #[inline(always)]
-    fn thread_id() -> mi_threadid_t {
-        current().as_ptr().addr() as mi_threadid_t
+    fn thread_id() -> ThreadId {
+        // SAFETY: `ThreadContext` is 64-byte aligned and non-null, so its
+        // address exceeds 1 with its low two bits clear.
+        unsafe { ThreadId::new_unchecked(current().as_ptr().addr()) }
     }
 }

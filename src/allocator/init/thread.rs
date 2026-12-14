@@ -18,7 +18,7 @@ use crate::internal::atomic::AllocLock;
 use crate::internal::memid::mi_memid_t;
 use crate::internal::{_mi_meta_free, _mi_meta_zalloc};
 use crate::types::{
-    Errno, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, ThreadId, TldPtr,
+    Errno, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr,
 };
 #[cfg(feature = "guarded")]
 use crate::types::GuardedConfig;
@@ -71,7 +71,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
         ThreadHeapState::Initialized(theap) | ThreadHeapState::Main(theap) => theap,
         ThreadHeapState::Uninitialized | ThreadHeapState::Deleted => return,
     };
-    let current = unsafe { ThreadId::new_unchecked(crate::prim::_mi_prim_thread_id()) };
+    let current = crate::pal::thread_id();
     let Ok(default_theap) = (unsafe { theap.try_local(current) }) else {
         return;
     };
@@ -86,7 +86,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
         };
     }
 
-    if unsafe { (*tld).thread_id } != crate::prim::_mi_prim_thread_id() {
+    if unsafe { (*tld).thread_id } != crate::pal::thread_id().get() {
         return;
     }
 
@@ -123,7 +123,7 @@ pub(super) unsafe fn guarded_init(theap: *mut mi_theap_t) {
         // ownership metadata live through the probe; the primitive supplies
         // the executing thread's valid allocator thread ID.
         let theap = unsafe {
-            let current = ThreadId::new_unchecked(crate::prim::_mi_prim_thread_id());
+            let current = crate::pal::thread_id();
             let Ok(theap) = theap.try_local(current) else {
                 return;
             };
@@ -208,7 +208,7 @@ pub(super) unsafe fn options_init(theap: *mut mi_theap_t) {
     // successful classification grants exclusive policy-field mutation through
     // the typed operation.
     unsafe {
-        let current = ThreadId::new_unchecked(crate::prim::_mi_prim_thread_id());
+        let current = crate::pal::thread_id();
         if let Ok(theap) = theap.try_local(current) {
             options_init_typed(theap);
         }
@@ -238,7 +238,7 @@ unsafe fn options_init_typed(theap: ThreadHeapLocal) {
 pub(super) fn tld_main_init() {
     // SAFETY: called strictly once inside `HEAP_MAIN_INIT` before any reader
     // observes `MAIN_THREAD_ID != 0`.
-    let tid = crate::prim::_mi_prim_thread_id();
+    let tid = crate::pal::thread_id().get();
     unsafe {
         (*tld_main.as_ptr()).thread_id = tid;
     }
@@ -249,7 +249,7 @@ pub(super) fn theap_main_init() {
     // SAFETY: called strictly once inside `HEAP_MAIN_INIT` before publication.
     let theap = theap_main.as_ptr();
     unsafe {
-        if crate::prim::RANDOM_BUF_DURING_HEAP_INIT {
+        if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
             crate::random::_mi_random_init(ptr::addr_of_mut!((*theap).random));
         } else {
             crate::internal::_mi_random_init_weak(ptr::addr_of_mut!((*theap).random));
@@ -281,14 +281,12 @@ fn tld_alloc_non_main() -> *mut mi_tld_t {
         ptr::addr_of_mut!((*tld_raw).theaps_lock).write(AllocLock::new());
         tld.set_subproc(Some(main_subproc));
         tld.set_numa_node(crate::os::_mi_os_numa_node_typed());
-        tld.set_thread_id(Some(ThreadId::new_unchecked(
-            crate::prim::_mi_prim_thread_id(),
-        )));
+        tld.set_thread_id(Some(crate::pal::thread_id()));
         let thread_seq = main_subproc
             .thread_total_count_cell()
             .fetch_add(1, Ordering::Relaxed);
         tld.set_thread_seq(crate::types::ThreadSeq::new(thread_seq));
-        tld.set_is_in_threadpool(crate::prim::_mi_prim_thread_is_in_threadpool());
+        tld.set_is_in_threadpool(crate::pal::thread_is_in_threadpool());
         crate::allocator::page::MI_PROCESS_MULTI_THREADED.store(true, Ordering::Relaxed);
         tld.as_ptr()
     }
@@ -453,7 +451,7 @@ unsafe fn theaps_done(tld: TldPtr) {
     // the destructor association before releasing metadata: publishing the
     // empty sentinel alone leaves the old pthread/FLS value registered.
     unsafe {
-        crate::prim::_mi_prim_thread_associate_default_theap(ptr::null_mut());
+        crate::pal::thread_exit_hook_arm(None);
         _mi_theap_default_set(empty);
         _mi_theap_cached_set(ptr::null_mut());
         mi_theap_main_tls_set(None);
@@ -513,7 +511,7 @@ unsafe fn theaps_done(tld: TldPtr) {
             };
             // SAFETY: the primitive yield has completed process initialization
             // and performs no access through the retained TLD or heap pointers.
-            crate::prim::_mi_prim_thread_yield();
+            crate::pal::thread_yield();
         } else {
             // SAFETY: the final locked traversal observed every node released;
             // the initialized TLD remains live for this list-head assertion.

@@ -1,14 +1,22 @@
 //! x86-64: an AVX2 copy, `rep stosb` fills, and RIP-relative access to
 //! statics.
 
-use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::AtomicUsize;
 
 #[path = "x86_64/memcpy.rs"]
 mod memcpy;
 
-pub use memcpy::_mi_memcpy;
+/// # Safety
+/// For `n > 0`, `src` must point to `n` initialized readable bytes and `dst` to
+/// `n` writable bytes; the regions must be disjoint. No alignment is required.
+/// For `n == 0`, neither pointer is accessed and each may be null or dangling.
+#[inline]
+pub(crate) unsafe fn memcpy_fast(dst: *mut u8, src: *const u8, n: usize) {
+    unsafe {
+        let _ = memcpy::_mi_memcpy(dst.cast(), src.cast(), n);
+    }
+}
 
 /// The address of an unmangled `static` given hidden visibility, as a
 /// `*mut u8`. On ELF this is one RIP-relative `lea`, where the compiler would
@@ -64,9 +72,8 @@ macro_rules! static_load_usize {
 /// The longest fill `rep stosb` should handle: zero until `cpu_init` finds a
 /// CPU with fast short `rep stosb`. On Linux the x86-64 fast paths address it
 /// RIP-relative with hidden visibility.
-#[allow(non_upper_case_globals)]
 #[cfg_attr(target_os = "linux", unsafe(export_name = "__rimalloc_cpu_stosb_max"))]
-pub(crate) static _mi_cpu_stosb_max: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static CPU_STOSB_MAX: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(".hidden __rimalloc_cpu_stosb_max");
 
@@ -122,7 +129,7 @@ pub(crate) fn cpu_init() {
             leaf7_edx,
             leaf7_1_eax,
         ) {
-            _mi_cpu_stosb_max.store(127, core::sync::atomic::Ordering::Relaxed);
+            CPU_STOSB_MAX.store(127, core::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -130,14 +137,14 @@ pub(crate) fn cpu_init() {
 #[cfg(not(miri))]
 #[inline]
 fn stosb_max() -> usize {
-    static_load_usize!(_mi_cpu_stosb_max)
+    static_load_usize!(CPU_STOSB_MAX)
 }
 
 /// # Safety
 /// `dst..dst + n` must be valid for writes.
 #[cfg(not(miri))]
 #[inline]
-unsafe fn rep_stosb(dst: *mut c_void, val: u8, n: usize) {
+unsafe fn rep_stosb(dst: *mut u8, val: u8, n: usize) {
     unsafe {
         core::arch::asm!(
             "rep stosb",
@@ -153,17 +160,17 @@ unsafe fn rep_stosb(dst: *mut c_void, val: u8, n: usize) {
 /// For `n > 0`, `dst..dst + n` must be valid for writes. For `n == 0`, `dst` is
 /// not accessed and may be null or dangling.
 #[inline]
-pub unsafe fn _mi_memset(dst: *mut c_void, val: i32, n: usize) {
+pub(crate) unsafe fn memset_fast(dst: *mut u8, val: u8, n: usize) {
     if n == 0 {
         return;
     }
     unsafe {
         #[cfg(not(miri))]
         if n <= stosb_max() {
-            rep_stosb(dst, val as u8, n);
+            rep_stosb(dst, val, n);
             return;
         }
-        ptr::write_bytes(dst.cast::<u8>(), val as u8, n);
+        ptr::write_bytes(dst, val, n);
     }
 }
 
@@ -185,7 +192,7 @@ pub(crate) unsafe fn table_or_inline_element<
 ) -> *mut u8 {
     #[cfg(all(target_os = "linux", not(miri)))]
     {
-        let address: usize;
+        let address: *mut u8;
         // SAFETY: the caller keeps the pointer at `base + TABLE_OFFSET`
         // readable; the selected address is computed, not dereferenced.
         unsafe {
@@ -209,7 +216,7 @@ pub(crate) unsafe fn table_or_inline_element<
                 options(nostack, readonly)
             );
         }
-        address as *mut u8
+        address
     }
     #[cfg(not(all(target_os = "linux", not(miri))))]
     unsafe {

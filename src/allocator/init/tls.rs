@@ -149,7 +149,7 @@ pub(crate) fn mi_theap_main_tls_set(theap: Option<ThreadHeapPtr>) {
 
 #[inline]
 pub(super) fn current_thread_id() -> mi_threadid_t {
-    let tid = pal::_mi_prim_thread_id();
+    let tid = pal::thread_id().get();
     crate::internal::mi_debug_assert!(tid > 1);
     crate::internal::mi_debug_assert!(tid != MI_THREADID_ABANDONED_MAPPED);
     crate::internal::mi_debug_assert_eq!(tid & 0x03, 0);
@@ -174,7 +174,9 @@ unsafe fn theap_default_set_typed(theap_ptr: ThreadHeapPtr, theap_old: Option<Th
 
     if !new_heap.is_null() {
         // SAFETY: default thread-heap publication writes the validated local heap pointer into the selected TLS backend.
-        unsafe { crate::prim::_mi_prim_thread_associate_default_theap(theap_raw) };
+        unsafe {
+            crate::pal::thread_exit_hook_arm(core::ptr::NonNull::new(theap_raw));
+        };
         if crate::allocator::init::_mi_is_heap_main(new_heap) {
             mi_theap_main_tls_set(Some(theap_ptr));
         } else if let Some(theap_old) = theap_old {

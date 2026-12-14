@@ -17,11 +17,8 @@
 ))]
 mod unix_bootstrap {
     use crate::core_types::ptr_exposed_addr;
-    use crate::pal::sys::{
-        MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE, mmap, munmap,
-    };
     use core::ffi::c_void;
-    use core::ptr;
+    use core::ptr::{self, NonNull};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     const BOOTSTRAP_PAGE_SIZE: usize = 4096;
@@ -111,22 +108,14 @@ mod unix_bootstrap {
                 .checked_add(core::mem::size_of::<BootstrapHeader>())
                 .and_then(|total| total.checked_next_multiple_of(BOOTSTRAP_PAGE_SIZE))
             else {
-                crate::prim::mi_set_errno(crate::types::ENOMEM);
+                crate::pal::set_errno(crate::types::ENOMEM);
                 return ptr::null_mut();
             };
-            let base = mmap(
-                ptr::null_mut(),
-                map_size,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            );
-            if base.is_null() || base == MAP_FAILED {
+            let Some(base) = crate::pal::bootstrap_mmap(map_size) else {
                 return ptr::null_mut();
-            }
+            };
 
-            let header = base.cast::<BootstrapHeader>();
+            let header = base.as_ptr().cast::<BootstrapHeader>();
             header.write(BootstrapHeader {
                 magic: BOOTSTRAP_MAGIC,
                 map_size,
@@ -137,7 +126,7 @@ mod unix_bootstrap {
             if register(user) {
                 user
             } else {
-                let _ = munmap(base, map_size);
+                crate::pal::bootstrap_munmap(base, map_size);
                 ptr::null_mut()
             }
         }
@@ -146,7 +135,7 @@ mod unix_bootstrap {
     #[cfg(all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))]
     pub(super) unsafe fn calloc(count: usize, size: usize) -> *mut c_void {
         let Some(total) = count.checked_mul(size) else {
-            crate::prim::mi_set_errno(crate::types::ENOMEM);
+            crate::pal::set_errno(crate::types::ENOMEM);
             return ptr::null_mut();
         };
         unsafe { malloc(total) }
@@ -180,7 +169,9 @@ mod unix_bootstrap {
             }
             (*header).magic = 0;
             let map_size = (*header).map_size;
-            let _ = munmap(header.cast::<c_void>(), map_size);
+            if let Some(base) = NonNull::new(header.cast::<u8>()) {
+                crate::pal::bootstrap_munmap(base, map_size);
+            }
             true
         }
     }
@@ -271,7 +262,7 @@ mod c_fast_aliases {
             crate::core_types::Errno::EOVERFLOW,
             format_args!("calloc allocation request overflow\n"),
         );
-        crate::prim::mi_set_errno(crate::types::ENOMEM);
+        crate::pal::set_errno(crate::types::ENOMEM);
         core::ptr::null_mut()
     }
 
@@ -454,7 +445,7 @@ mod c_fast_aliases {
         generic_mt = sym crate::allocator::free::mi_free_generic_mt,
         malloc_generic = sym crate::allocator::page::_mi_malloc_generic,
         calloc_overflow = sym mi_calloc_overflow_slow,
-        stosb_max = sym crate::pal::_mi_cpu_stosb_max,
+        stosb_max = sym crate::pal::CPU_STOSB_MAX,
     );
 }
 
@@ -802,7 +793,7 @@ mod unix_alloc {
             // allocations never do: the allocator can initialize by now.
             None
         } else {
-            crate::prim::mi_set_errno(crate::types::ENOMEM);
+            crate::pal::set_errno(crate::types::ENOMEM);
             Some(p)
         }
     }
@@ -1032,7 +1023,7 @@ mod libc_aliases {
             match count.checked_mul(size) {
                 Some(total) => mi_unix_realloc(p, total),
                 None => {
-                    crate::prim::mi_set_errno(crate::types::ENOMEM);
+                    crate::pal::set_errno(crate::types::ENOMEM);
                     core::ptr::null_mut()
                 }
             }

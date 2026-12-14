@@ -18,7 +18,7 @@ unsafe fn mi_arena_schedule_purge(arena: ArenaPtr, range: crate::core_types::Sli
     // SAFETY: the typed arena remains live during scheduling, so its initialized
     // immutable allocation policy may be read before any purge bitmap mutation.
     let is_pinned = unsafe { (*arena).memid.is_pinned };
-    if is_pinned || delay < 0 || _mi_preloading() || !crate::prim::can_decommit() {
+    if is_pinned || delay < 0 || _mi_preloading() || !crate::pal::can_decommit() {
         return;
     }
     // SAFETY: the initialized free bitmap covers `range`; scheduling begins while its allocated
@@ -40,7 +40,7 @@ unsafe fn mi_arena_schedule_purge(arena: ArenaPtr, range: crate::core_types::Sli
     // sentinel expiration (`i64::MAX`) so steady-state frees do not synchronously
     // thrash `os_decommit`/`os_commit`; explicit `collect(true)` (`force = true`)
     // purges every queued slice immediately.
-    let expire = match crate::prim::clock_now_ms() {
+    let expire = match crate::pal::clock_now_ms() {
         Some(now) => now.saturating_add(delay as i64),
         None => i64::MAX,
     };

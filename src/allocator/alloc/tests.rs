@@ -118,9 +118,9 @@ fn realloc_of_an_unallocatable_size_sets_enomem_and_keeps_the_block() {
         assert!(!p.is_null());
         p.cast::<u8>().write_bytes(0x5a, 32);
         for zero in [false, true] {
-            crate::prim::mi_set_errno(0);
+            crate::pal::set_errno(0);
             assert!(realloc_with_usable(p, usize::MAX, zero, false).0.is_null());
-            assert_eq!(crate::prim::mi_get_errno(), crate::types::ENOMEM);
+            assert_eq!(crate::pal::get_errno(), crate::types::ENOMEM);
         }
         assert!(core::slice::from_raw_parts(p.cast::<u8>(), 32).iter().all(|&b| b == 0x5a));
         crate::allocator::free::mi_free(p);

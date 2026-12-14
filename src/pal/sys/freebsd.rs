@@ -12,7 +12,7 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("src/pal/sys/freebsd.rs has no bindings for this architecture");
 
-pub(crate) type c_ulong = u64;
+pub(crate) use core::ffi::c_ulong;
 pub(crate) type ssize_t = isize;
 pub(crate) type pthread_key_t = c_int;
 
@@ -28,7 +28,7 @@ pub(crate) const PROT_READ: c_int = 0x01;
 pub(crate) const PROT_WRITE: c_int = 0x02;
 pub(crate) const MAP_PRIVATE: c_int = 0x02;
 pub(crate) const MAP_ANONYMOUS: c_int = 0x1000;
-pub(crate) const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+pub(crate) const MAP_FAILED: *mut c_void = core::ptr::without_provenance_mut(usize::MAX);
 pub(crate) const MADV_DONTNEED: c_int = 4;
 pub(crate) const MADV_FREE: c_int = 5;
 

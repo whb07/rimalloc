@@ -690,8 +690,7 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
             fixture
                 .page()
                 .set_local_free(LocalFreeList::from_head(fixture.block(0)));
-            let thread_id = crate::core_types::ThreadId::new(crate::prim::_mi_prim_thread_id())
-                .expect("current thread id is nonzero and unflagged");
+            let thread_id = crate::pal::thread_id();
             let page_owner = if abandoned {
                 crate::core_types::PageOwnerId::Abandoned
             } else {

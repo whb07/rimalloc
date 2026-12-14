@@ -101,10 +101,19 @@ pub(crate) unsafe extern "C" fn _mi_getenv(
     if name.is_null() || result.is_null() || result_size < 64 {
         return false;
     }
-    if !crate::prim::GETENV_DURING_PRELOAD && crate::allocator::init::_mi_preloading() {
+    if !crate::pal::GETENV_DURING_PRELOAD && crate::allocator::init::_mi_preloading() {
         return false;
     }
-    unsafe { crate::prim::_mi_prim_getenv(name, result, result_size) }
+    let name = unsafe { CStr::from_ptr(name) };
+    let buf = unsafe { core::slice::from_raw_parts_mut(result.cast::<u8>(), result_size - 1) };
+    match crate::pal::getenv(name, buf) {
+        Some(len) => {
+            // SAFETY: `len <= result_size - 1`, so `result + len` is in bounds.
+            unsafe { *result.add(len) = 0 };
+            true
+        }
+        None => false,
+    }
 }
 
 pub(crate) fn mi_vsnprintf_args(buf: &mut [c_char], args: fmt::Arguments<'_>) -> i32 {

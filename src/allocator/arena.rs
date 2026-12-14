@@ -49,7 +49,7 @@ use crate::allocator::init::mi_heap_main;
 use crate::os::{
     _mi_os_alloc_aligned, _mi_os_alloc_aligned_at_offset, _mi_os_minimal_purge_size,
 };
-use crate::prim::{mi_set_errno};
+use crate::pal::set_errno as mi_set_errno;
 use crate::allocator::init::{_mi_page_associated_theap_peek};
 use crate::types::{
     ENOMEM, MI_ARENA_MAX_SIZE, MI_ARENA_MIN_OBJ_SIZE, MI_BIN_COUNT, MI_ENABLE_LARGE_PAGES,
@@ -1366,7 +1366,7 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
             // SAFETY: the ensured bitmap belongs to this live heap and exact
             // arena; the pending allocation owns its clear range start bit.
             if unsafe { pending.install_heap_page_bit(arena_pages, range.start()) } {
-                if crate::prim::HAS_TRANSPARENT_HUGE_PAGES {
+                if crate::pal::HAS_TRANSPARENT_HUGE_PAGES {
                     // SAFETY: the live TLD names the subprocess whose arena served the page.
                     unsafe {
                         thp::mi_arena_thp_pages_added(
@@ -2084,7 +2084,7 @@ pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
     // SAFETY: the page is still registered and the caller owns this terminal
     // transition; unregister it before clearing arena publication or backing.
     unsafe { _mi_page_map_unregister(page) };
-    if crate::prim::HAS_TRANSPARENT_HUGE_PAGES && arena_membership.is_some() {
+    if crate::pal::HAS_TRANSPARENT_HUGE_PAGES && arena_membership.is_some() {
         thp::mi_arena_thp_pages_removed(unsafe { mi_page_full_size(page_ptr) }.get());
     }
     if let Some(membership) = arena_membership {

@@ -72,7 +72,7 @@ impl AllocLock {
     #[inline]
     pub(crate) fn lock(&self) -> AllocLockGuard<'_> {
         while !fork_gate_try_enter() {
-            crate::prim::_mi_prim_thread_yield();
+            crate::pal::thread_yield();
         }
         self.lock.lock();
         AllocLockGuard { lock: self }
@@ -366,13 +366,13 @@ pub(crate) extern "C" fn _mi_fork_prepare() {
         .compare_exchange_weak(0, tid, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        crate::prim::_mi_prim_thread_yield();
+        crate::pal::thread_yield();
     }
     while FORK_GATE
         .compare_exchange_weak(0, FORK_GATE_CLOSED, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        crate::prim::_mi_prim_thread_yield();
+        crate::pal::thread_yield();
     }
 }
 

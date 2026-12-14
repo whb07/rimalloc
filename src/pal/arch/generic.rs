@@ -1,7 +1,6 @@
 //! Architectures with no hand-written fast paths: the compiler's copy and
 //! fill, and ordinary access to statics.
 
-use core::ffi::c_void;
 use core::ptr;
 
 /// Detects CPU features the fast paths use. There are none here.
@@ -13,22 +12,21 @@ pub(crate) fn cpu_init() {}
 /// `n` writable bytes; the regions must be disjoint. No alignment is required.
 /// For `n == 0`, neither pointer is accessed and each may be null or dangling.
 #[inline]
-pub unsafe fn _mi_memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
+pub(crate) unsafe fn memcpy_fast(dst: *mut u8, src: *const u8, n: usize) {
     if n != 0 {
         // SAFETY: for `n > 0`, the caller provides the initialized source and
         // disjoint writable destination ranges required by `copy_nonoverlapping`.
-        unsafe { ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), n) };
+        unsafe { ptr::copy_nonoverlapping(src, dst, n) };
     }
-    dst
 }
 
 /// # Safety
 /// For `n > 0`, `dst..dst + n` must be valid for writes. For `n == 0`, `dst` is
 /// not accessed and may be null or dangling.
 #[inline]
-pub unsafe fn _mi_memset(dst: *mut c_void, val: i32, n: usize) {
+pub(crate) unsafe fn memset_fast(dst: *mut u8, val: u8, n: usize) {
     if n != 0 {
-        unsafe { ptr::write_bytes(dst.cast::<u8>(), val as u8, n) };
+        unsafe { ptr::write_bytes(dst, val, n) };
     }
 }
 

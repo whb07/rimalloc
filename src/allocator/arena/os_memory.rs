@@ -176,7 +176,7 @@ pub(super) unsafe fn mi_arena_reserve(
         }
     }
 
-    let min_reserve = crate::prim::arena_min_size();
+    let min_reserve = crate::pal::arena_min_size();
     let small_meta_headroom = MI_ARENA_SLICE_SIZE * 4;
     // Compact small-arena reservations (`min_reserve < 32 MiB`) only apply when
     // `req_size + info_slices` fits inside Chunk 0 (`<= 32 MiB`). Requests that
@@ -312,7 +312,7 @@ unsafe fn mi_reserve_os_memory_ex2(
         return ENOMEM;
     };
     // SAFETY: `mi_reserve_os_memory` initializes the process, and with it the OS configuration.
-    if size < crate::prim::arena_min_size()
+    if size < crate::pal::arena_min_size()
         || size > mi_size_of_slices(mi_arena_max_slice_count())
     {
         return ENOMEM;
@@ -439,7 +439,7 @@ unsafe fn mi_manage_os_memory_ex2(
         return false;
     };
 
-    let min_arena_size = crate::prim::arena_min_size();
+    let min_arena_size = crate::pal::arena_min_size();
     let slice_granularity = if min_arena_size < MI_ARENA_MIN_SIZE {
         1
     } else {

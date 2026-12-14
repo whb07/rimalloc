@@ -95,8 +95,7 @@ fn owner_push_free_block_updates_free_list_zero_flag_and_used_count() {
 #[test]
 fn recycled_available_publication_updates_coupled_page_fields() {
     let flags = PageFlags::new(0).expect("zero page flags are valid");
-    let local_thread = ThreadId::new(crate::prim::_mi_prim_thread_id())
-        .expect("platform current-thread id is nonzero and unflagged");
+    let local_thread = crate::pal::thread_id();
 
     let mut local_page = MaybeUninit::<mi_page_t>::uninit();
     let mut local_block = mi_block_t::default();
@@ -150,8 +149,7 @@ fn recycled_available_publication_updates_coupled_page_fields() {
 #[test]
 fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
     let flags = PageFlags::new(0).expect("zero page flags are valid");
-    let local_thread = ThreadId::new(crate::prim::_mi_prim_thread_id())
-        .expect("platform current-thread id is nonzero and unflagged");
+    let local_thread = crate::pal::thread_id();
     let local_id = PageThreadId::from_parts(PageOwnerId::Thread(local_thread), flags).raw();
     let unowned = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned).raw();
 
@@ -228,8 +226,7 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
     let mut raw_page = MaybeUninit::<mi_page_t>::zeroed();
     let mut block = mi_block_t::default();
     let flags = PageFlags::new(0).expect("zero page flags are valid");
-    let local_thread = ThreadId::new(crate::prim::_mi_prim_thread_id())
-        .expect("platform current-thread id is nonzero and unflagged");
+    let local_thread = crate::pal::thread_id();
     let local_id = PageThreadId::from_parts(PageOwnerId::Thread(local_thread), flags).raw();
     let unowned = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned).raw();
 
@@ -264,8 +261,7 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
 #[test]
 fn all_free_and_retire_preserve_page_identity() {
     let flags = PageFlags::new(0).expect("zero page flags are valid");
-    let current = ThreadId::new(crate::prim::_mi_prim_thread_id())
-        .expect("platform current-thread id is nonzero and unflagged");
+    let current = crate::pal::thread_id();
     let owner = PageThreadId::from_parts(PageOwnerId::Thread(current), flags).raw();
     // SAFETY: the stack-local page is current-thread owned and initialized with the exact used and
     // countdown states needed to exercise all-free, retired, and countdown-cleared transitions.
@@ -322,8 +318,7 @@ fn abandon_and_reclaim_transitions_preserve_page_identity() {
 
 #[test]
 fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
-    let current = ThreadId::new(crate::prim::_mi_prim_thread_id())
-        .expect("platform current-thread id is nonzero and unflagged");
+    let current = crate::pal::thread_id();
     let local = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::new(0).unwrap());
     let full = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::IN_FULL_QUEUE);
     let abandoned = PageThreadId::from_parts(PageOwnerId::Abandoned, PageFlags::new(0).unwrap());
@@ -363,8 +358,7 @@ fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
 
 #[test]
 fn local_active_classification_refines_all_free_without_duplicating_identity() {
-    let current = ThreadId::new(crate::prim::_mi_prim_thread_id())
-        .expect("platform current-thread id is nonzero and unflagged");
+    let current = crate::pal::thread_id();
     let local = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::new(0).unwrap());
     let full = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::IN_FULL_QUEUE);
     let mut empty_page = MaybeUninit::<mi_page_t>::zeroed();

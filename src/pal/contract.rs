@@ -4,25 +4,108 @@
 //! Dispatch is static; the traits exist so that a backend missing an operation
 //! fails to compile instead of falling through to a default.
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{CStr, c_int, c_void};
+use core::fmt;
+use core::num::NonZeroUsize;
+use core::ptr::NonNull;
 
 #[cfg(mi_os_process)]
 use crate::types::mi_process_info_t;
-use crate::types::{mi_msecs_t, mi_theap_t, mi_threadid_t};
+use crate::types::{ThreadId, mi_msecs_t, mi_theap_t};
 
-/// What a backend reports about its memory system; upstream's
-/// `mi_os_mem_config_t`.
-#[repr(C)]
+/// An OS/platform error code returned by a failed PAL memory operation.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OsError(c_int);
+
+impl OsError {
+    #[inline(always)]
+    pub(crate) const fn new(code: c_int) -> Self {
+        Self(code)
+    }
+
+    #[cfg(not(any(mi_pal = "hooks", target_os = "none")))]
+    #[inline(always)]
+    pub(crate) const fn code(self) -> c_int {
+        self.0
+    }
+}
+
+impl fmt::Display for OsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (0x{:x})", self.0, self.0)
+    }
+}
+
+/// What a backend reports about its memory system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_os_mem_config_t {
-    pub page_size: usize,
-    pub large_page_size: usize,
-    pub alloc_granularity: usize,
-    pub virtual_address_bits: usize,
-    pub has_overcommit: bool,
-    pub has_partial_free: bool,
-    pub has_virtual_reserve: bool,
-    pub has_transparent_huge_pages: bool,
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct OsMemConfig {
+    pub(crate) page_size: usize,
+    pub(crate) large_page_size: usize,
+    pub(crate) alloc_granularity: usize,
+    pub(crate) virtual_address_bits: usize,
+    pub(crate) has_overcommit: bool,
+    pub(crate) has_partial_free: bool,
+    pub(crate) has_virtual_reserve: bool,
+    pub(crate) has_transparent_huge_pages: bool,
+}
+
+/// Whether a memory allocation request commits pages immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitMode {
+    ReserveOnly,
+    Commit,
+}
+
+/// Large-page hints pre-filtered by alignment, size, commit mode, and options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LargePageRequest {
+    pub(crate) explicit_hugetlb: bool,
+    pub(crate) transparent_huge_pages: bool,
+}
+
+/// Parameters for a platform memory mapping request.
+///
+/// Policy flags and optional placement hints are passed down from the allocator
+/// so OS backends remain pure leaf modules with no upward dependency on
+/// `allocator::os` or `allocator::options`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OsAllocRequest {
+    pub(crate) size: NonZeroUsize,
+    pub(crate) try_alignment: NonZeroUsize,
+    pub(crate) commit: CommitMode,
+    pub(crate) hint: Option<NonNull<u8>>,
+    pub(crate) overcommit: bool,
+    pub(crate) large_pages: LargePageRequest,
+    pub(crate) os_tag: i64,
+}
+
+/// A successful platform memory allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OsAlloc {
+    pub(crate) ptr: NonNull<u8>,
+    pub(crate) is_large: bool,
+    pub(crate) is_zero: bool,
+}
+
+/// Outcome of a successful platform `commit` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommitOutcome {
+    pub(crate) is_zero: bool,
+}
+
+/// Outcome of a successful platform `decommit` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecommitOutcome {
+    pub(crate) needs_recommit: bool,
+}
+
+/// Page protection mode for [`Memory::protect`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageAccess {
+    NoAccess,
+    ReadWrite,
 }
 
 /// The words of per-thread allocator state, as `Tls` slot indices.
@@ -70,6 +153,9 @@ pub(crate) trait Tls {
         true
     }
 
+    /// Performs any one-time TLS slot setup during process initialization.
+    fn process_init() {}
+
     /// Returns what the slots took from the process, at process exit.
     #[cfg(mi_os_process)]
     fn process_done() {}
@@ -77,14 +163,18 @@ pub(crate) trait Tls {
     /// Unique among live threads, stable for the thread's life, greater than
     /// one, with its low two bits clear, and never
     /// `MI_THREADID_ABANDONED_MAPPED`.
-    fn thread_id() -> mi_threadid_t;
+    fn thread_id() -> ThreadId;
 }
 
-/// Page-level memory: upstream's `_mi_prim_*` memory set, with its signatures.
-/// Each call returns zero or an error number. The calls a `free` can reach
-/// (`free`, `decommit`, `reset`, `protect`) leave `errno` as they found it;
-/// an allocation may change it, as `malloc` may.
+/// Page-level memory operations.
+///
+/// The calls a `free` can reach (`free`, `decommit`, `reset`, `protect`) leave
+/// `errno` / `LastError` as they found it; an allocation may change it.
 pub(crate) trait Memory {
+    /// True if the backend honors virtual address placement hints passed to
+    /// [`Memory::alloc`].
+    const SUPPORTS_ALIGNED_HINT: bool = true;
+
     /// True if [`Memory::thp_enable`] can do anything, so the core keeps the
     /// accounting that decides when to call it.
     const TRANSPARENT_HUGE_PAGES: bool = false;
@@ -125,7 +215,8 @@ pub(crate) trait Memory {
     /// map on demand costs more than committing it up front.
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = false;
 
-    unsafe fn mem_init(config: *mut mi_os_mem_config_t);
+    /// Populates `config` with host memory geometry and capabilities.
+    fn mem_init(config: &mut OsMemConfig, allow_thp: bool);
 
     /// False if `alloc` can never succeed, so the core serves only from
     /// memory it has been given.
@@ -143,26 +234,22 @@ pub(crate) trait Memory {
     fn address_span() -> usize {
         usize::MAX
     }
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn alloc(
-        size: usize,
-        try_alignment: usize,
-        commit: bool,
-        allow_large: bool,
-        is_large: *mut bool,
-        is_zero: *mut bool,
-        addr: *mut *mut c_void,
-    ) -> c_int;
-    unsafe fn free(addr: *mut c_void, size: usize) -> c_int;
-    unsafe fn commit(start: *mut c_void, size: usize, is_zero: *mut bool) -> c_int;
-    unsafe fn decommit(start: *mut c_void, size: usize, needs_recommit: *mut bool) -> c_int;
-    unsafe fn reset(start: *mut c_void, size: usize) -> c_int;
-    unsafe fn reuse(start: *mut c_void, size: usize) -> c_int;
-    unsafe fn protect(start: *mut c_void, size: usize, protect: bool) -> c_int;
+
+    unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError>;
+    unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError>;
+    unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError>;
+    unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError>;
+    unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsError>;
+
+    unsafe fn reuse(_start: NonNull<u8>, _size: usize) -> Result<(), OsError> {
+        Ok(())
+    }
+
+    unsafe fn protect(start: NonNull<u8>, size: usize, access: PageAccess) -> Result<(), OsError>;
 
     /// Asks for transparent huge pages on an existing mapping, and on every
     /// mapping made from now on. Best effort.
-    unsafe fn thp_enable(_addr: *mut c_void, _size: usize) {}
+    unsafe fn thp_enable(_addr: NonNull<u8>, _size: usize, _allow_thp: bool) {}
 }
 
 /// Thread lifecycle. A thread's heap is created lazily on its first
@@ -173,9 +260,9 @@ pub(crate) trait Threads {
     unsafe fn exit_hook_install();
     #[cfg(mi_os_process)]
     unsafe fn exit_hook_remove();
-    /// Called when a thread first gets a heap, and with null when it gives the
-    /// heap up.
-    unsafe fn exit_hook_arm(theap: *mut mi_theap_t);
+    /// Called when a thread first gets a heap, and with `None` when it gives
+    /// the heap up.
+    unsafe fn exit_hook_arm(theap: Option<NonNull<mi_theap_t>>);
     fn yield_now();
     fn is_in_threadpool() -> bool {
         false
@@ -185,6 +272,10 @@ pub(crate) trait Threads {
 /// `abort` and the optional services. A backend that lacks a service keeps the
 /// default, and the core behaves correctly with it.
 pub(crate) trait Services {
+    /// Saved interrupt/preemption state returned by [`Services::irq_enter`].
+    /// `()` on hosted OSes so [`crate::pal::IrqGuard`] is zero-sized.
+    type IrqState: Copy;
+
     /// False if [`Services::random_buf`] may allocate or take C library
     /// locks, so a thread heap being initialized must seed itself weakly and
     /// reseed once it is usable.
@@ -205,20 +296,22 @@ pub(crate) trait Services {
     }
 
     /// Fills `buf` with entropy. On `false` the core uses its weak seed.
-    unsafe fn random_buf(_buf: *mut c_void, _buf_len: usize) -> bool {
+    fn random_buf(_buf: &mut [u8]) -> bool {
         false
     }
 
-    /// Writes a nul-terminated diagnostic message.
-    unsafe fn out_stderr(_msg: *const c_char) {}
+    /// Writes a diagnostic message slice to the platform diagnostic sink.
+    fn write_stderr(_msg: &[u8]) {}
 
     /// False if [`Services::getenv`] must not be called while the process is
     /// still loading.
     const GETENV_DURING_PRELOAD: bool = true;
 
-    /// Copies the value of environment variable `name` into `result`.
-    unsafe fn getenv(_name: *const c_char, _result: *mut c_char, _result_size: usize) -> bool {
-        false
+    /// Copies the value of environment variable `name` into `result` without
+    /// a trailing NUL and returns its byte length, or `None` if unset or if
+    /// the value does not fit.
+    fn getenv(_name: &CStr, _result: &mut [u8]) -> Option<usize> {
+        None
     }
 
     fn numa_node() -> usize {
@@ -231,7 +324,7 @@ pub(crate) trait Services {
 
     /// Fills in what the platform knows; the core has set its own counters.
     #[cfg(mi_os_process)]
-    unsafe fn process_info(_pinfo: *mut mi_process_info_t) {}
+    fn process_info(_pinfo: &mut mi_process_info_t) {}
 
     #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {
@@ -250,15 +343,11 @@ pub(crate) trait Services {
 
     /// Masks local interrupts/preemption across short two-step atomic bitmap
     /// handoffs where an interrupting handler on the same CPU could otherwise
-    /// spin-wait on the cleared bit. Zero-cost no-op on hosted OS backends.
-    #[inline(always)]
-    fn irq_enter() -> usize {
-        0
-    }
+    /// spin-wait on the cleared bit.
+    fn irq_enter() -> Self::IrqState;
 
     /// Restores the state returned by [`Services::irq_enter`].
-    #[inline(always)]
-    unsafe fn irq_exit(_state: usize) {}
+    unsafe fn irq_exit(state: Self::IrqState);
 }
 
 /// The allocator's mutual-exclusion lock. Locks live in statics and inside

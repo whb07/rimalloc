@@ -3,7 +3,7 @@
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
 use crate::bits::mi_rotl32;
-use crate::types::{mi_msecs_t, mi_random_ctx_t};
+use crate::types::mi_random_ctx_t;
 
 const MI_CHACHA_ROUNDS: usize = 20;
 
@@ -119,24 +119,9 @@ pub(crate) fn _mi_random_shuffle(mut x: usize) -> usize {
 }
 
 #[inline]
-fn _mi_prim_clock_now() -> mi_msecs_t {
-    crate::prim::_mi_prim_clock_now()
-}
-
-#[inline]
-fn _mi_prim_random_buf(buf: &mut [u8]) -> bool {
-    if buf.is_empty() {
-        return true;
-    }
-    // SAFETY: the mutable slice provides live, uniquely writable backing
-    // for exactly `buf.len()` bytes through this synchronous primitive call.
-    unsafe { crate::prim::_mi_prim_random_buf(buf.as_mut_ptr().cast(), buf.len()) }
-}
-
-#[inline]
 fn mi_random_init_ex(ctx: &mut mi_random_ctx_t, use_weak: bool) {
     let mut key = [0u8; 32];
-    if use_weak || !_mi_prim_random_buf(&mut key) {
+    if use_weak || !crate::pal::random_buf(&mut key) {
         if !use_weak {
             crate::allocator::options::_mi_warning_message_fmt(format_args!(
                 "unable to use secure randomness\n"
@@ -198,7 +183,7 @@ pub(crate) unsafe extern "C" fn _mi_random_next(ctx: *mut mi_random_ctx_t) -> us
 #[inline(never)]
 pub(crate) extern "C" fn _mi_os_random_weak(extra_seed: usize) -> usize {
     let mut x = (_mi_os_random_weak as *const () as usize) ^ extra_seed;
-    x ^= _mi_prim_clock_now() as usize;
+    x ^= crate::pal::clock_now() as usize;
     let max = ((x ^ (x >> 17)) & 0x0F) + 1;
     let mut i = 0usize;
     while i < max || x == 0 {
@@ -239,11 +224,9 @@ pub(crate) unsafe extern "C" fn _mi_random_reinit_if_weak(ctx: *mut mi_random_ct
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn primitive_random_buffer_accepts_empty_slice_without_platform_access() {
         let mut empty = [];
-        assert!(_mi_prim_random_buf(&mut empty));
+        assert!(crate::pal::random_buf(&mut empty));
     }
 }

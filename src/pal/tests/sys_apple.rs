@@ -49,6 +49,37 @@ const _: () = {
     assert!(offset_of!(sys::rusage, ru_maxrss) == offset_of!(libc::rusage, ru_maxrss));
     assert!(offset_of!(sys::rusage, ru_majflt) == offset_of!(libc::rusage, ru_majflt));
     assert!(offset_of!(sys::rusage, ru_nivcsw) == offset_of!(libc::rusage, ru_nivcsw));
+    assert!(size_of::<sys::time_value_t>() == size_of::<libc::time_value_t>());
+    assert!(align_of::<sys::time_value_t>() == align_of::<libc::time_value_t>());
+    assert!(size_of::<sys::mach_task_basic_info>() == size_of::<libc::mach_task_basic_info>());
+    assert!(
+        offset_of!(sys::mach_task_basic_info, virtual_size)
+            == offset_of!(libc::mach_task_basic_info, virtual_size)
+    );
+    assert!(
+        offset_of!(sys::mach_task_basic_info, resident_size)
+            == offset_of!(libc::mach_task_basic_info, resident_size)
+    );
+    assert!(
+        offset_of!(sys::mach_task_basic_info, resident_size_max)
+            == offset_of!(libc::mach_task_basic_info, resident_size_max)
+    );
+    assert!(
+        offset_of!(sys::mach_task_basic_info, user_time)
+            == offset_of!(libc::mach_task_basic_info, user_time)
+    );
+    assert!(
+        offset_of!(sys::mach_task_basic_info, system_time)
+            == offset_of!(libc::mach_task_basic_info, system_time)
+    );
+    assert!(
+        offset_of!(sys::mach_task_basic_info, policy)
+            == offset_of!(libc::mach_task_basic_info, policy)
+    );
+    assert!(
+        offset_of!(sys::mach_task_basic_info, suspend_count)
+            == offset_of!(libc::mach_task_basic_info, suspend_count)
+    );
 };
 
 /// Pointer-valued constants cannot be compared in a constant.

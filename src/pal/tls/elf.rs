@@ -9,7 +9,7 @@ use core::arch::{asm, global_asm};
 use core::ffi::c_void;
 
 use crate::pal::contract::{self, ThreadSlot};
-use crate::types::mi_threadid_t;
+use crate::types::ThreadId;
 
 const _: () = assert!(ThreadSlot::COUNT <= 8 && size_of::<usize>() == 8);
 const _: () = assert!(ThreadSlot::THEAP_DEFAULT == 0 && ThreadSlot::THEAP_CACHED == 1);
@@ -93,17 +93,18 @@ impl contract::Tls for Tls {
     /// own address at `fs:0` on every C library.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn thread_id() -> mi_threadid_t {
+    fn thread_id() -> ThreadId {
         let tid: usize;
-        // SAFETY: `fs:0` is readable on every thread.
+        // SAFETY: `fs:0` is readable on every thread and holds the aligned,
+        // non-null thread control block address.
         unsafe {
             asm!(
                 "mov {tid}, qword ptr fs:[0]",
                 tid = out(reg) tid,
                 options(nostack, preserves_flags, readonly),
             );
+            ThreadId::new_unchecked(tid)
         }
-        tid
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -159,17 +160,18 @@ impl contract::Tls for Tls {
     /// The thread pointer.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    fn thread_id() -> mi_threadid_t {
+    fn thread_id() -> ThreadId {
         let tid: usize;
-        // SAFETY: reading the thread pointer register has no preconditions.
+        // SAFETY: reading the thread pointer register has no preconditions and
+        // yields the aligned, non-null thread control block address.
         unsafe {
             asm!(
                 "mrs {tid}, tpidr_el0",
                 tid = out(reg) tid,
                 options(nomem, nostack, preserves_flags),
             );
+            ThreadId::new_unchecked(tid)
         }
-        tid
     }
 
     #[cfg(target_arch = "riscv64")]
@@ -218,16 +220,17 @@ impl contract::Tls for Tls {
     /// The thread pointer.
     #[cfg(target_arch = "riscv64")]
     #[inline(always)]
-    fn thread_id() -> mi_threadid_t {
+    fn thread_id() -> ThreadId {
         let tid: usize;
-        // SAFETY: reading the thread pointer register has no preconditions.
+        // SAFETY: reading the thread pointer register has no preconditions and
+        // yields the aligned, non-null thread control block address.
         unsafe {
             asm!(
                 "mv {tid}, tp",
                 tid = out(reg) tid,
                 options(nomem, nostack, preserves_flags),
             );
+            ThreadId::new_unchecked(tid)
         }
-        tid
     }
 }

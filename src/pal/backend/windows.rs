@@ -22,12 +22,14 @@ mod tls;
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::mem::MaybeUninit;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::os::_mi_os_get_aligned_hint;
-use crate::pal::contract::{self, mi_os_mem_config_t};
 use crate::bits::MI_MiB;
+use crate::pal::contract::{
+    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
+    PageAccess,
+};
 #[cfg(not(miri))]
 use crate::types::mi_process_info_t;
 use crate::types::{mi_msecs_t, mi_theap_t};
@@ -36,20 +38,18 @@ pub(crate) use lock::Lock;
 pub(crate) use sys::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
 pub(crate) use tls::Tls;
 
-#[cfg(miri)]
-#[inline]
-fn relax() {
-    core::hint::spin_loop();
-}
-
-/// The calling thread's last Win32 error as the nonzero status of a failed
-/// primitive.
-fn last_error() -> c_int {
+/// The calling thread's last Win32 error as a non-zero [`OsError`].
+fn last_error() -> OsError {
     // SAFETY: `GetLastError` has no preconditions.
     match unsafe { sys::GetLastError() } {
-        0 => sys::ERROR_INVALID_PARAMETER as c_int,
-        error => error as c_int,
+        0 => OsError::new(sys::ERROR_INVALID_PARAMETER as c_int),
+        error => OsError::new(error as c_int),
     }
+}
+
+#[inline]
+fn win32_ok(ok: sys::BOOL) -> Result<(), OsError> {
+    if ok != 0 { Ok(()) } else { Err(last_error()) }
 }
 
 /// Saves and restores the calling thread's Win32 `LastError` across operations
@@ -84,7 +84,7 @@ fn filetime_ms(time: sys::FILETIME) -> mi_msecs_t {
 pub(crate) struct Os;
 
 impl contract::Memory for Os {
-    unsafe fn mem_init(config: *mut mi_os_mem_config_t) {
+    fn mem_init(config: &mut OsMemConfig, _allow_thp: bool) {
         // Anchor this CGU's loader/CRT callback tables so multi-CGU `rlib` and
         // `staticlib` links always pull in the `.drectve` `/INCLUDE:` entries.
         #[cfg(not(miri))]
@@ -93,173 +93,158 @@ impl contract::Memory for Os {
             core::hint::black_box(&raw const PROCESS_DETACH);
             core::hint::black_box(&raw const CRT_INIT);
         }
-        if config.is_null() {
-            return;
-        }
-        // SAFETY: the caller keeps the nonnull `config` writable, and the
-        // system fills in the information structures it is given.
-        unsafe {
+        // SAFETY: `GetSystemInfo` fills in the `SYSTEM_INFO` structure.
+        let info = unsafe {
             let mut info = MaybeUninit::<sys::SYSTEM_INFO>::zeroed();
             sys::GetSystemInfo(info.as_mut_ptr());
-            let info = info.assume_init();
-            if info.dwPageSize > 0 {
-                (*config).page_size = info.dwPageSize as usize;
-            }
-            if info.dwAllocationGranularity > 0 {
-                (*config).alloc_granularity = info.dwAllocationGranularity as usize;
-            }
-            let highest = info.lpMaximumApplicationAddress as usize;
-            if highest > 0 {
-                (*config).virtual_address_bits = (usize::BITS - highest.leading_zeros()) as usize;
-            }
-            (*config).large_page_size = 0;
-            (*config).has_overcommit = false;
-            (*config).has_partial_free = false;
-            (*config).has_virtual_reserve = true;
-            (*config).has_transparent_huge_pages = false;
-        }
-    }
-
-    unsafe fn alloc(
-        size: usize,
-        try_alignment: usize,
-        commit: bool,
-        _allow_large: bool,
-        is_large: *mut bool,
-        is_zero: *mut bool,
-        addr: *mut *mut c_void,
-    ) -> c_int {
-        let flags = if commit {
-            sys::MEM_RESERVE | sys::MEM_COMMIT
-        } else {
-            sys::MEM_RESERVE
+            info.assume_init()
         };
-        // SAFETY: `VirtualAlloc` treats the address as a placement request;
-        // the caller keeps the nonnull out-pointers writable.
-        unsafe {
-            let mut p = ptr::null_mut();
-            if try_alignment > 1 {
-                let hint = _mi_os_get_aligned_hint(try_alignment, size);
-                if !hint.is_null() {
-                    p = sys::VirtualAlloc(hint, size, flags, sys::PAGE_READWRITE);
-                }
-            }
-            if p.is_null() {
-                p = sys::VirtualAlloc(ptr::null_mut(), size, flags, sys::PAGE_READWRITE);
-            }
-            if !is_large.is_null() {
-                *is_large = false;
-            }
-            if !is_zero.is_null() {
-                *is_zero = true;
-            }
-            if !addr.is_null() {
-                *addr = p;
-            }
-            if p.is_null() { last_error() } else { 0 }
+        if info.dwPageSize > 0 {
+            config.page_size = info.dwPageSize as usize;
         }
+        if info.dwAllocationGranularity > 0 {
+            config.alloc_granularity = info.dwAllocationGranularity as usize;
+        }
+        let highest = info.lpMaximumApplicationAddress as usize;
+        if highest > 0 {
+            config.virtual_address_bits = (usize::BITS - highest.leading_zeros()) as usize;
+        }
+        config.large_page_size = 0;
+        config.has_overcommit = false;
+        config.has_partial_free = false;
+        config.has_virtual_reserve = true;
+        config.has_transparent_huge_pages = false;
     }
 
-    unsafe fn free(addr: *mut c_void, _size: usize) -> c_int {
+    unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+        let size = req.size.get();
+        let flags = match req.commit {
+            crate::pal::CommitMode::Commit => sys::MEM_RESERVE | sys::MEM_COMMIT,
+            crate::pal::CommitMode::ReserveOnly => sys::MEM_RESERVE,
+        };
+        // SAFETY: `VirtualAlloc` treats the address as a placement request.
+        let mut p = ptr::null_mut();
+        if let Some(hint) = req.hint {
+            p = unsafe {
+                sys::VirtualAlloc(
+                    hint.as_ptr().cast::<c_void>(),
+                    size,
+                    flags,
+                    sys::PAGE_READWRITE,
+                )
+            };
+        }
+        if p.is_null() {
+            p = unsafe { sys::VirtualAlloc(ptr::null_mut(), size, flags, sys::PAGE_READWRITE) };
+        }
+        let ptr = NonNull::new(p.cast::<u8>()).ok_or_else(last_error)?;
+        Ok(OsAlloc {
+            ptr,
+            is_large: false,
+            is_zero: true,
+        })
+    }
+
+    unsafe fn free(addr: NonNull<u8>, _size: usize) -> Result<(), OsError> {
         let _preserve = PreserveLastError::enter();
+        let raw = addr.as_ptr().cast::<c_void>();
         // SAFETY: `addr` is, or lies just inside, a region `alloc` reserved.
-        unsafe {
-            if sys::VirtualFree(addr, 0, sys::MEM_RELEASE) != 0 {
-                return 0;
-            }
-            let mut error = last_error();
-            if error == sys::ERROR_INVALID_ADDRESS as c_int {
-                // The OS layer's aligned fallback can hand back a pointer just
-                // inside the reserved region; release the region from its base.
-                let mut info = MaybeUninit::<sys::MEMORY_BASIC_INFORMATION>::zeroed();
-                if sys::VirtualQuery(
-                    addr,
+        if win32_ok(unsafe { sys::VirtualFree(raw, 0, sys::MEM_RELEASE) }).is_ok() {
+            return Ok(());
+        }
+        let err = last_error();
+        if err.code() == sys::ERROR_INVALID_ADDRESS as c_int {
+            // The OS layer's aligned fallback can hand back a pointer just
+            // inside the reserved region; release the region from its base.
+            let mut info = MaybeUninit::<sys::MEMORY_BASIC_INFORMATION>::zeroed();
+            if unsafe {
+                sys::VirtualQuery(
+                    raw,
                     info.as_mut_ptr(),
                     size_of::<sys::MEMORY_BASIC_INFORMATION>(),
-                ) != 0
+                )
+            } != 0
+            {
+                let base = unsafe { info.assume_init() }.AllocationBase;
+                if !base.is_null()
+                    && base < raw
+                    && (raw as usize) - (base as usize) < 4 * MI_MiB
                 {
-                    let base = info.assume_init().AllocationBase;
-                    if !base.is_null()
-                        && base < addr
-                        && (addr as usize) - (base as usize) < 4 * MI_MiB
-                    {
-                        error = if sys::VirtualFree(base, 0, sys::MEM_RELEASE) != 0 {
-                            0
-                        } else {
-                            last_error()
-                        };
-                    }
+                    return win32_ok(unsafe { sys::VirtualFree(base, 0, sys::MEM_RELEASE) });
                 }
             }
-            error
         }
+        Err(err)
     }
 
-    unsafe fn commit(start: *mut c_void, size: usize, is_zero: *mut bool) -> c_int {
+    unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
         // SAFETY: the range lies in a region `alloc` reserved.
-        unsafe {
-            if !is_zero.is_null() {
-                // Committing pages that were already committed does not zero them.
-                *is_zero = false;
-            }
-            if sys::VirtualAlloc(start, size, sys::MEM_COMMIT, sys::PAGE_READWRITE).is_null() {
-                last_error()
-            } else {
-                0
-            }
+        let p = unsafe {
+            sys::VirtualAlloc(
+                start.as_ptr().cast::<c_void>(),
+                size,
+                sys::MEM_COMMIT,
+                sys::PAGE_READWRITE,
+            )
+        };
+        if p.is_null() {
+            Err(last_error())
+        } else {
+            // Committing pages that were already committed does not zero them.
+            Ok(CommitOutcome { is_zero: false })
         }
     }
 
-    unsafe fn decommit(start: *mut c_void, size: usize, needs_recommit: *mut bool) -> c_int {
+    unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
         if size == 0 {
-            if !needs_recommit.is_null() {
-                // SAFETY: the caller keeps the nonnull `needs_recommit` writable.
-                unsafe { *needs_recommit = false };
-            }
-            return 0;
+            return Ok(DecommitOutcome {
+                needs_recommit: false,
+            });
         }
         let _preserve = PreserveLastError::enter();
         // SAFETY: the range lies in a region `alloc` reserved.
-        unsafe {
-            if sys::VirtualFree(start, size, sys::MEM_DECOMMIT) != 0 {
-                if !needs_recommit.is_null() {
-                    *needs_recommit = true;
-                }
-                0
-            } else {
-                if !needs_recommit.is_null() {
-                    *needs_recommit = false;
-                }
-                last_error()
-            }
-        }
+        win32_ok(unsafe {
+            sys::VirtualFree(start.as_ptr().cast::<c_void>(), size, sys::MEM_DECOMMIT)
+        })
+        .map(|()| DecommitOutcome {
+            needs_recommit: true,
+        })
     }
 
-    unsafe fn reset(start: *mut c_void, size: usize) -> c_int {
+    unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsError> {
         let _preserve = PreserveLastError::enter();
         // SAFETY: the range is committed memory of a region `alloc` reserved.
-        let p = unsafe { sys::VirtualAlloc(start, size, sys::MEM_RESET, sys::PAGE_READWRITE) };
-        if p.is_null() { last_error() } else { 0 }
-    }
-
-    unsafe fn reuse(_start: *mut c_void, _size: usize) -> c_int {
-        0
-    }
-
-    unsafe fn protect(start: *mut c_void, size: usize, protect: bool) -> c_int {
-        let _preserve = PreserveLastError::enter();
-        let protection = if protect {
-            sys::PAGE_NOACCESS
+        let p = unsafe {
+            sys::VirtualAlloc(
+                start.as_ptr().cast::<c_void>(),
+                size,
+                sys::MEM_RESET,
+                sys::PAGE_READWRITE,
+            )
+        };
+        if p.is_null() {
+            Err(last_error())
         } else {
-            sys::PAGE_READWRITE
+            Ok(())
+        }
+    }
+
+    unsafe fn protect(start: NonNull<u8>, size: usize, access: PageAccess) -> Result<(), OsError> {
+        let _preserve = PreserveLastError::enter();
+        let protection = match access {
+            PageAccess::NoAccess => sys::PAGE_NOACCESS,
+            PageAccess::ReadWrite => sys::PAGE_READWRITE,
         };
         let mut previous = 0;
         // SAFETY: the range is committed memory of a region `alloc` reserved.
-        if unsafe { sys::VirtualProtect(start, size, protection, &raw mut previous) } != 0 {
-            0
-        } else {
-            last_error()
-        }
+        win32_ok(unsafe {
+            sys::VirtualProtect(
+                start.as_ptr().cast::<c_void>(),
+                size,
+                protection,
+                &raw mut previous,
+            )
+        })
     }
 }
 
@@ -267,15 +252,12 @@ impl contract::Threads for Os {
     // The loader's thread-detach callback below tears a thread down; there is
     // no per-thread hook to arm.
 
-    unsafe fn exit_hook_install() {
-        #[cfg(not(miri))]
-        tls::Tls::init_hot_slots();
-    }
+    unsafe fn exit_hook_install() {}
 
     #[cfg(not(miri))]
     unsafe fn exit_hook_remove() {}
 
-    unsafe fn exit_hook_arm(_theap: *mut mi_theap_t) {}
+    unsafe fn exit_hook_arm(_theap: Option<NonNull<mi_theap_t>>) {}
 
     fn yield_now() {
         // SAFETY: `SwitchToThread` has no preconditions.
@@ -289,20 +271,15 @@ impl contract::Threads for Os {
         }
         #[cfg(not(miri))]
         {
-            // SAFETY: the TEB is live for the calling thread and holds a pointer
-            // at this offset.
-            unsafe {
-                !sys::teb()
-                    .add(sys::TEB_THREAD_POOL_DATA)
-                    .cast::<*mut c_void>()
-                    .read()
-                    .is_null()
-            }
+            // SAFETY: the TEB is live for the calling thread.
+            !unsafe { sys::teb_thread_pool_data() }.is_null()
         }
     }
 }
 
 impl contract::Services for Os {
+    type IrqState = ();
+
     /// The system's generator can take loader and heap locks.
     const RANDOM_BUF_DURING_HEAP_INIT: bool = false;
 
@@ -347,38 +324,37 @@ impl contract::Services for Os {
         !IN_LOADER_LOCK.load(Ordering::Acquire)
     }
 
-    unsafe fn random_buf(buf: *mut c_void, buf_len: usize) -> bool {
+    fn random_buf(buf: &mut [u8]) -> bool {
         // Never invoke `BCryptGenRandom` while holding the PEB loader lock:
         // its first call dynamically loads `bcryptprimitives.dll`.
         if IN_LOADER_LOCK.load(Ordering::Acquire) {
             return false;
         }
-        let Ok(len) = u32::try_from(buf_len) else {
+        let Ok(len) = u32::try_from(buf.len()) else {
             return false;
         };
-        // SAFETY: the caller keeps `buf` writable for `buf_len` bytes.
+        // SAFETY: `buf` is writable for `len` bytes.
         unsafe {
             sys::BCryptGenRandom(
                 ptr::null_mut(),
-                buf.cast::<u8>(),
+                buf.as_mut_ptr(),
                 len,
                 sys::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
             ) >= 0
         }
     }
 
-    unsafe fn out_stderr(msg: *const c_char) {
-        if msg.is_null() {
+    fn write_stderr(bytes: &[u8]) {
+        if bytes.is_empty() {
             return;
         }
         let _preserve = PreserveLastError::enter();
-        // SAFETY: the caller passes a nul-terminated string.
+        // SAFETY: `bytes` is readable for `bytes.len()` bytes.
         unsafe {
             let handle = sys::GetStdHandle(sys::STD_ERROR_HANDLE);
             if handle.is_null() || handle == sys::INVALID_HANDLE_VALUE {
                 return;
             }
-            let bytes = CStr::from_ptr(msg).to_bytes();
             let mut offset = 0;
             while offset < bytes.len() {
                 let chunk = u32::try_from(bytes.len() - offset).unwrap_or(u32::MAX);
@@ -420,25 +396,28 @@ impl contract::Services for Os {
         }
     }
 
-    unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
+    fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
         #[cfg(miri)]
         {
-            let _ = (name, result, result_size);
-            false
+            let _ = (name, result);
+            None
         }
         #[cfg(not(miri))]
         {
-            if name.is_null() || result.is_null() || result_size == 0 {
-                return false;
+            let size = u32::try_from(result.len()).unwrap_or(u32::MAX);
+            if size == 0 {
+                return None;
             }
-            let size = u32::try_from(result_size).unwrap_or(u32::MAX);
             // SAFETY: `name` is nul-terminated and `result` is writable for
-            // `result_size` bytes.
-            unsafe {
-                *result = 0;
-                let len = sys::GetEnvironmentVariableA(name, result, size);
-                len > 0 && len < size
-            }
+            // `size` bytes.
+            let len = unsafe {
+                sys::GetEnvironmentVariableA(
+                    name.as_ptr(),
+                    result.as_mut_ptr().cast::<c_char>(),
+                    size,
+                )
+            };
+            (len > 0 && len < size).then_some(len as usize)
         }
     }
 
@@ -466,12 +445,8 @@ impl contract::Services for Os {
     }
 
     #[cfg(not(miri))]
-    unsafe fn process_info(pinfo: *mut mi_process_info_t) {
-        if pinfo.is_null() {
-            return;
-        }
-        // SAFETY: the caller keeps the nonnull `pinfo` writable; the system
-        // fills in the structures it is given.
+    fn process_info(pinfo: &mut mi_process_info_t) {
+        // SAFETY: the system fills in the structures it is given.
         unsafe {
             let process = sys::GetCurrentProcess();
             let mut creation = sys::FILETIME::default();
@@ -486,22 +461,28 @@ impl contract::Services for Os {
                 &raw mut user,
             ) != 0
             {
-                (*pinfo).utime = filetime_ms(user);
-                (*pinfo).stime = filetime_ms(kernel);
+                pinfo.utime = filetime_ms(user);
+                pinfo.stime = filetime_ms(kernel);
             }
             let mut counters = sys::PROCESS_MEMORY_COUNTERS {
                 cb: size_of::<sys::PROCESS_MEMORY_COUNTERS>() as u32,
                 ..Default::default()
             };
             if sys::K32GetProcessMemoryInfo(process, &raw mut counters, counters.cb) != 0 {
-                (*pinfo).current_rss = counters.WorkingSetSize;
-                (*pinfo).peak_rss = counters.PeakWorkingSetSize;
-                (*pinfo).current_commit = counters.PagefileUsage;
-                (*pinfo).peak_commit = counters.PeakPagefileUsage;
-                (*pinfo).page_faults = counters.PageFaultCount as usize;
+                pinfo.current_rss = counters.WorkingSetSize;
+                pinfo.peak_rss = counters.PeakWorkingSetSize;
+                pinfo.current_commit = counters.PagefileUsage;
+                pinfo.peak_commit = counters.PeakPagefileUsage;
+                pinfo.page_faults = counters.PageFaultCount as usize;
             }
         }
     }
+
+    #[inline(always)]
+    fn irq_enter() {}
+
+    #[inline(always)]
+    unsafe fn irq_exit(_state: ()) {}
 }
 
 /// Returns true if the PE image at `module` has `IMAGE_FILE_DLL` set.
@@ -518,27 +499,22 @@ unsafe fn module_is_dll(module: *const c_void) -> bool {
     // SAFETY: valid PE images start with `IMAGE_DOS_HEADER` (64 bytes), with
     // `e_magic` at 0 and `e_lfanew` at 0x3c.
     unsafe {
-        let dos_magic = u16::from_le_bytes([base.read(), base.add(1).read()]);
+        let dos_magic = base.cast::<u16>().read_unaligned().to_le();
         if dos_magic != sys::IMAGE_DOS_SIGNATURE {
             return false;
         }
-        let lfanew = i32::from_le_bytes([
-            base.add(0x3c).read(),
-            base.add(0x3d).read(),
-            base.add(0x3e).read(),
-            base.add(0x3f).read(),
-        ]);
+        let lfanew = base.add(0x3c).cast::<i32>().read_unaligned().to_le();
         if lfanew < 0 {
             return false;
         }
         let nt = base.add(lfanew as usize);
-        let nt_sig = u32::from_le_bytes([nt.read(), nt.add(1).read(), nt.add(2).read(), nt.add(3).read()]);
+        let nt_sig = nt.cast::<u32>().read_unaligned().to_le();
         if nt_sig != sys::IMAGE_NT_SIGNATURE {
             return false;
         }
         // `IMAGE_FILE_HEADER.Characteristics` sits 18 bytes past the 4-byte PE
         // signature (offset 22 from `IMAGE_NT_HEADERS`).
-        let characteristics = u16::from_le_bytes([nt.add(22).read(), nt.add(23).read()]);
+        let characteristics = nt.add(22).cast::<u16>().read_unaligned().to_le();
         (characteristics & sys::IMAGE_FILE_DLL) == sys::IMAGE_FILE_DLL
     }
 }

@@ -55,7 +55,7 @@ pub(crate) use crate::os::{
     _mi_os_good_alloc_size, _mi_os_has_overcommit, _mi_os_has_virtual_reserve,
     _mi_os_page_size_typed, _mi_os_purge, _mi_os_reuse, _mi_os_virtual_address_bits,
 };
-pub use crate::pal::{_mi_memcpy, _mi_memset};
+pub(crate) use crate::pal::{memcpy_fast, memset_fast};
 use crate::types::{mi_block_t, mi_heap_t, mi_page_queue_t, mi_page_t, mi_theap_t};
 pub use block_link::{
     mi_block_next, mi_block_nextx, mi_block_set_next, mi_is_in_same_page, mi_page_keys,
@@ -408,7 +408,7 @@ pub unsafe fn _mi_ptr_page(p: *const c_void) -> *mut mi_page_t {
         crate::internal::mi_assert_internal!(
             p.is_null() || crate::allocator::page_map::lookup::mi_is_in_heap_region(p)
         );
-        if MI_DEBUG != 0 || MI_SECURE != 0 || crate::prim::HAS_FOREIGN_POINTERS {
+        if MI_DEBUG != 0 || MI_SECURE != 0 || crate::pal::HAS_FOREIGN_POINTERS {
             _mi_checked_ptr_page(p)
         } else {
             _mi_unchecked_ptr_page(p)
@@ -557,7 +557,7 @@ pub(crate) const fn mi_committed_bytes_of_slices(
 #[inline]
 pub unsafe fn _mi_memset_aligned(dst: *mut c_void, val: i32, n: usize) {
     unsafe {
-        _mi_memset(dst, val, n);
+        memset_fast(dst.cast::<u8>(), val as u8, n);
     }
 }
 
@@ -566,7 +566,7 @@ pub unsafe fn _mi_memset_aligned(dst: *mut c_void, val: i32, n: usize) {
 #[inline]
 pub unsafe fn _mi_memzero(dst: *mut c_void, n: usize) {
     unsafe {
-        _mi_memset(dst, 0, n);
+        memset_fast(dst.cast::<u8>(), 0, n);
     }
 }
 

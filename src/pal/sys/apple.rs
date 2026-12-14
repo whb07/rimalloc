@@ -12,7 +12,7 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("src/pal/sys/apple.rs has no bindings for this architecture");
 
-pub(crate) type c_ulong = u64;
+pub(crate) use core::ffi::c_ulong;
 pub(crate) type ssize_t = isize;
 pub(crate) type pthread_key_t = c_ulong;
 
@@ -29,7 +29,7 @@ pub(crate) const PROT_WRITE: c_int = 0x02;
 pub(crate) const MAP_PRIVATE: c_int = 0x02;
 pub(crate) const MAP_ANONYMOUS: c_int = 0x1000;
 pub(crate) const MAP_NORESERVE: c_int = 0x0040;
-pub(crate) const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+pub(crate) const MAP_FAILED: *mut c_void = core::ptr::without_provenance_mut(usize::MAX);
 pub(crate) const MADV_DONTNEED: c_int = 4;
 pub(crate) const MADV_FREE: c_int = 5;
 pub(crate) const MADV_FREE_REUSABLE: c_int = 7;
@@ -43,6 +43,25 @@ pub(crate) const _SC_PAGESIZE: c_int = 29;
 pub(crate) const MACH_TASK_BASIC_INFO: c_int = 20;
 /// `sizeof(mach_task_basic_info) / sizeof(natural_t)`.
 pub(crate) const MACH_TASK_BASIC_INFO_COUNT: u32 = 12;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct time_value_t {
+    pub(crate) seconds: c_int,
+    pub(crate) microseconds: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct mach_task_basic_info {
+    pub(crate) virtual_size: u64,
+    pub(crate) resident_size: u64,
+    pub(crate) resident_size_max: u64,
+    pub(crate) user_time: time_value_t,
+    pub(crate) system_time: time_value_t,
+    pub(crate) policy: c_int,
+    pub(crate) suspend_count: c_int,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

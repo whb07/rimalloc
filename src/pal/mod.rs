@@ -1,20 +1,22 @@
-//! Platform abstraction layer: the only code that knows which operating system
-//! or CPU it is built for.
+//! Platform abstraction layer.
 //!
-//! One backend is selected here, once. The allocator core calls the functions
-//! and reads the constants below and contains no target predicates.
+//! One backend module is chosen at compile time for the target; the rest of the
+//! crate talks to it only through the traits in [`contract`]. The allocator
+//! core sits above this module and never tests a target OS or architecture.
 
-pub(crate) mod contract;
+mod contract;
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{CStr, c_int, c_void};
+use core::ptr::NonNull;
 
 use backend::Os;
-use contract::{Memory, Services, Threads, Tls};
-pub(crate) use contract::{RawLock, ThreadSlot, mi_os_mem_config_t};
-
+pub(crate) use contract::{
+    CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, Memory, OsAlloc, OsAllocRequest,
+    OsError, OsMemConfig, PageAccess, RawLock, Services, ThreadSlot, Threads, Tls,
+};
 #[cfg(mi_os_process)]
 use crate::types::mi_process_info_t;
-use crate::types::{mi_msecs_t, mi_theap_t, mi_threadid_t};
+use crate::types::{ThreadId, mi_msecs_t, mi_theap_t};
 
 /// Expands the items of the first arm whose predicate holds, like the unstable
 /// `core::cfg_select!`. Arms cannot overlap and the `_` arm catches the rest.
@@ -35,7 +37,11 @@ macro_rules! cfg_select {
     };
 }
 
+// Each arm names one target backend. Adding a target means adding a backend
+// module that implements the contract traits and a single arm here.
 cfg_select! {
+    // Checked first so `--cfg mi_pal="hooks"` can run the no-OS backend on a
+    // host target as well as on bare metal (`target_os = "none"`).
     any(mi_pal = "hooks", target_os = "none") => {
         #[path = "backend/hooks.rs"]
         mod backend;
@@ -73,21 +79,46 @@ cfg_select! {
         mod backend;
     }
     _ => {
-        compile_error!(
-            "rimalloc does not support this target: no platform backend claims it (see docs/platforms.md)"
-        );
+        compile_error!("rimalloc has no platform backend for this target");
     }
 }
 
-// The C ABI layer's bootstrap allocator maps memory before the allocator is up.
 #[cfg(all(
-    unix,
+    target_family = "unix",
     not(mi_pal = "hooks"),
     not(mi_c_malloc_fast),
     not(miri),
     any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
 ))]
-pub(crate) use backend::sys;
+pub(crate) unsafe fn bootstrap_mmap(size: usize) -> Option<NonNull<u8>> {
+    use backend::sys;
+    let base = unsafe {
+        sys::mmap(
+            core::ptr::null_mut(),
+            size,
+            sys::PROT_READ | sys::PROT_WRITE,
+            sys::MAP_PRIVATE | sys::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if base.is_null() || base == sys::MAP_FAILED {
+        None
+    } else {
+        NonNull::new(base.cast::<u8>())
+    }
+}
+
+#[cfg(all(
+    target_family = "unix",
+    not(mi_pal = "hooks"),
+    not(mi_c_malloc_fast),
+    not(miri),
+    any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
+))]
+pub(crate) unsafe fn bootstrap_munmap(addr: NonNull<u8>, size: usize) {
+    let _ = unsafe { backend::sys::munmap(addr.as_ptr().cast::<c_void>(), size) };
+}
 
 cfg_select! {
     // The x86-64 copy is written with SSE2, which kernel targets leave off.
@@ -101,8 +132,9 @@ cfg_select! {
     }
 }
 
-pub use arch::{_mi_memcpy, _mi_memset};
-pub(crate) use arch::{cpu_init, static_addr, table_or_inline_element};
+pub(crate) use arch::{cpu_init, memcpy_fast, memset_fast, static_addr, table_or_inline_element};
+#[cfg(mi_c_malloc_fast)]
+pub(crate) use arch::CPU_STOSB_MAX;
 
 /// Highest virtual address bits of a user-space pointer: x86-64 canonical
 /// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).
@@ -133,16 +165,19 @@ macro_rules! elf_hidden_static {
     };
 }
 pub(crate) use elf_hidden_static;
-#[cfg(mi_c_malloc_fast)]
-pub(crate) use arch::_mi_cpu_stosb_max;
+
 pub(crate) use backend::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW, Lock};
 
-/// RAII guard for short local IRQ-critical bitmap handoffs; compiles down to a
-/// zero-instruction no-op on every hosted OS backend.
-pub(crate) struct IrqGuard(usize);
+/// RAII guard for short local IRQ-critical bitmap handoffs; zero-sized no-op
+/// on every hosted OS backend.
+pub(crate) struct IrqGuard(<Os as Services>::IrqState);
+
+#[cfg(not(any(mi_pal = "hooks", target_os = "none")))]
+const _: () = assert!(size_of::<IrqGuard>() == 0);
 
 impl IrqGuard {
     #[inline(always)]
+    #[allow(clippy::unit_arg)]
     pub(crate) fn enter() -> Self {
         Self(<Os as Services>::irq_enter())
     }
@@ -150,6 +185,7 @@ impl IrqGuard {
 
 impl Drop for IrqGuard {
     #[inline(always)]
+    #[allow(clippy::unit_arg)]
     fn drop(&mut self) {
         // SAFETY: `self.0` was returned by `irq_enter` on this thread/CPU.
         unsafe { <Os as Services>::irq_exit(self.0) };
@@ -179,19 +215,25 @@ pub(crate) fn tls_slot_exists<const SLOT: usize>() -> bool {
     <backend::Tls as Tls>::slot_exists::<SLOT>()
 }
 
+/// See [`Tls::process_init`].
+#[inline(always)]
+pub(crate) fn tls_process_init() {
+    <backend::Tls as Tls>::process_init();
+}
+
 /// See [`Tls::process_done`].
 #[cfg(mi_os_process)]
 pub(crate) fn tls_process_done() {
     <backend::Tls as Tls>::process_done();
 }
 
-/// The calling thread's id; see [`Tls::thread_id`].
+/// The calling thread's validated id; see [`Tls::thread_id`].
 #[inline(always)]
-pub(crate) fn _mi_prim_thread_id() -> mi_threadid_t {
+pub(crate) fn thread_id() -> ThreadId {
     <backend::Tls as Tls>::thread_id()
 }
 
-// Memory: allocator-internal primitive wrappers over the selected backend.
+// Memory operations.
 
 /// See [`Memory::os_alloc_available`].
 #[inline(always)]
@@ -211,104 +253,73 @@ pub(crate) fn address_span() -> usize {
     <Os as Memory>::address_span()
 }
 
-/// # Safety
-///
-/// `config`, when non-null, must point to writable configuration storage.
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_mem_init(config: *mut mi_os_mem_config_t) {
-    unsafe { <Os as Memory>::mem_init(config) }
+pub(crate) fn mem_init(config: &mut OsMemConfig, allow_thp: bool) {
+    <Os as Memory>::mem_init(config, allow_thp);
+}
+
+#[inline(always)]
+pub(crate) unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
+    unsafe { <Os as Memory>::alloc(req) }
 }
 
 /// # Safety
 ///
-/// `is_large`, `is_zero` and `addr`, when non-null, must be writable for the
-/// duration of the call.
+/// `addr..addr + size` must be a range [`alloc`] returned.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn _mi_prim_alloc(
-    size: usize,
-    try_alignment: usize,
-    commit: bool,
-    allow_large: bool,
-    is_large: *mut bool,
-    is_zero: *mut bool,
-    addr: *mut *mut c_void,
-) -> c_int {
-    unsafe {
-        <Os as Memory>::alloc(
-            size,
-            try_alignment,
-            commit,
-            allow_large,
-            is_large,
-            is_zero,
-            addr,
-        )
-    }
-}
-
-/// # Safety
-///
-/// `addr..addr + size` must be a range `_mi_prim_alloc` returned.
-#[inline(always)]
-pub(crate) unsafe fn _mi_prim_free(addr: *mut c_void, size: usize) -> c_int {
+pub(crate) unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
     unsafe { <Os as Memory>::free(addr, size) }
 }
 
 /// # Safety
 ///
-/// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
-/// `is_zero`, when non-null, must be writable.
+/// `start..start + size` must lie in a range [`alloc`] returned.
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_commit(
-    start: *mut c_void,
-    size: usize,
-    is_zero: *mut bool,
-) -> c_int {
-    unsafe { <Os as Memory>::commit(start, size, is_zero) }
+pub(crate) unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
+    unsafe { <Os as Memory>::commit(start, size) }
 }
 
 /// # Safety
 ///
-/// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
-/// `needs_recommit`, when non-null, must be writable.
+/// `start..start + size` must lie in a range [`alloc`] returned.
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_decommit(
-    start: *mut c_void,
+pub(crate) unsafe fn decommit(
+    start: NonNull<u8>,
     size: usize,
-    needs_recommit: *mut bool,
-) -> c_int {
-    unsafe { <Os as Memory>::decommit(start, size, needs_recommit) }
+) -> Result<DecommitOutcome, OsError> {
+    unsafe { <Os as Memory>::decommit(start, size) }
 }
 
 /// # Safety
 ///
-/// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
+/// `start..start + size` must lie in a range [`alloc`] returned.
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_reset(start: *mut c_void, size: usize) -> c_int {
+pub(crate) unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsError> {
     unsafe { <Os as Memory>::reset(start, size) }
 }
 
 /// # Safety
 ///
-/// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
+/// `start..start + size` must lie in a range [`alloc`] returned.
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_reuse(start: *mut c_void, size: usize) -> c_int {
+pub(crate) unsafe fn reuse(start: NonNull<u8>, size: usize) -> Result<(), OsError> {
     unsafe { <Os as Memory>::reuse(start, size) }
 }
 
 /// # Safety
 ///
-/// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
+/// `start..start + size` must lie in a range [`alloc`] returned.
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_protect(
-    start: *mut c_void,
+pub(crate) unsafe fn protect(
+    start: NonNull<u8>,
     size: usize,
-    protect: bool,
-) -> c_int {
-    unsafe { <Os as Memory>::protect(start, size, protect) }
+    access: PageAccess,
+) -> Result<(), OsError> {
+    unsafe { <Os as Memory>::protect(start, size, access) }
 }
 
+/// See [`Memory::SUPPORTS_ALIGNED_HINT`].
+pub(crate) const SUPPORTS_ALIGNED_HINT: bool = <Os as Memory>::SUPPORTS_ALIGNED_HINT;
 /// See [`Memory::TRANSPARENT_HUGE_PAGES`].
 pub(crate) const HAS_TRANSPARENT_HUGE_PAGES: bool = <Os as Memory>::TRANSPARENT_HUGE_PAGES;
 /// See [`Memory::ADDRESS_BASE`].
@@ -343,8 +354,8 @@ pub(crate) const RANDOM_BUF_DURING_HEAP_INIT: bool = <Os as Services>::RANDOM_BU
 ///
 /// `addr..addr + size` must be memory this allocator manages.
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_thp_enable(addr: *mut c_void, size: usize) {
-    unsafe { <Os as Memory>::thp_enable(addr, size) }
+pub(crate) unsafe fn thp_enable(addr: NonNull<u8>, size: usize, allow_thp: bool) {
+    unsafe { <Os as Memory>::thp_enable(addr, size, allow_thp) }
 }
 
 // Threads.
@@ -353,7 +364,7 @@ pub(crate) unsafe fn _mi_prim_thp_enable(addr: *mut c_void, size: usize) {
 ///
 /// Must be called once, during process initialization.
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_thread_init_auto_done() {
+pub(crate) unsafe fn thread_exit_hook_install() {
     unsafe { <Os as Threads>::exit_hook_install() }
 }
 
@@ -362,26 +373,26 @@ pub(crate) unsafe fn _mi_prim_thread_init_auto_done() {
 /// Must be called during process teardown.
 #[cfg(mi_os_process)]
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_thread_done_auto_done() {
+pub(crate) unsafe fn thread_exit_hook_remove() {
     unsafe { <Os as Threads>::exit_hook_remove() }
 }
 
 /// # Safety
 ///
-/// `theap` must be null or a thread heap that stays live until the calling
-/// thread exits or associates another.
+/// `theap`, when `Some`, must stay live until the calling thread exits or arms
+/// another heap.
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_thread_associate_default_theap(theap: *mut mi_theap_t) {
+pub(crate) unsafe fn thread_exit_hook_arm(theap: Option<NonNull<mi_theap_t>>) {
     unsafe { <Os as Threads>::exit_hook_arm(theap) }
 }
 
 #[inline(always)]
-pub(crate) fn _mi_prim_thread_is_in_threadpool() -> bool {
+pub(crate) fn thread_is_in_threadpool() -> bool {
     <Os as Threads>::is_in_threadpool()
 }
 
 #[inline(always)]
-pub(crate) fn _mi_prim_thread_yield() {
+pub(crate) fn thread_yield() {
     <Os as Threads>::yield_now();
 }
 
@@ -401,7 +412,7 @@ pub(crate) fn clock_now_ms() -> Option<mi_msecs_t> {
 
 /// Milliseconds on a monotonic clock; zero without one.
 #[inline(always)]
-pub(crate) fn _mi_prim_clock_now() -> mi_msecs_t {
+pub(crate) fn clock_now() -> mi_msecs_t {
     clock_now_ms().unwrap_or(0)
 }
 
@@ -411,70 +422,53 @@ pub(crate) fn random_buf_ready() -> bool {
     <Os as Services>::random_buf_ready()
 }
 
-/// # Safety
-///
-/// `buf` must be writable for `buf_len` bytes.
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_random_buf(buf: *mut c_void, buf_len: usize) -> bool {
-    unsafe { <Os as Services>::random_buf(buf, buf_len) }
-}
-
-/// # Safety
-///
-/// `msg` must be null or point to a nul-terminated C string.
-#[inline(always)]
-pub(crate) unsafe fn _mi_prim_out_stderr(msg: *const c_char) {
-    unsafe { <Os as Services>::out_stderr(msg) }
-}
-
-/// # Safety
-///
-/// `name` must be null or point to a nul-terminated C string. `result` must be
-/// writable for `result_size` bytes.
-#[inline(always)]
-pub(crate) unsafe fn _mi_prim_getenv(
-    name: *const c_char,
-    result: *mut c_char,
-    result_size: usize,
-) -> bool {
-    unsafe { <Os as Services>::getenv(name, result, result_size) }
+pub(crate) fn random_buf(buf: &mut [u8]) -> bool {
+    <Os as Services>::random_buf(buf)
 }
 
 #[inline(always)]
-pub(crate) fn _mi_prim_numa_node() -> usize {
+pub(crate) fn write_stderr(msg: &[u8]) {
+    <Os as Services>::write_stderr(msg);
+}
+
+#[inline(always)]
+pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
+    <Os as Services>::getenv(name, result)
+}
+
+#[inline(always)]
+pub(crate) fn numa_node() -> usize {
     <Os as Services>::numa_node()
 }
 
 #[inline(always)]
-pub(crate) fn _mi_prim_numa_node_count() -> usize {
+pub(crate) fn numa_node_count() -> usize {
     <Os as Services>::numa_node_count()
 }
 
-/// # Safety
-///
-/// `pinfo`, when non-null, must point to writable process-info storage.
 #[cfg(mi_os_process)]
 #[inline(always)]
-pub(crate) unsafe fn _mi_prim_process_info(pinfo: *mut mi_process_info_t) {
-    unsafe { <Os as Services>::process_info(pinfo) }
+pub(crate) fn process_info(pinfo: &mut mi_process_info_t) {
+    <Os as Services>::process_info(pinfo);
 }
 
 /// Reads the calling thread's `errno`, where there is one (`0` otherwise).
 #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
 #[inline(always)]
-pub(crate) fn mi_get_errno() -> c_int {
+pub(crate) fn get_errno() -> c_int {
     <Os as Services>::get_errno()
 }
 
 /// Publishes `err` to the calling thread's `errno`, where there is one.
 #[inline(always)]
-pub(crate) fn mi_set_errno(err: c_int) {
+pub(crate) fn set_errno(err: c_int) {
     <Os as Services>::set_errno(err);
 }
 
 /// See [`Services::register_fork_handlers`]. Miri has no `fork`.
 #[inline(always)]
-pub(crate) fn _mi_prim_register_fork_handlers(
+pub(crate) fn register_fork_handlers(
     prepare: extern "C" fn(),
     parent: extern "C" fn(),
     child: extern "C" fn(),

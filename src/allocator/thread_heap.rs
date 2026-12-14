@@ -18,7 +18,7 @@ use crate::core_types::{
     PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr};
 use crate::internal::memid::mi_memid_t;
 use crate::internal::{
-    _mi_arenas_free, _mi_deferred_free, _mi_memcpy,
+    _mi_arenas_free, _mi_deferred_free, memcpy_fast,
     _mi_meta_free, _mi_meta_zalloc, _mi_subproc, _mi_theap_guarded_init, _mi_theap_heap,
     _mi_theap_options_init, mi_page_all_free,
     mi_theap_is_initialized};
@@ -469,9 +469,9 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
     // and establish the initial owner/refcount fields in the original order.
     unsafe {
         let memid = (*theap_raw).memid;
-        _mi_memcpy(
-            theap_raw.cast(),
-            __mi_theap_empty().cast_const().cast(),
+        memcpy_fast(
+            theap_raw.cast::<u8>(),
+            __mi_theap_empty().cast_const().cast::<u8>(),
             size_of::<mi_theap_t>(),
         );
         (*theap_raw).memid = memid;
@@ -517,7 +517,7 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
                 ptr::addr_of_mut!((*tld_theaps_head.as_ptr()).random),
                 ptr::addr_of_mut!((*theap_raw).random),
             );
-        } else if crate::prim::RANDOM_BUF_DURING_HEAP_INIT {
+        } else if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
             _mi_random_init(ptr::addr_of_mut!((*theap_raw).random));
         } else {
             crate::internal::_mi_random_init_weak(ptr::addr_of_mut!((*theap_raw).random));

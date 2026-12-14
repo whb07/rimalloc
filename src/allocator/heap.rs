@@ -25,7 +25,7 @@ use crate::core_types::{Errno, HeapPtr, OwnedHeap, SubprocPtr};
 use crate::internal::{__mi_stat_counter_increase_mt, _mi_is_heap_main};
 use crate::allocator::alloc::mi_heap_zalloc;
 use crate::allocator::free::mi_free;
-use crate::prim::{_mi_prim_thread_yield};
+use crate::pal;
 use crate::types::{mi_heap_t, mi_theap_t};
 
 /// # Safety
@@ -142,7 +142,7 @@ unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
         }
         // SAFETY: allocator process initialization is complete; the primitive
         // yield retains and dereferences none of the heap/list pointers.
-        _mi_prim_thread_yield();
+        pal::thread_yield();
     }
 }
 

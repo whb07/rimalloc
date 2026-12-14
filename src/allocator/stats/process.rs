@@ -1,10 +1,10 @@
 //! Process timing and operating-system information collection.
 
-use crate::prim::_mi_prim_clock_now;
+use crate::pal;
 
 #[inline(never)]
 pub(crate) extern "C" fn _mi_clock_now() -> i64 {
-    _mi_prim_clock_now()
+    pal::clock_now()
 }
 
 #[cfg(mi_os_process)]
@@ -12,7 +12,7 @@ mod hosted {
     use core::sync::atomic::{AtomicI64, Ordering};
 
     use crate::allocator::init::_mi_subproc;
-    use crate::prim::_mi_prim_process_info;
+    use crate::pal;
     use crate::types::mi_process_info_t;
 
     use super::_mi_clock_now;
@@ -85,9 +85,7 @@ mod hosted {
         }
         pinfo.current_rss = pinfo.current_commit;
         pinfo.peak_rss = pinfo.peak_commit;
-        unsafe {
-            _mi_prim_process_info(&mut pinfo);
-        }
+        pal::process_info(&mut pinfo);
         ProcessInfo {
             elapsed_msecs: clamp_msecs_to_size(pinfo.elapsed),
             user_msecs: clamp_msecs_to_size(pinfo.utime),

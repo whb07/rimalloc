@@ -17,7 +17,7 @@ mod lazy_key;
 use lazy_key::LazyKey;
 
 use crate::pal::contract::{self, ThreadSlot};
-use crate::types::mi_threadid_t;
+use crate::types::ThreadId;
 
 const TSD_SLOT_PTHREAD_SELF: usize = 0;
 const TSD_SLOT_THEAP_DEFAULT: usize = 108;
@@ -139,7 +139,10 @@ impl contract::Tls for Tls {
 
     /// The thread's `pthread_t`, which TSD entry 0 holds.
     #[inline(always)]
-    fn thread_id() -> mi_threadid_t {
-        tsd_get::<TSD_SLOT_PTHREAD_SELF>() as mi_threadid_t
+    fn thread_id() -> ThreadId {
+        let tid = tsd_get::<TSD_SLOT_PTHREAD_SELF>() as usize;
+        // SAFETY: Darwin's `pthread_t` pointer in TSD slot 0 is non-null and
+        // pointer-aligned (>= 8), so it exceeds 1 with its low two bits clear.
+        unsafe { ThreadId::new_unchecked(tid) }
     }
 }

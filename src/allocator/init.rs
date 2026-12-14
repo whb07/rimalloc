@@ -510,7 +510,7 @@ unsafe fn mi_process_init_inner() {
             #[cfg(mi_os_process)]
             crate::allocator::stats::_mi_stats_init();
             crate::os::_mi_os_init();
-            if !crate::prim::os_alloc_available() {
+            if !crate::pal::os_alloc_available() {
                 // Nothing to ask for memory: serve only from what was donated.
                 crate::allocator::options::mi_option_enable(
                     mi_option_t::mi_option_disallow_os_alloc,
@@ -519,10 +519,11 @@ unsafe fn mi_process_init_inner() {
             mi_heap_main_init();
             // With no page allocator the page map is carved from the first
             // donated region, when one arrives.
-            if crate::prim::os_alloc_available() {
+            if crate::pal::os_alloc_available() {
                 let _ = crate::allocator::page_map::_mi_page_map_init();
             }
-            crate::prim::_mi_prim_thread_init_auto_done();
+            crate::pal::tls_process_init();
+            crate::pal::thread_exit_hook_install();
             // `thread::init_default()` assigns the static `theap_main` when this
             // thread owns `tld_main`, or allocates an ordinary TLD/theap if
             // another thread claimed `mi_heap_main_init()` first.
@@ -575,7 +576,7 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
     if cfg!(not(mi_osx_interpose)) {
         static FORK_HANDLERS_REGISTERED: AtomicBool = AtomicBool::new(false);
         if !FORK_HANDLERS_REGISTERED.swap(true, Ordering::AcqRel) {
-            crate::prim::_mi_prim_register_fork_handlers(
+            crate::pal::register_fork_handlers(
                 crate::atomic::_mi_fork_prepare,
                 crate::atomic::_mi_fork_reopen,
                 crate::atomic::_mi_fork_reopen,
@@ -650,7 +651,7 @@ pub unsafe extern "C" fn mi_process_done() {
         let destroy_on_exit = mi_option_is_enabled(mi_option_t::mi_option_destroy_on_exit);
         crate::allocator::threadlocal::_mi_thread_locals_done();
         if destroy_on_exit {
-            crate::prim::_mi_prim_thread_done_auto_done();
+            crate::pal::thread_exit_hook_remove();
             subproc::unsafe_destroy_all();
         }
         // Destroying the heaps folds their counters into the static main

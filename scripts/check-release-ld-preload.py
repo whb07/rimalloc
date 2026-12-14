@@ -107,20 +107,11 @@ int main(void) {
     return source
 
 
-def compile_probe(cc: str, source: pathlib.Path) -> pathlib.Path:
-    binary = source.parent / "ld_preload_probe"
+def compile_probe(cc: str, source: pathlib.Path, *, cxx_runtime: bool) -> pathlib.Path:
+    binary = source.parent / ("ld_preload_probe_cxx" if cxx_runtime else "ld_preload_probe")
+    runtime = ["-Wl,--no-as-needed", "-lstdc++", "-Wl,--as-needed"] if cxx_runtime else []
     subprocess.run(
-        [
-            cc,
-            "-std=c11",
-            str(source),
-            "-Wl,--no-as-needed",
-            "-lstdc++",
-            "-Wl,--as-needed",
-            "-ldl",
-            "-o",
-            str(binary),
-        ],
+        [cc, "-std=c11", str(source), *runtime, "-ldl", "-o", str(binary)],
         cwd=source.parent,
         check=True,
     )
@@ -146,9 +137,14 @@ def main() -> int:
         staged = tmp_dir / RELEASE_DIR.name
         shutil.copytree(RELEASE_DIR, staged, ignore=shutil.ignore_patterns("build"))
         library = artifact_path(data, staged, "interpose-cdylib")
-        binary = compile_probe(cc, write_probe(tmp_dir / "probe"))
-
-        subprocess.run([str(binary)], cwd=binary.parent, env=preload_env(library, stats=False), check=True)
+        source = write_probe(tmp_dir / "probe")
+        # The library must load into a process that has no C++ runtime as
+        # well as into one that does.
+        for cxx_runtime in (False, True):
+            binary = compile_probe(cc, source, cxx_runtime=cxx_runtime)
+            subprocess.run(
+                [str(binary)], cwd=binary.parent, env=preload_env(library, stats=False), check=True
+            )
         stats_run = subprocess.run(
             [str(binary)],
             cwd=binary.parent,

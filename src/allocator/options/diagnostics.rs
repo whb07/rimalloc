@@ -1,12 +1,12 @@
 //! Bounded diagnostic formatting and callback registration/invocation.
 
 use core::cell::UnsafeCell;
-use core::ffi::{CStr, c_char, c_long, c_void};
+use core::ffi::{CStr, c_char, c_long};
 use core::fmt;
 use core::fmt::Write as _;
 use core::ptr;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 use crate::allocator::init::{_mi_is_main_thread, _mi_preloading, _mi_thread_id};
 use crate::internal::MI_DEBUG;
@@ -14,8 +14,8 @@ use crate::internal::atomic::{mi_lock_acquire, mi_lock_release, mi_lock_s, mi_lo
 use crate::internal::cstr::_mi_strnlen;
 use crate::pal::{self, ThreadSlot};
 use crate::prim::_mi_prim_out_stderr;
-use crate::types::{Errno, OutputCallback, OutputCallbackArg};
-use crate::types::{MI_MALLOC_VERSION, mi_output_fun};
+use crate::types::{Errno};
+use crate::types::{MI_MALLOC_VERSION};
 
 use super::{mi_option_t, storage};
 
@@ -30,7 +30,9 @@ static out_buf: DelayedOutputBuffer =
     DelayedOutputBuffer(UnsafeCell::new([0; MI_MAX_DELAY_OUTPUT + 1]));
 static out_len: AtomicUsize = AtomicUsize::new(0);
 static mut out_buf_lock: mi_lock_t = mi_lock_s::new();
-static mi_out_default: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+/// Whether messages go to the platform's diagnostic output. Until then they
+/// are kept in `out_buf`.
+static out_to_stderr: AtomicBool = AtomicBool::new(false);
 static mi_max_error_count: AtomicIsize = AtomicIsize::new(16);
 static mi_max_warning_count: AtomicIsize = AtomicIsize::new(16);
 static error_count: AtomicUsize = AtomicUsize::new(0);
@@ -44,23 +46,7 @@ fn option_is_enabled(option: mi_option_t) -> bool {
     storage::option_is_enabled(option)
 }
 
-#[inline]
-fn mi_output_is_c_file(out: mi_output_fun) -> bool {
-    pal::is_stdio_stream(OutputCallback::new(Some(out)).storage_ptr())
-}
-
-// SAFETY: stderr output validates C strings before forwarding to the primitive backend.
-unsafe extern "C" fn mi_out_stderr(msg: *const c_char, arg: *mut c_void) {
-    let _ = arg;
-    // SAFETY: stderr output validates C strings before forwarding to the primitive backend.
-    if !msg.is_null() && unsafe { *msg } != 0 {
-        // SAFETY: stderr output validates C strings before forwarding to the primitive backend.
-        unsafe { _mi_prim_out_stderr(msg) };
-    }
-}
-
-unsafe extern "C" fn mi_out_buf(msg: *const c_char, arg: *mut c_void) {
-    let _ = arg;
+unsafe fn mi_out_buf(msg: *const c_char) {
     if msg.is_null() || out_len.load(Ordering::Acquire) >= MI_MAX_DELAY_OUTPUT {
         return;
     }
@@ -85,23 +71,31 @@ unsafe extern "C" fn mi_out_buf(msg: *const c_char, arg: *mut c_void) {
     unsafe { mi_lock_release(addr_of_mut!(out_buf_lock)) };
 }
 
-fn mi_out_buf_flush(out: OutputCallback) {
-    // Intentionally holds the output buffer lock while invoking `out`, matching
-    // the existing delayed-output flush semantics.
+/// Writes the delayed messages to the platform's diagnostic output, and every
+/// message after them directly.
+fn mi_out_buf_flush() {
     unsafe { mi_lock_acquire(addr_of_mut!(out_buf_lock)) };
     let count = out_len
         .fetch_add(MI_MAX_DELAY_OUTPUT, Ordering::AcqRel)
         .min(MI_MAX_DELAY_OUTPUT);
     let buf = unsafe { &mut *out_buf.0.get() };
     buf[count] = 0;
-    unsafe { out.invoke(buf.as_ptr().cast::<c_char>(), OutputCallbackArg::null()) };
+    unsafe { mi_out_stderr(buf.as_ptr().cast::<c_char>()) };
     unsafe { mi_lock_release(addr_of_mut!(out_buf_lock)) };
 }
 
-fn mi_out_get_default() -> OutputCallback {
-    let callback =
-        unsafe { OutputCallback::from_storage_ptr(mi_out_default.load(Ordering::Acquire)) };
-    OutputCallback::new(callback.raw().or(Some(mi_out_buf)))
+unsafe fn mi_out_stderr(msg: *const c_char) {
+    if !msg.is_null() && unsafe { *msg } != 0 {
+        unsafe { _mi_prim_out_stderr(msg) };
+    }
+}
+
+unsafe fn mi_out(msg: *const c_char) {
+    if out_to_stderr.load(Ordering::Acquire) {
+        unsafe { mi_out_stderr(msg) };
+    } else {
+        unsafe { mi_out_buf(msg) };
+    }
 }
 
 #[inline(never)]
@@ -140,42 +134,29 @@ fn mi_recurse_exit() {
 ///
 /// `prefix` and `message`, when non-null, must point to valid nul-terminated
 /// C strings. If `out` is supplied, it must be callable with `arg`.
+/// Writes `prefix`, if any, and `message` as one diagnostic message.
+///
+/// # Safety
+/// `prefix` must be null or a nul-terminated string, and `message` a
+/// nul-terminated string.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_fputs(
-    out: Option<mi_output_fun>,
-    arg: *mut c_void,
-    prefix: *const c_char,
-    message: *const c_char,
-) {
-    let use_default = match out {
-        None => true,
-        Some(out) => mi_output_is_c_file(out),
-    };
-    if use_default {
-        if !mi_recurse_enter() {
-            return;
-        }
-        let default_out = mi_out_get_default();
-        let default_arg = OutputCallbackArg::null();
-        if !prefix.is_null() {
-            unsafe { default_out.invoke(prefix, default_arg) };
-        }
-        unsafe { default_out.invoke(message, default_arg) };
-        mi_recurse_exit();
-    } else if let Some(out) = out {
-        let out = OutputCallback::new(Some(out));
-        let arg = OutputCallbackArg::from_raw(arg);
-        if !prefix.is_null() {
-            unsafe { out.invoke(prefix, arg) };
-        }
-        unsafe { out.invoke(message, arg) };
+pub(crate) unsafe fn _mi_fputs(prefix: *const c_char, message: *const c_char) {
+    if !mi_recurse_enter() {
+        return;
     }
+    unsafe {
+        if !prefix.is_null() {
+            mi_out(prefix);
+        }
+        mi_out(message);
+    }
+    mi_recurse_exit();
 }
 
-pub(crate) fn _mi_fprintf(out: Option<mi_output_fun>, arg: *mut c_void, args: fmt::Arguments<'_>) {
+pub(crate) fn _mi_fprintf(args: fmt::Arguments<'_>) {
     let mut text = StackMessage::new();
     if fmt::write(&mut text, args).is_ok() {
-        unsafe { _mi_fputs(out, arg, ptr::null(), text.as_c_ptr()) };
+        unsafe { _mi_fputs(ptr::null(), text.as_c_ptr()) };
     }
 }
 
@@ -217,8 +198,6 @@ impl fmt::Write for StackMessage {
 }
 
 fn mi_vfprintf(
-    out: Option<mi_output_fun>,
-    arg: *mut c_void,
     prefix: *const c_char,
     args: fmt::Arguments<'_>,
 ) {
@@ -231,7 +210,7 @@ fn mi_vfprintf(
     if !wrote {
         return;
     }
-    unsafe { _mi_fputs(out, arg, prefix, text.as_c_ptr()) };
+    unsafe { _mi_fputs(prefix, text.as_c_ptr()) };
 }
 
 /// Calls `f` with `prefix`, extended by the thread id when not on the main thread.
@@ -252,12 +231,10 @@ fn with_thread_prefix(prefix: *const c_char, f: impl FnOnce(*const c_char)) {
 }
 
 fn mi_vfprintf_thread(
-    out: Option<mi_output_fun>,
-    arg: *mut c_void,
     prefix: *const c_char,
     args: fmt::Arguments<'_>,
 ) {
-    with_thread_prefix(prefix, |prefix| mi_vfprintf(out, arg, prefix, args));
+    with_thread_prefix(prefix, |prefix| mi_vfprintf(prefix, args));
 }
 
 #[inline(never)]
@@ -265,7 +242,7 @@ pub(crate) fn _mi_verbose_message(args: fmt::Arguments<'_>) {
     if !option_is_enabled(mi_option_t::mi_option_verbose) {
         return;
     }
-    mi_vfprintf(None, ptr::null_mut(), c"mimalloc: ".as_ptr(), args);
+    mi_vfprintf(c"mimalloc: ".as_ptr(), args);
 }
 
 /// Error/warning throttle: always show when verbose, otherwise only when
@@ -286,7 +263,7 @@ fn mi_show_error_message(args: fmt::Arguments<'_>) {
     if !mi_should_show(&mi_max_error_count, &error_count) {
         return;
     }
-    mi_vfprintf_thread(None, ptr::null_mut(), c"mimalloc: error: ".as_ptr(), args);
+    mi_vfprintf_thread(c"mimalloc: error: ".as_ptr(), args);
 }
 
 #[inline(never)]
@@ -294,7 +271,7 @@ pub(crate) fn _mi_warning_message_fmt(args: fmt::Arguments<'_>) {
     if !mi_should_show(&mi_max_warning_count, &warning_count) {
         return;
     }
-    mi_vfprintf_thread(None, ptr::null_mut(), c"mimalloc: warning: ".as_ptr(), args);
+    mi_vfprintf_thread(c"mimalloc: warning: ".as_ptr(), args);
 }
 
 #[inline(never)]
@@ -310,15 +287,10 @@ pub(super) fn mi_error_default(err: Errno) {
 }
 
 pub(super) fn mi_options_print() {
-    let out = Some(mi_out_get_default().raw().unwrap_or(mi_out_buf));
-    let arg = ptr::null_mut();
-
     let vermajor = MI_MALLOC_VERSION / 10000;
     let verminor = (MI_MALLOC_VERSION % 10000) / 100;
     let verpatch = MI_MALLOC_VERSION % 100;
     _mi_fprintf(
-        out,
-        arg,
         format_args!("v{vermajor}.{verminor}.{verpatch} (Rust translation)\n"),
     );
 
@@ -329,8 +301,6 @@ pub(super) fn mi_options_print() {
         // SAFETY: option names are static ASCII strings from the translated option table.
         let name = unsafe { core::str::from_utf8_unchecked(CStr::from_ptr(desc.name).to_bytes()) };
         _mi_fprintf(
-            out,
-            arg,
             format_args!(
                 "option '{name}': {value} {}\n",
                 if storage::option_uses_kib(option) {
@@ -343,19 +313,23 @@ pub(super) fn mi_options_print() {
     }
 
     _mi_fprintf(
-        out,
-        arg,
         format_args!(
             "debug level : {}\n",
             if cfg!(debug_assertions) { 2 } else { 0 }
         ),
     );
-    _mi_fprintf(out, arg, format_args!("secure level: 0\n"));
-    _mi_fprintf(out, arg, format_args!("mem tracking: false\n"));
+    _mi_fprintf(format_args!(
+        "secure level: {}\n",
+        crate::internal::MI_SECURE
+    ));
+    _mi_fprintf(format_args!(
+        "mem tracking: {}\n",
+        crate::internal::MI_TRACK_ENABLED != 0
+    ));
     if option_get(mi_option_t::mi_option_guarded_sample_rate) != 0 {
-        _mi_fprintf(out, arg, format_args!("guarded build: enabled\n"));
+        _mi_fprintf(format_args!("guarded build: enabled\n"));
     } else {
-        _mi_fprintf(out, arg, format_args!("guarded build: disabled\n"));
+        _mi_fprintf(format_args!("guarded build: disabled\n"));
     }
 }
 
@@ -398,8 +372,6 @@ pub(super) unsafe fn mi_assert_fail(
     // SAFETY: `mi_vsnprintf_args` nul-terminated `buf`.
     unsafe { _mi_prim_out_stderr(buf.as_ptr()) };
     _mi_fprintf(
-        None,
-        ptr::null_mut(),
         format_args!(
             "mimalloc: assertion failed: at \"{}\":{}, {}\n  assertion: \"{}\"\n",
             fname, line, func, assertion
@@ -416,41 +388,9 @@ pub(super) fn configure_error_limits(max_errors: c_long, max_warnings: c_long) {
 }
 
 pub(super) fn add_stderr_output() {
-    if !mi_out_default.load(Ordering::Acquire).is_null() {
+    if out_to_stderr.load(Ordering::Acquire) {
         return;
     }
-    let stderr_out = OutputCallback::new(Some(mi_out_stderr));
-    mi_out_buf_flush(stderr_out);
-    mi_out_default.store(stderr_out.storage_ptr(), Ordering::Release);
-}
-
-#[cfg(all(
-    test,
-    not(miri),
-    not(mi_pal = "hooks"),
-    any(target_os = "linux", target_vendor = "apple")
-))]
-mod tests {
-    use core::ffi::c_void;
-
-    use super::{mi_output_fun, mi_output_is_c_file};
-
-    unsafe extern "C" {
-        #[cfg_attr(target_vendor = "apple", link_name = "__stdoutp")]
-        static mut stdout: *mut c_void;
-        #[cfg_attr(target_vendor = "apple", link_name = "__stderrp")]
-        static mut stderr: *mut c_void;
-    }
-
-    #[test]
-    fn recognizes_c_stdio_streams() {
-        // SAFETY: `stdout` and `stderr` are process-lifetime libc FILE* globals;
-        // `mi_output_is_c_file` only compares addresses and never invokes `out`.
-        unsafe {
-            let stdout_as_fun: mi_output_fun = core::mem::transmute(stdout);
-            let stderr_as_fun: mi_output_fun = core::mem::transmute(stderr);
-            assert!(mi_output_is_c_file(stdout_as_fun));
-            assert!(mi_output_is_c_file(stderr_as_fun));
-        }
-    }
+    mi_out_buf_flush();
+    out_to_stderr.store(true, Ordering::Release);
 }

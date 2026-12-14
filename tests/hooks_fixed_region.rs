@@ -1,5 +1,5 @@
 //! The no-OS backend in fixed-region mode: no page allocator, memory donated
-//! once, and a page map based above zero (PAL_SPEC.md gate G10). Build with
+//! once, and a page map based above zero. Build with
 //! `--cfg mi_pal="hooks"`.
 //!
 //! Everything runs in one test because the mode is process-wide: the region

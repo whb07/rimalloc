@@ -2,7 +2,7 @@
 
 use core::{mem::size_of, ptr};
 
-#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
+#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
 use crate::allocator::page::_mi_bin_size;
 use crate::internal::_mi_memzero;
 use crate::internal::atomic::{
@@ -60,7 +60,7 @@ pub(super) fn stats_get_bin_size(bin: usize) -> usize {
         .map_or(0, mi_stats_get_bin_size_typed)
 }
 
-#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
+#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
 pub(super) fn mi_stats_get_bin_size_typed(bin: StatsBin) -> usize {
     _mi_bin_size(bin.as_usize())
 }
@@ -395,7 +395,7 @@ pub(super) unsafe extern "C" fn mi_stats_add(stats: *mut mi_stats_t, src: *const
 
 #[cfg(any(
     test,
-    all(not(mi_pal = "hooks"), not(miri)),
+    mi_os_process,
     feature = "bench-diagnostics"
 ))]
 mod snapshot {
@@ -404,7 +404,6 @@ mod snapshot {
     use crate::allocator::init::MI_STATS_NULL;
     use crate::internal::atomic::mi_atomic_loadi64_relaxed;
 
-    use super::super::MI_CHUNKBIN_COUNT;
     use super::{MI_BIN_HUGE, MI_STAT_VERSION, mi_stat_count_t, mi_stat_counter_t, mi_stats_t};
 
     /// # Safety
@@ -458,24 +457,6 @@ mod snapshot {
         }
         mi_stat_fields!(snapshot_stat_fields);
 
-        for i in 0..snapshot._stat_reserved.len() {
-            snapshot._stat_reserved[i] = unsafe {
-                mi_stat_count_snapshot(
-                    ptr::addr_of!((*stats_from)._stat_reserved)
-                        .cast::<mi_stat_count_t>()
-                        .add(i),
-                )
-            };
-        }
-        for i in 0..snapshot._stat_counter_reserved.len() {
-            snapshot._stat_counter_reserved[i] = unsafe {
-                mi_stat_counter_snapshot(
-                    ptr::addr_of!((*stats_from)._stat_counter_reserved)
-                        .cast::<mi_stat_counter_t>()
-                        .add(i),
-                )
-            };
-        }
         for i in 0..=MI_BIN_HUGE {
             unsafe {
                 snapshot.malloc_bins[i] = mi_stat_count_snapshot(
@@ -489,15 +470,6 @@ mod snapshot {
                         .add(i),
                 );
             }
-        }
-        for i in 0..MI_CHUNKBIN_COUNT {
-            snapshot.chunk_bins[i] = unsafe {
-                mi_stat_count_snapshot(
-                    ptr::addr_of!((*stats_from).chunk_bins)
-                        .cast::<mi_stat_count_t>()
-                        .add(i),
-                )
-            };
         }
         snapshot
     }
@@ -521,7 +493,7 @@ mod snapshot {
 
 #[cfg(any(
     test,
-    all(not(mi_pal = "hooks"), not(miri)),
+    mi_os_process,
     feature = "bench-diagnostics"
 ))]
 pub(super) use snapshot::mi_stats_copy;
@@ -551,7 +523,7 @@ pub(crate) unsafe extern "C" fn _mi_stats_merge_into(to: *mut mi_stats_t, from: 
     }
 }
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 #[inline(always)]
 pub(super) fn stats_bin_iter() -> impl Iterator<Item = StatsBin> {
     (0..=MI_BIN_HUGE).map(|index| {
@@ -625,29 +597,18 @@ mod tests {
     }
 
     #[test]
-    fn atomic_snapshot_covers_reserved_and_all_bin_families() {
+    fn atomic_snapshot_covers_both_bin_families() {
         let source = UnsafeCell::new(MI_STATS_NULL());
         let source_raw = source.get();
         // SAFETY: this is the fixture's only raw pointer and all initialization completes before
         // the atomic snapshot starts; no overlapping reference is created.
         unsafe {
-            (*source_raw)._stat_reserved[2] = mi_stat_count_t {
-                current: 11,
-                total: 13,
-                peak: 17,
-            };
-            (*source_raw)._stat_counter_reserved[1].total = 19;
             (*source_raw).malloc_bins[3] = mi_stat_count_t {
                 current: 23,
                 total: 29,
                 peak: 31,
             };
             (*source_raw).page_bins[4].total = 37;
-            (*source_raw).chunk_bins[1] = mi_stat_count_t {
-                current: 41,
-                total: 43,
-                peak: 47,
-            };
         }
         let mut snapshot = MI_STATS_NULL();
 
@@ -655,11 +616,8 @@ mod tests {
         // has no concurrent access while the snapshot helper performs its atomic field loads.
         assert!(unsafe { mi_stats_copy(ptr::addr_of_mut!(snapshot), source_raw.cast_const()) });
 
-        assert_eq!(snapshot._stat_reserved[2].total, 13);
-        assert_eq!(snapshot._stat_counter_reserved[1].total, 19);
         assert_eq!(snapshot.malloc_bins[3].peak, 31);
         assert_eq!(snapshot.page_bins[4].total, 37);
-        assert_eq!(snapshot.chunk_bins[1].current, 41);
     }
 
     #[test]

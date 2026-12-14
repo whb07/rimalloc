@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# PAL_SPEC.md gate G10: the no-OS backend, forced on this host with
-# `--cfg mi_pal="hooks"`, passes the library's unit tests on a page-allocator
-# embedder and the five embedder integration tests (page allocator, fixed
-# regions, edge cases, context reuse, and main-heap ownership).
+# The no-OS backend, forced on this host with `--cfg mi_pal="hooks"`, passes the
+# library's unit tests on a page-allocator embedder and the embedder
+# integration tests listed in `tests` below.
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd_repo_root
@@ -18,8 +17,9 @@ for profile in "" --release; do
     --lib "${tests[@]/#/--test=}"
   # Each of these files is empty unless the backend was really selected.
   for test in "${tests[@]}"; do
-    if ! cargo test --quiet --target-dir "$target_dir" $profile --features std \
-      --test "$test" -- --list | grep -q ': test$'; then
+    listed="$(cargo test --quiet --target-dir "$target_dir" $profile --features std \
+      --test "$test" -- --list)"
+    if ! grep -q ': test$' <<<"$listed"; then
       echo "$test ran no tests: the hooks backend was not selected" >&2
       exit 1
     fi

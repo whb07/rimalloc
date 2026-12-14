@@ -1,5 +1,5 @@
-//! Checks every fact in `sys/apple.rs` against the `libc` crate (PAL_SPEC.md
-//! gate G7). The checks are constant assertions, so building the tests for a
+//! Checks every fact in `sys/apple.rs` against the `libc` crate.
+//! The checks are constant assertions, so building the tests for a
 //! target verifies them.
 
 use core::mem::{align_of, offset_of, size_of};
@@ -26,7 +26,6 @@ const _: () = {
     assert!(sys::CLOCK_MONOTONIC == libc::CLOCK_MONOTONIC);
     assert!(sys::RUSAGE_SELF == libc::RUSAGE_SELF);
     assert!(sys::_SC_PAGESIZE == libc::_SC_PAGESIZE);
-    assert!(sys::_SC_PHYS_PAGES == libc::_SC_PHYS_PAGES);
     assert!(sys::MACH_TASK_BASIC_INFO as u32 == libc::MACH_TASK_BASIC_INFO);
     assert!(sys::MACH_TASK_BASIC_INFO_COUNT == libc::MACH_TASK_BASIC_INFO_COUNT);
     assert!(size_of::<sys::c_ulong>() == size_of::<libc::c_ulong>());

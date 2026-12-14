@@ -233,9 +233,9 @@ unsafe fn try_reclaim_abandoned(
         } else if reclaim_on_free.is_cross_thread_allowed()
             && !(*(*theap).tld).is_in_threadpool
             && !mi_page_is_mostly_used(page_raw)
-            && _mi_arena_memid_is_suitable(
-                (*page_raw).memid,
-                (*_mi_theap_heap(theap)).exclusive_arena,
+            && matches!(
+                crate::core_types::MemId::view((*page_raw).memid),
+                crate::core_types::MemIdView::Arena(_)
             )
         {
             max_reclaim = crate::allocator::policy::ActivePolicy::reclaim_limit(

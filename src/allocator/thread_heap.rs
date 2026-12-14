@@ -4,36 +4,30 @@
 
 mod lists;
 
-use core::{ffi::c_void, mem::size_of, ptr};
+use core::{mem::size_of, ptr};
 
 use crate::allocator::arena::_mi_arenas_collect;
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::page::{
     _mi_page_abandon_internal, _mi_page_free_active_internal, _mi_page_free_collect,
-    _mi_page_free_full_internal, _mi_page_is_valid, _mi_theap_collect_retired,
-    mi_page_is_abandoned, mi_page_queue_is_valid_typed, mi_page_theap,
+    _mi_page_free_full_internal, _mi_page_is_valid, _mi_theap_collect_retired, mi_page_queue_is_valid_typed, mi_page_theap,
 };
 use crate::allocator::stats::{__mi_stat_decrease_mt, __mi_stat_increase_mt, _mi_stats_merge_into};
-use crate::bits::{MI_INTPTR_BITS, mi_ctz};
 use crate::core_types::{
-    Bin, BlockVisitCallback, BlockVisitCallbackArg, BorrowedHeap, Errno, HeapPtr, PageBlockLayout,
-    PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr,
-};
+    Bin, BorrowedHeap, Errno, HeapPtr,
+    PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr};
 use crate::internal::memid::mi_memid_t;
 use crate::internal::{
-    _mi_align_up, _mi_arenas_alloc, _mi_arenas_free, _mi_deferred_free, _mi_divide_up, _mi_memcpy,
+    _mi_arenas_free, _mi_deferred_free, _mi_memcpy,
     _mi_meta_free, _mi_meta_zalloc, _mi_subproc, _mi_theap_guarded_init, _mi_theap_heap,
-    _mi_theap_options_init, mi_page_all_free, mi_page_heap, mi_page_usable_block_size,
-    mi_theap_is_initialized,
-};
+    _mi_theap_options_init, mi_page_all_free,
+    mi_theap_is_initialized};
 use crate::allocator::init::__mi_theap_empty;
 use crate::allocator::init::{_mi_theap_default};
 use crate::random::_mi_random_init;
 use crate::random::{_mi_random_next, _mi_random_split};
 use crate::types::{
-    MI_ARENA_MIN_OBJ_SIZE, MI_BIN_COUNT, MI_BIN_FULL, MI_SMALL_PAGE_SIZE, mi_heap_area_t,
-    mi_heap_t, mi_theap_t, mi_tld_t,
-};
+    MI_BIN_COUNT, MI_BIN_FULL, mi_heap_t, mi_theap_t, mi_tld_t};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,227 +35,6 @@ enum mi_collect_t {
     MI_NORMAL = 0,
     MI_FORCE = 1,
     MI_ABANDON = 2,
-}
-
-pub const MI_MAX_BLOCKS: usize = MI_SMALL_PAGE_SIZE / core::mem::size_of::<*const c_void>();
-
-/// # Safety
-///
-/// `page` must have initialized geometry and count metadata that remain stable
-/// during construction. The page metadata and block backing must remain live,
-/// and its geometry must remain stable, for every use of the returned value or
-/// any pointer carried in it. The value itself does not extend either lifetime
-/// or grant access to the block backing.
-pub(crate) unsafe fn heap_area_for_page(page: PagePtr) -> Option<mi_heap_area_t> {
-    // SAFETY: the caller keeps all page geometry stable for this snapshot.
-    let layout = unsafe { PageBlockLayout::from_current_page(page) }?;
-    let page_area = layout.area();
-    let block_size = layout.block_size();
-    // SAFETY: the caller also proves initialized, stable page counts.
-    let (capacity, used) = unsafe { (page.capacity(), page.used()) };
-    let committed = block_size.get().checked_mul(capacity.as_usize())?;
-
-    Some(mi_heap_area_t {
-        blocks: page_area.start().as_ptr().cast(),
-        reserved: page_area.byte_len(),
-        committed,
-        used: used.as_usize(),
-        block_size: block_size.usable().get(),
-        full_block_size: block_size.get(),
-        reserved1: page.as_ptr().cast(),
-    })
-}
-
-/// # Safety
-///
-/// `area` and `page` must describe the same valid allocator page, and `visitor`
-/// and `arg` must satisfy the block callback contract for each live block. The
-/// page must be either locally owned by its live initialized associated heap under
-/// current-thread/exclusive local free-list mutation, or abandoned and eligible
-/// for the atomic ownership claim. Its metadata, heap, encoded free-list keys,
-/// counts, block backing, and geometry must remain live and stable through local
-/// collection and free-map snapshot construction; protocol remote frees may
-/// publish only through allocator atomics. The callback and opaque argument must
-/// remain valid for every synchronous invocation and must not unwind. A visitor
-/// may allocate and alter availability, but returning `true` promises it did not
-/// free or invalidate this page's snapshotted allocation state, backing, block
-/// geometry, later callback blocks, or shared `area` descriptor, and did not
-/// incompatibly reenter and mutate this page.
-#[inline(never)]
-pub(crate) unsafe fn visit_page_blocks(
-    area: &mi_heap_area_t,
-    page_ptr: PagePtr,
-    visitor: BlockVisitCallback,
-    arg: BlockVisitCallbackArg,
-) -> bool {
-    let area = ptr::from_ref(area);
-    let page = page_ptr.as_ptr();
-    // SAFETY: the contract provides either a locally owned page or a claimable
-    // abandoned page. This epoch classifies it and collects remote publication
-    // before geometry/free-list traversal, preserving the original order.
-    let mut abandoned_owner = unsafe {
-        if mi_page_is_abandoned(page) {
-            let abandoned = crate::allocator::raw_bridge::assume_abandoned_page(page_ptr);
-            let Ok(owner) = abandoned.try_claim_ownership() else {
-                return false;
-            };
-            crate::allocator::page::collect_page_free_lists_abandoned(&owner, true);
-            Some(owner)
-        } else {
-            crate::internal::mi_assert_internal!(!mi_page_theap(page).is_null());
-            _mi_page_free_collect(page, true);
-            None
-        }
-    };
-    // SAFETY: local collection or the retained abandoned claim leaves the
-    // initialized local free list empty before the available-list traversal.
-    unsafe {
-        crate::internal::mi_assert_internal!(page_ptr.local_free().is_empty());
-    }
-    let result = (|| {
-        // SAFETY: local ownership or the abandoned claim keeps the initialized
-        // used count live and stable for this snapshot.
-        let used = unsafe { crate::allocator::page::mi_page_used_count(page) };
-        if used.get() == 0 {
-            return true;
-        }
-
-        // SAFETY: local traversal ownership or the abandoned claim keeps the
-        // page, associated heap, counts, geometry, and backing stable while
-        // this complete traversal snapshot is formed.
-        let (block_layout, heap, ubsize, capacity) = unsafe {
-            let Some(block_layout) = PageBlockLayout::from_current_page(page_ptr) else {
-                crate::internal::mi_assert_internal!(false);
-                return false;
-            };
-            let heap = HeapPtr::new_unchecked(mi_page_heap(page));
-            let ubsize = mi_page_usable_block_size(page);
-            let capacity = crate::allocator::page::mi_page_capacity_count(page);
-            (block_layout, heap, ubsize, capacity)
-        };
-        let Some(block_range) = block_layout.nonempty_range(0, capacity.as_usize()) else {
-            crate::internal::mi_assert_internal!(false);
-            return false;
-        };
-        if capacity.get() == 1 {
-            // SAFETY: the stable capacity/used snapshot and collected page
-            // state establish the singleton list invariant; the callback
-            // contract covers the sole live block invocation.
-            return unsafe {
-                crate::internal::mi_assert_internal!(used.get() == 1 && page_ptr.free().is_empty());
-                visitor.invoke(
-                    heap,
-                    area,
-                    block_range.first().as_ptr().cast(),
-                    ubsize.get(),
-                    arg,
-                )
-            };
-        }
-
-        if used.get() == capacity.get() {
-            for block_index in 0..capacity.as_usize() {
-                let Some(block) = block_range.block_at(block_index) else {
-                    crate::internal::mi_assert_internal!(false);
-                    return false;
-                };
-                // SAFETY: the range identifies this live allocated block and
-                // the callback contract remains valid for this invocation.
-                if !unsafe { visitor.invoke(heap, area, block.as_ptr().cast(), ubsize.get(), arg) }
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        let mut free_map = [0usize; MI_MAX_BLOCKS / MI_INTPTR_BITS];
-        let bmapsize = _mi_divide_up(capacity.as_usize(), MI_INTPTR_BITS);
-        if !capacity.as_usize().is_multiple_of(MI_INTPTR_BITS) {
-            let shift = capacity.as_usize() % MI_INTPTR_BITS;
-            free_map[bmapsize - 1] = usize::MAX << shift;
-        }
-
-        // SAFETY: local ownership or the abandoned claim keeps the encoded
-        // available-list head and keys stable. Each decoded successor remains
-        // raw until exact block-start membership is established.
-        let free_count = unsafe {
-            let mut free_count = 0usize;
-            let mut free = page_ptr.free().as_raw();
-            while !free.is_null() {
-                free_count += 1;
-                let Some(blockidx) = block_range.index_of(free) else {
-                    crate::internal::mi_assert_internal!(false);
-                    return false;
-                };
-                crate::internal::mi_assert_internal!(blockidx < MI_MAX_BLOCKS);
-                let bitidx = blockidx / MI_INTPTR_BITS;
-                let bit = blockidx - (bitidx * MI_INTPTR_BITS);
-                free_map[bitidx] |= 1usize << bit;
-                free = crate::internal::mi_block_next(page, free);
-            }
-            free_count
-        };
-        crate::internal::mi_assert_internal!(capacity.as_usize() == free_count + used.as_usize());
-
-        for (map_index, mask) in free_map.iter().take(bmapsize).enumerate() {
-            let first_block_index = map_index * MI_INTPTR_BITS;
-            if *mask == 0 {
-                for bit_index in 0..MI_INTPTR_BITS {
-                    let Some(block) = block_range.block_at(first_block_index + bit_index) else {
-                        crate::internal::mi_assert_internal!(false);
-                        return false;
-                    };
-                    // SAFETY: this bit is absent from the validated free map,
-                    // so the range identifies a live block for the callback.
-                    if !unsafe {
-                        visitor.invoke(heap, area, block.as_ptr().cast(), ubsize.get(), arg)
-                    } {
-                        return false;
-                    }
-                }
-            } else {
-                let mut used_mask = !*mask;
-                while used_mask != 0 {
-                    let bitidx = mi_ctz(used_mask);
-                    let Some(block) = block_range.block_at(first_block_index + bitidx) else {
-                        crate::internal::mi_assert_internal!(false);
-                        return false;
-                    };
-                    // SAFETY: this set used bit identifies a live block within
-                    // the validated page range for the callback invocation.
-                    if !unsafe {
-                        visitor.invoke(heap, area, block.as_ptr().cast(), ubsize.get(), arg)
-                    } {
-                        return false;
-                    }
-                    used_mask &= used_mask - 1;
-                }
-            }
-        }
-        true
-    })();
-
-    if let Some(owner) = abandoned_owner.take() {
-        // SAFETY: the retained claim keeps the atomic ownership word and page
-        // metadata live. Preserve the original collect-until-empty CAS retry
-        // transaction before terminally releasing the claim.
-        unsafe {
-            let atomic = page_ptr.thread_free_cell();
-            loop {
-                let mut expected = atomic.load_relaxed();
-                crate::internal::mi_assert_internal!(expected.is_owned());
-                if expected.head().is_some() {
-                    crate::allocator::page::collect_page_free_lists_abandoned(&owner, true);
-                    continue;
-                }
-                if atomic.release_acq_rel(&mut expected) {
-                    break;
-                }
-            }
-        }
-    }
-    result
 }
 
 /// Traverse the selected page queues of one thread heap.
@@ -843,48 +616,11 @@ pub(crate) unsafe extern "C" fn _mi_theap_create(
 /// thread heap; success returns the initialized heap linked into both owners.
 #[inline]
 unsafe fn _mi_theap_create_typed(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHeapPtr> {
-    let heap_raw = heap.as_ptr();
-    let tld_raw = tld.as_ptr();
     let mut memid = mi_memid_t::default();
-    // SAFETY: the caller keeps the initialized heap and its exclusive-arena
-    // selection field live and stable for both policy reads in this allocation.
-    let use_meta = unsafe { (*heap_raw).exclusive_arena.is_null() };
-    let theap = if use_meta {
-        // SAFETY: the live metadata allocator and callbacks accept the writable
-        // MemId out-slot and return zeroed backing for the requested object.
-        unsafe {
-            _mi_meta_zalloc(size_of::<mi_theap_t>(), ptr::addr_of_mut!(memid)).cast::<mi_theap_t>()
-        }
-    } else {
-        let size = _mi_align_up(size_of::<mi_theap_t>(), MI_ARENA_MIN_OBJ_SIZE);
-        // SAFETY: the contract keeps heap/TLD allocation inputs, arena registry,
-        // callbacks, and MemId out-slot valid. Preserve the second arena-field
-        // read and the TLD sequence/NUMA reads at the allocation call.
-        let theap = unsafe {
-            _mi_arenas_alloc(
-                heap_raw,
-                size,
-                true,
-                true,
-                (*heap_raw).exclusive_arena,
-                (*tld_raw).thread_seq,
-                crate::core_types::NumaNode::new((*tld_raw).numa_node).get(),
-                ptr::addr_of_mut!(memid),
-            )
-            .cast::<mi_theap_t>()
-        };
-        if !theap.is_null() {
-            let allocated_size = match crate::core_types::MemId::view(memid) {
-                crate::core_types::MemIdView::Arena(a) => {
-                    a.range().count_usize() * crate::allocator::arena::MI_ARENA_SLICE_SIZE
-                }
-                crate::core_types::MemIdView::Os(os) => os.size.get(),
-                crate::core_types::MemIdView::External(external) => external.size.get(),
-                _ => 0,
-            };
-            crate::internal::mi_assert_internal!(allocated_size >= size);
-        }
-        theap
+    // SAFETY: the live metadata allocator and callbacks accept the writable
+    // MemId out-slot and return zeroed backing for the requested object.
+    let theap = unsafe {
+        _mi_meta_zalloc(size_of::<mi_theap_t>(), ptr::addr_of_mut!(memid)).cast::<mi_theap_t>()
     };
 
     if theap.is_null() {
@@ -972,16 +708,6 @@ unsafe fn mi_theap_free_mem_typed(
             // the exact live meta allocation. This terminal call consumes its
             // free transition and no thread-heap field is accessed afterward.
             unsafe { _mi_meta_free(raw.cast(), size.get(), raw_memid) };
-        }
-        crate::core_types::MemIdView::Arena(_) => {
-            let alloc_size = crate::core_types::ReservedBytes::new(_mi_align_up(
-                size.get(),
-                MI_ARENA_MIN_OBJ_SIZE,
-            ));
-            // SAFETY: arena allocation rounded the metadata request to this
-            // minimum object size; the matching MemId names that exact live
-            // range. This terminal call performs the sole backing release.
-            unsafe { _mi_arenas_free(raw.cast(), alloc_size.get(), raw_memid) };
         }
         _ => {
             // SAFETY: the matching non-special MemId and original metadata
@@ -1077,8 +803,8 @@ pub(crate) unsafe extern "C" fn _mi_theap_free(
     unsafe { _mi_theap_free_typed(theap, acquire_heap_theaps_lock, acquire_tld_theaps_lock) }
 }
 
-/// Detach active pages still queued on `theap` during `mi_heap_delete` /
-/// `mi_heap_destroy` before `theap` is unlinked and freed.
+/// Detach active pages still queued on `theap` during `mi_heap_destroy`
+/// before `theap` is unlinked and freed.
 ///
 /// Unlike `_mi_page_abandon_internal`, this runs safely from any thread
 /// holding the exclusive heap-teardown epoch without touching `theap->tld`,
@@ -1086,11 +812,11 @@ pub(crate) unsafe extern "C" fn _mi_theap_free(
 /// pointer back into `page->theap`, and without performing OS decommit syscalls
 /// while holding `heap->theaps_lock` and `tld->theaps_lock`. Each detached page
 /// keeps its `thread_free` owner bit claimed (`is_owned == 1`) until the
-/// immediately following `mi_heap_delete_pages` pass destroys or transfers it.
+/// immediately following `mi_heap_destroy_pages` pass destroys it.
 ///
 /// # Safety
 /// Both `heap->theaps_lock` and `tld->theaps_lock` must be held during an
-/// exclusive heap-teardown epoch on `heap`, and `mi_heap_delete_pages` must
+/// exclusive heap-teardown epoch on `heap`, and `mi_heap_destroy_pages` must
 /// process `heap`'s arena and `os_abandoned_pages` lists immediately afterward.
 unsafe fn mi_theap_detach_pages_for_heap_teardown(theap_ptr: ThreadHeapPtr, heap_ptr: HeapPtr) {
     let theap = theap_ptr.as_ptr();
@@ -1205,8 +931,8 @@ unsafe fn _mi_theap_free_typed(
         // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are held here,
         // excluding any concurrent `theaps_done` or `mi_heap_free_theaps_in`.
         // During `theaps_done`, `_mi_theap_collect_abandon` has already drained
-        // `page_count` to 0 on the owning thread. During `mi_heap_delete` /
-        // `mi_heap_destroy`, detach remaining active pages safely (clearing
+        // `page_count` to 0 on the owning thread. During `mi_heap_destroy`,
+        // detach remaining active pages safely (clearing
         // `page->theap` and linking non-arena pages onto `os_abandoned_pages`
         // under pre-claimed `thread_free` ownership) without touching foreign
         // `tld` state or running OS purges under `theaps_lock`.
@@ -1262,8 +988,8 @@ unsafe fn _mi_theap_free_typed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{mi_block_t, mi_page_queue_t, mi_page_t};
-    use core::mem::{MaybeUninit, align_of};
+    use crate::types::{mi_page_queue_t, mi_page_t};
+    use core::mem::MaybeUninit;
 
     struct PageTraversalFixture {
         seen_pages: [*mut mi_page_t; 3],
@@ -1424,54 +1150,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn heap_area_for_page_preserves_all_callback_fields() {
-        let mut blocks = [MaybeUninit::<mi_block_t>::uninit(); 8];
-        let mut raw_page = MaybeUninit::<mi_page_t>::zeroed();
-        let full_block_size = 2 * size_of::<mi_block_t>();
-
-        // SAFETY: the fixture initializes every page geometry/count field read
-        // by the projection, and its complete block backing remains live.
-        unsafe {
-            let raw = raw_page.as_mut_ptr();
-            ptr::addr_of_mut!((*raw).page_start).write(blocks.as_mut_ptr().cast());
-            ptr::addr_of_mut!((*raw).block_size).write(full_block_size);
-            ptr::addr_of_mut!((*raw).reserved).write(4);
-            ptr::addr_of_mut!((*raw).capacity).write(2);
-            ptr::addr_of_mut!((*raw).used).write(1);
-            let page = PagePtr::new_unchecked(raw);
-            let area = heap_area_for_page(page).expect("valid page projects a heap area");
-
-            assert_eq!(area.blocks, blocks.as_mut_ptr().cast());
-            assert_eq!(area.reserved, 4 * full_block_size);
-            assert_eq!(area.committed, 2 * full_block_size);
-            assert_eq!(area.used, 1);
-            assert_eq!(
-                area.block_size,
-                full_block_size - crate::types::MI_PADDING_SIZE
-            );
-            assert_eq!(area.full_block_size, full_block_size);
-            assert_eq!(area.reserved1, raw.cast());
-        }
-    }
-
-    #[test]
-    fn heap_area_for_page_rejects_overflowing_geometry() {
-        let mut raw_page = MaybeUninit::<mi_page_t>::zeroed();
-        let alignment = align_of::<mi_block_t>();
-        let overflowing_block_size = usize::MAX - (usize::MAX % alignment);
-
-        // SAFETY: PageBlockLayout is geometry-only and rejects the overflowing
-        // reserved-byte product before deriving or accessing block storage.
-        unsafe {
-            let raw = raw_page.as_mut_ptr();
-            ptr::addr_of_mut!((*raw).page_start)
-                .write(ptr::without_provenance_mut::<u8>(alignment));
-            ptr::addr_of_mut!((*raw).block_size).write(overflowing_block_size);
-            ptr::addr_of_mut!((*raw).reserved).write(2);
-            ptr::addr_of_mut!((*raw).capacity).write(0);
-            ptr::addr_of_mut!((*raw).used).write(0);
-            assert!(heap_area_for_page(PagePtr::new_unchecked(raw)).is_none());
-        }
-    }
 }

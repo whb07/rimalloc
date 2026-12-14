@@ -1,5 +1,5 @@
-//! Checks every fact in `sys/windows.rs` against the `windows-sys` crate
-//! (PAL_SPEC.md gate G7). The checks are constant assertions, so building the
+//! Checks every fact in `sys/windows.rs` against the `windows-sys` crate.
+//! The checks are constant assertions, so building the
 //! tests for a Windows target verifies them.
 
 use core::mem::{align_of, offset_of, size_of};

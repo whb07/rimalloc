@@ -116,19 +116,18 @@ impl LayoutRequest {
         Ok(req)
     }
 
+    /// The same request without zeroing.
+    pub(crate) fn unzeroed(mut self) -> Self {
+        self.zeroed = Zeroed::No;
+        self
+    }
+
     fn maybe_alignment_from_raw(alignment: usize) -> Result<MaybeAlignment, LayoutError> {
         if alignment == 0 {
             return Ok(unsafe { MaybeAlignment::new_unchecked(0) });
         }
         let alignment = Alignment::new(alignment).ok_or(LayoutError::AlignmentInvalid)?;
         Ok(unsafe { MaybeAlignment::new_unchecked(alignment.get()) })
-    }
-
-    pub(crate) fn aligned(size: usize, alignment: usize) -> Result<Self, LayoutError> {
-        let alignment = Self::maybe_alignment_from_raw(alignment)?;
-        let mut req = Self::malloc(size)?;
-        req.alignment = alignment;
-        Ok(req)
     }
 
     pub(crate) fn aligned_at(

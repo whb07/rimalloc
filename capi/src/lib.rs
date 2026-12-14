@@ -199,9 +199,16 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 /// unwinds through this library, and this symbol is kept both hidden and weak
 /// so neither dynamic loading nor static `librimalloc.a` linking conflicts with
 /// or shadows an unwinding Rust library's `libpanic_unwind` personality routine.
+///
+/// ELF assemblers refuse to weaken a symbol the compiler then defines as
+/// global, so there the symbol is a weak alias, made in assembly, of a
+/// function the compiler does not name `rust_eh_personality`.
 #[cfg(not(allocator_std))]
-#[unsafe(no_mangle)]
-extern "C" fn rust_eh_personality() {
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", target_os = "freebsd")),
+    unsafe(export_name = "rust_eh_personality")
+)]
+extern "C" fn eh_personality() {
     allocator::__artifact::panic()
 }
 
@@ -209,7 +216,12 @@ extern "C" fn rust_eh_personality() {
     not(allocator_std),
     any(target_os = "linux", target_os = "android", target_os = "freebsd")
 ))]
-core::arch::global_asm!(".hidden rust_eh_personality", ".weak rust_eh_personality");
+core::arch::global_asm!(
+    ".weak rust_eh_personality",
+    ".hidden rust_eh_personality",
+    ".set rust_eh_personality, {eh_personality}",
+    eh_personality = sym eh_personality,
+);
 
 #[cfg(all(not(allocator_std), target_vendor = "apple"))]
 core::arch::global_asm!(

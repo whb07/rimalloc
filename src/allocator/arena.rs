@@ -14,7 +14,6 @@ use crate::allocator::page::{
     mi_bin_from_block_size, mi_page_set_theap,
 };
 use crate::allocator::page_map::{_mi_page_map_register, _mi_page_map_unregister};
-use crate::allocator::thread_heap::{heap_area_for_page, visit_page_blocks};
 use crate::allocator::tracking::{mi_track_mem_defined, mi_track_mem_undefined};
 use crate::atomic::{mi_atomic_guard_t, mi_lock_acquire, mi_lock_release};
 use crate::bitmap::{
@@ -28,11 +27,10 @@ use crate::bitmap::{
 };
 use crate::bits::{MI_INTPTR_BITS, MI_MiB};
 use crate::core_types::{
-    ArenaIndex, ArenaPtr, BlockVisitCallback, BlockVisitCallbackArg, BorrowedHeap, Errno, HeapPtr,
+    ArenaIndex, ArenaPtr, BorrowedHeap, Errno, HeapPtr,
     MiLockGuard, OsMemPtr, OwnedHeap, PagePtr, SliceCount, SliceIndex, SubprocPtr,
-    ThreadLocalClaimCallback,
-};
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+    ThreadLocalClaimCallback};
+#[cfg(mi_os_process)]
 use crate::internal::memid::mi_memid_is_os;
 use crate::internal::memid::mi_memid_t;
 use crate::internal::{
@@ -48,7 +46,6 @@ use crate::internal::{
     mi_page_slice_start, mi_page_start, mi_size_of_slices, mi_slice_count_of_size,
 };
 use crate::allocator::aligned::mi_heap_zalloc_aligned;
-use crate::allocator::heap::mi_heap_theap;
 use crate::allocator::init::mi_heap_main;
 use crate::os::{
     _mi_os_alloc_aligned, _mi_os_alloc_aligned_at_offset, _mi_os_minimal_purge_size,
@@ -58,10 +55,8 @@ use crate::allocator::init::{_mi_page_associated_theap_peek};
 use crate::types::{
     ENOMEM, MI_ARENA_MAX_SIZE, MI_ARENA_MIN_OBJ_SIZE, MI_BIN_COUNT, MI_ENABLE_LARGE_PAGES,
     MI_MAX_ARENAS, MI_PAGE_ALIGN, MI_PAGE_MAX_OVERALLOC_ALIGN, MI_PAGE_MAX_START_BLOCK_ALIGN2,
-    MI_PAGE_META_ALIGNED_FREE_SMALL, MI_PAGE_MIN_COMMIT_SIZE, MI_SMALL_SIZE_MAX, mi_arena_id_t,
-    mi_arena_t, mi_block_visit_fun, mi_commit_fun_t, mi_heap_area_t, mi_heap_t, mi_msecs_t,
-    mi_page_t, mi_subproc_t, mi_theap_t, mi_thread_local_t, mi_tld_t,
-};
+    MI_PAGE_META_ALIGNED_FREE_SMALL, MI_PAGE_MIN_COMMIT_SIZE, MI_SMALL_SIZE_MAX, mi_arena_t, mi_heap_t, mi_msecs_t,
+    mi_page_t, mi_subproc_t, mi_theap_t, mi_thread_local_t, mi_tld_t};
 
 pub const MI_ARENA_SLICE_SIZE: usize = 8192 * size_of::<usize>();
 pub const MI_ARENA_SLICE_ALIGN: usize = MI_ARENA_SLICE_SIZE;
@@ -120,29 +115,28 @@ pub(crate) use abandoned::{_mi_arenas_page_abandon_internal, _mi_arenas_page_una
 use abandoned::{
     mi_arena_try_claim_abandoned, mi_heap_ensure_arena_pages_from_raw, mi_page_is_full_local,
 };
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 use geometry::mi_arena_size;
 use geometry::{
     PageArenaMembership, mi_arena_page_at_slice, mi_arena_range_is_after_info_slices,
     mi_arena_slice_start, mi_arena_start, mi_heap_arena_pages, mi_heap_has_page,
 };
 pub(crate) use heap_pages::{
-    _mi_heap_contains_page_local, _mi_heap_destroy_pages, _mi_heap_move_pages,
+    _mi_heap_contains_page_local, _mi_heap_destroy_pages,
 };
-pub(crate) use ids::{_mi_arena_from_id, _mi_arena_id_none, _mi_arena_memid_is_suitable};
 use ids::{
-    mi_arena_id_from_arena_typed, mi_arena_is_suitable, mi_memid_create_arena, mi_page_full_size,
-    mi_page_memid_is_arena,
-};
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+    mi_memid_create_arena, mi_page_full_size,
+    mi_page_memid_is_arena};
+pub(crate) use metadata::mi_arena_max_slice_count;
+#[cfg(mi_os_process)]
 pub(crate) use metadata::mi_arenas_unsafe_destroy;
 use os_memory::{
     ArenaOsAllocRequest, mi_arena_commit, mi_arena_os_alloc_aligned, mi_arena_reserve,
     mi_write_arena_os_allocation_result,
 };
 #[cfg(mi_pal = "hooks")]
-pub(crate) use os_memory::mi_manage_os_memory_ex;
-pub(crate) use os_memory::mi_reserve_os_memory;
+pub(crate) use os_memory::mi_manage_os_memory;
+pub(crate) use os_memory::{mi_arena_eager_commit, mi_reserve_os_memory};
 use prefix::{
     MiArenaPagesPrefix, MiArenaPrefix, MiHeapPrefix, MiSubprocPrefix, mi_arena_from_index_typed,
     mi_arena_index, mi_arena_pages_t, mi_heap_abandoned_count, mi_heap_arena_page_cell,
@@ -452,25 +446,52 @@ unsafe fn mi_arena_try_alloc_at(
     // SAFETY: a typed arena slice start is non-null; changing only its pointee type preserves that
     // invariant without dereferencing it.
     let p = unsafe { NonNull::new_unchecked(p) };
-    let mut touched_slices = slice_count;
-    // SAFETY: the function contract keeps the arena prefix initialized and stable while the claim's
-    // initial-zero state is derived from its backing MemId.
-    if unsafe { (*arena.cast::<MiArenaPrefix>()).memid.initially_zero } {
-        let mut already_dirty = 0usize;
+    // Where the OS overcommits, an eagerly committed arena's memory is not counted as committed
+    // when it is reserved: a committed slice is counted the first time it is handed out, here.
+    // (A slice that is not committed is counted when it is committed, below.) This has to be
+    // read before the dirty bits are set. An arena that did not start out zeroed keeps no dirty
+    // bits, so every use of its committed slices counts as the first.
+    // SAFETY: the claim keeps this range's bits in the live arena's bitmaps stable, and the
+    // arena prefix and OS configuration stay initialized for the allocation epoch.
+    let slices_committed = unsafe { (*arena.cast::<MiArenaPrefix>()).slices_committed };
+    let initially_zero = unsafe { (*arena.cast::<MiArenaPrefix>()).memid.initially_zero };
+    let mut first_use_of_committed = 0usize;
+    if commit
+        && unsafe { _mi_os_has_overcommit() }
+        && !unsafe { (*arena.cast::<MiArenaPrefix>()).memid.is_pinned }
+    {
+        if initially_zero {
+            let slices_dirty = unsafe { (*arena.cast::<MiArenaPrefix>()).slices_dirty };
+            unsafe {
+                mi_bitmap_for_each_run(
+                    slices_committed,
+                    slice_index,
+                    slice_count,
+                    true,
+                    |run_start, run_len| {
+                        first_use_of_committed +=
+                            run_len - mi_bitmap_popcountN(slices_dirty, run_start, run_len);
+                        true
+                    },
+                )
+            };
+        } else {
+            first_use_of_committed =
+                unsafe { mi_bitmap_popcountN(slices_committed, slice_index, slice_count) };
+        }
+    }
+    if initially_zero {
         claim.memid_mut().initially_zero = unsafe {
             mi_bitmap_setN(
                 (*arena.cast::<MiArenaPrefix>()).slices_dirty,
                 slice_index,
                 slice_count,
-                &mut already_dirty,
+                ptr::null_mut(),
             )
         };
-        crate::internal::mi_assert_internal!(already_dirty <= touched_slices);
-        touched_slices -= already_dirty;
     }
 
     if commit {
-        let slices_committed = unsafe { (*arena.cast::<MiArenaPrefix>()).slices_committed };
         let already_committed =
             unsafe { mi_bitmap_popcountN(slices_committed, slice_index, slice_count) };
         if already_committed < slice_count {
@@ -537,22 +558,15 @@ unsafe fn mi_arena_try_alloc_at(
             }
         } else {
             unsafe { _mi_os_reuse(p.as_ptr(), mi_size_of_slices(slice_count)) };
-            // SAFETY: allocator OS configuration remains initialized for the allocation epoch.
-            if unsafe { _mi_os_has_overcommit() }
-                && touched_slices > 0
-                // SAFETY: the live stable arena prefix keeps its backing MemId readable; pinned
-                // arenas are excluded from overcommit accounting adjustment.
-                && !unsafe { (*arena.cast::<MiArenaPrefix>()).memid.is_pinned }
-            {
-                unsafe {
-                    __mi_stat_increase_mt(
-                        ptr::addr_of_mut!(
-                            (*(*arena.cast::<MiArenaPrefix>()).subproc).stats.committed
-                        ),
-                        crate::internal::mi_committed_bytes_of_slices(touched_slices).get(),
-                    )
-                };
-            }
+        }
+        if first_use_of_committed > 0 {
+            // SAFETY: the live arena's subprocess statistics are updated atomically.
+            unsafe {
+                __mi_stat_increase_mt(
+                    ptr::addr_of_mut!((*(*arena.cast::<MiArenaPrefix>()).subproc).stats.committed),
+                    crate::internal::mi_committed_bytes_of_slices(first_use_of_committed).get(),
+                )
+            };
         }
 
         crate::internal::mi_assert_internal!(unsafe {
@@ -668,13 +682,11 @@ fn mi_arena_start_idx(
 }
 
 /// # Safety
-/// `arena` and an optional `req_arena` must remain live registered arena
-/// metadata with stable role, parent, MemId, pinned, and NUMA fields during the
-/// check. Registry/backing teardown or relinking must not race; allocator
+/// `arena` must remain live registered arena metadata with stable MemId,
+/// pinned, and NUMA fields during the check. Registry/backing teardown or relinking must not race; allocator
 /// protocol bitmap updates are permitted.
 unsafe fn mi_arena_is_suitable_ex(
     arena: ArenaPtr,
-    req_arena: Option<ArenaPtr>,
     match_numa: crate::core_types::MatchNuma,
     numa_node: crate::core_types::NumaNode,
     allow_pinned: crate::core_types::AllowPinned,
@@ -685,26 +697,10 @@ unsafe fn mi_arena_is_suitable_ex(
     if !allow_pinned.get() && unsafe { (*arena_raw.cast::<MiArenaPrefix>()).memid.is_pinned } {
         return false;
     }
-    // SAFETY: both optional arena identities and their stable role/parent
-    // metadata satisfy the lower-level suitability contract.
-    if unsafe { !mi_arena_is_suitable(arena, req_arena) } {
-        return false;
-    }
-    if req_arena.is_none() {
-        // SAFETY: suitability runs while this registered live arena prefix is
-        // stable; its initialized NUMA field is copied without mutation.
-        let arena_numa =
-            crate::types::NumaNode::new(unsafe { (*arena_raw.cast::<MiArenaPrefix>()).numa_node });
-        let numa_suitable = arena_numa.is_suitable_for(numa_node);
-        if match_numa.get() {
-            if !numa_suitable {
-                return false;
-            }
-        } else if numa_suitable {
-            return false;
-        }
-    }
-    true
+    // SAFETY: the live stable arena prefix keeps its NUMA node readable.
+    let arena_numa =
+        crate::types::NumaNode::new(unsafe { (*arena_raw.cast::<MiArenaPrefix>()).numa_node });
+    arena_numa.is_suitable_for(numa_node) == match_numa.get()
 }
 
 /// Visit the current arena registry snapshot in allocation preference order.
@@ -714,12 +710,11 @@ unsafe fn mi_arena_is_suitable_ex(
 /// The subprocess registry, its published cells, every yielded arena, and arena
 /// backing must remain live; teardown or relinking existing entries must not
 /// race, while concurrent growth and allocator state mutation may use their
-/// publication protocols. An optional `req_arena` must be compatible and live.
+/// publication protocols.
 /// `visit` runs synchronously, must not retain an `ArenaPtr` or mutate registry
 /// structure, and must not unwind after publishing allocator state.
 unsafe fn mi_forall_arenas<F>(
     heap: BorrowedHeap,
-    req_arena: Option<ArenaPtr>,
     tseq: crate::core_types::ThreadSeq,
     mut visit: F,
 ) where
@@ -752,33 +747,25 @@ unsafe fn mi_forall_arenas<F>(
     };
     let start = mi_arena_start_idx(hseq, hcount, tseq, arena_cycle_idx).get() as usize;
     for i in 0..arena_count {
-        let arena = if let Some(req_arena) = req_arena {
-            if i > 0 {
-                break;
+        let idx = if i < arena_cycle {
+            let mut idx = i + start;
+            if idx >= arena_cycle {
+                idx -= arena_cycle;
             }
-            req_arena
+            idx
         } else {
-            let idx = if i < arena_cycle {
-                let mut idx = i + start;
-                if idx >= arena_cycle {
-                    idx -= arena_cycle;
-                }
-                idx
-            } else {
-                i
-            };
-            let Some(arena_idx) = ArenaIndex::from_usize(idx) else {
-                crate::internal::mi_assert_internal!(false);
-                continue;
-            };
-            // SAFETY: `arena_idx` is below the relaxed count snapshot; the live
-            // registry cell is loaded with acquire ordering to observe publication.
-            let Some(arena) =
-                ArenaPtr::new(unsafe { mi_arena_from_index_typed(subproc, arena_idx) })
-            else {
-                continue;
-            };
-            arena
+            i
+        };
+        let Some(arena_idx) = ArenaIndex::from_usize(idx) else {
+            crate::internal::mi_assert_internal!(false);
+            continue;
+        };
+        // SAFETY: `arena_idx` is below the relaxed count snapshot; the live
+        // registry cell is loaded with acquire ordering to observe publication.
+        let Some(arena) =
+            ArenaPtr::new(unsafe { mi_arena_from_index_typed(subproc, arena_idx) })
+        else {
+            continue;
         };
         if !visit(arena) {
             break;
@@ -786,19 +773,16 @@ unsafe fn mi_forall_arenas<F>(
     }
 }
 
-/// Visit arenas matching the requested pinned, requested-arena, and NUMA policy.
+/// Visit arenas matching the requested pinned and NUMA policy.
 ///
 /// # Safety
 /// `heap`, its subprocess registry, every yielded arena, and their backing must
 /// remain live and stable against teardown or registry relinking. Each arena's
-/// pinned, exclusive-role, parent, and NUMA fields must remain stable during
-/// filtering. Concurrent registry growth and allocator state updates may use
-/// their publication protocols. An optional `req_arena` must be compatible and
-/// live. `visit` runs synchronously, must not retain an `ArenaPtr` or mutate
+/// pinned and NUMA fields must remain stable during filtering. Concurrent registry growth and allocator state updates may use
+/// their publication protocols. `visit` runs synchronously, must not retain an `ArenaPtr` or mutate
 /// registry structure, and must not unwind after publishing allocator state.
 unsafe fn mi_forall_suitable_arenas<F>(
     heap: BorrowedHeap,
-    req_arena: Option<ArenaPtr>,
     tseq: crate::core_types::ThreadSeq,
     match_numa: bool,
     numa_node: crate::core_types::NumaNode,
@@ -809,11 +793,10 @@ unsafe fn mi_forall_suitable_arenas<F>(
 {
     let mut visit_suitable = |arena| {
         // SAFETY: the enclosing function contract keeps each synchronously
-        // yielded arena and optional requested arena metadata stable.
+        // yielded arena's metadata stable.
         let suitable = unsafe {
             mi_arena_is_suitable_ex(
                 arena,
-                req_arena,
                 crate::core_types::MatchNuma::new(match_numa),
                 numa_node,
                 crate::core_types::AllowPinned::new(allow_large),
@@ -824,15 +807,14 @@ unsafe fn mi_forall_suitable_arenas<F>(
     // SAFETY: the function contract provides the complete live registry epoch;
     // this filtering adapter is synchronous and non-retaining and passes the
     // caller's post-publication unwind obligation through to `visit`.
-    unsafe { mi_forall_arenas(heap, req_arena, tseq, &mut visit_suitable) };
+    unsafe { mi_forall_arenas(heap, tseq, &mut visit_suitable) };
 }
 
 #[allow(clippy::too_many_arguments)]
 /// # Safety
 /// `heap` must remain live and initialized with a stable subprocess association. The heap/subprocess,
 /// arena registry, every visited arena, and its bitmap/backing storage must remain live; teardown or
-/// registry relinking must not race. If supplied, `req_arena` must be a live registered arena
-/// compatible with that subprocess. Concurrent slice claims and registry growth are permitted
+/// registry relinking must not race. Concurrent slice claims and registry growth are permitted
 /// through their allocator protocols. When `commit` is true, any stored commit callback and opaque
 /// argument must remain valid for synchronous invocation and the callback must not unwind.
 unsafe fn mi_arenas_try_find_free(
@@ -841,7 +823,6 @@ unsafe fn mi_arenas_try_find_free(
     alignment: crate::core_types::Alignment,
     commit: bool,
     allow_large: bool,
-    req_arena: Option<ArenaPtr>,
     tseq: crate::core_types::ThreadSeq,
     numa_node: crate::core_types::NumaNode,
 ) -> Option<(NonNull<c_void>, crate::core_types::ArenaAllocation)> {
@@ -857,7 +838,6 @@ unsafe fn mi_arenas_try_find_free(
     unsafe {
         mi_forall_suitable_arenas(
             heap,
-            req_arena,
             tseq,
             true,
             numa_node,
@@ -883,7 +863,6 @@ unsafe fn mi_arenas_try_find_free(
     unsafe {
         mi_forall_suitable_arenas(
             heap,
-            req_arena,
             tseq,
             false,
             numa_node,
@@ -907,7 +886,7 @@ unsafe fn mi_arenas_try_find_free(
 /// # Safety
 /// `heap` must remain live and initialized with a stable subprocess association. The heap/subprocess,
 /// arena registry, and visited arena metadata/backing must remain live; teardown and registry
-/// relinking must not race. If supplied, `req_arena` must be a compatible live registered arena.
+/// relinking must not race.
 /// Concurrent arena claims and registry growth remain permitted through their allocator protocols.
 /// When `commit` is true, any stored commit callback and opaque argument must remain valid for
 /// synchronous invocation and the callback must not unwind.
@@ -917,7 +896,6 @@ unsafe fn mi_arenas_try_alloc(
     alignment: crate::core_types::Alignment,
     commit: bool,
     allow_large: bool,
-    req_arena: Option<ArenaPtr>,
     tseq: crate::core_types::ThreadSeq,
     numa_node: crate::core_types::NumaNode,
 ) -> Option<(NonNull<c_void>, crate::core_types::ArenaAllocation)> {
@@ -935,14 +913,13 @@ unsafe fn mi_arenas_try_alloc(
             alignment,
             commit,
             allow_large,
-            req_arena,
             tseq,
             numa_node,
         )
     } {
         return Some((p, allocation));
     }
-    if req_arena.is_some() || _mi_preloading() {
+    if _mi_preloading() {
         return None;
     }
     if mi_option_is_enabled(mi_option_t::mi_option_disallow_os_alloc) {
@@ -986,7 +963,6 @@ unsafe fn mi_arenas_try_alloc(
             alignment,
             commit,
             allow_large,
-            req_arena,
             tseq,
             numa_node,
         )
@@ -1000,7 +976,6 @@ struct ArenaAllocTypedArgs {
     arena_slice_count: Option<crate::core_types::SliceCount>,
     commit: bool,
     allow_large: bool,
-    req_arena: Option<ArenaPtr>,
     tseq: crate::core_types::ThreadSeq,
     numa_node: crate::core_types::NumaNode,
     memid: *mut mi_memid_t,
@@ -1015,8 +990,7 @@ fn mi_arena_slice_count_for_request(
 
 /// # Safety
 /// If present, `heap` must identify a live initialized borrowed heap with a stable subprocess
-/// association; the heap/subprocess must not be torn down during the call. If present, `req_arena`
-/// must be a compatible live registered arena. `memid` must be non-null, aligned, and uniquely
+/// association; the heap/subprocess must not be torn down during the call. `memid` must be non-null, aligned, and uniquely
 /// writable on every successful arena or OS allocation. Allocator OS configuration and any stored
 /// arena commit or primitive allocation callback, including opaque arguments, must remain valid for
 /// synchronous invocation and must not unwind. Arena registry or backing teardown must not race;
@@ -1029,7 +1003,6 @@ unsafe fn mi_arenas_alloc_aligned_typed(args: ArenaAllocTypedArgs) -> *mut c_voi
         arena_slice_count,
         commit,
         allow_large,
-        req_arena,
         tseq,
         numa_node,
         memid,
@@ -1049,7 +1022,7 @@ unsafe fn mi_arenas_alloc_aligned_typed(args: ArenaAllocTypedArgs) -> *mut c_voi
         // SAFETY: the function contract keeps this non-null borrowed heap initialized with a stable
         // subprocess association for the synchronous allocation attempt.
         let heap = unsafe { BorrowedHeap::new_unchecked(heap) };
-        // SAFETY: the function contract keeps the heap association, registry, requested arena, and
+        // SAFETY: the function contract keeps the heap association, registry, and
         // visited arena backing live while the allocation result is produced.
         let arena_allocation = unsafe {
             mi_arenas_try_alloc(
@@ -1058,7 +1031,6 @@ unsafe fn mi_arenas_alloc_aligned_typed(args: ArenaAllocTypedArgs) -> *mut c_voi
                 arena_alignment,
                 commit,
                 allow_large,
-                req_arena,
                 tseq,
                 numa_node,
             )
@@ -1080,10 +1052,6 @@ unsafe fn mi_arenas_alloc_aligned_typed(args: ArenaAllocTypedArgs) -> *mut c_voi
             },
             commit,
             allow_large,
-            req_arena
-                .map(ArenaPtr::as_ptr)
-                .unwrap_or(ptr::null_mut())
-                .cast::<c_void>(),
         )
     };
     // SAFETY: the raw boundary keeps `memid` aligned and uniquely writable while
@@ -1093,8 +1061,7 @@ unsafe fn mi_arenas_alloc_aligned_typed(args: ArenaAllocTypedArgs) -> *mut c_voi
 
 /// # Safety
 /// `size` must be nonzero. If non-null, `heap` must be a live initialized
-/// borrowed heap with a stable subprocess association, and `req_arena` must be
-/// a compatible live registered arena. `memid` must be non-null, aligned, and
+/// borrowed heap with a stable subprocess association. `memid` must be non-null, aligned, and
 /// uniquely writable for successful result publication. Allocator OS state and
 /// every stored arena commit or primitive allocation callback and opaque argument
 /// must remain valid for synchronous invocation and must not unwind. Heap,
@@ -1108,7 +1075,6 @@ pub(crate) unsafe extern "C" fn _mi_arenas_alloc_aligned(
     align_offset: usize,
     commit: bool,
     allow_large: bool,
-    req_arena: *mut mi_arena_t,
     tseq: usize,
     numa_node: c_int,
     memid: *mut mi_memid_t,
@@ -1130,7 +1096,6 @@ pub(crate) unsafe extern "C" fn _mi_arenas_alloc_aligned(
                 arena_slice_count: mi_arena_slice_count_for_request(layout.requested()),
                 commit,
                 allow_large,
-                req_arena: ArenaPtr::new(req_arena),
                 tseq: crate::core_types::ThreadSeq::new(tseq),
                 numa_node: crate::core_types::NumaNode::new(numa_node),
                 memid,
@@ -1148,81 +1113,6 @@ pub(crate) unsafe extern "C" fn _mi_arenas_alloc_aligned(
                     },
                     commit,
                     allow_large,
-                    req_arena.cast::<c_void>(),
-                )
-            };
-            // SAFETY: the raw boundary keeps `memid` aligned and uniquely
-            // writable while the helper writes the matching fallback MemId.
-            unsafe { mi_write_arena_os_allocation_result(result, &mut *memid) }
-        }
-    }
-}
-
-/// # Safety
-/// `size` must be nonzero. If non-null, `heap` must be a live initialized
-/// borrowed heap with a stable subprocess association, and `req_arena` must be
-/// a compatible live registered arena. `memid` must be non-null, aligned, and
-/// uniquely writable for successful result publication. Allocator OS state and
-/// every stored arena commit or primitive allocation callback and opaque argument
-/// must remain valid for synchronous invocation and must not unwind. Heap,
-/// subprocess, arena registry, and backing teardown must not race; concurrent
-/// arena claims and growth may proceed through their atomic protocols.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_arenas_alloc(
-    heap: *mut mi_heap_t,
-    size: usize,
-    commit: bool,
-    allow_large: bool,
-    req_arena: *mut mi_arena_t,
-    tseq: usize,
-    numa_node: c_int,
-    memid: *mut mi_memid_t,
-) -> *mut c_void {
-    crate::internal::mi_assert_internal!(!memid.is_null());
-    crate::internal::mi_assert_internal!(size > 0);
-    let size = crate::core_types::RequestedSize::new(size);
-    let heap = HeapPtr::new(heap);
-    let arena_slice_count = mi_arena_slice_count_for_request(size);
-    let req_arena = ArenaPtr::new(req_arena);
-    let tseq = crate::core_types::ThreadSeq::new(tseq);
-    let numa_node = crate::core_types::NumaNode::new(numa_node);
-    let alignment = MI_ARENA_SLICE_SIZE;
-
-    match crate::core_types::LayoutRequest::aligned(size.get(), alignment) {
-        // SAFETY: the raw contract keeps the heap, requested arena, callbacks, and output live;
-        // checked layout and slice-count construction satisfy the typed allocation boundary.
-        Ok(layout) => unsafe {
-            mi_arenas_alloc_aligned_typed(ArenaAllocTypedArgs {
-                heap,
-                layout,
-                align_offset: crate::core_types::AlignmentOffset::new(0),
-                arena_slice_count,
-                commit,
-                allow_large,
-                req_arena,
-                tseq,
-                numa_node,
-                memid,
-            })
-        },
-        // SAFETY: the raw contract keeps OS configuration, requested arena, callbacks, and output
-        // live; this preserves the prior fallback inputs after checked layout rejection.
-        Err(_) => {
-            // SAFETY: the raw contract keeps OS configuration and the requested
-            // arena live for this synchronous fallback attempt.
-            let result = unsafe {
-                mi_arena_os_alloc_aligned(
-                    ArenaOsAllocRequest {
-                        size: size.get(),
-                        alignment,
-                        align_offset: 0,
-                    },
-                    commit,
-                    allow_large,
-                    req_arena
-                        .map(ArenaPtr::as_ptr)
-                        .unwrap_or(ptr::null_mut())
-                        .cast::<c_void>(),
                 )
             };
             // SAFETY: the raw boundary keeps `memid` aligned and uniquely
@@ -1261,9 +1151,6 @@ unsafe fn mi_arenas_page_try_find_abandoned(
     // SAFETY: the caller keeps the thread heap's initialized TLD association
     // live and stable while its thread sequence is read.
     let tseq = crate::core_types::ThreadSeq::new(unsafe { (*(*theap).tld).thread_seq });
-    // SAFETY: `heap` is the live borrowed heap resolved above, whose exclusive
-    // arena selection remains stable for the search.
-    let req_arena = unsafe { (*heap.cast::<MiHeapPrefix>()).exclusive_arena };
     let slice_count_usize = slice_count.get() as usize;
 
     let bin = mi_bin_from_block_size(block_size);
@@ -1388,7 +1275,6 @@ unsafe fn mi_arenas_page_try_find_abandoned(
     unsafe {
         mi_forall_suitable_arenas(
             borrowed_heap,
-            ArenaPtr::new(req_arena),
             tseq,
             true,
             any_numa,
@@ -1423,19 +1309,8 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
     // SAFETY: the caller keeps the current thread heap's initialized TLD
     // association live and stable throughout the allocation attempt.
     let tld = unsafe { (*theap).tld };
-    // SAFETY: `heap` is the live borrowed heap resolved above, whose requested
-    // exclusive arena remains stable for this operation.
-    let req_arena = unsafe { (*heap.cast::<MiHeapPrefix>()).exclusive_arena };
-    // SAFETY: the live heap prefix keeps its initialized NUMA policy readable.
-    let heap_numa =
-        crate::core_types::NumaNode::new(unsafe { (*heap.cast::<MiHeapPrefix>()).numa_node });
     // SAFETY: the live TLD keeps its initialized NUMA policy readable.
-    let tld_numa = crate::core_types::NumaNode::new(unsafe { (*tld).numa_node });
-    let numa_node = if !heap_numa.is_any() {
-        heap_numa
-    } else {
-        tld_numa
-    };
+    let numa_node = crate::core_types::NumaNode::new(unsafe { (*tld).numa_node });
 
     let slice_count_usize = slice_count.get() as usize;
     let alloc_size = mi_size_of_slices(slice_count_usize);
@@ -1455,7 +1330,7 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
         // SAFETY: the live initialized TLD remains stable under current-thread ownership.
         let thread_seq = crate::core_types::ThreadSeq::new(unsafe { (*tld).thread_seq });
         // SAFETY: the fresh-page contract keeps the heap/TLD association, arena registry, and
-        // requested arena/backing live while the owned allocation result is produced.
+        // backing live while the owned allocation result is produced.
         let arena_allocation = unsafe {
             mi_arenas_try_alloc(
                 heap_borrowed,
@@ -1463,7 +1338,6 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
                 page_alignment,
                 commit,
                 allow_large,
-                ArenaPtr::new(req_arena),
                 thread_seq,
                 numa_node,
             )
@@ -1520,10 +1394,9 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
                 align_offset: 0,
             }
         };
-        // SAFETY: the fresh-area contract keeps OS state, requested arena, and
-        // callbacks live for the synchronous allocation result.
+        // SAFETY: the fresh-area contract keeps OS state and callbacks live for the synchronous allocation result.
         let (start, memid) =
-            unsafe { mi_arena_os_alloc_aligned(request, commit, allow_large, req_arena.cast()) }
+            unsafe { mi_arena_os_alloc_aligned(request, commit, allow_large) }
                 .ok()?;
         let start = start.cast::<u8>();
         // SAFETY: the OS allocator returned this live allocation and matching
@@ -2295,35 +2168,6 @@ pub(crate) unsafe fn _mi_arenas_page_free_typed<S>(
     // `owner` is the live local heap responsible for its release accounting.
     // Both remain valid while the internal path unregisters and frees backing.
     unsafe { _mi_arenas_page_free_internal(page, Some(owner)) }
-}
-
-/// # Safety
-/// `page` must be non-null live page metadata already detached from its queue,
-/// marked abandoned, and retaining the claimed thread-free owner bit.
-/// `current_theap` must be its live current-thread local heap association and
-/// stats owner. Page geometry, lists, MemId, heap, and arena membership must
-/// remain stable; concurrent claim, relink, or teardown is excluded, while
-/// protocol remote-free publication remains allowed.
-pub(crate) unsafe fn _mi_arenas_page_abandon(
-    page: *mut mi_page_t,
-    current_theap: *mut mi_theap_t,
-) -> crate::core_types::PageAbandonOutcome {
-    // SAFETY: the caller has detached this live page, cleared its thread heap,
-    // marked it abandoned, and retains the claimed thread-free owner bit.
-    let page_ptr = unsafe { PagePtr::new_unchecked(page) };
-    // SAFETY: the raw abandon boundary above establishes live abandoned page
-    // metadata with the remote-free ownership claim still held.
-    let page = unsafe { crate::allocator::raw_bridge::assume_owned_abandoned_page(page_ptr) };
-    // SAFETY: the caller supplies the non-null live current-thread local heap
-    // matching this page's retained association and abandoned stats owner.
-    let current_theap = unsafe {
-        crate::core_types::ThreadHeapLocal::new_unchecked(
-            crate::core_types::ThreadHeapPtr::new_unchecked(current_theap),
-        )
-    };
-    // SAFETY: the typed witnesses retain active claimed ownership and the matching local heap; the
-    // raw contract excludes competing mutation while publication and claim release run synchronously.
-    unsafe { _mi_arenas_page_abandon_internal(page, current_theap) }
 }
 
 /// Link a detached, claimed, abandoned non-arena page onto `heap`'s

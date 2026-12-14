@@ -8,8 +8,6 @@
 #include <stddef.h>
 #include <stdint.h>
 typedef struct mi_heap_s mi_heap_t;
-typedef struct mi_heap_area_s mi_heap_area_t;
-typedef bool (*mi_block_visit_fun)(const mi_heap_t*, const mi_heap_area_t*, void*, size_t, void*);
 typedef enum mi_option_e {
   mi_option_purge_delay = 15,
   mi_option_arena_purge_mult = 23,
@@ -56,11 +54,9 @@ struct Api {
   void (*raw_thread_init)() = nullptr;
   void (*raw_thread_done)() = nullptr;
   mi_heap_t* (*heap_new)() = nullptr;
-  void (*heap_delete)(mi_heap_t*) = nullptr;
+  void (*heap_destroy)(mi_heap_t*) = nullptr;
   void (*raw_heap_collect)(mi_heap_t*, bool) = nullptr;
-  bool (*visit)(const mi_heap_t*, bool, mi_block_visit_fun, void*) = nullptr;
   long (*raw_option_get)(mi_option_t) = nullptr;
-  void (*raw_option_set)(mi_option_t, long) = nullptr;
 
   template<class T> void load(T& field, const char* name, bool required = true) {
     auto p = dlsym(handle, name);
@@ -80,8 +76,9 @@ struct Api {
     if (raw_heap_collect) raw_heap_collect(h, force);
     else collect(force);
   }
+  // -1: the sealed `rimalloc_*` ABI has no option getter. Both libraries take
+  // their options from `MIMALLOC_*` environment variables only.
   long option_get(mi_option_t opt) const { return raw_option_get ? raw_option_get(opt) : -1; }
-  void option_set(mi_option_t opt, long val) const { if (raw_option_set) raw_option_set(opt, val); }
 
   explicit Api(const std::string& path) {
     handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -92,7 +89,7 @@ struct Api {
       load(collect, "rimalloc_collect");
       load(heap_new, "rimalloc_heap_new");
       load(raw_rimalloc_heap_alloc, "rimalloc_heap_alloc");
-      load(heap_delete, "rimalloc_heap_destroy");
+      load(heap_destroy, "rimalloc_heap_destroy");
     } else {
       load(raw_mi_malloc, "mi_malloc");
       load(free, "mi_free");
@@ -101,11 +98,9 @@ struct Api {
       load(raw_thread_done, "mi_thread_done");
       load(heap_new, "mi_heap_new");
       load(raw_mi_heap_malloc, "mi_heap_malloc");
-      load(heap_delete, "mi_heap_delete");
+      load(heap_destroy, "mi_heap_destroy");
       load(raw_heap_collect, "mi_heap_collect");
-      load(visit, "mi_heap_visit_blocks");
       load(raw_option_get, "mi_option_get");
-      load(raw_option_set, "mi_option_set");
     }
     // Reject a dependency's symbols (e.g. an accidental system mimalloc).
     void* primary_alloc = raw_rimalloc_alloc
@@ -172,24 +167,10 @@ static void release(Api& api, std::vector<void*>& pointers) {
 }
 
 using Pages = std::vector<std::vector<void*>>;
-static bool page_visitor(const mi_heap_t*, const mi_heap_area_t*, void* block, size_t, void* arg) {
-  auto& pages = *static_cast<Pages*>(arg);
-  if (!block) pages.emplace_back();
-  else {
-    if (pages.empty()) std::abort();
-    pages.back().push_back(block);
-  }
-  return true;
-}
-static Pages group_pages(Api& api, mi_heap_t* heap, const std::vector<void*>& all) {
+// Groups blocks by the 64 KiB arena slice that holds them, the same way for
+// both libraries: a small-object page is one slice, a larger page several.
+static Pages group_pages(const std::vector<void*>& all) {
   Pages pages;
-  if (api.visit) {
-    if (!api.visit(heap, true, page_visitor, &pages)) throw std::runtime_error("heap visitor failed");
-    pages.erase(std::remove_if(pages.begin(), pages.end(), [](const auto& p) { return p.empty(); }), pages.end());
-    return pages;
-  }
-  // Fallback for sealed `rimalloc_*` C ABI without `mi_heap_visit_blocks`:
-  // group blocks by 64 KiB allocator slice address.
   std::unordered_map<uintptr_t, size_t> slice_to_idx;
   for (void* p : all) {
     uintptr_t slice = reinterpret_cast<uintptr_t>(p) & ~static_cast<uintptr_t>(65536 - 1);
@@ -206,13 +187,11 @@ static void occupancy(Api& api, const Config& c) {
   auto before = snapshot(); auto start = Clock::now();
   allocate(api, all, c.block, heap);
   const auto fill_ns = elapsed(start);
-  Pages pages = group_pages(api, heap, all);
+  Pages pages = group_pages(all);
   size_t visited = 0;
   for (auto& page : pages) visited += page.size();
-  if (visited != all.size() || pages.empty()) throw std::runtime_error("heap visitor allocation count mismatch");
+  if (visited != all.size() || pages.empty()) throw std::runtime_error("page grouping lost allocations");
   emit("filled", 0, fill_ns, all.size(), all.size() * c.block, before, pages.size());
-  // The visitor determines actual allocation pages, without address masking or
-  // assuming that Rust and C choose identical page geometries.
   for (size_t step = 0; step < 4; ++step) {
     size_t live = 0, count = 0, occupied = 0;
     for (const auto& page : pages) verify(page, c.block);
@@ -235,9 +214,9 @@ static void occupancy(Api& api, const Config& c) {
   std::vector<void*> packed(pages.size());
   before = snapshot(); start = Clock::now(); allocate(api, packed, c.block, heap);
   const double packed_ns = elapsed(start);
-  Pages packed_pages = group_pages(api, heap, packed);
+  Pages packed_pages = group_pages(packed);
   emit("packed-same-live", 0, packed_ns, packed.size(), packed.size() * c.block, before, packed_pages.size());
-  verify(packed, c.block); release(api, packed); api.heap_delete(heap); api.collect(true);
+  verify(packed, c.block); release(api, packed); api.heap_destroy(heap); api.collect(true);
 }
 
 static void cross_thread(Api& api, const Config& c) {
@@ -458,16 +437,22 @@ int main(int argc, char** argv) {
     const long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) throw std::runtime_error("cannot determine OS page size");
     os_page = static_cast<size_t>(page);
+    // Immediate purge for the pressure/refault experiment, set the one way
+    // both libraries read: the environment, before the library is loaded.
+    const bool immediate_purge = c.scenario == "decommit-oscillation";
+    if (immediate_purge && (setenv("MIMALLOC_PURGE_DELAY", "0", 1) || setenv("MIMALLOC_ARENA_PURGE_MULT", "1", 1)))
+      throw std::runtime_error("cannot set the purge environment");
     Api api(c.library);
     std::cout.precision(17);
     if (c.scenario == "burst-idle") { burst_idle(api, c); return 0; }
-    if (c.scenario == "decommit-oscillation") {
-      api.option_set(mi_option_purge_delay, 0);
-      api.option_set(mi_option_arena_purge_mult, 1);
+    long purge_delay = api.option_get(mi_option_purge_delay);
+    if (immediate_purge) {
+      if (purge_delay > 0) throw std::runtime_error("the library ignored MIMALLOC_PURGE_DELAY");
+      purge_delay = 0;
     }
     std::cout << "{\"phase\":\"baseline\",\"cycle\":0,\"elapsed_ns\":0,\"operations\":0,\"live_bytes\":0,\"rss_bytes\":"
               << snapshot().rss << ",\"rss_delta_bytes\":0,\"minor_faults\":0,\"major_faults\":0,\"occupied_pages\":-1,\"purge_delay_ms\":"
-              << api.option_get(mi_option_purge_delay) << "}\n";
+              << purge_delay << "}\n";
     if (c.scenario == "segment-occupancy") occupancy(api, c);
     else if (c.scenario == "cross-thread") cross_thread(api, c);
     else if (c.scenario == "decommit-oscillation") oscillation(api, c);

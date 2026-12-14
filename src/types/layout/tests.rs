@@ -48,11 +48,11 @@ fn zeroing_and_alignment_flags_are_explicit() {
     let zalloc = LayoutRequest::zalloc(8).expect("zalloc layout");
     assert_eq!(zalloc.zeroed(), Zeroed::Yes);
 
-    let aligned = LayoutRequest::aligned(8, 64).expect("aligned layout");
+    let aligned = LayoutRequest::aligned_at(8, 64, AlignmentOffset::new(0), Zeroed::No).expect("aligned layout");
     assert_eq!(aligned.alignment().get(), 64);
 
     assert_eq!(
-        LayoutRequest::aligned(8, 24).err(),
+        LayoutRequest::aligned_at(8, 24, AlignmentOffset::new(0), Zeroed::No).err(),
         Some(LayoutError::AlignmentInvalid)
     );
 }

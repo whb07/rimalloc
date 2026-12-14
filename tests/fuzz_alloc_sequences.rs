@@ -299,7 +299,6 @@ unsafe fn run_program(input: &[u8]) {
             unsafe { Rimalloc.deallocate(block.ptr, block.layout) };
         }
     }
-    heap.abandon();
 }
 
 #[test]

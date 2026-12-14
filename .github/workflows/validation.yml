@@ -63,6 +63,8 @@ jobs:
         env:
           RIMALLOC_REUSE_RELEASE_ARTIFACTS: "1"
         run: scripts/check-release-ld-preload.py
+      - name: No unwinding across the C boundary and a hidden personality routine
+        run: scripts/check-no-unwind-artifact.py
       - name: C++ consumers for interpose static/dynamic override artifacts
         env:
           RIMALLOC_REUSE_RELEASE_ARTIFACTS: "1"
@@ -177,6 +179,8 @@ jobs:
         run: scripts/check-hooks-backend.sh
       - name: Hooks rustdoc and intra-doc links
         env:
+          # Both: build.rs derives `mi_os_process` from RUSTFLAGS.
+          RUSTFLAGS: --cfg mi_pal="hooks"
           RUSTDOCFLAGS: --cfg mi_pal="hooks" -D warnings
         run: cargo doc --no-deps --no-default-features --target-dir target/hooks-doc
       - name: Bare-metal AArch64 kernel in QEMU

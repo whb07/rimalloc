@@ -132,7 +132,6 @@ unsafe fn mi_meta_page_zalloc() -> *mut mi_meta_page_t {
             0,
             true,
             MI_SECURE == 0,
-            ptr::null_mut(),
             0,
             -1,
             ptr::addr_of_mut!(memid),

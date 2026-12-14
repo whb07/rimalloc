@@ -164,7 +164,6 @@ unsafe fn run_seed(seed: u64) {
             unsafe { Rimalloc.deallocate(block.ptr, block.layout) };
         }
     }
-    heap.abandon();
 }
 
 #[test]

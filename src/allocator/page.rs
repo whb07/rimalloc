@@ -43,7 +43,7 @@ mod lifecycle;
 mod queues;
 mod stats_bin;
 mod validation;
-#[cfg(any(all(not(mi_pal = "hooks"), not(miri)), feature = "bench-diagnostics"))]
+#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
 pub use bins::_mi_bin_size;
 pub(crate) use bins::{mi_bin_from_block_size, mi_bin_from_usable, mi_good_size_typed};
 use counts::{
@@ -361,6 +361,8 @@ unsafe fn _mi_page_free_after_remove<S>(
     destroyed
 }
 
+// Reached only from the assembly fast path of the interposed `free`.
+#[cfg(mi_c_malloc_fast)]
 pub(crate) unsafe extern "C" fn _mi_page_retire(page: *mut mi_page_t) {
     unsafe {
         let active = crate::allocator::raw_bridge::assume_active_page(
@@ -2551,7 +2553,7 @@ mod tests {
         let mut transitions = 0usize;
         for wsize in 1..=((4 * 1024 * 1024) / 8 + 1024) {
             let size = wsize * MI_INTPTR_SIZE;
-            let bin = bins::_mi_bin(size);
+            let bin = bins::mi_bin_impl(size);
             let alt_bin = upstream_bin4(size);
             assert!(alt_bin <= MI_BIN_HUGE as u8);
             if bin != last_bin {

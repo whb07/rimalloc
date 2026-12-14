@@ -78,7 +78,6 @@ pub const MI_LARGE_MAX_OBJ_SIZE: usize = if MI_ENABLE_LARGE_PAGES != 0 {
 };
 pub const MI_LARGE_MAX_OBJ_WSIZE: usize = MI_LARGE_MAX_OBJ_SIZE / core::mem::size_of::<usize>();
 
-pub type mi_arena_id_t = *mut c_void;
 pub type mi_threadid_t = usize;
 pub type mi_msecs_t = i64;
 pub type mi_thread_local_t = usize;
@@ -103,7 +102,7 @@ pub const MI_PADDING_WSIZE: usize = if MI_PADDING_SIZE == 0 {
     MI_PADDING_SIZE.div_ceil(core::mem::size_of::<*const c_void>())
 };
 
-#[cfg(not(mi_pal = "hooks"))]
+#[cfg(mi_os_process)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct mi_process_info_t {
@@ -152,84 +151,6 @@ pub struct mi_padding_s {
 
 pub type mi_padding_t = mi_padding_s;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_heap_area_t {
-    pub blocks: *mut c_void,
-    pub reserved: usize,
-    pub committed: usize,
-    pub used: usize,
-    pub block_size: usize,
-    pub full_block_size: usize,
-    pub reserved1: *mut c_void,
-}
-
-/// Output callback used by registered output and `*_print_out` APIs.
-///
-/// Nullability: registrations and direct print APIs accept `None`; `msg` is a
-/// non-null C string for each callback invocation; `arg` may be null and is
-/// passed back opaquely. Lifetime: registered function pointers and arguments
-/// must stay valid until replaced or cleared; direct print callbacks must stay
-/// valid for the call duration. Threading: output may be invoked from any
-/// thread that emits diagnostics or stats. Reentrancy: allocator calls from the
-/// callback follow the C contract and are parity-tested, but callback code must
-/// tolerate allocator reentry. Unwind: the callback must not panic or unwind
-/// across the C ABI.
-pub type mi_output_fun = unsafe extern "C" fn(msg: *const c_char, arg: *mut c_void);
-
-/// Heap-visitor callback used by subprocess heap traversal.
-///
-/// Nullability: traversal APIs accept `None`; `heap` is non-null for normal
-/// callback invocations and `arg` may be null. Lifetime: the callback and
-/// `arg` must remain valid for the traversal call, and the heap pointer is
-/// allocator-owned and valid only during the callback. Threading: invocation
-/// follows the calling traversal and allocator state. Reentrancy: allocator
-/// calls from the callback follow the C contract and are parity-tested, but
-/// callback code must tolerate allocator reentry. Unwind: the callback must not
-/// panic or unwind across the C ABI.
-pub type mi_heap_visit_fun = unsafe extern "C" fn(heap: *mut mi_heap_t, arg: *mut c_void) -> bool;
-
-/// Block-visitor callback used by heap and thread-heap block traversal.
-///
-/// Nullability: traversal APIs accept `None`; `heap` and `area` are non-null
-/// for normal callback invocations; `block` is non-null when blocks are being
-/// visited and may be null for area-only visitation; `arg` may be null.
-/// Lifetime: callback pointers and `arg` must remain valid for the traversal
-/// call, and all allocator-owned pointers are valid only during the callback.
-/// Threading: invocation follows the calling traversal and allocator state.
-/// Reentrancy: allocator calls from the callback follow the C contract and are
-/// parity-tested, but callback code must tolerate allocator reentry. A callback
-/// returning `true` may allocate and change availability, but must not free or
-/// invalidate the current page backing or change its block geometry before the
-/// next callback invocation or traversal return, and must not mutate the
-/// current `mi_heap_area_t` descriptor. Unwind: the callback must not panic or
-/// unwind across the C ABI.
-pub type mi_block_visit_fun = unsafe extern "C" fn(
-    heap: *const mi_heap_t,
-    area: *const mi_heap_area_t,
-    block: *mut c_void,
-    block_size: usize,
-    arg: *mut c_void,
-) -> bool;
-
-/// Managed-memory commit/decommit callback used by `mi_manage_memory`.
-///
-/// Nullability: `mi_manage_memory` accepts `None`; `start` is non-null for
-/// normal commit/decommit ranges; `is_zero` may be null when the caller does
-/// not request a zero-state result; `user_arg` may be null and is passed back
-/// opaquely. Lifetime: the callback and `user_arg` must remain valid for the
-/// managed arena lifetime that stores them. Threading: mimalloc may invoke the
-/// callback from threads using the managed arena. Reentrancy: allocator calls
-/// from the callback follow the C contract and are parity-tested, but callback
-/// code must tolerate allocator reentry. Unwind: the callback must not panic or
-/// unwind across the C ABI.
-pub type mi_commit_fun_t = unsafe extern "C" fn(
-    commit: bool,
-    start: *mut c_void,
-    size: usize,
-    is_zero: *mut bool,
-    user_arg: *mut c_void,
-) -> bool;
 pub type mi_claim_fun_t =
     unsafe extern "C" fn(slice_index: usize, arena: *mut mi_arena_t, keep_set: *mut bool) -> bool;
 pub type mi_forall_set_fun_t = unsafe extern "C" fn(
@@ -249,9 +170,6 @@ pub type mi_arena_pages_t = mi_arena_pages_s;
 
 #[repr(C)]
 pub struct mi_subproc_s {
-    pub subproc_seq: usize,
-    pub next: *mut mi_subproc_t,
-    pub prev: *mut mi_subproc_t,
     pub arena_count: AtomicUsize,
     pub arenas: [*mut mi_arena_t; MI_MAX_ARENAS],
     pub arena_reserve_lock: mi_lock_t,
@@ -259,7 +177,6 @@ pub struct mi_subproc_s {
     pub heap_main: *mut mi_heap_t,
     pub heaps: *mut mi_heap_t,
     pub heaps_lock: mi_lock_t,
-    pub thread_count: AtomicUsize,
     pub thread_total_count: AtomicUsize,
     pub heap_count: AtomicUsize,
     pub heap_total_count: AtomicUsize,
@@ -291,13 +208,7 @@ pub struct mi_arena_s {
     pub slice_count: usize,
     pub info_slices: usize,
     pub numa_node: i32,
-    pub is_exclusive: bool,
-    pub _padding: [u8; 7],
     pub purge_expire: AtomicI64,
-    pub commit_fun: Option<mi_commit_fun_t>,
-    pub commit_fun_arg: *mut c_void,
-    pub total_size: usize,
-    pub parent: *mut mi_arena_t,
     pub slices_free: *mut mi_bbitmap_t,
     pub slices_committed: *mut mi_bitmap_t,
     pub slices_dirty: *mut mi_bitmap_t,
@@ -315,9 +226,6 @@ pub struct mi_heap_s {
     pub next: *mut mi_heap_t,
     pub prev: *mut mi_heap_t,
     pub theap: mi_thread_local_t,
-    pub exclusive_arena: *mut mi_arena_t,
-    pub numa_node: i32,
-    pub _padding: u32,
     pub theaps: *mut mi_theap_t,
     pub theaps_lock: mi_lock_t,
     pub abandoned_count: [AtomicUsize; MI_BIN_COUNT],
@@ -430,26 +338,6 @@ pub struct mi_option_desc_t {
     pub option: crate::allocator::options::mi_option_t,
     pub name: *const c_char,
     pub legacy_name: *const c_char,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_subproc_id_t {
-    _mi_subproc_id: *mut c_void,
-}
-
-impl mi_subproc_id_t {
-    #[inline]
-    pub(crate) fn from_ptr<T>(ptr: *mut T) -> Self {
-        Self {
-            _mi_subproc_id: ptr.cast::<c_void>(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn as_ptr<T>(self) -> *mut T {
-        self._mi_subproc_id.cast::<T>()
-    }
 }
 
 #[cfg(test)]

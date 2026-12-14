@@ -869,25 +869,6 @@ impl ArenaPtr {
         })
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn is_exclusive(self) -> bool {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized arena live and its policy
-        // fields stable while the exclusive flag is copied.
-        unsafe { ptr::read(ptr::addr_of!((*raw).is_exclusive)) }
-    }
-
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn parent(self) -> Option<ArenaPtr> {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized arena live and stabilizes
-        // its parent association while the raw pointer value is copied.
-        ArenaPtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).parent)) })
-    }
 }
 define_ptr_wrapper!(SubprocPtr, mi_subproc_t, "Non-null raw subproc metadata");
 
@@ -953,18 +934,6 @@ impl SubprocPtr {
         // aligned embedded heaps lock therefore has a non-null field address.
         MiLockPtr::from_nonnull(unsafe {
             NonNull::new_unchecked(ptr::addr_of_mut!((*raw).heaps_lock))
-        })
-    }
-
-    /// # Safety
-    /// The subproc pointer must refer to subproc metadata whose count field is valid.
-    #[inline(always)]
-    pub(crate) unsafe fn thread_count_cell(self) -> AtomicUsizeField {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the subprocess live; its aligned thread count
-        // is initialized and all concurrent access uses the atomic protocol.
-        AtomicUsizeField::from_raw(unsafe {
-            ptr::addr_of_mut!((*raw).thread_count).cast::<usize>()
         })
     }
 
@@ -1233,11 +1202,6 @@ impl PageBlockLayout {
     }
 
     #[inline(always)]
-    pub(crate) fn block_size(self) -> BlockSize {
-        self.block_size
-    }
-
-    #[inline(always)]
     fn block_at_validated(self, index: usize) -> BlockPtr {
         let byte_offset = index * self.block_size.get();
         let address = self.area.start_address() + byte_offset;
@@ -1293,14 +1257,6 @@ impl PageBlockRange {
         }
         let index = byte_offset / self.block_size.get();
         (index < self.block_count).then_some(index)
-    }
-
-    #[inline(always)]
-    pub(crate) fn block_at(self, index: usize) -> Option<BlockPtr> {
-        (index < self.block_count).then(|| {
-            // SAFETY: the branch bounds `index` to this validated range.
-            unsafe { self.block_at_offset_unchecked(index) }
-        })
     }
 
     #[inline(always)]

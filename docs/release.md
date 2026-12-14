@@ -52,5 +52,8 @@ Before tagging a release:
    pass.
 3. Platform consumer checks pass (`scripts/check-release-thread-stress.py`,
    `scripts/check-macos-interpose.py` on macOS, and the Linux release artifact
-   consumer/dlopen/`LD_PRELOAD`/C++ scripts on Linux).
+   consumer/dlopen/`LD_PRELOAD`/C++ scripts and
+   `scripts/check-no-unwind-artifact.py` on Linux).
+   `scripts/check-release-reproducibility.py` builds the artifacts from two
+   clean checkouts of the committed tree and compares their manifests.
 4. `CHANGELOG.md` documents all user-visible API, ABI, and behavior changes.

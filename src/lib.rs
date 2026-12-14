@@ -88,6 +88,17 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(missing_docs, missing_debug_implementations, rustdoc::bare_urls)]
 
+// `build.rs` defines `mi_os_process` from the flags Cargo reports. Flags that
+// reach only the compiler (`RUSTDOCFLAGS` without `RUSTFLAGS`) would leave the
+// two out of step and silently select a mixed configuration.
+#[cfg(any(
+    all(mi_os_process, any(mi_pal = "hooks", miri)),
+    not(any(mi_os_process, mi_pal = "hooks", miri))
+))]
+compile_error!(
+    "cfg `mi_os_process` disagrees with `mi_pal`/`miri`: pass `--cfg mi_pal=\"hooks\"` in RUSTFLAGS as well as RUSTDOCFLAGS"
+);
+
 #[cfg(any(feature = "std", miri))]
 extern crate std;
 
@@ -162,7 +173,7 @@ pub mod __artifact {
 #[allow(missing_docs)]
 pub mod __capi {
     use core::ffi::c_void;
-    use core::ptr;
+    use core::ptr::{self, NonNull};
 
     #[repr(C)]
     #[derive(Debug)]
@@ -193,55 +204,46 @@ pub mod __capi {
         }
     }
 
+    type Heap = Option<NonNull<crate::types::mi_heap_t>>;
+
+    #[inline]
+    unsafe fn alloc_in(heap: Heap, size: usize, align: usize, zero: bool) -> *mut c_void {
+        let Some(align) = valid_align(align) else {
+            return ptr::null_mut();
+        };
+        let mut usable = 0;
+        unsafe { crate::safe::alloc_routed(heap, size, align, zero, &mut usable).cast() }
+    }
+
+    #[inline]
+    unsafe fn realloc_in(heap: Heap, p: *mut c_void, new_size: usize, align: usize) -> *mut c_void {
+        let Some(align) = valid_align(align) else {
+            return ptr::null_mut();
+        };
+        unsafe { crate::safe::realloc_in(heap, p.cast(), new_size, align, false, false) }
+            .0
+            .cast()
+    }
+
     /// # Safety
     /// Returned pointer must be released through `free` or `free_sized`.
     #[inline]
     pub unsafe fn alloc(size: usize, align: usize) -> *mut c_void {
-        let Some(align) = valid_align(align) else {
-            return ptr::null_mut();
-        };
-        unsafe {
-            if align == 1 || crate::allocator::aligned::mi_malloc_satisfies_alignment(size, align) {
-                crate::allocator::alloc::mi_malloc(size)
-            } else {
-                crate::allocator::aligned::mi_malloc_aligned(size, align)
-            }
-        }
+        unsafe { alloc_in(None, size, align, false) }
     }
 
     /// # Safety
     /// Returned pointer must be released through `free` or `free_sized`.
     #[inline]
     pub unsafe fn zalloc(size: usize, align: usize) -> *mut c_void {
-        let Some(align) = valid_align(align) else {
-            return ptr::null_mut();
-        };
-        unsafe {
-            if align == 1 || crate::allocator::aligned::mi_malloc_satisfies_alignment(size, align) {
-                crate::allocator::alloc::mi_zalloc(size)
-            } else {
-                crate::allocator::aligned::mi_zalloc_aligned(size, align)
-            }
-        }
+        unsafe { alloc_in(None, size, align, true) }
     }
 
     /// # Safety
     /// `p` must be null or a live allocation returned by this allocator.
     #[inline]
     pub unsafe fn realloc(p: *mut c_void, new_size: usize, align: usize) -> *mut c_void {
-        let Some(align) = valid_align(align) else {
-            return ptr::null_mut();
-        };
-        unsafe {
-            if align == 1
-                || (crate::allocator::aligned::mi_malloc_satisfies_alignment(new_size, align)
-                    && (p.is_null() || (p as usize).is_multiple_of(align)))
-            {
-                crate::allocator::alloc::mi_realloc(p, new_size)
-            } else {
-                crate::allocator::aligned::mi_realloc_aligned(p, new_size, align)
-            }
-        }
+        unsafe { realloc_in(None, p, new_size, align) }
     }
 
     /// # Safety
@@ -321,16 +323,9 @@ pub mod __capi {
     /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
     pub unsafe fn heap_alloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
-        let Some(align) = valid_align(align) else {
-            return ptr::null_mut();
-        };
-        let heap = heap.cast::<crate::types::mi_heap_t>();
-        unsafe {
-            if align == 1 || crate::allocator::aligned::mi_malloc_satisfies_alignment(size, align) {
-                crate::allocator::alloc::mi_heap_malloc(heap, size)
-            } else {
-                crate::allocator::aligned::mi_heap_malloc_aligned(heap, size, align)
-            }
+        match NonNull::new(heap.cast()) {
+            Some(heap) => unsafe { alloc_in(Some(heap), size, align, false) },
+            None => ptr::null_mut(),
         }
     }
 
@@ -338,16 +333,9 @@ pub mod __capi {
     /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
     pub unsafe fn heap_zalloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
-        let Some(align) = valid_align(align) else {
-            return ptr::null_mut();
-        };
-        let heap = heap.cast::<crate::types::mi_heap_t>();
-        unsafe {
-            if align == 1 || crate::allocator::aligned::mi_malloc_satisfies_alignment(size, align) {
-                crate::allocator::alloc::mi_heap_zalloc(heap, size)
-            } else {
-                crate::allocator::aligned::mi_heap_zalloc_aligned(heap, size, align)
-            }
+        match NonNull::new(heap.cast()) {
+            Some(heap) => unsafe { alloc_in(Some(heap), size, align, true) },
+            None => ptr::null_mut(),
         }
     }
 
@@ -361,19 +349,9 @@ pub mod __capi {
         new_size: usize,
         align: usize,
     ) -> *mut c_void {
-        let Some(align) = valid_align(align) else {
-            return ptr::null_mut();
-        };
-        let heap = heap.cast::<crate::types::mi_heap_t>();
-        unsafe {
-            if align == 1
-                || (crate::allocator::aligned::mi_malloc_satisfies_alignment(new_size, align)
-                    && (p.is_null() || (p as usize).is_multiple_of(align)))
-            {
-                crate::allocator::alloc::mi_heap_realloc(heap, p, new_size)
-            } else {
-                crate::allocator::aligned::mi_heap_realloc_aligned(heap, p, new_size, align)
-            }
+        match NonNull::new(heap.cast()) {
+            Some(heap) => unsafe { realloc_in(Some(heap), p, new_size, align) },
+            None => ptr::null_mut(),
         }
     }
 }

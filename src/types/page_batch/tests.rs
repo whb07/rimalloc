@@ -285,11 +285,15 @@ impl SamePageBlocks {
                 // Disable guarded sampling on this fixture's private thread heap so
                 // filling a full 4096-block page never diverts a sampled block onto
                 // a separate guarded page mid-fill.
-                let theap = crate::allocator::heap::mi_heap_theap(heap);
+                let theap = crate::allocator::heap::mi_heap_theap_typed(
+                    crate::core_types::HeapPtr::new(heap),
+                )
+                .expect("heap has a thread heap")
+                .as_ptr();
                 (*theap).guarded_sample_rate = 0;
                 (*theap).guarded_sample_count = 0;
             }
-            let first = crate::allocator::alloc::mi_heap_malloc(heap, 16).cast::<mi_block_t>();
+            let first = crate::allocator::alloc::heap_alloc_with_usable(heap, 16, false, &mut 0).cast::<mi_block_t>();
             assert!(!first.is_null());
             let page = crate::internal::_mi_ptr_page(first.cast());
             let mut fixture = Self {
@@ -309,7 +313,7 @@ impl SamePageBlocks {
                 if fixture.selected_len == capacity {
                     return fixture;
                 }
-                let block = crate::allocator::alloc::mi_heap_malloc(heap, 16).cast::<mi_block_t>();
+                let block = crate::allocator::alloc::heap_alloc_with_usable(heap, 16, false, &mut 0).cast::<mi_block_t>();
                 assert!(!block.is_null());
                 assert!(
                     fixture.all_len < MAX_TRACKED_BLOCKS,
@@ -336,7 +340,7 @@ impl Drop for SamePageBlocks {
                 crate::allocator::free::mi_free(block.cast());
             }
             if !self.heap.is_null() {
-                crate::allocator::heap::mi_heap_delete(self.heap);
+                crate::allocator::heap::mi_heap_destroy(self.heap);
             }
         }
     }

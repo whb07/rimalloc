@@ -55,14 +55,11 @@ fn concurrent_private_heaps_create_allocate_and_bulk_destroy() {
                         block.as_ptr().cast::<u8>().write_bytes(0x5a, layout.size());
                     }
                     if iter % 3 == 0 {
-                        // Abandon transfers live blocks to the main heap; free afterward.
-                        heap.abandon();
-                        // SAFETY: surviving allocation from an abandoned heap.
-                        unsafe { Rimalloc.deallocate(block.cast(), layout) };
-                    } else {
-                        // Drop bulk-frees all allocations belonging to `heap`.
-                        drop(heap);
+                        // SAFETY: `block` belongs to `heap` and is freed once.
+                        unsafe { heap.deallocate(block.cast(), layout) };
                     }
+                    // Drop bulk-frees all allocations still belonging to `heap`.
+                    drop(heap);
                 }
             })
         })

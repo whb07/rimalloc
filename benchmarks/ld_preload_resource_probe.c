@@ -22,6 +22,38 @@ typedef struct {
 
 typedef bool (*owns_fn)(const void *);
 
+/* `rimalloc_stats_t` of include/rimalloc.h. */
+typedef struct allocator_stats {
+  uint64_t reserved_bytes;
+  uint64_t peak_reserved_bytes;
+  uint64_t committed_bytes;
+  uint64_t peak_committed_bytes;
+  uint64_t pages_active;
+  uint64_t pages_abandoned;
+  uint64_t arena_count;
+} allocator_stats_t;
+typedef bool (*stats_fn)(allocator_stats_t *);
+
+/* What the preloaded allocator itself reports, where it exports
+   `rimalloc_stats`; otherwise every allocator field of the record is null. */
+static bool allocator_snapshot(allocator_stats_t *out) {
+  static stats_fn stats;
+  static int looked_up;
+  if (!looked_up) {
+    stats = (stats_fn)dlsym(RTLD_DEFAULT, "rimalloc_stats");
+    looked_up = 1;
+  }
+  return stats != NULL && stats(out);
+}
+
+static void print_optional(bool present, uint64_t value) {
+  if (present) {
+    printf("%llu", (unsigned long long)value);
+  } else {
+    fputs("null", stdout);
+  }
+}
+
 typedef struct {
   pthread_mutex_t mutex;
   pthread_cond_t command_ready;
@@ -224,6 +256,8 @@ int main(void) {
   int remote = strcmp(scenario, "remote_free_1x1") == 0;
   if (remote && pthread_create(&owner, NULL, remote_owner, &fixture) != 0) return 2;
 
+  allocator_stats_t allocator_start = {0};
+  bool reported = allocator_snapshot(&allocator_start);
   process_snapshot_t start = snapshot();
   uint64_t started = monotonic_ns();
   size_t logical_peak;
@@ -237,6 +271,8 @@ int main(void) {
   }
   uint64_t wall_ns = monotonic_ns() - started;
   process_snapshot_t end = snapshot();
+  allocator_stats_t allocator_end = {0};
+  reported = reported && allocator_snapshot(&allocator_end);
 
   if (remote) {
     pthread_mutex_lock(&fixture.mutex);
@@ -259,17 +295,29 @@ int main(void) {
       "\"logical_live_bytes_peak\":%zu,\"logical_live_bytes_end\":0,"
       "\"rss_current_start\":%zu,\"rss_current_end\":%zu,\"rss_peak_end\":%zu,"
       "\"commit_current_start\":%zu,\"commit_current_end\":%zu,"
-      "\"commit_peak_end\":%zu,\"page_faults_delta\":%zu,"
-      "\"allocator_reserved_current_start\":null,"
-      "\"allocator_reserved_current_end\":null,\"allocator_reserved_peak_end\":null,"
-      "\"allocator_committed_current_start\":null,"
-      "\"allocator_committed_current_end\":null,"
-      "\"allocator_committed_peak_end\":null,\"allocator_pages_current_end\":null,"
-      "\"allocator_pages_abandoned_end\":null,\"exit_status\":0}\n",
+      "\"commit_peak_end\":%zu,\"page_faults_delta\":%zu",
       scenario, artifact_mode, features, size, alignment, threads, operations,
       (unsigned long long)wall_ns,
       (double)operations * 1000000000.0 / (double)wall_ns, logical_peak,
       start.rss_current, end.rss_current, end.rss_peak, start.commit_current,
       end.commit_current, end.commit_peak, end.page_faults - start.page_faults);
+  const struct {
+    const char *name;
+    uint64_t value;
+  } allocator_fields[] = {
+      {"allocator_reserved_current_start", allocator_start.reserved_bytes},
+      {"allocator_reserved_current_end", allocator_end.reserved_bytes},
+      {"allocator_reserved_peak_end", allocator_end.peak_reserved_bytes},
+      {"allocator_committed_current_start", allocator_start.committed_bytes},
+      {"allocator_committed_current_end", allocator_end.committed_bytes},
+      {"allocator_committed_peak_end", allocator_end.peak_committed_bytes},
+      {"allocator_pages_current_end", allocator_end.pages_active},
+      {"allocator_pages_abandoned_end", allocator_end.pages_abandoned},
+  };
+  for (size_t i = 0; i < sizeof(allocator_fields) / sizeof(allocator_fields[0]); i++) {
+    printf(",\"%s\":", allocator_fields[i].name);
+    print_optional(reported, allocator_fields[i].value);
+  }
+  puts(",\"exit_status\":0}");
   return 0;
 }

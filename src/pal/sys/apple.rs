@@ -1,6 +1,6 @@
 //! Declarations of the Darwin system library facts the PAL uses. No other file
-//! declares an OS symbol, constant or layout for this backend (PAL_SPEC.md
-//! section 9). `sys_tests.rs` checks all of them against the `libc` crate.
+//! declares an OS symbol, constant or layout for this backend.
+//! `tests/sys_apple.rs` checks all of them against the `libc` crate.
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 // Miri substitutes the thread-local and lock building blocks, which leaves
@@ -39,7 +39,6 @@ pub(crate) type clockid_t = core::ffi::c_uint;
 pub(crate) const CLOCK_MONOTONIC: clockid_t = 6;
 pub(crate) const RUSAGE_SELF: c_int = 0;
 pub(crate) const _SC_PAGESIZE: c_int = 29;
-pub(crate) const _SC_PHYS_PAGES: c_int = 200;
 
 pub(crate) const MACH_TASK_BASIC_INFO: c_int = 20;
 /// `sizeof(mach_task_basic_info) / sizeof(natural_t)`.
@@ -138,11 +137,6 @@ unsafe extern "C" {
         arg: *mut c_void,
         dso_handle: *const c_void,
     ) -> c_int;
-
-    #[link_name = "__stdoutp"]
-    pub(crate) static mut stdout: *mut c_void;
-    #[link_name = "__stderrp"]
-    pub(crate) static mut stderr: *mut c_void;
 }
 
 /// The calling thread's `errno` slot.

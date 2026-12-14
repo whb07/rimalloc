@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PAL_SPEC.md gate G4: a `#![no_std]` binary with its own panic handler links
+# A `#![no_std]` binary with its own panic handler links
 # rimalloc. With no arguments, builds and runs it for the host; each argument
 # is a further target to build for.
 

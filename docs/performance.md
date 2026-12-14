@@ -56,6 +56,10 @@ default. It is explicit only and not part of any default suite; see
   mean/median/min/p95/max, noisy/stable classification, and Rust/C geomean
   ratios. Prefer exact `--id-file` inputs for release reports so stale
   historical Criterion directories cannot leak into the aggregate.
+- For runs made by hand: `scripts/summarize-mimalloc-bench-logs.py` pairs
+  mimalloc-bench transcripts, `scripts/summarize-perf-stat.py` compares repeated
+  `perf stat -x` files, and `scripts/summarize-bench-diagnostics.py` summarizes
+  `bench-diagnostics` JSONL and checks its counter invariants.
 
 ## Fast Iteration
 
@@ -105,6 +109,11 @@ allocator/scenario/repetition and writes `resource-results.jsonl`. Those records
 contain process/resource consistency fields: start/end/peak RSS and commit,
 logical live and peak-live requested bytes, allocator current/peak committed
 bytes, combined page-fault deltas, normalized ratios, and timing variation.
+The process `commit` fields are `VmData`/`VmPeak` from `/proc/self/status`:
+address space, which includes arena reservations that were never touched. What
+the allocator actually committed is in the `allocator_committed_*` fields, which
+the Rust probe reads from `Stats::capture()` and the `LD_PRELOAD` probe from
+`rimalloc_stats`; they are null for an allocator that exports neither.
 
 The full gate separately runs `evidence_report`, preserves
 `evidence-report.json`, and validates its schema. That report contains page

@@ -1,5 +1,4 @@
-//! The contract between the allocator core and a platform backend
-//! (PAL_SPEC.md section 7).
+//! The contract between the allocator core and a platform backend.
 //!
 //! Each capability is a trait that a backend implements on a zero-sized type.
 //! Dispatch is static; the traits exist so that a backend missing an operation
@@ -7,7 +6,7 @@
 
 use core::ffi::{c_char, c_int, c_void};
 
-#[cfg(not(mi_pal = "hooks"))]
+#[cfg(mi_os_process)]
 use crate::types::mi_process_info_t;
 use crate::types::{mi_msecs_t, mi_theap_t, mi_threadid_t};
 
@@ -19,7 +18,6 @@ pub struct mi_os_mem_config_t {
     pub page_size: usize,
     pub large_page_size: usize,
     pub alloc_granularity: usize,
-    pub physical_memory_in_kib: usize,
     pub virtual_address_bits: usize,
     pub has_overcommit: bool,
     pub has_partial_free: bool,
@@ -73,7 +71,7 @@ pub(crate) trait Tls {
     }
 
     /// Returns what the slots took from the process, at process exit.
-    #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+    #[cfg(mi_os_process)]
     fn process_done() {}
 
     /// Unique among live threads, stable for the thread's life, greater than
@@ -147,7 +145,6 @@ pub(crate) trait Memory {
     }
     #[allow(clippy::too_many_arguments)]
     unsafe fn alloc(
-        hint_addr: *mut c_void,
         size: usize,
         try_alignment: usize,
         commit: bool,
@@ -174,7 +171,7 @@ pub(crate) trait Threads {
     /// Arranges for `_mi_thread_done` to run when a thread that has a heap
     /// exits.
     unsafe fn exit_hook_install();
-    #[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+    #[cfg(mi_os_process)]
     unsafe fn exit_hook_remove();
     /// Called when a thread first gets a heap, and with null when it gives the
     /// heap up.
@@ -186,7 +183,7 @@ pub(crate) trait Threads {
 }
 
 /// `abort` and the optional services. A backend that lacks a service keeps the
-/// default, and the core behaves correctly with it (PAL_SPEC.md section 7.3).
+/// default, and the core behaves correctly with it.
 pub(crate) trait Services {
     /// False if [`Services::random_buf`] may allocate or take C library
     /// locks, so a thread heap being initialized must seed itself weakly and
@@ -215,11 +212,6 @@ pub(crate) trait Services {
     /// Writes a nul-terminated diagnostic message.
     unsafe fn out_stderr(_msg: *const c_char) {}
 
-    /// True if `stream` is the C library's `stdout` or `stderr`.
-    fn is_stdio_stream(_stream: *mut c_void) -> bool {
-        false
-    }
-
     /// False if [`Services::getenv`] must not be called while the process is
     /// still loading.
     const GETENV_DURING_PRELOAD: bool = true;
@@ -238,7 +230,7 @@ pub(crate) trait Services {
     }
 
     /// Fills in what the platform knows; the core has set its own counters.
-    #[cfg(not(mi_pal = "hooks"))]
+    #[cfg(mi_os_process)]
     unsafe fn process_info(_pinfo: *mut mi_process_info_t) {}
 
     #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]

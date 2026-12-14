@@ -1,21 +1,19 @@
 //! Subprocess lifecycle and main-heap association.
 
-use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 use crate::allocator::arena::mi_arenas_unsafe_destroy;
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 use crate::allocator::heap::{_mi_heap_force_destroy, mi_heap_destroy};
 use crate::allocator::options::_mi_options_init;
 use crate::allocator::stats::{__mi_stat_increase_mt, mi_stats_header_init};
 use crate::internal::atomic::mi_lock_init;
 use crate::types::{
-    BorrowedSubproc, HeapPtr, HeapVisitCallback, HeapVisitCallbackArg, MainSubproc, MiLockGuard,
-    SubprocPtr,
-};
-use crate::types::{mi_heap_t, mi_heap_visit_fun, mi_subproc_id_t, mi_subproc_t, mi_theap_t};
+    BorrowedSubproc, HeapPtr, MainSubproc, MiLockGuard,
+    SubprocPtr};
+use crate::types::{mi_heap_t, mi_subproc_t, mi_theap_t};
 
 use super::{
     MiHeapMainPrefix, mi_heap_main_init, mi_subproc_heap_main_raw, mi_subproc_prefix,
@@ -28,10 +26,6 @@ pub(super) unsafe fn heap_main_typed(subproc: BorrowedSubproc) -> Option<HeapPtr
     let subproc = mi_subproc_prefix_typed(subproc.ptr());
     // SAFETY: subproc main-heap loads preserve typed subproc and heap witnesses.
     HeapPtr::new(unsafe { ptr::addr_of!((*subproc).heap_main).read_unaligned() })
-}
-
-pub(super) fn to_id(subproc: Option<SubprocPtr>) -> mi_subproc_id_t {
-    mi_subproc_id_t::from_ptr(subproc.map(SubprocPtr::as_ptr).unwrap_or(ptr::null_mut()))
 }
 
 unsafe fn heap_subproc_raw(heap: *const mi_heap_t) -> *mut mi_subproc_t {
@@ -77,7 +71,16 @@ pub(super) fn main_init() {
     }
 }
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+/// Whether [`unsafe_destroy_all`] has run.
+#[cfg(all(
+    mi_os_process,
+    any(test, all(mi_export_libc_aliases, not(mi_c_malloc_fast)))
+))]
+pub(super) fn main_destroyed() -> bool {
+    SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire)
+}
+
+#[cfg(mi_os_process)]
 pub(super) unsafe fn unsafe_destroy_all() {
     main_init();
     if SUBPROC_MAIN_DESTROYED.swap(true, Ordering::AcqRel) {
@@ -112,10 +115,6 @@ pub(super) unsafe fn unsafe_destroy_all() {
 
 pub(super) fn current_ptr() -> *mut mi_subproc_t {
     main_typed().ptr().as_ptr()
-}
-
-pub(super) fn current_id() -> mi_subproc_id_t {
-    to_id(Some(main_typed().ptr()))
 }
 
 /// Returns the process-main subprocess's main heap, performing lazy one-time
@@ -153,25 +152,19 @@ pub(super) unsafe fn is_theap_main(theap: *const mi_theap_t) -> bool {
     unsafe { is_heap_main(heap) }
 }
 
-pub(super) unsafe fn visit_heaps(
-    subproc_id: mi_subproc_id_t,
-    visitor: Option<mi_heap_visit_fun>,
-    arg: *mut c_void,
-) -> bool {
-    let visitor = HeapVisitCallback::new(visitor);
-    if !visitor.is_some() {
-        return false;
-    }
-    let arg = HeapVisitCallbackArg::from_raw(arg);
-    let candidate = subproc_id.as_ptr::<mi_subproc_t>();
-    if candidate.is_null() {
-        return false;
-    }
+/// Calls `visit` for each heap of the process, under the heap-list lock, until
+/// it returns false. Returns false if it did, or if the heaps were destroyed.
+///
+/// # Safety
+/// `visit` must not take the heap-list lock or unwind.
+pub(super) unsafe fn visit_heaps(mut visit: impl FnMut(HeapPtr) -> bool) -> bool {
     main_init();
-    if !ptr::eq(candidate, main_addr()) || SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire) {
+    if SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire) {
         return false;
     }
     let subproc = main_typed().ptr();
+    // SAFETY: the main subprocess and its heap list are live; the lock keeps
+    // every listed heap from being unlinked or freed during the walk.
     let _heaps_lock = unsafe { MiLockGuard::acquire(subproc.heaps_lock()) };
     let mut heap = unsafe { subproc.heaps() };
     let mut ok = true;
@@ -179,7 +172,7 @@ pub(super) unsafe fn visit_heaps(
         && ok
     {
         let next = unsafe { (*(current.as_ptr().cast::<MiHeapMainPrefix>())).next };
-        ok = unsafe { visitor.invoke(current, arg) };
+        ok = visit(current);
         heap = HeapPtr::new(next);
     }
     ok

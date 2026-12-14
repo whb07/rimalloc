@@ -53,10 +53,11 @@ fn the_first_thread_to_touch_allocator_does_not_share_thread_heap_with_initializ
     let (go, wait) = mpsc::channel::<()>();
     let (report, reported) = mpsc::channel::<(usize, u64)>();
 
-    // This thread queries allocator state before `hooks::init`, then allocates
-    // after another thread has run `hooks::init`.
+    // This thread reads allocator state before `hooks::init`, which lazily
+    // sets up the main subprocess on it, then allocates after another thread
+    // has run `hooks::init`.
     let looker = thread::spawn(move || {
-        let _ = Rimalloc.owns(core::ptr::null());
+        let _ = Stats::capture();
         report.send((0, 0)).expect("report");
         wait.recv().expect("go");
         let layout = Layout::from_size_align(64, 8).unwrap();
@@ -112,11 +113,11 @@ fn the_first_thread_to_touch_allocator_does_not_share_thread_heap_with_initializ
         looker_ptr, init_ptr,
         "two threads received overlapping live allocations"
     );
-    // The initializing thread owns the static main thread heap (not counted in
-    // dynamic `active_threads`), so `active_threads >= 1` proves `looker` got
-    // its own distinct thread heap rather than sharing the main thread heap.
-    assert!(
-        active_threads >= 1,
-        "expected looker to get a distinct non-main thread heap, got active_threads={active_threads}"
+    // Process initialization counts the initializing thread and thread
+    // initialization counts every other one, so both are counted only if
+    // `looker` got a thread heap of its own while the initializer was alive.
+    assert_eq!(
+        active_threads, 2,
+        "expected the looker and the initializer to each hold a thread heap"
     );
 }

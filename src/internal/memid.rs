@@ -73,7 +73,7 @@ pub struct mi_memid_t {
     pub initially_zero: bool,
 }
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 #[inline]
 pub const fn mi_memid_is_os(memid: mi_memid_t) -> bool {
     matches!(memid.memkind, mi_memkind_t::MI_MEM_OS)
@@ -87,7 +87,7 @@ pub const fn _mi_memid_none() -> mi_memid_t {
 
 /// # Safety
 /// `base..base + size` must describe the reserved OS memory region represented by the returned id.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 #[inline]
 pub unsafe fn _mi_memid_create_os(
     base: *mut c_void,

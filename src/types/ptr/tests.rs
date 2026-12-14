@@ -188,10 +188,6 @@ fn page_block_range_contains_only_block_starts_inside_the_range() {
         assert_eq!(range.index_of(below_start.as_ptr()), None);
         assert_eq!(range.index_of(one_past.as_ptr()), None);
         assert_eq!(range.index_of(core::ptr::null()), None);
-        assert_eq!(range.block_at(0), Some(first));
-        assert_eq!(range.block_at(1), Some(last));
-        assert_eq!(range.block_at(2), None);
-        assert_eq!(range.block_at(usize::MAX), None);
     }
 }
 

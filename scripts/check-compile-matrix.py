@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile matrix gate for PAL_SPEC.md (G1 and G2).
+"""Compile gate for the target matrix in docs/platforms.md.
 
 Each row names a target, a feature set and what `cargo build --lib` must do:
 
@@ -58,7 +58,7 @@ def status_of(target: str, features: tuple[str, ...]) -> str:
     return EXPECTED_FAIL if (target, features) in PENDING else REQUIRED
 
 
-# (target, features, status). Keep in step with PAL_SPEC.md section 5.
+# (target, features, status). Keep in step with docs/platforms.md.
 MATRIX: list[tuple[str, tuple[str, ...], str]] = [
     *[
         (target, features, status_of(target, features))

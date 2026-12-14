@@ -780,8 +780,7 @@ mod cxx_delete_aliases {
 
 #[cfg(all(
     target_family = "unix",
-    not(mi_pal = "hooks"),
-    not(miri),
+    mi_os_process,
     any(
         all(test, not(mi_c_malloc_fast)),
         all(mi_export_libc_aliases, not(mi_sanitizer_runtime))
@@ -793,11 +792,36 @@ mod unix_alloc {
     #[cfg(not(mi_c_malloc_fast))]
     use super::unix_bootstrap;
 
+    /// Serves an allocation from the bootstrap allocator while the allocator
+    /// cannot be used for it, and says so by returning `Some`.
+    #[cfg(not(mi_c_malloc_fast))]
+    #[inline]
+    pub(super) unsafe fn bootstrap_alloc(
+        alloc: impl FnOnce() -> *mut c_void,
+    ) -> Option<*mut c_void> {
+        use crate::allocator::init::{InterposedAlloc, mi_interposed_alloc};
+        let state = mi_interposed_alloc();
+        if state == InterposedAlloc::Allocator {
+            return None;
+        }
+        let p = alloc();
+        if !p.is_null() {
+            Some(p)
+        } else if state == InterposedAlloc::BeforeAttach {
+            // The bootstrap table is full, which the loader's own few
+            // allocations never do: the allocator can initialize by now.
+            None
+        } else {
+            crate::prim::mi_set_errno(crate::types::ENOMEM);
+            Some(p)
+        }
+    }
+
     #[inline]
     pub(super) unsafe fn mi_unix_malloc(size: usize) -> *mut c_void {
         #[cfg(not(mi_c_malloc_fast))]
-        if crate::internal::_mi_preloading() {
-            return unsafe { unix_bootstrap::malloc(size) };
+        if let Some(p) = unsafe { bootstrap_alloc(|| unix_bootstrap::malloc(size)) } {
+            return p;
         }
         crate::allocator::alloc::mi_malloc(size)
     }
@@ -810,11 +834,7 @@ mod unix_alloc {
             }
             #[cfg(not(mi_c_malloc_fast))]
             if let Some(oldsize) = unix_bootstrap::usable_size(p) {
-                let newp = if crate::internal::_mi_preloading() {
-                    unix_bootstrap::malloc(newsize)
-                } else {
-                    crate::allocator::alloc::mi_malloc(newsize)
-                };
+                let newp = mi_unix_malloc(newsize);
                 if !newp.is_null() {
                     core::ptr::copy_nonoverlapping(
                         p.cast::<u8>(),
@@ -876,8 +896,10 @@ mod libc_aliases {
 
         #[inline]
         pub(super) unsafe fn mi_unix_calloc(count: usize, size: usize) -> *mut c_void {
-            if crate::internal::_mi_preloading() {
-                return unsafe { unix_bootstrap::calloc(count, size) };
+            if let Some(p) = unsafe {
+                super::super::unix_alloc::bootstrap_alloc(|| unix_bootstrap::calloc(count, size))
+            } {
+                return p;
             }
             crate::allocator::alloc::mi_calloc(count, size)
         }

@@ -13,7 +13,7 @@ use crate::allocator::options::{
 };
 use crate::allocator::stats::mi_stats_t;
 use crate::atomic::mi_lock_t;
-use crate::bits::{MI_INTPTR_SIZE, MI_KiB, MI_MAX_VABITS, MI_MiB};
+use crate::bits::{MI_KiB, MI_MAX_VABITS, MI_MiB};
 use crate::core_types::{
     BorrowedSubproc, CommittedBytes, InitiallyZero, MemId, MemIdView, OsMem, OsMemId, OsMemPtr,
     OsPageSize, Pinned, ReservedBytes, SubprocPtr, ptr_exposed_addr,
@@ -30,16 +30,8 @@ use crate::prim::{
     _mi_prim_numa_node, _mi_prim_numa_node_count, _mi_prim_protect, _mi_prim_reset, _mi_prim_reuse,
 };
 use crate::types::{
-    MI_MAX_ARENAS, mi_arena_t, mi_commit_fun_t, mi_heap_t, mi_page_t, mi_subproc_t,
-};
+    MI_MAX_ARENAS, mi_heap_t, mi_subproc_t};
 
-pub const MI_DEFAULT_PHYSICAL_MEMORY_IN_KIB_4_GIB: usize = 4 * MI_MiB;
-pub const MI_DEFAULT_PHYSICAL_MEMORY_IN_KIB_32_GIB: usize = 32 * MI_MiB;
-pub const MI_DEFAULT_PHYSICAL_MEMORY_IN_KIB: usize = if MI_INTPTR_SIZE < 8 {
-    MI_DEFAULT_PHYSICAL_MEMORY_IN_KIB_4_GIB
-} else {
-    MI_DEFAULT_PHYSICAL_MEMORY_IN_KIB_32_GIB
-};
 
 static MI_NUMA_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -96,7 +88,6 @@ static mut mi_os_mem_config: mi_os_mem_config_t = mi_os_mem_config_t {
     page_size: 4096,
     large_page_size: 0,
     alloc_granularity: 4096,
-    physical_memory_in_kib: MI_DEFAULT_PHYSICAL_MEMORY_IN_KIB,
     virtual_address_bits: MI_MAX_VABITS,
     has_overcommit: true,
     has_partial_free: false,
@@ -247,9 +238,6 @@ fn mi_os_mem_config_ptr() -> *const mi_os_mem_config_t {
 
 #[repr(C)]
 struct MiSubprocStatsPrefix {
-    subproc_seq: usize,
-    next: *mut mi_subproc_t,
-    prev: *mut mi_subproc_t,
     arena_count: AtomicUsize,
     arenas: [*mut c_void; MI_MAX_ARENAS],
     arena_reserve_lock: mi_lock_t,
@@ -257,34 +245,11 @@ struct MiSubprocStatsPrefix {
     heap_main: *mut mi_heap_t,
     heaps: *mut mi_heap_t,
     heaps_lock: mi_lock_t,
-    thread_count: AtomicUsize,
     thread_total_count: AtomicUsize,
     heap_count: AtomicUsize,
     heap_total_count: AtomicUsize,
     memid: mi_memid_t,
     stats: mi_stats_t,
-}
-
-#[repr(C)]
-struct MiArenaCommitPrefix {
-    memid: mi_memid_t,
-    subproc: *mut mi_subproc_t,
-    arena_idx: usize,
-    slice_count: usize,
-    info_slices: usize,
-    numa_node: i32,
-    is_exclusive: bool,
-    _padding: [u8; 7],
-    purge_expire: AtomicI64,
-    commit_fun: Option<mi_commit_fun_t>,
-    commit_fun_arg: *mut c_void,
-    total_size: usize,
-    parent: *mut mi_arena_t,
-    slices_free: *mut c_void,
-    slices_committed: *mut c_void,
-    slices_dirty: *mut c_void,
-    slices_purge: *mut c_void,
-    pages_meta: *mut mi_page_t,
 }
 
 /// # Safety
@@ -448,7 +413,7 @@ pub unsafe extern "C" fn _mi_os_init() {
 #[inline(never)]
 pub unsafe extern "C" fn _mi_os_get_aligned_hint(try_alignment: usize, size: usize) -> *mut c_void {
     use crate::allocator::init::_mi_theap_default;
-    use crate::bits::MI_GiB;
+    use crate::bits::{MI_GiB, MI_INTPTR_SIZE};
     use crate::internal::mi_theap_is_initialized;
 
     const MI_HINT_ALIGN: usize = 4usize << 20;
@@ -536,32 +501,6 @@ pub unsafe extern "C" fn _mi_os_secure_guard_page_set_at(
         return true;
     }
     if MI_SECURE > 0 && !memid.is_pinned {
-        let arena = match crate::core_types::MemId::view(memid) {
-            crate::core_types::MemIdView::Arena(a) => a.arena().as_ptr(),
-            _ => core::ptr::null_mut(),
-        };
-        if !arena.is_null() {
-            // SAFETY: the decoded arena MemId and caller contract keep the live
-            // prefix and its callback field readable for this operation.
-            let commit_fun = unsafe { (*arena.cast::<MiArenaCommitPrefix>()).commit_fun };
-            if let Some(commit_fun) = commit_fun {
-                // SAFETY: the caller keeps the guard range and stored opaque
-                // argument valid for this synchronous decommit callback and
-                // for any later retained use under the managed-arena lifecycle;
-                // the callback does not unwind.
-                return unsafe {
-                    commit_fun(
-                        false,
-                        addr,
-                        _mi_os_secure_guard_page_size(),
-                        core::ptr::null_mut(),
-                        (*arena.cast::<MiArenaCommitPrefix>()).commit_fun_arg,
-                    )
-                };
-            }
-        }
-        // SAFETY: the caller keeps the unpinned guard page range live and OS
-        // page configuration initialized for this synchronous OS decommit.
         return unsafe { _mi_os_decommit(addr, _mi_os_secure_guard_page_size()) };
     }
     true
@@ -579,9 +518,7 @@ pub unsafe extern "C" fn _mi_os_secure_guard_page_set_before(
     addr: *mut c_void,
     memid: mi_memid_t,
 ) -> bool {
-    // SAFETY: the caller keeps the preceding guard range and OS page size valid;
-    // the downstream decommit callback, arena prefix, and opaque argument meet
-    // the propagated lifecycle, concurrency, retention, and unwind contract.
+    // SAFETY: the caller keeps the preceding guard range and OS page size valid.
     unsafe {
         _mi_os_secure_guard_page_set_at(
             addr.cast::<u8>()
@@ -786,23 +723,11 @@ pub(crate) unsafe extern "C" fn _mi_os_reuse(addr: *mut c_void, size: usize) {
 
 /// # Safety
 /// `p..p+size` must designate a live caller-controlled range that remains valid
-/// for the purge operation. When no callback is supplied and an OS decommit or
-/// reset can be selected, the range must be suitable for the active OS
-/// primitive layer and its configuration must be initialized. When the
-/// decommit branch is selected, `stat_size` must accurately describe the
-/// committed bytes charged to that operation.
-/// If `commit_fun` is present, it must accept a decommit request for this exact
-/// range on the calling thread; `commit_fun_arg` must remain valid for every
-/// access the callback performs and satisfy its managed-arena lifetime,
-/// threading, and reentrancy contract. The callback must not unwind.
-pub(crate) unsafe extern "C" fn _mi_os_purge_ex(
-    p: *mut c_void,
-    size: usize,
-    allow_reset: bool,
-    stat_size: usize,
-    commit_fun: Option<mi_commit_fun_t>,
-    commit_fun_arg: *mut c_void,
-) -> bool {
+/// for the purge operation. When an OS decommit or reset can be selected, the
+/// range must be suitable for the active OS primitive layer and its
+/// configuration must be initialized. When the decommit branch is selected,
+/// all of `size` must be committed bytes charged to the caller.
+pub(crate) unsafe fn _mi_os_purge(p: *mut c_void, size: usize) -> bool {
     if mi_option_get(mi_option_t::mi_option_purge_delay) < 0 {
         return false;
     }
@@ -818,25 +743,16 @@ pub(crate) unsafe extern "C" fn _mi_os_purge_ex(
         }
     }
 
-    if let Some(commit_fun) = commit_fun {
-        // SAFETY: the caller keeps the managed range and opaque argument valid,
-        // permits invocation on this thread, and guarantees the callback does
-        // not unwind across its C ABI boundary.
-        return unsafe { commit_fun(false, p, size, core::ptr::null_mut(), commit_fun_arg) };
-    }
-
     if mi_option_is_enabled(mi_option_t::mi_option_purge_decommits) && !_mi_preloading() {
         // SAFETY: the caller exclusively controls the live reserved range and
         // supplies its exact committed-byte accounting for OS decommit.
-        return unsafe { mi_os_decommit_ex(p, size, CommittedBytes::new(stat_size)) }
+        return unsafe { mi_os_decommit_ex(p, size, CommittedBytes::new(size)) }
             .is_none_or(|result| result.needs_recommit);
     }
 
-    if allow_reset {
-        // SAFETY: the caller exclusively controls the live reserved range for
-        // this OS reset operation.
-        unsafe { _mi_os_reset(p, size) };
-    }
+    // SAFETY: the caller exclusively controls the live reserved range for
+    // this OS reset operation.
+    unsafe { _mi_os_reset(p, size) };
     false
 }
 
@@ -1204,7 +1120,6 @@ unsafe fn mi_os_prim_alloc(
         let mut is_zero = false;
         let mut p = core::ptr::null_mut();
         let err = _mi_prim_alloc(
-            core::ptr::null_mut(),
             size,
             try_alignment,
             commit,
@@ -1747,7 +1662,7 @@ mod tests {
     use super::*;
     use crate::core_types::{InitiallyCommitted, InitiallyZero, Pinned};
 
-    #[cfg(all(unix, not(mi_pal = "hooks"), not(miri)))]
+    #[cfg(all(unix, mi_os_process))]
     #[test]
     fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
         const CHILD_ENV: &str = "RIMALLOC_TEST_OS_TRIM_STATS_CHILD";
@@ -1794,9 +1709,7 @@ mod tests {
             // Warm process-global OS configuration before measuring.
             free_os(alloc_and_check());
 
-            let mut baseline = crate::allocator::stats::mi_stats_t::default();
-            crate::allocator::stats::mi_stats_header_init(&mut baseline);
-            assert!(crate::allocator::stats::mi_stats_get(&mut baseline));
+            let baseline = crate::allocator::stats::mi_stats_summary_get().unwrap();
 
             // Repeating 16 rounds would leak 16 * 256 * page_size if over-aligned
             // prefix/suffix trimming forgot to deduct trimmed bytes from stats.
@@ -1805,21 +1718,19 @@ mod tests {
                 free_os(p);
             }
 
-            let mut after = crate::allocator::stats::mi_stats_t::default();
-            crate::allocator::stats::mi_stats_header_init(&mut after);
-            assert!(crate::allocator::stats::mi_stats_get(&mut after));
+            let after = crate::allocator::stats::mi_stats_summary_get().unwrap();
             assert_eq!(
-                after.reserved.current, baseline.reserved.current,
+                after.reserved_current, baseline.reserved_current,
                 "reserved bytes drifted across aligned OS trim rounds",
             );
             assert_eq!(
-                after.committed.current, baseline.committed.current,
+                after.committed_current, baseline.committed_current,
                 "committed bytes drifted across aligned OS trim rounds",
             );
         }
     }
 
-    #[cfg(all(unix, not(mi_pal = "hooks"), not(miri)))]
+    #[cfg(all(unix, mi_os_process))]
     #[test]
     fn unix_prim_decommit_and_recommit_round_trip() {
         unsafe {
@@ -1830,7 +1741,6 @@ mod tests {
             let mut is_zero = false;
             let mut addr = core::ptr::null_mut();
             let err = _mi_prim_alloc(
-                core::ptr::null_mut(),
                 size,
                 page_size,
                 true,

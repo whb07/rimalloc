@@ -7,7 +7,7 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 use crate::atomic::mi_lock_done;
 use crate::atomic::{mi_lock_acquire, mi_lock_init, mi_lock_release, mi_lock_t};
 use crate::bitmap::{
@@ -419,7 +419,7 @@ pub extern "C" fn _mi_thread_locals_init() {
     }
 }
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 #[inline(never)]
 pub extern "C" fn _mi_thread_locals_done() {
     if mi_thread_locals_free.load(Ordering::Acquire).is_null() {

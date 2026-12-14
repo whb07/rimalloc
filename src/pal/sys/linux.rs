@@ -1,6 +1,5 @@
 //! Declarations of the Linux kernel and C library facts the PAL uses. No other
-//! file declares an OS symbol, constant or layout for this backend
-//! (PAL_SPEC.md section 9).
+//! file declares an OS symbol, constant or layout for this backend.
 //!
 //! Kernel ABI facts are keyed by architecture, C library facts by environment
 //! (glibc, musl, or Android's bionic) and architecture. A fact with no `cfg` holds on every combination the guard
@@ -93,14 +92,8 @@ pub(crate) const SYS_getrandom: c_long = 278;
 // numbers `sysconf` names differently.
 #[cfg(target_os = "linux")]
 pub(crate) const _SC_PAGESIZE: c_int = 30;
-#[cfg(target_os = "linux")]
-pub(crate) const _SC_PHYS_PAGES: c_int = 85;
 #[cfg(target_os = "android")]
 pub(crate) const _SC_PAGESIZE: c_int = 39;
-#[cfg(target_os = "android")]
-pub(crate) const _SC_PHYS_PAGES: c_int = 98;
-#[cfg(target_os = "android")]
-pub(crate) const RTLD_DEFAULT: *mut c_void = core::ptr::null_mut();
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -176,8 +169,6 @@ unsafe extern "C" {
     pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
     pub(crate) fn sched_yield() -> c_int;
     pub(crate) fn syscall(num: c_long, ...) -> c_long;
-    #[cfg(target_os = "android")]
-    pub(crate) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 
     pub(crate) fn pthread_key_create(
         key: *mut pthread_key_t,
@@ -190,22 +181,12 @@ unsafe extern "C" {
     pub(crate) static mut environ: *mut *mut c_char;
 }
 
-// The C library's standard streams, to recognize a `FILE*` passed where an
-// output function is expected (upstream's legacy `mi_stats_print(stdout)`).
-#[cfg(target_env = "musl")]
-unsafe extern "C" {
-    pub(crate) static stdout: *mut c_void;
-    pub(crate) static stderr: *mut c_void;
-}
-
 // glibc's shared object exports `pthread_atfork` only on its older
 // architectures. Elsewhere (aarch64, for one) it exists only in
 // `libc_nonshared.a`, which a `no_std` cdylib does not link, so glibc builds
 // make the call that wrapper makes.
 #[cfg(target_env = "gnu")]
 unsafe extern "C" {
-    pub(crate) static mut stdout: *mut c_void;
-    pub(crate) static mut stderr: *mut c_void;
     pub(crate) static __dso_handle: *mut c_void;
     pub(crate) fn __register_atfork(
         prepare: Option<extern "C" fn()>,

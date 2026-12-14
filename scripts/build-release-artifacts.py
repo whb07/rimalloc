@@ -957,7 +957,8 @@ def main() -> int:
         help="directory for release artifact outputs",
     )
     args = parser.parse_args()
-    build_artifacts(args.out_dir)
+    manifest = build_artifacts(args.out_dir)
+    validate_integrity(args.out_dir, manifest)
     return 0
 
 

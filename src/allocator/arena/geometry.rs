@@ -139,7 +139,7 @@ pub(super) unsafe fn mi_heap_has_page(heap: BorrowedHeap, arena: ArenaPtr, page:
 /// # Safety
 /// `arena` must remain live initialized metadata with a stable slice count that
 /// is valid for `mi_size_of_slices` and whose byte conversion does not overflow.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 pub(super) unsafe fn mi_arena_size(arena: ArenaPtr) -> crate::types::ReservedBytes {
     let arena = arena.as_ptr();
     // SAFETY: the caller keeps the live arena prefix and its initialized valid

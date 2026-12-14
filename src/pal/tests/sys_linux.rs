@@ -1,5 +1,5 @@
-//! Checks every fact in `sys/linux.rs` against the `libc` crate (PAL_SPEC.md
-//! gate G7). The checks are constant assertions, so building the tests for a
+//! Checks every fact in `sys/linux.rs` against the `libc` crate.
+//! The checks are constant assertions, so building the tests for a
 //! target verifies them.
 
 use core::mem::{align_of, offset_of, size_of};
@@ -49,7 +49,6 @@ const _: () = {
     #[cfg(target_os = "linux")]
     assert!(sys::SYS_getrandom == libc::SYS_getrandom);
     assert!(sys::_SC_PAGESIZE == libc::_SC_PAGESIZE);
-    assert!(sys::_SC_PHYS_PAGES == libc::_SC_PHYS_PAGES);
     assert!(size_of::<sys::ssize_t>() == size_of::<libc::ssize_t>());
     assert!(size_of::<sys::pthread_key_t>() == size_of::<libc::pthread_key_t>());
     assert!(align_of::<sys::pthread_key_t>() == align_of::<libc::pthread_key_t>());
@@ -74,8 +73,6 @@ const _: () = {
 #[test]
 fn pointer_constants_match_libc() {
     assert_eq!(sys::MAP_FAILED, libc::MAP_FAILED);
-    #[cfg(target_os = "android")]
-    assert_eq!(sys::RTLD_DEFAULT, libc::RTLD_DEFAULT);
 }
 
 /// The direct `futex` call reports errors in its result and leaves `errno`

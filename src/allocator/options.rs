@@ -7,8 +7,8 @@ mod storage;
 
 use core::ffi::{c_char, c_long};
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
-pub(crate) use diagnostics::{_mi_fprintf, _mi_fputs};
+#[cfg(mi_os_process)]
+pub(crate) use diagnostics::_mi_fputs;
 pub(crate) use diagnostics::{
     _mi_error_message_fmt, _mi_verbose_message, _mi_warning_message_fmt,
 };
@@ -21,51 +21,38 @@ impl mi_option_t {
     pub const mi_option_show_errors: Self = Self(0);
     pub const mi_option_show_stats: Self = Self(1);
     pub const mi_option_verbose: Self = Self(2);
-    pub const mi_option_deprecated_eager_commit: Self = Self(3);
-    pub const mi_option_arena_eager_commit: Self = Self(4);
-    pub const mi_option_purge_decommits: Self = Self(5);
-    pub const mi_option_allow_large_os_pages: Self = Self(6);
-    pub const mi_option_reserve_huge_os_pages: Self = Self(7);
-    pub const mi_option_reserve_huge_os_pages_at: Self = Self(8);
-    pub const mi_option_reserve_os_memory: Self = Self(9);
-    pub const mi_option_deprecated_segment_cache: Self = Self(10);
-    pub const mi_option_deprecated_page_reset: Self = Self(11);
-    pub const mi_option_deprecated_abandoned_page_purge: Self = Self(12);
-    pub const mi_option_deprecated_segment_reset: Self = Self(13);
-    pub const mi_option_deprecated_eager_commit_delay: Self = Self(14);
-    pub const mi_option_purge_delay: Self = Self(15);
-    pub const mi_option_use_numa_nodes: Self = Self(16);
-    pub const mi_option_disallow_os_alloc: Self = Self(17);
-    pub const mi_option_os_tag: Self = Self(18);
-    pub const mi_option_max_errors: Self = Self(19);
-    pub const mi_option_max_warnings: Self = Self(20);
-    pub const mi_option_deprecated_max_segment_reclaim: Self = Self(21);
-    pub const mi_option_destroy_on_exit: Self = Self(22);
-    pub const mi_option_arena_reserve: Self = Self(23);
-    pub const mi_option_arena_purge_mult: Self = Self(24);
-    pub const mi_option_deprecated_purge_extend_delay: Self = Self(25);
-    pub const mi_option_disallow_arena_alloc: Self = Self(26);
-    pub const mi_option_retry_on_oom: Self = Self(27);
-    pub const mi_option_visit_abandoned: Self = Self(28);
-    pub const mi_option_guarded_min: Self = Self(29);
-    pub const mi_option_guarded_max: Self = Self(30);
-    pub const mi_option_guarded_precise: Self = Self(31);
-    pub const mi_option_guarded_sample_rate: Self = Self(32);
-    pub const mi_option_guarded_sample_seed: Self = Self(33);
-    pub const mi_option_generic_collect: Self = Self(34);
-    pub const mi_option_page_reclaim_on_free: Self = Self(35);
-    pub const mi_option_page_full_retain: Self = Self(36);
-    pub const mi_option_page_max_candidates: Self = Self(37);
-    pub const mi_option_max_vabits: Self = Self(38);
-    pub const mi_option_pagemap_commit: Self = Self(39);
-    pub const mi_option_page_commit_on_demand: Self = Self(40);
-    pub const mi_option_page_max_reclaim: Self = Self(41);
-    pub const mi_option_page_cross_thread_max_reclaim: Self = Self(42);
-    pub const mi_option_allow_thp: Self = Self(43);
-    pub const mi_option_minimal_purge_size: Self = Self(44);
-    pub const mi_option_arena_max_object_size: Self = Self(45);
-    pub const mi_option_arena_is_numa_local: Self = Self(46);
-    pub const _mi_option_last: Self = Self(47);
+    pub const mi_option_arena_eager_commit: Self = Self(3);
+    pub const mi_option_purge_decommits: Self = Self(4);
+    pub const mi_option_allow_large_os_pages: Self = Self(5);
+    pub const mi_option_purge_delay: Self = Self(6);
+    pub const mi_option_use_numa_nodes: Self = Self(7);
+    pub const mi_option_disallow_os_alloc: Self = Self(8);
+    pub const mi_option_os_tag: Self = Self(9);
+    pub const mi_option_max_errors: Self = Self(10);
+    pub const mi_option_max_warnings: Self = Self(11);
+    pub const mi_option_destroy_on_exit: Self = Self(12);
+    pub const mi_option_arena_reserve: Self = Self(13);
+    pub const mi_option_arena_purge_mult: Self = Self(14);
+    pub const mi_option_disallow_arena_alloc: Self = Self(15);
+    pub const mi_option_guarded_min: Self = Self(16);
+    pub const mi_option_guarded_max: Self = Self(17);
+    pub const mi_option_guarded_precise: Self = Self(18);
+    pub const mi_option_guarded_sample_rate: Self = Self(19);
+    pub const mi_option_guarded_sample_seed: Self = Self(20);
+    pub const mi_option_generic_collect: Self = Self(21);
+    pub const mi_option_page_reclaim_on_free: Self = Self(22);
+    pub const mi_option_page_full_retain: Self = Self(23);
+    pub const mi_option_page_max_candidates: Self = Self(24);
+    pub const mi_option_max_vabits: Self = Self(25);
+    pub const mi_option_pagemap_commit: Self = Self(26);
+    pub const mi_option_page_commit_on_demand: Self = Self(27);
+    pub const mi_option_page_max_reclaim: Self = Self(28);
+    pub const mi_option_page_cross_thread_max_reclaim: Self = Self(29);
+    pub const mi_option_allow_thp: Self = Self(30);
+    pub const mi_option_minimal_purge_size: Self = Self(31);
+    pub const mi_option_arena_max_object_size: Self = Self(32);
+    pub const mi_option_arena_is_numa_local: Self = Self(33);
+    pub const _mi_option_last: Self = Self(34);
 
     #[inline]
     pub const fn from_raw(raw: i32) -> Self {

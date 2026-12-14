@@ -31,8 +31,6 @@ const MI_DEFAULT_ARENA_MAX_OBJECT_SIZE: c_long =
     ((MI_SIZE_BITS * MI_ARENA_BCHUNK_BITS * MI_ARENA_SLICE_SIZE) / MI_KiB) as c_long;
 const MI_DEFAULT_DISALLOW_ARENA_ALLOC: c_long = 0;
 const MI_DEFAULT_ALLOW_LARGE_OS_PAGES: c_long = 0;
-const MI_DEFAULT_RESERVE_HUGE_OS_PAGES: c_long = 0;
-const MI_DEFAULT_RESERVE_OS_MEMORY: c_long = 0;
 const MI_DEFAULT_GUARDED_SAMPLE_RATE: c_long = if MI_GUARDED != 0 && !cfg!(debug_assertions) {
     4000
 } else {
@@ -111,12 +109,6 @@ const OPTION_DEFAULTS: [mi_option_desc_t; MI_OPTION_COUNT] = [
         mi_option_verbose,
         "verbose"
     ),
-    MI_OPTION!(
-        1,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_deprecated_eager_commit,
-        "deprecated_eager_commit"
-    ),
     MI_OPTION_LEGACY!(
         MI_DEFAULT_ARENA_EAGER_COMMIT,
         mi_option_init_t::MI_OPTION_UNINIT,
@@ -137,54 +129,6 @@ const OPTION_DEFAULTS: [mi_option_desc_t; MI_OPTION_COUNT] = [
         mi_option_allow_large_os_pages,
         "allow_large_os_pages",
         "large_os_pages"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_RESERVE_HUGE_OS_PAGES,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_reserve_huge_os_pages,
-        "reserve_huge_os_pages"
-    ),
-    MI_OPTION!(
-        -1,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_reserve_huge_os_pages_at,
-        "reserve_huge_os_pages_at"
-    ),
-    MI_OPTION!(
-        MI_DEFAULT_RESERVE_OS_MEMORY,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_reserve_os_memory,
-        "reserve_os_memory"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_deprecated_segment_cache,
-        "deprecated_segment_cache"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_deprecated_page_reset,
-        "deprecated_page_reset"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_deprecated_abandoned_page_purge,
-        "deprecated_abandoned_page_purge"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_deprecated_segment_reset,
-        "deprecated_segment_reset"
-    ),
-    MI_OPTION!(
-        1,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_deprecated_eager_commit_delay,
-        "deprecated_eager_commit_delay"
     ),
     MI_OPTION_LEGACY!(
         1000,
@@ -225,12 +169,6 @@ const OPTION_DEFAULTS: [mi_option_desc_t; MI_OPTION_COUNT] = [
         "max_warnings"
     ),
     MI_OPTION!(
-        10,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_deprecated_max_segment_reclaim,
-        "deprecated_max_segment_reclaim"
-    ),
-    MI_OPTION!(
         0,
         mi_option_init_t::MI_OPTION_UNINIT,
         mi_option_destroy_on_exit,
@@ -248,30 +186,11 @@ const OPTION_DEFAULTS: [mi_option_desc_t; MI_OPTION_COUNT] = [
         mi_option_arena_purge_mult,
         "arena_purge_mult"
     ),
-    MI_OPTION_LEGACY!(
-        1,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_deprecated_purge_extend_delay,
-        "deprecated_purge_extend_delay",
-        "decommit_extend_delay"
-    ),
     MI_OPTION!(
         MI_DEFAULT_DISALLOW_ARENA_ALLOC,
         mi_option_init_t::MI_OPTION_UNINIT,
         mi_option_disallow_arena_alloc,
         "disallow_arena_alloc"
-    ),
-    MI_OPTION!(
-        400,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_retry_on_oom,
-        "retry_on_oom"
-    ),
-    MI_OPTION!(
-        0,
-        mi_option_init_t::MI_OPTION_UNINIT,
-        mi_option_visit_abandoned,
-        "visit_abandoned"
     ),
     MI_OPTION!(
         0,
@@ -421,8 +340,7 @@ fn option_init_store(idx: usize, init: mi_option_init_t) {
 fn option_has_size_in_kib(option: mi_option_t) -> bool {
     matches!(
         option,
-        mi_option_t::mi_option_reserve_os_memory
-            | mi_option_t::mi_option_arena_reserve
+        mi_option_t::mi_option_arena_reserve
             | mi_option_t::mi_option_minimal_purge_size
             | mi_option_t::mi_option_arena_max_object_size
     )
@@ -457,18 +375,6 @@ fn get_env_value_stack<'a>(suffix: &[u8], value_buf: &'a mut [c_char; 65]) -> Op
     }
     let value = unsafe { CStr::from_ptr(value_buf.as_ptr()) };
     value.to_str().ok()
-}
-
-#[inline]
-fn option_extra_legacy_names(option: mi_option_t) -> &'static [&'static str] {
-    match option {
-        mi_option_t::mi_option_deprecated_eager_commit => &["eager_commit"],
-        mi_option_t::mi_option_deprecated_eager_commit_delay => &["eager_commit_delay"],
-        mi_option_t::mi_option_deprecated_abandoned_page_purge => &["abandoned_page_purge"],
-        mi_option_t::mi_option_deprecated_max_segment_reclaim => &["max_segment_reclaim"],
-        mi_option_t::mi_option_deprecated_purge_extend_delay => &["purge_extend_delay"],
-        _ => &[],
-    }
 }
 
 #[inline]
@@ -596,16 +502,6 @@ fn parse_option_from_env(desc: &mi_option_desc_t) -> ParsedOptionEnv {
         found = get_env_value_stack(legacy.to_bytes(), &mut value_buf);
         if found.is_some() {
             warning = Some(OptionEnvWarning::Deprecated(legacy_str, name_str));
-        }
-    }
-
-    if found.is_none() {
-        for legacy in option_extra_legacy_names(desc.option) {
-            found = get_env_value_stack(legacy.as_bytes(), &mut value_buf);
-            if found.is_some() {
-                warning = Some(OptionEnvWarning::Deprecated(legacy, name_str));
-                break;
-            }
         }
     }
 

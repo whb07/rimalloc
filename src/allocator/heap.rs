@@ -6,8 +6,7 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::Ordering;
 
-use crate::allocator::arena::_mi_arena_from_id;
-use crate::allocator::arena::{_mi_heap_destroy_pages, _mi_heap_move_pages};
+use crate::allocator::arena::_mi_heap_destroy_pages;
 use crate::allocator::init::{
     _mi_theap_cached_set, _mi_theap_default_safe, _mi_theap_empty_wrong, mi_heap_main,
 };
@@ -19,7 +18,7 @@ use crate::allocator::threadlocal::{
     _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get, _mi_thread_local_set,
 };
 use crate::atomic::{mi_lock_acquire, mi_lock_done, mi_lock_init, mi_lock_release};
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 use crate::core_types::MainHeap;
 use crate::core_types::{Errno, HeapPtr, OwnedHeap, SubprocPtr, ThreadHeapPtr};
 use crate::internal::{__mi_stat_counter_increase_mt, _mi_is_heap_main};
@@ -27,19 +26,9 @@ use crate::allocator::alloc::mi_heap_zalloc;
 use crate::allocator::free::mi_free;
 use crate::prim::{_mi_prim_thread_yield};
 use crate::allocator::init::{_mi_heap_theap};
-use crate::types::{mi_arena_id_t, mi_heap_t, mi_theap_t};
+use crate::types::{mi_heap_t, mi_theap_t};
 
 const MI_THEAP_TLS_BUSY: *mut mi_theap_t = core::ptr::dangling_mut::<mi_theap_t>();
-
-/// # Safety
-///
-/// `heap` must be null or point to a live heap object accepted by the
-/// mimalloc heap APIs. Non-null heaps must not be concurrently destroyed.
-pub unsafe extern "C" fn mi_heap_theap(heap: *mut mi_heap_t) -> *mut mi_theap_t {
-    unsafe { mi_heap_theap_typed(HeapPtr::new(heap)) }
-        .map(ThreadHeapPtr::as_ptr)
-        .unwrap_or(ptr::null_mut())
-}
 
 /// # Safety
 ///
@@ -54,17 +43,9 @@ pub(crate) unsafe fn mi_heap_theap_typed(heap: Option<HeapPtr>) -> Option<Thread
 /// # Safety
 ///
 /// The allocator runtime must be initialized or safe to initialize on this
-/// thread. `exclusive_arena_id` must be null or identify a live initialized
-/// top-level arena whose parent metadata remains stable through its projection;
-/// that arena must remain live while the returned heap can use it, and arena
-/// teardown or relinking must not race either operation. Allocator metadata,
-/// TLS, lock, and statistics state must remain valid. Registered allocation,
-/// release, tracking, and diagnostic callbacks and their opaque arguments must
-/// remain valid for synchronous use, must not incompatibly reenter this
-/// heap-construction transaction, and must not unwind. The returned heap, when
-/// non-null, owns initialized metadata linked into its subprocess and must later
-/// be released through the heap deletion or destruction APIs.
-pub unsafe extern "C" fn mi_heap_new_in_arena(exclusive_arena_id: mi_arena_id_t) -> *mut mi_heap_t {
+/// thread. The returned heap, when non-null, owns initialized metadata linked
+/// into its subprocess and must later be released through heap destruction.
+pub unsafe extern "C" fn mi_heap_new() -> *mut mi_heap_t {
     crate::allocator::init::mi_thread_init();
     let heap_main = mi_heap_main();
     if heap_main.is_null() {
@@ -105,8 +86,6 @@ pub unsafe extern "C" fn mi_heap_new_in_arena(exclusive_arena_id: mi_arena_id_t)
                 .fetch_add(1, Ordering::Relaxed),
         )
         .get();
-        (*heap).exclusive_arena = _mi_arena_from_id(exclusive_arena_id);
-        (*heap).numa_node = crate::core_types::NumaNode::any().get();
         mi_stats_header_init(ptr::addr_of_mut!((*heap).stats));
         mi_lock_init(ptr::addr_of_mut!((*heap).theaps_lock));
         mi_lock_init(ptr::addr_of_mut!((*heap).os_abandoned_pages_lock));
@@ -121,15 +100,6 @@ pub unsafe extern "C" fn mi_heap_new_in_arena(exclusive_arena_id: mi_arena_id_t)
         subproc_heaps::push_front(subproc, HeapPtr::new_unchecked(heap));
     }
     heap
-}
-
-/// # Safety
-///
-/// The allocator runtime must be initialized or safe to initialize on this
-/// thread. The returned heap, when non-null, must later be released through the
-/// heap deletion or destruction APIs.
-pub unsafe extern "C" fn mi_heap_new() -> *mut mi_heap_t {
-    unsafe { mi_heap_new_in_arena(ptr::null_mut()) }
 }
 
 /// Drain and free every thread heap currently attached to `heap`.
@@ -251,15 +221,14 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
 }
 
 /// Unlink an owned non-main heap from `subproc.heaps`, drain all attached
-/// thread heaps, either destroy or abandon-migrate its pages, and release its
-/// metadata backing.
+/// thread heaps, destroy its pages, and release its metadata backing.
 ///
 /// # Safety
 /// `heap` must be live, non-main, and exclusively owned for teardown, with all
 /// attached thread heaps, pages, locks, TLS state, subprocess links, and main
 /// heap remaining live through completion.
 #[inline]
-unsafe fn mi_heap_teardown_owned(heap: OwnedHeap, destroy_pages: bool) {
+unsafe fn mi_heap_teardown_owned(heap: OwnedHeap) {
     let heap_ptr = heap.ptr();
     let heap_raw = heap_ptr.as_ptr();
     // SAFETY: unlink from `subproc.heaps` first under `heaps_lock` so
@@ -269,39 +238,16 @@ unsafe fn mi_heap_teardown_owned(heap: OwnedHeap, destroy_pages: bool) {
         let subproc = SubprocPtr::new_unchecked((*heap_raw).subproc);
         subproc_heaps::remove(subproc, heap_ptr);
         mi_heap_free_theaps_in(heap_ptr);
-        if destroy_pages {
-            _mi_heap_destroy_pages(heap_raw);
-        } else {
-            _mi_heap_move_pages(heap_raw, mi_heap_main());
-        }
+        _mi_heap_destroy_pages(heap_raw);
         mi_heap_free(heap);
     }
 }
 
 /// # Safety
 ///
-/// `heap` may be null. A non-null heap must be live, must not be the main heap,
-/// and the caller must own its exclusive delete epoch from call entry: no
-/// concurrent allocation, thread-heap attachment, page/queue/list relink,
-/// teardown, or other heap use may occur. Its metadata, locks, TLS slot,
-/// subprocess links, pages, and backing must remain initialized until released.
-/// The allocator runtime, subprocess, and main heap must remain live throughout.
-pub unsafe extern "C" fn mi_heap_delete(heap: *mut mi_heap_t) {
-    let Some(heap) = HeapPtr::new(heap) else {
-        return;
-    };
-    let Some(heap) = (unsafe { OwnedHeap::new(heap) }) else {
-        _mi_warning_message_fmt(format_args!("cannot delete the main heap\n"));
-        return;
-    };
-    unsafe { mi_heap_teardown_owned(heap, false) };
-}
-
-/// # Safety
-///
 /// `heap` may be null. A non-null heap must be live and must not be accessed
 /// after destruction starts, except through allocator teardown internals.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_heap_force_destroy(heap: *mut mi_heap_t) {
     let Some(heap) = HeapPtr::new(heap) else {
@@ -325,7 +271,7 @@ pub(crate) unsafe extern "C" fn _mi_heap_force_destroy(heap: *mut mi_heap_t) {
 /// process/subprocess teardown epoch: no new attachment, allocation, queue/list
 /// relink, or competing destroy may occur. Protocol remote-free publication may
 /// complete only as permitted by the page-destroy traversal contract.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 #[inline]
 unsafe fn mi_heap_force_destroy_main(heap: MainHeap) {
     let heap = heap.ptr();
@@ -347,7 +293,7 @@ unsafe fn mi_heap_force_destroy_main(heap: MainHeap) {
 /// publication may complete only as permitted by page destruction.
 #[inline]
 unsafe fn mi_heap_force_destroy_owned(heap: OwnedHeap) {
-    unsafe { mi_heap_teardown_owned(heap, true) };
+    unsafe { mi_heap_teardown_owned(heap) };
 }
 
 /// # Safety
@@ -377,20 +323,15 @@ pub unsafe extern "C" fn mi_any_heap_contains(p: *const c_void) -> bool {
 
 /// # Safety
 ///
-/// `heap` may be null to select the main heap. Non-null `heap` must remain live
-/// for this call, and any active thread heap for `heap` must be exclusively
-/// owned by the calling thread. `p` may be null or arbitrary.
-pub unsafe extern "C" fn mi_heap_contains(heap: *const mi_heap_t, p: *const c_void) -> bool {
+/// `heap` must remain live for this call, and any active thread heap for
+/// `heap` must be exclusively owned by the calling thread. `p` may be null or
+/// arbitrary.
+pub(crate) unsafe fn mi_heap_contains(heap: *const mi_heap_t, p: *const c_void) -> bool {
     let Some(target_page) = crate::core_types::PagePtr::new(unsafe { _mi_safe_ptr_page(p) })
     else {
         return false;
     };
-    let heap = if heap.is_null() {
-        mi_heap_main()
-    } else {
-        heap.cast_mut()
-    };
-    let Some(heap_ptr) = HeapPtr::new(heap) else {
+    let Some(heap_ptr) = HeapPtr::new(heap.cast_mut()) else {
         return false;
     };
     // SAFETY: `heap_ptr` is live and `_mi_heap_contains_page_local` never
@@ -534,12 +475,12 @@ pub(crate) unsafe extern "C" fn _mi_heap_theap_get_or_init(
     theap
 }
 
-#[cfg(all(test, feature = "std", not(mi_pal = "hooks"), not(miri)))]
+#[cfg(all(test, feature = "std", mi_os_process))]
 mod regression_tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use crate::allocator::alloc::{mi_heap_malloc, mi_malloc, mi_realloc};
+    use crate::allocator::alloc::{heap_alloc_with_usable, mi_malloc, realloc_with_usable};
     use crate::allocator::free::{mi_free, mi_usable_size};
     use crate::allocator::heap::{mi_heap_destroy, mi_heap_new};
     use crate::allocator::init::{_mi_thread_done, mi_process_init, mi_thread_init};
@@ -579,7 +520,7 @@ mod regression_tests {
                     mi_thread_init();
                 }
                 let blocks = SIZES.map(|size| (tagged(size, round), size));
-                let grown = unsafe { mi_realloc(tagged(24, 0x77).cast(), 64 << 10) }.cast::<u8>();
+                let grown = unsafe { realloc_with_usable(tagged(24, 0x77).cast(), 64 << 10, false, false).0 }.cast::<u8>();
                 assert!(!grown.is_null());
                 release(grown, 24, 0x77);
 
@@ -607,7 +548,7 @@ mod regression_tests {
                 unsafe {
                     let heap = mi_heap_new();
                     assert!(!heap.is_null());
-                    let p = mi_heap_malloc(heap, 100).cast::<u8>();
+                    let p = heap_alloc_with_usable(heap, 100, false, &mut 0).cast::<u8>();
                     assert!(!p.is_null());
                     p.write_bytes(1, 100);
                     mi_heap_destroy(heap);
@@ -633,7 +574,7 @@ mod regression_tests {
                     thread::spawn(move || {
                         let heap = heap_addr as *mut mi_heap_t;
                         unsafe {
-                            let p = mi_heap_malloc(heap, 64);
+                            let p = heap_alloc_with_usable(heap, 64, false, &mut 0);
                             assert!(!p.is_null());
                             mi_free(p);
                         }
@@ -663,7 +604,7 @@ mod regression_tests {
                 let mut live = Vec::with_capacity(16);
                 for i in 0..16usize {
                     let size = 16 + ((round * 37 + i * 131) % 2048);
-                    let p = mi_heap_malloc(heap, size).cast::<u8>();
+                    let p = heap_alloc_with_usable(heap, size, false, &mut 0).cast::<u8>();
                     assert!(!p.is_null());
                     p.write_bytes(0x77, size);
                     live.push(p);

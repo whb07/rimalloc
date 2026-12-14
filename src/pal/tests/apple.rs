@@ -18,11 +18,9 @@ fn darwin_memory_configuration_matches_host() {
     unsafe {
         _mi_prim_mem_init(&mut config);
         let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-        let pages = libc::sysconf(libc::_SC_PHYS_PAGES) as usize;
         assert_eq!(config.page_size, page_size);
         assert_eq!(config.large_page_size, 0);
         assert_eq!(config.alloc_granularity, page_size);
-        assert_eq!(config.physical_memory_in_kib, pages * (page_size / 1024));
     }
 }
 
@@ -120,7 +118,6 @@ fn darwin_decommit_marks_pages_reusable_and_reuse_clears_it() {
         let mut zero = false;
         assert_eq!(
             _mi_prim_alloc(
-                ptr::null_mut(),
                 size,
                 size,
                 true,

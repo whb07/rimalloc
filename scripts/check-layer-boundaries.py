@@ -147,7 +147,7 @@ def backend_modules_used(text: str) -> set[str]:
     return modules
 
 
-# PAL_SPEC.md section 6.4: where target predicates may appear.
+# Where target predicates may appear (see ARCHITECTURE.md).
 PLATFORM_LAYER = ("src/pal/",)
 # Tier C: C ABI symbol aliases and fast-override assembly. `src/lib.rs` holds
 # the supported-target gate.

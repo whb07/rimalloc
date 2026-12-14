@@ -18,9 +18,8 @@ Exactly five core types are exported at the crate root:
   `try_alloc_zeroed_atomic`, `usable_size`, `owns`, and `collect`.
 - `Heap`: thread-owned isolated heap (`!Send`, `!Sync`, `Debug`, `Drop`).
   Provides `new`, `allocate`, `allocate_zeroed`, `deallocate`, `grow`,
-  `grow_zeroed`, `shrink`, `owns`, `collect`, and `abandon`. Dropping a `Heap`
-  bulk-frees all surviving allocations belonging to it in O(pages); calling
-  `abandon` transfers surviving allocations to the main heap.
+  `grow_zeroed`, `shrink`, `owns`, and `collect`. Dropping a `Heap` bulk-frees
+  all surviving allocations belonging to it in O(pages).
 - `Stats`: immutable `#[non_exhaustive]` point-in-time snapshot (`Copy`,
   `Clone`, `Debug`, `Default`, `PartialEq`, `Eq`, `Hash`) captured via
   `Stats::capture()`, exposing `reserved_bytes`, `peak_reserved_bytes`,

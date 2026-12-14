@@ -661,7 +661,7 @@ pub unsafe extern "C" fn mi_bench_page_occupancy(
     unsafe {
         crate::allocator::stats::mi_stats_init(ptr::addr_of_mut!(stats));
         crate::allocator::init::mi_thread_init();
-        if !crate::allocator::stats::mi_stats_get(ptr::addr_of_mut!(stats)) {
+        if !crate::allocator::stats::mi_subproc_stats_get(ptr::addr_of_mut!(stats)) {
             return false;
         }
     }

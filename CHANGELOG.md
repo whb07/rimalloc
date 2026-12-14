@@ -42,6 +42,16 @@ All notable changes to this repository should be recorded here.
   (removing the last floating-point code from core), PAL `c_getenv`/`c_wchar`,
   `src/allocator/arena/debug.rs`, and unused C-mimalloc parity wrappers.
 - Removed 32-bit, WASI, and Emscripten targets (rejected at compile time).
+- Removed option keys that nothing read, so their `mimalloc_*` environment
+  variables are no longer recognized: `reserve_os_memory`,
+  `reserve_huge_os_pages`, `reserve_huge_os_pages_at`, `retry_on_oom`,
+  `visit_abandoned`, and the eight deprecated placeholders.
+- Removed heap deletion that migrates surviving blocks (`mi_heap_delete`). A
+  heap is destroyed with everything in it; allocate what must outlive it from
+  `Rimalloc`.
+- Removed exclusive arenas, arena ids, the arena commit callback, block
+  visiting, multiple subprocesses, and the statistics output callback from the
+  core. None was reachable through the Rust or C API.
 
 ### Fixed
 
@@ -71,6 +81,31 @@ All notable changes to this repository should be recorded here.
   target instead of the host's.
 - Leave `errno` unchanged in allocator OS memory calls, which `free` reaches.
 - Preserve requested alignment for small allocations in the safe heap API.
+- `Config::set_purge_delay_ms(0)` followed by a forced `collect` purges memory
+  that was queued under the earlier delay. It was left committed.
+- Charge committed bytes when an allocation first uses slices of an eagerly
+  committed arena that it only partly had to commit. They were not counted, so
+  `Stats::committed_bytes` under-reported.
+- Set `errno` to `ENOMEM` when `realloc` is asked for an unallocatable size.
+- Include the main heap's counters in exit statistics when `destroy_on_exit` is
+  set.
+- Refuse an arena too large for its own metadata (about 15.7 GiB) before
+  mapping it, and split a larger `hooks::add_region` donation into several
+  arenas.
+- After process teardown that destroyed the allocator, interposed `malloc`
+  returns to the bootstrap allocator; after an ordinary teardown it keeps using
+  the allocator, not a 256-slot bootstrap table.
+- A zeroing `realloc` that moves the block zeroes only the bytes past the old
+  contents, and none that the new page already knows are zero.
+- Arena allocation follows the calling thread's NUMA node for every heap. The
+  main heap was pinned to node 0.
+- `mimalloc_verbose` prints the real secure level and memory-tracking state.
+- With `guarded`, dropping a `Heap` that still holds guarded blocks no longer
+  leaves their guard pages protected in memory the arena reuses, which crashed
+  the next allocation there.
+- With `guarded`, stop sampling the inner allocation of an over-aligned
+  request, as upstream does. It could return a guarded block that the caller
+  then aligned inside, failing a padding check on the next use.
 - Stop exporting libc and C++ allocator names on Apple targets. Without
   `interpose`, a binary's own `free` leaked libSystem buffers and its `realloc`
   of them returned NULL.
@@ -94,9 +129,8 @@ All notable changes to this repository should be recorded here.
 
 - Document the safe Rust API boundary, FFI unwind boundary, and `hooks::Platform`
   safety obligations (`docs/rust-safety-model.md`, `docs/unsafe-audit.md`).
-- Guarantee zero-dereference safe `Rimalloc::owns` and `Heap::owns` checks,
-  safe OS-backed page migration on `Heap::abandon`, and initialized/checked
-  `Config::reserve_os_memory`.
+- Guarantee zero-dereference safe `Rimalloc::owns` and `Heap::owns` checks and
+  initialized/checked `Config::reserve_os_memory`.
 
 ### ABI
 

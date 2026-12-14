@@ -30,7 +30,7 @@ fi
 
 run cargo hack check --feature-powerset --exclude-features bench,compare,default,c-abi,cxx-overrides,interpose --no-dev-deps
 
-# The no-OS backend takes only the pure-Rust features (PAL_SPEC.md gate G6).
+# The no-OS backend takes only the pure-Rust features.
 for target in x86_64-unknown-none aarch64-unknown-none; do
   if rustup target list --installed | grep -qx "$target"; then
     run cargo hack check --lib --target "$target" --feature-powerset \

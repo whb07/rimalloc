@@ -4,12 +4,12 @@ use super::constants::mi_heap_t;
 use super::page_states::ThreadHeapLocal;
 use super::ptr::{HeapPtr, SubprocPtr, ThreadHeapPtr, TldPtr};
 
-#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
+#[cfg(any(test, mi_os_process))]
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub(crate) struct MainHeap(HeapPtr);
 
-#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
+#[cfg(any(test, mi_os_process))]
 impl MainHeap {
     /// # Safety
     /// `heap` must point to initialized heap metadata.

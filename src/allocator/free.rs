@@ -19,15 +19,13 @@ use crate::allocator::tracking::{mi_track_free_size, mi_track_mem_defined, mi_tr
 use crate::bits::MI_INTPTR_SIZE;
 use crate::core_types::Errno;
 use crate::internal::{
-    __mi_stat_counter_increase, __mi_stat_decrease, _mi_arena_memid_is_suitable,
-    _mi_is_power_of_two, _mi_memset_aligned, _mi_os_page_size_typed, _mi_ptr_page, _mi_safe_ptr_page_registered, _mi_theap_heap, MI_DEBUG, MI_GUARDED,
+    __mi_stat_counter_increase, __mi_stat_decrease, _mi_is_power_of_two, _mi_memset_aligned, _mi_os_page_size_typed, _mi_ptr_page, _mi_safe_ptr_page_registered, MI_DEBUG, MI_GUARDED,
     MI_LARGE_MAX_OBJ_SIZE, MI_MiB, MI_SECURE, MI_TRACK_ENABLED, mi_block_next, mi_block_nextx,
     mi_block_ptr_is_guarded, mi_block_set_next_typed, mi_is_in_same_page, mi_page_all_free,
     mi_page_block_size, mi_page_has_interior_pointers, mi_page_is_abandoned_mapped,
     mi_page_is_full, mi_page_is_mostly_used, mi_page_is_owned, mi_page_is_singleton, mi_page_keys,
     mi_page_queue, mi_page_start, mi_page_thread_free, mi_page_usable_block_size,
-    mi_theap_is_initialized,
-};
+    mi_theap_is_initialized};
 use crate::prim::{_mi_prim_thread_id};
 use crate::allocator::init::{_mi_page_associated_theap_peek, _mi_theap_default, _mi_thread_is_initialized};
 use crate::types::{
@@ -978,20 +976,11 @@ unsafe fn mi_prepare_validated_free(
 /// geometry, owner metadata, keys, free lists, and accounting remain valid through this terminal
 /// free. It must not race another free/realloc, page-map teardown, backing release, or non-protocol
 /// owner mutation. Local state must be exclusively mutable by the current thread; remote publication
-/// may occur only through the allocator atomics. If nonnull, `usable` must be aligned and writable
-/// for one `usize` when accessed; it may alias the live user allocation but not allocator metadata,
-/// and is written before route classification and release. Registered callbacks and opaque arguments
+/// may occur only through the allocator atomics. Registered callbacks and opaque arguments
 /// must be valid for synchronous invocation, exclude incompatible reentry, and must not unwind.
-unsafe fn mi_free_validated(validated: crate::core_types::ValidatedFree, usable: *mut usize) {
+unsafe fn mi_free_validated(validated: crate::core_types::ValidatedFree) {
     let parts = validated.into_parts();
     let _ = parts.user;
-    let page = parts.page.as_ptr();
-    // SAFETY: the validated page geometry remains live for the size read, and the caller keeps a
-    // nonnull `usable` aligned and writable at this access before any terminal free occurs.
-    unsafe {
-        crate::core_types::UsableOut::new(usable).write_if_present(mi_page_usable_block_size(page));
-    }
-
     // SAFETY: the primitive returns the executing thread id, and the validated page's owner word
     // remains live and protocol-stable while it is loaded and classified exactly once.
     let route = unsafe {
@@ -1018,9 +1007,8 @@ unsafe fn mi_free_validated(validated: crate::core_types::ValidatedFree, usable:
 }
 
 #[inline(always)]
-fn mi_free_fast_path_enabled(usable: *mut usize) -> bool {
-    usable.is_null()
-        && !cfg!(debug_assertions)
+fn mi_free_fast_path_enabled() -> bool {
+    !cfg!(debug_assertions)
         && MI_DEBUG == 0
         && MI_SECURE == 0
         && MI_GUARDED == 0
@@ -1035,9 +1023,9 @@ fn mi_free_fast_path_enabled(usable: *mut usize) -> bool {
 /// without concurrent free/realloc, teardown, backing release, or non-protocol owner mutation.
 /// Current-thread local state must be exclusively mutable; foreign publication may occur only via
 /// allocator atomics. Registered callbacks and opaque arguments must be synchronously valid, exclude
-/// incompatible reentry, and must not unwind. A nonnull `usable` disables this path without access.
-unsafe fn mi_free_fast_try(p: *mut c_void, usable: *mut usize) -> bool {
-    if !mi_free_fast_path_enabled(usable) {
+/// incompatible reentry, and must not unwind.
+unsafe fn mi_free_fast_try(p: *mut c_void) -> bool {
+    if !mi_free_fast_path_enabled() {
         return false;
     }
 
@@ -1162,21 +1150,19 @@ pub(crate) unsafe fn mi_free_ex_slow(
 /// terminal release, without concurrent free/realloc, teardown, backing release, or non-protocol
 /// owner mutation. Local state must be exclusively mutable by the current thread; remote publication
 /// may occur only through allocator atomics. `msg` must be live NUL-terminated diagnostic text when
-/// validation can use it. If nonnull, `usable` must be aligned and writable for one `usize` when
-/// accessed; it may alias live user storage but not allocator metadata, and is written before free.
-/// Registered callbacks and opaque arguments must be synchronously valid, exclude incompatible
+/// validation can use it. Registered callbacks and opaque arguments must be synchronously valid, exclude incompatible
 /// reentry, and must not unwind.
-pub(crate) unsafe fn mi_route_free(p: *mut c_void, msg: *const c_char, usable: *mut usize) {
+pub(crate) unsafe fn mi_route_free(p: *mut c_void, msg: *const c_char) {
     if p.is_null() {
         return;
     }
-    // SAFETY: the caller supplies the live allocation/page/owner epoch and optional usable-output
-    // validity required by the coherent fast classification-and-free attempt.
-    if unsafe { mi_free_fast_try(p, usable) } {
+    // SAFETY: the caller supplies the live allocation/page/owner epoch required by the coherent
+    // fast classification-and-free attempt.
+    if unsafe { mi_free_fast_try(p) } {
         return;
     }
     // SAFETY: forwarded from this function's contract.
-    unsafe { mi_route_free_validated(p, msg, usable) };
+    unsafe { mi_route_free_validated(p, msg) };
 }
 
 /// Frees `p` when it lies in a page registered with this allocator and reports whether it did.
@@ -1195,10 +1181,10 @@ pub(crate) unsafe fn mi_free_if_owned(p: *mut c_void) -> bool {
     // SAFETY: a registered page holds only this allocator's blocks, so the caller's contract makes
     // `p` a live allocation of that page.
     unsafe {
-        if mi_free_fast_path_enabled(ptr::null_mut()) {
+        if mi_free_fast_path_enabled() {
             mi_free_fast_page(p, registered.page());
         } else {
-            mi_route_free_validated(p, c"free".as_ptr(), ptr::null_mut());
+            mi_route_free_validated(p, c"free".as_ptr());
         }
     }
     true
@@ -1273,7 +1259,7 @@ pub(crate) unsafe fn mi_allocation_is_owned(p: *const c_void) -> bool {
 
 /// # Safety
 /// Same contract as `mi_route_free` for a nonnull `p`.
-unsafe fn mi_route_free_validated(p: *mut c_void, msg: *const c_char, usable: *mut usize) {
+unsafe fn mi_route_free_validated(p: *mut c_void, msg: *const c_char) {
     // SAFETY: the caller supplies the live pointer, page-map/backing stability, diagnostic text, and
     // callback validity required to classify `p` without racing free/realloc or teardown.
     let lookup = unsafe { mi_validate_pointer(p, msg) };
@@ -1281,9 +1267,9 @@ unsafe fn mi_route_free_validated(p: *mut c_void, msg: *const c_char, usable: *m
     // returned terminal-free witness; invalid/null lookup variants are not dereferenced.
     let validated = unsafe { mi_prepare_validated_free(lookup) };
     if let Some(validated) = validated {
-        // SAFETY: the caller supplies the allocation/owner epoch and usable-output validity through
-        // the terminal local or remote mutation; output publication precedes route/free operations.
-        unsafe { mi_free_validated(validated, usable) };
+        // SAFETY: the caller supplies the allocation/owner epoch through the terminal local or
+        // remote mutation.
+        unsafe { mi_free_validated(validated) };
     }
 }
 
@@ -1353,7 +1339,7 @@ pub(crate) unsafe fn mi_route_usable_size(p: *const c_void, msg: *const c_char) 
 #[inline]
 pub unsafe extern "C" fn mi_free(p: *mut c_void) {
     unsafe {
-        mi_route_free(p, c"mi_free".as_ptr(), ptr::null_mut());
+        mi_route_free(p, c"mi_free".as_ptr());
     }
 }
 

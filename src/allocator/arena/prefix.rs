@@ -7,9 +7,6 @@ pub(super) struct MiHeapPrefix {
     pub(super) next: *mut mi_heap_t,
     pub(super) prev: *mut mi_heap_t,
     pub(super) theap: mi_thread_local_t,
-    pub(super) exclusive_arena: *mut mi_arena_t,
-    pub(super) numa_node: i32,
-    pub(super) _padding: u32,
     pub(super) theaps: *mut mi_theap_t,
     pub(super) theaps_lock: crate::atomic::mi_lock_t,
     pub(super) abandoned_count: [AtomicUsize; MI_BIN_COUNT],
@@ -50,9 +47,6 @@ pub(super) unsafe fn mi_heap_arena_page_cell(
 
 #[repr(C)]
 pub(super) struct MiSubprocPrefix {
-    pub(super) subproc_seq: usize,
-    pub(super) next: *mut mi_subproc_t,
-    pub(super) prev: *mut mi_subproc_t,
     pub(super) arena_count: AtomicUsize,
     pub(super) arenas: [*mut mi_arena_t; MI_MAX_ARENAS],
     pub(super) arena_reserve_lock: crate::atomic::mi_lock_t,
@@ -60,7 +54,6 @@ pub(super) struct MiSubprocPrefix {
     pub(super) heap_main: *mut mi_heap_t,
     pub(super) heaps: *mut mi_heap_t,
     pub(super) heaps_lock: crate::atomic::mi_lock_t,
-    pub(super) thread_count: AtomicUsize,
     pub(super) thread_total_count: AtomicUsize,
     pub(super) heap_count: AtomicUsize,
 }
@@ -103,13 +96,7 @@ pub(super) struct MiArenaPrefix {
     pub(super) slice_count: usize,
     pub(super) info_slices: usize,
     pub(super) numa_node: i32,
-    pub(super) is_exclusive: bool,
-    pub(super) _padding: [u8; 7],
     pub(super) purge_expire: AtomicI64,
-    pub(super) commit_fun: Option<mi_commit_fun_t>,
-    pub(super) commit_fun_arg: *mut c_void,
-    pub(super) total_size: usize,
-    pub(super) parent: *mut mi_arena_t,
     pub(super) slices_free: *mut crate::bitmap::mi_bbitmap_t,
     pub(super) slices_committed: *mut crate::bitmap::mi_bitmap_t,
     pub(super) slices_dirty: *mut crate::bitmap::mi_bitmap_t,

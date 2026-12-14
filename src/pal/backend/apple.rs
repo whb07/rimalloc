@@ -19,12 +19,13 @@ mod tls;
 mod tls;
 
 use core::ffi::{c_char, c_int, c_void};
-use core::ptr;
 
 use crate::allocator::options::{mi_option_get, mi_option_t};
 use crate::os::{_mi_os_has_overcommit, _mi_os_page_size_typed};
 use crate::pal::contract::{self, mi_os_mem_config_t};
-use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
+#[cfg(not(miri))]
+use crate::types::mi_process_info_t;
+use crate::types::{mi_msecs_t, mi_theap_t};
 
 pub(crate) use lock::Lock;
 pub(crate) use sys::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
@@ -73,7 +74,6 @@ impl contract::Memory for Os {
     }
 
     unsafe fn alloc(
-        hint_addr: *mut c_void,
         size: usize,
         try_alignment: usize,
         commit: bool,
@@ -105,7 +105,6 @@ impl contract::Memory for Os {
                 flags |= sys::MAP_NORESERVE;
             }
             let p = posix::mmap_aligned(
-                hint_addr,
                 size,
                 try_alignment,
                 protect_flags,
@@ -193,15 +192,11 @@ impl contract::Services for Os {
         unsafe { posix::out_stderr(msg) };
     }
 
-    fn is_stdio_stream(stream: *mut c_void) -> bool {
-        // SAFETY: reads libSystem's `FILE*` globals by value.
-        stream == unsafe { sys::stdout } || stream == unsafe { sys::stderr }
-    }
-
     unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
         unsafe { posix::getenv(name, result, result_size) }
     }
 
+    #[cfg(not(miri))]
     unsafe fn process_info(pinfo: *mut mi_process_info_t) {
         if pinfo.is_null() {
             return;
@@ -252,7 +247,7 @@ impl contract::Services for Os {
 // `__cxa_atexit` and `&__dso_handle`, as clang does for
 // `__attribute__((destructor))`. Unloading a `cdylib` with `dlclose` before
 // `fork` is unsupported because libSystem's `pthread_atfork` does not
-// unregister handlers on image unload (PAL_SPEC.md section 14.2).
+// unregister handlers on image unload.
 #[cfg(not(miri))]
 #[used]
 #[unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")]
@@ -272,8 +267,8 @@ unsafe extern "C" fn process_attach() {
         crate::pal::mi_process_attach();
         let _ = sys::__cxa_atexit(
             detach,
-            ptr::null_mut(),
-            ptr::addr_of!(sys::__dso_handle).cast::<c_void>(),
+            core::ptr::null_mut(),
+            (&raw const sys::__dso_handle).cast::<c_void>(),
         );
     }
 }

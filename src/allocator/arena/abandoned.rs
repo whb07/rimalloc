@@ -423,8 +423,8 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
     } else {
         if !is_arena {
             // SAFETY: `heap` owns this live detached non-arena page; tracking
-            // every OS-backed abandoned page guarantees `Heap::drop`,
-            // `Heap::abandon`, and `Heap::owns` never miss or leak OS pages.
+            // every OS-backed abandoned page guarantees `Heap::drop` and
+            // `Heap::owns` never miss or leak OS pages.
             unsafe { os_abandoned::push_front(HeapPtr::new_unchecked(heap), page_ptr) };
         }
         // SAFETY: current_theap remains the live current-thread stats owner and

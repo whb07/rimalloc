@@ -1,7 +1,6 @@
 //! Declarations of the FreeBSD system library facts the PAL uses. No other
-//! file declares an OS symbol, constant or layout for this backend
-//! (PAL_SPEC.md section 9). `sys_freebsd.rs` checks them against the `libc`
-//! crate.
+//! file declares an OS symbol, constant or layout for this backend.
+//! `tests/sys_freebsd.rs` checks them against the `libc` crate.
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 // Miri substitutes the thread-local and lock building blocks, which leaves
@@ -37,7 +36,6 @@ pub(crate) type clockid_t = c_int;
 pub(crate) const CLOCK_MONOTONIC: clockid_t = 4;
 pub(crate) const RUSAGE_SELF: c_int = 0;
 pub(crate) const _SC_PAGESIZE: c_int = 47;
-pub(crate) const _SC_PHYS_PAGES: c_int = 121;
 
 pub(crate) const UMTX_OP_WAIT_UINT_PRIVATE: c_int = 15;
 pub(crate) const UMTX_OP_WAKE_PRIVATE: c_int = 16;
@@ -126,10 +124,6 @@ unsafe extern "C" {
     ) -> c_int;
 
     pub(crate) static mut environ: *mut *mut c_char;
-    #[link_name = "__stdoutp"]
-    pub(crate) static mut stdout: *mut c_void;
-    #[link_name = "__stderrp"]
-    pub(crate) static mut stderr: *mut c_void;
 }
 
 /// The calling thread's `errno` slot.

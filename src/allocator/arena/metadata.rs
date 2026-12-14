@@ -24,7 +24,7 @@ pub(super) fn mi_arena_pages_size(
     )
 }
 
-fn mi_arena_info_slices_needed(
+pub(super) fn mi_arena_info_slices_needed(
     slice_count: crate::types::SliceCount,
     os_page_size: crate::types::OsPageSize,
     secure_guard_size: usize,
@@ -48,6 +48,31 @@ fn mi_arena_info_slices_needed(
     let info_size = _mi_align_up(size, os_page_size.get()) + secure_guard_size;
     let info_slices = mi_slice_count_of_size(info_size);
     (info_slices, base_size)
+}
+
+/// The most slices one arena can have: its bitmaps address at most
+/// `MI_BITMAP_MAX_BIT_COUNT`, and its own metadata, which grows with it, must
+/// fit in the first bitmap chunk.
+///
+/// # Safety
+/// The OS memory configuration must be initialized.
+pub(crate) unsafe fn mi_arena_max_slice_count() -> usize {
+    let os_page_size = unsafe { crate::os::_mi_os_page_size_typed() };
+    let secure_guard_size = unsafe { crate::os::_mi_os_secure_guard_page_size() };
+    let mut slice_count = MI_BITMAP_MAX_BIT_COUNT;
+    while slice_count > MI_BCHUNK_BITS {
+        let Some(typed) = crate::types::SliceCount::from_usize(slice_count) else {
+            crate::internal::mi_assert_internal!(false);
+            break;
+        };
+        if mi_arena_info_slices_needed(typed, os_page_size, secure_guard_size).0
+            < MI_ARENA_BCHUNK_BITS
+        {
+            break;
+        }
+        slice_count -= MI_BCHUNK_BITS;
+    }
+    slice_count
 }
 
 /// # Safety
@@ -135,7 +160,7 @@ pub(super) unsafe fn mi_arena_pages_alloc(
 /// thread may concurrently inspect or mutate its arena registry, arenas, pages,
 /// or accounting. Every published arena prefix and OS MemId must remain valid;
 /// OS-owned arena backing must be releasable exactly once by this operation.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
     let subproc_ptr = subproc;
     let subproc = subproc.as_ptr();
@@ -192,24 +217,17 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
 /// `subproc` must remain live with an initialized atomic arena registry.
 /// `arena_ptr` must be a live fully initialized but unpublished arena belonging
 /// to that subproc; its index and subproc fields are exclusively writable until
-/// successful publication. If non-null, `arena_id` must be aligned and writable
-/// for one output value. Concurrent registry growth must use this same atomic
+/// successful publication. Concurrent registry growth must use this same atomic
 /// protocol, and arena destruction is excluded for the operation.
 unsafe fn mi_arenas_add(
     subproc: SubprocPtr,
     arena_ptr: ArenaPtr,
-    arena_id: *mut mi_arena_id_t,
 ) -> bool {
     let subproc = subproc.as_ptr();
     let arena = arena_ptr.as_ptr();
     // SAFETY: the caller keeps the unpublished arena live with an initialized
     // non-zero stable slice count.
     crate::internal::mi_assert_internal!(unsafe { arena_ptr.slice_count() }.get() > 0);
-    if !arena_id.is_null() {
-        // SAFETY: the caller supplies aligned writable output storage until the
-        // registration attempt completes.
-        unsafe { *arena_id = _mi_arena_id_none() };
-    }
 
     // SAFETY: the live subproc registry and atomic count remain initialized;
     // concurrent growth follows the same atomic protocol.
@@ -234,11 +252,6 @@ unsafe fn mi_arenas_add(
                 mi_subproc_arena_cell(subproc, arena_idx)
                     .compare_exchange_release(&mut expected, arena)
             } {
-                if !arena_id.is_null() {
-                    // SAFETY: successful publication fixed the arena index;
-                    // caller-provided output storage remains writable.
-                    unsafe { *arena_id = mi_arena_id_from_arena_typed(arena_ptr) };
-                }
                 return true;
             }
         }
@@ -281,11 +294,6 @@ unsafe fn mi_arenas_add(
                         1,
                     )
                 };
-                if !arena_id.is_null() {
-                    // SAFETY: publication fixed the arena index and the
-                    // caller-provided output storage remains writable.
-                    unsafe { *arena_id = mi_arena_id_from_arena_typed(arena_ptr) };
-                }
                 return true;
             }
         }
@@ -306,26 +314,16 @@ unsafe fn mi_arenas_add(
 /// # Safety
 /// `subproc` must remain live with an initialized registry. `start` must be the
 /// exclusively owned, slice-aligned base of writable OS backing covering
-/// `total_size` and every requested slice; `memid` must describe that exact
-/// backing and its committed/zero/pinned state. `parent`, if non-null, must be a
-/// live registered arena stable through publication. If supplied, `commit_fun`
-/// and `commit_fun_arg` must remain valid for synchronous invocation, obey the
-/// allocator commit contract, and not unwind. If non-null, `arena_id` must be
-/// aligned writable output storage. Concurrent teardown is excluded; on success
+/// every requested slice; `memid` must describe that exact backing and its
+/// committed/zero/pinned state. Concurrent teardown is excluded; on success
 /// ownership transfers to the subproc registry, while failure leaves backing
 /// cleanup to the caller.
 pub(super) unsafe fn mi_arena_initialize(
     subproc: SubprocPtr,
     start: OsMemPtr,
     slice_count: crate::types::SliceCount,
-    parent: *mut mi_arena_t,
-    total_size: crate::types::ReservedBytes,
     numa_node: crate::types::NumaNode,
-    exclusive: bool,
     memid: mi_memid_t,
-    commit_fun: Option<mi_commit_fun_t>,
-    commit_fun_arg: *mut c_void,
-    arena_id: *mut mi_arena_id_t,
 ) -> *mut mi_arena_t {
     let subproc_raw = subproc.as_ptr();
     let start = start.as_ptr();
@@ -375,24 +373,7 @@ pub(super) unsafe fn mi_arena_initialize(
         if !memid.is_pinned {
             commit_size -= secure_guard_size;
         }
-        let ok = if let Some(commit_fun) = commit_fun {
-            // SAFETY: the caller keeps the callback and opaque argument valid
-            // and non-unwinding; the computed metadata prefix is within the
-            // exact uncommitted backing described by MemId.
-            unsafe {
-                commit_fun(
-                    true,
-                    arena.cast::<c_void>(),
-                    commit_size,
-                    ptr::null_mut(),
-                    commit_fun_arg,
-                )
-            }
-        } else {
-            // SAFETY: the caller-provided backing and matching MemId permit
-            // committing this page-rounded metadata prefix under initialized OS state.
-            unsafe { _mi_os_commit(arena.cast::<c_void>(), commit_size) }.success()
-        };
+        let ok = unsafe { _mi_os_commit(arena.cast::<c_void>(), commit_size) }.success();
         if !ok {
             crate::allocator::options::_mi_warning_message_fmt(format_args!(
                 "unable to commit meta-data for OS memory"
@@ -429,7 +410,6 @@ pub(super) unsafe fn mi_arena_initialize(
     unsafe {
         (*arena.cast::<MiArenaPrefix>()).subproc = subproc_raw;
         (*arena.cast::<MiArenaPrefix>()).memid = memid;
-        (*arena.cast::<MiArenaPrefix>()).is_exclusive = exclusive;
         (*arena.cast::<MiArenaPrefix>()).slice_count = slice_count_usize;
         (*arena.cast::<MiArenaPrefix>()).info_slices = info_slices;
         let numa_node = if numa_node.is_any()
@@ -445,10 +425,6 @@ pub(super) unsafe fn mi_arena_initialize(
         (*arena.cast::<MiArenaPrefix>())
             .purge_expire
             .store(0, Ordering::Relaxed);
-        (*arena.cast::<MiArenaPrefix>()).commit_fun = commit_fun;
-        (*arena.cast::<MiArenaPrefix>()).commit_fun_arg = commit_fun_arg;
-        (*arena.cast::<MiArenaPrefix>()).parent = parent;
-        (*arena.cast::<MiArenaPrefix>()).total_size = total_size.get();
     }
 
     // SAFETY: the caller's slice-aligned live arena base and validated layout
@@ -554,7 +530,7 @@ pub(super) unsafe fn mi_arena_initialize(
     // SAFETY: every prefix field, bitmap, optional page table, and backing-state
     // bit is initialized; the caller keeps subproc/output storage live while
     // mi_arenas_add performs the one release publication or rollback.
-    if !unsafe { mi_arenas_add(subproc, ArenaPtr::new_unchecked(arena), arena_id) } {
+    if !unsafe { mi_arenas_add(subproc, ArenaPtr::new_unchecked(arena)) } {
         return ptr::null_mut();
     }
     arena
@@ -563,6 +539,38 @@ pub(super) unsafe fn mi_arena_initialize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(miri))]
+    #[test]
+    fn the_largest_arena_fits_its_own_metadata_and_larger_reservations_are_refused() {
+        unsafe {
+            crate::allocator::init::mi_process_init();
+            let info_slices = |slice_count: usize| {
+                mi_arena_info_slices_needed(
+                    crate::types::SliceCount::from_usize(slice_count).unwrap(),
+                    crate::os::_mi_os_page_size_typed(),
+                    crate::os::_mi_os_secure_guard_page_size(),
+                )
+                .0
+            };
+            let max = mi_arena_max_slice_count();
+            assert!(max.is_multiple_of(MI_BCHUNK_BITS));
+            assert!(max <= MI_BITMAP_MAX_BIT_COUNT);
+            assert!(info_slices(max) < MI_ARENA_BCHUNK_BITS);
+            if max < MI_BITMAP_MAX_BIT_COUNT {
+                assert!(info_slices(max + MI_BCHUNK_BITS) >= MI_ARENA_BCHUNK_BITS);
+            }
+            // Refused before any memory is mapped for it.
+            assert_eq!(
+                crate::allocator::arena::mi_reserve_os_memory(
+                    mi_size_of_slices(max) + MI_ARENA_SLICE_SIZE,
+                    false,
+                    false
+                ),
+                ENOMEM
+            );
+        }
+    }
 
     #[test]
     fn arena_metadata_size_helpers_preserve_aligned_layout_components() {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::allocator::heap::mi_heap_new;
 use crate::allocator::init::mi_heap_main;
-use crate::allocator::heap::mi_heap_delete;
+use crate::allocator::heap::mi_heap_destroy;
 use crate::types::{mi_heap_t, mi_theap_t, mi_tld_t};
 use core::mem::MaybeUninit;
 
@@ -48,7 +48,7 @@ fn main_heap_checked_constructor_accepts_only_main_heap() {
         unsafe { MainHeap::new(owned_ptr) }.is_none(),
         "non-main heaps must not produce MainHeap witnesses"
     );
-    unsafe { mi_heap_delete(owned_raw) };
+    unsafe { mi_heap_destroy(owned_raw) };
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn owned_heap_checked_constructor_rejects_main_heap() {
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     let owned = unsafe { OwnedHeap::new(owned_ptr) }.expect("non-main heap should be accepted");
     assert_eq!(owned.ptr().as_ptr(), owned_raw);
-    unsafe { mi_heap_delete(owned_raw) };
+    unsafe { mi_heap_destroy(owned_raw) };
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn borrowed_heap_raw_constructors_reject_null_and_preserve_heap() {
     let owned = unsafe { BorrowedHeap::from_lookup_raw(owned_raw) }
         .expect("looked-up non-main heap can be borrowed");
     assert_eq!(owned.ptr().as_ptr(), owned_raw);
-    unsafe { mi_heap_delete(owned_raw) };
+    unsafe { mi_heap_destroy(owned_raw) };
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn thread_heap_borrowed_accepts_only_initialized_theaps() {
             .expect("non-null heap field should produce borrowed thread-heap witness");
         assert_eq!(borrowed.ptr().as_ptr(), theap.as_ptr());
     });
-    unsafe { mi_heap_delete(owned_raw) };
+    unsafe { mi_heap_destroy(owned_raw) };
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn thread_heap_state_classifies_main_initialized_uninitialized_and_deleted() {
             _ => panic!("non-main initialized thread-heap should classify as initialized"),
         }
     });
-    unsafe { mi_heap_delete(owned_raw) };
+    unsafe { mi_heap_destroy(owned_raw) };
 
     let tld = unsafe { TldPtr::new_unchecked(core::ptr::NonNull::<mi_tld_t>::dangling().as_ptr()) };
     with_thread_heap_ptr(None, Some(tld), |theap| match unsafe { theap.state() } {
@@ -188,7 +188,7 @@ fn borrowed_thread_heap_converts_to_local_only_for_matching_thread() {
             "different thread id should not produce ThreadHeapLocal"
         );
     });
-    unsafe { mi_heap_delete(owned_raw) };
+    unsafe { mi_heap_destroy(owned_raw) };
 }
 
 #[test]

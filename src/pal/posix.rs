@@ -11,7 +11,9 @@ use super::sys;
 use crate::internal::{MI_DEBUG, MI_SECURE};
 use crate::os::_mi_os_get_aligned_hint;
 use crate::pal::contract::mi_os_mem_config_t;
-use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
+#[cfg(not(miri))]
+use crate::types::mi_process_info_t;
+use crate::types::{mi_msecs_t, mi_theap_t};
 
 #[inline]
 pub(crate) fn last_errno() -> c_int {
@@ -58,17 +60,6 @@ pub(crate) unsafe fn mem_init_page_size(config: *mut mi_os_mem_config_t) {
     unsafe {
         (*config).page_size = psize;
         (*config).alloc_granularity = psize;
-    }
-    // SAFETY: as above.
-    let pphys = unsafe { sys::sysconf(sys::_SC_PHYS_PAGES) };
-    let psize_in_kib = psize / 1024;
-    if pphys > 0
-        && psize_in_kib > 0
-        && let Ok(pphys) = usize::try_from(pphys)
-        && let Some(total) = pphys.checked_mul(psize_in_kib)
-    {
-        // SAFETY: the caller keeps `config` writable.
-        unsafe { (*config).physical_memory_in_kib = total };
     }
 }
 
@@ -120,21 +111,20 @@ pub(crate) unsafe fn mmap(
     }
 }
 
-/// `mmap` at an aligned address hint when the caller gave none.
+/// `mmap` at an address hint that is aligned to `try_alignment`.
 ///
 /// # Safety
 ///
-/// `addr` is only a placement hint.
+/// `size` must be a positive multiple of the OS page size.
 #[inline(never)]
 pub(crate) unsafe fn mmap_aligned(
-    addr: *mut c_void,
     size: usize,
     try_alignment: usize,
     protect_flags: c_int,
     flags: c_int,
     fd: c_int,
 ) -> *mut c_void {
-    if addr.is_null() && try_alignment > 1 {
+    if try_alignment > 1 {
         let hint = unsafe { _mi_os_get_aligned_hint(try_alignment, size) };
         if !hint.is_null() {
             let p = unsafe { mmap(hint, size, protect_flags, flags, fd) };
@@ -145,7 +135,7 @@ pub(crate) unsafe fn mmap_aligned(
             }
         }
     }
-    unsafe { mmap(addr, size, protect_flags, flags, fd) }
+    unsafe { mmap(ptr::null_mut(), size, protect_flags, flags, fd) }
 }
 
 /// # Safety
@@ -240,6 +230,7 @@ pub(crate) fn clock_now_ms() -> Option<mi_msecs_t> {
     Some((t.tv_sec as mi_msecs_t * 1000) + (t.tv_nsec as mi_msecs_t / 1_000_000))
 }
 
+#[cfg(not(miri))]
 #[inline]
 pub(crate) fn timeval_ms(tv: &sys::timeval) -> mi_msecs_t {
     (tv.tv_sec as mi_msecs_t * 1000) + (tv.tv_usec as mi_msecs_t / 1000)
@@ -251,6 +242,7 @@ pub(crate) fn timeval_ms(tv: &sys::timeval) -> mi_msecs_t {
 /// # Safety
 ///
 /// `pinfo` must point to writable process-info storage.
+#[cfg(not(miri))]
 #[inline]
 pub(crate) unsafe fn process_info_rusage(pinfo: *mut mi_process_info_t) -> Option<sys::rusage> {
     let mut usage = sys::rusage::default();

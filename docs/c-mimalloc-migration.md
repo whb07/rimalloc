@@ -16,7 +16,8 @@ drop-in `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` libc + C++ interposition via
 | `mi_free` | `Rimalloc.deallocate(ptr, layout)` |
 | `mi_usable_size` / `mi_is_in_heap_region` | `Rimalloc.usable_size(ptr)` / `Rimalloc.owns(ptr)` |
 | `mi_collect` | `Rimalloc.collect(force)` |
-| `mi_heap_new` / `mi_heap_destroy` / `mi_heap_delete` | `Heap::new()` / `drop(heap)` / `heap.abandon()` |
+| `mi_heap_new` / `mi_heap_destroy` | `Heap::new()` / `drop(heap)` |
+| `mi_heap_delete` | None: allocate what must outlive a heap from `Rimalloc` |
 | `mi_option_get` / `mi_option_set` / `mi_reserve_os_memory` | `Config::*` typed getters/setters and `Config::reserve_os_memory(...)` |
 | `mi_stats_get` | `Stats::capture()` |
 | Lock-free IRQ / atomic fast-path allocation | `Rimalloc.try_alloc_atomic(layout)` / `Rimalloc.try_alloc_zeroed_atomic(layout)` |

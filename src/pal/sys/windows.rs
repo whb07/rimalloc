@@ -1,5 +1,5 @@
 //! Declarations of the Win32 facts the PAL uses. No other file declares an OS
-//! symbol, constant or layout for this backend (PAL_SPEC.md section 9).
+//! symbol, constant or layout for this backend.
 //! `sys_windows.rs` checks them against the `windows-sys` crate.
 
 // Win32 spells its names this way.
@@ -134,7 +134,6 @@ unsafe extern "system" {
         module: *mut *mut c_void,
     ) -> BOOL;
     pub(crate) fn GetSystemInfo(info: *mut SYSTEM_INFO);
-    pub(crate) fn GetPhysicallyInstalledSystemMemory(total_kib: *mut u64) -> BOOL;
 
     pub(crate) fn VirtualAlloc(
         addr: *mut c_void,
@@ -215,8 +214,6 @@ unsafe extern "system" {
 }
 
 unsafe extern "C" {
-    /// UCRT standard streams (`1` = `stdout`, `2` = `stderr`).
-    pub(crate) fn __acrt_iob_func(index: u32) -> *mut c_void;
     /// UCRT thread-local `errno` slot.
     pub(crate) fn _errno() -> *mut c_int;
     /// Registers a process-exit callback in the current module's CRT table.

@@ -127,7 +127,25 @@ fn small_allocation_from_the_wrong_thread_sentinel_returns_null() {
     assert_eq!(sentinel_state(empty_wrong()), before);
 }
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+// The no-OS backend has no `errno`.
+#[cfg(mi_os_process)]
+#[test]
+fn realloc_of_an_unallocatable_size_sets_enomem_and_keeps_the_block() {
+    unsafe {
+        let p = mi_malloc(32);
+        assert!(!p.is_null());
+        p.cast::<u8>().write_bytes(0x5a, 32);
+        for zero in [false, true] {
+            crate::prim::mi_set_errno(0);
+            assert!(realloc_with_usable(p, usize::MAX, zero, false).0.is_null());
+            assert_eq!(crate::prim::mi_get_errno(), crate::types::ENOMEM);
+        }
+        assert!(core::slice::from_raw_parts(p.cast::<u8>(), 32).iter().all(|&b| b == 0x5a));
+        crate::allocator::free::mi_free(p);
+    }
+}
+
+#[cfg(mi_os_process)]
 #[test]
 fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
     unsafe { crate::allocator::init::mi_process_init() };
@@ -148,7 +166,10 @@ fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
         16 * 1024 * 1024,
         16 * 1024 * 1024 + 1,
     ] {
-        let good = crate::allocator::page::bins::mi_good_size(req);
+        let good = crate::allocator::page::bins::mi_good_size_typed(
+            crate::core_types::RequestedSize::new(req),
+        )
+        .get();
         assert!(good >= req.max(core::mem::size_of::<usize>()));
         assert!(good >= prev);
         if req >= 16 * 1024 * 1024 {
@@ -160,6 +181,76 @@ fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
 
 #[cfg(all(feature = "guarded", not(miri)))]
 static GUARDED_OPTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Guarded blocks destroyed with their heap are never freed, so their guard pages are still
+/// protected when the page returns to the arena; the next allocation there must not fault.
+#[cfg(all(feature = "guarded", mi_os_process))]
+#[test]
+fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
+    // In a process of its own: a test running beside this one could take the
+    // released slices before this thread asks for them again.
+    const TEST: &str =
+        "allocator::alloc::tests::destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable";
+    if std::env::var_os("RIMALLOC_TEST_GUARDED_DESTROY_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .env("RIMALLOC_TEST_GUARDED_DESTROY_CHILD", "1")
+            .args(["--exact", TEST])
+            .status()
+            .expect("spawn test child");
+        assert!(status.success(), "child failed: {status}");
+        return;
+    }
+    std::thread::spawn(|| unsafe {
+        crate::allocator::init::mi_thread_init();
+        // Nothing below may be sampled as guarded except the heap's own blocks.
+        (*crate::allocator::init::_mi_theap_default()).guarded_sample_rate = 0;
+
+        let heap = crate::allocator::heap::mi_heap_new();
+        assert!(!heap.is_null());
+        // The first allocation creates the heap's thread heap.
+        assert!(!heap_alloc_with_usable(heap, 3000, false, &mut 0).is_null());
+        let theap = crate::allocator::init::_mi_heap_theap_peek(heap);
+        assert!(mi_theap_is_initialized(theap));
+        (*theap).guarded_size_min = 1;
+        (*theap).guarded_size_max = 131_072;
+        (*theap).guarded_sample_rate = 1;
+        (*theap).guarded_sample_count = 1;
+
+        let mut block_size = 0;
+        let mut guarded = Vec::new();
+        for _ in 0..4 {
+            let p = heap_alloc_with_usable(heap, 3000, false, &mut 0);
+            assert!(!p.is_null());
+            let page = crate::internal::_mi_ptr_page(p);
+            assert!(crate::internal::mi_page_has_interior_pointers(page));
+            block_size = crate::internal::mi_page_block_size(page);
+            guarded.push(p as usize);
+        }
+        crate::allocator::heap::mi_heap_destroy(heap);
+
+        // Same size class from the default heap: the arena reuses the slices just released.
+        let size = block_size - 64;
+        let mut reused = false;
+        let mut live = Vec::new();
+        for _ in 0..64 {
+            let q = mi_malloc(size).cast::<u8>();
+            assert!(!q.is_null());
+            q.write_bytes(0xa5, size);
+            let q = q as usize;
+            reused |= guarded.iter().any(|&g| q.abs_diff(g) < block_size);
+            live.push(q);
+        }
+        assert!(
+            reused,
+            "the destroyed heap's page was not reused, so this test covered nothing"
+        );
+        for q in live {
+            crate::allocator::free::mi_free(q as *mut c_void);
+        }
+    })
+    .join()
+    .unwrap();
+}
 
 #[cfg(all(feature = "guarded", not(miri)))]
 #[test]
@@ -233,6 +324,36 @@ fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
             let keep = size.min(new_size);
             assert!(core::slice::from_raw_parts(q, keep).iter().all(|&b| b == 0x5a));
             crate::Rimalloc.deallocate(resized.cast(), new_layout);
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+#[cfg(all(feature = "guarded", not(miri)))]
+#[test]
+fn guarded_sampling_skips_the_inner_allocation_of_an_over_aligned_request() {
+    use core::alloc::Layout;
+
+    let _guard = GUARDED_OPTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::thread::spawn(|| unsafe {
+        crate::allocator::init::mi_thread_init();
+        let theap = crate::allocator::init::_mi_theap_default();
+        assert!(!theap.is_null());
+        // The request is below the guarded range, but the over-allocation
+        // that aligns it (`size + align - 1`) is inside it.
+        (*theap).guarded_size_min = 4150;
+        (*theap).guarded_size_max = 131_072;
+        (*theap).guarded_sample_rate = 1;
+        (*theap).guarded_sample_count = 1;
+
+        let layout = Layout::from_size_align(4100, 64).unwrap();
+        for _ in 0..8 {
+            let block = crate::Rimalloc.allocate(layout).unwrap();
+            let p = block.as_ptr().cast::<u8>();
+            assert_eq!(p as usize % 64, 0);
+            p.write_bytes(0x5a, block.len());
+            crate::Rimalloc.deallocate(block.cast(), layout);
         }
     })
     .join()

@@ -1,5 +1,5 @@
-//! The no-OS backend with a page allocator, hosted on a POSIX system
-//! (PAL_SPEC.md gate G10). Build with `--cfg mi_pal="hooks"`.
+//! The no-OS backend with a page allocator, hosted on a POSIX system.
+//! Build with `--cfg mi_pal="hooks"`.
 
 #![cfg(mi_pal = "hooks")]
 

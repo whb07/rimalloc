@@ -1202,18 +1202,6 @@ pub unsafe fn mi_bitmap_popcount(bitmap: *mut mi_bitmap_t) -> usize {
 /// # Safety
 /// `bitmap` must point to an initialized bitmap, and `visit` must be callable for each set bit.
 #[inline(never)]
-pub unsafe extern "C" fn _mi_bitmap_forall_set(
-    bitmap: *mut mi_bitmap_t,
-    visit: mi_forall_set_fun_t,
-    arena: *mut mi_arena_t,
-    arg: *mut c_void,
-) -> bool {
-    unsafe { mi_bitmap_forall_set_typed(bitmap, visit, ArenaPtr::new(arena), arg) }
-}
-
-/// # Safety
-/// `bitmap` must point to an initialized bitmap, and `visit` must be callable for each set bit.
-#[inline(never)]
 pub(crate) unsafe fn mi_bitmap_forall_set_typed(
     bitmap: *mut mi_bitmap_t,
     visit: mi_forall_set_fun_t,
@@ -1245,18 +1233,6 @@ pub(crate) unsafe fn mi_bitmap_forall_set_typed(
         }
         true
     }
-}
-
-/// # Safety
-/// `bitmap` must point to an initialized bitmap, and `visit` must be callable for each set range.
-#[inline(never)]
-pub unsafe extern "C" fn _mi_bitmap_forall_setc_ranges(
-    bitmap: *mut mi_bitmap_t,
-    visit: mi_forall_set_fun_t,
-    arena: *mut mi_arena_t,
-    arg: *mut c_void,
-) -> bool {
-    unsafe { mi_bitmap_forall_setc_ranges_typed(bitmap, visit, ArenaPtr::new(arena), arg) }
 }
 
 /// # Safety
@@ -1987,10 +1963,10 @@ mod tests {
         unsafe {
             mi_bitmap_init(&mut bitmap, 1024, true);
             assert!(mi_bitmap_setN(&mut bitmap, 2, 3, core::ptr::null_mut()));
-            assert!(_mi_bitmap_forall_set(
+            assert!(mi_bitmap_forall_set_typed(
                 &mut bitmap,
                 record_visit,
-                core::ptr::null_mut(),
+                None,
                 (&mut visits as *mut VisitLog).cast::<core::ffi::c_void>(),
             ));
         }
@@ -2006,10 +1982,10 @@ mod tests {
                 4,
                 core::ptr::null_mut()
             ));
-            assert!(_mi_bitmap_forall_setc_ranges(
+            assert!(mi_bitmap_forall_setc_ranges_typed(
                 &mut range_bitmap,
                 record_visit,
-                core::ptr::null_mut(),
+                None,
                 (&mut ranges as *mut VisitLog).cast::<core::ffi::c_void>(),
             ));
             assert!(mi_bitmap_is_all_clear(&mut range_bitmap));

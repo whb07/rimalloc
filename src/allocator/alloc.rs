@@ -34,8 +34,62 @@ pub(crate) mod public_malloc;
 // Every test here drives a child process through Unix APIs.
 #[cfg(all(test, unix))]
 mod tests;
+
+// Runs on every platform, unlike the tests above: `mi_realloc` is otherwise
+// reached only from the interposed C entry points. Miri cannot map memory.
+#[cfg(all(test, not(miri)))]
+mod realloc_tests {
+    use super::{mi_malloc, mi_realloc};
+
+    #[test]
+    fn realloc_grows_shrinks_and_preserves_contents() {
+        unsafe {
+            let p = mi_malloc(24).cast::<u8>();
+            assert!(!p.is_null());
+            p.write_bytes(0x5a, 24);
+            let grown = mi_realloc(p.cast(), 64 << 10).cast::<u8>();
+            assert!(!grown.is_null());
+            assert!(core::slice::from_raw_parts(grown, 24).iter().all(|&b| b == 0x5a));
+            let shrunk = mi_realloc(grown.cast(), 8).cast::<u8>();
+            assert!(!shrunk.is_null());
+            assert!(core::slice::from_raw_parts(shrunk, 8).iter().all(|&b| b == 0x5a));
+            let fresh = mi_realloc(core::ptr::null_mut(), 16);
+            assert!(!fresh.is_null());
+            crate::allocator::free::mi_free(fresh);
+            crate::allocator::free::mi_free(shrunk.cast());
+        }
+    }
+
+    /// `include/rimalloc.h` promises a unique, freeable block for size zero.
+    #[test]
+    fn c_bridge_size_zero_requests_return_distinct_freeable_blocks() {
+        use crate::__capi as c;
+        unsafe {
+            let heap = c::heap_new();
+            assert!(!heap.is_null());
+            let a = c::alloc(0, 0);
+            let b = c::zalloc(0, 16);
+            let d = c::realloc(c::alloc(24, 0), 0, 0);
+            let e = c::heap_alloc(heap, 0, 0);
+            let f = c::heap_realloc(heap, c::heap_zalloc(heap, 24, 0), 0, 64);
+            let all = [a, b, d, e, f];
+            for (i, p) in all.iter().enumerate() {
+                assert!(!p.is_null());
+                assert!(all[..i].iter().all(|q| q != p));
+            }
+            assert_eq!(b as usize % 16, 0);
+            assert_eq!(f as usize % 64, 0);
+            assert!(c::alloc(8, 3).is_null());
+            assert!(c::heap_realloc(core::ptr::null_mut(), core::ptr::null_mut(), 8, 0).is_null());
+            for p in [a, b, d] {
+                c::free(p);
+            }
+            c::heap_destroy(heap);
+        }
+    }
+}
 pub(crate) mod zeroed;
-pub use public_malloc::{mi_heap_malloc, mi_malloc};
+pub use public_malloc::{mi_malloc};
 #[cfg(any(
     test,
     all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
@@ -174,11 +228,8 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
                 crate::core_types::BlockPtr::new_unchecked(block),
             )
         };
-        if cfg!(debug_assertions)
-            && MI_TRACK_ENABLED == 0
-            // SAFETY: the page remains live with initialized huge-page metadata.
-            && !unsafe { crate::allocator::page::mi_page_is_huge(page) }
-        {
+        // SAFETY: the page remains live with initialized huge-page metadata.
+        if unsafe { mi_block_debug_fills(page) } {
             // SAFETY: the popped non-huge block is exclusively writable for
             // its full usable size, which remains within the live page backing;
             // tracking marked it undefined immediately above.
@@ -451,7 +502,57 @@ fn maybe_alignment_or_report(alignment: usize) -> Option<crate::core_types::Mayb
     Some(alignment)
 }
 
-fn malloc_layout_or_report(size: usize, zero: bool) -> Option<crate::core_types::LayoutRequest> {
+/// Whether a block of `page` that is handed out without zeroing is filled with
+/// `MI_DEBUG_UNINIT`.
+///
+/// # Safety
+/// `page` must be live initialized page metadata.
+#[inline(always)]
+unsafe fn mi_block_debug_fills(page: *const crate::types::mi_page_t) -> bool {
+    cfg!(debug_assertions)
+        && MI_TRACK_ENABLED == 0
+        && !unsafe { crate::allocator::page::mi_page_is_huge(page) }
+}
+
+/// Zeroes the part of a block that a zeroed reallocation moves into but does
+/// not copy over: everything from `preserved` on.
+///
+/// The block is requested without zeroing for this. Memory that is still zero
+/// from the OS is then left untouched, and a reused block has only its tail
+/// zeroed instead of all of it before the copy overwrites the rest.
+///
+/// # Safety
+/// `newp` must be the block this thread has just allocated for the
+/// reallocation, without zeroing, and nothing may have been freed to its page
+/// since.
+pub(crate) unsafe fn mi_realloc_zero_rest(newp: *mut c_void, preserved: usize) {
+    // SAFETY: `newp` is a live allocation of this allocator.
+    let usable = unsafe { crate::allocator::free::mi_usable_size(newp) };
+    if preserved >= usable {
+        return;
+    }
+    let page = unsafe { _mi_ptr_page(newp) };
+    // A page whose free blocks are all zero hands out zero memory, except
+    // for the word that linked the block in the free list.
+    let rest = if unsafe { (*page).free_is_zero && !mi_block_debug_fills(page) } {
+        size_of::<mi_block_t>().min(usable).saturating_sub(preserved)
+    } else {
+        usable - preserved
+    };
+    // SAFETY: `preserved..usable` lies inside the new block.
+    unsafe {
+        let tail = newp.cast::<u8>().add(preserved);
+        crate::internal::_mi_memzero(tail.cast(), rest);
+        mi_track_mem_defined(tail.cast(), usable - preserved);
+    }
+}
+
+/// The layout request for `size` bytes, or `None` after setting `ENOMEM` and reporting a size
+/// that cannot be allocated, as every allocating entry point does.
+pub(crate) fn malloc_layout_or_report(
+    size: usize,
+    zero: bool,
+) -> Option<crate::core_types::LayoutRequest> {
     let layout = match crate::core_types::Zeroed::from_bool(zero) {
         crate::core_types::Zeroed::No => crate::core_types::LayoutRequest::malloc(size),
         crate::core_types::Zeroed::Yes => crate::core_types::LayoutRequest::zalloc(size),
@@ -951,14 +1052,16 @@ unsafe fn mi_theap_realloc_validated_core(
 
     // SAFETY: the caller keeps the current-thread heap's local allocation state
     // exclusive, `layout` is validated, and `usable_post` is valid when accessed.
-    // When `layout.zeroed() == Zeroed::Yes`, `_mi_theap_malloc_zero_typed`
-    // already yields a zeroed block (preserving OS demand-zeroing on fresh
-    // `free_is_zero` pages and zeroing reused blocks once without a second pass).
-    let newp = unsafe { _mi_theap_malloc_zero_typed(theap, layout, usable_post) };
+    // A zeroed request is allocated without zeroing: the prefix is about to be
+    // copied over, and `mi_realloc_zero_rest` zeroes the rest only if needed.
+    let newp = unsafe { _mi_theap_malloc_zero_typed(theap, layout.unzeroed(), usable_post) };
     if mi_likely(!newp.is_null()) {
         let preserve =
             old.map(|old| crate::core_types::PreserveBytes::new(old.usable(), new_requested));
-        if layout.zeroed() == crate::core_types::Zeroed::No && newsize == 0 {
+        if layout.zeroed() == crate::core_types::Zeroed::Yes {
+            // SAFETY: `newp` was just allocated unzeroed and its page is untouched since.
+            unsafe { mi_realloc_zero_rest(newp, preserve.map_or(0, |preserve| preserve.get())) };
+        } else if newsize == 0 {
             // SAFETY: `newp` is the newly allocated writable block.
             unsafe { *newp.cast::<u8>() = 0 };
         }
@@ -1036,33 +1139,6 @@ pub(crate) unsafe fn mi_realloc_request_from_ptr(
             old, layout,
         )),
         None => Some(crate::core_types::ReallocRequest::from_null(layout)),
-    }
-}
-
-/// # Safety
-/// `theap` must remain a live current-thread heap with exclusive mutation of its local allocation
-/// state; protocol atomic remote-free publication is permitted. If `req` contains an old
-/// allocation, it and its page and block metadata must remain live and stable, without concurrent
-/// free or realloc, until this call returns or consumes it; the request does not extend those
-/// lifetimes. Allocation failure
-/// leaves the old allocation live, in-place success returns it, and moved success returns a new
-/// allocation with the preserved prefix and tail state required by the request policy after
-/// freeing the old.
-unsafe fn mi_theap_realloc_typed(
-    theap: ThreadHeapLocal,
-    req: crate::core_types::ReallocRequest,
-) -> *mut c_void {
-    // SAFETY: the caller keeps the current-thread heap locally exclusive and any old allocation
-    // metadata stable through the core disposition; the typed request carries its validated layout.
-    unsafe {
-        mi_theap_realloc_validated_core(
-            theap,
-            req.old(),
-            req.new_layout(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            false,
-        )
     }
 }
 
@@ -1150,14 +1226,23 @@ pub(crate) unsafe fn mi_theap_realloc_request_raw(
     }
 }
 
+/// The interposed `realloc` and the raw benchmark facade's. The Rust API and the C library
+/// reallocate through `realloc_with_usable`.
+///
 /// # Safety
 /// `p` must be null or identify a live allocation returned by this allocator.
+#[cfg(any(
+    all(test, not(miri)),
+    feature = "bench",
+    mi_export_libc_aliases,
+    mi_export_msvc_aliases,
+    mi_osx_interpose
+))]
 #[inline]
 pub unsafe extern "C" fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
-    if let Ok(layout) = crate::core_types::LayoutRequest::malloc(newsize) {
-        unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, layout) }
-    } else {
-        core::ptr::null_mut()
+    match malloc_layout_or_report(newsize, false) {
+        Some(layout) => unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, layout) },
+        None => core::ptr::null_mut(),
     }
 }
 
@@ -1165,10 +1250,9 @@ pub unsafe extern "C" fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_vo
 /// `p` must be null or identify a live allocation returned by this allocator.
 #[inline]
 pub unsafe extern "C" fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_void {
-    if let Ok(layout) = crate::core_types::LayoutRequest::zalloc(newsize) {
-        unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, layout) }
-    } else {
-        core::ptr::null_mut()
+    match malloc_layout_or_report(newsize, true) {
+        Some(layout) => unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, layout) },
+        None => core::ptr::null_mut(),
     }
 }
 
@@ -1180,30 +1264,6 @@ pub unsafe extern "C" fn mi_recalloc(p: *mut c_void, count: usize, size: usize) 
         return ptr::null_mut();
     };
     unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, req.layout()) }
-}
-
-/// # Safety
-/// Null `heap` returns null. If nonnull, `heap` must identify a live initialized
-/// heap owned by the current thread. `p` must be null or a live allocation.
-#[inline]
-pub unsafe extern "C" fn mi_heap_realloc(
-    heap: *mut mi_heap_t,
-    p: *mut c_void,
-    newsize: usize,
-) -> *mut c_void {
-    let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
-        return core::ptr::null_mut();
-    };
-    let Ok(layout) = crate::core_types::LayoutRequest::malloc(newsize) else {
-        return core::ptr::null_mut();
-    };
-    let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, ptr::null_mut()) }) else {
-        return core::ptr::null_mut();
-    };
-    let Some(theap) = (unsafe { mi_heap_borrowed_theap_local(heap) }) else {
-        return core::ptr::null_mut();
-    };
-    unsafe { mi_theap_realloc_typed(theap, req) }
 }
 
 /// Internal fast-path allocation returning both pointer and block usable size
@@ -1250,12 +1310,7 @@ pub(crate) unsafe fn realloc_with_usable(
 ) -> (*mut c_void, usize, usize) {
     let mut usable_pre = 0usize;
     let mut usable_post = 0usize;
-    let layout = if zero {
-        crate::core_types::LayoutRequest::zalloc(newsize)
-    } else {
-        crate::core_types::LayoutRequest::malloc(newsize)
-    };
-    let Ok(layout) = layout else {
+    let Some(layout) = malloc_layout_or_report(newsize, zero) else {
         return (ptr::null_mut(), usable_pre, usable_post);
     };
     let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, &mut usable_pre) }) else {
@@ -1291,12 +1346,7 @@ pub(crate) unsafe fn heap_realloc_with_usable(
     let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
         return (ptr::null_mut(), usable_pre, usable_post);
     };
-    let layout = if zero {
-        crate::core_types::LayoutRequest::zalloc(newsize)
-    } else {
-        crate::core_types::LayoutRequest::malloc(newsize)
-    };
-    let Ok(layout) = layout else {
+    let Some(layout) = malloc_layout_or_report(newsize, zero) else {
         return (ptr::null_mut(), usable_pre, usable_post);
     };
     let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, &mut usable_pre) }) else {

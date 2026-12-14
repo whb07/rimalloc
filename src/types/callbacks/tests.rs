@@ -1,47 +1,8 @@
 use super::*;
 use core::mem::{MaybeUninit, align_of, size_of};
 
-struct OutputInvocation {
-    msg: *const core::ffi::c_char,
-}
-
-struct HeapVisitInvocation {
-    heap: *mut crate::types::mi_heap_t,
-}
-
-struct BlockVisitInvocation {
-    heap: *const crate::types::mi_heap_t,
-    area: *const mi_heap_area_t,
-    block: *mut c_void,
-    block_size: usize,
-}
-
 #[test]
-fn callback_wrappers_match_raw_layout() {
-    assert_eq!(
-        size_of::<OutputCallback>(),
-        size_of::<Option<mi_output_fun>>()
-    );
-    assert_eq!(
-        align_of::<OutputCallback>(),
-        align_of::<Option<mi_output_fun>>()
-    );
-    assert_eq!(
-        size_of::<HeapVisitCallback>(),
-        size_of::<Option<mi_heap_visit_fun>>()
-    );
-    assert_eq!(
-        align_of::<HeapVisitCallback>(),
-        align_of::<Option<mi_heap_visit_fun>>()
-    );
-    assert_eq!(
-        size_of::<BlockVisitCallback>(),
-        size_of::<Option<mi_block_visit_fun>>()
-    );
-    assert_eq!(
-        align_of::<BlockVisitCallback>(),
-        align_of::<Option<mi_block_visit_fun>>()
-    );
+fn claim_callback_wrapper_matches_raw_layout() {
     assert_eq!(
         size_of::<ThreadLocalClaimCallback>(),
         size_of::<mi_claim_fun_t>()
@@ -50,76 +11,10 @@ fn callback_wrappers_match_raw_layout() {
         align_of::<ThreadLocalClaimCallback>(),
         align_of::<mi_claim_fun_t>()
     );
-    assert_eq!(size_of::<OutputCallbackArg>(), size_of::<*mut c_void>());
-    assert_eq!(align_of::<OutputCallbackArg>(), align_of::<*mut c_void>());
-    assert_eq!(size_of::<HeapVisitCallbackArg>(), size_of::<*mut c_void>());
-    assert_eq!(
-        align_of::<HeapVisitCallbackArg>(),
-        align_of::<*mut c_void>()
-    );
-    assert_eq!(size_of::<BlockVisitCallbackArg>(), size_of::<*mut c_void>());
-    assert_eq!(
-        align_of::<BlockVisitCallbackArg>(),
-        align_of::<*mut c_void>()
-    );
 }
 
 #[test]
-fn callback_wrappers_preserve_raw_values() {
-    unsafe extern "C" fn output(msg: *const core::ffi::c_char, arg: *mut c_void) {
-        let _ = (msg, arg);
-    }
-
-    let output_callback = OutputCallback::new(Some(output));
-    assert!(output_callback.raw().is_some());
-    let output_storage = output_callback.storage_ptr();
-    assert!(!output_storage.is_null());
-    assert!(unsafe { OutputCallback::from_storage_ptr(output_storage) }
-        .raw()
-        .is_some());
-    assert!(OutputCallback::none().storage_ptr().is_null());
-
-    let mut value = 0usize;
-    let raw_arg: *mut c_void = core::ptr::addr_of_mut!(value).cast();
-    let output_arg = OutputCallbackArg::from_raw(raw_arg);
-    assert_eq!(output_arg.as_ptr(), raw_arg);
-    assert!(OutputCallbackArg::null().as_ptr().is_null());
-    assert_eq!(HeapVisitCallbackArg::from_raw(raw_arg).as_ptr(), raw_arg);
-    assert_eq!(BlockVisitCallbackArg::from_raw(raw_arg).as_ptr(), raw_arg);
-}
-
-#[test]
-fn callback_wrappers_invoke_local_callbacks() {
-    unsafe extern "C" fn output(msg: *const core::ffi::c_char, arg: *mut c_void) {
-        unsafe {
-            core::ptr::addr_of_mut!((*arg.cast::<OutputInvocation>()).msg).write(msg);
-        }
-    }
-
-    unsafe extern "C" fn heap_visit(heap: *mut crate::types::mi_heap_t, arg: *mut c_void) -> bool {
-        unsafe {
-            core::ptr::addr_of_mut!((*arg.cast::<HeapVisitInvocation>()).heap).write(heap);
-        }
-        true
-    }
-
-    unsafe extern "C" fn block_visit(
-        heap: *const crate::types::mi_heap_t,
-        area: *const mi_heap_area_t,
-        block: *mut c_void,
-        block_size: usize,
-        arg: *mut c_void,
-    ) -> bool {
-        unsafe {
-            core::ptr::addr_of_mut!((*arg.cast::<BlockVisitInvocation>()).heap).write(heap);
-            core::ptr::addr_of_mut!((*arg.cast::<BlockVisitInvocation>()).area).write(area);
-            core::ptr::addr_of_mut!((*arg.cast::<BlockVisitInvocation>()).block).write(block);
-            core::ptr::addr_of_mut!((*arg.cast::<BlockVisitInvocation>()).block_size)
-                .write(block_size);
-        }
-        true
-    }
-
+fn claim_callback_wrapper_invokes_the_callback() {
     unsafe extern "C" fn claim(
         slice_index: usize,
         arena: *mut crate::types::mi_arena_t,
@@ -128,55 +23,6 @@ fn callback_wrappers_invoke_local_callbacks() {
         unsafe { *keep_set = true };
         slice_index == 99 && !arena.is_null()
     }
-
-    let msg = c"callback-wrapper".as_ptr();
-    let mut output_state = OutputInvocation {
-        msg: core::ptr::null(),
-    };
-    unsafe {
-        OutputCallback::new(Some(output)).invoke(
-            msg,
-            OutputCallbackArg::from_raw(core::ptr::addr_of_mut!(output_state).cast()),
-        );
-    }
-    assert_eq!(output_state.msg, msg);
-
-    let mut heap = MaybeUninit::<crate::types::mi_heap_t>::zeroed();
-    let heap = HeapPtr::new(heap.as_mut_ptr()).unwrap();
-    let mut heap_state = HeapVisitInvocation {
-        heap: core::ptr::null_mut(),
-    };
-    let heap_result = unsafe {
-        HeapVisitCallback::new(Some(heap_visit)).invoke(
-            heap,
-            HeapVisitCallbackArg::from_raw(core::ptr::addr_of_mut!(heap_state).cast()),
-        )
-    };
-    assert!(heap_result);
-    assert_eq!(heap_state.heap, heap.as_ptr());
-
-    let area = mi_heap_area_t::default();
-    let mut block = 0u8;
-    let mut block_state = BlockVisitInvocation {
-        heap: core::ptr::null(),
-        area: core::ptr::null(),
-        block: core::ptr::null_mut(),
-        block_size: 0,
-    };
-    let block_result = unsafe {
-        BlockVisitCallback::new(Some(block_visit)).invoke(
-            heap,
-            core::ptr::addr_of!(area),
-            core::ptr::addr_of_mut!(block).cast(),
-            64,
-            BlockVisitCallbackArg::from_raw(core::ptr::addr_of_mut!(block_state).cast()),
-        )
-    };
-    assert!(block_result);
-    assert_eq!(block_state.heap, heap.as_ptr());
-    assert_eq!(block_state.area, core::ptr::addr_of!(area));
-    assert_eq!(block_state.block, core::ptr::addr_of_mut!(block).cast());
-    assert_eq!(block_state.block_size, 64);
 
     let mut arena = MaybeUninit::<crate::types::mi_arena_t>::zeroed();
     let arena = ArenaPtr::new(arena.as_mut_ptr()).unwrap();

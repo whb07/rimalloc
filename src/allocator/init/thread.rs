@@ -25,11 +25,9 @@ use crate::types::GuardedConfig;
 use crate::types::{mi_subproc_t, mi_theap_t, mi_tld_t};
 
 use super::{
-    _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, MI_TLD_INVALID,
-    MiHeapMainPrefix, MiSubprocPrefix, mi_heap_main, mi_heap_main_init, mi_is_main_thread_fast,
-    mi_memid_is_static, mi_subproc_prefix, mi_theap_main_tls_peek, mi_theap_main_tls_set,
-    subproc_main, theap_main, tld_main,
-};
+    _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, MiHeapMainPrefix, MiSubprocPrefix, mi_heap_main, mi_heap_main_init, mi_is_main_thread_fast,
+    mi_memid_is_static, mi_theap_main_tls_peek, mi_theap_main_tls_set,
+    subproc_main, theap_main, tld_main};
 
 /// # Safety
 ///
@@ -311,9 +309,6 @@ fn tld_alloc_non_main() -> *mut mi_tld_t {
             .fetch_add(1, Ordering::Relaxed);
         tld.set_thread_seq(crate::types::ThreadSeq::new(thread_seq));
         tld.set_is_in_threadpool(crate::prim::_mi_prim_thread_is_in_threadpool());
-        main_subproc
-            .thread_count_cell()
-            .fetch_add(1, Ordering::Relaxed);
         crate::allocator::page::MI_PROCESS_MULTI_THREADED.store(true, Ordering::Relaxed);
         tld.as_ptr()
     }
@@ -321,17 +316,13 @@ fn tld_alloc_non_main() -> *mut mi_tld_t {
 
 #[inline(never)]
 fn tld_free(tld: *mut mi_tld_t) {
-    if tld.is_null() || tld == MI_TLD_INVALID {
+    if tld.is_null() {
         return;
     }
     // SAFETY: `tld` must point to a valid local `mi_tld_t`.
     // SAFETY: TLD allocation/free and per-thread metadata counters use typed TLD and subproc witnesses.
     unsafe {
         mi_lock_done(ptr::addr_of_mut!((*tld).theaps_lock));
-        if !(*tld).subproc.is_null() {
-            let subproc = mi_subproc_prefix((*tld).subproc);
-            (*subproc).thread_count.fetch_sub(1, Ordering::Relaxed);
-        }
         if !ptr::eq(tld, ptr::addr_of_mut!(tld_main)) {
             _mi_meta_free(tld.cast::<c_void>(), size_of::<mi_tld_t>(), (*tld).memid);
         }

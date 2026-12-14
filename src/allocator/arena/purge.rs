@@ -200,8 +200,6 @@ unsafe fn mi_arena_purge(arena: ArenaPtr, range: crate::core_types::SliceRange) 
     });
 
     let slices_committed = unsafe { (*arena.cast::<MiArenaPrefix>()).slices_committed };
-    let commit_fun = unsafe { (*arena.cast::<MiArenaPrefix>()).commit_fun };
-    let commit_fun_arg = unsafe { (*arena.cast::<MiArenaPrefix>()).commit_fun_arg };
     // SAFETY: the initialized committed bitmap covers the free-bitmap-claimed `range`.
     let already_committed =
         unsafe { mi_bitmap_popcountN(slices_committed, slice_index, slice_count) };
@@ -217,17 +215,9 @@ unsafe fn mi_arena_purge(arena: ArenaPtr, range: crate::core_types::SliceRange) 
                 .as_ptr()
                 .cast::<c_void>()
         };
-        // SAFETY: `run_p..run_p + run_size` is a contiguous committed sub-run of `range`,
-        // and the arena's callback/argument remain valid and non-unwinding.
+        // SAFETY: `run_p..run_p + run_size` is a contiguous committed sub-run of `range`.
         let decommitted = unsafe {
-            crate::internal::_mi_os_purge_ex(
-                run_p,
-                run_size,
-                true,
-                run_size,
-                commit_fun,
-                commit_fun_arg,
-            )
+            crate::internal::_mi_os_purge(run_p, run_size)
         };
         if decommitted {
             // SAFETY: this sub-run was decommitted; clear only its committed bits.
@@ -407,19 +397,6 @@ unsafe fn mi_arena_try_purge(arena: ArenaPtr, now: mi_msecs_t, force: bool) -> c
         )
         .store(0, crate::core_types::MemoryOrder::Release)
     };
-    // SAFETY: the live arena names live subprocess stats; this aligned initialized counter is
-    // updated only through the MT atomic helper.
-    unsafe {
-        __mi_stat_counter_increase_mt(
-            ptr::addr_of_mut!(
-                (*(*arena.cast::<MiArenaPrefix>()).subproc)
-                    .stats
-                    .arena_purges
-            ),
-            1,
-        )
-    };
-
     let mut any_purged = false;
     // SAFETY: OS purge configuration is initialized and stable during arena collection.
     let minslices = mi_slice_count_of_size(unsafe { _mi_os_minimal_purge_size() });
@@ -451,7 +428,10 @@ unsafe fn mi_arenas_try_purge(
     let subproc_ptr = subproc;
     let subproc = subproc.as_ptr();
     let delay = mi_arena_purge_delay();
-    if _mi_preloading() || delay <= 0 {
+    // With a zero delay nothing is scheduled any more, but slices scheduled
+    // under an earlier positive delay may still be queued: a forced purge
+    // releases those. A negative delay disables purging altogether.
+    if _mi_preloading() || delay < 0 || (delay == 0 && !force) {
         return;
     }
 

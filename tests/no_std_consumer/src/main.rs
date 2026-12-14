@@ -1,5 +1,5 @@
 //! A `#![no_std]` binary that brings its own panic handler and links rimalloc
-//! as an ordinary dependency (PAL_SPEC.md gate G4).
+//! as an ordinary dependency.
 
 #![no_std]
 #![no_main]

@@ -31,7 +31,7 @@ pub(crate) extern "C" fn _mi_stats_init() {
     }
 }
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 mod hosted {
     use core::sync::atomic::Ordering;
 
@@ -102,5 +102,5 @@ mod hosted {
     }
 }
 
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 pub(super) use hosted::process_info;

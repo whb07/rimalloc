@@ -1,20 +1,19 @@
-//! Checks the selected backend against the contract (PAL_SPEC.md section 7.1).
+//! Checks the selected backend against the contract in `contract.rs`.
 
-#[cfg(all(target_os = "macos", not(miri), not(mi_pal = "hooks")))]
+#[cfg(all(target_os = "macos", mi_os_process))]
 mod apple;
 #[cfg(mi_pal = "hooks")]
 mod hooks_host;
-#[cfg(all(target_os = "macos", not(miri), not(mi_pal = "hooks")))]
+#[cfg(all(target_os = "macos", mi_os_process))]
 mod sys_apple;
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
-    not(miri),
-    not(mi_pal = "hooks")
+    mi_os_process
 ))]
 mod sys_linux;
-#[cfg(all(target_os = "freebsd", not(miri), not(mi_pal = "hooks")))]
+#[cfg(all(target_os = "freebsd", mi_os_process))]
 mod sys_freebsd;
-#[cfg(all(windows, not(miri), not(mi_pal = "hooks")))]
+#[cfg(all(windows, mi_os_process))]
 mod sys_windows;
 
 use core::ffi::c_void;
@@ -142,7 +141,7 @@ fn a_slot_is_private_to_its_thread() {
 
 /// An explicit `mi_thread_done` must disarm the exit hook, or the destructor
 /// would run on a heap that has already been released.
-#[cfg(all(unix, not(miri), not(mi_pal = "hooks")))]
+#[cfg(all(unix, mi_os_process))]
 #[test]
 fn explicit_thread_done_disarms_the_exit_hook() {
     use crate::allocator::init::{_mi_thread_done, mi_thread_init};
@@ -168,7 +167,7 @@ fn explicit_thread_done_disarms_the_exit_hook() {
     assert!(cleared, "explicit teardown left a released thread heap armed");
 }
 
-#[cfg(not(any(miri, mi_pal = "hooks")))]
+#[cfg(mi_os_process)]
 #[test]
 fn process_hooks_are_registered_with_the_loader() {
     // The attach hook is what ends preloading.
@@ -314,7 +313,7 @@ fn prop_table_or_inline_element_selects_table_or_inline_slice() {
     }
 }
 
-#[cfg(all(unix, not(miri), not(mi_pal = "hooks")))]
+#[cfg(all(unix, mi_os_process))]
 #[test]
 fn out_stderr_preserves_errno_even_when_write_fails() {
     // Isolate FD 2 manipulation in a subprocess so parallel unit tests in the
@@ -346,7 +345,7 @@ fn out_stderr_preserves_errno_even_when_write_fails() {
     assert!(status.success(), "child process failed: {status}");
 }
 
-#[cfg(all(unix, not(miri), not(mi_pal = "hooks")))]
+#[cfg(all(unix, mi_os_process))]
 #[test]
 fn decommit_failure_does_not_report_needs_recommit() {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;

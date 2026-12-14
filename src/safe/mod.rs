@@ -6,7 +6,6 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::fmt;
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
 use core::ptr::{self, NonNull};
 
 use crate::allocator::aligned;
@@ -14,6 +13,7 @@ use crate::allocator::alloc;
 use crate::allocator::arena;
 use crate::allocator::free;
 use crate::allocator::heap;
+use crate::allocator::init;
 use crate::allocator::options;
 use crate::allocator::stats;
 use crate::allocator::thread_heap;
@@ -74,6 +74,39 @@ unsafe fn finish_slice(
     Ok(NonNull::slice_from_raw_parts(ptr, len))
 }
 
+/// Allocates `size > 0` bytes aligned to the power of two `align`, from `heap`
+/// or from the calling thread's default heap, and stores the block's usable
+/// size in `usable` where the allocation path knows it.
+///
+/// This is the one place that chooses between the plain and the aligned
+/// allocation paths.
+///
+/// # Safety
+/// `heap`, if any, must be a live heap that the calling thread may allocate from.
+#[inline]
+pub(crate) unsafe fn alloc_routed(
+    heap: Option<NonNull<mi_heap_t>>,
+    size: usize,
+    align: usize,
+    zero: bool,
+    usable: &mut usize,
+) -> *mut u8 {
+    let natural = aligned::mi_malloc_satisfies_alignment(size, align);
+    unsafe {
+        match (heap, natural) {
+            (None, true) => alloc::alloc_with_usable(size, zero, usable).cast(),
+            (None, false) => aligned::alloc_aligned_with_usable(size, align, zero, usable).cast(),
+            (Some(h), true) => {
+                alloc::heap_alloc_with_usable(h.as_ptr(), size, zero, usable).cast()
+            }
+            (Some(h), false) => {
+                aligned::heap_alloc_aligned_with_usable(h.as_ptr(), size, align, zero, usable)
+                    .cast()
+            }
+        }
+    }
+}
+
 #[inline]
 fn allocate_in(
     heap_ptr: Option<NonNull<mi_heap_t>>,
@@ -84,34 +117,26 @@ fn allocate_in(
         return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
     }
     let mut usable = 0usize;
-    let natural = aligned::mi_malloc_satisfies_alignment(layout.size(), layout.align());
     // SAFETY: `layout.size() > 0`, `layout.align()` is a power of two, and any
     // `Some(h)` is a live heap owned by the calling thread.
-    let raw: *mut u8 = unsafe {
-        match (heap_ptr, natural) {
-            (None, true) => alloc::alloc_with_usable(layout.size(), zero, &mut usable).cast(),
-            (None, false) => {
-                aligned::alloc_aligned_with_usable(layout.size(), layout.align(), zero, &mut usable)
-                    .cast()
-            }
-            (Some(h), true) => {
-                alloc::heap_alloc_with_usable(h.as_ptr(), layout.size(), zero, &mut usable).cast()
-            }
-            (Some(h), false) => aligned::heap_alloc_aligned_with_usable(
-                h.as_ptr(),
-                layout.size(),
-                layout.align(),
-                zero,
-                &mut usable,
-            )
-            .cast(),
-        }
-    };
+    let raw =
+        unsafe { alloc_routed(heap_ptr, layout.size(), layout.align(), zero, &mut usable) };
     unsafe { finish_slice(raw, usable, layout.size()) }
 }
 
+/// Reallocates `ptr` to `new_size > 0` bytes aligned to the power of two
+/// `new_align`, in `heap_ptr` or the calling thread's default heap. Returns the
+/// new pointer with the usable sizes before and after, where known.
+///
+/// This is the one place that chooses between the plain and the aligned
+/// reallocation paths: the plain one keeps a block in place, so it is only
+/// taken when `ptr` already has the alignment.
+///
+/// # Safety
+/// `ptr` must be null or a live allocation of this allocator, and `heap_ptr`,
+/// if any, a live heap that the calling thread may allocate from.
 #[inline]
-unsafe fn realloc_in(
+pub(crate) unsafe fn realloc_in(
     heap_ptr: Option<NonNull<mi_heap_t>>,
     ptr: *mut u8,
     new_size: usize,
@@ -119,9 +144,9 @@ unsafe fn realloc_in(
     zero: bool,
     in_place_grow: bool,
 ) -> (*mut u8, usize, usize) {
-    debug_assert!((ptr as usize).is_multiple_of(new_align));
-    let natural = aligned::mi_malloc_satisfies_alignment(new_size, new_align);
-    // SAFETY: caller proves `ptr` is live in `heap_ptr` and already satisfies `new_align`.
+    let natural = aligned::mi_malloc_satisfies_alignment(new_size, new_align)
+        && (ptr as usize).is_multiple_of(new_align);
+    // SAFETY: forwarded from the caller's contract.
     let (raw, usable_pre, usable_post) = unsafe {
         match (heap_ptr, natural) {
             (None, true) => {
@@ -300,6 +325,10 @@ impl Rimalloc {
     /// If `layout.size() > 0`, `ptr` must denote a live allocation returned by
     /// this allocator with a layout compatible with `layout`, and must not be
     /// used after this call.
+    ///
+    /// A block that came from a [`Heap`] may be freed here from any thread
+    /// while that heap is alive. Dropping the heap frees the block, so no free
+    /// of it may overlap or follow the drop.
     #[inline]
     pub unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         if layout.size() == 0 {
@@ -491,8 +520,8 @@ unsafe impl GlobalAlloc for Rimalloc {
 /// An isolated allocator heap bound to its creating thread (`!Send`, `!Sync`).
 ///
 /// Dropping a `Heap` destroys it and bulk-frees all allocations still belonging
-/// to it in O(pages). Use [`abandon`](Self::abandon) if surviving allocations
-/// must outlive the `Heap` handle.
+/// to it in O(pages). Allocate what must outlive the heap from [`Rimalloc`]
+/// instead.
 ///
 /// ```rust
 /// use core::alloc::Layout;
@@ -633,16 +662,6 @@ impl Heap {
         // SAFETY: `self.ptr` is a live heap owned by the calling thread.
         unsafe { thread_heap::mi_heap_collect(self.ptr.as_ptr(), force) };
     }
-
-    /// Deletes the heap handle without freeing its surviving allocations,
-    /// transferring their ownership to the process main heap so they may still
-    /// be freed individually via [`Rimalloc::deallocate`].
-    #[inline]
-    pub fn abandon(self) {
-        let this = ManuallyDrop::new(self);
-        // SAFETY: `this.ptr` is owned exclusively and not dropped afterward.
-        unsafe { heap::mi_heap_delete(this.ptr.as_ptr()) };
-    }
 }
 
 impl Drop for Heap {
@@ -751,13 +770,21 @@ impl Config {
     }
 
     /// Whether newly reserved memory is eagerly committed.
+    ///
+    /// Unless [`set_eager_commit`](Self::set_eager_commit) or the environment
+    /// chose, this follows the platform: memory is committed eagerly only
+    /// where that costs nothing, because the OS overcommits or large OS pages
+    /// are allowed. Reading it initializes the allocator, which is what
+    /// learns the platform's answer.
     #[inline]
     #[must_use]
     pub fn eager_commit() -> bool {
-        options::mi_option_is_enabled(options::mi_option_t::mi_option_arena_eager_commit)
+        // SAFETY: process initialization is idempotent and thread-safe.
+        unsafe { init::mi_process_init() };
+        arena::mi_arena_eager_commit()
     }
 
-    /// Enables or disables eager commit.
+    /// Forces eager commit on or off, replacing the platform default.
     #[inline]
     pub fn set_eager_commit(enable: bool) {
         options::mi_option_set_enabled(options::mi_option_t::mi_option_arena_eager_commit, enable);
@@ -901,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn isolated_heap_bulk_destroy_and_abandon() {
+    fn isolated_heap_bulk_destroy() {
         let heap = Heap::new().unwrap();
         let l1 = Layout::from_size_align(128, 32).unwrap();
         let b1 = heap.allocate_zeroed(l1).unwrap();
@@ -914,12 +941,6 @@ mod tests {
         heap.collect(false);
         // Drop bulk-frees `b2` safely.
         drop(heap);
-
-        let heap2 = Heap::new().unwrap();
-        let surviving = heap2.allocate(l1).unwrap();
-        heap2.abandon();
-        assert!(Rimalloc.owns(surviving.as_ptr().cast()));
-        unsafe { Rimalloc.deallocate(surviving.cast(), l1) };
     }
 
     #[test]
@@ -945,40 +966,6 @@ mod tests {
 
         let err = AllocError;
         assert_eq!(err, AllocError);
-    }
-
-    #[test]
-    fn heap_abandon_preserves_os_backed_allocations() {
-        let heap = Heap::new().unwrap();
-        // Alignment > 64 KiB (MI_ARENA_SLICE_ALIGN) forces direct OS-backed singleton pages.
-        let layout = Layout::from_size_align(64, 128 * 1024).unwrap();
-        let b1 = heap.allocate_zeroed(layout).unwrap();
-        let b2 = heap.allocate_zeroed(layout).unwrap();
-        assert!(heap.owns(b1.as_ptr().cast()));
-        assert!(heap.owns(b2.as_ptr().cast()));
-        unsafe {
-            b1.as_ptr().cast::<u8>().write_bytes(0xA1, 64);
-            b2.as_ptr().cast::<u8>().write_bytes(0xB2, 64);
-        }
-
-        heap.abandon();
-
-        assert!(Rimalloc.owns(b1.as_ptr().cast()));
-        assert!(Rimalloc.owns(b2.as_ptr().cast()));
-        unsafe {
-            assert!(
-                core::slice::from_raw_parts(b1.as_ptr().cast::<u8>(), 64)
-                    .iter()
-                    .all(|&b| b == 0xA1)
-            );
-            assert!(
-                core::slice::from_raw_parts(b2.as_ptr().cast::<u8>(), 64)
-                    .iter()
-                    .all(|&b| b == 0xB2)
-            );
-            Rimalloc.deallocate(b1.cast(), layout);
-            Rimalloc.deallocate(b2.cast(), layout);
-        }
     }
 
     #[cfg(all(feature = "std", not(miri)))]
@@ -1141,6 +1128,38 @@ mod tests {
     }
 
     #[test]
+    fn grow_zeroed_into_a_recycled_dirty_block_zeroes_everything_past_the_old_size() {
+        let alloc = Rimalloc;
+        // The last pair moves a prefix shorter than a word; alignment 64 takes
+        // the aligned reallocation path.
+        for &(from, to) in &[(48usize, 96usize), (512, 1024), (8 << 10, 16 << 10), (4, 64)] {
+            for &align in &[1usize, 16, 64] {
+                let old = Layout::from_size_align(from, align).unwrap();
+                let new = Layout::from_size_align(to, align).unwrap();
+                for _ in 0..4 {
+                    let p = alloc.allocate(old).unwrap();
+                    unsafe { p.as_ptr().cast::<u8>().write_bytes(0xAA, p.len()) };
+                    // Leave a dirty block of the new size at the head of its free list.
+                    let dirty = alloc.allocate(new).unwrap();
+                    unsafe {
+                        dirty.as_ptr().cast::<u8>().write_bytes(0xBB, dirty.len());
+                        alloc.deallocate(dirty.cast(), new);
+                    }
+                    let grown = unsafe { alloc.grow_zeroed(p.cast(), old, new) }.unwrap();
+                    assert_eq!(grown.as_ptr().cast::<u8>() as usize % align, 0);
+                    unsafe {
+                        let bytes =
+                            core::slice::from_raw_parts(grown.as_ptr().cast::<u8>(), grown.len());
+                        assert!(bytes[..from].iter().all(|&b| b == 0xAA), "{from}->{to}@{align}");
+                        assert!(bytes[from..].iter().all(|&b| b == 0), "{from}->{to}@{align}");
+                        alloc.deallocate(grown.cast(), new);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn overaligned_interior_grow_shrink_and_grow_zeroed_preserve_neighbors() {
         let alloc = Rimalloc;
         let small_overaligned = Layout::from_size_align(4, 64).unwrap();
@@ -1213,7 +1232,7 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn concurrent_stats_capture_during_heap_drop_and_abandon() {
+    fn concurrent_stats_capture_during_heap_drop() {
         use core::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
@@ -1244,16 +1263,14 @@ mod tests {
                         None
                     };
                     if (i + t).is_multiple_of(2) {
-                        heap.abandon();
                         unsafe {
-                            Rimalloc.deallocate(a.cast(), small);
+                            heap.deallocate(a.cast(), small);
                             if let Some(h) = h {
-                                Rimalloc.deallocate(h.cast(), huge);
+                                heap.deallocate(h.cast(), huge);
                             }
                         }
-                    } else {
-                        drop(heap);
                     }
+                    drop(heap);
                 }
             }));
         }
@@ -1365,6 +1382,45 @@ mod tests {
         Rimalloc.collect(false);
         Config::set_purge_delay_ms(10);
         Rimalloc.collect(true);
+
+        // 4. Memory queued for purging under a positive delay stays counted as
+        // committed, and is purged by a forced collect once the delay is zero.
+        // The block's range mixes a slice purged above with slices never used
+        // before, which are counted on first use.
+        #[cfg(not(mi_pal = "hooks"))]
+        if crate::pal::can_decommit() {
+            let purged_bytes = || unsafe {
+                let mut stats = crate::allocator::stats::mi_stats_t::default();
+                crate::allocator::stats::mi_stats_header_init(&mut stats);
+                assert!(crate::allocator::stats::mi_subproc_stats_get(&mut stats));
+                stats.purged.total
+            };
+            Rimalloc.collect(true);
+            let idle = Stats::capture().committed_bytes;
+            Config::set_purge_delay_ms(60_000);
+            let big = Layout::from_size_align(8 << 20, 4096).unwrap();
+            let block = Rimalloc.allocate(big).unwrap();
+            unsafe {
+                block.as_ptr().cast::<u8>().write_bytes(0x5a, 8 << 20);
+                Rimalloc.deallocate(block.cast(), big);
+            }
+            // The range may reuse a few slices that were already committed
+            // and idle, which add nothing.
+            let queued = Stats::capture().committed_bytes;
+            assert!(queued >= idle + (7 << 20), "{idle} -> {queued}");
+            let purged_before = purged_bytes();
+            Config::set_purge_delay_ms(0);
+            Rimalloc.collect(true);
+            assert!(purged_bytes() - purged_before >= 8 << 20);
+            // A decommit lowers the committed count only where the memory then
+            // has to be committed again before use: debug and `secure` builds.
+            let committed = Stats::capture().committed_bytes;
+            if crate::internal::MI_DEBUG != 0 || crate::internal::MI_SECURE != 0 {
+                assert!(committed <= idle, "{idle} -> {queued} -> {committed}");
+            } else {
+                assert_eq!(committed, queued);
+            }
+        }
         Config::set_purge_delay_ms(prev);
     }
 }

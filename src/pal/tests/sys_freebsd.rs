@@ -1,5 +1,5 @@
-//! Checks every fact in `sys/freebsd.rs` against the `libc` crate (PAL_SPEC.md
-//! gate G7). The checks are constant assertions, so building the tests for the
+//! Checks every fact in `sys/freebsd.rs` against the `libc` crate.
+//! The checks are constant assertions, so building the tests for the
 //! target verifies them.
 
 use core::mem::{align_of, offset_of, size_of};
@@ -23,7 +23,6 @@ const _: () = {
     assert!(sys::CLOCK_MONOTONIC == libc::CLOCK_MONOTONIC);
     assert!(sys::RUSAGE_SELF == libc::RUSAGE_SELF);
     assert!(sys::_SC_PAGESIZE == libc::_SC_PAGESIZE);
-    assert!(sys::_SC_PHYS_PAGES == libc::_SC_PHYS_PAGES);
     assert!(sys::UMTX_OP_WAIT_UINT_PRIVATE == libc::UMTX_OP_WAIT_UINT_PRIVATE);
     assert!(sys::UMTX_OP_WAKE_PRIVATE == libc::UMTX_OP_WAKE_PRIVATE);
 

@@ -1,5 +1,5 @@
 //! Platform abstraction layer: the only code that knows which operating system
-//! or CPU it is built for (PAL_SPEC.md section 6).
+//! or CPU it is built for.
 //!
 //! One backend is selected here, once. The allocator core calls the functions
 //! and reads the constants below and contains no target predicates.
@@ -12,7 +12,7 @@ use backend::Os;
 use contract::{Memory, Services, Threads, Tls};
 pub(crate) use contract::{RawLock, ThreadSlot, mi_os_mem_config_t};
 
-#[cfg(all(not(mi_pal = "hooks"), any(test, not(miri))))]
+#[cfg(mi_os_process)]
 use crate::types::mi_process_info_t;
 use crate::types::{mi_msecs_t, mi_theap_t, mi_threadid_t};
 
@@ -74,7 +74,7 @@ cfg_select! {
     }
     _ => {
         compile_error!(
-            "rimalloc does not support this target: no platform backend claims it (PAL_SPEC.md section 5)"
+            "rimalloc does not support this target: no platform backend claims it (see docs/platforms.md)"
         );
     }
 }
@@ -180,7 +180,7 @@ pub(crate) fn tls_slot_exists<const SLOT: usize>() -> bool {
 }
 
 /// See [`Tls::process_done`].
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 pub(crate) fn tls_process_done() {
     <backend::Tls as Tls>::process_done();
 }
@@ -226,7 +226,6 @@ pub(crate) unsafe extern "C" fn _mi_prim_mem_init(config: *mut mi_os_mem_config_
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn _mi_prim_alloc(
-    hint_addr: *mut c_void,
     size: usize,
     try_alignment: usize,
     commit: bool,
@@ -237,7 +236,6 @@ pub(crate) unsafe extern "C" fn _mi_prim_alloc(
 ) -> c_int {
     unsafe {
         <Os as Memory>::alloc(
-            hint_addr,
             size,
             try_alignment,
             commit,
@@ -362,7 +360,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_thread_init_auto_done() {
 /// # Safety
 ///
 /// Must be called during process teardown.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 #[inline(always)]
 pub(crate) unsafe extern "C" fn _mi_prim_thread_done_auto_done() {
     unsafe { <Os as Threads>::exit_hook_remove() }
@@ -429,12 +427,6 @@ pub(crate) unsafe extern "C" fn _mi_prim_out_stderr(msg: *const c_char) {
     unsafe { <Os as Services>::out_stderr(msg) }
 }
 
-/// See [`Services::is_stdio_stream`].
-#[inline(always)]
-pub(crate) fn is_stdio_stream(stream: *mut c_void) -> bool {
-    <Os as Services>::is_stdio_stream(stream)
-}
-
 /// # Safety
 ///
 /// `name` must be null or point to a nul-terminated C string. `result` must be
@@ -461,7 +453,7 @@ pub(crate) fn _mi_prim_numa_node_count() -> usize {
 /// # Safety
 ///
 /// `pinfo`, when non-null, must point to writable process-info storage.
-#[cfg(all(not(mi_pal = "hooks"), any(test, not(miri))))]
+#[cfg(mi_os_process)]
 #[inline(always)]
 pub(crate) unsafe extern "C" fn _mi_prim_process_info(pinfo: *mut mi_process_info_t) {
     unsafe { <Os as Services>::process_info(pinfo) }
@@ -498,7 +490,7 @@ pub(crate) fn _mi_prim_register_fork_handlers(
 ///
 /// Must be called only by the process attach constructor or an equivalent
 /// process initialization path.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn mi_process_attach() {
     unsafe { crate::allocator::init::_mi_auto_process_init() }
@@ -508,7 +500,7 @@ pub(crate) unsafe extern "C" fn mi_process_attach() {
 ///
 /// Must be called only by the process detach destructor or an equivalent
 /// process teardown path.
-#[cfg(all(not(mi_pal = "hooks"), not(miri)))]
+#[cfg(mi_os_process)]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn mi_process_detach() {
     unsafe { crate::allocator::init::_mi_auto_process_done() }

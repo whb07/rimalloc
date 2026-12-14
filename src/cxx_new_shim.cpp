@@ -12,6 +12,12 @@ __attribute__((visibility("hidden"))) void* __rimalloc_cxx_malloc_aligned(
 // The C++ runtime is looked up when an allocation fails instead of being linked, so the library
 // does not load libstdc++ into processes that are not C++. A C++ program already has it loaded;
 // elsewhere there is no handler to call and nothing to catch the exception, so failure aborts.
+//
+// The `noexcept` operators below call the new-handler, so the compiler attaches the C++
+// personality routine to them. That reference is weak for the same reason: a process that is not
+// C++ has nothing to resolve it with and no exception that could reach it.
+__asm__(".weak __gxx_personality_v0");
+
 static std::new_handler rimalloc_cxx_get_new_handler() {
   using get_new_handler_fn = std::new_handler (*)();
   auto get = reinterpret_cast<get_new_handler_fn>(dlsym(RTLD_DEFAULT, "_ZSt15get_new_handlerv"));

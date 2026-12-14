@@ -12,15 +12,14 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rimalloc::{Heap, Rimalloc};
 
-/// Creates and abandons a heap with a live block, taking the heap-list and page
-/// locks that the child below needs as well.
+/// Creates and drops a heap, taking the heap-list and page locks that the child
+/// below needs as well.
 fn churn_heap() {
     let heap = Heap::new().expect("heap");
     let layout = Layout::from_size_align(64, 8).unwrap();
     let block = heap.allocate(layout).expect("heap alloc");
     // SAFETY: `block` belongs to `heap` and is freed once.
     unsafe { heap.deallocate(block.cast(), layout) };
-    heap.abandon();
 }
 
 fn wait_with_timeout(pid: libc::pid_t, timeout: Duration) -> Option<libc::c_int> {

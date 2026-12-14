@@ -28,7 +28,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::os::_mi_os_get_aligned_hint;
 use crate::pal::contract::{self, mi_os_mem_config_t};
 use crate::bits::MI_MiB;
-use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
+#[cfg(not(miri))]
+use crate::types::mi_process_info_t;
+use crate::types::{mi_msecs_t, mi_theap_t};
 
 pub(crate) use lock::Lock;
 pub(crate) use sys::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
@@ -110,11 +112,6 @@ impl contract::Memory for Os {
             if highest > 0 {
                 (*config).virtual_address_bits = (usize::BITS - highest.leading_zeros()) as usize;
             }
-            let mut memory_kib = 0_u64;
-            if sys::GetPhysicallyInstalledSystemMemory(&raw mut memory_kib) != 0 {
-                (*config).physical_memory_in_kib =
-                    usize::try_from(memory_kib).unwrap_or(usize::MAX);
-            }
             (*config).large_page_size = 0;
             (*config).has_overcommit = false;
             (*config).has_partial_free = false;
@@ -124,7 +121,6 @@ impl contract::Memory for Os {
     }
 
     unsafe fn alloc(
-        hint_addr: *mut c_void,
         size: usize,
         try_alignment: usize,
         commit: bool,
@@ -142,16 +138,13 @@ impl contract::Memory for Os {
         // the caller keeps the nonnull out-pointers writable.
         unsafe {
             let mut p = ptr::null_mut();
-            if hint_addr.is_null() && try_alignment > 1 {
+            if try_alignment > 1 {
                 let hint = _mi_os_get_aligned_hint(try_alignment, size);
                 if !hint.is_null() {
                     p = sys::VirtualAlloc(hint, size, flags, sys::PAGE_READWRITE);
                 }
             }
             if p.is_null() {
-                p = sys::VirtualAlloc(hint_addr, size, flags, sys::PAGE_READWRITE);
-            }
-            if p.is_null() && !hint_addr.is_null() {
                 p = sys::VirtualAlloc(ptr::null_mut(), size, flags, sys::PAGE_READWRITE);
             }
             if !is_large.is_null() {
@@ -403,14 +396,6 @@ impl contract::Services for Os {
         }
     }
 
-    fn is_stdio_stream(stream: *mut c_void) -> bool {
-        if stream.is_null() {
-            return false;
-        }
-        // SAFETY: UCRT's `__acrt_iob_func(1)` / `(2)` return `stdout` / `stderr`.
-        unsafe { stream == sys::__acrt_iob_func(1) || stream == sys::__acrt_iob_func(2) }
-    }
-
     #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {
         // SAFETY: UCRT's `_errno()` returns this thread's errno slot.
@@ -477,6 +462,7 @@ impl contract::Services for Os {
         highest as usize + 1
     }
 
+    #[cfg(not(miri))]
     unsafe fn process_info(pinfo: *mut mi_process_info_t) {
         if pinfo.is_null() {
             return;

@@ -24,9 +24,7 @@ interface (`hooks`, `set_platform!`) on `target_os = "none"` /
 - **`Heap`**: thread-owned isolated heap (`!Send`, `!Sync`).
   - Dropping a `Heap` bulk-frees every surviving allocation belonging to it in
     O(pages). Callers must not dereference or free any pointer from that heap
-    after it is dropped.
-  - `Heap::abandon(self)` transfers surviving allocations to the process main
-    heap so they may still be freed individually via `Rimalloc::deallocate`.
+    after it is dropped, and no free of one may overlap the drop.
 - **`Stats` and `Config`**: safe value-returning APIs (`Stats::capture()`
   returns an immutable snapshot; `Config` provides typed getters/setters and
   `reserve_os_memory() -> Result<(), AllocError>`).

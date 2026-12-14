@@ -189,21 +189,5 @@ impl AllowPinned {
     }
 }
 
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(crate) struct Exclusive(bool);
-
-impl Exclusive {
-    #[inline(always)]
-    pub(crate) const fn new(exclusive: bool) -> Self {
-        Self(exclusive)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> bool {
-        self.0
-    }
-}
-
 #[cfg(test)]
 mod tests;

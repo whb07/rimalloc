@@ -23,7 +23,9 @@ use core::ffi::{c_char, c_int, c_void};
 
 use crate::os::_mi_os_page_size_typed;
 use crate::pal::contract::{self, mi_os_mem_config_t};
-use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
+#[cfg(not(miri))]
+use crate::types::mi_process_info_t;
+use crate::types::{mi_msecs_t, mi_theap_t};
 
 pub(crate) use lock::Lock;
 pub(crate) use sys::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
@@ -58,7 +60,6 @@ impl contract::Memory for Os {
     }
 
     unsafe fn alloc(
-        hint_addr: *mut c_void,
         size: usize,
         try_alignment: usize,
         commit: bool,
@@ -88,7 +89,6 @@ impl contract::Memory for Os {
             // FreeBSD has had no `MAP_NORESERVE` since version 11.
             let flags = sys::MAP_PRIVATE | sys::MAP_ANONYMOUS;
             let p = posix::mmap_aligned(
-                hint_addr,
                 size,
                 try_alignment,
                 protect_flags,
@@ -172,15 +172,11 @@ impl contract::Services for Os {
         unsafe { posix::out_stderr(msg) };
     }
 
-    fn is_stdio_stream(stream: *mut c_void) -> bool {
-        // SAFETY: reads the C library's `FILE*` globals by value.
-        stream == unsafe { sys::stdout } || stream == unsafe { sys::stderr }
-    }
-
     unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
         unsafe { posix::getenv(name, result, result_size) }
     }
 
+    #[cfg(not(miri))]
     unsafe fn process_info(pinfo: *mut mi_process_info_t) {
         if pinfo.is_null() {
             return;

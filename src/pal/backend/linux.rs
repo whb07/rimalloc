@@ -30,7 +30,9 @@ use crate::allocator::options::{mi_option_is_enabled, mi_option_t};
 use crate::bits::MI_MiB;
 use crate::os::{_mi_os_canuse_large_page, _mi_os_has_overcommit, _mi_os_page_size_typed};
 use crate::pal::contract::{self, mi_os_mem_config_t};
-use crate::types::{mi_msecs_t, mi_process_info_t, mi_theap_t};
+#[cfg(not(miri))]
+use crate::types::mi_process_info_t;
+use crate::types::{mi_msecs_t, mi_theap_t};
 
 pub(crate) use lock::Lock;
 pub(crate) use sys::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
@@ -96,7 +98,6 @@ fn detect_thp() -> bool {
 }
 
 unsafe fn mmap(
-    addr: *mut c_void,
     size: usize,
     try_alignment: usize,
     protect_flags: c_int,
@@ -125,7 +126,7 @@ unsafe fn mmap(
         } else {
             let lflags = (flags & !sys::MAP_NORESERVE) | sys::MAP_HUGETLB | sys::MAP_HUGE_2MB;
             let p = unsafe {
-                posix::mmap_aligned(addr, size, try_alignment, protect_flags, lflags, -1)
+                posix::mmap_aligned(size, try_alignment, protect_flags, lflags, -1)
             };
             if !p.is_null() {
                 if !is_large.is_null() {
@@ -136,7 +137,7 @@ unsafe fn mmap(
             LARGE_PAGE_TRY_OK.store(8, Ordering::Release);
         }
     }
-    let p = unsafe { posix::mmap_aligned(addr, size, try_alignment, protect_flags, flags, -1) };
+    let p = unsafe { posix::mmap_aligned(size, try_alignment, protect_flags, flags, -1) };
     if !p.is_null()
         && allow_large
         && mi_option_is_enabled(mi_option_t::mi_option_allow_thp)
@@ -199,7 +200,6 @@ impl contract::Memory for Os {
     }
 
     unsafe fn alloc(
-        hint_addr: *mut c_void,
         size: usize,
         try_alignment: usize,
         commit: bool,
@@ -223,7 +223,6 @@ impl contract::Memory for Os {
                 sys::PROT_NONE
             };
             let p = mmap(
-                hint_addr,
                 size,
                 try_alignment,
                 protect_flags,
@@ -368,47 +367,6 @@ impl contract::Services for Os {
         unsafe { posix::out_stderr(msg) };
     }
 
-    #[cfg(any(target_env = "gnu", target_env = "musl"))]
-    fn is_stdio_stream(stream: *mut c_void) -> bool {
-        // SAFETY: reads the C library's `FILE*` globals by value.
-        stream == unsafe { sys::stdout } || stream == unsafe { sys::stderr }
-    }
-
-    #[cfg(target_os = "android")]
-    fn is_stdio_stream(stream: *mut c_void) -> bool {
-        use core::ffi::CStr;
-        use core::sync::atomic::AtomicPtr;
-
-        const UNRESOLVED: *mut *mut c_void = ptr::without_provenance_mut(1);
-        static STDOUT_SYM: AtomicPtr<*mut c_void> = AtomicPtr::new(UNRESOLVED);
-        static STDERR_SYM: AtomicPtr<*mut c_void> = AtomicPtr::new(UNRESOLVED);
-
-        fn resolve(cache: &AtomicPtr<*mut c_void>, name: &CStr) -> *mut *mut c_void {
-            let sym = cache.load(Ordering::Acquire);
-            if sym != UNRESOLVED {
-                return sym;
-            }
-            // SAFETY: bionic exports `stdout` and `stderr` as `FILE*` globals on
-            // API >= 23; `dlsym` returns their address (`*mut *mut c_void`) or
-            // null on older APIs.
-            let sym = unsafe { sys::dlsym(sys::RTLD_DEFAULT, name.as_ptr()).cast::<*mut c_void>() };
-            cache.store(sym, Ordering::Release);
-            sym
-        }
-
-        if stream.is_null() {
-            return false;
-        }
-        let stdout_sym = resolve(&STDOUT_SYM, c"stdout");
-        // SAFETY: `resolve` returned either null or the address of bionic's `FILE*` global.
-        if !stdout_sym.is_null() && stream == unsafe { *stdout_sym } {
-            return true;
-        }
-        let stderr_sym = resolve(&STDERR_SYM, c"stderr");
-        // SAFETY: as above.
-        !stderr_sym.is_null() && stream == unsafe { *stderr_sym }
-    }
-
     #[cfg(target_os = "linux")]
     unsafe fn getenv(name: *const c_char, result: *mut c_char, result_size: usize) -> bool {
         unsafe { posix::getenv(name, result, result_size) }
@@ -479,6 +437,7 @@ impl contract::Services for Os {
         node + 1
     }
 
+    #[cfg(not(miri))]
     unsafe fn process_info(pinfo: *mut mi_process_info_t) {
         if pinfo.is_null() {
             return;

@@ -311,7 +311,6 @@ impl contract::Memory for Os {
     }
 
     unsafe fn alloc(
-        _hint_addr: *mut c_void,
         size: usize,
         try_alignment: usize,
         _commit: bool,
@@ -841,10 +840,10 @@ pub mod api {
     /// span (4 MiB at 48 address bits), so a small
     /// [`VIRTUAL_ADDRESS_BITS`](Platform::VIRTUAL_ADDRESS_BITS) leaves more
     /// of the first region usable. If the allocator has no room for another
-    /// arena (it holds 160 arenas, and a donated region larger than 2 GiB
-    /// takes more than one) the call also returns false, and in that one
-    /// case the region may already hold page map entries and must not be
-    /// reused.
+    /// arena (it holds 160 arenas, and a donated region larger than the
+    /// largest arena, about 15 GiB, takes more than one) the call also
+    /// returns false, and in that one case the region may already hold page
+    /// map entries or arenas and must not be reused.
     ///
     /// # Safety
     ///
@@ -909,22 +908,31 @@ pub mod api {
             begin
         };
 
+        // One arena has a largest size, so a larger region becomes several. A
+        // tail too small to be an arena is left unused.
         let managed = mapped
-            && aligned_arena_begin(arena_begin).is_some_and(|arena_begin| {
-                // SAFETY: the caller donates this committed, exclusively owned
-                // range, which the page map now covers. It is pinned: the
-                // allocator never decommits or returns it.
-                unsafe {
-                    crate::allocator::arena::mi_manage_os_memory_ex(
-                        core::ptr::with_exposed_provenance_mut(arena_begin),
-                        arena_end - arena_begin,
-                        true,
-                        true,
-                        is_zero,
-                        -1,
-                        false,
-                        core::ptr::null_mut(),
-                    )
+            && aligned_arena_begin(arena_begin).is_some_and(|mut arena_begin| {
+                // SAFETY: `init` has initialized the memory configuration.
+                let max_arena = unsafe { crate::allocator::arena::mi_arena_max_slice_count() }
+                    * crate::allocator::arena::MI_ARENA_SLICE_SIZE;
+                loop {
+                    let len = (arena_end - arena_begin).min(max_arena);
+                    // SAFETY: the caller donates this committed, exclusively owned
+                    // range, which the page map now covers. It is pinned: the
+                    // allocator never decommits or returns it.
+                    if !unsafe {
+                        crate::allocator::arena::mi_manage_os_memory(
+                            core::ptr::with_exposed_provenance_mut(arena_begin),
+                            len,
+                            is_zero,
+                        )
+                    } {
+                        return false;
+                    }
+                    arena_begin += len;
+                    if arena_end - arena_begin < min_arena {
+                        return true;
+                    }
                 }
             });
         // SAFETY: this thread took the lock above.

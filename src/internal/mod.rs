@@ -31,8 +31,7 @@ pub(crate) use self::random::_mi_random_init_weak;
 pub(crate) use crate::allocator::alloc::_mi_page_malloc_zero_typed;
 use crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub(crate) use crate::allocator::arena::{
-    _mi_arena_memid_is_suitable, _mi_arenas_alloc, _mi_arenas_alloc_aligned, _mi_arenas_free,
-};
+    _mi_arenas_alloc_aligned, _mi_arenas_free};
 pub(crate) use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
 pub(crate) use crate::allocator::init::{
     _mi_is_heap_main, _mi_preloading, _mi_subproc, _mi_theap_guarded_init, _mi_theap_options_init,
@@ -54,7 +53,7 @@ use self::guarded::GuardedConfig;
 pub(crate) use crate::os::{
     _mi_os_alloc, _mi_os_commit, _mi_os_commit_ex, _mi_os_free, _mi_os_free_ex,
     _mi_os_good_alloc_size, _mi_os_has_overcommit, _mi_os_has_virtual_reserve,
-    _mi_os_page_size_typed, _mi_os_purge_ex, _mi_os_reuse, _mi_os_virtual_address_bits,
+    _mi_os_page_size_typed, _mi_os_purge, _mi_os_reuse, _mi_os_virtual_address_bits,
 };
 pub use crate::pal::{_mi_memcpy, _mi_memset};
 use crate::types::{mi_block_t, mi_heap_t, mi_page_queue_t, mi_page_t, mi_theap_t};

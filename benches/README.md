@@ -20,13 +20,15 @@ cases); reports record actual requested live bytes. `--threads` controls the
 threaded cases; `--cycles` controls all except the fixed occupancy sweep.
 
 - **Segment occupancy cliffs** (`segment-occupancy`): allocate and physically
-  touch a private heap, enumerate its actual pages through `mi_heap_visit_blocks`,
+  touch a private heap, group its blocks by the 64 KiB arena slice that holds
+  them (the same way for both libraries),
   retain half and then a tenth of each page's blocks (rounded up), retain one
   block per page, then free everything. Record each free phase and forced heap
   collection separately. Finally allocate the same number of survivors packed
   into fresh pages after collection. Mimalloc 3 uses arena slices/pages rather
-  than the older segment design, so no segment size or pointer masking is
-  assumed. `occupied_pages` counts allocation pages, not OS pages. The packed
+  than the older segment design: a small-object page is one 64 KiB slice and a
+  larger page spans several, so `occupied_pages` counts occupied slices, not
+  OS pages. The packed
   comparison is in the same process after the sweep and is deliberately warm;
   it demonstrates retained footprint, not an independent timing comparison.
 - **Cross-thread fan-in/fan-out** (`cross-thread`): persistent workers allocate
@@ -49,7 +51,7 @@ threaded cases; `--cycles` controls all except the fixed occupancy sweep.
 
 Every payload page is written, including the last page; the writes are checked
 before frees, outside timed free phases. Allocation failures, corrupted
-payloads, missing symbols, and a heap visitor count mismatch fail the worker.
+payloads, missing symbols, and a page grouping that loses blocks fail the worker.
 The runner validates phase ordering and metrics and preserves failed or
 interrupted results with an incomplete report.
 
@@ -103,8 +105,8 @@ reburst/free followed by 10 seconds of idle. The four actions are `idle`,
 initialize before the baseline in every action; owner exit keeps the process
 alive and uses a replacement owner for the reburst. `empty` keeps the pointer
 bookkeeping and threads but omits payload allocation, as a harness control.
-Every payload byte is written and verified. No heap visitor or collection runs
-inside passive windows. The probe waits for sampler acknowledgments at phase
+Every payload byte is written and verified. No collection runs inside passive
+windows. The probe waits for sampler acknowledgments at phase
 boundaries, outside the recorded allocation/free work times.
 
 Choose worker and sampler CPUs on different physical cores, then run A/A before

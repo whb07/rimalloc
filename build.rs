@@ -381,6 +381,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_CFG_DEBUG_ASSERTIONS");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_MI_SANITIZER_RUNTIME");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_MI_PAL");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_MIRI");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=AR");
@@ -391,10 +392,19 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mi_export_msvc_aliases)");
     println!("cargo:rustc-check-cfg=cfg(mi_export_cxx_aliases)");
     println!("cargo:rustc-check-cfg=cfg(mi_pal, values(\"hooks\"))");
+    println!("cargo:rustc-check-cfg=cfg(mi_os_process)");
     println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
 
-    if target_os == "none" && env::var("CARGO_CFG_MI_PAL").as_deref() != Ok("hooks") {
+    let hooks_backend = env::var("CARGO_CFG_MI_PAL").as_deref() == Ok("hooks");
+    if target_os == "none" && !hooks_backend {
         println!("cargo:rustc-cfg=mi_pal=\"hooks\"");
+    }
+    // `mi_os_process`: the allocator runs in an ordinary OS process, so it has
+    // process teardown, exit statistics and process information, and tests may
+    // spawn children. Not so on the no-OS backend, nor under Miri. `src/lib.rs`
+    // rejects a build where this disagrees with the flags the compiler was given.
+    if target_os != "none" && !hooks_backend && env::var_os("CARGO_CFG_MIRI").is_none() {
+        println!("cargo:rustc-cfg=mi_os_process");
     }
 
     if export_cxx_aliases {

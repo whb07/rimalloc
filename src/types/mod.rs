@@ -87,15 +87,13 @@ pub(crate) use page_queues::{
     FullPageQueue, FullQueue, HugePageQueue, NormalPageQueue, NormalQueue, QueuedPage,
 };
 
-#[cfg(any(test, all(not(mi_pal = "hooks"), not(miri))))]
+#[cfg(any(test, mi_os_process))]
 pub(crate) use heap::MainHeap;
 pub(crate) use heap::{BorrowedHeap, BorrowedSubproc, MainSubproc, OwnedHeap, ThreadHeapState};
 
-pub(crate) use arena::{AllowPinned, ArenaAllocation, Exclusive, MatchNuma, SliceRange};
+pub(crate) use arena::{AllowPinned, ArenaAllocation, MatchNuma, SliceRange};
 pub(crate) use callbacks::{
-    BlockVisitCallback, BlockVisitCallbackArg, HeapVisitCallback, HeapVisitCallbackArg,
-    OutputCallback, OutputCallbackArg, ThreadLocalClaimCallback,
-};
+    ThreadLocalClaimCallback};
 pub(crate) mod atomic;
 mod heap;
 

@@ -119,8 +119,10 @@ state of a delete the walk must be able to finish. It also checks the thread-id 
 free decided by the word alone (instance A, and an instance with interior
 pointers), and must catch a load that ignores coherence, a free during a
 delete and a missing sync with the delete's end. Each page's word history is
-cut off after a few writes to keep the instances finite. `lake exe explore
---heap-only` runs only the heap part.
+cut off after three writes to keep the instances finite, and on instance B,
+which checks the orderings, it is collapsed to its latest write. The whole
+run takes about 25 minutes; `lake exe explore --core-only` and `--heap-only`
+run one part each, and can run in parallel.
 
 Pages of different geometries sharing slices are covered by the proofs but
 not explored: instances where pages coexist on several slices exceed four

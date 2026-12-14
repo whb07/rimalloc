@@ -47,7 +47,11 @@ structure Inst where
   adjs : List Nat := [0]
   /-- Writes to a page's thread-id word kept before further writes are cut
   off, to keep the instance finite. -/
-  xcap : Nat := 4
+  xcap : Nat := 3
+  /-- Keep the words' full histories. If false, each history is collapsed to
+  its latest write, seen by everyone: enough for the orderings, and much
+  smaller. -/
+  xfull : Bool := true
 
 def Inst.cfg (i : Inst) : Cfg :=
   ⟨i.threads, i.blocks, i.pages, i.slices, i.sliceSize.getD i.blocks, i.slices⟩
@@ -342,6 +346,18 @@ def explore {S A K : Type} [BEq K] [Hashable K] (sys : Sys S A K) (limit : Nat :
 /-- A step function of the page protocol, possibly broken on purpose. -/
 abbrev StepFn := Cfg → Orders → State → Act → Option Out
 
+/-- Each page's word history collapsed to its latest write, which every
+thread and message has seen. -/
+def collapse (s : State) : State :=
+  let xw : Loc → Bool := fun l => match l with | .xw _ _ => true | _ => false
+  { s with
+    xhist := fun p => match (s.xhist p).getLast? with | some w => [w] | none => []
+    xown := fun _ => 0
+    view := fun t l => xw l || s.view t l
+    msgTf := fun q l => xw l || s.msgTf q l
+    msgBit := fun q l => xw l || s.msgBit q l
+    msgSlice := fun j l => xw l || s.msgSlice j l }
+
 def coreSys (i : Inst) (stepFn : StepFn) (ord : Orders) : Sys State Act Snap where
   init := State.init
   acts := actions i
@@ -349,7 +365,7 @@ def coreSys (i : Inst) (stepFn : StepFn) (ord : Orders) : Sys State Act Snap whe
     | some o => if (List.range i.pages).any (fun p => (o.s.xhist p).length > i.xcap) then none
       else some (o.s, o.race)
     | none => none
-  key := snap i
+  key s := snap i (if i.xfull then s else collapse s)
   unkey := unsnap i
   bad := violation i
 
@@ -599,8 +615,13 @@ def main (args : List String) : IO UInt32 := do
   -- A: one page, two blocks. B: two page ids on one slice, so a page's
   -- memory is reused by the next page.
   let instA : Inst := { threads := 2, pages := 1, blocks := 2, slices := 1 }
-  let inst : Inst := { threads := 2, pages := 2, blocks := 1, slices := 1 }
+  let inst : Inst := { threads := 2, pages := 2, blocks := 1, slices := 1, xfull := false }
   let mut failed := false
+  -- The heap runs reach about 3.7 million states; `--limit N` sets their
+  -- state limit.
+  let limit := match args.dropWhile (· ≠ "--limit") with
+    | _ :: n :: _ => n.toNat?.getD 6000000
+    | _ => 6000000
   let core := !args.contains "--heap-only"
   if core then
    IO.println "instance A: 2 threads, 1 page id, 2 blocks; B: 2 threads, 2 page ids on 1 slice, 1 block"
@@ -646,18 +667,20 @@ def main (args : List String) : IO UInt32 := do
        failed := true
        IO.println s!"  [FAIL] {name}: {msg} after {r.states} states\n      {showTrace tr}"
    IO.println "\nbroken protocols must be caught:"
-   for (name, fn) in [("push ignores the owned bit", brokenPush), ("unabandon does not wait", brokenUnmap),
-       ("the word's load may return a write the thread knows is overwritten", decisionOnly false)] do
-     let r ← explore (coreSys inst fn mimallocOrders)
+   for (name, i, fn) in [("push ignores the owned bit", inst, brokenPush),
+       ("unabandon does not wait", inst, brokenUnmap),
+       ("the word's load may return a write the thread knows is overwritten", instA, decisionOnly false)] do
+     let r ← explore (coreSys i fn mimallocOrders)
      match r.failure with
      | some (msg, tr) => IO.println s!"  [caught] {name}: {msg}\n      {showTrace tr}"
      | none =>
        failed := true
        IO.println s!"  [MISSED] {name}"
+  if args.contains "--core-only" then return if failed then 1 else 0
   let hinst : Inst := { threads := 2, pages := 1, blocks := 2, slices := 1 }
   IO.println s!"\nheap delete and destroy ({hinst.threads} threads, {hinst.pages} page, {hinst.blocks} blocks, main heap and one more):"
   for (name, fn) in [("as modelled", hstep), ("the local free decided by the word alone", hdecision true true)] do
-    let r ← explore (heapSys hinst fn)
+    let r ← explore (heapSys hinst fn) limit
     match r.failure with
     | none => IO.println s!"  [ok] {name}: {r.states} states, no race, invariants hold"
     | some (msg, tr) =>
@@ -674,7 +697,7 @@ def main (args : List String) : IO UInt32 := do
       ("a block is used while the heap is destroyed", useDuringDestroy),
       ("with the word deciding local frees, a block is freed during the walk", hdecision false true),
       ("with the word deciding local frees, threads do not sync with the delete's end", hdecision true false)] do
-    let r ← explore (heapSys hinst fn)
+    let r ← explore (heapSys hinst fn) limit
     match r.failure with
     | some (msg, tr) => IO.println s!"  [caught] {name}: {msg}\n      {showTrace tr}"
     | none =>

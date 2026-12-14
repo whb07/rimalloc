@@ -131,8 +131,7 @@ Valgrind tracking evidence.
 
 ## Differential Tests Against C mimalloc
 
-Behavioral parity against the vendored mimalloc 3.3.2 C baseline is covered by
-the scripts listed in `PARITY.md`, especially:
+Behavioral parity against the vendored mimalloc 3.3.2 C baseline is covered by:
 
 ```sh
 scripts/check-behavioral-parity.py
@@ -155,9 +154,7 @@ checks that normal teardown releases every mapped page in both Rust and C.
 The same check builds optimized release and secure-level-4 release probes for
 decommit protection, `needs_recommit`, and recommit/reuse. It checks Linux
 mapping permissions and isolated child access to an owned primitive mapping,
-then exercises allocation/collection/reuse on an initialized worker. These
-C-linked release probes disable LTO so their static archives contain native
-objects usable by the system C linker.
+then exercises allocation/collection/reuse on an initialized worker.
 `scripts/check-no-unwind-artifact.py` builds the release `c-abi` cdylib,
 compiles a C consumer that exercises allocation, overflow/error, callback, and
 OOM/null paths, checks the artifact's aborting no-std personality boundary, and
@@ -168,7 +165,7 @@ CI-friendly dynamic artifact-mode slice: `dlopen` loads the Rust `c-abi`
 cdylib, while `LD_PRELOAD` and shutdown show-stats checks use the Rust
 `interpose` cdylib. Use `--list-artifact-modes` to print the current mapping
 without building artifacts.
-Known unresolved baseline mismatches remain documented in `PARITY.md`.
+Intentional divergences from C mimalloc 3.3.2 are documented in `UPSTREAM_DIFF.md`.
 
 ## Fuzzing Policy
 
@@ -241,9 +238,8 @@ evidence before the fix is complete:
   invariant.
 
 Private security reproducers stay out of the public corpus until coordinated
-disclosure allows publication. `SECURITY.md` and
-`docs/security-advisories.md` define the private reporting and disclosure
-process.
+disclosure allows publication. `SECURITY.md` defines the private reporting and
+disclosure process.
 
 ## Miri
 

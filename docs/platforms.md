@@ -33,8 +33,7 @@ Assumptions:
 
 Every target the crate builds for is claimed by exactly one backend of the
 platform abstraction layer in `src/pal/`; any other target fails with a single
-`compile_error!`. `PAL_SPEC.md` is the design, and its section 14 records what
-has been verified on each target.
+`compile_error!`. The table below records what has been verified on each target.
 
 | Target | Backend | Status |
 | --- | --- | --- |
@@ -69,7 +68,7 @@ exports `rimalloc::hooks`. The embedder implements `hooks::Platform` (the
 calling thread's context, an optional page allocator, the address span),
 registers it with `set_platform!`, calls `hooks::thread_exit()` when a thread
 ends, and, with no page allocator, donates memory with `hooks::add_region`.
-`PAL_SPEC.md` section 7.5 states the obligations.
+See the `rimalloc::hooks::Platform` rustdoc for safety obligations.
 
 Arenas come in units of 32 MiB. A donated region is used in whole arenas after
 the page map that covers it is carved from its front. The first region also

@@ -19,16 +19,24 @@ Current intentional differences are:
   parity, strict-type source shape, artifact-specific performance, and resource
   evidence.
 
-Allocator policy changes are out of scope until the staged `CompatPolicy` work
-has an exact-equivalence reference model. Any later intentional divergence must
-be added here with its compatibility and benchmark evidence.
+Any intentional behavioral divergence from vendored C mimalloc 3.3.2 must be
+added here with its compatibility and benchmark evidence.
 
 ## Documented divergences
 
+### C++ `mi_new*` allocation failure aborts from Rust (C compiled as C++: throws `std::bad_alloc`)
+
+`mi_new`, `mi_new_n`, `mi_heap_alloc_new`, and `mi_heap_alloc_new_n` run
+installed `std::new_handler` callbacks, but abort on unrecoverable OOM instead
+of throwing `std::bad_alloc` across an `extern "C"` Rust boundary. Global C++
+`operator new`/`delete` overrides are implemented in the C++ shim
+(`src/cxx_new_shim.cpp`) and throw `std::bad_alloc` like upstream C mimalloc.
+Covered by `scripts/check-cxx-bad-alloc-divergence.py` and
+`scripts/check-cxx-operator-new-parity.py`.
+
 ### `page_full_retain` defaults to 0 (C mimalloc: 2)
 
-Adopted 2026-10-13 by explicit owner decision as an exception to the rule above
-(`PERFORMANCE_WORKLOG.md` X16). With C's default, a page-queue search keeps up to
+Adopted 2026-10-13 by explicit owner decision (experiment X16). With C's default, a page-queue search keeps up to
 two small-block pages that have no free blocks in the queue instead of moving
 them to the full queue, and later searches re-examine them. On `larsonN-sized`,
 65% of the pages examined during searches yielded nothing. With 0, such pages
@@ -48,7 +56,7 @@ for comparison and adds a `c_defaults` case running both with C's value).
 
 ### Owner frees are reused first (C: after the page's free list runs dry)
 
-Adopted 2026-10-14 by owner decision (`PERFORMANCE_WORKLOG.md` X26). C pushes
+Adopted 2026-10-14 by owner decision (experiment X26). C pushes
 a block freed by its page's owner onto `local_free`, which is reused only once
 the page's `free` list is empty; Rust pushes it onto `free`, so the next
 allocation of that size reuses the still-cached block, as jemalloc and
@@ -80,7 +88,7 @@ free block available, does not.
 
 ### Transparent huge pages are requested only for large heaps (C: for every arena)
 
-Adopted 2026-10-15 by owner decision (`PERFORMANCE_WORKLOG.md` X29). C
+Adopted 2026-10-15 by owner decision (experiment X29). C
 asks for transparent huge pages (`MADV_HUGEPAGE`) on every arena it reserves
 when `allow_thp` is enabled (the default). On a host in `madvise` THP mode every
 2 MiB region the process touches then becomes resident, and because arenas
@@ -107,7 +115,7 @@ armed may miss it and run without huge pages.
 
 ### The main thread's heap is initialized (C 3.3.2: never)
 
-Fixed 2026-10-15 by owner decision (`PERFORMANCE_WORKLOG.md` X30). C declares
+Fixed 2026-10-15 by owner decision (experiment X30). C declares
 the main thread's statically allocated theap with `MI_MEMID_STATIC`, and
 `mi_theap_main_init` runs its one-time initialization only while the memid is
 not static, so it never runs. The main thread then ignores the options read by
@@ -139,7 +147,7 @@ counts as a second thread for the single-thread optimization below.
 
 ### Full pages stay with their owner while only one thread uses the allocator (C: always abandoned)
 
-Adopted 2026-10-15 by owner decision (`PERFORMANCE_WORKLOG.md` X31). C
+Adopted 2026-10-15 by owner decision (experiment X31). C
 abandons a page as soon as it moves to the full queue, so that other threads
 freeing into it can reclaim it; when the owner frees into it instead, the owner
 reclaims it, which costs a thread-free CAS, an owner CAS, list collection and a
@@ -161,7 +169,7 @@ regression came from never abandoning in a multi-threaded process).
 
 ### Explicit thread teardown clears the destructor association
 
-Fixed 2026-10-22 (`PERFORMANCE_WORKLOG.md` X40). Both C 3.3.2 and the prior Rust
+Fixed 2026-10-22 (experiment X40). Both C 3.3.2 and the prior Rust
 translation reset the default heap to the empty sentinel during `mi_thread_done`
 but leave the pthread destructor's old heap pointer registered. The metadata can
 then be reused by another thread before the exiting thread's destructor reads

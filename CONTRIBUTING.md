@@ -14,7 +14,8 @@ rewrites.
   implementation modules.
 - Add or update tests for allocator behavior, ABI/layout behavior, and hot-path
   assumptions when relevant.
-- Document new unsafe assumptions in `docs/unsafe-audit.md`.
+- Follow the unsafe-code policy in `docs/unsafe-audit.md` and keep runtime
+  `[dependencies]` empty unless a dependency is explicitly justified.
 - Include benchmark evidence for allocator hot-path or broad workload changes.
 - Use the unsafe design-change and benchmark-report templates when changing
   allocator invariants or performance-sensitive paths.

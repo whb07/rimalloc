@@ -8,7 +8,7 @@ keeping translated allocator code close enough to upstream to audit.
 
 - Tier S, safe Rust facade: `src/safe/` plus the curated crate-root re-exports
   in `src/lib.rs`. This layer owns Rust-native ownership, lifetime, error, and
-  snapshot types such as `Allocation`, `Heap`, `Options`, and `StatsSnapshot`.
+  snapshot types such as `Allocation`, `Heap`, `GlobalOptions`, and `StatsSnapshot`.
 - Tier U, unsafe Rust conveniences: `src/ffi/callbacks.rs`, re-exported as
   `unsafe_callbacks`. These are public unsafe Rust APIs, not safe facade APIs
   and not C-shaped raw APIs.
@@ -30,7 +30,7 @@ keeping translated allocator code close enough to upstream to audit.
   operating system or CPU it is built for. It selects one backend (`linux`,
   `apple`, `freebsd`, `windows`, or `hooks` for no OS) and exposes it to the
   rest of the crate through one contract. The allocator core contains no
-  target predicates. `PAL_SPEC.md` is the design and its verification record.
+  target predicates.
 - Build glue: `build.rs` owns C ABI and interposition build setup, including
   optional C/C++ shims, export scripts, and linker flags. A default build runs
   no C compiler.

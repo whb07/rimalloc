@@ -14,9 +14,7 @@ candidate is abandoned.
 
 Release notes for every security fix must identify the affected versions, the
 first fixed version, and whether the fix shipped as a patch release on a
-supported line or requires upgrading to a newer line. Security releases must
-also follow `docs/security-advisories.md` for severity triage, embargo handling,
-coordinated disclosure, and changelog/advisory publication.
+supported line or requires upgrading to a newer line.
 
 ## Production Contract
 
@@ -35,6 +33,8 @@ The production contract is split into compatibility tiers:
   later version explicitly stabilizes a subset.
 - Tier C is a C ABI contract only. It does not imply Rust ABI, Rust layout, or
   Rust module-path stability.
+- Tier E is the public unsafe embedder interface (`rimalloc::hooks`,
+  `set_platform!`) for no-OS targets; it is unstable until externally exercised.
 - Tier I is private implementation machinery and is not public API.
 
 Release signoff must confirm that no new crate-root public item was added
@@ -76,7 +76,7 @@ diff -u /tmp/previous-tier-s-u.txt docs/api-snapshots/tier-s-u.txt
 ```
 
 Any diff must be classified in `CHANGELOG.md` and reviewed against
-`docs/compatibility.md`.
+`docs/api-inventory.md`.
 
 This snapshot review also applies to style-only refactors that touch
 `src/lib.rs`, `src/safe`, `src/ffi/callbacks.rs`, `src/raw`, or exported
@@ -110,7 +110,7 @@ scripts/check-abi-symbols.sh
 ```
 
 Any manifest diff must be classified in `CHANGELOG.md` and reviewed against
-`docs/abi.md` and `docs/symbol-versioning.md`.
+`docs/abi.md`.
 
 For release review against a previous tag:
 
@@ -155,11 +155,10 @@ libraries, C headers, link metadata, checksums, ABI manifests, and
 reproducibility notes are built from the tagged repository checkout and
 attached to the GitHub release.
 
-This model is intentional because repo-only release scripts and the vendored C
-headers under `mimalloc-3.3.2/include/` are not included in the crate package.
-FFI asset production therefore uses the full release checkout, not the
-published crate tarball. A split Rust/FFI crate is deferred until there is a
-separate supported FFI package contract.
+This model is intentional because repo-only release scripts, the `capi` crate
+(`publish = false`), and the vendored C headers under `mimalloc-3.3.2/include/`
+are not included in the crate package. FFI asset production therefore uses the
+full release checkout, not the published crate tarball.
 
 Build release library artifacts with:
 
@@ -194,18 +193,32 @@ The dry run also writes release integrity files:
 - `target/release-artifacts/integrity/environment.txt`, captured with
   `scripts/env-info.sh`.
 - `target/release-artifacts/integrity/benchmark-evidence.md`, which points to
-  `docs/performance.md`, `BENCHMARK_RESULTS.md`, and the required benchmark
-  commands.
+  `docs/performance.md` and the required benchmark commands.
 - `target/release-artifacts/integrity/dependencies.md`, generated from
   `cargo metadata --locked --format-version 1 --all-features` and native tool
-  probes for the release dependency/build-tool report.
+  probes for the release dependency/build-tool report (runtime `[dependencies]`
+  is intentionally empty).
 
-Release signing policy is defined in `docs/release-signing.md`. Source tags use
-signed annotated Git tags, while binary release assets authenticate the signed
-`SHA256SUMS` file. Published releases must set
-`RIMALLOC_RELEASE_SIGNING_KEY` to the maintainer-controlled release
-SSH Ed25519 key; the ephemeral dry-run key is only evidence that signing and
-verification wiring works.
+Source tags use signed annotated Git tags (`git tag -s` with `gpg.format=ssh`),
+while binary release assets authenticate `SHA256SUMS` with an SSH Ed25519
+detached signature (namespace `file`, default identity `rimalloc_release`).
+Published releases must set `RIMALLOC_RELEASE_SIGNING_KEY` to the
+maintainer-controlled release SSH Ed25519 key (and optionally
+`RIMALLOC_RELEASE_SIGNING_IDENTITY`); without it, dry runs generate an
+ephemeral test-only key. Verify a staged signature with:
+
+```sh
+ssh-keygen -Y verify \
+  -f target/release-artifacts/integrity/signing/release-allowed-signers \
+  -I rimalloc_release \
+  -n file \
+  -s target/release-artifacts/SHA256SUMS.sig \
+  < target/release-artifacts/SHA256SUMS
+sha256sum -c target/release-artifacts/SHA256SUMS
+```
+
+Build release assets from a clean checkout on the pinned `rust-toolchain.toml`
+toolchain (`git status --short` empty, `cargo fetch --locked`).
 
 Validate staged C consumers for dynamic and static `c-abi` and `interpose`
 artifact modes without repository include paths:
@@ -253,7 +266,9 @@ release commit:
 
 - `linux-x86_64` (`Linux x86_64 full validation`)
 - `linux-aarch64` (`Linux aarch64 smoke validation`)
-- `macos` (`macOS smoke validation`)
+- `macos` (`macOS ARM64 allocator validation`)
+- `compile-matrix` (`Target compile matrix`)
+- `hooks-backend` (`No-OS backend on a host`)
 - `windows` (`Windows smoke validation`)
 - `safety-stress` (`Safety and stress tests`)
 - `miri` (`Miri core unsafe validation`)
@@ -263,130 +278,83 @@ release commit:
 
 Before publishing or tagging a release:
 
-1. Confirm public Rust API inventory.
+1. Confirm public Rust API inventory (`scripts/check-api-inventory.py`).
 2. Confirm `SECURITY.md` and this release policy agree on the supported release
    line, whether older lines receive fixes, and when pre-release branches stop
    receiving fixes.
-3. For a security release, confirm `docs/security-advisories.md` has been
-   followed, including CVE/GHSA metadata, embargo status, release notes, and
-   changelog `Security` entry requirements.
-4. Confirm no object ownership APIs such as `MiBox<T>`, `HeapBox<'heap, T>`,
-   object constructors, or object destructors were added to the safe facade
-   without completing `docs/object-ownership.md`, including construction
-   failure, initialization cleanup, destructor and panic behavior, zero-sized
-   and unsized value scope, allocator/heap ownership, heap lifetime behavior,
-   threading traits, and compile-fail tests for private representation and heap
-   lifetime misuse.
-5. Run `scripts/check-api-inventory.py`.
-6. Run `scripts/check-ffi-boundary.py`.
-7. Run `scripts/check-local.sh`.
-8. Confirm feature/no-std coverage includes `cargo check --lib
+3. Run `scripts/check-ffi-boundary.py`.
+4. Run `scripts/check-local.sh`.
+5. Confirm feature/no-std coverage includes `cargo check --lib
    --no-default-features`, `cargo doc --no-deps --no-default-features`, and
    `cargo check --examples --features std` through the feature and docs gates.
-9. Run `scripts/check-abi-symbols.sh` for exported C symbol inventory.
-10. Run `scripts/check-abi-diff.py --previous-ref <previous-tag>` for Tier C
+6. Run `scripts/check-abi-symbols.sh` for exported C symbol inventory.
+7. Run `scripts/check-abi-diff.py --previous-ref <previous-tag>` for Tier C
    release-to-release ABI review.
-11. Run `cargo semver-checks check-release` or equivalent Rust SemVer tooling
+8. Run `cargo semver-checks check-release` or equivalent Rust SemVer tooling
    against the previous published crate baseline, and keep the result with the
    release evidence.
-12. Run `scripts/check-static-link-collisions.py` for preview static archive
+9. Run `scripts/check-static-link-collisions.py` for preview static archive
    link and collision evidence.
-13. Run `scripts/check-release-artifact-consumer.py` and
-   `scripts/check-release-link-metadata.py`.
-14. Run `scripts/check-release-dlopen.py`.
-15. Run `scripts/check-release-ld-preload.py`.
-16. Run `scripts/check-release-cxx-artifacts.py`.
-17. Run `scripts/check-release-integrity.py`.
-18. Confirm `scripts/check-release-integrity.py` produced and verified
-   `SHA256SUMS.sig` with the configured release SSH Ed25519 key, and record the
-   public key fingerprint from `release-artifacts.json` in the release notes.
-19. Confirm the release dry run includes
-   `target/release-artifacts/integrity/dependencies.md`, and attach or link that
-   dependency/build-tool report from the release notes.
-20. Run `scripts/check-release-reproducibility.py` and confirm the second
-   checkout reproduces artifact names and ABI symbol manifests.
-21. Create and verify the signed annotated source tag with the release SSH
-   signing key.
-22. Run `scripts/check-layout.sh` for ABI/layout audits.
-23. Run boundary checks: `scripts/check-strict-types.py`,
-   `scripts/check-layer-boundaries.py`,
-   and `scripts/check-ffi-boundary.py`.
-24. Run `scripts/check-release-thread-stress.py`.
-25. Run `scripts/check-safety-stress.sh`.
-26. Run `bash scripts/check-miri-all.sh` with the workflow's nightly Miri
-   toolchain.
-27. Run `SANITIZER=address SANITIZER_TOOLCHAIN=nightly
-   scripts/check-sanitizers.sh`.
-28. Run `SANITIZER=thread SANITIZER_TOOLCHAIN=nightly
-   scripts/check-sanitizers.sh`.
-29. Run `scripts/check-valgrind-tracking-parity.py`.
-30. Before a release candidate, run `scripts/check-bench-full.sh`, capture
-   `scripts/env-info.sh`, preserve each mode's `manifest.json`,
-   `environment.txt`, `commands.txt`, and `resource-results.jsonl`, preserve
-   `criterion/`, `threshold-results.csv`, and `benchmark-review.json` for all
-   four Criterion modes, preserve the default mode's `evidence-report.json`,
-   attach `stages-0-3-evidence-<commit>.tar.zst`, its SHA-256 sidecar, and
-   `evidence-index.json`, and
-   update `BENCHMARK_RESULTS.md` with exact command lines, feature flags,
-   artifact modes, Rust/C ratios, and noisy-benchmark notes for the release
-   commit.
-31. For new strict internal wrappers on allocator hot paths, attach
-   `scripts/capture-release-assembly.sh` output covering free-list pop, local
-   free, remote free, small page lookup, and any changed hot path; fail signoff
-   unless the evidence shows no added branch, call, memory traffic, stack spill,
-   formatting, allocation, panic path, bounds-check slow path, or wrapper
-   constructor traffic without measured justification.
-32. Publish the per-release performance summary in `BENCHMARK_RESULTS.md` or an
-   attached report, summarizing geomean Rust/C ratios, hot-path deltas against
-   previous release evidence, noisy watch items, release-blocking regressions,
-   and links to raw Criterion summaries or threshold CSV artifacts.
-33. Update release notes with the unsupported-target triage language from
-   `docs/platforms.md`; do not market Linux aarch64, macOS, Windows, FreeBSD,
-   Android, riscv64 Linux, or freestanding `hooks` targets as maintained unless
-   that platform completed the promotion checklist.
-34. Update `CHANGELOG.md`, `README.md`, and compatibility notes, and link the
-   release notes to `BENCHMARK_RESULTS.md` or the attached performance report.
+10. Run `scripts/check-release-artifact-consumer.py` and
+    `scripts/check-release-link-metadata.py`.
+11. Run `scripts/check-release-dlopen.py`, `scripts/check-release-ld-preload.py`,
+    and `scripts/check-release-cxx-artifacts.py`.
+12. Run `scripts/check-release-integrity.py` with `RIMALLOC_RELEASE_SIGNING_KEY`
+    set, confirm `SHA256SUMS.sig` verifies, and record the public key
+    fingerprint from `release-artifacts.json` in the release notes.
+13. Confirm `target/release-artifacts/integrity/dependencies.md` is staged and
+    attach or link it from the release notes.
+14. Run `scripts/check-release-reproducibility.py` and confirm the second
+    checkout reproduces artifact names and ABI symbol manifests.
+15. Create and verify the signed annotated source tag with the release SSH
+    signing key.
+16. Run `scripts/check-layout.sh` and boundary checks
+    (`scripts/check-strict-types.py`, `scripts/check-layer-boundaries.py`,
+    `scripts/check-ffi-boundary.py`).
+17. Run `scripts/check-release-thread-stress.py`, `scripts/check-safety-stress.sh`,
+    `bash scripts/check-miri-all.sh`, ASan/TSan (`scripts/check-sanitizers.sh`),
+    and `scripts/check-valgrind-tracking-parity.py`.
+18. Before a release candidate, run `scripts/check-bench-full.sh` and
+    `scripts/env-info.sh`, attach the benchmark evidence bundle and summary
+    (geomean Rust/C ratios, hot-path deltas, noisy watch items, release-blocking
+    regressions, and raw Criterion/CSV artifacts) to the release notes per
+    `docs/performance.md`.
+19. For new strict internal wrappers on allocator hot paths, verify with
+    `scripts/capture-release-assembly.sh` that no extra branch, call, memory
+    traffic, stack spill, or panic/formatting slow path was introduced without
+    measured justification.
+20. Update release notes with the unsupported-target triage language from
+    `docs/platforms.md`, and update `CHANGELOG.md` and `README.md`.
 
 SemVer applies separately to safe Rust API, raw Rust facade, C ABI, raw layout,
-feature behavior, MSRV, and supported target tiers.
-`docs/compatibility.md` defines these domains and release classification rules.
+feature behavior, MSRV, and supported target tiers (`docs/api-inventory.md`).
 
 ## Staged Documentation Gates
 
 The crate denies broken rustdoc links and warns on bare URLs today. A global
-`missing_docs` warning or deny gate is intentionally staged until the default
-`raw` facade no longer exposes broad mechanical-port internals. Before enabling
+`missing_docs` warning or deny gate is intentionally staged. Before enabling
 that lint globally:
 
-1. Keep raw internals private according to [TYPES_SPEC.md](../TYPES_SPEC.md)
-   and [strict-types.md](strict-types.md).
+1. Keep raw internals private according to [strict-types.md](strict-types.md).
 2. Confirm every Tier S safe Rust item has examples and error/panic notes.
 3. Confirm every public unsafe Tier R item has a `# Safety` section or is kept
    out of the public raw facade.
 4. Run `scripts/check-docs.sh`.
 
-Related policy documents:
+Related reference documents:
 
 - `docs/api-inventory.md`
-- `docs/safe-api.md`
 - `docs/abi.md`
 - `docs/ffi-linking.md`
 - `docs/c-mimalloc-migration.md`
-- `docs/raw-facade-migration.md`
 - `docs/assembly-intrinsics.md`
-- `docs/compatibility.md`
 - `docs/features.md`
 - `docs/memory-ordering.md`
 - `docs/platforms.md`
 - `docs/performance.md`
-- `docs/reproducibility.md`
-- `docs/release-signing.md`
+- `docs/rust-safety-model.md`
+- `docs/rust-style.md`
 - `docs/testing.md`
 - `docs/strict-types.md`
-- `docs/governance.md`
-- `docs/security-advisories.md`
-- `docs/hardening-threat-model.md`
-- `docs/limitations.md`
-- `docs/upstream.md`
+- `docs/unsafe-audit.md`
 - `../UPSTREAM_DIFF.md`
-- `docs/dependencies.md`

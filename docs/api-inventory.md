@@ -85,16 +85,15 @@ entry obligations can use `unsafe_callbacks::ErrorCallbackGuard` and
 `unsafe_callbacks::DeferredFreeCallbackGuard`.
 
 Object ownership APIs such as `MiBox<T>` and `HeapBox<'heap, T>` are not part
-of the current public API. `docs/object-ownership.md` records the release-scoped
-deferral and the required design before those names, object constructors, or
-object destructors may be exported.
+of the current public API and require a separate design before object
+constructors or destructors are exported.
 
 Adding a safe wrapper requires documenting how it enforces ownership, lifetime,
 aliasing, nullability, alignment, threading, and unwind requirements without
 caller discipline.
 
-Safe API design, naming, and trait rules are documented in `docs/safe-api.md`
-and `docs/rust-style.md`.
+Safe API design, naming, and safety rules are documented in
+`docs/rust-safety-model.md` and `docs/rust-style.md`.
 
 ## Safe API Trait Inventory
 
@@ -106,8 +105,8 @@ expectations, sealing, blanket impl coherence, and object-safety decisions.
   `Debug`, and `Default`; has auto `Send`/`Sync`; no manual unsafe `Send`/`Sync`
   impls.
 - `Allocation`: implements `Drop` and `Debug`; has manual `Send`/`Sync` impls
-  documented in `docs/unsafe-audit.md`; intentionally does not implement
-  `Copy` or `Clone`.
+  with local `SAFETY:` proofs; intentionally does not implement `Copy` or
+  `Clone`.
 - `InitializedAllocation`: implements `Drop` through `Allocation` ownership and
   `Debug`; intentionally does not expose uninitialized bytes.
 - `Heap`: implements `Drop` and `Debug`; owns and deletes a mimalloc heap;
@@ -187,7 +186,8 @@ obligation.
 ## Tier E Embedder Interface
 
 Tier E is the public unsafe Rust API through which an embedder runs the
-allocator with no operating system (`PAL_SPEC.md` section 7.5). It exists only
+allocator with no operating system (see `rimalloc::hooks` rustdoc and
+`docs/platforms.md`). It exists only
 on the no-OS backend, so it is outside the Tier S/U snapshot that every target
 shares. It is unstable until an external embedder has used it.
 
@@ -229,9 +229,6 @@ The source/documentation inventory is checked by:
 scripts/check-api-inventory.py
 scripts/check-raw-facade.sh
 ```
-
-Migration guidance for removed implementation-module paths is in
-`docs/raw-facade-migration.md`.
 
 ### Raw ABI Type Inventory
 
@@ -435,11 +432,15 @@ corresponding API, symbol, and FFI-boundary checks are updated.
 
 ## SemVer Classification
 
-- Crate root safe API: Rust SemVer surface.
-- `raw`: unstable low-level Rust path surface until explicitly versioned.
-- C ABI symbols and layouts: C compatibility surface.
-- `types`: private design surface, not public SemVer.
+- Crate root safe API (Tier S): Rust SemVer surface.
+- `unsafe_callbacks` (Tier U): public unsafe Rust API with Rust SemVer review.
+- `hooks` / `set_platform!` (Tier E): unstable embedder API until externally exercised.
+- `raw` (Tier R): unstable low-level Rust path surface until explicitly versioned.
+- C ABI symbols and layouts (Tier C): C compatibility surface (tracked via `docs/abi.md` and `docs/abi-manifests/`).
+- `types` (Tier I): private design surface, not public SemVer.
 - Benchmarks, scripts, and docs: release-process surface, not allocator API.
 
-Detailed compatibility domains and release classification rules are documented
-in `docs/compatibility.md`.
+Changes are classified in `CHANGELOG.md` as `breaking` (removes or changes a
+promised safe API, C ABI symbol/layout, maintained feature, MSRV, maintained
+target, or safety precondition), `compatible` (additive with tests/docs),
+`internal`, or `performance-sensitive`.

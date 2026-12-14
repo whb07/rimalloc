@@ -36,10 +36,19 @@ The expected exported C surface is derived from:
 - static archive and no-`c-abi` compatibility classifications in
   `symbols/public-symbol-classification.tsv`
 
-See `docs/symbol-versioning.md` for the release-facing symbol and versioning
-policy, including public-header symbols, interposition symbols, C++ operator
-symbols, extension ABI naming, static archive internal-symbol policy, and
-release-to-release ABI diff expectations.
+Artifact export split verified by `scripts/check-public-symbols.py --dynamic-mi`
+and `--dynamic-groups`:
+
+- `c-abi`: exports only the public-header `mi_*` set (excludes malloc-family
+  and C++ operator overrides).
+- `cxx-overrides`: exports public-header `mi_*` plus Itanium C++ operator
+  overrides (`_Znw*`, `_Zna*`, `_Zdl*`, `_Zda*`), without malloc-family
+  overrides.
+- `interpose`: exports public-header `mi_*`, malloc-family/libc overrides, and
+  C++ operator overrides.
+
+There is no supported extension ABI today; any future Rust-specific C extension
+should prefer a `rimalloc_*` prefix rather than adding new public `mi_*` names.
 
 Run:
 
@@ -330,7 +339,7 @@ add new internal `mi_*` entry points just to mirror C spelling; reserve that
 shape for translated compatibility shims whose ABI, debug, static-archive, or
 upstream-parity role is explicit.
 
-`docs/safe-api.md` owns Rust-facing safe API naming conventions. This document
+`docs/rust-style.md` owns Rust-facing safe API naming conventions. This document
 owns the C ABI/raw boundary naming split.
 
 Allocation and free entry points convert raw C inputs into crate-private

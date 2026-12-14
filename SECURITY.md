@@ -96,9 +96,6 @@ The maintainer response targets are:
   entry, and release notes after a fix is available, unless the reporter and
   maintainers agree on a different timeline.
 
-`docs/security-advisories.md` defines severity triage, CVE handling, embargoes,
-coordinated disclosure, and changelog/advisory publication requirements.
-
 ## Scope
 
 Security-sensitive areas include allocation/free/realloc behavior, cross-thread
@@ -115,10 +112,6 @@ objects, or violate alignment and ownership contracts. Those caller bugs are
 outside the safe Rust model and may remain undefined behavior unless a specific
 hardening mode detects them first.
 
-`docs/hardening-threat-model.md` defines the detailed hardening threat model for
-`secure`, `guarded`, malicious unsafe callers, entropy, canaries, and allocator
-metadata corruption.
-
 Security-relevant reports include:
 
 - allocator-owned memory corruption,
@@ -132,12 +125,16 @@ Security-relevant reports include:
 
 ## Hardening Features
 
-`secure` enables secure-mode padding and encoded free-list behavior where the
-translation supports it. It is intended to make some metadata corruption and
-invalid free-list manipulation easier to detect or harder to exploit.
+`secure` enables secure-mode padding, canaries, encoded free lists, and
+randomized address hints where supported. It aims to detect selected buffer
+overruns or free-list/padding corruption and raise the bar for metadata
+manipulation; it does not provide complete temporal safety, cryptographic
+metadata protection, or guaranteed detection of every double/invalid free.
 
-`guarded` enables guarded allocation sampling. It is intended to catch selected
-out-of-bounds or use-after-free patterns for sampled allocations.
+`guarded` enables sampled guard pages around selected allocations (controlled
+by size bounds, sample rate, and sample count) to catch sampled out-of-bounds
+or use-after-free accesses; it does not cover every allocation or allocations
+outside configured bounds.
 
 These modes are hardening aids, not complete protection against arbitrary memory
 corruption, data races, malicious unsafe callers, forged allocator metadata, or

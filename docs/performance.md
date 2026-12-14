@@ -43,17 +43,15 @@ default. It is explicit only and not part of any default suite; see
   default mode's `evidence-report.json`. Attach the generated
   `stages-0-3-evidence-<commit>.tar.zst`, its `.sha256` sidecar, and
   `evidence-index.json`; the index records the commit, host profiles, all five
-  artifact modes, and assembly manifest. Update
-  `BENCHMARK_RESULTS.md` with the exact command
-  lines, feature flags, artifact modes, Rust/C ratios, and noisy benchmark notes
-  for the release commit.
-- Capture `scripts/env-info.sh` output with any committed full benchmark report.
-- Record benchmark evidence in `BENCHMARK_RESULTS.md`, including commit hash,
-  allocator versions, feature flags, command lines, and noisy-benchmark notes.
-- Publish a per-release performance summary in `BENCHMARK_RESULTS.md` or an
-  attached report. Include geomean Rust/C ratios, hot-path deltas against the
-  previous release evidence, release-blocking regressions, noisy watch items,
-  and links to raw Criterion summaries or threshold CSV artifacts.
+  artifact modes, and assembly manifest. Record the exact command lines,
+  feature flags, artifact modes, Rust/C ratios, and noisy benchmark notes in
+  the release notes or attached performance report.
+- Capture `scripts/env-info.sh` output with any full benchmark report.
+- Publish a per-release performance summary in the release notes or an attached
+  report. Include commit hash, allocator versions, feature flags, command lines,
+  geomean Rust/C ratios, hot-path deltas against the previous release evidence,
+  release-blocking regressions, noisy watch items, and links to raw Criterion
+  summaries or threshold CSV artifacts.
 - Use `scripts/summarize-criterion.py` to summarize Criterion JSON into
   mean/median/min/p95/max, noisy/stable classification, and Rust/C geomean
   ratios. Prefer exact `--id-file` inputs for release reports so stale

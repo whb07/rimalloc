@@ -149,7 +149,7 @@ LLVM BOLT version, profile hash and options select a separate build cache, and
 were stale. Re-record the profile after allocator changes with
 `python3 benchmarks/bolt.py profile` (needs `perf` with branch records,
 `perf2bolt` and `merge-fdata`); it trains on 11 native scenarios and leaves the
-other 10 out (`PERFORMANCE_WORKLOG.md` X27). The C library is not BOLTed.
+other 10 out. The C library is not BOLTed.
 
 ## Results
 

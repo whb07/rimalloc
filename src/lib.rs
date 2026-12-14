@@ -30,8 +30,8 @@
 //! (glibc, musl, Android), macOS, FreeBSD, Windows, or none at all. On a
 //! target with no operating system the embedder supplies memory and thread
 //! lifecycle through the `hooks` module, which exists only there. Any other
-//! target is rejected at compile time. `PAL_SPEC.md` in the repository lists
-//! the targets and what has been verified on each.
+//! target is rejected at compile time. `docs/platforms.md` in the repository
+//! lists the targets and what has been verified on each.
 //!
 //! # Features
 //!
@@ -231,7 +231,7 @@
 #[cfg(any(feature = "std", miri))]
 extern crate std;
 
-// Target support, PAL_SPEC.md section 5. A target is claimed by exactly one
+// Target support, see `docs/platforms.md`. A target is claimed by exactly one
 // platform backend or rejected here with one error; `supported_target!` keeps
 // the rest of the crate out of the build so that error is the only one. The
 // claimed set repeats the backend selection in `src/pal/mod.rs`.
@@ -239,11 +239,11 @@ macro_rules! supported_target {
     (@emit $claimed:meta; $($item:item)*) => {
         #[cfg(not(target_pointer_width = "64"))]
         compile_error!(
-            "rimalloc does not support this target: only 64-bit targets are supported (PAL_SPEC.md section 5)"
+            "rimalloc does not support this target: only 64-bit targets are supported (see docs/platforms.md)"
         );
         #[cfg(all(target_pointer_width = "64", not($claimed)))]
         compile_error!(
-            "rimalloc does not support this target: no platform backend claims it (PAL_SPEC.md section 5)"
+            "rimalloc does not support this target: no platform backend claims it (see docs/platforms.md)"
         );
         $(
             #[cfg(all(target_pointer_width = "64", $claimed))]
@@ -300,7 +300,7 @@ pub mod __artifact {
 }
 
 /// The embedder interface of the no-OS backend, selected on `target_os =
-/// "none"` targets or with `--cfg mi_pal="hooks"`. See `PAL_SPEC.md`.
+/// "none"` targets or with `--cfg mi_pal="hooks"`. See `docs/platforms.md`.
 #[cfg(any(mi_pal = "hooks", target_os = "none"))]
 pub use pal::hooks;
 

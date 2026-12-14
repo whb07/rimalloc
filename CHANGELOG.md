@@ -13,7 +13,7 @@ All notable changes to this repository should be recorded here.
 - Add the explicit `raw` compatibility facade for C-shaped Rust access.
 - Add package metadata, project documentation, and initial policy documents.
 
-- Add the platform abstraction layer (`src/pal/`, `PAL_SPEC.md`): one backend
+- Add the platform abstraction layer (`src/pal/`): one backend
   selected per target, the allocator core free of target predicates, and
   thread-local storage defined in assembly on ELF targets.
 - Add the no-OS backend and its embedder interface, `rimalloc::hooks` and
@@ -135,15 +135,12 @@ All notable changes to this repository should be recorded here.
   artifact-aware median/p95 baseline.
 - No allocator hotpath behavior is intentionally changed by the safe API/raw
   facade split.
-- Benchmark and profiling policy is documented in `docs/performance.md` and
-  `BENCHMARK_RESULTS.md`.
-- Release notes must link to `BENCHMARK_RESULTS.md` or an attached performance
-  report that summarizes geomean Rust/C ratios, hot-path deltas, noisy watch
-  items, release-blocking regressions, and raw Criterion or threshold CSV
-  artifacts.
+- Benchmark and profiling policy is documented in `docs/performance.md`.
+- Release notes must attach or link a performance summary covering geomean
+  Rust/C ratios, hot-path deltas, noisy watch items, release-blocking
+  regressions, and raw Criterion or threshold CSV artifacts.
 
 ### Documentation
 
-- Add `docs/safe-api.md`, `docs/abi.md`, `docs/api-inventory.md`,
-  `docs/unsafe-audit.md`, and `docs/raw-facade-migration.md` coverage for the
-  safe API/raw facade split.
+- Add `docs/abi.md`, `docs/api-inventory.md`, `docs/rust-safety-model.md`, and
+  `docs/unsafe-audit.md` coverage for the safe API/raw facade split.

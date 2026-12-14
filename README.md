@@ -79,10 +79,9 @@ Production C ABI libraries, C headers, link metadata, checksums, and ABI
 manifests are shipped as GitHub release assets built from the tagged repository
 checkout. The crates.io package is the Rust library distribution.
 
-See `docs/ffi-linking.md`, `docs/c-mimalloc-migration.md`, `docs/abi.md`,
-`docs/symbol-versioning.md`, and `docs/release.md` for artifact modes, headers,
-link metadata, migration from C mimalloc, symbol policy, and release
-validation.
+See `docs/ffi-linking.md`, `docs/c-mimalloc-migration.md`, `docs/abi.md`, and
+`docs/release.md` for artifact modes, headers, link metadata, migration from C
+mimalloc, symbol policy, and release validation.
 
 ### Unsafe Raw Facade
 
@@ -131,8 +130,9 @@ tracked by API snapshots, layout, symbol, lint, package, and benchmark gates.
   and release manifests are frozen. It is not a production-supported FFI
   artifact in the current release policy.
 
-See `docs/safe-api.md`, `docs/abi.md`, `docs/ffi-linking.md`, and
-`docs/api-inventory.md` for the current boundary policy and inventory.
+See `docs/rust-safety-model.md`, `docs/abi.md`, `docs/ffi-linking.md`, and
+`docs/api-inventory.md` for the current boundary policy and inventory. The crate
+does not currently publish an `allocator-api` trait integration layer.
 
 ## Status
 
@@ -163,9 +163,7 @@ Any other target is rejected at compile time. Only Linux x86_64 GNU is a
 maintained target, and several backends build but have never been run.
 
 See `docs/platforms.md` for the target table and the maintained-target and
-artifact-status matrix, `PAL_SPEC.md` for the platform layer's design and what
-has been verified on each target, and `docs/limitations.md` for current
-caveats.
+artifact-status matrix.
 
 ## Verification
 
@@ -195,23 +193,21 @@ for all native scenarios plus Redis and RocksDB (which downloads and builds
 them). Build, report, smoke, and release commands are
 documented in [the benchmark guide](benchmarks/README.md).
 
-Benchmark evidence is tracked in `BENCHMARK_RESULTS.md`; policy and thresholds
-are documented in `docs/performance.md`. Performance-sensitive changes should
-include fresh results for the changed benchmark set and a full report when hot
-paths or allocator-wide behavior can move.
+Benchmark policy and thresholds are documented in `docs/performance.md`.
+Performance-sensitive changes should include fresh results for the changed
+benchmark set and a full report when hot paths or allocator-wide behavior can
+move.
 
 Release evidence uses clean, artifact-specific target directories and records
 provenance, Criterion median/p95 gates, and fresh-process resource metrics. The
 public `MiMalloc` facade and raw C-shaped facade are labeled and measured
 separately; results from default and interpose modes are never cross-compared.
 
-Additional policy documents live under `docs/`, including API inventory, ABI,
-safe API policy, Rust style, assembly and platform intrinsics, compatibility,
-features, memory ordering, performance, release, Rust safety model, testing and
-hardening, strict types, unsafe audit, reproducibility, governance, upstream
-synchronization, and dependency policy.
-Concrete local differences from upstream mimalloc are tracked in
-`UPSTREAM_DIFF.md`.
+Additional reference documents live under `docs/`, including API inventory,
+ABI, Rust safety model, Rust style, assembly and platform intrinsics, features,
+FFI linking, C mimalloc migration, memory ordering, performance, platforms,
+release, strict types, testing and hardening, and unsafe-code policy. Concrete
+local differences from upstream mimalloc are tracked in `UPSTREAM_DIFF.md`.
 
 ## Examples
 

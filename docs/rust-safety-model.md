@@ -26,12 +26,10 @@ heap while heap-tied allocations are live. `MainHeap` is a borrowed witness for
 the process-global main heap; dropping the handle does not delete that heap.
 
 The safe facade currently owns byte storage only, not initialized Rust objects.
-Object ownership APIs such as `MiBox<T>` and `HeapBox<'heap, T>` are not part
-of the current public API.
-`MiBox<T>` and `HeapBox<'heap, T>` are deferred for the current release line in
-`docs/object-ownership.md`; they require a separate object lifetime design for
-allocation failure, initialization, `Drop`, destructor panic behavior,
-zero-sized values, unsized values, and heap-tied ownership.
+Object ownership APIs such as `MiBox<T>` and `HeapBox<'heap, T>` are deferred
+because they require a separate object lifetime design for allocation failure,
+initialization, `Drop`, destructor panic behavior, zero-sized values, unsized
+values, and heap-tied ownership.
 
 ## Initialization
 
@@ -85,6 +83,21 @@ Allocator hot paths are guarded by the default `no_std` build, allocation
 boundary tests, and release evidence. New strict internal wrappers on hot paths
 require release assembly or benchmark evidence for free-list pop, local free,
 remote free, small page lookup, and any changed path.
+
+## Error Mapping
+
+Safe APIs translate raw C failure conventions at the safe boundary:
+
+| Raw condition | Safe Rust result |
+| --- | --- |
+| Null from an allocation request with a valid `Layout` | `AllocError` |
+| Invalid size/alignment convenience arguments | `LayoutError` |
+| Resize layout failure or allocation failure | `ResizeError` preserving the original allocation |
+| Convenience constructor failure after layout validation | `TryAllocError::Alloc` |
+| Heap creation or unsupported heap operation | `HeapError` |
+| Invalid, immutable, or unsupported option | `OptionError` |
+| Unavailable stats or too-small JSON buffer | `StatsError` |
+| Raw errno-style behavior | remains under `raw` until wrapped by a typed safe API |
 
 ## Strict Internal Types
 

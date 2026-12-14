@@ -3,9 +3,9 @@
 This guide maps common C mimalloc integration patterns to the supported
 rimalloc Rust and FFI surfaces.
 
-Use `docs/compatibility.md` for compatibility tiers, `docs/abi.md` for C ABI
-layout/callback rules, `docs/ffi-linking.md` for release artifacts, and
-`docs/symbol-versioning.md` for symbol policy.
+Use `docs/api-inventory.md` for compatibility tiers, `docs/abi.md` for C ABI
+layout, symbol, and callback rules, and `docs/ffi-linking.md` for release
+artifacts.
 
 ## Header to Artifact Map
 
@@ -82,8 +82,8 @@ or printing callback lifetimes.
 
 The maintained release target is Linux x86_64 GNU. Other upstream mimalloc
 platform code may be present in the translation, but source presence is not a
-maintained platform promise. See `docs/platforms.md` and `docs/limitations.md`
-before relying on a non-maintained platform.
+maintained platform promise. See `docs/platforms.md` before relying on a
+non-maintained platform.
 
 Feature choices differ from upstream C build flags:
 

@@ -403,7 +403,6 @@ def write_benchmark_note(out_dir: pathlib.Path) -> dict[str, object]:
                 "",
                 f"- Commit: `{commit}`",
                 "- Policy: `docs/performance.md`",
-                "- Project benchmark report: `BENCHMARK_RESULTS.md`",
                 "- Full release command: `scripts/check-bench-full.sh`",
                 "- Smoke iteration command: `scripts/check-bench-smoke.sh`",
                 "- Environment capture command: `scripts/env-info.sh`",

@@ -1,9 +1,7 @@
 //! No operating system: the embedder supplies a per-thread context, thread
-//! exit notice and memory, and gets the same allocator (PAL_SPEC.md section
-//! 7.5).
+//! exit notice, optional IRQ/preemption lock hooks, and memory, and gets the
+//! same allocator.
 
-#[path = "../lock/spin.rs"]
-mod lock;
 #[path = "../tls/context.rs"]
 mod tls;
 
@@ -18,6 +16,9 @@ use crate::types::{mi_msecs_t, mi_theap_t};
 pub(crate) use lock::Lock;
 pub(crate) use tls::Tls;
 
+/// Smallest arena size supported on the freestanding `hooks` backend (2 MiB).
+pub(crate) const HOOKS_MIN_ARENA_FLOOR: usize = 2 * 1024 * 1024;
+
 // The allocator reports its own errors with these numbers; there is no C
 // library `errno` to match.
 pub(crate) const EAGAIN: c_int = 11;
@@ -29,6 +30,79 @@ pub(crate) const EOVERFLOW: c_int = 75;
 /// C `wchar_t` for the raw facade's wide-string helpers.
 #[allow(non_camel_case_types)]
 pub type c_wchar = i32;
+
+/// IRQ- and preemption-aware test-and-test-and-set spinlock for freestanding
+/// targets. Calls [`Platform::lock_enter`] before attempting acquisition and
+/// releases the saved state via [`Platform::lock_exit`] both when spinning on
+/// contention (so timer/scheduler IRQs are not starved) and on unlock.
+mod lock {
+    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    use crate::pal::contract::RawLock;
+
+    #[derive(Debug)]
+    pub(crate) struct Lock {
+        locked: AtomicU32,
+        saved_state: AtomicUsize,
+    }
+
+    // SAFETY: `locked == 1` grants exclusive ownership of the lock and its
+    // `saved_state` slot until `unlock` stores `0` with Release ordering.
+    unsafe impl RawLock for Lock {
+        const INIT: Self = Self {
+            locked: AtomicU32::new(0),
+            saved_state: AtomicUsize::new(0),
+        };
+
+        #[inline]
+        fn lock(&self) {
+            loop {
+                let state = super::lock_enter();
+                if self
+                    .locked
+                    .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    self.saved_state.store(state, Ordering::Relaxed);
+                    return;
+                }
+                // Release IRQ/preemption mask while waiting so interrupts and
+                // the lock holder can make progress.
+                // SAFETY: `state` came directly from `lock_enter` above.
+                unsafe { super::lock_exit(state) };
+                while self.locked.load(Ordering::Relaxed) != 0 {
+                    super::relax();
+                }
+            }
+        }
+
+        #[inline]
+        fn try_lock(&self) -> bool {
+            let state = super::lock_enter();
+            if self
+                .locked
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.saved_state.store(state, Ordering::Relaxed);
+                true
+            } else {
+                // SAFETY: `state` came directly from `lock_enter` above.
+                unsafe { super::lock_exit(state) };
+                false
+            }
+        }
+
+        #[inline]
+        unsafe fn unlock(&self) {
+            let state = self.saved_state.load(Ordering::Relaxed);
+            self.locked.store(0, Ordering::Release);
+            // SAFETY: `state` was saved by the matching `lock_enter` on this
+            // CPU/thread when the lock was acquired.
+            unsafe { super::lock_exit(state) };
+        }
+    }
+}
 
 /// The embedder's side of the contract, linked through the symbols
 /// `set_platform!` defines.
@@ -45,6 +119,14 @@ mod platform {
             align: usize,
         ) -> Option<OsAllocation>;
         pub(in crate::pal) fn __rimalloc_hooks_v1_os_free(ptr: NonNull<u8>, size: usize);
+        pub(in crate::pal) fn __rimalloc_hooks_v1_os_decommit(ptr: NonNull<u8>, size: usize)
+        -> bool;
+        pub(in crate::pal) fn __rimalloc_hooks_v1_os_commit(
+            ptr: NonNull<u8>,
+            size: usize,
+        ) -> Option<bool>;
+        pub(in crate::pal) fn __rimalloc_hooks_v1_lock_enter() -> usize;
+        pub(in crate::pal) fn __rimalloc_hooks_v1_lock_exit(state: usize);
         pub(in crate::pal) fn __rimalloc_hooks_v1_relax();
         pub(in crate::pal) fn __rimalloc_hooks_v1_clock_ms() -> Option<u64>;
         pub(in crate::pal) fn __rimalloc_hooks_v1_entropy(buf: &mut [u8]) -> bool;
@@ -57,6 +139,21 @@ mod platform {
 fn config() -> &'static api::PlatformConfig {
     // SAFETY: `set_platform!` defines this immutable static.
     unsafe { &platform::__rimalloc_hooks_v1_config }
+}
+
+/// Enters an allocator lock critical section (e.g., save and mask local IRQs).
+#[inline(always)]
+fn lock_enter() -> usize {
+    // SAFETY: `set_platform!` defines this symbol from `Platform::lock_enter`.
+    unsafe { platform::__rimalloc_hooks_v1_lock_enter() }
+}
+
+/// Exits an allocator lock critical section with the token from `lock_enter`.
+#[inline(always)]
+unsafe fn lock_exit(state: usize) {
+    // SAFETY: `set_platform!` defines this symbol from `Platform::lock_exit`;
+    // the caller supplies the exact token returned by `lock_enter`.
+    unsafe { platform::__rimalloc_hooks_v1_lock_exit(state) };
 }
 
 /// What a spinlock waiter does between attempts.
@@ -167,13 +264,23 @@ pub(crate) struct Os;
 
 impl contract::Memory for Os {
     const ADDRESS_BASE: bool = true;
-    /// A page allocator with no OS hands out committed memory, so an arena
-    /// asks for the smallest amount that holds one.
-    const ARENA_RESERVE_KIB_BY_DEFAULT: usize = MI_ARENA_MIN_SIZE / 1024;
-    const CAN_DECOMMIT: bool = false;
+    /// A freestanding page allocator hands out committed memory, so default
+    /// arena reservation starts at the 2 MiB floor (clamped up to
+    /// `Platform::MIN_ARENA_SIZE` when reserving).
+    const ARENA_RESERVE_KIB_BY_DEFAULT: usize = HOOKS_MIN_ARENA_FLOOR / 1024;
     /// The null pointer and anything else outside the configured span reach
     /// page lookups, which must therefore check.
     const FOREIGN_POINTERS: bool = true;
+
+    #[inline(always)]
+    fn can_decommit() -> bool {
+        config().can_decommit
+    }
+
+    #[inline(always)]
+    fn arena_min_size() -> usize {
+        config().min_arena_size
+    }
 
     unsafe fn mem_init(config_out: *mut mi_os_mem_config_t) {
         if config_out.is_null() {
@@ -256,20 +363,62 @@ impl contract::Memory for Os {
         0
     }
 
-    // The embedder's memory is always committed and accessible.
-
-    unsafe fn commit(_start: *mut c_void, _size: usize, is_zero: *mut bool) -> c_int {
-        if !is_zero.is_null() {
-            // SAFETY: the caller keeps the nonnull `is_zero` writable.
-            unsafe { *is_zero = false };
+    unsafe fn commit(start: *mut c_void, size: usize, is_zero: *mut bool) -> c_int {
+        if !config().can_decommit || size == 0 {
+            if !is_zero.is_null() {
+                // SAFETY: the caller keeps the nonnull `is_zero` writable.
+                unsafe { *is_zero = false };
+            }
+            return 0;
         }
-        0
+        let Some(ptr) = NonNull::new(start.cast::<u8>()) else {
+            if !is_zero.is_null() {
+                // SAFETY: the caller keeps the nonnull `is_zero` writable.
+                unsafe { *is_zero = false };
+            }
+            return ENOMEM;
+        };
+        // SAFETY: `start..start + size` is a previously decommitted sub-range
+        // of an `os_alloc` allocation.
+        match unsafe { platform::__rimalloc_hooks_v1_os_commit(ptr, size) } {
+            Some(zero) => {
+                if !is_zero.is_null() {
+                    // SAFETY: the caller keeps the nonnull `is_zero` writable.
+                    unsafe { *is_zero = zero };
+                }
+                0
+            }
+            None => {
+                if !is_zero.is_null() {
+                    // SAFETY: the caller keeps the nonnull `is_zero` writable.
+                    unsafe { *is_zero = false };
+                }
+                ENOMEM
+            }
+        }
     }
 
-    unsafe fn decommit(_start: *mut c_void, _size: usize, needs_recommit: *mut bool) -> c_int {
+    unsafe fn decommit(start: *mut c_void, size: usize, needs_recommit: *mut bool) -> c_int {
+        if !config().can_decommit || size == 0 {
+            if !needs_recommit.is_null() {
+                // SAFETY: the caller keeps the nonnull `needs_recommit` writable.
+                unsafe { *needs_recommit = false };
+            }
+            return 0;
+        }
+        let Some(ptr) = NonNull::new(start.cast::<u8>()) else {
+            if !needs_recommit.is_null() {
+                // SAFETY: the caller keeps the nonnull `needs_recommit` writable.
+                unsafe { *needs_recommit = false };
+            }
+            return 0;
+        };
+        // SAFETY: `start..start + size` is a page-aligned sub-range of an
+        // active `os_alloc` allocation.
+        let decommitted = unsafe { platform::__rimalloc_hooks_v1_os_decommit(ptr, size) };
         if !needs_recommit.is_null() {
             // SAFETY: the caller keeps the nonnull `needs_recommit` writable.
-            unsafe { *needs_recommit = false };
+            unsafe { *needs_recommit = decommitted };
         }
         0
     }
@@ -359,12 +508,13 @@ impl contract::Services for Os {
 
 /// The public face of this backend: `rimalloc::hooks`.
 pub mod api {
+    use core::alloc::Layout;
     use core::ptr::NonNull;
 
     use super::{
-        CARVE_CURSOR, CARVE_END, CARVE_IS_ZERO, CARVE_OWNER, MI_ARENA_MIN_SIZE,
-        MI_ARENA_SLICE_ALIGN, Ordering,
-        REGION_LOCK, address_base, address_span, has_os_alloc, tls,
+        CARVE_CURSOR, CARVE_END, CARVE_IS_ZERO, CARVE_OWNER, HOOKS_MIN_ARENA_FLOOR,
+        MI_ARENA_MIN_SIZE, MI_ARENA_SLICE_ALIGN, Ordering, REGION_LOCK, address_base, address_span,
+        config, has_os_alloc, tls,
     };
     use crate::pal::contract::{RawLock as _, Tls as _};
 
@@ -373,6 +523,12 @@ pub mod api {
     /// The widest span [`Platform::VIRTUAL_ADDRESS_BITS`] may name on this
     /// architecture.
     pub const MAX_VIRTUAL_ADDRESS_BITS: usize = crate::pal::MAX_VABITS;
+
+    /// Minimum supported value of [`Platform::MIN_ARENA_SIZE`] (2 MiB).
+    pub const MIN_ARENA_SIZE_FLOOR: usize = HOOKS_MIN_ARENA_FLOOR;
+
+    /// Maximum supported value of [`Platform::MIN_ARENA_SIZE`] (32 MiB).
+    pub const MAX_ARENA_SIZE_FLOOR: usize = MI_ARENA_MIN_SIZE;
 
     /// A page range returned by [`Platform::os_alloc`].
     #[derive(Clone, Copy, Debug)]
@@ -404,11 +560,12 @@ pub mod api {
     ///    reused. The context's address is the thread id: reusing it without
     ///    `thread_exit` makes a new thread impersonate the old one's page
     ///    ownership, which is memory-unsafe, not just a leak.
-    /// 4. The allocator is not re-entrant, and it takes locks. Code that can
-    ///    interrupt an allocator call, such as an interrupt handler, must not
-    ///    call the allocator at all, not even to free, and not even on a
-    ///    context of its own: it would wait forever for a lock the code it
-    ///    interrupted holds.
+    /// 4. The allocator is not re-entrant on the same [`ThreadContext`]. If
+    ///    interrupt handlers can invoke the allocator (on their own context or
+    ///    via [`try_alloc_atomic`]), override [`lock_enter`](Platform::lock_enter)
+    ///    and [`lock_exit`](Platform::lock_exit) to mask local interrupts while
+    ///    internal allocator locks are held, and never interrupt an in-progress
+    ///    allocation on the same [`ThreadContext`].
     /// 5. Every range returned by [`os_alloc`](Platform::os_alloc) or passed
     ///    to [`add_region`] is committed, writable, owned exclusively by the
     ///    allocator until it is passed to [`os_free`](Platform::os_free) (or,
@@ -453,9 +610,48 @@ pub mod api {
         /// start and size.
         unsafe fn os_free(_ptr: NonNull<u8>, _size: usize) {}
 
+        /// Set to `true` when [`os_decommit`](Platform::os_decommit) and
+        /// [`os_commit`](Platform::os_commit) can reclaim and recommit physical
+        /// backing for sub-ranges of [`os_alloc`](Platform::os_alloc) arenas.
+        const CAN_DECOMMIT: bool = false;
+
+        /// Reclaims physical backing for the page-aligned sub-range
+        /// `ptr..ptr + size` while keeping its virtual address range reserved.
+        /// Return `true` if the range is now decommitted (requiring
+        /// [`os_commit`](Platform::os_commit) before reuse), or `false` if it
+        /// remains committed.
+        ///
+        /// # Safety
+        ///
+        /// Called only by the allocator when [`CAN_DECOMMIT`](Platform::CAN_DECOMMIT)
+        /// is `true`, on an idle page-aligned sub-range of an active `os_alloc`
+        /// arena.
+        unsafe fn os_decommit(_ptr: NonNull<u8>, _size: usize) -> bool {
+            false
+        }
+
+        /// Recommits physical backing for a previously decommitted range
+        /// `ptr..ptr + size`. Return `Some(is_zero)` on success (where
+        /// `is_zero` is `true` only if every byte in the range is guaranteed
+        /// zero), or `None` on out-of-memory.
+        ///
+        /// # Safety
+        ///
+        /// Called only by the allocator when [`CAN_DECOMMIT`](Platform::CAN_DECOMMIT)
+        /// is `true`, on a previously decommitted page-aligned sub-range.
+        unsafe fn os_commit(_ptr: NonNull<u8>, _size: usize) -> Option<bool> {
+            Some(false)
+        }
+
         /// The size of a page. A power of two between 4 KiB and 64 KiB (at
         /// most 16 KiB when the `secure` feature is enabled).
         const PAGE_SIZE: usize = 4096;
+
+        /// Minimum arena size in bytes. A multiple of 64 KiB between
+        /// [`MIN_ARENA_SIZE_FLOOR`] (2 MiB) and [`MAX_ARENA_SIZE_FLOOR`]
+        /// (32 MiB). Smaller values let kernels donate smaller heaps (e.g.
+        /// 2–4 MiB) and avoid large contiguous `os_alloc` requests.
+        const MIN_ARENA_SIZE: usize = MIN_ARENA_SIZE_FLOOR;
 
         /// The lowest address the allocator manages: for example
         /// `0xffff_8000_0000_0000` for a higher-half kernel heap, or zero for
@@ -467,6 +663,24 @@ pub mod api {
         /// [`MAX_VIRTUAL_ADDRESS_BITS`]; a smaller span makes a smaller page
         /// map.
         const VIRTUAL_ADDRESS_BITS: usize = MAX_VIRTUAL_ADDRESS_BITS;
+
+        /// Called immediately before acquiring an internal allocator spinlock.
+        /// Kernels override this to save and mask local interrupts/preemption
+        /// (e.g., saving `DAIF` on AArch64 or `RFLAGS` on x86-64 and disabling
+        /// IRQs) and return the saved state token.
+        fn lock_enter() -> usize {
+            0
+        }
+
+        /// Restores the interrupt/preemption state returned by the matching
+        /// [`lock_enter`](Platform::lock_enter) after releasing an allocator
+        /// spinlock (or before spinning on contention).
+        ///
+        /// # Safety
+        ///
+        /// Called only by the allocator on the same CPU/thread with the exact
+        /// token returned by [`lock_enter`](Platform::lock_enter).
+        unsafe fn lock_exit(_state: usize) {}
 
         /// Called by a thread waiting for an allocator lock; see obligation
         /// 7.
@@ -502,6 +716,8 @@ pub mod api {
     #[derive(Debug)]
     pub struct PlatformConfig {
         pub(crate) page_size: usize,
+        pub(crate) min_arena_size: usize,
+        pub(crate) can_decommit: bool,
         pub(crate) address_base: usize,
         pub(crate) address_span: usize,
     }
@@ -529,19 +745,30 @@ pub mod api {
                 "Platform::PAGE_SIZE must be a power of two between 4096 and 65536 (at most 16384 with `secure`)"
             );
             assert!(
-                P::VIRTUAL_ADDRESS_BITS >= 16 && P::VIRTUAL_ADDRESS_BITS <= MAX_VIRTUAL_ADDRESS_BITS,
+                P::MIN_ARENA_SIZE >= MIN_ARENA_SIZE_FLOOR
+                    && P::MIN_ARENA_SIZE <= MAX_ARENA_SIZE_FLOOR
+                    && P::MIN_ARENA_SIZE.is_multiple_of(MI_ARENA_SLICE_ALIGN),
+                "Platform::MIN_ARENA_SIZE must be a 64 KiB multiple between 2 MiB and 32 MiB"
+            );
+            assert!(
+                P::VIRTUAL_ADDRESS_BITS >= 16
+                    && P::VIRTUAL_ADDRESS_BITS <= MAX_VIRTUAL_ADDRESS_BITS,
                 "Platform::VIRTUAL_ADDRESS_BITS must be between 16 and MAX_VIRTUAL_ADDRESS_BITS"
             );
             assert!(
-                P::ADDRESS_BASE % (64 * 1024) == 0,
+                P::ADDRESS_BASE.is_multiple_of(64 * 1024),
                 "Platform::ADDRESS_BASE must be a multiple of 64 KiB"
             );
             assert!(
-                P::ADDRESS_BASE.checked_add((1 << P::VIRTUAL_ADDRESS_BITS) - 1).is_some(),
+                P::ADDRESS_BASE
+                    .checked_add((1 << P::VIRTUAL_ADDRESS_BITS) - 1)
+                    .is_some(),
                 "Platform::ADDRESS_BASE + 2^VIRTUAL_ADDRESS_BITS must not wrap"
             );
             Self {
                 page_size: P::PAGE_SIZE,
+                min_arena_size: P::MIN_ARENA_SIZE,
+                can_decommit: P::CAN_DECOMMIT,
                 address_base: P::ADDRESS_BASE,
                 address_span: 1 << P::VIRTUAL_ADDRESS_BITS,
             }
@@ -575,12 +802,44 @@ pub mod api {
         unsafe { crate::allocator::init::mi_process_init() };
     }
 
+    /// Attempts a lock-free, non-blocking allocation strictly from the calling
+    /// thread/CPU's already-populated local small-page free list (`GFP_ATOMIC`
+    /// style).
+    ///
+    /// Never acquires a spinlock, never calls [`Platform::os_alloc`], and never
+    /// initializes a thread heap. Returns `None` if the calling context's heap
+    /// is uninitialized, if `layout` exceeds the fast-path small bounds (up to
+    /// 1024 bytes and 16-byte alignment), or if the local page free list for
+    /// that size class is currently empty.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold exclusive access to its [`ThreadContext`] (no
+    /// concurrent re-entry onto the same context), and any returned pointer
+    /// must be released through this allocator.
+    #[must_use]
+    pub unsafe fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds exclusive access to the calling context.
+        unsafe { crate::allocator::alloc::try_alloc_local_fast(layout, false) }
+    }
+
+    /// Zero-initialized variant of [`try_alloc_atomic`].
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as [`try_alloc_atomic`].
+    #[must_use]
+    pub unsafe fn try_alloc_zeroed_atomic(layout: Layout) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds exclusive access to the calling context.
+        unsafe { crate::allocator::alloc::try_alloc_local_fast(layout, true) }
+    }
+
     /// Donates `len` bytes at `start` to the allocator, forever.
     ///
     /// Returns false, leaving the region untouched, if it is outside the
-    /// platform's address span or too small. A region is usable in 32 MiB
-    /// arenas, so it must hold at least one, after its start is rounded up
-    /// and its end rounded down to 64 KiB.
+    /// platform's address span or too small. A region must hold at least
+    /// [`Platform::MIN_ARENA_SIZE`] bytes (default 2 MiB) after its start is
+    /// rounded up and its end rounded down to 64 KiB.
     ///
     /// In fixed-region mode each region must also hold the part of the page
     /// map that covers it: 64 KiB for every 512 MiB it spans, and, in the
@@ -607,12 +866,13 @@ pub mod api {
         // the first region.
         init();
 
+        let min_arena = config().min_arena_size;
         REGION_LOCK.lock();
         let fixed_region = !has_os_alloc();
         let arena_end = end & !(MI_ARENA_SLICE_ALIGN - 1);
         let aligned_arena_begin = |from: usize| {
             from.checked_next_multiple_of(MI_ARENA_SLICE_ALIGN)
-                .filter(|&b| arena_end > b && arena_end - b >= MI_ARENA_MIN_SIZE)
+                .filter(|&b| arena_end > b && arena_end - b >= min_arena)
         };
         // Refuse a region that is too small before anything is put in it.
         let reserve = if fixed_region {
@@ -729,6 +989,38 @@ macro_rules! set_platform {
                 // SAFETY: only the allocator calls this symbol, with a range
                 // `os_alloc` returned.
                 unsafe { <$platform as $crate::hooks::Platform>::os_free(ptr, size) }
+            }
+
+            #[unsafe(no_mangle)]
+            fn __rimalloc_hooks_v1_os_decommit(
+                ptr: ::core::ptr::NonNull<::core::primitive::u8>,
+                size: ::core::primitive::usize,
+            ) -> ::core::primitive::bool {
+                // SAFETY: only the allocator calls this symbol on an idle
+                // page-aligned sub-range of an active `os_alloc` arena.
+                unsafe { <$platform as $crate::hooks::Platform>::os_decommit(ptr, size) }
+            }
+
+            #[unsafe(no_mangle)]
+            fn __rimalloc_hooks_v1_os_commit(
+                ptr: ::core::ptr::NonNull<::core::primitive::u8>,
+                size: ::core::primitive::usize,
+            ) -> ::core::option::Option<::core::primitive::bool> {
+                // SAFETY: only the allocator calls this symbol on a previously
+                // decommitted sub-range.
+                unsafe { <$platform as $crate::hooks::Platform>::os_commit(ptr, size) }
+            }
+
+            #[unsafe(no_mangle)]
+            fn __rimalloc_hooks_v1_lock_enter() -> ::core::primitive::usize {
+                <$platform as $crate::hooks::Platform>::lock_enter()
+            }
+
+            #[unsafe(no_mangle)]
+            fn __rimalloc_hooks_v1_lock_exit(state: ::core::primitive::usize) {
+                // SAFETY: only the allocator calls this symbol with the token
+                // returned by the matching `lock_enter`.
+                unsafe { <$platform as $crate::hooks::Platform>::lock_exit(state) }
             }
 
             #[unsafe(no_mangle)]

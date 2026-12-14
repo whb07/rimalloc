@@ -18,7 +18,7 @@ unsafe fn mi_arena_schedule_purge(arena: ArenaPtr, range: crate::core_types::Sli
     // SAFETY: the typed arena remains live during scheduling, so its initialized
     // immutable allocation policy may be read before any purge bitmap mutation.
     let is_pinned = unsafe { (*arena.cast::<MiArenaPrefix>()).memid.is_pinned };
-    if is_pinned || delay < 0 || _mi_preloading() || !crate::prim::CAN_DECOMMIT {
+    if is_pinned || delay < 0 || _mi_preloading() || !crate::prim::can_decommit() {
         return;
     }
     // SAFETY: the initialized free bitmap covers `range`; scheduling begins while its allocated

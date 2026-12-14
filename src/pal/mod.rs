@@ -311,8 +311,17 @@ pub(crate) unsafe extern "C" fn _mi_prim_alloc_huge_os_pages(
 pub(crate) const HAS_TRANSPARENT_HUGE_PAGES: bool = <Os as Memory>::TRANSPARENT_HUGE_PAGES;
 /// See [`Memory::ADDRESS_BASE`].
 pub(crate) const HAS_ADDRESS_BASE: bool = <Os as Memory>::ADDRESS_BASE;
-/// See [`Memory::CAN_DECOMMIT`].
-pub(crate) const CAN_DECOMMIT: bool = <Os as Memory>::CAN_DECOMMIT;
+/// See [`Memory::can_decommit`].
+#[inline(always)]
+pub(crate) fn can_decommit() -> bool {
+    <Os as Memory>::can_decommit()
+}
+
+/// See [`Memory::arena_min_size`].
+#[inline(always)]
+pub(crate) fn arena_min_size() -> usize {
+    <Os as Memory>::arena_min_size()
+}
 /// See [`Memory::FOREIGN_POINTERS`].
 pub(crate) const HAS_FOREIGN_POINTERS: bool = <Os as Memory>::FOREIGN_POINTERS;
 /// See [`Memory::ARENA_RESERVE_KIB_BY_DEFAULT`].

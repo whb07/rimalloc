@@ -11,7 +11,7 @@ export RUSTFLAGS="${RUSTFLAGS:-} --cfg mi_pal=\"hooks\""
 target_dir="${CARGO_TARGET_DIR:-target}/hooks"
 
 tests=(hooks_os_alloc hooks_fixed_region hooks_fixed_region_edges hooks_context_reuse
-  hooks_main_heap_owner)
+  hooks_main_heap_owner hooks_kernel_features hooks_decommit)
 
 for profile in "" --release; do
   run cargo test --quiet --target-dir "$target_dir" $profile --features std \

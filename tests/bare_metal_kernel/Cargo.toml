@@ -1,0 +1,19 @@
+[package]
+name = "rimalloc_bare_metal_kernel"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone bare-metal test binary; not a member of the host workspace.
+[workspace]
+
+[dependencies]
+rimalloc = { path = "../.." }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1

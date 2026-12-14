@@ -11,7 +11,7 @@ pub(super) fn mi_arena_pages_size(
     slice_count: crate::types::SliceCount,
 ) -> (crate::types::ReservedBytes, crate::types::ReservedBytes) {
     let slice_count = slice_count.get() as usize;
-    crate::internal::mi_assert_internal!(slice_count.is_multiple_of(MI_ARENA_BCHUNK_BITS));
+    crate::internal::mi_assert_internal!(slice_count > 0);
     let base_size = _mi_align_up(size_of::<mi_arena_pages_t>(), MI_BCHUNK_SIZE);
     let bitmaps_count = 1 + MI_ARENA_BIN_COUNT;
     // SAFETY: the null chunk-count output means this size query performs no raw
@@ -30,7 +30,7 @@ fn mi_arena_info_slices_needed(
     secure_guard_size: usize,
 ) -> (usize, usize) {
     let slice_count = slice_count.get() as usize;
-    crate::internal::mi_assert_internal!(slice_count.is_multiple_of(MI_ARENA_BCHUNK_BITS));
+    crate::internal::mi_assert_internal!(slice_count > 0);
     let base_size = _mi_align_up(size_of::<mi_arena_t>(), MI_BCHUNK_SIZE);
     let bitmaps_count = 4 + MI_ARENA_BIN_COUNT;
     // SAFETY: the null chunk-count output means this size query performs no raw
@@ -330,7 +330,9 @@ pub(super) unsafe fn mi_arena_initialize(
     let start = start.as_ptr();
     let slice_count_usize = slice_count.get() as usize;
     crate::internal::mi_assert_internal!((start as usize).is_multiple_of(MI_ARENA_SLICE_ALIGN));
-    crate::internal::mi_assert_internal!(mi_size_of_slices(slice_count_usize) >= MI_ARENA_MIN_SIZE);
+    crate::internal::mi_assert_internal!(
+        mi_size_of_slices(slice_count_usize) >= crate::prim::arena_min_size()
+    );
 
     if slice_count_usize > MI_BITMAP_MAX_BIT_COUNT {
         crate::allocator::options::_mi_warning_message_fmt(format_args!(

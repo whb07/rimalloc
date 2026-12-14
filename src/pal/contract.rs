@@ -101,7 +101,18 @@ pub(crate) trait Memory {
 
     /// False if `decommit` and `reset` cannot give memory back, so the core
     /// schedules no purges.
-    const CAN_DECOMMIT: bool = true;
+    #[inline(always)]
+    fn can_decommit() -> bool {
+        true
+    }
+
+    /// Minimum size of an arena managed by this backend. Hosted OS backends
+    /// keep the 32 MiB chunk-aligned arena floor; freestanding `hooks`
+    /// embedders can configure smaller arenas down to 2 MiB.
+    #[inline(always)]
+    fn arena_min_size() -> usize {
+        crate::allocator::arena::MI_ARENA_MIN_SIZE
+    }
 
     /// Default of the `arena_reserve` option, in KiB: how much address space
     /// an arena reserves at a time.

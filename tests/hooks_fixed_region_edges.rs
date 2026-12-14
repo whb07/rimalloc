@@ -101,8 +101,10 @@ fn initialization_refusal_dirty_memory_and_odd_addresses() {
     }
 
     // A region too small for an arena and its page map is refused and stays
-    // the embedder's, which scribbles on it from here on.
-    const REFUSED: usize = 33 * MIB;
+    // the embedder's, which scribbles on it from here on. With the default
+    // full address span, the page map alone takes 4 MiB + submap, so a 3 MiB
+    // region cannot hold the page map plus a 2 MiB arena.
+    const REFUSED: usize = 3 * MIB;
     let refused = dirty_region(REFUSED, 0xaa);
     // SAFETY: the region is exclusively owned and reported as not zero.
     assert!(!unsafe { hooks::add_region(refused, REFUSED, false) });

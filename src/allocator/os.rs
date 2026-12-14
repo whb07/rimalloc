@@ -1221,10 +1221,11 @@ unsafe fn mi_os_alloc_aligned_memid(
     if size == 0 {
         return None;
     }
-    // Where memory cannot be decommitted it is committed whatever was asked.
-    // Record that, so a caller zeroes memory the platform did not report as
-    // zero instead of expecting a later commit to produce zeroes.
-    let commit = commit || !crate::prim::CAN_DECOMMIT;
+    // Where memory cannot be decommitted or reserved uncommitted, it is
+    // committed whatever was asked. Record that, so a caller zeroes memory the
+    // platform did not report as zero instead of expecting a later commit to
+    // produce zeroes, and `os_commit` is only called after a real decommit.
+    let commit = commit || !crate::prim::can_decommit() || !unsafe { _mi_os_has_virtual_reserve() };
 
     // SAFETY: initialized stable OS configuration supplies the page size used
     // by allocation-size normalization.

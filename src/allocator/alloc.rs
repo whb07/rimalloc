@@ -536,6 +536,59 @@ unsafe fn mi_theap_malloc_zero_fast(
     unsafe { _mi_theap_malloc_zero(theap, size, zero, usable) }
 }
 
+/// Lock-free, non-allocating fast-path allocation strictly from the calling
+/// thread/CPU's already-populated local small-page direct cache.
+///
+/// Never acquires a lock, never invokes platform/OS memory hooks, and never
+/// initializes a thread heap. Returns `None` if the thread heap is not yet
+/// initialized, if the layout exceeds the fast-path small-block/alignment
+/// bounds (`size <= MI_SMALL_SIZE_MAX`, `align <= MI_MAX_ALIGN_SIZE`), or if
+/// the direct page free list for that size class is empty.
+///
+/// # Safety
+/// The calling thread/CPU must have exclusive access to its local thread heap
+/// (no concurrent re-entry onto the same thread context). Returned pointers
+/// must be freed through this allocator.
+#[allow(dead_code)]
+pub(crate) unsafe fn try_alloc_local_fast(
+    layout: core::alloc::Layout,
+    zero: bool,
+) -> Option<core::ptr::NonNull<u8>> {
+    let size = layout.size();
+    let align = layout.align();
+    let effective = size.max(align);
+    if align > crate::types::MI_MAX_ALIGN_SIZE || effective > MI_SMALL_SIZE_MAX {
+        return None;
+    }
+    // SAFETY: non-initializing TLS peek of the current thread's default heap.
+    let theap = unsafe { crate::allocator::init::_mi_theap_default() };
+    let theap_ptr = ThreadHeapPtr::new(theap)?;
+    // SAFETY: `theap` is non-null; `mi_theap_is_initialized` rejects the empty
+    // and wrong-thread sentinels without dereferencing uninitialized memory.
+    if !unsafe { mi_theap_is_initialized(theap) } {
+        return None;
+    }
+    let padded = crate::core_types::RequestedSize::new(effective).padded_unchecked();
+    // SAFETY: `theap_ptr` is initialized and exclusively owned by the caller.
+    let local_theap = unsafe { ThreadHeapLocal::new_unchecked(theap_ptr) };
+    // SAFETY: direct cache lookup touches only this thread heap's local page
+    // pointer and its local `free` head, never taking locks or calling OS hooks.
+    let available = unsafe { _mi_theap_get_free_small_page_typed(local_theap, padded) }?;
+    // SAFETY: `available` witnesses a non-empty local free list for `padded`.
+    let p = unsafe {
+        _mi_page_malloc_zero_typed(
+            local_theap,
+            available,
+            padded,
+            crate::core_types::Zeroed::from_bool(zero),
+            ptr::null_mut(),
+        )
+    };
+    // SAFETY: `p` is the live allocation just popped from the local free list.
+    unsafe { mi_track_malloc(p, size, zero) };
+    core::ptr::NonNull::new(p.cast::<u8>())
+}
+
 /// # Safety
 /// `heap` must identify a live initialized heap owned by the current thread. Its
 /// thread-heap association must remain stable without concurrent reassignment or

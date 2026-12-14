@@ -10,7 +10,7 @@ pub extern "C" fn mi_arena_min_alignment() -> usize {
 }
 
 pub extern "C" fn mi_arena_min_size() -> usize {
-    MI_ARENA_MIN_SIZE
+    crate::prim::arena_min_size()
 }
 
 /// # Safety

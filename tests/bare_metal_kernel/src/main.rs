@@ -1,0 +1,254 @@
+//! Bare-metal AArch64 (`aarch64-unknown-none`) kernel test for `rimalloc` on
+//! QEMU's `virt` machine.
+//!
+//! Boots at EL1 with zero OS, enables FP/SIMD, zeros `.bss`, donates a 4 MiB
+//! RAM region to `rimalloc`, uses real hardware `DAIF` IRQ masking in
+//! `Platform::lock_enter`/`lock_exit`, exercises `alloc::{Box, Vec, String,
+//! BTreeMap}`, over-aligned allocations, and lock-free `try_alloc_atomic`, then
+//! exits QEMU cleanly via ARM64 semihosting.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::alloc::{GlobalAlloc, Layout};
+use core::arch::{asm, global_asm};
+use core::panic::PanicInfo;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use rimalloc::{MiMalloc, hooks};
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
+/// QEMU `virt` PL011 UART0 base address.
+const UART0_DR: *mut u8 = 0x0900_0000 as *mut u8;
+
+static LOCK_ENTERS: AtomicUsize = AtomicUsize::new(0);
+static LOCK_EXITS: AtomicUsize = AtomicUsize::new(0);
+
+fn uart_write(bytes: &[u8]) {
+    for &b in bytes {
+        // SAFETY: QEMU `virt` PL011 UART0 data register accepts raw byte writes.
+        unsafe { UART0_DR.write_volatile(b) };
+    }
+}
+
+fn uart_writeln(s: &str) {
+    uart_write(s.as_bytes());
+    uart_write(b"\n");
+}
+
+/// Exits QEMU using ARM64 semihosting `SYS_EXIT_EXTENDED` (0x20).
+fn semihosting_exit(code: usize) -> ! {
+    let params: [usize; 2] = [0x20026, code]; // ADP_Stopped_ApplicationExit
+    // SAFETY: ARM64 semihosting trap handled by QEMU (`-semihosting-config`).
+    unsafe {
+        asm!(
+            "hlt #0xf000",
+            in("x0") 0x20usize,
+            in("x1") params.as_ptr(),
+            options(noreturn)
+        );
+    }
+}
+
+#[inline(always)]
+fn read_daif() -> usize {
+    let daif: usize;
+    // SAFETY: reading DAIF at EL1 is side-effect-free.
+    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack)) };
+    daif
+}
+
+struct VirtKernel;
+
+// SAFETY: single-core bare-metal kernel with one static ThreadContext; hardware
+// `DAIF` IRQ masking protects allocator locks; the donated 4 MiB heap lives
+// inside `[ADDRESS_BASE, ADDRESS_BASE + 2^VIRTUAL_ADDRESS_BITS)`.
+unsafe impl hooks::Platform for VirtKernel {
+    fn thread_context() -> NonNull<hooks::ThreadContext> {
+        // SAFETY: this bare-metal kernel runs on one core with IRQs masked
+        // during allocator locks and no re-entrant IRQ handler allocations.
+        unsafe { hooks::SingleThreaded::thread_context() }
+    }
+
+    const MIN_ARENA_SIZE: usize = 2 << 20;
+    const ADDRESS_BASE: usize = 0x4000_0000;
+    const VIRTUAL_ADDRESS_BITS: usize = 25; // 32 MiB span covering 0x4000_0000..0x4200_0000
+
+    fn lock_enter() -> usize {
+        let saved = read_daif();
+        // SAFETY: masking IRQ (bit 1 of DAIFSet = #2) at EL1.
+        unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
+        LOCK_ENTERS.fetch_add(1, Ordering::Relaxed);
+        saved
+    }
+
+    unsafe fn lock_exit(state: usize) {
+        LOCK_EXITS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: restoring the exact DAIF value captured by `lock_enter`.
+        unsafe { asm!("msr daif, {}", in(reg) state, options(nomem, nostack)) };
+    }
+
+    fn diagnostic(msg: &[u8]) {
+        uart_write(b"[rimalloc] ");
+        uart_write(msg);
+    }
+
+    fn abort() -> ! {
+        uart_writeln("FAIL: rimalloc aborted");
+        semihosting_exit(1)
+    }
+}
+
+rimalloc::set_platform!(VirtKernel);
+
+global_asm!(
+    r#"
+.section .text.boot, "ax"
+.global _start
+_start:
+    // Enable FP/SIMD at EL1 (CPACR_EL1.FPEN = 0b11) for compiler vector ops.
+    mov x0, #(3 << 20)
+    msr cpacr_el1, x0
+    isb
+
+    // Clear DAIF IRQ mask so we can verify real hardware IRQ save/restore.
+    msr daifclr, #2
+
+    // Set up kernel stack.
+    ldr x0, =__stack_top
+    mov sp, x0
+
+    // Zero .bss.
+    ldr x0, =__bss_start
+    ldr x1, =__bss_end
+1:
+    cmp x0, x1
+    b.hs 2f
+    str xzr, [x0], #8
+    b 1b
+2:
+    bl kmain
+3:
+    wfe
+    b 3b
+"#
+);
+
+unsafe extern "C" {
+    static mut __heap_start: u8;
+    static mut __heap_end: u8;
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kmain() -> ! {
+    uart_writeln("rimalloc bare-metal aarch64 kernel starting...");
+
+    // Unmask check: IRQ bit (bit 7 in DAIF) starts clear.
+    assert_eq!(read_daif() & (1 << 7), 0, "IRQ bit should start clear");
+
+    // Donate the 4 MiB static RAM region (intentionally marked dirty/non-zero
+    // to exercise full zeroing on bare metal).
+    let heap_start = core::ptr::addr_of_mut!(__heap_start);
+    let heap_len = core::ptr::addr_of!(__heap_end) as usize - heap_start as usize;
+    assert_eq!(heap_len, 4 << 20);
+    let donated = unsafe {
+        hooks::add_region(NonNull::new_unchecked(heap_start), heap_len, false)
+    };
+    assert!(donated, "failed to donate 4 MiB kernel heap");
+
+    // Verify hardware DAIF lock hooks ran and restored IRQ state cleanly.
+    assert!(LOCK_ENTERS.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        LOCK_ENTERS.load(Ordering::Relaxed),
+        LOCK_EXITS.load(Ordering::Relaxed)
+    );
+    assert_eq!(read_daif() & (1 << 7), 0, "IRQ bit must be restored clear");
+
+    // 1. Box, Vec, String, and BTreeMap via #[global_allocator].
+    let boxed = Box::new(0xDEAD_BEEF_CAFE_BABEu64);
+    assert_eq!(*boxed, 0xDEAD_BEEF_CAFE_BABEu64);
+
+    let mut vec = Vec::new();
+    for i in 0u64..1024 {
+        vec.push(i * i);
+    }
+    assert_eq!(vec.len(), 1024);
+    assert_eq!(vec[1000], 1_000_000);
+
+    let mut greeting = String::from("rimalloc");
+    greeting.push_str(" on bare-metal aarch64");
+    assert_eq!(greeting.as_str(), "rimalloc on bare-metal aarch64");
+
+    let mut map = BTreeMap::new();
+    for i in 0u32..128 {
+        map.insert(i, i.wrapping_mul(37));
+    }
+    assert_eq!(map.get(&42), Some(&(42 * 37)));
+    drop(map);
+    drop(greeting);
+    drop(vec);
+    drop(boxed);
+
+    // 2. Over-aligned allocations (64 B, 256 B, 4 KiB).
+    for align in [64usize, 256, 4096] {
+        let layout = Layout::from_size_align(align * 2, align).unwrap();
+        let ptr = unsafe { GLOBAL.alloc_zeroed(layout) };
+        assert!(!ptr.is_null(), "aligned alloc failed");
+        assert_eq!(ptr as usize % align, 0, "misaligned block");
+        let slice = unsafe { core::slice::from_raw_parts(ptr, layout.size()) };
+        assert!(slice.iter().all(|&b| b == 0), "alloc_zeroed not zeroed");
+        unsafe { GLOBAL.dealloc(ptr, layout) };
+    }
+
+    // 3. Lock-free `try_alloc_atomic` / `try_alloc_zeroed_atomic`.
+    let small = Layout::from_size_align(64, 16).unwrap();
+    let warm = unsafe { GLOBAL.alloc(small) };
+    assert!(!warm.is_null());
+    unsafe { GLOBAL.dealloc(warm, small) };
+
+    let enters_before = LOCK_ENTERS.load(Ordering::Relaxed);
+    let atomic_p = unsafe { hooks::try_alloc_atomic(small) }.expect("try_alloc_atomic hit");
+    assert_eq!(atomic_p.as_ptr() as usize % 16, 0);
+    let atomic_z =
+        unsafe { hooks::try_alloc_zeroed_atomic(small) }.expect("try_alloc_zeroed_atomic hit");
+    let zbytes = unsafe { core::slice::from_raw_parts(atomic_z.as_ptr(), 64) };
+    assert!(zbytes.iter().all(|&b| b == 0));
+    assert_eq!(
+        LOCK_ENTERS.load(Ordering::Relaxed),
+        enters_before,
+        "try_alloc_atomic must take zero locks"
+    );
+    unsafe {
+        GLOBAL.dealloc(atomic_p.as_ptr(), small);
+        GLOBAL.dealloc(atomic_z.as_ptr(), small);
+    }
+
+    // Final invariant check: all locks balanced and IRQs unmasked.
+    assert_eq!(
+        LOCK_ENTERS.load(Ordering::Relaxed),
+        LOCK_EXITS.load(Ordering::Relaxed)
+    );
+    assert_eq!(read_daif() & (1 << 7), 0);
+
+    uart_writeln("OK: rimalloc bare-metal aarch64 kernel test passed");
+    semihosting_exit(0)
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    uart_write(b"PANIC: ");
+    if let Some(loc) = info.location() {
+        uart_write(loc.file().as_bytes());
+    }
+    uart_write(b"\n");
+    semihosting_exit(1)
+}

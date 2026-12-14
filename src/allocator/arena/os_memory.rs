@@ -197,15 +197,13 @@ pub(super) unsafe fn mi_arena_reserve(
         }
     }
 
-    let req_size = _mi_align_up(
-        req_size.saturating_add(MI_ARENA_MAX_CHUNK_OBJ_SIZE),
-        MI_ARENA_MAX_CHUNK_OBJ_SIZE,
-    );
+    let min_reserve = crate::prim::arena_min_size();
+    let req_align = min_reserve.min(MI_ARENA_MAX_CHUNK_OBJ_SIZE);
+    let req_size = _mi_align_up(req_size.saturating_add(req_align), req_align);
     if arena_reserve < req_size {
         arena_reserve = req_size;
     }
 
-    let min_reserve = MI_ARENA_MIN_SIZE;
     let max_reserve = MI_ARENA_MAX_SIZE;
     if arena_reserve < min_reserve {
         arena_reserve = min_reserve;
@@ -263,7 +261,7 @@ pub(super) unsafe fn mi_arena_reserve(
                 );
             }
         }
-        let small_arena_reserve = 4 * MI_ARENA_MIN_SIZE;
+        let small_arena_reserve = (4 * min_reserve).min(4 * MI_ARENA_MIN_SIZE);
         if arena_reserve > small_arena_reserve && small_arena_reserve > req_size {
             if adjust {
                 // SAFETY: the smaller eager-overcommit retry needs the same
@@ -484,14 +482,20 @@ unsafe fn mi_manage_os_memory_ex2(
         return false;
     };
 
+    let min_arena_size = crate::prim::arena_min_size();
+    let slice_granularity = if min_arena_size < MI_ARENA_MIN_SIZE {
+        1
+    } else {
+        MI_BCHUNK_BITS
+    };
     let mut total_slice_count =
-        crate::internal::_mi_align_down(size / MI_ARENA_SLICE_SIZE, MI_BCHUNK_BITS);
+        crate::internal::_mi_align_down(size / MI_ARENA_SLICE_SIZE, slice_granularity);
     let total_size = mi_size_of_slices(total_slice_count);
-    if total_size < MI_ARENA_MIN_SIZE {
+    if total_size < min_arena_size {
         crate::allocator::options::_mi_warning_message_fmt(format_args!(
             "cannot use OS memory since it is not large enough (size {} KiB, minimum required is {} KiB)",
             size / crate::internal::bits::MI_KiB,
-            MI_ARENA_MIN_SIZE / crate::internal::bits::MI_KiB
+            min_arena_size / crate::internal::bits::MI_KiB
         ));
         return false;
     }

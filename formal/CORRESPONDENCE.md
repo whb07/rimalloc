@@ -15,8 +15,10 @@ before taking the step; the proofs rely on it.
 |---|---|---|---|
 | `init` | a run of free slices; a page id never used | `_mi_arenas_page_alloc` → `mi_bbitmap_try_find_and_clearN` (acquire), `mi_page_init`, `_mi_page_map_register` | `src/allocator/arena.rs` (`_mi_arenas_page_alloc`, `mi_arena_try_alloc_at`), `src/allocator/page_map.rs` |
 | `release` | holder; not mapped; `used == 0` | `_mi_arenas_page_free`, `_mi_page_map_unregister`, then `mi_bbitmap_setN` on its slices (release) | `src/allocator/arena.rs` (`_mi_arenas_page_free`), `src/allocator/page_map.rs` |
-| `alloc` | holder | `_mi_page_malloc` (`alloc.c`) | `src/allocator/alloc.rs` (`_mi_page_malloc_zero_typed`) |
-| `freeLocal` | holder frees a block it uses | `mi_free_block_local` (`free.c`) | `src/allocator/free.rs` |
+| `alloc` | holder; the pointer, `adj` bytes into the block, is aligned and inside the registered slices | `_mi_page_malloc` (`alloc.c`); `mi_heap_malloc_zero_aligned_at` moves the pointer | `src/allocator/alloc.rs` (`_mi_page_malloc_zero_typed`), `src/allocator/alloc_aligned.rs` |
+| `markInterior` | the program's thread, before the over-aligned pointer is returned; may no longer hold the page | `mi_page_set_has_interior_pointers(page, true)` (`alloc-aligned.c:112`), an atomic or | `mi_page_set_has_interior_pointers` (`src/internal/mod.rs`) |
+| `clearInterior` | holder; `used == 0` | `_mi_page_retire`, `_mi_page_free` (`page.c:409,438`) | `src/allocator/page.rs` |
+| `freeLocal` | a relaxed load of `xthread_id` names the thread (and the holder check it implies) | `mi_free_ex` (`free.c:185`), `mi_free_block_local` | `src/allocator/free.rs` |
 | `push` | the program holds the block | `mi_free_block_mt` CAS: always sets the owned bit; takes the page if the bit was clear | `src/allocator/free.rs` (`mi_free_block_mt`), `AtomicThreadFree::try_push` |
 | `collect` | holder; list non-empty | `mi_page_thread_free_collect` CAS to empty | `AtomicThreadFree::detach_head`, `src/allocator/page/lifecycle.rs` |
 | `collectPartly` | holder that took the page by pushing `b`; collects only below `b` | `_mi_page_free_collect_partly` | `src/allocator/page/lifecycle.rs` (`_mi_page_free_collect_partly_typed`) |
@@ -45,21 +47,28 @@ before taking the step; the proofs rely on it.
   Rust code passes the same expected word (`collect_after_remote_free` →
   `release_abandoned_ownership`). A change that reloads the head before that
   CAS would strand pages.
-- **Two relaxed loads decide safety, and the model does not check them.**
-  The model uses ghost state for both:
-  - `mi_free_ex` takes the local, non-atomic free path when a relaxed load of
-    `xthread_id` equals the current thread's id (`free.c:185`). That is
-    sound because only the thread that last wrote its own id into the word can
-    read it back, and every other change to the word is an atomic
-    read-modify-write.
-  - `_mi_arenas_page_unabandon` clears the bitmap bit only if a relaxed load
-    says the page is abandoned-mapped (`arena.c:1199`). That is sound because
-    the flag is set before the bit, by the holder, and changed only by the
-    holder.
+- **Relaxed loads of `xthread_id` decide safety** (`Proofs/ThreadId.lean`).
+  `mi_free_ex` takes the local, non-atomic path when the load names the
+  calling thread (`free.c:185`); `_mi_arenas_page_unabandon` clears the bitmap
+  bit when it shows abandoned-mapped (`arena.c:1199`); the free path rounds an
+  interior pointer down when it shows has-interior-pointers. All three are
+  proved sound with relaxed accesses (`free_local_owner`,
+  `holder_reads_exact`, `free_resolves`). The proofs rely on:
+  - every write to the word being an atomic read-modify-write of the latest
+    value (`mi_page_set_theap` is a CAS; the flags use `fetch_or`/`fetch_and`),
+    because the interior flag is set by a thread that may not hold the page;
+  - the owner writing "not mine" itself when it abandons a page, so it can
+    never read its own id back. Only the heap walk writes on another thread's
+    behalf, which is why a delete needs the program to sync with its end
+    (heap precondition 4);
+  - the abandoned-mapped flag being set before the bitmap bit's release
+    (`map`), and the holder's view of the owner's last write travelling with
+    the page's ownership (`unown` release, `claim`/`push` acquire);
+  - the interior flag being set before the over-aligned pointer is returned,
+    and cleared only when no block of the page is in use.
 
-  Keep `xthread_id` updates atomic (`mi_page_set_theap` is a CAS, because
-  `mi_page_set_has_interior_pointers` may run on another thread). Never cache
-  the thread id or the mapped flag in a plain field.
+  Never cache the thread id or the flags in a plain field, and never write the
+  word with a plain store.
 - **A claimed page is never unowned.** It must be reclaimed or released
   (`unown` excludes `claimed`). Unowning it would leave a page flagged as mapped
   that is in no bitmap, and the next `unmap` would wait forever (`waitEnds`).
@@ -157,6 +166,8 @@ heap's blocks during a delete, but not during a destroy.
 | no live OS page | the walk never visits it, and it is left live in the freed heap |
 | earlier work handed over | the walk races with the theap owner's earlier writes to page fields |
 | no use of blocks while destroying | the freed slices no longer carry every access to the page, so the next page there would race |
+| with the word deciding local frees: no free during the walk | a thread whose theap page the walk moved reads its own, stale id and frees locally into a page the walk holds |
+| … and later frees sync with the delete's end | after the delete, such a thread still reads its stale id |
 
 The explorer also checks that the walk can always finish. Before this was
 fixed, the walk refused pages the deleting thread already held, so a thread
@@ -305,6 +316,11 @@ Possible changes. These are not made, and the second and third are not modelled:
 - `Proofs/Slices.lean`: the page model's `init` and `release` are exactly
   atomic claims and frees of slice runs, and `arena_refines` shows the
   bit-by-bit claim of `Model/Arena.lean` implements those.
+- `Proofs/ThreadId.lean`, `Proofs/HeapThreadId.lean`: the thread-id word's
+  invariant (`XPage`) and what a relaxed load of it may decide; the page map
+  (`pmap`, registered on `init` for `min(n, regSlices)` slices and cleared on
+  release and destroy) and `_mi_page_ptr_unalign` resolve every pointer the
+  program holds to its block.
 - `Proofs/Reuse.lean`: whoever has seen a page's memory has seen every access
   to the pages that held its slices before. Together with the slice
   invariant, this covers reuse of freed slices by pages of any size.

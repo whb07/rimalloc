@@ -28,7 +28,8 @@ The toolchain is pinned in `lean-toolchain` (Lean 4.36.0, installed by
 | L1 one page | `Model/Page.lean`, `Proofs/PageInv.lean`, `Proofs/Refine.lean` | `inv_*`: every block is in exactly one of free, local free, thread-free or allocated, and `used` is exact; `refines`: a page implements the contract for requests that fit it |
 | L2 threads and slices | `Model/Protocol.lean`, `Model/Invariant.lean`, `Proofs/Step.lean`, `Proofs/Protocol.lean` | `reachable_inv`, `reachable_raceFree`: for any number of threads, blocks and slices and any orderings at least `requiredOrders` (mimalloc's: `mimallocOrders_sufficient`), the invariant holds and no step accesses memory whose latest write it has not seen |
 | Reuse | `Proofs/Reuse.lean` | `reachable_reuse`: pages are placed on any free slices, a released page's slices are reused by pages of any geometry, and whoever has seen a location of a page's memory has seen every location of the pages that held its slices before |
-| L2 → L0 | `Proofs/Linearize.lean` | `linearizes`: every step is one contract step or invisible to the contract; `absL_wf`: live allocations never overlap, which now follows from slice ownership rather than being assumed; `pageMap_sound`: the slice-to-page map returns the right page for every byte of a live allocation |
+| L2 → L0 | `Proofs/Linearize.lean` | `linearizes`: every step is one contract step or invisible to the contract (the contract sees, for each allocated block, the memory from the pointer handed out, possibly into the block, to the block's end); `absL_wf`: live allocations never overlap, which follows from slice ownership; `pageMap_sound`: the slice owners name the right page for every byte of a live block |
+| Thread-id word and addresses | `Proofs/ThreadId.lean`, `Proofs/HeapThreadId.lean` | `free_local_owner`: a thread whose relaxed load of `xthread_id` returns its own id holds the page, in its theap, so `mi_free`'s local path is safe; `holder_reads_exact`: the holder's relaxed load gives the page's current owner and abandoned-mapped flag; `free_resolves`: for every pointer the program holds, including over-aligned interior ones, the page map names its page and `_mi_page_ptr_unalign` (taken when the load shows the interior flag) finds the start of its block; with heaps, the same (`hfree_local_owner` only once no delete is in progress) |
 | L3 arena | `Model/Arena.lean`, `Proofs/Arena.lean`, `Proofs/Slices.lean` | `owns_disjoint`, `owner_stable`: slice claims are exclusive even though they clear and roll back one bit at a time; `committed_only_owner`: only a slice's owner commits or decommits it; `arena_refines`, `init_claims`, `release_frees`: the bit-by-bit claim implements the atomic slice claims the page model uses |
 | Heaps | `Model/Heap.lean`, `Proofs/Heap.lean` | `hreachable_inv`, `hreachable_raceFree`: `mi_heap_delete` and `mi_heap_destroy` keep every invariant and never race, under the precondition stated as guards; `delete_progress`: the walk can always take a step or finish; `delete_claim_unowned`: its claim of an abandoned page never fails; `hlinearizes`: a delete is invisible to the contract and a destroy frees each page's live blocks in one step |
 
@@ -54,17 +55,25 @@ The invariants also give:
   from every live one.
 - An allocation is served from a page whose blocks fit the request: the size
   is at most the block size, and the alignment divides the page's start and
-  the block size. Choosing that page (size classes, page queues) is not
-  modelled. Aligned allocation with interior pointers (`mi_malloc_aligned`,
-  `_mi_page_ptr_unalign`) is not modelled either.
+  the block size, or the pointer is moved into the block to an aligned
+  address (`mi_heap_malloc_zero_aligned_at`). Choosing that page (size
+  classes, page queues) and the over-allocation that makes room for the
+  move are not modelled.
+- An allocation's pointer must lie in the slices the page map registers
+  (`alloc`'s guard). For huge pages the map registers only a prefix
+  (`mi_page_map_get_idx`), so this is an obligation on the huge-alignment
+  path, not a theorem.
+- `freeLocal` keeps the ghost holder check next to the C decision (a relaxed
+  load naming the thread). `free_local_owner` shows the decision implies the
+  check; the explorer runs the decision alone too.
 - The start of a heap delete gives the deleting thread every location of the
   heap's live pages. C needs the program's synchronisation only for the theap
   owners' plain writes, and for destroy the writes to blocks. C orders the rest
   itself: remote pushes, `unown`→`claim`, and `rearm`→unabandon. So the walk's
   own orderings are not checked.
-- `pageMap_sound` covers every byte of a live block. The real map registers
-  only a prefix of a huge page (`mi_page_map_get_idx`), so interior pointers far
-  into a huge object rely on that prefix.
+- `pageMap_sound` is about the slice owners and covers every byte of a live
+  block. The real page map (`pmap`) is what `free_resolves` uses; it covers
+  the pointers the program holds.
 
 ## The heap precondition
 
@@ -81,10 +90,16 @@ the following (`Model/Heap.lean`):
    only arena pages (`_mi_heap_visit_blocks`; OS pages are listed only with the
    `visit_abandoned` option), so such a page would be left in the freed heap.
 3. **Nothing allocates in the heap and nothing frees its blocks while the call
-   runs.** That includes remote frees through the atomic protocol, and
-   allocation through a default theap of that heap (`mi_theap_set_default`). A
-   thread whose theap was freed never uses that theap again.
-4. **For destroy only: no use of the heap's blocks during or after the call.**
+   runs.** That includes remote frees through the atomic protocol, frees into
+   pages the walk has already moved to the main heap, and allocation through a
+   default theap of that heap (`mi_theap_set_default`). A thread whose theap
+   was freed never uses that theap again.
+4. **For delete: every later free of the heap's blocks happens after the call
+   returns.** The walk writes "abandoned" into the thread-id word of pages it
+   takes from other threads' theaps. Until a thread has synchronised with the
+   end of the delete, it may still read its own id there and take the local
+   free path on a page it no longer holds.
+5. **For destroy only: no use of the heap's blocks during or after the call.**
 
 The proofs show this is enough, and the explorer shows each part is needed.
 During a delete, the program may keep reading and writing the heap's blocks.
@@ -98,9 +113,13 @@ acquire and each release of mimalloc's orderings in turn, on instance B. A
 race must appear exactly when the dropped ordering is in `requiredOrders`,
 and the explorer prints that race as a short trace: that trace is *why* the
 ordering is needed. Two deliberately broken protocols must be caught. It then
-explores the model with heaps (about 1.5 million states) and drops each part
-of the heap precondition in turn. Each drop must be caught, and from every
-state of a delete the walk must be able to finish. `lake exe explore
+explores the model with heaps and drops each part of the heap precondition
+in turn. Each drop must be caught, and from every
+state of a delete the walk must be able to finish. It also checks the thread-id word theorems on every state, runs the local
+free decided by the word alone (instance A, and an instance with interior
+pointers), and must catch a load that ignores coherence, a free during a
+delete and a missing sync with the delete's end. Each page's word history is
+cut off after a few writes to keep the instances finite. `lake exe explore
 --heap-only` runs only the heap part.
 
 Pages of different geometries sharing slices are covered by the proofs but
@@ -116,13 +135,11 @@ not depend on it.
   knowledge around (`Model/Protocol.lean`). All modelled atomics are
   read-modify-writes, so release sequences are exact. CAS failure orderings
   are not modelled, because every failure only retries.
-- **Ghost state stands in for two relaxed loads.** The C code decides between
-  the local and the remote free path from a relaxed load of `xthread_id`. It
-  decides whether unabandon must clear the bitmap bit from a relaxed load of
-  the abandoned-mapped flag. The model uses ghost state (`holder`, `mode`) for
-  both. C is correct here by per-location coherence: only the thread that last
-  wrote its own id reads it back. A Rust change to that word is not checked by
-  the model; CORRESPONDENCE lists the obligations.
+- **The thread-id word has a modification order.** Every write to
+  `xthread_id` is a read-modify-write that appends to the page's history
+  (`xhist`); a relaxed load may return any write the reader does not already
+  know to be overwritten (`XReadable`). The in-full-queue flag only picks
+  between two local paths, so it is not modelled.
 - **Every plain access counts as a write.** This is conservative: it would
   report two concurrent reads as a race. None of the modelled locations has
   such reads.

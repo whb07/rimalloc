@@ -120,6 +120,11 @@ inductive Loc
   `t` writes this location; it lets the model ask whether those accesses
   happen before the page memory is reused. -/
   | acc (t : Tid) (p : PageId)
+  /-- Write number `k` to page `p`'s thread-id word. Each write is a new
+  location, written once, so "has seen its latest write" means "happens
+  after write `k`". Reads use these to know which writes they may still
+  return. Ghost. -/
+  | xw (p : PageId) (k : Nat)
   deriving DecidableEq, Repr, Hashable
 
 /-- The page a location belongs to. -/
@@ -128,11 +133,26 @@ def Loc.page : Loc → PageId
   | .hdr p => p
   | .blk p _ => p
   | .acc _ p => p
+  | .xw p _ => p
 
 @[simp] theorem Loc.page_fields (p : PageId) : (Loc.fields p).page = p := rfl
 @[simp] theorem Loc.page_hdr (p : PageId) : (Loc.hdr p).page = p := rfl
 @[simp] theorem Loc.page_blk (p : PageId) (i : Nat) : (Loc.blk p i).page = p := rfl
 @[simp] theorem Loc.page_acc (t : Tid) (p : PageId) : (Loc.acc t p).page = p := rfl
+@[simp] theorem Loc.page_xw (p : PageId) (k : Nat) : (Loc.xw p k).page = p := rfl
+
+/-- One value of a page's thread-id word (`page->xthread_id`): the owning
+thread, or none when abandoned; whether it is abandoned *and mapped*
+(`MI_THREADID_ABANDONED_MAPPED`); and the has-interior-pointers flag. The
+in-full-queue flag only picks between two local free paths, so it is not
+modelled. -/
+structure XWord where
+  tid : Option Nat
+  mapped : Bool
+  interior : Bool
+  deriving DecidableEq, Repr, Hashable
+
+def XWord.default : XWord := ⟨none, false, false⟩
 
 /-- Which latest writes a thread (or a message) has seen. -/
 abbrev View := Loc → Bool
@@ -173,6 +193,9 @@ structure Cfg where
   pages : Nat
   slices : Nat
   sliceSize : Nat
+  /-- How many of a page's slices the page map registers
+  (`mi_page_map_get_idx` caps a huge page at `MI_LARGE_PAGE_SIZE`). -/
+  regSlices : Nat
 
 /-- The global state. -/
 structure State where
@@ -209,6 +232,25 @@ structure State where
   lastOcc : Nat → Option PageId
   /-- The pages that lived on this page's slices just before it. Ghost. -/
   prior : PageId → List PageId
+  /-- Every value written to the page's thread-id word, oldest first: its
+  modification order. -/
+  xhist : PageId → List XWord
+  /-- The index in `xhist` of the last write by the page's owner (every
+  write but setting the interior flag). Ghost. -/
+  xown : PageId → Nat
+  /-- Where the first block starts, from the page's first slice
+  (`mi_page_block_start`). -/
+  boff : PageId → Nat
+  /-- How far into block `i` the pointer handed out for it points (non-zero
+  for over-aligned allocations). -/
+  uadj : PageId → Nat → Nat
+  /-- Block `i` was allocated over-aligned and its interior flag is not set
+  yet, so the pointer has not been returned to the program. -/
+  pending : PageId → Nat → Bool
+  /-- The page map: which page each slice's entry names. -/
+  pmap : Nat → Option PageId
+  /-- How many of the page's slices the page map registers. -/
+  preg : PageId → Nat
 
 /-- The initial state: no pages, nothing written yet. -/
 def State.init : State where
@@ -229,19 +271,35 @@ def State.init : State where
   sliceOwner := fun _ => none
   lastOcc := fun _ => none
   prior := fun _ => []
+  xhist := fun _ => []
+  xown := fun _ => 0
+  boff := fun _ => 0
+  uadj := fun _ _ => 0
+  pending := fun _ _ => false
+  pmap := fun _ => none
+  preg := fun _ => 0
 
 /-- The actions. `t` is always the acting thread. -/
 inductive Act
   /-- Claim free slices `st .. st+n-1` and make them page `p` of `t`'s theap,
-  with blocks of `bs` bytes. `p` is a page id never used before. -/
-  | init (t : Tid) (p : PageId) (st n bs : Nat)
+  with blocks of `bs` bytes starting `bo` bytes in. `p` is a page id never
+  used before. -/
+  | init (t : Tid) (p : PageId) (st n bs bo : Nat)
   /-- The holder unregisters an empty page and frees it back to the arena. -/
   | release (t : Tid) (p : PageId)
   /-- The holder pops a block off `free` for the program in `t`, for a request
-  of `size` bytes aligned to `align`. -/
-  | alloc (t : Tid) (p : PageId) (size align : Nat)
-  /-- The holder frees a block the program in `t` holds onto `localFree`. -/
-  | freeLocal (t : Tid) (p : PageId) (b : Nat)
+  of `size` bytes aligned to `align`. The pointer returned is `adj` bytes
+  into the block (an over-aligned allocation, `mi_heap_malloc_zero_aligned_at`). -/
+  | alloc (t : Tid) (p : PageId) (size align adj : Nat)
+  /-- After an over-aligned allocation, set the page's has-interior-pointers
+  flag; then the pointer is returned. The thread may no longer hold the
+  page (`alloc-aligned.c`: "the page may be abandoned now"). -/
+  | markInterior (t : Tid) (p : PageId) (b : Nat)
+  /-- The holder clears the flag when no block is in use (`_mi_page_retire`). -/
+  | clearInterior (t : Tid) (p : PageId)
+  /-- The program in `t` frees a block on the local path: its relaxed load of
+  the thread-id word (write number `k`) named `t` (`mi_free_ex`). -/
+  | freeLocal (t : Tid) (p : PageId) (b k : Nat)
   /-- The holder takes all of `tf` with an atomic swap. -/
   | collect (t : Tid) (p : PageId)
   /-- The holder collects the part of `tf` below its anchor, non-atomically. -/
@@ -274,14 +332,16 @@ inductive Act
 
 /-- The thread taking a step of the page protocol. -/
 def Act.actor : Act → Tid
-  | .init t _ _ _ _ | .release t _ | .alloc t _ _ _ | .freeLocal t _ _ | .collect t _ | .collectPartly t _
+  | .init t _ _ _ _ _ | .release t _ | .alloc t _ _ _ _ | .markInterior t _ _ | .clearInterior t _
+  | .freeLocal t _ _ _ | .collect t _ | .collectPartly t _
   | .moveLocal t _ | .extend t _ _ | .abandon t _ | .map t _ | .unmap t _ | .reclaim t _
   | .unown t _ | .push t _ _ | .use t _ _ | .handoff t _ _ _ | .find t _ | .claim t _
   | .rearm t _ => t
 
 /-- The page a step of the page protocol is about. -/
 def Act.page : Act → PageId
-  | .init _ p _ _ _ | .release _ p | .alloc _ p _ _ | .freeLocal _ p _ | .collect _ p | .collectPartly _ p
+  | .init _ p _ _ _ _ | .release _ p | .alloc _ p _ _ _ | .markInterior _ p _ | .clearInterior _ p
+  | .freeLocal _ p _ _ | .collect _ p | .collectPartly _ p
   | .moveLocal _ p | .extend _ p _ | .abandon _ p | .map _ p | .unmap _ p | .reclaim _ p
   | .unown _ p | .push _ p _ | .use _ p _ | .handoff _ _ p _ | .find _ p | .claim _ p
   | .rearm _ p => p
@@ -336,6 +396,30 @@ def rmwSlices (o : Out) (ord : Ord) (t : Tid) (js : List Nat) : Out :=
 
 def map (o : Out) (f : State → State) : Out := { o with s := f o.s }
 
+/-- An atomic read-modify-write on page `p`'s thread-id word by thread `t`:
+it reads the latest value (as every read-modify-write does) and appends
+`f` of it. The new write is a fresh location that only `t` has seen. -/
+def xappend (o : Out) (t : Tid) (p : PageId) (f : XWord → XWord) : Out :=
+  let n := (o.s.xhist p).length
+  let w := f ((o.s.xhist p).getLast?.getD XWord.default)
+  { o with s := { o.s with
+      xhist := upd o.s.xhist p (o.s.xhist p ++ [w])
+      view := fun u k => if k = .xw p n then decide (u = t) else o.s.view u k
+      msgTf := fun q k => if k = .xw p n then false else o.s.msgTf q k
+      msgBit := fun q k => if k = .xw p n then false else o.s.msgBit q k
+      msgSlice := fun j k => if k = .xw p n then false else o.s.msgSlice j k } }
+
+/-- A write to page `p`'s thread-id word by its owner. -/
+def xwrite (o : Out) (t : Tid) (p : PageId) (f : XWord → XWord) : Out :=
+  let n := (o.s.xhist p).length
+  let o := o.xappend t p f
+  { o with s := { o.s with xown := upd o.s.xown p n } }
+
+/-- A relaxed load of page `p`'s thread-id word by `t` that returns write
+number `k`: `t` now knows of write `k` (later loads cannot go back). -/
+def xread (o : Out) (t : Tid) (p : PageId) (k : Nat) : Out :=
+  { o with s := { o.s with view := upd o.s.view t (upd (o.s.view t) (.xw p k) true) } }
+
 end Out
 
 /-- All locations of page `p`'s memory. -/
@@ -353,21 +437,42 @@ def locs (c : Cfg) (p : PageId) : List Loc := pageLocs c p ++ accLocs c p
 /-- Slices `st .. st+n-1`. -/
 def sliceRange (st n : Nat) : List Nat := List.range' st n
 
+/-- Thread `t` may read write number `k` of page `p`'s thread-id word: it
+exists, and `t` happens after no later write (coherence). -/
+def XReadable (s : State) (t : Tid) (p : PageId) (k : Nat) : Prop :=
+  k < (s.xhist p).length ∧ ∀ j < (s.xhist p).length, s.view t (.xw p j) = true → j ≤ k
+
+instance (s : State) (t : Tid) (p : PageId) (k : Nat) : Decidable (XReadable s t p k) := by
+  unfold XReadable; infer_instance
+
+/-- Write number `k` of page `p`'s thread-id word. -/
+def xat (s : State) (p : PageId) (k : Nat) : XWord := (s.xhist p).getD k XWord.default
+
+/-- The owner a mode records in the thread-id word. -/
+def Mode.owner : Mode → Option Tid
+  | .theap t => some t
+  | _ => none
+
+/-- Whether a mode records the page as abandoned and mapped. -/
+def Mode.isMappedW : Mode → Bool
+  | .mapped | .claimed => true
+  | _ => false
+
 /-- Position just after block `b` in a list (for `collectPartly`). -/
 def afterIdx (b : Nat) (l : List Nat) : Nat := l.idxOf b + 1
 
 /-- One step. `none` when the action is not enabled. The `Bool` is `true`
 when the step races. -/
 def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
-  | .init t p st n bs =>
+  | .init t p st n bs bo =>
     if t < c.threads ∧ s.born p = false ∧ 0 < n ∧ st + n ≤ c.slices ∧ 0 < bs ∧
-        c.blocks * bs ≤ n * c.sliceSize ∧ (sliceRange st n).all (fun j => s.sliceOwner j == none) then
+        bo + c.blocks * bs ≤ n * c.sliceSize ∧ (sliceRange st n).all (fun j => s.sliceOwner j == none) then
       let qs := (sliceRange st n).filterMap s.lastOcc
       let o : Out := ⟨s, false⟩
       let o := o.rmwSlices (ord .pageAlloc) t (sliceRange st n)
       let o := o.checkAll t (qs.flatMap (locs c))
       let o := o.touchAll t (pageLocs c p)
-      some (o.map fun s => { s with
+      let o := o.map fun s => { s with
         page := upd s.page p (Page.empty c.blocks)
         mode := upd s.mode p (.theap t)
         holder := upd s.holder p (some t)
@@ -378,7 +483,13 @@ def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
         bsize := upd s.bsize p bs
         sliceOwner := fun j => if j ∈ sliceRange st n then some p else s.sliceOwner j
         lastOcc := fun j => if j ∈ sliceRange st n then some p else s.lastOcc j
-        prior := upd s.prior p qs })
+        prior := upd s.prior p qs
+        boff := upd s.boff p bo
+        uadj := upd s.uadj p (fun _ => 0)
+        pending := upd s.pending p (fun _ => false)
+        preg := upd s.preg p (min n c.regSlices)
+        pmap := fun j => if j ∈ sliceRange st (min n c.regSlices) then some p else s.pmap j }
+      some (o.xwrite t p (fun _ => ⟨some t, false, false⟩))
     else none
   | .release t p =>
     if s.holder p = some t ∧ (s.mode p = .theap t ∨ s.mode p = .abandoned ∨ s.mode p = .claimed)
@@ -390,24 +501,41 @@ def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
         mode := upd s.mode p .dead
         holder := upd s.holder p none
         anchor := upd s.anchor t (upd (s.anchor t) p none)
-        sliceOwner := fun j => if j ∈ js then none else s.sliceOwner j })
+        sliceOwner := fun j => if j ∈ js then none else s.sliceOwner j
+        pmap := fun j => if j ∈ sliceRange (s.area p).1 (s.preg p) then none else s.pmap j })
     else none
-  | .alloc t p size align =>
-    if s.holder p = some t ∧ size ≤ s.bsize p ∧ align ∣ (s.area p).1 * c.sliceSize ∧
-        align ∣ s.bsize p then
-      match (s.page p).alloc with
-      | some (b, pg) =>
+  | .alloc t p size align adj =>
+    match (s.page p).alloc with
+    | some (b, pg) =>
+      let ptr := (s.area p).1 * c.sliceSize + s.boff p + b * s.bsize p + adj
+      if s.holder p = some t ∧ size + adj ≤ s.bsize p ∧ adj < s.bsize p ∧ align ∣ ptr ∧
+          s.boff p + b * s.bsize p + adj < s.preg p * c.sliceSize then
         let o : Out := (⟨s, false⟩ : Out).touchAll t [.fields p, .blk p b]
         some (o.map fun s => { s with
           page := upd s.page p pg
-          user := upd s.user p (upd (s.user p) b (some t)) })
-      | none => none
+          user := upd s.user p (upd (s.user p) b (some t))
+          uadj := upd s.uadj p (upd (s.uadj p) b adj)
+          pending := upd s.pending p (upd (s.pending p) b (decide (0 < adj))) })
+      else none
+    | none => none
+  | .markInterior t p b =>
+    if s.user p b = some t ∧ s.pending p b = true then
+      let o : Out := (⟨s, false⟩ : Out).check t (.hdr p)
+      let o := o.map fun s => { s with pending := upd s.pending p (upd (s.pending p) b false) }
+      some (o.xappend t p fun w => { w with interior := true })
     else none
-  | .freeLocal t p b =>
-    if s.holder p = some t ∧ s.user p b = some t then
+  | .clearInterior t p =>
+    if s.holder p = some t ∧ (s.page p).used = 0 then
+      let o : Out := (⟨s, false⟩ : Out).check t (.hdr p)
+      some (o.xappend t p fun w => { w with interior := false })
+    else none
+  | .freeLocal t p b k =>
+    if s.holder p = some t ∧ s.user p b = some t ∧ s.pending p b = false ∧
+        XReadable s t p k ∧ (xat s p k).tid = some t then
       match (s.page p).freeLocal b with
       | some pg =>
-        let o : Out := (⟨s, false⟩ : Out).touchAll t [.blk p b, .fields p]
+        let o : Out := (⟨s, false⟩ : Out).xread t p k
+        let o := o.touchAll t [.blk p b, .fields p]
         some (o.map fun s => { s with
           page := upd s.page p pg
           user := upd s.user p (upd (s.user p) b none) })
@@ -448,11 +576,13 @@ def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
   | .abandon t p =>
     if s.holder p = some t ∧ s.mode p = .theap t then
       let o : Out := (⟨s, false⟩ : Out).touch t (.fields p)
-      some (o.map fun s => { s with mode := upd s.mode p .abandoned })
+      let o := o.map fun s => { s with mode := upd s.mode p .abandoned }
+      some (o.xwrite t p fun w => { w with tid := none })
     else none
   | .map t p =>
     if s.holder p = some t ∧ s.mode p = .abandoned then
       let o : Out := (⟨s, false⟩ : Out).touch t (.fields p)
+      let o := o.xwrite t p fun w => { w with mapped := true }
       let o := o.rmwBit (ord .mapSet) t p
       some (o.map fun s => { s with
         mode := upd s.mode p .mapped
@@ -462,16 +592,18 @@ def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
     if s.holder p = some t ∧ s.mode p = .mapped ∧ s.bit p = true then
       let o : Out := (⟨s, false⟩ : Out).rmwBit (ord .unmapClear) t p
       let o := o.touch t (.fields p)
-      some (o.map fun s => { s with
+      let o := o.map fun s => { s with
         mode := upd s.mode p .abandoned
-        bit := upd s.bit p false })
+        bit := upd s.bit p false }
+      some (o.xwrite t p fun w => { w with mapped := false })
     else none
   | .reclaim t p =>
     if s.holder p = some t ∧ (s.mode p = .abandoned ∨ s.mode p = .claimed) then
       let o : Out := (⟨s, false⟩ : Out).touch t (.fields p)
-      some (o.map fun s => { s with
+      let o := o.map fun s => { s with
         mode := upd s.mode p (.theap t)
-        anchor := upd s.anchor t (upd (s.anchor t) p none) })
+        anchor := upd s.anchor t (upd (s.anchor t) p none) }
+      some (o.xwrite t p fun w => { w with tid := some t, mapped := false })
     else none
   | .unown t p =>
     if s.holder p = some t ∧ (s.mode p = .abandoned ∨ s.mode p = .mapped)
@@ -483,7 +615,7 @@ def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
         anchor := upd s.anchor t (upd (s.anchor t) p none) })
     else none
   | .push t p b =>
-    if s.user p b = some t then
+    if s.user p b = some t ∧ s.pending p b = false then
       match (s.page p).pushTF b with
       | some pg =>
         let o : Out := (⟨s, false⟩ : Out).touch t (.blk p b)
@@ -497,11 +629,11 @@ def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
       | none => none
     else none
   | .use t p b =>
-    if s.user p b = some t then
+    if s.user p b = some t ∧ s.pending p b = false then
       some ((⟨s, false⟩ : Out).touch t (.blk p b))
     else none
   | .handoff t u p b =>
-    if s.user p b = some t ∧ u < c.threads then
+    if s.user p b = some t ∧ s.pending p b = false ∧ u < c.threads then
       some ⟨{ s with
         user := upd s.user p (upd (s.user p) b (some u))
         view := upd s.view u ((s.view u).join (s.view t)) }, false⟩

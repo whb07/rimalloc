@@ -6,9 +6,11 @@ import Rimalloc.Proofs.Refine
 
 Pages live on runs of arena slices, chosen when the page is created and
 freed when it is released; a later page of any block size may reuse any of
-them. Block `i` of page `p` sits at `area.start * sliceSize + i * bsize`.
-The contract's view of a state is the set of allocated blocks of live
-pages. Then, from every reachable state, each step of the concurrent model
+them. Block `i` of page `p` sits at `area.start * sliceSize + boff + i *
+bsize`, and the program's pointer for it is `uadj` bytes in (an
+over-aligned allocation). The contract's view of a state is, for each
+allocated block of a live page, the memory from that pointer to the end of
+the block. Then, from every reachable state, each step of the concurrent model
 is exactly one contract step or invisible to the contract:
 
 * `alloc` is a `malloc` that returns a block of the page;
@@ -31,18 +33,23 @@ variable {c : Cfg} {ord : Orders} {s : State} {o : Out}
 
 /-- Block `i` of page `p`, where the state places it. -/
 def blockAt (c : Cfg) (s : State) (p : PageId) (i : Nat) : Alloc :=
-  ⟨(s.area p).1 * c.sliceSize + i * s.bsize p, s.bsize p⟩
+  ⟨(s.area p).1 * c.sliceSize + s.boff p + i * s.bsize p, s.bsize p⟩
+
+/-- What the program was given for block `i`: from the pointer handed out,
+`uadj` bytes into the block, to the end of the block. -/
+def userAt (c : Cfg) (s : State) (p : PageId) (i : Nat) : Alloc :=
+  ⟨(blockAt c s p i).addr + s.uadj p i, s.bsize p - s.uadj p i⟩
 
 /-- The contract's view: allocated blocks of live pages. -/
 def absL (c : Cfg) (s : State) : Heap :=
-  fun x => ∃ p b, s.mode p ≠ .dead ∧ b ∈ (s.page p).allocated ∧ x = blockAt c s p b
+  fun x => ∃ p b, s.mode p ≠ .dead ∧ b ∈ (s.page p).allocated ∧ x = userAt c s p b
 
 /-- What each action is in the contract. -/
 def Linearizes (c : Cfg) (s : State) : Act → State → Prop
-  | .alloc _ p size align, s' =>
-    ∃ b, Spec.Step (absL c s) (.malloc size align (some (blockAt c s p b))) (absL c s')
-  | .freeLocal _ p b, s' => Spec.Step (absL c s) (.free (blockAt c s p b).addr) (absL c s')
-  | .push _ p b, s' => Spec.Step (absL c s) (.free (blockAt c s p b).addr) (absL c s')
+  | .alloc _ p size align _, s' =>
+    ∃ b, Spec.Step (absL c s) (.malloc size align (some (userAt c s' p b))) (absL c s')
+  | .freeLocal _ p b _, s' => Spec.Step (absL c s) (.free (userAt c s p b).addr) (absL c s')
+  | .push _ p b, s' => Spec.Step (absL c s) (.free (userAt c s p b).addr) (absL c s')
   | _, s' => ∀ x, absL c s' x ↔ absL c s x
 
 theorem allocated_lt {p : PageId} {b : Nat} (inv : Inv c s) (nd : s.mode p ≠ .dead)
@@ -55,7 +62,7 @@ theorem blockAt_inSlices (inv : Inv c s) {p : PageId} {i : Nat} (nd : s.mode p �
     (hi : i < c.blocks) :
     (s.area p).1 * c.sliceSize ≤ (blockAt c s p i).addr ∧
     (blockAt c s p i).addr + (blockAt c s p i).size ≤ ((s.area p).1 + (s.area p).2) * c.sliceSize := by
-  obtain ⟨-, -, fit, -, -⟩ := (inv.page p).geom nd
+  obtain ⟨-, -, fit, -⟩ := (inv.page p).geom nd
   have := Nat.mul_le_mul_right (s.bsize p) (show i + 1 ≤ c.blocks from hi)
   simp only [blockAt, Nat.succ_mul, Nat.add_mul] at *
   omega
@@ -84,9 +91,8 @@ theorem block_disjoint (inv : Inv c s) {p q : PageId} {i j : Nat} (hp : s.mode p
     (blockAt c s p i).Disjoint (blockAt c s q j) := by
   by_cases e : p = q
   · subst e
-    obtain ⟨-, pos, -, -, -⟩ := (inv.page p).geom hp
-    have g : Geometry := ⟨(s.area p).1 * c.sliceSize, s.bsize p, pos⟩
-    have := (Geometry.block_disjoint ⟨(s.area p).1 * c.sliceSize, s.bsize p, pos⟩
+    obtain ⟨-, pos, -⟩ := (inv.page p).geom hp
+    have := (Geometry.block_disjoint ⟨(s.area p).1 * c.sliceSize + s.boff p, s.bsize p, pos⟩
       (ne.resolve_left (· rfl)))
     simpa [Geometry.block, blockAt] using this
   · have bi := blockAt_inSlices inv hp hi
@@ -96,76 +102,99 @@ theorem block_disjoint (inv : Inv c s) {p q : PageId} {i j : Nat} (hp : s.mode p
     · have := Nat.mul_le_mul_right c.sliceSize h; omega
     · have := Nat.mul_le_mul_right c.sliceSize h; omega
 
-theorem block_ne (inv : Inv c s) {p q : PageId} {i j : Nat} (hp : s.mode p ≠ .dead)
-    (hq : s.mode q ≠ .dead) (hi : i < c.blocks) (hj : j < c.blocks) (ne : p ≠ q ∨ i ≠ j) :
-    blockAt c s p i ≠ blockAt c s q j := by
-  intro e
-  have d := block_disjoint inv hp hq hi hj ne
-  rw [e] at d
-  obtain ⟨-, pos, -, -, -⟩ := (inv.page q).geom hq
-  simp [Alloc.Disjoint, blockAt] at d
+/-- An allocated block of a live page: in range, and its pointer inside it. -/
+theorem alloc_facts (inv : Inv c s) {p : PageId} {b : Nat} (nd : s.mode p ≠ .dead)
+    (hb : b ∈ (s.page p).allocated) : b < c.blocks ∧ s.uadj p b < s.bsize p :=
+  ⟨allocated_lt inv nd hb, ((inv.page p).adjIn b hb).1⟩
+
+/-- What two different allocated blocks gave the program does not overlap. -/
+theorem user_disjoint (inv : Inv c s) {p q : PageId} {i j : Nat} (hp : s.mode p ≠ .dead)
+    (hq : s.mode q ≠ .dead) (hi : i ∈ (s.page p).allocated) (hj : j ∈ (s.page q).allocated)
+    (ne : p ≠ q ∨ i ≠ j) : (userAt c s p i).Disjoint (userAt c s q j) := by
+  obtain ⟨hi1, hi2⟩ := alloc_facts inv hp hi
+  obtain ⟨hj1, hj2⟩ := alloc_facts inv hq hj
+  have d := block_disjoint inv hp hq hi1 hj1 ne
+  simp only [Alloc.Disjoint, userAt, blockAt] at d ⊢
   omega
+
+theorem user_ne (inv : Inv c s) {p q : PageId} {i j : Nat} (hp : s.mode p ≠ .dead)
+    (hq : s.mode q ≠ .dead) (hi : i ∈ (s.page p).allocated) (hj : j ∈ (s.page q).allocated)
+    (ne : p ≠ q ∨ i ≠ j) : userAt c s p i ≠ userAt c s q j := by
+  intro e
+  have d := user_disjoint inv hp hq hi hj ne
+  rw [e] at d
+  have := (alloc_facts inv hq hj).2
+  simp only [Alloc.Disjoint, userAt] at d
+  omega
+
+/-- Where a live page's blocks are, and where the program's pointers into
+its allocated blocks are, did not change. -/
+def SameGeom (s s' : State) (p : PageId) : Prop :=
+  s'.area p = s.area p ∧ s'.bsize p = s.bsize p ∧ s'.boff p = s.boff p ∧ s'.uadj p = s.uadj p
+
+theorem SameGeom.userAt {s s' : State} {p : PageId} (g : SameGeom s s' p) (i : Nat) :
+    Rimalloc.Proofs.userAt c s' p i = Rimalloc.Proofs.userAt c s p i := by
+  obtain ⟨g1, g2, g3, g4⟩ := g
+  simp [Rimalloc.Proofs.userAt, blockAt, g1, g2, g3, g4]
 
 /-- A step that keeps which blocks are allocated in live pages, and where
 the live pages are, is invisible to the contract. -/
 theorem stutter {s' : State}
     (h : ∀ p b, (s'.mode p ≠ .dead ∧ b ∈ (s'.page p).allocated) ↔
       (s.mode p ≠ .dead ∧ b ∈ (s.page p).allocated))
-    (hg : ∀ p, s.mode p ≠ .dead → s'.area p = s.area p ∧ s'.bsize p = s.bsize p) :
+    (hg : ∀ p, s.mode p ≠ .dead → SameGeom s s' p) :
     ∀ x, absL c s' x ↔ absL c s x := by
   intro x
   simp only [absL]
   constructor
   · rintro ⟨p, b, h1, h2, rfl⟩
     obtain ⟨n1, n2⟩ := (h p b).1 ⟨h1, h2⟩
-    obtain ⟨g1, g2⟩ := hg p n1
-    exact ⟨p, b, n1, n2, by simp [blockAt, g1, g2]⟩
+    exact ⟨p, b, n1, n2, (hg p n1).userAt b⟩
   · rintro ⟨p, b, h1, h2, rfl⟩
-    obtain ⟨g1, g2⟩ := hg p h1
-    exact ⟨p, b, ((h p b).2 ⟨h1, h2⟩).1, ((h p b).2 ⟨h1, h2⟩).2, by simp [blockAt, g1, g2]⟩
+    exact ⟨p, b, ((h p b).2 ⟨h1, h2⟩).1, ((h p b).2 ⟨h1, h2⟩).2, ((hg p h1).userAt b).symm⟩
 
 /-- Removing block `b` of live page `p` from the allocated list is `free`. -/
 theorem free_step (inv : Inv c s) {s' : State} {p : PageId} {b : Nat}
     (nd : s.mode p ≠ .dead) (hb : b ∈ (s.page p).allocated)
     (h : ∀ q i, (s'.mode q ≠ .dead ∧ i ∈ (s'.page q).allocated) ↔
       (s.mode q ≠ .dead ∧ i ∈ (s.page q).allocated ∧ (q ≠ p ∨ i ≠ b)))
-    (hg : ∀ q, s.mode q ≠ .dead → s'.area q = s.area q ∧ s'.bsize q = s.bsize q) :
-    Spec.Step (absL c s) (.free (blockAt c s p b).addr) (absL c s') := by
+    (hg : ∀ q, s.mode q ≠ .dead → SameGeom s s' q) :
+    Spec.Step (absL c s) (.free (userAt c s p b).addr) (absL c s') := by
   refine Spec.Step.free ⟨p, b, nd, hb, rfl⟩ fun x => ?_
-  have hblt := allocated_lt inv nd hb
   simp only [absL]
   constructor
   · rintro ⟨q, i, h1, h2, rfl⟩
     obtain ⟨n1, n2, n3⟩ := (h q i).1 ⟨h1, h2⟩
-    obtain ⟨g1, g2⟩ := hg q n1
-    have e : blockAt c s' q i = blockAt c s q i := by simp [blockAt, g1, g2]
-    rw [e]
-    exact ⟨⟨q, i, n1, n2, rfl⟩, block_ne inv n1 nd (allocated_lt inv n1 n2) hblt n3⟩
+    rw [(hg q n1).userAt i]
+    exact ⟨⟨q, i, n1, n2, rfl⟩, user_ne inv n1 nd n2 hb n3⟩
   · rintro ⟨⟨q, i, h1, h2, rfl⟩, ne⟩
     have : q ≠ p ∨ i ≠ b := by
       by_cases e : q = p
       · subst e; exact Or.inr fun e' => ne (e' ▸ rfl)
       · exact Or.inl e
-    obtain ⟨g1, g2⟩ := hg q h1
     exact ⟨q, i, ((h q i).2 ⟨h1, h2, this⟩).1, ((h q i).2 ⟨h1, h2, this⟩).2,
-      by simp [blockAt, g1, g2]⟩
+      ((hg q h1).userAt i).symm⟩
 
-/-- Only `init` places a page, and only a dead one; live pages stay put. -/
-theorem step_geom (inv : Inv c s) {a : Act} (h : step c ord s a = some o) :
-    ∀ p, s.mode p ≠ .dead → o.s.area p = s.area p ∧ o.s.bsize p = s.bsize p := by
+/-- Only `init` places a page, and only a dead one; live pages stay put.
+Only `alloc` sets where a pointer points into its block. -/
+theorem step_geom (inv : Inv c s) {a : Act} (h : step c ord s a = some o)
+    (hna : ∀ t p size align adj, a ≠ .alloc t p size align adj) :
+    ∀ p, s.mode p ≠ .dead → SameGeom s o.s p := by
   intro p hp
   cases a with
-  | init t q st n bs =>
+  | init t q st n bs bo =>
     simp only [step] at h
     split at h
     · rename_i g; obtain ⟨-, gb, -⟩ := g; cases h
       have : p ≠ q := by intro e; subst e; exact hp ((inv.page p).unborn gb).1
-      step_simp; simp [this]
+      unfold SameGeom; step_simp; simp [this]
     · cases h
+  | alloc t q size align adj => exact absurd rfl (hna t q size align adj)
   | _ =>
     all_goals simp only [step] at h
     all_goals (repeat' split at h)
-    all_goals first | (cases h; done) | (cases h; exact ⟨by step_simp, by step_simp⟩)
+    all_goals first | (cases h; done) |
+      (cases h; exact ⟨by step_simp, by step_simp, by step_simp, by step_simp⟩)
 
 /-- Every step from a state satisfying the invariant is one contract step
 (`alloc`, `freeLocal`, `push`) or invisible to the contract. -/
@@ -173,59 +202,87 @@ theorem linearizes_of_inv (inv : Model.Inv c s) {a : Act}
     (h : step c ord s a = some o) : Linearizes c s a o.s := by
   have hg := step_geom inv h
   cases a with
-  | alloc t p size align =>
+  | alloc t p size align adj =>
     simp only [step] at h
     split at h
-    · rename_i g; obtain ⟨gh, gsz, gal1, gal2⟩ := g
+    · rename_i b pg heq
       split at h
-      · rename_i b pg heq
+      · rename_i g; obtain ⟨gh, gsz, gadj, gal, -⟩ := g
         cases h
         obtain ⟨nd, pinv, pres⟩ := live_of_holder (inv.page p) gh
         obtain ⟨hb, rfl⟩ := Page.alloc_eq heq
         have hblt : b < c.blocks := pres ▸ pinv.free_lt hb
-        obtain ⟨-, pos, -, -, -⟩ := (inv.page p).geom nd
-        have hal : align ∣ (blockAt c s p b).addr :=
-          Nat.dvd_add gal1 (Nat.dvd_trans gal2 (Nat.dvd_mul_left _ _))
-        refine ⟨b, Spec.Step.mallocOk gsz pos hal ?_ ?_⟩
+        have hnb : b ∉ (s.page p).allocated := fun m => pinv.free_not_allocated hb m
+        refine ⟨b, Spec.Step.mallocOk ?_ ?_ ?_ ?_ ?_⟩
+        · simp only [userAt, Out.map_s, Out.touchAll_bsize, Out.touchAll_uadj, upd_apply,
+            ↓reduceIte]; omega
+        · simp only [userAt, Out.map_s, Out.touchAll_bsize, Out.touchAll_uadj, upd_apply,
+            ↓reduceIte]; omega
+        · simpa [userAt, blockAt, Nat.add_assoc] using gal
         · rintro x ⟨q, i, h1, h2, rfl⟩
-          refine block_disjoint inv nd h1 hblt (allocated_lt inv h1 h2) ?_
-          by_cases e : p = q
-          · subst e; exact Or.inr fun e' => pinv.free_not_allocated hb (e' ▸ h2)
-          · exact Or.inl e
+          obtain ⟨hi1, hi2⟩ := alloc_facts inv h1 h2
+          have ne : p ≠ q ∨ b ≠ i := by
+            by_cases e : p = q
+            · subst e; exact Or.inr fun e' => hnb (e' ▸ h2)
+            · exact Or.inl e
+          have d := block_disjoint inv nd h1 hblt hi1 ne
+          simp only [Alloc.Disjoint, userAt, blockAt, Out.map_s, Out.touchAll_bsize,
+            Out.touchAll_uadj, Out.touchAll_area, Out.touchAll_boff, upd_apply, ↓reduceIte] at d ⊢
+          omega
         · intro x
-          simp only [absL, blockAt, Out.map_s, Out.touchAll_page, Out.touchAll_mode,
-            Out.touchAll_area, Out.touchAll_bsize, upd_apply]
+          have eqU : ∀ q i, (q ≠ p ∨ i ≠ b) → userAt c
+              ((⟨s, false⟩ : Out).touchAll t [.fields p, .blk p b]).s q i = userAt c s q i ∧
+              (if q = p then upd (s.uadj p) b adj else s.uadj q) i = s.uadj q i := by
+            intro q i ne
+            refine ⟨by simp [userAt, blockAt], ?_⟩
+            by_cases e : q = p
+            · subst e; simp only [↓reduceIte, upd_apply]
+              rcases ne with ne | ne
+              · exact absurd rfl ne
+              · simp [ne]
+            · simp [e]
+          simp only [absL, userAt, blockAt, Out.map_s, Out.touchAll_page, Out.touchAll_mode,
+            Out.touchAll_area, Out.touchAll_bsize, Out.touchAll_boff, Out.touchAll_uadj,
+            upd_apply]
           constructor
           · rintro ⟨q, i, h1, h2, rfl⟩
             by_cases e : q = p
             · subst e
               simp only [↓reduceIte, List.mem_cons] at h2
               rcases h2 with rfl | h2
-              · exact Or.inr rfl
-              · exact Or.inl ⟨q, i, h1, h2, rfl⟩
-            · simp only [e, ↓reduceIte] at h2 h1; exact Or.inl ⟨q, i, h1, h2, rfl⟩
+              · exact Or.inr (by simp)
+              · have ne : i ≠ b := fun e' => hnb (e' ▸ h2)
+                refine Or.inl ⟨q, i, h1, h2, ?_⟩
+                simp [ne]
+            · simp only [e, ↓reduceIte] at h2 h1; exact Or.inl ⟨q, i, h1, h2, by simp [e]⟩
           · rintro (⟨q, i, h1, h2, rfl⟩ | rfl)
-            · refine ⟨q, i, ?_, ?_, rfl⟩
+            · refine ⟨q, i, ?_, ?_, ?_⟩
               · by_cases e : q = p
                 · subst e; simpa using nd
                 · simpa [e] using h1
               · by_cases e : q = p
                 · subst e; simp [h2]
                 · simp [e, h2]
-            · exact ⟨p, b, by simpa using nd, by simp, rfl⟩
+              · by_cases e : q = p
+                · subst e
+                  have ne : i ≠ b := fun e' => hnb (e' ▸ h2)
+                  simp [ne]
+                · simp [e]
+            · exact ⟨p, b, by simpa using nd, by simp, by simp⟩
       · cases h
     · cases h
-  | freeLocal t p b =>
+  | freeLocal t p b k =>
     simp only [step] at h
     split at h
-    · rename_i g; obtain ⟨gh, gu⟩ := g
+    · rename_i g; obtain ⟨gh, gu, -⟩ := g
       split at h
       · rename_i pg heq
         cases h
         obtain ⟨nd, pinv, pres⟩ := live_of_holder (inv.page p) gh
         obtain ⟨hb, rfl⟩ := Page.freeLocal_eq heq
-        refine free_step inv nd hb (fun q i => ?_) (hg)
-        simp only [Out.map_s, Out.touchAll_page, Out.touchAll_mode, upd_apply]
+        refine free_step inv nd hb (fun q i => ?_) (hg fun _ _ _ _ _ e => by cases e)
+        simp only [Out.map_s, Out.touchAll_page, Out.touchAll_mode, Out.xread_page,
+          Out.xread_mode, upd_apply]
         by_cases e : q = p
         · subst e; simp [pinv.mem_erase_allocated] <;> grind
         · simp [e]
@@ -234,13 +291,13 @@ theorem linearizes_of_inv (inv : Model.Inv c s) {a : Act}
   | push t p b =>
     simp only [step] at h
     split at h
-    · rename_i gu
+    · rename_i g; obtain ⟨gu, -⟩ := g
       split at h
       · rename_i pg heq
         cases h
         obtain ⟨nd, pinv, pres⟩ := live_of_user (inv.page p) gu
         obtain ⟨hb, rfl⟩ := Page.pushTF_eq heq
-        refine free_step inv nd hb (fun q i => ?_) (hg)
+        refine free_step inv nd hb (fun q i => ?_) (hg fun _ _ _ _ _ e => by cases e)
         simp only [Out.map_s, Out.rmwTf_page, Out.rmwTf_mode, Out.touch_page, Out.touch_mode,
           upd_apply]
         by_cases e : q = p
@@ -248,19 +305,21 @@ theorem linearizes_of_inv (inv : Model.Inv c s) {a : Act}
         · simp [e]
       · cases h
     · cases h
-  | init t p st n bs =>
+  | init t p st n bs bo =>
+    replace hg := hg fun _ _ _ _ _ e => by cases e
     simp only [step] at h
     split at h
     · rename_i g; obtain ⟨gt, gb, -⟩ := g; cases h
       have gm := ((inv.page p).unborn gb).1
       refine stutter (fun q i => ?_) hg
       simp only [Out.map_s, Out.touchAll_page, Out.touchAll_mode, Out.checkAll_s,
-        Out.rmwSlices_page, Out.rmwSlices_mode, upd_apply]
+        Out.rmwSlices_page, Out.rmwSlices_mode, xsimp, upd_apply]
       by_cases e : q = p
       · subst e; simp [gm, Page.empty]
       · simp [e]
     · cases h
   | release t p =>
+    replace hg := hg fun _ _ _ _ _ e => by cases e
     simp only [step] at h
     split at h
     · rename_i g; obtain ⟨gh, gm, gu⟩ := g; cases h
@@ -274,6 +333,7 @@ theorem linearizes_of_inv (inv : Model.Inv c s) {a : Act}
       · simp [e]
     · cases h
   | collect t p | collectPartly t p | moveLocal t p | extend t p _ =>
+    replace hg := hg fun _ _ _ _ _ e => by cases e
     simp only [step] at h
     repeat' split at h
     all_goals first
@@ -289,7 +349,8 @@ theorem linearizes_of_inv (inv : Model.Inv c s) {a : Act}
            try simp
          · simp [e])
   | abandon t p | map t p | unmap t p | reclaim t p | unown t p | find t p | claim t p
-    | rearm t p | use t p _ | handoff t _ p _ =>
+    | rearm t p | use t p _ | handoff t _ p _ | markInterior t p _ | clearInterior t p =>
+    replace hg := hg fun _ _ _ _ _ e => by cases e
     simp only [step] at h
     repeat' split at h
     all_goals first
@@ -300,7 +361,7 @@ theorem linearizes_of_inv (inv : Model.Inv c s) {a : Act}
          have c2 := (inv.page q).deadHolder
          simp only [Claiming] at c1
          simp only [Out.map_s, Out.touch_page, Out.touch_mode, Out.rmwBit_page, Out.rmwBit_mode,
-           Out.rmwTf_page, Out.rmwTf_mode, upd_apply]
+           Out.rmwTf_page, Out.rmwTf_mode, Out.check_s, xsimp, upd_apply]
          all_goals by_cases e : q = p
          all_goals first
            | (simp [e]; done)
@@ -317,10 +378,11 @@ only says the *set* of live allocations is well formed; that a block is
 never handed out twice is `linearizes` (a `malloc` must return a block
 disjoint from every live one). -/
 theorem absL_wf_of_inv (inv : Model.Inv c s) : (absL c s).WF := by
-  refine ⟨fun x ⟨p, b, nd, _, e⟩ => e ▸ ((inv.page p).geom nd).2.1,
+  refine ⟨fun x ⟨p, b, nd, hb, e⟩ => ?_,
     fun x y ⟨p, i, h1, h2, ex⟩ ⟨q, j, h3, h4, ey⟩ ne => ?_⟩
+  · subst e; have := (alloc_facts inv nd hb).2; simp only [userAt]; omega
   subst ex ey
-  refine block_disjoint inv h1 h3 (allocated_lt inv h1 h2) (allocated_lt inv h3 h4) ?_
+  refine user_disjoint inv h1 h3 h2 h4 ?_
   by_cases e : p = q
   · subst e; exact Or.inr fun e' => ne (e' ▸ rfl)
   · exact Or.inl e

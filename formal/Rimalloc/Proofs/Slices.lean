@@ -222,7 +222,7 @@ end Arena
 
 /-- **`init` claims its run atomically.** -/
 theorem init_claims {c : Cfg} {ord : Orders} {s : State} {o : Out} {t : Tid} {p : PageId}
-    {st n bs : Nat} (h : step c ord s (.init t p st n bs) = some o) :
+    {st n bs bo : Nat} (h : step c ord s (.init t p st n bs bo) = some o) :
     AStep s.sliceOwner o.s.sliceOwner := by
   simp only [step] at h
   split at h

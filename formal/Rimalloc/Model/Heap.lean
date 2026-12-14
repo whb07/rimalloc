@@ -33,7 +33,11 @@ shows that each part of it is needed:
 * **Nothing else touches the heap while it is deleted.** No thread allocates
   in it, claims its pages or frees its blocks. A thread whose theap was
   freed never touches that theap's pages again.
-* **For destroy, nobody uses its blocks again.**
+* **For destroy, nobody uses its blocks again.** For a delete, every later
+  use of its blocks happens after the delete returns (`delFinish` hands the
+  deleting thread's view to every thread). Without that, a thread that
+  owned one of the heap's pages could read its own, stale id in the page's
+  thread-id word and take the local free path on a page it no longer holds.
 
 While a heap is deleted only the deleting thread acts on its pages, and only
 through the steps of the walk (`allowed`). For a delete, the program may go
@@ -75,7 +79,7 @@ abandoned bitmap or to free an empty page. The program may still use the
 heap's blocks unless the heap is destroyed. -/
 def allowed (s : HState) (a : Act) : Bool :=
   match a with
-  | .init _ _ _ _ _ => false
+  | .init _ _ _ _ _ _ => false
   | .map _ p => !s.os p && allowedHeap s a
   | _ => allowedHeap s a
 where
@@ -102,6 +106,7 @@ def quiescent (c : Cfg) (s : HState) (h : HeapId) : Bool :=
   (List.range c.pages).all fun p =>
     !(s.heapOf p == h && s.mode p != .dead) ||
     (!s.os p && (s.holder p == none || (s.mode p).isTheap) &&
+     (List.range c.blocks).all (fun b => !s.pending p b) &&
      (List.range c.threads).all fun t => !(s.pc t == .claiming p || s.pc t == .rearm p))
 
 /-- `l` is a location of a live page of heap `h`. -/
@@ -114,7 +119,7 @@ inductive HAct
   /-- Thread `t` allocates page `p` for its theap of live heap `h`, from an
   arena or (`os`) straight from the OS, on slices `st .. st+n-1` with blocks
   of `bs` bytes. -/
-  | init (t : Tid) (p : PageId) (h : HeapId) (os : Bool) (st n bs : Nat)
+  | init (t : Tid) (p : PageId) (h : HeapId) (os : Bool) (st n bs bo : Nat)
   /-- `mi_heap_delete` (`destroy = false`) or `mi_heap_destroy` begins, and
   frees the heap's theaps. -/
   | delStart (d : Tid) (h : HeapId) (destroy : Bool)
@@ -143,9 +148,9 @@ def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
     if allowed s a then
       (step c ord s.toState a).map fun o => ⟨s.withCore o.s, o.race⟩
     else none
-  | .init t p h os st n bs =>
+  | .init t p h os st n bs bo =>
     if s.heap h = .live ∧ p < c.pages then
-      (step c ord s.toState (.init t p st n bs)).map fun o =>
+      (step c ord s.toState (.init t p st n bs bo)).map fun o =>
         ⟨{ s.withCore o.s with heapOf := upd s.heapOf p h, os := upd s.os p os }, o.race⟩
     else none
   | .delStart d h destroy =>
@@ -161,7 +166,8 @@ def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
           (s.holder p ≠ some d ∨ s.mode p = .theap d) then
         let o : Out := (⟨s.toState, false⟩ : Out).rmwTf (ord .claim) d p
         let o := match s.mode p with
-          | .theap _ => (o.touch d (.fields p)).map fun s => { s with mode := upd s.mode p .abandoned }
+          | .theap _ => ((o.touch d (.fields p)).map fun s => { s with mode := upd s.mode p .abandoned })
+              |>.xwrite d p fun w => { w with tid := none }
           | _ => o
         some ⟨s.withCore { o.s with holder := upd o.s.holder p (some d) }, o.race⟩
       else none
@@ -181,14 +187,18 @@ def hstep (c : Cfg) (ord : Orders) (s : HState) : HAct → Option HOut
         holder := upd o.s.holder p none
         user := upd o.s.user p (fun _ => none)
         anchor := upd o.s.anchor d (upd (o.s.anchor d) p none)
-        sliceOwner := fun j => if j ∈ js then none else o.s.sliceOwner j }, o.race⟩
+        sliceOwner := fun j => if j ∈ js then none else o.s.sliceOwner j
+        pmap := fun j => if j ∈ sliceRange (s.area p).1 (s.preg p) then none else o.s.pmap j },
+        o.race⟩
     else none
   | .delFinish d h =>
     match s.heap h with
     | .deleting d' _ =>
       if d = d' ∧ ((List.range c.pages).all fun p =>
           !(s.heapOf p == h) || s.mode p == .dead || s.os p) then
-        some ⟨{ s with heap := upd s.heap h .deleted }, false⟩
+        some ⟨{ s with
+          heap := upd s.heap h .deleted
+          view := fun u => (s.view u).join (s.view d) }, false⟩
       else none
     | _ => none
 

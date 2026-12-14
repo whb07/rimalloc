@@ -86,8 +86,12 @@ structure PageInv (c : Cfg) (s : State) (p : PageId) : Prop where
     s.mode p = .dead ∧ s.prior p = [] ∧ ∀ t, ∀ l ∈ locs c p, s.view t l = true
   /-- A live page has a sensible geometry inside the arena. -/
   geom : s.mode p ≠ .dead → s.born p = true ∧ 0 < s.bsize p ∧
-    c.blocks * s.bsize p ≤ (s.area p).2 * c.sliceSize ∧ 0 < (s.area p).2 ∧
-    (s.area p).1 + (s.area p).2 ≤ c.slices
+    s.boff p + c.blocks * s.bsize p ≤ (s.area p).2 * c.sliceSize ∧ 0 < (s.area p).2 ∧
+    (s.area p).1 + (s.area p).2 ≤ c.slices ∧ s.preg p ≤ (s.area p).2
+  /-- The pointer handed out for an allocated block points inside it, and
+  inside the slices the page map registers. -/
+  adjIn : ∀ b, b ∈ (s.page p).allocated → s.uadj p b < s.bsize p ∧
+    s.boff p + b * s.bsize p + s.uadj p b < s.preg p * c.sliceSize
 
 /-- What holds of slice `j` of the arena. A held slice belongs to a live
 page whose run contains it, and every slice of a live page is held by it. A
@@ -102,6 +106,9 @@ structure SliceInv (c : Cfg) (s : State) (j : Nat) : Prop where
   last : ∀ q, s.lastOcc j = some q → s.born q = true
   free : s.sliceOwner j = none → ∀ q, s.lastOcc j = some q →
     s.mode q = .dead ∧ ∀ l ∈ locs c q, s.msgSlice j l = true
+  /-- The page map names exactly the live page whose registered slices
+  hold `j`, or nothing. -/
+  reg : ∀ q, s.pmap j = some q ↔ (s.mode q ≠ .dead ∧ j ∈ sliceRange (s.area q).1 (s.preg q))
 
 /-- The invariant of the whole state. -/
 structure Inv (c : Cfg) (s : State) : Prop where

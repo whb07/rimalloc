@@ -71,8 +71,8 @@ theorem HPageInv.frame {s s' : HState} {q : PageId} (f : Frame s.toState s'.toSt
   · exact h.notClaimed d k hd
 
 theorem allowed_not_init {s : HState} {a : Act} (h : allowed s a = true) :
-    ∀ t p st n bs, a ≠ .init t p st n bs := by
-  rintro t p st n bs rfl; simp [allowed] at h
+    ∀ t p st n bs bo, a ≠ .init t p st n bs bo := by
+  rintro t p st n bs bo rfl; simp [allowed] at h
 
 /-- What a heap being deleted allows: the deleting thread takes pages out of
 the bitmap and frees empty ones, and for a delete the program uses blocks. -/
@@ -147,13 +147,13 @@ theorem quiescent_spec {s : HState} {h : HeapId} (hq : quiescent c s h = true) {
   simp only [hh, hm', beq_self_eq_true, Bool.true_and, Bool.not_true, Bool.false_or,
     Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, ht, List.all_eq_true, List.mem_range,
     Bool.not_eq_true', Bool.or_eq_false_iff] at this
-  refine ⟨this.1.1, this.1.2, fun t hlt hc => ?_⟩
+  refine ⟨this.1.1.1, this.1.1.2, fun t hlt hc => ?_⟩
   have := this.2 t hlt
   rcases hc with hc | hc <;> simp_all
 
 theorem hstep_init (hs : Sufficient ord) {s : HState} {o : HOut} (inv : HInv c s)
-    {t : Tid} {p : PageId} {hh : HeapId} {os : Bool} {st n bs : Nat}
-    (h : hstep c ord s (.init t p hh os st n bs) = some o) : o.race = false ∧ HInv c o.s := by
+    {t : Tid} {p : PageId} {hh : HeapId} {os : Bool} {st n bs bo : Nat}
+    (h : hstep c ord s (.init t p hh os st n bs bo) = some o) : o.race = false ∧ HInv c o.s := by
   simp only [hstep] at h
   split at h
   · rename_i g; obtain ⟨g1, g2⟩ := g
@@ -185,7 +185,7 @@ theorem hstep_delStart {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {h : H
       constructor <;> (intros; try (cases (‹Loc›))) <;> (try simp_all [upd_apply, ite_app]) <;> grind
     refine ⟨rfl, ⟨⟨fun q => (fr q).pageInv (inv.core.page q),
       fun j => ⟨(inv.core.slice j).owner, (inv.core.slice j).cover, (inv.core.slice j).last,
-        (inv.core.slice j).free⟩, fun t p => ?_⟩,
+        (inv.core.slice j).free, (inv.core.slice j).reg⟩, fun t p => ?_⟩,
       fun q => ?_, fun h' d' k' hd => ?_, ?_⟩⟩
     · simp only [upd_apply]; split <;> simp_all [inv.core.ownAcc]
     · by_cases e : s.heapOf q = h
@@ -263,7 +263,7 @@ theorem HInv.of_page_step {s s' : HState} (p : PageId) (inv : HInv c s)
 set_option hygiene false in
 macro "hslices_tac" : tactic => `(tactic| (
   intro j
-  refine slices_generic inv.core ?_ ?_ ?_ ?_ ?_ ?_ j
+  refine slices_generic inv.core ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ j
   all_goals (try simp only [HState.withCore_toState, HState.withCore_heapOf, HState.withCore_heap,
     HState.withCore_os])
   all_goals (try intros)
@@ -350,7 +350,9 @@ theorem slices_destroy (hs : Sufficient ord) {s : HState} (inv : HInv c s) {d : 
         holder := upd o.s.holder p none
         user := upd o.s.user p (fun _ => none)
         anchor := upd o.s.anchor d (upd (o.s.anchor d) p none)
-        sliceOwner := fun j => if j ∈ js then none else o.s.sliceOwner j }).toState j := by
+        sliceOwner := fun j => if j ∈ js then none else o.s.sliceOwner j
+        pmap := fun j => if j ∈ sliceRange (s.area p).1 (s.preg p) then none else o.s.pmap j
+        }).toState j := by
   have hR : (ord .pageFree).rel = true := hs.rel rfl
   intro js o o'
   have nd : s.mode p ≠ .dead := by rw [gm]; simp
@@ -365,8 +367,11 @@ theorem slices_destroy (hs : Sufficient ord) {s : HState} (inv : HInv c s) {d : 
     · exact Or.inl rfl
     · exact Or.inr (Or.inr (hq.freshBlk d true hst nd b hb (Or.inr rfl)))
     · exact Or.inr (Or.inr (hq.freshAcc d true hst nd u hu))
-  refine ⟨fun q hq' => ?_, fun q hq' hj => ?_, fun q hq' => ?_, fun hf q hq' => ?_⟩ <;>
-    simp only [HState.withCore_toState, o', o] at * <;> step_simp_all
+  refine ⟨fun q hq' => ?_, fun q hq' hj => ?_, fun q hq' => ?_, fun hf q hq' => ?_, fun q => ?_⟩
+  rotate_left 4
+  · have := reg_release inv.core nd j q
+    simp only [HState.withCore_toState, o', o]; step_simp; simpa [upd_apply] using this
+  all_goals simp only [HState.withCore_toState, o', o] at * <;> step_simp_all
   · split at hq'
     · cases hq'
     · rename_i hj
@@ -435,7 +440,20 @@ theorem hstep_delFinish {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {h : 
       have h0 := (inv.deleting _ _ _ hdel).1
       simp only [List.all_eq_true, List.mem_range, Bool.or_eq_true, Bool.not_eq_true',
         beq_eq_false_iff_ne, ne_eq, beq_iff_eq] at gall
-      refine ⟨rfl, ⟨inv.core, fun q => ?_, fun h' d' k' hd => ?_, ?_⟩⟩
+      -- every thread now has seen what the deleting thread has seen
+      have fr : ∀ q, Frame s.toState { s with
+          heap := upd s.heap h .deleted
+          view := fun u => (s.view u).join (s.view d) }.toState q := by
+        intro q
+        constructor <;> intros <;> simp_all [View.join_apply]
+      have core : Inv c { s with
+          heap := upd s.heap h .deleted
+          view := fun u => (s.view u).join (s.view d) }.toState :=
+        ⟨fun q => (fr q).pageInv (inv.core.page q),
+          fun j => ⟨(inv.core.slice j).owner, (inv.core.slice j).cover, (inv.core.slice j).last,
+            (inv.core.slice j).free, (inv.core.slice j).reg⟩,
+          fun t p => by simp [View.join_apply, inv.core.ownAcc]⟩
+      refine ⟨rfl, ⟨core, fun q => ?_, fun h' d' k' hd => ?_, ?_⟩⟩
       · have hq := inv.page q
         by_cases e : s.heapOf q = h
         · have dead : s.mode q = .dead := by
@@ -452,9 +470,7 @@ theorem hstep_delFinish {s : HState} {o : HOut} (inv : HInv c s) {d : Tid} {h : 
             fun _ _ _ _ hm => absurd dead hm, fun _ _ _ hm => absurd dead hm,
             fun _ _ _ hm => absurd dead hm, fun _ _ _ hm => absurd dead hm,
             fun _ _ _ hm => absurd dead hm, fun _ _ hd => by simp [e] at hd⟩
-        · have f : Frame s.toState { s with heap := upd s.heap h .deleted }.toState q := by
-            constructor <;> intros <;> simp_all
-          exact HPageInv.frame f rfl (by simp [e]) rfl hq
+        · exact HPageInv.frame (fr q) rfl (by simp [e]) rfl hq
       · simp only [upd_apply] at hd
         split at hd
         · cases hd
@@ -601,7 +617,7 @@ variable {c : Cfg} {ord : Orders}
 def HLinearizes (c : Cfg) (s : HState) : HAct → HState → Prop
   | .core a, s' => Linearizes c s.toState a s'.toState
   | .delDestroy _ p, s' =>
-    Spec.Step (absL c s.toState) (.freeMany ((s.page p).allocated.map (blockAt c s.toState p)))
+    Spec.Step (absL c s.toState) (.freeMany ((s.page p).allocated.map (userAt c s.toState p)))
       (absL c s'.toState)
   | _, s' => ∀ x, absL c s'.toState x ↔ absL c s.toState x
 
@@ -619,11 +635,11 @@ theorem hlinearizes (hs : Sufficient ord) {s : HState} (hr : HReachable c ord s)
     · obtain ⟨o', ho', rfl⟩ := Option.map_eq_some_iff.1 h
       exact linearizes_of_inv inv.core ho'
     · cases h
-  | init t p hh os st n bs =>
+  | init t p hh os st n bs bo =>
     simp only [hstep] at h
     split at h
     · obtain ⟨o', ho', rfl⟩ := Option.map_eq_some_iff.1 h
-      exact linearizes_of_inv (a := .init t p st n bs) inv.core ho'
+      exact linearizes_of_inv (a := .init t p st n bs bo) inv.core ho'
     · cases h
   | delStart d hh k =>
     simp only [hstep] at h
@@ -648,8 +664,8 @@ theorem hlinearizes (hs : Sufficient ord) {s : HState} (hr : HReachable c ord s)
          refine stutter (fun q i => ?_) (fun q _ =>
            ⟨by simp only [HState.withCore_toState]; (try step_simp),
             by simp only [HState.withCore_toState]; (try step_simp)⟩)
-         simp only [HState.withCore_toState, Out.map_s, Out.touch_page, Out.touch_mode,
-           Out.rmwTf_page, Out.rmwTf_mode, upd_apply]
+         simp only [HState.withCore_toState]
+         step_simp
          all_goals by_cases e : q = p
          all_goals first
            | (simp [e]; done)
@@ -663,17 +679,17 @@ theorem hlinearizes (hs : Sufficient ord) {s : HState} (hr : HReachable c ord s)
       refine Spec.Step.freeMany (fun a ha => ?_) fun x => ?_
       · obtain ⟨b, hb, rfl⟩ := List.mem_map.1 ha
         exact ⟨p, b, nd, hb, rfl⟩
-      · simp only [absL, blockAt, HState.withCore_toState, Out.rmwSlices_page,
+      · simp only [absL, userAt, blockAt, HState.withCore_toState, Out.rmwSlices_page,
           Out.rmwSlices_mode, Out.touchAll_page, Out.touchAll_mode, Out.rmwSlices_area,
-          Out.rmwSlices_bsize, Out.touchAll_area, Out.touchAll_bsize, upd_apply, List.mem_map]
+          Out.rmwSlices_bsize, Out.touchAll_area, Out.touchAll_bsize, xsimp, upd_apply,
+          List.mem_map]
         constructor
         · rintro ⟨q, i, h1, h2, rfl⟩
           have e : q ≠ p := by intro e; subst e; simp at h1
           simp only [e, ↓reduceIte] at h1 h2
           refine ⟨⟨q, i, h1, h2, rfl⟩, ?_⟩
           rintro ⟨j, hj, he⟩
-          exact block_ne inv.core nd h1 (allocated_lt inv.core nd hj) (allocated_lt inv.core h1 h2)
-            (Or.inl (Ne.symm e)) he
+          exact user_ne inv.core nd h1 hj h2 (Or.inl (Ne.symm e)) (by simpa [userAt, blockAt] using he)
         · rintro ⟨⟨q, i, h1, h2, rfl⟩, hn⟩
           have e : q ≠ p := by
             intro e; subst e; exact hn ⟨i, h2, rfl⟩

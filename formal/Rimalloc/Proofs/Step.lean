@@ -1,4 +1,5 @@
 import Rimalloc.Model.Invariant
+import Rimalloc.Proofs.SimpAttr
 
 /-!
 # What each piece of a step does
@@ -157,6 +158,12 @@ structure Frame (s s' : State) (q : PageId) : Prop where
   prior : s'.prior q = s.prior q
   msgSlice : ∀ j l, l.page = q → s.msgSlice j l = true → s'.msgSlice j l = true
   view : ∀ t l, l.page = q → s.view t l = true → s'.view t l = true
+  boff : s'.boff q = s.boff q
+  uadj : s'.uadj q = s.uadj q
+  preg : s'.preg q = s.preg q
+  xhist : s'.xhist q = s.xhist q
+  xown : s'.xown q = s.xown q
+  pending : s'.pending q = s.pending q
 
 theorem Frame.claimingP {s s' : State} {q : PageId} (f : Frame s s' q) (t : Tid) :
     Claiming s' t q ↔ Claiming s t q := by
@@ -229,8 +236,9 @@ theorem Frame.pageInv {c : Cfg} {s s' : State} {q : PageId} (f : Frame s s' q)
     obtain ⟨h1, h2, h3⟩ := h.unborn hb
     exact ⟨h1, f.prior ▸ h2, fun t l hl => f.view _ _ (mem_pageLocs hl) (h3 t l hl)⟩
   · intro hd
-    rw [f.born, f.bsize, f.area]
+    rw [f.born, f.bsize, f.area, f.boff, f.preg]
     exact h.geom hd
+  · rw [f.uadj, f.bsize, f.boff, f.preg]; exact h.adjIn
 
 
 /-! ## Atomic read-modify-writes -/
@@ -476,6 +484,177 @@ theorem rmwBit_fields :
   (o.rmwBit_fields ord t p).2.2.2.2.1
 @[simp] theorem rmwBit_prior : (o.rmwBit ord t p).s.prior = o.s.prior :=
   (o.rmwBit_fields ord t p).2.2.2.2.2
+
+
+@[simp, xsimp] theorem touch_xhist : (o.touch t l).s.xhist = o.s.xhist := rfl
+@[simp, xsimp] theorem touchAll_xhist : (o.touchAll t ls).s.xhist = o.s.xhist :=
+  touchAll_field o t ls (·.xhist) fun _ _ => rfl
+@[simp, xsimp] theorem touch_boff : (o.touch t l).s.boff = o.s.boff := rfl
+@[simp, xsimp] theorem touchAll_boff : (o.touchAll t ls).s.boff = o.s.boff :=
+  touchAll_field o t ls (·.boff) fun _ _ => rfl
+@[simp, xsimp] theorem touch_uadj : (o.touch t l).s.uadj = o.s.uadj := rfl
+@[simp, xsimp] theorem touchAll_uadj : (o.touchAll t ls).s.uadj = o.s.uadj :=
+  touchAll_field o t ls (·.uadj) fun _ _ => rfl
+@[simp, xsimp] theorem touch_pending : (o.touch t l).s.pending = o.s.pending := rfl
+@[simp, xsimp] theorem touchAll_pending : (o.touchAll t ls).s.pending = o.s.pending :=
+  touchAll_field o t ls (·.pending) fun _ _ => rfl
+@[simp, xsimp] theorem touch_pmap : (o.touch t l).s.pmap = o.s.pmap := rfl
+@[simp, xsimp] theorem touchAll_pmap : (o.touchAll t ls).s.pmap = o.s.pmap :=
+  touchAll_field o t ls (·.pmap) fun _ _ => rfl
+@[simp, xsimp] theorem touch_preg : (o.touch t l).s.preg = o.s.preg := rfl
+@[simp, xsimp] theorem touchAll_preg : (o.touchAll t ls).s.preg = o.s.preg :=
+  touchAll_field o t ls (·.preg) fun _ _ => rfl
+
+variable (p : PageId)
+
+theorem rmw_new_fields :
+    ((o.rmwTf ord t p).s.xhist = o.s.xhist ∧ (o.rmwTf ord t p).s.boff = o.s.boff ∧
+      (o.rmwTf ord t p).s.uadj = o.s.uadj ∧ (o.rmwTf ord t p).s.pending = o.s.pending ∧
+      (o.rmwTf ord t p).s.pmap = o.s.pmap ∧ (o.rmwTf ord t p).s.preg = o.s.preg) ∧
+    ((o.rmwBit ord t p).s.xhist = o.s.xhist ∧ (o.rmwBit ord t p).s.boff = o.s.boff ∧
+      (o.rmwBit ord t p).s.uadj = o.s.uadj ∧ (o.rmwBit ord t p).s.pending = o.s.pending ∧
+      (o.rmwBit ord t p).s.pmap = o.s.pmap ∧ (o.rmwBit ord t p).s.preg = o.s.preg) := by
+  obtain ⟨a, r⟩ := ord
+  cases a <;> cases r <;> exact ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+
+@[simp, xsimp] theorem rmwTf_xhist : (o.rmwTf ord t p).s.xhist = o.s.xhist := (o.rmw_new_fields ord t p).1.1
+@[simp, xsimp] theorem rmwBit_xhist : (o.rmwBit ord t p).s.xhist = o.s.xhist := (o.rmw_new_fields ord t p).2.1
+@[simp, xsimp] theorem rmwTf_boff : (o.rmwTf ord t p).s.boff = o.s.boff := (o.rmw_new_fields ord t p).1.2.1
+@[simp, xsimp] theorem rmwBit_boff : (o.rmwBit ord t p).s.boff = o.s.boff := (o.rmw_new_fields ord t p).2.2.1
+@[simp, xsimp] theorem rmwTf_uadj : (o.rmwTf ord t p).s.uadj = o.s.uadj := (o.rmw_new_fields ord t p).1.2.2.1
+@[simp, xsimp] theorem rmwBit_uadj : (o.rmwBit ord t p).s.uadj = o.s.uadj := (o.rmw_new_fields ord t p).2.2.2.1
+@[simp, xsimp] theorem rmwTf_pending : (o.rmwTf ord t p).s.pending = o.s.pending := (o.rmw_new_fields ord t p).1.2.2.2.1
+@[simp, xsimp] theorem rmwBit_pending : (o.rmwBit ord t p).s.pending = o.s.pending := (o.rmw_new_fields ord t p).2.2.2.2.1
+@[simp, xsimp] theorem rmwTf_pmap : (o.rmwTf ord t p).s.pmap = o.s.pmap := (o.rmw_new_fields ord t p).1.2.2.2.2.1
+@[simp, xsimp] theorem rmwBit_pmap : (o.rmwBit ord t p).s.pmap = o.s.pmap := (o.rmw_new_fields ord t p).2.2.2.2.2.1
+@[simp, xsimp] theorem rmwTf_preg : (o.rmwTf ord t p).s.preg = o.s.preg := (o.rmw_new_fields ord t p).1.2.2.2.2.2
+@[simp, xsimp] theorem rmwBit_preg : (o.rmwBit ord t p).s.preg = o.s.preg := (o.rmw_new_fields ord t p).2.2.2.2.2.2
+
+theorem rmwSlices_new_fields (js : List Nat) :
+    (o.rmwSlices ord t js).s.xhist = o.s.xhist ∧ (o.rmwSlices ord t js).s.boff = o.s.boff ∧
+    (o.rmwSlices ord t js).s.uadj = o.s.uadj ∧ (o.rmwSlices ord t js).s.pending = o.s.pending ∧
+    (o.rmwSlices ord t js).s.pmap = o.s.pmap ∧ (o.rmwSlices ord t js).s.preg = o.s.preg := by
+  obtain ⟨a, r⟩ := ord
+  cases a <;> cases r <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+@[simp, xsimp] theorem rmwSlices_xhist (js : List Nat) : (o.rmwSlices ord t js).s.xhist = o.s.xhist :=
+  (o.rmwSlices_new_fields ord t js).1
+@[simp, xsimp] theorem rmwSlices_boff (js : List Nat) : (o.rmwSlices ord t js).s.boff = o.s.boff :=
+  (o.rmwSlices_new_fields ord t js).2.1
+@[simp, xsimp] theorem rmwSlices_uadj (js : List Nat) : (o.rmwSlices ord t js).s.uadj = o.s.uadj :=
+  (o.rmwSlices_new_fields ord t js).2.2.1
+@[simp, xsimp] theorem rmwSlices_pending (js : List Nat) : (o.rmwSlices ord t js).s.pending = o.s.pending :=
+  (o.rmwSlices_new_fields ord t js).2.2.2.1
+@[simp, xsimp] theorem rmwSlices_pmap (js : List Nat) : (o.rmwSlices ord t js).s.pmap = o.s.pmap :=
+  (o.rmwSlices_new_fields ord t js).2.2.2.2.1
+@[simp, xsimp] theorem rmwSlices_preg (js : List Nat) : (o.rmwSlices ord t js).s.preg = o.s.preg :=
+  (o.rmwSlices_new_fields ord t js).2.2.2.2.2
+
+/-! ### The thread-id word -/
+
+variable (f : XWord → XWord) (k : Nat)
+
+@[simp, xsimp] theorem xappend_race : (o.xappend t p f).race = o.race := rfl
+@[simp, xsimp] theorem xappend_xhist : (o.xappend t p f).s.xhist =
+    upd o.s.xhist p (o.s.xhist p ++ [f ((o.s.xhist p).getLast?.getD XWord.default)]) := rfl
+@[simp, xsimp] theorem xappend_view (u : Tid) (k' : Loc) : (o.xappend t p f).s.view u k' =
+    if k' = .xw p (o.s.xhist p).length then decide (u = t) else o.s.view u k' := rfl
+@[simp, xsimp] theorem xappend_msgTf (q : PageId) (k' : Loc) : (o.xappend t p f).s.msgTf q k' =
+    if k' = .xw p (o.s.xhist p).length then false else o.s.msgTf q k' := rfl
+@[simp, xsimp] theorem xappend_msgBit (q : PageId) (k' : Loc) : (o.xappend t p f).s.msgBit q k' =
+    if k' = .xw p (o.s.xhist p).length then false else o.s.msgBit q k' := rfl
+@[simp, xsimp] theorem xappend_msgSlice (j : Nat) (k' : Loc) : (o.xappend t p f).s.msgSlice j k' =
+    if k' = .xw p (o.s.xhist p).length then false else o.s.msgSlice j k' := rfl
+@[simp, xsimp] theorem xappend_page : (o.xappend t p f).s.page = o.s.page := rfl
+@[simp, xsimp] theorem xappend_mode : (o.xappend t p f).s.mode = o.s.mode := rfl
+@[simp, xsimp] theorem xappend_holder : (o.xappend t p f).s.holder = o.s.holder := rfl
+@[simp, xsimp] theorem xappend_bit : (o.xappend t p f).s.bit = o.s.bit := rfl
+@[simp, xsimp] theorem xappend_pc : (o.xappend t p f).s.pc = o.s.pc := rfl
+@[simp, xsimp] theorem xappend_anchor : (o.xappend t p f).s.anchor = o.s.anchor := rfl
+@[simp, xsimp] theorem xappend_user : (o.xappend t p f).s.user = o.s.user := rfl
+@[simp, xsimp] theorem xappend_born : (o.xappend t p f).s.born = o.s.born := rfl
+@[simp, xsimp] theorem xappend_area : (o.xappend t p f).s.area = o.s.area := rfl
+@[simp, xsimp] theorem xappend_bsize : (o.xappend t p f).s.bsize = o.s.bsize := rfl
+@[simp, xsimp] theorem xappend_sliceOwner : (o.xappend t p f).s.sliceOwner = o.s.sliceOwner := rfl
+@[simp, xsimp] theorem xappend_lastOcc : (o.xappend t p f).s.lastOcc = o.s.lastOcc := rfl
+@[simp, xsimp] theorem xappend_prior : (o.xappend t p f).s.prior = o.s.prior := rfl
+@[simp, xsimp] theorem xappend_boff : (o.xappend t p f).s.boff = o.s.boff := rfl
+@[simp, xsimp] theorem xappend_uadj : (o.xappend t p f).s.uadj = o.s.uadj := rfl
+@[simp, xsimp] theorem xappend_pending : (o.xappend t p f).s.pending = o.s.pending := rfl
+@[simp, xsimp] theorem xappend_pmap : (o.xappend t p f).s.pmap = o.s.pmap := rfl
+@[simp, xsimp] theorem xappend_preg : (o.xappend t p f).s.preg = o.s.preg := rfl
+
+@[simp, xsimp] theorem xread_race : (o.xread t p k).race = o.race := rfl
+@[simp, xsimp] theorem xread_view (u : Tid) (k' : Loc) : (o.xread t p k).s.view u k' =
+    if u = t ∧ k' = .xw p k then true else o.s.view u k' := by
+  simp only [xread, upd_apply]; split <;> split <;> simp_all
+@[simp, xsimp] theorem xread_page : (o.xread t p k).s.page = o.s.page := rfl
+@[simp, xsimp] theorem xread_mode : (o.xread t p k).s.mode = o.s.mode := rfl
+@[simp, xsimp] theorem xread_holder : (o.xread t p k).s.holder = o.s.holder := rfl
+@[simp, xsimp] theorem xread_bit : (o.xread t p k).s.bit = o.s.bit := rfl
+@[simp, xsimp] theorem xread_pc : (o.xread t p k).s.pc = o.s.pc := rfl
+@[simp, xsimp] theorem xread_anchor : (o.xread t p k).s.anchor = o.s.anchor := rfl
+@[simp, xsimp] theorem xread_user : (o.xread t p k).s.user = o.s.user := rfl
+@[simp, xsimp] theorem xread_born : (o.xread t p k).s.born = o.s.born := rfl
+@[simp, xsimp] theorem xread_area : (o.xread t p k).s.area = o.s.area := rfl
+@[simp, xsimp] theorem xread_bsize : (o.xread t p k).s.bsize = o.s.bsize := rfl
+@[simp, xsimp] theorem xread_sliceOwner : (o.xread t p k).s.sliceOwner = o.s.sliceOwner := rfl
+@[simp, xsimp] theorem xread_lastOcc : (o.xread t p k).s.lastOcc = o.s.lastOcc := rfl
+@[simp, xsimp] theorem xread_prior : (o.xread t p k).s.prior = o.s.prior := rfl
+@[simp, xsimp] theorem xread_boff : (o.xread t p k).s.boff = o.s.boff := rfl
+@[simp, xsimp] theorem xread_uadj : (o.xread t p k).s.uadj = o.s.uadj := rfl
+@[simp, xsimp] theorem xread_pending : (o.xread t p k).s.pending = o.s.pending := rfl
+@[simp, xsimp] theorem xread_pmap : (o.xread t p k).s.pmap = o.s.pmap := rfl
+@[simp, xsimp] theorem xread_preg : (o.xread t p k).s.preg = o.s.preg := rfl
+@[simp, xsimp] theorem xread_xhist : (o.xread t p k).s.xhist = o.s.xhist := rfl
+@[simp, xsimp] theorem xread_msgTf : (o.xread t p k).s.msgTf = o.s.msgTf := rfl
+@[simp, xsimp] theorem xread_msgBit : (o.xread t p k).s.msgBit = o.s.msgBit := rfl
+@[simp, xsimp] theorem xread_msgSlice : (o.xread t p k).s.msgSlice = o.s.msgSlice := rfl
+
+
+@[simp, xsimp] theorem touch_xown : (o.touch t l).s.xown = o.s.xown := rfl
+@[simp, xsimp] theorem touchAll_xown : (o.touchAll t ls).s.xown = o.s.xown :=
+  touchAll_field o t ls (·.xown) fun _ _ => rfl
+@[simp, xsimp] theorem rmwTf_xown : (o.rmwTf ord t p).s.xown = o.s.xown := by
+  obtain ⟨a, r⟩ := ord; cases a <;> cases r <;> rfl
+@[simp, xsimp] theorem rmwBit_xown : (o.rmwBit ord t p).s.xown = o.s.xown := by
+  obtain ⟨a, r⟩ := ord; cases a <;> cases r <;> rfl
+@[simp, xsimp] theorem rmwSlices_xown (js : List Nat) : (o.rmwSlices ord t js).s.xown = o.s.xown := by
+  obtain ⟨a, r⟩ := ord; cases a <;> cases r <;> rfl
+@[simp, xsimp] theorem xappend_xown : (o.xappend t p f).s.xown = o.s.xown := rfl
+@[simp, xsimp] theorem xread_xown : (o.xread t p k).s.xown = o.s.xown := rfl
+@[simp] theorem checkAll_xown' : (o.checkAll t ls).s.xown = o.s.xown := by simp
+
+theorem xwrite_eq : o.xwrite t p f =
+    { o.xappend t p f with s := { (o.xappend t p f).s with
+        xown := upd o.s.xown p (o.s.xhist p).length } } := rfl
+
+
+@[simp, xsimp] theorem xwrite_race : (o.xwrite t p f).race = o.race := rfl
+@[simp, xsimp] theorem xwrite_view : (o.xwrite t p f).s.view = (o.xappend t p f).s.view := rfl
+@[simp, xsimp] theorem xwrite_msgTf : (o.xwrite t p f).s.msgTf = (o.xappend t p f).s.msgTf := rfl
+@[simp, xsimp] theorem xwrite_msgBit : (o.xwrite t p f).s.msgBit = (o.xappend t p f).s.msgBit := rfl
+@[simp, xsimp] theorem xwrite_msgSlice : (o.xwrite t p f).s.msgSlice = (o.xappend t p f).s.msgSlice := rfl
+@[simp, xsimp] theorem xwrite_page : (o.xwrite t p f).s.page = (o.xappend t p f).s.page := rfl
+@[simp, xsimp] theorem xwrite_mode : (o.xwrite t p f).s.mode = (o.xappend t p f).s.mode := rfl
+@[simp, xsimp] theorem xwrite_holder : (o.xwrite t p f).s.holder = (o.xappend t p f).s.holder := rfl
+@[simp, xsimp] theorem xwrite_bit : (o.xwrite t p f).s.bit = (o.xappend t p f).s.bit := rfl
+@[simp, xsimp] theorem xwrite_pc : (o.xwrite t p f).s.pc = (o.xappend t p f).s.pc := rfl
+@[simp, xsimp] theorem xwrite_anchor : (o.xwrite t p f).s.anchor = (o.xappend t p f).s.anchor := rfl
+@[simp, xsimp] theorem xwrite_user : (o.xwrite t p f).s.user = (o.xappend t p f).s.user := rfl
+@[simp, xsimp] theorem xwrite_born : (o.xwrite t p f).s.born = (o.xappend t p f).s.born := rfl
+@[simp, xsimp] theorem xwrite_area : (o.xwrite t p f).s.area = (o.xappend t p f).s.area := rfl
+@[simp, xsimp] theorem xwrite_bsize : (o.xwrite t p f).s.bsize = (o.xappend t p f).s.bsize := rfl
+@[simp, xsimp] theorem xwrite_sliceOwner : (o.xwrite t p f).s.sliceOwner = (o.xappend t p f).s.sliceOwner := rfl
+@[simp, xsimp] theorem xwrite_lastOcc : (o.xwrite t p f).s.lastOcc = (o.xappend t p f).s.lastOcc := rfl
+@[simp, xsimp] theorem xwrite_prior : (o.xwrite t p f).s.prior = (o.xappend t p f).s.prior := rfl
+@[simp, xsimp] theorem xwrite_boff : (o.xwrite t p f).s.boff = (o.xappend t p f).s.boff := rfl
+@[simp, xsimp] theorem xwrite_uadj : (o.xwrite t p f).s.uadj = (o.xappend t p f).s.uadj := rfl
+@[simp, xsimp] theorem xwrite_pending : (o.xwrite t p f).s.pending = (o.xappend t p f).s.pending := rfl
+@[simp, xsimp] theorem xwrite_pmap : (o.xwrite t p f).s.pmap = (o.xappend t p f).s.pmap := rfl
+@[simp, xsimp] theorem xwrite_preg : (o.xwrite t p f).s.preg = (o.xappend t p f).s.preg := rfl
+@[simp, xsimp] theorem xwrite_xhist : (o.xwrite t p f).s.xhist = (o.xappend t p f).s.xhist := rfl
+@[simp, xsimp] theorem xwrite_xown : (o.xwrite t p f).s.xown = upd o.s.xown p (o.s.xhist p).length := rfl
 
 end Out
 

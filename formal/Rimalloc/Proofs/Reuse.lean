@@ -142,6 +142,52 @@ theorem closed_handoff {s' : State} (hc : AllClosed c s) (u t : Tid)
 theorem closed_check (o : Out) (t : Tid) (l : Loc) (hc : AllClosed c o.s) :
     AllClosed c (o.check t l).s := hc
 
+/-- The thread-id word's locations are not page memory. -/
+theorem locs_not_xw {p q : PageId} {k : Nat} : Loc.xw q k ∉ locs c p := by
+  simp [locs, pageLocs, accLocs]
+
+theorem priorLocs_not_xw {s : State} {p q : PageId} {k : Nat} : Loc.xw q k ∉ priorLocs c s p := by
+  simp only [priorLocs, List.mem_flatMap, not_exists, not_and]
+  intro r _ h; exact locs_not_xw h
+
+/-- A view that changed only at locations of thread-id words stays closed. -/
+theorem Closed.congr {s s' : State} {v v' : View} (hp : s'.prior = s.prior)
+    (hv : ∀ l, (∀ q k, l ≠ .xw q k) → v' l = v l) (h : Closed c s v) : Closed c s' v' := by
+  intro p l hl hv' l' hl'
+  have nx : ∀ {l}, l ∈ locs c p ∨ l ∈ priorLocs c s p → ∀ q k, l ≠ .xw q k := by
+    rintro l (m | m) q k rfl
+    · exact locs_not_xw m
+    · exact priorLocs_not_xw m
+  have e : priorLocs c s' p = priorLocs c s p := by simp only [priorLocs, hp]
+  rw [e] at hl'
+  rw [hv _ (nx (Or.inr hl'))]
+  exact h p l hl (by rwa [← hv _ (nx (Or.inl (List.mem_append_left _ hl)))]) l' hl'
+
+theorem closed_xappend (o : Out) (t : Tid) (p : PageId) (f : XWord → XWord)
+    (hc : AllClosed c o.s) : AllClosed c (o.xappend t p f).s := by
+  refine ⟨fun u => Closed.congr (v := o.s.view u) rfl (fun l hl => ?_) (hc.view u),
+    fun r => Closed.congr (v := o.s.msgTf r) rfl (fun l hl => ?_) (hc.msgTf r),
+    fun r => Closed.congr (v := o.s.msgBit r) rfl (fun l hl => ?_) (hc.msgBit r),
+    fun j => Closed.congr (v := o.s.msgSlice j) rfl (fun l hl => ?_) (hc.msgSlice j)⟩ <;>
+  simp [hl]
+
+theorem closed_xwrite (o : Out) (t : Tid) (p : PageId) (f : XWord → XWord)
+    (hc : AllClosed c o.s) : AllClosed c (o.xwrite t p f).s := by
+  have h := closed_xappend (c := c) o t p f hc
+  exact ⟨fun u => Closed.congr rfl (fun _ _ => rfl) (h.view u),
+    fun r => Closed.congr rfl (fun _ _ => rfl) (h.msgTf r),
+    fun r => Closed.congr rfl (fun _ _ => rfl) (h.msgBit r),
+    fun j => Closed.congr rfl (fun _ _ => rfl) (h.msgSlice j)⟩
+
+theorem closed_xread (o : Out) (t : Tid) (p : PageId) (k : Nat)
+    (hc : AllClosed c o.s) : AllClosed c (o.xread t p k).s := by
+  refine ⟨fun u => ?_, hc.msgTf, hc.msgBit, hc.msgSlice⟩
+  refine Closed.congr rfl (fun l hl => ?_) (hc.view u)
+  simp only [Out.xread_view]
+  split
+  · rename_i h; exact absurd h.2 (hl p k)
+  · rfl
+
 theorem closed_checkAll (o : Out) (t : Tid) (ls : List Loc) (hc : AllClosed c o.s) :
     AllClosed c (o.checkAll t ls).s := by rw [checkAll_s]; exact hc
 
@@ -249,7 +295,7 @@ macro "race_simp" : tactic => `(tactic| simp only [Out.map_s, Out.map_race,
   Out.touch_race, Out.touch_view, Out.touchAll_race, Out.touchAll_view,
   Out.checkAll_s, Out.checkAll_race, Out.check_s, Out.check_race,
   Out.rmwTf_race, Out.rmwTf_view, Out.rmwBit_race, Out.rmwBit_view, Out.rmwSlices_race,
-  Out.rmwSlices_view, Out.acqView_apply, upd_apply, ite_app, View.join_apply,
+  Out.rmwSlices_view, xsimp, Out.acqView_apply, upd_apply, ite_app, View.join_apply,
   List.any_cons, List.any_nil, List.any_map, List.any_eq_false, Bool.or_false,
   Bool.false_or, Bool.not_eq_true', Bool.not_eq_false', Bool.or_eq_false_iff,
   Bool.or_eq_true, ne_eq, List.mem_cons, List.mem_map, blkLocs, pageLocs] at *)
@@ -265,6 +311,10 @@ macro "closed_tac" : tactic => `(tactic| (
     | skip
   repeat first
     | exact ri.closed
+    | apply Out.closed_xwrite
+    | apply Out.closed_xappend
+    | apply Out.closed_xread
+    | ((apply Out.closed_map) <;> (try (intro _; rfl)))
     | apply Out.closed_rmwBit
     | apply Out.closed_rmwSlices
     | apply Out.closed_rmwTf
@@ -279,13 +329,13 @@ macro "closed_tac" : tactic => `(tactic| (
 set_option maxHeartbeats 4000000 in
 /-- Every step but `init` keeps the reuse invariant. -/
 theorem reuse_step_noninit (hs : Sufficient ord) (inv : Inv c s) (ri : ReuseInv c s) {a : Act}
-    (h : step c ord s a = some o) (hi : ∀ t p st n bs, a ≠ .init t p st n bs) : ReuseInv c o.s := by
+    (h : step c ord s a = some o) (hi : ∀ t p st n bs bo, a ≠ .init t p st n bs bo) : ReuseInv c o.s := by
   have hl := step_live inv h hi
   have hr := (step_preserves hs inv h).1
   have ha := inv.ownAcc
   have hpr : o.s.prior = s.prior := by
     cases a with
-    | init t p st n bs => exact absurd rfl (hi t p st n bs)
+    | init t p st n bs bo => exact absurd rfl (hi t p st n bs bo)
     | _ =>
       all_goals simp only [step] at h
       all_goals (repeat' split at h)
@@ -302,7 +352,7 @@ theorem reuse_step_noninit (hs : Sufficient ord) (inv : Inv c s) (ri : ReuseInv 
       · exact (step_slice_fields inv h hi (fun t p e => hr' ⟨t, p, e⟩)).2.2.2.1
     exact ⟨step_dead inv h hi h1, bo ▸ h2, h3⟩
   · cases a with
-    | init t p st n bs => exact absurd rfl (hi t p st n bs)
+    | init t p st n bs bo => exact absurd rfl (hi t p st n bs bo)
     | _ =>
       all_goals simp only [Act.page] at hl
       all_goals simp only [step] at h
@@ -356,8 +406,8 @@ theorem closed_newPrior {Y F : State} (p : PageId) (qs : List PageId) (t : Tid)
 /-- `init` keeps the reuse invariant: only the creating thread has seen the
 new page's memory, and it has seen every location of the pages before. -/
 theorem reuse_step_init (hs : Sufficient ord) (inv : Inv c s) (ri : ReuseInv c s)
-    {t : Tid} {p : PageId} {st n bs : Nat}
-    (h : step c ord s (.init t p st n bs) = some o) : ReuseInv c o.s := by
+    {t : Tid} {p : PageId} {st n bs bo : Nat}
+    (h : step c ord s (.init t p st n bs bo) = some o) : ReuseInv c o.s := by
   have hA : (ord .pageAlloc).acq = true := hs.acq rfl
   simp only [step] at h
   split at h
@@ -371,7 +421,7 @@ theorem reuse_step_init (hs : Sufficient ord) (inv : Inv c s) (ri : ReuseInv c s
       obtain ⟨h1, h2⟩ := (inv.slice j).free (gfree j hj) q hlo
       exact ⟨h1, (inv.slice j).last q hlo, fun l hl => ⟨j, hj, h2 l hl⟩⟩
     refine ⟨fun p' q hq => ?_, ?_⟩
-    · simp only [Out.map_s, Out.touchAll_prior, Out.checkAll_s, Out.rmwSlices_prior] at hq
+    · simp only [xsimp, Out.map_s, Out.touchAll_prior, Out.checkAll_s, Out.rmwSlices_prior] at hq
       step_simp
       by_cases e : p' = p
       · subst e
@@ -400,6 +450,7 @@ theorem reuse_step_init (hs : Sufficient ord) (inv : Inv c s) (ri : ReuseInv c s
           have := (ri.priorDead p' _ hm).2.1
           rw [mem_pageLocs (List.mem_append_left _ hl), gb] at this; cases this
       subst hXdef
+      apply Out.closed_xwrite
       refine closed_newPrior p ((sliceRange st n).filterMap s.lastOcc) t hXs ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
       · rfl
       · rfl
@@ -438,10 +489,10 @@ theorem reachable_reuse (hs : Sufficient ord) (h : Reachable c ord s) : ReuseInv
   | init => exact reuse_init c
   | step hr hst ih =>
     rename_i a
-    by_cases hi : ∃ t p st n bs, a = .init t p st n bs
-    · obtain ⟨t, p, st, n, bs, rfl⟩ := hi
+    by_cases hi : ∃ t p st n bs bo, a = .init t p st n bs bo
+    · obtain ⟨t, p, st, n, bs, bo, rfl⟩ := hi
       exact reuse_step_init hs (reachable_inv hs hr) ih hst
     · exact reuse_step_noninit hs (reachable_inv hs hr) ih hst
-        (fun t p st n bs e => hi ⟨t, p, st, n, bs, e⟩)
+        (fun t p st n bs bo e => hi ⟨t, p, st, n, bs, bo, e⟩)
 
 end Rimalloc.Model

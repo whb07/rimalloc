@@ -13,3 +13,5 @@ import Rimalloc.Model.Heap
 import Rimalloc.Proofs.Heap
 import Rimalloc.Proofs.Slices
 import Rimalloc.Proofs.Reuse
+import Rimalloc.Proofs.ThreadId
+import Rimalloc.Proofs.HeapThreadId

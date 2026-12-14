@@ -102,6 +102,12 @@ allocator behavior, its ordering must be re-audited.
 
 ## Verification
 
+The minimum ordering at each thread-free, abandoned-bitmap and arena site is
+derived and proved in the Lean model; see
+[formal/CORRESPONDENCE.md](../formal/CORRESPONDENCE.md#required-orderings).
+A change to one of those sites must keep at least that ordering, or change
+the model and re-run `lake build` and `lake exe explore` in `formal/`.
+
 Ordering-sensitive changes should run:
 
 ```sh

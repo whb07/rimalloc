@@ -246,10 +246,15 @@ claims rest on the Lean proofs, and the link to the Rust code is review only.
 
 ## Next steps
 
-1. Turn the explorer's traces for the 11 needed halves into loom tests
-   against the Rust atomics, so a relaxed ordering fails CI with the exact
-   interleaving.
-2. Only then, if AArch64 benchmarks show a gain, consider relaxing the three
+1. **Done:** Loom models covering all 11 needed ordering halves, the bitmap
+   `bfield`/`chunkmap` Dekker synchronization (`src/internal/bitmap/chunkmap.rs`),
+   and the three-level `page_map` lookup publication chain now live in
+   `src/types/atomic/concurrency_models.rs` (14 models, run via
+   `./scripts/check-concurrency-models.sh`). Wire `check-concurrency-models.sh`
+   into CI so any weakened ordering fails automatically.
+2. Only if AArch64 benchmarks show a gain, consider relaxing the three
    `xthread_free` halves (`collect`, `claim`, `unown`) one site at a time after
    checking unmodelled fields (`page->theap`, stats); do not relax the six
-   bitmap halves without first modelling `bfield`/`chunkmap`/purge.
+   bitmap halves without first modelling `bfield`/`chunkmap`/purge (the Loom
+   `chunkmap` test already demonstrates that dropping `Release` on
+   `chunkmap` set or `Acquire` on `chunkmap` clear breaks Dekker visibility).

@@ -135,11 +135,10 @@ heap's blocks during a delete, but not during a destroy.
 - **A failed claim: C and rimalloc differ, but only outside the
   precondition.** mimalloc's `mi_heap_delete_page` ignores the result of
   `mi_page_claim_ownership`. rimalloc's version stops the walk when the claim
-  of an abandoned page fails (`return false` after `mi_assert_internal!(false)`),
-  and then frees the heap anyway. `delete_claim_unowned` proves the claim
-  cannot fail under the precondition, so the two agree there. Outside it,
-  C ends up with two holders of a page, and rimalloc leaves pages that point
-  to a freed heap.
+  of an abandoned page fails (`return false` after `mi_assert_internal!(false)`).
+  `delete_claim_unowned` proves the claim cannot fail under the
+  precondition, so the two agree there. Outside it they fail differently;
+  see [What a failed claim does](#what-a-failed-claim-does).
 - **The internal contract of `mi_heap_delete_pages` is too permissive.**
   Its `# Safety` comment in `src/allocator/arena/heap_pages.rs` says "remote
   frees may publish only through the page atomic protocol", which reads as
@@ -156,6 +155,78 @@ heap's blocks during a delete, but not during a destroy.
   still point at moved pages. The model assumes a thread never uses a freed
   theap again. Nothing in the model enforces that, so it is an obligation on
   the theap lifecycle code.
+
+### What a failed claim does
+
+For pages that are still in a theap, both versions ignore the claim's
+result. That is by design: the theap's thread set the owned bit, and freeing
+the theaps detached it. The difference is only for abandoned pages. Their
+claim fails only if the precondition is broken and another thread T holds
+the page, in one of three ways:
+
+- T pushed a remote free onto the unowned page and is now in
+  `mi_free_try_collect_mt`;
+- T is allocating in the heap and claimed the page from the abandoned bitmap;
+- T is between abandoning the page and unowning it.
+
+The explorer's "remote frees" and "quiescent at the start" traces reach
+exactly this state.
+
+**mimalloc carries on.** The walk and T both hold the page:
+
+- Both write the page's fields (free lists, `used`, queue links): a data race.
+- Both may free the page. The walk frees it on a stale `used == 0` or moves
+  it to the main heap, while T frees it when it collects the last block. The
+  result is a double free of the page's slices and page-map entries, or a
+  move of a page that has already been freed.
+- The walk's unabandon clears the page's bit. If T read the page as mapped
+  before that, its own unabandon waits in `mi_bitmap_clear_once_set` for a
+  bit that nobody will set again, so T can spin forever (`waitEnds` broken).
+  A moved page is mapped into the main heap's bitmap, not this one.
+- T reads `page->heap` to reclaim or re-abandon the page while that heap is
+  being freed.
+
+The damage is confined to one page, but it is silent. The `mi_page_is_owned`
+assertion after the claim passes, because the bit is set either way. The
+rest of the walk is unaffected.
+
+**rimalloc stops the walk.** The contested page is left to T, so there is
+no race on that page. But returning `false` ends the whole traversal: the
+rest of this arena's bitmap, every later arena and the OS-abandoned list are
+all skipped. `mi_heap_delete_pages` discards the result (`let _ =`), and
+`mi_heap_delete` / `mi_heap_destroy` then free the heap anyway, including its
+per-arena `pages` and `pages_abandoned` bitmaps (`mi_heap_free`). Every page
+the walk did not reach, plus the contested one, is left behind:
+
+- its `page->heap` points to the freed heap;
+- if abandoned and mapped, it sits in a freed bitmap. No allocation can find
+  it again (a leak), and a later unabandon reads freed memory;
+- if in another thread's theap, it keeps that thread's id.
+
+After `mi_heap_delete` the program may still free these blocks, and every
+such free reaches the freed heap through `page->heap`: use after free. T does
+the same when it finishes. After `mi_heap_destroy` the pages and their
+blocks are never freed. The damage is wider and comes later, possibly long
+after the call.
+
+**Neither is a safe fallback.** Only the precondition makes the walk sound.
+The two versions differ in where the damage lands and how visible it is.
+rimalloc's `mi_assert_internal!(false)` flags the misuse in debug builds,
+where C stays silent. In release builds both fail silently.
+
+Possible changes. These are not made, and the second and third are not modelled:
+
+1. **Document the precondition** in the `# Safety` comments of
+   `mi_heap_delete`, `mi_heap_destroy` and `mi_heap_delete_pages`. This is
+   the minimum, and it is needed whatever else is done.
+2. **Make a failed claim fatal in release builds** (report the error and
+   abort). A failed claim of an abandoned page proves the contract was
+   broken, and delete is not a hot path, so stopping the program is better
+   than silent corruption. It is a behaviour change from mimalloc.
+3. **Wait for T and retry.** This does not work as it stands: T may free the
+   page in the meantime, so the walk would touch freed memory, or T may
+   abandon the page back into the heap being deleted. It would need a new
+   hand-over protocol, which would have to be modelled first.
 
 ## Other model files
 

@@ -1,6 +1,8 @@
 //! Benchmark-only hotspot counters.
 
-use core::ffi::{c_char, c_ulonglong, c_void};
+#[cfg(test)]
+use core::ffi::c_ulonglong;
+use core::ffi::{c_char, c_void};
 use core::fmt;
 use core::fmt::Write as _;
 use core::mem;
@@ -632,6 +634,7 @@ pub(crate) mod test_support {
     }
 }
 
+#[cfg(test)]
 #[repr(C)]
 pub struct mi_bench_diagnostics_snapshot_t {
     pub values: [c_ulonglong; COUNTER_COUNT],
@@ -689,7 +692,7 @@ pub unsafe extern "C" fn mi_bench_page_occupancy(
 
 /// # Safety
 /// `out` must be null or point to writable storage for one snapshot.
-#[unsafe(no_mangle)]
+#[cfg(test)]
 pub unsafe extern "C" fn mi_bench_diagnostics_snapshot(
     out: *mut mi_bench_diagnostics_snapshot_t,
 ) -> bool {

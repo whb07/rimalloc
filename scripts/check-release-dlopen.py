@@ -40,7 +40,7 @@ def write_probe(work_dir: pathlib.Path) -> pathlib.Path:
     source = work_dir / "dlopen_probe.c"
     source.write_text(
         """\
-#include <mimalloc.h>
+#include <rimalloc.h>
 
 #include <assert.h>
 #include <dlfcn.h>
@@ -49,12 +49,11 @@ def write_probe(work_dir: pathlib.Path) -> pathlib.Path:
 #include <stdio.h>
 #include <stdlib.h>
 
-typedef void* (*mi_malloc_fn)(size_t);
-typedef void (*mi_free_fn)(void*);
-typedef size_t (*mi_good_size_fn)(size_t);
-typedef void (*mi_stats_reset_fn)(void);
-typedef long (*mi_option_get_fn)(mi_option_t);
-typedef bool (*mi_check_owned_fn)(const void*);
+typedef void* (*rimalloc_alloc_fn)(size_t, size_t);
+typedef void (*rimalloc_free_fn)(void*);
+typedef size_t (*rimalloc_usable_size_fn)(const void*);
+typedef bool (*rimalloc_owns_fn)(const void*);
+typedef bool (*rimalloc_stats_fn)(rimalloc_stats_t*);
 
 static void* required_symbol(void* handle, const char* name) {
   dlerror();
@@ -85,32 +84,34 @@ int main(int argc, char** argv) {
     return 12;
   }
 
-  mi_malloc_fn resolved_malloc = (mi_malloc_fn)required_symbol(handle, "mi_malloc");
-  mi_free_fn resolved_free = (mi_free_fn)required_symbol(handle, "mi_free");
-  mi_good_size_fn resolved_good_size =
-      (mi_good_size_fn)required_symbol(handle, "mi_good_size");
-  mi_stats_reset_fn resolved_stats_reset =
-      (mi_stats_reset_fn)required_symbol(handle, "mi_stats_reset");
-  mi_option_get_fn resolved_option_get =
-      (mi_option_get_fn)required_symbol(handle, "mi_option_get");
-  mi_check_owned_fn resolved_check_owned =
-      (mi_check_owned_fn)required_symbol(handle, "mi_check_owned");
+  rimalloc_alloc_fn resolved_alloc =
+      (rimalloc_alloc_fn)required_symbol(handle, "rimalloc_alloc");
+  rimalloc_free_fn resolved_free =
+      (rimalloc_free_fn)required_symbol(handle, "rimalloc_free");
+  rimalloc_usable_size_fn resolved_usable =
+      (rimalloc_usable_size_fn)required_symbol(handle, "rimalloc_usable_size");
+  rimalloc_owns_fn resolved_owns =
+      (rimalloc_owns_fn)required_symbol(handle, "rimalloc_owns");
+  rimalloc_stats_fn resolved_stats =
+      (rimalloc_stats_fn)required_symbol(handle, "rimalloc_stats");
 
-  assert(resolved_good_size(33) >= 33);
-  resolved_stats_reset();
-  (void)resolved_option_get(mi_option_show_errors);
-
-  void* p = resolved_malloc(96);
+  void* p = resolved_alloc(96, 16);
   assert(p != NULL);
-  assert(resolved_check_owned(p));
+  assert(resolved_owns(p));
+  assert(resolved_usable(p) >= 96);
   resolved_free(p);
+
+  rimalloc_stats_t stats;
+  assert(resolved_stats(&stats));
+  assert(stats.peak_reserved_bytes >= stats.reserved_bytes);
 
   void* libc_p = malloc(96);
   assert(libc_p != NULL);
-  assert(!resolved_check_owned(libc_p));
+  assert(!resolved_owns(libc_p));
   free(libc_p);
 
-  assert_missing_symbol(handle, "mi_heap_check_owned");
+  assert_missing_symbol(handle, "mi_malloc");
+  assert_missing_symbol(handle, "rust_eh_personality");
   dlclose(handle);
   return 0;
 }

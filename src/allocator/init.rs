@@ -37,8 +37,6 @@ pub(crate) use tls::{
 };
 pub(crate) use tls::{mi_theap_main_tls_peek, mi_theap_main_tls_set};
 
-crate::pal::hidden_static!("_mi_theap_empty");
-
 pub const MI_TLD_INVALID: *mut mi_tld_t = core::ptr::dangling_mut::<mi_tld_t>();
 
 pub const fn mi_memid_none() -> mi_memid_t {
@@ -304,40 +302,41 @@ const MI_RANDOM_CTX_EMPTY: mi_random_ctx_t = mi_random_ctx_t {
     weak: true,
 };
 
-#[unsafe(no_mangle)]
-pub(crate) static mut _mi_theap_empty: mi_theap_t = mi_theap_t {
-    tld: ptr::addr_of!(tld_empty).cast_mut(),
-    heap: ptr::null_mut(),
-    refcount: 1,
-    heartbeat: 0,
-    cookie: 0,
-    random: MI_RANDOM_CTX_EMPTY,
-    page_count: 0,
-    page_retired_min: MI_BIN_FULL,
-    page_retired_max: 0,
-    pages_full_size: 0,
-    generic_count: 0,
-    generic_collect_count: 0,
-    tnext: ptr::null_mut(),
-    tprev: ptr::null_mut(),
-    hnext: ptr::null_mut(),
-    hprev: ptr::null_mut(),
-    page_full_retain: 0,
-    allow_page_reclaim: false,
-    allow_page_abandon: true,
-    #[cfg(feature = "guarded")]
-    guarded_size_min: 0,
-    #[cfg(feature = "guarded")]
-    guarded_size_max: 0,
-    #[cfg(feature = "guarded")]
-    guarded_sample_rate: 0,
-    #[cfg(feature = "guarded")]
-    guarded_sample_count: 1,
-    pages_free_direct: MI_SMALL_PAGES_EMPTY(),
-    pages: MI_PAGE_QUEUES_EMPTY(),
-    memid: mi_memid_static(),
-    stats: MI_STATS_NULL(),
-};
+crate::pal::elf_hidden_static! {
+    pub(crate) static mut _mi_theap_empty: mi_theap_t = mi_theap_t {
+        tld: ptr::addr_of!(tld_empty).cast_mut(),
+        heap: ptr::null_mut(),
+        refcount: 1,
+        heartbeat: 0,
+        cookie: 0,
+        random: MI_RANDOM_CTX_EMPTY,
+        page_count: 0,
+        page_retired_min: MI_BIN_FULL,
+        page_retired_max: 0,
+        pages_full_size: 0,
+        generic_count: 0,
+        generic_collect_count: 0,
+        tnext: ptr::null_mut(),
+        tprev: ptr::null_mut(),
+        hnext: ptr::null_mut(),
+        hprev: ptr::null_mut(),
+        page_full_retain: 0,
+        allow_page_reclaim: false,
+        allow_page_abandon: true,
+        #[cfg(feature = "guarded")]
+        guarded_size_min: 0,
+        #[cfg(feature = "guarded")]
+        guarded_size_max: 0,
+        #[cfg(feature = "guarded")]
+        guarded_sample_rate: 0,
+        #[cfg(feature = "guarded")]
+        guarded_sample_count: 1,
+        pages_free_direct: MI_SMALL_PAGES_EMPTY(),
+        pages: MI_PAGE_QUEUES_EMPTY(),
+        memid: mi_memid_static(),
+        stats: MI_STATS_NULL(),
+    };
+}
 
 pub(crate) static mut _mi_theap_empty_wrong: mi_theap_t = mi_theap_t {
     tld: ptr::addr_of!(tld_empty).cast_mut(),
@@ -528,7 +527,6 @@ pub extern "C" fn _mi_is_main_thread() -> bool {
     mi_is_main_thread_fast()
 }
 
-#[unsafe(no_mangle)]
 /// Release allocator thread-local state for the current thread. Repeated calls
 /// after the thread is already uninitialized are ignored.
 pub extern "C" fn mi_thread_done() {
@@ -546,7 +544,6 @@ pub(crate) extern "C" fn _mi_preloading() -> bool {
     OS_PRELOADING.load(Ordering::Relaxed)
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_is_redirected() -> bool {
     crate::prim::_mi_is_redirected()
 }
@@ -558,7 +555,6 @@ pub extern "C" fn mi_is_redirected() -> bool {
 /// for a zero seed must be exclusively mutable; incompatible reentry, concurrent
 /// local allocation/configuration, and teardown are excluded. Protocol remote
 /// frees remain permitted.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_guarded_set_sample_rate(
     theap: *mut mi_theap_t,
     sample_rate: usize,
@@ -585,7 +581,6 @@ pub unsafe extern "C" fn mi_theap_guarded_set_sample_rate(
 /// current-thread local, its guarded size fields must be exclusively mutable;
 /// incompatible reentry, concurrent local allocation/configuration, and
 /// teardown are excluded. Protocol remote frees remain permitted.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_guarded_set_size_bound(
     theap: *mut mi_theap_t,
     min: usize,
@@ -678,7 +673,6 @@ pub(crate) unsafe extern "C" fn _mi_theap_cached_set(theap: *mut mi_theap_t) {
     unsafe { tls::theap_cached_set(theap) };
 }
 
-#[unsafe(no_mangle)]
 /// Mark the current thread-local allocator state as belonging to a threadpool
 /// thread. This is a no-op if thread initialization cannot provide that state.
 pub extern "C" fn mi_thread_set_in_threadpool() {
@@ -711,14 +705,12 @@ pub(crate) extern "C" fn _mi_subproc() -> *mut mi_subproc_t {
 }
 
 // SAFETY: this is the crate's unique definition of the C ABI symbol.
-#[unsafe(no_mangle)]
 /// Returns an opaque identifier for the process-global main subproc.
 pub extern "C" fn mi_subproc_main() -> mi_subproc_id_t {
     subproc::main_id()
 }
 
 // SAFETY: this is the crate's unique definition of the C ABI symbol.
-#[unsafe(no_mangle)]
 /// Returns the current subproc identifier without forcing thread-local
 /// initialization. The opaque identifier is non-owning and does not extend the
 /// lifetime of a current-thread subprocess association.
@@ -727,7 +719,6 @@ pub extern "C" fn mi_subproc_current() -> mi_subproc_id_t {
 }
 
 // SAFETY: this is the crate's unique definition of the C ABI symbol.
-#[unsafe(no_mangle)]
 /// Returns the current subprocess main heap, attempting the existing lazy
 /// process-main initialization when needed. The raw pointer is non-owning and
 /// grants no dereference or lifetime rights; it may remain null when a custom
@@ -746,14 +737,12 @@ pub(crate) unsafe extern "C" fn _mi_is_theap_main(theap: *const mi_theap_t) -> b
     unsafe { subproc::is_theap_main(theap) }
 }
 
-#[unsafe(no_mangle)]
 /// Initialize per-thread allocator state for the current thread when it is not
 /// already set up. Initialization failure leaves the thread uninitialized.
 pub extern "C" fn mi_thread_init() {
     thread::init();
 }
 
-#[unsafe(no_mangle)]
 /// Allocate a subprocess and return its opaque identifier, or a null identifier
 /// if its metadata allocation fails. A nonnull identifier may only be passed
 /// back to this crate's subprocess functions.
@@ -761,28 +750,24 @@ pub extern "C" fn mi_subproc_new() -> mi_subproc_id_t {
     subproc::new()
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 /// `subproc_id` must identify a subproc created by this crate.
 pub unsafe extern "C" fn mi_subproc_destroy(subproc_id: mi_subproc_id_t) {
     unsafe { subproc::destroy(subproc_id) };
 }
 
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
 /// # Safety
 /// Same requirements as `mi_subproc_destroy`.
 pub unsafe extern "C" fn mi_subproc_delete(subproc_id: mi_subproc_id_t) {
     unsafe { mi_subproc_destroy(subproc_id) };
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 /// `subproc_id` must identify a local subproc created by this crate.
 pub unsafe extern "C" fn mi_subproc_add_current_thread(subproc_id: mi_subproc_id_t) {
     unsafe { subproc::add_current_thread(subproc_id) };
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 /// `subproc_id` must identify a local subproc created by this crate.
 pub unsafe extern "C" fn mi_subproc_visit_heaps(
@@ -898,7 +883,6 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
     }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 /// Public C ABI wrapper for process-global initialization.
 pub unsafe extern "C" fn mi_process_init() {
@@ -906,7 +890,6 @@ pub unsafe extern "C" fn mi_process_init() {
 }
 
 #[inline(never)]
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 pub(crate) unsafe extern "C" fn _mi_auto_process_done() {
     if mi_option_get(mi_option_t::mi_option_destroy_on_exit) > 1 {
         return;
@@ -914,7 +897,6 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_done() {
     unsafe { mi_process_done() };
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 /// Public C ABI wrapper for process-global teardown.
 pub unsafe extern "C" fn mi_process_done() {

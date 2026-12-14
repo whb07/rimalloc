@@ -200,13 +200,15 @@ unsafe fn _mi_heap_visit_blocks_internal(
 /// may allocate/change availability, but must not invalidate the current page backing, change its
 /// geometry, mutate or retain the stack-local current area descriptor, or destroy/relink traversal
 /// state before return. Opaque `arg` is passed through and remains caller-governed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_visit_blocks(
     heap: *mut mi_heap_t,
     visit_blocks: bool,
-    visitor: mi_block_visit_fun,
+    visitor: Option<mi_block_visit_fun>,
     arg: *mut c_void,
 ) -> bool {
+    let Some(visitor) = visitor else {
+        return false;
+    };
     let heap = if heap.is_null() {
         crate::allocator::init::mi_heap_main()
     } else {
@@ -234,13 +236,15 @@ pub unsafe extern "C" fn mi_heap_visit_blocks(
 /// returning true may allocate/change availability, but must not invalidate current page backing,
 /// change geometry, mutate or retain the stack-local area descriptor, or destroy/relink traversal
 /// state before return. Opaque `arg` is passed through and remains caller-governed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_visit_abandoned_blocks(
     heap: *mut mi_heap_t,
     visit_blocks: bool,
-    visitor: mi_block_visit_fun,
+    visitor: Option<mi_block_visit_fun>,
     arg: *mut c_void,
 ) -> bool {
+    let Some(visitor) = visitor else {
+        return false;
+    };
     let heap = if heap.is_null() {
         crate::allocator::init::mi_heap_main()
     } else {

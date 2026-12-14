@@ -1,6 +1,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#if defined(_MSC_VER)
+#  define RIMALLOC_TRACK_HIDDEN
+#else
+#  define RIMALLOC_TRACK_HIDDEN __attribute__((visibility("hidden")))
+#endif
+
 #if MI_TRACK_VALGRIND
 #if defined(__has_include) && __has_include(<valgrind/memcheck.h>)
 #  include <valgrind/memcheck.h>
@@ -13,59 +19,59 @@
 #  define VALGRIND_MAKE_MEM_NOACCESS(p, size) ((void)0)
 #endif
 
-void _mi_track_malloc_size_shim(void* p, size_t reqsize, size_t size, bool zero) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_malloc_size_shim(void* p, size_t reqsize, size_t size, bool zero) {
   (void)reqsize;
   VALGRIND_MALLOCLIKE_BLOCK(p, size, 0, zero);
 }
 
-void _mi_track_free_size_shim(void* p, size_t size) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_free_size_shim(void* p, size_t size) {
   (void)size;
   VALGRIND_FREELIKE_BLOCK(p, 0);
 }
 
-void _mi_track_resize_shim(void* p, size_t oldsize, size_t newsize) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_resize_shim(void* p, size_t oldsize, size_t newsize) {
   VALGRIND_RESIZEINPLACE_BLOCK(p, oldsize, newsize, 0);
 }
 
-void _mi_track_mem_defined_shim(void* p, size_t size) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_mem_defined_shim(void* p, size_t size) {
   VALGRIND_MAKE_MEM_DEFINED(p, size);
 }
 
-void _mi_track_mem_undefined_shim(void* p, size_t size) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_mem_undefined_shim(void* p, size_t size) {
   VALGRIND_MAKE_MEM_UNDEFINED(p, size);
 }
 
-void _mi_track_mem_noaccess_shim(void* p, size_t size) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_mem_noaccess_shim(void* p, size_t size) {
   VALGRIND_MAKE_MEM_NOACCESS(p, size);
 }
 
 #elif MI_TRACK_ASAN
 #include <sanitizer/asan_interface.h>
 
-void _mi_track_malloc_size_shim(void* p, size_t reqsize, size_t size, bool zero) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_malloc_size_shim(void* p, size_t reqsize, size_t size, bool zero) {
   (void)reqsize;
   (void)zero;
   ASAN_UNPOISON_MEMORY_REGION(p, size);
 }
 
-void _mi_track_free_size_shim(void* p, size_t size) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_free_size_shim(void* p, size_t size) {
   ASAN_POISON_MEMORY_REGION(p, size);
 }
 
-void _mi_track_resize_shim(void* p, size_t oldsize, size_t newsize) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_resize_shim(void* p, size_t oldsize, size_t newsize) {
   ASAN_POISON_MEMORY_REGION(p, oldsize);
   ASAN_UNPOISON_MEMORY_REGION(p, newsize);
 }
 
-void _mi_track_mem_defined_shim(void* p, size_t size) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_mem_defined_shim(void* p, size_t size) {
   ASAN_UNPOISON_MEMORY_REGION(p, size);
 }
 
-void _mi_track_mem_undefined_shim(void* p, size_t size) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_mem_undefined_shim(void* p, size_t size) {
   ASAN_UNPOISON_MEMORY_REGION(p, size);
 }
 
-void _mi_track_mem_noaccess_shim(void* p, size_t size) {
+RIMALLOC_TRACK_HIDDEN void _mi_track_mem_noaccess_shim(void* p, size_t size) {
   ASAN_POISON_MEMORY_REGION(p, size);
 }
 #endif

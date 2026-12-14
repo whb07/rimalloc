@@ -11,41 +11,15 @@ import re
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 EXPORT_FILE_CLASSIFICATION = {
-    "src/allocator/alloc.rs": "c-abi",
-    "src/allocator/alloc/cxx_new.rs": "c-abi",
-    "src/allocator/alloc/public_malloc.rs": "c-abi",
-    "src/allocator/alloc/string_path.rs": "c-abi",
-    "src/allocator/alloc/zeroed.rs": "c-abi",
-    "src/allocator/aligned.rs": "c-abi",
-    "src/allocator/aligned/thread_heap.rs": "c-abi",
-    "src/raw/macros.rs": "malloc-cxx-override",
-    "src/raw/posix.rs": "c-abi",
-    "src/allocator/arena.rs": "c-abi-internal-classified",
-    "src/allocator/arena/debug.rs": "c-abi",
-    "src/allocator/arena/geometry.rs": "c-abi-internal-classified",
-    "src/allocator/arena/heap_pages.rs": "c-abi-internal-classified",
-    "src/allocator/arena/ids.rs": "c-abi-internal-classified",
-    "src/allocator/arena/os_memory.rs": "c-abi-internal-classified",
+    "capi/src/lib.rs": "c-abi",
     "src/allocator/bench_diagnostics.rs": "benchmark-diagnostics",
-    "src/allocator/free.rs": "c-abi",
-    "src/allocator/heap.rs": "c-abi",
-    "src/allocator/init.rs": "runtime-boundary",
-    "capi/src/lib.rs": "panic-runtime-boundary",
-    "src/allocator/options.rs": "c-abi",
-    "src/allocator/os.rs": "c-abi-internal-classified",
-    "src/allocator/page/bins.rs": "c-abi",
-    "src/allocator/page/deferred.rs": "c-abi",
-    "src/allocator/page.rs": "c-abi-internal-classified",
-    "src/allocator/page_map.rs": "c-abi-internal-classified",
-    "src/allocator/page_map/lookup.rs": "c-abi-internal-classified",
-    "src/raw/macos_interpose.rs": "runtime-boundary",
-    "src/pal/mod.rs": "runtime-boundary",
     "src/pal/arch/x86_64.rs": "runtime-boundary",
     "src/pal/backend/hooks.rs": "embedder-hooks",
+    "src/pal/mod.rs": "runtime-boundary",
     "src/pal/tls/elf.rs": "runtime-boundary",
     "src/raw/fast_override.rs": "malloc-cxx-override",
-    "src/allocator/stats.rs": "c-abi",
-    "src/allocator/thread_heap.rs": "c-abi-internal-classified",
+    "src/raw/macos_interpose.rs": "runtime-boundary",
+    "src/raw/macros.rs": "malloc-cxx-override",
 }
 
 EXPORT_PATTERNS = [
@@ -56,25 +30,12 @@ EXPORT_PATTERNS = [
     re.compile(r"\bnaked_asm!\s*\("),
 ]
 
-VERSION_SCRIPT_PATTERNS = [
-    "_Zda*",
-    "_Zdl*",
-    "_Zna*",
-    "_Znw*",
-    "__libc_*",
-    "__posix_memalign*",
-    "_aligned_malloc*",
-    "aligned_alloc*",
-    "calloc*",
-    "cfree*",
-    "free*",
-    "malloc*",
-    "memalign*",
-    "posix_memalign*",
-    "pvalloc*",
-    "realloc*",
-    "valloc*",
-    "mi_*",
+BUILD_RS_REQUIRED_MARKERS = [
+    "RIMALLOC_CAPI_EXPORTS",
+    "LINUX_LIBC_EXPORTS",
+    "ITANIUM_CXX_EXPORTS",
+    "cargo:version_script=",
+    "cargo:apple_exports=",
 ]
 
 REENTRY_PATTERNS = [
@@ -151,14 +112,10 @@ def main() -> int:
     )
 
     build_rs = (ROOT / "build.rs").read_text()
-    require(
-        "c_abi" in build_rs and "cargo:version_script=" in build_rs,
-        "build.rs must prepare the Linux cdylib linker version script in the C ABI build mode",
-    )
-    for pattern in VERSION_SCRIPT_PATTERNS:
+    for marker in BUILD_RS_REQUIRED_MARKERS:
         require(
-            pattern in build_rs,
-            f"Linux linker version script missing public export pattern {pattern}",
+            marker in build_rs,
+            f"build.rs missing strict cdylib export table marker {marker}",
         )
 
     if args.list:
@@ -172,8 +129,7 @@ def main() -> int:
         "ok: FFI/export boundary attributes limited to "
         f"{len(EXPORT_FILE_CLASSIFICATION)} classified files ({summary}); "
         f"{len(occurrences)} export sites checked; "
-        f"{len(reentry_allowlisted)} public raw/ABI re-entry sites allowlisted; "
-        f"version script covers {len(VERSION_SCRIPT_PATTERNS)} public patterns"
+        f"{len(reentry_allowlisted)} public raw/ABI re-entry sites allowlisted"
     )
     return 0
 

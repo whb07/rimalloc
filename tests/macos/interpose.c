@@ -12,17 +12,14 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "mimalloc.h"
 
 typedef bool (*owned_fn)(const void*);
 static owned_fn owned;
-static long (*option_get)(mi_option_t);
 static void* early;
 
 __attribute__((constructor)) static void before_main(void) {
-  owned = (owned_fn)dlsym(RTLD_DEFAULT, "mi_check_owned");
-  option_get = (long (*)(mi_option_t))dlsym(RTLD_DEFAULT, "mi_option_get");
-  assert(owned != NULL && option_get != NULL);
+  owned = (owned_fn)dlsym(RTLD_DEFAULT, "rimalloc_owns");
+  assert(owned != NULL);
   early = malloc(7);
   assert(early != NULL && owned(early));
   memset(early, 0x5a, 7);
@@ -88,7 +85,7 @@ int main(int argc, char** argv) {
   }
   // Only block starts belong to the zone, as with libmalloc. Guarded blocks
   // place the object inside the block, so sampled pages accept interior pointers.
-  if (option_get(mi_option_guarded_sample_rate) == 0) {
+  if (getenv("RIMALLOC_TEST_GUARDED") == NULL) {
     unsigned char* block = malloc(64);
     assert(malloc_size(block + 16) == 0 && malloc_zone_from_ptr(block + 16) == NULL);
     free(block);

@@ -313,7 +313,6 @@ pub(crate) unsafe extern "C" fn _mi_os_has_virtual_reserve() -> bool {
 
 /// # Safety
 /// The process OS configuration must not be concurrently rewritten by `_mi_os_init`.
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_os_page_size() -> usize {
     // SAFETY: the caller excludes configuration mutation while the initialized
@@ -1109,7 +1108,6 @@ unsafe fn _mi_os_free_ex_typed(
 /// The range must remain unused and unreleased during this committed release;
 /// OS configuration, primitive dispatch, and current-subprocess lookup must be
 /// initialized and stable.
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_os_free(p: *mut c_void, size: usize, memid: mi_memid_t) {
     // SAFETY: this wrapper supplies full committed accounting and delegates
@@ -1417,7 +1415,6 @@ unsafe fn mi_os_alloc_committed(size: usize) -> Option<CommittedOsAllocation> {
 /// remain live and initialized. On success, the caller must eventually release
 /// the returned mapping with the published MemId. A nonnull output is set to
 /// NONE before validation and remains NONE on failure.
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_os_alloc(size: usize, memid: *mut mi_memid_t) -> *mut c_void {
     if !memid.is_null() {
@@ -1509,7 +1506,6 @@ pub(crate) unsafe extern "C" fn _mi_os_zalloc(size: usize, memid: *mut mi_memid_
 
 /// # Safety
 /// `memid` must point to writable memory-id storage.
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
 #[inline(never)]
 pub unsafe extern "C" fn _mi_os_alloc_aligned(
     size: usize,
@@ -1998,125 +1994,88 @@ unsafe fn mi_os_alloc_aligned_ex(
     p.as_ptr()
 }
 
-/// # Safety
-/// For nonempty input, the whole page-covering primitive interval obtained by
-/// aligning around `p..p+size` must remain a live caller-controlled mapping
-/// suitable for commitment. OS configuration, current subprocess statistics,
-/// and primitive dispatch must remain initialized and stable. Null or empty
-/// input is accepted as a no-op.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_os_commit(p: *mut c_void, size: usize) {
-    // SAFETY: the caller keeps the complete page-covering mapping and allocator
-    // OS/accounting state valid for this full-size committed-byte transaction.
-    let _ = unsafe { _mi_os_commit(p, size) };
-}
-
-/// # Safety
-/// Preserves the exported C ABI wrapper from `src/os.c`.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_os_alloc_aligned(
-    size: usize,
-    alignment: usize,
-    commit: bool,
-    base: *mut *mut c_void,
-    full_size: *mut usize,
-) -> *mut c_void {
-    unsafe {
-        mi_os_alloc_aligned_ex(
-            size,
-            alignment,
-            commit,
-            false,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            base,
-            full_size,
-        )
-    }
-}
-
-/// # Safety
-/// Preserves the exported C ABI wrapper from `src/os.c`.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_os_alloc(
-    size: usize,
-    commit: bool,
-    full_size: *mut usize,
-) -> *mut c_void {
-    unsafe {
-        mi_os_alloc_aligned(
-            size,
-            (*mi_os_mem_config_ptr()).alloc_granularity,
-            commit,
-            core::ptr::null_mut(),
-            full_size,
-        )
-    }
-}
-
-/// # Safety
-/// Preserves the exported C ABI wrapper from `src/os.c`.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_os_alloc_aligned_allow_large(
-    size: usize,
-    alignment: usize,
-    commit: bool,
-    is_committed: *mut bool,
-    is_pinned: *mut bool,
-    base: *mut *mut c_void,
-    full_size: *mut usize,
-) -> *mut c_void {
-    unsafe {
-        mi_os_alloc_aligned_ex(
-            size,
-            alignment,
-            commit,
-            true,
-            is_committed,
-            is_pinned,
-            base,
-            full_size,
-        )
-    }
-}
-
-/// # Safety
-/// Preserves the exported C ABI wrapper from `src/os.c`.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_os_free(p: *mut c_void, size: usize) {
-    if p.is_null() || size == 0 {
-        return;
-    }
-    let memid = crate::core_types::MemId::<crate::core_types::OsMem>::os(
-        crate::core_types::OsMemPtr::new(p),
-        crate::core_types::ReservedBytes::new(size),
-        crate::core_types::InitiallyCommitted(true),
-        crate::core_types::InitiallyZero(false),
-        crate::core_types::Pinned(false),
-    )
-    .into_raw();
-    unsafe { _mi_os_free(p, size, memid) };
-}
-
-/// # Safety
-/// A nonempty contained portion of `p..p+size` must remain a live
-/// caller-controlled mapping suitable for primitive decommit. OS configuration,
-/// current subprocess statistics, and primitive dispatch must remain initialized
-/// and stable; the full size must match committed accounting. Null, empty, or
-/// subpage input is accepted as a no-op.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_os_decommit(p: *mut c_void, size: usize) {
-    // SAFETY: the caller keeps the mapping live and supplies its full committed
-    // accounting to the primitive decommit boundary.
-    let _ = unsafe { _mi_os_decommit(p, size) };
-}
-
 #[cfg(test)]
 mod tests {
     use core::mem::size_of;
 
     use super::*;
     use crate::core_types::{InitiallyCommitted, InitiallyZero, Pinned};
+
+    #[cfg(all(unix, not(mi_pal = "hooks"), not(miri)))]
+    #[test]
+    fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
+        unsafe {
+            crate::allocator::init::mi_process_init();
+            let page = _mi_os_page_size_typed().get();
+            let size = page;
+            let alignment = page.checked_mul(256).unwrap();
+            assert!(alignment.is_power_of_two());
+
+            let alloc_and_check = || {
+                let mut base = ptr::null_mut();
+                let mut full_size = 0;
+                let p = mi_os_alloc_aligned_ex(
+                    size,
+                    alignment,
+                    true,
+                    false,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut base,
+                    &mut full_size,
+                );
+                assert!(!p.is_null());
+                assert_eq!(p, base);
+                assert_eq!(full_size, size);
+                assert_eq!((p as usize) % alignment, 0);
+                p
+            };
+
+            let free_os = |p: *mut c_void| {
+                let memid = crate::core_types::MemId::<crate::core_types::OsMem>::os(
+                    crate::core_types::OsMemPtr::new(p),
+                    crate::core_types::ReservedBytes::new(size),
+                    InitiallyCommitted(true),
+                    InitiallyZero(false),
+                    Pinned(false),
+                )
+                .into_raw();
+                _mi_os_free(p, size, memid);
+            };
+
+            // Warm process-global OS configuration before measuring.
+            free_os(alloc_and_check());
+
+            let mut baseline = crate::allocator::stats::mi_stats_t::default();
+            crate::allocator::stats::mi_stats_init(&mut baseline);
+            assert!(crate::allocator::stats::mi_stats_get(&mut baseline));
+
+            // Repeating 16 rounds would leak 16 * 256 * page_size if over-aligned
+            // prefix/suffix trimming forgot to deduct trimmed bytes from stats.
+            for _ in 0..16 {
+                let p = alloc_and_check();
+                free_os(p);
+            }
+
+            let mut after = crate::allocator::stats::mi_stats_t::default();
+            crate::allocator::stats::mi_stats_init(&mut after);
+            assert!(crate::allocator::stats::mi_stats_get(&mut after));
+            assert!(
+                (after.reserved.current - baseline.reserved.current).unsigned_abs()
+                    < alignment as u64,
+                "reserved bytes drifted across aligned OS trim rounds: before={}, after={}",
+                baseline.reserved.current,
+                after.reserved.current,
+            );
+            assert!(
+                (after.committed.current - baseline.committed.current).unsigned_abs()
+                    < alignment as u64,
+                "committed bytes drifted across aligned OS trim rounds: before={}, after={}",
+                baseline.committed.current,
+                after.committed.current,
+            );
+        }
+    }
 
     fn page_size(size: usize) -> OsPageSize {
         // SAFETY: every test page size is explicitly nonzero.

@@ -112,20 +112,27 @@ pub(crate) const MAX_VABITS: usize = if cfg!(target_arch = "x86_64") {
     48
 };
 
-/// Gives the unmangled static named here hidden visibility, so that it never
-/// leaves the linked image: `static_addr!` may then address it directly, and
-/// the thread-local block's initial image binds to this image's copy.
+/// Defines a `static mut` with hidden visibility and a crate-private link name
+/// on ELF targets (Linux, FreeBSD) so `static_addr!` and the ELF TLS block
+/// bind directly to this image's copy without exporting a symbol. On other
+/// targets it expands to an ordinary Rust static.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-macro_rules! hidden_static {
-    ($name:literal) => {
-        core::arch::global_asm!(concat!(".hidden ", $name));
+macro_rules! elf_hidden_static {
+    ($(#[$meta:meta])* $vis:vis static mut $name:ident: $ty:ty = $init:expr;) => {
+        $(#[$meta])*
+        #[unsafe(export_name = concat!("__rimalloc_", stringify!($name)))]
+        $vis static mut $name: $ty = $init;
+        core::arch::global_asm!(concat!(".hidden __rimalloc_", stringify!($name)));
     };
 }
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-macro_rules! hidden_static {
-    ($name:literal) => {};
+macro_rules! elf_hidden_static {
+    ($(#[$meta:meta])* $vis:vis static mut $name:ident: $ty:ty = $init:expr;) => {
+        $(#[$meta])*
+        $vis static mut $name: $ty = $init;
+    };
 }
-pub(crate) use hidden_static;
+pub(crate) use elf_hidden_static;
 #[cfg(mi_c_malloc_fast)]
 pub(crate) use arch::_mi_cpu_stosb_max;
 pub use backend::c_wchar;
@@ -165,8 +172,7 @@ pub(crate) fn _mi_prim_thread_id() -> mi_threadid_t {
     <backend::Tls as Tls>::thread_id()
 }
 
-// Memory: upstream's primitive names and signatures. The ones the C parity
-// probes call directly keep an unmangled name under `mi_internal_c_probe`.
+// Memory: allocator-internal primitive wrappers over the selected backend.
 
 /// See [`Memory::os_alloc_available`].
 #[inline(always)]
@@ -198,8 +204,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_mem_init(config: *mut mi_os_mem_config_
 ///
 /// `is_large`, `is_zero` and `addr`, when non-null, must be writable for the
 /// duration of the call.
-#[cfg_attr(not(mi_internal_c_probe), inline(always))]
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "C" fn _mi_prim_alloc(
     hint_addr: *mut c_void,
@@ -228,8 +233,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_alloc(
 /// # Safety
 ///
 /// `addr..addr + size` must be a range `_mi_prim_alloc` returned.
-#[cfg_attr(not(mi_internal_c_probe), inline(always))]
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
+#[inline(always)]
 pub(crate) unsafe extern "C" fn _mi_prim_free(addr: *mut c_void, size: usize) -> c_int {
     unsafe { <Os as Memory>::free(addr, size) }
 }
@@ -238,8 +242,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_free(addr: *mut c_void, size: usize) ->
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
 /// `is_zero`, when non-null, must be writable.
-#[cfg_attr(not(mi_internal_c_probe), inline(always))]
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
+#[inline(always)]
 pub(crate) unsafe extern "C" fn _mi_prim_commit(
     start: *mut c_void,
     size: usize,
@@ -252,8 +255,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_commit(
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
 /// `needs_recommit`, when non-null, must be writable.
-#[cfg_attr(not(mi_internal_c_probe), inline(always))]
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
+#[inline(always)]
 pub(crate) unsafe extern "C" fn _mi_prim_decommit(
     start: *mut c_void,
     size: usize,
@@ -265,8 +267,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_decommit(
 /// # Safety
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
-#[cfg_attr(not(mi_internal_c_probe), inline(always))]
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
+#[inline(always)]
 pub(crate) unsafe extern "C" fn _mi_prim_reset(start: *mut c_void, size: usize) -> c_int {
     unsafe { <Os as Memory>::reset(start, size) }
 }
@@ -282,8 +283,7 @@ pub(crate) unsafe extern "C" fn _mi_prim_reuse(start: *mut c_void, size: usize) 
 /// # Safety
 ///
 /// `start..start + size` must lie in a range `_mi_prim_alloc` returned.
-#[cfg_attr(not(mi_internal_c_probe), inline(always))]
-#[cfg_attr(mi_internal_c_probe, unsafe(no_mangle))]
+#[inline(always)]
 pub(crate) unsafe extern "C" fn _mi_prim_protect(
     start: *mut c_void,
     size: usize,

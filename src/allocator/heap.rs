@@ -35,7 +35,6 @@ const MI_THEAP_TLS_BUSY: *mut mi_theap_t = core::ptr::dangling_mut::<mi_theap_t>
 ///
 /// `heap` must be null or point to a live heap object accepted by the
 /// mimalloc heap APIs. Non-null heaps must not be concurrently destroyed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_theap(heap: *mut mi_heap_t) -> *mut mi_theap_t {
     unsafe { mi_heap_theap_typed(HeapPtr::new(heap)) }
         .map(ThreadHeapPtr::as_ptr)
@@ -56,7 +55,6 @@ pub(crate) unsafe fn mi_heap_theap_typed(heap: Option<HeapPtr>) -> Option<Thread
 ///
 /// `heap` may be null to select the main heap. Otherwise it must point to a
 /// live heap whose NUMA affinity may be mutated by the caller.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_set_numa_affinity(heap: *mut mi_heap_t, numa_node: i32) {
     let heap = if heap.is_null() {
         HeapPtr::new(mi_heap_main())
@@ -82,32 +80,6 @@ unsafe fn mi_heap_set_numa_affinity_typed(heap: HeapPtr, numa_node: crate::core_
 
 /// # Safety
 ///
-/// A null `heap` is a no-op and does not resolve the main heap. A non-null heap
-/// and its initialized statistics must remain live, and the caller must own
-/// exclusive access to its source counters for this destructive merge/reset.
-/// The live main heap's destination statistics must remain available through
-/// the allocator statistics protocol. Heap/main teardown and concurrent
-/// source-stat updates must not race.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_heap_stats_merge_to_main(heap: *mut mi_heap_t) {
-    // SAFETY: a non-null input remains a live initialized heap with exclusively
-    // owned source statistics; null maps to `None` without dereference.
-    let Some(heap) = (unsafe { BorrowedHeap::from_lookup_raw(heap) }) else {
-        return;
-    };
-    let Some(main) = HeapPtr::new(mi_heap_main()) else {
-        return;
-    };
-    // SAFETY: the caller exclusively owns the live source through its reset;
-    // the main destination remains live, aligned, and atomic-compatible, with
-    // every concurrent destination access following the atomic stats protocol.
-    unsafe {
-        _mi_stats_merge_into(main.stats(), heap.ptr().stats());
-    }
-}
-
-/// # Safety
-///
 /// The allocator runtime must be initialized or safe to initialize on this
 /// thread. `exclusive_arena_id` must be null or identify a live initialized
 /// top-level arena whose parent metadata remains stable through its projection;
@@ -119,7 +91,6 @@ pub unsafe extern "C" fn mi_heap_stats_merge_to_main(heap: *mut mi_heap_t) {
 /// heap-construction transaction, and must not unwind. The returned heap, when
 /// non-null, owns initialized metadata linked into its subprocess and must later
 /// be released through the heap deletion or destruction APIs.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_new_in_arena(exclusive_arena_id: mi_arena_id_t) -> *mut mi_heap_t {
     crate::allocator::init::mi_thread_init();
     let heap_main = mi_heap_main();
@@ -184,7 +155,6 @@ pub unsafe extern "C" fn mi_heap_new_in_arena(exclusive_arena_id: mi_arena_id_t)
 /// The allocator runtime must be initialized or safe to initialize on this
 /// thread. The returned heap, when non-null, must later be released through the
 /// heap deletion or destruction APIs.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_new() -> *mut mi_heap_t {
     unsafe { mi_heap_new_in_arena(ptr::null_mut()) }
 }
@@ -331,7 +301,6 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
 /// teardown, or other heap use may occur. Its metadata, locks, TLS slot,
 /// subprocess links, pages, and backing must remain initialized until released.
 /// The allocator runtime, subprocess, and main heap must remain live throughout.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_delete(heap: *mut mi_heap_t) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;
@@ -413,7 +382,6 @@ unsafe fn mi_heap_force_destroy_owned(heap: OwnedHeap) {
 ///
 /// `heap` may be null. A non-null heap must be live, must not be the main heap,
 /// and must not be used again after this call returns.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_destroy(heap: *mut mi_heap_t) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;
@@ -429,7 +397,6 @@ pub unsafe extern "C" fn mi_heap_destroy(heap: *mut mi_heap_t) {
 ///
 /// `p` may be null. A non-null pointer must be suitable for mimalloc's safe
 /// page lookup, such as an allocation pointer or supported interior pointer.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_of(p: *const c_void) -> *mut mi_heap_t {
     let page: *mut mi_page_t = unsafe { _mi_safe_ptr_page(p) };
     if page.is_null() {
@@ -442,7 +409,6 @@ pub unsafe extern "C" fn mi_heap_of(p: *const c_void) -> *mut mi_heap_t {
 ///
 /// `p` may be null. A non-null pointer must be suitable for mimalloc's safe
 /// page lookup, such as an allocation pointer or supported interior pointer.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_any_heap_contains(p: *const c_void) -> bool {
     unsafe { !mi_heap_of(p).is_null() }
 }
@@ -451,7 +417,6 @@ pub unsafe extern "C" fn mi_any_heap_contains(p: *const c_void) -> bool {
 ///
 /// `heap` may be null to select the main heap. Non-null heap and pointer
 /// arguments must remain valid for allocator ownership inspection.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_contains(heap: *const mi_heap_t, p: *const c_void) -> bool {
     let heap = if heap.is_null() {
         mi_heap_main()
@@ -463,30 +428,8 @@ pub unsafe extern "C" fn mi_heap_contains(heap: *const mi_heap_t, p: *const c_vo
 
 /// # Safety
 ///
-/// `heap` may be null to select the main heap. Non-null heap and pointer
-/// arguments must remain valid for allocator ownership inspection.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_heap_check_owned(heap: *mut mi_heap_t, p: *const c_void) -> bool {
-    let heap = if heap.is_null() { mi_heap_main() } else { heap };
-    let Some(heap) = (unsafe { BorrowedHeap::from_lookup_raw(heap) }) else {
-        return false;
-    };
-    // SAFETY: the public contract keeps `p` suitable for allocator page-map
-    // lookup and stabilizes the resolved page ownership and borrowed heap.
-    core::ptr::eq(heap.ptr().as_ptr().cast_const(), unsafe { mi_heap_of(p) })
-}
-
-#[cfg(feature = "c-abi")]
-const _: unsafe extern "C" fn(*mut mi_heap_t) = mi_heap_stats_merge_to_main;
-
-#[cfg(feature = "c-abi")]
-const _: unsafe extern "C" fn(*mut mi_heap_t, *const c_void) -> bool = mi_heap_check_owned;
-
-/// # Safety
-///
 /// `p` may be null. A non-null pointer must be suitable for mimalloc's safe
 /// page lookup, such as an allocation pointer or supported interior pointer.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_check_owned(p: *const c_void) -> bool {
     unsafe { mi_any_heap_contains(p) }
 }
@@ -504,7 +447,6 @@ pub unsafe extern "C" fn mi_check_owned(p: *const c_void) -> bool {
 /// teardown, reassignment, queue relink, and non-protocol metadata mutation must
 /// not race; protocol remote-free publication is permitted while these
 /// inspected fields stay stable. No pointer or witness is retained.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_unsafe_heap_page_is_under_utilized(
     heap: *mut mi_heap_t,
     p: *mut c_void,

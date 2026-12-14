@@ -5,16 +5,30 @@
 #include <malloc/malloc.h>
 #include <mach/mach.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
-#include "mimalloc.h"
 
-// Defined in src/platform/macos.rs; each classifies `p` with one page-map lookup.
-bool _mi_macos_free(void* p);
-size_t _mi_macos_size(const void* p);
-bool _mi_macos_owns(const void* p);
-void _mi_macos_fork_prepare(void);
-void _mi_macos_fork_reopen(void);
+#define RIMALLOC_HIDDEN __attribute__((visibility("hidden")))
+
+// Defined in src/raw/macos_interpose.rs with private_extern visibility.
+RIMALLOC_HIDDEN void* __rimalloc_macos_malloc(size_t size);
+RIMALLOC_HIDDEN void* __rimalloc_macos_zalloc(size_t size);
+RIMALLOC_HIDDEN void* __rimalloc_macos_realloc(void* p, size_t size);
+RIMALLOC_HIDDEN bool __rimalloc_macos_free_owned(void* p);
+RIMALLOC_HIDDEN void __rimalloc_macos_free(void* p);
+RIMALLOC_HIDDEN void* __rimalloc_macos_valloc(size_t size);
+RIMALLOC_HIDDEN int __rimalloc_macos_posix_memalign(void** p, size_t alignment, size_t size);
+RIMALLOC_HIDDEN void* __rimalloc_macos_malloc_aligned(size_t size, size_t alignment);
+RIMALLOC_HIDDEN size_t __rimalloc_macos_good_size(size_t size);
+RIMALLOC_HIDDEN size_t __rimalloc_macos_size(const void* p);
+RIMALLOC_HIDDEN bool __rimalloc_macos_owns(const void* p);
+RIMALLOC_HIDDEN void __rimalloc_macos_collect(bool force);
+RIMALLOC_HIDDEN bool __rimalloc_macos_in_heap_region(const void* p);
+RIMALLOC_HIDDEN void __rimalloc_macos_stats_print(void);
+RIMALLOC_HIDDEN void __rimalloc_macos_process_init(void);
+RIMALLOC_HIDDEN void __rimalloc_macos_fork_prepare(void);
+RIMALLOC_HIDDEN void __rimalloc_macos_fork_reopen(void);
 
 // libmalloc protects the zone's VM pages when changing its name. Isolate the
 // table so those protection changes cannot cover other allocator globals.
@@ -31,7 +45,7 @@ static void* allocation_result(void* p) {
 }
 
 // Darwin malloc returns 16-byte aligned blocks. On 64-bit targets every
-// mimalloc size class of at least 16 bytes is a multiple of 16, so raising
+// rimalloc size class of at least 16 bytes is a multiple of 16, so raising
 // smaller requests to 16 keeps the plain allocation fast path aligned.
 _Static_assert(sizeof(void*) == 8, "the 16-byte request floor assumes 64-bit size classes");
 static size_t darwin_request(size_t size) {
@@ -39,7 +53,7 @@ static size_t darwin_request(size_t size) {
 }
 
 static void* mac_malloc(size_t size) {
-  return allocation_result(mi_malloc(darwin_request(size)));
+  return allocation_result(__rimalloc_macos_malloc(darwin_request(size)));
 }
 
 static void* mac_calloc(size_t count, size_t size) {
@@ -48,7 +62,7 @@ static void* mac_calloc(size_t count, size_t size) {
     errno = ENOMEM;
     return NULL;
   }
-  return allocation_result(mi_zalloc(darwin_request(total)));
+  return allocation_result(__rimalloc_macos_zalloc(darwin_request(total)));
 }
 
 // dyld does not interpose references originating in this image. These calls
@@ -63,33 +77,33 @@ static void free_foreign(void* p) {
 // The allocator's own OS calls leave errno unchanged, so only the libmalloc
 // path needs to preserve it.
 static void mac_free(void* p) {
-  if (p != NULL && !_mi_macos_free(p)) free_foreign(p);
+  if (p != NULL && !__rimalloc_macos_free_owned(p)) free_foreign(p);
 }
 
 static void* mac_realloc(void* p, size_t size) {
   if (p == NULL) return mac_malloc(size);
-  if (!_mi_macos_owns(p)) return realloc(p, size);
-  return allocation_result(mi_realloc(p, darwin_request(size)));
+  if (!__rimalloc_macos_owns(p)) return realloc(p, size);
+  return allocation_result(__rimalloc_macos_realloc(p, darwin_request(size)));
 }
 
 static void* mac_reallocf(void* p, size_t size) {
   if (p == NULL) return mac_malloc(size);
-  if (!_mi_macos_owns(p)) return reallocf(p, size);
-  void* q = mi_realloc(p, darwin_request(size));
+  if (!__rimalloc_macos_owns(p)) return reallocf(p, size);
+  void* q = __rimalloc_macos_realloc(p, darwin_request(size));
   if (q == NULL) {
-    mi_free(p);
+    __rimalloc_macos_free(p);
     errno = ENOMEM;
   }
   return q;
 }
 
 static void* mac_valloc(size_t size) {
-  return allocation_result(mi_valloc(size));
+  return allocation_result(__rimalloc_macos_valloc(size));
 }
 
 static int mac_posix_memalign(void** p, size_t alignment, size_t size) {
   int saved_errno = errno;
-  int result = mi_posix_memalign(p, alignment, size);
+  int result = __rimalloc_macos_posix_memalign(p, alignment, size);
   errno = saved_errno;
   return result;
 }
@@ -99,7 +113,7 @@ static void* mac_memalign_checked(size_t alignment, size_t size) {
     errno = EINVAL;
     return NULL;
   }
-  return allocation_result(mi_malloc_aligned(size, alignment));
+  return allocation_result(__rimalloc_macos_malloc_aligned(size, alignment));
 }
 
 #if __MAC_OS_X_VERSION_MIN_REQUIRED >= 101500
@@ -108,7 +122,7 @@ static void* mac_aligned_alloc(size_t alignment, size_t size) {
     errno = EINVAL;
     return NULL;
   }
-  return allocation_result(mi_malloc_aligned(size, alignment));
+  return allocation_result(__rimalloc_macos_malloc_aligned(size, alignment));
 }
 #endif
 
@@ -128,12 +142,12 @@ static char* mac_strndup(const char* s, size_t size) {
 
 static size_t mac_size(const void* p) {
   if (p == NULL) return 0;
-  size_t size = _mi_macos_size(p);
+  size_t size = __rimalloc_macos_size(p);
   return size != 0 ? size : malloc_size(p);
 }
 
 static size_t mac_good_size(size_t size) {
-  return mi_good_size(darwin_request(size));
+  return __rimalloc_macos_good_size(darwin_request(size));
 }
 
 static malloc_zone_t* mac_default_zone(void) {
@@ -141,12 +155,12 @@ static malloc_zone_t* mac_default_zone(void) {
 }
 
 static malloc_zone_t* mac_zone_from_ptr(const void* p) {
-  return _mi_macos_owns(p) ? &mi_zone : malloc_zone_from_ptr(p);
+  return __rimalloc_macos_owns(p) ? &mi_zone : malloc_zone_from_ptr(p);
 }
 
 static size_t zone_size(malloc_zone_t* zone, const void* p) {
   (void)zone;
-  return _mi_macos_size(p);
+  return __rimalloc_macos_size(p);
 }
 
 static void* zone_malloc(malloc_zone_t* zone, size_t size) {
@@ -206,13 +220,13 @@ static void zone_free_definite_size(malloc_zone_t* zone, void* p, size_t size) {
 
 static size_t zone_pressure_relief(malloc_zone_t* zone, size_t goal) {
   (void)zone; (void)goal;
-  mi_collect(true);
+  __rimalloc_macos_collect(true);
   return 0;
 }
 
 static boolean_t zone_claimed_address(malloc_zone_t* zone, void* p) {
   (void)zone;
-  return mi_is_in_heap_region(p);
+  return __rimalloc_macos_in_heap_region(p);
 }
 
 static kern_return_t intro_enumerator(task_t task, void* context, unsigned mask,
@@ -230,11 +244,11 @@ static size_t intro_good_size(malloc_zone_t* zone, size_t size) {
 static boolean_t intro_check(malloc_zone_t* zone) { (void)zone; return true; }
 static void intro_print(malloc_zone_t* zone, boolean_t verbose) {
   (void)zone; (void)verbose;
-  mi_stats_print(NULL);
+  __rimalloc_macos_stats_print();
 }
 static void intro_log(malloc_zone_t* zone, void* p) { (void)zone; (void)p; }
-static void intro_force_lock(malloc_zone_t* zone) { (void)zone; _mi_macos_fork_prepare(); }
-static void intro_force_unlock(malloc_zone_t* zone) { (void)zone; _mi_macos_fork_reopen(); }
+static void intro_force_lock(malloc_zone_t* zone) { (void)zone; __rimalloc_macos_fork_prepare(); }
+static void intro_force_unlock(malloc_zone_t* zone) { (void)zone; __rimalloc_macos_fork_reopen(); }
 static boolean_t intro_locked(malloc_zone_t* zone) { (void)zone; return false; }
 static void intro_statistics(malloc_zone_t* zone, malloc_statistics_t* stats) {
   (void)zone;
@@ -286,7 +300,7 @@ static malloc_zone_t* first_zone(void) {
 // first registered zone. Making this zone the first one also covers programs
 // that link the allocator statically, where dyld ignores __interpose tuples.
 __attribute__((constructor(101))) static void mac_register_zone(void) {
-  mi_process_init();
+  __rimalloc_macos_process_init();
   malloc_zone_t* purgeable = malloc_default_purgeable_zone();
   malloc_zone_register(&mi_zone);
   // Unregistering a zone moves the last registered zone, this one, into its

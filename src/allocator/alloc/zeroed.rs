@@ -20,7 +20,6 @@ use super::{
 /// reenter heap mutation. A nonnull result is allocator-owned and may be
 /// released with `mi_free`.
 // SAFETY: this exported entry preserves the raw thread-heap and scalar-size ABI.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_zalloc(theap: *mut mi_theap_t, size: usize) -> *mut c_void {
     // SAFETY: the raw-boundary contract is the unaligned zeroing dispatch's contract.
     unsafe { mi_theap_malloc_zero_fast(theap, size, true, ptr::null_mut()) }
@@ -46,7 +45,6 @@ pub(super) unsafe fn mi_theap_zalloc_typed(
 /// Allocate and zero `size` bytes from the current thread's default heap.
 ///
 /// A nonnull result is allocator-owned and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_zalloc(size: usize) -> *mut c_void {
     // SAFETY: allocator lifecycle supplies the current default/lazy heap and
     // exclusive local allocation epoch for this validated raw-size dispatch.
@@ -63,7 +61,6 @@ pub extern "C" fn mi_zalloc(size: usize) -> *mut c_void {
 /// `mi_free`.
 // SAFETY: this exported heap entry validates and localizes the raw heap before
 // typed zeroing allocation dispatch.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_zalloc(heap: *mut mi_heap_t, size: usize) -> *mut c_void {
     // SAFETY: the caller keeps the raw heap live and current-thread owned while
     // it is validated. This intentionally precedes layout validation.
@@ -93,7 +90,6 @@ pub unsafe extern "C" fn mi_heap_zalloc(heap: *mut mi_heap_t, size: usize) -> *m
 /// released with `mi_free`.
 // SAFETY: this exported entry preserves the raw thread-heap and product ABI and
 // validates the calloc request before zeroing allocation dispatch.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_calloc(
     theap: *mut mi_theap_t,
     count: usize,
@@ -130,7 +126,6 @@ pub unsafe extern "C" fn mi_theap_calloc(
 // Retained as an exported C ABI allocation symbol; release cdylib builds may
 // reference it only from external dynamic callers.
 #[allow(dead_code)]
-#[cfg_attr(not(mi_c_malloc_fast), unsafe(no_mangle))]
 pub extern "C" fn mi_calloc(count: usize, size: usize) -> *mut c_void {
     if let Some(req) = calloc_request_or_report(count, size) {
         // SAFETY: allocator lifecycle supplies the current default/lazy heap and
@@ -158,7 +153,6 @@ pub extern "C" fn mi_calloc(count: usize, size: usize) -> *mut c_void {
 /// `mi_free`.
 // SAFETY: this exported heap entry validates the raw heap before the checked
 // product and local zeroing allocation dispatch.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_calloc(
     heap: *mut mi_heap_t,
     count: usize,

@@ -13,7 +13,6 @@ use core::ffi::CStr;
 use core::ffi::{c_char, c_int, c_void};
 use core::{mem::size_of, ptr};
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `p` may be null or must be a pointer previously returned by mimalloc or a
@@ -22,7 +21,6 @@ pub unsafe extern "C" fn mi_malloc_usable_size(p: *const c_void) -> usize {
     unsafe { mi_usable_size(p) }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `p` may be null or must be a pointer previously returned by mimalloc or a
@@ -31,7 +29,6 @@ pub unsafe extern "C" fn mi_malloc_size(p: *const c_void) -> usize {
     unsafe { mi_usable_size(p) }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `p` may be null. A non-null pointer must be suitable for mimalloc heap-region
@@ -42,7 +39,6 @@ pub unsafe extern "C" fn mi_cfree(p: *mut c_void) {
     }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `p` must be valid for writing one pointer. On success the written pointer
@@ -70,7 +66,6 @@ pub unsafe extern "C" fn mi_posix_memalign(
     0
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// The returned pointer, when non-null, must be released through
@@ -81,7 +76,6 @@ pub unsafe extern "C" fn mi_memalign(alignment: usize, size: usize) -> *mut c_vo
     p
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// The returned pointer, when non-null, must be released through
@@ -90,7 +84,6 @@ pub unsafe extern "C" fn mi_valloc(size: usize) -> *mut c_void {
     unsafe { mi_memalign(crate::os::_mi_os_page_size_typed().get(), size) }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// The returned pointer, when non-null, must be released through
@@ -104,7 +97,6 @@ pub unsafe extern "C" fn mi_pvalloc(size: usize) -> *mut c_void {
     unsafe { mi_malloc_aligned(asize, psize) }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// The returned pointer, when non-null, must be released through
@@ -115,7 +107,6 @@ pub unsafe extern "C" fn mi_aligned_alloc(alignment: usize, size: usize) -> *mut
     p
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `p` may be null or must be a pointer previously returned by mimalloc or a
@@ -134,7 +125,6 @@ pub unsafe extern "C" fn mi_reallocarray(p: *mut c_void, count: usize, size: usi
     }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `ptrp` must be valid for reading and writing one pointer. `*ptrp` may be
@@ -170,11 +160,11 @@ pub unsafe extern "C" fn mi_reallocarr(ptrp: *mut *mut c_void, count: usize, siz
     0
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `p` may be null or must be a pointer previously returned by mimalloc or a
 /// compatible allocation entry point.
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn mi__expand(p: *mut c_void, newsize: usize) -> *mut c_void {
     let res = unsafe { mi_expand(p, newsize) };
     if res.is_null() {
@@ -183,7 +173,6 @@ pub unsafe extern "C" fn mi__expand(p: *mut c_void, newsize: usize) -> *mut c_vo
     res
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `s` may be null or must point to a readable nul-terminated multibyte string.
@@ -192,7 +181,6 @@ pub unsafe extern "C" fn mi_mbsdup(s: *const u8) -> *mut u8 {
     unsafe { mi_strdup(s.cast::<c_char>()).cast::<u8>() }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `s` may be null or must point to a readable nul-terminated wide string. The
@@ -216,7 +204,6 @@ pub unsafe extern "C" fn mi_wcsdup(s: *const c_wchar) -> *mut c_wchar {
     p
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `buf` and `size`, when non-null, must be valid for writing one value.
@@ -236,7 +223,6 @@ pub unsafe extern "C" fn mi_wdupenv_s(
     EINVAL
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `p` may be null or must be a mimalloc-compatible allocation pointer. The
@@ -254,7 +240,6 @@ pub unsafe extern "C" fn mi_aligned_offset_recalloc(
     }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `p` may be null or must be a mimalloc-compatible allocation pointer. The
@@ -269,7 +254,6 @@ pub unsafe extern "C" fn mi_aligned_recalloc(
     unsafe { crate::allocator::aligned::mi_recalloc_aligned(p, newcount, size, alignment) }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `buf` and `size`, when non-null, must be valid for writing one value. `name`

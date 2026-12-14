@@ -29,18 +29,15 @@ jobs:
         run: |
           scripts/check-lints.sh
           scripts/check-features.sh
-      - name: ABI, layout, and boundaries
+      - name: ABI, symbols, and boundaries
         run: |
           scripts/check-api-inventory.py
           scripts/check-layer-boundaries.py
           scripts/check-ffi-boundary.py
           scripts/check-raw-facade.sh
-          scripts/check-layout.sh
-          scripts/check-abi-symbols.sh
+          scripts/check-symbols.py
           scripts/check-strict-types.py
           scripts/check-policy-boundaries.py
-      - name: Feature-sensitive ABI
-        run: scripts/check-feature-abi.sh
       - name: No-default builds
         run: |
           cargo check --no-default-features
@@ -80,8 +77,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.92.0
       - name: Core tests
         run: cargo test --quiet --features std
-      - name: Layout matrix
-        run: scripts/check-layout.sh
+      - name: Symbol hygiene
+        run: scripts/check-symbols.py
       # The loader's rules for a library's thread-local storage differ by
       # architecture: these consumers load and link the real artifacts.
       - name: Build release artifacts for C/C++ consumers
@@ -121,8 +118,8 @@ jobs:
         run: scripts/check-no-std-consumer.sh
       - name: DYLD interposition with native C and C++ consumers
         run: scripts/check-macos-interpose.py
-      - name: C header layout parity
-        run: scripts/check-layout.sh
+      - name: Symbol hygiene
+        run: scripts/check-symbols.py
       - name: Install nightly for native sanitizers
         run: rustup toolchain install nightly --component rust-src
       - name: Native AddressSanitizer
@@ -219,15 +216,3 @@ jobs:
         run: rustup toolchain install nightly --component rust-src
       - name: TSan concurrency tests
         run: SANITIZER=thread SANITIZER_TOOLCHAIN=nightly scripts/check-sanitizers.sh
-
-  valgrind:
-    name: Valgrind tracking parity
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Valgrind
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y valgrind
-      - name: Valgrind tracking parity
-        run: scripts/check-valgrind-tracking-parity.py

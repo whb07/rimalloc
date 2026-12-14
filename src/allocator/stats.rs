@@ -220,14 +220,12 @@ pub use counters::{mi_stats_header_init, mi_stats_init};
 pub(crate) use process::{_mi_clock_end, _mi_clock_now, _mi_clock_start, _mi_stats_init};
 use render::_mi_stats_print;
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_stats_get_bin_size(bin: usize) -> usize {
     counters::stats_get_bin_size(bin)
 }
 
 /// # Safety
 /// Any non-null output pointers must be valid for writing one `usize`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_process_info(
     elapsed_msecs: *mut usize,
     user_msecs: *mut usize,
@@ -255,13 +253,11 @@ pub unsafe extern "C" fn mi_process_info(
 
 /// # Safety
 /// Output callbacks and argument pointers must follow the C ABI contract when non-null.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_process_info_print_out(out: Option<mi_output_fun>, arg: *mut c_void) {
     // SAFETY: the compatibility boundary forwards the callback contract.
     unsafe { render::mi_process_info_print_out_impl(out, arg) }
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_process_info_print() {
     render::mi_process_info_print_impl()
 }
@@ -270,7 +266,6 @@ pub extern "C" fn mi_process_info_print() {
 /// `stats` must be null or point to a live, aligned initialized `mi_stats_t` that remains readable
 /// and stable against mutation during the initial value copy. If `output_buf` is non-null it must be
 /// uniquely writable for `output_size` bytes for the duration of this call.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
 pub unsafe extern "C" fn mi_stats_get_json_from(
     stats: *const mi_stats_t,
     output_size: usize,
@@ -283,7 +278,6 @@ pub unsafe extern "C" fn mi_stats_get_json_from(
 /// # Safety
 /// `subproc_id` must identify a live subproc. If `buf` is non-null it must be writable for
 /// `buf_size` bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_subproc_stats_get_json(
     subproc_id: mi_subproc_id_t,
     buf_size: usize,
@@ -304,7 +298,6 @@ pub unsafe extern "C" fn mi_subproc_stats_get_json(
 /// during this call. Any associated local thread heap must be current-thread owned and exclusively
 /// available for destructive stats merge. If `buf` is non-null it must be uniquely writable for
 /// `buf_size` bytes for the duration of this call.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_stats_get_json(
     heap: *mut mi_heap_t,
     buf_size: usize,
@@ -322,7 +315,6 @@ pub unsafe extern "C" fn mi_heap_stats_get_json(
 
 /// # Safety
 /// If `buf` is non-null it must be writable for `buf_size` bytes.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_stats_get_json(buf_size: usize, buf: *mut c_char) -> *mut c_char {
     // SAFETY: the current subproc is live and the caller provides the output buffer contract.
     unsafe { mi_subproc_stats_get_json(mi_subproc_current(), buf_size, buf) }
@@ -332,7 +324,6 @@ pub unsafe extern "C" fn mi_stats_get_json(buf_size: usize, buf: *mut c_char) ->
 /// `stats` must be null or point to a live, aligned initialized `mi_stats_t` that remains readable
 /// and stable against mutation during the initial value copy. If `buf` is non-null it must be
 /// uniquely writable for `buf_size` bytes for the duration of this call.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_stats_as_json(
     stats: *mut mi_stats_t,
     buf_size: usize,
@@ -463,7 +454,6 @@ unsafe fn mi_heap_get_stats_borrowed(heap: BorrowedHeap) -> *const mi_stats_t {
 /// The heap stats source must be exclusively available: no counter updates, other merge/reset, or
 /// teardown may race the destructive merge and zeroing. Concurrent access to the subprocess
 /// destination is permitted only through the atomic stats protocol.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_stats_merge_to_subproc(heap: *mut mi_heap_t) {
     let heap = if heap.is_null() {
         // SAFETY: the runtime keeps the initialized main heap live for this destructive merge.
@@ -492,7 +482,6 @@ pub unsafe extern "C" fn mi_heap_stats_merge_to_subproc(heap: *mut mi_heap_t) {
 /// must exclude concurrent main-heap counter updates, merge/reset operations, and teardown while
 /// its statistics are destructively merged and zeroed. Concurrent subprocess destination updates
 /// are permitted only through the atomic stats protocol.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_stats_reset() {
     // SAFETY: the contract keeps the default thread heap live for this initialization query.
     if !unsafe { mi_theap_is_initialized(_mi_theap_default()) } {
@@ -513,7 +502,6 @@ pub unsafe extern "C" fn mi_stats_reset() {
 /// must exclude concurrent main-heap counter updates, merge/reset operations, and teardown while
 /// its statistics are destructively merged and zeroed. Concurrent subprocess destination updates
 /// are permitted only through the atomic stats protocol.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_stats_merge() {
     // SAFETY: merging is identical to `mi_stats_reset` and forwards the same caller contract.
     unsafe { mi_stats_reset() };
@@ -524,7 +512,6 @@ pub unsafe extern "C" fn mi_stats_merge() {
 /// during the snapshot. Any current-local thread heap must be exclusively available for destructive
 /// merge. A non-null output callback and its opaque argument must remain valid for synchronous
 /// invocation and the callback must not unwind.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_stats_print_out(
     heap: *mut mi_heap_t,
     out: Option<mi_output_fun>,
@@ -625,7 +612,6 @@ unsafe extern "C" fn mi_heap_aggregate_visitor(heap: *mut mi_heap_t, arg: *mut c
 /// non-null output callback and its opaque argument must remain valid for synchronous invocation
 /// and must not unwind. During per-heap callbacks it must not reenter operations that create,
 /// destroy, or relink heaps in this subprocess because its heap lock is held.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_subproc_heap_stats_print_out(
     subproc_id: mi_subproc_id_t,
     out: Option<mi_output_fun>,
@@ -658,7 +644,6 @@ pub unsafe extern "C" fn mi_subproc_heap_stats_print_out(
 /// `subproc_id` must identify a live initialized subprocess whose stats storage remains allocated;
 /// protocol atomic counter updates are permitted. `stats` must point to a live, aligned,
 /// exclusively writable initialized `mi_stats_t` and must not overlap the subprocess stats.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_subproc_stats_get_exclusive(
     subproc_id: mi_subproc_id_t,
     stats: *mut mi_stats_t,
@@ -680,7 +665,6 @@ pub unsafe extern "C" fn mi_subproc_stats_get_exclusive(
 /// allocated during synchronous traversal; registry teardown must not race this call. `stats` must
 /// point to a live, aligned, exclusively writable initialized `mi_stats_t` that does not overlap a
 /// source stats object. Protocol atomic counter updates are permitted.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_subproc_stats_get(
     subproc_id: mi_subproc_id_t,
     stats: *mut mi_stats_t,
@@ -712,7 +696,6 @@ pub unsafe extern "C" fn mi_subproc_stats_get(
 /// not overlap allocator-owned source statistics. The current subprocess and its heap registry must
 /// remain live without teardown during the synchronous snapshot; protocol atomic updates are
 /// permitted.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_stats_get(stats: *mut mi_stats_t) -> bool {
     // SAFETY: the current subprocess, heap registry, and exclusive destination satisfy the delegated
     // synchronous snapshot contract.
@@ -725,7 +708,6 @@ pub unsafe extern "C" fn mi_stats_get(stats: *mut mi_stats_t) -> bool {
 /// available for destructive stats merge. `stats` must point to a live, aligned, exclusively
 /// writable initialized `mi_stats_t` that does not overlap the heap stats. Protocol atomic updates
 /// to heap counters are permitted.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_stats_get(heap: *mut mi_heap_t, stats: *mut mi_stats_t) -> bool {
     if stats.is_null() {
         return false;
@@ -749,14 +731,12 @@ pub unsafe extern "C" fn mi_heap_stats_get(heap: *mut mi_heap_t, stats: *mut mi_
 
 /// # Safety
 /// May collect current-thread allocator state and must not race with allocator teardown.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_collect_reduce(_target_thread_owned: usize) {
     unsafe { crate::allocator::thread_heap::mi_collect(false) };
 }
 
 /// # Safety
 /// `subproc_id` must identify a live subproc and any output callback must obey the C ABI.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_subproc_stats_print_out(
     subproc_id: mi_subproc_id_t,
     out: Option<mi_output_fun>,
@@ -782,14 +762,12 @@ pub unsafe extern "C" fn mi_subproc_stats_print_out(
 
 /// # Safety
 /// Any output callback must obey the C ABI.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_stats_print_out(out: Option<mi_output_fun>, arg: *mut c_void) {
     unsafe { mi_subproc_stats_print_out(mi_subproc_current(), out, arg) };
 }
 
 /// # Safety
 /// `out`, when non-null, must be a valid `mi_output_fun` callback pointer encoded as `void*`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_stats_print(out: *mut c_void) {
     let out_fun = if out.is_null() {
         None
@@ -802,7 +780,6 @@ pub unsafe extern "C" fn mi_stats_print(out: *mut c_void) {
 
 /// # Safety
 /// Any output callback must obey the C ABI.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_thread_stats_print_out(out: Option<mi_output_fun>, arg: *mut c_void) {
     let theap = unsafe { _mi_theap_default() };
     if theap.is_null() || !unsafe { mi_theap_is_initialized(theap) } {

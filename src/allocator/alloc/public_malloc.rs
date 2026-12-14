@@ -13,7 +13,6 @@ use super::{
 /// # Safety
 /// `size` must not exceed `MI_SMALL_SIZE_MAX`. A nonnull result is allocator-owned
 /// and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_malloc_small(size: usize) -> *mut c_void {
     // SAFETY: the caller-provided bound and allocator lifecycle keep the default
     // heap's local queues, direct cache, free lists, and stats exclusively owned
@@ -26,7 +25,6 @@ pub unsafe extern "C" fn mi_malloc_small(size: usize) -> *mut c_void {
 /// thread-heap initialization is enabled; otherwise it must be a live initialized
 /// current-thread heap, with exclusive access to its local allocation state. A
 /// nonnull result is allocator-owned and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_malloc_small(theap: *mut mi_theap_t, size: usize) -> *mut c_void {
     // SAFETY: the caller-provided bound and heap contract keep the selected
     // current-thread allocation state exclusively owned through dispatch.
@@ -46,7 +44,6 @@ pub unsafe extern "C" fn mi_theap_malloc_small(theap: *mut mi_theap_t, size: usi
 /// arguments must remain valid, must not incompatibly reenter local heap state,
 /// and must not unwind. `size` must not exceed `MI_SMALL_SIZE_MAX`. A nonnull
 /// result is allocator-owned and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_malloc_small(heap: *mut mi_heap_t, size: usize) -> *mut c_void {
     // SAFETY: the caller proves that nonnull `heap` is live initialized heap
     // metadata; this operation only classifies that raw pointer.
@@ -87,7 +84,6 @@ pub unsafe extern "C" fn mi_heap_malloc_small(heap: *mut mi_heap_t, size: usize)
 /// synchronously must remain valid, must not incompatibly reenter local heap
 /// state, and must not unwind. A nonnull result is allocator-owned and may be
 /// released with `mi_free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_malloc(theap: *mut mi_theap_t, size: usize) -> *mut c_void {
     // SAFETY: the raw-boundary contract is the unaligned allocation dispatch's contract.
     unsafe { mi_theap_malloc_zero_fast(theap, size, false, ptr::null_mut()) }
@@ -96,7 +92,6 @@ pub unsafe extern "C" fn mi_theap_malloc(theap: *mut mi_theap_t, size: usize) ->
 /// Allocate `size` bytes from the current thread's default heap.
 ///
 /// A nonnull result is allocator-owned and may be released with `mi_free`.
-#[cfg_attr(not(mi_c_malloc_fast), unsafe(no_mangle))]
 pub extern "C" fn mi_malloc(size: usize) -> *mut c_void {
     // SAFETY: allocator lifecycle supplies the current default/lazy heap and
     // exclusive local allocation epoch for this scalar allocation dispatch.
@@ -117,7 +112,6 @@ pub extern "C" fn mi_malloc(size: usize) -> *mut c_void {
 /// and may be released with `mi_free`.
 // SAFETY: this raw boundary first classifies caller-proven live heap metadata,
 // then validates the layout before terminal typed allocation dispatch.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_malloc(heap: *mut mi_heap_t, size: usize) -> *mut c_void {
     // SAFETY: the raw-boundary contract keeps any nonnull heap metadata live,
     // current-thread owned, and stable through this classification.
@@ -136,7 +130,6 @@ pub unsafe extern "C" fn mi_heap_malloc(heap: *mut mi_heap_t, size: usize) -> *m
 /// # Safety
 /// `size` must not exceed `MI_SMALL_SIZE_MAX`. A nonnull result is allocator-owned
 /// and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_zalloc_small(size: usize) -> *mut c_void {
     // SAFETY: the caller-provided bound and allocator lifecycle keep the default
     // heap's local queues, direct cache, free lists, and stats exclusively owned
@@ -149,7 +142,6 @@ pub unsafe extern "C" fn mi_zalloc_small(size: usize) -> *mut c_void {
 /// thread-heap initialization is enabled; otherwise it must be a live initialized
 /// current-thread heap, with exclusive access to its local allocation state. A
 /// nonnull result is allocator-owned and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_zalloc_small(theap: *mut mi_theap_t, size: usize) -> *mut c_void {
     // SAFETY: the caller-provided bound and heap contract keep the selected
     // current-thread allocation state exclusively owned through dispatch.
@@ -169,7 +161,6 @@ pub unsafe extern "C" fn mi_theap_zalloc_small(theap: *mut mi_theap_t, size: usi
 /// arguments must remain valid, must not incompatibly reenter local heap state,
 /// and must not unwind. `size` must not exceed `MI_SMALL_SIZE_MAX`. A nonnull
 /// result is allocator-owned and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_zalloc_small(heap: *mut mi_heap_t, size: usize) -> *mut c_void {
     // SAFETY: the caller proves that nonnull `heap` is live initialized heap
     // metadata; this operation only classifies that raw pointer.

@@ -28,7 +28,7 @@ use crate::types::{
     MI_SMALL_SIZE_MAX, mi_block_t, mi_heap_t, mi_theap_t,
 };
 
-mod thread_heap;
+pub(crate) mod thread_heap;
 
 #[allow(unused_imports)]
 pub use thread_heap::{
@@ -338,7 +338,6 @@ unsafe fn mi_theap_malloc_zero_aligned_at_generic(
 /// # Safety
 /// `alignment` must be valid for aligned allocation. Returned memory must be released through this
 /// allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_malloc_aligned_at(
     size: usize,
     alignment: usize,
@@ -350,26 +349,13 @@ pub unsafe extern "C" fn mi_malloc_aligned_at(
 /// # Safety
 /// `alignment` must be valid for aligned allocation. Returned memory must be released through this
 /// allocator.
-#[cfg(not(mi_c_malloc_fast))]
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut c_void {
     unsafe { mi_theap_malloc_aligned(_mi_theap_default(), size, alignment) }
-}
-
-#[cfg(mi_c_malloc_fast)]
-unsafe extern "C" {
-    /// Defined with the C ABI entry stubs in the fast C override build.
-    ///
-    /// # Safety
-    /// `alignment` must be valid for aligned allocation. Returned memory must be released through
-    /// this allocator.
-    pub fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut c_void;
 }
 
 /// # Safety
 /// `alignment` must be valid for aligned allocation. If `block_size` is non-null it must be
 /// writable for one `usize`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_umalloc_aligned(
     size: usize,
     alignment: usize,
@@ -383,7 +369,6 @@ pub unsafe extern "C" fn mi_umalloc_aligned(
 /// # Safety
 /// `alignment` must be valid for aligned allocation. Returned memory must be released through this
 /// allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_zalloc_aligned_at(
     size: usize,
     alignment: usize,
@@ -395,7 +380,6 @@ pub unsafe extern "C" fn mi_zalloc_aligned_at(
 /// # Safety
 /// `alignment` must be valid for aligned allocation. Returned memory must be released through this
 /// allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_zalloc_aligned(size: usize, alignment: usize) -> *mut c_void {
     unsafe { mi_theap_zalloc_aligned(_mi_theap_default(), size, alignment) }
 }
@@ -403,7 +387,6 @@ pub unsafe extern "C" fn mi_zalloc_aligned(size: usize, alignment: usize) -> *mu
 /// # Safety
 /// `alignment` must be valid for aligned allocation. If `block_size` is non-null it must be
 /// writable for one `usize`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_uzalloc_aligned(
     size: usize,
     alignment: usize,
@@ -417,7 +400,6 @@ pub unsafe extern "C" fn mi_uzalloc_aligned(
 /// # Safety
 /// `alignment` must be valid for aligned allocation. Returned memory must be released through this
 /// allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_calloc_aligned_at(
     count: usize,
     size: usize,
@@ -430,7 +412,6 @@ pub unsafe extern "C" fn mi_calloc_aligned_at(
 /// # Safety
 /// `alignment` must be valid for aligned allocation. Returned memory must be released through this
 /// allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_calloc_aligned(
     count: usize,
     size: usize,
@@ -441,7 +422,6 @@ pub unsafe extern "C" fn mi_calloc_aligned(
 
 /// # Safety
 /// `heap` must be a valid heap pointer. `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_malloc_aligned_at(
     heap: *mut mi_heap_t,
     size: usize,
@@ -482,7 +462,6 @@ unsafe fn mi_heap_malloc_aligned_at_typed(
 
 /// # Safety
 /// `heap` must be a valid heap pointer. `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_malloc_aligned(
     heap: *mut mi_heap_t,
     size: usize,
@@ -500,7 +479,6 @@ pub unsafe extern "C" fn mi_heap_malloc_aligned(
 
 /// # Safety
 /// `heap` must be a valid heap pointer. `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_zalloc_aligned_at(
     heap: *mut mi_heap_t,
     size: usize,
@@ -519,7 +497,6 @@ pub unsafe extern "C" fn mi_heap_zalloc_aligned_at(
 
 /// # Safety
 /// `heap` must be a valid heap pointer. `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_zalloc_aligned(
     heap: *mut mi_heap_t,
     size: usize,
@@ -537,7 +514,6 @@ pub unsafe extern "C" fn mi_heap_zalloc_aligned(
 
 /// # Safety
 /// `heap` must be a valid heap pointer. `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_calloc_aligned_at(
     heap: *mut mi_heap_t,
     count: usize,
@@ -590,7 +566,6 @@ unsafe fn mi_heap_calloc_aligned_at_typed(
 
 /// # Safety
 /// `heap` must be a valid heap pointer. `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_calloc_aligned(
     heap: *mut mi_heap_t,
     count: usize,
@@ -1049,7 +1024,6 @@ pub unsafe fn mi_theap_recalloc_aligned(
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
 /// valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_realloc_aligned_at(
     p: *mut c_void,
     newsize: usize,
@@ -1062,7 +1036,6 @@ pub unsafe extern "C" fn mi_realloc_aligned_at(
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
 /// valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_realloc_aligned(
     p: *mut c_void,
     newsize: usize,
@@ -1074,7 +1047,6 @@ pub unsafe extern "C" fn mi_realloc_aligned(
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
 /// valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_rezalloc_aligned_at(
     p: *mut c_void,
     newsize: usize,
@@ -1087,7 +1059,6 @@ pub unsafe extern "C" fn mi_rezalloc_aligned_at(
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
 /// valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_rezalloc_aligned(
     p: *mut c_void,
     newsize: usize,
@@ -1099,7 +1070,6 @@ pub unsafe extern "C" fn mi_rezalloc_aligned(
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
 /// valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_recalloc_aligned_at(
     p: *mut c_void,
     newcount: usize,
@@ -1115,7 +1085,6 @@ pub unsafe extern "C" fn mi_recalloc_aligned_at(
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
 /// valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_recalloc_aligned(
     p: *mut c_void,
     newcount: usize,
@@ -1128,7 +1097,6 @@ pub unsafe extern "C" fn mi_recalloc_aligned(
 /// # Safety
 /// `heap` must be a valid heap pointer. `p` must be null or a pointer previously returned by this
 /// allocator, and `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_realloc_aligned_at(
     heap: *mut mi_heap_t,
     p: *mut c_void,
@@ -1187,7 +1155,6 @@ unsafe fn mi_heap_realloc_aligned_at_typed(
 /// # Safety
 /// `heap` must be a valid heap pointer. `p` must be null or a pointer previously returned by this
 /// allocator, and `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_realloc_aligned(
     heap: *mut mi_heap_t,
     p: *mut c_void,
@@ -1239,7 +1206,6 @@ pub unsafe extern "C" fn mi_heap_realloc_aligned(
 /// # Safety
 /// `heap` must be a valid heap pointer. `p` must be null or a pointer previously returned by this
 /// allocator, and `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_rezalloc_aligned_at(
     heap: *mut mi_heap_t,
     p: *mut c_void,
@@ -1286,7 +1252,6 @@ pub unsafe extern "C" fn mi_heap_rezalloc_aligned_at(
 /// # Safety
 /// `heap` must be a valid heap pointer. `p` must be null or a pointer previously returned by this
 /// allocator, and `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_rezalloc_aligned(
     heap: *mut mi_heap_t,
     p: *mut c_void,
@@ -1338,7 +1303,6 @@ pub unsafe extern "C" fn mi_heap_rezalloc_aligned(
 /// # Safety
 /// `heap` must be a valid heap pointer. `p` must be null or a pointer previously returned by this
 /// allocator, and `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_recalloc_aligned_at(
     heap: *mut mi_heap_t,
     p: *mut c_void,
@@ -1412,7 +1376,6 @@ unsafe fn mi_heap_recalloc_aligned_at_typed(
 /// # Safety
 /// `heap` must be a valid heap pointer. `p` must be null or a pointer previously returned by this
 /// allocator, and `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_recalloc_aligned(
     heap: *mut mi_heap_t,
     p: *mut c_void,

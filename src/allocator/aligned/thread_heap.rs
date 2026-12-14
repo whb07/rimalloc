@@ -136,7 +136,6 @@ pub unsafe fn mi_theap_malloc_aligned_at(
 /// # Safety
 /// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
 /// `alignment` must be valid for aligned allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_malloc_aligned(
     theap: *mut mi_theap_t,
     size: usize,

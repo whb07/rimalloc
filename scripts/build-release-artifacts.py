@@ -17,7 +17,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_OUT_DIR = ROOT / "target/release-artifacts"
 CRATE_NAME = "rimalloc"
-HEADER_DIR = ROOT / "mimalloc-3.3.2/include"
+HEADER_DIR = ROOT / "include"
 SIGNING_KEY_ENV = "RIMALLOC_RELEASE_SIGNING_KEY"
 SIGNING_IDENTITY_ENV = "RIMALLOC_RELEASE_SIGNING_IDENTITY"
 DEFAULT_SIGNING_IDENTITY = "rimalloc_release"
@@ -25,10 +25,7 @@ SIGNING_NAMESPACE = "file"
 
 
 HEADER_SPECS = [
-    ("mimalloc.h", "c-api"),
-    ("mimalloc-stats.h", "stats"),
-    ("mimalloc-override.h", "interpose"),
-    ("mimalloc-new-delete.h", "cxx-overrides"),
+    ("rimalloc.h", "c-api"),
 ]
 
 LINK_MODE_NOTES = (

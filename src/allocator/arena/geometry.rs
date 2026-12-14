@@ -5,12 +5,10 @@
 
 use super::*;
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_arena_min_alignment() -> usize {
     MI_ARENA_SLICE_ALIGN
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_arena_min_size() -> usize {
     MI_ARENA_MIN_SIZE
 }
@@ -239,7 +237,6 @@ pub(super) unsafe fn mi_arena_page_at_slice(
 /// stable while its geometry is read.
 // SAFETY: this exported symbol intentionally preserves the upstream C ABI and
 // its raw arena-id/output-pointer signature.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_arena_area(arena_id: mi_arena_id_t, size: *mut usize) -> *mut c_void {
     if !size.is_null() {
         // SAFETY: the caller guarantees a non-null `size` points to writable
@@ -333,7 +330,6 @@ unsafe fn mi_arenas_contain_ex(p: Option<InteriorUserPtr>, parent: Option<ArenaP
 /// metadata must remain live and stable for the synchronous lookup.
 // SAFETY: this exported symbol intentionally preserves the upstream C ABI and
 // its raw arena-id/address signature.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_arena_contains(arena_id: mi_arena_id_t, p: *const c_void) -> bool {
     // SAFETY: the caller supplies null or a valid registered top-level arena id
     // while the current registry remains stable.

@@ -14,8 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 BUILD_DIR = ROOT / "target/release-thread-stress"
 
 PROBE = r"""
-#include <mimalloc.h>
-#include <mimalloc-stats.h>
+#include <rimalloc.h>
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -33,40 +32,19 @@ PROBE = r"""
 struct stress_arg {
   void* incoming[STRESS_INCOMING];
   size_t id;
-  int use_threadpool;
   int ok;
 };
 
 struct abandoned_arg {
-  mi_heap_t* heap;
+  rimalloc_heap_t* heap;
   void* blocks[ABANDONED_BLOCKS];
   int allocated;
 };
 
-struct visit_counts {
-  size_t areas;
-  size_t blocks;
-  int fields_ok;
-};
-
-static int stats_output_calls = 0;
-
-static int64_t stats_alloc_current(const mi_stats_t* stats) {
-  return stats->malloc_normal.current + stats->malloc_huge.current;
-}
-
-static int64_t stats_alloc_peak(const mi_stats_t* stats) {
-  return stats->malloc_normal.peak + stats->malloc_huge.peak;
-}
-
-static int64_t stats_alloc_total(const mi_stats_t* stats) {
-  return stats->malloc_normal.total + stats->malloc_huge.total;
-}
-
 static int check_block(void* p, size_t size, size_t alignment) {
   if (p == NULL) return 0;
-  if (!mi_check_owned(p)) return 0;
-  if (mi_usable_size(p) < size) return 0;
+  if (!rimalloc_owns(p)) return 0;
+  if (rimalloc_usable_size(p) < size) return 0;
   if (alignment != 0 && ((uintptr_t)p % alignment) != 0) return 0;
   return 1;
 }
@@ -81,69 +59,58 @@ static int churn_allocations(size_t id, size_t rounds) {
     if (slots[slot] != NULL) {
       if ((round % 4) == 0) {
         size_t new_size = 1 + ((round * 31 + id * 17) % 16384);
-        void* resized = mi_realloc(slots[slot], new_size);
+        void* resized = rimalloc_realloc(slots[slot], new_size, 0);
         if (!check_block(resized, new_size, 0)) {
           ok = 0;
-          mi_free(resized);
+          rimalloc_free(resized);
           slots[slot] = NULL;
-        }
-        else {
+        } else {
           slots[slot] = resized;
         }
-      }
-      else {
-        mi_free(slots[slot]);
+      } else {
+        rimalloc_free(slots[slot]);
         slots[slot] = NULL;
       }
-    }
-    else {
+    } else {
       size_t size = 1 + ((round * 41 + id * 29) % 32768);
       void* p = NULL;
       size_t alignment = 0;
-      switch (round % 6) {
+      switch (round % 5) {
         case 0:
-          p = mi_malloc(size);
+          p = rimalloc_alloc(size, 0);
           break;
         case 1:
-          p = mi_zalloc(size);
+          p = rimalloc_zalloc(size, 0);
           break;
         case 2:
           alignment = (size_t)16 << ((round + id) % 4);
-          p = mi_malloc_aligned(size, alignment);
+          p = rimalloc_alloc(size, alignment);
           break;
         case 3:
-          p = mi_realloc(NULL, size);
+          p = rimalloc_realloc(NULL, size, 0);
           break;
-        case 4: {
-          size_t count = 1 + (round % 11);
-          size_t elem_size = 1 + (size / count);
-          size = count * elem_size;
-          p = mi_mallocn(count, elem_size);
-          break;
-        }
         default:
-          p = mi_zalloc_aligned(size, 64);
           alignment = 64;
+          p = rimalloc_zalloc(size, alignment);
           break;
       }
       if (!check_block(p, size, alignment)) {
         ok = 0;
-        mi_free(p);
-      }
-      else {
+        rimalloc_free(p);
+      } else {
         slots[slot] = p;
       }
     }
 
     if ((round % 257) == 0) {
-      mi_collect(false);
+      rimalloc_collect(false);
     }
   }
 
   for (size_t i = 0; i < STRESS_SLOTS; i++) {
-    mi_free(slots[i]);
+    rimalloc_free(slots[i]);
   }
-  mi_collect(true);
+  rimalloc_collect(true);
   return ok;
 }
 
@@ -151,16 +118,11 @@ static void* stress_worker(void* arg) {
   struct stress_arg* result = (struct stress_arg*)arg;
   result->ok = 1;
 
-  mi_thread_init();
-  if (result->use_threadpool) {
-    mi_thread_set_in_threadpool();
-  }
-
   for (size_t i = 0; i < STRESS_INCOMING; i++) {
-    if (result->incoming[i] == NULL || !mi_is_in_heap_region(result->incoming[i])) {
+    if (result->incoming[i] == NULL || !rimalloc_owns(result->incoming[i])) {
       result->ok = 0;
     }
-    mi_free(result->incoming[i]);
+    rimalloc_free(result->incoming[i]);
     result->incoming[i] = NULL;
   }
 
@@ -168,54 +130,24 @@ static void* stress_worker(void* arg) {
     result->ok = 0;
   }
 
-  mi_thread_done();
-  mi_thread_init();
-  void* p = mi_malloc(128 + result->id);
+  void* p = rimalloc_alloc(128 + result->id, 0);
   if (!check_block(p, 128 + result->id, 0)) {
     result->ok = 0;
   }
-  mi_free(p);
-  mi_thread_done();
+  rimalloc_free_sized(p, 128 + result->id, 0);
   return NULL;
-}
-
-static bool visit_abandoned(
-    const mi_heap_t* heap,
-    const mi_heap_area_t* area,
-    void* block,
-    size_t block_size,
-    void* arg) {
-  (void)heap;
-  struct visit_counts* counts = (struct visit_counts*)arg;
-  if (area == NULL || area->blocks == NULL || area->reserved < area->committed ||
-      area->full_block_size < area->block_size) {
-    counts->fields_ok = 0;
-  }
-  if (block == NULL) {
-    counts->areas++;
-  }
-  else {
-    counts->blocks++;
-    if (block_size == 0 || block_size > area->full_block_size) {
-      counts->fields_ok = 0;
-    }
-  }
-  return true;
 }
 
 static void* abandoned_worker(void* arg) {
   struct abandoned_arg* result = (struct abandoned_arg*)arg;
   result->allocated = 1;
-  mi_thread_init();
   for (size_t i = 0; i < ABANDONED_BLOCKS; i++) {
     size_t size = 64 + ((i % 8) * 32);
-    result->blocks[i] = mi_heap_malloc(result->heap, size);
-    if (result->blocks[i] == NULL ||
-        !mi_heap_contains(result->heap, result->blocks[i])) {
+    result->blocks[i] = rimalloc_heap_alloc(result->heap, size, 0);
+    if (result->blocks[i] == NULL || !rimalloc_owns(result->blocks[i])) {
       result->allocated = 0;
     }
   }
-  mi_thread_done();
   return NULL;
 }
 
@@ -236,22 +168,20 @@ static int run_cross_thread_and_lifecycle_stress(void) {
 
     for (size_t t = 0; t < STRESS_THREADS; t++) {
       args[t].id = t + (wave * STRESS_THREADS);
-      args[t].use_threadpool = ((t + wave) % 2) == 0;
       for (size_t i = 0; i < STRESS_INCOMING; i++) {
         size_t size = 1 + (((wave + 1) * (t + 3) * (i + 5)) % 4096);
-        args[t].incoming[i] = mi_malloc(size);
+        args[t].incoming[i] = rimalloc_alloc(size, 0);
         if (!check_block(args[t].incoming[i], size, 0)) {
           all_workers = 0;
         }
       }
       if (pthread_create(&threads[t], NULL, stress_worker, &args[t]) == 0) {
         started++;
-      }
-      else {
+      } else {
         all_started = 0;
         all_workers = 0;
         for (size_t i = 0; i < STRESS_INCOMING; i++) {
-          mi_free(args[t].incoming[i]);
+          rimalloc_free(args[t].incoming[i]);
         }
       }
     }
@@ -264,19 +194,15 @@ static int run_cross_thread_and_lifecycle_stress(void) {
         all_workers = 0;
       }
     }
-    mi_collect(true);
+    rimalloc_collect(true);
   }
 
   return all_started && all_workers;
 }
 
 static int run_abandoned_reclaim_stress(void) {
-  long old_visit_abandoned = mi_option_get(mi_option_visit_abandoned);
-  mi_option_enable(mi_option_visit_abandoned);
-
-  mi_heap_t* heap = mi_heap_new();
+  rimalloc_heap_t* heap = rimalloc_heap_new();
   if (heap == NULL) {
-    mi_option_set(mi_option_visit_abandoned, old_visit_abandoned);
     return 0;
   }
 
@@ -287,91 +213,49 @@ static int run_abandoned_reclaim_stress(void) {
   int started = pthread_create(&thread, NULL, abandoned_worker, &abandoned) == 0;
   int joined = started && pthread_join(thread, NULL) == 0;
 
-  struct visit_counts counts = {0, 0, 1};
-  bool visited = mi_heap_visit_abandoned_blocks(heap, true, visit_abandoned, &counts);
-
-  mi_stats_t before;
-  mi_stats_t after;
-  mi_stats_init(&before);
-  mi_stats_init(&after);
-  int before_ok = mi_heap_stats_get(heap, &before);
-  void* reclaimed = mi_heap_malloc(heap, 96);
-  int reclaim_ok = reclaimed != NULL && mi_heap_contains(heap, reclaimed);
-  int after_ok = mi_heap_stats_get(heap, &after);
+  void* reclaimed = rimalloc_heap_alloc(heap, 96, 16);
+  int reclaim_ok = reclaimed != NULL && rimalloc_owns(reclaimed);
 
   for (size_t i = 0; i < ABANDONED_BLOCKS; i++) {
-    mi_free(abandoned.blocks[i]);
+    rimalloc_free(abandoned.blocks[i]);
   }
-  mi_free(reclaimed);
-  mi_heap_delete(heap);
-  mi_option_set(mi_option_visit_abandoned, old_visit_abandoned);
+  rimalloc_free(reclaimed);
+  rimalloc_heap_destroy(heap);
 
-  int ok = started && joined && abandoned.allocated && visited &&
-           counts.fields_ok && counts.areas > 0 &&
-           before_ok && after_ok && reclaim_ok &&
-           after.pages_reclaim_on_alloc.total >= before.pages_reclaim_on_alloc.total;
-  if (!ok) {
-    fprintf(stderr,
-            "abandoned stress failed: started=%d joined=%d allocated=%d visited=%d fields=%d areas=%zu blocks=%zu before=%d after=%d reclaim=%d before_reclaim=%ld after_reclaim=%ld\n",
-            started,
-            joined,
-            abandoned.allocated,
-            visited ? 1 : 0,
-            counts.fields_ok,
-            counts.areas,
-            counts.blocks,
-            before_ok,
-            after_ok,
-            reclaim_ok,
-            (long)before.pages_reclaim_on_alloc.total,
-            (long)after.pages_reclaim_on_alloc.total);
-  }
-  return ok;
+  return started && joined && abandoned.allocated && reclaim_ok;
 }
 
-static void stats_output(const char* msg, void* arg) {
-  if (arg == (void*)0x51A75 && msg != NULL) {
-    stats_output_calls++;
-  }
-}
+static int run_stats_check(void) {
+  rimalloc_stats_t before;
+  rimalloc_stats_t after;
+  int before_ok = rimalloc_stats(&before);
 
-static int run_shutdown_stats(void) {
-  mi_stats_t before;
-  mi_stats_t after;
-  mi_stats_init(&before);
-  mi_stats_init(&after);
-  int before_ok = mi_stats_get(&before);
-
-  void* p = mi_malloc(8192);
+  void* p = rimalloc_alloc(8192, 0);
   if (!check_block(p, 8192, 0)) {
-    mi_free(p);
+    rimalloc_free(p);
     return 0;
   }
-  mi_free(p);
-  mi_collect(true);
+  rimalloc_free_sized(p, 8192, 0);
+  rimalloc_collect(true);
 
-  int after_ok = mi_stats_get(&after);
-  mi_stats_print_out(stats_output, (void*)0x51A75);
-  int stats_ok = before_ok && after_ok && stats_output_calls > 0 &&
-                 stats_alloc_current(&after) >= 0 &&
-                 stats_alloc_peak(&after) >= stats_alloc_current(&after) &&
-                 stats_alloc_total(&after) >= stats_alloc_total(&before);
-  mi_process_done();
-  return stats_ok;
+  int after_ok = rimalloc_stats(&after);
+  return before_ok && after_ok &&
+         after.peak_reserved_bytes >= after.reserved_bytes &&
+         after.peak_committed_bytes >= after.committed_bytes;
 }
 
 int main(void) {
   int same_thread = run_same_thread_stress();
   int cross_thread = run_cross_thread_and_lifecycle_stress();
   int abandoned = run_abandoned_reclaim_stress();
-  int shutdown = run_shutdown_stats();
-  if (!(same_thread && cross_thread && abandoned && shutdown)) {
+  int stats = run_stats_check();
+  if (!(same_thread && cross_thread && abandoned && stats)) {
     fprintf(stderr,
-            "release thread stress failed: same_thread=%d cross_thread=%d abandoned=%d shutdown=%d\n",
+            "release thread stress failed: same_thread=%d cross_thread=%d abandoned=%d stats=%d\n",
             same_thread,
             cross_thread,
             abandoned,
-            shutdown);
+            stats);
     return 1;
   }
   return 0;
@@ -421,7 +305,8 @@ def build_c_abi_cdylib() -> pathlib.Path:
         ],
         env=env,
     )
-    return target_dir / "release" / "librimalloc.so"
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    return target_dir / "release" / f"librimalloc{ext}"
 
 
 def compile_probe(compiler: str, cdylib: pathlib.Path) -> pathlib.Path:
@@ -430,38 +315,36 @@ def compile_probe(compiler: str, cdylib: pathlib.Path) -> pathlib.Path:
     source = probe_dir / "release_thread_stress.c"
     binary = probe_dir / "release_thread_stress"
     source.write_text(PROBE)
-    run(
-        [
-            compiler,
-            "-std=c11",
-            "-DMI_MALLOC_OVERRIDE=0",
-            "-I",
-            str(ROOT / "mimalloc-3.3.2/include"),
-            str(source),
-            str(cdylib),
-            "-Wl,-rpath," + str(cdylib.parent),
-            "-pthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(binary),
-        ]
-    )
+    cmd = [
+        compiler,
+        "-std=c11",
+        "-I",
+        str(ROOT / "include"),
+        str(source),
+        str(cdylib),
+        "-Wl,-rpath," + str(cdylib.parent),
+        "-pthread",
+    ]
+    if sys.platform == "linux":
+        cmd.extend(["-ldl", "-lm"])
+    cmd.extend(["-o", str(binary)])
+    run(cmd)
     return binary
 
 
 def run_probe(binary: pathlib.Path, cdylib: pathlib.Path) -> None:
     env = dict(os.environ)
-    ld_library_path = str(cdylib.parent)
-    if env.get("LD_LIBRARY_PATH"):
-        ld_library_path = ld_library_path + os.pathsep + env["LD_LIBRARY_PATH"]
-    env["LD_LIBRARY_PATH"] = ld_library_path
+    if sys.platform == "linux":
+        ld_library_path = str(cdylib.parent)
+        if env.get("LD_LIBRARY_PATH"):
+            ld_library_path = ld_library_path + os.pathsep + env["LD_LIBRARY_PATH"]
+        env["LD_LIBRARY_PATH"] = ld_library_path
     run([str(binary)], env=env)
 
 
 def main() -> int:
-    if sys.platform != "linux":
-        raise SystemExit("release thread stress currently requires Linux")
+    if sys.platform not in ("linux", "darwin"):
+        raise SystemExit("release thread stress requires Linux or macOS")
 
     shutil.rmtree(BUILD_DIR, ignore_errors=True)
     BUILD_DIR.mkdir(parents=True, exist_ok=True)

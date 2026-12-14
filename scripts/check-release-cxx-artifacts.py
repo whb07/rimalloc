@@ -16,7 +16,7 @@ RELEASE_DIR = ROOT / "target/release-artifacts"
 
 
 PROBE = r"""
-#include <mimalloc.h>
+#include <rimalloc.h>
 
 #include <new>
 #include <stdint.h>
@@ -53,34 +53,34 @@ int main(void) {
   std::set_new_handler(NULL);
 
   int* scalar = new int(42);
-  int scalar_owned = (scalar != NULL && *scalar == 42 && mi_check_owned(scalar));
+  int scalar_owned = (scalar != NULL && *scalar == 42 && rimalloc_owns(scalar));
   delete scalar;
 
   int* array = new int[8];
-  int array_owned = (array != NULL && mi_check_owned(array));
+  int array_owned = (array != NULL && rimalloc_owns(array));
   delete[] array;
 
   char* nothrow_array = new (std::nothrow) char[33];
-  int nothrow_owned = (nothrow_array != NULL && mi_check_owned(nothrow_array));
+  int nothrow_owned = (nothrow_array != NULL && rimalloc_owns(nothrow_array));
   delete[] nothrow_array;
 
   void* sized = ::operator new(64);
-  int sized_owned = (sized != NULL && mi_check_owned(sized));
+  int sized_owned = (sized != NULL && rimalloc_owns(sized));
   ::operator delete(sized, (size_t)64);
 
   AlignedBlock* aligned_object = new AlignedBlock();
   int aligned_object_owned = (aligned_object != NULL &&
                               pointer_aligned(aligned_object, alignof(AlignedBlock)) &&
-                              mi_check_owned(aligned_object));
+                              rimalloc_owns(aligned_object));
   delete aligned_object;
 
   void* aligned = ::operator new(96, std::align_val_t(64));
-  int aligned_owned = (pointer_aligned(aligned, 64) && mi_check_owned(aligned));
+  int aligned_owned = (pointer_aligned(aligned, 64) && rimalloc_owns(aligned));
   ::operator delete(aligned, std::align_val_t(64));
 
   void* aligned_nothrow = ::operator new[](128, std::align_val_t(64), std::nothrow);
   int aligned_nothrow_owned = (pointer_aligned(aligned_nothrow, 64) &&
-                               mi_check_owned(aligned_nothrow));
+                               rimalloc_owns(aligned_nothrow));
   ::operator delete[](aligned_nothrow, std::align_val_t(64), std::nothrow);
 
   printf("@@CXX_RELEASE handler_calls=%d handler_throw=%d scalar=%d array=%d nothrow=%d sized=%d aligned_object=%d aligned=%d aligned_nothrow=%d\n",

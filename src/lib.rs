@@ -299,6 +299,238 @@ pub mod __artifact {
     }
 }
 
+/// Internal bridge consumed solely by `rimalloc-capi` to implement the minimal
+/// `rimalloc_*` C ABI. Not part of the Rust public API.
+#[doc(hidden)]
+pub mod __capi {
+    use core::ffi::c_void;
+    use core::ptr;
+
+    pub type RawHeap = crate::types::mi_heap_t;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct RawStats {
+        pub reserved_bytes: u64,
+        pub peak_reserved_bytes: u64,
+        pub committed_bytes: u64,
+        pub peak_committed_bytes: u64,
+        pub pages_active: u64,
+        pub pages_abandoned: u64,
+        pub arena_count: u64,
+    }
+
+    #[inline]
+    fn valid_align(align: usize) -> Option<usize> {
+        if align <= 1 {
+            Some(1)
+        } else if align.is_power_of_two() {
+            Some(align)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    const fn clamp_nonneg_u64(v: i64) -> u64 {
+        if v <= 0 { 0 } else { v as u64 }
+    }
+
+    /// # Safety
+    /// Returned pointer must be released through `free` or `free_sized`.
+    #[inline]
+    pub unsafe fn alloc(size: usize, align: usize) -> *mut c_void {
+        let Some(align) = valid_align(align) else {
+            return ptr::null_mut();
+        };
+        unsafe {
+            if align == 1 || crate::allocator::aligned::mi_malloc_satisfies_alignment(size, align) {
+                crate::allocator::alloc::mi_malloc(size)
+            } else {
+                crate::allocator::aligned::mi_malloc_aligned(size, align)
+            }
+        }
+    }
+
+    /// # Safety
+    /// Returned pointer must be released through `free` or `free_sized`.
+    #[inline]
+    pub unsafe fn zalloc(size: usize, align: usize) -> *mut c_void {
+        let Some(align) = valid_align(align) else {
+            return ptr::null_mut();
+        };
+        unsafe {
+            if align == 1 || crate::allocator::aligned::mi_malloc_satisfies_alignment(size, align) {
+                crate::allocator::alloc::mi_zalloc(size)
+            } else {
+                crate::allocator::aligned::mi_zalloc_aligned(size, align)
+            }
+        }
+    }
+
+    /// # Safety
+    /// `p` must be null or a live allocation returned by this allocator.
+    #[inline]
+    pub unsafe fn realloc(p: *mut c_void, new_size: usize, align: usize) -> *mut c_void {
+        let Some(align) = valid_align(align) else {
+            return ptr::null_mut();
+        };
+        unsafe {
+            if align == 1
+                || crate::allocator::aligned::mi_malloc_satisfies_alignment(new_size, align)
+            {
+                crate::allocator::alloc::mi_realloc(p, new_size)
+            } else {
+                crate::allocator::aligned::mi_realloc_aligned(p, new_size, align)
+            }
+        }
+    }
+
+    /// # Safety
+    /// `p` must be null or a live allocation returned by this allocator.
+    #[inline]
+    pub unsafe fn free(p: *mut c_void) {
+        unsafe { crate::allocator::free::mi_free(p) }
+    }
+
+    /// # Safety
+    /// `p` must be null or a live allocation returned by this allocator with
+    /// matching `size` and `align`.
+    #[inline]
+    pub unsafe fn free_sized(p: *mut c_void, size: usize, align: usize) {
+        if p.is_null() {
+            return;
+        }
+        unsafe {
+            if align <= 1 {
+                crate::allocator::free::mi_free_size(p, size);
+            } else {
+                crate::allocator::free::mi_free_size_aligned(p, size, align);
+            }
+        }
+    }
+
+    /// # Safety
+    /// `p` must be null or a live allocation returned by this allocator.
+    #[inline]
+    pub unsafe fn usable_size(p: *const c_void) -> usize {
+        unsafe { crate::allocator::free::mi_usable_size(p) }
+    }
+
+    /// # Safety
+    /// `p` may be null or arbitrary.
+    #[inline]
+    pub unsafe fn owns(p: *const c_void) -> bool {
+        unsafe { crate::allocator::heap::mi_check_owned(p) }
+    }
+
+    /// # Safety
+    /// Must not race with allocator teardown.
+    #[inline]
+    pub unsafe fn collect(force: bool) {
+        unsafe { crate::allocator::thread_heap::mi_collect(force) }
+    }
+
+    /// # Safety
+    /// `out` may be null (returns false) or point to writable `RawStats`.
+    #[inline]
+    pub unsafe fn stats(out: *mut RawStats) -> bool {
+        if out.is_null() {
+            return false;
+        }
+        let mut raw = crate::allocator::stats::mi_stats_t::default();
+        unsafe { crate::allocator::stats::mi_stats_init(ptr::addr_of_mut!(raw)) };
+        crate::allocator::init::mi_thread_init();
+        if !unsafe { crate::allocator::stats::mi_stats_get(ptr::addr_of_mut!(raw)) } {
+            return false;
+        }
+        unsafe {
+            out.write(RawStats {
+                reserved_bytes: clamp_nonneg_u64(raw.reserved.current),
+                peak_reserved_bytes: clamp_nonneg_u64(raw.reserved.peak),
+                committed_bytes: clamp_nonneg_u64(raw.committed.current),
+                peak_committed_bytes: clamp_nonneg_u64(raw.committed.peak),
+                pages_active: clamp_nonneg_u64(raw.pages.current),
+                pages_abandoned: clamp_nonneg_u64(raw.pages_abandoned.current),
+                arena_count: clamp_nonneg_u64(raw.arena_count.total),
+            });
+        }
+        true
+    }
+
+    /// # Safety
+    /// Must not race with allocator teardown.
+    #[inline]
+    pub unsafe fn heap_new() -> *mut RawHeap {
+        unsafe { crate::allocator::heap::mi_heap_new() }
+    }
+
+    /// # Safety
+    /// `heap` must be null or a live heap returned by `heap_new`.
+    #[inline]
+    pub unsafe fn heap_destroy(heap: *mut RawHeap) {
+        if !heap.is_null() {
+            unsafe { crate::allocator::heap::mi_heap_destroy(heap) };
+        }
+    }
+
+    /// # Safety
+    /// `heap` must be null or a live current-thread heap returned by `heap_new`.
+    #[inline]
+    pub unsafe fn heap_alloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
+        let Some(align) = valid_align(align) else {
+            return ptr::null_mut();
+        };
+        unsafe {
+            if align == 1 || crate::allocator::aligned::mi_malloc_satisfies_alignment(size, align) {
+                crate::allocator::alloc::mi_heap_malloc(heap, size)
+            } else {
+                crate::allocator::aligned::mi_heap_malloc_aligned(heap, size, align)
+            }
+        }
+    }
+
+    /// # Safety
+    /// `heap` must be null or a live current-thread heap returned by `heap_new`.
+    #[inline]
+    pub unsafe fn heap_zalloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
+        let Some(align) = valid_align(align) else {
+            return ptr::null_mut();
+        };
+        unsafe {
+            if align == 1 || crate::allocator::aligned::mi_malloc_satisfies_alignment(size, align) {
+                crate::allocator::alloc::mi_heap_zalloc(heap, size)
+            } else {
+                crate::allocator::aligned::mi_heap_zalloc_aligned(heap, size, align)
+            }
+        }
+    }
+
+    /// # Safety
+    /// `heap` must be null or a live current-thread heap returned by `heap_new`,
+    /// and `p` must be null or a live allocation from that heap.
+    #[inline]
+    pub unsafe fn heap_realloc(
+        heap: *mut RawHeap,
+        p: *mut c_void,
+        new_size: usize,
+        align: usize,
+    ) -> *mut c_void {
+        let Some(align) = valid_align(align) else {
+            return ptr::null_mut();
+        };
+        unsafe {
+            if align == 1
+                || crate::allocator::aligned::mi_malloc_satisfies_alignment(new_size, align)
+            {
+                crate::allocator::alloc::mi_heap_realloc(heap, p, new_size)
+            } else {
+                crate::allocator::aligned::mi_heap_realloc_aligned(heap, p, new_size, align)
+            }
+        }
+    }
+}
+
 /// The embedder interface of the no-OS backend, selected on `target_os =
 /// "none"` targets or with `--cfg mi_pal="hooks"`. See `docs/platforms.md`.
 #[cfg(any(mi_pal = "hooks", target_os = "none"))]

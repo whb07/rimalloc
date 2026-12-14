@@ -116,7 +116,6 @@ unsafe fn mi_theap_strndup_typed(
 /// allocator-owned and may be released with `mi_free`.
 // SAFETY: this exported entry preserves the raw string ABI and delegates after
 // resolving the allocator's current default heap.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_strdup(s: *const c_char) -> *mut c_char {
     // SAFETY: allocator lifecycle permits default-heap initialization and
     // keeps the current TLS slot stable. This intentionally occurs before the
@@ -141,7 +140,6 @@ pub unsafe extern "C" fn mi_strdup(s: *const c_char) -> *mut c_char {
 /// nonnull result is allocator-owned and may be released with `mi_free`.
 // SAFETY: this exported heap entry validates and localizes the caller's raw
 // heap before delegating string access and allocation under its contract.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_strdup(heap: *mut mi_heap_t, s: *const c_char) -> *mut c_char {
     // SAFETY: the caller keeps the raw heap live, current-thread owned, and
     // locally exclusive while it is classified and localized. This occurs
@@ -173,7 +171,6 @@ pub unsafe extern "C" fn mi_heap_strdup(heap: *mut mi_heap_t, s: *const c_char) 
 /// allocator-owned and may be released with `mi_free`.
 // SAFETY: this exported entry preserves the bounded raw string ABI and
 // delegates after resolving the allocator's current default heap.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_strndup(s: *const c_char, n: usize) -> *mut c_char {
     // SAFETY: allocator lifecycle permits default-heap initialization and
     // keeps the current TLS slot stable. This intentionally occurs before the
@@ -200,7 +197,6 @@ pub unsafe extern "C" fn mi_strndup(s: *const c_char, n: usize) -> *mut c_char {
 /// nonnull result is allocator-owned and may be released with `mi_free`.
 // SAFETY: this exported heap entry validates and localizes the caller's raw
 // heap before delegating bounded string access and allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_strndup(
     heap: *mut mi_heap_t,
     s: *const c_char,
@@ -297,7 +293,6 @@ unsafe fn mi_theap_realpath_typed(
 /// reenter with incompatible heap mutation.
 // SAFETY: this exported raw entry preserves the allocator's thread-heap
 // sentinel ABI and delegates path and output-buffer access under its contract.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
 pub unsafe extern "C" fn mi_theap_realpath(
     theap: *mut mi_theap_t,
     fname: *const c_char,
@@ -337,7 +332,6 @@ pub unsafe extern "C" fn mi_theap_realpath(
 /// mutation.
 // SAFETY: this exported heap entry validates and localizes the caller's raw
 // heap before delegating path and output-buffer access under its contract.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_realpath(
     heap: *mut mi_heap_t,
     fname: *const c_char,
@@ -369,7 +363,6 @@ pub unsafe extern "C" fn mi_heap_realpath(
 /// default heap.
 // SAFETY: this exported default-heap entry delegates path and output-buffer
 // access under its contract and allocator lifecycle supplies the local heap.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_realpath(
     fname: *const c_char,
     resolved_name: *mut c_char,

@@ -515,12 +515,8 @@ def main() -> int:
             )
 
     require(
-        (ROOT / "symbols/public-symbol-classification.tsv").exists(),
-        "missing symbols/public-symbol-classification.tsv",
-    )
-    require(
-        'unsafe extern "C"' in abi_rs and "pub fn mi_malloc" in abi_rs,
-        "src/ffi/abi.rs must own the public C header declarations",
+        "pub unsafe extern \"C\" fn mi_malloc" in abi_rs,
+        "src/ffi/abi.rs must own the raw compatibility facade wrappers",
     )
     require(
         'unsafe extern "C"' not in mimalloc_rs,

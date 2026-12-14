@@ -15,7 +15,7 @@ struct HandlerCalled {};
 static void failing_handler() { throw HandlerCalled{}; }
 
 int main() {
-  auto owned = reinterpret_cast<owned_fn>(dlsym(RTLD_DEFAULT, "mi_check_owned"));
+  auto owned = reinterpret_cast<owned_fn>(dlsym(RTLD_DEFAULT, "rimalloc_owns"));
   assert(owned && owned(early.data()) && early[99] == 42);
   std::string text(4096, 'x');
   assert(owned(text.data()));

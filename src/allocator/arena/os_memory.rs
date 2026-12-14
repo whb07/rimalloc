@@ -383,7 +383,6 @@ unsafe fn mi_reserve_os_memory_ex2(
 /// If non-null, `arena_id` must be aligned and uniquely writable for one
 /// identifier for the duration of the call.
 // SAFETY: this exported name and C signature match the public mimalloc reserve ABI.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_reserve_os_memory_ex(
     size: usize,
     commit: bool,
@@ -407,7 +406,6 @@ pub unsafe extern "C" fn mi_reserve_os_memory_ex(
 }
 
 /// Reserve OS memory and register it in the active subprocess arena registry.
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_reserve_os_memory(size: usize, commit: bool, allow_large: bool) -> c_int {
     // SAFETY: this value-only wrapper supplies no output pointer; the public
     // reserve boundary owns the active-subprocess lookup and registration.
@@ -420,7 +418,6 @@ pub extern "C" fn mi_reserve_os_memory(size: usize, commit: bool, allow_large: b
 /// large, and zero flags must describe that backing accurately. Backing teardown
 /// and non-protocol mutation must not race allocator use.
 // SAFETY: this exported name and C signature match the public managed-memory ABI.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_manage_os_memory(
     start: *mut c_void,
     size: usize,
@@ -577,7 +574,6 @@ unsafe fn mi_manage_os_memory_ex2(
 /// must be aligned and uniquely writable for one identifier. Backing teardown
 /// and non-protocol mutation must not race allocator use.
 // SAFETY: this exported name and C signature match the extended managed-memory ABI.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_manage_os_memory_ex(
     start: *mut c_void,
     size: usize,
@@ -617,7 +613,6 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
 }
 
 // SAFETY: this exported name and C signature match the callback managed-memory ABI.
-#[unsafe(no_mangle)]
 /// # Safety
 /// `start..start+size` must be caller-controlled backing reserved for allocator
 /// use until every resulting arena is destroyed, and the state flags must
@@ -669,7 +664,6 @@ pub unsafe extern "C" fn mi_manage_memory(
 /// If non-null, `arena_id` must be aligned and uniquely writable for one
 /// identifier for the duration of the call.
 // SAFETY: this exported name and C signature match the huge-page reserve ABI.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_reserve_huge_os_pages_at_ex(
     pages: usize,
     numa_node: c_int,
@@ -743,7 +737,6 @@ pub unsafe extern "C" fn mi_reserve_huge_os_pages_at_ex(
 }
 
 /// Reserve huge-page backed arena memory on a specific NUMA node.
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_reserve_huge_os_pages_at(
     pages: usize,
     numa_node: c_int,
@@ -757,7 +750,6 @@ pub extern "C" fn mi_reserve_huge_os_pages_at(
 }
 
 /// Reserve huge-page backed arena memory interleaved across NUMA nodes.
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_reserve_huge_os_pages_interleave(
     mut pages: usize,
     numa_nodes: usize,
@@ -803,33 +795,6 @@ pub extern "C" fn mi_reserve_huge_os_pages_interleave(
     }
 
     0
-}
-
-/// # Safety
-/// If non-null, `pages_reserved` must be aligned and uniquely writable for one
-/// `usize` for the duration of the call.
-// SAFETY: this exported name and C signature match the deprecated huge-page reserve ABI.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mi_reserve_huge_os_pages(
-    pages: usize,
-    max_secs: f64,
-    pages_reserved: *mut usize,
-) -> c_int {
-    crate::allocator::options::_mi_warning_message_fmt(format_args!(
-        "mi_reserve_huge_os_pages is deprecated: use mi_reserve_huge_os_pages_interleave/at instead\n"
-    ));
-    if !pages_reserved.is_null() {
-        // SAFETY: the caller keeps the optional count output aligned and
-        // uniquely writable for failure-state initialization.
-        unsafe { *pages_reserved = 0 };
-    }
-    let err = mi_reserve_huge_os_pages_interleave(pages, 0, (max_secs * 1000.0) as usize);
-    if err == 0 && !pages_reserved.is_null() {
-        // SAFETY: the same optional output remains uniquely writable and the
-        // successful compatibility path reports the requested page count.
-        unsafe { *pages_reserved = pages };
-    }
-    err
 }
 
 #[cfg(test)]

@@ -2,25 +2,71 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const PUBLIC_HEADERS: [&str; 2] = [
-    "mimalloc-3.3.2/include/mimalloc.h",
-    "mimalloc-3.3.2/include/mimalloc-stats.h",
+const RIMALLOC_CAPI_EXPORTS: [&str; 14] = [
+    "rimalloc_alloc",
+    "rimalloc_zalloc",
+    "rimalloc_realloc",
+    "rimalloc_free",
+    "rimalloc_free_sized",
+    "rimalloc_usable_size",
+    "rimalloc_owns",
+    "rimalloc_collect",
+    "rimalloc_stats",
+    "rimalloc_heap_new",
+    "rimalloc_heap_destroy",
+    "rimalloc_heap_alloc",
+    "rimalloc_heap_zalloc",
+    "rimalloc_heap_realloc",
 ];
-const CXX_EXPORT_PATTERNS: [&str; 4] = ["_Zda*", "_Zdl*", "_Zna*", "_Znw*"];
-const MALLOC_EXPORT_PATTERNS: [&str; 13] = [
-    "__libc_*",
-    "__posix_memalign*",
-    "_aligned_malloc*",
-    "aligned_alloc*",
-    "calloc*",
-    "cfree*",
-    "free*",
-    "malloc*",
-    "memalign*",
-    "posix_memalign*",
-    "pvalloc*",
-    "realloc*",
-    "valloc*",
+
+const LINUX_LIBC_EXPORTS: [&str; 24] = [
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "reallocf",
+    "reallocarray",
+    "aligned_alloc",
+    "posix_memalign",
+    "memalign",
+    "valloc",
+    "pvalloc",
+    "cfree",
+    "malloc_usable_size",
+    "malloc_size",
+    "malloc_good_size",
+    "__libc_malloc",
+    "__libc_calloc",
+    "__libc_realloc",
+    "__libc_free",
+    "__libc_cfree",
+    "__libc_valloc",
+    "__libc_pvalloc",
+    "__libc_memalign",
+    "__posix_memalign",
+];
+
+const ITANIUM_CXX_EXPORTS: [&str; 20] = [
+    "_Znwm",
+    "_Znam",
+    "_ZnwmRKSt9nothrow_t",
+    "_ZnamRKSt9nothrow_t",
+    "_ZnwmSt11align_val_t",
+    "_ZnamSt11align_val_t",
+    "_ZnwmSt11align_val_tRKSt9nothrow_t",
+    "_ZnamSt11align_val_tRKSt9nothrow_t",
+    "_ZdlPv",
+    "_ZdaPv",
+    "_ZdlPvm",
+    "_ZdaPvm",
+    "_ZdlPvSt11align_val_t",
+    "_ZdaPvSt11align_val_t",
+    "_ZdlPvmSt11align_val_t",
+    "_ZdaPvmSt11align_val_t",
+    "_ZdlPvRKSt9nothrow_t",
+    "_ZdaPvRKSt9nothrow_t",
+    "_ZdlPvSt11align_val_tRKSt9nothrow_t",
+    "_ZdaPvSt11align_val_tRKSt9nothrow_t",
 ];
 
 fn required_env(name: &str) -> String {
@@ -184,13 +230,7 @@ fn compile_macos_interpose() {
     // Warnings are not fatal here: a newer SDK must not break downstream builds.
     // scripts/check-macos-interpose.py compiles this file with -Werror.
     cc.args(["-std=c11", "-O3", "-fPIC", "-Wall", "-Wextra"])
-        .args([
-            "-I",
-            "mimalloc-3.3.2/include",
-            "-c",
-            "src/macos_interpose.c",
-            "-o",
-        ])
+        .args(["-c", "src/macos_interpose.c", "-o"])
         .arg(&obj);
     run_tool("macOS interposition compiler", "CC", &mut cc);
     let mut ar = Command::new(tool_from_env("AR", "ar"));
@@ -200,111 +240,46 @@ fn compile_macos_interpose() {
     println!("cargo:rustc-link-lib=static:+whole-archive=rimalloc_macos_interpose");
 }
 
-fn without_c_comments(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    let mut in_block = false;
-    let mut in_line = false;
-
-    while let Some(ch) = chars.next() {
-        if in_block {
-            if ch == '*' && chars.peek() == Some(&'/') {
-                chars.next();
-                in_block = false;
-            }
-            continue;
-        }
-        if in_line {
-            if ch == '\n' {
-                in_line = false;
-                output.push('\n');
-            }
-            continue;
-        }
-        if ch == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            in_block = true;
-            continue;
-        }
-        if ch == '/' && chars.peek() == Some(&'/') {
-            chars.next();
-            in_line = true;
-            continue;
-        }
-        output.push(ch);
-    }
-
-    output
-}
-
-fn public_mi_symbols_from_headers() -> Vec<String> {
-    let mut symbols = Vec::new();
-    for header in PUBLIC_HEADERS {
-        let text = std::fs::read_to_string(header)
-            .unwrap_or_else(|err| panic!("failed to read public header {header}: {err}"));
-        for line in without_c_comments(&text).lines() {
-            if !line.contains("mi_decl") {
-                continue;
-            }
-            for token in line.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
-                if token.starts_with("mi_")
-                    && !token.starts_with("mi_decl")
-                    && !token.starts_with("mi_attr")
-                    && line.contains(&format!("{token}("))
-                    && !symbols.iter().any(|existing| existing == token)
-                {
-                    symbols.push(token.to_owned());
-                }
-            }
-        }
-    }
-    assert!(
-        !symbols.is_empty(),
-        "public header symbol allowlist generation produced no mi_* exports"
-    );
-    symbols
-}
-
-fn append_export_patterns(exports: &mut String, patterns: &[&str]) {
-    for pattern in patterns {
+fn append_elf_exports(exports: &mut String, symbols: &[&str]) {
+    for symbol in symbols {
         exports.push_str("    ");
-        exports.push_str(pattern);
+        exports.push_str(symbol);
         exports.push_str(";\n");
     }
 }
 
-/// Writes the list of symbols a shared library exports, and tells the crate
-/// that links one (`capi`) where it is. Cargo applies a build script's linker
-/// arguments only to its own package, so the script's path is passed on as
-/// metadata.
-fn write_linux_cdylib_exports(interpose: bool, cxx_shim_linked: bool) {
+/// Writes the exact symbol allowlist a Linux shared library exports, and hands
+/// its path to `rimalloc-capi`'s build script via Cargo links metadata.
+fn write_linux_cdylib_exports(interpose: bool, cxx_overrides: bool) {
     let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
-    let version_script = out_dir.join("mimalloc.exports");
-    let mut exports = String::from(
-        r"{
-  global:
-",
-    );
-    if cxx_shim_linked {
-        append_export_patterns(&mut exports, &CXX_EXPORT_PATTERNS);
+    let version_script = out_dir.join("rimalloc.exports");
+    let mut exports = String::from("{\n  global:\n");
+    append_elf_exports(&mut exports, &RIMALLOC_CAPI_EXPORTS);
+    if cxx_overrides {
+        append_elf_exports(&mut exports, &ITANIUM_CXX_EXPORTS);
     }
     if interpose {
-        append_export_patterns(&mut exports, &MALLOC_EXPORT_PATTERNS);
+        append_elf_exports(&mut exports, &LINUX_LIBC_EXPORTS);
     }
-    for symbol in public_mi_symbols_from_headers() {
-        exports.push_str("    ");
-        exports.push_str(&symbol);
-        exports.push_str(";\n");
-    }
-    exports.push_str(
-        r"  local:
-    *;
-};
-",
-    );
+    exports.push_str("  local:\n    *;\n};\n");
 
     std::fs::write(&version_script, exports).expect("failed to write Linux export script");
     println!("cargo:version_script={}", version_script.display());
+}
+
+/// Writes the exact Mach-O `-exported_symbols_list` (leading underscores) for
+/// macOS shared libraries so only the public `rimalloc_*` C API is exported.
+fn write_apple_cdylib_exports() {
+    let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
+    let export_list = out_dir.join("rimalloc.apple.exports");
+    let mut exports = String::new();
+    for symbol in RIMALLOC_CAPI_EXPORTS {
+        exports.push('_');
+        exports.push_str(symbol);
+        exports.push('\n');
+    }
+    std::fs::write(&export_list, exports).expect("failed to write Apple export list");
+    println!("cargo:apple_exports={}", export_list.display());
 }
 
 fn feature_enabled(name: &str) -> bool {
@@ -343,8 +318,10 @@ fn main() {
             );
         }
     }
-    let export_libc_aliases = !hooks && !apple && (!c_abi || interpose);
-    let export_cxx_aliases = !hooks && !apple && (!c_abi || cxx_overrides);
+    // Never export libc or C++ allocator symbols in default Rust `rlib` builds.
+    // Only explicit `interpose` / `cxx-overrides` artifacts opt into overrides.
+    let export_libc_aliases = !hooks && !apple && interpose;
+    let export_cxx_aliases = !hooks && !apple && cxx_overrides;
     let default_fast_override = target_os == "linux"
         && !hooks
         && profile == "release"
@@ -361,9 +338,6 @@ fn main() {
     println!("cargo:rerun-if-changed=src/track_shim.c");
     println!("cargo:rerun-if-changed=src/macos_interpose.c");
     println!("cargo:rerun-if-changed=src/cxx_new_shim.cpp");
-    for header in PUBLIC_HEADERS {
-        println!("cargo:rerun-if-changed={header}");
-    }
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_C_ABI");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_CXX_OVERRIDES");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_INTERPOSE");
@@ -384,7 +358,6 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mi_osx_interpose)");
     println!("cargo:rustc-check-cfg=cfg(mi_export_libc_aliases)");
     println!("cargo:rustc-check-cfg=cfg(mi_export_cxx_aliases)");
-    println!("cargo:rustc-check-cfg=cfg(mi_internal_c_probe)");
     println!("cargo:rustc-check-cfg=cfg(mi_pal, values(\"hooks\"))");
     println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
 
@@ -395,11 +368,14 @@ fn main() {
     }
     if target_os == "linux" {
         if c_abi {
-            write_linux_cdylib_exports(interpose, cxx_shim_linked);
+            write_linux_cdylib_exports(interpose, cxx_overrides);
         }
         if default_fast_override {
             println!("cargo:rustc-cfg=mi_c_malloc_fast");
         }
+    }
+    if apple && c_abi {
+        write_apple_cdylib_exports();
     }
     if macos_interpose {
         println!("cargo:rustc-cfg=mi_osx_interpose");

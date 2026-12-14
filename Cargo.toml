@@ -25,6 +25,7 @@ include = [
   "/SECURITY.md",
   "/CONTRIBUTING.md",
   "/src/**",
+  "/include/**",
   "/tests/**",
   "/examples/**",
   "/benches/**",
@@ -67,8 +68,9 @@ bench-diagnostics = ["std"]
 # Expose Rust macro translations of mimalloc C header convenience macros.
 # These are raw Tier R compatibility helpers, not the default safe Rust API.
 c-header-macros = []
-# Export the C `mi_*` API unmangled and prepare the shared library's export
-# list. The artifacts themselves are built by the `capi` crate:
+# Prepare the shared library's symbol export list for the minimal `rimalloc_*`
+# C API (`include/rimalloc.h`). The C artifacts themselves are built by the
+# `rimalloc-capi` crate:
 # `cargo build -p rimalloc-capi --release --features interpose` for the
 # malloc-interposing shared library.
 c-abi = []

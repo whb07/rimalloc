@@ -83,19 +83,19 @@ def write_consumer(path: pathlib.Path) -> pathlib.Path:
     source = path / "consumer.c"
     source.write_text(
         """\
-#include <mimalloc.h>
-#include <mimalloc-stats.h>
+#include <rimalloc.h>
 
 #include <assert.h>
 #include <stddef.h>
 
 int main(void) {
-  void* p = mi_malloc(128);
+  void* p = rimalloc_alloc(128, 0);
   assert(p != NULL);
-  assert(mi_usable_size(p) >= 128);
-  mi_stats_t stats;
-  mi_stats_init(&stats);
-  mi_free(p);
+  assert(rimalloc_owns(p));
+  assert(rimalloc_usable_size(p) >= 128);
+  rimalloc_stats_t stats;
+  assert(rimalloc_stats(&stats));
+  rimalloc_free_sized(p, 128, 0);
   return 0;
 }
 """

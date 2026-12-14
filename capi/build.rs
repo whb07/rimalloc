@@ -15,7 +15,17 @@ fn main() {
         println!("cargo:rustc-cfg=allocator_std");
     }
 
-    // The symbols a Linux shared library exports.
+    // Strict Mach-O symbol export list on Apple targets.
+    if let Some(apple_exports) = env::var_os("DEP_RIMALLOC_APPLE_EXPORTS") {
+        let apple_exports = PathBuf::from(apple_exports);
+        println!(
+            "cargo:rustc-cdylib-link-arg=-Wl,-exported_symbols_list,{}",
+            apple_exports.display()
+        );
+        return;
+    }
+
+    // Strict ELF version script on Linux targets.
     let Some(script) = env::var_os("DEP_RIMALLOC_VERSION_SCRIPT") else {
         return;
     };

@@ -76,7 +76,6 @@ unsafe fn mi_deferred_free_typed(
 /// # Safety
 /// `fn_`, when present, must remain callable for the lifetime of its registration.
 /// `arg` is stored opaquely and passed back to that callback.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_register_deferred_free(
     fn_: Option<mi_deferred_free_fun>,
     arg: *mut c_void,

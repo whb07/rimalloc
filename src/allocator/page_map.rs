@@ -36,7 +36,7 @@ use crate::os::_mi_os_zalloc;
 use crate::types::{MI_PAGE_ALIGN, mi_page_t, mi_subproc_t};
 use crate::types::{MiLockGuard, MiLockPtr, PageMapSubIndex};
 
-mod lookup;
+pub(crate) mod lookup;
 
 pub(crate) use lookup::{_mi_safe_ptr_page, _mi_safe_ptr_page_registered};
 

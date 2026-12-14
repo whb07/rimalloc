@@ -14,6 +14,6 @@ run scripts/check-strict-types.py
 run scripts/check-policy-boundaries.py
 run scripts/check-features.sh
 run scripts/check-lints.sh
-run scripts/check-layout.sh
+run scripts/check-symbols.py
 run scripts/check-docs.sh
 run scripts/check-package.sh

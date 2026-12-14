@@ -589,7 +589,6 @@ unsafe fn mi_debug_show_arenas_ex(heap: BorrowedHeap, show_pages: bool, narrow: 
     }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 /// The allocator and main heap must be initialized, and the current subprocess registry, registered
 /// arenas, page metadata, and backing must remain live and stable for this synchronous diagnostic.
@@ -609,7 +608,6 @@ pub unsafe extern "C" fn mi_debug_show_arenas() {
     unsafe { mi_debug_show_arenas_ex(heap, true, true) }
 }
 
-#[unsafe(no_mangle)]
 /// # Safety
 /// The caller must uphold the initialization and synchronous diagnostic stability requirements of
 /// [`mi_debug_show_arenas`].

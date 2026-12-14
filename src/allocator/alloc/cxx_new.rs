@@ -128,7 +128,6 @@ pub(crate) unsafe extern "C" fn mi_theap_alloc_new(
 /// Any nonnull C++ new-handler returned for a synchronous allocation retry must remain live, use the
 /// declared ABI, and not unwind across this Rust/C ABI boundary. A nonnull result is allocator-owned
 /// and may be released through this allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_new(size: usize) -> *mut c_void {
     // SAFETY: the caller supplies the default-heap allocation epoch and guarantees any
     // runtime-provided handler is live, ABI-compatible, and non-unwinding for synchronous retry.
@@ -140,7 +139,6 @@ pub unsafe extern "C" fn mi_new(size: usize) -> *mut c_void {
 /// exclusively by this call. Any nonnull C++ new-handler returned during a retry must remain
 /// synchronously callable with the declared ABI and must not unwind across this Rust/C ABI boundary.
 /// A nonnull result is allocator-owned and may be released through this allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_alloc_new(heap: *mut mi_heap_t, size: usize) -> *mut c_void {
     // SAFETY: the caller guarantees `heap` names a live heap for this classification and subsequent
     // synchronous allocation attempt; a null or unsupported value is rejected without dereference.
@@ -194,7 +192,6 @@ unsafe fn mi_theap_alloc_new_n(
 /// Any nonnull C++ new-handler returned for a synchronous overflow or allocation retry must remain
 /// live, use the declared ABI, and not unwind across this Rust/C ABI boundary. A nonnull result is
 /// allocator-owned and may be released through this allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_new_n(count: usize, size: usize) -> *mut c_void {
     match alloc_product_or_report(count, size) {
         Some(req) => {
@@ -216,7 +213,6 @@ pub unsafe extern "C" fn mi_new_n(count: usize, size: usize) -> *mut c_void {
 /// exclusively by this call. Any nonnull C++ new-handler returned for the synchronous overflow or
 /// allocation retry must remain live, use the declared ABI, and not unwind across this Rust/C ABI
 /// boundary. A nonnull result is allocator-owned and may be released through this allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_alloc_new_n(
     heap: *mut mi_heap_t,
     count: usize,
@@ -266,7 +262,6 @@ unsafe fn mi_heap_alloc_new_n_typed(
 /// Any nonnull C++ new-handler returned during a synchronous allocation retry must remain live, use
 /// the declared ABI, and not unwind across this Rust/C ABI boundary. A nonnull result is
 /// allocator-owned and may be released through this allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_new_nothrow(size: usize) -> *mut c_void {
     let p = mi_malloc(size);
     if mi_unlikely(p.is_null()) {
@@ -282,7 +277,6 @@ pub unsafe extern "C" fn mi_new_nothrow(size: usize) -> *mut c_void {
 /// `alignment` must be valid for the aligned allocation API. Returned memory must be released
 /// through this allocator. Any nonnull C++ new-handler returned during a retry must remain live,
 /// use the declared ABI, and not unwind across this Rust/C ABI boundary.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_new_aligned(size: usize, alignment: usize) -> *mut c_void {
     let Some(alignment) = alignment_or_report(size, alignment) else {
         return ptr::null_mut();
@@ -317,7 +311,6 @@ unsafe fn mi_new_aligned_typed(
 /// `alignment` must be valid for the aligned allocation API. Returned memory must be released
 /// through this allocator. Any nonnull C++ new-handler returned during a retry must remain live,
 /// use the declared ABI, and not unwind across this Rust/C ABI boundary.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_new_aligned_nothrow(size: usize, alignment: usize) -> *mut c_void {
     let Some(alignment) = alignment_or_report(size, alignment) else {
         return ptr::null_mut();
@@ -353,7 +346,6 @@ unsafe fn mi_new_aligned_nothrow_typed(
 /// realloc for the duration of the call. Any nonnull C++ new-handler returned during a retry must
 /// remain synchronously callable with the declared ABI and must not unwind across this Rust/C ABI
 /// boundary.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_new_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
     let mut q: *mut c_void;
     loop {
@@ -373,7 +365,6 @@ pub unsafe extern "C" fn mi_new_realloc(p: *mut c_void, newsize: usize) -> *mut 
 /// realloc for the duration of the call. Any nonnull C++ new-handler returned for the synchronous
 /// overflow or allocation retry must remain live, use the declared ABI, and not unwind across this
 /// Rust/C ABI boundary.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_new_reallocn(
     p: *mut c_void,
     newcount: usize,

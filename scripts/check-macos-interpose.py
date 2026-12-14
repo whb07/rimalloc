@@ -26,7 +26,6 @@ def main():
     if platform.system() != "Darwin":
         raise SystemExit("macOS interposition validation requires a native Darwin host")
     target = ROOT / "target/macos-interpose"
-    include = ROOT / "mimalloc-3.3.2/include"
     # build.rs keeps shim warnings non-fatal for downstream SDKs; keep them fatal
     # here, at each architecture's Rust deployment target.
     for arch, rust_target in [("arm64", "aarch64-apple-darwin"), ("x86_64", "x86_64-apple-darwin")]:
@@ -34,7 +33,7 @@ def main():
             ["rustc", "--print", "deployment-target", "--target", rust_target], text=True)
         version = printed.strip().removeprefix("MACOSX_DEPLOYMENT_TARGET=")
         run([os.environ.get("CC", "cc"), "-arch", arch, f"-mmacosx-version-min={version}",
-             "-std=c11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", "-I", str(include),
+             "-std=c11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror",
              str(ROOT / "src/macos_interpose.c")])
     with tempfile.TemporaryDirectory(prefix="rimalloc-dyld-") as temporary:
         work = pathlib.Path(temporary)
@@ -46,7 +45,6 @@ def main():
             binary = work / f"consumer-{language}"
             run([os.environ.get(compiler, "cc" if language == "c" else "c++"),
                  f"-std={standard}", "-O2", "-fno-builtin", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(include),
                  str(ROOT / f"tests/macos/interpose.{language}"), "-o", str(binary)])
             consumers.append(binary)
         for features in ["interpose", "interpose,secure,guarded"]:
@@ -61,6 +59,10 @@ def main():
             )
             environment = dict(os.environ, DYLD_INSERT_LIBRARIES=str(dylib), MIMALLOC_SHOW_ERRORS="0")
             environment.pop("DYLD_FORCE_FLAT_NAMESPACE", None)
+            if "guarded" in features:
+                environment["RIMALLOC_TEST_GUARDED"] = "1"
+            else:
+                environment.pop("RIMALLOC_TEST_GUARDED", None)
             for binary in consumers:
                 arguments = [str(binary)]
                 if binary.name == "consumer-c":

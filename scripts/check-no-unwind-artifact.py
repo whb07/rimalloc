@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate no-unwind behavior at the release c-abi cdylib boundary."""
+"""Validate no-unwind behavior and hidden personality routine at the release c-abi cdylib boundary."""
 
 from __future__ import annotations
 
@@ -14,67 +14,36 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 BUILD_DIR = ROOT / "target/no-unwind-artifact"
 
 PROBE = r"""
-#include <mimalloc.h>
+#include <rimalloc.h>
 
-#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-static int error_calls = 0;
-static int error_alloc_ok = 1;
-static int error_last = 0;
-static int deferred_calls = 0;
-static int deferred_alloc_ok = 1;
-
-static int callback_alloc_roundtrip(size_t size) {
-  void* p = mi_malloc(size);
-  if (p == NULL) return 0;
-  mi_free(p);
-  return 1;
-}
-
-static void error_callback(int err, void* arg) {
-  if (arg != (void*)0xE11A) error_alloc_ok = 0;
-  error_calls++;
-  error_last = err;
-  if (!callback_alloc_roundtrip(37)) error_alloc_ok = 0;
-}
-
-static void deferred_callback(bool force, unsigned long long heartbeat, void* arg) {
-  (void)force;
-  if (arg != (void*)0xDEF || heartbeat == 0) deferred_alloc_ok = 0;
-  deferred_calls++;
-  if (!callback_alloc_roundtrip(43)) deferred_alloc_ok = 0;
-}
-
 static int run_release_paths(void) {
-  mi_option_set(mi_option_show_errors, 0);
-
-  void* p = mi_malloc(64);
+  void* p = rimalloc_alloc(64, 0);
   if (p == NULL) return 10;
-  mi_free(p);
+  if (!rimalloc_owns(p) || rimalloc_usable_size(p) < 64) return 11;
+  rimalloc_free_sized(p, 64, 0);
 
-  mi_register_error(error_callback, (void*)0xE11A);
-  errno = 0;
-  void* overflow = mi_calloc(SIZE_MAX, 2);
-  if (overflow != NULL) return 11;
-  if (error_calls == 0 || error_last == 0 || !error_alloc_ok) return 12;
-  mi_register_error(NULL, NULL);
-
-  void* oom = mi_malloc(SIZE_MAX);
+  void* oom = rimalloc_alloc(SIZE_MAX, 0);
   if (oom != NULL) {
-    mi_free(oom);
+    rimalloc_free(oom);
+    return 12;
+  }
+
+  void* bad_align = rimalloc_alloc(64, 3);
+  if (bad_align != NULL) {
+    rimalloc_free(bad_align);
     return 13;
   }
 
-  mi_register_deferred_free(deferred_callback, (void*)0xDEF);
-  mi_collect(false);
-  mi_collect(true);
-  if (deferred_calls == 0 || !deferred_alloc_ok) return 14;
-  mi_register_deferred_free(NULL, NULL);
+  rimalloc_collect(false);
+  rimalloc_collect(true);
 
+  rimalloc_stats_t stats;
+  if (!rimalloc_stats(&stats)) return 14;
   return 0;
 }
 
@@ -84,7 +53,6 @@ int main(void) {
     fprintf(stderr, "release path check failed: %d\n", release_paths);
     return release_paths;
   }
-
   return 0;
 }
 """
@@ -144,9 +112,8 @@ def assert_release_profile_aborts() -> None:
 
 def assert_no_unwind_exports(cdylib: pathlib.Path) -> None:
     completed = run(["readelf", "-W", "--dyn-syms", str(cdylib)])
-    if "rust_eh_personality" not in completed.stdout:
-        raise AssertionError("release c-abi cdylib must export the aborting Rust personality shim")
     forbidden = [
+        "rust_eh_personality",
         "_Unwind_",
         "panic_unwind",
         "__gcc_personality_v0",
@@ -169,9 +136,8 @@ def compile_probe(compiler: str, cdylib: pathlib.Path) -> pathlib.Path:
         [
             compiler,
             "-std=c11",
-            "-DMI_MALLOC_OVERRIDE=0",
             "-I",
-            str(ROOT / "mimalloc-3.3.2/include"),
+            str(ROOT / "include"),
             str(source),
             str(cdylib),
             "-Wl,-rpath," + str(cdylib.parent),
@@ -194,23 +160,6 @@ def run_probe(binary: pathlib.Path, cdylib: pathlib.Path) -> None:
     run([str(binary)], env=env)
 
 
-def run_callback_panic_containment_tests() -> None:
-    run(
-        [
-            "cargo",
-            "test",
-            "--quiet",
-            "--features",
-            "std",
-            "callback",
-            "--lib",
-            "--",
-            "--ignored",
-            "--test-threads=1",
-        ]
-    )
-
-
 def main() -> int:
     if sys.platform != "linux":
         raise SystemExit("no-unwind artifact check currently requires Linux")
@@ -223,7 +172,6 @@ def main() -> int:
     assert_no_unwind_exports(cdylib)
     binary = compile_probe(cc(), cdylib)
     run_probe(binary, cdylib)
-    run_callback_panic_containment_tests()
 
     print("ok: release c-abi cdylib no-unwind artifact checks passed")
     return 0

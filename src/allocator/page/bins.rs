@@ -107,7 +107,6 @@ pub(crate) fn mi_good_size_typed(
     }
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_good_size(size: usize) -> usize {
     mi_good_size_typed(crate::core_types::RequestedSize::new(size)).get()
 }

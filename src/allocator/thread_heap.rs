@@ -547,7 +547,6 @@ unsafe extern "C" fn mi_theap_area_visitor(
 /// page traversal. A callback that returns `true` may allocate and change
 /// availability, but must not free or invalidate the current page's snapshotted
 /// allocation state, backing, block geometry, or later callback blocks.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_visit_blocks(
     theap: *const mi_theap_t,
     visit_blocks: bool,
@@ -1039,7 +1038,6 @@ pub(crate) unsafe extern "C" fn _mi_theap_collect_abandon(theap: *mut mi_theap_t
 /// backing heap, queues, pages, and registered deferred-free callback state
 /// must satisfy `mi_theap_collect_ex_typed` for the call. No concurrent destroy
 /// or queue relinking is permitted; protocol remote frees remain allowed.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_collect(theap: *mut mi_theap_t, force: bool) {
     let Some(theap) = ThreadHeapPtr::new(theap) else {
         return;
@@ -1064,7 +1062,6 @@ pub unsafe extern "C" fn mi_theap_collect(theap: *mut mi_theap_t, force: bool) {
 ///
 /// Must be called only after allocator process/thread initialization has made
 /// the default thread heap accessible.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_collect(force: bool) {
     unsafe {
         mi_theap_collect(_mi_theap_default(), force);
@@ -1074,7 +1071,6 @@ pub unsafe extern "C" fn mi_collect(force: bool) {
 /// # Safety
 ///
 /// `heap` must be null or point to a heap managed by this allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_collect(heap: *mut mi_heap_t, force: bool) {
     unsafe {
         mi_heap_collect_typed(BorrowedHeap::from_lookup_raw(heap), force);
@@ -1118,7 +1114,6 @@ unsafe fn mi_heap_collect_typed(heap: Option<BorrowedHeap>, force: bool) {
 ///
 /// Must be called only after allocator process/thread initialization has made
 /// the default thread heap accessible.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_get_default() -> *mut mi_theap_t {
     unsafe {
         let mut theap = _mi_theap_default();
@@ -1135,7 +1130,6 @@ pub unsafe extern "C" fn mi_theap_get_default() -> *mut mi_theap_t {
 ///
 /// `theap`, when non-null, must point to a valid initialized thread heap whose
 /// lifetime covers subsequent default-thread-heap use.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_set_default(theap: *mut mi_theap_t) -> *mut mi_theap_t {
     unsafe {
         let old = mi_theap_get_default();

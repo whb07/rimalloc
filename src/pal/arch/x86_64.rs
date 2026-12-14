@@ -82,10 +82,13 @@ macro_rules! pic_static {
 pub(crate) use pic_static;
 
 /// The longest fill `rep stosb` should handle: zero until `cpu_init` finds a
-/// CPU with fast short `rep stosb`. The C ABI fast paths read it by name.
-#[unsafe(no_mangle)]
+/// CPU with fast short `rep stosb`. On Linux the x86-64 fast paths address it
+/// RIP-relative with hidden visibility.
+#[allow(non_upper_case_globals)]
+#[cfg_attr(target_os = "linux", unsafe(export_name = "__rimalloc_cpu_stosb_max"))]
 pub(crate) static _mi_cpu_stosb_max: AtomicUsize = AtomicUsize::new(0);
-crate::pal::hidden_static!("_mi_cpu_stosb_max");
+#[cfg(target_os = "linux")]
+core::arch::global_asm!(".hidden __rimalloc_cpu_stosb_max");
 
 /// Decides from CPUID register values whether short `rep stosb` is fast.
 ///

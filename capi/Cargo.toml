@@ -14,10 +14,10 @@ test = false
 doctest = false
 bench = false
 
-# Each feature is the allocator's feature of the same name; see the root
-# manifest. There are no defaults: an artifact has exactly what its build
-# command asks for.
+# Default builds expose only the minimal `rimalloc_*` C ABI (`include/rimalloc.h`).
+# Opt into `cxx-overrides` or `interpose` for C/C++ drop-in replacement.
 [features]
+default = ["c-abi"]
 std = ["allocator/std"]
 c-abi = ["allocator/c-abi"]
 cxx-overrides = ["allocator/cxx-overrides"]

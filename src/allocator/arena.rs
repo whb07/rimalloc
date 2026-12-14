@@ -111,13 +111,13 @@ const MI_LARGE_PAGE_SLICE_COUNT: crate::core_types::SliceCount = {
 };
 
 mod abandoned;
-mod debug;
-mod geometry;
-mod heap_pages;
+pub(crate) mod debug;
+pub(crate) mod geometry;
+pub(crate) mod heap_pages;
 mod ids;
 mod metadata;
 mod os_abandoned;
-mod os_memory;
+pub(crate) mod os_memory;
 mod prefix;
 mod purge;
 mod thp;
@@ -144,9 +144,9 @@ use os_memory::{
 };
 #[allow(unused_imports)]
 pub use os_memory::{
-    mi_manage_memory, mi_manage_os_memory, mi_manage_os_memory_ex, mi_reserve_huge_os_pages,
-    mi_reserve_huge_os_pages_at, mi_reserve_huge_os_pages_at_ex,
-    mi_reserve_huge_os_pages_interleave, mi_reserve_os_memory, mi_reserve_os_memory_ex,
+    mi_manage_memory, mi_manage_os_memory, mi_manage_os_memory_ex, mi_reserve_huge_os_pages_at,
+    mi_reserve_huge_os_pages_at_ex, mi_reserve_huge_os_pages_interleave, mi_reserve_os_memory,
+    mi_reserve_os_memory_ex,
 };
 use prefix::{
     MiArenaPagesPrefix, MiArenaPrefix, MiHeapPrefix, MiSubprocPrefix, mi_arena_from_index_typed,
@@ -154,21 +154,6 @@ use prefix::{
     mi_subproc_arena_cell,
 };
 pub(crate) use purge::{_mi_arenas_collect, _mi_arenas_free};
-
-/// # Safety
-/// `subproc` must remain live and initialized with valid aligned arena-count
-/// atomic storage for this load. Concurrent teardown is excluded; concurrent
-/// registry growth may proceed through its publication protocol.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_arenas_get_count(subproc: *mut mi_subproc_t) -> usize {
-    let Some(subproc) = SubprocPtr::new(subproc) else {
-        crate::internal::mi_assert_internal!(false);
-        return 0;
-    };
-    // SAFETY: the raw contract keeps the live subproc's arena-count atomic
-    // storage valid for this relaxed snapshot.
-    unsafe { mi_arenas_get_count_typed(subproc) }
-}
 
 /// Read the current published arena count without stabilizing later registry
 /// entries.
@@ -628,43 +613,6 @@ unsafe fn mi_arena_try_alloc_at(
 
     Some((p, claim.publish()))
 }
-
-/// # Safety
-/// `subproc` must remain live and initialized with stable registry storage, and
-/// `idx` must be less than its current published arena count. Concurrent
-/// registry growth may use the publication protocol, but teardown or relinking
-/// existing entries must not race this lookup.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_arena_from_index(
-    subproc: *mut mi_subproc_t,
-    idx: usize,
-) -> *mut mi_arena_t {
-    let Some(subproc_ptr) = SubprocPtr::new(subproc) else {
-        crate::internal::mi_assert_internal!(false);
-        return ptr::null_mut();
-    };
-    let Some(arena_idx) = ArenaIndex::from_usize(idx) else {
-        crate::internal::mi_assert_internal!(false);
-        return ptr::null_mut();
-    };
-    // SAFETY: the raw contract keeps the live subproc count atomic valid; this
-    // relaxed snapshot is used only to verify the caller-provided index bound.
-    crate::internal::mi_assert_internal!(idx < unsafe { mi_arenas_get_count_typed(subproc_ptr) });
-    // SAFETY: `arena_idx` is table-bounded and caller-proven below the published
-    // count; the live registry cell is loaded with acquire ordering.
-    unsafe { mi_arena_from_index_typed(subproc_ptr, arena_idx) }
-}
-
-// SAFETY: this assertion checks the translated C ABI signature of the arena-id export.
-#[cfg(feature = "c-abi")]
-const _: unsafe extern "C" fn(*mut mi_arena_t) -> mi_arena_id_t = ids::mi_arena_id_from_arena;
-
-#[cfg(feature = "c-abi")]
-const _: unsafe extern "C" fn(*mut mi_subproc_t) -> usize = mi_arenas_get_count;
-
-// SAFETY: this assertion checks the translated C ABI signature of the arena lookup export.
-#[cfg(feature = "c-abi")]
-const _: unsafe extern "C" fn(*mut mi_subproc_t, usize) -> *mut mi_arena_t = mi_arena_from_index;
 
 fn mi_arena_start_idx(
     hseq: crate::core_types::HeapSeq,

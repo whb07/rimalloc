@@ -37,9 +37,9 @@ use crate::types::{
 
 pub use crate::types::MI_PADDING_SIZE;
 
-mod bins;
+pub(crate) mod bins;
 mod counts;
-mod deferred;
+pub(crate) mod deferred;
 mod flags;
 mod lifecycle;
 mod queues;

@@ -50,25 +50,24 @@ def write_probe(work_dir: pathlib.Path) -> pathlib.Path:
 #include <stdint.h>
 #include <stdlib.h>
 
-typedef bool (*mi_check_owned_fn)(const void*);
+typedef bool (*rimalloc_owns_fn)(const void*);
 
-static mi_check_owned_fn resolve_check_owned(void) {
+static rimalloc_owns_fn resolve_owns(void) {
   dlerror();
-  mi_check_owned_fn check_owned =
-      (mi_check_owned_fn)dlsym(RTLD_DEFAULT, "mi_check_owned");
+  rimalloc_owns_fn owns = (rimalloc_owns_fn)dlsym(RTLD_DEFAULT, "rimalloc_owns");
   assert(dlerror() == NULL);
-  assert(check_owned != NULL);
-  return check_owned;
+  assert(owns != NULL);
+  return owns;
 }
 
-static void assert_owned(mi_check_owned_fn check_owned, void* p, size_t size) {
+static void assert_owned(rimalloc_owns_fn owns, void* p, size_t size) {
   assert(p != NULL);
-  assert(check_owned(p));
+  assert(owns(p));
   assert(malloc_usable_size(p) >= size);
 }
 
 int main(void) {
-  mi_check_owned_fn check_owned = resolve_check_owned();
+  rimalloc_owns_fn check_owned = resolve_owns();
 
   void* p = malloc(64);
   assert_owned(check_owned, p, 64);

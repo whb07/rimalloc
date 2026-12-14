@@ -23,16 +23,6 @@ pub(crate) unsafe extern "C" fn _mi_arena_from_id(id: mi_arena_id_t) -> *mut mi_
     arena
 }
 
-/// # Safety
-/// `arena` must be null or a valid top-level `mi_arena_t*`.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
-pub unsafe extern "C" fn mi_arena_id_from_arena(arena: *mut mi_arena_t) -> mi_arena_id_t {
-    let Some(arena) = ArenaPtr::new(arena) else {
-        return _mi_arena_id_none();
-    };
-    unsafe { mi_arena_id_from_arena_typed(arena) }
-}
-
 pub(super) unsafe fn mi_arena_id_from_arena_typed(arena: ArenaPtr) -> mi_arena_id_t {
     crate::internal::mi_assert_internal!(unsafe { arena.parent().is_none() });
     arena.as_ptr().cast::<c_void>()

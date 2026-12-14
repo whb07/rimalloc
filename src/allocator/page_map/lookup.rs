@@ -47,7 +47,6 @@ pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<Re
 ///
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_is_in_heap_region(p: *const c_void) -> bool {
     !unsafe { _mi_safe_ptr_page(p) }.is_null()
 }

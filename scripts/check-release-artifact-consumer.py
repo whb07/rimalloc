@@ -36,12 +36,7 @@ def artifact_path(data: dict[str, object], staged: pathlib.Path, name: str) -> p
 
 
 def verify_headers(data: dict[str, object], staged: pathlib.Path) -> None:
-    expected = {
-        "mimalloc.h",
-        "mimalloc-stats.h",
-        "mimalloc-override.h",
-        "mimalloc-new-delete.h",
-    }
+    expected = {"rimalloc.h"}
     actual = {header["name"] for header in data["headers"]}
     missing = expected - actual
     if missing:
@@ -57,19 +52,19 @@ def write_c_abi_consumer(work_dir: pathlib.Path) -> pathlib.Path:
     source = work_dir / "c_abi_consumer.c"
     source.write_text(
         """\
-#include <mimalloc.h>
-#include <mimalloc-stats.h>
+#include <rimalloc.h>
 
 #include <assert.h>
 #include <stddef.h>
 
 int main(void) {
-  void* p = mi_malloc(64);
+  void* p = rimalloc_alloc(64, 0);
   assert(p != NULL);
-  assert(mi_usable_size(p) >= 64);
-  mi_stats_t stats;
-  mi_stats_init(&stats);
-  mi_free(p);
+  assert(rimalloc_owns(p));
+  assert(rimalloc_usable_size(p) >= 64);
+  rimalloc_stats_t stats;
+  assert(rimalloc_stats(&stats));
+  rimalloc_free_sized(p, 64, 0);
   return 0;
 }
 """
@@ -82,7 +77,7 @@ def write_interpose_consumer(work_dir: pathlib.Path) -> pathlib.Path:
     source = work_dir / "interpose_consumer.c"
     source.write_text(
         """\
-#include <mimalloc.h>
+#include <rimalloc.h>
 
 #include <assert.h>
 #include <stddef.h>
@@ -91,15 +86,15 @@ def write_interpose_consumer(work_dir: pathlib.Path) -> pathlib.Path:
 int main(void) {
   void* p = malloc(64);
   assert(p != NULL);
-  assert(mi_check_owned(p));
+  assert(rimalloc_owns(p));
   p = realloc(p, 128);
   assert(p != NULL);
-  assert(mi_check_owned(p));
+  assert(rimalloc_owns(p));
   free(p);
 
   void* q = calloc(4, 32);
   assert(q != NULL);
-  assert(mi_check_owned(q));
+  assert(rimalloc_owns(q));
   free(q);
   return 0;
 }

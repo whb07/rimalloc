@@ -42,7 +42,8 @@ use abandoned::collect_after_remote_free;
 #[cfg(mi_c_malloc_fast)]
 unsafe extern "C" {
     /// The fast C override build never pads, so its `_mi_padding_shrink` is an
-    /// empty function defined with the C ABI entry stubs.
+    /// empty hidden function defined with the fast-override assembly stubs.
+    #[link_name = "__rimalloc_padding_shrink"]
     pub(crate) fn _mi_padding_shrink(
         page: *const mi_page_t,
         block: *const mi_block_t,
@@ -1353,7 +1354,6 @@ pub(crate) unsafe fn mi_route_usable_size(p: *const c_void, msg: *const c_char) 
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator and not yet freed.
-#[cfg_attr(not(mi_c_malloc_fast), unsafe(no_mangle))]
 pub unsafe extern "C" fn mi_free(p: *mut c_void) {
     unsafe {
         mi_route_free(p, c"mi_free".as_ptr(), ptr::null_mut());
@@ -1462,7 +1462,6 @@ pub(crate) unsafe fn _mi_usable_size_typed(
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_usable_size(p: *const c_void) -> usize {
     unsafe { mi_route_usable_size(p, c"mi_usable_size".as_ptr()) }
 }
@@ -1472,7 +1471,6 @@ pub unsafe extern "C" fn mi_usable_size(p: *const c_void) -> usize {
 // Retained as an exported C ABI free-size symbol; release cdylib builds may
 // reference it only from external dynamic callers or assembly aliases.
 #[allow(dead_code)]
-#[cfg_attr(not(mi_c_malloc_fast), unsafe(no_mangle))]
 pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
     unsafe {
         let _ = size;
@@ -1489,7 +1487,6 @@ pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
 // Retained as an exported C ABI free-size-aligned symbol; release cdylib builds
 // may reference it only from external dynamic callers or assembly aliases.
 #[allow(dead_code)]
-#[cfg_attr(not(mi_c_malloc_fast), unsafe(no_mangle))]
 pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize) {
     unsafe {
         crate::internal::mi_assert!(alignment != 0 && (p as usize).is_multiple_of(alignment));
@@ -1502,7 +1499,6 @@ pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, align
 // Retained as an exported C ABI aligned-free symbol; release cdylib builds may
 // reference it only from external dynamic callers or assembly aliases.
 #[allow(dead_code)]
-#[cfg_attr(not(mi_c_malloc_fast), unsafe(no_mangle))]
 pub unsafe extern "C" fn mi_free_aligned(p: *mut c_void, alignment: usize) {
     unsafe {
         crate::internal::mi_assert!(alignment != 0 && (p as usize).is_multiple_of(alignment));
@@ -1513,7 +1509,6 @@ pub unsafe extern "C" fn mi_free_aligned(p: *mut c_void, alignment: usize) {
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator and not yet freed. If
 /// `usable` is non-null it must be writable for one `usize`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_ufree(p: *mut c_void, usable: *mut usize) {
     unsafe {
         mi_route_free(p, c"mi_ufree".as_ptr(), usable);
@@ -1522,7 +1517,6 @@ pub unsafe extern "C" fn mi_ufree(p: *mut c_void, usable: *mut usize) {
 
 /// # Safety
 /// `p` must be null or a small allocation pointer previously returned by this allocator.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_free_small(p: *mut c_void) {
     unsafe {
         if MI_PAGE_META_ALIGNED_FREE_SMALL == 0 || MI_GUARDED != 0 {

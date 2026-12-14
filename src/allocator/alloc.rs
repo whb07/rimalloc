@@ -30,13 +30,13 @@ use crate::types::{
     MI_SMALL_SIZE_MAX, MI_STAT, mi_block_t, mi_heap_t, mi_theap_t,
 };
 
-mod cxx_new;
-mod public_malloc;
-mod string_path;
+pub(crate) mod cxx_new;
+pub(crate) mod public_malloc;
+pub(crate) mod string_path;
 // Every test here drives a child process through Unix APIs.
 #[cfg(all(test, unix))]
 mod tests;
-mod zeroed;
+pub(crate) mod zeroed;
 #[allow(unused_imports)]
 pub use cxx_new::{
     mi_heap_alloc_new, mi_heap_alloc_new_n, mi_new, mi_new_aligned, mi_new_aligned_nothrow,
@@ -786,7 +786,6 @@ fn alloc_product_or_report(count: usize, size: usize) -> Option<crate::core_type
 /// # Safety
 /// `size` must not exceed `MI_SMALL_SIZE_MAX`. If nonnull, `usable` must be
 /// aligned and uniquely writable for one `usize` throughout the call.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_umalloc_small(size: usize, usable: *mut usize) -> *mut c_void {
     // SAFETY: the caller-provided bound/output contract and allocator lifecycle
     // keep the default heap's local allocation state exclusively owned and the
@@ -797,7 +796,6 @@ pub unsafe extern "C" fn mi_umalloc_small(size: usize, usable: *mut usize) -> *m
 /// # Safety
 /// `size` must not exceed `MI_SMALL_SIZE_MAX`. If nonnull, `usable` must be
 /// aligned and uniquely writable for one `usize` throughout the call.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_uzalloc_small(size: usize, usable: *mut usize) -> *mut c_void {
     // SAFETY: the caller-provided bound/output contract and allocator lifecycle
     // keep the default heap's local allocation state exclusively owned and the
@@ -822,7 +820,6 @@ pub unsafe extern "C" fn mi_uzalloc_small(size: usize, usable: *mut usize) -> *m
 /// state, and must not unwind. If nonnull, `usable` must be aligned and uniquely
 /// writable for one `usize` throughout the call and must not overlap allocator
 /// metadata.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
 pub unsafe extern "C" fn mi_theap_umalloc(
     theap: *mut mi_theap_t,
     size: usize,
@@ -869,7 +866,6 @@ unsafe fn mi_theap_umalloc_typed(
 /// # Safety
 /// If nonnull, `usable` must be aligned and uniquely writable for one `usize` when accessed. A
 /// nonnull result is allocator-owned and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_umalloc(size: usize, usable: *mut usize) -> *mut c_void {
     // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
     // local allocation mutation; the caller supplies the optional usable-size output storage.
@@ -880,7 +876,6 @@ pub unsafe extern "C" fn mi_umalloc(size: usize, usable: *mut usize) -> *mut c_v
 /// If nonnull, `usable` must be aligned and uniquely writable for one `usize` when accessed. A
 /// nonnull result is allocator-owned, contains zeroed requested bytes, and may be released with
 /// `mi_free`.
-#[cfg_attr(not(feature = "c-abi"), unsafe(no_mangle))]
 pub unsafe extern "C" fn mi_uzalloc(size: usize, usable: *mut usize) -> *mut c_void {
     // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
     // local allocation mutation; the caller supplies the optional usable-size output storage.
@@ -891,7 +886,6 @@ pub unsafe extern "C" fn mi_uzalloc(size: usize, usable: *mut usize) -> *mut c_v
 /// If nonnull, `usable` must be aligned and uniquely writable for one `usize` when accessed.
 /// Product overflow returns null without touching `usable`. A nonnull result is allocator-owned,
 /// contains zeroed requested bytes, and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_ucalloc(count: usize, size: usize, usable: *mut usize) -> *mut c_void {
     if let Some(req) = calloc_request_or_report(count, size) {
         // SAFETY: the checked calloc request supplies the zeroed requested size, and the caller
@@ -902,13 +896,11 @@ pub unsafe extern "C" fn mi_ucalloc(count: usize, size: usize, usable: *mut usiz
     }
 }
 
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_malloc_good_size(size: usize) -> usize {
     mi_good_size_typed(crate::core_types::RequestedSize::new(size)).get()
 }
 
 /// A nonnull result is allocator-owned and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub extern "C" fn mi_mallocn(count: usize, size: usize) -> *mut c_void {
     let Some(req) = alloc_product_or_report(count, size) else {
         return core::ptr::null_mut();
@@ -943,7 +935,6 @@ pub extern "C" fn mi_mallocn(count: usize, size: usize) -> *mut c_void {
 /// reached during allocation must remain valid, must not incompatibly reenter
 /// local heap state, and must not unwind. A nonnull result is allocator-owned
 /// and may be released with `mi_free`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_mallocn(
     heap: *mut mi_heap_t,
     count: usize,
@@ -972,7 +963,6 @@ pub unsafe extern "C" fn mi_heap_mallocn(
 /// allocator, not yet freed, and valid for this operation. Its page and
 /// allocation metadata must remain stable for this call, with no concurrent
 /// free or reallocation of `p`.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
     if MI_PADDING != 0 {
         let _ = p;
@@ -1291,7 +1281,6 @@ pub(crate) unsafe fn mi_realloc_request_from_user(
 /// Heap-localization or allocation failure also leaves it live. In-place success
 /// returns the still-live old allocation; moved success frees it and returns the
 /// new allocation with its preserved prefix.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_theap_realloc(
     theap: *mut mi_theap_t,
     p: *mut c_void,
@@ -1674,7 +1663,6 @@ unsafe fn mi_theap_recalloc_raw(
 /// returns null with the old allocation live. A null `p` requests a new allocation. In-place
 /// success returns the still-live old allocation; moved success returns the new allocation with
 /// the preserved prefix after freeing the old.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
     if let Ok(layout) = crate::core_types::LayoutRequest::malloc(newsize) {
         // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
@@ -1692,7 +1680,6 @@ pub unsafe extern "C" fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_vo
 /// heap-localization, or allocation failure also leaves it live. A null `p` requests a new checked-
 /// product allocation. In-place success returns the still-live old allocation; moved success
 /// copies the preserved prefix, frees the old allocation, and returns the new one.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_reallocn(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
     if let Some(req) = alloc_product_or_report(count, size) {
         // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
@@ -1707,7 +1694,6 @@ pub unsafe extern "C" fn mi_reallocn(p: *mut c_void, count: usize, size: usize) 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator. Non-null usable outputs
 /// must be writable for one `usize` each.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_urealloc(
     p: *mut c_void,
     newsize: usize,
@@ -1734,7 +1720,6 @@ pub unsafe extern "C" fn mi_urealloc(
 /// once. A null `p` requests a new allocation. In-place success returns the still-live old
 /// allocation; moved success returns the new allocation with the preserved prefix after freeing
 /// the old, with no additional free here.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_reallocf(p: *mut c_void, newsize: usize) -> *mut c_void {
     if let Ok(layout) = crate::core_types::LayoutRequest::malloc(newsize) {
         // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
@@ -1758,7 +1743,6 @@ pub unsafe extern "C" fn mi_reallocf(p: *mut c_void, newsize: usize) -> *mut c_v
 /// returns null with the old allocation live. A null `p` requests a new zeroed allocation. In-place
 /// success returns the still-live old allocation; moved success returns a new allocation with the
 /// preserved prefix and zeroed new tail after freeing the old.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_void {
     if let Ok(layout) = crate::core_types::LayoutRequest::zalloc(newsize) {
         // SAFETY: allocator lifecycle supplies the live current-thread default heap and exclusive
@@ -1777,7 +1761,6 @@ pub unsafe extern "C" fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_v
 /// heap-localization, or allocation failure also leaves it live. A null `p` requests a new checked
 /// zeroed allocation. In-place success returns the still-live old allocation. Moved success returns
 /// a new allocation with the preserved prefix and zeroed new tail after freeing the old allocation.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_recalloc(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
     let Some(req) = calloc_request_or_report(count, size) else {
         return ptr::null_mut();
@@ -1807,7 +1790,6 @@ pub unsafe extern "C" fn mi_recalloc(p: *mut c_void, count: usize, size: usize) 
 /// localization, or allocation failure returns null with a nonnull `p` live; an
 /// in-place success returns it, while a moved success frees it once after
 /// copying its preserved prefix.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_realloc(
     heap: *mut mi_heap_t,
     p: *mut c_void,
@@ -1857,7 +1839,6 @@ pub unsafe extern "C" fn mi_heap_realloc(
 /// localization, and allocation failure leave a nonnull `p` live; in-place
 /// success returns it, while moved success copies the preserved prefix and frees
 /// it exactly once.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_reallocn(
     heap: *mut mi_heap_t,
     p: *mut c_void,
@@ -1910,7 +1891,6 @@ pub unsafe extern "C" fn mi_heap_reallocn(
 /// requests a new allocation. After a valid request, allocation failure frees a
 /// nonnull old allocation exactly once; in-place success returns it, while moved
 /// success copies the preserved prefix and frees it exactly once.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_reallocf(
     heap: *mut mi_heap_t,
     p: *mut c_void,
@@ -1966,7 +1946,6 @@ pub unsafe extern "C" fn mi_heap_reallocf(
 /// zeroed allocation. In-place success returns a nonnull old allocation; moved
 /// success copies its preserved prefix, zeroes the newly added bytes, and frees
 /// it exactly once.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_rezalloc(
     heap: *mut mi_heap_t,
     p: *mut c_void,
@@ -2017,7 +1996,6 @@ pub unsafe extern "C" fn mi_heap_rezalloc(
 /// requests a new zeroed allocation. In-place success returns a nonnull old
 /// allocation; moved success copies its preserved prefix, zeroes the newly added
 /// bytes, and frees it exactly once.
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mi_heap_recalloc(
     heap: *mut mi_heap_t,
     p: *mut c_void,

@@ -386,11 +386,6 @@ impl UsedBlockCount {
     }
 
     #[inline(always)]
-    pub(crate) const fn as_usize(self) -> usize {
-        self.0 as usize
-    }
-
-    #[inline(always)]
     pub(crate) const fn increment_wrapping(self) -> Self {
         Self(self.0.wrapping_add(1))
     }
@@ -664,7 +659,7 @@ pub(crate) struct PageMapIndex(usize);
 impl PageMapIndex {
     #[inline(always)]
     pub(crate) const fn new(index: usize) -> Option<Self> {
-        if index < crate::internal::MI_PAGE_MAP_COUNT {
+        if index < crate::allocator::page_map::MI_PAGE_MAP_COUNT {
             Some(Self(index))
         } else {
             None
@@ -694,7 +689,7 @@ pub(crate) struct PageMapSubIndex(usize);
 impl PageMapSubIndex {
     #[inline(always)]
     pub(crate) const fn new(index: usize) -> Option<Self> {
-        if index < crate::internal::MI_PAGE_MAP_SUB_COUNT {
+        if index < crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT {
             Some(Self(index))
         } else {
             None

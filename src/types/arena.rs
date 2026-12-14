@@ -2,6 +2,7 @@
 
 use core::num::NonZeroU32;
 
+use super::memid::MemId;
 use super::ptr::ArenaPtr;
 use super::scalar::{SliceCount, SliceIndex};
 
@@ -9,16 +10,12 @@ use super::scalar::{SliceCount, SliceIndex};
 pub(crate) struct ArenaAllocation {
     arena: ArenaPtr,
     range: SliceRange,
-    memid: crate::internal::memid::mi_memid_t,
+    memid: MemId,
 }
 
 impl ArenaAllocation {
     #[inline(always)]
-    pub(crate) const fn new(
-        arena: ArenaPtr,
-        range: SliceRange,
-        memid: crate::internal::memid::mi_memid_t,
-    ) -> Self {
+    pub(crate) const fn new(arena: ArenaPtr, range: SliceRange, memid: MemId) -> Self {
         Self {
             arena,
             range,
@@ -37,17 +34,17 @@ impl ArenaAllocation {
     }
 
     #[inline(always)]
-    pub(crate) fn memid_mut(&mut self) -> &mut crate::internal::memid::mi_memid_t {
+    pub(crate) fn memid_mut(&mut self) -> &mut MemId {
         &mut self.memid
     }
 
     #[inline(always)]
-    pub(crate) fn memid(self) -> crate::internal::memid::mi_memid_t {
+    pub(crate) fn memid(self) -> MemId {
         self.memid
     }
 
     #[inline(always)]
-    pub(crate) fn into_memid(self) -> crate::internal::memid::mi_memid_t {
+    pub(crate) fn into_memid(self) -> MemId {
         self.memid
     }
 }
@@ -59,9 +56,9 @@ pub(crate) enum SliceError {
     OutOfBounds,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SliceRange {
-    start: SliceIndex,
+    start: u32,
     count: SliceCount,
 }
 
@@ -82,18 +79,8 @@ impl SliceRange {
         }
 
         Ok(Self {
-            start: SliceIndex::new(start_u32 as usize),
+            start: start_u32,
             count: unsafe { SliceCount::new_unchecked(nz_count.get()) },
-        })
-    }
-
-    pub(crate) fn from_raw(start: u32, count: u32) -> Result<Self, SliceError> {
-        start.checked_add(count).ok_or(SliceError::Overflow)?;
-        let count = NonZeroU32::new(count).ok_or(SliceError::Overflow)?;
-
-        Ok(Self {
-            start: SliceIndex::new(start as usize),
-            count: unsafe { SliceCount::new_unchecked(count.get()) },
         })
     }
 
@@ -104,33 +91,22 @@ impl SliceRange {
         let start = self.checked_add_offset(offset)?;
 
         Ok(Self {
-            start,
+            start: start.get() as u32,
             count: unsafe { SliceCount::new_unchecked(1) },
         })
     }
 
     pub(crate) fn start(self) -> SliceIndex {
-        self.start
+        SliceIndex::new(self.start as usize)
     }
 
     #[inline(always)]
-    pub(crate) fn start_u32(self) -> u32 {
-        crate::internal::mi_assert_internal!(u32::try_from(self.start_usize()).is_ok());
-        self.start_usize() as u32
-    }
-
-    #[inline(always)]
-    pub(crate) fn start_usize(self) -> usize {
-        self.start.get()
+    pub(crate) const fn start_usize(self) -> usize {
+        self.start as usize
     }
 
     pub(crate) fn count(self) -> SliceCount {
         self.count
-    }
-
-    #[inline(always)]
-    pub(crate) const fn count_u32(self) -> u32 {
-        self.count.get()
     }
 
     #[inline(always)]

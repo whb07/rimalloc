@@ -26,7 +26,7 @@ use core::ffi::{CStr, c_char, c_int, c_long, c_void};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::bits::MI_MiB;
+use crate::types::MI_MiB;
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
     PageAccess,

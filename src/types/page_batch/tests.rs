@@ -239,7 +239,7 @@ impl SamePageBlocks {
                 );
                 all[all_len] = block;
                 all_len += 1;
-                let page = crate::internal::_mi_ptr_page(block.cast());
+                let page = crate::allocator::page_map::_mi_ptr_page(block.cast());
                 if selected_page.is_null() {
                     selected_page = page;
                 }
@@ -295,7 +295,7 @@ impl SamePageBlocks {
                 crate::allocator::alloc::heap_alloc_with_usable(heap, 16, false, core::ptr::null_mut())
                     .cast::<mi_block_t>();
             assert!(!first.is_null());
-            let page = crate::internal::_mi_ptr_page(first.cast());
+            let page = crate::allocator::page_map::_mi_ptr_page(first.cast());
             let mut fixture = Self {
                 all: [core::ptr::null_mut(); MAX_TRACKED_BLOCKS],
                 all_len: 1,
@@ -328,7 +328,7 @@ impl SamePageBlocks {
                 fixture.all[fixture.all_len] = block;
                 fixture.all_len += 1;
                 assert_eq!(
-                    crate::internal::_mi_ptr_page(block.cast()),
+                    crate::allocator::page_map::_mi_ptr_page(block.cast()),
                     fixture.page.as_ptr(),
                     "dedicated heap changed page before capacity"
                 );
@@ -468,7 +468,7 @@ fn rejects_a_link_to_a_different_page_without_following_it() {
         let foreign_raw = crate::allocator::alloc::mi_malloc(32768).cast::<mi_block_t>();
         assert!(!foreign_raw.is_null());
         assert_ne!(
-            crate::internal::_mi_ptr_page(foreign_raw.cast()),
+            crate::allocator::page_map::_mi_ptr_page(foreign_raw.cast()),
             first.page.as_ptr()
         );
         let foreign = BlockPtr::new_unchecked(foreign_raw);

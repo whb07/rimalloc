@@ -3,10 +3,9 @@
 use core::ptr::NonNull;
 
 use super::constants::mi_padding_t;
-use super::freelist_wrappers::PageKeys;
+use super::freelist_wrappers::{PageKeys, mi_ptr_encode_canary};
 use super::ptr::{BlockPtr, PagePtr};
 use super::scalar::UsableSize;
-use crate::internal::mi_ptr_encode_canary;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

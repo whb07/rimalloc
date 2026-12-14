@@ -2,7 +2,8 @@ use core::ffi::c_void;
 
 use crate::allocator::alloc::_mi_page_malloc_zero_typed;
 use crate::allocator::tracking::mi_track_malloc;
-use crate::internal::{mi_likely, mi_page_usable_block_size, mi_theap_malloc_use_guarded};
+use crate::allocator::page::mi_page_usable_block_size;
+use crate::allocator::thread_heap::mi_theap_malloc_use_guarded;
 use crate::types::{MI_SMALL_SIZE_MAX, mi_theap_t};
 
 use super::{
@@ -55,16 +56,17 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at_req(
     }
 
     if let Some(local_theap) = theap
-        && mi_likely(size <= MI_SMALL_SIZE_MAX && alignment_raw <= size)
+        && size <= MI_SMALL_SIZE_MAX
+        && alignment_raw <= size
     {
         let align_mask = alignment_raw - 1;
         let padded = layout.padded();
         let available =
-            unsafe { crate::internal::_mi_theap_get_free_small_page_typed(local_theap, padded) };
+            unsafe { crate::allocator::thread_heap::_mi_theap_get_free_small_page_typed(local_theap, padded) };
         if let Some(available) = available {
             let page_ptr = available.page();
             let free = unsafe { page_ptr.free_raw() };
-            if mi_likely(free.addr().wrapping_add(offset_raw) & align_mask == 0) {
+            if free.addr().wrapping_add(offset_raw) & align_mask == 0 {
                 unsafe {
                     crate::core_types::UsableOut::new(usable)
                         .write_if_present(mi_page_usable_block_size(page_ptr.as_ptr()));

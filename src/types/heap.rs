@@ -15,7 +15,7 @@ impl MainHeap {
     /// `heap` must point to initialized heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn new(heap: HeapPtr) -> Option<Self> {
-        if crate::internal::_mi_is_heap_main(heap.as_ptr()) {
+        if crate::allocator::init::_mi_is_heap_main(heap.as_ptr()) {
             Some(Self(heap))
         } else {
             None
@@ -45,7 +45,7 @@ impl OwnedHeap {
     /// delete or destroy path.
     #[inline(always)]
     pub(crate) unsafe fn new(heap: HeapPtr) -> Option<Self> {
-        if crate::internal::_mi_is_heap_main(heap.as_ptr()) {
+        if crate::allocator::init::_mi_is_heap_main(heap.as_ptr()) {
             None
         } else {
             Some(Self(heap))
@@ -194,7 +194,7 @@ impl ThreadHeapPtr {
         };
 
         let borrowed = unsafe { ThreadHeapBorrowed::new_unchecked(self) };
-        if crate::internal::_mi_is_heap_main(heap.as_ptr()) {
+        if crate::allocator::init::_mi_is_heap_main(heap.as_ptr()) {
             ThreadHeapState::Main(borrowed)
         } else {
             ThreadHeapState::Initialized(borrowed)
@@ -246,7 +246,7 @@ impl ThreadHeapPtr {
     /// `self` must point to a valid `mi_theap_t`.
     #[inline]
     pub(crate) unsafe fn heap(self) -> Option<HeapPtr> {
-        let raw = unsafe { crate::internal::_mi_theap_heap(self.as_ptr()) };
+        let raw = unsafe { crate::allocator::thread_heap::_mi_theap_heap(self.as_ptr()) };
         if raw.is_null() {
             None
         } else {

@@ -20,17 +20,17 @@ unsafe fn mi_page_unguard_remaining_blocks(page: *mut mi_page_t) {
     // area that was ever handed out, all of it mapped.
     unsafe {
         if (*page).used == 0
-            || (*page).memid.is_pinned
-            || !crate::internal::mi_page_has_interior_pointers(page)
+            || (*page).memid.is_pinned()
+            || !crate::allocator::page::mi_page_has_interior_pointers(page)
         {
             return;
         }
-        let block_size = crate::internal::mi_page_block_size(page);
-        if block_size <= crate::internal::_mi_os_page_size_typed().get() {
+        let block_size = crate::allocator::page::mi_page_block_size(page);
+        if block_size <= crate::allocator::os::_mi_os_page_size_typed().get() {
             return;
         }
         let handed_out = block_size * usize::from((*page).capacity);
-        crate::os::_mi_os_unprotect(crate::internal::mi_page_start(page).cast(), handed_out);
+        crate::allocator::os::_mi_os_unprotect(crate::allocator::page::mi_page_start(page).cast(), handed_out);
     }
 }
 
@@ -112,25 +112,6 @@ unsafe fn mi_heap_destroy_page(page_ptr: PagePtr) {
     }
 }
 
-/// # Safety
-/// Bitmap traversal callback of [`mi_heap_destroy_pages`]: `slice_index` must be the start of a
-/// live page of the heap being destroyed, in `arena`.
-unsafe extern "C" fn mi_heap_destroy_page_at(
-    slice_index: usize,
-    _slice_count: usize,
-    arena: *mut mi_arena_t,
-    _arg: *mut c_void,
-) -> bool {
-    let Some(arena) = ArenaPtr::new(arena) else {
-        crate::internal::mi_assert_internal!(false);
-        return false;
-    };
-    // SAFETY: bitmap traversal keeps the registered arena and page metadata live, and the index
-    // identifies an initialized page start of the heap in its exclusive destroy epoch.
-    unsafe { mi_heap_destroy_page(mi_arena_page_at_slice(arena, SliceIndex::new(slice_index))) };
-    true
-}
-
 /// Releases every page of `heap`: those in its arenas, then its OS-backed abandoned ones.
 ///
 /// # Safety
@@ -146,14 +127,14 @@ unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
         // for it live; the page bitmap is traversed synchronously.
         let arena_pages = unsafe { mi_heap_arena_pages(borrowed_heap, arena) };
         if !arena_pages.is_null() {
-            unsafe {
-                mi_bitmap_forall_set_typed(
-                    (*arena_pages).pages,
-                    mi_heap_destroy_page_at,
-                    Some(arena),
-                    ptr::null_mut(),
-                )
-            };
+            let pages = unsafe { Bitmap::from_raw((*arena_pages).pages) };
+            let _ = pages.for_each_set(|slice_index| {
+                // SAFETY: bitmap traversal keeps the registered arena and page metadata live, and
+                // the index identifies an initialized page start of the heap in its exclusive
+                // destroy epoch.
+                unsafe { mi_heap_destroy_page(mi_arena_page_at_slice(arena, SliceIndex::new(slice_index))) };
+                core::ops::ControlFlow::Continue(())
+            });
         }
         true
     };
@@ -184,7 +165,7 @@ unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
                 unsafe { mi_heap_arena_page_cell(borrowed_heap, arena_idx).load_acquire() };
             if !arena_pages.is_null() {
                 crate::internal::mi_assert_internal!(unsafe {
-                    mi_bitmap_is_all_clear((*arena_pages).pages)
+                    Bitmap::from_raw((*arena_pages).pages).is_all_clear()
                 });
             }
         }
@@ -266,7 +247,7 @@ pub(crate) unsafe fn _mi_heap_contains_page_local(
             let slice_index = offset / stride;
             if slice_index < slice_count
                 // SAFETY: `arena_pages.pages` covers `0..slice_count` and uses atomic loads.
-                && unsafe { mi_bitmap_is_set((*arena_pages).pages, slice_index) }
+                && unsafe { Bitmap::from_raw((*arena_pages).pages) }.is_set(slice_index)
             {
                 found = true;
                 return false;
@@ -292,7 +273,7 @@ pub(crate) unsafe fn _mi_heap_contains_page_local(
     // thread's own `theap` for `heap` is exclusively thread-local.
     if unsafe { crate::allocator::init::_mi_thread_is_initialized() } {
         let theap = unsafe { crate::allocator::init::_mi_heap_theap_peek(heap_raw) };
-        if unsafe { crate::internal::mi_theap_is_initialized(theap) && (*theap).page_count > 0 } {
+        if unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(theap) && (*theap).page_count > 0 } {
             let target_raw = target_page.as_ptr();
             for bin in 0..MI_BIN_COUNT {
                 // SAFETY: `theap` is exclusively owned by the calling thread,

@@ -15,10 +15,10 @@ use crate::allocator::page::{
 };
 use crate::allocator::tracking::mi_track_align;
 use crate::core_types::{BorrowedHeap, Errno};
-use crate::internal::{
-    _mi_align_up_ptr, _mi_ptr_page, MI_GUARDED, memcpy_fast,
-    mi_likely, mi_page_set_has_interior_pointers, mi_page_usable_block_size, mi_unlikely,
-};
+use crate::allocator::page::{mi_page_set_has_interior_pointers, mi_page_usable_block_size};
+use crate::allocator::page_map::_mi_ptr_page;
+use crate::internal::{_mi_align_up_ptr, MI_GUARDED};
+use crate::pal::memcpy_fast;
 use crate::allocator::init::{_mi_heap_theap, _mi_theap_default, MI_THEAP_INITASNULL};
 use crate::types::{
     MI_MAX_ALIGN_SIZE, MI_PAGE_MAX_OVERALLOC_ALIGN, MI_PAGE_MAX_START_BLOCK_ALIGN2,
@@ -78,7 +78,7 @@ fn mi_malloc_is_naturally_aligned(
         || (alignment == MI_PAGE_OSPAGE_BLOCK_ALIGN2
             && bsize.is_multiple_of(MI_PAGE_OSPAGE_BLOCK_ALIGN2))
         || (alignment <= crate::types::MI_PAGE_ALIGN / 4 && {
-            let os_page_size = crate::os::_mi_os_page_size_typed().get();
+            let os_page_size = crate::allocator::os::_mi_os_page_size_typed().get();
             alignment == os_page_size && bsize.is_multiple_of(os_page_size)
         });
     if ok {
@@ -147,10 +147,9 @@ unsafe fn mi_theap_malloc_guarded_aligned(
     let theap = theap.ptr().as_ptr();
     crate::internal::mi_assert_internal!(alignment > 0 && alignment < MI_PAGE_MAX_OVERALLOC_ALIGN);
     crate::internal::mi_assert_internal!(offset == 0);
-    if mi_unlikely(
-        alignment >= MI_PAGE_MAX_OVERALLOC_ALIGN
-            || size > (MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE - alignment),
-    ) {
+    if alignment >= MI_PAGE_MAX_OVERALLOC_ALIGN
+        || size > (MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE - alignment)
+    {
         _mi_error_message_fmt(
             Errno::EOVERFLOW,
             format_args!(
@@ -222,8 +221,8 @@ unsafe fn mi_theap_malloc_zero_aligned_at_overalloc(
 
     let p: *mut c_void;
     let oversize: usize;
-    if mi_unlikely(alignment_raw > MI_PAGE_MAX_OVERALLOC_ALIGN) {
-        if mi_unlikely(offset_raw != 0) {
+    if alignment_raw > MI_PAGE_MAX_OVERALLOC_ALIGN {
+        if offset_raw != 0 {
             _mi_error_message_fmt(
                 Errno::EOVERFLOW,
                 format_args!(
@@ -327,7 +326,7 @@ unsafe fn mi_theap_malloc_zero_aligned_at_generic(
     let alignment_raw = alignment.get();
     let offset_raw = offset.get();
     crate::internal::mi_assert_internal!(alignment_raw.is_power_of_two());
-    if mi_unlikely(size > (MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE)) {
+    if size > (MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE) {
         _mi_error_message_fmt(
             Errno::EOVERFLOW,
             format_args!(
@@ -346,7 +345,7 @@ unsafe fn mi_theap_malloc_zero_aligned_at_generic(
         crate::internal::mi_assert_internal!(
             p.is_null() || (p as usize).is_multiple_of(alignment_raw)
         );
-        if mi_likely(((p as usize) & (alignment_raw - 1)) == 0) {
+        if ((p as usize) & (alignment_raw - 1)) == 0 {
             return p;
         }
         crate::internal::mi_assert!(false);
@@ -513,8 +512,8 @@ unsafe fn mi_theap_realloc_zero_aligned_at_req_usable(
             .wrapping_add(offset_raw)
             .is_multiple_of(alignment_raw)
         && unsafe {
-            crate::internal::mi_page_heap(old.page().as_ptr())
-                == crate::internal::_mi_theap_heap(theap_ptr.as_ptr())
+            crate::allocator::page::mi_page_heap(old.page().as_ptr())
+                == crate::allocator::thread_heap::_mi_theap_heap(theap_ptr.as_ptr())
         }
     {
         if !usable_post.is_null() {

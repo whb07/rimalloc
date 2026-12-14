@@ -1,7 +1,9 @@
 //! DT-5: ThreadFreeWord domain types.
 
+use core::ptr;
+
 use super::constants::mi_block_t;
-use super::ptr::{BlockPtr, ptr_exposed_addr};
+use super::ptr::BlockPtr;
 
 /// Represents ownership state of a thread-free word.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -11,98 +13,83 @@ pub(crate) enum ThreadFreeOwner {
 }
 
 /// Represents the `xthread_free` atomic field.
-/// Packs a block pointer (aligned) and an ownership bit.
+/// Packs an aligned block pointer and an ownership bit while preserving strict
+/// pointer provenance through `map_addr`.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ThreadFreeWord(usize);
+pub(crate) struct ThreadFreeWord(*mut mi_block_t);
 
 impl ThreadFreeWord {
     pub(crate) const OWNED_BIT: usize = 1;
 
-    /// Rebuild a packed thread-free word from raw atomic storage.
-    ///
-    /// This is for C layout and atomic load/CAS boundaries. New words should
-    /// use `from_parts` so block provenance and owner-bit alignment stay in one
-    /// place.
+    /// Rebuild a packed thread-free word from raw atomic pointer storage.
     #[inline(always)]
-    pub(crate) const fn from_raw(raw: usize) -> Self {
+    pub(crate) const fn from_raw(raw: *mut mi_block_t) -> Self {
         Self(raw)
     }
 
+    #[cfg(all(test, not(miri)))]
     #[inline(always)]
-    pub(crate) const fn raw(self) -> usize {
+    pub(crate) const fn from_raw_addr(raw: usize) -> Self {
+        Self(ptr::without_provenance_mut(raw))
+    }
+
+    #[inline(always)]
+    pub(crate) const fn raw(self) -> *mut mi_block_t {
         self.0
     }
 
-    /// Return the nullable raw block head stored in the thread-free word.
-    ///
-    /// Use `head()` when a non-null value needs a typed `BlockPtr`; this is only
-    /// for storage and C-compatibility boundaries that already expect null.
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn raw_addr(self) -> usize {
+        self.0.addr()
+    }
+
+    /// Return the nullable raw block head stored in the thread-free word,
+    /// preserving the head's original provenance.
     #[inline(always)]
     pub(crate) fn head_raw(self) -> *mut mi_block_t {
-        let ptr_val = self.0 & !Self::OWNED_BIT;
-        if ptr_val == 0 {
-            return core::ptr::null_mut();
-        }
-
-        #[cfg(miri)]
-        {
-            crate::internal::provenance::resolve_address(ptr_val)
-                .unwrap_or_else(|| crate::internal::provenance::missing_address(ptr_val))
-        }
-
-        #[cfg(not(miri))]
-        {
-            ptr_val as *mut mi_block_t
-        }
+        self.0.map_addr(|a| a & !Self::OWNED_BIT)
     }
 
     #[inline(always)]
     pub(crate) fn head(self) -> Option<BlockPtr> {
-        let ptr = self.head_raw();
-        if ptr.is_null() {
-            None
-        } else {
-            Some(unsafe { BlockPtr::new_unchecked(ptr) })
-        }
+        BlockPtr::new(self.head_raw())
     }
 
     #[inline(always)]
-    pub(crate) const fn is_owned(self) -> bool {
-        (self.0 & Self::OWNED_BIT) != 0
+    pub(crate) fn is_owned(self) -> bool {
+        (self.0.addr() & Self::OWNED_BIT) != 0
     }
 
     #[inline(always)]
-    pub(crate) const fn with_owner(self, owned: ThreadFreeOwner) -> Self {
+    pub(crate) fn with_owner(self, owned: ThreadFreeOwner) -> Self {
         let bit = match owned {
             ThreadFreeOwner::Owned => Self::OWNED_BIT,
             ThreadFreeOwner::Unowned => 0,
         };
-        Self((self.0 & !Self::OWNED_BIT) | bit)
+        Self(self.0.map_addr(|a| (a & !Self::OWNED_BIT) | bit))
     }
 
     #[inline(always)]
-    pub(crate) const fn without_head(self) -> Self {
-        Self(self.0 & Self::OWNED_BIT)
+    pub(crate) fn without_head(self) -> Self {
+        Self(ptr::without_provenance_mut(self.0.addr() & Self::OWNED_BIT))
     }
 
     #[inline(always)]
     pub(crate) fn from_parts(head: Option<BlockPtr>, owned: ThreadFreeOwner) -> Self {
-        let ptr_val = match head {
+        let base = match head {
             Some(ptr) => {
-                let val = ptr_exposed_addr(ptr.as_ptr());
-                crate::internal::mi_assert_internal!((val & Self::OWNED_BIT) == 0);
-                crate::internal::provenance::remember_address(val, ptr.as_ptr());
-                val
+                crate::internal::mi_assert_internal!((ptr.as_ptr().addr() & Self::OWNED_BIT) == 0);
+                ptr.as_ptr()
             }
-            None => 0,
+            None => ptr::null_mut(),
         };
-        let bit = if owned == ThreadFreeOwner::Owned {
-            Self::OWNED_BIT
-        } else {
-            0
+        let packed = match owned {
+            ThreadFreeOwner::Owned => base.map_addr(|a| a | Self::OWNED_BIT),
+            ThreadFreeOwner::Unowned => base,
         };
-        Self(ptr_val | bit)
+        Self(packed)
     }
 }
 

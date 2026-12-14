@@ -9,7 +9,7 @@ use crate::allocator::init::mi_heap_main;
 use crate::allocator::init::{_mi_heap_theap_peek, mi_visit_heaps};
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
 use crate::core_types::{BorrowedHeap, HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
-use crate::internal::mi_theap_is_initialized;
+use crate::allocator::thread_heap::mi_theap_is_initialized;
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
 use crate::types::mi_heap_t;
 
@@ -30,28 +30,6 @@ pub struct mi_stat_count_t {
 pub struct mi_stat_counter_t {
     pub total: i64,
 }
-
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum mi_chunkbin_e {
-    MI_CBIN_SMALL = 0,
-    MI_CBIN_OTHER = 1,
-    MI_CBIN_MEDIUM = 2,
-    MI_CBIN_LARGE = 3,
-    MI_CBIN_HUGE = 4,
-    MI_CBIN_NONE = 5,
-    MI_CBIN_COUNT = 6,
-}
-
-pub type mi_chunkbin_t = mi_chunkbin_e;
-
-pub const MI_CBIN_SMALL: mi_chunkbin_t = mi_chunkbin_e::MI_CBIN_SMALL;
-pub const MI_CBIN_OTHER: mi_chunkbin_t = mi_chunkbin_e::MI_CBIN_OTHER;
-pub const MI_CBIN_MEDIUM: mi_chunkbin_t = mi_chunkbin_e::MI_CBIN_MEDIUM;
-pub const MI_CBIN_LARGE: mi_chunkbin_t = mi_chunkbin_e::MI_CBIN_LARGE;
-pub const MI_CBIN_HUGE: mi_chunkbin_t = mi_chunkbin_e::MI_CBIN_HUGE;
-pub const MI_CBIN_NONE: mi_chunkbin_t = mi_chunkbin_e::MI_CBIN_NONE;
-pub const MI_CBIN_COUNT: mi_chunkbin_t = mi_chunkbin_e::MI_CBIN_COUNT;
 
 /// Upstream `MI_STAT_FIELDS()` X-macro: invokes `$callback!` once with every scalar statistic of
 /// `mi_stats_t` in declaration order, each tagged `count` (`mi_stat_count_t`) or `counter`
@@ -349,7 +327,7 @@ impl MiStatsSummary {
 
     #[inline]
     unsafe fn load_i64_relaxed(ptr: *const i64) -> i64 {
-        unsafe { crate::atomic::mi_atomic_loadi64_relaxed(ptr) }
+        unsafe { crate::internal::atomic::mi_atomic_loadi64_relaxed(ptr) }
     }
 
     #[inline]

@@ -9,9 +9,9 @@ fn slice_range_new_accepts_range_ending_at_arena_slice_count() {
     let range = SliceRange::new(12, 4, slice_count(16)).unwrap();
 
     assert_eq!(range.start_usize(), 12);
-    assert_eq!(range.start_u32(), 12);
+    assert_eq!(range.start().get(), 12);
     assert_eq!(range.count_usize(), 4);
-    assert_eq!(range.count_u32(), 4);
+    assert_eq!(range.count().get(), 4);
     assert_eq!(range.end_usize(), 16);
 }
 
@@ -31,7 +31,7 @@ fn slice_range_new_rejects_overflowing_range_end() {
 
 #[test]
 fn slice_range_checked_offset_rejects_overflowing_addition() {
-    let range = SliceRange::from_raw(u32::MAX - 1, 1).unwrap();
+    let range = SliceRange::new(u32::MAX as usize - 1, 1, slice_count(u32::MAX)).unwrap();
 
     let err = range.checked_add_offset(2).unwrap_err();
 

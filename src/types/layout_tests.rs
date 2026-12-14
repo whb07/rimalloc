@@ -39,7 +39,6 @@ fn pointer_wrappers_match_nonnull_layout() {
     assert_layout!(ptr::PageStart, NonNull<u8>);
     assert_layout!(SliceStart, NonNull<u8>);
     assert_layout!(OsMemPtr, NonNull<core::ffi::c_void>);
-    assert_layout!(PageConstPtr, NonNull<mi_page_t>);
     assert_layout!(MainSubproc, SubprocPtr);
     assert_layout!(BorrowedSubproc, SubprocPtr);
 }
@@ -72,10 +71,6 @@ fn optional_pointer_wrappers_are_pointer_sized() {
     assert_eq!(
         size_of::<Option<OsMemPtr>>(),
         size_of::<*mut core::ffi::c_void>()
-    );
-    assert_eq!(
-        size_of::<Option<PageConstPtr>>(),
-        size_of::<*const mi_page_t>()
     );
 }
 
@@ -119,14 +114,13 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(page::XThreadDelta, usize);
     assert_layout!(validation::BlockOffset, usize);
     assert_layout!(layout::MaybeHugeAlignment, usize);
-    assert_layout!(memid::MemKindCode, i32);
     assert_layout!(memid::CommittedBytes, usize);
     assert_layout!(memid::ReservedBytes, usize);
     assert_layout!(memid::InitiallyCommitted, bool);
     assert_layout!(memid::InitiallyZero, bool);
     assert_layout!(memid::Pinned, bool);
     assert_layout!(memid::BlockIndex, u32);
-    assert_layout!(arena::SliceRange, (SliceIndex, SliceCount));
+    assert_layout!(arena::SliceRange, (u32, SliceCount));
 }
 
 #[test]
@@ -160,7 +154,7 @@ fn witness_wrappers_match_pointer_layout() {
 
 #[test]
 fn packed_and_atomic_wrappers_match_raw_layout() {
-    assert_layout!(ThreadFreeWord, usize);
+    assert_layout!(ThreadFreeWord, *mut mi_block_t);
     assert_layout!(EncodedWord, usize);
     assert_layout!(BlockTag, usize);
     #[cfg(feature = "guarded")]
@@ -191,14 +185,7 @@ fn packed_and_atomic_wrappers_match_raw_layout() {
 }
 
 #[test]
-fn memid_wrapper_matches_raw_layout() {
-    assert_layout!(MemId, crate::internal::memid::mi_memid_t);
-    assert_layout!(
-        memid::MemId<memid::OsMem>,
-        crate::internal::memid::mi_memid_t
-    );
-    assert_layout!(
-        memid::MemId<memid::ArenaMem>,
-        crate::internal::memid::mi_memid_t
-    );
+fn memid_has_compact_24_byte_layout() {
+    assert_eq!(size_of::<MemId>(), 24);
+    assert_eq!(align_of::<MemId>(), 8);
 }

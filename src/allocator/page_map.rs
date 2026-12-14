@@ -12,27 +12,20 @@ use crate::allocator::options::{
     mi_option_t,
 };
 use crate::allocator::page::MI_LARGE_PAGE_SIZE;
-use crate::atomic::AllocMutex;
-use crate::bitmap::MI_BFIELD_BITS;
-use crate::bits::MI_KiB;
-use crate::bits::MI_PAGE_MAP_FLAT;
-use crate::core_types::{Errno, PageMapLocation, PagePtr, RegisteredPageRange, SliceCount};
+use crate::internal::atomic::AllocMutex;
+use crate::internal::bitmap::BFIELD_BITS;
+use crate::types::{MI_KiB, MI_MAX_VABITS};
+use crate::core_types::{Errno, MemId, PageMapLocation, PagePtr, RegisteredPageRange, SliceCount};
+use crate::allocator::os::{_mi_os_free, _mi_os_has_overcommit};
+use crate::internal::_mi_align_up;
 #[cfg(mi_os_process)]
-use crate::internal::memid::_mi_memid_create_os;
-use crate::internal::memid::{_mi_memid_none, mi_memid_t};
-use crate::internal::{
-    _mi_align_up, _mi_os_free, _mi_os_has_overcommit, _mi_page_map_at, MI_PAGE_MAP_COUNT,
-    MI_PAGE_MAP_SUB_SHIFT, mi_submap_t,
-};
-#[cfg(mi_os_process)]
-use crate::internal::_mi_os_free_ex;
-use crate::internal::{
-    _mi_is_aligned, _mi_memzero_aligned, _mi_os_commit,
-    _mi_os_virtual_address_bits, MI_ARENA_SLICE_SHIFT, MI_PAGE_MAP_SUB_COUNT, mi_page_slice_start,
-    mi_slice_count_of_size,
-};
-use crate::os::_mi_os_alloc_aligned;
-use crate::os::_mi_os_zalloc;
+use crate::allocator::os::_mi_os_free_ex;
+use crate::allocator::arena::{MI_ARENA_SLICE_SHIFT, mi_slice_count_of_size};
+use crate::allocator::os::{_mi_os_commit, _mi_os_virtual_address_bits};
+use crate::allocator::page::mi_page_slice_start;
+use crate::internal::_mi_is_aligned;
+use crate::allocator::os::_mi_os_alloc_aligned;
+use crate::allocator::os::_mi_os_zalloc;
 #[cfg(mi_os_process)]
 use crate::types::mi_subproc_t;
 use crate::types::{MI_PAGE_ALIGN, mi_page_t};
@@ -42,12 +35,84 @@ pub(crate) mod lookup;
 
 pub(crate) use lookup::{_mi_safe_ptr_page, _mi_safe_ptr_page_registered};
 
+pub(crate) const MI_PAGE_MAP_SUB_SHIFT: usize = 13;
+pub(crate) const MI_PAGE_MAP_SUB_COUNT: usize = 1usize << MI_PAGE_MAP_SUB_SHIFT;
+pub(crate) const MI_PAGE_MAP_SHIFT: usize =
+    MI_MAX_VABITS - MI_PAGE_MAP_SUB_SHIFT - crate::allocator::arena::MI_ARENA_SLICE_SHIFT;
+pub(crate) const MI_PAGE_MAP_COUNT: usize = 1usize << MI_PAGE_MAP_SHIFT;
+
+pub(crate) type mi_submap_t = *mut *mut mi_page_t;
+
+/// # Safety
+/// The page map must be initialized and remain live for the returned load.
+#[inline]
+pub(crate) unsafe fn _mi_page_map_at(
+    idx: crate::core_types::PageMapPrimaryIndex,
+) -> mi_submap_t {
+    unsafe {
+        crate::core_types::AtomicPtrField::from_raw(_mi_page_map_base().add(idx.get()))
+            .load(crate::core_types::MemoryOrder::Acquire)
+    }
+}
+
+/// # Safety
+/// `sub` must be a non-null published submap whose slot at `sub_idx` is live.
+#[inline(always)]
+pub(crate) unsafe fn _mi_page_map_sub_load(
+    sub: mi_submap_t,
+    sub_idx: crate::core_types::PageMapSubIndex,
+) -> *mut mi_page_t {
+    unsafe {
+        crate::core_types::AtomicPtrField::from_raw(sub.add(sub_idx.get()))
+            .load(crate::core_types::MemoryOrder::Acquire)
+    }
+}
+
+/// # Safety
+/// `p` must be a pointer in the allocator's page-map domain.
+#[inline]
+pub(crate) unsafe fn _mi_unchecked_ptr_page(p: *const c_void) -> *mut mi_page_t {
+    unsafe {
+        let location = PageMapLocation::from_ptr(p).unwrap_unchecked();
+        _mi_page_map_sub_load(_mi_page_map_at(location.index()), location.sub_index())
+    }
+}
+
+/// # Safety
+/// `p` may be null or arbitrary. Concurrent unsafe page-map destruction must be
+/// excluded while this lookup runs.
+#[inline]
+pub(crate) unsafe fn _mi_checked_ptr_page(p: *const c_void) -> *mut mi_page_t {
+    unsafe { _mi_safe_ptr_page_registered(p) }
+        .map(|registered| registered.page().as_ptr())
+        .unwrap_or(ptr::null_mut())
+}
+
+/// # Safety
+/// `p` must be null or a pointer allocated by this allocator.
+#[inline]
+pub(crate) unsafe fn _mi_ptr_page(p: *const c_void) -> *mut mi_page_t {
+    unsafe {
+        crate::internal::mi_assert_internal!(
+            p.is_null() || lookup::mi_is_in_heap_region(p)
+        );
+        if crate::internal::MI_DEBUG != 0
+            || crate::internal::MI_SECURE != 0
+            || crate::pal::HAS_FOREIGN_POINTERS
+        {
+            _mi_checked_ptr_page(p)
+        } else {
+            _mi_unchecked_ptr_page(p)
+        }
+    }
+}
+
 pub const MI_PAGE_MAP_SUB_SIZE: usize =
     MI_PAGE_MAP_SUB_COUNT * core::mem::size_of::<*mut mi_page_t>();
-const MI_PAGE_MAP_ENTRIES_PER_CBIT: usize = if MI_PAGE_MAP_COUNT < MI_BFIELD_BITS {
+const MI_PAGE_MAP_ENTRIES_PER_CBIT: usize = if MI_PAGE_MAP_COUNT < BFIELD_BITS {
     1
 } else {
-    MI_PAGE_MAP_COUNT / MI_BFIELD_BITS
+    MI_PAGE_MAP_COUNT / BFIELD_BITS
 };
 
 /// Non-owning witness for a published submap allocation. This type does not
@@ -96,7 +161,7 @@ impl PageMapCommitStatus {
     #[inline(always)]
     fn from_index_and_word(idx: crate::core_types::PageMapIndex, commit: usize) -> Self {
         let bit_index = idx.get() / MI_PAGE_MAP_ENTRIES_PER_CBIT;
-        crate::internal::mi_assert_internal!(bit_index < MI_BFIELD_BITS);
+        crate::internal::mi_assert_internal!(bit_index < BFIELD_BITS);
         Self {
             bit_index,
             committed: (commit & (1usize << bit_index)) != 0,
@@ -154,7 +219,7 @@ pub(crate) unsafe fn _mi_page_map_base() -> *mut mi_submap_t {
 }
 
 struct PageMapMeta {
-    memid: mi_memid_t,
+    memid: MemId,
 }
 
 // SAFETY: `PageMapMeta` stores the process-global page-map backing descriptor
@@ -163,7 +228,7 @@ unsafe impl Send for PageMapMeta {}
 
 static PAGE_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PAGE_MAP_META: AllocMutex<PageMapMeta> = AllocMutex::new(PageMapMeta {
-    memid: _mi_memid_none(),
+    memid: MemId::none(),
 });
 static mi_page_map_commit: AtomicUsize = AtomicUsize::new(0);
 
@@ -281,11 +346,11 @@ fn mi_page_map_vbits() -> usize {
         mi_option_get_clamp(
             mi_option_t::mi_option_max_vabits,
             0,
-            crate::bits::MI_MAX_VABITS as core::ffi::c_long,
+            MI_MAX_VABITS as core::ffi::c_long,
         ) as usize
     };
     if vbits == 0 {
-        vbits = _mi_os_virtual_address_bits().min(crate::bits::MI_MAX_VABITS);
+        vbits = _mi_os_virtual_address_bits().min(MI_MAX_VABITS);
     }
     vbits.max(MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT)
 }
@@ -295,7 +360,7 @@ fn mi_page_map_top_size(vbits: usize) -> usize {
     let count = 1usize << (vbits - MI_PAGE_MAP_SUB_SHIFT - MI_ARENA_SLICE_SHIFT);
     _mi_align_up(
         count * core::mem::size_of::<mi_submap_t>(),
-        crate::os::_mi_os_page_size_typed().get(),
+        crate::allocator::os::_mi_os_page_size_typed().get(),
     )
 }
 
@@ -308,10 +373,10 @@ fn mi_page_map_top_size(vbits: usize) -> usize {
 /// The platform's memory configuration must be initialized.
 #[cfg(mi_pal = "hooks")]
 pub(crate) fn _mi_page_map_reserve_bound(len: usize) -> usize {
-    let os_page_size = crate::os::_mi_os_page_size_typed().get();
+    let os_page_size = crate::allocator::os::_mi_os_page_size_typed().get();
     // Each request is rounded as the platform layer rounds it, and may start
     // on the next page boundary.
-    let request = |size: usize| _mi_align_up(crate::os::_mi_os_good_alloc_size(size), os_page_size);
+    let request = |size: usize| _mi_align_up(crate::allocator::os::_mi_os_good_alloc_size(size), os_page_size);
     let top = if _mi_page_map.load(Ordering::Acquire).is_null() {
         request(mi_page_map_top_size(mi_page_map_vbits()) + MI_PAGE_MAP_SUB_SIZE)
     } else {
@@ -330,10 +395,6 @@ pub(crate) fn _mi_page_map_reserve_bound(len: usize) -> usize {
 /// use starts.
 #[inline(never)]
 pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
-    if MI_PAGE_MAP_FLAT != 0 {
-        return false;
-    }
-
     // Serialize one-time initialization (including lazy retries after a
     // transient init failure) so writers never race on `PAGE_MAP_COUNT`,
     // `_mi_page_map`, or `mi_page_map_commit`.
@@ -353,7 +414,7 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
         || mi_option_is_enabled(mi_option_t::mi_option_pagemap_commit)
         || _mi_os_has_overcommit();
 
-    let mut memid = _mi_memid_none();
+    let mut memid = MemId::none();
     let base = unsafe { _mi_os_alloc_aligned(reserve_size, 1, commit, true, &raw mut memid) }
         as *mut mi_submap_t;
     if base.is_null() {
@@ -371,14 +432,14 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
     // Prepare the entire top-level entry 0 and `sub0` before publishing
     // `_mi_page_map` and `mi_page_map_commit`, so concurrent lock-free
     // lookups cannot observe unzeroed memory or race with initialization.
-    if memid.initially_committed && !memid.initially_zero {
+    if memid.initially_committed() && !memid.initially_zero() {
         unsafe {
-            _mi_memzero_aligned(base.cast::<c_void>(), page_map_size);
+            crate::pal::memset_fast(base.cast::<u8>(), 0, page_map_size);
         }
     }
 
     let sub0 = unsafe { base.cast::<u8>().add(page_map_size) }.cast::<*mut mi_page_t>();
-    if !memid.initially_committed
+    if !memid.initially_committed()
         && !unsafe { _mi_os_commit(sub0.cast::<c_void>(), submap_size) }.success()
     {
         unsafe { _mi_os_free(base.cast::<c_void>(), reserve_size, memid) };
@@ -386,13 +447,13 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
         mi_page_map_cannot_commit();
         return false;
     }
-    if !memid.initially_zero {
-        unsafe { _mi_memzero_aligned(sub0.cast::<c_void>(), submap_size) };
+    if !memid.initially_zero() {
+        unsafe { crate::pal::memset_fast(sub0.cast::<u8>(), 0, submap_size) };
     }
 
     let zero_index = unsafe { crate::core_types::PageMapIndex::new_unchecked(0) };
     let zero_commit = PageMapCommitStatus::from_index_and_word(zero_index, 0);
-    let initial_commit_mask = if memid.initially_committed {
+    let initial_commit_mask = if memid.initially_committed() {
         usize::MAX
     } else {
         if !unsafe {
@@ -420,7 +481,7 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
     drop(meta);
 
     crate::internal::mi_assert_internal!(
-        unsafe { crate::internal::_mi_ptr_page(ptr::null()) }.is_null()
+        unsafe { crate::allocator::page_map::_mi_ptr_page(ptr::null()) }.is_null()
     );
     true
 }
@@ -486,15 +547,13 @@ pub(crate) unsafe extern "C" fn _mi_page_map_unsafe_destroy(subproc: *mut mi_sub
         if mi_page_map_commit_status(map_idx).is_committed() {
             let sub = unsafe { _mi_page_map_at(map_idx) };
             if !sub.is_null() {
-                let memid = unsafe {
-                    _mi_memid_create_os(
-                        sub.cast::<c_void>(),
-                        crate::core_types::ReservedBytes::new(MI_PAGE_MAP_SUB_SIZE),
-                        true,
-                        false,
-                        false,
-                    )
-                };
+                let memid = MemId::os(
+                    crate::core_types::OsMemPtr::new(sub.cast::<c_void>()),
+                    crate::core_types::ReservedBytes::new(MI_PAGE_MAP_SUB_SIZE),
+                    crate::core_types::InitiallyCommitted(true),
+                    crate::core_types::InitiallyZero(false),
+                    crate::core_types::Pinned(false),
+                );
                 unsafe {
                     _mi_os_free_ex(
                         sub.cast::<c_void>(),
@@ -509,9 +568,10 @@ pub(crate) unsafe extern "C" fn _mi_page_map_unsafe_destroy(subproc: *mut mi_sub
         }
     }
     let memid = meta.memid;
-    let size = match crate::core_types::MemId::view(memid) {
-        crate::core_types::MemIdView::Os(os) => os.size.get(),
-        crate::core_types::MemIdView::External(external) => external.size.get(),
+    let size = match memid {
+        MemId::Os { size, .. } => size.get(),
+        #[cfg(any(test, mi_pal = "hooks"))]
+        MemId::External { size, .. } => size.get(),
         _ => {
             crate::internal::mi_assert_internal!(false);
             0
@@ -520,7 +580,7 @@ pub(crate) unsafe extern "C" fn _mi_page_map_unsafe_destroy(subproc: *mut mi_sub
     mi_page_map_commit.store(0, Ordering::Release);
     _mi_page_map.store(ptr::null_mut(), Ordering::Release);
     PAGE_MAP_COUNT.store(0, Ordering::Release);
-    meta.memid = _mi_memid_none();
+    meta.memid = MemId::none();
     drop(meta);
     unsafe {
         _mi_os_free_ex(base.cast::<c_void>(), size, true, memid, subproc);
@@ -547,7 +607,7 @@ unsafe fn mi_page_map_ensure_submap_at(
             crate::core_types::AtomicPtrField::from_raw(unsafe { base.add(idx.get()) });
         let mut loaded = unsafe { atomic_submap.load(crate::core_types::MemoryOrder::Acquire) };
         if loaded.is_null() {
-            let mut memid = _mi_memid_none();
+            let mut memid = MemId::none();
             let new_sub = unsafe { _mi_os_zalloc(MI_PAGE_MAP_SUB_SIZE, &raw mut memid) }
                 .cast::<*mut mi_page_t>();
             if new_sub.is_null() {
@@ -883,7 +943,7 @@ mod tests {
             // must safely reject null, uninitialized, uncommitted, or
             // out-of-range pointers.
             unsafe {
-                assert!(crate::internal::_mi_checked_ptr_page(p).is_null());
+                assert!(crate::allocator::page_map::_mi_checked_ptr_page(p).is_null());
                 assert!(_mi_safe_ptr_page_registered(p).is_none());
             }
         }
@@ -891,7 +951,7 @@ mod tests {
             let raw = rng.r#gen::<usize>();
             let p = ptr::without_provenance::<c_void>(raw);
             // SAFETY: arbitrary address lookup must not dereference null or OOB.
-            let checked = unsafe { crate::internal::_mi_checked_ptr_page(p) };
+            let checked = unsafe { crate::allocator::page_map::_mi_checked_ptr_page(p) };
             let safe = unsafe { _mi_safe_ptr_page(p) };
             assert_eq!(checked, safe);
         }

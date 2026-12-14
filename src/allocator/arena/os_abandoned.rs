@@ -7,7 +7,7 @@
 use super::*;
 
 #[inline(always)]
-unsafe fn lock<'a>(heap: HeapPtr) -> &'a crate::atomic::AllocLock {
+unsafe fn lock<'a>(heap: HeapPtr) -> &'a crate::internal::atomic::AllocLock {
     unsafe { heap.os_abandoned_pages_lock() }
 }
 

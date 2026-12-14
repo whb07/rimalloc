@@ -7,7 +7,7 @@ use core::ptr;
 use core::sync::atomic::Ordering;
 
 use crate::core_types::{HeapPtr, SubprocPtr};
-use crate::internal::{__mi_stat_decrease_mt, __mi_stat_increase_mt};
+use crate::allocator::stats::{__mi_stat_decrease_mt, __mi_stat_increase_mt};
 
 #[inline(always)]
 unsafe fn heap_next(heap: HeapPtr) -> Option<HeapPtr> {

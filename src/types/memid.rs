@@ -1,255 +1,284 @@
-//! DT-7: MemId typed views.
+//! Memory-origin identifiers (`MemId`): a single 24-byte native Rust enum.
 
-use core::marker::PhantomData;
+use core::ffi::c_void;
+use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use super::arena::SliceRange;
 use super::ptr::{ArenaPtr, OsMemPtr};
 
-/// The internal C-compatible memkind code.
+/// Compact 1-byte flags carried by non-sentinel [`MemId`] variants.
 #[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct MemKindCode(pub(crate) i32);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MemFlags(u8);
 
-impl MemKindCode {
-    pub(crate) const NONE: Self = Self(0);
-    pub(crate) const EXTERNAL: Self = Self(1);
-    pub(crate) const STATIC: Self = Self(2);
-    pub(crate) const META: Self = Self(3);
-    pub(crate) const OS: Self = Self(4);
-    pub(crate) const ARENA: Self = Self(7);
-}
+impl MemFlags {
+    const PINNED: u8 = 1 << 0;
+    const INITIALLY_COMMITTED: u8 = 1 << 1;
+    const INITIALLY_ZERO: u8 = 1 << 2;
 
-pub(crate) enum AnyMem {}
-pub(crate) enum NoneMem {}
-#[cfg(any(test, mi_pal = "hooks"))]
-pub(crate) enum ExternalMem {}
-pub(crate) enum StaticMem {}
-pub(crate) enum MetaMem {}
-pub(crate) enum OsMem {}
-pub(crate) enum ArenaMem {}
-/// Safely wraps the raw `mi_memid_t` with a phantom tag proving its valid discriminator.
-#[repr(transparent)]
-pub(crate) struct MemId<K = AnyMem> {
-    raw: crate::internal::memid::mi_memid_t,
-    _kind: PhantomData<K>,
-}
-
-impl<K> MemId<K> {
     #[inline(always)]
-    pub(crate) const fn into_raw(self) -> crate::internal::memid::mi_memid_t {
-        self.raw
+    pub(crate) const fn new(
+        committed: InitiallyCommitted,
+        zero: InitiallyZero,
+        pinned: Pinned,
+    ) -> Self {
+        let mut bits = 0u8;
+        if pinned.0 {
+            bits |= Self::PINNED;
+        }
+        if committed.0 {
+            bits |= Self::INITIALLY_COMMITTED;
+        }
+        if zero.0 {
+            bits |= Self::INITIALLY_ZERO;
+        }
+        Self(bits)
     }
-}
 
-pub(crate) enum MemIdView {
-    None,
-    External(ExternalMemId),
-    Static,
-    Meta(MetaMemId),
-    Os(OsMemId),
-    Arena(ArenaMemId),
-    Unknown(MemKindCode),
-}
+    #[inline(always)]
+    pub(crate) const fn is_pinned(self) -> bool {
+        (self.0 & Self::PINNED) != 0
+    }
 
-impl MemId<AnyMem> {
-    pub(crate) fn view(raw: crate::internal::memid::mi_memid_t) -> MemIdView {
-        let code = MemKindCode(raw.memkind as i32);
-        match code {
-            MemKindCode::NONE => MemIdView::None,
-            MemKindCode::EXTERNAL => {
-                let os = unsafe { raw.mem.os };
-                MemIdView::External(ExternalMemId {
-                    base: OsMemPtr::new(os.base),
-                    size: ReservedBytes::new(os.size),
-                })
-            }
-            MemKindCode::STATIC => MemIdView::Static,
-            MemKindCode::META => {
-                let m = unsafe { raw.mem.meta };
-                let Some(block_count) = core::num::NonZeroU32::new(m.block_count) else {
-                    return MemIdView::Unknown(code);
-                };
-                let Some(meta_page) = NonNull::new(m.meta_page) else {
-                    return MemIdView::Unknown(code);
-                };
-                MemIdView::Meta(MetaMemId {
-                    meta_page,
-                    block_index: BlockIndex(m.block_index),
-                    block_count,
-                })
-            }
-            MemKindCode::OS => {
-                let os = unsafe { raw.mem.os };
-                MemIdView::Os(OsMemId {
-                    base: OsMemPtr::new(os.base),
-                    size: ReservedBytes::new(os.size),
-                    initially_committed: InitiallyCommitted(raw.initially_committed),
-                    initially_zero: InitiallyZero(raw.initially_zero),
-                    pinned: Pinned(raw.is_pinned),
-                })
-            }
-            MemKindCode::ARENA => {
-                let a = unsafe { raw.mem.arena };
-                let Some(arena) = ArenaPtr::new(a.arena) else {
-                    return MemIdView::Unknown(code);
-                };
-                let Ok(range) = SliceRange::from_raw(a.slice_index, a.slice_count) else {
-                    return MemIdView::Unknown(code);
-                };
-                MemIdView::Arena(ArenaMemId { arena, range })
-            }
-            _ => MemIdView::Unknown(code),
+    #[inline(always)]
+    pub(crate) const fn initially_committed(self) -> bool {
+        (self.0 & Self::INITIALLY_COMMITTED) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn initially_zero(self) -> bool {
+        (self.0 & Self::INITIALLY_ZERO) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_initially_committed(&mut self, committed: bool) {
+        if committed {
+            self.0 |= Self::INITIALLY_COMMITTED;
+        } else {
+            self.0 &= !Self::INITIALLY_COMMITTED;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_initially_zero(&mut self, zero: bool) {
+        if zero {
+            self.0 |= Self::INITIALLY_ZERO;
+        } else {
+            self.0 &= !Self::INITIALLY_ZERO;
         }
     }
 }
 
-impl MemId<NoneMem> {
+/// Identifies where an allocator backing region originated (OS, arena, meta,
+/// static, external, or none) together with its commit/zero/pin flags.
+///
+/// Uses `#[repr(u8)]` with `None = 0` so zeroed backing memory is a valid
+/// `MemId::None`, while fitting in 24 bytes with zero `unsafe` union reads.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MemId {
+    #[default]
+    None = 0,
+    #[cfg(any(test, mi_pal = "hooks"))]
+    External {
+        flags: MemFlags,
+        base: Option<OsMemPtr>,
+        size: ReservedBytes,
+    } = 1,
+    Static = 2,
+    Meta {
+        flags: MemFlags,
+        meta_page: NonNull<c_void>,
+        block_index: BlockIndex,
+        block_count: NonZeroU32,
+    } = 3,
+    Os {
+        flags: MemFlags,
+        base: Option<OsMemPtr>,
+        size: ReservedBytes,
+    } = 4,
+    Arena {
+        flags: MemFlags,
+        arena: ArenaPtr,
+        range: SliceRange,
+    } = 5,
+}
+
+const _: () = assert!(size_of::<MemId>() == 24);
+
+impl MemId {
+    #[inline(always)]
     pub(crate) const fn none() -> Self {
-        Self {
-            raw: crate::internal::memid::mi_memid_t {
-                mem: crate::internal::memid::mi_memid_mem_t {
-                    os: crate::internal::memid::mi_memid_os_info_t {
-                        base: core::ptr::null_mut(),
-                        size: 0,
-                    },
-                },
-                is_pinned: false,
-                initially_committed: false,
-                initially_zero: false,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_NONE,
-            },
-            _kind: PhantomData,
-        }
+        Self::None
     }
-}
 
-impl MemId<StaticMem> {
+    #[inline(always)]
     pub(crate) const fn static_mem() -> Self {
-        Self {
-            raw: crate::internal::memid::mi_memid_t {
-                mem: crate::internal::memid::mi_memid_mem_t {
-                    os: crate::internal::memid::mi_memid_os_info_t {
-                        base: core::ptr::null_mut(),
-                        size: 0,
-                    },
-                },
-                is_pinned: false,
-                initially_committed: false,
-                initially_zero: false,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_STATIC,
-            },
-            _kind: PhantomData,
-        }
+        Self::Static
     }
-}
 
-impl MemId<OsMem> {
-    pub(crate) fn os(
+    #[inline(always)]
+    pub(crate) const fn os(
         base: Option<OsMemPtr>,
         size: ReservedBytes,
         committed: InitiallyCommitted,
         zero: InitiallyZero,
         pinned: Pinned,
     ) -> Self {
-        Self {
-            raw: crate::internal::memid::mi_memid_t {
-                mem: crate::internal::memid::mi_memid_mem_t {
-                    os: crate::internal::memid::mi_memid_os_info_t {
-                        base: base.map_or(core::ptr::null_mut(), |p| p.as_ptr()),
-                        size: size.0,
-                    },
-                },
-                is_pinned: pinned.0,
-                initially_committed: committed.0,
-                initially_zero: zero.0,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_OS,
-            },
-            _kind: PhantomData,
+        Self::Os {
+            flags: MemFlags::new(committed, zero, pinned),
+            base,
+            size,
         }
     }
-}
 
-#[cfg(any(test, mi_pal = "hooks"))]
-impl MemId<ExternalMem> {
-    pub(crate) fn external(
+    #[cfg(any(test, mi_pal = "hooks"))]
+    #[inline(always)]
+    pub(crate) const fn external(
         base: Option<OsMemPtr>,
         size: ReservedBytes,
         committed: InitiallyCommitted,
         zero: InitiallyZero,
         pinned: Pinned,
     ) -> Self {
-        Self {
-            raw: crate::internal::memid::mi_memid_t {
-                mem: crate::internal::memid::mi_memid_mem_t {
-                    os: crate::internal::memid::mi_memid_os_info_t {
-                        base: base.map_or(core::ptr::null_mut(), |p| p.as_ptr()),
-                        size: size.0,
-                    },
-                },
-                is_pinned: pinned.0,
-                initially_committed: committed.0,
-                initially_zero: zero.0,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_EXTERNAL,
-            },
-            _kind: PhantomData,
+        Self::External {
+            flags: MemFlags::new(committed, zero, pinned),
+            base,
+            size,
         }
     }
-}
 
-impl MemId<ArenaMem> {
-    pub(crate) fn arena(
+    #[inline(always)]
+    pub(crate) const fn arena(
         arena: ArenaPtr,
         range: SliceRange,
         committed: InitiallyCommitted,
         zero: InitiallyZero,
         pinned: Pinned,
     ) -> Self {
-        Self {
-            raw: crate::internal::memid::mi_memid_t {
-                mem: crate::internal::memid::mi_memid_mem_t {
-                    arena: crate::internal::memid::mi_memid_arena_info_t {
-                        arena: arena.as_ptr(),
-                        slice_index: range.start_u32(),
-                        slice_count: range.count_u32(),
-                    },
-                },
-                is_pinned: pinned.0,
-                initially_committed: committed.0,
-                initially_zero: zero.0,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA,
-            },
-            _kind: PhantomData,
+        Self::Arena {
+            flags: MemFlags::new(committed, zero, pinned),
+            arena,
+            range,
         }
     }
-}
 
-impl MemId<MetaMem> {
-    pub(crate) fn meta(
-        meta_page: NonNull<core::ffi::c_void>,
+    #[inline(always)]
+    pub(crate) const fn meta(
+        meta_page: NonNull<c_void>,
         block_index: BlockIndex,
-        block_count: core::num::NonZeroU32,
+        block_count: NonZeroU32,
     ) -> Self {
-        Self {
-            raw: crate::internal::memid::mi_memid_t {
-                mem: crate::internal::memid::mi_memid_mem_t {
-                    meta: crate::internal::memid::mi_memid_meta_info_t {
-                        meta_page: meta_page.as_ptr(),
-                        block_index: block_index.0,
-                        block_count: block_count.get(),
-                    },
-                },
-                is_pinned: true,
-                initially_committed: true,
-                initially_zero: true,
-                memkind: crate::internal::memid::mi_memkind_t::MI_MEM_META,
-            },
-            _kind: PhantomData,
+        Self::Meta {
+            flags: MemFlags::new(
+                InitiallyCommitted(true),
+                InitiallyZero(true),
+                Pinned(true),
+            ),
+            meta_page,
+            block_index,
+            block_count,
+        }
+    }
+
+    #[inline(always)]
+    const fn flags(self) -> MemFlags {
+        match self {
+            Self::None | Self::Static => MemFlags(0),
+            #[cfg(any(test, mi_pal = "hooks"))]
+            Self::External { flags, .. } => flags,
+            Self::Meta { flags, .. } | Self::Os { flags, .. } | Self::Arena { flags, .. } => flags,
+        }
+    }
+
+    #[inline(always)]
+    fn flags_mut(&mut self) -> Option<&mut MemFlags> {
+        match self {
+            Self::None | Self::Static => None,
+            #[cfg(any(test, mi_pal = "hooks"))]
+            Self::External { flags, .. } => Some(flags),
+            Self::Meta { flags, .. } | Self::Os { flags, .. } | Self::Arena { flags, .. } => {
+                Some(flags)
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_pinned(self) -> bool {
+        self.flags().is_pinned()
+    }
+
+    #[inline(always)]
+    pub(crate) const fn initially_committed(self) -> bool {
+        self.flags().initially_committed()
+    }
+
+    #[inline(always)]
+    pub(crate) const fn initially_zero(self) -> bool {
+        self.flags().initially_zero()
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_initially_committed(&mut self, committed: bool) {
+        if let Some(flags) = self.flags_mut() {
+            flags.set_initially_committed(committed);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_initially_zero(&mut self, zero: bool) {
+        if let Some(flags) = self.flags_mut() {
+            flags.set_initially_zero(zero);
+        }
+    }
+
+    #[cfg(mi_os_process)]
+    #[inline(always)]
+    pub(crate) const fn is_os(self) -> bool {
+        matches!(self, Self::Os { .. })
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_arena(self) -> bool {
+        matches!(self, Self::Arena { .. })
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) const fn is_static(self) -> bool {
+        matches!(self, Self::Static)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_refcounted(self) -> bool {
+        matches!(self, Self::Meta { .. } | Self::Os { .. } | Self::Arena { .. })
+    }
+
+    #[inline(always)]
+    pub(crate) const fn as_os(self) -> Option<OsMemId> {
+        match self {
+            Self::Os { flags, base, size } => Some(OsMemId {
+                base,
+                size,
+                initially_committed: InitiallyCommitted(flags.initially_committed()),
+                initially_zero: InitiallyZero(flags.initially_zero()),
+                pinned: Pinned(flags.is_pinned()),
+            }),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn as_arena(self) -> Option<ArenaMemId> {
+        match self {
+            Self::Arena { arena, range, .. } => Some(ArenaMemId { arena, range }),
+            _ => None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BlockIndex(pub(crate) u32);
 
 #[repr(transparent)]
@@ -289,13 +318,14 @@ impl CommittedBytes {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InitiallyCommitted(pub(crate) bool);
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InitiallyZero(pub(crate) bool);
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pinned(pub(crate) bool);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OsMemId {
     pub(crate) base: Option<OsMemPtr>,
     pub(crate) size: ReservedBytes,
@@ -304,12 +334,7 @@ pub(crate) struct OsMemId {
     pub(crate) pinned: Pinned,
 }
 
-pub(crate) struct ExternalMemId {
-    pub(crate) base: Option<OsMemPtr>,
-    pub(crate) size: ReservedBytes,
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ArenaMemId {
     arena: ArenaPtr,
     range: SliceRange,
@@ -325,12 +350,6 @@ impl ArenaMemId {
     pub(crate) const fn range(self) -> SliceRange {
         self.range
     }
-}
-
-pub(crate) struct MetaMemId {
-    pub(crate) meta_page: NonNull<core::ffi::c_void>,
-    pub(crate) block_index: BlockIndex,
-    pub(crate) block_count: core::num::NonZeroU32,
 }
 
 #[cfg(test)]

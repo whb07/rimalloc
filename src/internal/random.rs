@@ -1,225 +1,218 @@
-//! Random number generation
+//! ChaCha20-based per-thread PRNG and SplitMix64 mixing helpers.
 
-#![allow(non_camel_case_types, non_upper_case_globals)]
+use core::num::NonZeroUsize;
 
-use crate::bits::mi_rotl32;
-use crate::types::mi_random_ctx_t;
+const CHACHA_ROUNDS: usize = 20;
+const SIGMA: [u32; 4] = [
+    u32::from_le_bytes(*b"expa"),
+    u32::from_le_bytes(*b"nd 3"),
+    u32::from_le_bytes(*b"2-by"),
+    u32::from_le_bytes(*b"te k"),
+];
 
-const MI_CHACHA_ROUNDS: usize = 20;
+/// Per-thread ChaCha20 PRNG state embedded in each thread heap.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RandomCtx {
+    input: [u32; 16],
+    output: [u32; 16],
+    output_available: u8,
+    weak: bool,
+}
+
+impl RandomCtx {
+    /// Uninitialized sentinel context for the empty static thread heap.
+    pub(crate) const EMPTY: Self = Self {
+        input: [0; 16],
+        output: [0; 16],
+        output_available: 0,
+        weak: true,
+    };
+
+    /// Bootstrap initial state for the static main thread heap before runtime seeding.
+    pub(crate) const MAIN_INIT: Self = Self {
+        input: [0x846c_a68b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        output: [0; 16],
+        output_available: 0,
+        weak: true,
+    };
+
+    #[inline]
+    fn is_initialized(&self) -> bool {
+        self.input[0] != 0
+    }
+
+    #[inline]
+    fn chacha_block(&mut self) {
+        let mut x = self.input;
+        for _ in 0..(CHACHA_ROUNDS / 2) {
+            qround(&mut x, 0, 4, 8, 12);
+            qround(&mut x, 1, 5, 9, 13);
+            qround(&mut x, 2, 6, 10, 14);
+            qround(&mut x, 3, 7, 11, 15);
+            qround(&mut x, 0, 5, 10, 15);
+            qround(&mut x, 1, 6, 11, 12);
+            qround(&mut x, 2, 7, 8, 13);
+            qround(&mut x, 3, 4, 9, 14);
+        }
+
+        for ((out, &mixed), &orig) in self.output.iter_mut().zip(&x).zip(&self.input) {
+            *out = mixed.wrapping_add(orig);
+        }
+        self.output_available = 16;
+
+        self.input[12] = self.input[12].wrapping_add(1);
+        if self.input[12] == 0 {
+            self.input[13] = self.input[13].wrapping_add(1);
+            if self.input[13] == 0 {
+                self.input[14] = self.input[14].wrapping_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    fn chacha_next32(&mut self) -> u32 {
+        if self.output_available == 0 {
+            self.chacha_block();
+        }
+        let idx = 16 - usize::from(self.output_available);
+        let x = self.output[idx];
+        self.output[idx] = 0;
+        self.output_available -= 1;
+        x
+    }
+
+    #[inline]
+    fn chacha_init(&mut self, key: &[u8; 32], nonce: u64) {
+        self.output_available = 0;
+        self.output.fill(0);
+        self.input[..4].copy_from_slice(&SIGMA);
+        for (slot, chunk) in self.input[4..12].iter_mut().zip(key.chunks_exact(4)) {
+            *slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        self.input[12] = 0;
+        self.input[13] = 0;
+        self.input[14] = nonce as u32;
+        self.input[15] = (nonce >> 32) as u32;
+    }
+
+    #[inline]
+    fn init_with_mode(&mut self, use_weak: bool) {
+        let mut key = [0u8; 32];
+        if use_weak || !crate::pal::random_buf(&mut key) {
+            if !use_weak {
+                crate::allocator::options::_mi_warning_message_fmt(format_args!(
+                    "unable to use secure randomness\n"
+                ));
+            }
+            let mut x = os_random_weak(0);
+            for chunk in key.chunks_exact_mut(4) {
+                x = shuffle(x);
+                chunk.copy_from_slice(&(x as u32).to_le_bytes());
+                x = x.wrapping_add(1);
+            }
+            self.weak = true;
+        } else {
+            self.weak = false;
+        }
+        let nonce = core::ptr::from_ref(self).addr() as u64;
+        self.chacha_init(&key, nonce);
+    }
+
+    /// Seeds this generator from the platform entropy source (falling back to weak seeding).
+    #[inline(never)]
+    pub(crate) fn init(&mut self) {
+        self.init_with_mode(false);
+    }
+
+    /// Seeds this generator using only weak non-blocking entropy.
+    #[inline(never)]
+    pub(crate) fn init_weak(&mut self) {
+        self.init_with_mode(true);
+    }
+
+    /// Upgrades a weak generator using platform entropy when available.
+    #[inline(never)]
+    pub(crate) fn reinit_if_weak(&mut self) {
+        if self.weak {
+            self.init_with_mode(false);
+        }
+    }
+
+    /// Derives an independent stream keyed from `self` using `nonce`.
+    #[inline(never)]
+    pub(crate) fn split(&self, nonce: u64) -> Self {
+        crate::internal::mi_debug_assert!(self.is_initialized());
+        let mut child = Self {
+            input: self.input,
+            output: [0; 16],
+            output_available: 0,
+            weak: self.weak,
+        };
+        child.input[12] = 0;
+        child.input[13] = 0;
+        child.input[14] = nonce as u32;
+        child.input[15] = (nonce >> 32) as u32;
+        crate::internal::mi_debug_assert!(
+            self.input[14] != child.input[14] || self.input[15] != child.input[15]
+        );
+        child.chacha_block();
+        child
+    }
+
+    /// Returns the next non-zero random word from this generator.
+    #[inline(never)]
+    pub(crate) fn next_nonzero(&mut self) -> NonZeroUsize {
+        crate::internal::mi_debug_assert!(self.is_initialized());
+        loop {
+            let r = ((self.chacha_next32() as usize) << 32) | (self.chacha_next32() as usize);
+            if let Some(nz) = NonZeroUsize::new(r) {
+                return nz;
+            }
+        }
+    }
+}
 
 #[inline]
 #[allow(clippy::many_single_char_names)]
 fn qround(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     x[a] = x[a].wrapping_add(x[b]);
-    x[d] = mi_rotl32(x[d] ^ x[a], 16);
+    x[d] = (x[d] ^ x[a]).rotate_left(16);
     x[c] = x[c].wrapping_add(x[d]);
-    x[b] = mi_rotl32(x[b] ^ x[c], 12);
+    x[b] = (x[b] ^ x[c]).rotate_left(12);
     x[a] = x[a].wrapping_add(x[b]);
-    x[d] = mi_rotl32(x[d] ^ x[a], 8);
+    x[d] = (x[d] ^ x[a]).rotate_left(8);
     x[c] = x[c].wrapping_add(x[d]);
-    x[b] = mi_rotl32(x[b] ^ x[c], 7);
+    x[b] = (x[b] ^ x[c]).rotate_left(7);
 }
 
+/// SplitMix64 mixing step (always returns a non-zero mixed word).
 #[inline]
-fn read32(p: &[u8], idx32: usize) -> u32 {
-    let i = 4 * idx32;
-    u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]])
-}
-
-#[inline]
-fn mi_random_is_initialized(ctx: &mi_random_ctx_t) -> bool {
-    ctx.input[0] != 0
-}
-
-#[inline]
-fn chacha_block(ctx: &mut mi_random_ctx_t) {
-    let mut x = ctx.input;
-    for _ in 0..(MI_CHACHA_ROUNDS / 2) {
-        qround(&mut x, 0, 4, 8, 12);
-        qround(&mut x, 1, 5, 9, 13);
-        qround(&mut x, 2, 6, 10, 14);
-        qround(&mut x, 3, 7, 11, 15);
-        qround(&mut x, 0, 5, 10, 15);
-        qround(&mut x, 1, 6, 11, 12);
-        qround(&mut x, 2, 7, 8, 13);
-        qround(&mut x, 3, 4, 9, 14);
-    }
-
-    for (i, value) in x.iter().enumerate() {
-        ctx.output[i] = (*value).wrapping_add(ctx.input[i]);
-    }
-    ctx.output_available = 16;
-
-    ctx.input[12] = ctx.input[12].wrapping_add(1);
-    if ctx.input[12] == 0 {
-        ctx.input[13] = ctx.input[13].wrapping_add(1);
-        if ctx.input[13] == 0 {
-            ctx.input[14] = ctx.input[14].wrapping_add(1);
-        }
-    }
-}
-
-#[inline]
-fn chacha_next32(ctx: &mut mi_random_ctx_t) -> u32 {
-    if ctx.output_available <= 0 {
-        chacha_block(ctx);
-    }
-    let idx = 16 - (ctx.output_available as usize);
-    let x = ctx.output[idx];
-    ctx.output[idx] = 0;
-    ctx.output_available -= 1;
-    x
-}
-
-#[inline]
-fn chacha_init(ctx: &mut mi_random_ctx_t, key: &[u8; 32], nonce: u64) {
-    ctx.output_available = 0;
-    ctx.output.fill(0);
-    let sigma = b"expand 32-byte k";
-    for i in 0..4 {
-        ctx.input[i] = read32(sigma, i);
-    }
-    for i in 0..8 {
-        ctx.input[i + 4] = read32(key, i);
-    }
-    ctx.input[12] = 0;
-    ctx.input[13] = 0;
-    ctx.input[14] = nonce as u32;
-    ctx.input[15] = (nonce >> 32) as u32;
-}
-
-#[inline]
-fn chacha_split(ctx: &mi_random_ctx_t, nonce: u64, ctx_new: &mut mi_random_ctx_t) {
-    *ctx_new = mi_random_ctx_t::default();
-    ctx_new.weak = ctx.weak;
-    ctx_new.input.copy_from_slice(&ctx.input);
-    ctx_new.input[12] = 0;
-    ctx_new.input[13] = 0;
-    ctx_new.input[14] = nonce as u32;
-    ctx_new.input[15] = (nonce >> 32) as u32;
-    crate::internal::mi_debug_assert!(
-        ctx.input[14] != ctx_new.input[14] || ctx.input[15] != ctx_new.input[15]
-    );
-    chacha_block(ctx_new);
-}
-
-#[inline]
-pub(crate) fn _mi_random_shuffle(mut x: usize) -> usize {
+pub(crate) fn shuffle(mut x: usize) -> usize {
     if x == 0 {
         x = 17;
     }
-    {
-        x ^= x >> 30;
-        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x ^= x >> 27;
-        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-        x ^= x >> 31;
-    }
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
     x
 }
 
-#[inline]
-fn mi_random_init_ex(ctx: &mut mi_random_ctx_t, use_weak: bool) {
-    let mut key = [0u8; 32];
-    if use_weak || !crate::pal::random_buf(&mut key) {
-        if !use_weak {
-            crate::allocator::options::_mi_warning_message_fmt(format_args!(
-                "unable to use secure randomness\n"
-            ));
-        }
-        let mut x = _mi_os_random_weak(0);
-        for i in (0..32).step_by(4) {
-            x = _mi_random_shuffle(x);
-            key[i] = x as u8;
-            key[i + 1] = (x >> 8) as u8;
-            key[i + 2] = (x >> 16) as u8;
-            key[i + 3] = (x >> 24) as u8;
-            x = x.wrapping_add(1);
-        }
-        ctx.weak = true;
-    } else {
-        ctx.weak = false;
-    }
-    let nonce = ctx as *mut mi_random_ctx_t as usize as u64;
-    chacha_init(ctx, &key, nonce);
-}
-
-/// # Safety
-///
-/// `ctx` and `ctx_new` must be valid, writable random contexts. They must be
-/// distinct, and `ctx` must already be initialized.
+/// Generates a non-zero weak seed from code address, `extra_seed`, and monotonic clock.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_random_split(
-    ctx: *mut mi_random_ctx_t,
-    ctx_new: *mut mi_random_ctx_t,
-) {
-    let ctx = unsafe { &mut *ctx };
-    let ctx_new = unsafe { &mut *ctx_new };
-    crate::internal::mi_debug_assert!(mi_random_is_initialized(ctx));
-    crate::internal::mi_debug_assert!(!core::ptr::eq(ctx, ctx_new));
-    chacha_split(
-        ctx,
-        ctx_new as *mut mi_random_ctx_t as usize as u64,
-        ctx_new,
-    );
-}
-
-/// # Safety
-///
-/// `ctx` must point to an initialized random context that is writable for the
-/// duration of the call.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_random_next(ctx: *mut mi_random_ctx_t) -> usize {
-    let ctx = unsafe { &mut *ctx };
-    crate::internal::mi_debug_assert!(mi_random_is_initialized(ctx));
-    loop {
-        let r = ((chacha_next32(ctx) as usize) << 32) | (chacha_next32(ctx) as usize);
-        if r != 0 {
-            return r;
-        }
-    }
-}
-
-#[inline(never)]
-pub(crate) extern "C" fn _mi_os_random_weak(extra_seed: usize) -> usize {
-    let mut x = (_mi_os_random_weak as *const () as usize) ^ extra_seed;
+pub(crate) fn os_random_weak(extra_seed: usize) -> usize {
+    let mut x = (os_random_weak as *const () as usize) ^ extra_seed;
     x ^= crate::pal::clock_now() as usize;
     let max = ((x ^ (x >> 17)) & 0x0F) + 1;
     let mut i = 0usize;
     while i < max || x == 0 {
-        x = _mi_random_shuffle(x);
+        x = shuffle(x);
         i += 1;
     }
     crate::internal::mi_debug_assert!(x != 0);
     x
-}
-
-/// # Safety
-///
-/// `ctx` must point to a writable random context.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_random_init(ctx: *mut mi_random_ctx_t) {
-    mi_random_init_ex(unsafe { &mut *ctx }, false);
-}
-
-/// # Safety
-///
-/// `ctx` must point to a writable random context.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_random_init_weak(ctx: *mut mi_random_ctx_t) {
-    mi_random_init_ex(unsafe { &mut *ctx }, true);
-}
-
-/// # Safety
-///
-/// `ctx` must point to a writable random context that was previously
-/// initialized by the random initialization routines.
-#[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_random_reinit_if_weak(ctx: *mut mi_random_ctx_t) {
-    let ctx = unsafe { &mut *ctx };
-    if ctx.weak {
-        mi_random_init_ex(ctx, false);
-    }
 }
 
 #[cfg(test)]

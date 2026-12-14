@@ -11,38 +11,38 @@ fn head_bits(raw: usize) -> usize {
 }
 
 fn push_remote_word(cell: &LoomAtomicUsize, next: &LoomAtomicUsize, head: usize) {
-    let mut old = ThreadFreeWord::from_raw(cell.load(LoomOrdering::Acquire));
+    let mut old = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire));
     loop {
-        next.store(head_bits(old.raw()), LoomOrdering::Relaxed);
-        let new = ThreadFreeWord::from_raw(head | ThreadFreeWord::OWNED_BIT);
+        next.store(head_bits(old.raw_addr()), LoomOrdering::Relaxed);
+        let new = ThreadFreeWord::from_raw_addr(head | ThreadFreeWord::OWNED_BIT);
         match cell.compare_exchange_weak(
-            old.raw(),
-            new.raw(),
+            old.raw_addr(),
+            new.raw_addr(),
             LoomOrdering::AcqRel,
             LoomOrdering::Acquire,
         ) {
             Ok(_) => return,
-            Err(actual) => old = ThreadFreeWord::from_raw(actual),
+            Err(actual) => old = ThreadFreeWord::from_raw_addr(actual),
         }
     }
 }
 
 fn collect_word(cell: &LoomAtomicUsize) -> usize {
-    let mut old = ThreadFreeWord::from_raw(cell.load(LoomOrdering::Relaxed));
+    let mut old = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Relaxed));
     loop {
-        let head = head_bits(old.raw());
+        let head = head_bits(old.raw_addr());
         if head == 0 {
             return 0;
         }
         let new = old.without_head();
         match cell.compare_exchange_weak(
-            old.raw(),
-            new.raw(),
+            old.raw_addr(),
+            new.raw_addr(),
             LoomOrdering::AcqRel,
             LoomOrdering::Acquire,
         ) {
             Ok(_) => return head,
-            Err(actual) => old = ThreadFreeWord::from_raw(actual),
+            Err(actual) => old = ThreadFreeWord::from_raw_addr(actual),
         }
     }
 }
@@ -55,8 +55,8 @@ fn claim_word(cell: &LoomAtomicUsize) -> bool {
 fn release_ownership_word(cell: &LoomAtomicUsize) -> bool {
     loop {
         let current = cell.load(LoomOrdering::Acquire);
-        let current_word = ThreadFreeWord::from_raw(current);
-        let new = current_word.with_owner(ThreadFreeOwner::Unowned).raw();
+        let current_word = ThreadFreeWord::from_raw_addr(current);
+        let new = current_word.with_owner(ThreadFreeOwner::Unowned).raw_addr();
         if cell
             .compare_exchange_weak(current, new, LoomOrdering::AcqRel, LoomOrdering::Acquire)
             .is_ok()
@@ -120,11 +120,11 @@ fn concurrent_remote_pushes_keep_both_nodes_reachable() {
         push_a.join().expect("push A thread failed");
         push_b.join().expect("push B thread failed");
 
-        let final_word = ThreadFreeWord::from_raw(cell.load(LoomOrdering::Acquire));
+        let final_word = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire));
         assert!(final_word.is_owned());
 
         let mut seen = [false; 2];
-        mark_reachable(head_bits(final_word.raw()), &next_a, &next_b, &mut seen);
+        mark_reachable(head_bits(final_word.raw_addr()), &next_a, &next_b, &mut seen);
         assert_eq!(seen, [true, true]);
     });
 }
@@ -153,7 +153,7 @@ fn collect_racing_with_push_does_not_drop_nodes() {
         collect.join().expect("collect thread failed");
         push.join().expect("push thread failed");
 
-        let final_word = ThreadFreeWord::from_raw(cell.load(LoomOrdering::Acquire));
+        let final_word = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire));
         assert!(final_word.is_owned());
 
         let mut seen = [false; 2];
@@ -163,7 +163,7 @@ fn collect_racing_with_push_does_not_drop_nodes() {
             &next_b,
             &mut seen,
         );
-        mark_reachable(head_bits(final_word.raw()), &next_a, &next_b, &mut seen);
+        mark_reachable(head_bits(final_word.raw_addr()), &next_a, &next_b, &mut seen);
         assert_eq!(seen, [true, true]);
     });
 }
@@ -303,9 +303,9 @@ fn release_ownership_racing_with_push_preserves_heads() {
         release.join().expect("release thread failed");
         push.join().expect("push thread failed");
 
-        let final_word = ThreadFreeWord::from_raw(cell.load(LoomOrdering::Acquire));
+        let final_word = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire));
         let mut seen = [false; 2];
-        mark_reachable(head_bits(final_word.raw()), &next_a, &next_b, &mut seen);
+        mark_reachable(head_bits(final_word.raw_addr()), &next_a, &next_b, &mut seen);
         assert_eq!(seen, [true, true]);
     });
 }

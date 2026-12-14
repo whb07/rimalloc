@@ -9,29 +9,25 @@ use super::*;
 pub(super) unsafe fn mi_memid_create_arena(
     arena: *mut mi_arena_t,
     range: crate::core_types::SliceRange,
-) -> mi_memid_t {
+) -> crate::core_types::MemId {
     let slice_index = range.start_usize();
     let slice_count = range.count_usize();
     crate::internal::mi_assert_internal!(slice_count > 0);
     crate::internal::mi_assert_internal!(
         slice_index < unsafe { (*arena).slice_count }
     );
-    crate::core_types::MemId::<crate::core_types::ArenaMem>::arena(
+    crate::core_types::MemId::arena(
         unsafe { crate::core_types::ArenaPtr::new_unchecked(arena) },
         range,
         crate::core_types::InitiallyCommitted(false),
         crate::core_types::InitiallyZero(false),
-        crate::core_types::Pinned(unsafe { (*arena).memid.is_pinned }),
+        crate::core_types::Pinned(unsafe { (*arena).memid.is_pinned() }),
     )
-    .into_raw()
 }
 
 #[inline]
 pub(super) unsafe fn mi_page_memid_is_arena(page: *const mi_page_t) -> bool {
-    matches!(
-        crate::core_types::MemId::view(unsafe { (*page).memid }),
-        crate::core_types::MemIdView::Arena(_)
-    )
+    unsafe { (*page).memid.is_arena() }
 }
 
 fn page_full_size_from_base(
@@ -55,16 +51,16 @@ fn page_full_size_from_base(
 pub(super) unsafe fn mi_page_full_size(page: PagePtr) -> crate::core_types::ReservedBytes {
     let page_raw = page.as_ptr();
     let memid = unsafe { (*page_raw).memid };
-    match crate::core_types::MemId::view(memid) {
-        crate::core_types::MemIdView::Arena(arena_memid) => {
-            let range = arena_memid.range();
+    match memid {
+        crate::core_types::MemId::Arena { range, .. } => {
             crate::core_types::ReservedBytes::new(range.count_usize() * MI_ARENA_SLICE_SIZE)
         }
-        crate::core_types::MemIdView::Os(os) => {
-            page_full_size_from_base(page_raw, os.base, os.size.get())
+        crate::core_types::MemId::Os { base, size, .. } => {
+            page_full_size_from_base(page_raw, base, size.get())
         }
-        crate::core_types::MemIdView::External(external) => {
-            page_full_size_from_base(page_raw, external.base, external.size.get())
+        #[cfg(any(test, mi_pal = "hooks"))]
+        crate::core_types::MemId::External { base, size, .. } => {
+            page_full_size_from_base(page_raw, base, size.get())
         }
         _ => crate::core_types::ReservedBytes::new(0),
     }

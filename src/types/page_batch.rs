@@ -90,7 +90,7 @@ impl RemoteFreeBatch {
 
 #[inline]
 unsafe fn classify_foreign_link(page: PagePtr, block: BlockPtr) -> BatchValidationError {
-    let owner = unsafe { crate::internal::_mi_ptr_page(block.as_ptr().cast()) };
+    let owner = unsafe { crate::allocator::page_map::_mi_ptr_page(block.as_ptr().cast()) };
     if !owner.is_null() && owner != page.as_ptr() {
         BatchValidationError::DifferentPage
     } else {

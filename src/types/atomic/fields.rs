@@ -236,4 +236,24 @@ impl<T> AtomicPtrField<T> {
             }
         }
     }
+
+    /// # Safety
+    /// See the type-level safety contract.
+    #[inline(always)]
+    pub(crate) unsafe fn compare_exchange_weak(
+        self,
+        expected: &mut *mut T,
+        desired: *mut T,
+        success: MemoryOrder,
+        failure: MemoryOrder,
+    ) -> bool {
+        let atomic = unsafe { AtomicPtr::from_ptr(self.0) };
+        match atomic.compare_exchange_weak(*expected, desired, success, failure) {
+            Ok(_) => true,
+            Err(actual) => {
+                *expected = actual;
+                false
+            }
+        }
+    }
 }

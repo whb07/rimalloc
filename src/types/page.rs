@@ -222,10 +222,10 @@ impl PageMapLocation {
     /// The location `offset` bytes above the start of the map.
     #[inline(always)]
     fn from_offset(offset: usize) -> Option<Self> {
-        let slice = offset >> crate::internal::MI_ARENA_SLICE_SHIFT;
+        let slice = offset >> crate::allocator::arena::MI_ARENA_SLICE_SHIFT;
         let index =
-            super::scalar::PageMapIndex::new(slice / crate::internal::MI_PAGE_MAP_SUB_COUNT)?;
-        let sub_index = PageMapSubIndex::new(slice % crate::internal::MI_PAGE_MAP_SUB_COUNT)?;
+            super::scalar::PageMapIndex::new(slice / crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT)?;
+        let sub_index = PageMapSubIndex::new(slice % crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT)?;
         Some(Self { index, sub_index })
     }
 

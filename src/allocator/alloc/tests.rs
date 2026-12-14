@@ -1,6 +1,6 @@
 use super::public_malloc::mi_theap_malloc;
 use super::*;
-use crate::internal::mi_theap_is_initialized;
+use crate::allocator::thread_heap::mi_theap_is_initialized;
 
 type Entry = unsafe fn(usize) -> *mut c_void;
 
@@ -131,7 +131,7 @@ fn realloc_of_an_unallocatable_size_sets_enomem_and_keeps_the_block() {
 #[test]
 fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
     unsafe { crate::allocator::init::mi_process_init() };
-    let os_page = crate::os::_mi_os_page_size();
+    let os_page = crate::allocator::os::_mi_os_page_size();
     assert!(os_page >= 4096 && os_page.is_power_of_two());
     let mut prev = 0usize;
     for req in [
@@ -203,9 +203,9 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         for _ in 0..4 {
             let p = heap_alloc_with_usable(heap, 3000, false, ptr::null_mut());
             assert!(!p.is_null());
-            let page = crate::internal::_mi_ptr_page(p);
-            assert!(crate::internal::mi_page_has_interior_pointers(page));
-            block_size = crate::internal::mi_page_block_size(page);
+            let page = crate::allocator::page_map::_mi_ptr_page(p);
+            assert!(crate::allocator::page::mi_page_has_interior_pointers(page));
+            block_size = crate::allocator::page::mi_page_block_size(page);
             guarded.push(p as usize);
         }
         crate::allocator::heap::mi_heap_destroy(heap);

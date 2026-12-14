@@ -7,8 +7,23 @@ use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize};
 
 use crate::allocator::stats::mi_stats_t;
-use crate::atomic::mi_lock_t;
+use crate::internal::atomic::mi_lock_t;
 use crate::internal::MI_DEBUG;
+use crate::internal::random::RandomCtx;
+
+pub const MI_INTPTR_SHIFT: usize = 3;
+pub const MI_SIZE_SHIFT: usize = 3;
+pub const MI_INTPTR_SIZE: usize = 1 << MI_INTPTR_SHIFT;
+pub const MI_SIZE_SIZE: usize = 1 << MI_SIZE_SHIFT;
+pub const MI_INTPTR_BITS: usize = usize::BITS as usize;
+pub const MI_SIZE_BITS: usize = usize::BITS as usize;
+
+pub const MI_KiB: usize = 1024;
+pub const MI_MiB: usize = MI_KiB * MI_KiB;
+pub const MI_GiB: usize = MI_MiB * MI_KiB;
+
+/// Maximum virtual address bits in a user-space pointer, as in `mimalloc/bits.h`.
+pub const MI_MAX_VABITS: usize = crate::pal::MAX_VABITS;
 
 pub const MI_MAX_ALIGN_SIZE: usize = 16;
 
@@ -45,10 +60,10 @@ pub const MI_ARENA_MIN_OBJ_SIZE: usize =
 pub const MI_PAGE_MIN_COMMIT_SIZE: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub const MI_PAGE_MAX_OVERALLOC_ALIGN: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub const MI_PAGE_ALIGN: usize = MI_ARENA_SLICE_ALIGN;
-pub const MI_PAGE_MAX_START_BLOCK_ALIGN2: usize = 4 * crate::bits::MI_KiB;
+pub const MI_PAGE_MAX_START_BLOCK_ALIGN2: usize = 4 * MI_KiB;
 pub const MI_MAX_ARENAS: usize = 160;
 pub const MI_ARENA_MAX_SIZE: usize =
-    crate::bitmap::MI_BITMAP_MAX_BIT_COUNT * crate::allocator::arena::MI_ARENA_SLICE_SIZE;
+    crate::internal::bitmap::BITMAP_MAX_BIT_COUNT * crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub const MI_ARENA_BIN_COUNT: usize = MI_BIN_COUNT;
 pub(crate) use crate::pal::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
 pub const MI_DEBUG_UNINIT: u8 = 0xD0;
@@ -84,10 +99,10 @@ pub type mi_thread_local_t = usize;
 pub type mi_theap_t = mi_theap_s;
 pub type mi_page_t = mi_page_s;
 pub type mi_page_flags_t = usize;
-pub type mi_thread_free_t = usize;
+pub type mi_thread_free_t = *mut mi_block_t;
 
-pub type mi_bitmap_t = crate::bitmap::mi_bitmap_t;
-pub type mi_bbitmap_t = crate::bitmap::mi_bbitmap_t;
+pub(crate) type mi_bitmap_t = crate::internal::bitmap::Bitmap;
+pub(crate) type mi_bbitmap_t = crate::internal::bitmap::BinnedBitmap;
 pub type mi_encoded_t = usize;
 
 pub const MI_PADDING_SIZE: usize = if MI_PADDING != 0 {
@@ -117,15 +132,6 @@ pub struct mi_process_info_t {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_random_ctx_t {
-    pub input: [u32; 16],
-    pub output: [u32; 16],
-    pub output_available: i32,
-    pub weak: bool,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct mi_page_queue_t {
     pub first: *mut mi_page_t,
     pub last: *mut mi_page_t,
@@ -150,15 +156,6 @@ pub struct mi_padding_s {
 
 pub type mi_padding_t = mi_padding_s;
 
-pub type mi_claim_fun_t =
-    unsafe extern "C" fn(slice_index: usize, arena: *mut mi_arena_t, keep_set: *mut bool) -> bool;
-pub type mi_forall_set_fun_t = unsafe extern "C" fn(
-    slice_index: usize,
-    slice_count: usize,
-    arena: *mut mi_arena_t,
-    arg2: *mut c_void,
-) -> bool;
-
 #[repr(C)]
 pub struct mi_arena_pages_s {
     pub pages: *mut mi_bitmap_t,
@@ -179,7 +176,7 @@ pub struct mi_subproc_s {
     pub thread_total_count: AtomicUsize,
     pub heap_count: AtomicUsize,
     pub heap_total_count: AtomicUsize,
-    pub memid: crate::internal::memid::mi_memid_t,
+    pub memid: crate::types::MemId,
     pub stats: mi_stats_t,
 }
 
@@ -194,14 +191,14 @@ pub struct mi_tld_s {
     pub theaps: *mut mi_theap_t,
     pub theaps_lock: mi_lock_t,
     pub is_in_threadpool: bool,
-    pub memid: crate::internal::memid::mi_memid_t,
+    pub memid: crate::types::MemId,
 }
 
 pub type mi_tld_t = mi_tld_s;
 
 #[repr(C)]
 pub struct mi_arena_s {
-    pub memid: crate::internal::memid::mi_memid_t,
+    pub memid: crate::types::MemId,
     pub subproc: *mut mi_subproc_t,
     pub arena_idx: usize,
     pub slice_count: usize,
@@ -262,7 +259,7 @@ pub struct mi_page_s {
     pub next: *mut mi_page_t,
     pub prev: *mut mi_page_t,
     pub slice_committed: usize,
-    pub memid: crate::internal::memid::mi_memid_t,
+    pub memid: crate::types::MemId,
 }
 
 unsafe impl Sync for mi_page_s {}
@@ -274,7 +271,7 @@ pub struct mi_theap_s {
     pub refcount: usize,
     pub heartbeat: u64,
     pub cookie: usize,
-    pub random: mi_random_ctx_t,
+    pub random: RandomCtx,
     pub page_count: usize,
     pub page_retired_min: usize,
     pub page_retired_max: usize,
@@ -298,7 +295,7 @@ pub struct mi_theap_s {
     pub guarded_sample_count: usize,
     pub pages_free_direct: [*mut mi_page_t; MI_PAGES_DIRECT],
     pub pages: [mi_page_queue_t; MI_BIN_COUNT],
-    pub memid: crate::internal::memid::mi_memid_t,
+    pub memid: crate::types::MemId,
     pub stats: mi_stats_t,
 }
 

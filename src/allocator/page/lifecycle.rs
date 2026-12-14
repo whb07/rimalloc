@@ -3,13 +3,13 @@ use crate::core_types::{
     AvailableFreeList, BatchValidationError, DetachedRemoteList, Errno, LocalFreeList, LocalPage,
     OwnedAbandonedPage, PagePtr, PublishedRemoteHead,
 };
-use crate::internal::mi_block_next;
+use crate::types::freelist_wrappers::mi_block_next;
 use crate::types::mi_page_t;
 
 #[cfg(test)]
 use crate::core_types::BlockPtr;
 #[cfg(test)]
-use crate::internal::mi_block_set_next;
+use crate::types::freelist_wrappers::mi_block_set_next;
 #[cfg(test)]
 use crate::types::mi_block_t;
 #[cfg(test)]
@@ -366,9 +366,9 @@ mod tests {
             }
             let mut chosen = None;
             'outer: for i in 0..blocks.len() {
-                let page = crate::internal::_mi_ptr_page(blocks[i].cast());
+                let page = crate::allocator::page_map::_mi_ptr_page(blocks[i].cast());
                 for j in (i + 1)..blocks.len() {
-                    if crate::internal::_mi_ptr_page(blocks[j].cast()) == page {
+                    if crate::allocator::page_map::_mi_ptr_page(blocks[j].cast()) == page {
                         chosen = Some((page, blocks[i], blocks[j]));
                         break 'outer;
                     }

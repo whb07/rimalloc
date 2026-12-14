@@ -18,11 +18,12 @@ use crate::allocator::threadlocal::{
     _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get,
     _mi_thread_local_reserve, _mi_thread_local_set,
 };
-use crate::atomic::AllocLock;
+use crate::internal::atomic::AllocLock;
 #[cfg(mi_os_process)]
 use crate::core_types::MainHeap;
 use crate::core_types::{Errno, HeapPtr, OwnedHeap, SubprocPtr};
-use crate::internal::{__mi_stat_counter_increase_mt, _mi_is_heap_main};
+use crate::allocator::init::_mi_is_heap_main;
+use crate::allocator::stats::__mi_stat_counter_increase_mt;
 use crate::allocator::alloc::mi_heap_zalloc;
 use crate::allocator::free::mi_free;
 use crate::pal;
@@ -343,7 +344,7 @@ unsafe extern "C" fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap
                 // SAFETY: the safe accessor returned allocator-owned live
                 // thread-heap metadata. Its initialized heap association may
                 // be read and classified for this assertion-only check.
-                && unsafe { _mi_is_heap_main(crate::internal::_mi_theap_heap(theap)) }
+                && unsafe { _mi_is_heap_main(crate::allocator::thread_heap::_mi_theap_heap(theap)) }
         );
         return theap;
     }

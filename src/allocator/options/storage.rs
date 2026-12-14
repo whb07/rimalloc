@@ -8,11 +8,9 @@ use core::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use crate::allocator::arena::{MI_ARENA_BCHUNK_BITS, MI_ARENA_SLICE_SIZE};
 use crate::allocator::init::_mi_preloading;
 use crate::allocator::page::MI_MAX_ALLOC_SIZE;
-use crate::internal::cstr;
 use crate::internal::MI_GUARDED;
 use crate::internal::atomic::AllocLock;
-use crate::internal::bits::{MI_GiB, MI_KiB, MI_MiB, MI_SIZE_BITS};
-use crate::types::{mi_option_desc_t, mi_option_init_t};
+use crate::types::{MI_GiB, MI_KiB, MI_MiB, MI_SIZE_BITS, mi_option_desc_t, mi_option_init_t};
 
 use super::diagnostics::_mi_warning_message_fmt;
 use super::{MI_OPTION_COUNT, mi_option_t};
@@ -355,22 +353,17 @@ fn build_mimalloc_env_name(buf: &mut [u8; 65], suffix: &[u8]) -> bool {
 }
 
 #[inline]
-fn get_env_value_stack<'a>(suffix: &[u8], value_buf: &'a mut [c_char; 65]) -> Option<&'a str> {
+fn get_env_value_stack<'a>(suffix: &[u8], value_buf: &'a mut [u8; 65]) -> Option<&'a str> {
+    if !crate::pal::GETENV_DURING_PRELOAD && _mi_preloading() {
+        return None;
+    }
     let mut env_name = [0u8; 65];
     if !build_mimalloc_env_name(&mut env_name, suffix) {
         return None;
     }
-    if !unsafe {
-        cstr::_mi_getenv(
-            env_name.as_ptr().cast(),
-            value_buf.as_mut_ptr(),
-            value_buf.len(),
-        )
-    } {
-        return None;
-    }
-    let value = unsafe { CStr::from_ptr(value_buf.as_ptr()) };
-    value.to_str().ok()
+    let name = CStr::from_bytes_until_nul(&env_name).ok()?;
+    let len = crate::pal::getenv(name, value_buf)?;
+    core::str::from_utf8(&value_buf[..len]).ok()
 }
 
 #[inline]
@@ -488,7 +481,7 @@ struct ParsedOptionEnv {
 fn parse_option_from_env(desc: &mi_option_desc_t) -> ParsedOptionEnv {
     let name = unsafe { CStr::from_ptr(desc.name) };
     let name_str = name.to_str().unwrap_or("");
-    let mut value_buf = [0 as c_char; 65];
+    let mut value_buf = [0u8; 65];
     let mut found = get_env_value_stack(name.to_bytes(), &mut value_buf);
     let mut warning = None;
 

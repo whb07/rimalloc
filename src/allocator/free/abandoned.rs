@@ -59,13 +59,10 @@ unsafe fn try_reabandon_mapped(
     // SAFETY: the contract keeps this claimed page's MemId field initialized,
     // readable, and stable through the classification and possible transition.
     let memid = unsafe { (*page_raw).memid };
-    let arena_memid = match crate::core_types::MemId::view(memid) {
-        crate::core_types::MemIdView::Arena(arena_memid) => arena_memid,
-        _ => {
-            #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::reabandon_fail_non_arena();
-            return Err(page);
-        }
+    let Some(arena_memid) = memid.as_arena() else {
+        #[cfg(feature = "bench-diagnostics")]
+        crate::allocator::bench_diagnostics::reabandon_fail_non_arena();
+        return Err(page);
     };
     // SAFETY: the unique claim keeps the atomic owner/flag word live; protocol
     // remote-head publication does not change its mapped-abandoned flag.
@@ -233,10 +230,7 @@ unsafe fn try_reclaim_abandoned(
         } else if reclaim_on_free.is_cross_thread_allowed()
             && !(*(*theap).tld).is_in_threadpool
             && !mi_page_is_mostly_used(page_raw)
-            && matches!(
-                crate::core_types::MemId::view((*page_raw).memid),
-                crate::core_types::MemIdView::Arena(_)
-            )
+            && (*page_raw).memid.is_arena()
         {
             max_reclaim = crate::allocator::policy::ActivePolicy::reclaim_limit(
                 crate::allocator::policy::ReclaimContext::CrossThreadHeap,

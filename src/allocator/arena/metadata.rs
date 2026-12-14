@@ -12,11 +12,9 @@ pub(super) fn mi_arena_pages_size(
 ) -> (crate::types::ReservedBytes, crate::types::ReservedBytes) {
     let slice_count = slice_count.get() as usize;
     crate::internal::mi_assert_internal!(slice_count > 0);
-    let base_size = _mi_align_up(size_of::<mi_arena_pages_t>(), MI_BCHUNK_SIZE);
+    let base_size = _mi_align_up(size_of::<mi_arena_pages_t>(), BCHUNK_SIZE);
     let bitmaps_count = 1 + MI_ARENA_BIN_COUNT;
-    // SAFETY: the null chunk-count output means this size query performs no raw
-    // pointer access, which is the unsafe callee's only caller obligation.
-    let bitmaps_size = bitmaps_count * unsafe { mi_bitmap_size(slice_count, ptr::null_mut()) };
+    let bitmaps_size = bitmaps_count * Bitmap::layout(slice_count).bytes;
     let size = base_size + bitmaps_size;
     (
         crate::types::ReservedBytes::new(size),
@@ -31,14 +29,10 @@ pub(super) fn mi_arena_info_slices_needed(
 ) -> (usize, usize) {
     let slice_count = slice_count.get() as usize;
     crate::internal::mi_assert_internal!(slice_count > 0);
-    let base_size = _mi_align_up(size_of::<mi_arena_t>(), MI_BCHUNK_SIZE);
+    let base_size = _mi_align_up(size_of::<mi_arena_t>(), BCHUNK_SIZE);
     let bitmaps_count = 4 + MI_ARENA_BIN_COUNT;
-    // SAFETY: the null chunk-count output means this size query performs no raw
-    // pointer access, which is the unsafe callee's only caller obligation.
-    let bitmaps_size = (bitmaps_count * unsafe { mi_bitmap_size(slice_count, ptr::null_mut()) })
-        // SAFETY: the null chunk-count output likewise means this size query
-        // performs no raw pointer access.
-        + unsafe { mi_bbitmap_size(slice_count, ptr::null_mut()) };
+    let bitmaps_size = (bitmaps_count * Bitmap::layout(slice_count).bytes)
+        + BinnedBitmap::layout(slice_count).bytes;
     let pages_size = if crate::internal::MI_PAGE_META_IS_SEPARATED != 0 {
         slice_count * size_of::<mi_page_t>()
     } else {
@@ -57,10 +51,10 @@ pub(super) fn mi_arena_info_slices_needed(
 /// # Safety
 /// The OS memory configuration must be initialized.
 pub(crate) fn mi_arena_max_slice_count() -> usize {
-    let os_page_size = crate::os::_mi_os_page_size_typed();
-    let secure_guard_size = crate::os::_mi_os_secure_guard_page_size();
-    let mut slice_count = MI_BITMAP_MAX_BIT_COUNT;
-    while slice_count > MI_BCHUNK_BITS {
+    let os_page_size = crate::allocator::os::_mi_os_page_size_typed();
+    let secure_guard_size = crate::allocator::os::_mi_os_secure_guard_page_size();
+    let mut slice_count = BITMAP_MAX_BIT_COUNT;
+    while slice_count > BCHUNK_BITS {
         let Some(typed) = crate::types::SliceCount::from_usize(slice_count) else {
             crate::internal::mi_assert_internal!(false);
             break;
@@ -70,7 +64,7 @@ pub(crate) fn mi_arena_max_slice_count() -> usize {
         {
             break;
         }
-        slice_count -= MI_BCHUNK_BITS;
+        slice_count -= BCHUNK_BITS;
     }
     slice_count
 }
@@ -82,11 +76,11 @@ pub(crate) fn mi_arena_max_slice_count() -> usize {
 unsafe fn mi_arena_bitmap_init(
     slice_count: crate::types::SliceCount,
     base: &mut *mut u8,
-) -> *mut mi_bitmap_t {
-    let bitmap = (*base).cast::<mi_bitmap_t>();
+) -> *mut Bitmap {
+    let bitmap = (*base).cast::<Bitmap>();
     // SAFETY: the caller provides aligned zeroed writable storage sized for
     // this typed slice count and retains exclusive initialization access.
-    let size = unsafe { mi_bitmap_init(bitmap, slice_count.get() as usize, true) };
+    let size = unsafe { Bitmap::init_in_place(bitmap, slice_count.get() as usize, true) };
     // SAFETY: the caller guarantees the initialized bitmap size remains within
     // the same metadata allocation; advancing preserves the cursor epoch.
     *base = unsafe { (*base).add(size) };
@@ -100,11 +94,11 @@ unsafe fn mi_arena_bitmap_init(
 unsafe fn mi_arena_bbitmap_init(
     slice_count: crate::types::SliceCount,
     base: &mut *mut u8,
-) -> *mut mi_bbitmap_t {
-    let bbitmap = (*base).cast::<mi_bbitmap_t>();
+) -> *mut BinnedBitmap {
+    let bbitmap = (*base).cast::<BinnedBitmap>();
     // SAFETY: the caller provides aligned zeroed writable storage sized for
     // this typed slice count and retains exclusive initialization access.
-    let size = unsafe { mi_bbitmap_init(bbitmap, slice_count.get() as usize, true) };
+    let size = unsafe { BinnedBitmap::init_in_place(bbitmap, slice_count.get() as usize, true) };
     // SAFETY: the caller guarantees the initialized bbitmap size stays within
     // the same metadata allocation; advancing preserves the cursor epoch.
     *base = unsafe { (*base).add(size) };
@@ -135,7 +129,7 @@ pub(super) unsafe fn mi_arena_pages_alloc(
     // SAFETY: allocator initialization keeps the main heap live; the matching
     // layout size requests zeroed BCHUNK-aligned writable table storage.
     let arena_pages =
-        unsafe { mi_heap_zalloc_aligned(mi_heap_main(), alloc_size.get(), MI_BCHUNK_SIZE) }
+        unsafe { mi_heap_zalloc_aligned(mi_heap_main(), alloc_size.get(), BCHUNK_SIZE) }
             .cast::<mi_arena_pages_t>();
     if arena_pages.is_null() {
         return ptr::null_mut();
@@ -143,7 +137,7 @@ pub(super) unsafe fn mi_arena_pages_alloc(
     // SAFETY: the caller-proven layout places bitmap_base within the returned
     // allocation and preserves BCHUNK alignment.
     let mut base = unsafe { arena_pages.cast::<u8>().add(bitmap_base.get()) };
-    crate::internal::mi_assert_internal!((base as usize).is_multiple_of(MI_BCHUNK_SIZE));
+    crate::internal::mi_assert_internal!((base as usize).is_multiple_of(BCHUNK_SIZE));
     // SAFETY: the matching layout reserves zeroed aligned space for the main
     // bitmap, and this function exclusively advances the allocation cursor.
     unsafe { (*arena_pages).pages = mi_arena_bitmap_init(slice_count, &mut base) };
@@ -184,12 +178,12 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
             }
             // SAFETY: the removed arena remains live with initialized stable
             // MemId while teardown decides whether it owns OS backing.
-            if mi_memid_is_os(unsafe { (*arena).memid }) {
+            if unsafe { (*arena).memid.is_os() } {
                 // SAFETY: this OS-owned arena was unlinked exactly once; its
                 // live prefix provides matching base, size, MemId, and subproc
                 // for final committed backing release.
                 unsafe {
-                    crate::internal::_mi_os_free_ex(
+                    crate::allocator::os::_mi_os_free_ex(
                         mi_arena_start(ArenaPtr::new_unchecked(arena))
                             .as_ptr()
                             .cast::<c_void>(),
@@ -323,7 +317,7 @@ pub(super) unsafe fn mi_arena_initialize(
     start: OsMemPtr,
     slice_count: crate::types::SliceCount,
     numa_node: crate::types::NumaNode,
-    memid: mi_memid_t,
+    memid: crate::core_types::MemId,
 ) -> *mut mi_arena_t {
     let subproc_raw = subproc.as_ptr();
     let start = start.as_ptr();
@@ -333,17 +327,17 @@ pub(super) unsafe fn mi_arena_initialize(
         mi_size_of_slices(slice_count_usize) >= crate::pal::arena_min_size()
     );
 
-    if slice_count_usize > MI_BITMAP_MAX_BIT_COUNT {
+    if slice_count_usize > BITMAP_MAX_BIT_COUNT {
         crate::allocator::options::_mi_warning_message_fmt(format_args!(
             "cannot use OS memory since it is too large (size {} MiB, maximum is {} MiB)",
             mi_size_of_slices(slice_count_usize) / (1024 * 1024),
-            mi_size_of_slices(MI_BITMAP_MAX_BIT_COUNT) / (1024 * 1024)
+            mi_size_of_slices(BITMAP_MAX_BIT_COUNT) / (1024 * 1024)
         ));
         return ptr::null_mut();
     }
 
-    let os_page_size = crate::os::_mi_os_page_size_typed();
-    let secure_guard_size = crate::os::_mi_os_secure_guard_page_size();
+    let os_page_size = crate::allocator::os::_mi_os_page_size_typed();
+    let secure_guard_size = crate::allocator::os::_mi_os_secure_guard_page_size();
     let (info_slices, bitmap_base) =
         mi_arena_info_slices_needed(slice_count, os_page_size, secure_guard_size);
     if slice_count_usize < info_slices + 1 {
@@ -364,9 +358,9 @@ pub(super) unsafe fn mi_arena_initialize(
     }
 
     let arena = start.cast::<mi_arena_t>();
-    if !memid.initially_committed {
+    if !memid.initially_committed() {
         let mut commit_size = mi_size_of_slices(info_slices);
-        if !memid.is_pinned {
+        if !memid.is_pinned() {
             commit_size -= secure_guard_size;
         }
         let ok = unsafe { _mi_os_commit(arena.cast::<c_void>(), commit_size) }.success();
@@ -376,11 +370,11 @@ pub(super) unsafe fn mi_arena_initialize(
             ));
             return ptr::null_mut();
         }
-    } else if !memid.is_pinned {
+    } else if !memid.is_pinned() {
         // SAFETY: the committed unpinned backing covers all metadata slices;
         // their one-past address is valid for installing the configured guard.
         unsafe {
-            crate::os::_mi_os_secure_guard_page_set_before(
+            crate::allocator::os::_mi_os_secure_guard_page_set_before(
                 arena
                     .cast::<u8>()
                     .add(mi_size_of_slices(info_slices))
@@ -389,12 +383,13 @@ pub(super) unsafe fn mi_arena_initialize(
             )
         };
     }
-    if !memid.initially_zero {
+    if !memid.initially_zero() {
         // SAFETY: metadata commitment succeeded and the caller's writable
         // backing covers the non-guard prefix being initialized to zero.
         unsafe {
-            crate::internal::_mi_memzero(
-                arena.cast::<c_void>(),
+            crate::pal::memset_fast(
+                arena.cast::<u8>(),
+                0,
                 mi_size_of_slices(info_slices) - secure_guard_size,
             )
         };
@@ -411,7 +406,7 @@ pub(super) unsafe fn mi_arena_initialize(
         let numa_node = if numa_node.is_any()
             && mi_option_is_enabled(mi_option_t::mi_option_arena_is_numa_local)
         {
-            crate::os::_mi_os_numa_node_typed()
+            crate::allocator::os::_mi_os_numa_node_typed()
         } else {
             numa_node
         };
@@ -493,34 +488,19 @@ pub(super) unsafe fn mi_arena_initialize(
 
     // SAFETY: the initialized free bbitmap covers every slice; the validated
     // nonempty suffix after info_slices is in bounds and exclusively unpublished.
-    unsafe {
-        mi_bbitmap_unsafe_setN(
-            (*arena).slices_free,
-            info_slices,
-            (*arena).slice_count - info_slices,
-        )
-    };
-    if memid.initially_committed {
+    unsafe { BinnedBitmap::from_raw((*arena).slices_free) }
+        .init_set_range(info_slices, unsafe { (*arena).slice_count } - info_slices);
+    if memid.initially_committed() {
         // SAFETY: the initialized committed bitmap covers the full slice count;
         // MemId proves every backing slice was initially committed.
-        unsafe {
-            mi_bitmap_unsafe_setN(
-                (*arena).slices_committed,
-                0,
-                (*arena).slice_count,
-            )
-        };
+        unsafe { Bitmap::from_raw((*arena).slices_committed) }
+            .init_set_range(0, unsafe { (*arena).slice_count });
     }
-    if !memid.initially_zero {
+    if !memid.initially_zero() {
         // SAFETY: the initialized dirty bitmap covers the full slice count;
         // MemId proves the caller-provided backing was not initially zero.
-        unsafe {
-            mi_bitmap_unsafe_setN(
-                (*arena).slices_dirty,
-                0,
-                (*arena).slice_count,
-            )
-        };
+        unsafe { Bitmap::from_raw((*arena).slices_dirty) }
+            .init_set_range(0, unsafe { (*arena).slice_count });
     }
 
     // SAFETY: every prefix field, bitmap, optional page table, and backing-state
@@ -544,17 +524,17 @@ mod tests {
             let info_slices = |slice_count: usize| {
                 mi_arena_info_slices_needed(
                     crate::types::SliceCount::from_usize(slice_count).unwrap(),
-                    crate::os::_mi_os_page_size_typed(),
-                    crate::os::_mi_os_secure_guard_page_size(),
+                    crate::allocator::os::_mi_os_page_size_typed(),
+                    crate::allocator::os::_mi_os_secure_guard_page_size(),
                 )
                 .0
             };
             let max = mi_arena_max_slice_count();
-            assert!(max.is_multiple_of(MI_BCHUNK_BITS));
-            assert!(max <= MI_BITMAP_MAX_BIT_COUNT);
+            assert!(max.is_multiple_of(BCHUNK_BITS));
+            assert!(max <= BITMAP_MAX_BIT_COUNT);
             assert!(info_slices(max) < MI_ARENA_BCHUNK_BITS);
-            if max < MI_BITMAP_MAX_BIT_COUNT {
-                assert!(info_slices(max + MI_BCHUNK_BITS) >= MI_ARENA_BCHUNK_BITS);
+            if max < BITMAP_MAX_BIT_COUNT {
+                assert!(info_slices(max + BCHUNK_BITS) >= MI_ARENA_BCHUNK_BITS);
             }
             // Refused before any memory is mapped for it.
             assert_eq!(
@@ -573,7 +553,7 @@ mod tests {
         let slice_count = crate::types::SliceCount::from_usize(MI_ARENA_BCHUNK_BITS)
             .expect("one bitmap chunk is a valid arena slice count");
         let (pages_size, bitmap_base) = mi_arena_pages_size(slice_count);
-        assert!(bitmap_base.get().is_multiple_of(MI_BCHUNK_SIZE));
+        assert!(bitmap_base.get().is_multiple_of(BCHUNK_SIZE));
         assert!(pages_size.get() > bitmap_base.get());
 
         // SAFETY: the synthetic page size is explicitly nonzero and is used
@@ -583,7 +563,7 @@ mod tests {
             mi_arena_info_slices_needed(slice_count, page_size, 4096);
         assert_eq!(
             arena_bitmap_base,
-            _mi_align_up(size_of::<mi_arena_t>(), MI_BCHUNK_SIZE)
+            _mi_align_up(size_of::<mi_arena_t>(), BCHUNK_SIZE)
         );
         assert!(info_slices > 0);
         assert!(info_slices < slice_count.get() as usize);

@@ -9,7 +9,7 @@ use crate::allocator::arena::mi_arenas_unsafe_destroy;
 use crate::allocator::heap::{_mi_heap_force_destroy, mi_heap_destroy};
 use crate::allocator::options::_mi_options_init;
 use crate::allocator::stats::{__mi_stat_increase_mt, mi_stats_header_init};
-use crate::atomic::ReentrantOnce;
+use crate::internal::atomic::ReentrantOnce;
 use crate::types::{BorrowedSubproc, HeapPtr, MainSubproc, SubprocPtr};
 use crate::types::{mi_heap_t, mi_subproc_t, mi_theap_t};
 
@@ -49,7 +49,7 @@ pub(super) fn main_init() {
             __mi_stat_increase_mt(ptr::addr_of_mut!((*main).stats.heaps), 1);
             mi_stats_header_init(ptr::addr_of_mut!((*main).stats));
             (*main).memid =
-                crate::types::MemId::<crate::types::StaticMem>::static_mem().into_raw();
+                crate::types::MemId::static_mem();
         }
     });
 }
@@ -121,10 +121,10 @@ pub(super) fn is_heap_main(heap: *const mi_heap_t) -> bool {
 }
 
 pub(super) unsafe fn is_theap_main(theap: *const mi_theap_t) -> bool {
-    if !unsafe { crate::internal::mi_theap_is_initialized(theap) } {
+    if !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(theap) } {
         return false;
     }
-    let heap = unsafe { crate::internal::_mi_theap_heap(theap) };
+    let heap = unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap) };
     is_heap_main(heap)
 }
 

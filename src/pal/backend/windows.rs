@@ -25,7 +25,7 @@ use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::bits::MI_MiB;
+use crate::types::MI_MiB;
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
     PageAccess,
@@ -584,7 +584,7 @@ unsafe extern "system" fn loader_detach(module: *mut c_void, reason: u32, _reser
             sys::DLL_PROCESS_DETACH if !module_is_dll(module.cast_const()) => {
                 crate::pal::mi_process_detach();
             }
-            sys::DLL_THREAD_DETACH => crate::internal::_mi_thread_done(ptr::null_mut()),
+            sys::DLL_THREAD_DETACH => crate::allocator::init::_mi_thread_done(ptr::null_mut()),
             _ => {}
         }
     }

@@ -56,7 +56,7 @@ pub unsafe extern "C" fn mi_memalign(alignment: usize, size: usize) -> *mut c_vo
 /// mimalloc-compatible free APIs.
 #[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
 pub unsafe extern "C" fn mi_valloc(size: usize) -> *mut c_void {
-    unsafe { mi_memalign(crate::os::_mi_os_page_size_typed().get(), size) }
+    unsafe { mi_memalign(crate::allocator::os::_mi_os_page_size_typed().get(), size) }
 }
 
 /// # Safety
@@ -65,7 +65,7 @@ pub unsafe extern "C" fn mi_valloc(size: usize) -> *mut c_void {
 /// mimalloc-compatible free APIs.
 #[cfg(mi_export_libc_aliases)]
 pub unsafe extern "C" fn mi_pvalloc(size: usize) -> *mut c_void {
-    let psize = crate::os::_mi_os_page_size_typed().get();
+    let psize = crate::allocator::os::_mi_os_page_size_typed().get();
     if size >= usize::MAX - psize {
         crate::pal::set_errno(ENOMEM);
         return ptr::null_mut();

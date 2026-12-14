@@ -1,96 +1,24 @@
-//! Mechanical translation of `include/mimalloc/internal.h`.
+//! Low-level internal utilities: synchronization primitives, bitmaps, PRNG,
+//! stack-formatted strings, assertions, and alignment math.
 
-#![allow(
-    non_camel_case_types,
-    non_snake_case,
-    non_upper_case_globals,
-    uninhabited_static
-)]
+#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 pub(crate) mod atomic;
 pub(crate) mod bitmap;
-pub(crate) mod bits;
-mod block_link;
-pub(crate) mod cstr;
 #[cfg(feature = "guarded")]
 pub(crate) mod guarded;
-pub(crate) mod memid;
-mod page_flags;
-mod page_location;
-mod page_metadata;
-pub(crate) mod provenance;
 pub(crate) mod random;
+pub(crate) mod stack_str;
 
 use core::ffi::{c_char, c_void};
 use core::mem::size_of;
 use core::ptr;
 
-pub use self::bits::MI_MiB;
-use self::bits::{MI_MAX_VABITS, MI_PAGE_MAP_FLAT, MI_SIZE_SHIFT};
-pub(crate) use self::random::_mi_random_init_weak;
-pub(crate) use crate::allocator::alloc::_mi_page_malloc_zero_typed;
-use crate::allocator::arena::MI_ARENA_SLICE_SIZE;
-pub(crate) use crate::allocator::arena::{
-    _mi_arenas_alloc_aligned, _mi_arenas_free};
-pub(crate) use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
-pub(crate) use crate::allocator::init::{
-    _mi_is_heap_main, _mi_preloading, _mi_subproc, _mi_theap_guarded_init, _mi_theap_options_init,
-    _mi_thread_done, _mi_thread_id,
-};
-pub(crate) use crate::allocator::page::_mi_deferred_free;
-pub use crate::allocator::page::{MI_LARGE_MAX_OBJ_SIZE, mi_page_is_abandoned};
-use crate::allocator::page_map::_mi_page_map_base;
-pub(crate) use crate::allocator::page_map::_mi_safe_ptr_page_registered;
-pub(crate) use crate::allocator::stats::{
-    __mi_stat_adjust_decrease, __mi_stat_adjust_decrease_mt, __mi_stat_adjust_increase_mt,
-    __mi_stat_counter_increase, __mi_stat_counter_increase_mt, __mi_stat_decrease,
-    __mi_stat_decrease_mt, __mi_stat_increase, __mi_stat_increase_mt,
-};
-pub(crate) use crate::allocator::thread_heap::_mi_theap_random_next;
-use crate::core_types::PageQueuePtr;
-#[cfg(feature = "guarded")]
-use self::guarded::GuardedConfig;
-pub(crate) use crate::os::{
-    _mi_os_commit, _mi_os_commit_ex, _mi_os_free, _mi_os_free_ex,
-    _mi_os_good_alloc_size, _mi_os_has_overcommit, _mi_os_has_virtual_reserve,
-    _mi_os_page_size_typed, _mi_os_purge, _mi_os_reuse, _mi_os_virtual_address_bits,
-};
-pub(crate) use crate::pal::{memcpy_fast, memset_fast};
-use crate::types::{mi_block_t, mi_heap_t, mi_page_queue_t, mi_page_t, mi_theap_t};
-pub use block_link::{
-    mi_block_next, mi_block_nextx, mi_block_set_next, mi_is_in_same_page, mi_page_keys,
-};
-pub(crate) use block_link::{
-    mi_block_set_next_typed, mi_page_set_keys, mi_ptr_decode, mi_ptr_encode, mi_ptr_encode_canary,
-};
-pub use page_flags::{
-    mi_page_flags, mi_page_has_interior_pointers, mi_page_is_abandoned_mapped, mi_page_is_owned,
-    mi_page_thread_free,
-};
-pub use page_location::{
-    mi_page_meta_is_separated, mi_page_slice_offset_of, mi_page_slice_start, mi_page_start,
-};
-pub use page_metadata::{
-    mi_page_all_free, mi_page_block_size, mi_page_heap, mi_page_immediate_available,
-    mi_page_is_expandable, mi_page_is_full, mi_page_is_mostly_used, mi_page_is_singleton,
-};
-pub(crate) use page_metadata::{
-    mi_page_block_size_typed, mi_page_committed_typed, mi_page_usable_block_size,
-};
-
 pub const MI_DEBUG: usize = if cfg!(debug_assertions) { 2 } else { 0 };
 pub const MI_SECURE: usize = if cfg!(feature = "secure") { 4 } else { 0 };
 pub const MI_TRACK_ENABLED: usize = crate::allocator::tracking::MI_TRACK_ENABLED;
 pub const MI_GUARDED: usize = if cfg!(feature = "guarded") { 1 } else { 0 };
-pub const MI_PAGE_META_IS_SEPARATED: usize = if MI_PAGE_MAP_FLAT != 0 { 0 } else { 1 };
-pub const MI_BIG_ENDIAN: usize = if cfg!(target_endian = "big") { 1 } else { 0 };
-
-pub const MI_PAGE_MAP_SUB_SHIFT: usize = 13;
-pub const MI_PAGE_MAP_SUB_COUNT: usize = 1usize << MI_PAGE_MAP_SUB_SHIFT;
-pub const MI_PAGE_MAP_SHIFT: usize = MI_MAX_VABITS - MI_PAGE_MAP_SUB_SHIFT - MI_ARENA_SLICE_SHIFT;
-pub const MI_PAGE_MAP_COUNT: usize = 1usize << MI_PAGE_MAP_SHIFT;
-
-pub type mi_submap_t = *mut *mut mi_page_t;
+pub const MI_PAGE_META_IS_SEPARATED: usize = 1;
 
 #[cold]
 pub(crate) fn _mi_rust_assert_fail(assertion: *const c_char, fname: *const c_char, line: u32) -> ! {
@@ -99,7 +27,7 @@ pub(crate) fn _mi_rust_assert_fail(assertion: *const c_char, fname: *const c_cha
 
 macro_rules! mi_debug_assert {
     ($expr:expr $(,)?) => {{
-        if $crate::internal::MI_DEBUG > 0 && !$expr {
+        if cfg!(debug_assertions) && !$expr {
             $crate::internal::_mi_rust_assert_fail(
                 concat!(stringify!($expr), "\0").as_ptr().cast(),
                 concat!(file!(), "\0").as_ptr().cast(),
@@ -108,7 +36,7 @@ macro_rules! mi_debug_assert {
         }
     }};
     ($expr:expr, $msg:literal $(,)?) => {{
-        if $crate::internal::MI_DEBUG > 0 && !$expr {
+        if cfg!(debug_assertions) && !$expr {
             $crate::internal::_mi_rust_assert_fail(
                 concat!(stringify!($expr), ": ", $msg, "\0").as_ptr().cast(),
                 concat!(file!(), "\0").as_ptr().cast(),
@@ -121,7 +49,7 @@ pub(crate) use mi_debug_assert;
 
 macro_rules! mi_debug_assert_eq {
     ($left:expr, $right:expr $(,)?) => {{
-        if $crate::internal::MI_DEBUG > 0 {
+        if cfg!(debug_assertions) {
             let left = &$left;
             let right = &$right;
             if !(*left == *right) {
@@ -136,7 +64,7 @@ macro_rules! mi_debug_assert_eq {
         }
     }};
     ($left:expr, $right:expr, $msg:literal $(,)?) => {{
-        if $crate::internal::MI_DEBUG > 0 {
+        if cfg!(debug_assertions) {
             let left = &$left;
             let right = &$right;
             if !(*left == *right) {
@@ -160,55 +88,8 @@ macro_rules! mi_debug_assert_eq {
 }
 pub(crate) use mi_debug_assert_eq;
 
-macro_rules! mi_assert {
-    ($expr:expr $(,)?) => {{
-        if $crate::internal::MI_DEBUG > 0 {
-            $crate::internal::mi_debug_assert!($expr);
-        }
-    }};
-    ($expr:expr, $msg:literal $(,)?) => {{
-        if $crate::internal::MI_DEBUG > 0 {
-            $crate::internal::mi_debug_assert!($expr, $msg);
-        }
-    }};
-}
-pub(crate) use mi_assert;
-
-macro_rules! mi_assert_internal {
-    ($($arg:tt)*) => {{
-        if $crate::internal::MI_DEBUG > 1 {
-            $crate::internal::mi_assert!($($arg)*);
-        }
-    }};
-}
-pub(crate) use mi_assert_internal;
-
-macro_rules! mi_assert_expensive {
-    ($($arg:tt)*) => {{
-        if $crate::internal::MI_DEBUG > 2 {
-            $crate::internal::mi_assert!($($arg)*);
-        }
-    }};
-}
-pub(crate) use mi_assert_expensive;
-
-pub const MI_ARENA_SLICE_SHIFT: usize = 13 + MI_SIZE_SHIFT;
-
-#[inline]
-pub const fn mi_unlikely(x: bool) -> bool {
-    x
-}
-
-#[inline]
-pub const fn mi_likely(x: bool) -> bool {
-    x
-}
-
-#[inline]
-pub const fn MI_UNUSED<T>(_x: &T) {}
-
-#[inline]
-pub const fn MI_UNUSED_RELEASE<T>(_x: &T) {}
+pub(crate) use mi_debug_assert as mi_assert;
+pub(crate) use mi_debug_assert as mi_assert_internal;
 
 #[inline]
 pub fn _mi_is_aligned(p: *const c_void, alignment: usize) -> bool {
@@ -249,333 +130,19 @@ pub fn _mi_align_down_ptr(p: *const c_void, alignment: usize) -> *mut c_void {
     crate::core_types::ptr_align_down(p, alignment)
 }
 
-#[inline]
-pub const fn _mi_divide_up(size: usize, divider: usize) -> usize {
-    if divider == 0 {
-        size
-    } else {
-        size.div_ceil(divider)
-    }
-}
-
-#[inline]
-pub const fn _mi_clamp(sz: usize, min: usize, max: usize) -> usize {
-    if sz < min {
-        min
-    } else if sz > max {
-        max
-    } else {
-        sz
-    }
-}
-
 /// # Safety
 /// `p..p + size` must be valid for reads.
 #[inline]
 pub unsafe fn mi_mem_is_zero(p: *const c_void, size: usize) -> bool {
-    unsafe {
-        let bytes = p.cast::<u8>();
-        let mut i = 0;
-        while i < size {
-            if *bytes.add(i) != 0 {
-                return false;
-            }
-            i += 1;
-        }
-        true
+    if size == 0 {
+        return true;
     }
+    unsafe { core::slice::from_raw_parts(p.cast::<u8>(), size) }
+        .iter()
+        .all(|&b| b == 0)
 }
 
 #[inline]
 pub const fn _mi_wsize_from_size(size: usize) -> usize {
     size.div_ceil(size_of::<usize>())
-}
-
-#[inline(always)]
-pub(crate) fn mi_direct_bin_from_size(size: usize) -> crate::core_types::DirectBin {
-    let idx = _mi_wsize_from_size(size);
-    crate::internal::mi_debug_assert!(idx < crate::types::MI_PAGES_DIRECT);
-    crate::internal::mi_debug_assert!(u16::try_from(idx).is_ok());
-    unsafe { crate::core_types::DirectBin::new_unchecked(idx as u16) }
-}
-
-#[inline(always)]
-pub(crate) fn mi_direct_bin_from_padded(
-    padded: crate::core_types::PaddedSize,
-) -> crate::core_types::DirectBin {
-    mi_direct_bin_from_size(padded.get())
-}
-
-#[inline]
-pub fn mi_mul_overflow(count: usize, size: usize, total: &mut usize) -> bool {
-    match count.checked_mul(size) {
-        Some(product) => {
-            *total = product;
-            false
-        }
-        None => {
-            *total = usize::MAX;
-            true
-        }
-    }
-}
-
-/// # Safety
-/// `theap` must point to initialized thread-heap metadata.
-#[inline]
-pub unsafe fn _mi_theap_heap(theap: *const mi_theap_t) -> *mut mi_heap_t {
-    unsafe {
-        crate::core_types::AtomicPtrField::from_raw(ptr::addr_of!((*theap).heap).cast_mut())
-            .load(crate::core_types::MemoryOrder::Acquire)
-    }
-}
-
-/// # Safety
-/// `theap` must be null or point to thread-heap metadata allocated by this allocator.
-#[inline]
-pub unsafe fn mi_theap_is_initialized(theap: *const mi_theap_t) -> bool {
-    !theap.is_null() && !unsafe { _mi_theap_heap(theap) }.is_null()
-}
-
-/// # Safety
-/// `padded` must derive from a normalized request no larger than
-/// `MI_SMALL_SIZE_MAX`, so its direct bin is in range. `theap` and its
-/// initialized direct cache must remain live and locally owned for the call.
-#[inline]
-pub(crate) unsafe fn _mi_theap_get_free_small_page_typed(
-    theap: crate::core_types::ThreadHeapLocal,
-    padded: crate::core_types::PaddedSize,
-) -> Option<crate::core_types::AvailablePage> {
-    unsafe {
-        let bin = mi_direct_bin_from_padded(padded);
-        theap.direct_available_page(bin)
-    }
-}
-
-/// # Safety
-/// The page map must be initialized and remain live for the returned load.
-/// `idx` must also be below the active runtime page-map count and identify a
-/// committed top-level slot.
-#[inline]
-pub unsafe fn _mi_page_map_at(idx: crate::core_types::PageMapPrimaryIndex) -> mi_submap_t {
-    unsafe {
-        crate::core_types::AtomicPtrField::from_raw(_mi_page_map_base().add(idx.get()))
-            .load(crate::core_types::MemoryOrder::Acquire)
-    }
-}
-
-
-
-
-/// # Safety
-/// `sub` must be a non-null published submap whose slot at `sub_idx` is live.
-#[inline(always)]
-pub(crate) unsafe fn _mi_page_map_sub_load(
-    sub: mi_submap_t,
-    sub_idx: crate::core_types::PageMapSubIndex,
-) -> *mut mi_page_t {
-    unsafe {
-        crate::core_types::AtomicPtrField::from_raw(sub.add(sub_idx.get()))
-            .load(crate::core_types::MemoryOrder::Acquire)
-    }
-}
-
-/// # Safety
-/// `p` must be a pointer in the allocator's page-map domain.
-#[inline]
-pub unsafe fn _mi_unchecked_ptr_page(p: *const c_void) -> *mut mi_page_t {
-    unsafe {
-        let location = crate::core_types::PageMapLocation::from_ptr(p).unwrap_unchecked();
-        _mi_page_map_sub_load(_mi_page_map_at(location.index()), location.sub_index())
-    }
-}
-
-/// # Safety
-/// `p` may be null or arbitrary. Concurrent unsafe page-map destruction must be
-/// excluded while this lookup runs.
-#[inline]
-pub unsafe fn _mi_checked_ptr_page(p: *const c_void) -> *mut mi_page_t {
-    unsafe { crate::allocator::page_map::_mi_safe_ptr_page_registered(p) }
-        .map(|registered| registered.page().as_ptr())
-        .unwrap_or(ptr::null_mut())
-}
-
-/// # Safety
-/// `p` must be null or a pointer allocated by this allocator.
-#[inline]
-pub unsafe fn _mi_ptr_page(p: *const c_void) -> *mut mi_page_t {
-    unsafe {
-        crate::internal::mi_assert_internal!(
-            p.is_null() || crate::allocator::page_map::lookup::mi_is_in_heap_region(p)
-        );
-        if MI_DEBUG != 0 || MI_SECURE != 0 || crate::pal::HAS_FOREIGN_POINTERS {
-            _mi_checked_ptr_page(p)
-        } else {
-            _mi_unchecked_ptr_page(p)
-        }
-    }
-}
-
-#[inline]
-pub const fn mi_page_info_size() -> usize {
-    _mi_align_up(size_of::<mi_page_t>(), 16)
-}
-
-#[inline]
-pub(crate) unsafe fn mi_page_queue(
-    theap: *const mi_theap_t,
-    block_size: crate::core_types::BlockSize,
-) -> *mut mi_page_queue_t {
-    unsafe {
-        let size = block_size.get();
-        let pq = ptr::addr_of!(
-            (*(theap as *mut mi_theap_t)).pages
-                [crate::allocator::page::mi_bin_from_block_size(block_size).as_usize()]
-        )
-        .cast_mut();
-        if size <= MI_LARGE_MAX_OBJ_SIZE {
-            let queue = PageQueuePtr::new_unchecked(pq);
-            crate::internal::mi_assert_internal!(
-                queue
-                    .block_size()
-                    .is_some_and(|block_size| block_size.get() <= MI_LARGE_MAX_OBJ_SIZE)
-            );
-        }
-        pq
-    }
-}
-
-/// # Safety
-/// `page` must point to mutable page metadata owned by this allocator.
-#[inline]
-pub(crate) unsafe fn mi_page_set_has_interior_pointers(
-    page: crate::core_types::PagePtr,
-    has_aligned: bool,
-) {
-    unsafe {
-        page.thread_id_cell().set_flags(
-            crate::core_types::PageFlags::HAS_INTERIOR_POINTERS,
-            has_aligned,
-        );
-    }
-}
-
-/// # Safety
-/// `page` must point to mutable abandoned-mapped page metadata owned by this allocator.
-#[inline]
-pub(crate) unsafe fn mi_page_clear_abandoned_mapped(page: crate::core_types::PagePtr) {
-    unsafe {
-        crate::internal::mi_assert_internal!(mi_page_is_abandoned_mapped(page.as_ptr()));
-        let atomic_tid = page.thread_id_cell();
-        let mut old = atomic_tid.load();
-        loop {
-            let new = old.with_owner(crate::core_types::PageOwnerId::Abandoned);
-            if atomic_tid.compare_exchange_owner(&mut old, new) {
-                break;
-            }
-        }
-    }
-}
-
-/// # Safety
-/// `page` must be abandoned page metadata whose thread-free ownership may be claimed.
-/// # Safety
-/// `block` and `p` must refer to the same allocated block when guarded allocation is enabled.
-#[inline]
-pub unsafe fn mi_block_ptr_is_guarded(block: *const mi_block_t, p: *const c_void) -> bool {
-    unsafe {
-        if MI_GUARDED == 0 {
-            MI_UNUSED(&block);
-            MI_UNUSED(&p);
-            return false;
-        }
-        let offset = p.cast::<u8>().offset_from(block.cast::<u8>());
-        offset >= size_of::<mi_block_t>() as isize
-            && crate::core_types::BlockLink::is_guarded_raw(block)
-    }
-}
-
-/// # Safety
-/// `theap` must be local to the current thread.
-#[inline]
-pub(crate) unsafe fn mi_theap_malloc_use_guarded(
-    theap: crate::core_types::ThreadHeapLocal,
-    size: crate::core_types::EffectiveSize,
-) -> bool {
-    if MI_GUARDED == 0 {
-        MI_UNUSED(&theap);
-        MI_UNUSED(&size);
-        return false;
-    }
-    #[cfg(feature = "guarded")]
-    {
-        unsafe {
-            let theap = theap.ptr().as_ptr();
-            let size = size.get();
-            let config = GuardedConfig::from_clamped_raw(
-                (*theap).guarded_size_min,
-                (*theap).guarded_size_max,
-                (*theap).guarded_sample_rate,
-                (*theap).guarded_sample_count,
-            );
-            let decision = config.decide(size);
-            if let Some(next_sample_count) = decision.next_sample_count() {
-                // The shared sentinels reach this check on the small path; they must never
-                // need an update.
-                crate::internal::mi_debug_assert!(mi_theap_is_initialized(theap));
-                (*theap).guarded_sample_count = next_sample_count.get();
-            }
-            decision.is_guarded()
-        }
-    }
-    #[cfg(not(feature = "guarded"))]
-    {
-        false
-    }
-}
-
-#[inline]
-pub const fn mi_slice_count_of_size(size: usize) -> usize {
-    _mi_divide_up(size, MI_ARENA_SLICE_SIZE)
-}
-
-#[inline]
-pub const fn mi_size_of_slices(bcount: usize) -> usize {
-    bcount * MI_ARENA_SLICE_SIZE
-}
-
-#[inline]
-pub(crate) const fn mi_committed_bytes_of_slices(
-    bcount: usize,
-) -> crate::core_types::CommittedBytes {
-    crate::core_types::CommittedBytes::new(mi_size_of_slices(bcount))
-}
-
-/// # Safety
-/// `dst..dst + n` must be valid for writes and aligned as required by callers of the aligned
-/// helper.
-#[inline]
-pub unsafe fn _mi_memset_aligned(dst: *mut c_void, val: i32, n: usize) {
-    unsafe {
-        memset_fast(dst.cast::<u8>(), val as u8, n);
-    }
-}
-
-/// # Safety
-/// `dst..dst + n` must be valid for writes.
-#[inline]
-pub unsafe fn _mi_memzero(dst: *mut c_void, n: usize) {
-    unsafe {
-        memset_fast(dst.cast::<u8>(), 0, n);
-    }
-}
-
-/// # Safety
-/// `dst..dst + n` must be valid for writes and aligned as required by callers of the aligned
-/// helper.
-#[inline]
-pub unsafe fn _mi_memzero_aligned(dst: *mut c_void, n: usize) {
-    unsafe {
-        _mi_memset_aligned(dst, 0, n);
-    }
 }

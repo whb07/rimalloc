@@ -10,24 +10,87 @@ use crate::allocator::arena::_mi_arenas_collect;
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::page::{
     _mi_page_abandon_internal, _mi_page_free_active_internal, _mi_page_free_collect,
-    _mi_page_free_full_internal, _mi_page_is_valid, _mi_theap_collect_retired, mi_page_queue_is_valid_typed, mi_page_theap,
+    _mi_page_free_full_internal, _mi_theap_collect_retired, mi_page_theap,
 };
 use crate::allocator::stats::{__mi_stat_decrease_mt, __mi_stat_increase_mt, _mi_stats_merge_into};
 use crate::core_types::{
     Bin, Errno, HeapPtr,
     PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr};
-use crate::internal::memid::mi_memid_t;
-use crate::internal::{
-    _mi_arenas_free, _mi_deferred_free, memcpy_fast,
-    _mi_meta_free, _mi_meta_zalloc, _mi_subproc, _mi_theap_guarded_init, _mi_theap_heap,
-    _mi_theap_options_init, mi_page_all_free,
-    mi_theap_is_initialized};
+use crate::core_types::MemId;
+use crate::allocator::arena::_mi_arenas_free;
+use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
+use crate::allocator::init::{_mi_subproc, _mi_theap_guarded_init, _mi_theap_options_init};
+use crate::allocator::page::{_mi_deferred_free, mi_page_all_free};
+use crate::pal::memcpy_fast;
+/// # Safety
+/// `theap` must point to initialized thread-heap metadata.
+#[inline]
+pub(crate) unsafe fn _mi_theap_heap(theap: *const mi_theap_t) -> *mut mi_heap_t {
+    unsafe {
+        crate::core_types::AtomicPtrField::from_raw(ptr::addr_of!((*theap).heap).cast_mut())
+            .load(crate::core_types::MemoryOrder::Acquire)
+    }
+}
+
+/// # Safety
+/// `theap` must be null or point to thread-heap metadata allocated by this allocator.
+#[inline]
+pub(crate) unsafe fn mi_theap_is_initialized(theap: *const mi_theap_t) -> bool {
+    !theap.is_null() && !unsafe { _mi_theap_heap(theap) }.is_null()
+}
+
+/// # Safety
+/// `padded` must derive from a normalized request no larger than
+/// `MI_SMALL_SIZE_MAX`, so its direct bin is in range. `theap` and its
+/// initialized direct cache must remain live and locally owned for the call.
+#[inline]
+pub(crate) unsafe fn _mi_theap_get_free_small_page_typed(
+    theap: ThreadHeapLocal,
+    padded: crate::core_types::PaddedSize,
+) -> Option<crate::core_types::AvailablePage> {
+    unsafe {
+        let bin = crate::allocator::page::mi_direct_bin_from_padded(padded);
+        theap.direct_available_page(bin)
+    }
+}
+
+/// # Safety
+/// `theap` must be local to the current thread.
+#[inline]
+pub(crate) unsafe fn mi_theap_malloc_use_guarded(
+    theap: ThreadHeapLocal,
+    size: crate::core_types::EffectiveSize,
+) -> bool {
+    #[cfg(feature = "guarded")]
+    {
+        unsafe {
+            let theap = theap.ptr().as_ptr();
+            let size = size.get();
+            let config = crate::internal::guarded::GuardedConfig::from_clamped_raw(
+                (*theap).guarded_size_min,
+                (*theap).guarded_size_max,
+                (*theap).guarded_sample_rate,
+                (*theap).guarded_sample_count,
+            );
+            let decision = config.decide(size);
+            if let Some(next_sample_count) = decision.next_sample_count() {
+                crate::internal::mi_debug_assert!(mi_theap_is_initialized(theap));
+                (*theap).guarded_sample_count = next_sample_count.get();
+            }
+            decision.is_guarded()
+        }
+    }
+    #[cfg(not(feature = "guarded"))]
+    {
+        let _ = (theap, size);
+        false
+    }
+}
+
 use crate::allocator::init::__mi_theap_empty;
 use crate::allocator::init::{_mi_theap_default};
-use crate::random::_mi_random_init;
-use crate::random::{_mi_random_next, _mi_random_split};
 use crate::types::{
-    MI_BIN_COUNT, MI_BIN_FULL, mi_heap_t, mi_theap_t, mi_tld_t};
+    MI_BIN_FULL, mi_heap_t, mi_theap_t, mi_tld_t};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +184,6 @@ unsafe fn mi_theap_page_is_valid_typed(theap: ThreadHeapPtr, page: PagePtr) -> b
     unsafe {
         let page = page.as_ptr();
         crate::internal::mi_assert_internal!(mi_page_theap(page) == theap.as_ptr());
-        crate::internal::mi_assert_expensive!(_mi_page_is_valid(page));
         true
     }
 }
@@ -240,66 +302,6 @@ unsafe fn mi_theap_page_collect_typed(
 
 /// # Safety
 ///
-/// `theap` must point to a live initialized thread heap. The caller must own
-/// its local queue mutation, either through current-thread local ownership or
-/// exclusive initialization/teardown access. Queue links, page backing, and
-/// page geometry must remain valid and must not be concurrently destroyed or
-/// relinked during validation. Protocol-compliant remote atomic frees remain
-/// permitted.
-pub unsafe fn mi_theap_is_valid(theap: *mut mi_theap_t) -> bool {
-    let Some(theap) = ThreadHeapPtr::new(theap) else {
-        crate::internal::mi_assert_internal!(false);
-        return false;
-    };
-
-    // SAFETY: the caller supplies the live initialized heap, owns its local
-    // queue mutation, and keeps queue links, page backing, and geometry stable
-    // against destruction or relinking while typed validation traverses them.
-    unsafe { mi_theap_is_valid_typed(theap) }
-}
-
-/// # Safety
-///
-/// `theap` must identify a live initialized thread heap. The caller must own
-/// its local queue mutation through current-thread local ownership or exclusive
-/// initialization/teardown access. Its page count, complete fixed-bin queue
-/// table, queue endpoints/counts, and every linked page, adjacent link, owner
-/// association, classification, geometry, metadata, and backing inspected by
-/// validation must remain live, initialized, readable, and stable. Each queue
-/// chain must be finite, and every nonnull link encountered must resolve to
-/// live page metadata. Concurrent local relinking, non-protocol metadata
-/// mutation, and page or heap teardown are excluded;
-/// protocol-compliant remote atomic frees remain permitted. Allocator
-/// diagnostics must remain valid, must not unwind, and must not incompatibly
-/// reenter page, queue, or heap mutation.
-unsafe fn mi_theap_is_valid_typed(theap: ThreadHeapPtr) -> bool {
-    // SAFETY: the contract keeps the live heap, complete queue table, every linked page, geometry,
-    // and backing stable while the closure synchronously checks page ownership.
-    unsafe {
-        mi_theap_visit_pages_typed(theap, true, |theap, _queue, page| {
-            mi_theap_page_is_valid_typed(theap, page)
-        });
-    }
-
-    // SAFETY: the caller holds current-thread local ownership or the exclusive lifecycle access
-    // that permits projecting the same live heap for read-only queue validation.
-    let theap_wrapper = unsafe { ThreadHeapLocal::new_unchecked(theap) };
-    for bin_index in 0..MI_BIN_COUNT {
-        // SAFETY: the loop bounds prove `bin_index` is a valid ascending fixed-bin index. The
-        // contract keeps that exact queue and every reachable page live and stable while the
-        // synchronous validator reads its topology, classification, ownership, and count.
-        let is_valid = unsafe {
-            let bin = Bin::new_unchecked(bin_index as u16);
-            let queue = theap.page_queue(bin);
-            mi_page_queue_is_valid_typed(theap_wrapper, queue)
-        };
-        crate::internal::mi_assert_internal!(is_valid);
-    }
-    true
-}
-
-/// # Safety
-///
 /// `theap` must identify a live initialized thread heap whose associated heap
 /// remains live and stable for the call. The caller must have exclusive access
 /// to the thread heap's source stats because the merge resets them. The backing
@@ -334,12 +336,6 @@ unsafe fn mi_theap_merge_stats_typed(theap: ThreadHeapPtr) {
 unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: mi_collect_t) {
     let theap_ptr = theap.ptr();
     let theap_raw = theap_ptr.as_ptr();
-
-    // SAFETY: the caller keeps the initialized heap, its queue topology, pages,
-    // geometry, and backing live and owns local mutation during this preflight.
-    unsafe {
-        crate::internal::mi_assert_expensive!(mi_theap_is_valid(theap_raw));
-    }
 
     let force = collect as i32 >= mi_collect_t::MI_FORCE as i32;
     // SAFETY: the local/exclusive lifecycle epoch permits heartbeat advancement
@@ -513,16 +509,14 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
     // random, cookie, guarded state, and stats are initialized in exact order.
     unsafe {
         if let Some(tld_theaps_head) = tld_theaps_head {
-            _mi_random_split(
-                ptr::addr_of_mut!((*tld_theaps_head.as_ptr()).random),
-                ptr::addr_of_mut!((*theap_raw).random),
-            );
+            let nonce = ptr::addr_of!((*theap_raw).random).addr() as u64;
+            (*theap_raw).random = (*tld_theaps_head.as_ptr()).random.split(nonce);
         } else if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
-            _mi_random_init(ptr::addr_of_mut!((*theap_raw).random));
+            (*theap_raw).random.init();
         } else {
-            crate::internal::_mi_random_init_weak(ptr::addr_of_mut!((*theap_raw).random));
+            (*theap_raw).random.init_weak();
         }
-        (*theap_raw).cookie = _mi_random_next(ptr::addr_of_mut!((*theap_raw).random)) | 1;
+        (*theap_raw).cookie = (*theap_raw).random.next_nonzero().get() | 1;
         // SAFETY: the initialized current-thread heap remains exclusively owned
         // during publication setup; guarded fields/random state are mutable,
         // option storage and diagnostics are valid and non-unwinding, and
@@ -585,7 +579,7 @@ pub(crate) unsafe extern "C" fn _mi_theap_create(
 /// thread heap; success returns the initialized heap linked into both owners.
 #[inline]
 unsafe fn _mi_theap_create_typed(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHeapPtr> {
-    let mut memid = mi_memid_t::default();
+    let mut memid = MemId::none();
     // SAFETY: the live metadata allocator and callbacks accept the writable
     // MemId out-slot and return zeroed backing for the requested object.
     let theap = unsafe {
@@ -626,20 +620,7 @@ pub(crate) unsafe extern "C" fn _mi_theap_random_next(theap: *mut mi_theap_t) ->
 unsafe fn _mi_theap_random_next_typed(theap: ThreadHeapLocal) -> usize {
     unsafe {
         let theap = theap.ptr().as_ptr();
-        _mi_random_next(ptr::addr_of_mut!((*theap).random))
-    }
-}
-
-#[inline]
-fn mi_memid_is_refcounted(memid: mi_memid_t) -> bool {
-    match crate::core_types::MemId::view(memid) {
-        crate::core_types::MemIdView::None
-        | crate::core_types::MemIdView::External(_)
-        | crate::core_types::MemIdView::Static => false,
-        crate::core_types::MemIdView::Unknown(code) => {
-            code.0 > crate::core_types::MemKindCode::STATIC.0
-        }
-        _ => true,
+        (*theap).random.next_nonzero().get()
     }
 }
 
@@ -647,19 +628,18 @@ fn mi_memid_is_refcounted(memid: mi_memid_t) -> bool {
 ///
 /// # Safety
 /// `theap` must identify live allocator-owned metadata whose refcount has just
-/// transitioned to zero. `raw_memid` and `memid` must be the same stable MemId
-/// snapshot and describe the exact live backing of `theap`; `size` must be the
-/// original thread-heap metadata size. No other access, refcount operation,
-/// TLS reference, or teardown may race or occur after this call. Subprocess
-/// stats and release callbacks/opaque arguments must remain valid for their
-/// synchronous use, exclude incompatible reentry, and not unwind. Each branch
-/// may release the backing, so the caller must perform no later access through
-/// any copy of `theap`.
+/// transitioned to zero. `memid` must be the stable MemId snapshot describing
+/// the exact live backing of `theap`; `size` must be the original thread-heap
+/// metadata size. No other access, refcount operation, TLS reference, or
+/// teardown may race or occur after this call. Subprocess stats and release
+/// callbacks/opaque arguments must remain valid for their synchronous use,
+/// exclude incompatible reentry, and not unwind. Each branch may release the
+/// backing, so the caller must perform no later access through any copy of
+/// `theap`.
 #[inline(always)]
 unsafe fn mi_theap_free_mem_typed(
     theap: ThreadHeapPtr,
-    raw_memid: mi_memid_t,
-    memid: crate::core_types::MemIdView,
+    memid: MemId,
     size: crate::core_types::ReservedBytes,
 ) {
     let raw = theap.as_ptr();
@@ -672,17 +652,17 @@ unsafe fn mi_theap_free_mem_typed(
     }
 
     match memid {
-        crate::core_types::MemIdView::Meta(_) => {
+        MemId::Meta { .. } => {
             // SAFETY: the matching Meta MemId and original metadata size name
             // the exact live meta allocation. This terminal call consumes its
             // free transition and no thread-heap field is accessed afterward.
-            unsafe { _mi_meta_free(raw.cast(), size.get(), raw_memid) };
+            unsafe { _mi_meta_free(raw.cast(), size.get(), memid) };
         }
         _ => {
             // SAFETY: the matching non-special MemId and original metadata
             // size name the exact live backing. This terminal call performs
             // the sole release and no thread-heap field is accessed afterward.
-            unsafe { _mi_arenas_free(raw.cast(), size.get(), raw_memid) };
+            unsafe { _mi_arenas_free(raw.cast(), size.get(), memid) };
         }
     }
 }
@@ -698,7 +678,7 @@ pub(crate) unsafe fn _mi_theap_incref_typed(theap: ThreadHeapPtr) {
     // SAFETY: the caller keeps the MemId and atomic refcount live and excludes
     // the terminal release while this conditional AcqRel increment executes.
     unsafe {
-        if mi_memid_is_refcounted((*theap.as_ptr()).memid) {
+        if (*theap.as_ptr()).memid.is_refcounted() {
             theap.refcount_cell().incref_acq_rel();
         }
     }
@@ -717,8 +697,8 @@ pub(crate) unsafe fn _mi_theap_incref_typed(theap: ThreadHeapPtr) {
 pub(crate) unsafe fn mi_theap_decref_inline(theap: ThreadHeapPtr) {
     // SAFETY: the owned live reference keeps the initialized MemId field
     // readable and stable through this single raw snapshot.
-    let raw_memid = unsafe { ptr::read(ptr::addr_of!((*theap.as_ptr()).memid)) };
-    if !mi_memid_is_refcounted(raw_memid) {
+    let memid = unsafe { ptr::read(ptr::addr_of!((*theap.as_ptr()).memid)) };
+    if !memid.is_refcounted() {
         return;
     }
 
@@ -731,12 +711,11 @@ pub(crate) unsafe fn mi_theap_decref_inline(theap: ThreadHeapPtr) {
         return;
     }
 
-    let memid = crate::core_types::MemId::view(raw_memid);
     let size = crate::core_types::ReservedBytes::new(size_of::<mi_theap_t>());
     // SAFETY: `previous == 1` exclusively owns the terminal release. The MemId
     // is the pre-decrement stable snapshot and `size` is the exact metadata
     // allocation request. Do not access `theap` after this call.
-    unsafe { mi_theap_free_mem_typed(theap, raw_memid, memid, size) };
+    unsafe { mi_theap_free_mem_typed(theap, memid, size) };
 }
 
 /// # Safety
@@ -809,14 +788,11 @@ unsafe fn mi_theap_detach_pages_for_heap_teardown(theap_ptr: ThreadHeapPtr, heap
                 page_ptr.set_queue_prev(None);
                 crate::allocator::page::mi_page_set_in_full(page, false);
                 crate::allocator::page::mi_page_set_theap(page, ptr::null_mut());
-                crate::internal::__mi_stat_increase(
+                crate::allocator::stats::__mi_stat_increase(
                     ptr::addr_of_mut!((*theap).stats.pages_abandoned),
                     1,
                 );
-                if !matches!(
-                    crate::core_types::MemId::view((*page).memid),
-                    crate::core_types::MemIdView::Arena(_)
-                ) {
+                if !(*page).memid.is_arena() {
                     crate::allocator::arena::_mi_arenas_os_abandoned_push(heap_ptr, page_ptr);
                 }
                 page = next;

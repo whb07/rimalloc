@@ -1,12 +1,11 @@
 //! Bounded text statistics rendering.
 
-use core::ffi::{CStr, c_char};
-use core::{fmt, ptr, str};
+use core::{fmt, str};
 
 use crate::allocator::options::_mi_fputs;
 use crate::allocator::page::{MI_LARGE_MAX_OBJ_SIZE, MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE};
-use crate::internal::cstr;
-use crate::os::_mi_os_numa_node_count;
+use crate::internal::stack_str::StackStr;
+use crate::allocator::os::_mi_os_numa_node_count;
 
 use super::counters::{mi_stats_get_bin_size_typed, stats_bin_iter};
 use super::process::process_info;
@@ -15,15 +14,15 @@ use super::{mi_stat_count_t, mi_stat_counter_t, mi_stats_t};
 /// Collects the statistics text and hands it to the diagnostic output a line
 /// at a time.
 struct LineOut {
-    buf: [c_char; 256],
+    buf: [u8; 256],
     used: usize,
 }
 
 impl LineOut {
     fn flush(&mut self) {
-        self.buf[self.used] = 0;
-        // SAFETY: the buffer was just nul-terminated within its bounds.
-        unsafe { _mi_fputs(ptr::null(), self.buf.as_ptr()) };
+        if let Ok(line) = str::from_utf8(&self.buf[..self.used]) {
+            _mi_fputs(None, line);
+        }
         self.used = 0;
     }
 
@@ -35,10 +34,10 @@ impl LineOut {
 impl fmt::Write for LineOut {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for &byte in text.as_bytes() {
-            if self.used >= self.buf.len() - 1 {
+            if self.used >= self.buf.len() {
                 self.flush();
             }
-            self.buf[self.used] = byte as c_char;
+            self.buf[self.used] = byte;
             self.used += 1;
             if byte == b'\n' {
                 self.flush();
@@ -48,14 +47,7 @@ impl fmt::Write for LineOut {
     }
 }
 
-fn c_char_buffer_str(buf: &[c_char]) -> &str {
-    // SAFETY: fixed formatting buffers are written only from ASCII format fragments and
-    // always NUL-terminated by `mi_vsnprintf_args`; `buf.as_ptr()` is valid for the
-    // NUL-terminated read and `CStr::from_ptr` does not retain the pointer.
-    unsafe { str::from_utf8_unchecked(CStr::from_ptr(buf.as_ptr()).to_bytes()) }
-}
-
-fn format_amount(buf: &mut [c_char; 32], mut n: i64, unit: i64) {
+fn format_amount(mut n: i64, unit: i64) -> StackStr<32> {
     let suffix = if unit <= 0 { " " } else { "B" };
     let base = if unit == 0 { 1000 } else { 1024 };
     if unit > 0 {
@@ -66,9 +58,9 @@ fn format_amount(buf: &mut [c_char; 32], mut n: i64, unit: i64) {
     if pos < base {
         if n != 1 || suffix != "B" {
             let amount_suffix = if n == 0 { "" } else { suffix };
-            cstr::mi_vsnprintf_args(buf, format_args!("{n}   {amount_suffix:<3}"));
+            StackStr::format(format_args!("{n}   {amount_suffix:<3}"))
         } else {
-            buf[0] = 0;
+            StackStr::new()
         }
     } else {
         let mut divider = base;
@@ -97,14 +89,13 @@ fn format_amount(buf: &mut [c_char; 32], mut n: i64, unit: i64) {
                 _ => "G ",
             }
         };
-        cstr::mi_vsnprintf_args(buf, format_args!("{whole}.{frac1} {unitdesc:<3}"));
+        StackStr::format(format_args!("{whole}.{frac1} {unitdesc:<3}"))
     }
 }
 
 fn mi_printf_amount(n: i64, unit: i64, out: &mut LineOut, padded: bool) {
-    let mut buf = [0 as c_char; 32];
-    format_amount(&mut buf, n, unit);
-    let rendered = c_char_buffer_str(&buf);
+    let rendered = format_amount(n, unit);
+    let rendered = rendered.as_str();
     if padded {
         out.print(format_args!("{rendered:>12}"));
     } else {
@@ -245,12 +236,8 @@ fn mi_stats_print_bins(
             } else {
                 "H"
             };
-            let mut label = [0 as c_char; 64];
-            cstr::mi_vsnprintf_args(
-                &mut label,
-                format_args!("bin{pagekind:>2}  {:>3}", bin.as_usize()),
-            );
-            mi_stat_print(stat, c_char_buffer_str(&label), unit as i64, out);
+            let label = StackStr::<64>::format(format_args!("bin{pagekind:>2}  {:>3}", bin.as_usize()));
+            mi_stat_print(stat, label.as_str(), unit as i64, out);
         }
     }
     if found {

@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use crate::allocator::init::{_mi_is_main_thread, _mi_preloading, _mi_thread_id};
 use crate::internal::MI_DEBUG;
 use crate::internal::atomic::AllocMutex;
-use crate::internal::cstr::mi_vsnprintf_args;
+use crate::internal::stack_str::StackStr;
 use crate::pal::{self, ThreadSlot};
 use crate::types::Errno;
 use crate::types::MI_MALLOC_VERSION;
@@ -18,7 +18,7 @@ use super::{mi_option_t, storage};
 const MI_MAX_DELAY_OUTPUT: usize = 16 * 1024;
 
 struct DelayedOutput {
-    buf: [u8; MI_MAX_DELAY_OUTPUT + 1],
+    buf: [u8; MI_MAX_DELAY_OUTPUT],
     len: usize,
     flushed: bool,
 }
@@ -26,7 +26,7 @@ struct DelayedOutput {
 impl DelayedOutput {
     const fn new() -> Self {
         Self {
-            buf: [0; MI_MAX_DELAY_OUTPUT + 1],
+            buf: [0; MI_MAX_DELAY_OUTPUT],
             len: 0,
             flushed: false,
         }
@@ -50,13 +50,8 @@ fn option_is_enabled(option: mi_option_t) -> bool {
     storage::option_is_enabled(option)
 }
 
-unsafe fn mi_out_buf(msg: *const c_char) {
-    if msg.is_null() {
-        return;
-    }
-
-    let msg_bytes = unsafe { CStr::from_ptr(msg).to_bytes() };
-    let mut n = msg_bytes.len();
+fn mi_out_buf(msg: &[u8]) {
+    let mut n = msg.len();
     if n == 0 || n >= MI_MAX_DELAY_OUTPUT {
         return;
     }
@@ -71,14 +66,14 @@ unsafe fn mi_out_buf(msg: *const c_char) {
                 if start + n >= MI_MAX_DELAY_OUTPUT {
                     n = MI_MAX_DELAY_OUTPUT - start - 1;
                 }
-                delayed.buf[start..start + n].copy_from_slice(&msg_bytes[..n]);
+                delayed.buf[start..start + n].copy_from_slice(&msg[..n]);
                 delayed.len = start + n;
             }
             false
         }
     };
     if already_flushed {
-        unsafe { mi_out_stderr(msg) };
+        mi_out_stderr(msg);
     }
 }
 
@@ -91,118 +86,89 @@ fn mi_out_buf_flush() {
         return;
     }
     let count = delayed.len.min(MI_MAX_DELAY_OUTPUT);
-    delayed.buf[count] = 0;
     delayed.flushed = true;
     out_to_stderr.store(true, Ordering::Release);
     if count > 0 {
-        unsafe { mi_out_stderr(delayed.buf.as_ptr().cast::<c_char>()) };
+        mi_out_stderr(&delayed.buf[..count]);
     }
 }
 
-unsafe fn mi_out_stderr(msg: *const c_char) {
-    if !msg.is_null() {
-        let bytes = unsafe { CStr::from_ptr(msg) }.to_bytes();
-        if !bytes.is_empty() {
-            pal::write_stderr(bytes);
-        }
+fn mi_out_stderr(msg: &[u8]) {
+    if !msg.is_empty() {
+        pal::write_stderr(msg);
     }
 }
 
-unsafe fn mi_out(msg: *const c_char) {
+fn mi_out(msg: &[u8]) {
     if out_to_stderr.load(Ordering::Acquire) {
-        unsafe { mi_out_stderr(msg) };
+        mi_out_stderr(msg);
     } else {
-        unsafe { mi_out_buf(msg) };
+        mi_out_buf(msg);
     }
 }
 
-#[inline(never)]
-fn mi_recurse_enter_prim() -> bool {
-    if !pal::tls_get::<{ ThreadSlot::RECURSE }>().is_null() {
-        return false;
+struct RecurseGuard;
+
+impl RecurseGuard {
+    fn try_enter() -> Option<Self> {
+        // A lazy cold slot is created on first use, which is too early while
+        // the process is still loading.
+        if pal::TLS_LAZY_COLD_SLOTS && _mi_preloading() {
+            return None;
+        }
+        if !pal::tls_get::<{ ThreadSlot::RECURSE }>().is_null() {
+            return None;
+        }
+        pal::tls_set::<{ ThreadSlot::RECURSE }>(ptr::without_provenance_mut(1));
+        Some(Self)
     }
-    pal::tls_set::<{ ThreadSlot::RECURSE }>(ptr::without_provenance_mut(1));
-    true
 }
 
-#[inline]
-fn mi_recurse_enter() -> bool {
-    // A lazy cold slot is created on first use, which is too early while the
-    // process is still loading.
-    if pal::TLS_LAZY_COLD_SLOTS && _mi_preloading() {
-        return false;
+impl Drop for RecurseGuard {
+    fn drop(&mut self) {
+        pal::tls_set::<{ ThreadSlot::RECURSE }>(ptr::null_mut());
     }
-    mi_recurse_enter_prim()
-}
-
-#[inline(never)]
-fn mi_recurse_exit_prim() {
-    pal::tls_set::<{ ThreadSlot::RECURSE }>(ptr::null_mut());
-}
-
-#[inline]
-fn mi_recurse_exit() {
-    if pal::TLS_LAZY_COLD_SLOTS && _mi_preloading() {
-        return;
-    }
-    mi_recurse_exit_prim();
 }
 
 /// Writes `prefix`, if any, and `message` as one diagnostic message.
-///
-/// # Safety
-/// `prefix` must be null or a nul-terminated string, and `message` a
-/// nul-terminated string.
 #[inline(never)]
-pub(crate) unsafe fn _mi_fputs(prefix: *const c_char, message: *const c_char) {
-    if !mi_recurse_enter() {
+pub(crate) fn _mi_fputs(prefix: Option<&str>, message: &str) {
+    let Some(_guard) = RecurseGuard::try_enter() else {
         return;
+    };
+    if let Some(prefix) = prefix {
+        mi_out(prefix.as_bytes());
     }
-    unsafe {
-        if !prefix.is_null() {
-            mi_out(prefix);
-        }
-        mi_out(message);
-    }
-    mi_recurse_exit();
+    mi_out(message.as_bytes());
 }
 
 fn _mi_fprintf(args: fmt::Arguments<'_>) {
-    let mut text = [0 as c_char; 1024];
-    mi_vsnprintf_args(&mut text, args);
-    // SAFETY: `mi_vsnprintf_args` nul-terminated `text`.
-    unsafe { _mi_fputs(ptr::null(), text.as_ptr()) };
+    let text = StackStr::<1024>::format(args);
+    _mi_fputs(None, text.as_str());
 }
 
-fn mi_vfprintf(prefix: *const c_char, args: fmt::Arguments<'_>) {
-    let mut text = [0 as c_char; 1024];
-    if !mi_recurse_enter() {
-        return;
-    }
-    mi_vsnprintf_args(&mut text, args);
-    mi_recurse_exit();
-    // SAFETY: `mi_vsnprintf_args` nul-terminated `text`.
-    unsafe { _mi_fputs(prefix, text.as_ptr()) };
+fn mi_vfprintf(prefix: &str, args: fmt::Arguments<'_>) {
+    let text = {
+        let Some(_guard) = RecurseGuard::try_enter() else {
+            return;
+        };
+        StackStr::<1024>::format(args)
+    };
+    _mi_fputs(Some(prefix), text.as_str());
 }
 
 /// Calls `f` with `prefix`, extended by the thread id when not on the main thread.
-fn with_thread_prefix(prefix: &CStr, f: impl FnOnce(*const c_char)) {
-    if !_mi_is_main_thread()
-        && let Ok(prefix_str) = prefix.to_str()
-        && prefix_str.len() <= 32
-    {
-        let mut tprefix = [0 as c_char; 64];
-        mi_vsnprintf_args(
-            &mut tprefix,
-            format_args!("{prefix_str}thread 0x{:x}: ", _mi_thread_id() as usize),
-        );
-        f(tprefix.as_ptr());
+fn with_thread_prefix(prefix: &str, f: impl FnOnce(&str)) {
+    if !_mi_is_main_thread() && prefix.len() <= 32 {
+        let tprefix =
+            StackStr::<64>::format(format_args!("{prefix}thread 0x{:x}: ", _mi_thread_id()));
+        f(tprefix.as_str());
         return;
     }
-    f(prefix.as_ptr());
+    f(prefix);
 }
 
-fn mi_vfprintf_thread(prefix: &CStr, args: fmt::Arguments<'_>) {
+fn mi_vfprintf_thread(prefix: &str, args: fmt::Arguments<'_>) {
     with_thread_prefix(prefix, |prefix| mi_vfprintf(prefix, args));
 }
 
@@ -211,7 +177,7 @@ pub(crate) fn _mi_verbose_message(args: fmt::Arguments<'_>) {
     if !option_is_enabled(mi_option_t::mi_option_verbose) {
         return;
     }
-    mi_vfprintf(c"mimalloc: ".as_ptr(), args);
+    mi_vfprintf("mimalloc: ", args);
 }
 
 /// Error/warning throttle: always show when verbose, otherwise only when
@@ -232,7 +198,7 @@ fn mi_show_error_message(args: fmt::Arguments<'_>) {
     if !mi_should_show(&mi_max_error_count, &error_count) {
         return;
     }
-    mi_vfprintf_thread(c"mimalloc: error: ", args);
+    mi_vfprintf_thread("mimalloc: error: ", args);
 }
 
 #[inline(never)]
@@ -240,7 +206,7 @@ pub(crate) fn _mi_warning_message_fmt(args: fmt::Arguments<'_>) {
     if !mi_should_show(&mi_max_warning_count, &warning_count) {
         return;
     }
-    mi_vfprintf_thread(c"mimalloc: warning: ", args);
+    mi_vfprintf_thread("mimalloc: warning: ", args);
 }
 
 #[inline(never)]
@@ -330,17 +296,11 @@ pub(super) unsafe fn mi_assert_fail(
     };
     // Write the failure straight to the platform's diagnostic output first:
     // the registered output path below may itself be what is broken.
-    let mut buf = [0 as c_char; 512];
-    let written = mi_vsnprintf_args(
-        &mut buf,
-        format_args!(
-            "mimalloc PANIC or ASSERT FAILED: at {}:{}, {}\n  assertion: {}\n",
-            fname, line, func, assertion
-        ),
-    ) as usize;
-    // SAFETY: `mi_vsnprintf_args` wrote `written` initialized bytes into `buf`.
-    let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), written) };
-    pal::write_stderr(bytes);
+    let msg = StackStr::<512>::format(format_args!(
+        "mimalloc PANIC or ASSERT FAILED: at {}:{}, {}\n  assertion: {}\n",
+        fname, line, func, assertion
+    ));
+    pal::write_stderr(msg.as_bytes());
     _mi_fprintf(
         format_args!(
             "mimalloc: assertion failed: at \"{}\":{}, {}\n  assertion: \"{}\"\n",

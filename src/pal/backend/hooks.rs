@@ -911,7 +911,7 @@ pub mod api {
         let theap = tls::word(tls::EXIT_HEAP).cast::<crate::types::mi_theap_t>();
         if !theap.is_null() {
             // SAFETY: `theap` is the heap this thread armed, still live.
-            unsafe { crate::internal::_mi_thread_done(theap) };
+            unsafe { crate::allocator::init::_mi_thread_done(theap) };
         }
         tls::clear();
     }

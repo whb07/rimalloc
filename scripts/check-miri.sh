@@ -52,10 +52,10 @@ else
     allocator::init::tls::tests::
     allocator::os::tests::prop_good_alloc_size_is_always_multiple_of_page_size
     allocator::page_map::tests::
+    internal::bitmap::tests::
     pal::tests::
     types::arena::
     types::atomic::
-    types::callbacks::
     types::freelist::
     types::freelist_wrappers::
     types::layout::

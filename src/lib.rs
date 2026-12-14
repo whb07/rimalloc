@@ -403,8 +403,6 @@ pub mod __bench {
     }
 }
 
-pub(crate) use internal::{atomic, bitmap, bits, random};
-pub(crate) use allocator::os;
 pub(crate) use types as core_types;
 
 pub use safe::{AllocError, Config, Heap, Rimalloc, Stats};

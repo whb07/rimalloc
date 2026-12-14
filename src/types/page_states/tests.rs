@@ -45,7 +45,7 @@ fn active_available_and_pop_free_block_update_page_state() {
             feature = "track-asan"
         ))]
         ptr::addr_of_mut!((*raw).keys).write([0, 0]);
-        crate::internal::mi_block_set_next(raw, ptr::addr_of_mut!(block), ptr::null());
+        crate::types::freelist_wrappers::mi_block_set_next(raw, ptr::addr_of_mut!(block), ptr::null());
 
         let active = ActivePage::new_unchecked(PagePtr::new_unchecked(raw));
         let available = active
@@ -88,7 +88,7 @@ fn owner_push_free_block_updates_free_list_zero_flag_and_used_count() {
         assert_eq!((*raw).used, 0);
         assert_eq!((*raw).free, block_ptr.as_ptr());
         assert!(!(*raw).free_is_zero);
-        assert!(crate::internal::mi_block_next(raw, block_ptr.as_ptr()).is_null());
+        assert!(crate::types::freelist_wrappers::mi_block_next(raw, block_ptr.as_ptr()).is_null());
     }
 }
 

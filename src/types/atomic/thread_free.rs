@@ -6,11 +6,12 @@
 
 use core::sync::atomic::Ordering;
 
-use super::{AtomicUsizeField, BlockPtr};
+use super::{AtomicPtrField, BlockPtr};
 use crate::core_types::{
     BatchValidationError, LocalPage, OwnedAbandonedPage, RemoteFreeBatch, ThreadFreeOwner,
     ThreadFreeWord,
 };
+use crate::types::mi_block_t;
 
 #[must_use = "remote push outcomes must be consumed to preserve publication ownership"]
 pub(crate) enum RemotePushResult {
@@ -63,11 +64,11 @@ impl PublishedRemoteHead {
     ) -> (PublishedRemoteHead, Option<DetachedRemoteList>) {
         let page_raw = page.page().as_ptr();
         let head_raw = self.0.as_ptr();
-        let next = unsafe { crate::internal::mi_block_next(page_raw, head_raw) };
+        let next = unsafe { crate::types::freelist_wrappers::mi_block_next(page_raw, head_raw) };
         if next.is_null() {
             return (self, None);
         }
-        unsafe { crate::internal::mi_block_set_next(page_raw, head_raw, core::ptr::null_mut()) };
+        unsafe { crate::types::freelist_wrappers::mi_block_set_next(page_raw, head_raw, core::ptr::null_mut()) };
         let tail = unsafe { BlockPtr::new_unchecked(next) };
         (self, Some(DetachedRemoteList(Some(tail))))
     }
@@ -126,16 +127,16 @@ impl DetachedRemoteList {
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
-pub(crate) struct AtomicThreadFree(AtomicUsizeField);
+pub(crate) struct AtomicThreadFree(AtomicPtrField<mi_block_t>);
 
 impl AtomicThreadFree {
     #[inline(always)]
-    pub(crate) fn from_field(field: AtomicUsizeField) -> Self {
+    pub(crate) fn from_field(field: AtomicPtrField<mi_block_t>) -> Self {
         Self(field)
     }
 
     #[inline(always)]
-    fn field(self) -> AtomicUsizeField {
+    fn field(self) -> AtomicPtrField<mi_block_t> {
         self.0
     }
 
@@ -237,14 +238,31 @@ impl AtomicThreadFree {
     }
 
     /// Claim ownership of the page's thread-free list by setting the owned bit
-    /// (bit 0 of `xthread_free`). Returns `true` if the bit was previously clear
-    /// (i.e. this thread successfully claimed ownership).
+    /// (bit 0 of `xthread_free`) while preserving any published head's pointer
+    /// provenance. Returns `true` if the bit was previously clear (i.e. this
+    /// thread successfully claimed ownership).
     ///
     /// # Safety
     /// `self` must point to a valid page's `xthread_free` field.
     #[inline]
     pub(crate) unsafe fn claim_acq_rel(self) -> bool {
-        let old = unsafe { self.field().fetch_or(1, Ordering::AcqRel) };
-        (old & 1) == 0
+        let mut raw_old = unsafe { self.field().load(Ordering::Relaxed) };
+        loop {
+            let old = ThreadFreeWord::from_raw(raw_old);
+            if old.is_owned() {
+                return false;
+            }
+            let new = old.with_owner(ThreadFreeOwner::Owned);
+            if unsafe {
+                self.field().compare_exchange_weak(
+                    &mut raw_old,
+                    new.raw(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+            } {
+                return true;
+            }
+        }
     }
 }

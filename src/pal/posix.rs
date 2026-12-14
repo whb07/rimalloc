@@ -356,7 +356,7 @@ static THREAD_EXIT_KEY: AtomicU64 = AtomicU64::new(PTHREAD_KEY_INVALID);
 
 unsafe extern "C" fn thread_exit_destructor(value: *mut c_void) {
     if !value.is_null() {
-        unsafe { crate::internal::_mi_thread_done(value.cast::<mi_theap_t>()) };
+        unsafe { crate::allocator::init::_mi_thread_done(value.cast::<mi_theap_t>()) };
     }
 }
 

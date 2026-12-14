@@ -1,13 +1,25 @@
 use super::*;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use core::ptr;
 
 #[test]
-fn os_memid_round_trips_through_view() {
+fn memid_layout_and_zeroed_representation() {
+    assert_eq!(core::mem::size_of::<MemId>(), 24);
+    assert_eq!(core::mem::align_of::<MemId>(), 8);
+    // SAFETY: `MemId` is `#[repr(u8)]` with `None = 0`, so all-zero bytes
+    // form a valid `MemId::None`.
+    let zeroed: MemId = unsafe { MaybeUninit::zeroed().assume_init() };
+    assert_eq!(zeroed, MemId::None);
+    assert!(!zeroed.is_pinned());
+    assert!(!zeroed.initially_committed());
+    assert!(!zeroed.initially_zero());
+}
+
+#[test]
+fn os_memid_round_trips_flags_and_fields() {
     let mut byte = 0u8;
     let base = unsafe { OsMemPtr::new_unchecked((&mut byte as *mut u8).cast::<c_void>()) };
-    let normal = MemId::<OsMem>::os(
+    let normal = MemId::os(
         Some(base),
         ReservedBytes::new(2048),
         InitiallyCommitted(false),
@@ -15,21 +27,22 @@ fn os_memid_round_trips_through_view() {
         Pinned(false),
     );
 
-    let MemIdView::Os(view) = MemId::<AnyMem>::view(normal.into_raw()) else {
-        panic!("expected normal OS memid view");
-    };
+    let view = normal.as_os().expect("expected OS memid");
     assert_eq!(view.base.map(OsMemPtr::as_ptr), Some(base.as_ptr()));
     assert_eq!(view.size.get(), 2048);
     assert!(!view.initially_committed.0);
     assert!(view.initially_zero.0);
     assert!(!view.pinned.0);
+    assert!(!normal.initially_committed());
+    assert!(normal.initially_zero());
+    assert!(!normal.is_pinned());
 }
 
 #[test]
-fn external_and_meta_memids_round_trip_through_view() {
+fn external_and_meta_memids_round_trip() {
     let mut byte = 0u8;
     let base = unsafe { OsMemPtr::new_unchecked((&mut byte as *mut u8).cast::<c_void>()) };
-    let external = MemId::<ExternalMem>::external(
+    let external = MemId::external(
         Some(base),
         ReservedBytes::new(8192),
         InitiallyCommitted(false),
@@ -37,26 +50,36 @@ fn external_and_meta_memids_round_trip_through_view() {
         Pinned(false),
     );
 
-    let MemIdView::External(view) = MemId::<AnyMem>::view(external.into_raw()) else {
-        panic!("expected external memid view");
+    let MemId::External {
+        base: ext_base,
+        size,
+        ..
+    } = external
+    else {
+        panic!("expected external memid");
     };
-    assert_eq!(view.base.map(OsMemPtr::as_ptr), Some(base.as_ptr()));
-    assert_eq!(view.size.get(), 8192);
+    assert_eq!(ext_base.map(OsMemPtr::as_ptr), Some(base.as_ptr()));
+    assert_eq!(size.get(), 8192);
 
     let mut meta_byte = 0u8;
     let meta_page = NonNull::new((&mut meta_byte as *mut u8).cast::<c_void>()).unwrap();
-    let meta = MemId::<MetaMem>::meta(
-        meta_page,
-        BlockIndex(7),
-        core::num::NonZeroU32::new(3).unwrap(),
-    );
+    let meta = MemId::meta(meta_page, BlockIndex(7), NonZeroU32::new(3).unwrap());
 
-    let MemIdView::Meta(view) = MemId::<AnyMem>::view(meta.into_raw()) else {
-        panic!("expected meta memid view");
+    let MemId::Meta {
+        meta_page: got_page,
+        block_index,
+        block_count,
+        ..
+    } = meta
+    else {
+        panic!("expected meta memid");
     };
-    assert_eq!(view.meta_page, meta_page);
-    assert_eq!(view.block_index.0, 7);
-    assert_eq!(view.block_count.get(), 3);
+    assert_eq!(got_page, meta_page);
+    assert_eq!(block_index.0, 7);
+    assert_eq!(block_count.get(), 3);
+    assert!(meta.is_pinned());
+    assert!(meta.initially_committed());
+    assert!(meta.initially_zero());
 }
 
 #[test]
@@ -65,7 +88,7 @@ fn arena_memid_round_trips_slice_metadata() {
     let arena_ptr = unsafe { ArenaPtr::new_unchecked(arena.as_mut_ptr()) };
     unsafe { (*arena_ptr.as_ptr()).slice_count = 32 }
     let range = SliceRange::new(11, 5, unsafe { arena_ptr.slice_count() }).unwrap();
-    let memid = MemId::<ArenaMem>::arena(
+    let memid = MemId::arena(
         arena_ptr,
         range,
         InitiallyCommitted(true),
@@ -73,91 +96,11 @@ fn arena_memid_round_trips_slice_metadata() {
         Pinned(true),
     );
 
-    let MemIdView::Arena(view) = MemId::<AnyMem>::view(memid.into_raw()) else {
-        panic!("expected arena memid view");
-    };
+    let view = memid.as_arena().expect("expected arena memid");
     assert_eq!(view.arena().as_ptr(), arena_ptr.as_ptr());
     assert_eq!(view.range().start_usize(), 11);
     assert_eq!(view.range().count_usize(), 5);
-}
-
-#[test]
-fn memid_view_returns_unknown_for_null_meta_or_arena_union_pointers() {
-    let null_meta = crate::internal::memid::mi_memid_t {
-        mem: crate::internal::memid::mi_memid_mem_t {
-            meta: crate::internal::memid::mi_memid_meta_info_t {
-                meta_page: ptr::null_mut(),
-                block_index: 0,
-                block_count: 1,
-            },
-        },
-        is_pinned: true,
-        initially_committed: true,
-        initially_zero: true,
-        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_META,
-    };
-    let MemIdView::Unknown(code) = MemId::<AnyMem>::view(null_meta) else {
-        panic!("expected unknown view for null meta page");
-    };
-    assert_eq!(code, MemKindCode::META);
-
-    let null_arena = crate::internal::memid::mi_memid_t {
-        mem: crate::internal::memid::mi_memid_mem_t {
-            arena: crate::internal::memid::mi_memid_arena_info_t {
-                arena: ptr::null_mut(),
-                slice_index: 0,
-                slice_count: 1,
-            },
-        },
-        is_pinned: false,
-        initially_committed: false,
-        initially_zero: false,
-        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA,
-    };
-    let MemIdView::Unknown(code) = MemId::<AnyMem>::view(null_arena) else {
-        panic!("expected unknown view for null arena pointer");
-    };
-    assert_eq!(code, MemKindCode::ARENA);
-}
-
-#[test]
-fn memid_view_returns_unknown_for_invalid_arena_slice_range() {
-    let mut arena = MaybeUninit::<crate::types::mi_arena_t>::zeroed();
-    let arena = arena.as_mut_ptr();
-
-    let zero_count = crate::internal::memid::mi_memid_t {
-        mem: crate::internal::memid::mi_memid_mem_t {
-            arena: crate::internal::memid::mi_memid_arena_info_t {
-                arena,
-                slice_index: 0,
-                slice_count: 0,
-            },
-        },
-        is_pinned: false,
-        initially_committed: false,
-        initially_zero: false,
-        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA,
-    };
-    let MemIdView::Unknown(code) = MemId::<AnyMem>::view(zero_count) else {
-        panic!("expected unknown view for zero arena slice count");
-    };
-    assert_eq!(code, MemKindCode::ARENA);
-
-    let overflow = crate::internal::memid::mi_memid_t {
-        mem: crate::internal::memid::mi_memid_mem_t {
-            arena: crate::internal::memid::mi_memid_arena_info_t {
-                arena,
-                slice_index: u32::MAX,
-                slice_count: 1,
-            },
-        },
-        is_pinned: false,
-        initially_committed: false,
-        initially_zero: false,
-        memkind: crate::internal::memid::mi_memkind_t::MI_MEM_ARENA,
-    };
-    let MemIdView::Unknown(code) = MemId::<AnyMem>::view(overflow) else {
-        panic!("expected unknown view for overflowing arena slice range");
-    };
-    assert_eq!(code, MemKindCode::ARENA);
+    assert!(memid.is_pinned());
+    assert!(memid.initially_committed());
+    assert!(!memid.initially_zero());
 }

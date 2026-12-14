@@ -65,11 +65,7 @@ impl PageArenaMembership {
         crate::internal::mi_assert_internal!(unsafe { mi_page_is_owned(page_raw) });
         // SAFETY: the caller stabilizes this live page's initialized MemId for
         // the complete membership lookup.
-        let crate::types::MemIdView::Arena(arena_mem) =
-            crate::types::MemId::view(unsafe { (*page_raw).memid })
-        else {
-            return None;
-        };
+        let arena_mem = (unsafe { (*page_raw).memid.as_arena() })?;
         let arena = arena_mem.arena();
         // SAFETY: the caller stabilizes the page's live initialized heap field;
         // the decoded arena belongs to that heap's subproc and stays registered.
@@ -83,7 +79,8 @@ impl PageArenaMembership {
         let range = arena_mem.range();
         // SAFETY: the non-null table and its published bitmap remain live; the
         // decoded typed range supplies its checked in-table start bit.
-        if !unsafe { mi_bitmap_is_setN((*arena_pages.as_ptr()).pages, range.start_usize(), 1) } {
+        if !unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }.is_set(range.start_usize())
+        {
             return None;
         }
         Some(Self {
@@ -124,15 +121,15 @@ pub(super) unsafe fn mi_heap_has_page(heap: BorrowedHeap, arena: ArenaPtr, page:
         .cast::<mi_arena_pages_t>();
     // SAFETY: the caller keeps this live page's initialized MemId stable for
     // the arena identity and slice-start membership checks.
-    match crate::types::MemId::view(unsafe { (*page).memid }) {
-        crate::types::MemIdView::Arena(a) => {
+    match unsafe { (*page).memid.as_arena() } {
+        Some(a) => {
             a.arena().as_ptr() == arena
                 && !arena_pages.is_null()
                 // SAFETY: the acquire-loaded non-null table and its bitmap stay
                 // live, and the typed arena range supplies an in-table start bit.
-                && unsafe { mi_bitmap_is_setN((*arena_pages).pages, a.range().start_usize(), 1) }
+                && unsafe { Bitmap::from_raw((*arena_pages).pages) }.is_set(a.range().start_usize())
         }
-        _ => false,
+        None => false,
     }
 }
 
@@ -230,7 +227,7 @@ mod tests {
 
     #[test]
     fn page_arena_membership_rejects_invalid_states_and_preserves_exact_range() {
-        let mut bitmap = crate::bitmap::TestBitmap::<1>::zeroed();
+        let mut bitmap = crate::internal::bitmap::TestBitmap::<1>::zeroed();
         let mut arena_pages = MaybeUninit::<mi_arena_pages_t>::zeroed();
         let mut arena = MaybeUninit::<mi_arena_t>::zeroed();
         let mut heap = MaybeUninit::<mi_heap_t>::zeroed();
@@ -245,21 +242,20 @@ mod tests {
             let heap_raw = heap.as_mut_ptr();
             let page_raw = page.as_mut_ptr();
 
-            mi_bitmap_init(bitmap_raw, 16, true);
+            Bitmap::init_in_place(bitmap_raw, 16, true);
             ptr::addr_of_mut!((*arena_pages_raw).pages).write(bitmap_raw);
             (*arena_raw).arena_idx = 0;
             (*arena_raw).slice_count = 16;
             let arena_ptr = ArenaPtr::new_unchecked(arena_raw);
             let range =
                 crate::types::SliceRange::new(5, 2, arena_ptr.slice_count()).unwrap();
-            let arena_memid = crate::types::MemId::<crate::types::ArenaMem>::arena(
+            let arena_memid = crate::types::MemId::arena(
                 arena_ptr,
                 range,
                 crate::types::InitiallyCommitted(false),
                 crate::types::InitiallyZero(false),
                 crate::types::Pinned(false),
-            )
-            .into_raw();
+            );
             ptr::addr_of_mut!((*page_raw).xthread_free).write(
                 crate::types::ThreadFreeWord::from_parts(
                     None,
@@ -271,7 +267,7 @@ mod tests {
             let page_ptr = PagePtr::new_unchecked(page_raw);
 
             ptr::addr_of_mut!((*page_ptr.as_ptr()).memid)
-                .write(crate::internal::memid::_mi_memid_none());
+                .write(crate::types::MemId::none());
             assert!(PageArenaMembership::from_page(page_ptr).is_none());
 
             ptr::addr_of_mut!((*page_ptr.as_ptr()).memid).write(arena_memid);
@@ -281,7 +277,7 @@ mod tests {
                 .store(arena_pages_raw.cast(), Ordering::Release);
             assert!(PageArenaMembership::from_page(page_ptr).is_none());
 
-            assert!(mi_bitmap_set(bitmap_raw, 5));
+            assert!(Bitmap::from_raw(bitmap_raw).set_bit(5));
             let membership = PageArenaMembership::from_page(page_ptr)
                 .expect("set start bit establishes exact membership");
             assert_eq!(membership.arena().as_ptr(), arena_raw);

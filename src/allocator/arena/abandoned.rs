@@ -105,14 +105,12 @@ pub(super) unsafe fn mi_abandoned_page_unown(
 /// `arena` must be aligned live initialized arena metadata with stable slice
 /// count, page-metadata mode, and backing covering `slice_index`. That slice
 /// must start a live abandoned page with a valid atomic thread-free field.
-/// `keep_abandoned` remains exclusively borrowed for the result write.
 /// Concurrent page destruction or metadata relocation is excluded; competing
 /// claims may occur only through the atomic ownership protocol.
 pub(super) unsafe fn mi_arena_try_claim_abandoned_at(
     slice_index: SliceIndex,
     arena: *mut mi_arena_t,
-    keep_abandoned: &mut bool,
-) -> bool {
+) -> ClaimDecision {
     let slice_index = slice_index.get();
     crate::internal::mi_assert_internal!(
         // SAFETY: the caller keeps the live arena's initialized slice count
@@ -138,31 +136,10 @@ pub(super) unsafe fn mi_arena_try_claim_abandoned_at(
     // abandoned, with atomic ownership available for a competing claim.
     let abandoned = unsafe { crate::allocator::raw_bridge::assume_abandoned_page(page_ptr) };
     if abandoned.try_claim_ownership().is_err() {
-        *keep_abandoned = true;
-        false
+        ClaimDecision::DeclineAndRestore
     } else {
-        *keep_abandoned = false;
-        true
+        ClaimDecision::Claimed
     }
-}
-
-/// # Safety
-/// `arena` must satisfy `mi_arena_try_claim_abandoned_at`; the raw index must be
-/// within its initialized slice count and identify an abandoned page start.
-/// `keep_abandoned` must be non-null, aligned, and uniquely writable for one
-/// bool. A true return transfers an unreleased page claim to the scanner, which
-/// must complete the corresponding reclaim/unown protocol.
-pub(super) unsafe extern "C" fn mi_arena_try_claim_abandoned(
-    slice_index: usize,
-    arena: *mut mi_arena_t,
-    keep_abandoned: *mut bool,
-) -> bool {
-    // SAFETY: the callback contract guarantees a non-null aligned uniquely
-    // writable bool for this invocation; the reference does not escape.
-    let keep_abandoned = unsafe { &mut *keep_abandoned };
-    // SAFETY: the callback contract supplies the in-range raw index, live arena
-    // backing, writable result flag, and atomic abandoned-claim protocol.
-    unsafe { mi_arena_try_claim_abandoned_at(SliceIndex::new(slice_index), arena, keep_abandoned) }
 }
 
 /// # Safety
@@ -304,7 +281,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
     // SAFETY: stable live page geometry provides a valid start address in the
     // page-map domain and must resolve back to this exact metadata.
     crate::internal::mi_assert_internal!(
-        unsafe { crate::internal::_mi_ptr_page(mi_page_start(page_raw).cast()) } == page_raw
+        unsafe { crate::allocator::page_map::_mi_ptr_page(mi_page_start(page_raw).cast()) } == page_raw
     );
     // SAFETY: OwnedAbandonedPage proves the live atomic owner claim remains set.
     crate::internal::mi_assert_internal!(unsafe { mi_page_is_owned(page_raw) });
@@ -367,11 +344,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         // SAFETY: the validated membership range indexes the live arena free
         // bbitmap, which remains stable and must still mark these slices in use.
         crate::internal::mi_assert_internal!(unsafe {
-            mi_bbitmap_is_clearN(
-                (*arena).slices_free,
-                slice_index,
-                slice_count,
-            )
+            BinnedBitmap::from_raw((*arena).slices_free).all_clear(slice_index, slice_count)
         });
         // SAFETY: claimed ownership stabilizes this page's initialized committed
         // byte count for comparison with arena commitment publication.
@@ -381,21 +354,13 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
                 // SAFETY: the validated live arena committed bitmap covers this
                 // exact membership range and remains readable during claim.
                 || unsafe {
-                    mi_bitmap_is_setN(
-                        (*arena).slices_committed,
-                        slice_index,
-                        slice_count,
-                    )
+                    Bitmap::from_raw((*arena).slices_committed).all_set(slice_index, slice_count)
                 }
         );
         // SAFETY: the validated live arena dirty bitmap covers this exact
         // membership range and remains readable during publication.
         crate::internal::mi_assert_internal!(unsafe {
-            mi_bitmap_is_setN(
-                (*arena).slices_dirty,
-                slice_index,
-                slice_count,
-            )
+            Bitmap::from_raw((*arena).slices_dirty).all_set(slice_index, slice_count)
         });
 
         // SAFETY: the owned page keeps its aligned atomic thread-id field live;
@@ -407,8 +372,9 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         // SAFETY: validated membership supplies the live per-bin bitmap and
         // in-range start bit; this transition owns its clear-to-set publication.
         let was_clear =
-            unsafe { mi_bitmap_set((*arena_pages).pages_abandoned[bin.as_usize()], slice_index) };
-        crate::internal::MI_UNUSED(&was_clear);
+            unsafe { Bitmap::from_raw((*arena_pages).pages_abandoned[bin.as_usize()]) }
+                .set_bit(slice_index);
+        let _ = was_clear;
         crate::internal::mi_assert_internal!(was_clear);
         // SAFETY: heap and checked bin remain live; this atomic field is the
         // matching per-heap mapped-abandoned counter.
@@ -482,7 +448,7 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
     // SAFETY: stable page geometry provides a valid start in the page-map
     // domain and must resolve to this exact live metadata pointer.
     crate::internal::mi_assert_internal!(
-        unsafe { crate::internal::_mi_ptr_page(mi_page_start(page).cast()) } == page
+        unsafe { crate::allocator::page_map::_mi_ptr_page(mi_page_start(page).cast()) } == page
     );
     // SAFETY: OwnedAbandonedPage proves the live atomic owner claim remains set.
     crate::internal::mi_assert_internal!(unsafe { mi_page_is_owned(page) });
@@ -523,11 +489,7 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
         // SAFETY: validated membership indexes the live arena free bbitmap,
         // which must still mark the owned page's slices unavailable.
         crate::internal::mi_assert_internal!(unsafe {
-            mi_bbitmap_is_clearN(
-                (*arena).slices_free,
-                slice_index,
-                slice_count,
-            )
+            BinnedBitmap::from_raw((*arena).slices_free).all_clear(slice_index, slice_count)
         });
         // SAFETY: claimed ownership stabilizes the initialized committed-byte
         // snapshot for comparison with arena commitment publication.
@@ -537,18 +499,13 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
                 // SAFETY: the validated live committed bitmap covers this exact
                 // membership range and remains readable during removal.
                 || unsafe {
-                    mi_bitmap_is_setN(
-                        (*arena).slices_committed,
-                        slice_index,
-                        slice_count,
-                    )
+                    Bitmap::from_raw((*arena).slices_committed).all_set(slice_index, slice_count)
                 }
         );
         // SAFETY: validated membership selects the live per-bin abandoned
         // bitmap and in-range start bit, which this owned transition clears once.
-        unsafe {
-            mi_bitmap_clear_once_set((*arena_pages).pages_abandoned[bin.as_usize()], slice_index)
-        };
+        unsafe { Bitmap::from_raw((*arena_pages).pages_abandoned[bin.as_usize()]) }
+            .clear_once_set(slice_index);
         // SAFETY: the claimed live page's aligned atomic owner field remains
         // stable; clearing mapped state preserves its abandoned ownership.
         unsafe { mi_page_clear_abandoned_mapped(page_ptr) };

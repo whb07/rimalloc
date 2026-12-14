@@ -3,7 +3,8 @@
 //! They do not implement Deref or DerefMut.
 
 use super::atomic::{
-    AtomicPageThreadId, AtomicThreadFree, AtomicThreadHeapRefcount, AtomicUsizeField, MemoryOrder,
+    AtomicPageThreadId, AtomicPtrField, AtomicThreadFree, AtomicThreadHeapRefcount,
+    AtomicUsizeField, MemoryOrder,
 };
 use super::constants::{
     mi_arena_t, mi_block_t, mi_heap_t, mi_page_queue_t, mi_page_t, mi_subproc_t, mi_theap_t,
@@ -19,8 +20,8 @@ use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 use crate::allocator::stats::mi_stats_t;
-use crate::atomic::AllocLock;
-use crate::internal::memid::mi_memid_t;
+use crate::internal::atomic::AllocLock;
+use super::memid::MemId;
 
 macro_rules! define_ptr_wrapper {
     (@base $name:ident, $raw_type:ty, $doc:expr) => {
@@ -360,7 +361,7 @@ impl PagePtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the page allocation live; projecting the
         // properly aligned `xthread_free` field creates only an atomic raw view.
-        AtomicThreadFree::from_field(AtomicUsizeField::from_raw(unsafe {
+        AtomicThreadFree::from_field(AtomicPtrField::from_raw(unsafe {
             ptr::addr_of_mut!((*raw).xthread_free)
         }))
     }
@@ -485,9 +486,9 @@ impl BlockPtr {
         let next = if crate::types::MI_ENCODE_FREELIST != 0 {
             // SAFETY: the caller supplied the owning live page; its stable keys
             // decode this block's initialized encoded link in the same domain.
-            unsafe { link.decode_block(page, page.keys()) }
+            unsafe { link.decode_block(self.as_ptr(), page, page.keys()) }
         } else {
-            BlockPtr::new(link.as_unencoded_raw())
+            BlockPtr::new(link.as_unencoded_raw(self.as_ptr()))
         };
         // SAFETY: decoding copied the link word; the caller's tracking contract
         // now permits returning exactly that live block word to no-access state.
@@ -793,7 +794,7 @@ impl TldPtr {
     /// # Safety
     /// The TLD pointer must refer to thread-local metadata whose memid field is valid.
     #[inline(always)]
-    pub(crate) unsafe fn memid_ptr(self) -> *mut mi_memid_t {
+    pub(crate) unsafe fn memid_ptr(self) -> *mut MemId {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the TLD allocation live and in bounds;
         // projecting its initialized memid field creates only a raw pointer.
@@ -1292,28 +1293,6 @@ impl PageBlockRange {
         // SAFETY: the caller bounds the offset; range construction proved the
         // full interval, alignment, and non-overflowing address arithmetic.
         unsafe { BlockPtr::new_unchecked(block) }
-    }
-}
-
-/// Non-null raw page metadata (read-only view).
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct PageConstPtr(NonNull<mi_page_t>);
-
-impl PageConstPtr {
-    /// # Safety
-    /// `ptr` must be non-null. This constructor does not establish page
-    /// validity, initialization, liveness, ownership, or readable access.
-    #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(ptr: *const mi_page_t) -> Self {
-        // SAFETY: the caller proves only the invariant required by `NonNull`:
-        // `ptr` is non-null. Casting away constness does not grant mutation.
-        Self(unsafe { NonNull::new_unchecked(ptr as *mut mi_page_t) })
-    }
-
-    #[inline(always)]
-    pub(crate) fn as_ptr(self) -> *const mi_page_t {
-        self.0.as_ptr() as *const mi_page_t
     }
 }
 

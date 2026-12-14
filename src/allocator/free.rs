@@ -16,16 +16,16 @@ use crate::allocator::page::{
     mi_page_queue_count_typed,
 };
 use crate::allocator::tracking::{mi_track_free_size, mi_track_mem_defined, mi_track_mem_noaccess};
-use crate::bits::MI_INTPTR_SIZE;
+use crate::types::MI_INTPTR_SIZE;
 use crate::core_types::Errno;
-use crate::internal::{
-    __mi_stat_counter_increase, __mi_stat_decrease, _mi_memset_aligned, _mi_os_page_size_typed, _mi_ptr_page, _mi_safe_ptr_page_registered, MI_DEBUG, MI_GUARDED,
-    MI_LARGE_MAX_OBJ_SIZE, MI_MiB, MI_SECURE, MI_TRACK_ENABLED, mi_block_next, mi_block_nextx,
-    mi_block_ptr_is_guarded, mi_block_set_next_typed, mi_is_in_same_page, mi_page_all_free,
-    mi_page_block_size, mi_page_has_interior_pointers, mi_page_is_abandoned_mapped,
-    mi_page_is_full, mi_page_is_mostly_used, mi_page_is_owned, mi_page_is_singleton, mi_page_keys,
-    mi_page_queue, mi_page_start, mi_page_thread_free, mi_page_usable_block_size,
-    mi_theap_is_initialized};
+use crate::allocator::os::_mi_os_page_size_typed;
+use crate::allocator::page::{mi_block_ptr_is_guarded, mi_page_all_free, mi_page_block_size, mi_page_has_interior_pointers, mi_page_is_abandoned_mapped, mi_page_is_full, mi_page_is_mostly_used, mi_page_is_owned, mi_page_is_singleton, mi_page_queue, mi_page_start, mi_page_thread_free, mi_page_usable_block_size};
+use crate::allocator::page_map::{_mi_ptr_page, _mi_safe_ptr_page_registered};
+use crate::allocator::stats::{__mi_stat_counter_increase, __mi_stat_decrease};
+use crate::allocator::thread_heap::mi_theap_is_initialized;
+use crate::internal::{MI_DEBUG, MI_GUARDED, MI_SECURE, MI_TRACK_ENABLED};
+use crate::types::{MI_LARGE_MAX_OBJ_SIZE, MI_MiB};
+use crate::types::freelist_wrappers::{mi_block_next, mi_block_nextx, mi_block_set_next_typed, mi_is_in_same_page, mi_page_keys};
 use crate::pal;
 use crate::allocator::init::{_mi_page_associated_theap_peek, _mi_theap_default, _mi_thread_is_initialized};
 use crate::types::{
@@ -503,7 +503,7 @@ pub(crate) unsafe fn mi_free_block_local(
     if MI_DEBUG > 0 && MI_TRACK_ENABLED == 0 && !was_guarded {
         let block_size = unsafe { mi_page_block_size(page) };
         unsafe {
-            _mi_memset_aligned(block.cast::<c_void>(), MI_DEBUG_FREED as i32, block_size);
+            crate::pal::memset_fast(block.cast::<u8>(), MI_DEBUG_FREED, block_size);
         }
     }
 
@@ -567,7 +567,7 @@ pub(crate) unsafe fn mi_free_block_mt(
     if MI_DEBUG > 0 && MI_TRACK_ENABLED == 0 && !was_guarded {
         let dbgsize = usable.min(MI_MiB);
         unsafe {
-            _mi_memset_aligned(block.cast::<c_void>(), MI_DEBUG_FREED as i32, dbgsize);
+            crate::pal::memset_fast(block.cast::<u8>(), MI_DEBUG_FREED, dbgsize);
         }
     }
 
@@ -636,11 +636,11 @@ unsafe fn mi_block_unguard(
     let bsize = unsafe { mi_page_block_size(page_raw) };
     let psize = _mi_os_page_size_typed().get();
     crate::internal::mi_assert_internal!(bsize > psize);
-    crate::internal::mi_assert_internal!(unsafe { !(*page_raw).memid.is_pinned });
+    crate::internal::mi_assert_internal!(unsafe { !(*page_raw).memid.is_pinned() });
 
     let gpage = unsafe { block_raw.cast::<u8>().add(bsize - psize).cast::<c_void>() };
     crate::internal::mi_assert_internal!((gpage as usize).is_multiple_of(psize));
-    unsafe { crate::os::_mi_os_unprotect(gpage, psize) };
+    unsafe { crate::allocator::os::_mi_os_unprotect(gpage, psize) };
 }
 
 /// # Safety
@@ -1281,7 +1281,7 @@ pub(crate) unsafe fn mi_route_usable_size_typed(
         // Use `_mi_checked_ptr_page` so uninitialized page maps or dangling
         // ZST pointers return `0` safely rather than dereferencing a null
         // page-map/submap slot.
-        let page = unsafe { crate::internal::_mi_checked_ptr_page(p) };
+        let page = unsafe { crate::allocator::page_map::_mi_checked_ptr_page(p) };
         if page.is_null() {
             return crate::core_types::UsableSize::new(0);
         }

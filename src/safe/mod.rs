@@ -1333,7 +1333,7 @@ mod tests {
                 unsafe { Rimalloc.deallocate(block.cast(), over_os) };
             }
             unsafe {
-                let mut memid = crate::internal::memid::_mi_memid_none();
+                let mut memid = crate::types::MemId::none();
                 let off_p = crate::allocator::os::_mi_os_alloc_aligned_at_offset(
                     256 * 1024,
                     128 * 1024,

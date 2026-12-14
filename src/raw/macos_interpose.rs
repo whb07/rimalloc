@@ -132,14 +132,14 @@ pub unsafe extern "C" fn __rimalloc_macos_process_init() {
 /// prepare handlers so allocator locks cannot invert with `libobjc`/`dyld`.
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_fork_prepare() {
-    crate::atomic::_mi_fork_prepare();
+    crate::internal::atomic::_mi_fork_prepare();
 }
 
 /// Reopens allocator locks in libmalloc's `_malloc_fork_parent` and
 /// `_malloc_fork_child` callbacks (`force_unlock` and `reinit_lock`).
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_fork_reopen() {
-    crate::atomic::_mi_fork_reopen();
+    crate::internal::atomic::_mi_fork_reopen();
 }
 
 #[cfg(target_vendor = "apple")]

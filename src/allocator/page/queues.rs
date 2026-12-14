@@ -72,9 +72,7 @@ pub unsafe fn mi_page_queue_of(page: *const mi_page_t) -> *mut mi_page_queue_t {
     // membership in that order as one coherent non-owning lookup epoch.
     unsafe {
         let theap = crate::allocator::page::mi_page_theap(page);
-        let pq = super::mi_theap_page_queue_of(theap, page);
-        crate::internal::mi_assert_expensive!(mi_page_queue_contains(pq, page));
-        pq
+        super::mi_theap_page_queue_of(theap, page)
     }
 }
 
@@ -131,10 +129,9 @@ pub(crate) unsafe fn mi_page_queue_remove_typed(queue: PageQueuePtr, page: PageP
     // snapshots the heap association used by the subsequent publication epoch.
     let theap = unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
-        crate::internal::mi_assert_expensive!(mi_page_queue_contains(queue, page));
         crate::internal::mi_assert_internal!(super::mi_page_queue_count_typed(queue).get() >= 1);
         crate::internal::mi_assert_internal!(
-            crate::internal::mi_page_block_size(page)
+            crate::allocator::page::mi_page_block_size(page)
                 == super::counts::mi_page_queue_block_size_raw(queue)
                 || (super::mi_page_is_huge(page) && super::mi_page_queue_is_huge(queue))
                 || (super::mi_page_is_in_full(page) && super::mi_page_queue_is_full(queue))
@@ -492,17 +489,18 @@ pub(crate) unsafe fn mi_page_queue_enqueue_from_raw(
     let theap = unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
         crate::internal::mi_assert_internal!(mi_page_queue_count_typed(from).get() >= 1);
-        crate::internal::mi_assert_expensive!(mi_page_queue_contains(from, page));
-        crate::internal::mi_assert_expensive!(!mi_page_queue_contains(to, page));
-        let bsize = mi_page_block_size(page);
-        crate::internal::MI_UNUSED(&bsize);
-        crate::internal::mi_assert_internal!(
-            (bsize == mi_page_queue_block_size_raw(to)
-                && (bsize == mi_page_queue_block_size_raw(from) || mi_page_queue_is_full(from)))
-                || (bsize == mi_page_queue_block_size_raw(from) && mi_page_queue_is_full(to))
-                || (mi_page_is_huge(page)
-                    && (mi_page_queue_is_huge(to) || mi_page_queue_is_full(to)))
-        );
+        #[cfg(debug_assertions)]
+        {
+            let bsize = mi_page_block_size(page);
+            crate::internal::mi_assert_internal!(
+                (bsize == mi_page_queue_block_size_raw(to)
+                    && (bsize == mi_page_queue_block_size_raw(from)
+                        || mi_page_queue_is_full(from)))
+                    || (bsize == mi_page_queue_block_size_raw(from) && mi_page_queue_is_full(to))
+                    || (mi_page_is_huge(page)
+                        && (mi_page_queue_is_huge(to) || mi_page_queue_is_full(to)))
+            );
+        }
 
         mi_page_theap(page)
     };

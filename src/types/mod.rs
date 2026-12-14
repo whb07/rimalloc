@@ -2,7 +2,6 @@
 //! Includes DT-1 scalar domain types and DT-2 pointer domain types.
 //
 pub(crate) mod arena;
-pub(crate) mod callbacks;
 pub mod constants;
 pub(crate) mod free_actions;
 pub(crate) mod freelist;
@@ -21,7 +20,7 @@ pub(crate) mod validation_extra;
 pub use constants::*;
 
 pub(crate) use ptr::{
-    ArenaPtr, BlockPtr, HeapPtr, OsMemPtr, PageBlockLayout, PageBlockRange, PageConstPtr, PagePtr,
+    ArenaPtr, BlockPtr, HeapPtr, OsMemPtr, PageBlockLayout, PageBlockRange, PagePtr,
     PageQueuePtr, SliceStart, SubprocPtr, ThreadHeapPtr, TldPtr, UserPtr, ptr_addr_diff,
     ptr_align_down, ptr_align_up, ptr_exposed_addr, ptr_is_aligned,
 };
@@ -57,11 +56,9 @@ pub(crate) use validation::{
     ValidatedFreeParts, WasGuarded,
 };
 
-#[cfg(mi_pal = "hooks")]
-pub(crate) use memid::ExternalMem;
 pub(crate) use memid::{
-    ArenaMem, ArenaMemId, BlockIndex, CommittedBytes, InitiallyCommitted, InitiallyZero, MemId,
-    MemIdView, MemKindCode, MetaMem, NoneMem, OsMem, OsMemId, Pinned, ReservedBytes, StaticMem,
+    ArenaMemId, BlockIndex, CommittedBytes, InitiallyCommitted, InitiallyZero, MemId, OsMemId,
+    Pinned, ReservedBytes,
 };
 
 pub(crate) use page_states::{
@@ -74,8 +71,10 @@ pub(crate) use page_batch::{BatchValidationError, LocalFreeBatch, RemoteFreeBatc
 
 pub(crate) use validation_extra::FreeBlock;
 
+#[cfg(test)]
+pub(crate) use freelist_wrappers::{EncodedPtr, EncodedWord};
 pub(crate) use freelist_wrappers::{
-    AvailableFreeList, BlockLink, BlockTag, EncodedPtr, EncodedWord, LocalFreeList, PageKeys,
+    AvailableFreeList, BlockLink, BlockTag, LocalFreeList, PageKeys,
 };
 
 pub(crate) use free_actions::LocalFreeMode;
@@ -92,8 +91,6 @@ pub(crate) use heap::MainHeap;
 pub(crate) use heap::{BorrowedHeap, BorrowedSubproc, MainSubproc, OwnedHeap, ThreadHeapState};
 
 pub(crate) use arena::{AllowPinned, ArenaAllocation, MatchNuma, SliceRange};
-pub(crate) use callbacks::{
-    ThreadLocalClaimCallback};
 pub(crate) mod atomic;
 mod heap;
 

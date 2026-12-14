@@ -112,7 +112,6 @@ fn page_count_domains_preserve_raw_counts() {
     let reserved = ReservedBlockCount::new(9);
 
     assert_eq!(used.get(), 3);
-    assert_eq!(used.as_usize(), 3);
     assert_eq!(used.increment_wrapping().get(), 4);
     assert_eq!(used.decrement().get(), 2);
 
@@ -246,18 +245,18 @@ fn maybe_alignment_accepts_zero_or_power_of_two() {
 fn page_map_indexes_enforce_domain_bounds() {
     assert_eq!(PageMapIndex::new(0).map(PageMapIndex::get), Some(0));
     assert_eq!(
-        PageMapIndex::new(crate::internal::MI_PAGE_MAP_COUNT - 1).map(PageMapIndex::get),
-        Some(crate::internal::MI_PAGE_MAP_COUNT - 1)
+        PageMapIndex::new(crate::allocator::page_map::MI_PAGE_MAP_COUNT - 1).map(PageMapIndex::get),
+        Some(crate::allocator::page_map::MI_PAGE_MAP_COUNT - 1)
     );
-    assert!(PageMapIndex::new(crate::internal::MI_PAGE_MAP_COUNT).is_none());
+    assert!(PageMapIndex::new(crate::allocator::page_map::MI_PAGE_MAP_COUNT).is_none());
     assert!(PageMapIndex::new(usize::MAX).is_none());
 
     assert_eq!(PageMapSubIndex::new(0).map(PageMapSubIndex::get), Some(0));
     assert_eq!(
-        PageMapSubIndex::new(crate::internal::MI_PAGE_MAP_SUB_COUNT - 1).map(PageMapSubIndex::get),
-        Some(crate::internal::MI_PAGE_MAP_SUB_COUNT - 1)
+        PageMapSubIndex::new(crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT - 1).map(PageMapSubIndex::get),
+        Some(crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT - 1)
     );
-    assert!(PageMapSubIndex::new(crate::internal::MI_PAGE_MAP_SUB_COUNT).is_none());
+    assert!(PageMapSubIndex::new(crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT).is_none());
     assert!(PageMapSubIndex::new(usize::MAX).is_none());
 }
 

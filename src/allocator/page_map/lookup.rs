@@ -38,7 +38,7 @@ pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<Re
     if sub.is_null() {
         return None;
     }
-    let page = PagePtr::new(unsafe { crate::internal::_mi_page_map_sub_load(sub, sub_idx) })?;
+    let page = PagePtr::new(unsafe { crate::allocator::page_map::_mi_page_map_sub_load(sub, sub_idx) })?;
     let slice_count = unsafe { SliceCount::from_usize_const(1).unwrap_unchecked() };
     Some(unsafe { RegisteredPageRange::new_unchecked(page, idx, sub_idx, slice_count) })
 }

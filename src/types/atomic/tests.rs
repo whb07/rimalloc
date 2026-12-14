@@ -159,9 +159,11 @@ fn atomic_page_thread_id_updates_owner_and_flags() {
 
 #[test]
 fn atomic_thread_free_claims_and_releases_ownership_bit() {
-    let atomic = AtomicUsize::new(0);
-    let field = AtomicThreadFree::from_field(AtomicUsizeField::from_raw(
-        (&atomic as *const AtomicUsize).cast_mut().cast::<usize>(),
+    let atomic = core::sync::atomic::AtomicPtr::new(ptr::null_mut::<mi_block_t>());
+    let field = AtomicThreadFree::from_field(AtomicPtrField::from_raw(
+        (&atomic as *const core::sync::atomic::AtomicPtr<mi_block_t>)
+            .cast_mut()
+            .cast::<*mut mi_block_t>(),
     ));
 
     unsafe {
@@ -184,9 +186,11 @@ fn atomic_thread_free_take_head_preserves_owner_bit() {
     let mut block = crate::types::mi_block_t::default();
     let head = unsafe { BlockPtr::new_unchecked(core::ptr::addr_of_mut!(block)) };
     let word = ThreadFreeWord::from_parts(Some(head), ThreadFreeOwner::Owned);
-    let atomic = AtomicUsize::new(word.raw());
-    let field = AtomicThreadFree::from_field(AtomicUsizeField::from_raw(
-        (&atomic as *const AtomicUsize).cast_mut().cast::<usize>(),
+    let atomic = core::sync::atomic::AtomicPtr::new(word.raw());
+    let field = AtomicThreadFree::from_field(AtomicPtrField::from_raw(
+        (&atomic as *const core::sync::atomic::AtomicPtr<mi_block_t>)
+            .cast_mut()
+            .cast::<*mut mi_block_t>(),
     ));
 
     let list = unsafe { field.detach_head() };
@@ -262,7 +266,7 @@ fn empty_remote_free_list_collects_through_detached_atomic_path() {
         ptr::addr_of_mut!((*raw_page).local_free).write(ptr::addr_of_mut!(local));
 
         let page_ptr = PagePtr::new_unchecked(raw_page);
-        let atomic = AtomicThreadFree::from_field(AtomicUsizeField::from_raw(ptr::addr_of_mut!(
+        let atomic = AtomicThreadFree::from_field(AtomicPtrField::from_raw(ptr::addr_of_mut!(
             (*raw_page).xthread_free
         )));
         let remote = atomic.detach_head();
@@ -312,7 +316,7 @@ fn atomic_thread_heap_refcount_uses_acq_rel_operations() {
 
 #[test]
 fn atomic_try_lock_acquires_once_and_releases_on_drop() {
-    let lock = crate::atomic::AtomicTryLock::new();
+    let lock = crate::internal::atomic::AtomicTryLock::new();
     let guard = lock.try_lock().expect("first acquire succeeds");
     assert!(lock.try_lock().is_none());
 
@@ -322,7 +326,7 @@ fn atomic_try_lock_acquires_once_and_releases_on_drop() {
 
 #[test]
 fn reentrant_once_runs_once_and_permits_same_thread_reentrancy() {
-    let once = crate::atomic::ReentrantOnce::new();
+    let once = crate::internal::atomic::ReentrantOnce::new();
     let mut runs = 0usize;
     assert!(!once.is_done());
 
@@ -344,14 +348,14 @@ fn reentrant_once_runs_once_and_permits_same_thread_reentrancy() {
 
 #[test]
 fn alloc_lock_and_mutex_acquire_and_release_on_drop() {
-    let lock = crate::atomic::AllocLock::new();
+    let lock = crate::internal::atomic::AllocLock::new();
     let guard = lock.lock();
     assert!(lock.try_lock().is_none());
     drop(guard);
     let guard = lock.try_lock().expect("lock released on drop");
     drop(guard);
 
-    let mutex = crate::atomic::AllocMutex::new(41usize);
+    let mutex = crate::internal::atomic::AllocMutex::new(41usize);
     {
         let mut value = mutex.lock();
         *value += 1;

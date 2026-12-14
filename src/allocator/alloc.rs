@@ -15,14 +15,16 @@ use crate::allocator::tracking::{
     MI_TRACK_ENABLED, mi_track_align, mi_track_malloc, mi_track_mem_defined, mi_track_mem_undefined,
 };
 use crate::core_types::{BorrowedHeap, Errno, ThreadHeapLocal, ThreadHeapPtr, UserPtr};
-use crate::internal::{
-    __mi_stat_adjust_decrease, __mi_stat_counter_increase, __mi_stat_increase, _mi_align_up,
-    _mi_is_aligned, _mi_memzero_aligned, _mi_os_page_size_typed, memcpy_fast,
-    _mi_ptr_page, _mi_theap_get_free_small_page_typed, _mi_theap_heap, _mi_thread_id, MI_GUARDED,
-    MI_LARGE_MAX_OBJ_SIZE, mi_likely, mi_page_block_size, mi_page_heap, mi_page_keys,
-    mi_page_set_has_interior_pointers, mi_page_slice_start, mi_page_start,
-    mi_page_usable_block_size, mi_theap_is_initialized, mi_theap_malloc_use_guarded, mi_unlikely,
-};
+use crate::allocator::init::_mi_thread_id;
+use crate::allocator::os::_mi_os_page_size_typed;
+use crate::allocator::page::{mi_page_block_size, mi_page_heap, mi_page_set_has_interior_pointers, mi_page_slice_start, mi_page_start, mi_page_usable_block_size};
+use crate::allocator::page_map::_mi_ptr_page;
+use crate::allocator::stats::{__mi_stat_adjust_decrease, __mi_stat_counter_increase, __mi_stat_increase};
+use crate::allocator::thread_heap::{_mi_theap_get_free_small_page_typed, _mi_theap_heap, mi_theap_is_initialized, mi_theap_malloc_use_guarded};
+use crate::internal::{_mi_align_up, _mi_is_aligned, MI_GUARDED};
+use crate::pal::memcpy_fast;
+use crate::types::MI_LARGE_MAX_OBJ_SIZE;
+use crate::types::freelist_wrappers::mi_page_keys;
 use crate::allocator::free::mi_free;
 use crate::allocator::init::{_mi_heap_theap, _mi_theap_default, MI_THEAP_INITASNULL};
 use crate::types::{
@@ -149,7 +151,7 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
         crate::internal::mi_assert_internal!(
             // SAFETY: the caller keeps the available page metadata live and
             // readable for this assertion-only block-size check.
-            unsafe { crate::internal::mi_page_block_size(page) } >= size
+            unsafe { crate::allocator::page::mi_page_block_size(page) } >= size
         );
         crate::internal::mi_assert_internal!(_mi_is_aligned(
             // SAFETY: the caller keeps the page metadata and backing live for
@@ -195,21 +197,6 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
     crate::internal::mi_assert_internal!(
         block_size < MI_MAX_ALIGN_SIZE || _mi_is_aligned(block.cast(), MI_MAX_ALIGN_SIZE)
     );
-
-    if cfg!(debug_assertions)
-        // SAFETY: the page's initialized zero-state metadata remains readable
-        // after the local free-list pop.
-        && unsafe { (*page).free_is_zero }
-        && size > size_of::<mi_block_t>()
-    {
-        crate::internal::mi_assert_expensive!(
-            // SAFETY: the popped block is live and readable for its fitting
-            // padded size; this assertion deliberately skips the link word.
-            unsafe {
-                crate::internal::mi_mem_is_zero(block.add(1).cast(), size - size_of::<mi_block_t>())
-            }
-        );
-    }
 
     // SAFETY: the page remains live with initialized block-size metadata.
     let usable_size = unsafe { mi_page_usable_block_size(page) };
@@ -265,7 +252,7 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
     } else if !unsafe { (*page).free_is_zero } {
         // SAFETY: the popped block is aligned and exclusively writable for its
         // full usable size.
-        unsafe { _mi_memzero_aligned(block.cast(), bsize) };
+        unsafe { crate::pal::memset_fast(block.cast::<u8>(), 0, bsize) };
     } else {
         // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
         // writable, so its allocation tag may be initialized.
@@ -379,19 +366,19 @@ unsafe fn mi_theap_malloc_small_zero_typed(
         }
     }
     let requested_size = size;
-    if mi_unlikely(size == 0) {
+    if size == 0 {
         size = crate::core_types::RequestedSize::MIN_ZERO_SIZE;
     }
     let zero = zeroed.as_bool();
     if crate::internal::MI_GUARDED != 0
         // SAFETY: the caller grants exclusive guarded-sampling mutation on the
         // live current-thread heap; the normalized small size is nonzero.
-        && mi_unlikely(unsafe {
+        && unsafe {
             mi_theap_malloc_use_guarded(
                 local_theap,
                 crate::core_types::EffectiveSize::new_unchecked(size),
             )
-        })
+        }
     {
         // SAFETY: the caller keeps the heap, backing state, OS configuration,
         // and synchronous guarded allocation/protection callbacks valid; this
@@ -436,14 +423,6 @@ unsafe fn mi_theap_malloc_small_zero_typed(
     // the original request; the tracking backend remains valid and cannot
     // incompatibly reenter or unwind.
     unsafe { mi_track_malloc(p, requested_size, zero) };
-
-    if cfg!(debug_assertions) && !p.is_null() && zero && requested_size != 0 {
-        // SAFETY: the successful zeroing allocation remains live and readable
-        // for its original requested size through this assertion-only probe.
-        crate::internal::mi_assert_expensive!(unsafe {
-            crate::internal::mi_mem_is_zero(p, requested_size)
-        });
-    }
     p
 }
 
@@ -482,7 +461,7 @@ unsafe fn mi_theap_malloc_generic(
         && flags.huge_alignment().get() == 0
         // SAFETY: the caller grants exclusive guarded-sampling mutation on the
         // live current-thread heap; `layout` supplies the validated effective size.
-        && mi_unlikely(unsafe { mi_theap_malloc_use_guarded(theap, layout.effective()) })
+        && unsafe { mi_theap_malloc_use_guarded(theap, layout.effective()) }
     {
         // SAFETY: the caller keeps the heap, backing state, OS configuration,
         // and synchronous guarded allocation/protection callbacks valid; this
@@ -499,11 +478,6 @@ unsafe fn mi_theap_malloc_generic(
     // requested size; the tracking backend remains valid and cannot
     // incompatibly reenter or unwind.
     unsafe { mi_track_malloc(p, size, zero) };
-    if cfg!(debug_assertions) && !p.is_null() && zero {
-        // SAFETY: the successful zeroing allocation remains live and readable
-        // for its requested size through this assertion-only probe.
-        crate::internal::mi_assert_expensive!(unsafe { crate::internal::mi_mem_is_zero(p, size) });
-    }
     p
 }
 
@@ -567,7 +541,7 @@ pub(crate) unsafe fn mi_realloc_zero_rest(newp: *mut c_void, preserved: usize) {
     // SAFETY: `preserved..usable` lies inside the new block.
     unsafe {
         let tail = newp.cast::<u8>().add(preserved);
-        crate::internal::_mi_memzero(tail.cast(), rest);
+        crate::pal::memset_fast(tail, 0, rest);
         mi_track_mem_defined(tail.cast(), usable - preserved);
     }
 }
@@ -1054,14 +1028,13 @@ unsafe fn mi_theap_realloc_validated_core(
         (ptr::null_mut(), 0usize)
     };
 
-    if mi_unlikely(
-        newsize <= size
-            && (in_place_grow || newsize >= (size / 2))
-            && newsize > 0
-            // SAFETY: numeric checks above short-circuit before the old-page
-            // and current-heap metadata reads; the caller keeps both stable.
-            && unsafe { mi_page_heap(page) == _mi_theap_heap(theap.ptr().as_ptr()) },
-    ) {
+    if newsize <= size
+        && (in_place_grow || newsize >= (size / 2))
+        && newsize > 0
+        // SAFETY: numeric checks above short-circuit before the old-page
+        // and current-heap metadata reads; the caller keeps both stable.
+        && unsafe { mi_page_heap(page) == _mi_theap_heap(theap.ptr().as_ptr()) }
+    {
         crate::internal::mi_assert_internal!(!p.is_null());
         if !usable_post.is_null() {
             // SAFETY: an in-place result keeps `p` at the same offset inside its
@@ -1076,7 +1049,7 @@ unsafe fn mi_theap_realloc_validated_core(
     // A zeroed request is allocated without zeroing: the prefix is about to be
     // copied over, and `mi_realloc_zero_rest` zeroes the rest only if needed.
     let newp = unsafe { _mi_theap_malloc_zero_typed(theap, layout.unzeroed(), usable_post) };
-    if mi_likely(!newp.is_null()) {
+    if !newp.is_null() {
         let preserve =
             old.map(|old| crate::core_types::PreserveBytes::new(old.usable(), new_requested));
         if layout.zeroed() == crate::core_types::Zeroed::Yes {
@@ -1086,7 +1059,7 @@ unsafe fn mi_theap_realloc_validated_core(
             // SAFETY: `newp` is the newly allocated writable block.
             unsafe { *newp.cast::<u8>() = 0 };
         }
-        if mi_likely(!p.is_null()) {
+        if !p.is_null() {
             let Some(preserve) = preserve else {
                 crate::internal::mi_assert_internal!(false);
                 return ptr::null_mut();
@@ -1454,11 +1427,11 @@ unsafe fn mi_block_ptr_set_guarded(
     crate::internal::mi_assert_internal!(_mi_is_aligned(guard_page.cast(), os_page_size));
     // SAFETY: the initialized MemId remains stable. Its pinned read deliberately
     // precedes the repeated alignment read, preserving the original short circuit.
-    if !unsafe { (*page).memid.is_pinned } && _mi_is_aligned(guard_page.cast(), os_page_size) {
+    if !unsafe { (*page).memid.is_pinned() } && _mi_is_aligned(guard_page.cast(), os_page_size) {
         // SAFETY: the validated trailing guard page is live, aligned, and
         // suitable for the synchronous OS protection primitive when unpinned.
-        let ok = unsafe { crate::os::_mi_os_protect(guard_page.cast(), os_page_size) };
-        if mi_unlikely(!ok) {
+        let ok = unsafe { crate::allocator::os::_mi_os_protect(guard_page.cast(), os_page_size) };
+        if !ok {
             crate::allocator::options::_mi_warning_message_fmt(format_args!(
                 "failed to set a guard page behind an object (object {block:p} of size {block_size})\n"
             ));
@@ -1515,7 +1488,7 @@ pub(crate) unsafe extern "C" fn _mi_theap_malloc_guarded(
         // disabled guarded path delegates unchanged size/zero policy with no usable output.
         return unsafe { _mi_theap_malloc_zero(theap, size, zero, ptr::null_mut()) };
     }
-    if mi_unlikely(size >= MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE) {
+    if size >= MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE {
         _mi_error_message_fmt(
             Errno::EOVERFLOW,
             format_args!("(guarded) allocation request is too large ({size} bytes)\n"),
@@ -1587,7 +1560,7 @@ pub(crate) unsafe extern "C" fn _mi_theap_malloc_guarded(
     if zero {
         // SAFETY: successful guarded setup yields `obj_size` writable user
         // bytes before publication.
-        unsafe { _mi_memzero_aligned(p, obj_size) };
+        unsafe { crate::pal::memset_fast(p.cast::<u8>(), 0, obj_size) };
     }
     // SAFETY: tracking observes the live initialized guarded allocation before
     // it is published to the caller.

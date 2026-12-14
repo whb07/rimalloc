@@ -4,7 +4,7 @@ use core::{mem::size_of, ptr};
 
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
 use crate::allocator::page::_mi_bin_size;
-use crate::internal::_mi_memzero;
+use crate::pal::memset_fast;
 use crate::internal::atomic::{
     mi_atomic_addi64_relaxed, mi_atomic_loadi64_relaxed, mi_atomic_maxi64_relaxed,
 };
@@ -519,7 +519,7 @@ pub(crate) unsafe extern "C" fn _mi_stats_merge_into(to: *mut mi_stats_t, from: 
         mi_stats_add(to, from);
     }
     unsafe {
-        _mi_memzero(from.cast(), size_of::<mi_stats_t>());
+        memset_fast(from.cast::<u8>(), 0, size_of::<mi_stats_t>());
     }
 }
 

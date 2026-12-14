@@ -12,15 +12,14 @@ use super::{MI_LARGE_MAX_OBJ_SIZE, counts::mi_page_capacity_count};
 #[inline]
 pub unsafe fn mi_page_is_huge(page: *const mi_page_t) -> bool {
     unsafe {
-        if !crate::internal::mi_page_is_singleton(page) {
+        if !crate::allocator::page::mi_page_is_singleton(page) {
             return false;
         }
-        if crate::internal::mi_page_block_size(page) > MI_LARGE_MAX_OBJ_SIZE {
+        if crate::allocator::page::mi_page_block_size(page) > MI_LARGE_MAX_OBJ_SIZE {
             return true;
         }
-        match crate::core_types::MemId::view((*page).memid) {
-            crate::core_types::MemIdView::Os(os) => os
-                .base
+        match (*page).memid {
+            crate::core_types::MemId::Os { base, .. } => base
                 .is_some_and(|base| base.as_ptr() < page.cast_mut().cast::<c_void>()),
             _ => false,
         }
@@ -47,7 +46,7 @@ unsafe fn mi_page_flags_set_typed(
 #[inline]
 pub unsafe fn mi_page_is_in_full(page: *const mi_page_t) -> bool {
     unsafe {
-        crate::core_types::PageFlags::from_low_bits(crate::internal::mi_page_flags(page))
+        crate::core_types::PageFlags::from_low_bits(crate::allocator::page::mi_page_flags(page))
             .contains(crate::core_types::PageFlags::IN_FULL_QUEUE)
     }
 }
@@ -68,7 +67,7 @@ pub unsafe fn mi_page_set_in_full(page: *mut mi_page_t, in_full: bool) {
             crate::internal::mi_assert_internal!(!theap.is_null());
             if !theap.is_null() {
                 let size = mi_page_capacity_count(page).as_usize()
-                    * crate::internal::mi_page_block_size(page);
+                    * crate::allocator::page::mi_page_block_size(page);
                 if in_full {
                     (*theap).pages_full_size += size;
                 } else {

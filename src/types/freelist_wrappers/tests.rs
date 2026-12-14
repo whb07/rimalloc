@@ -22,12 +22,18 @@ fn encoded_pointer_round_trips_block_and_null() {
         let keys = page_ptr.keys();
         let encoded = EncodedPtr::encode_block(Some(block_ptr), page_ptr, keys);
         assert_eq!(
-            encoded.decode_block(page_ptr, keys).map(BlockPtr::as_ptr),
+            encoded
+                .decode_block(block_ptr.as_ptr(), page_ptr, keys)
+                .map(BlockPtr::as_ptr),
             Some(block_ptr.as_ptr())
         );
 
         let encoded_null = EncodedPtr::encode_block(None, page_ptr, keys);
-        assert!(encoded_null.decode_block(page_ptr, keys).is_none());
+        assert!(
+            encoded_null
+                .decode_block(block_ptr.as_ptr(), page_ptr, keys)
+                .is_none()
+        );
     }
 }
 

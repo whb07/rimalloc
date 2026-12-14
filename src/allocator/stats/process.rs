@@ -71,12 +71,12 @@ mod hosted {
             // SAFETY: `subproc` is the live process-main subproc prefix whose
             // `stats.committed` fields are updated atomically across threads.
             let current = unsafe {
-                crate::atomic::mi_atomic_loadi64_relaxed(core::ptr::addr_of!(
+                crate::internal::atomic::mi_atomic_loadi64_relaxed(core::ptr::addr_of!(
                     (*subproc).stats.committed.current
                 ))
             };
             let peak = unsafe {
-                crate::atomic::mi_atomic_loadi64_relaxed(core::ptr::addr_of!(
+                crate::internal::atomic::mi_atomic_loadi64_relaxed(core::ptr::addr_of!(
                     (*subproc).stats.committed.peak
                 ))
             };

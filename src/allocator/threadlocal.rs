@@ -7,18 +7,14 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
-use crate::atomic::AllocLock;
-use crate::bitmap::{
-    MI_BCHUNK_SIZE, mi_bitmap_init, mi_bitmap_max_bits, mi_bitmap_set, mi_bitmap_size, mi_bitmap_t,
-    mi_bitmap_try_find_and_claim, mi_bitmap_unsafe_setN,
-};
-use crate::bits::MI_SIZE_BITS;
-use crate::core_types::{ArenaPtr, SliceIndex, ThreadLocalClaimCallback, ThreadSeq};
+use crate::internal::atomic::AllocLock;
+use crate::internal::bitmap::{BCHUNK_SIZE, Bitmap, ClaimDecision};
+use crate::types::MI_SIZE_BITS;
 use crate::allocator::aligned::mi_zalloc_aligned;
 use crate::allocator::alloc::mi_rezalloc;
 use crate::allocator::free::mi_free;
 use crate::pal::{self, ThreadSlot};
-use crate::types::{mi_arena_t, mi_thread_local_t, mi_thread_locals_t, mi_tls_slot_t};
+use crate::types::{mi_thread_local_t, mi_thread_locals_t, mi_tls_slot_t};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,7 +94,7 @@ fn thread_locals_empty_ptr() -> *mut mi_thread_locals_t {
 }
 
 static THREAD_LOCALS_LOCK: AllocLock = AllocLock::new();
-static mi_thread_locals_free: AtomicPtr<mi_bitmap_t> = AtomicPtr::new(ptr::null_mut());
+static mi_thread_locals_free: AtomicPtr<Bitmap> = AtomicPtr::new(ptr::null_mut());
 static mi_thread_locals_version: AtomicUsize = AtomicUsize::new(0);
 static mi_thread_locals_ever_used: AtomicBool = AtomicBool::new(false);
 
@@ -253,11 +249,6 @@ fn thread_locals_size(slot_count: ThreadLocalSlotCount) -> Option<usize> {
 }
 
 #[inline]
-fn bitmap_alloc_size(bit_count: usize) -> usize {
-    unsafe { mi_bitmap_size(bit_count, ptr::null_mut()) }
-}
-
-#[inline]
 fn mi_key_index(key: mi_thread_local_t) -> ThreadLocalSlotIndex {
     ThreadLocalSlotIndex::new(key & MI_TLS_IDX_MASK)
 }
@@ -298,59 +289,13 @@ fn mi_thread_local_set_expand(key: mi_thread_local_t, val: *mut core::ffi::c_voi
     true
 }
 
-struct ThreadLocalKeepSet(ptr::NonNull<bool>);
-
-impl ThreadLocalKeepSet {
-    /// # Safety
-    /// `keep_set` must be valid for a `bool` write.
-    #[inline(always)]
-    unsafe fn from_raw(keep_set: *mut bool) -> Self {
-        crate::internal::mi_assert_internal!(!keep_set.is_null());
-        Self(unsafe { ptr::NonNull::new_unchecked(keep_set) })
-    }
-
-    #[inline(always)]
-    fn clear(self) {
-        unsafe {
-            *self.0.as_ptr() = false;
-        }
-    }
-}
-
-#[inline]
-unsafe extern "C" fn mi_thread_local_claim_fun(
-    slice_index: usize,
-    arena: *mut mi_arena_t,
-    keep_set: *mut bool,
-) -> bool {
-    unsafe {
-        mi_thread_local_claim_fun_typed(
-            SliceIndex::new(slice_index),
-            ArenaPtr::new(arena),
-            ThreadLocalKeepSet::from_raw(keep_set),
-        )
-    }
-}
-
-#[inline(always)]
-fn mi_thread_local_claim_fun_typed(
-    _slice_index: SliceIndex,
-    _arena: Option<ArenaPtr>,
-    keep_set: ThreadLocalKeepSet,
-) -> bool {
-    keep_set.clear();
-    true
-}
-
 fn mi_thread_local_claim() -> mi_thread_local_t {
     let slots = mi_thread_locals_free.load(Ordering::Acquire);
-    let mut idx = SliceIndex::new(0);
     if slots.is_null() {
         return 0;
     }
-    let claim_fun = ThreadLocalClaimCallback::new(mi_thread_local_claim_fun);
-    if unsafe { mi_bitmap_try_find_and_claim(slots, ThreadSeq::new(0), &mut idx, claim_fun, None) }
-    {
+    let bitmap = unsafe { Bitmap::from_raw(slots) };
+    if let Some(idx) = bitmap.try_find_and_claim(0, |_| ClaimDecision::Claimed) {
         let mut version = mi_thread_locals_version
             .load(Ordering::Relaxed)
             .wrapping_add(1);
@@ -359,7 +304,7 @@ fn mi_thread_local_claim() -> mi_thread_local_t {
         }
         mi_thread_locals_version.store(version, Ordering::Relaxed);
         mi_key_create(
-            ThreadLocalSlotIndex::new(idx.get()),
+            ThreadLocalSlotIndex::new(idx),
             ThreadLocalKeyVersion::new(version),
         )
     } else {
@@ -372,7 +317,7 @@ fn mi_thread_local_create_expand() -> bool {
     let oldcount = if slots.is_null() {
         0
     } else {
-        unsafe { mi_bitmap_max_bits(slots) }
+        unsafe { Bitmap::from_raw(slots) }.max_bits()
     };
     let Some(newcount) = oldcount.checked_add(1024) else {
         return false;
@@ -380,14 +325,14 @@ fn mi_thread_local_create_expand() -> bool {
     if newcount > MI_TLS_IDX_MAX {
         return false;
     }
-    let newsize = bitmap_alloc_size(newcount);
-    let newslots = unsafe { mi_zalloc_aligned(newsize, MI_BCHUNK_SIZE).cast::<mi_bitmap_t>() };
+    let newsize = Bitmap::layout(newcount).bytes;
+    let newslots = unsafe { mi_zalloc_aligned(newsize, BCHUNK_SIZE).cast::<Bitmap>() };
     if newslots.is_null() {
         return false;
     }
 
     if !slots.is_null() {
-        let oldsize = unsafe { mi_bitmap_size(oldcount, ptr::null_mut()) };
+        let oldsize = Bitmap::layout(oldcount).bytes;
         unsafe {
             ptr::copy_nonoverlapping(slots.cast::<u8>(), newslots.cast::<u8>(), oldsize);
             mi_free(slots.cast());
@@ -395,8 +340,8 @@ fn mi_thread_local_create_expand() -> bool {
     }
 
     unsafe {
-        mi_bitmap_init(newslots, newcount, true);
-        mi_bitmap_unsafe_setN(newslots, oldcount, newcount - oldcount);
+        Bitmap::init_in_place(newslots, newcount, true);
+        Bitmap::from_raw(newslots).init_set_range(oldcount, newcount - oldcount);
     }
     mi_thread_locals_free.store(newslots, Ordering::Release);
     true
@@ -492,9 +437,10 @@ pub extern "C" fn _mi_thread_local_free(key: mi_thread_local_t) {
     let idx = mi_key_index(key);
     let _guard = THREAD_LOCALS_LOCK.lock();
     let slots = mi_thread_locals_free.load(Ordering::Acquire);
-    if !slots.is_null() && idx.get() < unsafe { mi_bitmap_max_bits(slots) } {
-        unsafe {
-            mi_bitmap_set(slots, idx.get());
+    if !slots.is_null() {
+        let bitmap = unsafe { Bitmap::from_raw(slots) };
+        if idx.get() < bitmap.max_bits() {
+            bitmap.set_bit(idx.get());
         }
     }
 }
@@ -528,18 +474,6 @@ mod tests {
         let key = mi_key_create(ThreadLocalSlotIndex::new(17), ThreadLocalKeyVersion::new(3));
         assert_eq!(mi_key_index(key).get(), 17);
         assert_eq!(mi_key_version(key).get(), 3);
-    }
-
-    #[test]
-    fn keep_set_witness_clears_claim_flag() {
-        let mut keep_flag = true;
-        let keep_set = unsafe { ThreadLocalKeepSet::from_raw(&mut keep_flag) };
-        assert!(mi_thread_local_claim_fun_typed(
-            SliceIndex::new(0),
-            None,
-            keep_set
-        ));
-        assert!(!keep_flag);
     }
 
     #[test]

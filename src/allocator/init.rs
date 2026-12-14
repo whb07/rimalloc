@@ -13,13 +13,13 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use crate::allocator::options::{mi_option_get, mi_option_is_enabled};
 use crate::allocator::options::{_mi_options_post_init, mi_option_t};
 use crate::allocator::stats::{__mi_stat_increase_mt, mi_stat_count_t, mi_stats_t};
-use crate::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
+use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
 use crate::core_types::{BorrowedSubproc, HeapPtr, SubprocPtr};
-use crate::internal::memid::mi_memid_t;
+use crate::core_types::MemId;
+use crate::internal::random::RandomCtx;
 use crate::types::{
     MI_BIN_COUNT, MI_BIN_FULL, MI_BIN_HUGE, MI_MAX_ARENAS, MI_PAGES_DIRECT, mi_heap_t,
-    mi_page_queue_t, mi_page_t, mi_random_ctx_t, mi_subproc_t,
-    mi_theap_t, mi_threadid_t, mi_tld_t,
+    mi_page_queue_t, mi_page_t, mi_subproc_t, mi_theap_t, mi_threadid_t, mi_tld_t,
 };
 pub(crate) use tls::{
     __mi_theap_empty, _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek,
@@ -27,21 +27,18 @@ pub(crate) use tls::{
     mi_theap_main_tls_set,
 };
 
-pub const fn mi_memid_none() -> mi_memid_t {
-    crate::internal::memid::_mi_memid_none()
+pub const fn mi_memid_none() -> MemId {
+    MemId::none()
 }
 
-pub const fn mi_memid_static() -> mi_memid_t {
-    crate::core_types::MemId::<crate::core_types::StaticMem>::static_mem().into_raw()
+pub const fn mi_memid_static() -> MemId {
+    MemId::static_mem()
 }
 
 #[cfg(test)]
 #[inline]
-fn mi_memid_is_static(memid: mi_memid_t) -> bool {
-    matches!(
-        crate::core_types::MemId::view(memid),
-        crate::core_types::MemIdView::Static
-    )
+fn mi_memid_is_static(memid: MemId) -> bool {
+    memid.is_static()
 }
 
 #[allow(non_snake_case)]
@@ -133,7 +130,7 @@ pub static _mi_page_empty: mi_page_t = mi_page_t {
     retire_expire: 0,
     free_is_zero: false,
     local_free: ptr::null_mut(),
-    xthread_free: 0,
+    xthread_free: ptr::null_mut(),
     block_size: 0,
     page_start: ptr::null_mut(),
     #[cfg(any(
@@ -250,13 +247,6 @@ pub const fn MI_PAGE_QUEUES_EMPTY() -> [mi_page_queue_t; MI_BIN_COUNT] {
     queues
 }
 
-const MI_RANDOM_CTX_EMPTY: mi_random_ctx_t = mi_random_ctx_t {
-    input: [0; 16],
-    output: [0; 16],
-    output_available: 0,
-    weak: true,
-};
-
 crate::pal::elf_hidden_static! {
     pub(crate) static _mi_theap_empty: mi_theap_t = mi_theap_t {
         tld: tld_empty.as_ptr(),
@@ -264,7 +254,7 @@ crate::pal::elf_hidden_static! {
         refcount: 1,
         heartbeat: 0,
         cookie: 0,
-        random: MI_RANDOM_CTX_EMPTY,
+        random: RandomCtx::EMPTY,
         page_count: 0,
         page_retired_min: MI_BIN_FULL,
         page_retired_max: 0,
@@ -299,12 +289,7 @@ static theap_main: SyncCell<mi_theap_t> = SyncCell::new(mi_theap_t {
     refcount: 1,
     heartbeat: 0,
     cookie: 0,
-    random: mi_random_ctx_t {
-        input: [0x846c_a68b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        output: [0; 16],
-        output_available: 0,
-        weak: true,
-    },
+    random: RandomCtx::MAIN_INIT,
     page_count: 0,
     page_retired_min: MI_BIN_FULL,
     page_retired_max: 0,
@@ -509,7 +494,7 @@ unsafe fn mi_process_init_inner() {
             subproc::main_init();
             #[cfg(mi_os_process)]
             crate::allocator::stats::_mi_stats_init();
-            crate::os::_mi_os_init();
+            crate::allocator::os::_mi_os_init();
             if !crate::pal::os_alloc_available() {
                 // Nothing to ask for memory: serve only from what was donated.
                 crate::allocator::options::mi_option_enable(
@@ -554,9 +539,7 @@ pub(crate) unsafe fn _mi_reinit_main_random_if_weak() {
         // SAFETY: `MAIN_RANDOM_REINIT` serializes the one reseed of the main
         // thread heap's random state.
         unsafe {
-            crate::random::_mi_random_reinit_if_weak(ptr::addr_of_mut!(
-                (*theap_main.as_ptr()).random
-            ));
+            (*theap_main.as_ptr()).random.reinit_if_weak();
         }
     });
 }
@@ -577,9 +560,9 @@ pub(crate) unsafe extern "C" fn _mi_auto_process_init() {
         static FORK_HANDLERS_REGISTERED: AtomicBool = AtomicBool::new(false);
         if !FORK_HANDLERS_REGISTERED.swap(true, Ordering::AcqRel) {
             crate::pal::register_fork_handlers(
-                crate::atomic::_mi_fork_prepare,
-                crate::atomic::_mi_fork_reopen,
-                crate::atomic::_mi_fork_reopen,
+                crate::internal::atomic::_mi_fork_prepare,
+                crate::internal::atomic::_mi_fork_reopen,
+                crate::internal::atomic::_mi_fork_reopen,
             );
         }
     }
@@ -679,7 +662,7 @@ mod tests {
     #[test]
     fn auto_process_init_initializes_large_page_config() {
         unsafe { super::_mi_auto_process_init() };
-        assert!(crate::os::_mi_os_canuse_large_page(1 << 30, 2 << 20));
+        assert!(crate::allocator::os::_mi_os_canuse_large_page(1 << 30, 2 << 20));
     }
 
     /// Reruns the named test of this module in a process of its own, with

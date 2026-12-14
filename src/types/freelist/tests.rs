@@ -4,13 +4,13 @@ use core::ptr;
 #[test]
 fn thread_free_word_round_trips_owner_without_head() {
     let owned = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned);
-    assert_eq!(owned.raw(), ThreadFreeWord::OWNED_BIT);
+    assert_eq!(owned.raw_addr(), ThreadFreeWord::OWNED_BIT);
     assert!(owned.is_owned());
     assert!(owned.head().is_none());
     assert!(owned.head_raw().is_null());
 
     let unowned = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned);
-    assert_eq!(unowned.raw(), 0);
+    assert_eq!(unowned.raw_addr(), 0);
     assert!(!unowned.is_owned());
     assert!(unowned.head().is_none());
     assert!(unowned.head_raw().is_null());
@@ -26,8 +26,8 @@ fn thread_free_word_preserves_aligned_head_pointer() {
     assert_eq!(word.head().map(BlockPtr::as_ptr), Some(head.as_ptr()));
     assert_eq!(word.head_raw(), head.as_ptr());
     assert_eq!(
-        word.raw() & !ThreadFreeWord::OWNED_BIT,
-        head.as_ptr() as usize
+        word.raw_addr() & !ThreadFreeWord::OWNED_BIT,
+        head.as_ptr().addr()
     );
 }
 
@@ -55,12 +55,12 @@ fn thread_free_word_clears_head_without_decoding_owner() {
     let owned_without_head = owned.without_head();
     assert!(owned_without_head.is_owned());
     assert!(owned_without_head.head().is_none());
-    assert_eq!(owned_without_head.raw(), ThreadFreeWord::OWNED_BIT);
+    assert_eq!(owned_without_head.raw_addr(), ThreadFreeWord::OWNED_BIT);
 
     let unowned_without_head = unowned.without_head();
     assert!(!unowned_without_head.is_owned());
     assert!(unowned_without_head.head().is_none());
-    assert_eq!(unowned_without_head.raw(), 0);
+    assert_eq!(unowned_without_head.raw_addr(), 0);
 }
 
 #[test]
@@ -76,11 +76,11 @@ fn default_freelist_links_are_raw_pointers() {
         next: raw_next as usize,
     };
 
-    let decoded = unsafe { crate::internal::mi_block_next(page.as_ptr(), &block) };
+    let decoded = unsafe { crate::types::freelist_wrappers::mi_block_next(page.as_ptr(), &block) };
     assert_eq!(decoded, raw_next);
 
     let second_target = crate::types::mi_block_t::default();
     let replacement = ptr::addr_of!(second_target);
-    unsafe { crate::internal::mi_block_set_next(page.as_ptr(), &mut block, replacement) };
+    unsafe { crate::types::freelist_wrappers::mi_block_set_next(page.as_ptr(), &mut block, replacement) };
     assert_eq!(block.next, replacement as usize);
 }

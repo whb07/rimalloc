@@ -1,12 +1,17 @@
-//! DT-8: Free-list wrappers and EncodedPtr domain types.
+//! Free-list encoding, block links, and typed free-list handles (`AvailableFreeList`, `LocalFreeList`).
+//!
+//! All free-list link decoding preserves strict pointer provenance by deriving
+//! each next-block pointer from the current block's allocation provenance via
+//! `ptr::with_addr`.
 
-use core::{ffi::c_void, marker::PhantomData, ptr};
+use core::{ffi::c_void, marker::PhantomData, mem::size_of, ptr};
 
-use super::constants::mi_block_t;
+use super::constants::{MI_ENCODE_FREELIST, mi_block_t, mi_page_t};
 use super::page_states::{AvailablePage, LocalPage};
-use super::ptr::{BlockPtr, ptr_exposed_addr};
+use super::ptr::{BlockPtr, PagePtr};
+use super::scalar::Errno;
 use super::validation_extra::{AllocatedBlock, FreeBlock};
-use crate::internal::{mi_block_next, mi_block_set_next};
+use crate::allocator::options::_mi_error_message_fmt;
 
 /// Keys used to encode and decode free-list pointers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,84 +86,76 @@ impl EncodedPtr<mi_block_t> {
     /// Wrap an unencoded raw block pointer as a free-list word.
     #[inline(always)]
     pub(crate) fn from_unencoded_raw(block: *const mi_block_t) -> Self {
-        let word = ptr_exposed_addr(block);
-        crate::internal::provenance::remember_address(word, block);
         Self {
-            word: EncodedWord::new(word),
+            word: EncodedWord::new(block.addr()),
             _ty: PhantomData,
         }
     }
 
-    /// Interpret this word as an unencoded raw block pointer.
+    /// Interpret this word as an unencoded raw block pointer, preserving
+    /// strict provenance from `provenance` (a pointer into the same page
+    /// allocation, typically the block containing this link).
     #[inline(always)]
-    pub(crate) fn as_unencoded_raw(self) -> *mut mi_block_t {
+    pub(crate) fn as_unencoded_raw(self, provenance: *mut mi_block_t) -> *mut mi_block_t {
         let word = self.word.get();
         if word == 0 {
-            return ptr::null_mut();
-        }
-
-        #[cfg(miri)]
-        {
-            crate::internal::provenance::resolve_address(word)
-                .unwrap_or_else(|| crate::internal::provenance::missing_address(word))
-        }
-
-        #[cfg(not(miri))]
-        {
-            word as *mut mi_block_t
+            ptr::null_mut()
+        } else {
+            provenance.with_addr(word)
         }
     }
 
-    /// Decode an encoded block-pointer word using a raw null context.
+    /// Decode an encoded block-pointer word using a raw null context and
+    /// same-page provenance carrier.
     ///
     /// # Safety
     /// `null_context` and `keys` must belong to the page that owns this block
-    /// link.
+    /// link, and `provenance` must carry the page's block-buffer provenance.
     #[inline(always)]
     pub(crate) unsafe fn decode_block_raw(
         self,
+        provenance: *mut mi_block_t,
         null_context: *const c_void,
         keys: PageKeys,
     ) -> *mut mi_block_t {
-        crate::internal::mi_ptr_decode(null_context, self.word, keys.as_raw()).cast()
+        mi_ptr_decode(null_context, provenance.cast(), self.word, keys.as_raw()).cast()
     }
 
     /// Decode an encoded block-pointer word back to a `BlockPtr`.
     ///
-    /// Returns `None` if the decoded value is the page's null sentinel. This is
-    /// the low-level encoding primitive; the block-level free-list wrappers
-    /// (`AvailableFreeList`/`LocalFreeList`) use `mi_block_next`/`mi_block_set_next`
-    /// which call this under the hood.
-    ///
     /// # Safety
-    /// `null_context` must be the page's null sentinel base and `keys` the page's
-    /// encoding keys; mismatched keys yield a garbage pointer, not UB, but break
-    /// the free list.
+    /// `null_context` must be the page's null sentinel base, `keys` the page's
+    /// encoding keys, and `provenance` a block pointer from the same page.
     #[inline]
     pub(crate) unsafe fn decode_block(
         self,
-        null_context: crate::core_types::PagePtr,
+        provenance: *mut mi_block_t,
+        null_context: PagePtr,
         keys: PageKeys,
     ) -> Option<BlockPtr> {
-        let raw =
-            crate::internal::mi_ptr_decode(null_context.as_ptr().cast(), self.word, keys.as_raw());
+        let raw = mi_ptr_decode(
+            null_context.as_ptr().cast(),
+            provenance.cast(),
+            self.word,
+            keys.as_raw(),
+        );
         BlockPtr::new(raw.cast())
     }
 
     /// Encode a block pointer (or `None` for null) into an encoded word.
     ///
     /// # Safety
-    /// See `decode_block`; `null_context` and `keys` must belong to the page.
+    /// `null_context` and `keys` must belong to the owning page.
     #[inline]
     pub(crate) unsafe fn encode_block(
         block: Option<BlockPtr>,
-        null_context: crate::core_types::PagePtr,
+        null_context: PagePtr,
         keys: PageKeys,
     ) -> Self {
         let p = block
-            .map(|b| b.as_ptr().cast::<core::ffi::c_void>())
-            .unwrap_or(core::ptr::null_mut());
-        let word = crate::internal::mi_ptr_encode(null_context.as_ptr().cast(), p, keys.as_raw());
+            .map(|b| b.as_ptr().cast::<c_void>())
+            .unwrap_or(ptr::null_mut());
+        let word = mi_ptr_encode(null_context.as_ptr().cast(), p, keys.as_raw());
         Self {
             word,
             _ty: PhantomData,
@@ -171,59 +168,23 @@ impl EncodedPtr<mi_block_t> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct BlockTag(usize);
 
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct AlignedBlockTag(BlockTag);
-
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct GuardedBlockTag(BlockTag);
-
 impl BlockTag {
     const ALIGNED: Self = Self(0);
-    // Note: MI_BLOCK_TAG_GUARDED typically is !0 in C
     const GUARDED: Self = Self(!0);
 
     #[inline(always)]
-    pub(crate) const fn aligned() -> AlignedBlockTag {
-        AlignedBlockTag(Self::ALIGNED)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn guarded() -> GuardedBlockTag {
-        GuardedBlockTag(Self::GUARDED)
-    }
-
-    #[inline(always)]
     pub(crate) unsafe fn write_aligned_to(block: BlockPtr) {
-        unsafe { Self::aligned().write_to(block) };
+        unsafe { Self::ALIGNED.write_to(block) };
     }
 
     #[inline(always)]
     pub(crate) unsafe fn write_guarded_to(block: BlockPtr) {
-        unsafe { Self::guarded().write_to(block) };
+        unsafe { Self::GUARDED.write_to(block) };
     }
 
     #[inline(always)]
-    pub(crate) unsafe fn read_guarded_from_raw(
-        block: *const mi_block_t,
-    ) -> Option<GuardedBlockTag> {
-        let tag = unsafe { Self::read_from_raw(block) };
-        if tag.is_guarded() {
-            Some(GuardedBlockTag(tag))
-        } else {
-            None
-        }
-    }
-
-    #[inline(always)]
-    const fn is_guarded(self) -> bool {
-        self.0 == Self::GUARDED.0
-    }
-
-    #[inline(always)]
-    unsafe fn read_from_raw(block: *const mi_block_t) -> Self {
-        Self(unsafe { (*block.cast_mut()).next })
+    pub(crate) unsafe fn is_guarded_raw(block: *const mi_block_t) -> bool {
+        unsafe { (*block.cast_mut()).next == Self::GUARDED.0 }
     }
 
     #[inline(always)]
@@ -232,28 +193,14 @@ impl BlockTag {
     }
 }
 
-impl AlignedBlockTag {
-    #[inline(always)]
-    unsafe fn write_to(self, block: BlockPtr) {
-        unsafe { self.0.write_to(block) };
-    }
-}
-
-impl GuardedBlockTag {
-    #[inline(always)]
-    unsafe fn write_to(self, block: BlockPtr) {
-        unsafe { self.0.write_to(block) };
-    }
-}
-
 pub(crate) enum BlockLink {
-    FreeList(EncodedPtr<crate::types::mi_block_t>),
+    FreeList(EncodedPtr<mi_block_t>),
 }
 
 impl BlockLink {
     #[inline(always)]
     pub(crate) unsafe fn is_guarded_raw(block: *const mi_block_t) -> bool {
-        unsafe { BlockTag::read_guarded_from_raw(block).is_some() }
+        unsafe { BlockTag::is_guarded_raw(block) }
     }
 
     #[inline(always)]
@@ -264,11 +211,215 @@ impl BlockLink {
     }
 }
 
+/// Decodes an encoded pointer word, restoring provenance from `provenance`.
+#[inline]
+pub(crate) fn mi_ptr_decode(
+    null: *const c_void,
+    provenance: *mut c_void,
+    x: EncodedWord,
+    keys: &[usize; 2],
+) -> *mut c_void {
+    let decoded_addr = x.get().wrapping_sub(keys[0]).rotate_right(keys[0] as u32) ^ keys[1];
+    if decoded_addr == null.addr() {
+        ptr::null_mut()
+    } else {
+        provenance.with_addr(decoded_addr)
+    }
+}
+
+/// Encodes a nullable pointer against page null sentinel `null` and `keys`.
+#[inline]
+pub(crate) fn mi_ptr_encode(
+    null: *const c_void,
+    p: *const c_void,
+    keys: &[usize; 2],
+) -> EncodedWord {
+    let x = if p.is_null() { null.addr() } else { p.addr() };
+    EncodedWord::new((x ^ keys[1]).rotate_left(keys[0] as u32).wrapping_add(keys[0]))
+}
+
+/// Encodes a 32-bit padding canary with the buffer-adjacent byte zeroed to
+/// catch NUL-terminated string overflows.
+#[inline]
+pub(crate) fn mi_ptr_encode_canary(
+    null: *const c_void,
+    p: *const c_void,
+    keys: &[usize; 2],
+) -> u32 {
+    let x = mi_ptr_encode(null, p, keys).get() as u32;
+    if cfg!(target_endian = "big") {
+        x & 0x00FF_FFFF
+    } else {
+        x & 0xFFFF_FF00
+    }
+}
+
+/// # Safety
+/// `p` must resolve to live initialized allocator page metadata with stable,
+/// valid block-area geometry. `q` is compared by exposed address only and need
+/// not be dereferenceable.
+#[inline]
+pub(crate) unsafe fn mi_is_in_same_page(p: *const c_void, q: *const c_void) -> bool {
+    let page = unsafe { crate::allocator::page_map::_mi_ptr_page(p) };
+    unsafe { PagePtr::new_unchecked(page).area().is_some_and(|area| area.contains(q)) }
+}
+
+/// # Safety
+/// When keys are enabled, `page` must be aligned live page metadata whose
+/// initialized `keys` field remains readable and stable for the snapshot.
+#[inline]
+pub(crate) unsafe fn mi_page_keys(page: *const mi_page_t) -> [usize; 2] {
+    #[cfg(any(
+        feature = "secure",
+        debug_assertions,
+        feature = "track-valgrind",
+        feature = "track-asan"
+    ))]
+    {
+        unsafe { (*page).keys }
+    }
+
+    #[cfg(not(any(
+        feature = "secure",
+        debug_assertions,
+        feature = "track-valgrind",
+        feature = "track-asan"
+    )))]
+    {
+        let _ = page;
+        [0, 0]
+    }
+}
+
+/// # Safety
+/// When keys are enabled, `page` must refer to aligned live page backing with
+/// a writable `keys` field.
+#[inline]
+pub(crate) unsafe fn mi_page_set_keys(page: PagePtr, keys: PageKeys) {
+    unsafe { page.set_keys(keys) }
+}
+
+/// # Safety
+/// `block` must be aligned and point to a live, initialized block link word.
+/// `null` and `keys` must be the exact sentinel context and keys used to encode
+/// that list.
+#[inline]
+pub(crate) unsafe fn mi_block_nextx(
+    null: *const c_void,
+    block: *const mi_block_t,
+    keys: &[usize; 2],
+) -> *mut mi_block_t {
+    unsafe {
+        crate::allocator::tracking::mi_track_mem_defined(
+            block.cast_mut().cast(),
+            size_of::<mi_block_t>(),
+        )
+    };
+    let link = unsafe { EncodedPtr::read_word_from_raw(block) };
+    let next = if MI_ENCODE_FREELIST != 0 {
+        unsafe { link.decode_block_raw(block.cast_mut(), null, PageKeys::from_raw(*keys)) }
+    } else {
+        link.as_unencoded_raw(block.cast_mut())
+    };
+    unsafe {
+        crate::allocator::tracking::mi_track_mem_noaccess(
+            block.cast_mut().cast(),
+            size_of::<mi_block_t>(),
+        )
+    };
+    next
+}
+
+/// # Safety
+/// `page` must be the live owning page of `block` and every non-null `next`.
+#[inline]
+pub(crate) unsafe fn mi_block_set_nextx_typed(
+    page: PagePtr,
+    block: BlockPtr,
+    next: Option<BlockPtr>,
+    keys: PageKeys,
+) {
+    unsafe {
+        crate::allocator::tracking::mi_track_mem_undefined(
+            block.as_ptr().cast(),
+            size_of::<mi_block_t>(),
+        )
+    };
+    let link = if MI_ENCODE_FREELIST != 0 {
+        unsafe { EncodedPtr::encode_block(next, page, keys) }
+    } else {
+        EncodedPtr::from_unencoded_raw(
+            next.map(BlockPtr::as_ptr)
+                .unwrap_or(ptr::null_mut())
+                .cast_const(),
+        )
+    };
+    unsafe { block.write_link(BlockLink::FreeList(link)) };
+    unsafe {
+        crate::allocator::tracking::mi_track_mem_noaccess(
+            block.as_ptr().cast(),
+            size_of::<mi_block_t>(),
+        )
+    };
+}
+
+/// # Safety
+/// `page` must be aligned live initialized page metadata with stable geometry,
+/// block size, and encoding keys. `block` must be an aligned initialized link
+/// node belonging to that page.
+#[inline]
+pub(crate) unsafe fn mi_block_next(
+    page: *const mi_page_t,
+    block: *const mi_block_t,
+) -> *mut mi_block_t {
+    let keys = unsafe { mi_page_keys(page) };
+    let mut next = unsafe { mi_block_nextx(page.cast(), block, &keys) };
+    if MI_ENCODE_FREELIST == 0 {
+        return next;
+    }
+    if !next.is_null() && !unsafe { mi_is_in_same_page(block.cast(), next.cast()) } {
+        let block_size = unsafe { (*page).block_size };
+        _mi_error_message_fmt(
+            Errno::EFAULT,
+            format_args!(
+                "corrupted free list entry of size {block_size}b at {block:p}: value 0x{:x}\n",
+                next.addr()
+            ),
+        );
+        next = ptr::null_mut();
+    }
+    next
+}
+
+/// # Safety
+/// `page` must be the live initialized owner of `block` and every non-null `next`.
+#[inline]
+pub(crate) unsafe fn mi_block_set_next_typed(
+    page: PagePtr,
+    block: BlockPtr,
+    next: Option<BlockPtr>,
+) {
+    let keys = unsafe { page.keys() };
+    unsafe { mi_block_set_nextx_typed(page, block, next, keys) };
+}
+
+/// # Safety
+/// `page` must be non-null, aligned, live initialized page metadata and own
+/// `block` plus every non-null `next`.
+#[inline]
+pub(crate) unsafe fn mi_block_set_next(
+    page: *const mi_page_t,
+    block: *mut mi_block_t,
+    next: *const mi_block_t,
+) {
+    let page = unsafe { PagePtr::new_unchecked(page.cast_mut()) };
+    let block = unsafe { BlockPtr::new_unchecked(block) };
+    let next = BlockPtr::new(next.cast_mut());
+    unsafe { mi_block_set_next_typed(page, block, next) };
+}
+
 /// The available free list of a page. This is `page.free`: the LIFO stack of
 /// free blocks served by the allocation fast path.
-///
-/// `#[repr(transparent)]` over `Option<BlockPtr>` so it stays zero-cost and the
-/// stored value is bit-identical to the raw `mi_block_t*` it replaces.
 #[repr(transparent)]
 #[derive(Debug)]
 #[must_use = "available free-list ownership must be stored or consumed"]
@@ -324,13 +475,10 @@ impl AvailableFreeList {
     }
 
     /// Push a block freed by the page's owner onto the available list, returning
-    /// the new list head, so the next allocation reuses it. This is the local
-    /// free fast path (C pushes onto `local_free`; see `UPSTREAM_DIFF.md`).
+    /// the new list head, so the next allocation reuses it.
     ///
     /// # Safety
-    /// `page` must be a valid `LocalPage` whose `free` field matches `self`,
-    /// and the caller must subsequently store the returned head back into
-    /// `(*page).free`, clear `(*page).free_is_zero`, and decrement `(*page).used`.
+    /// `page` must be a valid `LocalPage` whose `free` field matches `self`.
     #[inline(always)]
     pub(crate) unsafe fn push(self, page: &LocalPage, block: FreeBlock) -> Self {
         let raw_page = page.page().as_ptr();
@@ -348,7 +496,7 @@ impl AvailableFreeList {
 }
 
 /// The local free list of a page. This is `page.local_free`: remote frees
-/// collected from `xthread_free` (owner frees go to `free`; see `UPSTREAM_DIFF.md`).
+/// collected from `xthread_free`.
 #[repr(transparent)]
 #[derive(Debug)]
 #[must_use = "local free-list ownership must be stored or consumed"]

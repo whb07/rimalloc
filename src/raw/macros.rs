@@ -582,11 +582,9 @@ mod msvc_aliases {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn _aligned_msize(
         block: *mut c_void,
-        alignment: usize,
-        offset: usize,
+        _alignment: usize,
+        _offset: usize,
     ) -> usize {
-        crate::internal::MI_UNUSED(&alignment);
-        crate::internal::MI_UNUSED(&offset);
         unsafe { crate::allocator::free::mi_usable_size(block) }
     }
 
@@ -721,16 +719,14 @@ mod cxx_delete_aliases {
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "_ZdlPvRKSt9nothrow_t")]
-    pub unsafe extern "C" fn mi_cxx_delete_nothrow(p: *mut c_void, tag: mi_nothrow_t) {
-        crate::internal::MI_UNUSED(&tag);
+    pub unsafe extern "C" fn mi_cxx_delete_nothrow(p: *mut c_void, _tag: mi_nothrow_t) {
         unsafe { crate::allocator::free::mi_free(p) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "_ZdaPvRKSt9nothrow_t")]
-    pub unsafe extern "C" fn mi_cxx_delete_array_nothrow(p: *mut c_void, tag: mi_nothrow_t) {
-        crate::internal::MI_UNUSED(&tag);
+    pub unsafe extern "C" fn mi_cxx_delete_array_nothrow(p: *mut c_void, _tag: mi_nothrow_t) {
         unsafe { crate::allocator::free::mi_free(p) }
     }
 
@@ -740,9 +736,8 @@ mod cxx_delete_aliases {
     pub unsafe extern "C" fn mi_cxx_delete_aligned_nothrow(
         p: *mut c_void,
         al: usize,
-        tag: mi_nothrow_t,
+        _tag: mi_nothrow_t,
     ) {
-        crate::internal::MI_UNUSED(&tag);
         unsafe { crate::allocator::free::mi_free_aligned(p, al) }
     }
 
@@ -752,9 +747,8 @@ mod cxx_delete_aliases {
     pub unsafe extern "C" fn mi_cxx_delete_array_aligned_nothrow(
         p: *mut c_void,
         al: usize,
-        tag: mi_nothrow_t,
+        _tag: mi_nothrow_t,
     ) {
-        crate::internal::MI_UNUSED(&tag);
         unsafe { crate::allocator::free::mi_free_aligned(p, al) }
     }
 }

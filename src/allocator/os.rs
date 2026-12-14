@@ -13,18 +13,15 @@ use crate::allocator::options::{
     _mi_verbose_message, _mi_warning_message_fmt, mi_option_get, mi_option_get_size,
     mi_option_is_enabled, mi_option_t,
 };
-use crate::atomic::ReentrantOnce;
-use crate::bits::{MI_KiB, MI_MAX_VABITS, MI_MiB};
+use crate::internal::atomic::ReentrantOnce;
+use crate::types::{MI_KiB, MI_MAX_VABITS, MI_MiB};
 use crate::core_types::{
-    BorrowedSubproc, CommittedBytes, InitiallyZero, MemId, MemIdView, OsMem, OsMemId, OsMemPtr,
-    OsPageSize, Pinned, ReservedBytes, SubprocPtr, ptr_exposed_addr,
+    BorrowedSubproc, CommittedBytes, InitiallyZero, MemId, OsMemId, OsMemPtr, OsPageSize, Pinned,
+    ReservedBytes, SubprocPtr, ptr_exposed_addr,
 };
-use crate::internal::memid::{_mi_memid_none, mi_memid_t};
-use crate::internal::{
-    __mi_stat_counter_increase_mt, __mi_stat_decrease_mt, __mi_stat_increase_mt, _mi_align_up,
-    _mi_align_up_ptr, _mi_memzero_aligned, _mi_preloading, _mi_subproc,
-    MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED,
-};
+use crate::allocator::init::{_mi_preloading, _mi_subproc};
+use crate::allocator::stats::{__mi_stat_counter_increase_mt, __mi_stat_decrease_mt, __mi_stat_increase_mt};
+use crate::internal::{_mi_align_up, _mi_align_up_ptr, MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED};
 use crate::pal::{self, CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, PageAccess};
 use crate::types::mi_subproc_t;
 
@@ -383,8 +380,8 @@ pub(crate) fn _mi_os_init() {
 #[inline(never)]
 pub unsafe extern "C" fn _mi_os_get_aligned_hint(try_alignment: usize, size: usize) -> *mut c_void {
     use crate::allocator::init::_mi_theap_default;
-    use crate::bits::{MI_GiB, MI_INTPTR_SIZE};
-    use crate::internal::mi_theap_is_initialized;
+    use crate::types::{MI_GiB, MI_INTPTR_SIZE};
+    use crate::allocator::thread_heap::mi_theap_is_initialized;
 
     const MI_HINT_ALIGN: usize = 4usize << 20;
     const MI_HINT_BASE: usize = 2usize << 40;
@@ -455,14 +452,14 @@ pub(crate) fn _mi_os_secure_guard_page_size() -> usize {
 /// and the callback must not unwind.
 #[inline(never)]
 #[allow(clippy::absurd_extreme_comparisons)]
-pub unsafe extern "C" fn _mi_os_secure_guard_page_set_at(
+pub unsafe fn _mi_os_secure_guard_page_set_at(
     addr: *mut c_void,
-    memid: mi_memid_t,
+    memid: MemId,
 ) -> bool {
     if addr.is_null() {
         return true;
     }
-    if MI_SECURE > 0 && !memid.is_pinned {
+    if MI_SECURE > 0 && !memid.is_pinned() {
         return unsafe { _mi_os_decommit(addr, _mi_os_secure_guard_page_size()) };
     }
     true
@@ -476,9 +473,9 @@ pub unsafe extern "C" fn _mi_os_secure_guard_page_set_at(
 /// commits, and be valid for the synchronous decommit request. The managed-arena
 /// lifecycle must cover any later retained use, and the callback must not unwind.
 #[inline(never)]
-pub unsafe extern "C" fn _mi_os_secure_guard_page_set_before(
+pub unsafe fn _mi_os_secure_guard_page_set_before(
     addr: *mut c_void,
-    memid: mi_memid_t,
+    memid: MemId,
 ) -> bool {
     // SAFETY: the caller keeps the preceding guard range and OS page size valid.
     unsafe {
@@ -838,14 +835,14 @@ unsafe fn mi_os_prim_free_range(
 /// otherwise current-subprocess lookup must remain valid. OS configuration and
 /// primitive dispatch must remain initialized and stable for the release.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_free_ex(
+pub(crate) unsafe fn _mi_os_free_ex(
     addr: *mut c_void,
     size: usize,
     still_committed: bool,
-    memid: mi_memid_t,
+    memid: MemId,
     subproc: *mut mi_subproc_t,
 ) {
-    let MemIdView::Os(memid) = MemId::view(memid) else {
+    let Some(memid) = memid.as_os() else {
         return;
     };
     let subproc = SubprocPtr::new(subproc);
@@ -1032,7 +1029,7 @@ unsafe fn _mi_os_free_ex_typed(
 /// OS configuration, primitive dispatch, and current-subprocess lookup must be
 /// initialized and stable.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_free(p: *mut c_void, size: usize, memid: mi_memid_t) {
+pub(crate) unsafe fn _mi_os_free(p: *mut c_void, size: usize, memid: MemId) {
     // SAFETY: this wrapper supplies full committed accounting and delegates
     // current-subprocess selection while preserving the raw backing contract.
     unsafe { _mi_os_free_ex(p, size, true, memid, core::ptr::null_mut()) };
@@ -1150,7 +1147,7 @@ unsafe fn mi_os_alloc_aligned_memid(
     alignment: usize,
     commit: bool,
     allow_large: bool,
-) -> Option<(NonNull<c_void>, MemId<OsMem>)> {
+) -> Option<(NonNull<c_void>, MemId)> {
     if size == 0 {
         return None;
     }
@@ -1305,7 +1302,7 @@ unsafe fn mi_os_alloc_aligned_memid(
 
     let p = NonNull::new(p)?;
     let os_base = OsMemPtr::new(os_base)?;
-    let memid = MemId::<OsMem>::os(
+    let memid = MemId::os(
         Some(os_base),
         crate::core_types::ReservedBytes::new(os_size),
         crate::core_types::InitiallyCommitted(commit),
@@ -1353,10 +1350,10 @@ unsafe fn mi_os_alloc_committed(size: usize) -> Option<CommittedOsAllocation> {
 /// the returned mapping with the published MemId. A nonnull output is set to
 /// NONE before validation and remains NONE on failure.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_alloc(size: usize, memid: *mut mi_memid_t) -> *mut c_void {
+pub(crate) unsafe extern "C" fn _mi_os_alloc(size: usize, memid: *mut MemId) -> *mut c_void {
     if !memid.is_null() {
         // SAFETY: the boundary contract makes the nonnull output uniquely writable.
-        unsafe { *memid = _mi_memid_none() };
+        unsafe { *memid = MemId::none() };
     }
     if size == 0 || memid.is_null() {
         return core::ptr::null_mut();
@@ -1379,14 +1376,13 @@ pub(crate) unsafe extern "C" fn _mi_os_alloc(size: usize, memid: *mut mi_memid_t
     // SAFETY: the output remains uniquely writable, and the committed status
     // supplies metadata for exactly the mapping returned to the caller.
     unsafe {
-        *memid = MemId::<OsMem>::os(
+        *memid = MemId::os(
             Some(base),
             size,
             crate::core_types::InitiallyCommitted(true),
             initially_zero,
             pinned,
-        )
-        .into_raw();
+        );
     }
     p
 }
@@ -1398,10 +1394,10 @@ pub(crate) unsafe extern "C" fn _mi_os_alloc(size: usize, memid: *mut mi_memid_t
 /// the returned mapping with the published MemId. A nonnull output is set to
 /// NONE before validation and remains NONE on failure.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_zalloc(size: usize, memid: *mut mi_memid_t) -> *mut c_void {
+pub(crate) unsafe extern "C" fn _mi_os_zalloc(size: usize, memid: *mut MemId) -> *mut c_void {
     if !memid.is_null() {
         // SAFETY: the boundary contract makes the nonnull output uniquely writable.
-        unsafe { *memid = _mi_memid_none() };
+        unsafe { *memid = MemId::none() };
     }
     if size == 0 || memid.is_null() {
         return core::ptr::null_mut();
@@ -1423,20 +1419,19 @@ pub(crate) unsafe extern "C" fn _mi_os_zalloc(size: usize, memid: *mut mi_memid_
     if !initially_zero.0 {
         // SAFETY: the successful committed mapping is writable for at least the
         // original requested `size`, matching the legacy zalloc zeroing extent.
-        unsafe { _mi_memzero_aligned(p, size) };
+        unsafe { crate::pal::memset_fast(p.cast::<u8>(), 0, size) };
     }
 
     // SAFETY: the output remains uniquely writable, and zalloc has established
     // zeroed requested bytes before publishing the matching committed MemId.
     unsafe {
-        *memid = MemId::<OsMem>::os(
+        *memid = MemId::os(
             Some(base),
             backing_size,
             crate::core_types::InitiallyCommitted(true),
             InitiallyZero(true),
             pinned,
-        )
-        .into_raw();
+        );
     }
     p
 }
@@ -1449,11 +1444,11 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned(
     alignment: usize,
     commit: bool,
     allow_large: bool,
-    memid: *mut mi_memid_t,
+    memid: *mut MemId,
 ) -> *mut c_void {
     if !memid.is_null() {
         unsafe {
-            *memid = _mi_memid_none();
+            *memid = MemId::none();
         }
     }
     if size == 0 || memid.is_null() {
@@ -1469,7 +1464,7 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned(
     };
     // SAFETY: the boundary contract makes `memid` uniquely writable, and the
     // typed result guarantees this raw MemId describes the returned pointer.
-    unsafe { *memid = new_memid.into_raw() };
+    unsafe { *memid = new_memid };
     p.as_ptr()
 }
 
@@ -1481,11 +1476,11 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
     offset: usize,
     commit: bool,
     allow_large: bool,
-    memid: *mut mi_memid_t,
+    memid: *mut MemId,
 ) -> *mut c_void {
     if !memid.is_null() {
         unsafe {
-            *memid = _mi_memid_none();
+            *memid = MemId::none();
         }
     }
     let os_page_size = _mi_os_page_size_typed();
@@ -1652,19 +1647,17 @@ mod tests {
             assert!(alignment.is_power_of_two());
 
             let alloc_and_check = || {
-                let mut memid = _mi_memid_none();
+                let mut memid = MemId::none();
                 let p = _mi_os_alloc_aligned(size, alignment, true, false, &mut memid);
                 assert!(!p.is_null());
-                let MemIdView::Os(os) = MemId::view(memid) else {
-                    panic!("expected OS memid");
-                };
+                let os = memid.as_os().expect("expected OS memid");
                 assert_eq!(os.base.map(OsMemPtr::as_ptr), Some(p));
                 assert_eq!(os.size.get(), size);
                 assert_eq!((p as usize) % alignment, 0);
                 (p, memid)
             };
 
-            let free_os = |(p, memid): (*mut c_void, mi_memid_t)| {
+            let free_os = |(p, memid): (*mut c_void, MemId)| {
                 _mi_os_free(p, size, memid);
             };
 
@@ -1761,14 +1754,13 @@ mod tests {
     #[test]
     fn plain_allocators_publish_none_for_zero_size() {
         let os_memid = || {
-            MemId::<OsMem>::os(
+            MemId::os(
                 None,
                 ReservedBytes::new(16),
                 InitiallyCommitted(true),
                 InitiallyZero(false),
                 Pinned(false),
             )
-            .into_raw()
         };
 
         let mut alloc_memid = os_memid();
@@ -1776,14 +1768,14 @@ mod tests {
         // consulting OS configuration or invoking a primitive allocation.
         let alloc = unsafe { _mi_os_alloc(0, &mut alloc_memid) };
         assert!(alloc.is_null());
-        assert!(matches!(MemId::view(alloc_memid), MemIdView::None));
+        assert_eq!(alloc_memid, MemId::None);
 
         let mut zalloc_memid = os_memid();
         // SAFETY: `zalloc_memid` is uniquely writable; zero size rejects before
         // consulting OS configuration or invoking a primitive allocation.
         let zalloc = unsafe { _mi_os_zalloc(0, &mut zalloc_memid) };
         assert!(zalloc.is_null());
-        assert!(matches!(MemId::view(zalloc_memid), MemIdView::None));
+        assert_eq!(zalloc_memid, MemId::None);
     }
 
     fn assert_range(range: OsPageRange, start: usize, size: usize) {
@@ -2228,7 +2220,6 @@ mod tests {
     #[cfg(all(feature = "secure", unix, not(miri)))]
     #[test]
     fn prop_secure_guard_page_set_and_reset_fallback() {
-        use crate::internal::memid::mi_memid_t;
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
 
@@ -2255,7 +2246,7 @@ mod tests {
         for _ in 0..16 {
             let pages = rng.gen_range(2..=6usize);
             let total_size = pages * guard_size;
-            let mut memid = mi_memid_t::default();
+            let mut memid = MemId::none();
             // SAFETY: allocates a private OS range owned exclusively by this test.
             let base = unsafe { _mi_os_alloc(total_size, &mut memid) };
             assert!(!base.is_null());
@@ -2270,8 +2261,14 @@ mod tests {
             }
 
             // Pinned ranges are skipped and stay accessible.
-            let mut pinned_memid = memid;
-            pinned_memid.is_pinned = true;
+            let os_mem = memid.as_os().expect("OS allocation must carry MemId::Os");
+            let pinned_memid = MemId::os(
+                os_mem.base,
+                os_mem.size,
+                InitiallyCommitted(memid.initially_committed()),
+                InitiallyZero(memid.initially_zero()),
+                Pinned(true),
+            );
             assert!(unsafe { _mi_os_secure_guard_page_set_at(guard_addr, pinned_memid) });
             assert!(is_readable(guard_addr));
 

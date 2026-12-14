@@ -77,8 +77,8 @@ pub(super) unsafe fn mi_arena_os_alloc_aligned(
     request: ArenaOsAllocRequest,
     commit: bool,
     allow_large: bool,
-) -> Result<(NonNull<c_void>, mi_memid_t), mi_memid_t> {
-    let mut memid = crate::core_types::MemId::<crate::core_types::NoneMem>::none().into_raw();
+) -> Result<(NonNull<c_void>, crate::core_types::MemId), crate::core_types::MemId> {
+    let mut memid = crate::core_types::MemId::none();
     if mi_option_is_enabled(mi_option_t::mi_option_disallow_os_alloc) {
         mi_set_errno(ENOMEM);
         return Err(memid);
@@ -121,8 +121,8 @@ pub(super) unsafe fn mi_arena_os_alloc_aligned(
 /// The returned pointer is the successful non-null address or null on failure;
 /// `memid` receives the matching result state in both cases.
 pub(super) fn mi_write_arena_os_allocation_result(
-    result: Result<(NonNull<c_void>, mi_memid_t), mi_memid_t>,
-    memid: &mut mi_memid_t,
+    result: Result<(NonNull<c_void>, crate::core_types::MemId), crate::core_types::MemId>,
+    memid: &mut crate::core_types::MemId,
 ) -> *mut c_void {
     let (start, allocated_memid) = match result {
         Ok((start, memid)) => (start.as_ptr(), memid),
@@ -169,9 +169,8 @@ pub(super) unsafe fn mi_arena_reserve(
     arena_reserve = _mi_align_up(arena_reserve, MI_ARENA_SLICE_SIZE);
 
     if (1..=128).contains(&arena_count) {
-        let multiplier = 1usize << _mi_clamp(arena_count / 8, 0, 16);
-        let mut reserve = 0usize;
-        if !mi_mul_overflow(multiplier, arena_reserve, &mut reserve) {
+        let multiplier = 1usize << (arena_count / 8).clamp(0, 16);
+        if let Some(reserve) = multiplier.checked_mul(arena_reserve) {
             arena_reserve = reserve;
         }
     }
@@ -317,7 +316,7 @@ unsafe fn mi_reserve_os_memory_ex2(
     {
         return ENOMEM;
     }
-    let mut memid = crate::core_types::MemId::<crate::core_types::NoneMem>::none().into_raw();
+    let mut memid = crate::core_types::MemId::none();
     // SAFETY: allocator OS state is initialized; the local MemId output is
     // uniquely writable and will remain paired with this allocation.
     let start = unsafe {
@@ -340,8 +339,8 @@ unsafe fn mi_reserve_os_memory_ex2(
     } {
         crate::allocator::options::_mi_verbose_message(format_args!(
             "reserved {} KiB memory{}\n",
-            _mi_divide_up(size, 1024),
-            if memid.is_pinned {
+            size.div_ceil(1024),
+            if memid.is_pinned() {
                 " (in large os pages)"
             } else {
                 ""
@@ -357,14 +356,14 @@ unsafe fn mi_reserve_os_memory_ex2(
             _mi_os_free_ex(
                 start,
                 size,
-                memid.initially_committed,
+                memid.initially_committed(),
                 memid,
                 ptr::null_mut(),
             )
         };
         crate::allocator::options::_mi_verbose_message(format_args!(
             "failed to reserve {} KiB memory\n",
-            _mi_divide_up(size, 1024)
+            size.div_ceil(1024)
         ));
         ENOMEM
     }
@@ -426,7 +425,7 @@ unsafe fn mi_manage_os_memory_ex2(
     start: OsMemPtr,
     size: crate::types::ReservedBytes,
     numa_node: crate::types::NumaNode,
-    memid: mi_memid_t,
+    memid: crate::core_types::MemId,
 ) -> bool {
     let subproc = subproc.as_ptr();
     let start = start.as_ptr();
@@ -443,7 +442,7 @@ unsafe fn mi_manage_os_memory_ex2(
     let slice_granularity = if min_arena_size < MI_ARENA_MIN_SIZE {
         1
     } else {
-        MI_BCHUNK_BITS
+        BCHUNK_BITS
     };
     let slice_count =
         crate::internal::_mi_align_down(size / MI_ARENA_SLICE_SIZE, slice_granularity);
@@ -451,7 +450,7 @@ unsafe fn mi_manage_os_memory_ex2(
     if slice_count > mi_arena_max_slice_count() {
         crate::allocator::options::_mi_warning_message_fmt(format_args!(
             "cannot use OS memory since it is too large for one arena (size {} MiB)\n",
-            size / crate::internal::bits::MI_MiB
+            size / crate::types::MI_MiB
         ));
         return false;
     }
@@ -459,8 +458,8 @@ unsafe fn mi_manage_os_memory_ex2(
     if total_size < min_arena_size {
         crate::allocator::options::_mi_warning_message_fmt(format_args!(
             "cannot use OS memory since it is not large enough (size {} KiB, minimum required is {} KiB)",
-            size / crate::internal::bits::MI_KiB,
-            min_arena_size / crate::internal::bits::MI_KiB
+            size / crate::types::MI_KiB,
+            min_arena_size / crate::types::MI_KiB
         ));
         return false;
     }
@@ -492,14 +491,13 @@ unsafe fn mi_manage_os_memory_ex2(
 /// must not race allocator use.
 #[cfg(mi_pal = "hooks")]
 pub(crate) unsafe fn mi_manage_os_memory(start: *mut c_void, size: usize, is_zero: bool) -> bool {
-    let memid = crate::types::MemId::<crate::types::ExternalMem>::external(
+    let memid = crate::types::MemId::external(
         crate::types::OsMemPtr::new(start),
         crate::types::ReservedBytes::new(size),
         crate::types::InitiallyCommitted(true),
         crate::types::InitiallyZero(is_zero),
         crate::types::Pinned(true),
-    )
-    .into_raw();
+    );
     let Some(start_ptr) = crate::types::OsMemPtr::new(start) else {
         return false;
     };

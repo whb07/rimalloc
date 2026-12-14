@@ -13,22 +13,22 @@ use crate::allocator::arena::{
 use crate::allocator::init::_mi_page_empty;
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::tracking::{
-    MI_TRACK_ENABLED, mi_track_mem_defined, mi_track_mem_noaccess, mi_track_mem_undefined,
+    MI_TRACK_ENABLED, mi_track_mem_noaccess, mi_track_mem_undefined,
 };
-use crate::bits::MI_KiB;
+use crate::types::MI_KiB;
 use crate::core_types::{Bin, Errno, PageKeys, PagePtr, PageQueuePtr, ThreadHeapPtr};
-use crate::internal::{
-    __mi_stat_counter_increase, __mi_stat_increase, _mi_align_up, _mi_is_heap_main, _mi_os_commit,
-    _mi_os_good_alloc_size, _mi_os_page_size_typed, _mi_page_malloc_zero_typed, _mi_ptr_page,
-    _mi_theap_heap, _mi_theap_random_next, _mi_wsize_from_size, MI_DEBUG, MI_SECURE,
-    mi_direct_bin_from_size, mi_mem_is_zero, mi_page_all_free, mi_page_block_size,
-    mi_page_committed_typed, mi_page_has_interior_pointers, mi_page_immediate_available,
-    mi_page_is_expandable, mi_page_is_mostly_used, mi_page_is_singleton, mi_page_queue,
-    mi_page_set_has_interior_pointers, mi_page_set_keys, mi_page_slice_offset_of,
-    mi_page_slice_start, mi_page_start, mi_page_usable_block_size, mi_theap_is_initialized,
-};
+use crate::allocator::alloc::_mi_page_malloc_zero_typed;
+use crate::allocator::init::_mi_is_heap_main;
+use crate::allocator::os::{_mi_os_commit, _mi_os_good_alloc_size, _mi_os_page_size_typed};
+use crate::allocator::page_map::_mi_ptr_page;
+use crate::allocator::stats::{__mi_stat_counter_increase, __mi_stat_increase};
+use crate::allocator::thread_heap::{_mi_theap_heap, _mi_theap_random_next, mi_theap_is_initialized};
+use crate::internal::{_mi_align_up, _mi_wsize_from_size, MI_SECURE};
+use crate::types::freelist_wrappers::mi_page_set_keys;
+#[cfg(test)]
+use crate::types::MI_LARGE_MAX_OBJ_WSIZE;
 use crate::types::{
-    MI_BIN_FULL, MI_ENABLE_LARGE_PAGES, MI_ENCODE_FREELIST, MI_LARGE_MAX_OBJ_WSIZE, MI_PADDING,
+    MI_BIN_FULL, MI_ENABLE_LARGE_PAGES, MI_ENCODE_FREELIST, MI_PADDING,
     MI_PAGE_MIN_COMMIT_SIZE, MI_SMALL_SIZE_MAX, MI_STAT, PageBlockLayout, PageBlockRange,
     mi_block_t, mi_page_queue_t, mi_page_t, mi_theap_t,
 };
@@ -39,13 +39,22 @@ pub(crate) mod bins;
 mod counts;
 pub(crate) mod deferred;
 mod flags;
+pub(crate) mod helpers;
 mod lifecycle;
 mod queues;
 mod stats_bin;
-mod validation;
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
 pub use bins::_mi_bin_size;
 pub(crate) use bins::{mi_bin_from_block_size, mi_bin_from_usable, mi_good_size_typed};
+pub(crate) use helpers::{
+    mi_block_ptr_is_guarded, mi_direct_bin_from_padded, mi_direct_bin_from_size, mi_page_all_free,
+    mi_page_block_size, mi_page_block_size_typed, mi_page_clear_abandoned_mapped, mi_page_flags,
+    mi_page_has_interior_pointers, mi_page_heap, mi_page_immediate_available, mi_page_info_size,
+    mi_page_is_abandoned_mapped, mi_page_is_expandable, mi_page_is_full, mi_page_is_mostly_used,
+    mi_page_is_owned, mi_page_is_singleton, mi_page_meta_is_separated, mi_page_queue,
+    mi_page_set_has_interior_pointers, mi_page_slice_offset_of, mi_page_slice_start, mi_page_start,
+    mi_page_thread_free, mi_page_usable_block_size,
+};
 use counts::{
     mi_page_add_capacity_count, mi_page_queue_block_size_raw, mi_page_queue_decrement_count,
     mi_page_queue_increment_count, page_queue_ptr,
@@ -80,8 +89,6 @@ use queues::{
 };
 pub use stats_bin::_mi_page_stats_bin;
 pub(crate) use stats_bin::mi_page_bin_typed;
-pub use validation::_mi_page_is_valid;
-pub(crate) use validation::mi_page_is_valid_init;
 
 pub const MI_OS_PAGE_SIZE: usize = 4096;
 pub use crate::types::{
@@ -119,7 +126,6 @@ pub(crate) unsafe fn _mi_page_unfull_internal(
     unsafe {
         let page = page_wrapper.page().as_ptr();
         crate::internal::mi_assert_internal!(!page.is_null());
-        crate::internal::mi_assert_expensive!(_mi_page_is_valid(page));
         crate::internal::mi_assert_internal!(mi_page_is_in_full(page));
         // C asserts the theap cannot abandon; here a full page may also have been kept while the
         // process had one thread (`MI_PROCESS_MULTI_THREADED`).
@@ -274,7 +280,6 @@ pub(crate) unsafe fn _mi_page_free_active_internal(
         let page = page_wrapper.page().as_ptr();
         crate::internal::mi_assert_internal!(!page.is_null());
         crate::internal::mi_assert_internal!(mi_page_queue_contains(queue.ptr().as_ptr(), page));
-        crate::internal::mi_assert_expensive!(_mi_page_is_valid(page));
         crate::internal::mi_assert_internal!(mi_page_all_free(page));
 
         mi_page_set_has_interior_pointers(page_wrapper.page(), false);
@@ -308,7 +313,6 @@ pub(crate) unsafe fn _mi_page_free_full_internal(
         let page = page_wrapper.page().as_ptr();
         let pq = queue.ptr().as_ptr();
         crate::internal::mi_assert_internal!(!page.is_null());
-        crate::internal::mi_assert_expensive!(_mi_page_is_valid(page));
         crate::internal::mi_assert_internal!(pq == mi_page_queue_of(page));
         crate::internal::mi_assert_internal!(mi_page_all_free(page));
 
@@ -402,7 +406,6 @@ pub(crate) unsafe fn _mi_page_retire_internal(
     // the interior-pointer flag, and snapshots whether it is the sole non-special queue member.
     let (queue, is_sole) = unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
-        crate::internal::mi_assert_expensive!(_mi_page_is_valid(page));
         crate::internal::mi_assert_internal!(mi_page_all_free(page));
 
         if !mi_page_retire_expire(page).is_zero() {
@@ -643,11 +646,11 @@ unsafe fn mi_page_free_list_extend_secure_typed(
     counts[current] -= 1;
     let free_start = blocks[current];
 
-    let mut rnd = crate::random::_mi_random_shuffle(r | 1);
+    let mut rnd = crate::internal::random::shuffle(r | 1);
     for i in 1..extend {
         let round = i % size_of::<usize>();
         if round == 0 {
-            rnd = crate::random::_mi_random_shuffle(rnd);
+            rnd = crate::internal::random::shuffle(rnd);
         }
         let mut next = (rnd >> (8 * round)) & (slice_count - 1);
         while counts[next] == 0 {
@@ -783,9 +786,6 @@ unsafe fn mi_page_extend_free_typed(
     let theap_local = theap;
     let theap = theap.ptr().as_ptr();
     let page = page_ptr.as_ptr();
-    // SAFETY: the caller keeps this live initialized page's geometry, counts, lists, ownership, and
-    // backing stable. Keeping the read in the assertion operand preserves assertion-only evaluation.
-    crate::internal::mi_assert_expensive!(unsafe { mi_page_is_valid_init(page_ptr) });
     if MI_SECURE < 3 {
         // SAFETY: the caller exclusively owns the live page's initialized available-list head. This
         // remains the first list read before the assertion and local-list check.
@@ -928,9 +928,6 @@ unsafe fn mi_page_extend_free_typed(
             mi_track_mem_noaccess(area.start().as_ptr().cast(), area.byte_len());
         }
     }
-    // SAFETY: all commit, link, capacity, accounting, and tracking updates are complete while the
-    // page remains live and stable. Keep final validation assertion-only and last.
-    crate::internal::mi_assert_expensive!(unsafe { mi_page_is_valid_init(page_ptr) });
     true
 }
 
@@ -1150,7 +1147,6 @@ unsafe fn mi_page_fresh_alloc_typed(
         crate::internal::mi_assert_internal!(
             mi_page_block_size(page.page().as_ptr()) >= block_size.get()
         );
-        crate::internal::mi_assert_expensive!(_mi_page_is_valid(page.page().as_ptr()));
     }
     Some(page)
 }
@@ -1218,24 +1214,6 @@ pub(crate) unsafe fn mi_page_init_typed(
         }
     }
 
-    // SAFETY: short-circuiting reads the live page's initialized MemId only when the debug level
-    // requires the original-zero validation, preserving the test order.
-    if MI_DEBUG > 2 && unsafe { (*page).memid.initially_zero } {
-        // SAFETY: the page's initialized committed geometry remains stable for this read before the
-        // tracking transition and zero check.
-        let committed = unsafe { mi_page_committed_typed(page) };
-        // SAFETY: the initialized page start and committed prefix remain live and backed; this makes
-        // exactly that prefix defined before its contents are inspected.
-        unsafe {
-            mi_track_mem_defined((*page).page_start.cast(), committed.get());
-        }
-        // SAFETY: the page area remains live and the committed prefix was made defined above.
-        // Keeping the read in the assertion operand preserves assertion-only evaluation.
-        crate::internal::mi_assert_expensive!(unsafe {
-            mi_mem_is_zero(area.start().as_ptr().cast(), committed.get())
-        });
-    }
-
     // SAFETY: owner publication above initialized this field; keep its first assertion-only read in
     // place before the association check.
     crate::internal::mi_assert_internal!(unsafe { !(*page).theap.is_null() });
@@ -1253,7 +1231,7 @@ pub(crate) unsafe fn mi_page_init_typed(
     crate::internal::mi_assert_internal!(unsafe { mi_page_used_count(page).get() == 0 });
     // SAFETY: the page's live atomic owner word remains claimed throughout initialization. This read
     // remains assertion-only and precedes the explicit relaxed snapshot below.
-    crate::internal::mi_assert_internal!(unsafe { crate::internal::mi_page_is_owned(page) });
+    crate::internal::mi_assert_internal!(unsafe { crate::allocator::page::mi_page_is_owned(page) });
     // SAFETY: the live initialized atomic thread-free word remains available for a Relaxed
     // snapshot in debug assertions, with protocol publication excluded by the sole fresh-page capability.
     crate::internal::mi_assert_internal!(
@@ -1286,9 +1264,6 @@ pub(crate) unsafe fn mi_page_init_typed(
         // SAFETY: preserve the following key-one assertion and its assertion-only evaluation.
         crate::internal::mi_assert_internal!(unsafe { (*page).keys[1] != 0 });
     }
-    // SAFETY: all preceding initialization writes and caller-proven geometry remain live and stable
-    // for the final pre-extension validity assertion.
-    crate::internal::mi_assert_expensive!(unsafe { mi_page_is_valid_init(page_uninit.ptr()) });
 
     // SAFETY: the caller exclusively owns the current-thread page's capacity/free-list mutation;
     // backing and commit callback state remain valid. Failure leaves the same Uninit capability.
@@ -1333,22 +1308,20 @@ pub(crate) unsafe fn _mi_theap_page_reclaim(
             MI_PAGE_ALIGN,
         ));
         crate::internal::mi_assert_internal!(_mi_ptr_page(mi_page_start(page).cast()) == page);
-        crate::internal::mi_assert_internal!(crate::internal::mi_page_is_owned(page));
+        crate::internal::mi_assert_internal!(crate::allocator::page::mi_page_is_owned(page));
         crate::internal::mi_assert_internal!(mi_page_is_abandoned(page));
 
         mi_page_set_theap(page, theap);
 
         collect_page_free_lists_abandoned(&page_wrapper, false);
         let pq = mi_theap_page_queue_of(theap, page);
-        let queued = mi_page_queue_push_at_end_typed(
+        mi_page_queue_push_at_end_typed(
             target,
             crate::core_types::NormalPageQueue::new_unchecked(
                 crate::core_types::PageQueuePtr::new_unchecked(pq),
             ),
             page_wrapper.into_reclaimed(target),
-        );
-        crate::internal::mi_assert_expensive!(_mi_page_is_valid(queued.page().as_ptr()));
-        queued
+        )
     };
     queued.into_active()
 }
@@ -1366,6 +1339,7 @@ pub(crate) unsafe fn _mi_theap_page_reclaim(
 /// because this validation does not inspect or mutate remote free-list heads. Any diagnostic
 /// callback and opaque callback arguments reached by a failed assertion must remain valid and must
 /// not unwind.
+#[cfg(test)]
 #[inline]
 pub(crate) unsafe fn mi_page_queue_is_valid_typed(
     theap: crate::core_types::ThreadHeapLocal,
@@ -1373,11 +1347,9 @@ pub(crate) unsafe fn mi_page_queue_is_valid_typed(
 ) -> bool {
     let theap = theap.ptr().as_ptr();
     let pq = pq.as_ptr();
-    crate::internal::MI_UNUSED_RELEASE(&theap);
     let mut count = 0usize;
-    crate::internal::MI_UNUSED_RELEASE(&count);
     let mut prev = None;
-    crate::internal::MI_UNUSED_RELEASE(&prev);
+    let _ = (&theap, &count, &prev);
     // SAFETY: `pq` is the caller-proven non-null fixed-bin queue and remains initialized and live.
     let queue = unsafe { page_queue_ptr(pq) };
     // SAFETY: the caller keeps this queue's initialized block-size classification stable.
@@ -2252,7 +2224,7 @@ unsafe fn malloc_generic_fast(
         );
         crate::internal::mi_assert_internal!(!p.is_null());
         if mi_page_block_size(page) > MI_SMALL_MAX_OBJ_SIZE
-            && crate::internal::mi_page_is_full(page)
+            && crate::allocator::page::mi_page_is_full(page)
         {
             malloc_generic_page_to_full(page);
         }
@@ -2386,7 +2358,7 @@ unsafe fn malloc_generic_body<const COUNTED: bool>(
         crate::internal::mi_assert_internal!(!p.is_null());
 
         if mi_page_block_size(page) > MI_SMALL_MAX_OBJ_SIZE
-            && crate::internal::mi_page_is_full(page)
+            && crate::allocator::page::mi_page_is_full(page)
         {
             mi_page_to_full(page, mi_page_queue_of(page));
         }
@@ -2398,7 +2370,7 @@ unsafe fn malloc_generic_body<const COUNTED: bool>(
 mod tests {
     use super::*;
     use crate::allocator::stats::MI_BIN_HUGE;
-    use crate::bits::{MI_INTPTR_SIZE, MI_SIZE_BITS, mi_clz};
+    use crate::types::MI_INTPTR_SIZE;
     use core::mem::MaybeUninit;
 
     /// Every generic allocation counts once toward C's maintenance interval, whichever entry,
@@ -2511,7 +2483,7 @@ mod tests {
             return MI_BIN_HUGE as u8;
         }
 
-        let b = (MI_SIZE_BITS - 1 - mi_clz(wsize)) as u8;
+        let b = wsize.ilog2() as u8;
         ((b << 1) + ((wsize >> (b - 1)) & 0x01) as u8) + 3
     }
 

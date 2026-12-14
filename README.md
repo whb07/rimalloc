@@ -60,7 +60,9 @@ optional `os_alloc`/`os_free`/`os_decommit`/`os_commit`, `lock_enter`/`lock_exit
 for IRQ/preemption masking, and `MIN_ARENA_SIZE` down to 2 MiB), register it
 with `set_platform!`, and donate memory with `hooks::add_region` (or supply
 `os_alloc`). Use `Rimalloc::try_alloc_atomic` / `hooks::try_alloc_atomic` for
-lock-free allocations inside IRQ or atomic contexts.
+lock-free allocations from an already-warmed `ThreadContext` (giving IRQ
+handlers a dedicated per-CPU `ThreadContext` rather than interrupting an
+in-progress allocator call on the same context).
 
 See `tests/bare_metal_kernel/src/main.rs` for a complete EL1 AArch64 kernel
 booted on QEMU (`scripts/check-bare-metal-qemu.sh`).

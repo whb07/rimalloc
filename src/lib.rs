@@ -86,7 +86,7 @@
     )
 )]
 #![deny(rustdoc::broken_intra_doc_links)]
-#![warn(rustdoc::bare_urls)]
+#![warn(missing_docs, missing_debug_implementations, rustdoc::bare_urls)]
 
 #[cfg(any(feature = "std", miri))]
 extern crate std;
@@ -159,11 +159,16 @@ pub mod __artifact {
 /// Internal bridge consumed solely by `rimalloc-capi` to implement the minimal
 /// `rimalloc_*` C ABI. Not part of the Rust public API.
 #[doc(hidden)]
+#[allow(missing_docs)]
 pub mod __capi {
     use core::ffi::c_void;
     use core::ptr;
 
-    pub type RawHeap = crate::types::mi_heap_t;
+    #[repr(C)]
+    #[derive(Debug)]
+    pub struct RawHeap {
+        _private: [u8; 0],
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -301,23 +306,25 @@ pub mod __capi {
     /// Must not race with allocator teardown.
     #[inline]
     pub unsafe fn heap_new() -> *mut RawHeap {
-        unsafe { crate::allocator::heap::mi_heap_new() }
+        unsafe { crate::allocator::heap::mi_heap_new().cast::<RawHeap>() }
+    }
+
+    /// # Safety
+    /// `heap` must be null or a live heap returned by `heap_new`, with no
+    /// concurrent operations on `heap`.
+    #[inline]
+    pub unsafe fn heap_destroy(heap: *mut RawHeap) {
+        unsafe { crate::allocator::heap::mi_heap_destroy(heap.cast::<crate::types::mi_heap_t>()) }
     }
 
     /// # Safety
     /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
-    pub unsafe fn heap_destroy(heap: *mut RawHeap) {
-        unsafe { crate::allocator::heap::mi_heap_destroy(heap) }
-    }
-
-    /// # Safety
-    /// `heap` must be null or a live current-thread heap returned by `heap_new`.
-    #[inline]
     pub unsafe fn heap_alloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
         let Some(align) = valid_align(align) else {
             return ptr::null_mut();
         };
+        let heap = heap.cast::<crate::types::mi_heap_t>();
         unsafe {
             if align == 1 || crate::allocator::aligned::mi_malloc_satisfies_alignment(size, align) {
                 crate::allocator::alloc::mi_heap_malloc(heap, size)
@@ -328,12 +335,13 @@ pub mod __capi {
     }
 
     /// # Safety
-    /// `heap` must be null or a live current-thread heap returned by `heap_new`.
+    /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
     pub unsafe fn heap_zalloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
         let Some(align) = valid_align(align) else {
             return ptr::null_mut();
         };
+        let heap = heap.cast::<crate::types::mi_heap_t>();
         unsafe {
             if align == 1 || crate::allocator::aligned::mi_malloc_satisfies_alignment(size, align) {
                 crate::allocator::alloc::mi_heap_zalloc(heap, size)
@@ -344,8 +352,8 @@ pub mod __capi {
     }
 
     /// # Safety
-    /// `heap` must be null or a live current-thread heap returned by `heap_new`,
-    /// and `p` must be null or a live allocation from that heap.
+    /// `heap` must be null or a live heap returned by `heap_new`, and `p` must
+    /// be null or a live allocation from that heap.
     #[inline]
     pub unsafe fn heap_realloc(
         heap: *mut RawHeap,
@@ -356,6 +364,7 @@ pub mod __capi {
         let Some(align) = valid_align(align) else {
             return ptr::null_mut();
         };
+        let heap = heap.cast::<crate::types::mi_heap_t>();
         unsafe {
             if align == 1
                 || (crate::allocator::aligned::mi_malloc_satisfies_alignment(new_size, align)
@@ -384,6 +393,7 @@ pub(crate) mod types;
 /// Hidden helpers for Criterion benches only. Not part of the public API.
 #[cfg(feature = "bench")]
 #[doc(hidden)]
+#[allow(missing_docs, missing_debug_implementations)]
 pub mod __bench {
     pub use crate::allocator::aligned::{
         mi_malloc_aligned, mi_realloc_aligned, mi_zalloc_aligned,

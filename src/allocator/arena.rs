@@ -2333,6 +2333,16 @@ pub(crate) unsafe fn _mi_arenas_page_abandon(
     unsafe { _mi_arenas_page_abandon_internal(page, current_theap) }
 }
 
+/// Link a detached, claimed, abandoned non-arena page onto `heap`'s
+/// OS-abandoned tracking list during heap-teardown thread-heap detachment.
+///
+/// # Safety
+/// `heap` must identify live heap metadata, and `page` must be a detached
+/// non-arena abandoned page with clear `next`/`prev` queue links.
+pub(crate) unsafe fn _mi_arenas_os_abandoned_push(heap: HeapPtr, page: PagePtr) {
+    unsafe { os_abandoned::push_front(heap, page) };
+}
+
 /// Re-publish a claimed abandoned arena page through mapped-abandoned state.
 ///
 /// # Safety

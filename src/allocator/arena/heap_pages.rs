@@ -225,17 +225,31 @@ unsafe extern "C" fn mi_heap_delete_page(
     // SAFETY: exclusive source-heap deletion keeps this page's initialized owner state stable for
     // classification before any queue/list mutation.
     let is_abandoned = unsafe { mi_page_is_abandoned(page) };
-    if is_abandoned {
-        // SAFETY: classification above established abandoned state for this live page; exclusive
-        // deletion excludes a competing non-protocol metadata transition.
-        let abandoned = unsafe { crate::allocator::raw_bridge::assume_abandoned_page(page_ptr) };
-        let Ok(owned) = abandoned.try_claim_ownership() else {
-            crate::internal::mi_assert_internal!(false);
-            return false;
+    let owned = if is_abandoned {
+        // Pages detached during `mi_heap_free_theaps` arrive pre-claimed
+        // (`mi_page_is_owned(page)`) so no concurrent remote `mi_free` can
+        // mutate `arena_pages` or `os_abandoned_pages` across the handoff.
+        // Previously abandoned pages acquire that ownership claim here.
+        let owned = if unsafe { mi_page_is_owned(page) } {
+            unsafe { crate::allocator::raw_bridge::assume_owned_abandoned_page(page_ptr) }
+        } else {
+            let abandoned =
+                unsafe { crate::allocator::raw_bridge::assume_abandoned_page(page_ptr) };
+            let Ok(owned) = abandoned.try_claim_ownership() else {
+                crate::internal::mi_assert_internal!(false);
+                return false;
+            };
+            owned
         };
-        // SAFETY: the claimed page retains stable heap/MemId/list state; null current thread heap
-        // selects atomic source stats while abandoned publication is removed.
-        unsafe { _mi_arenas_page_unabandon_internal(&owned, None) };
+        // SAFETY: the claimed page retains stable heap/MemId/list state; null
+        // current thread heap selects atomic source stats while abandoned
+        // publication is removed. Clear any stale `page->theap` hint before
+        // migrating or freeing.
+        unsafe {
+            _mi_arenas_page_unabandon_internal(&owned, None);
+            (*page).theap = ptr::null_mut();
+        }
+        owned
     } else {
         // SAFETY: the live page's initialized thread-free atomic remains stable under exclusive
         // heap deletion; this RMW must acquire its owner bit before any metadata mutation.
@@ -250,8 +264,12 @@ unsafe extern "C" fn mi_heap_delete_page(
             page_ptr.set_queue_next(None);
             page_ptr.set_queue_prev(None);
             mi_page_set_theap(page, ptr::null_mut());
+            crate::allocator::raw_bridge::assume_owned_abandoned_page(page_ptr)
         }
-    }
+    };
+    // SAFETY: drain pending remote frees under the claimed abandoned witness so `used == 0`
+    // classification below is exact.
+    unsafe { crate::allocator::page::collect_page_free_lists_abandoned(&owned, false) };
     // SAFETY: the abandoned branch claimed ownership before typed unabandon, while the local branch
     // idempotently set the owner bit before detaching and marking the page abandoned.
     crate::internal::mi_assert_internal!(unsafe { mi_page_is_abandoned(page) });

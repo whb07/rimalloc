@@ -7,8 +7,9 @@ the Rust allocator artifact.
 
 Current intentional differences are:
 
-- a safe Rust facade (`MiMalloc` and owned allocation wrappers) alongside the
-  explicitly unsafe raw C-shaped facade;
+- a minimalist 5-type safe Rust facade (`Rimalloc`, `Heap`, `Stats`, `Config`,
+  `AllocError`) with zero unmangled exports in the default `rlib`, plus a
+  separate sealed 14-symbol C/interposition crate (`rimalloc-capi`);
 - crate-private semantic types in `src/types/`, internally aliased as
   `core_types`, around the translated C-compatible representation;
 - opt-in C ABI/interposition build modes instead of unconditional symbol

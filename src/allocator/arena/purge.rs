@@ -172,7 +172,7 @@ pub(crate) unsafe extern "C" fn _mi_arenas_free(p: *mut c_void, size: usize, mem
 
 fn mi_arena_purge_delay() -> c_long {
     mi_option_get(mi_option_t::mi_option_purge_delay)
-        * mi_option_get(mi_option_t::mi_option_arena_purge_mult)
+        .saturating_mul(mi_option_get(mi_option_t::mi_option_arena_purge_mult))
 }
 
 #[inline(never)]
@@ -489,7 +489,7 @@ unsafe fn mi_arenas_try_purge(
                         .cast::<i64>(),
                 )
                 .store(
-                    now + ((delay as mi_msecs_t) / 10),
+                    now.saturating_add((delay as mi_msecs_t) / 10),
                     crate::core_types::MemoryOrder::Release,
                 )
             };
@@ -502,6 +502,7 @@ unsafe fn mi_arenas_try_purge(
         };
         let mut all_visited = true;
         let mut any_purged = false;
+        let mut any_still_pending = false;
         for arena_offset in 0..max_arena {
             let mut i = arena_offset + arena_start;
             if i >= max_arena {
@@ -520,7 +521,9 @@ unsafe fn mi_arenas_try_purge(
                 let purged = unsafe { mi_arena_try_purge(arena, now, force) };
                 if purged >= 0 {
                     any_purged = true;
-                    if purged >= 1 {
+                    if purged == 0 {
+                        any_still_pending = true;
+                    } else {
                         if max_purge_count <= 1 {
                             all_visited = false;
                             break;
@@ -530,9 +533,10 @@ unsafe fn mi_arenas_try_purge(
                 }
             }
         }
-        if all_visited && !any_purged {
-            // SAFETY: the aligned live subprocess expiration field is cleared atomically only after
-            // no arena reported pending or due work during this guarded traversal.
+        if all_visited && (!any_purged || (!any_still_pending && arenas_expire == i64::MAX)) {
+            // SAFETY: the aligned live subprocess expiration field is cleared atomically once no
+            // arena has remaining pending work (including resetting the clockless `i64::MAX`
+            // sentinel after a complete forced drain so subsequent scheduled purges can publish).
             unsafe {
                 crate::core_types::AtomicI64Field::from_raw(
                     ptr::addr_of_mut!((*subproc.cast::<MiSubprocPrefix>()).purge_expire)

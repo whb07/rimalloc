@@ -32,16 +32,21 @@ for profile_flag in "" "--release"; do
 
   kernel="${target_dir}/${target}/${profile_name}/rimalloc_bare_metal_kernel"
   echo "+ qemu-system-aarch64 ($profile_name): $kernel"
-  output="$(
-    qemu-system-aarch64 \
+  if ! output="$(
+    python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], timeout=30).returncode)' \
+      qemu-system-aarch64 \
       -machine virt \
       -cpu cortex-a57 \
       -m 32M \
       -nographic \
       -monitor none \
       -semihosting-config enable=on,target=native \
-      -kernel "$kernel" </dev/null
-  )"
+      -kernel "$kernel" </dev/null 2>&1
+  )"; then
+    printf '%s\n' "$output" >&2
+    echo "bare-metal QEMU test failed ($profile_name)" >&2
+    exit 1
+  fi
   printf '%s\n' "$output"
   if ! printf '%s\n' "$output" | grep -q "OK: rimalloc bare-metal aarch64 kernel test passed"; then
     echo "bare-metal kernel ($profile_name) did not print expected pass banner" >&2

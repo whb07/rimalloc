@@ -71,9 +71,13 @@ bench-diagnostics = ["std"]
 # `cargo build -p rimalloc-capi --release --features interpose` for the
 # malloc-interposing shared library.
 c-abi = []
-# Compile and link the C++ operator new/delete override shim.
+# Compile and link the C++ operator new/delete override shim (emits global
+# Itanium C++ override symbols on ELF targets; enable only when intentionally
+# overriding C++ allocation, or via `rimalloc-capi`).
 cxx-overrides = ["c-abi"]
-# The C ABI, the C++ overrides, and the C library's allocator names.
+# The C ABI, the C++ overrides, and the C library's allocator names (emits
+# global libc/C++ override symbols or macOS malloc-zone constructors; note that
+# `--all-features` activates this feature).
 interpose = ["c-abi", "cxx-overrides"]
 [package.metadata.docs.rs]
 features = ["std"]

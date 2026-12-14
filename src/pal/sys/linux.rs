@@ -106,10 +106,6 @@ pub(crate) const _SC_PHYS_PAGES: c_int = 85;
 pub(crate) const _SC_PAGESIZE: c_int = 39;
 #[cfg(target_os = "android")]
 pub(crate) const _SC_PHYS_PAGES: c_int = 98;
-#[cfg(target_os = "linux")]
-pub(crate) const _PC_PATH_MAX: c_int = 4;
-#[cfg(target_os = "android")]
-pub(crate) const _PC_PATH_MAX: c_int = 5;
 pub(crate) const RTLD_DEFAULT: *mut c_void = core::ptr::null_mut();
 
 #[repr(C)]
@@ -182,8 +178,6 @@ unsafe extern "C" {
     #[cfg(target_os = "android")]
     pub(crate) fn getenv(name: *const c_char) -> *const c_char;
     pub(crate) fn sysconf(name: c_int) -> c_long;
-    pub(crate) fn pathconf(path: *const c_char, name: c_int) -> c_long;
-    pub(crate) fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
     pub(crate) fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> c_int;
     pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
     pub(crate) fn sched_yield() -> c_int;

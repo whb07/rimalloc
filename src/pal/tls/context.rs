@@ -50,6 +50,12 @@ impl Default for ThreadContext {
     }
 }
 
+impl core::fmt::Debug for ThreadContext {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ThreadContext").finish_non_exhaustive()
+    }
+}
+
 #[inline(always)]
 fn current() -> NonNull<ThreadContext> {
     // SAFETY: `set_platform!` defines this symbol from the embedder's

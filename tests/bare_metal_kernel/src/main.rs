@@ -24,7 +24,7 @@ use core::panic::PanicInfo;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use rimalloc::{Rimalloc, hooks};
+use rimalloc::{Rimalloc, Stats, hooks};
 
 #[global_allocator]
 static GLOBAL: Rimalloc = Rimalloc;
@@ -159,6 +159,14 @@ _start:
     msr sctlr_el1, x0
     isb
 
+    // Install an EL1 exception vector table (`VBAR_EL1`) so any unexpected
+    // synchronous/alignment/MMU fault fails fast via semihosting exit(1)
+    // instead of looping silently in QEMU.
+    adrp x0, __exception_vectors
+    add x0, x0, :lo12:__exception_vectors
+    msr vbar_el1, x0
+    isb
+
     // Clear DAIF IRQ mask so we can verify real hardware IRQ save/restore.
     msr daifclr, #2
 
@@ -180,6 +188,17 @@ _start:
     wfe
     b 3b
 
+.balign 2048
+__exception_vectors:
+    .rept 16
+    b __unhandled_el1_exception
+    .balign 128
+    .endr
+
+__unhandled_el1_exception:
+    bl el1_fault_abort
+    b 3b
+
 .section .rodata.boot_tables, "a"
 .balign 4096
 __boot_l1_table:
@@ -197,6 +216,12 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn el1_fault_abort() -> ! {
+    uart_writeln("FAIL: unhandled EL1 exception");
+    semihosting_exit(1)
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
     uart_writeln("rimalloc bare-metal aarch64 kernel starting...");
 
@@ -205,11 +230,14 @@ extern "C" fn kmain() -> ! {
     assert_eq!(read_sctlr_el1() & 1, 1, "Stage-1 EL1 MMU must be enabled");
     assert_eq!(read_daif() & (1 << 7), 0, "IRQ bit should start clear");
 
-    // Donate the 4 MiB static RAM region (intentionally marked dirty/non-zero
-    // to exercise full zeroing on bare metal).
+    // Pre-fill the 4 MiB static RAM region with non-zero poison (`0xA5`) before
+    // donating it with `is_zero = false` so `alloc_zeroed` and
+    // `try_alloc_zeroed_atomic` genuinely prove dirty-RAM zeroing rather than
+    // relying on QEMU's zero-initialized guest RAM.
     let heap_start = core::ptr::addr_of_mut!(__heap_start);
     let heap_len = core::ptr::addr_of!(__heap_end) as usize - heap_start as usize;
     assert_eq!(heap_len, 4 << 20);
+    unsafe { heap_start.write_bytes(0xA5, heap_len) };
     let donated = unsafe {
         hooks::add_region(NonNull::new_unchecked(heap_start), heap_len, false)
     };
@@ -289,6 +317,15 @@ extern "C" fn kmain() -> ! {
         GLOBAL.dealloc(atomic_z.as_ptr(), small);
     }
 
+    // 4. `Stats::capture()` exercises nested `subprocs_lock` + `heaps_lock`
+    // under hardware `DAIF` save/restore: verify IRQs remain unmasked afterward.
+    let snap = Stats::capture();
+    assert!(snap.reserved_bytes > 0);
+    assert!(snap.committed_bytes >= snap.reserved_bytes);
+    assert!(snap.arena_count >= 1);
+    assert!(snap.pages_active >= 1);
+    assert!(snap.active_threads >= 1);
+
     // Final invariant check: all locks balanced and IRQs unmasked.
     assert_eq!(
         LOCK_ENTERS.load(Ordering::Relaxed),
@@ -300,12 +337,18 @@ extern "C" fn kmain() -> ! {
     semihosting_exit(0)
 }
 
+struct UartWriter;
+
+impl core::fmt::Write for UartWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        uart_write(s.as_bytes());
+        Ok(())
+    }
+}
+
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    uart_write(b"PANIC: ");
-    if let Some(loc) = info.location() {
-        uart_write(loc.file().as_bytes());
-    }
-    uart_write(b"\n");
+    use core::fmt::Write as _;
+    let _ = writeln!(UartWriter, "PANIC: {info}");
     semihosting_exit(1)
 }

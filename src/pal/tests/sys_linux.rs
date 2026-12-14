@@ -53,7 +53,6 @@ const _: () = {
     assert!(sys::SYS_getrandom == libc::SYS_getrandom);
     assert!(sys::_SC_PAGESIZE == libc::_SC_PAGESIZE);
     assert!(sys::_SC_PHYS_PAGES == libc::_SC_PHYS_PAGES);
-    assert!(sys::_PC_PATH_MAX == libc::_PC_PATH_MAX);
     assert!(size_of::<sys::c_ulong>() == size_of::<libc::c_ulong>());
     assert!(size_of::<sys::ssize_t>() == size_of::<libc::ssize_t>());
     assert!(size_of::<sys::pthread_key_t>() == size_of::<libc::pthread_key_t>());

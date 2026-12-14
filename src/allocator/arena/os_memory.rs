@@ -198,14 +198,17 @@ pub(super) unsafe fn mi_arena_reserve(
     }
 
     let min_reserve = crate::prim::arena_min_size();
-    let req_align = min_reserve.min(MI_ARENA_MAX_CHUNK_OBJ_SIZE);
-    // Keep standard 32 MiB+ arenas adding a full chunk headroom, while small
-    // kernel arenas (`min_reserve < 32 MiB`) add only slice/metadata slack so a
-    // small-page request reserves `min_reserve` (e.g. 2 MiB) instead of `2 * min_reserve`.
-    let meta_headroom = if min_reserve < MI_ARENA_MIN_SIZE {
-        MI_ARENA_SLICE_SIZE * 2
+    let small_meta_headroom = MI_ARENA_SLICE_SIZE * 4;
+    // Compact small-arena reservations (`min_reserve < 32 MiB`) only apply when
+    // `req_size + info_slices` fits inside Chunk 0 (`<= 32 MiB`). Requests that
+    // cannot fit inside Chunk 0 alongside `info_slices` must start at Chunk 1
+    // and occupy whole 32 MiB (`MI_ARENA_MAX_CHUNK_OBJ_SIZE`) bbitmap chunks.
+    let (req_align, meta_headroom) = if min_reserve < MI_ARENA_MIN_SIZE
+        && req_size.saturating_add(small_meta_headroom) <= MI_ARENA_MIN_SIZE
+    {
+        (min_reserve, small_meta_headroom)
     } else {
-        req_align
+        (MI_ARENA_MAX_CHUNK_OBJ_SIZE, MI_ARENA_MAX_CHUNK_OBJ_SIZE)
     };
     let req_size = _mi_align_up(req_size.saturating_add(meta_headroom), req_align);
     if arena_reserve < req_size {
@@ -347,6 +350,9 @@ unsafe fn mi_reserve_os_memory_ex2(
     let Some(size) = size.get().checked_next_multiple_of(MI_ARENA_SLICE_SIZE) else {
         return ENOMEM;
     };
+    if size < crate::prim::arena_min_size() {
+        return ENOMEM;
+    }
     let mut memid = crate::core_types::MemId::<crate::core_types::NoneMem>::none().into_raw();
     // SAFETY: allocator OS state is initialized; the local MemId output is
     // uniquely writable and will remain paired with this allocation.
@@ -384,8 +390,18 @@ unsafe fn mi_reserve_os_memory_ex2(
         0
     } else {
         // SAFETY: registration failed without taking ownership; the live OS
-        // allocation is released using its exact size, commit state, and MemId.
-        unsafe { _mi_os_free_ex(start, size, commit, memid, ptr::null_mut()) };
+        // allocation is released using its exact size, actual MemId initial
+        // commit charge (`memid.initially_committed`, which is true on
+        // overcommit backends even when `commit` was false), and MemId.
+        unsafe {
+            _mi_os_free_ex(
+                start,
+                size,
+                memid.initially_committed,
+                memid,
+                ptr::null_mut(),
+            )
+        };
         crate::allocator::options::_mi_verbose_message(format_args!(
             "failed to reserve {} KiB memory\n",
             _mi_divide_up(size, 1024)

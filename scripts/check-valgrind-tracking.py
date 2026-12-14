@@ -31,6 +31,17 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < 64; i++) assert(p[i] == 0x5A);
     rimalloc_free_sized(p, 128, 16);
 
+    for (size_t align = 64; align <= 4096; align *= 64) {
+      uint8_t *ap = (uint8_t *)rimalloc_zalloc(32, align);
+      assert(ap != NULL && ((uintptr_t)ap % align) == 0);
+      for (size_t i = 0; i < 32; i++) assert(ap[i] == 0);
+      memset(ap, 0x33, 32);
+      ap = (uint8_t *)rimalloc_realloc(ap, 96, align);
+      assert(ap != NULL && ((uintptr_t)ap % align) == 0);
+      for (size_t i = 0; i < 32; i++) assert(ap[i] == 0x33);
+      rimalloc_free_sized(ap, 96, align);
+    }
+
     rimalloc_heap_t *heap = rimalloc_heap_new();
     assert(heap != NULL);
     void *h = rimalloc_heap_alloc(heap, 48, 8);

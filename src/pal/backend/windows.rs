@@ -429,6 +429,17 @@ impl contract::Services for Os {
         unsafe { stream == sys::__acrt_iob_func(1) || stream == sys::__acrt_iob_func(2) }
     }
 
+    fn get_errno() -> c_int {
+        // SAFETY: UCRT's `_errno()` returns this thread's errno slot.
+        let slot = unsafe { sys::_errno() };
+        if slot.is_null() {
+            0
+        } else {
+            // SAFETY: checked non-null above.
+            unsafe { *slot }
+        }
+    }
+
     fn set_errno(err: c_int) {
         // SAFETY: UCRT's `_errno()` returns this thread's writable errno slot.
         let slot = unsafe { sys::_errno() };
@@ -518,23 +529,6 @@ impl contract::Services for Os {
                 (*pinfo).page_faults = counters.PageFaultCount as usize;
             }
         }
-    }
-
-    unsafe fn realpath(name: *const c_char, resolved: *mut c_char) -> *mut c_char {
-        // SAFETY: the caller sized `resolved` from `path_max`.
-        let len = unsafe {
-            sys::GetFullPathNameA(name, sys::MAX_PATH as u32, resolved, ptr::null_mut())
-        };
-        // A path that does not fit is reported as the size it needs.
-        if len == 0 || len as usize >= sys::MAX_PATH {
-            ptr::null_mut()
-        } else {
-            resolved
-        }
-    }
-
-    fn path_max() -> isize {
-        sys::MAX_PATH as isize
     }
 }
 

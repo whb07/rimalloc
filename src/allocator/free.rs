@@ -1308,18 +1308,16 @@ pub(crate) unsafe fn mi_route_usable_size_typed(
         return crate::core_types::UsableSize::new(0);
     }
     if MI_DEBUG == 0 && !cfg!(feature = "secure") && MI_GUARDED == 0 {
-        let Some(user) = crate::core_types::UserPtr::new(p.cast_mut()) else {
+        // Use `_mi_checked_ptr_page` so uninitialized page maps or dangling
+        // ZST pointers return `0` safely rather than dereferencing a null
+        // page-map/submap slot.
+        let page = unsafe { crate::internal::_mi_checked_ptr_page(p) };
+        if page.is_null() {
             return crate::core_types::UsableSize::new(0);
-        };
-        // SAFETY: this unchecked release configuration requires `p` to name a
-        // live allocator allocation; the page map and its registration remain
-        // initialized and stable against teardown for lookup.
-        let Some(page) = (unsafe { mi_lookup_pointer_page(user) }) else {
-            return crate::core_types::UsableSize::new(0);
-        };
+        }
         // SAFETY: lookup couples `p` to this live page; its allocation geometry,
         // padding, guard metadata, and backing remain stable for the size query.
-        return unsafe { _mi_usable_size_typed(p, page.as_ptr()) };
+        return unsafe { _mi_usable_size_typed(p, page) };
     }
     // SAFETY: the caller provides the conditional live-allocation and
     // diagnostic-string obligations required by pointer validation; page-map
@@ -1507,7 +1505,10 @@ pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
 #[inline]
 pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize) {
     unsafe {
-        crate::internal::mi_assert!(alignment != 0 && (p as usize).is_multiple_of(alignment));
+        crate::internal::mi_assert!(
+            crate::internal::_mi_is_power_of_two(alignment)
+                && (p.is_null() || (p as usize).is_multiple_of(alignment))
+        );
         mi_free_size(p, size);
     }
 }
@@ -1519,7 +1520,10 @@ pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, align
 #[allow(dead_code)]
 pub unsafe extern "C" fn mi_free_aligned(p: *mut c_void, alignment: usize) {
     unsafe {
-        crate::internal::mi_assert!(alignment != 0 && (p as usize).is_multiple_of(alignment));
+        crate::internal::mi_assert!(
+            crate::internal::_mi_is_power_of_two(alignment)
+                && (p.is_null() || (p as usize).is_multiple_of(alignment))
+        );
         mi_free(p);
     }
 }

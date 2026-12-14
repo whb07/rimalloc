@@ -8,7 +8,7 @@ use core::ptr::NonNull;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use rimalloc::{Rimalloc, hooks};
+use rimalloc::{Rimalloc, Stats, hooks};
 
 #[path = "support/hooks_embedder.rs"]
 mod embedder;
@@ -186,4 +186,20 @@ fn a_region_too_small_for_an_arena_is_refused() {
     // SAFETY: the mapping is fresh and exclusively owned.
     assert!(!unsafe { hooks::add_region(region.ptr, REGION, true) });
     embedder::os_free(region.ptr, REGION);
+}
+
+#[test]
+fn overaligned_os_alloc_and_stats_capture_round_trip_on_hooks() {
+    let layout = Layout::from_size_align(512 << 10, 256 << 10).unwrap();
+    for _ in 0..8 {
+        let block = Rimalloc
+            .allocate_zeroed(layout)
+            .expect("overaligned OS alloc");
+        assert_eq!((block.as_ptr().cast::<u8>() as usize) % (256 << 10), 0);
+        unsafe { Rimalloc.deallocate(block.cast(), layout) };
+    }
+    Rimalloc.collect(true);
+    let snap = Stats::capture();
+    assert!(snap.peak_committed_bytes >= snap.committed_bytes);
+    assert!(snap.peak_reserved_bytes >= snap.reserved_bytes);
 }

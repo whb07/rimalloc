@@ -404,12 +404,6 @@ pub(crate) fn yield_now() {
 }
 
 #[inline]
-pub(crate) fn path_max() -> isize {
-    // SAFETY: the path is a nul-terminated literal.
-    unsafe { sys::pathconf(c"/".as_ptr(), sys::_PC_PATH_MAX) as isize }
-}
-
-#[inline]
 pub(crate) fn cxx_get_new_handler() -> *mut c_void {
     // SAFETY: a process-global lookup of a nul-terminated symbol name.
     unsafe { sys::dlsym(sys::RTLD_DEFAULT, c"_ZSt15get_new_handlerv".as_ptr()) }

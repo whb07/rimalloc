@@ -706,6 +706,9 @@ where
 {
     crate::internal::mi_debug_assert!(cycle > 0);
     crate::internal::mi_debug_assert!(cycle <= MI_BFIELD_BITS);
+    if bfield == 0 {
+        return true;
+    }
     let start = (tseq as u32 as usize) % cycle;
     crate::internal::mi_debug_assert!(start <= cycle);
     let cycle_mask = mi_bfield_mask(cycle - start, start);
@@ -778,6 +781,7 @@ unsafe fn mi_bitmap_try_find_and_claim_visit(
         crate::internal::mi_debug_assert!(n == 1);
         let claim_fun = arg1 as *mut ThreadLocalClaimCallback;
         let claim_data = &mut *(arg2 as *mut mi_claim_fun_data_t);
+        let _irq_guard = crate::pal::IrqGuard::enter();
         let chunk = &(*bitmap).chunks[chunk_idx];
         let mut cidx = 0usize;
         if mi_bchunk_try_find_and_clear(chunk, &mut cidx) {
@@ -1698,68 +1702,72 @@ where
 {
     unsafe {
         let chunk_count = mi_bbitmap_chunk_count(bbitmap);
-        let cmap_max_count = mi_bbitmap_chunk_count(bbitmap).div_ceil(MI_BFIELD_BITS);
+        let cmap_max_count = chunk_count.div_ceil(MI_BFIELD_BITS);
         let chunk_acc = (*bbitmap).chunk_max_accessed.load(Ordering::Relaxed);
         let cmap_acc = chunk_acc / MI_BFIELD_BITS;
         let cmap_acc_bits = 1 + (chunk_acc % MI_BFIELD_BITS);
         let cmap_mask = mi_bfield_mask(cmap_max_count, 0);
         let cmap_cycle = cmap_acc + 1;
         let bbin = mi_chunkbin_of(n);
-        let mut cmap_idx = 0usize;
         let mut found = false;
-        let _ = mi_bfield_cycle_iterate(cmap_mask, tseq, cmap_cycle, |cmap_idx_in_cycle| {
-            cmap_idx = cmap_idx_in_cycle;
+        let mut higher_cmap_mask: mi_bfield_t = 0;
+
+        let try_claim_in_bin =
+            |cmap_idx: usize, cmap_entry_cycle: usize, ibin, cmap_bin: mi_bfield_t| -> bool {
+            let mut claimed = false;
+            let _ = mi_bfield_cycle_iterate(cmap_bin, tseq, cmap_entry_cycle, |eidx| {
+                let chunk_idx = (cmap_idx * MI_BFIELD_BITS) + eidx;
+                if chunk_idx >= chunk_count {
+                    return true;
+                }
+                let chunk = &mut (*bbitmap).chunks[chunk_idx];
+                let mut cidx = 0usize;
+                if on_find(chunk, n, &mut cidx) {
+                    if cidx == 0 && ibin == MI_CBIN_NONE {
+                        let valid_bits = (*bbitmap).bit_count.load(Ordering::Relaxed);
+                        if valid_bits == 0 || (chunk_idx + 1) * MI_BCHUNK_BITS <= valid_bits {
+                            mi_bbitmap_set_chunk_bin(&mut *bbitmap, chunk_idx, bbin);
+                        }
+                    }
+                    *pidx = (chunk_idx * MI_BCHUNK_BITS) + cidx;
+                    crate::internal::mi_debug_assert!(*pidx + n <= mi_bbitmap_max_bits(bbitmap));
+                    claimed = true;
+                    return false;
+                }
+                mi_bbitmap_chunkmap_try_clear(&mut *bbitmap, chunk_idx);
+                true
+            });
+            claimed
+        };
+
+        let _ = mi_bfield_cycle_iterate(cmap_mask, tseq, cmap_cycle, |cmap_idx| {
             let cmap_entry = (*bbitmap).chunkmap.bfields[cmap_idx].load(Ordering::Relaxed);
+            if cmap_entry == 0 {
+                return true;
+            }
             let cmap_entry_cycle = if cmap_idx != cmap_acc {
                 MI_BFIELD_BITS
             } else {
                 cmap_acc_bits
             };
-            if cmap_entry == 0 {
-                return true;
-            }
             let mut cmap_bins = [0usize; MI_CBIN_COUNT as usize];
             cmap_bins[MI_CBIN_NONE as usize] = cmap_entry;
             let mut ibin = MI_CBIN_SMALL;
             while (ibin as i32) < (MI_CBIN_NONE as i32) {
                 let cmap_bin = (*bbitmap).chunkmap_bins[ibin as usize].bfields[cmap_idx]
                     .load(Ordering::Relaxed);
-                cmap_bins[ibin as usize] = cmap_bin & cmap_entry;
+                let masked = cmap_bin & cmap_entry;
+                cmap_bins[ibin as usize] = masked;
+                if (ibin as i32) > (bbin as i32) && masked != 0 {
+                    higher_cmap_mask |= 1usize << cmap_idx;
+                }
                 cmap_bins[MI_CBIN_NONE as usize] &= !cmap_bin;
                 ibin = mi_chunkbin_inc(ibin);
             }
             let mut ibin = MI_CBIN_SMALL;
             loop {
-                let cmap_bin = cmap_bins[ibin as usize];
-                let mut eidx = 0usize;
-                let _ =
-                    mi_bfield_cycle_iterate(cmap_bin, tseq, cmap_entry_cycle, |eidx_in_cycle| {
-                        eidx = eidx_in_cycle;
-                        let chunk_idx = (cmap_idx * MI_BFIELD_BITS) + eidx;
-                        if chunk_idx >= chunk_count {
-                            return true;
-                        }
-                        let chunk = &mut (*bbitmap).chunks[chunk_idx];
-                        let mut cidx = 0usize;
-                        if on_find(chunk, n, &mut cidx) {
-                            if cidx == 0 && ibin == MI_CBIN_NONE {
-                                let valid_bits = (*bbitmap).bit_count.load(Ordering::Relaxed);
-                                if valid_bits == 0 || (chunk_idx + 1) * MI_BCHUNK_BITS <= valid_bits
-                                {
-                                    mi_bbitmap_set_chunk_bin(&mut *bbitmap, chunk_idx, bbin);
-                                }
-                            }
-                            *pidx = (chunk_idx * MI_BCHUNK_BITS) + cidx;
-                            crate::internal::mi_debug_assert!(
-                                *pidx + n <= mi_bbitmap_max_bits(bbitmap)
-                            );
-                            found = true;
-                            return false;
-                        }
-                        mi_bbitmap_chunkmap_try_clear(&mut *bbitmap, chunk_idx);
-                        true
-                    });
-                if found {
+                if try_claim_in_bin(cmap_idx, cmap_entry_cycle, ibin, cmap_bins[ibin as usize]) {
+                    found = true;
                     break;
                 }
                 if ibin == MI_CBIN_NONE {
@@ -1773,6 +1781,35 @@ where
             }
             !found
         });
+        if !found && higher_cmap_mask != 0 {
+            // Fallback pass: if neither `<= bbin` nor unassigned `MI_CBIN_NONE`
+            // chunks had room (e.g. in a fixed-region, RAM-capped, or exclusive
+            // arena whose chunks were previously tagged with a larger size-class
+            // bin), scan only `cmap_idx` words that observed `ibin > bbin` chunks.
+            let _ = mi_bfield_cycle_iterate(higher_cmap_mask, tseq, cmap_cycle, |cmap_idx| {
+                let cmap_entry = (*bbitmap).chunkmap.bfields[cmap_idx].load(Ordering::Relaxed);
+                if cmap_entry == 0 {
+                    return true;
+                }
+                let cmap_entry_cycle = if cmap_idx != cmap_acc {
+                    MI_BFIELD_BITS
+                } else {
+                    cmap_acc_bits
+                };
+                let mut ibin = mi_chunkbin_inc(bbin);
+                while (ibin as i32) < (MI_CBIN_NONE as i32) {
+                    let cmap_bin = (*bbitmap).chunkmap_bins[ibin as usize].bfields[cmap_idx]
+                        .load(Ordering::Relaxed)
+                        & cmap_entry;
+                    if try_claim_in_bin(cmap_idx, cmap_entry_cycle, ibin, cmap_bin) {
+                        found = true;
+                        break;
+                    }
+                    ibin = mi_chunkbin_inc(ibin);
+                }
+                !found
+            });
+        }
         found
     }
 }

@@ -371,8 +371,11 @@ pub(super) unsafe fn visit_heaps(
     let Some(heaps) = registry.lock_heaps(candidate) else {
         return false;
     };
-    drop(registry);
     // SAFETY: the public entrypoint requires a valid callback and argument for
-    // this call, including its reentrancy and no-unwind obligations.
-    unsafe { heaps.visit(visitor, arg) }
+    // this call, including its reentrancy and no-unwind obligations. Keep
+    // `registry` alive until `heaps.visit` releases `heaps_lock` so nested
+    // `hooks::Lock` guards always unlock in strict LIFO order.
+    let ok = unsafe { heaps.visit(visitor, arg) };
+    drop(registry);
+    ok
 }

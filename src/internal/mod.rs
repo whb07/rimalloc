@@ -54,7 +54,6 @@ pub(crate) use crate::allocator::thread_heap::_mi_theap_random_next;
 use crate::core_types::PageQueuePtr;
 #[cfg(feature = "guarded")]
 use crate::core_types::{GuardedConfig, GuardedDecision};
-pub(crate) use cstr::{_mi_strlen, _mi_strnlen};
 pub(crate) use crate::os::{
     _mi_os_alloc, _mi_os_commit, _mi_os_commit_ex, _mi_os_free, _mi_os_free_ex,
     _mi_os_good_alloc_size, _mi_os_has_overcommit, _mi_os_has_virtual_reserve,

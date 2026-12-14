@@ -169,12 +169,19 @@ fn main() {
     };
     #[cfg(not(feature = "bench-diagnostics"))]
     let diagnostics = "{}";
-    let mut occupied_bytes = 0usize;
-    let mut capacity_bytes = 0usize;
-    // SAFETY: both outputs are valid local `usize` storage.
-    let has_occupancy =
-        unsafe { mi_bench_page_occupancy(&mut occupied_bytes, &mut capacity_bytes) };
-    let occupancy_ratio = if has_occupancy {
+    #[cfg(feature = "bench-diagnostics")]
+    let (has_occupancy, occupied_bytes, capacity_bytes) = {
+        let (mut used, mut cap) = (0usize, 0usize);
+        // SAFETY: both outputs are valid local `usize` storage.
+        (
+            unsafe { mi_bench_page_occupancy(&mut used, &mut cap) },
+            used,
+            cap,
+        )
+    };
+    #[cfg(not(feature = "bench-diagnostics"))]
+    let (has_occupancy, occupied_bytes, capacity_bytes) = (false, 0usize, 0usize);
+    let occupancy_ratio = if has_occupancy && capacity_bytes > 0 {
         (occupied_bytes as f64 / capacity_bytes as f64).clamp(0.0, 1.0)
     } else {
         0.0
@@ -192,11 +199,22 @@ fn main() {
     let remote_p999 = percentile(&mut remote_samples, 999, 1000);
     let concurrent_remote_p99 = percentile(&mut concurrent_remote_samples, 99, 100);
     let concurrent_remote_p999 = percentile(&mut concurrent_remote_samples, 999, 1000);
+    // Darwin reports `ru_maxrss` in bytes; Linux and FreeBSD report KiB.
+    let maxrss_to_kib = |rss: libc::c_long| -> u64 {
+        let rss = rss.max(0) as u64;
+        if cfg!(target_os = "macos") {
+            rss / 1024
+        } else {
+            rss
+        }
+    };
+    let peak_rss_kib = maxrss_to_kib(usage_after.ru_maxrss);
+    let baseline_peak_rss_kib = maxrss_to_kib(usage_before.ru_maxrss);
     println!(
         "{{\"schema\":1,\"artifact_mode\":\"default-rust\",\"peak_rss_kib\":{},\"baseline_peak_rss_kib\":{},\"peak_rss_delta_kib\":{},\"committed_bytes\":{},\"live_requested_bytes\":{},\"page_occupancy\":{},\"page_occupied_bytes\":{},\"page_capacity_bytes\":{},\"page_search_length\":{},\"minor_page_faults\":{},\"major_page_faults\":{},\"sampled_alloc_free_p99_ns\":{},\"sampled_alloc_free_p999_ns\":{},\"sampled_remote_free_p99_ns\":{},\"sampled_remote_free_p999_ns\":{},\"sampled_concurrent_remote_free_p99_ns\":{},\"sampled_concurrent_remote_free_p999_ns\":{},\"allocator\":{}}}",
-        usage_after.ru_maxrss,
-        usage_before.ru_maxrss,
-        usage_after.ru_maxrss.saturating_sub(usage_before.ru_maxrss),
+        peak_rss_kib,
+        baseline_peak_rss_kib,
+        peak_rss_kib.saturating_sub(baseline_peak_rss_kib),
         stats.committed_bytes,
         live_requested_bytes,
         occupancy_ratio,

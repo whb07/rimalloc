@@ -111,8 +111,8 @@ crate::pal::pic_static! {
         heap_main: ptr::null_mut(),
         heaps: ptr::null_mut(),
         heaps_lock: mi_lock_t::new(),
-        thread_count: AtomicUsize::new(0),
-        thread_total_count: AtomicUsize::new(0),
+        thread_count: AtomicUsize::new(1),
+        thread_total_count: AtomicUsize::new(1),
         heap_count: AtomicUsize::new(0),
         heap_total_count: AtomicUsize::new(0),
         memid: mi_memid_none(),
@@ -801,13 +801,12 @@ unsafe fn mi_process_init_inner() {
                 let _ = crate::allocator::page_map::_mi_page_map_init();
             }
             crate::prim::_mi_prim_thread_init_auto_done();
-            // The static thread heap belongs to the thread recorded as its
-            // owner, which is this one unless another thread touched the main
-            // heap first; this thread then gets an ordinary heap below.
-            if mi_is_main_thread_fast() {
-                _mi_theap_default_set(ptr::addr_of_mut!(theap_main));
-            }
-            if !crate::allocator::init::_mi_thread_is_initialized() && !thread::init_default().is_null() {
+            // `thread::init_default()` assigns the static `theap_main` when this
+            // thread owns `tld_main`, or allocates an ordinary TLD/theap if
+            // another thread claimed `mi_heap_main_init()` first.
+            if !crate::allocator::init::_mi_thread_is_initialized()
+                && !thread::init_default().is_null()
+            {
                 let heap = mi_heap_main();
                 if !heap.is_null() {
                     __mi_stat_increase_mt(

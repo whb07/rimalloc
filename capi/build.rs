@@ -30,11 +30,14 @@ fn main() {
         return;
     };
     let script = PathBuf::from(script);
-    // GNU ld rejects this export script next to the one rustc passes for a
-    // cdylib, and cannot read the bitcode-only objects of an LTO build. lld
-    // handles both; rustc already links with it on x86_64 Linux and ships it
-    // elsewhere.
-    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
+    // GNU ld on non-x86_64 Linux rejects this export script next to the one
+    // rustc passes for a cdylib, and cannot read the bitcode-only objects of an
+    // LTO build. Rust's bundled lld handles both on Linux; Android NDK and
+    // FreeBSD already drive their own lld directly and must not have the host
+    // sysroot's `gcc-ld` injected.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64")
+    {
         let sysroot = Command::new(env::var_os("RUSTC").expect("RUSTC"))
             .args(["--print", "sysroot"])
             .output()

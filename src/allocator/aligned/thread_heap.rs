@@ -1,16 +1,14 @@
 use core::ffi::c_void;
 
-use crate::allocator::alloc::{_mi_page_malloc_zero_typed, calloc_request_or_report};
-use crate::allocator::options::_mi_error_message_fmt;
+use crate::allocator::alloc::_mi_page_malloc_zero_typed;
 use crate::allocator::tracking::mi_track_malloc;
-use crate::core_types::Errno;
 use crate::internal::{mi_likely, mi_page_usable_block_size, mi_theap_malloc_use_guarded};
-use crate::allocator::init::MI_THEAP_INITASNULL;
 use crate::types::{MI_SMALL_SIZE_MAX, mi_theap_t};
 
 use super::{
     MI_GUARDED, MI_PAGE_MAX_OVERALLOC_ALIGN, aligned_layout_or_report,
     mi_theap_malloc_guarded_aligned, mi_theap_malloc_zero_aligned_at_generic,
+    raw_theap_to_local_opt,
 };
 
 /// # Safety
@@ -28,15 +26,7 @@ pub unsafe fn mi_theap_malloc_zero_aligned_at(
     else {
         return core::ptr::null_mut();
     };
-    let theap = if MI_THEAP_INITASNULL && theap.is_null() {
-        None
-    } else {
-        Some(unsafe {
-            crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
-            )
-        })
-    };
+    let theap = unsafe { raw_theap_to_local_opt(theap) };
     unsafe { mi_theap_malloc_zero_aligned_at_req(theap, layout, alignment, offset, usable) }
 }
 
@@ -102,229 +92,4 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at_req(
     }
 
     unsafe { mi_theap_malloc_zero_aligned_at_generic(theap, layout, alignment, offset, usable) }
-}
-
-#[inline]
-/// # Safety
-/// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
-/// `alignment` must be valid for aligned allocation.
-pub unsafe fn mi_theap_malloc_aligned_at(
-    theap: *mut mi_theap_t,
-    size: usize,
-    alignment: usize,
-    offset: usize,
-) -> *mut c_void {
-    let Some((layout, alignment, offset)) =
-        aligned_layout_or_report(size, alignment, offset, false)
-    else {
-        return core::ptr::null_mut();
-    };
-    let theap = if MI_THEAP_INITASNULL && theap.is_null() {
-        None
-    } else {
-        Some(unsafe {
-            crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
-            )
-        })
-    };
-    unsafe {
-        mi_theap_malloc_zero_aligned_at_req(theap, layout, alignment, offset, core::ptr::null_mut())
-    }
-}
-
-/// # Safety
-/// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
-/// `alignment` must be valid for aligned allocation.
-pub unsafe extern "C" fn mi_theap_malloc_aligned(
-    theap: *mut mi_theap_t,
-    size: usize,
-    alignment: usize,
-) -> *mut c_void {
-    let Some((layout, alignment, offset)) = aligned_layout_or_report(size, alignment, 0, false)
-    else {
-        return core::ptr::null_mut();
-    };
-    let theap = if MI_THEAP_INITASNULL && theap.is_null() {
-        None
-    } else {
-        Some(unsafe {
-            crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
-            )
-        })
-    };
-    unsafe {
-        mi_theap_malloc_zero_aligned_at_req(theap, layout, alignment, offset, core::ptr::null_mut())
-    }
-}
-
-#[inline]
-/// # Safety
-/// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
-/// `alignment` must be valid for aligned allocation.
-pub unsafe fn mi_theap_zalloc_aligned_at(
-    theap: *mut mi_theap_t,
-    size: usize,
-    alignment: usize,
-    offset: usize,
-) -> *mut c_void {
-    let Some((layout, alignment, offset)) = aligned_layout_or_report(size, alignment, offset, true)
-    else {
-        return core::ptr::null_mut();
-    };
-    let theap = if MI_THEAP_INITASNULL && theap.is_null() {
-        None
-    } else {
-        Some(unsafe {
-            crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
-            )
-        })
-    };
-    unsafe {
-        mi_theap_malloc_zero_aligned_at_req(theap, layout, alignment, offset, core::ptr::null_mut())
-    }
-}
-
-#[inline]
-/// # Safety
-/// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
-/// `alignment` must be valid for aligned allocation.
-pub unsafe fn mi_theap_zalloc_aligned(
-    theap: *mut mi_theap_t,
-    size: usize,
-    alignment: usize,
-) -> *mut c_void {
-    let Some((layout, alignment, offset)) = aligned_layout_or_report(size, alignment, 0, true)
-    else {
-        return core::ptr::null_mut();
-    };
-    let theap = if MI_THEAP_INITASNULL && theap.is_null() {
-        None
-    } else {
-        Some(unsafe {
-            crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
-            )
-        })
-    };
-    unsafe {
-        mi_theap_malloc_zero_aligned_at_req(theap, layout, alignment, offset, core::ptr::null_mut())
-    }
-}
-
-#[inline]
-/// # Safety
-/// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
-/// `alignment` must be valid for aligned allocation.
-pub unsafe fn mi_theap_calloc_aligned_at(
-    theap: *mut mi_theap_t,
-    count: usize,
-    size: usize,
-    alignment: usize,
-    offset: usize,
-) -> *mut c_void {
-    let Some(request) = calloc_request_or_report(count, size) else {
-        return core::ptr::null_mut();
-    };
-    let Some(alignment) = crate::core_types::Alignment::new(alignment) else {
-        if crate::internal::MI_DEBUG > 0 {
-            _mi_error_message_fmt(
-                Errno::EOVERFLOW,
-                format_args!(
-                    "aligned allocation requires the alignment to be a power-of-two (size {}, alignment {alignment})\n",
-                    request.total().get()
-                ),
-            );
-        }
-        return core::ptr::null_mut();
-    };
-    let offset = crate::core_types::AlignmentOffset::new(offset);
-    let theap = if MI_THEAP_INITASNULL && theap.is_null() {
-        None
-    } else {
-        Some(unsafe {
-            crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
-            )
-        })
-    };
-    unsafe { mi_theap_calloc_aligned_at_req(theap, request, alignment, offset) }
-}
-
-/// # Safety
-/// `theap` must be `None` only when lazy thread-heap initialization is enabled.
-pub(crate) unsafe fn mi_theap_calloc_aligned_at_req(
-    theap: Option<crate::core_types::ThreadHeapLocal>,
-    request: crate::core_types::CallocRequest,
-    alignment: crate::core_types::Alignment,
-    offset: crate::core_types::AlignmentOffset,
-) -> *mut c_void {
-    let size = request.total().get();
-    let layout = match crate::core_types::LayoutRequest::aligned_at(
-        size,
-        alignment.get(),
-        offset,
-        crate::core_types::Zeroed::Yes,
-    ) {
-        Ok(layout) => layout,
-        Err(_) => {
-            _mi_error_message_fmt(
-                Errno::EOVERFLOW,
-                format_args!(
-                    "aligned allocation request is too large (size {size}, alignment {})\n",
-                    alignment.get()
-                ),
-            );
-            return core::ptr::null_mut();
-        }
-    };
-    unsafe {
-        mi_theap_malloc_zero_aligned_at_req(theap, layout, alignment, offset, core::ptr::null_mut())
-    }
-}
-
-#[inline]
-/// # Safety
-/// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
-/// `alignment` must be valid for aligned allocation.
-pub unsafe fn mi_theap_calloc_aligned(
-    theap: *mut mi_theap_t,
-    count: usize,
-    size: usize,
-    alignment: usize,
-) -> *mut c_void {
-    let Some(request) = calloc_request_or_report(count, size) else {
-        return core::ptr::null_mut();
-    };
-    let Some(alignment) = crate::core_types::Alignment::new(alignment) else {
-        if crate::internal::MI_DEBUG > 0 {
-            _mi_error_message_fmt(
-                Errno::EOVERFLOW,
-                format_args!(
-                    "aligned allocation requires the alignment to be a power-of-two (size {}, alignment {alignment})\n",
-                    request.total().get()
-                ),
-            );
-        }
-        return core::ptr::null_mut();
-    };
-    let theap = if MI_THEAP_INITASNULL && theap.is_null() {
-        None
-    } else {
-        Some(unsafe {
-            crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
-            )
-        })
-    };
-    unsafe {
-        mi_theap_calloc_aligned_at_req(
-            theap,
-            request,
-            alignment,
-            crate::core_types::AlignmentOffset::new(0),
-        )
-    }
 }

@@ -143,12 +143,15 @@ fn config() -> &'static api::PlatformConfig {
 #[inline(always)]
 fn lock_enter() -> usize {
     // SAFETY: `set_platform!` defines this symbol from `Platform::lock_enter`.
-    unsafe { platform::__rimalloc_hooks_v1_lock_enter() }
+    let state = unsafe { platform::__rimalloc_hooks_v1_lock_enter() };
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    state
 }
 
 /// Exits an allocator lock critical section with the token from `lock_enter`.
 #[inline(always)]
 unsafe fn lock_exit(state: usize) {
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
     // SAFETY: `set_platform!` defines this symbol from `Platform::lock_exit`;
     // the caller supplies the exact token returned by `lock_enter`.
     unsafe { platform::__rimalloc_hooks_v1_lock_exit(state) };
@@ -174,56 +177,53 @@ fn address_span() -> usize {
 }
 
 const OS_ALLOC_UNKNOWN: u8 = 0;
-const OS_ALLOC_PROBING: u8 = 1;
-const OS_ALLOC_PRESENT: u8 = 2;
-const OS_ALLOC_ABSENT: u8 = 3;
+const OS_ALLOC_PRESENT: u8 = 1;
+const OS_ALLOC_ABSENT: u8 = 2;
 
 static OS_ALLOC: AtomicU8 = AtomicU8::new(OS_ALLOC_UNKNOWN);
+static OS_ALLOC_LOCK: Lock = Lock::INIT;
 
 /// True if the embedder implements `Platform::os_alloc`. Found by asking it
 /// for one page, once; without a page allocator the allocator serves only
-/// from donated regions.
+/// from donated regions. Guarded by `OS_ALLOC_LOCK` (`lock_enter`/`lock_exit`)
+/// so an interrupt on the same CPU can never preempt the one-time probe and
+/// spin-deadlock.
 fn has_os_alloc() -> bool {
-    loop {
-        match OS_ALLOC.load(Ordering::Acquire) {
-            OS_ALLOC_PRESENT => return true,
-            OS_ALLOC_ABSENT => return false,
-            OS_ALLOC_UNKNOWN => {
-                if OS_ALLOC
-                    .compare_exchange(
-                        OS_ALLOC_UNKNOWN,
-                        OS_ALLOC_PROBING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    let page = config().page_size;
-                    // SAFETY: `set_platform!` defines these symbols; the probe
-                    // page is returned unused.
-                    let present = unsafe {
-                        match platform::__rimalloc_hooks_v1_os_alloc(page, page) {
-                            Some(allocation) => {
-                                platform::__rimalloc_hooks_v1_os_free(allocation.ptr, page);
-                                true
-                            }
-                            None => false,
-                        }
-                    };
-                    OS_ALLOC.store(
-                        if present {
-                            OS_ALLOC_PRESENT
-                        } else {
-                            OS_ALLOC_ABSENT
-                        },
-                        Ordering::Release,
-                    );
-                    return present;
-                }
-            }
-            _ => relax(),
-        }
+    match OS_ALLOC.load(Ordering::Acquire) {
+        OS_ALLOC_PRESENT => return true,
+        OS_ALLOC_ABSENT => return false,
+        _ => {}
     }
+    OS_ALLOC_LOCK.lock();
+    let state = OS_ALLOC.load(Ordering::Relaxed);
+    let present = if state == OS_ALLOC_UNKNOWN {
+        let page = config().page_size;
+        // SAFETY: `set_platform!` defines these symbols; the probe page is
+        // returned unused before publishing the result.
+        let ok = unsafe {
+            match platform::__rimalloc_hooks_v1_os_alloc(page, page) {
+                Some(allocation) => {
+                    platform::__rimalloc_hooks_v1_os_free(allocation.ptr, page);
+                    true
+                }
+                None => false,
+            }
+        };
+        OS_ALLOC.store(
+            if ok {
+                OS_ALLOC_PRESENT
+            } else {
+                OS_ALLOC_ABSENT
+            },
+            Ordering::Release,
+        );
+        ok
+    } else {
+        state == OS_ALLOC_PRESENT
+    };
+    // SAFETY: `OS_ALLOC_LOCK` was acquired immediately above on this CPU/thread.
+    unsafe { OS_ALLOC_LOCK.unlock() };
+    present
 }
 
 /// Serializes `add_region` and guards the carve below.
@@ -455,7 +455,19 @@ impl contract::Services for Os {
 
     fn clock_now_ms() -> Option<mi_msecs_t> {
         // SAFETY: `set_platform!` defines this symbol from `Platform::clock_ms`.
-        unsafe { platform::__rimalloc_hooks_v1_clock_ms() }.map(|ms| ms as mi_msecs_t)
+        unsafe { platform::__rimalloc_hooks_v1_clock_ms() }
+            .map(|ms| ms.min(i64::MAX as u64) as mi_msecs_t)
+    }
+
+    #[inline(always)]
+    fn irq_enter() -> usize {
+        lock_enter()
+    }
+
+    #[inline(always)]
+    unsafe fn irq_exit(state: usize) {
+        // SAFETY: forwarded from `Services::irq_exit` contract.
+        unsafe { lock_exit(state) };
     }
 
     unsafe fn random_buf(buf: *mut c_void, buf_len: usize) -> bool {
@@ -536,12 +548,15 @@ pub mod api {
     ///    reused. The context's address is the thread id: reusing it without
     ///    `thread_exit` makes a new thread impersonate the old one's page
     ///    ownership, which is memory-unsafe, not just a leak.
-    /// 4. The allocator is not re-entrant on the same [`ThreadContext`]. If
-    ///    interrupt handlers can invoke the allocator (on their own context or
-    ///    via [`try_alloc_atomic`]), override [`lock_enter`](Platform::lock_enter)
-    ///    and [`lock_exit`](Platform::lock_exit) to mask local interrupts while
-    ///    internal allocator locks are held, and never interrupt an in-progress
-    ///    allocation on the same [`ThreadContext`].
+    /// 4. The allocator is not re-entrant on the same [`ThreadContext`]: no
+    ///    allocator operation (`allocate`, `deallocate`, `grow`, `shrink`,
+    ///    `collect`, or `try_alloc_atomic`) may interrupt another in-progress
+    ///    allocator call on that **same** [`ThreadContext`]. If interrupt
+    ///    handlers invoke the allocator, give IRQ context its own dedicated
+    ///    per-CPU [`ThreadContext`] (distinct from interrupted task contexts)
+    ///    and override [`lock_enter`](Platform::lock_enter) and
+    ///    [`lock_exit`](Platform::lock_exit) to mask local interrupts across
+    ///    internal allocator locks and bitmap claim windows.
     /// 5. Every range returned by [`os_alloc`](Platform::os_alloc) or passed
     ///    to [`add_region`] is committed, writable, owned exclusively by the
     ///    allocator until it is passed to [`os_free`](Platform::os_free) (or,
@@ -647,17 +662,20 @@ pub mod api {
         /// map.
         const VIRTUAL_ADDRESS_BITS: usize = MAX_VIRTUAL_ADDRESS_BITS;
 
-        /// Called immediately before acquiring an internal allocator spinlock.
-        /// Kernels override this to save and mask local interrupts/preemption
-        /// (e.g., saving `DAIF` on AArch64 or `RFLAGS` on x86-64 and disabling
-        /// IRQs) and return the saved state token.
+        /// Called immediately before acquiring an internal allocator spinlock
+        /// or entering a short IRQ-critical bitmap handoff. Kernels override
+        /// this to save and mask local interrupts/preemption (e.g., saving
+        /// `DAIF` on AArch64 or `RFLAGS` on x86-64 and disabling IRQs) and
+        /// return the saved state token. Inline assembly masking interrupts
+        /// should not omit memory ordering (`options(nomem)`), though `rimalloc`
+        /// also brackets calls with compiler fences defensively.
         fn lock_enter() -> usize {
             0
         }
 
         /// Restores the interrupt/preemption state returned by the matching
         /// [`lock_enter`](Platform::lock_enter) after releasing an allocator
-        /// spinlock (or before spinning on contention).
+        /// spinlock or IRQ-critical guard (always in LIFO order when nested).
         ///
         /// # Safety
         ///
@@ -805,9 +823,13 @@ pub mod api {
     ///
     /// # Safety
     ///
-    /// The caller must hold exclusive access to its [`ThreadContext`] (no
-    /// concurrent re-entry onto the same context), and any returned pointer
-    /// must be released through this allocator.
+    /// The caller must hold exclusive access to its [`ThreadContext`] — this
+    /// function must not interrupt any in-progress allocator operation
+    /// (`allocate`, `deallocate`, `grow`, `shrink`, `collect`, or
+    /// `try_alloc_atomic`) on that same [`ThreadContext`]. In IRQ handlers,
+    /// ensure [`Platform::thread_context`] returns a dedicated per-CPU IRQ
+    /// [`ThreadContext`] pre-warmed outside interrupt context, and release any
+    /// returned pointer through this allocator.
     #[inline]
     #[must_use]
     pub unsafe fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {

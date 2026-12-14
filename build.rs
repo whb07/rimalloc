@@ -105,7 +105,7 @@ fn run_tool(description: &str, tool_env: &str, command: &mut Command) {
     );
 }
 
-fn compile_track_shim(defines: &[&str], flags: &[&str]) {
+fn compile_track_shim(define: &str) {
     let out_dir = PathBuf::from(required_env_os("OUT_DIR"));
     let obj = out_dir.join("track_shim.o");
     let lib = out_dir.join("librimalloc_track_shim.a");
@@ -115,13 +115,8 @@ fn compile_track_shim(defines: &[&str], flags: &[&str]) {
         .arg("src/track_shim.c")
         .arg("-o")
         .arg(&obj)
-        .arg("-fPIC");
-    for flag in flags {
-        cc.arg(flag);
-    }
-    for define in defines {
-        cc.arg(format!("-D{define}"));
-    }
+        .arg("-fPIC")
+        .arg(format!("-D{define}"));
     run_tool("C track shim compiler", "CC", &mut cc);
 
     let mut ar = Command::new(tool_from_env("AR", "ar"));
@@ -315,7 +310,8 @@ fn main() {
     let c_abi = feature_enabled("C_ABI") || feature_enabled("INTERPOSE");
     let cxx_overrides = feature_enabled("CXX_OVERRIDES") || feature_enabled("INTERPOSE");
     let interpose = feature_enabled("INTERPOSE");
-    let macos_interpose = target_os == "macos" && interpose;
+    let sanitizer_runtime = env::var_os("CARGO_CFG_MI_SANITIZER_RUNTIME").is_some();
+    let macos_interpose = target_os == "macos" && interpose && !sanitizer_runtime;
     // Unix C and Itanium C++ allocator names exported from Rust. Mach-O
     // two-level namespaces bind such definitions only to the defining image's
     // own calls, so on Apple targets they would mix two allocators: free() of a
@@ -340,10 +336,11 @@ fn main() {
             );
         }
     }
-    // Never export libc or C++ allocator symbols in default Rust `rlib` builds.
-    // Only explicit `interpose` / `cxx-overrides` artifacts opt into overrides.
-    let export_libc_aliases = !hooks && !apple && interpose;
-    let export_cxx_aliases = !hooks && !apple && cxx_overrides;
+    // Never export libc or C++ allocator symbols in default Rust `rlib` builds,
+    // or when running under a compiler sanitizer runtime (`mi_sanitizer_runtime`),
+    // where partial C++ / libc symbol exports would split allocations across heaps.
+    let export_libc_aliases = !hooks && !apple && !sanitizer_runtime && interpose;
+    let export_cxx_aliases = !hooks && !apple && !sanitizer_runtime && cxx_overrides;
     let bench_diagnostics = feature_enabled("BENCH_DIAGNOSTICS");
     let valgrind = feature_enabled("TRACK_VALGRIND");
     let asan = feature_enabled("TRACK_ASAN");
@@ -353,7 +350,7 @@ fn main() {
         && target_arch == "x86_64"
         && interpose
         && env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none()
-        && env::var_os("CARGO_CFG_MI_SANITIZER_RUNTIME").is_none()
+        && !sanitizer_runtime
         && !bench_diagnostics
         && !feature_enabled("SECURE")
         && !feature_enabled("GUARDED")
@@ -386,7 +383,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mi_pal, values(\"hooks\"))");
     println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
 
-    let cxx_shim_linked = cxx_overrides && !apple && target_os != "windows";
+    let cxx_shim_linked = cxx_overrides && !apple && !sanitizer_runtime && target_os != "windows";
     if cxx_shim_linked {
         println!("cargo:rustc-cfg=mi_cxx_shim_linked");
         compile_cxx_new_shim(default_fast_override);
@@ -418,8 +415,8 @@ fn main() {
     }
 
     match (valgrind, asan) {
-        (true, _) => compile_track_shim(&["MI_TRACK_VALGRIND=1"], &[]),
-        (false, true) => compile_track_shim(&["MI_TRACK_ASAN=1"], &["-fsanitize=address"]),
+        (true, _) => compile_track_shim("MI_TRACK_VALGRIND=1"),
+        (false, true) => compile_track_shim("MI_TRACK_ASAN=1"),
         (false, false) => {}
     }
 }

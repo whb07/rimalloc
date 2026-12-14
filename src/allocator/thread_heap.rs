@@ -852,7 +852,7 @@ unsafe fn mi_theap_page_collect_typed(
         // exclusive local epoch. Abandon may retain or terminally release the page; neither this
         // function nor its caller accesses the consumed page afterward.
         unsafe {
-            let _ = _mi_page_abandon_internal(page_for_abandon, queue);
+            let _ = _mi_page_abandon_internal(page_for_abandon, queue, false);
         }
     }
 
@@ -1529,6 +1529,62 @@ pub(crate) unsafe extern "C" fn _mi_theap_free(
     unsafe { _mi_theap_free_typed(theap, acquire_heap_theaps_lock, acquire_tld_theaps_lock) }
 }
 
+/// Detach active pages still queued on `theap` during `mi_heap_delete` /
+/// `mi_heap_destroy` before `theap` is unlinked and freed.
+///
+/// Unlike `_mi_page_abandon_internal`, this runs safely from any thread
+/// holding the exclusive heap-teardown epoch without touching `theap->tld`,
+/// without asserting current-thread identity, without writing a dying `theap`
+/// pointer back into `page->theap`, and without performing OS decommit syscalls
+/// while holding `heap->theaps_lock` and `tld->theaps_lock`. Each detached page
+/// keeps its `thread_free` owner bit claimed (`is_owned == 1`) until the
+/// immediately following `mi_heap_delete_pages` pass destroys or transfers it.
+///
+/// # Safety
+/// Both `heap->theaps_lock` and `tld->theaps_lock` must be held during an
+/// exclusive heap-teardown epoch on `heap`, and `mi_heap_delete_pages` must
+/// process `heap`'s arena and `os_abandoned_pages` lists immediately afterward.
+unsafe fn mi_theap_detach_pages_for_heap_teardown(theap_ptr: ThreadHeapPtr, heap_ptr: HeapPtr) {
+    let theap = theap_ptr.as_ptr();
+    let empty_page = ptr::addr_of!(crate::allocator::init::_mi_page_empty).cast_mut();
+    unsafe {
+        for slot in &mut (*theap).pages_free_direct {
+            *slot = empty_page;
+        }
+        for pq in &mut (*theap).pages {
+            let mut page = pq.first;
+            pq.first = ptr::null_mut();
+            pq.last = ptr::null_mut();
+            pq.count = 0;
+            while !page.is_null() {
+                let page_ptr = PagePtr::new_unchecked(page);
+                let next = page_ptr
+                    .queue_next()
+                    .map_or(ptr::null_mut(), PagePtr::as_ptr);
+                let _ = page_ptr.thread_free_cell().claim_acq_rel();
+                page_ptr.set_queue_next(None);
+                page_ptr.set_queue_prev(None);
+                crate::allocator::page::mi_page_set_in_full(page, false);
+                crate::allocator::page::mi_page_set_theap(page, ptr::null_mut());
+                crate::internal::__mi_stat_increase(
+                    ptr::addr_of_mut!((*theap).stats.pages_abandoned),
+                    1,
+                );
+                if !matches!(
+                    crate::core_types::MemId::view((*page).memid),
+                    crate::core_types::MemIdView::Arena(_)
+                ) {
+                    crate::allocator::arena::_mi_arenas_os_abandoned_push(heap_ptr, page_ptr);
+                }
+                page = next;
+            }
+        }
+        (*theap).page_count = 0;
+        (*theap).page_retired_min = MI_BIN_FULL;
+        (*theap).page_retired_max = 0;
+    }
+}
+
 /// Atomically detach and unlink one initialized thread heap.
 ///
 /// # Safety
@@ -1600,22 +1656,16 @@ unsafe fn _mi_theap_free_typed(
 
         // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are held here,
         // excluding any concurrent `theaps_done` or `mi_heap_free_theaps_in`.
-        // If this thread heap still owns active pages (for example full
-        // singleton OS-backed pages retained in single-threaded mode, or any
-        // active pages during `mi_heap_delete`/`mi_heap_destroy`), abandon or
-        // free them BEFORE detaching `theap->heap` and releasing `theap` so no
-        // OS-backed page is orphaned with a dangling `page->theap` pointer.
+        // During `theaps_done`, `_mi_theap_collect_abandon` has already drained
+        // `page_count` to 0 on the owning thread. During `mi_heap_delete` /
+        // `mi_heap_destroy`, detach remaining active pages safely (clearing
+        // `page->theap` and linking non-arena pages onto `os_abandoned_pages`
+        // under pre-claimed `thread_free` ownership) without touching foreign
+        // `tld` state or running OS purges under `theaps_lock`.
         if unsafe { !(*theap).heap.is_null() && (*theap).page_count > 0 } {
             unsafe {
-                _mi_theap_collect_retired(theap, true);
-                let mut collect = mi_collect_t::MI_ABANDON;
-                let state = TheapPageVisitState {
-                    visitor: TheapPageVisitCallback::new(Some(mi_theap_page_collect)),
-                    arg1: core::ptr::addr_of_mut!(collect).cast(),
-                    arg2: core::ptr::null_mut(),
-                };
-                mi_theap_visit_pages_typed(theap_ptr, true, state);
-                crate::internal::mi_assert_internal!((*theap).page_count == 0);
+                let heap_ptr = HeapPtr::new_unchecked((*theap).heap);
+                mi_theap_detach_pages_for_heap_teardown(theap_ptr, heap_ptr);
             }
         }
 

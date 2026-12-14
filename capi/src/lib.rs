@@ -60,11 +60,13 @@ pub unsafe extern "C" fn rimalloc_free(ptr: *mut c_void) {
     unsafe { __capi::free(ptr) }
 }
 
-/// Frees an allocation returned by rimalloc with known `size` and `align`.
+/// Frees an allocation returned by rimalloc with known `size` and `align`
+/// (`0` or `1` for default alignment, or the power-of-two alignment used when
+/// allocating `ptr`). Null `ptr` is a no-op.
 ///
 /// # Safety
 /// `ptr` must be null or a live allocation returned by rimalloc matching `size`
-/// and `align`.
+/// and `align` (`0`, `1`, or a power of two that `ptr` satisfies).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rimalloc_free_sized(ptr: *mut c_void, size: usize, align: usize) {
     unsafe { __capi::free_sized(ptr, size, align) }
@@ -80,7 +82,10 @@ pub unsafe extern "C" fn rimalloc_usable_size(ptr: *const c_void) -> usize {
     unsafe { __capi::usable_size(ptr) }
 }
 
-/// Returns `true` if `ptr` points to an active allocation owned by rimalloc.
+/// Returns `true` if `ptr` maps to a registered allocator page slice currently
+/// managed by rimalloc (exact for allocation base pointers and interior offsets
+/// `< 4 MiB - 64 KiB`; page-level check does not test individual block free
+/// state).
 ///
 /// # Safety
 /// `ptr` may be null or arbitrary.
@@ -108,7 +113,12 @@ pub unsafe extern "C" fn rimalloc_stats(out: *mut RawStats) -> bool {
     unsafe { __capi::stats(out) }
 }
 
-/// Creates a new isolated heap owned by the calling thread.
+/// Creates a new isolated heap.
+///
+/// While live, a `rimalloc_heap_t` may be passed to `rimalloc_heap_*` from any
+/// thread (each thread attaches its own thread-local arena view). Destroying
+/// the heap via [`rimalloc_heap_destroy`] requires exclusive ownership (no
+/// concurrent operations on `heap`) and bulk-frees all surviving allocations.
 ///
 /// # Safety
 /// Must not race with process teardown; the returned heap must be released with
@@ -118,21 +128,23 @@ pub unsafe extern "C" fn rimalloc_heap_new() -> *mut RawHeap {
     unsafe { __capi::heap_new() }
 }
 
-/// Destroys `heap` and releases all allocations belonging to it. Null is a
+/// Destroys `heap` and bulk-frees all allocations belonging to it. Null is a
 /// no-op.
 ///
 /// # Safety
 /// `heap` must be null or a live heap returned by [`rimalloc_heap_new`] with no
-/// surviving references to its allocations.
+/// concurrent operations on `heap` and no surviving uses of its allocations.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rimalloc_heap_destroy(heap: *mut RawHeap) {
     unsafe { __capi::heap_destroy(heap) }
 }
 
-/// Allocates `size` bytes with alignment `align` from `heap`.
+/// Allocates `size` bytes with alignment `align` from `heap` (returns null if
+/// `heap` is null or `align` is invalid).
 ///
 /// # Safety
-/// `heap` must be null or a live heap owned by the calling thread.
+/// `heap` must be null or a live heap returned by [`rimalloc_heap_new`] that is
+/// not concurrently being destroyed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rimalloc_heap_alloc(
     heap: *mut RawHeap,
@@ -142,10 +154,12 @@ pub unsafe extern "C" fn rimalloc_heap_alloc(
     unsafe { __capi::heap_alloc(heap, size, align) }
 }
 
-/// Allocates `size` zero-initialized bytes with alignment `align` from `heap`.
+/// Allocates `size` zero-initialized bytes with alignment `align` from `heap`
+/// (returns null if `heap` is null or `align` is invalid).
 ///
 /// # Safety
-/// `heap` must be null or a live heap owned by the calling thread.
+/// `heap` must be null or a live heap returned by [`rimalloc_heap_new`] that is
+/// not concurrently being destroyed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rimalloc_heap_zalloc(
     heap: *mut RawHeap,
@@ -155,11 +169,14 @@ pub unsafe extern "C" fn rimalloc_heap_zalloc(
     unsafe { __capi::heap_zalloc(heap, size, align) }
 }
 
-/// Reallocates `ptr` to `new_size` bytes with alignment `align` within `heap`.
+/// Reallocates `ptr` to `new_size` bytes with alignment `align` within `heap`
+/// (returns null, leaving `ptr` live, if `heap` is null, `align` is invalid, or
+/// allocation fails).
 ///
 /// # Safety
-/// `heap` must be null or a live heap owned by the calling thread, and `ptr`
-/// must be null or a live allocation belonging to `heap`.
+/// `heap` must be null or a live heap returned by [`rimalloc_heap_new`] that is
+/// not concurrently being destroyed, and `ptr` must be null or a live
+/// allocation belonging to `heap`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rimalloc_heap_realloc(
     heap: *mut RawHeap,
@@ -179,8 +196,9 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 /// The unwinding personality the precompiled core library refers to. Nothing
-/// unwinds through this library, and this symbol is kept hidden so loading
-/// `librimalloc` never shadows an unwinding Rust library's personality routine.
+/// unwinds through this library, and this symbol is kept both hidden and weak
+/// so neither dynamic loading nor static `librimalloc.a` linking conflicts with
+/// or shadows an unwinding Rust library's `libpanic_unwind` personality routine.
 #[cfg(not(allocator_std))]
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() {
@@ -191,7 +209,10 @@ extern "C" fn rust_eh_personality() {
     not(allocator_std),
     any(target_os = "linux", target_os = "android", target_os = "freebsd")
 ))]
-core::arch::global_asm!(".hidden rust_eh_personality");
+core::arch::global_asm!(".hidden rust_eh_personality", ".weak rust_eh_personality");
 
 #[cfg(all(not(allocator_std), target_vendor = "apple"))]
-core::arch::global_asm!(".private_extern _rust_eh_personality");
+core::arch::global_asm!(
+    ".private_extern _rust_eh_personality",
+    ".weak_definition _rust_eh_personality"
+);

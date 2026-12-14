@@ -24,7 +24,9 @@ pub unsafe extern "C" fn mi_posix_memalign(
     if alignment == 0 || !_mi_is_power_of_two(alignment) {
         return EINVAL;
     }
+    let saved_errno = crate::prim::mi_get_errno();
     let q = unsafe { mi_malloc_aligned(size, alignment) };
+    crate::prim::mi_set_errno(saved_errno);
     if q.is_null() && size != 0 {
         return ENOMEM;
     }
@@ -58,6 +60,7 @@ pub unsafe extern "C" fn mi_valloc(size: usize) -> *mut c_void {
 pub unsafe extern "C" fn mi_pvalloc(size: usize) -> *mut c_void {
     let psize = unsafe { crate::os::_mi_os_page_size_typed().get() };
     if size >= usize::MAX - psize {
+        crate::prim::mi_set_errno(ENOMEM);
         return ptr::null_mut();
     }
     let asize = _mi_align_up(size, psize);
@@ -93,13 +96,34 @@ mod tests {
         }
 
         let sentinel = ptr::without_provenance_mut::<c_void>(0x1234);
+        crate::prim::mi_set_errno(42);
+        let expected_42 = crate::prim::mi_get_errno();
         for bad_align in [0usize, 1, 2, 3, 4, 12, 24, 48] {
             if bad_align >= size_of::<*mut c_void>() && bad_align.is_power_of_two() {
                 continue;
             }
             let mut out = sentinel;
             assert_eq!(unsafe { mi_posix_memalign(&mut out, bad_align, 64) }, EINVAL);
+            assert_eq!(crate::prim::mi_get_errno(), expected_42);
             assert_eq!(out, sentinel);
         }
+
+        // POSIX requires `posix_memalign` to return error numbers directly
+        // without modifying `errno` on either success or failure.
+        crate::prim::mi_set_errno(37);
+        let expected_37 = crate::prim::mi_get_errno();
+        let mut out = ptr::null_mut();
+        assert_eq!(unsafe { mi_posix_memalign(&mut out, 64, 128) }, 0);
+        assert_eq!(crate::prim::mi_get_errno(), expected_37);
+        unsafe { mi_free(out) };
+
+        let mut fail_out = sentinel;
+        crate::prim::mi_set_errno(37);
+        assert_eq!(
+            unsafe { mi_posix_memalign(&mut fail_out, 64, usize::MAX - 16) },
+            ENOMEM
+        );
+        assert_eq!(crate::prim::mi_get_errno(), expected_37);
+        assert_eq!(fail_out, sentinel);
     }
 }

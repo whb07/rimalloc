@@ -186,7 +186,7 @@ pub(crate) unsafe fn mi_theap_abandon_kept_full_pages(theap: *mut mi_theap_t) {
             let full = crate::allocator::raw_bridge::assume_full_page(
                 crate::core_types::PagePtr::new_unchecked(first),
             );
-            let _ = _mi_page_abandon_internal(full.into_abandon_candidate(), full_queue);
+            let _ = _mi_page_abandon_internal(full.into_abandon_candidate(), full_queue, true);
         }
     }
 }
@@ -219,6 +219,7 @@ unsafe fn mi_page_to_full(page: *mut mi_page_t, pq: *mut mi_page_queue_t) {
             let _ = _mi_page_abandon_internal(
                 active.into_abandon_candidate(),
                 crate::core_types::PageQueuePtr::new_unchecked(pq),
+                true,
             );
         }
     } else if !unsafe {
@@ -949,6 +950,7 @@ unsafe fn mi_page_extend_free_typed(
 pub(crate) unsafe fn _mi_page_abandon_internal(
     page_wrapper: crate::core_types::PageForAbandon,
     queue: crate::core_types::PageQueuePtr,
+    retain_theap_hint: bool,
 ) -> crate::core_types::PageAbandonOutcome {
     let page_ptr = match &page_wrapper {
         crate::core_types::PageForAbandon::Active(page) => page.page(),
@@ -1048,11 +1050,15 @@ pub(crate) unsafe fn _mi_page_abandon_internal(
             (owner, crate::core_types::TldPtr::new_unchecked(tld))
         };
         // SAFETY: the page is detached and exclusively locally owned. Clearing its owner publishes
-        // abandoned state while retaining the claimed thread-free bit; restoring only the legacy
-        // associated-heap pointer preserves same-heap reclaim, then the Active witness is consumed.
+        // abandoned state while retaining the claimed thread-free bit. Restore the same-thread
+        // reclaim hint only when `owner` itself remains alive (`retain_theap_hint`); when `owner`
+        // is abandoning pages for thread exit, leave `page->theap` null so no dangling `mi_theap_t`
+        // pointer survives `theaps_done`.
         let owned = unsafe {
             mi_page_set_theap(detached_raw, ptr::null_mut());
-            (*detached_raw).theap = owner.ptr().as_ptr();
+            if retain_theap_hint {
+                (*detached_raw).theap = owner.ptr().as_ptr();
+            }
             detached.into_owned_abandoned_after_owner_clear()
         };
         // SAFETY: the typed owned-abandoned page and matching current-thread heap cover synchronous
@@ -2348,6 +2354,7 @@ unsafe fn malloc_generic_body<const COUNTED: bool>(
     };
 
     let Some(available) = available else {
+        crate::prim::mi_set_errno(crate::types::ENOMEM);
         let req_size = size.wrapping_sub(MI_PADDING_SIZE);
         _mi_error_message_fmt(
             Errno::ENOMEM,

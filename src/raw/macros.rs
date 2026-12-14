@@ -216,13 +216,14 @@ mod unix_bootstrap {
 
     pub(crate) unsafe fn malloc(size: usize) -> *mut c_void {
         unsafe {
-            let requested = if size == 0 { 1 } else { size };
-            let header_size = core::mem::size_of::<BootstrapHeader>();
-            if requested > usize::MAX - header_size - (BOOTSTRAP_PAGE_SIZE - 1) {
+            let requested = size.max(1);
+            let Some(map_size) = requested
+                .checked_add(core::mem::size_of::<BootstrapHeader>())
+                .and_then(|total| total.checked_next_multiple_of(BOOTSTRAP_PAGE_SIZE))
+            else {
+                crate::prim::mi_set_errno(crate::types::ENOMEM);
                 return ptr::null_mut();
-            }
-            let total_size = header_size + requested;
-            let map_size = (total_size + (BOOTSTRAP_PAGE_SIZE - 1)) & !(BOOTSTRAP_PAGE_SIZE - 1);
+            };
             let base = mmap(
                 ptr::null_mut(),
                 map_size,
@@ -253,10 +254,10 @@ mod unix_bootstrap {
     }
 
     pub(crate) unsafe fn calloc(count: usize, size: usize) -> *mut c_void {
-        if count != 0 && size > usize::MAX / count {
+        let Some(total) = count.checked_mul(size) else {
+            crate::prim::mi_set_errno(crate::types::ENOMEM);
             return ptr::null_mut();
-        }
-        let total = count * size;
+        };
         unsafe { malloc(total) }
     }
 
@@ -1085,10 +1086,6 @@ pub unsafe fn mi_unix_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
         }
         #[cfg(all(target_family = "unix", not(mi_pal = "hooks"), not(mi_c_malloc_fast)))]
         if let Some(oldsize) = unix_bootstrap::usable_size(p) {
-            if newsize == 0 {
-                let _ = unix_bootstrap::free(p);
-                return core::ptr::null_mut();
-            }
             let newp = if crate::internal::_mi_preloading() {
                 unix_bootstrap::malloc(newsize)
             } else {
@@ -1342,7 +1339,10 @@ pub unsafe fn mi_unix_reallocarray(p: *mut c_void, count: usize, size: usize) ->
     unsafe {
         match count.checked_mul(size) {
             Some(total) => mi_unix_realloc(p, total),
-            None => core::ptr::null_mut(),
+            None => {
+                crate::prim::mi_set_errno(crate::types::ENOMEM);
+                core::ptr::null_mut()
+            }
         }
     }
 }
@@ -1462,8 +1462,13 @@ pub unsafe extern "C" fn mi_linux_posix_memalign_export(
 mod tests {
     use super::*;
 
+    // Serialize tests that intentionally probe freed `unix_bootstrap` addresses
+    // after `munmap`, preventing concurrent `mmap` reuse in sibling tests.
+    static BOOTSTRAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn unix_bootstrap_tracks_and_releases_allocations() {
+        let _guard = BOOTSTRAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let p = unix_bootstrap::malloc(17);
             assert!(!p.is_null());
@@ -1478,6 +1483,7 @@ mod tests {
 
     #[test]
     fn unix_wrappers_can_realloc_and_free_bootstrap_allocations_after_init() {
+        let _guard = BOOTSTRAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             crate::allocator::init::mi_process_init();
 
@@ -1494,6 +1500,15 @@ mod tests {
                 assert_eq!(q.cast::<u8>().add(i).read(), i as u8);
             }
             mi_unix_free(q);
+
+            // `reallocf(p, 0)` on a bootstrap allocation must allocate a fresh
+            // minimum-sized block and release `p` once without double-freeing.
+            let p0 = unix_bootstrap::malloc(16);
+            assert!(!p0.is_null());
+            let q0 = mi_unix_reallocf(p0, 0);
+            assert!(!q0.is_null());
+            assert!(!unix_bootstrap::contains(p0));
+            mi_unix_free(q0);
         }
     }
 }

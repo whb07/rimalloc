@@ -575,16 +575,12 @@ impl contract::Services for Os {
         }
     }
 
+    fn get_errno() -> c_int {
+        posix::last_errno()
+    }
+
     fn set_errno(err: c_int) {
         posix::set_errno(err);
-    }
-
-    unsafe fn realpath(name: *const c_char, resolved: *mut c_char) -> *mut c_char {
-        unsafe { sys::realpath(name, resolved) }
-    }
-
-    fn path_max() -> isize {
-        posix::path_max()
     }
 
     fn cxx_get_new_handler() -> *mut c_void {

@@ -157,7 +157,7 @@ impl LockedSubprocHeaps {
     /// callback must uphold the public heap-visitor reentrancy contract, and it
     /// must not unwind across the C ABI.
     pub(super) unsafe fn visit(
-        &self,
+        self,
         visitor: HeapVisitCallback,
         arg: HeapVisitCallbackArg,
     ) -> bool {

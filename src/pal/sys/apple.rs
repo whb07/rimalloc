@@ -40,7 +40,6 @@ pub(crate) const CLOCK_MONOTONIC: clockid_t = 6;
 pub(crate) const RUSAGE_SELF: c_int = 0;
 pub(crate) const _SC_PAGESIZE: c_int = 29;
 pub(crate) const _SC_PHYS_PAGES: c_int = 200;
-pub(crate) const _PC_PATH_MAX: c_int = 5;
 pub(crate) const RTLD_DEFAULT: *mut c_void = -2_isize as *mut c_void;
 
 pub(crate) const MACH_TASK_BASIC_INFO: c_int = 20;
@@ -103,8 +102,6 @@ unsafe extern "C" {
 
     pub(crate) fn write(fd: c_int, buf: *const c_void, count: usize) -> ssize_t;
     pub(crate) fn sysconf(name: c_int) -> c_long;
-    pub(crate) fn pathconf(path: *const c_char, name: c_int) -> c_long;
-    pub(crate) fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
     pub(crate) fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> c_int;
     pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
     pub(crate) fn sched_yield() -> c_int;

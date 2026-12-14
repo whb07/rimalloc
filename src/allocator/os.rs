@@ -989,10 +989,35 @@ enum OsFreeBackingRange {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OsCommitChargeMode {
+    /// Only the page-aligned `usable` subrange remains charged as committed
+    /// (virtual-reserve or partial-free backends).
+    UsableSubrange,
+    /// The full `backing_size` (`over_size`) was committed up front and could
+    /// not be partially unmapped (`!has_partial_free && !has_virtual_reserve`).
+    FullBacking,
+}
+
+impl OsCommitChargeMode {
+    /// # Safety
+    /// OS memory configuration must be initialized and remain stable.
+    #[inline]
+    unsafe fn current() -> Self {
+        let cfg = unsafe { &*mi_os_mem_config_ptr() };
+        if cfg.has_partial_free || cfg.has_virtual_reserve {
+            Self::UsableSubrange
+        } else {
+            Self::FullBacking
+        }
+    }
+}
+
 impl OsFreeBackingRange {
     /// `legacy_normalized_usable_size` must equal `_mi_os_good_alloc_size(usable_size)`
     /// when `os.size` is zero; it is ignored otherwise.
     #[inline]
+    #[cfg(test)]
     fn from_usable(
         usable: Option<NonNull<c_void>>,
         usable_size: ReservedBytes,
@@ -1000,6 +1025,27 @@ impl OsFreeBackingRange {
         legacy_normalized_usable_size: ReservedBytes,
         still_committed: bool,
         page_size: OsPageSize,
+    ) -> Option<Self> {
+        Self::from_usable_with_mode(
+            usable,
+            usable_size,
+            os,
+            legacy_normalized_usable_size,
+            still_committed,
+            page_size,
+            OsCommitChargeMode::UsableSubrange,
+        )
+    }
+
+    #[inline]
+    fn from_usable_with_mode(
+        usable: Option<NonNull<c_void>>,
+        usable_size: ReservedBytes,
+        os: OsMemId,
+        legacy_normalized_usable_size: ReservedBytes,
+        still_committed: bool,
+        page_size: OsPageSize,
+        charge_mode: OsCommitChargeMode,
     ) -> Option<Self> {
         let usable = usable?;
         let base = os.base?;
@@ -1029,10 +1075,22 @@ impl OsFreeBackingRange {
         if usable_end > backing_size {
             return None;
         }
-        let committed = if still_committed {
+        let committed = if !still_committed {
+            0
+        } else if declared_size == 0 {
             initial_size.checked_sub(offset)?
         } else {
-            0
+            match charge_mode {
+                OsCommitChargeMode::UsableSubrange => {
+                    let aligned_start = crate::internal::_mi_align_down(offset, page_size.get());
+                    let aligned_end = crate::internal::_mi_align_up(usable_end, page_size.get());
+                    if aligned_end > backing_size {
+                        return None;
+                    }
+                    aligned_end.checked_sub(aligned_start)?
+                }
+                OsCommitChargeMode::FullBacking => backing_size,
+            }
         };
 
         let size = ReservedBytes::new(backing_size);
@@ -1081,13 +1139,14 @@ unsafe fn _mi_os_free_ex_typed(
         } else {
             os.size
         };
-        let range = OsFreeBackingRange::from_usable(
+        let range = OsFreeBackingRange::from_usable_with_mode(
             addr,
             size,
             os,
             normalized_size,
             still_committed,
             _mi_os_page_size_typed(),
+            OsCommitChargeMode::current(),
         );
         crate::internal::mi_assert_internal!(range.is_some());
         let Some(range) = range else { return };
@@ -1593,6 +1652,7 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
         crate::internal::_mi_is_aligned(p.cast::<u8>().add(offset).cast(), alignment.get())
     });
     if commit
+        && unsafe { OsCommitChargeMode::current() } == OsCommitChargeMode::UsableSubrange
         && extra >= os_page_size.get()
         && let Some(range) = OsPageRange::covering(start, ReservedBytes::new(extra), os_page_size)
     {
@@ -1606,6 +1666,17 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
                 "unable to decommit OS memory (error: {} (0x{:x}), address: {:p}, size: 0x{:x} bytes)\n",
                 err, err, dstart, dsize
             ));
+        } else {
+            // Deduct the decommitted leading `extra` prefix from `stats.committed`
+            // so `OsFreeBackingRange` (`UsableSubrange`) balances to exact zero
+            // when `p..p + size` is later freed.
+            unsafe {
+                let subproc = _mi_subproc();
+                if !subproc.is_null() {
+                    let stats = ptr::addr_of_mut!((*subproc.cast::<MiSubprocStatsPrefix>()).stats);
+                    __mi_stat_decrease_mt(ptr::addr_of_mut!((*stats).committed), dsize);
+                }
+            }
         }
     }
     p
@@ -2417,7 +2488,19 @@ mod tests {
         let (range_base, range_size, committed) = primitive_plan(range);
         assert_eq!(range_base.as_ptr(), base);
         assert_eq!(range_size, ReservedBytes::new(64));
-        assert_eq!(committed.get(), 48);
+        assert_eq!(committed.get(), 32);
+
+        let full_range = OsFreeBackingRange::from_usable_with_mode(
+            usable,
+            ReservedBytes::new(32),
+            os_memid(base, 64),
+            ReservedBytes::new(64),
+            true,
+            page,
+            OsCommitChargeMode::FullBacking,
+        )
+        .unwrap();
+        assert_eq!(primitive_plan(full_range).2.get(), 64);
 
         let os = os_memid(base, 64);
         let uncommitted = OsFreeBackingRange::from_usable(

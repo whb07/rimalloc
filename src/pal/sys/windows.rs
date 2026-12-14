@@ -38,7 +38,6 @@ pub(crate) const STD_ERROR_HANDLE: DWORD = -12_i32 as DWORD;
 pub(crate) const INVALID_HANDLE_VALUE: HANDLE = usize::MAX as HANDLE;
 pub(crate) const TLS_OUT_OF_INDEXES: DWORD = DWORD::MAX;
 pub(crate) const BCRYPT_USE_SYSTEM_PREFERRED_RNG: DWORD = 2;
-pub(crate) const MAX_PATH: usize = 260;
 
 pub(crate) const DLL_PROCESS_DETACH: DWORD = 0;
 pub(crate) const DLL_PROCESS_ATTACH: DWORD = 1;
@@ -180,12 +179,6 @@ unsafe extern "system" {
         name: *const c_char,
         buffer: *mut c_char,
         size: DWORD,
-    ) -> DWORD;
-    pub(crate) fn GetFullPathNameA(
-        file_name: *const c_char,
-        buffer_length: DWORD,
-        buffer: *mut c_char,
-        file_part: *mut *mut c_char,
     ) -> DWORD;
 
     pub(crate) fn GetCurrentProcess() -> HANDLE;

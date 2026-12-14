@@ -244,18 +244,11 @@ pub(crate) trait Services {
     /// Fills in what the platform knows; the core has set its own counters.
     unsafe fn process_info(_pinfo: *mut mi_process_info_t) {}
 
-    fn set_errno(_err: c_int) {}
-
-    /// C `realpath`: resolves `name` into `resolved`, which the caller sizes
-    /// from [`Services::path_max`]. Null on failure.
-    unsafe fn realpath(_name: *const c_char, _resolved: *mut c_char) -> *mut c_char {
-        core::ptr::null_mut()
-    }
-
-    /// The longest path `realpath` produces, or a value below one if unknown.
-    fn path_max() -> isize {
+    fn get_errno() -> c_int {
         0
     }
+
+    fn set_errno(_err: c_int) {}
 
     /// The address of C++ `std::get_new_handler`, or null.
     fn cxx_get_new_handler() -> *mut c_void {
@@ -269,6 +262,18 @@ pub(crate) trait Services {
         _child: extern "C" fn(),
     ) {
     }
+
+    /// Masks local interrupts/preemption across short two-step atomic bitmap
+    /// handoffs where an interrupting handler on the same CPU could otherwise
+    /// spin-wait on the cleared bit. Zero-cost no-op on hosted OS backends.
+    #[inline(always)]
+    fn irq_enter() -> usize {
+        0
+    }
+
+    /// Restores the state returned by [`Services::irq_enter`].
+    #[inline(always)]
+    unsafe fn irq_exit(_state: usize) {}
 }
 
 /// The allocator's mutual-exclusion lock. Locks live in statics and inside

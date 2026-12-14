@@ -187,26 +187,13 @@ unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
     }
 }
 
-/// Drain all thread heaps attached to an owned non-main heap.
+/// Release an already-unlinked, already-drained owned heap.
 ///
 /// # Safety
-/// The owned heap must remain live with initialized thread-heap metadata, and
-/// the caller must hold its exclusive delete/destroy epoch. No new thread heap,
-/// competing teardown, or non-protocol list mutation may race; existing users
-/// may finish through the thread-heap refcount protocol.
-unsafe fn mi_heap_free_theaps(heap: OwnedHeap) {
-    // SAFETY: the caller supplies the exclusive teardown epoch; `OwnedHeap`
-    // additionally excludes the main-heap lifetime policy.
-    unsafe { mi_heap_free_theaps_in(heap.ptr()) };
-}
-
-/// Unregister and release an already-drained owned heap.
-///
-/// # Safety
-/// `heap` must be live, non-main, and exclusively owned for final teardown. Its
-/// thread heaps must already be drained and its pages moved or destroyed. The
-/// arena-page table and each nonnull table allocation, statistics, TLS slot,
-/// locks, subprocess association/list links/counters, and heap backing must
+/// `heap` must be live, non-main, already removed from `subproc.heaps`, and
+/// exclusively owned for final teardown. Its thread heaps must already be
+/// drained and its pages moved or destroyed. The arena-page table and each
+/// nonnull table allocation, statistics, TLS slot, locks, and heap backing must
 /// remain initialized and valid. The main heap and subprocess must remain live.
 /// No concurrent source-stat update/reset, heap relink, teardown, arena-table
 /// access, TLS use, lock use, or other metadata access may occur; concurrent
@@ -236,18 +223,15 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
         mi_lock_release(ptr::addr_of_mut!((*heap_raw).arena_pages_lock));
     }
 
-    // SAFETY: all heap pages/theaps are already drained. The live main heap
-    // remains the destination for the destructive source-stat merge, and the
-    // heap remains linked to its live subprocess until the immediately
-    // following exact unlink. The exclusive teardown contract prevents source
-    // stats mutation or concurrent subprocess relinking across this epoch.
+    // SAFETY: all heap pages/theaps are already drained and `heap` was already
+    // unlinked from `subproc.heaps` at delete/destroy entry before any teardown
+    // mutation began. The live main heap remains the destination for the
+    // destructive source-stat merge.
     unsafe {
         _mi_stats_merge_into(
             ptr::addr_of_mut!((*mi_heap_main()).stats),
             ptr::addr_of_mut!((*heap_raw).stats),
         );
-        let subproc = SubprocPtr::new_unchecked((*heap_raw).subproc);
-        subproc_heaps::remove(subproc, heap);
     }
 
     // SAFETY: the heap is now drained, merged, and unlinked. Its TLS key and
@@ -261,6 +245,34 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
         mi_lock_done(ptr::addr_of_mut!((*heap_raw).os_abandoned_pages_lock));
         mi_lock_done(ptr::addr_of_mut!((*heap_raw).arena_pages_lock));
         mi_free(heap_raw.cast::<c_void>());
+    }
+}
+
+/// Unlink an owned non-main heap from `subproc.heaps`, drain all attached
+/// thread heaps, either destroy or abandon-migrate its pages, and release its
+/// metadata backing.
+///
+/// # Safety
+/// `heap` must be live, non-main, and exclusively owned for teardown, with all
+/// attached thread heaps, pages, locks, TLS state, subprocess links, and main
+/// heap remaining live through completion.
+#[inline]
+unsafe fn mi_heap_teardown_owned(heap: OwnedHeap, destroy_pages: bool) {
+    let heap_ptr = heap.ptr();
+    let heap_raw = heap_ptr.as_ptr();
+    // SAFETY: unlink from `subproc.heaps` first under `heaps_lock` so
+    // concurrent `Stats::capture()` / `mi_subproc_visit_heaps` callers never
+    // observe half-drained heap state or race `_mi_stats_merge_into`'s zeroing.
+    unsafe {
+        let subproc = SubprocPtr::new_unchecked((*heap_raw).subproc);
+        subproc_heaps::remove(subproc, heap_ptr);
+        mi_heap_free_theaps_in(heap_ptr);
+        if destroy_pages {
+            _mi_heap_destroy_pages(heap_raw);
+        } else {
+            _mi_heap_move_pages(heap_raw, mi_heap_main());
+        }
+        mi_heap_free(heap);
     }
 }
 
@@ -280,15 +292,7 @@ pub unsafe extern "C" fn mi_heap_delete(heap: *mut mi_heap_t) {
         _mi_warning_message_fmt(format_args!("cannot delete the main heap\n"));
         return;
     };
-    let heap_raw = heap.ptr().as_ptr();
-    // SAFETY: the caller grants exclusive delete ownership of this live
-    // non-main heap. Thread heaps are drained before pages move to the live main
-    // heap, and metadata is freed only after both transitions complete.
-    unsafe {
-        mi_heap_free_theaps(heap);
-        _mi_heap_move_pages(heap_raw, mi_heap_main());
-        mi_heap_free(heap);
-    }
+    unsafe { mi_heap_teardown_owned(heap, false) };
 }
 
 /// # Safety
@@ -339,14 +343,7 @@ unsafe fn mi_heap_force_destroy_main(heap: MainHeap) {
 /// publication may complete only as permitted by page destruction.
 #[inline]
 unsafe fn mi_heap_force_destroy_owned(heap: OwnedHeap) {
-    let heap_ptr = heap.ptr();
-    // SAFETY: the exclusive epoch orders thread-heap drain before page
-    // destruction and delays metadata release until both are complete.
-    unsafe {
-        mi_heap_free_theaps(heap);
-        _mi_heap_destroy_pages(heap_ptr.as_ptr());
-        mi_heap_free(heap);
-    }
+    unsafe { mi_heap_teardown_owned(heap, true) };
 }
 
 /// # Safety

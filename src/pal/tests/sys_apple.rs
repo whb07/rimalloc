@@ -27,7 +27,6 @@ const _: () = {
     assert!(sys::RUSAGE_SELF == libc::RUSAGE_SELF);
     assert!(sys::_SC_PAGESIZE == libc::_SC_PAGESIZE);
     assert!(sys::_SC_PHYS_PAGES == libc::_SC_PHYS_PAGES);
-    assert!(sys::_PC_PATH_MAX == libc::_PC_PATH_MAX);
     assert!(sys::MACH_TASK_BASIC_INFO as u32 == libc::MACH_TASK_BASIC_INFO);
     assert!(sys::MACH_TASK_BASIC_INFO_COUNT == libc::MACH_TASK_BASIC_INFO_COUNT);
     assert!(size_of::<sys::c_ulong>() == size_of::<libc::c_ulong>());

@@ -24,7 +24,6 @@ const _: () = {
     assert!(sys::RUSAGE_SELF == libc::RUSAGE_SELF);
     assert!(sys::_SC_PAGESIZE == libc::_SC_PAGESIZE);
     assert!(sys::_SC_PHYS_PAGES == libc::_SC_PHYS_PAGES);
-    assert!(sys::_PC_PATH_MAX == libc::_PC_PATH_MAX);
     assert!(sys::UMTX_OP_WAIT_UINT_PRIVATE == libc::UMTX_OP_WAIT_UINT_PRIVATE);
     assert!(sys::UMTX_OP_WAKE_PRIVATE == libc::UMTX_OP_WAKE_PRIVATE);
 

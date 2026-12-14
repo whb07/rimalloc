@@ -21,16 +21,16 @@ Exactly five core types are exported at the crate root:
   `grow_zeroed`, `shrink`, `owns`, `collect`, and `abandon`. Dropping a `Heap`
   bulk-frees all surviving allocations belonging to it in O(pages); calling
   `abandon` transfers surviving allocations to the main heap.
-- `Stats`: immutable point-in-time snapshot (`Copy`, `Clone`, `Debug`,
-  `Default`, `PartialEq`, `Eq`) captured via `Stats::capture()`, exposing
-  `reserved_bytes`, `peak_reserved_bytes`, `committed_bytes`,
-  `peak_committed_bytes`, `pages_active`, `pages_abandoned`, `arena_count`, and
-  `active_threads`.
+- `Stats`: immutable `#[non_exhaustive]` point-in-time snapshot (`Copy`,
+  `Clone`, `Debug`, `Default`, `PartialEq`, `Eq`, `Hash`) captured via
+  `Stats::capture()`, exposing `reserved_bytes`, `peak_reserved_bytes`,
+  `committed_bytes`, `peak_committed_bytes`, `pages_active`, `pages_abandoned`,
+  `arena_count`, and `active_threads`.
 - `Config`: process-wide runtime tuning controls (`purge_delay_ms`,
   `eager_commit`, `allow_large_os_pages`, `allow_thp`, `show_errors`,
   `show_stats_on_exit`, and `reserve_os_memory`).
 - `AllocError`: allocation or reservation failure error (`Copy`, `Clone`,
-  `Debug`, `PartialEq`, `Eq`, `Display`, `core::error::Error`).
+  `Debug`, `PartialEq`, `Eq`, `Hash`, `Display`, `core::error::Error`).
 
 ## Freestanding / Kernel Embedder (`target_os = "none"` or `--cfg mi_pal="hooks"`)
 
@@ -38,17 +38,18 @@ When the `hooks` backend is selected, the crate root additionally exports:
 
 - `hooks`: embedder interface module containing:
   - `hooks::Platform`: unsafe trait implemented by the kernel/runtime
-    (`thread_context`, `MIN_ARENA_SIZE`, `ADDRESS_BASE`, `VIRTUAL_ADDRESS_BITS`,
-    `CAN_DECOMMIT`, `os_alloc`, `os_free`, `os_decommit`, `os_commit`,
-    `lock_enter`, `lock_exit`, `relax`, `clock_now_ms`, `random_fill`,
-    `diagnostic`, `abort`).
+    (`thread_context`, `PAGE_SIZE`, `MIN_ARENA_SIZE`, `ADDRESS_BASE`,
+    `VIRTUAL_ADDRESS_BITS`, `CAN_DECOMMIT`, `os_alloc`, `os_free`,
+    `os_decommit`, `os_commit`, `lock_enter`, `lock_exit`, `relax`, `clock_ms`,
+    `entropy`, `diagnostic`, `abort`).
   - `hooks::ThreadContext`: opaque per-CPU/thread allocator state.
   - `hooks::OsAllocation`: page-aligned allocation descriptor returned by
     `Platform::os_alloc`.
   - `hooks::SingleThreaded`: convenience static context for single-core images.
   - `hooks::init`, `hooks::add_region`, `hooks::thread_exit`,
     `hooks::try_alloc_atomic`, `hooks::try_alloc_zeroed_atomic`.
-  - `hooks::MAX_VIRTUAL_ADDRESS_BITS`.
+  - `hooks::MAX_VIRTUAL_ADDRESS_BITS`, `hooks::MIN_ARENA_SIZE_FLOOR`,
+    `hooks::MAX_ARENA_SIZE_FLOOR`.
 - `set_platform!`: the sole `#[macro_export]` macro in the crate; wires the
   embedder's `hooks::Platform` implementation to the allocator backend.
 

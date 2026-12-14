@@ -69,6 +69,12 @@ jobs:
         run: scripts/check-release-cxx-artifacts.py
       - name: Build-tool diagnostics
         run: scripts/check-build-tools.sh
+      - name: ASan and Valgrind tracking shims
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          python3 scripts/check-asan-tracking.py
+          python3 scripts/check-valgrind-tracking.py
       - name: Package smoke
         run: scripts/check-package.sh
 
@@ -123,6 +129,8 @@ jobs:
         run: scripts/check-macos-interpose.py
       - name: Symbol hygiene
         run: scripts/check-symbols.py
+      - name: ASan tracking shim
+        run: python3 scripts/check-asan-tracking.py
       - name: Install nightly for native sanitizers
         run: rustup toolchain install nightly --component rust-src
       - name: Native AddressSanitizer
@@ -171,6 +179,12 @@ jobs:
         env:
           RUSTDOCFLAGS: --cfg mi_pal="hooks" -D warnings
         run: cargo doc --no-deps --no-default-features --target-dir target/hooks-doc
+      - name: Bare-metal AArch64 kernel in QEMU
+        run: |
+          rustup target add aarch64-unknown-none
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm
+          scripts/check-bare-metal-qemu.sh
 
   windows:
     name: Windows smoke validation

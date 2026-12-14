@@ -33,7 +33,6 @@ use crate::types::{
 
 pub(crate) mod cxx_new;
 pub(crate) mod public_malloc;
-pub(crate) mod string_path;
 // Every test here drives a child process through Unix APIs.
 #[cfg(all(test, unix))]
 mod tests;
@@ -44,10 +43,6 @@ pub use cxx_new::{mi_new, mi_new_aligned, mi_new_aligned_nothrow, mi_new_nothrow
 pub(crate) use cxx_new::{mi_theap_alloc_new, mi_theap_try_new};
 #[allow(unused_imports)]
 pub use public_malloc::{mi_heap_malloc, mi_malloc, mi_theap_malloc};
-#[allow(unused_imports)]
-pub use string_path::{mi_heap_realpath, mi_realpath, mi_theap_realpath};
-#[allow(unused_imports)]
-pub use string_path::{mi_heap_strdup, mi_heap_strndup, mi_strdup, mi_strndup};
 #[allow(unused_imports)]
 pub use zeroed::{mi_calloc, mi_heap_zalloc, mi_zalloc};
 
@@ -481,6 +476,7 @@ fn malloc_layout_or_report(size: usize, zero: bool) -> Option<crate::core_types:
     match layout {
         Ok(layout) => Some(layout),
         Err(_) => {
+            crate::prim::mi_set_errno(crate::types::ENOMEM);
             _mi_error_message_fmt(
                 Errno::EOVERFLOW,
                 format_args!("allocation request is too large ({size} bytes)\n"),
@@ -815,6 +811,7 @@ fn product_size_or_report(
     } else if let Some(total) = count.checked_mul(size) {
         total
     } else {
+        crate::prim::mi_set_errno(crate::types::ENOMEM);
         _mi_error_message_fmt(
             Errno::EOVERFLOW,
             format_args!("allocation request is too large ({count} * {size} bytes)\n"),
@@ -831,7 +828,17 @@ pub(crate) fn calloc_request_or_report(
     let count = crate::core_types::ItemCount::new(count);
     let size = crate::core_types::RequestedSize::new(size);
     let total = product_size_or_report(count, size)?;
-    crate::core_types::CallocRequest::from_checked_total(total.get()).ok()
+    match crate::core_types::CallocRequest::from_checked_total(total.get()) {
+        Ok(req) => Some(req),
+        Err(_) => {
+            crate::prim::mi_set_errno(crate::types::ENOMEM);
+            _mi_error_message_fmt(
+                Errno::EOVERFLOW,
+                format_args!("allocation request is too large ({} bytes)\n", total.get()),
+            );
+            None
+        }
+    }
 }
 
 pub extern "C" fn mi_malloc_good_size(size: usize) -> usize {
@@ -936,7 +943,7 @@ pub(crate) unsafe extern "C" fn _mi_theap_realloc_zero(
         // protocol, with exclusive local mutation. The request's old allocation remains live and
         // stable through dispatch, and both optional outputs are valid at each access before any
         // moved-success free.
-        unsafe { mi_theap_realloc_request_raw(theap, req, usable_pre, usable_post) }
+        unsafe { mi_theap_realloc_request_raw(theap, req, usable_pre, usable_post, false) }
     } else {
         ptr::null_mut()
     }
@@ -968,6 +975,7 @@ unsafe fn mi_theap_realloc_validated_core(
     layout: crate::core_types::LayoutRequest,
     usable_pre: *mut usize,
     usable_post: *mut usize,
+    in_place_grow: bool,
 ) -> *mut c_void {
     let p = old
         .map(|old| old.ptr().as_ptr())
@@ -979,9 +987,10 @@ unsafe fn mi_theap_realloc_validated_core(
         let page = old.page().as_ptr();
         let size = old.usable();
         if !usable_pre.is_null() {
-            // SAFETY: the caller keeps the old page metadata live and stable,
-            // and supplies uniquely writable output storage before any release.
-            unsafe { *usable_pre = mi_page_usable_block_size(page).get() };
+            // SAFETY: `old.usable()` already reflects interior-pointer offset,
+            // padding, and guard-page geometry for `p`, and the caller supplies
+            // uniquely writable output storage before any release.
+            unsafe { *usable_pre = size.get() };
         }
         (page, size.get())
     } else {
@@ -995,7 +1004,7 @@ unsafe fn mi_theap_realloc_validated_core(
 
     if mi_unlikely(
         newsize <= size
-            && newsize >= (size / 2)
+            && (in_place_grow || newsize >= (size / 2))
             && newsize > 0
             // SAFETY: numeric checks above short-circuit before the old-page
             // and current-heap metadata reads; the caller keeps both stable.
@@ -1003,9 +1012,9 @@ unsafe fn mi_theap_realloc_validated_core(
     ) {
         crate::internal::mi_assert_internal!(!p.is_null());
         if !usable_post.is_null() {
-            // SAFETY: an in-place result keeps the old page live, and the
-            // caller supplies uniquely writable output storage before return.
-            unsafe { *usable_post = mi_page_usable_block_size(page).get() };
+            // SAFETY: an in-place result keeps `p` at the same offset inside its
+            // live block, so its remaining usable capacity remains `size`.
+            unsafe { *usable_post = size };
         }
         return p;
     }
@@ -1101,41 +1110,6 @@ pub(crate) unsafe fn mi_realloc_request_from_ptr(
 }
 
 /// # Safety
-/// `user` must identify a live allocation returned by this allocator. Its
-/// page-map registration, page and block metadata, and backing must remain
-/// readable and stable, without concurrent free, realloc, or teardown, for as
-/// long as the returned request is used; the request does not extend this
-/// lifetime. `None` reports failed pointer validation after writing zero to a
-/// nonnull `usable_pre`; success leaves it untouched. If nonnull,
-/// `usable_pre` must be aligned and uniquely writable for one `usize` when
-/// accessed and must not overlap allocator metadata. It may point within the
-/// user allocation if that storage is still live at the access. Diagnostic
-/// callbacks and their opaque arguments must remain valid, must not
-/// incompatibly reenter allocator state, and must not unwind.
-pub(crate) unsafe fn mi_realloc_request_from_user(
-    user: crate::core_types::UserPtr,
-    layout: crate::core_types::LayoutRequest,
-    usable_pre: *mut usize,
-) -> Option<crate::core_types::ReallocRequest> {
-    let p = user.as_ptr();
-    // SAFETY: the caller keeps the typed nonnull user allocation and its
-    // metadata live and stable through use of the returned request; validation
-    // uses the fixed valid UTF-8 diagnostic string.
-    let old = unsafe { mi_realloc_old_allocation(p, c"mi_realloc".as_ptr()) };
-    let Some(old) = old else {
-        if !usable_pre.is_null() {
-            // SAFETY: the caller supplies uniquely writable output storage at
-            // this validation-failure access, disjoint from allocator metadata.
-            unsafe { *usable_pre = 0 };
-        }
-        return None;
-    };
-    Some(crate::core_types::ReallocRequest::from_existing(
-        old, layout,
-    ))
-}
-
-/// # Safety
 /// `theap` must remain a live current-thread heap with exclusive mutation of its local allocation
 /// state; protocol atomic remote-free publication is permitted. If `req` contains an old
 /// allocation, it and its page and block metadata must remain live and stable, without concurrent
@@ -1157,6 +1131,7 @@ unsafe fn mi_theap_realloc_typed(
             req.new_layout(),
             ptr::null_mut(),
             ptr::null_mut(),
+            false,
         )
     }
 }
@@ -1200,6 +1175,7 @@ pub(crate) unsafe fn mi_theap_realloc_layout(
             layout,
             ptr::null_mut(),
             ptr::null_mut(),
+            false,
         )
     }
 }
@@ -1222,6 +1198,7 @@ pub(crate) unsafe fn mi_theap_realloc_request_raw(
     req: crate::core_types::ReallocRequest,
     usable_pre: *mut usize,
     usable_post: *mut usize,
+    in_place_grow: bool,
 ) -> *mut c_void {
     // SAFETY: the raw heap satisfies the supported lazy/default or live current-thread protocol;
     // localization failure does not consume the request's old allocation or touch its outputs.
@@ -1238,6 +1215,7 @@ pub(crate) unsafe fn mi_theap_realloc_request_raw(
             req.new_layout(),
             usable_pre,
             usable_post,
+            in_place_grow,
         )
     }
 }
@@ -1338,21 +1316,31 @@ pub(crate) unsafe fn realloc_with_usable(
     p: *mut c_void,
     newsize: usize,
     zero: bool,
-    usable_pre: &mut usize,
-    usable_post: &mut usize,
-) -> *mut c_void {
+    in_place_grow: bool,
+) -> (*mut c_void, usize, usize) {
+    let mut usable_pre = 0usize;
+    let mut usable_post = 0usize;
     let layout = if zero {
         crate::core_types::LayoutRequest::zalloc(newsize)
     } else {
         crate::core_types::LayoutRequest::malloc(newsize)
     };
     let Ok(layout) = layout else {
-        return ptr::null_mut();
+        return (ptr::null_mut(), usable_pre, usable_post);
     };
-    let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, usable_pre) }) else {
-        return ptr::null_mut();
+    let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, &mut usable_pre) }) else {
+        return (ptr::null_mut(), usable_pre, usable_post);
     };
-    unsafe { mi_theap_realloc_request_raw(_mi_theap_default(), req, usable_pre, usable_post) }
+    let raw = unsafe {
+        mi_theap_realloc_request_raw(
+            _mi_theap_default(),
+            req,
+            &mut usable_pre,
+            &mut usable_post,
+            in_place_grow,
+        )
+    };
+    (raw, usable_pre, usable_post)
 }
 
 /// Internal isolated-heap reallocation returning pre/post usable block sizes.
@@ -1366,11 +1354,12 @@ pub(crate) unsafe fn heap_realloc_with_usable(
     p: *mut c_void,
     newsize: usize,
     zero: bool,
-    usable_pre: &mut usize,
-    usable_post: &mut usize,
-) -> *mut c_void {
+    in_place_grow: bool,
+) -> (*mut c_void, usize, usize) {
+    let mut usable_pre = 0usize;
+    let mut usable_post = 0usize;
     let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
-        return ptr::null_mut();
+        return (ptr::null_mut(), usable_pre, usable_post);
     };
     let layout = if zero {
         crate::core_types::LayoutRequest::zalloc(newsize)
@@ -1378,17 +1367,25 @@ pub(crate) unsafe fn heap_realloc_with_usable(
         crate::core_types::LayoutRequest::malloc(newsize)
     };
     let Ok(layout) = layout else {
-        return ptr::null_mut();
+        return (ptr::null_mut(), usable_pre, usable_post);
     };
-    let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, usable_pre) }) else {
-        return ptr::null_mut();
+    let Some(req) = (unsafe { mi_realloc_request_from_ptr(p, layout, &mut usable_pre) }) else {
+        return (ptr::null_mut(), usable_pre, usable_post);
     };
     let Some(theap) = (unsafe { mi_heap_borrowed_theap_local(heap) }) else {
-        return ptr::null_mut();
+        return (ptr::null_mut(), usable_pre, usable_post);
     };
-    unsafe {
-        mi_theap_realloc_validated_core(theap, req.old(), req.new_layout(), usable_pre, usable_post)
-    }
+    let raw = unsafe {
+        mi_theap_realloc_validated_core(
+            theap,
+            req.old(),
+            req.new_layout(),
+            &mut usable_pre,
+            &mut usable_post,
+            in_place_grow,
+        )
+    };
+    (raw, usable_pre, usable_post)
 }
 
 /// # Safety

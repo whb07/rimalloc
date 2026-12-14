@@ -172,8 +172,8 @@ def exported_cdylib_symbols(path: pathlib.Path, system: str) -> set[str]:
     raise SystemExit(f"unsupported host OS for symbol check: {system}")
 
 
-def check_default_rlib(system: str) -> None:
-    run(["cargo", "build", "--lib", "--target-dir", str(TARGET_DIR)])
+def check_rlib_no_unmangled_exports(system: str, extra_args: list[str], label: str) -> None:
+    run(["cargo", "build", "--lib", "--target-dir", str(TARGET_DIR), *extra_args])
     rlib = TARGET_DIR / "debug" / "librimalloc.rlib"
     assert rlib.is_file(), f"missing rlib: {rlib}"
 
@@ -190,7 +190,7 @@ def check_default_rlib(system: str) -> None:
             if sym.startswith(("__ZN", "__R")):
                 continue
             leaked.append(sym)
-        assert not leaked, f"default rimalloc rlib exports unmangled symbols: {sorted(set(leaked))}"
+        assert not leaked, f"{label} rimalloc rlib exports unmangled symbols: {sorted(set(leaked))}"
     elif system == "Linux":
         out = subprocess.check_output(["readelf", "-Ws", str(rlib)], text=True)
         leaked = []
@@ -205,28 +205,34 @@ def check_default_rlib(system: str) -> None:
                 continue
             leaked.append(name)
         assert not leaked, (
-            f"default rimalloc rlib exports DEFAULT-visibility unmangled symbols: {sorted(set(leaked))}"
+            f"{label} rimalloc rlib exports DEFAULT-visibility unmangled symbols: {sorted(set(leaked))}"
         )
 
 
-def check_capi_cdylib(system: str, features: str, expected: set[str]) -> pathlib.Path:
+def check_default_rlib(system: str) -> None:
+    check_rlib_no_unmangled_exports(system, ["--no-default-features"], "default")
+    check_rlib_no_unmangled_exports(system, ["--features", "std,secure,guarded"], "std+secure+guarded")
+
+
+def check_capi_cdylib(
+    system: str, features: str, expected: set[str], *, also_staticlib: bool = False
+) -> pathlib.Path:
     ext = ".dylib" if system == "Darwin" else ".so"
-    run(
-        [
-            "cargo",
-            "rustc",
-            "-p",
-            "rimalloc-capi",
-            "--release",
-            "--no-default-features",
-            "--features",
-            features,
-            "--target-dir",
-            str(TARGET_DIR),
-            "--crate-type",
-            "cdylib",
-        ]
-    )
+    cmd = [
+        "cargo",
+        "build" if also_staticlib else "rustc",
+        "-p",
+        "rimalloc-capi",
+        "--release",
+        "--no-default-features",
+        "--features",
+        features,
+        "--target-dir",
+        str(TARGET_DIR),
+    ]
+    if not also_staticlib:
+        cmd.extend(["--crate-type", "cdylib"])
+    run(cmd)
     lib = TARGET_DIR / "release" / f"librimalloc{ext}"
     assert lib.is_file(), f"missing cdylib: {lib}"
     actual = exported_cdylib_symbols(lib, system)
@@ -273,6 +279,55 @@ def smoke_test_c_header(cdylib: pathlib.Path, system: str) -> None:
         run([str(exe)])
 
 
+def check_staticlib_coexists_with_unwinding_rust(system: str) -> None:
+    staticlib = TARGET_DIR / "release" / "librimalloc.a"
+    assert staticlib.is_file(), f"missing staticlib: {staticlib}"
+
+    cc = os.environ.get("CC", "cc")
+    rustc = os.environ.get("RUSTC", "rustc")
+    with tempfile.TemporaryDirectory(prefix="rimalloc-static-unwind-") as tmp:
+        work = pathlib.Path(tmp)
+        rs_src = work / "unwinder.rs"
+        rs_lib = work / "libunwinder.a"
+        c_src = work / "main.c"
+        exe = work / "static_coexist"
+        rs_src.write_text(
+            "#[unsafe(no_mangle)]\n"
+            "pub extern \"C\" fn rust_catch_check() -> i32 {\n"
+            "    match std::panic::catch_unwind(|| panic!(\"expected\")) {\n"
+            "        Err(_) => 77,\n"
+            "        Ok(_) => 1,\n"
+            "    }\n"
+            "}\n"
+        )
+        run([rustc, "--crate-type=staticlib", "-C", "panic=unwind", str(rs_src), "-o", str(rs_lib)])
+        c_src.write_text(
+            "#include \"rimalloc.h\"\n"
+            "extern int rust_catch_check(void);\n"
+            "int main(void) {\n"
+            "  void* p = rimalloc_alloc(128, 64);\n"
+            "  if (!p) return 2;\n"
+            "  rimalloc_free_sized(p, 128, 64);\n"
+            "  return rust_catch_check() == 77 ? 0 : 3;\n"
+            "}\n"
+        )
+        cmd = [
+            cc,
+            "-std=c11",
+            "-I",
+            str(ROOT / "include"),
+            str(c_src),
+            str(staticlib),
+            str(rs_lib),
+            "-o",
+            str(exe),
+        ]
+        if system == "Linux":
+            cmd.extend(["-pthread", "-ldl", "-lm"])
+        run(cmd)
+        run([str(exe)])
+
+
 def main() -> int:
     system = platform.system()
     if system not in ("Darwin", "Linux"):
@@ -280,8 +335,9 @@ def main() -> int:
         return 0
 
     check_default_rlib(system)
-    c_abi_lib = check_capi_cdylib(system, "c-abi", RIMALLOC_CAPI_EXPORTS)
+    c_abi_lib = check_capi_cdylib(system, "c-abi", RIMALLOC_CAPI_EXPORTS, also_staticlib=True)
     smoke_test_c_header(c_abi_lib, system)
+    check_staticlib_coexists_with_unwinding_rust(system)
 
     if system == "Darwin":
         check_capi_cdylib(system, "interpose", RIMALLOC_CAPI_EXPORTS)

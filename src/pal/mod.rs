@@ -137,6 +137,25 @@ pub(crate) use elf_hidden_static;
 pub(crate) use arch::_mi_cpu_stosb_max;
 pub(crate) use backend::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW, Lock};
 
+/// RAII guard for short local IRQ-critical bitmap handoffs; compiles down to a
+/// zero-instruction no-op on every hosted OS backend.
+pub(crate) struct IrqGuard(usize);
+
+impl IrqGuard {
+    #[inline(always)]
+    pub(crate) fn enter() -> Self {
+        Self(<Os as Services>::irq_enter())
+    }
+}
+
+impl Drop for IrqGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `irq_enter` on this thread/CPU.
+        unsafe { <Os as Services>::irq_exit(self.0) };
+    }
+}
+
 /// See [`Tls::INIT_AS_NULL`].
 pub(crate) const TLS_INIT_AS_NULL: bool = <backend::Tls as Tls>::INIT_AS_NULL;
 /// See [`Tls::LAZY_COLD_SLOTS`].
@@ -460,27 +479,16 @@ pub(crate) unsafe extern "C" fn _mi_prim_process_info(pinfo: *mut mi_process_inf
     unsafe { <Os as Services>::process_info(pinfo) }
 }
 
+/// Reads the calling thread's `errno`, where there is one (`0` otherwise).
+#[inline(always)]
+pub(crate) fn mi_get_errno() -> c_int {
+    <Os as Services>::get_errno()
+}
+
 /// Publishes `err` to the calling thread's `errno`, where there is one.
 #[inline(always)]
 pub(crate) fn mi_set_errno(err: c_int) {
     <Os as Services>::set_errno(err);
-}
-
-/// See [`Services::realpath`].
-///
-/// # Safety
-///
-/// `name` must point to a nul-terminated C string and `resolved` to storage
-/// for a path of [`path_max`] bytes and its terminator.
-#[inline(always)]
-pub(crate) unsafe fn realpath(name: *const c_char, resolved: *mut c_char) -> *mut c_char {
-    unsafe { <Os as Services>::realpath(name, resolved) }
-}
-
-/// See [`Services::path_max`].
-#[inline(always)]
-pub(crate) fn path_max() -> isize {
-    <Os as Services>::path_max()
 }
 
 /// See [`Services::cxx_get_new_handler`].

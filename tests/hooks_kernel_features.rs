@@ -9,8 +9,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::cell::Cell;
 
-use rimalloc::Rimalloc;
 use rimalloc::hooks::{self, Platform as _};
+use rimalloc::{Heap, Rimalloc, Stats};
 
 #[path = "support/hooks_embedder.rs"]
 mod embedder;
@@ -93,7 +93,8 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
     // Donate only 4 MiB total (far below the old 32 MiB minimum!).
     const HEAP_BYTES: usize = 4 << 20;
     let region = embedder::map_in_span(KernelBoard::ADDRESS_BASE, 16 << 20, 16, HEAP_BYTES);
-    assert!(unsafe { hooks::add_region(region, HEAP_BYTES, true) });
+    unsafe { region.as_ptr().write_bytes(0xA5, HEAP_BYTES) };
+    assert!(unsafe { hooks::add_region(region, HEAP_BYTES, false) });
     assert!(
         LOCK_ENTER_CALLS.load(Ordering::Relaxed) > 0,
         "add_region must exercise lock_enter"
@@ -169,7 +170,8 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
     }
 
     // Verify large-object sizes in (84.7 KiB, 512 KiB] succeed in a 4 MiB
-    // fixed-region heap via singleton fallback instead of OOMing on 4 MiB large pages.
+    // fixed-region heap via singleton fallback instead of OOMing on 4 MiB large pages,
+    // and that subsequent small allocations can reuse chunks tagged by larger bins.
     for &size in &[100 * 1024, 256 * 1024, 512 * 1024] {
         let large_layout = Layout::from_size_align(size, 16).unwrap();
         let slice = Rimalloc
@@ -180,6 +182,23 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
         assert!(bytes.iter().all(|&b| b == 0));
         unsafe { Rimalloc.deallocate(slice.cast(), large_layout) };
     }
+    Rimalloc.collect(true);
+
+    // Re-allocate small pages after Chunk 0 was tagged by medium/singleton pages
+    // (`mi_bbitmap_try_find_and_clear_generic` higher-bin fallback) and verify
+    // `Stats::capture()` unlocks nested `subprocs_lock` / `heaps_lock` in strict
+    // LIFO order (checked by `KernelBoard::lock_exit`).
+    let heap = Heap::new().expect("isolated heap in 4 MiB fixed region");
+    let hblock = heap
+        .allocate_zeroed(small_layout)
+        .expect("heap small alloc");
+    let snap = Stats::capture();
+    assert!(snap.reserved_bytes > 0);
+    assert!(snap.committed_bytes >= snap.reserved_bytes);
+    assert!(snap.arena_count >= 1);
+    assert!(snap.active_threads >= 1);
+    unsafe { heap.deallocate(hblock.cast(), small_layout) };
+    drop(heap);
 
     assert_eq!(
         LOCK_ENTER_CALLS.load(Ordering::Relaxed),

@@ -21,7 +21,6 @@ use crate::pal::backend::sys;
 const _: () = {
     assert!(sys::ERROR_INVALID_PARAMETER == foundation::ERROR_INVALID_PARAMETER);
     assert!(sys::ERROR_INVALID_ADDRESS == foundation::ERROR_INVALID_ADDRESS);
-    assert!(sys::MAX_PATH == foundation::MAX_PATH as usize);
 
     assert!(sys::MEM_COMMIT == memory::MEM_COMMIT);
     assert!(sys::MEM_RESERVE == memory::MEM_RESERVE);

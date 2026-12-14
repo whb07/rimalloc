@@ -209,8 +209,8 @@ theorem linearizes (L : Layout c) (hs : Sufficient ord) (hr : Reachable c ord s)
       obtain ⟨nd, pinv, pres⟩ := live_of_holder (inv.page p) gh
       have ha0 := (pinv.used_zero gu).1
       refine stutter L fun q i => ?_
-      simp only [Out.map_s, Out.rmwArena_page, Out.rmwArena_mode, Out.touch_page,
-        Out.touch_mode, upd_apply]
+      simp only [Out.map_s, Out.rmwArena_page, Out.rmwArena_mode, Out.touchAll_page,
+        Out.touchAll_mode, upd_apply]
       by_cases e : q = p
       · subst e; simp [ha0]
       · simp [e]
@@ -259,5 +259,39 @@ theorem absL_wf (L : Layout c) (hs : Sufficient ord) (hr : Reachable c ord s) :
   by_cases e : p = q
   · subst e; exact Or.inr fun e' => ne (e' ▸ rfl)
   · exact Or.inl e
+
+end Rimalloc.Proofs
+
+namespace Rimalloc.Proofs
+
+open Rimalloc.Model Rimalloc.Spec
+
+variable {c : Cfg} {ord : Orders} {s : State}
+
+/-- The area of page `q` contains address `a`. -/
+def Layout.InArea (L : Layout c) (q : PageId) (a : Nat) : Prop :=
+  (L.geom q).start ≤ a ∧ a < (L.geom q).start + c.blocks * (L.geom q).bsize
+
+/-- **The page map is sound.** Any address inside a live allocation, its
+start or an interior byte, lies in the area of the allocation's page and of
+no other page. So a page map that maps each registered page's area to the
+page returns the right page for every pointer a program may free. That
+the lookup's read happens after the registration is `userView` of the
+invariant: the thread using a block has seen the latest write of its
+page's header and page-map entries. -/
+theorem pageMap_sound (L : Layout c) (hs : Sufficient ord) (hr : Reachable c ord s)
+    {p : PageId} {b : Nat} (nd : s.mode p ≠ .dead) (hb : b ∈ (s.page p).allocated)
+    {a : Nat} (ha : ((L.geom p).block b).addr ≤ a ∧ a < ((L.geom p).block b).addr + (L.geom p).bsize) :
+    L.InArea p a ∧ ∀ q, L.InArea q a → q = p := by
+  have inv := reachable_inv hs hr
+  have hblt := allocated_lt inv nd hb
+  have bi := (L.geom p).block_inBounds hblt
+  have sp : (L.geom p).start ≤ ((L.geom p).block b).addr := by simp [Geometry.block]
+  simp only [Geometry.block] at bi sp ha
+  refine ⟨⟨by omega, by omega⟩, fun q hq => ?_⟩
+  apply Classical.byContradiction
+  intro ne
+  unfold Layout.InArea at hq
+  rcases L.disjoint p q (Ne.symm ne) with h | h <;> omega
 
 end Rimalloc.Proofs

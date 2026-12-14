@@ -174,7 +174,7 @@ theorem step_release {t : Tid} {p : PageId} (hs : Sufficient ord) (inv : Inv c s
     have ⟨ha0, ht0⟩ := pinv.used_zero gu
     have ha := inv.ownAcc
     refine ⟨?_, Inv.of_step p inv ?_ (by frame_tac) ?_⟩
-    · step_simp; exact (hp.ownFields t gh).1
+    · step_simp; exact hp.ownFields t gh
     · unpack hp
       constructor <;> (try step_simp) <;> grind
     · intro t' p'; step_simp; grind

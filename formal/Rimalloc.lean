@@ -7,3 +7,5 @@ import Rimalloc.Proofs.Refine
 import Rimalloc.Proofs.Step
 import Rimalloc.Proofs.Protocol
 import Rimalloc.Proofs.Linearize
+import Rimalloc.Model.Arena
+import Rimalloc.Proofs.Arena

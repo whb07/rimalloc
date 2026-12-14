@@ -107,8 +107,11 @@ inductive Loc
   /-- The page's non-atomic fields (`free`, `local_free`, `used`,
   `capacity`, flags, queue links). Only the holder touches them. -/
   | fields (p : PageId)
-  /-- The page header memory as such: written when the page is initialised.
-  Atomic accesses to `xthread_free` must not race with that write. -/
+  /-- The page header memory and the page's page-map entries: written when
+  the page is initialised and registered (`_mi_page_map_register`) and when
+  it is unregistered on release. Atomic accesses to `xthread_free`, and the
+  page-map lookup of a `free` (`_mi_ptr_page`), must not race with those
+  writes. -/
   | hdr (p : PageId)
   /-- The memory of block `i`: program data, or the free-list link. -/
   | blk (p : PageId) (i : Nat)
@@ -191,7 +194,7 @@ def State.init : State where
 inductive Act
   /-- Allocate dead slice `p` as a fresh page of `t`'s theap. -/
   | init (t : Tid) (p : PageId)
-  /-- The holder frees an empty page back to the arena. -/
+  /-- The holder unregisters an empty page and frees it back to the arena. -/
   | release (t : Tid) (p : PageId)
   /-- The holder pops a block off `free` for the program in `t`. -/
   | alloc (t : Tid) (p : PageId)
@@ -305,7 +308,7 @@ def step (c : Cfg) (ord : Orders) (s : State) : Act → Option Out
   | .release t p =>
     if s.holder p = some t ∧ (s.mode p = .theap t ∨ s.mode p = .abandoned ∨ s.mode p = .claimed)
         ∧ (s.page p).used = 0 then
-      let o : Out := (⟨s, false⟩ : Out).touch t (.fields p)
+      let o : Out := (⟨s, false⟩ : Out).touchAll t [.fields p, .hdr p]
       let o := o.rmwArena (ord .pageFree) t p
       some (o.map fun s => { s with
         mode := upd s.mode p .dead

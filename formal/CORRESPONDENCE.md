@@ -101,6 +101,62 @@ Each transition was compared against the C and the Rust code.
   would also be enough.
 - No divergence from the modelled protocol was found.
 
+## Heaps (`Model/Heap.lean`)
+
+| HAct | Guard | mimalloc 3.3.2 | rimalloc |
+|---|---|---|---|
+| `init` | the heap is live | `_mi_arenas_page_alloc` for a theap of that heap | `src/allocator/arena.rs` |
+| `delStart` | heap quiescent; earlier work handed over | `mi_heap_delete` / `mi_heap_destroy` → `mi_heap_free_theaps` (`heap.c`) | `src/allocator/heap.rs` |
+| `delClaim` | page of the heap, not yet claimed by the walk | `mi_heap_delete_page`: `mi_page_claim_ownership` (result ignored), then `mi_page_set_theap(page, NULL)` for theap pages | `src/allocator/arena/heap_pages.rs` (`mi_heap_delete_page`) |
+| core `unmap`, `release` | the walk holds the page | `_mi_arenas_page_unabandon`; `_mi_arenas_page_free` when `used == 0` | same |
+| `delMove` | delete; held, abandoned, unmapped | `page->heap = heap_target` and the `pages` bitmaps; then `_mi_arenas_page_abandon` in the target (core `map`, `unown`) | same |
+| `delDestroy` | destroy; held, abandoned, unmapped | `page->used = 0; _mi_arenas_page_free` | same |
+| `delFinish` | no live page left in the heap | `mi_heap_free` | `src/allocator/heap.rs` |
+
+While a heap is being deleted, `allowed` lets only the deleting thread act on
+its pages, and only with `unmap` and `release`. The program may use the
+heap's blocks during a delete, but not during a destroy.
+
+### The precondition, and why each part is needed
+
+`lake exe explore` drops each part and prints how it fails:
+
+| Dropped | What goes wrong |
+|---|---|
+| no free of the heap's blocks during the walk | a local free by the thread whose theap was freed races with the walk |
+| … including remote frees | a remote free takes the owned bit of an unowned abandoned page; the walk's claim then fails |
+| no allocation in the heap during the walk | extending or allocating in a page races with the walk |
+| quiescent at the start | a page held mid-abandon makes the walk's claim fail |
+| earlier work handed over | the walk races with the theap owner's earlier writes to page fields |
+| no use of blocks while destroying | the freed page's slices are reused while the program still writes a block |
+
+### Review findings
+
+- **A failed claim: C and rimalloc differ, but only outside the
+  precondition.** mimalloc's `mi_heap_delete_page` ignores the result of
+  `mi_page_claim_ownership`. rimalloc's version stops the walk when the claim
+  of an abandoned page fails (`return false` after `mi_assert_internal!(false)`),
+  and then frees the heap anyway. `delete_claim_unowned` proves the claim
+  cannot fail under the precondition, so the two agree there. Outside it,
+  C ends up with two holders of a page, and rimalloc leaves pages that point
+  to a freed heap.
+- **The internal contract of `mi_heap_delete_pages` is too permissive.**
+  Its `# Safety` comment in `src/allocator/arena/heap_pages.rs` says "remote
+  frees may publish only through the page atomic protocol", which reads as
+  allowing concurrent remote frees. The model shows a remote free during
+  the walk breaks it. The public contract of `mi_heap_delete` in
+  `src/allocator/heap.rs` ("no … other heap use") should say explicitly
+  that this includes freeing the heap's blocks, from any thread.
+  `mi_heap_destroy` needs the same, plus no use of the blocks afterwards.
+- **The safe API meets the precondition.** `Heap` is `!Send` and `!Sync`,
+  and its allocations borrow it. So `Heap::drop` runs on the only thread
+  that used the heap, after every allocation from it is gone.
+- **Freed theaps keep stale page pointers.** The C walk notes "yikes.. better
+  not to try to access this from a thread later on": a freed theap's queues
+  still point at moved pages. The model assumes a thread never uses a freed
+  theap again. Nothing in the model enforces that, so it is an obligation on
+  the theap lifecycle code.
+
 ## Other model files
 
 - `Model/Page.lean`: one page's lists. `_mi_page_malloc`,

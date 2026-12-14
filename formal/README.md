@@ -13,7 +13,7 @@ control flow can change freely as long as the transitions in
 cd formal
 lake build            # every theorem; fails on any error
 grep -rn "sorry\|admit" Rimalloc   # must print nothing
-lake exe explore      # bounded exploration, about 1.5 minutes
+lake exe explore      # bounded exploration, about 2.5 minutes
 ```
 
 The toolchain is pinned in `lean-toolchain` (Lean 4.36.0, installed by
@@ -27,6 +27,7 @@ The toolchain is pinned in `lean-toolchain` (Lean 4.36.0, installed by
 | L1 one page | `Model/Page.lean`, `Proofs/PageInv.lean`, `Proofs/Refine.lean` | `inv_*`: every block is in exactly one of free, local free, thread-free or allocated, and `used` is exact; `refines`: a page implements the contract |
 | L2 threads | `Model/Protocol.lean`, `Model/Invariant.lean`, `Proofs/Protocol.lean` | `reachable_inv`, `reachable_raceFree`: for any number of threads and blocks and any orderings at least `requiredOrders` (mimalloc's: `mimallocOrders_sufficient`), the invariant holds and no step accesses memory whose latest write it has not seen |
 | L2 → L0 | `Proofs/Linearize.lean` | `linearizes`: every step is one contract step or invisible to the contract; `absL_wf`: live allocations never overlap; `pageMap_sound`: a pointer into a live allocation lies in its own page's area only |
+| Heaps | `Model/Heap.lean`, `Proofs/Heap.lean` | `hreachable_inv`, `hreachable_raceFree`: with first-class heaps, `mi_heap_delete` and `mi_heap_destroy` keep every invariant and never race, under the precondition stated as guards; `delete_claim_unowned`: the walk's claim of an abandoned page never fails; `hlinearizes`: a delete is invisible to the contract and a destroy frees each page's live blocks in one step |
 | L3 arena | `Model/Arena.lean`, `Proofs/Arena.lean` | `owns_disjoint`, `owner_stable`, `committed_stable`: slice claims are exclusive even though they clear and roll back one bit at a time, and only a slice's owner commits or decommits it |
 
 The L2 invariant (`PageInv`) also gives:
@@ -43,6 +44,24 @@ The L2 invariant (`PageInv`) also gives:
 - **Never stranded.** A live page with no holder still has an allocated block,
   and freeing that block will take the page (`notStranded`).
 
+## The heap precondition
+
+`mi_heap_delete` and `mi_heap_destroy` take over the heap's pages without
+checking who holds them. They are sound only if the caller guarantees all of
+the following (`Model/Heap.lean`):
+
+1. **Quiescent at the start.** No allocation, free or claim in the heap is in
+   progress, and every earlier one happens before the call (for example, the
+   threads that used the heap were joined or signalled).
+2. **No allocation in the heap and no free of its blocks while the call
+   runs.** This includes remote frees through the atomic protocol. A thread
+   whose theap was freed never uses that theap again.
+3. **For destroy only: no use of the heap's blocks during or after the call.**
+
+The proofs show this precondition is enough, and the explorer shows each
+part of it is needed. During a delete, the program may keep reading and
+writing the heap's blocks.
+
 ## The bounded explorer
 
 `lake exe explore` enumerates every reachable state of a 2-thread, 1-page,
@@ -50,8 +69,11 @@ The L2 invariant (`PageInv`) also gives:
 of mimalloc's orderings in turn. A race must appear exactly when the dropped
 ordering is in `requiredOrders`, and the explorer prints that race as a short
 trace: that trace is *why* the ordering is needed. Last, two deliberately
-broken protocols must be caught. The explorer is a sanity check of the model.
-The proofs do not depend on it.
+broken protocols must be caught. It then explores the model with heaps (about
+1.5 million states) and drops each part of the heap precondition in turn.
+Each drop must be caught. `lake exe explore --heap-only` runs only this
+part. The explorer is a sanity check of the model. The proofs do not depend
+on it.
 
 ## Modelling assumptions
 
@@ -72,8 +94,12 @@ The proofs do not depend on it.
 - **The program is correct.** It frees only live blocks, and hands a block to
   another thread with synchronization (`Act.handoff`). Double frees and frees
   of foreign pointers are outside the contract.
+- **Heaps.** Heaps are never reused, and heap 0 (the main heap) is never
+  deleted. Freeing the heap's theaps, and the hand-over from the threads
+  that used the heap, are one atomic step at the start of the walk.
+  In C, a thread exiting at the same time is ordered by the theap locks.
 - **Not modelled:** statistics, options, secure mode, guard pages, encoded
-  free lists, `mi_heap_destroy`, heap visiting, sub-processes, the OS layer,
+  free lists, heap visiting outside delete, sub-processes, the OS layer,
   fork, thread-local storage and thread teardown. Huge allocations are a page
   with one block. Owner-local operations are modelled as "any order the
   holder likes". This over-approximates the C control flow, so a Rust version

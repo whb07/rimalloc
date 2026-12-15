@@ -355,3 +355,36 @@ fn decommit_failure_returns_err() {
     let res = unsafe { super::decommit(invalid, page) };
     assert!(res.is_err(), "unaligned decommit must fail");
 }
+
+/// A value longer than the buffer is truncated, as upstream's `environ` path
+/// does, so the option parser still sees it. The variable is set in a child
+/// process: changing the environment in this multi-threaded test binary would
+/// race other tests reading it.
+#[cfg(all(
+    mi_os_process,
+    not(miri),
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+))]
+#[test]
+fn getenv_truncates_a_value_longer_than_the_buffer() {
+    const MARKER: &str = "RIMALLOC_TEST_GETENV_CHILD";
+    const NAME: &str = "RIMALLOC_TEST_LONG_ENV";
+    if std::env::var_os(MARKER).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .env(MARKER, "1")
+            .env(NAME, "x".repeat(100))
+            .args(["--exact", "pal::tests::getenv_truncates_a_value_longer_than_the_buffer"])
+            .status()
+            .expect("spawn test child");
+        assert!(status.success(), "getenv child failed: {status}");
+        return;
+    }
+    let mut buf = [0u8; 65];
+    let len = super::getenv(c"rimalloc_test_long_env", &mut buf).expect("variable is set");
+    assert_eq!(len, 64);
+    assert!(buf[..len].iter().all(|&b| b == b'x'));
+
+    let mut fits = [0u8; 101];
+    assert_eq!(super::getenv(c"RIMALLOC_TEST_LONG_ENV", &mut fits), Some(100));
+    assert_eq!(super::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut fits), None);
+}

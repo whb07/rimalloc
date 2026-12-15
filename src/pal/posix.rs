@@ -340,11 +340,11 @@ pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
             && entry[..name_bytes.len()].eq_ignore_ascii_case(name_bytes)
         {
             let value = &entry[name_bytes.len() + 1..];
-            if value.len() > result.len() {
-                return None;
-            }
-            result[..value.len()].copy_from_slice(value);
-            return Some(value.len());
+            // Truncate like upstream's `_mi_strlcpy(result, value, size)`,
+            // which keeps `size - 1` bytes, rather than dropping the value.
+            let len = value.len().min(result.len().saturating_sub(1));
+            result[..len].copy_from_slice(&value[..len]);
+            return Some(len);
         }
     }
     None

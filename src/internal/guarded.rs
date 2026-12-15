@@ -48,7 +48,7 @@ impl GuardedSampler {
         self.sample_rate = rate;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     #[inline(always)]
     pub(crate) const fn sample_count(&self) -> usize {
         self.sample_count

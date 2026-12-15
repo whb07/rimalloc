@@ -71,6 +71,66 @@ fn page_extension_respects_bounds_and_remaining_capacity() {
     }
 }
 
+/// Upstream `mi_page_extend_free` (`page.c`), written out independently of
+/// `CompatPolicy` so the exhaustive test below compares against the source
+/// formula rather than against itself.
+const fn upstream_extend_count(bsize: usize, capacity: u16, reserved: u16) -> u16 {
+    const MAX_EXTEND_SIZE: usize = 4 * 1024;
+    let mut extend = (reserved - capacity) as usize;
+    let mut max_extend = if bsize >= MAX_EXTEND_SIZE {
+        MIN_EXTEND
+    } else {
+        MAX_EXTEND_SIZE / bsize
+    };
+    if max_extend < MIN_EXTEND {
+        max_extend = MIN_EXTEND;
+    }
+    if extend > max_extend {
+        extend = max_extend;
+    }
+    extend as u16
+}
+
+#[test]
+fn page_extension_matches_upstream_formula_exhaustively() {
+    let block_sizes = [
+        1,
+        MIN_EXTEND,
+        8,
+        16,
+        64,
+        1024,
+        4095,
+        4096,
+        4097,
+        MI_SMALL_MAX_OBJ_SIZE,
+        MI_SMALL_MAX_OBJ_SIZE + 1,
+        MI_MEDIUM_MAX_OBJ_SIZE,
+    ];
+    // The formula observes capacity and reserved only through their
+    // difference: try every difference, each at the lowest, middle, and highest
+    // capacity it allows, so subtraction boundaries are covered too.
+    for remaining in 0..=u16::MAX {
+        let max_capacity = u16::MAX - remaining;
+        for cap in [0, max_capacity / 2, max_capacity] {
+            let reserved = cap + remaining;
+            for bsize in block_sizes {
+                let actual = CompatPolicy::page_extend_count(
+                    block_size(bsize),
+                    capacity(0, cap, reserved),
+                    ReservedBlockCount::new(reserved),
+                )
+                .map_or(0, super::PageExtendCount::get);
+                assert_eq!(
+                    actual,
+                    upstream_extend_count(bsize, cap, reserved),
+                    "bsize={bsize} cap={cap} reserved={reserved}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn option_interpretation_preserves_clamps_and_signed_sentinels() {
     for raw in OPTION_VALUES {

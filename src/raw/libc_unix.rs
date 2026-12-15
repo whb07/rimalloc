@@ -36,6 +36,33 @@ mod c_fast_aliases {
         assert!(offset_of!(Page, free_is_zero) == 0x17);
         assert!(offset_of!(Page, xthread_free) == 0x20);
         assert!(offset_of!(Page, block_size) == 0x28);
+        // `sub/add word ptr [page + 0x10]`: `used` is two bytes wide.
+        assert!(offset_of!(Page, capacity) == 0x12);
+    };
+
+    // Values the assembly (here and in `_Znwm`) spells as literals.
+    const _: () = {
+        use crate::allocator::arena::MI_ARENA_SLICE_SHIFT;
+        use crate::allocator::page_map::{MI_PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot};
+        use crate::types::{
+            Block, MI_INTPTR_SIZE, MI_PAGE_FLAG_MASK, MI_SMALL_SIZE_MAX, ThreadFreeWord,
+        };
+        use core::mem::size_of;
+        // Page-map lookup in `free`: `shr 29`, `shr 16`, `and 0x1fff`, and
+        // 8-byte top-level and submap entries.
+        assert!(MI_ARENA_SLICE_SHIFT == 16);
+        assert!(MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT == 29);
+        assert!((1usize << MI_PAGE_MAP_SUB_SHIFT) - 1 == 0x1fff);
+        assert!(size_of::<TopSlot>() == 8 && size_of::<SubmapSlot>() == 8);
+        // `cmp rsi, 1024` and `shr rax, 3`, the word index into `pages_free_direct`.
+        assert!(MI_SMALL_SIZE_MAX == 1024);
+        assert!(MI_INTPTR_SIZE == 8);
+        // `cmp rdx, 3` / `test dl, 3`: the page-flag bits of the thread-id word.
+        assert!(MI_PAGE_FLAG_MASK == 3);
+        // `or rcx, 1` / `and r8, -2` / `test al, 1`: the thread-free owner bit.
+        assert!(ThreadFreeWord::OWNED_BIT == 1);
+        // `mov qword ptr [rsi], rax`: a free block's link is its first word.
+        assert!(offset_of!(Block, next) == 0);
     };
 
     #[cold]
@@ -89,6 +116,9 @@ mod c_fast_aliases {
         core::ptr::null_mut()
     }
 
+    /// The assembly's allocation miss target. It inlines the generic path's
+    /// body rather than calling `_mi_malloc_generic`, so a miss costs no extra
+    /// call layer even though `errno` must be set after it here.
     #[inline(never)]
     unsafe extern "C" fn mi_malloc_generic_c_slow(
         theap: *mut crate::types::ThreadHeap,
@@ -96,7 +126,7 @@ mod c_fast_aliases {
         zero_huge_alignment: usize,
     ) -> *mut c_void {
         match unsafe {
-            crate::allocator::page::_mi_malloc_generic(theap, size, zero_huge_alignment)
+            crate::allocator::page::malloc_generic_entry(theap, size, zero_huge_alignment)
         } {
             Some(block) => block.as_c_void(),
             None => oom_null(),
@@ -301,7 +331,7 @@ mod unix_alloc {
     use crate::raw::bootstrap;
 
     #[inline(always)]
-    fn finish_alloc(p: *mut c_void) -> *mut c_void {
+    pub(super) fn finish_alloc(p: *mut c_void) -> *mut c_void {
         if p.is_null() {
             crate::pal::set_errno(crate::pal::ENOMEM);
         }
@@ -309,45 +339,44 @@ mod unix_alloc {
     }
 
     /// Serves an allocation from the bootstrap allocator while the main
-    /// allocator cannot be used for it, falling through to `main` otherwise.
+    /// allocator cannot be used for it, and says so by returning `Some`.
+    ///
+    /// Callers then allocate from the main allocator themselves. Keeping that
+    /// path out of a shared generic helper lets each export inline the
+    /// allocator fast path; this check must inline too, so it is `always`.
     #[cfg(not(mi_c_malloc_fast))]
-    #[inline]
-    pub(super) unsafe fn alloc_with_bootstrap(
-        boot: impl FnOnce() -> *mut c_void,
-        main: impl FnOnce() -> *mut c_void,
-    ) -> *mut c_void {
+    #[inline(always)]
+    pub(super) unsafe fn bootstrap_alloc(
+        alloc: impl FnOnce() -> *mut c_void,
+    ) -> Option<*mut c_void> {
         use crate::allocator::init::{InterposedAlloc, mi_interposed_alloc};
         let state = mi_interposed_alloc();
-        if state != InterposedAlloc::Allocator {
-            let p = boot();
-            if !p.is_null() {
-                return p;
-            }
-            if state != InterposedAlloc::BeforeAttach {
-                crate::pal::set_errno(crate::pal::ENOMEM);
-                return core::ptr::null_mut();
-            }
+        if state == InterposedAlloc::Allocator {
+            return None;
+        }
+        let p = alloc();
+        if !p.is_null() {
+            Some(p)
+        } else if state == InterposedAlloc::BeforeAttach {
             // The bootstrap table is full, which the loader's own few
             // allocations never do: the allocator can initialize by now.
+            None
+        } else {
+            crate::pal::set_errno(crate::pal::ENOMEM);
+            Some(p)
         }
-        finish_alloc(main())
     }
 
-    #[inline]
+    // `always`: each export (`malloc`, `__libc_malloc`) should carry the fast
+    // path itself. Left to `#[inline]`, the extra caller in `realloc` keeps this
+    // out of line and every export becomes a jump to it.
+    #[inline(always)]
     pub(super) unsafe fn mi_unix_malloc(size: usize) -> *mut c_void {
         #[cfg(not(mi_c_malloc_fast))]
-        {
-            unsafe {
-                alloc_with_bootstrap(
-                    || bootstrap::malloc(size),
-                    || crate::allocator::alloc::mi_malloc(size),
-                )
-            }
+        if let Some(p) = unsafe { bootstrap_alloc(|| bootstrap::malloc(size)) } {
+            return p;
         }
-        #[cfg(mi_c_malloc_fast)]
-        {
-            finish_alloc(crate::allocator::alloc::mi_malloc(size))
-        }
+        finish_alloc(crate::allocator::alloc::mi_malloc(size))
     }
 
     #[inline]
@@ -418,16 +447,15 @@ mod libc_aliases {
 
         use crate::raw::bootstrap;
 
-        use super::super::unix_alloc::{alloc_with_bootstrap, mi_unix_free, mi_unix_malloc};
+        use super::super::unix_alloc::{bootstrap_alloc, finish_alloc, mi_unix_free, mi_unix_malloc};
 
-        #[inline]
+        // `always`, as for `mi_unix_malloc`.
+        #[inline(always)]
         pub(super) unsafe fn mi_unix_calloc(count: usize, size: usize) -> *mut c_void {
-            unsafe {
-                alloc_with_bootstrap(
-                    || bootstrap::calloc(count, size),
-                    || crate::allocator::alloc::mi_calloc(count, size),
-                )
+            if let Some(p) = unsafe { bootstrap_alloc(|| bootstrap::calloc(count, size)) } {
+                return p;
             }
+            finish_alloc(crate::allocator::alloc::mi_calloc(count, size))
         }
 
         /// # Safety

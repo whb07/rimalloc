@@ -42,6 +42,92 @@ pub(crate) use realloc::{
     mi_rezalloc, realloc_with_usable, theap_realloc_layout,
 };
 
+/// How an allocation entry point returns its block: with its usable size
+/// (`Option<AllocatedBlock>`), or as a bare pointer (`*mut c_void`).
+///
+/// The inlined fast path is generic over this so a bare-pointer entry point
+/// (`malloc`, the C API, `GlobalAlloc::alloc`) misses into bare-pointer slow
+/// paths. Those return in one register, so the fast path tail-calls them and
+/// needs no stack frame; converting a two-register block after the call would.
+pub(crate) trait AllocResult: Sized {
+    /// Converts the result of a path that produces the block itself.
+    fn from_block(block: Option<AllocatedBlock>) -> Self;
+
+    /// The allocated pointer, or null.
+    fn as_c_void(&self) -> *mut c_void;
+
+    /// [`crate::allocator::page::_mi_malloc_generic`] returning `Self`.
+    ///
+    /// # Safety
+    /// Same contract as `_mi_malloc_generic`.
+    unsafe fn malloc_generic(theap: *mut ThreadHeap, padded: usize, zero_huge_alignment: usize)
+    -> Self;
+
+    /// [`_mi_theap_malloc_zero`] returning `Self`.
+    ///
+    /// # Safety
+    /// Same contract as `_mi_theap_malloc_zero`.
+    unsafe fn theap_malloc_zero(theap: *mut ThreadHeap, size: usize, zero: bool) -> Self;
+}
+
+impl AllocResult for Option<AllocatedBlock> {
+    #[inline(always)]
+    fn from_block(block: Option<AllocatedBlock>) -> Self {
+        block
+    }
+
+    #[inline(always)]
+    fn as_c_void(&self) -> *mut c_void {
+        self.map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
+    }
+
+    #[inline(always)]
+    unsafe fn malloc_generic(
+        theap: *mut ThreadHeap,
+        padded: usize,
+        zero_huge_alignment: usize,
+    ) -> Self {
+        // SAFETY: forwarded from the caller.
+        unsafe { crate::allocator::page::_mi_malloc_generic(theap, padded, zero_huge_alignment) }
+    }
+
+    #[inline(always)]
+    unsafe fn theap_malloc_zero(theap: *mut ThreadHeap, size: usize, zero: bool) -> Self {
+        // SAFETY: forwarded from the caller.
+        unsafe { _mi_theap_malloc_zero(theap, size, zero) }
+    }
+}
+
+impl AllocResult for *mut c_void {
+    #[inline(always)]
+    fn from_block(block: Option<AllocatedBlock>) -> Self {
+        block.map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
+    }
+
+    #[inline(always)]
+    fn as_c_void(&self) -> *mut c_void {
+        *self
+    }
+
+    #[inline(always)]
+    unsafe fn malloc_generic(
+        theap: *mut ThreadHeap,
+        padded: usize,
+        zero_huge_alignment: usize,
+    ) -> Self {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            crate::allocator::page::_mi_malloc_generic_ptr(theap, padded, zero_huge_alignment)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn theap_malloc_zero(theap: *mut ThreadHeap, size: usize, zero: bool) -> Self {
+        // SAFETY: forwarded from the caller.
+        unsafe { _mi_theap_malloc_zero_ptr(theap, size, zero) }
+    }
+}
+
 /// # Safety
 /// `local_theap` must be the live current-thread heap that owns `available`; its
 /// local queues, free list, direct cache, and statistics must be exclusively
@@ -236,11 +322,11 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
 /// diagnostic callbacks plus their opaque arguments must remain valid for
 /// synchronous invocation, must not incompatibly reenter this heap's local
 /// allocation state, and must not unwind.
-unsafe fn mi_theap_malloc_small_zero_typed(
+unsafe fn mi_theap_malloc_small_zero_typed<R: AllocResult>(
     theap: ThreadHeapLocal,
     size: crate::types::RequestedSize,
     zeroed: crate::types::Zeroed,
-) -> Option<AllocatedBlock> {
+) -> R {
     let local_theap = theap;
     let theap = local_theap.ptr().as_ptr();
     let mut size = size.get();
@@ -276,7 +362,7 @@ unsafe fn mi_theap_malloc_small_zero_typed(
         // SAFETY: the caller keeps the heap, backing state, OS configuration,
         // and synchronous guarded allocation/protection callbacks valid; this
         // terminal branch preserves the original guarded allocation dispatch.
-        return unsafe { _mi_theap_malloc_guarded(theap, size, zero) };
+        return R::from_block(unsafe { _mi_theap_malloc_guarded(theap, size, zero) });
     }
 
     // Compute the padded size once via the typed `PaddedSize` boundary so both
@@ -295,27 +381,21 @@ unsafe fn mi_theap_malloc_small_zero_typed(
     let block = if let Some(available) = available {
         // SAFETY: `available` came from this heap's direct cache for `padded`;
         // its page/free-list metadata remains valid through this terminal fast allocation.
-        Some(unsafe { _mi_page_malloc_zero_typed(local_theap, available, padded, zeroed) })
+        R::from_block(Some(unsafe {
+            _mi_page_malloc_zero_typed(local_theap, available, padded, zeroed)
+        }))
     } else {
         // SAFETY: `padded` was derived from the normalized logical request and
         // includes exactly the allocator padding size; the flag word carries the
         // zeroing policy and no huge alignment. The caller keeps the heap (or
         // sentinel), its queues, backing state, stats, and synchronous allocator
         // callbacks valid and locally exclusive.
-        unsafe {
-            crate::allocator::page::_mi_malloc_generic(theap, padded.get(), usize::from(zero))
-        }
+        unsafe { R::malloc_generic(theap, padded.get(), usize::from(zero)) }
     };
-    // SAFETY: either allocation arm returns None or a live allocation covering
+    // SAFETY: either allocation arm returns null or a live allocation covering
     // the original request; the tracking backend remains valid and cannot
     // incompatibly reenter or unwind.
-    unsafe {
-        mi_track_malloc(
-            block.map_or(ptr::null_mut(), AllocatedBlock::as_c_void),
-            requested_size,
-            zero,
-        )
-    };
+    unsafe { mi_track_malloc(block.as_c_void(), requested_size, zero) };
     block
 }
 
@@ -435,11 +515,11 @@ pub(crate) fn malloc_layout_or_report(
 /// # Safety
 /// Same contract as `_mi_theap_malloc_zero`.
 #[inline(always)]
-unsafe fn mi_theap_malloc_zero_fast(
+unsafe fn mi_theap_malloc_zero_fast<R: AllocResult>(
     theap: *mut ThreadHeap,
     size: usize,
     zero: bool,
-) -> Option<AllocatedBlock> {
+) -> R {
     if size <= MI_SMALL_SIZE_MAX
         && let Some(theap_ptr) = ThreadHeapPtr::new(theap)
     {
@@ -460,7 +540,7 @@ unsafe fn mi_theap_malloc_zero_fast(
         };
     }
     // SAFETY: forwarded from this function's contract.
-    unsafe { _mi_theap_malloc_zero(theap, size, zero) }
+    unsafe { R::theap_malloc_zero(theap, size, zero) }
 }
 
 /// Lock-free, non-allocating fast-path allocation strictly from the calling
@@ -638,6 +718,22 @@ pub(crate) unsafe fn _mi_theap_malloc_zero(
     unsafe { _mi_theap_malloc_zero_ex(theap, size, zero, 0) }
 }
 
+/// [`_mi_theap_malloc_zero`] for entry points that return a bare pointer; see
+/// [`AllocResult`].
+///
+/// # Safety
+/// Same contract as `_mi_theap_malloc_zero`.
+#[inline(never)]
+pub(crate) unsafe fn _mi_theap_malloc_zero_ptr(
+    theap: *mut ThreadHeap,
+    size: usize,
+    zero: bool,
+) -> *mut c_void {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { _mi_theap_malloc_zero_ex(theap, size, zero, 0) }
+        .map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
+}
+
 #[cfg(any(
     test,
     all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
@@ -685,7 +781,6 @@ pub(crate) fn calloc_request_or_report(
 #[inline]
 pub(crate) unsafe fn mi_theap_malloc(theap: *mut ThreadHeap, size: usize) -> *mut c_void {
     unsafe { mi_theap_malloc_zero_fast(theap, size, false) }
-        .map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
 }
 
 /// Allocate `size` bytes from the current thread's default heap.
@@ -716,7 +811,6 @@ pub fn mi_malloc(size: usize) -> *mut c_void {
 #[inline]
 pub fn mi_zalloc(size: usize) -> *mut c_void {
     unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), size, true) }
-        .map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
 }
 
 /// # Safety
@@ -743,16 +837,16 @@ pub(crate) fn mi_calloc(count: usize, size: usize) -> *mut c_void {
         return ptr::null_mut();
     };
     unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), req.layout().requested().get(), true) }
-        .map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
 }
 
-/// Internal fast-path allocation returning both pointer and block usable size
-/// without a secondary page-map lookup.
+/// Internal default-heap fast-path allocation. With `R = Option<AllocatedBlock>`
+/// it returns the block's usable size too, without a secondary page-map lookup;
+/// with `R = *mut c_void` only the pointer (see [`AllocResult`]).
 ///
 /// # Safety
 /// Caller must release any returned pointer through this allocator.
 #[inline]
-pub(crate) unsafe fn alloc_with_usable(size: usize, zero: bool) -> Option<AllocatedBlock> {
+pub(crate) unsafe fn alloc_with_usable<R: AllocResult>(size: usize, zero: bool) -> R {
     unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), size, zero) }
 }
 

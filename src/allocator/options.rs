@@ -134,7 +134,10 @@ pub(crate) fn options_init() {
         option_get(OptionId::MaxWarnings),
     );
 
-    if option_get(OptionId::GuardedSampleRate) > 0 && option_is_enabled(OptionId::AllowLargeOsPages)
+    // Only a guarded build places guard pages, so only it needs small OS pages.
+    if crate::internal::MI_GUARDED
+        && option_get(OptionId::GuardedSampleRate) > 0
+        && option_is_enabled(OptionId::AllowLargeOsPages)
     {
         option_disable(OptionId::AllowLargeOsPages);
         _mi_warning_message_fmt(format_args!(

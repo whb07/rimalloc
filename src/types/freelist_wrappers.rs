@@ -78,13 +78,13 @@ impl EncodedWord {
 
     /// Interpret this word as an unencoded raw block pointer, preserving
     /// strict provenance from `provenance`.
+    ///
+    /// A zero word yields a pointer with address zero, which `is_null` and
+    /// `NonNull::new` treat as null. No branch on zero: the compiler cannot
+    /// fold one away, and it would cost a compare and select on every pop.
     #[inline(always)]
     fn as_unencoded(self, provenance: *mut Block) -> *mut Block {
-        if self.0 == 0 {
-            ptr::null_mut()
-        } else {
-            provenance.with_addr(self.0)
-        }
+        provenance.with_addr(self.0)
     }
 
     /// Encode a block pointer (or `None` for null) into an encoded word.
@@ -379,18 +379,25 @@ impl AvailableFreeList {
     /// `page` must be a valid `AvailablePage`; the caller must subsequently
     /// store the returned list head back into `(*page).free` and increment
     /// `(*page).used`.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn pop_one(page: AvailablePage) -> (PoppedBlock, AvailableFreeList) {
+        let (block, next_raw) = unsafe { Self::pop_one_raw(page) };
+        (block, AvailableFreeList(BlockPtr::new(next_raw)))
+    }
+
+    /// [`Self::pop_one`] returning the decoded next link as is, for
+    /// [`crate::types::PagePtr::set_free_raw`].
+    ///
+    /// # Safety
+    /// Same contract as [`Self::pop_one`].
+    #[inline(always)]
+    pub(crate) unsafe fn pop_one_raw(page: AvailablePage) -> (PoppedBlock, *mut Block) {
         let raw_page = page.page().as_ptr();
         let free = unsafe { AvailableFreeList::from_raw((*raw_page).free) };
         let head = unsafe { free.0.unwrap_unchecked() };
-        let head_raw = head.as_ptr();
-        let next_raw = unsafe { mi_block_next(raw_page, head_raw) };
-        let next = BlockPtr::new(next_raw);
-        (
-            unsafe { PoppedBlock::new_unchecked(head) },
-            AvailableFreeList(next),
-        )
+        let next_raw = unsafe { mi_block_next(raw_page, head.as_ptr()) };
+        (unsafe { PoppedBlock::new_unchecked(head) }, next_raw)
     }
 
     /// Push a block freed by the page's owner onto the available list, returning

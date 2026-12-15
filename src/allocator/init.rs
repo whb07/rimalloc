@@ -455,20 +455,28 @@ unsafe fn mi_process_init_inner() {
     });
 }
 
+static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
+
 /// Reseeds `theap_main.random` once using the platform's cryptographic entropy
 /// source as soon as the platform reports it safe to call.
+///
+/// Only the main thread reseeds, since it alone uses `theap_main.random`.
+/// Process initialization tries first; where that runs before strong entropy
+/// is available (a Windows DLL attaches under the loader lock), the main
+/// thread's next page initialization retries (see
+/// [`mi_main_random_reseed_before_keys`]).
 ///
 /// # Safety
 ///
 /// Must be called after `mi_process_init_inner()` has initialized `theap_main`.
 pub(crate) unsafe fn _mi_reinit_main_random_if_weak() {
-    if !mi_is_main_thread_fast()
+    if MAIN_RANDOM_REINIT.is_done()
+        || !mi_is_main_thread_fast()
         || !crate::pal::random_buf_ready()
         || !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(THEAP_MAIN.as_ptr()) }
     {
         return;
     }
-    static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
     MAIN_RANDOM_REINIT.call_once(|| {
         // SAFETY: only the main thread reaches this once-block, after
         // `THEAP_MAIN` is initialized, so mutating `THEAP_MAIN.random` cannot
@@ -477,6 +485,22 @@ pub(crate) unsafe fn _mi_reinit_main_random_if_weak() {
             (*THEAP_MAIN.as_ptr()).random.reinit_if_weak();
         }
     });
+}
+
+/// Upgrades the main thread heap's random state before `theap` draws page keys
+/// from it, if process initialization could not: a Windows DLL initializes
+/// under the loader lock, without strong entropy, and on that platform no later
+/// initialization step runs on the main thread.
+///
+/// # Safety
+///
+/// `theap` must be the live, initialized heap of the calling thread.
+#[inline]
+pub(crate) unsafe fn mi_main_random_reseed_before_keys(theap: *mut ThreadHeap) {
+    if ptr::eq(theap, THEAP_MAIN.as_ptr()) && !MAIN_RANDOM_REINIT.is_done() {
+        // SAFETY: `theap_main` is initialized, as the caller guarantees for `theap`.
+        unsafe { _mi_reinit_main_random_if_weak() };
+    }
 }
 
 #[inline(never)]

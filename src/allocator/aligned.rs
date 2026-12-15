@@ -392,12 +392,7 @@ unsafe fn mi_theap_malloc_zero_aligned_at_generic(
 ///
 /// # Safety
 /// Returned memory must be released through this allocator.
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(mi_export_msvc_aliases)]
 unsafe fn try_malloc_aligned_at_default(
     size: usize,
     alignment: usize,
@@ -410,12 +405,7 @@ unsafe fn try_malloc_aligned_at_default(
         .ok_or(AllocFailure::OutOfMemory)
 }
 
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(mi_export_msvc_aliases)]
 pub(crate) unsafe fn try_malloc_aligned(
     size: usize,
     alignment: usize,
@@ -426,7 +416,13 @@ pub(crate) unsafe fn try_malloc_aligned(
 /// # Safety
 /// `alignment` must be valid for aligned allocation. Returned memory must be released through this
 /// allocator.
-#[cfg(any(test, feature = "bench", mi_export_cxx_aliases))]
+#[cfg(any(
+    test,
+    feature = "bench",
+    mi_export_cxx_aliases,
+    mi_export_libc_aliases,
+    mi_osx_interpose
+))]
 pub unsafe fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut c_void {
     unsafe { mi_theap_malloc_zero_aligned_at(_mi_theap_default(), size, alignment, 0, false) }
         .map_or(core::ptr::null_mut(), crate::types::AllocatedBlock::as_c_void)

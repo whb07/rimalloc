@@ -7,29 +7,24 @@
 
 use core::ffi::{c_int, c_void};
 
-#[inline(always)]
-fn finish_alloc(p: *mut c_void) -> *mut c_void {
-    if p.is_null() {
-        crate::pal::set_errno(crate::pal::ENOMEM);
-    }
-    p
-}
+// The C shim sets `errno` on every null result of these three (its
+// `allocation_result`, and `mac_reallocf` directly), so they only forward.
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_malloc(size: usize) -> *mut c_void {
-    finish_alloc(crate::allocator::alloc::mi_malloc(size))
+    crate::allocator::alloc::mi_malloc(size)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_zalloc(size: usize) -> *mut c_void {
-    finish_alloc(crate::allocator::alloc::mi_zalloc(size))
+    crate::allocator::alloc::mi_zalloc(size)
 }
 
 /// # Safety
 /// `p` may be null or a live allocation owned by this allocator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_realloc(p: *mut c_void, size: usize) -> *mut c_void {
-    finish_alloc(unsafe { crate::allocator::alloc::mi_realloc(p, size) })
+    unsafe { crate::allocator::alloc::mi_realloc(p, size) }
 }
 
 /// Frees `p` and returns true when this allocator owns it; returns false and
@@ -75,7 +70,8 @@ pub unsafe extern "C" fn __rimalloc_macos_malloc_aligned(
     size: usize,
     alignment: usize,
 ) -> *mut c_void {
-    unsafe { crate::raw::posix::mi_memalign(alignment, size) }
+    // The C shim validates the alignment and sets `errno` on a null result.
+    unsafe { crate::allocator::aligned::mi_malloc_aligned(size, alignment) }
 }
 
 #[unsafe(no_mangle)]

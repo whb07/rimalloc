@@ -224,6 +224,24 @@ impl PagePtr {
         unsafe { ptr::write(ptr::addr_of_mut!((*raw).free), head) };
     }
 
+    /// Store a decoded free-list link as the available-list head as is.
+    ///
+    /// The allocation pop uses this instead of [`Self::set_free`]: wrapping the
+    /// link in `Option<BlockPtr>` and back makes the compiler choose between
+    /// the link and a fresh null on every pop, since a link with address zero
+    /// still carries the page's provenance.
+    ///
+    /// # Safety
+    /// The page pointer must refer to writable page metadata, and `head` must
+    /// be null (address zero) or a free block of this page.
+    #[inline(always)]
+    pub(crate) unsafe fn set_free_raw(self, head: *mut Block) {
+        let raw = self.as_ptr();
+        // SAFETY: the caller exclusively owns publication of the live page's
+        // available-list head and supplies a valid link value.
+        unsafe { ptr::write(ptr::addr_of_mut!((*raw).free), head) };
+    }
+
     /// # Safety
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
@@ -1014,6 +1032,7 @@ impl PageBlockLayout {
         Some(layout)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn area(self) -> PageArea {
         self.area

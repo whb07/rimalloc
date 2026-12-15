@@ -53,8 +53,11 @@ unsafe fn finish_slice(block: crate::types::AllocatedBlock, min_size: usize) -> 
 }
 
 /// Allocates `size > 0` bytes aligned to the power of two `align`, from `heap`
-/// or from the calling thread's default heap, returning both pointer and known
-/// usable size in two registers.
+/// or from the calling thread's default heap.
+///
+/// `R` selects the result: `Option<AllocatedBlock>` carries the known usable
+/// size in a second register, while a bare `*mut c_void` lets the common
+/// default-heap path tail-call its slow path (see [`alloc::AllocResult`]).
 ///
 /// This is the one place that chooses between the plain and the aligned
 /// allocation paths.
@@ -62,21 +65,24 @@ unsafe fn finish_slice(block: crate::types::AllocatedBlock, min_size: usize) -> 
 /// # Safety
 /// `heap`, if any, must be a live heap that the calling thread may allocate from.
 #[inline]
-pub(crate) unsafe fn alloc_routed(
+pub(crate) unsafe fn alloc_routed<R: alloc::AllocResult>(
     heap: Option<NonNull<HeapMeta>>,
     size: usize,
     align: usize,
     zero: bool,
-) -> Option<crate::types::AllocatedBlock> {
+) -> R {
     let natural = aligned::mi_malloc_satisfies_alignment(size, align);
     unsafe {
         match (heap, natural) {
             (None, true) => alloc::alloc_with_usable(size, zero),
-            (None, false) => aligned::alloc_aligned_with_usable(size, align, zero),
-            (Some(h), true) => alloc::heap_alloc_with_usable(h.as_ptr(), size, zero),
-            (Some(h), false) => {
-                aligned::heap_alloc_aligned_with_usable(h.as_ptr(), size, align, zero)
-            }
+            (None, false) => R::from_block(aligned::alloc_aligned_with_usable(size, align, zero)),
+            (Some(h), true) => R::from_block(alloc::heap_alloc_with_usable(h.as_ptr(), size, zero)),
+            (Some(h), false) => R::from_block(aligned::heap_alloc_aligned_with_usable(
+                h.as_ptr(),
+                size,
+                align,
+                zero,
+            )),
         }
     }
 }
@@ -92,8 +98,15 @@ fn allocate_in(
     }
     // SAFETY: `layout.size() > 0`, `layout.align()` is a power of two, and any
     // `Some(h)` is a live heap owned by the calling thread.
-    let block = unsafe { alloc_routed(heap_ptr, layout.size(), layout.align(), zero) }
-        .ok_or(AllocError)?;
+    let block = unsafe {
+        alloc_routed::<Option<crate::types::AllocatedBlock>>(
+            heap_ptr,
+            layout.size(),
+            layout.align(),
+            zero,
+        )
+    }
+    .ok_or(AllocError)?;
     Ok(unsafe { finish_slice(block, layout.size()) })
 }
 
@@ -476,15 +489,13 @@ unsafe impl GlobalAlloc for Rimalloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: `GlobalAlloc::alloc` guarantees `layout.size() > 0`.
-        unsafe { alloc_routed(None, layout.size(), layout.align(), false) }
-            .map_or(ptr::null_mut(), crate::types::AllocatedBlock::as_ptr)
+        unsafe { alloc_routed::<*mut core::ffi::c_void>(None, layout.size(), layout.align(), false) }.cast()
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: `GlobalAlloc::alloc_zeroed` guarantees `layout.size() > 0`.
-        unsafe { alloc_routed(None, layout.size(), layout.align(), true) }
-            .map_or(ptr::null_mut(), crate::types::AllocatedBlock::as_ptr)
+        unsafe { alloc_routed::<*mut core::ffi::c_void>(None, layout.size(), layout.align(), true) }.cast()
     }
 
     #[inline]

@@ -310,13 +310,17 @@ fn fork_gate_exit() {
 
 /// RAII scope holding one entry in `FORK_GATE` so non-lock critical sections
 /// such as `PURGE_GUARD` quiesce cleanly across `fork`.
-pub(crate) struct ForkGateGuard;
+///
+/// The private field means only [`Self::try_enter`] can make one: dropping a
+/// guard that never entered would underflow the gate into its closed state and
+/// make every later `AllocLock::lock` spin forever.
+pub(crate) struct ForkGateGuard(());
 
 impl ForkGateGuard {
     #[inline]
     pub(crate) fn try_enter() -> Option<Self> {
         if fork_gate_try_enter() {
-            Some(Self)
+            Some(Self(()))
         } else {
             None
         }

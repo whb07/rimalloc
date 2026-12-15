@@ -338,9 +338,9 @@ impl AvailablePage {
     #[inline(always)]
     pub(crate) fn pop_free_block(self) -> (PoppedBlock, ActivePage) {
         let page = self.page();
-        let (block, next) = unsafe { crate::types::AvailableFreeList::pop_one(self) };
+        let (block, next) = unsafe { crate::types::AvailableFreeList::pop_one_raw(self) };
         unsafe {
-            page.set_free(next);
+            page.set_free_raw(next);
             page.set_used(page.used().increment_wrapping());
         }
         (block, unsafe { ActivePage::new_unchecked(page) })

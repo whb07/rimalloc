@@ -27,6 +27,7 @@ const SMALL_ENTRIES: [(&str, Entry, bool); 5] = [
 ];
 
 /// The fields the small path could plausibly write: any change means a sentinel was written.
+#[cfg(unix)]
 fn sentinel_state(theap: *const ThreadHeap) -> [usize; 6] {
     // SAFETY: the sentinels are statics that live for the whole process.
     unsafe {

@@ -65,4 +65,4 @@ scripts/check-ffi-boundary.py
 - `scripts/check-ffi-boundary.py` verifies that `#[unsafe(no_mangle)]`,
   `#[unsafe(export_name = ...)]`, and export assembly appear only in classified
   boundary files (`capi/src/lib.rs`, `src/raw/`, `src/pal/`, and opt-in
-  `src/allocator/bench_diagnostics.rs`).
+  `src/allocator/bench_diagnostics/ffi.rs`).

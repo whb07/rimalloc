@@ -48,21 +48,8 @@ fn collect_word(cell: &LoomAtomicUsize) -> usize {
 }
 
 fn claim_word(cell: &LoomAtomicUsize) -> bool {
-    let mut current = cell.load(LoomOrdering::Relaxed);
-    loop {
-        if (current & ThreadFreeWord::OWNED_BIT) != 0 {
-            return false;
-        }
-        match cell.compare_exchange_weak(
-            current,
-            current | ThreadFreeWord::OWNED_BIT,
-            LoomOrdering::AcqRel,
-            LoomOrdering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(actual) => current = actual,
-        }
-    }
+    (cell.fetch_or(ThreadFreeWord::OWNED_BIT, LoomOrdering::AcqRel) & ThreadFreeWord::OWNED_BIT)
+        == 0
 }
 
 fn release_ownership_word(cell: &LoomAtomicUsize) -> bool {

@@ -211,27 +211,13 @@ impl AtomicThreadFree {
     }
 
     /// Claim ownership of the page's thread-free list by setting the owned bit
-    /// (bit 0 of `xthread_free`) while preserving any published head's pointer
-    /// provenance. Returns `true` if the bit was previously clear (i.e. this
-    /// thread successfully claimed ownership).
+    /// (bit 0 of `xthread_free`) in one read-modify-write, as upstream's
+    /// `mi_atomic_or_acq_rel` does. `AtomicPtr::fetch_or` keeps any published
+    /// head's pointer provenance. Returns `true` if the bit was previously
+    /// clear (i.e. this thread successfully claimed ownership).
     #[inline]
     pub(crate) fn claim_acq_rel(&self) -> bool {
-        let mut raw_old = self.0.load(Ordering::Relaxed);
-        loop {
-            let old = ThreadFreeWord::from_raw(raw_old);
-            if old.is_owned() {
-                return false;
-            }
-            let new = old.with_owner(ThreadFreeOwner::Owned);
-            match self.0.compare_exchange_weak(
-                raw_old,
-                new.raw(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(observed) => raw_old = observed,
-            }
-        }
+        let old = self.0.fetch_or(ThreadFreeWord::OWNED_BIT, Ordering::AcqRel);
+        !ThreadFreeWord::from_raw(old).is_owned()
     }
 }

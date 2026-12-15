@@ -34,6 +34,18 @@ pub struct ThreadContext {
 // `Platform::thread_context` returns it; the embedder upholds that.
 unsafe impl Sync for ThreadContext {}
 
+// SAFETY: the words are plain addresses the allocator only touches from the
+// owning thread, and moving a context while no allocator call is using it is
+// allowed (`thread_context` pins it while in use). Embedders keep contexts in
+// task structures that migrate between CPUs, so this stays `Send`, as it was
+// when the words were `usize`.
+unsafe impl Send for ThreadContext {}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ThreadContext>();
+};
+
 impl ThreadContext {
     /// A context for a thread that has not allocated yet.
     #[must_use]

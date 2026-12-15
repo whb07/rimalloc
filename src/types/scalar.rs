@@ -38,7 +38,7 @@ pub(crate) enum AllocFailure {
     OutOfMemory,
 }
 
-#[cfg(any(mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+#[cfg(mi_export_msvc_aliases)]
 impl AllocFailure {
     #[inline(always)]
     pub(crate) const fn to_errno(self) -> core::ffi::c_int {

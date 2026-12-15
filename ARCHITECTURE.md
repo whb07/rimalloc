@@ -52,7 +52,7 @@ Layer (`src/pal/`), and a separate C/interposition artifact crate (`capi/`).
 |---|---|
 | Public Rust API (`Rimalloc`, `Heap`, `Stats`, `Config`, `AllocError`) | `src/safe/mod.rs`, `src/lib.rs` |
 | Sealed 14-symbol C API & header | `include/rimalloc.h`, `capi/src/lib.rs`, `src/lib.rs` (`__capi`) |
-| Opt-in libc / C++ interposition shims | `src/raw/` (`macros.rs`, `posix.rs`, `macos_interpose.rs`, `fast_override.rs`), `build.rs` |
+| Opt-in libc / C++ interposition shims | `src/raw/` (`libc_unix.rs` with the x86_64 fast-path assembly, `posix.rs`, `bootstrap.rs`, `cxx.rs`, `macos_interpose.rs`, `msvc.rs`), `build.rs` |
 | Allocation & aligned allocation | `src/allocator/alloc.rs`, `src/allocator/aligned.rs` |
 | Free routing & abandoned reclaim | `src/allocator/free.rs`, `src/allocator/free/abandoned.rs` |
 | Page lifecycle & queues | `src/allocator/page.rs` and `src/allocator/page/` |

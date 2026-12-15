@@ -1,11 +1,10 @@
 //! POSIX aligned-allocation helpers for C/libc interposition.
 
-use crate::allocator::aligned::try_malloc_aligned;
+use crate::allocator::aligned::mi_malloc_aligned;
 #[cfg(mi_export_libc_aliases)]
 use crate::internal::_mi_align_up;
 use crate::internal::_mi_is_aligned;
 use crate::pal::{EINVAL, ENOMEM};
-use crate::types::AllocFailure;
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
 use core::ptr;
@@ -28,19 +27,37 @@ pub unsafe extern "C" fn mi_posix_memalign(
     if !alignment.is_power_of_two() {
         return EINVAL;
     }
+    // The alignment is valid here, so a null result is overflow or out of
+    // memory. `posix_memalign` reports through its result and leaves `errno`
+    // as it was, whatever the OS calls underneath did to it.
     let saved_errno = crate::pal::get_errno();
-    let rc = match unsafe { try_malloc_aligned(size, alignment) } {
-        Ok(q) => {
-            let q = q.as_ptr().cast::<c_void>();
-            crate::internal::mi_assert_internal!(_mi_is_aligned(q, alignment));
-            unsafe { *p = q };
-            0
-        }
-        Err(AllocFailure::InvalidAlignment) => EINVAL,
-        Err(AllocFailure::Overflow | AllocFailure::OutOfMemory) => ENOMEM,
-    };
+    let q = unsafe { mi_malloc_aligned(size, alignment) };
     crate::pal::set_errno(saved_errno);
-    rc
+    if q.is_null() {
+        return ENOMEM;
+    }
+    crate::internal::mi_assert_internal!(_mi_is_aligned(q, alignment));
+    unsafe { *p = q };
+    0
+}
+
+/// Sets `errno` for an aligned allocation that returned null and returns null:
+/// `EINVAL` for an alignment the allocator rejects (not a power of two, the
+/// rule of `Alignment::new`), `ENOMEM` for overflow or exhaustion.
+///
+/// Classifying after the fact keeps the allocation itself on the plain
+/// pointer-returning path, with no error value carried back from it.
+#[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
+#[cold]
+#[inline(never)]
+fn aligned_failure(alignment: usize) -> *mut c_void {
+    let err = if crate::types::Alignment::new(alignment).is_some() {
+        ENOMEM
+    } else {
+        EINVAL
+    };
+    crate::pal::set_errno(err);
+    ptr::null_mut()
 }
 
 /// # Safety
@@ -49,17 +66,12 @@ pub unsafe extern "C" fn mi_posix_memalign(
 /// mimalloc-compatible free APIs.
 #[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
 pub unsafe extern "C" fn mi_memalign(alignment: usize, size: usize) -> *mut c_void {
-    match unsafe { try_malloc_aligned(size, alignment) } {
-        Ok(p) => {
-            let p = p.as_ptr().cast::<c_void>();
-            crate::internal::mi_assert_internal!(_mi_is_aligned(p, alignment));
-            p
-        }
-        Err(err) => {
-            crate::pal::set_errno(err.to_errno());
-            ptr::null_mut()
-        }
+    let p = unsafe { mi_malloc_aligned(size, alignment) };
+    if p.is_null() {
+        return aligned_failure(alignment);
     }
+    crate::internal::mi_assert_internal!(_mi_is_aligned(p, alignment));
+    p
 }
 
 /// # Safety

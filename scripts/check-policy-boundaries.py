@@ -17,9 +17,11 @@ SCOPED_OPTIONS = (
     "PageMaxReclaim",
     "PageCrossThreadMaxReclaim",
 )
+# The `OptionId::` path is optional so a glob import (`use OptionId::*`) and a
+# bare variant name cannot slip a scoped read past the check.
 OPTION_READ_RE = re.compile(
-    r"(?:option_get_fast|option_get|option_get_clamp)\s*\([^;]*?"
-    + r"OptionId::(?:" + "|".join(SCOPED_OPTIONS) + r")",
+    r"\b(?:option_get_fast|option_get|option_get_clamp)\s*\([^;]*?"
+    + r"\b(?:OptionId::)?(?:" + "|".join(SCOPED_OPTIONS) + r")\b",
     re.DOTALL,
 )
 OLD_CONSTANT_RE = re.compile(r"\b(?:MI_MAX_EXTEND_SIZE|MI_MIN_EXTEND|MI_RETIRE_CYCLES)\b")

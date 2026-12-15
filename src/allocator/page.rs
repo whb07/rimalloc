@@ -788,6 +788,8 @@ pub(crate) unsafe fn mi_page_init_typed(
     crate::internal::mi_assert_internal!(unsafe { Page::reserved_count(page).get() > 0 });
 
     if MI_PADDING || MI_ENCODE_FREELIST {
+        // SAFETY: `theap` is the live, initialized current-thread heap drawing page keys.
+        unsafe { crate::allocator::init::mi_main_random_reseed_before_keys(theap) };
         // SAFETY: the caller exclusively owns the live current-thread random state and fresh page
         // keys. Draw key zero, then key one, then publish both together exactly as before.
         unsafe {
@@ -1482,6 +1484,39 @@ unsafe fn mi_find_page_typed(
 /// opaque arguments must remain valid, must not incompatibly reenter the selected heap's local
 /// allocation state, and must not unwind.
 pub(crate) unsafe fn _mi_malloc_generic(
+    theap: *mut ThreadHeap,
+    size: usize,
+    zero_huge_alignment: usize,
+) -> Option<crate::types::AllocatedBlock> {
+    // SAFETY: forwards this function's contract unchanged.
+    unsafe { malloc_generic_entry(theap, size, zero_huge_alignment) }
+}
+
+/// [`_mi_malloc_generic`] for entry points that return a bare pointer.
+///
+/// Returning one register lets their inlined fast path tail-call this on a miss
+/// instead of setting up a stack frame to unpack the block.
+///
+/// # Safety
+/// Same contract as [`_mi_malloc_generic`].
+#[inline(never)]
+pub(crate) unsafe fn _mi_malloc_generic_ptr(
+    theap: *mut ThreadHeap,
+    size: usize,
+    zero_huge_alignment: usize,
+) -> *mut core::ffi::c_void {
+    // SAFETY: forwards this function's contract unchanged.
+    unsafe { malloc_generic_entry(theap, size, zero_huge_alignment) }
+        .map_or(ptr::null_mut(), crate::types::AllocatedBlock::as_c_void)
+}
+
+/// The body of [`_mi_malloc_generic`], inlined into each of its entry points so
+/// none of them adds a call layer.
+///
+/// # Safety
+/// Same contract as [`_mi_malloc_generic`].
+#[inline(always)]
+pub(crate) unsafe fn malloc_generic_entry(
     theap: *mut ThreadHeap,
     size: usize,
     zero_huge_alignment: usize,

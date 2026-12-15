@@ -235,17 +235,6 @@ unsafe fn mi_stat_free(page: *const Page, block: *const Block) {
     }
 }
 
-/// # Safety
-/// `page_wrapper` must identify a live page owned by the current thread and `block_wrapper` must
-/// identify one allocated block from that page, already validated and not concurrently freed or
-/// reallocated (pointer validity, lifetime, initialization, aliasing, ownership, threading). The
-/// page registration, backing, geometry, keys, padding and guard metadata must remain live and
-/// stable through the call. The caller must have exclusive access to the block link, local free
-/// list, used count, retirement state, owning normal/full queue, and current-thread stats;
-/// protocol remote publication may occur only through allocator atomics. When `mode` requests full
-/// handling, the page's full-queue membership must match its flag. Tracking, diagnostic, arena, and
-/// purge callbacks and opaque arguments must remain valid for synchronous invocation, exclude
-/// incompatible reentry that mutates this page or heap, and must not unwind.
 /// Local free mode options.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LocalFreeMode {
@@ -262,6 +251,17 @@ impl LocalFreeMode {
     }
 }
 
+/// # Safety
+/// `page_wrapper` must identify a live page owned by the current thread and `block_wrapper` must
+/// identify one allocated block from that page, already validated and not concurrently freed or
+/// reallocated (pointer validity, lifetime, initialization, aliasing, ownership, threading). The
+/// page registration, backing, geometry, keys, padding and guard metadata must remain live and
+/// stable through the call. The caller must have exclusive access to the block link, local free
+/// list, used count, retirement state, owning normal/full queue, and current-thread stats;
+/// protocol remote publication may occur only through allocator atomics. When `mode` requests full
+/// handling, the page's full-queue membership must match its flag. Tracking, diagnostic, arena, and
+/// purge callbacks and opaque arguments must remain valid for synchronous invocation, exclude
+/// incompatible reentry that mutates this page or heap, and must not unwind.
 unsafe fn mi_free_block_local(
     page_wrapper: crate::types::LocalPage,
     block_wrapper: crate::types::BlockForFree,

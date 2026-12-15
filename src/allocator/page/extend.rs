@@ -7,9 +7,6 @@ use core::ptr;
 
 use crate::allocator::os::{_mi_os_commit, _mi_os_page_size_typed};
 use crate::allocator::thread_heap::_mi_theap_random_next;
-use crate::allocator::tracking::{
-    MI_TRACK_ENABLED, mi_track_mem_noaccess, mi_track_mem_undefined,
-};
 use crate::internal::{_mi_align_up, MI_SECURE};
 use crate::types::{
     Block, MI_PAGE_MIN_COMMIT_SIZE, MI_STAT, Page, PageBlockLayout, PageBlockRange, PagePtr,
@@ -238,12 +235,6 @@ pub(super) unsafe fn mi_page_extend_free(
         crate::internal::mi_assert_internal!(false);
         return false;
     };
-    let track_area = if MI_TRACK_ENABLED {
-        Some(block_layout.area())
-    } else {
-        None
-    };
-
     // SAFETY: the caller keeps this live page's initialized committed boundary stable for this
     // first read, before any possible commit or boundary publication.
     if let Some(committed) = unsafe { mi_page_slice_committed(page) } {
@@ -324,13 +315,9 @@ pub(super) unsafe fn mi_page_extend_free(
         }
     }
 
-    if let Some(area) = track_area {
-        // SAFETY: link construction and capacity publication are complete; tracking permits the
-        // complete reserved page area to become undefined and then no-access in this exact order.
-        unsafe {
-            mi_track_mem_undefined(area.start().as_ptr().cast(), area.byte_len());
-            mi_track_mem_noaccess(area.start().as_ptr().cast(), area.byte_len());
-        }
-    }
+    // No area-wide tracking here: page initialization already marked the whole
+    // block area no-access, and each link write above restores its own word.
+    // Re-marking the area would poison the blocks below `capacity` that the
+    // program still holds.
     true
 }

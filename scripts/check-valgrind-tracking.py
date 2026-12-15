@@ -48,6 +48,19 @@ int main(int argc, char **argv) {
     assert(h != NULL);
     memset(h, 0xA5, 48);
     rimalloc_heap_destroy(heap);
+    /* Keep blocks live while later allocations extend their page several
+       times: an extension must not poison the blocks already handed out. */
+    enum { LIVE = 300 };
+    uint8_t *live[LIVE];
+    for (size_t i = 0; i < LIVE; i++) {
+      live[i] = (uint8_t *)rimalloc_alloc(64, 8);
+      assert(live[i] != NULL);
+      memset(live[i], (int)(i & 0xFF), 64);
+    }
+    for (size_t i = 0; i < LIVE; i++) {
+      for (size_t j = 0; j < 64; j++) assert(live[i][j] == (uint8_t)(i & 0xFF));
+    }
+    for (size_t i = 0; i < LIVE; i++) rimalloc_free(live[i]);
     return 0;
   }
 

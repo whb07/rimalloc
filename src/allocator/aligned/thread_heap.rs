@@ -38,6 +38,22 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at_req(
     let offset_raw = offset;
     let zero = layout.zeroed() == crate::types::Zeroed::Yes;
 
+    #[cfg(feature = "guarded")]
+    let theap = match theap {
+        Some(local)
+            if unsafe {
+                crate::allocator::thread_heap::mi_theap_is_initialized(local.ptr().as_ptr())
+            } =>
+        {
+            Some(local)
+        }
+        other => {
+            let raw = other.map_or(core::ptr::null_mut(), |t| t.ptr().as_ptr());
+            let resolved = unsafe { crate::allocator::page::_mi_theap_or_default_typed(raw) }?;
+            Some(unsafe { crate::types::ThreadHeapLocal::new_unchecked(resolved) })
+        }
+    };
+
     if let Some(local_theap) = theap
         && MI_GUARDED
         && offset_raw == 0

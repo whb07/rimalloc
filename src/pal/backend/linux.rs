@@ -404,7 +404,7 @@ impl contract::Services for Os {
         posix::process_info_kib(pinfo);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {
         posix::last_errno()
     }

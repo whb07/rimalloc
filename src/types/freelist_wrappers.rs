@@ -1,8 +1,8 @@
 //! Free-list encoding, block links, and typed free-list handles (`AvailableFreeList`, `LocalFreeList`).
 //!
 //! All free-list link decoding preserves strict pointer provenance by deriving
-//! each next-block pointer from the current block's allocation provenance via
-//! `ptr::with_addr`.
+//! each next-block pointer from the owning page's root backing pointer
+//! (`Page::start`) via `ptr::with_addr`.
 
 use core::{ffi::c_void, mem::size_of, ptr};
 
@@ -238,12 +238,12 @@ pub(crate) unsafe fn mi_page_set_keys(page: PagePtr, keys: PageKeys) {
 }
 
 /// # Safety
-/// `block` must be aligned and point to a live, initialized block link word.
-/// `null` and `keys` must be the exact sentinel context and keys used to encode
-/// that list.
+/// `page` must point to live initialized page metadata whose `start` field is
+/// readable. `block` must be aligned and point to a live, initialized block
+/// link word. `keys` must be the exact keys used to encode that list.
 #[inline]
 pub(crate) unsafe fn mi_block_nextx(
-    null: *const c_void,
+    page: *const Page,
     block: *const Block,
     keys: &[usize; 2],
 ) -> *mut Block {
@@ -254,10 +254,20 @@ pub(crate) unsafe fn mi_block_nextx(
         )
     };
     let link = unsafe { EncodedWord::read_from_raw(block) };
-    let next = if MI_ENCODE_FREELIST {
-        mi_ptr_decode(null, block.cast_mut().cast(), link, keys).cast()
+    // Derive the decoded next block's provenance from `(*page).start` (the
+    // page's root mutable backing pointer) when available, rather than `block`,
+    // so narrowed provenance from a freed `Box<T>` / `&mut T` / `&Block` is
+    // never propagated onto subsequent blocks in the free list.
+    let page_start = unsafe { ptr::read(ptr::addr_of!((*page).start)) };
+    let provenance = if page_start.is_null() {
+        block.cast_mut().cast::<c_void>()
     } else {
-        link.as_unencoded(block.cast_mut())
+        page_start.cast::<c_void>()
+    };
+    let next = if MI_ENCODE_FREELIST {
+        mi_ptr_decode(page.cast(), provenance, link, keys).cast()
+    } else {
+        link.as_unencoded(provenance.cast())
     };
     unsafe {
         crate::allocator::tracking::mi_track_mem_noaccess(
@@ -308,7 +318,7 @@ pub(crate) unsafe fn mi_block_set_nextx_typed(
 #[inline]
 pub(crate) unsafe fn mi_block_next(page: *const Page, block: *const Block) -> *mut Block {
     let keys = unsafe { mi_page_keys(page) };
-    let mut next = unsafe { mi_block_nextx(page.cast(), block, &keys) };
+    let mut next = unsafe { mi_block_nextx(page, block, &keys) };
     if !MI_ENCODE_FREELIST {
         return next;
     }

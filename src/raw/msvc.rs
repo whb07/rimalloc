@@ -13,6 +13,19 @@ fn finish_alloc(p: *mut c_void) -> *mut c_void {
     p
 }
 
+#[inline(always)]
+fn finish_try_alloc(
+    res: Result<core::ptr::NonNull<u8>, crate::types::AllocFailure>,
+) -> *mut c_void {
+    match res {
+        Ok(ptr) => ptr.as_ptr().cast::<c_void>(),
+        Err(err) => {
+            crate::pal::set_errno(err.to_errno());
+            core::ptr::null_mut()
+        }
+    }
+}
+
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
@@ -123,13 +136,7 @@ pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
-    match unsafe { crate::allocator::aligned::try_malloc_aligned(size, alignment) } {
-        Ok(ptr) => ptr.as_ptr().cast::<c_void>(),
-        Err(err) => {
-            crate::pal::set_errno(err.to_errno());
-            core::ptr::null_mut()
-        }
-    }
+    finish_try_alloc(unsafe { crate::allocator::aligned::try_malloc_aligned(size, alignment) })
 }
 
 /// # Safety
@@ -140,8 +147,8 @@ pub unsafe extern "C" fn _aligned_offset_malloc(
     alignment: usize,
     offset: usize,
 ) -> *mut c_void {
-    finish_alloc(unsafe {
-        crate::allocator::aligned::mi_malloc_aligned_at(size, alignment, offset)
+    finish_try_alloc(unsafe {
+        crate::allocator::aligned::try_malloc_aligned_at(size, alignment, offset)
     })
 }
 
@@ -165,8 +172,8 @@ pub unsafe extern "C" fn _aligned_offset_realloc(
     alignment: usize,
     offset: usize,
 ) -> *mut c_void {
-    finish_alloc(unsafe {
-        crate::allocator::aligned::mi_realloc_aligned_at(block, size, alignment, offset)
+    finish_try_alloc(unsafe {
+        crate::allocator::aligned::try_realloc_aligned_at(block, size, alignment, offset)
     })
 }
 
@@ -180,8 +187,8 @@ pub unsafe extern "C" fn _aligned_offset_recalloc(
     alignment: usize,
     offset: usize,
 ) -> *mut c_void {
-    finish_alloc(unsafe {
-        crate::allocator::aligned::mi_recalloc_aligned_at(block, count, size, alignment, offset)
+    finish_try_alloc(unsafe {
+        crate::allocator::aligned::try_recalloc_aligned_at(block, count, size, alignment, offset)
     })
 }
 
@@ -193,8 +200,8 @@ pub unsafe extern "C" fn _aligned_realloc(
     size: usize,
     alignment: usize,
 ) -> *mut c_void {
-    finish_alloc(unsafe {
-        crate::allocator::aligned::mi_realloc_aligned(block, size, alignment)
+    finish_try_alloc(unsafe {
+        crate::allocator::aligned::try_realloc_aligned(block, size, alignment)
     })
 }
 
@@ -207,7 +214,7 @@ pub unsafe extern "C" fn _aligned_recalloc(
     size: usize,
     alignment: usize,
 ) -> *mut c_void {
-    finish_alloc(unsafe {
-        crate::allocator::aligned::mi_recalloc_aligned(block, count, size, alignment)
+    finish_try_alloc(unsafe {
+        crate::allocator::aligned::try_recalloc_aligned(block, count, size, alignment)
     })
 }

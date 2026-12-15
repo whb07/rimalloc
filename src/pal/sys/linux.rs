@@ -182,7 +182,7 @@ unsafe extern "C" {
     pub(crate) fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
 
     #[cfg(target_os = "linux")]
-    pub(crate) static environ: *mut *mut c_char;
+    pub(crate) static environ: crate::internal::atomic::SyncCell<*mut *mut c_char>;
 }
 
 // glibc's shared object exports `pthread_atfork` only on its older
@@ -226,8 +226,10 @@ pub(crate) fn errno_location() -> *mut c_int {
 #[cfg(target_os = "linux")]
 #[inline]
 pub(crate) fn environ_block() -> *mut *mut c_char {
-    // SAFETY: reads the C library's `environ` pointer by value.
-    unsafe { environ }
+    // SAFETY: reads the C library's `environ` pointer through an interior-mutable
+    // `UnsafeCell` wrapper so concurrent C `setenv`/`putenv` updates cannot
+    // violate Rust's immutability assumptions on `Freeze` statics.
+    unsafe { environ.as_ptr().read() }
 }
 
 /// `futex(uaddr, op, val, NULL)` made directly, so the calling thread's `errno`

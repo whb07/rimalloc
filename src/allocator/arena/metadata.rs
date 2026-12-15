@@ -6,6 +6,7 @@
 //! remain in the parent module.
 
 use super::*;
+use crate::types::Subproc;
 
 pub(super) fn mi_arena_pages_size(
     slice_count: crate::types::SliceCount,
@@ -192,13 +193,12 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
         };
         // SAFETY: exclusive teardown keeps the table live; the typed index is
         // within the stable count and registry capacity.
-        let arena = unsafe { (*subproc).arena_at(arena_idx) };
+        let arena = unsafe { Subproc::arena_at(subproc, arena_idx) };
         if !arena.is_null() {
             // SAFETY: exclusive teardown owns the live registry cell selected
             // by the checked index and publishes its removal with release order.
             unsafe {
-                (*subproc)
-                    .arena_slot(arena_idx)
+                Subproc::arena_slot(subproc, arena_idx)
                     .store(ptr::null_mut(), core::sync::atomic::Ordering::Release);
             }
             // SAFETY: the removed arena remains live with initialized stable
@@ -259,14 +259,14 @@ unsafe fn mi_arenas_add(
         };
         // SAFETY: the checked index is within the acquired count snapshot and
         // the caller excludes registry destruction.
-        if unsafe { (*subproc).arena_at(arena_idx) }.is_null() {
+        if unsafe { Subproc::arena_at(subproc, arena_idx) }.is_null() {
             // SAFETY: before publication the caller exclusively owns this
             // arena's index field and supplies the checked candidate index.
             unsafe { arena_ptr.set_index(arena_idx) };
             // SAFETY: this initialized registry cell belongs to the live
             // subproc; release CAS publishes the fully initialized arena once.
             if unsafe {
-                (*subproc).arena_slot(arena_idx).compare_exchange(
+                Subproc::arena_slot(subproc, arena_idx).compare_exchange(
                     ptr::null_mut(),
                     arena,
                     core::sync::atomic::Ordering::Release,
@@ -303,7 +303,7 @@ unsafe fn mi_arenas_add(
                 // SAFETY: the reserved initialized registry cell belongs to this
                 // live subproc; release CAS publishes the initialized arena once.
                 if unsafe {
-                    (*subproc).arena_slot(arena_idx).compare_exchange(
+                    Subproc::arena_slot(subproc, arena_idx).compare_exchange(
                         ptr::null_mut(),
                         arena,
                         core::sync::atomic::Ordering::Release,

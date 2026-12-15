@@ -184,7 +184,12 @@ pub(crate) use backend::Lock;
 
 /// RAII guard for short local IRQ-critical bitmap handoffs; zero-sized no-op
 /// on every hosted OS backend.
-pub(crate) struct IrqGuard(<Os as Services>::IrqState);
+///
+/// `!Send + !Sync` so a guard cannot be dropped on a different thread/CPU.
+pub(crate) struct IrqGuard(
+    <Os as Services>::IrqState,
+    core::marker::PhantomData<*const ()>,
+);
 
 #[cfg(not(any(mi_pal = "hooks", target_os = "none")))]
 const _: () = assert!(size_of::<IrqGuard>() == 0);
@@ -193,7 +198,7 @@ impl IrqGuard {
     #[inline(always)]
     #[allow(clippy::unit_arg)]
     pub(crate) fn enter() -> Self {
-        Self(<Os as Services>::irq_enter())
+        Self(<Os as Services>::irq_enter(), core::marker::PhantomData)
     }
 }
 
@@ -468,7 +473,7 @@ pub(crate) fn process_info(pinfo: &mut ProcessInfo) {
 }
 
 /// Reads the calling thread's `errno`, where there is one (`0` otherwise).
-#[cfg(test)]
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
 #[inline(always)]
 pub(crate) fn get_errno() -> c_int {
     <Os as Services>::get_errno()

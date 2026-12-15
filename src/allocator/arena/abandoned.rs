@@ -33,7 +33,7 @@ pub(super) unsafe fn mi_abandoned_page_unown(
     // SAFETY: current_theap and its TLD are caller-proven live initialized
     // current-thread metadata for this synchronous ownership transition.
     crate::internal::mi_assert_internal!(unsafe {
-        _mi_thread_id() == (*(*current_theap_raw).tld_local()).thread_id
+        _mi_thread_id() == (*ThreadHeap::tld_local(current_theap_raw)).thread_id
     });
     // SAFETY: the caller keeps the page's aligned atomic thread-free field live
     // under the remote-publication protocol.
@@ -151,7 +151,7 @@ pub(super) unsafe fn mi_heap_ensure_arena_pages(
 ) -> *mut ArenaPages {
     let heap_raw = heap.as_ptr();
     let arena_raw = arena.as_ptr();
-    let arena_idx = unsafe { (*arena_raw).index_typed() };
+    let arena_idx = unsafe { Arena::index_typed(arena_raw) };
 
     // SAFETY: the caller keeps the matching heap/arena/table live and stable
     // while the existing atomic table pointer is acquired.
@@ -192,8 +192,7 @@ pub(super) unsafe fn mi_heap_ensure_arena_pages(
             // the matching registered index; release-store publishes null or
             // the fully initialized table exactly as the existing protocol.
             unsafe {
-                (*heap_raw)
-                    .arena_pages_slot(arena_idx)
+                HeapMeta::arena_pages_slot(heap_raw, arena_idx)
                     .store(arena_pages, core::sync::atomic::Ordering::Release);
             }
         }
@@ -216,7 +215,7 @@ pub(super) unsafe fn mi_heap_ensure_arena_pages(
 pub(super) unsafe fn mi_page_is_full_local(page: *const Page) -> bool {
     // SAFETY: the caller keeps this page's initialized reserved and used counts
     // stable and ordered while both scalar values are copied.
-    let full = unsafe { (*page).reserved_count().get() == (*page).used_count().get() };
+    let full = unsafe { Page::reserved_count(page).get() == Page::used_count(page).get() };
     // SAFETY: the caller guarantees non-null aligned live page metadata and
     // stable readable available-list head under local/claimed ownership.
     let free_is_empty = unsafe {
@@ -351,8 +350,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         // SAFETY: heap and checked bin remain live; this atomic field is the
         // matching per-heap mapped-abandoned counter.
         unsafe {
-            (*heap)
-                .abandoned_count_cell(bin)
+            HeapMeta::abandoned_count_cell(heap, bin)
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         // SAFETY: current_theap is the live current-thread stats owner and this
@@ -425,7 +423,7 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
         current_theapx.is_null()
             // SAFETY: a supplied current_theap and TLD are live initialized
             // current-thread metadata for this synchronous transition.
-            || unsafe { _mi_thread_id() == (*(*current_theapx).tld_local()).thread_id }
+            || unsafe { _mi_thread_id() == (*ThreadHeap::tld_local(current_theapx)).thread_id }
     );
 
     // SAFETY: claimed live page metadata retains its initialized owning heap
@@ -478,8 +476,7 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
         // SAFETY: the live heap and checked bin select the matching atomic
         // mapped-abandoned counter decremented after bitmap removal.
         unsafe {
-            (*heap)
-                .abandoned_count_cell(bin)
+            HeapMeta::abandoned_count_cell(heap, bin)
                 .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         }
     } else if !is_arena {

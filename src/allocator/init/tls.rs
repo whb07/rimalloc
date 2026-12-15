@@ -108,7 +108,8 @@ pub(crate) unsafe fn _mi_page_associated_theap_peek(page: PagePtr) -> Option<Thr
     };
     crate::internal::mi_assert_internal!(
         theap.is_null()
-            || crate::allocator::init::_mi_thread_id() == unsafe { (*(*theap).tld_local()).thread_id }
+            || crate::allocator::init::_mi_thread_id()
+                == unsafe { (*ThreadHeap::tld_local(theap)).thread_id }
     );
     ThreadHeapPtr::new(theap)
 }
@@ -160,8 +161,9 @@ pub(super) unsafe fn theap_default_set(theap: *mut ThreadHeap) {
     let theap_old = unsafe { _mi_theap_default_raw() };
     crate::internal::mi_assert_internal!(!theap.is_null());
     crate::internal::mi_assert_internal!(
-        unsafe { (*(*theap).tld_local()).thread_id } == 0
-            || unsafe { (*(*theap).tld_local()).thread_id } == crate::allocator::init::_mi_thread_id()
+        unsafe { (*ThreadHeap::tld_local(theap)).thread_id } == 0
+            || unsafe { (*ThreadHeap::tld_local(theap)).thread_id }
+                == crate::allocator::init::_mi_thread_id()
     );
     let theap = unsafe { ThreadHeapPtr::new_unchecked(theap) };
     unsafe { theap_default_set_typed(theap, ThreadHeapPtr::new(theap_old)) };

@@ -259,7 +259,7 @@ pub(crate) unsafe fn _mi_page_free_collect_partly_typed(
     // transition; when one block remains, the atomic head and its null link
     // prove the final one-block list before the terminal full collection.
     unsafe {
-        if (*page).used_count().get() == 1 {
+        if Page::used_count(page).get() == 1 {
             let atomic_tf = page_ptr.thread_free_cell();
             crate::internal::mi_assert_internal!(atomic_tf.load_relaxed().head_raw() == head);
             crate::internal::mi_assert_internal!(mi_block_next(page, head).is_null());

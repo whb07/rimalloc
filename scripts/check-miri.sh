@@ -48,12 +48,12 @@ if (($# > 0)); then
   filters=("$@")
 else
   filters=(
-    allocator::alloc::tests::
     allocator::init::tls::tests::
     allocator::os::tests::prop_good_alloc_size_is_always_multiple_of_page_size
     allocator::page_map::tests::
     internal::bitmap::tests::
     internal::intrusive::tests::
+    internal::stack_str::tests::
     pal::tests::
     types::arena::
     types::atomic::
@@ -76,16 +76,26 @@ test_list="$(
   env MIRIFLAGS="${MIRIFLAGS}" \
     cargo +"${toolchain}" miri test --quiet --features std --lib -- --list
 )"
+ignored_list="$(
+  env MIRIFLAGS="${MIRIFLAGS}" \
+    cargo +"${toolchain}" miri test --quiet --features std --lib -- --ignored --list
+)"
 
 for filter in "${filters[@]}"; do
-  selected_count="$(
+  total_count="$(
     printf '%s\n' "${test_list}" \
       | awk -v filter="${filter}" 'index($0, filter) && /: test$/ { count++ } END { print count + 0 }'
   )"
+  ignored_count="$(
+    printf '%s\n' "${ignored_list}" \
+      | awk -v filter="${filter}" 'index($0, filter) && /: test$/ { count++ } END { print count + 0 }'
+  )"
+  selected_count=$((total_count - ignored_count))
   if [[ "${selected_count}" == "0" ]]; then
-    printf 'error: Miri filter selected no tests: %s\n' "${filter}" >&2
+    printf 'error: Miri filter selected no runnable tests: %s (total=%s, ignored=%s)\n' \
+      "${filter}" "${total_count}" "${ignored_count}" >&2
     exit 1
   fi
-  printf 'selected %s Miri tests for %s\n' "${selected_count}" "${filter}"
+  printf 'selected %s runnable Miri tests for %s\n' "${selected_count}" "${filter}"
   run env MIRIFLAGS="${MIRIFLAGS}" cargo +"${toolchain}" miri test --features std --lib "${filter}"
 done

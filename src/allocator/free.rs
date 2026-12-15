@@ -78,22 +78,22 @@ unsafe fn mi_page_ptr_unalign_typed(
     page: crate::types::PagePtr,
     user: crate::types::UserPtr,
 ) -> crate::types::BlockPtr {
-    let diff = unsafe {
-        user.as_ptr()
-            .cast::<u8>()
-            .offset_from(mi_page_start(page.as_ptr())) as usize
-    };
+    let start = unsafe { mi_page_start(page.as_ptr()) };
+    let user_addr = user.as_ptr().addr();
+    let diff = user_addr.wrapping_sub(start.addr());
     let block_size = unsafe { mi_page_block_size(page.as_ptr()) };
     let adjust = if block_size.is_power_of_two() {
         diff & (block_size - 1)
     } else {
         diff % block_size
     };
-    unsafe {
-        crate::types::BlockPtr::new_unchecked(
-            user.as_ptr().cast::<u8>().sub(adjust).cast::<Block>(),
-        )
-    }
+    let block_addr = user_addr.wrapping_sub(adjust);
+    let block_raw = if start.is_null() {
+        user.as_ptr().with_addr(block_addr).cast::<Block>()
+    } else {
+        start.with_addr(block_addr).cast::<Block>()
+    };
+    unsafe { crate::types::BlockPtr::new_unchecked(block_raw) }
 }
 
 /// # Safety
@@ -147,7 +147,7 @@ unsafe fn mi_check_is_double_free(page: *const Page, block: *const Block) -> boo
     }
 
     let keys = unsafe { mi_page_keys(page) };
-    let n = unsafe { mi_block_nextx(page.cast::<c_void>(), block, &keys) };
+    let n = unsafe { mi_block_nextx(page, block, &keys) };
     let aligned = ((n as usize) & (MI_INTPTR_SIZE - 1)) == 0;
     if !aligned {
         return false;
@@ -525,7 +525,13 @@ unsafe fn mi_pointer_location(
         let block = if mi_page_has_interior_pointers(page_raw) || force_unalign {
             mi_page_ptr_unalign_typed(page, user)
         } else {
-            crate::types::BlockPtr::new_unchecked(user_raw.cast())
+            let start = mi_page_start(page_raw);
+            let block_raw = if start.is_null() {
+                user_raw.cast::<Block>()
+            } else {
+                start.with_addr(user_raw.addr()).cast::<Block>()
+            };
+            crate::types::BlockPtr::new_unchecked(block_raw)
         };
         if assert_block_start && !mi_page_has_interior_pointers(page_raw) {
             crate::internal::mi_assert!(
@@ -780,8 +786,14 @@ unsafe fn mi_free_fast_page(p: *mut c_void, page_ptr: crate::types::PagePtr) {
     // local mutation is exclusive and foreign publication uses the page's atomic protocol.
     unsafe {
         let current = pal::thread_id();
+        let start = mi_page_start(page_ptr.as_ptr());
+        let block_raw = if start.is_null() {
+            p.cast::<Block>()
+        } else {
+            start.with_addr(p.addr()).cast::<Block>()
+        };
         let block = crate::types::BlockForFree::from_block_start_unchecked(
-            crate::types::BlockPtr::new_unchecked(p.cast()),
+            crate::types::BlockPtr::new_unchecked(block_raw),
         );
 
         match page_ptr.snapshot_free_route(current) {

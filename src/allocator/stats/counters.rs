@@ -162,6 +162,9 @@ impl AtomicStatCount {
 
     #[inline]
     pub(crate) fn add(&self, src: StatCount) {
+        if src == StatCount::ZERO {
+            return;
+        }
         if src.total != 0 {
             self.total.fetch_add(src.total, Ordering::Relaxed);
         }

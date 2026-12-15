@@ -35,12 +35,6 @@ pub(crate) enum AllocFailure {
     /// Requested size or `count * size` overflowed the maximum allocatable size.
     Overflow,
     /// Backing allocation failed (out of memory).
-    #[cfg(any(
-        test,
-        mi_export_libc_aliases,
-        mi_osx_interpose,
-        mi_export_msvc_aliases
-    ))]
     OutOfMemory,
 }
 

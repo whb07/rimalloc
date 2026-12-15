@@ -66,7 +66,7 @@ pub(crate) unsafe fn mi_page_set_in_full(page: *mut Page, in_full: bool) {
             let theap = (*page).theap;
             crate::internal::mi_assert_internal!(!theap.is_null());
             if !theap.is_null() {
-                let size = (*page).capacity_count().as_usize()
+                let size = Page::capacity_count(page).as_usize()
                     * crate::allocator::page::mi_page_block_size(page);
                 if in_full {
                     (*theap).pages_full_size += size;
@@ -121,7 +121,7 @@ unsafe fn mi_page_set_theap_typed(
             .unwrap_or(ptr::null_mut());
         (*page.as_ptr()).theap = theap;
         let owner = if let Some(owner) = owner {
-            let tid = (*(*owner.ptr().as_ptr()).tld_local()).thread_id;
+            let tid = (*ThreadHeap::tld_local(owner.ptr().as_ptr())).thread_id;
             let thread_id = crate::types::ThreadId::new(tid).unwrap_or_else(|| {
                 crate::internal::mi_assert_internal!(false);
                 // SAFETY: local thread-heap ownership requires TLD initialization

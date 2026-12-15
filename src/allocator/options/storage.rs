@@ -299,8 +299,14 @@ fn parse_option_value(raw: &str, unit: OptionUnit) -> Option<i64> {
 
     let (mut value, mut rest) = parse_i64_prefix(raw)?;
     if matches!(unit, OptionUnit::KiB) {
-        let mut size = if value < 0 { 0usize } else { value as usize };
-        let mut overflow = false;
+        let (mut size, mut overflow) = if value < 0 {
+            (0usize, false)
+        } else {
+            match usize::try_from(value) {
+                Ok(v) => (v, false),
+                Err(_) => (usize::MAX, true),
+            }
+        };
         match rest.as_bytes().first().map(u8::to_ascii_uppercase) {
             Some(b'K') => rest = &rest[1..],
             Some(b'M') => {
@@ -407,18 +413,26 @@ fn parse_option_from_env(spec: &OptionSpec) -> ParsedOptionEnv {
 /// Stores `value` for `option` while holding `OPTIONS_LOCK`, clamping the
 /// paired `GuardedMin`/`GuardedMax` bound inline under the same lock so no
 /// concurrent reader or writer observes an inverted range.
-fn set_option_locked(option: OptionId, value: i64) {
+///
+/// When `mark_peer_initialized` is `false` (during environment initialization),
+/// clamping an uninitialized peer keeps its `OptionInit::Uninit` state so its
+/// own environment variable is still parsed when initialized next.
+fn set_option_locked(option: OptionId, value: i64, mark_peer_initialized: bool) {
     option_value_store(option, value);
     option_init_store(option, OptionInit::Initialized);
 
     match option {
         OptionId::GuardedMin if option_value_load(OptionId::GuardedMax) < value => {
             option_value_store(OptionId::GuardedMax, value);
-            option_init_store(OptionId::GuardedMax, OptionInit::Initialized);
+            if mark_peer_initialized {
+                option_init_store(OptionId::GuardedMax, OptionInit::Initialized);
+            }
         }
         OptionId::GuardedMax if option_value_load(OptionId::GuardedMin) > value => {
             option_value_store(OptionId::GuardedMin, value);
-            option_init_store(OptionId::GuardedMin, OptionInit::Initialized);
+            if mark_peer_initialized {
+                option_init_store(OptionId::GuardedMin, OptionInit::Initialized);
+            }
         }
         _ => {}
     }
@@ -441,7 +455,9 @@ pub(super) fn option_get(option: OptionId) -> i64 {
                 false
             } else {
                 match parsed.parsed {
-                    ParsedOptionValue::Initialized(value) => set_option_locked(option, value),
+                    ParsedOptionValue::Initialized(value) => {
+                        set_option_locked(option, value, false)
+                    }
                     ParsedOptionValue::Defaulted => {
                         option_init_store(option, OptionInit::Defaulted);
                     }
@@ -488,7 +504,7 @@ pub(super) fn option_get_size(option: OptionId) -> usize {
 
 pub(super) fn option_set(option: OptionId, value: i64) {
     let _lock = OPTIONS_LOCK.lock();
-    set_option_locked(option, value);
+    set_option_locked(option, value, true);
 }
 
 #[inline]
@@ -509,4 +525,63 @@ pub(super) fn option_enable(option: OptionId) {
 #[inline]
 pub(super) fn option_disable(option: OptionId) {
     option_set_enabled(option, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_kib_option_clamps_values_above_usize_max() {
+        let max_kib = (MI_MAX_ALLOC_SIZE / MI_KIB) as i64;
+        assert_eq!(
+            parse_option_value("18446744073709551616", OptionUnit::KiB),
+            Some(max_kib)
+        );
+        assert_eq!(
+            parse_option_value("18446744073709551616K", OptionUnit::KiB),
+            Some(max_kib)
+        );
+        assert_eq!(parse_option_value("-5", OptionUnit::KiB), Some(0));
+    }
+
+    #[test]
+    fn env_init_clamp_preserves_uninit_peer_for_guarded_bounds() {
+        let _lock = OPTIONS_LOCK.lock();
+        let saved_min = (
+            option_value_load(OptionId::GuardedMin),
+            option_init_load(OptionId::GuardedMin),
+        );
+        let saved_max = (
+            option_value_load(OptionId::GuardedMax),
+            option_init_load(OptionId::GuardedMax),
+        );
+
+        option_value_store(OptionId::GuardedMin, 0);
+        option_init_store(OptionId::GuardedMin, OptionInit::Uninit);
+        option_value_store(OptionId::GuardedMax, MI_GIB as i64);
+        option_init_store(OptionId::GuardedMax, OptionInit::Uninit);
+
+        let two_gib = (2 * MI_GIB) as i64;
+        set_option_locked(OptionId::GuardedMin, two_gib, false);
+        assert_eq!(option_value_load(OptionId::GuardedMax), two_gib);
+        assert_eq!(
+            option_init_load(OptionId::GuardedMax),
+            OptionInit::Uninit,
+            "env clamping must not mark an uninitialized peer as initialized"
+        );
+
+        let three_gib = (3 * MI_GIB) as i64;
+        set_option_locked(OptionId::GuardedMin, three_gib, true);
+        assert_eq!(option_value_load(OptionId::GuardedMax), three_gib);
+        assert_eq!(
+            option_init_load(OptionId::GuardedMax),
+            OptionInit::Initialized
+        );
+
+        option_value_store(OptionId::GuardedMin, saved_min.0);
+        option_init_store(OptionId::GuardedMin, saved_min.1);
+        option_value_store(OptionId::GuardedMax, saved_max.0);
+        option_init_store(OptionId::GuardedMax, saved_max.1);
+    }
 }

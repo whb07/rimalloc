@@ -110,7 +110,7 @@ impl ThreadHeapPtr {
         }
 
         let theap = self.as_ptr();
-        let tld = unsafe { (*theap).tld_acquire() };
+        let tld = unsafe { crate::types::ThreadHeap::tld_acquire(theap) };
         if tld.is_null() {
             return Err(self);
         }
@@ -138,7 +138,7 @@ impl ThreadHeapPtr {
     /// `self` must point to a valid `ThreadHeap`.
     #[inline]
     pub(crate) unsafe fn tld(self) -> Option<TldPtr> {
-        TldPtr::new(unsafe { (*self.as_ptr()).tld_acquire() })
+        TldPtr::new(unsafe { crate::types::ThreadHeap::tld_acquire(self.as_ptr()) })
     }
 }
 

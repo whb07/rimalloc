@@ -38,12 +38,11 @@ pub(super) unsafe fn mi_heap_arena_pages(
     let arena = arena.as_ptr();
     // SAFETY: the caller keeps the registered arena prefix live with its
     // initialized table index stable and in range.
-    let arena_idx = unsafe { (*arena).index_typed() };
+    let arena_idx = unsafe { Arena::index_typed(arena) };
     // SAFETY: the borrowed heap remains live and owns the initialized atomic
     // cell at the checked arena index; acquire pairs with table publication.
     unsafe {
-        (*heap.as_ptr())
-            .arena_pages_slot(arena_idx)
+        HeapMeta::arena_pages_slot(heap.as_ptr(), arena_idx)
             .load(core::sync::atomic::Ordering::Acquire)
     }
 }
@@ -114,12 +113,11 @@ pub(super) unsafe fn mi_heap_has_page(heap: HeapPtr, arena: ArenaPtr, page: Page
     let page = page.as_ptr();
     // SAFETY: the caller keeps the registered live arena's initialized table
     // index stable and in bounds.
-    let arena_idx = unsafe { (*arena).index_typed() };
+    let arena_idx = unsafe { Arena::index_typed(arena) };
     // SAFETY: the borrowed live heap owns the initialized atomic cell selected
     // by the checked arena index; acquire observes table publication.
     let arena_pages = unsafe {
-        (*heap.as_ptr())
-            .arena_pages_slot(arena_idx)
+        HeapMeta::arena_pages_slot(heap.as_ptr(), arena_idx)
             .load(core::sync::atomic::Ordering::Acquire)
     };
     // SAFETY: the caller keeps this live page's initialized MemId stable for

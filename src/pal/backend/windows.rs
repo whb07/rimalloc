@@ -381,7 +381,7 @@ impl contract::Services for Os {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {
         // SAFETY: UCRT's `_errno()` returns this thread's errno slot.
         let slot = unsafe { sys::_errno() };

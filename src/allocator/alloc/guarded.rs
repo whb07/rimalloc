@@ -224,7 +224,16 @@ pub(crate) unsafe fn _mi_theap_malloc_guarded(
         unsafe { (*stats_theap).stats.malloc_guarded_count.increase(1) };
         if MI_STAT {
             unsafe {
-                (*stats_theap).stats.malloc_requested.adjust_decrease(req_size);
+                // `_mi_page_malloc_zero_typed` only accounts `malloc_requested`
+                // for non-huge blocks (`bsize <= MI_LARGE_MAX_OBJ_SIZE`), and
+                // records `req_size - MI_PADDING_SIZE`. Mirror that condition
+                // so guarded allocations never drift `malloc_requested` negative.
+                if allocated.usable <= crate::types::MI_LARGE_MAX_OBJ_SIZE {
+                    (*stats_theap)
+                        .stats
+                        .malloc_requested
+                        .adjust_decrease(req_size - MI_PADDING_SIZE);
+                }
                 (*stats_theap).stats.malloc_requested.increase(size);
             }
         }

@@ -485,13 +485,17 @@ unsafe fn mi_process_init_inner() {
 ///
 /// Must be called after `mi_process_init_inner()` has initialized `theap_main`.
 pub(crate) unsafe fn _mi_reinit_main_random_if_weak() {
-    if !crate::pal::random_buf_ready() {
+    if !mi_is_main_thread_fast()
+        || !crate::pal::random_buf_ready()
+        || !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(THEAP_MAIN.as_ptr()) }
+    {
         return;
     }
     static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
     MAIN_RANDOM_REINIT.call_once(|| {
-        // SAFETY: `MAIN_RANDOM_REINIT` serializes the one reseed of the main
-        // thread heap's random state.
+        // SAFETY: only the main thread reaches this once-block, after
+        // `THEAP_MAIN` is initialized, so mutating `THEAP_MAIN.random` cannot
+        // race with concurrent worker threads.
         unsafe {
             (*THEAP_MAIN.as_ptr()).random.reinit_if_weak();
         }

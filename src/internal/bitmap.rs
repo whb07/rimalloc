@@ -156,9 +156,12 @@ impl Bitmap {
         already_zero: bool,
     ) -> usize {
         let layout = Self::layout(bit_count);
+        if layout.bytes == 0 {
+            return 0;
+        }
         crate::internal::mi_debug_assert!(layout.chunk_count <= BITMAP_MAX_CHUNK_COUNT);
         unsafe {
-            if !already_zero && layout.bytes > 0 {
+            if !already_zero {
                 ptr::write_bytes(ptr.cast::<u8>(), 0, layout.bytes);
             }
             (*ptr::addr_of!((*ptr).chunk_count)).store(layout.chunk_count, Ordering::Release);
@@ -213,9 +216,12 @@ impl BinnedBitmap {
         already_zero: bool,
     ) -> usize {
         let layout = Self::layout(bit_count);
+        if layout.bytes == 0 {
+            return 0;
+        }
         crate::internal::mi_debug_assert!(layout.chunk_count <= BITMAP_MAX_CHUNK_COUNT);
         unsafe {
-            if !already_zero && layout.bytes > 0 {
+            if !already_zero {
                 ptr::write_bytes(ptr.cast::<u8>(), 0, layout.bytes);
             }
             (*ptr::addr_of!((*ptr).chunk_count)).store(layout.chunk_count, Ordering::Release);
@@ -355,6 +361,23 @@ impl<const CHUNKS: usize> TestBinnedBitmap<CHUNKS> {
 // BitChunk operations (100% safe)
 // ============================================================================
 
+enum TryClear {
+    /// Successfully cleared; inner bool is `maybe_all_clear`.
+    Cleared(bool),
+    /// Failed without mutating any bits.
+    Contended,
+    /// Cleared at least one word before failing on a later word, then restored
+    /// the earlier word(s). Callers must re-mark the chunk non-empty in
+    /// `chunkmap` so a concurrent scanner that saw the transiently empty chunk
+    /// cannot strand it.
+    RolledBack,
+}
+
+enum ChunkFindClear {
+    Found(usize),
+    NotFound { rolled_back: bool },
+}
+
 impl BitChunk {
     #[inline]
     fn set_bit(&self, cidx: usize) -> bool {
@@ -479,31 +502,36 @@ impl BitChunk {
     }
 
     #[inline]
-    fn try_clear_up_to_field(&self, cidx: usize, n: usize) -> Option<bool> {
+    fn try_clear_up_to_field(&self, cidx: usize, n: usize) -> TryClear {
         crate::internal::mi_debug_assert!(cidx < BCHUNK_BITS);
         crate::internal::mi_debug_assert!(n > 0 && n <= BFIELD_BITS);
         let field = cidx / BFIELD_BITS;
         let idx = cidx % BFIELD_BITS;
         if idx + n <= BFIELD_BITS {
-            atomic_try_clear_mask(&self.bfields[field], field_mask(n, idx))
+            match atomic_try_clear_mask(&self.bfields[field], field_mask(n, idx)) {
+                Some(field_clear) => TryClear::Cleared(field_clear),
+                None => TryClear::Contended,
+            }
         } else {
             let first = BFIELD_BITS - idx;
             crate::internal::mi_debug_assert!(first < n);
             crate::internal::mi_debug_assert!(field + 1 < BCHUNK_FIELDS);
             let mask1 = field_mask(first, idx);
-            let field1_clear = atomic_try_clear_mask(&self.bfields[field], mask1)?;
+            let Some(field1_clear) = atomic_try_clear_mask(&self.bfields[field], mask1) else {
+                return TryClear::Contended;
+            };
             let Some(field2_clear) =
                 atomic_try_clear_mask(&self.bfields[field + 1], field_mask(n - first, 0))
             else {
                 let _ = atomic_set_mask(&self.bfields[field], mask1);
-                return None;
+                return TryClear::RolledBack;
             };
-            Some(field1_clear && field2_clear)
+            TryClear::Cleared(field1_clear && field2_clear)
         }
     }
 
     #[inline(never)]
-    fn try_clear_multi(&self, cidx: usize, n: usize) -> Option<bool> {
+    fn try_clear_multi(&self, cidx: usize, n: usize) -> TryClear {
         crate::internal::mi_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
         let mut maybe_all_clear = true;
         for (cleared_fields, (field, mask)) in FieldMasks::new(cidx, n).enumerate() {
@@ -524,15 +552,19 @@ impl BitChunk {
                             let _ = atomic_set_mask(&self.bfields[restore_field], restore_mask);
                         }
                     }
-                    return None;
+                    return if cleared_fields > 0 {
+                        TryClear::RolledBack
+                    } else {
+                        TryClear::Contended
+                    };
                 }
             }
         }
-        Some(maybe_all_clear)
+        TryClear::Cleared(maybe_all_clear)
     }
 
     #[inline]
-    fn try_clear_range(&self, cidx: usize, n: usize) -> Option<bool> {
+    fn try_clear_range(&self, cidx: usize, n: usize) -> TryClear {
         crate::internal::mi_debug_assert!(n > 0);
         if n <= BFIELD_BITS {
             self.try_clear_up_to_field(cidx, n)
@@ -575,10 +607,11 @@ impl BitChunk {
     }
 
     #[inline(never)]
-    fn try_find_and_clear_up_to_field(&self, n: usize) -> Option<usize> {
+    fn try_find_and_clear_up_to_field(&self, n: usize) -> ChunkFindClear {
         if n == 0 || n > BFIELD_BITS {
-            return None;
+            return ChunkFindClear::NotFound { rolled_back: false };
         }
+        let mut rolled_back = false;
         let mask = field_mask(n, 0);
         for i in 0..BCHUNK_FIELDS {
             let mut word0 = self.bfields[i].load(Ordering::Relaxed);
@@ -593,7 +626,7 @@ impl BitChunk {
                     if atomic_try_clear_mask_of(&self.bfields[i], bmask, word0).is_some() {
                         let cidx = (i * BFIELD_BITS) + idx;
                         crate::internal::mi_debug_assert!(cidx + n <= BCHUNK_BITS);
-                        return Some(cidx);
+                        return ChunkFindClear::Found(cidx);
                     }
                     word0 = self.bfields[i].load(Ordering::Acquire);
                     word = word0;
@@ -609,23 +642,28 @@ impl BitChunk {
                         as usize;
                     if post + pre >= n {
                         let cidx = (i * BFIELD_BITS) + (BFIELD_BITS - post);
-                        if self.try_clear_up_to_field(cidx, n).is_some() {
-                            crate::internal::mi_debug_assert!(cidx + n <= BCHUNK_BITS);
-                            return Some(cidx);
+                        match self.try_clear_up_to_field(cidx, n) {
+                            TryClear::Cleared(_) => {
+                                crate::internal::mi_debug_assert!(cidx + n <= BCHUNK_BITS);
+                                return ChunkFindClear::Found(cidx);
+                            }
+                            TryClear::RolledBack => rolled_back = true,
+                            TryClear::Contended => {}
                         }
                     }
                 }
             }
         }
-        None
+        ChunkFindClear::NotFound { rolled_back }
     }
 
     #[inline(never)]
     #[allow(clippy::many_single_char_names)]
-    fn try_find_and_clear_in_chunk(&self, n: usize) -> Option<usize> {
+    fn try_find_and_clear_in_chunk(&self, n: usize) -> ChunkFindClear {
         if n == 0 || n > BCHUNK_BITS {
-            return None;
+            return ChunkFindClear::NotFound { rolled_back: false };
         }
+        let mut rolled_back = false;
         let skip_count = (n - 1) / BFIELD_BITS;
         let limit = BCHUNK_FIELDS - skip_count;
         let mut i = 0usize;
@@ -654,13 +692,19 @@ impl BitChunk {
                     }
                 }
             }
-            if m == 0 && self.try_clear_range(cidx, n).is_some() {
-                crate::internal::mi_debug_assert!(cidx + n <= BCHUNK_BITS);
-                return Some(cidx);
+            if m == 0 {
+                match self.try_clear_range(cidx, n) {
+                    TryClear::Cleared(_) => {
+                        crate::internal::mi_debug_assert!(cidx + n <= BCHUNK_BITS);
+                        return ChunkFindClear::Found(cidx);
+                    }
+                    TryClear::RolledBack => rolled_back = true,
+                    TryClear::Contended => {}
+                }
             }
             i += 1;
         }
-        None
+        ChunkFindClear::NotFound { rolled_back }
     }
 
     #[inline]
@@ -1132,13 +1176,21 @@ impl BinnedBitmapRef<'_> {
         if cidx + n > BCHUNK_BITS {
             return false;
         }
-        let Some(maybe_all_clear) = self.chunks[chunk_idx].try_clear_range(cidx, n) else {
-            return false;
-        };
-        if maybe_all_clear {
-            self.try_mark_chunk_empty(chunk_idx);
+        match self.chunks[chunk_idx].try_clear_range(cidx, n) {
+            TryClear::Cleared(maybe_all_clear) => {
+                if maybe_all_clear {
+                    self.try_mark_chunk_empty(chunk_idx);
+                }
+                true
+            }
+            TryClear::RolledBack => {
+                // Re-mark the chunk non-empty in case a concurrent scanner saw
+                // the transiently cleared bits and cleared `chunkmap`.
+                self.mark_chunk_nonempty(chunk_idx, false);
+                false
+            }
+            TryClear::Contended => false,
         }
-        true
     }
 
     fn all_in_state(&self, idx: usize, n: usize, expected_set: bool) -> bool {
@@ -1166,7 +1218,7 @@ impl BinnedBitmapRef<'_> {
         &self,
         tseq: usize,
         n: usize,
-        on_find: impl Fn(&BitChunk, usize) -> Option<usize>,
+        on_find: impl Fn(&BitChunk, usize) -> ChunkFindClear,
     ) -> Option<usize> {
         let chunk_count = self.chunk_count();
         if chunk_count == 0 {
@@ -1191,18 +1243,26 @@ impl BinnedBitmapRef<'_> {
                 if chunk_idx >= chunk_count {
                     continue;
                 }
-                if let Some(cidx) = on_find(&self.chunks[chunk_idx], n) {
-                    if cidx == 0 && ibin.is_none() {
-                        let valid_bits = self.bit_count.load(Ordering::Relaxed);
-                        if valid_bits == 0 || (chunk_idx + 1) * BCHUNK_BITS <= valid_bits {
-                            self.set_chunk_bin(chunk_idx, Some(target_bin));
+                match on_find(&self.chunks[chunk_idx], n) {
+                    ChunkFindClear::Found(cidx) => {
+                        if cidx == 0 && ibin.is_none() {
+                            let valid_bits = self.bit_count.load(Ordering::Relaxed);
+                            if valid_bits == 0 || (chunk_idx + 1) * BCHUNK_BITS <= valid_bits {
+                                self.set_chunk_bin(chunk_idx, Some(target_bin));
+                            }
+                        }
+                        let bit_idx = (chunk_idx * BCHUNK_BITS) + cidx;
+                        crate::internal::mi_debug_assert!(bit_idx + n <= self.max_bits());
+                        return Some(bit_idx);
+                    }
+                    ChunkFindClear::NotFound { rolled_back } => {
+                        if rolled_back {
+                            self.mark_chunk_nonempty(chunk_idx, false);
+                        } else {
+                            self.try_mark_chunk_empty(chunk_idx);
                         }
                     }
-                    let bit_idx = (chunk_idx * BCHUNK_BITS) + cidx;
-                    crate::internal::mi_debug_assert!(bit_idx + n <= self.max_bits());
-                    return Some(bit_idx);
                 }
-                self.try_mark_chunk_empty(chunk_idx);
             }
             None
         };
@@ -1281,14 +1341,20 @@ impl BinnedBitmapRef<'_> {
         let mut cleared = 0usize;
         while remaining > 0 {
             let step = remaining.min(BCHUNK_BITS);
-            if self.chunks[chunk_idx + cleared]
-                .try_clear_range(0, step)
-                .is_none()
-            {
-                for restore in (0..cleared).rev() {
-                    self.chunks[chunk_idx + restore].set_range(0, BCHUNK_BITS);
+            match self.chunks[chunk_idx + cleared].try_clear_range(0, step) {
+                TryClear::Cleared(_) => {}
+                res => {
+                    if matches!(res, TryClear::RolledBack) {
+                        self.mark_chunk_nonempty(chunk_idx + cleared, false);
+                    }
+                    for restore in (0..cleared).rev() {
+                        self.chunks[chunk_idx + restore].set_range(0, BCHUNK_BITS);
+                        // Re-publish chunkmap bit in case a concurrent scanner
+                        // marked the transiently empty chunk empty in `chunkmap`.
+                        self.mark_chunk_nonempty(chunk_idx + restore, true);
+                    }
+                    return false;
                 }
-                return false;
             }
             remaining -= step;
             cleared += 1;
@@ -1332,8 +1398,18 @@ impl BinnedBitmapRef<'_> {
     pub(crate) fn try_find_and_clear(&self, tseq: usize, n: usize) -> Option<usize> {
         let found = match n {
             0 => None,
-            1 => self.try_find_and_clear_in_chunks(tseq, 1, |c, _| c.try_find_and_clear_one()),
-            8 => self.try_find_and_clear_in_chunks(tseq, 8, |c, _| c.try_find_and_clear_8()),
+            1 => self.try_find_and_clear_in_chunks(tseq, 1, |c, _| {
+                c.try_find_and_clear_one().map_or(
+                    ChunkFindClear::NotFound { rolled_back: false },
+                    ChunkFindClear::Found,
+                )
+            }),
+            8 => self.try_find_and_clear_in_chunks(tseq, 8, |c, _| {
+                c.try_find_and_clear_8().map_or(
+                    ChunkFindClear::NotFound { rolled_back: false },
+                    ChunkFindClear::Found,
+                )
+            }),
             n if n <= BFIELD_BITS => {
                 self.try_find_and_clear_in_chunks(tseq, n, BitChunk::try_find_and_clear_up_to_field)
             }
@@ -1580,5 +1656,19 @@ mod tests {
         });
         assert!(flow.is_break());
         assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn init_in_place_zero_bits_does_not_touch_memory() {
+        let bitmap_ptr = core::ptr::NonNull::<Bitmap>::dangling().as_ptr();
+        let bbitmap_ptr = core::ptr::NonNull::<BinnedBitmap>::dangling().as_ptr();
+        // SAFETY: `bit_count == 0` has a 0-byte layout and must return early
+        // without dereferencing the pointer.
+        unsafe {
+            assert_eq!(Bitmap::init_in_place(bitmap_ptr, 0, false), 0);
+            assert_eq!(Bitmap::init_in_place(bitmap_ptr, 0, true), 0);
+            assert_eq!(BinnedBitmap::init_in_place(bbitmap_ptr, 0, false), 0);
+            assert_eq!(BinnedBitmap::init_in_place(bbitmap_ptr, 0, true), 0);
+        }
     }
 }

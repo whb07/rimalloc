@@ -41,15 +41,26 @@ impl IntrusiveLinks for TldThreadLinks {
     }
 }
 
+/// Links `theap` at the front of `tld.theaps` under `tld.theaps_lock` and, if
+/// another thread heap was already present, splits its RNG state while still
+/// holding the lock so a concurrent `mi_heap_destroy` cannot free the previous
+/// head before the split reads it.
+///
 /// # Safety
 /// `tld` must own initialized TLD metadata, and `theap` must be initialized
 /// with clear TLD-list links.
-pub(super) unsafe fn push_tld_front(tld: TldPtr, theap: ThreadHeapPtr) -> Option<ThreadHeapPtr> {
+pub(super) unsafe fn push_tld_front_and_split_random(
+    tld: TldPtr,
+    theap: ThreadHeapPtr,
+    nonce: u64,
+) -> Option<crate::internal::random::RandomCtx> {
     unsafe {
         let _guard = tld.thread_heaps_lock().lock();
         let head = ptr::addr_of_mut!((*tld.as_ptr()).theaps);
-        intrusive::push_front::<TldThreadLinks>(head, theap.as_non_null())
-            .map(|first| ThreadHeapPtr::new_unchecked(first.as_ptr()))
+        let prev = intrusive::push_front::<TldThreadLinks>(head, theap.as_non_null())?;
+        // SAFETY: `tld.theaps_lock` prevents any concurrent unlink/free of
+        // `prev`, and `prev` is an initialized thread heap belonging to `tld`.
+        Some((*prev.as_ptr()).random.split(nonce))
     }
 }
 

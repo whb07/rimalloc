@@ -197,7 +197,7 @@ impl contract::Services for Os {
         pinfo.peak_rss = usage.ru_maxrss as usize;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {
         posix::last_errno()
     }

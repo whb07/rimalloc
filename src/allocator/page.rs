@@ -330,7 +330,7 @@ unsafe fn _mi_page_free_after_remove<S>(
         let owner = crate::types::ThreadHeapLocal::new_unchecked(
             crate::types::ThreadHeapPtr::new_unchecked(theap),
         );
-        let tld = (*theap).tld_local();
+        let tld = ThreadHeap::tld_local(theap);
         crate::internal::mi_assert_internal!(!tld.is_null());
         let tld = crate::types::TldPtr::new_unchecked(tld);
         (owner, tld)
@@ -673,7 +673,7 @@ pub(crate) unsafe fn _mi_page_abandon_internal(
             let owner = crate::types::ThreadHeapLocal::new_unchecked(
                 crate::types::ThreadHeapPtr::new_unchecked(theap),
             );
-            let tld = (*theap).tld_local();
+            let tld = ThreadHeap::tld_local(theap);
             crate::internal::mi_assert_internal!(!tld.is_null());
             (owner, crate::types::TldPtr::new_unchecked(tld))
         };
@@ -832,7 +832,7 @@ pub(crate) unsafe fn mi_page_init_typed(
     });
     // SAFETY: the caller keeps the initialized reserved count stable. This remains the second
     // geometry assertion and is evaluated only when internal assertions are enabled.
-    crate::internal::mi_assert_internal!(unsafe { (*page).reserved_count().get() > 0 });
+    crate::internal::mi_assert_internal!(unsafe { Page::reserved_count(page).get() > 0 });
 
     if MI_PADDING || MI_ENCODE_FREELIST {
         // SAFETY: the caller exclusively owns the live current-thread random state and fresh page
@@ -852,13 +852,13 @@ pub(crate) unsafe fn mi_page_init_typed(
     crate::internal::mi_assert_internal!(unsafe { (*page).theap == mi_page_theap(page) });
     // SAFETY: the registered fresh page's initialized capacity remains stable and zero before
     // extension. This read remains assertion-only.
-    crate::internal::mi_assert_internal!(unsafe { (*page).capacity_count().get() == 0 });
+    crate::internal::mi_assert_internal!(unsafe { Page::capacity_count(page).get() == 0 });
     // SAFETY: the sole fresh-page capability keeps its initialized available-list head stable and
     // empty before extension. This read remains assertion-only.
     crate::internal::mi_assert_internal!(unsafe { page_ptr.free().is_empty() });
     // SAFETY: the registered fresh page's initialized used count remains stable and zero before
     // extension. This read remains assertion-only.
-    crate::internal::mi_assert_internal!(unsafe { (*page).used_count().get() == 0 });
+    crate::internal::mi_assert_internal!(unsafe { Page::used_count(page).get() == 0 });
     // SAFETY: the page's live atomic owner word remains claimed throughout initialization. This read
     // remains assertion-only and precedes the explicit relaxed snapshot below.
     crate::internal::mi_assert_internal!(unsafe { crate::allocator::page::mi_page_is_owned(page) });
@@ -1238,7 +1238,7 @@ unsafe fn mi_page_queue_find_free_ex_active(
                         selected_position = count;
                     }
                 } else if unsafe {
-                    (*current_raw).used_count() >= (*page_candidate).used_count()
+                    Page::used_count(current_raw) >= Page::used_count(page_candidate)
                         && !mi_page_is_mostly_used(current_raw)
                 } {
                     page_candidate = current_raw;
@@ -1382,7 +1382,7 @@ unsafe fn mi_find_free_page_front(
                     // SAFETY: the available page and current-thread heap remain live. Preserve the
                     // capacity read, reserved read, comparison short circuit, then random-state
                     // mutation only when every preceding condition succeeds.
-                    (*page_raw).capacity_count().get() < (*page_raw).reserved_count().get()
+                    Page::capacity_count(page_raw).get() < Page::reserved_count(page_raw).get()
                         && ((_mi_theap_random_next(theap.ptr().as_ptr()) & 1) == 1)
                 }
             {
@@ -1826,7 +1826,7 @@ unsafe fn malloc_generic_body<const COUNTED: bool>(
         {
             (*raw_theap).generic_collect_count += (*raw_theap).generic_count;
             (*raw_theap).generic_count = 0;
-            (*raw_theap).advance_heartbeat();
+            ThreadHeap::advance_heartbeat(raw_theap);
             _mi_theap_collect_retired(raw_theap, false);
             mi_theap_abandon_kept_full_pages(raw_theap);
 

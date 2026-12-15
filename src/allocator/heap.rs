@@ -367,7 +367,11 @@ unsafe fn mi_heap_init_theap(heap: *const HeapMeta) -> *mut ThreadHeap {
         // SAFETY: the current thread's default TLD and heap remain live through
         // theap creation, and the constructor's callbacks are synchronous and
         // obey the no-incompatible-reentry/no-unwind contract.
-        theap = unsafe { _mi_theap_create(heap, (*_mi_theap_default_safe()).tld_local()) };
+        let default_theap = _mi_theap_default_safe();
+        if !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(default_theap) } {
+            return ptr::null_mut();
+        }
+        theap = unsafe { _mi_theap_create(heap, ThreadHeap::tld_local(default_theap)) };
         if theap.is_null() {
             _mi_error_message_fmt(
                 DiagnosticError::Corruption,

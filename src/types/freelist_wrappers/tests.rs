@@ -63,6 +63,7 @@ fn available_pop_consumes_available_page_witness() {
             feature = "track-asan"
         ))]
         ptr::addr_of_mut!((*raw_page).keys).write([0x1234_5678, 0x8765_4321]);
+        ptr::addr_of_mut!((*raw_page).start).write(ptr::addr_of_mut!(block).cast());
         ptr::addr_of_mut!((*raw_page).free).write(ptr::addr_of_mut!(block));
         ptr::addr_of_mut!((*raw_page).used).write(0);
         mi_block_set_next(raw_page, ptr::addr_of_mut!(block), ptr::null());
@@ -91,6 +92,7 @@ fn owner_push_requires_free_block_witness() {
             feature = "track-asan"
         ))]
         ptr::addr_of_mut!((*raw_page).keys).write([0x1234_5678, 0x8765_4321]);
+        ptr::addr_of_mut!((*raw_page).start).write(ptr::addr_of_mut!(block).cast());
         ptr::addr_of_mut!((*raw_page).free).write(ptr::null_mut());
 
         let page_ptr = PagePtr::new_unchecked(raw_page);
@@ -101,5 +103,36 @@ fn owner_push_requires_free_block_witness() {
 
         assert_eq!(list.as_raw(), block_ptr.as_ptr());
         assert!(mi_block_next(raw_page, block_ptr.as_ptr()).is_null());
+    }
+}
+
+#[test]
+fn block_next_derives_provenance_from_page_start() {
+    let mut page = MaybeUninit::<Page>::uninit();
+    let mut blocks = [Block::default(), Block::default()];
+    unsafe {
+        let raw_page = page.as_mut_ptr();
+        let blocks_base = blocks.as_mut_ptr();
+        #[cfg(any(
+            feature = "secure",
+            debug_assertions,
+            feature = "track-valgrind",
+            feature = "track-asan"
+        ))]
+        ptr::addr_of_mut!((*raw_page).keys).write([0x1234_5678, 0x8765_4321]);
+        ptr::addr_of_mut!((*raw_page).start).write(blocks_base.cast());
+
+        let second = blocks_base.add(1);
+        mi_block_set_next(raw_page, blocks_base, second);
+
+        // Narrow provenance strictly to `blocks[0]`; decoding the link must
+        // derive provenance from `page.start` so accessing `blocks[1]` is valid
+        // under Miri's strict-provenance / Stacked Borrows rules.
+        let keys = mi_page_keys(raw_page);
+        let narrowed_first: *const Block = &blocks[0];
+        let decoded = mi_block_nextx(raw_page, narrowed_first, &keys);
+        assert_eq!(decoded.addr(), second.addr());
+        (*decoded).next = 0xDEAD_BEEF;
+        assert_eq!((*decoded).next, 0xDEAD_BEEF);
     }
 }

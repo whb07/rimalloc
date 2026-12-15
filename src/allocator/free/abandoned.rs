@@ -221,14 +221,14 @@ unsafe fn try_reclaim_abandoned(
 
         let mut max_reclaim = crate::types::PageReclaimLimit::new(0);
         if theap == (*page_raw).theap {
-            let context = if (*(*theap).tld_local()).is_in_threadpool {
+            let context = if (*ThreadHeap::tld_local(theap)).is_in_threadpool {
                 crate::allocator::policy::ReclaimContext::ThreadPool
             } else {
                 crate::allocator::policy::ReclaimContext::SameThreadHeap
             };
             max_reclaim = crate::allocator::policy::CompatPolicy::reclaim_limit(context);
         } else if reclaim_on_free.is_cross_thread_allowed()
-            && !(*(*theap).tld_local()).is_in_threadpool
+            && !(*ThreadHeap::tld_local(theap)).is_in_threadpool
             && !mi_page_is_mostly_used(page_raw)
             && (*page_raw).memid.is_arena()
         {
@@ -331,7 +331,7 @@ pub(super) unsafe fn collect_after_remote_free(
             // reserved blocks before using the partial path.
             unsafe {
                 crate::internal::mi_assert_internal!(
-                    (*page_raw).reserved_count().get() >= 16
+                    Page::reserved_count(page_raw).get() >= 16
                 );
                 crate::allocator::page::_mi_page_free_collect_partly_typed(&page, published);
             }

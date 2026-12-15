@@ -365,7 +365,7 @@ pub(crate) trait Services {
     #[cfg(mi_os_process)]
     fn process_info(_pinfo: &mut ProcessInfo) {}
 
-    #[cfg(test)]
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
     fn get_errno() -> c_int {
         0
     }

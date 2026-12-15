@@ -198,8 +198,7 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
                 .expect("local free validates");
         assert_eq!(validated.block().block().as_ptr(), local.block(0).as_ptr());
         assert!(matches!(
-            (*local.page().as_ptr())
-                .thread_id_cell()
+            Page::thread_id_cell(local.page().as_ptr())
                 .load()
                 .classify_free_path(current),
             FreePathKind::LocalFast
@@ -225,8 +224,7 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
         .expect("remote free validates");
         assert_eq!(validated.block().block().as_ptr(), remote.block(0).as_ptr());
         assert!(matches!(
-            (*remote.page().as_ptr())
-                .thread_id_cell()
+            Page::thread_id_cell(remote.page().as_ptr())
                 .load()
                 .classify_free_path(current),
             FreePathKind::RemotePlain

@@ -103,7 +103,7 @@ unsafe fn mi_heap_destroy_page(page_ptr: PagePtr) {
     // then goes through the null current-thread release path.
     unsafe {
         mi_page_unguard_remaining_blocks(page);
-        (*page).set_used_count(crate::types::UsedBlockCount::new(0));
+        Page::set_used_count(page, crate::types::UsedBlockCount::new(0));
         let abandoned = crate::types::AbandonedPage::new_unchecked(owned.page());
         let all_free = crate::types::AllFreePage::from_abandoned_unchecked(abandoned);
         let current_theap = crate::types::ThreadHeapPtr::new(current_theap)
@@ -147,14 +147,13 @@ unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
     }
 
     if MI_DEBUG {
-        for i in 0..MI_ARENA_BIN_COUNT {
+        for i in 0..crate::types::MI_MAX_ARENAS {
             let Some(arena_idx) = ArenaIndex::from_usize(i) else {
                 crate::internal::mi_assert_internal!(false);
                 continue;
             };
             let arena_pages = unsafe {
-                (*heap_ptr.as_ptr())
-                    .arena_pages_slot(arena_idx)
+                HeapMeta::arena_pages_slot(heap_ptr.as_ptr(), arena_idx)
                     .load(core::sync::atomic::Ordering::Acquire)
             };
             if !arena_pages.is_null() {
@@ -170,8 +169,7 @@ unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
                 continue;
             };
             crate::internal::mi_assert_internal!(unsafe {
-                (*heap)
-                    .abandoned_count_cell(bin)
+                HeapMeta::abandoned_count_cell(heap, bin)
                     .load(core::sync::atomic::Ordering::Relaxed)
                     == 0
             });

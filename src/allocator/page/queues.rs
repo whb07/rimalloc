@@ -621,7 +621,7 @@ mod tests {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
                 (*page).block_size = block_size.get();
-                (*page).thread_id_cell().store_raw(thread_id);
+                Page::thread_id_cell(page).store_raw(thread_id);
                 PagePtr::new_unchecked(page)
             });
             let [first, middle, remaining, tail, full_page] = page_ptrs;
@@ -743,7 +743,7 @@ mod tests {
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
-                (*page).thread_id_cell().store_raw(thread_id);
+                Page::thread_id_cell(page).store_raw(thread_id);
                 PagePtr::new_unchecked(page)
             });
             page_ptrs[..2]
@@ -871,7 +871,7 @@ mod tests {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
                 (*page).block_size = block_size.get();
-                (*page).thread_id_cell().store_raw(thread_id);
+                Page::thread_id_cell(page).store_raw(thread_id);
                 PagePtr::new_unchecked(page)
             });
             let [first, middle, last] = page_ptrs;
@@ -955,7 +955,7 @@ mod tests {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
                 (*page).block_size = block_size.get();
-                (*page).thread_id_cell().store_raw(thread_id);
+                Page::thread_id_cell(page).store_raw(thread_id);
                 PagePtr::new_unchecked(page)
             });
             let [first, middle, last] = page_ptrs;
@@ -990,9 +990,9 @@ mod tests {
             assert_eq!(last.queue_next(), None);
             assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
-            assert_eq!((*first.as_ptr()).thread_id_cell().load().raw(), thread_id);
-            assert_eq!((*middle.as_ptr()).thread_id_cell().load().raw(), thread_id);
-            assert_eq!((*last.as_ptr()).thread_id_cell().load().raw(), thread_id);
+            assert_eq!(Page::thread_id_cell(first.as_ptr()).load().raw(), thread_id);
+            assert_eq!(Page::thread_id_cell(middle.as_ptr()).load().raw(), thread_id);
+            assert_eq!(Page::thread_id_cell(last.as_ptr()).load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), middle);
 
             let active = crate::types::ActivePage::new_unchecked(last);
@@ -1010,9 +1010,9 @@ mod tests {
             assert_eq!(first.queue_next(), None);
             assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
-            assert_eq!((*first.as_ptr()).thread_id_cell().load().raw(), thread_id);
-            assert_eq!((*middle.as_ptr()).thread_id_cell().load().raw(), thread_id);
-            assert_eq!((*last.as_ptr()).thread_id_cell().load().raw(), thread_id);
+            assert_eq!(Page::thread_id_cell(first.as_ptr()).load().raw(), thread_id);
+            assert_eq!(Page::thread_id_cell(middle.as_ptr()).load().raw(), thread_id);
+            assert_eq!(Page::thread_id_cell(last.as_ptr()).load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
 
             let active = crate::types::ActivePage::new_unchecked(last);
@@ -1030,9 +1030,9 @@ mod tests {
             assert_eq!(first.queue_next(), None);
             assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
-            assert_eq!((*first.as_ptr()).thread_id_cell().load().raw(), thread_id);
-            assert_eq!((*middle.as_ptr()).thread_id_cell().load().raw(), thread_id);
-            assert_eq!((*last.as_ptr()).thread_id_cell().load().raw(), thread_id);
+            assert_eq!(Page::thread_id_cell(first.as_ptr()).load().raw(), thread_id);
+            assert_eq!(Page::thread_id_cell(middle.as_ptr()).load().raw(), thread_id);
+            assert_eq!(Page::thread_id_cell(last.as_ptr()).load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
         }
     }

@@ -729,7 +729,7 @@ impl Iterator for ArenaRingIter {
                 continue;
             };
             if let Some(arena) =
-                ArenaPtr::new(unsafe { (*self.subproc.as_ptr()).arena_at(arena_idx) })
+                ArenaPtr::new(unsafe { crate::types::Subproc::arena_at(self.subproc.as_ptr(), arena_idx) })
             {
                 return Some(arena);
             }
@@ -981,14 +981,17 @@ unsafe fn mi_arenas_page_try_find_abandoned(
     let heap = unsafe { _mi_theap_heap(theap) };
     // SAFETY: the caller keeps the thread heap's initialized TLD association
     // live and stable while its thread sequence is read.
-    let tseq = unsafe { (*(*theap).tld_local()).thread_seq };
+    let tseq = unsafe { (*ThreadHeap::tld_local(theap)).thread_seq };
     let slice_count_usize = slice_count.get() as usize;
 
     let bin = mi_bin_from_block_size(block_size);
     crate::internal::mi_assert_internal!(bin.as_usize() < MI_BIN_COUNT);
     // SAFETY: the live heap prefix contains this bin's initialized atomic
     // abandoned count; concurrent updates use the same atomic protocol.
-    if unsafe { (*heap).abandoned_count_cell(bin).load(core::sync::atomic::Ordering::Relaxed) } == 0 {
+    if unsafe {
+        HeapMeta::abandoned_count_cell(heap, bin).load(core::sync::atomic::Ordering::Relaxed)
+    } == 0
+    {
         return None;
     }
 
@@ -1020,8 +1023,7 @@ unsafe fn mi_arenas_page_try_find_abandoned(
             crate::internal::mi_assert_internal!(mi_page_is_owned(page_raw));
             crate::internal::mi_assert_internal!(mi_page_is_abandoned(page_raw));
             crate::internal::mi_assert_internal!(mi_heap_has_page(heap_ptr, arena, page));
-            (*heap)
-                .abandoned_count_cell(bin)
+            HeapMeta::abandoned_count_cell(heap, bin)
                 .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
             (*theap).stats.pages_reclaim_on_alloc.increase(1);
             (*theap).stats.pages_abandoned.decrease(1);
@@ -1097,7 +1099,7 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
     let heap = unsafe { _mi_theap_heap(theap) };
     // SAFETY: the caller keeps the current thread heap's initialized TLD
     // association live and stable throughout the allocation attempt.
-    let tld = unsafe { (*theap).tld_local() };
+    let tld = unsafe { ThreadHeap::tld_local(theap) };
     // SAFETY: the live TLD keeps its initialized NUMA policy readable.
     let numa_node = crate::types::NumaNode::new(unsafe { (*tld).numa_node });
 
@@ -1380,7 +1382,7 @@ unsafe fn mi_arenas_page_alloc_fresh(
     // location. The checked layout values initialize its coupled reserved,
     // start, block-size, commit, MemId, and zero-state fields before registration.
     unsafe {
-        (*page).set_reserved_count(crate::types::ReservedBlockCount::new(reserved as u16));
+        Page::set_reserved_count(page, crate::types::ReservedBlockCount::new(reserved as u16));
         (*page).start = slice_start.add(block_start);
         (*page).block_size = block_size_raw;
         crate::allocator::page::mi_page_set_slice_committed(
@@ -1581,7 +1583,7 @@ unsafe fn mi_arenas_page_singleton_alloc(
     let page = page_uninit.ptr().as_ptr();
     // SAFETY: the registered uninitialized singleton keeps its reserved-count
     // metadata live and readable until consuming initialization or cleanup.
-    crate::internal::mi_assert_internal!(unsafe { (*page).reserved_count().get() == 1 });
+    crate::internal::mi_assert_internal!(unsafe { Page::reserved_count(page).get() == 1 });
     // SAFETY: the singleton-allocation contract keeps the current thread heap
     // and returned registered page stable through consuming init-or-cleanup.
     unsafe { mi_arenas_page_finish_fresh(owner, page_uninit) }.map(ArenaPageAllocation::Active)

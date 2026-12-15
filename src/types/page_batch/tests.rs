@@ -690,7 +690,7 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
             };
             fixture.page().thread_id_cell().store_owner(page_owner);
             let owner_bits = fixture.page().thread_id_cell().load().owner_bits();
-            (*fixture.page_storage).thread_free_cell().store_relaxed(
+            Page::thread_free_cell(fixture.page_storage).store_relaxed(
                 crate::types::ThreadFreeWord::from_parts(
                     None,
                     crate::types::ThreadFreeOwner::Owned,

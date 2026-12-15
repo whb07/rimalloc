@@ -74,7 +74,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
     crate::allocator::threadlocal::_mi_thread_locals_thread_done();
 
     let default_theap = default_theap.ptr().as_ptr();
-    let tld = unsafe { (*default_theap).tld_local() };
+    let tld = unsafe { ThreadHeap::tld_local(default_theap) };
     let heap = mi_heap_main();
     if !heap.is_null() {
         unsafe { (*heap).stats.threads.decrease(1) };

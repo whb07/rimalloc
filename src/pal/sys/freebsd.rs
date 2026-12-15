@@ -127,7 +127,7 @@ unsafe extern "C" {
         uaddr2: *mut c_void,
     ) -> c_int;
 
-    pub(crate) static environ: *mut *mut c_char;
+    pub(crate) static environ: crate::internal::atomic::SyncCell<*mut *mut c_char>;
 }
 
 /// The calling thread's `errno` slot.
@@ -140,8 +140,10 @@ pub(crate) fn errno_location() -> *mut c_int {
 /// The process environment block.
 #[inline]
 pub(crate) fn environ_block() -> *mut *mut c_char {
-    // SAFETY: reads the C library's `environ` pointer by value.
-    unsafe { environ }
+    // SAFETY: reads the C library's `environ` pointer through an interior-mutable
+    // `UnsafeCell` wrapper so concurrent C `setenv`/`putenv` updates cannot
+    // violate Rust's immutability assumptions on `Freeze` statics.
+    unsafe { environ.as_ptr().read() }
 }
 
 /// Sleeps while `*uaddr == expected`. May return early. `errno` is left as it

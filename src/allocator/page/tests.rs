@@ -187,7 +187,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         let normal_raw = normal_page.as_mut_ptr();
         (*normal_raw).theap = theap_raw;
         (*normal_raw).block_size = block_size.get();
-        (*normal_raw).thread_id_cell().store_raw(
+        Page::thread_id_cell(normal_raw).store_raw(
             crate::types::PageThreadId::from_parts(
                 crate::types::PageOwnerId::Thread(thread_id),
                 crate::types::PageFlags::new(0).expect("zero page flags"),
@@ -220,7 +220,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         (*huge_raw).theap = theap_raw;
         (*huge_raw).reserved = 1;
         (*huge_raw).block_size = huge_block_size.get();
-        (*huge_raw).thread_id_cell().store_raw(
+        Page::thread_id_cell(huge_raw).store_raw(
             crate::types::PageThreadId::from_parts(
                 crate::types::PageOwnerId::Thread(thread_id),
                 crate::types::PageFlags::new(0).expect("zero page flags"),
@@ -248,7 +248,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         (*full_raw).theap = theap_raw;
         (*full_raw).reserved = 1;
         (*full_raw).block_size = huge_block_size.get();
-        (*full_raw).thread_id_cell().store_raw(
+        Page::thread_id_cell(full_raw).store_raw(
             crate::types::PageThreadId::from_parts(
                 crate::types::PageOwnerId::Thread(thread_id),
                 crate::types::PageFlags::IN_FULL_QUEUE,

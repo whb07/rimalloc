@@ -253,7 +253,8 @@ unsafe fn mi_theap_malloc_small_zero_typed(
         unsafe {
             let tid = _mi_thread_id();
             crate::internal::mi_assert!(
-                (*(*theap).tld_local()).thread_id == 0 || (*(*theap).tld_local()).thread_id == tid
+                (*ThreadHeap::tld_local(theap)).thread_id == 0
+                    || (*ThreadHeap::tld_local(theap)).thread_id == tid
             );
         }
     }
@@ -342,8 +343,8 @@ unsafe fn mi_theap_malloc_generic(
     // by the thread-id query only when both stored-owner comparisons require it.
     unsafe {
         crate::internal::mi_assert!(
-            (*(*raw_theap).tld_local()).thread_id == 0
-                || (*(*raw_theap).tld_local()).thread_id == _mi_thread_id()
+            (*ThreadHeap::tld_local(raw_theap)).thread_id == 0
+                || (*ThreadHeap::tld_local(raw_theap)).thread_id == _mi_thread_id()
         );
     }
 

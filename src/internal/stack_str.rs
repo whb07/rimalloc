@@ -42,14 +42,18 @@ impl<const N: usize> StackStr<N> {
 
 impl<const N: usize> fmt::Write for StackStr<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let remaining = N.saturating_sub(self.len);
-        if remaining == 0 {
+        if s.is_empty() {
             return Ok(());
         }
+        let remaining = N.saturating_sub(self.len);
         let n = s.floor_char_boundary(remaining.min(s.len()));
         self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
-        Ok(())
+        if n < s.len() {
+            Err(fmt::Error)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -71,5 +75,9 @@ mod tests {
         assert_eq!(utf8.as_str(), "a€");
         let utf8_trunc = StackStr::<3>::format(format_args!("a€b"));
         assert_eq!(utf8_trunc.as_str(), "a");
+        // Separate format segments after a truncated multibyte char must stop
+        // rather than silently dropping the middle character and appending "b".
+        let utf8_split = StackStr::<3>::format(format_args!("a{}b", "€"));
+        assert_eq!(utf8_split.as_str(), "a");
     }
 }

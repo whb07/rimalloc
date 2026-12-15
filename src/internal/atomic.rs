@@ -71,7 +71,10 @@ impl AllocLock {
             crate::pal::thread_yield();
         }
         self.lock.lock();
-        AllocLockGuard { lock: self }
+        AllocLockGuard {
+            lock: self,
+            _not_send: core::marker::PhantomData,
+        }
     }
 
     #[inline]
@@ -80,7 +83,10 @@ impl AllocLock {
             return None;
         }
         if self.lock.try_lock() {
-            Some(AllocLockGuard { lock: self })
+            Some(AllocLockGuard {
+                lock: self,
+                _not_send: core::marker::PhantomData,
+            })
         } else {
             fork_gate_exit();
             None
@@ -95,8 +101,12 @@ impl Default for AllocLock {
 }
 
 /// RAII guard holding an [`AllocLock`] and a fork-gate entry until dropped.
+///
+/// `!Send + !Sync` so locks cannot be unlocked on a thread other than the one
+/// that acquired them.
 pub(crate) struct AllocLockGuard<'a> {
     lock: &'a AllocLock,
+    _not_send: core::marker::PhantomData<*const ()>,
 }
 
 impl Drop for AllocLockGuard<'_> {

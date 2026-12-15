@@ -62,19 +62,23 @@ mod c_fast_aliases {
 
     #[cold]
     #[inline(never)]
+    fn oom_null() -> *mut c_void {
+        crate::pal::set_errno(crate::pal::ENOMEM);
+        core::ptr::null_mut()
+    }
+
+    #[inline(never)]
     unsafe extern "C" fn mi_malloc_generic_c_slow(
         theap: *mut crate::types::ThreadHeap,
         size: usize,
         zero_huge_alignment: usize,
     ) -> *mut c_void {
-        let p = unsafe {
+        match unsafe {
             crate::allocator::page::_mi_malloc_generic(theap, size, zero_huge_alignment)
-                .map_or(core::ptr::null_mut(), crate::types::AllocatedBlock::as_c_void)
-        };
-        if p.is_null() {
-            crate::pal::set_errno(crate::pal::ENOMEM);
+        } {
+            Some(block) => block.as_c_void(),
+            None => oom_null(),
         }
-        p
     }
 
     core::arch::global_asm!(

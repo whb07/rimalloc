@@ -321,17 +321,17 @@ impl PagePtr {
     /// for `'a`.
     #[inline(always)]
     pub(crate) unsafe fn thread_id_cell<'a>(self) -> &'a AtomicPageThreadId {
-        // SAFETY: the caller keeps the page allocation live for `'a`.
-        unsafe { (*self.as_ptr()).thread_id_cell() }
+        // SAFETY: projects directly to the owner word without creating `&Page`.
+        unsafe { Page::thread_id_cell(self.as_ptr()) }
     }
 
     /// # Safety
-    /// The page pointer and `xthread_free` field must remain live and
+    /// The page pointer and remote-free field must remain live and
     /// initialized for `'a`.
     #[inline(always)]
     pub(crate) unsafe fn thread_free_cell<'a>(self) -> &'a AtomicThreadFree {
-        // SAFETY: the caller keeps the page allocation live for `'a`.
-        unsafe { (*self.as_ptr()).thread_free_cell() }
+        // SAFETY: projects directly to the remote-free word without creating `&Page`.
+        unsafe { Page::thread_free_cell(self.as_ptr()) }
     }
 
     /// # Safety
@@ -435,9 +435,7 @@ impl BlockPtr {
     #[inline(always)]
     pub(crate) unsafe fn next(self, page: PagePtr) -> Option<BlockPtr> {
         let keys = unsafe { page.keys() };
-        BlockPtr::new(unsafe {
-            mi_block_nextx(page.as_ptr().cast(), self.as_ptr(), keys.as_raw())
-        })
+        BlockPtr::new(unsafe { mi_block_nextx(page.as_ptr(), self.as_ptr(), keys.as_raw()) })
     }
 
     /// # Safety

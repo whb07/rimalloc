@@ -1154,7 +1154,10 @@ pub(crate) unsafe fn _mi_os_alloc_aligned_at_offset(
         .align_up(offset)
         .and_then(|aligned| aligned.checked_sub(offset))?;
     let oversize = size.checked_add(extra).filter(|total| *total < usize::MAX)?;
-    let alloc = unsafe { _mi_os_alloc_aligned(oversize, alignment.get(), commit, allow_large) }?;
+    let _ = allow_large;
+    // Do not request pinned large OS pages when `offset > 0`: a sub-hugepage
+    // leading `extra` prefix cannot be partially decommitted from a pinned mapping.
+    let alloc = unsafe { _mi_os_alloc_aligned(oversize, alignment.get(), commit, false) }?;
     let start = alloc.as_ptr();
 
     let p = unsafe { start.cast::<u8>().add(extra) }.cast::<c_void>();

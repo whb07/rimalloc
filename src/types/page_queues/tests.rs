@@ -35,8 +35,7 @@ fn with_page_in_queue_with_page_block_size(
     let queue_raw = queue.as_mut_ptr();
     unsafe {
         (*page_raw).block_size = page_block_size;
-        (*page_raw)
-            .thread_id_cell()
+        Page::thread_id_cell(page_raw)
             .store_raw(fixture_page_thread_id(PageFlags::new(0).unwrap()));
         (*queue_raw).block_size = queue_block_size;
         if linked {
@@ -170,8 +169,7 @@ fn queued_full_page_requires_page_linked_in_full_queue() {
         let theap_raw = theap.as_mut_ptr();
         let queue_raw = ptr::addr_of_mut!((*theap_raw).pages[MI_BIN_FULL]);
         (*page_raw).theap = theap_raw;
-        (*page_raw)
-            .thread_id_cell()
+        Page::thread_id_cell(page_raw)
             .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
         (*queue_raw).block_size = full_size;
         (*queue_raw).first = page_raw;
@@ -188,8 +186,7 @@ fn queued_full_page_requires_page_linked_in_full_queue() {
 
     with_page_in_queue(full_size, true, |page, queue| {
         unsafe {
-            (*page.as_ptr())
-                .thread_id_cell()
+            Page::thread_id_cell(page.as_ptr())
                 .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
         }
         let full_page = unsafe { crate::types::FullPage::new_unchecked(page) };
@@ -206,8 +203,7 @@ fn queued_full_page_requires_page_linked_in_full_queue() {
         // SAFETY: the fixture's owner bits remain intact while adding the full
         // flag required by a valid FullPage witness linked in `linked_queue`.
         unsafe {
-            (*page.as_ptr())
-                .thread_id_cell()
+            Page::thread_id_cell(page.as_ptr())
                 .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
         }
         with_queue(full_size, |other_queue| {

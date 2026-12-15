@@ -192,7 +192,7 @@ pub(crate) unsafe fn mi_page_heap(page: *const Page) -> *mut HeapMeta {
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
 pub(crate) unsafe fn mi_page_is_singleton(page: *const Page) -> bool {
-    unsafe { (*page).reserved_count().get() == 1 }
+    unsafe { Page::reserved_count(page).get() == 1 }
 }
 
 #[inline]
@@ -206,7 +206,7 @@ pub(crate) unsafe fn mi_page_usable_block_size(page: *const Page) -> UsableSize 
 pub(crate) unsafe fn mi_page_all_free(page: *const Page) -> bool {
     unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
-        (*page).used_count().get() == 0
+        Page::used_count(page).get() == 0
     }
 }
 
@@ -226,8 +226,8 @@ pub(crate) unsafe fn mi_page_immediate_available(page: *const Page) -> bool {
 pub(crate) unsafe fn mi_page_is_expandable(page: *const Page) -> bool {
     unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
-        let capacity = (*page).capacity_count();
-        let reserved = (*page).reserved_count();
+        let capacity = Page::capacity_count(page);
+        let reserved = Page::reserved_count(page);
         crate::internal::mi_assert_internal!(capacity.get() <= reserved.get());
         capacity.get() < reserved.get()
     }
@@ -238,7 +238,7 @@ pub(crate) unsafe fn mi_page_is_expandable(page: *const Page) -> bool {
 #[inline]
 pub(crate) unsafe fn mi_page_is_full(page: *const Page) -> bool {
     unsafe {
-        let full = (*page).reserved_count().get() == (*page).used_count().get();
+        let full = Page::reserved_count(page).get() == Page::used_count(page).get();
         let page_ptr = PagePtr::new_unchecked(page.cast_mut());
         crate::internal::mi_assert_internal!(!full || page_ptr.free().is_empty());
         full
@@ -253,7 +253,7 @@ pub(crate) unsafe fn mi_page_is_mostly_used(page: *const Page) -> bool {
     if page.is_null() {
         return true;
     }
-    let (reserved, used) = unsafe { ((*page).reserved_count(), (*page).used_count()) };
+    let (reserved, used) = unsafe { (Page::reserved_count(page), Page::used_count(page)) };
     let frac = reserved.get() / 8u16;
     reserved.get() - used.get() <= frac
 }

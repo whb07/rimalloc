@@ -583,7 +583,7 @@ fn os_free_backing_range_rejects_checked_arithmetic_overflow() {
 /// Property regression: in `--features secure`, `_mi_os_secure_guard_page_set_at`
 /// must make unpinned OS-backed guard pages inaccessible (not silently no-op)
 /// and must leave pinned ranges untouched.
-#[cfg(all(feature = "secure", unix, not(miri)))]
+#[cfg(all(feature = "secure", unix, mi_os_process))]
 #[test]
 fn prop_secure_guard_page_set_and_reset_fallback() {
     use rand::rngs::StdRng;

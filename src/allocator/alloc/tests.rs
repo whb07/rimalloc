@@ -31,7 +31,7 @@ fn sentinel_state(theap: *const ThreadHeap) -> [usize; 6] {
     // SAFETY: the sentinels are statics that live for the whole process.
     unsafe {
         [
-            (*theap).heap_acquire() as usize,
+            ThreadHeap::heap_acquire(theap) as usize,
             (*theap).heartbeat as usize,
             (*theap).generic_count as usize,
             (*theap).page_count,
@@ -388,4 +388,92 @@ fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
         prev,
     );
     result.unwrap();
+}
+
+#[cfg(all(feature = "guarded", unix, not(miri)))]
+#[test]
+fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
+    let _guard = GUARDED_OPTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_rate = crate::allocator::options::option_get(
+        crate::allocator::options::OptionId::GuardedSampleRate,
+    );
+    let prev_min =
+        crate::allocator::options::option_get(crate::allocator::options::OptionId::GuardedMin);
+    let prev_max =
+        crate::allocator::options::option_get(crate::allocator::options::OptionId::GuardedMax);
+
+    let empty_before = sentinel_state(empty());
+
+    // Case 1: requested size (4100) is below `GuardedMin` (4150), while the
+    // internal over-allocation (`4100 + 64 - 1 = 4163`) is inside the guarded
+    // range. Even on an uninitialized thread heap, inner guarded sampling must
+    // be suspended so the returned block is writable for its full 4100 bytes.
+    crate::allocator::options::option_set(
+        crate::allocator::options::OptionId::GuardedMin,
+        4150,
+    );
+    crate::allocator::options::option_set(
+        crate::allocator::options::OptionId::GuardedMax,
+        131_072,
+    );
+    crate::allocator::options::option_set(
+        crate::allocator::options::OptionId::GuardedSampleRate,
+        1,
+    );
+    let overalloc_failure = first_alloc_on_fresh_thread(
+        |_| unsafe {
+            let p = crate::allocator::aligned::mi_malloc_aligned(4100, 64);
+            if !p.is_null() && (p as usize).is_multiple_of(64) {
+                ptr::write_bytes(p.cast::<u8>(), 0x5a, 4100);
+                p
+            } else {
+                if !p.is_null() {
+                    mi_free(p);
+                }
+                ptr::null_mut()
+            }
+        },
+        false,
+    );
+
+    // Case 2: requested size (64) is inside `[GuardedMin, GuardedMax]` with
+    // sample rate 1; the first aligned allocation on a fresh thread must
+    // initialize its thread heap before sampling so it receives a guarded block.
+    crate::allocator::options::option_set(crate::allocator::options::OptionId::GuardedMin, 1);
+    let sampled_failure = first_alloc_on_fresh_thread(
+        |_| unsafe {
+            let p = crate::allocator::aligned::mi_malloc_aligned(64, 32);
+            if !p.is_null()
+                && (p as usize).is_multiple_of(32)
+                && crate::allocator::page::mi_page_has_interior_pointers(
+                    crate::allocator::page_map::_mi_ptr_page(p),
+                )
+            {
+                p
+            } else {
+                if !p.is_null() {
+                    mi_free(p);
+                }
+                ptr::null_mut()
+            }
+        },
+        false,
+    );
+
+    crate::allocator::options::option_set(
+        crate::allocator::options::OptionId::GuardedSampleRate,
+        prev_rate,
+    );
+    crate::allocator::options::option_set(
+        crate::allocator::options::OptionId::GuardedMax,
+        prev_max,
+    );
+    crate::allocator::options::option_set(
+        crate::allocator::options::OptionId::GuardedMin,
+        prev_min,
+    );
+
+    assert_eq!(overalloc_failure, None);
+    assert_eq!(sampled_failure, None);
+    assert_eq!(sentinel_state(empty()), empty_before);
 }

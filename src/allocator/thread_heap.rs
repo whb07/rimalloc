@@ -23,7 +23,7 @@ use crate::pal::memcpy_fast;
 /// `theap` must point to initialized thread-heap metadata.
 #[inline]
 pub(crate) unsafe fn _mi_theap_heap(theap: *const ThreadHeap) -> *mut HeapMeta {
-    unsafe { (*theap).heap_acquire() }
+    unsafe { ThreadHeap::heap_acquire(theap) }
 }
 
 /// # Safety
@@ -312,7 +312,7 @@ unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: CollectMode
     // SAFETY: the local/exclusive lifecycle epoch permits heartbeat advancement
     // followed by retired-page collection.
     unsafe {
-        (*theap_raw).advance_heartbeat();
+        ThreadHeap::advance_heartbeat(theap_raw);
         _mi_theap_collect_retired(theap_raw, force);
     }
 
@@ -340,7 +340,7 @@ unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: CollectMode
         VisitScope::Partial
     };
     unsafe {
-        _mi_arenas_collect(purge_mode, visit_scope, (*theap_raw).tld_local());
+        _mi_arenas_collect(purge_mode, visit_scope, ThreadHeap::tld_local(theap_raw));
         mi_theap_merge_stats_typed(theap_ptr);
     }
 }
@@ -471,17 +471,17 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
     }
 
     // SAFETY: the caller owns TLD-list publication, and `theap` has initialized
-    // clear template links. Preserve publication before random-state setup and
-    // use the returned former head only while both metadata objects stay live.
-    let tld_theaps_head = unsafe { lists::push_tld_front(tld, theap) };
+    // clear template links. Splitting the former head's RNG under `tld.theaps_lock`
+    // prevents a concurrent `mi_heap_destroy` from freeing that head before the split.
+    let nonce = unsafe { ptr::addr_of!((*theap_raw).random) }.addr() as u64;
+    let split_random = unsafe { lists::push_tld_front_and_split_random(tld, theap, nonce) };
 
     // SAFETY: after TLD publication the caller still excludes concurrent use.
-    // The old head, if any, and subprocess/configuration state stay live while
-    // random, cookie, guarded state, and stats are initialized in exact order.
+    // Subprocess/configuration state stay live while random, cookie, guarded
+    // state, and stats are initialized in exact order.
     unsafe {
-        if let Some(tld_theaps_head) = tld_theaps_head {
-            let nonce = ptr::addr_of!((*theap_raw).random).addr() as u64;
-            (*theap_raw).random = (*tld_theaps_head.as_ptr()).random.split(nonce);
+        if let Some(random) = split_random {
+            (*theap_raw).random = random;
         } else if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
             (*theap_raw).random.init();
         } else {
@@ -838,7 +838,7 @@ unsafe fn _mi_theap_free_typed(theap: ThreadHeapPtr, caller_lock: DetachLockPoli
         // `page->theap` and linking non-arena pages onto `os_abandoned_pages`
         // under pre-claimed `thread_free` ownership) without touching foreign
         // `tld` state or running OS purges under `theaps_lock`.
-        let current_heap = unsafe { (*theap).heap_acquire() };
+        let current_heap = unsafe { ThreadHeap::heap_acquire(theap) };
         if !current_heap.is_null() && unsafe { (*theap).page_count > 0 } {
             unsafe {
                 let heap_ptr = HeapPtr::new_unchecked(current_heap);
@@ -988,11 +988,11 @@ mod tests {
             for page in [first_raw, second_raw] {
                 (*page).theap = theap_raw;
                 (*page).block_size = block_size.get();
-                (*page).thread_id_cell().store_raw(active_owner);
+                Page::thread_id_cell(page).store_raw(active_owner);
             }
             (*full_raw).theap = theap_raw;
             (*full_raw).block_size = block_size.get();
-            (*full_raw).thread_id_cell().store_raw(full_owner);
+            Page::thread_id_cell(full_raw).store_raw(full_owner);
 
             let first = PagePtr::new_unchecked(first_raw);
             let second = PagePtr::new_unchecked(second_raw);

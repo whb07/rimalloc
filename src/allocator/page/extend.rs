@@ -327,7 +327,7 @@ unsafe fn mi_page_extend_free_typed(
         // publication is confined to its atomic protocol.
         unsafe {
             mi_page_free_list_extend_typed(page_ptr, block_range);
-            (*page).add_capacity(extend as u16);
+            Page::add_capacity(page, extend as u16);
         }
     } else {
         // SAFETY: this coherent secure-builder-and-capacity publication epoch has the same page and
@@ -335,7 +335,7 @@ unsafe fn mi_page_extend_free_typed(
         // heap's live random state through randomized link construction and capacity publication.
         unsafe {
             mi_page_free_list_extend_secure_typed(theap_local, page_ptr, block_range);
-            (*page).add_capacity(extend as u16);
+            Page::add_capacity(page, extend as u16);
         }
     }
     if MI_STAT {

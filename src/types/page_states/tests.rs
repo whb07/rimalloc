@@ -37,6 +37,7 @@ fn active_available_and_pop_free_block_update_page_state() {
     let mut block = Block::default();
     unsafe {
         let raw = page.as_mut_ptr();
+        ptr::addr_of_mut!((*raw).start).write(ptr::addr_of_mut!(block).cast());
         ptr::addr_of_mut!((*raw).free).write(ptr::addr_of_mut!(block));
         ptr::addr_of_mut!((*raw).used).write(0);
         #[cfg(any(
@@ -70,6 +71,7 @@ fn owner_push_free_block_updates_free_list_zero_flag_and_used_count() {
     let mut block = Block::default();
     unsafe {
         let raw = page.as_mut_ptr();
+        ptr::addr_of_mut!((*raw).start).write(ptr::addr_of_mut!(block).cast());
         ptr::addr_of_mut!((*raw).free).write(ptr::null_mut());
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
         ptr::addr_of_mut!((*raw).used).write(1);

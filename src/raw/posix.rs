@@ -28,7 +28,8 @@ pub unsafe extern "C" fn mi_posix_memalign(
     if !alignment.is_power_of_two() {
         return EINVAL;
     }
-    match unsafe { try_malloc_aligned(size, alignment) } {
+    let saved_errno = crate::pal::get_errno();
+    let rc = match unsafe { try_malloc_aligned(size, alignment) } {
         Ok(q) => {
             let q = q.as_ptr().cast::<c_void>();
             crate::internal::mi_assert_internal!(_mi_is_aligned(q, alignment));
@@ -37,7 +38,9 @@ pub unsafe extern "C" fn mi_posix_memalign(
         }
         Err(AllocFailure::InvalidAlignment) => EINVAL,
         Err(AllocFailure::Overflow | AllocFailure::OutOfMemory) => ENOMEM,
-    }
+    };
+    crate::pal::set_errno(saved_errno);
+    rc
 }
 
 /// # Safety
@@ -131,5 +134,18 @@ mod tests {
         );
         assert_eq!(crate::pal::get_errno(), expected_37);
         assert_eq!(fail_out, sentinel);
+
+        // Also verify an OS-level OOM (past layout validation, reaching `mmap`)
+        // leaves `errno` untouched.
+        if cfg!(not(miri)) {
+            let mut oom_out = sentinel;
+            crate::pal::set_errno(37);
+            assert_eq!(
+                unsafe { mi_posix_memalign(&mut oom_out, 64, 1usize << 50) },
+                ENOMEM
+            );
+            assert_eq!(crate::pal::get_errno(), expected_37);
+            assert_eq!(oom_out, sentinel);
+        }
     }
 }

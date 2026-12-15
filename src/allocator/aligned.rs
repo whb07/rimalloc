@@ -1,4 +1,4 @@
-//! Mechanical translation of `src/alloc-aligned.c`.
+//! Aligned allocation and reallocation algorithms.
 
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -23,11 +23,9 @@ use crate::types::{
 };
 use crate::types::{DiagnosticError, HeapPtr};
 
-pub(crate) mod thread_heap;
+mod thread_heap;
 
-pub(crate) use thread_heap::{
-    mi_theap_malloc_zero_aligned_at, mi_theap_malloc_zero_aligned_at_req,
-};
+use thread_heap::{mi_theap_malloc_zero_aligned_at, mi_theap_malloc_zero_aligned_at_req};
 
 /// # Safety
 /// `theap` must be the current thread's default thread heap (or its empty
@@ -412,14 +410,8 @@ unsafe fn theap_realloc_aligned_at(
             crate::allocator::alloc::theap_realloc_layout(theap, p, layout, in_place_grow)
         };
     }
-    let alignment_typed = crate::types::Alignment::new(alignment)?;
-    let layout = crate::types::LayoutRequest::aligned_at(
-        newsize,
-        alignment_typed.get(),
-        offset,
-        crate::types::Zeroed::from_bool(zero),
-    )
-    .ok()?;
+    let (layout, alignment_typed, offset) =
+        aligned_layout_or_report(newsize, alignment, offset, zero)?;
     let old = match unsafe { crate::allocator::alloc::mi_realloc_old_from_ptr(p) } {
         crate::allocator::alloc::ReallocTarget::Fresh => {
             let theap = unsafe { raw_theap_to_local(theap) };
@@ -465,6 +457,9 @@ unsafe fn theap_realloc_aligned_at(
     if layout.zeroed() == crate::types::Zeroed::Yes {
         // SAFETY: `block` was just allocated unzeroed and its page is untouched since.
         unsafe { crate::allocator::alloc::mi_realloc_zero_rest(block, copysize) };
+    } else if newsize == 0 {
+        // SAFETY: zero-size requests allocate at least `MIN_ZERO_SIZE` writable bytes.
+        unsafe { *block.as_ptr() = 0 };
     }
     unsafe {
         crate::allocator::tracking::mi_track_mem_defined(p, copysize);
@@ -580,7 +575,7 @@ pub unsafe fn mi_realloc_aligned(p: *mut c_void, newsize: usize, alignment: usiz
 
 /// # Safety
 /// Returned memory must be released through this allocator.
-#[cfg(mi_export_msvc_aliases)]
+#[cfg(any(all(test, not(miri)), mi_export_msvc_aliases))]
 pub(crate) unsafe fn mi_malloc_aligned_at(
     size: usize,
     alignment: usize,

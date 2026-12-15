@@ -174,7 +174,6 @@ impl RandomCtx {
 }
 
 #[inline]
-#[allow(clippy::many_single_char_names)]
 fn qround(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     x[a] = x[a].wrapping_add(x[b]);
     x[d] = (x[d] ^ x[a]).rotate_left(16);

@@ -30,32 +30,6 @@ pub(crate) unsafe fn memset_fast(dst: *mut u8, val: u8, n: usize) {
     }
 }
 
-/// The element `index` of the array whose address is stored `TABLE_OFFSET`
-/// bytes into `base`, or, if that address is null, the address `index <<
-/// SHIFT` bytes into `base` itself. Elements are `ELEMENT_SIZE` bytes.
-///
-/// # Safety
-/// `base + TABLE_OFFSET` must hold a readable pointer, and the selected
-/// address must lie in the allocation it is derived from.
-#[inline(always)]
-pub(crate) unsafe fn table_or_inline_element<
-    const TABLE_OFFSET: usize,
-    const ELEMENT_SIZE: usize,
-    const SHIFT: u32,
->(
-    base: *mut u8,
-    index: usize,
-) -> *mut u8 {
-    unsafe {
-        let table = base.add(TABLE_OFFSET).cast::<*mut u8>().read();
-        if table.is_null() {
-            base.add(index << SHIFT)
-        } else {
-            table.add(index * ELEMENT_SIZE)
-        }
-    }
-}
-
 /// The address of a `static`, as a `*mut u8`.
 macro_rules! static_addr {
     ($static:path) => {

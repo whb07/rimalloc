@@ -616,7 +616,6 @@ impl BitChunk {
     }
 
     #[inline(never)]
-    #[allow(clippy::many_single_char_names)]
     fn try_find_and_clear_in_chunk(&self, n: usize) -> ChunkFindClear {
         if n == 0 || n > BCHUNK_BITS {
             return ChunkFindClear::NotFound { rolled_back: false };
@@ -944,23 +943,33 @@ impl BitmapRef<'_> {
     }
 
     #[inline]
-    fn for_each_nonempty_field(
+    fn for_each_nonempty_chunk(
         &self,
-        mut f: impl FnMut(usize, &AtomicUsize) -> ControlFlow<()>,
+        mut f: impl FnMut(usize, &BitChunk) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let chunkmap_words = self.chunk_count().div_ceil(BFIELD_BITS);
         for i in 0..chunkmap_words {
             let cmap_entry = self.chunkmap.bfields[i].load(Ordering::Relaxed);
             for cmap_idx in SetBits::new(cmap_entry) {
                 let chunk_idx = (i * BFIELD_BITS) + cmap_idx;
-                let chunk = &self.chunks[chunk_idx];
-                for (j, field) in chunk.bfields.iter().enumerate() {
-                    let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
-                    f(base_idx, field)?;
-                }
+                f(chunk_idx, &self.chunks[chunk_idx])?;
             }
         }
         ControlFlow::Continue(())
+    }
+
+    #[inline]
+    fn for_each_nonempty_field(
+        &self,
+        mut f: impl FnMut(usize, &AtomicUsize) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.for_each_nonempty_chunk(|chunk_idx, chunk| {
+            for (j, field) in chunk.bfields.iter().enumerate() {
+                let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
+                f(base_idx, field)?;
+            }
+            ControlFlow::Continue(())
+        })
     }
 
     /// Visits every currently set bit index in ascending order.
@@ -982,29 +991,33 @@ impl BitmapRef<'_> {
         &self,
         mut visit: impl FnMut(usize, usize) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.for_each_nonempty_field(|base_idx, field| {
-            if field.load(Ordering::Relaxed) == 0 {
-                return ControlFlow::Continue(());
-            }
-            let mut b = field.swap(0, Ordering::Relaxed);
-            let mut rngcount = 0usize;
-            let bpopcount = b.count_ones() as usize;
-            while let Some(bidx) = least_bit(b) {
-                let rng = (!(b >> bidx)).trailing_zeros() as usize;
-                rngcount += rng;
-                let idx = base_idx + bidx;
-                crate::internal::mi_debug_assert!((1..=BFIELD_BITS).contains(&rng));
-                crate::internal::mi_debug_assert!((idx % BFIELD_BITS) + rng <= BFIELD_BITS);
-                crate::internal::mi_debug_assert!(idx / BCHUNK_BITS < self.chunk_count());
-                if visit(idx, rng).is_break() {
-                    if b != 0 {
-                        field.fetch_or(b, Ordering::Relaxed);
-                    }
-                    return ControlFlow::Break(());
+        self.for_each_nonempty_chunk(|chunk_idx, chunk| {
+            for (j, field) in chunk.bfields.iter().enumerate() {
+                if field.load(Ordering::Relaxed) == 0 {
+                    continue;
                 }
-                b &= !field_mask(rng, bidx);
+                let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
+                let mut b = field.swap(0, Ordering::Relaxed);
+                let mut rngcount = 0usize;
+                let bpopcount = b.count_ones() as usize;
+                while let Some(bidx) = least_bit(b) {
+                    let rng = (!(b >> bidx)).trailing_zeros() as usize;
+                    rngcount += rng;
+                    let idx = base_idx + bidx;
+                    crate::internal::mi_debug_assert!((1..=BFIELD_BITS).contains(&rng));
+                    crate::internal::mi_debug_assert!((idx % BFIELD_BITS) + rng <= BFIELD_BITS);
+                    crate::internal::mi_debug_assert!(idx / BCHUNK_BITS < self.chunk_count());
+                    b &= !field_mask(rng, bidx);
+                    if visit(idx, rng).is_break() {
+                        if b != 0 {
+                            field.fetch_or(b, Ordering::Relaxed);
+                        }
+                        return ControlFlow::Break(());
+                    }
+                }
+                crate::internal::mi_debug_assert!(rngcount == bpopcount);
             }
-            crate::internal::mi_debug_assert!(rngcount == bpopcount);
+            self.try_mark_chunk_empty(chunk_idx);
             ControlFlow::Continue(())
         })
     }
@@ -1020,41 +1033,49 @@ impl BitmapRef<'_> {
             return self.drain_set_ranges(visit);
         }
         let stride = min_slices.min(BFIELD_BITS);
-        self.for_each_nonempty_field(|base_idx, field| {
-            if field.load(Ordering::Relaxed) == 0 {
-                return ControlFlow::Continue(());
-            }
-            let b = field.swap(0, Ordering::Relaxed);
-            if b == 0 {
-                return ControlFlow::Continue(());
-            }
-            let mut skipped = 0usize;
-            for shift in (0..=BFIELD_BITS - stride).step_by(stride) {
-                let rngmask = field_mask(stride, shift);
-                if (b & rngmask) == rngmask {
-                    if visit(base_idx + shift, stride).is_break() {
-                        let notyet_visited = if shift + stride < BFIELD_BITS {
-                            b & (!0usize << (shift + stride))
-                        } else {
-                            0
-                        };
-                        crate::internal::mi_debug_assert!((notyet_visited & skipped) == 0);
-                        let restore = notyet_visited | skipped;
-                        if restore != 0 {
-                            field.fetch_or(restore, Ordering::Relaxed);
+        self.for_each_nonempty_chunk(|chunk_idx, chunk| {
+            let mut any_skipped = false;
+            for (j, field) in chunk.bfields.iter().enumerate() {
+                if field.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
+                let b = field.swap(0, Ordering::Relaxed);
+                if b == 0 {
+                    continue;
+                }
+                let mut skipped = 0usize;
+                for shift in (0..=BFIELD_BITS - stride).step_by(stride) {
+                    let rngmask = field_mask(stride, shift);
+                    if (b & rngmask) == rngmask {
+                        if visit(base_idx + shift, stride).is_break() {
+                            let notyet_visited = if shift + stride < BFIELD_BITS {
+                                b & (!0usize << (shift + stride))
+                            } else {
+                                0
+                            };
+                            crate::internal::mi_debug_assert!((notyet_visited & skipped) == 0);
+                            let restore = notyet_visited | skipped;
+                            if restore != 0 {
+                                field.fetch_or(restore, Ordering::Relaxed);
+                            }
+                            return ControlFlow::Break(());
                         }
-                        return ControlFlow::Break(());
+                    } else {
+                        skipped |= b & rngmask;
                     }
-                } else {
-                    skipped |= b & rngmask;
+                }
+                let covered = (BFIELD_BITS / stride) * stride;
+                if covered < BFIELD_BITS {
+                    skipped |= b & (!0usize << covered);
+                }
+                if skipped != 0 {
+                    any_skipped = true;
+                    field.fetch_or(skipped, Ordering::Relaxed);
                 }
             }
-            let covered = (BFIELD_BITS / stride) * stride;
-            if covered < BFIELD_BITS {
-                skipped |= b & (!0usize << covered);
-            }
-            if skipped != 0 {
-                field.fetch_or(skipped, Ordering::Relaxed);
+            if !any_skipped {
+                self.try_mark_chunk_empty(chunk_idx);
             }
             ControlFlow::Continue(())
         })
@@ -1308,7 +1329,7 @@ impl BinnedBitmapRef<'_> {
                 crate::internal::mi_debug_assert!(bit_idx + n <= self.max_bits());
                 return Some(bit_idx);
             }
-            chunk_idx += count + 1;
+            chunk_idx += if count == chunk_req { 1 } else { count + 1 };
         }
         None
     }
@@ -1584,6 +1605,43 @@ mod tests {
         unsafe {
             Bitmap::init_in_place(bitmap_ptr, 0);
             BinnedBitmap::init_in_place(bbitmap_ptr, 0);
+        }
+    }
+
+    #[test]
+    fn drain_ranges_restore_only_unvisited_bits_and_clear_empty_chunkmap() {
+        for min_slices in [1usize, 2] {
+            let storage = TestBitmap::<2>::zeroed();
+            let bitmap = storage.init(BCHUNK_BITS * 2);
+            // Set two disjoint aligned runs in chunk 0.
+            bitmap.set_range(0, 2);
+            bitmap.set_range(4, 2);
+            assert!(bitmap.chunkmap.all_in_state(0, 1, true));
+
+            let mut visited = std::vec::Vec::new();
+            let flow = bitmap.drain_aligned_ranges(min_slices, |idx, len| {
+                visited.push((idx, len));
+                ControlFlow::Break(())
+            });
+            assert!(flow.is_break());
+            assert_eq!(visited, std::vec![(0, 2)]);
+            // The already-visited range [0..2) must remain cleared; the unvisited
+            // range [4..6) must be restored for the next drain pass.
+            assert!(bitmap.all_clear(0, 2));
+            assert!(bitmap.all_set(4, 2));
+
+            let mut rest = std::vec::Vec::new();
+            let flow = bitmap.drain_aligned_ranges(min_slices, |idx, len| {
+                rest.push((idx, len));
+                ControlFlow::Continue(())
+            });
+            assert!(flow.is_continue());
+            assert_eq!(rest, std::vec![(4, 2)]);
+            assert!(bitmap.all_clear(0, BCHUNK_BITS));
+            assert!(
+                !bitmap.chunkmap.all_in_state(0, 1, true),
+                "draining chunk 0 empty (min_slices={min_slices}) must clear chunkmap bit"
+            );
         }
     }
 }

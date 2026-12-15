@@ -53,8 +53,16 @@ pub(crate) unsafe fn mi_realloc_zero_rest(block: AllocatedBlock, preserved: usiz
         (usable, page)
     };
     // A page whose free blocks are all zero hands out zero memory, except
-    // for the word that linked the block in the free list.
-    let rest = if unsafe { (*page).free_is_zero && !mi_block_debug_fills(page) } {
+    // for the word that linked the block in the free list — and guarded
+    // blocks when padding fills write `0xDE` into slack overlapping the user
+    // buffer before `mi_block_ptr_set_guarded` places `p`.
+    let rest = if unsafe {
+        (*page).free_is_zero
+            && !mi_block_debug_fills(page)
+            && !(crate::types::MI_PADDING_CHECK
+                && MI_GUARDED
+                && crate::allocator::page::mi_page_has_interior_pointers(page))
+    } {
         size_of::<Block>().min(usable).saturating_sub(preserved)
     } else {
         usable - preserved

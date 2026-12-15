@@ -16,9 +16,10 @@ use backend::Os;
 #[cfg(mi_os_process)]
 pub(crate) use contract::ProcessInfo;
 pub(crate) use contract::{
-    CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, Memory, OsAlloc, OsAllocRequest,
-    OsError, OsMemConfig, PageAccess, RawLock, Services, ThreadSlot, Threads, Tls,
+    CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, OsAlloc, OsAllocRequest, OsError,
+    OsMemConfig, PageAccess, RawLock, ThreadSlot,
 };
+use contract::{Memory, Services, Threads, Tls};
 
 /// Expands the items of the first arm whose predicate holds, like the unstable
 /// `core::cfg_select!`. Arms cannot overlap and the `_` arm catches the rest.
@@ -96,6 +97,9 @@ mod fmt_apple;
 #[path = "backend/freebsd.rs"]
 mod fmt_freebsd;
 #[cfg(any())]
+#[path = "arch/generic.rs"]
+mod fmt_generic;
+#[cfg(any())]
 #[path = "backend/hooks.rs"]
 mod fmt_hooks;
 #[cfg(any())]
@@ -104,6 +108,9 @@ mod fmt_linux;
 #[cfg(any())]
 #[path = "backend/windows.rs"]
 mod fmt_windows;
+#[cfg(any())]
+#[path = "arch/x86_64.rs"]
+mod fmt_x86_64;
 
 cfg_select! {
     // The x86-64 copy is written with SSE2, which kernel targets leave off.
@@ -119,7 +126,7 @@ cfg_select! {
 
 #[cfg(mi_c_malloc_fast)]
 pub(crate) use arch::CPU_STOSB_MAX;
-pub(crate) use arch::{cpu_init, memcpy_fast, memset_fast, static_addr, table_or_inline_element};
+pub(crate) use arch::{cpu_init, memcpy_fast, memset_fast, static_addr};
 
 /// Highest virtual address bits of a user-space pointer: x86-64 canonical
 /// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).
@@ -400,12 +407,6 @@ pub(crate) fn clock_now_ms() -> Option<i64> {
 #[inline(always)]
 pub(crate) fn clock_now() -> i64 {
     clock_now_ms().unwrap_or(0)
-}
-
-/// See [`Services::random_buf_ready`].
-#[inline(always)]
-pub(crate) fn random_buf_ready() -> bool {
-    <Os as Services>::random_buf_ready()
 }
 
 #[inline(always)]

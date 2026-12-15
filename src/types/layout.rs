@@ -109,6 +109,7 @@ pub(crate) struct LayoutRequest {
 }
 
 impl LayoutRequest {
+    #[inline(always)]
     fn from_parts(
         requested: RequestedSize,
         effective: EffectiveSize,
@@ -127,6 +128,7 @@ impl LayoutRequest {
         })
     }
 
+    #[inline(always)]
     pub(crate) fn malloc(size: usize) -> Result<Self, LayoutError> {
         let requested = RequestedSize::new(size);
         // Mimalloc normalizes zero-size C allocation requests to the minimum
@@ -138,6 +140,7 @@ impl LayoutRequest {
         Self::from_parts(requested, effective, None, Zeroed::No)
     }
 
+    #[inline(always)]
     pub(crate) fn zalloc(size: usize) -> Result<Self, LayoutError> {
         let mut req = Self::malloc(size)?;
         req.zeroed = Zeroed::Yes;
@@ -145,11 +148,13 @@ impl LayoutRequest {
     }
 
     /// The same request without zeroing.
+    #[inline(always)]
     pub(crate) fn unzeroed(mut self) -> Self {
         self.zeroed = Zeroed::No;
         self
     }
 
+    #[inline(always)]
     fn optional_alignment_from_raw(alignment: usize) -> Result<Option<Alignment>, LayoutError> {
         if alignment == 0 {
             return Ok(None);
@@ -159,6 +164,7 @@ impl LayoutRequest {
             .ok_or(LayoutError::AlignmentInvalid)
     }
 
+    #[inline]
     pub(crate) fn aligned_at(
         size: usize,
         alignment: usize,
@@ -183,6 +189,7 @@ impl LayoutRequest {
     /// # Safety
     /// `padded` must be the result of adding `MI_PADDING_SIZE` to the logical
     /// requested size for this allocation path.
+    #[inline(always)]
     pub(crate) unsafe fn from_padded_unchecked(padded: PaddedSize, zeroed: Zeroed) -> Self {
         crate::internal::mi_debug_assert!(
             padded
@@ -202,42 +209,39 @@ impl LayoutRequest {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn requested(self) -> RequestedSize {
         self.requested
     }
     /// The padded size (`requested + MI_PADDING_SIZE`), computed once at
     /// construction via `RequestedSize::checked_padded`. Lower layers that need
     /// the padded size should read this instead of re-adding `MI_PADDING_SIZE`.
+    #[inline(always)]
     pub(crate) fn padded(self) -> PaddedSize {
         self.padded
     }
     /// The effective size after mimalloc's zero-size normalization (never zero).
+    #[inline(always)]
     pub(crate) fn effective(self) -> EffectiveSize {
         self.effective
     }
+    #[inline(always)]
     pub(crate) fn zeroed(self) -> Zeroed {
         self.zeroed
     }
+    #[inline(always)]
     pub(crate) fn alignment(self) -> Option<Alignment> {
         self.alignment
     }
 }
 
-#[cfg(any(
-    test,
-    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_msvc_aliases))]
 #[derive(Clone, Copy)]
 pub(crate) struct CallocRequest {
     layout: LayoutRequest,
 }
 
-#[cfg(any(
-    test,
-    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_msvc_aliases))]
 impl CallocRequest {
     #[cfg(test)]
     pub(crate) fn new(count: usize, size: usize) -> Result<Self, LayoutError> {

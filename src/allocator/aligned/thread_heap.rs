@@ -13,7 +13,7 @@ use super::{
 /// `theap` must be the current thread's default thread heap (or its empty
 /// sentinel) or a heap's current-thread thread heap. `alignment` must be a
 /// non-zero power of two.
-pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at(
+pub(super) unsafe fn mi_theap_malloc_zero_aligned_at(
     theap: *mut ThreadHeap,
     size: usize,
     alignment: usize,
@@ -27,7 +27,7 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at(
 
 /// # Safety
 /// `theap` must be the current thread's heap or its empty sentinel.
-pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at_req(
+pub(super) unsafe fn mi_theap_malloc_zero_aligned_at_req(
     theap: crate::types::ThreadHeapLocal,
     layout: crate::types::LayoutRequest,
     alignment: crate::types::Alignment,

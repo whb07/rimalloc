@@ -5,7 +5,6 @@
 use core::mem::{align_of, offset_of, size_of};
 
 use windows_sys::Win32::Foundation as foundation;
-use windows_sys::Win32::Security::Cryptography as cryptography;
 use windows_sys::Win32::System::Console as console;
 use windows_sys::Win32::System::Diagnostics::Debug as debug;
 use windows_sys::Win32::System::Kernel as kernel;
@@ -32,7 +31,6 @@ const _: () = {
 
     assert!(sys::STD_ERROR_HANDLE == console::STD_ERROR_HANDLE);
     assert!(sys::TLS_OUT_OF_INDEXES == threading::TLS_OUT_OF_INDEXES);
-    assert!(sys::BCRYPT_USE_SYSTEM_PREFERRED_RNG == cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     assert!(sys::DLL_PROCESS_DETACH == system_services::DLL_PROCESS_DETACH);
     assert!(sys::DLL_PROCESS_ATTACH == system_services::DLL_PROCESS_ATTACH);
     assert!(sys::DLL_THREAD_DETACH == system_services::DLL_THREAD_DETACH);

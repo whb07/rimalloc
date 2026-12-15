@@ -289,8 +289,8 @@ pub(crate) unsafe fn mi_check_owned(p: *const c_void) -> bool {
 /// and TLD must remain live. Allocator TLS, allocation, arena, commit, purge,
 /// guarded, tracking, and diagnostic callbacks and opaque arguments must remain
 /// valid for synchronous use, must not incompatibly reenter initialization of
-/// this same heap-local TLS slot, and must not unwind. Failure after publishing
-/// the BUSY sentinel restores the slot to null before returning.
+/// this same heap-local TLS slot, and must not unwind. Failure before a thread
+/// heap is published leaves the slot empty.
 #[inline(never)]
 unsafe fn mi_heap_init_theap(heap: *const HeapMeta) -> *mut ThreadHeap {
     let heap = heap.cast_mut();

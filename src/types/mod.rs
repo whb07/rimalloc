@@ -2,7 +2,7 @@
 //! Includes DT-1 scalar domain types and DT-2 pointer domain types.
 //
 pub(crate) mod arena;
-pub mod constants;
+pub(crate) mod constants;
 pub(crate) mod freelist;
 pub(crate) mod freelist_wrappers;
 pub(crate) mod layout;
@@ -15,7 +15,7 @@ pub(crate) mod ptr;
 pub(crate) mod scalar;
 pub(crate) mod validation;
 
-pub use constants::*;
+pub(crate) use constants::*;
 
 pub(crate) use ptr::{
     ArenaPtr, BlockPtr, HeapPtr, OsMemPtr, PageBlockLayout, PageBlockRange, PagePtr, PageQueuePtr,
@@ -30,11 +30,7 @@ pub(crate) use scalar::{
     ThreadLocalKey, UsableSize, UsedBlockCount,
 };
 
-#[cfg(any(
-    test,
-    all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_msvc_aliases))]
 pub(crate) use layout::CallocRequest;
 pub(crate) use layout::{
     AllocatedBlock, LayoutRequest, MallocGenericFlags, OldAllocation, PreserveBytes,

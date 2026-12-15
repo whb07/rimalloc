@@ -26,7 +26,7 @@ use crate::types::{
     ThreadHeap,
 };
 
-pub use crate::types::MI_PADDING_SIZE;
+pub(crate) use crate::types::MI_PADDING_SIZE;
 
 pub(crate) mod bins;
 mod extend;
@@ -49,7 +49,7 @@ pub(crate) use flags::{
 };
 pub(crate) use helpers::{
     mi_block_ptr_is_guarded, mi_direct_bin_from_padded, mi_direct_bin_from_size, mi_page_all_free,
-    mi_page_block_size, mi_page_block_size_typed, mi_page_clear_abandoned_mapped, mi_page_flags,
+    mi_page_block_size, mi_page_block_size_typed, mi_page_clear_abandoned_mapped,
     mi_page_has_interior_pointers, mi_page_heap, mi_page_immediate_available, mi_page_info_size,
     mi_page_is_abandoned_mapped, mi_page_is_expandable, mi_page_is_full, mi_page_is_mostly_used,
     mi_page_is_owned, mi_page_is_singleton, mi_page_meta_is_separated, mi_page_queue,
@@ -73,7 +73,7 @@ use queues::{
 };
 
 pub const MI_OS_PAGE_SIZE: usize = 4096;
-pub use crate::types::{
+pub(crate) use crate::types::{
     MI_LARGE_MAX_OBJ_SIZE, MI_LARGE_PAGE_SIZE, MI_MEDIUM_PAGE_SIZE, MI_SMALL_PAGE_SIZE,
 };
 pub const MI_MAX_SLICE_SHIFT: usize = 6;
@@ -94,6 +94,7 @@ const MI_PAGE_ALIGN: usize = MI_ARENA_SLICE_ALIGN;
 /// The caller must exclusively own local queue links, counts, cache entries, and the full-flag
 /// transition, excluding relink, non-protocol metadata mutation, and page/heap teardown. Protocol
 /// atomic remote-free publication remains permitted.
+#[cold]
 #[inline(never)]
 pub(crate) unsafe fn _mi_page_unfull_internal(
     page_wrapper: crate::types::FullPage,
@@ -272,6 +273,8 @@ pub(crate) unsafe fn _mi_page_free_active_internal(
 /// remote-free publication remains permitted. Stored release, purge, or commit callbacks and their
 /// arguments reached synchronously must remain valid and must not unwind. The page capability is
 /// consumed and the returned identity must not be used to access released metadata.
+#[cold]
+#[inline(never)]
 pub(crate) unsafe fn _mi_page_free_full_internal(
     page_wrapper: crate::types::AllFreePage<crate::types::Full>,
     queue: crate::types::FullPageQueue,
@@ -366,6 +369,8 @@ pub(crate) unsafe fn _mi_page_retire(page: *mut Page) {
 /// opaque argument must remain valid for synchronous invocation, must not incompatibly reenter and
 /// mutate this page, queue, or heap, and must not unwind. On return the page is either the sole page
 /// retained with an initialized countdown, or it has been detached and terminally released.
+#[cold]
+#[inline(never)]
 pub(crate) unsafe fn _mi_page_retire_internal(
     page_wrapper: crate::types::AllFreePage<crate::types::Active>,
 ) {
@@ -782,8 +787,6 @@ pub(crate) unsafe fn mi_page_init_typed(
     crate::internal::mi_assert_internal!(unsafe { Page::reserved_count(page).get() > 0 });
 
     if MI_PADDING || MI_ENCODE_FREELIST {
-        // SAFETY: `theap` is the live, initialized current-thread heap drawing page keys.
-        unsafe { crate::allocator::init::mi_main_random_reseed_before_keys(theap) };
         // SAFETY: the caller exclusively owns the live current-thread random state and fresh page
         // keys. Draw key zero, then key one, then publish both together exactly as before.
         unsafe {

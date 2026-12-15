@@ -11,7 +11,9 @@ use crate::allocator::page::{
     mi_page_set_has_interior_pointers,
 };
 use crate::allocator::page_map::_mi_ptr_page;
-use crate::allocator::tracking::{mi_track_align, mi_track_malloc, mi_track_mem_defined};
+use crate::allocator::tracking::{
+    mi_track_align, mi_track_malloc, mi_track_mem_defined, mi_track_mem_undefined,
+};
 use crate::internal::{_mi_align_up, _mi_is_aligned, MI_GUARDED};
 use crate::types::{
     AllocatedBlock, Block, DiagnosticError, MI_MAX_ALIGN_SIZE, MI_PADDING_SIZE, MI_STAT,
@@ -94,19 +96,16 @@ unsafe fn mi_block_ptr_set_guarded(
         ));
     }
 
-    let mut offset = block_size - os_page_size - obj_size;
-    crate::internal::mi_assert_internal!(offset > size_of::<Block>());
-    crate::internal::mi_assert_internal!(offset <= crate::types::MI_PAGE_MAX_OVERALLOC_ALIGN);
-    if offset > crate::types::MI_PAGE_MAX_OVERALLOC_ALIGN {
-        offset = crate::types::MI_PAGE_MAX_OVERALLOC_ALIGN;
-    }
-    // SAFETY: the validated bounded offset derives a nonnull in-block user
-    // address. The equivalent guard-relative address stays in the same backing;
-    // tracking finishes before the user pointer is published.
+    let offset = block_size - os_page_size - obj_size;
+    crate::internal::mi_assert_internal!(offset >= size_of::<Block>());
+    // SAFETY: `offset < block_size`, so `mi_page_ptr_unalign_typed` recovers
+    // `block` for any guarded block size (including huge pages >= 2 MiB and
+    // `GuardedPrecise=1` allocations near large bin boundaries).
     unsafe {
         let p = block.cast::<u8>().add(offset).cast::<c_void>();
         crate::internal::mi_assert_internal!(p.cast::<u8>() == guard_page.sub(obj_size));
         mi_track_align(block.cast(), p, offset, obj_size);
+        mi_track_mem_undefined(p, obj_size);
         mi_track_mem_defined(block.cast(), size_of::<Block>());
         Some(UserPtr::new_unchecked(p))
     }

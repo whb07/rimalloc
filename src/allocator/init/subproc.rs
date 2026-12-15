@@ -16,11 +16,6 @@ use super::mi_heap_main_init;
 
 static SUBPROC_MAIN_DESTROYED: AtomicBool = AtomicBool::new(false);
 
-pub(super) unsafe fn heap_main_typed(subproc: SubprocPtr) -> Option<HeapPtr> {
-    let subproc = subproc.as_ptr();
-    HeapPtr::new(unsafe { ptr::addr_of!((*subproc).heap_main).read_unaligned() })
-}
-
 #[inline(always)]
 pub(super) fn main_addr() -> *mut Subproc {
     crate::pal::static_addr!(super::SUBPROC_MAIN).cast::<Subproc>()
@@ -73,10 +68,7 @@ pub(super) unsafe fn unsafe_destroy_all() {
         if heap.is_null() {
             break;
         }
-        let main_heap = unsafe { heap_main_typed(subproc) }
-            .map(HeapPtr::as_ptr)
-            .unwrap_or(ptr::null_mut());
-        if !ptr::eq(heap, main_heap) {
+        if !is_heap_main(heap) {
             unsafe { mi_heap_destroy(heap) };
         } else {
             unsafe { _mi_heap_force_destroy(heap) };
@@ -98,15 +90,8 @@ pub(super) fn current_ptr() -> *mut Subproc {
 /// main-heap initialization when needed. The raw result is non-owning and
 /// grants no dereference rights.
 pub(super) fn heap_main() -> *mut HeapMeta {
-    let subproc = main_typed();
-    // SAFETY: `subproc` is the process-lifetime `SUBPROC_MAIN` static.
-    let heap = unsafe { heap_main_typed(subproc) }.or_else(|| {
-        mi_heap_main_init();
-        // SAFETY: `mi_heap_main_init` initializes `SUBPROC_MAIN.heap_main`.
-        unsafe { heap_main_typed(subproc) }
-    });
-    crate::internal::mi_assert_internal!(heap.is_some());
-    heap.map_or(ptr::null_mut(), HeapPtr::as_ptr)
+    mi_heap_main_init();
+    super::HEAP_MAIN.as_ptr()
 }
 
 #[inline(always)]

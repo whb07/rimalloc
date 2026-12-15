@@ -157,15 +157,12 @@ impl OsCommitChargeMode {
 }
 
 impl OsFreeBackingRange {
-    /// `legacy_normalized_usable_size` must equal `_mi_os_good_alloc_size(usable_size)`
-    /// when `os.size` is zero; it is ignored otherwise.
     #[inline]
     #[cfg(test)]
     pub(super) fn from_usable(
         usable: Option<NonNull<c_void>>,
         usable_size: ReservedBytes,
         os: OsMemId,
-        legacy_normalized_usable_size: ReservedBytes,
         still_committed: bool,
         page_size: OsPageSize,
     ) -> Option<Self> {
@@ -173,7 +170,6 @@ impl OsFreeBackingRange {
             usable,
             usable_size,
             os,
-            legacy_normalized_usable_size,
             still_committed,
             page_size,
             OsCommitChargeMode::UsableSubrange,
@@ -185,7 +181,6 @@ impl OsFreeBackingRange {
         usable: Option<NonNull<c_void>>,
         usable_size: ReservedBytes,
         os: OsMemId,
-        legacy_normalized_usable_size: ReservedBytes,
         still_committed: bool,
         page_size: OsPageSize,
         charge_mode: OsCommitChargeMode,
@@ -200,37 +195,23 @@ impl OsFreeBackingRange {
             return None;
         }
 
-        let declared_size = os.size.get();
-        let initial_size = if declared_size == 0 {
-            legacy_normalized_usable_size.get()
-        } else {
-            declared_size
-        };
-        let backing_size = if declared_size == 0 {
-            initial_size.checked_add(offset)?
-        } else {
-            initial_size
-        };
-        if !backing_size.is_multiple_of(page_size.get()) {
+        let backing_size = os.size.get();
+        if backing_size == 0 || !backing_size.is_multiple_of(page_size.get()) {
             return None;
         }
         let usable_end = offset.checked_add(usable_size.get())?;
         if usable_end > backing_size {
             return None;
         }
+        let uncommitted_tail = (os.uncommitted_tail_pages as usize).checked_mul(page_size.get())?;
+        let committed_end = backing_size.checked_sub(uncommitted_tail)?;
         let committed = if !still_committed {
             0
-        } else if declared_size == 0 {
-            initial_size.checked_sub(offset)?
         } else {
             match charge_mode {
                 OsCommitChargeMode::UsableSubrange => {
                     let aligned_start = crate::internal::_mi_align_down(offset, page_size.get());
-                    let aligned_end = crate::internal::_mi_align_up(usable_end, page_size.get());
-                    if aligned_end > backing_size {
-                        return None;
-                    }
-                    aligned_end.checked_sub(aligned_start)?
+                    committed_end.checked_sub(aligned_start)?
                 }
                 OsCommitChargeMode::FullBacking => backing_size,
             }
@@ -241,6 +222,7 @@ impl OsFreeBackingRange {
             memid: OsMemId {
                 base: Some(base),
                 size,
+                uncommitted_tail_pages: os.uncommitted_tail_pages,
                 initially_committed: os.initially_committed,
                 initially_zero: os.initially_zero,
                 pinned: os.pinned,

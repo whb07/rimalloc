@@ -30,8 +30,7 @@ pub(crate) unsafe fn mi_page_is_huge(page: *const Page) -> bool {
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
 pub(crate) unsafe fn mi_page_is_in_full(page: *const Page) -> bool {
-    unsafe { crate::allocator::page::mi_page_flags(page) }
-        .contains(crate::types::PageFlags::IN_FULL_QUEUE)
+    unsafe { super::helpers::mi_page_flags(page) }.contains(crate::types::PageFlags::IN_FULL_QUEUE)
 }
 
 /// # Safety

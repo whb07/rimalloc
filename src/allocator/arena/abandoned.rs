@@ -52,14 +52,12 @@ pub(super) unsafe fn mi_abandoned_page_unown(
             // detached and local lists belong to this live page, whose block
             // geometry and encoding keys remain stable.
             let local_free = unsafe {
-                match crate::allocator::page::collect_remote_for_page(
+                let _ = crate::allocator::page::collect_remote_for_page(
                     &owned_page,
                     detached,
                     local_free,
-                ) {
-                    Ok(local_free) => local_free,
-                    Err(_) => page_ptr.local_free(),
-                }
+                );
+                page_ptr.local_free()
             };
             // SAFETY: collection retains exclusive access to this page's
             // initialized available-list head for the emptiness snapshot.
@@ -108,21 +106,9 @@ pub(super) unsafe fn mi_arena_try_claim_abandoned_at(
         // stable for validation of the typed index.
         slice_index < unsafe { (*arena).slice_count }
     );
-    // SAFETY: the caller guarantees the live arena prefix layout and stable
-    // pages_meta value; the checked index selects either the entry of its
-    // separate page-metadata array or the aligned arena slice that colocates
-    // the page metadata, without dereferencing the result.
-    let page = unsafe {
-        crate::pal::table_or_inline_element::<
-            { offset_of!(Arena, pages_meta) },
-            { size_of::<Page>() },
-            { MI_ARENA_SLICE_SIZE.trailing_zeros() },
-        >(arena.cast::<u8>(), slice_index)
-    }
-    .cast::<Page>();
-    // SAFETY: both projection modes produce non-null aligned live page metadata
-    // at the caller-proven abandoned slice start.
-    let page_ptr = unsafe { PagePtr::new_unchecked(page) };
+    // SAFETY: every initialized arena owns a non-null `pages_meta` array with
+    // one aligned `Page` entry per slice index; `slice_index` is in bounds.
+    let page_ptr = unsafe { mi_arena_page_at_slice(ArenaPtr::new_unchecked(arena), slice_index) };
     // SAFETY: the caller guarantees this projected live page is initialized and
     // abandoned, with atomic ownership available for a competing claim.
     let abandoned = unsafe { crate::types::AbandonedPage::new_unchecked(page_ptr) };

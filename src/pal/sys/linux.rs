@@ -3,7 +3,7 @@
 //!
 //! Kernel ABI facts are keyed by architecture, C library facts by environment
 //! (glibc, musl, or Android's bionic) and architecture. A fact with no `cfg` holds on every combination the guard
-//! below admits; `sys_tests.rs` checks all of them against the `libc` crate.
+//! below admits; `tests/sys_linux.rs` checks all of them against the `libc` crate.
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 // Miri substitutes the thread-local and lock building blocks, which leaves

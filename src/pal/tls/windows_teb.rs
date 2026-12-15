@@ -100,6 +100,7 @@ impl contract::Tls for Tls {
         }
     }
 
+    #[inline(always)]
     fn slot_exists<const SLOT: usize>() -> bool {
         INDEX[SLOT].load(Ordering::Acquire) != sys::TLS_OUT_OF_INDEXES
     }

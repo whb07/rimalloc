@@ -488,3 +488,74 @@ fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
     assert_eq!(sampled_failure, None);
     assert_eq!(sentinel_state(empty()), empty_before);
 }
+
+#[cfg(all(feature = "guarded", not(miri)))]
+#[test]
+fn guarded_zeroed_realloc_returns_zeros_and_large_guarded_places_guard_page_tightly() {
+    use core::alloc::Layout;
+
+    let _guard = GUARDED_OPTION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_precise =
+        crate::allocator::options::option_get(crate::allocator::options::OptionId::GuardedPrecise);
+
+    let result = std::thread::spawn(|| unsafe {
+        crate::allocator::init::mi_thread_init();
+        let theap = crate::allocator::init::_mi_theap_default();
+        assert!(!theap.is_null());
+
+        // Regression: zeroed realloc of guarded allocations must never leak
+        // `0xDE` padding fill bytes into the newly grown tail on fresh pages.
+        (*theap).guarded =
+            crate::internal::guarded::GuardedSampler::from_clamped(16_384, 4 * 1024 * 1024, 1, 1);
+        for &target_size in &[22_000usize, 115_000, 215_000] {
+            let old_layout = Layout::from_size_align(64, 8).unwrap();
+            let new_layout = Layout::from_size_align(target_size, 8).unwrap();
+            let block = crate::Rimalloc.allocate_zeroed(old_layout).unwrap();
+            block.as_ptr().cast::<u8>().write_bytes(0xAB, 64);
+            let grown = crate::Rimalloc
+                .grow_zeroed(block.cast(), old_layout, new_layout)
+                .unwrap();
+            let slice = core::slice::from_raw_parts(grown.as_ptr().cast::<u8>(), target_size);
+            assert!(slice[..64].iter().all(|&b| b == 0xAB));
+            assert!(
+                slice[64..].iter().all(|&b| b == 0),
+                "non-zero byte in zeroed guarded realloc tail for size={target_size}"
+            );
+            crate::Rimalloc.deallocate(grown.cast(), new_layout);
+        }
+
+        // Regression: huge guarded allocations (>= 2 MiB) and `GuardedPrecise=1`
+        // allocations near large bin edges must not clamp offset to 64 KiB.
+        let huge_size = 2 * 1024 * 1024;
+        let huge_layout = Layout::from_size_align(huge_size, 16).unwrap();
+        let huge = crate::Rimalloc.allocate(huge_layout).unwrap();
+        assert_eq!(
+            crate::allocator::free::mi_usable_size(huge.as_ptr().cast()),
+            huge_size
+        );
+        crate::Rimalloc.deallocate(huge.cast(), huge_layout);
+
+        crate::allocator::options::option_set_enabled(
+            crate::allocator::options::OptionId::GuardedPrecise,
+            true,
+        );
+        for &edge_size in &[454_641usize, 442_353] {
+            let edge_layout = Layout::from_size_align(edge_size, 1).unwrap();
+            let edge = crate::Rimalloc.allocate(edge_layout).unwrap();
+            assert_eq!(
+                crate::allocator::free::mi_usable_size(edge.as_ptr().cast()),
+                edge_size
+            );
+            crate::Rimalloc.deallocate(edge.cast(), edge_layout);
+        }
+    })
+    .join();
+
+    crate::allocator::options::option_set(
+        crate::allocator::options::OptionId::GuardedPrecise,
+        prev_precise,
+    );
+    result.unwrap();
+}

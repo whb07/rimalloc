@@ -77,10 +77,10 @@ fn out_buf_flush() {
     }
     let count = delayed.len.min(MAX_DELAY_OUTPUT);
     delayed.flushed = true;
-    OUT_TO_STDERR.store(true, Ordering::Release);
     if count > 0 {
         out_stderr(&delayed.buf[..count]);
     }
+    OUT_TO_STDERR.store(true, Ordering::Release);
 }
 
 fn out_stderr(msg: &[u8]) {

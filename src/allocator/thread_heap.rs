@@ -6,7 +6,10 @@ use core::{mem::size_of, ptr, sync::atomic::Ordering};
 
 use crate::allocator::arena::{_mi_arenas_collect, PurgeMode, VisitScope};
 use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
-use crate::allocator::init::{_mi_subproc, _mi_theap_guarded_init, _mi_theap_options_init};
+use crate::allocator::init::{
+    __mi_theap_empty, _mi_subproc, _mi_theap_default, _mi_theap_guarded_init,
+    _mi_theap_options_init,
+};
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::page::mi_page_all_free;
 use crate::allocator::page::{
@@ -16,8 +19,8 @@ use crate::allocator::page::{
 use crate::pal::memcpy_fast;
 use crate::types::MemId;
 use crate::types::{
-    Bin, DiagnosticError, HeapPtr, PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr,
-    ThreadHeapState, TldPtr,
+    Bin, DiagnosticError, HeapMeta, HeapPtr, MI_BIN_FULL, PagePtr, PageQueuePtr, ThreadHeap,
+    ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, Tld, TldPtr,
 };
 /// # Safety
 /// `theap` must point to initialized thread-heap metadata.
@@ -73,10 +76,6 @@ pub(crate) unsafe fn mi_theap_malloc_use_guarded(
         false
     }
 }
-
-use crate::allocator::init::__mi_theap_empty;
-use crate::allocator::init::_mi_theap_default;
-use crate::types::{HeapMeta, MI_BIN_FULL, ThreadHeap, Tld};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CollectMode {

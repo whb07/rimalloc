@@ -35,7 +35,7 @@ pub(crate) const fn mi_page_info_size() -> usize {
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_xthread_id(page: *const Page) -> usize {
+unsafe fn mi_page_xthread_id(page: *const Page) -> usize {
     unsafe {
         PagePtr::new_unchecked(page.cast_mut())
             .thread_id_cell()
@@ -47,7 +47,7 @@ pub(crate) unsafe fn mi_page_xthread_id(page: *const Page) -> usize {
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_flags(page: *const Page) -> PageFlags {
+pub(super) unsafe fn mi_page_flags(page: *const Page) -> PageFlags {
     PageThreadId::new(unsafe { mi_page_xthread_id(page) }).flags()
 }
 
@@ -134,7 +134,7 @@ pub(crate) unsafe fn mi_page_start(page: *const Page) -> *mut u8 {
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_is_in_arena(page: *const Page) -> bool {
+unsafe fn mi_page_is_in_arena(page: *const Page) -> bool {
     unsafe { (*page).memid.is_arena() }
 }
 

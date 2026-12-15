@@ -2,6 +2,7 @@
 //! statics.
 
 use core::ptr;
+#[cfg(not(miri))]
 use core::sync::atomic::AtomicUsize;
 
 #[path = "x86_64/memcpy.rs"]
@@ -72,9 +73,10 @@ macro_rules! static_load_usize {
 /// The longest fill `rep stosb` should handle: zero until `cpu_init` finds a
 /// CPU with fast short `rep stosb`. On Linux the x86-64 fast paths address it
 /// RIP-relative with hidden visibility.
+#[cfg(not(miri))]
 #[cfg_attr(target_os = "linux", unsafe(export_name = "__rimalloc_cpu_stosb_max"))]
 pub(crate) static CPU_STOSB_MAX: AtomicUsize = AtomicUsize::new(0);
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 core::arch::global_asm!(".hidden __rimalloc_cpu_stosb_max");
 
 /// Decides from CPUID register values whether short `rep stosb` is fast.
@@ -171,61 +173,6 @@ pub(crate) unsafe fn memset_fast(dst: *mut u8, val: u8, n: usize) {
             return;
         }
         ptr::write_bytes(dst, val, n);
-    }
-}
-
-/// The element `index` of the array whose address is stored `TABLE_OFFSET`
-/// bytes into `base`, or, if that address is null, the address `index <<
-/// SHIFT` bytes into `base` itself. Elements are `ELEMENT_SIZE` bytes.
-///
-/// # Safety
-/// `base + TABLE_OFFSET` must hold a readable pointer, and the selected
-/// address must lie in the allocation it is derived from.
-#[inline(always)]
-pub(crate) unsafe fn table_or_inline_element<
-    const TABLE_OFFSET: usize,
-    const ELEMENT_SIZE: usize,
-    const SHIFT: u32,
->(
-    base: *mut u8,
-    index: usize,
-) -> *mut u8 {
-    #[cfg(all(target_os = "linux", not(miri)))]
-    {
-        let address: *mut u8;
-        // SAFETY: the caller keeps the pointer at `base + TABLE_OFFSET`
-        // readable; the selected address is computed, not dereferenced.
-        unsafe {
-            core::arch::asm!(
-                "mov {address}, qword ptr [{base} + {table_offset}]",
-                "test {address}, {address}",
-                "je 2f",
-                "imul {index}, {index}, {element_size}",
-                "add {address}, {index}",
-                "jmp 3f",
-                "2:",
-                "shl {index}, {shift}",
-                "lea {address}, [{base} + {index}]",
-                "3:",
-                base = in(reg) base,
-                index = inout(reg) index => _,
-                address = out(reg) address,
-                table_offset = const TABLE_OFFSET,
-                element_size = const ELEMENT_SIZE,
-                shift = const SHIFT,
-                options(nostack, readonly)
-            );
-        }
-        address
-    }
-    #[cfg(not(all(target_os = "linux", not(miri))))]
-    unsafe {
-        let table = base.add(TABLE_OFFSET).cast::<*mut u8>().read();
-        if table.is_null() {
-            base.add(index << SHIFT)
-        } else {
-            table.add(index * ELEMENT_SIZE)
-        }
     }
 }
 

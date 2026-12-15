@@ -344,7 +344,11 @@ fn parse_option_value(raw: &str, unit: OptionUnit) -> Option<i64> {
             }
             _ => size = size.div_ceil(MI_KIB),
         }
-        if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("IB") {
+        if rest
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ib"))
+        {
             rest = &rest[2..];
         } else if rest
             .as_bytes()
@@ -557,6 +561,15 @@ mod tests {
             Some(max_kib)
         );
         assert_eq!(parse_option_value("-5", OptionUnit::KiB), Some(0));
+    }
+
+    #[test]
+    fn parse_kib_option_rejects_non_ascii_utf8_suffix_without_panicking() {
+        assert_eq!(parse_option_value("10€", OptionUnit::KiB), None);
+        assert_eq!(parse_option_value("10K€", OptionUnit::KiB), None);
+        assert_eq!(parse_option_value("10aé", OptionUnit::KiB), None);
+        assert_eq!(parse_option_value("10KiB", OptionUnit::KiB), Some(10));
+        assert_eq!(parse_option_value("10kib", OptionUnit::KiB), Some(10));
     }
 
     #[test]

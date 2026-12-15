@@ -197,28 +197,6 @@ pub(crate) fn mi_ptr_encode_canary(
 }
 
 /// # Safety
-/// `p` must resolve to live initialized allocator page metadata with stable,
-/// valid block-area geometry. `q` is compared by exposed address only and need
-/// not be dereferenceable.
-#[inline]
-pub(crate) unsafe fn mi_is_in_same_page(p: *const c_void, q: *const c_void) -> bool {
-    let page = unsafe { crate::allocator::page_map::_mi_ptr_page(p) };
-    unsafe {
-        PagePtr::new_unchecked(page)
-            .area()
-            .is_some_and(|area| area.contains(q))
-    }
-}
-
-/// # Safety
-/// When keys are enabled, `page` must be aligned live page metadata whose
-/// initialized `keys` field remains readable and stable for the snapshot.
-#[inline]
-pub(crate) unsafe fn mi_page_keys(page: *const Page) -> [usize; 2] {
-    *unsafe { Page::keys(page) }.as_raw()
-}
-
-/// # Safety
 /// `page` must point to live initialized page metadata whose `start` field is
 /// readable. `block` must be aligned and point to a live, initialized block
 /// link word. `keys` must be the exact keys used to encode that list.
@@ -290,12 +268,18 @@ pub(crate) unsafe fn mi_block_set_nextx_typed(
 /// node belonging to that page.
 #[inline]
 pub(crate) unsafe fn mi_block_next(page: *const Page, block: *const Block) -> *mut Block {
-    let keys = unsafe { mi_page_keys(page) };
+    let keys = *unsafe { Page::keys(page) }.as_raw();
     let mut next = unsafe { mi_block_nextx(page, block, &keys) };
     if !MI_ENCODE_FREELIST {
         return next;
     }
-    if !next.is_null() && !unsafe { mi_is_in_same_page(block.cast(), next.cast()) } {
+    if !next.is_null()
+        && !unsafe {
+            PagePtr::new_unchecked(page.cast_mut())
+                .area()
+                .is_some_and(|area| area.contains(next))
+        }
+    {
         let block_size = unsafe { (*page).block_size };
         _mi_error_message_fmt(
             DiagnosticError::Corruption,

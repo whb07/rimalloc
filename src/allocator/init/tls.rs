@@ -18,7 +18,7 @@ pub(crate) fn __mi_theap_empty() -> *mut ThreadHeap {
 
 /// True if the thread-heap slots start null instead of at the empty-heap
 /// sentinel, so readers of the raw slots must handle null.
-pub const MI_THEAP_INITASNULL: bool = pal::TLS_INIT_AS_NULL;
+const MI_THEAP_INITASNULL: bool = pal::TLS_INIT_AS_NULL;
 
 /// # Safety
 ///

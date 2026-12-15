@@ -168,36 +168,20 @@ pub(super) unsafe fn mi_arena_slice_start(
 
 #[inline(never)]
 /// # Safety
-/// `arena` must remain live with stable initialized slice count, `pages_meta`,
-/// and backing geometry. `slice_index` must be in range. A non-null metadata
-/// array must contain that element; otherwise the corresponding arena slice
-/// must contain live aligned page metadata.
+/// `arena` must remain live with stable initialized slice count and non-null
+/// `pages_meta` array, and `slice_index` must be in range.
 pub(super) unsafe fn mi_arena_page_at_slice(arena: ArenaPtr, slice_index: usize) -> PagePtr {
     let arena = arena.as_ptr();
-    let slice_index_usize = slice_index;
     crate::internal::mi_assert_internal!(
         // SAFETY: the caller keeps the live arena's initialized slice count
         // stable for this bounds assertion.
-        slice_index_usize < unsafe { (*arena).slice_count }
+        slice_index < unsafe { (*arena).slice_count }
     );
-    // SAFETY: the caller keeps the live arena prefix and its initialized
-    // separate-metadata pointer stable for this snapshot.
+    // SAFETY: every initialized arena owns a non-null `pages_meta` array with
+    // one aligned `Page` entry per slice index.
     let pages_meta = unsafe { (*arena).pages_meta };
-    if !pages_meta.is_null() {
-        // SAFETY: the caller proves the non-null metadata array contains one
-        // aligned page entry for every valid slice index.
-        return unsafe { PagePtr::new_unchecked(pages_meta.add(slice_index_usize)) };
-    }
-    // SAFETY: the caller proves the arena backing and checked index identify a
-    // live aligned page-metadata slice at the computed address.
-    let page = unsafe {
-        mi_arena_slice_start(ArenaPtr::new_unchecked(arena), slice_index)
-            .as_ptr()
-            .cast::<Page>()
-    };
-    // SAFETY: the computed slice address is caller-proven non-null aligned live
-    // page metadata in the arena backing allocation.
-    unsafe { PagePtr::new_unchecked(page) }
+    crate::internal::mi_assert_internal!(!pages_meta.is_null());
+    unsafe { PagePtr::new_unchecked(pages_meta.add(slice_index)) }
 }
 
 pub(super) unsafe fn mi_memid_create_arena(

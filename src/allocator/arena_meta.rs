@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use crate::allocator::arena::{_mi_arenas_alloc_aligned, _mi_arenas_free};
 use crate::allocator::arena::{MI_ARENA_SLICE_ALIGN, MI_ARENA_SLICE_SIZE, MI_META_PAGE_SIZE};
 use crate::allocator::init::mi_heap_main;
+use crate::allocator::options::{OptionId, option_is_enabled};
 use crate::allocator::os::{
     _mi_os_secure_guard_page_set_at, _mi_os_secure_guard_page_set_before,
     _mi_os_secure_guard_page_size, _mi_os_zalloc, OsAllocation,
@@ -226,6 +227,9 @@ pub(crate) unsafe fn _mi_meta_zalloc(size: usize) -> Option<OsAllocation> {
                 return Some(alloc);
             }
 
+            if option_is_enabled(OptionId::DisallowOsAlloc) {
+                return None;
+            }
             return _mi_os_zalloc(size);
         }
     }

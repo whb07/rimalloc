@@ -42,14 +42,15 @@ pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<Pa
     let sub_idx = location.sub_index();
     // Acquire on `PAGE_MAP_COMMIT` synchronizes with `_mi_page_map_init`'s
     // Release store after `PAGE_MAP`, `PAGE_MAP_COUNT`, and `sub0` have
-    // all been initialized.
+    // all been initialized and frozen for the lifetime of the page map.
     if !mi_page_map_commit_status(idx).is_committed() {
         return None;
     }
-    if idx.get() >= PAGE_MAP_COUNT.load(Ordering::Acquire) {
+    if idx.get() >= PAGE_MAP_COUNT.load(Ordering::Relaxed) {
         return None;
     }
-    let sub = unsafe { _mi_page_map_at(idx) };
+    let base = PAGE_MAP.load(Ordering::Relaxed);
+    let sub = unsafe { (*base.add(idx.get())).load(Ordering::Acquire) };
     if sub.is_null() {
         return None;
     }
@@ -299,20 +300,25 @@ unsafe fn mi_page_map_ensure_committed(
 ) -> Option<CommittedSubmapSlot> {
     let commit = mi_page_map_commit_status(idx);
     if !commit.is_committed() {
-        let base = PAGE_MAP.load(Ordering::Acquire);
-        let start = unsafe { base.cast::<u8>().add(commit.byte_offset()) };
-        if unsafe {
-            _mi_os_commit(
-                start.cast::<c_void>(),
-                MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>(),
-            )
+        let _guard = PAGE_MAP_META.lock();
+        let commit = mi_page_map_commit_status(idx);
+        if !commit.is_committed() {
+            let base = PAGE_MAP.load(Ordering::Acquire);
+            let start = unsafe { base.cast::<u8>().add(commit.byte_offset()) };
+            if unsafe {
+                _mi_os_commit(
+                    start.cast::<c_void>(),
+                    MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>(),
+                )
+            }
+            .is_err()
+            {
+                drop(_guard);
+                mi_page_map_cannot_commit();
+                return None;
+            }
+            PAGE_MAP_COMMIT.fetch_or(commit.mask(), Ordering::AcqRel);
         }
-        .is_err()
-        {
-            mi_page_map_cannot_commit();
-            return None;
-        }
-        PAGE_MAP_COMMIT.fetch_or(commit.mask(), Ordering::AcqRel);
     }
     // SAFETY: the committed slot load through the audited accessor is null or
     // a published full-size submap, and the caller excludes concurrent
@@ -381,7 +387,7 @@ pub(crate) fn _mi_page_map_reserve_bound(len: usize) -> usize {
 pub(crate) unsafe fn _mi_page_map_init() -> bool {
     // Serialize one-time initialization (including lazy retries after a
     // transient init failure) so writers never race on `PAGE_MAP_COUNT`,
-    // `_mi_page_map`, or `PAGE_MAP_COMMIT`.
+    // `PAGE_MAP`, or `PAGE_MAP_COMMIT`.
     let mut meta = PAGE_MAP_META.lock();
     if PAGE_MAP_COMMIT.load(Ordering::Acquire) != 0 {
         return true;
@@ -413,7 +419,7 @@ pub(crate) unsafe fn _mi_page_map_init() -> bool {
     let memid = alloc.memid;
 
     // Prepare the entire top-level entry 0 and `sub0` before publishing
-    // `_mi_page_map` and `PAGE_MAP_COMMIT`, so concurrent lock-free
+    // `PAGE_MAP` and `PAGE_MAP_COMMIT`, so concurrent lock-free
     // lookups cannot observe unzeroed memory or race with initialization.
     if memid.initially_committed() && !memid.initially_zero() {
         unsafe {
@@ -859,7 +865,7 @@ mod tests {
         use rand::rngs::StdRng;
         use rand::{Rng, SeedableRng};
 
-        // Run only when this test binary has not yet initialized `_mi_page_map`
+        // Run only when this test binary has not yet initialized `PAGE_MAP`
         // (such as under Miri, or standalone test runs). Even when initialized,
         // arbitrary non-heap pointers must return null without faulting.
         let mut rng = StdRng::seed_from_u64(0x9A6E_0001);

@@ -189,6 +189,7 @@ pub(crate) struct BlockForFree {
 }
 
 impl BlockForFree {
+    #[inline(always)]
     fn new(block: BlockPtr, was_guarded: WasGuarded) -> Self {
         Self { block, was_guarded }
     }
@@ -205,14 +206,17 @@ impl BlockForFree {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn block(&self) -> BlockPtr {
         self.block
     }
 
+    #[inline(always)]
     pub(crate) fn was_guarded(&self) -> WasGuarded {
         self.was_guarded
     }
 
+    #[inline(always)]
     pub(crate) fn is_guarded(&self) -> bool {
         self.was_guarded == WasGuarded::Yes
     }

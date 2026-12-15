@@ -236,13 +236,13 @@ impl CurrentThreadLocals {
         if self.count() == 0 {
             return;
         }
-        // End the scoped view before entering the allocator free path, which
-        // may itself consult current-thread TLS.
+        // Clear the thread's TLS slot before entering the allocator free path,
+        // which may itself consult current-thread TLS.
         let Self { ptr, .. } = self;
+        set_thread_locals_ptr(thread_locals_empty_ptr());
         // SAFETY: a positive count distinguishes this thread's allocated block
         // from the immutable empty sentinel.
         unsafe { mi_free(ptr.as_ptr().cast()) };
-        set_thread_locals_ptr(thread_locals_empty_ptr());
     }
 }
 

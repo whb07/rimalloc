@@ -749,6 +749,7 @@ impl PagePtr {
     /// # Safety
     /// `self` must identify live initialized page metadata registered for the
     /// free operation, and `current` must identify the executing thread.
+    #[inline(always)]
     pub(crate) unsafe fn snapshot_free_route(
         self,
         current: crate::types::ThreadId,

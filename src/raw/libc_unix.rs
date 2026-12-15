@@ -103,13 +103,6 @@ mod c_fast_aliases {
         unsafe { crate::allocator::free::mi_free_generic_mt(page, p) };
     }
 
-    #[cold]
-    #[inline(never)]
-    fn oom_null() -> *mut c_void {
-        crate::pal::set_errno(crate::pal::ENOMEM);
-        core::ptr::null_mut()
-    }
-
     /// The assembly's allocation miss target. It inlines the generic path's
     /// body rather than calling `_mi_malloc_generic`, so a miss costs no extra
     /// call layer even though `errno` must be set after it here.
@@ -123,7 +116,7 @@ mod c_fast_aliases {
             crate::allocator::page::malloc_generic_entry(theap, size, zero_huge_alignment)
         } {
             Some(block) => block.as_c_void(),
-            None => oom_null(),
+            None => crate::raw::oom_null(),
         }
     }
 
@@ -323,13 +316,25 @@ mod unix_alloc {
 
     #[cfg(not(mi_c_malloc_fast))]
     use crate::raw::bootstrap;
+    pub(super) use crate::raw::finish_alloc;
 
-    #[inline(always)]
-    pub(super) fn finish_alloc(p: *mut c_void) -> *mut c_void {
-        if p.is_null() {
-            crate::pal::set_errno(crate::pal::ENOMEM);
+    #[cfg(not(mi_c_malloc_fast))]
+    #[cold]
+    #[inline(never)]
+    fn bootstrap_alloc_cold(
+        state: crate::allocator::init::InterposedAlloc,
+        alloc: impl FnOnce() -> *mut c_void,
+    ) -> Option<*mut c_void> {
+        let p = alloc();
+        if !p.is_null() {
+            Some(p)
+        } else if state == crate::allocator::init::InterposedAlloc::BeforeAttach {
+            // The bootstrap table is full, which the loader's own few
+            // allocations never do: the allocator can initialize by now.
+            None
+        } else {
+            Some(crate::raw::oom_null())
         }
-        p
     }
 
     /// Serves an allocation from the bootstrap allocator while the main
@@ -348,17 +353,7 @@ mod unix_alloc {
         if state == InterposedAlloc::Allocator {
             return None;
         }
-        let p = alloc();
-        if !p.is_null() {
-            Some(p)
-        } else if state == InterposedAlloc::BeforeAttach {
-            // The bootstrap table is full, which the loader's own few
-            // allocations never do: the allocator can initialize by now.
-            None
-        } else {
-            crate::pal::set_errno(crate::pal::ENOMEM);
-            Some(p)
-        }
+        bootstrap_alloc_cold(state, alloc)
     }
 
     // `always`: each export (`malloc`, `__libc_malloc`) should carry the fast
@@ -370,7 +365,7 @@ mod unix_alloc {
         if let Some(p) = unsafe { bootstrap_alloc(|| bootstrap::malloc(size)) } {
             return p;
         }
-        finish_alloc(crate::allocator::alloc::mi_malloc(size))
+        crate::raw::alloc_malloc_errno(size)
     }
 
     #[inline]
@@ -444,9 +439,7 @@ mod libc_aliases {
 
         use crate::raw::bootstrap;
 
-        use super::super::unix_alloc::{
-            bootstrap_alloc, finish_alloc, mi_unix_free, mi_unix_malloc,
-        };
+        use super::super::unix_alloc::{bootstrap_alloc, mi_unix_free, mi_unix_malloc};
 
         // `always`, as for `mi_unix_malloc`.
         #[inline(always)]
@@ -454,7 +447,7 @@ mod libc_aliases {
             if let Some(p) = unsafe { bootstrap_alloc(|| bootstrap::calloc(count, size)) } {
                 return p;
             }
-            finish_alloc(crate::allocator::alloc::mi_calloc(count, size))
+            crate::raw::alloc_calloc_errno(count, size)
         }
 
         /// # Safety

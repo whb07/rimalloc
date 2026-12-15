@@ -6,7 +6,6 @@ use core::ffi::c_void;
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::page::{mi_page_is_huge, mi_page_usable_block_size};
 use crate::allocator::tracking::{mi_track_mem_defined, mi_track_mem_noaccess};
-use crate::types::freelist_wrappers::mi_page_keys;
 use crate::types::{
     Block, DiagnosticError, MI_DEBUG_PADDING, MI_MAX_ALIGN_SIZE, MI_PADDING, MI_PADDING_CHECK, Page,
 };
@@ -43,7 +42,7 @@ pub(super) unsafe fn mi_page_decode_padding(
         let metadata = padding.read();
         let delta = metadata.delta().get() as usize;
         let canary = metadata.canary().get();
-        let keys = crate::types::PageKeys::from_raw(mi_page_keys(page));
+        let keys = Page::keys(page);
         let canary_ok =
             crate::types::PaddingCanary::from_page_block_keys(page_ptr, block_ptr, keys).get()
                 == canary;

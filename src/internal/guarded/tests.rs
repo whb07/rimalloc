@@ -44,14 +44,10 @@ fn guarded_decision_uses_guarded_when_count_expires_in_range() {
 }
 
 #[test]
-fn guarded_decision_resets_to_one_when_count_expires_out_of_range() {
+fn guarded_decision_keeps_count_armed_when_expired_out_of_range() {
     let decision = GuardedSampler::from_clamped(64, 128, 7, 1).decide(129);
-    assert_eq!(
-        decision,
-        GuardedDecision::SkipAndUpdate {
-            next_sample_count: 1,
-        }
-    );
+    assert_eq!(decision, GuardedDecision::SkipUnchanged);
+    assert_eq!(decision.next_sample_count(), None);
     assert!(!decision.is_guarded());
 }
 

@@ -91,18 +91,8 @@ fn upstream_bin4(size: usize) -> u8 {
     if wsize <= 1 {
         return 1;
     }
-    if cfg!(target_pointer_width = "32") && wsize <= 4 {
+    if wsize <= 8 {
         return ((wsize + 1) & !1) as u8;
-    }
-    if cfg!(target_pointer_width = "64") && wsize <= 8 {
-        return ((wsize + 1) & !1) as u8;
-    }
-    if !cfg!(any(
-        target_pointer_width = "32",
-        target_pointer_width = "64"
-    )) && wsize <= 8
-    {
-        return wsize as u8;
     }
     if wsize > LARGE_WSIZE_MAX_FOR_BIN_TEST {
         return MI_BIN_HUGE as u8;

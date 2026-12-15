@@ -188,7 +188,7 @@ impl PageBatchBenchFixture {
                 return false;
             };
             let local = unsafe { self.page.local_free() };
-            let _ = unsafe { batch.collect_into(&owner, local) };
+            unsafe { batch.collect_into(&owner, local) };
             true
         }
     }

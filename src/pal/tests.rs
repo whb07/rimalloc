@@ -256,74 +256,12 @@ fn prop_memcpy_and_memset_preserve_neighbors_across_sizes_and_alignments() {
     }
 }
 
-#[test]
-fn prop_table_or_inline_element_selects_table_or_inline_slice() {
-    use core::mem::offset_of;
-    use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
-
-    #[repr(C, align(64))]
-    struct Header {
-        tag: usize,
-        table: *mut u8,
-        pad: [u8; 48],
-    }
-
-    const ELEMENT_SIZE: usize = 24;
-    const SHIFT: u32 = 6; // 64-byte inline stride
-
-    #[repr(C, align(64))]
-    struct Backing([u8; 64 * 16]);
-
-    let mut backing = Backing([0u8; 64 * 16]);
-    let mut external = [0u8; ELEMENT_SIZE * 16];
-    let base = backing.0.as_mut_ptr();
-    let table_ptr = external.as_mut_ptr();
-    let mut rng = StdRng::seed_from_u64(0x7AB1_E001);
-
-    // Inline mode: `table` is null.
-    // SAFETY: `backing` is aligned and large enough for `Header` at offset 0.
-    unsafe {
-        base.cast::<Header>().write(Header {
-            tag: 1,
-            table: ptr::null_mut(),
-            pad: [0; 48],
-        });
-    }
-    for _ in 0..32 {
-        let index = rng.gen_range(0..16);
-        // SAFETY: `index << SHIFT` stays within `backing`.
-        let got = unsafe {
-            super::table_or_inline_element::<{ offset_of!(Header, table) }, ELEMENT_SIZE, SHIFT>(
-                base, index,
-            )
-        };
-        assert_eq!(got, unsafe { base.add(index << SHIFT) });
-    }
-
-    // Separate-table mode: `table` points to `external`.
-    // SAFETY: `table_ptr` points to `16 * ELEMENT_SIZE` bytes.
-    unsafe {
-        (*base.cast::<Header>()).table = table_ptr;
-    }
-    for _ in 0..32 {
-        let index = rng.gen_range(0..16);
-        // SAFETY: `index * ELEMENT_SIZE` stays within `external`.
-        let got = unsafe {
-            super::table_or_inline_element::<{ offset_of!(Header, table) }, ELEMENT_SIZE, SHIFT>(
-                base, index,
-            )
-        };
-        assert_eq!(got, unsafe { table_ptr.add(index * ELEMENT_SIZE) });
-    }
-}
-
 #[cfg(all(unix, mi_os_process))]
 #[test]
-fn out_stderr_preserves_errno_even_when_write_fails() {
+fn write_stderr_preserves_errno_even_when_write_fails() {
     // Isolate FD 2 manipulation in a subprocess so parallel unit tests in the
     // parent process never observe a closed or replaced stderr descriptor.
-    const CHILD_ENV: &str = "RIMALLOC_OUT_STDERR_ERRNO_CHILD";
+    const CHILD_ENV: &str = "RIMALLOC_WRITE_STDERR_ERRNO_CHILD";
     if std::env::var_os(CHILD_ENV).is_some() {
         // SAFETY: this child process runs only this single-threaded check.
         unsafe {
@@ -332,7 +270,7 @@ fn out_stderr_preserves_errno_even_when_write_fails() {
             super::write_stderr(b"errno-check");
             let after = *super::backend::sys::errno_location();
             *super::backend::sys::errno_location() = 0;
-            assert_eq!(after, 42, "out_stderr clobbered thread errno");
+            assert_eq!(after, 42, "write_stderr clobbered thread errno");
         }
         return;
     }
@@ -342,7 +280,7 @@ fn out_stderr_preserves_errno_even_when_write_fails() {
         .env(CHILD_ENV, "1")
         .args([
             "--exact",
-            "pal::tests::out_stderr_preserves_errno_even_when_write_fails",
+            "pal::tests::write_stderr_preserves_errno_even_when_write_fails",
             "--nocapture",
         ])
         .status()
@@ -368,7 +306,6 @@ fn decommit_failure_returns_err() {
 /// race other tests reading it.
 #[cfg(all(
     mi_os_process,
-    not(miri),
     any(target_os = "linux", target_os = "macos", target_os = "freebsd")
 ))]
 #[test]

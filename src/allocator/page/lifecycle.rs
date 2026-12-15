@@ -117,10 +117,13 @@ pub(crate) unsafe fn collect_remote_for_page<O: crate::types::PageFreeListOwner>
     page: &O,
     detached: DetachedRemoteList,
     local: LocalFreeList,
-) -> Result<LocalFreeList, BatchValidationError> {
+) -> Result<(), BatchValidationError> {
     match unsafe { detached.into_batch(page) } {
-        Ok(None) => Ok(local),
-        Ok(Some(batch)) => Ok(unsafe { batch.collect_into(page, local) }),
+        Ok(None) => Ok(()),
+        Ok(Some(batch)) => {
+            unsafe { batch.collect_into(page, local) };
+            Ok(())
+        }
         Err(error) => Err(report_remote_list_corruption(error)),
     }
 }

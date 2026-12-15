@@ -54,6 +54,17 @@ int main(int argc, char **argv) {
     return p[0] == 0x7F ? 0 : 1;
   }
 
+  if (strcmp(argv[1], "oob") == 0) {
+    /* 10-byte request lives in a 24-byte block (16-byte usable + 8-byte trailer);
+       intra-block slack [10..16) and trailer [16..24) must stay poisoned. */
+    volatile uint8_t *p = (volatile uint8_t *)rimalloc_alloc(10, 1);
+    assert(p != NULL);
+    p[9] = 0x42;
+    p[12] = 0x99;
+    rimalloc_free((void *)p);
+    return 0;
+  }
+
   return 3;
 }
 """
@@ -141,7 +152,12 @@ def main() -> int:
             f"expected ASan use-after-poison failure, got rc={uaf.returncode}:\n{uaf.stderr}"
         )
 
-    print("ok: track-asan links cleanly without ASan and catches UAF under -fsanitize=address")
+        oob = run([str(exe), "oob"], env=env, check=False, capture_output=True)
+        assert oob.returncode != 0 and "AddressSanitizer" in oob.stderr, (
+            f"expected ASan intra-block slack OOB failure, got rc={oob.returncode}:\n{oob.stderr}"
+        )
+
+    print("ok: track-asan links cleanly without ASan and catches UAF + slack OOB under -fsanitize=address")
     return 0
 
 

@@ -102,7 +102,7 @@ unsafe fn heap_stats_borrowed<'a>(heap: HeapPtr) -> Option<&'a AtomicStats> {
     }
     // SAFETY: the borrowed live heap remains associated while its current-thread theap is queried.
     let theap = unsafe { _mi_heap_theap_peek(heap.as_ptr()) };
-    if theap.is_null() {
+    if !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(theap) } {
         Some(unsafe { &*ptr::addr_of!((*heap.as_ptr()).stats) })
     } else {
         // SAFETY: `_mi_heap_theap_peek` returned this current thread's live local thread heap.

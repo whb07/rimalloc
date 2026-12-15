@@ -72,15 +72,7 @@ macro_rules! define_ptr_wrapper {
 
 #[inline(always)]
 pub(crate) fn ptr_exposed_addr<T>(ptr: *const T) -> usize {
-    #[cfg(miri)]
-    {
-        ptr.addr()
-    }
-
-    #[cfg(not(miri))]
-    {
-        ptr as usize
-    }
+    ptr.addr()
 }
 
 #[inline(always)]
@@ -95,34 +87,18 @@ pub(crate) fn ptr_is_aligned<T>(ptr: *const T, alignment: usize) -> bool {
 
 #[inline(always)]
 pub(crate) fn ptr_align_up<T>(ptr: *const T, alignment: usize) -> *mut c_void {
-    #[cfg(miri)]
-    {
-        ptr.cast::<u8>()
-            .map_addr(|addr| crate::internal::_mi_align_up(addr, alignment))
-            .cast_mut()
-            .cast::<c_void>()
-    }
-
-    #[cfg(not(miri))]
-    {
-        crate::internal::_mi_align_up(ptr_exposed_addr(ptr), alignment) as *mut c_void
-    }
+    ptr.cast::<u8>()
+        .map_addr(|addr| crate::internal::_mi_align_up(addr, alignment))
+        .cast_mut()
+        .cast::<c_void>()
 }
 
 #[inline(always)]
 pub(crate) fn ptr_align_down<T>(ptr: *const T, alignment: usize) -> *mut c_void {
-    #[cfg(miri)]
-    {
-        ptr.cast::<u8>()
-            .map_addr(|addr| crate::internal::_mi_align_down(addr, alignment))
-            .cast_mut()
-            .cast::<c_void>()
-    }
-
-    #[cfg(not(miri))]
-    {
-        crate::internal::_mi_align_down(ptr_exposed_addr(ptr), alignment) as *mut c_void
-    }
+    ptr.cast::<u8>()
+        .map_addr(|addr| crate::internal::_mi_align_down(addr, alignment))
+        .cast_mut()
+        .cast::<c_void>()
 }
 
 define_ptr_wrapper!(PagePtr, Page, "Non-null, aligned raw page metadata");

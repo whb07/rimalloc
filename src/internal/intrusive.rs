@@ -138,11 +138,10 @@ mod tests {
     fn push_unlink_and_iter_preserve_doubly_linked_invariants() {
         let mut head: *mut TestNode = ptr::null_mut();
         let mut nodes = [TestNode::new(1), TestNode::new(2), TestNode::new(3)];
-        let n0 = NonNull::from(&mut nodes[0]);
-        let n1 = NonNull::from(&mut nodes[1]);
-        let n2 = NonNull::from(&mut nodes[2]);
-
         unsafe {
+            let n0 = NonNull::new_unchecked(ptr::addr_of_mut!(nodes[0]));
+            let n1 = NonNull::new_unchecked(ptr::addr_of_mut!(nodes[1]));
+            let n2 = NonNull::new_unchecked(ptr::addr_of_mut!(nodes[2]));
             assert_eq!(push_front::<TestLinks>(&mut head, n0), None);
             assert_eq!(push_front::<TestLinks>(&mut head, n1), Some(n0));
             assert_eq!(push_front::<TestLinks>(&mut head, n2), Some(n1));
@@ -158,7 +157,7 @@ mod tests {
 
             // Unlink middle.
             unlink::<TestLinks>(&mut head, n1);
-            assert!(nodes[1].prev.is_null() && nodes[1].next.is_null());
+            assert!((*n1.as_ptr()).prev.is_null() && (*n1.as_ptr()).next.is_null());
             assert_eq!(iter::<TestLinks>(head).count(), 2);
 
             // Idempotent unlink of already-detached node leaves head intact.

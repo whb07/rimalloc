@@ -21,8 +21,7 @@ use crate::types::{
 };
 pub(crate) use tls::{
     __mi_theap_empty, _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek,
-    _mi_theap_default, _mi_thread_is_initialized, MI_THEAP_INITASNULL, mi_theap_main_tls_peek,
-    mi_theap_main_tls_set,
+    _mi_theap_default, _mi_thread_is_initialized, mi_theap_main_tls_peek, mi_theap_main_tls_set,
 };
 
 const fn empty_queue(sz: usize) -> PageQueue {
@@ -457,21 +456,17 @@ unsafe fn mi_process_init_inner() {
 static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
 
 /// Reseeds `theap_main.random` once using the platform's cryptographic entropy
-/// source as soon as the platform reports it safe to call.
+/// source after process initialization finishes (needed on platforms where
+/// `RANDOM_BUF_DURING_HEAP_INIT` is false).
 ///
 /// Only the main thread reseeds, since it alone uses `theap_main.random`.
-/// Process initialization tries first; where that runs before strong entropy
-/// is available (a Windows DLL attaches under the loader lock), the main
-/// thread's next page initialization retries (see
-/// [`mi_main_random_reseed_before_keys`]).
 ///
 /// # Safety
 ///
 /// Must be called after `mi_process_init_inner()` has initialized `theap_main`.
-pub(crate) unsafe fn _mi_reinit_main_random_if_weak() {
+unsafe fn reinit_main_random_if_weak() {
     if MAIN_RANDOM_REINIT.is_done()
         || !mi_is_main_thread_fast()
-        || !crate::pal::random_buf_ready()
         || !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(THEAP_MAIN.as_ptr()) }
     {
         return;
@@ -486,22 +481,6 @@ pub(crate) unsafe fn _mi_reinit_main_random_if_weak() {
     });
 }
 
-/// Upgrades the main thread heap's random state before `theap` draws page keys
-/// from it, if process initialization could not: a Windows DLL initializes
-/// under the loader lock, without strong entropy, and on that platform no later
-/// initialization step runs on the main thread.
-///
-/// # Safety
-///
-/// `theap` must be the live, initialized heap of the calling thread.
-#[inline]
-pub(crate) unsafe fn mi_main_random_reseed_before_keys(theap: *mut ThreadHeap) {
-    if ptr::eq(theap, THEAP_MAIN.as_ptr()) && !MAIN_RANDOM_REINIT.is_done() {
-        // SAFETY: `theap_main` is initialized, as the caller guarantees for `theap`.
-        unsafe { _mi_reinit_main_random_if_weak() };
-    }
-}
-
 #[inline(never)]
 pub(crate) unsafe fn _mi_auto_process_init() {
     OS_PRELOADING.store(false, Ordering::Relaxed);
@@ -509,7 +488,7 @@ pub(crate) unsafe fn _mi_auto_process_init() {
     mi_heap_main_init();
     OPTIONS_POST_INIT.call_once(options_post_init);
     // SAFETY: `mi_process_init_inner()` initialized `theap_main` above.
-    unsafe { _mi_reinit_main_random_if_weak() };
+    unsafe { reinit_main_random_if_weak() };
     // Registered after initialization: registration may allocate.
     // On macOS interposition builds, libmalloc drives fork quiescence in
     // subsystem order through `mi_introspection.{force_lock,force_unlock,reinit_lock}`
@@ -590,8 +569,8 @@ pub(crate) unsafe fn mi_process_done() {
 
     unsafe {
         let destroy_on_exit = option_is_enabled(OptionId::DestroyOnExit);
-        crate::allocator::threadlocal::_mi_thread_locals_done();
         if destroy_on_exit {
+            crate::allocator::threadlocal::_mi_thread_locals_done();
             crate::pal::thread_exit_hook_remove();
             subproc::unsafe_destroy_all();
         }

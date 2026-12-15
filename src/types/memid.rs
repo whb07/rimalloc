@@ -95,6 +95,9 @@ pub(crate) enum MemId {
     } = 3,
     Os {
         flags: MemFlags,
+        /// Uncommitted trailing pages left past the committed aligned subrange
+        /// on backends that over-reserve without partial unmap (Windows).
+        uncommitted_tail_pages: u32,
         base: Option<OsMemPtr>,
         size: ReservedBytes,
     } = 4,
@@ -126,8 +129,21 @@ impl MemId {
         zero: InitiallyZero,
         pinned: Pinned,
     ) -> Self {
+        Self::os_with_uncommitted_tail(base, size, committed, zero, pinned, 0)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn os_with_uncommitted_tail(
+        base: Option<OsMemPtr>,
+        size: ReservedBytes,
+        committed: InitiallyCommitted,
+        zero: InitiallyZero,
+        pinned: Pinned,
+        uncommitted_tail_pages: u32,
+    ) -> Self {
         Self::Os {
             flags: MemFlags::new(committed, zero, pinned),
+            uncommitted_tail_pages,
             base,
             size,
         }
@@ -257,9 +273,15 @@ impl MemId {
     #[inline(always)]
     pub(crate) const fn as_os(self) -> Option<OsMemId> {
         match self {
-            Self::Os { flags, base, size } => Some(OsMemId {
+            Self::Os {
+                flags,
+                uncommitted_tail_pages,
                 base,
                 size,
+            } => Some(OsMemId {
+                base,
+                size,
+                uncommitted_tail_pages,
                 initially_committed: InitiallyCommitted(flags.initially_committed()),
                 initially_zero: InitiallyZero(flags.initially_zero()),
                 pinned: Pinned(flags.is_pinned()),
@@ -328,6 +350,7 @@ pub(crate) struct Pinned(pub(crate) bool);
 pub(crate) struct OsMemId {
     pub(crate) base: Option<OsMemPtr>,
     pub(crate) size: ReservedBytes,
+    pub(crate) uncommitted_tail_pages: u32,
     pub(crate) initially_committed: InitiallyCommitted,
     pub(crate) initially_zero: InitiallyZero,
     pub(crate) pinned: Pinned,

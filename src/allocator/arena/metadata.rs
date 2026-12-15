@@ -270,6 +270,9 @@ unsafe fn mi_arenas_add(subproc: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
             }
             .is_ok()
             {
+                // SAFETY: the published arena retains a live initialized
+                // subproc pointer whose atomic counter tracks registered arenas.
+                unsafe { (*(*arena).subproc).stats.arena_count.increase(1) };
                 return true;
             }
         }
@@ -327,7 +330,6 @@ unsafe fn mi_arenas_add(subproc: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Initialize and publish an arena over caller-provided OS backing.
 ///
 /// # Safety

@@ -552,12 +552,12 @@ fn remote_batch_splices_destinations_and_subtracts_used_once() {
             let batch = RemoteFreeBatch::from_detached(page, fixture.block(0), capacity, used)
                 .expect("valid synthetic remote batch");
             let owner = LocalPage::new_unchecked(page);
-            let collected = batch.collect_into(&owner, local);
+            batch.collect_into(&owner, local);
 
             let expected = ListOrder::from_slices(&[0, 1, 2], destination);
+            let collected = fixture.page().local_free();
             assert_eq!(fixture.order_from(collected.head()), expected);
             assert_eq!(fixture.page().used().get(), 4);
-            assert_eq!(fixture.page().local_free().as_raw(), collected.as_raw());
         }
     }
 }
@@ -973,7 +973,7 @@ fn randomized_reference_algorithms_match_batch_transitions() {
             let batch = batch_result.expect("checked successful remote conversion");
             let owner = LocalPage::new_unchecked(candidate.page());
             let local = candidate.page().local_free();
-            let _ = batch.collect_into(&owner, local);
+            batch.collect_into(&owner, local);
 
             assert_eq!(
                 reference.order_from(reference.page().local_free().head()),

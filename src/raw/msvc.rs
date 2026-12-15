@@ -4,15 +4,7 @@
 
 use core::ffi::c_void;
 
-use super::aligned_failure;
-
-#[inline(always)]
-fn finish_alloc(p: *mut c_void) -> *mut c_void {
-    if p.is_null() {
-        crate::pal::set_errno(crate::pal::ENOMEM);
-    }
-    p
-}
+use super::{aligned_failure, alloc_calloc_errno, alloc_malloc_errno, finish_alloc};
 
 /// Sets `errno` from `alignment` if an aligned allocation returned null.
 #[inline(always)]
@@ -62,14 +54,14 @@ pub unsafe extern "C" fn free(block: *mut c_void) {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
-    finish_alloc(crate::allocator::alloc::mi_malloc(size))
+    alloc_malloc_errno(size)
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _malloc_base(size: usize) -> *mut c_void {
-    finish_alloc(crate::allocator::alloc::mi_malloc(size))
+    alloc_malloc_errno(size)
 }
 
 /// # Safety
@@ -90,14 +82,14 @@ pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _calloc_base(count: usize, size: usize) -> *mut c_void {
-    finish_alloc(crate::allocator::alloc::mi_calloc(count, size))
+    alloc_calloc_errno(count, size)
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
-    finish_alloc(crate::allocator::alloc::mi_calloc(count, size))
+    alloc_calloc_errno(count, size)
 }
 
 /// # Safety

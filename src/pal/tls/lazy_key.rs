@@ -16,7 +16,6 @@ pub(super) struct LazyKey {
 
 impl LazyKey {
     const UNINIT: u64 = u64::MAX;
-    const INITIALIZING: u64 = u64::MAX - 1;
 
     pub(super) const fn new() -> Self {
         Self {
@@ -26,13 +25,13 @@ impl LazyKey {
 
     #[inline]
     pub(super) fn exists(&self) -> bool {
-        self.key.load(Ordering::Acquire) < Self::INITIALIZING
+        self.key.load(Ordering::Acquire) != Self::UNINIT
     }
 
     #[inline]
     pub(super) fn get(&self) -> *mut c_void {
         let key = self.key.load(Ordering::Acquire);
-        if key >= Self::INITIALIZING {
+        if key == Self::UNINIT {
             return ptr::null_mut();
         }
         // SAFETY: `key` was created by `pthread_key_create` and remains valid.
@@ -41,63 +40,42 @@ impl LazyKey {
 
     #[inline(never)]
     fn ensure_key(&self) -> Option<u64> {
-        loop {
-            let key = self.key.load(Ordering::Acquire);
-            if key < Self::INITIALIZING {
-                return Some(key);
+        let existing = self.key.load(Ordering::Acquire);
+        if existing != Self::UNINIT {
+            return Some(existing);
+        }
+
+        let mut created: sys::pthread_key_t = 0;
+        // SAFETY: `created` is writable; a `None` destructor keeps the slot
+        // readable during thread teardown. Creating speculatively and racing
+        // on CAS avoids holding a spin state across a concurrent `fork()`.
+        if unsafe { sys::pthread_key_create(&raw mut created, None) } != 0 {
+            return None;
+        }
+        let encoded = super::super::posix::encode_pthread_key(created);
+        if encoded == Self::UNINIT {
+            // SAFETY: `created` was just allocated above and is unpublished.
+            let _ = unsafe { sys::pthread_key_delete(created) };
+            return None;
+        }
+        match self
+            .key
+            .compare_exchange(Self::UNINIT, encoded, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Some(encoded),
+            Err(winner) => {
+                // SAFETY: another thread published `winner` first; discard our
+                // unpublished key.
+                let _ = unsafe { sys::pthread_key_delete(created) };
+                (winner != Self::UNINIT).then_some(winner)
             }
-            if key == Self::UNINIT {
-                if self
-                    .key
-                    .compare_exchange(
-                        Self::UNINIT,
-                        Self::INITIALIZING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    let mut created: sys::pthread_key_t = 0;
-                    // SAFETY: `created` is writable; a `None` destructor keeps
-                    // the slot readable during thread teardown.
-                    let ok = unsafe { sys::pthread_key_create(&raw mut created, None) } == 0;
-                    let created = super::super::posix::encode_pthread_key(created);
-                    if ok && created < Self::INITIALIZING {
-                        if self
-                            .key
-                            .compare_exchange(
-                                Self::INITIALIZING,
-                                created,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_ok()
-                        {
-                            return Some(created);
-                        }
-                        // SAFETY: `delete()` raced with key creation; drop the
-                        // unpublished key instead of overwriting a newer one.
-                        let _ = unsafe { sys::pthread_key_delete(created as sys::pthread_key_t) };
-                        continue;
-                    }
-                    let _ = self.key.compare_exchange(
-                        Self::INITIALIZING,
-                        Self::UNINIT,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                    return None;
-                }
-                continue;
-            }
-            core::hint::spin_loop();
         }
     }
 
     #[inline]
     pub(super) fn set(&self, value: *mut c_void) {
         let key = self.key.load(Ordering::Acquire);
-        let key = if key < Self::INITIALIZING {
+        let key = if key != Self::UNINIT {
             key
         } else if value.is_null() {
             return;
@@ -114,7 +92,7 @@ impl LazyKey {
     /// Releases the underlying `pthread` key at process/library teardown.
     pub(super) fn delete(&self) {
         let key = self.key.swap(Self::UNINIT, Ordering::AcqRel);
-        if key < Self::INITIALIZING {
+        if key != Self::UNINIT {
             // SAFETY: `key` came from `pthread_key_create` and is deleted once.
             let _ = unsafe { sys::pthread_key_delete(key as sys::pthread_key_t) };
         }

@@ -25,15 +25,13 @@ fn align_managed_memory(start: *mut c_void, size: usize) -> Option<(*mut c_void,
 /// # Safety
 /// `arena` must remain live and initialized, and `range` must identify slices
 /// within its backing that this allocation transition exclusively claimed.
-/// `commit_size` and `already_committed` must accurately describe that range's
-/// OS commitment and accounting. The backing must remain valid for the selected
-/// commit primitive. Arena teardown and non-protocol bitmap mutation must not
-/// race this operation.
+/// `commit_size` must accurately describe that range's OS commitment. The
+/// backing must remain valid for the selected commit primitive. Arena teardown
+/// and non-protocol bitmap mutation must not race this operation.
 pub(super) unsafe fn mi_arena_commit(
     arena: ArenaPtr,
     range: crate::types::SliceRange,
     commit_size: crate::types::CommittedBytes,
-    already_committed: crate::types::CommittedBytes,
 ) -> Option<crate::types::InitiallyZero> {
     // SAFETY: the claimed range is within the caller-stabilized arena backing;
     // its start slice therefore projects a valid commit-range address.
@@ -42,12 +40,7 @@ pub(super) unsafe fn mi_arena_commit(
             .as_ptr()
             .cast::<c_void>()
     };
-    let size = commit_size.get();
-    if !already_committed.is_zero() {
-        unsafe { _mi_os_commit_ex(start, size, already_committed) }.ok()
-    } else {
-        unsafe { _mi_os_commit(start, size) }.ok()
-    }
+    unsafe { _mi_os_commit(start, commit_size.get()) }.ok()
 }
 
 #[derive(Clone, Copy)]

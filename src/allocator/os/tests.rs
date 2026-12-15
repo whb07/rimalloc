@@ -154,6 +154,7 @@ fn os_memid(base: *mut c_void, size: usize) -> OsMemId {
     OsMemId {
         base: OsMemPtr::new(base),
         size: ReservedBytes::new(size),
+        uncommitted_tail_pages: 0,
         initially_committed: InitiallyCommitted(true),
         initially_zero: InitiallyZero(false),
         pinned: Pinned(false),
@@ -318,25 +319,30 @@ fn os_free_backing_range_validates_interior_usable_geometry() {
     let usable = NonNull::new(base.map_addr(|address| address + 16));
     let os = os_memid(base, 64);
 
-    let range = OsFreeBackingRange::from_usable(
-        usable,
-        ReservedBytes::new(32),
-        os,
-        ReservedBytes::new(64),
-        true,
-        page,
-    )
-    .unwrap();
+    // Without an uncommitted tail, all pages from `align_down(offset)` to
+    // `backing_size` are committed even when `usable_size` is smaller (e.g.
+    // after `good_alloc_size` tier rounding).
+    let range =
+        OsFreeBackingRange::from_usable(usable, ReservedBytes::new(32), os, true, page).unwrap();
     let (range_base, range_size, committed) = primitive_plan(range);
     assert_eq!(range_base.as_ptr(), base);
     assert_eq!(range_size, ReservedBytes::new(64));
-    assert_eq!(committed.get(), 32);
+    assert_eq!(committed.get(), 48);
+
+    // With an uncommitted tail (Windows over-reserve without partial unmap),
+    // the tail is excluded from `committed` even when `usable_size` spans to
+    // the end of the reservation (`mi_page_full_size`).
+    let mut os_with_tail = os_memid(base, 64);
+    os_with_tail.uncommitted_tail_pages = 1;
+    let tailed =
+        OsFreeBackingRange::from_usable(usable, ReservedBytes::new(48), os_with_tail, true, page)
+            .unwrap();
+    assert_eq!(primitive_plan(tailed).2.get(), 32);
 
     let full_range = OsFreeBackingRange::from_usable_with_mode(
         usable,
         ReservedBytes::new(32),
         os_memid(base, 64),
-        ReservedBytes::new(64),
         true,
         page,
         OsCommitChargeMode::FullBacking,
@@ -345,66 +351,9 @@ fn os_free_backing_range_validates_interior_usable_geometry() {
     assert_eq!(primitive_plan(full_range).2.get(), 64);
 
     let os = os_memid(base, 64);
-    let uncommitted = OsFreeBackingRange::from_usable(
-        usable,
-        ReservedBytes::new(32),
-        os,
-        ReservedBytes::new(64),
-        false,
-        page,
-    )
-    .unwrap();
+    let uncommitted =
+        OsFreeBackingRange::from_usable(usable, ReservedBytes::new(32), os, false, page).unwrap();
     assert_eq!(primitive_plan(uncommitted).2.get(), 0);
-}
-
-#[test]
-fn os_free_backing_range_preserves_legacy_unsized_memid_expansion() {
-    let page = page_size(16);
-    let mut storage = [0u8; 128];
-    let base = aligned_ptr(&mut storage, page.get());
-    let usable = NonNull::new(base.map_addr(|address| address + 16));
-    let os = os_memid(base, 0);
-
-    let range = OsFreeBackingRange::from_usable(
-        usable,
-        ReservedBytes::new(16),
-        os,
-        ReservedBytes::new(32),
-        true,
-        page,
-    )
-    .unwrap();
-    let (range_base, range_size, committed) = primitive_plan(range);
-    assert_eq!(range_base.as_ptr(), base);
-    assert_eq!(range_size, ReservedBytes::new(48));
-    assert_eq!(committed.get(), 16);
-
-    let farther_usable = NonNull::new(base.map_addr(|address| address + 32));
-    let os = os_memid(base, 0);
-    assert!(
-        OsFreeBackingRange::from_usable(
-            farther_usable,
-            ReservedBytes::new(16),
-            os,
-            ReservedBytes::new(16),
-            true,
-            page,
-        )
-        .is_none()
-    );
-    let os = os_memid(base, 0);
-    let uncommitted = OsFreeBackingRange::from_usable(
-        farther_usable,
-        ReservedBytes::new(16),
-        os,
-        ReservedBytes::new(16),
-        false,
-        page,
-    )
-    .unwrap();
-    let (_, size, committed) = primitive_plan(uncommitted);
-    assert_eq!(size, ReservedBytes::new(48));
-    assert_eq!(committed.get(), 0);
 }
 
 #[test]
@@ -414,29 +363,20 @@ fn os_free_backing_range_rejects_invalid_backing_geometry() {
     let base = aligned_ptr(&mut storage, page.get());
     let usable = NonNull::new(base.map_addr(|address| address + 16));
 
+    let zero_size = os_memid(base, 0);
+    assert!(
+        OsFreeBackingRange::from_usable(usable, ReservedBytes::new(16), zero_size, true, page)
+            .is_none()
+    );
+
     let missing_base = os_memid(ptr::null_mut(), 64);
     assert!(
-        OsFreeBackingRange::from_usable(
-            usable,
-            ReservedBytes::new(16),
-            missing_base,
-            ReservedBytes::new(64),
-            true,
-            page,
-        )
-        .is_none()
+        OsFreeBackingRange::from_usable(usable, ReservedBytes::new(16), missing_base, true, page)
+            .is_none()
     );
     let valid = os_memid(base, 64);
     assert!(
-        OsFreeBackingRange::from_usable(
-            None,
-            ReservedBytes::new(16),
-            valid,
-            ReservedBytes::new(64),
-            true,
-            page,
-        )
-        .is_none()
+        OsFreeBackingRange::from_usable(None, ReservedBytes::new(16), valid, true, page).is_none()
     );
 
     let non_page_multiple = os_memid(base, 24);
@@ -445,7 +385,6 @@ fn os_free_backing_range_rejects_invalid_backing_geometry() {
             usable,
             ReservedBytes::new(8),
             non_page_multiple,
-            ReservedBytes::new(24),
             true,
             page,
         )
@@ -457,7 +396,6 @@ fn os_free_backing_range_rejects_invalid_backing_geometry() {
             usable,
             ReservedBytes::new(8),
             misaligned_base,
-            ReservedBytes::new(64),
             true,
             page,
         )
@@ -469,7 +407,6 @@ fn os_free_backing_range_rejects_invalid_backing_geometry() {
             usable,
             ReservedBytes::new(8),
             base_after_usable,
-            ReservedBytes::new(64),
             true,
             page,
         )
@@ -477,15 +414,8 @@ fn os_free_backing_range_rejects_invalid_backing_geometry() {
     );
     let too_small = os_memid(base, 32);
     assert!(
-        OsFreeBackingRange::from_usable(
-            usable,
-            ReservedBytes::new(17),
-            too_small,
-            ReservedBytes::new(32),
-            true,
-            page,
-        )
-        .is_none()
+        OsFreeBackingRange::from_usable(usable, ReservedBytes::new(17), too_small, true, page)
+            .is_none()
     );
 }
 
@@ -498,15 +428,9 @@ fn os_free_backing_range_preserves_pinned_flag() {
 
     let mut pinned_normal = os_memid(base, 64);
     pinned_normal.pinned = Pinned(true);
-    let plan = OsFreeBackingRange::from_usable(
-        usable,
-        ReservedBytes::new(16),
-        pinned_normal,
-        ReservedBytes::new(64),
-        true,
-        page,
-    )
-    .unwrap();
+    let plan =
+        OsFreeBackingRange::from_usable(usable, ReservedBytes::new(16), pinned_normal, true, page)
+            .unwrap();
     assert!(plan.memid.pinned.0);
 }
 
@@ -556,28 +480,14 @@ fn os_free_backing_range_rejects_checked_arithmetic_overflow() {
     let usable = NonNull::new(ptr::without_provenance_mut::<c_void>(usize::MAX - 8));
     let bounded = os_memid(base, usize::MAX - 15);
     assert!(
-        OsFreeBackingRange::from_usable(
-            usable,
-            ReservedBytes::new(32),
-            bounded,
-            ReservedBytes::new(usize::MAX - 15),
-            true,
-            page,
-        )
-        .is_none()
+        OsFreeBackingRange::from_usable(usable, ReservedBytes::new(32), bounded, true, page)
+            .is_none()
     );
 
     let unknown_size = os_memid(base, 0);
     assert!(
-        OsFreeBackingRange::from_usable(
-            usable,
-            ReservedBytes::new(0),
-            unknown_size,
-            ReservedBytes::new(32),
-            true,
-            page,
-        )
-        .is_none()
+        OsFreeBackingRange::from_usable(usable, ReservedBytes::new(0), unknown_size, true, page)
+            .is_none()
     );
 }
 

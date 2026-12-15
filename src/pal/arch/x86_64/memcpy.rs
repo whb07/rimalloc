@@ -900,7 +900,6 @@ unsafe fn optimized_memcpy_avx2_nt(dest: *mut u8, src: *const u8, n: usize) -> *
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

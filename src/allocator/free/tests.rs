@@ -374,3 +374,23 @@ fn prop_macos_classify_allocation_rejects_interior_and_foreign_ptrs() {
         }
     }
 }
+
+/// Regression: `mi_validate_pointer` must accept non-word-aligned pointers
+/// returned by offset-aligned allocations (whose page sets
+/// `HAS_INTERIOR_POINTERS`) instead of rejecting them before page lookup.
+#[test]
+#[cfg(not(miri))]
+fn validate_pointer_accepts_odd_offset_aligned_allocation() {
+    use crate::allocator::aligned::mi_malloc_aligned_at;
+
+    unsafe {
+        let p = mi_malloc_aligned_at(64, 64, 3);
+        assert!(!p.is_null());
+        assert_eq!((p as usize + 3) % 64, 0);
+        assert_ne!((p as usize) % core::mem::size_of::<usize>(), 0);
+        assert!(mi_usable_size(p) >= 64);
+        let lookup = mi_validate_pointer(p, "test_offset_aligned");
+        assert!(matches!(lookup, crate::types::PointerLookup::Valid(_)));
+        mi_free(p);
+    }
+}

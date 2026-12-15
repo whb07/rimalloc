@@ -237,11 +237,10 @@ impl RemoteFreeBatch {
         self,
         owner: &O,
         current: LocalFreeList,
-    ) -> LocalFreeList {
+    ) {
         let owner = owner.page();
         crate::internal::mi_debug_assert!(owner == self.page());
         unsafe { self.tail().set_next(owner, current.head()) };
-        let new_local = LocalFreeList::from_head(self.head());
         unsafe {
             owner.set_local_free(LocalFreeList::from_head(self.head()));
             let used = owner.used();
@@ -250,7 +249,6 @@ impl RemoteFreeBatch {
                 used.get().wrapping_sub(self.len().get()),
             ));
         }
-        new_local
     }
 }
 
@@ -284,7 +282,15 @@ pub(crate) unsafe fn detach_local_free_batch<O: PageFreeListOwner>(
         return Ok(None);
     };
     let capacity = unsafe { page.capacity() };
-    let core = unsafe { scan_detached_chain(page, head, capacity) }?;
+    let core = if cfg!(any(
+        debug_assertions,
+        feature = "secure",
+        feature = "bench-diagnostics"
+    )) {
+        unsafe { scan_detached_chain(page, head, capacity) }?
+    } else {
+        unsafe { scan_trusted_detached_chain(page, head, capacity) }?
+    };
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::local_tail_scan(core.len().get() as usize);
     unsafe { page.set_local_free(LocalFreeList::empty()) };

@@ -36,7 +36,6 @@ pub(crate) const PAGE_READWRITE: DWORD = 0x04;
 pub(crate) const STD_ERROR_HANDLE: DWORD = -12_i32 as DWORD;
 pub(crate) const INVALID_HANDLE_VALUE: HANDLE = core::ptr::without_provenance_mut(usize::MAX);
 pub(crate) const TLS_OUT_OF_INDEXES: DWORD = DWORD::MAX;
-pub(crate) const BCRYPT_USE_SYSTEM_PREFERRED_RNG: DWORD = 2;
 
 pub(crate) const DLL_PROCESS_DETACH: DWORD = 0;
 pub(crate) const DLL_PROCESS_ATTACH: DWORD = 1;
@@ -202,14 +201,9 @@ unsafe extern "system" {
     pub(crate) fn GetNumaHighestNodeNumber(highest_node: *mut u32) -> BOOL;
 }
 
-#[link(name = "bcrypt")]
+#[link(name = "bcryptprimitives", kind = "raw-dylib")]
 unsafe extern "system" {
-    pub(crate) fn BCryptGenRandom(
-        algorithm: *mut c_void,
-        buffer: *mut u8,
-        size: u32,
-        flags: DWORD,
-    ) -> i32;
+    pub(crate) fn ProcessPrng(data: *mut u8, len: usize) -> BOOL;
 }
 
 unsafe extern "C" {

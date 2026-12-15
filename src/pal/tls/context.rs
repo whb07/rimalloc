@@ -35,10 +35,10 @@ pub struct ThreadContext {
 unsafe impl Sync for ThreadContext {}
 
 // SAFETY: the words are plain addresses the allocator only touches from the
-// owning thread, and moving a context while no allocator call is using it is
-// allowed (`thread_context` pins it while in use). Embedders keep contexts in
-// task structures that migrate between CPUs, so this stays `Send`, as it was
-// when the words were `usize`.
+// owning thread. `Send` lets embedders move an unallocated or exited context
+// (or migrate an owning pointer such as `Box<Task>` whose `ThreadContext`
+// address stays fixed) across threads; while a thread can allocate, its
+// `ThreadContext` must remain at a fixed address (`Platform` obligation 1).
 unsafe impl Send for ThreadContext {}
 
 const _: () = {

@@ -134,6 +134,7 @@ impl AtomicThreadFree {
         self.0.store(word.raw(), Ordering::Relaxed);
     }
 
+    #[inline(always)]
     pub(crate) fn try_push(&self, expected: ThreadFreeWord, block: BlockPtr) -> RemotePushResult {
         let new_tf = ThreadFreeWord::from_parts(Some(block), ThreadFreeOwner::Owned);
         match self.0.compare_exchange_weak(

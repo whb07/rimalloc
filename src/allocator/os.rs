@@ -320,13 +320,12 @@ pub(crate) unsafe fn _mi_os_secure_guard_page_set_before(addr: *mut c_void, memi
 /// # Safety
 /// A nonempty `addr..addr+size` must remain a live caller-controlled range
 /// suitable for the active primitive commit operation. OS configuration and
-/// current subprocess statistics must remain live and initialized, and
-/// `stat_size` must match the committed bytes charged on success. Null or empty
-/// input is accepted as a successful no-op.
-pub(crate) unsafe fn _mi_os_commit_ex(
+/// current subprocess statistics must remain live and initialized. Null or
+/// empty input is accepted as a successful no-op.
+#[inline(never)]
+pub(crate) unsafe fn _mi_os_commit(
     addr: *mut c_void,
     size: usize,
-    stat_size: CommittedBytes,
 ) -> Result<InitiallyZero, pal::OsError> {
     // SAFETY: the caller keeps the configuration, subprocess statistics, and
     // nonempty primitive range valid for this coherent commit/accounting epoch.
@@ -347,7 +346,7 @@ pub(crate) unsafe fn _mi_os_commit_ex(
         match pal::commit(range.start_non_null(), csize) {
             Ok(outcome) => {
                 if !subproc.is_null() {
-                    (*subproc).stats.committed.increase(stat_size.get());
+                    (*subproc).stats.committed.increase(size);
                 }
                 Ok(InitiallyZero(outcome.is_zero))
             }
@@ -359,21 +358,6 @@ pub(crate) unsafe fn _mi_os_commit_ex(
             }
         }
     }
-}
-
-/// # Safety
-/// A nonempty `addr..addr+size` must remain a live caller-controlled range
-/// suitable for the active primitive commit operation. OS configuration and
-/// current subprocess statistics must remain live and initialized. Null or
-/// empty input is accepted as a successful no-op.
-#[inline(never)]
-pub(crate) unsafe fn _mi_os_commit(
-    addr: *mut c_void,
-    size: usize,
-) -> Result<InitiallyZero, pal::OsError> {
-    // SAFETY: the full range size is also its committed-byte accounting, and
-    // the remaining lifetime and primitive requirements are inherited.
-    unsafe { _mi_os_commit_ex(addr, size, CommittedBytes::new(size)) }
 }
 
 /// # Safety
@@ -428,6 +412,20 @@ pub(crate) unsafe fn _mi_os_decommit(addr: *mut c_void, size: usize) -> bool {
     // SAFETY: the caller keeps the primitive range live and its full committed
     // size supplies the accounting for an effective decommit.
     unsafe { mi_os_decommit_ex(addr, size, CommittedBytes::new(size)) }.is_ok()
+}
+
+/// Decommits `addr..addr+size` and reports whether the OS actually transitioned
+/// the range to an uncommitted state requiring recommit (and deducted its
+/// committed-byte accounting).
+///
+/// # Safety
+/// `addr..addr+size` must designate a live committed virtual memory range for
+/// the active OS primitive layer.
+#[inline(never)]
+pub(crate) unsafe fn _mi_os_decommit_effective(addr: *mut c_void, size: usize) -> bool {
+    // SAFETY: the caller keeps the committed range live.
+    unsafe { mi_os_decommit_ex(addr, size, CommittedBytes::new(size)) }
+        .is_ok_and(|outcome| outcome.needs_recommit)
 }
 
 /// # Safety
@@ -662,17 +660,11 @@ pub(crate) unsafe fn _mi_os_free_ex(
     // SAFETY: the caller keeps the backing, configuration, primitive dispatch,
     // and accounting subprocess valid for this complete plan/dispatch epoch.
     unsafe {
-        let normalized_size = if os.size.get() == 0 {
-            ReservedBytes::new(good_alloc_size_for_page_size(size.get(), cfg.page_size))
-        } else {
-            os.size
-        };
         let os_page_size = crate::types::OsPageSize::new_unchecked(cfg.page_size);
         let range = OsFreeBackingRange::from_usable_with_mode(
             addr,
             size,
             os,
-            normalized_size,
             still_committed,
             os_page_size,
             OsCommitChargeMode::from_config(cfg),
@@ -808,11 +800,9 @@ unsafe fn mi_os_prim_alloc(
 /// rollback. A successful pair records the mapping and its release metadata but
 /// does not provide exclusive ownership or automatic cleanup. The tuple's
 /// usable aligned address may be interior to or after the MemId's OS backing
-/// base; the MemId base and size govern backing release and accounting.
-/// # Safety
-/// OS configuration, primitive dispatch, and current subprocess statistics must
-/// remain live and initialized. On success, the caller must eventually release
-/// the returned mapping with its paired [`MemId`].
+/// base; the MemId base and size govern backing release and accounting. On
+/// success, the caller must eventually release the returned mapping with its
+/// paired [`MemId`].
 #[inline(never)]
 pub(crate) unsafe fn _mi_os_alloc_aligned(
     size: usize,
@@ -843,6 +833,7 @@ pub(crate) unsafe fn _mi_os_alloc_aligned(
     let mut os_is_zero = false;
     let os_base: *mut c_void;
     let mut os_size = size;
+    let mut uncommitted_tail_pages = 0u32;
     let mut p: *mut c_void = core::ptr::null_mut();
 
     if try_direct_alloc {
@@ -916,6 +907,10 @@ pub(crate) unsafe fn _mi_os_alloc_aligned(
                     return None;
                 };
                 os_is_zero = initially_zero.0;
+                let pre_size = p.addr() - os_base.addr();
+                let tail_bytes = over_size - pre_size - size;
+                crate::internal::mi_assert_internal!(tail_bytes.is_multiple_of(cfg.page_size));
+                uncommitted_tail_pages = u32::try_from(tail_bytes / cfg.page_size).unwrap_or(0);
             }
         } else {
             // SAFETY: checked `over_size` remains a nonzero page multiple; OS
@@ -972,12 +967,13 @@ pub(crate) unsafe fn _mi_os_alloc_aligned(
 
     let ptr = NonNull::new(p)?;
     let os_base = OsMemPtr::new(os_base)?;
-    let memid = MemId::os(
+    let memid = MemId::os_with_uncommitted_tail(
         Some(os_base),
         crate::types::ReservedBytes::new(os_size),
         crate::types::InitiallyCommitted(commit),
         crate::types::InitiallyZero(os_is_zero),
         crate::types::Pinned(os_is_large),
+        uncommitted_tail_pages,
     );
     Some(OsAllocation { ptr, memid })
 }

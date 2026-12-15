@@ -86,9 +86,9 @@ impl GuardedSampler {
                 next_sample_count: self.sample_rate,
             }
         } else {
-            GuardedDecision::SkipAndUpdate {
-                next_sample_count: 1,
-            }
+            // `count == 0` means `self.sample_count` was already `1`, so keep
+            // it armed without a redundant write.
+            GuardedDecision::SkipUnchanged
         }
     }
 }

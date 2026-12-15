@@ -257,19 +257,23 @@ impl ReentrantOnce {
 
         struct CompleteOnDrop<'a> {
             tid: &'a AtomicUsize,
+            completed: bool,
             _guard: AllocLockGuard<'a>,
         }
         impl Drop for CompleteOnDrop<'_> {
             fn drop(&mut self) {
-                self.tid.store(1, Ordering::Release);
+                self.tid
+                    .store(usize::from(self.completed), Ordering::Release);
             }
         }
 
-        let _complete = CompleteOnDrop {
+        let mut complete = CompleteOnDrop {
             tid: &self.tid,
+            completed: false,
             _guard: guard,
         };
         f();
+        complete.completed = true;
     }
 }
 

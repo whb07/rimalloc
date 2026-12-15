@@ -20,10 +20,13 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
-use core::ffi::{CStr, c_char, c_int, c_void};
+#[cfg(not(miri))]
+use core::ffi::c_char;
+use core::ffi::{CStr, c_int, c_void};
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(miri))]
+use core::sync::atomic::Ordering;
 
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
@@ -53,7 +56,7 @@ fn win32_ok(ok: sys::BOOL) -> Result<(), OsError> {
 }
 
 /// Saves and restores the calling thread's Win32 `LastError` across operations
-/// reachable from `free()` (`free`, `decommit`, `reset`, `protect`, `out_stderr`).
+/// reachable from `free()` (`free`, `decommit`, `reset`, `protect`, `write_stderr`).
 struct PreserveLastError(sys::DWORD);
 
 impl PreserveLastError {
@@ -72,9 +75,7 @@ impl Drop for PreserveLastError {
     }
 }
 
-/// True while `loader_attach` holds the Windows PEB loader lock.
-static IN_LOADER_LOCK: AtomicBool = AtomicBool::new(false);
-
+#[cfg(not(miri))]
 fn filetime_ms(time: sys::FILETIME) -> i64 {
     // A `FILETIME` counts 100-nanosecond intervals.
     let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
@@ -274,9 +275,6 @@ impl contract::Threads for Os {
 }
 
 impl contract::Services for Os {
-    /// The system's generator can take loader and heap locks.
-    const RANDOM_BUF_DURING_HEAP_INIT: bool = false;
-
     fn abort() -> ! {
         // SAFETY: ends the calling process.
         unsafe {
@@ -314,27 +312,22 @@ impl contract::Services for Os {
         }
     }
 
-    fn random_buf_ready() -> bool {
-        !IN_LOADER_LOCK.load(Ordering::Acquire)
-    }
-
     fn random_buf(buf: &mut [u8]) -> bool {
-        // Never invoke `BCryptGenRandom` while holding the PEB loader lock:
-        // its first call dynamically loads `bcryptprimitives.dll`.
-        if IN_LOADER_LOCK.load(Ordering::Acquire) {
-            return false;
+        #[cfg(miri)]
+        {
+            let _ = buf;
+            false
         }
-        let Ok(len) = u32::try_from(buf.len()) else {
-            return false;
-        };
-        // SAFETY: `buf` is writable for `len` bytes.
-        unsafe {
-            sys::BCryptGenRandom(
-                ptr::null_mut(),
-                buf.as_mut_ptr(),
-                len,
-                sys::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            ) >= 0
+        #[cfg(not(miri))]
+        {
+            // `ProcessPrng` is imported directly from `bcryptprimitives.dll`, so
+            // the PE loader initializes it before `.CRT$XLB` / `DllMain` run and
+            // calling it never takes the loader lock dynamically.
+            if buf.is_empty() {
+                return true;
+            }
+            // SAFETY: `buf` is writable for `buf.len()` bytes.
+            unsafe { sys::ProcessPrng(buf.as_mut_ptr(), buf.len()) != 0 }
         }
     }
 
@@ -484,6 +477,7 @@ impl contract::Services for Os {
 ///
 /// `module` must be null or the base address of a loaded PE image whose DOS
 /// and NT file headers are readable.
+#[cfg(any(not(miri), test))]
 unsafe fn module_is_dll(module: *const c_void) -> bool {
     if module.is_null() {
         return false;
@@ -492,22 +486,22 @@ unsafe fn module_is_dll(module: *const c_void) -> bool {
     // SAFETY: valid PE images start with `IMAGE_DOS_HEADER` (64 bytes), with
     // `e_magic` at 0 and `e_lfanew` at 0x3c.
     unsafe {
-        let dos_magic = base.cast::<u16>().read_unaligned().to_le();
+        let dos_magic = u16::from_le(base.cast::<u16>().read_unaligned());
         if dos_magic != sys::IMAGE_DOS_SIGNATURE {
             return false;
         }
-        let lfanew = base.add(0x3c).cast::<i32>().read_unaligned().to_le();
+        let lfanew = i32::from_le(base.add(0x3c).cast::<i32>().read_unaligned());
         if lfanew < 0 {
             return false;
         }
         let nt = base.add(lfanew as usize);
-        let nt_sig = nt.cast::<u32>().read_unaligned().to_le();
+        let nt_sig = u32::from_le(nt.cast::<u32>().read_unaligned());
         if nt_sig != sys::IMAGE_NT_SIGNATURE {
             return false;
         }
         // `IMAGE_FILE_HEADER.Characteristics` sits 18 bytes past the 4-byte PE
         // signature (offset 22 from `IMAGE_NT_HEADERS`).
-        let characteristics = nt.add(22).cast::<u16>().read_unaligned().to_le();
+        let characteristics = u16::from_le(nt.add(22).cast::<u16>().read_unaligned());
         (characteristics & sys::IMAGE_FILE_DLL) == sys::IMAGE_FILE_DLL
     }
 }
@@ -546,12 +540,6 @@ extern "C" fn crt_init() -> c_int {
     if current_module_is_dll() {
         // SAFETY: `crt_done` is a plain C-ABI function of this image.
         let _ = unsafe { sys::atexit(crt_done) };
-    } else {
-        // In an EXE, `.CRT$XIB` runs on the main thread after the PEB loader
-        // lock has been released and before `main`, so `BCryptGenRandom` is now
-        // safe to reseed `theap_main.random`.
-        // SAFETY: `loader_attach` already ran process initialization.
-        unsafe { crate::allocator::init::_mi_reinit_main_random_if_weak() };
     }
     0
 }
@@ -561,10 +549,8 @@ unsafe extern "system" fn loader_attach(_module: *mut c_void, reason: u32, _rese
     // Make the linker keep the TLS directory.
     core::hint::black_box(&raw const sys::_tls_used);
     if reason == sys::DLL_PROCESS_ATTACH {
-        IN_LOADER_LOCK.store(true, Ordering::Release);
         // SAFETY: the loader calls this once, before any other thread runs.
         unsafe { crate::pal::mi_process_attach() };
-        IN_LOADER_LOCK.store(false, Ordering::Release);
     }
 }
 

@@ -128,7 +128,7 @@ fn block_next_derives_provenance_from_page_start() {
         // Narrow provenance strictly to `blocks[0]`; decoding the link must
         // derive provenance from `page.start` so accessing `blocks[1]` is valid
         // under Miri's strict-provenance / Stacked Borrows rules.
-        let keys = mi_page_keys(raw_page);
+        let keys = *Page::keys(raw_page).as_raw();
         let narrowed_first: *const Block = &blocks[0];
         let decoded = mi_block_nextx(raw_page, narrowed_first, &keys);
         assert_eq!(decoded.addr(), second.addr());

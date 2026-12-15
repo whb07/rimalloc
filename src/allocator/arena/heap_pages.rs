@@ -202,25 +202,14 @@ pub(crate) unsafe fn _mi_heap_contains_page_local(heap_ptr: HeapPtr, target_page
             continue;
         }
         let arena_raw = arena.as_ptr();
-        // SAFETY: registered arena geometry (`slice_count`, `pages_meta`, start)
-        // is immutable after registration.
-        let (slice_count, base, stride) = unsafe {
-            let slice_count = (*arena_raw).slice_count;
-            let pages_meta = (*arena_raw).pages_meta;
-            if !pages_meta.is_null() {
-                (slice_count, pages_meta as usize, size_of::<Page>())
-            } else {
-                (
-                    slice_count,
-                    mi_arena_start(arena).as_ptr() as usize,
-                    MI_ARENA_SLICE_SIZE,
-                )
-            }
-        };
+        // SAFETY: registered arena geometry (`slice_count`, `pages_meta`)
+        // is immutable after registration and `pages_meta` is non-null.
+        let (slice_count, base) =
+            unsafe { ((*arena_raw).slice_count, (*arena_raw).pages_meta as usize) };
         if let Some(offset) = target_addr.checked_sub(base)
-            && offset.is_multiple_of(stride)
+            && offset.is_multiple_of(size_of::<Page>())
         {
-            let slice_index = offset / stride;
+            let slice_index = offset / size_of::<Page>();
             if slice_index < slice_count
                 // SAFETY: `arena_pages.pages` covers `0..slice_count` and uses atomic loads.
                 && unsafe { Bitmap::from_raw((*arena_pages).pages) }.is_set(slice_index)

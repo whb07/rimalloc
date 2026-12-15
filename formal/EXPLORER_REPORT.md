@@ -1,6 +1,6 @@
 # Explorer run report: rimalloc Lean model
 
-2026-12-14 (rebased onto `rimalloc` v2 `origin/master` `dfc8b873`).
+2026-12-15 (rebased onto `origin/master` `97b9bb3b`).
 
 The full bounded run passed every check: no race, no broken invariant, and
 every deliberately broken variant was caught. It also shows that 9 of
@@ -152,12 +152,12 @@ needed.
 | `collect` | AcqRel | Acquire | `AtomicThreadFree::detach_head` |
 | `claim` | AcqRel | Acquire | `AtomicThreadFree::claim_acq_rel` |
 | `unown` | AcqRel | Release | `AtomicThreadFree::release_acq_rel` |
-| `mapSet` | AcqRel | Release | `mi_bitmap_set` on `pages_abandoned` |
-| `findClear` | AcqRel | Acquire | `mi_bitmap_try_find_and_claim` |
-| `rearm` | AcqRel | Release | `mi_bitmap_set` in `mi_bitmap_try_find_and_claim_visit` (`src/internal/bitmap.rs:759`) |
-| `unmapClear` | AcqRel | Acquire | `mi_bitmap_clear_once_set` |
-| `pageFree` | AcqRel | Release | `mi_bbitmap_setN` on `slices_free` |
-| `pageAlloc` | AcqRel | Acquire | `mi_bbitmap_try_find_and_clearN` |
+| `mapSet` | AcqRel | Release | `BitmapRef::set_bit` on `pages_abandoned` |
+| `findClear` | AcqRel | Acquire | `BitmapRef::try_find_and_claim` |
+| `rearm` | AcqRel | Release | `BitmapRef::set_bit` in `BitmapRef::try_find_and_claim` (`src/internal/bitmap.rs:884`) |
+| `unmapClear` | AcqRel | Acquire | `BitmapRef::clear_once_set` |
+| `pageFree` | AcqRel | Release | `BinnedBitmapRef::set_range` on `slices_free` |
+| `pageAlloc` | AcqRel | Acquire | `BinnedBitmapRef::try_find_and_clear` |
 
 `push` must stay AcqRel: dropping either half races.
 
@@ -192,7 +192,7 @@ keep it unless that is checked.
 
 ### Must not be removed
 
-- Unabandon's wait for the bit (`mi_bitmap_clear_once_set`): without it the
+- Unabandon's wait for the bit (`BitmapRef::clear_once_set` / `mi_bitmap_clear_once_set`): without it the
   run finds a claimer on an unmapped page.
 - The abandoned-mapped flag being set before the bitmap bit's release.
 - Each part of the heap destroy precondition, plus walking OS-backed pages.

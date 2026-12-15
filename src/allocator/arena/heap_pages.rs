@@ -183,7 +183,6 @@ pub(crate) unsafe fn _mi_heap_destroy_pages(heap: &OwnedHeap) {
     }
 }
 
-
 /// Checks whether `target_page` belongs to `heap` without ever dereferencing
 /// `target_page`.
 ///

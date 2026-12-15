@@ -15,7 +15,7 @@ only `mi_heap_destroy` (called by `Heap::drop` in the safe API and by
    `page->theap` (marking the page abandoned), and pushes non-arena (OS) pages
    onto `heap.os_abandoned_pages`;
 2. walks every remaining arena page (`(*arena_pages).pages` bitmaps) and every
-   OS page (`heap.os_abandoned_pages`) in `mi_heap_destroy_pages`. Each page
+   OS page (`heap.os_abandoned_pages`) in `_mi_heap_destroy_pages`. Each page
    is claimed if previously abandoned and unowned (`try_claim_ownership`),
    unabandoned (clearing its abandoned bitmap bit or removing it from
    `os_abandoned_pages`), drained of prior remote frees, and freed with all of

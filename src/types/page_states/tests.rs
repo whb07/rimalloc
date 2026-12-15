@@ -237,7 +237,7 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
         let page_raw = raw_page.as_mut_ptr();
         let bin = DirectBin::new_unchecked(1);
         ptr::addr_of_mut!((*theap_raw).pages_free_direct)
-            .write(crate::allocator::init::MI_SMALL_PAGES_EMPTY());
+            .write(crate::allocator::init::small_pages_empty());
         let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap_raw));
 
         assert!(owner.direct_available_page(bin).is_none());

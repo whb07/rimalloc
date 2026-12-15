@@ -6,7 +6,6 @@
 //! the libmalloc/libc++ originals, so it exports none.
 
 #![allow(clippy::must_use_candidate)]
-#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 #[cfg(all(
     target_family = "unix",
@@ -268,6 +267,39 @@ mod c_fast_aliases {
 
     #[cold]
     #[inline(never)]
+    unsafe extern "C" fn mi_page_retire_c(page: *mut crate::types::mi_page_t) {
+        unsafe { crate::allocator::page::_mi_page_retire(page) };
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe extern "C" fn mi_free_try_collect_mt_c(
+        page: *mut crate::types::mi_page_t,
+        mt_free: *mut crate::types::mi_block_t,
+    ) {
+        unsafe { crate::allocator::free::mi_free_try_collect_mt(page, mt_free) };
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe extern "C" fn mi_free_generic_local_c(
+        page: *mut crate::types::mi_page_t,
+        p: *mut c_void,
+    ) {
+        unsafe { crate::allocator::free::mi_free_generic_local(page, p) };
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe extern "C" fn mi_free_generic_mt_c(
+        page: *mut crate::types::mi_page_t,
+        p: *mut c_void,
+    ) {
+        unsafe { crate::allocator::free::mi_free_generic_mt(page, p) };
+    }
+
+    #[cold]
+    #[inline(never)]
     unsafe extern "C" fn mi_malloc_generic_c_slow(
         theap: *mut crate::types::mi_theap_t,
         size: usize,
@@ -455,11 +487,11 @@ mod c_fast_aliases {
         ".globl __libc_calloc",
         ".type __libc_calloc,@function",
         ".set __libc_calloc, calloc",
-        page_map = sym crate::allocator::page_map::_mi_page_map,
-        retire = sym crate::allocator::page::_mi_page_retire,
-        collect_mt = sym crate::allocator::free::mi_free_try_collect_mt,
-        generic_local = sym crate::allocator::free::mi_free_generic_local,
-        generic_mt = sym crate::allocator::free::mi_free_generic_mt,
+        page_map = sym crate::allocator::page_map::PAGE_MAP,
+        retire = sym mi_page_retire_c,
+        collect_mt = sym mi_free_try_collect_mt_c,
+        generic_local = sym mi_free_generic_local_c,
+        generic_mt = sym mi_free_generic_mt_c,
         malloc_generic = sym mi_malloc_generic_c_slow,
         calloc_overflow = sym mi_calloc_overflow_slow,
         stosb_max = sym crate::pal::CPU_STOSB_MAX,
@@ -684,7 +716,7 @@ mod msvc_aliases {
 mod cxx_delete_aliases {
     use core::ffi::c_void;
 
-    type mi_nothrow_t = *mut c_void;
+    type NothrowTag = *mut c_void;
 
     #[cfg(not(mi_c_malloc_fast))]
     mod non_fast {
@@ -758,14 +790,14 @@ mod cxx_delete_aliases {
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "_ZdlPvRKSt9nothrow_t")]
-    pub unsafe extern "C" fn mi_cxx_delete_nothrow(p: *mut c_void, _tag: mi_nothrow_t) {
+    pub unsafe extern "C" fn mi_cxx_delete_nothrow(p: *mut c_void, _tag: NothrowTag) {
         unsafe { crate::allocator::free::mi_free(p) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "_ZdaPvRKSt9nothrow_t")]
-    pub unsafe extern "C" fn mi_cxx_delete_array_nothrow(p: *mut c_void, _tag: mi_nothrow_t) {
+    pub unsafe extern "C" fn mi_cxx_delete_array_nothrow(p: *mut c_void, _tag: NothrowTag) {
         unsafe { crate::allocator::free::mi_free(p) }
     }
 
@@ -775,7 +807,7 @@ mod cxx_delete_aliases {
     pub unsafe extern "C" fn mi_cxx_delete_aligned_nothrow(
         p: *mut c_void,
         al: usize,
-        _tag: mi_nothrow_t,
+        _tag: NothrowTag,
     ) {
         unsafe { crate::allocator::free::mi_free_aligned(p, al) }
     }
@@ -786,7 +818,7 @@ mod cxx_delete_aliases {
     pub unsafe extern "C" fn mi_cxx_delete_array_aligned_nothrow(
         p: *mut c_void,
         al: usize,
-        _tag: mi_nothrow_t,
+        _tag: NothrowTag,
     ) {
         unsafe { crate::allocator::free::mi_free_aligned(p, al) }
     }

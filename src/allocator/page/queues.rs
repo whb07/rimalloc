@@ -13,7 +13,7 @@ use super::*;
 /// links. Any diagnostic callback and opaque arguments reached by a failed assertion must remain
 /// valid and must not unwind.
 #[inline]
-pub unsafe fn mi_page_queue_contains(queue: *mut mi_page_queue_t, page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_queue_contains(queue: *mut mi_page_queue_t, page: *const mi_page_t) -> bool {
     crate::internal::mi_assert_internal!(!page.is_null());
     // SAFETY: the caller keeps the nonnull initialized queue metadata live throughout traversal.
     let queue_ptr = unsafe { super::counts::page_queue_ptr(queue) };
@@ -66,7 +66,7 @@ pub unsafe fn mi_page_queue_contains(queue: *mut mi_page_queue_t, page: *const m
 /// publication is permitted. Any diagnostic callback and opaque argument
 /// reached by membership assertions must remain valid and must not unwind.
 #[inline]
-pub unsafe fn mi_page_queue_of(page: *const mi_page_t) -> *mut mi_page_queue_t {
+pub(crate) unsafe fn mi_page_queue_of(page: *const mi_page_t) -> *mut mi_page_queue_t {
     // SAFETY: the caller keeps the non-abandoned page, its owner heap, selected queue, and complete
     // finite link topology live and stable. Resolve the owner, derive the queue, then validate exact
     // membership in that order as one coherent non-owning lookup epoch.
@@ -637,8 +637,8 @@ mod tests {
         // pages, and every exclusively mutated field remain live throughout each removal.
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = crate::allocator::init::MI_PAGE_QUEUES_EMPTY();
-            (*theap).pages_free_direct = crate::allocator::init::MI_SMALL_PAGES_EMPTY();
+            (*theap).pages = crate::allocator::init::page_queues_empty();
+            (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
             (*theap).page_count = 5;
 
             let block_size = crate::core_types::BlockSize::new_unchecked(64);
@@ -727,7 +727,7 @@ mod tests {
             assert_eq!(remaining.queue_next(), None);
             assert_eq!(
                 owner.ptr().direct_page(direct_idx).as_ptr(),
-                ptr::addr_of!(_mi_page_empty).cast_mut()
+                ptr::addr_of!(PAGE_EMPTY).cast_mut()
             );
             assert_eq!((*theap).page_count, 1);
 
@@ -760,8 +760,8 @@ mod tests {
         // exclusively owned metadata remain live through the empty and nonempty front/tail cases.
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = crate::allocator::init::MI_PAGE_QUEUES_EMPTY();
-            (*theap).pages_free_direct = crate::allocator::init::MI_SMALL_PAGES_EMPTY();
+            (*theap).pages = crate::allocator::init::page_queues_empty();
+            (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
 
             let front_size = crate::core_types::BlockSize::new_unchecked(64);
             let tail_size = crate::core_types::BlockSize::new_unchecked(128);
@@ -887,8 +887,8 @@ mod tests {
         // exclusively owned and live through both transfers.
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = crate::allocator::init::MI_PAGE_QUEUES_EMPTY();
-            (*theap).pages_free_direct = crate::allocator::init::MI_SMALL_PAGES_EMPTY();
+            (*theap).pages = crate::allocator::init::page_queues_empty();
+            (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
             (*theap).page_count = 3;
 
             let block_size = crate::core_types::BlockSize::new_unchecked(64);
@@ -973,8 +973,8 @@ mod tests {
 
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = crate::allocator::init::MI_PAGE_QUEUES_EMPTY();
-            (*theap).pages_free_direct = crate::allocator::init::MI_SMALL_PAGES_EMPTY();
+            (*theap).pages = crate::allocator::init::page_queues_empty();
+            (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
             (*theap).page_count = 3;
 
             let block_size = crate::core_types::BlockSize::new_unchecked(64);

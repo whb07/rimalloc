@@ -1,7 +1,5 @@
 //! Allocator synchronization primitives, fork gate, and atomic helpers.
 
-#![allow(non_camel_case_types, non_upper_case_globals)]
-
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -55,11 +53,9 @@ impl<T> SyncSentinel<T> {
 /// The allocator's fork-safe mutex lock, wrapping the platform `RawLock`.
 #[repr(transparent)]
 #[derive(Debug)]
-pub struct AllocLock {
+pub(crate) struct AllocLock {
     lock: pal::Lock,
 }
-
-pub type mi_lock_t = AllocLock;
 
 impl AllocLock {
     #[inline(always)]

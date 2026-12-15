@@ -1,6 +1,4 @@
-//! Mechanical translation of `src/arena-meta.c`.
-
-#![allow(non_camel_case_types, non_upper_case_globals)]
+//! Arena metadata page allocator.
 
 use core::ffi::c_void;
 use core::mem::offset_of;
@@ -29,13 +27,11 @@ pub const MI_META_BLOCKS_PER_PAGE: usize = MI_META_PAGE_SIZE / MI_META_BLOCK_SIZ
 pub const MI_META_MAX_SIZE: usize = BCHUNK_SIZE * MI_META_BLOCK_SIZE;
 
 #[repr(C)]
-pub struct mi_meta_page_s {
-    pub next: *mut mi_meta_page_t,
-    pub memid: MemId,
-    pub blocks_free: BinnedBitmap,
+pub(super) struct MetaPage {
+    pub(super) next: *mut MetaPage,
+    pub(super) memid: MemId,
+    pub(super) blocks_free: BinnedBitmap,
 }
-
-pub type mi_meta_page_t = mi_meta_page_s;
 
 #[inline]
 fn meta_block_index(raw: usize) -> BlockIndex {
@@ -51,7 +47,7 @@ fn meta_block_count(block_count: usize) -> NonZeroU32 {
 
 #[inline]
 unsafe fn mi_meta_memid(
-    mpage: *mut mi_meta_page_t,
+    mpage: *mut MetaPage,
     block_index: BlockIndex,
     block_count: NonZeroU32,
 ) -> MemId {
@@ -69,11 +65,11 @@ unsafe fn mi_meta_memid(
 ///
 /// `p` must point inside a meta allocation managed by the arena-meta allocator.
 #[inline]
-pub unsafe fn mi_meta_page_of_ptr(p: *mut c_void) -> *mut mi_meta_page_t {
+unsafe fn mi_meta_page_of_ptr(p: *mut c_void) -> *mut MetaPage {
     unsafe {
         (_mi_align_down_ptr(p, MI_ARENA_SLICE_ALIGN).cast::<u8>())
             .add(_mi_os_secure_guard_page_size())
-            .cast::<mi_meta_page_t>()
+            .cast::<MetaPage>()
     }
 }
 
@@ -82,8 +78,8 @@ pub unsafe fn mi_meta_page_of_ptr(p: *mut c_void) -> *mut mi_meta_page_t {
 /// `mpage` must point to a live meta page, and `block_idx` must be within the
 /// page's meta block range.
 #[inline]
-pub unsafe fn mi_meta_block_start(
-    mpage: *mut mi_meta_page_t,
+unsafe fn mi_meta_block_start(
+    mpage: *mut MetaPage,
     block_index: BlockIndex,
 ) -> *mut c_void {
     let block_idx = block_index.0 as usize;
@@ -104,7 +100,7 @@ pub unsafe fn mi_meta_block_start(
     p
 }
 
-unsafe fn mi_meta_page_zalloc() -> *mut mi_meta_page_t {
+unsafe fn mi_meta_page_zalloc() -> *mut MetaPage {
     unsafe {
         let Some(alloc) = _mi_arenas_alloc_aligned(
             mi_heap_main(),
@@ -129,14 +125,14 @@ unsafe fn mi_meta_page_zalloc() -> *mut mi_meta_page_t {
 
         let mpage = base
             .add(_mi_os_secure_guard_page_size())
-            .cast::<mi_meta_page_t>();
+            .cast::<MetaPage>();
         (*mpage).memid = memid;
         BinnedBitmap::init_in_place(
             ptr::addr_of_mut!((*mpage).blocks_free),
             MI_META_BLOCKS_PER_PAGE,
             true,
         );
-        let mpage_size = offset_of!(mi_meta_page_t, blocks_free)
+        let mpage_size = offset_of!(MetaPage, blocks_free)
             + BinnedBitmap::layout(MI_META_BLOCKS_PER_PAGE).bytes;
         let info_blocks = mpage_size.div_ceil(MI_META_BLOCK_SIZE);
         let guard_blocks = _mi_os_secure_guard_page_size().div_ceil(MI_META_BLOCK_SIZE);
@@ -225,7 +221,7 @@ pub(crate) unsafe fn _mi_meta_free(p: *mut c_void, size: usize, memid: MemId) {
         {
             let block_count = block_count.get() as usize;
             let block_idx = block_index.0 as usize;
-            let mpage = meta_page.as_ptr().cast::<mi_meta_page_t>();
+            let mpage = meta_page.as_ptr().cast::<MetaPage>();
             crate::internal::mi_assert_internal!(
                 size.div_ceil(MI_META_BLOCK_SIZE) == block_count
             );

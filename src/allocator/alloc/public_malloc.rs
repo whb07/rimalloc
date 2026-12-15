@@ -11,7 +11,7 @@ use super::mi_theap_malloc_zero_fast;
 /// sentinels, or a live aligned allocator current-thread heap whose `heap`
 /// pointer field is initialized and readable.
 #[inline]
-pub unsafe extern "C" fn mi_theap_malloc(theap: *mut mi_theap_t, size: usize) -> *mut c_void {
+pub(crate) unsafe fn mi_theap_malloc(theap: *mut mi_theap_t, size: usize) -> *mut c_void {
     unsafe { mi_theap_malloc_zero_fast(theap, size, false) }
         .map_or(ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
 }
@@ -20,6 +20,6 @@ pub unsafe extern "C" fn mi_theap_malloc(theap: *mut mi_theap_t, size: usize) ->
 ///
 /// A nonnull result is allocator-owned and may be released with `mi_free`.
 #[inline]
-pub extern "C" fn mi_malloc(size: usize) -> *mut c_void {
+pub fn mi_malloc(size: usize) -> *mut c_void {
     unsafe { mi_theap_malloc(_mi_theap_default(), size) }
 }

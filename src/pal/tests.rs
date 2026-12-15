@@ -88,7 +88,7 @@ fn slots_start_at_their_initial_values_on_a_new_thread() {
     }
 
     let theap_empty = crate::allocator::init::__mi_theap_empty() as usize;
-    let locals_empty = ptr::from_ref(&crate::allocator::threadlocal::mi_thread_locals_empty) as usize;
+    let locals_empty = ptr::from_ref(&crate::allocator::threadlocal::THREAD_LOCALS_EMPTY) as usize;
     let expected = if super::TLS_INIT_AS_NULL {
         [0; ThreadSlot::COUNT]
     } else {

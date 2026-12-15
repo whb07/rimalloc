@@ -63,7 +63,7 @@ pub(crate) unsafe fn _mi_page_stats_bin_typed(
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline(never)]
-pub unsafe extern "C" fn _mi_page_stats_bin(page: *const mi_page_t) -> usize {
+pub(crate) unsafe fn _mi_page_stats_bin(page: *const mi_page_t) -> usize {
     unsafe {
         let bin = _mi_page_stats_bin_typed(page).as_usize();
         crate::internal::mi_assert_internal!(bin <= MI_BIN_HUGE);

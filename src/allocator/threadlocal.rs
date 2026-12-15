@@ -1,7 +1,5 @@
 //! Dynamic thread-local key management.
 
-#![allow(non_camel_case_types, non_upper_case_globals)]
-
 use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ptr;
@@ -76,7 +74,7 @@ pub(crate) struct ThreadLocalsEmpty(mi_thread_locals_t);
 // SAFETY: the empty table is immutable; its slot pointer is null.
 unsafe impl Sync for ThreadLocalsEmpty {}
 
-pub(crate) static mi_thread_locals_empty: ThreadLocalsEmpty = ThreadLocalsEmpty(mi_thread_locals_t {
+pub(crate) static THREAD_LOCALS_EMPTY: ThreadLocalsEmpty = ThreadLocalsEmpty(mi_thread_locals_t {
     count: 0,
     slots: [mi_tls_slot_t {
         version: 0,
@@ -86,13 +84,13 @@ pub(crate) static mi_thread_locals_empty: ThreadLocalsEmpty = ThreadLocalsEmpty(
 
 #[inline]
 fn thread_locals_empty_ptr() -> *mut mi_thread_locals_t {
-    ptr::from_ref(&mi_thread_locals_empty.0).cast_mut()
+    ptr::from_ref(&THREAD_LOCALS_EMPTY.0).cast_mut()
 }
 
 static THREAD_LOCALS_LOCK: AllocLock = AllocLock::new();
-static mi_thread_locals_free: AtomicPtr<Bitmap> = AtomicPtr::new(ptr::null_mut());
-static mi_thread_locals_version: AtomicUsize = AtomicUsize::new(0);
-static mi_thread_locals_ever_used: AtomicBool = AtomicBool::new(false);
+static THREAD_LOCALS_FREE: AtomicPtr<Bitmap> = AtomicPtr::new(ptr::null_mut());
+static THREAD_LOCALS_VERSION: AtomicUsize = AtomicUsize::new(0);
+static THREAD_LOCALS_EVER_USED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn thread_locals_ptr() -> *mut mi_thread_locals_t {
@@ -215,7 +213,7 @@ impl CurrentThreadLocals {
         let ptr = ptr::NonNull::new(tls)?;
         // SAFETY: the allocation is writable and sized for `count` slots.
         unsafe { (*ptr.as_ptr()).count = count };
-        mi_thread_locals_ever_used.store(true, Ordering::Release);
+        THREAD_LOCALS_EVER_USED.store(true, Ordering::Release);
         set_thread_locals_ptr(ptr.as_ptr());
         Some(Self {
             ptr,
@@ -287,19 +285,19 @@ fn mi_thread_local_set_expand(key: ThreadLocalKey, val: *mut core::ffi::c_void) 
 }
 
 fn mi_thread_local_claim() -> Option<ThreadLocalKey> {
-    let slots = mi_thread_locals_free.load(Ordering::Acquire);
+    let slots = THREAD_LOCALS_FREE.load(Ordering::Acquire);
     if slots.is_null() {
         return None;
     }
     let bitmap = unsafe { Bitmap::from_raw(slots) };
     let idx = bitmap.try_find_and_claim(0, |_| ClaimDecision::Claimed)?;
-    let mut version = mi_thread_locals_version
+    let mut version = THREAD_LOCALS_VERSION
         .load(Ordering::Relaxed)
         .wrapping_add(1);
     if version >= MI_TLS_VERSION_MAX {
         version = 1;
     }
-    mi_thread_locals_version.store(version, Ordering::Relaxed);
+    THREAD_LOCALS_VERSION.store(version, Ordering::Relaxed);
     Some(mi_key_create(
         ThreadLocalSlotIndex::new(idx),
         ThreadLocalKeyVersion::new(version),
@@ -307,7 +305,7 @@ fn mi_thread_local_claim() -> Option<ThreadLocalKey> {
 }
 
 fn mi_thread_local_create_expand() -> bool {
-    let slots = mi_thread_locals_free.load(Ordering::Acquire);
+    let slots = THREAD_LOCALS_FREE.load(Ordering::Acquire);
     let oldcount = if slots.is_null() {
         0
     } else {
@@ -337,18 +335,18 @@ fn mi_thread_local_create_expand() -> bool {
         Bitmap::init_in_place(newslots, newcount, true);
         Bitmap::from_raw(newslots).init_set_range(oldcount, newcount - oldcount);
     }
-    mi_thread_locals_free.store(newslots, Ordering::Release);
+    THREAD_LOCALS_FREE.store(newslots, Ordering::Release);
     true
 }
 
 #[cfg(mi_os_process)]
 #[inline(never)]
-pub extern "C" fn _mi_thread_locals_done() {
-    if mi_thread_locals_free.load(Ordering::Acquire).is_null() {
+pub(crate) fn _mi_thread_locals_done() {
+    if THREAD_LOCALS_FREE.load(Ordering::Acquire).is_null() {
         return;
     }
     let _guard = THREAD_LOCALS_LOCK.lock();
-    let slots = mi_thread_locals_free.swap(ptr::null_mut(), Ordering::AcqRel);
+    let slots = THREAD_LOCALS_FREE.swap(ptr::null_mut(), Ordering::AcqRel);
     if !slots.is_null() {
         unsafe {
             mi_free(slots.cast());
@@ -400,7 +398,7 @@ pub(crate) fn _mi_thread_local_get(key: ThreadLocalKey) -> *mut core::ffi::c_voi
 
 #[inline(never)]
 pub(crate) fn _mi_thread_locals_thread_done() {
-    if !mi_thread_locals_ever_used.load(Ordering::Acquire) {
+    if !THREAD_LOCALS_EVER_USED.load(Ordering::Acquire) {
         return;
     }
     // SAFETY: thread teardown creates the sole current-thread view and consumes
@@ -424,7 +422,7 @@ pub(crate) fn _mi_thread_local_create() -> Option<ThreadLocalKey> {
 pub(crate) fn _mi_thread_local_free(key: ThreadLocalKey) {
     let idx = mi_key_index(key);
     let _guard = THREAD_LOCALS_LOCK.lock();
-    let slots = mi_thread_locals_free.load(Ordering::Acquire);
+    let slots = THREAD_LOCALS_FREE.load(Ordering::Acquire);
     if !slots.is_null() {
         let bitmap = unsafe { Bitmap::from_raw(slots) };
         if idx.get() < bitmap.max_bits() {

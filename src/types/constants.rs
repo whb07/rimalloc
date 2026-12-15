@@ -6,7 +6,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize};
 
 use crate::allocator::stats::{AtomicStats, LocalStats};
-use crate::internal::atomic::mi_lock_t;
+use crate::internal::atomic::AllocLock;
 use crate::internal::MI_DEBUG;
 use crate::internal::random::RandomCtx;
 
@@ -127,11 +127,11 @@ pub type mi_arena_pages_t = mi_arena_pages_s;
 pub struct mi_subproc_s {
     pub arena_count: AtomicUsize,
     pub arenas: [*mut mi_arena_t; MI_MAX_ARENAS],
-    pub arena_reserve_lock: mi_lock_t,
+    pub arena_reserve_lock: AllocLock,
     pub purge_expire: AtomicI64,
     pub heap_main: *mut mi_heap_t,
     pub heaps: *mut mi_heap_t,
-    pub heaps_lock: mi_lock_t,
+    pub heaps_lock: AllocLock,
     pub thread_total_count: AtomicUsize,
     pub heap_count: AtomicUsize,
     pub heap_total_count: AtomicUsize,
@@ -148,7 +148,7 @@ pub struct mi_tld_s {
     pub numa_node: i32,
     pub subproc: *mut mi_subproc_t,
     pub theaps: *mut mi_theap_t,
-    pub theaps_lock: mi_lock_t,
+    pub theaps_lock: AllocLock,
     pub is_in_threadpool: bool,
     pub memid: crate::types::MemId,
 }
@@ -182,12 +182,12 @@ pub struct mi_heap_s {
     pub prev: *mut mi_heap_t,
     pub(crate) theap: Option<super::ThreadLocalKey>,
     pub theaps: *mut mi_theap_t,
-    pub theaps_lock: mi_lock_t,
+    pub theaps_lock: AllocLock,
     pub abandoned_count: [AtomicUsize; MI_BIN_COUNT],
     pub os_abandoned_pages: *mut mi_page_t,
-    pub os_abandoned_pages_lock: mi_lock_t,
+    pub os_abandoned_pages_lock: AllocLock,
     pub arena_pages: [AtomicPtr<c_void>; MI_MAX_ARENAS],
-    pub arena_pages_lock: mi_lock_t,
+    pub arena_pages_lock: AllocLock,
     pub stats: AtomicStats,
 }
 

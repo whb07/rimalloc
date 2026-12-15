@@ -40,7 +40,7 @@ use super::{malloc_layout_or_report, mi_heap_malloc_typed};
     mi_osx_interpose
 ))]
 #[inline]
-pub extern "C" fn mi_zalloc(size: usize) -> *mut c_void {
+pub fn mi_zalloc(size: usize) -> *mut c_void {
     unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), size, true) }
         .map_or(ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
 }
@@ -50,7 +50,7 @@ pub extern "C" fn mi_zalloc(size: usize) -> *mut c_void {
 /// with a stable thread-heap association and exclusive access to local
 /// allocation state.
 #[inline]
-pub unsafe extern "C" fn mi_heap_zalloc(heap: *mut mi_heap_t, size: usize) -> *mut c_void {
+pub(crate) unsafe fn mi_heap_zalloc(heap: *mut mi_heap_t, size: usize) -> *mut c_void {
     let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
         return ptr::null_mut();
     };
@@ -69,7 +69,7 @@ pub unsafe extern "C" fn mi_heap_zalloc(heap: *mut mi_heap_t, size: usize) -> *m
     all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
     mi_export_msvc_aliases
 ))]
-pub extern "C" fn mi_calloc(count: usize, size: usize) -> *mut c_void {
+pub(crate) fn mi_calloc(count: usize, size: usize) -> *mut c_void {
     let Some(req) = calloc_request_or_report(count, size) else {
         return core::ptr::null_mut();
     };

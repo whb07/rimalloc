@@ -1723,7 +1723,7 @@ pub(crate) unsafe fn _mi_arenas_page_alloc(
 /// live current-thread stats owner for this page; otherwise its owning heap's
 /// atomic stats must remain live. Protocol remote-head publication is permitted,
 /// but relink, claim, non-protocol metadata mutation, and teardown are excluded.
-pub(crate) unsafe extern "C" fn _mi_arenas_page_free(
+pub(crate) unsafe fn _mi_arenas_page_free(
     page: *mut mi_page_t,
     current_theapx: *mut mi_theap_t,
 ) {

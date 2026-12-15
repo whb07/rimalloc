@@ -1,7 +1,7 @@
 use core::mem::size_of;
 use core::ptr;
 
-use crate::allocator::init::_mi_theap_empty;
+use crate::allocator::init::THEAP_EMPTY;
 use crate::allocator::stats::MI_BIN_HUGE;
 use crate::types::{MI_LARGE_MAX_OBJ_WSIZE, mi_theap_t};
 
@@ -49,9 +49,9 @@ pub(crate) fn mi_bin_from_usable(usable: crate::core_types::UsableSize) -> crate
 }
 
 #[inline(never)]
-pub extern "C" fn _mi_bin_size(bin: usize) -> usize {
+pub(crate) fn _mi_bin_size(bin: usize) -> usize {
     crate::internal::mi_debug_assert!(bin <= MI_BIN_HUGE);
-    unsafe { (*ptr::addr_of!(_mi_theap_empty).cast::<mi_theap_t>()).pages[bin].block_size }
+    unsafe { (*ptr::addr_of!(THEAP_EMPTY).cast::<mi_theap_t>()).pages[bin].block_size }
 }
 
 #[inline(always)]
@@ -87,6 +87,6 @@ pub(crate) fn mi_good_size_typed(
 }
 
 #[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
-pub extern "C" fn mi_good_size(size: usize) -> usize {
+pub(crate) fn mi_good_size(size: usize) -> usize {
     mi_good_size_typed(crate::core_types::RequestedSize::new(size)).get()
 }

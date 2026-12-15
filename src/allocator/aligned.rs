@@ -1,7 +1,5 @@
 //! Mechanical translation of `src/alloc-aligned.c`.
 
-#![allow(non_camel_case_types, non_upper_case_globals)]
-
 use core::ffi::c_void;
 use core::mem::size_of;
 
@@ -378,7 +376,7 @@ pub(crate) unsafe fn try_malloc_aligned(
     mi_export_cxx_aliases,
     mi_osx_interpose
 ))]
-pub unsafe extern "C" fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut c_void {
+pub unsafe fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut c_void {
     unsafe { mi_theap_malloc_zero_aligned_at(_mi_theap_default(), size, alignment, 0, false) }
         .map_or(core::ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
 }
@@ -386,14 +384,14 @@ pub unsafe extern "C" fn mi_malloc_aligned(size: usize, alignment: usize) -> *mu
 /// # Safety
 /// `alignment` must be valid for aligned allocation. Returned memory must be released through this
 /// allocator.
-pub unsafe extern "C" fn mi_zalloc_aligned(size: usize, alignment: usize) -> *mut c_void {
+pub unsafe fn mi_zalloc_aligned(size: usize, alignment: usize) -> *mut c_void {
     unsafe { mi_theap_malloc_zero_aligned_at(_mi_theap_default(), size, alignment, 0, true) }
         .map_or(core::ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
 }
 
 /// # Safety
 /// `heap` must be a valid heap pointer. `alignment` must be valid for aligned allocation.
-pub unsafe extern "C" fn mi_heap_zalloc_aligned(
+pub(crate) unsafe fn mi_heap_zalloc_aligned(
     heap: *mut mi_heap_t,
     size: usize,
     alignment: usize,
@@ -636,7 +634,7 @@ pub(crate) unsafe fn heap_realloc_aligned_with_usable(
 /// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
 /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
 /// valid for aligned allocation.
-pub unsafe fn mi_theap_realloc_aligned_at(
+unsafe fn mi_theap_realloc_aligned_at(
     theap: *mut mi_theap_t,
     p: *mut c_void,
     newsize: usize,
@@ -672,7 +670,7 @@ pub unsafe fn mi_theap_realloc_aligned_at(
 /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
 /// valid for aligned allocation.
 #[cfg(any(feature = "bench", mi_export_msvc_aliases))]
-pub unsafe extern "C" fn mi_realloc_aligned(
+pub unsafe fn mi_realloc_aligned(
     p: *mut c_void,
     newsize: usize,
     alignment: usize,
@@ -696,7 +694,7 @@ mod msvc_aliases {
     /// # Safety
     /// `alignment` must be valid for aligned allocation. Returned memory must be released through
     /// this allocator.
-    pub(crate) unsafe extern "C" fn mi_malloc_aligned_at(
+    pub(crate) unsafe fn mi_malloc_aligned_at(
         size: usize,
         alignment: usize,
         offset: usize,
@@ -752,7 +750,7 @@ mod msvc_aliases {
     /// # Safety
     /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
     /// valid for aligned allocation.
-    pub(crate) unsafe extern "C" fn mi_realloc_aligned_at(
+    pub(crate) unsafe fn mi_realloc_aligned_at(
         p: *mut c_void,
         newsize: usize,
         alignment: usize,
@@ -764,7 +762,7 @@ mod msvc_aliases {
     /// # Safety
     /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
     /// valid for aligned allocation.
-    pub(crate) unsafe extern "C" fn mi_recalloc_aligned_at(
+    pub(crate) unsafe fn mi_recalloc_aligned_at(
         p: *mut c_void,
         newcount: usize,
         size: usize,
@@ -779,7 +777,7 @@ mod msvc_aliases {
     /// # Safety
     /// `p` must be null or a pointer previously returned by this allocator, and `alignment` must be
     /// valid for aligned allocation.
-    pub(crate) unsafe extern "C" fn mi_recalloc_aligned(
+    pub(crate) unsafe fn mi_recalloc_aligned(
         p: *mut c_void,
         newcount: usize,
         size: usize,

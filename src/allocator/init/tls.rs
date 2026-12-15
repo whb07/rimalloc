@@ -12,8 +12,8 @@ use crate::types::{PagePtr, ThreadHeapPtr};
 /// Returns the stable address of the statically initialized empty thread-heap
 /// sentinel. The raw pointer is non-owning and grants no dereference rights.
 #[inline]
-pub fn __mi_theap_empty() -> *mut mi_theap_t {
-    pal::static_addr!(crate::allocator::init::_mi_theap_empty).cast()
+pub(crate) fn __mi_theap_empty() -> *mut mi_theap_t {
+    pal::static_addr!(crate::allocator::init::THEAP_EMPTY).cast()
 }
 
 /// True if the thread-heap slots start null instead of at the empty-heap
@@ -38,7 +38,7 @@ unsafe fn _mi_theap_default_raw() -> *mut mi_theap_t {
 /// Returns the current thread's default thread heap or the empty sentinel. The
 /// caller must treat the returned pointer as allocator-owned thread-local state.
 #[inline]
-pub unsafe fn _mi_theap_default() -> *mut mi_theap_t {
+pub(crate) unsafe fn _mi_theap_default() -> *mut mi_theap_t {
     let theap = unsafe { _mi_theap_default_raw() };
     if MI_THEAP_INITASNULL && theap.is_null() {
         __mi_theap_empty()
@@ -53,7 +53,7 @@ pub unsafe fn _mi_theap_default() -> *mut mi_theap_t {
 /// `MI_THEAP_INITASNULL`, otherwise a heap or the empty sentinel. The caller
 /// must treat the returned pointer as allocator-owned thread-local state.
 #[inline]
-pub unsafe fn _mi_theap_cached() -> *mut mi_theap_t {
+pub(crate) unsafe fn _mi_theap_cached() -> *mut mi_theap_t {
     pal::tls_get::<{ ThreadSlot::THEAP_CACHED }>().cast()
 }
 
@@ -62,7 +62,7 @@ pub unsafe fn _mi_theap_cached() -> *mut mi_theap_t {
 /// Must be called only after primitive TLS access is valid for the current
 /// thread.
 #[inline]
-pub unsafe fn _mi_thread_is_initialized() -> bool {
+pub(crate) unsafe fn _mi_thread_is_initialized() -> bool {
     unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(_mi_theap_default_raw()) }
 }
 
@@ -84,7 +84,7 @@ pub(crate) unsafe fn _mi_heap_theap(heap: *const mi_heap_t) -> Option<ThreadHeap
 ///
 /// `heap` must be null or point to a heap object managed by this allocator.
 #[inline]
-pub unsafe fn _mi_heap_theap_peek(heap: *const mi_heap_t) -> *mut mi_theap_t {
+pub(crate) unsafe fn _mi_heap_theap_peek(heap: *const mi_heap_t) -> *mut mi_theap_t {
     if !heap.is_null() {
         let theap = unsafe { _mi_theap_cached() };
         if !theap.is_null() && unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap) } == heap.cast_mut() {
@@ -250,7 +250,7 @@ mod tests {
         // OS init (works on `hooks` and under Miri on every target).
         // SAFETY: `empty` is the static initialized sentinel.
         let mut local_main = unsafe { ptr::read(empty) };
-        local_main.heap = crate::allocator::init::heap_main.as_ptr();
+        local_main.heap = crate::allocator::init::HEAP_MAIN.as_ptr();
         let expected_main = &raw mut local_main;
         // Simulate `INIT_AS_NULL = false`: `THEAP_CACHED` holds `_mi_theap_empty`
         // (non-null, with `.heap == null`) while `THEAP_MAIN` holds the thread's

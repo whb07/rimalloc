@@ -293,7 +293,7 @@ pub(crate) unsafe fn collect_page_free_lists_abandoned(page: &OwnedAbandonedPage
 /// `page` must point to page metadata owned by the current thread heap. Owned
 /// abandoned pages must use `collect_page_free_lists_abandoned` instead.
 #[inline(never)]
-pub unsafe extern "C" fn _mi_page_free_collect(page: *mut mi_page_t, force: bool) {
+pub(crate) unsafe fn _mi_page_free_collect(page: *mut mi_page_t, force: bool) {
     unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
         let page_ptr = PagePtr::new_unchecked(page);

@@ -306,7 +306,7 @@ unsafe fn mi_verify_padding(
 ///
 /// When padding checks are enabled, `page` must be a live initialized page and
 /// `block` must be a live allocated block owned by that page.
-pub unsafe fn mi_check_padding(page: *const mi_page_t, block: *const mi_block_t) {
+unsafe fn mi_check_padding(page: *const mi_page_t, block: *const mi_block_t) {
     if !MI_PADDING || !MI_PADDING_CHECK {
         return;
     }
@@ -334,7 +334,7 @@ pub unsafe fn mi_check_padding(page: *const mi_page_t, block: *const mi_block_t)
 /// page or hold its abandoned-page claim. Concurrent protocol remote-free publication may update
 /// the remote head only after initializing each readable link and must not relink an
 /// already-published node. Any registered diagnostic callback must not unwind.
-pub unsafe fn mi_check_is_double_free(page: *const mi_page_t, block: *const mi_block_t) -> bool {
+unsafe fn mi_check_is_double_free(page: *const mi_page_t, block: *const mi_block_t) -> bool {
     if !MI_ENCODE_FREELIST || (!crate::internal::MI_SECURE && !MI_DEBUG) {
         return false;
     }
@@ -404,7 +404,7 @@ pub(crate) unsafe fn mi_page_usable_size_of_typed(
 /// (pointer validity, aliasing, initialization, threading) that remains stable for the query. When
 /// `is_guarded` is true it must truthfully classify the block. No concurrent free/realloc or
 /// teardown may race, and no unwind is expected.
-pub unsafe fn mi_page_usable_size_of(
+unsafe fn mi_page_usable_size_of(
     page: *const mi_page_t,
     block: *const mi_block_t,
     is_guarded: bool,
@@ -419,7 +419,7 @@ pub unsafe fn mi_page_usable_size_of(
 /// block-size metadata must remain readable and stable (aliasing, threading), and the current
 /// thread's heap stats must be live and exclusively mutable (ownership, threading). No unwind is
 /// expected from stats helpers.
-pub unsafe fn mi_stat_free(page: *const mi_page_t, block: *const mi_block_t) {
+unsafe fn mi_stat_free(page: *const mi_page_t, block: *const mi_block_t) {
     let _ = block;
     if !crate::types::MI_STAT {
         return;
@@ -768,7 +768,7 @@ unsafe fn mi_pointer_location(
 #[cold]
 #[inline(never)]
 // `raw::macros` names this function as an assembly operand in fast-malloc builds.
-pub(crate) unsafe extern "C" fn mi_free_generic_local(page: *mut mi_page_t, p: *mut c_void) {
+pub(crate) unsafe fn mi_free_generic_local(page: *mut mi_page_t, p: *mut c_void) {
     crate::internal::mi_assert_internal!(!p.is_null() && !page.is_null());
     // SAFETY: the assembly caller supplies nonnull page/user addresses for the same live allocation;
     // these constructors record identity without dereferencing either pointer.
@@ -813,7 +813,7 @@ pub(crate) unsafe extern "C" fn mi_free_generic_local(page: *mut mi_page_t, p: *
 #[cold]
 #[inline(never)]
 // `raw::macros` names this function as an assembly operand in fast-malloc builds.
-pub(crate) unsafe extern "C" fn mi_free_generic_mt(page: *mut mi_page_t, p: *mut c_void) {
+pub(crate) unsafe fn mi_free_generic_mt(page: *mut mi_page_t, p: *mut c_void) {
     crate::internal::mi_assert_internal!(!p.is_null() && !page.is_null());
     // SAFETY: the assembly caller supplies nonnull page/user addresses for the same live allocation;
     // these constructors record identity without dereferencing either pointer.
@@ -1287,7 +1287,7 @@ pub(crate) unsafe fn mi_route_usable_size(p: *const c_void, msg: &'static str) -
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator and not yet freed.
 #[inline]
-pub unsafe extern "C" fn mi_free(p: *mut c_void) {
+pub unsafe fn mi_free(p: *mut c_void) {
     unsafe {
         mi_route_free(p, "mi_free");
     }
@@ -1296,7 +1296,7 @@ pub unsafe extern "C" fn mi_free(p: *mut c_void) {
 #[cfg(mi_c_malloc_fast)]
 #[cold]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn mi_free_try_collect_mt(
+pub(crate) unsafe fn mi_free_try_collect_mt(
     page: *mut mi_page_t,
     mt_free: *mut mi_block_t,
 ) {
@@ -1411,14 +1411,14 @@ pub(crate) unsafe fn resolve_usable(p: *const c_void, core_usable: usize) -> usi
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator.
-pub unsafe extern "C" fn mi_usable_size(p: *const c_void) -> usize {
+pub(crate) unsafe fn mi_usable_size(p: *const c_void) -> usize {
     unsafe { mi_route_usable_size(p, "mi_usable_size") }
 }
 
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator and not yet freed.
 #[inline]
-pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
+pub(crate) unsafe fn mi_free_size(p: *mut c_void, size: usize) {
     unsafe {
         let _ = size;
         if MI_DEBUG {
@@ -1432,7 +1432,7 @@ pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator with the given alignment.
 #[inline]
-pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize) {
+pub(crate) unsafe fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize) {
     unsafe {
         crate::internal::mi_assert!(
             alignment.is_power_of_two()
@@ -1445,7 +1445,7 @@ pub unsafe extern "C" fn mi_free_size_aligned(p: *mut c_void, size: usize, align
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator with the given alignment.
 #[cfg(mi_export_cxx_aliases)]
-pub unsafe extern "C" fn mi_free_aligned(p: *mut c_void, alignment: usize) {
+pub(crate) unsafe fn mi_free_aligned(p: *mut c_void, alignment: usize) {
     unsafe {
         crate::internal::mi_assert!(
             alignment.is_power_of_two()

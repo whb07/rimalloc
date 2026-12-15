@@ -183,7 +183,7 @@ unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
 }
 
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_heap_destroy_pages(heap_from: *mut mi_heap_t) {
+pub(crate) unsafe fn _mi_heap_destroy_pages(heap_from: *mut mi_heap_t) {
     if _mi_is_heap_main(heap_from) {
         return;
     }

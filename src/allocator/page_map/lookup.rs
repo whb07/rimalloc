@@ -7,7 +7,7 @@ use super::*;
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_safe_ptr_page(p: *const c_void) -> *mut mi_page_t {
+pub(crate) unsafe fn _mi_safe_ptr_page(p: *const c_void) -> *mut mi_page_t {
     unsafe { _mi_safe_ptr_page_registered(p) }
         .map(|registered| registered.page().as_ptr())
         .unwrap_or(ptr::null_mut())
@@ -47,6 +47,6 @@ pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<Re
 ///
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
-pub unsafe extern "C" fn mi_is_in_heap_region(p: *const c_void) -> bool {
+pub(crate) unsafe fn mi_is_in_heap_region(p: *const c_void) -> bool {
     !unsafe { _mi_safe_ptr_page(p) }.is_null()
 }

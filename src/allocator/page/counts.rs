@@ -35,13 +35,15 @@ pub(super) unsafe fn mi_page_queue_block_size_raw(pq: *const mi_page_queue_t) ->
 
 /// # Safety
 /// `pq` must point to a valid `mi_page_queue_t`.
-pub unsafe extern "C" fn mi_page_queue_is_huge(pq: *const mi_page_queue_t) -> bool {
+#[inline(always)]
+pub(crate) unsafe fn mi_page_queue_is_huge(pq: *const mi_page_queue_t) -> bool {
     unsafe { mi_page_queue_block_size_raw(pq) == (MI_LARGE_MAX_OBJ_SIZE + size_of::<usize>()) }
 }
 
 /// # Safety
 /// `pq` must point to a valid `mi_page_queue_t`.
-pub unsafe extern "C" fn mi_page_queue_is_full(pq: *const mi_page_queue_t) -> bool {
+#[inline(always)]
+pub(crate) unsafe fn mi_page_queue_is_full(pq: *const mi_page_queue_t) -> bool {
     unsafe {
         mi_page_queue_block_size_raw(pq) == (MI_LARGE_MAX_OBJ_SIZE + (2 * size_of::<usize>()))
     }
@@ -49,7 +51,8 @@ pub unsafe extern "C" fn mi_page_queue_is_full(pq: *const mi_page_queue_t) -> bo
 
 /// # Safety
 /// `pq` must point to a valid `mi_page_queue_t`.
-pub unsafe extern "C" fn mi_page_queue_is_special(pq: *const mi_page_queue_t) -> bool {
+#[inline(always)]
+pub(crate) unsafe fn mi_page_queue_is_special(pq: *const mi_page_queue_t) -> bool {
     unsafe { mi_page_queue_block_size_raw(pq) > MI_LARGE_MAX_OBJ_SIZE }
 }
 

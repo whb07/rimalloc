@@ -32,7 +32,7 @@ use crate::types::{mi_heap_t, mi_theap_t};
 /// The allocator runtime must be initialized or safe to initialize on this
 /// thread. The returned heap, when non-null, owns initialized metadata linked
 /// into its subprocess and must later be released through heap destruction.
-pub unsafe extern "C" fn mi_heap_new() -> *mut mi_heap_t {
+pub(crate) unsafe fn mi_heap_new() -> *mut mi_heap_t {
     crate::allocator::init::mi_thread_init();
     let heap_main = mi_heap_main();
     if heap_main.is_null() {
@@ -228,7 +228,7 @@ unsafe fn mi_heap_teardown_owned(heap: OwnedHeap) {
 /// after destruction starts, except through allocator teardown internals.
 #[cfg(mi_os_process)]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_heap_force_destroy(heap: *mut mi_heap_t) {
+pub(crate) unsafe fn _mi_heap_force_destroy(heap: *mut mi_heap_t) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;
     };
@@ -266,7 +266,7 @@ unsafe fn mi_heap_force_destroy_main(heap: MainHeap) {
 ///
 /// `heap` may be null. A non-null heap must be live, must not be the main heap,
 /// and must not be used again after this call returns.
-pub unsafe extern "C" fn mi_heap_destroy(heap: *mut mi_heap_t) {
+pub(crate) unsafe fn mi_heap_destroy(heap: *mut mi_heap_t) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;
     };
@@ -304,7 +304,7 @@ pub(crate) unsafe fn mi_heap_contains(heap: *const mi_heap_t, p: *const c_void) 
 ///
 /// `p` may be null. A non-null pointer must be suitable for mimalloc's safe
 /// page lookup, such as an allocation pointer or supported interior pointer.
-pub unsafe extern "C" fn mi_check_owned(p: *const c_void) -> bool {
+pub(crate) unsafe fn mi_check_owned(p: *const c_void) -> bool {
     // Only read the immortal atomic page map; never dereference the returned
     // page metadata pointer, which could be unmapped concurrently by another
     // thread.
@@ -325,7 +325,7 @@ pub unsafe extern "C" fn mi_check_owned(p: *const c_void) -> bool {
 /// this same heap-local TLS slot, and must not unwind. Failure after publishing
 /// the BUSY sentinel restores the slot to null before returning.
 #[inline(never)]
-unsafe extern "C" fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap_t {
+unsafe fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap_t {
     let heap = heap.cast_mut();
     crate::internal::mi_assert_internal!(!heap.is_null());
 
@@ -394,7 +394,7 @@ unsafe extern "C" fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap
 /// `heap` may be null or point to a live heap. Non-main heaps must have a valid
 /// thread-local slot and must not be concurrently destroyed.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_heap_theap_get_peek(heap: *const mi_heap_t) -> *mut mi_theap_t {
+pub(crate) unsafe fn _mi_heap_theap_get_peek(heap: *const mi_heap_t) -> *mut mi_theap_t {
     unsafe {
         if heap.is_null() || _mi_is_heap_main(heap) {
             crate::allocator::init::_mi_theap_main_safe()

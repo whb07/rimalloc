@@ -24,7 +24,7 @@ pub(super) unsafe fn heap_main_typed(subproc: BorrowedSubproc) -> Option<HeapPtr
 
 #[inline(always)]
 pub(super) fn main_addr() -> *mut mi_subproc_t {
-    crate::pal::static_addr!(super::subproc_main).cast::<mi_subproc_t>()
+    crate::pal::static_addr!(super::SUBPROC_MAIN).cast::<mi_subproc_t>()
 }
 
 fn main_typed() -> MainSubproc {
@@ -41,10 +41,10 @@ pub(super) fn main_init() {
         unsafe {
             let main = main_addr();
             options_init();
-            (*main).heaps = super::heap_main.as_ptr();
+            (*main).heaps = super::HEAP_MAIN.as_ptr();
             (*main).heap_total_count.store(1, Ordering::Relaxed);
             (*main).heap_count.store(1, Ordering::Relaxed);
-            (*main).heap_main = super::heap_main.as_ptr();
+            (*main).heap_main = super::HEAP_MAIN.as_ptr();
             (*main).stats.heaps.increase(1);
             (*main).memid = crate::types::MemId::static_mem();
         }
@@ -114,7 +114,7 @@ pub(super) fn heap_main() -> *mut mi_heap_t {
 
 #[inline(always)]
 pub(super) fn is_heap_main(heap: *const mi_heap_t) -> bool {
-    ptr::eq(heap, super::heap_main.as_ptr())
+    ptr::eq(heap, super::HEAP_MAIN.as_ptr())
 }
 
 pub(super) unsafe fn is_theap_main(theap: *const mi_theap_t) -> bool {

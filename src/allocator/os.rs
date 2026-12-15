@@ -1,7 +1,5 @@
 //! Primitive OS / platform layer
 
-#![allow(non_camel_case_types, non_upper_case_globals)]
-
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::num::NonZeroUsize;
@@ -361,7 +359,7 @@ pub(crate) fn _mi_os_init() {
 /// builds, the current thread's default heap must remain live and initialized
 /// while its random state is advanced.
 #[inline(never)]
-pub unsafe extern "C" fn _mi_os_get_aligned_hint(try_alignment: usize, size: usize) -> *mut c_void {
+unsafe fn _mi_os_get_aligned_hint(try_alignment: usize, size: usize) -> *mut c_void {
     use crate::allocator::init::_mi_theap_default;
     use crate::types::{MI_GiB, MI_INTPTR_SIZE};
     use crate::allocator::thread_heap::mi_theap_is_initialized;
@@ -433,7 +431,7 @@ pub(crate) fn _mi_os_secure_guard_page_size() -> usize {
 /// keep the range and argument valid for any later use retained by the callback,
 /// and the callback must not unwind.
 #[inline(never)]
-pub unsafe fn _mi_os_secure_guard_page_set_at(
+pub(crate) unsafe fn _mi_os_secure_guard_page_set_at(
     addr: *mut c_void,
     memid: MemId,
 ) -> bool {
@@ -454,7 +452,7 @@ pub unsafe fn _mi_os_secure_guard_page_set_at(
 /// commits, and be valid for the synchronous decommit request. The managed-arena
 /// lifecycle must cover any later retained use, and the callback must not unwind.
 #[inline(never)]
-pub unsafe fn _mi_os_secure_guard_page_set_before(
+pub(crate) unsafe fn _mi_os_secure_guard_page_set_before(
     addr: *mut c_void,
     memid: MemId,
 ) -> bool {
@@ -588,7 +586,7 @@ pub(crate) unsafe fn _mi_os_decommit(addr: *mut c_void, size: usize) -> bool {
 /// it must also be writable. OS configuration, current subprocess statistics,
 /// and primitive dispatch must remain initialized and stable. Null, empty, or
 /// subpage input is accepted as a successful no-op.
-pub unsafe extern "C" fn _mi_os_reset(addr: *mut c_void, size: usize) -> bool {
+unsafe fn _mi_os_reset(addr: *mut c_void, size: usize) -> bool {
     // SAFETY: the caller keeps initialized OS page configuration stable while
     // the contained reset geometry is derived.
     let page_size = _mi_os_page_size_typed();
@@ -633,7 +631,7 @@ pub unsafe extern "C" fn _mi_os_reset(addr: *mut c_void, size: usize) -> bool {
 /// primitive dispatch must remain initialized and stable. Null, empty, or
 /// subpage input is accepted as a no-op.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_reuse(addr: *mut c_void, size: usize) {
+pub(crate) unsafe fn _mi_os_reuse(addr: *mut c_void, size: usize) {
     // SAFETY: the caller keeps initialized page configuration stable while the
     // contained reuse geometry is derived.
     let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), _mi_os_page_size_typed())
@@ -724,7 +722,7 @@ unsafe fn mi_os_protectx(addr: *mut c_void, size: usize, protect: bool) -> bool 
 /// suitable for primitive protection. OS configuration and dispatch must remain
 /// stable, and incompatible concurrent access must be excluded.
 #[inline(never)]
-pub unsafe extern "C" fn _mi_os_protect(addr: *mut c_void, size: usize) -> bool {
+pub(crate) unsafe fn _mi_os_protect(addr: *mut c_void, size: usize) -> bool {
     // SAFETY: the caller's live-range and concurrency contract permits the
     // requested protect transition.
     unsafe { mi_os_protectx(addr, size, true) }
@@ -735,7 +733,7 @@ pub unsafe extern "C" fn _mi_os_protect(addr: *mut c_void, size: usize) -> bool 
 /// suitable for removing primitive protection. OS configuration and dispatch
 /// must remain stable, and incompatible concurrent access must be excluded.
 #[inline(never)]
-pub unsafe extern "C" fn _mi_os_unprotect(addr: *mut c_void, size: usize) -> bool {
+pub(crate) unsafe fn _mi_os_unprotect(addr: *mut c_void, size: usize) -> bool {
     // SAFETY: the caller's live-range and concurrency contract permits the
     // requested unprotect transition.
     unsafe { mi_os_protectx(addr, size, false) }
@@ -1453,7 +1451,7 @@ pub(crate) unsafe fn _mi_os_alloc_aligned_at_offset(
 /// initialization before NUMA queries become reachable, and never mutates the
 /// platform NUMA dispatch statics afterward.
 #[inline(never)]
-pub extern "C" fn _mi_os_numa_node_count() -> i32 {
+pub(crate) fn _mi_os_numa_node_count() -> i32 {
     let mut count = MI_NUMA_NODE_COUNT.load(Ordering::Acquire);
     if count == 0 {
         let ncount = option_get(OptionId::UseNumaNodes);
@@ -1503,7 +1501,7 @@ fn mi_os_numa_node_get() -> i32 {
 /// Allocator lifecycle guarantees primitive initialization and freezes the
 /// platform NUMA dispatch statics before this API becomes reachable.
 #[inline(never)]
-pub extern "C" fn _mi_os_numa_node() -> i32 {
+fn _mi_os_numa_node() -> i32 {
     if MI_NUMA_NODE_COUNT.load(Ordering::Relaxed) == 1 {
         0
     } else {

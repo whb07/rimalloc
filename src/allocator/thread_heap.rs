@@ -1,6 +1,4 @@
-//! Mechanical translation of the early `src/theap.c` helper slice.
-
-#![allow(non_camel_case_types)]
+//! Thread-local heap (theap) management.
 
 mod lists;
 
@@ -91,12 +89,11 @@ use crate::allocator::init::{_mi_theap_default};
 use crate::types::{
     MI_BIN_FULL, mi_heap_t, mi_theap_t, mi_tld_t};
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum mi_collect_t {
-    MI_NORMAL = 0,
-    MI_FORCE = 1,
-    MI_ABANDON = 2,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CollectMode {
+    Normal = 0,
+    Force = 1,
+    Abandon = 2,
 }
 
 /// Traverse the selected page queues of one thread heap.
@@ -212,7 +209,7 @@ unsafe fn mi_theap_page_collect_typed(
     theap: ThreadHeapLocal,
     queue: PageQueuePtr,
     page: PagePtr,
-    collect: mi_collect_t,
+    collect: CollectMode,
 ) -> bool {
     // SAFETY: the live local heap/page/queue relation and exclusive mutation
     // epoch permit validation, construction of the sole local capability, and
@@ -222,7 +219,7 @@ unsafe fn mi_theap_page_collect_typed(
         let local_page = crate::allocator::raw_bridge::assume_local_page(page);
         _mi_page_free_collect(
             local_page.page().as_ptr(),
-            collect as i32 >= mi_collect_t::MI_FORCE as i32,
+            collect >= CollectMode::Force,
         );
         local_page
     };
@@ -231,7 +228,7 @@ unsafe fn mi_theap_page_collect_typed(
     // SAFETY: collection has completed and the caller-owned page metadata and
     // used/free-list state remain stable for this release predicate.
     if unsafe { mi_page_all_free(page) } {
-        let force = collect as i32 >= mi_collect_t::MI_FORCE as i32;
+        let force = collect >= CollectMode::Force;
         // Preserve the original short circuit: forced collection does not read
         // the retirement countdown.
         let release = force || {
@@ -275,7 +272,7 @@ unsafe fn mi_theap_page_collect_typed(
                 }
             }
         }
-    } else if collect == mi_collect_t::MI_ABANDON {
+    } else if collect == CollectMode::Abandon {
         // SAFETY: the retained non-all-free page remains live and locally owned with its initialized
         // full flag stable until the corresponding capability transition consumes `local_page`.
         let is_full = unsafe { crate::allocator::page::mi_page_is_in_full(page) };
@@ -332,11 +329,11 @@ unsafe fn mi_theap_merge_stats_typed(theap: ThreadHeapPtr) {
 /// opaque argument must remain valid for synchronous invocation on this thread,
 /// tolerate allocator reentry, preserve the thread heap, TLD, page topology,
 /// arena state, and stats needed by all later phases, and must not unwind.
-unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: mi_collect_t) {
+unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: CollectMode) {
     let theap_ptr = theap.ptr();
     let theap_raw = theap_ptr.as_ptr();
 
-    let force = collect as i32 >= mi_collect_t::MI_FORCE as i32;
+    let force = collect >= CollectMode::Force;
     // SAFETY: the local/exclusive lifecycle epoch permits heartbeat advancement
     // followed by retired-page collection.
     unsafe {
@@ -349,7 +346,7 @@ unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: mi_collect_
     unsafe {
         mi_theap_visit_pages_typed(
             theap_ptr,
-            collect != mi_collect_t::MI_NORMAL,
+            collect != CollectMode::Normal,
             |_theap_ptr, queue, page| mi_theap_page_collect_typed(theap, queue, page, collect),
         );
     }
@@ -357,7 +354,7 @@ unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: mi_collect_
     // SAFETY: page traversal has returned and its callbacks preserve the live
     // heap/TLD, arena registry, and stats. Preserve the original post-traversal
     // TLD read, then arena collection followed by destructive stats merge.
-    let purge_mode = if collect == mi_collect_t::MI_FORCE {
+    let purge_mode = if collect == CollectMode::Force {
         PurgeMode::Force
     } else {
         PurgeMode::Scheduled
@@ -381,7 +378,7 @@ unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: mi_collect_
 /// must satisfy `mi_theap_collect_ex_typed` for the call. No concurrent destroy
 /// or queue relinking is permitted; protocol remote frees remain allowed.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_theap_collect_abandon(theap: *mut mi_theap_t) {
+pub(crate) unsafe fn _mi_theap_collect_abandon(theap: *mut mi_theap_t) {
     let Some(theap) = ThreadHeapPtr::new(theap) else {
         return;
     };
@@ -394,10 +391,7 @@ pub(crate) unsafe extern "C" fn _mi_theap_collect_abandon(theap: *mut mi_theap_t
     // local for this operation; the collection core's lifecycle and callback
     // requirements hold through abandonment.
     unsafe {
-        mi_theap_collect_ex_typed(
-            ThreadHeapLocal::new_unchecked(theap),
-            mi_collect_t::MI_ABANDON,
-        )
+        mi_theap_collect_ex_typed(ThreadHeapLocal::new_unchecked(theap), CollectMode::Abandon)
     };
 }
 
@@ -408,7 +402,7 @@ pub(crate) unsafe extern "C" fn _mi_theap_collect_abandon(theap: *mut mi_theap_t
 /// backing heap, queues, pages, and registered deferred-free callback state
 /// must satisfy `mi_theap_collect_ex_typed` for the call. No concurrent destroy
 /// or queue relinking is permitted; protocol remote frees remain allowed.
-pub unsafe extern "C" fn mi_theap_collect(theap: *mut mi_theap_t, force: bool) {
+pub(crate) unsafe fn mi_theap_collect(theap: *mut mi_theap_t, force: bool) {
     let Some(theap) = ThreadHeapPtr::new(theap) else {
         return;
     };
@@ -418,9 +412,9 @@ pub unsafe extern "C" fn mi_theap_collect(theap: *mut mi_theap_t, force: bool) {
         return;
     }
     let collect = if force {
-        mi_collect_t::MI_FORCE
+        CollectMode::Force
     } else {
-        mi_collect_t::MI_NORMAL
+        CollectMode::Normal
     };
     // SAFETY: the caller's ownership proves the initialized thread heap is
     // local for this operation, and the collection core's lifecycle and
@@ -432,7 +426,7 @@ pub unsafe extern "C" fn mi_theap_collect(theap: *mut mi_theap_t, force: bool) {
 ///
 /// Must be called only after allocator process/thread initialization has made
 /// the default thread heap accessible.
-pub unsafe extern "C" fn mi_collect(force: bool) {
+pub(crate) unsafe fn mi_collect(force: bool) {
     unsafe {
         mi_theap_collect(_mi_theap_default(), force);
     }
@@ -441,7 +435,7 @@ pub unsafe extern "C" fn mi_collect(force: bool) {
 /// # Safety
 ///
 /// `heap` must be null or point to a heap managed by this allocator.
-pub unsafe extern "C" fn mi_heap_collect(heap: *mut mi_heap_t, force: bool) {
+pub(crate) unsafe fn mi_heap_collect(heap: *mut mi_heap_t, force: bool) {
     unsafe {
         if let Some(theap) = crate::allocator::init::_mi_heap_theap(heap) {
             mi_theap_collect(theap.as_ptr(), force);
@@ -545,7 +539,7 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
 /// incompatible reentry, and must not unwind. On failure nothing is published;
 /// on success the returned pointer is the newly initialized, linked thread heap.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_theap_create(
+pub(crate) unsafe fn _mi_theap_create(
     heap: *mut mi_heap_t,
     tld: *mut mi_tld_t,
 ) -> *mut mi_theap_t {
@@ -607,7 +601,7 @@ unsafe fn _mi_theap_create_typed(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHea
 ///
 /// `theap` must point to a valid initialized thread heap.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_theap_random_next(theap: *mut mi_theap_t) -> usize {
+pub(crate) unsafe fn _mi_theap_random_next(theap: *mut mi_theap_t) -> usize {
     unsafe {
         let theap = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
         _mi_theap_random_next_typed(theap)
@@ -772,7 +766,7 @@ pub(crate) unsafe fn _mi_theap_free(
 /// process `heap`'s arena and `os_abandoned_pages` lists immediately afterward.
 unsafe fn mi_theap_detach_pages_for_heap_teardown(theap_ptr: ThreadHeapPtr, heap_ptr: HeapPtr) {
     let theap = theap_ptr.as_ptr();
-    let empty_page = ptr::addr_of!(crate::allocator::init::_mi_page_empty).cast_mut();
+    let empty_page = ptr::addr_of!(crate::allocator::init::PAGE_EMPTY).cast_mut();
     unsafe {
         for slot in &mut (*theap).pages_free_direct {
             *slot = empty_page;
@@ -995,7 +989,7 @@ mod tests {
         // successor, preserving that successor and the remaining topology.
         unsafe {
             let theap_raw = theap.as_mut_ptr();
-            (*theap_raw).pages = crate::allocator::init::MI_PAGE_QUEUES_EMPTY();
+            (*theap_raw).pages = crate::allocator::init::page_queues_empty();
             (*theap_raw).page_count = 3;
             let theap = ThreadHeapPtr::new_unchecked(theap_raw);
             let block_size = crate::core_types::BlockSize::new_unchecked(64);

@@ -23,7 +23,7 @@ use crate::types::{mi_theap_t, mi_tld_t};
 use super::{
     MAIN_THREAD_ID, _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, mi_heap_main,
     mi_heap_main_init, mi_is_main_thread_fast, mi_theap_main_tls_peek, mi_theap_main_tls_set,
-    theap_main, tld_main,
+    THEAP_MAIN, TLD_MAIN,
 };
 
 /// # Safety
@@ -231,14 +231,14 @@ pub(super) fn tld_main_init() {
     // observes `MAIN_THREAD_ID != 0`.
     let tid = crate::pal::thread_id().get();
     unsafe {
-        (*tld_main.as_ptr()).thread_id = tid;
+        (*TLD_MAIN.as_ptr()).thread_id = tid;
     }
     MAIN_THREAD_ID.store(tid, Ordering::Release);
 }
 
 pub(super) fn theap_main_init() {
     // SAFETY: called strictly once inside `HEAP_MAIN_INIT` before publication.
-    let theap = theap_main.as_ptr();
+    let theap = THEAP_MAIN.as_ptr();
     unsafe {
         if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
             (*theap).random.init();
@@ -289,7 +289,7 @@ fn tld_free(tld: *mut mi_tld_t) {
     }
     // SAFETY: `tld` must point to a valid local `mi_tld_t`.
     unsafe {
-        if !ptr::eq(tld, tld_main.as_ptr()) {
+        if !ptr::eq(tld, TLD_MAIN.as_ptr()) {
             _mi_meta_free(tld.cast::<c_void>(), size_of::<mi_tld_t>(), (*tld).memid);
         }
     }
@@ -383,7 +383,7 @@ pub(super) fn init_default() -> *mut mi_theap_t {
     let mut static_theap = ptr::null_mut();
     if mi_is_main_thread_fast() {
         mi_heap_main_init();
-        static_theap = theap_main.as_ptr();
+        static_theap = THEAP_MAIN.as_ptr();
     }
     // SAFETY: null, or the static, which is always readable and whose heap
     // pointer is only ever cleared, atomically.

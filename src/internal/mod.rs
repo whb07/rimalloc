@@ -1,8 +1,6 @@
 //! Low-level internal utilities: synchronization primitives, bitmaps, PRNG,
 //! stack-formatted strings, assertions, and alignment math.
 
-#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
-
 pub(crate) mod atomic;
 pub(crate) mod bitmap;
 #[cfg(feature = "guarded")]
@@ -75,12 +73,12 @@ pub(crate) use mi_debug_assert as mi_assert;
 pub(crate) use mi_debug_assert as mi_assert_internal;
 
 #[inline]
-pub fn _mi_is_aligned(p: *const c_void, alignment: usize) -> bool {
+pub(crate) fn _mi_is_aligned(p: *const c_void, alignment: usize) -> bool {
     crate::core_types::ptr_is_aligned(p, alignment)
 }
 
 #[inline]
-pub const fn _mi_align_up(sz: usize, alignment: usize) -> usize {
+pub(crate) const fn _mi_align_up(sz: usize, alignment: usize) -> usize {
     let mask = alignment.wrapping_sub(1);
     if alignment != 0 && (alignment & mask) == 0 {
         (sz + mask) & !mask
@@ -92,7 +90,7 @@ pub const fn _mi_align_up(sz: usize, alignment: usize) -> usize {
 }
 
 #[inline]
-pub const fn _mi_align_down(sz: usize, alignment: usize) -> usize {
+pub(crate) const fn _mi_align_down(sz: usize, alignment: usize) -> usize {
     let mask = alignment.wrapping_sub(1);
     if alignment != 0 && (alignment & mask) == 0 {
         sz & !mask
@@ -104,19 +102,19 @@ pub const fn _mi_align_down(sz: usize, alignment: usize) -> usize {
 }
 
 #[inline]
-pub fn _mi_align_up_ptr(p: *const c_void, alignment: usize) -> *mut c_void {
+pub(crate) fn _mi_align_up_ptr(p: *const c_void, alignment: usize) -> *mut c_void {
     crate::core_types::ptr_align_up(p, alignment)
 }
 
 #[inline]
-pub fn _mi_align_down_ptr(p: *const c_void, alignment: usize) -> *mut c_void {
+pub(crate) fn _mi_align_down_ptr(p: *const c_void, alignment: usize) -> *mut c_void {
     crate::core_types::ptr_align_down(p, alignment)
 }
 
 /// # Safety
 /// `p..p + size` must be valid for reads.
 #[inline]
-pub unsafe fn mi_mem_is_zero(p: *const c_void, size: usize) -> bool {
+pub(crate) unsafe fn mi_mem_is_zero(p: *const c_void, size: usize) -> bool {
     if size == 0 {
         return true;
     }
@@ -126,6 +124,6 @@ pub unsafe fn mi_mem_is_zero(p: *const c_void, size: usize) -> bool {
 }
 
 #[inline]
-pub const fn _mi_wsize_from_size(size: usize) -> usize {
+pub(crate) const fn _mi_wsize_from_size(size: usize) -> usize {
     size.div_ceil(size_of::<usize>())
 }

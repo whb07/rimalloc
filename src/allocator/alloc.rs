@@ -6,7 +6,7 @@ use core::ptr;
 
 #[cfg(mi_export_msvc_aliases)]
 use crate::allocator::free::_mi_usable_size_typed;
-use crate::allocator::init::_mi_theap_empty;
+use crate::allocator::init::THEAP_EMPTY;
 use crate::allocator::options::{_mi_error_message_fmt, OptionId, option_is_enabled};
 use crate::allocator::page::{
     _mi_malloc_generic_typed, _mi_theap_or_default_typed, MI_MAX_ALLOC_SIZE, mi_bin_from_usable,
@@ -115,8 +115,8 @@ pub use public_malloc::mi_malloc;
     all(mi_export_libc_aliases, not(mi_c_malloc_fast)),
     mi_export_msvc_aliases
 ))]
-pub use zeroed::mi_calloc;
-pub use zeroed::mi_heap_zalloc;
+pub(crate) use zeroed::mi_calloc;
+pub(crate) use zeroed::mi_heap_zalloc;
 #[cfg(any(
     test,
     feature = "bench",
@@ -565,7 +565,7 @@ unsafe fn mi_theap_malloc_zero_fast(
         crate::internal::mi_debug_assert!(
             // SAFETY: the contract keeps a nonnull `theap` readable for the probe.
             unsafe { mi_theap_is_initialized(theap) }
-                || ptr::eq(theap, ptr::addr_of!(_mi_theap_empty))
+                || ptr::eq(theap, ptr::addr_of!(THEAP_EMPTY))
         );
         // SAFETY: a nonnull `theap` under this contract is a live current-thread heap or a
         // sentinel, which `mi_theap_malloc_small_zero_typed` accepts; the request is bounded.
@@ -855,7 +855,7 @@ pub(crate) fn calloc_request_or_report(
 /// allocation metadata must remain stable for this call, with no concurrent
 /// free or reallocation of `p`.
 #[cfg(mi_export_msvc_aliases)]
-pub unsafe extern "C" fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
+pub(crate) unsafe fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
     if MI_PADDING {
         let _ = p;
         let _ = newsize;
@@ -1123,7 +1123,7 @@ pub(crate) unsafe fn mi_theap_realloc_request_raw(
     mi_osx_interpose
 ))]
 #[inline]
-pub unsafe extern "C" fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
+pub unsafe fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
     match malloc_layout_or_report(newsize, false) {
         Some(layout) => unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, layout) },
         None => core::ptr::null_mut(),
@@ -1133,7 +1133,7 @@ pub unsafe extern "C" fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_vo
 /// # Safety
 /// `p` must be null or identify a live allocation returned by this allocator.
 #[inline]
-pub unsafe extern "C" fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_void {
+pub(crate) unsafe fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_void {
     match malloc_layout_or_report(newsize, true) {
         Some(layout) => unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, layout) },
         None => core::ptr::null_mut(),
@@ -1143,7 +1143,7 @@ pub unsafe extern "C" fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_v
 /// # Safety
 /// `p` must be null or identify a live allocation returned by this allocator.
 #[cfg(mi_export_msvc_aliases)]
-pub unsafe extern "C" fn mi_recalloc(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
+pub(crate) unsafe fn mi_recalloc(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
     let Some(req) = calloc_request_or_report(count, size) else {
         return ptr::null_mut();
     };

@@ -5,7 +5,7 @@ use crate::allocator::thread_heap::mi_theap_is_initialized;
 type Entry = unsafe fn(usize) -> *mut c_void;
 
 fn empty() -> *mut mi_theap_t {
-    ptr::addr_of!(_mi_theap_empty).cast_mut()
+    ptr::addr_of!(THEAP_EMPTY).cast_mut()
 }
 
 // Every small entry point on the inline fast path. On a fresh thread both the default heap and

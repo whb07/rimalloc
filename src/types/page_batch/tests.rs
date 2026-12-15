@@ -356,13 +356,13 @@ fn scans_basic_detached_chain_lengths_exactly() {
             fixture.link_prefix(len);
             let core = scan_detached_chain(fixture.page, fixture.block(0), capacity)
                 .expect("valid detached chain");
-            assert_eq!(core.page(), fixture.page);
-            assert_eq!(core.head(), fixture.block(0));
-            assert_eq!(core.tail(), fixture.block(len - 1));
-            assert_eq!(core.len().get() as usize, len);
-            assert!(core.tail().next(fixture.page).is_none());
+            assert_eq!(core.page, fixture.page);
+            assert_eq!(core.head, fixture.block(0));
+            assert_eq!(core.tail, fixture.block(len - 1));
+            assert_eq!(core.len.get() as usize, len);
+            assert!(core.tail.next(fixture.page).is_none());
 
-            let mut current = Some(core.head());
+            let mut current = Some(core.head);
             for index in 0..len {
                 let expected = fixture.block(index);
                 assert_eq!(current, Some(expected));
@@ -384,10 +384,10 @@ fn trusted_and_validating_scans_match_for_valid_chains() {
                 .expect("validating scan");
             let trusted = scan_trusted_detached_chain(fixture.page, fixture.block(0), capacity)
                 .expect("trusted scan");
-            assert_eq!(trusted.page(), validating.page());
-            assert_eq!(trusted.head(), validating.head());
-            assert_eq!(trusted.tail(), validating.tail());
-            assert_eq!(trusted.len(), validating.len());
+            assert_eq!(trusted.page, validating.page);
+            assert_eq!(trusted.head, validating.head);
+            assert_eq!(trusted.tail, validating.tail);
+            assert_eq!(trusted.len, validating.len);
         }
     }
 }
@@ -402,9 +402,9 @@ fn scans_capacity_boundary_lengths_exactly() {
             fixture.link_prefix(len);
             let core = scan_detached_chain(fixture.page, fixture.block(0), capacity)
                 .expect("capacity-bounded detached chain");
-            assert_eq!(core.len().get() as usize, len);
-            assert_eq!(core.tail(), fixture.block(len - 1));
-            assert!(core.tail().next(fixture.page).is_none());
+            assert_eq!(core.len.get() as usize, len);
+            assert_eq!(core.tail, fixture.block(len - 1));
+            assert!(core.tail.next(fixture.page).is_none());
         }
     }
 }

@@ -15,25 +15,24 @@ const SMALL_ENTRIES: [(&str, Entry, bool); 5] = [
     ("mi_zalloc", |n| mi_zalloc(n), true),
     ("mi_calloc", |n| mi_calloc(1, n), true),
     (
-        "mi_theap_malloc(default)",
-        |n| unsafe { mi_theap_malloc(_mi_theap_default(), n) },
+        "mi_theap_malloc_zero_fast(default)",
+        |n| unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), n, false) },
         false,
     ),
     (
-        "mi_theap_malloc(empty)",
-        |n| unsafe { mi_theap_malloc(empty(), n) },
+        "mi_theap_malloc_zero_fast(empty)",
+        |n| unsafe { mi_theap_malloc_zero_fast(empty(), n, false) },
         false,
     ),
 ];
 
 /// The fields the small path could plausibly write: any change means a sentinel was written.
 #[cfg(unix)]
-fn sentinel_state(theap: *const ThreadHeap) -> [usize; 6] {
+fn sentinel_state(theap: *const ThreadHeap) -> [usize; 5] {
     // SAFETY: the sentinels are statics that live for the whole process.
     unsafe {
         [
             ThreadHeap::heap_acquire(theap) as usize,
-            (*theap).heartbeat as usize,
             (*theap).generic_count as usize,
             (*theap).page_count,
             (*theap).pages_free_direct[1] as usize,
@@ -549,6 +548,105 @@ fn guarded_zeroed_realloc_returns_zeros_and_large_guarded_places_guard_page_tigh
                 edge_size
             );
             crate::Rimalloc.deallocate(edge.cast(), edge_layout);
+        }
+    })
+    .join();
+
+    crate::allocator::options::option_set(
+        crate::allocator::options::OptionId::GuardedPrecise,
+        prev_precise,
+    );
+    result.unwrap();
+}
+
+/// Regression property: guarded zero-size and aligned allocations / reallocations
+/// (under both `GuardedPrecise=0` and `GuardedPrecise=1`) must never return the
+/// trailing `PROT_NONE` guard page (`p == guard_page`), must be writable for at
+/// least `max(size, 1)` bytes, must satisfy alignment, and must free cleanly.
+#[cfg(feature = "guarded")]
+#[test]
+fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let prev_precise =
+        crate::allocator::options::option_get(crate::allocator::options::OptionId::GuardedPrecise);
+
+    let result = std::thread::spawn(|| unsafe {
+        crate::allocator::init::mi_thread_init();
+        let theap = crate::allocator::init::_mi_theap_default();
+        assert!(!theap.is_null());
+
+        for precise in [false, true] {
+            crate::allocator::options::option_set_enabled(
+                crate::allocator::options::OptionId::GuardedPrecise,
+                precise,
+            );
+            (*theap).guarded =
+                crate::internal::guarded::GuardedSampler::from_clamped(0, 64 * 1024, 1, 1);
+
+            let mut rng = StdRng::seed_from_u64(0x60A8_0001 ^ u64::from(precise));
+            let alignments = [1usize, 2, 4, 8, 16, 32, 64, 128, 256, 4096];
+
+            // Deterministic zero-size coverage across every alignment, including
+            // `mi_malloc_aligned`, `mi_zalloc_aligned`, and aligned realloc-to-zero.
+            for &align in &alignments {
+                let p = crate::allocator::aligned::mi_malloc_aligned(0, align);
+                assert!(!p.is_null());
+                assert_eq!(p.addr() % align, 0);
+                assert!(crate::allocator::free::mi_usable_size(p) >= 1);
+                // Would SIGSEGV immediately if `p == guard_page` (`PROT_NONE`).
+                *p.cast::<u8>() = 0x5A;
+                crate::allocator::free::mi_free(p);
+
+                let z = crate::allocator::aligned::mi_zalloc_aligned(0, align);
+                assert!(!z.is_null());
+                assert_eq!(z.addr() % align, 0);
+                assert!(crate::allocator::free::mi_usable_size(z) >= 1);
+                assert_eq!(*z.cast::<u8>(), 0);
+                *z.cast::<u8>() = 0xA5;
+
+                // Realloc to zero size (which writes `*block = 0` inside `theap_realloc_aligned_at`).
+                let r = crate::allocator::aligned::realloc_aligned_with_usable(
+                    z, 0, align, false, false,
+                )
+                .expect("guarded aligned realloc to zero must succeed");
+                let rp = r.as_c_void();
+                assert_eq!(rp.addr() % align, 0);
+                assert!(crate::allocator::free::mi_usable_size(rp) >= 1);
+                assert_eq!(*rp.cast::<u8>(), 0);
+                crate::allocator::free::mi_free(rp);
+            }
+
+            // Randomized `(size, alignment)` pairs (including odd sizes and size 0).
+            for _ in 0..64 {
+                let align = alignments[rng.gen_range(0..alignments.len())];
+                let size = match rng.gen_range(0..4) {
+                    0 => 0,
+                    1 => rng.gen_range(1..=31),
+                    2 => rng.gen_range(32..=512),
+                    _ => rng.gen_range(513..=4096),
+                };
+                let zero = rng.gen_bool(0.5);
+                let p = if zero {
+                    crate::allocator::aligned::mi_zalloc_aligned(size, align)
+                } else {
+                    crate::allocator::aligned::mi_malloc_aligned(size, align)
+                };
+                assert!(!p.is_null());
+                assert_eq!(p.addr() % align, 0);
+                let usable = crate::allocator::free::mi_usable_size(p);
+                assert!(usable >= size.max(1));
+                if zero && size > 0 {
+                    assert!(
+                        core::slice::from_raw_parts(p.cast::<u8>(), size)
+                            .iter()
+                            .all(|&b| b == 0)
+                    );
+                }
+                p.cast::<u8>().write_bytes(0x3C, size.max(1));
+                crate::allocator::free::mi_free(p);
+            }
         }
     })
     .join();

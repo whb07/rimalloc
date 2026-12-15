@@ -15,7 +15,7 @@ use crate::allocator::thread_heap::{
 use crate::internal::atomic::AllocLock;
 #[cfg(feature = "guarded")]
 use crate::types::GuardedSampler;
-use crate::types::{DiagnosticError, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, TldPtr};
+use crate::types::{DiagnosticError, SubprocPtr, ThreadHeapPtr, TldPtr};
 use crate::types::{ThreadHeap, Tld};
 
 use super::{
@@ -31,7 +31,7 @@ use super::{
 /// satisfying `done_typed` for the complete teardown. Null requests teardown of
 /// the current thread's published default heap. No incompatible concurrent
 /// attach, relink, teardown, or non-refcounted metadata access is permitted.
-pub(super) unsafe fn done(theap: *mut ThreadHeap) {
+pub(crate) unsafe fn done(theap: *mut ThreadHeap) {
     let mut default_theap = theap;
     if default_theap.is_null() {
         default_theap = mi_theap_main_tls_peek();
@@ -69,10 +69,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
 
     let default_theap = default_theap.ptr().as_ptr();
     let tld = unsafe { ThreadHeap::tld_local(default_theap) };
-    let heap = mi_heap_main();
-    if !heap.is_null() {
-        unsafe { (*heap).stats.threads.decrease(1) };
-    }
+    unsafe { (*mi_heap_main()).stats.threads.decrease(1) };
 
     if unsafe { (*tld).thread_id } != current.get() {
         return;
@@ -101,7 +98,8 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
 /// teardown are excluded. Concurrent atomic option updates and protocol
 /// remote-free publication remain permitted. Without `guarded`, the pointer is
 /// not accessed.
-pub(super) unsafe fn guarded_init(theap: *mut ThreadHeap) {
+#[inline(never)]
+pub(crate) unsafe fn guarded_init(theap: *mut ThreadHeap) {
     #[cfg(feature = "guarded")]
     {
         let Some(theap) = ThreadHeapPtr::new(theap) else {
@@ -158,35 +156,20 @@ pub(super) unsafe fn guarded_init(theap: *mut ThreadHeap) {
 /// concurrent local allocation/configuration, and teardown are excluded.
 /// Concurrent atomic option updates and protocol remote-free publication remain
 /// permitted.
-pub(super) unsafe fn options_init(theap: *mut ThreadHeap) {
+#[inline(never)]
+pub(crate) unsafe fn options_init(theap: *mut ThreadHeap) {
     let Some(theap) = ThreadHeapPtr::new(theap) else {
         return;
     };
     // SAFETY: the raw contract keeps the nonnull heap and stable TLD ownership
-    // metadata live. The primitive supplies the current allocator thread ID;
-    // successful classification grants exclusive policy-field mutation through
-    // the typed operation.
+    // metadata live. Successful locality classification grants exclusive
+    // policy-field mutation.
     unsafe {
         let current = crate::pal::thread_id();
-        if let Ok(theap) = theap.try_local(current) {
-            options_init_typed(theap);
-        }
-    }
-}
-
-/// # Safety
-/// `theap` must remain a live current-thread heap whose allocation-policy fields
-/// are exclusively mutable. Global option storage and any registered diagnostic
-/// callback plus opaque argument must remain valid; callback unwind and
-/// incompatible reentry are excluded. Concurrent atomic option updates remain
-/// permitted.
-unsafe fn options_init_typed(theap: ThreadHeapLocal) {
-    let theap = theap.ptr().as_ptr();
-    // SAFETY: the typed witness and function contract keep this live local
-    // heap's policy fields exclusively writable. The policy snapshot uses live
-    // option storage and valid, non-unwinding diagnostics before the three
-    // ordered stores.
-    unsafe {
+        let Ok(theap) = theap.try_local(current) else {
+            return;
+        };
+        let theap = theap.ptr().as_ptr();
         let policy = crate::allocator::policy::CompatPolicy::thread_heap_policy();
         (*theap).allow_page_reclaim = policy.allow_page_reclaim();
         (*theap).allow_page_abandon = policy.allow_page_abandon();
@@ -213,7 +196,6 @@ pub(super) fn theap_main_init() {
         } else {
             (*theap).random.init_weak();
         }
-        (*theap).cookie = crate::allocator::thread_heap::_mi_theap_random_next(theap);
         super::_mi_theap_options_init(theap);
         super::_mi_theap_guarded_init(theap);
     }
@@ -271,7 +253,8 @@ fn tld_free(tld: *mut Tld) {
 /// initializing its thread-local state when necessary. On initialization
 /// failure, the static empty sentinel is returned. The raw pointer carries no
 /// lifetime or dereference permission.
-pub(super) fn default_safe() -> *mut ThreadHeap {
+#[inline(never)]
+pub(crate) fn default_safe() -> *mut ThreadHeap {
     // SAFETY: the bootstrap TLS lookup tolerates unset dynamic keys/slots and
     // normalizes a null current-thread value to the static empty sentinel; any
     // nonnull TLS value is allocator-owned current-thread metadata.
@@ -300,7 +283,8 @@ pub(super) fn default_safe() -> *mut ThreadHeap {
 /// and caching its TLS association when necessary. On initialization failure,
 /// the static empty sentinel is returned. The raw pointer carries no lifetime
 /// or dereference permission.
-pub(super) fn main_safe() -> *mut ThreadHeap {
+#[inline(never)]
+pub(crate) fn main_safe() -> *mut ThreadHeap {
     let mut theap = mi_theap_main_tls_peek();
     if theap.is_null() {
         // Initialize this thread before reading and caching its main-heap TLS
@@ -312,24 +296,12 @@ pub(super) fn main_safe() -> *mut ThreadHeap {
         crate::internal::mi_assert_internal!(!theap.is_null());
         // SAFETY: the allocator-owned TLS value remains live while its
         // initialized heap pointer and process-main identity are inspected.
-        if unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(theap) }
-            // SAFETY: the successful initialization probe makes the heap
-            // pointer field readable; process-main metadata remains published.
-            && unsafe { crate::allocator::init::_mi_is_heap_main(crate::allocator::thread_heap::_mi_theap_heap(theap)) }
-        {
+        if unsafe { super::subproc::is_theap_main(theap) } {
             mi_theap_main_tls_set(ThreadHeapPtr::new(theap));
         }
     }
     crate::internal::mi_assert_internal!(
-        !theap.is_null()
-            // SAFETY: the cached or newly published allocator-owned TLS value
-            // remains live for this final identity check; successful
-            // initialization makes it initialized, while failure leaves the
-            // static empty sentinel.
-            && unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(theap) }
-            // SAFETY: the preceding initialized probe makes its heap pointer
-            // readable; process-main metadata remains published and stable.
-            && unsafe { crate::allocator::init::_mi_is_heap_main(crate::allocator::thread_heap::_mi_theap_heap(theap)) }
+        !theap.is_null() && unsafe { super::subproc::is_theap_main(theap) }
     );
     theap
 }
@@ -491,7 +463,7 @@ unsafe fn theaps_done(tld: TldPtr) {
 
 /// Initialize allocator state for the current thread if necessary. Failure to
 /// allocate thread-local metadata leaves the thread uninitialized.
-pub(super) fn init() {
+pub(crate) fn init() {
     // SAFETY: process initialization owns its one-time global publication and
     // is valid to request from this current-thread initialization boundary.
     unsafe { super::mi_process_init() };

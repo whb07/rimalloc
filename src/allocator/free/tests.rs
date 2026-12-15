@@ -45,13 +45,7 @@ impl FreeFixture {
             ptr::addr_of_mut!((*page).block_size).write(2 * core::mem::size_of::<Block>());
             ptr::addr_of_mut!((*page).start)
                 .write(ptr::addr_of_mut!(fixture.blocks[0]).cast::<u8>());
-            #[cfg(any(
-                feature = "secure",
-                debug_assertions,
-                feature = "track-valgrind",
-                feature = "track-asan"
-            ))]
-            ptr::addr_of_mut!((*page).keys).write([0, 0]);
+            Page::set_keys(page, crate::types::PageKeys::from_raw([0, 0]));
         }
         fixture
     }

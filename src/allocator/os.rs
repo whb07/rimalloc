@@ -16,11 +16,11 @@ use crate::allocator::options::{
     option_is_enabled,
 };
 use crate::internal::atomic::{ReentrantOnce, SyncCell};
-use crate::internal::{_mi_align_up, _mi_align_up_ptr, MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED};
+use crate::internal::{_mi_align_up, MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED};
 use crate::pal::{self, CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, PageAccess};
 use crate::types::{
     CommittedBytes, InitiallyZero, MI_KIB, MI_MAX_VABITS, MI_MIB, MemId, OsMemPtr, Pinned,
-    ReservedBytes, Subproc, SubprocPtr,
+    ReservedBytes, Subproc, SubprocPtr, ptr_align_up, ptr_is_aligned,
 };
 
 use geometry::{OsAlignment, OsCommitChargeMode, OsFreeBackingRange, OsPageRange};
@@ -281,29 +281,22 @@ pub(crate) fn _mi_os_secure_guard_page_size() -> usize {
 
 /// # Safety
 /// `addr`, when non-null, must designate the live guard page associated with
-/// `memid`. For arena memory, the arena prefix and stored callback/argument must
-/// remain live and stable, tolerate concurrent arena commit operations, and be
-/// valid for a synchronous decommit request. The managed-arena lifecycle must
-/// keep the range and argument valid for any later use retained by the callback,
-/// and the callback must not unwind.
+/// `memid`, and OS page configuration and subprocess statistics must remain live.
 #[inline(never)]
 pub(crate) unsafe fn _mi_os_secure_guard_page_set_at(addr: *mut c_void, memid: MemId) -> bool {
     if addr.is_null() {
         return true;
     }
     if MI_SECURE && !memid.is_pinned() {
-        return unsafe { _mi_os_decommit(addr, _mi_os_secure_guard_page_size()) };
+        return unsafe { mi_os_decommit_ex(addr, _mi_os_secure_guard_page_size()) }.is_ok();
     }
     true
 }
 
 /// # Safety
 /// `addr` must be at least one secure guard page past the live guard range, and
-/// `memid` must describe that allocation. OS page configuration must remain
-/// initialized and stable. For arena memory, the arena prefix and stored
-/// callback/argument must remain live and stable, tolerate concurrent arena
-/// commits, and be valid for the synchronous decommit request. The managed-arena
-/// lifecycle must cover any later retained use, and the callback must not unwind.
+/// `memid` must describe that allocation. OS page configuration and subprocess
+/// statistics must remain live.
 #[inline(never)]
 pub(crate) unsafe fn _mi_os_secure_guard_page_set_before(addr: *mut c_void, memid: MemId) -> bool {
     // SAFETY: the caller keeps the preceding guard range and OS page size valid.
@@ -364,15 +357,13 @@ pub(crate) unsafe fn _mi_os_commit(
 ///
 /// `addr..addr+size` must remain a live caller-controlled range suitable for
 /// the active primitive decommit operation. OS configuration and current
-/// subprocess statistics must remain live, and `stat_size` must match the
-/// committed bytes charged if the primitive reports that recommit is needed.
+/// subprocess statistics must remain live.
 #[inline]
 unsafe fn mi_os_decommit_ex(
     addr: *mut c_void,
     size: usize,
-    stat_size: CommittedBytes,
 ) -> Result<pal::DecommitOutcome, pal::OsError> {
-    // SAFETY: the caller supplies the live primitive range and exact accounting.
+    // SAFETY: the caller supplies the live primitive range.
     unsafe {
         let Some(range) =
             OsPageRange::contained(addr, ReservedBytes::new(size), _mi_os_page_size_typed())
@@ -389,7 +380,7 @@ unsafe fn mi_os_decommit_ex(
                 if outcome.needs_recommit {
                     let subproc = _mi_subproc();
                     if !subproc.is_null() {
-                        (*subproc).stats.committed.decrease(stat_size.get());
+                        (*subproc).stats.committed.decrease(size);
                     }
                 }
                 Ok(outcome)
@@ -405,15 +396,6 @@ unsafe fn mi_os_decommit_ex(
     }
 }
 
-/// # Safety
-/// `addr..addr+size` must designate a valid virtual memory range for the active OS primitive layer.
-#[inline(never)]
-pub(crate) unsafe fn _mi_os_decommit(addr: *mut c_void, size: usize) -> bool {
-    // SAFETY: the caller keeps the primitive range live and its full committed
-    // size supplies the accounting for an effective decommit.
-    unsafe { mi_os_decommit_ex(addr, size, CommittedBytes::new(size)) }.is_ok()
-}
-
 /// Decommits `addr..addr+size` and reports whether the OS actually transitioned
 /// the range to an uncommitted state requiring recommit (and deducted its
 /// committed-byte accounting).
@@ -424,8 +406,7 @@ pub(crate) unsafe fn _mi_os_decommit(addr: *mut c_void, size: usize) -> bool {
 #[inline(never)]
 pub(crate) unsafe fn _mi_os_decommit_effective(addr: *mut c_void, size: usize) -> bool {
     // SAFETY: the caller keeps the committed range live.
-    unsafe { mi_os_decommit_ex(addr, size, CommittedBytes::new(size)) }
-        .is_ok_and(|outcome| outcome.needs_recommit)
+    unsafe { mi_os_decommit_ex(addr, size) }.is_ok_and(|outcome| outcome.needs_recommit)
 }
 
 /// # Safety
@@ -520,10 +501,8 @@ pub(crate) unsafe fn _mi_os_purge(p: *mut c_void, size: usize) -> bool {
     }
 
     if option_is_enabled(OptionId::PurgeDecommits) && !_mi_preloading() {
-        // SAFETY: the caller exclusively controls the live reserved range and
-        // supplies its exact committed-byte accounting for OS decommit.
-        return unsafe { mi_os_decommit_ex(p, size, CommittedBytes::new(size)) }
-            .is_ok_and(|outcome| outcome.needs_recommit);
+        // SAFETY: the caller exclusively controls the live reserved range.
+        return unsafe { _mi_os_decommit_effective(p, size) };
     }
 
     // SAFETY: the caller exclusively controls the live reserved range for
@@ -775,11 +754,9 @@ unsafe fn mi_os_prim_alloc(
             let stats = &(*subproc).stats;
             stats.mmap_calls.increase(1);
             if result.is_ok() {
-                let reserved = ReservedBytes::new(size);
-                stats.reserved.increase(reserved.get());
+                stats.reserved.increase(size);
                 if commit {
-                    let committed = CommittedBytes::new(size);
-                    stats.committed.increase(committed.get());
+                    stats.committed.increase(size);
                 }
             }
         }
@@ -852,7 +829,7 @@ pub(crate) unsafe fn _mi_os_alloc_aligned(
         }
     }
 
-    if !p.is_null() && crate::internal::_mi_is_aligned(p, alignment.get()) {
+    if !p.is_null() && ptr_is_aligned(p, alignment.get()) {
         os_base = p;
     } else {
         if !p.is_null() {
@@ -868,75 +845,65 @@ pub(crate) unsafe fn _mi_os_alloc_aligned(
             };
         }
         let over_size = alignment.overreserve(size)?;
+        // Without partial free: if virtual reserve is available, reserve
+        // uncommitted and commit only `aligned_p..aligned_p+size`; otherwise
+        // `os_alloc` always returns committed memory (`commit` was forced true
+        // above), so charge the full `over_size` directly.
+        let over_commit = if cfg.has_partial_free {
+            commit
+        } else {
+            !has_virtual_reserve
+        };
+        // SAFETY: checked `over_size` remains a nonzero page multiple; OS
+        // configuration and subprocess statistics are live for the attempt.
+        let PrimitiveOsAllocation {
+            base,
+            initially_zero,
+            pinned,
+        } = unsafe { mi_os_prim_alloc(over_size, 1, over_commit, false) }?;
+        let raw_p = base.as_ptr();
+        os_is_large = pinned.0;
+        os_is_zero = initially_zero.0;
+
+        let aligned_p = ptr_align_up(raw_p, alignment.get());
+        let pre_size = aligned_p.addr() - raw_p.addr();
+        let post_size = over_size - pre_size - size;
+        crate::internal::mi_assert_internal!(size.is_multiple_of(cfg.page_size));
+
         if !cfg.has_partial_free {
-            // Without virtual reserve, `os_alloc` always returns committed
-            // memory (`commit` is forced true above) and `os_commit` is only
-            // valid after an explicit decommit; charge the full `over_size`
-            // directly. With virtual reserve, reserve uncommitted and commit
-            // only the aligned `p..p+size` sub-range when requested.
-            // SAFETY: checked `over_size` remains a nonzero page multiple; OS
-            // configuration and subprocess statistics are live for the attempt.
-            let allocation = unsafe { mi_os_prim_alloc(over_size, 1, !has_virtual_reserve, false) };
-            let PrimitiveOsAllocation {
-                base,
-                initially_zero,
-                pinned,
-            } = allocation?;
-            p = base.as_ptr();
-            os_is_large = pinned.0;
-            os_is_zero = initially_zero.0;
-
-            os_base = p;
+            os_base = raw_p;
             os_size = over_size;
-            p = _mi_align_up_ptr(p, alignment.get());
+            p = aligned_p;
 
-            if has_virtual_reserve && commit {
-                // SAFETY: `p..p+size` lies within the live uncommitted over-reserve;
-                // successful commitment charges exactly `size` bytes.
-                let Ok(initially_zero) = (unsafe { _mi_os_commit(p, size) }) else {
-                    // SAFETY: commit failure leaves the full over-reserve releasable
-                    // with zero committed-byte accounting.
-                    unsafe {
-                        mi_os_prim_free_range(
-                            NonNull::new(os_base),
-                            ReservedBytes::new(over_size),
-                            CommittedBytes::new(0),
-                            None,
-                        )
+            if has_virtual_reserve {
+                crate::internal::mi_assert_internal!(post_size.is_multiple_of(cfg.page_size));
+                uncommitted_tail_pages = u32::try_from(post_size / cfg.page_size).unwrap_or(0);
+                if commit {
+                    // SAFETY: `p..p+size` lies within the live uncommitted over-reserve;
+                    // successful commitment charges exactly `size` bytes.
+                    let Ok(initially_zero) = (unsafe { _mi_os_commit(p, size) }) else {
+                        // SAFETY: commit failure leaves the full over-reserve releasable
+                        // with zero committed-byte accounting.
+                        unsafe {
+                            mi_os_prim_free_range(
+                                NonNull::new(os_base),
+                                ReservedBytes::new(over_size),
+                                CommittedBytes::new(0),
+                                None,
+                            )
+                        };
+                        return None;
                     };
-                    return None;
-                };
-                os_is_zero = initially_zero.0;
-                let pre_size = p.addr() - os_base.addr();
-                let tail_bytes = over_size - pre_size - size;
-                crate::internal::mi_assert_internal!(tail_bytes.is_multiple_of(cfg.page_size));
-                uncommitted_tail_pages = u32::try_from(tail_bytes / cfg.page_size).unwrap_or(0);
+                    os_is_zero = initially_zero.0;
+                }
             }
         } else {
-            // SAFETY: checked `over_size` remains a nonzero page multiple; OS
-            // configuration and subprocess statistics are live for the attempt.
-            let allocation = unsafe { mi_os_prim_alloc(over_size, 1, commit, false) };
-            let PrimitiveOsAllocation {
-                base,
-                initially_zero,
-                pinned,
-            } = allocation?;
-            p = base.as_ptr();
-            os_is_large = pinned.0;
-            os_is_zero = initially_zero.0;
-
-            let aligned_p = _mi_align_up_ptr(p, alignment.get());
-            let pre_size = aligned_p as usize - p as usize;
-            let mid_size = size;
-            crate::internal::mi_assert_internal!(mid_size.is_multiple_of(cfg.page_size));
-            let post_size = over_size - pre_size - mid_size;
-
             if pre_size > 0 {
                 // SAFETY: the nonempty prefix is the first `pre_size` bytes of
                 // the live over-reserve and carries matching commit accounting.
                 unsafe {
                     mi_os_prim_free_range(
-                        NonNull::new(p),
+                        NonNull::new(raw_p),
                         ReservedBytes::new(pre_size),
                         CommittedBytes::new(if commit { pre_size } else { 0 }),
                         None,
@@ -946,7 +913,7 @@ pub(crate) unsafe fn _mi_os_alloc_aligned(
             if post_size > 0 {
                 // SAFETY: checked middle and prefix sizes keep this projection
                 // within the live over-reserved allocation.
-                let post = unsafe { aligned_p.cast::<u8>().add(mid_size) }.cast::<c_void>();
+                let post = unsafe { aligned_p.cast::<u8>().add(size) }.cast::<c_void>();
                 // SAFETY: the nonempty suffix spans the remaining `post_size`
                 // bytes and carries matching commit accounting.
                 unsafe {
@@ -961,7 +928,7 @@ pub(crate) unsafe fn _mi_os_alloc_aligned(
 
             p = aligned_p;
             os_base = aligned_p;
-            os_size = mid_size;
+            os_size = size;
         }
     }
 
@@ -1043,12 +1010,12 @@ pub(crate) unsafe fn _mi_os_alloc_aligned_at_offset(
 
     let p = unsafe { start.cast::<u8>().add(extra) }.cast::<c_void>();
     crate::internal::mi_assert!(unsafe {
-        crate::internal::_mi_is_aligned(p.cast::<u8>().add(offset).cast(), alignment.get())
+        ptr_is_aligned(p.cast::<u8>().add(offset), alignment.get())
     });
     if commit
         && OsCommitChargeMode::from_config(os_mem_config()) == OsCommitChargeMode::UsableSubrange
         && extra >= os_page_size.get()
-        && let Some(range) = OsPageRange::covering(start, ReservedBytes::new(extra), os_page_size)
+        && let Some(range) = OsPageRange::contained(start, ReservedBytes::new(extra), os_page_size)
     {
         let dstart = range.start();
         let dsize = range.size().get();

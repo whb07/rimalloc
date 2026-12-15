@@ -8,8 +8,6 @@ use core::num::NonZeroUsize;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::types::ptr_exposed_addr;
-
 const BOOTSTRAP_PAGE_SIZE: usize = 4096;
 const BOOTSTRAP_SLOT_COUNT: usize = 256;
 const BOOTSTRAP_MAGIC: usize = 0x6d69_626f;
@@ -36,7 +34,7 @@ unsafe fn header_from_user(p: *mut c_void) -> *mut BootstrapHeader {
 }
 
 fn register(p: *mut c_void) -> bool {
-    let value = ptr_exposed_addr(p);
+    let value = p.addr();
     // Increment before inserting so `BOOTSTRAP_COUNT` is always at least
     // the number of registered slots visible to `contains`/`unregister`.
     BOOTSTRAP_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -57,7 +55,7 @@ pub(super) fn contains(p: *const c_void) -> bool {
     if p.is_null() || BOOTSTRAP_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let value = ptr_exposed_addr(p);
+    let value = p.addr();
     BOOTSTRAP_PTRS
         .iter()
         .any(|slot| slot.load(Ordering::Acquire) == value)
@@ -67,7 +65,7 @@ fn unregister(p: *mut c_void) -> bool {
     if p.is_null() || BOOTSTRAP_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let value = ptr_exposed_addr(p);
+    let value = p.addr();
     for slot in &BOOTSTRAP_PTRS {
         if slot.load(Ordering::Relaxed) == value
             && slot

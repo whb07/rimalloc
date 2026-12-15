@@ -15,7 +15,7 @@ use crate::internal::{MI_DEBUG, MI_SECURE};
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
-    CommitMode, CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess,
+    self, CommitMode, CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess,
 };
 use crate::types::ThreadHeap;
 
@@ -368,60 +368,52 @@ unsafe extern "C" fn thread_exit_destructor(value: *mut c_void) {
     }
 }
 
-/// # Safety
-///
-/// Must be called once, during process initialization.
-#[inline]
-pub(crate) unsafe fn exit_hook_install() {
-    unsafe {
-        crate::internal::mi_assert_internal!(
-            THREAD_EXIT_KEY.load(Ordering::Acquire) == PTHREAD_KEY_INVALID
-        );
-        let mut created: sys::pthread_key_t = 0;
-        if sys::pthread_key_create(&raw mut created, Some(thread_exit_destructor)) == 0 {
-            let encoded = encode_pthread_key(created);
-            if encoded != PTHREAD_KEY_INVALID {
-                THREAD_EXIT_KEY.store(encoded, Ordering::Release);
+impl contract::Threads for super::Os {
+    #[inline]
+    unsafe fn exit_hook_install() {
+        unsafe {
+            crate::internal::mi_assert_internal!(
+                THREAD_EXIT_KEY.load(Ordering::Acquire) == PTHREAD_KEY_INVALID
+            );
+            let mut created: sys::pthread_key_t = 0;
+            if sys::pthread_key_create(&raw mut created, Some(thread_exit_destructor)) == 0 {
+                let encoded = encode_pthread_key(created);
+                if encoded != PTHREAD_KEY_INVALID {
+                    THREAD_EXIT_KEY.store(encoded, Ordering::Release);
+                }
             }
         }
     }
-}
 
-/// # Safety
-///
-/// Must be called during process teardown.
-#[cfg(not(miri))]
-#[inline]
-pub(crate) unsafe fn exit_hook_remove() {
-    let key = THREAD_EXIT_KEY.swap(PTHREAD_KEY_INVALID, Ordering::AcqRel);
-    if key != PTHREAD_KEY_INVALID {
-        // SAFETY: `key` came from `pthread_key_create` and is invalidated
-        // before deletion so concurrent threads cannot arm a deleted key.
-        let _ = unsafe { sys::pthread_key_delete(key as sys::pthread_key_t) };
+    #[cfg(mi_os_process)]
+    #[inline]
+    unsafe fn exit_hook_remove() {
+        let key = THREAD_EXIT_KEY.swap(PTHREAD_KEY_INVALID, Ordering::AcqRel);
+        if key != PTHREAD_KEY_INVALID {
+            // SAFETY: `key` came from `pthread_key_create` and is invalidated
+            // before deletion so concurrent threads cannot arm a deleted key.
+            let _ = unsafe { sys::pthread_key_delete(key as sys::pthread_key_t) };
+        }
     }
-}
 
-/// # Safety
-///
-/// `theap`, when `Some`, must stay live until the calling thread exits or
-/// re-arms the hook.
-#[inline]
-pub(crate) unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
-    let key = THREAD_EXIT_KEY.load(Ordering::Acquire);
-    if key != PTHREAD_KEY_INVALID {
-        let ptr = theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<c_void>());
-        // SAFETY: `key` was published by `exit_hook_install`.
-        let _ = unsafe { sys::pthread_setspecific(key as sys::pthread_key_t, ptr) };
+    #[inline]
+    unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
+        let key = THREAD_EXIT_KEY.load(Ordering::Acquire);
+        if key != PTHREAD_KEY_INVALID {
+            let ptr = theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<c_void>());
+            // SAFETY: `key` was published by `exit_hook_install`.
+            let _ = unsafe { sys::pthread_setspecific(key as sys::pthread_key_t, ptr) };
+        }
+    }
+
+    #[inline]
+    fn yield_now() {
+        // SAFETY: `sched_yield` has no preconditions.
+        let _ = unsafe { sys::sched_yield() };
     }
 }
 
 #[cfg(all(test, not(miri)))]
 pub(crate) fn thread_exit_key() -> sys::pthread_key_t {
     THREAD_EXIT_KEY.load(Ordering::Acquire) as sys::pthread_key_t
-}
-
-#[inline]
-pub(crate) fn yield_now() {
-    // SAFETY: `sched_yield` has no preconditions.
-    let _ = unsafe { sys::sched_yield() };
 }

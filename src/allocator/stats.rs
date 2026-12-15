@@ -1,10 +1,7 @@
 //! Process, heap, and thread-local allocator statistics.
 
-use core::mem::size_of;
 use core::ptr;
 
-#[cfg(mi_os_process)]
-use crate::allocator::init::mi_heap_main;
 use crate::allocator::init::{_mi_heap_theap_peek, mi_visit_heaps};
 use crate::allocator::thread_heap::mi_theap_is_initialized;
 #[cfg(mi_os_process)]
@@ -13,7 +10,6 @@ use crate::types::HeapMeta;
 use crate::types::{HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
 
 pub const MI_BIN_HUGE: usize = 73;
-pub const MI_LARGE_MAX_OBJ_WSIZE: usize = 8192 * size_of::<usize>();
 
 /// Single source of truth for every scalar statistic field, tagged `count`
 /// (current/peak/total) or `counter` (monotonic total).
@@ -57,6 +53,7 @@ macro_rules! for_each_stat_field {
 }
 
 mod counters;
+#[cfg(mi_os_process)]
 mod process;
 #[cfg(mi_os_process)]
 mod render;
@@ -64,7 +61,6 @@ mod render;
 pub(crate) use counters::{AtomicStats, LocalStats};
 #[cfg(mi_os_process)]
 pub(crate) use counters::{StatCount, StatCounter};
-pub(crate) use process::_mi_clock_now;
 #[cfg(mi_os_process)]
 pub(crate) use process::_mi_stats_init;
 #[cfg(mi_os_process)]
@@ -112,15 +108,12 @@ unsafe fn heap_stats_borrowed<'a>(heap: HeapPtr) -> Option<&'a AtomicStats> {
 }
 
 /// # Safety
-/// `heap` must be null or identify a live initialized heap with a live associated subprocess.
+/// `heap` must identify a live initialized heap with a live associated subprocess.
 #[cfg(mi_os_process)]
 pub(crate) unsafe fn mi_heap_stats_merge_to_subproc(heap: *mut HeapMeta) {
-    let heap = if heap.is_null() {
-        // SAFETY: the runtime keeps the initialized main heap live.
-        unsafe { HeapPtr::new_unchecked(mi_heap_main()) }
-    } else {
-        // SAFETY: the caller supplies the non-null live initialized heap.
-        unsafe { HeapPtr::new_unchecked(heap) }
+    let Some(heap) = HeapPtr::new(heap) else {
+        crate::internal::mi_assert_internal!(false);
+        return;
     };
     // SAFETY: the caller keeps the heap and its stable subprocess association live.
     let Some(subproc) = (unsafe { heap.subproc() }) else {

@@ -211,7 +211,7 @@ fn print_header(name: &str, out: &mut LineOut) {
     ));
 }
 
-fn stats_print_bins(bins: &[StatCount], out: &mut LineOut) -> bool {
+fn stats_print_bins(bins: &[StatCount], out: &mut LineOut) {
     let mut found = false;
     for (bin, stat) in bins.iter().enumerate().take(MI_BIN_HUGE + 1) {
         if stat.total > 0 {
@@ -233,7 +233,6 @@ fn stats_print_bins(bins: &[StatCount], out: &mut LineOut) -> bool {
     if found {
         out.print(format_args!("\n"));
     }
-    found
 }
 
 pub(super) fn stats_print(stats: &LocalStats) {
@@ -267,14 +266,8 @@ pub(super) fn stats_print(stats: &LocalStats) {
             },
             out,
         );
-        let mut total = StatCount {
-            current: stats.malloc_normal.current + stats.malloc_huge.current,
-            total: stats.malloc_normal.total + stats.malloc_huge.total,
-            peak: stats.malloc_normal.peak,
-        };
-        total.peak = total
-            .peak
-            .max(stats.malloc_normal.current + stats.malloc_huge.peak);
+        let mut total = stats.malloc_normal;
+        total.add(stats.malloc_huge);
         stat_print_ex(&total, "total", StatUnit::Bytes, out, Some(""));
         stat_total_print(
             &stats.malloc_requested,

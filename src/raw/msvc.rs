@@ -4,7 +4,8 @@
 
 use core::ffi::c_void;
 
-use super::{aligned_failure, alloc_calloc_errno, alloc_malloc_errno, finish_alloc};
+use super::aligned_failure;
+use super::errno_alloc::{alloc_calloc_errno, alloc_malloc_errno, finish_alloc};
 
 /// Sets `errno` from `alignment` if an aligned allocation returned null.
 #[inline(always)]

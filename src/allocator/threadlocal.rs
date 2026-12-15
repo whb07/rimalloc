@@ -46,22 +46,6 @@ impl ThreadLocalSlotIndex {
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct ThreadLocalSlotCount(usize);
-
-impl ThreadLocalSlotCount {
-    #[inline(always)]
-    const fn new(raw: usize) -> Self {
-        Self(raw)
-    }
-
-    #[inline(always)]
-    const fn get(self) -> usize {
-        self.0
-    }
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ThreadLocalKeyVersion(usize);
 
 impl ThreadLocalKeyVersion {
@@ -211,7 +195,8 @@ impl CurrentThreadLocals {
             return None;
         }
 
-        let size_new = thread_locals_size(ThreadLocalSlotCount::new(count))?;
+        let size_new =
+            size_of::<ThreadLocals>().checked_add(count.checked_mul(size_of::<TlsSlot>())?)?;
         let old_ptr = if count_old == 0 {
             ptr::null_mut()
         } else {
@@ -244,11 +229,6 @@ impl CurrentThreadLocals {
         // from the immutable empty sentinel.
         unsafe { mi_free(ptr.as_ptr().cast()) };
     }
-}
-
-#[inline]
-fn thread_locals_size(slot_count: ThreadLocalSlotCount) -> Option<usize> {
-    size_of::<ThreadLocals>().checked_add(slot_count.get().checked_mul(size_of::<TlsSlot>())?)
 }
 
 #[inline]

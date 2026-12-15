@@ -9,13 +9,7 @@ fn encoded_pointer_round_trips_block_and_null() {
     let mut block = Block::default();
     unsafe {
         let raw_page = page.as_mut_ptr();
-        #[cfg(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        ))]
-        ptr::addr_of_mut!((*raw_page).keys).write([0x1234_5678, 0x8765_4321]);
+        Page::set_keys(raw_page, PageKeys::from_raw([0x1234_5678, 0x8765_4321]));
         let page_ptr = PagePtr::new_unchecked(raw_page);
         let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
 
@@ -56,13 +50,7 @@ fn available_pop_consumes_available_page_witness() {
     let mut block = Block::default();
     unsafe {
         let raw_page = page.as_mut_ptr();
-        #[cfg(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        ))]
-        ptr::addr_of_mut!((*raw_page).keys).write([0x1234_5678, 0x8765_4321]);
+        Page::set_keys(raw_page, PageKeys::from_raw([0x1234_5678, 0x8765_4321]));
         ptr::addr_of_mut!((*raw_page).start).write(ptr::addr_of_mut!(block).cast());
         ptr::addr_of_mut!((*raw_page).free).write(ptr::addr_of_mut!(block));
         ptr::addr_of_mut!((*raw_page).used).write(0);
@@ -85,13 +73,7 @@ fn owner_push_requires_free_block_witness() {
     let mut block = Block::default();
     unsafe {
         let raw_page = page.as_mut_ptr();
-        #[cfg(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        ))]
-        ptr::addr_of_mut!((*raw_page).keys).write([0x1234_5678, 0x8765_4321]);
+        Page::set_keys(raw_page, PageKeys::from_raw([0x1234_5678, 0x8765_4321]));
         ptr::addr_of_mut!((*raw_page).start).write(ptr::addr_of_mut!(block).cast());
         ptr::addr_of_mut!((*raw_page).free).write(ptr::null_mut());
 
@@ -113,13 +95,7 @@ fn block_next_derives_provenance_from_page_start() {
     unsafe {
         let raw_page = page.as_mut_ptr();
         let blocks_base = blocks.as_mut_ptr();
-        #[cfg(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        ))]
-        ptr::addr_of_mut!((*raw_page).keys).write([0x1234_5678, 0x8765_4321]);
+        Page::set_keys(raw_page, PageKeys::from_raw([0x1234_5678, 0x8765_4321]));
         ptr::addr_of_mut!((*raw_page).start).write(blocks_base.cast());
 
         let second = blocks_base.add(1);

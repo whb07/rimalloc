@@ -14,10 +14,10 @@ use crate::allocator::page_map::_mi_ptr_page;
 use crate::allocator::tracking::{
     mi_track_align, mi_track_malloc, mi_track_mem_defined, mi_track_mem_undefined,
 };
-use crate::internal::{_mi_align_up, _mi_is_aligned, MI_GUARDED};
+use crate::internal::{_mi_align_up, MI_GUARDED};
 use crate::types::{
     AllocatedBlock, Block, DiagnosticError, MI_MAX_ALIGN_SIZE, MI_PADDING_SIZE, MI_STAT,
-    ThreadHeap, UserPtr,
+    ThreadHeap, UserPtr, ptr_is_aligned,
 };
 
 use super::_mi_theap_malloc_zero;
@@ -77,11 +77,11 @@ unsafe fn mi_block_ptr_set_guarded(
     // SAFETY: validated geometry keeps this guard-page offset inside the live
     // block backing and representable.
     let guard_page = unsafe { block.cast::<u8>().add(block_size - os_page_size) };
-    crate::internal::mi_assert_internal!(_mi_is_aligned(block.cast(), os_page_size));
-    crate::internal::mi_assert_internal!(_mi_is_aligned(guard_page.cast(), os_page_size));
+    crate::internal::mi_assert_internal!(ptr_is_aligned(block, os_page_size));
+    crate::internal::mi_assert_internal!(ptr_is_aligned(guard_page, os_page_size));
     // SAFETY: the initialized MemId remains stable. Its pinned read deliberately
     // precedes the repeated alignment read, preserving the original short circuit.
-    if !unsafe { (*page).memid.is_pinned() } && _mi_is_aligned(guard_page.cast(), os_page_size) {
+    if !unsafe { (*page).memid.is_pinned() } && ptr_is_aligned(guard_page, os_page_size) {
         // SAFETY: the validated trailing guard page is live, aligned, and
         // suitable for the synchronous OS protection primitive when unpinned.
         let ok = unsafe { crate::allocator::os::_mi_os_protect(guard_page.cast(), os_page_size) };
@@ -150,11 +150,12 @@ pub(crate) unsafe fn _mi_theap_malloc_guarded(
     // SAFETY: allocator initialization keeps this nonzero OS-page configuration
     // frozen and readable for guarded allocation.
     let os_page_size = _mi_os_page_size_typed().get();
+    let effective = size.max(crate::types::RequestedSize::MIN_ZERO_SIZE);
     let precise = option_is_enabled(OptionId::GuardedPrecise);
     let obj_size = if precise {
-        size
+        effective
     } else {
-        _mi_align_up(size, MI_MAX_ALIGN_SIZE)
+        _mi_align_up(effective, MI_MAX_ALIGN_SIZE)
     };
     let bsize = _mi_align_up(
         _mi_align_up(obj_size, MI_MAX_ALIGN_SIZE) + size_of::<Block>(),

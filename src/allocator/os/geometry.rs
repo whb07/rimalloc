@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use crate::pal::OsMemConfig;
-use crate::types::{CommittedBytes, OsMemId, OsPageSize, ReservedBytes, ptr_exposed_addr};
+use crate::types::{CommittedBytes, OsMemId, OsPageSize, ReservedBytes};
 
 /// A checked power-of-two OS allocation alignment normalized to whole pages.
 #[repr(transparent)]
@@ -68,7 +68,7 @@ impl OsPageRange {
             return None;
         }
         let start = NonNull::new(addr)?;
-        let address = ptr_exposed_addr(addr);
+        let address = addr.addr();
         let end = address.checked_add(size.get())?;
         let alignment = page_size.get();
         let aligned_start = crate::internal::_mi_align_down(address, alignment);
@@ -86,7 +86,7 @@ impl OsPageRange {
             return None;
         }
         let start = NonNull::new(addr)?;
-        let address = ptr_exposed_addr(addr);
+        let address = addr.addr();
         let end = address.checked_add(size.get())?;
         let alignment = page_size.get();
         let aligned_start = address.checked_next_multiple_of(alignment)?;
@@ -187,8 +187,8 @@ impl OsFreeBackingRange {
     ) -> Option<Self> {
         let usable = usable?;
         let base = os.base?;
-        let base_address = ptr_exposed_addr(base.as_ptr());
-        let usable_address = ptr_exposed_addr(usable.as_ptr());
+        let base_address = base.as_ptr().addr();
+        let usable_address = usable.as_ptr().addr();
         let offset = usable_address.checked_sub(base_address)?;
 
         if !base_address.is_multiple_of(page_size.get()) {
@@ -217,16 +217,8 @@ impl OsFreeBackingRange {
             }
         };
 
-        let size = ReservedBytes::new(backing_size);
         Some(Self {
-            memid: OsMemId {
-                base: Some(base),
-                size,
-                uncommitted_tail_pages: os.uncommitted_tail_pages,
-                initially_committed: os.initially_committed,
-                initially_zero: os.initially_zero,
-                pinned: os.pinned,
-            },
+            memid: os,
             committed: CommittedBytes::new(committed),
         })
     }

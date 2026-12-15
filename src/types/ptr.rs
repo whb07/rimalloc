@@ -64,41 +64,25 @@ macro_rules! define_ptr_wrapper {
         define_ptr_wrapper!(@base $name, $raw_type, $doc);
         define_ptr_wrapper!(@unchecked $name, $raw_type);
     };
-    ($name:ident, $raw_type:ty, $doc:expr, no_unchecked) => {
-        define_ptr_wrapper!(@base $name, $raw_type, $doc);
-        define_ptr_wrapper!(@new $name, $raw_type);
-    };
-}
-
-#[inline(always)]
-pub(crate) fn ptr_exposed_addr<T>(ptr: *const T) -> usize {
-    ptr.addr()
-}
-
-#[inline(always)]
-pub(crate) fn ptr_addr_diff<T, U>(hi: *const T, lo: *const U) -> usize {
-    ptr_exposed_addr(hi).wrapping_sub(ptr_exposed_addr(lo))
 }
 
 #[inline(always)]
 pub(crate) fn ptr_is_aligned<T>(ptr: *const T, alignment: usize) -> bool {
-    alignment == 0 || ptr_exposed_addr(ptr).is_multiple_of(alignment)
+    alignment == 0 || ptr.addr().is_multiple_of(alignment)
 }
 
 #[inline(always)]
 pub(crate) fn ptr_align_up<T>(ptr: *const T, alignment: usize) -> *mut c_void {
-    ptr.cast::<u8>()
+    ptr.cast::<c_void>()
         .map_addr(|addr| crate::internal::_mi_align_up(addr, alignment))
         .cast_mut()
-        .cast::<c_void>()
 }
 
 #[inline(always)]
 pub(crate) fn ptr_align_down<T>(ptr: *const T, alignment: usize) -> *mut c_void {
-    ptr.cast::<u8>()
+    ptr.cast::<c_void>()
         .map_addr(|addr| crate::internal::_mi_align_down(addr, alignment))
         .cast_mut()
-        .cast::<c_void>()
 }
 
 define_ptr_wrapper!(PagePtr, Page, "Non-null, aligned raw page metadata");
@@ -602,18 +586,11 @@ define_ptr_wrapper!(SubprocPtr, Subproc, "Non-null raw subproc metadata");
 
 impl SubprocPtr {
     /// # Safety
-    /// The subproc pointer must refer to live subproc metadata for `'a`.
-    #[inline(always)]
-    pub(crate) unsafe fn arena_count_cell<'a>(self) -> &'a AtomicUsize {
-        let raw = self.as_ptr();
-        unsafe { &(*raw).arena_count }
-    }
-
-    /// # Safety
     /// The subproc pointer must refer to subproc metadata whose count field is valid.
     #[inline(always)]
     pub(crate) unsafe fn arena_count(self, order: Ordering) -> usize {
-        unsafe { self.arena_count_cell().load(order) }
+        let raw = self.as_ptr();
+        unsafe { (*raw).arena_count.load(order) }
     }
 
     /// # Safety
@@ -807,7 +784,7 @@ pub(crate) struct PageArea {
 impl PageArea {
     #[inline(always)]
     fn from_start_and_len(start: PageStart, byte_len: usize) -> Option<Self> {
-        ptr_exposed_addr(start.as_ptr()).checked_add(byte_len)?;
+        start.as_ptr().addr().checked_add(byte_len)?;
         Some(Self { start, byte_len })
     }
 
@@ -840,7 +817,7 @@ impl PageArea {
 
     #[inline(always)]
     pub(crate) fn start_address(self) -> usize {
-        ptr_exposed_addr(self.start.as_ptr())
+        self.start.as_ptr().addr()
     }
 
     #[inline(always)]
@@ -851,7 +828,7 @@ impl PageArea {
 
     #[inline(always)]
     pub(crate) fn contains<T>(self, ptr: *const T) -> bool {
-        let address = ptr_exposed_addr(ptr);
+        let address = ptr.addr();
         self.start_address() <= address && address < self.end_address()
     }
 }
@@ -962,7 +939,7 @@ impl PageBlockLayout {
             .area
             .start()
             .as_ptr()
-            .map_addr(|_| address)
+            .with_addr(address)
             .cast::<Block>();
         // SAFETY: construction validated the full non-overflowing reserved
         // interval, and `index` is inside it.
@@ -1003,8 +980,7 @@ impl PageBlockRange {
     /// provenance, liveness, initialization, or access permission.
     #[inline(always)]
     pub(crate) fn index_of(self, block: *const Block) -> Option<usize> {
-        let byte_offset =
-            ptr_exposed_addr(block).checked_sub(ptr_exposed_addr(self.first.as_ptr()))?;
+        let byte_offset = block.addr().checked_sub(self.first.as_ptr().addr())?;
         if !byte_offset.is_multiple_of(self.block_size.get()) {
             return None;
         }
@@ -1047,13 +1023,8 @@ impl PageBlockRange {
     #[inline(always)]
     unsafe fn block_at_offset_unchecked(self, offset: usize) -> BlockPtr {
         let byte_offset = offset * self.block_size.get();
-        let address = ptr_exposed_addr(self.first.as_ptr()) + byte_offset;
-        let block = self
-            .first
-            .as_ptr()
-            .cast::<u8>()
-            .map_addr(|_| address)
-            .cast::<Block>();
+        let address = self.first.as_ptr().addr() + byte_offset;
+        let block = self.first.as_ptr().with_addr(address);
         // SAFETY: the caller bounds the offset; range construction proved the
         // full interval, alignment, and non-overflowing address arithmetic.
         unsafe { BlockPtr::new_unchecked(block) }

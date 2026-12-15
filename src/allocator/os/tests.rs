@@ -2,9 +2,7 @@ use core::mem::size_of;
 use core::ptr;
 
 use super::*;
-use crate::types::{
-    InitiallyCommitted, InitiallyZero, OsMemId, OsPageSize, Pinned, ptr_exposed_addr,
-};
+use crate::types::{InitiallyCommitted, InitiallyZero, OsMemId, OsPageSize, Pinned};
 
 #[cfg(all(unix, mi_os_process))]
 #[test]
@@ -112,7 +110,7 @@ fn page_size(size: usize) -> OsPageSize {
 
 fn aligned_ptr(storage: &mut [u8], alignment: usize) -> *mut c_void {
     let base = storage.as_mut_ptr();
-    let address = ptr_exposed_addr(base);
+    let address = base.addr();
     let remainder = address % alignment;
     let aligned = if remainder == 0 {
         address
@@ -146,7 +144,7 @@ fn plain_allocators_return_none_for_zero_size() {
 }
 
 fn assert_range(range: OsPageRange, start: usize, size: usize) {
-    assert_eq!(ptr_exposed_addr(range.start()), start);
+    assert_eq!(range.start().addr(), start);
     assert_eq!(range.size(), ReservedBytes::new(size));
 }
 
@@ -225,7 +223,7 @@ fn os_page_range_handles_exact_and_straddled_intervals() {
     let page = page_size(16);
     let mut storage = [0u8; 128];
     let aligned = aligned_ptr(&mut storage, page.get());
-    let start = ptr_exposed_addr(aligned);
+    let start = aligned.addr();
 
     assert_range(
         OsPageRange::covering(aligned, ReservedBytes::new(16), page).unwrap(),
@@ -256,15 +254,12 @@ fn os_page_range_rejects_interior_subpage_and_tracks_one_past() {
     let page = page_size(16);
     let mut storage = [0u8; 64];
     let aligned = aligned_ptr(&mut storage, page.get());
-    let start = ptr_exposed_addr(aligned);
+    let start = aligned.addr();
     let interior = aligned.map_addr(|address| address + 1);
 
     assert!(OsPageRange::contained(interior, ReservedBytes::new(14), page).is_none());
     let range = OsPageRange::covering(interior, ReservedBytes::new(14), page).unwrap();
-    assert_eq!(
-        ptr_exposed_addr(range.start()) + range.size().get(),
-        start + 16
-    );
+    assert_eq!(range.start().addr() + range.size().get(), start + 16);
 }
 
 #[test]
@@ -272,7 +267,7 @@ fn os_page_range_supports_non_power_of_two_pages() {
     let page = page_size(6);
     let mut storage = [0u8; 64];
     let aligned = aligned_ptr(&mut storage, page.get());
-    let start = ptr_exposed_addr(aligned);
+    let start = aligned.addr();
     let interior = aligned.map_addr(|address| address + 1);
 
     assert_range(
@@ -292,7 +287,7 @@ fn os_page_range_rejects_end_and_alignment_overflow() {
     let page = page_size(16);
     let mut storage = [0u8; 64];
     let aligned = aligned_ptr(&mut storage, page.get());
-    let address = ptr_exposed_addr(aligned);
+    let address = aligned.addr();
 
     assert!(OsPageRange::covering(aligned, ReservedBytes::new(usize::MAX), page).is_none());
     assert!(OsPageRange::contained(aligned, ReservedBytes::new(usize::MAX), page).is_none());
@@ -561,6 +556,96 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
             guard_addr.cast::<u8>().write_bytes(0xCD, guard_size);
             assert_eq!(*guard_addr.cast::<u8>().add(guard_size - 1), 0xCD);
             _mi_os_free(base, total_size, memid);
+        }
+    }
+}
+
+/// Property test: `OsFreeBackingRange::from_usable_with_mode` must accurately account
+/// for `uncommitted_tail_pages` across both `UsableSubrange` and `FullBacking` modes,
+/// and `OsPageRange::contained` must never extend past `extra` into the usable block.
+#[test]
+fn prop_os_free_backing_range_tracks_uncommitted_tail_pages() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let iters = if cfg!(miri) { 24 } else { 256 };
+    let mut rng = StdRng::seed_from_u64(0x05F8_0001);
+    for _ in 0..iters {
+        let psize = [4096usize, 16384, 65536][rng.gen_range(0..3)];
+        let page = page_size(psize);
+        let pre_pages = rng.gen_range(0..=8usize);
+        let usable_pages = rng.gen_range(1..=16usize);
+        let tail_pages = rng.gen_range(0..=8usize);
+        let total_pages = pre_pages + usable_pages + tail_pages;
+
+        let base_addr = rng.gen_range(1..=1024usize) * psize;
+        let intra_off = if pre_pages == 0 {
+            0
+        } else {
+            rng.gen_range(0..psize)
+        };
+        let usable_offset = pre_pages * psize + intra_off;
+        let usable_size = usable_pages * psize - intra_off;
+        let backing_size = total_pages * psize;
+
+        let base = ptr::without_provenance_mut::<c_void>(base_addr);
+        let usable = NonNull::new(ptr::without_provenance_mut::<c_void>(
+            base_addr + usable_offset,
+        ));
+        let os = OsMemId {
+            base: OsMemPtr::new(base),
+            size: ReservedBytes::new(backing_size),
+            uncommitted_tail_pages: tail_pages as u32,
+            initially_committed: InitiallyCommitted(true),
+            initially_zero: InitiallyZero(false),
+            pinned: Pinned(false),
+        };
+
+        let subrange_committed = OsFreeBackingRange::from_usable_with_mode(
+            usable,
+            ReservedBytes::new(usable_size),
+            os,
+            true,
+            page,
+            OsCommitChargeMode::UsableSubrange,
+        )
+        .expect("valid subrange backing");
+        let expected_sub = backing_size - (tail_pages * psize) - (pre_pages * psize);
+        assert_eq!(subrange_committed.committed.get(), expected_sub);
+
+        let subrange_uncommitted = OsFreeBackingRange::from_usable_with_mode(
+            usable,
+            ReservedBytes::new(usable_size),
+            os,
+            false,
+            page,
+            OsCommitChargeMode::UsableSubrange,
+        )
+        .expect("valid uncommitted backing");
+        assert_eq!(subrange_uncommitted.committed.get(), 0);
+
+        let full_committed = OsFreeBackingRange::from_usable_with_mode(
+            usable,
+            ReservedBytes::new(usable_size),
+            os,
+            true,
+            page,
+            OsCommitChargeMode::FullBacking,
+        )
+        .expect("valid full backing");
+        assert_eq!(full_committed.committed.get(), backing_size);
+
+        // `OsPageRange::contained(base, usable_offset, page)` must stay strictly inside
+        // `[base, base + usable_offset)` and never enter the usable block even when
+        // `usable_offset` is not page-aligned.
+        if let Some(prefix_range) =
+            OsPageRange::contained(base, ReservedBytes::new(usable_offset), page)
+        {
+            assert!(prefix_range.start().addr() >= base_addr);
+            assert!(
+                prefix_range.start().addr() + prefix_range.size().get()
+                    <= base_addr + usable_offset
+            );
         }
     }
 }

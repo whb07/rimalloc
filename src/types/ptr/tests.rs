@@ -30,10 +30,6 @@ fn block_ptr_free_list_link_helpers_delegate_to_encoded_links() {
 fn provenance_address_helpers_match_raw_pointer_math() {
     let bytes = [0u8; 16];
     let base = bytes.as_ptr();
-    let at_9 = unsafe { base.add(9) };
-
-    assert_eq!(ptr_exposed_addr(base), base as usize);
-    assert_eq!(ptr_addr_diff(at_9, base), 9);
     assert!(ptr_is_aligned(base, 1));
     assert!(ptr_is_aligned(base, 0));
 }
@@ -44,7 +40,7 @@ fn page_area_uses_checked_half_open_address_bounds() {
     // SAFETY: the non-null start points into live stack storage; PageArea only
     // performs exposed-address calculations and creates no references.
     let start = unsafe { PageStart::new_unchecked(bytes.as_mut_ptr()) };
-    let start_address = ptr_exposed_addr(start.as_ptr());
+    let start_address = start.as_ptr().addr();
 
     let zero = PageArea::from_start_and_len(start, 0).expect("zero-length range is representable");
     assert_eq!(zero.start_address(), start_address);
@@ -72,7 +68,12 @@ fn page_area_uses_checked_half_open_address_bounds() {
     // remain valid inputs for half-open address checks.
     unsafe {
         let misaligned = PageStart::new_unchecked(aligned_words.as_mut_ptr().cast::<u8>().add(1));
-        assert!(!ptr_exposed_addr(misaligned.as_ptr()).is_multiple_of(size_of::<usize>()));
+        assert!(
+            !misaligned
+                .as_ptr()
+                .addr()
+                .is_multiple_of(size_of::<usize>())
+        );
         let misaligned_area = PageArea::from_start_and_len(misaligned, size_of::<usize>())
             .expect("misaligned exposed-address interval does not overflow");
         assert!(misaligned_area.contains(misaligned.as_ptr().add(3)));
@@ -240,7 +241,7 @@ fn page_block_layout_rejects_misalignment_and_arithmetic_overflow() {
             .is_none()
     );
 
-    let overflowing_end = usize::MAX - ptr_exposed_addr(aligned.as_ptr()) + 1;
+    let overflowing_end = usize::MAX - aligned.as_ptr().addr() + 1;
     assert!(overflowing_end.is_multiple_of(align_of::<Block>()));
     // SAFETY: an aligned non-null stack address makes this distance non-zero.
     let overflowing_end = unsafe { BlockSize::new_unchecked(overflowing_end) };

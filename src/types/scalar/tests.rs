@@ -198,13 +198,11 @@ fn alignment_accepts_only_nonzero_power_of_two() {
 
 #[test]
 fn slice_count_rejects_zero_and_too_large_values() {
-    assert!(SliceCount::from_usize(0).is_none());
-    assert_eq!(SliceCount::from_usize(7).map(SliceCount::get), Some(7));
+    const ZERO: Option<SliceCount> = SliceCount::from_usize(0);
+    const SEVEN: Option<SliceCount> = SliceCount::from_usize(7);
+    const OVERFLOW: Option<SliceCount> = SliceCount::from_usize(u32::MAX as usize + 1);
+    assert!(ZERO.is_none());
+    assert_eq!(SEVEN.map(SliceCount::get), Some(7));
+    assert!(OVERFLOW.is_none());
     assert!(SliceCount::from_usize(usize::MAX).is_none());
-    assert!(SliceCount::from_usize_const(0).is_none());
-    assert_eq!(
-        SliceCount::from_usize_const(7).map(SliceCount::get),
-        Some(7)
-    );
-    assert!(SliceCount::from_usize_const(u32::MAX as usize + 1).is_none());
 }

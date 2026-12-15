@@ -429,48 +429,14 @@ unsafe fn mi_block_unguard(
     let bsize = unsafe { mi_page_block_size(page_raw) };
     let psize = _mi_os_page_size_typed().get();
     crate::internal::mi_assert_internal!(bsize > psize);
-    crate::internal::mi_assert_internal!(unsafe { !(*page_raw).memid.is_pinned() });
+    if unsafe { (*page_raw).memid.is_pinned() } {
+        return;
+    }
 
     let gpage = unsafe { block_raw.cast::<u8>().add(bsize - psize).cast::<c_void>() };
-    crate::internal::mi_assert_internal!((gpage as usize).is_multiple_of(psize));
-    unsafe { crate::allocator::os::_mi_os_unprotect(gpage, psize) };
-}
-
-/// # Safety
-/// `page`, `block`, and `p` must describe the same live allocation. The page's backing, geometry,
-/// guard metadata, `MemId`, and protection state must remain stable through detection and any
-/// synchronous unprotection; the allocation must not be concurrently freed, reused, unmapped, or
-/// torn down. If guarded mode and the runtime tag both confirm a guarded block, the OS protection
-/// dispatch and warning callback/opaque argument must be initialized, valid, and non-unwinding,
-/// and must not incompatibly reenter this page/guard/OS-protection transition. When guarded mode
-/// is disabled or the typed `was_guarded` flag is false, this function returns `false` without raw
-/// page/block access; otherwise it may read the block link to confirm the runtime guard tag.
-pub(crate) unsafe fn mi_block_check_unguard(
-    page: crate::types::PagePtr,
-    block: &crate::types::BlockForFree,
-    p: crate::types::UserPtr,
-) -> bool {
-    let block_ptr = block.block();
-    if !MI_GUARDED || !block.is_guarded() {
-        return false;
+    if (gpage as usize).is_multiple_of(psize) {
+        unsafe { crate::allocator::os::_mi_os_unprotect(gpage, psize) };
     }
-
-    // SAFETY: the caller's validated page/block/user epoch keeps the raw guard tag readable for
-    // this exact runtime classification; the tag check may inspect the block link before failure.
-    if !unsafe { mi_block_ptr_is_guarded(block_ptr.as_ptr(), p.as_ptr()) } {
-        return false;
-    }
-
-    // SAFETY: the tag-confirmed guarded witness and caller contract authorize the synchronous OS
-    // unprotection transition; the worker returns true regardless of the primitive's bool result.
-    unsafe {
-        mi_block_unguard(
-            page,
-            crate::types::GuardedBlock::after_guarded_detection(block_ptr),
-            p,
-        );
-    }
-    true
 }
 
 // The fast-malloc assembly reaches this through the generic free shims below.
@@ -711,10 +677,17 @@ unsafe fn mi_prepare_validated_free(
     lookup: crate::types::PointerLookup,
 ) -> Option<crate::types::ValidatedFree> {
     let validated = lookup.prepare_free()?;
-    if validated.block.was_guarded() == crate::types::WasGuarded::Yes {
-        // SAFETY: the caller keeps the validated page, block, user pointer, backing, and guard
-        // geometry live and stable for this synchronous unprotection transition.
-        unsafe { mi_block_check_unguard(validated.page, &validated.block, validated.user) };
+    if MI_GUARDED && validated.block.is_guarded() {
+        // SAFETY: `WasGuarded::Yes` is only produced when `mi_pointer_location`
+        // confirmed `MI_GUARDED && mi_block_ptr_is_guarded(block, user)`, and
+        // the caller keeps page, block, and guard geometry live and stable.
+        unsafe {
+            mi_block_unguard(
+                validated.page,
+                crate::types::GuardedBlock::after_guarded_detection(validated.block.block()),
+                validated.user,
+            );
+        }
     }
     Some(validated)
 }
@@ -872,9 +845,8 @@ pub(crate) unsafe fn mi_free_ex_slow(
 /// backing, geometry, guard metadata, owner word, keys, free lists, and accounting remain valid until
 /// terminal release, without concurrent free/realloc, teardown, backing release, or non-protocol
 /// owner mutation. Local state must be exclusively mutable by the current thread; remote publication
-/// may occur only through allocator atomics. `msg` must be live NUL-terminated diagnostic text when
-/// validation can use it. Registered callbacks and opaque arguments must be synchronously valid, exclude incompatible
-/// reentry, and must not unwind.
+/// may occur only through allocator atomics. Registered callbacks and opaque arguments must be
+/// synchronously valid, exclude incompatible reentry, and must not unwind.
 pub(crate) unsafe fn mi_route_free(p: *mut c_void) {
     if p.is_null() {
         return;

@@ -46,30 +46,6 @@ macro_rules! static_addr {
 }
 pub(crate) use static_addr;
 
-/// The value of an unmangled `usize` static given hidden visibility.
-#[cfg(all(target_os = "linux", not(miri)))]
-macro_rules! static_load_usize {
-    ($static:path) => {{
-        let value: usize;
-        // SAFETY: a RIP-relative load of an initialized `usize` static.
-        unsafe {
-            core::arch::asm!(
-                "mov {value}, qword ptr [rip + {symbol}]",
-                value = lateout(reg) value,
-                symbol = sym $static,
-                options(nostack, readonly, preserves_flags)
-            );
-        }
-        value
-    }};
-}
-#[cfg(all(not(target_os = "linux"), not(miri)))]
-macro_rules! static_load_usize {
-    ($static:path) => {
-        $static.load(core::sync::atomic::Ordering::Relaxed)
-    };
-}
-
 /// The longest fill `rep stosb` should handle: zero until `cpu_init` finds a
 /// CPU with fast short `rep stosb`. On Linux the x86-64 fast paths address it
 /// RIP-relative with hidden visibility.
@@ -139,7 +115,24 @@ pub(crate) fn cpu_init() {
 #[cfg(not(miri))]
 #[inline]
 fn stosb_max() -> usize {
-    static_load_usize!(CPU_STOSB_MAX)
+    #[cfg(target_os = "linux")]
+    {
+        let value: usize;
+        // SAFETY: a RIP-relative load of the initialized `CPU_STOSB_MAX` static.
+        unsafe {
+            core::arch::asm!(
+                "mov {value}, qword ptr [rip + {symbol}]",
+                value = lateout(reg) value,
+                symbol = sym CPU_STOSB_MAX,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+        value
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        CPU_STOSB_MAX.load(core::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// # Safety

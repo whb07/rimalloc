@@ -4,7 +4,7 @@ use crate::allocator::init::THEAP_EMPTY;
 use crate::allocator::stats::MI_BIN_HUGE;
 use crate::types::{MI_BIN_FULL, MI_LARGE_MAX_OBJ_WSIZE, Page};
 
-use super::{mi_page_block_size, mi_page_is_huge, mi_page_is_in_full};
+use super::{mi_page_block_size_typed, mi_page_is_huge, mi_page_is_in_full};
 
 #[inline(always)]
 pub(crate) fn mi_bin_impl(size: usize) -> usize {
@@ -111,8 +111,7 @@ pub(crate) unsafe fn mi_page_bin_typed(page: *const Page) -> crate::types::Bin {
     } else {
         // SAFETY: the remaining normal page has a live initialized nonzero block size stable for
         // this read and unchecked typed materialization.
-        let block_size =
-            unsafe { crate::types::BlockSize::new_unchecked(mi_page_block_size(page)) };
+        let block_size = unsafe { mi_page_block_size_typed(page) };
         mi_bin_from_block_size(block_size).as_usize()
     };
     crate::internal::mi_assert_internal!(bin <= MI_BIN_FULL);
@@ -130,10 +129,7 @@ pub(crate) unsafe fn _mi_page_stats_bin(page: *const Page) -> usize {
         let bin = if mi_page_is_huge(page) {
             MI_BIN_HUGE
         } else {
-            mi_bin_from_block_size(crate::types::BlockSize::new_unchecked(mi_page_block_size(
-                page,
-            )))
-            .as_usize()
+            mi_bin_from_block_size(mi_page_block_size_typed(page)).as_usize()
         };
         crate::internal::mi_assert_internal!(bin <= MI_BIN_HUGE);
         bin

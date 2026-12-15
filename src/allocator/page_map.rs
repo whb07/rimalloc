@@ -9,21 +9,18 @@ use crate::allocator::arena::{MI_ARENA_SLICE_SHIFT, mi_slice_count_of_size};
 use crate::allocator::options::{
     _mi_error_message_fmt, _mi_warning_message_fmt, OptionId, option_get_clamp, option_is_enabled,
 };
-use crate::allocator::os::_mi_os_alloc_aligned;
-#[cfg(mi_os_process)]
-use crate::allocator::os::_mi_os_free_ex;
-use crate::allocator::os::_mi_os_zalloc;
+use crate::allocator::os::{_mi_os_alloc_aligned, _mi_os_free_ex, _mi_os_zalloc};
 use crate::allocator::os::{_mi_os_commit, _mi_os_virtual_address_bits};
 use crate::allocator::os::{_mi_os_free, _mi_os_has_overcommit};
 use crate::allocator::page::MI_LARGE_PAGE_SIZE;
 use crate::allocator::page::mi_page_slice_start;
 use crate::internal::_mi_align_up;
-use crate::internal::_mi_is_aligned;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::bitmap::BFIELD_BITS;
 use crate::types::PageMapSubIndex;
 #[cfg(mi_os_process)]
 use crate::types::Subproc;
+use crate::types::ptr_is_aligned;
 use crate::types::{DiagnosticError, MemId, PageMapLocation, PagePtr, SliceCount};
 use crate::types::{MI_KIB, MI_MAX_VABITS};
 use crate::types::{MI_PAGE_ALIGN, Page};
@@ -277,10 +274,9 @@ unsafe fn mi_page_map_get_idx(page: PagePtr) -> Option<PageMapGetIndex> {
     if page_size > MI_LARGE_PAGE_SIZE {
         page_size = MI_LARGE_PAGE_SIZE - MI_ARENA_SLICE_SIZE;
     }
-    let slice_start = unsafe { mi_page_slice_start(page.as_ptr()) };
-    let slice_count = mi_slice_count_of_size(page_size)
-        + (crate::types::ptr_addr_diff(page_start.as_ptr(), slice_start) / MI_ARENA_SLICE_SIZE);
-    let slice_count = SliceCount::from_usize(slice_count)?;
+    let first_slice_offset = page_start.as_ptr().addr() % MI_ARENA_SLICE_SIZE;
+    let covered = first_slice_offset.checked_add(page_size)?;
+    let slice_count = SliceCount::from_usize(mi_slice_count_of_size(covered))?;
     let location = PageMapLocation::from_ptr(page_start.as_ptr().cast::<c_void>())?;
     Some((location.index(), location.sub_index(), slice_count))
 }
@@ -431,7 +427,15 @@ pub(crate) unsafe fn _mi_page_map_init() -> bool {
     if !memid.initially_committed()
         && unsafe { _mi_os_commit(sub0.cast::<c_void>(), submap_size) }.is_err()
     {
-        unsafe { _mi_os_free(base.cast::<c_void>(), reserve_size, memid) };
+        unsafe {
+            _mi_os_free_ex(
+                base.cast::<c_void>(),
+                reserve_size,
+                false,
+                memid,
+                ptr::null_mut(),
+            )
+        };
         drop(meta);
         mi_page_map_cannot_commit();
         return false;
@@ -453,7 +457,19 @@ pub(crate) unsafe fn _mi_page_map_init() -> bool {
         }
         .is_err()
         {
-            unsafe { _mi_os_free(base.cast::<c_void>(), reserve_size, memid) };
+            unsafe {
+                let subproc = crate::allocator::init::_mi_subproc();
+                if !subproc.is_null() {
+                    (*subproc).stats.committed.decrease(submap_size);
+                }
+                _mi_os_free_ex(
+                    base.cast::<c_void>(),
+                    reserve_size,
+                    false,
+                    memid,
+                    ptr::null_mut(),
+                );
+            }
             drop(meta);
             mi_page_map_cannot_commit();
             return false;
@@ -567,13 +583,27 @@ pub(crate) unsafe fn _mi_page_map_unsafe_destroy(subproc: *mut Subproc) {
             0
         }
     };
-    PAGE_MAP_COMMIT.store(0, Ordering::Release);
+    let commit_mask = PAGE_MAP_COMMIT.swap(0, Ordering::AcqRel);
     PAGE_MAP.store(ptr::null_mut(), Ordering::Release);
     PAGE_MAP_COUNT.store(0, Ordering::Release);
     meta.memid = MemId::none();
     drop(meta);
-    unsafe {
-        _mi_os_free_ex(base.cast::<c_void>(), size, true, memid, subproc);
+    if memid.initially_committed() {
+        unsafe {
+            _mi_os_free_ex(base.cast::<c_void>(), size, true, memid, subproc);
+        }
+    } else {
+        let chunk_bytes = MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>();
+        let top_committed = (commit_mask.count_ones() as usize)
+            .saturating_mul(chunk_bytes)
+            .min(size.saturating_sub(MI_PAGE_MAP_SUB_SIZE));
+        unsafe {
+            (*subproc)
+                .stats
+                .committed
+                .decrease(MI_PAGE_MAP_SUB_SIZE + top_committed);
+            _mi_os_free_ex(base.cast::<c_void>(), size, false, memid, subproc);
+        }
     }
 }
 
@@ -680,10 +710,7 @@ pub(crate) unsafe fn _mi_page_map_register(page: *mut Page) -> bool {
     };
     let page_raw = page.as_ptr();
     crate::internal::mi_assert_internal!(unsafe {
-        _mi_is_aligned(
-            mi_page_slice_start(page_raw).cast::<c_void>(),
-            MI_PAGE_ALIGN,
-        )
+        ptr_is_aligned(mi_page_slice_start(page_raw), MI_PAGE_ALIGN)
     });
     if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { _mi_page_map_init() } {
         return false;
@@ -714,10 +741,7 @@ pub(crate) unsafe fn _mi_page_map_unregister(page: *mut Page) {
     crate::internal::mi_assert_internal!(!base.is_null());
     let page_raw = page.as_ptr();
     crate::internal::mi_assert_internal!(unsafe {
-        _mi_is_aligned(
-            mi_page_slice_start(page_raw).cast::<c_void>(),
-            MI_PAGE_ALIGN,
-        )
+        ptr_is_aligned(mi_page_slice_start(page_raw), MI_PAGE_ALIGN)
     });
     if base.is_null() {
         return;
@@ -895,6 +919,98 @@ mod tests {
             let registered =
                 unsafe { _mi_safe_ptr_page_registered(p) }.map_or(ptr::null_mut(), PagePtr::as_ptr);
             assert_eq!(checked, registered);
+        }
+    }
+
+    /// Regression property: `mi_page_map_get_idx` must cover `[page_start, page_start + page_size)`
+    /// exactly — never registering a slice past an `os_align` page (`block_start == 64 KiB`), and
+    /// never missing the trailing slice of a colocated OS singleton page (`0 < block_start < 64 KiB`).
+    #[test]
+    fn prop_page_map_get_idx_covers_exact_block_area_without_overrun() {
+        use core::mem::MaybeUninit;
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let iters = if cfg!(miri) { 32 } else { 512 };
+        let mut rng = StdRng::seed_from_u64(0x9A6E_0002);
+        // Synthetic slice-aligned base address inside the 48-bit user-space domain.
+        let base_slice_idx = 0x10_0000usize;
+        let base_addr = base_slice_idx * MI_ARENA_SLICE_SIZE;
+
+        for iter in 0..iters {
+            let (block_start, block_size, reserved) = match iter % 4 {
+                // Case 0: `os_align` page (`alignment > 64 KiB`) — block starts at slice 1.
+                0 => {
+                    let slices = rng.gen_range(1..=32usize);
+                    (MI_ARENA_SLICE_SIZE, slices * MI_ARENA_SLICE_SIZE, 1u16)
+                }
+                // Case 1: colocated OS singleton page — block starts mid-slice 0 (4/16/32 KiB).
+                1 => {
+                    let off = [4096usize, 16384, 32768][rng.gen_range(0..3)];
+                    let bsize = rng.gen_range(1..=32usize) * MI_ARENA_SLICE_SIZE;
+                    (off, bsize, 1u16)
+                }
+                // Case 2: normal arena page (`block_start` small or 0, multiple blocks).
+                2 => {
+                    let bsize = [16usize, 64, 256, 1024, 4096, 16384][rng.gen_range(0..6)];
+                    let page_bytes = [
+                        MI_ARENA_SLICE_SIZE,
+                        8 * MI_ARENA_SLICE_SIZE,
+                        MI_LARGE_PAGE_SIZE,
+                    ][rng.gen_range(0..3)];
+                    let off = if bsize <= 512 { bsize } else { 0 };
+                    let reserved = ((page_bytes - off) / bsize).min(u16::MAX as usize) as u16;
+                    (off, bsize, reserved.max(1))
+                }
+                // Case 3: huge page (`page_size > MI_LARGE_PAGE_SIZE`).
+                _ => {
+                    let off = [0usize, 4096, 16384, MI_ARENA_SLICE_SIZE][rng.gen_range(0..4)];
+                    let extra_slices = rng.gen_range(1..=32usize);
+                    (
+                        off,
+                        MI_LARGE_PAGE_SIZE + extra_slices * MI_ARENA_SLICE_SIZE,
+                        1u16,
+                    )
+                }
+            };
+
+            let slice_offset = rng.gen_range(0..64usize);
+            let slice_start_addr = base_addr + slice_offset * MI_ARENA_SLICE_SIZE;
+            let page_start_addr = slice_start_addr + block_start;
+            let total_area = block_size * (reserved as usize);
+
+            let mut page = MaybeUninit::<Page>::zeroed();
+            let raw = page.as_mut_ptr();
+            // SAFETY: synthetic page metadata stays live on the stack; `mi_page_map_get_idx`
+            // reads only `start`, `block_size`, and `reserved` without dereferencing `start`.
+            let (idx, sub_idx, slice_count) = unsafe {
+                ptr::addr_of_mut!((*raw).start)
+                    .write(ptr::without_provenance_mut::<u8>(page_start_addr));
+                ptr::addr_of_mut!((*raw).block_size).write(block_size);
+                ptr::addr_of_mut!((*raw).reserved).write(reserved);
+                mi_page_map_get_idx(PagePtr::new_unchecked(raw)).expect("valid page map coords")
+            };
+
+            let registered_first_slice = (idx.get() << MI_PAGE_MAP_SUB_SHIFT) + sub_idx.get();
+            let registered_end_slice = registered_first_slice + (slice_count.get() as usize);
+
+            let expected_first_slice = page_start_addr / MI_ARENA_SLICE_SIZE;
+            let clamped_len = if total_area > MI_LARGE_PAGE_SIZE {
+                MI_LARGE_PAGE_SIZE - MI_ARENA_SLICE_SIZE
+            } else {
+                total_area
+            };
+            let expected_last_slice = (page_start_addr + clamped_len - 1) / MI_ARENA_SLICE_SIZE;
+
+            assert_eq!(registered_first_slice, expected_first_slice);
+            assert_eq!(
+                registered_end_slice,
+                expected_last_slice + 1,
+                "iter={iter} block_start={block_start} block_size={block_size} reserved={reserved}"
+            );
+            // Must never overrun past the actual block area's last slice.
+            let actual_last_slice = (page_start_addr + total_area - 1) / MI_ARENA_SLICE_SIZE;
+            assert!(registered_end_slice <= actual_last_slice + 1);
         }
     }
 }

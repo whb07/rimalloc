@@ -313,9 +313,11 @@ impl contract::Services for Os {
     }
 
     fn random_buf(buf: &mut [u8]) -> bool {
+        if buf.is_empty() {
+            return true;
+        }
         #[cfg(miri)]
         {
-            let _ = buf;
             false
         }
         #[cfg(not(miri))]
@@ -323,9 +325,6 @@ impl contract::Services for Os {
             // `ProcessPrng` is imported directly from `bcryptprimitives.dll`, so
             // the PE loader initializes it before `.CRT$XLB` / `DllMain` run and
             // calling it never takes the loader lock dynamically.
-            if buf.is_empty() {
-                return true;
-            }
             // SAFETY: `buf` is writable for `buf.len()` bytes.
             unsafe { sys::ProcessPrng(buf.as_mut_ptr(), buf.len()) != 0 }
         }

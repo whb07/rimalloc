@@ -196,25 +196,6 @@ pub(super) fn field_mask(bit_count: usize, shift: usize) -> usize {
 }
 
 #[inline]
-pub(super) fn atomic_set_bit(b: &AtomicUsize, idx: usize) -> bool {
-    crate::internal::mi_debug_assert!(idx < BFIELD_BITS);
-    let mask = 1usize << idx;
-    let old = b.fetch_or(mask, Ordering::AcqRel);
-    (old & mask) == 0
-}
-
-#[inline]
-pub(super) fn atomic_clear_bit(b: &AtomicUsize, idx: usize) -> ClearOutcome {
-    crate::internal::mi_debug_assert!(idx < BFIELD_BITS);
-    let mask = 1usize << idx;
-    let old = b.fetch_and(!mask, Ordering::AcqRel);
-    ClearOutcome {
-        all_were_set: (old & mask) == mask,
-        maybe_all_clear: (old & !mask) == 0,
-    }
-}
-
-#[inline]
 pub(super) fn atomic_clear_once_set(b: &AtomicUsize, idx: usize) {
     crate::internal::mi_debug_assert!(idx < BFIELD_BITS);
     let mask = 1usize << idx;
@@ -297,11 +278,6 @@ pub(super) fn atomic_try_clear_all(b: &AtomicUsize) -> Option<bool> {
 pub(super) fn atomic_is_set(b: &AtomicUsize, idx: usize) -> bool {
     crate::internal::mi_debug_assert!(idx < BFIELD_BITS);
     (b.load(Ordering::Acquire) & (1usize << idx)) != 0
-}
-
-#[inline]
-pub(super) fn atomic_matches_bit(b: &AtomicUsize, idx: usize, expected_set: bool) -> bool {
-    atomic_is_set(b, idx) == expected_set
 }
 
 #[inline]

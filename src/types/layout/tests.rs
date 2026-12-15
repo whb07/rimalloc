@@ -26,18 +26,6 @@ fn malloc_layout_preserves_requested_and_normalizes_effective_size() {
 }
 
 #[test]
-fn layout_request_from_parts_is_the_checked_padding_path() {
-    let req = LayoutRequest::from_parts(
-        RequestedSize::new(0),
-        unsafe { EffectiveSize::new_unchecked(1) },
-        None,
-        Zeroed::No,
-    )
-    .expect("layout from parts");
-    assert_eq!(req.padded().get(), crate::types::MI_PADDING_SIZE + 1);
-}
-
-#[test]
 fn zeroing_and_alignment_flags_are_explicit() {
     assert_eq!(core::mem::size_of::<Zeroed>(), core::mem::size_of::<bool>());
     assert_eq!(Zeroed::from_bool(false), Zeroed::No);

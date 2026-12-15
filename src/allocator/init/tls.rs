@@ -132,7 +132,7 @@ pub(crate) fn mi_theap_main_tls_peek() -> *mut ThreadHeap {
             // SAFETY: the slot holds null, the static empty sentinel, or a live
             // current-thread heap whose header and heap pointer are valid.
             let heap = unsafe { crate::allocator::thread_heap::_mi_theap_heap(default) };
-            if !heap.is_null() && crate::allocator::init::_mi_is_heap_main(heap) {
+            if crate::allocator::init::_mi_is_heap_main(heap) {
                 return default;
             }
         }
@@ -164,7 +164,7 @@ pub(super) fn current_thread_id() -> usize {
     tid
 }
 
-pub(super) unsafe fn theap_default_set(theap: *mut ThreadHeap) {
+pub(crate) unsafe fn theap_default_set(theap: *mut ThreadHeap) {
     let theap_old = ThreadHeapPtr::new(unsafe { _mi_theap_default_raw() });
     crate::internal::mi_assert_internal!(!theap.is_null());
     crate::internal::mi_assert_internal!(
@@ -191,14 +191,15 @@ pub(super) unsafe fn theap_default_set(theap: *mut ThreadHeap) {
             // inside the exit destructor right before `theaps_done` clears it.
             let old_heap =
                 unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap_old.as_ptr()) };
-            if !old_heap.is_null() && crate::allocator::init::_mi_is_heap_main(old_heap) {
+            if crate::allocator::init::_mi_is_heap_main(old_heap) {
                 mi_theap_main_tls_set(Some(theap_old));
             }
         }
     }
 }
 
-pub(super) unsafe fn theap_cached_set(theap: *mut ThreadHeap) {
+#[inline(never)]
+pub(crate) unsafe fn theap_cached_set(theap: *mut ThreadHeap) {
     let prev = unsafe { _mi_theap_cached() };
     // A slot that starts at the empty sentinel never holds null, so clearing
     // it stores the sentinel.

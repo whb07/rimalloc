@@ -34,7 +34,7 @@ pub(super) unsafe fn page_next(page: PagePtr) -> Option<PagePtr> {
 /// # Safety
 /// `heap` must wrap valid heap metadata, and `page` must be an abandoned non-arena
 /// page whose list links are currently clear.
-pub(super) unsafe fn push_front(heap: HeapPtr, page: PagePtr) {
+pub(crate) unsafe fn push_front(heap: HeapPtr, page: PagePtr) {
     unsafe {
         let _guard = heap.os_abandoned_pages_lock().lock();
         let head = ptr::addr_of_mut!((*heap.as_ptr()).os_abandoned_pages);

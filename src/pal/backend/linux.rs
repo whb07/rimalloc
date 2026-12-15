@@ -33,7 +33,6 @@ use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
 };
 use crate::types::MI_MIB;
-use crate::types::ThreadHeap;
 
 pub(crate) use lock::Lock;
 #[cfg(any(test, mi_errno))]
@@ -200,25 +199,6 @@ impl contract::Memory for Os {
             // Also turn what is already resident into huge pages.
             let _ = unsafe { posix::madvise(addr, size, sys::MADV_COLLAPSE) };
         }
-    }
-}
-
-impl contract::Threads for Os {
-    unsafe fn exit_hook_install() {
-        unsafe { posix::exit_hook_install() };
-    }
-
-    #[cfg(not(miri))]
-    unsafe fn exit_hook_remove() {
-        unsafe { posix::exit_hook_remove() };
-    }
-
-    unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
-        unsafe { posix::exit_hook_arm(theap) };
-    }
-
-    fn yield_now() {
-        posix::yield_now();
     }
 }
 

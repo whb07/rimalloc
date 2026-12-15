@@ -5,8 +5,7 @@ use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 
 /// Every generic allocation counts once toward C's maintenance interval, whichever entry,
-/// size class, or page-search outcome it takes; maintenance (and the deferred-free
-/// heartbeat) runs exactly when the counter wraps.
+/// size class, or page-search outcome it takes; maintenance runs exactly when the counter wraps.
 #[test]
 fn generic_allocations_keep_c_maintenance_cadence() {
     std::thread::spawn(|| unsafe {
@@ -19,7 +18,7 @@ fn generic_allocations_keep_c_maintenance_cadence() {
         assert!(mi_theap_is_initialized(theap));
         let interval = crate::allocator::policy::CompatPolicy::generic_maintenance_interval().get();
         let mut expected = (*theap).generic_count;
-        let mut heartbeat = (*theap).heartbeat;
+        let mut collect_count = (*theap).generic_collect_count;
         for i in 1..=2500usize {
             let size = [8192, 16384, 3000, 0, 4096, 1500, 65536][i % 7];
             let zero = usize::from(i % 11 == 0);
@@ -59,13 +58,13 @@ fn generic_allocations_keep_c_maintenance_cadence() {
                 expected,
                 "generic count after allocation {i}"
             );
-            let now = (*theap).heartbeat;
+            let now = (*theap).generic_collect_count;
             assert_eq!(
-                now != heartbeat,
+                now != collect_count,
                 wrapped,
-                "heartbeat changed off-cadence at allocation {i}"
+                "generic_collect_count changed off-cadence at allocation {i}"
             );
-            heartbeat = now;
+            collect_count = now;
         }
         for p in live {
             crate::allocator::free::mi_free(p);

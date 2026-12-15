@@ -50,7 +50,7 @@ mod cxx_fast_new {
             "ja 2f",
             "lea rax, [rsi + 7]",
             "shr rax, 3",
-            "mov rdx, qword ptr [rdi + rax*8 + 0x110]",
+            "mov rdx, qword ptr [rdi + rax*8 + 0xf8]",
             "mov rax, qword ptr [rdx + 0x8]",
             "test rax, rax",
             "je 2f",

@@ -38,9 +38,7 @@ pub(super) fn main_init() {
             (*main).heaps = super::HEAP_MAIN.as_ptr();
             (*main).heap_total_count.store(1, Ordering::Relaxed);
             (*main).heap_count.store(1, Ordering::Relaxed);
-            (*main).heap_main = super::HEAP_MAIN.as_ptr();
             (*main).stats.heaps.increase(1);
-            (*main).memid = crate::types::MemId::static_mem();
         }
     });
 }
@@ -82,24 +80,28 @@ pub(super) unsafe fn unsafe_destroy_all() {
     }
 }
 
-pub(super) fn current_ptr() -> *mut Subproc {
-    main_typed().as_ptr()
+/// Returns the process-global main subprocess without forcing thread-local
+/// initialization. The raw pointer is non-owning and grants no dereference rights.
+#[inline(never)]
+pub(crate) fn current_ptr() -> *mut Subproc {
+    main_addr()
 }
 
 /// Returns the process-main subprocess's main heap, performing lazy one-time
 /// main-heap initialization when needed. The raw result is non-owning and
 /// grants no dereference rights.
-pub(super) fn heap_main() -> *mut HeapMeta {
+pub(crate) fn heap_main() -> *mut HeapMeta {
     mi_heap_main_init();
     super::HEAP_MAIN.as_ptr()
 }
 
 #[inline(always)]
-pub(super) fn is_heap_main(heap: *const HeapMeta) -> bool {
+pub(crate) fn is_heap_main(heap: *const HeapMeta) -> bool {
     ptr::eq(heap, super::HEAP_MAIN.as_ptr())
 }
 
-pub(super) unsafe fn is_theap_main(theap: *const ThreadHeap) -> bool {
+#[inline(never)]
+pub(crate) unsafe fn is_theap_main(theap: *const ThreadHeap) -> bool {
     if !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(theap) } {
         return false;
     }
@@ -112,7 +114,7 @@ pub(super) unsafe fn is_theap_main(theap: *const ThreadHeap) -> bool {
 ///
 /// # Safety
 /// `visit` must not take the heap-list lock or unwind.
-pub(super) unsafe fn visit_heaps(mut visit: impl FnMut(HeapPtr) -> bool) -> bool {
+pub(crate) unsafe fn visit_heaps(mut visit: impl FnMut(HeapPtr) -> bool) -> bool {
     main_init();
     if SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire) {
         return false;

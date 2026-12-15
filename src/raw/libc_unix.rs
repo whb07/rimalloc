@@ -28,7 +28,7 @@ mod c_fast_aliases {
         );
         assert!(!MI_PADDING, "mi_c_malloc_fast requires !MI_PADDING");
         assert!(!MI_STAT, "mi_c_malloc_fast requires !MI_STAT");
-        assert!(offset_of!(ThreadHeap, pages_free_direct) == 0x110);
+        assert!(offset_of!(ThreadHeap, pages_free_direct) == 0xf8);
         assert!(offset_of!(Page, xthread_id) == 0x0);
         assert!(offset_of!(Page, free) == 0x8);
         assert!(offset_of!(Page, used) == 0x10);
@@ -116,7 +116,7 @@ mod c_fast_aliases {
             crate::allocator::page::malloc_generic_entry(theap, size, zero_huge_alignment)
         } {
             Some(block) => block.as_c_void(),
-            None => crate::raw::oom_null(),
+            None => crate::raw::errno_alloc::oom_null(),
         }
     }
 
@@ -218,7 +218,7 @@ mod c_fast_aliases {
         "ja .Lmi_malloc_slow",
         "lea rax, [rsi + 7]",
         "shr rax, 3",
-        "mov rdx, qword ptr [rdi + rax*8 + 0x110]",
+        "mov rdx, qword ptr [rdi + rax*8 + 0xf8]",
         "mov rax, qword ptr [rdx + 0x8]",
         "test rax, rax",
         "je .Lmi_malloc_slow",
@@ -253,7 +253,7 @@ mod c_fast_aliases {
         "ja .Lmi_calloc_slow",
         "lea rax, [rsi + 7]",
         "shr rax, 3",
-        "mov rax, qword ptr [rdi + rax*8 + 0x110]",
+        "mov rax, qword ptr [rdi + rax*8 + 0xf8]",
         "mov r8, qword ptr [rax + 0x8]",
         "test r8, r8",
         "je .Lmi_calloc_slow",
@@ -316,7 +316,9 @@ mod unix_alloc {
 
     #[cfg(not(mi_c_malloc_fast))]
     use crate::raw::bootstrap;
-    pub(super) use crate::raw::finish_alloc;
+    #[cfg(not(mi_c_malloc_fast))]
+    use crate::raw::errno_alloc::oom_null;
+    use crate::raw::errno_alloc::{alloc_malloc_errno, finish_alloc};
 
     #[cfg(not(mi_c_malloc_fast))]
     #[cold]
@@ -333,7 +335,7 @@ mod unix_alloc {
             // allocations never do: the allocator can initialize by now.
             None
         } else {
-            Some(crate::raw::oom_null())
+            Some(oom_null())
         }
     }
 
@@ -365,7 +367,7 @@ mod unix_alloc {
         if let Some(p) = unsafe { bootstrap_alloc(|| bootstrap::malloc(size)) } {
             return p;
         }
-        crate::raw::alloc_malloc_errno(size)
+        alloc_malloc_errno(size)
     }
 
     #[inline]
@@ -447,7 +449,7 @@ mod libc_aliases {
             if let Some(p) = unsafe { bootstrap_alloc(|| bootstrap::calloc(count, size)) } {
                 return p;
             }
-            crate::raw::alloc_calloc_errno(count, size)
+            crate::raw::errno_alloc::alloc_calloc_errno(count, size)
         }
 
         /// # Safety
@@ -581,10 +583,7 @@ mod libc_aliases {
         unsafe {
             match count.checked_mul(size) {
                 Some(total) => mi_unix_realloc(p, total),
-                None => {
-                    crate::pal::set_errno(crate::pal::ENOMEM);
-                    core::ptr::null_mut()
-                }
+                None => crate::raw::errno_alloc::oom_null(),
             }
         }
     }

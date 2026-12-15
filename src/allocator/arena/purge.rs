@@ -384,7 +384,7 @@ unsafe fn mi_arenas_try_purge(
         return;
     }
 
-    let now = crate::allocator::stats::_mi_clock_now();
+    let now = crate::pal::clock_now();
     // SAFETY: the contract keeps the aligned initialized subprocess expiration field live; acquire
     // observes its expiration publication. Purge bitmap traversal uses its own atomic protocol.
     let arenas_expire = unsafe {
@@ -398,7 +398,7 @@ unsafe fn mi_arenas_try_purge(
 
     // SAFETY: the live subprocess registry remains initialized and stable; this typed count reads
     // its current bounded high-water mark.
-    let max_arena = unsafe { mi_arenas_get_count_typed(subproc_ptr) };
+    let max_arena = unsafe { subproc_ptr.arena_count(core::sync::atomic::Ordering::Relaxed) };
     if max_arena == 0 {
         return;
     }

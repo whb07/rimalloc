@@ -141,6 +141,21 @@ pub(crate) fn environ_block() -> *mut *mut c_char {
     unsafe { environ.as_ptr().read() }
 }
 
+#[inline]
+unsafe fn umtx_op(uaddr: *const u32, op: c_int, val: u32) {
+    unsafe {
+        let saved = *__error();
+        let _ = _umtx_op(
+            uaddr.cast_mut().cast(),
+            op,
+            c_ulong::from(val),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        *__error() = saved;
+    }
+}
+
 /// Sleeps while `*uaddr == expected`. May return early. `errno` is left as it
 /// was: `free` reaches the lock that uses this.
 ///
@@ -149,17 +164,7 @@ pub(crate) fn environ_block() -> *mut *mut c_char {
 /// `uaddr` must point to a live word.
 #[inline]
 pub(crate) unsafe fn futex_wait(uaddr: *const u32, expected: u32) {
-    unsafe {
-        let saved = *__error();
-        let _ = _umtx_op(
-            uaddr.cast_mut().cast(),
-            UMTX_OP_WAIT_UINT_PRIVATE,
-            c_ulong::from(expected),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
-        *__error() = saved;
-    }
+    unsafe { umtx_op(uaddr, UMTX_OP_WAIT_UINT_PRIVATE, expected) };
 }
 
 /// Wakes up to `count` threads sleeping on `uaddr`, leaving `errno` as it was.
@@ -169,15 +174,5 @@ pub(crate) unsafe fn futex_wait(uaddr: *const u32, expected: u32) {
 /// `uaddr` must point to a live word.
 #[inline]
 pub(crate) unsafe fn futex_wake(uaddr: *const u32, count: u32) {
-    unsafe {
-        let saved = *__error();
-        let _ = _umtx_op(
-            uaddr.cast_mut().cast(),
-            UMTX_OP_WAKE_PRIVATE,
-            c_ulong::from(count),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
-        *__error() = saved;
-    }
+    unsafe { umtx_op(uaddr, UMTX_OP_WAKE_PRIVATE, count) };
 }

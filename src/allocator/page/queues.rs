@@ -1,4 +1,5 @@
 use super::*;
+use crate::allocator::init::PAGE_EMPTY;
 
 /// Unlink `page` from `queue` and clear `page`'s queue links.
 /// Returns `true` if `queue.first` changed.
@@ -164,7 +165,7 @@ pub(crate) unsafe fn mi_page_queue_remove_typed(queue: PageQueuePtr, page: PageP
     unsafe {
         if unlink_node(queue_ptr, page_ptr) {
             crate::internal::mi_assert_internal!(mi_theap_contains_queue(theap, queue));
-            super::mi_theap_queue_first_update(theap, queue);
+            mi_theap_queue_first_update(theap, queue);
         }
         (*theap).page_count -= 1;
         (*queue).decrement_count();
@@ -184,86 +185,54 @@ pub(crate) unsafe fn mi_page_queue_remove_typed(queue: PageQueuePtr, page: PageP
 /// mutation, and heap teardown are excluded; protocol atomic remote-free publication is permitted.
 /// Allocator diagnostics must remain valid, non-unwinding, and free of incompatible reentry.
 #[inline]
+unsafe fn push_page_internal(
+    theap: crate::types::ThreadHeapLocal,
+    queue: PageQueuePtr,
+    page: PagePtr,
+    at_end: bool,
+) {
+    let theap_raw = theap.ptr().as_ptr();
+    let queue_raw = queue.as_ptr();
+    let page_raw = page.as_ptr();
+
+    // SAFETY: the contract keeps the live page, owning heap, destination queue, classification,
+    // and existing topology stable while this read-only preflight verifies the insertion domain.
+    unsafe {
+        crate::internal::mi_assert_internal!(mi_page_theap(page_raw) == theap_raw);
+        crate::internal::mi_assert_internal!(!mi_page_queue_contains(queue_raw, page_raw));
+        crate::internal::mi_assert_internal!(
+            mi_page_block_size(page_raw) == (*queue_raw).block_size
+                || (mi_page_is_huge(page_raw) && (*queue_raw).is_huge())
+                || (mi_page_is_in_full(page_raw) && (*queue_raw).is_full())
+        );
+    }
+
+    // SAFETY: the successful preflight and function contract give exclusive local ownership of
+    // every affected link, flag, queue/count, cache, and heap-count field.
+    unsafe {
+        mi_page_set_in_full(page_raw, (*queue_raw).is_full());
+        let front_changed = if at_end {
+            push_back_node(queue, page)
+        } else {
+            push_front_node(queue, page);
+            true
+        };
+        (*queue_raw).increment_count();
+        if front_changed {
+            mi_theap_queue_first_update(theap_raw, queue_raw);
+        }
+        (*theap_raw).page_count += 1;
+    }
+}
+
+/// Link one detached page at the front of an owning heap queue.
+#[inline]
 pub(super) unsafe fn mi_page_queue_push_internal(
     theap: crate::types::ThreadHeapLocal,
     queue: PageQueuePtr,
     page: PagePtr,
 ) {
-    let theap_raw = theap.ptr().as_ptr();
-    let queue_raw = queue.as_ptr();
-    let page_raw = page.as_ptr();
-
-    // SAFETY: the contract keeps the live page, owning heap, destination queue, classification,
-    // and existing topology stable while this read-only preflight verifies the insertion domain.
-    unsafe {
-        crate::internal::mi_assert_internal!(mi_page_theap(page_raw) == theap_raw);
-        crate::internal::mi_assert_internal!(!mi_page_queue_contains(queue_raw, page_raw));
-        crate::internal::mi_assert_internal!(
-            mi_page_block_size(page_raw) == (*queue_raw).block_size
-                || (mi_page_is_huge(page_raw) && (*queue_raw).is_huge())
-                || (mi_page_is_in_full(page_raw) && (*queue_raw).is_full())
-        );
-    }
-
-    // SAFETY: the successful preflight and function contract give exclusive local ownership of
-    // every affected link, flag, queue/count, cache, and heap-count field. This single publication
-    // epoch preserves the original flag, link, queue count, cache, then heap count order, including
-    // the repeated queue-front reads used by the empty/nonempty branch.
-    unsafe {
-        mi_page_set_in_full(page_raw, (*queue_raw).is_full());
-        push_front_node(queue, page);
-        (*queue_raw).increment_count();
-        mi_theap_queue_first_update(theap_raw, queue_raw);
-        (*theap_raw).page_count += 1;
-    }
-}
-
-/// Link one detached page at the end of an owning heap queue.
-///
-/// # Safety
-/// `theap` must be the live locally exclusive owner of `queue` and `page`. `queue` must be a live
-/// initialized queue in that heap with consistent first/last links and count. `page` must be live,
-/// initialized, detached from every queue, absent from `queue`, owned by `theap`, and block-size/
-/// classification compatible with `queue`. Every linked page and adjacent link, the heap direct
-/// cache and page count, and the page owner, class, flag, and link metadata must remain live and
-/// stable; the queue and heap counts must permit one increment. Local relinking, cache/count/flag
-/// mutation, and heap teardown are excluded; protocol atomic remote-free publication is permitted.
-/// Allocator diagnostics must remain valid, non-unwinding, and free of incompatible reentry.
-#[inline]
-unsafe fn mi_page_queue_push_at_end_internal(
-    theap: crate::types::ThreadHeapLocal,
-    queue: PageQueuePtr,
-    page: PagePtr,
-) {
-    let theap_raw = theap.ptr().as_ptr();
-    let queue_raw = queue.as_ptr();
-    let page_raw = page.as_ptr();
-
-    // SAFETY: the contract keeps the live page, owning heap, destination queue, classification,
-    // and existing topology stable while this read-only preflight verifies the insertion domain.
-    unsafe {
-        crate::internal::mi_assert_internal!(mi_page_theap(page_raw) == theap_raw);
-        crate::internal::mi_assert_internal!(!mi_page_queue_contains(queue_raw, page_raw));
-        crate::internal::mi_assert_internal!(
-            mi_page_block_size(page_raw) == (*queue_raw).block_size
-                || (mi_page_is_huge(page_raw) && (*queue_raw).is_huge())
-                || (mi_page_is_in_full(page_raw) && (*queue_raw).is_full())
-        );
-    }
-
-    // SAFETY: the successful preflight and function contract give exclusive local ownership of
-    // every affected link, flag, queue/count, cache, and heap-count field. This single publication
-    // epoch preserves the original flag, link, queue count, conditional cache, then heap count
-    // order, including the repeated queue-tail and post-link queue-front reads.
-    unsafe {
-        mi_page_set_in_full(page_raw, (*queue_raw).is_full());
-        let was_empty = push_back_node(queue, page);
-        (*queue_raw).increment_count();
-        if was_empty {
-            mi_theap_queue_first_update(theap_raw, queue_raw);
-        }
-        (*theap_raw).page_count += 1;
-    }
+    unsafe { push_page_internal(theap, queue, page, false) };
 }
 
 /// Link `page` at the end of its live normal queue and return the exact membership capability.
@@ -286,8 +255,8 @@ pub(super) unsafe fn mi_page_queue_push_at_end_typed(
     // its exact owning normal queue. The insertion completes before that capability is consumed
     // into the resulting queued-page witness.
     unsafe {
-        mi_page_queue_push_at_end_internal(theap, queue.ptr(), page.page());
-        crate::types::QueuedPage::<crate::types::NormalQueue>::from_enqueued(page, queue)
+        push_page_internal(theap, queue.ptr(), page.page(), true);
+        crate::types::QueuedPage::<crate::types::NormalQueue>::new_unchecked(page, queue)
     }
 }
 
@@ -313,7 +282,7 @@ unsafe fn mi_page_queue_push_typed(
     // into the resulting queued-page witness.
     unsafe {
         mi_page_queue_push_internal(theap, queue.ptr(), page.page());
-        crate::types::QueuedPage::<crate::types::NormalQueue>::from_enqueued(page, queue)
+        crate::types::QueuedPage::<crate::types::NormalQueue>::new_unchecked(page, queue)
     }
 }
 
@@ -454,14 +423,14 @@ pub(crate) unsafe fn mi_page_queue_enqueue_from_raw(
 /// `theap` must point to a valid thread heap, and `pq` must be a queue pointer to compare against
 /// that heap's page queues.
 #[inline]
-pub(super) unsafe fn mi_theap_contains_queue(
+unsafe fn mi_theap_contains_queue(
     theap: *const crate::types::ThreadHeap,
     pq: *const PageQueue,
 ) -> bool {
     unsafe {
-        let start = crate::types::ptr_exposed_addr(ptr::addr_of!((*theap).pages[0]));
-        let end = crate::types::ptr_exposed_addr(ptr::addr_of!((*theap).pages[MI_BIN_FULL]));
-        let queue = crate::types::ptr_exposed_addr(pq);
+        let start = ptr::addr_of!((*theap).pages[0]).addr();
+        let end = ptr::addr_of!((*theap).pages[MI_BIN_FULL]).addr();
+        let queue = pq.addr();
         queue >= start && queue <= end
     }
 }
@@ -489,7 +458,7 @@ pub(super) unsafe fn mi_theap_queue_index(
 /// metadata and its position in the same array. Concurrent queue-array mutation, relinking, and
 /// heap teardown are excluded.
 #[inline]
-pub(super) unsafe fn mi_theap_direct_cache_start(
+unsafe fn mi_theap_direct_cache_start(
     theap: crate::types::ThreadHeapPtr,
     queue: crate::types::NormalPageQueue,
     block_size: crate::types::BlockSize,
@@ -520,9 +489,85 @@ pub(super) unsafe fn mi_theap_direct_cache_start(
     start.min(idx)
 }
 
+/// # Safety
+/// `theap` must be valid, and `pq` must point to one of its page queues.
+unsafe fn mi_theap_queue_first_update(theap: *mut ThreadHeap, pq: *const PageQueue) {
+    unsafe {
+        crate::internal::mi_assert_internal!(mi_theap_contains_queue(theap, pq));
+        let queue = PageQueuePtr::new_unchecked(pq.cast_mut());
+        if let Some(queue) = crate::types::NormalPageQueue::new(queue) {
+            let theap = crate::types::ThreadHeapLocal::new_unchecked(
+                crate::types::ThreadHeapPtr::new_unchecked(theap),
+            );
+            mi_theap_queue_first_update_typed(theap, queue);
+        }
+    }
+}
+
+/// Refresh the direct-page cache entries represented by a normal queue's current front.
+///
+/// # Safety
+/// `theap` must identify a live initialized locally owned heap under current-thread exclusive
+/// queue/cache mutation or exclusive initialization/teardown access. `queue` must be a live normal
+/// queue in that heap with stable initialized block-size, head, and link metadata. Its head, when
+/// present, must be a live page owned by the heap and suitable for that size class; an empty queue
+/// is represented by the allocator's static empty-page sentinel. The full direct cache and the
+/// preceding queue entries inspected to derive the cache range must remain initialized, readable,
+/// and exclusively writable where updated. Concurrent local queue relinking, cache mutation, and
+/// heap teardown are excluded; protocol atomic remote-free publication is permitted.
+#[inline]
+unsafe fn mi_theap_queue_first_update_typed(
+    theap: crate::types::ThreadHeapLocal,
+    queue: crate::types::NormalPageQueue,
+) {
+    // SAFETY: the contract keeps this live normal queue's initialized block-size metadata readable
+    // while excluding concurrent local queue mutation and heap teardown.
+    let Some(block_size) = (unsafe { queue.ptr().block_size() }) else {
+        crate::internal::mi_assert_internal!(false);
+        return;
+    };
+    let size = block_size.get();
+    if size > MI_SMALL_SIZE_MAX {
+        return;
+    }
+
+    // SAFETY: the caller keeps this live queue's initialized head link stable under exclusive
+    // local queue mutation. Absence is preserved for the sentinel selection immediately below.
+    let first = unsafe { queue.ptr().first() };
+    let page = first.unwrap_or_else(|| {
+        // SAFETY: `PAGE_EMPTY` has static storage, a stable nonnull address, and the initialized
+        // empty-page sentinel representation required by every direct-cache slot.
+        unsafe { crate::types::PagePtr::new_unchecked(PAGE_EMPTY.as_ptr()) }
+    });
+
+    let direct_idx = mi_direct_bin_from_size(size);
+    let idx = direct_idx.as_usize();
+    crate::internal::mi_debug_assert!(idx < crate::types::MI_PAGES_DIRECT);
+    let theap_ptr = theap.ptr();
+    // SAFETY: the caller keeps the full direct cache initialized and stable under exclusive local
+    // mutation; this is the single cache-slot read before the equality fast return.
+    let cached = unsafe { theap_ptr.direct_page(direct_idx) };
+    if cached == page {
+        return;
+    }
+
+    // SAFETY: `direct_idx` was derived from this queue's initialized `block_size`;
+    // `mi_theap_direct_cache_start` returns `0` for `idx <= 1` and scans back otherwise.
+    let start = unsafe { mi_theap_direct_cache_start(theap_ptr, queue, block_size, direct_idx) };
+
+    crate::internal::mi_assert_internal!(start <= idx);
+    // SAFETY: `start <= idx`, and `direct_idx` witnesses `idx` is in the direct-cache domain.
+    let direct_start = unsafe { crate::types::DirectBin::new_unchecked(start as u16) };
+    // SAFETY: the caller exclusively owns the live initialized direct cache; `direct_start` through
+    // `direct_idx` is the bounded inclusive range for which the queue head or static sentinel is
+    // suitable. This publication remains the final operation.
+    unsafe { theap_ptr.fill_direct_pages(direct_start, direct_idx, page) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::allocator::init::PAGE_EMPTY;
     use core::mem::MaybeUninit;
 
     #[test]

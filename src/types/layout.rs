@@ -89,8 +89,8 @@ impl Zeroed {
 /// Internal errors when creating allocator layout structures.
 ///
 /// This is intentionally separate from the public safe facade's
-/// `crate::safe::LayoutError`: internal allocation paths need compact enum
-/// reasons, while the safe API reports the rejected size/alignment pair.
+/// `crate::safe::AllocError`: internal allocation paths need compact enum
+/// reasons, while the safe API exposes a single opaque allocation error.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LayoutError {
     SizeOverflow,
@@ -110,25 +110,6 @@ pub(crate) struct LayoutRequest {
 
 impl LayoutRequest {
     #[inline(always)]
-    fn from_parts(
-        requested: RequestedSize,
-        effective: EffectiveSize,
-        alignment: Option<Alignment>,
-        zeroed: Zeroed,
-    ) -> Result<Self, LayoutError> {
-        let padded = RequestedSize::new(effective.get())
-            .checked_padded()
-            .map_err(|_| LayoutError::SizeOverflow)?;
-        Ok(Self {
-            requested,
-            effective,
-            padded,
-            alignment,
-            zeroed,
-        })
-    }
-
-    #[inline(always)]
     pub(crate) fn malloc(size: usize) -> Result<Self, LayoutError> {
         let requested = RequestedSize::new(size);
         // Mimalloc normalizes zero-size C allocation requests to the minimum
@@ -137,7 +118,16 @@ impl LayoutRequest {
         // `PaddedSize`.
         let eff_size = requested.effective_size();
         let effective = unsafe { EffectiveSize::new_unchecked(eff_size) };
-        Self::from_parts(requested, effective, None, Zeroed::No)
+        let padded = RequestedSize::new(effective.get())
+            .checked_padded()
+            .map_err(|_| LayoutError::SizeOverflow)?;
+        Ok(Self {
+            requested,
+            effective,
+            padded,
+            alignment: None,
+            zeroed: Zeroed::No,
+        })
     }
 
     #[inline(always)]
@@ -256,7 +246,6 @@ impl CallocRequest {
         Ok(Self { layout })
     }
 
-    #[cfg(any(test, mi_export_msvc_aliases))]
     pub(crate) fn total(self) -> RequestedSize {
         self.layout.requested()
     }
@@ -288,10 +277,6 @@ impl PreserveBytes {
 }
 
 impl OldAllocation {
-    unsafe fn new(ptr: UserPtr, usable: UsableSize, page: PagePtr) -> Self {
-        Self { ptr, usable, page }
-    }
-
     /// Constructs an old allocation after pointer validation has proven the
     /// user pointer and page belong together.
     ///
@@ -303,7 +288,7 @@ impl OldAllocation {
         usable: UsableSize,
         page: PagePtr,
     ) -> Self {
-        unsafe { Self::new(ptr, usable, page) }
+        Self { ptr, usable, page }
     }
 
     pub(crate) fn ptr(self) -> UserPtr {

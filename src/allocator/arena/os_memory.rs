@@ -96,11 +96,10 @@ pub(super) unsafe fn mi_arena_reserve(
     allow_large: bool,
 ) -> bool {
     let subproc_ptr = subproc;
-    let subproc = subproc.as_ptr();
     let req_size = req_size.get();
     // SAFETY: the live subprocess owns an initialized atomic arena count, and
     // the caller-held reserve lock excludes registry teardown during the load.
-    let arena_count = unsafe { mi_arenas_get_count_typed(subproc_ptr) };
+    let arena_count = unsafe { subproc_ptr.arena_count(core::sync::atomic::Ordering::Relaxed) };
     if arena_count > (MI_MAX_ARENAS - 4) {
         return false;
     }
@@ -153,22 +152,11 @@ pub(super) unsafe fn mi_arena_reserve(
         return false;
     }
 
-    // SAFETY: allocator OS configuration remains initialized while eager-commit
-    // policy snapshots overcommit support.
-    let overcommit = _mi_os_has_overcommit();
     let arena_commit = mi_arena_eager_commit();
-
-    let adjust = overcommit && arena_commit;
     let try_reserve = |reserve_size: usize| {
-        let bytes = crate::types::CommittedBytes::new(reserve_size).get();
-        if adjust {
-            // SAFETY: the live subprocess committed counter is atomic-compatible;
-            // this pre-adjustment prevents double charging eager overcommit.
-            unsafe { (*subproc).stats.committed.adjust_decrease(bytes) };
-        }
         // SAFETY: the reserve lock stabilizes the live subprocess registry and OS
         // callbacks through allocation, registration, and possible rollback.
-        let res = unsafe {
+        unsafe {
             mi_reserve_os_memory_ex2(
                 subproc_ptr,
                 crate::types::ReservedBytes::new(reserve_size),
@@ -176,13 +164,7 @@ pub(super) unsafe fn mi_arena_reserve(
                 crate::types::InitiallyCommitted(arena_commit),
                 crate::types::AllowPinned::new(allow_large),
             )
-        };
-        if res.is_err() && adjust {
-            // SAFETY: failed registration did not consume the pre-adjustment;
-            // restore it through the subprocess's atomic-compatible counter.
-            unsafe { (*subproc).stats.committed.adjust_increase(bytes) };
         }
-        res
     };
 
     let mut res = try_reserve(arena_reserve);
@@ -229,10 +211,34 @@ unsafe fn mi_reserve_os_memory_ex2(
     if size < crate::pal::arena_min_size() || size > mi_size_of_slices(mi_arena_max_slice_count()) {
         return Err(crate::AllocError);
     }
-    let alloc = unsafe { _mi_os_alloc_aligned(size, MI_ARENA_SLICE_ALIGN, commit, allow_large) }
-        .ok_or(crate::AllocError)?;
+    let effective_commit = commit
+        || !crate::pal::can_decommit()
+        || !crate::allocator::os::_mi_os_has_virtual_reserve();
+    let adjust = _mi_os_has_overcommit() && effective_commit;
+    if adjust {
+        // Pre-adjust before `_mi_os_alloc_aligned` so its initial commit charge
+        // does not spike `committed.peak` on overcommit OSes; slices are charged
+        // on first use in `mi_arena_try_alloc_at`.
+        unsafe { (*subproc).stats.committed.adjust_decrease(size) };
+    }
+    let Some(alloc) =
+        (unsafe { _mi_os_alloc_aligned(size, MI_ARENA_SLICE_ALIGN, commit, allow_large) })
+    else {
+        if adjust {
+            unsafe { (*subproc).stats.committed.adjust_increase(size) };
+        }
+        return Err(crate::AllocError);
+    };
     let start = alloc.as_ptr();
     let memid = alloc.memid;
+    // Pinned (huge-page) arenas are not charged slice-by-slice on first use in
+    // `mi_arena_try_alloc_at`, so restore the pre-adjustment when pinned or uncommitted.
+    let deferred_overcommit = if adjust && (memid.is_pinned() || !memid.initially_committed()) {
+        unsafe { (*subproc).stats.committed.adjust_increase(size) };
+        false
+    } else {
+        adjust
+    };
 
     // SAFETY: the fresh OS allocation and MemId describe the exact live backing;
     // the subprocess registry remains valid for registration.
@@ -257,9 +263,8 @@ unsafe fn mi_reserve_os_memory_ex2(
         Ok(())
     } else {
         // SAFETY: registration failed without taking ownership; the live OS
-        // allocation is released using its exact size, actual MemId initial
-        // commit charge (`memid.initially_committed`, which is true on
-        // overcommit backends even when `commit` was false), and MemId.
+        // allocation is released using its exact size and actual MemId initial
+        // commit charge, and any overcommit pre-adjustment is restored.
         unsafe {
             _mi_os_free_ex(
                 start,
@@ -267,7 +272,10 @@ unsafe fn mi_reserve_os_memory_ex2(
                 memid.initially_committed(),
                 memid,
                 ptr::null_mut(),
-            )
+            );
+            if deferred_overcommit {
+                (*subproc).stats.committed.adjust_increase(size);
+            }
         };
         crate::allocator::options::_mi_verbose_message(format_args!(
             "failed to reserve {} KiB memory\n",

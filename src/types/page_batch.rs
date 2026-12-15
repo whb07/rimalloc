@@ -35,58 +35,11 @@ pub(crate) struct RemoteFreeBatch(BatchCore);
 #[must_use = "local free batches must be returned to page availability"]
 pub(crate) struct LocalFreeBatch(BatchCore);
 
-impl BatchCore {
-    #[inline(always)]
-    fn page(&self) -> PagePtr {
-        self.page
-    }
-
-    #[inline(always)]
-    fn head(&self) -> BlockPtr {
-        self.head
-    }
-
-    #[inline(always)]
-    fn tail(&self) -> BlockPtr {
-        self.tail
-    }
-
-    #[inline(always)]
-    fn len(&self) -> BatchLen {
-        self.len
-    }
-}
-
-macro_rules! impl_batch_accessors {
-    ($batch:ident) => {
-        impl $batch {
-            #[inline(always)]
-            pub(crate) fn page(&self) -> PagePtr {
-                self.0.page()
-            }
-
-            #[inline(always)]
-            pub(crate) fn head(&self) -> BlockPtr {
-                self.0.head()
-            }
-
-            #[inline(always)]
-            pub(crate) fn tail(&self) -> BlockPtr {
-                self.0.tail()
-            }
-        }
-    };
-}
-
-impl_batch_accessors!(RemoteFreeBatch);
-impl_batch_accessors!(LocalFreeBatch);
-
-impl RemoteFreeBatch {
-    #[inline(always)]
-    pub(crate) fn len(&self) -> BatchLen {
-        self.0.len()
-    }
-}
+const VALIDATE_BATCH_BLOCKS: bool = cfg!(any(
+    debug_assertions,
+    feature = "secure",
+    feature = "bench-diagnostics"
+));
 
 #[inline]
 unsafe fn classify_foreign_link(page: PagePtr, block: BlockPtr) -> BatchValidationError {
@@ -112,12 +65,9 @@ unsafe fn scan_detached_chain_impl<const VALIDATE_BLOCKS: bool>(
     }
 
     let validated_range = if VALIDATE_BLOCKS {
-        // SAFETY: the caller supplies initialized, stable page geometry for
-        // the duration of this uniquely detached chain scan.
-        let block_size = unsafe { page.block_size() };
-        // SAFETY: the same caller contract keeps the page geometry and block
-        // backing live and stable for pointers derived during the scan.
-        let Some(layout) = (unsafe { PageBlockLayout::from_page(page, block_size) }) else {
+        // SAFETY: the caller supplies initialized, stable page geometry and
+        // block backing for the duration of this uniquely detached chain scan.
+        let Some(layout) = (unsafe { PageBlockLayout::from_current_page(page) }) else {
             return Err(unsafe { classify_foreign_link(page, head) });
         };
         let Some(range) = layout.nonempty_range(0, capacity.as_usize()) else {
@@ -163,6 +113,7 @@ unsafe fn scan_detached_chain_impl<const VALIDATE_BLOCKS: bool>(
 /// `page` must identify live page metadata and `head` must identify readable
 /// block-link storage. The chain must be uniquely detached for the duration of
 /// the scan.
+#[cfg(test)]
 #[inline]
 unsafe fn scan_detached_chain(
     page: PagePtr,
@@ -179,6 +130,7 @@ unsafe fn scan_detached_chain(
 /// Every block in the uniquely detached chain must belong to `page`, use its
 /// encoded-link domain, and remain readable for the scan. `capacity` must be
 /// the live page capacity.
+#[cfg(test)]
 #[inline]
 unsafe fn scan_trusted_detached_chain(
     page: PagePtr,
@@ -200,14 +152,8 @@ impl RemoteFreeBatch {
     ) -> Result<Self, BatchValidationError> {
         #[cfg(feature = "bench-diagnostics")]
         crate::allocator::bench_diagnostics::remote_list_detached();
-        let core = match if cfg!(any(
-            debug_assertions,
-            feature = "secure",
-            feature = "bench-diagnostics"
-        )) {
-            unsafe { scan_detached_chain(page, head, capacity) }
-        } else {
-            unsafe { scan_trusted_detached_chain(page, head, capacity) }
+        let core = match unsafe {
+            scan_detached_chain_impl::<VALIDATE_BATCH_BLOCKS>(page, head, capacity)
         } {
             Ok(core) => core,
             Err(error) => {
@@ -217,10 +163,10 @@ impl RemoteFreeBatch {
             }
         };
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::remote_list_scanned(core.len().get() as usize);
-        if core.len().get() > used.get() {
+        crate::allocator::bench_diagnostics::remote_list_scanned(core.len.get() as usize);
+        if core.len.get() > used.get() {
             let error = BatchValidationError::ExceedsUsed {
-                len: core.len(),
+                len: core.len,
                 used,
             };
             #[cfg(feature = "bench-diagnostics")]
@@ -239,14 +185,14 @@ impl RemoteFreeBatch {
         current: LocalFreeList,
     ) {
         let owner = owner.page();
-        crate::internal::mi_debug_assert!(owner == self.page());
-        unsafe { self.tail().set_next(owner, current.head()) };
+        crate::internal::mi_debug_assert!(owner == self.0.page);
+        unsafe { self.0.tail.set_next(owner, current.head()) };
         unsafe {
-            owner.set_local_free(LocalFreeList::from_head(self.head()));
+            owner.set_local_free(LocalFreeList::from_head(self.0.head));
             let used = owner.used();
-            crate::internal::mi_debug_assert!(used.get() >= self.len().get());
+            crate::internal::mi_debug_assert!(used.get() >= self.0.len.get());
             owner.set_used(UsedBlockCount::new(
-                used.get().wrapping_sub(self.len().get()),
+                used.get().wrapping_sub(self.0.len.get()),
             ));
         }
     }
@@ -262,9 +208,9 @@ impl LocalFreeBatch {
         available: AvailableFreeList,
     ) -> AvailableFreeList {
         let owner = owner.page();
-        crate::internal::mi_debug_assert!(owner == self.page());
-        unsafe { self.tail().set_next(owner, available.head()) };
-        AvailableFreeList::from_head(self.head())
+        crate::internal::mi_debug_assert!(owner == self.0.page);
+        unsafe { self.0.tail.set_next(owner, available.head()) };
+        AvailableFreeList::from_head(self.0.head)
     }
 }
 
@@ -282,17 +228,9 @@ pub(crate) unsafe fn detach_local_free_batch<O: PageFreeListOwner>(
         return Ok(None);
     };
     let capacity = unsafe { page.capacity() };
-    let core = if cfg!(any(
-        debug_assertions,
-        feature = "secure",
-        feature = "bench-diagnostics"
-    )) {
-        unsafe { scan_detached_chain(page, head, capacity) }?
-    } else {
-        unsafe { scan_trusted_detached_chain(page, head, capacity) }?
-    };
+    let core = unsafe { scan_detached_chain_impl::<VALIDATE_BATCH_BLOCKS>(page, head, capacity) }?;
     #[cfg(feature = "bench-diagnostics")]
-    crate::allocator::bench_diagnostics::local_tail_scan(core.len().get() as usize);
+    crate::allocator::bench_diagnostics::local_tail_scan(core.len.get() as usize);
     unsafe { page.set_local_free(LocalFreeList::empty()) };
     Ok(Some(LocalFreeBatch(core)))
 }

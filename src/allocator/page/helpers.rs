@@ -5,9 +5,10 @@ use core::mem::size_of;
 use core::ptr;
 
 use crate::allocator::arena::MI_ARENA_SLICE_ALIGN;
-use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_wsize_from_size, MI_GUARDED};
+use crate::internal::{_mi_align_up, _mi_wsize_from_size, MI_GUARDED};
 use crate::types::{
     Block, HeapMeta, MI_LARGE_MAX_OBJ_SIZE, MI_PAGES_DIRECT, Page, PageQueue, ThreadHeap,
+    ptr_align_down,
 };
 use crate::types::{
     BlockSize, BlockTag, DirectBin, PaddedSize, PageFlags, PageOwnerId, PagePtr, PageQueuePtr,
@@ -35,12 +36,11 @@ pub(crate) const fn mi_page_info_size() -> usize {
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-unsafe fn mi_page_xthread_id(page: *const Page) -> usize {
+pub(super) unsafe fn mi_page_xthread_id(page: *const Page) -> PageThreadId {
     unsafe {
         PagePtr::new_unchecked(page.cast_mut())
             .thread_id_cell()
             .load()
-            .raw()
     }
 }
 
@@ -48,7 +48,7 @@ unsafe fn mi_page_xthread_id(page: *const Page) -> usize {
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
 pub(super) unsafe fn mi_page_flags(page: *const Page) -> PageFlags {
-    PageThreadId::new(unsafe { mi_page_xthread_id(page) }).flags()
+    unsafe { mi_page_xthread_id(page) }.flags()
 }
 
 /// # Safety
@@ -62,7 +62,7 @@ pub(crate) unsafe fn mi_page_has_interior_pointers(page: *const Page) -> bool {
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
 pub(crate) unsafe fn mi_page_is_abandoned_mapped(page: *const Page) -> bool {
-    PageThreadId::new(unsafe { mi_page_xthread_id(page) }).is_abandoned_mapped()
+    unsafe { mi_page_xthread_id(page) }.is_abandoned_mapped()
 }
 
 /// # Safety
@@ -145,7 +145,7 @@ pub(crate) unsafe fn mi_page_meta_is_separated(page: *const Page) -> bool {
     unsafe {
         mi_page_is_in_arena(page)
             && page.cast_mut().cast::<c_void>()
-                != _mi_align_down_ptr((*page).start.cast(), MI_ARENA_SLICE_ALIGN)
+                != ptr_align_down((*page).start, MI_ARENA_SLICE_ALIGN)
     }
 }
 
@@ -155,7 +155,7 @@ pub(crate) unsafe fn mi_page_meta_is_separated(page: *const Page) -> bool {
 pub(crate) unsafe fn mi_page_slice_start(page: *const Page) -> *mut u8 {
     unsafe {
         if mi_page_meta_is_separated(page) {
-            _mi_align_down_ptr((*page).start.cast(), MI_ARENA_SLICE_ALIGN).cast::<u8>()
+            ptr_align_down((*page).start, MI_ARENA_SLICE_ALIGN).cast::<u8>()
         } else {
             page.cast_mut().cast::<u8>()
         }

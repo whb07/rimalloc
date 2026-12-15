@@ -1,8 +1,8 @@
 //! Arena metadata layout, registration, initialization, and teardown.
 //!
 //! This module owns construction and destruction of the arena metadata graph:
-//! slice bitmaps, per-heap page tables, registry publication, and optional
-//! separated page metadata. Allocation policy and raw compatibility entrypoints
+//! slice bitmaps, per-heap page tables, registry publication, and separated
+//! page metadata. Allocation policy and raw compatibility entrypoints
 //! remain in the parent module.
 
 use super::*;
@@ -183,7 +183,7 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
     let subproc = subproc.as_ptr();
     // SAFETY: exclusive teardown keeps the live subproc's initialized arena
     // count stable while the registry bound is copied.
-    let arena_count = unsafe { mi_arenas_get_count_typed(subproc_ptr) };
+    let arena_count = unsafe { subproc_ptr.arena_count(core::sync::atomic::Ordering::Relaxed) };
     for i in 0..arena_count {
         let Some(arena_idx) = ArenaIndex::from_usize(i) else {
             crate::internal::mi_assert_internal!(false);
@@ -237,16 +237,39 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
 /// to that subproc; its index and subproc fields are exclusively writable until
 /// successful publication. Concurrent registry growth must use this same atomic
 /// protocol, and arena destruction is excluded for the operation.
-unsafe fn mi_arenas_add(subproc: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
-    let subproc = subproc.as_ptr();
+unsafe fn mi_arenas_add(subproc_ptr: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
+    let subproc = subproc_ptr.as_ptr();
     let arena = arena_ptr.as_ptr();
     // SAFETY: the caller keeps the unpublished arena live with an initialized
     // non-zero stable slice count.
     crate::internal::mi_assert_internal!(unsafe { arena_ptr.slice_count() }.get() > 0);
 
+    let try_publish_slot = |arena_idx: ArenaIndex| -> bool {
+        // SAFETY: before publication the caller exclusively owns this arena's
+        // index field; release CAS publishes the fully initialized arena once,
+        // and the published arena retains a live subproc pointer for the atomic count.
+        unsafe {
+            arena_ptr.set_index(arena_idx);
+            if Subproc::arena_slot(subproc, arena_idx)
+                .compare_exchange(
+                    ptr::null_mut(),
+                    arena,
+                    core::sync::atomic::Ordering::Release,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                (*(*arena).subproc).stats.arena_count.increase(1);
+                true
+            } else {
+                false
+            }
+        }
+    };
+
     // SAFETY: the live subproc registry and atomic count remain initialized;
     // concurrent growth follows the same atomic protocol.
-    let mut count = unsafe { mi_arenas_get_count_typed(SubprocPtr::new_unchecked(subproc)) };
+    let mut count = unsafe { subproc_ptr.arena_count(core::sync::atomic::Ordering::Relaxed) };
     for i in 0..count {
         let Some(arena_idx) = ArenaIndex::from_usize(i) else {
             crate::internal::mi_assert_internal!(false);
@@ -254,27 +277,9 @@ unsafe fn mi_arenas_add(subproc: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
         };
         // SAFETY: the checked index is within the acquired count snapshot and
         // the caller excludes registry destruction.
-        if unsafe { Subproc::arena_at(subproc, arena_idx) }.is_null() {
-            // SAFETY: before publication the caller exclusively owns this
-            // arena's index field and supplies the checked candidate index.
-            unsafe { arena_ptr.set_index(arena_idx) };
-            // SAFETY: this initialized registry cell belongs to the live
-            // subproc; release CAS publishes the fully initialized arena once.
-            if unsafe {
-                Subproc::arena_slot(subproc, arena_idx).compare_exchange(
-                    ptr::null_mut(),
-                    arena,
-                    core::sync::atomic::Ordering::Release,
-                    core::sync::atomic::Ordering::Relaxed,
-                )
-            }
-            .is_ok()
-            {
-                // SAFETY: the published arena retains a live initialized
-                // subproc pointer whose atomic counter tracks registered arenas.
-                unsafe { (*(*arena).subproc).stats.arena_count.increase(1) };
-                return true;
-            }
+        if unsafe { Subproc::arena_at(subproc, arena_idx) }.is_null() && try_publish_slot(arena_idx)
+        {
+            return true;
         }
     }
 
@@ -295,25 +300,7 @@ unsafe fn mi_arenas_add(subproc: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
                     crate::internal::mi_assert_internal!(false);
                     continue;
                 };
-                // SAFETY: the reserved count value produced a checked index, and
-                // the unpublished arena index field remains exclusively writable.
-                unsafe { arena_ptr.set_index(arena_idx) };
-                // SAFETY: the reserved initialized registry cell belongs to this
-                // live subproc; release CAS publishes the initialized arena once.
-                if unsafe {
-                    Subproc::arena_slot(subproc, arena_idx).compare_exchange(
-                        ptr::null_mut(),
-                        arena,
-                        core::sync::atomic::Ordering::Release,
-                        core::sync::atomic::Ordering::Relaxed,
-                    )
-                }
-                .is_ok()
-                {
-                    // SAFETY: the published arena retains a live initialized
-                    // subproc pointer whose atomic-compatible counter field accepts
-                    // this concurrent registration increment.
-                    unsafe { (*(*arena).subproc).stats.arena_count.increase(1) };
+                if try_publish_slot(arena_idx) {
                     return true;
                 }
             }
@@ -385,6 +372,8 @@ pub(super) unsafe fn mi_arena_initialize(
     }
 
     let arena = start.cast::<Arena>();
+    let mut committed_meta = 0usize;
+    let mut decommitted_guard = 0usize;
     if !memid.initially_committed() {
         let mut commit_size = mi_size_of_slices(info_slices);
         if !memid.is_pinned() {
@@ -397,18 +386,20 @@ pub(super) unsafe fn mi_arena_initialize(
             ));
             return ptr::null_mut();
         }
-    } else if !memid.is_pinned() {
+        committed_meta = commit_size;
+    } else if !memid.is_pinned() && secure_guard_size > 0 {
         // SAFETY: the committed unpinned backing covers all metadata slices;
-        // their one-past address is valid for installing the configured guard.
-        unsafe {
-            crate::allocator::os::_mi_os_secure_guard_page_set_before(
-                arena
-                    .cast::<u8>()
-                    .add(mi_size_of_slices(info_slices))
-                    .cast::<c_void>(),
-                memid,
-            )
+        // decommit the trailing guard page of the metadata prefix.
+        let guard_addr = unsafe {
+            arena
+                .cast::<u8>()
+                .add(mi_size_of_slices(info_slices) - secure_guard_size)
+                .cast::<c_void>()
         };
+        if unsafe { crate::allocator::os::_mi_os_decommit_effective(guard_addr, secure_guard_size) }
+        {
+            decommitted_guard = secure_guard_size;
+        }
     }
     if !memid.initially_zero() {
         // SAFETY: metadata commitment succeeded and the caller's writable
@@ -479,10 +470,23 @@ pub(super) unsafe fn mi_arena_initialize(
             .init_set_range(0, unsafe { (*arena).slice_count });
     }
 
-    // SAFETY: every prefix field, bitmap, optional page table, and backing-state
+    // SAFETY: every prefix field, bitmap, page table, and backing-state
     // bit is initialized; the caller keeps subproc/output storage live while
     // mi_arenas_add performs the one release publication or rollback.
     if !unsafe { mi_arenas_add(subproc, ArenaPtr::new_unchecked(arena)) } {
+        // Reconcile metadata commit / guard-page decommit charges before caller
+        // releases the backing with its original `memid.initially_committed()`.
+        unsafe {
+            if committed_meta > 0 {
+                (*subproc_raw).stats.committed.decrease(committed_meta);
+            }
+            if decommitted_guard > 0 {
+                (*subproc_raw)
+                    .stats
+                    .committed
+                    .adjust_increase(decommitted_guard);
+            }
+        }
         return ptr::null_mut();
     }
     arena

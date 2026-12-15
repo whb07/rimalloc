@@ -184,16 +184,6 @@ impl QueuedPage<NormalQueue> {
         }
     }
 
-    /// # Safety
-    /// `page` must have just been linked into `queue` by the caller.
-    #[inline(always)]
-    pub(crate) unsafe fn from_enqueued(
-        page: crate::types::ActivePage,
-        queue: NormalPageQueue,
-    ) -> Self {
-        unsafe { Self::new_unchecked(page, queue) }
-    }
-
     #[inline(always)]
     /// # Safety
     /// `self` must remain linked in its live normal queue and `to` must be the

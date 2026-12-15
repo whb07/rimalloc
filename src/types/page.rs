@@ -139,44 +139,17 @@ impl PageThreadId {
     }
 
     #[inline(always)]
-    pub(crate) fn xor_current(self, current: ThreadId) -> XThreadDelta {
-        XThreadDelta(current.get() ^ self.0)
-    }
-
-    #[inline(always)]
     pub(crate) fn classify_free_path(self, current: ThreadId) -> FreePathKind {
-        let delta = self.xor_current(current);
-        if delta.is_local_fast() {
+        let delta = current.get() ^ self.0;
+        if delta == 0 {
             FreePathKind::LocalFast
-        } else if delta.needs_local_slow() {
+        } else if delta <= MI_PAGE_FLAG_MASK {
             FreePathKind::LocalSlowFlags
-        } else if delta.is_remote_plain() {
+        } else if (delta & MI_PAGE_FLAG_MASK) == 0 {
             FreePathKind::RemotePlain
         } else {
             FreePathKind::RemoteSlowFlags
         }
-    }
-}
-
-/// Represents the XOR between the current thread ID and the page's tagged thread ID.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct XThreadDelta(usize);
-
-impl XThreadDelta {
-    #[inline(always)]
-    pub(crate) fn is_local_fast(self) -> bool {
-        self.0 == 0
-    }
-
-    #[inline(always)]
-    pub(crate) fn needs_local_slow(self) -> bool {
-        self.0 <= MI_PAGE_FLAG_MASK
-    }
-
-    #[inline(always)]
-    pub(crate) fn is_remote_plain(self) -> bool {
-        (self.0 & MI_PAGE_FLAG_MASK) == 0
     }
 }
 
@@ -199,7 +172,7 @@ pub(crate) struct PageMapLocation {
 impl PageMapLocation {
     #[inline(always)]
     pub(crate) fn from_ptr(ptr: *const c_void) -> Option<Self> {
-        let addr = super::ptr::ptr_exposed_addr(ptr);
+        let addr = ptr.addr();
         if crate::pal::HAS_ADDRESS_BASE {
             Self::from_based_addr(addr, crate::pal::address_base(), crate::pal::address_span())
         } else {

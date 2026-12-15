@@ -18,10 +18,10 @@ mod bfield;
 mod chunkmap;
 
 use bfield::{
-    ChunkSlices, ClearOutcome, CycleBits, FieldMasks, SetBits, atomic_clear_bit, atomic_clear_mask,
-    atomic_clear_once_set, atomic_is_set, atomic_matches_bit, atomic_matches_mask,
-    atomic_popcount_mask, atomic_set_all, atomic_set_bit, atomic_set_mask, atomic_try_clear_all,
-    atomic_try_clear_mask, atomic_try_clear_mask_of, field_mask, highest_bit, least_bit,
+    ChunkSlices, ClearOutcome, CycleBits, FieldMasks, SetBits, atomic_clear_mask,
+    atomic_clear_once_set, atomic_is_set, atomic_matches_mask, atomic_popcount_mask,
+    atomic_set_all, atomic_set_mask, atomic_try_clear_all, atomic_try_clear_mask,
+    atomic_try_clear_mask_of, field_mask, highest_bit, least_bit,
 };
 use chunkmap::ChunkBin;
 
@@ -345,7 +345,7 @@ enum TryClear {
 }
 
 enum ChunkFindClear {
-    Found(usize),
+    Found { cidx: usize, rolled_back: bool },
     NotFound { rolled_back: bool },
 }
 
@@ -353,7 +353,10 @@ impl BitChunk {
     #[inline]
     fn set_bit(&self, cidx: usize) -> bool {
         crate::internal::mi_debug_assert!(cidx < BCHUNK_BITS);
-        atomic_set_bit(&self.bfields[cidx / BFIELD_BITS], cidx % BFIELD_BITS)
+        atomic_set_mask(
+            &self.bfields[cidx / BFIELD_BITS],
+            1usize << (cidx % BFIELD_BITS),
+        )
     }
 
     #[inline]
@@ -399,7 +402,10 @@ impl BitChunk {
     #[inline]
     fn clear_bit(&self, cidx: usize) -> ClearOutcome {
         crate::internal::mi_debug_assert!(cidx < BCHUNK_BITS);
-        atomic_clear_bit(&self.bfields[cidx / BFIELD_BITS], cidx % BFIELD_BITS)
+        atomic_clear_mask(
+            &self.bfields[cidx / BFIELD_BITS],
+            1usize << (cidx % BFIELD_BITS),
+        )
     }
 
     #[inline(never)]
@@ -450,7 +456,7 @@ impl BitChunk {
         let field = cidx / BFIELD_BITS;
         let idx = cidx % BFIELD_BITS;
         if n == 1 {
-            atomic_matches_bit(&self.bfields[field], idx, expected_set)
+            atomic_is_set(&self.bfields[field], idx) == expected_set
         } else if idx + n <= BFIELD_BITS {
             atomic_matches_mask(&self.bfields[field], field_mask(n, idx), expected_set)
         } else {
@@ -584,7 +590,7 @@ impl BitChunk {
                     if atomic_try_clear_mask_of(&self.bfields[i], bmask, word0).is_some() {
                         let cidx = (i * BFIELD_BITS) + idx;
                         crate::internal::mi_debug_assert!(cidx + n <= BCHUNK_BITS);
-                        return ChunkFindClear::Found(cidx);
+                        return ChunkFindClear::Found { cidx, rolled_back };
                     }
                     word0 = self.bfields[i].load(Ordering::Acquire);
                     word = word0;
@@ -603,7 +609,7 @@ impl BitChunk {
                         match self.try_clear_up_to_field(cidx, n) {
                             TryClear::Cleared(_) => {
                                 crate::internal::mi_debug_assert!(cidx + n <= BCHUNK_BITS);
-                                return ChunkFindClear::Found(cidx);
+                                return ChunkFindClear::Found { cidx, rolled_back };
                             }
                             TryClear::RolledBack => rolled_back = true,
                             TryClear::Contended => {}
@@ -653,7 +659,7 @@ impl BitChunk {
                 match self.try_clear_range(cidx, n) {
                     TryClear::Cleared(_) => {
                         crate::internal::mi_debug_assert!(cidx + n <= BCHUNK_BITS);
-                        return ChunkFindClear::Found(cidx);
+                        return ChunkFindClear::Found { cidx, rolled_back };
                     }
                     TryClear::RolledBack => rolled_back = true,
                     TryClear::Contended => {}
@@ -958,28 +964,17 @@ impl BitmapRef<'_> {
         ControlFlow::Continue(())
     }
 
-    #[inline]
-    fn for_each_nonempty_field(
-        &self,
-        mut f: impl FnMut(usize, &AtomicUsize) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
-        self.for_each_nonempty_chunk(|chunk_idx, chunk| {
-            for (j, field) in chunk.bfields.iter().enumerate() {
-                let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
-                f(base_idx, field)?;
-            }
-            ControlFlow::Continue(())
-        })
-    }
-
     /// Visits every currently set bit index in ascending order.
     pub(crate) fn for_each_set(
         &self,
         mut visit: impl FnMut(usize) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.for_each_nonempty_field(|base_idx, field| {
-            for bidx in SetBits::new(field.load(Ordering::Relaxed)) {
-                visit(base_idx + bidx)?;
+        self.for_each_nonempty_chunk(|chunk_idx, chunk| {
+            for (j, field) in chunk.bfields.iter().enumerate() {
+                let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
+                for bidx in SetBits::new(field.load(Ordering::Relaxed)) {
+                    visit(base_idx + bidx)?;
+                }
             }
             ControlFlow::Continue(())
         })
@@ -997,7 +992,7 @@ impl BitmapRef<'_> {
                     continue;
                 }
                 let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
-                let mut b = field.swap(0, Ordering::Relaxed);
+                let mut b = field.swap(0, Ordering::AcqRel);
                 let mut rngcount = 0usize;
                 let bpopcount = b.count_ones() as usize;
                 while let Some(bidx) = least_bit(b) {
@@ -1010,7 +1005,8 @@ impl BitmapRef<'_> {
                     b &= !field_mask(rng, bidx);
                     if visit(idx, rng).is_break() {
                         if b != 0 {
-                            field.fetch_or(b, Ordering::Relaxed);
+                            field.fetch_or(b, Ordering::AcqRel);
+                            self.mark_chunk_nonempty(chunk_idx);
                         }
                         return ControlFlow::Break(());
                     }
@@ -1040,7 +1036,7 @@ impl BitmapRef<'_> {
                     continue;
                 }
                 let base_idx = (chunk_idx * BCHUNK_BITS) + (j * BFIELD_BITS);
-                let b = field.swap(0, Ordering::Relaxed);
+                let b = field.swap(0, Ordering::AcqRel);
                 if b == 0 {
                     continue;
                 }
@@ -1057,7 +1053,10 @@ impl BitmapRef<'_> {
                             crate::internal::mi_debug_assert!((notyet_visited & skipped) == 0);
                             let restore = notyet_visited | skipped;
                             if restore != 0 {
-                                field.fetch_or(restore, Ordering::Relaxed);
+                                field.fetch_or(restore, Ordering::AcqRel);
+                            }
+                            if restore != 0 || any_skipped {
+                                self.mark_chunk_nonempty(chunk_idx);
                             }
                             return ControlFlow::Break(());
                         }
@@ -1071,10 +1070,12 @@ impl BitmapRef<'_> {
                 }
                 if skipped != 0 {
                     any_skipped = true;
-                    field.fetch_or(skipped, Ordering::Relaxed);
+                    field.fetch_or(skipped, Ordering::AcqRel);
                 }
             }
-            if !any_skipped {
+            if any_skipped {
+                self.mark_chunk_nonempty(chunk_idx);
+            } else {
                 self.try_mark_chunk_empty(chunk_idx);
             }
             ControlFlow::Continue(())
@@ -1186,7 +1187,10 @@ impl BinnedBitmapRef<'_> {
                     continue;
                 }
                 match on_find(&self.base.chunks[chunk_idx], n) {
-                    ChunkFindClear::Found(cidx) => {
+                    ChunkFindClear::Found { cidx, rolled_back } => {
+                        if rolled_back {
+                            self.mark_chunk_nonempty(chunk_idx, false);
+                        }
                         if cidx == 0 && ibin.is_none() {
                             let valid_bits = self.bit_count.load(Ordering::Relaxed);
                             if valid_bits == 0 || (chunk_idx + 1) * BCHUNK_BITS <= valid_bits {
@@ -1343,13 +1347,19 @@ impl BinnedBitmapRef<'_> {
             1 => self.try_find_and_clear_in_chunks(tseq, 1, |c, _| {
                 c.try_find_and_clear_one().map_or(
                     ChunkFindClear::NotFound { rolled_back: false },
-                    ChunkFindClear::Found,
+                    |cidx| ChunkFindClear::Found {
+                        cidx,
+                        rolled_back: false,
+                    },
                 )
             }),
             8 => self.try_find_and_clear_in_chunks(tseq, 8, |c, _| {
                 c.try_find_and_clear_8().map_or(
                     ChunkFindClear::NotFound { rolled_back: false },
-                    ChunkFindClear::Found,
+                    |cidx| ChunkFindClear::Found {
+                        cidx,
+                        rolled_back: false,
+                    },
                 )
             }),
             n if n <= BFIELD_BITS => {
@@ -1642,6 +1652,264 @@ mod tests {
                 !bitmap.chunkmap.all_in_state(0, 1, true),
                 "draining chunk 0 empty (min_slices={min_slices}) must clear chunkmap bit"
             );
+        }
+    }
+
+    /// Property test: randomized `set_range`, `clear_range`, `drain_set_ranges`, and
+    /// `drain_aligned_ranges` (including arbitrary early `Break(())` stops) must stay
+    /// bit-for-bit identical to a reference model and keep `chunkmap` exact.
+    #[test]
+    fn prop_drain_ranges_preserve_chunkmap_and_exact_bit_model() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let seeds = if cfg!(miri) { 2 } else { 24 };
+        let steps = if cfg!(miri) { 12 } else { 48 };
+        for seed in 0..seeds {
+            let mut rng = StdRng::seed_from_u64(0xD8A1_0001 ^ seed);
+            let chunk_count = rng.gen_range(1..=3usize);
+            let total_bits = chunk_count * BCHUNK_BITS;
+
+            let storage = TestBitmap::<3>::zeroed();
+            let bitmap = storage.init(total_bits);
+            let mut model = std::vec![false; total_bits];
+
+            for _ in 0..steps {
+                match rng.gen_range(0..4) {
+                    0 => {
+                        let start = rng.gen_range(0..total_bits);
+                        let max_len = (total_bits - start).min(80);
+                        let len = rng.gen_range(1..=max_len);
+                        bitmap.set_range(start, len);
+                        for slot in &mut model[start..start + len] {
+                            *slot = true;
+                        }
+                    }
+                    1 => {
+                        let start = rng.gen_range(0..total_bits);
+                        let max_len = (total_bits - start).min(80);
+                        let len = rng.gen_range(1..=max_len);
+                        bitmap.clear_range(start, len);
+                        for slot in &mut model[start..start + len] {
+                            *slot = false;
+                        }
+                    }
+                    2 => {
+                        let break_after = if rng.gen_bool(0.5) {
+                            Some(rng.gen_range(0..=4usize))
+                        } else {
+                            None
+                        };
+                        let mut seen = 0usize;
+                        let _ = bitmap.drain_set_ranges(|idx, len| {
+                            assert!(len > 0);
+                            for (off, slot) in model[idx..idx + len].iter_mut().enumerate() {
+                                assert!(*slot, "drained clear bit {}", idx + off);
+                                *slot = false;
+                            }
+                            seen += 1;
+                            if break_after.is_some_and(|limit| seen > limit) {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        });
+                    }
+                    _ => {
+                        let min_slices = [1usize, 2, 4, 8, 16][rng.gen_range(0..5)];
+                        let break_after = if rng.gen_bool(0.5) {
+                            Some(rng.gen_range(0..=4usize))
+                        } else {
+                            None
+                        };
+                        let mut seen = 0usize;
+                        let _ = bitmap.drain_aligned_ranges(min_slices, |idx, len| {
+                            assert!(len >= min_slices);
+                            for (off, slot) in model[idx..idx + len].iter_mut().enumerate() {
+                                assert!(*slot, "drained clear bit {}", idx + off);
+                                *slot = false;
+                            }
+                            seen += 1;
+                            if break_after.is_some_and(|limit| seen > limit) {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        });
+                    }
+                }
+
+                for (c, chunk_model) in model.chunks(BCHUNK_BITS).enumerate() {
+                    let has_set = chunk_model.iter().any(|&b| b);
+                    let chunkmap_bit = storage.chunkmap().all_in_state(c, 1, true);
+                    if has_set {
+                        assert!(
+                            chunkmap_bit,
+                            "seed={seed}: chunk {c} has set bits after drain but chunkmap bit is clear"
+                        );
+                    }
+                    for (off, &expected) in chunk_model.iter().enumerate() {
+                        assert_eq!(bitmap.is_set(c * BCHUNK_BITS + off), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Property test: `BinnedBitmap` randomized `set_range`, `try_clear_in_chunk`, and
+    /// `try_find_and_clear` across single-word, cross-word, and multi-chunk widths must
+    /// keep `chunkmap` synchronized with every chunk and match the reference model.
+    #[test]
+    fn prop_bbitmap_try_find_and_clear_keeps_chunkmap_consistent() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let seeds = if cfg!(miri) { 2 } else { 24 };
+        let steps = if cfg!(miri) { 16 } else { 64 };
+        for seed in 0..seeds {
+            let mut rng = StdRng::seed_from_u64(0xBB17_0001 ^ seed);
+            let chunk_count = rng.gen_range(1..=3usize);
+            let total_bits = chunk_count * BCHUNK_BITS;
+
+            let storage = TestBinnedBitmap::<3>::zeroed();
+            let bbitmap = storage.init(total_bits);
+            let mut model = std::vec![false; total_bits];
+
+            for _ in 0..steps {
+                match rng.gen_range(0..4) {
+                    0 => {
+                        let start = rng.gen_range(0..total_bits);
+                        let max_len = (total_bits - start).min(BCHUNK_BITS);
+                        let len = rng.gen_range(1..=max_len);
+                        bbitmap.set_range(start, len);
+                        for slot in &mut model[start..start + len] {
+                            *slot = true;
+                        }
+                    }
+                    1 => {
+                        let chunk = rng.gen_range(0..chunk_count);
+                        let off = rng.gen_range(0..BCHUNK_BITS);
+                        let max_len = (BCHUNK_BITS - off).min(72);
+                        let len = rng.gen_range(1..=max_len);
+                        let idx = chunk * BCHUNK_BITS + off;
+                        let expect_ok = model[idx..idx + len].iter().all(|&b| b);
+                        let ok = bbitmap.try_clear_in_chunk(idx, len);
+                        assert_eq!(ok, expect_ok);
+                        if ok {
+                            for slot in &mut model[idx..idx + len] {
+                                *slot = false;
+                            }
+                        }
+                    }
+                    _ => {
+                        let width = match rng.gen_range(0..5) {
+                            0 => 1,
+                            1 => 8,
+                            2 => rng.gen_range(2..=BFIELD_BITS),
+                            3 => rng.gen_range(BFIELD_BITS + 1..=BCHUNK_BITS),
+                            _ => rng.gen_range(1..=total_bits.min(BCHUNK_BITS + 64)),
+                        };
+                        let tseq = rng.gen_range(0..total_bits);
+                        if let Some(idx) = bbitmap.try_find_and_clear(tseq, width) {
+                            assert!(idx + width <= total_bits);
+                            for slot in &mut model[idx..idx + width] {
+                                assert!(*slot, "claimed clear bit");
+                                *slot = false;
+                            }
+                        } else {
+                            // When `try_find_and_clear` fails for width <= BCHUNK_BITS
+                            // (or multi-chunk), verify no chunk had an unfound contiguous
+                            // run of `width` bits inside a chunk (when width <= BCHUNK_BITS).
+                            if width <= BCHUNK_BITS {
+                                for chunk_model in model.chunks(BCHUNK_BITS) {
+                                    let mut run = 0usize;
+                                    for &bit in chunk_model {
+                                        run = if bit { run + 1 } else { 0 };
+                                        assert!(
+                                            run < width,
+                                            "seed={seed}: missed contiguous run of width {width}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (c, chunk_model) in model.chunks(BCHUNK_BITS).enumerate() {
+                    if chunk_model.iter().any(|&b| b) {
+                        assert!(
+                            storage.chunkmap().all_in_state(c, 1, true),
+                            "seed={seed}: chunk {c} has set bits but chunkmap bit is clear"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Concurrency regression property for `ChunkFindClear::Found { rolled_back }` and
+    /// `try_mark_chunk_empty`: racing cross-word `try_find_and_clear`, `try_clear_in_chunk`,
+    /// and `set_range` on a single chunk must never strand set bits with `chunkmap == 0`.
+    #[cfg(not(miri))]
+    #[test]
+    fn prop_concurrent_bbitmap_rollback_and_empty_never_strand_bits() {
+        use std::sync::Barrier;
+
+        for round in 0..8usize {
+            let storage = TestBinnedBitmap::<1>::zeroed();
+            let total_bits = BCHUNK_BITS;
+            let bm = storage.init(total_bits);
+            let barrier = Barrier::new(3);
+
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    barrier.wait();
+                    for step in 0..400usize {
+                        let width = [5usize, 7, 13, 65][(round + step) % 4];
+                        if let Some(idx) = bm.try_find_and_clear(step, width) {
+                            bm.set_range(idx, width);
+                        }
+                    }
+                });
+
+                s.spawn(|| {
+                    barrier.wait();
+                    for step in 0..400usize {
+                        // Contend on the exact word boundary bits 60..65 and word 3.
+                        if bm.try_clear_in_chunk(64, 1) {
+                            bm.set_range(64, 1);
+                        }
+                        if step % 2 == 0 && bm.try_clear_in_chunk(60, 4) {
+                            bm.set_range(60, 4);
+                        }
+                    }
+                });
+
+                s.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..400usize {
+                        bm.set_range(60, 5);
+                        bm.set_range(192, 5);
+                        bm.set_range(256, 65);
+                    }
+                });
+            });
+
+            // After all threads settle, if any bit in chunk 0 is set, chunkmap bit 0 MUST be set,
+            // and draining all 1-bit claims must find every single set bit.
+            let remaining = (0..total_bits).filter(|&i| bm.all_set(i, 1)).count();
+            if remaining > 0 {
+                assert!(
+                    storage.chunkmap().all_in_state(0, 1, true),
+                    "round={round}: {remaining} bits stranded with chunkmap[0] == 0"
+                );
+                let mut drained = 0usize;
+                while bm.try_find_and_clear(0, 1).is_some() {
+                    drained += 1;
+                }
+                assert_eq!(drained, remaining);
+            }
         }
     }
 }

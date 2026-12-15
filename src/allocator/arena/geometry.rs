@@ -8,23 +8,13 @@ use super::*;
 /// # Safety
 /// `arena` must remain live initialized arena metadata with a stable readable
 /// `info_slices` field.
-pub(super) unsafe fn mi_arena_info_slices(arena: ArenaPtr) -> usize {
-    let arena = arena.as_ptr();
-    // SAFETY: the caller keeps this arena prefix live and its initialized
-    // information-slice count stable for the scalar read.
-    unsafe { (*arena).info_slices }
-}
-
-/// # Safety
-/// `arena` must satisfy `mi_arena_info_slices` and remain stable while the
-/// typed range start is compared with that metadata snapshot.
 pub(super) unsafe fn mi_arena_range_is_after_info_slices(
     arena: ArenaPtr,
     range: crate::types::SliceRange,
 ) -> bool {
     // SAFETY: the caller keeps the arena's initialized information-slice count
     // live and stable for this comparison.
-    range.start_usize() >= unsafe { mi_arena_info_slices(arena) }
+    range.start_usize() >= unsafe { (*arena.as_ptr()).info_slices }
 }
 
 /// # Safety

@@ -144,3 +144,207 @@ fn prop_concurrent_config_and_stats_reads() {
         );
     }
 }
+
+/// Regression property: over-aligned (`alignment > 64 KiB`, `os_align` pages) and
+/// large singleton allocations must register exact page-map bounds — never clobbering
+/// neighboring allocations on free and always reporting `owns` through the last byte.
+#[test]
+fn prop_large_overaligned_and_singleton_page_map_boundaries() {
+    let mut rng = StdRng::seed_from_u64(0x5A17_0009);
+    let mut live: Vec<(core::ptr::NonNull<u8>, Layout, u8)> = Vec::new();
+
+    for step in 0..48usize {
+        let tag = ((step * 37 + 11) & 0xFF) as u8;
+        let (size, alignment) = match step % 3 {
+            // `os_align` pages: alignment > 64 KiB (128 KiB, 256 KiB, 512 KiB).
+            0 => {
+                let align = 1usize << rng.gen_range(17..=19);
+                let size = align * rng.gen_range(1..=2);
+                (size, align)
+            }
+            // Large/singleton pages that may be OS-backed or arena-backed.
+            1 => {
+                let align = 1usize << rng.gen_range(3..=16);
+                let size = rng.gen_range(65_536..=1_500_000);
+                (size, align)
+            }
+            // Neighboring regular allocations to detect adjacent page-map clobber.
+            _ => {
+                let align = 1usize << rng.gen_range(3..=12);
+                let size = rng.gen_range(64..=32_768);
+                (size, align)
+            }
+        };
+        let layout = Layout::from_size_align(size, alignment).expect("layout");
+        let slice = Rimalloc.allocate(layout).expect("alloc");
+        let ptr = slice.as_ptr().cast::<u8>();
+        assert_eq!(ptr.addr() % alignment, 0);
+        // SAFETY: freshly allocated writable block of `size` bytes.
+        unsafe {
+            assert!(Rimalloc.usable_size(slice.cast()) >= size);
+            assert!(Rimalloc.owns(ptr));
+            assert!(Rimalloc.owns(ptr.add(size - 1)));
+            *ptr = tag;
+            *ptr.add(size - 1) = tag;
+        }
+        live.push((slice.cast(), layout, tag));
+
+        // Periodically free an `os_align` or random allocation and verify EVERY
+        // remaining live allocation is still owned and intact (catching OOB unregister).
+        if live.len() > 10 {
+            let idx = rng.gen_range(0..live.len());
+            let (old_ptr, old_layout, old_tag) = live.swap_remove(idx);
+            unsafe {
+                assert_eq!(*old_ptr.as_ptr(), old_tag);
+                assert_eq!(*old_ptr.as_ptr().add(old_layout.size() - 1), old_tag);
+                Rimalloc.deallocate(old_ptr, old_layout);
+            }
+            for &(p, l, expected) in &live {
+                unsafe {
+                    assert!(
+                        Rimalloc.owns(p.as_ptr()),
+                        "neighbor start lost page-map ownership after freeing size={} align={}",
+                        old_layout.size(),
+                        old_layout.align()
+                    );
+                    assert!(
+                        Rimalloc.owns(p.as_ptr().add(l.size() - 1)),
+                        "neighbor tail lost page-map ownership after freeing size={} align={}",
+                        old_layout.size(),
+                        old_layout.align()
+                    );
+                    assert_eq!(*p.as_ptr(), expected);
+                    assert_eq!(*p.as_ptr().add(l.size() - 1), expected);
+                }
+            }
+        }
+    }
+
+    for (p, l, expected) in live {
+        unsafe {
+            assert_eq!(*p.as_ptr(), expected);
+            assert_eq!(*p.as_ptr().add(l.size() - 1), expected);
+            Rimalloc.deallocate(p, l);
+        }
+    }
+}
+
+/// Regression: `MIMALLOC_DISALLOW_ARENA_ALLOC=1` + `MIMALLOC_PAGE_COMMIT_ON_DEMAND=1`
+/// must fall back to committed OS pages cleanly (never aborting, failing with OOM, or
+/// underflowing committed stats) and must register the trailing slice of colocated OS
+/// singleton pages.
+#[test]
+fn disallow_arena_alloc_with_page_commit_on_demand_os_fallback() {
+    const CHILD_ENV: &str = "RIMALLOC_TEST_DISALLOW_ARENA_COMMIT_ON_DEMAND";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let exe = std::env::current_exe().expect("current test exe");
+        let status = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .env("MIMALLOC_DISALLOW_ARENA_ALLOC", "1")
+            .env("MIMALLOC_PAGE_COMMIT_ON_DEMAND", "1")
+            .args([
+                "--exact",
+                "disallow_arena_alloc_with_page_commit_on_demand_os_fallback",
+                "--nocapture",
+            ])
+            .status()
+            .expect("spawn child");
+        assert!(status.success(), "child failed: {status}");
+        return;
+    }
+
+    // Exercise small, medium (512 KiB page), large (4 MiB page), colocated 1 MiB singleton,
+    // and `os_align` (256 KiB alignment) allocations purely via OS fallback.
+    let cases = [
+        (64usize, 8usize),
+        (16_384, 16),
+        (200_000, 16),
+        (1_048_576, 16),
+        (262_144, 262_144),
+    ];
+    for &(size, align) in &cases {
+        let layout = Layout::from_size_align(size, align).unwrap();
+        let slice = Rimalloc
+            .allocate(layout)
+            .expect("OS fallback alloc must succeed");
+        let ptr = slice.as_ptr().cast::<u8>();
+        assert_eq!(ptr.addr() % align, 0);
+        unsafe {
+            assert!(Rimalloc.owns(ptr));
+            assert!(
+                Rimalloc.owns(ptr.add(size - 1)),
+                "last byte not registered in page map for size={size} align={align}"
+            );
+            ptr.write_bytes(0x7E, size);
+            assert_eq!(*ptr.add(size - 1), 0x7E);
+            Rimalloc.deallocate(slice.cast(), layout);
+        }
+    }
+
+    let stats = Stats::capture();
+    assert!(stats.peak_committed_bytes >= stats.committed_bytes);
+}
+
+/// Regression: `Config::reserve_os_memory(size, true, false)` on overcommit OSes must
+/// pre-adjust `stats.committed` identically to internal arena reserve so reserving and
+/// allocating from the arena never double-counts `committed_bytes`.
+#[test]
+fn reserve_os_memory_overcommit_stats_do_not_double_count() {
+    const CHILD_ENV: &str = "RIMALLOC_TEST_RESERVE_OS_MEMORY_STATS";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let exe = std::env::current_exe().expect("current test exe");
+        let status = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "reserve_os_memory_overcommit_stats_do_not_double_count",
+                "--nocapture",
+            ])
+            .status()
+            .expect("spawn child");
+        assert!(status.success(), "child failed: {status}");
+        return;
+    }
+
+    let reserve_size = 32 * 1024 * 1024usize;
+    let reserve_size_u64 = reserve_size as u64;
+    let before = Stats::capture();
+    Config::reserve_os_memory(reserve_size, true, false).expect("reserve_os_memory");
+    let after_reserve = Stats::capture();
+    assert!(
+        after_reserve.reserved_bytes >= before.reserved_bytes + reserve_size_u64,
+        "reserved_bytes should reflect the new arena"
+    );
+
+    // On overcommit Unix OSes, reserving an arena with `commit=true` pre-adjusts
+    // `committed_bytes` so slices are charged on first use rather than upfront + on use.
+    #[cfg(unix)]
+    assert!(
+        after_reserve.committed_bytes <= before.committed_bytes + 4 * 1024 * 1024,
+        "committed_bytes jumped upfront on overcommit reserve: before={} after_reserve={}",
+        before.committed_bytes,
+        after_reserve.committed_bytes
+    );
+
+    // Allocate 2 MiB worth of blocks and verify `committed_bytes` did NOT jump by
+    // `reserve_size + allocated` (double-counting).
+    let layout = Layout::from_size_align(65_536, 16).unwrap();
+    let mut blocks = Vec::new();
+    for _ in 0..32 {
+        let b = Rimalloc.allocate(layout).expect("alloc");
+        unsafe { b.as_ptr().cast::<u8>().write_bytes(0x42, layout.size()) };
+        blocks.push(b);
+    }
+    let during = Stats::capture();
+    assert!(
+        during.committed_bytes < before.committed_bytes + reserve_size_u64 + 8 * 1024 * 1024,
+        "committed_bytes double-counted reserve_os_memory: before={} after_reserve={} during={}",
+        before.committed_bytes,
+        after_reserve.committed_bytes,
+        during.committed_bytes
+    );
+
+    for b in blocks {
+        unsafe { Rimalloc.deallocate(b.cast(), layout) };
+    }
+}

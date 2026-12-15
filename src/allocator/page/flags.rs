@@ -38,26 +38,9 @@ pub(crate) unsafe fn mi_page_is_in_full(page: *const Page) -> bool {
 #[inline]
 pub(crate) unsafe fn mi_page_set_in_full(page: *mut Page, in_full: bool) {
     unsafe {
-        let page_ptr = crate::types::PagePtr::new_unchecked(page);
-        let was_in_full = page_ptr
+        crate::types::PagePtr::new_unchecked(page)
             .thread_id_cell()
-            .set_flags(crate::types::PageFlags::IN_FULL_QUEUE, in_full)
-            .flags()
-            .contains(crate::types::PageFlags::IN_FULL_QUEUE);
-        if was_in_full != in_full {
-            let theap = (*page).theap;
-            crate::internal::mi_assert_internal!(!theap.is_null());
-            if !theap.is_null() {
-                let size = Page::capacity_count(page).as_usize()
-                    * crate::allocator::page::mi_page_block_size(page);
-                if in_full {
-                    (*theap).pages_full_size += size;
-                } else {
-                    crate::internal::mi_assert_internal!(size <= (*theap).pages_full_size);
-                    (*theap).pages_full_size -= size;
-                }
-            }
-        }
+            .set_flags(crate::types::PageFlags::IN_FULL_QUEUE, in_full);
     }
 }
 
@@ -65,12 +48,8 @@ pub(crate) unsafe fn mi_page_set_in_full(page: *mut Page, in_full: bool) {
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
 pub(crate) unsafe fn mi_page_is_abandoned(page: *const Page) -> bool {
-    unsafe {
-        let page = crate::types::PagePtr::new_unchecked(page.cast_mut());
-        let atomic_tid = page.thread_id_cell();
-        let tid = atomic_tid.load();
-        tid.is_abandoned() || tid.is_abandoned_mapped()
-    }
+    let tid = unsafe { super::helpers::mi_page_xthread_id(page) };
+    tid.is_abandoned() || tid.is_abandoned_mapped()
 }
 
 /// # Safety

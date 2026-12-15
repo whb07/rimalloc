@@ -15,8 +15,8 @@ use crate::allocator::os::{
     _mi_os_secure_guard_page_size, _mi_os_zalloc, OsAllocation,
 };
 use crate::internal::bitmap::{BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap};
-use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_is_aligned, MI_SECURE};
-use crate::types::{BlockIndex, MemId};
+use crate::internal::{_mi_align_up, MI_SECURE};
+use crate::types::{BlockIndex, MemId, ptr_align_down, ptr_is_aligned};
 
 pub const MI_META_BLOCK_SIZE: usize = 1 << (16 - BFIELD_BITS_SHIFT);
 pub const MI_META_BLOCKS_PER_PAGE: usize = MI_META_PAGE_SIZE / MI_META_BLOCK_SIZE;
@@ -25,7 +25,6 @@ pub const MI_META_MAX_SIZE: usize = BCHUNK_SIZE * MI_META_BLOCK_SIZE;
 #[repr(C)]
 struct MetaPage {
     next: *mut MetaPage,
-    memid: MemId,
     blocks_free: BinnedBitmap,
 }
 
@@ -106,7 +105,7 @@ unsafe fn mi_meta_memid(
 #[inline]
 unsafe fn mi_meta_page_of_ptr(p: *mut c_void) -> *mut MetaPage {
     unsafe {
-        (_mi_align_down_ptr(p, MI_ARENA_SLICE_ALIGN).cast::<u8>())
+        (ptr_align_down(p, MI_ARENA_SLICE_ALIGN).cast::<u8>())
             .add(_mi_os_secure_guard_page_size())
             .cast::<MetaPage>()
     }
@@ -120,8 +119,8 @@ unsafe fn mi_meta_page_of_ptr(p: *mut c_void) -> *mut MetaPage {
 unsafe fn mi_meta_block_start(mpage: *mut MetaPage, block_index: BlockIndex) -> *mut c_void {
     let block_idx = block_index.0 as usize;
     let guard_size = _mi_os_secure_guard_page_size();
-    crate::internal::mi_assert_internal!(_mi_is_aligned(
-        unsafe { mpage.cast::<u8>().sub(guard_size).cast() },
+    crate::internal::mi_assert_internal!(ptr_is_aligned(
+        unsafe { mpage.cast::<u8>().sub(guard_size) },
         MI_ARENA_SLICE_ALIGN
     ));
     crate::internal::mi_assert_internal!(block_idx < MI_META_BLOCKS_PER_PAGE);
@@ -149,7 +148,7 @@ unsafe fn mi_meta_page_zalloc() -> *mut MetaPage {
         };
         let base = alloc.as_ptr().cast::<u8>();
         let memid = alloc.memid;
-        crate::internal::mi_assert_internal!(_mi_is_aligned(base.cast(), MI_ARENA_SLICE_ALIGN));
+        crate::internal::mi_assert_internal!(ptr_is_aligned(base, MI_ARENA_SLICE_ALIGN));
         if !memid.initially_zero() {
             crate::pal::memset_fast(base, 0, MI_ARENA_SLICE_SIZE);
         }
@@ -160,7 +159,6 @@ unsafe fn mi_meta_page_zalloc() -> *mut MetaPage {
         }
 
         let mpage = base.add(_mi_os_secure_guard_page_size()).cast::<MetaPage>();
-        (*mpage).memid = memid;
         BinnedBitmap::init_in_place(
             ptr::addr_of_mut!((*mpage).blocks_free),
             MI_META_BLOCKS_PER_PAGE,

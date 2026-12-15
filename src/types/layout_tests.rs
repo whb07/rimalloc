@@ -95,7 +95,6 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(page::PageFlags, usize);
     assert_layout!(page::ThreadId, NonZeroUsize);
     assert_layout!(PageThreadId, usize);
-    assert_layout!(page::XThreadDelta, usize);
     assert_layout!(validation::BlockOffset, usize);
     assert_layout!(memid::CommittedBytes, usize);
     assert_layout!(memid::ReservedBytes, usize);

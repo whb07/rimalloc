@@ -287,31 +287,6 @@ static FORK_GATE: AtomicUsize = AtomicUsize::new(0);
 static FORK_OWNER: AtomicUsize = AtomicUsize::new(0);
 const FORK_GATE_CLOSED: usize = 1 << (usize::BITS - 1);
 
-#[inline]
-fn fork_gate_try_enter() -> bool {
-    let mut state = FORK_GATE.load(Ordering::Acquire);
-    loop {
-        if state & FORK_GATE_CLOSED != 0 && FORK_OWNER.load(Ordering::Acquire) != _mi_thread_id() {
-            return false;
-        }
-        match FORK_GATE.compare_exchange_weak(
-            state,
-            state + 1,
-            Ordering::Acquire,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(current) => state = current,
-        }
-    }
-}
-
-#[inline]
-fn fork_gate_exit() {
-    let prev = FORK_GATE.fetch_sub(1, Ordering::Release);
-    crate::internal::mi_assert_internal!((prev & !FORK_GATE_CLOSED) > 0);
-}
-
 /// RAII scope holding one entry in `FORK_GATE` so non-lock critical sections
 /// such as `PURGE_GUARD` quiesce cleanly across `fork`.
 ///
@@ -323,10 +298,22 @@ pub(crate) struct ForkGateGuard(());
 impl ForkGateGuard {
     #[inline]
     pub(crate) fn try_enter() -> Option<Self> {
-        if fork_gate_try_enter() {
-            Some(Self(()))
-        } else {
-            None
+        let mut state = FORK_GATE.load(Ordering::Acquire);
+        loop {
+            if state & FORK_GATE_CLOSED != 0
+                && FORK_OWNER.load(Ordering::Acquire) != _mi_thread_id()
+            {
+                return None;
+            }
+            match FORK_GATE.compare_exchange_weak(
+                state,
+                state + 1,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(())),
+                Err(current) => state = current,
+            }
         }
     }
 }
@@ -334,7 +321,8 @@ impl ForkGateGuard {
 impl Drop for ForkGateGuard {
     #[inline]
     fn drop(&mut self) {
-        fork_gate_exit();
+        let prev = FORK_GATE.fetch_sub(1, Ordering::Release);
+        crate::internal::mi_assert_internal!((prev & !FORK_GATE_CLOSED) > 0);
     }
 }
 

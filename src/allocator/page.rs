@@ -8,7 +8,6 @@ use crate::allocator::arena::{
     _mi_arenas_page_free_typed, MI_ARENA_SLICE_ALIGN, PurgeMode, VisitScope,
 };
 use crate::allocator::init::_mi_is_heap_main;
-use crate::allocator::init::PAGE_EMPTY;
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::os::_mi_os_good_alloc_size;
 use crate::allocator::page_map::_mi_ptr_page;
@@ -68,8 +67,7 @@ pub(crate) use queues::{mi_page_queue_contains, mi_page_queue_of};
 pub(crate) use queues::{mi_page_queue_enqueue_from_raw, mi_page_queue_remove_typed};
 use queues::{
     mi_page_queue_move_to_front_typed, mi_page_queue_push_at_end_typed,
-    mi_page_queue_push_internal, mi_theap_contains_queue, mi_theap_direct_cache_start,
-    mi_theap_queue_index,
+    mi_page_queue_push_internal, mi_theap_queue_index,
 };
 
 pub const MI_OS_PAGE_SIZE: usize = 4096;
@@ -114,9 +112,7 @@ pub(crate) unsafe fn _mi_page_unfull_internal(
         let target_bin = if mi_page_is_huge(page) {
             Bin::new_unchecked(crate::types::MI_BIN_HUGE as u16)
         } else {
-            mi_bin_from_block_size(crate::types::BlockSize::new_unchecked(mi_page_block_size(
-                page,
-            )))
+            mi_bin_from_block_size(mi_page_block_size_typed(page))
         };
         let pq = theap_ptr.page_queue(target_bin);
         let from = crate::types::FullPageQueue::new_unchecked(pqfull);
@@ -440,28 +436,6 @@ pub(crate) unsafe fn _mi_page_retire_internal(
 }
 
 /// # Safety
-/// `theap` must be nonnull and identify a live initialized current-thread heap. The caller must
-/// exclusively own its local page queues, retirement countdowns, and retirement-bound fields; the
-/// stored bounds must be the empty sentinel or a bounded normal-bin interval. Queue heads, queued
-/// page metadata, backing, owner association, and TLD/arena state must remain live and stable.
-/// Protocol atomic remote-free publication is permitted, but queue relinking, non-protocol page
-/// mutation, and heap/page/TLD/arena teardown must not race this collection. Any release or purge
-/// callback reached while freeing an expired page and its opaque argument must remain valid for
-/// synchronous invocation, must not incompatibly reenter and mutate this heap or its queues, and
-/// must not unwind.
-pub(crate) unsafe fn _mi_theap_collect_retired(theap: *mut ThreadHeap, force: bool) {
-    // SAFETY: the caller supplies the nonnull live current-thread heap and exclusive retired-queue
-    // epoch required to construct the local witness and synchronously delegate collection.
-    unsafe {
-        let theap = crate::types::ThreadHeapLocal::new_unchecked(
-            crate::types::ThreadHeapPtr::new_unchecked(theap),
-        );
-        _mi_theap_collect_retired_typed(theap, force);
-    }
-}
-
-#[inline]
-/// # Safety
 /// `theap` must remain the live current-thread heap with exclusive mutation of its local queues,
 /// retirement countdowns, and bounded retirement min/max fields. Each nonempty retired-bin head
 /// and its page metadata, owner association, keys, geometry, and backing must remain live and
@@ -470,7 +444,7 @@ pub(crate) unsafe fn _mi_theap_collect_retired(theap: *mut ThreadHeap, force: bo
 /// scan. Release and purge callbacks reached by terminal page freeing must remain valid for
 /// synchronous invocation, must not incompatibly reenter and mutate this heap or queues, and must
 /// not unwind. An expired page consumed by terminal release must not be accessed afterward.
-unsafe fn _mi_theap_collect_retired_typed(theap: crate::types::ThreadHeapLocal, force: bool) {
+pub(crate) unsafe fn _mi_theap_collect_retired(theap: crate::types::ThreadHeapLocal, force: bool) {
     let theap_ptr = theap.ptr();
     let theap_raw = theap_ptr.as_ptr();
     // SAFETY: the caller keeps the live current-thread heap stable and exclusively owns its
@@ -830,18 +804,12 @@ pub(crate) unsafe fn mi_page_init_typed(
     // SAFETY: the fresh page's initialized geometry has no interior-pointer classification before
     // activation. This read remains assertion-only.
     crate::internal::mi_assert_internal!(unsafe { !mi_page_has_interior_pointers(page) });
-    #[cfg(any(
-        feature = "secure",
-        debug_assertions,
-        feature = "track-valgrind",
-        feature = "track-asan"
-    ))]
-    {
-        // SAFETY: key initialization above published key zero before any encoded-list operation;
-        // keep this first key read in its assertion operand.
-        crate::internal::mi_assert_internal!(unsafe { (*page).keys[0] != 0 });
-        // SAFETY: preserve the following key-one assertion and its assertion-only evaluation.
-        crate::internal::mi_assert_internal!(unsafe { (*page).keys[1] != 0 });
+    if MI_ENCODE_FREELIST || MI_PADDING {
+        // SAFETY: key initialization above published non-zero keys before any
+        // encoded-list or padding operation; keep both checks assertion-only.
+        let keys = unsafe { Page::keys(page) };
+        crate::internal::mi_assert_internal!(keys.as_raw()[0] != 0);
+        crate::internal::mi_assert_internal!(keys.as_raw()[1] != 0);
     }
 
     // SAFETY: the caller exclusively owns the current-thread page's capacity/free-list mutation;
@@ -882,8 +850,8 @@ pub(crate) unsafe fn _mi_theap_page_reclaim(
     // coherent epoch validates the claim/geometry, reassigns ownership, collects protocol remote
     // frees, derives the target queue, and consumes the claim into its sole queue publication.
     let queued = unsafe {
-        crate::internal::mi_assert_internal!(crate::internal::_mi_is_aligned(
-            mi_page_slice_start(page).cast(),
+        crate::internal::mi_assert_internal!(crate::types::ptr_is_aligned(
+            mi_page_slice_start(page),
             MI_PAGE_ALIGN,
         ));
         crate::internal::mi_assert_internal!(_mi_ptr_page(mi_page_start(page).cast()) == page);
@@ -1011,87 +979,6 @@ pub(super) unsafe fn mi_theap_page_queue_of(
     pq
 }
 
-/// # Safety
-/// `theap` must be valid, and `pq` must point to one of its page queues.
-pub(super) unsafe fn mi_theap_queue_first_update(theap: *mut ThreadHeap, pq: *const PageQueue) {
-    unsafe {
-        crate::internal::mi_assert_internal!(mi_theap_contains_queue(theap, pq));
-        let queue = PageQueuePtr::new_unchecked(pq.cast_mut());
-        if let Some(queue) = crate::types::NormalPageQueue::new(queue) {
-            let theap = crate::types::ThreadHeapLocal::new_unchecked(
-                crate::types::ThreadHeapPtr::new_unchecked(theap),
-            );
-            mi_theap_queue_first_update_typed(theap, queue);
-        }
-    }
-}
-
-#[inline]
-/// Refresh the direct-page cache entries represented by a normal queue's current front.
-///
-/// # Safety
-/// `theap` must identify a live initialized locally owned heap under current-thread exclusive
-/// queue/cache mutation or exclusive initialization/teardown access. `queue` must be a live normal
-/// queue in that heap with stable initialized block-size, head, and link metadata. Its head, when
-/// present, must be a live page owned by the heap and suitable for that size class; an empty queue
-/// is represented by the allocator's static empty-page sentinel. The full direct cache and the
-/// preceding queue entries inspected to derive the cache range must remain initialized, readable,
-/// and exclusively writable where updated. Concurrent local queue relinking, cache mutation, and
-/// heap teardown are excluded; protocol atomic remote-free publication is permitted.
-pub(crate) unsafe fn mi_theap_queue_first_update_typed(
-    theap: crate::types::ThreadHeapLocal,
-    queue: crate::types::NormalPageQueue,
-) {
-    // SAFETY: the contract keeps this live normal queue's initialized block-size metadata readable
-    // while excluding concurrent local queue mutation and heap teardown.
-    let Some(block_size) = (unsafe { queue.ptr().block_size() }) else {
-        crate::internal::mi_assert_internal!(false);
-        return;
-    };
-    let size = block_size.get();
-    if size > MI_SMALL_SIZE_MAX {
-        return;
-    }
-
-    // SAFETY: the caller keeps this live queue's initialized head link stable under exclusive
-    // local queue mutation. Absence is preserved for the sentinel selection immediately below.
-    let first = unsafe { queue.ptr().first() };
-    let page = first.unwrap_or_else(|| {
-        // SAFETY: `_mi_page_empty` has static storage, a stable nonnull address, and the initialized
-        // empty-page sentinel representation required by every direct-cache slot.
-        unsafe { crate::types::PagePtr::new_unchecked(PAGE_EMPTY.as_ptr()) }
-    });
-
-    let direct_idx = mi_direct_bin_from_size(size);
-    let idx = direct_idx.as_usize();
-    crate::internal::mi_debug_assert!(idx < crate::types::MI_PAGES_DIRECT);
-    let theap_ptr = theap.ptr();
-    // SAFETY: the caller keeps the full direct cache initialized and stable under exclusive local
-    // mutation; this is the single cache-slot read before the equality fast return.
-    let cached = unsafe { theap_ptr.direct_page(direct_idx) };
-    if cached == page {
-        return;
-    }
-
-    let start = if idx <= 1 {
-        0
-    } else {
-        // SAFETY: `direct_idx` was derived from this queue's initialized `block_size`. For this
-        // branch the caller keeps the queue strictly after the array's first entry and every
-        // predecessor inspected by the backward scan initialized and stable.
-        unsafe { mi_theap_direct_cache_start(theap_ptr, queue, block_size, direct_idx) }
-    };
-
-    crate::internal::mi_assert_internal!(start <= idx);
-    // SAFETY: both branches return `start <= idx`, while `direct_idx` witnesses that `idx` is in
-    // the direct-cache domain; therefore `start` is also a representable in-range direct bin.
-    let direct_start = unsafe { crate::types::DirectBin::new_unchecked(start as u16) };
-    // SAFETY: the caller exclusively owns the live initialized direct cache; `direct_start` through
-    // `direct_idx` is the bounded inclusive range for which the queue head or static sentinel is
-    // suitable. This publication remains the final operation.
-    unsafe { theap_ptr.fill_direct_pages(direct_start, direct_idx, page) };
-}
-
 /// Search a normal queue for an available page, extending, retiring, releasing, or allocating a
 /// page as required.
 ///
@@ -1217,7 +1104,7 @@ unsafe fn mi_page_queue_find_free_ex_active(
             #[cfg(feature = "bench-diagnostics")]
             crate::allocator::bench_diagnostics::page_queue_search(count, false, failed_extend);
             unsafe {
-                _mi_theap_collect_retired_typed(theap, false);
+                _mi_theap_collect_retired(theap, false);
             }
             let fresh = unsafe { mi_page_fresh_alloc_typed(theap, queue.ptr(), block_size, None) };
             if let Some(fresh) = fresh {
@@ -1703,8 +1590,8 @@ unsafe fn malloc_generic_fast(
         };
         let page = available.page().as_ptr();
         crate::internal::mi_assert_internal!(mi_page_block_size(page) >= size);
-        crate::internal::mi_assert_internal!(crate::internal::_mi_is_aligned(
-            mi_page_slice_start(page).cast(),
+        crate::internal::mi_assert_internal!(crate::types::ptr_is_aligned(
+            mi_page_slice_start(page),
             MI_PAGE_ALIGN
         ));
         crate::internal::mi_assert_internal!(_mi_ptr_page(mi_page_start(page).cast()) == page);
@@ -1768,8 +1655,7 @@ unsafe fn malloc_generic_outlined<const COUNTED: bool>(
             {
                 (*raw_theap).generic_collect_count += (*raw_theap).generic_count;
                 (*raw_theap).generic_count = 0;
-                ThreadHeap::advance_heartbeat(raw_theap);
-                _mi_theap_collect_retired(raw_theap, false);
+                _mi_theap_collect_retired(local_theap, false);
                 mi_theap_abandon_kept_full_pages(raw_theap);
 
                 let generic_collect =
@@ -1812,8 +1698,8 @@ unsafe fn malloc_generic_outlined<const COUNTED: bool>(
         let page = available.page().as_ptr();
 
         crate::internal::mi_assert_internal!(mi_page_block_size(page) >= size);
-        crate::internal::mi_assert_internal!(crate::internal::_mi_is_aligned(
-            mi_page_slice_start(page).cast(),
+        crate::internal::mi_assert_internal!(crate::types::ptr_is_aligned(
+            mi_page_slice_start(page),
             MI_PAGE_ALIGN
         ));
         crate::internal::mi_assert_internal!(_mi_ptr_page(mi_page_start(page).cast()) == page);

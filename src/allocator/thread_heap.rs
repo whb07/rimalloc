@@ -275,11 +275,9 @@ unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: CollectMode
     let theap_raw = theap_ptr.as_ptr();
 
     let force = collect >= CollectMode::Force;
-    // SAFETY: the local/exclusive lifecycle epoch permits heartbeat advancement
-    // followed by retired-page collection.
+    // SAFETY: the local/exclusive lifecycle epoch permits retired-page collection.
     unsafe {
-        ThreadHeap::advance_heartbeat(theap_raw);
-        _mi_theap_collect_retired(theap_raw, force);
+        _mi_theap_collect_retired(theap, force);
     }
 
     // SAFETY: retired collection has completed and the caller exclusively owns
@@ -389,14 +387,13 @@ pub(crate) unsafe fn mi_heap_collect(heap: *mut HeapMeta, force: bool) {
 /// diagnostic or guarded callbacks and opaque arguments must be valid for any
 /// synchronous invocation, exclude incompatible reentry, and must not unwind.
 #[inline]
-unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr) {
+unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr, memid: MemId) {
     let theap_raw = theap.as_ptr();
     let tld_raw = tld.as_ptr();
-    // SAFETY: the caller exclusively owns this exact writable allocation. Save
-    // its backing MemId, copy the initialized empty template, restore the MemId,
-    // and establish the initial owner/refcount fields in the original order.
+    // SAFETY: the caller exclusively owns this exact writable allocation. Copy
+    // the initialized empty template, then record its backing MemId and initial
+    // owner/refcount fields in the original order.
     unsafe {
-        let memid = (*theap_raw).memid;
         memcpy_fast(
             theap_raw.cast::<u8>(),
             __mi_theap_empty().cast_const().cast::<u8>(),
@@ -435,8 +432,8 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
     let split_random = unsafe { lists::push_tld_front_and_split_random(tld, theap, nonce) };
 
     // SAFETY: after TLD publication the caller still excludes concurrent use.
-    // Subprocess/configuration state stay live while random, cookie, guarded
-    // state, and stats are initialized in exact order.
+    // Subprocess/configuration state stay live while random, guarded state, and
+    // stats are initialized in exact order.
     unsafe {
         if let Some(random) = split_random {
             (*theap_raw).random = random;
@@ -445,7 +442,6 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
         } else {
             (*theap_raw).random.init_weak();
         }
-        (*theap_raw).cookie = (*theap_raw).random.next_nonzero().get() | 1;
         // SAFETY: the initialized current-thread heap remains exclusively owned
         // during publication setup; guarded fields/random state are mutable,
         // option storage and diagnostics are valid and non-unwinding, and
@@ -495,12 +491,10 @@ pub(crate) unsafe fn _mi_theap_create(heap: *mut HeapMeta, tld: *mut Tld) -> *mu
     let theap = alloc.ptr.as_ptr().cast::<ThreadHeap>();
 
     // SAFETY: successful allocation returned live aligned writable backing and
-    // matching MemId. Publish the MemId before consuming the uninitialized
-    // storage through the complete initialization/list transaction.
+    // matching MemId for initialization and list publication.
     unsafe {
-        (*theap).memid = alloc.memid;
         let theap_ptr = ThreadHeapPtr::new_unchecked(theap);
-        _mi_theap_init_typed(theap_ptr, heap, tld);
+        _mi_theap_init_typed(theap_ptr, heap, tld, alloc.memid);
     }
     theap
 }
@@ -511,40 +505,6 @@ pub(crate) unsafe fn _mi_theap_create(heap: *mut HeapMeta, tld: *mut Tld) -> *mu
 #[inline(never)]
 pub(crate) unsafe fn _mi_theap_random_next(theap: *mut ThreadHeap) -> usize {
     unsafe { (*theap).random.next_nonzero().get() }
-}
-
-/// Release thread-heap metadata after its final reference is consumed.
-///
-/// # Safety
-/// `theap` must identify live allocator-owned metadata whose refcount has just
-/// transitioned to zero. `memid` must be the stable MemId snapshot describing
-/// the exact live backing of `theap`; `size` must be the original thread-heap
-/// metadata size. No other access, refcount operation, TLS reference, or
-/// teardown may race or occur after this call. Subprocess stats and release
-/// callbacks/opaque arguments must remain valid for their synchronous use,
-/// exclude incompatible reentry, and not unwind. Each branch may release the
-/// backing, so the caller must perform no later access through any copy of
-/// `theap`.
-#[inline(always)]
-unsafe fn mi_theap_free_mem_typed(
-    theap: ThreadHeapPtr,
-    memid: MemId,
-    size: crate::types::ReservedBytes,
-) {
-    let raw = theap.as_ptr();
-
-    // SAFETY: the final-reference transition owns this heap-count decrement;
-    // the live subprocess stats field supports its atomic update. This remains
-    // ordered before every terminal backing-release branch.
-    unsafe {
-        (*_mi_subproc()).stats.theaps.decrease(1);
-    }
-
-    // SAFETY: the MemId and original metadata size name the exact live
-    // backing; `_mi_meta_free` releases a Meta block itself and any other kind
-    // through the arenas. This terminal call performs the sole release and no
-    // thread-heap field is accessed afterward.
-    unsafe { _mi_meta_free(raw.cast(), size.get(), memid) };
 }
 
 /// Add one live reference to refcounted thread-heap metadata.
@@ -591,11 +551,13 @@ pub(crate) unsafe fn mi_theap_decref_inline(theap: ThreadHeapPtr) {
         return;
     }
 
-    let size = crate::types::ReservedBytes::new(size_of::<ThreadHeap>());
-    // SAFETY: `previous == 1` exclusively owns the terminal release. The MemId
-    // is the pre-decrement stable snapshot and `size` is the exact metadata
-    // allocation request. Do not access `theap` after this call.
-    unsafe { mi_theap_free_mem_typed(theap, memid, size) };
+    // SAFETY: `previous == 1` exclusively owns the terminal release. Decrement
+    // subprocess thread-heap stats first, then release the backing once using
+    // the pre-decrement MemId snapshot. Do not access `theap` afterward.
+    unsafe {
+        (*_mi_subproc()).stats.theaps.decrease(1);
+        _mi_meta_free(theap.as_ptr().cast(), size_of::<ThreadHeap>(), memid);
+    }
 }
 
 /// Which thread-heap list lock the caller already holds when detaching a

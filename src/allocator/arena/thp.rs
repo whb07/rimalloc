@@ -36,7 +36,7 @@ pub(super) unsafe fn mi_arena_thp_pages_added(subproc: SubprocPtr, bytes: usize)
         crate::allocator::options::option_is_enabled(crate::allocator::options::OptionId::AllowThp);
     // SAFETY: registered arenas stay live, and each arena's header starts its mapping.
     unsafe {
-        let count = mi_arenas_get_count_typed(subproc);
+        let count = subproc.arena_count(Ordering::Relaxed);
         for arena in super::ArenaRingIter::for_subproc(subproc, count, 0) {
             let arena_raw = arena.as_ptr();
             let slices = (*arena_raw).slice_count;

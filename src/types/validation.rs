@@ -211,6 +211,7 @@ impl BlockForFree {
         self.block
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn was_guarded(&self) -> WasGuarded {
         self.was_guarded

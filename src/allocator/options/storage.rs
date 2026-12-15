@@ -319,43 +319,24 @@ fn parse_option_value(raw: &str, unit: OptionUnit) -> Option<i64> {
                 Err(_) => (usize::MAX, true),
             }
         };
-        match rest.as_bytes().first().map(u8::to_ascii_uppercase) {
-            Some(b'K') => rest = &rest[1..],
-            Some(b'M') => {
-                match size.checked_mul(MI_KIB) {
-                    Some(scaled) => size = scaled,
-                    None => overflow = true,
-                }
-                rest = &rest[1..];
-            }
-            Some(b'G') => {
-                match size.checked_mul(MI_MIB) {
-                    Some(scaled) => size = scaled,
-                    None => overflow = true,
-                }
-                rest = &rest[1..];
-            }
-            Some(b'T') => {
-                match size.checked_mul(MI_GIB) {
-                    Some(scaled) => size = scaled,
-                    None => overflow = true,
-                }
-                rest = &rest[1..];
-            }
-            _ => size = size.div_ceil(MI_KIB),
-        }
-        if rest
-            .as_bytes()
-            .get(..2)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ib"))
-        {
-            rest = &rest[2..];
-        } else if rest
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.eq_ignore_ascii_case(&b'B'))
-        {
+        let scale = match rest.as_bytes().first().map(u8::to_ascii_uppercase) {
+            Some(b'K') => Some(1),
+            Some(b'M') => Some(MI_KIB),
+            Some(b'G') => Some(MI_MIB),
+            Some(b'T') => Some(MI_GIB),
+            _ => None,
+        };
+        if let Some(scale) = scale {
             rest = &rest[1..];
+            match size.checked_mul(scale) {
+                Some(scaled) => size = scaled,
+                None => overflow = true,
+            }
+        } else {
+            size = size.div_ceil(MI_KIB);
+        }
+        if rest.eq_ignore_ascii_case("ib") || rest.eq_ignore_ascii_case("b") {
+            rest = "";
         }
         let max_kib = MI_MAX_ALLOC_SIZE / MI_KIB;
         if overflow || size > max_kib {
@@ -610,5 +591,60 @@ mod tests {
         option_init_store(OptionId::GuardedMin, saved_min.1);
         option_value_store(OptionId::GuardedMax, saved_max.0);
         option_init_store(OptionId::GuardedMax, saved_max.1);
+    }
+
+    /// Property test: `parse_option_value` must never panic on arbitrary UTF-8 inputs
+    /// (including multi-byte suffix characters and overflowing digits) and any accepted
+    /// `KiB` value must stay bounded by `MI_MAX_ALLOC_SIZE / MI_KIB`.
+    #[test]
+    fn prop_parse_kib_option_never_panics_on_arbitrary_utf8_and_bounds() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        let alphabet = [
+            "0",
+            "1",
+            "9",
+            "-",
+            "+",
+            " ",
+            "\t",
+            "k",
+            "K",
+            "m",
+            "M",
+            "g",
+            "G",
+            "t",
+            "T",
+            "b",
+            "B",
+            "i",
+            "I",
+            "ib",
+            "iB",
+            "é",
+            "€",
+            "🦀",
+            "x",
+            "999999999999999999999999",
+        ];
+        let iters = if cfg!(miri) { 48 } else { 512 };
+        let mut rng = StdRng::seed_from_u64(0x0971_0001);
+        let max_kib = (MI_MAX_ALLOC_SIZE / MI_KIB) as i64;
+        for _ in 0..iters {
+            let parts = rng.gen_range(0..=5usize);
+            let mut s = std::string::String::new();
+            for _ in 0..parts {
+                s.push_str(alphabet[rng.gen_range(0..alphabet.len())]);
+            }
+            if let Some(val) = parse_option_value(&s, OptionUnit::KiB) {
+                assert!(
+                    (0..=max_kib).contains(&val),
+                    "out-of-bounds KiB value {val} for input {s:?}"
+                );
+            }
+            let _ = parse_option_value(&s, OptionUnit::Raw);
+        }
     }
 }

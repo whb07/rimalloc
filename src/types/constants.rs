@@ -137,13 +137,11 @@ pub struct Subproc {
     pub arenas: [AtomicPtr<Arena>; MI_MAX_ARENAS],
     pub arena_reserve_lock: AllocLock,
     pub purge_expire: AtomicI64,
-    pub heap_main: *mut HeapMeta,
     pub heaps: *mut HeapMeta,
     pub heaps_lock: AllocLock,
     pub thread_total_count: AtomicUsize,
     pub heap_count: AtomicUsize,
     pub heap_total_count: AtomicUsize,
-    pub memid: crate::types::MemId,
     pub stats: AtomicStats,
 }
 
@@ -250,6 +248,62 @@ impl HeapMeta {
     }
 }
 
+#[cfg(any(
+    feature = "secure",
+    debug_assertions,
+    feature = "track-valgrind",
+    feature = "track-asan"
+))]
+mod page_keys_slot {
+    /// Per-page freelist/padding key storage.
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub struct PageKeysSlot([usize; 2]);
+
+    impl PageKeysSlot {
+        pub(crate) const ZERO: Self = Self([0, 0]);
+
+        #[inline(always)]
+        pub(crate) unsafe fn read(this: *const Self) -> crate::types::PageKeys {
+            crate::types::PageKeys::from_raw(unsafe { core::ptr::read(this).0 })
+        }
+
+        #[inline(always)]
+        pub(crate) unsafe fn write(this: *mut Self, keys: crate::types::PageKeys) {
+            unsafe { core::ptr::write(this, Self(*keys.as_raw())) };
+        }
+    }
+}
+
+#[cfg(not(any(
+    feature = "secure",
+    debug_assertions,
+    feature = "track-valgrind",
+    feature = "track-asan"
+)))]
+mod page_keys_slot {
+    /// Zero-sized placeholder when neither freelist encoding nor padding is enabled.
+    /// Alignment matches `usize` (and adjacent pointer fields) so `#[repr(C)]` layout
+    /// adds zero bytes of padding.
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub struct PageKeysSlot([usize; 0]);
+
+    impl PageKeysSlot {
+        pub(crate) const ZERO: Self = Self([]);
+
+        #[inline(always)]
+        pub(crate) unsafe fn read(_this: *const Self) -> crate::types::PageKeys {
+            crate::types::PageKeys::from_raw([0, 0])
+        }
+
+        #[inline(always)]
+        pub(crate) unsafe fn write(_this: *mut Self, _keys: crate::types::PageKeys) {}
+    }
+}
+
+pub use page_keys_slot::PageKeysSlot;
+
 #[repr(C)]
 pub struct Page {
     pub xthread_id: AtomicPageThreadId,
@@ -263,13 +317,7 @@ pub struct Page {
     pub xthread_free: AtomicThreadFree,
     pub block_size: usize,
     pub start: *mut u8,
-    #[cfg(any(
-        feature = "secure",
-        debug_assertions,
-        feature = "track-valgrind",
-        feature = "track-asan"
-    ))]
-    pub keys: [usize; 2],
+    pub keys: PageKeysSlot,
     pub theap: *mut ThreadHeap,
     pub heap: *mut HeapMeta,
     pub next: *mut Page,
@@ -343,26 +391,7 @@ impl Page {
     /// initialized `keys` field is stable and readable.
     #[inline(always)]
     pub(crate) unsafe fn keys(this: *const Self) -> super::PageKeys {
-        #[cfg(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        ))]
-        {
-            super::PageKeys::from_raw(unsafe { core::ptr::read(core::ptr::addr_of!((*this).keys)) })
-        }
-
-        #[cfg(not(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        )))]
-        {
-            let _ = this;
-            super::PageKeys::from_raw([0, 0])
-        }
+        unsafe { PageKeysSlot::read(core::ptr::addr_of!((*this).keys)) }
     }
 
     /// # Safety
@@ -370,25 +399,7 @@ impl Page {
     /// with exclusive access to `keys`.
     #[inline(always)]
     pub(crate) unsafe fn set_keys(this: *mut Self, keys: super::PageKeys) {
-        #[cfg(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        ))]
-        {
-            unsafe { core::ptr::write(core::ptr::addr_of_mut!((*this).keys), *keys.as_raw()) };
-        }
-
-        #[cfg(not(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        )))]
-        {
-            let _ = (this, keys);
-        }
+        unsafe { PageKeysSlot::write(core::ptr::addr_of_mut!((*this).keys), keys) };
     }
 
     /// # Safety
@@ -414,13 +425,10 @@ pub struct ThreadHeap {
     pub tld: AtomicPtr<Tld>,
     pub heap: AtomicPtr<HeapMeta>,
     pub refcount: AtomicUsize,
-    pub heartbeat: u64,
-    pub cookie: usize,
     pub random: RandomCtx,
     pub page_count: usize,
     pub page_retired_min: usize,
     pub page_retired_max: usize,
-    pub pages_full_size: usize,
     pub generic_count: i64,
     pub generic_collect_count: i64,
     pub tnext: *mut ThreadHeap,
@@ -461,17 +469,6 @@ impl ThreadHeap {
     pub(crate) unsafe fn heap_acquire(this: *const Self) -> *mut HeapMeta {
         // SAFETY: projects directly to `heap` without creating `&ThreadHeap`.
         unsafe { (*this).heap.load(Ordering::Acquire) }
-    }
-
-    /// # Safety
-    /// `this` must point to live `ThreadHeap` storage with exclusive local write
-    /// access to `heartbeat` (without creating `&mut ThreadHeap` across concurrent atomics).
-    #[inline(always)]
-    pub(crate) unsafe fn advance_heartbeat(this: *mut Self) {
-        unsafe {
-            let slot = core::ptr::addr_of_mut!((*this).heartbeat);
-            core::ptr::write(slot, core::ptr::read(slot).wrapping_add(1));
-        }
     }
 }
 
@@ -514,25 +511,12 @@ mod tests {
         assert_eq!(offset_of!(Page, xthread_free), 0x20);
         assert_eq!(offset_of!(Page, block_size), 0x28);
         assert_eq!(offset_of!(Page, start), 0x30);
-        #[cfg(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        ))]
-        {
+        if MI_PADDING {
             assert_eq!(size_of::<Page>(), 0x88);
             assert_eq!(offset_of!(Page, keys), 0x38);
             assert_eq!(offset_of!(Page, theap), 0x48);
             assert_eq!(offset_of!(Page, memid), 0x70);
-        }
-        #[cfg(not(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        )))]
-        {
+        } else {
             assert_eq!(size_of::<Page>(), 0x78);
             assert_eq!(offset_of!(Page, theap), 0x38);
             assert_eq!(offset_of!(Page, memid), 0x60);
@@ -542,6 +526,6 @@ mod tests {
     #[cfg(not(feature = "guarded"))]
     #[test]
     fn raw_thread_heap_layout_matches_release_audit_offsets() {
-        assert_eq!(offset_of!(ThreadHeap, pages_free_direct), 0x110);
+        assert_eq!(offset_of!(ThreadHeap, pages_free_direct), 0xf8);
     }
 }

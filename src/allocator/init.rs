@@ -13,15 +13,25 @@ use crate::allocator::options::{option_get, option_is_enabled};
 use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
 use crate::internal::random::RandomCtx;
-use crate::types::HeapPtr;
 use crate::types::MemId;
 use crate::types::{
-    AtomicPageThreadId, AtomicThreadFree, HeapMeta, MI_BIN_COUNT, MI_BIN_FULL, MI_MAX_ARENAS,
-    MI_PAGES_DIRECT, Page, PageQueue, Subproc, ThreadHeap, Tld,
+    AtomicPageThreadId, AtomicThreadFree, HeapMeta, MI_BIN_COUNT, MI_BIN_FULL,
+    MI_LARGE_MAX_OBJ_WSIZE, MI_MAX_ARENAS, MI_PAGES_DIRECT, Page, PageKeysSlot, PageQueue, Subproc,
+    ThreadHeap, Tld,
+};
+pub(crate) use subproc::{
+    current_ptr as _mi_subproc, heap_main as mi_heap_main, is_heap_main as _mi_is_heap_main,
+    is_theap_main as _mi_is_theap_main, visit_heaps as mi_visit_heaps,
+};
+pub(crate) use thread::{
+    default_safe as _mi_theap_default_safe, done as _mi_thread_done,
+    guarded_init as _mi_theap_guarded_init, init as mi_thread_init,
+    main_safe as _mi_theap_main_safe, options_init as _mi_theap_options_init,
 };
 pub(crate) use tls::{
     __mi_theap_empty, _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek,
     _mi_theap_default, _mi_thread_is_initialized, mi_theap_main_tls_peek, mi_theap_main_tls_set,
+    theap_cached_set as _mi_theap_cached_set, theap_default_set as _mi_theap_default_set,
 };
 
 const fn empty_queue(sz: usize) -> PageQueue {
@@ -45,13 +55,11 @@ crate::pal::elf_hidden_static! {
         arenas: [const { AtomicPtr::new(ptr::null_mut()) }; MI_MAX_ARENAS],
         arena_reserve_lock: AllocLock::new(),
         purge_expire: core::sync::atomic::AtomicI64::new(0),
-        heap_main: ptr::null_mut(),
         heaps: ptr::null_mut(),
         heaps_lock: AllocLock::new(),
         thread_total_count: AtomicUsize::new(1),
         heap_count: AtomicUsize::new(0),
         heap_total_count: AtomicUsize::new(0),
-        memid: MemId::none(),
         stats: AtomicStats::new(),
     });
 }
@@ -90,13 +98,7 @@ pub(crate) static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
     xthread_free: AtomicThreadFree::empty(),
     block_size: 0,
     start: ptr::null_mut(),
-    #[cfg(any(
-        feature = "secure",
-        debug_assertions,
-        feature = "track-valgrind",
-        feature = "track-asan"
-    ))]
-    keys: [0, 0],
+    keys: PageKeysSlot::ZERO,
     theap: ptr::null_mut(),
     heap: ptr::null_mut(),
     next: ptr::null_mut(),
@@ -187,8 +189,8 @@ const MI_PAGE_QUEUE_WORD_SIZES: [usize; MI_BIN_COUNT] = [
     393_216,
     458_752,
     524_288,
-    crate::allocator::stats::MI_LARGE_MAX_OBJ_WSIZE + 1,
-    crate::allocator::stats::MI_LARGE_MAX_OBJ_WSIZE + 2,
+    MI_LARGE_MAX_OBJ_WSIZE + 1,
+    MI_LARGE_MAX_OBJ_WSIZE + 2,
 ];
 
 pub(crate) const fn page_queues_empty() -> [PageQueue; MI_BIN_COUNT] {
@@ -206,13 +208,10 @@ crate::pal::elf_hidden_static! {
         tld: AtomicPtr::new(TLD_EMPTY.as_ptr()),
         heap: AtomicPtr::new(ptr::null_mut()),
         refcount: AtomicUsize::new(1),
-        heartbeat: 0,
-        cookie: 0,
         random: RandomCtx::EMPTY,
         page_count: 0,
         page_retired_min: MI_BIN_FULL,
         page_retired_max: 0,
-        pages_full_size: 0,
         generic_count: 0,
         generic_collect_count: 0,
         tnext: ptr::null_mut(),
@@ -235,13 +234,10 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap {
     tld: AtomicPtr::new(ptr::addr_of!(TLD_MAIN).cast::<Tld>().cast_mut()),
     heap: AtomicPtr::new(ptr::addr_of!(HEAP_MAIN).cast::<HeapMeta>().cast_mut()),
     refcount: AtomicUsize::new(1),
-    heartbeat: 0,
-    cookie: 0,
     random: RandomCtx::MAIN_INIT,
     page_count: 0,
     page_retired_min: MI_BIN_FULL,
     page_retired_max: 0,
-    pages_full_size: 0,
     generic_count: 0,
     generic_collect_count: 0,
     tnext: ptr::null_mut(),
@@ -293,44 +289,9 @@ pub(crate) fn _mi_is_main_thread() -> bool {
     mi_is_main_thread_fast()
 }
 
-pub(crate) unsafe fn _mi_thread_done(theap: *mut ThreadHeap) {
-    unsafe { thread::done(theap) };
-}
-
 #[inline(never)]
 pub(crate) fn _mi_preloading() -> bool {
     OS_PRELOADING.load(Ordering::Relaxed)
-}
-
-/// # Safety
-/// `theap` may be null. With `guarded` enabled, a nonnull value must remain live
-/// initialized allocator metadata with stable heap/TLD ownership through the
-/// locality probe. Current-thread guarded fields and random state must be
-/// exclusively mutable. Option storage and any registered diagnostic callback
-/// plus opaque argument must remain valid; callback unwind, incompatible
-/// reentry, and teardown are excluded. Concurrent atomic option updates and
-/// protocol remote frees remain permitted. Without `guarded`, the pointer is
-/// not accessed.
-#[inline(never)]
-pub(crate) unsafe fn _mi_theap_guarded_init(theap: *mut ThreadHeap) {
-    // SAFETY: the raw boundary contract supplies the exact live/locality,
-    // option, guarded-field, and random-state obligations of the worker.
-    unsafe { thread::guarded_init(theap) };
-}
-
-/// # Safety
-/// `theap` may be null. A nonnull value must remain live initialized allocator
-/// metadata with stable heap/TLD ownership through the locality probe. If it is
-/// current-thread local, its allocation-policy fields must be exclusively
-/// mutable. Option storage and any registered diagnostic callback plus opaque
-/// argument must remain valid; callback unwind, incompatible reentry, and
-/// teardown are excluded. Concurrent atomic option updates and protocol remote
-/// frees remain permitted.
-#[inline(never)]
-pub(crate) unsafe fn _mi_theap_options_init(theap: *mut ThreadHeap) {
-    // SAFETY: the raw boundary contract supplies the worker's exact live,
-    // locality, option-access, and exclusive policy-field mutation obligations.
-    unsafe { thread::options_init(theap) };
 }
 
 fn mi_heap_main_init() {
@@ -348,73 +309,6 @@ fn mi_heap_main_init() {
             (*heap).subproc = subproc::main_addr();
         }
     });
-}
-
-pub(crate) unsafe fn _mi_theap_default_set(theap: *mut ThreadHeap) {
-    unsafe { tls::theap_default_set(theap) };
-}
-
-#[inline(never)]
-pub(crate) unsafe fn _mi_theap_cached_set(theap: *mut ThreadHeap) {
-    unsafe { tls::theap_cached_set(theap) };
-}
-
-/// Returns the current-thread default theap after successful initialization, or
-/// the static empty sentinel if initialization cannot provide one. The raw
-/// pointer carries no lifetime or dereference permission.
-#[inline(never)]
-pub(crate) fn _mi_theap_default_safe() -> *mut ThreadHeap {
-    thread::default_safe()
-}
-
-/// Returns the current thread's theap associated with the main heap after
-/// successful initialization, or the static empty sentinel if initialization
-/// cannot provide one. The raw pointer carries no lifetime or dereference
-/// permission.
-#[inline(never)]
-pub(crate) fn _mi_theap_main_safe() -> *mut ThreadHeap {
-    thread::main_safe()
-}
-
-/// Returns the current subproc without forcing thread-local initialization.
-/// Before a current-thread association exists, this returns the process-global
-/// main subproc. The raw pointer is non-owning and grants no dereference rights.
-#[inline(never)]
-pub(crate) fn _mi_subproc() -> *mut Subproc {
-    subproc::current_ptr()
-}
-
-/// Returns the current subprocess main heap, attempting the existing lazy
-/// process-main initialization when needed. The raw pointer is non-owning and
-/// grants no dereference or lifetime rights; it may remain null when a custom
-/// subprocess has no registered main heap.
-pub(crate) fn mi_heap_main() -> *mut HeapMeta {
-    subproc::heap_main()
-}
-
-#[inline]
-pub(crate) fn _mi_is_heap_main(heap: *const HeapMeta) -> bool {
-    subproc::is_heap_main(heap)
-}
-
-#[inline(never)]
-pub(crate) unsafe fn _mi_is_theap_main(theap: *const ThreadHeap) -> bool {
-    unsafe { subproc::is_theap_main(theap) }
-}
-
-/// Initialize per-thread allocator state for the current thread when it is not
-/// already set up. Initialization failure leaves the thread uninitialized.
-pub(crate) fn mi_thread_init() {
-    thread::init();
-}
-
-/// Calls `visit` for each heap of the process, under the heap-list lock, until
-/// it returns false.
-///
-/// # Safety
-/// `visit` must not take the heap-list lock or unwind.
-pub(crate) unsafe fn mi_visit_heaps(visit: impl FnMut(HeapPtr) -> bool) -> bool {
-    unsafe { subproc::visit_heaps(visit) }
 }
 
 unsafe fn mi_process_init_inner() {
@@ -444,10 +338,7 @@ unsafe fn mi_process_init_inner() {
             if !crate::allocator::init::_mi_thread_is_initialized()
                 && !thread::init_default().is_null()
             {
-                let heap = mi_heap_main();
-                if !heap.is_null() {
-                    (*heap).stats.threads.increase(1);
-                }
+                (*mi_heap_main()).stats.threads.increase(1);
             }
         }
     });
@@ -673,16 +564,16 @@ mod tests {
         }
     }
 
-    /// The main theap's one-time initialization runs: options apply to it and its cookie is drawn
-    /// from its random state (C 3.3.2 skips both).
+    /// The main theap's one-time initialization runs: options apply to it and its
+    /// random generator is seeded.
     #[test]
-    fn main_theap_initialization_applies_options_and_cookie() {
+    fn main_theap_initialization_applies_options_and_random() {
         unsafe { super::_mi_auto_process_init() };
         // SAFETY: process initialization has completed; these reads observe settled fields.
         unsafe {
             let theap = super::THEAP_MAIN.as_ptr();
             assert!((*theap).memid.is_static());
-            assert_ne!((*theap).cookie, 0);
+            assert!((*theap).random.is_initialized());
             let retain = crate::allocator::policy::CompatPolicy::thread_heap_policy()
                 .page_full_retain()
                 .get();

@@ -5,8 +5,8 @@ use super::aligned_failure;
 use crate::allocator::aligned::mi_malloc_aligned;
 #[cfg(mi_export_libc_aliases)]
 use crate::internal::_mi_align_up;
-use crate::internal::_mi_is_aligned;
 use crate::pal::{EINVAL, ENOMEM};
+use crate::types::ptr_is_aligned;
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
 #[cfg(any(test, mi_export_libc_aliases))]
@@ -39,7 +39,7 @@ pub unsafe extern "C" fn mi_posix_memalign(
     if q.is_null() {
         return ENOMEM;
     }
-    crate::internal::mi_assert_internal!(_mi_is_aligned(q, alignment));
+    crate::internal::mi_assert_internal!(ptr_is_aligned(q, alignment));
     unsafe { *p = q };
     0
 }
@@ -54,7 +54,7 @@ pub unsafe extern "C" fn mi_memalign(alignment: usize, size: usize) -> *mut c_vo
     if p.is_null() {
         return aligned_failure(alignment);
     }
-    crate::internal::mi_assert_internal!(_mi_is_aligned(p, alignment));
+    crate::internal::mi_assert_internal!(ptr_is_aligned(p, alignment));
     p
 }
 

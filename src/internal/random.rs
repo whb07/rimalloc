@@ -38,7 +38,7 @@ impl RandomCtx {
     };
 
     #[inline]
-    fn is_initialized(&self) -> bool {
+    pub(crate) fn is_initialized(&self) -> bool {
         self.input[0] != 0
     }
 
@@ -105,7 +105,7 @@ impl RandomCtx {
                     "unable to use secure randomness\n"
                 ));
             }
-            let mut x = os_random_weak(0);
+            let mut x = os_random_weak();
             for chunk in key.chunks_exact_mut(4) {
                 x = shuffle(x);
                 chunk.copy_from_slice(&(x as u32).to_le_bytes());
@@ -199,11 +199,10 @@ pub(crate) fn shuffle(mut x: usize) -> usize {
     x
 }
 
-/// Generates a non-zero weak seed from code address, `extra_seed`, and monotonic clock.
+/// Generates a non-zero weak seed from code address and monotonic clock.
 #[inline(never)]
-pub(crate) fn os_random_weak(extra_seed: usize) -> usize {
-    let mut x = (os_random_weak as *const () as usize) ^ extra_seed;
-    x ^= crate::pal::clock_now() as usize;
+fn os_random_weak() -> usize {
+    let mut x = (os_random_weak as *const () as usize) ^ (crate::pal::clock_now() as usize);
     let max = ((x ^ (x >> 17)) & 0x0F) + 1;
     let mut i = 0usize;
     while i < max || x == 0 {

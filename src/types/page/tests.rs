@@ -45,18 +45,15 @@ fn page_thread_id_preserves_flags_when_owner_changes() {
 fn xthread_delta_classifies_fast_and_slow_paths() {
     let tid = ThreadId::new(0x2000).expect("valid thread id");
     let local = PageThreadId::new(tid.get());
-    assert!(local.xor_current(tid).is_local_fast());
     assert_eq!(local.classify_free_path(tid), FreePathKind::LocalFast);
 
     let flagged = PageThreadId::new(tid.get() | PageFlags::IN_FULL_QUEUE.bits());
-    assert!(flagged.xor_current(tid).needs_local_slow());
     assert_eq!(
         flagged.classify_free_path(tid),
         FreePathKind::LocalSlowFlags
     );
 
     let remote = PageThreadId::new(0x4000);
-    assert!(remote.xor_current(tid).is_remote_plain());
     assert_eq!(remote.classify_free_path(tid), FreePathKind::RemotePlain);
 
     let remote_flagged = PageThreadId::new(0x4000 | PageFlags::IN_FULL_QUEUE.bits());

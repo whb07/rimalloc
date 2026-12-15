@@ -220,10 +220,10 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
     let page_ptr = page.page();
     let page_raw = page_ptr.as_ptr();
     let current_theap_raw = current_theap.ptr().as_ptr();
-    crate::internal::mi_assert_internal!(crate::internal::_mi_is_aligned(
+    crate::internal::mi_assert_internal!(crate::types::ptr_is_aligned(
         // SAFETY: the owned witness keeps initialized page geometry live and
         // stable; its slice start is readable for the alignment invariant.
-        unsafe { mi_page_slice_start(page_raw) }.cast(),
+        unsafe { mi_page_slice_start(page_raw) },
         MI_PAGE_ALIGN
     ));
     // SAFETY: stable live page geometry provides a valid start address in the
@@ -359,10 +359,10 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
         .map(|theap| theap.ptr().as_ptr())
         .unwrap_or(ptr::null_mut());
 
-    crate::internal::mi_assert_internal!(crate::internal::_mi_is_aligned(
+    crate::internal::mi_assert_internal!(crate::types::ptr_is_aligned(
         // SAFETY: the owned witness keeps initialized page geometry live and
         // stable; its slice start is readable for the alignment invariant.
-        unsafe { mi_page_slice_start(page) }.cast(),
+        unsafe { mi_page_slice_start(page) },
         MI_PAGE_ALIGN
     ));
     // SAFETY: stable page geometry provides a valid start in the page-map

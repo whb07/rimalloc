@@ -19,8 +19,8 @@ pub(crate) use constants::*;
 
 pub(crate) use ptr::{
     ArenaPtr, BlockPtr, HeapPtr, OsMemPtr, PageBlockLayout, PageBlockRange, PagePtr, PageQueuePtr,
-    SliceStart, SubprocPtr, ThreadHeapPtr, TldPtr, UserPtr, ptr_addr_diff, ptr_align_down,
-    ptr_align_up, ptr_exposed_addr, ptr_is_aligned,
+    SliceStart, SubprocPtr, ThreadHeapPtr, TldPtr, UserPtr, ptr_align_down, ptr_align_up,
+    ptr_is_aligned,
 };
 
 pub(crate) use scalar::{

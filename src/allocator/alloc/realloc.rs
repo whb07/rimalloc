@@ -5,7 +5,7 @@ use core::mem::size_of;
 use core::ptr;
 
 use crate::allocator::free::{_mi_usable_size_typed, mi_free};
-use crate::allocator::init::_mi_theap_default;
+use crate::allocator::init::{_mi_heap_theap, _mi_theap_default};
 use crate::allocator::page::{_mi_theap_or_default_typed, mi_page_heap};
 use crate::allocator::page_map::_mi_ptr_page;
 use crate::allocator::thread_heap::_mi_theap_heap;
@@ -19,10 +19,7 @@ use crate::types::{
 
 #[cfg(mi_export_msvc_aliases)]
 use super::calloc_request_or_report;
-use super::{
-    _mi_theap_malloc_zero_ex_typed, malloc_layout_or_report, mi_block_debug_fills,
-    mi_heap_borrowed_theap_local,
-};
+use super::{_mi_theap_malloc_zero_ex_typed, malloc_layout_or_report, mi_block_debug_fills};
 
 /// Zeroes the part of a block that a zeroed reallocation moves into but does
 /// not copy over: everything from `preserved` on.
@@ -151,17 +148,18 @@ unsafe fn mi_theap_realloc_validated_core(
     // zeroing: the prefix is about to be copied over, and `mi_realloc_zero_rest`
     // zeroes the rest only if needed.
     let block = unsafe { _mi_theap_malloc_zero_ex_typed(theap, layout.unzeroed(), None) }?;
-    let preserve = old.map(|old| crate::types::PreserveBytes::new(old.usable(), new_requested));
+    let copysize = old.map_or(0, |old| {
+        crate::types::PreserveBytes::new(old.usable(), new_requested).get()
+    });
     if layout.zeroed() == crate::types::Zeroed::Yes {
         // SAFETY: `block` was just allocated unzeroed and its page is untouched since.
-        unsafe { mi_realloc_zero_rest(block, preserve.map_or(0, |preserve| preserve.get())) };
+        unsafe { mi_realloc_zero_rest(block, copysize) };
     } else if newsize == 0 {
         // SAFETY: `block` is the newly allocated writable block.
         unsafe { *block.as_ptr() = 0 };
     }
     let old_usable = if let Some(old) = old {
         let p = old.ptr().as_ptr();
-        let copysize = crate::types::PreserveBytes::new(old.usable(), new_requested).get();
         // SAFETY: the caller keeps the old allocation readable and stable;
         // tracking is restored before the copy, which precedes this sole
         // terminal free with no later old-page access.
@@ -266,10 +264,7 @@ pub(crate) unsafe fn theap_realloc_layout(
 ))]
 #[inline]
 pub unsafe fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
-    let Some(layout) = malloc_layout_or_report(newsize, false) else {
-        return ptr::null_mut();
-    };
-    unsafe { theap_realloc_layout(_mi_theap_default(), p, layout, false) }
+    unsafe { realloc_with_usable(p, newsize, false, false) }
         .map_or(ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
@@ -322,8 +317,8 @@ pub(crate) unsafe fn heap_realloc_with_usable(
 ) -> Option<ReallocOutcome> {
     let heap = HeapPtr::new(heap)?;
     let layout = malloc_layout_or_report(newsize, zero)?;
-    let theap = unsafe { mi_heap_borrowed_theap_local(heap) }?;
-    unsafe { theap_realloc_layout(theap.ptr().as_ptr(), p, layout, in_place_grow) }
+    let theap = unsafe { _mi_heap_theap(heap.as_ptr()) }?;
+    unsafe { theap_realloc_layout(theap.as_ptr(), p, layout, in_place_grow) }
 }
 
 // Runs on every platform, unlike the Unix child-process tests in `alloc/tests.rs`:

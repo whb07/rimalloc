@@ -290,12 +290,10 @@ unsafe fn mi_reserve_os_memory_ex2(
 ///
 /// The OS configuration this reads is final once the process is initialized.
 pub(crate) fn mi_arena_eager_commit() -> bool {
-    match option_eager_commit_mode() {
-        EagerCommitMode::Auto => {
-            _mi_os_has_overcommit() || option_is_enabled(OptionId::AllowLargeOsPages)
-        }
-        EagerCommitMode::Enabled => true,
-        EagerCommitMode::Disabled => false,
+    match option_get(OptionId::ArenaEagerCommit) {
+        2 => _mi_os_has_overcommit() || option_is_enabled(OptionId::AllowLargeOsPages),
+        1 => true,
+        _ => false,
     }
 }
 

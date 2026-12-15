@@ -3,7 +3,7 @@
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{BCHUNK_BITS, BCHUNK_FIELDS, BFIELD_BITS, SetOutcome};
+use super::{BCHUNK_BITS, BCHUNK_FIELDS, BFIELD_BITS};
 
 /// Outcome of clearing one or more bits in a bitfield word or chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,14 +235,11 @@ pub(super) fn atomic_clear_once_set(b: &AtomicUsize, idx: usize) {
 }
 
 #[inline]
-pub(super) fn atomic_set_mask(b: &AtomicUsize, mask: usize) -> SetOutcome {
+/// Sets `mask` in `b`; returns `true` iff every masked bit was clear.
+pub(super) fn atomic_set_mask(b: &AtomicUsize, mask: usize) -> bool {
     crate::internal::mi_debug_assert!(mask != 0);
     let old = b.fetch_or(mask, Ordering::AcqRel);
-    let overlap = old & mask;
-    SetOutcome {
-        all_newly_set: overlap == 0,
-        already_set: overlap.count_ones() as usize,
-    }
+    old & mask == 0
 }
 
 #[inline]

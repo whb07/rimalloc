@@ -22,7 +22,7 @@ pub(crate) use tls::Tls;
 // The allocator reports its own errors with these numbers; there is no C
 // library `errno` to match.
 pub(crate) const ENOMEM: c_int = 12;
-#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+#[cfg(any(test, mi_errno))]
 pub(crate) const EINVAL: c_int = 22;
 
 /// IRQ- and preemption-aware test-and-test-and-set spinlock for freestanding
@@ -392,8 +392,6 @@ impl contract::Threads for Os {
 }
 
 impl contract::Services for Os {
-    type IrqState = usize;
-
     fn abort() -> ! {
         // SAFETY: `set_platform!` defines this symbol from `Platform::abort`.
         unsafe { platform::__rimalloc_hooks_v1_abort() }

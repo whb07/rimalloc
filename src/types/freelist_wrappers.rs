@@ -236,15 +236,10 @@ pub(crate) unsafe fn mi_block_nextx(
     };
     let link = unsafe { EncodedWord::read_from_raw(block) };
     // Derive the decoded next block's provenance from `(*page).start` (the
-    // page's root mutable backing pointer) when available, rather than `block`,
-    // so narrowed provenance from a freed `Box<T>` / `&mut T` / `&Block` is
-    // never propagated onto subsequent blocks in the free list.
-    let page_start = unsafe { ptr::read(ptr::addr_of!((*page).start)) };
-    let provenance = if page_start.is_null() {
-        block.cast_mut().cast::<c_void>()
-    } else {
-        page_start.cast::<c_void>()
-    };
+    // page's root mutable backing pointer) rather than `block`, so narrowed
+    // provenance from a freed `Box<T>` / `&mut T` / `&Block` is never
+    // propagated onto subsequent blocks in the free list.
+    let provenance = unsafe { ptr::read(ptr::addr_of!((*page).start)) }.cast::<c_void>();
     let next = if MI_ENCODE_FREELIST {
         mi_ptr_decode(page.cast(), provenance, link, keys).cast()
     } else {

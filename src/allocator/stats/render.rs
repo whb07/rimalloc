@@ -5,13 +5,12 @@ use core::{fmt, str};
 use crate::allocator::options::_mi_fputs;
 use crate::allocator::os::_mi_os_numa_node_count;
 use crate::allocator::page::{
-    MI_LARGE_MAX_OBJ_SIZE, MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE,
+    _mi_bin_size, MI_LARGE_MAX_OBJ_SIZE, MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE,
 };
 use crate::internal::stack_str::StackStr;
 
-use super::counters::{stats_bin_iter, stats_get_bin_size_typed};
 use super::process::process_info;
-use super::{LocalStats, StatCount, StatCounter};
+use super::{LocalStats, MI_BIN_HUGE, StatCount, StatCounter};
 
 /// Collects the statistics text and hands it to the diagnostic output a line
 /// at a time.
@@ -214,11 +213,10 @@ fn print_header(name: &str, out: &mut LineOut) {
 
 fn stats_print_bins(bins: &[StatCount], out: &mut LineOut) -> bool {
     let mut found = false;
-    for bin in stats_bin_iter() {
-        let stat = &bins[bin.as_usize()];
+    for (bin, stat) in bins.iter().enumerate().take(MI_BIN_HUGE + 1) {
         if stat.total > 0 {
             found = true;
-            let unit = stats_get_bin_size_typed(bin);
+            let unit = _mi_bin_size(bin);
             let pagekind = if unit <= MI_SMALL_MAX_OBJ_SIZE {
                 "S"
             } else if unit <= MI_MEDIUM_MAX_OBJ_SIZE {
@@ -228,8 +226,7 @@ fn stats_print_bins(bins: &[StatCount], out: &mut LineOut) -> bool {
             } else {
                 "H"
             };
-            let label =
-                StackStr::<64>::format(format_args!("bin{pagekind:>2}  {:>3}", bin.as_usize()));
+            let label = StackStr::<64>::format(format_args!("bin{pagekind:>2}  {bin:>3}"));
             stat_print(stat, label.as_str(), StatUnit::Blocks(unit as i64), out);
         }
     }

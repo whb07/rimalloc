@@ -121,14 +121,8 @@ impl CompatPolicy {
 
     #[inline(always)]
     pub(crate) const fn retire_expire(block_size: BlockSize) -> core::num::NonZeroU8 {
-        const SMALL: core::num::NonZeroU8 = match core::num::NonZeroU8::new(16) {
-            Some(n) => n,
-            None => unreachable!(),
-        };
-        const OTHER: core::num::NonZeroU8 = match core::num::NonZeroU8::new(4) {
-            Some(n) => n,
-            None => unreachable!(),
-        };
+        const SMALL: core::num::NonZeroU8 = core::num::NonZeroU8::new(16).unwrap();
+        const OTHER: core::num::NonZeroU8 = core::num::NonZeroU8::new(4).unwrap();
         if block_size.get() <= MI_SMALL_MAX_OBJ_SIZE {
             SMALL
         } else {

@@ -89,7 +89,6 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(PageMapIndex, usize);
     assert_layout!(PageMapSubIndex, usize);
     assert_layout!(Bin, u16);
-    assert_layout!(StatsBin, u16);
     assert_layout!(DirectBin, u16);
     assert_layout!(SliceCount, NonZeroU32);
     assert_layout!(ArenaIndex, u16);

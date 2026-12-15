@@ -24,8 +24,7 @@ use crate::allocator::page::{
 use crate::allocator::page::{
     mi_block_ptr_is_guarded, mi_page_all_free, mi_page_block_size, mi_page_has_interior_pointers,
     mi_page_is_abandoned_mapped, mi_page_is_full, mi_page_is_mostly_used, mi_page_is_owned,
-    mi_page_is_singleton, mi_page_queue, mi_page_start, mi_page_thread_free,
-    mi_page_usable_block_size,
+    mi_page_is_singleton, mi_page_queue, mi_page_thread_free, mi_page_usable_block_size,
 };
 use crate::allocator::page_map::{_mi_ptr_page, _mi_safe_ptr_page_registered};
 use crate::allocator::thread_heap::mi_theap_is_initialized;
@@ -81,22 +80,17 @@ unsafe fn mi_page_ptr_unalign_typed(
     page: crate::types::PagePtr,
     user: crate::types::UserPtr,
 ) -> crate::types::BlockPtr {
-    let start = unsafe { mi_page_start(page.as_ptr()) };
+    let start = unsafe { page.start() };
     let user_addr = user.as_ptr().addr();
-    let diff = user_addr.wrapping_sub(start.addr());
+    let diff = user_addr.wrapping_sub(start.as_ptr().addr());
     let block_size = unsafe { mi_page_block_size(page.as_ptr()) };
     let adjust = if block_size.is_power_of_two() {
         diff & (block_size - 1)
     } else {
         diff % block_size
     };
-    let block_addr = user_addr.wrapping_sub(adjust);
-    let block_raw = if start.is_null() {
-        user.as_ptr().with_addr(block_addr).cast::<Block>()
-    } else {
-        start.with_addr(block_addr).cast::<Block>()
-    };
-    unsafe { crate::types::BlockPtr::new_unchecked(block_raw) }
+    // SAFETY: the block start is a page block, so its address is nonzero.
+    unsafe { start.block_at(user_addr.wrapping_sub(adjust)) }
 }
 
 /// # Safety
@@ -192,7 +186,6 @@ pub(crate) unsafe fn mi_page_usable_size_of_typed(
             .unwrap_or_else(|_| crate::types::UsableSize::new(0));
     }
     if !MI_PADDING {
-        let _ = block;
         return unsafe { mi_page_usable_block_size(page) };
     }
 
@@ -210,13 +203,11 @@ pub(crate) unsafe fn mi_page_usable_size_of_typed(
 
 /// # Safety
 /// `page` must be nonnull and identify the live owning page of the freed block (pointer validity,
-/// lifetime, initialization, ownership). `block` must be the start of that live block (pointer
-/// validity, aliasing) but is otherwise ignored on non-stat builds. The page's usable-size and
+/// lifetime, initialization, ownership). The page's usable-size and
 /// block-size metadata must remain readable and stable (aliasing, threading), and the current
 /// thread's heap stats must be live and exclusively mutable (ownership, threading). No unwind is
 /// expected from stats helpers.
-unsafe fn mi_stat_free(page: *const Page, block: *const Block) {
-    let _ = block;
+unsafe fn mi_stat_free(page: *const Page) {
     if !crate::types::MI_STAT {
         return;
     }
@@ -282,7 +273,7 @@ unsafe fn mi_free_block_local(
     if !was_guarded {
         unsafe { mi_check_padding(page, block) };
     }
-    unsafe { mi_stat_free(page, block) };
+    unsafe { mi_stat_free(page) };
     if MI_TRACK_ENABLED {
         let usable = unsafe { mi_page_usable_size_of_typed(page, block, was_guarded).get() };
         unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
@@ -350,7 +341,7 @@ pub(crate) unsafe fn mi_free_block_mt(
     let block = bp.as_ptr();
     let was_guarded = block_wrapper.is_guarded();
 
-    unsafe { mi_stat_free(page, block) };
+    unsafe { mi_stat_free(page) };
     if MI_TRACK_ENABLED {
         let usable = unsafe { mi_page_usable_size_of_typed(page, block, was_guarded).get() };
         unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
@@ -513,13 +504,7 @@ unsafe fn mi_pointer_location(
         let block = if mi_page_has_interior_pointers(page_raw) || force_unalign {
             mi_page_ptr_unalign_typed(page, user)
         } else {
-            let start = mi_page_start(page_raw);
-            let block_raw = if start.is_null() {
-                user_raw.cast::<Block>()
-            } else {
-                start.with_addr(user_raw.addr()).cast::<Block>()
-            };
-            crate::types::BlockPtr::new_unchecked(block_raw)
+            page.start().block_at(user_raw.addr())
         };
         if assert_block_start && !mi_page_has_interior_pointers(page_raw) {
             crate::internal::mi_assert!(
@@ -533,10 +518,8 @@ unsafe fn mi_pointer_location(
                 block: crate::types::GuardedBlock::after_guarded_detection(block),
                 offset,
             }
-        } else if offset.0 != 0 {
-            crate::types::PointerLocation::Interior { block, offset }
         } else {
-            crate::types::PointerLocation::BlockStart(block)
+            crate::types::PointerLocation::Interior { block, offset }
         }
     }
 }
@@ -711,7 +694,6 @@ unsafe fn mi_prepare_validated_free(
 /// may occur only through the allocator atomics. Registered callbacks and opaque arguments
 /// must be valid for synchronous invocation, exclude incompatible reentry, and must not unwind.
 unsafe fn mi_free_validated(validated: crate::types::ValidatedFree) {
-    let _ = validated.user;
     // SAFETY: the primitive returns the executing thread id, and the validated page's owner word
     // remains live and protocol-stable while it is loaded and classified exactly once.
     let route = unsafe {
@@ -769,14 +751,8 @@ unsafe fn mi_free_fast_page(p: *mut c_void, page_ptr: crate::types::PagePtr) {
     // local mutation is exclusive and foreign publication uses the page's atomic protocol.
     unsafe {
         let current = pal::thread_id();
-        let start = mi_page_start(page_ptr.as_ptr());
-        let block_raw = if start.is_null() {
-            p.cast::<Block>()
-        } else {
-            start.with_addr(p.addr()).cast::<Block>()
-        };
         let block = crate::types::BlockForFree::from_block_start_unchecked(
-            crate::types::BlockPtr::new_unchecked(block_raw),
+            page_ptr.start().block_at(p.addr()),
         );
 
         match page_ptr.snapshot_free_route(current) {
@@ -1158,7 +1134,6 @@ pub(crate) unsafe fn mi_usable_size(p: *const c_void) -> usize {
 #[inline]
 pub(crate) unsafe fn mi_free_size(p: *mut c_void, size: usize) {
     unsafe {
-        let _ = size;
         if MI_DEBUG {
             let available = mi_route_usable_size(p, "mi_free_size");
             crate::internal::mi_assert!(p.is_null() || size <= available || available == 0);

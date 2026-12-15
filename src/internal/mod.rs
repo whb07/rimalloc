@@ -40,36 +40,6 @@ macro_rules! mi_debug_assert {
 }
 pub(crate) use mi_debug_assert;
 
-macro_rules! mi_debug_assert_eq {
-    ($left:expr, $right:expr $(,)?) => {{
-        if cfg!(debug_assertions) {
-            let left = &$left;
-            let right = &$right;
-            if !(*left == *right) {
-                $crate::internal::_mi_rust_assert_fail(
-                    concat!(stringify!($left), " == ", stringify!($right)),
-                    file!(),
-                    line!(),
-                )
-            }
-        }
-    }};
-    ($left:expr, $right:expr, $msg:literal $(,)?) => {{
-        if cfg!(debug_assertions) {
-            let left = &$left;
-            let right = &$right;
-            if !(*left == *right) {
-                $crate::internal::_mi_rust_assert_fail(
-                    concat!(stringify!($left), " == ", stringify!($right), ": ", $msg),
-                    file!(),
-                    line!(),
-                )
-            }
-        }
-    }};
-}
-pub(crate) use mi_debug_assert_eq;
-
 pub(crate) use mi_debug_assert as mi_assert;
 pub(crate) use mi_debug_assert as mi_assert_internal;
 

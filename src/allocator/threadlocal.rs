@@ -341,7 +341,7 @@ fn mi_thread_local_create_expand() -> bool {
     }
 
     unsafe {
-        Bitmap::init_in_place(newslots, newcount, true);
+        Bitmap::init_in_place(newslots, newcount);
         Bitmap::from_raw(newslots).init_set_range(oldcount, newcount - oldcount);
     }
     THREAD_LOCALS_FREE.store(newslots, Ordering::Release);

@@ -160,7 +160,7 @@ pub(super) fn current_thread_id() -> usize {
     let tid = pal::thread_id().get();
     crate::internal::mi_debug_assert!(tid > 1);
     crate::internal::mi_debug_assert!(tid != MI_THREADID_ABANDONED_MAPPED);
-    crate::internal::mi_debug_assert_eq!(tid & 0x03, 0);
+    crate::internal::mi_debug_assert!(tid.trailing_zeros() >= 2);
     tid
 }
 

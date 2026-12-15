@@ -133,12 +133,10 @@ fn os_page_size_preserves_nonzero_raw_value() {
 }
 
 #[test]
-fn diagnostic_and_alloc_failure_variants_are_distinct() {
+fn diagnostic_variants_are_distinct() {
     assert_ne!(DiagnosticError::Corruption, DiagnosticError::InvalidInput);
     assert_ne!(DiagnosticError::Overflow, DiagnosticError::OutOfMemory);
     assert_ne!(DiagnosticError::OutOfMemory, DiagnosticError::Recoverable);
-    assert_ne!(AllocFailure::InvalidAlignment, AllocFailure::Overflow);
-    assert_ne!(AllocFailure::Overflow, AllocFailure::OutOfMemory);
 }
 
 #[test]
@@ -152,19 +150,6 @@ fn bin_rejects_indexes_outside_page_queue_table() {
 
     let unchecked = unsafe { Bin::new_unchecked(3) };
     assert_eq!(unchecked.0, 3);
-}
-
-#[test]
-fn stats_bin_rejects_indexes_above_huge_bin() {
-    assert_eq!(StatsBin::new(0).map(StatsBin::get), Some(0));
-    assert_eq!(
-        StatsBin::new(crate::allocator::stats::MI_BIN_HUGE as u16).map(StatsBin::get),
-        Some(crate::allocator::stats::MI_BIN_HUGE as u16)
-    );
-    assert!(StatsBin::new((crate::allocator::stats::MI_BIN_HUGE + 1) as u16).is_none());
-
-    let unchecked = unsafe { StatsBin::new_unchecked(3) };
-    assert_eq!(unchecked.as_usize(), 3);
 }
 
 #[test]

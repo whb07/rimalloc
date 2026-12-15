@@ -88,6 +88,11 @@ impl OptionSpec {
     }
 }
 
+/// Every option, in [`OptionId::index`] order.
+pub(super) fn all_options() -> impl Iterator<Item = OptionId> {
+    OPTION_SPECS.iter().map(|spec| spec.option)
+}
+
 /// Compile-time option metadata and defaults, indexed by [`OptionId::index`].
 const OPTION_SPECS: [OptionSpec; OptionId::COUNT] = [
     OptionSpec::raw(OptionId::ShowErrors, DEFAULT_SHOW_ERRORS, "show_errors"),
@@ -183,7 +188,6 @@ const _: () = {
     let mut i = 0;
     while i < OptionId::COUNT {
         assert!(OPTION_SPECS[i].option.index() == i);
-        assert!(OptionId::ALL[i].index() == i);
         i += 1;
     }
 };

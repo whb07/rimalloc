@@ -29,7 +29,7 @@ use crate::pal::contract::{
 use crate::types::ThreadHeap;
 
 pub(crate) use lock::Lock;
-#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+#[cfg(any(test, mi_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
 
@@ -136,8 +136,6 @@ impl contract::Threads for Os {
 }
 
 impl contract::Services for Os {
-    type IrqState = ();
-
     const RANDOM_BUF_DURING_HEAP_INIT: bool = false;
 
     fn abort() -> ! {
@@ -188,12 +186,12 @@ impl contract::Services for Os {
         pinfo.peak_rss = usage.ru_maxrss as usize;
     }
 
-    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
+    #[cfg(any(test, mi_errno_get))]
     fn get_errno() -> c_int {
         posix::last_errno()
     }
 
-    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+    #[cfg(any(test, mi_errno))]
     fn set_errno(err: c_int) {
         posix::set_errno(err);
     }
@@ -206,12 +204,6 @@ impl contract::Services for Os {
         // SAFETY: the handlers are plain functions that live for the whole process.
         let _ = unsafe { sys::pthread_atfork(Some(prepare), Some(parent), Some(child)) };
     }
-
-    #[inline(always)]
-    fn irq_enter() {}
-
-    #[inline(always)]
-    unsafe fn irq_exit(_state: ()) {}
 }
 
 // The loader runs the allocator's process hooks through this section. Mach-O

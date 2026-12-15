@@ -18,7 +18,7 @@ pub(crate) type pthread_key_t = c_int;
 
 pub(crate) const EINTR: c_int = 4;
 pub(crate) const EAGAIN: c_int = 35;
-#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+#[cfg(any(test, mi_errno))]
 pub(crate) const ENOMEM: c_int = 12;
 pub(crate) const EINVAL: c_int = 22;
 

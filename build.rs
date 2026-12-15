@@ -401,6 +401,8 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(mi_pal, values(\"hooks\"))");
     println!("cargo:rustc-check-cfg=cfg(mi_os_process)");
     println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
+    println!("cargo:rustc-check-cfg=cfg(mi_errno)");
+    println!("cargo:rustc-check-cfg=cfg(mi_errno_get)");
 
     if target_os == "none" && !hooks_backend {
         println!("cargo:rustc-cfg=mi_pal=\"hooks\"");
@@ -435,6 +437,15 @@ fn main() {
     }
     if export_msvc_aliases {
         println!("cargo:rustc-cfg=mi_export_msvc_aliases");
+    }
+    // `mi_errno`: an exported entry point sets `errno`, so the PAL provides
+    // `set_errno`, `EINVAL` and `ENOMEM`. `mi_errno_get`: one also saves and
+    // restores it, so the PAL provides `get_errno`.
+    if export_libc_aliases || macos_interpose || export_msvc_aliases {
+        println!("cargo:rustc-cfg=mi_errno");
+    }
+    if export_libc_aliases || macos_interpose {
+        println!("cargo:rustc-cfg=mi_errno_get");
     }
 
     // The crate that builds the C artifact defines the panic handler unless

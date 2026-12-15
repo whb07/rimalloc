@@ -232,21 +232,25 @@ fn tld_alloc_non_main() -> *mut Tld {
             );
             return ptr::null_mut();
         };
-        let tld_raw = alloc.ptr.as_ptr().cast::<Tld>();
-        let tld = TldPtr::new_unchecked(tld_raw);
-        ptr::write(tld.memid_ptr(), alloc.memid);
-        tld.set_thread_heaps(None);
-        ptr::addr_of_mut!((*tld_raw).theaps_lock).write(AllocLock::new());
-        tld.set_subproc(Some(main_subproc));
-        tld.set_numa_node(crate::allocator::os::_mi_os_numa_node_typed());
-        tld.set_thread_id(Some(crate::pal::thread_id()));
+        let tld = alloc.ptr.as_ptr().cast::<Tld>();
         let thread_seq = main_subproc
             .thread_total_count_cell()
             .fetch_add(1, Ordering::Relaxed);
-        tld.set_thread_seq(thread_seq);
-        tld.set_is_in_threadpool(crate::pal::thread_is_in_threadpool());
+        ptr::write(
+            tld,
+            Tld {
+                thread_id: crate::pal::thread_id().get(),
+                thread_seq,
+                numa_node: crate::allocator::os::_mi_os_numa_node_typed().get(),
+                subproc: main_subproc.as_ptr(),
+                theaps: ptr::null_mut(),
+                theaps_lock: AllocLock::new(),
+                is_in_threadpool: crate::pal::thread_is_in_threadpool(),
+                memid: alloc.memid,
+            },
+        );
         crate::allocator::page::MI_PROCESS_MULTI_THREADED.store(true, Ordering::Relaxed);
-        tld.as_ptr()
+        tld
     }
 }
 

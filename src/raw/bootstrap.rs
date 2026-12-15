@@ -4,6 +4,7 @@
 #![cfg(target_family = "unix")]
 
 use core::ffi::c_void;
+use core::num::NonZeroUsize;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -90,9 +91,22 @@ pub(super) unsafe fn malloc(size: usize) -> *mut c_void {
             crate::pal::set_errno(crate::pal::ENOMEM);
             return ptr::null_mut();
         };
-        let Some(base) = crate::pal::bootstrap_mmap(map_size) else {
+        let Some(size) = NonZeroUsize::new(map_size) else {
             return ptr::null_mut();
         };
+        let request = crate::pal::OsAllocRequest {
+            size,
+            try_alignment: NonZeroUsize::MIN,
+            commit: crate::pal::CommitMode::Commit,
+            hint: None,
+            overcommit: false,
+            large_pages: crate::pal::LargePageRequest::default(),
+            os_tag: 0,
+        };
+        let Ok(mapping) = crate::pal::alloc(request) else {
+            return ptr::null_mut();
+        };
+        let base = mapping.ptr;
 
         let header = base.as_ptr().cast::<BootstrapHeader>();
         header.write(BootstrapHeader {
@@ -105,7 +119,7 @@ pub(super) unsafe fn malloc(size: usize) -> *mut c_void {
         if register(user) {
             user
         } else {
-            crate::pal::bootstrap_munmap(base, map_size);
+            let _ = crate::pal::free(base, map_size);
             ptr::null_mut()
         }
     }
@@ -149,7 +163,7 @@ pub(super) unsafe fn free(p: *mut c_void) -> bool {
         (*header).magic = 0;
         let map_size = (*header).map_size;
         if let Some(base) = NonNull::new(header.cast::<u8>()) {
-            crate::pal::bootstrap_munmap(base, map_size);
+            let _ = crate::pal::free(base, map_size);
         }
         true
     }

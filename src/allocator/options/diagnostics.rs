@@ -221,7 +221,7 @@ pub(crate) fn options_print() {
         "v{vermajor}.{verminor}.{verpatch} (Rust translation)\n"
     ));
 
-    for option in OptionId::ALL {
+    for option in storage::all_options() {
         let value = storage::option_get(option);
         let spec = storage::option_spec(option);
         let unit = if spec.uses_kib() { "KiB" } else { "" };

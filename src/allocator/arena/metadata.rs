@@ -104,8 +104,7 @@ impl MetadataCursor {
         let count = slice_count.get() as usize;
         let bytes = Bitmap::layout(count).bytes;
         let bitmap = self.advance(bytes).cast::<Bitmap>();
-        let written = unsafe { Bitmap::init_in_place(bitmap, count, true) };
-        crate::internal::mi_assert_internal!(written == bytes);
+        unsafe { Bitmap::init_in_place(bitmap, count) };
         bitmap
     }
 
@@ -118,8 +117,7 @@ impl MetadataCursor {
         let count = slice_count.get() as usize;
         let bytes = BinnedBitmap::layout(count).bytes;
         let bbitmap = self.advance(bytes).cast::<BinnedBitmap>();
-        let written = unsafe { BinnedBitmap::init_in_place(bbitmap, count, true) };
-        crate::internal::mi_assert_internal!(written == bytes);
+        unsafe { BinnedBitmap::init_in_place(bbitmap, count) };
         bbitmap
     }
 

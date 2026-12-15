@@ -34,7 +34,7 @@ use crate::types::MI_MIB;
 use crate::types::ThreadHeap;
 
 pub(crate) use lock::Lock;
-#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+#[cfg(any(test, mi_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
 
@@ -274,8 +274,6 @@ impl contract::Threads for Os {
 }
 
 impl contract::Services for Os {
-    type IrqState = ();
-
     /// The system's generator can take loader and heap locks.
     const RANDOM_BUF_DURING_HEAP_INIT: bool = false;
 
@@ -371,7 +369,7 @@ impl contract::Services for Os {
         }
     }
 
-    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
+    #[cfg(any(test, mi_errno_get))]
     fn get_errno() -> c_int {
         // SAFETY: UCRT's `_errno()` returns this thread's errno slot.
         let slot = unsafe { sys::_errno() };
@@ -383,7 +381,7 @@ impl contract::Services for Os {
         }
     }
 
-    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+    #[cfg(any(test, mi_errno))]
     fn set_errno(err: c_int) {
         // SAFETY: UCRT's `_errno()` returns this thread's writable errno slot.
         let slot = unsafe { sys::_errno() };
@@ -478,12 +476,6 @@ impl contract::Services for Os {
             }
         }
     }
-
-    #[inline(always)]
-    fn irq_enter() {}
-
-    #[inline(always)]
-    unsafe fn irq_exit(_state: ()) {}
 }
 
 /// Returns true if the PE image at `module` has `IMAGE_FILE_DLL` set.

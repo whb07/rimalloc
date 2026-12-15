@@ -37,8 +37,7 @@ impl OsAlignment {
 
     #[inline]
     pub(super) fn align_up(self, value: usize) -> Option<usize> {
-        let mask = self.0 - 1;
-        value.checked_add(mask).map(|sum| sum & !mask)
+        value.checked_next_multiple_of(self.0)
     }
 
     #[inline]
@@ -72,7 +71,7 @@ impl OsPageRange {
         let address = ptr_exposed_addr(addr);
         let end = address.checked_add(size.get())?;
         let alignment = page_size.get();
-        let aligned_start = address - (address % alignment);
+        let aligned_start = crate::internal::_mi_align_down(address, alignment);
         let aligned_end = end.checked_next_multiple_of(alignment)?;
         Self::from_bounds(start, aligned_start, aligned_end)
     }
@@ -91,7 +90,7 @@ impl OsPageRange {
         let end = address.checked_add(size.get())?;
         let alignment = page_size.get();
         let aligned_start = address.checked_next_multiple_of(alignment)?;
-        let aligned_end = end - (end % alignment);
+        let aligned_end = crate::internal::_mi_align_down(end, alignment);
         Self::from_bounds(start, aligned_start, aligned_end)
     }
 

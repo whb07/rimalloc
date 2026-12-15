@@ -462,24 +462,6 @@ unsafe fn mi_theap_malloc_generic(
     block
 }
 
-fn optional_alignment_or_report(
-    alignment: usize,
-) -> Result<Option<crate::types::Alignment>, crate::types::AllocFailure> {
-    if alignment == 0 {
-        return Ok(None);
-    }
-    if let Some(align) = crate::types::Alignment::new(alignment) {
-        return Ok(Some(align));
-    }
-    _mi_error_message_fmt(
-        DiagnosticError::Overflow,
-        format_args!(
-            "allocation alignment must be zero or a power-of-two (alignment {alignment})\n"
-        ),
-    );
-    Err(crate::types::AllocFailure::InvalidAlignment)
-}
-
 /// Whether a block of `page` that is handed out without zeroing is filled with
 /// `MI_DEBUG_UNINIT`.
 ///
@@ -639,18 +621,15 @@ pub(super) unsafe fn mi_heap_borrowed_theap_local(heap: HeapPtr) -> Option<Threa
 /// callbacks and their opaque arguments reached synchronously must remain valid,
 /// must not incompatibly reenter the selected heap's local allocation state,
 /// and must not unwind. If nonnull, `usable` must be aligned and uniquely
-/// writable for one `usize` throughout the call. `huge_alignment` may be
-/// arbitrary and is validated before allocation; when a request is small
-/// (`size <= MI_SMALL_SIZE_MAX`), it must be zero.
+/// writable for one `usize` throughout the call. When a request is small
+/// (`size <= MI_SMALL_SIZE_MAX`), `huge_alignment` must be `None`.
 #[inline(always)]
 pub(crate) unsafe fn _mi_theap_malloc_zero_ex(
     theap: *mut ThreadHeap,
     size: usize,
     zero: bool,
-    huge_alignment: usize,
+    huge_alignment: Option<crate::types::Alignment>,
 ) -> Option<AllocatedBlock> {
-    crate::internal::mi_assert!((huge_alignment & 1) == 0);
-    let huge_alignment = optional_alignment_or_report(huge_alignment).ok()?;
     let layout = malloc_layout_or_report(size, zero)?;
     let lazy_null = MI_THEAP_INITASNULL && theap.is_null();
     // SAFETY: the raw-boundary contract limits `theap` to resolver-accepted
@@ -719,7 +698,7 @@ pub(crate) unsafe fn _mi_theap_malloc_zero(
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
-    unsafe { _mi_theap_malloc_zero_ex(theap, size, zero, 0) }
+    unsafe { _mi_theap_malloc_zero_ex(theap, size, zero, None) }
 }
 
 /// [`_mi_theap_malloc_zero`] for entry points that return a bare pointer; see
@@ -734,7 +713,7 @@ pub(crate) unsafe fn _mi_theap_malloc_zero_ptr(
     zero: bool,
 ) -> *mut c_void {
     // SAFETY: forwarded from this function's contract.
-    unsafe { _mi_theap_malloc_zero_ex(theap, size, zero, 0) }
+    unsafe { _mi_theap_malloc_zero_ex(theap, size, zero, None) }
         .map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
 }
 

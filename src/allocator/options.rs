@@ -55,55 +55,10 @@ pub(crate) enum OptionId {
 impl OptionId {
     pub(crate) const COUNT: usize = 34;
 
-    pub(crate) const ALL: [Self; Self::COUNT] = [
-        Self::ShowErrors,
-        Self::ShowStats,
-        Self::Verbose,
-        Self::ArenaEagerCommit,
-        Self::PurgeDecommits,
-        Self::AllowLargeOsPages,
-        Self::PurgeDelay,
-        Self::UseNumaNodes,
-        Self::DisallowOsAlloc,
-        Self::OsTag,
-        Self::MaxErrors,
-        Self::MaxWarnings,
-        Self::DestroyOnExit,
-        Self::ArenaReserve,
-        Self::ArenaPurgeMult,
-        Self::DisallowArenaAlloc,
-        Self::GuardedMin,
-        Self::GuardedMax,
-        Self::GuardedPrecise,
-        Self::GuardedSampleRate,
-        Self::GuardedSampleSeed,
-        Self::GenericCollect,
-        Self::PageReclaimOnFree,
-        Self::PageFullRetain,
-        Self::PageMaxCandidates,
-        Self::MaxVaBits,
-        Self::PageMapCommit,
-        Self::PageCommitOnDemand,
-        Self::PageMaxReclaim,
-        Self::PageCrossThreadMaxReclaim,
-        Self::AllowThp,
-        Self::MinimalPurgeSize,
-        Self::ArenaMaxObjectSize,
-        Self::ArenaIsNumaLocal,
-    ];
-
     #[inline(always)]
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
-}
-
-/// Interpreted arena eager-commit policy from [`OptionId::ArenaEagerCommit`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EagerCommitMode {
-    Disabled,
-    Enabled,
-    Auto,
 }
 
 #[inline]
@@ -113,18 +68,9 @@ pub(crate) fn option_get_fast(option: OptionId) -> i64 {
     storage::option_get_fast(option)
 }
 
-#[inline]
-pub(crate) fn option_eager_commit_mode() -> EagerCommitMode {
-    match option_get(OptionId::ArenaEagerCommit) {
-        2 => EagerCommitMode::Auto,
-        1 => EagerCommitMode::Enabled,
-        _ => EagerCommitMode::Disabled,
-    }
-}
-
 #[inline(never)]
 pub(crate) fn options_init() {
-    for option in OptionId::ALL {
+    for option in storage::all_options() {
         let _ = option_get(option);
     }
 

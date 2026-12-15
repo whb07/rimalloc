@@ -44,15 +44,6 @@ pub(crate) struct BitmapLayout {
     pub(crate) chunk_count: usize,
 }
 
-/// Outcome of setting a range of bits in a bitmap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SetOutcome {
-    /// True iff every bit in the range was previously clear.
-    pub(crate) all_newly_set: bool,
-    /// Number of bits in the range that were already set before this operation.
-    pub(crate) already_set: usize,
-}
-
 /// Decision returned by a [`BitmapRef::try_find_and_claim`] visitor after a
 /// candidate bit has been cleared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,30 +133,20 @@ impl Bitmap {
         }
     }
 
-    /// Initializes a bitmap in place inside caller-provided storage and returns
-    /// its total byte size.
+    /// Initializes a bitmap in place inside caller-provided zeroed storage.
     ///
     /// # Safety
     /// `ptr` must be aligned to `align_of::<Self>()` and point to at least
-    /// `Self::layout(bit_count).bytes` bytes of writable storage. If
-    /// `already_zero` is true, that storage must already be zeroed.
-    pub(crate) unsafe fn init_in_place(
-        ptr: *mut Self,
-        bit_count: usize,
-        already_zero: bool,
-    ) -> usize {
+    /// `Self::layout(bit_count).bytes` bytes of zeroed writable storage.
+    pub(crate) unsafe fn init_in_place(ptr: *mut Self, bit_count: usize) {
         let layout = Self::layout(bit_count);
         if layout.bytes == 0 {
-            return 0;
+            return;
         }
         crate::internal::mi_debug_assert!(layout.chunk_count <= BITMAP_MAX_CHUNK_COUNT);
         unsafe {
-            if !already_zero {
-                ptr::write_bytes(ptr.cast::<u8>(), 0, layout.bytes);
-            }
             (*ptr::addr_of!((*ptr).chunk_count)).store(layout.chunk_count, Ordering::Release);
         }
-        layout.bytes
     }
 
     /// Borrows an initialized [`Bitmap`] allocation as a safe [`BitmapRef`].
@@ -202,31 +183,21 @@ impl BinnedBitmap {
         }
     }
 
-    /// Initializes a binned bitmap in place inside caller-provided storage and
-    /// returns its total byte size.
+    /// Initializes a binned bitmap in place inside caller-provided zeroed storage.
     ///
     /// # Safety
     /// `ptr` must be aligned to `align_of::<Self>()` and point to at least
-    /// `Self::layout(bit_count).bytes` bytes of writable storage. If
-    /// `already_zero` is true, that storage must already be zeroed.
-    pub(crate) unsafe fn init_in_place(
-        ptr: *mut Self,
-        bit_count: usize,
-        already_zero: bool,
-    ) -> usize {
+    /// `Self::layout(bit_count).bytes` bytes of zeroed writable storage.
+    pub(crate) unsafe fn init_in_place(ptr: *mut Self, bit_count: usize) {
         let layout = Self::layout(bit_count);
         if layout.bytes == 0 {
-            return 0;
+            return;
         }
         crate::internal::mi_debug_assert!(layout.chunk_count <= BITMAP_MAX_CHUNK_COUNT);
         unsafe {
-            if !already_zero {
-                ptr::write_bytes(ptr.cast::<u8>(), 0, layout.bytes);
-            }
             (*ptr::addr_of!((*ptr).chunk_count)).store(layout.chunk_count, Ordering::Release);
             (*ptr::addr_of!((*ptr).bit_count)).store(bit_count, Ordering::Release);
         }
-        layout.bytes
     }
 
     /// Borrows an initialized [`BinnedBitmap`] allocation as a safe [`BinnedBitmapRef`].
@@ -386,7 +357,7 @@ impl BitChunk {
     }
 
     #[inline]
-    fn set_range_up_to_field(&self, cidx: usize, n: usize) -> SetOutcome {
+    fn set_range_up_to_field(&self, cidx: usize, n: usize) -> bool {
         crate::internal::mi_debug_assert!(cidx < BCHUNK_BITS);
         crate::internal::mi_debug_assert!(n > 0 && n <= BFIELD_BITS);
         let field = cidx / BFIELD_BITS;
@@ -397,40 +368,27 @@ impl BitChunk {
             let first = BFIELD_BITS - idx;
             crate::internal::mi_debug_assert!(first < n);
             crate::internal::mi_debug_assert!(field + 1 < BCHUNK_FIELDS);
-            let out1 = atomic_set_mask(&self.bfields[field], field_mask(first, idx));
-            let out2 = atomic_set_mask(&self.bfields[field + 1], field_mask(n - first, 0));
-            SetOutcome {
-                all_newly_set: out1.all_newly_set && out2.all_newly_set,
-                already_set: out1.already_set + out2.already_set,
-            }
+            let newly_set1 = atomic_set_mask(&self.bfields[field], field_mask(first, idx));
+            let newly_set2 = atomic_set_mask(&self.bfields[field + 1], field_mask(n - first, 0));
+            newly_set1 && newly_set2
         }
     }
 
     #[inline(never)]
-    fn set_range_multi(&self, cidx: usize, n: usize) -> SetOutcome {
+    fn set_range_multi(&self, cidx: usize, n: usize) -> bool {
         crate::internal::mi_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
         let mut all_newly_set = true;
-        let mut already_set = 0usize;
         for (field, mask) in FieldMasks::new(cidx, n) {
-            let out = atomic_set_mask(&self.bfields[field], mask);
-            all_newly_set &= out.all_newly_set;
-            already_set += out.already_set;
+            all_newly_set &= atomic_set_mask(&self.bfields[field], mask);
         }
-        SetOutcome {
-            all_newly_set,
-            already_set,
-        }
+        all_newly_set
     }
 
     #[inline]
-    fn set_range(&self, cidx: usize, n: usize) -> SetOutcome {
+    fn set_range(&self, cidx: usize, n: usize) -> bool {
         crate::internal::mi_debug_assert!(n > 0 && n <= BCHUNK_BITS);
         if n == 1 {
-            let newly_set = self.set_bit(cidx);
-            SetOutcome {
-                all_newly_set: newly_set,
-                already_set: usize::from(!newly_set),
-            }
+            self.set_bit(cidx)
         } else if n <= BFIELD_BITS {
             self.set_range_up_to_field(cidx, n)
         } else {
@@ -795,29 +753,20 @@ impl BitmapRef<'_> {
     /// Sets a single bit; returns `true` if it transitioned from 0 to 1.
     #[inline]
     pub(crate) fn set_bit(&self, idx: usize) -> bool {
-        self.set_range(idx, 1).all_newly_set
+        self.set_range(idx, 1)
     }
 
-    /// Sets `n` bits starting at `idx` and reports how many were already set.
-    pub(crate) fn set_range(&self, idx: usize, n: usize) -> SetOutcome {
+    /// Sets `n` bits starting at `idx`; returns `true` iff every bit was clear.
+    pub(crate) fn set_range(&self, idx: usize, n: usize) -> bool {
         let Some(n) = self.clamp_range(idx, n) else {
-            return SetOutcome {
-                all_newly_set: false,
-                already_set: 0,
-            };
+            return false;
         };
         let mut all_newly_set = true;
-        let mut already_set = 0usize;
         for (chunk_idx, cidx, len) in ChunkSlices::new(idx, n) {
-            let out = self.chunks[chunk_idx].set_range(cidx, len);
-            all_newly_set &= out.all_newly_set;
-            already_set += out.already_set;
+            all_newly_set &= self.chunks[chunk_idx].set_range(cidx, len);
             self.mark_chunk_nonempty(chunk_idx);
         }
-        SetOutcome {
-            all_newly_set,
-            already_set,
-        }
+        all_newly_set
     }
 
     /// Clears a single bit; returns `true` if it transitioned from 1 to 0.
@@ -1140,9 +1089,7 @@ impl BinnedBitmapRef<'_> {
         };
         let mut all_newly_set = true;
         for (chunk_idx, cidx, len) in ChunkSlices::new(idx, n) {
-            all_newly_set &= self.base.chunks[chunk_idx]
-                .set_range(cidx, len)
-                .all_newly_set;
+            all_newly_set &= self.base.chunks[chunk_idx].set_range(cidx, len);
             self.mark_chunk_nonempty(chunk_idx, true);
         }
         all_newly_set
@@ -1408,15 +1355,11 @@ mod tests {
         let bitmap = storage.init(1024);
         assert!(bitmap.is_all_clear());
 
-        let out = bitmap.set_range(10, 3);
-        assert!(out.all_newly_set);
-        assert_eq!(out.already_set, 0);
+        assert!(bitmap.set_range(10, 3));
         assert!(bitmap.all_set(10, 3));
         assert_eq!(bitmap.popcount(), 3);
 
-        let out = bitmap.set_range(11, 2);
-        assert!(!out.all_newly_set);
-        assert_eq!(out.already_set, 2);
+        assert!(!bitmap.set_range(11, 2));
         assert_eq!(bitmap.popcount(), 3);
 
         assert!(bitmap.clear_range(11, 2));
@@ -1429,7 +1372,7 @@ mod tests {
     fn bitmap_traversal_visits_bits_and_ranges() {
         let storage = TestBitmap::<2>::zeroed();
         let bitmap = storage.init(1024);
-        assert!(bitmap.set_range(2, 3).all_newly_set);
+        assert!(bitmap.set_range(2, 3));
 
         let mut visits = std::vec::Vec::new();
         let flow = bitmap.for_each_set(|idx| {
@@ -1441,7 +1384,7 @@ mod tests {
 
         let range_storage = TestBitmap::<2>::zeroed();
         let range_bitmap = range_storage.init(1024);
-        assert!(range_bitmap.set_range(16, 4).all_newly_set);
+        assert!(range_bitmap.set_range(16, 4));
 
         let mut ranges = std::vec::Vec::new();
         let flow = range_bitmap.drain_set_ranges(|start, len| {
@@ -1639,10 +1582,8 @@ mod tests {
         // SAFETY: `bit_count == 0` has a 0-byte layout and must return early
         // without dereferencing the pointer.
         unsafe {
-            assert_eq!(Bitmap::init_in_place(bitmap_ptr, 0, false), 0);
-            assert_eq!(Bitmap::init_in_place(bitmap_ptr, 0, true), 0);
-            assert_eq!(BinnedBitmap::init_in_place(bbitmap_ptr, 0, false), 0);
-            assert_eq!(BinnedBitmap::init_in_place(bbitmap_ptr, 0, true), 0);
+            Bitmap::init_in_place(bitmap_ptr, 0);
+            BinnedBitmap::init_in_place(bbitmap_ptr, 0);
         }
     }
 }

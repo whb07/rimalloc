@@ -10,10 +10,7 @@ use crate::allocator::arena_meta::_mi_meta_free;
 use crate::allocator::init::_mi_page_associated_theap_peek;
 use crate::allocator::init::mi_heap_main;
 use crate::allocator::init::{_mi_is_heap_main, _mi_preloading, _mi_subproc, _mi_thread_id};
-use crate::allocator::options::{
-    EagerCommitMode, OptionId, option_eager_commit_mode, option_get, option_get_size,
-    option_is_enabled,
-};
+use crate::allocator::options::{OptionId, option_get, option_get_size, option_is_enabled};
 use crate::allocator::os::{
     _mi_os_alloc_aligned, _mi_os_alloc_aligned_at_offset, _mi_os_minimal_purge_size, OsAllocation,
 };
@@ -426,9 +423,7 @@ unsafe fn mi_arena_try_alloc_at(
         }
     }
     if initially_zero {
-        let is_zero = slices_dirty
-            .set_range(slice_index, slice_count)
-            .all_newly_set;
+        let is_zero = slices_dirty.set_range(slice_index, slice_count);
         claim.memid_mut().set_initially_zero(is_zero);
     }
 
@@ -1925,7 +1920,7 @@ mod claim_tests {
         let bitmap = bitmap_storage.as_mut_ptr();
         // SAFETY: the stack bitmap and arena remain live throughout `test`.
         unsafe {
-            BinnedBitmap::init_in_place(bitmap, 16, true);
+            BinnedBitmap::init_in_place(bitmap, 16);
             assert!(BinnedBitmap::from_raw(bitmap).set_range(5, 3));
 
             let mut arena = MaybeUninit::<Arena>::zeroed();
@@ -1987,7 +1982,7 @@ mod claim_tests {
         // SAFETY: all raw fixtures are initialized and remain live through the
         // pending transaction; the None memid makes backing release a no-op.
         unsafe {
-            Bitmap::init_in_place(bitmap, 16, true);
+            Bitmap::init_in_place(bitmap, 16);
 
             let mut arena_pages = MaybeUninit::<ArenaPages>::zeroed();
             ptr::addr_of_mut!((*arena_pages.as_mut_ptr()).pages).write(bitmap);
@@ -2021,7 +2016,7 @@ mod claim_tests {
         // SAFETY: raw bitmap fixtures remain initialized and live through both
         // pending transactions; the None memid makes backing release a no-op.
         unsafe {
-            Bitmap::init_in_place(bitmap, 16, true);
+            Bitmap::init_in_place(bitmap, 16);
             let mut arena_pages = MaybeUninit::<ArenaPages>::zeroed();
             ptr::addr_of_mut!((*arena_pages.as_mut_ptr()).pages).write(bitmap);
             let mut backing = MaybeUninit::<u8>::uninit();

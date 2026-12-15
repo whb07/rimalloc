@@ -900,18 +900,6 @@ unsafe fn optimized_memcpy_avx2_nt(dest: *mut u8, src: *const u8, n: usize) -> *
     }
 }
 
-use core::ffi::c_void;
-
-/// # Safety
-/// For `n > 0`, `src` must point to `n` initialized readable bytes and `dst` to
-/// `n` writable bytes; the regions must be disjoint. No alignment is required.
-/// For `n == 0`, neither pointer is accessed and each may be null or dangling.
-#[inline]
-pub unsafe fn _mi_memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    // SAFETY: the public contract supplies the complete byte ranges; the
-    // dispatcher independently selects an AVX2 or scalar implementation.
-    unsafe { optimized_memcpy_unified(dst.cast::<u8>(), src.cast::<u8>(), n).cast::<c_void>() }
-}
 
 #[cfg(test)]
 mod tests {

@@ -311,10 +311,6 @@ pub(crate) trait Threads {
 /// `abort` and the optional services. A backend that lacks a service keeps the
 /// default, and the core behaves correctly with it.
 pub(crate) trait Services {
-    /// Saved interrupt/preemption state returned by [`Services::irq_enter`].
-    /// `()` on hosted OSes so [`crate::pal::IrqGuard`] is zero-sized.
-    type IrqState: Copy;
-
     /// False if [`Services::random_buf`] may allocate or take C library
     /// locks, so a thread heap being initialized must seed itself weakly and
     /// reseed once it is usable.
@@ -369,12 +365,12 @@ pub(crate) trait Services {
     #[cfg(mi_os_process)]
     fn process_info(_pinfo: &mut ProcessInfo) {}
 
-    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
+    #[cfg(any(test, mi_errno_get))]
     fn get_errno() -> c_int {
         0
     }
 
-    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+    #[cfg(any(test, mi_errno))]
     fn set_errno(_err: c_int) {}
 
     /// Registers the allocator's `fork` handlers.
@@ -387,11 +383,15 @@ pub(crate) trait Services {
 
     /// Masks local interrupts/preemption across short two-step atomic bitmap
     /// handoffs where an interrupting handler on the same CPU could otherwise
-    /// spin-wait on the cleared bit.
-    fn irq_enter() -> Self::IrqState;
+    /// spin-wait on the cleared bit. A no-op on hosted OSes.
+    #[inline(always)]
+    fn irq_enter() -> usize {
+        0
+    }
 
     /// Restores the state returned by [`Services::irq_enter`].
-    unsafe fn irq_exit(state: Self::IrqState);
+    #[inline(always)]
+    unsafe fn irq_exit(_state: usize) {}
 }
 
 /// The allocator's mutual-exclusion lock. Locks live in statics and inside

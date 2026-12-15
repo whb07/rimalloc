@@ -6,7 +6,7 @@
 
 mod contract;
 
-#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+#[cfg(any(test, mi_errno))]
 use core::ffi::c_int;
 use core::ffi::{CStr, c_void};
 use core::ptr::NonNull;
@@ -105,43 +105,6 @@ mod fmt_linux;
 #[path = "backend/windows.rs"]
 mod fmt_windows;
 
-#[cfg(all(
-    target_family = "unix",
-    not(mi_pal = "hooks"),
-    not(mi_c_malloc_fast),
-    not(miri),
-    any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
-))]
-pub(crate) unsafe fn bootstrap_mmap(size: usize) -> Option<NonNull<u8>> {
-    use backend::sys;
-    let base = unsafe {
-        sys::mmap(
-            core::ptr::null_mut(),
-            size,
-            sys::PROT_READ | sys::PROT_WRITE,
-            sys::MAP_PRIVATE | sys::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if base.is_null() || base == sys::MAP_FAILED {
-        None
-    } else {
-        NonNull::new(base.cast::<u8>())
-    }
-}
-
-#[cfg(all(
-    target_family = "unix",
-    not(mi_pal = "hooks"),
-    not(mi_c_malloc_fast),
-    not(miri),
-    any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
-))]
-pub(crate) unsafe fn bootstrap_munmap(addr: NonNull<u8>, size: usize) {
-    let _ = unsafe { backend::sys::munmap(addr.as_ptr().cast::<c_void>(), size) };
-}
-
 cfg_select! {
     // The x86-64 copy is written with SSE2, which kernel targets leave off.
     all(target_arch = "x86_64", target_feature = "sse2") => {
@@ -185,24 +148,17 @@ macro_rules! elf_hidden_static {
 pub(crate) use elf_hidden_static;
 
 pub(crate) use backend::Lock;
-#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+#[cfg(any(test, mi_errno))]
 pub(crate) use backend::{EINVAL, ENOMEM};
 
-/// RAII guard for short local IRQ-critical bitmap handoffs; zero-sized no-op
-/// on every hosted OS backend.
+/// RAII guard for short local IRQ-critical bitmap handoffs; a no-op on every
+/// hosted OS backend.
 ///
 /// `!Send + !Sync` so a guard cannot be dropped on a different thread/CPU.
-pub(crate) struct IrqGuard(
-    <Os as Services>::IrqState,
-    core::marker::PhantomData<*const ()>,
-);
-
-#[cfg(not(any(mi_pal = "hooks", target_os = "none")))]
-const _: () = assert!(size_of::<IrqGuard>() == 0);
+pub(crate) struct IrqGuard(usize, core::marker::PhantomData<*const ()>);
 
 impl IrqGuard {
     #[inline(always)]
-    #[allow(clippy::unit_arg)]
     pub(crate) fn enter() -> Self {
         Self(<Os as Services>::irq_enter(), core::marker::PhantomData)
     }
@@ -210,7 +166,6 @@ impl IrqGuard {
 
 impl Drop for IrqGuard {
     #[inline(always)]
-    #[allow(clippy::unit_arg)]
     fn drop(&mut self) {
         // SAFETY: `self.0` was returned by `irq_enter` on this thread/CPU.
         unsafe { <Os as Services>::irq_exit(self.0) };
@@ -485,14 +440,14 @@ pub(crate) fn process_info(pinfo: &mut ProcessInfo) {
 }
 
 /// Reads the calling thread's `errno`, where there is one (`0` otherwise).
-#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
+#[cfg(any(test, mi_errno_get))]
 #[inline(always)]
 pub(crate) fn get_errno() -> c_int {
     <Os as Services>::get_errno()
 }
 
 /// Publishes `err` to the calling thread's `errno`, where there is one.
-#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+#[cfg(any(test, mi_errno))]
 #[inline(always)]
 pub(crate) fn set_errno(err: c_int) {
     <Os as Services>::set_errno(err);

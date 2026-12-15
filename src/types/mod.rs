@@ -23,11 +23,9 @@ pub(crate) use ptr::{
     ptr_align_up, ptr_exposed_addr, ptr_is_aligned,
 };
 
-#[cfg(any(mi_os_process, feature = "bench-diagnostics", test))]
-pub(crate) use scalar::StatsBin;
 pub(crate) use scalar::{
-    Alignment, AllocFailure, ArenaIndex, BatchLen, Bin, BlockSize, DiagnosticError, DirectBin,
-    EffectiveSize, NumaNode, OsPageSize, PaddedSize, PageCapacity, PageMapIndex, PageMapSubIndex,
+    Alignment, ArenaIndex, BatchLen, Bin, BlockSize, DiagnosticError, DirectBin, EffectiveSize,
+    NumaNode, OsPageSize, PaddedSize, PageCapacity, PageMapIndex, PageMapSubIndex,
     PageReclaimLimit, PageReclaimOnFree, RequestedSize, ReservedBlockCount, SliceCount,
     ThreadLocalKey, UsableSize, UsedBlockCount,
 };

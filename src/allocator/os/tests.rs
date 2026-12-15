@@ -142,7 +142,6 @@ fn aligned_allocation_rejects_zero_without_inert_memid() {
 fn plain_allocators_return_none_for_zero_size() {
     // SAFETY: zero size rejects before consulting OS configuration or
     // invoking a primitive allocation.
-    assert!(unsafe { _mi_os_alloc(0) }.is_none());
     assert!(unsafe { _mi_os_zalloc(0) }.is_none());
 }
 
@@ -615,7 +614,7 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
         let pages = rng.gen_range(2..=6usize);
         let total_size = pages * guard_size;
         // SAFETY: allocates a private OS range owned exclusively by this test.
-        let alloc = unsafe { _mi_os_alloc(total_size) }.expect("OS allocation");
+        let alloc = unsafe { _mi_os_zalloc(total_size) }.expect("OS allocation");
         let base = alloc.as_ptr();
         let memid = alloc.memid;
 

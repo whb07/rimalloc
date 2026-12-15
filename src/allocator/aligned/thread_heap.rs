@@ -6,13 +6,13 @@ use crate::types::{MI_SMALL_SIZE_MAX, ThreadHeap};
 
 use super::{
     MI_GUARDED, MI_PAGE_MAX_OVERALLOC_ALIGN, aligned_layout_or_report,
-    mi_theap_malloc_guarded_aligned, mi_theap_malloc_zero_aligned_at_generic,
-    raw_theap_to_local_opt,
+    mi_theap_malloc_guarded_aligned, mi_theap_malloc_zero_aligned_at_generic, raw_theap_to_local,
 };
 
 /// # Safety
-/// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
-/// `alignment` must be a non-zero power of two.
+/// `theap` must be the current thread's default thread heap (or its empty
+/// sentinel) or a heap's current-thread thread heap. `alignment` must be a
+/// non-zero power of two.
 pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at(
     theap: *mut ThreadHeap,
     size: usize,
@@ -20,16 +20,15 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at(
     offset: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
-    let (layout, alignment, offset) =
-        aligned_layout_or_report(size, alignment, offset, zero).ok()?;
-    let theap = unsafe { raw_theap_to_local_opt(theap) };
+    let (layout, alignment, offset) = aligned_layout_or_report(size, alignment, offset, zero)?;
+    let theap = unsafe { raw_theap_to_local(theap) };
     unsafe { mi_theap_malloc_zero_aligned_at_req(theap, layout, alignment, offset) }
 }
 
 /// # Safety
-/// `theap` must be `None` only when lazy thread-heap initialization is enabled.
+/// `theap` must be the current thread's heap or its empty sentinel.
 pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at_req(
-    theap: Option<crate::types::ThreadHeapLocal>,
+    theap: crate::types::ThreadHeapLocal,
     layout: crate::types::LayoutRequest,
     alignment: crate::types::Alignment,
     offset: usize,
@@ -39,41 +38,39 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at_req(
     let offset_raw = offset;
     let zero = layout.zeroed() == crate::types::Zeroed::Yes;
 
+    // Guarded sampling reads and suspends the heap's sampling state, so an
+    // uninitialized thread is initialized here, once, for every path below.
     #[cfg(feature = "guarded")]
     let theap = {
-        let raw = theap.map_or(core::ptr::null_mut(), |t| t.ptr().as_ptr());
-        let resolved = unsafe { crate::allocator::page::_mi_theap_or_default_typed(raw) }?;
-        Some(unsafe { crate::types::ThreadHeapLocal::new_unchecked(resolved) })
+        let resolved =
+            unsafe { crate::allocator::page::_mi_theap_or_default_typed(theap.ptr().as_ptr()) }?;
+        unsafe { crate::types::ThreadHeapLocal::new_unchecked(resolved) }
     };
 
-    if let Some(local_theap) = theap
-        && MI_GUARDED
+    if MI_GUARDED
         && offset_raw == 0
         && alignment_raw < MI_PAGE_MAX_OVERALLOC_ALIGN
-        && unsafe { mi_theap_malloc_use_guarded(local_theap, layout.effective()) }
+        && unsafe { mi_theap_malloc_use_guarded(theap, layout.effective()) }
     {
-        return unsafe { mi_theap_malloc_guarded_aligned(local_theap, layout, alignment, offset) };
+        return unsafe { mi_theap_malloc_guarded_aligned(theap, layout, alignment, offset) };
     }
 
-    if let Some(local_theap) = theap
-        && size <= MI_SMALL_SIZE_MAX
-        && alignment_raw <= size
-    {
+    if size <= MI_SMALL_SIZE_MAX && alignment_raw <= size {
         let align_mask = alignment_raw - 1;
         let padded = layout.padded();
         let available = unsafe {
-            crate::allocator::thread_heap::_mi_theap_get_free_small_page_typed(local_theap, padded)
+            crate::allocator::thread_heap::_mi_theap_get_free_small_page_typed(theap, padded)
         };
         if let Some(available) = available {
             let page_ptr = available.page();
             let free = unsafe { page_ptr.free_raw() };
             if free.addr().wrapping_add(offset_raw) & align_mask == 0 {
-                // SAFETY: `available` came from `local_theap`'s direct cache in
+                // SAFETY: `available` came from `theap`'s direct cache in
                 // this exclusive local allocation epoch; its padded size fits the
                 // selected live page.
                 let block = unsafe {
                     _mi_page_malloc_zero_typed(
-                        local_theap,
+                        theap,
                         available,
                         padded,
                         crate::types::Zeroed::from_bool(zero),

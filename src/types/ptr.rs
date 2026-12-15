@@ -9,15 +9,13 @@ use super::constants::{Arena, Block, HeapMeta, Page, PageQueue, Subproc, ThreadH
 use super::freelist_wrappers::{
     AvailableFreeList, LocalFreeList, PageKeys, mi_block_nextx, mi_block_set_next_typed,
 };
-use super::page::ThreadId;
 use super::scalar::{
-    ArenaIndex, Bin, BlockSize, DirectBin, NumaNode, PageCapacity, ReservedBlockCount, SliceCount,
+    ArenaIndex, Bin, BlockSize, DirectBin, PageCapacity, ReservedBlockCount, SliceCount,
     UsedBlockCount,
 };
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
-use super::memid::MemId;
 use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::AllocLock;
 
@@ -564,36 +562,6 @@ define_ptr_wrapper!(TldPtr, Tld, "Non-null thread-local data");
 
 impl TldPtr {
     /// # Safety
-    /// The TLD pointer must refer to writable thread-local metadata. `thread_id`
-    /// must be `None` only for the main-thread sentinel state.
-    #[inline(always)]
-    pub(crate) unsafe fn set_thread_id(self, thread_id: Option<ThreadId>) {
-        let raw = self.as_ptr();
-        let thread_id = thread_id.map(ThreadId::get).unwrap_or(0);
-        // SAFETY: the caller exclusively owns this live TLD identity update;
-        // the typed ID or main-thread zero is the field's initialized state.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).thread_id), thread_id) };
-    }
-
-    /// # Safety
-    /// The TLD pointer must refer to writable thread-local metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_thread_seq(self, seq: usize) {
-        let raw = self.as_ptr();
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).thread_seq), seq) };
-    }
-
-    /// # Safety
-    /// The TLD pointer must refer to writable thread-local metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_numa_node(self, node: NumaNode) {
-        let raw = self.as_ptr();
-        // SAFETY: the caller exclusively owns this live TLD's NUMA update and
-        // supplies the initialized typed node value.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).numa_node), node.get()) };
-    }
-
-    /// # Safety
     /// The TLD pointer must refer to initialized thread-local metadata.
     #[inline(always)]
     pub(crate) unsafe fn subproc(self) -> Option<SubprocPtr> {
@@ -601,27 +569,6 @@ impl TldPtr {
         // SAFETY: the caller keeps the initialized TLD live and stabilizes its
         // subprocess association while this raw pointer value is copied.
         SubprocPtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).subproc)) })
-    }
-
-    /// # Safety
-    /// The TLD pointer must refer to writable thread-local metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_subproc(self, subproc: Option<SubprocPtr>) {
-        let raw = self.as_ptr();
-        let subproc = subproc.map(SubprocPtr::as_ptr).unwrap_or(ptr::null_mut());
-        // SAFETY: the caller exclusively owns this live TLD association update
-        // and supplies a live subprocess pointer or the null main sentinel.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).subproc), subproc) };
-    }
-
-    /// # Safety
-    /// The TLD pointer must refer to thread-local metadata whose memid field is valid.
-    #[inline(always)]
-    pub(crate) unsafe fn memid_ptr(self) -> *mut MemId {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the TLD allocation live and in bounds;
-        // projecting its initialized memid field creates only a raw pointer.
-        unsafe { ptr::addr_of_mut!((*raw).memid) }
     }
 
     /// # Safety
@@ -635,33 +582,12 @@ impl TldPtr {
     }
 
     /// # Safety
-    /// The TLD pointer must refer to writable thread-local metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_thread_heaps(self, theaps: Option<ThreadHeapPtr>) {
-        let raw = self.as_ptr();
-        let theaps = theaps.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
-        // SAFETY: the caller exclusively owns this live TLD list-head update
-        // and supplies a live thread heap or the null empty-list value.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).theaps), theaps) };
-    }
-
-    /// # Safety
     /// The TLD pointer must refer to live thread-local metadata whose lock
     /// field stays valid for `'a`.
     #[inline(always)]
     pub(crate) unsafe fn thread_heaps_lock<'a>(self) -> &'a AllocLock {
         let raw = self.as_ptr();
         unsafe { &(*raw).theaps_lock }
-    }
-
-    /// # Safety
-    /// The TLD pointer must refer to writable thread-local metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_is_in_threadpool(self, is_in_threadpool: bool) {
-        let raw = self.as_ptr();
-        // SAFETY: the caller exclusively owns this live TLD state transition;
-        // the boolean is a fully initialized representation for the field.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).is_in_threadpool), is_in_threadpool) };
     }
 }
 define_ptr_wrapper!(ArenaPtr, Arena, "Non-null raw arena metadata");
@@ -868,8 +794,26 @@ impl PageQueuePtr {
     }
 }
 
-define_ptr_wrapper!(UserPtr, c_void, "Non-null pointer returned to/from user");
+define_ptr_wrapper!(
+    UserPtr,
+    c_void,
+    "Non-null pointer returned to/from user",
+    no_new
+);
 define_ptr_wrapper!(PageStart, u8, "Start of page block area", no_new);
+
+impl PageStart {
+    /// The block at `addr` in this page, carrying the page start's provenance
+    /// rather than that of whichever pointer `addr` came from.
+    ///
+    /// # Safety
+    /// `addr` must be nonzero.
+    #[inline(always)]
+    pub(crate) unsafe fn block_at(self, addr: usize) -> BlockPtr {
+        // SAFETY: the caller supplies a nonzero address.
+        unsafe { BlockPtr::new_unchecked(self.as_ptr().with_addr(addr).cast::<Block>()) }
+    }
+}
 define_ptr_wrapper!(SliceStart, u8, "Aligned arena slice start", no_new);
 define_ptr_wrapper!(OsMemPtr, c_void, "OS allocation base");
 

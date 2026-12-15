@@ -4,7 +4,6 @@ mod geometry;
 #[cfg(test)]
 mod tests;
 
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
@@ -16,7 +15,7 @@ use crate::allocator::options::{
     _mi_verbose_message, _mi_warning_message_fmt, OptionId, option_get, option_get_size,
     option_is_enabled,
 };
-use crate::internal::atomic::ReentrantOnce;
+use crate::internal::atomic::{ReentrantOnce, SyncCell};
 use crate::internal::{_mi_align_up, _mi_align_up_ptr, MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED};
 use crate::pal::{self, CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, PageAccess};
 use crate::types::{
@@ -52,17 +51,6 @@ impl OsAllocation {
     }
 }
 
-/// A successful plain OS allocation that is already committed.
-///
-/// This records mapping status only; it does not own the mapping or release it
-/// automatically.
-struct CommittedOsAllocation {
-    base: OsMemPtr,
-    size: ReservedBytes,
-    initially_zero: InitiallyZero,
-    pinned: Pinned,
-}
-
 const DEFAULT_OS_MEM_CONFIG: OsMemConfig = OsMemConfig {
     page_size: 4096,
     large_page_size: 0,
@@ -74,20 +62,18 @@ const DEFAULT_OS_MEM_CONFIG: OsMemConfig = OsMemConfig {
     has_transparent_huge_pages: false,
 };
 
+/// `config` is written once inside `once.call_once`, before `once.is_done()`
+/// becomes true, and is read-only thereafter.
 struct OsMemConfigCell {
     once: ReentrantOnce,
-    config: UnsafeCell<OsMemConfig>,
+    config: SyncCell<OsMemConfig>,
 }
-
-// SAFETY: `config` is initialized once inside `once.call_once` before
-// `once.is_done()` becomes true, and is strictly read-only thereafter.
-unsafe impl Sync for OsMemConfigCell {}
 
 impl OsMemConfigCell {
     const fn new() -> Self {
         Self {
             once: ReentrantOnce::new(),
-            config: UnsafeCell::new(DEFAULT_OS_MEM_CONFIG),
+            config: SyncCell::new(DEFAULT_OS_MEM_CONFIG),
         }
     }
 
@@ -98,7 +84,7 @@ impl OsMemConfigCell {
         }
         // SAFETY: `init_slow` published the initialized configuration before
         // returning; no further writes occur.
-        unsafe { &*self.config.get() }
+        unsafe { &*self.config.as_ptr() }
     }
 
     #[cold]
@@ -112,7 +98,7 @@ impl OsMemConfigCell {
             // hazard if initialization ever re-enters; the single write below
             // happens before `ReentrantOnce` publishes completion.
             unsafe {
-                *self.config.get() = cfg;
+                *self.config.as_ptr() = cfg;
             }
         });
     }
@@ -996,72 +982,23 @@ pub(crate) unsafe fn _mi_os_alloc_aligned(
     Some(OsAllocation { ptr, memid })
 }
 
-/// Allocate committed OS backing for a plain allocation request.
-///
-/// # Safety
-/// OS configuration, primitive dispatch, and current subprocess statistics
-/// must remain live and initialized for this synchronous allocation attempt.
-/// A successful result records its mapping status but provides no automatic
-/// release or exclusive ownership.
-#[inline]
-unsafe fn mi_os_alloc_committed(size: usize) -> Option<CommittedOsAllocation> {
-    if size == 0 {
-        return None;
-    }
-    // SAFETY: stable initialized OS configuration supplies the page size used
-    // to normalize this nonzero allocation request.
-    let size = _mi_os_good_alloc_size(size);
-    // SAFETY: normalized `size` is a nonzero page multiple, and the caller keeps
-    // primitive configuration and subprocess statistics live for the attempt.
-    let allocation = unsafe { mi_os_prim_alloc(size, 0, true, false) };
-    let PrimitiveOsAllocation {
-        base,
-        initially_zero,
-        pinned,
-    } = allocation?;
-    Some(CommittedOsAllocation {
-        base,
-        size: ReservedBytes::new(size),
-        initially_zero,
-        pinned,
-    })
-}
-
-/// # Safety
-/// OS configuration, primitive dispatch, and current subprocess statistics must
-/// remain live and initialized. On success, the caller must eventually release
-/// the returned mapping with its paired [`MemId`].
-#[inline(never)]
-pub(crate) unsafe fn _mi_os_alloc(size: usize) -> Option<OsAllocation> {
-    let CommittedOsAllocation {
-        base,
-        size,
-        initially_zero,
-        pinned,
-    } = unsafe { mi_os_alloc_committed(size) }?;
-    let ptr = NonNull::new(base.as_ptr())?;
-    let memid = MemId::os(
-        Some(base),
-        size,
-        crate::types::InitiallyCommitted(true),
-        initially_zero,
-        pinned,
-    );
-    Some(OsAllocation { ptr, memid })
-}
-
 /// # Safety
 /// OS configuration, primitive dispatch, and current subprocess statistics must
 /// remain live and initialized. On success, the caller must eventually release
 /// the returned mapping with its paired [`MemId`].
 #[inline(never)]
 pub(crate) unsafe fn _mi_os_zalloc(size: usize) -> Option<OsAllocation> {
-    let CommittedOsAllocation {
+    if size == 0 {
+        return None;
+    }
+    let backing_size = _mi_os_good_alloc_size(size);
+    // SAFETY: `backing_size` is a nonzero page multiple, and the caller keeps
+    // primitive configuration and subprocess statistics live for the attempt.
+    let PrimitiveOsAllocation {
         base,
-        size: backing_size,
         initially_zero,
         pinned,
-    } = unsafe { mi_os_alloc_committed(size) }?;
+    } = unsafe { mi_os_prim_alloc(backing_size, 0, true, false) }?;
     let ptr = NonNull::new(base.as_ptr())?;
     if !initially_zero.0 {
         // SAFETY: the successful committed mapping is writable for at least the
@@ -1070,7 +1007,7 @@ pub(crate) unsafe fn _mi_os_zalloc(size: usize) -> Option<OsAllocation> {
     }
     let memid = MemId::os(
         Some(base),
-        backing_size,
+        ReservedBytes::new(backing_size),
         crate::types::InitiallyCommitted(true),
         InitiallyZero(true),
         pinned,
@@ -1103,7 +1040,6 @@ pub(crate) unsafe fn _mi_os_alloc_aligned_at_offset(
     let oversize = size
         .checked_add(extra)
         .filter(|total| *total < usize::MAX)?;
-    let _ = allow_large;
     // Do not request pinned large OS pages when `offset > 0`: a sub-hugepage
     // leading `extra` prefix cannot be partially decommitted from a pinned mapping.
     let alloc = unsafe { _mi_os_alloc_aligned(oversize, alignment.get(), commit, false) }?;

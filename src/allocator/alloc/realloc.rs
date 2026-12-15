@@ -75,8 +75,6 @@ pub(crate) unsafe fn mi_realloc_zero_rest(block: AllocatedBlock, preserved: usiz
 #[cfg(mi_export_msvc_aliases)]
 pub(crate) unsafe fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
     if MI_PADDING {
-        let _ = p;
-        let _ = newsize;
         return ptr::null_mut();
     }
     if p.is_null() {
@@ -95,38 +93,6 @@ pub(crate) unsafe fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
         return ptr::null_mut();
     }
     p
-}
-
-/// # Safety
-/// `p` must identify a live nonnull allocation returned by this allocator. Its
-/// page-map registration, page and block metadata, and backing must remain
-/// readable and stable, with no concurrent free, realloc, or teardown, for as
-/// long as the returned witness is used. `msg` must point to a live
-/// NUL-terminated UTF-8 diagnostic string for this call. Diagnostic callbacks and
-/// their opaque arguments must remain valid, not unwind, and not incompatibly
-/// reenter allocation state. The returned copyable witness does not extend any
-/// of these lifetimes.
-unsafe fn mi_realloc_old_allocation(
-    p: *mut c_void,
-    msg: &'static str,
-) -> Option<crate::types::OldAllocation> {
-    // SAFETY: the caller keeps the nonnull allocation and its metadata stable;
-    // `msg` remains a readable NUL-terminated diagnostic string while pointer
-    // validation derives the matching page and block location.
-    let lookup = unsafe { crate::allocator::free::mi_validate_pointer(p, msg) };
-    let crate::types::PointerLookup::Valid(valid) = lookup else {
-        return None;
-    };
-    let (user, page, location) = valid.into_parts();
-    // SAFETY: `PointerLookup::Valid` proves `user` belongs to `page` and
-    // supplies the block location derived by the validation boundary. The
-    // caller keeps that geometry live and stable through the returned witness.
-    unsafe {
-        let usable = crate::allocator::free::mi_usable_size_from_validated_location(page, location);
-        Some(crate::types::OldAllocation::from_validated_parts(
-            user, usable, page,
-        ))
-    }
 }
 
 /// # Safety
@@ -203,28 +169,43 @@ unsafe fn mi_theap_realloc_validated_core(
     Some(ReallocOutcome::Moved { block, old_usable })
 }
 
+/// The allocation a reallocation of `p` replaces.
 pub(crate) enum ReallocTarget {
+    /// `p` is null: allocate afresh.
     Fresh,
     Existing(crate::types::OldAllocation),
+    /// `p` failed validation.
     Invalid,
 }
 
+/// Classifies `p` as the allocation a reallocation replaces.
+///
 /// # Safety
-/// A null `p` returns `ReallocTarget::Fresh`. Otherwise, `p` must identify a
-/// live allocation returned by this allocator whose page-map registration, page
-/// and block metadata, and backing remain readable and stable without concurrent
-/// free, realloc, or teardown for as long as the returned `OldAllocation` is
-/// used. Diagnostic callbacks and their opaque arguments must remain valid, must
-/// not incompatibly reenter allocator state, and must not unwind.
+/// A nonnull `p` must identify a live allocation returned by this allocator
+/// whose page-map registration, page and block metadata, and backing remain
+/// readable and stable without concurrent free, realloc, or teardown for as
+/// long as the returned `OldAllocation` is used. Diagnostic callbacks and their
+/// opaque arguments must remain valid, must not incompatibly reenter allocator
+/// state, and must not unwind.
 pub(crate) unsafe fn mi_realloc_old_from_ptr(p: *mut c_void) -> ReallocTarget {
-    let Some(_user) = crate::types::UserPtr::new(p) else {
+    if p.is_null() {
         return ReallocTarget::Fresh;
-    };
+    }
     // SAFETY: the caller keeps this nonnull allocator allocation and its
     // metadata stable through use of the returned witness.
-    match unsafe { mi_realloc_old_allocation(p, "mi_realloc") } {
-        Some(old) => ReallocTarget::Existing(old),
-        None => ReallocTarget::Invalid,
+    let lookup = unsafe { crate::allocator::free::mi_validate_pointer(p, "mi_realloc") };
+    let crate::types::PointerLookup::Valid(valid) = lookup else {
+        return ReallocTarget::Invalid;
+    };
+    let (user, page, location) = valid.into_parts();
+    // SAFETY: `PointerLookup::Valid` proves `user` belongs to `page` and
+    // supplies the block location derived by the validation boundary. The
+    // caller keeps that geometry live and stable through the returned witness.
+    unsafe {
+        let usable = crate::allocator::free::mi_usable_size_from_validated_location(page, location);
+        ReallocTarget::Existing(crate::types::OldAllocation::from_validated_parts(
+            user, usable, page,
+        ))
     }
 }
 
@@ -277,7 +258,10 @@ pub(crate) unsafe fn theap_realloc_layout(
 ))]
 #[inline]
 pub unsafe fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
-    unsafe { realloc_with_usable(p, newsize, false, false) }
+    let Some(layout) = malloc_layout_or_report(newsize, false) else {
+        return ptr::null_mut();
+    };
+    unsafe { theap_realloc_layout(_mi_theap_default(), p, layout, false) }
         .map_or(ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
@@ -330,13 +314,8 @@ pub(crate) unsafe fn heap_realloc_with_usable(
 ) -> Option<ReallocOutcome> {
     let heap = HeapPtr::new(heap)?;
     let layout = malloc_layout_or_report(newsize, zero)?;
-    let old = match unsafe { mi_realloc_old_from_ptr(p) } {
-        ReallocTarget::Fresh => None,
-        ReallocTarget::Existing(old) => Some(old),
-        ReallocTarget::Invalid => return None,
-    };
     let theap = unsafe { mi_heap_borrowed_theap_local(heap) }?;
-    unsafe { mi_theap_realloc_validated_core(theap, old, layout, in_place_grow) }
+    unsafe { theap_realloc_layout(theap.ptr().as_ptr(), p, layout, in_place_grow) }
 }
 
 // Runs on every platform, unlike the Unix child-process tests in `alloc/tests.rs`:

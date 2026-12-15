@@ -4,7 +4,6 @@ mod lists;
 
 use core::{mem::size_of, ptr, sync::atomic::Ordering};
 
-use crate::allocator::arena::_mi_arenas_free;
 use crate::allocator::arena::{_mi_arenas_collect, PurgeMode, VisitScope};
 use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
 use crate::allocator::init::{_mi_subproc, _mi_theap_guarded_init, _mi_theap_options_init};
@@ -542,20 +541,11 @@ unsafe fn mi_theap_free_mem_typed(
         (*_mi_subproc()).stats.theaps.decrease(1);
     }
 
-    match memid {
-        MemId::Meta { .. } => {
-            // SAFETY: the matching Meta MemId and original metadata size name
-            // the exact live meta allocation. This terminal call consumes its
-            // free transition and no thread-heap field is accessed afterward.
-            unsafe { _mi_meta_free(raw.cast(), size.get(), memid) };
-        }
-        _ => {
-            // SAFETY: the matching non-special MemId and original metadata
-            // size name the exact live backing. This terminal call performs
-            // the sole release and no thread-heap field is accessed afterward.
-            unsafe { _mi_arenas_free(raw.cast(), size.get(), memid) };
-        }
-    }
+    // SAFETY: the MemId and original metadata size name the exact live
+    // backing; `_mi_meta_free` releases a Meta block itself and any other kind
+    // through the arenas. This terminal call performs the sole release and no
+    // thread-heap field is accessed afterward.
+    unsafe { _mi_meta_free(raw.cast(), size.get(), memid) };
 }
 
 /// Add one live reference to refcounted thread-heap metadata.

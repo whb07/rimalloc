@@ -27,28 +27,6 @@ pub(crate) enum DiagnosticError {
     Recoverable,
 }
 
-/// Typed allocation failure returned across core-to-raw boundaries.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum AllocFailure {
-    /// Alignment was zero or not a power of two.
-    InvalidAlignment,
-    /// Requested size or `count * size` overflowed the maximum allocatable size.
-    Overflow,
-    /// Backing allocation failed (out of memory).
-    OutOfMemory,
-}
-
-#[cfg(mi_export_msvc_aliases)]
-impl AllocFailure {
-    #[inline(always)]
-    pub(crate) const fn to_errno(self) -> core::ffi::c_int {
-        match self {
-            Self::InvalidAlignment => crate::pal::EINVAL,
-            Self::Overflow | Self::OutOfMemory => crate::pal::ENOMEM,
-        }
-    }
-}
-
 /// User-requested allocation size (may be zero).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -559,41 +537,6 @@ impl Bin {
     #[inline(always)]
     pub(crate) const unsafe fn new_unchecked(index: u16) -> Self {
         Self(index)
-    }
-    #[inline(always)]
-    pub(crate) const fn as_usize(self) -> usize {
-        self.0 as usize
-    }
-}
-
-/// Stats bin index (0 … MI_BIN_HUGE).
-#[cfg(any(mi_os_process, feature = "bench-diagnostics", test))]
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct StatsBin(u16);
-
-#[cfg(any(mi_os_process, feature = "bench-diagnostics", test))]
-impl StatsBin {
-    #[cfg(any(test, feature = "bench-diagnostics"))]
-    #[inline(always)]
-    pub(crate) const fn new(index: u16) -> Option<Self> {
-        if (index as usize) <= crate::allocator::stats::MI_BIN_HUGE {
-            Some(Self(index))
-        } else {
-            None
-        }
-    }
-    /// # Safety
-    /// `index` must be less than or equal to `MI_BIN_HUGE`.
-    #[cfg(any(mi_os_process, test))]
-    #[inline(always)]
-    pub(crate) const unsafe fn new_unchecked(index: u16) -> Self {
-        Self(index)
-    }
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) const fn get(self) -> u16 {
-        self.0
     }
     #[inline(always)]
     pub(crate) const fn as_usize(self) -> usize {

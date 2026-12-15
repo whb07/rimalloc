@@ -125,16 +125,6 @@ pub(crate) unsafe fn mi_page_queue_of(page: *const Page) -> *mut PageQueue {
 /// Detach one page from its owning heap queue.
 ///
 /// # Safety
-/// `queue` must be nonnull and point to a live initialized normal, huge, or full queue in a live
-/// initialized locally owned heap under current-thread ownership or exclusive collection/teardown
-/// access. `page` must be nonnull and point to a live initialized page owned by that heap, linked
-/// exactly once in `queue`, and block-size/classification compatible with it. The queue's first/
-/// last links and nonzero count, every linked page and adjacent link, the heap's direct cache and
-/// nonzero page count, and the page's owner, class, flag, and link metadata must remain live,
-/// initialized, and internally consistent.
-/// Detach one page from its owning heap queue.
-///
-/// # Safety
 /// `queue` must be a live initialized normal, huge, or full queue in the live locally owned heap
 /// that owns `page`. `page` must be live, initialized, linked exactly once in `queue`, and block-
 /// size/classification compatible with it. The queue's first/last links and nonzero count, every

@@ -3,11 +3,7 @@
 use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
-#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-use crate::allocator::page::_mi_bin_size;
 use crate::types::MI_STAT;
-#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-use crate::types::StatsBin;
 
 use super::MI_BIN_HUGE;
 
@@ -368,29 +364,6 @@ macro_rules! define_stats_structs {
 }
 
 for_each_stat_field!(define_stats_structs);
-
-#[cfg(feature = "bench-diagnostics")]
-pub(crate) fn stats_get_bin_size(bin: usize) -> usize {
-    u16::try_from(bin)
-        .ok()
-        .and_then(StatsBin::new)
-        .map_or(0, stats_get_bin_size_typed)
-}
-
-#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-pub(super) fn stats_get_bin_size_typed(bin: StatsBin) -> usize {
-    _mi_bin_size(bin.as_usize())
-}
-
-#[cfg(mi_os_process)]
-#[inline(always)]
-pub(super) fn stats_bin_iter() -> impl Iterator<Item = StatsBin> {
-    (0..=MI_BIN_HUGE).map(|index| {
-        crate::internal::mi_debug_assert!(u16::try_from(index).is_ok());
-        // SAFETY: `index <= MI_BIN_HUGE`, which is `StatsBin`'s exact inclusive upper bound.
-        unsafe { StatsBin::new_unchecked(index as u16) }
-    })
-}
 
 #[cfg(test)]
 mod tests {

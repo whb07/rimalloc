@@ -76,7 +76,7 @@ impl GuardedBlock {
 /// Location of a pointer within a block.
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
 pub(crate) enum PointerLocation {
-    BlockStart(BlockPtr),
+    /// A non-guarded block; `offset` is 0 for a block-start pointer.
     Interior {
         block: BlockPtr,
         offset: BlockOffset,
@@ -117,11 +117,6 @@ impl PointerLocation {
     #[inline(always)]
     pub(crate) fn located_block(self) -> LocatedBlock {
         match self {
-            PointerLocation::BlockStart(block) => LocatedBlock {
-                block,
-                was_guarded: WasGuarded::No,
-                offset: BlockOffset(0),
-            },
             PointerLocation::Interior { block, offset } => LocatedBlock {
                 block,
                 was_guarded: WasGuarded::No,

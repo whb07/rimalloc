@@ -275,7 +275,7 @@ mod tests {
             let heap_raw = heap.as_mut_ptr();
             let page_raw = page.as_mut_ptr();
 
-            Bitmap::init_in_place(bitmap_raw, 16, true);
+            Bitmap::init_in_place(bitmap_raw, 16);
             ptr::addr_of_mut!((*arena_pages_raw).pages).write(bitmap_raw);
             (*arena_raw).index = 0;
             (*arena_raw).slice_count = 16;

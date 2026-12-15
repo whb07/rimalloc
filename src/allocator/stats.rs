@@ -70,9 +70,6 @@ pub(crate) use process::_mi_stats_init;
 #[cfg(mi_os_process)]
 use render::stats_print;
 
-#[cfg(feature = "bench-diagnostics")]
-pub(crate) use counters::stats_get_bin_size;
-
 /// # Safety
 /// `theap` must remain a live initialized current-thread local thread heap with a live associated
 /// heap. Its local statistics must be exclusively accessible, and neither allocation nor their

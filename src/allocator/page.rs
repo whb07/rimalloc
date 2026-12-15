@@ -126,18 +126,6 @@ pub(crate) unsafe fn _mi_page_unfull_internal(
     }
 }
 
-/// Move an unavailable active page to the full queue or abandon it according to heap policy.
-///
-/// # Safety
-/// `page` must identify a live initialized active current-thread page linked in `pq`, its owning
-/// source queue (the matching normal block-size queue or huge-page queue). The page must have no
-/// immediately available blocks. The heap, source/full queues, page geometry, free-list metadata,
-/// direct cache, statistics, and arena
-/// backing must remain live and stable. The caller must exclusively own local queue/page/heap
-/// mutation, excluding relink, non-protocol mutation, and teardown; protocol atomic remote-free
-/// publication remains permitted. If abandonment is enabled, stored arena callbacks and arguments
-/// reached synchronously must remain valid, must not incompatibly reenter these page/heap queues,
-/// and must not unwind.
 /// Set once a thread other than the main thread initializes its allocator state (Rust-only;
 /// `UPSTREAM_DIFF.md`). Until then no other thread can reclaim an abandoned page, so full pages
 /// stay in their owner's full queue, where the owner's next free returns them without atomics.
@@ -172,6 +160,18 @@ pub(crate) unsafe fn mi_theap_abandon_kept_full_pages(theap: *mut ThreadHeap) {
     }
 }
 
+/// Move an unavailable active page to the full queue or abandon it according to heap policy.
+///
+/// # Safety
+/// `page` must identify a live initialized active current-thread page linked in `pq`, its owning
+/// source queue (the matching normal block-size queue or huge-page queue). The page must have no
+/// immediately available blocks. The heap, source/full queues, page geometry, free-list metadata,
+/// direct cache, statistics, and arena
+/// backing must remain live and stable. The caller must exclusively own local queue/page/heap
+/// mutation, excluding relink, non-protocol mutation, and teardown; protocol atomic remote-free
+/// publication remains permitted. If abandonment is enabled, stored arena callbacks and arguments
+/// reached synchronously must remain valid, must not incompatibly reenter these page/heap queues,
+/// and must not unwind.
 #[inline]
 unsafe fn mi_page_to_full(page: *mut Page, pq: *mut PageQueue) {
     // SAFETY: the caller keeps this live active page and exact source queue stable. Preserve the
@@ -588,7 +588,7 @@ pub(crate) unsafe fn _mi_page_abandon_internal(
         // SAFETY: the caller-proven queue/page epoch remains exclusive. Each arm consumes the
         // all-free capability through queue removal and terminal release, with no later page use.
         unsafe {
-            let destroyed = match page_wrapper {
+            let _ = match page_wrapper {
                 crate::types::PageForAbandon::Full(page) => {
                     let Ok(all_free) = page.try_mark_all_free() else {
                         crate::internal::mi_assert_internal!(false);
@@ -610,7 +610,6 @@ pub(crate) unsafe fn _mi_page_abandon_internal(
                     }
                 }
             };
-            let _ = destroyed;
             crate::types::PageAbandonOutcome::Destroyed
         }
     } else {
@@ -926,7 +925,6 @@ pub(crate) unsafe fn mi_page_queue_is_valid_typed(
     let pq = pq.as_ptr();
     let mut count = 0usize;
     let mut prev = None;
-    let _ = (&theap, &count, &prev);
     // SAFETY: `pq` is the caller-proven non-null fixed-bin queue and remains initialized and live.
     let queue = unsafe { PageQueuePtr::new_unchecked(pq) };
     // SAFETY: the caller keeps this queue's initialized block-size classification stable.

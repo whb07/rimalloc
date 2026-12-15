@@ -44,7 +44,6 @@ unsafe fn mi_block_ptr_set_guarded(
     let block = block.block().as_ptr();
     let obj_size = obj_size.get();
     if !MI_GUARDED {
-        let _ = obj_size;
         // SAFETY: the consumed guarded-block witness carries a nonnull block pointer, which is the
         // unchanged user address when guarded allocation support is disabled.
         return Some(unsafe { UserPtr::new_unchecked(block.cast()) });

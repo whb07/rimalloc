@@ -13,9 +13,9 @@ mod memcpy;
 /// For `n == 0`, neither pointer is accessed and each may be null or dangling.
 #[inline]
 pub(crate) unsafe fn memcpy_fast(dst: *mut u8, src: *const u8, n: usize) {
-    unsafe {
-        let _ = memcpy::_mi_memcpy(dst.cast(), src.cast(), n);
-    }
+    // SAFETY: forwarded from this function's contract; the dispatcher selects
+    // an AVX2 or scalar implementation.
+    unsafe { memcpy::optimized_memcpy_unified(dst, src, n) };
 }
 
 /// The address of an unmangled `static` given hidden visibility, as a

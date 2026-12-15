@@ -163,7 +163,6 @@ unsafe fn mi_meta_page_zalloc() -> *mut MetaPage {
         BinnedBitmap::init_in_place(
             ptr::addr_of_mut!((*mpage).blocks_free),
             MI_META_BLOCKS_PER_PAGE,
-            true,
         );
         let mpage_size =
             offset_of!(MetaPage, blocks_free) + BinnedBitmap::layout(MI_META_BLOCKS_PER_PAGE).bytes;

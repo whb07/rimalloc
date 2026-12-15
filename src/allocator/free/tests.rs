@@ -140,7 +140,9 @@ fn free_validation_covers_interior_pointer_lookup() {
                     assert_eq!(block.as_ptr(), fixture.block(0).as_ptr());
                     assert_eq!(offset.0, 1);
                 }
-                _ => panic!("interior pointer did not produce an interior location"),
+                PointerLocation::Guarded { .. } => {
+                    panic!("interior pointer did not produce an interior location")
+                }
             },
             _ => panic!("interior pointer lookup was not valid"),
         }
@@ -170,7 +172,9 @@ fn free_validation_covers_guarded_pointer_lookup() {
                     assert_eq!(block.block().as_ptr(), fixture.block(0).as_ptr());
                     assert_eq!(offset.0, core::mem::size_of::<Block>());
                 }
-                _ => panic!("guarded pointer did not produce a guarded location"),
+                PointerLocation::Interior { .. } => {
+                    panic!("guarded pointer did not produce a guarded location")
+                }
             },
             _ => panic!("guarded pointer lookup was not valid"),
         }

@@ -85,8 +85,10 @@ impl ThreadFreeWord {
             }
             None => ptr::null_mut(),
         };
+        // The bit is clear in `base`, so setting it is an add, which stays one
+        // instruction whichever pointer `base` takes its provenance from.
         let packed = match owned {
-            ThreadFreeOwner::Owned => base.map_addr(|a| a | Self::OWNED_BIT),
+            ThreadFreeOwner::Owned => base.wrapping_byte_add(Self::OWNED_BIT),
             ThreadFreeOwner::Unowned => base,
         };
         Self(packed)

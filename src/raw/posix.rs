@@ -1,5 +1,7 @@
 //! POSIX aligned-allocation helpers for C/libc interposition.
 
+#[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
+use super::aligned_failure;
 use crate::allocator::aligned::mi_malloc_aligned;
 #[cfg(mi_export_libc_aliases)]
 use crate::internal::_mi_align_up;
@@ -7,6 +9,7 @@ use crate::internal::_mi_is_aligned;
 use crate::pal::{EINVAL, ENOMEM};
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
+#[cfg(any(test, mi_export_libc_aliases))]
 use core::ptr;
 
 /// # Safety
@@ -39,25 +42,6 @@ pub unsafe extern "C" fn mi_posix_memalign(
     crate::internal::mi_assert_internal!(_mi_is_aligned(q, alignment));
     unsafe { *p = q };
     0
-}
-
-/// Sets `errno` for an aligned allocation that returned null and returns null:
-/// `EINVAL` for an alignment the allocator rejects (not a power of two, the
-/// rule of `Alignment::new`), `ENOMEM` for overflow or exhaustion.
-///
-/// Classifying after the fact keeps the allocation itself on the plain
-/// pointer-returning path, with no error value carried back from it.
-#[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
-#[cold]
-#[inline(never)]
-fn aligned_failure(alignment: usize) -> *mut c_void {
-    let err = if crate::types::Alignment::new(alignment).is_some() {
-        ENOMEM
-    } else {
-        EINVAL
-    };
-    crate::pal::set_errno(err);
-    ptr::null_mut()
 }
 
 /// # Safety

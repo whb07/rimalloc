@@ -130,7 +130,7 @@ fn page_occupancy() -> (usize, usize) {
     let mut used_bytes = 0usize;
     let mut capacity_bytes = 0usize;
     for bin in 0..crate::types::MI_BIN_HUGE {
-        let block_size = crate::allocator::stats::stats_get_bin_size(bin);
+        let block_size = crate::allocator::page::_mi_bin_size(bin);
         let page_size = if block_size <= crate::allocator::page::MI_SMALL_MAX_OBJ_SIZE {
             crate::types::MI_SMALL_PAGE_SIZE
         } else if block_size <= crate::allocator::page::MI_MEDIUM_MAX_OBJ_SIZE {

@@ -374,58 +374,96 @@ pub(crate) fn option_read(option: OptionId) {
     }
 }
 
-const PAGE_BATCH_FORCE: u8 = 0;
-const PAGE_BATCH_LOCAL: u8 = 1;
-const PAGE_BATCH_REMOTE: u8 = 2;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageBatchKind {
+    Force,
+    Local,
+    Remote,
+}
+
+impl PageBatchKind {
+    fn from_raw(kind: u8) -> Option<Self> {
+        match kind {
+            0 => Some(Self::Force),
+            1 => Some(Self::Local),
+            2 => Some(Self::Remote),
+            _ => None,
+        }
+    }
+}
+
 const PAGE_BATCH_MAX_LEN: usize = 128;
 const PAGE_BATCH_MAX_DESTINATION: usize = 3;
 
+/// RAII wrapper around a zeroed allocator-owned raw allocation.
+struct RawAlloc<T> {
+    ptr: ptr::NonNull<T>,
+}
+
+impl<T> RawAlloc<T> {
+    unsafe fn zalloc_array(count: usize) -> Option<Self> {
+        let p = crate::allocator::alloc::mi_zalloc(count * mem::size_of::<T>()).cast::<T>();
+        ptr::NonNull::new(p).map(|ptr| Self { ptr })
+    }
+
+    fn as_ptr(&self) -> *mut T {
+        self.ptr.as_ptr()
+    }
+
+    fn into_raw(self) -> *mut T {
+        let p = self.ptr.as_ptr();
+        mem::forget(self);
+        p
+    }
+}
+
+impl<T> Drop for RawAlloc<T> {
+    fn drop(&mut self) {
+        unsafe { crate::allocator::free::mi_free(self.ptr.as_ptr().cast()) };
+    }
+}
+
 struct PageBatchBenchFixture {
-    page_storage: *mut Page,
-    blocks: *mut Block,
+    page_storage: RawAlloc<Page>,
+    blocks: RawAlloc<Block>,
     page: crate::types::PagePtr,
     len: usize,
     destination_len: usize,
-    kind: u8,
+    kind: PageBatchKind,
 }
 
 impl PageBatchBenchFixture {
     unsafe fn allocate(kind: u8, len: usize, destination_len: usize) -> *mut Self {
-        if kind > PAGE_BATCH_REMOTE
-            || len == 0
-            || len > PAGE_BATCH_MAX_LEN
-            || destination_len > PAGE_BATCH_MAX_DESTINATION
-        {
+        let Some(kind) = PageBatchKind::from_raw(kind) else {
+            return ptr::null_mut();
+        };
+        if len == 0 || len > PAGE_BATCH_MAX_LEN || destination_len > PAGE_BATCH_MAX_DESTINATION {
             return ptr::null_mut();
         }
         let thread_id = crate::pal::thread_id();
         let block_count = len + destination_len;
-        let page_storage =
-            crate::allocator::alloc::mi_zalloc(mem::size_of::<Page>()).cast::<Page>();
-        let blocks =
-            crate::allocator::alloc::mi_zalloc(block_count * mem::size_of::<Block>())
-                .cast::<Block>();
-        let fixture_storage =
-            crate::allocator::alloc::mi_zalloc(mem::size_of::<Self>()).cast::<Self>();
-        if page_storage.is_null() || blocks.is_null() || fixture_storage.is_null() {
-            unsafe {
-                crate::allocator::free::mi_free(fixture_storage.cast());
-                crate::allocator::free::mi_free(blocks.cast());
-                crate::allocator::free::mi_free(page_storage.cast());
-            }
+        // Partial failures automatically unwind and release earlier allocations via `RawAlloc::drop`.
+        let Some(page_storage) = (unsafe { RawAlloc::<Page>::zalloc_array(1) }) else {
             return ptr::null_mut();
-        }
+        };
+        let Some(blocks) = (unsafe { RawAlloc::<Block>::zalloc_array(block_count) }) else {
+            return ptr::null_mut();
+        };
+        let Some(fixture_storage) = (unsafe { RawAlloc::<Self>::zalloc_array(1) }) else {
+            return ptr::null_mut();
+        };
         unsafe {
-            let page = crate::types::PagePtr::new_unchecked(page_storage);
-            (*page_storage).capacity = block_count as u16;
-            (*page_storage).reserved = block_count as u16;
-            (*page_storage).block_size = mem::size_of::<Block>();
-            (*page_storage).start = blocks.cast();
+            let page_raw = page_storage.as_ptr();
+            let page = crate::types::PagePtr::new_unchecked(page_raw);
+            (*page_raw).capacity = block_count as u16;
+            (*page_raw).reserved = block_count as u16;
+            (*page_raw).block_size = mem::size_of::<Block>();
+            (*page_raw).start = blocks.as_ptr().cast();
             page.set_keys(crate::types::PageKeys::disabled());
             page.thread_id_cell()
                 .store_owner(crate::types::PageOwnerId::Thread(thread_id));
             ptr::write(
-                fixture_storage,
+                fixture_storage.as_ptr(),
                 Self {
                     page_storage,
                     blocks,
@@ -436,11 +474,11 @@ impl PageBatchBenchFixture {
                 },
             );
         }
-        fixture_storage
+        fixture_storage.into_raw()
     }
 
     fn block(&self, slot: usize) -> crate::types::BlockPtr {
-        unsafe { crate::types::BlockPtr::new_unchecked(self.blocks.add(slot)) }
+        unsafe { crate::types::BlockPtr::new_unchecked(self.blocks.as_ptr().add(slot)) }
     }
 
     unsafe fn link_range(&self, start: usize, len: usize) {
@@ -468,13 +506,13 @@ impl PageBatchBenchFixture {
         };
         unsafe {
             self.page.set_used(crate::types::UsedBlockCount::new(
-                if self.kind == PAGE_BATCH_REMOTE {
+                if self.kind == PageBatchKind::Remote {
                     self.len as u16
                 } else {
                     0
                 },
             ));
-            if self.kind == PAGE_BATCH_REMOTE {
+            if self.kind == PageBatchKind::Remote {
                 self.page
                     .set_free(crate::types::AvailableFreeList::empty());
                 self.page.set_local_free(match destination {
@@ -493,12 +531,14 @@ impl PageBatchBenchFixture {
     }
 
     unsafe fn run(&self) -> bool {
-        if self.kind == PAGE_BATCH_FORCE {
-            unsafe { crate::allocator::page::_mi_page_free_collect(self.page_storage, true) };
+        if self.kind == PageBatchKind::Force {
+            unsafe {
+                crate::allocator::page::_mi_page_free_collect(self.page_storage.as_ptr(), true)
+            };
             return true;
         }
         let owner = unsafe { crate::types::LocalPage::new_unchecked(self.page) };
-        if self.kind == PAGE_BATCH_LOCAL {
+        if self.kind == PageBatchKind::Local {
             let Ok(Some(batch)) = (unsafe { crate::types::detach_local_free_batch(&owner) }) else {
                 return false;
             };
@@ -573,10 +613,7 @@ pub unsafe extern "C" fn mi_bench_page_batch_fixture_destroy(fixture: *mut c_voi
         return;
     }
     unsafe {
-        let page_storage = (*fixture).page_storage;
-        let blocks = (*fixture).blocks;
-        crate::allocator::free::mi_free(blocks.cast());
-        crate::allocator::free::mi_free(page_storage.cast());
+        ptr::drop_in_place(fixture);
         crate::allocator::free::mi_free(fixture.cast());
     }
 }
@@ -911,15 +948,19 @@ mod tests {
 
     #[test]
     fn page_batch_fixture_rejects_invalid_inputs_and_runs_each_transition() {
-        assert!(mi_bench_page_batch_fixture_new(PAGE_BATCH_LOCAL, 0, 0).is_null());
-        assert!(mi_bench_page_batch_fixture_new(PAGE_BATCH_REMOTE + 1, 1, 0).is_null());
+        assert!(mi_bench_page_batch_fixture_new(PageBatchKind::Local as u8, 0, 0).is_null());
+        assert!(mi_bench_page_batch_fixture_new(PageBatchKind::Remote as u8 + 1, 1, 0).is_null());
         unsafe {
             assert!(!mi_bench_page_batch_fixture_prepare(ptr::null_mut()));
             assert!(!mi_bench_page_batch_fixture_run(ptr::null_mut()));
             mi_bench_page_batch_fixture_destroy(ptr::null_mut());
         }
 
-        for kind in [PAGE_BATCH_FORCE, PAGE_BATCH_LOCAL, PAGE_BATCH_REMOTE] {
+        for kind in [
+            PageBatchKind::Force as u8,
+            PageBatchKind::Local as u8,
+            PageBatchKind::Remote as u8,
+        ] {
             let fixture = mi_bench_page_batch_fixture_new(kind, 8, 3);
             assert!(!fixture.is_null());
             unsafe {

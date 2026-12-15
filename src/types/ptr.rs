@@ -133,6 +133,10 @@ pub(crate) fn ptr_align_down<T>(ptr: *const T, alignment: usize) -> *mut c_void 
 define_ptr_wrapper!(PagePtr, Page, "Non-null, aligned raw page metadata");
 
 impl PagePtr {
+    #[inline(always)]
+    pub(crate) fn as_non_null(self) -> NonNull<Page> {
+        self.0
+    }
     /// # Safety
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
@@ -449,6 +453,10 @@ impl BlockPtr {
 define_ptr_wrapper!(HeapPtr, HeapMeta, "Non-null raw heap metadata");
 
 impl HeapPtr {
+    #[inline(always)]
+    pub(crate) fn as_non_null(self) -> NonNull<HeapMeta> {
+        self.0
+    }
     /// # Safety
     /// The heap pointer must refer to initialized heap metadata.
     #[inline(always)]
@@ -467,17 +475,6 @@ impl HeapPtr {
         // SAFETY: the caller keeps the initialized heap live and stabilizes its
         // thread-heap list head while this pointer value is copied.
         ThreadHeapPtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).theaps)) })
-    }
-
-    /// # Safety
-    /// The heap pointer must refer to writable heap metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_thread_heaps(self, theaps: Option<ThreadHeapPtr>) {
-        let raw = self.as_ptr();
-        let theaps = theaps.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
-        // SAFETY: the caller exclusively owns this live heap's list-head
-        // transition and supplies a live head or the null empty-list value.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).theaps), theaps) };
     }
 
     /// # Safety
@@ -525,6 +522,10 @@ define_ptr_wrapper!(
 );
 
 impl ThreadHeapPtr {
+    #[inline(always)]
+    pub(crate) fn as_non_null(self) -> NonNull<ThreadHeap> {
+        self.0
+    }
     /// # Safety
     /// The thread-heap pointer must refer to writable thread-heap metadata.
     #[inline(always)]
@@ -787,17 +788,6 @@ impl SubprocPtr {
     }
 
     /// # Safety
-    /// The subproc pointer must refer to writable subproc metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_heaps(self, heap: Option<HeapPtr>) {
-        let raw = self.as_ptr();
-        let heap = heap.map(HeapPtr::as_ptr).unwrap_or(ptr::null_mut());
-        // SAFETY: the caller exclusively owns subprocess heap-list relinking
-        // and supplies a live heap head or the null empty-list value.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).heaps), heap) };
-    }
-
-    /// # Safety
     /// The subproc pointer must refer to live subproc metadata whose lock field
     /// stays valid for `'a`.
     #[inline(always)]
@@ -879,6 +869,21 @@ impl PageQueuePtr {
         // SAFETY: the live queue participates in the caller-owned transition;
         // its tail field is exclusive and `last` is not dereferenced here.
         unsafe { ptr::write(ptr::addr_of_mut!((*raw).last), last) };
+    }
+
+    /// Iterate over all pages currently linked in this queue.
+    ///
+    /// Captures each page's `next` link before yielding so callers may safely
+    /// unlink or release the yielded page without invalidating traversal.
+    ///
+    /// # Safety
+    /// The queue and every reachable page's forward link must remain live and
+    /// initialized until the iterator advances past that page.
+    #[inline(always)]
+    pub(crate) unsafe fn iter(self) -> PageQueueIter {
+        PageQueueIter {
+            next: unsafe { self.first() },
+        }
     }
 
     #[cfg(test)]
@@ -982,6 +987,26 @@ impl PageArea {
     pub(crate) fn contains<T>(self, ptr: *const T) -> bool {
         let address = ptr_exposed_addr(ptr);
         self.start_address() <= address && address < self.end_address()
+    }
+}
+
+/// Removal-safe iterator over a [`PageQueue`]'s linked pages.
+///
+/// Snapshots `next` before yielding each [`PagePtr`] so callers can safely
+/// detach, move, or destroy the yielded page mid-iteration.
+pub(crate) struct PageQueueIter {
+    next: Option<PagePtr>,
+}
+
+impl Iterator for PageQueueIter {
+    type Item = PagePtr;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        let current = self.next?;
+        // SAFETY: caller keeps each reachable page's forward link initialized until visited.
+        self.next = unsafe { current.queue_next() };
+        Some(current)
     }
 }
 
@@ -1141,6 +1166,15 @@ impl PageBlockRange {
         unsafe { self.block_at_offset_unchecked(self.block_count - 1) }
     }
 
+    /// Iterate every [`BlockPtr`] in this range in ascending address order.
+    #[inline(always)]
+    pub(crate) fn iter_blocks(self) -> PageBlockRangeIter {
+        PageBlockRangeIter {
+            range: self,
+            index: 0,
+        }
+    }
+
     /// # Safety
     /// `offset` must be strictly less than this range's block count.
     #[inline(always)]
@@ -1158,6 +1192,35 @@ impl PageBlockRange {
         unsafe { BlockPtr::new_unchecked(block) }
     }
 }
+
+/// Ascending iterator over every block start in a [`PageBlockRange`].
+pub(crate) struct PageBlockRangeIter {
+    range: PageBlockRange,
+    index: usize,
+}
+
+impl Iterator for PageBlockRangeIter {
+    type Item = BlockPtr;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.range.block_count {
+            return None;
+        }
+        // SAFETY: `self.index < self.range.block_count`.
+        let block = unsafe { self.range.block_at_offset_unchecked(self.index) };
+        self.index += 1;
+        Some(block)
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.range.block_count - self.index;
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for PageBlockRangeIter {}
 
 #[cfg(test)]
 mod tests;

@@ -5,6 +5,7 @@ pub(crate) mod atomic;
 pub(crate) mod bitmap;
 #[cfg(feature = "guarded")]
 pub(crate) mod guarded;
+pub(crate) mod intrusive;
 pub(crate) mod random;
 pub(crate) mod stack_str;
 

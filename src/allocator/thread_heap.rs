@@ -130,25 +130,11 @@ unsafe fn mi_theap_visit_pages_typed(
     };
 
     for i in 0..=max_bin {
-        // SAFETY: the safe loop bounds keep `i` within the selected fixed-bin range. The caller
-        // keeps the complete queue array live and the selected queue head initialized until read.
-        let (queue, mut page) = unsafe {
-            let bin = Bin::new_unchecked(i as u16);
-            let queue = theap.page_queue(bin);
-            let page = queue.first();
-            (queue, page)
-        };
-        while let Some(current) = page {
-            let current_ptr = current.as_ptr();
-            // SAFETY: the current page remains live with an initialized stable forward link until
-            // this read. Capturing it before owner validation and callback invocation preserves the
-            // original removal-safe traversal order.
-            let next = unsafe { current.queue_next() };
-            // SAFETY: the current page remains live with its initialized owner association stable
-            // before the callback. Keeping the read in the assertion preserves assertion-only
-            // evaluation after the successor snapshot.
+        // SAFETY: the safe loop bounds keep `i` within the selected fixed-bin range.
+        let queue = unsafe { theap.page_queue(Bin::new_unchecked(i as u16)) };
+        for current in unsafe { queue.iter() } {
             crate::internal::mi_assert_internal!(
-                unsafe { mi_page_theap(current_ptr) } == theap_ptr
+                unsafe { mi_page_theap(current.as_ptr()) } == theap_ptr
             );
             if crate::internal::MI_DEBUG {
                 count += 1;
@@ -156,7 +142,6 @@ unsafe fn mi_theap_visit_pages_typed(
             if !visitor(theap, queue, current) {
                 return false;
             }
-            page = next;
         }
     }
 

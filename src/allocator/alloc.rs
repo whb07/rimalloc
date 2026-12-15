@@ -295,10 +295,7 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
             // exclusively writable non-huge block.
             unsafe {
                 let fill = padding_ptr.cast::<u8>().sub(delta);
-                let maxpad = delta.min(MI_MAX_ALIGN_SIZE);
-                for i in 0..maxpad {
-                    *fill.add(i) = crate::types::MI_DEBUG_PADDING;
-                }
+                fill.write_bytes(crate::types::MI_DEBUG_PADDING, delta.min(MI_MAX_ALIGN_SIZE));
             }
         }
     }

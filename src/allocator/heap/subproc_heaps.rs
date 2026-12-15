@@ -3,32 +3,25 @@
 //! `Subproc::heaps` owns an intrusive list of heap metadata linked through
 //! `HeapMeta::next/prev`. Keep the lock-protected list protocol local here.
 
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
-use crate::types::{HeapPtr, SubprocPtr};
+use crate::internal::intrusive::{self, IntrusiveLinks};
+use crate::types::{HeapMeta, HeapPtr, SubprocPtr};
 
-#[inline(always)]
-unsafe fn heap_next(heap: HeapPtr) -> Option<HeapPtr> {
-    unsafe { HeapPtr::new((*heap.as_ptr()).next) }
-}
+struct SubprocHeapLinks;
 
-#[inline(always)]
-unsafe fn set_heap_next(heap: HeapPtr, next: Option<HeapPtr>) {
-    unsafe {
-        (*heap.as_ptr()).next = next.map(HeapPtr::as_ptr).unwrap_or(ptr::null_mut());
+impl IntrusiveLinks for SubprocHeapLinks {
+    type Node = HeapMeta;
+
+    #[inline(always)]
+    unsafe fn prev_slot(node: NonNull<HeapMeta>) -> *mut *mut HeapMeta {
+        unsafe { ptr::addr_of_mut!((*node.as_ptr()).prev) }
     }
-}
 
-#[inline(always)]
-unsafe fn heap_prev(heap: HeapPtr) -> Option<HeapPtr> {
-    unsafe { HeapPtr::new((*heap.as_ptr()).prev) }
-}
-
-#[inline(always)]
-unsafe fn set_heap_prev(heap: HeapPtr, prev: Option<HeapPtr>) {
-    unsafe {
-        (*heap.as_ptr()).prev = prev.map(HeapPtr::as_ptr).unwrap_or(ptr::null_mut());
+    #[inline(always)]
+    unsafe fn next_slot(node: NonNull<HeapMeta>) -> *mut *mut HeapMeta {
+        unsafe { ptr::addr_of_mut!((*node.as_ptr()).next) }
     }
 }
 
@@ -39,13 +32,8 @@ pub(super) unsafe fn push_front(subproc: SubprocPtr, heap: HeapPtr) {
     unsafe {
         {
             let _guard = subproc.heaps_lock().lock();
-            let first = subproc.heaps();
-            set_heap_prev(heap, None);
-            set_heap_next(heap, first);
-            if let Some(first) = first {
-                set_heap_prev(first, Some(heap));
-            }
-            subproc.set_heaps(Some(heap));
+            let head = ptr::addr_of_mut!((*subproc.as_ptr()).heaps);
+            intrusive::push_front::<SubprocHeapLinks>(head, heap.as_non_null());
         }
 
         subproc.heap_count_cell().fetch_add(1, Ordering::Relaxed);
@@ -62,15 +50,7 @@ pub(super) unsafe fn remove(subproc: SubprocPtr, heap: HeapPtr) {
         (*subproc.stats()).heaps.decrease(1);
 
         let _guard = subproc.heaps_lock().lock();
-        let next = heap_next(heap);
-        let prev = heap_prev(heap);
-        if let Some(next) = next {
-            set_heap_prev(next, prev);
-        }
-        if let Some(prev) = prev {
-            set_heap_next(prev, next);
-        } else {
-            subproc.set_heaps(next);
-        }
+        let head = ptr::addr_of_mut!((*subproc.as_ptr()).heaps);
+        intrusive::unlink::<SubprocHeapLinks>(head, heap.as_non_null());
     }
 }

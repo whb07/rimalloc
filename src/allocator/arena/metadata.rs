@@ -65,40 +65,69 @@ pub(crate) fn mi_arena_max_slice_count() -> usize {
     slice_count
 }
 
-/// # Safety
-/// `*base` must point into a live zeroed metadata allocation with enough aligned
-/// writable storage for a bitmap of `slice_count` bits. The advanced cursor
-/// must remain within that same allocation and be used under exclusive access.
-unsafe fn mi_arena_bitmap_init(
-    slice_count: crate::types::SliceCount,
-    base: &mut *mut u8,
-) -> *mut Bitmap {
-    let bitmap = (*base).cast::<Bitmap>();
-    // SAFETY: the caller provides aligned zeroed writable storage sized for
-    // this typed slice count and retains exclusive initialization access.
-    let size = unsafe { Bitmap::init_in_place(bitmap, slice_count.get() as usize, true) };
-    // SAFETY: the caller guarantees the initialized bitmap size remains within
-    // the same metadata allocation; advancing preserves the cursor epoch.
-    *base = unsafe { (*base).add(size) };
-    bitmap
+/// Bounds-checked bump cursor for laying out arena metadata bitmaps and page arrays.
+struct MetadataCursor {
+    ptr: *mut u8,
+    end: *mut u8,
 }
 
-/// # Safety
-/// `*base` must point into a live zeroed metadata allocation with enough aligned
-/// writable storage for a bbitmap of `slice_count` bits. The advanced cursor
-/// must remain within that same allocation and be used under exclusive access.
-unsafe fn mi_arena_bbitmap_init(
-    slice_count: crate::types::SliceCount,
-    base: &mut *mut u8,
-) -> *mut BinnedBitmap {
-    let bbitmap = (*base).cast::<BinnedBitmap>();
-    // SAFETY: the caller provides aligned zeroed writable storage sized for
-    // this typed slice count and retains exclusive initialization access.
-    let size = unsafe { BinnedBitmap::init_in_place(bbitmap, slice_count.get() as usize, true) };
-    // SAFETY: the caller guarantees the initialized bbitmap size stays within
-    // the same metadata allocation; advancing preserves the cursor epoch.
-    *base = unsafe { (*base).add(size) };
-    bbitmap
+impl MetadataCursor {
+    /// # Safety
+    /// `base..base + byte_len` must be a live, exclusively writable, BCHUNK-aligned
+    /// zeroed allocation.
+    #[inline]
+    unsafe fn new(base: *mut u8, byte_len: usize) -> Self {
+        Self {
+            ptr: base,
+            end: unsafe { base.add(byte_len) },
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self, bytes: usize) -> *mut u8 {
+        let start = self.ptr;
+        // SAFETY: callers size the backing allocation from `mi_arena_pages_size` /
+        // `mi_arena_info_slices_needed`, verified by the bounds assertion below.
+        let next = unsafe { start.add(bytes) };
+        crate::internal::mi_assert_internal!(next <= self.end);
+        self.ptr = next;
+        start
+    }
+
+    /// Initialize one [`Bitmap`] of `slice_count` bits at the current cursor position.
+    ///
+    /// # Safety
+    /// The remaining region must be zeroed and aligned for [`Bitmap`].
+    #[inline]
+    unsafe fn alloc_bitmap(&mut self, slice_count: crate::types::SliceCount) -> *mut Bitmap {
+        let count = slice_count.get() as usize;
+        let bytes = Bitmap::layout(count).bytes;
+        let bitmap = self.advance(bytes).cast::<Bitmap>();
+        let written = unsafe { Bitmap::init_in_place(bitmap, count, true) };
+        crate::internal::mi_assert_internal!(written == bytes);
+        bitmap
+    }
+
+    /// Initialize one [`BinnedBitmap`] of `slice_count` bits at the current cursor position.
+    ///
+    /// # Safety
+    /// The remaining region must be zeroed and aligned for [`BinnedBitmap`].
+    #[inline]
+    unsafe fn alloc_bbitmap(&mut self, slice_count: crate::types::SliceCount) -> *mut BinnedBitmap {
+        let count = slice_count.get() as usize;
+        let bytes = BinnedBitmap::layout(count).bytes;
+        let bbitmap = self.advance(bytes).cast::<BinnedBitmap>();
+        let written = unsafe { BinnedBitmap::init_in_place(bbitmap, count, true) };
+        crate::internal::mi_assert_internal!(written == bytes);
+        bbitmap
+    }
+
+    /// Reserve a zeroed slice of `count` elements of `T` at the current cursor position.
+    #[inline]
+    fn alloc_array<T>(&mut self, count: usize) -> *mut T {
+        let bytes = count * size_of::<T>();
+        self.advance(bytes).cast::<T>()
+    }
 }
 
 /// Allocate and initialize one per-heap arena-page bitmap table.
@@ -130,17 +159,16 @@ pub(super) unsafe fn mi_arena_pages_alloc(
     if arena_pages.is_null() {
         return ptr::null_mut();
     }
-    // SAFETY: the caller-proven layout places bitmap_base within the returned
-    // allocation and preserves BCHUNK alignment.
-    let mut base = unsafe { arena_pages.cast::<u8>().add(bitmap_base.get()) };
+    // SAFETY: the caller-proven layout places bitmap_base..alloc_size within the
+    // returned BCHUNK-aligned zeroed allocation.
+    let base = unsafe { arena_pages.cast::<u8>().add(bitmap_base.get()) };
     crate::internal::mi_assert_internal!((base as usize).is_multiple_of(BCHUNK_SIZE));
-    // SAFETY: the matching layout reserves zeroed aligned space for the main
-    // bitmap, and this function exclusively advances the allocation cursor.
-    unsafe { (*arena_pages).pages = mi_arena_bitmap_init(slice_count, &mut base) };
-    for i in 0..MI_ARENA_BIN_COUNT {
-        // SAFETY: each checked bin has one subsequent zeroed aligned bitmap in
-        // the caller-proven allocation; cursor and table writes are exclusive.
-        unsafe { (*arena_pages).pages_abandoned[i] = mi_arena_bitmap_init(slice_count, &mut base) };
+    let mut cursor = unsafe { MetadataCursor::new(base, alloc_size.get() - bitmap_base.get()) };
+    unsafe {
+        (*arena_pages).pages = cursor.alloc_bitmap(slice_count);
+        for slot in &mut (*arena_pages).pages_abandoned {
+            *slot = cursor.alloc_bitmap(slice_count);
+        }
     }
     arena_pages
 }
@@ -419,66 +447,25 @@ pub(super) unsafe fn mi_arena_initialize(
     }
 
     // SAFETY: the caller's slice-aligned live arena base and validated layout
-    // place bitmap_base within the committed writable metadata prefix.
-    let mut base = unsafe {
+    // place bitmap_base..info_bytes within the committed writable metadata prefix.
+    let info_bytes = mi_size_of_slices(info_slices);
+    let base = unsafe {
         mi_arena_start(ArenaPtr::new_unchecked(arena))
             .as_ptr()
             .add(bitmap_base)
     };
-    // SAFETY: the layout calculation reserves the first aligned zeroed region
-    // for the free-slice bbitmap; arena prefix and cursor are exclusively owned.
+    let mut cursor = unsafe { MetadataCursor::new(base, info_bytes - bitmap_base) };
     unsafe {
-        (*arena).slices_free = mi_arena_bbitmap_init(slice_count, &mut base)
-    };
-    // SAFETY: the cursor now identifies the next aligned zeroed region reserved
-    // for the committed-slice bitmap under exclusive initialization.
-    unsafe {
-        (*arena).slices_committed =
-            mi_arena_bitmap_init(slice_count, &mut base)
-    };
-    // SAFETY: the cursor now identifies the next aligned zeroed region reserved
-    // for the dirty-slice bitmap under exclusive initialization.
-    unsafe {
-        (*arena).slices_dirty = mi_arena_bitmap_init(slice_count, &mut base)
-    };
-    // SAFETY: the cursor now identifies the next aligned zeroed region reserved
-    // for the purge-slice bitmap under exclusive initialization.
-    unsafe {
-        (*arena).slices_purge = mi_arena_bitmap_init(slice_count, &mut base)
-    };
-    // SAFETY: the cursor now identifies the aligned zeroed main page bitmap in
-    // the validated metadata layout; arena publication has not occurred.
-    unsafe {
-        (*arena).pages_main.pages =
-            mi_arena_bitmap_init(slice_count, &mut base)
-    };
-    for i in 0..MI_ARENA_BIN_COUNT {
-        // SAFETY: each checked bin consumes its distinct aligned zeroed bitmap
-        // region from the validated layout under exclusive initialization.
-        unsafe {
-            (*arena).pages_main.pages_abandoned[i] =
-                mi_arena_bitmap_init(slice_count, &mut base)
-        };
+        (*arena).slices_free = cursor.alloc_bbitmap(slice_count);
+        (*arena).slices_committed = cursor.alloc_bitmap(slice_count);
+        (*arena).slices_dirty = cursor.alloc_bitmap(slice_count);
+        (*arena).slices_purge = cursor.alloc_bitmap(slice_count);
+        (*arena).pages_main.pages = cursor.alloc_bitmap(slice_count);
+        for slot in &mut (*arena).pages_main.pages_abandoned {
+            *slot = cursor.alloc_bitmap(slice_count);
+        }
+        (*arena).pages_meta = cursor.alloc_array::<Page>(slice_count_usize);
     }
-    // SAFETY: after all bitmaps the validated layout reserves a writable
-    // aligned Page array with one entry per slice; cursor advancement
-    // remains within the metadata prefix.
-    unsafe {
-        (*arena).pages_meta = base.cast::<Page>();
-        base = base.add(slice_count_usize * size_of::<Page>());
-    }
-    crate::internal::mi_assert_internal!(
-        mi_size_of_slices(info_slices)
-            // SAFETY: base and the slice-aligned arena start share the same live
-            // metadata allocation; base was advanced monotonically within it.
-            >= unsafe {
-                base.offset_from(
-                    mi_arena_start(ArenaPtr::new_unchecked(arena))
-                        .as_ptr()
-                        .cast_const(),
-                ) as usize
-            }
-    );
 
     // SAFETY: the initialized free bbitmap covers every slice; the validated
     // nonempty suffix after info_slices is in bounds and exclusively unpublished.

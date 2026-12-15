@@ -633,108 +633,128 @@ unsafe fn mi_arena_is_suitable_ex(
     arena_numa.is_suitable_for(numa_node) == match_numa.get()
 }
 
-/// Visit the current arena registry snapshot in allocation preference order.
-///
-/// # Safety
-/// `heap` must remain live and initialized with a stable subprocess association.
-/// The subprocess registry, its published cells, every yielded arena, and arena
-/// backing must remain live; teardown or relinking existing entries must not
-/// race, while concurrent growth and allocator state mutation may use their
-/// publication protocols.
-/// `visit` runs synchronously, must not retain an `ArenaPtr` or mutate registry
-/// structure, and must not unwind after publishing allocator state.
-unsafe fn mi_forall_arenas<F>(
-    heap_ptr: HeapPtr,
-    tseq: usize,
-    mut visit: F,
-) where
-    F: FnMut(ArenaPtr) -> bool,
-{
-    // SAFETY: the function contract keeps the live initialized heap and its
-    // stable subprocess field readable for the traversal snapshot.
-    let Some(subproc) = (unsafe { heap_ptr.subproc() }) else {
-        crate::internal::mi_assert_internal!(false);
-        return;
-    };
-    // SAFETY: the same traversal epoch keeps the heap sequence field and the
-    // associated subproc heap-count atomic valid for these scalar snapshots.
-    let (hseq, hcount) = unsafe {
-        let heap_raw = heap_ptr.as_ptr();
-        let subproc_raw = subproc.as_ptr();
-        (
-            (*heap_raw).heap_seq,
-            (*subproc_raw).heap_count.load(Ordering::Relaxed),
-        )
-    };
-    // SAFETY: the live subproc count atomic remains valid, and concurrent growth
-    // publishes table cells independently with acquire loads below.
-    let arena_count = unsafe { mi_arenas_get_count_typed(subproc) };
-    let arena_cycle = arena_count.saturating_sub(1);
-    let Some(arena_cycle_idx) = ArenaIndex::from_usize(arena_cycle) else {
-        crate::internal::mi_assert_internal!(false);
-        return;
-    };
-    let start = mi_arena_start_idx(hseq, hcount, tseq, arena_cycle_idx).get() as usize;
-    for i in 0..arena_count {
-        let idx = if i < arena_cycle {
-            let mut idx = i + start;
-            if idx >= arena_cycle {
-                idx -= arena_cycle;
-            }
-            idx
-        } else {
-            i
-        };
-        let Some(arena_idx) = ArenaIndex::from_usize(idx) else {
+/// Zero-cost ring iterator over a subprocess's published arena registry in
+/// allocation or purge preference order.
+pub(super) struct ArenaRingIter {
+    subproc: SubprocPtr,
+    count: usize,
+    cycle: usize,
+    start: usize,
+    offset: usize,
+}
+
+impl ArenaRingIter {
+    /// Iterate `heap`'s subprocess arenas in allocation preference order
+    /// (cycling `0..count-1` from `mi_arena_start_idx`, followed by `count-1`).
+    ///
+    /// # Safety
+    /// `heap` must remain live and initialized with a stable subprocess
+    /// association and registry for the lifetime of the iterator.
+    pub(super) unsafe fn for_heap(heap: HeapPtr, tseq: usize) -> Self {
+        let Some(subproc) = (unsafe { heap.subproc() }) else {
             crate::internal::mi_assert_internal!(false);
-            continue;
+            return Self {
+                // SAFETY: `count == 0` guarantees `next()` never reads `subproc`.
+                subproc: unsafe { SubprocPtr::new_unchecked(core::ptr::dangling_mut()) },
+                count: 0,
+                cycle: 0,
+                start: 0,
+                offset: 0,
+            };
         };
-        // SAFETY: `arena_idx` is below the relaxed count snapshot; the live
-        // registry cell is loaded with acquire ordering to observe publication.
-        let Some(arena) = ArenaPtr::new(unsafe { (*subproc.as_ptr()).arena_at(arena_idx) }) else {
-            continue;
+        let (hseq, hcount) = unsafe {
+            let heap_raw = heap.as_ptr();
+            let subproc_raw = subproc.as_ptr();
+            (
+                (*heap_raw).heap_seq,
+                (*subproc_raw).heap_count.load(Ordering::Relaxed),
+            )
         };
-        if !visit(arena) {
-            break;
+        let count = unsafe { mi_arenas_get_count_typed(subproc) };
+        let cycle = count.saturating_sub(1);
+        let Some(arena_cycle_idx) = ArenaIndex::from_usize(cycle) else {
+            crate::internal::mi_assert_internal!(false);
+            return Self {
+                subproc,
+                count: 0,
+                cycle: 0,
+                start: 0,
+                offset: 0,
+            };
+        };
+        let start = mi_arena_start_idx(hseq, hcount, tseq, arena_cycle_idx).get() as usize;
+        Self {
+            subproc,
+            count,
+            cycle,
+            start,
+            offset: 0,
+        }
+    }
+
+    /// Iterate `0..max_arena` on `subproc` starting at `start` and wrapping once.
+    ///
+    /// # Safety
+    /// `subproc` and its registry must remain live for the lifetime of the iterator.
+    pub(super) unsafe fn for_subproc(subproc: SubprocPtr, max_arena: usize, start: usize) -> Self {
+        Self {
+            subproc,
+            count: max_arena,
+            cycle: max_arena,
+            start: if max_arena == 0 { 0 } else { start % max_arena },
+            offset: 0,
         }
     }
 }
 
-/// Visit arenas matching the requested pinned and NUMA policy.
+impl Iterator for ArenaRingIter {
+    type Item = ArenaPtr;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.offset < self.count {
+            let i = self.offset;
+            self.offset += 1;
+            let idx = if i < self.cycle {
+                let mut idx = i + self.start;
+                if idx >= self.cycle {
+                    idx -= self.cycle;
+                }
+                idx
+            } else {
+                i
+            };
+            let Some(arena_idx) = ArenaIndex::from_usize(idx) else {
+                crate::internal::mi_assert_internal!(false);
+                continue;
+            };
+            if let Some(arena) =
+                ArenaPtr::new(unsafe { (*self.subproc.as_ptr()).arena_at(arena_idx) })
+            {
+                return Some(arena);
+            }
+        }
+        None
+    }
+}
+
+/// Iterate arenas matching the requested pinned and NUMA policy.
 ///
 /// # Safety
-/// `heap`, its subprocess registry, every yielded arena, and their backing must
-/// remain live and stable against teardown or registry relinking. Each arena's
-/// pinned and NUMA fields must remain stable during filtering. Concurrent registry growth and allocator state updates may use
-/// their publication protocols. `visit` runs synchronously, must not retain an `ArenaPtr` or mutate
-/// registry structure, and must not unwind after publishing allocator state.
-unsafe fn mi_forall_suitable_arenas<F>(
+/// Same registry stability requirements as [`ArenaRingIter::for_heap`], plus
+/// each arena's pinned and NUMA fields must remain stable during filtering.
+unsafe fn suitable_arenas(
     heap: HeapPtr,
     tseq: usize,
     match_numa: bool,
     numa_node: crate::types::NumaNode,
     allow_large: bool,
-    mut visit: F,
-) where
-    F: FnMut(ArenaPtr) -> bool,
-{
-    let mut visit_suitable = |arena| {
-        // SAFETY: the enclosing function contract keeps each synchronously
-        // yielded arena's metadata stable.
-        let suitable = unsafe {
-            mi_arena_is_suitable_ex(
-                arena,
-                crate::types::MatchNuma::new(match_numa),
-                numa_node,
-                crate::types::AllowPinned::new(allow_large),
-            )
-        };
-        !suitable || visit(arena)
-    };
-    // SAFETY: the function contract provides the complete live registry epoch;
-    // this filtering adapter is synchronous and non-retaining and passes the
-    // caller's post-publication unwind obligation through to `visit`.
-    unsafe { mi_forall_arenas(heap, tseq, &mut visit_suitable) };
+) -> impl Iterator<Item = ArenaPtr> {
+    let match_numa = crate::types::MatchNuma::new(match_numa);
+    let allow_pinned = crate::types::AllowPinned::new(allow_large);
+    unsafe { ArenaRingIter::for_heap(heap, tseq) }.filter(move |&arena| unsafe {
+        mi_arena_is_suitable_ex(arena, match_numa, numa_node, allow_pinned)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -758,55 +778,14 @@ unsafe fn mi_arenas_try_find_free(
         return None;
     }
 
-    let mut found = None;
-    // SAFETY: the function contract keeps the heap registry and each visited arena live. The
-    // internal visitor synchronously claims at most one range and stores its complete allocation
-    // value before stopping traversal.
-    unsafe {
-        mi_forall_suitable_arenas(
-            heap,
-            tseq,
-            true,
-            numa_node,
-            allow_large,
-            |arena| {
-                if let Some((p, arena_allocation)) =
-                    mi_arena_try_alloc_at(arena, slice_count, commit, tseq)
-                {
-                    found = Some((p, arena_allocation));
-                    false
-                } else {
-                    true
-                }
-            },
-        );
-    }
+    let found = unsafe { suitable_arenas(heap, tseq, true, numa_node, allow_large) }
+        .find_map(|arena| unsafe { mi_arena_try_alloc_at(arena, slice_count, commit, tseq) });
     if found.is_some() || numa_node.is_any() {
         return found;
     }
 
-    // SAFETY: the same live registry/arena epoch covers the fallback traversal; NUMA suitability is
-    // relaxed, but the allocation claim and synchronous stop protocol are unchanged.
-    unsafe {
-        mi_forall_suitable_arenas(
-            heap,
-            tseq,
-            false,
-            numa_node,
-            allow_large,
-            |arena| {
-                if let Some((p, arena_allocation)) =
-                    mi_arena_try_alloc_at(arena, slice_count, commit, tseq)
-                {
-                    found = Some((p, arena_allocation));
-                    false
-                } else {
-                    true
-                }
-            },
-        );
-    }
-    found
+    unsafe { suitable_arenas(heap, tseq, false, numa_node, allow_large) }
+        .find_map(|arena| unsafe { mi_arena_try_alloc_at(arena, slice_count, commit, tseq) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1014,17 +993,16 @@ unsafe fn mi_arenas_page_try_find_abandoned(
     }
 
     let any_numa = crate::types::NumaNode::any();
-    let mut result = None;
     let Some(heap_ptr) = HeapPtr::new(heap) else {
         crate::internal::mi_assert_internal!(false);
         return None;
     };
-    let mut visit_arena = |arena: ArenaPtr| {
-        // SAFETY: the visitor keeps the registered arena and borrowed
-        // heap stable while loading this arena's published page table.
+    for arena in unsafe { suitable_arenas(heap_ptr, tseq, true, any_numa, true) } {
+        // SAFETY: the iterator keeps the registered arena and heap stable while
+        // loading this arena's published page table.
         let arena_pages = unsafe { mi_heap_arena_pages(heap_ptr, arena) };
         if arena_pages.is_null() {
-            return true;
+            continue;
         }
         // SAFETY: the non-null published table contains the initialized
         // abandoned bitmap for the checked block-size bin.
@@ -1032,7 +1010,7 @@ unsafe fn mi_arenas_page_try_find_abandoned(
         let Some(slice_index) = bitmap.try_find_and_claim(tseq, |idx| unsafe {
             mi_arena_try_claim_abandoned_at(idx, arena.as_ptr())
         }) else {
-            return true;
+            continue;
         };
         // SAFETY: the live bitmap's atomic claim transfers ownership of
         // one matching abandoned page; this epoch projects and records it.
@@ -1041,11 +1019,7 @@ unsafe fn mi_arenas_page_try_find_abandoned(
             let page_raw = page.as_ptr();
             crate::internal::mi_assert_internal!(mi_page_is_owned(page_raw));
             crate::internal::mi_assert_internal!(mi_page_is_abandoned(page_raw));
-            crate::internal::mi_assert_internal!(mi_heap_has_page(
-                heap_ptr,
-                arena,
-                page,
-            ));
+            crate::internal::mi_assert_internal!(mi_heap_has_page(heap_ptr, arena, page));
             (*heap)
                 .abandoned_count_cell(bin)
                 .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
@@ -1095,24 +1069,9 @@ unsafe fn mi_arenas_page_try_find_abandoned(
             crate::internal::mi_assert_internal!(mi_page_block_size(page_raw) == block_size.get());
             crate::internal::mi_assert_internal!(!mi_page_is_full_local(page_raw));
         }
-        result = Some(owned_page);
-        false
-    };
-    // SAFETY: the caller keeps the borrowed heap, arena registry/backing, page
-    // tables, and abandoned-page metadata live. The synchronous visitor does
-    // not retain arena witnesses, and successful bitmap callbacks transfer the
-    // page's atomic owner claim into `result` before traversal stops.
-    unsafe {
-        mi_forall_suitable_arenas(
-            heap_ptr,
-            tseq,
-            true,
-            any_numa,
-            true,
-            &mut visit_arena,
-        )
-    };
-    result
+        return Some(owned_page);
+    }
+    None
 }
 
 /// # Safety

@@ -23,7 +23,7 @@ use crate::allocator::page_map::{_mi_ptr_page, _mi_safe_ptr_page_registered};
 use crate::allocator::thread_heap::mi_theap_is_initialized;
 use crate::internal::{MI_DEBUG, MI_GUARDED, MI_SECURE, MI_TRACK_ENABLED};
 use crate::types::{MI_LARGE_MAX_OBJ_SIZE, MI_MIB};
-use crate::types::freelist_wrappers::{mi_block_next, mi_block_nextx, mi_is_in_same_page, mi_page_keys};
+use crate::types::freelist_wrappers::{mi_block_nextx, mi_is_in_same_page, mi_page_keys};
 use crate::pal;
 use crate::allocator::init::{_mi_page_associated_theap_peek, _mi_theap_default, _mi_thread_is_initialized};
 use crate::types::{
@@ -51,20 +51,11 @@ use abandoned::collect_after_remote_free;
 ///   need not be dereferenceable.
 unsafe fn mi_list_contains(
     page: *const Page,
-    mut list: *const Block,
+    list: *const Block,
     elem: *const Block,
 ) -> bool {
-    // SAFETY: the caller keeps the page keys and this well-formed same-page
-    // encoded list readable and stable for the traversal.
-    unsafe {
-        while !list.is_null() {
-            if ptr::eq(elem, list) {
-                return true;
-            }
-            list = mi_block_next(page, list);
-        }
-        false
-    }
+    unsafe { crate::types::freelist_wrappers::EncodedBlockIter::new(page, list) }
+        .any(|block| ptr::eq(elem, block))
 }
 
 /// # Safety
@@ -282,13 +273,10 @@ unsafe fn mi_verify_padding(
             let fill = block.cast::<u8>().add(size);
             let maxpad = cmp::min(delta, MI_MAX_ALIGN_SIZE);
             mi_track_mem_defined(fill.cast_mut().cast::<c_void>(), maxpad);
-            let mut wrong = None;
-            for i in 0..maxpad {
-                if *fill.add(i) != MI_DEBUG_PADDING {
-                    wrong = Some(size + i);
-                    break;
-                }
-            }
+            let wrong = core::slice::from_raw_parts(fill, maxpad)
+                .iter()
+                .position(|&b| b != MI_DEBUG_PADDING)
+                .map(|i| size + i);
             mi_track_mem_noaccess(fill.cast_mut().cast::<c_void>(), maxpad);
             if let Some(wrong_offset) = wrong {
                 return Err(PaddingFailure {

@@ -4,55 +4,40 @@
 //! (`hnext/hprev`) and its TLD's list (`tnext/tprev`). Keep the lock-protected
 //! list protocols local to this module.
 
-use core::ptr;
+use core::ptr::{self, NonNull};
 
-use crate::types::{HeapPtr, ThreadHeapPtr, TldPtr};
+use crate::internal::intrusive::{self, IntrusiveLinks};
+use crate::types::{HeapPtr, ThreadHeap, ThreadHeapPtr, TldPtr};
 
-#[inline(always)]
-unsafe fn heap_next(theap: ThreadHeapPtr) -> Option<ThreadHeapPtr> {
-    unsafe { ThreadHeapPtr::new((*theap.as_ptr()).hnext) }
-}
+struct HeapThreadLinks;
 
-#[inline(always)]
-unsafe fn set_heap_next(theap: ThreadHeapPtr, next: Option<ThreadHeapPtr>) {
-    unsafe {
-        (*theap.as_ptr()).hnext = next.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
+impl IntrusiveLinks for HeapThreadLinks {
+    type Node = ThreadHeap;
+
+    #[inline(always)]
+    unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut *mut ThreadHeap {
+        unsafe { ptr::addr_of_mut!((*node.as_ptr()).hprev) }
+    }
+
+    #[inline(always)]
+    unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut *mut ThreadHeap {
+        unsafe { ptr::addr_of_mut!((*node.as_ptr()).hnext) }
     }
 }
 
-#[inline(always)]
-unsafe fn heap_prev(theap: ThreadHeapPtr) -> Option<ThreadHeapPtr> {
-    unsafe { ThreadHeapPtr::new((*theap.as_ptr()).hprev) }
-}
+struct TldThreadLinks;
 
-#[inline(always)]
-unsafe fn set_heap_prev(theap: ThreadHeapPtr, prev: Option<ThreadHeapPtr>) {
-    unsafe {
-        (*theap.as_ptr()).hprev = prev.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
+impl IntrusiveLinks for TldThreadLinks {
+    type Node = ThreadHeap;
+
+    #[inline(always)]
+    unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut *mut ThreadHeap {
+        unsafe { ptr::addr_of_mut!((*node.as_ptr()).tprev) }
     }
-}
 
-#[inline(always)]
-unsafe fn tld_next(theap: ThreadHeapPtr) -> Option<ThreadHeapPtr> {
-    unsafe { ThreadHeapPtr::new((*theap.as_ptr()).tnext) }
-}
-
-#[inline(always)]
-unsafe fn set_tld_next(theap: ThreadHeapPtr, next: Option<ThreadHeapPtr>) {
-    unsafe {
-        (*theap.as_ptr()).tnext = next.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
-    }
-}
-
-#[inline(always)]
-unsafe fn tld_prev(theap: ThreadHeapPtr) -> Option<ThreadHeapPtr> {
-    unsafe { ThreadHeapPtr::new((*theap.as_ptr()).tprev) }
-}
-
-#[inline(always)]
-unsafe fn set_tld_prev(theap: ThreadHeapPtr, prev: Option<ThreadHeapPtr>) {
-    unsafe {
-        (*theap.as_ptr()).tprev = prev.map(ThreadHeapPtr::as_ptr).unwrap_or(ptr::null_mut());
+    #[inline(always)]
+    unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut *mut ThreadHeap {
+        unsafe { ptr::addr_of_mut!((*node.as_ptr()).tnext) }
     }
 }
 
@@ -62,14 +47,9 @@ unsafe fn set_tld_prev(theap: ThreadHeapPtr, prev: Option<ThreadHeapPtr>) {
 pub(super) unsafe fn push_tld_front(tld: TldPtr, theap: ThreadHeapPtr) -> Option<ThreadHeapPtr> {
     unsafe {
         let _guard = tld.thread_heaps_lock().lock();
-        let first = tld.thread_heaps();
-        set_tld_prev(theap, None);
-        set_tld_next(theap, first);
-        if let Some(first) = first {
-            set_tld_prev(first, Some(theap));
-        }
-        tld.set_thread_heaps(Some(theap));
-        first
+        let head = ptr::addr_of_mut!((*tld.as_ptr()).theaps);
+        intrusive::push_front::<TldThreadLinks>(head, theap.as_non_null())
+            .map(|first| ThreadHeapPtr::new_unchecked(first.as_ptr()))
     }
 }
 
@@ -79,13 +59,8 @@ pub(super) unsafe fn push_tld_front(tld: TldPtr, theap: ThreadHeapPtr) -> Option
 pub(super) unsafe fn push_heap_front(heap: HeapPtr, theap: ThreadHeapPtr) {
     unsafe {
         let _guard = heap.thread_heaps_lock().lock();
-        let first = heap.thread_heaps();
-        set_heap_prev(theap, None);
-        set_heap_next(theap, first);
-        if let Some(first) = first {
-            set_heap_prev(first, Some(theap));
-        }
-        heap.set_thread_heaps(Some(theap));
+        let head = ptr::addr_of_mut!((*heap.as_ptr()).theaps);
+        intrusive::push_front::<HeapThreadLinks>(head, theap.as_non_null());
     }
 }
 
@@ -94,19 +69,11 @@ pub(super) unsafe fn push_heap_front(heap: HeapPtr, theap: ThreadHeapPtr) {
 /// already be held, and `theap` must be linked in that heap's thread-heap list.
 pub(super) unsafe fn remove_from_heap(heap: HeapPtr, theap: ThreadHeapPtr) {
     unsafe {
-        let next = heap_next(theap);
-        let prev = heap_prev(theap);
-        if let Some(next) = next {
-            set_heap_prev(next, prev);
-        }
-        if let Some(prev) = prev {
-            set_heap_next(prev, next);
-        } else {
-            crate::internal::mi_assert_internal!(heap.thread_heaps() == Some(theap));
-            heap.set_thread_heaps(next);
-        }
-        set_heap_next(theap, None);
-        set_heap_prev(theap, None);
+        crate::internal::mi_assert_internal!(
+            !(*theap.as_ptr()).hprev.is_null() || heap.thread_heaps() == Some(theap)
+        );
+        let head = ptr::addr_of_mut!((*heap.as_ptr()).theaps);
+        intrusive::unlink::<HeapThreadLinks>(head, theap.as_non_null());
     }
 }
 
@@ -115,18 +82,10 @@ pub(super) unsafe fn remove_from_heap(heap: HeapPtr, theap: ThreadHeapPtr) {
 /// already be held, and `theap` must be linked in that TLD's thread-heap list.
 pub(super) unsafe fn remove_from_tld(tld: TldPtr, theap: ThreadHeapPtr) {
     unsafe {
-        let next = tld_next(theap);
-        let prev = tld_prev(theap);
-        if let Some(next) = next {
-            set_tld_prev(next, prev);
-        }
-        if let Some(prev) = prev {
-            set_tld_next(prev, next);
-        } else {
-            crate::internal::mi_assert_internal!(tld.thread_heaps() == Some(theap));
-            tld.set_thread_heaps(next);
-        }
-        set_tld_next(theap, None);
-        set_tld_prev(theap, None);
+        crate::internal::mi_assert_internal!(
+            !(*theap.as_ptr()).tprev.is_null() || tld.thread_heaps() == Some(theap)
+        );
+        let head = ptr::addr_of_mut!((*tld.as_ptr()).theaps);
+        intrusive::unlink::<TldThreadLinks>(head, theap.as_non_null());
     }
 }

@@ -476,5 +476,39 @@ impl LocalFreeList {
     }
 }
 
+/// Zero-cost iterator over an encoded same-page free list.
+pub(crate) struct EncodedBlockIter {
+    page: *const Page,
+    current: *const Block,
+}
+
+impl EncodedBlockIter {
+    /// # Safety
+    /// `page` and every block reachable from `head` must remain live, readable,
+    /// and unmutated while iterating.
+    #[inline(always)]
+    pub(crate) unsafe fn new(page: *const Page, head: *const Block) -> Self {
+        Self {
+            page,
+            current: head,
+        }
+    }
+}
+
+impl Iterator for EncodedBlockIter {
+    type Item = *const Block;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.current.is_null() {
+            return None;
+        }
+        let block = self.current;
+        // SAFETY: caller guarantees the encoded list stays live and well-formed.
+        self.current = unsafe { mi_block_next(self.page, block) };
+        Some(block)
+    }
+}
+
 #[cfg(test)]
 mod tests;

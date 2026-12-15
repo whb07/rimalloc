@@ -122,7 +122,7 @@ unsafe fn mi_heap_destroy_page(page_ptr: PagePtr) {
 unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
     let heap_ptr = heap.ptr();
     let heap = heap_ptr.as_ptr();
-    let mut visit_arena = |arena| {
+    for arena in unsafe { ArenaRingIter::for_heap(heap_ptr, 0) } {
         // SAFETY: the destroy epoch keeps this registered arena and the heap's published table
         // for it live; the page bitmap is traversed synchronously.
         let arena_pages = unsafe { mi_heap_arena_pages(heap_ptr, arena) };
@@ -136,11 +136,6 @@ unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
                 core::ops::ControlFlow::Continue(())
             });
         }
-        true
-    };
-    // SAFETY: the heap's live stable subprocess registry bounds arena enumeration.
-    unsafe {
-        mi_forall_arenas(heap_ptr, 0, &mut visit_arena);
     }
 
     // SAFETY: the destroy epoch excludes every other user of the list, so the snapshot taken
@@ -216,12 +211,11 @@ pub(crate) unsafe fn _mi_heap_contains_page_local(heap_ptr: HeapPtr, target_page
 
     // 1. Check all arena-backed pages registered to this heap via its per-arena
     // bitmaps (atomic reads; never touches `target_page`).
-    let mut found = false;
-    let mut check_arena = |arena: ArenaPtr| {
+    for arena in unsafe { ArenaRingIter::for_heap(heap_ptr, 0) } {
         // SAFETY: `heap` and every registered arena remain live for this lookup.
         let arena_pages = unsafe { mi_heap_arena_pages(heap_ptr, arena) };
         if arena_pages.is_null() {
-            return true;
+            continue;
         }
         let arena_raw = arena.as_ptr();
         // SAFETY: registered arena geometry (`slice_count`, `pages_meta`, start)
@@ -247,18 +241,9 @@ pub(crate) unsafe fn _mi_heap_contains_page_local(heap_ptr: HeapPtr, target_page
                 // SAFETY: `arena_pages.pages` covers `0..slice_count` and uses atomic loads.
                 && unsafe { Bitmap::from_raw((*arena_pages).pages) }.is_set(slice_index)
             {
-                found = true;
-                return false;
+                return true;
             }
         }
-        true
-    };
-    // SAFETY: `heap` is live and its subprocess arena registry stays live for the scan.
-    unsafe {
-        mi_forall_arenas(heap_ptr, 0, &mut check_arena);
-    }
-    if found {
-        return true;
     }
 
     // 2. Check active (potentially OS-backed) pages on the calling thread's
@@ -268,17 +253,15 @@ pub(crate) unsafe fn _mi_heap_contains_page_local(heap_ptr: HeapPtr, target_page
     if unsafe { crate::allocator::init::_mi_thread_is_initialized() } {
         let theap = unsafe { crate::allocator::init::_mi_heap_theap_peek(heap_raw) };
         if unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(theap) && (*theap).page_count > 0 } {
-            let target_raw = target_page.as_ptr();
             for bin in 0..MI_BIN_COUNT {
                 // SAFETY: `theap` is exclusively owned by the calling thread,
                 // so every page on its queues is live and cannot be unmapped
                 // concurrently.
-                let mut cur = unsafe { (*theap).pages[bin].first };
-                while !cur.is_null() {
-                    if ptr::eq(cur, target_raw) {
-                        return true;
-                    }
-                    cur = unsafe { (*cur).next };
+                let queue = unsafe {
+                    crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[bin]))
+                };
+                if unsafe { queue.iter() }.any(|page| page == target_page) {
+                    return true;
                 }
             }
         }

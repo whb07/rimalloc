@@ -440,35 +440,22 @@ unsafe fn mi_arenas_try_purge(
         let mut all_visited = true;
         let mut any_purged = false;
         let mut any_still_pending = false;
-        for arena_offset in 0..max_arena {
-            let mut i = arena_offset + arena_start;
-            if i >= max_arena {
-                i -= max_arena;
-            }
-            let Some(arena_idx) = ArenaIndex::from_usize(i) else {
-                crate::internal::mi_assert_internal!(false);
-                continue;
-            };
-            // SAFETY: `arena_idx` is below the registry count snapshot, and the subprocess/guard
-            // contract keeps registry storage stable during this slot load.
-            let arena = unsafe { (*subproc_ptr.as_ptr()).arena_at(arena_idx) };
-            if let Some(arena) = ArenaPtr::new(arena) {
-                // SAFETY: the registry entry is live under the subprocess/guard contract; its
-                // purge bitmap, backing, and callback state remain stable for this visit.
-                match unsafe { mi_arena_try_purge(arena, now, mode) } {
-                    PurgeOutcome::Idle => {}
-                    PurgeOutcome::Pending => {
-                        any_purged = true;
-                        any_still_pending = true;
+        for arena in unsafe { ArenaRingIter::for_subproc(subproc_ptr, max_arena, arena_start) } {
+            // SAFETY: the registry entry is live under the subprocess/guard contract; its
+            // purge bitmap, backing, and callback state remain stable for this visit.
+            match unsafe { mi_arena_try_purge(arena, now, mode) } {
+                PurgeOutcome::Idle => {}
+                PurgeOutcome::Pending => {
+                    any_purged = true;
+                    any_still_pending = true;
+                }
+                PurgeOutcome::Purged => {
+                    any_purged = true;
+                    if max_purge_count <= 1 {
+                        all_visited = false;
+                        break;
                     }
-                    PurgeOutcome::Purged => {
-                        any_purged = true;
-                        if max_purge_count <= 1 {
-                            all_visited = false;
-                            break;
-                        }
-                        max_purge_count -= 1;
-                    }
+                    max_purge_count -= 1;
                 }
             }
         }

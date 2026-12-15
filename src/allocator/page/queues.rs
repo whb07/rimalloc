@@ -1,53 +1,99 @@
 use super::*;
 
+/// Unlink `page` from `queue` and clear `page`'s queue links.
+/// Returns `true` if `queue.first` changed.
+#[inline(always)]
+unsafe fn unlink_node(queue: PageQueuePtr, page: PagePtr) -> bool {
+    unsafe {
+        let prev = page.queue_prev();
+        let next = page.queue_next();
+        if let Some(prev) = prev {
+            prev.set_queue_next(next);
+        }
+        if let Some(next) = next {
+            next.set_queue_prev(prev);
+        }
+        if queue.last() == Some(page) {
+            queue.set_last(prev);
+        }
+        let first_changed = queue.first() == Some(page);
+        if first_changed {
+            queue.set_first(next);
+        }
+        page.set_queue_next(None);
+        page.set_queue_prev(None);
+        first_changed
+    }
+}
+
+/// Link detached `page` at the front of `queue`.
+#[inline(always)]
+unsafe fn push_front_node(queue: PageQueuePtr, page: PagePtr) {
+    unsafe {
+        let first = queue.first();
+        page.set_queue_next(first);
+        page.set_queue_prev(None);
+        if let Some(first) = first {
+            crate::internal::mi_assert_internal!(first.queue_prev().is_none());
+            first.set_queue_prev(Some(page));
+            queue.set_first(Some(page));
+        } else {
+            queue.set_first(Some(page));
+            queue.set_last(Some(page));
+        }
+    }
+}
+
+/// Link detached `page` at the back of `queue`.
+/// Returns `true` if `queue` was previously empty (so `queue.first` changed).
+#[inline(always)]
+unsafe fn push_back_node(queue: PageQueuePtr, page: PagePtr) -> bool {
+    unsafe {
+        let last = queue.last();
+        page.set_queue_prev(last);
+        page.set_queue_next(None);
+        if let Some(last) = last {
+            crate::internal::mi_assert_internal!(last.queue_next().is_none());
+            last.set_queue_next(Some(page));
+            queue.set_last(Some(page));
+            false
+        } else {
+            queue.set_first(Some(page));
+            queue.set_last(Some(page));
+            true
+        }
+    }
+}
+
 /// Return whether a nonnull page identity occurs in a queue's linked chain.
 ///
 /// # Safety
 /// `queue` must be nonnull and identify a live initialized page queue whose finite linked chain,
 /// head, and every visited page and forward/backward link remain live, initialized, readable, and
 /// stable throughout traversal. `page` must be nonnull; it is used only as a comparison identity
-/// and is not independently dereferenced. The caller must hold current-thread local ownership or
-/// exclusive initialization, collection, or teardown access and exclude concurrent local relink,
-/// non-protocol link mutation, page/queue teardown, and incompatible diagnostic callback reentry.
-/// Protocol atomic remote-free publication is permitted because this function reads only queue
-/// links. Any diagnostic callback and opaque arguments reached by a failed assertion must remain
-/// valid and must not unwind.
+/// and is not independently dereferenced.
 #[inline]
 pub(crate) unsafe fn mi_page_queue_contains(queue: *mut PageQueue, page: *const Page) -> bool {
     crate::internal::mi_assert_internal!(!page.is_null());
     // SAFETY: the caller keeps the nonnull initialized queue metadata live throughout traversal.
     let queue_ptr = unsafe { PageQueuePtr::new_unchecked(queue) };
-    // SAFETY: the caller keeps the initialized queue head stable and every nonnull head live.
-    let mut list = unsafe { queue_ptr.first() }
-        .map(crate::types::PagePtr::as_ptr)
-        .unwrap_or(ptr::null_mut());
-    while let Some(list_ptr) = crate::types::PagePtr::new(list) {
-        // SAFETY: the current and next linked pages remain live with stable initialized links.
-        // Keeping both reads in the assertion operand preserves assertion-only evaluation and the
-        // original forward-then-backward read order.
+    for list_ptr in unsafe { queue_ptr.iter() } {
+        // SAFETY: the current and adjacent linked pages remain live with stable initialized links.
         crate::internal::mi_assert_internal!(unsafe {
             list_ptr
                 .queue_next()
                 .is_none_or(|next| next.queue_prev() == Some(list_ptr))
         });
-        // SAFETY: the current and previous linked pages remain live with stable initialized links.
-        // Keeping both reads in the assertion operand preserves assertion-only evaluation and the
-        // original backward-then-forward read order.
         crate::internal::mi_assert_internal!(unsafe {
             list_ptr
                 .queue_prev()
                 .is_none_or(|prev| prev.queue_next() == Some(list_ptr))
         });
-        if ptr::eq(list, page.cast_mut()) {
-            break;
+        if ptr::eq(list_ptr.as_ptr(), page.cast_mut()) {
+            return true;
         }
-        // SAFETY: the current page remains live and its initialized forward link stays stable.
-        // This deliberately repeats the next-link read after the assertion-only topology check.
-        list = unsafe { list_ptr.queue_next() }
-            .map(crate::types::PagePtr::as_ptr)
-            .unwrap_or(ptr::null_mut());
     }
-    ptr::eq(list, page.cast_mut())
+    false
 }
 
 /// Resolve the exact queue containing a non-abandoned page.
@@ -144,32 +190,12 @@ pub(crate) unsafe fn mi_page_queue_remove_typed(queue: PageQueuePtr, page: PageP
     // head/cache, heap count, queue count, link-clear, then full-flag-clear publication order and
     // retains the repeated endpoint reads used by the branch structure.
     unsafe {
-        let prev = page_ptr.queue_prev();
-        let next = page_ptr.queue_next();
-        if let Some(prev) = prev {
-            prev.set_queue_next(next);
-        }
-        if let Some(next) = next {
-            next.set_queue_prev(prev);
-        }
-        if queue_ptr
-            .last()
-            .is_some_and(|last| ptr::eq(page, last.as_ptr()))
-        {
-            queue_ptr.set_last(prev);
-        }
-        if queue_ptr
-            .first()
-            .is_some_and(|first| ptr::eq(page, first.as_ptr()))
-        {
-            queue_ptr.set_first(next);
+        if unlink_node(queue_ptr, page_ptr) {
             crate::internal::mi_assert_internal!(mi_theap_contains_queue(theap, queue));
             super::mi_theap_queue_first_update(theap, queue);
         }
         (*theap).page_count -= 1;
         (*queue).decrement_count();
-        page_ptr.set_queue_next(None);
-        page_ptr.set_queue_prev(None);
         super::mi_page_set_in_full(page, false);
     }
 }
@@ -250,17 +276,7 @@ unsafe fn mi_page_queue_push_internal(
     // the repeated queue-front reads used by the empty/nonempty branch.
     unsafe {
         mi_page_set_in_full(page_raw, (*queue_raw).is_full());
-
-        page.set_queue_next(queue.first());
-        page.set_queue_prev(None);
-        if let Some(first) = queue.first() {
-            crate::internal::mi_assert_internal!(first.queue_prev().is_none());
-            first.set_queue_prev(Some(page));
-            queue.set_first(PagePtr::new(page_raw));
-        } else {
-            queue.set_first(PagePtr::new(page_raw));
-            queue.set_last(PagePtr::new(page_raw));
-        }
+        push_front_node(queue, page);
         (*queue_raw).increment_count();
         mi_theap_queue_first_update(theap_raw, queue_raw);
         (*theap_raw).page_count += 1;
@@ -306,23 +322,9 @@ unsafe fn mi_page_queue_push_at_end_internal(
     // order, including the repeated queue-tail and post-link queue-front reads.
     unsafe {
         mi_page_set_in_full(page_raw, (*queue_raw).is_full());
-
-        page.set_queue_prev(queue.last());
-        page.set_queue_next(None);
-        if let Some(last) = queue.last() {
-            crate::internal::mi_assert_internal!(last.queue_next().is_none());
-            last.set_queue_next(Some(page));
-            queue.set_last(PagePtr::new(page_raw));
-        } else {
-            queue.set_first(PagePtr::new(page_raw));
-            queue.set_last(PagePtr::new(page_raw));
-        }
+        let was_empty = push_back_node(queue, page);
         (*queue_raw).increment_count();
-
-        if queue
-            .first()
-            .is_some_and(|first| ptr::eq(first.as_ptr(), page_raw))
-        {
+        if was_empty {
             mi_theap_queue_first_update(theap_raw, queue_raw);
         }
         (*theap_raw).page_count += 1;
@@ -431,22 +433,12 @@ pub(super) unsafe fn mi_page_queue_move_to_front_typed(
     // flag. The typed witness remains the sole membership capability for the same page and queue.
     unsafe {
         crate::internal::mi_assert_internal!(first.queue_prev().is_none());
-        let Some(prev) = page_ptr.queue_prev() else {
+        if page_ptr.queue_prev().is_none() {
             crate::internal::mi_assert_internal!(false);
             return queued;
-        };
-        let next = page_ptr.queue_next();
-        prev.set_queue_next(next);
-        if let Some(next) = next {
-            next.set_queue_prev(Some(prev));
-        } else {
-            queue_ptr.set_last(Some(prev));
         }
-
-        page_ptr.set_queue_prev(None);
-        page_ptr.set_queue_next(Some(first));
-        first.set_queue_prev(Some(page_ptr));
-        queue_ptr.set_first(Some(page_ptr));
+        unlink_node(queue_ptr, page_ptr);
+        push_front_node(queue_ptr, page_ptr);
         mi_theap_queue_first_update_typed(theap, queue);
 
         crate::internal::mi_assert_internal!(queue_ptr.first() == Some(page_ptr));
@@ -507,40 +499,17 @@ pub(crate) unsafe fn mi_page_queue_enqueue_from_raw(
     // coherent epoch preserves the original unlink-then-count-transfer and
     // target-publication order.
     unsafe {
-        let prev = page_ptr.queue_prev();
-        let next = page_ptr.queue_next();
-        if let Some(prev) = prev {
-            prev.set_queue_next(next);
-        }
-        if let Some(next) = next {
-            next.set_queue_prev(prev);
-        }
-        if from_ptr
-            .last()
-            .is_some_and(|last| ptr::eq(page, last.as_ptr()))
-        {
-            from_ptr.set_last(prev);
-        }
-        if from_ptr
-            .first()
-            .is_some_and(|first| ptr::eq(page, first.as_ptr()))
-        {
-            from_ptr.set_first(next);
+        if unlink_node(from_ptr, page_ptr) {
             crate::internal::mi_assert_internal!(mi_theap_contains_queue(theap, from));
             mi_theap_queue_first_update(theap, from);
         }
         (*from).decrement_count();
 
         (*to).increment_count();
-        page_ptr.set_queue_prev(to_ptr.last());
-        page_ptr.set_queue_next(None);
         if let Some(last) = to_ptr.last() {
             crate::internal::mi_assert_internal!(theap == mi_page_theap(last.as_ptr()));
-            last.set_queue_next(Some(page_ptr));
-            to_ptr.set_last(PagePtr::new(page));
-        } else {
-            to_ptr.set_first(PagePtr::new(page));
-            to_ptr.set_last(PagePtr::new(page));
+        }
+        if push_back_node(to_ptr, page_ptr) {
             mi_theap_queue_first_update(theap, to);
         }
     }

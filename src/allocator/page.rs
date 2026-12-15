@@ -682,7 +682,6 @@ unsafe fn mi_page_free_list_extend_typed(
     page: crate::types::PagePtr,
     block_range: PageBlockRange,
 ) {
-    let bsize = block_range.block_size().get();
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::free_list_extend(block_range.block_count());
     if !MI_SECURE {
@@ -695,19 +694,14 @@ unsafe fn mi_page_free_list_extend_typed(
     }
     let start = block_range.first();
     let last = block_range.last();
-    let mut block = start.as_ptr();
-    while block < last.as_ptr() {
-        // SAFETY: `block` is an in-range block before `last`; advancing by the range's stable block
-        // size yields the next block, at most the same allocation's terminal `last` block.
-        let next = unsafe { block.cast::<u8>().add(bsize).cast::<Block>() };
-        // SAFETY: `block` and `next` are distinct aligned blocks in the caller-provided committed
-        // same-page range. Exclusive list mutation, stable page keys, and tracking access permit
-        // this encoded link write before advancing the sequential cursor.
-        unsafe {
-            crate::types::BlockPtr::new_unchecked(block)
-                .set_next(page, crate::types::BlockPtr::new(next));
+    let mut blocks = block_range.iter_blocks();
+    if let Some(mut prev) = blocks.next() {
+        for next in blocks {
+            // SAFETY: `prev` and `next` are distinct aligned blocks in the
+            // caller-provided committed same-page range.
+            unsafe { prev.set_next(page, Some(next)) };
+            prev = next;
         }
-        block = next;
     }
     // SAFETY: the caller keeps the initialized prior available-list head stable until the new
     // terminal link is installed; this remains the algorithm's intentionally late head read.
@@ -1330,49 +1324,30 @@ pub(crate) unsafe fn mi_page_queue_is_valid_typed(
     let queue = unsafe { PageQueuePtr::new_unchecked(pq) };
     // SAFETY: the caller keeps this queue's initialized block-size classification stable.
     let block_size = unsafe { (*pq).block_size };
-    // SAFETY: the caller keeps the queue head initialized and stable throughout traversal.
-    let mut page = unsafe { queue.first() };
-    while let Some(page_ptr) = page {
+    for page_ptr in unsafe { queue.iter() } {
         let page_raw = page_ptr.as_ptr();
-        // SAFETY: every linked page remains live and its backward link stays stable. Keeping this
-        // read in the assertion operand preserves its assertion-only evaluation.
         crate::internal::mi_assert_internal!(unsafe { page_ptr.queue_prev() } == prev);
-        // SAFETY: the linked page remains live with stable initialized owner flags.
         if unsafe { mi_page_is_in_full(page_raw) } {
             crate::internal::mi_assert_internal!(
                 _mi_wsize_from_size(block_size) == MI_LARGE_MAX_OBJ_WSIZE + 2
             );
-        } else if unsafe {
-            // SAFETY: the non-full linked page retains stable initialized shape, block-size, and
-            // backing metadata while its huge-page classification is read.
-            mi_page_is_huge(page_raw)
-        } {
+        } else if unsafe { mi_page_is_huge(page_raw) } {
             crate::internal::mi_assert_internal!(
                 _mi_wsize_from_size(block_size) == MI_LARGE_MAX_OBJ_WSIZE + 1
             );
         } else {
-            // SAFETY: this ordinary linked page retains stable initialized block-size metadata.
             crate::internal::mi_assert_internal!(
                 unsafe { mi_page_block_size(page_raw) } == block_size
             );
         }
-        // SAFETY: the caller keeps the linked page live and its owner association stable. Keeping
-        // this read in the assertion operand preserves its assertion-only evaluation.
         crate::internal::mi_assert_internal!(unsafe { (*page_raw).theap } == theap);
-        // SAFETY: every linked page remains live and its forward link stays stable. This is the
-        // original terminal-check read; traversal deliberately reads the link again below.
         if unsafe { page_ptr.queue_next() }.is_none() {
-            // SAFETY: the caller keeps the queue tail initialized and stable. Keeping this read in
-            // the assertion operand preserves its assertion-only evaluation.
             crate::internal::mi_assert_internal!(
                 unsafe { queue.last() }.is_some_and(|last| last == page_ptr)
             );
         }
         count += 1;
-        prev = page;
-        // SAFETY: every linked page remains live and its forward link stays stable. This preserves
-        // the original second read used to advance the traversal.
-        page = unsafe { page_ptr.queue_next() };
+        prev = Some(page_ptr);
     }
     // SAFETY: the caller keeps the queue count initialized and stable. Keeping this read in the
     // assertion operand preserves its assertion-only evaluation.
@@ -1531,213 +1506,166 @@ unsafe fn mi_page_queue_find_free_ex_active(
     theap: crate::types::ThreadHeapLocal,
     queue: crate::types::NormalPageQueue,
     block_size: crate::types::BlockSize,
-    first_try: bool,
 ) -> Option<crate::types::ActivePage> {
     let theap_raw = theap.ptr().as_ptr();
     let pq = queue.ptr().as_ptr();
-    let mut count = 0usize;
-    let mut candidate_limit = crate::types::PageReclaimLimit::new(0);
-    // SAFETY: the caller keeps the live current-thread heap and its policy fields initialized and
-    // stable while these three fields are read in their original order.
-    let configured = unsafe {
-        crate::allocator::policy::ThreadHeapPolicy::from_fields(
-            (*theap_raw).allow_page_reclaim,
-            (*theap_raw).allow_page_abandon,
-            (*theap_raw).page_full_retain,
-        )
-    };
-    let mut page_full_retain = crate::allocator::policy::CompatPolicy::initial_full_retain(
-        block_size,
-        configured.page_full_retain(),
-    );
-    let mut page_candidate = ptr::null_mut::<Page>();
-    // SAFETY: the exact live normal queue remains stable under exclusive local queue ownership
-    // while its initialized front link is read once before traversal.
-    let mut page = unsafe { queue.ptr().first() }
-        .map(PagePtr::as_ptr)
-        .unwrap_or(ptr::null_mut());
-    #[cfg(feature = "bench-diagnostics")]
-    let mut failed_extend = false;
-    #[cfg(feature = "bench-diagnostics")]
-    let mut selected_position = 0usize;
 
-    while !page.is_null() {
-        // SAFETY: the current linked page and its initialized successor remain live and stable;
-        // snapshot `next` before any collection, move, callback, or terminal release.
-        let next = unsafe { (*page).next };
-        count += 1;
-        candidate_limit = candidate_limit.decrement();
-
-        // SAFETY: the current live page's local available-list metadata is stable for this read.
-        let mut immediate_available = unsafe { mi_page_immediate_available(page) };
-        if !immediate_available {
-            // SAFETY: the current page remains locally owned and live for remote-list collection;
-            // callbacks obey the function contract. Preserve collection before the second read.
-            unsafe {
-                _mi_page_free_collect(page, false);
-            }
-            // SAFETY: collection returned with the current page live, so reread its availability
-            // exactly once in the original position.
-            immediate_available = unsafe { mi_page_immediate_available(page) };
-        }
-
-        // SAFETY: short-circuiting reaches this initialized page metadata read only when the
-        // snapshotted availability is false; the caller keeps the page geometry stable.
-        if !immediate_available && !unsafe { mi_page_is_expandable(page) } {
-            page_full_retain = page_full_retain.decrement();
-            if page_full_retain.is_negative() {
-                // SAFETY: the live current page and owning queue remain stable. Preserve the
-                // assertion's full-then-availability short circuit, then consume the page through
-                // its full-or-abandon transition without accessing it again in this iteration.
-                unsafe {
-                    crate::internal::mi_assert_internal!(
-                        !mi_page_is_in_full(page) && !mi_page_immediate_available(page)
-                    );
-                    mi_page_to_full(page, pq);
-                }
-            }
-        } else {
-            if page_candidate.is_null() {
-                page_candidate = page;
-                #[cfg(feature = "bench-diagnostics")]
-                {
-                    selected_position = count;
-                }
-                candidate_limit = crate::allocator::policy::CompatPolicy::page_candidate_limit();
-            } else if unsafe {
-                // SAFETY: the retained candidate remains a live active page linked in this exact
-                // queue with stable used metadata until this classification read.
-                mi_page_all_free(page_candidate)
-            } {
-                // SAFETY: the all-free candidate is live, active, and linked in `queue`. Consume
-                // its sole capability through terminal removal and release before replacing the
-                // raw candidate identity; do not access the released candidate afterward.
-                unsafe {
-                    let active = crate::types::ActivePage::new_unchecked(
-                        crate::types::PagePtr::new_unchecked(page_candidate),
-                    );
-                    let all_free = active.try_mark_all_free().unwrap_unchecked();
-                    let _ = _mi_page_free_active_internal(all_free, queue);
-                }
-                page_candidate = page;
-                #[cfg(feature = "bench-diagnostics")]
-                {
-                    selected_position = count;
-                }
-            } else if unsafe {
-                // SAFETY: the current page and retained candidate remain live with stable used
-                // counts and current-page geometry. This expression preserves the original current
-                // used, candidate used, then conditional mostly-used read order and short circuit.
-                (*page).used_count() >= (*page_candidate).used_count()
-                    && !mi_page_is_mostly_used(page)
-            } {
-                page_candidate = page;
-                #[cfg(feature = "bench-diagnostics")]
-                {
-                    selected_position = count;
-                }
-            }
-            if immediate_available || candidate_limit.is_exhausted() {
-                crate::internal::mi_assert_internal!(!page_candidate.is_null());
-                break;
-            }
-        }
-
-        page = next;
-    }
-
-    // SAFETY: the caller exclusively owns this live heap's local search statistics. Preserve the
-    // page-search total update before the search-count update in one coherent accounting epoch.
-    unsafe {
-        (*theap_raw).stats.page_searches.increase(count);
-        (*theap_raw).stats.page_searches_count.increase(1);
-    }
-
-    if !page_candidate.is_null() {
-        page = page_candidate;
-    }
-    if !page.is_null() {
-        // SAFETY: the selected page remains live in the exact local queue and its availability
-        // metadata is stable for this read.
-        if !unsafe { mi_page_immediate_available(page) } {
-            // SAFETY: the same selected page keeps stable expandable geometry through this
-            // assertion-only read.
-            crate::internal::mi_assert_internal!(unsafe { mi_page_is_expandable(page) });
-            // SAFETY: the selected expandable page and owning heap remain live and exclusively
-            // locally mutable through extension and any synchronous commit callback.
-            if !unsafe { mi_page_extend_free(theap_raw, page) } {
-                page = ptr::null_mut();
-                #[cfg(feature = "bench-diagnostics")]
-                {
-                    failed_extend = true;
-                }
-            }
-        }
-        // SAFETY: when nonnull, the selected or successfully extended page remains live and its
-        // availability metadata is stable. Preserve the original null short circuit.
-        crate::internal::mi_assert_internal!(
-            page.is_null() || unsafe { mi_page_immediate_available(page) }
+    for attempt in 0..2 {
+        let mut count = 0usize;
+        let mut candidate_limit = crate::types::PageReclaimLimit::new(0);
+        // SAFETY: the caller keeps the live current-thread heap and its policy fields initialized
+        // and stable while these three fields are read in their original order.
+        let configured = unsafe {
+            crate::allocator::policy::ThreadHeapPolicy::from_fields(
+                (*theap_raw).allow_page_reclaim,
+                (*theap_raw).allow_page_abandon,
+                (*theap_raw).page_full_retain,
+            )
+        };
+        let mut page_full_retain = crate::allocator::policy::CompatPolicy::initial_full_retain(
+            block_size,
+            configured.page_full_retain(),
         );
-    }
-
-    if page.is_null() {
+        let mut page_candidate = ptr::null_mut::<Page>();
+        let mut page = ptr::null_mut::<Page>();
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::page_queue_search(count, false, failed_extend);
-        // SAFETY: the caller-proven current-thread heap/queue epoch covers retired collection,
-        // which completes before the fresh allocation transaction and preserves its callback,
-        // arena, page-map, and backing requirements.
-        unsafe {
-            _mi_theap_collect_retired_typed(theap, false);
-        }
-        // SAFETY: retired collection has completed; the caller still owns the live heap and exact
-        // normal queue. Preserve the same block size and zero/default alignment materialization.
-        let fresh = unsafe { mi_page_fresh_alloc_typed(theap, queue.ptr(), block_size, None) };
-        if let Some(fresh) = fresh {
-            // SAFETY: fresh allocation returned a live initialized page whose block-size metadata
-            // remains stable for this assertion-only read.
-            crate::internal::mi_assert_internal!(
-                block_size.get() == unsafe { mi_page_block_size(fresh.page().as_ptr()) }
-            );
-            // SAFETY: the fresh page and current-thread heap remain live and stably associated;
-            // queue selection is read-only and must reproduce the exact supplied queue.
-            crate::internal::mi_assert_internal!(unsafe {
-                queue.ptr().as_ptr()
-                    == mi_theap_page_queue_of(theap.ptr().as_ptr(), fresh.page().as_ptr())
-            });
-            #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::page_queue_fresh_allocation();
-            return Some(fresh);
-        }
-        if first_try {
-            #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::page_queue_retry();
-            // SAFETY: failed fresh allocation preserves the caller's live current-thread heap,
-            // queue, and callback epoch for the single original retry with `first_try = false`.
-            return unsafe { mi_page_queue_find_free_ex_active(theap, queue, block_size, false) };
-        }
-        return None;
-    }
+        let mut failed_extend = false;
+        #[cfg(feature = "bench-diagnostics")]
+        let mut selected_position = 0usize;
 
-    // SAFETY: traversal or candidate selection proves this live active page remains linked in the
-    // exact compatible normal queue. Consume it into the queued witness, move that witness to the
-    // front, then clear retirement only through the returned queued page identity.
-    let queued = unsafe {
-        let active = crate::types::ActivePage::new_unchecked(
-            crate::types::PagePtr::new_unchecked(page),
-        );
-        let queued = crate::types::QueuedPage::<crate::types::NormalQueue>::new_unchecked(
-            active, queue,
-        );
-        let queued = mi_page_queue_move_to_front_typed(theap, queue, queued);
-        mi_page_reset_retire_expire(queued.page().as_ptr());
-        queued
-    };
-    #[cfg(feature = "bench-diagnostics")]
-    {
-        crate::allocator::bench_diagnostics::page_queue_search(count, true, failed_extend);
-        crate::allocator::bench_diagnostics::page_queue_selected(selected_position);
+        for current in unsafe { queue.ptr().iter() } {
+            let current_raw = current.as_ptr();
+            count += 1;
+            candidate_limit = candidate_limit.decrement();
+
+            let mut immediate_available = unsafe { mi_page_immediate_available(current_raw) };
+            if !immediate_available {
+                unsafe { _mi_page_free_collect(current_raw, false) };
+                immediate_available = unsafe { mi_page_immediate_available(current_raw) };
+            }
+
+            if !immediate_available && !unsafe { mi_page_is_expandable(current_raw) } {
+                page_full_retain = page_full_retain.decrement();
+                if page_full_retain.is_negative() {
+                    unsafe {
+                        crate::internal::mi_assert_internal!(
+                            !mi_page_is_in_full(current_raw)
+                                && !mi_page_immediate_available(current_raw)
+                        );
+                        mi_page_to_full(current_raw, pq);
+                    }
+                }
+            } else {
+                if page_candidate.is_null() {
+                    page_candidate = current_raw;
+                    #[cfg(feature = "bench-diagnostics")]
+                    {
+                        selected_position = count;
+                    }
+                    candidate_limit =
+                        crate::allocator::policy::CompatPolicy::page_candidate_limit();
+                } else if unsafe { mi_page_all_free(page_candidate) } {
+                    unsafe {
+                        let active = crate::types::ActivePage::new_unchecked(
+                            crate::types::PagePtr::new_unchecked(page_candidate),
+                        );
+                        let all_free = active.try_mark_all_free().unwrap_unchecked();
+                        let _ = _mi_page_free_active_internal(all_free, queue);
+                    }
+                    page_candidate = current_raw;
+                    #[cfg(feature = "bench-diagnostics")]
+                    {
+                        selected_position = count;
+                    }
+                } else if unsafe {
+                    (*current_raw).used_count() >= (*page_candidate).used_count()
+                        && !mi_page_is_mostly_used(current_raw)
+                } {
+                    page_candidate = current_raw;
+                    #[cfg(feature = "bench-diagnostics")]
+                    {
+                        selected_position = count;
+                    }
+                }
+                if immediate_available || candidate_limit.is_exhausted() {
+                    crate::internal::mi_assert_internal!(!page_candidate.is_null());
+                    page = current_raw;
+                    break;
+                }
+            }
+        }
+
+        unsafe {
+            (*theap_raw).stats.page_searches.increase(count);
+            (*theap_raw).stats.page_searches_count.increase(1);
+        }
+
+        if !page_candidate.is_null() {
+            page = page_candidate;
+        }
+        if !page.is_null() {
+            if !unsafe { mi_page_immediate_available(page) } {
+                crate::internal::mi_assert_internal!(unsafe { mi_page_is_expandable(page) });
+                if !unsafe { mi_page_extend_free(theap_raw, page) } {
+                    page = ptr::null_mut();
+                    #[cfg(feature = "bench-diagnostics")]
+                    {
+                        failed_extend = true;
+                    }
+                }
+            }
+            crate::internal::mi_assert_internal!(
+                page.is_null() || unsafe { mi_page_immediate_available(page) }
+            );
+        }
+
+        if page.is_null() {
+            #[cfg(feature = "bench-diagnostics")]
+            crate::allocator::bench_diagnostics::page_queue_search(count, false, failed_extend);
+            unsafe {
+                _mi_theap_collect_retired_typed(theap, false);
+            }
+            let fresh =
+                unsafe { mi_page_fresh_alloc_typed(theap, queue.ptr(), block_size, None) };
+            if let Some(fresh) = fresh {
+                crate::internal::mi_assert_internal!(
+                    block_size.get() == unsafe { mi_page_block_size(fresh.page().as_ptr()) }
+                );
+                crate::internal::mi_assert_internal!(unsafe {
+                    queue.ptr().as_ptr()
+                        == mi_theap_page_queue_of(theap.ptr().as_ptr(), fresh.page().as_ptr())
+                });
+                #[cfg(feature = "bench-diagnostics")]
+                crate::allocator::bench_diagnostics::page_queue_fresh_allocation();
+                return Some(fresh);
+            }
+            if attempt == 0 {
+                #[cfg(feature = "bench-diagnostics")]
+                crate::allocator::bench_diagnostics::page_queue_retry();
+                continue;
+            }
+            return None;
+        }
+
+        let queued = unsafe {
+            let active = crate::types::ActivePage::new_unchecked(
+                crate::types::PagePtr::new_unchecked(page),
+            );
+            let queued = crate::types::QueuedPage::<crate::types::NormalQueue>::new_unchecked(
+                active, queue,
+            );
+            let queued = mi_page_queue_move_to_front_typed(theap, queue, queued);
+            mi_page_reset_retire_expire(queued.page().as_ptr());
+            queued
+        };
+        #[cfg(feature = "bench-diagnostics")]
+        {
+            crate::allocator::bench_diagnostics::page_queue_search(count, true, failed_extend);
+            crate::allocator::bench_diagnostics::page_queue_selected(selected_position);
+        }
+        return Some(queued.into_active());
     }
-    Some(queued.into_active())
+    None
 }
 
 /// Return an available page from the front of a normal queue or from the complete queue-search
@@ -1766,7 +1694,7 @@ unsafe fn mi_find_free_page_typed(
     // SAFETY: only front-page absence or failed availability refinement reaches this fallback. The
     // caller-proven current-thread queue epoch covers the complete active search; success
     // establishes immediate availability before the returned Active capability is consumed once.
-    unsafe { mi_page_queue_find_free_ex_active(theap, queue, block_size, true) }
+    unsafe { mi_page_queue_find_free_ex_active(theap, queue, block_size) }
         .and_then(|active| active.try_available().ok())
 }
 

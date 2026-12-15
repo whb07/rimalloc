@@ -50,16 +50,14 @@ mod unix_bootstrap {
         // Increment before inserting so `BOOTSTRAP_COUNT` is always at least
         // the number of registered slots visible to `contains`/`unregister`.
         BOOTSTRAP_COUNT.fetch_add(1, Ordering::AcqRel);
-        let mut i = 0;
-        while i < BOOTSTRAP_SLOT_COUNT {
-            if BOOTSTRAP_PTRS[i].load(Ordering::Relaxed) == 0
-                && BOOTSTRAP_PTRS[i]
+        for slot in &BOOTSTRAP_PTRS {
+            if slot.load(Ordering::Relaxed) == 0
+                && slot
                     .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
                 return true;
             }
-            i += 1;
         }
         BOOTSTRAP_COUNT.fetch_sub(1, Ordering::Release);
         false
@@ -70,14 +68,9 @@ mod unix_bootstrap {
             return false;
         }
         let value = ptr_exposed_addr(p);
-        let mut i = 0;
-        while i < BOOTSTRAP_SLOT_COUNT {
-            if BOOTSTRAP_PTRS[i].load(Ordering::Acquire) == value {
-                return true;
-            }
-            i += 1;
-        }
-        false
+        BOOTSTRAP_PTRS
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == value)
     }
 
     fn unregister(p: *mut c_void) -> bool {
@@ -85,17 +78,15 @@ mod unix_bootstrap {
             return false;
         }
         let value = ptr_exposed_addr(p);
-        let mut i = 0;
-        while i < BOOTSTRAP_SLOT_COUNT {
-            if BOOTSTRAP_PTRS[i].load(Ordering::Relaxed) == value
-                && BOOTSTRAP_PTRS[i]
+        for slot in &BOOTSTRAP_PTRS {
+            if slot.load(Ordering::Relaxed) == value
+                && slot
                     .compare_exchange(value, 0, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
                 BOOTSTRAP_COUNT.fetch_sub(1, Ordering::Release);
                 return true;
             }
-            i += 1;
         }
         false
     }

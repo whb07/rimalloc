@@ -281,16 +281,10 @@ pub mod __capi {
         unsafe { crate::allocator::thread_heap::mi_collect(force) }
     }
 
-    /// # Safety
-    /// `out` may be null (returns false) or point to writable `RawStats`.
-    #[inline]
-    pub unsafe fn stats(out: *mut RawStats) -> bool {
-        if out.is_null() {
-            return false;
-        }
-        let s = crate::Stats::capture();
-        unsafe {
-            out.write(RawStats {
+    impl From<crate::Stats> for RawStats {
+        #[inline]
+        fn from(s: crate::Stats) -> Self {
+            Self {
                 reserved_bytes: s.reserved_bytes,
                 peak_reserved_bytes: s.peak_reserved_bytes,
                 committed_bytes: s.committed_bytes,
@@ -298,8 +292,18 @@ pub mod __capi {
                 pages_active: s.pages_active,
                 pages_abandoned: s.pages_abandoned,
                 arena_count: s.arena_count,
-            });
+            }
         }
+    }
+
+    /// # Safety
+    /// `out` may be null (returns false) or point to writable `RawStats`.
+    #[inline]
+    pub unsafe fn stats(out: *mut RawStats) -> bool {
+        if out.is_null() {
+            return false;
+        }
+        unsafe { out.write(RawStats::from(crate::Stats::capture())) };
         true
     }
 

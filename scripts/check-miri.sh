@@ -53,6 +53,7 @@ else
     allocator::os::tests::prop_good_alloc_size_is_always_multiple_of_page_size
     allocator::page_map::tests::
     internal::bitmap::tests::
+    internal::intrusive::tests::
     pal::tests::
     types::arena::
     types::atomic::

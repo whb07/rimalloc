@@ -1,240 +1,11 @@
-//! Mechanical translation of `src/alloc-override.c`.
+//! Unix libc allocator override exports and Linux x86-64 fast-path assembly
+//! stubs.
 //!
-//! `build.rs` decides which libc, MSVC, and C++ allocator names this image
-//! exports (`mi_export_libc_aliases`, `mi_export_msvc_aliases`,
-//! `mi_export_cxx_aliases`). macOS interposition in `macos_interpose.c` calls
-//! the libmalloc/libc++ originals, so it exports none.
+//! `build.rs` sets `mi_export_libc_aliases` and `mi_c_malloc_fast` based on
+//! target and Cargo features. macOS interposition in `macos_interpose.c` calls
+//! the libmalloc originals, so it exports none of these symbols.
 
 #![allow(clippy::must_use_candidate)]
-
-#[cfg(all(
-    target_family = "unix",
-    not(mi_pal = "hooks"),
-    not(mi_c_malloc_fast),
-    not(miri),
-    any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
-))]
-mod unix_bootstrap {
-    use crate::types::ptr_exposed_addr;
-    use core::ffi::c_void;
-    use core::ptr::{self, NonNull};
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    const BOOTSTRAP_PAGE_SIZE: usize = 4096;
-    const BOOTSTRAP_SLOT_COUNT: usize = 256;
-    const BOOTSTRAP_MAGIC: usize = 0x6d69_626f;
-
-    #[repr(C, align(16))]
-    struct BootstrapHeader {
-        magic: usize,
-        map_size: usize,
-        requested: usize,
-        _padding: usize,
-    }
-
-    static BOOTSTRAP_COUNT: AtomicUsize = AtomicUsize::new(0);
-    static BOOTSTRAP_PTRS: [AtomicUsize; BOOTSTRAP_SLOT_COUNT] =
-        [const { AtomicUsize::new(0) }; BOOTSTRAP_SLOT_COUNT];
-
-    #[inline]
-    unsafe fn header_from_user(p: *mut c_void) -> *mut BootstrapHeader {
-        unsafe {
-            p.cast::<u8>()
-                .sub(core::mem::size_of::<BootstrapHeader>())
-                .cast::<BootstrapHeader>()
-        }
-    }
-
-    fn register(p: *mut c_void) -> bool {
-        let value = ptr_exposed_addr(p);
-        // Increment before inserting so `BOOTSTRAP_COUNT` is always at least
-        // the number of registered slots visible to `contains`/`unregister`.
-        BOOTSTRAP_COUNT.fetch_add(1, Ordering::AcqRel);
-        for slot in &BOOTSTRAP_PTRS {
-            if slot.load(Ordering::Relaxed) == 0
-                && slot
-                    .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                return true;
-            }
-        }
-        BOOTSTRAP_COUNT.fetch_sub(1, Ordering::Release);
-        false
-    }
-
-    pub(super) fn contains(p: *const c_void) -> bool {
-        if p.is_null() || BOOTSTRAP_COUNT.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let value = ptr_exposed_addr(p);
-        BOOTSTRAP_PTRS
-            .iter()
-            .any(|slot| slot.load(Ordering::Acquire) == value)
-    }
-
-    fn unregister(p: *mut c_void) -> bool {
-        if p.is_null() || BOOTSTRAP_COUNT.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let value = ptr_exposed_addr(p);
-        for slot in &BOOTSTRAP_PTRS {
-            if slot.load(Ordering::Relaxed) == value
-                && slot
-                    .compare_exchange(value, 0, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                BOOTSTRAP_COUNT.fetch_sub(1, Ordering::Release);
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(super) unsafe fn malloc(size: usize) -> *mut c_void {
-        unsafe {
-            let requested = size.max(1);
-            let Some(map_size) = requested
-                .checked_add(core::mem::size_of::<BootstrapHeader>())
-                .and_then(|total| total.checked_next_multiple_of(BOOTSTRAP_PAGE_SIZE))
-            else {
-                crate::pal::set_errno(crate::pal::ENOMEM);
-                return ptr::null_mut();
-            };
-            let Some(base) = crate::pal::bootstrap_mmap(map_size) else {
-                return ptr::null_mut();
-            };
-
-            let header = base.as_ptr().cast::<BootstrapHeader>();
-            header.write(BootstrapHeader {
-                magic: BOOTSTRAP_MAGIC,
-                map_size,
-                requested,
-                _padding: 0,
-            });
-            let user = header.add(1).cast::<c_void>();
-            if register(user) {
-                user
-            } else {
-                crate::pal::bootstrap_munmap(base, map_size);
-                ptr::null_mut()
-            }
-        }
-    }
-
-    #[cfg(all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))]
-    pub(super) unsafe fn calloc(count: usize, size: usize) -> *mut c_void {
-        let Some(total) = count.checked_mul(size) else {
-            crate::pal::set_errno(crate::pal::ENOMEM);
-            return ptr::null_mut();
-        };
-        unsafe { malloc(total) }
-    }
-
-    pub(super) unsafe fn usable_size(p: *const c_void) -> Option<usize> {
-        if !contains(p) {
-            return None;
-        }
-        unsafe {
-            let header = header_from_user(p.cast_mut());
-            Some(if (*header).magic == BOOTSTRAP_MAGIC {
-                (*header).requested
-            } else {
-                0
-            })
-        }
-    }
-
-    pub(super) unsafe fn free(p: *mut c_void) -> bool {
-        if p.is_null() {
-            return false;
-        }
-        if !unregister(p) {
-            return false;
-        }
-        unsafe {
-            let header = header_from_user(p);
-            if (*header).magic != BOOTSTRAP_MAGIC {
-                return true;
-            }
-            (*header).magic = 0;
-            let map_size = (*header).map_size;
-            if let Some(base) = NonNull::new(header.cast::<u8>()) {
-                crate::pal::bootstrap_munmap(base, map_size);
-            }
-            true
-        }
-    }
-}
-
-#[cfg(mi_export_cxx_aliases)]
-mod cxx_shim_bridge {
-    use core::ffi::c_void;
-
-    /// # Safety
-    /// Forwards to `mi_malloc`.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn __rimalloc_cxx_malloc(size: usize) -> *mut c_void {
-        crate::allocator::alloc::mi_malloc(size)
-    }
-
-    /// # Safety
-    /// Forwards to `mi_malloc_aligned`.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn __rimalloc_cxx_malloc_aligned(
-        size: usize,
-        alignment: usize,
-    ) -> *mut c_void {
-        unsafe { crate::allocator::aligned::mi_malloc_aligned(size, alignment) }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-    core::arch::global_asm!(
-        ".hidden __rimalloc_cxx_malloc",
-        ".hidden __rimalloc_cxx_malloc_aligned",
-    );
-}
-
-#[cfg(all(mi_c_malloc_fast, mi_export_cxx_aliases))]
-mod cxx_fast_new {
-    use core::ffi::c_void;
-
-    unsafe extern "C" {
-        fn __rimalloc_cxx_new_slow(size: usize) -> *mut c_void;
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(naked)]
-    #[unsafe(export_name = "_Znwm")]
-    pub unsafe extern "C" fn mi_cxx_new_fast_64(_size: usize) -> *mut c_void {
-        core::arch::naked_asm!(
-            "endbr64",
-            "mov rax, qword ptr [rip + __rimalloc_tls_v1@GOTTPOFF]",
-            "mov rsi, rdi",
-            "mov rdi, qword ptr fs:[rax]",
-            "cmp rsi, 1024",
-            "ja 2f",
-            "lea rax, [rsi + 7]",
-            "shr rax, 3",
-            "mov rdx, qword ptr [rdi + rax*8 + 0x110]",
-            "mov rax, qword ptr [rdx + 0x8]",
-            "test rax, rax",
-            "je 2f",
-            "mov rcx, qword ptr [rax]",
-            "add word ptr [rdx + 0x10], 1",
-            "mov qword ptr [rdx + 0x8], rcx",
-            "mov qword ptr [rax], 0",
-            "ret",
-            "2:",
-            "mov rdi, rsi",
-            "jmp {new_slow}",
-            new_slow = sym __rimalloc_cxx_new_slow,
-        );
-    }
-
-    core::arch::global_asm!(".globl _Znam", ".type _Znam,@function", ".set _Znam, _Znwm",);
-}
 
 // Keep the fast override entrypoints on the validated cache-line layout. The
 // sized-delete stubs below remove an extra Rust call frame; this pad avoids
@@ -489,332 +260,6 @@ mod c_fast_aliases {
     );
 }
 
-#[cfg(all(windows, mi_export_msvc_aliases))]
-mod msvc_aliases {
-    use core::ffi::c_void;
-
-    #[inline(always)]
-    fn finish_alloc(p: *mut c_void) -> *mut c_void {
-        if p.is_null() {
-            crate::pal::set_errno(crate::pal::ENOMEM);
-        }
-        p
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _expand(block: *mut c_void, size: usize) -> *mut c_void {
-        unsafe { crate::allocator::alloc::mi_expand(block, size) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _msize_base(block: *mut c_void) -> usize {
-        unsafe { crate::allocator::free::mi_usable_size(block) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _msize(block: *mut c_void) -> usize {
-        unsafe { crate::allocator::free::mi_usable_size(block) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _free_base(block: *mut c_void) {
-        unsafe { crate::allocator::free::mi_free(block) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn free(block: *mut c_void) {
-        unsafe { crate::allocator::free::mi_free(block) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
-        finish_alloc(crate::allocator::alloc::mi_malloc(size))
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _malloc_base(size: usize) -> *mut c_void {
-        finish_alloc(crate::allocator::alloc::mi_malloc(size))
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _realloc_base(block: *mut c_void, size: usize) -> *mut c_void {
-        finish_alloc(unsafe { crate::allocator::alloc::mi_realloc(block, size) })
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void {
-        finish_alloc(unsafe { crate::allocator::alloc::mi_realloc(block, size) })
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _calloc_base(count: usize, size: usize) -> *mut c_void {
-        finish_alloc(crate::allocator::alloc::mi_calloc(count, size))
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
-        finish_alloc(crate::allocator::alloc::mi_calloc(count, size))
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _recalloc_base(
-        block: *mut c_void,
-        count: usize,
-        size: usize,
-    ) -> *mut c_void {
-        finish_alloc(unsafe { crate::allocator::alloc::mi_recalloc(block, count, size) })
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _recalloc(
-        block: *mut c_void,
-        count: usize,
-        size: usize,
-    ) -> *mut c_void {
-        finish_alloc(unsafe { crate::allocator::alloc::mi_recalloc(block, count, size) })
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
-        unsafe { crate::allocator::free::mi_free(block) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
-        match unsafe { crate::allocator::aligned::try_malloc_aligned(size, alignment) } {
-            Ok(ptr) => ptr.as_ptr().cast::<c_void>(),
-            Err(err) => {
-                crate::pal::set_errno(err.to_errno());
-                core::ptr::null_mut()
-            }
-        }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _aligned_offset_malloc(
-        size: usize,
-        alignment: usize,
-        offset: usize,
-    ) -> *mut c_void {
-        finish_alloc(unsafe {
-            crate::allocator::aligned::mi_malloc_aligned_at(size, alignment, offset)
-        })
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _aligned_msize(
-        block: *mut c_void,
-        _alignment: usize,
-        _offset: usize,
-    ) -> usize {
-        unsafe { crate::allocator::free::mi_usable_size(block) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _aligned_offset_realloc(
-        block: *mut c_void,
-        size: usize,
-        alignment: usize,
-        offset: usize,
-    ) -> *mut c_void {
-        finish_alloc(unsafe {
-            crate::allocator::aligned::mi_realloc_aligned_at(block, size, alignment, offset)
-        })
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _aligned_offset_recalloc(
-        block: *mut c_void,
-        count: usize,
-        size: usize,
-        alignment: usize,
-        offset: usize,
-    ) -> *mut c_void {
-        finish_alloc(unsafe {
-            crate::allocator::aligned::mi_recalloc_aligned_at(
-                block, count, size, alignment, offset,
-            )
-        })
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _aligned_realloc(
-        block: *mut c_void,
-        size: usize,
-        alignment: usize,
-    ) -> *mut c_void {
-        finish_alloc(unsafe {
-            crate::allocator::aligned::mi_realloc_aligned(block, size, alignment)
-        })
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _aligned_recalloc(
-        block: *mut c_void,
-        count: usize,
-        size: usize,
-        alignment: usize,
-    ) -> *mut c_void {
-        finish_alloc(unsafe {
-            crate::allocator::aligned::mi_recalloc_aligned(block, count, size, alignment)
-        })
-    }
-}
-
-#[cfg(all(not(windows), mi_export_cxx_aliases))]
-mod cxx_delete_aliases {
-    use core::ffi::c_void;
-
-    type NothrowTag = *mut c_void;
-
-    #[cfg(not(mi_c_malloc_fast))]
-    mod non_fast {
-        use core::ffi::c_void;
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdlPv")]
-        pub unsafe extern "C" fn mi_cxx_delete(p: *mut c_void) {
-            unsafe { crate::allocator::free::mi_free(p) }
-        }
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdaPv")]
-        pub unsafe extern "C" fn mi_cxx_delete_array(p: *mut c_void) {
-            unsafe { crate::allocator::free::mi_free(p) }
-        }
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdlPvm")]
-        pub unsafe extern "C" fn mi_cxx_delete_sized(p: *mut c_void, n: usize) {
-            unsafe { crate::allocator::free::mi_free_size(p, n) }
-        }
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdaPvm")]
-        pub unsafe extern "C" fn mi_cxx_delete_array_sized(p: *mut c_void, n: usize) {
-            unsafe { crate::allocator::free::mi_free_size(p, n) }
-        }
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdlPvmSt11align_val_t")]
-        pub unsafe extern "C" fn mi_cxx_delete_sized_aligned(
-            p: *mut c_void,
-            n: usize,
-            al: usize,
-        ) {
-            unsafe { crate::allocator::free::mi_free_size_aligned(p, n, al) }
-        }
-
-        /// # Safety
-        /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[unsafe(export_name = "_ZdaPvmSt11align_val_t")]
-        pub unsafe extern "C" fn mi_cxx_delete_array_sized_aligned(
-            p: *mut c_void,
-            n: usize,
-            al: usize,
-        ) {
-            unsafe { crate::allocator::free::mi_free_size_aligned(p, n, al) }
-        }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdlPvSt11align_val_t")]
-    pub unsafe extern "C" fn mi_cxx_delete_aligned(p: *mut c_void, al: usize) {
-        unsafe { crate::allocator::free::mi_free_aligned(p, al) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdaPvSt11align_val_t")]
-    pub unsafe extern "C" fn mi_cxx_delete_array_aligned(p: *mut c_void, al: usize) {
-        unsafe { crate::allocator::free::mi_free_aligned(p, al) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdlPvRKSt9nothrow_t")]
-    pub unsafe extern "C" fn mi_cxx_delete_nothrow(p: *mut c_void, _tag: NothrowTag) {
-        unsafe { crate::allocator::free::mi_free(p) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdaPvRKSt9nothrow_t")]
-    pub unsafe extern "C" fn mi_cxx_delete_array_nothrow(p: *mut c_void, _tag: NothrowTag) {
-        unsafe { crate::allocator::free::mi_free(p) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdlPvSt11align_val_tRKSt9nothrow_t")]
-    pub unsafe extern "C" fn mi_cxx_delete_aligned_nothrow(
-        p: *mut c_void,
-        al: usize,
-        _tag: NothrowTag,
-    ) {
-        unsafe { crate::allocator::free::mi_free_aligned(p, al) }
-    }
-
-    /// # Safety
-    /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-    #[unsafe(export_name = "_ZdaPvSt11align_val_tRKSt9nothrow_t")]
-    pub unsafe extern "C" fn mi_cxx_delete_array_aligned_nothrow(
-        p: *mut c_void,
-        al: usize,
-        _tag: NothrowTag,
-    ) {
-        unsafe { crate::allocator::free::mi_free_aligned(p, al) }
-    }
-}
-
 #[cfg(all(
     target_family = "unix",
     mi_os_process,
@@ -827,7 +272,7 @@ mod unix_alloc {
     use core::ffi::c_void;
 
     #[cfg(not(mi_c_malloc_fast))]
-    use super::unix_bootstrap;
+    use crate::raw::bootstrap;
 
     #[cfg(not(mi_c_malloc_fast))]
     pub(super) enum BootstrapResult {
@@ -861,7 +306,7 @@ mod unix_alloc {
     #[inline]
     pub(super) unsafe fn mi_unix_malloc(size: usize) -> *mut c_void {
         #[cfg(not(mi_c_malloc_fast))]
-        match unsafe { bootstrap_alloc(|| unix_bootstrap::malloc(size)) } {
+        match unsafe { bootstrap_alloc(|| bootstrap::malloc(size)) } {
             BootstrapResult::Allocated(p) => return p.as_ptr().cast(),
             BootstrapResult::OutOfMemory => return core::ptr::null_mut(),
             BootstrapResult::UseMainAllocator => {}
@@ -880,7 +325,7 @@ mod unix_alloc {
                 return mi_unix_malloc(newsize);
             }
             #[cfg(not(mi_c_malloc_fast))]
-            if let Some(oldsize) = unix_bootstrap::usable_size(p) {
+            if let Some(oldsize) = bootstrap::usable_size(p) {
                 let newp = mi_unix_malloc(newsize);
                 if !newp.is_null() {
                     core::ptr::copy_nonoverlapping(
@@ -888,11 +333,12 @@ mod unix_alloc {
                         newp.cast::<u8>(),
                         core::cmp::min(oldsize, newsize),
                     );
-                    let _ = unix_bootstrap::free(p);
+                    let _ = bootstrap::free(p);
                 }
                 return newp;
             }
-            let newp = crate::allocator::alloc::mi_realloc(p, newsize);
+            let newp = crate::allocator::alloc::realloc_with_usable(p, newsize, false, false)
+                .map_or(core::ptr::null_mut(), crate::types::ReallocOutcome::as_c_void);
             if newp.is_null() {
                 crate::pal::set_errno(crate::pal::ENOMEM);
             }
@@ -907,7 +353,7 @@ mod unix_alloc {
                 return;
             }
             #[cfg(not(mi_c_malloc_fast))]
-            if unix_bootstrap::free(p) {
+            if bootstrap::free(p) {
                 return;
             }
             crate::allocator::free::mi_free(p);
@@ -942,15 +388,13 @@ mod libc_aliases {
     mod non_fast {
         use core::ffi::c_void;
 
-        use super::super::unix_alloc::{mi_unix_free, mi_unix_malloc};
-        use super::super::unix_bootstrap;
+        use crate::raw::bootstrap;
+
+        use super::super::unix_alloc::{BootstrapResult, bootstrap_alloc, mi_unix_free, mi_unix_malloc};
 
         #[inline]
         pub(super) unsafe fn mi_unix_calloc(count: usize, size: usize) -> *mut c_void {
-            use super::super::unix_alloc::BootstrapResult;
-            match unsafe {
-                super::super::unix_alloc::bootstrap_alloc(|| unix_bootstrap::calloc(count, size))
-            } {
+            match unsafe { bootstrap_alloc(|| bootstrap::calloc(count, size)) } {
                 BootstrapResult::Allocated(p) => return p.as_ptr().cast(),
                 BootstrapResult::OutOfMemory => return core::ptr::null_mut(),
                 BootstrapResult::UseMainAllocator => {}
@@ -991,7 +435,7 @@ mod libc_aliases {
     unsafe fn mi_unix_malloc_size(p: *const c_void) -> usize {
         unsafe {
             #[cfg(not(mi_c_malloc_fast))]
-            if let Some(size) = super::unix_bootstrap::usable_size(p) {
+            if let Some(size) = crate::raw::bootstrap::usable_size(p) {
                 return size;
             }
             crate::allocator::free::mi_usable_size(p)
@@ -1202,35 +646,17 @@ mod libc_aliases {
     not(miri)
 ))]
 mod tests {
+    use crate::raw::bootstrap;
+
     use super::unix_alloc::{mi_unix_free, mi_unix_realloc, mi_unix_reallocf};
-    use super::unix_bootstrap;
-
-    // Serialize tests that intentionally probe freed `unix_bootstrap` addresses
-    // after `munmap`, preventing concurrent `mmap` reuse in sibling tests.
-    static BOOTSTRAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn unix_bootstrap_tracks_and_releases_allocations() {
-        let _guard = BOOTSTRAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            let p = unix_bootstrap::malloc(17);
-            assert!(!p.is_null());
-            assert!(unix_bootstrap::contains(p));
-            assert_eq!(unix_bootstrap::usable_size(p), Some(17));
-            p.cast::<u8>().write(0xa5);
-            assert!(unix_bootstrap::free(p));
-            assert!(!unix_bootstrap::contains(p));
-            assert!(!unix_bootstrap::free(p));
-        }
-    }
 
     #[test]
     fn unix_wrappers_can_realloc_and_free_bootstrap_allocations_after_init() {
-        let _guard = BOOTSTRAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = bootstrap::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             crate::allocator::init::mi_process_init();
 
-            let p = unix_bootstrap::malloc(8);
+            let p = bootstrap::malloc(8);
             assert!(!p.is_null());
             for i in 0..8 {
                 p.cast::<u8>().add(i).write(i as u8);
@@ -1238,7 +664,7 @@ mod tests {
 
             let q = mi_unix_realloc(p, 32);
             assert!(!q.is_null());
-            assert!(!unix_bootstrap::contains(p));
+            assert!(!bootstrap::contains(p));
             for i in 0..8 {
                 assert_eq!(q.cast::<u8>().add(i).read(), i as u8);
             }
@@ -1246,11 +672,11 @@ mod tests {
 
             // `reallocf(p, 0)` on a bootstrap allocation must allocate a fresh
             // minimum-sized block and release `p` once without double-freeing.
-            let p0 = unix_bootstrap::malloc(16);
+            let p0 = bootstrap::malloc(16);
             assert!(!p0.is_null());
             let q0 = mi_unix_reallocf(p0, 0);
             assert!(!q0.is_null());
-            assert!(!unix_bootstrap::contains(p0));
+            assert!(!bootstrap::contains(p0));
             mi_unix_free(q0);
         }
     }

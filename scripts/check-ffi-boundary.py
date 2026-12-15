@@ -12,14 +12,16 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 EXPORT_FILE_CLASSIFICATION = {
     "capi/src/lib.rs": "c-abi",
-    "src/allocator/bench_diagnostics.rs": "benchmark-diagnostics",
+    "src/allocator/bench_diagnostics/ffi.rs": "benchmark-diagnostics",
     "src/pal/arch/x86_64.rs": "runtime-boundary",
     "src/pal/backend/hooks.rs": "embedder-hooks",
     "src/pal/mod.rs": "runtime-boundary",
     "src/pal/tls/elf.rs": "runtime-boundary",
+    "src/raw/cxx.rs": "malloc-cxx-override",
     "src/raw/fast_override.rs": "malloc-cxx-override",
+    "src/raw/libc_unix.rs": "malloc-cxx-override",
     "src/raw/macos_interpose.rs": "runtime-boundary",
-    "src/raw/macros.rs": "malloc-cxx-override",
+    "src/raw/msvc.rs": "malloc-cxx-override",
 }
 
 EXPORT_PATTERNS = [

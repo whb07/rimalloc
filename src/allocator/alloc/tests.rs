@@ -1,5 +1,5 @@
-use super::public_malloc::mi_theap_malloc;
 use super::*;
+use crate::allocator::free::mi_free;
 use crate::allocator::thread_heap::mi_theap_is_initialized;
 
 type Entry = unsafe fn(usize) -> *mut c_void;

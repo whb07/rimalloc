@@ -4,9 +4,9 @@
 
 use core::mem::offset_of;
 
-// The fast x86-64 assembly entry stubs in `src/raw/macros.rs` operate directly
-// on unencoded freelists and hardcoded struct offsets. Fail at compile time if
-// any configuration or layout assumption drifts.
+// The fast x86-64 assembly entry stubs in `src/raw/libc_unix.rs` and
+// `src/raw/cxx.rs` operate directly on unencoded freelists and hardcoded struct
+// offsets. Fail at compile time if any configuration or layout assumption drifts.
 const _: () = {
     use crate::internal::MI_DEBUG;
     use crate::types::{MI_ENCODE_FREELIST, MI_PADDING, MI_STAT, Page, ThreadHeap};

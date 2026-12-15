@@ -1,0 +1,181 @@
+//! Minimal mmap-backed bootstrap allocator used on Unix before rimalloc's
+//! thread/process state has finished attaching under `interpose`.
+
+#![cfg(target_family = "unix")]
+
+use core::ffi::c_void;
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::types::ptr_exposed_addr;
+
+const BOOTSTRAP_PAGE_SIZE: usize = 4096;
+const BOOTSTRAP_SLOT_COUNT: usize = 256;
+const BOOTSTRAP_MAGIC: usize = 0x6d69_626f;
+
+#[repr(C, align(16))]
+struct BootstrapHeader {
+    magic: usize,
+    map_size: usize,
+    requested: usize,
+    _padding: usize,
+}
+
+static BOOTSTRAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+static BOOTSTRAP_PTRS: [AtomicUsize; BOOTSTRAP_SLOT_COUNT] =
+    [const { AtomicUsize::new(0) }; BOOTSTRAP_SLOT_COUNT];
+
+#[inline]
+unsafe fn header_from_user(p: *mut c_void) -> *mut BootstrapHeader {
+    unsafe {
+        p.cast::<u8>()
+            .sub(core::mem::size_of::<BootstrapHeader>())
+            .cast::<BootstrapHeader>()
+    }
+}
+
+fn register(p: *mut c_void) -> bool {
+    let value = ptr_exposed_addr(p);
+    // Increment before inserting so `BOOTSTRAP_COUNT` is always at least
+    // the number of registered slots visible to `contains`/`unregister`.
+    BOOTSTRAP_COUNT.fetch_add(1, Ordering::AcqRel);
+    for slot in &BOOTSTRAP_PTRS {
+        if slot.load(Ordering::Relaxed) == 0
+            && slot
+                .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return true;
+        }
+    }
+    BOOTSTRAP_COUNT.fetch_sub(1, Ordering::Release);
+    false
+}
+
+pub(super) fn contains(p: *const c_void) -> bool {
+    if p.is_null() || BOOTSTRAP_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let value = ptr_exposed_addr(p);
+    BOOTSTRAP_PTRS
+        .iter()
+        .any(|slot| slot.load(Ordering::Acquire) == value)
+}
+
+fn unregister(p: *mut c_void) -> bool {
+    if p.is_null() || BOOTSTRAP_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let value = ptr_exposed_addr(p);
+    for slot in &BOOTSTRAP_PTRS {
+        if slot.load(Ordering::Relaxed) == value
+            && slot
+                .compare_exchange(value, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            BOOTSTRAP_COUNT.fetch_sub(1, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) unsafe fn malloc(size: usize) -> *mut c_void {
+    unsafe {
+        let requested = size.max(1);
+        let Some(map_size) = requested
+            .checked_add(core::mem::size_of::<BootstrapHeader>())
+            .and_then(|total| total.checked_next_multiple_of(BOOTSTRAP_PAGE_SIZE))
+        else {
+            crate::pal::set_errno(crate::pal::ENOMEM);
+            return ptr::null_mut();
+        };
+        let Some(base) = crate::pal::bootstrap_mmap(map_size) else {
+            return ptr::null_mut();
+        };
+
+        let header = base.as_ptr().cast::<BootstrapHeader>();
+        header.write(BootstrapHeader {
+            magic: BOOTSTRAP_MAGIC,
+            map_size,
+            requested,
+            _padding: 0,
+        });
+        let user = header.add(1).cast::<c_void>();
+        if register(user) {
+            user
+        } else {
+            crate::pal::bootstrap_munmap(base, map_size);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[cfg(all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))]
+pub(super) unsafe fn calloc(count: usize, size: usize) -> *mut c_void {
+    let Some(total) = count.checked_mul(size) else {
+        crate::pal::set_errno(crate::pal::ENOMEM);
+        return ptr::null_mut();
+    };
+    unsafe { malloc(total) }
+}
+
+pub(super) unsafe fn usable_size(p: *const c_void) -> Option<usize> {
+    if !contains(p) {
+        return None;
+    }
+    unsafe {
+        let header = header_from_user(p.cast_mut());
+        Some(if (*header).magic == BOOTSTRAP_MAGIC {
+            (*header).requested
+        } else {
+            0
+        })
+    }
+}
+
+pub(super) unsafe fn free(p: *mut c_void) -> bool {
+    if p.is_null() {
+        return false;
+    }
+    if !unregister(p) {
+        return false;
+    }
+    unsafe {
+        let header = header_from_user(p);
+        if (*header).magic != BOOTSTRAP_MAGIC {
+            return true;
+        }
+        (*header).magic = 0;
+        let map_size = (*header).map_size;
+        if let Some(base) = NonNull::new(header.cast::<u8>()) {
+            crate::pal::bootstrap_munmap(base, map_size);
+        }
+        true
+    }
+}
+
+// Serialize tests that intentionally probe freed bootstrap addresses after
+// `munmap`, preventing concurrent `mmap` reuse in sibling tests.
+#[cfg(test)]
+pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_bootstrap_tracks_and_releases_allocations() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let p = malloc(17);
+            assert!(!p.is_null());
+            assert!(contains(p));
+            assert_eq!(usable_size(p), Some(17));
+            p.cast::<u8>().write(0xa5);
+            assert!(free(p));
+            assert!(!contains(p));
+            assert!(!free(p));
+        }
+    }
+}

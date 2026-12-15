@@ -120,7 +120,7 @@ pub unsafe extern "C" fn __rimalloc_macos_collect(force: bool) {
 /// `p` may be null or arbitrary.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_in_heap_region(p: *const c_void) -> bool {
-    unsafe { crate::allocator::page_map::lookup::mi_is_in_heap_region(p) }
+    unsafe { crate::allocator::page_map::mi_is_in_heap_region(p) }
 }
 
 /// # Safety

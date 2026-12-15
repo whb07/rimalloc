@@ -1,0 +1,655 @@
+use core::mem::size_of;
+use core::ptr;
+
+use super::*;
+use crate::types::{InitiallyCommitted, InitiallyZero, OsPageSize, Pinned, ptr_exposed_addr};
+
+#[cfg(all(unix, mi_os_process))]
+#[test]
+fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
+    const CHILD_ENV: &str = "RIMALLOC_TEST_OS_TRIM_STATS_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        // Process-wide OS stats are shared across parallel `--lib` tests;
+        // isolate in a dedicated child process so we can assert exact balance.
+        let exe = std::env::current_exe().expect("current test binary");
+        let status = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "allocator::os::tests::committed_aligned_os_trim_balances_reserved_and_committed_stats",
+                "--nocapture",
+            ])
+            .status()
+            .expect("spawn os trim stats child");
+        assert!(status.success(), "os trim stats child failed: {status}");
+        return;
+    }
+    unsafe {
+        crate::allocator::init::mi_process_init();
+        let page = _mi_os_page_size_typed().get();
+        let size = page;
+        let alignment = page.checked_mul(256).unwrap();
+        assert!(alignment.is_power_of_two());
+
+        let alloc_and_check = || {
+            let alloc = _mi_os_alloc_aligned(size, alignment, true, false)
+                .expect("aligned OS allocation");
+            let p = alloc.as_ptr();
+            let memid = alloc.memid;
+            let os = memid.as_os().expect("expected OS memid");
+            assert_eq!(os.base.map(OsMemPtr::as_ptr), Some(p));
+            assert_eq!(os.size.get(), size);
+            assert_eq!((p as usize) % alignment, 0);
+            (p, memid)
+        };
+
+        let free_os = |(p, memid): (*mut c_void, MemId)| {
+            _mi_os_free(p, size, memid);
+        };
+
+        // Warm process-global OS configuration before measuring.
+        free_os(alloc_and_check());
+
+        let baseline = crate::allocator::stats::mi_stats_summary_get().unwrap();
+
+        // Repeating 16 rounds would leak 16 * 256 * page_size if over-aligned
+        // prefix/suffix trimming forgot to deduct trimmed bytes from stats.
+        for _ in 0..16 {
+            let p = alloc_and_check();
+            free_os(p);
+        }
+
+        let after = crate::allocator::stats::mi_stats_summary_get().unwrap();
+        assert_eq!(
+            after.reserved_current, baseline.reserved_current,
+            "reserved bytes drifted across aligned OS trim rounds",
+        );
+        assert_eq!(
+            after.committed_current, baseline.committed_current,
+            "committed bytes drifted across aligned OS trim rounds",
+        );
+    }
+}
+
+#[cfg(all(unix, mi_os_process))]
+#[test]
+fn unix_prim_decommit_and_recommit_round_trip() {
+    unsafe {
+        crate::allocator::init::mi_process_init();
+        let page_size = _mi_os_page_size_typed().get();
+        let size = page_size * 4;
+        let req = OsAllocRequest {
+            size: NonZeroUsize::new(size).unwrap(),
+            try_alignment: NonZeroUsize::new(page_size).unwrap(),
+            commit: CommitMode::Commit,
+            hint: None,
+            overcommit: _mi_os_has_overcommit(),
+            large_pages: LargePageRequest::default(),
+            os_tag: 254,
+        };
+        let alloc = pal::alloc(req).expect("PAL alloc must succeed");
+
+        // Dirty the mapping, decommit the middle two pages, then recommit and verify writable.
+        alloc.ptr.as_ptr().write_bytes(0xAB, size);
+        let mid = NonNull::new_unchecked(alloc.ptr.as_ptr().add(page_size));
+        let mid_size = page_size * 2;
+        let outcome = pal::decommit(mid, mid_size).expect("PAL decommit must succeed");
+        if outcome.needs_recommit {
+            pal::commit(mid, mid_size).expect("PAL commit must succeed");
+        }
+        mid.as_ptr().write_bytes(0x55, mid_size);
+        assert_eq!(*mid.as_ptr().add(mid_size - 1), 0x55);
+        pal::free(alloc.ptr, size).expect("PAL free must succeed");
+    }
+}
+
+fn page_size(size: usize) -> OsPageSize {
+    // SAFETY: every test page size is explicitly nonzero.
+    unsafe { OsPageSize::new_unchecked(size) }
+}
+
+fn aligned_ptr(storage: &mut [u8], alignment: usize) -> *mut c_void {
+    let base = storage.as_mut_ptr();
+    let address = ptr_exposed_addr(base);
+    let remainder = address % alignment;
+    let aligned = if remainder == 0 {
+        address
+    } else {
+        address + alignment - remainder
+    };
+    base.map_addr(|_| aligned).cast()
+}
+
+#[test]
+fn os_commit_no_effective_range_reports_success_without_zeroing() {
+    // SAFETY: null and empty input is the documented no-op case; default OS
+    // configuration and subprocess statistics remain live for the call.
+    let result = unsafe { _mi_os_commit(ptr::null_mut(), 0) };
+    assert_eq!(result.ok(), Some(InitiallyZero(false)));
+}
+
+#[test]
+fn aligned_allocation_rejects_zero_without_inert_memid() {
+    // SAFETY: zero size returns before consulting OS configuration or
+    // attempting any primitive allocation.
+    let result = unsafe { mi_os_alloc_aligned_memid(0, 1, true, false) };
+    assert!(result.is_none());
+}
+
+#[test]
+fn plain_allocators_return_none_for_zero_size() {
+    // SAFETY: zero size rejects before consulting OS configuration or
+    // invoking a primitive allocation.
+    assert!(unsafe { _mi_os_alloc(0) }.is_none());
+    assert!(unsafe { _mi_os_zalloc(0) }.is_none());
+}
+
+fn assert_range(range: OsPageRange, start: usize, size: usize) {
+    assert_eq!(ptr_exposed_addr(range.start()), start);
+    assert_eq!(range.size(), ReservedBytes::new(size));
+}
+
+fn os_memid(base: *mut c_void, size: usize) -> OsMemId {
+    OsMemId {
+        base: OsMemPtr::new(base),
+        size: ReservedBytes::new(size),
+        initially_committed: InitiallyCommitted(true),
+        initially_zero: InitiallyZero(false),
+        pinned: Pinned(false),
+    }
+}
+
+fn primitive_plan(range: OsFreeBackingRange) -> (OsMemPtr, ReservedBytes, CommittedBytes) {
+    (range.memid.base.unwrap(), range.memid.size, range.committed)
+}
+
+#[test]
+fn os_alignment_normalizes_checked_page_geometry() {
+    let page = page_size(16);
+    assert!(OsAlignment::normalized(0, page).is_none());
+    assert_eq!(OsAlignment::normalized(1, page).unwrap().get(), 16);
+    assert_eq!(OsAlignment::normalized(16, page).unwrap().get(), 16);
+    assert_eq!(OsAlignment::normalized(17, page).unwrap().get(), 32);
+    assert!(OsAlignment::normalized(48, page).is_none());
+    assert!(OsAlignment::normalized(usize::MAX, page).is_none());
+}
+
+#[test]
+fn os_alignment_preserves_offset_page_multiple_boundary() {
+    let page = page_size(16);
+    assert!(OsAlignment::from_page_multiple(0, page).is_none());
+    assert!(OsAlignment::from_page_multiple(1, page).is_none());
+    assert_eq!(OsAlignment::from_page_multiple(16, page).unwrap().get(), 16);
+    assert!(OsAlignment::from_page_multiple(17, page).is_none());
+    assert!(OsAlignment::from_page_multiple(48, page).is_none());
+    assert!(OsAlignment::from_page_multiple(usize::MAX, page).is_none());
+}
+
+#[test]
+fn os_alignment_checks_align_up_and_overreserve_overflow() {
+    let alignment = OsAlignment::normalized(32, page_size(16)).unwrap();
+    assert_eq!(alignment.align_up(0), Some(0));
+    assert_eq!(alignment.align_up(1), Some(32));
+    assert_eq!(alignment.align_up(32), Some(32));
+    assert_eq!(alignment.align_up(33), Some(64));
+    assert_eq!(alignment.align_up(usize::MAX), None);
+    assert_eq!(alignment.overreserve(usize::MAX - 33), Some(usize::MAX - 1));
+    assert_eq!(alignment.overreserve(usize::MAX - 32), None);
+    assert_eq!(alignment.overreserve(usize::MAX - 31), None);
+}
+
+#[test]
+fn os_alignment_has_scalar_layout() {
+    assert_eq!(size_of::<OsAlignment>(), size_of::<usize>());
+}
+
+#[test]
+fn os_page_range_rejects_null_and_zero() {
+    let page = page_size(16);
+    assert!(OsPageRange::covering(ptr::null_mut(), ReservedBytes::new(16), page).is_none());
+    assert!(OsPageRange::contained(ptr::null_mut(), ReservedBytes::new(16), page).is_none());
+
+    let mut storage = [0u8; 64];
+    let aligned = aligned_ptr(&mut storage, page.get());
+    let misaligned = aligned.map_addr(|address| address + 1);
+    assert!(OsPageRange::covering(aligned, ReservedBytes::new(0), page).is_none());
+    assert!(OsPageRange::contained(aligned, ReservedBytes::new(0), page).is_none());
+    assert!(OsPageRange::covering(misaligned, ReservedBytes::new(0), page).is_none());
+    assert!(OsPageRange::contained(misaligned, ReservedBytes::new(0), page).is_none());
+}
+
+#[test]
+fn os_page_range_handles_exact_and_straddled_intervals() {
+    let page = page_size(16);
+    let mut storage = [0u8; 128];
+    let aligned = aligned_ptr(&mut storage, page.get());
+    let start = ptr_exposed_addr(aligned);
+
+    assert_range(
+        OsPageRange::covering(aligned, ReservedBytes::new(16), page).unwrap(),
+        start,
+        16,
+    );
+    assert_range(
+        OsPageRange::contained(aligned, ReservedBytes::new(16), page).unwrap(),
+        start,
+        16,
+    );
+
+    let misaligned = aligned.map_addr(|address| address + 3);
+    assert_range(
+        OsPageRange::covering(misaligned, ReservedBytes::new(30), page).unwrap(),
+        start,
+        48,
+    );
+    assert_range(
+        OsPageRange::contained(misaligned, ReservedBytes::new(30), page).unwrap(),
+        start + 16,
+        16,
+    );
+}
+
+#[test]
+fn os_page_range_rejects_interior_subpage_and_tracks_one_past() {
+    let page = page_size(16);
+    let mut storage = [0u8; 64];
+    let aligned = aligned_ptr(&mut storage, page.get());
+    let start = ptr_exposed_addr(aligned);
+    let interior = aligned.map_addr(|address| address + 1);
+
+    assert!(OsPageRange::contained(interior, ReservedBytes::new(14), page).is_none());
+    let range = OsPageRange::covering(interior, ReservedBytes::new(14), page).unwrap();
+    assert_eq!(
+        ptr_exposed_addr(range.start()) + range.size().get(),
+        start + 16
+    );
+}
+
+#[test]
+fn os_page_range_supports_non_power_of_two_pages() {
+    let page = page_size(6);
+    let mut storage = [0u8; 64];
+    let aligned = aligned_ptr(&mut storage, page.get());
+    let start = ptr_exposed_addr(aligned);
+    let interior = aligned.map_addr(|address| address + 1);
+
+    assert_range(
+        OsPageRange::covering(interior, ReservedBytes::new(11), page).unwrap(),
+        start,
+        12,
+    );
+    assert_range(
+        OsPageRange::contained(interior, ReservedBytes::new(11), page).unwrap(),
+        start + 6,
+        6,
+    );
+}
+
+#[test]
+fn os_page_range_rejects_end_and_alignment_overflow() {
+    let page = page_size(16);
+    let mut storage = [0u8; 64];
+    let aligned = aligned_ptr(&mut storage, page.get());
+    let address = ptr_exposed_addr(aligned);
+
+    assert!(OsPageRange::covering(aligned, ReservedBytes::new(usize::MAX), page).is_none());
+    assert!(OsPageRange::contained(aligned, ReservedBytes::new(usize::MAX), page).is_none());
+    let end_at_max = ReservedBytes::new(usize::MAX - address);
+    assert!(OsPageRange::covering(aligned, end_at_max, page).is_none());
+
+    let near_zero = ptr::without_provenance_mut::<c_void>(1);
+    assert!(OsPageRange::covering(near_zero, ReservedBytes::new(1), page).is_none());
+
+    let near_max = ptr::without_provenance_mut::<c_void>(usize::MAX - 1);
+    assert!(OsPageRange::contained(near_max, ReservedBytes::new(1), page).is_none());
+}
+
+#[test]
+fn os_page_range_has_compact_geometry_layout() {
+    assert_eq!(size_of::<OsPageRange>(), 2 * size_of::<usize>());
+}
+
+#[test]
+fn os_free_backing_range_validates_interior_usable_geometry() {
+    let page = page_size(16);
+    let mut storage = [0u8; 128];
+    let base = aligned_ptr(&mut storage, page.get());
+    let usable = NonNull::new(base.map_addr(|address| address + 16));
+    let os = os_memid(base, 64);
+
+    let range = OsFreeBackingRange::from_usable(
+        usable,
+        ReservedBytes::new(32),
+        os,
+        ReservedBytes::new(64),
+        true,
+        page,
+    )
+    .unwrap();
+    let (range_base, range_size, committed) = primitive_plan(range);
+    assert_eq!(range_base.as_ptr(), base);
+    assert_eq!(range_size, ReservedBytes::new(64));
+    assert_eq!(committed.get(), 32);
+
+    let full_range = OsFreeBackingRange::from_usable_with_mode(
+        usable,
+        ReservedBytes::new(32),
+        os_memid(base, 64),
+        ReservedBytes::new(64),
+        true,
+        page,
+        OsCommitChargeMode::FullBacking,
+    )
+    .unwrap();
+    assert_eq!(primitive_plan(full_range).2.get(), 64);
+
+    let os = os_memid(base, 64);
+    let uncommitted = OsFreeBackingRange::from_usable(
+        usable,
+        ReservedBytes::new(32),
+        os,
+        ReservedBytes::new(64),
+        false,
+        page,
+    )
+    .unwrap();
+    assert_eq!(primitive_plan(uncommitted).2.get(), 0);
+}
+
+#[test]
+fn os_free_backing_range_preserves_legacy_unsized_memid_expansion() {
+    let page = page_size(16);
+    let mut storage = [0u8; 128];
+    let base = aligned_ptr(&mut storage, page.get());
+    let usable = NonNull::new(base.map_addr(|address| address + 16));
+    let os = os_memid(base, 0);
+
+    let range = OsFreeBackingRange::from_usable(
+        usable,
+        ReservedBytes::new(16),
+        os,
+        ReservedBytes::new(32),
+        true,
+        page,
+    )
+    .unwrap();
+    let (range_base, range_size, committed) = primitive_plan(range);
+    assert_eq!(range_base.as_ptr(), base);
+    assert_eq!(range_size, ReservedBytes::new(48));
+    assert_eq!(committed.get(), 16);
+
+    let farther_usable = NonNull::new(base.map_addr(|address| address + 32));
+    let os = os_memid(base, 0);
+    assert!(
+        OsFreeBackingRange::from_usable(
+            farther_usable,
+            ReservedBytes::new(16),
+            os,
+            ReservedBytes::new(16),
+            true,
+            page,
+        )
+        .is_none()
+    );
+    let os = os_memid(base, 0);
+    let uncommitted = OsFreeBackingRange::from_usable(
+        farther_usable,
+        ReservedBytes::new(16),
+        os,
+        ReservedBytes::new(16),
+        false,
+        page,
+    )
+    .unwrap();
+    let (_, size, committed) = primitive_plan(uncommitted);
+    assert_eq!(size, ReservedBytes::new(48));
+    assert_eq!(committed.get(), 0);
+}
+
+#[test]
+fn os_free_backing_range_rejects_invalid_backing_geometry() {
+    let page = page_size(16);
+    let mut storage = [0u8; 128];
+    let base = aligned_ptr(&mut storage, page.get());
+    let usable = NonNull::new(base.map_addr(|address| address + 16));
+
+    let missing_base = os_memid(ptr::null_mut(), 64);
+    assert!(
+        OsFreeBackingRange::from_usable(
+            usable,
+            ReservedBytes::new(16),
+            missing_base,
+            ReservedBytes::new(64),
+            true,
+            page,
+        )
+        .is_none()
+    );
+    let valid = os_memid(base, 64);
+    assert!(
+        OsFreeBackingRange::from_usable(
+            None,
+            ReservedBytes::new(16),
+            valid,
+            ReservedBytes::new(64),
+            true,
+            page,
+        )
+        .is_none()
+    );
+
+    let non_page_multiple = os_memid(base, 24);
+    assert!(
+        OsFreeBackingRange::from_usable(
+            usable,
+            ReservedBytes::new(8),
+            non_page_multiple,
+            ReservedBytes::new(24),
+            true,
+            page,
+        )
+        .is_none()
+    );
+    let misaligned_base = os_memid(base.map_addr(|address| address + 1), 64);
+    assert!(
+        OsFreeBackingRange::from_usable(
+            usable,
+            ReservedBytes::new(8),
+            misaligned_base,
+            ReservedBytes::new(64),
+            true,
+            page,
+        )
+        .is_none()
+    );
+    let base_after_usable = os_memid(base.map_addr(|address| address + 32), 64);
+    assert!(
+        OsFreeBackingRange::from_usable(
+            usable,
+            ReservedBytes::new(8),
+            base_after_usable,
+            ReservedBytes::new(64),
+            true,
+            page,
+        )
+        .is_none()
+    );
+    let too_small = os_memid(base, 32);
+    assert!(
+        OsFreeBackingRange::from_usable(
+            usable,
+            ReservedBytes::new(17),
+            too_small,
+            ReservedBytes::new(32),
+            true,
+            page,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn os_free_backing_range_preserves_pinned_flag() {
+    let page = page_size(16);
+    let mut storage = [0u8; 128];
+    let base = aligned_ptr(&mut storage, page.get());
+    let usable = NonNull::new(base);
+
+    let mut pinned_normal = os_memid(base, 64);
+    pinned_normal.pinned = Pinned(true);
+    let plan = OsFreeBackingRange::from_usable(
+        usable,
+        ReservedBytes::new(16),
+        pinned_normal,
+        ReservedBytes::new(64),
+        true,
+        page,
+    )
+    .unwrap();
+    assert!(plan.memid.pinned.0);
+}
+
+#[test]
+fn prop_good_alloc_size_is_always_multiple_of_page_size() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let mut rng = StdRng::seed_from_u64(0x05A1_10C1);
+    for shift in 12..=22 {
+        let page_size = 1usize << shift; // 4 KiB ..= 4 MiB
+        for &size in &[
+            1,
+            page_size - 1,
+            page_size,
+            page_size + 1,
+            512 * MI_KIB,
+            2 * MI_MIB + 64 * MI_KIB,
+            8 * MI_MIB + 1,
+            32 * MI_MIB + 1,
+        ] {
+            let good = good_alloc_size_for_page_size(size, page_size);
+            assert!(good >= size, "size={size} page_size={page_size}");
+            assert_eq!(
+                good % page_size,
+                0,
+                "good={good:#x} not multiple of page_size={page_size:#x} for size={size:#x}"
+            );
+        }
+        for _ in 0..64 {
+            let size = rng.gen_range(1..=(64 * MI_MIB));
+            let good = good_alloc_size_for_page_size(size, page_size);
+            assert!(good >= size);
+            assert_eq!(good % page_size, 0);
+        }
+        assert_eq!(
+            good_alloc_size_for_page_size(usize::MAX, page_size),
+            usize::MAX
+        );
+    }
+}
+
+#[test]
+fn os_free_backing_range_rejects_checked_arithmetic_overflow() {
+    let page = page_size(16);
+    let base = ptr::without_provenance_mut::<c_void>(16);
+    let usable = NonNull::new(ptr::without_provenance_mut::<c_void>(usize::MAX - 8));
+    let bounded = os_memid(base, usize::MAX - 15);
+    assert!(
+        OsFreeBackingRange::from_usable(
+            usable,
+            ReservedBytes::new(32),
+            bounded,
+            ReservedBytes::new(usize::MAX - 15),
+            true,
+            page,
+        )
+        .is_none()
+    );
+
+    let unknown_size = os_memid(base, 0);
+    assert!(
+        OsFreeBackingRange::from_usable(
+            usable,
+            ReservedBytes::new(0),
+            unknown_size,
+            ReservedBytes::new(32),
+            true,
+            page,
+        )
+        .is_none()
+    );
+}
+
+/// Property regression: in `--features secure`, `_mi_os_secure_guard_page_set_at`
+/// must make unpinned OS-backed guard pages inaccessible (not silently no-op)
+/// and must leave pinned ranges untouched.
+#[cfg(all(feature = "secure", unix, not(miri)))]
+#[test]
+fn prop_secure_guard_page_set_and_reset_fallback() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    /// Writing to a pipe makes the kernel read the byte at `addr`, so the
+    /// write fails with `EFAULT` exactly when that page is inaccessible.
+    fn is_readable(addr: *const c_void) -> bool {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` receives two fresh descriptors that are closed
+        // below; an unreadable `addr` makes `write` fail without faulting.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let written = libc::write(fds[1], addr, 1);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            written == 1
+        }
+    }
+
+    let page_size = _mi_os_page_size_typed().get();
+    let guard_size = _mi_os_secure_guard_page_size();
+    assert!(guard_size >= page_size);
+
+    let mut rng = StdRng::seed_from_u64(0x5EC0_0001);
+    for _ in 0..16 {
+        let pages = rng.gen_range(2..=6usize);
+        let total_size = pages * guard_size;
+        // SAFETY: allocates a private OS range owned exclusively by this test.
+        let alloc = unsafe { _mi_os_alloc(total_size) }.expect("OS allocation");
+        let base = alloc.as_ptr();
+        let memid = alloc.memid;
+
+        let guard_addr: *mut c_void =
+            unsafe { base.cast::<u8>().add(total_size - guard_size).cast() };
+        let last_guard_byte: *const c_void =
+            unsafe { guard_addr.cast::<u8>().add(guard_size - 1).cast() };
+        let byte_before_guard: *const c_void = unsafe { guard_addr.cast::<u8>().sub(1).cast() };
+        unsafe {
+            guard_addr.cast::<u8>().write_bytes(0xAB, guard_size);
+        }
+
+        // Pinned ranges are skipped and stay accessible.
+        let os_mem = memid.as_os().expect("OS allocation must carry MemId::Os");
+        let pinned_memid = MemId::os(
+            os_mem.base,
+            os_mem.size,
+            InitiallyCommitted(memid.initially_committed()),
+            InitiallyZero(memid.initially_zero()),
+            Pinned(true),
+        );
+        assert!(unsafe { _mi_os_secure_guard_page_set_at(guard_addr, pinned_memid) });
+        assert!(is_readable(guard_addr));
+
+        // Unpinned OS-backed ranges lose access to exactly the guard page.
+        assert!(unsafe { _mi_os_secure_guard_page_set_at(guard_addr, memid) });
+        assert!(!is_readable(guard_addr));
+        assert!(!is_readable(last_guard_byte));
+        assert!(is_readable(byte_before_guard));
+
+        // Recommit restores read/write access before `_mi_os_free`.
+        assert!(unsafe { _mi_os_commit(guard_addr, guard_size) }.is_ok());
+        unsafe {
+            guard_addr.cast::<u8>().write_bytes(0xCD, guard_size);
+            assert_eq!(*guard_addr.cast::<u8>().add(guard_size - 1), 0xCD);
+            _mi_os_free(base, total_size, memid);
+        }
+    }
+}

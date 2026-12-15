@@ -4,6 +4,7 @@ use core::ffi::c_void;
 use core::mem::offset_of;
 use core::num::NonZeroU32;
 use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::allocator::arena::{MI_ARENA_SLICE_ALIGN, MI_ARENA_SLICE_SIZE, MI_META_PAGE_SIZE};
 use crate::internal::bitmap::{BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap};
@@ -16,21 +17,58 @@ use crate::allocator::os::{
     _mi_os_secure_guard_page_size, _mi_os_zalloc,
 };
 
-mod pages;
-use pages::{
-    mi_meta_page_list_changed_since, mi_meta_page_list_head, mi_meta_page_next,
-    mi_meta_page_publish,
-};
-
 pub const MI_META_BLOCK_SIZE: usize = 1 << (16 - BFIELD_BITS_SHIFT);
 pub const MI_META_BLOCKS_PER_PAGE: usize = MI_META_PAGE_SIZE / MI_META_BLOCK_SIZE;
 pub const MI_META_MAX_SIZE: usize = BCHUNK_SIZE * MI_META_BLOCK_SIZE;
 
 #[repr(C)]
-pub(super) struct MetaPage {
-    pub(super) next: *mut MetaPage,
-    pub(super) memid: MemId,
-    pub(super) blocks_free: BinnedBitmap,
+struct MetaPage {
+    next: *mut MetaPage,
+    memid: MemId,
+    blocks_free: BinnedBitmap,
+}
+
+static MI_META_PAGES: AtomicPtr<MetaPage> = AtomicPtr::new(ptr::null_mut());
+
+#[inline]
+fn mi_meta_page_list_head() -> *mut MetaPage {
+    MI_META_PAGES.load(Ordering::Acquire)
+}
+
+#[inline]
+fn mi_meta_page_list_changed_since(head: *mut MetaPage) -> bool {
+    mi_meta_page_list_head() != head
+}
+
+/// # Safety
+///
+/// `mpage` must point to a live meta page from the published stack.
+#[inline]
+unsafe fn mi_meta_page_next(mpage: *mut MetaPage) -> *mut MetaPage {
+    unsafe { (*mpage).next }
+}
+
+/// # Safety
+///
+/// `mpage` must be a fully initialized meta page that has not yet been
+/// published on the global meta-page stack.
+#[inline]
+unsafe fn mi_meta_page_publish(mpage: *mut MetaPage) -> *mut MetaPage {
+    unsafe {
+        let mut old = mi_meta_page_list_head();
+        loop {
+            (*mpage).next = old;
+            match MI_META_PAGES.compare_exchange_weak(
+                old,
+                mpage,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return mpage,
+                Err(actual) => old = actual,
+            }
+        }
+    }
 }
 
 #[inline]

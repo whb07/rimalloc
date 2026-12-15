@@ -171,11 +171,7 @@ impl MemId {
         block_count: NonZeroU32,
     ) -> Self {
         Self::Meta {
-            flags: MemFlags::new(
-                InitiallyCommitted(true),
-                InitiallyZero(true),
-                Pinned(true),
-            ),
+            flags: MemFlags::new(InitiallyCommitted(true), InitiallyZero(true), Pinned(true)),
             meta_page,
             block_index,
             block_count,
@@ -252,7 +248,10 @@ impl MemId {
 
     #[inline(always)]
     pub(crate) const fn is_refcounted(self) -> bool {
-        matches!(self, Self::Meta { .. } | Self::Os { .. } | Self::Arena { .. })
+        matches!(
+            self,
+            Self::Meta { .. } | Self::Os { .. } | Self::Arena { .. }
+        )
     }
 
     #[inline(always)]

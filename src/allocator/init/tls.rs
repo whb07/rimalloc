@@ -6,7 +6,7 @@ use core::ptr;
 use crate::allocator::heap::{_mi_heap_theap_get_or_init, _mi_heap_theap_get_peek};
 use crate::allocator::thread_heap::{_mi_theap_incref_typed, mi_theap_decref_inline};
 use crate::pal::{self, ThreadSlot};
-use crate::types::{MI_THREADID_ABANDONED_MAPPED, HeapMeta, ThreadHeap};
+use crate::types::{HeapMeta, MI_THREADID_ABANDONED_MAPPED, ThreadHeap};
 use crate::types::{PagePtr, ThreadHeapPtr};
 
 /// Returns the stable address of the statically initialized empty thread-heap

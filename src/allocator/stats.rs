@@ -7,10 +7,10 @@ use core::ptr;
 use crate::allocator::init::mi_heap_main;
 use crate::allocator::init::{_mi_heap_theap_peek, mi_visit_heaps};
 use crate::allocator::thread_heap::mi_theap_is_initialized;
-#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-use crate::types::{HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
 #[cfg(mi_os_process)]
 use crate::types::HeapMeta;
+#[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
+use crate::types::{HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
 
 pub const MI_BIN_HUGE: usize = 73;
 pub const MI_LARGE_MAX_OBJ_WSIZE: usize = 8192 * size_of::<usize>();

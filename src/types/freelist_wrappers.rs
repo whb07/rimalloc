@@ -173,7 +173,11 @@ pub(crate) fn mi_ptr_encode(
     keys: &[usize; 2],
 ) -> EncodedWord {
     let x = if p.is_null() { null.addr() } else { p.addr() };
-    EncodedWord::new((x ^ keys[1]).rotate_left(keys[0] as u32).wrapping_add(keys[0]))
+    EncodedWord::new(
+        (x ^ keys[1])
+            .rotate_left(keys[0] as u32)
+            .wrapping_add(keys[0]),
+    )
 }
 
 /// Encodes a 32-bit padding canary with the buffer-adjacent byte zeroed to
@@ -199,7 +203,11 @@ pub(crate) fn mi_ptr_encode_canary(
 #[inline]
 pub(crate) unsafe fn mi_is_in_same_page(p: *const c_void, q: *const c_void) -> bool {
     let page = unsafe { crate::allocator::page_map::_mi_ptr_page(p) };
-    unsafe { PagePtr::new_unchecked(page).area().is_some_and(|area| area.contains(q)) }
+    unsafe {
+        PagePtr::new_unchecked(page)
+            .area()
+            .is_some_and(|area| area.contains(q))
+    }
 }
 
 /// # Safety
@@ -277,10 +285,7 @@ pub(crate) unsafe fn mi_block_set_nextx_typed(
     };
     unsafe { link.write_to_raw(block) };
     unsafe {
-        crate::allocator::tracking::mi_track_mem_noaccess(
-            block.as_ptr().cast(),
-            size_of::<Block>(),
-        )
+        crate::allocator::tracking::mi_track_mem_noaccess(block.as_ptr().cast(), size_of::<Block>())
     };
 }
 
@@ -326,11 +331,7 @@ pub(crate) unsafe fn mi_block_set_next_typed(
 /// `block` plus every non-null `next`.
 #[cfg(test)]
 #[inline]
-pub(crate) unsafe fn mi_block_set_next(
-    page: *const Page,
-    block: *mut Block,
-    next: *const Block,
-) {
+pub(crate) unsafe fn mi_block_set_next(page: *const Page, block: *mut Block, next: *const Block) {
     let page = unsafe { PagePtr::new_unchecked(page.cast_mut()) };
     let block = unsafe { BlockPtr::new_unchecked(block) };
     let next = BlockPtr::new(next.cast_mut());

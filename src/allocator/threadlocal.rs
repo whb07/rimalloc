@@ -83,13 +83,14 @@ pub const MI_TLS_VERSION_MAX: usize = usize::MAX >> MI_TLS_IDX_BITS;
 
 /// The table every thread starts with: no slots. Never written.
 // SAFETY: the empty table is immutable; its slot pointer is null.
-pub(crate) static THREAD_LOCALS_EMPTY: SyncSentinel<ThreadLocals> = SyncSentinel::new(ThreadLocals {
-    count: 0,
-    slots: [TlsSlot {
-        version: 0,
-        value: ptr::null_mut(),
-    }],
-});
+pub(crate) static THREAD_LOCALS_EMPTY: SyncSentinel<ThreadLocals> =
+    SyncSentinel::new(ThreadLocals {
+        count: 0,
+        slots: [TlsSlot {
+            version: 0,
+            value: ptr::null_mut(),
+        }],
+    });
 
 #[inline]
 fn thread_locals_empty_ptr() -> *mut ThreadLocals {
@@ -247,8 +248,7 @@ impl CurrentThreadLocals {
 
 #[inline]
 fn thread_locals_size(slot_count: ThreadLocalSlotCount) -> Option<usize> {
-    size_of::<ThreadLocals>()
-        .checked_add(slot_count.get().checked_mul(size_of::<TlsSlot>())?)
+    size_of::<ThreadLocals>().checked_add(slot_count.get().checked_mul(size_of::<TlsSlot>())?)
 }
 
 #[inline]

@@ -246,7 +246,9 @@ impl RemoteFreeBatch {
             owner.set_local_free(LocalFreeList::from_head(self.head()));
             let used = owner.used();
             crate::internal::mi_debug_assert!(used.get() >= self.len().get());
-            owner.set_used(UsedBlockCount::new(used.get().wrapping_sub(self.len().get())));
+            owner.set_used(UsedBlockCount::new(
+                used.get().wrapping_sub(self.len().get()),
+            ));
         }
         new_local
     }

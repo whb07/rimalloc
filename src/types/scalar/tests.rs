@@ -195,13 +195,13 @@ fn page_map_indexes_enforce_domain_bounds() {
 
     assert_eq!(PageMapSubIndex::new(0).map(PageMapSubIndex::get), Some(0));
     assert_eq!(
-        PageMapSubIndex::new(crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT - 1).map(PageMapSubIndex::get),
+        PageMapSubIndex::new(crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT - 1)
+            .map(PageMapSubIndex::get),
         Some(crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT - 1)
     );
     assert!(PageMapSubIndex::new(crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT).is_none());
     assert!(PageMapSubIndex::new(usize::MAX).is_none());
 }
-
 
 #[test]
 fn alignment_accepts_only_nonzero_power_of_two() {

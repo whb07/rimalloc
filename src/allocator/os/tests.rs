@@ -34,8 +34,8 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
         assert!(alignment.is_power_of_two());
 
         let alloc_and_check = || {
-            let alloc = _mi_os_alloc_aligned(size, alignment, true, false)
-                .expect("aligned OS allocation");
+            let alloc =
+                _mi_os_alloc_aligned(size, alignment, true, false).expect("aligned OS allocation");
             let p = alloc.as_ptr();
             let memid = alloc.memid;
             let os = memid.as_os().expect("expected OS memid");

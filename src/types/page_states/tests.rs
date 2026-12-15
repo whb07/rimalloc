@@ -47,7 +47,11 @@ fn active_available_and_pop_free_block_update_page_state() {
             feature = "track-asan"
         ))]
         ptr::addr_of_mut!((*raw).keys).write([0, 0]);
-        crate::types::freelist_wrappers::mi_block_set_next(raw, ptr::addr_of_mut!(block), ptr::null());
+        crate::types::freelist_wrappers::mi_block_set_next(
+            raw,
+            ptr::addr_of_mut!(block),
+            ptr::null(),
+        );
 
         let active = ActivePage::new_unchecked(PagePtr::new_unchecked(raw));
         let available = active
@@ -413,8 +417,7 @@ fn local_active_classification_refines_all_free_without_duplicating_identity() {
 fn abandoned_claim_ownership_uses_thread_free_ownership_bit() {
     with_page(0, |page| unsafe {
         let thread_free = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned);
-        ptr::addr_of_mut!((*page.as_ptr()).xthread_free)
-            .write(AtomicThreadFree::new(thread_free));
+        ptr::addr_of_mut!((*page.as_ptr()).xthread_free).write(AtomicThreadFree::new(thread_free));
         let abandoned = AbandonedPageType::new_unchecked(page);
         let owned = abandoned
             .try_claim_ownership()

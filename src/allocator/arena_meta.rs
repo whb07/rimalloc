@@ -6,16 +6,16 @@ use core::num::NonZeroU32;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::allocator::arena::{MI_ARENA_SLICE_ALIGN, MI_ARENA_SLICE_SIZE, MI_META_PAGE_SIZE};
-use crate::internal::bitmap::{BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap};
-use crate::types::{BlockIndex, MemId};
 use crate::allocator::arena::{_mi_arenas_alloc_aligned, _mi_arenas_free};
-use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_is_aligned, MI_SECURE};
+use crate::allocator::arena::{MI_ARENA_SLICE_ALIGN, MI_ARENA_SLICE_SIZE, MI_META_PAGE_SIZE};
 use crate::allocator::init::mi_heap_main;
 use crate::allocator::os::{
-    OsAllocation, _mi_os_secure_guard_page_set_at, _mi_os_secure_guard_page_set_before,
-    _mi_os_secure_guard_page_size, _mi_os_zalloc,
+    _mi_os_secure_guard_page_set_at, _mi_os_secure_guard_page_set_before,
+    _mi_os_secure_guard_page_size, _mi_os_zalloc, OsAllocation,
 };
+use crate::internal::bitmap::{BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap};
+use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_is_aligned, MI_SECURE};
+use crate::types::{BlockIndex, MemId};
 
 pub const MI_META_BLOCK_SIZE: usize = 1 << (16 - BFIELD_BITS_SHIFT);
 pub const MI_META_BLOCKS_PER_PAGE: usize = MI_META_PAGE_SIZE / MI_META_BLOCK_SIZE;
@@ -116,10 +116,7 @@ unsafe fn mi_meta_page_of_ptr(p: *mut c_void) -> *mut MetaPage {
 /// `mpage` must point to a live meta page, and `block_idx` must be within the
 /// page's meta block range.
 #[inline]
-unsafe fn mi_meta_block_start(
-    mpage: *mut MetaPage,
-    block_index: BlockIndex,
-) -> *mut c_void {
+unsafe fn mi_meta_block_start(mpage: *mut MetaPage, block_index: BlockIndex) -> *mut c_void {
     let block_idx = block_index.0 as usize;
     let guard_size = _mi_os_secure_guard_page_size();
     crate::internal::mi_assert_internal!(_mi_is_aligned(
@@ -161,17 +158,15 @@ unsafe fn mi_meta_page_zalloc() -> *mut MetaPage {
             _mi_os_secure_guard_page_set_before(base.add(MI_META_PAGE_SIZE).cast(), memid);
         }
 
-        let mpage = base
-            .add(_mi_os_secure_guard_page_size())
-            .cast::<MetaPage>();
+        let mpage = base.add(_mi_os_secure_guard_page_size()).cast::<MetaPage>();
         (*mpage).memid = memid;
         BinnedBitmap::init_in_place(
             ptr::addr_of_mut!((*mpage).blocks_free),
             MI_META_BLOCKS_PER_PAGE,
             true,
         );
-        let mpage_size = offset_of!(MetaPage, blocks_free)
-            + BinnedBitmap::layout(MI_META_BLOCKS_PER_PAGE).bytes;
+        let mpage_size =
+            offset_of!(MetaPage, blocks_free) + BinnedBitmap::layout(MI_META_BLOCKS_PER_PAGE).bytes;
         let info_blocks = mpage_size.div_ceil(MI_META_BLOCK_SIZE);
         let guard_blocks = _mi_os_secure_guard_page_size().div_ceil(MI_META_BLOCK_SIZE);
         crate::internal::mi_assert_internal!(
@@ -256,9 +251,7 @@ pub(crate) unsafe fn _mi_meta_free(p: *mut c_void, size: usize, memid: MemId) {
             let block_count = block_count.get() as usize;
             let block_idx = block_index.0 as usize;
             let mpage = meta_page.as_ptr().cast::<MetaPage>();
-            crate::internal::mi_assert_internal!(
-                size.div_ceil(MI_META_BLOCK_SIZE) == block_count
-            );
+            crate::internal::mi_assert_internal!(size.div_ceil(MI_META_BLOCK_SIZE) == block_count);
             crate::internal::mi_assert_internal!(mi_meta_page_of_ptr(p) == mpage);
             crate::internal::mi_assert_internal!(
                 block_idx + block_count <= MI_META_BLOCKS_PER_PAGE

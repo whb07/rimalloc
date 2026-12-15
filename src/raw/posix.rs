@@ -124,7 +124,10 @@ mod tests {
                 continue;
             }
             let mut out = sentinel;
-            assert_eq!(unsafe { mi_posix_memalign(&mut out, bad_align, 64) }, EINVAL);
+            assert_eq!(
+                unsafe { mi_posix_memalign(&mut out, bad_align, 64) },
+                EINVAL
+            );
             assert_eq!(crate::pal::get_errno(), expected_42);
             assert_eq!(out, sentinel);
         }

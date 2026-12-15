@@ -18,8 +18,9 @@ pub(crate) unsafe fn mi_page_is_huge(page: *const Page) -> bool {
             return true;
         }
         match (*page).memid {
-            crate::types::MemId::Os { base, .. } => base
-                .is_some_and(|base| base.as_ptr() < page.cast_mut().cast::<c_void>()),
+            crate::types::MemId::Os { base, .. } => {
+                base.is_some_and(|base| base.as_ptr() < page.cast_mut().cast::<c_void>())
+            }
             _ => false,
         }
     }

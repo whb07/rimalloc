@@ -239,10 +239,7 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
 /// to that subproc; its index and subproc fields are exclusively writable until
 /// successful publication. Concurrent registry growth must use this same atomic
 /// protocol, and arena destruction is excluded for the operation.
-unsafe fn mi_arenas_add(
-    subproc: SubprocPtr,
-    arena_ptr: ArenaPtr,
-) -> bool {
+unsafe fn mi_arenas_add(subproc: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
     let subproc = subproc.as_ptr();
     let arena = arena_ptr.as_ptr();
     // SAFETY: the caller keeps the unpublished arena live with an initialized
@@ -441,9 +438,7 @@ pub(super) unsafe fn mi_arena_initialize(
         // This unpublished arena is exclusively initialized here; write the
         // complete typed NUMA value before registry publication.
         (*arena).numa_node = numa_node.get();
-        (*arena)
-            .purge_expire
-            .store(0, Ordering::Relaxed);
+        (*arena).purge_expire.store(0, Ordering::Relaxed);
     }
 
     // SAFETY: the caller's slice-aligned live arena base and validated layout

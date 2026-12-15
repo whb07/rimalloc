@@ -110,11 +110,7 @@ mod cxx_delete_aliases {
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "_ZdlPvmSt11align_val_t")]
-        pub unsafe extern "C" fn mi_cxx_delete_sized_aligned(
-            p: *mut c_void,
-            n: usize,
-            al: usize,
-        ) {
+        pub unsafe extern "C" fn mi_cxx_delete_sized_aligned(p: *mut c_void, n: usize, al: usize) {
             unsafe { crate::allocator::free::mi_free_size_aligned(p, n, al) }
         }
 

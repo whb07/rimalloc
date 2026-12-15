@@ -133,10 +133,7 @@ unsafe fn mi_page_free_list_extend_secure_typed(
 /// aligned block headers in writable committed backing and extending current capacity without
 /// exceeding reserved blocks. Existing local/free heads and link words must remain stable except
 /// for this publication epoch, and tracking state must permit the balanced link accesses.
-unsafe fn mi_page_free_list_extend_typed(
-    page: crate::types::PagePtr,
-    block_range: PageBlockRange,
-) {
+unsafe fn mi_page_free_list_extend_typed(page: crate::types::PagePtr, block_range: PageBlockRange) {
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::free_list_extend(block_range.block_count());
     if !MI_SECURE {
@@ -267,10 +264,7 @@ pub(super) unsafe fn mi_page_extend_free(
                 {
                     false
                 } else {
-                    mi_page_set_slice_committed(
-                        page,
-                        core::num::NonZeroUsize::new(needed_commit),
-                    );
+                    mi_page_set_slice_committed(page, core::num::NonZeroUsize::new(needed_commit));
                     true
                 }
             };

@@ -30,7 +30,10 @@ unsafe fn mi_page_unguard_remaining_blocks(page: *mut Page) {
             return;
         }
         let handed_out = block_size * usize::from((*page).capacity);
-        crate::allocator::os::_mi_os_unprotect(crate::allocator::page::mi_page_start(page).cast(), handed_out);
+        crate::allocator::os::_mi_os_unprotect(
+            crate::allocator::page::mi_page_start(page).cast(),
+            handed_out,
+        );
     }
 }
 
@@ -233,13 +236,17 @@ pub(crate) unsafe fn _mi_heap_contains_page_local(heap_ptr: HeapPtr, target_page
     // thread's own `theap` for `heap` is exclusively thread-local.
     if unsafe { crate::allocator::init::_mi_thread_is_initialized() } {
         let theap = unsafe { crate::allocator::init::_mi_heap_theap_peek(heap_raw) };
-        if unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(theap) && (*theap).page_count > 0 } {
+        if unsafe {
+            crate::allocator::thread_heap::mi_theap_is_initialized(theap) && (*theap).page_count > 0
+        } {
             for bin in 0..MI_BIN_COUNT {
                 // SAFETY: `theap` is exclusively owned by the calling thread,
                 // so every page on its queues is live and cannot be unmapped
                 // concurrently.
                 let queue = unsafe {
-                    crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[bin]))
+                    crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+                        (*theap).pages[bin]
+                    ))
                 };
                 if unsafe { queue.iter() }.any(|page| page == target_page) {
                     return true;

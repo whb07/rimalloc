@@ -5,10 +5,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::atomic::{AtomicPageThreadId, AtomicThreadFree};
-use super::constants::{
-    Arena, Block, HeapMeta, PageQueue, Page, Subproc, ThreadHeap,
-    Tld,
-};
+use super::constants::{Arena, Block, HeapMeta, Page, PageQueue, Subproc, ThreadHeap, Tld};
 use super::freelist_wrappers::{
     AvailableFreeList, LocalFreeList, PageKeys, mi_block_nextx, mi_block_set_next_typed,
 };
@@ -20,9 +17,9 @@ use super::scalar::{
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
+use super::memid::MemId;
 use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::AllocLock;
-use super::memid::MemId;
 
 macro_rules! define_ptr_wrapper {
     (@base $name:ident, $raw_type:ty, $doc:expr) => {
@@ -698,7 +695,6 @@ impl ArenaPtr {
             unsafe { SliceCount::new_unchecked(1) }
         })
     }
-
 }
 define_ptr_wrapper!(SubprocPtr, Subproc, "Non-null raw subproc metadata");
 

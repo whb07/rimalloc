@@ -3,10 +3,7 @@ use core::mem::{align_of, size_of};
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ptr::NonNull;
 
-use crate::types::{
-    Arena, Block, HeapMeta, PageQueue, Page, Subproc, ThreadHeap,
-    Tld,
-};
+use crate::types::{Arena, Block, HeapMeta, Page, PageQueue, Subproc, ThreadHeap, Tld};
 
 macro_rules! assert_layout {
     ($wrapper:ty, $raw:ty) => {
@@ -52,10 +49,7 @@ fn optional_pointer_wrappers_are_pointer_sized() {
     );
     assert_eq!(size_of::<Option<TldPtr>>(), size_of::<*mut Tld>());
     assert_eq!(size_of::<Option<ArenaPtr>>(), size_of::<*mut Arena>());
-    assert_eq!(
-        size_of::<Option<SubprocPtr>>(),
-        size_of::<*mut Subproc>()
-    );
+    assert_eq!(size_of::<Option<SubprocPtr>>(), size_of::<*mut Subproc>());
     assert_eq!(
         size_of::<Option<PageQueuePtr>>(),
         size_of::<*mut PageQueue>()
@@ -78,10 +72,7 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(EffectiveSize, NonZeroUsize);
     assert_layout!(PaddedSize, NonZeroUsize);
     assert_layout!(UsableSize, usize);
-    assert_eq!(
-        size_of::<Option<AllocatedBlock>>(),
-        2 * size_of::<usize>()
-    );
+    assert_eq!(size_of::<Option<AllocatedBlock>>(), 2 * size_of::<usize>());
     assert_layout!(BlockSize, NonZeroUsize);
     assert_layout!(Alignment, NonZeroUsize);
     assert_layout!(PageReclaimOnFree, i64);

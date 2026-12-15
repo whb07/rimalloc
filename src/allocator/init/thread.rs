@@ -5,23 +5,23 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::Ordering;
 
+use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
 use crate::allocator::options::_mi_error_message_fmt;
 #[cfg(feature = "guarded")]
 use crate::allocator::options::{OptionId, option_get, option_get_clamp};
 use crate::allocator::thread_heap::{
-    DetachLockPolicy, _mi_theap_collect_abandon, _mi_theap_create, _mi_theap_free,
+    _mi_theap_collect_abandon, _mi_theap_create, _mi_theap_free, DetachLockPolicy,
 };
 use crate::internal::atomic::AllocLock;
-use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
-use crate::types::{DiagnosticError, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, TldPtr};
 #[cfg(feature = "guarded")]
 use crate::types::GuardedSampler;
+use crate::types::{DiagnosticError, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, TldPtr};
 use crate::types::{ThreadHeap, Tld};
 
 use super::{
-    MAIN_THREAD_ID, _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, mi_heap_main,
-    mi_heap_main_init, mi_is_main_thread_fast, mi_theap_main_tls_peek, mi_theap_main_tls_set,
-    THEAP_MAIN, TLD_MAIN,
+    _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, MAIN_THREAD_ID, THEAP_MAIN,
+    TLD_MAIN, mi_heap_main, mi_heap_main_init, mi_is_main_thread_fast, mi_theap_main_tls_peek,
+    mi_theap_main_tls_set,
 };
 
 /// # Safety
@@ -118,8 +118,7 @@ pub(super) unsafe fn guarded_init(theap: *mut ThreadHeap) {
             theap
         };
 
-        let sample_rate =
-            option_get_clamp(OptionId::GuardedSampleRate, 0, i64::MAX) as usize;
+        let sample_rate = option_get_clamp(OptionId::GuardedSampleRate, 0, i64::MAX) as usize;
         let mut sample_count = sample_rate;
         if sample_rate > 1 {
             let seed = option_get(OptionId::GuardedSampleSeed) as usize;
@@ -127,7 +126,9 @@ pub(super) unsafe fn guarded_init(theap: *mut ThreadHeap) {
             // ownership, and the contract grants exclusive access to the live
             // heap's random state when the configured seed requests one.
             let seed = if seed == 0 {
-                unsafe { crate::allocator::thread_heap::_mi_theap_random_next(theap.ptr().as_ptr()) }
+                unsafe {
+                    crate::allocator::thread_heap::_mi_theap_random_next(theap.ptr().as_ptr())
+                }
             } else {
                 seed
             };
@@ -474,7 +475,9 @@ unsafe fn theaps_done(tld: TldPtr) {
 
     // SAFETY: teardown published the empty sentinel before releasing heaps and
     // no later phase changes the current thread's default TLS entry.
-    crate::internal::mi_assert_internal!(unsafe { crate::allocator::init::_mi_theap_default() } == empty);
+    crate::internal::mi_assert_internal!(
+        unsafe { crate::allocator::init::_mi_theap_default() } == empty
+    );
     // SAFETY: `empty` is the allocator's live sentinel and its initialized-state
     // probe is valid after all thread heaps have been removed.
     crate::internal::mi_assert_internal!(!unsafe {

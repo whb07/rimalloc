@@ -32,9 +32,7 @@ const _: () = {
 
     assert!(sys::STD_ERROR_HANDLE == console::STD_ERROR_HANDLE);
     assert!(sys::TLS_OUT_OF_INDEXES == threading::TLS_OUT_OF_INDEXES);
-    assert!(
-        sys::BCRYPT_USE_SYSTEM_PREFERRED_RNG == cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG
-    );
+    assert!(sys::BCRYPT_USE_SYSTEM_PREFERRED_RNG == cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     assert!(sys::DLL_PROCESS_DETACH == system_services::DLL_PROCESS_DETACH);
     assert!(sys::DLL_PROCESS_ATTACH == system_services::DLL_PROCESS_ATTACH);
     assert!(sys::DLL_THREAD_DETACH == system_services::DLL_THREAD_DETACH);
@@ -71,8 +69,7 @@ const _: () = {
     );
 
     assert!(
-        size_of::<sys::MEMORY_BASIC_INFORMATION>()
-            == size_of::<memory::MEMORY_BASIC_INFORMATION>()
+        size_of::<sys::MEMORY_BASIC_INFORMATION>() == size_of::<memory::MEMORY_BASIC_INFORMATION>()
             && align_of::<sys::MEMORY_BASIC_INFORMATION>()
                 == align_of::<memory::MEMORY_BASIC_INFORMATION>()
     );
@@ -126,7 +123,9 @@ const _: () = {
 // The offsets `tls::windows_teb` and `is_in_threadpool` read, against the system's `TEB`.
 const _: () = {
     assert!(sys::TEB_TLS_SLOTS == core::mem::offset_of!(threading::TEB, TlsSlots));
-    assert!(sys::TEB_TLS_EXPANSION_SLOTS == core::mem::offset_of!(threading::TEB, TlsExpansionSlots));
+    assert!(
+        sys::TEB_TLS_EXPANSION_SLOTS == core::mem::offset_of!(threading::TEB, TlsExpansionSlots)
+    );
     // `ThreadPoolData` is omitted from WinSDK's public `TEB` declaration and
     // sits one pointer immediately before `TlsExpansionSlots`.
     assert!(sys::TEB_THREAD_POOL_DATA + size_of::<usize>() == sys::TEB_TLS_EXPANSION_SLOTS);

@@ -138,10 +138,7 @@ pub(super) unsafe fn mi_arena_try_claim_abandoned_at(
 /// stable registered index. The heap arena-page cell and lock must be
 /// initialized; competing initialization must follow the same lock and
 /// release-publication protocol. Concurrent heap/arena teardown is excluded.
-pub(super) unsafe fn mi_heap_ensure_arena_pages(
-    heap: HeapPtr,
-    arena: ArenaPtr,
-) -> *mut ArenaPages {
+pub(super) unsafe fn mi_heap_ensure_arena_pages(heap: HeapPtr, arena: ArenaPtr) -> *mut ArenaPages {
     let heap_raw = heap.as_ptr();
     let arena_raw = arena.as_ptr();
     let arena_idx = unsafe { Arena::index_typed(arena_raw) };
@@ -162,8 +159,7 @@ pub(super) unsafe fn mi_heap_ensure_arena_pages(
             if _mi_is_heap_main(heap_raw) {
                 // SAFETY: the live main arena owns an initialized embedded page
                 // table; lock ownership excludes concurrent publication.
-                arena_pages =
-                    unsafe { ptr::addr_of_mut!((*arena_raw).pages_main) };
+                arena_pages = unsafe { ptr::addr_of_mut!((*arena_raw).pages_main) };
             } else {
                 // SAFETY: the caller keeps the live arena's initialized nonzero
                 // slice count stable while constructing its complete table range.
@@ -247,7 +243,8 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
     // SAFETY: stable live page geometry provides a valid start address in the
     // page-map domain and must resolve back to this exact metadata.
     crate::internal::mi_assert_internal!(
-        unsafe { crate::allocator::page_map::_mi_ptr_page(mi_page_start(page_raw).cast()) } == page_raw
+        unsafe { crate::allocator::page_map::_mi_ptr_page(mi_page_start(page_raw).cast()) }
+            == page_raw
     );
     // SAFETY: OwnedAbandonedPage proves the live atomic owner claim remains set.
     crate::internal::mi_assert_internal!(unsafe { mi_page_is_owned(page_raw) });
@@ -328,9 +325,8 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         atomic_tid.store_owner(crate::types::PageOwnerId::AbandonedMapped);
         // SAFETY: validated membership supplies the live per-bin bitmap and
         // in-range start bit; this transition owns its clear-to-set publication.
-        let was_clear =
-            unsafe { Bitmap::from_raw((*arena_pages).pages_abandoned[bin.as_usize()]) }
-                .set_bit(slice_index);
+        let was_clear = unsafe { Bitmap::from_raw((*arena_pages).pages_abandoned[bin.as_usize()]) }
+            .set_bit(slice_index);
         let _ = was_clear;
         crate::internal::mi_assert_internal!(was_clear);
         // SAFETY: heap and checked bin remain live; this atomic field is the

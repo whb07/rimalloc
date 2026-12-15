@@ -14,7 +14,7 @@ use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
     PageAccess, RawLock as _,
 };
-use crate::types::{ThreadHeap};
+use crate::types::ThreadHeap;
 
 pub(crate) use lock::Lock;
 pub(crate) use tls::Tls;
@@ -22,12 +22,7 @@ pub(crate) use tls::Tls;
 // The allocator reports its own errors with these numbers; there is no C
 // library `errno` to match.
 pub(crate) const ENOMEM: c_int = 12;
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
 pub(crate) const EINVAL: c_int = 22;
 
 /// IRQ- and preemption-aware test-and-test-and-set spinlock for freestanding
@@ -120,8 +115,10 @@ mod platform {
             align: usize,
         ) -> Option<OsAllocation>;
         pub(in crate::pal) fn __rimalloc_hooks_v1_os_free(ptr: NonNull<u8>, size: usize);
-        pub(in crate::pal) fn __rimalloc_hooks_v1_os_decommit(ptr: NonNull<u8>, size: usize)
-        -> bool;
+        pub(in crate::pal) fn __rimalloc_hooks_v1_os_decommit(
+            ptr: NonNull<u8>,
+            size: usize,
+        ) -> bool;
         pub(in crate::pal) fn __rimalloc_hooks_v1_os_commit(
             ptr: NonNull<u8>,
             size: usize,
@@ -404,8 +401,7 @@ impl contract::Services for Os {
 
     fn clock_now_ms() -> Option<i64> {
         // SAFETY: `set_platform!` defines this symbol from `Platform::clock_ms`.
-        unsafe { platform::__rimalloc_hooks_v1_clock_ms() }
-            .map(|ms| ms.min(i64::MAX as u64) as i64)
+        unsafe { platform::__rimalloc_hooks_v1_clock_ms() }.map(|ms| ms.min(i64::MAX as u64) as i64)
     }
 
     #[inline(always)]
@@ -863,7 +859,10 @@ pub mod api {
         // SAFETY: the process is initialized, the caller owns the range, and
         // the lock keeps other threads from creating the page map.
         let mapped = unsafe {
-            crate::allocator::page_map::_mi_page_map_ensure_range(start.as_ptr().cast(), end - begin)
+            crate::allocator::page_map::_mi_page_map_ensure_range(
+                start.as_ptr().cast(),
+                end - begin,
+            )
         };
         let arena_begin = if fixed_region {
             CARVE_OWNER.store(0, Ordering::Release);
@@ -1060,13 +1059,21 @@ mod tests {
         const BASE: usize = 0xffff_8000_0000_0000;
         const SPAN: usize = 1usize << 47;
         // Ends at 2^64 with `begin` inside the final 64 KiB slice.
-        assert_eq!(region_bounds(0xffff_ffff_ffff_1000, 0xf000, BASE, SPAN), None);
+        assert_eq!(
+            region_bounds(0xffff_ffff_ffff_1000, 0xf000, BASE, SPAN),
+            None
+        );
         assert_eq!(region_bounds(usize::MAX, 1, BASE, SPAN), None);
         // Starts before the final 64 KiB slice and reaches 2^64: accepted,
         // with `end` trimmed to the last whole 64 KiB slice boundary.
         let top_slice = usize::MAX & !(MI_ARENA_SLICE_ALIGN - 1);
         assert_eq!(
-            region_bounds(top_slice - MI_ARENA_SLICE_ALIGN, 2 * MI_ARENA_SLICE_ALIGN, BASE, SPAN),
+            region_bounds(
+                top_slice - MI_ARENA_SLICE_ALIGN,
+                2 * MI_ARENA_SLICE_ALIGN,
+                BASE,
+                SPAN
+            ),
             Some((top_slice - MI_ARENA_SLICE_ALIGN, top_slice))
         );
     }

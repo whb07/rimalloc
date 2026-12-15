@@ -19,31 +19,20 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
 use core::ffi::c_int;
 use core::ffi::{CStr, c_void};
 use core::ptr::NonNull;
 
-use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
-    PageAccess,
-};
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
-use crate::types::{ThreadHeap};
+use crate::pal::contract::{
+    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+};
+use crate::types::ThreadHeap;
 
 pub(crate) use lock::Lock;
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
 
@@ -159,12 +148,7 @@ impl contract::Services for Os {
         posix::last_errno()
     }
 
-    #[cfg(any(
-        test,
-        mi_export_libc_aliases,
-        mi_osx_interpose,
-        mi_export_msvc_aliases
-    ))]
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
     fn set_errno(err: c_int) {
         posix::set_errno(err);
     }

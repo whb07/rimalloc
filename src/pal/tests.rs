@@ -6,13 +6,10 @@ mod apple;
 mod hooks_host;
 #[cfg(all(target_os = "macos", mi_os_process))]
 mod sys_apple;
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    mi_os_process
-))]
-mod sys_linux;
 #[cfg(all(target_os = "freebsd", mi_os_process))]
 mod sys_freebsd;
+#[cfg(all(any(target_os = "linux", target_os = "android"), mi_os_process))]
+mod sys_linux;
 #[cfg(all(windows, mi_os_process))]
 mod sys_windows;
 
@@ -74,7 +71,10 @@ fn thread_id_meets_the_contract() {
 fn slots_start_at_their_initial_values_on_a_new_thread() {
     extern "C" fn read_slots(out: *mut c_void) -> *mut c_void {
         // SAFETY: `out` is the spawning thread's array, which outlives the join.
-        unsafe { out.cast::<[usize; ThreadSlot::COUNT]>().write(slots().map(|slot| slot as usize)) };
+        unsafe {
+            out.cast::<[usize; ThreadSlot::COUNT]>()
+                .write(slots().map(|slot| slot as usize))
+        };
         ptr::null_mut()
     }
 
@@ -83,7 +83,10 @@ fn slots_start_at_their_initial_values_on_a_new_thread() {
     unsafe {
         let mut thread = core::mem::zeroed::<libc::pthread_t>();
         let out = ptr::from_mut(&mut initial).cast::<c_void>();
-        assert_eq!(libc::pthread_create(&raw mut thread, ptr::null(), read_slots, out), 0);
+        assert_eq!(
+            libc::pthread_create(&raw mut thread, ptr::null(), read_slots, out),
+            0
+        );
         assert_eq!(libc::pthread_join(thread, ptr::null_mut()), 0);
     }
 
@@ -164,7 +167,10 @@ fn explicit_thread_done_disarms_the_exit_hook() {
         mi_thread_init();
         cleared
     });
-    assert!(cleared, "explicit teardown left a released thread heap armed");
+    assert!(
+        cleared,
+        "explicit teardown left a released thread heap armed"
+    );
 }
 
 #[cfg(mi_os_process)]
@@ -373,7 +379,10 @@ fn getenv_truncates_a_value_longer_than_the_buffer() {
         let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .env(MARKER, "1")
             .env(NAME, "x".repeat(100))
-            .args(["--exact", "pal::tests::getenv_truncates_a_value_longer_than_the_buffer"])
+            .args([
+                "--exact",
+                "pal::tests::getenv_truncates_a_value_longer_than_the_buffer",
+            ])
             .status()
             .expect("spawn test child");
         assert!(status.success(), "getenv child failed: {status}");
@@ -385,6 +394,9 @@ fn getenv_truncates_a_value_longer_than_the_buffer() {
     assert!(buf[..len].iter().all(|&b| b == b'x'));
 
     let mut fits = [0u8; 101];
-    assert_eq!(super::getenv(c"RIMALLOC_TEST_LONG_ENV", &mut fits), Some(100));
+    assert_eq!(
+        super::getenv(c"RIMALLOC_TEST_LONG_ENV", &mut fits),
+        Some(100)
+    );
     assert_eq!(super::getenv(c"RIMALLOC_TEST_UNSET_ENV", &mut fits), None);
 }

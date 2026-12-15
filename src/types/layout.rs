@@ -1,9 +1,7 @@
 //! DT-3 allocation layout types.
 
 use super::ptr::{PagePtr, UserPtr};
-use super::scalar::{
-    Alignment, EffectiveSize, PaddedSize, RequestedSize, UsableSize,
-};
+use super::scalar::{Alignment, EffectiveSize, PaddedSize, RequestedSize, UsableSize};
 
 /// A live allocation paired with its known usable capacity in bytes (`0` if
 /// deferred to page-map lookup, e.g. guarded blocks).
@@ -16,9 +14,8 @@ pub(crate) struct AllocatedBlock {
     pub(crate) usable: usize,
 }
 
-const _: () = assert!(
-    core::mem::size_of::<Option<AllocatedBlock>>() == 2 * core::mem::size_of::<usize>()
-);
+const _: () =
+    assert!(core::mem::size_of::<Option<AllocatedBlock>>() == 2 * core::mem::size_of::<usize>());
 
 impl AllocatedBlock {
     #[inline(always)]
@@ -188,7 +185,10 @@ impl LayoutRequest {
     /// requested size for this allocation path.
     pub(crate) unsafe fn from_padded_unchecked(padded: PaddedSize, zeroed: Zeroed) -> Self {
         crate::internal::mi_debug_assert!(
-            padded.get().checked_sub(crate::types::MI_PADDING_SIZE).is_some(),
+            padded
+                .get()
+                .checked_sub(crate::types::MI_PADDING_SIZE)
+                .is_some(),
             "padded allocation size must include padding"
         );
         let requested_size = padded.get().wrapping_sub(crate::types::MI_PADDING_SIZE);

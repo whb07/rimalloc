@@ -9,8 +9,8 @@ use crate::allocator::arena::mi_arenas_unsafe_destroy;
 use crate::allocator::heap::{_mi_heap_force_destroy, mi_heap_destroy};
 use crate::allocator::options::options_init;
 use crate::internal::atomic::ReentrantOnce;
-use crate::types::{HeapPtr, SubprocPtr};
 use crate::types::{HeapMeta, Subproc, ThreadHeap};
+use crate::types::{HeapPtr, SubprocPtr};
 
 use super::mi_heap_main_init;
 

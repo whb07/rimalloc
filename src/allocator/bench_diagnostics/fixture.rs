@@ -144,8 +144,7 @@ impl PageBatchBenchFixture {
                 },
             ));
             if self.kind == PageBatchKind::Remote {
-                self.page
-                    .set_free(crate::types::AvailableFreeList::empty());
+                self.page.set_free(crate::types::AvailableFreeList::empty());
                 self.page.set_local_free(match destination {
                     Some(head) => crate::types::LocalFreeList::from_head(head),
                     None => crate::types::LocalFreeList::empty(),

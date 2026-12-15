@@ -7,18 +7,17 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
+use crate::allocator::options::{OptionId, options_post_init};
 #[cfg(mi_os_process)]
 use crate::allocator::options::{option_get, option_is_enabled};
-use crate::allocator::options::{OptionId, options_post_init};
 use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
+use crate::internal::random::RandomCtx;
 use crate::types::HeapPtr;
 use crate::types::MemId;
-use crate::internal::random::RandomCtx;
 use crate::types::{
-    AtomicPageThreadId, AtomicThreadFree, MI_BIN_COUNT, MI_BIN_FULL, MI_MAX_ARENAS,
-    MI_PAGES_DIRECT, HeapMeta, PageQueue, Page, Subproc, ThreadHeap,
-    Tld,
+    AtomicPageThreadId, AtomicThreadFree, HeapMeta, MI_BIN_COUNT, MI_BIN_FULL, MI_MAX_ARENAS,
+    MI_PAGES_DIRECT, Page, PageQueue, Subproc, ThreadHeap, Tld,
 };
 pub(crate) use tls::{
     __mi_theap_empty, _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek,
@@ -619,7 +618,10 @@ mod tests {
     #[test]
     fn auto_process_init_initializes_large_page_config() {
         unsafe { super::_mi_auto_process_init() };
-        assert!(crate::allocator::os::_mi_os_canuse_large_page(1 << 30, 2 << 20));
+        assert!(crate::allocator::os::_mi_os_canuse_large_page(
+            1 << 30,
+            2 << 20
+        ));
     }
 
     /// Reruns the named test of this module in a process of its own, with
@@ -684,7 +686,11 @@ mod tests {
             let state = mi_interposed_alloc();
             // The heaps are gone, and with them anything this process had
             // allocated from them: leave without running any more of it.
-            libc::_exit(if state == InterposedAlloc::AfterDestroy { 0 } else { 1 });
+            libc::_exit(if state == InterposedAlloc::AfterDestroy {
+                0
+            } else {
+                1
+            });
         }
     }
 

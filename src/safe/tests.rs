@@ -130,9 +130,7 @@ fn owns_is_safe_under_concurrent_os_page_teardown() {
             assert!(!local_heap.owns(p));
             assert!(local_heap.owns(probe.as_ptr().cast()));
         }
-        unsafe {
-            local_heap.deallocate(probe.cast(), Layout::from_size_align(64, 16).unwrap())
-        };
+        unsafe { local_heap.deallocate(probe.cast(), Layout::from_size_align(64, 16).unwrap()) };
     });
 
     let os_layout = Layout::from_size_align(64, 128 * 1024).unwrap();
@@ -230,7 +228,11 @@ fn try_alloc_atomic_handles_zst_and_sub_align_layouts() {
         if let Some(p) = unsafe { alloc.try_alloc_zeroed_atomic(layout) } {
             assert_eq!(p.as_ptr() as usize % align, 0);
             unsafe {
-                assert!(core::slice::from_raw_parts(p.as_ptr(), size).iter().all(|&b| b == 0));
+                assert!(
+                    core::slice::from_raw_parts(p.as_ptr(), size)
+                        .iter()
+                        .all(|&b| b == 0)
+                );
                 alloc.deallocate(p, layout);
             }
         }
@@ -272,7 +274,12 @@ fn grow_zeroed_into_a_recycled_dirty_block_zeroes_everything_past_the_old_size()
     let alloc = Rimalloc;
     // The last pair moves a prefix shorter than a word; alignment 64 takes
     // the aligned reallocation path.
-    for &(from, to) in &[(48usize, 96usize), (512, 1024), (8 << 10, 16 << 10), (4, 64)] {
+    for &(from, to) in &[
+        (48usize, 96usize),
+        (512, 1024),
+        (8 << 10, 16 << 10),
+        (4, 64),
+    ] {
         for &align in &[1usize, 16, 64] {
             let old = Layout::from_size_align(from, align).unwrap();
             let new = Layout::from_size_align(to, align).unwrap();
@@ -290,8 +297,14 @@ fn grow_zeroed_into_a_recycled_dirty_block_zeroes_everything_past_the_old_size()
                 unsafe {
                     let bytes =
                         core::slice::from_raw_parts(grown.as_ptr().cast::<u8>(), grown.len());
-                    assert!(bytes[..from].iter().all(|&b| b == 0xAA), "{from}->{to}@{align}");
-                    assert!(bytes[from..].iter().all(|&b| b == 0), "{from}->{to}@{align}");
+                    assert!(
+                        bytes[..from].iter().all(|&b| b == 0xAA),
+                        "{from}->{to}@{align}"
+                    );
+                    assert!(
+                        bytes[from..].iter().all(|&b| b == 0),
+                        "{from}->{to}@{align}"
+                    );
                     alloc.deallocate(grown.cast(), new);
                 }
             }
@@ -527,7 +540,11 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
     // before, which are counted on first use.
     #[cfg(not(mi_pal = "hooks"))]
     if crate::pal::can_decommit() {
-        let purged_bytes = || crate::allocator::stats::subproc_stats_snapshot().purged.total;
+        let purged_bytes = || {
+            crate::allocator::stats::subproc_stats_snapshot()
+                .purged
+                .total
+        };
         Rimalloc.collect(true);
         let idle = Stats::capture().committed_bytes;
         Config::set_purge_delay_ms(60_000);

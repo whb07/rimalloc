@@ -12,24 +12,31 @@ use crate::allocator::arena::{
     _mi_arenas_page_free_internal, _mi_arenas_page_try_reabandon_to_mapped_arena,
     _mi_arenas_page_unabandon_internal,
 };
+use crate::allocator::init::{
+    _mi_page_associated_theap_peek, _mi_theap_default, _mi_thread_is_initialized,
+};
 use crate::allocator::options::{_mi_error_message_fmt, OptionId, option_is_enabled};
+use crate::allocator::os::_mi_os_page_size_typed;
 use crate::allocator::page::{
     _mi_page_retire_internal, _mi_page_unfull_internal, _mi_theap_page_reclaim,
     MI_MEDIUM_MAX_OBJ_SIZE, mi_bin_from_usable, mi_page_is_abandoned,
 };
-use crate::allocator::tracking::mi_track_free_size;
-use crate::types::MI_INTPTR_SIZE;
-use crate::types::DiagnosticError;
-use crate::allocator::os::_mi_os_page_size_typed;
-use crate::allocator::page::{mi_block_ptr_is_guarded, mi_page_all_free, mi_page_block_size, mi_page_has_interior_pointers, mi_page_is_abandoned_mapped, mi_page_is_full, mi_page_is_mostly_used, mi_page_is_owned, mi_page_is_singleton, mi_page_queue, mi_page_start, mi_page_thread_free, mi_page_usable_block_size};
+use crate::allocator::page::{
+    mi_block_ptr_is_guarded, mi_page_all_free, mi_page_block_size, mi_page_has_interior_pointers,
+    mi_page_is_abandoned_mapped, mi_page_is_full, mi_page_is_mostly_used, mi_page_is_owned,
+    mi_page_is_singleton, mi_page_queue, mi_page_start, mi_page_thread_free,
+    mi_page_usable_block_size,
+};
 use crate::allocator::page_map::{_mi_ptr_page, _mi_safe_ptr_page_registered};
 use crate::allocator::thread_heap::mi_theap_is_initialized;
+use crate::allocator::tracking::mi_track_free_size;
 use crate::internal::{MI_DEBUG, MI_GUARDED, MI_SECURE, MI_TRACK_ENABLED};
-use crate::types::{MI_LARGE_MAX_OBJ_SIZE, MI_MIB};
-use crate::types::freelist_wrappers::{mi_block_nextx, mi_is_in_same_page, mi_page_keys};
 use crate::pal;
-use crate::allocator::init::{_mi_page_associated_theap_peek, _mi_theap_default, _mi_thread_is_initialized};
+use crate::types::DiagnosticError;
+use crate::types::MI_INTPTR_SIZE;
+use crate::types::freelist_wrappers::{mi_block_nextx, mi_is_in_same_page, mi_page_keys};
 use crate::types::{Block, MI_DEBUG_FREED, MI_ENCODE_FREELIST, MI_PADDING, Page, ThreadHeap};
+use crate::types::{MI_LARGE_MAX_OBJ_SIZE, MI_MIB};
 
 use abandoned::collect_after_remote_free;
 pub(crate) use padding::_mi_padding_shrink;
@@ -51,11 +58,7 @@ use padding::{DecodedPadding, mi_check_padding, mi_page_decode_padding};
 ///   remote-list publication of initialized links is permitted.
 /// - Unwind: must not unwind; `elem` is used only for pointer comparison and
 ///   need not be dereferenceable.
-unsafe fn mi_list_contains(
-    page: *const Page,
-    list: *const Block,
-    elem: *const Block,
-) -> bool {
+unsafe fn mi_list_contains(page: *const Page, list: *const Block, elem: *const Block) -> bool {
     unsafe { crate::types::freelist_wrappers::EncodedBlockIter::new(page, list) }
         .any(|block| ptr::eq(elem, block))
 }
@@ -293,7 +296,8 @@ unsafe fn mi_free_block_local(
     // SAFETY: after validation/accounting, the caller still exclusively owns this page's block
     // link, local list, used count, retirement state, and queue membership. This publication
     // pushes the block onto the local free list with stable page keys encoding.
-    let (used, local_page) = unsafe { page_wrapper.push_free_block(block_wrapper.into_free_block()) };
+    let (used, local_page) =
+        unsafe { page_wrapper.push_free_block(block_wrapper.into_free_block()) };
     if used.get() == 0 {
         if unsafe { crate::allocator::page::mi_page_is_in_full(page) } {
             let full_page = unsafe { local_page.into_full_after_classification() };
@@ -470,9 +474,7 @@ pub(crate) unsafe fn mi_validate_block_from_ptr(
 /// `PagePtr`'s use. In unchecked configurations, `user` must instead belong to a live allocator
 /// allocation whose published page-map entry, page metadata, and backing remain live and stable
 /// through the returned `PagePtr`'s use.
-unsafe fn mi_lookup_pointer_page(
-    user: crate::types::UserPtr,
-) -> Option<crate::types::PagePtr> {
+unsafe fn mi_lookup_pointer_page(user: crate::types::UserPtr) -> Option<crate::types::PagePtr> {
     let p = user.as_ptr();
     if MI_DEBUG || cfg!(feature = "secure") {
         // SAFETY: the allocator page map is initialized and stable against teardown. The registered
@@ -525,8 +527,7 @@ unsafe fn mi_pointer_location(
             );
         }
 
-        let offset =
-            crate::types::BlockOffset((user_raw as usize) - (block.as_ptr() as usize));
+        let offset = crate::types::BlockOffset((user_raw as usize) - (block.as_ptr() as usize));
         if MI_GUARDED && mi_block_ptr_is_guarded(block.as_ptr(), user_raw) {
             crate::types::PointerLocation::Guarded {
                 block: crate::types::GuardedBlock::after_guarded_detection(block),
@@ -732,11 +733,7 @@ unsafe fn mi_free_validated(validated: crate::types::ValidatedFree) {
 
 #[inline(always)]
 fn mi_free_fast_path_enabled() -> bool {
-    !cfg!(debug_assertions)
-        && !MI_DEBUG
-        && !MI_SECURE
-        && !MI_GUARDED
-        && !MI_PADDING
+    !cfg!(debug_assertions) && !MI_DEBUG && !MI_SECURE && !MI_GUARDED && !MI_PADDING
 }
 
 #[inline(always)]
@@ -1040,17 +1037,14 @@ pub unsafe fn mi_free(p: *mut c_void) {
 #[cfg(mi_c_malloc_fast)]
 #[cold]
 #[inline(never)]
-pub(crate) unsafe fn mi_free_try_collect_mt(
-    page: *mut Page,
-    mt_free: *mut Block,
-) {
+pub(crate) unsafe fn mi_free_try_collect_mt(page: *mut Page, mt_free: *mut Block) {
     unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
         crate::internal::mi_assert_internal!(!mt_free.is_null());
         collect_after_remote_free(
-            crate::types::OwnedAbandonedPage::new_unchecked(
-                crate::types::PagePtr::new_unchecked(page),
-            ),
+            crate::types::OwnedAbandonedPage::new_unchecked(crate::types::PagePtr::new_unchecked(
+                page,
+            )),
             crate::types::PublishedRemoteHead::from_raw_compat(
                 crate::types::BlockPtr::new_unchecked(mt_free),
             ),
@@ -1179,8 +1173,7 @@ pub(crate) unsafe fn mi_free_size(p: *mut c_void, size: usize) {
 pub(crate) unsafe fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment: usize) {
     unsafe {
         crate::internal::mi_assert!(
-            alignment.is_power_of_two()
-                && (p.is_null() || (p as usize).is_multiple_of(alignment))
+            alignment.is_power_of_two() && (p.is_null() || (p as usize).is_multiple_of(alignment))
         );
         mi_free_size(p, size);
     }
@@ -1192,8 +1185,7 @@ pub(crate) unsafe fn mi_free_size_aligned(p: *mut c_void, size: usize, alignment
 pub(crate) unsafe fn mi_free_aligned(p: *mut c_void, alignment: usize) {
     unsafe {
         crate::internal::mi_assert!(
-            alignment.is_power_of_two()
-                && (p.is_null() || (p as usize).is_multiple_of(alignment))
+            alignment.is_power_of_two() && (p.is_null() || (p as usize).is_multiple_of(alignment))
         );
         mi_free(p);
     }

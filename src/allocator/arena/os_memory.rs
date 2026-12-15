@@ -233,9 +233,7 @@ unsafe fn mi_reserve_os_memory_ex2(
         .checked_next_multiple_of(MI_ARENA_SLICE_SIZE)
         .ok_or(crate::AllocError)?;
     // SAFETY: `mi_reserve_os_memory` initializes the process, and with it the OS configuration.
-    if size < crate::pal::arena_min_size()
-        || size > mi_size_of_slices(mi_arena_max_slice_count())
-    {
+    if size < crate::pal::arena_min_size() || size > mi_size_of_slices(mi_arena_max_slice_count()) {
         return Err(crate::AllocError);
     }
     let alloc = unsafe { _mi_os_alloc_aligned(size, MI_ARENA_SLICE_ALIGN, commit, allow_large) }

@@ -18,19 +18,19 @@ pub(crate) mod validation;
 pub use constants::*;
 
 pub(crate) use ptr::{
-    ArenaPtr, BlockPtr, HeapPtr, OsMemPtr, PageBlockLayout, PageBlockRange, PagePtr,
-    PageQueuePtr, SliceStart, SubprocPtr, ThreadHeapPtr, TldPtr, UserPtr, ptr_addr_diff,
-    ptr_align_down, ptr_align_up, ptr_exposed_addr, ptr_is_aligned,
+    ArenaPtr, BlockPtr, HeapPtr, OsMemPtr, PageBlockLayout, PageBlockRange, PagePtr, PageQueuePtr,
+    SliceStart, SubprocPtr, ThreadHeapPtr, TldPtr, UserPtr, ptr_addr_diff, ptr_align_down,
+    ptr_align_up, ptr_exposed_addr, ptr_is_aligned,
 };
 
+#[cfg(any(mi_os_process, feature = "bench-diagnostics", test))]
+pub(crate) use scalar::StatsBin;
 pub(crate) use scalar::{
     Alignment, AllocFailure, ArenaIndex, BatchLen, Bin, BlockSize, DiagnosticError, DirectBin,
     EffectiveSize, NumaNode, OsPageSize, PaddedSize, PageCapacity, PageMapIndex, PageMapSubIndex,
     PageReclaimLimit, PageReclaimOnFree, RequestedSize, ReservedBlockCount, SliceCount,
     ThreadLocalKey, UsableSize, UsedBlockCount,
 };
-#[cfg(any(mi_os_process, feature = "bench-diagnostics", test))]
-pub(crate) use scalar::StatsBin;
 
 #[cfg(any(
     test,
@@ -44,8 +44,7 @@ pub(crate) use layout::{
 };
 
 pub(crate) use page::{
-    FreePathKind, PageFlags, PageMapLocation, PageOwnerId, PageThreadId,
-    ThreadId,
+    FreePathKind, PageFlags, PageMapLocation, PageOwnerId, PageThreadId, ThreadId,
 };
 
 pub(crate) use freelist::{ThreadFreeOwner, ThreadFreeWord};

@@ -8,8 +8,8 @@ use crate::allocator::init::{
 };
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::page::{
-    _mi_malloc_generic_typed, _mi_theap_or_default_typed, mi_bin_from_usable,
-    mi_page_slice_start, mi_page_start, mi_page_usable_block_size,
+    _mi_malloc_generic_typed, _mi_theap_or_default_typed, mi_bin_from_usable, mi_page_slice_start,
+    mi_page_start, mi_page_usable_block_size,
 };
 use crate::allocator::page_map::_mi_ptr_page;
 use crate::allocator::thread_heap::{
@@ -33,14 +33,14 @@ mod realloc;
 mod tests;
 
 pub(crate) use guarded::_mi_theap_malloc_guarded;
-#[cfg(mi_export_msvc_aliases)]
-pub(crate) use realloc::{mi_expand, mi_recalloc};
 #[cfg(any(feature = "bench", mi_export_msvc_aliases, mi_osx_interpose))]
 pub use realloc::mi_realloc;
 pub(crate) use realloc::{
     ReallocTarget, heap_realloc_with_usable, mi_realloc_old_from_ptr, mi_realloc_zero_rest,
     mi_rezalloc, realloc_with_usable, theap_realloc_layout,
 };
+#[cfg(mi_export_msvc_aliases)]
+pub(crate) use realloc::{mi_expand, mi_recalloc};
 
 /// How an allocation entry point returns its block: with its usable size
 /// (`Option<AllocatedBlock>`), or as a bare pointer (`*mut c_void`).
@@ -60,8 +60,11 @@ pub(crate) trait AllocResult: Sized {
     ///
     /// # Safety
     /// Same contract as `_mi_malloc_generic`.
-    unsafe fn malloc_generic(theap: *mut ThreadHeap, padded: usize, zero_huge_alignment: usize)
-    -> Self;
+    unsafe fn malloc_generic(
+        theap: *mut ThreadHeap,
+        padded: usize,
+        zero_huge_alignment: usize,
+    ) -> Self;
 
     /// [`_mi_theap_malloc_zero`] returning `Self`.
     ///
@@ -210,16 +213,19 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
         unsafe { (*theap).stats.malloc_normal_count.increase(1) };
         let bin = mi_bin_from_usable(usable_size).as_usize();
         unsafe { (*theap).stats.malloc_bins[bin].increase(1) };
-        unsafe { (*theap).stats.malloc_requested.increase(size - MI_PADDING_SIZE) };
+        unsafe {
+            (*theap)
+                .stats
+                .malloc_requested
+                .increase(size - MI_PADDING_SIZE)
+        };
     }
 
     if zeroed == crate::types::Zeroed::No {
         // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
         // writable, so its allocation tag may be initialized.
         unsafe {
-            crate::types::BlockTag::write_aligned_to(
-                crate::types::BlockPtr::new_unchecked(block),
-            )
+            crate::types::BlockTag::write_aligned_to(crate::types::BlockPtr::new_unchecked(block))
         };
         // SAFETY: the page remains live with initialized huge-page metadata.
         if unsafe { mi_block_debug_fills(page) } {
@@ -240,9 +246,7 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
         // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
         // writable, so its allocation tag may be initialized.
         unsafe {
-            crate::types::BlockTag::write_aligned_to(
-                crate::types::BlockPtr::new_unchecked(block),
-            )
+            crate::types::BlockTag::write_aligned_to(crate::types::BlockPtr::new_unchecked(block))
         };
         // SAFETY: the zero-state metadata proves the exclusively owned usable
         // block range is initialized.
@@ -281,12 +285,10 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
                     block_ptr,
                     keys,
                 ),
-                crate::types::PaddingDelta::for_usable(delta, usable_size).unwrap_or_else(
-                    || {
-                        crate::internal::mi_assert_internal!(false);
-                        crate::types::PaddingDelta::new_unchecked(delta as u32)
-                    },
-                ),
+                crate::types::PaddingDelta::for_usable(delta, usable_size).unwrap_or_else(|| {
+                    crate::internal::mi_assert_internal!(false);
+                    crate::types::PaddingDelta::new_unchecked(delta as u32)
+                }),
             ));
         }
         if MI_PADDING_CHECK
@@ -304,7 +306,10 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
     }
 
     // SAFETY: `allocated` came from a non-null popped free-list block.
-    AllocatedBlock::new(unsafe { ptr::NonNull::new_unchecked(block.cast::<u8>()) }, bsize)
+    AllocatedBlock::new(
+        unsafe { ptr::NonNull::new_unchecked(block.cast::<u8>()) },
+        bsize,
+    )
 }
 
 /// # Safety
@@ -577,8 +582,7 @@ pub(crate) unsafe fn try_alloc_local_fast(
     let theap = unsafe { crate::allocator::init::_mi_theap_default() };
     let theap_ptr = ThreadHeapPtr::new(theap)?;
     // SAFETY: `0 < effective <= MI_SMALL_SIZE_MAX`, so adding padding is non-zero and cannot overflow.
-    let padded_lookup =
-        unsafe { crate::types::RequestedSize::new(effective).padded_unchecked() };
+    let padded_lookup = unsafe { crate::types::RequestedSize::new(effective).padded_unchecked() };
     // SAFETY: `theap_ptr` is either an initialized local thread heap or a static
     // empty sentinel whose `pages_free_direct` entries are only read here.
     let local_theap = unsafe { ThreadHeapLocal::new_unchecked(theap_ptr) };

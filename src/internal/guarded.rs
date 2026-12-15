@@ -32,7 +32,11 @@ impl GuardedSampler {
     ) -> Self {
         Self {
             size_min,
-            size_max: if size_max < size_min { size_min } else { size_max },
+            size_max: if size_max < size_min {
+                size_min
+            } else {
+                size_max
+            },
             sample_rate,
             sample_count,
         }

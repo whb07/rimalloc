@@ -6,8 +6,7 @@ mod storage;
 #[cfg(mi_os_process)]
 pub(crate) use diagnostics::_mi_fputs;
 pub(crate) use diagnostics::{
-    _mi_error_message_fmt, _mi_verbose_message, _mi_warning_message_fmt, assert_fail,
-    options_print,
+    _mi_error_message_fmt, _mi_verbose_message, _mi_warning_message_fmt, assert_fail, options_print,
 };
 pub(crate) use storage::{
     option_disable, option_enable, option_get, option_get_clamp, option_get_size,

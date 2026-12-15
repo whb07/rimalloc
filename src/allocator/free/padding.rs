@@ -8,8 +8,7 @@ use crate::allocator::page::{mi_page_is_huge, mi_page_usable_block_size};
 use crate::allocator::tracking::{mi_track_mem_defined, mi_track_mem_noaccess};
 use crate::types::freelist_wrappers::mi_page_keys;
 use crate::types::{
-    Block, DiagnosticError, MI_DEBUG_PADDING, MI_MAX_ALIGN_SIZE, MI_PADDING, MI_PADDING_CHECK,
-    Page,
+    Block, DiagnosticError, MI_DEBUG_PADDING, MI_MAX_ALIGN_SIZE, MI_PADDING, MI_PADDING_CHECK, Page,
 };
 
 /// Validated padding metadata decoded from an allocated block's trailer.
@@ -40,10 +39,7 @@ pub(super) unsafe fn mi_page_decode_padding(
         let usable_size = mi_page_usable_block_size(page);
         let padding = crate::types::PaddingPtr::from_block_usable(block_ptr, usable_size);
         let padding_ptr = padding.as_ptr();
-        mi_track_mem_defined(
-            padding_ptr.cast::<c_void>(),
-            crate::types::PaddingPtr::SIZE,
-        );
+        mi_track_mem_defined(padding_ptr.cast::<c_void>(), crate::types::PaddingPtr::SIZE);
         let metadata = padding.read();
         let delta = metadata.delta().get() as usize;
         let canary = metadata.canary().get();
@@ -51,10 +47,7 @@ pub(super) unsafe fn mi_page_decode_padding(
         let canary_ok =
             crate::types::PaddingCanary::from_page_block_keys(page_ptr, block_ptr, keys).get()
                 == canary;
-        mi_track_mem_noaccess(
-            padding_ptr.cast::<c_void>(),
-            crate::types::PaddingPtr::SIZE,
-        );
+        mi_track_mem_noaccess(padding_ptr.cast::<c_void>(), crate::types::PaddingPtr::SIZE);
         (usable_size.get(), delta, canary_ok)
     };
     if canary_ok && delta <= block_size {
@@ -72,11 +65,7 @@ pub(super) unsafe fn mi_page_decode_padding(
 /// When padding is enabled, `page` must identify live initialized page metadata
 /// and `block` must be the aligned start of a live allocated block owned by that
 /// page.
-pub(crate) unsafe fn _mi_padding_shrink(
-    page: *const Page,
-    block: *const Block,
-    min_size: usize,
-) {
+pub(crate) unsafe fn _mi_padding_shrink(page: *const Page, block: *const Block, min_size: usize) {
     if !MI_PADDING {
         return;
     }
@@ -107,24 +96,15 @@ pub(crate) unsafe fn _mi_padding_shrink(
             crate::types::UsableSize::new(bsize),
         );
         let padding_ptr = padding.as_ptr();
-        mi_track_mem_defined(
-            padding_ptr.cast::<c_void>(),
-            crate::types::PaddingPtr::SIZE,
-        );
+        mi_track_mem_defined(padding_ptr.cast::<c_void>(), crate::types::PaddingPtr::SIZE);
         padding.write_delta(
-            crate::types::PaddingDelta::for_usable(
-                new_delta,
-                crate::types::UsableSize::new(bsize),
-            )
-            .unwrap_or_else(|| {
-                crate::internal::mi_assert_internal!(false);
-                crate::types::PaddingDelta::new_unchecked(new_delta as u32)
-            }),
+            crate::types::PaddingDelta::for_usable(new_delta, crate::types::UsableSize::new(bsize))
+                .unwrap_or_else(|| {
+                    crate::internal::mi_assert_internal!(false);
+                    crate::types::PaddingDelta::new_unchecked(new_delta as u32)
+                }),
         );
-        mi_track_mem_noaccess(
-            padding_ptr.cast::<c_void>(),
-            crate::types::PaddingPtr::SIZE,
-        );
+        mi_track_mem_noaccess(padding_ptr.cast::<c_void>(), crate::types::PaddingPtr::SIZE);
     }
 }
 
@@ -132,10 +112,7 @@ pub(crate) unsafe fn _mi_padding_shrink(
 ///
 /// `page` must be a live initialized page and `block` must be a live allocated
 /// block owned by that page.
-unsafe fn mi_verify_padding(
-    page: *const Page,
-    block: *const Block,
-) -> Result<(), PaddingFailure> {
+unsafe fn mi_verify_padding(page: *const Page, block: *const Block) -> Result<(), PaddingFailure> {
     let DecodedPadding {
         block_size: bsize,
         delta,

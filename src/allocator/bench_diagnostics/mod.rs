@@ -10,13 +10,13 @@ mod fixture;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use ffi::mi_bench_diagnostics_reset;
 #[cfg(feature = "bench")]
 pub use ffi::{
     mi_bench_page_batch_fixture_destroy, mi_bench_page_batch_fixture_new,
     mi_bench_page_batch_fixture_prepare, mi_bench_page_batch_fixture_run,
 };
-#[cfg(test)]
-pub(crate) use ffi::mi_bench_diagnostics_reset;
 
 macro_rules! counters {
     ($($variant:ident => $name:literal $(=> $fn_name:ident)?,)*) => {
@@ -250,18 +250,14 @@ pub(crate) fn remote_list_scanned(blocks: usize) {
 pub(crate) fn remote_validation_failure(error: crate::types::BatchValidationError) {
     inc(
         match error {
-            crate::types::BatchValidationError::TooLong { .. } => {
-                Counter::RemoteValidationTooLong
-            }
+            crate::types::BatchValidationError::TooLong { .. } => Counter::RemoteValidationTooLong,
             crate::types::BatchValidationError::ExceedsUsed { .. } => {
                 Counter::RemoteValidationExceedsUsed
             }
             crate::types::BatchValidationError::DifferentPage => {
                 Counter::RemoteValidationDifferentPage
             }
-            crate::types::BatchValidationError::InvalidLink => {
-                Counter::RemoteValidationInvalidLink
-            }
+            crate::types::BatchValidationError::InvalidLink => Counter::RemoteValidationInvalidLink,
         },
         1,
     );

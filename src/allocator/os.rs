@@ -26,7 +26,6 @@ use crate::types::{
 
 use geometry::{OsAlignment, OsCommitChargeMode, OsFreeBackingRange, OsPageRange};
 
-
 static MI_NUMA_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// A successful primitive OS allocation result.
@@ -232,8 +231,8 @@ pub(crate) fn _mi_os_init() {
 #[inline(never)]
 unsafe fn _mi_os_get_aligned_hint(try_alignment: usize, size: usize) -> *mut c_void {
     use crate::allocator::init::_mi_theap_default;
-    use crate::types::{MI_GIB, MI_INTPTR_SIZE};
     use crate::allocator::thread_heap::mi_theap_is_initialized;
+    use crate::types::{MI_GIB, MI_INTPTR_SIZE};
 
     const MI_HINT_ALIGN: usize = 4usize << 20;
     const MI_HINT_BASE: usize = 2usize << 40;
@@ -302,10 +301,7 @@ pub(crate) fn _mi_os_secure_guard_page_size() -> usize {
 /// keep the range and argument valid for any later use retained by the callback,
 /// and the callback must not unwind.
 #[inline(never)]
-pub(crate) unsafe fn _mi_os_secure_guard_page_set_at(
-    addr: *mut c_void,
-    memid: MemId,
-) -> bool {
+pub(crate) unsafe fn _mi_os_secure_guard_page_set_at(addr: *mut c_void, memid: MemId) -> bool {
     if addr.is_null() {
         return true;
     }
@@ -323,10 +319,7 @@ pub(crate) unsafe fn _mi_os_secure_guard_page_set_at(
 /// commits, and be valid for the synchronous decommit request. The managed-arena
 /// lifecycle must cover any later retained use, and the callback must not unwind.
 #[inline(never)]
-pub(crate) unsafe fn _mi_os_secure_guard_page_set_before(
-    addr: *mut c_void,
-    memid: MemId,
-) -> bool {
+pub(crate) unsafe fn _mi_os_secure_guard_page_set_before(addr: *mut c_void, memid: MemId) -> bool {
     // SAFETY: the caller keeps the preceding guard range and OS page size valid.
     unsafe {
         _mi_os_secure_guard_page_set_at(
@@ -505,7 +498,8 @@ unsafe fn _mi_os_reset(addr: *mut c_void, size: usize) -> bool {
 pub(crate) unsafe fn _mi_os_reuse(addr: *mut c_void, size: usize) {
     // SAFETY: the caller keeps initialized page configuration stable while the
     // contained reuse geometry is derived.
-    let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), _mi_os_page_size_typed())
+    let Some(range) =
+        OsPageRange::contained(addr, ReservedBytes::new(size), _mi_os_page_size_typed())
     else {
         return;
     };
@@ -565,7 +559,8 @@ pub(crate) unsafe fn _mi_os_purge(p: *mut c_void, size: usize) -> bool {
 unsafe fn mi_os_protectx(addr: *mut c_void, size: usize, protect: bool) -> bool {
     // SAFETY: the caller keeps initialized page configuration stable while the
     // contained protection geometry is derived.
-    let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), _mi_os_page_size_typed())
+    let Some(range) =
+        OsPageRange::contained(addr, ReservedBytes::new(size), _mi_os_page_size_typed())
     else {
         return false;
     };
@@ -856,8 +851,7 @@ pub(crate) unsafe fn _mi_os_alloc_aligned(
     let os_page_size = unsafe { crate::types::OsPageSize::new_unchecked(cfg.page_size) };
     let alignment = OsAlignment::normalized(alignment, os_page_size)?;
 
-    let try_direct_alloc =
-        alignment.get() <= cfg.alloc_granularity || alignment.get() <= size / 4;
+    let try_direct_alloc = alignment.get() <= cfg.alloc_granularity || alignment.get() <= size / 4;
 
     let mut os_is_large = false;
     let mut os_is_zero = false;
@@ -1106,7 +1100,9 @@ pub(crate) unsafe fn _mi_os_alloc_aligned_at_offset(
     let extra = alignment
         .align_up(offset)
         .and_then(|aligned| aligned.checked_sub(offset))?;
-    let oversize = size.checked_add(extra).filter(|total| *total < usize::MAX)?;
+    let oversize = size
+        .checked_add(extra)
+        .filter(|total| *total < usize::MAX)?;
     let _ = allow_large;
     // Do not request pinned large OS pages when `offset > 0`: a sub-hugepage
     // leading `extra` prefix cannot be partially decommitted from a pinned mapping.

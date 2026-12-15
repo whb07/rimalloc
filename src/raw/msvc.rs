@@ -116,11 +116,7 @@ pub unsafe extern "C" fn _recalloc_base(
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn _recalloc(
-    block: *mut c_void,
-    count: usize,
-    size: usize,
-) -> *mut c_void {
+pub unsafe extern "C" fn _recalloc(block: *mut c_void, count: usize, size: usize) -> *mut c_void {
     finish_alloc(unsafe { crate::allocator::alloc::mi_recalloc(block, count, size) })
 }
 

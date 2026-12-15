@@ -20,7 +20,8 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at(
     offset: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
-    let (layout, alignment, offset) = aligned_layout_or_report(size, alignment, offset, zero).ok()?;
+    let (layout, alignment, offset) =
+        aligned_layout_or_report(size, alignment, offset, zero).ok()?;
     let theap = unsafe { raw_theap_to_local_opt(theap) };
     unsafe { mi_theap_malloc_zero_aligned_at_req(theap, layout, alignment, offset) }
 }

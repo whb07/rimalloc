@@ -154,6 +154,23 @@ macro_rules! supported_target {
     };
 }
 
+// rustfmt does not look inside the `supported_target!` invocation below, so
+// `cargo fmt` would never reach the module tree. These declarations show it to
+// rustfmt, which follows `mod` items without evaluating `cfg`; `cfg(any())` is
+// never true, so they compile to nothing and the real ones stay in the macro.
+#[cfg(any())]
+mod allocator;
+#[cfg(any())]
+mod internal;
+#[cfg(any())]
+mod pal;
+#[cfg(any())]
+mod raw;
+#[cfg(any())]
+mod safe;
+#[cfg(any())]
+mod types;
+
 supported_target! {
 
 /// What the crate that builds the C artifact needs from the allocator to

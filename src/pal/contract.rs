@@ -9,7 +9,7 @@ use core::fmt;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
-use crate::types::{ThreadId, ThreadHeap};
+use crate::types::{ThreadHeap, ThreadId};
 
 /// Process-level timing and memory counters filled by the platform backend.
 #[cfg(mi_os_process)]
@@ -374,12 +374,7 @@ pub(crate) trait Services {
         0
     }
 
-    #[cfg(any(
-        test,
-        mi_export_libc_aliases,
-        mi_osx_interpose,
-        mi_export_msvc_aliases
-    ))]
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
     fn set_errno(_err: c_int) {}
 
     /// Registers the allocator's `fork` handlers.

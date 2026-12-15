@@ -5,13 +5,14 @@ use core::mem::size_of;
 use core::ptr;
 
 use crate::allocator::arena::MI_ARENA_SLICE_ALIGN;
+use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_wsize_from_size, MI_GUARDED};
+use crate::types::{
+    Block, HeapMeta, MI_LARGE_MAX_OBJ_SIZE, MI_PAGES_DIRECT, Page, PageQueue, ThreadHeap,
+};
 use crate::types::{
     BlockSize, BlockTag, DirectBin, PaddedSize, PageFlags, PageOwnerId, PagePtr, PageQueuePtr,
     PageThreadId, UsableSize,
 };
-use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_wsize_from_size, MI_GUARDED};
-use crate::types::{
-    MI_LARGE_MAX_OBJ_SIZE, MI_PAGES_DIRECT, Block, HeapMeta, PageQueue, Page, ThreadHeap, };
 
 #[inline(always)]
 pub(crate) fn mi_direct_bin_from_size(size: usize) -> DirectBin {
@@ -35,7 +36,12 @@ pub(crate) const fn mi_page_info_size() -> usize {
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
 pub(crate) unsafe fn mi_page_xthread_id(page: *const Page) -> usize {
-    unsafe { PagePtr::new_unchecked(page.cast_mut()).thread_id_cell().load().raw() }
+    unsafe {
+        PagePtr::new_unchecked(page.cast_mut())
+            .thread_id_cell()
+            .load()
+            .raw()
+    }
 }
 
 /// # Safety
@@ -273,7 +279,8 @@ pub(crate) unsafe fn mi_page_queue(
     unsafe {
         let size = block_size.get();
         let pq = ptr::addr_of!(
-            (*(theap as *mut ThreadHeap)).pages[super::mi_bin_from_block_size(block_size).as_usize()]
+            (*(theap as *mut ThreadHeap)).pages
+                [super::mi_bin_from_block_size(block_size).as_usize()]
         )
         .cast_mut();
         if size <= MI_LARGE_MAX_OBJ_SIZE {

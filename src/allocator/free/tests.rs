@@ -2,8 +2,8 @@ use super::*;
 use crate::allocator::init::_mi_thread_id;
 use crate::types::{
     AvailableFreeList, Block, BlockPtr, FreePathKind, FreeRouteSnapshot, LocalFreeList, Page,
-    PageFlags, PageOwnerId, PagePtr, PageThreadId, PointerLocation, PointerLookup,
-    ThreadFreeOwner, ThreadFreeWord, ThreadId, UserPtr,
+    PageFlags, PageOwnerId, PagePtr, PageThreadId, PointerLocation, PointerLookup, ThreadFreeOwner,
+    ThreadFreeWord, ThreadId, UserPtr,
 };
 use core::{mem::MaybeUninit, ptr};
 
@@ -179,7 +179,10 @@ fn free_validation_covers_guarded_pointer_lookup() {
             .prepare_free()
             .expect("guarded pointer prepares free witness");
 
-        assert_eq!(validated.block().block().as_ptr(), fixture.block(0).as_ptr());
+        assert_eq!(
+            validated.block().block().as_ptr(),
+            fixture.block(0).as_ptr()
+        );
         assert_eq!(validated.block().was_guarded(), WasGuarded::Yes);
         assert!(crate::types::BlockTag::is_guarded_raw(
             fixture.block(0).as_ptr()
@@ -217,11 +220,9 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     let remote_owner = PageOwnerId::Thread(ThreadId::new(remote_raw).expect("valid remote id"));
     let mut remote = FreeFixture::new(remote_owner, PageFlags::new(0).unwrap());
     unsafe {
-        let validated = mi_prepare_validated_free(mi_validate_block_from_ptr(
-            remote.page(),
-            remote.user(0),
-        ))
-        .expect("remote free validates");
+        let validated =
+            mi_prepare_validated_free(mi_validate_block_from_ptr(remote.page(), remote.user(0)))
+                .expect("remote free validates");
         assert_eq!(validated.block().block().as_ptr(), remote.block(0).as_ptr());
         assert!(matches!(
             Page::thread_id_cell(remote.page().as_ptr())

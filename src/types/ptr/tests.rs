@@ -131,10 +131,7 @@ fn page_block_layout_bounds_block_indexes_and_addresses() {
         .expect("complete four-block range is valid");
 
     assert_eq!(layout.area().byte_len(), core::mem::size_of_val(&blocks));
-    assert_eq!(
-        range.first().as_ptr(),
-        blocks.as_mut_ptr().cast::<Block>()
-    );
+    assert_eq!(range.first().as_ptr(), blocks.as_mut_ptr().cast::<Block>());
     assert_eq!(
         range.last().as_ptr(),
         blocks.as_mut_ptr().wrapping_add(3).cast::<Block>()

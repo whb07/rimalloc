@@ -6,25 +6,23 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::Ordering;
 
+use crate::allocator::alloc::mi_heap_zalloc;
 use crate::allocator::arena::_mi_heap_destroy_pages;
-use crate::allocator::init::{
-    _mi_theap_cached_set, _mi_theap_default_safe, mi_heap_main,
-};
+use crate::allocator::free::mi_free;
+use crate::allocator::init::_mi_is_heap_main;
+use crate::allocator::init::{_mi_theap_cached_set, _mi_theap_default_safe, mi_heap_main};
 use crate::allocator::options::{_mi_error_message_fmt, _mi_warning_message_fmt};
 use crate::allocator::page_map::_mi_safe_ptr_page_registered;
-use crate::allocator::thread_heap::{DetachLockPolicy, _mi_theap_create, _mi_theap_free};
+use crate::allocator::thread_heap::{_mi_theap_create, _mi_theap_free, DetachLockPolicy};
 use crate::allocator::threadlocal::{
-    _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get,
-    _mi_thread_local_reserve, _mi_thread_local_set,
+    _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get, _mi_thread_local_reserve,
+    _mi_thread_local_set,
 };
 use crate::internal::atomic::AllocLock;
+use crate::pal;
 #[cfg(mi_os_process)]
 use crate::types::MainHeap;
 use crate::types::{DiagnosticError, HeapPtr, OwnedHeap, SubprocPtr};
-use crate::allocator::init::_mi_is_heap_main;
-use crate::allocator::alloc::mi_heap_zalloc;
-use crate::allocator::free::mi_free;
-use crate::pal;
 use crate::types::{HeapMeta, ThreadHeap};
 
 /// # Safety
@@ -372,9 +370,9 @@ pub(crate) unsafe fn _mi_heap_theap_get_peek(heap: *const HeapMeta) -> *mut Thre
         if heap.is_null() || _mi_is_heap_main(heap) {
             crate::allocator::init::_mi_theap_main_safe()
         } else {
-            (*heap)
-                .theap
-                .map_or(ptr::null_mut(), |key| _mi_thread_local_get(key).cast::<ThreadHeap>())
+            (*heap).theap.map_or(ptr::null_mut(), |key| {
+                _mi_thread_local_get(key).cast::<ThreadHeap>()
+            })
         }
     }
 }
@@ -441,9 +439,10 @@ mod regression_tests {
                     mi_thread_init();
                 }
                 let blocks = SIZES.map(|size| (tagged(size, round), size));
-                let grown = unsafe { realloc_with_usable(tagged(24, 0x77).cast(), 64 << 10, false, false) }
-                    .expect("realloc should succeed")
-                    .as_ptr();
+                let grown =
+                    unsafe { realloc_with_usable(tagged(24, 0x77).cast(), 64 << 10, false, false) }
+                        .expect("realloc should succeed")
+                        .as_ptr();
                 release(grown, 24, 0x77);
 
                 let workers: Vec<_> = blocks

@@ -200,7 +200,9 @@ impl BlockSize {
     #[inline(always)]
     pub(crate) fn usable(self) -> UsableSize {
         crate::internal::mi_debug_assert!(
-            self.get().checked_sub(crate::types::MI_PADDING_SIZE).is_some(),
+            self.get()
+                .checked_sub(crate::types::MI_PADDING_SIZE)
+                .is_some(),
             "Block size must be at least as large as padding size"
         );
         UsableSize(self.get().wrapping_sub(crate::types::MI_PADDING_SIZE))

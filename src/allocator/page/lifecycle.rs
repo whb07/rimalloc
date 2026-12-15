@@ -1,20 +1,19 @@
 use crate::allocator::options::_mi_error_message_fmt;
+use crate::types::Page;
+use crate::types::freelist_wrappers::mi_block_next;
 use crate::types::{
     BatchValidationError, DetachedRemoteList, DiagnosticError, LocalFreeList, LocalPage,
     OwnedAbandonedPage, PageFreeListOwner, PagePtr, PublishedRemoteHead,
 };
-use crate::types::freelist_wrappers::mi_block_next;
-use crate::types::Page;
 
+#[cfg(test)]
+use crate::types::Block;
 #[cfg(test)]
 use crate::types::BlockPtr;
 #[cfg(test)]
 use crate::types::freelist_wrappers::mi_block_set_next;
 #[cfg(test)]
-use crate::types::Block;
-#[cfg(test)]
 use core::ptr;
-
 
 /// Returns `None` when the page is fully committed up front, or `Some(bytes)`
 /// when lazy incremental commit has committed `bytes` so far.
@@ -22,9 +21,7 @@ use core::ptr;
 /// # Safety
 /// `page` must point to valid page metadata.
 #[inline(always)]
-pub(crate) unsafe fn mi_page_slice_committed(
-    page: *const Page,
-) -> Option<core::num::NonZeroUsize> {
+pub(crate) unsafe fn mi_page_slice_committed(page: *const Page) -> Option<core::num::NonZeroUsize> {
     core::num::NonZeroUsize::new(unsafe { (*page).slice_committed })
 }
 
@@ -46,9 +43,7 @@ pub(crate) unsafe fn mi_page_set_slice_committed(
 /// # Safety
 /// `page` must point to valid page metadata.
 #[inline(always)]
-pub(crate) unsafe fn mi_page_retire_expire(
-    page: *const Page,
-) -> Option<core::num::NonZeroU8> {
+pub(crate) unsafe fn mi_page_retire_expire(page: *const Page) -> Option<core::num::NonZeroU8> {
     core::num::NonZeroU8::new(unsafe { (*page).retire_expire })
 }
 

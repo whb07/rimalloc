@@ -147,7 +147,8 @@ fn page_map_location_handles_submap_rollover_and_domain_end() {
     assert_eq!(rollover.index().get(), 1);
     assert_eq!(rollover.sub_index().get(), 0);
 
-    let total_slices = crate::allocator::page_map::MI_PAGE_MAP_COUNT * crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT;
+    let total_slices = crate::allocator::page_map::MI_PAGE_MAP_COUNT
+        * crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT;
     let max_valid = PageMapLocation::from_ptr(core::ptr::without_provenance(
         (total_slices - 1) << slice_shift,
     ))
@@ -166,7 +167,6 @@ fn page_map_location_handles_submap_rollover_and_domain_end() {
     );
     assert!(PageMapLocation::from_ptr(core::ptr::without_provenance(usize::MAX)).is_none());
 }
-
 
 /// A map based in the higher half covers exactly its span: canonical kernel
 /// addresses index from zero, and the null pointer, user addresses and

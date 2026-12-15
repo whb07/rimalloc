@@ -201,11 +201,7 @@ impl QueuedPage<NormalQueue> {
     /// adjacent links, queue metadata, and in-full flag transition.
     pub(crate) unsafe fn into_full(self, to: FullPageQueue) -> crate::types::FullPage {
         unsafe {
-            crate::allocator::page::mi_page_queue_enqueue_from_raw(
-                to.ptr(),
-                self.queue,
-                self.page,
-            );
+            crate::allocator::page::mi_page_queue_enqueue_from_raw(to.ptr(), self.queue, self.page);
             crate::allocator::page::mi_page_set_in_full(self.page.as_ptr(), true);
             crate::types::FullPage::new_unchecked(self.page)
         }
@@ -222,10 +218,7 @@ impl QueuedPage<FullQueue> {
     /// teardown while the returned capability is used. Protocol atomic remote-free publication is
     /// permitted.
     #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(
-        page: crate::types::FullPage,
-        queue: FullPageQueue,
-    ) -> Self {
+    pub(crate) unsafe fn new_unchecked(page: crate::types::FullPage, queue: FullPageQueue) -> Self {
         Self {
             page: page.page(),
             queue: queue.ptr(),
@@ -264,11 +257,7 @@ impl QueuedPage<FullQueue> {
     /// own the move, adjacent links, queue metadata, and in-full flag transition.
     pub(crate) unsafe fn unfull(self, to: NormalPageQueue) -> crate::types::ActivePage {
         unsafe {
-            crate::allocator::page::mi_page_queue_enqueue_from_raw(
-                to.ptr(),
-                self.queue,
-                self.page,
-            );
+            crate::allocator::page::mi_page_queue_enqueue_from_raw(to.ptr(), self.queue, self.page);
             crate::allocator::page::mi_page_set_in_full(self.page.as_ptr(), false);
             crate::types::ActivePage::new_unchecked(self.page)
         }

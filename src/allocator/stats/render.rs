@@ -4,7 +4,9 @@ use core::{fmt, str};
 
 use crate::allocator::options::_mi_fputs;
 use crate::allocator::os::_mi_os_numa_node_count;
-use crate::allocator::page::{MI_LARGE_MAX_OBJ_SIZE, MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE};
+use crate::allocator::page::{
+    MI_LARGE_MAX_OBJ_SIZE, MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE,
+};
 use crate::internal::stack_str::StackStr;
 
 use super::counters::{stats_bin_iter, stats_get_bin_size_typed};
@@ -198,7 +200,9 @@ fn stat_average_print(count: i64, total: i64, msg: &str, out: &mut LineOut) {
     let avg_tens = if count == 0 { 0 } else { total * 10 / count };
     let avg_whole = avg_tens / 10;
     let avg_frac1 = avg_tens % 10;
-    out.print(format_args!("  {msg:<10}: {avg_whole:>5}.{avg_frac1} avg\n"));
+    out.print(format_args!(
+        "  {msg:<10}: {avg_whole:>5}.{avg_frac1} avg\n"
+    ));
 }
 
 fn print_header(name: &str, out: &mut LineOut) {
@@ -286,7 +290,13 @@ pub(super) fn stats_print(stats: &LocalStats) {
 
     if stats.pages.total != 0 {
         print_header("pages", out);
-        stat_print_ex(&stats.page_committed, "touched", StatUnit::Bytes, out, Some(""));
+        stat_print_ex(
+            &stats.page_committed,
+            "touched",
+            StatUnit::Bytes,
+            out,
+            Some(""),
+        );
         stat_print(&stats.pages, "pages", StatUnit::Count, out);
         stat_print(&stats.pages_abandoned, "abandoned", StatUnit::Count, out);
         stat_counter_print(&stats.pages_reclaim_on_alloc, "reclaima", out);
@@ -306,7 +316,13 @@ pub(super) fn stats_print(stats: &LocalStats) {
     if stats.arena_count.total > 0 {
         print_header("arenas", out);
         stat_print_ex(&stats.reserved, "reserved", StatUnit::Bytes, out, Some(""));
-        stat_print_ex(&stats.committed, "committed", StatUnit::Bytes, out, Some(""));
+        stat_print_ex(
+            &stats.committed,
+            "committed",
+            StatUnit::Bytes,
+            out,
+            Some(""),
+        );
         stat_counter_print_size(&stats.reset, "reset", out);
         stat_counter_print_size(&stats.purged, "purged", out);
         stat_counter_print(&stats.arena_count, "arenas", out);

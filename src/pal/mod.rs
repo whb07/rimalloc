@@ -6,16 +6,12 @@
 
 mod contract;
 
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
 use core::ffi::c_int;
 use core::ffi::{CStr, c_void};
 use core::ptr::NonNull;
 
+use crate::types::{ThreadHeap, ThreadId};
 use backend::Os;
 #[cfg(mi_os_process)]
 pub(crate) use contract::ProcessInfo;
@@ -23,7 +19,6 @@ pub(crate) use contract::{
     CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, Memory, OsAlloc, OsAllocRequest,
     OsError, OsMemConfig, PageAccess, RawLock, Services, ThreadSlot, Threads, Tls,
 };
-use crate::types::{ThreadId, ThreadHeap};
 
 /// Expands the items of the first arm whose predicate holds, like the unstable
 /// `core::cfg_select!`. Arms cannot overlap and the `_` arm catches the rest.
@@ -90,6 +85,26 @@ cfg_select! {
     }
 }
 
+// rustfmt does not look inside `cfg_select!`, so `cargo fmt` would skip every
+// backend and the files they include by `#[path]`. These declarations show
+// them to rustfmt, which follows `mod` items without evaluating `cfg`;
+// `cfg(any())` is never true, so they compile to nothing.
+#[cfg(any())]
+#[path = "backend/apple.rs"]
+mod fmt_apple;
+#[cfg(any())]
+#[path = "backend/freebsd.rs"]
+mod fmt_freebsd;
+#[cfg(any())]
+#[path = "backend/hooks.rs"]
+mod fmt_hooks;
+#[cfg(any())]
+#[path = "backend/linux.rs"]
+mod fmt_linux;
+#[cfg(any())]
+#[path = "backend/windows.rs"]
+mod fmt_windows;
+
 #[cfg(all(
     target_family = "unix",
     not(mi_pal = "hooks"),
@@ -139,17 +154,13 @@ cfg_select! {
     }
 }
 
-pub(crate) use arch::{cpu_init, memcpy_fast, memset_fast, static_addr, table_or_inline_element};
 #[cfg(mi_c_malloc_fast)]
 pub(crate) use arch::CPU_STOSB_MAX;
+pub(crate) use arch::{cpu_init, memcpy_fast, memset_fast, static_addr, table_or_inline_element};
 
 /// Highest virtual address bits of a user-space pointer: x86-64 canonical
 /// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).
-pub(crate) const MAX_VABITS: usize = if cfg!(target_arch = "x86_64") {
-    47
-} else {
-    48
-};
+pub(crate) const MAX_VABITS: usize = if cfg!(target_arch = "x86_64") { 47 } else { 48 };
 
 /// Defines a `static` with hidden visibility and a crate-private link name
 /// on ELF targets (Linux, FreeBSD) so `static_addr!` and the ELF TLS block
@@ -173,14 +184,9 @@ macro_rules! elf_hidden_static {
 }
 pub(crate) use elf_hidden_static;
 
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
-pub(crate) use backend::{EINVAL, ENOMEM};
 pub(crate) use backend::Lock;
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+pub(crate) use backend::{EINVAL, ENOMEM};
 
 /// RAII guard for short local IRQ-critical bitmap handoffs; zero-sized no-op
 /// on every hosted OS backend.
@@ -311,10 +317,7 @@ pub(crate) unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOut
 ///
 /// `start..start + size` must lie in a range [`alloc`] returned.
 #[inline(always)]
-pub(crate) unsafe fn decommit(
-    start: NonNull<u8>,
-    size: usize,
-) -> Result<DecommitOutcome, OsError> {
+pub(crate) unsafe fn decommit(start: NonNull<u8>, size: usize) -> Result<DecommitOutcome, OsError> {
     unsafe { <Os as Memory>::decommit(start, size) }
 }
 
@@ -489,12 +492,7 @@ pub(crate) fn get_errno() -> c_int {
 }
 
 /// Publishes `err` to the calling thread's `errno`, where there is one.
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
 #[inline(always)]
 pub(crate) fn set_errno(err: c_int) {
     <Os as Services>::set_errno(err);

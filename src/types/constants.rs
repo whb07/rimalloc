@@ -332,8 +332,7 @@ impl Page {
     pub(crate) unsafe fn capacity_count(this: *const Self) -> super::PageCapacity {
         let capacity = unsafe { core::ptr::read(core::ptr::addr_of!((*this).capacity)) };
         crate::internal::mi_assert_internal!(unsafe {
-            Self::used_count(this).get() <= capacity
-                && capacity <= Self::reserved_count(this).get()
+            Self::used_count(this).get() <= capacity && capacity <= Self::reserved_count(this).get()
         });
         // SAFETY: page metadata maintains `used <= capacity <= reserved`.
         unsafe { super::PageCapacity::new_unchecked(capacity) }

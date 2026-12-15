@@ -27,22 +27,16 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::internal::stack_str::StackStr;
-use crate::types::MI_MIB;
-use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
-    PageAccess,
-};
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
-use crate::types::{ThreadHeap};
+use crate::pal::contract::{
+    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+};
+use crate::types::MI_MIB;
+use crate::types::ThreadHeap;
 
 pub(crate) use lock::Lock;
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
 
@@ -361,10 +355,8 @@ impl contract::Services for Os {
         }
         let mut node: usize = 0;
         while node < 256 {
-            let path = StackStr::<64>::format(format_args!(
-                "/sys/devices/system/node/node{}\0",
-                node + 1
-            ));
+            let path =
+                StackStr::<64>::format(format_args!("/sys/devices/system/node/node{}\0", node + 1));
             // SAFETY: `path` holds a NUL-terminated ASCII path (<= 33 bytes).
             if unsafe { sys::access(path.as_bytes().as_ptr().cast::<c_char>(), sys::R_OK) } != 0 {
                 break;
@@ -384,12 +376,7 @@ impl contract::Services for Os {
         posix::last_errno()
     }
 
-    #[cfg(any(
-        test,
-        mi_export_libc_aliases,
-        mi_osx_interpose,
-        mi_export_msvc_aliases
-    ))]
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
     fn set_errno(err: c_int) {
         posix::set_errno(err);
     }

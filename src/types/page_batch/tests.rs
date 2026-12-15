@@ -15,9 +15,10 @@ impl SyntheticPage {
         unsafe {
             let page_storage: *mut Page =
                 crate::allocator::alloc::mi_zalloc(core::mem::size_of::<Page>()).cast();
-            let blocks: *mut Block =
-                crate::allocator::alloc::mi_zalloc(SYNTHETIC_CAPACITY * core::mem::size_of::<Block>())
-                    .cast();
+            let blocks: *mut Block = crate::allocator::alloc::mi_zalloc(
+                SYNTHETIC_CAPACITY * core::mem::size_of::<Block>(),
+            )
+            .cast();
             if page_storage.is_null() || blocks.is_null() {
                 crate::allocator::free::mi_free(blocks.cast());
                 crate::allocator::free::mi_free(page_storage.cast());
@@ -724,12 +725,10 @@ fn empty_available_transfer_preserves_secure_encoded_links() {
     let mut fixture = SyntheticPage::new(3);
     fixture.initialize();
     unsafe {
-        fixture
-            .page()
-            .set_keys(crate::types::PageKeys::from_raw([
-                0x9e37_79b9_7f4a_7c15,
-                0xd1b5_4a32_d192_ed03,
-            ]));
+        fixture.page().set_keys(crate::types::PageKeys::from_raw([
+            0x9e37_79b9_7f4a_7c15,
+            0xd1b5_4a32_d192_ed03,
+        ]));
         fixture.link(&[0, 1, 2]);
         fixture
             .page()

@@ -17,19 +17,9 @@ pub(crate) type DWORD = u32;
 pub(crate) type HANDLE = *mut c_void;
 
 // The C runtime's `errno` values, which the allocator reports errors with.
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
 pub(crate) const ENOMEM: c_int = 12;
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
 pub(crate) const EINVAL: c_int = 22;
 
 pub(crate) const ERROR_INVALID_PARAMETER: DWORD = 87;
@@ -224,12 +214,7 @@ unsafe extern "system" {
 
 unsafe extern "C" {
     /// UCRT thread-local `errno` slot.
-    #[cfg(any(
-        test,
-        mi_export_libc_aliases,
-        mi_osx_interpose,
-        mi_export_msvc_aliases
-    ))]
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
     pub(crate) fn _errno() -> *mut c_int;
     /// Registers a process-exit callback in the current module's CRT table.
     pub(crate) fn atexit(func: extern "C" fn()) -> c_int;

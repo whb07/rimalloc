@@ -38,9 +38,7 @@ pub(crate) fn mi_bin_from_padded(padded: crate::types::PaddedSize) -> crate::typ
 }
 
 #[inline(always)]
-pub(crate) fn mi_bin_from_block_size(
-    block_size: crate::types::BlockSize,
-) -> crate::types::Bin {
+pub(crate) fn mi_bin_from_block_size(block_size: crate::types::BlockSize) -> crate::types::Bin {
     mi_bin_from_raw_size(block_size.get())
 }
 
@@ -132,9 +130,9 @@ pub(crate) unsafe fn _mi_page_stats_bin(page: *const Page) -> usize {
         let bin = if mi_page_is_huge(page) {
             MI_BIN_HUGE
         } else {
-            mi_bin_from_block_size(crate::types::BlockSize::new_unchecked(
-                mi_page_block_size(page),
-            ))
+            mi_bin_from_block_size(crate::types::BlockSize::new_unchecked(mi_page_block_size(
+                page,
+            )))
             .as_usize()
         };
         crate::internal::mi_assert_internal!(bin <= MI_BIN_HUGE);

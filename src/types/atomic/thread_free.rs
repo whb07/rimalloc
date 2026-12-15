@@ -8,11 +8,11 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use super::BlockPtr;
+use crate::types::Block;
 use crate::types::{
     BatchValidationError, OwnedAbandonedPage, PageFreeListOwner, RemoteFreeBatch, ThreadFreeOwner,
     ThreadFreeWord,
 };
-use crate::types::Block;
 
 #[must_use = "remote push outcomes must be consumed to preserve publication ownership"]
 pub(crate) enum RemotePushResult {
@@ -134,11 +134,7 @@ impl AtomicThreadFree {
         self.0.store(word.raw(), Ordering::Relaxed);
     }
 
-    pub(crate) fn try_push(
-        &self,
-        expected: ThreadFreeWord,
-        block: BlockPtr,
-    ) -> RemotePushResult {
+    pub(crate) fn try_push(&self, expected: ThreadFreeWord, block: BlockPtr) -> RemotePushResult {
         let new_tf = ThreadFreeWord::from_parts(Some(block), ThreadFreeOwner::Owned);
         match self.0.compare_exchange_weak(
             expected.raw(),

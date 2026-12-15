@@ -1,7 +1,5 @@
 use crate::allocator::page::{MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE};
-use crate::types::{
-    BlockSize, PageCapacity, PageReclaimLimit, ReservedBlockCount, UsedBlockCount,
-};
+use crate::types::{BlockSize, PageCapacity, PageReclaimLimit, ReservedBlockCount, UsedBlockCount};
 
 use super::CompatPolicy;
 use super::compat::MIN_EXTEND;
@@ -67,7 +65,10 @@ fn page_extension_respects_bounds_and_remaining_capacity() {
         )
         .expect("nonzero extension")
         .get();
-        assert_eq!(actual, expected, "bsize={bsize} cap={cap} reserved={reserved}");
+        assert_eq!(
+            actual, expected,
+            "bsize={bsize} cap={cap} reserved={reserved}"
+        );
     }
 }
 

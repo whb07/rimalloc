@@ -124,7 +124,12 @@ fn concurrent_remote_pushes_keep_both_nodes_reachable() {
         assert!(final_word.is_owned());
 
         let mut seen = [false; 2];
-        mark_reachable(head_bits(final_word.raw_addr()), &next_a, &next_b, &mut seen);
+        mark_reachable(
+            head_bits(final_word.raw_addr()),
+            &next_a,
+            &next_b,
+            &mut seen,
+        );
         assert_eq!(seen, [true, true]);
     });
 }
@@ -163,7 +168,12 @@ fn collect_racing_with_push_does_not_drop_nodes() {
             &next_b,
             &mut seen,
         );
-        mark_reachable(head_bits(final_word.raw_addr()), &next_a, &next_b, &mut seen);
+        mark_reachable(
+            head_bits(final_word.raw_addr()),
+            &next_a,
+            &next_b,
+            &mut seen,
+        );
         assert_eq!(seen, [true, true]);
     });
 }
@@ -305,7 +315,12 @@ fn release_ownership_racing_with_push_preserves_heads() {
 
         let final_word = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire));
         let mut seen = [false; 2];
-        mark_reachable(head_bits(final_word.raw_addr()), &next_a, &next_b, &mut seen);
+        mark_reachable(
+            head_bits(final_word.raw_addr()),
+            &next_a,
+            &next_b,
+            &mut seen,
+        );
         assert_eq!(seen, [true, true]);
     });
 }

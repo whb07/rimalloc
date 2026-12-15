@@ -17,7 +17,7 @@ use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
     CommitMode, CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess,
 };
-use crate::types::{ThreadHeap};
+use crate::types::ThreadHeap;
 
 /// Saves and restores the calling thread's `errno` on drop.
 pub(crate) struct PreserveErrno(c_int);
@@ -101,11 +101,7 @@ pub(crate) unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError>
 ///
 /// `addr..addr + size` must be a range the backend mapped.
 #[inline]
-pub(crate) unsafe fn madvise(
-    addr: NonNull<u8>,
-    size: usize,
-    advice: c_int,
-) -> Result<(), OsError> {
+pub(crate) unsafe fn madvise(addr: NonNull<u8>, size: usize, advice: c_int) -> Result<(), OsError> {
     os_result(|| unsafe { sys::madvise(addr.as_ptr().cast::<c_void>(), size, advice) })
 }
 
@@ -113,11 +109,7 @@ pub(crate) unsafe fn madvise(
 ///
 /// `addr..addr + size` must be a range the backend mapped.
 #[inline]
-pub(crate) unsafe fn mprotect(
-    addr: NonNull<u8>,
-    size: usize,
-    prot: c_int,
-) -> Result<(), OsError> {
+pub(crate) unsafe fn mprotect(addr: NonNull<u8>, size: usize, prot: c_int) -> Result<(), OsError> {
     os_result(|| unsafe { sys::mprotect(addr.as_ptr().cast::<c_void>(), size, prot) })
 }
 
@@ -279,7 +271,10 @@ pub(crate) fn process_info_rusage(pinfo: &mut ProcessInfo) -> Option<sys::rusage
 
 /// Fills `pinfo` from `getrusage` on platforms (Linux, FreeBSD) whose
 /// `ru_maxrss` is reported in KiB.
-#[cfg(all(not(miri), any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+#[cfg(all(
+    not(miri),
+    any(target_os = "linux", target_os = "android", target_os = "freebsd")
+))]
 #[inline]
 pub(crate) fn process_info_kib(pinfo: &mut ProcessInfo) {
     if let Some(usage) = process_info_rusage(pinfo) {

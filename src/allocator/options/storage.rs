@@ -123,7 +123,11 @@ const OPTION_SPECS: [OptionSpec; OptionId::COUNT] = [
     OptionSpec::raw(OptionId::MaxErrors, 32, "max_errors"),
     OptionSpec::raw(OptionId::MaxWarnings, 32, "max_warnings"),
     OptionSpec::raw(OptionId::DestroyOnExit, 0, "destroy_on_exit"),
-    OptionSpec::kib(OptionId::ArenaReserve, DEFAULT_ARENA_RESERVE, "arena_reserve"),
+    OptionSpec::kib(
+        OptionId::ArenaReserve,
+        DEFAULT_ARENA_RESERVE,
+        "arena_reserve",
+    ),
     OptionSpec::raw(OptionId::ArenaPurgeMult, 1, "arena_purge_mult"),
     OptionSpec::raw(
         OptionId::DisallowArenaAlloc,
@@ -149,7 +153,11 @@ const OPTION_SPECS: [OptionSpec; OptionId::COUNT] = [
     OptionSpec::raw(OptionId::PageFullRetain, 0, "page_full_retain"),
     OptionSpec::raw(OptionId::PageMaxCandidates, 4, "page_max_candidates"),
     OptionSpec::raw(OptionId::MaxVaBits, 0, "max_vabits"),
-    OptionSpec::raw(OptionId::PageMapCommit, DEFAULT_PAGEMAP_COMMIT, "pagemap_commit"),
+    OptionSpec::raw(
+        OptionId::PageMapCommit,
+        DEFAULT_PAGEMAP_COMMIT,
+        "pagemap_commit",
+    ),
     OptionSpec::raw(OptionId::PageCommitOnDemand, 0, "page_commit_on_demand"),
     OptionSpec::raw(
         OptionId::PageMaxReclaim,

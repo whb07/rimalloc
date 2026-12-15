@@ -4,21 +4,22 @@ mod lists;
 
 use core::{mem::size_of, ptr, sync::atomic::Ordering};
 
-use crate::allocator::arena::{PurgeMode, VisitScope, _mi_arenas_collect};
+use crate::allocator::arena::_mi_arenas_free;
+use crate::allocator::arena::{_mi_arenas_collect, PurgeMode, VisitScope};
+use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
+use crate::allocator::init::{_mi_subproc, _mi_theap_guarded_init, _mi_theap_options_init};
 use crate::allocator::options::_mi_error_message_fmt;
+use crate::allocator::page::mi_page_all_free;
 use crate::allocator::page::{
     _mi_page_abandon_internal, _mi_page_free_active_internal, _mi_page_free_collect,
     _mi_page_free_full_internal, _mi_theap_collect_retired, mi_page_theap,
 };
-use crate::types::{
-    Bin, DiagnosticError, HeapPtr,
-    PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr};
-use crate::types::MemId;
-use crate::allocator::arena::_mi_arenas_free;
-use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
-use crate::allocator::init::{_mi_subproc, _mi_theap_guarded_init, _mi_theap_options_init};
-use crate::allocator::page::mi_page_all_free;
 use crate::pal::memcpy_fast;
+use crate::types::MemId;
+use crate::types::{
+    Bin, DiagnosticError, HeapPtr, PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr,
+    ThreadHeapState, TldPtr,
+};
 /// # Safety
 /// `theap` must point to initialized thread-heap metadata.
 #[inline]
@@ -75,9 +76,8 @@ pub(crate) unsafe fn mi_theap_malloc_use_guarded(
 }
 
 use crate::allocator::init::__mi_theap_empty;
-use crate::allocator::init::{_mi_theap_default};
-use crate::types::{
-    MI_BIN_FULL, HeapMeta, ThreadHeap, Tld};
+use crate::allocator::init::_mi_theap_default;
+use crate::types::{HeapMeta, MI_BIN_FULL, ThreadHeap, Tld};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CollectMode {
@@ -163,10 +163,7 @@ unsafe fn mi_theap_page_collect_typed(
     let local_page = unsafe {
         crate::internal::mi_assert_internal!(mi_page_theap(page.as_ptr()) == theap.ptr().as_ptr());
         let local_page = crate::types::LocalPage::new_unchecked(page);
-        _mi_page_free_collect(
-            local_page.page().as_ptr(),
-            collect >= CollectMode::Force,
-        );
+        _mi_page_free_collect(local_page.page().as_ptr(), collect >= CollectMode::Force);
         local_page
     };
     let page = local_page.page().as_ptr();
@@ -477,10 +474,7 @@ unsafe fn _mi_theap_init_typed(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr)
 /// incompatible reentry, and must not unwind. On failure nothing is published;
 /// on success the returned pointer is the newly initialized, linked thread heap.
 #[inline(never)]
-pub(crate) unsafe fn _mi_theap_create(
-    heap: *mut HeapMeta,
-    tld: *mut Tld,
-) -> *mut ThreadHeap {
+pub(crate) unsafe fn _mi_theap_create(heap: *mut HeapMeta, tld: *mut Tld) -> *mut ThreadHeap {
     crate::internal::mi_assert_internal!(!tld.is_null());
     crate::internal::mi_assert_internal!(!heap.is_null());
 
@@ -640,10 +634,7 @@ pub(crate) enum DetachLockPolicy {
 /// lock was contended, in which case the caller retries after releasing its own
 /// lock.
 #[inline(never)]
-pub(crate) unsafe fn _mi_theap_free(
-    theap: *mut ThreadHeap,
-    caller_lock: DetachLockPolicy,
-) -> bool {
+pub(crate) unsafe fn _mi_theap_free(theap: *mut ThreadHeap, caller_lock: DetachLockPolicy) -> bool {
     crate::internal::mi_assert!(!theap.is_null());
     let Some(theap) = ThreadHeapPtr::new(theap) else {
         return true;
@@ -815,7 +806,7 @@ unsafe fn _mi_theap_free_typed(theap: ThreadHeapPtr, caller_lock: DetachLockPoli
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{PageQueue, Page};
+    use crate::types::{Page, PageQueue};
     use core::mem::MaybeUninit;
 
     struct PageTraversalFixture {
@@ -976,5 +967,4 @@ mod tests {
             assert_eq!((*theap_raw).page_count, 2);
         }
     }
-
 }

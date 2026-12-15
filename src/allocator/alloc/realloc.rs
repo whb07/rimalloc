@@ -355,10 +355,18 @@ mod tests {
             p.write_bytes(0x5a, 24);
             let grown = mi_realloc(p.cast(), 64 << 10).cast::<u8>();
             assert!(!grown.is_null());
-            assert!(core::slice::from_raw_parts(grown, 24).iter().all(|&b| b == 0x5a));
+            assert!(
+                core::slice::from_raw_parts(grown, 24)
+                    .iter()
+                    .all(|&b| b == 0x5a)
+            );
             let shrunk = mi_realloc(grown.cast(), 8).cast::<u8>();
             assert!(!shrunk.is_null());
-            assert!(core::slice::from_raw_parts(shrunk, 8).iter().all(|&b| b == 0x5a));
+            assert!(
+                core::slice::from_raw_parts(shrunk, 8)
+                    .iter()
+                    .all(|&b| b == 0x5a)
+            );
             let fresh = mi_realloc(core::ptr::null_mut(), 16);
             assert!(!fresh.is_null());
             crate::allocator::free::mi_free(fresh);

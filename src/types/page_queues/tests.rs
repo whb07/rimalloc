@@ -1,7 +1,6 @@
 use super::*;
 use crate::types::{
-    MI_BIN_FULL, PageFlags, PageOwnerId, PageThreadId, ThreadId, PageQueue, Page,
-    ThreadHeap,
+    MI_BIN_FULL, Page, PageFlags, PageOwnerId, PageQueue, PageThreadId, ThreadHeap, ThreadId,
 };
 use core::{mem::MaybeUninit, ptr};
 
@@ -169,8 +168,7 @@ fn queued_full_page_requires_page_linked_in_full_queue() {
         let theap_raw = theap.as_mut_ptr();
         let queue_raw = ptr::addr_of_mut!((*theap_raw).pages[MI_BIN_FULL]);
         (*page_raw).theap = theap_raw;
-        Page::thread_id_cell(page_raw)
-            .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
+        Page::thread_id_cell(page_raw).store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
         (*queue_raw).block_size = full_size;
         (*queue_raw).first = page_raw;
         (*queue_raw).last = page_raw;

@@ -31,10 +31,7 @@ pub(super) unsafe fn mi_arena_range_is_after_info_slices(
 /// `heap` and `arena` must remain live and belong to the same subproc. The arena
 /// must have a stable registered index in bounds for the heap's initialized
 /// atomic arena-page table. A non-null loaded result remains only a raw snapshot.
-pub(super) unsafe fn mi_heap_arena_pages(
-    heap: HeapPtr,
-    arena: ArenaPtr,
-) -> *mut ArenaPages {
+pub(super) unsafe fn mi_heap_arena_pages(heap: HeapPtr, arena: ArenaPtr) -> *mut ArenaPages {
     let arena = arena.as_ptr();
     // SAFETY: the caller keeps the registered arena prefix live with its
     // initialized table index stable and in range.
@@ -72,15 +69,13 @@ impl PageArenaMembership {
         let arena = arena_mem.arena();
         // SAFETY: the caller stabilizes the page's live initialized heap field;
         // the decoded arena belongs to that heap's subproc and stays registered.
-        let arena_pages = unsafe {
-            mi_heap_arena_pages(HeapPtr::new_unchecked(mi_page_heap(page_raw)), arena)
-        };
+        let arena_pages =
+            unsafe { mi_heap_arena_pages(HeapPtr::new_unchecked(mi_page_heap(page_raw)), arena) };
         let arena_pages = core::ptr::NonNull::new(arena_pages)?;
         let range = arena_mem.range();
         // SAFETY: the non-null table and its published bitmap remain live; the
         // decoded typed range supplies its checked in-table start bit.
-        if !unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }.is_set(range.start_usize())
-        {
+        if !unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }.is_set(range.start_usize()) {
             return None;
         }
         Some(Self {
@@ -132,9 +127,7 @@ pub(super) unsafe fn mi_arena_size(arena: ArenaPtr) -> crate::types::ReservedByt
     let arena = arena.as_ptr();
     // SAFETY: the caller keeps the live arena prefix and its initialized valid
     // slice count stable while the count is read and converted to bytes.
-    crate::types::ReservedBytes::new(mi_size_of_slices(unsafe {
-        (*arena).slice_count
-    }))
+    crate::types::ReservedBytes::new(mi_size_of_slices(unsafe { (*arena).slice_count }))
 }
 
 /// # Safety
@@ -179,10 +172,7 @@ pub(super) unsafe fn mi_arena_slice_start(
 /// and backing geometry. `slice_index` must be in range. A non-null metadata
 /// array must contain that element; otherwise the corresponding arena slice
 /// must contain live aligned page metadata.
-pub(super) unsafe fn mi_arena_page_at_slice(
-    arena: ArenaPtr,
-    slice_index: usize,
-) -> PagePtr {
+pub(super) unsafe fn mi_arena_page_at_slice(arena: ArenaPtr, slice_index: usize) -> PagePtr {
     let arena = arena.as_ptr();
     let slice_index_usize = slice_index;
     crate::internal::mi_assert_internal!(
@@ -290,8 +280,7 @@ mod tests {
             (*arena_raw).index = 0;
             (*arena_raw).slice_count = 16;
             let arena_ptr = ArenaPtr::new_unchecked(arena_raw);
-            let range =
-                crate::types::SliceRange::new(5, 2, arena_ptr.slice_count()).unwrap();
+            let range = crate::types::SliceRange::new(5, 2, arena_ptr.slice_count()).unwrap();
             let arena_memid = crate::types::MemId::arena(
                 arena_ptr,
                 range,
@@ -299,17 +288,16 @@ mod tests {
                 crate::types::InitiallyZero(false),
                 crate::types::Pinned(false),
             );
-            ptr::addr_of_mut!((*page_raw).xthread_free).write(
-                crate::types::AtomicThreadFree::new(crate::types::ThreadFreeWord::from_parts(
+            ptr::addr_of_mut!((*page_raw).xthread_free).write(crate::types::AtomicThreadFree::new(
+                crate::types::ThreadFreeWord::from_parts(
                     None,
                     crate::types::ThreadFreeOwner::Owned,
-                )),
-            );
+                ),
+            ));
             ptr::addr_of_mut!((*page_raw).heap).write(heap_raw);
             let page_ptr = PagePtr::new_unchecked(page_raw);
 
-            ptr::addr_of_mut!((*page_ptr.as_ptr()).memid)
-                .write(crate::types::MemId::none());
+            ptr::addr_of_mut!((*page_ptr.as_ptr()).memid).write(crate::types::MemId::none());
             assert!(PageArenaMembership::from_page(page_ptr).is_none());
 
             ptr::addr_of_mut!((*page_ptr.as_ptr()).memid).write(arena_memid);

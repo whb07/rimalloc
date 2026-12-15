@@ -25,22 +25,16 @@ use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::types::MI_MIB;
-use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
-    PageAccess,
-};
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
-use crate::types::{ThreadHeap};
+use crate::pal::contract::{
+    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+};
+use crate::types::MI_MIB;
+use crate::types::ThreadHeap;
 
 pub(crate) use lock::Lock;
-#[cfg(any(
-    test,
-    mi_export_libc_aliases,
-    mi_osx_interpose,
-    mi_export_msvc_aliases
-))]
+#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
 
@@ -171,10 +165,7 @@ impl contract::Memory for Os {
             } != 0
             {
                 let base = unsafe { info.assume_init() }.AllocationBase;
-                if !base.is_null()
-                    && base < raw
-                    && (raw as usize) - (base as usize) < 4 * MI_MIB
-                {
+                if !base.is_null() && base < raw && (raw as usize) - (base as usize) < 4 * MI_MIB {
                     return win32_ok(unsafe { sys::VirtualFree(base, 0, sys::MEM_RELEASE) });
                 }
             }
@@ -392,12 +383,7 @@ impl contract::Services for Os {
         }
     }
 
-    #[cfg(any(
-        test,
-        mi_export_libc_aliases,
-        mi_osx_interpose,
-        mi_export_msvc_aliases
-    ))]
+    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
     fn set_errno(err: c_int) {
         // SAFETY: UCRT's `_errno()` returns this thread's writable errno slot.
         let slot = unsafe { sys::_errno() };
@@ -443,7 +429,11 @@ impl contract::Services for Os {
             }
         }
         // The system reports an unknown node as 0xffff.
-        if node == u16::MAX { 0 } else { usize::from(node) }
+        if node == u16::MAX {
+            0
+        } else {
+            usize::from(node)
+        }
     }
 
     fn numa_node_count() -> usize {
@@ -639,7 +629,8 @@ mod tests {
         assert!(!unsafe { module_is_dll(image.as_ptr().cast()) });
 
         // DLL characteristics (IMAGE_FILE_DLL set) -> true.
-        image[0x40 + 22..0x40 + 24].copy_from_slice(&(0x0022_u16 | sys::IMAGE_FILE_DLL).to_le_bytes());
+        image[0x40 + 22..0x40 + 24]
+            .copy_from_slice(&(0x0022_u16 | sys::IMAGE_FILE_DLL).to_le_bytes());
         assert!(unsafe { module_is_dll(image.as_ptr().cast()) });
     }
 }

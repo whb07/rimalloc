@@ -638,8 +638,8 @@ impl BitChunk {
             if word != 0 && i + 1 < BCHUNK_FIELDS {
                 let post = (!word).leading_zeros() as usize;
                 if post > 0 {
-                    let pre = (!self.bfields[i + 1].load(Ordering::Relaxed)).trailing_zeros()
-                        as usize;
+                    let pre =
+                        (!self.bfields[i + 1].load(Ordering::Relaxed)).trailing_zeros() as usize;
                     if post + pre >= n {
                         let cidx = (i * BFIELD_BITS) + (BFIELD_BITS - post);
                         match self.try_clear_up_to_field(cidx, n) {
@@ -1254,8 +1254,8 @@ impl BinnedBitmapRef<'_> {
             let mut bin_masks = [0usize; ChunkBin::COUNT];
             let mut unassigned = cmap_entry;
             for ibin in ChunkBin::ALL {
-                let raw_bin = self.chunkmap_bins[ibin.index()].bfields[cmap_idx]
-                    .load(Ordering::Relaxed);
+                let raw_bin =
+                    self.chunkmap_bins[ibin.index()].bfields[cmap_idx].load(Ordering::Relaxed);
                 let masked = raw_bin & cmap_entry;
                 bin_masks[ibin.index()] = masked;
                 if ibin > target_bin && masked != 0 {

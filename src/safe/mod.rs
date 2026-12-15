@@ -142,9 +142,7 @@ pub(crate) unsafe fn realloc_in(
     // SAFETY: forwarded from the caller's contract.
     unsafe {
         match (heap_ptr, natural) {
-            (None, true) => {
-                alloc::realloc_with_usable(ptr.cast(), new_size, zero, in_place_grow)
-            }
+            (None, true) => alloc::realloc_with_usable(ptr.cast(), new_size, zero, in_place_grow),
             (None, false) => aligned::realloc_aligned_with_usable(
                 ptr.cast(),
                 new_size,
@@ -152,9 +150,13 @@ pub(crate) unsafe fn realloc_in(
                 zero,
                 in_place_grow,
             ),
-            (Some(h), true) => {
-                alloc::heap_realloc_with_usable(h.as_ptr(), ptr.cast(), new_size, zero, in_place_grow)
-            }
+            (Some(h), true) => alloc::heap_realloc_with_usable(
+                h.as_ptr(),
+                ptr.cast(),
+                new_size,
+                zero,
+                in_place_grow,
+            ),
             (Some(h), false) => aligned::heap_realloc_aligned_with_usable(
                 h.as_ptr(),
                 ptr.cast(),
@@ -202,10 +204,7 @@ unsafe fn resize_in(
     }
     if old_layout == new_layout {
         return Ok(unsafe {
-            finish_slice(
-                crate::types::AllocatedBlock::new(ptr, 0),
-                new_layout.size(),
-            )
+            finish_slice(crate::types::AllocatedBlock::new(ptr, 0), new_layout.size())
         });
     }
     if new_layout.align() <= old_layout.align() || is_aligned_pow2(ptr.as_ptr(), new_layout.align())
@@ -489,13 +488,17 @@ unsafe impl GlobalAlloc for Rimalloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: `GlobalAlloc::alloc` guarantees `layout.size() > 0`.
-        unsafe { alloc_routed::<*mut core::ffi::c_void>(None, layout.size(), layout.align(), false) }.cast()
+        unsafe {
+            alloc_routed::<*mut core::ffi::c_void>(None, layout.size(), layout.align(), false)
+        }
+        .cast()
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: `GlobalAlloc::alloc_zeroed` guarantees `layout.size() > 0`.
-        unsafe { alloc_routed::<*mut core::ffi::c_void>(None, layout.size(), layout.align(), true) }.cast()
+        unsafe { alloc_routed::<*mut core::ffi::c_void>(None, layout.size(), layout.align(), true) }
+            .cast()
     }
 
     #[inline]
@@ -837,7 +840,11 @@ impl Config {
 
     /// Pre-reserves `bytes` of OS arena memory up front.
     #[inline]
-    pub fn reserve_os_memory(bytes: usize, commit: bool, allow_large: bool) -> Result<(), AllocError> {
+    pub fn reserve_os_memory(
+        bytes: usize,
+        commit: bool,
+        allow_large: bool,
+    ) -> Result<(), AllocError> {
         arena::mi_reserve_os_memory(bytes, commit, allow_large)
     }
 }

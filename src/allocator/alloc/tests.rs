@@ -124,7 +124,11 @@ fn realloc_of_an_unallocatable_size_preserves_errno_and_keeps_the_block() {
             assert!(realloc_with_usable(p, usize::MAX, zero, false).is_none());
             assert_eq!(crate::pal::get_errno(), expected);
         }
-        assert!(core::slice::from_raw_parts(p.cast::<u8>(), 32).iter().all(|&b| b == 0x5a));
+        assert!(
+            core::slice::from_raw_parts(p.cast::<u8>(), 32)
+                .iter()
+                .all(|&b| b == 0x5a)
+        );
         crate::allocator::free::mi_free(p);
     }
 }
@@ -150,9 +154,8 @@ fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
         16 * 1024 * 1024,
         16 * 1024 * 1024 + 1,
     ] {
-        let good = crate::allocator::page::bins::mi_good_size_typed(
-            crate::types::RequestedSize::new(req),
-        );
+        let good =
+            crate::allocator::page::bins::mi_good_size_typed(crate::types::RequestedSize::new(req));
         assert!(good >= req.max(core::mem::size_of::<usize>()));
         assert!(good >= prev);
         if req >= 16 * 1024 * 1024 {
@@ -240,7 +243,9 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
 fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
     use core::alloc::Layout;
 
-    let _guard = GUARDED_OPTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = GUARDED_OPTION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::thread::spawn(|| unsafe {
         crate::allocator::init::mi_thread_init();
         let theap = crate::allocator::init::_mi_theap_default();
@@ -293,7 +298,9 @@ fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
             };
             let new_layout = Layout::from_size_align(new_size, align).unwrap();
             let resized = if new_size >= size {
-                crate::Rimalloc.grow(block.cast(), layout, new_layout).unwrap()
+                crate::Rimalloc
+                    .grow(block.cast(), layout, new_layout)
+                    .unwrap()
             } else {
                 crate::Rimalloc
                     .shrink(block.cast(), layout, new_layout)
@@ -302,7 +309,11 @@ fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
             let q = resized.as_ptr().cast::<u8>();
             assert_eq!(q as usize % align, 0);
             let keep = size.min(new_size);
-            assert!(core::slice::from_raw_parts(q, keep).iter().all(|&b| b == 0x5a));
+            assert!(
+                core::slice::from_raw_parts(q, keep)
+                    .iter()
+                    .all(|&b| b == 0x5a)
+            );
             crate::Rimalloc.deallocate(resized.cast(), new_layout);
         }
     })
@@ -315,7 +326,9 @@ fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
 fn guarded_sampling_skips_the_inner_allocation_of_an_over_aligned_request() {
     use core::alloc::Layout;
 
-    let _guard = GUARDED_OPTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = GUARDED_OPTION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::thread::spawn(|| unsafe {
         crate::allocator::init::mi_thread_init();
         let theap = crate::allocator::init::_mi_theap_default();
@@ -343,10 +356,11 @@ fn guarded_sampling_skips_the_inner_allocation_of_an_over_aligned_request() {
 fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
     use core::alloc::Layout;
 
-    let _guard = GUARDED_OPTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = crate::allocator::options::option_get(
-        crate::allocator::options::OptionId::GuardedPrecise,
-    );
+    let _guard = GUARDED_OPTION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev =
+        crate::allocator::options::option_get(crate::allocator::options::OptionId::GuardedPrecise);
     crate::allocator::options::option_set_enabled(
         crate::allocator::options::OptionId::GuardedPrecise,
         true,
@@ -394,7 +408,9 @@ fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
 #[cfg(all(feature = "guarded", unix, not(miri)))]
 #[test]
 fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
-    let _guard = GUARDED_OPTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = GUARDED_OPTION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let prev_rate = crate::allocator::options::option_get(
         crate::allocator::options::OptionId::GuardedSampleRate,
     );
@@ -409,14 +425,8 @@ fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
     // internal over-allocation (`4100 + 64 - 1 = 4163`) is inside the guarded
     // range. Even on an uninitialized thread heap, inner guarded sampling must
     // be suspended so the returned block is writable for its full 4100 bytes.
-    crate::allocator::options::option_set(
-        crate::allocator::options::OptionId::GuardedMin,
-        4150,
-    );
-    crate::allocator::options::option_set(
-        crate::allocator::options::OptionId::GuardedMax,
-        131_072,
-    );
+    crate::allocator::options::option_set(crate::allocator::options::OptionId::GuardedMin, 4150);
+    crate::allocator::options::option_set(crate::allocator::options::OptionId::GuardedMax, 131_072);
     crate::allocator::options::option_set(
         crate::allocator::options::OptionId::GuardedSampleRate,
         1,

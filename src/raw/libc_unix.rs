@@ -93,19 +93,13 @@ mod c_fast_aliases {
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn mi_free_generic_local_c(
-        page: *mut crate::types::Page,
-        p: *mut c_void,
-    ) {
+    unsafe extern "C" fn mi_free_generic_local_c(page: *mut crate::types::Page, p: *mut c_void) {
         unsafe { crate::allocator::free::mi_free_generic_local(page, p) };
     }
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn mi_free_generic_mt_c(
-        page: *mut crate::types::Page,
-        p: *mut c_void,
-    ) {
+    unsafe extern "C" fn mi_free_generic_mt_c(page: *mut crate::types::Page, p: *mut c_void) {
         unsafe { crate::allocator::free::mi_free_generic_mt(page, p) };
     }
 
@@ -399,7 +393,10 @@ mod unix_alloc {
                 return newp;
             }
             let newp = crate::allocator::alloc::realloc_with_usable(p, newsize, false, false)
-                .map_or(core::ptr::null_mut(), crate::types::ReallocOutcome::as_c_void);
+                .map_or(
+                    core::ptr::null_mut(),
+                    crate::types::ReallocOutcome::as_c_void,
+                );
             finish_alloc(newp)
         }
     }
@@ -447,7 +444,9 @@ mod libc_aliases {
 
         use crate::raw::bootstrap;
 
-        use super::super::unix_alloc::{bootstrap_alloc, finish_alloc, mi_unix_free, mi_unix_malloc};
+        use super::super::unix_alloc::{
+            bootstrap_alloc, finish_alloc, mi_unix_free, mi_unix_malloc,
+        };
 
         // `always`, as for `mi_unix_malloc`.
         #[inline(always)]
@@ -468,10 +467,7 @@ mod libc_aliases {
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "calloc")]
-        pub unsafe extern "C" fn mi_unix_calloc_export(
-            count: usize,
-            size: usize,
-        ) -> *mut c_void {
+        pub unsafe extern "C" fn mi_unix_calloc_export(count: usize, size: usize) -> *mut c_void {
             unsafe { mi_unix_calloc(count, size) }
         }
 
@@ -577,10 +573,7 @@ mod libc_aliases {
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "memalign")]
-    pub unsafe extern "C" fn mi_unix_memalign_export(
-        alignment: usize,
-        size: usize,
-    ) -> *mut c_void {
+    pub unsafe extern "C" fn mi_unix_memalign_export(alignment: usize, size: usize) -> *mut c_void {
         unsafe { crate::raw::posix::mi_memalign(alignment, size) }
     }
 
@@ -690,12 +683,7 @@ mod libc_aliases {
     }
 }
 
-#[cfg(all(
-    test,
-    target_family = "unix",
-    mi_os_process,
-    not(mi_c_malloc_fast)
-))]
+#[cfg(all(test, target_family = "unix", mi_os_process, not(mi_c_malloc_fast)))]
 mod tests {
     use crate::raw::bootstrap;
 
@@ -703,7 +691,9 @@ mod tests {
 
     #[test]
     fn unix_wrappers_can_realloc_and_free_bootstrap_allocations_after_init() {
-        let _guard = bootstrap::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = bootstrap::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             crate::allocator::init::mi_process_init();
 

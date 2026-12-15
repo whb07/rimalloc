@@ -81,6 +81,8 @@ fn default_freelist_links_are_raw_pointers() {
 
     let second_target = crate::types::Block::default();
     let replacement = ptr::addr_of!(second_target);
-    unsafe { crate::types::freelist_wrappers::mi_block_set_next(page.as_ptr(), &mut block, replacement) };
+    unsafe {
+        crate::types::freelist_wrappers::mi_block_set_next(page.as_ptr(), &mut block, replacement)
+    };
     assert_eq!(block.next, replacement as usize);
 }

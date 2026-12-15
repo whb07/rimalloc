@@ -32,9 +32,8 @@ pub(super) unsafe fn mi_arena_thp_pages_added(subproc: SubprocPtr, bytes: usize)
     if total < MI_THP_ARENA_THRESHOLD || THP_ARMED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let allow_thp = crate::allocator::options::option_is_enabled(
-        crate::allocator::options::OptionId::AllowThp,
-    );
+    let allow_thp =
+        crate::allocator::options::option_is_enabled(crate::allocator::options::OptionId::AllowThp);
     // SAFETY: registered arenas stay live, and each arena's header starts its mapping.
     unsafe {
         let count = mi_arenas_get_count_typed(subproc);

@@ -429,8 +429,7 @@ pub(crate) unsafe fn mi_page_queue_enqueue_from_raw(
         {
             let bsize = mi_page_block_size(page);
             crate::internal::mi_assert_internal!(
-                (bsize == (*to).block_size
-                    && (bsize == (*from).block_size || (*from).is_full()))
+                (bsize == (*to).block_size && (bsize == (*from).block_size || (*from).is_full()))
                     || (bsize == (*from).block_size && (*to).is_full())
                     || (mi_page_is_huge(page) && ((*to).is_huge() || (*to).is_full()))
             );
@@ -520,10 +519,8 @@ pub(super) unsafe fn mi_theap_direct_cache_start(
         crate::internal::mi_assert_internal!(pq > start_queue);
         let mut prev = pq.sub(1);
         while bin
-            == mi_bin_from_block_size(crate::types::BlockSize::new_unchecked(
-                (*prev).block_size,
-            ))
-            .as_usize()
+            == mi_bin_from_block_size(crate::types::BlockSize::new_unchecked((*prev).block_size))
+                .as_usize()
             && prev > start_queue
         {
             prev = prev.sub(1);
@@ -937,7 +934,10 @@ mod tests {
             assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
             assert_eq!(Page::thread_id_cell(first.as_ptr()).load().raw(), thread_id);
-            assert_eq!(Page::thread_id_cell(middle.as_ptr()).load().raw(), thread_id);
+            assert_eq!(
+                Page::thread_id_cell(middle.as_ptr()).load().raw(),
+                thread_id
+            );
             assert_eq!(Page::thread_id_cell(last.as_ptr()).load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), middle);
 
@@ -957,7 +957,10 @@ mod tests {
             assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
             assert_eq!(Page::thread_id_cell(first.as_ptr()).load().raw(), thread_id);
-            assert_eq!(Page::thread_id_cell(middle.as_ptr()).load().raw(), thread_id);
+            assert_eq!(
+                Page::thread_id_cell(middle.as_ptr()).load().raw(),
+                thread_id
+            );
             assert_eq!(Page::thread_id_cell(last.as_ptr()).load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
 
@@ -977,7 +980,10 @@ mod tests {
             assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
             assert_eq!(Page::thread_id_cell(first.as_ptr()).load().raw(), thread_id);
-            assert_eq!(Page::thread_id_cell(middle.as_ptr()).load().raw(), thread_id);
+            assert_eq!(
+                Page::thread_id_cell(middle.as_ptr()).load().raw(),
+                thread_id
+            );
             assert_eq!(Page::thread_id_cell(last.as_ptr()).load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
         }

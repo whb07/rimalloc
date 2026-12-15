@@ -1,7 +1,7 @@
 use super::*;
+use crate::allocator::heap::mi_heap_destroy;
 use crate::allocator::heap::mi_heap_new;
 use crate::allocator::init::mi_heap_main;
-use crate::allocator::heap::mi_heap_destroy;
 use crate::types::{HeapMeta, ThreadHeap, Tld};
 use core::mem::MaybeUninit;
 

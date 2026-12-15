@@ -49,11 +49,7 @@ impl<const N: usize> fmt::Write for StackStr<N> {
         let n = s.floor_char_boundary(remaining.min(s.len()));
         self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
-        if n < s.len() {
-            Err(fmt::Error)
-        } else {
-            Ok(())
-        }
+        if n < s.len() { Err(fmt::Error) } else { Ok(()) }
     }
 }
 

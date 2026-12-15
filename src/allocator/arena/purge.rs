@@ -76,11 +76,7 @@ unsafe fn mi_arena_schedule_purge(arena: ArenaPtr, range: crate::types::SliceRan
 /// allocation returned by this allocator and not yet freed. The caller must own its free transition,
 /// and any arena, subprocess, metadata, or OS allocation named by `memid` must remain initialized
 /// and stable for the call.
-pub(crate) unsafe fn _mi_arenas_free(
-    p: *mut c_void,
-    size: usize,
-    memid: crate::types::MemId,
-) {
+pub(crate) unsafe fn _mi_arenas_free(p: *mut c_void, size: usize, memid: crate::types::MemId) {
     if p.is_null() || size == 0 {
         return;
     }
@@ -177,9 +173,7 @@ unsafe fn mi_arena_purge(arena: ArenaPtr, range: crate::types::SliceRange) -> bo
     let slice_index = range.start_usize();
     let slice_count = range.count_usize();
     // SAFETY: the contract guarantees live initialized arena metadata and a non-pinned policy.
-    crate::internal::mi_assert_internal!(!unsafe {
-        (*arena).memid.is_pinned()
-    });
+    crate::internal::mi_assert_internal!(!unsafe { (*arena).memid.is_pinned() });
     // SAFETY: the initialized free bitmap covers `range`, whose bits remain clear under the purge
     // contract for this assertion and subsequent OS handoff.
     crate::internal::mi_assert_internal!(unsafe {
@@ -201,9 +195,7 @@ unsafe fn mi_arena_purge(arena: ArenaPtr, range: crate::types::SliceRange) -> bo
                 .cast::<c_void>()
         };
         // SAFETY: `run_p..run_p + run_size` is a contiguous committed sub-run of `range`.
-        let decommitted = unsafe {
-            crate::allocator::os::_mi_os_purge(run_p, run_size)
-        };
+        let decommitted = unsafe { crate::allocator::os::_mi_os_purge(run_p, run_size) };
         if decommitted {
             slices_committed.clear_range(run_start, run_len);
         }
@@ -355,9 +347,7 @@ unsafe fn mi_arena_try_purge(arena: ArenaPtr, now: i64, mode: PurgeMode) -> Purg
     // and `any_purged`, arena backing, and callback state remain valid throughout.
     let purge_map = unsafe { Bitmap::from_raw((*arena).slices_purge) };
     let _ = purge_map.drain_aligned_ranges(minslices, |slice_index, slice_count| {
-        if let Ok(range) =
-            crate::types::SliceRange::new(slice_index, slice_count, arena_slices)
-        {
+        if let Ok(range) = crate::types::SliceRange::new(slice_index, slice_count, arena_slices) {
             unsafe { mi_arena_try_purge_visit(arena_ptr, range, &mut any_purged) };
         } else {
             crate::internal::mi_assert_internal!(false);
@@ -416,7 +406,8 @@ unsafe fn mi_arenas_try_purge(
     let Some(_fork_gate) = crate::internal::atomic::ForkGateGuard::try_enter() else {
         return;
     };
-    static PURGE_GUARD: crate::internal::atomic::AtomicTryLock = crate::internal::atomic::AtomicTryLock::new();
+    static PURGE_GUARD: crate::internal::atomic::AtomicTryLock =
+        crate::internal::atomic::AtomicTryLock::new();
     let Some(_purge_guard) = PURGE_GUARD.try_lock() else {
         return;
     };

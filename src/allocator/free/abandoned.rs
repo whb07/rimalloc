@@ -318,37 +318,34 @@ pub(super) unsafe fn collect_after_remote_free(
     let mt_free = published.head();
     let expected_thread_free =
         match crate::allocator::policy::CompatPolicy::remote_collect_mode(block_size_typed) {
-        crate::allocator::policy::RemoteCollectMode::PartialKeepPublishedHead => {
-            // SAFETY: the claimed owner and matching captured publication keep
-            // its link and tail structurally valid. Newer pushes may prepend but
-            // cannot mutate that tail; no competing collector or page transition
-            // can race this partial collection. The policy requires at least 16
-            // reserved blocks before using the partial path.
-            unsafe {
-                crate::internal::mi_assert_internal!(
-                    Page::reserved_count(page_raw).get() >= 16
-                );
-                crate::allocator::page::_mi_page_free_collect_partly_typed(&page, published);
+            crate::allocator::policy::RemoteCollectMode::PartialKeepPublishedHead => {
+                // SAFETY: the claimed owner and matching captured publication keep
+                // its link and tail structurally valid. Newer pushes may prepend but
+                // cannot mutate that tail; no competing collector or page transition
+                // can race this partial collection. The policy requires at least 16
+                // reserved blocks before using the partial path.
+                unsafe {
+                    crate::internal::mi_assert_internal!(
+                        Page::reserved_count(page_raw).get() >= 16
+                    );
+                    crate::allocator::page::_mi_page_free_collect_partly_typed(&page, published);
+                }
+                crate::types::ThreadFreeWord::from_parts(
+                    Some(mt_free),
+                    crate::types::ThreadFreeOwner::Owned,
+                )
             }
-            crate::types::ThreadFreeWord::from_parts(
-                Some(mt_free),
-                crate::types::ThreadFreeOwner::Owned,
-            )
-        }
-        crate::allocator::policy::RemoteCollectMode::FullDetach => {
-            published.leave_published();
-            // SAFETY: the unique abandoned-page claim keeps the complete
-            // published chain, page-local lists, counts, keys, and backing live
-            // while this full collection atomically detaches and consumes it.
-            unsafe {
-                crate::allocator::page::collect_page_free_lists_abandoned(&page, false);
+            crate::allocator::policy::RemoteCollectMode::FullDetach => {
+                published.leave_published();
+                // SAFETY: the unique abandoned-page claim keeps the complete
+                // published chain, page-local lists, counts, keys, and backing live
+                // while this full collection atomically detaches and consumes it.
+                unsafe {
+                    crate::allocator::page::collect_page_free_lists_abandoned(&page, false);
+                }
+                crate::types::ThreadFreeWord::from_parts(None, crate::types::ThreadFreeOwner::Owned)
             }
-            crate::types::ThreadFreeWord::from_parts(
-                None,
-                crate::types::ThreadFreeOwner::Owned,
-            )
-        }
-    };
+        };
 
     let reclaim_on_free = crate::allocator::policy::CompatPolicy::reclaim_on_free_mode();
     if MI_DEBUG {

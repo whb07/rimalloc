@@ -106,7 +106,12 @@ pub(crate) unsafe fn mi_track_mem_noaccess(p: *mut c_void, size: usize) {
 /// `p..p + offset` must describe the leading inaccessible part of an aligned
 /// allocation reported to the tracking backend.
 #[inline]
-pub(crate) unsafe fn mi_track_align(p: *mut c_void, _alignedp: *mut c_void, offset: usize, _size: usize) {
+pub(crate) unsafe fn mi_track_align(
+    p: *mut c_void,
+    _alignedp: *mut c_void,
+    offset: usize,
+    _size: usize,
+) {
     unsafe { mi_track_mem_noaccess(p, offset) };
 }
 

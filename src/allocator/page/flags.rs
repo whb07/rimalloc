@@ -71,7 +71,7 @@ pub(crate) unsafe fn mi_page_set_theap(page: *mut Page, theap: *mut ThreadHeap) 
         } else {
             crate::types::PageOwnerId::Abandoned
         };
-        super::helpers::page_cas_owner(page_ptr, owner);
+        page_ptr.thread_id_cell().store_owner(owner);
     }
 }
 

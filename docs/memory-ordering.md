@@ -32,32 +32,42 @@ when it is operating on allocator metadata fields.
 
 ## Thread-Free Lists
 
-Remote frees publish blocks to a page's thread-free list with release semantics.
-The owning thread consumes that list with acquire or acqrel operations before it
-links the blocks into local allocator structures. The owner bit is part of the
-same packed domain, so ownership changes use the typed `AtomicThreadFree`
-helpers rather than untyped integer atomics.
+Remote frees publish blocks to a page's thread-free list with `AcqRel` CAS
+(`AtomicThreadFree::try_push`, `Relaxed` failure): `Release` publishes the
+block's next link, and `Acquire` consumes prior owner mutations when the push
+takes an unowned abandoned page. The owning thread detaches the list with a
+wait-free `Acquire` swap (`AtomicThreadFree::detach_head`), claims abandoned
+ownership with `Acquire` `fetch_or` (`AtomicThreadFree::claim_ownership`), and
+releases ownership with `Release` CAS (`AtomicThreadFree::release_ownership`,
+`Relaxed` failure). The owner bit is part of the same packed domain, so
+ownership changes use the typed `AtomicThreadFree` helpers rather than untyped
+integer atomics.
 
-Relaxed loads of the packed thread-free word are only acceptable for retry
-loops or inspections that do not dereference newly published blocks. Taking or
-claiming ownership must go through the acquire/acqrel helper paths that preserve
-owner bits.
+Relaxed loads of the packed thread-free word are only acceptable for empty
+checks, retry loops, or inspections that do not dereference newly published
+blocks. Taking or claiming ownership must go through `claim_ownership` or
+`try_push` (preserving the owner bit and acquiring prior owner mutations).
 
 ## Page Ownership And Abandonment
 
 Page owner and flag transitions are represented through `AtomicPageThreadId`.
-Publishing abandonment or ownership transfer uses release or acqrel operations;
-claiming or observing ownership before touching page metadata uses acquire or
-acqrel operations. Flag updates that participate in ownership transitions must
-not be downgraded to relaxed bit operations.
+Every load and atomic read-modify-write on `xthread_id` (`load`, `set_flags`,
+`store_owner`, `compare_exchange_owner`) uses `Relaxed` ordering: every write
+is an atomic RMW preserving concurrent flag bits (`HAS_INTERIOR_POINTERS`,
+`IN_FULL_QUEUE`), and plain page-field publication (including `page->theap`)
+travels via `AtomicThreadFree::release_ownership` (`Release`) →
+`claim_ownership` / `try_push` (`Acquire`) as proved in
+`formal/Rimalloc/Proofs/ThreadId.lean`.
 
 ## Page Map And Metadata Publication
 
-Page-map submaps and heap/page metadata pointers are published with release
-semantics and looked up with acquire semantics. A thread that observes a
-non-null published pointer may then dereference the associated metadata only
-after the acquire load or successful acqrel compare-exchange that installed or
-claimed it.
+Page-map submaps and page-registration slots are published with `Release` /
+`AcqRel` semantics. Arbitrary-pointer lookups without block hand-off
+(`_mi_safe_ptr_page_registered`, `_mi_checked_ptr_page`) must load each level
+with `Acquire` before dereferencing page metadata. Valid-pointer fast-path
+lookups (`_mi_unchecked_ptr_page`) are already ordered after initialization and
+registration via allocation plus program hand-off (`free_resolves` /
+`userView`), so all three loads use `Relaxed`.
 
 ## Deferred Free Callback
 

@@ -536,7 +536,7 @@ impl AbandonedPageType {
         let atomic = unsafe { page.thread_free_cell() };
         // SAFETY: the consumed abandoned witness keeps this atomic field live
         // and permits only its atomic ownership transition.
-        if atomic.claim_acq_rel() {
+        if atomic.claim_ownership() {
             Ok(unsafe { OwnedAbandonedPage::new_unchecked(page) })
         } else {
             Err(self)

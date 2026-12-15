@@ -83,7 +83,7 @@ unsafe fn mi_heap_destroy_page(page_ptr: PagePtr) {
         // SAFETY: `atomic` is the matching live thread-free field. This idempotent fetch-or retains
         // an existing local owner bit or sets it; quiescent exclusive heap destruction excludes any
         // competing thread-free transition.
-        let _ = atomic.claim_acq_rel();
+        let _ = atomic.claim_ownership();
         // SAFETY: the active owner bit plus exclusive heap deletion authorizes detaching the live
         // page's queue links and publishing its abandoned thread-heap state.
         unsafe {

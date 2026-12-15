@@ -72,11 +72,6 @@ impl ThreadFreeWord {
     }
 
     #[inline(always)]
-    pub(crate) fn without_head(self) -> Self {
-        Self(ptr::without_provenance_mut(self.0.addr() & Self::OWNED_BIT))
-    }
-
-    #[inline(always)]
     pub(crate) fn from_parts(head: Option<BlockPtr>, owned: ThreadFreeOwner) -> Self {
         let base = match head {
             Some(ptr) => {

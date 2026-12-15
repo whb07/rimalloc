@@ -46,24 +46,6 @@ fn thread_free_word_updates_owner_without_decoding_head() {
 }
 
 #[test]
-fn thread_free_word_clears_head_without_decoding_owner() {
-    let mut block = crate::types::Block::default();
-    let head = unsafe { BlockPtr::new_unchecked(core::ptr::addr_of_mut!(block)) };
-    let owned = ThreadFreeWord::from_parts(Some(head), ThreadFreeOwner::Owned);
-    let unowned = ThreadFreeWord::from_parts(Some(head), ThreadFreeOwner::Unowned);
-
-    let owned_without_head = owned.without_head();
-    assert!(owned_without_head.is_owned());
-    assert!(owned_without_head.head().is_none());
-    assert_eq!(owned_without_head.raw_addr(), ThreadFreeWord::OWNED_BIT);
-
-    let unowned_without_head = unowned.without_head();
-    assert!(!unowned_without_head.is_owned());
-    assert!(unowned_without_head.head().is_none());
-    assert_eq!(unowned_without_head.raw_addr(), 0);
-}
-
-#[test]
 fn default_freelist_links_are_raw_pointers() {
     if crate::types::MI_ENCODE_FREELIST {
         return;

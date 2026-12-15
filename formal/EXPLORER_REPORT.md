@@ -149,9 +149,9 @@ needed.
 
 | Site | rimalloc today | Model needs | Where |
 | --- | --- | --- | --- |
-| `collect` | AcqRel | Acquire | `AtomicThreadFree::detach_head` |
-| `claim` | AcqRel | Acquire | `AtomicThreadFree::claim_acq_rel` |
-| `unown` | AcqRel | Release | `AtomicThreadFree::release_acq_rel` |
+| `collect` | Acquire (wait-free `swap`) | Acquire | `AtomicThreadFree::detach_head` |
+| `claim` | Acquire (`fetch_or`) | Acquire | `AtomicThreadFree::claim_ownership` |
+| `unown` | Release (failure `Relaxed`) | Release | `AtomicThreadFree::release_ownership` |
 | `mapSet` | AcqRel | Release | `BitmapRef::set_bit` on `pages_abandoned` |
 | `findClear` | AcqRel | Acquire | `BitmapRef::try_find_and_claim` |
 | `rearm` | AcqRel | Release | `BitmapRef::set_bit` in `BitmapRef::try_find_and_claim` (`src/internal/bitmap.rs:884`) |
@@ -185,10 +185,12 @@ Caveats before taking any of these:
 
 ### The thread-id word needs no acquire or release
 
-Every load of `xthread_id` can stay relaxed, as it is in rimalloc. The
-release on `compare_exchange_owner` is not needed for the three decisions the
-model checks. It may still order `page->theap`, which is not modelled, so
-keep it unless that is checked.
+Every load and RMW of `xthread_id` (`load`, `set_flags`, `store_owner`,
+`compare_exchange_owner`) now uses `Relaxed` in rimalloc: plain page fields
+(including `page->theap`) are published exclusively via
+`AtomicThreadFree::release_ownership` (`Release`) → `claim_ownership` /
+`try_push` (`Acquire`), verified by both Lean (`Proofs/ThreadId.lean`) and Loom
+(`relaxed_xthread_id_cas_and_unown_release_publish_theap`).
 
 ### Must not be removed
 
@@ -248,13 +250,17 @@ claims rest on the Lean proofs, and the link to the Rust code is review only.
 
 1. **Done:** Loom models covering all 11 needed ordering halves, the bitmap
    `bfield`/`chunkmap` Dekker synchronization (`src/internal/bitmap/chunkmap.rs`),
-   and the three-level `page_map` lookup publication chain now live in
-   `src/types/atomic/concurrency_models.rs` (14 models, run via
+   the three-level `page_map` lookup publication chain (both `Acquire` checked
+   lookups and `Relaxed` post-handoff unchecked lookups), and relaxed
+   `xthread_id` CAS + `page->theap` publication now live in
+   `src/types/atomic/concurrency_models.rs` (16 models, run via
    `./scripts/check-concurrency-models.sh`). Wire `check-concurrency-models.sh`
    into CI so any weakened ordering fails automatically.
-2. Only if AArch64 benchmarks show a gain, consider relaxing the three
-   `xthread_free` halves (`collect`, `claim`, `unown`) one site at a time after
-   checking unmodelled fields (`page->theap`, stats); do not relax the six
-   bitmap halves without first modelling `bfield`/`chunkmap`/purge (the Loom
-   `chunkmap` test already demonstrates that dropping `Release` on
-   `chunkmap` set or `Acquire` on `chunkmap` clear breaks Dekker visibility).
+2. **Done (for `xthread_free`, `xthread_id`, and unchecked `page_map`):**
+   rimalloc now uses wait-free `Acquire` `swap` in `detach_head`, `Acquire`
+   `fetch_or` in `claim_ownership`, `Release` CAS (`Relaxed` failure) in
+   `release_ownership`, `Relaxed` CAS failure in `try_push`, `Relaxed` CAS in
+   `AtomicPageThreadId::compare_exchange_owner`, and `Relaxed` loads in
+   `_mi_unchecked_ptr_page`. Keep `AcqRel` on all six bitmap sites (the Loom
+   `chunkmap` test demonstrates that dropping `Release` on `chunkmap` set or
+   `Acquire` on `chunkmap` clear breaks Dekker visibility).

@@ -45,16 +45,16 @@ fn atomic_thread_free_claims_and_releases_ownership_bit() {
     let field = AtomicThreadFree::empty();
 
     assert!(!field.load_relaxed().is_owned());
-    assert!(field.claim_acq_rel());
+    assert!(field.claim_ownership());
     assert!(field.load_relaxed().is_owned());
-    assert!(!field.claim_acq_rel());
+    assert!(!field.claim_ownership());
     let mut expected = field.load_relaxed();
-    while !field.release_acq_rel(&mut expected) {
+    while !field.release_ownership(&mut expected) {
         assert!(expected.is_owned());
     }
     assert!(!field.load_relaxed().is_owned());
     let mut expected = field.load_relaxed();
-    assert!(!field.release_acq_rel(&mut expected));
+    assert!(!field.release_ownership(&mut expected));
 }
 
 #[test]

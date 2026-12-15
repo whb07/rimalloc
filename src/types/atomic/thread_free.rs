@@ -137,11 +137,15 @@ impl AtomicThreadFree {
     #[inline(always)]
     pub(crate) fn try_push(&self, expected: ThreadFreeWord, block: BlockPtr) -> RemotePushResult {
         let new_tf = ThreadFreeWord::from_parts(Some(block), ThreadFreeOwner::Owned);
+        // Success requires `AcqRel`: `Release` publishes `block->next` to the
+        // owner's `detach_head`, and `Acquire` consumes prior owner mutations
+        // when the push claims an unowned abandoned page. Failure only reloads
+        // the head to retry without dereferencing it, so `Relaxed` suffices.
         match self.0.compare_exchange_weak(
             expected.raw(),
             new_tf.raw(),
             Ordering::AcqRel,
-            Ordering::Acquire,
+            Ordering::Relaxed,
         ) {
             Ok(_) => RemotePushResult::Published {
                 previous: expected,
@@ -158,11 +162,12 @@ impl AtomicThreadFree {
     }
 
     /// Clear the owned bit if `expected` still matches the live thread-free
-    /// word, preserving the expected remote-list head. On failure, updates
-    /// `expected` with the current typed word for the caller's collect/retry
-    /// protocol.
+    /// word, preserving the expected remote-list head (`Site.unown`: `Release`
+    /// publishes the owner's plain page-field mutations to the next thread that
+    /// claims ownership; failure only signals the caller to collect via
+    /// `detach_head` (`Acquire`), so `Relaxed` suffices on failure).
     #[inline]
-    pub(crate) fn release_acq_rel(&self, expected: &mut ThreadFreeWord) -> bool {
+    pub(crate) fn release_ownership(&self, expected: &mut ThreadFreeWord) -> bool {
         if !expected.is_owned() {
             return false;
         }
@@ -170,8 +175,8 @@ impl AtomicThreadFree {
         match self.0.compare_exchange_weak(
             expected.raw(),
             new.raw(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
+            Ordering::Release,
+            Ordering::Relaxed,
         ) {
             Ok(_) => true,
             Err(observed) => {
@@ -184,37 +189,37 @@ impl AtomicThreadFree {
     /// Atomically detach the current remote free-list head while preserving the
     /// ownership bit in `xthread_free`.
     ///
+    /// Only the page's current owner may call `detach_head` (`OWNED_BIT` is
+    /// already set and concurrent remote pushes preserve it), so a single
+    /// wait-free `Acquire` swap with `(None, Owned)` detaches the entire chain
+    /// without a CAS retry loop (`Site.collect`: `Acquire` suffices).
+    ///
     /// Returning a `DetachedRemoteList` makes subsequent collection consume a
     /// uniquely owned chain instead of a raw `Block*`.
     #[inline]
     pub(crate) fn detach_head(&self) -> DetachedRemoteList {
-        let mut old = ThreadFreeWord::from_raw(self.0.load(Ordering::Relaxed));
-        loop {
-            let head = old.head();
-            if head.is_none() {
-                return DetachedRemoteList(None);
-            }
-            let new = old.without_head();
-            match self.0.compare_exchange_weak(
-                old.raw(),
-                new.raw(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return DetachedRemoteList(head),
-                Err(observed) => old = ThreadFreeWord::from_raw(observed),
-            }
+        let old = ThreadFreeWord::from_raw(self.0.load(Ordering::Relaxed));
+        crate::internal::mi_debug_assert!(old.is_owned());
+        if old.head().is_none() {
+            return DetachedRemoteList(None);
         }
+        let owned_empty = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned);
+        let prev = ThreadFreeWord::from_raw(self.0.swap(owned_empty.raw(), Ordering::Acquire));
+        crate::internal::mi_debug_assert!(prev.is_owned());
+        DetachedRemoteList(prev.head())
     }
 
     /// Claim ownership of the page's thread-free list by setting the owned bit
-    /// (bit 0 of `xthread_free`) in one read-modify-write, as upstream's
-    /// `mi_atomic_or_acq_rel` does. `AtomicPtr::fetch_or` keeps any published
-    /// head's pointer provenance. Returns `true` if the bit was previously
-    /// clear (i.e. this thread successfully claimed ownership).
+    /// (bit 0 of `xthread_free`) in one `Acquire` read-modify-write
+    /// (`Site.claim`: `Acquire` pairs with `release_ownership`'s `Release` to
+    /// observe prior owner mutations; `AtomicPtr::fetch_or` preserves any
+    /// published head's pointer provenance). Returns `true` if the bit was
+    /// previously clear (i.e. this thread successfully claimed ownership).
     #[inline]
-    pub(crate) fn claim_acq_rel(&self) -> bool {
-        let old = self.0.fetch_or(ThreadFreeWord::OWNED_BIT, Ordering::AcqRel);
+    pub(crate) fn claim_ownership(&self) -> bool {
+        let old = self
+            .0
+            .fetch_or(ThreadFreeWord::OWNED_BIT, Ordering::Acquire);
         !ThreadFreeWord::from_raw(old).is_owned()
     }
 }

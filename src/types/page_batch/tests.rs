@@ -43,6 +43,11 @@ impl SyntheticPage {
             (*raw_page).block_size = core::mem::size_of::<Block>();
             (*raw_page).start = self.blocks.cast();
             page.set_keys(crate::types::PageKeys::disabled());
+            page.thread_free_cell()
+                .store_relaxed(crate::types::ThreadFreeWord::from_parts(
+                    None,
+                    crate::types::ThreadFreeOwner::Owned,
+                ));
         }
         self.page = Some(page);
     }

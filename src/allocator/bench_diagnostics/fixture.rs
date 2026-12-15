@@ -93,6 +93,11 @@ impl PageBatchBenchFixture {
             page.set_keys(crate::types::PageKeys::disabled());
             page.thread_id_cell()
                 .store_owner(crate::types::PageOwnerId::Thread(thread_id));
+            page.thread_free_cell()
+                .store_relaxed(crate::types::ThreadFreeWord::from_parts(
+                    None,
+                    crate::types::ThreadFreeOwner::Owned,
+                ));
             ptr::write(
                 fixture_storage.as_ptr(),
                 Self {

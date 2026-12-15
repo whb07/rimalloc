@@ -1353,16 +1353,17 @@ unsafe fn mi_arenas_page_alloc_fresh(
     // recorded slice start must match the transaction backing.
     crate::internal::mi_assert_internal!(unsafe { mi_page_slice_start(page) } == slice_start);
 
+    // SAFETY: the fresh page is transaction-exclusive and not yet registered
+    // in `page_map` or `pages_abandoned`; initialize `xthread_free` directly to
+    // `(None, Owned)` before `pending.register` publishes the page (`Release`).
     unsafe {
         page_ptr
             .thread_free_cell()
             .store_relaxed(crate::types::ThreadFreeWord::from_parts(
                 None,
-                crate::types::ThreadFreeOwner::Unowned,
+                crate::types::ThreadFreeOwner::Owned,
             ));
     }
-    let claimed = unsafe { page_ptr.thread_free_cell().claim_acq_rel() };
-    crate::internal::mi_assert_internal!(claimed);
     // Keep memid diagnostics and page metadata synchronized before the pending
     // transaction enters registered state.
     pending.set_initially_zero(memid.initially_zero());

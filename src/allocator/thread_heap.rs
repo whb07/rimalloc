@@ -628,7 +628,7 @@ unsafe fn mi_theap_detach_pages_for_heap_teardown(theap_ptr: ThreadHeapPtr, heap
                 let next = page_ptr
                     .queue_next()
                     .map_or(ptr::null_mut(), PagePtr::as_ptr);
-                let _ = page_ptr.thread_free_cell().claim_acq_rel();
+                let _ = page_ptr.thread_free_cell().claim_ownership();
                 page_ptr.set_queue_next(None);
                 page_ptr.set_queue_prev(None);
                 crate::allocator::page::mi_page_set_in_full(page, false);

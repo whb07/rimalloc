@@ -90,12 +90,23 @@ pub(crate) unsafe fn _mi_page_map_sub_load(
 }
 
 /// # Safety
-/// `p` must be a pointer in the allocator's page-map domain.
-#[inline]
+/// `p` must be null (after page-map initialization is visible to this thread)
+/// or a live pointer allocated by this allocator whose page-map entries
+/// (`PAGE_MAP`, top-level submap slot, and submap entry) already happen-before
+/// this lookup via allocation and program hand-off.
+#[inline(always)]
 pub(crate) unsafe fn _mi_unchecked_ptr_page(p: *const c_void) -> *mut Page {
     unsafe {
         let location = PageMapLocation::from_ptr(p).unwrap_unchecked();
-        _mi_page_map_sub_load(_mi_page_map_at(location.index()), location.sub_index())
+        // SAFETY: valid-pointer lookups are already ordered after
+        // `_mi_page_map_init`, `mi_page_map_ensure_submap_at`, and
+        // `_mi_page_map_register` via allocation + hand-off (`free_resolves` /
+        // `userView` in the Lean model), and none of the three slots is
+        // mutated again until after `p` is freed. Arbitrary-pointer callers
+        // without hand-off must use `_mi_safe_ptr_page_registered` (`Acquire`).
+        let base = PAGE_MAP.load(Ordering::Relaxed);
+        let sub = (*base.add(location.index().get())).load(Ordering::Relaxed);
+        (*sub.add(location.sub_index().get())).load(Ordering::Relaxed)
     }
 }
 

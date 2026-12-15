@@ -99,29 +99,12 @@ pub(crate) unsafe fn mi_page_set_has_interior_pointers(page: PagePtr, has_aligne
     }
 }
 
-/// Atomically replaces the owner portion of `page`'s `xthread_id` while
-/// preserving its flag bits.
-///
-/// # Safety
-/// `page` must point to live initialized page metadata.
-#[inline]
-pub(super) unsafe fn page_cas_owner(page: PagePtr, owner: PageOwnerId) {
-    let atomic_tid = unsafe { page.thread_id_cell() };
-    let mut old = atomic_tid.load();
-    loop {
-        let new = old.with_owner(owner);
-        if atomic_tid.compare_exchange_owner(&mut old, new) {
-            break;
-        }
-    }
-}
-
 /// # Safety
 /// `page` must point to mutable abandoned-mapped page metadata owned by this allocator.
 #[inline]
 pub(crate) unsafe fn mi_page_clear_abandoned_mapped(page: PagePtr) {
     crate::internal::mi_assert_internal!(unsafe { mi_page_is_abandoned_mapped(page.as_ptr()) });
-    unsafe { page_cas_owner(page, PageOwnerId::Abandoned) };
+    unsafe { page.thread_id_cell().store_owner(PageOwnerId::Abandoned) };
 }
 
 /// # Safety

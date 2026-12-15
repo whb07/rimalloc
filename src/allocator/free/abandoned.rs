@@ -128,7 +128,7 @@ unsafe fn release_abandoned_ownership(
     // SAFETY: `atomic_tf` projects the retained live page's thread-free word;
     // `tf_expect` is the caller-provided owned observation and each failed CAS
     // refreshes it before the retry body examines the newly published head.
-    while !atomic_tf.release_acq_rel(&mut tf_expect) {
+    while !atomic_tf.release_ownership(&mut tf_expect) {
         #[cfg(feature = "bench-diagnostics")]
         crate::allocator::bench_diagnostics::ownership_release_cas_retry();
         crate::internal::mi_assert_internal!(tf_expect.is_owned());

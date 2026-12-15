@@ -13,7 +13,7 @@ fn head_bits(raw: usize) -> usize {
 }
 
 fn push_remote_word(cell: &LoomAtomicUsize, next: &LoomAtomicUsize, head: usize) {
-    let mut old = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire));
+    let mut old = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Relaxed));
     loop {
         next.store(head_bits(old.raw_addr()), LoomOrdering::Relaxed);
         let new = ThreadFreeWord::from_raw_addr(head | ThreadFreeWord::OWNED_BIT);
@@ -21,7 +21,7 @@ fn push_remote_word(cell: &LoomAtomicUsize, next: &LoomAtomicUsize, head: usize)
             old.raw_addr(),
             new.raw_addr(),
             LoomOrdering::AcqRel,
-            LoomOrdering::Acquire,
+            LoomOrdering::Relaxed,
         ) {
             Ok(_) => return,
             Err(actual) => old = ThreadFreeWord::from_raw_addr(actual),
@@ -30,40 +30,31 @@ fn push_remote_word(cell: &LoomAtomicUsize, next: &LoomAtomicUsize, head: usize)
 }
 
 fn collect_word(cell: &LoomAtomicUsize) -> usize {
-    let mut old = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Relaxed));
-    loop {
-        let head = head_bits(old.raw_addr());
-        if head == 0 {
-            return 0;
-        }
-        let new = old.without_head();
-        match cell.compare_exchange_weak(
-            old.raw_addr(),
-            new.raw_addr(),
-            LoomOrdering::AcqRel,
-            LoomOrdering::Acquire,
-        ) {
-            Ok(_) => return head,
-            Err(actual) => old = ThreadFreeWord::from_raw_addr(actual),
-        }
+    let old = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Relaxed));
+    assert!(old.is_owned());
+    if head_bits(old.raw_addr()) == 0 {
+        return 0;
     }
+    let prev =
+        ThreadFreeWord::from_raw_addr(cell.swap(ThreadFreeWord::OWNED_BIT, LoomOrdering::Acquire));
+    assert!(prev.is_owned());
+    head_bits(prev.raw_addr())
 }
 
 fn claim_word(cell: &LoomAtomicUsize) -> bool {
-    (cell.fetch_or(ThreadFreeWord::OWNED_BIT, LoomOrdering::AcqRel) & ThreadFreeWord::OWNED_BIT)
+    (cell.fetch_or(ThreadFreeWord::OWNED_BIT, LoomOrdering::Acquire) & ThreadFreeWord::OWNED_BIT)
         == 0
 }
 
 fn release_ownership_word(cell: &LoomAtomicUsize) -> bool {
+    let mut current = cell.load(LoomOrdering::Relaxed);
     loop {
-        let current = cell.load(LoomOrdering::Acquire);
         let current_word = ThreadFreeWord::from_raw_addr(current);
         let new = current_word.with_owner(ThreadFreeOwner::Unowned).raw_addr();
-        if cell
-            .compare_exchange_weak(current, new, LoomOrdering::AcqRel, LoomOrdering::Acquire)
-            .is_ok()
+        match cell.compare_exchange_weak(current, new, LoomOrdering::Release, LoomOrdering::Relaxed)
         {
-            return current_word.is_owned();
+            Ok(_) => return current_word.is_owned(),
+            Err(observed) => current = observed,
         }
     }
 }
@@ -391,7 +382,7 @@ fn push_remote_taking_ownership(
             old.raw_addr(),
             new.raw_addr(),
             LoomOrdering::AcqRel,
-            LoomOrdering::Acquire,
+            LoomOrdering::Relaxed,
         ) {
             Ok(_) => return !old.is_owned(),
             Err(actual) => old = ThreadFreeWord::from_raw_addr(actual),
@@ -464,8 +455,8 @@ fn remote_push_release_and_collect_acquire_publish_block_link() {
 
 /// Covers `Site.unown` (Release) + `Site.push` (Acquire): when a remote push
 /// takes ownership of an unowned abandoned page, the previous owner's plain
-/// page-field mutations before `release_acq_rel` must happen-before the pusher
-/// touches those page fields.
+/// page-field mutations before `release_ownership` must happen-before the
+/// pusher touches those page fields.
 #[test]
 fn unown_release_and_push_acquire_transfer_page_fields() {
     loom::model(|| {
@@ -496,7 +487,7 @@ fn unown_release_and_push_acquire_transfer_page_fields() {
 /// Covers `Site.mapSet` (Release) + `Site.findClear` (Acquire) and
 /// `Site.unown` (Release) + `Site.claim` (Acquire): mapping an abandoned page
 /// publishes its immutable header to bitmap claimers, and unowning publishes
-/// its mutable page fields to whoever wins `claim_acq_rel`.
+/// its mutable page fields to whoever wins `claim_ownership`.
 #[test]
 fn map_release_find_acquire_and_unown_release_claim_acquire_publish_page() {
     struct State {
@@ -521,7 +512,7 @@ fn map_release_find_acquire_and_unown_release_claim_acquire_publish_page() {
                 // `mapSet` (`BitmapRef::set_bit` on `pages_abandoned`)
                 assert_eq!(state.abandoned_bit.fetch_or(1, LoomOrdering::AcqRel), 0);
                 cell_write(&state.page_fields, 1);
-                // `unown` (`release_acq_rel`)
+                // `unown` (`release_ownership`)
                 assert!(release_ownership_word(&state.xthread_free));
             })
         };
@@ -529,7 +520,7 @@ fn map_release_find_acquire_and_unown_release_claim_acquire_publish_page() {
             // `findClear` (`BitmapRef::try_find_and_claim`)
             if (state.abandoned_bit.fetch_and(!1, LoomOrdering::AcqRel) & 1) != 0 {
                 assert_eq!(cell_read(&state.page_hdr), 0xCAFE);
-                // `claim` (`claim_acq_rel`)
+                // `claim` (`claim_ownership`)
                 if claim_word(&state.xthread_free) {
                     assert_eq!(cell_read(&state.page_fields), 1);
                     cell_write(&state.page_fields, 2);
@@ -741,5 +732,119 @@ fn page_map_release_store_and_acquire_lookup_publish_page_metadata() {
 
         register.join().expect("register thread failed");
         lookup.join().expect("lookup thread failed");
+    });
+}
+
+/// Covers `_mi_unchecked_ptr_page`'s relaxed three-level lookup after block
+/// hand-off (`free_resolves` / `userView`): once the program synchronizes
+/// hand-off of a live pointer, all three page-map loads (`PAGE_MAP`, top slot,
+/// submap slot) can be `Relaxed` and still observe initialized page metadata.
+#[test]
+fn page_map_unchecked_relaxed_lookup_after_block_handoff() {
+    struct State {
+        base: LoomAtomicUsize,
+        top_slot: LoomAtomicUsize,
+        submap_slot: LoomAtomicUsize,
+        page_meta: LoomUnsafeCell<usize>,
+        block_handoff: LoomAtomicUsize,
+    }
+
+    loom::model(|| {
+        let state = LoomArc::new(State {
+            base: LoomAtomicUsize::new(0),
+            top_slot: LoomAtomicUsize::new(0),
+            submap_slot: LoomAtomicUsize::new(0),
+            page_meta: LoomUnsafeCell::new(0),
+            block_handoff: LoomAtomicUsize::new(0),
+        });
+
+        let alloc_and_handoff = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                state.base.store(1, LoomOrdering::Release);
+                assert_eq!(
+                    state.top_slot.compare_exchange(
+                        0,
+                        1,
+                        LoomOrdering::AcqRel,
+                        LoomOrdering::Acquire,
+                    ),
+                    Ok(0)
+                );
+                cell_write(&state.page_meta, 0x1234);
+                state.submap_slot.store(1, LoomOrdering::Release);
+                // Program synchronizes handing the live pointer to another thread.
+                state.block_handoff.store(1, LoomOrdering::Release);
+            })
+        };
+        let unchecked_lookup = thread::spawn(move || {
+            if state.block_handoff.load(LoomOrdering::Acquire) == 0 {
+                return;
+            }
+            assert_eq!(state.base.load(LoomOrdering::Relaxed), 1);
+            assert_eq!(state.top_slot.load(LoomOrdering::Relaxed), 1);
+            assert_eq!(state.submap_slot.load(LoomOrdering::Relaxed), 1);
+            assert_eq!(cell_read(&state.page_meta), 0x1234);
+        });
+
+        alloc_and_handoff.join().expect("alloc thread failed");
+        unchecked_lookup.join().expect("lookup thread failed");
+    });
+}
+
+/// Covers `AtomicPageThreadId::compare_exchange_owner` using `Relaxed`/`Relaxed`
+/// while `page->theap` is published via `AtomicThreadFree::release_ownership`
+/// (`Release`) -> `claim_ownership` (`Acquire`), concurrently with a relaxed
+/// `HAS_INTERIOR_POINTERS` `fetch_or`.
+#[test]
+fn relaxed_xthread_id_cas_and_unown_release_publish_theap() {
+    struct State {
+        xthread_id: LoomAtomicUsize,
+        xthread_free: LoomAtomicUsize,
+        page_theap: LoomUnsafeCell<usize>,
+    }
+
+    loom::model(|| {
+        let initial = PageThreadId::from_parts(PageOwnerId::Abandoned, PageFlags::from_low_bits(0));
+        let state = LoomArc::new(State {
+            xthread_id: LoomAtomicUsize::new(initial.raw()),
+            xthread_free: LoomAtomicUsize::new(ThreadFreeWord::OWNED_BIT),
+            page_theap: LoomUnsafeCell::new(0),
+        });
+
+        let abandon = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                cell_write(&state.page_theap, 0x7777);
+                store_owner_word(&state.xthread_id, PageOwnerId::AbandonedMapped);
+                assert!(release_ownership_word(&state.xthread_free));
+            })
+        };
+        let mark_interior = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                state.xthread_id.fetch_or(
+                    PageFlags::HAS_INTERIOR_POINTERS.bits(),
+                    LoomOrdering::Relaxed,
+                );
+            })
+        };
+        let claim = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                if claim_word(&state.xthread_free) {
+                    assert_eq!(cell_read(&state.page_theap), 0x7777);
+                    cell_write(&state.page_theap, 0x8888);
+                    store_owner_word(&state.xthread_id, PageOwnerId::Abandoned);
+                }
+            })
+        };
+
+        abandon.join().expect("abandon thread failed");
+        mark_interior.join().expect("mark interior thread failed");
+        claim.join().expect("claim thread failed");
+
+        let final_tid = PageThreadId::new(state.xthread_id.load(LoomOrdering::Acquire));
+        assert!(final_tid.flags().contains(PageFlags::HAS_INTERIOR_POINTERS));
     });
 }

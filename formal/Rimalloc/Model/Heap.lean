@@ -11,7 +11,7 @@ only `mi_heap_destroy` (called by `Heap::drop` in the safe API and by
 1. unlinks the heap from `subproc.heaps` and frees its theaps
    (`mi_heap_teardown_owned` → `mi_heap_free_theaps_in`). For each theap with
    live pages, `mi_theap_detach_pages_for_heap_teardown` clears its queues,
-   sets the owned bit on every active page (`claim_acq_rel`), clears
+   sets the owned bit on every active page (`claim_ownership`), clears
    `page->theap` (marking the page abandoned), and pushes non-arena (OS) pages
    onto `heap.os_abandoned_pages`;
 2. walks every remaining arena page (`(*arena_pages).pages` bitmaps) and every

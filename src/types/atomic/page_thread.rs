@@ -1,7 +1,8 @@
 //! Atomic helpers for the page `xthread_id` tagged owner word.
 //!
-//! This module owns the page thread-id word protocol: relaxed flag updates,
-//! owner stores, and release CAS transitions over `PageThreadId`.
+//! This module owns the page thread-id word protocol: relaxed flag updates and
+//! relaxed RMW owner transitions over `PageThreadId` (all loads of `xthread_id`
+//! are `Relaxed`, and plain page-field publication travels via `xthread_free`).
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -48,26 +49,24 @@ impl AtomicPageThreadId {
     /// any concurrently updated flag bits (such as `HAS_INTERIOR_POINTERS`).
     #[inline(always)]
     pub(crate) fn store_owner(&self, owner: PageOwnerId) {
-        let mut raw_current = self.0.load(Ordering::Relaxed);
+        let mut current = self.load();
         loop {
             // `with_owner` preserves the existing flag bits from the observed
             // word; retrying on mismatch avoids clobbering concurrent `set_flags`
             // read-modify-writes.
-            let new = PageThreadId::new(raw_current).with_owner(owner);
-            match self.0.compare_exchange_weak(
-                raw_current,
-                new.raw(),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => raw_current = actual,
+            let new = current.with_owner(owner);
+            if self.compare_exchange_owner(&mut current, new) {
+                break;
             }
         }
     }
 
-    /// Release-CAS the page's tagged thread id from `expected` to `new`.
+    /// Relaxed-CAS the page's tagged thread id from `expected` to `new`.
     /// On failure, updates `expected` with the observed typed value.
+    ///
+    /// Every load of `xthread_id` is `Relaxed` (`Proofs/ThreadId.lean`), and
+    /// plain page fields (including `page->theap`) are published via
+    /// `AtomicThreadFree::release_ownership` (`Release`), so `Relaxed` suffices.
     #[inline(always)]
     pub(crate) fn compare_exchange_owner(
         &self,
@@ -77,7 +76,7 @@ impl AtomicPageThreadId {
         match self.0.compare_exchange_weak(
             expected.raw(),
             new.raw(),
-            Ordering::Release,
+            Ordering::Relaxed,
             Ordering::Relaxed,
         ) {
             Ok(_) => true,

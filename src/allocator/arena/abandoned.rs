@@ -85,7 +85,7 @@ pub(super) unsafe fn mi_abandoned_page_unown(
             tf_old = atomic_tf.load_relaxed();
         }
         crate::internal::mi_assert_internal!(tf_old.head().is_none());
-        if atomic_tf.release_acq_rel(&mut tf_old) {
+        if atomic_tf.release_ownership(&mut tf_old) {
             return crate::types::PageAbandonOutcome::Abandoned;
         }
     }

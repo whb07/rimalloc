@@ -723,6 +723,29 @@ pub(crate) unsafe fn _mi_page_map_unregister(page: *mut Page) {
     unsafe { mi_page_map_write_range_prim(ptr::null_mut(), idx, sub_idx, slice_count) };
 }
 
+/// A count that grows by exactly the bytes the page map commits as it covers
+/// new address ranges: chunks of the top-level table and new submaps. That
+/// memory is kept for the process lifetime, so a test comparing committed
+/// bytes before and after an allocation subtracts this growth.
+#[cfg(all(test, feature = "std", not(miri)))]
+pub(crate) fn page_map_committed_bytes() -> usize {
+    let chunk_bytes = MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>();
+    let mut bytes = PAGE_MAP_COMMIT.load(Ordering::Acquire).count_ones() as usize * chunk_bytes;
+    for index in 0..PAGE_MAP_COUNT.load(Ordering::Acquire) {
+        let Some(idx) = crate::types::PageMapIndex::new(index) else {
+            break;
+        };
+        // SAFETY: a committed top-level entry below the runtime count is
+        // readable; the process-lifetime page map is never torn down here.
+        if mi_page_map_commit_status(idx).is_committed()
+            && !unsafe { _mi_page_map_at(idx) }.is_null()
+        {
+            bytes += MI_PAGE_MAP_SUB_SIZE;
+        }
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

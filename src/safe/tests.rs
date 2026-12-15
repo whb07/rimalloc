@@ -504,6 +504,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         Rimalloc.collect(true);
 
         let baseline = Stats::capture().committed_bytes;
+        let page_map_baseline = crate::allocator::page_map::page_map_committed_bytes();
         for _ in 0..4 {
             let block = Rimalloc.allocate_zeroed(over_os).unwrap();
             assert_eq!((block.as_ptr().cast::<u8>() as usize) % (256 * 1024), 0);
@@ -521,7 +522,11 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
             crate::allocator::os::_mi_os_free(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
         }
         Rimalloc.collect(true);
-        assert_eq!(Stats::capture().committed_bytes, baseline);
+        // A fresh OS mapping in a 512 MiB region the page map has not covered
+        // yet adds page-map metadata, which is kept.
+        let page_map_growth =
+            (crate::allocator::page_map::page_map_committed_bytes() - page_map_baseline) as u64;
+        assert_eq!(Stats::capture().committed_bytes, baseline + page_map_growth);
     }
 
     // 3. Extreme `purge_delay_ms` values with `collect(true)` must never
@@ -547,6 +552,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         };
         Rimalloc.collect(true);
         let idle = Stats::capture().committed_bytes;
+        let page_map_idle = crate::allocator::page_map::page_map_committed_bytes();
         Config::set_purge_delay_ms(60_000);
         let big = Layout::from_size_align(8 << 20, 4096).unwrap();
         let block = Rimalloc.allocate(big).unwrap();
@@ -564,9 +570,16 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         assert!(purged_bytes() - purged_before >= 8 << 20);
         // A decommit lowers the committed count only where the memory then
         // has to be committed again before use: debug and `secure` builds.
+        // When the block is the first use of a 512 MiB region, the page map
+        // commits a submap for it, which stays committed.
         let committed = Stats::capture().committed_bytes;
+        let page_map_growth =
+            (crate::allocator::page_map::page_map_committed_bytes() - page_map_idle) as u64;
         if crate::internal::MI_DEBUG || crate::internal::MI_SECURE {
-            assert!(committed <= idle, "{idle} -> {queued} -> {committed}");
+            assert!(
+                committed <= idle + page_map_growth,
+                "{idle} -> {queued} -> {committed} (page map grew {page_map_growth})"
+            );
         } else {
             assert_eq!(committed, queued);
         }

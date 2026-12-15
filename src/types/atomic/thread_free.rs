@@ -203,8 +203,10 @@ impl AtomicThreadFree {
         if old.head().is_none() {
             return DetachedRemoteList(None);
         }
-        let owned_empty = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned);
-        let prev = ThreadFreeWord::from_raw(self.0.swap(owned_empty.raw(), Ordering::Acquire));
+        let prev = ThreadFreeWord::from_raw(
+            self.0
+                .swap(ThreadFreeWord::owned_empty().raw(), Ordering::Acquire),
+        );
         crate::internal::mi_debug_assert!(prev.is_owned());
         DetachedRemoteList(prev.head())
     }

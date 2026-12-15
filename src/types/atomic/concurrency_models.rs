@@ -792,9 +792,10 @@ fn page_map_unchecked_relaxed_lookup_after_block_handoff() {
     });
 }
 
-/// Covers `AtomicPageThreadId::compare_exchange_owner` using `Relaxed`/`Relaxed`
-/// while `page->theap` is published via `AtomicThreadFree::release_ownership`
-/// (`Release`) -> `claim_ownership` (`Acquire`), concurrently with a relaxed
+/// Covers `AtomicPageThreadId::store_owner` using `Relaxed`/`Relaxed` while
+/// `page->theap` and the mapped owner state (`holder_mapped_iff`) are
+/// published via `AtomicThreadFree::release_ownership` (`Release`) ->
+/// `claim_ownership` (`Acquire`), concurrently with a relaxed
 /// `HAS_INTERIOR_POINTERS` `fetch_or`.
 #[test]
 fn relaxed_xthread_id_cas_and_unown_release_publish_theap() {
@@ -833,9 +834,12 @@ fn relaxed_xthread_id_cas_and_unown_release_publish_theap() {
             let state = LoomArc::clone(&state);
             thread::spawn(move || {
                 if claim_word(&state.xthread_free) {
+                    assert!(
+                        PageThreadId::new(state.xthread_id.load(LoomOrdering::Relaxed))
+                            .is_abandoned_mapped()
+                    );
                     assert_eq!(cell_read(&state.page_theap), 0x7777);
                     cell_write(&state.page_theap, 0x8888);
-                    store_owner_word(&state.xthread_id, PageOwnerId::Abandoned);
                 }
             })
         };
@@ -845,6 +849,7 @@ fn relaxed_xthread_id_cas_and_unown_release_publish_theap() {
         claim.join().expect("claim thread failed");
 
         let final_tid = PageThreadId::new(state.xthread_id.load(LoomOrdering::Acquire));
+        assert!(final_tid.is_abandoned_mapped());
         assert!(final_tid.flags().contains(PageFlags::HAS_INTERIOR_POINTERS));
     });
 }

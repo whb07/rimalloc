@@ -52,12 +52,11 @@ blocks. Taking or claiming ownership must go through `claim_ownership` or
 
 Page owner and flag transitions are represented through `AtomicPageThreadId`.
 Every load and atomic read-modify-write on `xthread_id` (`load`, `set_flags`,
-`store_owner`, `compare_exchange_owner`) uses `Relaxed` ordering: every write
-is an atomic RMW preserving concurrent flag bits (`HAS_INTERIOR_POINTERS`,
-`IN_FULL_QUEUE`), and plain page-field publication (including `page->theap`)
-travels via `AtomicThreadFree::release_ownership` (`Release`) →
-`claim_ownership` / `try_push` (`Acquire`) as proved in
-`formal/Rimalloc/Proofs/ThreadId.lean`.
+`store_owner`) uses `Relaxed` ordering: every write is an atomic RMW preserving
+concurrent flag bits (`HAS_INTERIOR_POINTERS`, `IN_FULL_QUEUE`), and plain
+page-field publication (including `page->theap`) travels via
+`AtomicThreadFree::release_ownership` (`Release`) → `claim_ownership` /
+`try_push` (`Acquire`) as proved in `formal/Rimalloc/Proofs/ThreadId.lean`.
 
 ## Page Map And Metadata Publication
 

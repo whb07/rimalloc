@@ -29,15 +29,11 @@ fn atomic_page_thread_id_updates_owner_and_flags() {
     assert!(stored.flags().contains(PageFlags::HAS_INTERIOR_POINTERS));
     assert!(stored.flags().contains(PageFlags::IN_FULL_QUEUE));
 
-    let desired = PageThreadId::from_parts(PageOwnerId::Abandoned, stored.flags());
-    let mut expected = PageThreadId::new(0);
-    assert!(!field.compare_exchange_owner(&mut expected, desired));
-    assert_eq!(expected.raw(), stored.raw());
-
-    while !field.compare_exchange_owner(&mut expected, desired) {
-        assert_eq!(expected.raw(), stored.raw());
-    }
-    assert!(field.load().is_abandoned());
+    field.store_owner(PageOwnerId::Abandoned);
+    let updated = field.load();
+    assert!(updated.is_abandoned());
+    assert!(updated.flags().contains(PageFlags::HAS_INTERIOR_POINTERS));
+    assert!(updated.flags().contains(PageFlags::IN_FULL_QUEUE));
 }
 
 #[test]

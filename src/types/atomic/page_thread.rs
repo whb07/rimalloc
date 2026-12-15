@@ -47,42 +47,24 @@ impl AtomicPageThreadId {
 
     /// Update the owner encoding of `xthread_id` while atomically preserving
     /// any concurrently updated flag bits (such as `HAS_INTERIOR_POINTERS`).
-    #[inline(always)]
-    pub(crate) fn store_owner(&self, owner: PageOwnerId) {
-        let mut current = self.load();
-        loop {
-            // `with_owner` preserves the existing flag bits from the observed
-            // word; retrying on mismatch avoids clobbering concurrent `set_flags`
-            // read-modify-writes.
-            let new = current.with_owner(owner);
-            if self.compare_exchange_owner(&mut current, new) {
-                break;
-            }
-        }
-    }
-
-    /// Relaxed-CAS the page's tagged thread id from `expected` to `new`.
-    /// On failure, updates `expected` with the observed typed value.
     ///
     /// Every load of `xthread_id` is `Relaxed` (`Proofs/ThreadId.lean`), and
     /// plain page fields (including `page->theap`) are published via
     /// `AtomicThreadFree::release_ownership` (`Release`), so `Relaxed` suffices.
     #[inline(always)]
-    pub(crate) fn compare_exchange_owner(
-        &self,
-        expected: &mut PageThreadId,
-        new: PageThreadId,
-    ) -> bool {
-        match self.0.compare_exchange_weak(
-            expected.raw(),
-            new.raw(),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => true,
-            Err(observed) => {
-                *expected = PageThreadId::new(observed);
-                false
+    pub(crate) fn store_owner(&self, owner: PageOwnerId) {
+        let mut current = self.0.load(Ordering::Relaxed);
+        loop {
+            // `with_owner` preserves the existing flag bits from the observed
+            // word; retrying on mismatch avoids clobbering concurrent `set_flags`
+            // read-modify-writes.
+            let new = PageThreadId::new(current).with_owner(owner).raw();
+            match self
+                .0
+                .compare_exchange_weak(current, new, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(observed) => current = observed,
             }
         }
     }

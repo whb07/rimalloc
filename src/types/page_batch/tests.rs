@@ -44,10 +44,7 @@ impl SyntheticPage {
             (*raw_page).start = self.blocks.cast();
             page.set_keys(crate::types::PageKeys::disabled());
             page.thread_free_cell()
-                .store_relaxed(crate::types::ThreadFreeWord::from_parts(
-                    None,
-                    crate::types::ThreadFreeOwner::Owned,
-                ));
+                .store_relaxed(crate::types::ThreadFreeWord::owned_empty());
         }
         self.page = Some(page);
     }

@@ -185,11 +185,11 @@ Caveats before taking any of these:
 
 ### The thread-id word needs no acquire or release
 
-Every load and RMW of `xthread_id` (`load`, `set_flags`, `store_owner`,
-`compare_exchange_owner`) now uses `Relaxed` in rimalloc: plain page fields
-(including `page->theap`) are published exclusively via
-`AtomicThreadFree::release_ownership` (`Release`) → `claim_ownership` /
-`try_push` (`Acquire`), verified by both Lean (`Proofs/ThreadId.lean`) and Loom
+Every load and RMW of `xthread_id` (`load`, `set_flags`, `store_owner`) now
+uses `Relaxed` in rimalloc: plain page fields (including `page->theap`) are
+published exclusively via `AtomicThreadFree::release_ownership` (`Release`) →
+`claim_ownership` / `try_push` (`Acquire`), verified by both Lean
+(`Proofs/ThreadId.lean`) and Loom
 (`relaxed_xthread_id_cas_and_unown_release_publish_theap`).
 
 ### Must not be removed
@@ -260,7 +260,7 @@ claims rest on the Lean proofs, and the link to the Rust code is review only.
    rimalloc now uses wait-free `Acquire` `swap` in `detach_head`, `Acquire`
    `fetch_or` in `claim_ownership`, `Release` CAS (`Relaxed` failure) in
    `release_ownership`, `Relaxed` CAS failure in `try_push`, `Relaxed` CAS in
-   `AtomicPageThreadId::compare_exchange_owner`, and `Relaxed` loads in
+   `AtomicPageThreadId::store_owner`, and `Relaxed` loads in
    `_mi_unchecked_ptr_page`. Keep `AcqRel` on all six bitmap sites (the Loom
    `chunkmap` test demonstrates that dropping `Release` on `chunkmap` set or
    `Acquire` on `chunkmap` clear breaks Dekker visibility).

@@ -1359,10 +1359,7 @@ unsafe fn mi_arenas_page_alloc_fresh(
     unsafe {
         page_ptr
             .thread_free_cell()
-            .store_relaxed(crate::types::ThreadFreeWord::from_parts(
-                None,
-                crate::types::ThreadFreeOwner::Owned,
-            ));
+            .store_relaxed(crate::types::ThreadFreeWord::owned_empty());
     }
     // Keep memid diagnostics and page metadata synchronized before the pending
     // transaction enters registered state.

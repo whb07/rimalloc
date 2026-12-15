@@ -17,8 +17,8 @@ use crate::types::{
     DiagnosticError, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr,
 };
 #[cfg(feature = "guarded")]
-use crate::types::GuardedConfig;
-use crate::types::{mi_theap_t, mi_tld_t};
+use crate::types::GuardedSampler;
+use crate::types::{ThreadHeap, Tld};
 
 use super::{
     MAIN_THREAD_ID, _mi_is_theap_main, _mi_theap_cached_set, _mi_theap_default_set, mi_heap_main,
@@ -33,7 +33,7 @@ use super::{
 /// satisfying `done_typed` for the complete teardown. Null requests teardown of
 /// the current thread's published default heap. No incompatible concurrent
 /// attach, relink, teardown, or non-refcounted metadata access is permitted.
-pub(super) unsafe fn done(theap: *mut mi_theap_t) {
+pub(super) unsafe fn done(theap: *mut ThreadHeap) {
     let mut default_theap = theap;
     if default_theap.is_null() {
         default_theap = mi_theap_main_tls_peek();
@@ -74,7 +74,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
     crate::allocator::threadlocal::_mi_thread_locals_thread_done();
 
     let default_theap = default_theap.ptr().as_ptr();
-    let tld = unsafe { (*default_theap).tld };
+    let tld = unsafe { (*default_theap).tld_local() };
     let heap = mi_heap_main();
     if !heap.is_null() {
         unsafe { (*heap).stats.threads.decrease(1) };
@@ -107,7 +107,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
 /// teardown are excluded. Concurrent atomic option updates and protocol
 /// remote-free publication remain permitted. Without `guarded`, the pointer is
 /// not accessed.
-pub(super) unsafe fn guarded_init(theap: *mut mi_theap_t) {
+pub(super) unsafe fn guarded_init(theap: *mut ThreadHeap) {
     #[cfg(feature = "guarded")]
     {
         let Some(theap) = ThreadHeapPtr::new(theap) else {
@@ -141,41 +141,14 @@ pub(super) unsafe fn guarded_init(theap: *mut mi_theap_t) {
         }
         let size_min = option_get_clamp(OptionId::GuardedMin, 0, i64::MAX) as usize;
         let size_max = option_get_clamp(OptionId::GuardedMax, 0, i64::MAX) as usize;
-        let config = GuardedConfig::from_clamped_raw(
-            size_min,
-            if size_min > size_max {
-                size_min
-            } else {
-                size_max
-            },
-            sample_rate,
-            sample_count,
-        );
+        let sampler = GuardedSampler::from_clamped(size_min, size_max, sample_rate, sample_count);
         // SAFETY: the successful locality probe and caller contract keep the
-        // heap live and its guarded fields exclusively mutable; the safe policy
-        // calculations above produced a normalized configuration.
-        unsafe { guarded_init_typed(theap, config) };
+        // heap live and its guarded sampler exclusively mutable.
+        unsafe { (*theap.ptr().as_ptr()).guarded = sampler };
     }
     #[cfg(not(feature = "guarded"))]
     {
         let _ = theap;
-    }
-}
-
-#[cfg(feature = "guarded")]
-/// # Safety
-/// `theap` must remain a live current-thread heap whose guarded configuration
-/// fields are exclusively mutable for this initialization.
-unsafe fn guarded_init_typed(theap: ThreadHeapLocal, config: GuardedConfig) {
-    let theap = theap.ptr().as_ptr();
-    // SAFETY: the typed witness and function contract keep the four guarded
-    // fields exclusively writable; `GuardedConfig` carries normalized bounds
-    // and sampling values.
-    unsafe {
-        (*theap).guarded_size_min = config.size_min().get();
-        (*theap).guarded_size_max = config.size_max().get();
-        (*theap).guarded_sample_rate = config.sample_rate().get();
-        (*theap).guarded_sample_count = config.sample_count().get();
     }
 }
 
@@ -190,7 +163,7 @@ unsafe fn guarded_init_typed(theap: ThreadHeapLocal, config: GuardedConfig) {
 /// concurrent local allocation/configuration, and teardown are excluded.
 /// Concurrent atomic option updates and protocol remote-free publication remain
 /// permitted.
-pub(super) unsafe fn options_init(theap: *mut mi_theap_t) {
+pub(super) unsafe fn options_init(theap: *mut ThreadHeap) {
     let Some(theap) = ThreadHeapPtr::new(theap) else {
         return;
     };
@@ -219,7 +192,7 @@ unsafe fn options_init_typed(theap: ThreadHeapLocal) {
     // option storage and valid, non-unwinding diagnostics before the three
     // ordered stores.
     unsafe {
-        let policy = crate::allocator::policy::ActivePolicy::thread_heap_policy();
+        let policy = crate::allocator::policy::CompatPolicy::thread_heap_policy();
         (*theap).allow_page_reclaim = policy.allow_page_reclaim();
         (*theap).allow_page_abandon = policy.allow_page_abandon();
         (*theap).page_full_retain = policy.page_full_retain().get();
@@ -252,19 +225,19 @@ pub(super) fn theap_main_init() {
 }
 
 #[inline(always)]
-fn tld_alloc_non_main() -> *mut mi_tld_t {
+fn tld_alloc_non_main() -> *mut Tld {
     // SAFETY: `subproc_main` is the non-null process-lifetime static subprocess,
     // and `_mi_meta_zalloc` allocates a fresh zeroed TLD block.
     unsafe {
         let main_subproc = SubprocPtr::new_unchecked(super::subproc::main_addr());
-        let Some(alloc) = _mi_meta_zalloc(size_of::<mi_tld_t>()) else {
+        let Some(alloc) = _mi_meta_zalloc(size_of::<Tld>()) else {
             _mi_error_message_fmt(
                 DiagnosticError::OutOfMemory,
                 format_args!("unable to allocate memory for thread local data\n"),
             );
             return ptr::null_mut();
         };
-        let tld_raw = alloc.ptr.as_ptr().cast::<mi_tld_t>();
+        let tld_raw = alloc.ptr.as_ptr().cast::<Tld>();
         let tld = TldPtr::new_unchecked(tld_raw);
         ptr::write(tld.memid_ptr(), alloc.memid);
         tld.set_thread_heaps(None);
@@ -275,7 +248,7 @@ fn tld_alloc_non_main() -> *mut mi_tld_t {
         let thread_seq = main_subproc
             .thread_total_count_cell()
             .fetch_add(1, Ordering::Relaxed);
-        tld.set_thread_seq(crate::types::ThreadSeq::new(thread_seq));
+        tld.set_thread_seq(thread_seq);
         tld.set_is_in_threadpool(crate::pal::thread_is_in_threadpool());
         crate::allocator::page::MI_PROCESS_MULTI_THREADED.store(true, Ordering::Relaxed);
         tld.as_ptr()
@@ -283,14 +256,14 @@ fn tld_alloc_non_main() -> *mut mi_tld_t {
 }
 
 #[inline(never)]
-fn tld_free(tld: *mut mi_tld_t) {
+fn tld_free(tld: *mut Tld) {
     if tld.is_null() {
         return;
     }
-    // SAFETY: `tld` must point to a valid local `mi_tld_t`.
+    // SAFETY: `tld` must point to a valid local `Tld`.
     unsafe {
         if !ptr::eq(tld, TLD_MAIN.as_ptr()) {
-            _mi_meta_free(tld.cast::<c_void>(), size_of::<mi_tld_t>(), (*tld).memid);
+            _mi_meta_free(tld.cast::<c_void>(), size_of::<Tld>(), (*tld).memid);
         }
     }
 }
@@ -299,7 +272,7 @@ fn tld_free(tld: *mut mi_tld_t) {
 /// initializing its thread-local state when necessary. On initialization
 /// failure, the static empty sentinel is returned. The raw pointer carries no
 /// lifetime or dereference permission.
-pub(super) fn default_safe() -> *mut mi_theap_t {
+pub(super) fn default_safe() -> *mut ThreadHeap {
     // SAFETY: the bootstrap TLS lookup tolerates unset dynamic keys/slots and
     // normalizes a null current-thread value to the static empty sentinel; any
     // nonnull TLS value is allocator-owned current-thread metadata.
@@ -328,7 +301,7 @@ pub(super) fn default_safe() -> *mut mi_theap_t {
 /// and caching its TLS association when necessary. On initialization failure,
 /// the static empty sentinel is returned. The raw pointer carries no lifetime
 /// or dereference permission.
-pub(super) fn main_safe() -> *mut mi_theap_t {
+pub(super) fn main_safe() -> *mut ThreadHeap {
     let mut theap = mi_theap_main_tls_peek();
     if theap.is_null() {
         // Initialize this thread before reading and caching its main-heap TLS
@@ -363,7 +336,7 @@ pub(super) fn main_safe() -> *mut mi_theap_t {
 }
 
 #[inline(always)]
-pub(super) fn init_default() -> *mut mi_theap_t {
+pub(super) fn init_default() -> *mut ThreadHeap {
     // SAFETY: `mi_process_init_inner` reaches this point after establishing the
     // primitive and allocator TLS scaffolding, while `init` first completes
     // process initialization. Both are the current thread's initialization

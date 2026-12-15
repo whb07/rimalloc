@@ -74,7 +74,7 @@ pub(crate) use mi_debug_assert as mi_assert_internal;
 
 #[inline]
 pub(crate) fn _mi_is_aligned(p: *const c_void, alignment: usize) -> bool {
-    crate::core_types::ptr_is_aligned(p, alignment)
+    crate::types::ptr_is_aligned(p, alignment)
 }
 
 #[inline]
@@ -103,12 +103,12 @@ pub(crate) const fn _mi_align_down(sz: usize, alignment: usize) -> usize {
 
 #[inline]
 pub(crate) fn _mi_align_up_ptr(p: *const c_void, alignment: usize) -> *mut c_void {
-    crate::core_types::ptr_align_up(p, alignment)
+    crate::types::ptr_align_up(p, alignment)
 }
 
 #[inline]
 pub(crate) fn _mi_align_down_ptr(p: *const c_void, alignment: usize) -> *mut c_void {
-    crate::core_types::ptr_align_down(p, alignment)
+    crate::types::ptr_align_down(p, alignment)
 }
 
 /// # Safety

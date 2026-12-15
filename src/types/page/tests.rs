@@ -1,5 +1,4 @@
 use super::*;
-use core::mem::MaybeUninit;
 
 #[test]
 fn page_thread_id_splits_owner_and_flags() {
@@ -109,22 +108,6 @@ fn page_flags_new_rejects_bits_outside_flag_mask() {
         Some(MI_PAGE_FLAG_MASK)
     );
     assert!(PageFlags::new(MI_PAGE_FLAG_MASK + 1).is_none());
-}
-
-#[test]
-fn registered_page_range_preserves_registration_domain() {
-    let mut raw = MaybeUninit::<crate::types::mi_page_t>::zeroed();
-    let page = unsafe { PagePtr::new_unchecked(raw.as_mut_ptr()) };
-    let index = PageMapPrimaryIndex::new(7).expect("valid page-map index");
-    let sub_index = PageMapSubIndex::new(3).expect("valid page-map sub-index");
-    let slice_count = SliceCount::from_usize(5).expect("valid slice count");
-
-    let range = unsafe { RegisteredPageRange::new_unchecked(page, index, sub_index, slice_count) };
-
-    assert_eq!(range.page().as_ptr(), page.as_ptr());
-    assert_eq!(range.index(), index);
-    assert_eq!(range.sub_index(), sub_index);
-    assert_eq!(range.slice_count(), slice_count);
 }
 
 #[test]

@@ -1,8 +1,8 @@
 use crate::allocator::alloc::_mi_page_malloc_zero_typed;
 use crate::allocator::thread_heap::mi_theap_malloc_use_guarded;
 use crate::allocator::tracking::mi_track_malloc;
-use crate::core_types::AllocatedBlock;
-use crate::types::{MI_SMALL_SIZE_MAX, mi_theap_t};
+use crate::types::AllocatedBlock;
+use crate::types::{MI_SMALL_SIZE_MAX, ThreadHeap};
 
 use super::{
     MI_GUARDED, MI_PAGE_MAX_OVERALLOC_ALIGN, aligned_layout_or_report,
@@ -14,7 +14,7 @@ use super::{
 /// `theap` must be null only when lazy thread-heap initialization is enabled, or otherwise valid.
 /// `alignment` must be a non-zero power of two.
 pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at(
-    theap: *mut mi_theap_t,
+    theap: *mut ThreadHeap,
     size: usize,
     alignment: usize,
     offset: usize,
@@ -28,15 +28,15 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at(
 /// # Safety
 /// `theap` must be `None` only when lazy thread-heap initialization is enabled.
 pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at_req(
-    theap: Option<crate::core_types::ThreadHeapLocal>,
-    layout: crate::core_types::LayoutRequest,
-    alignment: crate::core_types::Alignment,
-    offset: crate::core_types::AlignmentOffset,
+    theap: Option<crate::types::ThreadHeapLocal>,
+    layout: crate::types::LayoutRequest,
+    alignment: crate::types::Alignment,
+    offset: usize,
 ) -> Option<AllocatedBlock> {
     let size = layout.requested().get();
     let alignment_raw = alignment.get();
-    let offset_raw = offset.get();
-    let zero = layout.zeroed() == crate::core_types::Zeroed::Yes;
+    let offset_raw = offset;
+    let zero = layout.zeroed() == crate::types::Zeroed::Yes;
 
     if let Some(local_theap) = theap
         && MI_GUARDED
@@ -68,7 +68,7 @@ pub(crate) unsafe fn mi_theap_malloc_zero_aligned_at_req(
                         local_theap,
                         available,
                         padded,
-                        crate::core_types::Zeroed::from_bool(zero),
+                        crate::types::Zeroed::from_bool(zero),
                     )
                 };
                 crate::internal::mi_assert_internal!(

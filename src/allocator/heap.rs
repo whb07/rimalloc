@@ -19,20 +19,20 @@ use crate::allocator::threadlocal::{
 };
 use crate::internal::atomic::AllocLock;
 #[cfg(mi_os_process)]
-use crate::core_types::MainHeap;
-use crate::core_types::{DiagnosticError, HeapPtr, OwnedHeap, SubprocPtr};
+use crate::types::MainHeap;
+use crate::types::{DiagnosticError, HeapPtr, OwnedHeap, SubprocPtr};
 use crate::allocator::init::_mi_is_heap_main;
 use crate::allocator::alloc::mi_heap_zalloc;
 use crate::allocator::free::mi_free;
 use crate::pal;
-use crate::types::{mi_heap_t, mi_theap_t};
+use crate::types::{HeapMeta, ThreadHeap};
 
 /// # Safety
 ///
 /// The allocator runtime must be initialized or safe to initialize on this
 /// thread. The returned heap, when non-null, owns initialized metadata linked
 /// into its subprocess and must later be released through heap destruction.
-pub(crate) unsafe fn mi_heap_new() -> *mut mi_heap_t {
+pub(crate) unsafe fn mi_heap_new() -> *mut HeapMeta {
     crate::allocator::init::mi_thread_init();
     let heap_main = mi_heap_main();
     if heap_main.is_null() {
@@ -40,9 +40,9 @@ pub(crate) unsafe fn mi_heap_new() -> *mut mi_heap_t {
     }
     // SAFETY: `heap_main` is the initialized allocation owner. The construction
     // contract keeps allocator callbacks and state valid; a nonnull result is
-    // uniquely owned zeroed storage for one complete `mi_heap_t`.
+    // uniquely owned zeroed storage for one complete `HeapMeta`.
     let heap =
-        unsafe { mi_heap_zalloc(heap_main, core::mem::size_of::<mi_heap_t>()) }.cast::<mi_heap_t>();
+        unsafe { mi_heap_zalloc(heap_main, core::mem::size_of::<HeapMeta>()) }.cast::<HeapMeta>();
     if heap.is_null() {
         return ptr::null_mut();
     }
@@ -66,12 +66,9 @@ pub(crate) unsafe fn mi_heap_new() -> *mut mi_heap_t {
     unsafe {
         (*heap).theap = Some(theap_slot);
         (*heap).subproc = (*heap_main).subproc;
-        (*heap).heap_seq = crate::core_types::HeapSeq::new(
-            (*(*heap_main).subproc)
-                .heap_total_count
-                .fetch_add(1, Ordering::Relaxed),
-        )
-        .get();
+        (*heap).heap_seq = (*(*heap_main).subproc)
+            .heap_total_count
+            .fetch_add(1, Ordering::Relaxed);
         ptr::addr_of_mut!((*heap).theaps_lock).write(AllocLock::new());
         ptr::addr_of_mut!((*heap).os_abandoned_pages_lock).write(AllocLock::new());
         ptr::addr_of_mut!((*heap).arena_pages_lock).write(AllocLock::new());
@@ -173,7 +170,7 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
         for arena_pages in &mut (*heap_raw).arena_pages {
             let pages = arena_pages.swap(ptr::null_mut(), Ordering::Relaxed);
             if !pages.is_null() {
-                mi_free(pages);
+                mi_free(pages.cast());
             }
         }
     }
@@ -228,7 +225,7 @@ unsafe fn mi_heap_teardown_owned(heap: OwnedHeap) {
 /// after destruction starts, except through allocator teardown internals.
 #[cfg(mi_os_process)]
 #[inline(never)]
-pub(crate) unsafe fn _mi_heap_force_destroy(heap: *mut mi_heap_t) {
+pub(crate) unsafe fn _mi_heap_force_destroy(heap: *mut HeapMeta) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;
     };
@@ -266,7 +263,7 @@ unsafe fn mi_heap_force_destroy_main(heap: MainHeap) {
 ///
 /// `heap` may be null. A non-null heap must be live, must not be the main heap,
 /// and must not be used again after this call returns.
-pub(crate) unsafe fn mi_heap_destroy(heap: *mut mi_heap_t) {
+pub(crate) unsafe fn mi_heap_destroy(heap: *mut HeapMeta) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;
     };
@@ -282,8 +279,8 @@ pub(crate) unsafe fn mi_heap_destroy(heap: *mut mi_heap_t) {
 /// `heap` must remain live for this call, and any active thread heap for
 /// `heap` must be exclusively owned by the calling thread. `p` may be null or
 /// arbitrary.
-pub(crate) unsafe fn mi_heap_contains(heap: *const mi_heap_t, p: *const c_void) -> bool {
-    let Some(target_page) = crate::core_types::PagePtr::new(unsafe { _mi_safe_ptr_page(p) })
+pub(crate) unsafe fn mi_heap_contains(heap: *const HeapMeta, p: *const c_void) -> bool {
+    let Some(target_page) = crate::types::PagePtr::new(unsafe { _mi_safe_ptr_page(p) })
     else {
         return false;
     };
@@ -292,12 +289,7 @@ pub(crate) unsafe fn mi_heap_contains(heap: *const mi_heap_t, p: *const c_void) 
     };
     // SAFETY: `heap_ptr` is live and `_mi_heap_contains_page_local` never
     // dereferences `target_page`.
-    unsafe {
-        crate::allocator::arena::_mi_heap_contains_page_local(
-            crate::types::BorrowedHeap::new_unchecked(heap_ptr),
-            target_page,
-        )
-    }
+    unsafe { crate::allocator::arena::_mi_heap_contains_page_local(heap_ptr, target_page) }
 }
 
 /// # Safety
@@ -325,7 +317,7 @@ pub(crate) unsafe fn mi_check_owned(p: *const c_void) -> bool {
 /// this same heap-local TLS slot, and must not unwind. Failure after publishing
 /// the BUSY sentinel restores the slot to null before returning.
 #[inline(never)]
-unsafe fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap_t {
+unsafe fn mi_heap_init_theap(heap: *const HeapMeta) -> *mut ThreadHeap {
     let heap = heap.cast_mut();
     crate::internal::mi_assert_internal!(!heap.is_null());
 
@@ -361,7 +353,7 @@ unsafe fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap_t {
 
     // SAFETY: the caller keeps the live non-main heap's reserved TLS key
     // initialized and stable for the current-thread lookup.
-    let mut theap = _mi_thread_local_get(key).cast::<mi_theap_t>();
+    let mut theap = _mi_thread_local_get(key).cast::<ThreadHeap>();
     if theap.is_null() {
         // Reserve this current-thread slot before allocating the thread heap
         // so final publication cannot fail due to slot-table growth.
@@ -375,7 +367,7 @@ unsafe fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap_t {
         // SAFETY: the current thread's default TLD and heap remain live through
         // theap creation, and the constructor's callbacks are synchronous and
         // obey the no-incompatible-reentry/no-unwind contract.
-        theap = unsafe { _mi_theap_create(heap, (*_mi_theap_default_safe()).tld) };
+        theap = unsafe { _mi_theap_create(heap, (*_mi_theap_default_safe()).tld_local()) };
         if theap.is_null() {
             _mi_error_message_fmt(
                 DiagnosticError::Corruption,
@@ -394,14 +386,14 @@ unsafe fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap_t {
 /// `heap` may be null or point to a live heap. Non-main heaps must have a valid
 /// thread-local slot and must not be concurrently destroyed.
 #[inline(never)]
-pub(crate) unsafe fn _mi_heap_theap_get_peek(heap: *const mi_heap_t) -> *mut mi_theap_t {
+pub(crate) unsafe fn _mi_heap_theap_get_peek(heap: *const HeapMeta) -> *mut ThreadHeap {
     unsafe {
         if heap.is_null() || _mi_is_heap_main(heap) {
             crate::allocator::init::_mi_theap_main_safe()
         } else {
             (*heap)
                 .theap
-                .map_or(ptr::null_mut(), |key| _mi_thread_local_get(key).cast::<mi_theap_t>())
+                .map_or(ptr::null_mut(), |key| _mi_thread_local_get(key).cast::<ThreadHeap>())
         }
     }
 }
@@ -412,13 +404,13 @@ pub(crate) unsafe fn _mi_heap_theap_get_peek(heap: *const mi_heap_t) -> *mut mi_
 /// thread-local slot and must not be concurrently destroyed.
 #[inline(never)]
 pub(crate) unsafe fn _mi_heap_theap_get_or_init(
-    heap: *const mi_heap_t,
-) -> Option<crate::core_types::ThreadHeapPtr> {
+    heap: *const HeapMeta,
+) -> Option<crate::types::ThreadHeapPtr> {
     let mut theap = unsafe { _mi_heap_theap_get_peek(heap) };
     if theap.is_null() {
         theap = unsafe { mi_heap_init_theap(heap) };
     }
-    let theap_ptr = crate::core_types::ThreadHeapPtr::new(theap)?;
+    let theap_ptr = crate::types::ThreadHeapPtr::new(theap)?;
     unsafe { _mi_theap_cached_set(theap_ptr.as_ptr()) };
     Some(theap_ptr)
 }
@@ -432,7 +424,7 @@ mod regression_tests {
     use crate::allocator::free::{mi_free, mi_usable_size};
     use crate::allocator::heap::{mi_heap_destroy, mi_heap_new};
     use crate::allocator::init::{_mi_thread_done, mi_process_init, mi_thread_init};
-    use crate::types::mi_heap_t;
+    use crate::types::HeapMeta;
 
     #[test]
     fn double_thread_done_and_realloc_succeeds() {
@@ -522,7 +514,7 @@ mod regression_tests {
                 .map(|_| {
                     let ready = Arc::clone(&ready);
                     thread::spawn(move || {
-                        let heap = heap_addr as *mut mi_heap_t;
+                        let heap = heap_addr as *mut HeapMeta;
                         unsafe {
                             let p = heap_alloc_with_usable(heap, 64, false)
                                 .expect("heap alloc should succeed")
@@ -551,7 +543,7 @@ mod regression_tests {
         let heap_addr = heap as usize;
         for round in 0..32usize {
             thread::spawn(move || unsafe {
-                let heap = heap_addr as *mut mi_heap_t;
+                let heap = heap_addr as *mut HeapMeta;
                 let mut live = Vec::with_capacity(16);
                 for i in 0..16usize {
                     let size = 16 + ((round * 37 + i * 131) % 2048);

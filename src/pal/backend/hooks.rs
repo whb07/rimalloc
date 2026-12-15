@@ -14,7 +14,7 @@ use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
     PageAccess, RawLock as _,
 };
-use crate::types::{mi_msecs_t, mi_theap_t};
+use crate::types::{ThreadHeap};
 
 pub(crate) use lock::Lock;
 pub(crate) use tls::Tls;
@@ -382,7 +382,7 @@ impl contract::Threads for Os {
 
     unsafe fn exit_hook_install() {}
 
-    unsafe fn exit_hook_arm(theap: Option<NonNull<mi_theap_t>>) {
+    unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
         tls::set_word(
             tls::EXIT_HEAP,
             theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<c_void>()),
@@ -402,10 +402,10 @@ impl contract::Services for Os {
         unsafe { platform::__rimalloc_hooks_v1_abort() }
     }
 
-    fn clock_now_ms() -> Option<mi_msecs_t> {
+    fn clock_now_ms() -> Option<i64> {
         // SAFETY: `set_platform!` defines this symbol from `Platform::clock_ms`.
         unsafe { platform::__rimalloc_hooks_v1_clock_ms() }
-            .map(|ms| ms.min(i64::MAX as u64) as mi_msecs_t)
+            .map(|ms| ms.min(i64::MAX as u64) as i64)
     }
 
     #[inline(always)]
@@ -911,7 +911,7 @@ pub mod api {
     /// Must be called on the exiting thread, after its last allocator call
     /// and before its context is freed or reused.
     pub unsafe fn thread_exit() {
-        let theap = tls::word(tls::EXIT_HEAP).cast::<crate::types::mi_theap_t>();
+        let theap = tls::word(tls::EXIT_HEAP).cast::<crate::types::ThreadHeap>();
         if !theap.is_null() {
             // SAFETY: `theap` is the heap this thread armed, still live.
             unsafe { crate::allocator::init::_mi_thread_done(theap) };

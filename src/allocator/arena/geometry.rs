@@ -32,16 +32,20 @@ pub(super) unsafe fn mi_arena_range_is_after_info_slices(
 /// must have a stable registered index in bounds for the heap's initialized
 /// atomic arena-page table. A non-null loaded result remains only a raw snapshot.
 pub(super) unsafe fn mi_heap_arena_pages(
-    heap: BorrowedHeap,
+    heap: HeapPtr,
     arena: ArenaPtr,
-) -> *mut mi_arena_pages_t {
+) -> *mut ArenaPages {
     let arena = arena.as_ptr();
     // SAFETY: the caller keeps the registered arena prefix live with its
     // initialized table index stable and in range.
-    let arena_idx = unsafe { mi_arena_index(arena) };
+    let arena_idx = unsafe { (*arena).index_typed() };
     // SAFETY: the borrowed heap remains live and owns the initialized atomic
     // cell at the checked arena index; acquire pairs with table publication.
-    unsafe { mi_heap_arena_page_cell(heap, arena_idx).load_acquire() }.cast::<mi_arena_pages_t>()
+    unsafe {
+        (*heap.as_ptr())
+            .arena_pages_slot(arena_idx)
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// An operation-scoped snapshot of a page's validated arena membership.
@@ -51,7 +55,7 @@ pub(super) unsafe fn mi_heap_arena_pages(
 pub(super) struct PageArenaMembership {
     arena: ArenaPtr,
     range: crate::types::SliceRange,
-    arena_pages: core::ptr::NonNull<mi_arena_pages_t>,
+    arena_pages: core::ptr::NonNull<ArenaPages>,
 }
 
 impl PageArenaMembership {
@@ -70,10 +74,7 @@ impl PageArenaMembership {
         // SAFETY: the caller stabilizes the page's live initialized heap field;
         // the decoded arena belongs to that heap's subproc and stays registered.
         let arena_pages = unsafe {
-            mi_heap_arena_pages(
-                BorrowedHeap::new_unchecked(HeapPtr::new_unchecked(mi_page_heap(page_raw))),
-                arena,
-            )
+            mi_heap_arena_pages(HeapPtr::new_unchecked(mi_page_heap(page_raw)), arena)
         };
         let arena_pages = core::ptr::NonNull::new(arena_pages)?;
         let range = arena_mem.range();
@@ -98,7 +99,7 @@ impl PageArenaMembership {
         self.range
     }
 
-    pub(super) fn arena_pages(&self) -> core::ptr::NonNull<mi_arena_pages_t> {
+    pub(super) fn arena_pages(&self) -> core::ptr::NonNull<ArenaPages> {
         self.arena_pages
     }
 }
@@ -108,17 +109,19 @@ impl PageArenaMembership {
 /// registered index and the page's initialized MemId must remain stable. Any
 /// published arena-page table and bitmap must remain live and atomically
 /// accessible for the lookup; concurrent destruction is excluded.
-pub(super) unsafe fn mi_heap_has_page(heap: BorrowedHeap, arena: ArenaPtr, page: PagePtr) -> bool {
-    let borrowed_heap = heap;
+pub(super) unsafe fn mi_heap_has_page(heap: HeapPtr, arena: ArenaPtr, page: PagePtr) -> bool {
     let arena = arena.as_ptr();
     let page = page.as_ptr();
     // SAFETY: the caller keeps the registered live arena's initialized table
     // index stable and in bounds.
-    let arena_idx = unsafe { mi_arena_index(arena) };
+    let arena_idx = unsafe { (*arena).index_typed() };
     // SAFETY: the borrowed live heap owns the initialized atomic cell selected
     // by the checked arena index; acquire observes table publication.
-    let arena_pages = unsafe { mi_heap_arena_page_cell(borrowed_heap, arena_idx).load_acquire() }
-        .cast::<mi_arena_pages_t>();
+    let arena_pages = unsafe {
+        (*heap.as_ptr())
+            .arena_pages_slot(arena_idx)
+            .load(core::sync::atomic::Ordering::Acquire)
+    };
     // SAFETY: the caller keeps this live page's initialized MemId stable for
     // the arena identity and slice-start membership checks.
     match unsafe { (*page).memid.as_arena() } {
@@ -162,10 +165,9 @@ pub(super) unsafe fn mi_arena_start(arena: ArenaPtr) -> crate::types::SliceStart
 /// cover the computed whole-slice offset without address overflow.
 pub(super) unsafe fn mi_arena_slice_start(
     arena: ArenaPtr,
-    slice_index: crate::types::SliceIndex,
+    slice_index: usize,
 ) -> crate::types::SliceStart {
     let arena_raw = arena.as_ptr();
-    let slice_index = slice_index.get();
     crate::internal::mi_assert_internal!(
         // SAFETY: the caller keeps the initialized live arena prefix and its
         // slice count stable for the bounds assertion.
@@ -191,10 +193,10 @@ pub(super) unsafe fn mi_arena_slice_start(
 /// must contain live aligned page metadata.
 pub(super) unsafe fn mi_arena_page_at_slice(
     arena: ArenaPtr,
-    slice_index: crate::types::SliceIndex,
+    slice_index: usize,
 ) -> PagePtr {
     let arena = arena.as_ptr();
-    let slice_index_usize = slice_index.get();
+    let slice_index_usize = slice_index;
     crate::internal::mi_assert_internal!(
         // SAFETY: the caller keeps the live arena's initialized slice count
         // stable for this bounds assertion.
@@ -213,11 +215,64 @@ pub(super) unsafe fn mi_arena_page_at_slice(
     let page = unsafe {
         mi_arena_slice_start(ArenaPtr::new_unchecked(arena), slice_index)
             .as_ptr()
-            .cast::<mi_page_t>()
+            .cast::<Page>()
     };
     // SAFETY: the computed slice address is caller-proven non-null aligned live
     // page metadata in the arena backing allocation.
     unsafe { PagePtr::new_unchecked(page) }
+}
+
+pub(super) unsafe fn mi_memid_create_arena(
+    arena: *mut Arena,
+    range: crate::types::SliceRange,
+) -> crate::types::MemId {
+    let slice_index = range.start_usize();
+    let slice_count = range.count_usize();
+    crate::internal::mi_assert_internal!(slice_count > 0);
+    crate::internal::mi_assert_internal!(slice_index < unsafe { (*arena).slice_count });
+    crate::types::MemId::arena(
+        unsafe { crate::types::ArenaPtr::new_unchecked(arena) },
+        range,
+        crate::types::InitiallyCommitted(false),
+        crate::types::InitiallyZero(false),
+        crate::types::Pinned(unsafe { (*arena).memid.is_pinned() }),
+    )
+}
+
+fn page_full_size_from_base(
+    page_raw: *const Page,
+    base: Option<crate::types::OsMemPtr>,
+    os_size: usize,
+) -> crate::types::ReservedBytes {
+    let Some(base) = base else {
+        return crate::types::ReservedBytes::new(0);
+    };
+    let base_addr = base.as_ptr().addr();
+    let page_addr = page_raw.addr();
+    crate::internal::mi_assert_internal!(base_addr <= page_addr);
+    let Some(presize) = page_addr.checked_sub(base_addr) else {
+        return crate::types::ReservedBytes::new(0);
+    };
+    crate::internal::mi_assert_internal!(os_size >= presize);
+    crate::types::ReservedBytes::new(os_size.saturating_sub(presize))
+}
+
+pub(super) unsafe fn mi_page_full_size(page: PagePtr) -> crate::types::ReservedBytes {
+    let page_raw = page.as_ptr();
+    let memid = unsafe { (*page_raw).memid };
+    match memid {
+        crate::types::MemId::Arena { range, .. } => {
+            crate::types::ReservedBytes::new(range.count_usize() * MI_ARENA_SLICE_SIZE)
+        }
+        crate::types::MemId::Os { base, size, .. } => {
+            page_full_size_from_base(page_raw, base, size.get())
+        }
+        #[cfg(any(test, mi_pal = "hooks"))]
+        crate::types::MemId::External { base, size, .. } => {
+            page_full_size_from_base(page_raw, base, size.get())
+        }
+        _ => crate::types::ReservedBytes::new(0),
+    }
 }
 
 #[cfg(test)]
@@ -228,10 +283,10 @@ mod tests {
     #[test]
     fn page_arena_membership_rejects_invalid_states_and_preserves_exact_range() {
         let mut bitmap = crate::internal::bitmap::TestBitmap::<1>::zeroed();
-        let mut arena_pages = MaybeUninit::<mi_arena_pages_t>::zeroed();
-        let mut arena = MaybeUninit::<mi_arena_t>::zeroed();
-        let mut heap = MaybeUninit::<mi_heap_t>::zeroed();
-        let mut page = MaybeUninit::<mi_page_t>::zeroed();
+        let mut arena_pages = MaybeUninit::<ArenaPages>::zeroed();
+        let mut arena = MaybeUninit::<Arena>::zeroed();
+        let mut heap = MaybeUninit::<HeapMeta>::zeroed();
+        let mut page = MaybeUninit::<Page>::zeroed();
 
         // SAFETY: all fixtures are stack-local, initialize every field read by
         // membership construction, and remain live for the test.
@@ -244,7 +299,7 @@ mod tests {
 
             Bitmap::init_in_place(bitmap_raw, 16, true);
             ptr::addr_of_mut!((*arena_pages_raw).pages).write(bitmap_raw);
-            (*arena_raw).arena_idx = 0;
+            (*arena_raw).index = 0;
             (*arena_raw).slice_count = 16;
             let arena_ptr = ArenaPtr::new_unchecked(arena_raw);
             let range =
@@ -257,11 +312,10 @@ mod tests {
                 crate::types::Pinned(false),
             );
             ptr::addr_of_mut!((*page_raw).xthread_free).write(
-                crate::types::ThreadFreeWord::from_parts(
+                crate::types::AtomicThreadFree::new(crate::types::ThreadFreeWord::from_parts(
                     None,
                     crate::types::ThreadFreeOwner::Owned,
-                )
-                .raw(),
+                )),
             );
             ptr::addr_of_mut!((*page_raw).heap).write(heap_raw);
             let page_ptr = PagePtr::new_unchecked(page_raw);
@@ -273,8 +327,7 @@ mod tests {
             ptr::addr_of_mut!((*page_ptr.as_ptr()).memid).write(arena_memid);
             assert!(PageArenaMembership::from_page(page_ptr).is_none());
 
-            (*heap_raw).arena_pages[0]
-                .store(arena_pages_raw.cast(), Ordering::Release);
+            (*heap_raw).arena_pages[0].store(arena_pages_raw, Ordering::Release);
             assert!(PageArenaMembership::from_page(page_ptr).is_none());
 
             assert!(Bitmap::from_raw(bitmap_raw).set_bit(5));

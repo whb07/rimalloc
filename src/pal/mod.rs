@@ -23,7 +23,7 @@ pub(crate) use contract::{
     CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, Memory, OsAlloc, OsAllocRequest,
     OsError, OsMemConfig, PageAccess, RawLock, Services, ThreadSlot, Threads, Tls,
 };
-use crate::types::{ThreadId, mi_msecs_t, mi_theap_t};
+use crate::types::{ThreadId, ThreadHeap};
 
 /// Expands the items of the first arm whose predicate holds, like the unstable
 /// `core::cfg_select!`. Arms cannot overlap and the `_` arm catches the rest.
@@ -396,7 +396,7 @@ pub(crate) unsafe fn thread_exit_hook_remove() {
 /// `theap`, when `Some`, must stay live until the calling thread exits or arms
 /// another heap.
 #[inline(always)]
-pub(crate) unsafe fn thread_exit_hook_arm(theap: Option<NonNull<mi_theap_t>>) {
+pub(crate) unsafe fn thread_exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
     unsafe { <Os as Threads>::exit_hook_arm(theap) }
 }
 
@@ -420,13 +420,13 @@ pub(crate) fn abort() -> ! {
 
 /// See [`Services::clock_now_ms`].
 #[inline(always)]
-pub(crate) fn clock_now_ms() -> Option<mi_msecs_t> {
+pub(crate) fn clock_now_ms() -> Option<i64> {
     <Os as Services>::clock_now_ms()
 }
 
 /// Milliseconds on a monotonic clock; zero without one.
 #[inline(always)]
-pub(crate) fn clock_now() -> mi_msecs_t {
+pub(crate) fn clock_now() -> i64 {
     clock_now_ms().unwrap_or(0)
 }
 

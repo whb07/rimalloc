@@ -10,7 +10,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::allocator::options::OptionId;
-use crate::types::{mi_block_t, mi_page_t};
+use crate::types::{Block, Page};
 
 macro_rules! counters {
     ($($variant:ident => $name:literal,)*) => {
@@ -277,19 +277,19 @@ pub(crate) fn remote_list_scanned(blocks: usize) {
 }
 
 #[inline(always)]
-pub(crate) fn remote_validation_failure(error: crate::core_types::BatchValidationError) {
+pub(crate) fn remote_validation_failure(error: crate::types::BatchValidationError) {
     inc(
         match error {
-            crate::core_types::BatchValidationError::TooLong { .. } => {
+            crate::types::BatchValidationError::TooLong { .. } => {
                 Counter::RemoteValidationTooLong
             }
-            crate::core_types::BatchValidationError::ExceedsUsed { .. } => {
+            crate::types::BatchValidationError::ExceedsUsed { .. } => {
                 Counter::RemoteValidationExceedsUsed
             }
-            crate::core_types::BatchValidationError::DifferentPage => {
+            crate::types::BatchValidationError::DifferentPage => {
                 Counter::RemoteValidationDifferentPage
             }
-            crate::core_types::BatchValidationError::InvalidLink => {
+            crate::types::BatchValidationError::InvalidLink => {
                 Counter::RemoteValidationInvalidLink
             }
         },
@@ -381,9 +381,9 @@ const PAGE_BATCH_MAX_LEN: usize = 128;
 const PAGE_BATCH_MAX_DESTINATION: usize = 3;
 
 struct PageBatchBenchFixture {
-    page_storage: *mut mi_page_t,
-    blocks: *mut mi_block_t,
-    page: crate::core_types::PagePtr,
+    page_storage: *mut Page,
+    blocks: *mut Block,
+    page: crate::types::PagePtr,
     len: usize,
     destination_len: usize,
     kind: u8,
@@ -401,10 +401,10 @@ impl PageBatchBenchFixture {
         let thread_id = crate::pal::thread_id();
         let block_count = len + destination_len;
         let page_storage =
-            crate::allocator::alloc::mi_zalloc(mem::size_of::<mi_page_t>()).cast::<mi_page_t>();
+            crate::allocator::alloc::mi_zalloc(mem::size_of::<Page>()).cast::<Page>();
         let blocks =
-            crate::allocator::alloc::mi_zalloc(block_count * mem::size_of::<mi_block_t>())
-                .cast::<mi_block_t>();
+            crate::allocator::alloc::mi_zalloc(block_count * mem::size_of::<Block>())
+                .cast::<Block>();
         let fixture_storage =
             crate::allocator::alloc::mi_zalloc(mem::size_of::<Self>()).cast::<Self>();
         if page_storage.is_null() || blocks.is_null() || fixture_storage.is_null() {
@@ -416,14 +416,14 @@ impl PageBatchBenchFixture {
             return ptr::null_mut();
         }
         unsafe {
-            let page = crate::core_types::PagePtr::new_unchecked(page_storage);
+            let page = crate::types::PagePtr::new_unchecked(page_storage);
             (*page_storage).capacity = block_count as u16;
             (*page_storage).reserved = block_count as u16;
-            (*page_storage).block_size = mem::size_of::<mi_block_t>();
-            (*page_storage).page_start = blocks.cast();
-            page.set_keys(crate::core_types::PageKeys::disabled());
+            (*page_storage).block_size = mem::size_of::<Block>();
+            (*page_storage).start = blocks.cast();
+            page.set_keys(crate::types::PageKeys::disabled());
             page.thread_id_cell()
-                .store_owner(crate::core_types::PageOwnerId::Thread(thread_id));
+                .store_owner(crate::types::PageOwnerId::Thread(thread_id));
             ptr::write(
                 fixture_storage,
                 Self {
@@ -439,8 +439,8 @@ impl PageBatchBenchFixture {
         fixture_storage
     }
 
-    fn block(&self, slot: usize) -> crate::core_types::BlockPtr {
-        unsafe { crate::core_types::BlockPtr::new_unchecked(self.blocks.add(slot)) }
+    fn block(&self, slot: usize) -> crate::types::BlockPtr {
+        unsafe { crate::types::BlockPtr::new_unchecked(self.blocks.add(slot)) }
     }
 
     unsafe fn link_range(&self, start: usize, len: usize) {
@@ -467,7 +467,7 @@ impl PageBatchBenchFixture {
             Some(self.block(self.len))
         };
         unsafe {
-            self.page.set_used(crate::core_types::UsedBlockCount::new(
+            self.page.set_used(crate::types::UsedBlockCount::new(
                 if self.kind == PAGE_BATCH_REMOTE {
                     self.len as u16
                 } else {
@@ -476,17 +476,17 @@ impl PageBatchBenchFixture {
             ));
             if self.kind == PAGE_BATCH_REMOTE {
                 self.page
-                    .set_free(crate::core_types::AvailableFreeList::empty());
+                    .set_free(crate::types::AvailableFreeList::empty());
                 self.page.set_local_free(match destination {
-                    Some(head) => crate::core_types::LocalFreeList::from_head(head),
-                    None => crate::core_types::LocalFreeList::empty(),
+                    Some(head) => crate::types::LocalFreeList::from_head(head),
+                    None => crate::types::LocalFreeList::empty(),
                 });
             } else {
                 self.page
-                    .set_local_free(crate::core_types::LocalFreeList::from_head(self.block(0)));
+                    .set_local_free(crate::types::LocalFreeList::from_head(self.block(0)));
                 self.page.set_free(match destination {
-                    Some(head) => crate::core_types::AvailableFreeList::from_head(head),
-                    None => crate::core_types::AvailableFreeList::empty(),
+                    Some(head) => crate::types::AvailableFreeList::from_head(head),
+                    None => crate::types::AvailableFreeList::empty(),
                 });
             }
         }
@@ -497,9 +497,9 @@ impl PageBatchBenchFixture {
             unsafe { crate::allocator::page::_mi_page_free_collect(self.page_storage, true) };
             return true;
         }
-        let owner = unsafe { crate::allocator::raw_bridge::assume_local_page(self.page) };
+        let owner = unsafe { crate::types::LocalPage::new_unchecked(self.page) };
         if self.kind == PAGE_BATCH_LOCAL {
-            let Ok(Some(batch)) = (unsafe { owner.detach_local_free_batch() }) else {
+            let Ok(Some(batch)) = (unsafe { crate::types::detach_local_free_batch(&owner) }) else {
                 return false;
             };
             let available = unsafe { self.page.free() };
@@ -508,7 +508,7 @@ impl PageBatchBenchFixture {
             true
         } else {
             let Ok(batch) = (unsafe {
-                crate::core_types::RemoteFreeBatch::from_detached(
+                crate::types::RemoteFreeBatch::from_detached(
                     self.page,
                     self.block(0),
                     self.page.capacity(),
@@ -518,7 +518,7 @@ impl PageBatchBenchFixture {
                 return false;
             };
             let local = unsafe { self.page.local_free() };
-            let _ = unsafe { batch.collect_into_local_page(&owner, local) };
+            let _ = unsafe { batch.collect_into(&owner, local) };
             true
         }
     }
@@ -874,8 +874,8 @@ mod tests {
     fn validation_failure_reasons_are_distinct() {
         let _guard = test_lock();
         mi_bench_diagnostics_reset();
-        remote_validation_failure(crate::core_types::BatchValidationError::DifferentPage);
-        remote_validation_failure(crate::core_types::BatchValidationError::InvalidLink);
+        remote_validation_failure(crate::types::BatchValidationError::DifferentPage);
+        remote_validation_failure(crate::types::BatchValidationError::InvalidLink);
 
         let mut snapshot = mi_bench_diagnostics_snapshot_t {
             values: [0; COUNTER_COUNT],

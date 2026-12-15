@@ -8,7 +8,7 @@ use crate::allocator::init::_mi_preloading;
 use crate::allocator::page::MI_MAX_ALLOC_SIZE;
 use crate::internal::MI_GUARDED;
 use crate::internal::atomic::AllocLock;
-use crate::types::{MI_GiB, MI_KiB, MI_MiB, MI_SIZE_BITS};
+use crate::types::{MI_GIB, MI_KIB, MI_MIB, MI_SIZE_BITS};
 
 use super::OptionId;
 use super::diagnostics::_mi_warning_message_fmt;
@@ -18,7 +18,7 @@ const DEFAULT_VERBOSE: i64 = 0;
 const DEFAULT_ARENA_EAGER_COMMIT: i64 = 2;
 const DEFAULT_ARENA_RESERVE: i64 = crate::pal::ARENA_RESERVE_KIB_BY_DEFAULT as i64;
 const DEFAULT_ARENA_MAX_OBJECT_SIZE: i64 =
-    ((MI_SIZE_BITS * MI_ARENA_BCHUNK_BITS * MI_ARENA_SLICE_SIZE) / MI_KiB) as i64;
+    ((MI_SIZE_BITS * MI_ARENA_BCHUNK_BITS * MI_ARENA_SLICE_SIZE) / MI_KIB) as i64;
 const DEFAULT_DISALLOW_ARENA_ALLOC: i64 = 0;
 const DEFAULT_ALLOW_LARGE_OS_PAGES: i64 = 0;
 const DEFAULT_GUARDED_SAMPLE_RATE: i64 = if MI_GUARDED && !cfg!(debug_assertions) {
@@ -131,7 +131,7 @@ const OPTION_SPECS: [OptionSpec; OptionId::COUNT] = [
         "disallow_arena_alloc",
     ),
     OptionSpec::raw(OptionId::GuardedMin, 0, "guarded_min"),
-    OptionSpec::raw(OptionId::GuardedMax, MI_GiB as i64, "guarded_max"),
+    OptionSpec::raw(OptionId::GuardedMax, MI_GIB as i64, "guarded_max"),
     OptionSpec::raw(OptionId::GuardedPrecise, 0, "guarded_precise"),
     OptionSpec::raw(
         OptionId::GuardedSampleRate,
@@ -304,27 +304,27 @@ fn parse_option_value(raw: &str, unit: OptionUnit) -> Option<i64> {
         match rest.as_bytes().first().map(u8::to_ascii_uppercase) {
             Some(b'K') => rest = &rest[1..],
             Some(b'M') => {
-                match size.checked_mul(MI_KiB) {
+                match size.checked_mul(MI_KIB) {
                     Some(scaled) => size = scaled,
                     None => overflow = true,
                 }
                 rest = &rest[1..];
             }
             Some(b'G') => {
-                match size.checked_mul(MI_MiB) {
+                match size.checked_mul(MI_MIB) {
                     Some(scaled) => size = scaled,
                     None => overflow = true,
                 }
                 rest = &rest[1..];
             }
             Some(b'T') => {
-                match size.checked_mul(MI_GiB) {
+                match size.checked_mul(MI_GIB) {
                     Some(scaled) => size = scaled,
                     None => overflow = true,
                 }
                 rest = &rest[1..];
             }
-            _ => size = size.div_ceil(MI_KiB),
+            _ => size = size.div_ceil(MI_KIB),
         }
         if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("IB") {
             rest = &rest[2..];
@@ -335,7 +335,7 @@ fn parse_option_value(raw: &str, unit: OptionUnit) -> Option<i64> {
         {
             rest = &rest[1..];
         }
-        let max_kib = MI_MAX_ALLOC_SIZE / MI_KiB;
+        let max_kib = MI_MAX_ALLOC_SIZE / MI_KIB;
         if overflow || size > max_kib {
             size = max_kib;
         }
@@ -478,7 +478,7 @@ pub(super) fn option_get_size(option: OptionId) -> usize {
     let x = option_get(option);
     let mut size = if x < 0 { 0 } else { x as usize };
     if option_spec(option).uses_kib() {
-        match size.checked_mul(MI_KiB) {
+        match size.checked_mul(MI_KIB) {
             Some(bytes) if bytes <= MI_MAX_ALLOC_SIZE => size = bytes,
             _ => size = MI_MAX_ALLOC_SIZE,
         }

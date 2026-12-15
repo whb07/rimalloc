@@ -1,11 +1,11 @@
 use super::*;
-use crate::types::{mi_block_t, mi_page_t};
+use crate::types::{Block, Page};
 use core::mem::MaybeUninit;
 
 #[test]
 fn guarded_pointer_lookup_prepares_guarded_free_witnesses() {
-    let mut raw_page = MaybeUninit::<mi_page_t>::zeroed();
-    let mut raw_block = mi_block_t::default();
+    let mut raw_page = MaybeUninit::<Page>::zeroed();
+    let mut raw_block = Block::default();
     let mut raw_user = 0usize;
 
     let page = unsafe { PagePtr::new_unchecked(raw_page.as_mut_ptr()) };

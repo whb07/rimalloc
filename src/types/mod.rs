@@ -3,7 +3,6 @@
 //
 pub(crate) mod arena;
 pub mod constants;
-pub(crate) mod free_actions;
 pub(crate) mod freelist;
 pub(crate) mod freelist_wrappers;
 pub(crate) mod layout;
@@ -15,7 +14,6 @@ pub(crate) mod page_states;
 pub(crate) mod ptr;
 pub(crate) mod scalar;
 pub(crate) mod validation;
-pub(crate) mod validation_extra;
 
 pub use constants::*;
 
@@ -26,11 +24,10 @@ pub(crate) use ptr::{
 };
 
 pub(crate) use scalar::{
-    Alignment, AlignmentOffset, AllocFailure, ArenaIndex, BatchLen, Bin, BlockSize,
-    DiagnosticError, DirectBin, EffectiveSize, GoodSize, HeapSeq, NumaNode, OsPageSize, PaddedSize,
-    PageCapacity, PageMapIndex, PageMapPrimaryIndex, PageMapSubIndex, PageQueueCount,
-    PageReclaimLimit, PageReclaimOnFree, RequestedSize, ReservedBlockCount, SliceCount, SliceIndex,
-    StatsBin, ThreadLocalKey, ThreadSeq, UsableSize, UsedBlockCount,
+    Alignment, AllocFailure, ArenaIndex, BatchLen, Bin, BlockSize, DiagnosticError, DirectBin,
+    EffectiveSize, NumaNode, OsPageSize, PaddedSize, PageCapacity, PageMapIndex, PageMapSubIndex,
+    PageReclaimLimit, PageReclaimOnFree, RequestedSize, ReservedBlockCount, SliceCount, StatsBin,
+    ThreadLocalKey, UsableSize, UsedBlockCount,
 };
 
 #[cfg(any(
@@ -41,19 +38,21 @@ pub(crate) use scalar::{
 pub(crate) use layout::CallocRequest;
 pub(crate) use layout::{
     AllocatedBlock, LayoutRequest, MallocGenericFlags, OldAllocation, PreserveBytes,
-    ReallocOutcome, ReallocRequest, Zeroed,
+    ReallocOutcome, Zeroed,
 };
 
 pub(crate) use page::{
-    FreePathKind, PageFlags, PageMapLocation, PageOwnerId, PageThreadId, RegisteredPageRange,
+    FreePathKind, PageFlags, PageMapLocation, PageOwnerId, PageThreadId,
     ThreadId,
 };
 
 pub(crate) use freelist::{ThreadFreeOwner, ThreadFreeWord};
 
+#[cfg(test)]
+pub(crate) use validation::FreeBlock;
 pub(crate) use validation::{
     BlockForFree, BlockOffset, GuardedBlock, PointerLocation, PointerLookup, ValidatedFree,
-    ValidatedFreeParts, WasGuarded,
+    WasGuarded,
 };
 
 pub(crate) use memid::{
@@ -64,23 +63,18 @@ pub(crate) use memid::{
 pub(crate) use page_states::{
     AbandonedDisposition, AbandonedPageType as AbandonedPage, Active, ActivePage, AllFreePage,
     AvailablePage, DestroyedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage, LocalPage,
-    OwnedAbandonedPage, Page, PageAbandonOutcome, PageForAbandon, ThreadHeapLocal, Uninit,
+    OwnedAbandonedPage, PageAbandonOutcome, PageForAbandon, PageFreeListOwner, PageHandle,
+    RemoteFreeTransition, ThreadHeapLocal, Uninit,
 };
 
-pub(crate) use page_batch::{BatchValidationError, LocalFreeBatch, RemoteFreeBatch};
-
-pub(crate) use validation_extra::FreeBlock;
+pub(crate) use page_batch::{BatchValidationError, RemoteFreeBatch, detach_local_free_batch};
 
 #[cfg(test)]
-pub(crate) use freelist_wrappers::{EncodedPtr, EncodedWord};
-pub(crate) use freelist_wrappers::{
-    AvailableFreeList, BlockLink, BlockTag, LocalFreeList, PageKeys,
-};
-
-pub(crate) use free_actions::LocalFreeMode;
+pub(crate) use freelist_wrappers::EncodedWord;
+pub(crate) use freelist_wrappers::{AvailableFreeList, BlockTag, LocalFreeList, PageKeys};
 
 #[cfg(feature = "guarded")]
-pub(crate) use crate::internal::guarded::GuardedConfig;
+pub(crate) use crate::internal::guarded::GuardedSampler;
 
 pub(crate) use page_queues::{
     FullPageQueue, FullQueue, HugePageQueue, NormalPageQueue, NormalQueue, QueuedPage,
@@ -88,15 +82,14 @@ pub(crate) use page_queues::{
 
 #[cfg(any(test, mi_os_process))]
 pub(crate) use heap::MainHeap;
-pub(crate) use heap::{BorrowedHeap, BorrowedSubproc, MainSubproc, OwnedHeap, ThreadHeapState};
+pub(crate) use heap::{OwnedHeap, ThreadHeapState};
 
 pub(crate) use arena::{AllowPinned, ArenaAllocation, MatchNuma, SliceRange};
 pub(crate) mod atomic;
 mod heap;
 
 pub(crate) use atomic::{
-    AtomicAbandonedCount, AtomicArenaPage, AtomicI64Field, AtomicPtrField, AtomicUsizeField,
-    DetachedRemoteList, MemoryOrder, PublishedRemoteHead, RemotePushResult,
+    AtomicPageThreadId, AtomicThreadFree, DetachedRemoteList, PublishedRemoteHead,
 };
 mod padding;
 

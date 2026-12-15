@@ -17,7 +17,7 @@ use crate::allocator::init;
 use crate::allocator::options;
 use crate::allocator::stats;
 use crate::allocator::thread_heap;
-use crate::types::mi_heap_t;
+use crate::types::HeapMeta;
 
 /// Error returned when an allocation or reservation fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,7 +63,7 @@ unsafe fn finish_slice(block: crate::types::AllocatedBlock, min_size: usize) -> 
 /// `heap`, if any, must be a live heap that the calling thread may allocate from.
 #[inline]
 pub(crate) unsafe fn alloc_routed(
-    heap: Option<NonNull<mi_heap_t>>,
+    heap: Option<NonNull<HeapMeta>>,
     size: usize,
     align: usize,
     zero: bool,
@@ -83,7 +83,7 @@ pub(crate) unsafe fn alloc_routed(
 
 #[inline]
 fn allocate_in(
-    heap_ptr: Option<NonNull<mi_heap_t>>,
+    heap_ptr: Option<NonNull<HeapMeta>>,
     layout: Layout,
     zero: bool,
 ) -> Result<NonNull<[u8]>, AllocError> {
@@ -109,7 +109,7 @@ fn allocate_in(
 /// if any, a live heap that the calling thread may allocate from.
 #[inline]
 pub(crate) unsafe fn realloc_in(
-    heap_ptr: Option<NonNull<mi_heap_t>>,
+    heap_ptr: Option<NonNull<HeapMeta>>,
     ptr: *mut u8,
     new_size: usize,
     new_align: usize,
@@ -148,7 +148,7 @@ pub(crate) unsafe fn realloc_in(
 
 #[inline]
 unsafe fn alloc_copy_dealloc(
-    heap_ptr: Option<NonNull<mi_heap_t>>,
+    heap_ptr: Option<NonNull<HeapMeta>>,
     ptr: NonNull<u8>,
     old_layout: Layout,
     new_layout: Layout,
@@ -166,7 +166,7 @@ unsafe fn alloc_copy_dealloc(
 
 #[inline]
 unsafe fn resize_in(
-    heap_ptr: Option<NonNull<mi_heap_t>>,
+    heap_ptr: Option<NonNull<HeapMeta>>,
     ptr: NonNull<u8>,
     old_layout: Layout,
     new_layout: Layout,
@@ -211,7 +211,7 @@ unsafe fn resize_in(
 
 #[inline]
 unsafe fn grow_zeroed_in(
-    heap_ptr: Option<NonNull<mi_heap_t>>,
+    heap_ptr: Option<NonNull<HeapMeta>>,
     ptr: NonNull<u8>,
     old_layout: Layout,
     new_layout: Layout,
@@ -521,7 +521,7 @@ unsafe impl GlobalAlloc for Rimalloc {
 #[derive(Debug)]
 #[must_use = "dropping a Heap immediately bulk-frees all allocations belonging to it"]
 pub struct Heap {
-    ptr: NonNull<mi_heap_t>,
+    ptr: NonNull<HeapMeta>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 

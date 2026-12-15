@@ -7,8 +7,8 @@
 use super::*;
 
 unsafe fn try_free_abandoned(
-    page: crate::core_types::OwnedAbandonedPage,
-) -> Result<crate::core_types::DestroyedPage, crate::core_types::OwnedAbandonedPage> {
+    page: crate::types::OwnedAbandonedPage,
+) -> Result<crate::types::DestroyedPage, crate::types::OwnedAbandonedPage> {
     // SAFETY: the owned witness keeps this page's initialized used count stable
     // while only protocol remote-head publication may race.
     if !unsafe { mi_page_all_free(page.page().as_ptr()) } {
@@ -44,8 +44,8 @@ unsafe fn try_free_abandoned(
 /// the original ownership witness unchanged; success consumes it into the exact
 /// terminal disposition.
 unsafe fn try_reabandon_mapped(
-    page: crate::core_types::OwnedAbandonedPage,
-) -> Result<crate::core_types::AbandonedDisposition, crate::core_types::OwnedAbandonedPage> {
+    page: crate::types::OwnedAbandonedPage,
+) -> Result<crate::types::AbandonedDisposition, crate::types::OwnedAbandonedPage> {
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::reabandon_attempt();
     let page_raw = page.page().as_ptr();
@@ -109,9 +109,9 @@ unsafe fn try_reabandon_mapped(
 /// into `Destroyed` or `Mapped`, after which this function performs no page
 /// access.
 unsafe fn release_abandoned_ownership(
-    mut page: crate::core_types::OwnedAbandonedPage,
-    mut tf_expect: crate::core_types::ThreadFreeWord,
-) -> crate::core_types::AbandonedDisposition {
+    mut page: crate::types::OwnedAbandonedPage,
+    mut tf_expect: crate::types::ThreadFreeWord,
+) -> crate::types::AbandonedDisposition {
     // SAFETY: the unique claimed witness and function contract keep the page's
     // initialized state and atomic thread-free field live. Snapshot the atomic
     // field only after validating the exact abandoned, owned, non-all-free state.
@@ -128,7 +128,7 @@ unsafe fn release_abandoned_ownership(
     // SAFETY: `atomic_tf` projects the retained live page's thread-free word;
     // `tf_expect` is the caller-provided owned observation and each failed CAS
     // refreshes it before the retry body examines the newly published head.
-    while !(unsafe { atomic_tf.release_acq_rel(&mut tf_expect) }) {
+    while !atomic_tf.release_acq_rel(&mut tf_expect) {
         #[cfg(feature = "bench-diagnostics")]
         crate::allocator::bench_diagnostics::ownership_release_cas_retry();
         crate::internal::mi_assert_internal!(tf_expect.is_owned());
@@ -143,7 +143,7 @@ unsafe fn release_abandoned_ownership(
             // lifecycle contract permit freeing an all-free page. Success
             // consumes it, so this function returns without further page use.
             page = match unsafe { try_free_abandoned(page) } {
-                Ok(page) => return crate::core_types::AbandonedDisposition::Destroyed(page),
+                Ok(page) => return crate::types::AbandonedDisposition::Destroyed(page),
                 Err(page) => page,
             };
             // SAFETY: a non-all-free retained claim still satisfies the stable
@@ -153,13 +153,13 @@ unsafe fn release_abandoned_ownership(
                 Ok(disposition) => return disposition,
                 Err(page) => page,
             };
-            tf_expect = unsafe { atomic_tf.load_relaxed() };
+            tf_expect = atomic_tf.load_relaxed();
         }
         crate::internal::mi_assert_internal!(tf_expect.head().is_none());
         #[cfg(feature = "bench-diagnostics")]
         crate::allocator::bench_diagnostics::ownership_release_cas_attempt();
     }
-    crate::core_types::AbandonedDisposition::StillAbandoned
+    crate::types::AbandonedDisposition::StillAbandoned
 }
 
 /// # Safety
@@ -173,9 +173,9 @@ unsafe fn release_abandoned_ownership(
 /// opaque arguments must remain valid for synchronous invocation and must not unwind. `decision`
 /// must describe the active reclaim-on-free policy for this operation.
 unsafe fn try_reclaim_abandoned(
-    page: crate::core_types::OwnedAbandonedPage,
+    page: crate::types::OwnedAbandonedPage,
     decision: crate::allocator::policy::ReclaimDecision,
-) -> Result<crate::core_types::ActivePage, crate::core_types::OwnedAbandonedPage> {
+) -> Result<crate::types::ActivePage, crate::types::OwnedAbandonedPage> {
     let reclaim_on_free = decision.reclaim_on_free();
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::abandoned_reclaim_attempt();
@@ -219,25 +219,25 @@ unsafe fn try_reclaim_abandoned(
             return Err(page);
         }
 
-        let mut max_reclaim = crate::core_types::PageReclaimLimit::new(0);
+        let mut max_reclaim = crate::types::PageReclaimLimit::new(0);
         if theap == (*page_raw).theap {
-            let context = if (*(*theap).tld).is_in_threadpool {
+            let context = if (*(*theap).tld_local()).is_in_threadpool {
                 crate::allocator::policy::ReclaimContext::ThreadPool
             } else {
                 crate::allocator::policy::ReclaimContext::SameThreadHeap
             };
-            max_reclaim = crate::allocator::policy::ActivePolicy::reclaim_limit(context);
+            max_reclaim = crate::allocator::policy::CompatPolicy::reclaim_limit(context);
         } else if reclaim_on_free.is_cross_thread_allowed()
-            && !(*(*theap).tld).is_in_threadpool
+            && !(*(*theap).tld_local()).is_in_threadpool
             && !mi_page_is_mostly_used(page_raw)
             && (*page_raw).memid.is_arena()
         {
-            max_reclaim = crate::allocator::policy::ActivePolicy::reclaim_limit(
+            max_reclaim = crate::allocator::policy::CompatPolicy::reclaim_limit(
                 crate::allocator::policy::ReclaimContext::CrossThreadHeap,
             );
         }
         (
-            crate::core_types::ThreadHeapLocal::new_unchecked(associated),
+            crate::types::ThreadHeapLocal::new_unchecked(associated),
             max_reclaim,
         )
     };
@@ -250,10 +250,10 @@ unsafe fn try_reclaim_abandoned(
         // SAFETY: `owner` retains the live current-thread heap witness. The validated block size
         // selects its matching live queue, whose count remains stable under exclusive local access.
         let within_limit = unsafe {
-            let block_size = crate::core_types::BlockSize::new_unchecked(block_size);
+            let block_size = crate::types::BlockSize::new_unchecked(block_size);
             let pq = mi_page_queue(owner.ptr().as_ptr(), block_size);
             crate::internal::mi_assert_internal!(!pq.is_null());
-            mi_page_queue_count_typed(pq).get() <= max_reclaim.get()
+            (*pq).count <= max_reclaim
         };
         if !within_limit {
             #[cfg(feature = "bench-diagnostics")]
@@ -305,9 +305,9 @@ unsafe fn try_reclaim_abandoned(
 #[cold]
 #[inline(never)]
 pub(super) unsafe fn collect_after_remote_free(
-    page: crate::core_types::OwnedAbandonedPage,
-    published: crate::core_types::PublishedRemoteHead,
-) -> crate::core_types::AbandonedDisposition {
+    page: crate::types::OwnedAbandonedPage,
+    published: crate::types::PublishedRemoteHead,
+) -> crate::types::AbandonedDisposition {
     // SAFETY: the unique claim keeps this page's initialized state, backing,
     // owner word, and block-size field live and stable while protocol remote
     // pushes may prepend to the published chain.
@@ -322,7 +322,7 @@ pub(super) unsafe fn collect_after_remote_free(
 
     let mt_free = published.head();
     let expected_thread_free =
-        match crate::allocator::policy::ActivePolicy::remote_collect_mode(block_size_typed) {
+        match crate::allocator::policy::CompatPolicy::remote_collect_mode(block_size_typed) {
         crate::allocator::policy::RemoteCollectMode::PartialKeepPublishedHead => {
             // SAFETY: the claimed owner and matching captured publication keep
             // its link and tail structurally valid. Newer pushes may prepend but
@@ -331,13 +331,13 @@ pub(super) unsafe fn collect_after_remote_free(
             // reserved blocks before using the partial path.
             unsafe {
                 crate::internal::mi_assert_internal!(
-                    crate::allocator::page::mi_page_reserved_count(page_raw).get() >= 16
+                    (*page_raw).reserved_count().get() >= 16
                 );
                 crate::allocator::page::_mi_page_free_collect_partly_typed(&page, published);
             }
-            crate::core_types::ThreadFreeWord::from_parts(
+            crate::types::ThreadFreeWord::from_parts(
                 Some(mt_free),
-                crate::core_types::ThreadFreeOwner::Owned,
+                crate::types::ThreadFreeOwner::Owned,
             )
         }
         crate::allocator::policy::RemoteCollectMode::FullDetach => {
@@ -348,14 +348,14 @@ pub(super) unsafe fn collect_after_remote_free(
             unsafe {
                 crate::allocator::page::collect_page_free_lists_abandoned(&page, false);
             }
-            crate::core_types::ThreadFreeWord::from_parts(
+            crate::types::ThreadFreeWord::from_parts(
                 None,
-                crate::core_types::ThreadFreeOwner::Owned,
+                crate::types::ThreadFreeOwner::Owned,
             )
         }
     };
 
-    let reclaim_on_free = crate::allocator::policy::ActivePolicy::reclaim_on_free_mode();
+    let reclaim_on_free = crate::allocator::policy::CompatPolicy::reclaim_on_free_mode();
     if MI_DEBUG {
         // SAFETY: the retained unique claim keeps the page's initialized flags
         // and counts readable for these debug-only consistency checks.
@@ -373,7 +373,7 @@ pub(super) unsafe fn collect_after_remote_free(
     // its arena registration and backing remain live for the terminal all-free
     // check and possible destruction. Success consumes the page exactly once.
     let mut page = match unsafe { try_free_abandoned(page) } {
-        Ok(page) => return crate::core_types::AbandonedDisposition::Destroyed(page),
+        Ok(page) => return crate::types::AbandonedDisposition::Destroyed(page),
         Err(page) => page,
     };
     if block_size <= MI_MEDIUM_MAX_OBJ_SIZE && reclaim_on_free.is_enabled() {
@@ -382,7 +382,7 @@ pub(super) unsafe fn collect_after_remote_free(
         // associated-heap, and arena state. The validated policy permits this
         // consuming reclaim attempt; failure returns the same claim.
         page = match unsafe { try_reclaim_abandoned(page, decision) } {
-            Ok(page) => return crate::core_types::AbandonedDisposition::Reclaimed(page),
+            Ok(page) => return crate::types::AbandonedDisposition::Reclaimed(page),
             Err(page) => page,
         };
     }

@@ -1,12 +1,51 @@
-//! DT-6: User pointer validation types.
-//!
-//! Block types are intentionally split by validation phase: `AllocatedBlock` and
-//! `FreeBlock` live in `validation_extra` because free-list wrappers consume
-//! them without depending on user-pointer validation internals. `GuardedBlock`
-//! and `BlockForFree` stay here because they are produced only by pointer
-//! classification and validation.
+//! User pointer validation and block-ownership handoff types.
 
 use super::ptr::{BlockPtr, PagePtr, UserPtr};
+
+/// A freshly popped block from a page's available free list.
+#[repr(transparent)]
+#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
+pub(crate) struct PoppedBlock(BlockPtr);
+
+impl PoppedBlock {
+    /// # Safety
+    /// `block` must be a valid block freshly popped from a page available free list.
+    #[inline(always)]
+    pub(in crate::types) unsafe fn new_unchecked(block: BlockPtr) -> Self {
+        Self(block)
+    }
+
+    #[inline(always)]
+    #[cfg(test)]
+    pub(crate) fn as_ptr(&self) -> BlockPtr {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_ptr(self) -> BlockPtr {
+        self.0
+    }
+}
+
+/// A validated block ready to be linked back onto a page free list.
+#[repr(transparent)]
+#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
+pub(crate) struct FreeBlock(BlockPtr);
+
+impl FreeBlock {
+    /// # Safety
+    /// `block` must be a valid block that has completed pointer validation and
+    /// is ready to be linked onto a free list.
+    #[inline(always)]
+    pub(in crate::types) unsafe fn new_unchecked(block: BlockPtr) -> Self {
+        Self(block)
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> BlockPtr {
+        self.0
+    }
+}
 
 /// Offset from the start of a block.
 #[repr(transparent)]
@@ -184,46 +223,34 @@ impl BlockForFree {
     }
 
     #[inline(always)]
-    pub(crate) fn into_free_block(self) -> crate::core_types::FreeBlock {
-        unsafe { crate::core_types::validation_extra::FreeBlock::new_unchecked(self.block) }
+    pub(crate) fn into_free_block(self) -> FreeBlock {
+        unsafe { FreeBlock::new_unchecked(self.block) }
     }
 }
 
 /// A fully validated free request ready to be routed.
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
 pub(crate) struct ValidatedFree {
-    user: UserPtr,
-    page: PagePtr,
-    block: BlockForFree,
+    pub(crate) user: UserPtr,
+    pub(crate) page: PagePtr,
+    pub(crate) block: BlockForFree,
 }
 
 impl ValidatedFree {
+    #[cfg(test)]
     pub(crate) fn user(&self) -> UserPtr {
         self.user
     }
 
+    #[cfg(test)]
     pub(crate) fn page(&self) -> PagePtr {
         self.page
     }
 
+    #[cfg(test)]
     pub(crate) fn block(&self) -> &BlockForFree {
         &self.block
     }
-
-    pub(crate) fn into_parts(self) -> ValidatedFreeParts {
-        ValidatedFreeParts {
-            user: self.user,
-            page: self.page,
-            block: self.block,
-        }
-    }
-}
-
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct ValidatedFreeParts {
-    pub(crate) user: UserPtr,
-    pub(crate) page: PagePtr,
-    pub(crate) block: BlockForFree,
 }
 
 #[cfg(test)]

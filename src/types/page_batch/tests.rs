@@ -1,12 +1,11 @@
 use super::*;
-use crate::core_types::AvailablePage;
-use crate::types::{mi_block_t, mi_page_t};
+use crate::types::{AvailablePage, Block, LocalPage, OwnedAbandonedPage, Page};
 
 const SYNTHETIC_CAPACITY: usize = 8;
 
 struct SyntheticPage {
-    page_storage: *mut mi_page_t,
-    blocks: *mut mi_block_t,
+    page_storage: *mut Page,
+    blocks: *mut Block,
     page: Option<PagePtr>,
     used: u16,
 }
@@ -14,10 +13,10 @@ struct SyntheticPage {
 impl SyntheticPage {
     fn new(used: u16) -> Self {
         unsafe {
-            let page_storage: *mut mi_page_t =
-                crate::allocator::alloc::mi_zalloc(core::mem::size_of::<mi_page_t>()).cast();
-            let blocks: *mut mi_block_t =
-                crate::allocator::alloc::mi_zalloc(SYNTHETIC_CAPACITY * core::mem::size_of::<mi_block_t>())
+            let page_storage: *mut Page =
+                crate::allocator::alloc::mi_zalloc(core::mem::size_of::<Page>()).cast();
+            let blocks: *mut Block =
+                crate::allocator::alloc::mi_zalloc(SYNTHETIC_CAPACITY * core::mem::size_of::<Block>())
                     .cast();
             if page_storage.is_null() || blocks.is_null() {
                 crate::allocator::free::mi_free(blocks.cast());
@@ -40,9 +39,9 @@ impl SyntheticPage {
             (*raw_page).used = self.used;
             (*raw_page).capacity = SYNTHETIC_CAPACITY as u16;
             (*raw_page).reserved = SYNTHETIC_CAPACITY as u16;
-            (*raw_page).block_size = core::mem::size_of::<mi_block_t>();
-            (*raw_page).page_start = self.blocks.cast();
-            page.set_keys(crate::core_types::PageKeys::disabled());
+            (*raw_page).block_size = core::mem::size_of::<Block>();
+            (*raw_page).start = self.blocks.cast();
+            page.set_keys(crate::types::PageKeys::disabled());
         }
         self.page = Some(page);
     }
@@ -71,7 +70,7 @@ impl SyntheticPage {
 
     unsafe fn order_from(&self, head: Option<BlockPtr>) -> ListOrder {
         let base = self.blocks as usize;
-        let stride = core::mem::size_of::<mi_block_t>();
+        let stride = core::mem::size_of::<Block>();
         let mut order = ListOrder::empty();
         let mut current = head;
         while let Some(block) = current {
@@ -83,13 +82,13 @@ impl SyntheticPage {
 
     fn head_index(&self, head: Option<BlockPtr>) -> Option<usize> {
         let base = self.blocks as usize;
-        let stride = core::mem::size_of::<mi_block_t>();
+        let stride = core::mem::size_of::<Block>();
         head.map(|block| (block.as_ptr() as usize - base) / stride)
     }
 
     unsafe fn next_snapshot(&mut self) -> [Option<usize>; SYNTHETIC_CAPACITY] {
         let base = self.blocks as usize;
-        let stride = core::mem::size_of::<mi_block_t>();
+        let stride = core::mem::size_of::<Block>();
         let mut snapshot = [None; SYNTHETIC_CAPACITY];
         for (slot, next_slot) in snapshot.iter_mut().enumerate() {
             *next_slot = unsafe { self.block(slot).next(self.page()) }
@@ -210,14 +209,14 @@ const MAX_PAGE_BLOCKS: usize = crate::types::constants::MI_SMALL_PAGE_SIZE / 16;
 const MAX_TRACKED_BLOCKS: usize = MAX_PAGE_BLOCKS * 2;
 
 struct SamePageBlocks {
-    all: [*mut mi_block_t; MAX_TRACKED_BLOCKS],
+    all: [*mut Block; MAX_TRACKED_BLOCKS],
     all_len: usize,
     page: PagePtr,
     selected: [Option<BlockPtr>; MAX_PAGE_BLOCKS],
     selected_len: usize,
     // A private heap keeps the page out of other threads' reach; deleting it
     // early hands the page to the main heap, which may extend its capacity.
-    heap: *mut crate::types::mi_heap_t,
+    heap: *mut crate::types::HeapMeta,
 }
 
 impl SamePageBlocks {
@@ -228,10 +227,10 @@ impl SamePageBlocks {
             let mut all_len = 0;
             let mut selected = [None; MAX_PAGE_BLOCKS];
             let mut selected_len = 0;
-            let mut selected_page: *mut mi_page_t = core::ptr::null_mut();
+            let mut selected_page: *mut Page = core::ptr::null_mut();
 
             while selected_len < required {
-                let block = crate::allocator::alloc::mi_malloc(16).cast::<mi_block_t>();
+                let block = crate::allocator::alloc::mi_malloc(16).cast::<Block>();
                 assert!(!block.is_null());
                 assert!(
                     all_len < MAX_TRACKED_BLOCKS,
@@ -288,13 +287,12 @@ impl SamePageBlocks {
                 let theap = crate::allocator::init::_mi_heap_theap(heap)
                     .expect("heap has a thread heap")
                     .as_ptr();
-                (*theap).guarded_sample_rate = 0;
-                (*theap).guarded_sample_count = 0;
+                (*theap).guarded = crate::internal::guarded::GuardedSampler::DISABLED;
             }
             let first = crate::allocator::alloc::heap_alloc_with_usable(heap, 16, false)
                 .expect("first fixture block")
                 .as_c_void()
-                .cast::<mi_block_t>();
+                .cast::<Block>();
             let page = crate::allocator::page_map::_mi_ptr_page(first.cast());
             let mut fixture = Self {
                 all: [core::ptr::null_mut(); MAX_TRACKED_BLOCKS],
@@ -316,7 +314,7 @@ impl SamePageBlocks {
                 let block = crate::allocator::alloc::heap_alloc_with_usable(heap, 16, false)
                     .expect("fixture block")
                     .as_c_void()
-                    .cast::<mi_block_t>();
+                    .cast::<Block>();
                 assert!(
                     fixture.all_len < MAX_TRACKED_BLOCKS,
                     "fixture allocation bound exceeded"
@@ -461,7 +459,7 @@ fn capacity_bound_rejects_cycles_self_loops_and_duplicate_nodes() {
 fn rejects_a_link_to_a_different_page_without_following_it() {
     unsafe {
         let first = SamePageBlocks::new(1);
-        let foreign_raw = crate::allocator::alloc::mi_malloc(32768).cast::<mi_block_t>();
+        let foreign_raw = crate::allocator::alloc::mi_malloc(32768).cast::<Block>();
         assert!(!foreign_raw.is_null());
         assert_ne!(
             crate::allocator::page_map::_mi_ptr_page(foreign_raw.cast()),
@@ -514,8 +512,7 @@ fn empty_local_list_converts_to_no_batch_without_mutation() {
     unsafe {
         let owner = LocalPage::new_unchecked(fixture.page());
         assert!(
-            owner
-                .detach_local_free_batch()
+            detach_local_free_batch(&owner)
                 .expect("empty local list is valid")
                 .is_none()
         );
@@ -554,7 +551,7 @@ fn remote_batch_splices_destinations_and_subtracts_used_once() {
             let batch = RemoteFreeBatch::from_detached(page, fixture.block(0), capacity, used)
                 .expect("valid synthetic remote batch");
             let owner = LocalPage::new_unchecked(page);
-            let collected = batch.collect_into_local_page(&owner, local);
+            let collected = batch.collect_into(&owner, local);
 
             let expected = ListOrder::from_slices(&[0, 1, 2], destination);
             assert_eq!(fixture.order_from(collected.head()), expected);
@@ -580,8 +577,7 @@ fn local_batch_splices_destinations_without_changing_used() {
                 None => AvailableFreeList::empty(),
             };
             let owner = LocalPage::new_unchecked(fixture.page());
-            let batch = owner
-                .detach_local_free_batch()
+            let batch = detach_local_free_batch(&owner)
                 .expect("valid local chain")
                 .expect("nonempty local chain");
             assert!(fixture.page().local_free().is_empty());
@@ -688,17 +684,18 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
                 .set_local_free(LocalFreeList::from_head(fixture.block(0)));
             let thread_id = crate::pal::thread_id();
             let page_owner = if abandoned {
-                crate::core_types::PageOwnerId::Abandoned
+                crate::types::PageOwnerId::Abandoned
             } else {
-                crate::core_types::PageOwnerId::Thread(thread_id)
+                crate::types::PageOwnerId::Thread(thread_id)
             };
             fixture.page().thread_id_cell().store_owner(page_owner);
             let owner_bits = fixture.page().thread_id_cell().load().owner_bits();
-            (*fixture.page_storage).xthread_free = crate::core_types::ThreadFreeWord::from_parts(
-                None,
-                crate::core_types::ThreadFreeOwner::Owned,
-            )
-            .raw();
+            (*fixture.page_storage).thread_free_cell().store_relaxed(
+                crate::types::ThreadFreeWord::from_parts(
+                    None,
+                    crate::types::ThreadFreeOwner::Owned,
+                ),
+            );
             (*fixture.page_storage).free_is_zero = true;
 
             if abandoned {
@@ -729,7 +726,7 @@ fn empty_available_transfer_preserves_secure_encoded_links() {
     unsafe {
         fixture
             .page()
-            .set_keys(crate::core_types::PageKeys::from_raw([
+            .set_keys(crate::types::PageKeys::from_raw([
                 0x9e37_79b9_7f4a_7c15,
                 0xd1b5_4a32_d192_ed03,
             ]));
@@ -820,11 +817,10 @@ fn abandoned_owner_detaches_and_splices_local_batch_without_local_proof() {
             .set_local_free(LocalFreeList::from_head(fixture.block(0)));
         let available = AvailableFreeList::from_head(fixture.block(3));
         let owner = OwnedAbandonedPage::new_unchecked(fixture.page());
-        let batch = owner
-            .detach_local_free_batch()
+        let batch = detach_local_free_batch(&owner)
             .expect("valid abandoned local chain")
             .expect("nonempty abandoned local chain");
-        let available = batch.prepend_to_owned_abandoned_page(&owner, available);
+        let available = batch.prepend_to_available(&owner, available);
 
         assert!(fixture.page().local_free().is_empty());
         assert_eq!(
@@ -898,7 +894,7 @@ fn randomized_reference_algorithms_match_batch_transitions() {
 
             reference_prepend_local_to_available(reference.page());
             let owner = LocalPage::new_unchecked(candidate.page());
-            let batch_result = owner.detach_local_free_batch();
+            let batch_result = detach_local_free_batch(&owner);
             assert!(
                 matches!(batch_result, Ok(Some(_))),
                 "local diagnostic mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
@@ -978,7 +974,7 @@ fn randomized_reference_algorithms_match_batch_transitions() {
             let batch = batch_result.expect("checked successful remote conversion");
             let owner = LocalPage::new_unchecked(candidate.page());
             let local = candidate.page().local_free();
-            let _ = batch.collect_into_local_page(&owner, local);
+            let _ = batch.collect_into(&owner, local);
 
             assert_eq!(
                 reference.order_from(reference.page().local_free().head()),

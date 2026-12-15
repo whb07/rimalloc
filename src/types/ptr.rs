@@ -2,19 +2,20 @@
 //! All types are #[repr(transparent)], Copy, Clone, PartialEq, Eq, etc.
 //! They do not implement Deref or DerefMut.
 
-use super::atomic::{
-    AtomicPageThreadId, AtomicPtrField, AtomicThreadFree, AtomicThreadHeapRefcount,
-    AtomicUsizeField, MemoryOrder,
-};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use super::atomic::{AtomicPageThreadId, AtomicThreadFree};
 use super::constants::{
-    mi_arena_t, mi_block_t, mi_heap_t, mi_page_queue_t, mi_page_t, mi_subproc_t, mi_theap_t,
-    mi_tld_t,
+    Arena, Block, HeapMeta, PageQueue, Page, Subproc, ThreadHeap,
+    Tld,
 };
-use super::freelist_wrappers::{AvailableFreeList, BlockLink, EncodedPtr, LocalFreeList, PageKeys};
+use super::freelist_wrappers::{
+    AvailableFreeList, LocalFreeList, PageKeys, mi_block_nextx, mi_block_set_next_typed,
+};
 use super::page::ThreadId;
 use super::scalar::{
-    ArenaCount, ArenaIndex, Bin, BlockSize, DirectBin, Heartbeat, NumaNode, PageCapacity,
-    PageQueueCount, ReservedBlockCount, SliceCount, ThreadSeq, UsedBlockCount,
+    ArenaIndex, Bin, BlockSize, DirectBin, NumaNode, PageCapacity, ReservedBlockCount, SliceCount,
+    UsedBlockCount,
 };
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
@@ -129,7 +130,7 @@ pub(crate) fn ptr_align_down<T>(ptr: *const T, alignment: usize) -> *mut c_void 
     }
 }
 
-define_ptr_wrapper!(PagePtr, mi_page_t, "Non-null, aligned raw page metadata");
+define_ptr_wrapper!(PagePtr, Page, "Non-null, aligned raw page metadata");
 
 impl PagePtr {
     /// # Safety
@@ -202,20 +203,6 @@ impl PagePtr {
     }
 
     /// # Safety
-    /// The page backing allocation must remain live, aligned, and writable for
-    /// the `capacity` field; fresh metadata initialization is allowed. The
-    /// caller must have exclusive access to that field. The page's `used` and
-    /// `reserved` fields must already be initialized and stable, and this value
-    /// must satisfy those current counts; a value from another page is insufficient.
-    #[inline(always)]
-    pub(crate) unsafe fn set_capacity(self, capacity: PageCapacity) {
-        let raw = self.as_ptr();
-        // SAFETY: the caller exclusively owns the in-bounds capacity field in
-        // live page backing, and validated it against the initialized counts.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).capacity), capacity.get()) };
-    }
-
-    /// # Safety
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn reserved(self) -> ReservedBlockCount {
@@ -223,19 +210,6 @@ impl PagePtr {
         // SAFETY: the caller keeps the initialized page live and readable
         // while its reserved-block count is copied.
         ReservedBlockCount::new(unsafe { ptr::read(ptr::addr_of!((*raw).reserved)) })
-    }
-
-    /// # Safety
-    /// The page backing allocation must remain live, aligned, and writable for
-    /// the `reserved` field; fresh metadata initialization is allowed. The
-    /// caller must have exclusive access to that field, and the current capacity
-    /// must already be initialized, stable, and no greater than `reserved`.
-    #[inline(always)]
-    pub(crate) unsafe fn set_reserved(self, reserved: ReservedBlockCount) {
-        let raw = self.as_ptr();
-        // SAFETY: the caller grants exclusive access to the in-bounds reserved
-        // field in live page backing and proved the initialized capacity bound.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).reserved), reserved.get()) };
     }
 
     /// # Safety
@@ -251,7 +225,7 @@ impl PagePtr {
     /// # Safety
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
-    pub(crate) unsafe fn free_raw(self) -> *mut mi_block_t {
+    pub(crate) unsafe fn free_raw(self) -> *mut Block {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the page and its available-list head live
         // and stable while the raw head value is copied.
@@ -339,31 +313,21 @@ impl PagePtr {
     }
 
     /// # Safety
-    /// The page pointer and aligned `xthread_id` field must remain live and
-    /// initialized while the returned cell is used. Every concurrent access to
-    /// that field must follow the allocator's atomic protocol.
+    /// The page pointer and `xthread_id` field must remain live and initialized
+    /// for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn thread_id_cell(self) -> AtomicPageThreadId {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the page allocation live; projecting the
-        // properly aligned `xthread_id` field creates only an atomic raw view.
-        AtomicPageThreadId::from_field(AtomicUsizeField::from_raw(unsafe {
-            ptr::addr_of_mut!((*raw).xthread_id)
-        }))
+    pub(crate) unsafe fn thread_id_cell<'a>(self) -> &'a AtomicPageThreadId {
+        // SAFETY: the caller keeps the page allocation live for `'a`.
+        unsafe { (*self.as_ptr()).thread_id_cell() }
     }
 
     /// # Safety
-    /// The page pointer and aligned `xthread_free` field must remain live and
-    /// initialized while the returned cell is used. Every concurrent access to
-    /// that field must follow the allocator's atomic protocol.
+    /// The page pointer and `xthread_free` field must remain live and
+    /// initialized for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn thread_free_cell(self) -> AtomicThreadFree {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the page allocation live; projecting the
-        // properly aligned `xthread_free` field creates only an atomic raw view.
-        AtomicThreadFree::from_field(AtomicPtrField::from_raw(unsafe {
-            ptr::addr_of_mut!((*raw).xthread_free)
-        }))
+    pub(crate) unsafe fn thread_free_cell<'a>(self) -> &'a AtomicThreadFree {
+        // SAFETY: the caller keeps the page allocation live for `'a`.
+        unsafe { (*self.as_ptr()).thread_free_cell() }
     }
 
     /// # Safety
@@ -435,7 +399,7 @@ impl PagePtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the initialized page metadata live and its
         // non-null block-area start stable for this read and wrapper creation.
-        unsafe { PageStart::new_unchecked(ptr::read(ptr::addr_of!((*raw).page_start))) }
+        unsafe { PageStart::new_unchecked(ptr::read(ptr::addr_of!((*raw).start))) }
     }
 
     /// # Safety
@@ -451,97 +415,38 @@ impl PagePtr {
 
 define_ptr_wrapper!(
     BlockPtr,
-    mi_block_t,
+    Block,
     "Non-null block pointer, block-aligned for its page"
 );
 
 impl BlockPtr {
-    /// # Safety
-    /// The block pointer must refer to a writable block link word.
-    #[inline(always)]
-    pub(crate) unsafe fn write_link(self, link: BlockLink) {
-        // SAFETY: the caller grants writable access to this block's link word;
-        // `link` carries the initialized representation to store.
-        unsafe { link.write_to(self) };
-    }
-
+    /// Read the next block pointer in `page`'s free list (without a page-map
+    /// lookup, since `scan_detached_chain` performs its own range validation
+    /// and foreign-link classification).
+    ///
     /// # Safety
     /// `self` must be a readable, properly aligned block link under the active
-    /// tracking state. `page` must be its live owning page, with initialized
-    /// stable encoding keys. The caller must stabilize the free-list link and
-    /// page metadata against concurrent mutation or destruction for the call.
+    /// tracking state. `page` must be its live owning page with initialized,
+    /// stable encoding keys.
     #[inline(always)]
     pub(crate) unsafe fn next(self, page: PagePtr) -> Option<BlockPtr> {
-        // SAFETY: the caller proves the block link is live for tracking and
-        // readable; this transition exposes exactly one link word.
-        unsafe {
-            crate::allocator::tracking::mi_track_mem_defined(
-                self.as_ptr().cast(),
-                core::mem::size_of::<mi_block_t>(),
-            )
-        };
-        // SAFETY: the tracking transition above makes this exact initialized
-        // link word readable for the duration of the raw word snapshot.
-        let link = unsafe { EncodedPtr::read_word_from_raw(self.as_ptr()) };
-        let next = if crate::types::MI_ENCODE_FREELIST {
-            // SAFETY: the caller supplied the owning live page; its stable keys
-            // decode this block's initialized encoded link in the same domain.
-            unsafe { link.decode_block(self.as_ptr(), page, page.keys()) }
-        } else {
-            BlockPtr::new(link.as_unencoded_raw(self.as_ptr()))
-        };
-        // SAFETY: decoding copied the link word; the caller's tracking contract
-        // now permits returning exactly that live block word to no-access state.
-        unsafe {
-            crate::allocator::tracking::mi_track_mem_noaccess(
-                self.as_ptr().cast(),
-                core::mem::size_of::<mi_block_t>(),
-            )
-        };
-        next
+        let keys = unsafe { page.keys() };
+        BlockPtr::new(unsafe {
+            mi_block_nextx(page.as_ptr().cast(), self.as_ptr(), keys.as_raw())
+        })
     }
 
     /// # Safety
     /// `self` must be a writable, properly aligned block link under the active
     /// tracking state. `page` must be its live owning page with initialized,
     /// stable encoding keys, and `next` must be null or a block in that same
-    /// free-list domain. The caller must exclusively own this link mutation and
-    /// keep the page and participating blocks live throughout the operation.
+    /// free-list domain.
     #[inline(always)]
     pub(crate) unsafe fn set_next(self, page: PagePtr, next: Option<BlockPtr>) {
-        // SAFETY: the caller grants writable access to this live block link;
-        // tracking must expose that exact word before it is initialized.
-        unsafe {
-            crate::allocator::tracking::mi_track_mem_undefined(
-                self.as_ptr().cast(),
-                core::mem::size_of::<mi_block_t>(),
-            )
-        };
-        let link = if crate::types::MI_ENCODE_FREELIST {
-            // SAFETY: `page` is the live owner of this block; its initialized,
-            // stable keys encode `next` in the same free-list domain.
-            unsafe { EncodedPtr::encode_block(next, page, page.keys()) }
-        } else {
-            EncodedPtr::from_unencoded_raw(
-                next.map(BlockPtr::as_ptr)
-                    .unwrap_or(ptr::null_mut())
-                    .cast_const(),
-            )
-        };
-        // SAFETY: the caller owns this block link mutation and the encoding
-        // branch constructed a link for the same owning page domain.
-        unsafe { self.write_link(BlockLink::FreeList(link)) };
-        // SAFETY: the link write is complete and the caller's tracking protocol
-        // requires returning exactly this block link word to no-access state.
-        unsafe {
-            crate::allocator::tracking::mi_track_mem_noaccess(
-                self.as_ptr().cast(),
-                core::mem::size_of::<mi_block_t>(),
-            )
-        };
+        unsafe { mi_block_set_next_typed(page, self, next) };
     }
 }
-define_ptr_wrapper!(HeapPtr, mi_heap_t, "Non-null raw heap metadata");
+define_ptr_wrapper!(HeapPtr, HeapMeta, "Non-null raw heap metadata");
 
 impl HeapPtr {
     /// # Safety
@@ -615,7 +520,7 @@ impl HeapPtr {
 
 define_ptr_wrapper!(
     ThreadHeapPtr,
-    mi_theap_t,
+    ThreadHeap,
     "Non-null raw thread heap metadata"
 );
 
@@ -628,23 +533,16 @@ impl ThreadHeapPtr {
         let tld = tld.map(TldPtr::as_ptr).unwrap_or(ptr::null_mut());
         // SAFETY: `(*raw).tld` is read concurrently by `ThreadHeapPtr::state()`
         // after `heap` is cleared; atomic release publication avoids a data race.
-        unsafe {
-            crate::core_types::AtomicPtrField::from_raw(ptr::addr_of_mut!((*raw).tld))
-                .store(tld, crate::core_types::MemoryOrder::Release);
-        }
+        unsafe { (*raw).tld.store(tld, Ordering::Release) };
     }
 
     /// # Safety
-    /// The thread-heap pointer must refer to thread-heap metadata whose
-    /// refcount is valid for atomic access.
+    /// The thread-heap pointer must refer to live thread-heap metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn refcount_cell(self) -> AtomicThreadHeapRefcount {
+    pub(crate) unsafe fn refcount_cell<'a>(self) -> &'a AtomicUsize {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the thread heap live; the aligned `refcount`
-        // field is initialized and all concurrent access follows its atomic protocol.
-        AtomicThreadHeapRefcount::from_field(AtomicUsizeField::from_raw(unsafe {
-            ptr::addr_of_mut!((*raw).refcount)
-        }))
+        // SAFETY: the caller keeps the thread heap live for `'a`.
+        unsafe { &(*raw).refcount }
     }
 
     /// # Safety
@@ -653,29 +551,8 @@ impl ThreadHeapPtr {
     pub(crate) unsafe fn set_heap(self, heap: Option<HeapPtr>) {
         let raw = self.as_ptr();
         let heap = heap.map(HeapPtr::as_ptr).unwrap_or(ptr::null_mut());
-        // SAFETY: the caller exclusively owns this live thread heap's heap
-        // association transition and supplies a live heap or null sentinel.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).heap), heap) };
-    }
-
-    /// # Safety
-    /// The thread-heap pointer must refer to initialized thread-heap metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn heartbeat(self) -> Heartbeat {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized thread heap live and grants
-        // stable readable access to its heartbeat field for this copy.
-        Heartbeat::new(unsafe { ptr::read(ptr::addr_of!((*raw).heartbeat)) })
-    }
-
-    /// # Safety
-    /// The thread-heap pointer must refer to writable thread-heap metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_heartbeat(self, heartbeat: Heartbeat) {
-        let raw = self.as_ptr();
-        // SAFETY: the caller exclusively owns this live thread heap's heartbeat
-        // update and supplies an initialized typed value.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).heartbeat), heartbeat.get()) };
+        // SAFETY: atomic release publication pairs with concurrent acquire loads.
+        unsafe { (*raw).heap.store(heap, Ordering::Release) };
     }
 
     /// # Safety
@@ -719,7 +596,7 @@ impl ThreadHeapPtr {
         // SAFETY: typed bins bound the inclusive initialized cache range; the
         // caller exclusively owns every projected slot and supplies a non-null value.
         unsafe {
-            let pages = ptr::addr_of_mut!((*raw).pages_free_direct).cast::<*mut mi_page_t>();
+            let pages = ptr::addr_of_mut!((*raw).pages_free_direct).cast::<*mut Page>();
             core::slice::from_raw_parts_mut(pages.add(start), end - start + 1).fill(page);
         }
     }
@@ -735,7 +612,7 @@ impl ThreadHeapPtr {
         unsafe { ptr::addr_of_mut!((*raw).stats) }
     }
 }
-define_ptr_wrapper!(TldPtr, mi_tld_t, "Non-null thread-local data");
+define_ptr_wrapper!(TldPtr, Tld, "Non-null thread-local data");
 
 impl TldPtr {
     /// # Safety
@@ -753,11 +630,9 @@ impl TldPtr {
     /// # Safety
     /// The TLD pointer must refer to writable thread-local metadata.
     #[inline(always)]
-    pub(crate) unsafe fn set_thread_seq(self, seq: ThreadSeq) {
+    pub(crate) unsafe fn set_thread_seq(self, seq: usize) {
         let raw = self.as_ptr();
-        // SAFETY: the caller exclusively owns this live TLD initialization or
-        // update and supplies an initialized thread-sequence value.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).thread_seq), seq.get()) };
+        unsafe { ptr::write(ptr::addr_of_mut!((*raw).thread_seq), seq) };
     }
 
     /// # Safety
@@ -841,7 +716,7 @@ impl TldPtr {
         unsafe { ptr::write(ptr::addr_of_mut!((*raw).is_in_threadpool), is_in_threadpool) };
     }
 }
-define_ptr_wrapper!(ArenaPtr, mi_arena_t, "Non-null raw arena metadata");
+define_ptr_wrapper!(ArenaPtr, Arena, "Non-null raw arena metadata");
 
 impl ArenaPtr {
     /// # Safety
@@ -851,7 +726,7 @@ impl ArenaPtr {
         let raw = self.as_ptr();
         // SAFETY: the caller exclusively owns initialization of this live
         // arena's identity and supplies the typed published arena index.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).arena_idx), index.get() as usize) };
+        unsafe { ptr::write(ptr::addr_of_mut!((*raw).index), index.get() as usize) };
     }
 
     /// # Safety
@@ -874,26 +749,22 @@ impl ArenaPtr {
     }
 
 }
-define_ptr_wrapper!(SubprocPtr, mi_subproc_t, "Non-null raw subproc metadata");
+define_ptr_wrapper!(SubprocPtr, Subproc, "Non-null raw subproc metadata");
 
 impl SubprocPtr {
     /// # Safety
-    /// The subproc pointer must refer to subproc metadata whose count field is valid.
+    /// The subproc pointer must refer to live subproc metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn arena_count_cell(self) -> AtomicUsizeField {
+    pub(crate) unsafe fn arena_count_cell<'a>(self) -> &'a AtomicUsize {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the subprocess live; its aligned arena count
-        // is initialized and all concurrent access uses the atomic protocol.
-        AtomicUsizeField::from_raw(unsafe { ptr::addr_of_mut!((*raw).arena_count).cast::<usize>() })
+        unsafe { &(*raw).arena_count }
     }
 
     /// # Safety
     /// The subproc pointer must refer to subproc metadata whose count field is valid.
     #[inline(always)]
-    pub(crate) unsafe fn arena_count(self, order: MemoryOrder) -> ArenaCount {
-        // SAFETY: the caller's live atomic-field contract remains in force for
-        // this load, including exclusive use of the atomic access protocol.
-        ArenaCount::new(unsafe { self.arena_count_cell().load(order) })
+    pub(crate) unsafe fn arena_count(self, order: Ordering) -> usize {
+        unsafe { self.arena_count_cell().load(order) }
     }
 
     /// # Safety
@@ -936,25 +807,19 @@ impl SubprocPtr {
     }
 
     /// # Safety
-    /// The subproc pointer must refer to subproc metadata whose count field is valid.
+    /// The subproc pointer must refer to live subproc metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn thread_total_count_cell(self) -> AtomicUsizeField {
+    pub(crate) unsafe fn thread_total_count_cell<'a>(self) -> &'a AtomicUsize {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the subprocess live; its aligned total-thread
-        // count is initialized and all concurrent access uses atomics.
-        AtomicUsizeField::from_raw(unsafe {
-            ptr::addr_of_mut!((*raw).thread_total_count).cast::<usize>()
-        })
+        unsafe { &(*raw).thread_total_count }
     }
 
     /// # Safety
-    /// The subproc pointer must refer to subproc metadata whose count field is valid.
+    /// The subproc pointer must refer to live subproc metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn heap_count_cell(self) -> AtomicUsizeField {
+    pub(crate) unsafe fn heap_count_cell<'a>(self) -> &'a AtomicUsize {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the subprocess live; its aligned heap count
-        // is initialized and all concurrent access uses the atomic protocol.
-        AtomicUsizeField::from_raw(unsafe { ptr::addr_of_mut!((*raw).heap_count).cast::<usize>() })
+        unsafe { &(*raw).heap_count }
     }
 
     /// # Safety
@@ -967,7 +832,7 @@ impl SubprocPtr {
         unsafe { ptr::addr_of!((*raw).stats) }
     }
 }
-define_ptr_wrapper!(PageQueuePtr, mi_page_queue_t, "Non-null page queue", no_new);
+define_ptr_wrapper!(PageQueuePtr, PageQueue, "Non-null page queue", no_new);
 
 impl PageQueuePtr {
     /// # Safety
@@ -1016,24 +881,22 @@ impl PageQueuePtr {
         unsafe { ptr::write(ptr::addr_of_mut!((*raw).last), last) };
     }
 
+    #[cfg(test)]
     /// # Safety
     /// The page-queue pointer must refer to initialized page-queue metadata.
     #[inline(always)]
-    pub(crate) unsafe fn count(self) -> PageQueueCount {
+    pub(crate) unsafe fn count(self) -> usize {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized queue live and its count
-        // stable under queue ownership while the value is copied.
-        PageQueueCount::new(unsafe { ptr::read(ptr::addr_of!((*raw).count)) })
+        unsafe { ptr::read(ptr::addr_of!((*raw).count)) }
     }
 
+    #[cfg(test)]
     /// # Safety
     /// The page-queue pointer must refer to writable page-queue metadata.
     #[inline(always)]
-    pub(crate) unsafe fn set_count(self, count: PageQueueCount) {
+    pub(crate) unsafe fn set_count(self, count: usize) {
         let raw = self.as_ptr();
-        // SAFETY: the caller exclusively owns this live queue count update and
-        // supplies a typed value consistent with its link transition.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).count), count.get()) };
+        unsafe { ptr::write(ptr::addr_of_mut!((*raw).count), count) };
     }
 
     /// # Safety
@@ -1150,7 +1013,7 @@ impl PageBlockLayout {
         block_size: BlockSize,
         reserved: ReservedBlockCount,
     ) -> Option<Self> {
-        let alignment = core::mem::align_of::<mi_block_t>();
+        let alignment = core::mem::align_of::<Block>();
         if !ptr_is_aligned(start.as_ptr(), alignment) || !block_size.get().is_multiple_of(alignment)
         {
             return None;
@@ -1208,7 +1071,7 @@ impl PageBlockLayout {
             .start()
             .as_ptr()
             .map_addr(|_| address)
-            .cast::<mi_block_t>();
+            .cast::<Block>();
         // SAFETY: construction validated the full non-overflowing reserved
         // interval, and `index` is inside it.
         unsafe { BlockPtr::new_unchecked(block) }
@@ -1247,7 +1110,7 @@ impl PageBlockRange {
     /// start inside this exposed-address geometry. This does not prove
     /// provenance, liveness, initialization, or access permission.
     #[inline(always)]
-    pub(crate) fn index_of(self, block: *const mi_block_t) -> Option<usize> {
+    pub(crate) fn index_of(self, block: *const Block) -> Option<usize> {
         let byte_offset =
             ptr_exposed_addr(block).checked_sub(ptr_exposed_addr(self.first.as_ptr()))?;
         if !byte_offset.is_multiple_of(self.block_size.get()) {
@@ -1289,7 +1152,7 @@ impl PageBlockRange {
             .as_ptr()
             .cast::<u8>()
             .map_addr(|_| address)
-            .cast::<mi_block_t>();
+            .cast::<Block>();
         // SAFETY: the caller bounds the offset; range construction proved the
         // full interval, alignment, and non-overflowing address arithmetic.
         unsafe { BlockPtr::new_unchecked(block) }

@@ -4,14 +4,15 @@
 //! owner bit. Callers get typed operations for push, collect, claim, and release
 //! instead of spelling bit manipulation or CAS ordering at each use site.
 
-use core::sync::atomic::Ordering;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
-use super::{AtomicPtrField, BlockPtr};
-use crate::core_types::{
-    BatchValidationError, LocalPage, OwnedAbandonedPage, RemoteFreeBatch, ThreadFreeOwner,
+use super::BlockPtr;
+use crate::types::{
+    BatchValidationError, OwnedAbandonedPage, PageFreeListOwner, RemoteFreeBatch, ThreadFreeOwner,
     ThreadFreeWord,
 };
-use crate::types::mi_block_t;
+use crate::types::Block;
 
 #[must_use = "remote push outcomes must be consumed to preserve publication ownership"]
 pub(crate) enum RemotePushResult {
@@ -95,28 +96,11 @@ impl DetachedRemoteList {
     /// # Safety
     /// The detached chain must belong to `page` and remain uniquely owned.
     #[inline]
-    pub(crate) unsafe fn into_batch_for_local(
+    pub(crate) unsafe fn into_batch<O: PageFreeListOwner>(
         self,
-        page: &LocalPage,
+        page: &O,
     ) -> Result<Option<RemoteFreeBatch>, BatchValidationError> {
-        unsafe { self.into_batch(page.page()) }
-    }
-
-    /// # Safety
-    /// The detached chain must belong to `page` and remain uniquely owned.
-    #[inline]
-    pub(crate) unsafe fn into_batch_for_abandoned(
-        self,
-        page: &OwnedAbandonedPage,
-    ) -> Result<Option<RemoteFreeBatch>, BatchValidationError> {
-        unsafe { self.into_batch(page.page()) }
-    }
-
-    #[inline]
-    unsafe fn into_batch(
-        self,
-        page: crate::core_types::PagePtr,
-    ) -> Result<Option<RemoteFreeBatch>, BatchValidationError> {
+        let page = page.page();
         let Some(head) = self.0 else {
             return Ok(None);
         };
@@ -126,52 +110,52 @@ impl DetachedRemoteList {
 }
 
 #[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(crate) struct AtomicThreadFree(AtomicPtrField<mi_block_t>);
+pub(crate) struct AtomicThreadFree(AtomicPtr<Block>);
 
 impl AtomicThreadFree {
     #[inline(always)]
-    pub(crate) fn from_field(field: AtomicPtrField<mi_block_t>) -> Self {
-        Self(field)
+    pub(crate) const fn empty() -> Self {
+        Self(AtomicPtr::new(ptr::null_mut()))
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) const fn new(word: ThreadFreeWord) -> Self {
+        Self(AtomicPtr::new(word.raw()))
     }
 
     #[inline(always)]
-    fn field(self) -> AtomicPtrField<mi_block_t> {
-        self.0
+    pub(crate) fn load_relaxed(&self) -> ThreadFreeWord {
+        ThreadFreeWord::from_raw(self.0.load(Ordering::Relaxed))
     }
 
-    /// # Safety
-    /// `self` must point to a live page's `xthread_free` field.
-    pub(crate) unsafe fn load_relaxed(self) -> ThreadFreeWord {
-        ThreadFreeWord::from_raw(unsafe { self.field().load(Ordering::Relaxed) })
+    #[inline(always)]
+    pub(crate) fn store_relaxed(&self, word: ThreadFreeWord) {
+        self.0.store(word.raw(), Ordering::Relaxed);
     }
 
-    /// # Safety
-    /// `self` must point to a live page's `xthread_free` field.
-    pub(crate) unsafe fn try_push(
-        self,
+    pub(crate) fn try_push(
+        &self,
         expected: ThreadFreeWord,
         block: BlockPtr,
     ) -> RemotePushResult {
         let new_tf = ThreadFreeWord::from_parts(Some(block), ThreadFreeOwner::Owned);
-        let mut raw_expected = expected.raw();
-        if unsafe {
-            self.field().compare_exchange_weak(
-                &mut raw_expected,
-                new_tf.raw(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-        } {
-            RemotePushResult::Published {
+        match self.0.compare_exchange_weak(
+            expected.raw(),
+            new_tf.raw(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => RemotePushResult::Published {
                 previous: expected,
                 head: PublishedRemoteHead(block),
-            }
-        } else {
-            #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::remote_free_cas_retry();
-            RemotePushResult::Retry {
-                observed: ThreadFreeWord::from_raw(raw_expected),
+            },
+            Err(observed) => {
+                #[cfg(feature = "bench-diagnostics")]
+                crate::allocator::bench_diagnostics::remote_free_cas_retry();
+                RemotePushResult::Retry {
+                    observed: ThreadFreeWord::from_raw(observed),
+                }
             }
         }
     }
@@ -180,28 +164,23 @@ impl AtomicThreadFree {
     /// word, preserving the expected remote-list head. On failure, updates
     /// `expected` with the current typed word for the caller's collect/retry
     /// protocol.
-    ///
-    /// # Safety
-    /// `self` must point to a valid page's `xthread_free` field.
     #[inline]
-    pub(crate) unsafe fn release_acq_rel(self, expected: &mut ThreadFreeWord) -> bool {
+    pub(crate) fn release_acq_rel(&self, expected: &mut ThreadFreeWord) -> bool {
         if !expected.is_owned() {
             return false;
         }
         let new = expected.with_owner(ThreadFreeOwner::Unowned);
-        let mut raw_expected = expected.raw();
-        if unsafe {
-            self.field().compare_exchange_weak(
-                &mut raw_expected,
-                new.raw(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-        } {
-            true
-        } else {
-            *expected = ThreadFreeWord::from_raw(raw_expected);
-            false
+        match self.0.compare_exchange_weak(
+            expected.raw(),
+            new.raw(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(observed) => {
+                *expected = ThreadFreeWord::from_raw(observed);
+                false
+            }
         }
     }
 
@@ -209,31 +188,25 @@ impl AtomicThreadFree {
     /// ownership bit in `xthread_free`.
     ///
     /// Returning a `DetachedRemoteList` makes subsequent collection consume a
-    /// uniquely owned chain instead of a raw `mi_block_t*`.
-    ///
-    /// # Safety
-    /// `self` must point to a valid page's `xthread_free` field.
+    /// uniquely owned chain instead of a raw `Block*`.
     #[inline]
-    pub(crate) unsafe fn detach_head(self) -> DetachedRemoteList {
-        let mut old = ThreadFreeWord::from_raw(unsafe { self.field().load(Ordering::Relaxed) });
+    pub(crate) fn detach_head(&self) -> DetachedRemoteList {
+        let mut old = ThreadFreeWord::from_raw(self.0.load(Ordering::Relaxed));
         loop {
             let head = old.head();
             if head.is_none() {
                 return DetachedRemoteList(None);
             }
             let new = old.without_head();
-            let mut raw_old = old.raw();
-            if unsafe {
-                self.field().compare_exchange_weak(
-                    &mut raw_old,
-                    new.raw(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-            } {
-                return DetachedRemoteList(head);
+            match self.0.compare_exchange_weak(
+                old.raw(),
+                new.raw(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return DetachedRemoteList(head),
+                Err(observed) => old = ThreadFreeWord::from_raw(observed),
             }
-            old = ThreadFreeWord::from_raw(raw_old);
         }
     }
 
@@ -241,27 +214,23 @@ impl AtomicThreadFree {
     /// (bit 0 of `xthread_free`) while preserving any published head's pointer
     /// provenance. Returns `true` if the bit was previously clear (i.e. this
     /// thread successfully claimed ownership).
-    ///
-    /// # Safety
-    /// `self` must point to a valid page's `xthread_free` field.
     #[inline]
-    pub(crate) unsafe fn claim_acq_rel(self) -> bool {
-        let mut raw_old = unsafe { self.field().load(Ordering::Relaxed) };
+    pub(crate) fn claim_acq_rel(&self) -> bool {
+        let mut raw_old = self.0.load(Ordering::Relaxed);
         loop {
             let old = ThreadFreeWord::from_raw(raw_old);
             if old.is_owned() {
                 return false;
             }
             let new = old.with_owner(ThreadFreeOwner::Owned);
-            if unsafe {
-                self.field().compare_exchange_weak(
-                    &mut raw_old,
-                    new.raw(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-            } {
-                return true;
+            match self.0.compare_exchange_weak(
+                raw_old,
+                new.raw(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => raw_old = observed,
             }
         }
     }

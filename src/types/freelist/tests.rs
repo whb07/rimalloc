@@ -18,7 +18,7 @@ fn thread_free_word_round_trips_owner_without_head() {
 
 #[test]
 fn thread_free_word_preserves_aligned_head_pointer() {
-    let mut block = crate::types::mi_block_t::default();
+    let mut block = crate::types::Block::default();
     let head = unsafe { BlockPtr::new_unchecked(core::ptr::addr_of_mut!(block)) };
 
     let word = ThreadFreeWord::from_parts(Some(head), ThreadFreeOwner::Owned);
@@ -33,7 +33,7 @@ fn thread_free_word_preserves_aligned_head_pointer() {
 
 #[test]
 fn thread_free_word_updates_owner_without_decoding_head() {
-    let mut block = crate::types::mi_block_t::default();
+    let mut block = crate::types::Block::default();
     let head = unsafe { BlockPtr::new_unchecked(core::ptr::addr_of_mut!(block)) };
     let word = ThreadFreeWord::from_parts(Some(head), ThreadFreeOwner::Owned);
 
@@ -47,7 +47,7 @@ fn thread_free_word_updates_owner_without_decoding_head() {
 
 #[test]
 fn thread_free_word_clears_head_without_decoding_owner() {
-    let mut block = crate::types::mi_block_t::default();
+    let mut block = crate::types::Block::default();
     let head = unsafe { BlockPtr::new_unchecked(core::ptr::addr_of_mut!(block)) };
     let owned = ThreadFreeWord::from_parts(Some(head), ThreadFreeOwner::Owned);
     let unowned = ThreadFreeWord::from_parts(Some(head), ThreadFreeOwner::Unowned);
@@ -69,17 +69,17 @@ fn default_freelist_links_are_raw_pointers() {
         return;
     }
 
-    let page = core::mem::MaybeUninit::<crate::types::mi_page_t>::zeroed();
-    let first_target = crate::types::mi_block_t::default();
+    let page = core::mem::MaybeUninit::<crate::types::Page>::zeroed();
+    let first_target = crate::types::Block::default();
     let raw_next = ptr::addr_of!(first_target).cast_mut();
-    let mut block = crate::types::mi_block_t {
+    let mut block = crate::types::Block {
         next: raw_next as usize,
     };
 
     let decoded = unsafe { crate::types::freelist_wrappers::mi_block_next(page.as_ptr(), &block) };
     assert_eq!(decoded, raw_next);
 
-    let second_target = crate::types::mi_block_t::default();
+    let second_target = crate::types::Block::default();
     let replacement = ptr::addr_of!(second_target);
     unsafe { crate::types::freelist_wrappers::mi_block_set_next(page.as_ptr(), &mut block, replacement) };
     assert_eq!(block.next, replacement as usize);

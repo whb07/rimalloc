@@ -9,7 +9,6 @@ fn slice_range_new_accepts_range_ending_at_arena_slice_count() {
     let range = SliceRange::new(12, 4, slice_count(16)).unwrap();
 
     assert_eq!(range.start_usize(), 12);
-    assert_eq!(range.start().get(), 12);
     assert_eq!(range.count_usize(), 4);
     assert_eq!(range.count().get(), 4);
     assert_eq!(range.end_usize(), 16);

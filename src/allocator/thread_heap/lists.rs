@@ -6,7 +6,7 @@
 
 use core::ptr;
 
-use crate::core_types::{HeapPtr, ThreadHeapPtr, TldPtr};
+use crate::types::{HeapPtr, ThreadHeapPtr, TldPtr};
 
 #[inline(always)]
 unsafe fn heap_next(theap: ThreadHeapPtr) -> Option<ThreadHeapPtr> {

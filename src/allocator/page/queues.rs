@@ -13,15 +13,15 @@ use super::*;
 /// links. Any diagnostic callback and opaque arguments reached by a failed assertion must remain
 /// valid and must not unwind.
 #[inline]
-pub(crate) unsafe fn mi_page_queue_contains(queue: *mut mi_page_queue_t, page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_queue_contains(queue: *mut PageQueue, page: *const Page) -> bool {
     crate::internal::mi_assert_internal!(!page.is_null());
     // SAFETY: the caller keeps the nonnull initialized queue metadata live throughout traversal.
-    let queue_ptr = unsafe { super::counts::page_queue_ptr(queue) };
+    let queue_ptr = unsafe { PageQueuePtr::new_unchecked(queue) };
     // SAFETY: the caller keeps the initialized queue head stable and every nonnull head live.
     let mut list = unsafe { queue_ptr.first() }
-        .map(crate::core_types::PagePtr::as_ptr)
+        .map(crate::types::PagePtr::as_ptr)
         .unwrap_or(ptr::null_mut());
-    while let Some(list_ptr) = crate::core_types::PagePtr::new(list) {
+    while let Some(list_ptr) = crate::types::PagePtr::new(list) {
         // SAFETY: the current and next linked pages remain live with stable initialized links.
         // Keeping both reads in the assertion operand preserves assertion-only evaluation and the
         // original forward-then-backward read order.
@@ -44,7 +44,7 @@ pub(crate) unsafe fn mi_page_queue_contains(queue: *mut mi_page_queue_t, page: *
         // SAFETY: the current page remains live and its initialized forward link stays stable.
         // This deliberately repeats the next-link read after the assertion-only topology check.
         list = unsafe { list_ptr.queue_next() }
-            .map(crate::core_types::PagePtr::as_ptr)
+            .map(crate::types::PagePtr::as_ptr)
             .unwrap_or(ptr::null_mut());
     }
     ptr::eq(list, page.cast_mut())
@@ -66,7 +66,7 @@ pub(crate) unsafe fn mi_page_queue_contains(queue: *mut mi_page_queue_t, page: *
 /// publication is permitted. Any diagnostic callback and opaque argument
 /// reached by membership assertions must remain valid and must not unwind.
 #[inline]
-pub(crate) unsafe fn mi_page_queue_of(page: *const mi_page_t) -> *mut mi_page_queue_t {
+pub(crate) unsafe fn mi_page_queue_of(page: *const Page) -> *mut PageQueue {
     // SAFETY: the caller keeps the non-abandoned page, its owner heap, selected queue, and complete
     // finite link topology live and stable. Resolve the owner, derive the queue, then validate exact
     // membership in that order as one coherent non-owning lookup epoch.
@@ -93,7 +93,7 @@ pub(crate) unsafe fn mi_page_queue_of(page: *const mi_page_t) -> *mut mi_page_qu
 /// reenter page, queue, or heap mutation. On return the page is detached with both links and its
 /// full-queue flag cleared, both counts are decremented, and the direct cache reflects a changed
 /// queue front where applicable.
-pub(crate) unsafe fn mi_page_queue_remove_raw(queue: *mut mi_page_queue_t, page: *mut mi_page_t) {
+pub(crate) unsafe fn mi_page_queue_remove_raw(queue: *mut PageQueue, page: *mut Page) {
     // SAFETY: the raw contract supplies one live queue and its exactly linked live page under an
     // exclusive local removal epoch. Constructing non-owning typed views and immediately
     // dispatching preserves that ownership and does not extend any lifetime.
@@ -129,12 +129,11 @@ pub(crate) unsafe fn mi_page_queue_remove_typed(queue: PageQueuePtr, page: PageP
     // snapshots the heap association used by the subsequent publication epoch.
     let theap = unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
-        crate::internal::mi_assert_internal!(super::mi_page_queue_count_typed(queue).get() >= 1);
+        crate::internal::mi_assert_internal!((*queue).count >= 1);
         crate::internal::mi_assert_internal!(
-            crate::allocator::page::mi_page_block_size(page)
-                == super::counts::mi_page_queue_block_size_raw(queue)
-                || (super::mi_page_is_huge(page) && super::mi_page_queue_is_huge(queue))
-                || (super::mi_page_is_in_full(page) && super::mi_page_queue_is_full(queue))
+            crate::allocator::page::mi_page_block_size(page) == (*queue).block_size
+                || (super::mi_page_is_huge(page) && (*queue).is_huge())
+                || (super::mi_page_is_in_full(page) && (*queue).is_full())
         );
         super::mi_page_theap(page)
     };
@@ -168,7 +167,7 @@ pub(crate) unsafe fn mi_page_queue_remove_typed(queue: PageQueuePtr, page: PageP
             super::mi_theap_queue_first_update(theap, queue);
         }
         (*theap).page_count -= 1;
-        super::counts::mi_page_queue_decrement_count(queue);
+        (*queue).decrement_count();
         page_ptr.set_queue_next(None);
         page_ptr.set_queue_prev(None);
         super::mi_page_set_in_full(page, false);
@@ -193,16 +192,16 @@ pub(crate) unsafe fn mi_page_queue_remove_typed(queue: PageQueuePtr, page: PageP
 /// flag matches the queue class, both counts are incremented, and the direct cache reflects the new
 /// front where applicable.
 pub(super) unsafe fn mi_page_queue_push_raw(
-    theap: *mut mi_theap_t,
-    queue: *mut mi_page_queue_t,
-    page: *mut mi_page_t,
+    theap: *mut ThreadHeap,
+    queue: *mut PageQueue,
+    page: *mut Page,
 ) {
     // SAFETY: the raw contract supplies the live nonnull heap, queue, and detached page under one
     // exclusive local insertion epoch. Constructing the non-owning typed views and immediately
     // dispatching preserves that ownership and does not extend any lifetime.
     unsafe {
-        let theap = crate::core_types::ThreadHeapLocal::new_unchecked(
-            crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+        let theap = crate::types::ThreadHeapLocal::new_unchecked(
+            crate::types::ThreadHeapPtr::new_unchecked(theap),
         );
         mi_page_queue_push_internal(
             theap,
@@ -225,7 +224,7 @@ pub(super) unsafe fn mi_page_queue_push_raw(
 /// Allocator diagnostics must remain valid, non-unwinding, and free of incompatible reentry.
 #[inline]
 unsafe fn mi_page_queue_push_internal(
-    theap: crate::core_types::ThreadHeapLocal,
+    theap: crate::types::ThreadHeapLocal,
     queue: PageQueuePtr,
     page: PagePtr,
 ) {
@@ -239,9 +238,9 @@ unsafe fn mi_page_queue_push_internal(
         crate::internal::mi_assert_internal!(mi_page_theap(page_raw) == theap_raw);
         crate::internal::mi_assert_internal!(!mi_page_queue_contains(queue_raw, page_raw));
         crate::internal::mi_assert_internal!(
-            mi_page_block_size(page_raw) == mi_page_queue_block_size_raw(queue_raw)
-                || (mi_page_is_huge(page_raw) && mi_page_queue_is_huge(queue_raw))
-                || (mi_page_is_in_full(page_raw) && mi_page_queue_is_full(queue_raw))
+            mi_page_block_size(page_raw) == (*queue_raw).block_size
+                || (mi_page_is_huge(page_raw) && (*queue_raw).is_huge())
+                || (mi_page_is_in_full(page_raw) && (*queue_raw).is_full())
         );
     }
 
@@ -250,7 +249,7 @@ unsafe fn mi_page_queue_push_internal(
     // epoch preserves the original flag, link, queue count, cache, then heap count order, including
     // the repeated queue-front reads used by the empty/nonempty branch.
     unsafe {
-        mi_page_set_in_full(page_raw, mi_page_queue_is_full(queue_raw));
+        mi_page_set_in_full(page_raw, (*queue_raw).is_full());
 
         page.set_queue_next(queue.first());
         page.set_queue_prev(None);
@@ -262,7 +261,7 @@ unsafe fn mi_page_queue_push_internal(
             queue.set_first(PagePtr::new(page_raw));
             queue.set_last(PagePtr::new(page_raw));
         }
-        mi_page_queue_increment_count(queue_raw);
+        (*queue_raw).increment_count();
         mi_theap_queue_first_update(theap_raw, queue_raw);
         (*theap_raw).page_count += 1;
     }
@@ -281,7 +280,7 @@ unsafe fn mi_page_queue_push_internal(
 /// Allocator diagnostics must remain valid, non-unwinding, and free of incompatible reentry.
 #[inline]
 unsafe fn mi_page_queue_push_at_end_internal(
-    theap: crate::core_types::ThreadHeapLocal,
+    theap: crate::types::ThreadHeapLocal,
     queue: PageQueuePtr,
     page: PagePtr,
 ) {
@@ -295,9 +294,9 @@ unsafe fn mi_page_queue_push_at_end_internal(
         crate::internal::mi_assert_internal!(mi_page_theap(page_raw) == theap_raw);
         crate::internal::mi_assert_internal!(!mi_page_queue_contains(queue_raw, page_raw));
         crate::internal::mi_assert_internal!(
-            mi_page_block_size(page_raw) == mi_page_queue_block_size_raw(queue_raw)
-                || (mi_page_is_huge(page_raw) && mi_page_queue_is_huge(queue_raw))
-                || (mi_page_is_in_full(page_raw) && mi_page_queue_is_full(queue_raw))
+            mi_page_block_size(page_raw) == (*queue_raw).block_size
+                || (mi_page_is_huge(page_raw) && (*queue_raw).is_huge())
+                || (mi_page_is_in_full(page_raw) && (*queue_raw).is_full())
         );
     }
 
@@ -306,7 +305,7 @@ unsafe fn mi_page_queue_push_at_end_internal(
     // epoch preserves the original flag, link, queue count, conditional cache, then heap count
     // order, including the repeated queue-tail and post-link queue-front reads.
     unsafe {
-        mi_page_set_in_full(page_raw, mi_page_queue_is_full(queue_raw));
+        mi_page_set_in_full(page_raw, (*queue_raw).is_full());
 
         page.set_queue_prev(queue.last());
         page.set_queue_next(None);
@@ -318,7 +317,7 @@ unsafe fn mi_page_queue_push_at_end_internal(
             queue.set_first(PagePtr::new(page_raw));
             queue.set_last(PagePtr::new(page_raw));
         }
-        mi_page_queue_increment_count(queue_raw);
+        (*queue_raw).increment_count();
 
         if queue
             .first()
@@ -342,16 +341,16 @@ unsafe fn mi_page_queue_push_at_end_internal(
 /// reenter mutation of the participating page, queue, or heap.
 #[inline]
 pub(super) unsafe fn mi_page_queue_push_at_end_typed(
-    theap: crate::core_types::ThreadHeapLocal,
-    queue: crate::core_types::NormalPageQueue,
-    page: crate::core_types::ActivePage,
-) -> crate::core_types::QueuedPage<crate::core_types::NormalQueue> {
+    theap: crate::types::ThreadHeapLocal,
+    queue: crate::types::NormalPageQueue,
+    page: crate::types::ActivePage,
+) -> crate::types::QueuedPage<crate::types::NormalQueue> {
     // SAFETY: the typed inputs and caller contract establish the unique detached active page and
     // its exact owning normal queue. The insertion completes before that capability is consumed
     // into the resulting queued-page witness.
     unsafe {
         mi_page_queue_push_at_end_internal(theap, queue.ptr(), page.page());
-        crate::core_types::QueuedPage::<crate::core_types::NormalQueue>::from_enqueued(page, queue)
+        crate::types::QueuedPage::<crate::types::NormalQueue>::from_enqueued(page, queue)
     }
 }
 
@@ -367,16 +366,16 @@ pub(super) unsafe fn mi_page_queue_push_at_end_typed(
 /// reenter mutation of the participating page, queue, or heap.
 #[inline]
 pub(super) unsafe fn mi_page_queue_push_typed(
-    theap: crate::core_types::ThreadHeapLocal,
-    queue: crate::core_types::NormalPageQueue,
-    page: crate::core_types::ActivePage,
-) -> crate::core_types::QueuedPage<crate::core_types::NormalQueue> {
+    theap: crate::types::ThreadHeapLocal,
+    queue: crate::types::NormalPageQueue,
+    page: crate::types::ActivePage,
+) -> crate::types::QueuedPage<crate::types::NormalQueue> {
     // SAFETY: the typed inputs and caller contract establish the unique detached active page and
     // its exact owning normal queue. The insertion completes before that capability is consumed
     // into the resulting queued-page witness.
     unsafe {
         mi_page_queue_push_internal(theap, queue.ptr(), page.page());
-        crate::core_types::QueuedPage::<crate::core_types::NormalQueue>::from_enqueued(page, queue)
+        crate::types::QueuedPage::<crate::types::NormalQueue>::from_enqueued(page, queue)
     }
 }
 
@@ -399,10 +398,10 @@ pub(super) unsafe fn mi_page_queue_push_typed(
 /// cache is updated; queue and heap page counts and the page's full flag are unchanged.
 #[inline]
 pub(super) unsafe fn mi_page_queue_move_to_front_typed(
-    theap: crate::core_types::ThreadHeapLocal,
-    queue: crate::core_types::NormalPageQueue,
-    queued: crate::core_types::QueuedPage<crate::core_types::NormalQueue>,
-) -> crate::core_types::QueuedPage<crate::core_types::NormalQueue> {
+    theap: crate::types::ThreadHeapLocal,
+    queue: crate::types::NormalPageQueue,
+    queued: crate::types::QueuedPage<crate::types::NormalQueue>,
+) -> crate::types::QueuedPage<crate::types::NormalQueue> {
     let page_ptr = queued.page();
     let page = page_ptr.as_ptr();
     let queue_ptr;
@@ -470,9 +469,9 @@ pub(super) unsafe fn mi_page_queue_move_to_front_typed(
 /// this helper returns. Allocator diagnostics must not unwind or incompatibly reenter page, queue,
 /// or heap mutation. This helper leaves the heap page count and the page's full-queue flag unchanged.
 pub(crate) unsafe fn mi_page_queue_enqueue_from_raw(
-    to: crate::core_types::PageQueuePtr,
-    from: crate::core_types::PageQueuePtr,
-    page: crate::core_types::PagePtr,
+    to: crate::types::PageQueuePtr,
+    from: crate::types::PageQueuePtr,
+    page: crate::types::PagePtr,
 ) {
     let to_ptr = to;
     let from_ptr = from;
@@ -487,17 +486,15 @@ pub(crate) unsafe fn mi_page_queue_enqueue_from_raw(
     // while this preflight snapshots the source position.
     let theap = unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
-        crate::internal::mi_assert_internal!(mi_page_queue_count_typed(from).get() >= 1);
+        crate::internal::mi_assert_internal!((*from).count >= 1);
         #[cfg(debug_assertions)]
         {
             let bsize = mi_page_block_size(page);
             crate::internal::mi_assert_internal!(
-                (bsize == mi_page_queue_block_size_raw(to)
-                    && (bsize == mi_page_queue_block_size_raw(from)
-                        || mi_page_queue_is_full(from)))
-                    || (bsize == mi_page_queue_block_size_raw(from) && mi_page_queue_is_full(to))
-                    || (mi_page_is_huge(page)
-                        && (mi_page_queue_is_huge(to) || mi_page_queue_is_full(to)))
+                (bsize == (*to).block_size
+                    && (bsize == (*from).block_size || (*from).is_full()))
+                    || (bsize == (*from).block_size && (*to).is_full())
+                    || (mi_page_is_huge(page) && ((*to).is_huge() || (*to).is_full()))
             );
         }
 
@@ -532,9 +529,9 @@ pub(crate) unsafe fn mi_page_queue_enqueue_from_raw(
             crate::internal::mi_assert_internal!(mi_theap_contains_queue(theap, from));
             mi_theap_queue_first_update(theap, from);
         }
-        mi_page_queue_decrement_count(from);
+        (*from).decrement_count();
 
-        mi_page_queue_increment_count(to);
+        (*to).increment_count();
         page_ptr.set_queue_prev(to_ptr.last());
         page_ptr.set_queue_next(None);
         if let Some(last) = to_ptr.last() {
@@ -554,13 +551,13 @@ pub(crate) unsafe fn mi_page_queue_enqueue_from_raw(
 /// that heap's page queues.
 #[inline]
 pub(super) unsafe fn mi_theap_contains_queue(
-    theap: *const crate::types::mi_theap_t,
-    pq: *const mi_page_queue_t,
+    theap: *const crate::types::ThreadHeap,
+    pq: *const PageQueue,
 ) -> bool {
     unsafe {
-        let start = crate::core_types::ptr_exposed_addr(ptr::addr_of!((*theap).pages[0]));
-        let end = crate::core_types::ptr_exposed_addr(ptr::addr_of!((*theap).pages[MI_BIN_FULL]));
-        let queue = crate::core_types::ptr_exposed_addr(pq);
+        let start = crate::types::ptr_exposed_addr(ptr::addr_of!((*theap).pages[0]));
+        let end = crate::types::ptr_exposed_addr(ptr::addr_of!((*theap).pages[MI_BIN_FULL]));
+        let queue = crate::types::ptr_exposed_addr(pq);
         queue >= start && queue <= end
     }
 }
@@ -569,7 +566,7 @@ pub(super) unsafe fn mi_theap_contains_queue(
 /// `queue` must point into `theap`'s page queue table.
 #[inline]
 pub(super) unsafe fn mi_theap_queue_index(
-    theap: crate::core_types::ThreadHeapPtr,
+    theap: crate::types::ThreadHeapPtr,
     queue: PageQueuePtr,
 ) -> usize {
     unsafe {
@@ -589,10 +586,10 @@ pub(super) unsafe fn mi_theap_queue_index(
 /// heap teardown are excluded.
 #[inline]
 pub(super) unsafe fn mi_theap_direct_cache_start(
-    theap: crate::core_types::ThreadHeapPtr,
-    queue: crate::core_types::NormalPageQueue,
-    block_size: crate::core_types::BlockSize,
-    direct_idx: crate::core_types::DirectBin,
+    theap: crate::types::ThreadHeapPtr,
+    queue: crate::types::NormalPageQueue,
+    block_size: crate::types::BlockSize,
+    direct_idx: crate::types::DirectBin,
 ) -> usize {
     let idx = direct_idx.as_usize();
     if idx <= 1 {
@@ -608,15 +605,15 @@ pub(super) unsafe fn mi_theap_direct_cache_start(
         crate::internal::mi_assert_internal!(pq > start_queue);
         let mut prev = pq.sub(1);
         while bin
-            == mi_bin_from_block_size(crate::core_types::BlockSize::new_unchecked(
-                mi_page_queue_block_size_raw(prev),
+            == mi_bin_from_block_size(crate::types::BlockSize::new_unchecked(
+                (*prev).block_size,
             ))
             .as_usize()
             && prev > start_queue
         {
             prev = prev.sub(1);
         }
-        1 + _mi_wsize_from_size(mi_page_queue_block_size_raw(prev))
+        1 + _mi_wsize_from_size((*prev).block_size)
     };
     start.min(idx)
 }
@@ -628,8 +625,8 @@ mod tests {
 
     #[test]
     fn remove_detaches_middle_head_tail_sole_and_full_pages() {
-        let mut theap = MaybeUninit::<mi_theap_t>::zeroed();
-        let mut pages = [const { MaybeUninit::<mi_page_t>::zeroed() }; 5];
+        let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
+        let mut pages = [const { MaybeUninit::<Page>::zeroed() }; 5];
 
         // SAFETY: the stack-local heap initializes its queue table, direct cache, and page count.
         // The five stack-local pages initialize the owner, class, flags, and exact queue links used
@@ -641,21 +638,21 @@ mod tests {
             (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
             (*theap).page_count = 5;
 
-            let block_size = crate::core_types::BlockSize::new_unchecked(64);
-            let thread_id = crate::core_types::ThreadId::new(8)
+            let block_size = crate::types::BlockSize::new_unchecked(64);
+            let thread_id = crate::types::ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let normal = crate::core_types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let normal = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[mi_bin_from_block_size(block_size).as_usize()]
             ));
-            let full = crate::core_types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let full = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[MI_BIN_FULL]
             ));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
                 (*page).block_size = block_size.get();
-                (*page).xthread_id = thread_id;
+                (*page).thread_id_cell().store_raw(thread_id);
                 PagePtr::new_unchecked(page)
             });
             let [first, middle, remaining, tail, full_page] = page_ptrs;
@@ -670,19 +667,19 @@ mod tests {
             tail.set_queue_next(None);
             normal.set_first(Some(first));
             normal.set_last(Some(tail));
-            normal.set_count(crate::core_types::PageQueueCount::new(4));
+            normal.set_count(4);
 
-            let owner = crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+            let owner = crate::types::ThreadHeapLocal::new_unchecked(
+                crate::types::ThreadHeapPtr::new_unchecked(theap),
             );
-            let normal_queue = crate::core_types::NormalPageQueue::new_unchecked(normal);
+            let normal_queue = crate::types::NormalPageQueue::new_unchecked(normal);
             mi_theap_queue_first_update_typed(owner, normal_queue);
             let direct_idx = mi_direct_bin_from_size(block_size.get());
 
             mi_page_queue_remove_typed(normal, middle);
             assert_eq!(normal.first(), Some(first));
             assert_eq!(normal.last(), Some(tail));
-            assert_eq!(normal.count().get(), 3);
+            assert_eq!(normal.count(), 3);
             assert_eq!(first.queue_prev(), None);
             assert_eq!(first.queue_next(), Some(remaining));
             assert_eq!(remaining.queue_prev(), Some(first));
@@ -698,7 +695,7 @@ mod tests {
             mi_page_queue_remove_raw(normal.as_ptr(), first.as_ptr());
             assert_eq!(normal.first(), Some(remaining));
             assert_eq!(normal.last(), Some(tail));
-            assert_eq!(normal.count().get(), 2);
+            assert_eq!(normal.count(), 2);
             assert_eq!(first.queue_prev(), None);
             assert_eq!(first.queue_next(), None);
             assert_eq!(remaining.queue_prev(), None);
@@ -711,7 +708,7 @@ mod tests {
             mi_page_queue_remove_typed(normal, tail);
             assert_eq!(normal.first(), Some(remaining));
             assert_eq!(normal.last(), Some(remaining));
-            assert_eq!(normal.count().get(), 1);
+            assert_eq!(normal.count(), 1);
             assert_eq!(remaining.queue_prev(), None);
             assert_eq!(remaining.queue_next(), None);
             assert_eq!(tail.queue_prev(), None);
@@ -722,12 +719,12 @@ mod tests {
             mi_page_queue_remove_typed(normal, remaining);
             assert_eq!(normal.first(), None);
             assert_eq!(normal.last(), None);
-            assert_eq!(normal.count().get(), 0);
+            assert_eq!(normal.count(), 0);
             assert_eq!(remaining.queue_prev(), None);
             assert_eq!(remaining.queue_next(), None);
             assert_eq!(
                 owner.ptr().direct_page(direct_idx).as_ptr(),
-                ptr::addr_of!(PAGE_EMPTY).cast_mut()
+                PAGE_EMPTY.as_ptr()
             );
             assert_eq!((*theap).page_count, 1);
 
@@ -736,12 +733,12 @@ mod tests {
             full_page.set_queue_next(None);
             full.set_first(Some(full_page));
             full.set_last(Some(full_page));
-            full.set_count(crate::core_types::PageQueueCount::new(1));
+            full.set_count(1);
 
             mi_page_queue_remove_typed(full, full_page);
             assert_eq!(full.first(), None);
             assert_eq!(full.last(), None);
-            assert_eq!(full.count().get(), 0);
+            assert_eq!(full.count(), 0);
             assert_eq!(full_page.queue_prev(), None);
             assert_eq!(full_page.queue_next(), None);
             assert!(!mi_page_is_in_full(full_page.as_ptr()));
@@ -751,8 +748,8 @@ mod tests {
 
     #[test]
     fn push_front_and_tail_publish_empty_and_nonempty_queues() {
-        let mut theap = MaybeUninit::<mi_theap_t>::zeroed();
-        let mut pages = [const { MaybeUninit::<mi_page_t>::zeroed() }; 4];
+        let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
+        let mut pages = [const { MaybeUninit::<Page>::zeroed() }; 4];
 
         // SAFETY: the stack-local heap initializes its queue table, direct cache, and page count.
         // Each stack-local page initializes the owner, normal block-size class, flags, and detached
@@ -763,21 +760,21 @@ mod tests {
             (*theap).pages = crate::allocator::init::page_queues_empty();
             (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
 
-            let front_size = crate::core_types::BlockSize::new_unchecked(64);
-            let tail_size = crate::core_types::BlockSize::new_unchecked(128);
-            let thread_id = crate::core_types::ThreadId::new(8)
+            let front_size = crate::types::BlockSize::new_unchecked(64);
+            let tail_size = crate::types::BlockSize::new_unchecked(128);
+            let thread_id = crate::types::ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let front = crate::core_types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let front = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[mi_bin_from_block_size(front_size).as_usize()]
             ));
-            let tail = crate::core_types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let tail = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[mi_bin_from_block_size(tail_size).as_usize()]
             ));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
-                (*page).xthread_id = thread_id;
+                (*page).thread_id_cell().store_raw(thread_id);
                 PagePtr::new_unchecked(page)
             });
             page_ptrs[..2]
@@ -788,20 +785,20 @@ mod tests {
                 .for_each(|page| (*page.as_ptr()).block_size = tail_size.get());
             let [front_first, front_second, tail_first, tail_second] = page_ptrs;
 
-            let owner = crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+            let owner = crate::types::ThreadHeapLocal::new_unchecked(
+                crate::types::ThreadHeapPtr::new_unchecked(theap),
             );
-            let front_queue = crate::core_types::NormalPageQueue::new_unchecked(front);
-            let tail_queue = crate::core_types::NormalPageQueue::new_unchecked(tail);
+            let front_queue = crate::types::NormalPageQueue::new_unchecked(front);
+            let tail_queue = crate::types::NormalPageQueue::new_unchecked(tail);
 
             let _ = mi_page_queue_push_typed(
                 owner,
                 front_queue,
-                crate::allocator::raw_bridge::assume_active_page(front_first),
+                crate::types::ActivePage::new_unchecked(front_first),
             );
             assert_eq!(front.first(), Some(front_first));
             assert_eq!(front.last(), Some(front_first));
-            assert_eq!(front.count().get(), 1);
+            assert_eq!(front.count(), 1);
             assert_eq!(front_first.queue_prev(), None);
             assert_eq!(front_first.queue_next(), None);
             assert!(!mi_page_is_in_full(front_first.as_ptr()));
@@ -816,11 +813,11 @@ mod tests {
             let _ = mi_page_queue_push_typed(
                 owner,
                 front_queue,
-                crate::allocator::raw_bridge::assume_active_page(front_second),
+                crate::types::ActivePage::new_unchecked(front_second),
             );
             assert_eq!(front.first(), Some(front_second));
             assert_eq!(front.last(), Some(front_first));
-            assert_eq!(front.count().get(), 2);
+            assert_eq!(front.count(), 2);
             assert_eq!(front_second.queue_prev(), None);
             assert_eq!(front_second.queue_next(), Some(front_first));
             assert_eq!(front_first.queue_prev(), Some(front_second));
@@ -837,11 +834,11 @@ mod tests {
             let _ = mi_page_queue_push_at_end_typed(
                 owner,
                 tail_queue,
-                crate::allocator::raw_bridge::assume_active_page(tail_first),
+                crate::types::ActivePage::new_unchecked(tail_first),
             );
             assert_eq!(tail.first(), Some(tail_first));
             assert_eq!(tail.last(), Some(tail_first));
-            assert_eq!(tail.count().get(), 1);
+            assert_eq!(tail.count(), 1);
             assert_eq!(tail_first.queue_prev(), None);
             assert_eq!(tail_first.queue_next(), None);
             assert!(!mi_page_is_in_full(tail_first.as_ptr()));
@@ -856,11 +853,11 @@ mod tests {
             let _ = mi_page_queue_push_at_end_typed(
                 owner,
                 tail_queue,
-                crate::allocator::raw_bridge::assume_active_page(tail_second),
+                crate::types::ActivePage::new_unchecked(tail_second),
             );
             assert_eq!(tail.first(), Some(tail_first));
             assert_eq!(tail.last(), Some(tail_second));
-            assert_eq!(tail.count().get(), 2);
+            assert_eq!(tail.count(), 2);
             assert_eq!(tail_first.queue_prev(), None);
             assert_eq!(tail_first.queue_next(), Some(tail_second));
             assert_eq!(tail_second.queue_prev(), Some(tail_first));
@@ -878,8 +875,8 @@ mod tests {
 
     #[test]
     fn enqueue_from_transfers_links_counts_and_preserves_full_flag() {
-        let mut theap = MaybeUninit::<mi_theap_t>::zeroed();
-        let mut pages = [const { MaybeUninit::<mi_page_t>::zeroed() }; 3];
+        let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
+        let mut pages = [const { MaybeUninit::<Page>::zeroed() }; 3];
 
         // SAFETY: the stack-local heap embeds both queues, and the three
         // stack-local pages initialize every owner, class, flag, and link field
@@ -891,21 +888,21 @@ mod tests {
             (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
             (*theap).page_count = 3;
 
-            let block_size = crate::core_types::BlockSize::new_unchecked(64);
-            let thread_id = crate::core_types::ThreadId::new(8)
+            let block_size = crate::types::BlockSize::new_unchecked(64);
+            let thread_id = crate::types::ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let normal = crate::core_types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let normal = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[mi_bin_from_block_size(block_size).as_usize()]
             ));
-            let full = crate::core_types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let full = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[MI_BIN_FULL]
             ));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
                 (*page).block_size = block_size.get();
-                (*page).xthread_id = thread_id;
+                (*page).thread_id_cell().store_raw(thread_id);
                 PagePtr::new_unchecked(page)
             });
             let [first, middle, last] = page_ptrs;
@@ -918,10 +915,10 @@ mod tests {
             last.set_queue_next(None);
             normal.set_first(Some(first));
             normal.set_last(Some(last));
-            normal.set_count(crate::core_types::PageQueueCount::new(3));
-            let normal_queue = crate::core_types::NormalPageQueue::new_unchecked(normal);
-            let owner = crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+            normal.set_count(3);
+            let normal_queue = crate::types::NormalPageQueue::new_unchecked(normal);
+            let owner = crate::types::ThreadHeapLocal::new_unchecked(
+                crate::types::ThreadHeapPtr::new_unchecked(theap),
             );
             mi_theap_queue_first_update_typed(owner, normal_queue);
             let direct_idx = mi_direct_bin_from_size(block_size.get());
@@ -930,14 +927,14 @@ mod tests {
 
             assert_eq!(normal.first(), Some(first));
             assert_eq!(normal.last(), Some(last));
-            assert_eq!(normal.count().get(), 2);
+            assert_eq!(normal.count(), 2);
             assert_eq!(first.queue_prev(), None);
             assert_eq!(first.queue_next(), Some(last));
             assert_eq!(last.queue_prev(), Some(first));
             assert_eq!(last.queue_next(), None);
             assert_eq!(full.first(), Some(middle));
             assert_eq!(full.last(), Some(middle));
-            assert_eq!(full.count().get(), 1);
+            assert_eq!(full.count(), 1);
             assert_eq!(middle.queue_prev(), None);
             assert_eq!(middle.queue_next(), None);
             assert!(!mi_page_is_in_full(middle.as_ptr()));
@@ -949,10 +946,10 @@ mod tests {
 
             assert_eq!(full.first(), None);
             assert_eq!(full.last(), None);
-            assert_eq!(full.count().get(), 0);
+            assert_eq!(full.count(), 0);
             assert_eq!(normal.first(), Some(first));
             assert_eq!(normal.last(), Some(middle));
-            assert_eq!(normal.count().get(), 3);
+            assert_eq!(normal.count(), 3);
             assert_eq!(first.queue_prev(), None);
             assert_eq!(first.queue_next(), Some(last));
             assert_eq!(last.queue_prev(), Some(first));
@@ -968,8 +965,8 @@ mod tests {
 
     #[test]
     fn move_to_front_relinks_without_changing_counts_or_flags() {
-        let mut theap = MaybeUninit::<mi_theap_t>::zeroed();
-        let mut pages = [const { MaybeUninit::<mi_page_t>::zeroed() }; 3];
+        let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
+        let mut pages = [const { MaybeUninit::<Page>::zeroed() }; 3];
 
         unsafe {
             let theap = theap.as_mut_ptr();
@@ -977,19 +974,19 @@ mod tests {
             (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
             (*theap).page_count = 3;
 
-            let block_size = crate::core_types::BlockSize::new_unchecked(64);
-            let thread_id = crate::core_types::ThreadId::new(8)
+            let block_size = crate::types::BlockSize::new_unchecked(64);
+            let thread_id = crate::types::ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
             let bin = mi_bin_from_block_size(block_size);
-            let queue = crate::core_types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let queue = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[bin.as_usize()]
             ));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
                 (*page).block_size = block_size.get();
-                (*page).xthread_id = thread_id;
+                (*page).thread_id_cell().store_raw(thread_id);
                 PagePtr::new_unchecked(page)
             });
             let [first, middle, last] = page_ptrs;
@@ -1002,15 +999,15 @@ mod tests {
             last.set_queue_next(None);
             queue.set_first(Some(first));
             queue.set_last(Some(last));
-            queue.set_count(crate::core_types::PageQueueCount::new(3));
+            queue.set_count(3);
 
-            let normal = crate::core_types::NormalPageQueue::new_unchecked(queue);
+            let normal = crate::types::NormalPageQueue::new_unchecked(queue);
             let direct_idx = mi_direct_bin_from_size(block_size.get());
-            let active = crate::allocator::raw_bridge::assume_active_page(middle);
-            let queued = crate::core_types::QueuedPage::try_queue(active, normal)
+            let active = crate::types::ActivePage::new_unchecked(middle);
+            let queued = crate::types::QueuedPage::try_queue(active, normal)
                 .expect("middle page is linked in the normal queue");
-            let owner = crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+            let owner = crate::types::ThreadHeapLocal::new_unchecked(
+                crate::types::ThreadHeapPtr::new_unchecked(theap),
             );
             let _ = mi_page_queue_move_to_front_typed(owner, normal, queued);
 
@@ -1022,15 +1019,15 @@ mod tests {
             assert_eq!(first.queue_next(), Some(last));
             assert_eq!(last.queue_prev(), Some(first));
             assert_eq!(last.queue_next(), None);
-            assert_eq!(queue.count().get(), 3);
+            assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
-            assert_eq!((*first.as_ptr()).xthread_id, thread_id);
-            assert_eq!((*middle.as_ptr()).xthread_id, thread_id);
-            assert_eq!((*last.as_ptr()).xthread_id, thread_id);
+            assert_eq!((*first.as_ptr()).thread_id_cell().load().raw(), thread_id);
+            assert_eq!((*middle.as_ptr()).thread_id_cell().load().raw(), thread_id);
+            assert_eq!((*last.as_ptr()).thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), middle);
 
-            let active = crate::allocator::raw_bridge::assume_active_page(last);
-            let queued = crate::core_types::QueuedPage::try_queue(active, normal)
+            let active = crate::types::ActivePage::new_unchecked(last);
+            let queued = crate::types::QueuedPage::try_queue(active, normal)
                 .expect("last page remains linked in the normal queue");
             let _ = mi_page_queue_move_to_front_typed(owner, normal, queued);
 
@@ -1042,15 +1039,15 @@ mod tests {
             assert_eq!(middle.queue_next(), Some(first));
             assert_eq!(first.queue_prev(), Some(middle));
             assert_eq!(first.queue_next(), None);
-            assert_eq!(queue.count().get(), 3);
+            assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
-            assert_eq!((*first.as_ptr()).xthread_id, thread_id);
-            assert_eq!((*middle.as_ptr()).xthread_id, thread_id);
-            assert_eq!((*last.as_ptr()).xthread_id, thread_id);
+            assert_eq!((*first.as_ptr()).thread_id_cell().load().raw(), thread_id);
+            assert_eq!((*middle.as_ptr()).thread_id_cell().load().raw(), thread_id);
+            assert_eq!((*last.as_ptr()).thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
 
-            let active = crate::allocator::raw_bridge::assume_active_page(last);
-            let queued = crate::core_types::QueuedPage::try_queue(active, normal)
+            let active = crate::types::ActivePage::new_unchecked(last);
+            let queued = crate::types::QueuedPage::try_queue(active, normal)
                 .expect("front page remains linked in the normal queue");
             let _ = mi_page_queue_move_to_front_typed(owner, normal, queued);
 
@@ -1062,11 +1059,11 @@ mod tests {
             assert_eq!(middle.queue_next(), Some(first));
             assert_eq!(first.queue_prev(), Some(middle));
             assert_eq!(first.queue_next(), None);
-            assert_eq!(queue.count().get(), 3);
+            assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
-            assert_eq!((*first.as_ptr()).xthread_id, thread_id);
-            assert_eq!((*middle.as_ptr()).xthread_id, thread_id);
-            assert_eq!((*last.as_ptr()).xthread_id, thread_id);
+            assert_eq!((*first.as_ptr()).thread_id_cell().load().raw(), thread_id);
+            assert_eq!((*middle.as_ptr()).thread_id_cell().load().raw(), thread_id);
+            assert_eq!((*last.as_ptr()).thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
         }
     }

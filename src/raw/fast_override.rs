@@ -9,7 +9,7 @@ use core::mem::offset_of;
 // any configuration or layout assumption drifts.
 const _: () = {
     use crate::internal::MI_DEBUG;
-    use crate::types::{MI_ENCODE_FREELIST, MI_PADDING, MI_STAT, mi_page_t, mi_theap_t};
+    use crate::types::{MI_ENCODE_FREELIST, MI_PADDING, MI_STAT, Page, ThreadHeap};
     assert!(!MI_DEBUG, "mi_c_malloc_fast requires !MI_DEBUG");
     assert!(
         !MI_ENCODE_FREELIST,
@@ -17,12 +17,12 @@ const _: () = {
     );
     assert!(!MI_PADDING, "mi_c_malloc_fast requires !MI_PADDING");
     assert!(!MI_STAT, "mi_c_malloc_fast requires !MI_STAT");
-    assert!(offset_of!(mi_theap_t, pages_free_direct) == 0x110);
-    assert!(offset_of!(mi_page_t, xthread_id) == 0x0);
-    assert!(offset_of!(mi_page_t, free) == 0x8);
-    assert!(offset_of!(mi_page_t, used) == 0x10);
-    assert!(offset_of!(mi_page_t, retire_expire) == 0x16);
-    assert!(offset_of!(mi_page_t, free_is_zero) == 0x17);
-    assert!(offset_of!(mi_page_t, xthread_free) == 0x20);
-    assert!(offset_of!(mi_page_t, block_size) == 0x28);
+    assert!(offset_of!(ThreadHeap, pages_free_direct) == 0x110);
+    assert!(offset_of!(Page, xthread_id) == 0x0);
+    assert!(offset_of!(Page, free) == 0x8);
+    assert!(offset_of!(Page, used) == 0x10);
+    assert!(offset_of!(Page, retire_expire) == 0x16);
+    assert!(offset_of!(Page, free_is_zero) == 0x17);
+    assert!(offset_of!(Page, xthread_free) == 0x20);
+    assert!(offset_of!(Page, block_size) == 0x28);
 };

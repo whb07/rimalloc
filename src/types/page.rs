@@ -6,8 +6,7 @@ use super::constants::{
     MI_PAGE_FLAG_MASK, MI_PAGE_HAS_INTERIOR_POINTERS, MI_PAGE_IN_FULL_QUEUE,
     MI_THREADID_ABANDONED_MAPPED,
 };
-use super::ptr::PagePtr;
-use super::scalar::{PageMapPrimaryIndex, PageMapSubIndex, SliceCount};
+use super::scalar::{PageMapIndex, PageMapSubIndex};
 use core::ffi::c_void;
 
 /// Represents the low bits in `xthread_id` specifying page status flags.
@@ -193,7 +192,7 @@ pub(crate) enum FreePathKind {
 /// dereferencing it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct PageMapLocation {
-    index: PageMapPrimaryIndex,
+    index: PageMapIndex,
     sub_index: PageMapSubIndex,
 }
 
@@ -230,66 +229,13 @@ impl PageMapLocation {
     }
 
     #[inline(always)]
-    pub(crate) const fn index(self) -> PageMapPrimaryIndex {
+    pub(crate) const fn index(self) -> PageMapIndex {
         self.index
     }
 
     #[inline(always)]
     pub(crate) const fn sub_index(self) -> PageMapSubIndex {
         self.sub_index
-    }
-}
-
-/// Evidence for one currently registered page-map range.
-///
-/// On 32-bit targets the primary index addresses the flat map and `sub_index`
-/// is always zero. Registration lifetime remains a caller-proven invariant.
-#[derive(Clone, Copy)]
-pub(crate) struct RegisteredPageRange {
-    page: PagePtr,
-    index: PageMapPrimaryIndex,
-    sub_index: PageMapSubIndex,
-    slice_count: SliceCount,
-}
-
-impl RegisteredPageRange {
-    /// # Safety
-    /// The caller must have registered `page` in the page map for
-    /// `index/sub_index..+slice_count`, and that registration must still be
-    /// valid for the lifetime of this witness.
-    #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(
-        page: PagePtr,
-        index: PageMapPrimaryIndex,
-        sub_index: PageMapSubIndex,
-        slice_count: SliceCount,
-    ) -> Self {
-        Self {
-            page,
-            index,
-            sub_index,
-            slice_count,
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn page(self) -> PagePtr {
-        self.page
-    }
-
-    #[inline(always)]
-    pub(crate) fn index(self) -> PageMapPrimaryIndex {
-        self.index
-    }
-
-    #[inline(always)]
-    pub(crate) fn sub_index(self) -> PageMapSubIndex {
-        self.sub_index
-    }
-
-    #[inline(always)]
-    pub(crate) fn slice_count(self) -> SliceCount {
-        self.slice_count
     }
 }
 

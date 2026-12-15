@@ -4,8 +4,8 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use core::ptr::NonNull;
 
 use crate::types::{
-    mi_arena_t, mi_block_t, mi_heap_t, mi_page_queue_t, mi_page_t, mi_subproc_t, mi_theap_t,
-    mi_tld_t,
+    Arena, Block, HeapMeta, PageQueue, Page, Subproc, ThreadHeap,
+    Tld,
 };
 
 macro_rules! assert_layout {
@@ -27,40 +27,38 @@ macro_rules! assert_layout {
 
 #[test]
 fn pointer_wrappers_match_nonnull_layout() {
-    assert_layout!(PagePtr, NonNull<mi_page_t>);
-    assert_layout!(BlockPtr, NonNull<mi_block_t>);
-    assert_layout!(HeapPtr, NonNull<mi_heap_t>);
-    assert_layout!(ThreadHeapPtr, NonNull<mi_theap_t>);
-    assert_layout!(TldPtr, NonNull<mi_tld_t>);
-    assert_layout!(ArenaPtr, NonNull<mi_arena_t>);
-    assert_layout!(SubprocPtr, NonNull<mi_subproc_t>);
-    assert_layout!(PageQueuePtr, NonNull<mi_page_queue_t>);
+    assert_layout!(PagePtr, NonNull<Page>);
+    assert_layout!(BlockPtr, NonNull<Block>);
+    assert_layout!(HeapPtr, NonNull<HeapMeta>);
+    assert_layout!(ThreadHeapPtr, NonNull<ThreadHeap>);
+    assert_layout!(TldPtr, NonNull<Tld>);
+    assert_layout!(ArenaPtr, NonNull<Arena>);
+    assert_layout!(SubprocPtr, NonNull<Subproc>);
+    assert_layout!(PageQueuePtr, NonNull<PageQueue>);
     assert_layout!(UserPtr, NonNull<core::ffi::c_void>);
     assert_layout!(ptr::PageStart, NonNull<u8>);
     assert_layout!(SliceStart, NonNull<u8>);
     assert_layout!(OsMemPtr, NonNull<core::ffi::c_void>);
-    assert_layout!(MainSubproc, SubprocPtr);
-    assert_layout!(BorrowedSubproc, SubprocPtr);
 }
 
 #[test]
 fn optional_pointer_wrappers_are_pointer_sized() {
-    assert_eq!(size_of::<Option<PagePtr>>(), size_of::<*mut mi_page_t>());
-    assert_eq!(size_of::<Option<BlockPtr>>(), size_of::<*mut mi_block_t>());
-    assert_eq!(size_of::<Option<HeapPtr>>(), size_of::<*mut mi_heap_t>());
+    assert_eq!(size_of::<Option<PagePtr>>(), size_of::<*mut Page>());
+    assert_eq!(size_of::<Option<BlockPtr>>(), size_of::<*mut Block>());
+    assert_eq!(size_of::<Option<HeapPtr>>(), size_of::<*mut HeapMeta>());
     assert_eq!(
         size_of::<Option<ThreadHeapPtr>>(),
-        size_of::<*mut mi_theap_t>()
+        size_of::<*mut ThreadHeap>()
     );
-    assert_eq!(size_of::<Option<TldPtr>>(), size_of::<*mut mi_tld_t>());
-    assert_eq!(size_of::<Option<ArenaPtr>>(), size_of::<*mut mi_arena_t>());
+    assert_eq!(size_of::<Option<TldPtr>>(), size_of::<*mut Tld>());
+    assert_eq!(size_of::<Option<ArenaPtr>>(), size_of::<*mut Arena>());
     assert_eq!(
         size_of::<Option<SubprocPtr>>(),
-        size_of::<*mut mi_subproc_t>()
+        size_of::<*mut Subproc>()
     );
     assert_eq!(
         size_of::<Option<PageQueuePtr>>(),
-        size_of::<*mut mi_page_queue_t>()
+        size_of::<*mut PageQueue>()
     );
     assert_eq!(
         size_of::<Option<UserPtr>>(),
@@ -86,8 +84,6 @@ fn scalar_wrappers_match_raw_layout() {
     );
     assert_layout!(BlockSize, NonZeroUsize);
     assert_layout!(Alignment, NonZeroUsize);
-    assert_layout!(AlignmentOffset, usize);
-    assert_layout!(PageQueueCount, usize);
     assert_layout!(PageReclaimOnFree, i64);
     assert_layout!(PageReclaimLimit, i64);
     assert_layout!(UsedBlockCount, u16);
@@ -98,19 +94,14 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(Option<ThreadLocalKey>, usize);
     assert_layout!(Option<Alignment>, usize);
     assert_layout!(NumaNode, i32);
-    assert_layout!(ThreadSeq, usize);
-    assert_layout!(HeapSeq, usize);
-    assert_layout!(scalar::Heartbeat, u64);
     assert_layout!(OsPageSize, NonZeroUsize);
     assert_layout!(PageMapIndex, usize);
     assert_layout!(PageMapSubIndex, usize);
     assert_layout!(Bin, u16);
     assert_layout!(StatsBin, u16);
     assert_layout!(DirectBin, u16);
-    assert_layout!(SliceIndex, usize);
     assert_layout!(SliceCount, NonZeroU32);
     assert_layout!(ArenaIndex, u16);
-    assert_layout!(GoodSize, usize);
     assert_layout!(page::PageFlags, usize);
     assert_layout!(page::ThreadId, NonZeroUsize);
     assert_layout!(PageThreadId, usize);
@@ -127,7 +118,7 @@ fn scalar_wrappers_match_raw_layout() {
 
 #[test]
 fn witness_wrappers_match_pointer_layout() {
-    assert_layout!(validation_extra::AllocatedBlock, BlockPtr);
+    assert_layout!(validation::PoppedBlock, BlockPtr);
     assert_layout!(FreeBlock, BlockPtr);
     assert_layout!(GuardedBlock, BlockPtr);
     assert_layout!(page_states::ActivePage, PagePtr);
@@ -141,14 +132,8 @@ fn witness_wrappers_match_pointer_layout() {
     assert_layout!(OwnedAbandonedPage, PagePtr);
     assert_layout!(DestroyedPage, PagePtr);
     assert_layout!(ThreadHeapLocal, ThreadHeapPtr);
-    assert_layout!(heap::ThreadHeapBorrowed, ThreadHeapPtr);
     assert_layout!(MainHeap, HeapPtr);
     assert_layout!(OwnedHeap, HeapPtr);
-    assert_layout!(BorrowedHeap, HeapPtr);
-    assert_layout!(
-        page_queues::PageQueue<page_queues::NormalQueue>,
-        PageQueuePtr
-    );
     assert_layout!(NormalPageQueue, PageQueuePtr);
     assert_layout!(page_queues::HugePageQueue, PageQueuePtr);
     assert_layout!(FullPageQueue, PageQueuePtr);
@@ -156,34 +141,19 @@ fn witness_wrappers_match_pointer_layout() {
 
 #[test]
 fn packed_and_atomic_wrappers_match_raw_layout() {
-    assert_layout!(ThreadFreeWord, *mut mi_block_t);
+    assert_layout!(ThreadFreeWord, *mut Block);
     assert_layout!(EncodedWord, usize);
     assert_layout!(BlockTag, usize);
     #[cfg(feature = "guarded")]
-    {
-        use crate::internal::guarded::{
-            GuardedSampleCount, GuardedSampleRate, GuardedSizeMax, GuardedSizeMin,
-        };
-        assert_layout!(GuardedSizeMin, usize);
-        assert_layout!(GuardedSizeMax, usize);
-        assert_layout!(GuardedSampleRate, usize);
-        assert_layout!(GuardedSampleCount, usize);
-    }
-    assert_layout!(EncodedPtr<mi_block_t>, usize);
+    assert_layout!(crate::internal::guarded::GuardedSampler, [usize; 4]);
     assert_layout!(AvailableFreeList, Option<BlockPtr>);
     assert_layout!(LocalFreeList, Option<BlockPtr>);
     assert_layout!(atomic::DetachedRemoteList, Option<BlockPtr>);
     assert_layout!(atomic::PublishedRemoteHead, BlockPtr);
     assert_layout!(PaddingCanary, u32);
     assert_layout!(PaddingDelta, u32);
-    assert_layout!(atomic::AtomicUsizeField, *mut usize);
-    assert_layout!(atomic::AtomicI64Field, *mut i64);
-    assert_layout!(atomic::AtomicPtrField<u8>, *mut *mut u8);
-    assert_layout!(atomic::AtomicPageThreadId, *mut usize);
-    assert_layout!(atomic::AtomicThreadFree, *mut usize);
-    assert_layout!(atomic::AtomicThreadHeapRefcount, *mut usize);
-    assert_layout!(atomic::AtomicAbandonedCount, *mut usize);
-    assert_layout!(atomic::AtomicArenaPage, *mut usize);
+    assert_layout!(atomic::AtomicPageThreadId, usize);
+    assert_layout!(atomic::AtomicThreadFree, *mut Block);
 }
 
 #[test]

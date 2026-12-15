@@ -1,9 +1,8 @@
 use core::mem::size_of;
-use core::ptr;
 
 use crate::allocator::init::THEAP_EMPTY;
 use crate::allocator::stats::MI_BIN_HUGE;
-use crate::types::{MI_LARGE_MAX_OBJ_WSIZE, mi_theap_t};
+use crate::types::MI_LARGE_MAX_OBJ_WSIZE;
 
 #[inline(always)]
 pub(crate) fn mi_bin_impl(size: usize) -> usize {
@@ -24,69 +23,64 @@ pub(crate) fn mi_bin_impl(size: usize) -> usize {
 }
 
 #[inline(always)]
-fn mi_bin_from_raw_size(size: usize) -> crate::core_types::Bin {
+fn mi_bin_from_raw_size(size: usize) -> crate::types::Bin {
     let bin = mi_bin_impl(size);
     crate::internal::mi_debug_assert!(u16::try_from(bin).is_ok());
     crate::internal::mi_debug_assert!(bin < crate::types::MI_BIN_COUNT);
-    unsafe { crate::core_types::Bin::new_unchecked(bin as u16) }
+    unsafe { crate::types::Bin::new_unchecked(bin as u16) }
 }
 
 #[inline(always)]
-pub(crate) fn mi_bin_from_padded(padded: crate::core_types::PaddedSize) -> crate::core_types::Bin {
+pub(crate) fn mi_bin_from_padded(padded: crate::types::PaddedSize) -> crate::types::Bin {
     mi_bin_from_raw_size(padded.get())
 }
 
 #[inline(always)]
 pub(crate) fn mi_bin_from_block_size(
-    block_size: crate::core_types::BlockSize,
-) -> crate::core_types::Bin {
+    block_size: crate::types::BlockSize,
+) -> crate::types::Bin {
     mi_bin_from_raw_size(block_size.get())
 }
 
 #[inline(always)]
-pub(crate) fn mi_bin_from_usable(usable: crate::core_types::UsableSize) -> crate::core_types::Bin {
+pub(crate) fn mi_bin_from_usable(usable: crate::types::UsableSize) -> crate::types::Bin {
     mi_bin_from_raw_size(usable.get())
 }
 
 #[inline(never)]
 pub(crate) fn _mi_bin_size(bin: usize) -> usize {
     crate::internal::mi_debug_assert!(bin <= MI_BIN_HUGE);
-    unsafe { (*ptr::addr_of!(THEAP_EMPTY).cast::<mi_theap_t>()).pages[bin].block_size }
+    unsafe { (*THEAP_EMPTY.as_ptr()).pages[bin].block_size }
 }
 
 #[inline(always)]
-fn mi_good_size_small(padded: crate::core_types::PaddedSize) -> crate::core_types::GoodSize {
-    crate::core_types::GoodSize::new(_mi_bin_size(mi_bin_from_padded(padded).as_usize()))
+fn mi_good_size_small(padded: crate::types::PaddedSize) -> usize {
+    _mi_bin_size(mi_bin_from_padded(padded).as_usize())
 }
 
-pub(crate) fn mi_good_size_typed(
-    size: crate::core_types::RequestedSize,
-) -> crate::core_types::GoodSize {
+pub(crate) fn mi_good_size_typed(size: crate::types::RequestedSize) -> usize {
     if size.get() == 0 {
-        return crate::core_types::GoodSize::new(size_of::<usize>());
+        return size_of::<usize>();
     }
     let sz = size.effective_size();
-    let size = crate::core_types::RequestedSize::new(sz);
+    let size = crate::types::RequestedSize::new(sz);
     if sz <= super::MI_LARGE_MAX_OBJ_SIZE {
-        // `sz <= MI_LARGE_MAX_OBJ_SIZE` is far below `usize::MAX`, so padding
-        // cannot overflow; `checked_padded` makes that explicit rather than open-
-        // coding `sz + MI_PADDING_SIZE`.
         let Ok(padded) = size.checked_padded() else {
-            return crate::core_types::GoodSize::new(sz);
+            return sz;
         };
         mi_good_size_small(padded)
     } else if sz <= super::MI_MAX_ALLOC_SIZE {
         let Ok(padded) = size.checked_padded() else {
-            return crate::core_types::GoodSize::new(sz);
+            return sz;
         };
         let os_page_size = crate::allocator::os::_mi_os_page_size_typed().get();
-        crate::core_types::GoodSize::new(crate::internal::_mi_align_up(padded.get(), os_page_size))
+        crate::internal::_mi_align_up(padded.get(), os_page_size)
     } else {
-        crate::core_types::GoodSize::new(sz)
+        sz
     }
 }
 
 #[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
 pub(crate) fn mi_good_size(size: usize) -> usize {
-    mi_good_size_typed(crate::core_types::RequestedSize::new(size)).get()
+    mi_good_size_typed(crate::types::RequestedSize::new(size))
 }

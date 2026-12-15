@@ -2,7 +2,7 @@
 
 use core::ptr;
 
-use super::constants::mi_block_t;
+use super::constants::Block;
 use super::ptr::BlockPtr;
 
 /// Represents ownership state of a thread-free word.
@@ -17,14 +17,14 @@ pub(crate) enum ThreadFreeOwner {
 /// pointer provenance through `map_addr`.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ThreadFreeWord(*mut mi_block_t);
+pub(crate) struct ThreadFreeWord(*mut Block);
 
 impl ThreadFreeWord {
     pub(crate) const OWNED_BIT: usize = 1;
 
     /// Rebuild a packed thread-free word from raw atomic pointer storage.
     #[inline(always)]
-    pub(crate) const fn from_raw(raw: *mut mi_block_t) -> Self {
+    pub(crate) const fn from_raw(raw: *mut Block) -> Self {
         Self(raw)
     }
 
@@ -35,7 +35,7 @@ impl ThreadFreeWord {
     }
 
     #[inline(always)]
-    pub(crate) const fn raw(self) -> *mut mi_block_t {
+    pub(crate) const fn raw(self) -> *mut Block {
         self.0
     }
 
@@ -48,7 +48,7 @@ impl ThreadFreeWord {
     /// Return the nullable raw block head stored in the thread-free word,
     /// preserving the head's original provenance.
     #[inline(always)]
-    pub(crate) fn head_raw(self) -> *mut mi_block_t {
+    pub(crate) fn head_raw(self) -> *mut Block {
         self.0.map_addr(|a| a & !Self::OWNED_BIT)
     }
 

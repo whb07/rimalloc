@@ -1,7 +1,7 @@
 use super::*;
 use crate::types::{
-    MI_BIN_FULL, PageFlags, PageOwnerId, PageThreadId, ThreadId, mi_page_queue_t, mi_page_t,
-    mi_theap_t,
+    MI_BIN_FULL, PageFlags, PageOwnerId, PageThreadId, ThreadId, PageQueue, Page,
+    ThreadHeap,
 };
 use core::{mem::MaybeUninit, ptr};
 
@@ -11,7 +11,7 @@ fn fixture_page_thread_id(flags: PageFlags) -> usize {
 }
 
 fn with_queue(block_size: usize, f: impl FnOnce(PageQueuePtr)) {
-    let mut queue = MaybeUninit::<mi_page_queue_t>::zeroed();
+    let mut queue = MaybeUninit::<PageQueue>::zeroed();
     let raw = queue.as_mut_ptr();
     unsafe {
         (*raw).block_size = block_size;
@@ -29,13 +29,15 @@ fn with_page_in_queue_with_page_block_size(
     linked: bool,
     f: impl FnOnce(PagePtr, PageQueuePtr),
 ) {
-    let mut page = MaybeUninit::<mi_page_t>::zeroed();
+    let mut page = MaybeUninit::<Page>::zeroed();
     let page_raw = page.as_mut_ptr();
-    let mut queue = MaybeUninit::<mi_page_queue_t>::zeroed();
+    let mut queue = MaybeUninit::<PageQueue>::zeroed();
     let queue_raw = queue.as_mut_ptr();
     unsafe {
         (*page_raw).block_size = page_block_size;
-        (*page_raw).xthread_id = fixture_page_thread_id(PageFlags::new(0).unwrap());
+        (*page_raw)
+            .thread_id_cell()
+            .store_raw(fixture_page_thread_id(PageFlags::new(0).unwrap()));
         (*queue_raw).block_size = queue_block_size;
         if linked {
             (*queue_raw).first = page_raw;
@@ -105,18 +107,18 @@ fn queue_constructors_reject_uninitialized_block_size() {
 #[test]
 fn queued_normal_page_requires_page_linked_in_normal_queue() {
     with_page_in_queue(64, true, |page, queue| {
-        let active = unsafe { crate::core_types::ActivePage::new_unchecked(page) };
+        let active = unsafe { crate::types::ActivePage::new_unchecked(page) };
         // SAFETY: the stack-local queue remains live with its ordinary non-zero
         // block-size class initialized for normal-queue classification.
         let normal = unsafe { NormalPageQueue::new(queue) }.expect("normal queue");
         let queued =
             unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }.expect("linked page");
         assert_eq!(queued.page().as_ptr(), page.as_ptr());
-        assert_eq!(queued.queue.ptr.as_ptr(), queue.as_ptr());
+        assert_eq!(queued.queue.as_ptr(), queue.as_ptr());
     });
 
     with_page_in_queue(64, false, |page, queue| {
-        let active = unsafe { crate::core_types::ActivePage::new_unchecked(page) };
+        let active = unsafe { crate::types::ActivePage::new_unchecked(page) };
         // SAFETY: only page linkage is absent; the live stack-local queue still
         // has a valid initialized normal block-size class.
         let normal = unsafe { NormalPageQueue::new(queue) }.expect("normal queue");
@@ -128,7 +130,7 @@ fn queued_normal_page_requires_page_linked_in_normal_queue() {
     });
 
     with_page_in_queue_with_page_block_size(64, 128, true, |page, queue| {
-        let active = unsafe { crate::core_types::ActivePage::new_unchecked(page) };
+        let active = unsafe { crate::types::ActivePage::new_unchecked(page) };
         // SAFETY: the stack-local queue remains live with a valid initialized
         // normal block-size class despite the page's mismatched class.
         let normal = unsafe { NormalPageQueue::new(queue) }.expect("normal queue");
@@ -144,22 +146,22 @@ fn queued_normal_page_requires_page_linked_in_normal_queue() {
             (*page.as_ptr()).capacity = 1;
             (*page.as_ptr()).reserved = 1;
         }
-        let active = unsafe { crate::core_types::ActivePage::new_unchecked(page) };
+        let active = unsafe { crate::types::ActivePage::new_unchecked(page) };
         // SAFETY: the live sentinel queue intentionally bypasses ordinary
         // normal classification for the huge-page compatibility edge case.
         let normal = unsafe { NormalPageQueue::new_unchecked(queue) };
         let queued =
             unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }.expect("huge page");
         assert_eq!(queued.page().as_ptr(), page.as_ptr());
-        assert_eq!(queued.queue.ptr.as_ptr(), queue.as_ptr());
+        assert_eq!(queued.queue.as_ptr(), queue.as_ptr());
     });
 }
 
 #[test]
 fn queued_full_page_requires_page_linked_in_full_queue() {
     let full_size = crate::types::MI_LARGE_MAX_OBJ_SIZE + (2 * size_of::<usize>());
-    let mut page = MaybeUninit::<mi_page_t>::zeroed();
-    let mut theap = MaybeUninit::<mi_theap_t>::zeroed();
+    let mut page = MaybeUninit::<Page>::zeroed();
+    let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
     // SAFETY: the stack-local fixture initializes the page association and the embedded full queue
     // fields used by this identity-only capability construction. Both remain live and stable until
     // the consumed queued witness has been inspected and dropped without performing queue mutation.
@@ -168,44 +170,50 @@ fn queued_full_page_requires_page_linked_in_full_queue() {
         let theap_raw = theap.as_mut_ptr();
         let queue_raw = ptr::addr_of_mut!((*theap_raw).pages[MI_BIN_FULL]);
         (*page_raw).theap = theap_raw;
-        (*page_raw).xthread_id = fixture_page_thread_id(PageFlags::IN_FULL_QUEUE);
+        (*page_raw)
+            .thread_id_cell()
+            .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
         (*queue_raw).block_size = full_size;
         (*queue_raw).first = page_raw;
         (*queue_raw).last = page_raw;
         (*queue_raw).count = 1;
         let page_ptr = PagePtr::new_unchecked(page_raw);
         let queue_ptr = PageQueuePtr::new_unchecked(queue_raw);
-        let full_page = crate::core_types::FullPage::new_unchecked(page_ptr);
+        let full_page = crate::types::FullPage::new_unchecked(page_ptr);
         let full_queue = FullPageQueue::new(queue_ptr).expect("full queue");
         let queued = QueuedPage::<FullQueue>::new_unchecked(full_page, full_queue);
         assert_eq!(queued.page().as_ptr(), page_raw);
-        assert_eq!(queued.queue.ptr.as_ptr(), queue_raw);
+        assert_eq!(queued.queue.as_ptr(), queue_raw);
     }
 
     with_page_in_queue(full_size, true, |page, queue| {
         unsafe {
-            (*page.as_ptr()).xthread_id = fixture_page_thread_id(PageFlags::IN_FULL_QUEUE);
+            (*page.as_ptr())
+                .thread_id_cell()
+                .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
         }
-        let full_page = unsafe { crate::core_types::FullPage::new_unchecked(page) };
+        let full_page = unsafe { crate::types::FullPage::new_unchecked(page) };
         // SAFETY: the live stack-local queue retains its initialized full
         // sentinel block size for full-queue classification.
         let full_queue = unsafe { FullPageQueue::new(queue) }.expect("full queue");
         let queued = unsafe { QueuedPage::<FullQueue>::try_queue_full(full_page, full_queue) }
             .expect("linked page");
         assert_eq!(queued.page().as_ptr(), page.as_ptr());
-        assert_eq!(queued.queue.ptr.as_ptr(), queue.as_ptr());
+        assert_eq!(queued.queue.as_ptr(), queue.as_ptr());
     });
 
     with_page_in_queue(full_size, true, |page, linked_queue| {
         // SAFETY: the fixture's owner bits remain intact while adding the full
         // flag required by a valid FullPage witness linked in `linked_queue`.
         unsafe {
-            (*page.as_ptr()).xthread_id = fixture_page_thread_id(PageFlags::IN_FULL_QUEUE);
+            (*page.as_ptr())
+                .thread_id_cell()
+                .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
         }
         with_queue(full_size, |other_queue| {
             // SAFETY: the page remains a valid FullPage in `linked_queue`, and
             // this separate initialized full queue is used to test mismatch.
-            let full_page = unsafe { crate::core_types::FullPage::new_unchecked(page) };
+            let full_page = unsafe { crate::types::FullPage::new_unchecked(page) };
             // SAFETY: `other_queue` is live and initialized with the full sentinel.
             let other_full = unsafe { FullPageQueue::new(other_queue) }.expect("full queue");
             // SAFETY: both queue fixtures and the linked page remain live and

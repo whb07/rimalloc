@@ -12,15 +12,15 @@ use crate::allocator::options::{
     option_is_enabled,
 };
 use crate::internal::atomic::ReentrantOnce;
-use crate::types::{MI_KiB, MI_MAX_VABITS, MI_MiB};
-use crate::core_types::{
-    BorrowedSubproc, CommittedBytes, InitiallyZero, MemId, OsMemId, OsMemPtr, OsPageSize, Pinned,
+use crate::types::{MI_KIB, MI_MAX_VABITS, MI_MIB};
+use crate::types::{
+    CommittedBytes, InitiallyZero, MemId, OsMemId, OsMemPtr, OsPageSize, Pinned,
     ReservedBytes, SubprocPtr, ptr_exposed_addr,
 };
 use crate::allocator::init::{_mi_preloading, _mi_subproc};
 use crate::internal::{_mi_align_up, _mi_align_up_ptr, MI_DEBUG, MI_SECURE, MI_TRACK_ENABLED};
 use crate::pal::{self, CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, PageAccess};
-use crate::types::mi_subproc_t;
+use crate::types::Subproc;
 
 
 static MI_NUMA_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -272,11 +272,11 @@ pub(crate) fn _mi_os_page_size() -> usize {
 }
 
 #[inline]
-pub(crate) fn _mi_os_page_size_typed() -> crate::core_types::OsPageSize {
+pub(crate) fn _mi_os_page_size_typed() -> crate::types::OsPageSize {
     let page_size = _mi_os_page_size();
     crate::internal::mi_assert_internal!(page_size > 0);
     // SAFETY: primitive initialization and the assertion establish nonzero size.
-    unsafe { crate::core_types::OsPageSize::new_unchecked(page_size) }
+    unsafe { crate::types::OsPageSize::new_unchecked(page_size) }
 }
 
 #[inline]
@@ -325,16 +325,16 @@ pub(crate) fn _mi_os_canuse_large_page(size: usize, alignment: usize) -> bool {
 
 #[inline]
 fn good_alloc_size_for_page_size(size: usize, os_page_size: usize) -> usize {
-    let tier = if size < 512 * MI_KiB {
+    let tier = if size < 512 * MI_KIB {
         os_page_size
-    } else if size < 2 * MI_MiB {
-        64 * MI_KiB
-    } else if size < 8 * MI_MiB {
-        256 * MI_KiB
-    } else if size < 32 * MI_MiB {
-        MI_MiB
+    } else if size < 2 * MI_MIB {
+        64 * MI_KIB
+    } else if size < 8 * MI_MIB {
+        256 * MI_KIB
+    } else if size < 32 * MI_MIB {
+        MI_MIB
     } else {
-        4 * MI_MiB
+        4 * MI_MIB
     };
     let align_size = tier.max(os_page_size);
     if size >= usize::MAX - align_size {
@@ -361,7 +361,7 @@ pub(crate) fn _mi_os_init() {
 #[inline(never)]
 unsafe fn _mi_os_get_aligned_hint(try_alignment: usize, size: usize) -> *mut c_void {
     use crate::allocator::init::_mi_theap_default;
-    use crate::types::{MI_GiB, MI_INTPTR_SIZE};
+    use crate::types::{MI_GIB, MI_INTPTR_SIZE};
     use crate::allocator::thread_heap::mi_theap_is_initialized;
 
     const MI_HINT_ALIGN: usize = 4usize << 20;
@@ -378,7 +378,7 @@ unsafe fn _mi_os_get_aligned_hint(try_alignment: usize, size: usize) -> *mut c_v
         return core::ptr::null_mut();
     }
     let size = _mi_align_up(size, MI_HINT_ALIGN);
-    if size > 16 * MI_GiB {
+    if size > 16 * MI_GIB {
         return core::ptr::null_mut();
     }
     let size = size.saturating_add(MI_HINT_ALIGN);
@@ -753,7 +753,7 @@ unsafe fn mi_os_prim_free_range(
     addr: Option<NonNull<c_void>>,
     size: ReservedBytes,
     commit_size: CommittedBytes,
-    subproc: Option<BorrowedSubproc>,
+    subproc: Option<SubprocPtr>,
 ) {
     // SAFETY: the caller keeps the primitive range, configuration, subprocess
     // registry, and accounting live for this ordered release/update epoch.
@@ -771,13 +771,9 @@ unsafe fn mi_os_prim_free_range(
                 addr.as_ptr()
             ));
         }
-        let subproc = if subproc.is_some() {
-            subproc
-        } else {
-            SubprocPtr::new(_mi_subproc()).map(|subproc| BorrowedSubproc::new(subproc))
-        };
+        let subproc = subproc.or_else(|| SubprocPtr::new(_mi_subproc()));
         if let Some(subproc) = subproc {
-            let stats = &(*subproc.ptr().as_ptr()).stats;
+            let stats = &(*subproc.as_ptr()).stats;
             if !commit_size.is_zero() {
                 stats.committed.decrease(commit_size.get());
             }
@@ -802,7 +798,7 @@ pub(crate) unsafe fn _mi_os_free_ex(
     size: usize,
     still_committed: bool,
     memid: MemId,
-    subproc: *mut mi_subproc_t,
+    subproc: *mut Subproc,
 ) {
     let Some(memid) = memid.as_os() else {
         return;
@@ -813,7 +809,6 @@ pub(crate) unsafe fn _mi_os_free_ex(
     // SAFETY: the raw contract couples the decoded OS MemId, usable range,
     // commitment state, and optional live accounting subprocess for release.
     unsafe {
-        let subproc = subproc.map(|subproc| BorrowedSubproc::new(subproc));
         _mi_os_free_ex_typed(addr, size, still_committed, memid, subproc);
     }
 }
@@ -956,7 +951,7 @@ unsafe fn _mi_os_free_ex_typed(
     size: ReservedBytes,
     still_committed: bool,
     os: OsMemId,
-    subproc: Option<BorrowedSubproc>,
+    subproc: Option<SubprocPtr>,
 ) {
     // SAFETY: the caller keeps the backing, configuration, primitive dispatch,
     // and accounting subprocess valid for this complete plan/dispatch epoch.
@@ -1265,10 +1260,10 @@ unsafe fn mi_os_alloc_aligned_memid(
     let os_base = OsMemPtr::new(os_base)?;
     let memid = MemId::os(
         Some(os_base),
-        crate::core_types::ReservedBytes::new(os_size),
-        crate::core_types::InitiallyCommitted(commit),
-        crate::core_types::InitiallyZero(os_is_zero),
-        crate::core_types::Pinned(os_is_large),
+        crate::types::ReservedBytes::new(os_size),
+        crate::types::InitiallyCommitted(commit),
+        crate::types::InitiallyZero(os_is_zero),
+        crate::types::Pinned(os_is_large),
     );
     Some((p, memid))
 }
@@ -1324,7 +1319,7 @@ pub(crate) unsafe fn _mi_os_alloc(size: usize) -> Option<OsAllocation> {
     let memid = MemId::os(
         Some(base),
         size,
-        crate::core_types::InitiallyCommitted(true),
+        crate::types::InitiallyCommitted(true),
         initially_zero,
         pinned,
     );
@@ -1356,7 +1351,7 @@ pub(crate) unsafe fn _mi_os_zalloc(size: usize) -> Option<OsAllocation> {
     let memid = MemId::os(
         Some(base),
         backing_size,
-        crate::core_types::InitiallyCommitted(true),
+        crate::types::InitiallyCommitted(true),
         InitiallyZero(true),
         pinned,
     );
@@ -1512,8 +1507,8 @@ fn _mi_os_numa_node() -> i32 {
 /// Return the current process NUMA node in its scalar domain type. Allocator
 /// lifecycle guarantees primitive initialization before this API is used.
 #[inline]
-pub(crate) fn _mi_os_numa_node_typed() -> crate::core_types::NumaNode {
-    crate::core_types::NumaNode::new(_mi_os_numa_node())
+pub(crate) fn _mi_os_numa_node_typed() -> crate::types::NumaNode {
+    crate::types::NumaNode::new(_mi_os_numa_node())
 }
 
 #[cfg(test)]
@@ -1522,7 +1517,7 @@ mod tests {
     use core::ptr;
 
     use super::*;
-    use crate::core_types::{InitiallyCommitted, InitiallyZero, Pinned};
+    use crate::types::{InitiallyCommitted, InitiallyZero, Pinned};
 
     #[cfg(all(unix, mi_os_process))]
     #[test]
@@ -2042,10 +2037,10 @@ mod tests {
                 page_size - 1,
                 page_size,
                 page_size + 1,
-                512 * MI_KiB,
-                2 * MI_MiB + 64 * MI_KiB,
-                8 * MI_MiB + 1,
-                32 * MI_MiB + 1,
+                512 * MI_KIB,
+                2 * MI_MIB + 64 * MI_KIB,
+                8 * MI_MIB + 1,
+                32 * MI_MIB + 1,
             ] {
                 let good = good_alloc_size_for_page_size(size, page_size);
                 assert!(good >= size, "size={size} page_size={page_size}");
@@ -2056,7 +2051,7 @@ mod tests {
                 );
             }
             for _ in 0..64 {
-                let size = rng.gen_range(1..=(64 * MI_MiB));
+                let size = rng.gen_range(1..=(64 * MI_MIB));
                 let good = good_alloc_size_for_page_size(size, page_size);
                 assert!(good >= size);
                 assert_eq!(good % page_size, 0);

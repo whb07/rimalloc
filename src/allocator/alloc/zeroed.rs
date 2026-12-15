@@ -10,8 +10,7 @@ use core::ptr;
     mi_osx_interpose
 ))]
 use crate::allocator::init::_mi_theap_default;
-use crate::core_types::BorrowedHeap;
-use crate::types::mi_heap_t;
+use crate::types::HeapMeta;
 
 #[cfg(any(
     test,
@@ -28,7 +27,7 @@ use super::calloc_request_or_report;
     mi_osx_interpose
 ))]
 use super::mi_theap_malloc_zero_fast;
-use super::{malloc_layout_or_report, mi_heap_malloc_typed};
+use super::heap_alloc_with_usable;
 
 /// Allocate and zero `size` bytes from the current thread's default heap.
 ///
@@ -42,7 +41,7 @@ use super::{malloc_layout_or_report, mi_heap_malloc_typed};
 #[inline]
 pub fn mi_zalloc(size: usize) -> *mut c_void {
     unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), size, true) }
-        .map_or(ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
+        .map_or(ptr::null_mut(), crate::types::AllocatedBlock::as_c_void)
 }
 
 /// # Safety
@@ -50,14 +49,9 @@ pub fn mi_zalloc(size: usize) -> *mut c_void {
 /// with a stable thread-heap association and exclusive access to local
 /// allocation state.
 #[inline]
-pub(crate) unsafe fn mi_heap_zalloc(heap: *mut mi_heap_t, size: usize) -> *mut c_void {
-    let Some(heap) = (unsafe { BorrowedHeap::from_allocation_raw(heap) }) else {
-        return ptr::null_mut();
-    };
-    let Some(layout) = malloc_layout_or_report(size, true) else {
-        return ptr::null_mut();
-    };
-    unsafe { mi_heap_malloc_typed(heap, layout) }
+pub(crate) unsafe fn mi_heap_zalloc(heap: *mut HeapMeta, size: usize) -> *mut c_void {
+    unsafe { heap_alloc_with_usable(heap, size, true) }
+        .map_or(ptr::null_mut(), crate::types::AllocatedBlock::as_c_void)
 }
 
 /// Allocate and zero the checked product of `count * size` bytes from the
@@ -74,5 +68,5 @@ pub(crate) fn mi_calloc(count: usize, size: usize) -> *mut c_void {
         return core::ptr::null_mut();
     };
     unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), req.layout().requested().get(), true) }
-        .map_or(ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
+        .map_or(ptr::null_mut(), crate::types::AllocatedBlock::as_c_void)
 }

@@ -204,7 +204,7 @@ pub mod __capi {
         }
     }
 
-    type Heap = Option<NonNull<crate::types::mi_heap_t>>;
+    type Heap = Option<NonNull<crate::types::HeapMeta>>;
 
     #[inline]
     unsafe fn alloc_in(heap: Heap, size: usize, align: usize, zero: bool) -> *mut c_void {
@@ -315,7 +315,7 @@ pub mod __capi {
     /// concurrent operations on `heap`.
     #[inline]
     pub unsafe fn heap_destroy(heap: *mut RawHeap) {
-        unsafe { crate::allocator::heap::mi_heap_destroy(heap.cast::<crate::types::mi_heap_t>()) }
+        unsafe { crate::allocator::heap::mi_heap_destroy(heap.cast::<crate::types::HeapMeta>()) }
     }
 
     /// # Safety
@@ -402,8 +402,6 @@ pub mod __bench {
         crate::allocator::aligned::mi_malloc_satisfies_alignment(size, alignment)
     }
 }
-
-pub(crate) use types as core_types;
 
 pub use safe::{AllocError, Config, Heap, Rimalloc, Stats};
 

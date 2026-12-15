@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 
 use super::memid::MemId;
 use super::ptr::ArenaPtr;
-use super::scalar::{SliceCount, SliceIndex};
+use super::scalar::SliceCount;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ArenaAllocation {
@@ -91,13 +91,9 @@ impl SliceRange {
         let start = self.checked_add_offset(offset)?;
 
         Ok(Self {
-            start: start.get() as u32,
+            start: start as u32,
             count: unsafe { SliceCount::new_unchecked(1) },
         })
-    }
-
-    pub(crate) fn start(self) -> SliceIndex {
-        SliceIndex::new(self.start as usize)
     }
 
     #[inline(always)]
@@ -114,26 +110,22 @@ impl SliceRange {
         self.count.get() as usize
     }
 
-    pub(crate) fn end(self) -> SliceIndex {
+    #[inline(always)]
+    pub(crate) fn end_usize(self) -> usize {
         self.checked_add_offset(self.count_usize())
             .unwrap_or_else(|_| {
                 crate::internal::mi_assert_internal!(false);
-                SliceIndex::new(0)
+                0
             })
     }
 
-    #[inline(always)]
-    pub(crate) fn end_usize(self) -> usize {
-        self.end().get()
-    }
-
-    pub(crate) fn checked_add_offset(self, offset: usize) -> Result<SliceIndex, SliceError> {
+    pub(crate) fn checked_add_offset(self, offset: usize) -> Result<usize, SliceError> {
         let index = self
             .start_usize()
             .checked_add(offset)
             .ok_or(SliceError::Overflow)?;
         let index_u32: u32 = index.try_into().map_err(|_| SliceError::Overflow)?;
-        Ok(SliceIndex::new(index_u32 as usize))
+        Ok(index_u32 as usize)
     }
 }
 

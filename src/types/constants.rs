@@ -1,13 +1,14 @@
-//! Core internal layouts, structs, typedefs, metadata
-
-#![allow(non_camel_case_types, non_upper_case_globals)]
+//! Core internal layouts, structs, metadata, and allocator constants.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize};
+use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize, Ordering};
 
+use super::atomic::{AtomicPageThreadId, AtomicThreadFree};
+use super::padding::BlockPadding;
 use crate::allocator::stats::{AtomicStats, LocalStats};
-use crate::internal::atomic::AllocLock;
 use crate::internal::MI_DEBUG;
+use crate::internal::atomic::AllocLock;
+use crate::internal::bitmap::{BinnedBitmap, Bitmap};
 use crate::internal::random::RandomCtx;
 
 pub const MI_INTPTR_SHIFT: usize = 3;
@@ -17,9 +18,9 @@ pub const MI_SIZE_SIZE: usize = 1 << MI_SIZE_SHIFT;
 pub const MI_INTPTR_BITS: usize = usize::BITS as usize;
 pub const MI_SIZE_BITS: usize = usize::BITS as usize;
 
-pub const MI_KiB: usize = 1024;
-pub const MI_MiB: usize = MI_KiB * MI_KiB;
-pub const MI_GiB: usize = MI_MiB * MI_KiB;
+pub const MI_KIB: usize = 1024;
+pub const MI_MIB: usize = MI_KIB * MI_KIB;
+pub const MI_GIB: usize = MI_MIB * MI_KIB;
 
 /// Maximum virtual address bits in a user-space pointer, as in `mimalloc/bits.h`.
 pub const MI_MAX_VABITS: usize = crate::pal::MAX_VABITS;
@@ -40,7 +41,7 @@ pub const MI_ARENA_MIN_OBJ_SIZE: usize =
 pub const MI_PAGE_MIN_COMMIT_SIZE: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub const MI_PAGE_MAX_OVERALLOC_ALIGN: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub const MI_PAGE_ALIGN: usize = MI_ARENA_SLICE_ALIGN;
-pub const MI_PAGE_MAX_START_BLOCK_ALIGN2: usize = 4 * MI_KiB;
+pub const MI_PAGE_MAX_START_BLOCK_ALIGN2: usize = 4 * MI_KIB;
 pub const MI_MAX_ARENAS: usize = 160;
 pub const MI_ARENA_MAX_SIZE: usize =
     crate::internal::bitmap::BITMAP_MAX_BIT_COUNT * crate::allocator::arena::MI_ARENA_SLICE_SIZE;
@@ -66,20 +67,8 @@ pub const MI_LARGE_PAGE_SIZE: usize = core::mem::size_of::<usize>() * MI_MEDIUM_
 pub const MI_LARGE_MAX_OBJ_SIZE: usize = MI_LARGE_PAGE_SIZE / 8;
 pub const MI_LARGE_MAX_OBJ_WSIZE: usize = MI_LARGE_MAX_OBJ_SIZE / core::mem::size_of::<usize>();
 
-pub type mi_threadid_t = usize;
-pub type mi_msecs_t = i64;
-
-pub type mi_theap_t = mi_theap_s;
-pub type mi_page_t = mi_page_s;
-pub type mi_page_flags_t = usize;
-pub type mi_thread_free_t = *mut mi_block_t;
-
-pub(crate) type mi_bitmap_t = crate::internal::bitmap::Bitmap;
-pub(crate) type mi_bbitmap_t = crate::internal::bitmap::BinnedBitmap;
-pub type mi_encoded_t = usize;
-
 pub const MI_PADDING_SIZE: usize = if MI_PADDING {
-    core::mem::size_of::<mi_padding_t>()
+    core::mem::size_of::<BlockPadding>()
 } else {
     0
 };
@@ -91,46 +80,61 @@ pub const MI_PADDING_WSIZE: usize = if MI_PADDING_SIZE == 0 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_page_queue_t {
-    pub first: *mut mi_page_t,
-    pub last: *mut mi_page_t,
+pub struct PageQueue {
+    pub first: *mut Page,
+    pub last: *mut Page,
     pub count: usize,
     pub block_size: usize,
 }
 
+impl PageQueue {
+    #[inline(always)]
+    pub(crate) const fn is_huge(&self) -> bool {
+        self.block_size == MI_LARGE_MAX_OBJ_SIZE + core::mem::size_of::<usize>()
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_full(&self) -> bool {
+        self.block_size == MI_LARGE_MAX_OBJ_SIZE + (2 * core::mem::size_of::<usize>())
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_special(&self) -> bool {
+        self.block_size > MI_LARGE_MAX_OBJ_SIZE
+    }
+
+    #[inline(always)]
+    pub(crate) fn increment_count(&mut self) {
+        self.count += 1;
+    }
+
+    #[inline(always)]
+    pub(crate) fn decrement_count(&mut self) {
+        crate::internal::mi_debug_assert!(self.count > 0);
+        self.count -= 1;
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_block_s {
-    pub next: mi_encoded_t,
+pub struct Block {
+    pub next: usize,
 }
 
-pub type mi_block_t = mi_block_s;
-
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_padding_s {
-    pub canary: u32,
-    pub delta: u32,
+pub struct ArenaPages {
+    pub pages: *mut Bitmap,
+    pub pages_abandoned: [*mut Bitmap; MI_ARENA_BIN_COUNT],
 }
 
-pub type mi_padding_t = mi_padding_s;
-
 #[repr(C)]
-pub struct mi_arena_pages_s {
-    pub pages: *mut mi_bitmap_t,
-    pub pages_abandoned: [*mut mi_bitmap_t; MI_ARENA_BIN_COUNT],
-}
-
-pub type mi_arena_pages_t = mi_arena_pages_s;
-
-#[repr(C)]
-pub struct mi_subproc_s {
+pub struct Subproc {
     pub arena_count: AtomicUsize,
-    pub arenas: [*mut mi_arena_t; MI_MAX_ARENAS],
+    pub arenas: [AtomicPtr<Arena>; MI_MAX_ARENAS],
     pub arena_reserve_lock: AllocLock,
     pub purge_expire: AtomicI64,
-    pub heap_main: *mut mi_heap_t,
-    pub heaps: *mut mi_heap_t,
+    pub heap_main: *mut HeapMeta,
+    pub heaps: *mut HeapMeta,
     pub heaps_lock: AllocLock,
     pub thread_total_count: AtomicUsize,
     pub heap_count: AtomicUsize,
@@ -139,73 +143,98 @@ pub struct mi_subproc_s {
     pub stats: AtomicStats,
 }
 
-pub type mi_subproc_t = mi_subproc_s;
+impl Subproc {
+    #[inline(always)]
+    pub(crate) fn arena_slot(&self, idx: super::ArenaIndex) -> &AtomicPtr<Arena> {
+        &self.arenas[idx.get() as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn arena_at(&self, idx: super::ArenaIndex) -> *mut Arena {
+        self.arena_slot(idx).load(Ordering::Acquire)
+    }
+}
 
 #[repr(C)]
-pub struct mi_tld_s {
-    pub thread_id: mi_threadid_t,
+pub struct Tld {
+    pub thread_id: usize,
     pub thread_seq: usize,
     pub numa_node: i32,
-    pub subproc: *mut mi_subproc_t,
-    pub theaps: *mut mi_theap_t,
+    pub subproc: *mut Subproc,
+    pub theaps: *mut ThreadHeap,
     pub theaps_lock: AllocLock,
     pub is_in_threadpool: bool,
     pub memid: crate::types::MemId,
 }
 
-pub type mi_tld_t = mi_tld_s;
-
 #[repr(C)]
-pub struct mi_arena_s {
+pub struct Arena {
     pub memid: crate::types::MemId,
-    pub subproc: *mut mi_subproc_t,
-    pub arena_idx: usize,
+    pub subproc: *mut Subproc,
+    pub index: usize,
     pub slice_count: usize,
     pub info_slices: usize,
     pub numa_node: i32,
     pub purge_expire: AtomicI64,
-    pub slices_free: *mut mi_bbitmap_t,
-    pub slices_committed: *mut mi_bitmap_t,
-    pub slices_dirty: *mut mi_bitmap_t,
-    pub slices_purge: *mut mi_bitmap_t,
-    pub pages_meta: *mut mi_page_t,
-    pub pages_main: mi_arena_pages_t,
+    pub slices_free: *mut BinnedBitmap,
+    pub slices_committed: *mut Bitmap,
+    pub slices_dirty: *mut Bitmap,
+    pub slices_purge: *mut Bitmap,
+    pub pages_meta: *mut Page,
+    pub pages_main: ArenaPages,
 }
 
-pub type mi_arena_t = mi_arena_s;
+impl Arena {
+    #[inline(always)]
+    pub(crate) fn index_typed(&self) -> super::ArenaIndex {
+        crate::internal::mi_assert!(self.index < MI_MAX_ARENAS);
+        // SAFETY: `self.index < MI_MAX_ARENAS` is asserted above and enforced at registration.
+        unsafe { super::ArenaIndex::new_unchecked(self.index as u16) }
+    }
+}
 
 #[repr(C)]
-pub struct mi_heap_s {
-    pub subproc: *mut mi_subproc_t,
+pub struct HeapMeta {
+    pub subproc: *mut Subproc,
     pub heap_seq: usize,
-    pub next: *mut mi_heap_t,
-    pub prev: *mut mi_heap_t,
+    pub next: *mut HeapMeta,
+    pub prev: *mut HeapMeta,
     pub(crate) theap: Option<super::ThreadLocalKey>,
-    pub theaps: *mut mi_theap_t,
+    pub theaps: *mut ThreadHeap,
     pub theaps_lock: AllocLock,
     pub abandoned_count: [AtomicUsize; MI_BIN_COUNT],
-    pub os_abandoned_pages: *mut mi_page_t,
+    pub os_abandoned_pages: *mut Page,
     pub os_abandoned_pages_lock: AllocLock,
-    pub arena_pages: [AtomicPtr<c_void>; MI_MAX_ARENAS],
+    pub arena_pages: [AtomicPtr<ArenaPages>; MI_MAX_ARENAS],
     pub arena_pages_lock: AllocLock,
     pub stats: AtomicStats,
 }
 
-pub type mi_heap_t = mi_heap_s;
+impl HeapMeta {
+    #[inline(always)]
+    pub(crate) fn abandoned_count_cell(&self, bin: super::Bin) -> &AtomicUsize {
+        &self.abandoned_count[bin.as_usize()]
+    }
+
+    #[inline(always)]
+    pub(crate) fn arena_pages_slot(&self, idx: super::ArenaIndex) -> &AtomicPtr<ArenaPages> {
+        &self.arena_pages[idx.get() as usize]
+    }
+}
 
 #[repr(C)]
-pub struct mi_page_s {
-    pub xthread_id: mi_threadid_t,
-    pub free: *mut mi_block_t,
+pub struct Page {
+    pub xthread_id: AtomicPageThreadId,
+    pub free: *mut Block,
     pub used: u16,
     pub capacity: u16,
     pub reserved: u16,
     pub retire_expire: u8,
     pub free_is_zero: bool,
-    pub local_free: *mut mi_block_t,
-    pub xthread_free: mi_thread_free_t,
+    pub local_free: *mut Block,
+    pub xthread_free: AtomicThreadFree,
     pub block_size: usize,
-    pub page_start: *mut u8,
+    pub start: *mut u8,
     #[cfg(any(
         feature = "secure",
         debug_assertions,
@@ -213,21 +242,72 @@ pub struct mi_page_s {
         feature = "track-asan"
     ))]
     pub keys: [usize; 2],
-    pub theap: *mut mi_theap_t,
-    pub heap: *mut mi_heap_t,
-    pub next: *mut mi_page_t,
-    pub prev: *mut mi_page_t,
+    pub theap: *mut ThreadHeap,
+    pub heap: *mut HeapMeta,
+    pub next: *mut Page,
+    pub prev: *mut Page,
     pub slice_committed: usize,
     pub memid: crate::types::MemId,
 }
 
-unsafe impl Sync for mi_page_s {}
+impl Page {
+    #[inline(always)]
+    pub(crate) fn thread_id_cell(&self) -> &AtomicPageThreadId {
+        &self.xthread_id
+    }
+
+    #[inline(always)]
+    pub(crate) fn thread_free_cell(&self) -> &AtomicThreadFree {
+        &self.xthread_free
+    }
+
+    #[inline(always)]
+    pub(crate) const fn used_count(&self) -> super::UsedBlockCount {
+        super::UsedBlockCount::new(self.used)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_used_count(&mut self, used: super::UsedBlockCount) {
+        self.used = used.get();
+    }
+
+    #[inline(always)]
+    pub(crate) const fn reserved_count(&self) -> super::ReservedBlockCount {
+        super::ReservedBlockCount::new(self.reserved)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_reserved_count(&mut self, reserved: super::ReservedBlockCount) {
+        self.reserved = reserved.get();
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity_count(&self) -> super::PageCapacity {
+        crate::internal::mi_assert_internal!(self.used <= self.capacity && self.capacity <= self.reserved);
+        // SAFETY: page metadata maintains `used <= capacity <= reserved`.
+        unsafe { super::PageCapacity::new_unchecked(self.capacity) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn add_capacity(&mut self, extend: u16) -> super::PageCapacity {
+        let capacity = self
+            .capacity_count()
+            .add(self.used_count(), extend, self.reserved_count())
+            .unwrap_or_else(|| {
+                crate::internal::mi_assert_internal!(false);
+                // SAFETY: fallback preserves existing saturating/wrapping behavior if violated.
+                unsafe { super::PageCapacity::new_unchecked(self.capacity.wrapping_add(extend)) }
+            });
+        self.capacity = capacity.get();
+        capacity
+    }
+}
 
 #[repr(C)]
-pub struct mi_theap_s {
-    pub tld: *mut mi_tld_t,
-    pub heap: *mut mi_heap_t,
-    pub refcount: usize,
+pub struct ThreadHeap {
+    pub tld: AtomicPtr<Tld>,
+    pub heap: AtomicPtr<HeapMeta>,
+    pub refcount: AtomicUsize,
     pub heartbeat: u64,
     pub cookie: usize,
     pub random: RandomCtx,
@@ -237,57 +317,58 @@ pub struct mi_theap_s {
     pub pages_full_size: usize,
     pub generic_count: i64,
     pub generic_collect_count: i64,
-    pub tnext: *mut mi_theap_t,
-    pub tprev: *mut mi_theap_t,
-    pub hnext: *mut mi_theap_t,
-    pub hprev: *mut mi_theap_t,
+    pub tnext: *mut ThreadHeap,
+    pub tprev: *mut ThreadHeap,
+    pub hnext: *mut ThreadHeap,
+    pub hprev: *mut ThreadHeap,
     pub page_full_retain: i64,
     pub allow_page_reclaim: bool,
     pub allow_page_abandon: bool,
     #[cfg(feature = "guarded")]
-    pub guarded_size_min: usize,
-    #[cfg(feature = "guarded")]
-    pub guarded_size_max: usize,
-    #[cfg(feature = "guarded")]
-    pub guarded_sample_rate: usize,
-    #[cfg(feature = "guarded")]
-    pub guarded_sample_count: usize,
-    pub pages_free_direct: [*mut mi_page_t; MI_PAGES_DIRECT],
-    pub pages: [mi_page_queue_t; MI_BIN_COUNT],
+    pub(crate) guarded: crate::internal::guarded::GuardedSampler,
+    pub pages_free_direct: [*mut Page; MI_PAGES_DIRECT],
+    pub pages: [PageQueue; MI_BIN_COUNT],
     pub memid: crate::types::MemId,
     pub stats: LocalStats,
 }
 
-unsafe impl Sync for mi_theap_s {}
+impl ThreadHeap {
+    #[inline(always)]
+    pub(crate) fn tld_local(&self) -> *mut Tld {
+        self.tld.load(Ordering::Relaxed)
+    }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_tls_slot_t {
-    pub version: usize,
-    pub value: *mut c_void,
-}
+    #[inline(always)]
+    pub(crate) fn tld_acquire(&self) -> *mut Tld {
+        self.tld.load(Ordering::Acquire)
+    }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct mi_thread_locals_t {
-    pub count: usize,
-    pub slots: [mi_tls_slot_t; 1],
+    #[inline(always)]
+    pub(crate) fn heap_acquire(&self) -> *mut HeapMeta {
+        self.heap.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub(crate) fn advance_heartbeat(&mut self) {
+        self.heartbeat = self.heartbeat.wrapping_add(1);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use core::mem::{offset_of, size_of};
 
-    use super::{MI_ENCODE_FREELIST, MI_PADDING, MI_PADDING_CHECK, mi_page_s, mi_page_t, mi_theap_s};
+    use super::{MI_ENCODE_FREELIST, MI_PADDING, MI_PADDING_CHECK, Page, ThreadHeap};
+    use crate::internal::atomic::SyncSentinel;
 
     fn assert_sync<T: Sync>() -> usize {
         core::mem::size_of::<T>()
     }
 
     #[test]
-    fn intentional_raw_sync_impls_are_limited_to_sentinel_static_types() {
-        assert!(assert_sync::<mi_page_s>() > 0);
-        assert!(assert_sync::<mi_theap_s>() > 0);
+    fn sentinel_wrappers_are_sync_and_raw_structs_are_not() {
+        assert!(assert_sync::<SyncSentinel<Page>>() > 0);
+        assert!(assert_sync::<SyncSentinel<ThreadHeap>>() > 0);
     }
 
     #[test]
@@ -306,12 +387,12 @@ mod tests {
 
     #[test]
     fn raw_page_layout_matches_release_audit_offsets() {
-        assert_eq!(offset_of!(mi_page_t, free), 0x08);
-        assert_eq!(offset_of!(mi_page_t, used), 0x10);
-        assert_eq!(offset_of!(mi_page_t, local_free), 0x18);
-        assert_eq!(offset_of!(mi_page_t, xthread_free), 0x20);
-        assert_eq!(offset_of!(mi_page_t, block_size), 0x28);
-        assert_eq!(offset_of!(mi_page_t, page_start), 0x30);
+        assert_eq!(offset_of!(Page, free), 0x08);
+        assert_eq!(offset_of!(Page, used), 0x10);
+        assert_eq!(offset_of!(Page, local_free), 0x18);
+        assert_eq!(offset_of!(Page, xthread_free), 0x20);
+        assert_eq!(offset_of!(Page, block_size), 0x28);
+        assert_eq!(offset_of!(Page, start), 0x30);
         #[cfg(any(
             feature = "secure",
             debug_assertions,
@@ -319,10 +400,10 @@ mod tests {
             feature = "track-asan"
         ))]
         {
-            assert_eq!(size_of::<mi_page_t>(), 0x88);
-            assert_eq!(offset_of!(mi_page_t, keys), 0x38);
-            assert_eq!(offset_of!(mi_page_t, theap), 0x48);
-            assert_eq!(offset_of!(mi_page_t, memid), 0x70);
+            assert_eq!(size_of::<Page>(), 0x88);
+            assert_eq!(offset_of!(Page, keys), 0x38);
+            assert_eq!(offset_of!(Page, theap), 0x48);
+            assert_eq!(offset_of!(Page, memid), 0x70);
         }
         #[cfg(not(any(
             feature = "secure",
@@ -331,15 +412,15 @@ mod tests {
             feature = "track-asan"
         )))]
         {
-            assert_eq!(size_of::<mi_page_t>(), 0x78);
-            assert_eq!(offset_of!(mi_page_t, theap), 0x38);
-            assert_eq!(offset_of!(mi_page_t, memid), 0x60);
+            assert_eq!(size_of::<Page>(), 0x78);
+            assert_eq!(offset_of!(Page, theap), 0x38);
+            assert_eq!(offset_of!(Page, memid), 0x60);
         }
     }
 
     #[cfg(not(feature = "guarded"))]
     #[test]
     fn raw_thread_heap_layout_matches_release_audit_offsets() {
-        assert_eq!(offset_of!(super::mi_theap_t, pages_free_direct), 0x110);
+        assert_eq!(offset_of!(ThreadHeap, pages_free_direct), 0x110);
     }
 }

@@ -9,15 +9,15 @@ use core::fmt;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
-use crate::types::{ThreadId, mi_msecs_t, mi_theap_t};
+use crate::types::{ThreadId, ThreadHeap};
 
 /// Process-level timing and memory counters filled by the platform backend.
 #[cfg(mi_os_process)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProcessInfo {
-    pub elapsed: mi_msecs_t,
-    pub utime: mi_msecs_t,
-    pub stime: mi_msecs_t,
+    pub elapsed: i64,
+    pub utime: i64,
+    pub stime: i64,
     pub current_rss: usize,
     pub peak_rss: usize,
     pub current_commit: usize,
@@ -28,7 +28,7 @@ pub(crate) struct ProcessInfo {
 #[cfg(mi_os_process)]
 impl ProcessInfo {
     #[inline]
-    fn clamp_msecs(value: mi_msecs_t) -> usize {
+    fn clamp_msecs(value: i64) -> usize {
         if value <= 0 {
             0
         } else {
@@ -301,7 +301,7 @@ pub(crate) trait Threads {
     unsafe fn exit_hook_remove();
     /// Called when a thread first gets a heap, and with `None` when it gives
     /// the heap up.
-    unsafe fn exit_hook_arm(theap: Option<NonNull<mi_theap_t>>);
+    unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>);
     fn yield_now();
     fn is_in_threadpool() -> bool {
         false
@@ -323,7 +323,7 @@ pub(crate) trait Services {
     fn abort() -> !;
 
     /// Milliseconds on a monotonic clock, or `None` without one.
-    fn clock_now_ms() -> Option<mi_msecs_t> {
+    fn clock_now_ms() -> Option<i64> {
         None
     }
 

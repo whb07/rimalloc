@@ -1,18 +1,32 @@
 //! Dynamic thread-local key management.
 
+use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
-use crate::internal::atomic::AllocLock;
-use crate::internal::bitmap::{BCHUNK_SIZE, Bitmap, ClaimDecision};
-use crate::types::MI_SIZE_BITS;
 use crate::allocator::aligned::mi_zalloc_aligned;
 use crate::allocator::alloc::mi_rezalloc;
 use crate::allocator::free::mi_free;
+use crate::internal::atomic::AllocLock;
+use crate::internal::bitmap::{BCHUNK_SIZE, Bitmap, ClaimDecision};
 use crate::pal::{self, ThreadSlot};
-use crate::types::{ThreadLocalKey, mi_thread_locals_t, mi_tls_slot_t};
+use crate::types::{MI_SIZE_BITS, ThreadLocalKey};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TlsSlot {
+    version: usize,
+    value: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ThreadLocals {
+    count: usize,
+    slots: [TlsSlot; 1],
+}
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -69,21 +83,21 @@ pub const MI_TLS_VERSION_MAX: usize = usize::MAX >> MI_TLS_IDX_BITS;
 
 /// The table every thread starts with: no slots. Never written.
 #[repr(transparent)]
-pub(crate) struct ThreadLocalsEmpty(mi_thread_locals_t);
+pub(crate) struct ThreadLocalsEmpty(ThreadLocals);
 
 // SAFETY: the empty table is immutable; its slot pointer is null.
 unsafe impl Sync for ThreadLocalsEmpty {}
 
-pub(crate) static THREAD_LOCALS_EMPTY: ThreadLocalsEmpty = ThreadLocalsEmpty(mi_thread_locals_t {
+pub(crate) static THREAD_LOCALS_EMPTY: ThreadLocalsEmpty = ThreadLocalsEmpty(ThreadLocals {
     count: 0,
-    slots: [mi_tls_slot_t {
+    slots: [TlsSlot {
         version: 0,
         value: ptr::null_mut(),
     }],
 });
 
 #[inline]
-fn thread_locals_empty_ptr() -> *mut mi_thread_locals_t {
+fn thread_locals_empty_ptr() -> *mut ThreadLocals {
     ptr::from_ref(&THREAD_LOCALS_EMPTY.0).cast_mut()
 }
 
@@ -93,8 +107,8 @@ static THREAD_LOCALS_VERSION: AtomicUsize = AtomicUsize::new(0);
 static THREAD_LOCALS_EVER_USED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
-fn thread_locals_ptr() -> *mut mi_thread_locals_t {
-    let tls = pal::tls_get::<{ ThreadSlot::THREAD_LOCALS }>().cast::<mi_thread_locals_t>();
+fn thread_locals_ptr() -> *mut ThreadLocals {
+    let tls = pal::tls_get::<{ ThreadSlot::THREAD_LOCALS }>().cast::<ThreadLocals>();
     if pal::TLS_INIT_AS_NULL && tls.is_null() {
         thread_locals_empty_ptr()
     } else {
@@ -103,7 +117,7 @@ fn thread_locals_ptr() -> *mut mi_thread_locals_t {
 }
 
 #[inline]
-fn set_thread_locals_ptr(tls: *mut mi_thread_locals_t) {
+fn set_thread_locals_ptr(tls: *mut ThreadLocals) {
     // A slot that starts null stands for the empty table as null.
     let stored = if pal::TLS_INIT_AS_NULL && ptr::eq(tls, thread_locals_empty_ptr()) {
         ptr::null_mut()
@@ -114,7 +128,7 @@ fn set_thread_locals_ptr(tls: *mut mi_thread_locals_t) {
 }
 
 struct CurrentThreadLocals {
-    ptr: ptr::NonNull<mi_thread_locals_t>,
+    ptr: ptr::NonNull<ThreadLocals>,
     _current_thread: PhantomData<*mut ()>,
 }
 
@@ -141,13 +155,13 @@ impl CurrentThreadLocals {
     }
 
     #[inline]
-    fn slot(&self, idx: ThreadLocalSlotIndex) -> Option<ptr::NonNull<mi_tls_slot_t>> {
+    fn slot(&self, idx: ThreadLocalSlotIndex) -> Option<ptr::NonNull<TlsSlot>> {
         if idx.get() >= self.count() {
             return None;
         }
         // SAFETY: the checked index is within this block's flexible slot array.
         Some(unsafe {
-            let slots = ptr::addr_of_mut!((*self.ptr.as_ptr()).slots).cast::<mi_tls_slot_t>();
+            let slots = ptr::addr_of_mut!((*self.ptr.as_ptr()).slots).cast::<TlsSlot>();
             ptr::NonNull::new_unchecked(slots.add(idx.get()))
         })
     }
@@ -209,7 +223,7 @@ impl CurrentThreadLocals {
         };
         // SAFETY: a nonempty token owns this thread's allocation; the empty
         // sentinel maps to null. `size_new` covers the requested slot count.
-        let tls = unsafe { mi_rezalloc(old_ptr, size_new).cast::<mi_thread_locals_t>() };
+        let tls = unsafe { mi_rezalloc(old_ptr, size_new).cast::<ThreadLocals>() };
         let ptr = ptr::NonNull::new(tls)?;
         // SAFETY: the allocation is writable and sized for `count` slots.
         unsafe { (*ptr.as_ptr()).count = count };
@@ -238,8 +252,8 @@ impl CurrentThreadLocals {
 
 #[inline]
 fn thread_locals_size(slot_count: ThreadLocalSlotCount) -> Option<usize> {
-    size_of::<mi_thread_locals_t>()
-        .checked_add(slot_count.get().checked_mul(size_of::<mi_tls_slot_t>())?)
+    size_of::<ThreadLocals>()
+        .checked_add(slot_count.get().checked_mul(size_of::<TlsSlot>())?)
 }
 
 #[inline]
@@ -441,7 +455,7 @@ mod tests {
     #[repr(C)]
     struct ThreadLocalsFixture {
         count: usize,
-        slots: [mi_tls_slot_t; 3],
+        slots: [TlsSlot; 3],
     }
 
     impl ThreadLocalsFixture {
@@ -466,7 +480,7 @@ mod tests {
     fn current_thread_locals_bounds_and_versions_slot_access() {
         let mut fixture = ThreadLocalsFixture {
             count: 3,
-            slots: [mi_tls_slot_t::default(); 3],
+            slots: [TlsSlot::default(); 3],
         };
         let value = ptr::without_provenance_mut::<core::ffi::c_void>(0x1000);
         let key = mi_key_create(ThreadLocalSlotIndex::new(1), ThreadLocalKeyVersion::new(2));

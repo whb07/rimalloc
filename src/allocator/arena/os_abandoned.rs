@@ -1,7 +1,7 @@
 //! Heap-owned OS abandoned-page list helpers.
 //!
-//! Non-arena abandoned pages use `mi_page_t.next/prev` as a per-heap list while
-//! `mi_heap_t::os_abandoned_pages_lock` is held. Keep that raw list protocol
+//! Non-arena abandoned pages use `Page.next/prev` as a per-heap list while
+//! `HeapMeta::os_abandoned_pages_lock` is held. Keep that raw list protocol
 //! local to this module.
 
 use super::*;

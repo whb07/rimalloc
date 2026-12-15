@@ -26,17 +26,10 @@ fn scalar_constructors_preserve_zero_and_upper_bound_values() {
     assert_eq!(RequestedSize::new(usize::MAX).get(), usize::MAX);
     assert_eq!(UsableSize::new(0).get(), 0);
     assert_eq!(UsableSize::new(usize::MAX).get(), usize::MAX);
-    assert_eq!(AlignmentOffset::new(usize::MAX).get(), usize::MAX);
-    assert_eq!(PageQueueCount::new(usize::MAX).get(), usize::MAX);
     assert_eq!(UsedBlockCount::new(u16::MAX).get(), u16::MAX);
     assert_eq!(ReservedBlockCount::new(u16::MAX).get(), u16::MAX);
     assert_eq!(NumaNode::new(i32::MAX).get(), i32::MAX);
     assert_eq!(NumaNode::new(i32::MIN).get(), i32::MIN);
-    assert_eq!(ThreadSeq::new(usize::MAX).get(), usize::MAX);
-    assert_eq!(HeapSeq::new(usize::MAX).get(), usize::MAX);
-    assert_eq!(Heartbeat::new(u64::MAX).get(), u64::MAX);
-    assert_eq!(SliceIndex::new(usize::MAX).get(), usize::MAX);
-    assert_eq!(GoodSize::new(usize::MAX).get(), usize::MAX);
 }
 
 #[test]
@@ -79,12 +72,6 @@ fn block_size_usable_subtracts_padding_domain() {
 }
 
 #[test]
-fn alignment_offset_preserves_raw_offset_domain() {
-    assert_eq!(AlignmentOffset::new(0).get(), 0);
-    assert_eq!(AlignmentOffset::new(17).get(), 17);
-}
-
-#[test]
 fn wsize_rounds_byte_size_up_to_words() {
     use crate::internal::_mi_wsize_from_size;
     let word = core::mem::size_of::<usize>();
@@ -92,13 +79,6 @@ fn wsize_rounds_byte_size_up_to_words() {
     assert_eq!(_mi_wsize_from_size(1), 1);
     assert_eq!(_mi_wsize_from_size(word), 1);
     assert_eq!(_mi_wsize_from_size(word + 1), 2);
-}
-
-#[test]
-fn page_queue_count_arithmetic_preserves_domain() {
-    let count = PageQueueCount::new(1).increment();
-    assert_eq!(count.get(), 2);
-    assert_eq!(count.decrement().get(), 1);
 }
 
 #[test]
@@ -144,19 +124,6 @@ fn numa_node_models_any_and_normalized_affinity() {
     assert!(any.is_suitable_for(node));
     assert!(NumaNode::new(5).is_suitable_for(node));
     assert!(!NumaNode::new(4).is_suitable_for(node));
-}
-
-#[test]
-fn sequence_domains_preserve_raw_values() {
-    assert_eq!(ThreadSeq::new(11).get(), 11);
-    assert_eq!(HeapSeq::new(13).get(), 13);
-    assert_eq!(ArenaCount::new(19).get(), 19);
-}
-
-#[test]
-fn heartbeat_preserves_raw_value_and_wraps_on_increment() {
-    assert_eq!(Heartbeat::new(41).increment_wrapping().get(), 42);
-    assert_eq!(Heartbeat::new(u64::MAX).increment_wrapping().get(), 0);
 }
 
 #[test]

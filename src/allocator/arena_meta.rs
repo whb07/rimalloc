@@ -7,7 +7,7 @@ use core::ptr;
 
 use crate::allocator::arena::{MI_ARENA_SLICE_ALIGN, MI_ARENA_SLICE_SIZE, MI_META_PAGE_SIZE};
 use crate::internal::bitmap::{BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap};
-use crate::core_types::{BlockIndex, MemId};
+use crate::types::{BlockIndex, MemId};
 use crate::allocator::arena::{_mi_arenas_alloc_aligned, _mi_arenas_free};
 use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_is_aligned, MI_SECURE};
 use crate::allocator::init::mi_heap_main;

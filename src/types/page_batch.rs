@@ -1,8 +1,8 @@
 //! Linear ownership values for detached, page-homogeneous block chains.
 
-use crate::core_types::{
-    AvailableFreeList, BatchLen, BlockPtr, LocalFreeList, LocalPage, OwnedAbandonedPage,
-    PageBlockLayout, PageCapacity, PagePtr, UsedBlockCount,
+use crate::types::{
+    AvailableFreeList, BatchLen, BlockPtr, LocalFreeList, PageBlockLayout, PageCapacity,
+    PageFreeListOwner, PagePtr, UsedBlockCount,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,7 +13,7 @@ pub(crate) enum BatchValidationError {
     },
     ExceedsUsed {
         len: BatchLen,
-        used: crate::core_types::UsedBlockCount,
+        used: crate::types::UsedBlockCount,
     },
     DifferentPage,
     InvalidLink,
@@ -231,39 +231,22 @@ impl RemoteFreeBatch {
     }
 
     /// # Safety
-    /// `owner` and `current` must describe this batch's local destination.
+    /// `owner` and `current` must describe this batch's destination page.
     #[inline]
-    pub(crate) unsafe fn collect_into_local_page(
+    pub(crate) unsafe fn collect_into<O: PageFreeListOwner>(
         self,
-        owner: &LocalPage,
+        owner: &O,
         current: LocalFreeList,
     ) -> LocalFreeList {
-        unsafe { self.collect_into_page(owner.page(), current) }
-    }
-
-    /// # Safety
-    /// `owner` and `current` must describe this batch's abandoned destination.
-    #[inline]
-    pub(crate) unsafe fn collect_into_owned_abandoned_page(
-        self,
-        owner: &OwnedAbandonedPage,
-        current: LocalFreeList,
-    ) -> LocalFreeList {
-        unsafe { self.collect_into_page(owner.page(), current) }
-    }
-
-    #[inline]
-    unsafe fn collect_into_page(self, owner: PagePtr, current: LocalFreeList) -> LocalFreeList {
+        let owner = owner.page();
         crate::internal::mi_debug_assert!(owner == self.page());
         unsafe { self.tail().set_next(owner, current.head()) };
         let new_local = LocalFreeList::from_head(self.head());
         unsafe {
             owner.set_local_free(LocalFreeList::from_head(self.head()));
             let used = owner.used();
-            let Some(used) = used.checked_sub_batch(self.len()) else {
-                core::hint::unreachable_unchecked()
-            };
-            owner.set_used(used);
+            crate::internal::mi_debug_assert!(used.get() >= self.len().get());
+            owner.set_used(UsedBlockCount::new(used.get().wrapping_sub(self.len().get())));
         }
         new_local
     }
@@ -271,69 +254,29 @@ impl RemoteFreeBatch {
 
 impl LocalFreeBatch {
     /// # Safety
-    /// `owner` and `available` must describe this batch's page destination.
+    /// `owner` and `available` must describe this batch's destination page.
     #[inline]
-    pub(crate) unsafe fn prepend_to_available(
+    pub(crate) unsafe fn prepend_to_available<O: PageFreeListOwner>(
         self,
-        owner: &LocalPage,
+        owner: &O,
         available: AvailableFreeList,
     ) -> AvailableFreeList {
-        unsafe { self.prepend_to_page(owner.page(), available) }
-    }
-
-    /// # Safety
-    /// `owner` and `available` must describe this batch's abandoned destination.
-    #[inline]
-    pub(crate) unsafe fn prepend_to_owned_abandoned_page(
-        self,
-        owner: &OwnedAbandonedPage,
-        available: AvailableFreeList,
-    ) -> AvailableFreeList {
-        unsafe { self.prepend_to_page(owner.page(), available) }
-    }
-
-    #[inline]
-    unsafe fn prepend_to_page(
-        self,
-        owner: PagePtr,
-        available: AvailableFreeList,
-    ) -> AvailableFreeList {
+        let owner = owner.page();
         crate::internal::mi_debug_assert!(owner == self.page());
         unsafe { self.tail().set_next(owner, available.head()) };
         AvailableFreeList::from_head(self.head())
     }
 }
 
-impl LocalPage {
-    /// Detach the complete local free list as a validated batch.
-    ///
-    /// # Safety
-    /// The caller must hold current-thread ownership of this page.
-    #[inline]
-    pub(crate) unsafe fn detach_local_free_batch(
-        &self,
-    ) -> Result<Option<LocalFreeBatch>, BatchValidationError> {
-        unsafe { detach_local_free_batch(self.page()) }
-    }
-}
-
-impl OwnedAbandonedPage {
-    /// Detach the complete local free list as a validated batch.
-    ///
-    /// # Safety
-    /// The caller must hold claimed collection ownership of this abandoned page.
-    #[inline]
-    pub(crate) unsafe fn detach_local_free_batch(
-        &self,
-    ) -> Result<Option<LocalFreeBatch>, BatchValidationError> {
-        unsafe { detach_local_free_batch(self.page()) }
-    }
-}
-
+/// Detach the complete local free list of `owner` as a validated batch.
+///
+/// # Safety
+/// The caller must hold exclusive local or claimed-abandoned ownership of `owner`.
 #[inline]
-unsafe fn detach_local_free_batch(
-    page: PagePtr,
+pub(crate) unsafe fn detach_local_free_batch<O: PageFreeListOwner>(
+    owner: &O,
 ) -> Result<Option<LocalFreeBatch>, BatchValidationError> {
+    let page = owner.page();
     let local = unsafe { page.local_free() };
     let Some(head) = local.head() else {
         return Ok(None);

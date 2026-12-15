@@ -19,10 +19,10 @@ use crate::allocator::tracking::{mi_track_mem_defined, mi_track_mem_undefined};
 use crate::internal::bitmap::{
     BCHUNK_BITS, BCHUNK_SIZE, BITMAP_MAX_BIT_COUNT, BinnedBitmap, Bitmap, ClaimDecision,
 };
-use crate::types::{MI_INTPTR_BITS, MI_MiB};
-use crate::core_types::{
-    ArenaIndex, ArenaPtr, BorrowedHeap, DiagnosticError, HeapPtr, MemId, OsMemPtr, OwnedHeap,
-    PagePtr, SliceCount, SliceIndex, SubprocPtr,
+use crate::types::{MI_INTPTR_BITS, MI_MIB};
+use crate::types::{
+    ArenaIndex, ArenaPtr, DiagnosticError, HeapPtr, MemId, OsMemPtr, OwnedHeap,
+    PagePtr, SliceCount, SubprocPtr,
 };
 use crate::allocator::arena_meta::_mi_meta_free;
 use crate::allocator::init::{_mi_is_heap_main, _mi_preloading, _mi_subproc, _mi_thread_id};
@@ -39,8 +39,8 @@ use crate::allocator::init::_mi_page_associated_theap_peek;
 use crate::types::{
     MI_ARENA_MAX_SIZE, MI_ARENA_MIN_OBJ_SIZE, MI_BIN_COUNT, MI_MAX_ARENAS, MI_PAGE_ALIGN,
     MI_PAGE_MAX_OVERALLOC_ALIGN, MI_PAGE_MAX_START_BLOCK_ALIGN2, MI_PAGE_MIN_COMMIT_SIZE,
-    mi_arena_pages_t, mi_arena_t, mi_heap_t, mi_msecs_t, mi_page_t,
-    mi_subproc_t, mi_theap_t, mi_tld_t,
+    ArenaPages, Arena, HeapMeta, Page,
+    ThreadHeap, Tld,
 };
 
 pub(crate) const MI_ARENA_SLICE_SHIFT: usize = 13 + crate::types::MI_SIZE_SHIFT;
@@ -60,8 +60,8 @@ pub(crate) const fn mi_size_of_slices(bcount: usize) -> usize {
 #[inline]
 pub(crate) const fn mi_committed_bytes_of_slices(
     bcount: usize,
-) -> crate::core_types::CommittedBytes {
-    crate::core_types::CommittedBytes::new(mi_size_of_slices(bcount))
+) -> crate::types::CommittedBytes {
+    crate::types::CommittedBytes::new(mi_size_of_slices(bcount))
 }
 pub const MI_ARENA_BCHUNK_BITS: usize = 64 * size_of::<usize>();
 pub const MI_ARENA_MIN_SIZE: usize = MI_ARENA_BCHUNK_BITS * MI_ARENA_SLICE_SIZE;
@@ -74,8 +74,8 @@ pub const MI_PAGE_BLOCK_START_MAX_OFFSET: usize = 8 * MI_INTPTR_BITS;
 const MI_ARENA_BIN_COUNT: usize = MI_BIN_COUNT;
 const _: () = assert!(mi_slice_count_of_size(MI_SMALL_PAGE_SIZE) > 0);
 const _: () = assert!(mi_slice_count_of_size(MI_SMALL_PAGE_SIZE) <= u32::MAX as usize);
-const MI_SMALL_PAGE_SLICE_COUNT: crate::core_types::SliceCount = {
-    match crate::core_types::SliceCount::from_usize_const(mi_slice_count_of_size(
+const MI_SMALL_PAGE_SLICE_COUNT: crate::types::SliceCount = {
+    match crate::types::SliceCount::from_usize_const(mi_slice_count_of_size(
         MI_SMALL_PAGE_SIZE,
     )) {
         Some(count) => count,
@@ -84,8 +84,8 @@ const MI_SMALL_PAGE_SLICE_COUNT: crate::core_types::SliceCount = {
 };
 const _: () = assert!(mi_slice_count_of_size(MI_MEDIUM_PAGE_SIZE) > 0);
 const _: () = assert!(mi_slice_count_of_size(MI_MEDIUM_PAGE_SIZE) <= u32::MAX as usize);
-const MI_MEDIUM_PAGE_SLICE_COUNT: crate::core_types::SliceCount = {
-    match crate::core_types::SliceCount::from_usize_const(mi_slice_count_of_size(
+const MI_MEDIUM_PAGE_SLICE_COUNT: crate::types::SliceCount = {
+    match crate::types::SliceCount::from_usize_const(mi_slice_count_of_size(
         MI_MEDIUM_PAGE_SIZE,
     )) {
         Some(count) => count,
@@ -94,8 +94,8 @@ const MI_MEDIUM_PAGE_SLICE_COUNT: crate::core_types::SliceCount = {
 };
 const _: () = assert!(mi_slice_count_of_size(MI_LARGE_PAGE_SIZE) > 0);
 const _: () = assert!(mi_slice_count_of_size(MI_LARGE_PAGE_SIZE) <= u32::MAX as usize);
-const MI_LARGE_PAGE_SLICE_COUNT: crate::core_types::SliceCount = {
-    match crate::core_types::SliceCount::from_usize_const(mi_slice_count_of_size(
+const MI_LARGE_PAGE_SLICE_COUNT: crate::types::SliceCount = {
+    match crate::types::SliceCount::from_usize_const(mi_slice_count_of_size(
         MI_LARGE_PAGE_SIZE,
     )) {
         Some(count) => count,
@@ -106,30 +106,26 @@ const MI_LARGE_PAGE_SLICE_COUNT: crate::core_types::SliceCount = {
 mod abandoned;
 pub(crate) mod geometry;
 pub(crate) mod heap_pages;
-mod ids;
 mod metadata;
 mod os_abandoned;
 pub(crate) mod os_memory;
-mod prefix;
 mod purge;
 mod thp;
 
 pub(crate) use abandoned::{_mi_arenas_page_abandon_internal, _mi_arenas_page_unabandon_internal};
 use abandoned::{
-    mi_arena_try_claim_abandoned_at, mi_heap_ensure_arena_pages_from_raw, mi_page_is_full_local,
+    mi_arena_try_claim_abandoned_at, mi_heap_ensure_arena_pages, mi_page_is_full_local,
 };
 #[cfg(mi_os_process)]
 use geometry::mi_arena_size;
 use geometry::{
     PageArenaMembership, mi_arena_page_at_slice, mi_arena_range_is_after_info_slices,
     mi_arena_slice_start, mi_arena_start, mi_heap_arena_pages, mi_heap_has_page,
+    mi_memid_create_arena, mi_page_full_size,
 };
 pub(crate) use heap_pages::{
     _mi_heap_contains_page_local, _mi_heap_destroy_pages,
 };
-use ids::{
-    mi_memid_create_arena, mi_page_full_size,
-    mi_page_memid_is_arena};
 pub(crate) use metadata::mi_arena_max_slice_count;
 #[cfg(mi_os_process)]
 pub(crate) use metadata::mi_arenas_unsafe_destroy;
@@ -139,10 +135,6 @@ use os_memory::{
 #[cfg(mi_pal = "hooks")]
 pub(crate) use os_memory::mi_manage_os_memory;
 pub(crate) use os_memory::{mi_arena_eager_commit, mi_reserve_os_memory};
-use prefix::{
-    mi_arena_from_index_typed, mi_arena_index, mi_heap_abandoned_count, mi_heap_arena_page_cell,
-    mi_subproc_arena_cell,
-};
 pub(crate) use purge::{PurgeMode, VisitScope, _mi_arenas_collect, _mi_arenas_free};
 
 /// Read the current published arena count without stabilizing later registry
@@ -155,11 +147,7 @@ pub(crate) use purge::{PurgeMode, VisitScope, _mi_arenas_collect, _mi_arenas_fre
 unsafe fn mi_arenas_get_count_typed(subproc: SubprocPtr) -> usize {
     // SAFETY: the caller keeps the live subproc's aligned arena-count atomic
     // storage valid for this relaxed snapshot.
-    unsafe {
-        subproc
-            .arena_count(crate::core_types::MemoryOrder::Relaxed)
-            .get()
-    }
+    unsafe { subproc.arena_count(core::sync::atomic::Ordering::Relaxed) }
 }
 
 fn mi_arena_max_object_size() -> usize {
@@ -182,7 +170,7 @@ fn mi_arena_max_object_size() -> usize {
 /// bitmap. Dirty and committed state are deliberately not rolled back, matching
 /// the allocator's existing failed-commit semantics.
 struct ClaimedArenaSlices {
-    allocation: crate::core_types::ArenaAllocation,
+    allocation: crate::types::ArenaAllocation,
 }
 
 impl ClaimedArenaSlices {
@@ -193,17 +181,17 @@ impl ClaimedArenaSlices {
     unsafe fn try_claim(
         arena: ArenaPtr,
         slice_count: SliceCount,
-        tseq: crate::core_types::ThreadSeq,
+        tseq: usize,
     ) -> Option<Self> {
         let arena_raw = arena.as_ptr();
         let count = slice_count.get() as usize;
         // SAFETY: the caller guarantees live arena metadata and free bitmap;
         // the bitmap operation atomically transfers one matching range.
         let slices_free = unsafe { BinnedBitmap::from_raw((*arena_raw).slices_free) };
-        let start = slices_free.try_find_and_clear(tseq.get(), count)?;
+        let start = slices_free.try_find_and_clear(tseq, count)?;
 
         let arena_slices = unsafe { arena.slice_count() };
-        let Ok(range) = crate::core_types::SliceRange::new(start, count, arena_slices) else {
+        let Ok(range) = crate::types::SliceRange::new(start, count, arena_slices) else {
             crate::internal::mi_assert_internal!(false);
             // SAFETY: the successful bitmap claim above owns this exact range,
             // so failure to represent it must return those bits before exit.
@@ -213,7 +201,7 @@ impl ClaimedArenaSlices {
         // SAFETY: `range` is a checked range in this initialized arena.
         let memid = unsafe { mi_memid_create_arena(arena_raw, range) };
         Some(Self {
-            allocation: crate::core_types::ArenaAllocation::new(arena, range, memid),
+            allocation: crate::types::ArenaAllocation::new(arena, range, memid),
         })
     }
 
@@ -223,7 +211,7 @@ impl ClaimedArenaSlices {
     }
 
     #[inline(always)]
-    fn range(&self) -> crate::core_types::SliceRange {
+    fn range(&self) -> crate::types::SliceRange {
         self.allocation.range()
     }
 
@@ -238,7 +226,7 @@ impl ClaimedArenaSlices {
     }
 
     #[inline(always)]
-    fn publish(self) -> crate::core_types::ArenaAllocation {
+    fn publish(self) -> crate::types::ArenaAllocation {
         let claim = core::mem::ManuallyDrop::new(self);
         claim.allocation
     }
@@ -260,7 +248,7 @@ struct PendingFreshPage {
     start: core::ptr::NonNull<u8>,
     alloc_size: usize,
     memid: MemId,
-    heap_page_bit: Option<(core::ptr::NonNull<mi_arena_pages_t>, SliceIndex)>,
+    heap_page_bit: Option<(core::ptr::NonNull<ArenaPages>, usize)>,
     separate_page_meta: Option<PagePtr>,
 }
 
@@ -302,8 +290,8 @@ impl PendingFreshPage {
     /// pending allocation must exclusively own its currently clear page bit.
     unsafe fn install_heap_page_bit(
         &mut self,
-        arena_pages: *mut mi_arena_pages_t,
-        index: SliceIndex,
+        arena_pages: *mut ArenaPages,
+        index: usize,
     ) -> bool {
         let Some(arena_pages) = core::ptr::NonNull::new(arena_pages) else {
             return false;
@@ -311,7 +299,7 @@ impl PendingFreshPage {
         // SAFETY: the caller provides a live heap arena-pages bitmap and the
         // allocation's checked arena slice index. A true result proves this
         // transaction changed the bit from clear to set.
-        if !unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }.set_bit(index.get()) {
+        if !unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }.set_bit(index) {
             crate::internal::mi_assert_internal!(false);
             return false;
         }
@@ -352,13 +340,13 @@ impl PendingFreshPage {
     unsafe fn rollback(&mut self) {
         if let Some((arena_pages, index)) = self.heap_page_bit {
             // SAFETY: the transaction installed and still owns this exact bit.
-            unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }.clear_bit(index.get());
+            unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }.clear_bit(index);
         }
         if let Some(page) = self.separate_page_meta {
             // SAFETY: the pending allocation exclusively initialized this
             // arena-owned metadata slot, which outlives the transaction.
             unsafe {
-                crate::pal::memset_fast(page.as_ptr().cast::<u8>(), 0, size_of::<mi_page_t>())
+                crate::pal::memset_fast(page.as_ptr().cast::<u8>(), 0, size_of::<Page>())
             };
         }
         // SAFETY: the transaction still owns this allocation and its memid.
@@ -381,11 +369,11 @@ struct RegisteredFreshPage {
 
 impl RegisteredFreshPage {
     #[inline(always)]
-    fn publish(self) -> crate::core_types::Page<crate::core_types::Uninit> {
+    fn publish(self) -> crate::types::PageHandle<crate::types::Uninit> {
         let registered = core::mem::ManuallyDrop::new(self);
         // SAFETY: registration publishes fully prepared page metadata, while
         // this consuming boundary retains exclusive initialization ownership.
-        unsafe { crate::allocator::raw_bridge::assume_uninit_page(registered.page) }
+        unsafe { crate::types::PageHandle::<crate::types::Uninit>::new_unchecked(registered.page) }
     }
 }
 
@@ -407,10 +395,10 @@ impl Drop for RegisteredFreshPage {
 /// and the callback must not unwind.
 unsafe fn mi_arena_try_alloc_at(
     arena: ArenaPtr,
-    slice_count: crate::core_types::SliceCount,
+    slice_count: crate::types::SliceCount,
     commit: bool,
-    tseq: crate::core_types::ThreadSeq,
-) -> Option<(NonNull<c_void>, crate::core_types::ArenaAllocation)> {
+    tseq: usize,
+) -> Option<(NonNull<c_void>, crate::types::ArenaAllocation)> {
     let arena_ptr = arena;
     let arena = arena.as_ptr();
     // SAFETY: arena allocation excludes concurrent teardown and keeps the
@@ -421,7 +409,7 @@ unsafe fn mi_arena_try_alloc_at(
     let slice_index = range.start_usize();
 
     let p = unsafe {
-        mi_arena_slice_start(arena_ptr, crate::core_types::SliceIndex::new(slice_index))
+        mi_arena_slice_start(arena_ptr, slice_index)
             .as_ptr()
             .cast::<c_void>()
     };
@@ -473,8 +461,8 @@ unsafe fn mi_arena_try_alloc_at(
 
     if commit {
         if already_committed < slice_count {
-            let commit_run = |run_start: usize, run_len: usize| -> Option<crate::core_types::InitiallyZero> {
-                let Ok(sub_range) = crate::core_types::SliceRange::new(
+            let commit_run = |run_start: usize, run_len: usize| -> Option<crate::types::InitiallyZero> {
+                let Ok(sub_range) = crate::types::SliceRange::new(
                     run_start,
                     run_len,
                     unsafe { arena_ptr.slice_count() },
@@ -486,7 +474,7 @@ unsafe fn mi_arena_try_alloc_at(
                     mi_arena_commit(
                         arena_ptr,
                         sub_range,
-                        crate::core_types::CommittedBytes::new(mi_size_of_slices(run_len)),
+                        crate::types::CommittedBytes::new(mi_size_of_slices(run_len)),
                         crate::allocator::arena::mi_committed_bytes_of_slices(run_len),
                     )
                 }?;
@@ -590,9 +578,9 @@ unsafe fn mi_arena_try_alloc_at(
 }
 
 fn mi_arena_start_idx(
-    hseq: crate::core_types::HeapSeq,
+    hseq: usize,
     hcount: usize,
-    tseq: crate::core_types::ThreadSeq,
+    tseq: usize,
     arena_cycle: ArenaIndex,
 ) -> ArenaIndex {
     let arena_cycle = arena_cycle.get() as usize;
@@ -600,20 +588,20 @@ fn mi_arena_start_idx(
         // SAFETY: zero is in the arena-index domain.
         return unsafe { ArenaIndex::new_unchecked(0) };
     }
-    if hseq.get() == 0 || hcount <= 1 {
+    if hseq == 0 || hcount <= 1 {
         // SAFETY: modulo by the nonzero bounded arena cycle produces an index
         // below `arena_cycle`, which is already an ArenaIndex value.
-        return unsafe { ArenaIndex::new_unchecked((tseq.get() % arena_cycle) as u16) };
+        return unsafe { ArenaIndex::new_unchecked((tseq % arena_cycle) as u16) };
     }
 
     let frac = (arena_cycle * 256) / hcount;
     let start = if frac == 0 {
-        hseq.get() % arena_cycle
+        hseq % arena_cycle
     } else {
-        let hspot = hseq.get() % hcount;
+        let hspot = hseq % hcount;
         let mut start = (frac * hspot) / 256;
         if frac >= 512 {
-            start += tseq.get() % (frac / 256);
+            start += tseq % (frac / 256);
         }
         start
     };
@@ -629,9 +617,9 @@ fn mi_arena_start_idx(
 /// protocol bitmap updates are permitted.
 unsafe fn mi_arena_is_suitable_ex(
     arena: ArenaPtr,
-    match_numa: crate::core_types::MatchNuma,
-    numa_node: crate::core_types::NumaNode,
-    allow_pinned: crate::core_types::AllowPinned,
+    match_numa: crate::types::MatchNuma,
+    numa_node: crate::types::NumaNode,
+    allow_pinned: crate::types::AllowPinned,
 ) -> bool {
     let arena_raw = arena.as_ptr();
     // SAFETY: the function contract keeps the registered arena prefix and its
@@ -656,13 +644,12 @@ unsafe fn mi_arena_is_suitable_ex(
 /// `visit` runs synchronously, must not retain an `ArenaPtr` or mutate registry
 /// structure, and must not unwind after publishing allocator state.
 unsafe fn mi_forall_arenas<F>(
-    heap: BorrowedHeap,
-    tseq: crate::core_types::ThreadSeq,
+    heap_ptr: HeapPtr,
+    tseq: usize,
     mut visit: F,
 ) where
     F: FnMut(ArenaPtr) -> bool,
 {
-    let heap_ptr = heap.ptr();
     // SAFETY: the function contract keeps the live initialized heap and its
     // stable subprocess field readable for the traversal snapshot.
     let Some(subproc) = (unsafe { heap_ptr.subproc() }) else {
@@ -675,7 +662,7 @@ unsafe fn mi_forall_arenas<F>(
         let heap_raw = heap_ptr.as_ptr();
         let subproc_raw = subproc.as_ptr();
         (
-            crate::core_types::HeapSeq::new((*heap_raw).heap_seq),
+            (*heap_raw).heap_seq,
             (*subproc_raw).heap_count.load(Ordering::Relaxed),
         )
     };
@@ -704,9 +691,7 @@ unsafe fn mi_forall_arenas<F>(
         };
         // SAFETY: `arena_idx` is below the relaxed count snapshot; the live
         // registry cell is loaded with acquire ordering to observe publication.
-        let Some(arena) =
-            ArenaPtr::new(unsafe { mi_arena_from_index_typed(subproc, arena_idx) })
-        else {
+        let Some(arena) = ArenaPtr::new(unsafe { (*subproc.as_ptr()).arena_at(arena_idx) }) else {
             continue;
         };
         if !visit(arena) {
@@ -724,10 +709,10 @@ unsafe fn mi_forall_arenas<F>(
 /// their publication protocols. `visit` runs synchronously, must not retain an `ArenaPtr` or mutate
 /// registry structure, and must not unwind after publishing allocator state.
 unsafe fn mi_forall_suitable_arenas<F>(
-    heap: BorrowedHeap,
-    tseq: crate::core_types::ThreadSeq,
+    heap: HeapPtr,
+    tseq: usize,
     match_numa: bool,
-    numa_node: crate::core_types::NumaNode,
+    numa_node: crate::types::NumaNode,
     allow_large: bool,
     mut visit: F,
 ) where
@@ -739,9 +724,9 @@ unsafe fn mi_forall_suitable_arenas<F>(
         let suitable = unsafe {
             mi_arena_is_suitable_ex(
                 arena,
-                crate::core_types::MatchNuma::new(match_numa),
+                crate::types::MatchNuma::new(match_numa),
                 numa_node,
-                crate::core_types::AllowPinned::new(allow_large),
+                crate::types::AllowPinned::new(allow_large),
             )
         };
         !suitable || visit(arena)
@@ -760,14 +745,14 @@ unsafe fn mi_forall_suitable_arenas<F>(
 /// through their allocator protocols. When `commit` is true, any stored commit callback and opaque
 /// argument must remain valid for synchronous invocation and the callback must not unwind.
 unsafe fn mi_arenas_try_find_free(
-    heap: BorrowedHeap,
-    slice_count: crate::core_types::SliceCount,
-    alignment: crate::core_types::Alignment,
+    heap: HeapPtr,
+    slice_count: crate::types::SliceCount,
+    alignment: crate::types::Alignment,
     commit: bool,
     allow_large: bool,
-    tseq: crate::core_types::ThreadSeq,
-    numa_node: crate::core_types::NumaNode,
-) -> Option<(NonNull<c_void>, crate::core_types::ArenaAllocation)> {
+    tseq: usize,
+    numa_node: crate::types::NumaNode,
+) -> Option<(NonNull<c_void>, crate::types::ArenaAllocation)> {
     crate::internal::mi_assert!(alignment.get() <= MI_ARENA_SLICE_ALIGN);
     if alignment.get() > MI_ARENA_SLICE_ALIGN {
         return None;
@@ -833,14 +818,14 @@ unsafe fn mi_arenas_try_find_free(
 /// When `commit` is true, any stored commit callback and opaque argument must remain valid for
 /// synchronous invocation and the callback must not unwind.
 unsafe fn mi_arenas_try_alloc(
-    heap: BorrowedHeap,
-    slice_count: crate::core_types::SliceCount,
-    alignment: crate::core_types::Alignment,
+    heap: HeapPtr,
+    slice_count: crate::types::SliceCount,
+    alignment: crate::types::Alignment,
     commit: bool,
     allow_large: bool,
-    tseq: crate::core_types::ThreadSeq,
-    numa_node: crate::core_types::NumaNode,
-) -> Option<(NonNull<c_void>, crate::core_types::ArenaAllocation)> {
+    tseq: usize,
+    numa_node: crate::types::NumaNode,
+) -> Option<(NonNull<c_void>, crate::types::ArenaAllocation)> {
     crate::internal::mi_assert!(alignment.get() <= MI_ARENA_SLICE_ALIGN);
     if (slice_count.get() as usize).saturating_mul(MI_ARENA_SLICE_SIZE) > MI_ARENA_MAX_SIZE {
         return None;
@@ -868,7 +853,7 @@ unsafe fn mi_arenas_try_alloc(
         return None;
     }
 
-    let Some(subproc) = (unsafe { heap.ptr().subproc() }) else {
+    let Some(subproc) = (unsafe { heap.subproc() }) else {
         crate::internal::mi_assert_internal!(false);
         return None;
     };
@@ -886,10 +871,10 @@ unsafe fn mi_arenas_try_alloc(
             let _ = unsafe {
                 mi_arena_reserve(
                     subproc,
-                    crate::core_types::ReservedBytes::new(mi_size_of_slices(
+                    crate::types::ReservedBytes::new(mi_size_of_slices(
                         slice_count.get() as usize
                     )),
-                    crate::core_types::NumaNode::any(),
+                    crate::types::NumaNode::any(),
                     allow_large,
                 )
             };
@@ -913,9 +898,9 @@ unsafe fn mi_arenas_try_alloc(
 
 #[inline(always)]
 fn mi_arena_slice_count_for_request(
-    size: crate::core_types::RequestedSize,
-) -> Option<crate::core_types::SliceCount> {
-    crate::core_types::SliceCount::from_usize(mi_slice_count_of_size(size.get()))
+    size: crate::types::RequestedSize,
+) -> Option<crate::types::SliceCount> {
+    crate::types::SliceCount::from_usize(mi_slice_count_of_size(size.get()))
 }
 
 /// # Safety
@@ -927,7 +912,7 @@ fn mi_arena_slice_count_for_request(
 /// arena claims and growth may proceed through their atomic protocols.
 #[inline(never)]
 pub(crate) unsafe fn _mi_arenas_alloc_aligned(
-    heap: *mut mi_heap_t,
+    heap: *mut HeapMeta,
     size: usize,
     alignment: usize,
     commit: bool,
@@ -935,15 +920,15 @@ pub(crate) unsafe fn _mi_arenas_alloc_aligned(
 ) -> Option<OsAllocation> {
     crate::internal::mi_assert_internal!(size > 0);
 
-    if let Ok(layout) = crate::core_types::LayoutRequest::aligned_at(
+    if let Ok(layout) = crate::types::LayoutRequest::aligned_at(
         size,
         alignment,
-        crate::core_types::AlignmentOffset::new(0),
-        crate::core_types::Zeroed::No,
+        0,
+        crate::types::Zeroed::No,
     ) {
         let req_size = layout.requested();
         let req_align = layout.alignment();
-        let req_align_raw = req_align.map_or(0, crate::core_types::Alignment::get);
+        let req_align_raw = req_align.map_or(0, crate::types::Alignment::get);
         if !option_is_enabled(OptionId::DisallowArenaAlloc)
             && req_size.get() >= MI_ARENA_MIN_OBJ_SIZE
             && req_size.get() <= mi_arena_max_object_size()
@@ -952,10 +937,7 @@ pub(crate) unsafe fn _mi_arenas_alloc_aligned(
                 (mi_arena_slice_count_for_request(req_size), HeapPtr::new(heap))
         {
             let arena_alignment = req_align
-                .unwrap_or_else(|| unsafe { crate::core_types::Alignment::new_unchecked(1) });
-            // SAFETY: the function contract keeps this non-null borrowed heap initialized with a
-            // stable subprocess association for the synchronous allocation attempt.
-            let heap = unsafe { BorrowedHeap::new_unchecked(heap) };
+                .unwrap_or_else(|| unsafe { crate::types::Alignment::new_unchecked(1) });
             // SAFETY: the function contract keeps the heap association, registry, and
             // visited arena backing live while the allocation result is produced.
             if let Some((p, allocation)) = unsafe {
@@ -965,8 +947,8 @@ pub(crate) unsafe fn _mi_arenas_alloc_aligned(
                     arena_alignment,
                     commit,
                     allow_large,
-                    crate::core_types::ThreadSeq::new(0),
-                    crate::core_types::NumaNode::new(-1),
+                    0,
+                    crate::types::NumaNode::new(-1),
                 )
             } {
                 return Some(OsAllocation {
@@ -1011,51 +993,47 @@ pub(crate) unsafe fn _mi_arenas_alloc_aligned(
 /// non-unwinding. A successful return is the sole ownership capability for the
 /// claimed page; `None` retains no claim.
 unsafe fn mi_arenas_page_try_find_abandoned(
-    theap: *mut mi_theap_t,
-    slice_count: crate::core_types::SliceCount,
-    block_size: crate::core_types::BlockSize,
-) -> Option<crate::core_types::OwnedAbandonedPage> {
+    theap: *mut ThreadHeap,
+    slice_count: crate::types::SliceCount,
+    block_size: crate::types::BlockSize,
+) -> Option<crate::types::OwnedAbandonedPage> {
     // SAFETY: the raw contract keeps the current thread heap and its associated
     // borrowed heap live for this synchronous arena search.
     let heap = unsafe { _mi_theap_heap(theap) };
     // SAFETY: the caller keeps the thread heap's initialized TLD association
     // live and stable while its thread sequence is read.
-    let tseq = crate::core_types::ThreadSeq::new(unsafe { (*(*theap).tld).thread_seq });
+    let tseq = unsafe { (*(*theap).tld_local()).thread_seq };
     let slice_count_usize = slice_count.get() as usize;
 
     let bin = mi_bin_from_block_size(block_size);
     crate::internal::mi_assert_internal!(bin.as_usize() < MI_BIN_COUNT);
     // SAFETY: the live heap prefix contains this bin's initialized atomic
     // abandoned count; concurrent updates use the same atomic protocol.
-    if unsafe { mi_heap_abandoned_count(heap, bin).load_relaxed() } == 0 {
+    if unsafe { (*heap).abandoned_count_cell(bin).load(core::sync::atomic::Ordering::Relaxed) } == 0 {
         return None;
     }
 
-    let any_numa = crate::core_types::NumaNode::any();
+    let any_numa = crate::types::NumaNode::any();
     let mut result = None;
     let Some(heap_ptr) = HeapPtr::new(heap) else {
         crate::internal::mi_assert_internal!(false);
         return None;
     };
-    // SAFETY: the raw contract keeps this heap live for the synchronous arena
-    // enumeration and establishes its stable borrowed-heap association.
-    let borrowed_heap = unsafe { BorrowedHeap::new_unchecked(heap_ptr) };
     let mut visit_arena = |arena: ArenaPtr| {
         // SAFETY: the visitor keeps the registered arena and borrowed
         // heap stable while loading this arena's published page table.
-        let arena_pages = unsafe { mi_heap_arena_pages(borrowed_heap, arena) };
+        let arena_pages = unsafe { mi_heap_arena_pages(heap_ptr, arena) };
         if arena_pages.is_null() {
             return true;
         }
         // SAFETY: the non-null published table contains the initialized
         // abandoned bitmap for the checked block-size bin.
         let bitmap = unsafe { Bitmap::from_raw((*arena_pages).pages_abandoned[bin.as_usize()]) };
-        let Some(raw_slice_index) = bitmap.try_find_and_claim(tseq.get(), |idx| unsafe {
-            mi_arena_try_claim_abandoned_at(SliceIndex::new(idx), arena.as_ptr())
+        let Some(slice_index) = bitmap.try_find_and_claim(tseq, |idx| unsafe {
+            mi_arena_try_claim_abandoned_at(idx, arena.as_ptr())
         }) else {
             return true;
         };
-        let slice_index = SliceIndex::new(raw_slice_index);
         // SAFETY: the live bitmap's atomic claim transfers ownership of
         // one matching abandoned page; this epoch projects and records it.
         let owned_page = unsafe {
@@ -1064,14 +1042,16 @@ unsafe fn mi_arenas_page_try_find_abandoned(
             crate::internal::mi_assert_internal!(mi_page_is_owned(page_raw));
             crate::internal::mi_assert_internal!(mi_page_is_abandoned(page_raw));
             crate::internal::mi_assert_internal!(mi_heap_has_page(
-                BorrowedHeap::new_unchecked(HeapPtr::new_unchecked(heap)),
+                heap_ptr,
                 arena,
                 page,
             ));
-            mi_heap_abandoned_count(heap, bin).fetch_sub_relaxed(1);
+            (*heap)
+                .abandoned_count_cell(bin)
+                .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
             (*theap).stats.pages_reclaim_on_alloc.increase(1);
             (*theap).stats.pages_abandoned.decrease(1);
-            crate::allocator::raw_bridge::assume_owned_abandoned_page(page)
+            crate::types::OwnedAbandonedPage::new_unchecked(page)
         };
         let page_raw = owned_page.page().as_ptr();
         // SAFETY: the owned claim keeps this abandoned page's local and
@@ -1082,7 +1062,7 @@ unsafe fn mi_arenas_page_try_find_abandoned(
         // range's free bitmap live for the assertion-only check.
         crate::internal::mi_assert_internal!(unsafe {
             BinnedBitmap::from_raw((*arena_raw).slices_free)
-                .all_clear(slice_index.get(), slice_count_usize)
+                .all_clear(slice_index, slice_count_usize)
         });
         // SAFETY: claimed ownership stabilizes the initialized page
         // commitment field for this assertion-only snapshot.
@@ -1093,14 +1073,14 @@ unsafe fn mi_arenas_page_try_find_abandoned(
                 // committed-bitmap range during the claim.
                 || unsafe {
                     Bitmap::from_raw((*arena_raw).slices_committed)
-                        .all_set(slice_index.get(), slice_count_usize)
+                        .all_set(slice_index, slice_count_usize)
                 }
         );
         // SAFETY: the live arena membership covers this exact dirty
         // bitmap range during the claim.
         crate::internal::mi_assert_internal!(unsafe {
             Bitmap::from_raw((*arena_raw).slices_dirty)
-                .all_set(slice_index.get(), slice_count_usize)
+                .all_set(slice_index, slice_count_usize)
         });
         // SAFETY: the owned abandoned page preserves geometry and
         // backing through these assertion-only metadata reads.
@@ -1124,7 +1104,7 @@ unsafe fn mi_arenas_page_try_find_abandoned(
     // page's atomic owner claim into `result` before traversal stops.
     unsafe {
         mi_forall_suitable_arenas(
-            borrowed_heap,
+            heap_ptr,
             tseq,
             true,
             any_numa,
@@ -1144,12 +1124,12 @@ unsafe fn mi_arenas_page_try_find_abandoned(
 /// `slice_count` must describe a nonzero page allocation, and `block_alignment` must be zero or a
 /// valid allocator alignment; its value alone determines arena versus OS-aligned policy.
 unsafe fn mi_arenas_page_alloc_fresh_area(
-    theap: *mut mi_theap_t,
-    slice_count: crate::core_types::SliceCount,
-    block_alignment: Option<crate::core_types::Alignment>,
+    theap: *mut ThreadHeap,
+    slice_count: crate::types::SliceCount,
+    block_alignment: Option<crate::types::Alignment>,
     commit: bool,
 ) -> Option<PendingFreshPage> {
-    let block_alignment = block_alignment.map_or(0, crate::core_types::Alignment::get);
+    let block_alignment = block_alignment.map_or(0, crate::types::Alignment::get);
     let os_align = block_alignment > MI_PAGE_MAX_OVERALLOC_ALIGN;
     let allow_large = true;
     let page_alignment = MI_ARENA_SLICE_ALIGN;
@@ -1158,9 +1138,9 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
     let heap = unsafe { _mi_theap_heap(theap) };
     // SAFETY: the caller keeps the current thread heap's initialized TLD
     // association live and stable throughout the allocation attempt.
-    let tld = unsafe { (*theap).tld };
+    let tld = unsafe { (*theap).tld_local() };
     // SAFETY: the live TLD keeps its initialized NUMA policy readable.
-    let numa_node = crate::core_types::NumaNode::new(unsafe { (*tld).numa_node });
+    let numa_node = crate::types::NumaNode::new(unsafe { (*tld).numa_node });
 
     let slice_count_usize = slice_count.get() as usize;
     let alloc_size = mi_size_of_slices(slice_count_usize);
@@ -1173,17 +1153,14 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
             return None;
         };
         // SAFETY: the fixed arena page alignment is nonzero and power-of-two.
-        let page_alignment = unsafe { crate::core_types::Alignment::new_unchecked(page_alignment) };
-        // SAFETY: the function contract keeps this non-null heap locally owned, initialized, and
-        // live for the synchronous arena attempt.
-        let heap_borrowed = unsafe { BorrowedHeap::new_unchecked(heap_ptr) };
+        let page_alignment = unsafe { crate::types::Alignment::new_unchecked(page_alignment) };
         // SAFETY: the live initialized TLD remains stable under current-thread ownership.
-        let thread_seq = crate::core_types::ThreadSeq::new(unsafe { (*tld).thread_seq });
+        let thread_seq = unsafe { (*tld).thread_seq };
         // SAFETY: the fresh-page contract keeps the heap/TLD association, arena registry, and
         // backing live while the owned allocation result is produced.
         let arena_allocation = unsafe {
             mi_arenas_try_alloc(
-                heap_borrowed,
+                heap_ptr,
                 slice_count,
                 page_alignment,
                 commit,
@@ -1203,10 +1180,10 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
             // SAFETY: the owned arena allocation preserves its registered arena
             // identity and exact range; the live heap table is ensured before
             // the page start bit becomes visible.
-            let arena_pages = unsafe { mi_heap_ensure_arena_pages_from_raw(heap, arena.as_ptr()) };
+            let arena_pages = unsafe { mi_heap_ensure_arena_pages(heap_ptr, arena) };
             // SAFETY: the ensured bitmap belongs to this live heap and exact
             // arena; the pending allocation owns its clear range start bit.
-            if unsafe { pending.install_heap_page_bit(arena_pages, range.start()) } {
+            if unsafe { pending.install_heap_page_bit(arena_pages, range.start_usize()) } {
                 if crate::pal::HAS_TRANSPARENT_HUGE_PAGES {
                     // SAFETY: the live TLD names the subprocess whose arena served the page.
                     unsafe {
@@ -1266,7 +1243,7 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
     Some(pending)
 }
 
-unsafe fn mi_page_block_start(block_size: crate::core_types::BlockSize, os_align: bool) -> usize {
+unsafe fn mi_page_block_start(block_size: crate::types::BlockSize, os_align: bool) -> usize {
     let block_size = block_size.get();
     if os_align {
         return MI_PAGE_ALIGN;
@@ -1307,14 +1284,14 @@ unsafe fn mi_page_block_start(block_size: crate::core_types::BlockSize, os_align
 /// live and stable through rollback or publication. Synchronous callbacks must
 /// not unwind; teardown and non-protocol metadata mutation must not race.
 unsafe fn mi_arenas_page_alloc_fresh(
-    theap: *mut mi_theap_t,
-    slice_count: crate::core_types::SliceCount,
-    block_size: crate::core_types::BlockSize,
-    block_alignment: Option<crate::core_types::Alignment>,
+    theap: *mut ThreadHeap,
+    slice_count: crate::types::SliceCount,
+    block_size: crate::types::BlockSize,
+    block_alignment: Option<crate::types::Alignment>,
     commit: bool,
-) -> Option<crate::core_types::Page<crate::core_types::Uninit>> {
+) -> Option<crate::types::PageHandle<crate::types::Uninit>> {
     let block_size_raw = block_size.get();
-    let block_alignment_raw = block_alignment.map_or(0, crate::core_types::Alignment::get);
+    let block_alignment_raw = block_alignment.map_or(0, crate::types::Alignment::get);
     let os_align = block_alignment_raw > MI_PAGE_MAX_OVERALLOC_ALIGN;
     let slice_count_usize = slice_count.get() as usize;
     let alloc_size = mi_size_of_slices(slice_count_usize);
@@ -1326,7 +1303,7 @@ unsafe fn mi_arenas_page_alloc_fresh(
     let mut memid = pending.memid();
 
     let page_noguard_size = alloc_size;
-    let mut page = ptr::null_mut::<mi_page_t>();
+    let mut page = ptr::null_mut::<Page>();
     let mut page_meta_is_separate = false;
     let mut block_start = 0usize;
 
@@ -1356,11 +1333,11 @@ unsafe fn mi_arenas_page_alloc_fresh(
             }
             // SAFETY: this transaction exclusively owns the aligned live
             // separate metadata slot and may initialize its full extent.
-            unsafe { crate::pal::memset_fast(page.cast::<u8>(), 0, size_of::<mi_page_t>()) };
+            unsafe { crate::pal::memset_fast(page.cast::<u8>(), 0, size_of::<Page>()) };
         }
     }
     if page.is_null() {
-        page = slice_start.cast::<mi_page_t>();
+        page = slice_start.cast::<Page>();
         // SAFETY: allocator OS page configuration is initialized and stable here.
         block_start = unsafe { mi_page_block_start(block_size, os_align) };
     }
@@ -1371,14 +1348,14 @@ unsafe fn mi_arenas_page_alloc_fresh(
         unsafe { pending.set_separate_page_meta(PagePtr::new_unchecked(page)) };
     }
 
-    let mut commit_size = crate::core_types::CommittedBytes::new(0);
+    let mut commit_size = crate::types::CommittedBytes::new(0);
     if !memid.initially_committed() {
         let mut commit_size_raw =
             _mi_align_up(block_start + block_size_raw, MI_PAGE_MIN_COMMIT_SIZE);
         if commit_size_raw > page_noguard_size {
             commit_size_raw = page_noguard_size;
         }
-        commit_size = crate::core_types::CommittedBytes::new(commit_size_raw);
+        commit_size = crate::types::CommittedBytes::new(commit_size_raw);
         // SAFETY: an uncommitted pending backing necessarily carries its exact
         // arena/range MemId; the backing and callback remain live for this synchronous commit.
         let Some(a) = memid.as_arena() else {
@@ -1390,14 +1367,14 @@ unsafe fn mi_arenas_page_alloc_fresh(
                 a.arena(),
                 a.range(),
                 commit_size,
-                crate::core_types::CommittedBytes::new(0),
+                crate::types::CommittedBytes::new(0),
             )
         }?;
     }
     if !memid.initially_zero() && !page_meta_is_separate {
         // SAFETY: colocated page metadata lies within this transaction's live
         // writable backing and must be initialized before field publication.
-        unsafe { crate::pal::memset_fast(page.cast::<u8>(), 0, size_of::<mi_page_t>()) };
+        unsafe { crate::pal::memset_fast(page.cast::<u8>(), 0, size_of::<Page>()) };
     }
 
     if memid.initially_committed() {
@@ -1430,7 +1407,7 @@ unsafe fn mi_arenas_page_alloc_fresh(
         if block_start > 0 {
             // SAFETY: this transaction exclusively owns the live page metadata
             // extent and may restore it after the zero-state diagnostic fails.
-            unsafe { crate::pal::memset_fast(page.cast::<u8>(), 0, size_of::<mi_page_t>()) };
+            unsafe { crate::pal::memset_fast(page.cast::<u8>(), 0, size_of::<Page>()) };
         }
     }
     let reserved = if os_align {
@@ -1444,11 +1421,8 @@ unsafe fn mi_arenas_page_alloc_fresh(
     // location. The checked layout values initialize its coupled reserved,
     // start, block-size, commit, MemId, and zero-state fields before registration.
     unsafe {
-        crate::allocator::page::mi_page_set_reserved_count(
-            page,
-            crate::core_types::ReservedBlockCount::new(reserved as u16),
-        );
-        (*page).page_start = slice_start.add(block_start);
+        (*page).set_reserved_count(crate::types::ReservedBlockCount::new(reserved as u16));
+        (*page).start = slice_start.add(block_start);
         (*page).block_size = block_size_raw;
         crate::allocator::page::mi_page_set_slice_committed(
             page,
@@ -1473,12 +1447,13 @@ unsafe fn mi_arenas_page_alloc_fresh(
     crate::internal::mi_assert_internal!(unsafe { mi_page_slice_start(page) } == slice_start);
 
     unsafe {
-        (*page).xthread_free = crate::core_types::ThreadFreeWord::from_parts(
-            None,
-            crate::core_types::ThreadFreeOwner::Unowned,
-        )
-        .raw()
-    };
+        page_ptr.thread_free_cell().store_relaxed(
+            crate::types::ThreadFreeWord::from_parts(
+                None,
+                crate::types::ThreadFreeOwner::Unowned,
+            ),
+        );
+    }
     let claimed = unsafe { page_ptr.thread_free_cell().claim_acq_rel() };
     crate::internal::mi_assert_internal!(claimed);
     // Keep memid diagnostics and page metadata synchronized before the pending
@@ -1522,8 +1497,8 @@ unsafe fn mi_arenas_page_alloc_fresh(
 
 #[must_use = "the page-state capability must be consumed by the page allocator"]
 pub(crate) enum ArenaPageAllocation {
-    Claimed(crate::core_types::OwnedAbandonedPage),
-    Active(crate::core_types::ActivePage),
+    Claimed(crate::types::OwnedAbandonedPage),
+    Active(crate::types::ActivePage),
 }
 
 impl ArenaPageAllocation {
@@ -1546,9 +1521,9 @@ impl ArenaPageAllocation {
 /// initialized MemId and geometry, page map, heap/TLD association, and allocator
 /// teardown state must remain stable through initialization or cleanup.
 unsafe fn mi_arenas_page_finish_fresh(
-    owner: crate::core_types::ThreadHeapLocal,
-    page: crate::core_types::Page<crate::core_types::Uninit>,
-) -> Option<crate::core_types::ActivePage> {
+    owner: crate::types::ThreadHeapLocal,
+    page: crate::types::PageHandle<crate::types::Uninit>,
+) -> Option<crate::types::ActivePage> {
     // SAFETY: the caller proves `owner` is the live current-thread owner and
     // `page` is its registered uninitialized-page capability.
     match unsafe { crate::allocator::page::mi_page_init_typed(owner, page) } {
@@ -1581,9 +1556,9 @@ unsafe fn mi_arenas_page_finish_fresh(
 /// synchronously must not unwind. Teardown and non-protocol relinking must not
 /// race, while abandoned claims and remote frees may use their atomic protocols.
 unsafe fn mi_arenas_page_regular_alloc(
-    owner: crate::core_types::ThreadHeapLocal,
-    slice_count: crate::core_types::SliceCount,
-    block_size: crate::core_types::BlockSize,
+    owner: crate::types::ThreadHeapLocal,
+    slice_count: crate::types::SliceCount,
+    block_size: crate::types::BlockSize,
 ) -> Option<ArenaPageAllocation> {
     let theap = owner.ptr().as_ptr();
     // SAFETY: the regular-allocation contract supplies the live thread heap,
@@ -1625,19 +1600,19 @@ unsafe fn mi_arenas_page_regular_alloc(
 /// teardown must not race.
 #[inline(never)]
 unsafe fn mi_arenas_page_singleton_alloc(
-    owner: crate::core_types::ThreadHeapLocal,
-    block_size: crate::core_types::BlockSize,
-    block_alignment: Option<crate::core_types::Alignment>,
+    owner: crate::types::ThreadHeapLocal,
+    block_size: crate::types::BlockSize,
+    block_alignment: Option<crate::types::Alignment>,
 ) -> Option<ArenaPageAllocation> {
     let theap = owner.ptr().as_ptr();
     let block_size_raw = block_size.get();
-    let block_alignment_raw = block_alignment.map_or(0, crate::core_types::Alignment::get);
+    let block_alignment_raw = block_alignment.map_or(0, crate::types::Alignment::get);
     let os_align = block_alignment_raw > MI_PAGE_MAX_OVERALLOC_ALIGN;
     // SAFETY: allocator OS page configuration is initialized and stable during singleton layout.
     let info_size = unsafe { mi_page_block_start(block_size, os_align) };
     let full_size = info_size.checked_add(block_size_raw)?;
     let slice_count = mi_slice_count_of_size(full_size);
-    let slice_count = crate::core_types::SliceCount::from_usize(slice_count)?;
+    let slice_count = crate::types::SliceCount::from_usize(slice_count)?;
     // SAFETY: the singleton-allocation contract keeps the current thread heap,
     // backing transaction, page map, and callbacks live for this derived slice
     // count and caller-validated optional alignment.
@@ -1647,9 +1622,7 @@ unsafe fn mi_arenas_page_singleton_alloc(
     let page = page_uninit.ptr().as_ptr();
     // SAFETY: the registered uninitialized singleton keeps its reserved-count
     // metadata live and readable until consuming initialization or cleanup.
-    crate::internal::mi_assert_internal!(unsafe {
-        crate::allocator::page::mi_page_reserved_count(page).get() == 1
-    });
+    crate::internal::mi_assert_internal!(unsafe { (*page).reserved_count().get() == 1 });
     // SAFETY: the singleton-allocation contract keeps the current thread heap
     // and returned registered page stable through consuming init-or-cleanup.
     unsafe { mi_arenas_page_finish_fresh(owner, page_uninit) }.map(ArenaPageAllocation::Active)
@@ -1663,12 +1636,12 @@ unsafe fn mi_arenas_page_singleton_alloc(
 /// teardown or non-protocol relinking must not race.
 #[inline(never)]
 pub(crate) unsafe fn _mi_arenas_page_alloc(
-    owner: crate::core_types::ThreadHeapLocal,
-    block_size: crate::core_types::BlockSize,
-    block_alignment: Option<crate::core_types::Alignment>,
+    owner: crate::types::ThreadHeapLocal,
+    block_size: crate::types::BlockSize,
+    block_alignment: Option<crate::types::Alignment>,
 ) -> Option<ArenaPageAllocation> {
     let block_size_raw = block_size.get();
-    let block_alignment_raw = block_alignment.map_or(0, crate::core_types::Alignment::get);
+    let block_alignment_raw = block_alignment.map_or(0, crate::types::Alignment::get);
     let allocation = if block_alignment_raw > MI_PAGE_MAX_OVERALLOC_ALIGN {
         crate::internal::mi_assert_internal!(block_alignment_raw.is_power_of_two());
         // SAFETY: the outer contract keeps the thread heap, registry/backing,
@@ -1716,43 +1689,6 @@ pub(crate) unsafe fn _mi_arenas_page_alloc(
 }
 
 /// # Safety
-/// `page` must be a non-null registered, detached, abandoned, all-free page
-/// retaining its claimed thread-free owner bit and empty queue links. Its MemId,
-/// page-map registration, arena table/start bit, metadata, and backing must remain
-/// live and stable through release. If non-null, `current_theapx` must be the
-/// live current-thread stats owner for this page; otherwise its owning heap's
-/// atomic stats must remain live. Protocol remote-head publication is permitted,
-/// but relink, claim, non-protocol metadata mutation, and teardown are excluded.
-pub(crate) unsafe fn _mi_arenas_page_free(
-    page: *mut mi_page_t,
-    current_theapx: *mut mi_theap_t,
-) {
-    // SAFETY: the raw contract supplies non-null live page metadata for the
-    // complete synchronous free transaction.
-    let page_ptr = unsafe { PagePtr::new_unchecked(page) };
-    // SAFETY: the raw contract establishes abandoned state for this registered
-    // page while its thread-free ownership claim remains held.
-    let abandoned = unsafe { crate::allocator::raw_bridge::assume_abandoned_page(page_ptr) };
-    // SAFETY: the raw contract establishes zero used blocks and detached queue
-    // state for this claimed abandoned page.
-    let all_free = unsafe { crate::allocator::raw_bridge::assume_all_free_abandoned(abandoned) };
-    let current_theap = if current_theapx.is_null() {
-        None
-    } else {
-        // SAFETY: the raw contract identifies the matching live current-thread
-        // stats owner and excludes its teardown through release.
-        Some(unsafe {
-            crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(current_theapx),
-            )
-        })
-    };
-    // SAFETY: the typed all-free capability and optional stats owner carry the
-    // complete unregister, accounting, bitmap, and backing-release epoch.
-    let destroyed = unsafe { _mi_arenas_page_free_internal(all_free, current_theap) };
-    let _ = destroyed.page();
-}
-
 /// Consume one all-free page through page-map removal, accounting, arena-bit
 /// release, and backing release.
 ///
@@ -1774,9 +1710,9 @@ pub(crate) unsafe fn _mi_arenas_page_free(
 /// `DestroyedPage` retains only terminal identity and must not be used to access
 /// the released page.
 pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
-    page_wrapper: crate::core_types::AllFreePage<S>,
-    current_theap: Option<crate::core_types::ThreadHeapLocal>,
-) -> crate::core_types::DestroyedPage {
+    page_wrapper: crate::types::AllFreePage<S>,
+    current_theap: Option<crate::types::ThreadHeapLocal>,
+) -> crate::types::DestroyedPage {
     let page_ptr = page_wrapper.page();
     let page = page_ptr.as_ptr();
     let current_theapx = current_theap
@@ -1810,7 +1746,7 @@ pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
     });
     // SAFETY: the page's initialized MemId remains stable through this arena
     // classification before any publication is removed.
-    let arena_membership = if unsafe { mi_page_memid_is_arena(page) } {
+    let arena_membership = if unsafe { (*page).memid.is_arena() } {
         // SAFETY: the caller-proven arena page retains its live heap, MemId,
         // arena table, and published start bit through the operation snapshot.
         let membership = unsafe { PageArenaMembership::from_page(page_ptr).unwrap_unchecked() };
@@ -1912,7 +1848,7 @@ pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
                     (*(*arena).subproc)
                         .stats
                         .committed
-                        .decrease(crate::core_types::CommittedBytes::new(extra).get());
+                        .decrease(crate::types::CommittedBytes::new(extra).get());
                 }
             }
         } else {
@@ -1952,9 +1888,9 @@ pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
 /// be the live thread heap responsible for the page's allocation statistics;
 /// concurrent relink, claim, mutation, and teardown are excluded through release.
 pub(crate) unsafe fn _mi_arenas_page_free_typed<S>(
-    page: crate::core_types::AllFreePage<S>,
-    owner: crate::core_types::ThreadHeapLocal,
-) -> crate::core_types::DestroyedPage {
+    page: crate::types::AllFreePage<S>,
+    owner: crate::types::ThreadHeapLocal,
+) -> crate::types::DestroyedPage {
     // SAFETY: the consumed all-free witness proves the detached page state, and
     // `owner` is the live local heap responsible for its release accounting.
     // Both remain valid while the internal path unregisters and frees backing.
@@ -1982,9 +1918,9 @@ pub(crate) unsafe fn _mi_arenas_os_abandoned_push(heap: HeapPtr, page: PagePtr) 
 /// excluded; protocol remote-free publication remains allowed.
 #[inline(never)]
 pub(crate) unsafe fn _mi_arenas_page_try_reabandon_to_mapped_arena(
-    page: crate::core_types::OwnedAbandonedPage,
-    arena_memid: crate::core_types::ArenaMemId,
-) -> Result<crate::core_types::AbandonedDisposition, crate::core_types::OwnedAbandonedPage> {
+    page: crate::types::OwnedAbandonedPage,
+    arena_memid: crate::types::ArenaMemId,
+) -> Result<crate::types::AbandonedDisposition, crate::types::OwnedAbandonedPage> {
     // SAFETY: the contract keeps the claimed page, decoded arena identity,
     // associated heap, stats, page map, metadata, and backing stable for this
     // synchronous transaction. The block consumes the ownership witness once
@@ -2025,17 +1961,17 @@ pub(crate) unsafe fn _mi_arenas_page_try_reabandon_to_mapped_arena(
         // Consume claimed ownership through publication or terminal release.
         let outcome = _mi_arenas_page_abandon_internal(
             page,
-            crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+            crate::types::ThreadHeapLocal::new_unchecked(
+                crate::types::ThreadHeapPtr::new_unchecked(theap),
             ),
         );
         match outcome {
-            crate::core_types::PageAbandonOutcome::Abandoned => {
-                Ok(crate::core_types::AbandonedDisposition::Mapped)
+            crate::types::PageAbandonOutcome::Abandoned => {
+                Ok(crate::types::AbandonedDisposition::Mapped)
             }
-            crate::core_types::PageAbandonOutcome::Destroyed => {
-                Ok(crate::core_types::AbandonedDisposition::Destroyed(
-                    crate::allocator::raw_bridge::assume_destroyed_after_arena_free(page_ptr),
+            crate::types::PageAbandonOutcome::Destroyed => {
+                Ok(crate::types::AbandonedDisposition::Destroyed(
+                    crate::types::DestroyedPage::new_unchecked(page_ptr),
                 ))
             }
         }
@@ -2051,74 +1987,19 @@ mod claim_tests {
     #[test]
     fn arena_start_index_stays_inside_the_typed_cycle_domain() {
         let index = |value| ArenaIndex::from_usize(value).expect("test cycle is arena-bounded");
+        assert_eq!(mi_arena_start_idx(7, 4, 11, index(0)).get(), 0);
+        assert_eq!(mi_arena_start_idx(7, 4, 11, index(1)).get(), 0);
+        assert_eq!(mi_arena_start_idx(0, 4, 3, index(2)).get(), 1);
+        assert_eq!(mi_arena_start_idx(7, 1, 4, index(3)).get(), 1);
+        assert_eq!(mi_arena_start_idx(7, 0, 7, index(5)).get(), 2);
         assert_eq!(
-            mi_arena_start_idx(
-                crate::core_types::HeapSeq::new(7),
-                4,
-                crate::core_types::ThreadSeq::new(11),
-                index(0),
-            )
-            .get(),
-            0
-        );
-        assert_eq!(
-            mi_arena_start_idx(
-                crate::core_types::HeapSeq::new(7),
-                4,
-                crate::core_types::ThreadSeq::new(11),
-                index(1),
-            )
-            .get(),
-            0
-        );
-        assert_eq!(
-            mi_arena_start_idx(
-                crate::core_types::HeapSeq::new(0),
-                4,
-                crate::core_types::ThreadSeq::new(3),
-                index(2),
-            )
-            .get(),
-            1
-        );
-        assert_eq!(
-            mi_arena_start_idx(
-                crate::core_types::HeapSeq::new(7),
-                1,
-                crate::core_types::ThreadSeq::new(4),
-                index(3),
-            )
-            .get(),
-            1
-        );
-        assert_eq!(
-            mi_arena_start_idx(
-                crate::core_types::HeapSeq::new(7),
-                0,
-                crate::core_types::ThreadSeq::new(7),
-                index(5),
-            )
-            .get(),
-            2
-        );
-        assert_eq!(
-            mi_arena_start_idx(
-                crate::core_types::HeapSeq::new(321),
-                50_000,
-                crate::core_types::ThreadSeq::new(9),
-                index(crate::types::MI_MAX_ARENAS - 1),
-            )
-            .get() as usize,
+            mi_arena_start_idx(321, 50_000, 9, index(crate::types::MI_MAX_ARENAS - 1)).get()
+                as usize,
             321 % (crate::types::MI_MAX_ARENAS - 1)
         );
 
         for cycle in 2..crate::types::MI_MAX_ARENAS {
-            let start = mi_arena_start_idx(
-                crate::core_types::HeapSeq::new(cycle * 3),
-                cycle / 2 + 2,
-                crate::core_types::ThreadSeq::new(cycle * 5),
-                index(cycle),
-            );
+            let start = mi_arena_start_idx(cycle * 3, cycle / 2 + 2, cycle * 5, index(cycle));
             assert!((start.get() as usize) < cycle);
         }
     }
@@ -2131,7 +2012,7 @@ mod claim_tests {
             BinnedBitmap::init_in_place(bitmap, 16, true);
             assert!(BinnedBitmap::from_raw(bitmap).set_range(5, 3));
 
-            let mut arena = MaybeUninit::<mi_arena_t>::zeroed();
+            let mut arena = MaybeUninit::<Arena>::zeroed();
             let arena_raw = arena.as_mut_ptr();
             ptr::addr_of_mut!((*arena_raw).slice_count).write(16);
             ptr::addr_of_mut!((*arena_raw).slices_free).write(bitmap);
@@ -2147,12 +2028,7 @@ mod claim_tests {
             // SAFETY: the fixture owns initialized arena and bitmap storage for
             // the complete claim lifetime and excludes concurrent teardown.
             let claim = unsafe {
-                ClaimedArenaSlices::try_claim(
-                    arena,
-                    SliceCount::from_usize(3).unwrap(),
-                    crate::core_types::ThreadSeq::new(0),
-                )
-                .unwrap()
+                ClaimedArenaSlices::try_claim(arena, SliceCount::from_usize(3).unwrap(), 0).unwrap()
             };
             assert_eq!(claim.range().start_usize(), 5);
             assert_eq!(claim.range().count_usize(), 3);
@@ -2171,12 +2047,7 @@ mod claim_tests {
             // SAFETY: the fixture owns initialized arena and bitmap storage for
             // the complete claim lifetime and excludes concurrent teardown.
             let claim = unsafe {
-                ClaimedArenaSlices::try_claim(
-                    arena,
-                    SliceCount::from_usize(3).unwrap(),
-                    crate::core_types::ThreadSeq::new(0),
-                )
-                .unwrap()
+                ClaimedArenaSlices::try_claim(arena, SliceCount::from_usize(3).unwrap(), 0).unwrap()
             };
             let allocation = claim.publish();
             assert_eq!(allocation.range().start_usize(), 5);
@@ -2202,10 +2073,10 @@ mod claim_tests {
         unsafe {
             Bitmap::init_in_place(bitmap, 16, true);
 
-            let mut arena_pages = MaybeUninit::<mi_arena_pages_t>::zeroed();
+            let mut arena_pages = MaybeUninit::<ArenaPages>::zeroed();
             ptr::addr_of_mut!((*arena_pages.as_mut_ptr()).pages).write(bitmap);
             let mut backing = MaybeUninit::<u8>::uninit();
-            let mut page_meta = MaybeUninit::<mi_page_t>::zeroed();
+            let mut page_meta = MaybeUninit::<Page>::zeroed();
             ptr::addr_of_mut!((*page_meta.as_mut_ptr()).block_size).write(128);
 
             let mut pending = PendingFreshPage::new(
@@ -2213,7 +2084,7 @@ mod claim_tests {
                 1,
                 MemId::none(),
             );
-            assert!(pending.install_heap_page_bit(arena_pages.as_mut_ptr(), SliceIndex::new(5)));
+            assert!(pending.install_heap_page_bit(arena_pages.as_mut_ptr(), 5));
             pending.set_separate_page_meta(PagePtr::new_unchecked(page_meta.as_mut_ptr()));
             assert!(Bitmap::from_raw(bitmap).is_set(5));
 
@@ -2227,7 +2098,7 @@ mod claim_tests {
                 1,
                 MemId::none(),
             );
-            assert!(reused.install_heap_page_bit(arena_pages.as_mut_ptr(), SliceIndex::new(5)));
+            assert!(reused.install_heap_page_bit(arena_pages.as_mut_ptr(), 5));
             reused.set_separate_page_meta(PagePtr::new_unchecked(page_meta.as_mut_ptr()));
             drop(reused);
             assert!(Bitmap::from_raw(bitmap).all_clear(5, 1));
@@ -2243,7 +2114,7 @@ mod claim_tests {
         // pending transactions; the None memid makes backing release a no-op.
         unsafe {
             Bitmap::init_in_place(bitmap, 16, true);
-            let mut arena_pages = MaybeUninit::<mi_arena_pages_t>::zeroed();
+            let mut arena_pages = MaybeUninit::<ArenaPages>::zeroed();
             ptr::addr_of_mut!((*arena_pages.as_mut_ptr()).pages).write(bitmap);
             let mut backing = MaybeUninit::<u8>::uninit();
 
@@ -2253,9 +2124,7 @@ mod claim_tests {
                     1,
                     MemId::none(),
                 );
-                assert!(
-                    pending.install_heap_page_bit(arena_pages.as_mut_ptr(), SliceIndex::new(5))
-                );
+                assert!(pending.install_heap_page_bit(arena_pages.as_mut_ptr(), 5));
                 assert!(Bitmap::from_raw(bitmap).is_set(5));
                 drop(pending);
                 assert!(Bitmap::from_raw(bitmap).all_clear(5, 1));

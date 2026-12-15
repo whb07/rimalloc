@@ -6,14 +6,13 @@ use super::page_batch::{LocalFreeBatch, RemoteFreeBatch};
 use super::page_queues::{NormalQueue, QueuedPage};
 use super::page_states::{
     AbandonedMappedPageType, AbandonedPageType, Active, ActivePage, AllFreePage, AvailablePage,
-    DestroyedPage, ForeignPage, FreeRouteSnapshot, FullPage, LocalPage, OwnedAbandonedPage, Page,
-    PageAbandonOutcome, PageForAbandon, RetiredPage, Uninit,
+    DestroyedPage, ForeignPage, FreeRouteSnapshot, FullPage, LocalPage, OwnedAbandonedPage,
+    PageAbandonOutcome, PageForAbandon, PageHandle, RetiredPage, Uninit,
 };
 use super::validation::{
-    BlockForFree, GuardedBlock, LocatedBlock, PointerLocation, PointerLookup, ValidPointerLookup,
-    ValidatedFree, ValidatedFreeParts,
+    BlockForFree, FreeBlock, GuardedBlock, LocatedBlock, PointerLocation, PointerLookup,
+    PoppedBlock, ValidPointerLookup, ValidatedFree,
 };
-use super::validation_extra::{AllocatedBlock, FreeBlock};
 
 assert_not_impl_any!(GuardedBlock: Copy, Clone);
 assert_not_impl_any!(PointerLocation: Copy, Clone);
@@ -21,10 +20,9 @@ assert_not_impl_any!(LocatedBlock: Copy, Clone);
 assert_not_impl_any!(ValidPointerLookup: Copy, Clone);
 assert_not_impl_any!(BlockForFree: Copy, Clone);
 assert_not_impl_any!(ValidatedFree: Copy, Clone);
-assert_not_impl_any!(ValidatedFreeParts: Copy, Clone);
 assert_not_impl_any!(PointerLookup: Copy, Clone);
 
-assert_not_impl_any!(AllocatedBlock: Copy, Clone);
+assert_not_impl_any!(PoppedBlock: Copy, Clone);
 assert_not_impl_any!(FreeBlock: Copy, Clone);
 assert_not_impl_any!(AvailableFreeList: Copy, Clone);
 assert_not_impl_any!(LocalFreeList: Copy, Clone);
@@ -33,7 +31,7 @@ assert_not_impl_any!(DetachedRemoteList: Copy, Clone);
 assert_not_impl_any!(RemoteFreeBatch: Copy, Clone);
 assert_not_impl_any!(LocalFreeBatch: Copy, Clone);
 
-assert_not_impl_any!(Page<Uninit>: Copy, Clone);
+assert_not_impl_any!(PageHandle<Uninit>: Copy, Clone);
 assert_not_impl_any!(ActivePage: Copy, Clone);
 assert_not_impl_any!(FullPage: Copy, Clone);
 assert_not_impl_any!(RetiredPage: Copy, Clone);

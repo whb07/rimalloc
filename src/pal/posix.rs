@@ -15,7 +15,7 @@ use crate::internal::{MI_DEBUG, MI_SECURE};
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess};
-use crate::types::{mi_msecs_t, mi_theap_t};
+use crate::types::{ThreadHeap};
 
 /// Saves and restores the calling thread's `errno` on drop.
 pub(crate) struct PreserveErrno(c_int);
@@ -233,7 +233,7 @@ pub(crate) unsafe fn reset(start: NonNull<u8>, size: usize) -> Result<(), OsErro
 }
 
 #[inline]
-pub(crate) fn clock_now_ms() -> Option<mi_msecs_t> {
+pub(crate) fn clock_now_ms() -> Option<i64> {
     let mut t = MaybeUninit::<sys::timespec>::uninit();
     // SAFETY: `t` is writable storage for one `timespec`.
     if unsafe { sys::clock_gettime(sys::CLOCK_MONOTONIC, t.as_mut_ptr()) } != 0 {
@@ -241,13 +241,14 @@ pub(crate) fn clock_now_ms() -> Option<mi_msecs_t> {
     }
     // SAFETY: a successful `clock_gettime` initialized `t`.
     let t = unsafe { t.assume_init() };
-    Some((t.tv_sec as mi_msecs_t * 1000) + (t.tv_nsec as mi_msecs_t / 1_000_000))
+    Some((t.tv_sec * 1000) + (t.tv_nsec / 1_000_000))
 }
 
 #[cfg(not(miri))]
 #[inline]
-pub(crate) fn timeval_ms(tv: &sys::timeval) -> mi_msecs_t {
-    (tv.tv_sec as mi_msecs_t * 1000) + (tv.tv_usec as mi_msecs_t / 1000)
+#[allow(clippy::unnecessary_cast)] // `suseconds_t` is i32 on Apple, i64 on Linux/FreeBSD.
+pub(crate) fn timeval_ms(tv: &sys::timeval) -> i64 {
+    (tv.tv_sec * 1000) + (tv.tv_usec as i64 / 1000)
 }
 
 /// Fills in the times and page faults `getrusage` reports and returns the
@@ -356,7 +357,7 @@ static THREAD_EXIT_KEY: AtomicU64 = AtomicU64::new(PTHREAD_KEY_INVALID);
 
 unsafe extern "C" fn thread_exit_destructor(value: *mut c_void) {
     if !value.is_null() {
-        unsafe { crate::allocator::init::_mi_thread_done(value.cast::<mi_theap_t>()) };
+        unsafe { crate::allocator::init::_mi_thread_done(value.cast::<ThreadHeap>()) };
     }
 }
 
@@ -398,7 +399,7 @@ pub(crate) unsafe fn exit_hook_remove() {
 /// `theap`, when `Some`, must stay live until the calling thread exits or
 /// re-arms the hook.
 #[inline]
-pub(crate) unsafe fn exit_hook_arm(theap: Option<NonNull<mi_theap_t>>) {
+pub(crate) unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
     let key = THREAD_EXIT_KEY.load(Ordering::Acquire);
     if key != PTHREAD_KEY_INVALID {
         let ptr = theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<c_void>());

@@ -1,4 +1,4 @@
-use crate::core_types::{ThreadFreeOwner, ThreadFreeWord};
+use crate::types::{ThreadFreeOwner, ThreadFreeWord};
 use loom::sync::atomic::{AtomicUsize as LoomAtomicUsize, Ordering as LoomOrdering};
 use loom::thread;
 

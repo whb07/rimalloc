@@ -262,51 +262,6 @@ impl ThreadLocalKey {
     }
 }
 
-/// Offset used by aligned-at allocation APIs.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct AlignmentOffset(usize);
-
-impl AlignmentOffset {
-    #[inline(always)]
-    pub(crate) const fn new(offset: usize) -> Self {
-        Self(offset)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-}
-
-/// Number of pages linked in a page queue.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct PageQueueCount(usize);
-
-impl PageQueueCount {
-    #[inline(always)]
-    pub(crate) const fn new(count: usize) -> Self {
-        Self(count)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-
-    #[inline(always)]
-    pub(crate) const fn increment(self) -> Self {
-        Self(self.0 + 1)
-    }
-
-    #[inline(always)]
-    pub(crate) fn decrement(self) -> Self {
-        crate::internal::mi_debug_assert!(self.0 > 0);
-        Self(self.0 - 1)
-    }
-}
-
 /// Value of the `page_reclaim_on_free` option after raw option lookup.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -356,11 +311,11 @@ impl PageReclaimLimit {
     }
 
     #[inline(always)]
-    pub(crate) const fn as_queue_count(self) -> Option<PageQueueCount> {
+    pub(crate) const fn as_queue_count(self) -> Option<usize> {
         if self.0 < 0 {
             None
         } else {
-            Some(PageQueueCount::new(self.0 as usize))
+            Some(self.0 as usize)
         }
     }
 }
@@ -390,14 +345,6 @@ impl UsedBlockCount {
     pub(crate) fn decrement(self) -> Self {
         crate::internal::mi_debug_assert!(self.0 > 0);
         Self(self.0 - 1)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn checked_sub_batch(self, len: BatchLen) -> Option<Self> {
-        match self.0.checked_sub(len.get()) {
-            Some(used) => Some(Self(used)),
-            None => None,
-        }
     }
 }
 
@@ -522,79 +469,6 @@ impl NumaNode {
     }
 }
 
-/// Per-thread sequence number used for arena cycling and diagnostics.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct ThreadSeq(usize);
-
-impl ThreadSeq {
-    #[inline(always)]
-    pub(crate) const fn new(seq: usize) -> Self {
-        Self(seq)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-}
-
-/// Per-heap sequence number used for arena cycling and diagnostics.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct HeapSeq(usize);
-
-impl HeapSeq {
-    #[inline(always)]
-    pub(crate) const fn new(seq: usize) -> Self {
-        Self(seq)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-}
-
-/// Count of arenas registered with a subprocess.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct ArenaCount(usize);
-
-impl ArenaCount {
-    #[inline(always)]
-    pub(crate) const fn new(count: usize) -> Self {
-        Self(count)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-}
-
-/// Thread-heap heartbeat used by deferred free callbacks.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct Heartbeat(u64);
-
-impl Heartbeat {
-    #[inline(always)]
-    pub(crate) const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> u64 {
-        self.0
-    }
-
-    #[inline(always)]
-    pub(crate) const fn increment_wrapping(self) -> Self {
-        Self(self.0.wrapping_add(1))
-    }
-}
-
 /// OS page size. Always nonzero after OS memory configuration initialization.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -641,8 +515,6 @@ impl PageMapIndex {
         self.0
     }
 }
-
-pub(crate) type PageMapPrimaryIndex = PageMapIndex;
 
 /// Submap index. Must be within `MI_PAGE_MAP_SUB_COUNT`.
 #[repr(transparent)]
@@ -752,22 +624,6 @@ impl DirectBin {
     }
 }
 
-/// Slice index inside an arena.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct SliceIndex(usize);
-
-impl SliceIndex {
-    #[inline(always)]
-    pub(crate) const fn new(idx: usize) -> Self {
-        Self(idx)
-    }
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-}
-
 /// Slice count (non-zero for real arenas).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -825,22 +681,6 @@ impl ArenaIndex {
     }
     #[inline(always)]
     pub(crate) const fn get(self) -> u16 {
-        self.0
-    }
-}
-
-/// Good size returned by mi_good_size.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct GoodSize(usize);
-
-impl GoodSize {
-    #[inline(always)]
-    pub(crate) const fn new(size: usize) -> Self {
-        Self(size)
-    }
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
         self.0
     }
 }

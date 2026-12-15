@@ -15,7 +15,7 @@
     any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
 ))]
 mod unix_bootstrap {
-    use crate::core_types::ptr_exposed_addr;
+    use crate::types::ptr_exposed_addr;
     use core::ffi::c_void;
     use core::ptr::{self, NonNull};
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -258,7 +258,7 @@ mod c_fast_aliases {
     #[inline(never)]
     extern "C" fn mi_calloc_overflow_slow() -> *mut c_void {
         crate::allocator::options::_mi_error_message_fmt(
-            crate::core_types::DiagnosticError::Overflow,
+            crate::types::DiagnosticError::Overflow,
             format_args!("calloc allocation request overflow\n"),
         );
         crate::pal::set_errno(crate::pal::ENOMEM);
@@ -267,15 +267,15 @@ mod c_fast_aliases {
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn mi_page_retire_c(page: *mut crate::types::mi_page_t) {
+    unsafe extern "C" fn mi_page_retire_c(page: *mut crate::types::Page) {
         unsafe { crate::allocator::page::_mi_page_retire(page) };
     }
 
     #[cold]
     #[inline(never)]
     unsafe extern "C" fn mi_free_try_collect_mt_c(
-        page: *mut crate::types::mi_page_t,
-        mt_free: *mut crate::types::mi_block_t,
+        page: *mut crate::types::Page,
+        mt_free: *mut crate::types::Block,
     ) {
         unsafe { crate::allocator::free::mi_free_try_collect_mt(page, mt_free) };
     }
@@ -283,7 +283,7 @@ mod c_fast_aliases {
     #[cold]
     #[inline(never)]
     unsafe extern "C" fn mi_free_generic_local_c(
-        page: *mut crate::types::mi_page_t,
+        page: *mut crate::types::Page,
         p: *mut c_void,
     ) {
         unsafe { crate::allocator::free::mi_free_generic_local(page, p) };
@@ -292,7 +292,7 @@ mod c_fast_aliases {
     #[cold]
     #[inline(never)]
     unsafe extern "C" fn mi_free_generic_mt_c(
-        page: *mut crate::types::mi_page_t,
+        page: *mut crate::types::Page,
         p: *mut c_void,
     ) {
         unsafe { crate::allocator::free::mi_free_generic_mt(page, p) };
@@ -301,13 +301,13 @@ mod c_fast_aliases {
     #[cold]
     #[inline(never)]
     unsafe extern "C" fn mi_malloc_generic_c_slow(
-        theap: *mut crate::types::mi_theap_t,
+        theap: *mut crate::types::ThreadHeap,
         size: usize,
         zero_huge_alignment: usize,
     ) -> *mut c_void {
         let p = unsafe {
             crate::allocator::page::_mi_malloc_generic(theap, size, zero_huge_alignment)
-                .map_or(core::ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
+                .map_or(core::ptr::null_mut(), crate::types::AllocatedBlock::as_c_void)
         };
         if p.is_null() {
             crate::pal::set_errno(crate::pal::ENOMEM);

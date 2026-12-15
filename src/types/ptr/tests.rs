@@ -3,12 +3,12 @@ use core::mem::{MaybeUninit, align_of, size_of};
 
 #[test]
 fn block_ptr_free_list_link_helpers_delegate_to_encoded_links() {
-    let mut raw_page = MaybeUninit::<mi_page_t>::zeroed();
+    let mut raw_page = MaybeUninit::<Page>::zeroed();
     let page = unsafe { PagePtr::new_unchecked(raw_page.as_mut_ptr()) };
     unsafe { page.set_keys(PageKeys::disabled()) };
 
-    let mut first = MaybeUninit::<mi_block_t>::zeroed();
-    let mut second = MaybeUninit::<mi_block_t>::zeroed();
+    let mut first = MaybeUninit::<Block>::zeroed();
+    let mut second = MaybeUninit::<Block>::zeroed();
     let first = unsafe { BlockPtr::new_unchecked(first.as_mut_ptr()) };
     let second = unsafe { BlockPtr::new_unchecked(second.as_mut_ptr()) };
 
@@ -90,12 +90,12 @@ fn page_area_uses_checked_half_open_address_bounds() {
 #[test]
 fn page_area_from_page_checks_size_multiplication() {
     let mut bytes = [0u8; 8];
-    let mut raw_page = MaybeUninit::<mi_page_t>::zeroed();
+    let mut raw_page = MaybeUninit::<Page>::zeroed();
     // SAFETY: the stack page fixture is initialized for exactly the metadata
     // fields read by PageArea and remains live through all range checks.
     unsafe {
         let raw = raw_page.as_mut_ptr();
-        ptr::addr_of_mut!((*raw).page_start).write(bytes.as_mut_ptr());
+        ptr::addr_of_mut!((*raw).start).write(bytes.as_mut_ptr());
         ptr::addr_of_mut!((*raw).block_size).write(4);
         ptr::addr_of_mut!((*raw).reserved).write(2);
         let page = PagePtr::new_unchecked(raw);
@@ -118,12 +118,12 @@ fn page_area_from_page_checks_size_multiplication() {
 #[test]
 fn page_block_layout_bounds_block_indexes_and_addresses() {
     assert_eq!(size_of::<PageBlockRange>(), 3 * size_of::<usize>());
-    let mut blocks = [MaybeUninit::<mi_block_t>::uninit(); 4];
+    let mut blocks = [MaybeUninit::<Block>::uninit(); 4];
     // SAFETY: the aligned stack allocation remains live while the layout only
     // derives raw pointers within its complete four-block range.
     let start = unsafe { PageStart::new_unchecked(blocks.as_mut_ptr().cast::<u8>()) };
-    // SAFETY: `mi_block_t` has a non-zero size.
-    let block_size = unsafe { BlockSize::new_unchecked(size_of::<mi_block_t>()) };
+    // SAFETY: `Block` has a non-zero size.
+    let block_size = unsafe { BlockSize::new_unchecked(size_of::<Block>()) };
     let layout = PageBlockLayout::from_parts(start, block_size, ReservedBlockCount::new(4))
         .expect("aligned four-block layout is valid");
     let range = layout
@@ -133,11 +133,11 @@ fn page_block_layout_bounds_block_indexes_and_addresses() {
     assert_eq!(layout.area().byte_len(), core::mem::size_of_val(&blocks));
     assert_eq!(
         range.first().as_ptr(),
-        blocks.as_mut_ptr().cast::<mi_block_t>()
+        blocks.as_mut_ptr().cast::<Block>()
     );
     assert_eq!(
         range.last().as_ptr(),
-        blocks.as_mut_ptr().wrapping_add(3).cast::<mi_block_t>()
+        blocks.as_mut_ptr().wrapping_add(3).cast::<Block>()
     );
     assert!(layout.nonempty_range(4, 1).is_none());
     assert!(layout.nonempty_range(usize::MAX, 1).is_none());
@@ -156,13 +156,13 @@ fn page_block_layout_bounds_block_indexes_and_addresses() {
 
 #[test]
 fn page_block_range_contains_only_block_starts_inside_the_range() {
-    let mut blocks = [MaybeUninit::<mi_block_t>::uninit(); 12];
+    let mut blocks = [MaybeUninit::<Block>::uninit(); 12];
     // SAFETY: the aligned stack allocation remains live while the layout and
     // test pointers describe addresses within its complete backing storage.
     let start = unsafe { PageStart::new_unchecked(blocks.as_mut_ptr().cast::<u8>()) };
     // SAFETY: three blocks form a non-power-of-two stride aligned for
-    // `mi_block_t`.
-    let block_size = unsafe { BlockSize::new_unchecked(3 * size_of::<mi_block_t>()) };
+    // `Block`.
+    let block_size = unsafe { BlockSize::new_unchecked(3 * size_of::<Block>()) };
     let layout = PageBlockLayout::from_parts(start, block_size, ReservedBlockCount::new(4))
         .expect("aligned four-block layout is valid");
     let range = layout
@@ -174,7 +174,7 @@ fn page_block_range_contains_only_block_starts_inside_the_range() {
     unsafe {
         let first = BlockPtr::new_unchecked(blocks.as_mut_ptr().add(3).cast());
         let last = BlockPtr::new_unchecked(blocks.as_mut_ptr().add(6).cast());
-        let aligned_interior = blocks.as_ptr().add(4).cast::<mi_block_t>();
+        let aligned_interior = blocks.as_ptr().add(4).cast::<Block>();
         let below_start = BlockPtr::new_unchecked(blocks.as_mut_ptr().cast());
         let one_past = BlockPtr::new_unchecked(blocks.as_mut_ptr().add(9).cast());
 
@@ -193,20 +193,20 @@ fn page_block_range_contains_only_block_starts_inside_the_range() {
 
 #[test]
 fn page_block_layout_from_page_couples_expected_block_size() {
-    let mut blocks = [MaybeUninit::<mi_block_t>::uninit(); 2];
-    let mut raw_page = MaybeUninit::<mi_page_t>::zeroed();
+    let mut blocks = [MaybeUninit::<Block>::uninit(); 2];
+    let mut raw_page = MaybeUninit::<Page>::zeroed();
     // SAFETY: the stack page fixture initializes every geometry field read by
     // PageBlockLayout and its block backing remains live through the checks.
     unsafe {
         let raw = raw_page.as_mut_ptr();
-        ptr::addr_of_mut!((*raw).page_start).write(blocks.as_mut_ptr().cast::<u8>());
-        ptr::addr_of_mut!((*raw).block_size).write(size_of::<mi_block_t>());
+        ptr::addr_of_mut!((*raw).start).write(blocks.as_mut_ptr().cast::<u8>());
+        ptr::addr_of_mut!((*raw).block_size).write(size_of::<Block>());
         ptr::addr_of_mut!((*raw).reserved).write(2);
         let page = PagePtr::new_unchecked(raw);
-        let expected = BlockSize::new_unchecked(size_of::<mi_block_t>());
+        let expected = BlockSize::new_unchecked(size_of::<Block>());
         assert!(PageBlockLayout::from_page(page, expected).is_some());
 
-        let mismatched = BlockSize::new_unchecked(2 * size_of::<mi_block_t>());
+        let mismatched = BlockSize::new_unchecked(2 * size_of::<Block>());
         assert!(PageBlockLayout::from_page(page, mismatched).is_none());
     }
 }
@@ -224,18 +224,18 @@ fn page_block_layout_rejects_misalignment_and_arithmetic_overflow() {
         )
     };
     // SAFETY: the alignment is non-zero.
-    let aligned_size = unsafe { BlockSize::new_unchecked(align_of::<mi_block_t>()) };
+    let aligned_size = unsafe { BlockSize::new_unchecked(align_of::<Block>()) };
     assert!(
         PageBlockLayout::from_parts(misaligned, aligned_size, ReservedBlockCount::new(1)).is_none()
     );
     // SAFETY: adding one to the non-zero alignment remains non-zero.
-    let misaligned_stride = unsafe { BlockSize::new_unchecked(align_of::<mi_block_t>() + 1) };
+    let misaligned_stride = unsafe { BlockSize::new_unchecked(align_of::<Block>() + 1) };
     assert!(
         PageBlockLayout::from_parts(aligned, misaligned_stride, ReservedBlockCount::new(1))
             .is_none()
     );
 
-    let maximum_aligned = usize::MAX & !(align_of::<mi_block_t>() - 1);
+    let maximum_aligned = usize::MAX & !(align_of::<Block>() - 1);
     // SAFETY: the maximum aligned value is non-zero on supported targets.
     let overflowing_product = unsafe { BlockSize::new_unchecked(maximum_aligned) };
     assert!(
@@ -244,7 +244,7 @@ fn page_block_layout_rejects_misalignment_and_arithmetic_overflow() {
     );
 
     let overflowing_end = usize::MAX - ptr_exposed_addr(aligned.as_ptr()) + 1;
-    assert!(overflowing_end.is_multiple_of(align_of::<mi_block_t>()));
+    assert!(overflowing_end.is_multiple_of(align_of::<Block>()));
     // SAFETY: an aligned non-null stack address makes this distance non-zero.
     let overflowing_end = unsafe { BlockSize::new_unchecked(overflowing_end) };
     assert!(

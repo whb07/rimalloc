@@ -1,6 +1,6 @@
 use core::num::NonZeroU16;
 
-use crate::core_types::{PageQueueCount, PageReclaimOnFree};
+use crate::types::PageReclaimOnFree;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ThreadHeapPolicy {
@@ -117,13 +117,13 @@ pub(crate) enum ReclaimContext {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReclaimDecision {
     reclaim_on_free: PageReclaimOnFree,
-    max_queue_count: Option<PageQueueCount>,
+    max_queue_count: Option<usize>,
 }
 
 impl ReclaimDecision {
     pub(crate) const fn new(
         reclaim_on_free: PageReclaimOnFree,
-        max_queue_count: Option<PageQueueCount>,
+        max_queue_count: Option<usize>,
     ) -> Self {
         Self {
             reclaim_on_free,
@@ -137,7 +137,7 @@ impl ReclaimDecision {
     }
 
     #[inline(always)]
-    pub(crate) const fn max_queue_count(self) -> Option<PageQueueCount> {
+    pub(crate) const fn max_queue_count(self) -> Option<usize> {
         self.max_queue_count
     }
 }

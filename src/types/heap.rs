@@ -1,8 +1,7 @@
-//! DT-10.1: Heap and Thread-Heap wrappers.
+//! Heap ownership witnesses and thread-heap lifecycle classification.
 
-use super::constants::mi_heap_t;
 use super::page_states::ThreadHeapLocal;
-use super::ptr::{HeapPtr, SubprocPtr, ThreadHeapPtr, TldPtr};
+use super::ptr::{HeapPtr, ThreadHeapPtr, TldPtr};
 
 #[cfg(any(test, mi_os_process))]
 #[repr(transparent)]
@@ -67,118 +66,11 @@ impl OwnedHeap {
     }
 }
 
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(crate) struct BorrowedHeap(HeapPtr);
-
-impl BorrowedHeap {
-    /// # Safety
-    /// `heap` must be null or point to a live heap borrowed from an allocation
-    /// API boundary.
-    #[inline(always)]
-    pub(crate) unsafe fn from_allocation_raw(heap: *mut mi_heap_t) -> Option<Self> {
-        HeapPtr::new(heap).map(Self)
-    }
-
-    /// # Safety
-    /// `heap` must point to a live heap borrowed for the duration of the current
-    /// allocator operation.
-    #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(heap: HeapPtr) -> Self {
-        Self(heap)
-    }
-
-    #[inline(always)]
-    pub(crate) fn ptr(self) -> HeapPtr {
-        self.0
-    }
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(crate) struct ThreadHeapBorrowed(ThreadHeapPtr);
-
 pub(crate) enum ThreadHeapState {
     Uninitialized,
-    Initialized(ThreadHeapBorrowed),
-    Main(ThreadHeapBorrowed),
+    Initialized(ThreadHeapPtr),
+    Main(ThreadHeapPtr),
     Deleted,
-}
-
-impl ThreadHeapBorrowed {
-    /// # Safety
-    /// `theap` must point to thread-heap metadata owned by this allocator.
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) unsafe fn new(theap: ThreadHeapPtr) -> Option<Self> {
-        if unsafe { theap.heap() }.is_some() {
-            Some(Self(theap))
-        } else {
-            None
-        }
-    }
-
-    /// # Safety
-    /// `theap` must point to initialized thread-heap metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(theap: ThreadHeapPtr) -> Self {
-        Self(theap)
-    }
-
-    #[inline(always)]
-    pub(crate) fn ptr(self) -> ThreadHeapPtr {
-        self.0
-    }
-
-    /// # Safety
-    /// The caller must pass the current thread id for the executing thread.
-    #[inline(always)]
-    pub(crate) unsafe fn try_local(
-        self,
-        current: crate::core_types::ThreadId,
-    ) -> Result<ThreadHeapLocal, Self> {
-        match unsafe { self.0.try_local(current) } {
-            Ok(local) => Ok(local),
-            Err(_) => Err(self),
-        }
-    }
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(crate) struct MainSubproc(SubprocPtr);
-
-impl MainSubproc {
-    /// # Safety
-    /// `subproc` must point to the process-global main subproc metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(subproc: SubprocPtr) -> Self {
-        Self(subproc)
-    }
-
-    #[inline(always)]
-    pub(crate) fn ptr(self) -> SubprocPtr {
-        self.0
-    }
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(crate) struct BorrowedSubproc(SubprocPtr);
-
-impl BorrowedSubproc {
-    /// # Safety
-    /// `subproc` must point to live subproc metadata borrowed for the current
-    /// allocator operation.
-    #[inline(always)]
-    pub(crate) unsafe fn new(subproc: SubprocPtr) -> Self {
-        Self(subproc)
-    }
-
-    #[inline(always)]
-    pub(crate) fn ptr(self) -> SubprocPtr {
-        self.0
-    }
 }
 
 impl ThreadHeapPtr {
@@ -193,11 +85,10 @@ impl ThreadHeapPtr {
             return ThreadHeapState::Uninitialized;
         };
 
-        let borrowed = unsafe { ThreadHeapBorrowed::new_unchecked(self) };
         if crate::allocator::init::_mi_is_heap_main(heap.as_ptr()) {
-            ThreadHeapState::Main(borrowed)
+            ThreadHeapState::Main(self)
         } else {
-            ThreadHeapState::Initialized(borrowed)
+            ThreadHeapState::Initialized(self)
         }
     }
 
@@ -206,72 +97,48 @@ impl ThreadHeapPtr {
     /// `ThreadHeapLocal` witness; otherwise return `Err(self)`.
     ///
     /// # Safety
-    ///
-    /// `self` must point to a valid `mi_theap_t`. The read of
-    /// `(*(*theap).tld).thread_id` is a plain (non-atomic) field access; this is
-    /// sound because the invariant holds:
-    /// - `(*theap).tld` is set once during thread-heap initialization and never
-    ///   mutated for the lifetime of the theap, so the pointer deref is race-free.
-    /// - `(*tld).thread_id` is written once when the tld is created and never
-    ///   subsequently modified, so a plain read is sufficient. (This matches the
-    ///   existing raw pattern at `src/alloc.rs` and `src/arena.rs` which read
-    ///   `(*(*theap).tld).thread_id` without atomics.)
-    ///
-    /// Callers must not invoke this on a theap whose tld is concurrently being
-    /// torn down.
+    /// `self` must point to a valid `ThreadHeap`, and its TLD must not be
+    /// concurrently torn down.
     #[inline]
     pub(crate) unsafe fn try_local(
         self,
-        current: crate::core_types::ThreadId,
-    ) -> Result<crate::core_types::ThreadHeapLocal, ThreadHeapPtr> {
+        current: crate::types::ThreadId,
+    ) -> Result<ThreadHeapLocal, ThreadHeapPtr> {
         match unsafe { self.state() } {
             ThreadHeapState::Initialized(_) | ThreadHeapState::Main(_) => {}
             ThreadHeapState::Uninitialized | ThreadHeapState::Deleted => return Err(self),
         }
 
         let theap = self.as_ptr();
-        let tld_thread_id = unsafe { (*(*theap).tld).thread_id };
+        let tld = unsafe { (*theap).tld_acquire() };
+        if tld.is_null() {
+            return Err(self);
+        }
+        let tld_thread_id = unsafe { (*tld).thread_id };
         if tld_thread_id == 0 || tld_thread_id == current.get() {
-            Ok(unsafe { crate::core_types::ThreadHeapLocal::new_unchecked(self) })
+            Ok(unsafe { ThreadHeapLocal::new_unchecked(self) })
         } else {
             Err(self)
         }
     }
 
-    /// The owning heap of this thread-heap, loaded with acquire ordering (it is
-    /// concurrently swapped during heap transfer). `None` if the heap field is
-    /// null (uninitialized / transferred-away theap).
+    /// The owning heap of this thread-heap, loaded with acquire ordering.
     ///
     /// # Safety
-    /// `self` must point to a valid `mi_theap_t`.
+    /// `self` must point to a valid `ThreadHeap`.
     #[inline]
     pub(crate) unsafe fn heap(self) -> Option<HeapPtr> {
-        let raw = unsafe { crate::allocator::thread_heap::_mi_theap_heap(self.as_ptr()) };
-        if raw.is_null() {
-            None
-        } else {
-            Some(unsafe { HeapPtr::new_unchecked(raw) })
-        }
+        HeapPtr::new(unsafe { crate::allocator::thread_heap::_mi_theap_heap(self.as_ptr()) })
     }
 
     /// The thread-local data (`tld`) of this thread-heap, loaded with acquire
     /// ordering so concurrent teardown (`set_tld(None)`) is race-free.
     ///
     /// # Safety
-    /// `self` must point to a valid `mi_theap_t`.
+    /// `self` must point to a valid `ThreadHeap`.
     #[inline]
     pub(crate) unsafe fn tld(self) -> Option<TldPtr> {
-        let raw = unsafe {
-            crate::core_types::AtomicPtrField::from_raw(core::ptr::addr_of_mut!(
-                (*self.as_ptr()).tld
-            ))
-            .load(crate::core_types::MemoryOrder::Acquire)
-        };
-        if raw.is_null() {
-            None
-        } else {
-            Some(unsafe { TldPtr::new_unchecked(raw) })
-        }
+        TldPtr::new(unsafe { (*self.as_ptr()).tld_acquire() })
     }
 }
 

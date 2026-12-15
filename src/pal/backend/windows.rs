@@ -25,14 +25,14 @@ use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::types::MI_MiB;
+use crate::types::MI_MIB;
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
     PageAccess,
 };
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
-use crate::types::{mi_msecs_t, mi_theap_t};
+use crate::types::{ThreadHeap};
 
 pub(crate) use lock::Lock;
 #[cfg(any(
@@ -81,10 +81,10 @@ impl Drop for PreserveLastError {
 /// True while `loader_attach` holds the Windows PEB loader lock.
 static IN_LOADER_LOCK: AtomicBool = AtomicBool::new(false);
 
-fn filetime_ms(time: sys::FILETIME) -> mi_msecs_t {
+fn filetime_ms(time: sys::FILETIME) -> i64 {
     // A `FILETIME` counts 100-nanosecond intervals.
     let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
-    (ticks / 10_000) as mi_msecs_t
+    (ticks / 10_000) as i64
 }
 
 pub(crate) struct Os;
@@ -174,7 +174,7 @@ impl contract::Memory for Os {
                 let base = unsafe { info.assume_init() }.AllocationBase;
                 if !base.is_null()
                     && base < raw
-                    && (raw as usize) - (base as usize) < 4 * MI_MiB
+                    && (raw as usize) - (base as usize) < 4 * MI_MIB
                 {
                     return win32_ok(unsafe { sys::VirtualFree(base, 0, sys::MEM_RELEASE) });
                 }
@@ -263,7 +263,7 @@ impl contract::Threads for Os {
     #[cfg(not(miri))]
     unsafe fn exit_hook_remove() {}
 
-    unsafe fn exit_hook_arm(_theap: Option<NonNull<mi_theap_t>>) {}
+    unsafe fn exit_hook_arm(_theap: Option<NonNull<ThreadHeap>>) {}
 
     fn yield_now() {
         // SAFETY: `SwitchToThread` has no preconditions.
@@ -299,7 +299,7 @@ impl contract::Services for Os {
         }
     }
 
-    fn clock_now_ms() -> Option<mi_msecs_t> {
+    fn clock_now_ms() -> Option<i64> {
         #[cfg(miri)]
         {
             None

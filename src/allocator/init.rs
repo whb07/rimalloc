@@ -12,12 +12,13 @@ use crate::allocator::options::{option_get, option_is_enabled};
 use crate::allocator::options::{OptionId, options_post_init};
 use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
-use crate::core_types::{BorrowedSubproc, HeapPtr, SubprocPtr};
-use crate::core_types::MemId;
+use crate::types::{HeapPtr, SubprocPtr};
+use crate::types::MemId;
 use crate::internal::random::RandomCtx;
 use crate::types::{
-    MI_BIN_COUNT, MI_BIN_FULL, MI_MAX_ARENAS, MI_PAGES_DIRECT, mi_heap_t,
-    mi_page_queue_t, mi_page_t, mi_subproc_t, mi_theap_t, mi_threadid_t, mi_tld_t,
+    AtomicPageThreadId, AtomicThreadFree, MI_BIN_COUNT, MI_BIN_FULL, MI_MAX_ARENAS,
+    MI_PAGES_DIRECT, HeapMeta, PageQueue, Page, Subproc, ThreadHeap,
+    Tld,
 };
 pub(crate) use tls::{
     __mi_theap_empty, _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek,
@@ -39,8 +40,8 @@ fn mi_memid_is_static(memid: MemId) -> bool {
     memid.is_static()
 }
 
-const fn empty_queue(sz: usize) -> mi_page_queue_t {
-    mi_page_queue_t {
+const fn empty_queue(sz: usize) -> PageQueue {
+    PageQueue {
         first: ptr::null_mut(),
         last: ptr::null_mut(),
         count: 0,
@@ -55,9 +56,9 @@ static MAIN_THREAD_ID: AtomicUsize = AtomicUsize::new(0);
 static PROCESS_DONE: AtomicBool = AtomicBool::new(false);
 static OS_PRELOADING: AtomicBool = AtomicBool::new(true);
 crate::pal::elf_hidden_static! {
-    static SUBPROC_MAIN: SyncCell<mi_subproc_t> = SyncCell::new(mi_subproc_t {
+    static SUBPROC_MAIN: SyncCell<Subproc> = SyncCell::new(Subproc {
         arena_count: AtomicUsize::new(0),
-        arenas: [ptr::null_mut(); MI_MAX_ARENAS],
+        arenas: [const { AtomicPtr::new(ptr::null_mut()) }; MI_MAX_ARENAS],
         arena_reserve_lock: AllocLock::new(),
         purge_expire: core::sync::atomic::AtomicI64::new(0),
         heap_main: ptr::null_mut(),
@@ -71,30 +72,30 @@ crate::pal::elf_hidden_static! {
     });
 }
 
-static TLD_EMPTY: SyncSentinel<mi_tld_t> = SyncSentinel::new(mi_tld_t {
+static TLD_EMPTY: SyncSentinel<Tld> = SyncSentinel::new(Tld {
     thread_id: 0,
     thread_seq: 0,
     numa_node: 0,
-    subproc: ptr::addr_of!(SUBPROC_MAIN).cast::<mi_subproc_t>().cast_mut(),
+    subproc: ptr::addr_of!(SUBPROC_MAIN).cast::<Subproc>().cast_mut(),
     theaps: ptr::null_mut(),
     theaps_lock: AllocLock::new(),
     is_in_threadpool: false,
     memid: mi_memid_static(),
 });
 
-static TLD_MAIN: SyncCell<mi_tld_t> = SyncCell::new(mi_tld_t {
+static TLD_MAIN: SyncCell<Tld> = SyncCell::new(Tld {
     thread_id: 0,
     thread_seq: 0,
     numa_node: 0,
-    subproc: ptr::addr_of!(SUBPROC_MAIN).cast::<mi_subproc_t>().cast_mut(),
-    theaps: ptr::addr_of!(THEAP_MAIN).cast::<mi_theap_t>().cast_mut(),
+    subproc: ptr::addr_of!(SUBPROC_MAIN).cast::<Subproc>().cast_mut(),
+    theaps: ptr::addr_of!(THEAP_MAIN).cast::<ThreadHeap>().cast_mut(),
     theaps_lock: AllocLock::new(),
     is_in_threadpool: false,
     memid: mi_memid_static(),
 });
 
-pub(crate) static PAGE_EMPTY: mi_page_t = mi_page_t {
-    xthread_id: 0,
+pub(crate) static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
+    xthread_id: AtomicPageThreadId::new(0),
     free: ptr::null_mut(),
     used: 0,
     capacity: 0,
@@ -102,9 +103,9 @@ pub(crate) static PAGE_EMPTY: mi_page_t = mi_page_t {
     retire_expire: 0,
     free_is_zero: false,
     local_free: ptr::null_mut(),
-    xthread_free: ptr::null_mut(),
+    xthread_free: AtomicThreadFree::empty(),
     block_size: 0,
-    page_start: ptr::null_mut(),
+    start: ptr::null_mut(),
     #[cfg(any(
         feature = "secure",
         debug_assertions,
@@ -118,13 +119,13 @@ pub(crate) static PAGE_EMPTY: mi_page_t = mi_page_t {
     prev: ptr::null_mut(),
     slice_committed: crate::allocator::arena::MI_ARENA_SLICE_SIZE,
     memid: mi_memid_static(),
-};
+});
 
-pub(crate) const fn empty_page_ptr() -> *mut mi_page_t {
-    ptr::addr_of!(PAGE_EMPTY).cast_mut()
+pub(crate) const fn empty_page_ptr() -> *mut Page {
+    PAGE_EMPTY.as_ptr()
 }
 
-pub(crate) const fn small_pages_empty() -> [*mut mi_page_t; MI_PAGES_DIRECT] {
+pub(crate) const fn small_pages_empty() -> [*mut Page; MI_PAGES_DIRECT] {
     [empty_page_ptr(); MI_PAGES_DIRECT]
 }
 
@@ -206,7 +207,7 @@ const MI_PAGE_QUEUE_WORD_SIZES: [usize; MI_BIN_COUNT] = [
     crate::allocator::stats::MI_LARGE_MAX_OBJ_WSIZE + 2,
 ];
 
-pub(crate) const fn page_queues_empty() -> [mi_page_queue_t; MI_BIN_COUNT] {
+pub(crate) const fn page_queues_empty() -> [PageQueue; MI_BIN_COUNT] {
     let mut queues = [empty_queue(0); MI_BIN_COUNT];
     let mut i = 0;
     while i < MI_BIN_COUNT {
@@ -217,10 +218,10 @@ pub(crate) const fn page_queues_empty() -> [mi_page_queue_t; MI_BIN_COUNT] {
 }
 
 crate::pal::elf_hidden_static! {
-    pub(crate) static THEAP_EMPTY: mi_theap_t = mi_theap_t {
-        tld: TLD_EMPTY.as_ptr(),
-        heap: ptr::null_mut(),
-        refcount: 1,
+    pub(crate) static THEAP_EMPTY: SyncSentinel<ThreadHeap> = SyncSentinel::new(ThreadHeap {
+        tld: AtomicPtr::new(TLD_EMPTY.as_ptr()),
+        heap: AtomicPtr::new(ptr::null_mut()),
+        refcount: AtomicUsize::new(1),
         heartbeat: 0,
         cookie: 0,
         random: RandomCtx::EMPTY,
@@ -238,24 +239,18 @@ crate::pal::elf_hidden_static! {
         allow_page_reclaim: false,
         allow_page_abandon: true,
         #[cfg(feature = "guarded")]
-        guarded_size_min: 0,
-        #[cfg(feature = "guarded")]
-        guarded_size_max: 0,
-        #[cfg(feature = "guarded")]
-        guarded_sample_rate: 0,
-        #[cfg(feature = "guarded")]
-        guarded_sample_count: 1,
+        guarded: crate::internal::guarded::GuardedSampler::DISABLED,
         pages_free_direct: small_pages_empty(),
         pages: page_queues_empty(),
         memid: mi_memid_static(),
         stats: LocalStats::new(),
-    };
+    });
 }
 
-static THEAP_MAIN: SyncCell<mi_theap_t> = SyncCell::new(mi_theap_t {
-    tld: ptr::addr_of!(TLD_MAIN).cast::<mi_tld_t>().cast_mut(),
-    heap: ptr::addr_of!(HEAP_MAIN).cast::<mi_heap_t>().cast_mut(),
-    refcount: 1,
+static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap {
+    tld: AtomicPtr::new(ptr::addr_of!(TLD_MAIN).cast::<Tld>().cast_mut()),
+    heap: AtomicPtr::new(ptr::addr_of!(HEAP_MAIN).cast::<HeapMeta>().cast_mut()),
+    refcount: AtomicUsize::new(1),
     heartbeat: 0,
     cookie: 0,
     random: RandomCtx::MAIN_INIT,
@@ -273,20 +268,14 @@ static THEAP_MAIN: SyncCell<mi_theap_t> = SyncCell::new(mi_theap_t {
     allow_page_reclaim: true,
     allow_page_abandon: true,
     #[cfg(feature = "guarded")]
-    guarded_size_min: 0,
-    #[cfg(feature = "guarded")]
-    guarded_size_max: 0,
-    #[cfg(feature = "guarded")]
-    guarded_sample_rate: 0,
-    #[cfg(feature = "guarded")]
-    guarded_sample_count: 1,
+    guarded: crate::internal::guarded::GuardedSampler::DISABLED,
     pages_free_direct: small_pages_empty(),
     pages: page_queues_empty(),
     memid: mi_memid_static(),
     stats: LocalStats::new(),
 });
 
-static HEAP_MAIN: SyncCell<mi_heap_t> = SyncCell::new(mi_heap_t {
+static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta {
     subproc: ptr::null_mut(),
     heap_seq: 0,
     next: ptr::null_mut(),
@@ -304,18 +293,17 @@ static HEAP_MAIN: SyncCell<mi_heap_t> = SyncCell::new(mi_heap_t {
 
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-unsafe fn mi_subproc_heap_main_raw(subproc: *mut mi_subproc_t) -> *mut mi_heap_t {
+unsafe fn mi_subproc_heap_main_raw(subproc: *mut Subproc) -> *mut HeapMeta {
     let Some(subproc) = SubprocPtr::new(subproc) else {
         return ptr::null_mut();
     };
-    let subproc = unsafe { BorrowedSubproc::new(subproc) };
     unsafe { subproc::heap_main_typed(subproc) }
         .map(HeapPtr::as_ptr)
         .unwrap_or(ptr::null_mut())
 }
 
 #[inline(never)]
-pub(crate) fn _mi_thread_id() -> mi_threadid_t {
+pub(crate) fn _mi_thread_id() -> usize {
     tls::current_thread_id()
 }
 
@@ -330,7 +318,7 @@ pub(crate) fn _mi_is_main_thread() -> bool {
     mi_is_main_thread_fast()
 }
 
-pub(crate) unsafe fn _mi_thread_done(theap: *mut mi_theap_t) {
+pub(crate) unsafe fn _mi_thread_done(theap: *mut ThreadHeap) {
     unsafe { thread::done(theap) };
 }
 
@@ -349,7 +337,7 @@ pub(crate) fn _mi_preloading() -> bool {
 /// protocol remote frees remain permitted. Without `guarded`, the pointer is
 /// not accessed.
 #[inline(never)]
-pub(crate) unsafe fn _mi_theap_guarded_init(theap: *mut mi_theap_t) {
+pub(crate) unsafe fn _mi_theap_guarded_init(theap: *mut ThreadHeap) {
     // SAFETY: the raw boundary contract supplies the exact live/locality,
     // option, guarded-field, and random-state obligations of the worker.
     unsafe { thread::guarded_init(theap) };
@@ -364,7 +352,7 @@ pub(crate) unsafe fn _mi_theap_guarded_init(theap: *mut mi_theap_t) {
 /// teardown are excluded. Concurrent atomic option updates and protocol remote
 /// frees remain permitted.
 #[inline(never)]
-pub(crate) unsafe fn _mi_theap_options_init(theap: *mut mi_theap_t) {
+pub(crate) unsafe fn _mi_theap_options_init(theap: *mut ThreadHeap) {
     // SAFETY: the raw boundary contract supplies the worker's exact live,
     // locality, option-access, and exclusive policy-field mutation obligations.
     unsafe { thread::options_init(theap) };
@@ -387,12 +375,12 @@ fn mi_heap_main_init() {
     });
 }
 
-pub(crate) unsafe fn _mi_theap_default_set(theap: *mut mi_theap_t) {
+pub(crate) unsafe fn _mi_theap_default_set(theap: *mut ThreadHeap) {
     unsafe { tls::theap_default_set(theap) };
 }
 
 #[inline(never)]
-pub(crate) unsafe fn _mi_theap_cached_set(theap: *mut mi_theap_t) {
+pub(crate) unsafe fn _mi_theap_cached_set(theap: *mut ThreadHeap) {
     unsafe { tls::theap_cached_set(theap) };
 }
 
@@ -400,7 +388,7 @@ pub(crate) unsafe fn _mi_theap_cached_set(theap: *mut mi_theap_t) {
 /// the static empty sentinel if initialization cannot provide one. The raw
 /// pointer carries no lifetime or dereference permission.
 #[inline(never)]
-pub(crate) fn _mi_theap_default_safe() -> *mut mi_theap_t {
+pub(crate) fn _mi_theap_default_safe() -> *mut ThreadHeap {
     thread::default_safe()
 }
 
@@ -409,7 +397,7 @@ pub(crate) fn _mi_theap_default_safe() -> *mut mi_theap_t {
 /// cannot provide one. The raw pointer carries no lifetime or dereference
 /// permission.
 #[inline(never)]
-pub(crate) fn _mi_theap_main_safe() -> *mut mi_theap_t {
+pub(crate) fn _mi_theap_main_safe() -> *mut ThreadHeap {
     thread::main_safe()
 }
 
@@ -417,7 +405,7 @@ pub(crate) fn _mi_theap_main_safe() -> *mut mi_theap_t {
 /// Before a current-thread association exists, this returns the process-global
 /// main subproc. The raw pointer is non-owning and grants no dereference rights.
 #[inline(never)]
-pub(crate) fn _mi_subproc() -> *mut mi_subproc_t {
+pub(crate) fn _mi_subproc() -> *mut Subproc {
     subproc::current_ptr()
 }
 
@@ -425,17 +413,17 @@ pub(crate) fn _mi_subproc() -> *mut mi_subproc_t {
 /// process-main initialization when needed. The raw pointer is non-owning and
 /// grants no dereference or lifetime rights; it may remain null when a custom
 /// subprocess has no registered main heap.
-pub(crate) fn mi_heap_main() -> *mut mi_heap_t {
+pub(crate) fn mi_heap_main() -> *mut HeapMeta {
     subproc::heap_main()
 }
 
 #[inline]
-pub(crate) fn _mi_is_heap_main(heap: *const mi_heap_t) -> bool {
+pub(crate) fn _mi_is_heap_main(heap: *const HeapMeta) -> bool {
     subproc::is_heap_main(heap)
 }
 
 #[inline(never)]
-pub(crate) unsafe fn _mi_is_theap_main(theap: *const mi_theap_t) -> bool {
+pub(crate) unsafe fn _mi_is_theap_main(theap: *const ThreadHeap) -> bool {
     unsafe { subproc::is_theap_main(theap) }
 }
 
@@ -705,7 +693,7 @@ mod tests {
             let theap = super::THEAP_MAIN.as_ptr();
             assert!(super::mi_memid_is_static((*theap).memid));
             assert_ne!((*theap).cookie, 0);
-            let retain = crate::allocator::policy::ActivePolicy::thread_heap_policy()
+            let retain = crate::allocator::policy::CompatPolicy::thread_heap_policy()
                 .page_full_retain()
                 .get();
             assert_eq!((*theap).page_full_retain, retain);
@@ -719,13 +707,13 @@ mod tests {
         let marker = super::__mi_theap_empty();
         let marker_addr = marker as usize;
 
-        super::mi_theap_main_tls_set(crate::core_types::ThreadHeapPtr::new(marker));
+        super::mi_theap_main_tls_set(crate::types::ThreadHeapPtr::new(marker));
         assert_eq!(super::mi_theap_main_tls_peek(), marker);
 
         let child = std::thread::spawn(move || {
-            let marker = marker_addr as *mut crate::types::mi_theap_t;
+            let marker = marker_addr as *mut crate::types::ThreadHeap;
             let before = super::mi_theap_main_tls_peek() as usize;
-            super::mi_theap_main_tls_set(crate::core_types::ThreadHeapPtr::new(marker));
+            super::mi_theap_main_tls_set(crate::types::ThreadHeapPtr::new(marker));
             let after = super::mi_theap_main_tls_peek() as usize;
             super::mi_theap_main_tls_set(None);
             (before, after)
@@ -737,6 +725,6 @@ mod tests {
         assert_eq!(child.1, marker_addr);
         assert_eq!(super::mi_theap_main_tls_peek(), marker);
 
-        super::mi_theap_main_tls_set(crate::core_types::ThreadHeapPtr::new(previous));
+        super::mi_theap_main_tls_set(crate::types::ThreadHeapPtr::new(previous));
     }
 }

@@ -27,7 +27,7 @@ use crate::pal::contract::{
 };
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
-use crate::types::{mi_msecs_t, mi_theap_t};
+use crate::types::{ThreadHeap};
 
 pub(crate) use lock::Lock;
 #[cfg(any(
@@ -135,7 +135,7 @@ impl contract::Threads for Os {
         unsafe { posix::exit_hook_remove() };
     }
 
-    unsafe fn exit_hook_arm(theap: Option<NonNull<mi_theap_t>>) {
+    unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
         unsafe { posix::exit_hook_arm(theap) };
     }
 
@@ -154,7 +154,7 @@ impl contract::Services for Os {
         unsafe { sys::abort() }
     }
 
-    fn clock_now_ms() -> Option<mi_msecs_t> {
+    fn clock_now_ms() -> Option<i64> {
         posix::clock_now_ms()
     }
 

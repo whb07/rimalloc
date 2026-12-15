@@ -1,12 +1,12 @@
 //! Subprocess heap-list membership helpers.
 //!
-//! `mi_subproc_t::heaps` owns an intrusive list of heap metadata linked through
-//! `mi_heap_t::next/prev`. Keep the lock-protected list protocol local here.
+//! `Subproc::heaps` owns an intrusive list of heap metadata linked through
+//! `HeapMeta::next/prev`. Keep the lock-protected list protocol local here.
 
 use core::ptr;
 use core::sync::atomic::Ordering;
 
-use crate::core_types::{HeapPtr, SubprocPtr};
+use crate::types::{HeapPtr, SubprocPtr};
 
 #[inline(always)]
 unsafe fn heap_next(heap: HeapPtr) -> Option<HeapPtr> {

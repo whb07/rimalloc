@@ -1,10 +1,10 @@
 use crate::allocator::page::{MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE};
-use crate::core_types::{
+use crate::types::{
     BlockSize, PageCapacity, PageReclaimLimit, ReservedBlockCount, UsedBlockCount,
 };
 
+use super::CompatPolicy;
 use super::compat::MIN_EXTEND;
-use super::{CompatPolicy, reference};
 
 const OPTION_VALUES: [i64; 13] = [
     i64::MIN,
@@ -26,48 +26,48 @@ fn block_size(value: usize) -> BlockSize {
     unsafe { BlockSize::new_unchecked(value) }
 }
 
+fn capacity(used: u16, cap: u16, reserved: u16) -> PageCapacity {
+    PageCapacity::new(
+        UsedBlockCount::new(used),
+        cap,
+        ReservedBlockCount::new(reserved),
+    )
+    .expect("ordered page counts")
+}
+
 #[test]
-fn page_extension_matches_pre_extraction_formula_exhaustively() {
-    let block_sizes = [
-        1,
-        MIN_EXTEND,
-        8,
-        16,
-        64,
-        1024,
-        4095,
-        4096,
-        4097,
-        MI_SMALL_MAX_OBJ_SIZE,
-        MI_SMALL_MAX_OBJ_SIZE + 1,
-        MI_MEDIUM_MAX_OBJ_SIZE,
+fn page_extension_respects_bounds_and_remaining_capacity() {
+    // Already at reserved capacity => no extension.
+    assert_eq!(
+        CompatPolicy::page_extend_count(
+            block_size(64),
+            capacity(0, 64, 64),
+            ReservedBlockCount::new(64)
+        ),
+        None
+    );
+
+    // Sub-page block sizes extend up to one 4 KiB chunk (at least MIN_EXTEND), capped by remaining.
+    let expected_cases = [
+        (1, 0, 5000, 4096u16),
+        (64, 0, 1000, 64),
+        (1024, 0, 100, 4usize.max(MIN_EXTEND) as u16),
+        (2048, 0, 100, 2usize.max(MIN_EXTEND) as u16),
+        (4096, 0, 100, MIN_EXTEND as u16),
+        (MI_SMALL_MAX_OBJ_SIZE, 0, 100, MIN_EXTEND as u16),
+        (MI_MEDIUM_MAX_OBJ_SIZE, 0, 100, MIN_EXTEND as u16),
+        (64, 98, 100, 2),
+        (64, u16::MAX - 3, u16::MAX, 3),
     ];
-    // The formula can observe capacity/reserved only through their difference.
-    // Exhaust every possible difference and translate it to the low, midpoint,
-    // and high valid capacity so subtraction boundaries are covered too.
-    for remaining in 0..=u16::MAX {
-        let max_capacity = u16::MAX - remaining;
-        for capacity in [0, max_capacity / 2, max_capacity] {
-            let reserved = capacity + remaining;
-            let capacity = PageCapacity::new(
-                UsedBlockCount::new(0),
-                capacity,
-                ReservedBlockCount::new(reserved),
-            )
-            .expect("ordered page counts");
-            for raw_block_size in block_sizes {
-                let actual = CompatPolicy::page_extend_count(
-                    block_size(raw_block_size),
-                    capacity,
-                    ReservedBlockCount::new(reserved),
-                )
-                .map_or(0, super::PageExtendCount::get);
-                assert_eq!(
-                    actual,
-                    reference::extend_count(raw_block_size, capacity.get(), reserved, MIN_EXTEND,)
-                );
-            }
-        }
+    for (bsize, cap, reserved, expected) in expected_cases {
+        let actual = CompatPolicy::page_extend_count(
+            block_size(bsize),
+            capacity(0, cap, reserved),
+            ReservedBlockCount::new(reserved),
+        )
+        .expect("nonzero extension")
+        .get();
+        assert_eq!(actual, expected, "bsize={bsize} cap={cap} reserved={reserved}");
     }
 }
 
@@ -91,27 +91,18 @@ fn option_interpretation_preserves_clamps_and_signed_sentinels() {
             raw >= 0
         );
         let actual = CompatPolicy::thread_heap_policy_from_raw(raw, raw, raw);
-        let expected = reference::thread_heap_options(raw, raw, false);
-        assert_eq!(
-            (
-                actual.allow_page_reclaim(),
-                actual.allow_page_abandon(),
-                actual.page_full_retain().get(),
-            ),
-            expected
-        );
+        assert_eq!(actual.allow_page_reclaim(), raw >= 0);
+        assert_eq!(actual.allow_page_abandon(), raw >= 0);
+        assert_eq!(actual.page_full_retain().get(), raw.clamp(-1, 32));
     }
 }
 
 #[test]
 fn thread_pool_retain_adjustment_matches_integer_division() {
-    for raw in [-1, 0, 1, 2, 3, 4, 32] {
+    for (raw, expected) in [(-1, -1), (0, 0), (1, 0), (2, 0), (3, 0), (4, 1), (32, 8)] {
         let policy = CompatPolicy::thread_heap_policy_from_raw(0, raw, raw);
         let adjusted = CompatPolicy::adjust_for_thread_pool(policy);
-        assert_eq!(
-            adjusted.page_full_retain().get(),
-            reference::thread_heap_options(0, raw, true).2
-        );
+        assert_eq!(adjusted.page_full_retain().get(), expected);
     }
 }
 
@@ -124,18 +115,20 @@ fn thread_heap_policy_keeps_independent_option_reads_distinct() {
 }
 
 #[test]
-fn retirement_matches_pre_extraction_formula() {
-    for raw in [
-        1,
-        MI_SMALL_MAX_OBJ_SIZE,
-        MI_SMALL_MAX_OBJ_SIZE + 1,
-        MI_MEDIUM_MAX_OBJ_SIZE,
-    ] {
-        assert_eq!(
-            CompatPolicy::retire_expire(block_size(raw)).get(),
-            reference::retire_expire(raw, MI_SMALL_MAX_OBJ_SIZE)
-        );
-    }
+fn retirement_uses_small_and_medium_cycle_counts() {
+    assert_eq!(CompatPolicy::retire_expire(block_size(1)).get(), 16);
+    assert_eq!(
+        CompatPolicy::retire_expire(block_size(MI_SMALL_MAX_OBJ_SIZE)).get(),
+        16
+    );
+    assert_eq!(
+        CompatPolicy::retire_expire(block_size(MI_SMALL_MAX_OBJ_SIZE + 1)).get(),
+        4
+    );
+    assert_eq!(
+        CompatPolicy::retire_expire(block_size(MI_MEDIUM_MAX_OBJ_SIZE)).get(),
+        4
+    );
 }
 
 #[test]

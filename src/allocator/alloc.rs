@@ -14,8 +14,8 @@ use crate::allocator::page::{
 use crate::allocator::tracking::{
     MI_TRACK_ENABLED, mi_track_align, mi_track_malloc, mi_track_mem_defined, mi_track_mem_undefined,
 };
-use crate::core_types::{
-    AllocatedBlock, BorrowedHeap, DiagnosticError, ReallocOutcome, ThreadHeapLocal, ThreadHeapPtr,
+use crate::types::{
+    AllocatedBlock, DiagnosticError, HeapPtr, ReallocOutcome, ThreadHeapLocal, ThreadHeapPtr,
     UserPtr,
 };
 use crate::allocator::init::_mi_thread_id;
@@ -31,7 +31,7 @@ use crate::allocator::free::mi_free;
 use crate::allocator::init::{_mi_heap_theap, _mi_theap_default, MI_THEAP_INITASNULL};
 use crate::types::{
     MI_DEBUG_UNINIT, MI_MAX_ALIGN_SIZE, MI_PADDING, MI_PADDING_CHECK, MI_PADDING_SIZE,
-    MI_SMALL_SIZE_MAX, MI_STAT, mi_block_t, mi_heap_t, mi_theap_t,
+    MI_SMALL_SIZE_MAX, MI_STAT, Block, HeapMeta, ThreadHeap,
 };
 
 #[cfg(any(
@@ -136,9 +136,9 @@ pub use zeroed::mi_zalloc;
 /// the live page backing.
 pub(crate) unsafe fn _mi_page_malloc_zero_typed(
     local_theap: ThreadHeapLocal,
-    available: crate::core_types::AvailablePage,
-    padded: crate::core_types::PaddedSize,
-    zeroed: crate::core_types::Zeroed,
+    available: crate::types::AvailablePage,
+    padded: crate::types::PaddedSize,
+    zeroed: crate::types::Zeroed,
 ) -> AllocatedBlock {
     let theap = local_theap.ptr().as_ptr();
     let page_ptr = available.page();
@@ -210,12 +210,12 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
         unsafe { (*theap).stats.malloc_requested.increase(size - MI_PADDING_SIZE) };
     }
 
-    if zeroed == crate::core_types::Zeroed::No {
+    if zeroed == crate::types::Zeroed::No {
         // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
         // writable, so its allocation tag may be initialized.
         unsafe {
-            crate::core_types::BlockTag::write_aligned_to(
-                crate::core_types::BlockPtr::new_unchecked(block),
+            crate::types::BlockTag::write_aligned_to(
+                crate::types::BlockPtr::new_unchecked(block),
             )
         };
         // SAFETY: the page remains live with initialized huge-page metadata.
@@ -237,8 +237,8 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
         // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
         // writable, so its allocation tag may be initialized.
         unsafe {
-            crate::core_types::BlockTag::write_aligned_to(
-                crate::core_types::BlockPtr::new_unchecked(block),
+            crate::types::BlockTag::write_aligned_to(
+                crate::types::BlockPtr::new_unchecked(block),
             )
         };
         // SAFETY: the zero-state metadata proves the exclusively owned usable
@@ -250,8 +250,8 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
         // SAFETY: the popped block is nonnull and aligned, and its usable-size
         // boundary is followed by writable padding metadata.
         let (block_ptr, padding) = unsafe {
-            let block_ptr = crate::core_types::BlockPtr::new_unchecked(block);
-            let padding = crate::core_types::PaddingPtr::from_block_usable(block_ptr, usable_size);
+            let block_ptr = crate::types::BlockPtr::new_unchecked(block);
+            let padding = crate::types::PaddingPtr::from_block_usable(block_ptr, usable_size);
             (block_ptr, padding)
         };
         let padding_ptr = padding.as_ptr();
@@ -264,24 +264,24 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
         // SAFETY: the padding pointer addresses live writable metadata at the
         // end of the exclusively owned block.
         unsafe {
-            mi_track_mem_defined(padding_ptr.cast(), crate::core_types::PaddingPtr::SIZE);
+            mi_track_mem_defined(padding_ptr.cast(), crate::types::PaddingPtr::SIZE);
         }
         // SAFETY: the page remains live and its initialized key array is stable
         // throughout padding-canary construction.
-        let keys = crate::core_types::PageKeys::from_raw(unsafe { mi_page_keys(page) });
+        let keys = crate::types::PageKeys::from_raw(unsafe { mi_page_keys(page) });
         // SAFETY: the page/block witnesses refer to the same live allocation,
         // and the derived padding metadata remains exclusively writable.
         unsafe {
-            padding.write(crate::core_types::Padding::new(
-                crate::core_types::PaddingCanary::from_page_block_keys(
-                    crate::core_types::PagePtr::new_unchecked(page),
+            padding.write(crate::types::Padding::new(
+                crate::types::PaddingCanary::from_page_block_keys(
+                    crate::types::PagePtr::new_unchecked(page),
                     block_ptr,
                     keys,
                 ),
-                crate::core_types::PaddingDelta::for_usable(delta, usable_size).unwrap_or_else(
+                crate::types::PaddingDelta::for_usable(delta, usable_size).unwrap_or_else(
                     || {
                         crate::internal::mi_assert_internal!(false);
-                        crate::core_types::PaddingDelta::new_unchecked(delta as u32)
+                        crate::types::PaddingDelta::new_unchecked(delta as u32)
                     },
                 ),
             ));
@@ -324,8 +324,8 @@ pub(crate) unsafe fn _mi_page_malloc_zero_typed(
 /// allocation state, and must not unwind.
 unsafe fn mi_theap_malloc_small_zero_typed(
     theap: ThreadHeapLocal,
-    size: crate::core_types::RequestedSize,
-    zeroed: crate::core_types::Zeroed,
+    size: crate::types::RequestedSize,
+    zeroed: crate::types::Zeroed,
 ) -> Option<AllocatedBlock> {
     let local_theap = theap;
     let theap = local_theap.ptr().as_ptr();
@@ -339,13 +339,13 @@ unsafe fn mi_theap_malloc_small_zero_typed(
         unsafe {
             let tid = _mi_thread_id();
             crate::internal::mi_assert!(
-                (*(*theap).tld).thread_id == 0 || (*(*theap).tld).thread_id == tid
+                (*(*theap).tld_local()).thread_id == 0 || (*(*theap).tld_local()).thread_id == tid
             );
         }
     }
     let requested_size = size;
     if size == 0 {
-        size = crate::core_types::RequestedSize::MIN_ZERO_SIZE;
+        size = crate::types::RequestedSize::MIN_ZERO_SIZE;
     }
     let zero = zeroed.as_bool();
     if crate::internal::MI_GUARDED
@@ -354,7 +354,7 @@ unsafe fn mi_theap_malloc_small_zero_typed(
         && unsafe {
             mi_theap_malloc_use_guarded(
                 local_theap,
-                crate::core_types::EffectiveSize::new_unchecked(size),
+                crate::types::EffectiveSize::new_unchecked(size),
             )
         }
     {
@@ -373,7 +373,7 @@ unsafe fn mi_theap_malloc_small_zero_typed(
     // size calculation's representability and nonzero requirements.
     // SAFETY: `size <= MI_SMALL_SIZE_MAX` and `size > 0`, so `size + MI_PADDING_SIZE`
     // is strictly positive and cannot overflow.
-    let padded = unsafe { crate::core_types::RequestedSize::new(size).padded_unchecked() };
+    let padded = unsafe { crate::types::RequestedSize::new(size).padded_unchecked() };
     // SAFETY: the caller keeps the live current-thread heap's initialized direct
     // cache locally owned; `padded` derives from the bounded normalized request.
     let available = unsafe { _mi_theap_get_free_small_page_typed(local_theap, padded) };
@@ -417,18 +417,19 @@ unsafe fn mi_theap_malloc_small_zero_typed(
 /// reenter this heap's local allocation state, and must not unwind.
 unsafe fn mi_theap_malloc_generic(
     theap: ThreadHeapLocal,
-    layout: crate::core_types::LayoutRequest,
-    flags: crate::core_types::MallocGenericFlags,
+    layout: crate::types::LayoutRequest,
+    flags: crate::types::MallocGenericFlags,
 ) -> Option<AllocatedBlock> {
     let raw_theap = theap.ptr().as_ptr();
     let size = layout.requested().get();
-    let zero = flags.zeroed() == crate::core_types::Zeroed::Yes;
+    let zero = flags.zeroed() == crate::types::Zeroed::Yes;
     // SAFETY: the caller keeps the current-thread heap and its TLD live and
     // stable; preserve the original short-circuit owner-field reads followed
     // by the thread-id query only when both stored-owner comparisons require it.
     unsafe {
         crate::internal::mi_assert!(
-            (*(*raw_theap).tld).thread_id == 0 || (*(*raw_theap).tld).thread_id == _mi_thread_id()
+            (*(*raw_theap).tld_local()).thread_id == 0
+                || (*(*raw_theap).tld_local()).thread_id == _mi_thread_id()
         );
     }
 
@@ -463,11 +464,11 @@ unsafe fn mi_theap_malloc_generic(
 
 fn optional_alignment_or_report(
     alignment: usize,
-) -> Result<Option<crate::core_types::Alignment>, crate::core_types::AllocFailure> {
+) -> Result<Option<crate::types::Alignment>, crate::types::AllocFailure> {
     if alignment == 0 {
         return Ok(None);
     }
-    if let Some(align) = crate::core_types::Alignment::new(alignment) {
+    if let Some(align) = crate::types::Alignment::new(alignment) {
         return Ok(Some(align));
     }
     _mi_error_message_fmt(
@@ -476,7 +477,7 @@ fn optional_alignment_or_report(
             "allocation alignment must be zero or a power-of-two (alignment {alignment})\n"
         ),
     );
-    Err(crate::core_types::AllocFailure::InvalidAlignment)
+    Err(crate::types::AllocFailure::InvalidAlignment)
 }
 
 /// Whether a block of `page` that is handed out without zeroing is filled with
@@ -485,7 +486,7 @@ fn optional_alignment_or_report(
 /// # Safety
 /// `page` must be live initialized page metadata.
 #[inline(always)]
-unsafe fn mi_block_debug_fills(page: *const crate::types::mi_page_t) -> bool {
+unsafe fn mi_block_debug_fills(page: *const crate::types::Page) -> bool {
     cfg!(debug_assertions)
         && !MI_TRACK_ENABLED
         && !unsafe { crate::allocator::page::mi_page_is_huge(page) }
@@ -512,7 +513,7 @@ pub(crate) unsafe fn mi_realloc_zero_rest(newp: *mut c_void, preserved: usize) {
     // A page whose free blocks are all zero hands out zero memory, except
     // for the word that linked the block in the free list.
     let rest = if unsafe { (*page).free_is_zero && !mi_block_debug_fills(page) } {
-        size_of::<mi_block_t>().min(usable).saturating_sub(preserved)
+        size_of::<Block>().min(usable).saturating_sub(preserved)
     } else {
         usable - preserved
     };
@@ -528,10 +529,10 @@ pub(crate) unsafe fn mi_realloc_zero_rest(newp: *mut c_void, preserved: usize) {
 pub(crate) fn malloc_layout_or_report(
     size: usize,
     zero: bool,
-) -> Option<crate::core_types::LayoutRequest> {
-    let layout = match crate::core_types::Zeroed::from_bool(zero) {
-        crate::core_types::Zeroed::No => crate::core_types::LayoutRequest::malloc(size),
-        crate::core_types::Zeroed::Yes => crate::core_types::LayoutRequest::zalloc(size),
+) -> Option<crate::types::LayoutRequest> {
+    let layout = match crate::types::Zeroed::from_bool(zero) {
+        crate::types::Zeroed::No => crate::types::LayoutRequest::malloc(size),
+        crate::types::Zeroed::Yes => crate::types::LayoutRequest::zalloc(size),
     };
     match layout {
         Ok(layout) => Some(layout),
@@ -553,7 +554,7 @@ pub(crate) fn malloc_layout_or_report(
 /// Same contract as `_mi_theap_malloc_zero`.
 #[inline(always)]
 unsafe fn mi_theap_malloc_zero_fast(
-    theap: *mut mi_theap_t,
+    theap: *mut ThreadHeap,
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
@@ -564,16 +565,15 @@ unsafe fn mi_theap_malloc_zero_fast(
         // reads but never writes.
         crate::internal::mi_debug_assert!(
             // SAFETY: the contract keeps a nonnull `theap` readable for the probe.
-            unsafe { mi_theap_is_initialized(theap) }
-                || ptr::eq(theap, ptr::addr_of!(THEAP_EMPTY))
+            unsafe { mi_theap_is_initialized(theap) } || ptr::eq(theap, THEAP_EMPTY.as_ptr())
         );
         // SAFETY: a nonnull `theap` under this contract is a live current-thread heap or a
         // sentinel, which `mi_theap_malloc_small_zero_typed` accepts; the request is bounded.
         return unsafe {
             mi_theap_malloc_small_zero_typed(
                 ThreadHeapLocal::new_unchecked(theap_ptr),
-                crate::core_types::RequestedSize::new(size),
-                crate::core_types::Zeroed::from_bool(zero),
+                crate::types::RequestedSize::new(size),
+                crate::types::Zeroed::from_bool(zero),
             )
         };
     }
@@ -616,7 +616,7 @@ pub(crate) unsafe fn try_alloc_local_fast(
     let theap_ptr = ThreadHeapPtr::new(theap)?;
     // SAFETY: `0 < effective <= MI_SMALL_SIZE_MAX`, so adding padding is non-zero and cannot overflow.
     let padded_lookup =
-        unsafe { crate::core_types::RequestedSize::new(effective).padded_unchecked() };
+        unsafe { crate::types::RequestedSize::new(effective).padded_unchecked() };
     // SAFETY: `theap_ptr` is either an initialized local thread heap or a static
     // empty sentinel whose `pages_free_direct` entries are only read here.
     let local_theap = unsafe { ThreadHeapLocal::new_unchecked(theap_ptr) };
@@ -632,7 +632,7 @@ pub(crate) unsafe fn try_alloc_local_fast(
         return None;
     }
     // SAFETY: `0 < size <= effective <= MI_SMALL_SIZE_MAX`, so adding padding is non-zero and cannot overflow.
-    let padded_req = unsafe { crate::core_types::RequestedSize::new(size).padded_unchecked() };
+    let padded_req = unsafe { crate::types::RequestedSize::new(size).padded_unchecked() };
     // SAFETY: `available` witnesses a non-empty local free list with block size
     // `>= padded_lookup >= padded_req`, and the head block satisfies `align`.
     let block = unsafe {
@@ -640,7 +640,7 @@ pub(crate) unsafe fn try_alloc_local_fast(
             local_theap,
             available,
             padded_req,
-            crate::core_types::Zeroed::from_bool(zero),
+            crate::types::Zeroed::from_bool(zero),
         )
     };
     // SAFETY: `block` is the live allocation just popped from the local free list.
@@ -652,10 +652,10 @@ pub(crate) unsafe fn try_alloc_local_fast(
 /// `heap` must identify a live initialized heap owned by the current thread. Its
 /// thread-heap association must remain stable without concurrent reassignment or
 /// teardown for the returned local witness's use.
-unsafe fn mi_heap_borrowed_theap_local(heap: BorrowedHeap) -> Option<ThreadHeapLocal> {
+unsafe fn mi_heap_borrowed_theap_local(heap: HeapPtr) -> Option<ThreadHeapLocal> {
     // SAFETY: the caller keeps the heap and association live and current-thread
     // owned while the thread heap is resolved.
-    let theap = unsafe { _mi_heap_theap(heap.ptr().as_ptr()) }?;
+    let theap = unsafe { _mi_heap_theap(heap.as_ptr()) }?;
     // SAFETY: `_mi_heap_theap` resolved this live current-thread association.
     Some(unsafe { ThreadHeapLocal::new_unchecked(theap) })
 }
@@ -678,7 +678,7 @@ unsafe fn mi_heap_borrowed_theap_local(heap: BorrowedHeap) -> Option<ThreadHeapL
 /// (`size <= MI_SMALL_SIZE_MAX`), it must be zero.
 #[inline(always)]
 pub(crate) unsafe fn _mi_theap_malloc_zero_ex(
-    theap: *mut mi_theap_t,
+    theap: *mut ThreadHeap,
     size: usize,
     zero: bool,
     huge_alignment: usize,
@@ -702,7 +702,7 @@ pub(crate) unsafe fn _mi_theap_malloc_zero_ex(
             )
         }
     } else {
-        let flags = crate::core_types::MallocGenericFlags::new(layout.zeroed(), huge_alignment);
+        let flags = crate::types::MallocGenericFlags::new(layout.zeroed(), huge_alignment);
         // SAFETY: this branch proves the configured lazy-null resolver state;
         // the caller's process/TLS lifecycle permits current-thread
         // initialization and default-heap lookup.
@@ -729,8 +729,8 @@ pub(crate) unsafe fn _mi_theap_malloc_zero_ex(
 /// request.
 unsafe fn _mi_theap_malloc_zero_ex_typed(
     theap: ThreadHeapLocal,
-    layout: crate::core_types::LayoutRequest,
-    huge_alignment: Option<crate::core_types::Alignment>,
+    layout: crate::types::LayoutRequest,
+    huge_alignment: Option<crate::types::Alignment>,
 ) -> Option<AllocatedBlock> {
     let requested = layout.requested();
     let size = requested.get();
@@ -740,7 +740,7 @@ unsafe fn _mi_theap_malloc_zero_ex_typed(
         // exclusive local allocation epoch.
         unsafe { mi_theap_malloc_small_zero_typed(theap, requested, layout.zeroed()) }
     } else {
-        let flags = crate::core_types::MallocGenericFlags::new(layout.zeroed(), huge_alignment);
+        let flags = crate::types::MallocGenericFlags::new(layout.zeroed(), huge_alignment);
         // SAFETY: the function contract supplies the live current-thread heap and
         // exclusive local allocation epoch.
         unsafe { mi_theap_malloc_generic(theap, layout, flags) }
@@ -764,7 +764,7 @@ unsafe fn _mi_theap_malloc_zero_ex_typed(
 /// state, and must not unwind.
 #[inline(never)]
 pub(crate) unsafe fn _mi_theap_malloc_zero(
-    theap: *mut mi_theap_t,
+    theap: *mut ThreadHeap,
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
@@ -781,40 +781,7 @@ pub(crate) unsafe fn _mi_theap_malloc_zero(
     // SAFETY: successful resolution supplies an initialized nonnull
     // current-thread heap. The caller keeps local state exclusive and callbacks
     // valid and non-unwinding through this terminal unaligned dispatch.
-    unsafe { _mi_theap_malloc_zero_typed(ThreadHeapLocal::new_unchecked(theap), layout) }
-}
-
-/// # Safety
-/// `theap` must be a live current-thread heap with exclusive mutation rights
-/// over its local allocation state; protocol atomic remote-free publication is
-/// permitted.
-unsafe fn _mi_theap_malloc_zero_typed(
-    theap: ThreadHeapLocal,
-    layout: crate::core_types::LayoutRequest,
-) -> Option<AllocatedBlock> {
-    // SAFETY: the caller keeps the local heap epoch exclusive; the zero alignment
-    // selects ordinary unaligned small-or-generic allocation for the validated layout.
-    unsafe { _mi_theap_malloc_zero_ex_typed(theap, layout, None) }
-}
-
-/// # Safety
-/// `heap` must identify a live initialized heap owned by the current thread and
-/// retain a stable association to its local thread heap. The caller must have
-/// exclusive mutation rights over local allocation state during the call;
-/// protocol atomic remote-free publication is permitted.
-unsafe fn mi_heap_malloc_typed(
-    heap: BorrowedHeap,
-    layout: crate::core_types::LayoutRequest,
-) -> *mut c_void {
-    // SAFETY: the caller keeps the heap and its current-thread association live
-    // and stable while the local thread-heap witness is projected.
-    let Some(theap) = (unsafe { mi_heap_borrowed_theap_local(heap) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: the caller keeps the localized heap's allocation state exclusive,
-    // stable, and callback-safe through this terminal allocation dispatch.
-    unsafe { _mi_theap_malloc_zero_typed(theap, layout) }
-        .map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
+    unsafe { _mi_theap_malloc_zero_ex_typed(ThreadHeapLocal::new_unchecked(theap), layout, None) }
 }
 
 #[cfg(any(
@@ -825,7 +792,7 @@ unsafe fn mi_heap_malloc_typed(
 pub(crate) fn calloc_request_or_report(
     count: usize,
     size: usize,
-) -> Option<crate::core_types::CallocRequest> {
+) -> Option<crate::types::CallocRequest> {
     let total = if count == 1 {
         size
     } else if let Some(total) = count.checked_mul(size) {
@@ -837,7 +804,7 @@ pub(crate) fn calloc_request_or_report(
         );
         return None;
     };
-    match crate::core_types::CallocRequest::from_checked_total(total) {
+    match crate::types::CallocRequest::from_checked_total(total) {
         Ok(req) => Some(req),
         Err(_) => {
             _mi_error_message_fmt(
@@ -891,12 +858,12 @@ pub(crate) unsafe fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
 unsafe fn mi_realloc_old_allocation(
     p: *mut c_void,
     msg: &'static str,
-) -> Option<crate::core_types::OldAllocation> {
+) -> Option<crate::types::OldAllocation> {
     // SAFETY: the caller keeps the nonnull allocation and its metadata stable;
     // `msg` remains a readable NUL-terminated diagnostic string while pointer
     // validation derives the matching page and block location.
     let lookup = unsafe { crate::allocator::free::mi_validate_pointer(p, msg) };
-    let crate::core_types::PointerLookup::Valid(valid) = lookup else {
+    let crate::types::PointerLookup::Valid(valid) = lookup else {
         return None;
     };
     let (user, page, location) = valid.into_parts();
@@ -905,7 +872,7 @@ unsafe fn mi_realloc_old_allocation(
     // caller keeps that geometry live and stable through the returned witness.
     unsafe {
         let usable = crate::allocator::free::mi_usable_size_from_validated_location(page, location);
-        Some(crate::core_types::OldAllocation::from_validated_parts(
+        Some(crate::types::OldAllocation::from_validated_parts(
             user, usable, page,
         ))
     }
@@ -933,8 +900,8 @@ unsafe fn mi_realloc_old_allocation(
 #[inline(always)]
 unsafe fn mi_theap_realloc_validated_core(
     theap: ThreadHeapLocal,
-    old: Option<crate::core_types::OldAllocation>,
-    layout: crate::core_types::LayoutRequest,
+    old: Option<crate::types::OldAllocation>,
+    layout: crate::types::LayoutRequest,
     in_place_grow: bool,
 ) -> Option<ReallocOutcome> {
     let p = old
@@ -966,11 +933,11 @@ unsafe fn mi_theap_realloc_validated_core(
     // exclusive and `layout` is validated. A zeroed request is allocated without
     // zeroing: the prefix is about to be copied over, and `mi_realloc_zero_rest`
     // zeroes the rest only if needed.
-    let block = unsafe { _mi_theap_malloc_zero_typed(theap, layout.unzeroed()) }?;
+    let block = unsafe { _mi_theap_malloc_zero_ex_typed(theap, layout.unzeroed(), None) }?;
     let newp = block.as_c_void();
     let preserve =
-        old.map(|old| crate::core_types::PreserveBytes::new(old.usable(), new_requested));
-    if layout.zeroed() == crate::core_types::Zeroed::Yes {
+        old.map(|old| crate::types::PreserveBytes::new(old.usable(), new_requested));
+    if layout.zeroed() == crate::types::Zeroed::Yes {
         // SAFETY: `newp` was just allocated unzeroed and its page is untouched since.
         unsafe { mi_realloc_zero_rest(newp, preserve.map_or(0, |preserve| preserve.get())) };
     } else if newsize == 0 {
@@ -1005,14 +972,14 @@ unsafe fn mi_theap_realloc_validated_core(
 /// free, realloc, or teardown for as long as the returned `OldAllocation` is
 /// used. Diagnostic callbacks and their opaque arguments must remain valid, must
 /// not incompatibly reenter allocator state, and must not unwind.
-enum ReallocTarget {
+pub(crate) enum ReallocTarget {
     Fresh,
-    Existing(crate::core_types::OldAllocation),
+    Existing(crate::types::OldAllocation),
     Invalid,
 }
 
-unsafe fn mi_realloc_old_from_ptr(p: *mut c_void) -> ReallocTarget {
-    let Some(_user) = crate::core_types::UserPtr::new(p) else {
+pub(crate) unsafe fn mi_realloc_old_from_ptr(p: *mut c_void) -> ReallocTarget {
+    let Some(_user) = crate::types::UserPtr::new(p) else {
         return ReallocTarget::Fresh;
     };
     // SAFETY: the caller keeps this nonnull allocator allocation and its
@@ -1020,25 +987,6 @@ unsafe fn mi_realloc_old_from_ptr(p: *mut c_void) -> ReallocTarget {
     match unsafe { mi_realloc_old_allocation(p, "mi_realloc") } {
         Some(old) => ReallocTarget::Existing(old),
         None => ReallocTarget::Invalid,
-    }
-}
-
-/// # Safety
-/// If `p` is nonnull, it must identify a live allocation returned by this allocator. Its page and
-/// block metadata must remain stable, without concurrent free or realloc, for as long as the
-/// returned request is used; the returned request does not extend this lifetime.
-pub(crate) unsafe fn mi_realloc_request_from_ptr(
-    p: *mut c_void,
-    layout: crate::core_types::LayoutRequest,
-) -> Option<crate::core_types::ReallocRequest> {
-    // SAFETY: the caller supplies the allocator allocation lifetime and metadata stability needed
-    // by the returned request.
-    match unsafe { mi_realloc_old_from_ptr(p) } {
-        ReallocTarget::Existing(old) => {
-            Some(crate::core_types::ReallocRequest::from_existing(old, layout))
-        }
-        ReallocTarget::Fresh => Some(crate::core_types::ReallocRequest::from_null(layout)),
-        ReallocTarget::Invalid => None,
     }
 }
 
@@ -1056,55 +1004,23 @@ pub(crate) unsafe fn mi_realloc_request_from_ptr(
 /// `p` requests a new allocation. An in-place success returns the still-live old allocation; a
 /// moved success copies the preserved prefix, frees the old allocation, and returns the new one.
 #[inline(always)]
-pub(crate) unsafe fn mi_theap_realloc_layout(
-    theap: *mut mi_theap_t,
+pub(crate) unsafe fn theap_realloc_layout(
+    theap: *mut ThreadHeap,
     p: *mut c_void,
-    layout: crate::core_types::LayoutRequest,
-) -> *mut c_void {
-    // SAFETY: the caller keeps the optional old allocator allocation and its metadata live and
-    // stable through disposition.
+    layout: crate::types::LayoutRequest,
+    in_place_grow: bool,
+) -> Option<ReallocOutcome> {
     let old = match unsafe { mi_realloc_old_from_ptr(p) } {
         ReallocTarget::Fresh => None,
         ReallocTarget::Existing(old) => Some(old),
-        ReallocTarget::Invalid => return ptr::null_mut(),
+        ReallocTarget::Invalid => return None,
     };
-    // SAFETY: the raw heap satisfies the supported lazy/default or live current-thread protocol.
-    // Localization failure does not consume the already validated old allocation.
-    let Some(theap) = (unsafe { _mi_theap_or_default_typed(theap) }) else {
-        return ptr::null_mut();
-    };
-    // SAFETY: localization establishes a live current-thread heap whose local allocation state is
-    // exclusively mutable. The optional old allocation remains live and stable through the core
-    // disposition, and `layout.zeroed()` carries the typed zero-new-tail policy exactly.
-    unsafe {
-        mi_theap_realloc_validated_core(ThreadHeapLocal::new_unchecked(theap), old, layout, false)
-    }
-    .map_or(ptr::null_mut(), ReallocOutcome::as_c_void)
-}
-
-/// # Safety
-/// `theap` may be null only where the supported lazy/default heap protocol accepts it; otherwise
-/// it must resolve to a live initialized current-thread heap with exclusive local allocation
-/// mutation and no concurrent teardown or non-protocol mutation. Protocol atomic remote-free
-/// publication is permitted. If `req` contains an old allocation, it and its page and block
-/// metadata must remain live and stable, without concurrent free or realloc, until this call
-/// returns or consumes it; the request does not extend those lifetimes.
-pub(crate) unsafe fn mi_theap_realloc_request_raw(
-    theap: *mut mi_theap_t,
-    req: crate::core_types::ReallocRequest,
-    in_place_grow: bool,
-) -> Option<ReallocOutcome> {
-    // SAFETY: the raw heap satisfies the supported lazy/default or live current-thread protocol;
-    // localization failure does not consume the request's old allocation.
     let theap = unsafe { _mi_theap_or_default_typed(theap) }?;
-    // SAFETY: localization establishes the live current-thread heap witness and exclusive local
-    // mutation. The request's old allocation remains stable through disposition and its layout is
-    // validated.
     unsafe {
         mi_theap_realloc_validated_core(
             ThreadHeapLocal::new_unchecked(theap),
-            req.old(),
-            req.new_layout(),
+            old,
+            layout,
             in_place_grow,
         )
     }
@@ -1124,20 +1040,16 @@ pub(crate) unsafe fn mi_theap_realloc_request_raw(
 ))]
 #[inline]
 pub unsafe fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
-    match malloc_layout_or_report(newsize, false) {
-        Some(layout) => unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, layout) },
-        None => core::ptr::null_mut(),
-    }
+    unsafe { realloc_with_usable(p, newsize, false, false) }
+        .map_or(ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
 /// # Safety
 /// `p` must be null or identify a live allocation returned by this allocator.
 #[inline]
 pub(crate) unsafe fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_void {
-    match malloc_layout_or_report(newsize, true) {
-        Some(layout) => unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, layout) },
-        None => core::ptr::null_mut(),
-    }
+    unsafe { realloc_with_usable(p, newsize, true, false) }
+        .map_or(ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
 /// # Safety
@@ -1147,7 +1059,8 @@ pub(crate) unsafe fn mi_recalloc(p: *mut c_void, count: usize, size: usize) -> *
     let Some(req) = calloc_request_or_report(count, size) else {
         return ptr::null_mut();
     };
-    unsafe { mi_theap_realloc_layout(_mi_theap_default(), p, req.layout()) }
+    unsafe { theap_realloc_layout(_mi_theap_default(), p, req.layout(), false) }
+        .map_or(ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
 /// Internal fast-path allocation returning both pointer and block usable size
@@ -1167,11 +1080,11 @@ pub(crate) unsafe fn alloc_with_usable(size: usize, zero: bool) -> Option<Alloca
 /// `heap` must be a live initialized heap owned by the calling thread.
 #[inline]
 pub(crate) unsafe fn heap_alloc_with_usable(
-    heap: *mut mi_heap_t,
+    heap: *mut HeapMeta,
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
-    let heap = unsafe { BorrowedHeap::from_allocation_raw(heap) }?;
+    let heap = HeapPtr::new(heap)?;
     let theap = unsafe { mi_heap_borrowed_theap_local(heap) }?;
     unsafe { mi_theap_malloc_zero_fast(theap.ptr().as_ptr(), size, zero) }
 }
@@ -1188,8 +1101,7 @@ pub(crate) unsafe fn realloc_with_usable(
     in_place_grow: bool,
 ) -> Option<ReallocOutcome> {
     let layout = malloc_layout_or_report(newsize, zero)?;
-    let req = unsafe { mi_realloc_request_from_ptr(p, layout) }?;
-    unsafe { mi_theap_realloc_request_raw(_mi_theap_default(), req, in_place_grow) }
+    unsafe { theap_realloc_layout(_mi_theap_default(), p, layout, in_place_grow) }
 }
 
 /// Internal isolated-heap reallocation returning pre/post usable block sizes.
@@ -1199,17 +1111,21 @@ pub(crate) unsafe fn realloc_with_usable(
 /// or a live allocation belonging to `heap`.
 #[inline]
 pub(crate) unsafe fn heap_realloc_with_usable(
-    heap: *mut mi_heap_t,
+    heap: *mut HeapMeta,
     p: *mut c_void,
     newsize: usize,
     zero: bool,
     in_place_grow: bool,
 ) -> Option<ReallocOutcome> {
-    let heap = unsafe { BorrowedHeap::from_allocation_raw(heap) }?;
+    let heap = HeapPtr::new(heap)?;
     let layout = malloc_layout_or_report(newsize, zero)?;
-    let req = unsafe { mi_realloc_request_from_ptr(p, layout) }?;
+    let old = match unsafe { mi_realloc_old_from_ptr(p) } {
+        ReallocTarget::Fresh => None,
+        ReallocTarget::Existing(old) => Some(old),
+        ReallocTarget::Invalid => return None,
+    };
     let theap = unsafe { mi_heap_borrowed_theap_local(heap) }?;
-    unsafe { mi_theap_realloc_validated_core(theap, req.old(), req.new_layout(), in_place_grow) }
+    unsafe { mi_theap_realloc_validated_core(theap, old, layout, in_place_grow) }
 }
 
 /// # Safety
@@ -1229,8 +1145,8 @@ pub(crate) unsafe fn heap_realloc_with_usable(
 /// `None`; otherwise the returned user pointer lies within the block and the caller retains
 /// allocation ownership.
 unsafe fn mi_block_ptr_set_guarded(
-    block: crate::core_types::GuardedBlock,
-    obj_size: crate::core_types::UsableSize,
+    block: crate::types::GuardedBlock,
+    obj_size: crate::types::UsableSize,
 ) -> Option<UserPtr> {
     let block = block.block().as_ptr();
     let obj_size = obj_size.get();
@@ -1246,7 +1162,7 @@ unsafe fn mi_block_ptr_set_guarded(
     // SAFETY: this guarded allocation exclusively owns non-atomic page metadata
     // and publishes the interior-pointer state before geometry validation.
     unsafe {
-        mi_page_set_has_interior_pointers(crate::core_types::PagePtr::new_unchecked(page), true);
+        mi_page_set_has_interior_pointers(crate::types::PagePtr::new_unchecked(page), true);
     }
     // SAFETY: the caller keeps the page's initialized block-size metadata live
     // and stable through this operation.
@@ -1255,9 +1171,9 @@ unsafe fn mi_block_ptr_set_guarded(
     // frozen and readable for the guarded allocation operation.
     let os_page_size = _mi_os_page_size_typed().get();
     crate::internal::mi_assert_internal!(
-        block_size >= obj_size + os_page_size + size_of::<mi_block_t>()
+        block_size >= obj_size + os_page_size + size_of::<Block>()
     );
-    if block_size < obj_size + os_page_size + size_of::<mi_block_t>() {
+    if block_size < obj_size + os_page_size + size_of::<Block>() {
         // SAFETY: failed geometry consumes this unpublished guarded block by
         // its sole terminal free, with no later block or page access.
         unsafe { mi_free(block.cast()) };
@@ -1287,7 +1203,7 @@ unsafe fn mi_block_ptr_set_guarded(
     }
 
     let mut offset = block_size - os_page_size - obj_size;
-    crate::internal::mi_assert_internal!(offset > size_of::<mi_block_t>());
+    crate::internal::mi_assert_internal!(offset > size_of::<Block>());
     crate::internal::mi_assert_internal!(offset <= crate::types::MI_PAGE_MAX_OVERALLOC_ALIGN);
     if offset > crate::types::MI_PAGE_MAX_OVERALLOC_ALIGN {
         offset = crate::types::MI_PAGE_MAX_OVERALLOC_ALIGN;
@@ -1299,7 +1215,7 @@ unsafe fn mi_block_ptr_set_guarded(
         let p = block.cast::<u8>().add(offset).cast::<c_void>();
         crate::internal::mi_assert_internal!(p.cast::<u8>() == guard_page.sub(obj_size));
         mi_track_align(block.cast(), p, offset, obj_size);
-        mi_track_mem_defined(block.cast(), size_of::<mi_block_t>());
+        mi_track_mem_defined(block.cast(), size_of::<Block>());
         Some(UserPtr::new_unchecked(p))
     }
 }
@@ -1323,7 +1239,7 @@ unsafe fn mi_block_ptr_set_guarded(
 /// initialization rejects the backing geometry, that helper frees the unpublished backing exactly
 /// once before this call returns null.
 pub(crate) unsafe fn _mi_theap_malloc_guarded(
-    theap: *mut mi_theap_t,
+    theap: *mut ThreadHeap,
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
@@ -1350,16 +1266,16 @@ pub(crate) unsafe fn _mi_theap_malloc_guarded(
         _mi_align_up(size, MI_MAX_ALIGN_SIZE)
     };
     let bsize = _mi_align_up(
-        _mi_align_up(obj_size, MI_MAX_ALIGN_SIZE) + size_of::<mi_block_t>(),
+        _mi_align_up(obj_size, MI_MAX_ALIGN_SIZE) + size_of::<Block>(),
         MI_MAX_ALIGN_SIZE,
     );
     let req_size = _mi_align_up(bsize + os_page_size, os_page_size);
     // SAFETY: the size rejection above bounds every alignment addition, so this
     // padded request contains its header, object, and trailing guard page.
     let layout = unsafe {
-        crate::core_types::LayoutRequest::from_padded_unchecked(
-            crate::core_types::PaddedSize::new_unchecked(req_size),
-            crate::core_types::Zeroed::No,
+        crate::types::LayoutRequest::from_padded_unchecked(
+            crate::types::PaddedSize::new_unchecked(req_size),
+            crate::types::Zeroed::No,
         )
     };
     // SAFETY: the raw heap satisfies the supported lazy/default or live
@@ -1371,22 +1287,22 @@ pub(crate) unsafe fn _mi_theap_malloc_guarded(
         _mi_malloc_generic_typed(
             theap_typed,
             layout,
-            crate::core_types::MallocGenericFlags::new(crate::core_types::Zeroed::No, None),
+            crate::types::MallocGenericFlags::new(crate::types::Zeroed::No, None),
         )
     }?;
-    let block = allocated.as_c_void().cast::<mi_block_t>();
+    let block = allocated.as_c_void().cast::<Block>();
     // SAFETY: the nonnull unpublished generic block is the sole guarded-block
     // transition input; its tag must be initialized before guarded setup.
-    let block_ptr = unsafe { crate::core_types::BlockPtr::new_unchecked(block) };
+    let block_ptr = unsafe { crate::types::BlockPtr::new_unchecked(block) };
     // SAFETY: exclusive ownership permits this guarded tag publication.
-    unsafe { crate::core_types::BlockTag::write_guarded_to(block_ptr) };
+    unsafe { crate::types::BlockTag::write_guarded_to(block_ptr) };
     // SAFETY: guarded request construction and allocator size-class bounds
     // establish the helper's geometry contract; it consumes and frees once on
     // rejection, or returns the in-block user address on success.
     let user = unsafe {
         mi_block_ptr_set_guarded(
-            crate::core_types::GuardedBlock::after_guarded_detection(block_ptr),
-            crate::core_types::UsableSize::new(obj_size),
+            crate::types::GuardedBlock::after_guarded_detection(block_ptr),
+            crate::types::UsableSize::new(obj_size),
         )
     }?;
     let p = user.as_ptr();

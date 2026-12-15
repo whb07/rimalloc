@@ -1,180 +1,89 @@
-//! Guarded allocation configuration types.
+//! Guarded allocation sampling state and decision logic.
 
-/// Minimum guarded allocation request size.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct GuardedSizeMin(usize);
-
-impl GuardedSizeMin {
-    #[inline(always)]
-    pub(crate) const fn new(size: usize) -> Self {
-        Self(size)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-}
-
-/// Maximum guarded allocation request size.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct GuardedSizeMax(usize);
-
-impl GuardedSizeMax {
-    #[inline(always)]
-    pub(crate) const fn new(size: usize) -> Self {
-        Self(size)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-}
-
-/// Guarded allocation sample rate.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct GuardedSampleRate(usize);
-
-impl GuardedSampleRate {
-    #[inline(always)]
-    pub(crate) const fn new(rate: usize) -> Self {
-        Self(rate)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_zero(self) -> bool {
-        self.0 == 0
-    }
-}
-
-/// Guarded allocation countdown until the next sample attempt.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct GuardedSampleCount(usize);
-
-impl GuardedSampleCount {
-    #[inline(always)]
-    pub(crate) const fn new(count: usize) -> Self {
-        Self(count)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-
-    #[inline(always)]
-    pub(crate) const fn decrement_wrapping(self) -> Self {
-        Self(self.0.wrapping_sub(1))
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_zero(self) -> bool {
-        self.0 == 0
-    }
-}
-
-/// Typed view of guarded allocation sampling configuration.
+/// Embedded per-thread-heap guarded allocation sampling state.
+#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct GuardedConfig {
-    size_min: GuardedSizeMin,
-    size_max: GuardedSizeMax,
-    sample_rate: GuardedSampleRate,
-    sample_count: GuardedSampleCount,
+pub(crate) struct GuardedSampler {
+    size_min: usize,
+    size_max: usize,
+    sample_rate: usize,
+    sample_count: usize,
 }
 
-impl GuardedConfig {
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) const fn new(
-        size_min: GuardedSizeMin,
-        size_max: GuardedSizeMax,
-        sample_rate: GuardedSampleRate,
-        sample_count: GuardedSampleCount,
-    ) -> Option<Self> {
-        if size_min.get() <= size_max.get() {
-            Some(Self {
-                size_min,
-                size_max,
-                sample_rate,
-                sample_count,
-            })
-        } else {
-            None
-        }
-    }
+impl GuardedSampler {
+    /// Disabled sampler used by static sentinels and unconfigured thread heaps.
+    ///
+    /// `sample_count == 1` with `sample_rate == 0` causes [`Self::decide`] to
+    /// return [`GuardedDecision::SkipUnchanged`] without ever mutating the
+    /// sentinel.
+    pub(crate) const DISABLED: Self = Self {
+        size_min: 0,
+        size_max: 0,
+        sample_rate: 0,
+        sample_count: 1,
+    };
 
     #[inline(always)]
-    pub(crate) const fn from_clamped_raw(
+    pub(crate) const fn from_clamped(
         size_min: usize,
         size_max: usize,
         sample_rate: usize,
         sample_count: usize,
     ) -> Self {
-        let size_min = GuardedSizeMin::new(size_min);
-        let size_max = if size_max < size_min.get() {
-            GuardedSizeMax::new(size_min.get())
-        } else {
-            GuardedSizeMax::new(size_max)
-        };
         Self {
             size_min,
-            size_max,
-            sample_rate: GuardedSampleRate::new(sample_rate),
-            sample_count: GuardedSampleCount::new(sample_count),
+            size_max: if size_max < size_min { size_min } else { size_max },
+            sample_rate,
+            sample_count,
         }
     }
 
     #[inline(always)]
-    pub(crate) const fn size_min(self) -> GuardedSizeMin {
-        self.size_min
-    }
-
-    #[inline(always)]
-    pub(crate) const fn size_max(self) -> GuardedSizeMax {
-        self.size_max
-    }
-
-    #[inline(always)]
-    pub(crate) const fn sample_rate(self) -> GuardedSampleRate {
+    pub(crate) const fn sample_rate(&self) -> usize {
         self.sample_rate
     }
 
     #[inline(always)]
-    pub(crate) const fn sample_count(self) -> GuardedSampleCount {
+    pub(crate) fn set_sample_rate(&mut self, rate: usize) {
+        self.sample_rate = rate;
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) const fn sample_count(&self) -> usize {
         self.sample_count
     }
 
     #[inline(always)]
-    pub(crate) const fn contains_size(self, size: usize) -> bool {
-        size >= self.size_min.get() && size <= self.size_max.get()
+    pub(crate) fn set_sample_count(&mut self, count: usize) {
+        self.sample_count = count;
     }
 
     #[inline(always)]
-    pub(crate) const fn decide(self, size: usize) -> GuardedDecision {
-        let count = self.sample_count.decrement_wrapping();
-        if !count.is_zero() {
+    pub(crate) const fn contains_size(&self, size: usize) -> bool {
+        size >= self.size_min && size <= self.size_max
+    }
+
+    /// Compute the guarded-sampling decision for `size` without mutating `self`.
+    ///
+    /// Returning the next `sample_count` separately lets read-only static
+    /// sentinels avoid any mutable borrow or write.
+    #[inline(always)]
+    pub(crate) const fn decide(&self, size: usize) -> GuardedDecision {
+        let count = self.sample_count.wrapping_sub(1);
+        if count != 0 {
             GuardedDecision::SkipAndUpdate {
                 next_sample_count: count,
             }
-        } else if self.contains_size(size) && !self.sample_rate.is_zero() {
+        } else if self.contains_size(size) && self.sample_rate != 0 {
             GuardedDecision::UseGuarded {
-                next_sample_count: GuardedSampleCount::new(self.sample_rate.get()),
+                next_sample_count: self.sample_rate,
             }
-        } else if self.sample_rate.is_zero() {
+        } else if self.sample_rate == 0 {
             GuardedDecision::SkipUnchanged
         } else {
             GuardedDecision::SkipAndUpdate {
-                next_sample_count: GuardedSampleCount::new(1),
+                next_sample_count: 1,
             }
         }
     }
@@ -183,18 +92,14 @@ impl GuardedConfig {
 /// Result of guarded allocation sampling for one allocation request.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum GuardedDecision {
-    UseGuarded {
-        next_sample_count: GuardedSampleCount,
-    },
-    SkipAndUpdate {
-        next_sample_count: GuardedSampleCount,
-    },
+    UseGuarded { next_sample_count: usize },
+    SkipAndUpdate { next_sample_count: usize },
     SkipUnchanged,
 }
 
 impl GuardedDecision {
     #[inline(always)]
-    pub(crate) const fn next_sample_count(self) -> Option<GuardedSampleCount> {
+    pub(crate) const fn next_sample_count(self) -> Option<usize> {
         match self {
             Self::UseGuarded { next_sample_count } | Self::SkipAndUpdate { next_sample_count } => {
                 Some(next_sample_count)

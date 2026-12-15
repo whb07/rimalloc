@@ -1,12 +1,12 @@
 use super::*;
-use crate::core_types::{ActivePage, LocalPage, PagePtr};
-use crate::types::{mi_block_t, mi_page_t};
+use crate::types::{ActivePage, LocalPage, PagePtr};
+use crate::types::{Block, Page};
 use core::{mem::MaybeUninit, ptr};
 
 #[test]
 fn encoded_pointer_round_trips_block_and_null() {
-    let mut page = MaybeUninit::<mi_page_t>::uninit();
-    let mut block = mi_block_t::default();
+    let mut page = MaybeUninit::<Page>::uninit();
+    let mut block = Block::default();
     unsafe {
         let raw_page = page.as_mut_ptr();
         #[cfg(any(
@@ -20,7 +20,7 @@ fn encoded_pointer_round_trips_block_and_null() {
         let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
 
         let keys = page_ptr.keys();
-        let encoded = EncodedPtr::encode_block(Some(block_ptr), page_ptr, keys);
+        let encoded = EncodedWord::encode_block(Some(block_ptr), page_ptr, keys);
         assert_eq!(
             encoded
                 .decode_block(block_ptr.as_ptr(), page_ptr, keys)
@@ -28,7 +28,7 @@ fn encoded_pointer_round_trips_block_and_null() {
             Some(block_ptr.as_ptr())
         );
 
-        let encoded_null = EncodedPtr::encode_block(None, page_ptr, keys);
+        let encoded_null = EncodedWord::encode_block(None, page_ptr, keys);
         assert!(
             encoded_null
                 .decode_block(block_ptr.as_ptr(), page_ptr, keys)
@@ -39,21 +39,21 @@ fn encoded_pointer_round_trips_block_and_null() {
 
 #[test]
 fn block_tag_explicit_aligned_write_is_not_guarded() {
-    let mut block = mi_block_t::default();
+    let mut block = Block::default();
     unsafe {
         let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
         BlockTag::write_guarded_to(block_ptr);
-        assert!(BlockLink::is_guarded_raw(ptr::addr_of!(block)));
+        assert!(BlockTag::is_guarded_raw(ptr::addr_of!(block)));
 
         BlockTag::write_aligned_to(block_ptr);
-        assert!(!BlockLink::is_guarded_raw(ptr::addr_of!(block)));
+        assert!(!BlockTag::is_guarded_raw(ptr::addr_of!(block)));
     }
 }
 
 #[test]
 fn available_pop_consumes_available_page_witness() {
-    let mut page = MaybeUninit::<mi_page_t>::uninit();
-    let mut block = mi_block_t::default();
+    let mut page = MaybeUninit::<Page>::uninit();
+    let mut block = Block::default();
     unsafe {
         let raw_page = page.as_mut_ptr();
         #[cfg(any(
@@ -80,8 +80,8 @@ fn available_pop_consumes_available_page_witness() {
 
 #[test]
 fn owner_push_requires_free_block_witness() {
-    let mut page = MaybeUninit::<mi_page_t>::uninit();
-    let mut block = mi_block_t::default();
+    let mut page = MaybeUninit::<Page>::uninit();
+    let mut block = Block::default();
     unsafe {
         let raw_page = page.as_mut_ptr();
         #[cfg(any(

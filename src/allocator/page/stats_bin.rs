@@ -1,5 +1,5 @@
 use crate::allocator::stats::MI_BIN_HUGE;
-use crate::types::{MI_BIN_FULL, mi_page_t};
+use crate::types::{MI_BIN_FULL, Page};
 
 use super::{mi_bin_from_block_size, mi_page_block_size, mi_page_is_huge, mi_page_is_in_full};
 
@@ -15,7 +15,7 @@ use super::{mi_bin_from_block_size, mi_page_block_size, mi_page_is_huge, mi_page
 /// callback and opaque argument reached by an assertion must remain valid and
 /// must not unwind.
 #[inline]
-pub(crate) unsafe fn mi_page_bin_typed(page: *const mi_page_t) -> crate::core_types::Bin {
+pub(crate) unsafe fn mi_page_bin_typed(page: *const Page) -> crate::types::Bin {
     // SAFETY: the caller keeps this live page's initialized full flag stable for the first
     // classification read, which intentionally precedes all huge-page metadata reads.
     let bin = if unsafe { mi_page_is_in_full(page) } {
@@ -30,25 +30,25 @@ pub(crate) unsafe fn mi_page_bin_typed(page: *const mi_page_t) -> crate::core_ty
         // SAFETY: the remaining normal page has a live initialized nonzero block size stable for
         // this read and unchecked typed materialization.
         let block_size =
-            unsafe { crate::core_types::BlockSize::new_unchecked(mi_page_block_size(page)) };
+            unsafe { crate::types::BlockSize::new_unchecked(mi_page_block_size(page)) };
         mi_bin_from_block_size(block_size).as_usize()
     };
     crate::internal::mi_assert_internal!(bin <= MI_BIN_FULL);
     crate::internal::mi_debug_assert!(u16::try_from(bin).is_ok());
     // SAFETY: `MI_BIN_FULL` is the last valid bin, and the assertion above proves `bin` fits the
     // fixed queue table and the `u16` representation.
-    unsafe { crate::core_types::Bin::new_unchecked(bin as u16) }
+    unsafe { crate::types::Bin::new_unchecked(bin as u16) }
 }
 
 #[inline]
 pub(crate) unsafe fn _mi_page_stats_bin_typed(
-    page: *const mi_page_t,
-) -> crate::core_types::StatsBin {
+    page: *const Page,
+) -> crate::types::StatsBin {
     unsafe {
         let bin = if mi_page_is_huge(page) {
             MI_BIN_HUGE
         } else {
-            mi_bin_from_block_size(crate::core_types::BlockSize::new_unchecked(
+            mi_bin_from_block_size(crate::types::BlockSize::new_unchecked(
                 mi_page_block_size(page),
             ))
             .as_usize()
@@ -56,14 +56,14 @@ pub(crate) unsafe fn _mi_page_stats_bin_typed(
         crate::internal::mi_assert_internal!(bin <= MI_BIN_HUGE);
         crate::internal::mi_debug_assert!(u16::try_from(bin).is_ok());
         // SAFETY: the assertion above proves `bin <= MI_BIN_HUGE`.
-        crate::core_types::StatsBin::new_unchecked(bin as u16)
+        crate::types::StatsBin::new_unchecked(bin as u16)
     }
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline(never)]
-pub(crate) unsafe fn _mi_page_stats_bin(page: *const mi_page_t) -> usize {
+pub(crate) unsafe fn _mi_page_stats_bin(page: *const Page) -> usize {
     unsafe {
         let bin = _mi_page_stats_bin_typed(page).as_usize();
         crate::internal::mi_assert_internal!(bin <= MI_BIN_HUGE);

@@ -2,7 +2,7 @@ use core::num::NonZeroU16;
 
 use crate::allocator::options::{OptionId, option_get, option_get_fast};
 use crate::allocator::page::MI_SMALL_MAX_OBJ_SIZE;
-use crate::core_types::{
+use crate::types::{
     BlockSize, PageCapacity, PageReclaimLimit, PageReclaimOnFree, ReservedBlockCount,
 };
 use crate::types::MI_SMALL_SIZE_MAX;

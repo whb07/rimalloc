@@ -8,9 +8,9 @@ use crate::allocator::init::mi_heap_main;
 use crate::allocator::init::{_mi_heap_theap_peek, mi_visit_heaps};
 use crate::allocator::thread_heap::mi_theap_is_initialized;
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-use crate::core_types::{BorrowedHeap, HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
+use crate::types::{HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
 #[cfg(mi_os_process)]
-use crate::types::mi_heap_t;
+use crate::types::HeapMeta;
 
 pub const MI_BIN_HUGE: usize = 73;
 pub const MI_LARGE_MAX_OBJ_WSIZE: usize = 8192 * size_of::<usize>();
@@ -99,8 +99,7 @@ unsafe fn merge_local_theap_to_heap<'a>(theap: ThreadHeapLocal) -> Option<&'a At
 /// thread heap, that thread heap must be current-thread owned and exclusively accessible for its
 /// stats merge.
 #[cfg(any(mi_os_process, feature = "bench-diagnostics"))]
-unsafe fn heap_stats_borrowed<'a>(heap: BorrowedHeap) -> Option<&'a AtomicStats> {
-    let heap = heap.ptr();
+unsafe fn heap_stats_borrowed<'a>(heap: HeapPtr) -> Option<&'a AtomicStats> {
     // SAFETY: reading current-thread initialization state does not access the borrowed heap.
     if !unsafe { crate::allocator::init::_mi_thread_is_initialized() } {
         // SAFETY: `heap` remains live for `'a`; `AtomicStats` permits shared concurrent reads.
@@ -120,7 +119,7 @@ unsafe fn heap_stats_borrowed<'a>(heap: BorrowedHeap) -> Option<&'a AtomicStats>
 /// # Safety
 /// `heap` must be null or identify a live initialized heap with a live associated subprocess.
 #[cfg(mi_os_process)]
-pub(crate) unsafe fn mi_heap_stats_merge_to_subproc(heap: *mut mi_heap_t) {
+pub(crate) unsafe fn mi_heap_stats_merge_to_subproc(heap: *mut HeapMeta) {
     let heap = if heap.is_null() {
         // SAFETY: the runtime keeps the initialized main heap live.
         unsafe { HeapPtr::new_unchecked(mi_heap_main()) }
@@ -149,7 +148,7 @@ pub(crate) fn subproc_stats_snapshot() -> LocalStats {
     let mut stats = unsafe { (*subproc).stats.snapshot() };
     unsafe {
         mi_visit_heaps(|heap| {
-            if let Some(heap_stats) = heap_stats_borrowed(BorrowedHeap::new_unchecked(heap)) {
+            if let Some(heap_stats) = heap_stats_borrowed(heap) {
                 stats.add_atomic(heap_stats);
             }
             true

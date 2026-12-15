@@ -1,31 +1,60 @@
 //! Required types for page typestate signatures referenced in freelist_wrappers.
 
-use super::freelist_wrappers::{AvailableFreeList, LocalFreeList};
-use super::ptr::{PagePtr, ThreadHeapPtr};
+use super::atomic::{PublishedRemoteHead, RemotePushResult};
+use super::freelist_wrappers::{AvailableFreeList, LocalFreeList, mi_block_set_next_typed};
+use super::ptr::{BlockPtr, PagePtr, ThreadHeapPtr};
+use super::validation::{FreeBlock, PoppedBlock};
 use core::{marker::PhantomData, ptr};
+
+/// Common statically dispatched capability for page owners that can collect
+/// and recycle page-local and remote free lists (`LocalPage`, `OwnedAbandonedPage`).
+pub(crate) trait PageFreeListOwner {
+    fn page(&self) -> PagePtr;
+
+    /// Publish a recycled local list as the page's available list.
+    ///
+    /// # Safety
+    /// `local` must be the current non-empty local free list for this page, the
+    /// current available list must be empty, and the caller must hold exclusive
+    /// write access to both page-local list fields and `free_is_zero`.
+    #[inline(always)]
+    unsafe fn transfer_local_to_available(&self, local: LocalFreeList) {
+        unsafe { transfer_local_to_available(self.page(), local) };
+    }
+
+    /// Publish an already-spliced recycled list as the page's available list.
+    ///
+    /// # Safety
+    /// `available` must be the new non-empty available list for this page, and
+    /// the caller must hold exclusive write access to the available-list field
+    /// and `free_is_zero`.
+    #[inline(always)]
+    unsafe fn publish_recycled_available(&self, available: AvailableFreeList) {
+        unsafe { publish_recycled_available(self.page(), available) };
+    }
+}
 
 #[repr(transparent)]
 #[derive(Debug)]
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct Page<S> {
+pub(crate) struct PageHandle<S> {
     ptr: PagePtr,
     _state: PhantomData<S>,
 }
 
-impl<S> Page<S> {
+impl<S> PageHandle<S> {
     #[inline(always)]
     pub(crate) fn ptr(&self) -> PagePtr {
         self.ptr
     }
 }
 
-impl Page<Uninit> {
+impl PageHandle<Uninit> {
     /// # Safety
-    /// `ptr` must identify page metadata that is being initialized and is not
-    /// yet represented by another page-state witness.
+    /// `ptr` must identify exclusively held page metadata that has not yet been
+    /// initialized and is not represented by another page-state witness.
     #[inline(always)]
-    #[cfg(test)]
-    pub(in crate::types) unsafe fn new_unchecked(ptr: PagePtr) -> Self {
+    pub(crate) unsafe fn new_unchecked(ptr: PagePtr) -> Self {
         Self {
             ptr,
             _state: PhantomData,
@@ -116,7 +145,7 @@ macro_rules! impl_page_witness {
             /// # Safety
             #[doc = $doc]
             #[inline(always)]
-            pub(in crate::types) unsafe fn new_unchecked(page: PagePtr) -> Self {
+            pub(crate) unsafe fn new_unchecked(page: PagePtr) -> Self {
                 Self(page)
             }
 
@@ -174,7 +203,7 @@ impl_page_witness!(
 #[derive(Debug)]
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
 pub(crate) struct AllFreePage<S> {
-    page: Page<S>,
+    page: PageHandle<S>,
 }
 
 impl<S> AllFreePage<S> {
@@ -204,7 +233,7 @@ impl AllFreePage<Active> {
     #[inline(always)]
     pub(in crate::types) unsafe fn active_unchecked(page: ActivePage) -> Self {
         Self {
-            page: Page {
+            page: PageHandle {
                 ptr: page.page(),
                 _state: PhantomData,
             },
@@ -289,23 +318,95 @@ impl FullPage {
     }
 }
 
+impl AllFreePage<Abandoned> {
+    /// # Safety
+    /// `page` must be an abandoned page whose blocks are all free.
+    #[inline(always)]
+    pub(crate) unsafe fn from_abandoned_unchecked(page: AbandonedPageType) -> Self {
+        Self {
+            page: PageHandle {
+                ptr: page.page(),
+                _state: PhantomData,
+            },
+        }
+    }
+}
+
 impl AvailablePage {
     /// Pop one block while consuming the witness that proves a non-empty
     /// available list and exclusive local ownership of its accounting transition.
     #[inline(always)]
-    pub(crate) fn pop_free_block(
-        self,
-    ) -> (
-        crate::core_types::validation_extra::AllocatedBlock,
-        ActivePage,
-    ) {
+    pub(crate) fn pop_free_block(self) -> (PoppedBlock, ActivePage) {
         let page = self.page();
-        let (block, next) = unsafe { crate::core_types::AvailableFreeList::pop_one(self) };
+        let (block, next) = unsafe { crate::types::AvailableFreeList::pop_one(self) };
         unsafe {
             page.set_free(next);
             page.set_used(page.used().increment_wrapping());
         }
         (block, unsafe { ActivePage::new_unchecked(page) })
+    }
+}
+
+impl PageFreeListOwner for LocalPage {
+    #[inline(always)]
+    fn page(&self) -> PagePtr {
+        self.0
+    }
+}
+
+impl PageFreeListOwner for OwnedAbandonedPage {
+    #[inline(always)]
+    fn page(&self) -> PagePtr {
+        self.0
+    }
+}
+
+/// Outcome of pushing a block onto a foreign or abandoned page's atomic
+/// thread-free stack.
+#[must_use = "remote free outcomes must be handled to release abandoned claims"]
+pub(crate) enum RemoteFreeTransition {
+    /// The block was published to an already-owned page; no collection needed.
+    Published,
+    /// The CAS transitioned the page from unowned to owned, minting an
+    /// exclusive [`OwnedAbandonedPage`] claim together with the published head.
+    ClaimedAbandoned {
+        page: OwnedAbandonedPage,
+        head: PublishedRemoteHead,
+    },
+}
+
+impl ForeignPage {
+    /// Push a validated block onto this foreign page's atomic `xthread_free`
+    /// stack. If the CAS flips the ownership bit from unowned to owned, this
+    /// mints an [`OwnedAbandonedPage`] witness directly where ownership is proved.
+    ///
+    /// # Safety
+    /// `self` must remain a live foreign page and `block` must belong to it with
+    /// exclusive write permission on its link word until CAS publication succeeds.
+    #[inline]
+    pub(crate) unsafe fn push_remote_free(self, block: BlockPtr) -> RemoteFreeTransition {
+        let page_ptr = self.page();
+        let atomic_tf = unsafe { page_ptr.thread_free_cell() };
+        let mut expected = atomic_tf.load_relaxed();
+        let (previous, published) = loop {
+            unsafe { mi_block_set_next_typed(page_ptr, block, expected.head()) };
+            match atomic_tf.try_push(expected, block) {
+                RemotePushResult::Published { previous, head } => break (previous, head),
+                RemotePushResult::Retry { observed } => expected = observed,
+            }
+        };
+        if !previous.is_owned() {
+            RemoteFreeTransition::ClaimedAbandoned {
+                // SAFETY: the CAS above atomically flipped `xthread_free`'s
+                // ownership bit from unowned (0) to owned (1), proving exclusive
+                // temporary ownership of this abandoned page.
+                page: unsafe { OwnedAbandonedPage::new_unchecked(page_ptr) },
+                head: published,
+            }
+        } else {
+            published.leave_published();
+            RemoteFreeTransition::Published
+        }
     }
 }
 
@@ -363,39 +464,15 @@ impl LocalPage {
         }
         // SAFETY: the available list was observed empty and `local` is the
         // current non-empty local list loaded from this same owner.
-        unsafe { self.transfer_local_to_available(local) };
+        unsafe { transfer_local_to_available(page, local) };
         // SAFETY: the ordered transfer just published a non-empty available
         // list for this same locally owned page.
         Ok(unsafe { AvailablePage::new_unchecked(page) })
     }
 
-    /// Publish a recycled local list as the page's available list.
-    ///
-    /// # Safety
-    /// `local` must be the current non-empty local free list for this page, the
-    /// current available list must be empty, and the caller must have exclusive
-    /// write access to both page-local list fields and `free_is_zero`.
-    #[inline(always)]
-    pub(crate) unsafe fn transfer_local_to_available(&self, local: LocalFreeList) {
-        // SAFETY: the local owner and caller-proven list identity authorize the
-        // ordered page-local metadata transition.
-        unsafe { transfer_local_to_available(self.page(), local) };
-    }
-
-    /// Publish an already-spliced recycled list as the page's available list.
-    ///
-    /// # Safety
-    /// `available` must be the new non-empty available list for this page, and
-    /// the caller must have exclusive write access to the available-list field
-    /// and `free_is_zero`.
-    #[inline(always)]
-    pub(crate) unsafe fn publish_recycled_available(&self, available: AvailableFreeList) {
-        // SAFETY: the local owner and caller-proven list identity authorize the
-        // ordered available-list publication.
-        unsafe { publish_recycled_available(self.page(), available) };
-    }
-
-    /// Push a block freed by the owner onto the available list (LIFO reuse).
+    /// Push a block freed by the owner onto the available list (LIFO reuse),
+    /// returning the updated used count and preserving the `LocalPage` capability
+    /// so the caller can perform any consuming retire/unfull transition directly.
     ///
     /// # Safety
     /// `self` must remain the current thread's live page. `block` must be a
@@ -405,17 +482,18 @@ impl LocalPage {
     #[inline(always)]
     pub(crate) unsafe fn push_free_block(
         self,
-        block: crate::core_types::validation_extra::FreeBlock,
-    ) -> crate::core_types::UsedBlockCount {
+        block: FreeBlock,
+    ) -> (crate::types::UsedBlockCount, Self) {
         let page = self.page();
         let free = unsafe { page.free() };
         let new_free = unsafe { free.push(&self, block) };
-        unsafe {
+        let used = unsafe {
             publish_recycled_available(page, new_free);
             let used = page.used().decrement();
             page.set_used(used);
             used
-        }
+        };
+        (used, self)
     }
 }
 
@@ -450,7 +528,7 @@ impl AbandonedPageType {
         let atomic = unsafe { page.thread_free_cell() };
         // SAFETY: the consumed abandoned witness keeps this atomic field live
         // and permits only its atomic ownership transition.
-        if unsafe { atomic.claim_acq_rel() } {
+        if atomic.claim_acq_rel() {
             Ok(unsafe { OwnedAbandonedPage::new_unchecked(page) })
         } else {
             Err(self)
@@ -471,39 +549,12 @@ impl AbandonedMappedPageType {
 }
 
 impl OwnedAbandonedPage {
-    /// Publish a recycled local list as the page's available list.
-    ///
-    /// # Safety
-    /// `local` must be the current non-empty local free list for this page, the
-    /// current available list must be empty, and the caller must retain claimed
-    /// ownership and exclusive write access to both page-local list fields and
-    /// `free_is_zero`.
-    #[inline(always)]
-    pub(crate) unsafe fn transfer_local_to_available(&self, local: LocalFreeList) {
-        // SAFETY: claimed abandoned ownership and caller-proven list identity
-        // authorize the ordered page-local metadata transition.
-        unsafe { transfer_local_to_available(self.page(), local) };
-    }
-
-    /// Publish an already-spliced recycled list as the page's available list.
-    ///
-    /// # Safety
-    /// `available` must be the new non-empty available list for this page, and
-    /// the caller must retain claimed ownership and exclusive write access to
-    /// the available-list field and `free_is_zero`.
-    #[inline(always)]
-    pub(crate) unsafe fn publish_recycled_available(&self, available: AvailableFreeList) {
-        // SAFETY: claimed abandoned ownership and caller-proven list identity
-        // authorize the ordered available-list publication.
-        unsafe { publish_recycled_available(self.page(), available) };
-    }
-
     #[inline(always)]
     pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<Abandoned>, OwnedAbandonedPage> {
         let page = self.page();
         if unsafe { page.used().get() == 0 } {
             Ok(AllFreePage {
-                page: Page {
+                page: PageHandle {
                     ptr: page,
                     _state: PhantomData,
                 },
@@ -566,7 +617,7 @@ impl AllFreePage<Full> {
     #[inline(always)]
     pub(in crate::types) unsafe fn full_unchecked(page: FullPage) -> Self {
         Self {
-            page: Page {
+            page: PageHandle {
                 ptr: page.page(),
                 _state: PhantomData,
             },
@@ -668,7 +719,7 @@ impl ThreadHeapLocal {
     #[inline(always)]
     pub(crate) unsafe fn direct_available_page(
         self,
-        bin: crate::core_types::DirectBin,
+        bin: crate::types::DirectBin,
     ) -> Option<AvailablePage> {
         // SAFETY: the caller proves the direct-cache metadata is initialized.
         let page = unsafe { self.ptr().direct_page(bin) };
@@ -692,15 +743,15 @@ impl PagePtr {
     /// free operation, and `current` must identify the executing thread.
     pub(crate) unsafe fn snapshot_free_route(
         self,
-        current: crate::core_types::ThreadId,
+        current: crate::types::ThreadId,
     ) -> FreeRouteSnapshot {
         let tid = unsafe { self.thread_id_cell().load() };
         match tid.classify_free_path(current) {
-            crate::core_types::FreePathKind::LocalFast => {
+            crate::types::FreePathKind::LocalFast => {
                 // SAFETY: the owner bits classify this page as local to `current`.
                 FreeRouteSnapshot::LocalFast(unsafe { LocalPage::new_unchecked(self) })
             }
-            crate::core_types::FreePathKind::LocalSlowFlags => {
+            crate::types::FreePathKind::LocalSlowFlags => {
                 // SAFETY: the owner bits classify this page as local to `current`.
                 FreeRouteSnapshot::LocalSlow(unsafe { LocalPage::new_unchecked(self) })
             }
@@ -713,7 +764,7 @@ impl PagePtr {
                     FreeRouteSnapshot::AbandonedMapped(unsafe {
                         AbandonedMappedPageType::new_unchecked(self)
                     })
-                } else if matches!(remote_path, crate::core_types::FreePathKind::RemotePlain) {
+                } else if matches!(remote_path, crate::types::FreePathKind::RemotePlain) {
                     // SAFETY: the owner bits classify this page as foreign to `current`.
                     FreeRouteSnapshot::ForeignPlain(unsafe { ForeignPage::new_unchecked(self) })
                 } else {

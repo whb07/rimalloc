@@ -2,7 +2,7 @@
 
 use super::ptr::{PagePtr, UserPtr};
 use super::scalar::{
-    Alignment, AlignmentOffset, EffectiveSize, PaddedSize, RequestedSize, UsableSize,
+    Alignment, EffectiveSize, PaddedSize, RequestedSize, UsableSize,
 };
 
 /// A live allocation paired with its known usable capacity in bytes (`0` if
@@ -165,13 +165,13 @@ impl LayoutRequest {
     pub(crate) fn aligned_at(
         size: usize,
         alignment: usize,
-        offset: AlignmentOffset,
+        offset: usize,
         zeroed: Zeroed,
     ) -> Result<Self, LayoutError> {
         let alignment = Self::optional_alignment_from_raw(alignment)?;
         let align_raw = alignment.map_or(0, Alignment::get);
         // Basic overflow check for the `aligned_at` calculation
-        if size.checked_add(offset.get()).is_none() || size.checked_add(align_raw).is_none() {
+        if size.checked_add(offset).is_none() || size.checked_add(align_raw).is_none() {
             return Err(LayoutError::AlignmentOverflow);
         }
 
@@ -312,51 +312,6 @@ impl OldAllocation {
 
     pub(crate) fn page(self) -> PagePtr {
         self.page
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ReallocSource {
-    Null,
-    Existing(OldAllocation),
-}
-
-pub(crate) struct ReallocRequest {
-    source: ReallocSource,
-    new_layout: LayoutRequest,
-}
-
-impl ReallocRequest {
-    pub(crate) fn from_null(new_layout: LayoutRequest) -> Self {
-        Self {
-            source: ReallocSource::Null,
-            new_layout,
-        }
-    }
-
-    pub(crate) fn from_existing(old: OldAllocation, new_layout: LayoutRequest) -> Self {
-        Self {
-            source: ReallocSource::Existing(old),
-            new_layout,
-        }
-    }
-
-    pub(crate) fn ptr(&self) -> Option<UserPtr> {
-        match self.source {
-            ReallocSource::Null => None,
-            ReallocSource::Existing(old) => Some(old.ptr()),
-        }
-    }
-
-    pub(crate) fn old(&self) -> Option<OldAllocation> {
-        match self.source {
-            ReallocSource::Null => None,
-            ReallocSource::Existing(old) => Some(old),
-        }
-    }
-
-    pub(crate) fn new_layout(&self) -> LayoutRequest {
-        self.new_layout
     }
 }
 

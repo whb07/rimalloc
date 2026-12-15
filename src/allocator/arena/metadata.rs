@@ -12,7 +12,7 @@ pub(super) fn mi_arena_pages_size(
 ) -> (crate::types::ReservedBytes, crate::types::ReservedBytes) {
     let slice_count = slice_count.get() as usize;
     crate::internal::mi_assert_internal!(slice_count > 0);
-    let base_size = _mi_align_up(size_of::<mi_arena_pages_t>(), BCHUNK_SIZE);
+    let base_size = _mi_align_up(size_of::<ArenaPages>(), BCHUNK_SIZE);
     let bitmaps_count = 1 + MI_ARENA_BIN_COUNT;
     let bitmaps_size = bitmaps_count * Bitmap::layout(slice_count).bytes;
     let size = base_size + bitmaps_size;
@@ -29,11 +29,11 @@ pub(super) fn mi_arena_info_slices_needed(
 ) -> (usize, usize) {
     let slice_count = slice_count.get() as usize;
     crate::internal::mi_assert_internal!(slice_count > 0);
-    let base_size = _mi_align_up(size_of::<mi_arena_t>(), BCHUNK_SIZE);
+    let base_size = _mi_align_up(size_of::<Arena>(), BCHUNK_SIZE);
     let bitmaps_count = 4 + MI_ARENA_BIN_COUNT;
     let bitmaps_size = (bitmaps_count * Bitmap::layout(slice_count).bytes)
         + BinnedBitmap::layout(slice_count).bytes;
-    let pages_size = slice_count * size_of::<mi_page_t>();
+    let pages_size = slice_count * size_of::<Page>();
     let size = base_size + bitmaps_size + pages_size;
     let info_size = _mi_align_up(size, os_page_size.get()) + secure_guard_size;
     let info_slices = mi_slice_count_of_size(info_size);
@@ -114,7 +114,7 @@ pub(super) unsafe fn mi_arena_pages_alloc(
     range: crate::types::SliceRange,
     alloc_size: crate::types::ReservedBytes,
     bitmap_base: crate::types::ReservedBytes,
-) -> *mut mi_arena_pages_t {
+) -> *mut ArenaPages {
     crate::internal::mi_assert_internal!(range.start_usize() == 0);
     crate::internal::mi_assert_internal!(
         // SAFETY: the caller keeps the live arena's initialized slice count
@@ -126,7 +126,7 @@ pub(super) unsafe fn mi_arena_pages_alloc(
     // layout size requests zeroed BCHUNK-aligned writable table storage.
     let arena_pages =
         unsafe { mi_heap_zalloc_aligned(mi_heap_main(), alloc_size.get(), BCHUNK_SIZE) }
-            .cast::<mi_arena_pages_t>();
+            .cast::<ArenaPages>();
     if arena_pages.is_null() {
         return ptr::null_mut();
     }
@@ -164,13 +164,14 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
         };
         // SAFETY: exclusive teardown keeps the table live; the typed index is
         // within the stable count and registry capacity.
-        let arena = unsafe { mi_arena_from_index_typed(subproc_ptr, arena_idx) };
+        let arena = unsafe { (*subproc).arena_at(arena_idx) };
         if !arena.is_null() {
             // SAFETY: exclusive teardown owns the live registry cell selected
             // by the checked index and publishes its removal with release order.
             unsafe {
-                mi_subproc_arena_cell(subproc, arena_idx)
-                    .store(ptr::null_mut(), crate::types::MemoryOrder::Release);
+                (*subproc)
+                    .arena_slot(arena_idx)
+                    .store(ptr::null_mut(), core::sync::atomic::Ordering::Release);
             }
             // SAFETY: the removed arena remains live with initialized stable
             // MemId while teardown decides whether it owns OS backing.
@@ -192,14 +193,15 @@ pub(crate) unsafe fn mi_arenas_unsafe_destroy(subproc: SubprocPtr) {
             }
         }
     }
-    let mut expected = arena_count;
     // SAFETY: exclusive teardown owns the live aligned atomic arena-count
     // field; all registry cells above are already cleared before publishing zero.
     let _ = unsafe {
-        crate::types::AtomicUsizeField::from_raw(
-            ptr::addr_of_mut!((*subproc).arena_count).cast::<usize>(),
+        (*subproc).arena_count.compare_exchange(
+            arena_count,
+            0,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
         )
-        .compare_exchange_acq_rel(&mut expected, 0)
     };
 }
 
@@ -229,19 +231,22 @@ unsafe fn mi_arenas_add(
         };
         // SAFETY: the checked index is within the acquired count snapshot and
         // the caller excludes registry destruction.
-        if unsafe { mi_arena_from_index_typed(SubprocPtr::new_unchecked(subproc), arena_idx) }
-            .is_null()
-        {
+        if unsafe { (*subproc).arena_at(arena_idx) }.is_null() {
             // SAFETY: before publication the caller exclusively owns this
             // arena's index field and supplies the checked candidate index.
             unsafe { arena_ptr.set_index(arena_idx) };
-            let mut expected = ptr::null_mut::<mi_arena_t>();
             // SAFETY: this initialized registry cell belongs to the live
             // subproc; release CAS publishes the fully initialized arena once.
             if unsafe {
-                mi_subproc_arena_cell(subproc, arena_idx)
-                    .compare_exchange_release(&mut expected, arena)
-            } {
+                (*subproc).arena_slot(arena_idx).compare_exchange(
+                    ptr::null_mut(),
+                    arena,
+                    core::sync::atomic::Ordering::Release,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+            }
+            .is_ok()
+            {
                 return true;
             }
         }
@@ -251,39 +256,49 @@ unsafe fn mi_arenas_add(
         let next_count = count + 1;
         // SAFETY: the live aligned atomic count belongs to this subproc;
         // acq-rel CAS reserves one new table slot under the registry protocol.
-        if unsafe {
-            crate::types::AtomicUsizeField::from_raw(
-                ptr::addr_of_mut!((*subproc).arena_count).cast::<usize>(),
+        match unsafe {
+            (*subproc).arena_count.compare_exchange(
+                count,
+                next_count,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
             )
-            .compare_exchange_acq_rel(&mut count, next_count)
         } {
-            let Some(arena_idx) = ArenaIndex::from_usize(count) else {
-                crate::internal::mi_assert_internal!(false);
-                continue;
-            };
-            // SAFETY: the reserved count value produced a checked index, and
-            // the unpublished arena index field remains exclusively writable.
-            unsafe { arena_ptr.set_index(arena_idx) };
-            let mut expected = ptr::null_mut::<mi_arena_t>();
-            // SAFETY: the reserved initialized registry cell belongs to this
-            // live subproc; release CAS publishes the initialized arena once.
-            if unsafe {
-                mi_subproc_arena_cell(subproc, arena_idx)
-                    .compare_exchange_release(&mut expected, arena)
-            } {
-                // SAFETY: the published arena retains a live initialized
-                // subproc pointer whose atomic-compatible counter field accepts
-                // this concurrent registration increment.
-                unsafe { (*(*arena).subproc).stats.arena_count.increase(1) };
-                return true;
+            Ok(_) => {
+                let Some(arena_idx) = ArenaIndex::from_usize(count) else {
+                    crate::internal::mi_assert_internal!(false);
+                    continue;
+                };
+                // SAFETY: the reserved count value produced a checked index, and
+                // the unpublished arena index field remains exclusively writable.
+                unsafe { arena_ptr.set_index(arena_idx) };
+                // SAFETY: the reserved initialized registry cell belongs to this
+                // live subproc; release CAS publishes the initialized arena once.
+                if unsafe {
+                    (*subproc).arena_slot(arena_idx).compare_exchange(
+                        ptr::null_mut(),
+                        arena,
+                        core::sync::atomic::Ordering::Release,
+                        core::sync::atomic::Ordering::Relaxed,
+                    )
+                }
+                .is_ok()
+                {
+                    // SAFETY: the published arena retains a live initialized
+                    // subproc pointer whose atomic-compatible counter field accepts
+                    // this concurrent registration increment.
+                    unsafe { (*(*arena).subproc).stats.arena_count.increase(1) };
+                    return true;
+                }
             }
+            Err(observed) => count = observed,
         }
     }
 
     // SAFETY: publication failed, so the arena prefix remains exclusively
     // caller-owned and its index/subproc fields may be reset before rollback.
     unsafe {
-        (*arena).arena_idx = 0;
+        (*arena).index = 0;
         (*arena).subproc = ptr::null_mut();
     }
     false
@@ -304,8 +319,8 @@ pub(super) unsafe fn mi_arena_initialize(
     start: OsMemPtr,
     slice_count: crate::types::SliceCount,
     numa_node: crate::types::NumaNode,
-    memid: crate::core_types::MemId,
-) -> *mut mi_arena_t {
+    memid: crate::types::MemId,
+) -> *mut Arena {
     let subproc_raw = subproc.as_ptr();
     let start = start.as_ptr();
     let slice_count_usize = slice_count.get() as usize;
@@ -344,7 +359,7 @@ pub(super) unsafe fn mi_arena_initialize(
         return ptr::null_mut();
     }
 
-    let arena = start.cast::<mi_arena_t>();
+    let arena = start.cast::<Arena>();
     if !memid.initially_committed() {
         let mut commit_size = mi_size_of_slices(info_slices);
         if !memid.is_pinned() {
@@ -446,11 +461,11 @@ pub(super) unsafe fn mi_arena_initialize(
         };
     }
     // SAFETY: after all bitmaps the validated layout reserves a writable
-    // aligned mi_page_t array with one entry per slice; cursor advancement
+    // aligned Page array with one entry per slice; cursor advancement
     // remains within the metadata prefix.
     unsafe {
-        (*arena).pages_meta = base.cast::<mi_page_t>();
-        base = base.add(slice_count_usize * size_of::<mi_page_t>());
+        (*arena).pages_meta = base.cast::<Page>();
+        base = base.add(slice_count_usize * size_of::<Page>());
     }
     crate::internal::mi_assert_internal!(
         mi_size_of_slices(info_slices)
@@ -542,7 +557,7 @@ mod tests {
             mi_arena_info_slices_needed(slice_count, page_size, 4096);
         assert_eq!(
             arena_bitmap_base,
-            _mi_align_up(size_of::<mi_arena_t>(), BCHUNK_SIZE)
+            _mi_align_up(size_of::<Arena>(), BCHUNK_SIZE)
         );
         assert!(info_slices > 0);
         assert!(info_slices < slice_count.get() as usize);

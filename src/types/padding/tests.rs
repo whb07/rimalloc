@@ -3,16 +3,16 @@ use core::mem::{align_of, size_of};
 
 #[test]
 fn padding_wrappers_match_raw_layout() {
-    assert_eq!(size_of::<Padding>(), size_of::<mi_padding_t>());
-    assert_eq!(align_of::<Padding>(), align_of::<mi_padding_t>());
-    assert_eq!(size_of::<PaddingPtr>(), size_of::<NonNull<mi_padding_t>>());
+    assert_eq!(size_of::<Padding>(), size_of::<BlockPadding>());
+    assert_eq!(align_of::<Padding>(), align_of::<BlockPadding>());
+    assert_eq!(size_of::<PaddingPtr>(), size_of::<NonNull<BlockPadding>>());
     assert_eq!(
         align_of::<PaddingPtr>(),
-        align_of::<NonNull<mi_padding_t>>()
+        align_of::<NonNull<BlockPadding>>()
     );
     assert_eq!(
         size_of::<Option<PaddingPtr>>(),
-        size_of::<NonNull<mi_padding_t>>()
+        size_of::<NonNull<BlockPadding>>()
     );
     assert_eq!(size_of::<PaddingCanary>(), size_of::<u32>());
     assert_eq!(align_of::<PaddingCanary>(), align_of::<u32>());
@@ -49,7 +49,7 @@ fn padding_canary_uses_typed_page_and_block() {
 
 #[test]
 fn padding_ptr_reads_and_writes_stack_metadata() {
-    let mut raw = mi_padding_t {
+    let mut raw = BlockPadding {
         canary: 0x1234_5678,
         delta: 4,
     };
@@ -70,7 +70,7 @@ fn padding_ptr_reads_and_writes_stack_metadata() {
 #[cfg(not(mi_c_malloc_fast))]
 #[test]
 fn padding_ptr_can_update_delta_without_touching_canary() {
-    let mut raw = mi_padding_t {
+    let mut raw = BlockPadding {
         canary: 0xfeed_beef,
         delta: 1,
     };

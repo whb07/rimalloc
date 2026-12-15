@@ -34,11 +34,11 @@ pub(super) unsafe fn mi_arena_commit(
     range: crate::types::SliceRange,
     commit_size: crate::types::CommittedBytes,
     already_committed: crate::types::CommittedBytes,
-) -> Option<crate::core_types::InitiallyZero> {
+) -> Option<crate::types::InitiallyZero> {
     // SAFETY: the claimed range is within the caller-stabilized arena backing;
     // its start slice therefore projects a valid commit-range address.
     let start = unsafe {
-        mi_arena_slice_start(arena, range.start())
+        mi_arena_slice_start(arena, range.start_usize())
             .as_ptr()
             .cast::<c_void>()
     };
@@ -375,7 +375,7 @@ unsafe fn mi_manage_os_memory_ex2(
     start: OsMemPtr,
     size: crate::types::ReservedBytes,
     numa_node: crate::types::NumaNode,
-    memid: crate::core_types::MemId,
+    memid: crate::types::MemId,
 ) -> bool {
     let subproc = subproc.as_ptr();
     let start = start.as_ptr();
@@ -400,7 +400,7 @@ unsafe fn mi_manage_os_memory_ex2(
     if slice_count > mi_arena_max_slice_count() {
         crate::allocator::options::_mi_warning_message_fmt(format_args!(
             "cannot use OS memory since it is too large for one arena (size {} MiB)\n",
-            size / crate::types::MI_MiB
+            size / crate::types::MI_MIB
         ));
         return false;
     }
@@ -408,8 +408,8 @@ unsafe fn mi_manage_os_memory_ex2(
     if total_size < min_arena_size {
         crate::allocator::options::_mi_warning_message_fmt(format_args!(
             "cannot use OS memory since it is not large enough (size {} KiB, minimum required is {} KiB)",
-            size / crate::types::MI_KiB,
-            min_arena_size / crate::types::MI_KiB
+            size / crate::types::MI_KIB,
+            min_arena_size / crate::types::MI_KIB
         ));
         return false;
     }

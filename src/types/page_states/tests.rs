@@ -1,15 +1,16 @@
 use super::*;
-use crate::core_types::{
-    BlockPtr, DirectBin, FreeBlock, PageFlags, PageOwnerId, PageThreadId, ThreadFreeOwner,
-    ThreadFreeWord, ThreadHeapPtr, ThreadId,
+use crate::types::{
+    AtomicPageThreadId, AtomicThreadFree, BlockPtr, DirectBin, FreeBlock, PageFlags, PageOwnerId,
+    PageThreadId, ThreadFreeOwner, ThreadFreeWord, ThreadHeapPtr, ThreadId,
 };
-use crate::types::{mi_block_t, mi_page_t, mi_theap_t};
+use crate::types::{Block, Page, ThreadHeap};
 use core::{mem::MaybeUninit, ptr};
 
 fn with_page<R>(xthread_id: usize, f: impl FnOnce(PagePtr) -> R) -> R {
-    let mut page = MaybeUninit::<mi_page_t>::uninit();
+    let mut page = MaybeUninit::<Page>::uninit();
     unsafe {
-        ptr::addr_of_mut!((*page.as_mut_ptr()).xthread_id).write(xthread_id);
+        ptr::addr_of_mut!((*page.as_mut_ptr()).xthread_id)
+            .write(AtomicPageThreadId::new(xthread_id));
         f(PagePtr::new_unchecked(page.as_mut_ptr()))
     }
 }
@@ -17,7 +18,7 @@ fn with_page<R>(xthread_id: usize, f: impl FnOnce(PagePtr) -> R) -> R {
 fn heap_owner() -> ThreadHeapLocal {
     unsafe {
         ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(
-            core::ptr::NonNull::<mi_theap_t>::dangling().as_ptr(),
+            core::ptr::NonNull::<ThreadHeap>::dangling().as_ptr(),
         ))
     }
 }
@@ -25,15 +26,15 @@ fn heap_owner() -> ThreadHeapLocal {
 #[test]
 fn uninit_initialize_yields_active_page() {
     with_page(0, |page| unsafe {
-        let active = Page::<Uninit>::new_unchecked(page).initialize(heap_owner());
+        let active = PageHandle::<Uninit>::new_unchecked(page).initialize(heap_owner());
         assert_eq!(active.page().as_ptr(), page.as_ptr());
     });
 }
 
 #[test]
 fn active_available_and_pop_free_block_update_page_state() {
-    let mut page = MaybeUninit::<mi_page_t>::uninit();
-    let mut block = mi_block_t::default();
+    let mut page = MaybeUninit::<Page>::uninit();
+    let mut block = Block::default();
     unsafe {
         let raw = page.as_mut_ptr();
         ptr::addr_of_mut!((*raw).free).write(ptr::addr_of_mut!(block));
@@ -65,8 +66,8 @@ fn active_available_and_pop_free_block_update_page_state() {
 
 #[test]
 fn owner_push_free_block_updates_free_list_zero_flag_and_used_count() {
-    let mut page = MaybeUninit::<mi_page_t>::uninit();
-    let mut block = mi_block_t::default();
+    let mut page = MaybeUninit::<Page>::uninit();
+    let mut block = Block::default();
     unsafe {
         let raw = page.as_mut_ptr();
         ptr::addr_of_mut!((*raw).free).write(ptr::null_mut());
@@ -82,7 +83,7 @@ fn owner_push_free_block_updates_free_list_zero_flag_and_used_count() {
 
         let local = LocalPage::new_unchecked(PagePtr::new_unchecked(raw));
         let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
-        let used = local.push_free_block(FreeBlock::new_unchecked(block_ptr));
+        let (used, _local) = local.push_free_block(FreeBlock::new_unchecked(block_ptr));
 
         assert_eq!(used.get(), 0);
         assert_eq!((*raw).used, 0);
@@ -97,8 +98,8 @@ fn recycled_available_publication_updates_coupled_page_fields() {
     let flags = PageFlags::new(0).expect("zero page flags are valid");
     let local_thread = crate::pal::thread_id();
 
-    let mut local_page = MaybeUninit::<mi_page_t>::uninit();
-    let mut local_block = mi_block_t::default();
+    let mut local_page = MaybeUninit::<Page>::uninit();
+    let mut local_block = Block::default();
     // SAFETY: this initializes a distinct stack-local page as current-thread
     // owned with an unowned thread-free word and the exact list fields touched
     // by the local transfer. The block remains live throughout the transition.
@@ -106,10 +107,12 @@ fn recycled_available_publication_updates_coupled_page_fields() {
         let raw = local_page.as_mut_ptr();
         let page_ptr = PagePtr::new_unchecked(raw);
         let local_head = BlockPtr::new_unchecked(ptr::addr_of_mut!(local_block));
-        ptr::addr_of_mut!((*raw).xthread_id)
-            .write(PageThreadId::from_parts(PageOwnerId::Thread(local_thread), flags).raw());
-        ptr::addr_of_mut!((*raw).xthread_free)
-            .write(ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned).raw());
+        ptr::addr_of_mut!((*raw).xthread_id).write(AtomicPageThreadId::new(
+            PageThreadId::from_parts(PageOwnerId::Thread(local_thread), flags).raw(),
+        ));
+        ptr::addr_of_mut!((*raw).xthread_free).write(AtomicThreadFree::new(
+            ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned),
+        ));
         ptr::addr_of_mut!((*raw).free).write(ptr::null_mut());
         ptr::addr_of_mut!((*raw).local_free).write(local_head.as_ptr());
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
@@ -121,8 +124,8 @@ fn recycled_available_publication_updates_coupled_page_fields() {
         assert!(!(*raw).free_is_zero);
     }
 
-    let mut abandoned_page = MaybeUninit::<mi_page_t>::uninit();
-    let mut spliced_block = mi_block_t::default();
+    let mut abandoned_page = MaybeUninit::<Page>::uninit();
+    let mut spliced_block = Block::default();
     // SAFETY: this initializes a separate stack-local page as abandoned with
     // its thread-free ownership bit already claimed. The spliced block belongs
     // to this fixture and remains live throughout publication.
@@ -130,10 +133,12 @@ fn recycled_available_publication_updates_coupled_page_fields() {
         let raw = abandoned_page.as_mut_ptr();
         let page_ptr = PagePtr::new_unchecked(raw);
         let spliced_head = BlockPtr::new_unchecked(ptr::addr_of_mut!(spliced_block));
-        ptr::addr_of_mut!((*raw).xthread_id)
-            .write(PageThreadId::from_parts(PageOwnerId::Abandoned, flags).raw());
-        ptr::addr_of_mut!((*raw).xthread_free)
-            .write(ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned).raw());
+        ptr::addr_of_mut!((*raw).xthread_id).write(AtomicPageThreadId::new(
+            PageThreadId::from_parts(PageOwnerId::Abandoned, flags).raw(),
+        ));
+        ptr::addr_of_mut!((*raw).xthread_free).write(AtomicThreadFree::new(
+            ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned),
+        ));
         ptr::addr_of_mut!((*raw).free).write(ptr::null_mut());
         ptr::addr_of_mut!((*raw).local_free).write(ptr::null_mut());
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
@@ -151,11 +156,11 @@ fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
     let flags = PageFlags::new(0).expect("zero page flags are valid");
     let local_thread = crate::pal::thread_id();
     let local_id = PageThreadId::from_parts(PageOwnerId::Thread(local_thread), flags).raw();
-    let unowned = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned).raw();
+    let unowned = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned);
 
-    let mut existing_page = MaybeUninit::<mi_page_t>::zeroed();
-    let mut existing_block = mi_block_t::default();
-    let mut existing_local = mi_block_t::default();
+    let mut existing_page = MaybeUninit::<Page>::zeroed();
+    let mut existing_block = Block::default();
+    let mut existing_local = Block::default();
     // SAFETY: this fully initialized stack fixture models a live local page
     // with both list heads present for the duration of the consuming check.
     unsafe {
@@ -163,8 +168,8 @@ fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
         let page = PagePtr::new_unchecked(raw);
         let available_head = BlockPtr::new_unchecked(ptr::addr_of_mut!(existing_block));
         let local_head = BlockPtr::new_unchecked(ptr::addr_of_mut!(existing_local));
-        ptr::addr_of_mut!((*raw).xthread_id).write(local_id);
-        ptr::addr_of_mut!((*raw).xthread_free).write(unowned);
+        ptr::addr_of_mut!((*raw).xthread_id).write(AtomicPageThreadId::new(local_id));
+        ptr::addr_of_mut!((*raw).xthread_free).write(AtomicThreadFree::new(unowned));
         ptr::addr_of_mut!((*raw).free).write(available_head.as_ptr());
         ptr::addr_of_mut!((*raw).local_free).write(local_head.as_ptr());
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
@@ -178,14 +183,14 @@ fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
         assert!((*raw).free_is_zero);
     }
 
-    let mut empty_page = MaybeUninit::<mi_page_t>::zeroed();
+    let mut empty_page = MaybeUninit::<Page>::zeroed();
     // SAFETY: this fully initialized stack fixture models a live local page
     // with both page-local free lists empty.
     unsafe {
         let raw = empty_page.as_mut_ptr();
         let page = PagePtr::new_unchecked(raw);
-        ptr::addr_of_mut!((*raw).xthread_id).write(local_id);
-        ptr::addr_of_mut!((*raw).xthread_free).write(unowned);
+        ptr::addr_of_mut!((*raw).xthread_id).write(AtomicPageThreadId::new(local_id));
+        ptr::addr_of_mut!((*raw).xthread_free).write(AtomicThreadFree::new(unowned));
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
 
         let local = LocalPage::new_unchecked(page)
@@ -197,16 +202,16 @@ fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
         assert!((*raw).free_is_zero);
     }
 
-    let mut transfer_page = MaybeUninit::<mi_page_t>::zeroed();
-    let mut transfer_block = mi_block_t::default();
+    let mut transfer_page = MaybeUninit::<Page>::zeroed();
+    let mut transfer_block = Block::default();
     // SAFETY: this fully initialized stack fixture models a live local page
     // whose current non-empty local list can be transferred while it is live.
     unsafe {
         let raw = transfer_page.as_mut_ptr();
         let page = PagePtr::new_unchecked(raw);
         let local_head = BlockPtr::new_unchecked(ptr::addr_of_mut!(transfer_block));
-        ptr::addr_of_mut!((*raw).xthread_id).write(local_id);
-        ptr::addr_of_mut!((*raw).xthread_free).write(unowned);
+        ptr::addr_of_mut!((*raw).xthread_id).write(AtomicPageThreadId::new(local_id));
+        ptr::addr_of_mut!((*raw).xthread_free).write(AtomicThreadFree::new(unowned));
         ptr::addr_of_mut!((*raw).local_free).write(local_head.as_ptr());
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
 
@@ -222,13 +227,13 @@ fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
 
 #[test]
 fn direct_available_page_decodes_sentinel_and_free_head_states() {
-    let mut raw_theap = MaybeUninit::<mi_theap_t>::zeroed();
-    let mut raw_page = MaybeUninit::<mi_page_t>::zeroed();
-    let mut block = mi_block_t::default();
+    let mut raw_theap = MaybeUninit::<ThreadHeap>::zeroed();
+    let mut raw_page = MaybeUninit::<Page>::zeroed();
+    let mut block = Block::default();
     let flags = PageFlags::new(0).expect("zero page flags are valid");
     let local_thread = crate::pal::thread_id();
     let local_id = PageThreadId::from_parts(PageOwnerId::Thread(local_thread), flags).raw();
-    let unowned = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned).raw();
+    let unowned = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned);
 
     // SAFETY: the stack fixtures initialize the direct slot and exact page
     // ownership/free fields read by this owner-coupled boundary.
@@ -243,8 +248,8 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
         assert!(owner.direct_available_page(bin).is_none());
 
         ptr::addr_of_mut!((*page_raw).theap).write(theap_raw);
-        ptr::addr_of_mut!((*page_raw).xthread_id).write(local_id);
-        ptr::addr_of_mut!((*page_raw).xthread_free).write(unowned);
+        ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(local_id));
+        ptr::addr_of_mut!((*page_raw).xthread_free).write(AtomicThreadFree::new(unowned));
         (*theap_raw).pages_free_direct[bin.as_usize()] = page_raw;
         assert!(owner.direct_available_page(bin).is_none());
 
@@ -322,34 +327,35 @@ fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
     let local = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::new(0).unwrap());
     let full = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::IN_FULL_QUEUE);
     let abandoned = PageThreadId::from_parts(PageOwnerId::Abandoned, PageFlags::new(0).unwrap());
-    let mut page = MaybeUninit::<mi_page_t>::zeroed();
-    let mut theap = MaybeUninit::<mi_theap_t>::zeroed();
+    let mut page = MaybeUninit::<Page>::zeroed();
+    let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
     let page_raw = page.as_mut_ptr();
     let theap_raw = theap.as_mut_ptr();
     // SAFETY: these stack fixtures remain live for the complete identity-only transition. The page
     // starts current-thread/full with an owned thread-free word; the test models raw queue removal
     // by clearing links/full state, then models owner clearing while retaining the former heap.
     unsafe {
-        ptr::addr_of_mut!((*page_raw).xthread_id).write(full.raw());
-        ptr::addr_of_mut!((*page_raw).xthread_free)
-            .write(ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned).raw());
+        ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(full.raw()));
+        ptr::addr_of_mut!((*page_raw).xthread_free).write(AtomicThreadFree::new(
+            ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned),
+        ));
         ptr::addr_of_mut!((*page_raw).theap).write(theap_raw);
         let page_ptr = PagePtr::new_unchecked(page_raw);
         page_ptr.set_queue_next(None);
         page_ptr.set_queue_prev(None);
 
         let full = LocalPage::new_unchecked(page_ptr).into_full_after_classification();
-        ptr::addr_of_mut!((*page_raw).xthread_id).write(local.raw());
+        ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
         let active = full.into_active_after_detach();
         assert_eq!(active.page().as_ptr(), page_raw);
 
-        ptr::addr_of_mut!((*page_raw).xthread_id).write(abandoned.raw());
+        ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(abandoned.raw()));
         let owned = active.into_owned_abandoned_after_owner_clear();
         assert_eq!(owned.page().as_ptr(), page_raw);
 
-        let mut active_page = MaybeUninit::<mi_page_t>::zeroed();
+        let mut active_page = MaybeUninit::<Page>::zeroed();
         let active_raw = active_page.as_mut_ptr();
-        ptr::addr_of_mut!((*active_raw).xthread_id).write(local.raw());
+        ptr::addr_of_mut!((*active_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
         let active_ptr = PagePtr::new_unchecked(active_raw);
         let active = LocalPage::new_unchecked(active_ptr).into_active_after_classification();
         assert_eq!(active.page().as_ptr(), active_raw);
@@ -361,9 +367,9 @@ fn local_active_classification_refines_all_free_without_duplicating_identity() {
     let current = crate::pal::thread_id();
     let local = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::new(0).unwrap());
     let full = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::IN_FULL_QUEUE);
-    let mut empty_page = MaybeUninit::<mi_page_t>::zeroed();
-    let mut used_page = MaybeUninit::<mi_page_t>::zeroed();
-    let mut full_page = MaybeUninit::<mi_page_t>::zeroed();
+    let mut empty_page = MaybeUninit::<Page>::zeroed();
+    let mut used_page = MaybeUninit::<Page>::zeroed();
+    let mut full_page = MaybeUninit::<Page>::zeroed();
     // SAFETY: all three stack-local fixtures remain live through their consuming identity
     // transitions. The first two owner/state words classify current-thread active pages, with
     // `used` initialized to the exact zero/nonzero value tested. The third starts full and
@@ -371,7 +377,7 @@ fn local_active_classification_refines_all_free_without_duplicating_identity() {
     // detach clearing the full flag, while the zeroed links satisfy the detach precondition.
     unsafe {
         let empty_raw = empty_page.as_mut_ptr();
-        ptr::addr_of_mut!((*empty_raw).xthread_id).write(local.raw());
+        ptr::addr_of_mut!((*empty_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
         ptr::addr_of_mut!((*empty_raw).used).write(0);
         let empty = LocalPage::new_unchecked(PagePtr::new_unchecked(empty_raw))
             .into_active_after_classification()
@@ -380,7 +386,7 @@ fn local_active_classification_refines_all_free_without_duplicating_identity() {
         assert_eq!(empty.page().as_ptr(), empty_raw);
 
         let used_raw = used_page.as_mut_ptr();
-        ptr::addr_of_mut!((*used_raw).xthread_id).write(local.raw());
+        ptr::addr_of_mut!((*used_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
         ptr::addr_of_mut!((*used_raw).used).write(1);
         let active = LocalPage::new_unchecked(PagePtr::new_unchecked(used_raw))
             .into_active_after_classification()
@@ -389,13 +395,13 @@ fn local_active_classification_refines_all_free_without_duplicating_identity() {
         assert_eq!(active.page().as_ptr(), used_raw);
 
         let full_raw = full_page.as_mut_ptr();
-        ptr::addr_of_mut!((*full_raw).xthread_id).write(full.raw());
+        ptr::addr_of_mut!((*full_raw).xthread_id).write(AtomicPageThreadId::new(full.raw()));
         ptr::addr_of_mut!((*full_raw).used).write(0);
         let full_all_free = LocalPage::new_unchecked(PagePtr::new_unchecked(full_raw))
             .into_full_after_classification()
             .try_mark_all_free()
             .expect("zero-used full page refines to all-free");
-        ptr::addr_of_mut!((*full_raw).xthread_id).write(local.raw());
+        ptr::addr_of_mut!((*full_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
         let active_all_free = full_all_free.into_active_after_detach();
         assert_eq!(active_all_free.page().as_ptr(), full_raw);
     }
@@ -405,7 +411,8 @@ fn local_active_classification_refines_all_free_without_duplicating_identity() {
 fn abandoned_claim_ownership_uses_thread_free_ownership_bit() {
     with_page(0, |page| unsafe {
         let thread_free = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned);
-        ptr::addr_of_mut!((*page.as_ptr()).xthread_free).write(thread_free.raw());
+        ptr::addr_of_mut!((*page.as_ptr()).xthread_free)
+            .write(AtomicThreadFree::new(thread_free));
         let abandoned = AbandonedPageType::new_unchecked(page);
         let owned = abandoned
             .try_claim_ownership()

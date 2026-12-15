@@ -2,10 +2,16 @@
 
 use core::ptr::NonNull;
 
-use super::constants::mi_padding_t;
 use super::freelist_wrappers::{PageKeys, mi_ptr_encode_canary};
 use super::ptr::{BlockPtr, PagePtr};
 use super::scalar::UsableSize;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlockPadding {
+    pub(crate) canary: u32,
+    pub(crate) delta: u32,
+}
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,15 +59,15 @@ impl PaddingDelta {
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct PaddingPtr(pub(crate) NonNull<mi_padding_t>);
+pub(crate) struct PaddingPtr(pub(crate) NonNull<BlockPadding>);
 
 impl PaddingPtr {
-    pub(crate) const SIZE: usize = core::mem::size_of::<mi_padding_t>();
+    pub(crate) const SIZE: usize = core::mem::size_of::<BlockPadding>();
 
     /// # Safety
     /// `ptr` must be non-null, properly aligned, and point to live padding metadata.
     #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(ptr: *mut mi_padding_t) -> Self {
+    pub(crate) unsafe fn new_unchecked(ptr: *mut BlockPadding) -> Self {
         Self(unsafe { NonNull::new_unchecked(ptr) })
     }
 
@@ -74,13 +80,13 @@ impl PaddingPtr {
                 .as_ptr()
                 .cast::<u8>()
                 .add(usable_size.get())
-                .cast::<mi_padding_t>()
+                .cast::<BlockPadding>()
         };
         unsafe { Self::new_unchecked(padding) }
     }
 
     #[inline(always)]
-    pub(crate) fn as_ptr(self) -> *mut mi_padding_t {
+    pub(crate) fn as_ptr(self) -> *mut BlockPadding {
         self.0.as_ptr()
     }
 

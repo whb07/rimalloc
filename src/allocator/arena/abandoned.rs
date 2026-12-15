@@ -6,6 +6,7 @@
 
 use super::metadata::{mi_arena_pages_alloc, mi_arena_pages_size};
 use super::*;
+use crate::types::PageFreeListOwner;
 
 /// Release a claimed abandoned page, first collecting any remote frees.
 ///
@@ -32,12 +33,12 @@ pub(super) unsafe fn mi_abandoned_page_unown(
     // SAFETY: current_theap and its TLD are caller-proven live initialized
     // current-thread metadata for this synchronous ownership transition.
     crate::internal::mi_assert_internal!(unsafe {
-        _mi_thread_id() == (*(*current_theap_raw).tld).thread_id
+        _mi_thread_id() == (*(*current_theap_raw).tld_local()).thread_id
     });
     // SAFETY: the caller keeps the page's aligned atomic thread-free field live
     // under the remote-publication protocol.
     let atomic_tf = unsafe { page_ptr.thread_free_cell() };
-    let mut tf_old = unsafe { atomic_tf.load_relaxed() };
+    let mut tf_old = atomic_tf.load_relaxed();
     loop {
         crate::internal::mi_assert_internal!(tf_old.is_owned());
         while tf_old.head().is_some() {
@@ -46,12 +47,12 @@ pub(super) unsafe fn mi_abandoned_page_unown(
             let local_free = unsafe { page_ptr.local_free() };
             // SAFETY: the live atomic field remains claimed; detaching preserves
             // the owner bit while transferring the observed remote chain.
-            let detached = unsafe { atomic_tf.detach_head() };
+            let detached = atomic_tf.detach_head();
             // SAFETY: owned_page proves exclusive abandoned collection; both
             // detached and local lists belong to this live page, whose block
             // geometry and encoding keys remain stable.
             let local_free = unsafe {
-                match crate::allocator::page::collect_remote_for_owned_abandoned_page(
+                match crate::allocator::page::collect_remote_for_page(
                     &owned_page,
                     detached,
                     local_free,
@@ -90,12 +91,10 @@ pub(super) unsafe fn mi_abandoned_page_unown(
                 let _ = destroyed.page();
                 return crate::types::PageAbandonOutcome::Destroyed;
             }
-            tf_old = unsafe { atomic_tf.load_relaxed() };
+            tf_old = atomic_tf.load_relaxed();
         }
         crate::internal::mi_assert_internal!(tf_old.head().is_none());
-        // SAFETY: the live atomic remains claimed with the expected stable
-        // snapshot; CAS releases only ownership while preserving remote head.
-        if unsafe { atomic_tf.release_acq_rel(&mut tf_old) } {
+        if atomic_tf.release_acq_rel(&mut tf_old) {
             return crate::types::PageAbandonOutcome::Abandoned;
         }
     }
@@ -108,10 +107,9 @@ pub(super) unsafe fn mi_abandoned_page_unown(
 /// Concurrent page destruction or metadata relocation is excluded; competing
 /// claims may occur only through the atomic ownership protocol.
 pub(super) unsafe fn mi_arena_try_claim_abandoned_at(
-    slice_index: SliceIndex,
-    arena: *mut mi_arena_t,
+    slice_index: usize,
+    arena: *mut Arena,
 ) -> ClaimDecision {
-    let slice_index = slice_index.get();
     crate::internal::mi_assert_internal!(
         // SAFETY: the caller keeps the live arena's initialized slice count
         // stable for validation of the typed index.
@@ -123,18 +121,18 @@ pub(super) unsafe fn mi_arena_try_claim_abandoned_at(
     // the page metadata, without dereferencing the result.
     let page = unsafe {
         crate::pal::table_or_inline_element::<
-            { offset_of!(mi_arena_t, pages_meta) },
-            { size_of::<mi_page_t>() },
+            { offset_of!(Arena, pages_meta) },
+            { size_of::<Page>() },
             { MI_ARENA_SLICE_SIZE.trailing_zeros() },
         >(arena.cast::<u8>(), slice_index)
     }
-    .cast::<mi_page_t>();
+    .cast::<Page>();
     // SAFETY: both projection modes produce non-null aligned live page metadata
     // at the caller-proven abandoned slice start.
     let page_ptr = unsafe { PagePtr::new_unchecked(page) };
     // SAFETY: the caller guarantees this projected live page is initialized and
     // abandoned, with atomic ownership available for a competing claim.
-    let abandoned = unsafe { crate::allocator::raw_bridge::assume_abandoned_page(page_ptr) };
+    let abandoned = unsafe { crate::types::AbandonedPage::new_unchecked(page_ptr) };
     if abandoned.try_claim_ownership().is_err() {
         ClaimDecision::DeclineAndRestore
     } else {
@@ -143,42 +141,17 @@ pub(super) unsafe fn mi_arena_try_claim_abandoned_at(
 }
 
 /// # Safety
-/// `heap` and `arena` must be non-null aligned live initialized metadata in the
-/// same subproc. The arena must remain registered with stable index and slice
-/// count. The heap's arena-page table and lock must remain live; all concurrent
-/// table creation must use the same lock/publication protocol.
-pub(super) unsafe fn mi_heap_ensure_arena_pages_from_raw(
-    heap: *mut mi_heap_t,
-    arena: *mut mi_arena_t,
-) -> *mut mi_arena_pages_t {
-    crate::internal::mi_assert_internal!(!arena.is_null());
-    crate::internal::mi_assert_internal!(!heap.is_null());
-    // SAFETY: the caller keeps the live registered arena's initialized index
-    // stable and within the heap table domain.
-    let arena_idx = unsafe { mi_arena_index(arena) };
-    // SAFETY: the raw contract proves both pointers non-null and live in the
-    // same subproc; the checked index matches arena registration.
-    unsafe {
-        mi_heap_ensure_arena_pages(
-            BorrowedHeap::new_unchecked(HeapPtr::new_unchecked(heap)),
-            ArenaPtr::new_unchecked(arena),
-            arena_idx,
-        )
-    }
-}
-
-/// # Safety
-/// `heap` and `arena` must remain live in one subproc, and `arena_idx` must be
-/// the arena's stable registered index. The heap arena-page cell and lock must
-/// be initialized; competing initialization must follow the same lock and
+/// `heap` and `arena` must remain live in one subproc, and `arena` must have a
+/// stable registered index. The heap arena-page cell and lock must be
+/// initialized; competing initialization must follow the same lock and
 /// release-publication protocol. Concurrent heap/arena teardown is excluded.
-unsafe fn mi_heap_ensure_arena_pages(
-    heap: BorrowedHeap,
+pub(super) unsafe fn mi_heap_ensure_arena_pages(
+    heap: HeapPtr,
     arena: ArenaPtr,
-    arena_idx: ArenaIndex,
-) -> *mut mi_arena_pages_t {
-    let heap_raw = heap.ptr().as_ptr();
+) -> *mut ArenaPages {
+    let heap_raw = heap.as_ptr();
     let arena_raw = arena.as_ptr();
+    let arena_idx = unsafe { (*arena_raw).index_typed() };
 
     // SAFETY: the caller keeps the matching heap/arena/table live and stable
     // while the existing atomic table pointer is acquired.
@@ -186,7 +159,7 @@ unsafe fn mi_heap_ensure_arena_pages(
     if arena_pages.is_null() {
         // SAFETY: the caller keeps this heap's initialized arena-pages lock live;
         // holding it serializes table allocation and publication.
-        let _lock = unsafe { heap.ptr().arena_pages_lock() }.lock();
+        let _lock = unsafe { heap.arena_pages_lock() }.lock();
         // SAFETY: under the live heap lock, recheck the matching atomic table
         // cell after acquiring prior publication.
         arena_pages = unsafe { mi_heap_arena_pages(heap, arena) };
@@ -218,7 +191,11 @@ unsafe fn mi_heap_ensure_arena_pages(
             // SAFETY: this locked heap owns the initialized cell selected by
             // the matching registered index; release-store publishes null or
             // the fully initialized table exactly as the existing protocol.
-            unsafe { mi_heap_arena_page_cell(heap, arena_idx).store_release(arena_pages.cast()) };
+            unsafe {
+                (*heap_raw)
+                    .arena_pages_slot(arena_idx)
+                    .store(arena_pages, core::sync::atomic::Ordering::Release);
+            }
         }
     }
     // SAFETY: the live heap identity remains stable; main heaps must always use
@@ -236,13 +213,10 @@ unsafe fn mi_heap_ensure_arena_pages(
 /// The caller must hold local or claimed-abandoned ownership preventing
 /// concurrent mutation of those fields; protocol remote publication may touch
 /// only its separate atomic thread-free state.
-pub(super) unsafe fn mi_page_is_full_local(page: *const mi_page_t) -> bool {
+pub(super) unsafe fn mi_page_is_full_local(page: *const Page) -> bool {
     // SAFETY: the caller keeps this page's initialized reserved and used counts
     // stable and ordered while both scalar values are copied.
-    let full = unsafe {
-        crate::allocator::page::mi_page_reserved_count(page).get()
-            == crate::allocator::page::mi_page_used_count(page).get()
-    };
+    let full = unsafe { (*page).reserved_count().get() == (*page).used_count().get() };
     // SAFETY: the caller guarantees non-null aligned live page metadata and
     // stable readable available-list head under local/claimed ownership.
     let free_is_empty = unsafe {
@@ -305,7 +279,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
     crate::internal::mi_assert_internal!(heap == unsafe { _mi_theap_heap(current_theap_raw) });
     // SAFETY: the caller keeps the page's initialized MemId stable until the
     // corresponding arena/OS abandoned publication branch completes.
-    let is_arena = unsafe { mi_page_memid_is_arena(page_raw) };
+    let is_arena = unsafe { (*page_raw).memid.is_arena() };
     let is_full = if is_arena {
         // SAFETY: claimed ownership stabilizes used/reserved/free fields for
         // the full-page decision; remote frees use only the atomic remote head.
@@ -366,9 +340,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         // SAFETY: the owned page keeps its aligned atomic thread-id field live;
         // this owner publication precedes the arena abandoned bit.
         let atomic_tid = unsafe { page_ptr.thread_id_cell() };
-        // SAFETY: the page is claimed, detached, and exclusively transitioning;
-        // publishing AbandonedMapped preserves flags under the atomic protocol.
-        unsafe { atomic_tid.store_owner(crate::types::PageOwnerId::AbandonedMapped) };
+        atomic_tid.store_owner(crate::types::PageOwnerId::AbandonedMapped);
         // SAFETY: validated membership supplies the live per-bin bitmap and
         // in-range start bit; this transition owns its clear-to-set publication.
         let was_clear =
@@ -378,7 +350,11 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         crate::internal::mi_assert_internal!(was_clear);
         // SAFETY: heap and checked bin remain live; this atomic field is the
         // matching per-heap mapped-abandoned counter.
-        unsafe { mi_heap_abandoned_count(heap, bin).fetch_add_relaxed(1) };
+        unsafe {
+            (*heap)
+                .abandoned_count_cell(bin)
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         // SAFETY: current_theap is the live current-thread stats owner and this
         // transition has exclusive non-atomic access to its counter.
         unsafe { (*current_theap_raw).stats.pages_abandoned.increase(1) };
@@ -449,7 +425,7 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
         current_theapx.is_null()
             // SAFETY: a supplied current_theap and TLD are live initialized
             // current-thread metadata for this synchronous transition.
-            || unsafe { _mi_thread_id() == (*(*current_theapx).tld).thread_id }
+            || unsafe { _mi_thread_id() == (*(*current_theapx).tld_local()).thread_id }
     );
 
     // SAFETY: claimed live page metadata retains its initialized owning heap
@@ -457,7 +433,7 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
     let heap = unsafe { mi_page_heap(page) };
     // SAFETY: the caller stabilizes the claimed page's initialized MemId for
     // choosing the mapped or non-arena removal path.
-    let is_arena = unsafe { mi_page_memid_is_arena(page) };
+    let is_arena = unsafe { (*page).memid.is_arena() };
     // SAFETY: active claimed ownership stabilizes the atomic owner word while
     // competing mutation is excluded for the mapped-abandoned state check.
     if unsafe { mi_page_is_abandoned_mapped(page) } {
@@ -501,7 +477,11 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
         unsafe { mi_page_clear_abandoned_mapped(page_ptr) };
         // SAFETY: the live heap and checked bin select the matching atomic
         // mapped-abandoned counter decremented after bitmap removal.
-        unsafe { mi_heap_abandoned_count(heap, bin).fetch_sub_relaxed(1) };
+        unsafe {
+            (*heap)
+                .abandoned_count_cell(bin)
+                .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        }
     } else if !is_arena {
         // SAFETY: `heap` owns this live claimed non-arena page; the helper
         // serializes removal from its OS-abandoned list before claim release.

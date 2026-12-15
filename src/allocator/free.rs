@@ -13,23 +13,22 @@ use crate::allocator::options::{_mi_error_message_fmt, OptionId, option_is_enabl
 use crate::allocator::page::{
     _mi_page_retire_internal, _mi_page_unfull_internal, _mi_theap_page_reclaim,
     MI_MEDIUM_MAX_OBJ_SIZE, mi_bin_from_usable, mi_page_is_abandoned, mi_page_is_huge,
-    mi_page_queue_count_typed,
 };
 use crate::allocator::tracking::{mi_track_free_size, mi_track_mem_defined, mi_track_mem_noaccess};
 use crate::types::MI_INTPTR_SIZE;
-use crate::core_types::DiagnosticError;
+use crate::types::DiagnosticError;
 use crate::allocator::os::_mi_os_page_size_typed;
 use crate::allocator::page::{mi_block_ptr_is_guarded, mi_page_all_free, mi_page_block_size, mi_page_has_interior_pointers, mi_page_is_abandoned_mapped, mi_page_is_full, mi_page_is_mostly_used, mi_page_is_owned, mi_page_is_singleton, mi_page_queue, mi_page_start, mi_page_thread_free, mi_page_usable_block_size};
 use crate::allocator::page_map::{_mi_ptr_page, _mi_safe_ptr_page_registered};
 use crate::allocator::thread_heap::mi_theap_is_initialized;
 use crate::internal::{MI_DEBUG, MI_GUARDED, MI_SECURE, MI_TRACK_ENABLED};
-use crate::types::{MI_LARGE_MAX_OBJ_SIZE, MI_MiB};
-use crate::types::freelist_wrappers::{mi_block_next, mi_block_nextx, mi_block_set_next_typed, mi_is_in_same_page, mi_page_keys};
+use crate::types::{MI_LARGE_MAX_OBJ_SIZE, MI_MIB};
+use crate::types::freelist_wrappers::{mi_block_next, mi_block_nextx, mi_is_in_same_page, mi_page_keys};
 use crate::pal;
 use crate::allocator::init::{_mi_page_associated_theap_peek, _mi_theap_default, _mi_thread_is_initialized};
 use crate::types::{
     MI_DEBUG_FREED, MI_DEBUG_PADDING, MI_ENCODE_FREELIST, MI_MAX_ALIGN_SIZE, MI_PADDING,
-    MI_PADDING_CHECK, mi_block_t, mi_page_t, mi_theap_t,
+    MI_PADDING_CHECK, Block, Page, ThreadHeap,
 };
 
 use abandoned::collect_after_remote_free;
@@ -51,9 +50,9 @@ use abandoned::collect_after_remote_free;
 /// - Unwind: must not unwind; `elem` is used only for pointer comparison and
 ///   need not be dereferenceable.
 unsafe fn mi_list_contains(
-    page: *const mi_page_t,
-    mut list: *const mi_block_t,
-    elem: *const mi_block_t,
+    page: *const Page,
+    mut list: *const Block,
+    elem: *const Block,
 ) -> bool {
     // SAFETY: the caller keeps the page keys and this well-formed same-page
     // encoded list readable and stable for the traversal.
@@ -83,9 +82,9 @@ unsafe fn mi_list_contains(
 /// - Unwind: must not unwind.
 #[inline(never)]
 unsafe fn mi_page_ptr_unalign_typed(
-    page: crate::core_types::PagePtr,
-    user: crate::core_types::UserPtr,
-) -> crate::core_types::BlockPtr {
+    page: crate::types::PagePtr,
+    user: crate::types::UserPtr,
+) -> crate::types::BlockPtr {
     let diff = unsafe {
         user.as_ptr()
             .cast::<u8>()
@@ -98,8 +97,8 @@ unsafe fn mi_page_ptr_unalign_typed(
         diff % block_size
     };
     unsafe {
-        crate::core_types::BlockPtr::new_unchecked(
-            user.as_ptr().cast::<u8>().sub(adjust).cast::<mi_block_t>(),
+        crate::types::BlockPtr::new_unchecked(
+            user.as_ptr().cast::<u8>().sub(adjust).cast::<Block>(),
         )
     }
 }
@@ -120,8 +119,8 @@ unsafe fn mi_page_ptr_unalign_typed(
 /// - Threading: concurrent local mutation is excluded; only protocol atomic
 ///   remote publication of initialized links is permitted.
 /// - Unwind: diagnostic callback must not unwind.
-unsafe fn mi_check_is_double_freex(page: *const mi_page_t, block: *const mi_block_t) -> bool {
-    let page_ptr = unsafe { crate::core_types::PagePtr::new_unchecked(page.cast_mut()) };
+unsafe fn mi_check_is_double_freex(page: *const Page, block: *const Block) -> bool {
+    let page_ptr = unsafe { crate::types::PagePtr::new_unchecked(page.cast_mut()) };
     let in_free = unsafe { mi_list_contains(page, page_ptr.free().as_raw(), block) };
     let in_local_free = unsafe { mi_list_contains(page, page_ptr.local_free().as_raw(), block) };
     let thread_free = unsafe { mi_page_thread_free(page) };
@@ -159,29 +158,29 @@ struct PaddingFailure {
 /// `page` must identify live initialized page metadata and `block` must be the
 /// aligned start of a live allocated block owned by that page.
 unsafe fn mi_page_decode_padding(
-    page: *const mi_page_t,
-    block: *const mi_block_t,
+    page: *const Page,
+    block: *const Block,
 ) -> Result<DecodedPadding, usize> {
     let (block_size, delta, canary_ok) = unsafe {
-        let page_ptr = crate::core_types::PagePtr::new_unchecked(page.cast_mut());
-        let block_ptr = crate::core_types::BlockPtr::new_unchecked(block.cast_mut());
+        let page_ptr = crate::types::PagePtr::new_unchecked(page.cast_mut());
+        let block_ptr = crate::types::BlockPtr::new_unchecked(block.cast_mut());
         let usable_size = mi_page_usable_block_size(page);
-        let padding = crate::core_types::PaddingPtr::from_block_usable(block_ptr, usable_size);
+        let padding = crate::types::PaddingPtr::from_block_usable(block_ptr, usable_size);
         let padding_ptr = padding.as_ptr();
         mi_track_mem_defined(
             padding_ptr.cast::<c_void>(),
-            crate::core_types::PaddingPtr::SIZE,
+            crate::types::PaddingPtr::SIZE,
         );
         let metadata = padding.read();
         let delta = metadata.delta().get() as usize;
         let canary = metadata.canary().get();
-        let keys = crate::core_types::PageKeys::from_raw(mi_page_keys(page));
+        let keys = crate::types::PageKeys::from_raw(mi_page_keys(page));
         let canary_ok =
-            crate::core_types::PaddingCanary::from_page_block_keys(page_ptr, block_ptr, keys).get()
+            crate::types::PaddingCanary::from_page_block_keys(page_ptr, block_ptr, keys).get()
                 == canary;
         mi_track_mem_noaccess(
             padding_ptr.cast::<c_void>(),
-            crate::core_types::PaddingPtr::SIZE,
+            crate::types::PaddingPtr::SIZE,
         );
         (usable_size.get(), delta, canary_ok)
     };
@@ -201,8 +200,8 @@ unsafe fn mi_page_decode_padding(
 /// and `block` must be the aligned start of a live allocated block owned by that
 /// page.
 pub(crate) unsafe fn _mi_padding_shrink(
-    page: *const mi_page_t,
-    block: *const mi_block_t,
+    page: *const Page,
+    block: *const Block,
     min_size: usize,
 ) {
     if !MI_PADDING {
@@ -230,28 +229,28 @@ pub(crate) unsafe fn _mi_padding_shrink(
     let new_delta = bsize - min_size;
     crate::internal::mi_assert_internal!(new_delta < bsize);
     unsafe {
-        let padding = crate::core_types::PaddingPtr::from_block_usable(
-            crate::core_types::BlockPtr::new_unchecked(block.cast_mut()),
-            crate::core_types::UsableSize::new(bsize),
+        let padding = crate::types::PaddingPtr::from_block_usable(
+            crate::types::BlockPtr::new_unchecked(block.cast_mut()),
+            crate::types::UsableSize::new(bsize),
         );
         let padding_ptr = padding.as_ptr();
         mi_track_mem_defined(
             padding_ptr.cast::<c_void>(),
-            crate::core_types::PaddingPtr::SIZE,
+            crate::types::PaddingPtr::SIZE,
         );
         padding.write_delta(
-            crate::core_types::PaddingDelta::for_usable(
+            crate::types::PaddingDelta::for_usable(
                 new_delta,
-                crate::core_types::UsableSize::new(bsize),
+                crate::types::UsableSize::new(bsize),
             )
             .unwrap_or_else(|| {
                 crate::internal::mi_assert_internal!(false);
-                crate::core_types::PaddingDelta::new_unchecked(new_delta as u32)
+                crate::types::PaddingDelta::new_unchecked(new_delta as u32)
             }),
         );
         mi_track_mem_noaccess(
             padding_ptr.cast::<c_void>(),
-            crate::core_types::PaddingPtr::SIZE,
+            crate::types::PaddingPtr::SIZE,
         );
     }
 }
@@ -261,8 +260,8 @@ pub(crate) unsafe fn _mi_padding_shrink(
 /// `page` must be a live initialized page and `block` must be a live allocated
 /// block owned by that page.
 unsafe fn mi_verify_padding(
-    page: *const mi_page_t,
-    block: *const mi_block_t,
+    page: *const Page,
+    block: *const Block,
 ) -> Result<(), PaddingFailure> {
     let DecodedPadding {
         block_size: bsize,
@@ -306,7 +305,7 @@ unsafe fn mi_verify_padding(
 ///
 /// When padding checks are enabled, `page` must be a live initialized page and
 /// `block` must be a live allocated block owned by that page.
-unsafe fn mi_check_padding(page: *const mi_page_t, block: *const mi_block_t) {
+unsafe fn mi_check_padding(page: *const Page, block: *const Block) {
     if !MI_PADDING || !MI_PADDING_CHECK {
         return;
     }
@@ -334,7 +333,7 @@ unsafe fn mi_check_padding(page: *const mi_page_t, block: *const mi_block_t) {
 /// page or hold its abandoned-page claim. Concurrent protocol remote-free publication may update
 /// the remote head only after initializing each readable link and must not relink an
 /// already-published node. Any registered diagnostic callback must not unwind.
-unsafe fn mi_check_is_double_free(page: *const mi_page_t, block: *const mi_block_t) -> bool {
+unsafe fn mi_check_is_double_free(page: *const Page, block: *const Block) -> bool {
     if !MI_ENCODE_FREELIST || (!crate::internal::MI_SECURE && !MI_DEBUG) {
         return false;
     }
@@ -370,16 +369,16 @@ unsafe fn mi_check_is_double_free(page: *const mi_page_t, block: *const mi_block
 /// configuration must be initialized and stable. The page registration, metadata, and backing must
 /// not be concurrently torn down or released. No unwind is expected.
 pub(crate) unsafe fn mi_page_usable_size_of_typed(
-    page: *const mi_page_t,
-    block: *const mi_block_t,
+    page: *const Page,
+    block: *const Block,
     is_guarded: bool,
-) -> crate::core_types::UsableSize {
+) -> crate::types::UsableSize {
     if is_guarded {
         let bsize = unsafe { mi_page_block_size(page) };
         let os_page_size = _mi_os_page_size_typed().get();
-        return crate::core_types::UsableSize::new(bsize)
+        return crate::types::UsableSize::new(bsize)
             .checked_sub(os_page_size)
-            .unwrap_or_else(|_| crate::core_types::UsableSize::new(0));
+            .unwrap_or_else(|_| crate::types::UsableSize::new(0));
     }
     if !MI_PADDING {
         let _ = block;
@@ -390,11 +389,11 @@ pub(crate) unsafe fn mi_page_usable_size_of_typed(
     crate::internal::mi_assert_internal!(decoded.is_ok());
     if let Ok(DecodedPadding { block_size, delta }) = decoded {
         crate::internal::mi_assert_internal!(delta <= block_size);
-        crate::core_types::UsableSize::new(block_size)
+        crate::types::UsableSize::new(block_size)
             .checked_sub(delta)
-            .unwrap_or_else(|_| crate::core_types::UsableSize::new(0))
+            .unwrap_or_else(|_| crate::types::UsableSize::new(0))
     } else {
-        crate::core_types::UsableSize::new(0)
+        crate::types::UsableSize::new(0)
     }
 }
 
@@ -405,8 +404,8 @@ pub(crate) unsafe fn mi_page_usable_size_of_typed(
 /// `is_guarded` is true it must truthfully classify the block. No concurrent free/realloc or
 /// teardown may race, and no unwind is expected.
 unsafe fn mi_page_usable_size_of(
-    page: *const mi_page_t,
-    block: *const mi_block_t,
+    page: *const Page,
+    block: *const Block,
     is_guarded: bool,
 ) -> usize {
     unsafe { mi_page_usable_size_of_typed(page, block, is_guarded).get() }
@@ -419,13 +418,13 @@ unsafe fn mi_page_usable_size_of(
 /// block-size metadata must remain readable and stable (aliasing, threading), and the current
 /// thread's heap stats must be live and exclusively mutable (ownership, threading). No unwind is
 /// expected from stats helpers.
-unsafe fn mi_stat_free(page: *const mi_page_t, block: *const mi_block_t) {
+unsafe fn mi_stat_free(page: *const Page, block: *const Block) {
     let _ = block;
     if !crate::types::MI_STAT {
         return;
     }
 
-    let theap: *mut mi_theap_t = unsafe { _mi_theap_default() };
+    let theap: *mut ThreadHeap = unsafe { _mi_theap_default() };
     let initialized = unsafe { mi_theap_is_initialized(theap) };
     if !initialized {
         return;
@@ -455,10 +454,26 @@ unsafe fn mi_stat_free(page: *const mi_page_t, block: *const mi_block_t) {
 /// handling, the page's full-queue membership must match its flag. Tracking, diagnostic, arena, and
 /// purge callbacks and opaque arguments must remain valid for synchronous invocation, exclude
 /// incompatible reentry that mutates this page or heap, and must not unwind.
-pub(crate) unsafe fn mi_free_block_local(
-    page_wrapper: crate::core_types::LocalPage,
-    block_wrapper: crate::core_types::BlockForFree,
-    mode: crate::core_types::LocalFreeMode,
+/// Local free mode options.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LocalFreeMode {
+    /// Track stats and unfull pages when needed.
+    TrackAndCheckFull,
+    /// Track stats but skip the full-queue check.
+    TrackOnly,
+}
+
+impl LocalFreeMode {
+    #[inline(always)]
+    const fn check_full(self) -> bool {
+        matches!(self, Self::TrackAndCheckFull)
+    }
+}
+
+unsafe fn mi_free_block_local(
+    page_wrapper: crate::types::LocalPage,
+    block_wrapper: crate::types::BlockForFree,
+    mode: LocalFreeMode,
 ) {
     let page = page_wrapper.page().as_ptr();
     let block = block_wrapper.block().as_ptr();
@@ -485,16 +500,23 @@ pub(crate) unsafe fn mi_free_block_local(
     // SAFETY: after validation/accounting, the caller still exclusively owns this page's block
     // link, local list, used count, retirement state, and queue membership. This publication
     // pushes the block onto the local free list with stable page keys encoding.
-    let used = unsafe { page_wrapper.push_free_block(block_wrapper.into_free_block()) };
+    let (used, local_page) = unsafe { page_wrapper.push_free_block(block_wrapper.into_free_block()) };
     if used.get() == 0 {
-        let expire_is_zero =
-            unsafe { crate::allocator::page::mi_page_retire_expire(page).is_none() };
-        if expire_is_zero {
-            let active = unsafe {
-                crate::allocator::raw_bridge::assume_active_page(
-                    crate::core_types::PagePtr::new_unchecked(page),
-                )
+        if unsafe { crate::allocator::page::mi_page_is_in_full(page) } {
+            let full_page = unsafe { local_page.into_full_after_classification() };
+            let Ok(all_free) = full_page.try_mark_all_free() else {
+                crate::internal::mi_assert_internal!(false);
+                return;
             };
+            unsafe {
+                let pq = crate::allocator::page::mi_page_queue_of(page);
+                let full_queue = crate::types::FullPageQueue::new_unchecked(
+                    crate::types::PageQueuePtr::new_unchecked(pq),
+                );
+                let _ = crate::allocator::page::_mi_page_free_full_internal(all_free, full_queue);
+            }
+        } else if unsafe { crate::allocator::page::mi_page_retire_expire(page).is_none() } {
+            let active = unsafe { local_page.into_active_after_classification() };
             let Ok(all_free) = active.try_mark_all_free() else {
                 crate::internal::mi_assert_internal!(false);
                 return;
@@ -504,11 +526,7 @@ pub(crate) unsafe fn mi_free_block_local(
     } else if check_full {
         let is_full = unsafe { crate::allocator::page::mi_page_is_in_full(page) };
         if is_full {
-            let full_page = unsafe {
-                crate::allocator::raw_bridge::assume_full_page(
-                    crate::core_types::PagePtr::new_unchecked(page),
-                )
-            };
+            let full_page = unsafe { local_page.into_full_after_classification() };
             let _ = unsafe { _mi_page_unfull_internal(full_page) };
         }
     }
@@ -526,8 +544,8 @@ pub(crate) unsafe fn mi_free_block_local(
 /// callbacks and opaque arguments must remain valid for synchronous invocation, exclude incompatible
 /// reentry that mutates this block or page, and must not unwind.
 pub(crate) unsafe fn mi_free_block_mt(
-    page_wrapper: crate::core_types::ForeignPage,
-    block_wrapper: crate::core_types::BlockForFree,
+    page_wrapper: crate::types::ForeignPage,
+    block_wrapper: crate::types::BlockForFree,
 ) {
     let page_ptr = page_wrapper.page();
     let page = page_ptr.as_ptr();
@@ -540,40 +558,18 @@ pub(crate) unsafe fn mi_free_block_mt(
     unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
 
     if MI_DEBUG && !MI_TRACK_ENABLED && !was_guarded {
-        let dbgsize = usable.min(MI_MiB);
+        let dbgsize = usable.min(MI_MIB);
         unsafe {
             crate::pal::memset_fast(block.cast::<u8>(), MI_DEBUG_FREED, dbgsize);
         }
     }
 
-    let atomic_tf = unsafe { page_ptr.thread_free_cell() };
-    let mut expected = unsafe { atomic_tf.load_relaxed() };
-    let (previous, published) = loop {
-        unsafe { mi_block_set_next_typed(page_ptr, bp, expected.head()) };
-        match unsafe { atomic_tf.try_push(expected, bp) } {
-            crate::core_types::RemotePushResult::Published { previous, head } => {
-                break (previous, head);
-            }
-            crate::core_types::RemotePushResult::Retry { observed } => {
-                expected = observed;
-            }
+    match unsafe { page_wrapper.push_remote_free(bp) } {
+        crate::types::RemoteFreeTransition::Published => {}
+        crate::types::RemoteFreeTransition::ClaimedAbandoned { page: owned, head } => {
+            crate::internal::mi_assert_internal!(unsafe { mi_page_is_abandoned(page) });
+            unsafe { collect_after_remote_free(owned, head).discard() };
         }
-    };
-
-    if !previous.is_owned() {
-        let is_abandoned = unsafe { mi_page_is_abandoned(page) };
-        crate::internal::mi_assert_internal!(is_abandoned);
-        unsafe {
-            collect_after_remote_free(
-                crate::allocator::raw_bridge::assume_owned_abandoned_page(
-                    crate::core_types::PagePtr::new_unchecked(page),
-                ),
-                published,
-            )
-            .discard();
-        }
-    } else {
-        published.leave_published();
     }
 }
 
@@ -587,9 +583,9 @@ pub(crate) unsafe fn mi_free_block_mt(
 /// arguments must remain valid for synchronous, non-unwinding reporting and must not incompatibly
 /// reenter this page/guard/OS-protection transition.
 unsafe fn mi_block_unguard(
-    page: crate::core_types::PagePtr,
-    block: crate::core_types::GuardedBlock,
-    p: crate::core_types::UserPtr,
+    page: crate::types::PagePtr,
+    block: crate::types::GuardedBlock,
+    p: crate::types::UserPtr,
 ) {
     if !MI_GUARDED {
         return;
@@ -602,10 +598,10 @@ unsafe fn mi_block_unguard(
     crate::internal::mi_assert_internal!(unsafe { mi_page_has_interior_pointers(page_raw) });
     crate::internal::mi_assert_internal!(unsafe {
         p_raw.cast::<u8>().offset_from(block_raw.cast::<u8>())
-            >= core::mem::size_of::<mi_block_t>() as isize
+            >= core::mem::size_of::<Block>() as isize
     });
     crate::internal::mi_assert_internal!(unsafe {
-        crate::core_types::BlockLink::is_guarded_raw(block_raw)
+        crate::types::BlockTag::is_guarded_raw(block_raw)
     });
 
     let bsize = unsafe { mi_page_block_size(page_raw) };
@@ -628,9 +624,9 @@ unsafe fn mi_block_unguard(
 /// is disabled or the typed `was_guarded` flag is false, this function returns `false` without raw
 /// page/block access; otherwise it may read the block link to confirm the runtime guard tag.
 pub(crate) unsafe fn mi_block_check_unguard(
-    page: crate::core_types::PagePtr,
-    block: &crate::core_types::BlockForFree,
-    p: crate::core_types::UserPtr,
+    page: crate::types::PagePtr,
+    block: &crate::types::BlockForFree,
+    p: crate::types::UserPtr,
 ) -> bool {
     let block_ptr = block.block();
     if !MI_GUARDED || !block.is_guarded() {
@@ -648,7 +644,7 @@ pub(crate) unsafe fn mi_block_check_unguard(
     unsafe {
         mi_block_unguard(
             page,
-            crate::core_types::GuardedBlock::after_guarded_detection(block_ptr),
+            crate::types::GuardedBlock::after_guarded_detection(block_ptr),
             p,
         );
     }
@@ -663,14 +659,14 @@ pub(crate) unsafe fn mi_block_check_unguard(
 /// page-map teardown, or backing release. When block-start validation is enabled by the build, `user`
 /// must be the exact block start unless the page permits interior pointers.
 pub(crate) unsafe fn mi_validate_block_from_ptr(
-    page: crate::core_types::PagePtr,
-    user: crate::core_types::UserPtr,
-) -> crate::core_types::PointerLookup {
+    page: crate::types::PagePtr,
+    user: crate::types::UserPtr,
+) -> crate::types::PointerLookup {
     // SAFETY: the caller couples `user` to this live page and keeps its complete block geometry,
     // backing, and guard/interior metadata stable for the coherent location calculation.
     let location = unsafe { mi_pointer_location(page, user, MI_SECURE, true) };
 
-    crate::core_types::PointerLookup::valid(user, page, location)
+    crate::types::PointerLookup::valid(user, page, location)
 }
 
 /// # Safety
@@ -681,33 +677,20 @@ pub(crate) unsafe fn mi_validate_block_from_ptr(
 /// allocation whose published page-map entry, page metadata, and backing remain live and stable
 /// through the returned `PagePtr`'s use.
 unsafe fn mi_lookup_pointer_page(
-    user: crate::core_types::UserPtr,
-) -> Option<crate::core_types::PagePtr> {
+    user: crate::types::UserPtr,
+) -> Option<crate::types::PagePtr> {
     let p = user.as_ptr();
     if MI_DEBUG || cfg!(feature = "secure") {
         // SAFETY: the allocator page map is initialized and stable against teardown. The registered
         // lookup accepts an arbitrary nonnull address and returns a live page registration, if any;
         // that page's backing and area metadata remain readable while containment is checked.
-        let registered = unsafe { _mi_safe_ptr_page_registered(p) };
-        match registered {
-            Some(registered) => {
-                // SAFETY: the registration witness is non-owning; the caller and allocator lifecycle
-                // keep the registered page, backing, and initialized allocation area live and stable
-                // for the containment query.
-                let contains = unsafe {
-                    registered
-                        .page()
-                        .area()
-                        .is_some_and(|area| area.contains(user.as_ptr()))
-                };
-                contains.then(|| registered.page())
-            }
-            None => None,
-        }
+        let page = unsafe { _mi_safe_ptr_page_registered(p) }?;
+        let contains = unsafe { page.area().is_some_and(|area| area.contains(user.as_ptr())) };
+        contains.then_some(page)
     } else {
         // SAFETY: unchecked configurations require `user` to belong to a live allocator allocation;
         // its page-map entry and page metadata remain published and stable through the returned use.
-        crate::core_types::PagePtr::new(unsafe { _mi_ptr_page(p) })
+        crate::types::PagePtr::new(unsafe { _mi_ptr_page(p) })
     }
 }
 
@@ -720,11 +703,11 @@ unsafe fn mi_lookup_pointer_page(
 /// `user`. When `assert_block_start` is set, a page without interior pointers must have `user` at
 /// its exact block start.
 unsafe fn mi_pointer_location(
-    page: crate::core_types::PagePtr,
-    user: crate::core_types::UserPtr,
+    page: crate::types::PagePtr,
+    user: crate::types::UserPtr,
     force_unalign: bool,
     assert_block_start: bool,
-) -> crate::core_types::PointerLocation {
+) -> crate::types::PointerLocation {
     // SAFETY: the caller couples the live user allocation to this page and keeps its complete block,
     // interior-pointer, backing, and guard geometry stable for this coherent classification epoch.
     unsafe {
@@ -734,7 +717,7 @@ unsafe fn mi_pointer_location(
         let block = if mi_page_has_interior_pointers(page_raw) || force_unalign {
             mi_page_ptr_unalign_typed(page, user)
         } else {
-            crate::core_types::BlockPtr::new_unchecked(user_raw.cast())
+            crate::types::BlockPtr::new_unchecked(user_raw.cast())
         };
         if assert_block_start && !mi_page_has_interior_pointers(page_raw) {
             crate::internal::mi_assert!(
@@ -743,16 +726,16 @@ unsafe fn mi_pointer_location(
         }
 
         let offset =
-            crate::core_types::BlockOffset((user_raw as usize) - (block.as_ptr() as usize));
+            crate::types::BlockOffset((user_raw as usize) - (block.as_ptr() as usize));
         if MI_GUARDED && mi_block_ptr_is_guarded(block.as_ptr(), user_raw) {
-            crate::core_types::PointerLocation::Guarded {
-                block: crate::core_types::GuardedBlock::after_guarded_detection(block),
+            crate::types::PointerLocation::Guarded {
+                block: crate::types::GuardedBlock::after_guarded_detection(block),
                 offset,
             }
         } else if offset.0 != 0 {
-            crate::core_types::PointerLocation::Interior { block, offset }
+            crate::types::PointerLocation::Interior { block, offset }
         } else {
-            crate::core_types::PointerLocation::BlockStart(block)
+            crate::types::PointerLocation::BlockStart(block)
         }
     }
 }
@@ -768,14 +751,14 @@ unsafe fn mi_pointer_location(
 #[cold]
 #[inline(never)]
 // `raw::macros` names this function as an assembly operand in fast-malloc builds.
-pub(crate) unsafe fn mi_free_generic_local(page: *mut mi_page_t, p: *mut c_void) {
+pub(crate) unsafe fn mi_free_generic_local(page: *mut Page, p: *mut c_void) {
     crate::internal::mi_assert_internal!(!p.is_null() && !page.is_null());
     // SAFETY: the assembly caller supplies nonnull page/user addresses for the same live allocation;
     // these constructors record identity without dereferencing either pointer.
     let (page, user) = unsafe {
         (
-            crate::core_types::PagePtr::new_unchecked(page),
-            crate::core_types::UserPtr::new_unchecked(p),
+            crate::types::PagePtr::new_unchecked(page),
+            crate::types::UserPtr::new_unchecked(p),
         )
     };
     // SAFETY: the caller keeps this allocation's page geometry, backing, and guard metadata live and
@@ -786,18 +769,17 @@ pub(crate) unsafe fn mi_free_generic_local(page: *mut mi_page_t, p: *mut c_void)
     };
 
     // Validation completes before local ownership is classified from the assembly-selected entry.
-    let parts = validated.into_parts();
     // SAFETY: this local assembly operand is selected only after the fast caller classifies `page`
     // as current-thread owned; that owner state remains stable through the terminal local mutation.
-    let page_wrapper = unsafe { crate::allocator::raw_bridge::assume_local_page(parts.page) };
+    let page_wrapper = unsafe { crate::types::LocalPage::new_unchecked(validated.page) };
 
     // SAFETY: the caller supplies exclusive local page/free-list/full-queue/accounting access; the
     // validated block belongs to this page and callbacks cannot incompatibly reenter or unwind.
     unsafe {
         mi_free_block_local(
             page_wrapper,
-            parts.block,
-            crate::core_types::LocalFreeMode::TrackAndCheckFull,
+            validated.block,
+            LocalFreeMode::TrackAndCheckFull,
         )
     };
 }
@@ -813,14 +795,14 @@ pub(crate) unsafe fn mi_free_generic_local(page: *mut mi_page_t, p: *mut c_void)
 #[cold]
 #[inline(never)]
 // `raw::macros` names this function as an assembly operand in fast-malloc builds.
-pub(crate) unsafe fn mi_free_generic_mt(page: *mut mi_page_t, p: *mut c_void) {
+pub(crate) unsafe fn mi_free_generic_mt(page: *mut Page, p: *mut c_void) {
     crate::internal::mi_assert_internal!(!p.is_null() && !page.is_null());
     // SAFETY: the assembly caller supplies nonnull page/user addresses for the same live allocation;
     // these constructors record identity without dereferencing either pointer.
     let (page, user) = unsafe {
         (
-            crate::core_types::PagePtr::new_unchecked(page),
-            crate::core_types::UserPtr::new_unchecked(p),
+            crate::types::PagePtr::new_unchecked(page),
+            crate::types::UserPtr::new_unchecked(p),
         )
     };
     // SAFETY: the caller keeps this allocation's page geometry, backing, and guard metadata live and
@@ -831,14 +813,13 @@ pub(crate) unsafe fn mi_free_generic_mt(page: *mut mi_page_t, p: *mut c_void) {
     };
 
     // Validation completes before foreign ownership is classified from the assembly-selected entry.
-    let parts = validated.into_parts();
     // SAFETY: this remote assembly operand is selected only after the fast caller classifies `page`
     // as foreign; that owner state remains protocol-stable through atomic publication.
-    let page_wrapper = unsafe { crate::allocator::raw_bridge::assume_foreign_page(parts.page) };
+    let page_wrapper = unsafe { crate::types::ForeignPage::new_unchecked(validated.page) };
 
     // SAFETY: the validated block belongs to this live foreign page, whose atomic remote-free word
     // is the sole publication path; callbacks cannot incompatibly reenter or unwind.
-    unsafe { mi_free_block_mt(page_wrapper, parts.block) };
+    unsafe { mi_free_block_mt(page_wrapper, validated.block) };
 }
 
 /// # Safety
@@ -857,8 +838,8 @@ pub(crate) unsafe fn mi_free_generic_mt(page: *mut mi_page_t, p: *mut c_void) {
 pub(crate) unsafe fn mi_validate_pointer(
     p: *mut c_void,
     msg: &'static str,
-) -> crate::core_types::PointerLookup {
-    use crate::core_types::{PointerLookup, UserPtr};
+) -> crate::types::PointerLookup {
+    use crate::types::{PointerLookup, UserPtr};
     if p.is_null() {
         return PointerLookup::Null;
     }
@@ -909,13 +890,13 @@ pub(crate) unsafe fn mi_validate_pointer(
 /// for synchronous unprotection. Warning callbacks and opaque arguments used by an unprotect
 /// failure must remain valid, exclude incompatible reentry, and must not unwind.
 unsafe fn mi_prepare_validated_free(
-    lookup: crate::core_types::PointerLookup,
-) -> Option<crate::core_types::ValidatedFree> {
+    lookup: crate::types::PointerLookup,
+) -> Option<crate::types::ValidatedFree> {
     let validated = lookup.prepare_free()?;
-    if validated.block().was_guarded() == crate::core_types::WasGuarded::Yes {
+    if validated.block.was_guarded() == crate::types::WasGuarded::Yes {
         // SAFETY: the caller keeps the validated page, block, user pointer, backing, and guard
         // geometry live and stable for this synchronous unprotection transition.
-        unsafe { mi_block_check_unguard(validated.page(), validated.block(), validated.user()) };
+        unsafe { mi_block_check_unguard(validated.page, &validated.block, validated.user) };
     }
     Some(validated)
 }
@@ -928,31 +909,24 @@ unsafe fn mi_prepare_validated_free(
 /// owner mutation. Local state must be exclusively mutable by the current thread; remote publication
 /// may occur only through the allocator atomics. Registered callbacks and opaque arguments
 /// must be valid for synchronous invocation, exclude incompatible reentry, and must not unwind.
-unsafe fn mi_free_validated(validated: crate::core_types::ValidatedFree) {
-    let parts = validated.into_parts();
-    let _ = parts.user;
+unsafe fn mi_free_validated(validated: crate::types::ValidatedFree) {
+    let _ = validated.user;
     // SAFETY: the primitive returns the executing thread id, and the validated page's owner word
     // remains live and protocol-stable while it is loaded and classified exactly once.
     let route = unsafe {
         let current_tid = pal::thread_id();
-        parts.page.snapshot_free_route(current_tid)
+        validated.page.snapshot_free_route(current_tid)
     };
 
     match route {
-        crate::core_types::FreeRouteSnapshot::LocalFast(local_page) => {
+        crate::types::FreeRouteSnapshot::LocalFast(local_page) => {
             // SAFETY: the route snapshot proves current-thread ownership; the caller supplies
             // exclusive local free-list/accounting mutation and stable allocation metadata.
-            unsafe {
-                mi_free_block_local(
-                    local_page,
-                    parts.block,
-                    crate::core_types::LocalFreeMode::TrackOnly,
-                )
-            };
+            unsafe { mi_free_block_local(local_page, validated.block, LocalFreeMode::TrackOnly) };
         }
-        // SAFETY: `route` was sampled from `parts.page` in the same stable owner epoch, and the
+        // SAFETY: `route` was sampled from `validated.page` in the same stable owner epoch, and the
         // caller supplies the matching local-exclusive or remote-atomic mutation obligations.
-        route => unsafe { mi_free_ex_slow(parts, route) },
+        route => unsafe { mi_free_ex_slow(validated, route) },
     }
 }
 
@@ -980,7 +954,7 @@ unsafe fn mi_free_fast_try(p: *mut c_void) -> bool {
     }
 
     // SAFETY: the caller supplies a live allocator pointer, so the page map publishes its page.
-    let Some(page_ptr) = crate::core_types::PagePtr::new(unsafe { _mi_ptr_page(p) }) else {
+    let Some(page_ptr) = crate::types::PagePtr::new(unsafe { _mi_ptr_page(p) }) else {
         return false;
     };
     // SAFETY: forwarded from this function's contract for the page just looked up.
@@ -992,35 +966,31 @@ unsafe fn mi_free_fast_try(p: *mut c_void) -> bool {
 /// # Safety
 /// Same contract as `mi_free_fast_try` in its enabled configuration, with `page_ptr` the registered
 /// page that contains `p`.
-unsafe fn mi_free_fast_page(p: *mut c_void, page_ptr: crate::core_types::PagePtr) {
+unsafe fn mi_free_fast_page(p: *mut c_void, page_ptr: crate::types::PagePtr) {
     // SAFETY: the caller supplies one live block-start allocation and stable page-map/backing/owner
     // epoch. The release configuration excludes guarded, padded, and diagnostic pointer adjustment;
     // local mutation is exclusive and foreign publication uses the page's atomic protocol.
     unsafe {
         let current = pal::thread_id();
-        let block = crate::core_types::BlockForFree::from_block_start_unchecked(
-            crate::core_types::BlockPtr::new_unchecked(p.cast()),
+        let block = crate::types::BlockForFree::from_block_start_unchecked(
+            crate::types::BlockPtr::new_unchecked(p.cast()),
         );
 
         match page_ptr.snapshot_free_route(current) {
-            crate::core_types::FreeRouteSnapshot::LocalFast(local_page) => {
-                mi_free_block_local(
-                    local_page,
-                    block,
-                    crate::core_types::LocalFreeMode::TrackOnly,
-                );
+            crate::types::FreeRouteSnapshot::LocalFast(local_page) => {
+                mi_free_block_local(local_page, block, LocalFreeMode::TrackOnly);
             }
-            crate::core_types::FreeRouteSnapshot::ForeignPlain(foreign_page) => {
+            crate::types::FreeRouteSnapshot::ForeignPlain(foreign_page) => {
                 mi_free_block_mt(foreign_page, block);
             }
             // As C `mi_free`: flagged pages take the generic paths with the page in hand. This
             // configuration has no guard, padding, or pointer checks to add to that validation.
-            crate::core_types::FreeRouteSnapshot::LocalSlow(_) => {
+            crate::types::FreeRouteSnapshot::LocalSlow(_) => {
                 mi_free_generic_local(page_ptr.as_ptr(), p);
             }
-            crate::core_types::FreeRouteSnapshot::ForeignSlow(_)
-            | crate::core_types::FreeRouteSnapshot::Abandoned(_)
-            | crate::core_types::FreeRouteSnapshot::AbandonedMapped(_) => {
+            crate::types::FreeRouteSnapshot::ForeignSlow(_)
+            | crate::types::FreeRouteSnapshot::Abandoned(_)
+            | crate::types::FreeRouteSnapshot::AbandonedMapped(_) => {
                 mi_free_generic_mt(page_ptr.as_ptr(), p);
             }
         }
@@ -1038,41 +1008,29 @@ unsafe fn mi_free_fast_page(p: *mut c_void, page_ptr: crate::core_types::PagePtr
 /// Registered callbacks and opaque arguments must be synchronously valid, exclude incompatible
 /// reentry, and must not unwind.
 pub(crate) unsafe fn mi_free_ex_slow(
-    parts: crate::core_types::ValidatedFreeParts,
-    route: crate::core_types::FreeRouteSnapshot,
+    validated: crate::types::ValidatedFree,
+    route: crate::types::FreeRouteSnapshot,
 ) {
-    let block = parts.block;
+    let block = validated.block;
     // `validated` was produced by `mi_validate_pointer`, which already derived the
     // interior-corrected block and resolved guard state. Route the typed witness
     // directly to the block free functions instead of re-deriving from the raw
     // pointer via `mi_free_generic_local`/`mi_free_generic_mt` (which would also
     // double-call `mi_block_check_unguard` on guarded blocks).
     match route {
-        crate::core_types::FreeRouteSnapshot::LocalFast(local_page) => {
+        crate::types::FreeRouteSnapshot::LocalFast(local_page) => {
             // SAFETY: this matching route proves current-thread ownership, and the caller supplies
             // exclusive local free-list/accounting mutation for the validated block.
-            unsafe {
-                mi_free_block_local(
-                    local_page,
-                    block,
-                    crate::core_types::LocalFreeMode::TrackOnly,
-                )
-            };
+            unsafe { mi_free_block_local(local_page, block, LocalFreeMode::TrackOnly) };
         }
-        crate::core_types::FreeRouteSnapshot::LocalSlow(local_page) => {
+        crate::types::FreeRouteSnapshot::LocalSlow(local_page) => {
             // Local page with flags set (e.g. in the full queue): check for unfull.
             // SAFETY: this matching route proves current-thread ownership, and the caller supplies
             // exclusive local free-list, full-queue, and accounting mutation.
-            unsafe {
-                mi_free_block_local(
-                    local_page,
-                    block,
-                    crate::core_types::LocalFreeMode::TrackAndCheckFull,
-                )
-            };
+            unsafe { mi_free_block_local(local_page, block, LocalFreeMode::TrackAndCheckFull) };
         }
-        crate::core_types::FreeRouteSnapshot::ForeignPlain(foreign_page)
-        | crate::core_types::FreeRouteSnapshot::ForeignSlow(foreign_page) => {
+        crate::types::FreeRouteSnapshot::ForeignPlain(foreign_page)
+        | crate::types::FreeRouteSnapshot::ForeignSlow(foreign_page) => {
             // Remote (plain or with flags): push onto the owning thread's free list.
             // The flag distinction collapses here because validation already resolved
             // the block; `mi_free_block_mt` does not branch on page flags.
@@ -1080,12 +1038,12 @@ pub(crate) unsafe fn mi_free_ex_slow(
             // block is published through its atomic remote-free protocol.
             unsafe { mi_free_block_mt(foreign_page, block) };
         }
-        crate::core_types::FreeRouteSnapshot::Abandoned(abandoned_page) => {
+        crate::types::FreeRouteSnapshot::Abandoned(abandoned_page) => {
             // SAFETY: the matching abandoned route keeps the page/arena ownership epoch live while
             // the block is published and any protocol reclamation is attempted.
             unsafe { mi_free_block_mt(abandoned_page.remote_free_page(), block) };
         }
-        crate::core_types::FreeRouteSnapshot::AbandonedMapped(abandoned_page) => {
+        crate::types::FreeRouteSnapshot::AbandonedMapped(abandoned_page) => {
             // SAFETY: the matching mapped-abandoned route keeps page-map/backing ownership live
             // while the block is published and any protocol reclamation is attempted.
             unsafe { mi_free_block_mt(abandoned_page.remote_free_page(), block) };
@@ -1125,14 +1083,14 @@ pub(crate) unsafe fn mi_route_free(p: *mut c_void, msg: &'static str) {
 #[cfg(mi_osx_interpose)]
 pub(crate) unsafe fn mi_free_if_owned(p: *mut c_void) -> bool {
     // SAFETY: the registered lookup accepts arbitrary addresses.
-    let Some(registered) = (unsafe { _mi_safe_ptr_page_registered(p) }) else {
+    let Some(page) = (unsafe { _mi_safe_ptr_page_registered(p) }) else {
         return false;
     };
     // SAFETY: a registered page holds only this allocator's blocks, so the caller's contract makes
     // `p` a live allocation of that page.
     unsafe {
         if mi_free_fast_path_enabled() {
-            mi_free_fast_page(p, registered.page());
+            mi_free_fast_page(p, page);
         } else {
             mi_route_free_validated(p, "free");
         }
@@ -1152,8 +1110,7 @@ unsafe fn mi_macos_classify_allocation(p: *const c_void) -> Option<usize> {
     // SAFETY: the registered lookup accepts arbitrary addresses, and a registered page's
     // initialized geometry stays readable while the caller keeps it live.
     unsafe {
-        let registered = _mi_safe_ptr_page_registered(p)?;
-        let page = registered.page();
+        let page = _mi_safe_ptr_page_registered(p)?;
         let area = page.area()?;
         if !area.contains(p) {
             return None;
@@ -1164,7 +1121,7 @@ unsafe fn mi_macos_classify_allocation(p: *const c_void) -> Option<usize> {
         if offset_in_page >= capacity_bytes {
             return None;
         }
-        let user = crate::core_types::UserPtr::new_unchecked(p.cast_mut());
+        let user = crate::types::UserPtr::new_unchecked(p.cast_mut());
         let block = mi_page_ptr_unalign_typed(page, user);
         if !mi_page_has_interior_pointers(page.as_ptr()) && block.as_ptr().cast_const() != p.cast()
         {
@@ -1236,12 +1193,9 @@ unsafe fn mi_route_free_validated(p: *mut c_void, msg: &'static str) {
 /// it. Registered diagnostic callbacks and their opaque arguments must remain
 /// valid for synchronous invocation, must not incompatibly reenter pointer
 /// validation, and must not unwind.
-pub(crate) unsafe fn mi_route_usable_size_typed(
-    p: *const c_void,
-    msg: &'static str,
-) -> crate::core_types::UsableSize {
+unsafe fn mi_route_usable_size(p: *const c_void, msg: &'static str) -> usize {
     if p.is_null() {
-        return crate::core_types::UsableSize::new(0);
+        return 0;
     }
     if !MI_DEBUG && !cfg!(feature = "secure") && !MI_GUARDED {
         // Use `_mi_checked_ptr_page` so uninitialized page maps or dangling
@@ -1249,39 +1203,23 @@ pub(crate) unsafe fn mi_route_usable_size_typed(
         // page-map/submap slot.
         let page = unsafe { crate::allocator::page_map::_mi_checked_ptr_page(p) };
         if page.is_null() {
-            return crate::core_types::UsableSize::new(0);
+            return 0;
         }
         // SAFETY: lookup couples `p` to this live page; its allocation geometry,
         // padding, guard metadata, and backing remain stable for the size query.
-        return unsafe { _mi_usable_size_typed(p, page) };
+        return unsafe { _mi_usable_size_typed(p, page) }.get();
     }
     // SAFETY: the caller provides the conditional live-allocation and
     // diagnostic-string obligations required by pointer validation; page-map
     // and allocation metadata remain stable throughout this query.
     let lookup = unsafe { mi_validate_pointer(p.cast_mut(), msg) };
     match lookup {
-        crate::core_types::PointerLookup::Valid(valid) => {
+        crate::types::PointerLookup::Valid(valid) => {
             let (_, page, location) = valid.into_parts();
-            let located = location.located_block();
-            // SAFETY: successful validation couples the page to this located
-            // block and guard classification; their usable-size and padding
-            // metadata remain live, readable, and stable for this access.
-            let size = unsafe {
-                mi_page_usable_size_of_typed(
-                    page.as_ptr(),
-                    located.block().as_ptr(),
-                    located.was_guarded() == crate::core_types::WasGuarded::Yes,
-                )
-            };
-            size.checked_sub(located.offset().0)
-                .unwrap_or_else(|_| crate::core_types::UsableSize::new(0))
+            unsafe { mi_usable_size_from_validated_location(page, location) }.get()
         }
-        _ => crate::core_types::UsableSize::new(0),
+        _ => 0,
     }
-}
-
-pub(crate) unsafe fn mi_route_usable_size(p: *const c_void, msg: &'static str) -> usize {
-    unsafe { mi_route_usable_size_typed(p, msg).get() }
 }
 
 /// # Safety
@@ -1297,18 +1235,18 @@ pub unsafe fn mi_free(p: *mut c_void) {
 #[cold]
 #[inline(never)]
 pub(crate) unsafe fn mi_free_try_collect_mt(
-    page: *mut mi_page_t,
-    mt_free: *mut mi_block_t,
+    page: *mut Page,
+    mt_free: *mut Block,
 ) {
     unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
         crate::internal::mi_assert_internal!(!mt_free.is_null());
         collect_after_remote_free(
-            crate::allocator::raw_bridge::assume_owned_abandoned_page(
-                crate::core_types::PagePtr::new_unchecked(page),
+            crate::types::OwnedAbandonedPage::new_unchecked(
+                crate::types::PagePtr::new_unchecked(page),
             ),
-            crate::core_types::PublishedRemoteHead::from_raw_compat(
-                crate::core_types::BlockPtr::new_unchecked(mt_free),
+            crate::types::PublishedRemoteHead::from_raw_compat(
+                crate::types::BlockPtr::new_unchecked(mt_free),
             ),
         )
         .discard();
@@ -1320,15 +1258,15 @@ pub(crate) unsafe fn mi_free_try_collect_mt(
 /// backing, start, block-size, interior-pointer, guard, and usable-size metadata must remain readable
 /// and stable through the query, without concurrent free, realloc, page-map teardown, or backing
 /// release. The derived block must precede or equal `p` within the same live user allocation.
-pub(crate) unsafe fn mi_page_usable_aligned_size_of_typed(
-    page: *const mi_page_t,
+unsafe fn mi_page_usable_aligned_size_of_typed(
+    page: *const Page,
     p: *const c_void,
-) -> crate::core_types::UsableSize {
+) -> crate::types::UsableSize {
     // SAFETY: the contract couples this nonnull user address to the live page and keeps its backing,
     // block, guard, and usable-size geometry stable for this direct aligned-size calculation.
     unsafe {
-        let page_ptr = crate::core_types::PagePtr::new_unchecked(page.cast_mut());
-        let user = crate::core_types::UserPtr::new_unchecked(p.cast_mut());
+        let page_ptr = crate::types::PagePtr::new_unchecked(page.cast_mut());
+        let user = crate::types::UserPtr::new_unchecked(p.cast_mut());
         let block = mi_page_ptr_unalign_typed(page_ptr, user);
         let is_guarded = mi_block_ptr_is_guarded(block.as_ptr(), user.as_ptr());
         let size = mi_page_usable_size_of_typed(page, block.as_ptr(), is_guarded);
@@ -1338,7 +1276,7 @@ pub(crate) unsafe fn mi_page_usable_aligned_size_of_typed(
             .offset_from(block.as_ptr().cast::<u8>());
         crate::internal::mi_assert_internal!(adjust >= 0 && adjust as usize <= size.get());
         size.checked_sub(adjust as usize)
-            .unwrap_or_else(|_| crate::core_types::UsableSize::new(0))
+            .unwrap_or_else(|_| crate::types::UsableSize::new(0))
     }
 }
 
@@ -1350,12 +1288,12 @@ pub(crate) unsafe fn mi_page_usable_aligned_size_of_typed(
 /// located block's usable size.
 #[inline(always)]
 pub(crate) unsafe fn mi_usable_size_from_validated_location(
-    page: crate::core_types::PagePtr,
-    location: crate::core_types::PointerLocation,
-) -> crate::core_types::UsableSize {
+    page: crate::types::PagePtr,
+    location: crate::types::PointerLocation,
+) -> crate::types::UsableSize {
     unsafe {
         let located = location.located_block();
-        let was_guarded = located.was_guarded() == crate::core_types::WasGuarded::Yes;
+        let was_guarded = located.was_guarded() == crate::types::WasGuarded::Yes;
         let size =
             mi_page_usable_size_of_typed(page.as_ptr(), located.block().as_ptr(), was_guarded);
         let adjust = located.offset().0;
@@ -1364,7 +1302,7 @@ pub(crate) unsafe fn mi_usable_size_from_validated_location(
         }
         crate::internal::mi_assert_internal!(adjust <= size.get());
         size.checked_sub(adjust)
-            .unwrap_or_else(|_| crate::core_types::UsableSize::new(0))
+            .unwrap_or_else(|_| crate::types::UsableSize::new(0))
     }
 }
 
@@ -1378,11 +1316,11 @@ pub(crate) unsafe fn mi_usable_size_from_validated_location(
 /// reallocation of `p`.
 pub(crate) unsafe fn _mi_usable_size_typed(
     p: *const c_void,
-    page: *const mi_page_t,
-) -> crate::core_types::UsableSize {
+    page: *const Page,
+) -> crate::types::UsableSize {
     unsafe {
         if page.is_null() {
-            return crate::core_types::UsableSize::new(0);
+            return crate::types::UsableSize::new(0);
         }
         if !mi_page_has_interior_pointers(page) {
             mi_page_usable_size_of_typed(page, p.cast(), false)
@@ -1459,20 +1397,20 @@ pub(crate) unsafe fn mi_free_aligned(p: *mut c_void, alignment: usize) {
 mod tests {
     use super::*;
     use crate::allocator::init::_mi_thread_id;
-    use crate::core_types::{
+    use crate::types::{
         AvailableFreeList, BlockPtr, FreePathKind, FreeRouteSnapshot, LocalFreeList, PageFlags,
         PageOwnerId, PagePtr, PageThreadId, PointerLocation, PointerLookup, ThreadFreeOwner,
         ThreadFreeWord, ThreadId, UserPtr,
     };
-    use crate::types::{mi_block_t, mi_page_t};
+    use crate::types::{Block, Page};
     use core::{mem::MaybeUninit, ptr};
 
     #[cfg(feature = "guarded")]
-    use crate::core_types::WasGuarded;
+    use crate::types::WasGuarded;
 
     struct FreeFixture {
-        page: MaybeUninit<mi_page_t>,
-        blocks: [mi_block_t; 4],
+        page: MaybeUninit<Page>,
+        blocks: [Block; 4],
     }
 
     impl FreeFixture {
@@ -1480,17 +1418,19 @@ mod tests {
             let mut fixture = Self {
                 page: MaybeUninit::zeroed(),
                 blocks: [
-                    mi_block_t::default(),
-                    mi_block_t::default(),
-                    mi_block_t::default(),
-                    mi_block_t::default(),
+                    Block::default(),
+                    Block::default(),
+                    Block::default(),
+                    Block::default(),
                 ],
             };
             unsafe {
                 let page = fixture.page.as_mut_ptr();
                 let page_ptr = PagePtr::new_unchecked(page);
                 ptr::addr_of_mut!((*page).xthread_id)
-                    .write(PageThreadId::from_parts(owner, flags).raw());
+                    .write(crate::types::AtomicPageThreadId::new(
+                        PageThreadId::from_parts(owner, flags).raw(),
+                    ));
                 page_ptr.set_free(AvailableFreeList::from_raw(ptr::null_mut()));
                 ptr::addr_of_mut!((*page).used).write(2);
                 ptr::addr_of_mut!((*page).capacity).write(2);
@@ -1498,10 +1438,14 @@ mod tests {
                 ptr::addr_of_mut!((*page).retire_expire).write(1);
                 ptr::addr_of_mut!((*page).free_is_zero).write(false);
                 page_ptr.set_local_free(LocalFreeList::empty());
-                ptr::addr_of_mut!((*page).xthread_free)
-                    .write(ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned).raw());
-                ptr::addr_of_mut!((*page).block_size).write(2 * core::mem::size_of::<mi_block_t>());
-                ptr::addr_of_mut!((*page).page_start)
+                ptr::addr_of_mut!((*page).xthread_free).write(
+                    crate::types::AtomicThreadFree::new(ThreadFreeWord::from_parts(
+                        None,
+                        ThreadFreeOwner::Owned,
+                    )),
+                );
+                ptr::addr_of_mut!((*page).block_size).write(2 * core::mem::size_of::<Block>());
+                ptr::addr_of_mut!((*page).start)
                     .write(ptr::addr_of_mut!(fixture.blocks[0]).cast::<u8>());
                 #[cfg(any(
                     feature = "secure",
@@ -1516,7 +1460,7 @@ mod tests {
 
         fn page(&mut self) -> PagePtr {
             unsafe {
-                ptr::addr_of_mut!((*self.page.as_mut_ptr()).page_start)
+                ptr::addr_of_mut!((*self.page.as_mut_ptr()).start)
                     .write(ptr::addr_of_mut!(self.blocks[0]).cast::<u8>());
                 PagePtr::new_unchecked(self.page.as_mut_ptr())
             }
@@ -1615,14 +1559,14 @@ mod tests {
         let mut fixture =
             FreeFixture::new(current_thread_owner(), PageFlags::HAS_INTERIOR_POINTERS);
         unsafe {
-            crate::core_types::BlockTag::write_guarded_to(fixture.block(0));
+            crate::types::BlockTag::write_guarded_to(fixture.block(0));
             let page = fixture.page();
             let user = UserPtr::new_unchecked(
                 fixture
                     .user(0)
                     .as_ptr()
                     .cast::<u8>()
-                    .add(core::mem::size_of::<mi_block_t>())
+                    .add(core::mem::size_of::<Block>())
                     .cast(),
             );
 
@@ -1631,7 +1575,7 @@ mod tests {
                 PointerLookup::Valid(valid) => match valid.into_parts().2 {
                     PointerLocation::Guarded { block, offset } => {
                         assert_eq!(block.block().as_ptr(), fixture.block(0).as_ptr());
-                        assert_eq!(offset.0, core::mem::size_of::<mi_block_t>());
+                        assert_eq!(offset.0, core::mem::size_of::<Block>());
                     }
                     _ => panic!("guarded pointer did not produce a guarded location"),
                 },
@@ -1647,7 +1591,7 @@ mod tests {
                 fixture.block(0).as_ptr()
             );
             assert_eq!(validated.block().was_guarded(), WasGuarded::Yes);
-            assert!(crate::core_types::BlockLink::is_guarded_raw(
+            assert!(crate::types::BlockTag::is_guarded_raw(
                 fixture.block(0).as_ptr()
             ));
         }
@@ -1664,7 +1608,7 @@ mod tests {
                     .expect("local free validates");
             assert_eq!(validated.block().block().as_ptr(), local.block(0).as_ptr());
             assert!(matches!(
-                PageThreadId::new((*local.page().as_ptr()).xthread_id).classify_free_path(current),
+                (*local.page().as_ptr()).thread_id_cell().load().classify_free_path(current),
                 FreePathKind::LocalFast
             ));
             assert!(matches!(
@@ -1688,7 +1632,7 @@ mod tests {
             .expect("remote free validates");
             assert_eq!(validated.block().block().as_ptr(), remote.block(0).as_ptr());
             assert!(matches!(
-                PageThreadId::new((*remote.page().as_ptr()).xthread_id).classify_free_path(current),
+                (*remote.page().as_ptr()).thread_id_cell().load().classify_free_path(current),
                 FreePathKind::RemotePlain
             ));
             assert!(matches!(

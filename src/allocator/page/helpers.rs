@@ -5,15 +5,13 @@ use core::mem::size_of;
 use core::ptr;
 
 use crate::allocator::arena::MI_ARENA_SLICE_ALIGN;
-use crate::core_types::{
-    BlockLink, BlockSize, DirectBin, PaddedSize, PageFlags, PageOwnerId, PagePtr, PageQueuePtr,
+use crate::types::{
+    BlockSize, BlockTag, DirectBin, PaddedSize, PageFlags, PageOwnerId, PagePtr, PageQueuePtr,
     PageThreadId, UsableSize,
 };
 use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_wsize_from_size, MI_GUARDED};
 use crate::types::{
-    MI_LARGE_MAX_OBJ_SIZE, MI_PAGES_DIRECT, mi_block_t, mi_heap_t, mi_page_flags_t,
-    mi_page_queue_t, mi_page_t, mi_theap_t, mi_threadid_t,
-};
+    MI_LARGE_MAX_OBJ_SIZE, MI_PAGES_DIRECT, Block, HeapMeta, PageQueue, Page, ThreadHeap, };
 
 #[inline(always)]
 pub(crate) fn mi_direct_bin_from_size(size: usize) -> DirectBin {
@@ -30,27 +28,27 @@ pub(crate) fn mi_direct_bin_from_padded(padded: PaddedSize) -> DirectBin {
 
 #[inline]
 pub(crate) const fn mi_page_info_size() -> usize {
-    _mi_align_up(size_of::<mi_page_t>(), 16)
+    _mi_align_up(size_of::<Page>(), 16)
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_xthread_id(page: *const mi_page_t) -> mi_threadid_t {
+pub(crate) unsafe fn mi_page_xthread_id(page: *const Page) -> usize {
     unsafe { PagePtr::new_unchecked(page.cast_mut()).thread_id_cell().load().raw() }
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_flags(page: *const mi_page_t) -> mi_page_flags_t {
+pub(crate) unsafe fn mi_page_flags(page: *const Page) -> usize {
     PageThreadId::new(unsafe { mi_page_xthread_id(page) }).flags().bits()
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_has_interior_pointers(page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_has_interior_pointers(page: *const Page) -> bool {
     PageFlags::from_low_bits(unsafe { mi_page_flags(page) })
         .contains(PageFlags::HAS_INTERIOR_POINTERS)
 }
@@ -58,14 +56,14 @@ pub(crate) unsafe fn mi_page_has_interior_pointers(page: *const mi_page_t) -> bo
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_is_abandoned_mapped(page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_is_abandoned_mapped(page: *const Page) -> bool {
     PageThreadId::new(unsafe { mi_page_xthread_id(page) }).is_abandoned_mapped()
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_thread_free(page: *const mi_page_t) -> *mut mi_block_t {
+pub(crate) unsafe fn mi_page_thread_free(page: *const Page) -> *mut Block {
     unsafe {
         PagePtr::new_unchecked(page.cast_mut())
             .thread_free_cell()
@@ -77,7 +75,7 @@ pub(crate) unsafe fn mi_page_thread_free(page: *const mi_page_t) -> *mut mi_bloc
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_is_owned(page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_is_owned(page: *const Page) -> bool {
     unsafe {
         PagePtr::new_unchecked(page.cast_mut())
             .thread_free_cell()
@@ -116,35 +114,35 @@ pub(crate) unsafe fn mi_page_clear_abandoned_mapped(page: PagePtr) {
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_start(page: *const mi_page_t) -> *mut u8 {
-    unsafe { (*page).page_start }
+pub(crate) unsafe fn mi_page_start(page: *const Page) -> *mut u8 {
+    unsafe { (*page).start }
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_is_in_arena(page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_is_in_arena(page: *const Page) -> bool {
     unsafe { (*page).memid.is_arena() }
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_meta_is_separated(page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_meta_is_separated(page: *const Page) -> bool {
     unsafe {
         mi_page_is_in_arena(page)
             && page.cast_mut().cast::<c_void>()
-                != _mi_align_down_ptr((*page).page_start.cast(), MI_ARENA_SLICE_ALIGN)
+                != _mi_align_down_ptr((*page).start.cast(), MI_ARENA_SLICE_ALIGN)
     }
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_slice_start(page: *const mi_page_t) -> *mut u8 {
+pub(crate) unsafe fn mi_page_slice_start(page: *const Page) -> *mut u8 {
     unsafe {
         if mi_page_meta_is_separated(page) {
-            _mi_align_down_ptr((*page).page_start.cast(), MI_ARENA_SLICE_ALIGN).cast::<u8>()
+            _mi_align_down_ptr((*page).start.cast(), MI_ARENA_SLICE_ALIGN).cast::<u8>()
         } else {
             page.cast_mut().cast::<u8>()
         }
@@ -155,31 +153,31 @@ pub(crate) unsafe fn mi_page_slice_start(page: *const mi_page_t) -> *mut u8 {
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
 pub(crate) unsafe fn mi_page_slice_offset_of(
-    page: *const mi_page_t,
+    page: *const Page,
     offset_relative_to_page_start: usize,
 ) -> usize {
     unsafe {
-        ((*page).page_start as usize - mi_page_slice_start(page) as usize)
+        ((*page).start as usize - mi_page_slice_start(page) as usize)
             + offset_relative_to_page_start
     }
 }
 
 #[inline]
-pub(crate) unsafe fn mi_page_block_size_typed(page: *const mi_page_t) -> BlockSize {
+pub(crate) unsafe fn mi_page_block_size_typed(page: *const Page) -> BlockSize {
     unsafe { PagePtr::new_unchecked(page.cast_mut()).block_size() }
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_block_size(page: *const mi_page_t) -> usize {
+pub(crate) unsafe fn mi_page_block_size(page: *const Page) -> usize {
     unsafe { mi_page_block_size_typed(page).get() }
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_heap(page: *const mi_page_t) -> *mut mi_heap_t {
+pub(crate) unsafe fn mi_page_heap(page: *const Page) -> *mut HeapMeta {
     unsafe {
         let mut heap = (*page).heap;
         if heap.is_null() {
@@ -193,29 +191,29 @@ pub(crate) unsafe fn mi_page_heap(page: *const mi_page_t) -> *mut mi_heap_t {
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_is_singleton(page: *const mi_page_t) -> bool {
-    unsafe { super::mi_page_reserved_count(page).get() == 1 }
+pub(crate) unsafe fn mi_page_is_singleton(page: *const Page) -> bool {
+    unsafe { (*page).reserved_count().get() == 1 }
 }
 
 #[inline]
-pub(crate) unsafe fn mi_page_usable_block_size(page: *const mi_page_t) -> UsableSize {
+pub(crate) unsafe fn mi_page_usable_block_size(page: *const Page) -> UsableSize {
     unsafe { mi_page_block_size_typed(page).usable() }
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_all_free(page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_all_free(page: *const Page) -> bool {
     unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
-        super::mi_page_used_count(page).get() == 0
+        (*page).used_count().get() == 0
     }
 }
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_immediate_available(page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_immediate_available(page: *const Page) -> bool {
     unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
         !PagePtr::new_unchecked(page.cast_mut()).free().is_empty()
@@ -225,11 +223,11 @@ pub(crate) unsafe fn mi_page_immediate_available(page: *const mi_page_t) -> bool
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_is_expandable(page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_is_expandable(page: *const Page) -> bool {
     unsafe {
         crate::internal::mi_assert_internal!(!page.is_null());
-        let capacity = super::mi_page_capacity_count(page);
-        let reserved = super::mi_page_reserved_count(page);
+        let capacity = (*page).capacity_count();
+        let reserved = (*page).reserved_count();
         crate::internal::mi_assert_internal!(capacity.get() <= reserved.get());
         capacity.get() < reserved.get()
     }
@@ -238,9 +236,9 @@ pub(crate) unsafe fn mi_page_is_expandable(page: *const mi_page_t) -> bool {
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_is_full(page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_is_full(page: *const Page) -> bool {
     unsafe {
-        let full = super::mi_page_reserved_count(page).get() == super::mi_page_used_count(page).get();
+        let full = (*page).reserved_count().get() == (*page).used_count().get();
         let page_ptr = PagePtr::new_unchecked(page.cast_mut());
         crate::internal::mi_assert_internal!(!full || page_ptr.free().is_empty());
         full
@@ -251,29 +249,24 @@ pub(crate) unsafe fn mi_page_is_full(page: *const mi_page_t) -> bool {
 /// `page` must be null or identify live initialized page metadata with stable
 /// `reserved` and `used` fields.
 #[inline]
-pub(crate) unsafe fn mi_page_is_mostly_used(page: *const mi_page_t) -> bool {
+pub(crate) unsafe fn mi_page_is_mostly_used(page: *const Page) -> bool {
     if page.is_null() {
         return true;
     }
-    let (reserved, used) = unsafe {
-        (
-            super::mi_page_reserved_count(page),
-            super::mi_page_used_count(page),
-        )
-    };
+    let (reserved, used) = unsafe { ((*page).reserved_count(), (*page).used_count()) };
     let frac = reserved.get() / 8u16;
     reserved.get() - used.get() <= frac
 }
 
 #[inline]
 pub(crate) unsafe fn mi_page_queue(
-    theap: *const mi_theap_t,
+    theap: *const ThreadHeap,
     block_size: BlockSize,
-) -> *mut mi_page_queue_t {
+) -> *mut PageQueue {
     unsafe {
         let size = block_size.get();
         let pq = ptr::addr_of!(
-            (*(theap as *mut mi_theap_t)).pages[super::mi_bin_from_block_size(block_size).as_usize()]
+            (*(theap as *mut ThreadHeap)).pages[super::mi_bin_from_block_size(block_size).as_usize()]
         )
         .cast_mut();
         if size <= MI_LARGE_MAX_OBJ_SIZE {
@@ -291,12 +284,12 @@ pub(crate) unsafe fn mi_page_queue(
 /// # Safety
 /// `block` and `p` must refer to the same allocated block when guarded allocation is enabled.
 #[inline]
-pub(crate) unsafe fn mi_block_ptr_is_guarded(block: *const mi_block_t, p: *const c_void) -> bool {
+pub(crate) unsafe fn mi_block_ptr_is_guarded(block: *const Block, p: *const c_void) -> bool {
     unsafe {
         if !MI_GUARDED {
             return false;
         }
         let offset = p.cast::<u8>().offset_from(block.cast::<u8>());
-        offset >= size_of::<mi_block_t>() as isize && BlockLink::is_guarded_raw(block)
+        offset >= size_of::<Block>() as isize && BlockTag::is_guarded_raw(block)
     }
 }

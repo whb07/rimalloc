@@ -12,7 +12,6 @@ pub(crate) mod os;
 pub(crate) mod page;
 pub(crate) mod page_map;
 pub(crate) mod policy;
-pub(super) mod raw_bridge;
 pub(crate) mod stats;
 pub(crate) mod thread_heap;
 pub(crate) mod threadlocal;

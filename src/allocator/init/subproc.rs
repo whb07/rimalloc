@@ -9,29 +9,28 @@ use crate::allocator::arena::mi_arenas_unsafe_destroy;
 use crate::allocator::heap::{_mi_heap_force_destroy, mi_heap_destroy};
 use crate::allocator::options::options_init;
 use crate::internal::atomic::ReentrantOnce;
-use crate::types::{BorrowedSubproc, HeapPtr, MainSubproc, SubprocPtr};
-use crate::types::{mi_heap_t, mi_subproc_t, mi_theap_t};
+use crate::types::{HeapPtr, SubprocPtr};
+use crate::types::{HeapMeta, Subproc, ThreadHeap};
 
 use super::{mi_heap_main_init, mi_subproc_heap_main_raw};
 
 static SUBPROC_MAIN_DESTROYED: AtomicBool = AtomicBool::new(false);
 
-pub(super) unsafe fn heap_main_typed(subproc: BorrowedSubproc) -> Option<HeapPtr> {
-    let subproc = subproc.ptr().as_ptr();
-    // SAFETY: subproc main-heap loads preserve typed subproc and heap witnesses.
+pub(super) unsafe fn heap_main_typed(subproc: SubprocPtr) -> Option<HeapPtr> {
+    let subproc = subproc.as_ptr();
     HeapPtr::new(unsafe { ptr::addr_of!((*subproc).heap_main).read_unaligned() })
 }
 
 #[inline(always)]
-pub(super) fn main_addr() -> *mut mi_subproc_t {
-    crate::pal::static_addr!(super::SUBPROC_MAIN).cast::<mi_subproc_t>()
+pub(super) fn main_addr() -> *mut Subproc {
+    crate::pal::static_addr!(super::SUBPROC_MAIN).cast::<Subproc>()
 }
 
-fn main_typed() -> MainSubproc {
+fn main_typed() -> SubprocPtr {
     let main = main_addr();
-    // SAFETY: `main_addr` returns the non-null address of exactly the
-    // process-global `subproc_main` static, whose storage has process lifetime.
-    unsafe { MainSubproc::new_unchecked(SubprocPtr::new_unchecked(main)) }
+    // SAFETY: `main_addr` returns the non-null address of the process-global
+    // `SUBPROC_MAIN` static.
+    unsafe { SubprocPtr::new_unchecked(main) }
 }
 
 pub(super) fn main_init() {
@@ -66,8 +65,7 @@ pub(super) unsafe fn unsafe_destroy_all() {
     if SUBPROC_MAIN_DESTROYED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let subproc = main_typed().ptr();
-    let borrowed_subproc = unsafe { BorrowedSubproc::new(subproc) };
+    let subproc = main_typed();
     loop {
         let heaps_lock = unsafe { subproc.heaps_lock() }.lock();
         let heap = unsafe { (*subproc.as_ptr()).heaps };
@@ -75,7 +73,7 @@ pub(super) unsafe fn unsafe_destroy_all() {
         if heap.is_null() {
             break;
         }
-        let main_heap = unsafe { heap_main_typed(borrowed_subproc) }
+        let main_heap = unsafe { heap_main_typed(subproc) }
             .map(HeapPtr::as_ptr)
             .unwrap_or(ptr::null_mut());
         if !ptr::eq(heap, main_heap) {
@@ -92,14 +90,14 @@ pub(super) unsafe fn unsafe_destroy_all() {
     }
 }
 
-pub(super) fn current_ptr() -> *mut mi_subproc_t {
-    main_typed().ptr().as_ptr()
+pub(super) fn current_ptr() -> *mut Subproc {
+    main_typed().as_ptr()
 }
 
 /// Returns the process-main subprocess's main heap, performing lazy one-time
 /// main-heap initialization when needed. The raw result is non-owning and
 /// grants no dereference rights.
-pub(super) fn heap_main() -> *mut mi_heap_t {
+pub(super) fn heap_main() -> *mut HeapMeta {
     let subproc = main_addr();
     // SAFETY: `subproc` is the process-lifetime `subproc_main` static.
     let mut heap = unsafe { mi_subproc_heap_main_raw(subproc) };
@@ -113,11 +111,11 @@ pub(super) fn heap_main() -> *mut mi_heap_t {
 }
 
 #[inline(always)]
-pub(super) fn is_heap_main(heap: *const mi_heap_t) -> bool {
+pub(super) fn is_heap_main(heap: *const HeapMeta) -> bool {
     ptr::eq(heap, super::HEAP_MAIN.as_ptr())
 }
 
-pub(super) unsafe fn is_theap_main(theap: *const mi_theap_t) -> bool {
+pub(super) unsafe fn is_theap_main(theap: *const ThreadHeap) -> bool {
     if !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(theap) } {
         return false;
     }
@@ -135,7 +133,7 @@ pub(super) unsafe fn visit_heaps(mut visit: impl FnMut(HeapPtr) -> bool) -> bool
     if SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire) {
         return false;
     }
-    let subproc = main_typed().ptr();
+    let subproc = main_typed();
     // SAFETY: the main subprocess and its heap list are live; the lock keeps
     // every listed heap from being unlinked or freed during the walk.
     let _heaps_lock = unsafe { subproc.heaps_lock() }.lock();

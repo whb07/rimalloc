@@ -13,8 +13,8 @@ use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::tracking::{
     MI_TRACK_ENABLED, mi_track_mem_noaccess, mi_track_mem_undefined,
 };
-use crate::types::MI_KiB;
-use crate::core_types::{Bin, DiagnosticError, PageKeys, PagePtr, PageQueuePtr, ThreadHeapPtr};
+use crate::types::MI_KIB;
+use crate::types::{Bin, DiagnosticError, PageKeys, PagePtr, PageQueuePtr, ThreadHeapPtr};
 use crate::allocator::alloc::_mi_page_malloc_zero_typed;
 use crate::allocator::init::_mi_is_heap_main;
 use crate::allocator::os::{_mi_os_commit, _mi_os_good_alloc_size, _mi_os_page_size_typed};
@@ -27,14 +27,12 @@ use crate::types::MI_LARGE_MAX_OBJ_WSIZE;
 use crate::types::{
     MI_BIN_FULL, MI_ENCODE_FREELIST, MI_PADDING, MI_PAGE_MIN_COMMIT_SIZE, MI_SMALL_SIZE_MAX,
     MI_STAT, PageBlockLayout, PageBlockRange,
-    mi_block_t, mi_page_queue_t, mi_page_t, mi_theap_t,
+    Block, PageQueue, Page, ThreadHeap,
 };
 
 pub use crate::types::MI_PADDING_SIZE;
 
 pub(crate) mod bins;
-mod counts;
-pub(crate) mod deferred;
 mod flags;
 pub(crate) mod helpers;
 mod lifecycle;
@@ -52,16 +50,6 @@ pub(crate) use helpers::{
     mi_page_set_has_interior_pointers, mi_page_slice_offset_of, mi_page_slice_start, mi_page_start,
     mi_page_thread_free, mi_page_usable_block_size,
 };
-use counts::{
-    mi_page_add_capacity_count, mi_page_queue_block_size_raw, mi_page_queue_decrement_count,
-    mi_page_queue_increment_count, page_queue_ptr,
-};
-pub(crate) use counts::{
-    mi_page_capacity_count, mi_page_queue_count_typed, mi_page_reserved_count,
-    mi_page_set_reserved_count, mi_page_set_used_count, mi_page_used_count,
-};
-pub(crate) use counts::{mi_page_queue_is_full, mi_page_queue_is_huge, mi_page_queue_is_special};
-pub(crate) use deferred::_mi_deferred_free;
 pub(crate) use flags::{
     mi_page_is_abandoned, mi_page_is_huge, mi_page_is_in_full, mi_page_set_in_full,
     mi_page_set_theap, mi_page_theap,
@@ -70,10 +58,9 @@ pub(crate) use lifecycle::_mi_page_free_collect;
 #[cfg(test)]
 pub(crate) use lifecycle::collect_page_free_lists_local;
 pub(crate) use lifecycle::{
-    _mi_page_free_collect_partly_typed, collect_page_free_lists_abandoned,
-    collect_remote_for_owned_abandoned_page, mi_page_decrement_retire_expire,
-    mi_page_reset_retire_expire, mi_page_retire_expire, mi_page_set_retire_expire,
-    mi_page_set_slice_committed, mi_page_slice_committed,
+    _mi_page_free_collect_partly_typed, collect_page_free_lists_abandoned, collect_remote_for_page,
+    mi_page_decrement_retire_expire, mi_page_reset_retire_expire, mi_page_retire_expire,
+    mi_page_set_retire_expire, mi_page_set_slice_committed, mi_page_slice_committed,
 };
 pub(crate) use queues::{mi_page_queue_contains, mi_page_queue_of};
 pub(crate) use queues::{
@@ -93,7 +80,7 @@ pub use crate::types::{
 };
 pub const MI_MAX_SLICE_SHIFT: usize = 6;
 pub const MI_MIN_SLICES: usize = 2;
-pub const MI_PAGE_OSPAGE_BLOCK_ALIGN2: usize = 4 * MI_KiB;
+pub const MI_PAGE_OSPAGE_BLOCK_ALIGN2: usize = 4 * MI_KIB;
 pub const MI_SMALL_MAX_OBJ_SIZE: usize = (MI_SMALL_PAGE_SIZE - MI_PAGE_OSPAGE_BLOCK_ALIGN2) / 6;
 pub const MI_MEDIUM_MAX_OBJ_SIZE: usize = (MI_MEDIUM_PAGE_SIZE - MI_PAGE_OSPAGE_BLOCK_ALIGN2) / 6;
 pub const MI_MAX_ALLOC_SIZE: usize = isize::MAX as usize;
@@ -111,8 +98,8 @@ const MI_PAGE_ALIGN: usize = MI_ARENA_SLICE_ALIGN;
 /// atomic remote-free publication remains permitted.
 #[inline(never)]
 pub(crate) unsafe fn _mi_page_unfull_internal(
-    page_wrapper: crate::core_types::FullPage,
-) -> crate::core_types::ActivePage {
+    page_wrapper: crate::types::FullPage,
+) -> crate::types::ActivePage {
     // SAFETY: the caller-proven full-page epoch keeps the page, owner, source/target queues, and
     // direct cache live under exclusive local mutation. The temporary flag clear is restored before
     // constructing the linked-full witness; consuming it moves the page and clears the flag once.
@@ -128,17 +115,17 @@ pub(crate) unsafe fn _mi_page_unfull_internal(
         let target_bin = if mi_page_is_huge(page) {
             Bin::new_unchecked(crate::types::MI_BIN_HUGE as u16)
         } else {
-            mi_bin_from_block_size(crate::core_types::BlockSize::new_unchecked(
+            mi_bin_from_block_size(crate::types::BlockSize::new_unchecked(
                 mi_page_block_size(page),
             ))
         };
         let pq = theap_ptr.page_queue(target_bin);
-        let from = crate::core_types::FullPageQueue::new_unchecked(pqfull);
-        let queued = crate::core_types::QueuedPage::<crate::core_types::FullQueue>::new_unchecked(
+        let from = crate::types::FullPageQueue::new_unchecked(pqfull);
+        let queued = crate::types::QueuedPage::<crate::types::FullQueue>::new_unchecked(
             page_wrapper,
             from,
         );
-        let to = crate::core_types::NormalPageQueue::new_unchecked(pq);
+        let to = crate::types::NormalPageQueue::new_unchecked(pq);
         queued.unfull(to)
     }
 }
@@ -166,7 +153,7 @@ pub(crate) static MI_PROCESS_MULTI_THREADED: core::sync::atomic::AtomicBool =
 ///
 /// # Safety
 /// `theap` must be the live current-thread theap, with exclusive access to its queues.
-pub(crate) unsafe fn mi_theap_abandon_kept_full_pages(theap: *mut mi_theap_t) {
+pub(crate) unsafe fn mi_theap_abandon_kept_full_pages(theap: *mut ThreadHeap) {
     // SAFETY: the caller owns the live theap and its queues; each iteration abandons (or frees)
     // the first full-queue page, removing it from the queue.
     unsafe {
@@ -182,8 +169,8 @@ pub(crate) unsafe fn mi_theap_abandon_kept_full_pages(theap: *mut mi_theap_t) {
             if first.is_null() {
                 break;
             }
-            let full = crate::allocator::raw_bridge::assume_full_page(
-                crate::core_types::PagePtr::new_unchecked(first),
+            let full = crate::types::FullPage::new_unchecked(
+                crate::types::PagePtr::new_unchecked(first),
             );
             let _ = _mi_page_abandon_internal(full.into_abandon_candidate(), full_queue, true);
         }
@@ -191,7 +178,7 @@ pub(crate) unsafe fn mi_theap_abandon_kept_full_pages(theap: *mut mi_theap_t) {
 }
 
 #[inline]
-unsafe fn mi_page_to_full(page: *mut mi_page_t, pq: *mut mi_page_queue_t) {
+unsafe fn mi_page_to_full(page: *mut Page, pq: *mut PageQueue) {
     // SAFETY: the caller keeps this live active page and exact source queue stable. Preserve the
     // source-queue, immediate-availability, then first full-state assertion reads exactly.
     unsafe {
@@ -212,12 +199,12 @@ unsafe fn mi_page_to_full(page: *mut mi_page_t, pq: *mut mi_page_queue_t) {
         // geometry, backing, and remote-free state. Consume Active through the complete abandon or
         // terminal-release transition, then do not access the page again in this branch.
         unsafe {
-            let active = crate::allocator::raw_bridge::assume_active_page(
-                crate::core_types::PagePtr::new_unchecked(page),
+            let active = crate::types::ActivePage::new_unchecked(
+                crate::types::PagePtr::new_unchecked(page),
             );
             let _ = _mi_page_abandon_internal(
                 active.into_abandon_candidate(),
-                crate::core_types::PageQueuePtr::new_unchecked(pq),
+                crate::types::PageQueuePtr::new_unchecked(pq),
                 true,
             );
         }
@@ -232,19 +219,19 @@ unsafe fn mi_page_to_full(page: *mut mi_page_t, pq: *mut mi_page_queue_t) {
         unsafe {
             let full_queue = ThreadHeapPtr::new_unchecked(theap)
                 .page_queue(Bin::new_unchecked(MI_BIN_FULL as u16));
-            let active = crate::allocator::raw_bridge::assume_active_page(
-                crate::core_types::PagePtr::new_unchecked(page),
+            let active = crate::types::ActivePage::new_unchecked(
+                crate::types::PagePtr::new_unchecked(page),
             );
-            let normal_queue = crate::core_types::NormalPageQueue::new_unchecked(
-                crate::core_types::PageQueuePtr::new_unchecked(pq),
+            let normal_queue = crate::types::NormalPageQueue::new_unchecked(
+                crate::types::PageQueuePtr::new_unchecked(pq),
             );
             let queued =
-                crate::core_types::QueuedPage::<crate::core_types::NormalQueue>::new_unchecked(
+                crate::types::QueuedPage::<crate::types::NormalQueue>::new_unchecked(
                     active,
                     normal_queue,
                 );
             let full =
-                queued.into_full(crate::core_types::FullPageQueue::new_unchecked(full_queue));
+                queued.into_full(crate::types::FullPageQueue::new_unchecked(full_queue));
             _mi_page_free_collect(full.page().as_ptr(), false);
         }
     }
@@ -263,9 +250,9 @@ unsafe fn mi_page_to_full(page: *mut mi_page_t, pq: *mut mi_page_queue_t) {
 /// arguments reached synchronously must remain valid and must not unwind. The page capability is
 /// consumed and the returned identity must not be used to access released metadata.
 pub(crate) unsafe fn _mi_page_free_active_internal(
-    page_wrapper: crate::core_types::AllFreePage<crate::core_types::Active>,
-    queue: crate::core_types::NormalPageQueue,
-) -> crate::core_types::DestroyedPage {
+    page_wrapper: crate::types::AllFreePage<crate::types::Active>,
+    queue: crate::types::NormalPageQueue,
+) -> crate::types::DestroyedPage {
     // SAFETY: the caller-proven all-free page remains linked in this exact live source queue under
     // exclusive local mutation. Clear auxiliary classification, detach once, then consume the sole
     // all-free capability through terminal arena release without later page access.
@@ -295,9 +282,9 @@ pub(crate) unsafe fn _mi_page_free_active_internal(
 /// arguments reached synchronously must remain valid and must not unwind. The page capability is
 /// consumed and the returned identity must not be used to access released metadata.
 pub(crate) unsafe fn _mi_page_free_full_internal(
-    page_wrapper: crate::core_types::AllFreePage<crate::core_types::Full>,
-    queue: crate::core_types::FullPageQueue,
-) -> crate::core_types::DestroyedPage {
+    page_wrapper: crate::types::AllFreePage<crate::types::Full>,
+    queue: crate::types::FullPageQueue,
+) -> crate::types::DestroyedPage {
     // SAFETY: the caller-proven all-free full page remains linked in this exact live full queue
     // under exclusive local mutation. Clear auxiliary classification, detach the original witness
     // once, then consume it through terminal arena release without constructing an alias or later
@@ -333,20 +320,20 @@ pub(crate) unsafe fn _mi_page_free_full_internal(
 /// arguments reached synchronously must remain valid and must not unwind. The returned witness is
 /// terminal identity only; the released page must not be accessed again.
 unsafe fn _mi_page_free_after_remove<S>(
-    page_wrapper: crate::core_types::AllFreePage<S>,
-) -> crate::core_types::DestroyedPage {
+    page_wrapper: crate::types::AllFreePage<S>,
+) -> crate::types::DestroyedPage {
     let page = page_wrapper.page().as_ptr();
     // SAFETY: the caller keeps the detached all-free page and its current-thread owner/TLD live
     // and stable. Snapshot both owner capabilities before the terminal page transition begins.
     let (owner, tld) = unsafe {
         let theap = mi_page_theap(page);
         crate::internal::mi_assert_internal!(!theap.is_null());
-        let owner = crate::core_types::ThreadHeapLocal::new_unchecked(
-            crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+        let owner = crate::types::ThreadHeapLocal::new_unchecked(
+            crate::types::ThreadHeapPtr::new_unchecked(theap),
         );
-        let tld = (*theap).tld;
+        let tld = (*theap).tld_local();
         crate::internal::mi_assert_internal!(!tld.is_null());
-        let tld = crate::core_types::TldPtr::new_unchecked(tld);
+        let tld = crate::types::TldPtr::new_unchecked(tld);
         (owner, tld)
     };
     // SAFETY: the captured owner and caller-proven page state cover this coherent terminal epoch:
@@ -363,10 +350,10 @@ unsafe fn _mi_page_free_after_remove<S>(
 
 // Reached only from the assembly fast path of the interposed `free`.
 #[cfg(mi_c_malloc_fast)]
-pub(crate) unsafe fn _mi_page_retire(page: *mut mi_page_t) {
+pub(crate) unsafe fn _mi_page_retire(page: *mut Page) {
     unsafe {
-        let active = crate::allocator::raw_bridge::assume_active_page(
-            crate::core_types::PagePtr::new_unchecked(page),
+        let active = crate::types::ActivePage::new_unchecked(
+            crate::types::PagePtr::new_unchecked(page),
         );
         let Ok(all_free) = active.try_mark_all_free() else {
             crate::internal::mi_assert_internal!(false);
@@ -390,7 +377,7 @@ pub(crate) unsafe fn _mi_page_retire(page: *mut mi_page_t) {
 /// mutate this page, queue, or heap, and must not unwind. On return the page is either the sole page
 /// retained with an initialized countdown, or it has been detached and terminally released.
 pub(crate) unsafe fn _mi_page_retire_internal(
-    page_wrapper: crate::core_types::AllFreePage<crate::core_types::Active>,
+    page_wrapper: crate::types::AllFreePage<crate::types::Active>,
 ) {
     let page_ptr = page_wrapper.page();
     let page = page_ptr.as_ptr();
@@ -407,8 +394,8 @@ pub(crate) unsafe fn _mi_page_retire_internal(
         mi_page_set_has_interior_pointers(page_ptr, false);
 
         let pq = mi_page_queue_of(page);
-        let queue = page_queue_ptr(pq);
-        let is_sole = !mi_page_queue_is_special(pq)
+        let queue = PageQueuePtr::new_unchecked(pq);
+        let is_sole = !(*pq).is_special()
             && queue
                 .first()
                 .is_some_and(|first| ptr::eq(first.as_ptr(), page))
@@ -432,7 +419,7 @@ pub(crate) unsafe fn _mi_page_retire_internal(
             let block_size = retired_page.block_size();
             mi_page_set_retire_expire(
                 retired_raw,
-                Some(crate::allocator::policy::ActivePolicy::retire_expire(block_size)),
+                Some(crate::allocator::policy::CompatPolicy::retire_expire(block_size)),
             );
             let index = mi_theap_queue_index(ThreadHeapPtr::new_unchecked(theap), queue);
             crate::internal::mi_assert_internal!(index < MI_BIN_FULL);
@@ -450,7 +437,7 @@ pub(crate) unsafe fn _mi_page_retire_internal(
     // SAFETY: preflight kept the live queue and all-free page stable; this branch consumes the
     // original witness through queue removal and terminal release, with no later page access.
     unsafe {
-        let queue = crate::core_types::NormalPageQueue::new_unchecked(queue);
+        let queue = crate::types::NormalPageQueue::new_unchecked(queue);
         let _ = _mi_page_free_active_internal(page_wrapper, queue);
     }
 }
@@ -465,12 +452,12 @@ pub(crate) unsafe fn _mi_page_retire_internal(
 /// callback reached while freeing an expired page and its opaque argument must remain valid for
 /// synchronous invocation, must not incompatibly reenter and mutate this heap or its queues, and
 /// must not unwind.
-pub(crate) unsafe fn _mi_theap_collect_retired(theap: *mut mi_theap_t, force: bool) {
+pub(crate) unsafe fn _mi_theap_collect_retired(theap: *mut ThreadHeap, force: bool) {
     // SAFETY: the caller supplies the nonnull live current-thread heap and exclusive retired-queue
     // epoch required to construct the local witness and synchronously delegate collection.
     unsafe {
-        let theap = crate::core_types::ThreadHeapLocal::new_unchecked(
-            crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+        let theap = crate::types::ThreadHeapLocal::new_unchecked(
+            crate::types::ThreadHeapPtr::new_unchecked(theap),
         );
         _mi_theap_collect_retired_typed(theap, force);
     }
@@ -486,7 +473,7 @@ pub(crate) unsafe fn _mi_theap_collect_retired(theap: *mut mi_theap_t, force: bo
 /// scan. Release and purge callbacks reached by terminal page freeing must remain valid for
 /// synchronous invocation, must not incompatibly reenter and mutate this heap or queues, and must
 /// not unwind. An expired page consumed by terminal release must not be accessed afterward.
-unsafe fn _mi_theap_collect_retired_typed(theap: crate::core_types::ThreadHeapLocal, force: bool) {
+unsafe fn _mi_theap_collect_retired_typed(theap: crate::types::ThreadHeapLocal, force: bool) {
     let theap_ptr = theap.ptr();
     let theap_raw = theap_ptr.as_ptr();
     // SAFETY: the caller keeps the live current-thread heap stable and exclusively owns its
@@ -517,7 +504,7 @@ unsafe fn _mi_theap_collect_retired_typed(theap: crate::core_types::ThreadHeapLo
                 // retirement countdown, and the caller excludes relink, conflicting mutation, and
                 // teardown.
                 let retired =
-                    unsafe { crate::allocator::raw_bridge::assume_retired_page(page_ptr) };
+                    unsafe { crate::types::page_states::RetiredPage::new_unchecked(page_ptr) };
                 // SAFETY: the caller keeps the retired page metadata live and stable while its
                 // used-count predicate is snapshotted before any countdown or state transition.
                 let all_free = unsafe { mi_page_all_free(page) };
@@ -538,7 +525,7 @@ unsafe fn _mi_theap_collect_retired_typed(theap: crate::core_types::ThreadHeapLo
                             let active = retired.into_active_after_countdown_cleared();
                             if let Ok(all_free) = active.try_mark_all_free() {
                                 let queue =
-                                    crate::core_types::NormalPageQueue::new_unchecked(queue_ptr);
+                                    crate::types::NormalPageQueue::new_unchecked(queue_ptr);
                                 let _ = _mi_page_free_active_internal(all_free, queue);
                             } else {
                                 crate::internal::mi_assert_internal!(false);
@@ -585,8 +572,8 @@ unsafe fn _mi_theap_collect_retired_typed(theap: crate::core_types::ThreadHeapLo
 /// exceeding reserved blocks. Existing local/free heads and link words must remain stable except
 /// for this publication epoch, and tracking state must permit the balanced link accesses.
 unsafe fn mi_page_free_list_extend_secure_typed(
-    theap: crate::core_types::ThreadHeapLocal,
-    page: crate::core_types::PagePtr,
+    theap: crate::types::ThreadHeapLocal,
+    page: crate::types::PagePtr,
     block_range: PageBlockRange,
 ) {
     let theap = theap.ptr().as_ptr();
@@ -617,7 +604,7 @@ unsafe fn mi_page_free_list_extend_secure_typed(
     let slice_extend = extend / slice_count;
     crate::internal::mi_assert_internal!(slice_extend >= 1);
 
-    let mut blocks = [ptr::null_mut::<mi_block_t>(); 1 << MI_MAX_SLICE_SHIFT];
+    let mut blocks = [ptr::null_mut::<Block>(); 1 << MI_MAX_SLICE_SHIFT];
     let mut counts = [0usize; 1 << MI_MAX_SLICE_SHIFT];
     let head_step = slice_extend * bsize;
     let mut head = block_range.first().as_ptr();
@@ -627,7 +614,7 @@ unsafe fn mi_page_free_list_extend_secure_typed(
         // SAFETY: the prevalidated range contains `extend` blocks, and
         // `slice_count * slice_extend <= extend`, so each recurrence stays
         // within or one-past the live backing block interval.
-        head = unsafe { head.cast::<u8>().add(head_step).cast::<mi_block_t>() };
+        head = unsafe { head.cast::<u8>().add(head_step).cast::<Block>() };
     }
     counts[slice_count - 1] += extend % slice_count;
 
@@ -655,19 +642,19 @@ unsafe fn mi_page_free_list_extend_secure_typed(
         let block = blocks[current];
         // SAFETY: `block` is this partition's current in-range block and its remaining count proves
         // advancing by one stable block size stays within or one-past `block_range`.
-        blocks[current] = unsafe { block.cast::<u8>().add(bsize).cast::<mi_block_t>() };
+        blocks[current] = unsafe { block.cast::<u8>().add(bsize).cast::<Block>() };
         // SAFETY: `block` is nonnull, aligned, and writable in the caller-provided committed range;
         // `blocks[next]` is the next same-page partition head. Exclusive list mutation, stable page
         // keys, and tracking access permit this one encoded-link publication.
         unsafe {
-            crate::core_types::BlockPtr::new_unchecked(block)
-                .set_next(page, crate::core_types::BlockPtr::new(blocks[next]));
+            crate::types::BlockPtr::new_unchecked(block)
+                .set_next(page, crate::types::BlockPtr::new(blocks[next]));
         }
         current = next;
     }
     // SAFETY: the selected terminal partition retains a nonnull in-range block after the loop.
     // Materialize it before the intentionally late read of the prior page head.
-    let tail = unsafe { crate::core_types::BlockPtr::new_unchecked(blocks[current]) };
+    let tail = unsafe { crate::types::BlockPtr::new_unchecked(blocks[current]) };
     // SAFETY: the caller keeps the initialized prior available-list head stable until the new
     // terminal link is installed; this remains the algorithm's late `page.free` read.
     let prior_head = unsafe { page.free().head() };
@@ -677,8 +664,8 @@ unsafe fn mi_page_free_list_extend_secure_typed(
     // SAFETY: `free_start` was selected from the first nonempty partition and is nonnull, aligned,
     // and linked through `tail`; publish the new page head only after every link is initialized.
     unsafe {
-        page.set_free(crate::core_types::AvailableFreeList::from_head(
-            crate::core_types::BlockPtr::new_unchecked(free_start),
+        page.set_free(crate::types::AvailableFreeList::from_head(
+            crate::types::BlockPtr::new_unchecked(free_start),
         ));
     }
 }
@@ -692,7 +679,7 @@ unsafe fn mi_page_free_list_extend_secure_typed(
 /// exceeding reserved blocks. Existing local/free heads and link words must remain stable except
 /// for this publication epoch, and tracking state must permit the balanced link accesses.
 unsafe fn mi_page_free_list_extend_typed(
-    page: crate::core_types::PagePtr,
+    page: crate::types::PagePtr,
     block_range: PageBlockRange,
 ) {
     let bsize = block_range.block_size().get();
@@ -712,13 +699,13 @@ unsafe fn mi_page_free_list_extend_typed(
     while block < last.as_ptr() {
         // SAFETY: `block` is an in-range block before `last`; advancing by the range's stable block
         // size yields the next block, at most the same allocation's terminal `last` block.
-        let next = unsafe { block.cast::<u8>().add(bsize).cast::<mi_block_t>() };
+        let next = unsafe { block.cast::<u8>().add(bsize).cast::<Block>() };
         // SAFETY: `block` and `next` are distinct aligned blocks in the caller-provided committed
         // same-page range. Exclusive list mutation, stable page keys, and tracking access permit
         // this encoded link write before advancing the sequential cursor.
         unsafe {
-            crate::core_types::BlockPtr::new_unchecked(block)
-                .set_next(page, crate::core_types::BlockPtr::new(next));
+            crate::types::BlockPtr::new_unchecked(block)
+                .set_next(page, crate::types::BlockPtr::new(next));
         }
         block = next;
     }
@@ -731,7 +718,7 @@ unsafe fn mi_page_free_list_extend_typed(
     // SAFETY: `start` is nonnull and now heads the completely initialized sequential chain; the
     // caller exclusively owns the live page's available-head publication.
     unsafe {
-        page.set_free(crate::core_types::AvailableFreeList::from_head(start));
+        page.set_free(crate::types::AvailableFreeList::from_head(start));
     }
 }
 
@@ -747,12 +734,12 @@ unsafe fn mi_page_free_list_extend_typed(
 /// balanced access to newly linked blocks followed by final undefined/no-access restoration over
 /// the complete reserved [`PageBlockLayout::area`].
 #[inline(never)]
-unsafe fn mi_page_extend_free(theap: *mut mi_theap_t, page: *mut mi_page_t) -> bool {
+unsafe fn mi_page_extend_free(theap: *mut ThreadHeap, page: *mut Page) -> bool {
     // SAFETY: the caller supplies the matching live current-thread heap/page pair, exclusive local
     // extension ownership, stable backing/keys, valid commit callbacks, and balanced tracking.
     unsafe {
-        let theap = crate::core_types::ThreadHeapLocal::new_unchecked(
-            crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+        let theap = crate::types::ThreadHeapLocal::new_unchecked(
+            crate::types::ThreadHeapPtr::new_unchecked(theap),
         );
         mi_page_extend_free_typed(theap, PagePtr::new_unchecked(page))
     }
@@ -772,7 +759,7 @@ unsafe fn mi_page_extend_free(theap: *mut mi_theap_t, page: *mut mi_page_t) -> b
 /// and must not unwind. Tracking must permit link initialization in the new range followed by
 /// undefined/no-access restoration over the complete reserved [`PageBlockLayout::area`].
 unsafe fn mi_page_extend_free_typed(
-    theap: crate::core_types::ThreadHeapLocal,
+    theap: crate::types::ThreadHeapLocal,
     page_ptr: PagePtr,
 ) -> bool {
     let theap_local = theap;
@@ -803,7 +790,7 @@ unsafe fn mi_page_extend_free_typed(
 
     let bsize = block_size.get();
     let Some(extend) =
-        crate::allocator::policy::ActivePolicy::page_extend_count(block_size, capacity, reserved)
+        crate::allocator::policy::CompatPolicy::page_extend_count(block_size, capacity, reserved)
     else {
         return true;
     };
@@ -887,7 +874,7 @@ unsafe fn mi_page_extend_free_typed(
         // publication is confined to its atomic protocol.
         unsafe {
             mi_page_free_list_extend_typed(page_ptr, block_range);
-            mi_page_add_capacity_count(page, extend as u16);
+            (*page).add_capacity(extend as u16);
         }
     } else {
         // SAFETY: this coherent secure-builder-and-capacity publication epoch has the same page and
@@ -895,7 +882,7 @@ unsafe fn mi_page_extend_free_typed(
         // heap's live random state through randomized link construction and capacity publication.
         unsafe {
             mi_page_free_list_extend_secure_typed(theap_local, page_ptr, block_range);
-            mi_page_add_capacity_count(page, extend as u16);
+            (*page).add_capacity(extend as u16);
         }
     }
     if MI_STAT {
@@ -905,7 +892,7 @@ unsafe fn mi_page_extend_free_typed(
             (*theap)
                 .stats
                 .page_committed
-                .increase(crate::core_types::CommittedBytes::new(extend * bsize).get());
+                .increase(crate::types::CommittedBytes::new(extend * bsize).get());
         }
     }
 
@@ -935,13 +922,13 @@ unsafe fn mi_page_extend_free_typed(
 /// and must not unwind. The input capability is consumed; the result reports whether arena abandon
 /// publication retained the page or terminal release destroyed it.
 pub(crate) unsafe fn _mi_page_abandon_internal(
-    page_wrapper: crate::core_types::PageForAbandon,
-    queue: crate::core_types::PageQueuePtr,
+    page_wrapper: crate::types::PageForAbandon,
+    queue: crate::types::PageQueuePtr,
     retain_theap_hint: bool,
-) -> crate::core_types::PageAbandonOutcome {
+) -> crate::types::PageAbandonOutcome {
     let page_ptr = match &page_wrapper {
-        crate::core_types::PageForAbandon::Active(page) => page.page(),
-        crate::core_types::PageForAbandon::Full(page) => page.page(),
+        crate::types::PageForAbandon::Active(page) => page.page(),
+        crate::types::PageForAbandon::Full(page) => page.page(),
     };
     let page = page_ptr.as_ptr();
     let pq = queue.as_ptr();
@@ -956,20 +943,20 @@ pub(crate) unsafe fn _mi_page_abandon_internal(
         // all-free capability through queue removal and terminal release, with no later page use.
         unsafe {
             let destroyed = match page_wrapper {
-                crate::core_types::PageForAbandon::Full(page) => {
+                crate::types::PageForAbandon::Full(page) => {
                     let Ok(all_free) = page.try_mark_all_free() else {
                         crate::internal::mi_assert_internal!(false);
-                        return crate::core_types::PageAbandonOutcome::Abandoned;
+                        return crate::types::PageAbandonOutcome::Abandoned;
                     };
-                    let queue = crate::core_types::FullPageQueue::new_unchecked(queue);
+                    let queue = crate::types::FullPageQueue::new_unchecked(queue);
                     _mi_page_free_full_internal(all_free, queue)
                 }
-                crate::core_types::PageForAbandon::Active(page) => {
+                crate::types::PageForAbandon::Active(page) => {
                     let Ok(all_free) = page.try_mark_all_free() else {
                         crate::internal::mi_assert_internal!(false);
-                        return crate::core_types::PageAbandonOutcome::Abandoned;
+                        return crate::types::PageAbandonOutcome::Abandoned;
                     };
-                    if let Some(queue) = crate::core_types::NormalPageQueue::new(queue) {
+                    if let Some(queue) = crate::types::NormalPageQueue::new_non_full(queue) {
                         _mi_page_free_active_internal(all_free, queue)
                     } else {
                         mi_page_queue_remove_raw(pq, all_free.page().as_ptr());
@@ -978,7 +965,7 @@ pub(crate) unsafe fn _mi_page_abandon_internal(
                 }
             };
             let _ = destroyed;
-            crate::core_types::PageAbandonOutcome::Destroyed
+            crate::types::PageAbandonOutcome::Destroyed
         }
     } else {
         // SAFETY: the input capability and live queue still describe the same exclusively owned
@@ -986,10 +973,10 @@ pub(crate) unsafe fn _mi_page_abandon_internal(
         // full flag before consuming the retained PageForAbandon into the same detached state.
         let detached = unsafe {
             match page_wrapper {
-                crate::core_types::PageForAbandon::Full(page) => {
-                    if let Some(full_queue) = crate::core_types::FullPageQueue::new(queue) {
-                        match crate::core_types::QueuedPage::<
-                            crate::core_types::FullQueue,
+                crate::types::PageForAbandon::Full(page) => {
+                    if let Some(full_queue) = crate::types::FullPageQueue::new(queue) {
+                        match crate::types::QueuedPage::<
+                            crate::types::FullQueue,
                         >::try_queue_full(page, full_queue) {
                             Ok(queued) => queued.remove(),
                             Err(page) => {
@@ -1003,10 +990,10 @@ pub(crate) unsafe fn _mi_page_abandon_internal(
                         page.into_active_after_detach()
                     }
                 }
-                crate::core_types::PageForAbandon::Active(page) => {
-                    if let Some(normal_queue) = crate::core_types::NormalPageQueue::new(queue) {
-                        match crate::core_types::QueuedPage::<
-                            crate::core_types::NormalQueue,
+                crate::types::PageForAbandon::Active(page) => {
+                    if let Some(normal_queue) = crate::types::NormalPageQueue::new_non_full(queue) {
+                        match crate::types::QueuedPage::<
+                            crate::types::NormalQueue,
                         >::try_queue(page, normal_queue) {
                             Ok(queued) => queued.remove(),
                             Err(page) => {
@@ -1029,17 +1016,17 @@ pub(crate) unsafe fn _mi_page_abandon_internal(
         let (owner, tld) = unsafe {
             let theap = (*detached_raw).theap;
             crate::internal::mi_assert_internal!(!theap.is_null());
-            let owner = crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+            let owner = crate::types::ThreadHeapLocal::new_unchecked(
+                crate::types::ThreadHeapPtr::new_unchecked(theap),
             );
-            let tld = (*theap).tld;
+            let tld = (*theap).tld_local();
             crate::internal::mi_assert_internal!(!tld.is_null());
-            (owner, crate::core_types::TldPtr::new_unchecked(tld))
+            (owner, crate::types::TldPtr::new_unchecked(tld))
         };
         // SAFETY: the page is detached and exclusively locally owned. Clearing its owner publishes
         // abandoned state while retaining the claimed thread-free bit. Restore the same-thread
         // reclaim hint only when `owner` itself remains alive (`retain_theap_hint`); when `owner`
-        // is abandoning pages for thread exit, leave `page->theap` null so no dangling `mi_theap_t`
+        // is abandoning pages for thread exit, leave `page->theap` null so no dangling `ThreadHeap`
         // pointer survives `theaps_done`.
         let owned = unsafe {
             mi_page_set_theap(detached_raw, ptr::null_mut());
@@ -1071,11 +1058,11 @@ pub(crate) unsafe fn _mi_page_abandon_internal(
 /// publication remain permitted by their protocols.
 #[inline(never)]
 unsafe fn mi_page_fresh_alloc_typed(
-    owner: crate::core_types::ThreadHeapLocal,
-    queue: crate::core_types::PageQueuePtr,
-    block_size: crate::core_types::BlockSize,
-    page_alignment: Option<crate::core_types::Alignment>,
-) -> Option<crate::core_types::ActivePage> {
+    owner: crate::types::ThreadHeapLocal,
+    queue: crate::types::PageQueuePtr,
+    block_size: crate::types::BlockSize,
+    page_alignment: Option<crate::types::Alignment>,
+) -> Option<crate::types::ActivePage> {
     let theap = owner.ptr().as_ptr();
     let pq = queue.as_ptr();
     // SAFETY: the caller keeps the current-thread heap, exact target queue, arena/page-map
@@ -1112,7 +1099,7 @@ unsafe fn mi_page_fresh_alloc_typed(
         crate::allocator::arena::ArenaPageAllocation::Active(page) => {
             // SAFETY: the target queue remains live and initialized; this read classifies the exact
             // queue before consuming the fresh Active capability through one publication path.
-            let is_huge = unsafe { mi_page_queue_is_huge(pq) };
+            let is_huge = unsafe { (*pq).is_huge() };
             if is_huge {
                 // SAFETY: the active page and owning heap remain live and exclusively locally
                 // mutable; raw huge-queue publication consumes no duplicate page capability.
@@ -1124,7 +1111,7 @@ unsafe fn mi_page_fresh_alloc_typed(
                 // SAFETY: classification proved the exact compatible non-huge queue. Construct the
                 // normal witness and consume Active through typed queue publication exactly once.
                 unsafe {
-                    let normal_queue = crate::core_types::NormalPageQueue::new_unchecked(queue);
+                    let normal_queue = crate::types::NormalPageQueue::new_unchecked(queue);
                     mi_page_queue_push_typed(owner, normal_queue, page).into_active()
                 }
             }
@@ -1149,13 +1136,13 @@ unsafe fn mi_page_fresh_alloc_typed(
 /// exclusive local mutation and no concurrent teardown or non-protocol page mutation. Tracking
 /// hooks and any commit or diagnostic callback and opaque argument reached synchronously must remain
 /// valid; callbacks must not incompatibly reenter the participating heap/page state and must not
-/// unwind. No other page-state witness may exist; failure returns the same `Page<Uninit>`
+/// unwind. No other page-state witness may exist; failure returns the same `PageHandle<Uninit>`
 /// capability, while success consumes it exactly once into `ActivePage`.
 #[inline(never)]
 pub(crate) unsafe fn mi_page_init_typed(
-    owner: crate::core_types::ThreadHeapLocal,
-    page_uninit: crate::core_types::Page<crate::core_types::Uninit>,
-) -> Result<crate::core_types::ActivePage, crate::core_types::Page<crate::core_types::Uninit>> {
+    owner: crate::types::ThreadHeapLocal,
+    page_uninit: crate::types::PageHandle<crate::types::Uninit>,
+) -> Result<crate::types::ActivePage, crate::types::PageHandle<crate::types::Uninit>> {
     let theap = owner.ptr().as_ptr();
     let page = page_uninit.ptr().as_ptr();
     // SAFETY: the caller keeps the live current-thread owner's initialized heap association stable
@@ -1191,7 +1178,7 @@ pub(crate) unsafe fn mi_page_init_typed(
     });
     // SAFETY: the caller keeps the initialized reserved count stable. This remains the second
     // geometry assertion and is evaluated only when internal assertions are enabled.
-    crate::internal::mi_assert_internal!(unsafe { mi_page_reserved_count(page).get() > 0 });
+    crate::internal::mi_assert_internal!(unsafe { (*page).reserved_count().get() > 0 });
 
     if MI_PADDING || MI_ENCODE_FREELIST {
         // SAFETY: the caller exclusively owns the live current-thread random state and fresh page
@@ -1211,13 +1198,13 @@ pub(crate) unsafe fn mi_page_init_typed(
     crate::internal::mi_assert_internal!(unsafe { (*page).theap == mi_page_theap(page) });
     // SAFETY: the registered fresh page's initialized capacity remains stable and zero before
     // extension. This read remains assertion-only.
-    crate::internal::mi_assert_internal!(unsafe { mi_page_capacity_count(page).get() == 0 });
+    crate::internal::mi_assert_internal!(unsafe { (*page).capacity_count().get() == 0 });
     // SAFETY: the sole fresh-page capability keeps its initialized available-list head stable and
     // empty before extension. This read remains assertion-only.
     crate::internal::mi_assert_internal!(unsafe { page_ptr.free().is_empty() });
     // SAFETY: the registered fresh page's initialized used count remains stable and zero before
     // extension. This read remains assertion-only.
-    crate::internal::mi_assert_internal!(unsafe { mi_page_used_count(page).get() == 0 });
+    crate::internal::mi_assert_internal!(unsafe { (*page).used_count().get() == 0 });
     // SAFETY: the page's live atomic owner word remains claimed throughout initialization. This read
     // remains assertion-only and precedes the explicit relaxed snapshot below.
     crate::internal::mi_assert_internal!(unsafe { crate::allocator::page::mi_page_is_owned(page) });
@@ -1225,9 +1212,9 @@ pub(crate) unsafe fn mi_page_init_typed(
     // snapshot in debug assertions, with protocol publication excluded by the sole fresh-page capability.
     crate::internal::mi_assert_internal!(
         unsafe { page_ptr.thread_free_cell().load_relaxed() }
-            == crate::core_types::ThreadFreeWord::from_parts(
+            == crate::types::ThreadFreeWord::from_parts(
                 None,
-                crate::core_types::ThreadFreeOwner::Owned
+                crate::types::ThreadFreeOwner::Owned
             )
     );
     // SAFETY: the detached fresh page's initialized forward link remains empty. This assertion read
@@ -1282,9 +1269,9 @@ pub(crate) unsafe fn mi_page_init_typed(
 /// abandoned transition, reassigns the owner, publishes the page in the target normal queue, and
 /// returns the resulting active-page witness.
 pub(crate) unsafe fn _mi_theap_page_reclaim(
-    page_wrapper: crate::core_types::OwnedAbandonedPage,
-    target: crate::core_types::ThreadHeapLocal,
-) -> crate::core_types::ActivePage {
+    page_wrapper: crate::types::OwnedAbandonedPage,
+    target: crate::types::ThreadHeapLocal,
+) -> crate::types::ActivePage {
     let page = page_wrapper.page().as_ptr();
     let theap = target.ptr().as_ptr();
     // SAFETY: the caller supplies the live exclusively claimed abandoned page, stable geometry and
@@ -1306,8 +1293,8 @@ pub(crate) unsafe fn _mi_theap_page_reclaim(
         let pq = mi_theap_page_queue_of(theap, page);
         mi_page_queue_push_at_end_typed(
             target,
-            crate::core_types::NormalPageQueue::new_unchecked(
-                crate::core_types::PageQueuePtr::new_unchecked(pq),
+            crate::types::NormalPageQueue::new_unchecked(
+                crate::types::PageQueuePtr::new_unchecked(pq),
             ),
             page_wrapper.into_reclaimed(target),
         )
@@ -1331,8 +1318,8 @@ pub(crate) unsafe fn _mi_theap_page_reclaim(
 #[cfg(test)]
 #[inline]
 pub(crate) unsafe fn mi_page_queue_is_valid_typed(
-    theap: crate::core_types::ThreadHeapLocal,
-    pq: crate::core_types::PageQueuePtr,
+    theap: crate::types::ThreadHeapLocal,
+    pq: crate::types::PageQueuePtr,
 ) -> bool {
     let theap = theap.ptr().as_ptr();
     let pq = pq.as_ptr();
@@ -1340,9 +1327,9 @@ pub(crate) unsafe fn mi_page_queue_is_valid_typed(
     let mut prev = None;
     let _ = (&theap, &count, &prev);
     // SAFETY: `pq` is the caller-proven non-null fixed-bin queue and remains initialized and live.
-    let queue = unsafe { page_queue_ptr(pq) };
+    let queue = unsafe { PageQueuePtr::new_unchecked(pq) };
     // SAFETY: the caller keeps this queue's initialized block-size classification stable.
-    let block_size = unsafe { mi_page_queue_block_size_raw(pq) };
+    let block_size = unsafe { (*pq).block_size };
     // SAFETY: the caller keeps the queue head initialized and stable throughout traversal.
     let mut page = unsafe { queue.first() };
     while let Some(page_ptr) = page {
@@ -1389,7 +1376,7 @@ pub(crate) unsafe fn mi_page_queue_is_valid_typed(
     }
     // SAFETY: the caller keeps the queue count initialized and stable. Keeping this read in the
     // assertion operand preserves its assertion-only evaluation.
-    crate::internal::mi_assert_internal!(unsafe { mi_page_queue_count_typed(pq) }.get() == count);
+    crate::internal::mi_assert_internal!(unsafe { (*pq).count } == count);
     true
 }
 
@@ -1411,9 +1398,9 @@ pub(crate) unsafe fn mi_page_queue_is_valid_typed(
 /// unwind.
 #[inline]
 pub(super) unsafe fn mi_theap_page_queue_of(
-    theap: *mut mi_theap_t,
-    page: *const mi_page_t,
-) -> *mut mi_page_queue_t {
+    theap: *mut ThreadHeap,
+    page: *const Page,
+) -> *mut PageQueue {
     crate::internal::mi_assert_internal!(!theap.is_null());
     // SAFETY: the caller keeps the page's initialized classification and geometry live and stable;
     // the helper preserves the full-then-huge-then-normal read order.
@@ -1421,8 +1408,8 @@ pub(super) unsafe fn mi_theap_page_queue_of(
     // SAFETY: the raw contract identifies this nonnull live initialized heap as the page's local
     // owner or the exclusive reclaim target for this operation.
     let theap = unsafe {
-        crate::core_types::ThreadHeapLocal::new_unchecked(
-            crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+        crate::types::ThreadHeapLocal::new_unchecked(
+            crate::types::ThreadHeapPtr::new_unchecked(theap),
         )
     };
     // `mi_page_bin_typed` already selected the full, huge, or size-class bin, as C's
@@ -1434,22 +1421,22 @@ pub(super) unsafe fn mi_theap_page_queue_of(
     // every repeated read in this assertion operand preserves its block-size, huge, then full
     // short-circuit order and assertion-only evaluation.
     crate::internal::mi_assert_internal!(unsafe {
-        (mi_page_block_size(page) == mi_page_queue_block_size_raw(pq))
-            || (mi_page_is_huge(page) && mi_page_queue_is_huge(pq))
-            || (mi_page_is_in_full(page) && mi_page_queue_is_full(pq))
+        (mi_page_block_size(page) == (*pq).block_size)
+            || (mi_page_is_huge(page) && (*pq).is_huge())
+            || (mi_page_is_in_full(page) && (*pq).is_full())
     });
     pq
 }
 
 /// # Safety
 /// `theap` must be valid, and `pq` must point to one of its page queues.
-pub(super) unsafe fn mi_theap_queue_first_update(theap: *mut mi_theap_t, pq: *const mi_page_queue_t) {
+pub(super) unsafe fn mi_theap_queue_first_update(theap: *mut ThreadHeap, pq: *const PageQueue) {
     unsafe {
         crate::internal::mi_assert_internal!(mi_theap_contains_queue(theap, pq));
-        let queue = page_queue_ptr(pq);
-        if let Some(queue) = crate::core_types::NormalPageQueue::new(queue) {
-            let theap = crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+        let queue = PageQueuePtr::new_unchecked(pq.cast_mut());
+        if let Some(queue) = crate::types::NormalPageQueue::new(queue) {
+            let theap = crate::types::ThreadHeapLocal::new_unchecked(
+                crate::types::ThreadHeapPtr::new_unchecked(theap),
             );
             mi_theap_queue_first_update_typed(theap, queue);
         }
@@ -1469,8 +1456,8 @@ pub(super) unsafe fn mi_theap_queue_first_update(theap: *mut mi_theap_t, pq: *co
 /// and exclusively writable where updated. Concurrent local queue relinking, cache mutation, and
 /// heap teardown are excluded; protocol atomic remote-free publication is permitted.
 pub(crate) unsafe fn mi_theap_queue_first_update_typed(
-    theap: crate::core_types::ThreadHeapLocal,
-    queue: crate::core_types::NormalPageQueue,
+    theap: crate::types::ThreadHeapLocal,
+    queue: crate::types::NormalPageQueue,
 ) {
     // SAFETY: the contract keeps this live normal queue's initialized block-size metadata readable
     // while excluding concurrent local queue mutation and heap teardown.
@@ -1490,7 +1477,7 @@ pub(crate) unsafe fn mi_theap_queue_first_update_typed(
         // SAFETY: `_mi_page_empty` has static storage, a stable nonnull address, and the initialized
         // empty-page sentinel representation required by every direct-cache slot.
         unsafe {
-            crate::core_types::PagePtr::new_unchecked(ptr::addr_of!(PAGE_EMPTY).cast_mut())
+            crate::types::PagePtr::new_unchecked(PAGE_EMPTY.as_ptr())
         }
     });
 
@@ -1517,7 +1504,7 @@ pub(crate) unsafe fn mi_theap_queue_first_update_typed(
     crate::internal::mi_assert_internal!(start <= idx);
     // SAFETY: both branches return `start <= idx`, while `direct_idx` witnesses that `idx` is in
     // the direct-cache domain; therefore `start` is also a representable in-range direct bin.
-    let direct_start = unsafe { crate::core_types::DirectBin::new_unchecked(start as u16) };
+    let direct_start = unsafe { crate::types::DirectBin::new_unchecked(start as u16) };
     // SAFETY: the caller exclusively owns the live initialized direct cache; `direct_start` through
     // `direct_idx` is the bounded inclusive range for which the queue head or static sentinel is
     // suitable. This publication remains the final operation.
@@ -1541,15 +1528,15 @@ pub(crate) unsafe fn mi_theap_queue_first_update_typed(
 /// capability returned from this search epoch.
 #[inline]
 unsafe fn mi_page_queue_find_free_ex_active(
-    theap: crate::core_types::ThreadHeapLocal,
-    queue: crate::core_types::NormalPageQueue,
-    block_size: crate::core_types::BlockSize,
+    theap: crate::types::ThreadHeapLocal,
+    queue: crate::types::NormalPageQueue,
+    block_size: crate::types::BlockSize,
     first_try: bool,
-) -> Option<crate::core_types::ActivePage> {
+) -> Option<crate::types::ActivePage> {
     let theap_raw = theap.ptr().as_ptr();
     let pq = queue.ptr().as_ptr();
-    let mut count = crate::core_types::PageQueueCount::new(0);
-    let mut candidate_limit = crate::core_types::PageReclaimLimit::new(0);
+    let mut count = 0usize;
+    let mut candidate_limit = crate::types::PageReclaimLimit::new(0);
     // SAFETY: the caller keeps the live current-thread heap and its policy fields initialized and
     // stable while these three fields are read in their original order.
     let configured = unsafe {
@@ -1559,11 +1546,11 @@ unsafe fn mi_page_queue_find_free_ex_active(
             (*theap_raw).page_full_retain,
         )
     };
-    let mut page_full_retain = crate::allocator::policy::ActivePolicy::initial_full_retain(
+    let mut page_full_retain = crate::allocator::policy::CompatPolicy::initial_full_retain(
         block_size,
         configured.page_full_retain(),
     );
-    let mut page_candidate = ptr::null_mut::<mi_page_t>();
+    let mut page_candidate = ptr::null_mut::<Page>();
     // SAFETY: the exact live normal queue remains stable under exclusive local queue ownership
     // while its initialized front link is read once before traversal.
     let mut page = unsafe { queue.ptr().first() }
@@ -1578,7 +1565,7 @@ unsafe fn mi_page_queue_find_free_ex_active(
         // SAFETY: the current linked page and its initialized successor remain live and stable;
         // snapshot `next` before any collection, move, callback, or terminal release.
         let next = unsafe { (*page).next };
-        count = count.increment();
+        count += 1;
         candidate_limit = candidate_limit.decrement();
 
         // SAFETY: the current live page's local available-list metadata is stable for this read.
@@ -1614,9 +1601,9 @@ unsafe fn mi_page_queue_find_free_ex_active(
                 page_candidate = page;
                 #[cfg(feature = "bench-diagnostics")]
                 {
-                    selected_position = count.get();
+                    selected_position = count;
                 }
-                candidate_limit = crate::allocator::policy::ActivePolicy::page_candidate_limit();
+                candidate_limit = crate::allocator::policy::CompatPolicy::page_candidate_limit();
             } else if unsafe {
                 // SAFETY: the retained candidate remains a live active page linked in this exact
                 // queue with stable used metadata until this classification read.
@@ -1626,8 +1613,8 @@ unsafe fn mi_page_queue_find_free_ex_active(
                 // its sole capability through terminal removal and release before replacing the
                 // raw candidate identity; do not access the released candidate afterward.
                 unsafe {
-                    let active = crate::allocator::raw_bridge::assume_active_page(
-                        crate::core_types::PagePtr::new_unchecked(page_candidate),
+                    let active = crate::types::ActivePage::new_unchecked(
+                        crate::types::PagePtr::new_unchecked(page_candidate),
                     );
                     let all_free = active.try_mark_all_free().unwrap_unchecked();
                     let _ = _mi_page_free_active_internal(all_free, queue);
@@ -1635,19 +1622,19 @@ unsafe fn mi_page_queue_find_free_ex_active(
                 page_candidate = page;
                 #[cfg(feature = "bench-diagnostics")]
                 {
-                    selected_position = count.get();
+                    selected_position = count;
                 }
             } else if unsafe {
                 // SAFETY: the current page and retained candidate remain live with stable used
                 // counts and current-page geometry. This expression preserves the original current
                 // used, candidate used, then conditional mostly-used read order and short circuit.
-                mi_page_used_count(page) >= mi_page_used_count(page_candidate)
+                (*page).used_count() >= (*page_candidate).used_count()
                     && !mi_page_is_mostly_used(page)
             } {
                 page_candidate = page;
                 #[cfg(feature = "bench-diagnostics")]
                 {
-                    selected_position = count.get();
+                    selected_position = count;
                 }
             }
             if immediate_available || candidate_limit.is_exhausted() {
@@ -1662,7 +1649,7 @@ unsafe fn mi_page_queue_find_free_ex_active(
     // SAFETY: the caller exclusively owns this live heap's local search statistics. Preserve the
     // page-search total update before the search-count update in one coherent accounting epoch.
     unsafe {
-        (*theap_raw).stats.page_searches.increase(count.get());
+        (*theap_raw).stats.page_searches.increase(count);
         (*theap_raw).stats.page_searches_count.increase(1);
     }
 
@@ -1695,7 +1682,7 @@ unsafe fn mi_page_queue_find_free_ex_active(
 
     if page.is_null() {
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::page_queue_search(count.get(), false, failed_extend);
+        crate::allocator::bench_diagnostics::page_queue_search(count, false, failed_extend);
         // SAFETY: the caller-proven current-thread heap/queue epoch covers retired collection,
         // which completes before the fresh allocation transaction and preserves its callback,
         // arena, page-map, and backing requirements.
@@ -1735,10 +1722,10 @@ unsafe fn mi_page_queue_find_free_ex_active(
     // exact compatible normal queue. Consume it into the queued witness, move that witness to the
     // front, then clear retirement only through the returned queued page identity.
     let queued = unsafe {
-        let active = crate::allocator::raw_bridge::assume_active_page(
-            crate::core_types::PagePtr::new_unchecked(page),
+        let active = crate::types::ActivePage::new_unchecked(
+            crate::types::PagePtr::new_unchecked(page),
         );
-        let queued = crate::core_types::QueuedPage::<crate::core_types::NormalQueue>::new_unchecked(
+        let queued = crate::types::QueuedPage::<crate::types::NormalQueue>::new_unchecked(
             active, queue,
         );
         let queued = mi_page_queue_move_to_front_typed(theap, queue, queued);
@@ -1747,7 +1734,7 @@ unsafe fn mi_page_queue_find_free_ex_active(
     };
     #[cfg(feature = "bench-diagnostics")]
     {
-        crate::allocator::bench_diagnostics::page_queue_search(count.get(), true, failed_extend);
+        crate::allocator::bench_diagnostics::page_queue_search(count, true, failed_extend);
         crate::allocator::bench_diagnostics::page_queue_selected(selected_position);
     }
     Some(queued.into_active())
@@ -1768,10 +1755,10 @@ unsafe fn mi_page_queue_find_free_ex_active(
 /// incompatibly reenter mutation of the participating heap, queue, page, arena, or backing.
 #[inline]
 unsafe fn mi_find_free_page_typed(
-    theap: crate::core_types::ThreadHeapLocal,
-    queue: crate::core_types::NormalPageQueue,
-    block_size: crate::core_types::BlockSize,
-) -> Option<crate::core_types::AvailablePage> {
+    theap: crate::types::ThreadHeapLocal,
+    queue: crate::types::NormalPageQueue,
+    block_size: crate::types::BlockSize,
+) -> Option<crate::types::AvailablePage> {
     // SAFETY: forwarded contract; the front probe writes nothing on a miss.
     if let Some(available) = unsafe { mi_find_free_page_front(theap, queue) } {
         return Some(available);
@@ -1789,15 +1776,15 @@ unsafe fn mi_find_free_page_typed(
 /// Same contract as `mi_find_free_page_typed`. A miss writes nothing.
 #[inline(always)]
 unsafe fn mi_find_free_page_front(
-    theap: crate::core_types::ThreadHeapLocal,
-    queue: crate::core_types::NormalPageQueue,
-) -> Option<crate::core_types::AvailablePage> {
+    theap: crate::types::ThreadHeapLocal,
+    queue: crate::types::NormalPageQueue,
+) -> Option<crate::types::AvailablePage> {
     // SAFETY: the caller keeps the exact live queue and its initialized head stable under
     // exclusive local ownership for this single front-page snapshot.
     if let Some(page) = unsafe { queue.ptr().first() } {
         // SAFETY: the caller proves the front page is live and current-thread owned with stable
         // local/available free lists; construct and consume the Local capability exactly once.
-        let local = unsafe { crate::allocator::raw_bridge::assume_local_page(page) };
+        let local = unsafe { crate::types::LocalPage::new_unchecked(page) };
         // SAFETY: the same exclusive page-local epoch permits the one availability refinement,
         // including its ordered local-to-available transfer when required.
         if let Ok(available) = unsafe { local.try_ensure_available() } {
@@ -1807,7 +1794,7 @@ unsafe fn mi_find_free_page_front(
                     // SAFETY: the available page and current-thread heap remain live. Preserve the
                     // capacity read, reserved read, comparison short circuit, then random-state
                     // mutation only when every preceding condition succeeds.
-                    mi_page_capacity_count(page_raw).get() < mi_page_reserved_count(page_raw).get()
+                    (*page_raw).capacity_count().get() < (*page_raw).reserved_count().get()
                         && ((_mi_theap_random_next(theap.ptr().as_ptr()) & 1) == 1)
                 }
             {
@@ -1837,11 +1824,11 @@ unsafe fn mi_find_free_page_front(
 /// operations that mutate the participating heap, queue, page, arena, or backing.
 #[inline]
 unsafe fn mi_huge_page_alloc_typed(
-    owner: crate::core_types::ThreadHeapLocal,
-    layout: crate::core_types::LayoutRequest,
-    page_alignment: Option<crate::core_types::Alignment>,
-    queue: crate::core_types::HugePageQueue,
-) -> Option<crate::core_types::AvailablePage> {
+    owner: crate::types::ThreadHeapLocal,
+    layout: crate::types::LayoutRequest,
+    page_alignment: Option<crate::types::Alignment>,
+    queue: crate::types::HugePageQueue,
+) -> Option<crate::types::AvailablePage> {
     let theap = owner.ptr().as_ptr();
     // SAFETY: the caller-proven current-thread heap and exact huge queue remain live under
     // exclusive local queue/stat mutation. The typed layout/alignment are passed unchanged through
@@ -1852,7 +1839,7 @@ unsafe fn mi_huge_page_alloc_typed(
         mi_page_fresh_alloc_typed(
             owner,
             queue.ptr(),
-            crate::core_types::BlockSize::from_padded(layout.padded()),
+            crate::types::BlockSize::from_padded(layout.padded()),
             page_alignment,
         )
     }?;
@@ -1897,10 +1884,10 @@ unsafe fn mi_huge_page_alloc_typed(
 /// must not incompatibly reenter mutation of the participating heap, queue,
 /// page, arena, or backing.
 unsafe fn mi_find_page_typed(
-    theap: crate::core_types::ThreadHeapLocal,
-    size: crate::core_types::PaddedSize,
-    huge_alignment: Option<crate::core_types::Alignment>,
-) -> Option<crate::core_types::AvailablePage> {
+    theap: crate::types::ThreadHeapLocal,
+    size: crate::types::PaddedSize,
+    huge_alignment: Option<crate::types::Alignment>,
+) -> Option<crate::types::AvailablePage> {
     let req_size = size.get().wrapping_sub(MI_PADDING_SIZE);
     if req_size > MI_MAX_ALLOC_SIZE {
         _mi_error_message_fmt(
@@ -1920,25 +1907,25 @@ unsafe fn mi_find_page_typed(
     // the block-size materialization and nonnull queue projection/classification
     // are valid for reuse by exactly one selected branch below.
     let (pq, is_huge) = unsafe {
-        let pq = crate::core_types::PageQueuePtr::new_unchecked(mi_page_queue(
+        let pq = crate::types::PageQueuePtr::new_unchecked(mi_page_queue(
             theap.ptr().as_ptr(),
-            crate::core_types::BlockSize::new_unchecked(queue_block_size),
+            crate::types::BlockSize::new_unchecked(queue_block_size),
         ));
-        (pq, mi_page_queue_is_huge(pq.as_ptr()))
+        (pq, (*pq.as_ptr()).is_huge())
     };
     if is_huge {
         // SAFETY: queue lookup selected the live huge queue for this heap. The
         // caller keeps OS configuration, heap/arena registries, backing, stats,
         // and synchronous callbacks valid through size rounding and allocation.
         unsafe {
-            let Some(queue) = crate::core_types::HugePageQueue::new(pq) else {
+            let Some(queue) = crate::types::HugePageQueue::new(pq) else {
                 crate::internal::mi_assert_internal!(false);
                 return None;
             };
             let block_size = _mi_os_good_alloc_size(size.get());
-            let layout = crate::core_types::LayoutRequest::from_padded_unchecked(
-                crate::core_types::PaddedSize::new_unchecked(block_size),
-                crate::core_types::Zeroed::No,
+            let layout = crate::types::LayoutRequest::from_padded_unchecked(
+                crate::types::PaddedSize::new_unchecked(block_size),
+                crate::types::Zeroed::No,
             );
             mi_huge_page_alloc_typed(theap, layout, huge_alignment, queue)
         }
@@ -1947,7 +1934,7 @@ unsafe fn mi_find_page_typed(
         // by `theap`; its metadata and linked pages remain stable under the
         // caller's exclusive local allocation epoch through the page search.
         unsafe {
-            let Some(queue) = crate::core_types::NormalPageQueue::new(pq) else {
+            let Some(queue) = crate::types::NormalPageQueue::new(pq) else {
                 crate::internal::mi_assert_internal!(false);
                 return None;
             };
@@ -1975,17 +1962,17 @@ unsafe fn mi_find_page_typed(
 /// opaque arguments must remain valid, must not incompatibly reenter the selected heap's local
 /// allocation state, and must not unwind.
 pub(crate) unsafe fn _mi_malloc_generic(
-    theap: *mut mi_theap_t,
+    theap: *mut ThreadHeap,
     size: usize,
     zero_huge_alignment: usize,
-) -> Option<crate::core_types::AllocatedBlock> {
-    let flags = crate::core_types::MallocGenericFlags::from_raw(zero_huge_alignment);
+) -> Option<crate::types::AllocatedBlock> {
+    let flags = crate::types::MallocGenericFlags::from_raw(zero_huge_alignment);
     // SAFETY: an initialized heap is live and current-thread owned; the empty and wrong-thread
     // sentinels fail the check and take the full path below, which initializes the thread.
     if unsafe { mi_theap_is_initialized(theap) } {
         let fast = unsafe {
             malloc_generic_fast(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+                crate::types::ThreadHeapPtr::new_unchecked(theap),
                 size,
                 flags,
             )
@@ -1996,9 +1983,9 @@ pub(crate) unsafe fn _mi_malloc_generic(
             GenericFast::Counted => {
                 return unsafe {
                     malloc_generic_outlined::<true>(
-                        crate::core_types::ThreadHeapPtr::new_unchecked(theap),
-                        crate::core_types::LayoutRequest::from_padded_unchecked(
-                            crate::core_types::PaddedSize::new_unchecked(size),
+                        crate::types::ThreadHeapPtr::new_unchecked(theap),
+                        crate::types::LayoutRequest::from_padded_unchecked(
+                            crate::types::PaddedSize::new_unchecked(size),
                             flags.zeroed(),
                         ),
                         flags,
@@ -2019,10 +2006,10 @@ pub(crate) unsafe fn _mi_malloc_generic(
 /// Same contract as `_mi_malloc_generic`.
 #[inline(never)]
 unsafe fn malloc_generic_slow(
-    theap: *mut mi_theap_t,
+    theap: *mut ThreadHeap,
     size: usize,
-    flags: crate::core_types::MallocGenericFlags,
-) -> Option<crate::core_types::AllocatedBlock> {
+    flags: crate::types::MallocGenericFlags,
+) -> Option<crate::types::AllocatedBlock> {
     // SAFETY: the raw-boundary contract supplies the allocator's padded-size word. Zero is
     // normalized exactly as before; every nonzero word is representable by `PaddedSize`, including
     // a result wrapped by caller arithmetic. Only the padded scalar and zeroing policy are consumed
@@ -2030,12 +2017,12 @@ unsafe fn malloc_generic_slow(
     // the later generic dispatch.
     let layout = unsafe {
         let padded = if size == 0 {
-            crate::core_types::RequestedSize::new(crate::core_types::RequestedSize::MIN_ZERO_SIZE)
+            crate::types::RequestedSize::new(crate::types::RequestedSize::MIN_ZERO_SIZE)
                 .padded_unchecked()
         } else {
-            crate::core_types::PaddedSize::new_unchecked(size)
+            crate::types::PaddedSize::new_unchecked(size)
         };
-        crate::core_types::LayoutRequest::from_padded_unchecked(padded, flags.zeroed())
+        crate::types::LayoutRequest::from_padded_unchecked(padded, flags.zeroed())
     };
 
     // SAFETY: the contract permits the supported raw heap states and current-thread
@@ -2062,8 +2049,8 @@ unsafe fn malloc_generic_slow(
 /// synchronously must remain valid, must not incompatibly reenter thread initialization, and must
 /// not unwind.
 pub(crate) unsafe fn _mi_theap_or_default_typed(
-    mut theap: *mut mi_theap_t,
-) -> Option<crate::core_types::ThreadHeapPtr> {
+    mut theap: *mut ThreadHeap,
+) -> Option<crate::types::ThreadHeapPtr> {
     // SAFETY: the input contract limits `theap` to null, static allocator sentinels, or live
     // readable allocator metadata, so the initialization probe may read its heap pointer field.
     if !unsafe { mi_theap_is_initialized(theap) } {
@@ -2086,7 +2073,7 @@ pub(crate) unsafe fn _mi_theap_or_default_typed(
 
     // SAFETY: the successful initial or post-initialization probe proves `theap` is nonnull; the
     // returned pointer wrapper carries no additional lifetime or ownership claim.
-    Some(unsafe { crate::core_types::ThreadHeapPtr::new_unchecked(theap) })
+    Some(unsafe { crate::types::ThreadHeapPtr::new_unchecked(theap) })
 }
 
 /// Allocate from the generic page path for a current-thread heap.
@@ -2100,10 +2087,10 @@ pub(crate) unsafe fn _mi_theap_or_default_typed(
 /// and error callbacks plus their opaque arguments must remain valid for synchronous invocation,
 /// must not incompatibly reenter this heap's local allocation state, and must not unwind.
 pub(crate) unsafe fn _mi_malloc_generic_typed(
-    theap: crate::core_types::ThreadHeapPtr,
-    layout: crate::core_types::LayoutRequest,
-    flags: crate::core_types::MallocGenericFlags,
-) -> Option<crate::core_types::AllocatedBlock> {
+    theap: crate::types::ThreadHeapPtr,
+    layout: crate::types::LayoutRequest,
+    flags: crate::types::MallocGenericFlags,
+) -> Option<crate::types::AllocatedBlock> {
     // SAFETY: forwards this function's contract unchanged.
     unsafe {
         match malloc_generic_fast(theap, layout.padded().get(), flags) {
@@ -2117,7 +2104,7 @@ pub(crate) unsafe fn _mi_malloc_generic_typed(
 /// Outcome of the generic fast path.
 enum GenericFast {
     /// Allocated from the size class's first page.
-    Hit(crate::core_types::AllocatedBlock),
+    Hit(crate::types::AllocatedBlock),
     /// Counted toward maintenance (not due) but the first page had no free block.
     Counted,
     /// Not eligible or maintenance due; nothing was written.
@@ -2137,13 +2124,13 @@ enum GenericFast {
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg_attr(debug_assertions, inline(never))]
 unsafe fn malloc_generic_fast(
-    theap: crate::core_types::ThreadHeapPtr,
+    theap: crate::types::ThreadHeapPtr,
     size: usize,
-    flags: crate::core_types::MallocGenericFlags,
+    flags: crate::types::MallocGenericFlags,
 ) -> GenericFast {
     // Bound the requested size, so a padded size that wrapped still reaches C's overflow error.
     let req_size = size.wrapping_sub(MI_PADDING_SIZE);
-    if flags.zeroed() != crate::core_types::Zeroed::No
+    if flags.zeroed() != crate::types::Zeroed::No
         || flags.has_huge_alignment()
         || req_size.wrapping_sub(1) >= MI_LARGE_MAX_OBJ_SIZE - MI_PADDING_SIZE
     {
@@ -2155,14 +2142,14 @@ unsafe fn malloc_generic_fast(
     unsafe {
         let raw_theap = theap.as_ptr();
         let count = (*raw_theap).generic_count + 1;
-        if count >= crate::allocator::policy::ActivePolicy::generic_maintenance_interval().get() {
+        if count >= crate::allocator::policy::CompatPolicy::generic_maintenance_interval().get() {
             return GenericFast::NotCounted;
         }
         (*raw_theap).generic_count = count;
-        let local_theap = crate::core_types::ThreadHeapLocal::new_unchecked(theap);
-        let block_size = crate::core_types::BlockSize::new_unchecked(size);
-        let queue = crate::core_types::NormalPageQueue::new_unchecked(
-            crate::core_types::PageQueuePtr::new_unchecked(mi_page_queue(raw_theap, block_size)),
+        let local_theap = crate::types::ThreadHeapLocal::new_unchecked(theap);
+        let block_size = crate::types::BlockSize::new_unchecked(size);
+        let queue = crate::types::NormalPageQueue::new_unchecked(
+            crate::types::PageQueuePtr::new_unchecked(mi_page_queue(raw_theap, block_size)),
         );
         let Some(available) = mi_find_free_page_front(local_theap, queue) else {
             return GenericFast::Counted;
@@ -2177,8 +2164,8 @@ unsafe fn malloc_generic_fast(
         let block = _mi_page_malloc_zero_typed(
             local_theap,
             available,
-            crate::core_types::PaddedSize::new_unchecked(size),
-            crate::core_types::Zeroed::No,
+            crate::types::PaddedSize::new_unchecked(size),
+            crate::types::Zeroed::No,
         );
         if mi_page_block_size(page) > MI_SMALL_MAX_OBJ_SIZE
             && crate::allocator::page::mi_page_is_full(page)
@@ -2196,7 +2183,7 @@ unsafe fn malloc_generic_fast(
 /// `page` must belong to the current thread's heap and have just been allocated from.
 #[cold]
 #[inline(never)]
-unsafe fn malloc_generic_page_to_full(page: *mut mi_page_t) {
+unsafe fn malloc_generic_page_to_full(page: *mut Page) {
     // SAFETY: forwarded contract; the page's queue is the current thread heap's.
     unsafe { mi_page_to_full(page, mi_page_queue_of(page)) }
 }
@@ -2208,10 +2195,10 @@ unsafe fn malloc_generic_page_to_full(page: *mut mi_page_t) {
 /// Same contract as `_mi_malloc_generic_typed`.
 #[inline(never)]
 unsafe fn malloc_generic_outlined<const COUNTED: bool>(
-    theap: crate::core_types::ThreadHeapPtr,
-    layout: crate::core_types::LayoutRequest,
-    flags: crate::core_types::MallocGenericFlags,
-) -> Option<crate::core_types::AllocatedBlock> {
+    theap: crate::types::ThreadHeapPtr,
+    layout: crate::types::LayoutRequest,
+    flags: crate::types::MallocGenericFlags,
+) -> Option<crate::types::AllocatedBlock> {
     // SAFETY: forwards this function's contract unchanged.
     unsafe { malloc_generic_body::<COUNTED>(theap, layout, flags) }
 }
@@ -2223,10 +2210,10 @@ unsafe fn malloc_generic_outlined<const COUNTED: bool>(
 /// Same contract as `_mi_malloc_generic_typed`.
 #[inline(always)]
 unsafe fn malloc_generic_body<const COUNTED: bool>(
-    theap: crate::core_types::ThreadHeapPtr,
-    layout: crate::core_types::LayoutRequest,
-    flags: crate::core_types::MallocGenericFlags,
-) -> Option<crate::core_types::AllocatedBlock> {
+    theap: crate::types::ThreadHeapPtr,
+    layout: crate::types::LayoutRequest,
+    flags: crate::types::MallocGenericFlags,
+) -> Option<crate::types::AllocatedBlock> {
     let size = layout.padded().get();
     let zeroed = flags.zeroed();
     let Ok(huge_alignment) = flags.huge_alignment() else {
@@ -2239,7 +2226,7 @@ unsafe fn malloc_generic_body<const COUNTED: bool>(
     // then performs deferred-free, retired-page, and optional full collection synchronously while
     // their callbacks and heap metadata remain valid and incompatible reentry is excluded.
     let local_theap = unsafe {
-        let local_theap = crate::core_types::ThreadHeapLocal::new_unchecked(theap);
+        let local_theap = crate::types::ThreadHeapLocal::new_unchecked(theap);
         let raw_theap = local_theap.ptr().as_ptr();
         // A fast-path miss already counted this call and found maintenance not due.
         if !COUNTED {
@@ -2247,15 +2234,15 @@ unsafe fn malloc_generic_body<const COUNTED: bool>(
         }
         if !COUNTED
             && (*raw_theap).generic_count
-                >= crate::allocator::policy::ActivePolicy::generic_maintenance_interval().get()
+                >= crate::allocator::policy::CompatPolicy::generic_maintenance_interval().get()
         {
             (*raw_theap).generic_collect_count += (*raw_theap).generic_count;
             (*raw_theap).generic_count = 0;
-            _mi_deferred_free(raw_theap);
+            (*raw_theap).advance_heartbeat();
             _mi_theap_collect_retired(raw_theap, false);
             mi_theap_abandon_kept_full_pages(raw_theap);
 
-            let generic_collect = crate::allocator::policy::ActivePolicy::generic_collect_limit();
+            let generic_collect = crate::allocator::policy::CompatPolicy::generic_collect_limit();
             if generic_collect.reached_by((*raw_theap).generic_collect_count) {
                 (*raw_theap).generic_collect_count = 0;
                 crate::allocator::thread_heap::mi_theap_collect(raw_theap, false);
@@ -2331,7 +2318,7 @@ mod tests {
             let theap = crate::allocator::init::_mi_theap_default();
             assert!(mi_theap_is_initialized(theap));
             let interval =
-                crate::allocator::policy::ActivePolicy::generic_maintenance_interval().get();
+                crate::allocator::policy::CompatPolicy::generic_maintenance_interval().get();
             let mut expected = (*theap).generic_count;
             let mut heartbeat = (*theap).heartbeat;
             for i in 1..=2500usize {
@@ -2339,20 +2326,20 @@ mod tests {
                 let zero = usize::from(i % 11 == 0);
                 let p = if i % 5 == 0 {
                     let padded = if size == 0 {
-                        crate::core_types::RequestedSize::new(
-                            crate::core_types::RequestedSize::MIN_ZERO_SIZE,
+                        crate::types::RequestedSize::new(
+                            crate::types::RequestedSize::MIN_ZERO_SIZE,
                         )
                         .padded_unchecked()
                     } else {
-                        crate::core_types::PaddedSize::new_unchecked(size)
+                        crate::types::PaddedSize::new_unchecked(size)
                     };
-                    let flags = crate::core_types::MallocGenericFlags::from_raw(zero);
-                    let layout = crate::core_types::LayoutRequest::from_padded_unchecked(
+                    let flags = crate::types::MallocGenericFlags::from_raw(zero);
+                    let layout = crate::types::LayoutRequest::from_padded_unchecked(
                         padded,
                         flags.zeroed(),
                     );
                     _mi_malloc_generic_typed(
-                        crate::core_types::ThreadHeapPtr::new_unchecked(theap),
+                        crate::types::ThreadHeapPtr::new_unchecked(theap),
                         layout,
                         flags,
                     )
@@ -2388,7 +2375,7 @@ mod tests {
             for p in live {
                 crate::allocator::free::mi_free(p);
             }
-            let empty = ptr::addr_of!(crate::allocator::init::THEAP_EMPTY).cast_mut();
+            let empty = crate::allocator::init::THEAP_EMPTY.as_ptr();
             let before = (*empty).generic_count;
             let p = _mi_malloc_generic(empty, 8192, 0).expect("empty sentinel alloc");
             crate::allocator::free::mi_free(p.as_c_void());
@@ -2479,10 +2466,10 @@ mod tests {
 
     #[test]
     fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
-        let mut theap = MaybeUninit::<mi_theap_t>::zeroed();
-        let mut normal_page = MaybeUninit::<mi_page_t>::zeroed();
-        let mut huge_page = MaybeUninit::<mi_page_t>::zeroed();
-        let mut full_page = MaybeUninit::<mi_page_t>::zeroed();
+        let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
+        let mut normal_page = MaybeUninit::<Page>::zeroed();
+        let mut huge_page = MaybeUninit::<Page>::zeroed();
+        let mut full_page = MaybeUninit::<Page>::zeroed();
 
         // SAFETY: the stack-local heap receives the allocator's initialized fixed queue table.
         // All three stack-local pages remain live and initialize exactly the owner, classification,
@@ -2492,30 +2479,32 @@ mod tests {
         unsafe {
             let theap_raw = theap.as_mut_ptr();
             (*theap_raw).pages = crate::allocator::init::page_queues_empty();
-            let owner = crate::core_types::ThreadHeapLocal::new_unchecked(
-                crate::core_types::ThreadHeapPtr::new_unchecked(theap_raw),
+            let owner = crate::types::ThreadHeapLocal::new_unchecked(
+                crate::types::ThreadHeapPtr::new_unchecked(theap_raw),
             );
 
-            let block_size = crate::core_types::BlockSize::new_unchecked(64);
+            let block_size = crate::types::BlockSize::new_unchecked(64);
             let normal_queue = owner.ptr().page_queue(mi_bin_from_block_size(block_size));
             assert!(mi_page_queue_is_valid_typed(owner, normal_queue));
 
-            let thread_id = crate::core_types::ThreadId::new(0x1000)
+            let thread_id = crate::types::ThreadId::new(0x1000)
                 .expect("fixture thread id must not overlap page flag bits");
             let normal_raw = normal_page.as_mut_ptr();
             (*normal_raw).theap = theap_raw;
             (*normal_raw).block_size = block_size.get();
-            (*normal_raw).xthread_id = crate::core_types::PageThreadId::from_parts(
-                crate::core_types::PageOwnerId::Thread(thread_id),
-                crate::core_types::PageFlags::new(0).expect("zero page flags"),
-            )
-            .raw();
+            (*normal_raw).thread_id_cell().store_raw(
+                crate::types::PageThreadId::from_parts(
+                    crate::types::PageOwnerId::Thread(thread_id),
+                    crate::types::PageFlags::new(0).expect("zero page flags"),
+                )
+                .raw(),
+            );
             let normal = PagePtr::new_unchecked(normal_raw);
             normal.set_queue_prev(None);
             normal.set_queue_next(None);
             normal_queue.set_first(Some(normal));
             normal_queue.set_last(Some(normal));
-            normal_queue.set_count(crate::core_types::PageQueueCount::new(1));
+            normal_queue.set_count(1);
             assert!(mi_page_queue_is_valid_typed(owner, normal_queue));
             assert_eq!(
                 mi_page_bin_typed(normal_raw),
@@ -2530,24 +2519,26 @@ mod tests {
             let huge_queue = owner
                 .ptr()
                 .page_queue(Bin::new_unchecked(MI_BIN_HUGE as u16));
-            let huge_block_size = crate::core_types::BlockSize::new_unchecked(
+            let huge_block_size = crate::types::BlockSize::new_unchecked(
                 MI_LARGE_MAX_OBJ_SIZE + size_of::<usize>(),
             );
             let huge_raw = huge_page.as_mut_ptr();
             (*huge_raw).theap = theap_raw;
             (*huge_raw).reserved = 1;
             (*huge_raw).block_size = huge_block_size.get();
-            (*huge_raw).xthread_id = crate::core_types::PageThreadId::from_parts(
-                crate::core_types::PageOwnerId::Thread(thread_id),
-                crate::core_types::PageFlags::new(0).expect("zero page flags"),
-            )
-            .raw();
+            (*huge_raw).thread_id_cell().store_raw(
+                crate::types::PageThreadId::from_parts(
+                    crate::types::PageOwnerId::Thread(thread_id),
+                    crate::types::PageFlags::new(0).expect("zero page flags"),
+                )
+                .raw(),
+            );
             let huge = PagePtr::new_unchecked(huge_raw);
             huge.set_queue_prev(None);
             huge.set_queue_next(None);
             huge_queue.set_first(Some(huge));
             huge_queue.set_last(Some(huge));
-            huge_queue.set_count(crate::core_types::PageQueueCount::new(1));
+            huge_queue.set_count(1);
             assert!(mi_page_queue_is_valid_typed(owner, huge_queue));
             assert_eq!(mi_page_bin_typed(huge_raw).as_usize(), MI_BIN_HUGE);
             assert_eq!(
@@ -2563,17 +2554,19 @@ mod tests {
             (*full_raw).theap = theap_raw;
             (*full_raw).reserved = 1;
             (*full_raw).block_size = huge_block_size.get();
-            (*full_raw).xthread_id = crate::core_types::PageThreadId::from_parts(
-                crate::core_types::PageOwnerId::Thread(thread_id),
-                crate::core_types::PageFlags::IN_FULL_QUEUE,
-            )
-            .raw();
+            (*full_raw).thread_id_cell().store_raw(
+                crate::types::PageThreadId::from_parts(
+                    crate::types::PageOwnerId::Thread(thread_id),
+                    crate::types::PageFlags::IN_FULL_QUEUE,
+                )
+                .raw(),
+            );
             let full = PagePtr::new_unchecked(full_raw);
             full.set_queue_prev(None);
             full.set_queue_next(None);
             full_queue.set_first(Some(full));
             full_queue.set_last(Some(full));
-            full_queue.set_count(crate::core_types::PageQueueCount::new(1));
+            full_queue.set_count(1);
             assert!(mi_page_queue_is_valid_typed(owner, full_queue));
             assert_eq!(mi_page_bin_typed(full_raw).as_usize(), MI_BIN_FULL);
             assert_eq!(

@@ -4,8 +4,8 @@ use crate::allocator::thread_heap::mi_theap_is_initialized;
 
 type Entry = unsafe fn(usize) -> *mut c_void;
 
-fn empty() -> *mut mi_theap_t {
-    ptr::addr_of!(THEAP_EMPTY).cast_mut()
+fn empty() -> *mut ThreadHeap {
+    THEAP_EMPTY.as_ptr()
 }
 
 // Every small entry point on the inline fast path. On a fresh thread both the default heap and
@@ -27,17 +27,17 @@ const SMALL_ENTRIES: [(&str, Entry, bool); 5] = [
 ];
 
 /// The fields the small path could plausibly write: any change means a sentinel was written.
-fn sentinel_state(theap: *const mi_theap_t) -> [usize; 6] {
+fn sentinel_state(theap: *const ThreadHeap) -> [usize; 6] {
     // SAFETY: the sentinels are statics that live for the whole process.
     unsafe {
         [
-            (*theap).heap as usize,
+            (*theap).heap_acquire() as usize,
             (*theap).heartbeat as usize,
             (*theap).generic_count as usize,
             (*theap).page_count,
             (*theap).pages_free_direct[1] as usize,
             #[cfg(feature = "guarded")]
-            (*theap).guarded_sample_count,
+            (*theap).guarded.sample_count(),
             #[cfg(not(feature = "guarded"))]
             0,
         ]
@@ -150,9 +150,8 @@ fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
         16 * 1024 * 1024 + 1,
     ] {
         let good = crate::allocator::page::bins::mi_good_size_typed(
-            crate::core_types::RequestedSize::new(req),
-        )
-        .get();
+            crate::types::RequestedSize::new(req),
+        );
         assert!(good >= req.max(core::mem::size_of::<usize>()));
         assert!(good >= prev);
         if req >= 16 * 1024 * 1024 {
@@ -186,7 +185,9 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
     std::thread::spawn(|| unsafe {
         crate::allocator::init::mi_thread_init();
         // Nothing below may be sampled as guarded except the heap's own blocks.
-        (*crate::allocator::init::_mi_theap_default()).guarded_sample_rate = 0;
+        (*crate::allocator::init::_mi_theap_default())
+            .guarded
+            .set_sample_rate(0);
 
         let heap = crate::allocator::heap::mi_heap_new();
         assert!(!heap.is_null());
@@ -194,10 +195,7 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         assert!(heap_alloc_with_usable(heap, 3000, false).is_some());
         let theap = crate::allocator::init::_mi_heap_theap_peek(heap);
         assert!(mi_theap_is_initialized(theap));
-        (*theap).guarded_size_min = 1;
-        (*theap).guarded_size_max = 131_072;
-        (*theap).guarded_sample_rate = 1;
-        (*theap).guarded_sample_count = 1;
+        (*theap).guarded = crate::internal::guarded::GuardedSampler::from_clamped(1, 131_072, 1, 1);
 
         let mut block_size = 0;
         let mut guarded = Vec::new();
@@ -246,10 +244,7 @@ fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
         crate::allocator::init::mi_thread_init();
         let theap = crate::allocator::init::_mi_theap_default();
         assert!(!theap.is_null());
-        (*theap).guarded_size_min = 1;
-        (*theap).guarded_size_max = 131_072;
-        (*theap).guarded_sample_rate = 1;
-        (*theap).guarded_sample_count = 1;
+        (*theap).guarded = crate::internal::guarded::GuardedSampler::from_clamped(1, 131_072, 1, 1);
 
         // Exercise multi-size, unaligned, aligned, zeroed, and realloc (grow/shrink)
         // under guarded pages (guards against trailing PROT_NONE faults in --release
@@ -326,10 +321,8 @@ fn guarded_sampling_skips_the_inner_allocation_of_an_over_aligned_request() {
         assert!(!theap.is_null());
         // The request is below the guarded range, but the over-allocation
         // that aligns it (`size + align - 1`) is inside it.
-        (*theap).guarded_size_min = 4150;
-        (*theap).guarded_size_max = 131_072;
-        (*theap).guarded_sample_rate = 1;
-        (*theap).guarded_sample_count = 1;
+        (*theap).guarded =
+            crate::internal::guarded::GuardedSampler::from_clamped(4150, 131_072, 1, 1);
 
         let layout = Layout::from_size_align(4100, 64).unwrap();
         for _ in 0..8 {
@@ -361,10 +354,7 @@ fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
         crate::allocator::init::mi_thread_init();
         let theap = crate::allocator::init::_mi_theap_default();
         assert!(!theap.is_null());
-        (*theap).guarded_size_min = 1;
-        (*theap).guarded_size_max = 4096;
-        (*theap).guarded_sample_rate = 1;
-        (*theap).guarded_sample_count = 1;
+        (*theap).guarded = crate::internal::guarded::GuardedSampler::from_clamped(1, 4096, 1, 1);
 
         // Unpadded sizes where `align <= 16 && align <= size && size % align != 0`
         // must still return properly aligned pointers (both Rust and C API).

@@ -48,11 +48,11 @@ fn zeroing_and_alignment_flags_are_explicit() {
     let zalloc = LayoutRequest::zalloc(8).expect("zalloc layout");
     assert_eq!(zalloc.zeroed(), Zeroed::Yes);
 
-    let aligned = LayoutRequest::aligned_at(8, 64, AlignmentOffset::new(0), Zeroed::No).expect("aligned layout");
+    let aligned = LayoutRequest::aligned_at(8, 64, 0, Zeroed::No).expect("aligned layout");
     assert_eq!(aligned.alignment().map(Alignment::get), Some(64));
 
     assert_eq!(
-        LayoutRequest::aligned_at(8, 24, AlignmentOffset::new(0), Zeroed::No).err(),
+        LayoutRequest::aligned_at(8, 24, 0, Zeroed::No).err(),
         Some(LayoutError::AlignmentInvalid)
     );
 }
@@ -67,21 +67,6 @@ fn calloc_request_checks_total_zeroing_and_overflow() {
         CallocRequest::new(usize::MAX, 2).err(),
         Some(LayoutError::SizeOverflow)
     );
-}
-
-#[test]
-fn realloc_request_constructors_distinguish_null_from_existing() {
-    let layout = LayoutRequest::malloc(64).expect("realloc layout");
-    let null = ReallocRequest::from_null(layout);
-    assert!(null.ptr().is_none());
-    assert!(null.old().is_none());
-
-    let user = unsafe { UserPtr::new_unchecked(core::ptr::dangling_mut::<u8>().cast()) };
-    let page = unsafe { PagePtr::new_unchecked(core::ptr::dangling_mut()) };
-    let old = unsafe { OldAllocation::from_validated_parts(user, UsableSize::new(128), page) };
-    let existing = ReallocRequest::from_existing(old, layout);
-    assert_eq!(existing.ptr().map(|ptr| ptr.as_ptr()), Some(user.as_ptr()));
-    assert!(existing.old().is_some());
 }
 
 #[test]

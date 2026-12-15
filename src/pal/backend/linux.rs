@@ -26,14 +26,14 @@ use core::ffi::{CStr, c_char, c_int, c_long, c_void};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::types::MI_MiB;
+use crate::types::MI_MIB;
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
     PageAccess,
 };
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
-use crate::types::{mi_msecs_t, mi_theap_t};
+use crate::types::{ThreadHeap};
 
 pub(crate) use lock::Lock;
 #[cfg(any(
@@ -48,7 +48,7 @@ pub(crate) use tls::Tls;
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
 
-const LARGE_PAGE_SIZE: usize = 2 * MI_MiB;
+const LARGE_PAGE_SIZE: usize = 2 * MI_MIB;
 
 static LARGE_PAGE_TRY_OK: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
@@ -246,7 +246,7 @@ impl contract::Threads for Os {
         unsafe { posix::exit_hook_remove() };
     }
 
-    unsafe fn exit_hook_arm(theap: Option<NonNull<mi_theap_t>>) {
+    unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
         unsafe { posix::exit_hook_arm(theap) };
     }
 
@@ -266,7 +266,7 @@ impl contract::Services for Os {
         unsafe { sys::abort() }
     }
 
-    fn clock_now_ms() -> Option<mi_msecs_t> {
+    fn clock_now_ms() -> Option<i64> {
         posix::clock_now_ms()
     }
 

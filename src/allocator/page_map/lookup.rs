@@ -7,9 +7,9 @@ use super::*;
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
 #[inline(never)]
-pub(crate) unsafe fn _mi_safe_ptr_page(p: *const c_void) -> *mut mi_page_t {
+pub(crate) unsafe fn _mi_safe_ptr_page(p: *const c_void) -> *mut Page {
     unsafe { _mi_safe_ptr_page_registered(p) }
-        .map(|registered| registered.page().as_ptr())
+        .map(PagePtr::as_ptr)
         .unwrap_or(ptr::null_mut())
 }
 
@@ -18,7 +18,7 @@ pub(crate) unsafe fn _mi_safe_ptr_page(p: *const c_void) -> *mut mi_page_t {
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
 #[inline(always)]
-pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<RegisteredPageRange> {
+pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<PagePtr> {
     if p.is_null() {
         return None;
     }
@@ -38,9 +38,7 @@ pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<Re
     if sub.is_null() {
         return None;
     }
-    let page = PagePtr::new(unsafe { crate::allocator::page_map::_mi_page_map_sub_load(sub, sub_idx) })?;
-    let slice_count = unsafe { SliceCount::from_usize_const(1).unwrap_unchecked() };
-    Some(unsafe { RegisteredPageRange::new_unchecked(page, idx, sub_idx, slice_count) })
+    PagePtr::new(unsafe { crate::allocator::page_map::_mi_page_map_sub_load(sub, sub_idx) })
 }
 
 /// # Safety

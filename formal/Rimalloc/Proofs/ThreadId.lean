@@ -3,7 +3,7 @@ import Rimalloc.Proofs.Protocol
 /-!
 # The thread-id word and the free decision
 
-`mi_free` decides how to free a pointer from one *relaxed* load of the
+`free` decides how to free a pointer from one *relaxed* load of the
 page's thread-id word (`page->xthread_id`): if it names the calling thread
 (and no flag is set) the block goes onto the page's local free list with
 plain writes; otherwise it is pushed atomically onto `xthread_free`. The
@@ -551,7 +551,7 @@ theorem holder_reads_exact_of {p : PageId} {t : Tid} {k : Nat} (x : XPage c s W 
 /-- For a holder whose page is not freshly claimed from the abandoned bitmap
 (where the flag stays set until `reclaim` even though the bitmap bit is already
 clear), the relaxed load's `mapped` flag is true iff the page is in the
-abandoned bitmap (`mode = .mapped`). This is what `_mi_arenas_page_unabandon`
+abandoned bitmap (`mode = .mapped`). This is what `arenas_reclaim_abandoned_page`
 relies on. -/
 theorem holder_mapped_iff_of {p : PageId} {t : Tid} {k : Nat} (x : XPage c s W p)
     (pi : PageInv c s p) (hh : s.holder p = some t) (hncl : s.mode p ≠ .claimed)

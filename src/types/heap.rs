@@ -3,18 +3,18 @@
 use super::page_states::ThreadHeapLocal;
 use super::ptr::{HeapPtr, ThreadHeapPtr, TldPtr};
 
-#[cfg(any(test, mi_os_process))]
+#[cfg(any(test, rimalloc_os_process))]
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub(crate) struct MainHeap(HeapPtr);
 
-#[cfg(any(test, mi_os_process))]
+#[cfg(any(test, rimalloc_os_process))]
 impl MainHeap {
     /// # Safety
     /// `heap` must point to initialized heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn new(heap: HeapPtr) -> Option<Self> {
-        if crate::allocator::init::_mi_is_heap_main(heap.as_ptr()) {
+        if crate::allocator::init::is_heap_main(heap.as_ptr()) {
             Some(Self(heap))
         } else {
             None
@@ -44,7 +44,7 @@ impl OwnedHeap {
     /// delete or destroy path.
     #[inline(always)]
     pub(crate) unsafe fn new(heap: HeapPtr) -> Option<Self> {
-        if crate::allocator::init::_mi_is_heap_main(heap.as_ptr()) {
+        if crate::allocator::init::is_heap_main(heap.as_ptr()) {
             None
         } else {
             Some(Self(heap))
@@ -85,7 +85,7 @@ impl ThreadHeapPtr {
             return ThreadHeapState::Uninitialized;
         };
 
-        if crate::allocator::init::_mi_is_heap_main(heap.as_ptr()) {
+        if crate::allocator::init::is_heap_main(heap.as_ptr()) {
             ThreadHeapState::Main(self)
         } else {
             ThreadHeapState::Initialized(self)

@@ -2,15 +2,15 @@
 
 use core::{fmt, str};
 
-use crate::allocator::options::_mi_fputs;
-use crate::allocator::os::_mi_os_numa_node_count;
+use crate::allocator::options::write_diagnostic_message;
+use crate::allocator::os::os_numa_node_count;
 use crate::allocator::page::{
-    _mi_bin_size, MI_LARGE_MAX_OBJ_SIZE, MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE,
+    LARGE_MAX_OBJ_SIZE, MEDIUM_MAX_OBJ_SIZE, SMALL_MAX_OBJ_SIZE, bin_block_size,
 };
 use crate::internal::stack_str::StackStr;
 
 use super::process::process_info;
-use super::{LocalStats, MI_BIN_HUGE, StatCount, StatCounter};
+use super::{BIN_HUGE, LocalStats, StatCount, StatCounter};
 
 /// Collects the statistics text and hands it to the diagnostic output a line
 /// at a time.
@@ -22,7 +22,7 @@ struct LineOut {
 impl LineOut {
     fn flush(&mut self) {
         if let Ok(line) = str::from_utf8(&self.buf[..self.used]) {
-            _mi_fputs(None, line);
+            write_diagnostic_message(None, line);
         }
         self.used = 0;
     }
@@ -213,15 +213,15 @@ fn print_header(name: &str, out: &mut LineOut) {
 
 fn stats_print_bins(bins: &[StatCount], out: &mut LineOut) {
     let mut found = false;
-    for (bin, stat) in bins.iter().enumerate().take(MI_BIN_HUGE + 1) {
+    for (bin, stat) in bins.iter().enumerate().take(BIN_HUGE + 1) {
         if stat.total > 0 {
             found = true;
-            let unit = _mi_bin_size(bin);
-            let pagekind = if unit <= MI_SMALL_MAX_OBJ_SIZE {
+            let unit = bin_block_size(bin);
+            let pagekind = if unit <= SMALL_MAX_OBJ_SIZE {
                 "S"
-            } else if unit <= MI_MEDIUM_MAX_OBJ_SIZE {
+            } else if unit <= MEDIUM_MAX_OBJ_SIZE {
                 "M"
-            } else if unit <= MI_LARGE_MAX_OBJ_SIZE {
+            } else if unit <= LARGE_MAX_OBJ_SIZE {
                 "L"
             } else {
                 "H"
@@ -331,7 +331,7 @@ pub(super) fn stats_print(stats: &LocalStats) {
         out.print(format_args!(
             "  {:<10}: {:>5}\n",
             "numa nodes",
-            _mi_os_numa_node_count()
+            os_numa_node_count()
         ));
         process_info_print_out(out);
     }

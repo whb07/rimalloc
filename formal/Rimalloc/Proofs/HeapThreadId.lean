@@ -4,7 +4,7 @@ import Rimalloc.Proofs.ThreadId
 /-!
 # The thread-id word with heap destroy (`rimalloc` v2)
 
-`mi_heap_destroy` detaches pages from other threads' theaps and writes
+`heap_destroy` detaches pages from other threads' theaps and writes
 "abandoned" into their thread-id words before destroying them. Those threads
 have not seen that write, which is harmless because:
 
@@ -271,7 +271,7 @@ theorem _root_.Rimalloc.Model.hreachable_inv (hs : Sufficient ord) {s : HState}
     (hr : HReachable c ord s) : HInv c s :=
   (hreachable_inv_xpage hs hr).1
 
-/-- **No reachable step races**, including every step of `mi_heap_destroy`
+/-- **No reachable step races**, including every step of `heap_destroy`
 (for arena and OS-backed pages) and `freeLocal` decided by a relaxed load of
 `xthread_id` alone. -/
 theorem _root_.Rimalloc.Model.hreachable_raceFree (hs : Sufficient ord) {s : HState}

@@ -1,11 +1,11 @@
 //! The no-OS backend when a thread context is reused: the thread that
 //! initializes the allocator exits, and later threads run on its context, so
-//! the allocator sees its thread id again. Build with `--cfg mi_pal="hooks"`.
+//! the allocator sees its thread id again. Build with `--cfg rimalloc_pal="hooks"`.
 //!
 //! One test in its own binary, so that its first thread is the one that
 //! initializes the allocator.
 
-#![cfg(mi_pal = "hooks")]
+#![cfg(rimalloc_pal = "hooks")]
 
 use core::alloc::Layout;
 use core::ptr::NonNull;

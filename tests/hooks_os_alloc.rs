@@ -1,7 +1,7 @@
 //! The no-OS backend with a page allocator, hosted on a POSIX system.
-//! Build with `--cfg mi_pal="hooks"`.
+//! Build with `--cfg rimalloc_pal="hooks"`.
 
-#![cfg(mi_pal = "hooks")]
+#![cfg(rimalloc_pal = "hooks")]
 
 use core::alloc::Layout;
 use core::ptr::NonNull;

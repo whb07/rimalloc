@@ -2,26 +2,29 @@
 //! `cxx-overrides` features).
 
 #[cfg(all(
-    mi_os_process,
-    not(mi_c_malloc_fast),
-    any(test, all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))
+    rimalloc_os_process,
+    not(rimalloc_c_malloc_fast),
+    any(
+        test,
+        all(rimalloc_export_libc_aliases, not(rimalloc_sanitizer_runtime))
+    )
 ))]
 mod bootstrap;
-#[cfg(mi_export_cxx_aliases)]
+#[cfg(rimalloc_export_cxx_aliases)]
 mod cxx;
-#[cfg(any(test, mi_c_malloc_fast, mi_export_libc_aliases))]
+#[cfg(any(test, rimalloc_c_malloc_fast, rimalloc_export_libc_aliases))]
 mod libc_unix;
-#[cfg(mi_osx_interpose)]
+#[cfg(rimalloc_osx_interpose)]
 mod macos_interpose;
-#[cfg(mi_export_msvc_aliases)]
+#[cfg(rimalloc_export_msvc_aliases)]
 mod msvc;
-#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
+#[cfg(any(test, rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 mod posix;
 
 #[cfg(any(
-    all(mi_export_libc_aliases, not(mi_sanitizer_runtime)),
-    mi_export_msvc_aliases,
-    all(test, mi_os_process)
+    all(rimalloc_export_libc_aliases, not(rimalloc_sanitizer_runtime)),
+    rimalloc_export_msvc_aliases,
+    all(test, rimalloc_os_process)
 ))]
 mod errno_alloc {
     use core::ffi::c_void;
@@ -67,14 +70,10 @@ mod errno_alloc {
     }
 
     #[inline(never)]
-    unsafe fn theap_malloc_zero_errno(
-        theap: *mut ThreadHeap,
-        size: usize,
-        zero: bool,
-    ) -> *mut c_void {
-        // SAFETY: forwarded from `AllocResult::theap_malloc_zero`.
+    unsafe fn theap_alloc_errno(theap: *mut ThreadHeap, size: usize, zero: bool) -> *mut c_void {
+        // SAFETY: forwarded from `AllocResult::theap_alloc`.
         ErrnoPtr::from_block(unsafe {
-            crate::allocator::alloc::_mi_theap_malloc_zero_ex(theap, size, zero, None)
+            crate::allocator::alloc::theap_alloc_ex(theap, size, zero, None)
         })
         .0
     }
@@ -101,9 +100,9 @@ mod errno_alloc {
         }
 
         #[inline(always)]
-        unsafe fn theap_malloc_zero(theap: *mut ThreadHeap, size: usize, zero: bool) -> Self {
+        unsafe fn theap_alloc(theap: *mut ThreadHeap, size: usize, zero: bool) -> Self {
             // SAFETY: forwarded from caller.
-            Self(unsafe { theap_malloc_zero_errno(theap, size, zero) })
+            Self(unsafe { theap_alloc_errno(theap, size, zero) })
         }
     }
 
@@ -114,9 +113,9 @@ mod errno_alloc {
     }
 
     #[cfg(any(
-        not(mi_c_malloc_fast),
-        mi_export_msvc_aliases,
-        all(test, mi_os_process)
+        not(rimalloc_c_malloc_fast),
+        rimalloc_export_msvc_aliases,
+        all(test, rimalloc_os_process)
     ))]
     #[inline(always)]
     pub(super) fn alloc_calloc_errno(count: usize, size: usize) -> *mut c_void {
@@ -145,7 +144,7 @@ mod errno_alloc {
 ///
 /// Classifying after the fact keeps the allocation itself on the plain
 /// pointer-returning path, with no error value carried back from it.
-#[cfg(mi_errno)]
+#[cfg(rimalloc_errno)]
 #[cold]
 #[inline(never)]
 fn aligned_failure(alignment: usize) -> *mut core::ffi::c_void {
@@ -158,16 +157,16 @@ fn aligned_failure(alignment: usize) -> *mut core::ffi::c_void {
     core::ptr::null_mut()
 }
 
-#[cfg(all(test, mi_os_process))]
+#[cfg(all(test, rimalloc_os_process))]
 mod tests {
     use super::errno_alloc::{alloc_calloc_errno, alloc_malloc_errno, finish_alloc};
-    use crate::allocator::free::mi_free;
+    use crate::allocator::free::free;
 
     #[test]
     fn errno_alloc_helpers_allocate_and_report_oom() {
         let p = alloc_malloc_errno(64);
         assert!(!p.is_null());
-        unsafe { mi_free(p) };
+        unsafe { free(p) };
 
         let z = alloc_calloc_errno(4, 16);
         assert!(!z.is_null());
@@ -177,7 +176,7 @@ mod tests {
                     .iter()
                     .all(|&b| b == 0)
             );
-            mi_free(z);
+            free(z);
         }
 
         assert!(alloc_calloc_errno(usize::MAX, 2).is_null());

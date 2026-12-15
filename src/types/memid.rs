@@ -80,7 +80,7 @@ impl MemFlags {
 pub(crate) enum MemId {
     #[default]
     None = 0,
-    #[cfg(any(test, mi_pal = "hooks"))]
+    #[cfg(any(test, rimalloc_pal = "hooks"))]
     External {
         flags: MemFlags,
         base: Option<OsMemPtr>,
@@ -149,7 +149,7 @@ impl MemId {
         }
     }
 
-    #[cfg(any(test, mi_pal = "hooks"))]
+    #[cfg(any(test, rimalloc_pal = "hooks"))]
     #[inline(always)]
     pub(crate) const fn external(
         base: Option<OsMemPtr>,
@@ -198,7 +198,7 @@ impl MemId {
     const fn flags(self) -> MemFlags {
         match self {
             Self::None | Self::Static => MemFlags(0),
-            #[cfg(any(test, mi_pal = "hooks"))]
+            #[cfg(any(test, rimalloc_pal = "hooks"))]
             Self::External { flags, .. } => flags,
             Self::Meta { flags, .. } | Self::Os { flags, .. } | Self::Arena { flags, .. } => flags,
         }
@@ -208,7 +208,7 @@ impl MemId {
     fn flags_mut(&mut self) -> Option<&mut MemFlags> {
         match self {
             Self::None | Self::Static => None,
-            #[cfg(any(test, mi_pal = "hooks"))]
+            #[cfg(any(test, rimalloc_pal = "hooks"))]
             Self::External { flags, .. } => Some(flags),
             Self::Meta { flags, .. } | Self::Os { flags, .. } | Self::Arena { flags, .. } => {
                 Some(flags)
@@ -245,7 +245,7 @@ impl MemId {
         }
     }
 
-    #[cfg(mi_os_process)]
+    #[cfg(rimalloc_os_process)]
     #[inline(always)]
     pub(crate) const fn is_os(self) -> bool {
         matches!(self, Self::Os { .. })

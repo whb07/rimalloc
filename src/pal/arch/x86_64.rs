@@ -60,7 +60,7 @@ core::arch::global_asm!(".hidden __rimalloc_cpu_stosb_max");
 /// - AMD Zen 3+: `vendor.ecx == "cAMD"` (`0x444d_4163`) and FSRM
 ///   (`CPUID.(EAX=7, ECX=0):EDX[4]`).
 /// - Intel Sapphire Rapids+ / FSRS: `CPUID.(EAX=7, ECX=1):EAX[11]`.
-#[cfg(any(test, not(any(miri, mi_pal = "hooks", target_os = "none"))))]
+#[cfg(any(test, not(any(miri, rimalloc_pal = "hooks", target_os = "none"))))]
 #[inline]
 const fn should_enable_stosb(
     max_basic_leaf: u32,
@@ -82,7 +82,7 @@ const fn should_enable_stosb(
 /// initialization.
 pub(crate) fn cpu_init() {
     // With no OS the embedder owns the CPU's feature state: nothing is probed.
-    #[cfg(not(any(miri, mi_pal = "hooks", target_os = "none")))]
+    #[cfg(not(any(miri, rimalloc_pal = "hooks", target_os = "none")))]
     {
         use core::arch::x86_64::__cpuid_count;
         // SAFETY: CPUID is available on every x86-64 CPU; leaf 0 reports the

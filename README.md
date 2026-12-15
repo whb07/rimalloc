@@ -52,7 +52,7 @@ let stats = Stats::capture();
 assert!(stats.peak_committed_bytes >= stats.committed_bytes);
 ```
 
-### 3. Bare-Metal / Kernel Embedder (`target_os = "none"` or `--cfg mi_pal="hooks"`)
+### 3. Bare-Metal / Kernel Embedder (`target_os = "none"` or `--cfg rimalloc_pal="hooks"`)
 
 On freestanding targets, `rimalloc` exposes `rimalloc::hooks` and
 `rimalloc::set_platform!`. Implement `hooks::Platform` (per-CPU/thread context,

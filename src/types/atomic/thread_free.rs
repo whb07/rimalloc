@@ -35,7 +35,7 @@ impl PublishedRemoteHead {
     /// # Safety
     /// `head` must be the head still published in a valid page's thread-free
     /// word at a documented raw compatibility ingress.
-    #[cfg(any(test, mi_c_malloc_fast))]
+    #[cfg(any(test, rimalloc_c_malloc_fast))]
     #[inline(always)]
     pub(crate) unsafe fn from_raw_compat(head: BlockPtr) -> Self {
         Self(head)
@@ -65,7 +65,7 @@ impl PublishedRemoteHead {
     ) -> (PublishedRemoteHead, Option<DetachedRemoteList>) {
         let page_ptr = page.page();
         let next = unsafe {
-            crate::types::freelist_wrappers::mi_block_next(page_ptr.as_ptr(), self.0.as_ptr())
+            crate::types::freelist_wrappers::block_next(page_ptr.as_ptr(), self.0.as_ptr())
         };
         let Some(tail) = BlockPtr::new(next) else {
             return (self, None);
@@ -199,7 +199,7 @@ impl AtomicThreadFree {
     #[inline]
     pub(crate) fn detach_head(&self) -> DetachedRemoteList {
         let old = ThreadFreeWord::from_raw(self.0.load(Ordering::Relaxed));
-        crate::internal::mi_debug_assert!(old.is_owned());
+        crate::internal::alloc_debug_assert!(old.is_owned());
         if old.head().is_none() {
             return DetachedRemoteList(None);
         }
@@ -207,7 +207,7 @@ impl AtomicThreadFree {
             self.0
                 .swap(ThreadFreeWord::owned_empty().raw(), Ordering::Acquire),
         );
-        crate::internal::mi_debug_assert!(prev.is_owned());
+        crate::internal::alloc_debug_assert!(prev.is_owned());
         DetachedRemoteList(prev.head())
     }
 

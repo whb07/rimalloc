@@ -5,21 +5,21 @@ import Rimalloc.Model.Protocol
 
 First-class heaps let any thread allocate in any heap through a per-thread
 *theap*. `rimalloc` v2 removed `mi_heap_delete` / page migration and exposes
-only `mi_heap_destroy` (called by `Heap::drop` in the safe API and by
+only `heap_destroy` (called by `Heap::drop` in the safe API and by
 `rimalloc_heap_destroy` in the C API). Destruction:
 
 1. unlinks the heap from `subproc.heaps` and frees its theaps
-   (`mi_heap_teardown_owned` → `mi_heap_free_theaps_in`). For each theap with
-   live pages, `mi_theap_detach_pages_for_heap_teardown` clears its queues,
+   (`heap_destroy` → `heap_free_theaps`). For each theap with
+   live pages, `theap_detach_pages_for_teardown` clears its queues,
    sets the owned bit on every active page (`claim_ownership`), clears
    `page->theap` (marking the page abandoned), and pushes non-arena (OS) pages
    onto `heap.os_abandoned_pages`;
 2. walks every remaining arena page (`(*arena_pages).pages` bitmaps) and every
-   OS page (`heap.os_abandoned_pages`) in `_mi_heap_destroy_pages`. Each page
+   OS page (`heap.os_abandoned_pages`) in `destroy_heap_pages`. Each page
    is claimed if previously abandoned and unowned (`try_claim_ownership`),
    unabandoned (clearing its abandoned bitmap bit or removing it from
    `os_abandoned_pages`), drained of prior remote frees, and freed with all of
-   its live blocks (`mi_heap_destroy_page`).
+   its live blocks (`destroy_heap_page`).
 
 Unlike upstream mimalloc 3.3.2, `rimalloc` v2 unconditionally tracks and
 destroys OS-backed pages alongside arena pages, and leaves no live pages behind
@@ -45,7 +45,7 @@ While a heap is being destroyed, only the destroying thread acts on its pages,
 and only through the steps of the walk (`allowed`, `delClaim`, `delDestroy`,
 `delFinish`). Unrelated heaps (including heap 0, the main heap) are unaffected.
 
-Heap 0 is the main heap; it is never destroyed via `mi_heap_destroy`. Heaps are
+Heap 0 is the main heap; it is never destroyed via `heap_destroy`. Heaps are
 never reused.
 -/
 
@@ -84,7 +84,7 @@ def HState.init : HState :=
 
 /-- Which steps of the page protocol a heap's state allows. Page
 initialisation goes through `HAct.init`. An OS page is never put in an
-abandoned bitmap (`_mi_arenas_page_abandon_internal`). While a heap is being
+abandoned bitmap (`arenas_abandon_page`). While a heap is being
 destroyed, only the destroying thread acts on its pages, and only to take a
 mapped arena page out of the abandoned bitmap or to free an empty page; no
 allocation, free, or block access in that heap is allowed. Unrelated heaps
@@ -128,18 +128,18 @@ inductive HAct
   arena or (`os`) straight from the OS, on slices `st .. st+n-1` with blocks
   of `bs` bytes. -/
   | init (t : Tid) (p : PageId) (h : HeapId) (os : Bool) (st n bs bo : Nat)
-  /-- `mi_heap_destroy` begins: unlinks the heap and enters its exclusive
+  /-- `heap_destroy` begins: unlinks the heap and enters its exclusive
   destroy epoch. -/
   | delStart (d : Tid) (h : HeapId)
-  /-- Detaches an active theap page (`mi_theap_detach_pages_for_heap_teardown`)
-  or claims an abandoned page (`mi_heap_destroy_page`), for either an arena or
+  /-- Detaches an active theap page (`theap_detach_pages_for_teardown`)
+  or claims an abandoned page (`destroy_heap_page`), for either an arena or
   an OS-backed page. -/
   | delClaim (d : Tid) (p : PageId)
   /-- Frees a claimed, unmapped (`mode = .abandoned`) page — arena or OS —
-  together with all of its live blocks (`mi_heap_destroy_page`). -/
+  together with all of its live blocks (`destroy_heap_page`). -/
   | delDestroy (d : Tid) (p : PageId)
   /-- The walk is done: no live page (arena or OS) is left in the heap
-  (`mi_heap_free`). -/
+  (`free_heap_meta`). -/
   | delFinish (d : Tid) (h : HeapId)
   deriving DecidableEq, Repr
 

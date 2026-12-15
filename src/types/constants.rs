@@ -6,76 +6,76 @@ use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize, Ordering};
 use super::atomic::{AtomicPageThreadId, AtomicThreadFree};
 use super::padding::BlockPadding;
 use crate::allocator::stats::{AtomicStats, LocalStats};
-use crate::internal::MI_DEBUG;
+use crate::internal::DEBUG_MODE;
 use crate::internal::atomic::AllocLock;
 use crate::internal::bitmap::{BinnedBitmap, Bitmap};
 use crate::internal::random::RandomCtx;
 
-pub const MI_INTPTR_SHIFT: usize = 3;
-pub const MI_SIZE_SHIFT: usize = 3;
-pub const MI_INTPTR_SIZE: usize = 1 << MI_INTPTR_SHIFT;
-pub const MI_SIZE_SIZE: usize = 1 << MI_SIZE_SHIFT;
-pub const MI_INTPTR_BITS: usize = usize::BITS as usize;
-pub const MI_SIZE_BITS: usize = usize::BITS as usize;
+pub const INTPTR_SHIFT: usize = 3;
+pub const SIZE_SHIFT: usize = 3;
+pub const INTPTR_SIZE: usize = 1 << INTPTR_SHIFT;
+pub const SIZE_SIZE: usize = 1 << SIZE_SHIFT;
+pub const INTPTR_BITS: usize = usize::BITS as usize;
+pub const SIZE_BITS: usize = usize::BITS as usize;
 
-pub const MI_KIB: usize = 1024;
-pub const MI_MIB: usize = MI_KIB * MI_KIB;
-pub const MI_GIB: usize = MI_MIB * MI_KIB;
+pub const KIB: usize = 1024;
+pub const MIB: usize = KIB * KIB;
+pub const GIB: usize = MIB * KIB;
 
 /// Maximum virtual address bits in a user-space pointer, as in `mimalloc/bits.h`.
-pub const MI_MAX_VABITS: usize = crate::pal::MAX_VABITS;
+pub const MAX_VA_BITS: usize = crate::pal::MAX_VABITS;
 
-pub const MI_MAX_ALIGN_SIZE: usize = 16;
+pub const MAX_ALIGN_SIZE: usize = 16;
 
-pub const MI_STAT: bool = MI_DEBUG || cfg!(feature = "bench-diagnostics");
-pub const MI_PADDING: bool = cfg!(feature = "secure")
-    || MI_DEBUG
-    || crate::allocator::tracking::MI_TRACK_VALGRIND
-    || crate::allocator::tracking::MI_TRACK_ASAN;
-pub const MI_PADDING_CHECK: bool = MI_PADDING && (cfg!(feature = "secure") || MI_DEBUG);
-pub const MI_ENCODE_FREELIST: bool = cfg!(feature = "secure") || MI_DEBUG;
-const MI_ARENA_SLICE_ALIGN: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
-pub const MI_ARENA_MIN_OBJ_SLICES: usize = 1;
-pub const MI_ARENA_MIN_OBJ_SIZE: usize =
-    MI_ARENA_MIN_OBJ_SLICES * crate::allocator::arena::MI_ARENA_SLICE_SIZE;
-pub const MI_PAGE_MIN_COMMIT_SIZE: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
-pub const MI_PAGE_MAX_OVERALLOC_ALIGN: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
-pub const MI_PAGE_ALIGN: usize = MI_ARENA_SLICE_ALIGN;
-pub const MI_PAGE_MAX_START_BLOCK_ALIGN2: usize = 4 * MI_KIB;
-pub const MI_MAX_ARENAS: usize = 160;
-pub const MI_ARENA_MAX_SIZE: usize =
-    crate::internal::bitmap::BITMAP_MAX_BIT_COUNT * crate::allocator::arena::MI_ARENA_SLICE_SIZE;
-pub const MI_ARENA_BIN_COUNT: usize = MI_BIN_COUNT;
-pub const MI_DEBUG_UNINIT: u8 = 0xD0;
-pub const MI_DEBUG_FREED: u8 = 0xDF;
-pub const MI_DEBUG_PADDING: u8 = 0xDE;
+pub const STATS_ENABLED: bool = DEBUG_MODE || cfg!(feature = "bench-diagnostics");
+pub const PADDING_ENABLED: bool = cfg!(feature = "secure")
+    || DEBUG_MODE
+    || crate::allocator::tracking::TRACK_VALGRIND
+    || crate::allocator::tracking::TRACK_ASAN;
+pub const PADDING_CHECK: bool = PADDING_ENABLED && (cfg!(feature = "secure") || DEBUG_MODE);
+pub const ENCODE_FREELIST: bool = cfg!(feature = "secure") || DEBUG_MODE;
+const ARENA_SLICE_ALIGN: usize = crate::allocator::arena::ARENA_SLICE_SIZE;
+pub const ARENA_MIN_OBJ_SLICES: usize = 1;
+pub const ARENA_MIN_OBJ_SIZE: usize =
+    ARENA_MIN_OBJ_SLICES * crate::allocator::arena::ARENA_SLICE_SIZE;
+pub const PAGE_MIN_COMMIT_SIZE: usize = crate::allocator::arena::ARENA_SLICE_SIZE;
+pub const PAGE_MAX_OVERALLOC_ALIGN: usize = crate::allocator::arena::ARENA_SLICE_SIZE;
+pub const PAGE_ALIGN: usize = ARENA_SLICE_ALIGN;
+pub const PAGE_MAX_START_BLOCK_ALIGN2: usize = 4 * KIB;
+pub const MAX_ARENAS: usize = 160;
+pub const ARENA_MAX_SIZE: usize =
+    crate::internal::bitmap::BITMAP_MAX_BIT_COUNT * crate::allocator::arena::ARENA_SLICE_SIZE;
+pub const ARENA_BIN_COUNT: usize = BIN_COUNT;
+pub const DEBUG_UNINIT_BYTE: u8 = 0xD0;
+pub const DEBUG_FREED_BYTE: u8 = 0xDF;
+pub const DEBUG_PADDING_BYTE: u8 = 0xDE;
 
-pub const MI_MALLOC_VERSION: i32 = 30302;
-pub const MI_SMALL_WSIZE_MAX: usize = 128;
-pub const MI_SMALL_SIZE_MAX: usize = MI_SMALL_WSIZE_MAX * core::mem::size_of::<*const c_void>();
-pub const MI_BIN_HUGE: usize = crate::allocator::stats::MI_BIN_HUGE;
-pub const MI_BIN_FULL: usize = crate::allocator::stats::MI_BIN_HUGE + 1;
-pub const MI_BIN_COUNT: usize = MI_BIN_FULL + 1;
-pub const MI_PAGE_IN_FULL_QUEUE: usize = 0x01;
-pub const MI_PAGE_HAS_INTERIOR_POINTERS: usize = 0x02;
-pub const MI_PAGE_FLAG_MASK: usize = 0x03;
-pub const MI_THREADID_ABANDONED_MAPPED: usize = MI_PAGE_FLAG_MASK + 1;
-pub const MI_PAGES_DIRECT: usize = MI_SMALL_WSIZE_MAX + MI_PADDING_WSIZE + 1;
-pub const MI_SMALL_PAGE_SIZE: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
-pub const MI_MEDIUM_PAGE_SIZE: usize = 8 * MI_SMALL_PAGE_SIZE;
-pub const MI_LARGE_PAGE_SIZE: usize = core::mem::size_of::<usize>() * MI_MEDIUM_PAGE_SIZE;
-pub const MI_LARGE_MAX_OBJ_SIZE: usize = MI_LARGE_PAGE_SIZE / 8;
-pub const MI_LARGE_MAX_OBJ_WSIZE: usize = MI_LARGE_MAX_OBJ_SIZE / core::mem::size_of::<usize>();
+pub const ALLOCATOR_VERSION: i32 = 30302;
+pub const SMALL_WORDS_MAX: usize = 128;
+pub const SMALL_SIZE_MAX: usize = SMALL_WORDS_MAX * core::mem::size_of::<*const c_void>();
+pub const BIN_HUGE: usize = crate::allocator::stats::BIN_HUGE;
+pub const BIN_FULL: usize = crate::allocator::stats::BIN_HUGE + 1;
+pub const BIN_COUNT: usize = BIN_FULL + 1;
+pub const PAGE_IN_FULL_QUEUE: usize = 0x01;
+pub const PAGE_HAS_INTERIOR_POINTERS: usize = 0x02;
+pub const PAGE_FLAG_MASK: usize = 0x03;
+pub const THREADID_ABANDONED_MAPPED: usize = PAGE_FLAG_MASK + 1;
+pub const PAGES_DIRECT: usize = SMALL_WORDS_MAX + PADDING_WORDS + 1;
+pub const SMALL_PAGE_SIZE: usize = crate::allocator::arena::ARENA_SLICE_SIZE;
+pub const MEDIUM_PAGE_SIZE: usize = 8 * SMALL_PAGE_SIZE;
+pub const LARGE_PAGE_SIZE: usize = core::mem::size_of::<usize>() * MEDIUM_PAGE_SIZE;
+pub const LARGE_MAX_OBJ_SIZE: usize = LARGE_PAGE_SIZE / 8;
+pub const LARGE_MAX_OBJ_WORDS: usize = LARGE_MAX_OBJ_SIZE / core::mem::size_of::<usize>();
 
-pub const MI_PADDING_SIZE: usize = if MI_PADDING {
+pub const PADDING_SIZE: usize = if PADDING_ENABLED {
     core::mem::size_of::<BlockPadding>()
 } else {
     0
 };
-pub const MI_PADDING_WSIZE: usize = if MI_PADDING_SIZE == 0 {
+pub const PADDING_WORDS: usize = if PADDING_SIZE == 0 {
     0
 } else {
-    MI_PADDING_SIZE.div_ceil(core::mem::size_of::<*const c_void>())
+    PADDING_SIZE.div_ceil(core::mem::size_of::<*const c_void>())
 };
 
 #[repr(C)]
@@ -88,9 +88,9 @@ pub struct PageQueue {
 }
 
 impl PageQueue {
-    pub(crate) const HUGE_BLOCK_SIZE: usize = MI_LARGE_MAX_OBJ_SIZE + core::mem::size_of::<usize>();
+    pub(crate) const HUGE_BLOCK_SIZE: usize = LARGE_MAX_OBJ_SIZE + core::mem::size_of::<usize>();
     pub(crate) const FULL_BLOCK_SIZE: usize =
-        MI_LARGE_MAX_OBJ_SIZE + (2 * core::mem::size_of::<usize>());
+        LARGE_MAX_OBJ_SIZE + (2 * core::mem::size_of::<usize>());
 
     #[inline(always)]
     pub(crate) const fn is_huge(&self) -> bool {
@@ -104,7 +104,7 @@ impl PageQueue {
 
     #[inline(always)]
     pub(crate) const fn is_special(&self) -> bool {
-        self.block_size > MI_LARGE_MAX_OBJ_SIZE
+        self.block_size > LARGE_MAX_OBJ_SIZE
     }
 
     #[inline(always)]
@@ -114,7 +114,7 @@ impl PageQueue {
 
     #[inline(always)]
     pub(crate) fn decrement_count(&mut self) {
-        crate::internal::mi_debug_assert!(self.count > 0);
+        crate::internal::alloc_debug_assert!(self.count > 0);
         self.count -= 1;
     }
 }
@@ -128,13 +128,13 @@ pub struct Block {
 #[repr(C)]
 pub struct ArenaPages {
     pub pages: *mut Bitmap,
-    pub pages_abandoned: [*mut Bitmap; MI_ARENA_BIN_COUNT],
+    pub pages_abandoned: [*mut Bitmap; ARENA_BIN_COUNT],
 }
 
 #[repr(C)]
 pub struct Subproc {
     pub arena_count: AtomicUsize,
-    pub arenas: [AtomicPtr<Arena>; MI_MAX_ARENAS],
+    pub arenas: [AtomicPtr<Arena>; MAX_ARENAS],
     pub arena_reserve_lock: AllocLock,
     pub purge_expire: AtomicI64,
     pub heaps: *mut HeapMeta,
@@ -201,8 +201,8 @@ impl Arena {
     pub(crate) unsafe fn index_typed(this: *const Self) -> super::ArenaIndex {
         // SAFETY: reads only the immutable `index` field without creating `&Arena`.
         let index = unsafe { core::ptr::read(core::ptr::addr_of!((*this).index)) };
-        crate::internal::mi_assert!(index < MI_MAX_ARENAS);
-        // SAFETY: `index < MI_MAX_ARENAS` is asserted above and enforced at registration.
+        crate::internal::alloc_debug_assert!(index < MAX_ARENAS);
+        // SAFETY: `index < MAX_ARENAS` is asserted above and enforced at registration.
         unsafe { super::ArenaIndex::new_unchecked(index as u16) }
     }
 }
@@ -216,10 +216,10 @@ pub struct HeapMeta {
     pub(crate) theap: Option<super::ThreadLocalKey>,
     pub theaps: *mut ThreadHeap,
     pub theaps_lock: AllocLock,
-    pub abandoned_count: [AtomicUsize; MI_BIN_COUNT],
+    pub abandoned_count: [AtomicUsize; BIN_COUNT],
     pub os_abandoned_pages: *mut Page,
     pub os_abandoned_pages_lock: AllocLock,
-    pub arena_pages: [AtomicPtr<ArenaPages>; MI_MAX_ARENAS],
+    pub arena_pages: [AtomicPtr<ArenaPages>; MAX_ARENAS],
     pub arena_pages_lock: AllocLock,
     pub stats: AtomicStats,
 }
@@ -379,7 +379,7 @@ impl Page {
     #[inline(always)]
     pub(crate) unsafe fn capacity_count(this: *const Self) -> super::PageCapacity {
         let capacity = unsafe { core::ptr::read(core::ptr::addr_of!((*this).capacity)) };
-        crate::internal::mi_assert_internal!(unsafe {
+        crate::internal::alloc_debug_assert!(unsafe {
             Self::used_count(this).get() <= capacity && capacity <= Self::reserved_count(this).get()
         });
         // SAFETY: page metadata maintains `used <= capacity <= reserved`.
@@ -411,7 +411,7 @@ impl Page {
         let used = unsafe { Self::used_count(this) };
         let reserved = unsafe { Self::reserved_count(this) };
         let capacity = current.add(used, extend, reserved).unwrap_or_else(|| {
-            crate::internal::mi_assert_internal!(false);
+            crate::internal::alloc_debug_assert!(false);
             // SAFETY: fallback preserves existing saturating/wrapping behavior if violated.
             unsafe { super::PageCapacity::new_unchecked(current.get().wrapping_add(extend)) }
         });
@@ -440,8 +440,8 @@ pub struct ThreadHeap {
     pub allow_page_abandon: bool,
     #[cfg(feature = "guarded")]
     pub(crate) guarded: crate::internal::guarded::GuardedSampler,
-    pub pages_free_direct: [*mut Page; MI_PAGES_DIRECT],
-    pub pages: [PageQueue; MI_BIN_COUNT],
+    pub pages_free_direct: [*mut Page; PAGES_DIRECT],
+    pub pages: [PageQueue; BIN_COUNT],
     pub memid: crate::types::MemId,
     pub stats: LocalStats,
 }
@@ -476,7 +476,7 @@ impl ThreadHeap {
 mod tests {
     use core::mem::{offset_of, size_of};
 
-    use super::{MI_ENCODE_FREELIST, MI_PADDING, MI_PADDING_CHECK, Page, ThreadHeap};
+    use super::{ENCODE_FREELIST, PADDING_CHECK, PADDING_ENABLED, Page, ThreadHeap};
     use crate::internal::atomic::SyncSentinel;
 
     fn assert_sync<T: Sync>() -> usize {
@@ -493,12 +493,12 @@ mod tests {
     fn secure_feature_constants_follow_c_mode_rules() {
         const {
             if cfg!(feature = "secure") {
-                assert!(crate::internal::MI_SECURE);
-                assert!(MI_PADDING);
-                assert!(MI_PADDING_CHECK);
-                assert!(MI_ENCODE_FREELIST);
+                assert!(crate::internal::SECURE_MODE);
+                assert!(PADDING_ENABLED);
+                assert!(PADDING_CHECK);
+                assert!(ENCODE_FREELIST);
             } else {
-                assert!(!crate::internal::MI_SECURE);
+                assert!(!crate::internal::SECURE_MODE);
             }
         }
     }
@@ -511,7 +511,7 @@ mod tests {
         assert_eq!(offset_of!(Page, xthread_free), 0x20);
         assert_eq!(offset_of!(Page, block_size), 0x28);
         assert_eq!(offset_of!(Page, start), 0x30);
-        if MI_PADDING {
+        if PADDING_ENABLED {
             assert_eq!(size_of::<Page>(), 0x88);
             assert_eq!(offset_of!(Page, keys), 0x38);
             assert_eq!(offset_of!(Page, theap), 0x48);

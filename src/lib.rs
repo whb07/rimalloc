@@ -15,7 +15,7 @@
 //! - [`Config`]: process-wide runtime tuning controls.
 //! - [`AllocError`]: allocation/reservation failure error type.
 //!
-//! On freestanding targets (`target_os = "none"` or `--cfg mi_pal="hooks"`),
+//! On freestanding targets (`target_os = "none"` or `--cfg rimalloc_pal="hooks"`),
 //! the crate additionally exposes `hooks` and `set_platform!` so kernels
 //! and bare-metal runtimes can supply memory, per-CPU/thread contexts,
 //! IRQ-safe lock hooks, and optional page decommit.
@@ -73,7 +73,7 @@
 //! use rimalloc::{allocator, internal, pal, raw, types};
 //! ```
 
-#![cfg_attr(mi_sanitizer_runtime, feature(sanitize))]
+#![cfg_attr(rimalloc_sanitizer_runtime, feature(sanitize))]
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(
     not(test),
@@ -88,15 +88,15 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(missing_docs, missing_debug_implementations, rustdoc::bare_urls)]
 
-// `build.rs` defines `mi_os_process` from the flags Cargo reports. Flags that
+// `build.rs` defines `rimalloc_os_process` from the flags Cargo reports. Flags that
 // reach only the compiler (`RUSTDOCFLAGS` without `RUSTFLAGS`) would leave the
 // two out of step and silently select a mixed configuration.
 #[cfg(any(
-    all(mi_os_process, any(mi_pal = "hooks", miri)),
-    not(any(mi_os_process, mi_pal = "hooks", miri))
+    all(rimalloc_os_process, any(rimalloc_pal = "hooks", miri)),
+    not(any(rimalloc_os_process, rimalloc_pal = "hooks", miri))
 ))]
 compile_error!(
-    "cfg `mi_os_process` disagrees with `mi_pal`/`miri`: pass `--cfg mi_pal=\"hooks\"` in RUSTFLAGS as well as RUSTDOCFLAGS"
+    "cfg `rimalloc_os_process` disagrees with `rimalloc_pal`/`miri`: pass `--cfg rimalloc_pal=\"hooks\"` in RUSTFLAGS as well as RUSTDOCFLAGS"
 );
 
 #[cfg(any(feature = "std", miri))]
@@ -127,7 +127,7 @@ macro_rules! supported_target {
                 target_endian = "little",
                 target_has_atomic = "64",
                 any(
-                    mi_pal = "hooks",
+                    rimalloc_pal = "hooks",
                     target_os = "none",
                     all(
                         target_os = "linux",
@@ -180,7 +180,7 @@ pub mod __artifact {
     /// Reports a Rust panic as a failed internal assertion and ends the
     /// process.
     pub fn panic() -> ! {
-        crate::internal::_mi_rust_assert_fail("panic", "rust", 0)
+        crate::internal::assert_fail_impl("panic", "rust", 0)
     }
 }
 
@@ -266,7 +266,7 @@ pub mod __capi {
     /// `p` must be null or a live allocation returned by this allocator.
     #[inline]
     pub unsafe fn free(p: *mut c_void) {
-        unsafe { crate::allocator::free::mi_free(p) }
+        unsafe { crate::allocator::free::free(p) }
     }
 
     /// # Safety
@@ -274,28 +274,28 @@ pub mod __capi {
     /// matching `size` and `align`.
     #[inline]
     pub unsafe fn free_sized(p: *mut c_void, size: usize, align: usize) {
-        unsafe { crate::allocator::free::mi_free_size_aligned(p, size, align.max(1)) }
+        unsafe { crate::allocator::free::free_size_aligned(p, size, align.max(1)) }
     }
 
     /// # Safety
     /// `p` must be null or a live allocation returned by this allocator.
     #[inline]
     pub unsafe fn usable_size(p: *const c_void) -> usize {
-        unsafe { crate::allocator::free::mi_usable_size(p) }
+        unsafe { crate::allocator::free::usable_size(p) }
     }
 
     /// # Safety
     /// `p` may be null or arbitrary.
     #[inline]
     pub unsafe fn owns(p: *const c_void) -> bool {
-        unsafe { crate::allocator::heap::mi_check_owned(p) }
+        unsafe { crate::allocator::heap::check_owned(p) }
     }
 
     /// # Safety
     /// Must not race with allocator teardown.
     #[inline]
     pub unsafe fn collect(force: bool) {
-        unsafe { crate::allocator::thread_heap::mi_collect(force) }
+        unsafe { crate::allocator::thread_heap::collect(force) }
     }
 
     impl From<crate::Stats> for RawStats {
@@ -328,7 +328,7 @@ pub mod __capi {
     /// Must not race with allocator teardown.
     #[inline]
     pub unsafe fn heap_new() -> *mut RawHeap {
-        unsafe { crate::allocator::heap::mi_heap_new().cast::<RawHeap>() }
+        unsafe { crate::allocator::heap::heap_create().cast::<RawHeap>() }
     }
 
     /// # Safety
@@ -336,7 +336,7 @@ pub mod __capi {
     /// concurrent operations on `heap`.
     #[inline]
     pub unsafe fn heap_destroy(heap: *mut RawHeap) {
-        unsafe { crate::allocator::heap::mi_heap_destroy(heap.cast::<crate::types::HeapMeta>()) }
+        unsafe { crate::allocator::heap::heap_destroy(heap.cast::<crate::types::HeapMeta>()) }
     }
 
     /// # Safety
@@ -377,8 +377,8 @@ pub mod __capi {
 }
 
 /// The embedder interface of the no-OS backend, selected on `target_os =
-/// "none"` targets or with `--cfg mi_pal="hooks"`. See `docs/platforms.md`.
-#[cfg(any(mi_pal = "hooks", target_os = "none"))]
+/// "none"` targets or with `--cfg rimalloc_pal="hooks"`. See `docs/platforms.md`.
+#[cfg(any(rimalloc_pal = "hooks", target_os = "none"))]
 pub use pal::hooks;
 
 mod allocator;
@@ -394,17 +394,17 @@ pub(crate) mod types;
 #[allow(missing_docs, missing_debug_implementations)]
 pub mod __bench {
     pub use crate::allocator::aligned::{
-        mi_malloc_aligned, mi_realloc_aligned, mi_zalloc_aligned,
+        alloc_aligned, realloc_aligned, zalloc_aligned,
     };
-    pub use crate::allocator::alloc::{mi_malloc, mi_realloc, mi_zalloc};
-    pub use crate::allocator::free::mi_free;
+    pub use crate::allocator::alloc::{malloc, realloc, zalloc};
+    pub use crate::allocator::free::free;
     /// Bench-only wrapper over [`crate::pal::memcpy_fast`].
     ///
     /// # Safety
     /// Same contract as `memcpy`: for `n > 0`, `dst` and `src` must be valid
     /// non-overlapping regions of at least `n` bytes.
     #[inline(always)]
-    pub unsafe fn _mi_memcpy(
+    pub unsafe fn fast_memcpy(
         dst: *mut core::ffi::c_void,
         src: *const core::ffi::c_void,
         n: usize,
@@ -414,13 +414,13 @@ pub mod __bench {
     }
     #[cfg(feature = "bench-diagnostics")]
     pub use crate::allocator::bench_diagnostics::{
-        mi_bench_page_batch_fixture_destroy, mi_bench_page_batch_fixture_new,
-        mi_bench_page_batch_fixture_prepare, mi_bench_page_batch_fixture_run,
+        rimalloc_bench_page_batch_fixture_destroy, rimalloc_bench_page_batch_fixture_new,
+        rimalloc_bench_page_batch_fixture_prepare, rimalloc_bench_page_batch_fixture_run,
     };
 
     #[inline(always)]
     pub const fn satisfies_alignment(size: usize, alignment: usize) -> bool {
-        crate::allocator::aligned::mi_malloc_satisfies_alignment(size, alignment)
+        crate::allocator::aligned::malloc_satisfies_alignment(size, alignment)
     }
 }
 

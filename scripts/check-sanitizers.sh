@@ -9,7 +9,7 @@ target="${SANITIZER_TARGET:-x86_64-unknown-linux-gnu}"
 
 case "$sanitizer" in
   address)
-    rustflags="${RUSTFLAGS:-} --cfg mi_sanitizer_runtime -Zsanitizer=address -Zunstable-options -Cpanic=immediate-abort"
+    rustflags="${RUSTFLAGS:-} --cfg rimalloc_sanitizer_runtime -Zsanitizer=address -Zunstable-options -Cpanic=immediate-abort"
     test_args=(
       --features std
       --test allocation_boundary_cases
@@ -23,7 +23,7 @@ case "$sanitizer" in
     )
     ;;
   thread)
-    rustflags="${RUSTFLAGS:-} --cfg mi_sanitizer_runtime -Zsanitizer=thread -Zunstable-options -Cpanic=immediate-abort"
+    rustflags="${RUSTFLAGS:-} --cfg rimalloc_sanitizer_runtime -Zsanitizer=thread -Zunstable-options -Cpanic=immediate-abort"
     test_args=(
       --features std
       --test property_regression

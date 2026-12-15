@@ -261,6 +261,6 @@ claims rest on the Lean proofs, and the link to the Rust code is review only.
    `fetch_or` in `claim_ownership`, `Release` CAS (`Relaxed` failure) in
    `release_ownership`, `Relaxed` CAS failure in `try_push`, `Relaxed` CAS in
    `AtomicPageThreadId::store_owner`, and `Relaxed` loads in
-   `_mi_unchecked_ptr_page`. Keep `AcqRel` on all six bitmap sites (the Loom
+   `lookup_page_unchecked`. Keep `AcqRel` on all six bitmap sites (the Loom
    `chunkmap` test demonstrates that dropping `Release` on `chunkmap` set or
    `Acquire` on `chunkmap` clear breaks Dekker visibility).

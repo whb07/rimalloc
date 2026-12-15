@@ -71,7 +71,7 @@ impl OsPageRange {
         let address = addr.addr();
         let end = address.checked_add(size.get())?;
         let alignment = page_size.get();
-        let aligned_start = crate::internal::_mi_align_down(address, alignment);
+        let aligned_start = crate::internal::align_down(address, alignment);
         let aligned_end = end.checked_next_multiple_of(alignment)?;
         Self::from_bounds(start, aligned_start, aligned_end)
     }
@@ -90,7 +90,7 @@ impl OsPageRange {
         let end = address.checked_add(size.get())?;
         let alignment = page_size.get();
         let aligned_start = address.checked_next_multiple_of(alignment)?;
-        let aligned_end = crate::internal::_mi_align_down(end, alignment);
+        let aligned_end = crate::internal::align_down(end, alignment);
         Self::from_bounds(start, aligned_start, aligned_end)
     }
 
@@ -210,7 +210,7 @@ impl OsFreeBackingRange {
         } else {
             match charge_mode {
                 OsCommitChargeMode::UsableSubrange => {
-                    let aligned_start = crate::internal::_mi_align_down(offset, page_size.get());
+                    let aligned_start = crate::internal::align_down(offset, page_size.get());
                     committed_end.checked_sub(aligned_start)?
                 }
                 OsCommitChargeMode::FullBacking => backing_size,

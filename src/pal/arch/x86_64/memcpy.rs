@@ -17,7 +17,7 @@ static AVX2_STATE: AtomicU8 = AtomicU8::new(AVX2_UNKNOWN);
 // state: AVX2 is then used only if the target enables it statically.
 #[cfg(all(
     not(target_feature = "avx2"),
-    any(miri, mi_pal = "hooks", target_os = "none")
+    any(miri, rimalloc_pal = "hooks", target_os = "none")
 ))]
 #[inline]
 fn detect_avx2() -> bool {
@@ -26,7 +26,7 @@ fn detect_avx2() -> bool {
 
 #[cfg(all(
     not(target_feature = "avx2"),
-    not(any(miri, mi_pal = "hooks", target_os = "none"))
+    not(any(miri, rimalloc_pal = "hooks", target_os = "none"))
 ))]
 #[cold]
 #[inline(never)]
@@ -905,7 +905,7 @@ mod tests {
     use super::*;
 
     #[cfg(all(
-        not(any(miri, mi_pal = "hooks", target_os = "none")),
+        not(any(miri, rimalloc_pal = "hooks", target_os = "none")),
         not(target_feature = "avx2")
     ))]
     #[test]

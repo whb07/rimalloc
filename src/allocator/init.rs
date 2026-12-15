@@ -8,30 +8,27 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::allocator::options::{OptionId, options_post_init};
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 use crate::allocator::options::{option_get, option_is_enabled};
 use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
 use crate::internal::random::RandomCtx;
 use crate::types::MemId;
 use crate::types::{
-    AtomicPageThreadId, AtomicThreadFree, HeapMeta, MI_BIN_COUNT, MI_BIN_FULL,
-    MI_LARGE_MAX_OBJ_WSIZE, MI_MAX_ARENAS, MI_PAGES_DIRECT, Page, PageKeysSlot, PageQueue, Subproc,
-    ThreadHeap, Tld,
+    AtomicPageThreadId, AtomicThreadFree, BIN_COUNT, BIN_FULL, HeapMeta, LARGE_MAX_OBJ_WORDS,
+    MAX_ARENAS, PAGES_DIRECT, Page, PageKeysSlot, PageQueue, Subproc, ThreadHeap, Tld,
 };
 pub(crate) use subproc::{
-    current_ptr as _mi_subproc, heap_main as mi_heap_main, is_heap_main as _mi_is_heap_main,
-    is_theap_main as _mi_is_theap_main, visit_heaps as mi_visit_heaps,
+    current_ptr as current_subproc, heap_main, is_heap_main, is_theap_main, visit_heaps,
 };
 pub(crate) use thread::{
-    default_safe as _mi_theap_default_safe, done as _mi_thread_done,
-    guarded_init as _mi_theap_guarded_init, init as mi_thread_init,
-    main_safe as _mi_theap_main_safe, options_init as _mi_theap_options_init,
+    default_safe as default_theap_safe, done as thread_done, guarded_init as theap_guarded_init,
+    init as thread_init, main_safe as main_theap_safe, options_init as theap_options_init,
 };
 pub(crate) use tls::{
-    __mi_theap_empty, _mi_heap_theap, _mi_heap_theap_peek, _mi_page_associated_theap_peek,
-    _mi_theap_default, _mi_thread_is_initialized, mi_theap_main_tls_peek, mi_theap_main_tls_set,
-    theap_cached_set as _mi_theap_cached_set, theap_default_set as _mi_theap_default_set,
+    default_theap, empty_theap, heap_theap, heap_theap_peek, main_theap_tls_peek,
+    main_theap_tls_set, page_associated_theap_peek, theap_cached_set, theap_default_set,
+    thread_is_initialized,
 };
 
 const fn empty_queue(sz: usize) -> PageQueue {
@@ -46,13 +43,13 @@ const fn empty_queue(sz: usize) -> PageQueue {
 static PROCESS_INIT: ReentrantOnce = ReentrantOnce::new();
 static OPTIONS_POST_INIT: ReentrantOnce = ReentrantOnce::new();
 static MAIN_THREAD_ID: AtomicUsize = AtomicUsize::new(0);
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 static PROCESS_DONE: AtomicBool = AtomicBool::new(false);
 static OS_PRELOADING: AtomicBool = AtomicBool::new(true);
 crate::pal::elf_hidden_static! {
     static SUBPROC_MAIN: SyncCell<Subproc> = SyncCell::new(Subproc {
         arena_count: AtomicUsize::new(0),
-        arenas: [const { AtomicPtr::new(ptr::null_mut()) }; MI_MAX_ARENAS],
+        arenas: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
         arena_reserve_lock: AllocLock::new(),
         purge_expire: core::sync::atomic::AtomicI64::new(0),
         heaps: ptr::null_mut(),
@@ -103,7 +100,7 @@ pub(crate) static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
     heap: ptr::null_mut(),
     next: ptr::null_mut(),
     prev: ptr::null_mut(),
-    slice_committed: crate::allocator::arena::MI_ARENA_SLICE_SIZE,
+    slice_committed: crate::allocator::arena::ARENA_SLICE_SIZE,
     memid: MemId::static_mem(),
 });
 
@@ -111,11 +108,11 @@ pub(crate) const fn empty_page_ptr() -> *mut Page {
     PAGE_EMPTY.as_ptr()
 }
 
-pub(crate) const fn small_pages_empty() -> [*mut Page; MI_PAGES_DIRECT] {
-    [empty_page_ptr(); MI_PAGES_DIRECT]
+pub(crate) const fn small_pages_empty() -> [*mut Page; PAGES_DIRECT] {
+    [empty_page_ptr(); PAGES_DIRECT]
 }
 
-const MI_PAGE_QUEUE_WORD_SIZES: [usize; MI_BIN_COUNT] = [
+const PAGE_QUEUE_WORD_SIZES: [usize; BIN_COUNT] = [
     1,
     1,
     2,
@@ -189,15 +186,15 @@ const MI_PAGE_QUEUE_WORD_SIZES: [usize; MI_BIN_COUNT] = [
     393_216,
     458_752,
     524_288,
-    MI_LARGE_MAX_OBJ_WSIZE + 1,
-    MI_LARGE_MAX_OBJ_WSIZE + 2,
+    LARGE_MAX_OBJ_WORDS + 1,
+    LARGE_MAX_OBJ_WORDS + 2,
 ];
 
-pub(crate) const fn page_queues_empty() -> [PageQueue; MI_BIN_COUNT] {
-    let mut queues = [empty_queue(0); MI_BIN_COUNT];
+pub(crate) const fn page_queues_empty() -> [PageQueue; BIN_COUNT] {
+    let mut queues = [empty_queue(0); BIN_COUNT];
     let mut i = 0;
-    while i < MI_BIN_COUNT {
-        queues[i] = empty_queue(MI_PAGE_QUEUE_WORD_SIZES[i]);
+    while i < BIN_COUNT {
+        queues[i] = empty_queue(PAGE_QUEUE_WORD_SIZES[i]);
         i += 1;
     }
     queues
@@ -210,7 +207,7 @@ crate::pal::elf_hidden_static! {
         refcount: AtomicUsize::new(1),
         random: RandomCtx::EMPTY,
         page_count: 0,
-        page_retired_min: MI_BIN_FULL,
+        page_retired_min: BIN_FULL,
         page_retired_max: 0,
         generic_count: 0,
         generic_collect_count: 0,
@@ -236,7 +233,7 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap {
     refcount: AtomicUsize::new(1),
     random: RandomCtx::MAIN_INIT,
     page_count: 0,
-    page_retired_min: MI_BIN_FULL,
+    page_retired_min: BIN_FULL,
     page_retired_max: 0,
     generic_count: 0,
     generic_collect_count: 0,
@@ -263,10 +260,10 @@ static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta {
     theap: None,
     theaps: ptr::null_mut(),
     theaps_lock: AllocLock::new(),
-    abandoned_count: [const { AtomicUsize::new(0) }; MI_BIN_COUNT],
+    abandoned_count: [const { AtomicUsize::new(0) }; BIN_COUNT],
     os_abandoned_pages: ptr::null_mut(),
     os_abandoned_pages_lock: AllocLock::new(),
-    arena_pages: [const { AtomicPtr::new(ptr::null_mut()) }; MI_MAX_ARENAS],
+    arena_pages: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
     arena_pages_lock: AllocLock::new(),
     stats: AtomicStats::new(),
 });
@@ -274,27 +271,27 @@ static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta {
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 #[inline(never)]
-pub(crate) fn _mi_thread_id() -> usize {
+pub(crate) fn current_thread_id() -> usize {
     tls::current_thread_id()
 }
 
 #[inline(always)]
-fn mi_is_main_thread_fast() -> bool {
+fn is_main_thread_fast() -> bool {
     let main_tid = MAIN_THREAD_ID.load(Ordering::Acquire);
     main_tid == 0 || main_tid == tls::current_thread_id()
 }
 
 #[inline(never)]
-pub(crate) fn _mi_is_main_thread() -> bool {
-    mi_is_main_thread_fast()
+pub(crate) fn is_main_thread() -> bool {
+    is_main_thread_fast()
 }
 
 #[inline(never)]
-pub(crate) fn _mi_preloading() -> bool {
+pub(crate) fn is_preloading() -> bool {
     OS_PRELOADING.load(Ordering::Relaxed)
 }
 
-fn mi_heap_main_init() {
+fn init_main_heap() {
     static HEAP_MAIN_INIT: ReentrantOnce = ReentrantOnce::new();
     HEAP_MAIN_INIT.call_once(|| {
         // SAFETY: serialized one-time initialization of the static main heap
@@ -311,34 +308,33 @@ fn mi_heap_main_init() {
     });
 }
 
-unsafe fn mi_process_init_inner() {
+unsafe fn process_init_inner() {
     PROCESS_INIT.call_once(|| {
         unsafe {
             PROCESS_INITIALIZED.store(true, Ordering::Release);
             crate::pal::cpu_init();
             subproc::main_init();
-            #[cfg(mi_os_process)]
-            crate::allocator::stats::_mi_stats_init();
-            crate::allocator::os::_mi_os_init();
+            #[cfg(rimalloc_os_process)]
+            crate::allocator::stats::stats_init();
+            crate::allocator::os::os_init();
             if !crate::pal::os_alloc_available() {
                 // Nothing to ask for memory: serve only from what was donated.
                 crate::allocator::options::option_enable(OptionId::DisallowOsAlloc);
             }
-            mi_heap_main_init();
+            init_main_heap();
             // With no page allocator the page map is carved from the first
             // donated region, when one arrives.
             if crate::pal::os_alloc_available() {
-                let _ = crate::allocator::page_map::_mi_page_map_init();
+                let _ = crate::allocator::page_map::page_map_init();
             }
             crate::pal::tls_process_init();
             crate::pal::thread_exit_hook_install();
             // `thread::init_default()` assigns the static `theap_main` when this
             // thread owns `tld_main`, or allocates an ordinary TLD/theap if
-            // another thread claimed `mi_heap_main_init()` first.
-            if !crate::allocator::init::_mi_thread_is_initialized()
-                && !thread::init_default().is_null()
+            // another thread claimed `init_main_heap()` first.
+            if !crate::allocator::init::thread_is_initialized() && !thread::init_default().is_null()
             {
-                (*mi_heap_main()).stats.threads.increase(1);
+                (*heap_main()).stats.threads.increase(1);
             }
         }
     });
@@ -354,11 +350,11 @@ static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
 ///
 /// # Safety
 ///
-/// Must be called after `mi_process_init_inner()` has initialized `theap_main`.
+/// Must be called after `process_init_inner()` has initialized `theap_main`.
 unsafe fn reinit_main_random_if_weak() {
     if MAIN_RANDOM_REINIT.is_done()
-        || !mi_is_main_thread_fast()
-        || !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(THEAP_MAIN.as_ptr()) }
+        || !is_main_thread_fast()
+        || !unsafe { crate::allocator::thread_heap::theap_is_initialized(THEAP_MAIN.as_ptr()) }
     {
         return;
     }
@@ -373,24 +369,24 @@ unsafe fn reinit_main_random_if_weak() {
 }
 
 #[inline(never)]
-pub(crate) unsafe fn _mi_auto_process_init() {
+pub(crate) unsafe fn auto_process_init() {
     OS_PRELOADING.store(false, Ordering::Relaxed);
-    unsafe { mi_process_init_inner() };
-    mi_heap_main_init();
+    unsafe { process_init_inner() };
+    init_main_heap();
     OPTIONS_POST_INIT.call_once(options_post_init);
-    // SAFETY: `mi_process_init_inner()` initialized `theap_main` above.
+    // SAFETY: `process_init_inner()` initialized `theap_main` above.
     unsafe { reinit_main_random_if_weak() };
     // Registered after initialization: registration may allocate.
     // On macOS interposition builds, libmalloc drives fork quiescence in
-    // subsystem order through `mi_introspection.{force_lock,force_unlock,reinit_lock}`
+    // subsystem order through the zone introspection hooks (`force_lock`, `force_unlock`, `reinit_lock`)
     // instead of `pthread_atfork` (which would run ahead of `libobjc`/`dyld`).
-    if cfg!(not(mi_osx_interpose)) {
+    if cfg!(not(rimalloc_osx_interpose)) {
         static FORK_HANDLERS_REGISTERED: AtomicBool = AtomicBool::new(false);
         if !FORK_HANDLERS_REGISTERED.swap(true, Ordering::AcqRel) {
             crate::pal::register_fork_handlers(
-                crate::internal::atomic::_mi_fork_prepare,
-                crate::internal::atomic::_mi_fork_reopen,
-                crate::internal::atomic::_mi_fork_reopen,
+                crate::internal::atomic::fork_prepare,
+                crate::internal::atomic::fork_reopen,
+                crate::internal::atomic::fork_reopen,
             );
         }
     }
@@ -398,23 +394,23 @@ pub(crate) unsafe fn _mi_auto_process_init() {
 
 /// # Safety
 /// Public C ABI wrapper for process-global initialization.
-pub(crate) unsafe fn mi_process_init() {
-    unsafe { _mi_auto_process_init() };
+pub(crate) unsafe fn process_init() {
+    unsafe { auto_process_init() };
 }
 
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[inline(never)]
-pub(crate) unsafe fn _mi_auto_process_done() {
+pub(crate) unsafe fn auto_process_done() {
     if option_get(OptionId::DestroyOnExit) > 1 {
         return;
     }
-    unsafe { mi_process_done() };
+    unsafe { process_done() };
 }
 
 /// How an interposed C allocation entry point is served.
 #[cfg(all(
-    mi_os_process,
-    any(test, all(mi_export_libc_aliases, not(mi_c_malloc_fast)))
+    rimalloc_os_process,
+    any(test, all(rimalloc_export_libc_aliases, not(rimalloc_c_malloc_fast)))
 ))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InterposedAlloc {
@@ -432,10 +428,10 @@ pub(crate) enum InterposedAlloc {
 }
 
 #[cfg(all(
-    mi_os_process,
-    any(test, all(mi_export_libc_aliases, not(mi_c_malloc_fast)))
+    rimalloc_os_process,
+    any(test, all(rimalloc_export_libc_aliases, not(rimalloc_c_malloc_fast)))
 ))]
-pub(crate) fn mi_interposed_alloc() -> InterposedAlloc {
+pub(crate) fn interposed_alloc() -> InterposedAlloc {
     if !OS_PRELOADING.load(Ordering::Relaxed) {
         InterposedAlloc::Allocator
     } else if !PROCESS_DONE.load(Ordering::Acquire) {
@@ -449,8 +445,8 @@ pub(crate) fn mi_interposed_alloc() -> InterposedAlloc {
 
 /// # Safety
 /// Public C ABI wrapper for process-global teardown.
-#[cfg(mi_os_process)]
-pub(crate) unsafe fn mi_process_done() {
+#[cfg(rimalloc_os_process)]
+pub(crate) unsafe fn process_done() {
     if !PROCESS_INITIALIZED.load(Ordering::Acquire) {
         return;
     }
@@ -461,16 +457,16 @@ pub(crate) unsafe fn mi_process_done() {
     unsafe {
         let destroy_on_exit = option_is_enabled(OptionId::DestroyOnExit);
         if destroy_on_exit {
-            crate::allocator::threadlocal::_mi_thread_locals_done();
+            crate::allocator::threadlocal::thread_locals_done();
             crate::pal::thread_exit_hook_remove();
             subproc::unsafe_destroy_all();
         }
         // Destroying the heaps folds their counters into the static main
         // heap's, which outlives them; fold those into the subprocess either
         // way, so that the exit statistics include them.
-        crate::allocator::stats::mi_heap_stats_merge_to_subproc(mi_heap_main());
+        crate::allocator::stats::merge_heap_stats_to_subproc(heap_main());
         if option_is_enabled(OptionId::ShowStats) || option_is_enabled(OptionId::Verbose) {
-            crate::allocator::stats::mi_subproc_stats_print();
+            crate::allocator::stats::print_subproc_stats();
         }
         // Only release process-wide TLS keys/indices when the caller opted into
         // destructive teardown; during normal exit detached threads and later
@@ -484,11 +480,11 @@ pub(crate) unsafe fn mi_process_done() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(target_os = "linux", not(mi_pal = "hooks")))]
+    #[cfg(all(target_os = "linux", not(rimalloc_pal = "hooks")))]
     #[test]
     fn auto_process_init_initializes_large_page_config() {
-        unsafe { super::_mi_auto_process_init() };
-        assert!(crate::allocator::os::_mi_os_canuse_large_page(
+        unsafe { super::auto_process_init() };
+        assert!(crate::allocator::os::os_can_use_large_page(
             1 << 30,
             2 << 20
         ));
@@ -496,7 +492,7 @@ mod tests {
 
     /// Reruns the named test of this module in a process of its own, with
     /// `marker` set in its environment, and returns whether this is that process.
-    #[cfg(mi_os_process)]
+    #[cfg(rimalloc_os_process)]
     fn is_child_running(marker: &str, test: &str) -> bool {
         if std::env::var_os(marker).is_some() {
             return true;
@@ -510,50 +506,50 @@ mod tests {
         false
     }
 
-    #[cfg(mi_os_process)]
+    #[cfg(rimalloc_os_process)]
     #[test]
     fn interposed_allocation_uses_the_allocator_after_an_ordinary_teardown() {
-        use super::{InterposedAlloc, mi_interposed_alloc};
+        use super::{InterposedAlloc, interposed_alloc};
         const TEST: &str = "interposed_allocation_uses_the_allocator_after_an_ordinary_teardown";
         if !is_child_running("RIMALLOC_TEST_AFTER_DONE_CHILD", TEST) {
             return;
         }
         unsafe {
-            super::mi_process_init();
-            assert_eq!(mi_interposed_alloc(), InterposedAlloc::Allocator);
-            let before = crate::allocator::alloc::mi_malloc(64);
+            super::process_init();
+            assert_eq!(interposed_alloc(), InterposedAlloc::Allocator);
+            let before = crate::allocator::alloc::malloc(64);
             assert!(!before.is_null());
-            super::mi_process_done();
-            assert_eq!(mi_interposed_alloc(), InterposedAlloc::Allocator);
+            super::process_done();
+            assert_eq!(interposed_alloc(), InterposedAlloc::Allocator);
             // Far more blocks than the bootstrap allocator has slots.
             let mut blocks = [core::ptr::null_mut(); 1024];
             for block in &mut blocks {
-                *block = crate::allocator::alloc::mi_malloc(256);
+                *block = crate::allocator::alloc::malloc(256);
                 assert!(!block.is_null());
             }
             for block in blocks {
-                crate::allocator::free::mi_free(block);
+                crate::allocator::free::free(block);
             }
-            crate::allocator::free::mi_free(before);
+            crate::allocator::free::free(before);
         }
     }
 
-    #[cfg(all(unix, mi_os_process))]
+    #[cfg(all(unix, rimalloc_os_process))]
     #[test]
     fn interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown() {
-        use super::{InterposedAlloc, mi_interposed_alloc};
+        use super::{InterposedAlloc, interposed_alloc};
         const TEST: &str =
             "interposed_allocation_uses_only_the_bootstrap_after_a_destroying_teardown";
         if !is_child_running("RIMALLOC_TEST_AFTER_DESTROY_CHILD", TEST) {
             return;
         }
         unsafe {
-            super::mi_process_init();
+            super::process_init();
             crate::allocator::options::option_enable(
                 crate::allocator::options::OptionId::DestroyOnExit,
             );
-            super::mi_process_done();
-            let state = mi_interposed_alloc();
+            super::process_done();
+            let state = interposed_alloc();
             // The heaps are gone, and with them anything this process had
             // allocated from them: leave without running any more of it.
             libc::_exit(if state == InterposedAlloc::AfterDestroy {
@@ -568,7 +564,7 @@ mod tests {
     /// random generator is seeded.
     #[test]
     fn main_theap_initialization_applies_options_and_random() {
-        unsafe { super::_mi_auto_process_init() };
+        unsafe { super::auto_process_init() };
         // SAFETY: process initialization has completed; these reads observe settled fields.
         unsafe {
             let theap = super::THEAP_MAIN.as_ptr();
@@ -584,19 +580,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_theap_main_tls_is_thread_local() {
-        let previous = super::mi_theap_main_tls_peek();
-        let marker = super::__mi_theap_empty();
+        let previous = super::main_theap_tls_peek();
+        let marker = super::empty_theap();
         let marker_addr = marker as usize;
 
-        super::mi_theap_main_tls_set(crate::types::ThreadHeapPtr::new(marker));
-        assert_eq!(super::mi_theap_main_tls_peek(), marker);
+        super::main_theap_tls_set(crate::types::ThreadHeapPtr::new(marker));
+        assert_eq!(super::main_theap_tls_peek(), marker);
 
         let child = std::thread::spawn(move || {
             let marker = marker_addr as *mut crate::types::ThreadHeap;
-            let before = super::mi_theap_main_tls_peek() as usize;
-            super::mi_theap_main_tls_set(crate::types::ThreadHeapPtr::new(marker));
-            let after = super::mi_theap_main_tls_peek() as usize;
-            super::mi_theap_main_tls_set(None);
+            let before = super::main_theap_tls_peek() as usize;
+            super::main_theap_tls_set(crate::types::ThreadHeapPtr::new(marker));
+            let after = super::main_theap_tls_peek() as usize;
+            super::main_theap_tls_set(None);
             (before, after)
         })
         .join()
@@ -604,8 +600,8 @@ mod tests {
 
         assert_ne!(child.0, marker_addr);
         assert_eq!(child.1, marker_addr);
-        assert_eq!(super::mi_theap_main_tls_peek(), marker);
+        assert_eq!(super::main_theap_tls_peek(), marker);
 
-        super::mi_theap_main_tls_set(crate::types::ThreadHeapPtr::new(previous));
+        super::main_theap_tls_set(crate::types::ThreadHeapPtr::new(previous));
     }
 }

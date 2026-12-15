@@ -12,25 +12,25 @@ pub(crate) mod stack_str;
 use core::ffi::c_void;
 use core::mem::size_of;
 
-pub const MI_DEBUG: bool = cfg!(debug_assertions);
-pub const MI_SECURE: bool = cfg!(feature = "secure");
-pub const MI_TRACK_ENABLED: bool = crate::allocator::tracking::MI_TRACK_ENABLED;
-pub const MI_GUARDED: bool = cfg!(feature = "guarded");
+pub const DEBUG_MODE: bool = cfg!(debug_assertions);
+pub const SECURE_MODE: bool = cfg!(feature = "secure");
+pub const TRACK_ENABLED: bool = crate::allocator::tracking::TRACK_ENABLED;
+pub const GUARDED_MODE: bool = cfg!(feature = "guarded");
 
 #[cold]
-pub(crate) fn _mi_rust_assert_fail(assertion: &str, fname: &str, line: u32) -> ! {
+pub(crate) fn assert_fail_impl(assertion: &str, fname: &str, line: u32) -> ! {
     crate::allocator::options::assert_fail(assertion, fname, line, None)
 }
 
-macro_rules! mi_debug_assert {
+macro_rules! alloc_debug_assert {
     ($expr:expr $(,)?) => {{
         if cfg!(debug_assertions) && !$expr {
-            $crate::internal::_mi_rust_assert_fail(stringify!($expr), file!(), line!())
+            $crate::internal::assert_fail_impl(stringify!($expr), file!(), line!())
         }
     }};
     ($expr:expr, $msg:literal $(,)?) => {{
         if cfg!(debug_assertions) && !$expr {
-            $crate::internal::_mi_rust_assert_fail(
+            $crate::internal::assert_fail_impl(
                 concat!(stringify!($expr), ": ", $msg),
                 file!(),
                 line!(),
@@ -38,13 +38,10 @@ macro_rules! mi_debug_assert {
         }
     }};
 }
-pub(crate) use mi_debug_assert;
-
-pub(crate) use mi_debug_assert as mi_assert;
-pub(crate) use mi_debug_assert as mi_assert_internal;
+pub(crate) use alloc_debug_assert;
 
 #[inline]
-pub(crate) const fn _mi_align_up(sz: usize, alignment: usize) -> usize {
+pub(crate) const fn align_up(sz: usize, alignment: usize) -> usize {
     let mask = alignment.wrapping_sub(1);
     if alignment != 0 && (alignment & mask) == 0 {
         (sz + mask) & !mask
@@ -56,7 +53,7 @@ pub(crate) const fn _mi_align_up(sz: usize, alignment: usize) -> usize {
 }
 
 #[inline]
-pub(crate) const fn _mi_align_down(sz: usize, alignment: usize) -> usize {
+pub(crate) const fn align_down(sz: usize, alignment: usize) -> usize {
     let mask = alignment.wrapping_sub(1);
     if alignment != 0 && (alignment & mask) == 0 {
         sz & !mask
@@ -70,7 +67,7 @@ pub(crate) const fn _mi_align_down(sz: usize, alignment: usize) -> usize {
 /// # Safety
 /// `p..p + size` must be valid for reads.
 #[inline]
-pub(crate) unsafe fn mi_mem_is_zero(p: *const c_void, size: usize) -> bool {
+pub(crate) unsafe fn mem_is_zero(p: *const c_void, size: usize) -> bool {
     if size == 0 {
         return true;
     }
@@ -80,6 +77,6 @@ pub(crate) unsafe fn mi_mem_is_zero(p: *const c_void, size: usize) -> bool {
 }
 
 #[inline]
-pub(crate) const fn _mi_wsize_from_size(size: usize) -> usize {
+pub(crate) const fn words_for_bytes(size: usize) -> usize {
     size.div_ceil(size_of::<usize>())
 }

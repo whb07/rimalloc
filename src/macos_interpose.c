@@ -36,8 +36,8 @@ union mac_zone_storage {
   malloc_zone_t zone;
   unsigned char page[PAGE_MAX_SIZE];
 };
-static union mac_zone_storage mi_zone_storage __attribute__((aligned(PAGE_MAX_SIZE)));
-#define mi_zone (mi_zone_storage.zone)
+static union mac_zone_storage rimalloc_zone_storage __attribute__((aligned(PAGE_MAX_SIZE)));
+#define rimalloc_zone (rimalloc_zone_storage.zone)
 
 static void* allocation_result(void* p) {
   if (p == NULL) errno = ENOMEM;
@@ -148,11 +148,11 @@ static size_t mac_good_size(size_t size) {
 }
 
 static malloc_zone_t* mac_default_zone(void) {
-  return &mi_zone;
+  return &rimalloc_zone;
 }
 
 static malloc_zone_t* mac_zone_from_ptr(const void* p) {
-  return __rimalloc_macos_owns(p) ? &mi_zone : malloc_zone_from_ptr(p);
+  return __rimalloc_macos_owns(p) ? &rimalloc_zone : malloc_zone_from_ptr(p);
 }
 
 static size_t zone_size(malloc_zone_t* zone, const void* p) {
@@ -252,7 +252,7 @@ static void intro_statistics(malloc_zone_t* zone, malloc_statistics_t* stats) {
   memset(stats, 0, sizeof(*stats)); // Per-zone introspection statistics are unavailable.
 }
 
-static malloc_introspection_t mi_introspection = {
+static malloc_introspection_t rimalloc_introspection = {
   .enumerator = intro_enumerator,
   .good_size = intro_good_size,
   .check = intro_check,
@@ -265,7 +265,7 @@ static malloc_introspection_t mi_introspection = {
   .reinit_lock = intro_force_unlock,
 };
 
-static union mac_zone_storage mi_zone_storage = { .zone = {
+static union mac_zone_storage rimalloc_zone_storage = { .zone = {
   .size = zone_size,
   .malloc = zone_malloc,
   .calloc = zone_calloc,
@@ -276,7 +276,7 @@ static union mac_zone_storage mi_zone_storage = { .zone = {
   .zone_name = "rimalloc",
   .batch_malloc = zone_batch_malloc,
   .batch_free = zone_batch_free,
-  .introspect = &mi_introspection,
+  .introspect = &rimalloc_introspection,
   .version = 10,
   .memalign = zone_memalign,
   .free_definite_size = zone_free_definite_size,
@@ -299,12 +299,12 @@ static malloc_zone_t* first_zone(void) {
 __attribute__((constructor(101))) static void mac_register_zone(void) {
   __rimalloc_macos_process_init();
   malloc_zone_t* purgeable = malloc_default_purgeable_zone();
-  malloc_zone_register(&mi_zone);
+  malloc_zone_register(&rimalloc_zone);
   // Unregistering a zone moves the last registered zone, this one, into its
   // slot. Re-register the system zone, then the purgeable zone, so the
   // purgeable zone stays behind the system zone as libmalloc expects.
   malloc_zone_t* system = first_zone();
-  if (system != NULL && system != &mi_zone) {
+  if (system != NULL && system != &rimalloc_zone) {
     malloc_zone_unregister(system);
     malloc_zone_register(system);
     if (purgeable != NULL) {

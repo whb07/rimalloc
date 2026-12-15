@@ -13,10 +13,10 @@ fn page_thread_id_splits_owner_and_flags() {
 #[test]
 fn page_thread_id_from_parts_round_trips_owner_and_flags() {
     let owner = ThreadId::new(0x3000).expect("valid thread id");
-    let flags = PageFlags::new(MI_PAGE_FLAG_MASK).expect("valid flags");
+    let flags = PageFlags::new(PAGE_FLAG_MASK).expect("valid flags");
     let tagged = PageThreadId::from_parts(PageOwnerId::Thread(owner), flags);
 
-    assert_eq!(tagged.raw(), owner.get() | MI_PAGE_FLAG_MASK);
+    assert_eq!(tagged.raw(), owner.get() | PAGE_FLAG_MASK);
     assert_eq!(tagged.flags().bits(), flags.bits());
 
     let abandoned = PageThreadId::from_parts(PageOwnerId::Abandoned, flags);
@@ -77,9 +77,9 @@ fn free_path_classifier_matches_raw_xor_branch_rules() {
         let raw_delta = current.get() ^ tagged.raw();
         let expected = if raw_delta == 0 {
             FreePathKind::LocalFast
-        } else if raw_delta <= MI_PAGE_FLAG_MASK {
+        } else if raw_delta <= PAGE_FLAG_MASK {
             FreePathKind::LocalSlowFlags
-        } else if (raw_delta & MI_PAGE_FLAG_MASK) == 0 {
+        } else if (raw_delta & PAGE_FLAG_MASK) == 0 {
             FreePathKind::RemotePlain
         } else {
             FreePathKind::RemoteSlowFlags
@@ -92,8 +92,8 @@ fn free_path_classifier_matches_raw_xor_branch_rules() {
 #[test]
 fn thread_id_new_rejects_zero_and_flag_bits() {
     assert!(ThreadId::new(0).is_none());
-    assert!(ThreadId::new(MI_PAGE_FLAG_MASK).is_none());
-    assert!(ThreadId::new(MI_THREADID_ABANDONED_MAPPED).is_none());
+    assert!(ThreadId::new(PAGE_FLAG_MASK).is_none());
+    assert!(ThreadId::new(THREADID_ABANDONED_MAPPED).is_none());
     assert_eq!(ThreadId::new(0x1000).map(ThreadId::get), Some(0x1000));
 }
 
@@ -101,15 +101,15 @@ fn thread_id_new_rejects_zero_and_flag_bits() {
 fn page_flags_new_rejects_bits_outside_flag_mask() {
     assert_eq!(PageFlags::new(0).map(PageFlags::bits), Some(0));
     assert_eq!(
-        PageFlags::new(MI_PAGE_FLAG_MASK).map(PageFlags::bits),
-        Some(MI_PAGE_FLAG_MASK)
+        PageFlags::new(PAGE_FLAG_MASK).map(PageFlags::bits),
+        Some(PAGE_FLAG_MASK)
     );
-    assert!(PageFlags::new(MI_PAGE_FLAG_MASK + 1).is_none());
+    assert!(PageFlags::new(PAGE_FLAG_MASK + 1).is_none());
 }
 
 #[test]
 fn page_map_location_maps_null_and_slice_edges() {
-    let slice_size = 1usize << crate::allocator::arena::MI_ARENA_SLICE_SHIFT;
+    let slice_size = 1usize << crate::allocator::arena::ARENA_SLICE_SHIFT;
     let zero = PageMapLocation::from_ptr(core::ptr::null()).expect("null slot is representable");
     assert_eq!(zero.index().get(), 0);
     assert_eq!(zero.sub_index().get(), 0);
@@ -129,8 +129,8 @@ fn page_map_location_maps_null_and_slice_edges() {
 
 #[test]
 fn page_map_location_handles_submap_rollover_and_domain_end() {
-    let slice_shift = crate::allocator::arena::MI_ARENA_SLICE_SHIFT;
-    let last_sub_slice = crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT - 1;
+    let slice_shift = crate::allocator::arena::ARENA_SLICE_SHIFT;
+    let last_sub_slice = crate::allocator::page_map::PAGE_MAP_SUB_COUNT - 1;
     let before_rollover =
         PageMapLocation::from_ptr(core::ptr::without_provenance(last_sub_slice << slice_shift))
             .expect("last submap slot is representable");
@@ -138,25 +138,25 @@ fn page_map_location_handles_submap_rollover_and_domain_end() {
     assert_eq!(before_rollover.sub_index().get(), last_sub_slice);
 
     let rollover = PageMapLocation::from_ptr(core::ptr::without_provenance(
-        crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT << slice_shift,
+        crate::allocator::page_map::PAGE_MAP_SUB_COUNT << slice_shift,
     ))
     .expect("first slot in the next submap is representable");
     assert_eq!(rollover.index().get(), 1);
     assert_eq!(rollover.sub_index().get(), 0);
 
-    let total_slices = crate::allocator::page_map::MI_PAGE_MAP_COUNT
-        * crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT;
+    let total_slices = crate::allocator::page_map::PAGE_MAP_MAX_COUNT
+        * crate::allocator::page_map::PAGE_MAP_SUB_COUNT;
     let max_valid = PageMapLocation::from_ptr(core::ptr::without_provenance(
         (total_slices - 1) << slice_shift,
     ))
     .expect("final page-map slot is representable");
     assert_eq!(
         max_valid.index().get(),
-        crate::allocator::page_map::MI_PAGE_MAP_COUNT - 1
+        crate::allocator::page_map::PAGE_MAP_MAX_COUNT - 1
     );
     assert_eq!(
         max_valid.sub_index().get(),
-        crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT - 1
+        crate::allocator::page_map::PAGE_MAP_SUB_COUNT - 1
     );
     assert!(
         PageMapLocation::from_ptr(core::ptr::without_provenance(total_slices << slice_shift))
@@ -172,8 +172,8 @@ fn page_map_location_handles_submap_rollover_and_domain_end() {
 fn page_map_location_rebases_higher_half_addresses() {
     const BASE: usize = 0xffff_8000_0000_0000;
     const SPAN: usize = 1 << 30;
-    let slice = 1usize << crate::allocator::arena::MI_ARENA_SLICE_SHIFT;
-    let sub_count = crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT;
+    let slice = 1usize << crate::allocator::arena::ARENA_SLICE_SHIFT;
+    let sub_count = crate::allocator::page_map::PAGE_MAP_SUB_COUNT;
     let at = |addr: usize| {
         PageMapLocation::from_based_addr(addr, BASE, SPAN)
             .map(|location| (location.index().get(), location.sub_index().get()))
@@ -206,7 +206,7 @@ fn page_map_location_rebases_lower_half_addresses() {
     assert_eq!(at(BASE), Some((0, 0)));
     assert_eq!(
         at(BASE + SPAN - 1),
-        Some((0, crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT - 1))
+        Some((0, crate::allocator::page_map::PAGE_MAP_SUB_COUNT - 1))
     );
     assert_eq!(at(BASE + SPAN), None);
     assert_eq!(at(BASE - 1), None);

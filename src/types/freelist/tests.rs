@@ -47,7 +47,7 @@ fn thread_free_word_updates_owner_without_decoding_head() {
 
 #[test]
 fn default_freelist_links_are_raw_pointers() {
-    if crate::types::MI_ENCODE_FREELIST {
+    if crate::types::ENCODE_FREELIST {
         return;
     }
 
@@ -58,13 +58,13 @@ fn default_freelist_links_are_raw_pointers() {
         next: raw_next as usize,
     };
 
-    let decoded = unsafe { crate::types::freelist_wrappers::mi_block_next(page.as_ptr(), &block) };
+    let decoded = unsafe { crate::types::freelist_wrappers::block_next(page.as_ptr(), &block) };
     assert_eq!(decoded, raw_next);
 
     let second_target = crate::types::Block::default();
     let replacement = ptr::addr_of!(second_target);
     unsafe {
-        crate::types::freelist_wrappers::mi_block_set_next(page.as_ptr(), &mut block, replacement)
+        crate::types::freelist_wrappers::set_block_next(page.as_ptr(), &mut block, replacement)
     };
     assert_eq!(block.next, replacement as usize);
 }

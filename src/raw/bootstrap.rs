@@ -123,7 +123,7 @@ pub(super) unsafe fn malloc(size: usize) -> *mut c_void {
     }
 }
 
-#[cfg(all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))]
+#[cfg(all(rimalloc_export_libc_aliases, not(rimalloc_sanitizer_runtime)))]
 pub(super) unsafe fn calloc(count: usize, size: usize) -> *mut c_void {
     let Some(total) = count.checked_mul(size) else {
         crate::pal::set_errno(crate::pal::ENOMEM);

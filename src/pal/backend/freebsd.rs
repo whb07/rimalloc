@@ -19,7 +19,7 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
-#[cfg(any(test, mi_errno))]
+#[cfg(any(test, rimalloc_errno))]
 use core::ffi::c_int;
 use core::ffi::{CStr, c_void};
 use core::ptr::NonNull;
@@ -31,7 +31,7 @@ use crate::pal::contract::{
 };
 
 pub(crate) use lock::Lock;
-#[cfg(any(test, mi_errno))]
+#[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
 
@@ -121,12 +121,12 @@ impl contract::Services for Os {
         posix::process_info_kib(pinfo);
     }
 
-    #[cfg(any(test, mi_errno_get))]
+    #[cfg(any(test, rimalloc_errno_get))]
     fn get_errno() -> c_int {
         posix::last_errno()
     }
 
-    #[cfg(any(test, mi_errno))]
+    #[cfg(any(test, rimalloc_errno))]
     fn set_errno(err: c_int) {
         posix::set_errno(err);
     }
@@ -145,9 +145,9 @@ impl contract::Services for Os {
 #[cfg(not(miri))]
 #[used]
 #[unsafe(link_section = ".init_array")]
-pub(crate) static PROCESS_ATTACH: unsafe extern "C" fn() = crate::pal::mi_process_attach;
+pub(crate) static PROCESS_ATTACH: unsafe extern "C" fn() = crate::pal::process_attach;
 
 #[cfg(not(miri))]
 #[used]
 #[unsafe(link_section = ".fini_array")]
-pub(crate) static PROCESS_DETACH: unsafe extern "C" fn() = crate::pal::mi_process_detach;
+pub(crate) static PROCESS_DETACH: unsafe extern "C" fn() = crate::pal::process_detach;

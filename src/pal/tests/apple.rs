@@ -147,9 +147,9 @@ fn thread_exit_without_custom_heap_does_not_create_theap_main_lazy_key() {
             "THEAP_MAIN lazy key should start uncreated"
         );
         std::thread::spawn(|| unsafe {
-            let p = crate::allocator::alloc::mi_malloc(64);
+            let p = crate::allocator::alloc::malloc(64);
             assert!(!p.is_null());
-            crate::allocator::free::mi_free(p);
+            crate::allocator::free::free(p);
         })
         .join()
         .expect("worker thread");

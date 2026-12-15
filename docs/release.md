@@ -18,7 +18,7 @@ notes explicitly announce extended support.
   `Config`, `AllocError`) with zero runtime dependencies and zero unmangled C
   exports in default `rlib` builds.
 - **Freestanding / kernel embedder (`hooks`, `set_platform!`):** present on
-  `target_os = "none"` and `--cfg mi_pal="hooks"`.
+  `target_os = "none"` and `--cfg rimalloc_pal="hooks"`.
 - **Sealed C ABI (`rimalloc-capi` + `include/rimalloc.h`):** 14 `rimalloc_*`
   symbols under `--features c-abi`, plus platform libc/C++ interposition under
   `--features interpose`.

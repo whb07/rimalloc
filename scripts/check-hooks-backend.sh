@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The no-OS backend, forced on this host with `--cfg mi_pal="hooks"`, passes the
+# The no-OS backend, forced on this host with `--cfg rimalloc_pal="hooks"`, passes the
 # library's unit tests on a page-allocator embedder and the embedder
 # integration tests listed in `tests` below.
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd_repo_root
 
-export RUSTFLAGS="${RUSTFLAGS:-} --cfg mi_pal=\"hooks\""
+export RUSTFLAGS="${RUSTFLAGS:-} --cfg rimalloc_pal=\"hooks\""
 target_dir="${CARGO_TARGET_DIR:-target}/hooks"
 
 tests=(hooks_os_alloc hooks_fixed_region hooks_fixed_region_edges hooks_context_reuse

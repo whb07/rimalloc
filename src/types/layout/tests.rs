@@ -15,7 +15,7 @@ fn malloc_layout_preserves_requested_and_normalizes_effective_size() {
     assert_eq!(zero.effective().get(), RequestedSize::MIN_ZERO_SIZE);
     assert_eq!(
         zero.padded().get(),
-        crate::types::MI_PADDING_SIZE + RequestedSize::MIN_ZERO_SIZE
+        crate::types::PADDING_SIZE + RequestedSize::MIN_ZERO_SIZE
     );
     assert_eq!(zero.zeroed(), Zeroed::No);
 

@@ -1,8 +1,8 @@
 use core::num::NonZeroU16;
 
 use crate::allocator::options::{OptionId, option_get, option_get_fast};
-use crate::allocator::page::MI_SMALL_MAX_OBJ_SIZE;
-use crate::types::MI_SMALL_SIZE_MAX;
+use crate::allocator::page::SMALL_MAX_OBJ_SIZE;
+use crate::types::SMALL_SIZE_MAX;
 use crate::types::{
     BlockSize, PageCapacity, PageReclaimLimit, PageReclaimOnFree, ReservedBlockCount,
 };
@@ -16,7 +16,7 @@ use super::{
 pub(crate) struct CompatPolicy;
 
 pub(super) const MAX_EXTEND_SIZE: usize = 4 * 1024;
-pub(super) const MIN_EXTEND: usize = if crate::internal::MI_SECURE { 32 } else { 1 };
+pub(super) const MIN_EXTEND: usize = if crate::internal::SECURE_MODE { 32 } else { 1 };
 
 const fn clamp_i64(value: i64, min: i64, max: i64) -> i64 {
     if value < min {
@@ -103,7 +103,7 @@ impl CompatPolicy {
         block_size: BlockSize,
         configured: PageFullRetain,
     ) -> PageReclaimLimit {
-        if block_size.get() > MI_SMALL_MAX_OBJ_SIZE {
+        if block_size.get() > SMALL_MAX_OBJ_SIZE {
             PageReclaimLimit::new(0)
         } else {
             PageReclaimLimit::new(configured.get())
@@ -123,7 +123,7 @@ impl CompatPolicy {
     pub(crate) const fn retire_expire(block_size: BlockSize) -> core::num::NonZeroU8 {
         const SMALL: core::num::NonZeroU8 = core::num::NonZeroU8::new(16).unwrap();
         const OTHER: core::num::NonZeroU8 = core::num::NonZeroU8::new(4).unwrap();
-        if block_size.get() <= MI_SMALL_MAX_OBJ_SIZE {
+        if block_size.get() <= SMALL_MAX_OBJ_SIZE {
             SMALL
         } else {
             OTHER
@@ -156,7 +156,7 @@ impl CompatPolicy {
 
     #[inline(always)]
     pub(crate) const fn remote_collect_mode(block_size: BlockSize) -> RemoteCollectMode {
-        if block_size.get() <= MI_SMALL_SIZE_MAX {
+        if block_size.get() <= SMALL_SIZE_MAX {
             RemoteCollectMode::PartialKeepPublishedHead
         } else {
             RemoteCollectMode::FullDetach

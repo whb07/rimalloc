@@ -32,9 +32,8 @@ impl AtomicPageThreadId {
     }
 
     /// Set or clear the given flag bits in the page's `xthread_id` field using a
-    /// relaxed `fetch_or` / `fetch_and`. Returns the previous `PageThreadId`.
-    ///
-    /// Mirrors `mi_page_flags_set`: a single relaxed atomic RMW on `xthread_id`.
+    /// single relaxed atomic RMW (`fetch_or` / `fetch_and`). Returns the previous
+    /// `PageThreadId`.
     #[inline(always)]
     pub(crate) fn set_flags(&self, flags: PageFlags, set: bool) -> PageThreadId {
         let old = if set {

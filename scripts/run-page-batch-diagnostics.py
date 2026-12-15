@@ -19,25 +19,25 @@ def main() -> int:
         parser.error("--iterations must be positive")
 
     library = ctypes.CDLL(str(args.library.resolve()))
-    library.mi_bench_page_batch_fixture_new.argtypes = [
+    library.rimalloc_bench_page_batch_fixture_new.argtypes = [
         ctypes.c_ubyte,
         ctypes.c_size_t,
         ctypes.c_size_t,
     ]
-    library.mi_bench_page_batch_fixture_new.restype = ctypes.c_void_p
-    library.mi_bench_page_batch_fixture_prepare.argtypes = [ctypes.c_void_p]
-    library.mi_bench_page_batch_fixture_prepare.restype = ctypes.c_bool
-    library.mi_bench_page_batch_fixture_run.argtypes = [ctypes.c_void_p]
-    library.mi_bench_page_batch_fixture_run.restype = ctypes.c_bool
-    library.mi_bench_page_batch_fixture_destroy.argtypes = [ctypes.c_void_p]
-    library.mi_bench_diagnostics_reset.argtypes = []
-    library.mi_bench_diagnostics_json.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    library.mi_bench_diagnostics_json.restype = ctypes.c_size_t
+    library.rimalloc_bench_page_batch_fixture_new.restype = ctypes.c_void_p
+    library.rimalloc_bench_page_batch_fixture_prepare.argtypes = [ctypes.c_void_p]
+    library.rimalloc_bench_page_batch_fixture_prepare.restype = ctypes.c_bool
+    library.rimalloc_bench_page_batch_fixture_run.argtypes = [ctypes.c_void_p]
+    library.rimalloc_bench_page_batch_fixture_run.restype = ctypes.c_bool
+    library.rimalloc_bench_page_batch_fixture_destroy.argtypes = [ctypes.c_void_p]
+    library.rimalloc_bench_diagnostics_reset.argtypes = []
+    library.rimalloc_bench_diagnostics_json.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    library.rimalloc_bench_diagnostics_json.restype = ctypes.c_size_t
 
     def snapshot() -> dict[str, int]:
-        needed = library.mi_bench_diagnostics_json(None, 0)
+        needed = library.rimalloc_bench_diagnostics_json(None, 0)
         buffer = ctypes.create_string_buffer(needed + 1)
-        actual = library.mi_bench_diagnostics_json(buffer, len(buffer))
+        actual = library.rimalloc_bench_diagnostics_json(buffer, len(buffer))
         if actual != needed:
             raise RuntimeError("diagnostic JSON size changed while reading it")
         return json.loads(buffer.value)
@@ -52,17 +52,17 @@ def main() -> int:
         for kind, scenario, lengths in cases:
             for length in lengths:
                 for destination_len in (0, 3):
-                    fixture = library.mi_bench_page_batch_fixture_new(
+                    fixture = library.rimalloc_bench_page_batch_fixture_new(
                         kind, length, destination_len
                     )
                     if not fixture:
                         raise RuntimeError(f"fixture creation failed for {scenario}/{length}")
                     try:
-                        library.mi_bench_diagnostics_reset()
+                        library.rimalloc_bench_diagnostics_reset()
                         for _ in range(args.iterations):
-                            if not library.mi_bench_page_batch_fixture_prepare(fixture):
+                            if not library.rimalloc_bench_page_batch_fixture_prepare(fixture):
                                 raise RuntimeError("fixture preparation failed")
-                            if not library.mi_bench_page_batch_fixture_run(fixture):
+                            if not library.rimalloc_bench_page_batch_fixture_run(fixture):
                                 raise RuntimeError("fixture transition failed")
                         record = {
                             "scenario": scenario,
@@ -73,7 +73,7 @@ def main() -> int:
                         }
                         print(json.dumps(record, separators=(",", ":")), file=output)
                     finally:
-                        library.mi_bench_page_batch_fixture_destroy(fixture)
+                        library.rimalloc_bench_page_batch_fixture_destroy(fixture)
     return 0
 
 

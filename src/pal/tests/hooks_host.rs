@@ -1,5 +1,5 @@
 //! The platform the crate's own unit tests run on when the no-OS backend is
-//! forced on a host with `--cfg mi_pal="hooks"`: a page
+//! forced on a host with `--cfg rimalloc_pal="hooks"`: a page
 //! allocator over `mmap`, with the default address span.
 
 use core::ptr::NonNull;

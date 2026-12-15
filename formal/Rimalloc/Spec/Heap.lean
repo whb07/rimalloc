@@ -12,7 +12,7 @@ free lists or threads: a heap is just the set of live allocations.
 * `realloc` is a free of the old allocation and a malloc of a new one, done
   as one step (the new one may reuse the old address). Block contents are not
   modelled.
-* `freeMany` frees several live allocations at once (`mi_heap_destroy`
+* `freeMany` frees several live allocations at once (`heap_destroy`
   frees every block of a page in one step).
 
 A concurrent model refines this contract when each of its atomic steps is

@@ -3,9 +3,9 @@
 use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use crate::types::MI_STAT;
+use crate::types::STATS_ENABLED;
 
-use super::MI_BIN_HUGE;
+use super::BIN_HUGE;
 
 /// Non-atomic current/peak/total counter for thread-local stats and snapshots.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,7 +56,7 @@ impl StatCount {
         self.total += delta;
     }
 
-    #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+    #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
     #[inline]
     pub(crate) fn add(&mut self, src: Self) {
         if src.total != 0 {
@@ -85,7 +85,7 @@ impl StatCounter {
         self.total += amount as i64;
     }
 
-    #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+    #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
     #[inline]
     pub(crate) fn add(&mut self, src: Self) {
         if src.total != 0 {
@@ -171,7 +171,7 @@ impl AtomicStatCount {
         }
     }
 
-    #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+    #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
     #[inline]
     pub(crate) fn snapshot(&self) -> StatCount {
         StatCount {
@@ -227,7 +227,7 @@ impl AtomicStatCounter {
         }
     }
 
-    #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+    #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
     #[inline]
     pub(crate) fn snapshot(&self) -> StatCounter {
         StatCounter {
@@ -254,16 +254,16 @@ macro_rules! define_stats_structs {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) struct LocalStats {
             $(pub $field: define_stats_structs!(@local_ty $kind),)*
-            pub malloc_bins: [StatCount; MI_BIN_HUGE + 1],
-            pub page_bins: [StatCount; MI_BIN_HUGE + 1],
+            pub malloc_bins: [StatCount; BIN_HUGE + 1],
+            pub page_bins: [StatCount; BIN_HUGE + 1],
         }
 
         impl LocalStats {
             pub(crate) const fn new() -> Self {
                 Self {
                     $($field: define_stats_structs!(@local_zero $kind),)*
-                    malloc_bins: [StatCount::ZERO; MI_BIN_HUGE + 1],
-                    page_bins: [StatCount::ZERO; MI_BIN_HUGE + 1],
+                    malloc_bins: [StatCount::ZERO; BIN_HUGE + 1],
+                    page_bins: [StatCount::ZERO; BIN_HUGE + 1],
                 }
             }
 
@@ -272,10 +272,10 @@ macro_rules! define_stats_structs {
                 *self = Self::new();
             }
 
-            #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+            #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
             pub(crate) fn add_atomic(&mut self, src: &AtomicStats) {
                 $(self.$field.add(src.$field.snapshot());)*
-                if MI_STAT {
+                if STATS_ENABLED {
                     for (dst, src) in self.malloc_bins.iter_mut().zip(src.malloc_bins.iter()) {
                         dst.add(src.snapshot());
                     }
@@ -296,20 +296,20 @@ macro_rules! define_stats_structs {
         #[derive(Debug)]
         pub(crate) struct AtomicStats {
             $(pub $field: define_stats_structs!(@atomic_ty $kind),)*
-            pub malloc_bins: [AtomicStatCount; MI_BIN_HUGE + 1],
-            pub page_bins: [AtomicStatCount; MI_BIN_HUGE + 1],
+            pub malloc_bins: [AtomicStatCount; BIN_HUGE + 1],
+            pub page_bins: [AtomicStatCount; BIN_HUGE + 1],
         }
 
         impl AtomicStats {
             pub(crate) const fn new() -> Self {
                 Self {
                     $($field: define_stats_structs!(@atomic_zero $kind),)*
-                    malloc_bins: [const { AtomicStatCount::new() }; MI_BIN_HUGE + 1],
-                    page_bins: [const { AtomicStatCount::new() }; MI_BIN_HUGE + 1],
+                    malloc_bins: [const { AtomicStatCount::new() }; BIN_HUGE + 1],
+                    page_bins: [const { AtomicStatCount::new() }; BIN_HUGE + 1],
                 }
             }
 
-            #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
+            #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
             pub(crate) fn snapshot(&self) -> LocalStats {
                 let mut out = LocalStats::new();
                 $(out.$field = self.$field.snapshot();)*
@@ -325,7 +325,7 @@ macro_rules! define_stats_structs {
             /// Folds `from` into `self` atomically and resets `from` to zero.
             pub(crate) fn merge_local(&self, from: &mut LocalStats) {
                 $(self.$field.add(from.$field);)*
-                if MI_STAT {
+                if STATS_ENABLED {
                     for (dst, &src) in self.malloc_bins.iter().zip(from.malloc_bins.iter()) {
                         dst.add(src);
                     }
@@ -342,7 +342,7 @@ macro_rules! define_stats_structs {
                     return;
                 }
                 $(self.$field.add(from.$field.take());)*
-                if MI_STAT {
+                if STATS_ENABLED {
                     for (dst, src) in self.malloc_bins.iter().zip(from.malloc_bins.iter()) {
                         dst.add(src.take());
                     }

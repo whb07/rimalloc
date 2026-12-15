@@ -3,25 +3,25 @@
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
-use crate::allocator::arena::{MI_ARENA_BCHUNK_BITS, MI_ARENA_SLICE_SIZE};
-use crate::allocator::init::_mi_preloading;
-use crate::allocator::page::MI_MAX_ALLOC_SIZE;
-use crate::internal::MI_GUARDED;
+use crate::allocator::arena::{ARENA_BCHUNK_BITS, ARENA_SLICE_SIZE};
+use crate::allocator::init::is_preloading;
+use crate::allocator::page::MAX_ALLOC_SIZE;
+use crate::internal::GUARDED_MODE;
 use crate::internal::atomic::AllocLock;
-use crate::types::{MI_GIB, MI_KIB, MI_MIB, MI_SIZE_BITS};
+use crate::types::{GIB, KIB, MIB, SIZE_BITS};
 
 use super::OptionId;
-use super::diagnostics::_mi_warning_message_fmt;
+use super::diagnostics::warning_message;
 
 const DEFAULT_SHOW_ERRORS: i64 = if cfg!(debug_assertions) { 1 } else { 0 };
 const DEFAULT_VERBOSE: i64 = 0;
 const DEFAULT_ARENA_EAGER_COMMIT: i64 = 2;
 const DEFAULT_ARENA_RESERVE: i64 = crate::pal::ARENA_RESERVE_KIB_BY_DEFAULT as i64;
 const DEFAULT_ARENA_MAX_OBJECT_SIZE: i64 =
-    ((MI_SIZE_BITS * MI_ARENA_BCHUNK_BITS * MI_ARENA_SLICE_SIZE) / MI_KIB) as i64;
+    ((SIZE_BITS * ARENA_BCHUNK_BITS * ARENA_SLICE_SIZE) / KIB) as i64;
 const DEFAULT_DISALLOW_ARENA_ALLOC: i64 = 0;
 const DEFAULT_ALLOW_LARGE_OS_PAGES: i64 = 0;
-const DEFAULT_GUARDED_SAMPLE_RATE: i64 = if MI_GUARDED && !cfg!(debug_assertions) {
+const DEFAULT_GUARDED_SAMPLE_RATE: i64 = if GUARDED_MODE && !cfg!(debug_assertions) {
     4000
 } else {
     0
@@ -140,7 +140,7 @@ const OPTION_SPECS: [OptionSpec; OptionId::COUNT] = [
         "disallow_arena_alloc",
     ),
     OptionSpec::raw(OptionId::GuardedMin, 0, "guarded_min"),
-    OptionSpec::raw(OptionId::GuardedMax, MI_GIB as i64, "guarded_max"),
+    OptionSpec::raw(OptionId::GuardedMax, GIB as i64, "guarded_max"),
     OptionSpec::raw(OptionId::GuardedPrecise, 0, "guarded_precise"),
     OptionSpec::raw(
         OptionId::GuardedSampleRate,
@@ -258,7 +258,7 @@ fn build_mimalloc_env_name(buf: &mut [u8; 65], suffix: &[u8]) -> bool {
 
 #[inline]
 fn get_env_value_stack<'a>(suffix: &[u8], value_buf: &'a mut [u8; 65]) -> Option<&'a str> {
-    if !crate::pal::GETENV_DURING_PRELOAD && _mi_preloading() {
+    if !crate::pal::GETENV_DURING_PRELOAD && is_preloading() {
         return None;
     }
     let mut env_name = [0u8; 65];
@@ -321,9 +321,9 @@ fn parse_option_value(raw: &str, unit: OptionUnit) -> Option<i64> {
         };
         let scale = match rest.as_bytes().first().map(u8::to_ascii_uppercase) {
             Some(b'K') => Some(1),
-            Some(b'M') => Some(MI_KIB),
-            Some(b'G') => Some(MI_MIB),
-            Some(b'T') => Some(MI_GIB),
+            Some(b'M') => Some(KIB),
+            Some(b'G') => Some(MIB),
+            Some(b'T') => Some(GIB),
             _ => None,
         };
         if let Some(scale) = scale {
@@ -333,12 +333,12 @@ fn parse_option_value(raw: &str, unit: OptionUnit) -> Option<i64> {
                 None => overflow = true,
             }
         } else {
-            size = size.div_ceil(MI_KIB);
+            size = size.div_ceil(KIB);
         }
         if rest.eq_ignore_ascii_case("ib") || rest.eq_ignore_ascii_case("b") {
             rest = "";
         }
-        let max_kib = MI_MAX_ALLOC_SIZE / MI_KIB;
+        let max_kib = MAX_ALLOC_SIZE / KIB;
         if overflow || size > max_kib {
             size = max_kib;
         }
@@ -394,7 +394,7 @@ fn parse_option_from_env(spec: &OptionSpec) -> ParsedOptionEnv {
                 warning: Some(OptionEnvWarning::Invalid(spec.name)),
             }
         }
-    } else if !_mi_preloading() {
+    } else if !is_preloading() {
         ParsedOptionEnv {
             parsed: ParsedOptionValue::Defaulted,
             warning: None,
@@ -468,12 +468,12 @@ pub(crate) fn option_get(option: OptionId) -> i64 {
             if won && let Some(warning) = parsed.warning {
                 match warning {
                     OptionEnvWarning::Deprecated(legacy, name) => {
-                        _mi_warning_message_fmt(format_args!(
+                        warning_message(format_args!(
                             "environment option \"mimalloc_{legacy}\" is deprecated -- use \"mimalloc_{name}\" instead.\n"
                         ));
                     }
                     OptionEnvWarning::Invalid(name) => {
-                        _mi_warning_message_fmt(format_args!(
+                        warning_message(format_args!(
                             "environment option mimalloc_{name} has an invalid value.\n"
                         ));
                     }
@@ -493,9 +493,9 @@ pub(crate) fn option_get_size(option: OptionId) -> usize {
     let x = option_get(option);
     let mut size = if x < 0 { 0 } else { x as usize };
     if option_spec(option).uses_kib() {
-        match size.checked_mul(MI_KIB) {
-            Some(bytes) if bytes <= MI_MAX_ALLOC_SIZE => size = bytes,
-            _ => size = MI_MAX_ALLOC_SIZE,
+        match size.checked_mul(KIB) {
+            Some(bytes) if bytes <= MAX_ALLOC_SIZE => size = bytes,
+            _ => size = MAX_ALLOC_SIZE,
         }
     }
     size
@@ -532,7 +532,7 @@ mod tests {
 
     #[test]
     fn parse_kib_option_clamps_values_above_usize_max() {
-        let max_kib = (MI_MAX_ALLOC_SIZE / MI_KIB) as i64;
+        let max_kib = (MAX_ALLOC_SIZE / KIB) as i64;
         assert_eq!(
             parse_option_value("18446744073709551616", OptionUnit::KiB),
             Some(max_kib)
@@ -567,10 +567,10 @@ mod tests {
 
         option_value_store(OptionId::GuardedMin, 0);
         option_init_store(OptionId::GuardedMin, OptionInit::Uninit);
-        option_value_store(OptionId::GuardedMax, MI_GIB as i64);
+        option_value_store(OptionId::GuardedMax, GIB as i64);
         option_init_store(OptionId::GuardedMax, OptionInit::Uninit);
 
-        let two_gib = (2 * MI_GIB) as i64;
+        let two_gib = (2 * GIB) as i64;
         set_option_locked(OptionId::GuardedMin, two_gib, false);
         assert_eq!(option_value_load(OptionId::GuardedMax), two_gib);
         assert_eq!(
@@ -579,7 +579,7 @@ mod tests {
             "env clamping must not mark an uninitialized peer as initialized"
         );
 
-        let three_gib = (3 * MI_GIB) as i64;
+        let three_gib = (3 * GIB) as i64;
         set_option_locked(OptionId::GuardedMin, three_gib, true);
         assert_eq!(option_value_load(OptionId::GuardedMax), three_gib);
         assert_eq!(
@@ -595,7 +595,7 @@ mod tests {
 
     /// Property test: `parse_option_value` must never panic on arbitrary UTF-8 inputs
     /// (including multi-byte suffix characters and overflowing digits) and any accepted
-    /// `KiB` value must stay bounded by `MI_MAX_ALLOC_SIZE / MI_KIB`.
+    /// `KiB` value must stay bounded by `MAX_ALLOC_SIZE / KIB`.
     #[test]
     fn prop_parse_kib_option_never_panics_on_arbitrary_utf8_and_bounds() {
         use rand::rngs::StdRng;
@@ -631,7 +631,7 @@ mod tests {
         ];
         let iters = if cfg!(miri) { 48 } else { 512 };
         let mut rng = StdRng::seed_from_u64(0x0971_0001);
-        let max_kib = (MI_MAX_ALLOC_SIZE / MI_KIB) as i64;
+        let max_kib = (MAX_ALLOC_SIZE / KIB) as i64;
         for _ in 0..iters {
             let parts = rng.gen_range(0..=5usize);
             let mut s = std::string::String::new();

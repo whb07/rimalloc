@@ -4,43 +4,43 @@ use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use crate::allocator::arena::MI_ARENA_SLICE_SIZE;
-use crate::allocator::arena::{MI_ARENA_SLICE_SHIFT, mi_slice_count_of_size};
+use crate::allocator::arena::ARENA_SLICE_SIZE;
+use crate::allocator::arena::{ARENA_SLICE_SHIFT, slices_for_size};
 use crate::allocator::options::{
-    _mi_error_message_fmt, _mi_warning_message_fmt, OptionId, option_get_clamp, option_is_enabled,
+    OptionId, error_message, option_get_clamp, option_is_enabled, warning_message,
 };
-use crate::allocator::os::{_mi_os_alloc_aligned, _mi_os_free_ex, _mi_os_zalloc};
-use crate::allocator::os::{_mi_os_commit, _mi_os_virtual_address_bits};
-use crate::allocator::os::{_mi_os_free, _mi_os_has_overcommit};
-use crate::allocator::page::MI_LARGE_PAGE_SIZE;
-use crate::allocator::page::mi_page_slice_start;
-use crate::internal::_mi_align_up;
+use crate::allocator::os::{os_alloc_aligned, os_free_with_commit, os_zalloc};
+use crate::allocator::os::{os_commit, os_virtual_address_bits};
+use crate::allocator::os::{os_free, os_has_overcommit};
+use crate::allocator::page::LARGE_PAGE_SIZE;
+use crate::allocator::page::page_slice_start;
+use crate::internal::align_up;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::bitmap::BFIELD_BITS;
 use crate::types::PageMapSubIndex;
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 use crate::types::Subproc;
 use crate::types::ptr_is_aligned;
 use crate::types::{DiagnosticError, MemId, PageMapLocation, PagePtr, SliceCount};
-use crate::types::{MI_KIB, MI_MAX_VABITS};
-use crate::types::{MI_PAGE_ALIGN, Page};
+use crate::types::{KIB, MAX_VA_BITS};
+use crate::types::{PAGE_ALIGN, Page};
 
 /// # Safety
 ///
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
 #[inline(always)]
-pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<PagePtr> {
+pub(crate) unsafe fn lookup_registered_page(p: *const c_void) -> Option<PagePtr> {
     if p.is_null() {
         return None;
     }
     let location = PageMapLocation::from_ptr(p)?;
     let idx = location.index();
     let sub_idx = location.sub_index();
-    // Acquire on `PAGE_MAP_COMMIT` synchronizes with `_mi_page_map_init`'s
+    // Acquire on `PAGE_MAP_COMMIT` synchronizes with `page_map_init`'s
     // Release store after `PAGE_MAP`, `PAGE_MAP_COUNT`, and `sub0` have
     // all been initialized and frozen for the lifetime of the page map.
-    if !mi_page_map_commit_status(idx).is_committed() {
+    if !page_map_commit_status(idx).is_committed() {
         return None;
     }
     if idx.get() >= PAGE_MAP_COUNT.load(Ordering::Relaxed) {
@@ -51,22 +51,22 @@ pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<Pa
     if sub.is_null() {
         return None;
     }
-    PagePtr::new(unsafe { _mi_page_map_sub_load(sub, sub_idx) })
+    PagePtr::new(unsafe { page_map_load_slot(sub, sub_idx) })
 }
 
 /// # Safety
 ///
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
-pub(crate) unsafe fn mi_is_in_heap_region(p: *const c_void) -> bool {
-    unsafe { _mi_safe_ptr_page_registered(p) }.is_some()
+pub(crate) unsafe fn is_in_heap_region(p: *const c_void) -> bool {
+    unsafe { lookup_registered_page(p) }.is_some()
 }
 
-pub(crate) const MI_PAGE_MAP_SUB_SHIFT: usize = 13;
-pub(crate) const MI_PAGE_MAP_SUB_COUNT: usize = 1usize << MI_PAGE_MAP_SUB_SHIFT;
-pub(crate) const MI_PAGE_MAP_SHIFT: usize =
-    MI_MAX_VABITS - MI_PAGE_MAP_SUB_SHIFT - crate::allocator::arena::MI_ARENA_SLICE_SHIFT;
-pub(crate) const MI_PAGE_MAP_COUNT: usize = 1usize << MI_PAGE_MAP_SHIFT;
+pub(crate) const PAGE_MAP_SUB_SHIFT: usize = 13;
+pub(crate) const PAGE_MAP_SUB_COUNT: usize = 1usize << PAGE_MAP_SUB_SHIFT;
+pub(crate) const PAGE_MAP_SHIFT: usize =
+    MAX_VA_BITS - PAGE_MAP_SUB_SHIFT - crate::allocator::arena::ARENA_SLICE_SHIFT;
+pub(crate) const PAGE_MAP_MAX_COUNT: usize = 1usize << PAGE_MAP_SHIFT;
 
 pub(crate) type SubmapSlot = AtomicPtr<Page>;
 pub(crate) type Submap = *mut SubmapSlot;
@@ -75,14 +75,14 @@ pub(crate) type TopSlot = AtomicPtr<SubmapSlot>;
 /// # Safety
 /// The page map must be initialized and remain live for the returned load.
 #[inline]
-pub(crate) unsafe fn _mi_page_map_at(idx: crate::types::PageMapIndex) -> Submap {
-    unsafe { (*_mi_page_map_base().add(idx.get())).load(Ordering::Acquire) }
+pub(crate) unsafe fn page_map_submap_at(idx: crate::types::PageMapIndex) -> Submap {
+    unsafe { (*page_map_base().add(idx.get())).load(Ordering::Acquire) }
 }
 
 /// # Safety
 /// `sub` must be a non-null published submap whose slot at `sub_idx` is live.
 #[inline(always)]
-pub(crate) unsafe fn _mi_page_map_sub_load(
+pub(crate) unsafe fn page_map_load_slot(
     sub: Submap,
     sub_idx: crate::types::PageMapSubIndex,
 ) -> *mut Page {
@@ -95,15 +95,15 @@ pub(crate) unsafe fn _mi_page_map_sub_load(
 /// (`PAGE_MAP`, top-level submap slot, and submap entry) already happen-before
 /// this lookup via allocation and program hand-off.
 #[inline(always)]
-pub(crate) unsafe fn _mi_unchecked_ptr_page(p: *const c_void) -> *mut Page {
+pub(crate) unsafe fn lookup_page_unchecked(p: *const c_void) -> *mut Page {
     unsafe {
         let location = PageMapLocation::from_ptr(p).unwrap_unchecked();
         // SAFETY: valid-pointer lookups are already ordered after
-        // `_mi_page_map_init`, `mi_page_map_ensure_submap_at`, and
-        // `_mi_page_map_register` via allocation + hand-off (`free_resolves` /
+        // `page_map_init`, `page_map_ensure_submap_at`, and
+        // `page_map_register` via allocation + hand-off (`free_resolves` /
         // `userView` in the Lean model), and none of the three slots is
         // mutated again until after `p` is freed. Arbitrary-pointer callers
-        // without hand-off must use `_mi_safe_ptr_page_registered` (`Acquire`).
+        // without hand-off must use `lookup_registered_page` (`Acquire`).
         let base = PAGE_MAP.load(Ordering::Relaxed);
         let sub = (*base.add(location.index().get())).load(Ordering::Relaxed);
         (*sub.add(location.sub_index().get())).load(Ordering::Relaxed)
@@ -114,8 +114,8 @@ pub(crate) unsafe fn _mi_unchecked_ptr_page(p: *const c_void) -> *mut Page {
 /// `p` may be null or arbitrary. Concurrent unsafe page-map destruction must be
 /// excluded while this lookup runs.
 #[inline]
-pub(crate) unsafe fn _mi_checked_ptr_page(p: *const c_void) -> *mut Page {
-    unsafe { _mi_safe_ptr_page_registered(p) }
+pub(crate) unsafe fn lookup_page_checked(p: *const c_void) -> *mut Page {
+    unsafe { lookup_registered_page(p) }
         .map(PagePtr::as_ptr)
         .unwrap_or(ptr::null_mut())
 }
@@ -123,25 +123,25 @@ pub(crate) unsafe fn _mi_checked_ptr_page(p: *const c_void) -> *mut Page {
 /// # Safety
 /// `p` must be null or a pointer allocated by this allocator.
 #[inline]
-pub(crate) unsafe fn _mi_ptr_page(p: *const c_void) -> *mut Page {
+pub(crate) unsafe fn lookup_page(p: *const c_void) -> *mut Page {
     unsafe {
-        crate::internal::mi_assert_internal!(p.is_null() || mi_is_in_heap_region(p));
-        if crate::internal::MI_DEBUG
-            || crate::internal::MI_SECURE
+        crate::internal::alloc_debug_assert!(p.is_null() || is_in_heap_region(p));
+        if crate::internal::DEBUG_MODE
+            || crate::internal::SECURE_MODE
             || crate::pal::HAS_FOREIGN_POINTERS
         {
-            _mi_checked_ptr_page(p)
+            lookup_page_checked(p)
         } else {
-            _mi_unchecked_ptr_page(p)
+            lookup_page_unchecked(p)
         }
     }
 }
 
-pub const MI_PAGE_MAP_SUB_SIZE: usize = MI_PAGE_MAP_SUB_COUNT * core::mem::size_of::<*mut Page>();
-const MI_PAGE_MAP_ENTRIES_PER_CBIT: usize = if MI_PAGE_MAP_COUNT < BFIELD_BITS {
+pub const PAGE_MAP_SUB_SIZE: usize = PAGE_MAP_SUB_COUNT * core::mem::size_of::<*mut Page>();
+const PAGE_MAP_ENTRIES_PER_CBIT: usize = if PAGE_MAP_MAX_COUNT < BFIELD_BITS {
     1
 } else {
-    MI_PAGE_MAP_COUNT / BFIELD_BITS
+    PAGE_MAP_MAX_COUNT / BFIELD_BITS
 };
 
 /// Non-owning witness for a published submap allocation. This type does not
@@ -152,7 +152,7 @@ struct PublishedSubmap(NonNull<SubmapSlot>);
 impl PublishedSubmap {
     /// # Safety
     ///
-    /// If `submap` is non-null, it must address all `MI_PAGE_MAP_SUB_COUNT`
+    /// If `submap` is non-null, it must address all `PAGE_MAP_SUB_COUNT`
     /// slots and remain allocated while the returned value is used. Concurrent
     /// page-map teardown must be excluded. A null pointer is accepted and
     /// returns `None` without being dereferenced.
@@ -164,14 +164,14 @@ impl PublishedSubmap {
     #[inline(always)]
     fn slot_ptr(&self, index: PageMapSubIndex) -> NonNull<SubmapSlot> {
         // SAFETY: construction proves the full submap allocation is live and
-        // the typed index is strictly below `MI_PAGE_MAP_SUB_COUNT`.
+        // the typed index is strictly below `PAGE_MAP_SUB_COUNT`.
         unsafe { NonNull::new_unchecked(self.0.as_ptr().add(index.get())) }
     }
 
     #[inline(always)]
     unsafe fn store_release(&self, index: PageMapSubIndex, page: *mut Page) {
         // SAFETY: submap slots are read concurrently without a lock by
-        // `_mi_safe_ptr_page_registered` and `_mi_checked_ptr_page`.
+        // `lookup_registered_page` and `lookup_page_checked`.
         unsafe { (*self.slot_ptr(index).as_ptr()).store(page, Ordering::Release) };
     }
 }
@@ -186,8 +186,8 @@ struct PageMapCommitStatus {
 impl PageMapCommitStatus {
     #[inline(always)]
     fn from_index_and_word(idx: crate::types::PageMapIndex, commit: usize) -> Self {
-        let bit_index = idx.get() / MI_PAGE_MAP_ENTRIES_PER_CBIT;
-        crate::internal::mi_assert_internal!(bit_index < BFIELD_BITS);
+        let bit_index = idx.get() / PAGE_MAP_ENTRIES_PER_CBIT;
+        crate::internal::alloc_debug_assert!(bit_index < BFIELD_BITS);
         Self {
             bit_index,
             committed: (commit & (1usize << bit_index)) != 0,
@@ -206,7 +206,7 @@ impl PageMapCommitStatus {
 
     #[inline(always)]
     fn byte_offset(self) -> usize {
-        self.bit_index * MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>()
+        self.bit_index * PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>()
     }
 }
 
@@ -240,7 +240,7 @@ pub(crate) static PAGE_MAP: AtomicPtr<TopSlot> = AtomicPtr::new(ptr::null_mut())
 /// The page map must be initialized before callers dereference the returned
 /// base pointer. Concurrent teardown must be excluded by allocator lifecycle.
 #[inline(always)]
-pub(crate) unsafe fn _mi_page_map_base() -> *mut TopSlot {
+pub(crate) unsafe fn page_map_base() -> *mut TopSlot {
     PAGE_MAP.load(Ordering::Acquire)
 }
 
@@ -259,8 +259,8 @@ static PAGE_MAP_META: AllocMutex<PageMapMeta> = AllocMutex::new(PageMapMeta {
 static PAGE_MAP_COMMIT: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
-fn mi_page_map_cannot_commit() {
-    _mi_warning_message_fmt(format_args!(
+fn report_page_map_commit_failure() {
+    warning_message(format_args!(
         "unable to commit the allocation page-map on-demand\n"
     ));
 }
@@ -276,24 +276,24 @@ type PageMapGetIndex = (
 /// backing remain readable and stable through coordinate derivation. Its area and slice start must
 /// belong to the same allocation with the area start no earlier than the slice start. Concurrent
 /// page-map teardown, page metadata relink, or backing release must be excluded.
-unsafe fn mi_page_map_get_idx(page: PagePtr) -> Option<PageMapGetIndex> {
+unsafe fn page_map_slice_range(page: PagePtr) -> Option<PageMapGetIndex> {
     // SAFETY: `PagePtr` proves live initialized page metadata for the
     // registered block-area range.
     let area = unsafe { page.area()? };
     let page_start = area.start();
     let mut page_size = area.byte_len();
-    if page_size > MI_LARGE_PAGE_SIZE {
-        page_size = MI_LARGE_PAGE_SIZE - MI_ARENA_SLICE_SIZE;
+    if page_size > LARGE_PAGE_SIZE {
+        page_size = LARGE_PAGE_SIZE - ARENA_SLICE_SIZE;
     }
-    let first_slice_offset = page_start.as_ptr().addr() % MI_ARENA_SLICE_SIZE;
+    let first_slice_offset = page_start.as_ptr().addr() % ARENA_SLICE_SIZE;
     let covered = first_slice_offset.checked_add(page_size)?;
-    let slice_count = SliceCount::from_usize(mi_slice_count_of_size(covered))?;
+    let slice_count = SliceCount::from_usize(slices_for_size(covered))?;
     let location = PageMapLocation::from_ptr(page_start.as_ptr().cast::<c_void>())?;
     Some((location.index(), location.sub_index(), slice_count))
 }
 
 #[inline]
-fn mi_page_map_commit_status(idx: crate::types::PageMapIndex) -> PageMapCommitStatus {
+fn page_map_commit_status(idx: crate::types::PageMapIndex) -> PageMapCommitStatus {
     let commit = PAGE_MAP_COMMIT.load(Ordering::Acquire);
     PageMapCommitStatus::from_index_and_word(idx, commit)
 }
@@ -302,26 +302,26 @@ fn mi_page_map_commit_status(idx: crate::types::PageMapIndex) -> PageMapCommitSt
 /// The process-global page map must be initialized and remain live. `idx` must
 /// be below the active runtime page-map count. Concurrent unsafe destruction
 /// must be excluded while the returned slot snapshot is used.
-unsafe fn mi_page_map_ensure_committed(
+unsafe fn page_map_ensure_committed(
     idx: crate::types::PageMapIndex,
 ) -> Option<CommittedSubmapSlot> {
-    let commit = mi_page_map_commit_status(idx);
+    let commit = page_map_commit_status(idx);
     if !commit.is_committed() {
         let _guard = PAGE_MAP_META.lock();
-        let commit = mi_page_map_commit_status(idx);
+        let commit = page_map_commit_status(idx);
         if !commit.is_committed() {
             let base = PAGE_MAP.load(Ordering::Acquire);
             let start = unsafe { base.cast::<u8>().add(commit.byte_offset()) };
             if unsafe {
-                _mi_os_commit(
+                os_commit(
                     start.cast::<c_void>(),
-                    MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>(),
+                    PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>(),
                 )
             }
             .is_err()
             {
                 drop(_guard);
-                mi_page_map_cannot_commit();
+                report_page_map_commit_failure();
                 return None;
             }
             PAGE_MAP_COMMIT.fetch_or(commit.mask(), Ordering::AcqRel);
@@ -330,29 +330,29 @@ unsafe fn mi_page_map_ensure_committed(
     // SAFETY: the committed slot load through the audited accessor is null or
     // a published full-size submap, and the caller excludes concurrent
     // lifecycle teardown.
-    Some(unsafe { CommittedSubmapSlot::from_raw(_mi_page_map_at(idx)) })
+    Some(unsafe { CommittedSubmapSlot::from_raw(page_map_submap_at(idx)) })
 }
 
 /// The number of address bits the page map covers.
-fn mi_page_map_vbits() -> usize {
+fn page_map_address_bits() -> usize {
     // A platform with an address base fixes the mapped span itself.
     let mut vbits = if crate::pal::HAS_ADDRESS_BASE {
         0
     } else {
-        option_get_clamp(OptionId::MaxVaBits, 0, MI_MAX_VABITS as i64) as usize
+        option_get_clamp(OptionId::MaxVaBits, 0, MAX_VA_BITS as i64) as usize
     };
     if vbits == 0 {
-        vbits = _mi_os_virtual_address_bits().min(MI_MAX_VABITS);
+        vbits = os_virtual_address_bits().min(MAX_VA_BITS);
     }
-    vbits.max(MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT)
+    vbits.max(PAGE_MAP_SUB_SHIFT + ARENA_SLICE_SHIFT)
 }
 
 /// The size of the page map's top level for `vbits` address bits.
-fn mi_page_map_top_size(vbits: usize) -> usize {
-    let count = 1usize << (vbits - MI_PAGE_MAP_SUB_SHIFT - MI_ARENA_SLICE_SHIFT);
-    _mi_align_up(
+fn page_map_top_level_size(vbits: usize) -> usize {
+    let count = 1usize << (vbits - PAGE_MAP_SUB_SHIFT - ARENA_SLICE_SHIFT);
+    align_up(
         count * core::mem::size_of::<Submap>(),
-        crate::allocator::os::_mi_os_page_size_typed().get(),
+        crate::allocator::os::os_page_size_typed().get(),
     )
 }
 
@@ -363,27 +363,27 @@ fn mi_page_map_top_size(vbits: usize) -> usize {
 /// # Safety
 ///
 /// The platform's memory configuration must be initialized.
-#[cfg(mi_pal = "hooks")]
-pub(crate) fn _mi_page_map_reserve_bound(len: usize) -> usize {
-    let os_page_size = crate::allocator::os::_mi_os_page_size_typed().get();
+#[cfg(rimalloc_pal = "hooks")]
+pub(crate) fn page_map_reserve_bound(len: usize) -> usize {
+    let os_page_size = crate::allocator::os::os_page_size_typed().get();
     // Each request is rounded as the platform layer rounds it, and may start
     // on the next page boundary.
     let request = |size: usize| {
-        _mi_align_up(
-            crate::allocator::os::_mi_os_good_alloc_size(size),
+        align_up(
+            crate::allocator::os::os_round_up_alloc_size(size),
             os_page_size,
         )
     };
     let top = if PAGE_MAP.load(Ordering::Acquire).is_null() {
-        request(mi_page_map_top_size(mi_page_map_vbits()) + MI_PAGE_MAP_SUB_SIZE)
+        request(page_map_top_level_size(page_map_address_bits()) + PAGE_MAP_SUB_SIZE)
     } else {
         0
     };
     // A range that is not aligned to an entry's span touches one entry more.
-    let entries = (len.saturating_sub(1) >> (MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT)) + 2;
+    let entries = (len.saturating_sub(1) >> (PAGE_MAP_SUB_SHIFT + ARENA_SLICE_SHIFT)) + 2;
     os_page_size
         .saturating_add(top)
-        .saturating_add(entries.saturating_mul(request(MI_PAGE_MAP_SUB_SIZE)))
+        .saturating_add(entries.saturating_mul(request(PAGE_MAP_SUB_SIZE)))
 }
 
 /// # Safety
@@ -391,7 +391,7 @@ pub(crate) fn _mi_page_map_reserve_bound(len: usize) -> usize {
 /// Must be called during allocator initialization before concurrent page-map
 /// use starts.
 #[inline(never)]
-pub(crate) unsafe fn _mi_page_map_init() -> bool {
+pub(crate) unsafe fn page_map_init() -> bool {
     // Serialize one-time initialization (including lazy retries after a
     // transient init failure) so writers never race on `PAGE_MAP_COUNT`,
     // `PAGE_MAP`, or `PAGE_MAP_COMMIT`.
@@ -400,24 +400,24 @@ pub(crate) unsafe fn _mi_page_map_init() -> bool {
         return true;
     }
 
-    let vbits = mi_page_map_vbits();
-    let count = 1usize << (vbits - MI_PAGE_MAP_SUB_SHIFT - MI_ARENA_SLICE_SHIFT);
-    crate::internal::mi_assert!(count <= MI_PAGE_MAP_COUNT);
+    let vbits = page_map_address_bits();
+    let count = 1usize << (vbits - PAGE_MAP_SUB_SHIFT - ARENA_SLICE_SHIFT);
+    crate::internal::alloc_debug_assert!(count <= PAGE_MAP_MAX_COUNT);
 
-    let page_map_size = mi_page_map_top_size(vbits);
-    let submap_size = MI_PAGE_MAP_SUB_SIZE;
+    let page_map_size = page_map_top_level_size(vbits);
+    let submap_size = PAGE_MAP_SUB_SIZE;
     let reserve_size = page_map_size + submap_size;
-    let commit = page_map_size <= 64 * MI_KIB
+    let commit = page_map_size <= 64 * KIB
         || option_is_enabled(OptionId::PageMapCommit)
-        || _mi_os_has_overcommit();
+        || os_has_overcommit();
 
-    let Some(alloc) = (unsafe { _mi_os_alloc_aligned(reserve_size, 1, commit, true) }) else {
+    let Some(alloc) = (unsafe { os_alloc_aligned(reserve_size, 1, commit, true) }) else {
         drop(meta);
-        _mi_error_message_fmt(
+        error_message(
             DiagnosticError::OutOfMemory,
             format_args!(
                 "unable to reserve virtual memory for the page map ({} KiB)\n",
-                page_map_size / MI_KIB
+                page_map_size / KIB
             ),
         );
         return false;
@@ -436,10 +436,10 @@ pub(crate) unsafe fn _mi_page_map_init() -> bool {
 
     let sub0 = unsafe { base.cast::<u8>().add(page_map_size) }.cast::<SubmapSlot>();
     if !memid.initially_committed()
-        && unsafe { _mi_os_commit(sub0.cast::<c_void>(), submap_size) }.is_err()
+        && unsafe { os_commit(sub0.cast::<c_void>(), submap_size) }.is_err()
     {
         unsafe {
-            _mi_os_free_ex(
+            os_free_with_commit(
                 base.cast::<c_void>(),
                 reserve_size,
                 false,
@@ -448,7 +448,7 @@ pub(crate) unsafe fn _mi_page_map_init() -> bool {
             )
         };
         drop(meta);
-        mi_page_map_cannot_commit();
+        report_page_map_commit_failure();
         return false;
     }
     if !memid.initially_zero() {
@@ -461,19 +461,19 @@ pub(crate) unsafe fn _mi_page_map_init() -> bool {
         usize::MAX
     } else {
         if unsafe {
-            _mi_os_commit(
+            os_commit(
                 base.cast::<c_void>(),
-                MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>(),
+                PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>(),
             )
         }
         .is_err()
         {
             unsafe {
-                let subproc = crate::allocator::init::_mi_subproc();
+                let subproc = crate::allocator::init::current_subproc();
                 if !subproc.is_null() {
                     (*subproc).stats.committed.decrease(submap_size);
                 }
-                _mi_os_free_ex(
+                os_free_with_commit(
                     base.cast::<c_void>(),
                     reserve_size,
                     false,
@@ -482,7 +482,7 @@ pub(crate) unsafe fn _mi_page_map_init() -> bool {
                 );
             }
             drop(meta);
-            mi_page_map_cannot_commit();
+            report_page_map_commit_failure();
             return false;
         }
         zero_commit.mask()
@@ -497,8 +497,8 @@ pub(crate) unsafe fn _mi_page_map_init() -> bool {
     PAGE_MAP_COMMIT.store(initial_commit_mask, Ordering::Release);
     drop(meta);
 
-    crate::internal::mi_assert_internal!(
-        unsafe { crate::allocator::page_map::_mi_ptr_page(ptr::null()) }.is_null()
+    crate::internal::alloc_debug_assert!(
+        unsafe { crate::allocator::page_map::lookup_page(ptr::null()) }.is_null()
     );
     true
 }
@@ -512,12 +512,12 @@ pub(crate) unsafe fn _mi_page_map_init() -> bool {
 ///
 /// The process must be initialized, the page map not concurrently destroyed,
 /// and no other thread creating it.
-#[cfg(mi_pal = "hooks")]
-pub(crate) unsafe fn _mi_page_map_ensure_range(start: *const c_void, len: usize) -> bool {
+#[cfg(rimalloc_pal = "hooks")]
+pub(crate) unsafe fn page_map_ensure_range(start: *const c_void, len: usize) -> bool {
     if len == 0 {
         return true;
     }
-    if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { _mi_page_map_init() } {
+    if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { page_map_init() } {
         return false;
     }
     let (Some(first), Some(last)) = (
@@ -533,7 +533,7 @@ pub(crate) unsafe fn _mi_page_map_ensure_range(start: *const c_void, len: usize)
         let Some(idx) = crate::types::PageMapIndex::new(idx) else {
             return false;
         };
-        if unsafe { mi_page_map_ensure_submap_at(idx) }.is_none() {
+        if unsafe { page_map_ensure_submap_at(idx) }.is_none() {
             return false;
         }
     }
@@ -544,12 +544,12 @@ pub(crate) unsafe fn _mi_page_map_ensure_range(start: *const c_void, len: usize)
 ///
 /// `subproc` must point to the live sub-process owning the page-map memory.
 /// No concurrent page-map users may remain.
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[inline(never)]
-pub(crate) unsafe fn _mi_page_map_unsafe_destroy(subproc: *mut Subproc) {
+pub(crate) unsafe fn page_map_destroy(subproc: *mut Subproc) {
     let base = PAGE_MAP.load(Ordering::Acquire);
-    crate::internal::mi_assert_internal!(!subproc.is_null());
-    crate::internal::mi_assert_internal!(!base.is_null());
+    crate::internal::alloc_debug_assert!(!subproc.is_null());
+    crate::internal::alloc_debug_assert!(!base.is_null());
     if base.is_null() {
         return;
     }
@@ -558,23 +558,23 @@ pub(crate) unsafe fn _mi_page_map_unsafe_destroy(subproc: *mut Subproc) {
     let count = PAGE_MAP_COUNT.load(Ordering::Acquire);
     for idx in 1..count {
         let Some(map_idx) = crate::types::PageMapIndex::new(idx) else {
-            crate::internal::mi_assert_internal!(false);
+            crate::internal::alloc_debug_assert!(false);
             continue;
         };
-        if mi_page_map_commit_status(map_idx).is_committed() {
-            let sub = unsafe { _mi_page_map_at(map_idx) };
+        if page_map_commit_status(map_idx).is_committed() {
+            let sub = unsafe { page_map_submap_at(map_idx) };
             if !sub.is_null() {
                 let memid = MemId::os(
                     crate::types::OsMemPtr::new(sub.cast::<c_void>()),
-                    crate::types::ReservedBytes::new(MI_PAGE_MAP_SUB_SIZE),
+                    crate::types::ReservedBytes::new(PAGE_MAP_SUB_SIZE),
                     crate::types::InitiallyCommitted(true),
                     crate::types::InitiallyZero(false),
                     crate::types::Pinned(false),
                 );
                 unsafe {
-                    _mi_os_free_ex(
+                    os_free_with_commit(
                         sub.cast::<c_void>(),
-                        MI_PAGE_MAP_SUB_SIZE,
+                        PAGE_MAP_SUB_SIZE,
                         true,
                         memid,
                         subproc,
@@ -587,10 +587,10 @@ pub(crate) unsafe fn _mi_page_map_unsafe_destroy(subproc: *mut Subproc) {
     let memid = meta.memid;
     let size = match memid {
         MemId::Os { size, .. } => size.get(),
-        #[cfg(any(test, mi_pal = "hooks"))]
+        #[cfg(any(test, rimalloc_pal = "hooks"))]
         MemId::External { size, .. } => size.get(),
         _ => {
-            crate::internal::mi_assert_internal!(false);
+            crate::internal::alloc_debug_assert!(false);
             0
         }
     };
@@ -601,19 +601,19 @@ pub(crate) unsafe fn _mi_page_map_unsafe_destroy(subproc: *mut Subproc) {
     drop(meta);
     if memid.initially_committed() {
         unsafe {
-            _mi_os_free_ex(base.cast::<c_void>(), size, true, memid, subproc);
+            os_free_with_commit(base.cast::<c_void>(), size, true, memid, subproc);
         }
     } else {
-        let chunk_bytes = MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>();
+        let chunk_bytes = PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>();
         let top_committed = (commit_mask.count_ones() as usize)
             .saturating_mul(chunk_bytes)
-            .min(size.saturating_sub(MI_PAGE_MAP_SUB_SIZE));
+            .min(size.saturating_sub(PAGE_MAP_SUB_SIZE));
         unsafe {
             (*subproc)
                 .stats
                 .committed
-                .decrease(MI_PAGE_MAP_SUB_SIZE + top_committed);
-            _mi_os_free_ex(base.cast::<c_void>(), size, false, memid, subproc);
+                .decrease(PAGE_MAP_SUB_SIZE + top_committed);
+            os_free_with_commit(base.cast::<c_void>(), size, false, memid, subproc);
         }
     }
 }
@@ -623,8 +623,8 @@ pub(crate) unsafe fn _mi_page_map_unsafe_destroy(subproc: *mut Subproc) {
 /// The process-global page map and growth lock must be initialized and remain
 /// live. Concurrent unsafe page-map destruction must be excluded, and the
 /// returned witness must not outlive its backing page-map allocation.
-unsafe fn mi_page_map_ensure_submap_at(idx: crate::types::PageMapIndex) -> Option<PublishedSubmap> {
-    let committed = unsafe { mi_page_map_ensure_committed(idx) }?;
+unsafe fn page_map_ensure_submap_at(idx: crate::types::PageMapIndex) -> Option<PublishedSubmap> {
+    let committed = unsafe { page_map_ensure_committed(idx) }?;
     if let CommittedSubmapSlot::Published(submap) = committed {
         return Some(submap);
     }
@@ -635,9 +635,9 @@ unsafe fn mi_page_map_ensure_submap_at(idx: crate::types::PageMapIndex) -> Optio
         let slot = unsafe { &*base.add(idx.get()) };
         let mut loaded = slot.load(Ordering::Acquire);
         if loaded.is_null() {
-            match unsafe { _mi_os_zalloc(MI_PAGE_MAP_SUB_SIZE) } {
+            match unsafe { os_zalloc(PAGE_MAP_SUB_SIZE) } {
                 None => {
-                    _mi_warning_message_fmt(format_args!(
+                    warning_message(format_args!(
                         "internal error: unable to extend the page map\n"
                     ));
                 }
@@ -651,9 +651,7 @@ unsafe fn mi_page_map_ensure_submap_at(idx: crate::types::PageMapIndex) -> Optio
                     ) {
                         Ok(_) => loaded = new_sub,
                         Err(existing) => {
-                            unsafe {
-                                _mi_os_free(alloc.ptr.as_ptr(), MI_PAGE_MAP_SUB_SIZE, alloc.memid)
-                            };
+                            unsafe { os_free(alloc.ptr.as_ptr(), PAGE_MAP_SUB_SIZE, alloc.memid) };
                             loaded = existing;
                         }
                     }
@@ -670,7 +668,7 @@ unsafe fn mi_page_map_ensure_submap_at(idx: crate::types::PageMapIndex) -> Optio
     unsafe { PublishedSubmap::from_raw(sub) }
 }
 
-unsafe fn mi_page_map_write_range_prim(
+unsafe fn page_map_write_range(
     page: *mut Page,
     mut idx: crate::types::PageMapIndex,
     mut sub_idx: crate::types::PageMapSubIndex,
@@ -679,16 +677,16 @@ unsafe fn mi_page_map_write_range_prim(
     let mut slice_count = slice_count.get() as usize;
     while slice_count > 0 {
         if idx.get() >= PAGE_MAP_COUNT.load(Ordering::Acquire) {
-            crate::internal::mi_assert_internal!(false);
+            crate::internal::alloc_debug_assert!(false);
             return false;
         }
         let mut map_sub_idx = sub_idx;
         // SAFETY: typed top-level index bounds submap commit/allocation before
         // publishing or clearing entries, with lifecycle teardown excluded by the caller.
-        let Some(sub) = (unsafe { mi_page_map_ensure_submap_at(idx) }) else {
+        let Some(sub) = (unsafe { page_map_ensure_submap_at(idx) }) else {
             return false;
         };
-        while slice_count > 0 && map_sub_idx.get() < MI_PAGE_MAP_SUB_COUNT {
+        while slice_count > 0 && map_sub_idx.get() < PAGE_MAP_SUB_COUNT {
             unsafe { sub.store_release(map_sub_idx, page) };
             slice_count -= 1;
             map_sub_idx = match crate::types::PageMapSubIndex::new(map_sub_idx.get() + 1) {
@@ -698,7 +696,7 @@ unsafe fn mi_page_map_write_range_prim(
         }
         if slice_count > 0 {
             let Some(next_idx) = crate::types::PageMapIndex::new(idx.get() + 1) else {
-                crate::internal::mi_assert_internal!(false);
+                crate::internal::alloc_debug_assert!(false);
                 return false;
             };
             idx = next_idx;
@@ -713,26 +711,26 @@ unsafe fn mi_page_map_write_range_prim(
 /// `page` must point to a live page whose page area and slice metadata are
 /// initialized and stable for registration.
 #[inline(never)]
-pub(crate) unsafe fn _mi_page_map_register(page: *mut Page) -> bool {
-    crate::internal::mi_assert_internal!(!page.is_null());
+pub(crate) unsafe fn page_map_register(page: *mut Page) -> bool {
+    crate::internal::alloc_debug_assert!(!page.is_null());
     let Some(page) = PagePtr::new(page) else {
-        crate::internal::mi_assert_internal!(false);
+        crate::internal::alloc_debug_assert!(false);
         return false;
     };
     let page_raw = page.as_ptr();
-    crate::internal::mi_assert_internal!(unsafe {
-        ptr_is_aligned(mi_page_slice_start(page_raw), MI_PAGE_ALIGN)
+    crate::internal::alloc_debug_assert!(unsafe {
+        ptr_is_aligned(page_slice_start(page_raw), PAGE_ALIGN)
     });
-    if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { _mi_page_map_init() } {
+    if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { page_map_init() } {
         return false;
     }
-    crate::internal::mi_assert!(!PAGE_MAP.load(Ordering::Acquire).is_null());
-    let Some((idx, sub_idx, slice_count)) = (unsafe { mi_page_map_get_idx(page) }) else {
-        crate::internal::mi_assert_internal!(false);
+    crate::internal::alloc_debug_assert!(!PAGE_MAP.load(Ordering::Acquire).is_null());
+    let Some((idx, sub_idx, slice_count)) = (unsafe { page_map_slice_range(page) }) else {
+        crate::internal::alloc_debug_assert!(false);
         return false;
     };
-    if !unsafe { mi_page_map_write_range_prim(page_raw, idx, sub_idx, slice_count) } {
-        unsafe { mi_page_map_write_range_prim(ptr::null_mut(), idx, sub_idx, slice_count) };
+    if !unsafe { page_map_write_range(page_raw, idx, sub_idx, slice_count) } {
+        unsafe { page_map_write_range(ptr::null_mut(), idx, sub_idx, slice_count) };
         return false;
     }
     true
@@ -743,25 +741,25 @@ pub(crate) unsafe fn _mi_page_map_register(page: *mut Page) -> bool {
 /// `page` must point to a previously registered live page whose slice metadata
 /// remains valid for unregistering.
 #[inline(never)]
-pub(crate) unsafe fn _mi_page_map_unregister(page: *mut Page) {
+pub(crate) unsafe fn page_map_unregister(page: *mut Page) {
     let Some(page) = PagePtr::new(page) else {
-        crate::internal::mi_assert_internal!(false);
+        crate::internal::alloc_debug_assert!(false);
         return;
     };
     let base = PAGE_MAP.load(Ordering::Acquire);
-    crate::internal::mi_assert_internal!(!base.is_null());
+    crate::internal::alloc_debug_assert!(!base.is_null());
     let page_raw = page.as_ptr();
-    crate::internal::mi_assert_internal!(unsafe {
-        ptr_is_aligned(mi_page_slice_start(page_raw), MI_PAGE_ALIGN)
+    crate::internal::alloc_debug_assert!(unsafe {
+        ptr_is_aligned(page_slice_start(page_raw), PAGE_ALIGN)
     });
     if base.is_null() {
         return;
     }
-    let Some((idx, sub_idx, slice_count)) = (unsafe { mi_page_map_get_idx(page) }) else {
-        crate::internal::mi_assert_internal!(false);
+    let Some((idx, sub_idx, slice_count)) = (unsafe { page_map_slice_range(page) }) else {
+        crate::internal::alloc_debug_assert!(false);
         return;
     };
-    unsafe { mi_page_map_write_range_prim(ptr::null_mut(), idx, sub_idx, slice_count) };
+    unsafe { page_map_write_range(ptr::null_mut(), idx, sub_idx, slice_count) };
 }
 
 /// A count that grows by exactly the bytes the page map commits as it covers
@@ -770,7 +768,7 @@ pub(crate) unsafe fn _mi_page_map_unregister(page: *mut Page) {
 /// bytes before and after an allocation subtracts this growth.
 #[cfg(all(test, feature = "std", not(miri)))]
 pub(crate) fn page_map_committed_bytes() -> usize {
-    let chunk_bytes = MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>();
+    let chunk_bytes = PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<Submap>();
     let mut bytes = PAGE_MAP_COMMIT.load(Ordering::Acquire).count_ones() as usize * chunk_bytes;
     for index in 0..PAGE_MAP_COUNT.load(Ordering::Acquire) {
         let Some(idx) = crate::types::PageMapIndex::new(index) else {
@@ -778,10 +776,10 @@ pub(crate) fn page_map_committed_bytes() -> usize {
         };
         // SAFETY: a committed top-level entry below the runtime count is
         // readable; the process-lifetime page map is never torn down here.
-        if mi_page_map_commit_status(idx).is_committed()
-            && !unsafe { _mi_page_map_at(idx) }.is_null()
+        if page_map_commit_status(idx).is_committed()
+            && !unsafe { page_map_submap_at(idx) }.is_null()
         {
-            bytes += MI_PAGE_MAP_SUB_SIZE;
+            bytes += PAGE_MAP_SUB_SIZE;
         }
     }
     bytes
@@ -803,7 +801,7 @@ mod tests {
         assert_eq!(status.mask(), 1);
         assert_eq!(status.byte_offset(), 0);
 
-        let last_in_first_chunk = (MI_PAGE_MAP_ENTRIES_PER_CBIT - 1).min(MI_PAGE_MAP_COUNT - 1);
+        let last_in_first_chunk = (PAGE_MAP_ENTRIES_PER_CBIT - 1).min(PAGE_MAP_MAX_COUNT - 1);
         let status = PageMapCommitStatus::from_index_and_word(
             PageMapIndex::new(last_in_first_chunk)
                 .expect("last index in the first commit chunk is valid"),
@@ -812,9 +810,9 @@ mod tests {
         assert!(status.is_committed());
         assert_eq!(status.mask(), 1);
 
-        if MI_PAGE_MAP_COUNT > MI_PAGE_MAP_ENTRIES_PER_CBIT {
+        if PAGE_MAP_MAX_COUNT > PAGE_MAP_ENTRIES_PER_CBIT {
             let rollover = PageMapCommitStatus::from_index_and_word(
-                PageMapIndex::new(MI_PAGE_MAP_ENTRIES_PER_CBIT)
+                PageMapIndex::new(PAGE_MAP_ENTRIES_PER_CBIT)
                     .expect("first index in the second commit chunk is valid"),
                 1,
             );
@@ -822,17 +820,17 @@ mod tests {
             assert_eq!(rollover.mask(), 2);
             assert_eq!(
                 rollover.byte_offset(),
-                MI_PAGE_MAP_ENTRIES_PER_CBIT * size_of::<Submap>()
+                PAGE_MAP_ENTRIES_PER_CBIT * size_of::<Submap>()
             );
             let committed = PageMapCommitStatus::from_index_and_word(
-                PageMapIndex::new(MI_PAGE_MAP_ENTRIES_PER_CBIT)
+                PageMapIndex::new(PAGE_MAP_ENTRIES_PER_CBIT)
                     .expect("first index in the second commit chunk is valid"),
                 2,
             );
             assert!(committed.is_committed());
         }
 
-        let last_index = MI_PAGE_MAP_COUNT - 1;
+        let last_index = PAGE_MAP_MAX_COUNT - 1;
         let final_clear = PageMapCommitStatus::from_index_and_word(
             PageMapIndex::new(last_index).expect("final top-level index is valid"),
             0,
@@ -845,7 +843,7 @@ mod tests {
         assert!(final_status.is_committed());
         assert_eq!(
             final_status.mask(),
-            1usize << (last_index / MI_PAGE_MAP_ENTRIES_PER_CBIT)
+            1usize << (last_index / PAGE_MAP_ENTRIES_PER_CBIT)
         );
     }
 
@@ -873,7 +871,7 @@ mod tests {
 
     #[test]
     fn published_submap_addresses_first_and_last_typed_slots() {
-        let slots: std::boxed::Box<[SubmapSlot]> = (0..MI_PAGE_MAP_SUB_COUNT)
+        let slots: std::boxed::Box<[SubmapSlot]> = (0..PAGE_MAP_SUB_COUNT)
             .map(|_| AtomicPtr::new(ptr::null_mut()))
             .collect();
         let base = slots.as_ptr().cast_mut();
@@ -884,14 +882,14 @@ mod tests {
             panic!("boxed full-size submap must classify as published");
         };
         let first = PageMapSubIndex::new(0).expect("zero is a valid submap index");
-        let last = PageMapSubIndex::new(MI_PAGE_MAP_SUB_COUNT - 1)
+        let last = PageMapSubIndex::new(PAGE_MAP_SUB_COUNT - 1)
             .expect("last in-range submap index must be valid");
 
         assert_eq!(submap.slot_ptr(first).as_ptr(), base);
-        // SAFETY: the boxed slice contains exactly `MI_PAGE_MAP_SUB_COUNT`
+        // SAFETY: the boxed slice contains exactly `PAGE_MAP_SUB_COUNT`
         // elements, so its last element is in bounds.
         assert_eq!(submap.slot_ptr(last).as_ptr(), unsafe {
-            base.add(MI_PAGE_MAP_SUB_COUNT - 1)
+            base.add(PAGE_MAP_SUB_COUNT - 1)
         });
     }
 
@@ -914,26 +912,26 @@ mod tests {
             ptr::without_provenance::<c_void>(0x0001_6b00_0000),
         ];
         for p in samples {
-            // SAFETY: `_mi_checked_ptr_page` and `_mi_safe_ptr_page_registered`
+            // SAFETY: `lookup_page_checked` and `lookup_registered_page`
             // must safely reject null, uninitialized, uncommitted, or
             // out-of-range pointers.
             unsafe {
-                assert!(crate::allocator::page_map::_mi_checked_ptr_page(p).is_null());
-                assert!(_mi_safe_ptr_page_registered(p).is_none());
+                assert!(crate::allocator::page_map::lookup_page_checked(p).is_null());
+                assert!(lookup_registered_page(p).is_none());
             }
         }
         for _ in 0..64 {
             let raw = rng.r#gen::<usize>();
             let p = ptr::without_provenance::<c_void>(raw);
             // SAFETY: arbitrary address lookup must not dereference null or OOB.
-            let checked = unsafe { crate::allocator::page_map::_mi_checked_ptr_page(p) };
+            let checked = unsafe { crate::allocator::page_map::lookup_page_checked(p) };
             let registered =
-                unsafe { _mi_safe_ptr_page_registered(p) }.map_or(ptr::null_mut(), PagePtr::as_ptr);
+                unsafe { lookup_registered_page(p) }.map_or(ptr::null_mut(), PagePtr::as_ptr);
             assert_eq!(checked, registered);
         }
     }
 
-    /// Regression property: `mi_page_map_get_idx` must cover `[page_start, page_start + page_size)`
+    /// Regression property: `page_map_slice_range` must cover `[page_start, page_start + page_size)`
     /// exactly — never registering a slice past an `os_align` page (`block_start == 64 KiB`), and
     /// never missing the trailing slice of a colocated OS singleton page (`0 < block_start < 64 KiB`).
     #[test]
@@ -946,72 +944,65 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x9A6E_0002);
         // Synthetic slice-aligned base address inside the 48-bit user-space domain.
         let base_slice_idx = 0x10_0000usize;
-        let base_addr = base_slice_idx * MI_ARENA_SLICE_SIZE;
+        let base_addr = base_slice_idx * ARENA_SLICE_SIZE;
 
         for iter in 0..iters {
             let (block_start, block_size, reserved) = match iter % 4 {
                 // Case 0: `os_align` page (`alignment > 64 KiB`) — block starts at slice 1.
                 0 => {
                     let slices = rng.gen_range(1..=32usize);
-                    (MI_ARENA_SLICE_SIZE, slices * MI_ARENA_SLICE_SIZE, 1u16)
+                    (ARENA_SLICE_SIZE, slices * ARENA_SLICE_SIZE, 1u16)
                 }
                 // Case 1: colocated OS singleton page — block starts mid-slice 0 (4/16/32 KiB).
                 1 => {
                     let off = [4096usize, 16384, 32768][rng.gen_range(0..3)];
-                    let bsize = rng.gen_range(1..=32usize) * MI_ARENA_SLICE_SIZE;
+                    let bsize = rng.gen_range(1..=32usize) * ARENA_SLICE_SIZE;
                     (off, bsize, 1u16)
                 }
                 // Case 2: normal arena page (`block_start` small or 0, multiple blocks).
                 2 => {
                     let bsize = [16usize, 64, 256, 1024, 4096, 16384][rng.gen_range(0..6)];
-                    let page_bytes = [
-                        MI_ARENA_SLICE_SIZE,
-                        8 * MI_ARENA_SLICE_SIZE,
-                        MI_LARGE_PAGE_SIZE,
-                    ][rng.gen_range(0..3)];
+                    let page_bytes = [ARENA_SLICE_SIZE, 8 * ARENA_SLICE_SIZE, LARGE_PAGE_SIZE]
+                        [rng.gen_range(0..3)];
                     let off = if bsize <= 512 { bsize } else { 0 };
                     let reserved = ((page_bytes - off) / bsize).min(u16::MAX as usize) as u16;
                     (off, bsize, reserved.max(1))
                 }
-                // Case 3: huge page (`page_size > MI_LARGE_PAGE_SIZE`).
+                // Case 3: huge page (`page_size > LARGE_PAGE_SIZE`).
                 _ => {
-                    let off = [0usize, 4096, 16384, MI_ARENA_SLICE_SIZE][rng.gen_range(0..4)];
+                    let off = [0usize, 4096, 16384, ARENA_SLICE_SIZE][rng.gen_range(0..4)];
                     let extra_slices = rng.gen_range(1..=32usize);
-                    (
-                        off,
-                        MI_LARGE_PAGE_SIZE + extra_slices * MI_ARENA_SLICE_SIZE,
-                        1u16,
-                    )
+                    (off, LARGE_PAGE_SIZE + extra_slices * ARENA_SLICE_SIZE, 1u16)
                 }
             };
 
             let slice_offset = rng.gen_range(0..64usize);
-            let slice_start_addr = base_addr + slice_offset * MI_ARENA_SLICE_SIZE;
+            let slice_start_addr = base_addr + slice_offset * ARENA_SLICE_SIZE;
             let page_start_addr = slice_start_addr + block_start;
             let total_area = block_size * (reserved as usize);
 
             let mut page = MaybeUninit::<Page>::zeroed();
             let raw = page.as_mut_ptr();
-            // SAFETY: synthetic page metadata stays live on the stack; `mi_page_map_get_idx`
+            // SAFETY: synthetic page metadata stays live on the stack; `page_map_slice_range`
             // reads only `start`, `block_size`, and `reserved` without dereferencing `start`.
             let (idx, sub_idx, slice_count) = unsafe {
                 ptr::addr_of_mut!((*raw).start)
                     .write(ptr::without_provenance_mut::<u8>(page_start_addr));
                 ptr::addr_of_mut!((*raw).block_size).write(block_size);
                 ptr::addr_of_mut!((*raw).reserved).write(reserved);
-                mi_page_map_get_idx(PagePtr::new_unchecked(raw)).expect("valid page map coords")
+                page_map_slice_range(PagePtr::new_unchecked(raw)).expect("valid page map coords")
             };
 
-            let registered_first_slice = (idx.get() << MI_PAGE_MAP_SUB_SHIFT) + sub_idx.get();
+            let registered_first_slice = (idx.get() << PAGE_MAP_SUB_SHIFT) + sub_idx.get();
             let registered_end_slice = registered_first_slice + (slice_count.get() as usize);
 
-            let expected_first_slice = page_start_addr / MI_ARENA_SLICE_SIZE;
-            let clamped_len = if total_area > MI_LARGE_PAGE_SIZE {
-                MI_LARGE_PAGE_SIZE - MI_ARENA_SLICE_SIZE
+            let expected_first_slice = page_start_addr / ARENA_SLICE_SIZE;
+            let clamped_len = if total_area > LARGE_PAGE_SIZE {
+                LARGE_PAGE_SIZE - ARENA_SLICE_SIZE
             } else {
                 total_area
             };
-            let expected_last_slice = (page_start_addr + clamped_len - 1) / MI_ARENA_SLICE_SIZE;
+            let expected_last_slice = (page_start_addr + clamped_len - 1) / ARENA_SLICE_SIZE;
 
             assert_eq!(registered_first_slice, expected_first_slice);
             assert_eq!(
@@ -1020,7 +1011,7 @@ mod tests {
                 "iter={iter} block_start={block_start} block_size={block_size} reserved={reserved}"
             );
             // Must never overrun past the actual block area's last slice.
-            let actual_last_slice = (page_start_addr + total_area - 1) / MI_ARENA_SLICE_SIZE;
+            let actual_last_slice = (page_start_addr + total_area - 1) / ARENA_SLICE_SIZE;
             assert!(registered_end_slice <= actual_last_slice + 1);
         }
     }

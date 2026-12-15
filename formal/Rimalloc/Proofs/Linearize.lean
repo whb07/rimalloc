@@ -373,7 +373,7 @@ theorem absL_wf (hs : Sufficient ord) (hr : Reachable c ord s) : (absL c s).WF :
   absL_wf_of_inv (reachable_inv hs hr)
 
 /-- The page map: the page holding the slice an address lies in
-(`_mi_ptr_page`, which indexes the map by slice). -/
+(`lookup_page`, which indexes the map by slice). -/
 def pageOf (c : Cfg) (s : State) (a : Nat) : Option PageId := s.sliceOwner (a / c.sliceSize)
 
 /-- **The page map is sound.** For every address inside a live
@@ -404,10 +404,10 @@ theorem pageMap_sound (hs : Sufficient ord) (hr : Reachable c ord s) {p : PageId
 
 /-! ## From a pointer back to its block -/
 
-/-- Where page `p`'s first block starts (`mi_page_start`). -/
+/-- Where page `p`'s first block starts (`page_start`). -/
 def pageStart (c : Cfg) (s : State) (p : PageId) : Nat := (s.area p).1 * c.sliceSize + s.boff p
 
-/-- `_mi_page_ptr_unalign` if the interior flag is set, else the pointer. -/
+/-- `block_start_for_ptr` if the interior flag is set, else the pointer. -/
 def unalign (c : Cfg) (s : State) (p : PageId) (a : Nat) (interior : Bool) : Nat :=
   if interior then a - (a - pageStart c s p) % s.bsize p else a
 

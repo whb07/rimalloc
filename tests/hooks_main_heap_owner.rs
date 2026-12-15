@@ -1,9 +1,9 @@
 //! The no-OS backend when the thread that first touches allocator state is not
 //! the thread that initializes the allocator: the two must not end up sharing
 //! the same thread heap or colliding on allocations. Build with
-//! `--cfg mi_pal="hooks"`.
+//! `--cfg rimalloc_pal="hooks"`.
 
-#![cfg(mi_pal = "hooks")]
+#![cfg(rimalloc_pal = "hooks")]
 
 use core::alloc::Layout;
 use core::ptr::NonNull;

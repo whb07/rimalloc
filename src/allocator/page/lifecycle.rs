@@ -1,6 +1,6 @@
-use crate::allocator::options::_mi_error_message_fmt;
+use crate::allocator::options::error_message;
 use crate::types::Page;
-use crate::types::freelist_wrappers::mi_block_next;
+use crate::types::freelist_wrappers::block_next;
 use crate::types::{
     BatchValidationError, DetachedRemoteList, DiagnosticError, LocalFreeList, LocalPage,
     OwnedAbandonedPage, PageFreeListOwner, PagePtr, PublishedRemoteHead,
@@ -11,7 +11,7 @@ use crate::types::Block;
 #[cfg(test)]
 use crate::types::BlockPtr;
 #[cfg(test)]
-use crate::types::freelist_wrappers::mi_block_set_next;
+use crate::types::freelist_wrappers::set_block_next;
 #[cfg(test)]
 use core::ptr;
 
@@ -21,14 +21,14 @@ use core::ptr;
 /// # Safety
 /// `page` must point to valid page metadata.
 #[inline(always)]
-pub(crate) unsafe fn mi_page_slice_committed(page: *const Page) -> Option<core::num::NonZeroUsize> {
+pub(crate) unsafe fn page_slice_committed(page: *const Page) -> Option<core::num::NonZeroUsize> {
     core::num::NonZeroUsize::new(unsafe { (*page).slice_committed })
 }
 
 /// # Safety
 /// `page` must point to writable page metadata.
 #[inline(always)]
-pub(crate) unsafe fn mi_page_set_slice_committed(
+pub(crate) unsafe fn page_set_slice_committed(
     page: *mut Page,
     committed: Option<core::num::NonZeroUsize>,
 ) {
@@ -43,17 +43,14 @@ pub(crate) unsafe fn mi_page_set_slice_committed(
 /// # Safety
 /// `page` must point to valid page metadata.
 #[inline(always)]
-pub(crate) unsafe fn mi_page_retire_expire(page: *const Page) -> Option<core::num::NonZeroU8> {
+pub(crate) unsafe fn page_retire_expire(page: *const Page) -> Option<core::num::NonZeroU8> {
     core::num::NonZeroU8::new(unsafe { (*page).retire_expire })
 }
 
 /// # Safety
 /// `page` must point to writable page metadata.
 #[inline(always)]
-pub(crate) unsafe fn mi_page_set_retire_expire(
-    page: *mut Page,
-    expire: Option<core::num::NonZeroU8>,
-) {
+pub(crate) unsafe fn page_set_retire_expire(page: *mut Page, expire: Option<core::num::NonZeroU8>) {
     unsafe {
         (*page).retire_expire = expire.map_or(0, core::num::NonZeroU8::get);
     }
@@ -62,9 +59,9 @@ pub(crate) unsafe fn mi_page_set_retire_expire(
 /// # Safety
 /// `page` must point to writable page metadata.
 #[inline(always)]
-pub(crate) unsafe fn mi_page_reset_retire_expire(page: *mut Page) {
+pub(crate) unsafe fn page_reset_retire_expire(page: *mut Page) {
     unsafe {
-        mi_page_set_retire_expire(page, None);
+        page_set_retire_expire(page, None);
     }
 }
 
@@ -74,14 +71,12 @@ pub(crate) unsafe fn mi_page_reset_retire_expire(page: *mut Page) {
 /// # Safety
 /// `page` must point to writable page metadata with a nonzero retire countdown.
 #[inline(always)]
-pub(crate) unsafe fn mi_page_decrement_retire_expire(
-    page: *mut Page,
-) -> Option<core::num::NonZeroU8> {
+pub(crate) unsafe fn page_decrement_retire_expire(page: *mut Page) -> Option<core::num::NonZeroU8> {
     unsafe {
         let current = (*page).retire_expire;
-        crate::internal::mi_debug_assert!(current > 0);
+        crate::internal::alloc_debug_assert!(current > 0);
         let next = core::num::NonZeroU8::new(current - 1);
-        mi_page_set_retire_expire(page, next);
+        page_set_retire_expire(page, next);
         next
     }
 }
@@ -94,7 +89,7 @@ fn report_remote_list_corruption(error: BatchValidationError) -> BatchValidation
         }
         _ => format_args!("corrupted thread-free list\n"),
     };
-    _mi_error_message_fmt(DiagnosticError::Corruption, message);
+    error_message(DiagnosticError::Corruption, message);
     error
 }
 
@@ -106,7 +101,7 @@ fn report_local_list_corruption(error: BatchValidationError) -> BatchValidationE
         }
         _ => format_args!("corrupted local free list\n"),
     };
-    _mi_error_message_fmt(DiagnosticError::Corruption, message);
+    error_message(DiagnosticError::Corruption, message);
     error
 }
 
@@ -168,7 +163,7 @@ unsafe fn collect_page_free_lists<O: crate::types::PageFreeListOwner>(owner: &O,
         crate::allocator::bench_diagnostics::page_free_collect_local_empty();
     }
 
-    crate::internal::mi_assert_internal!(!force || unsafe { page_ptr.local_free() }.is_empty());
+    crate::internal::alloc_debug_assert!(!force || unsafe { page_ptr.local_free() }.is_empty());
 }
 
 /// Collect free lists for a page owned by the current thread heap.
@@ -197,9 +192,9 @@ pub(crate) unsafe fn collect_page_free_lists_abandoned(page: &OwnedAbandonedPage
 /// `page` must point to page metadata owned by the current thread heap. Owned
 /// abandoned pages must use `collect_page_free_lists_abandoned` instead.
 #[inline(never)]
-pub(crate) unsafe fn _mi_page_free_collect(page: *mut Page, force: bool) {
+pub(crate) unsafe fn page_collect_free_lists(page: *mut Page, force: bool) {
     unsafe {
-        crate::internal::mi_assert_internal!(!page.is_null());
+        crate::internal::alloc_debug_assert!(!page.is_null());
         let page_ptr = PagePtr::new_unchecked(page);
         let local_page = LocalPage::new_unchecked(page_ptr);
         collect_page_free_lists_local(&local_page, force);
@@ -221,7 +216,7 @@ pub(crate) unsafe fn _mi_page_free_collect(page: *mut Page, force: bool) {
 /// leaves the head published, and only then observes `used == 1` to decide
 /// whether to collect the final one-block remote list.
 #[inline]
-pub(crate) unsafe fn _mi_page_free_collect_partly_typed(
+pub(crate) unsafe fn page_collect_abandoned_remote_tail(
     owned_page: &OwnedAbandonedPage,
     remote_head: PublishedRemoteHead,
 ) {
@@ -259,8 +254,8 @@ pub(crate) unsafe fn _mi_page_free_collect_partly_typed(
     unsafe {
         if Page::used_count(page).get() == 1 {
             let atomic_tf = page_ptr.thread_free_cell();
-            crate::internal::mi_assert_internal!(atomic_tf.load_relaxed().head_raw() == head);
-            crate::internal::mi_assert_internal!(mi_block_next(page, head).is_null());
+            crate::internal::alloc_debug_assert!(atomic_tf.load_relaxed().head_raw() == head);
+            crate::internal::alloc_debug_assert!(block_next(page, head).is_null());
             #[cfg(feature = "bench-diagnostics")]
             crate::allocator::bench_diagnostics::page_free_collect_partly_final_collect();
             collect_page_free_lists_abandoned(owned_page, false);
@@ -277,14 +272,14 @@ mod tests {
         let mut blocks = [ptr::null_mut::<Block>(); 16];
         unsafe {
             for block in &mut blocks {
-                *block = crate::allocator::alloc::mi_malloc(core::mem::size_of::<Block>()).cast();
+                *block = crate::allocator::alloc::malloc(core::mem::size_of::<Block>()).cast();
                 assert!(!block.is_null());
             }
             let mut chosen = None;
             'outer: for i in 0..blocks.len() {
-                let page = crate::allocator::page_map::_mi_ptr_page(blocks[i].cast());
+                let page = crate::allocator::page_map::lookup_page(blocks[i].cast());
                 for j in (i + 1)..blocks.len() {
-                    if crate::allocator::page_map::_mi_ptr_page(blocks[j].cast()) == page {
+                    if crate::allocator::page_map::lookup_page(blocks[j].cast()) == page {
                         chosen = Some((page, blocks[i], blocks[j]));
                         break 'outer;
                     }
@@ -294,21 +289,21 @@ mod tests {
             let page_ptr = PagePtr::new_unchecked(page);
             let head_ptr = BlockPtr::new_unchecked(head);
             let tail_ptr = BlockPtr::new_unchecked(tail);
-            mi_block_set_next(page, head, tail);
-            mi_block_set_next(page, tail, ptr::null_mut());
+            set_block_next(page, head, tail);
+            set_block_next(page, tail, ptr::null_mut());
 
             let owned = OwnedAbandonedPage::new_unchecked(page_ptr);
             let published = PublishedRemoteHead::from_raw_compat(head_ptr);
             let (published, detached) = published.detach_tail(&owned);
             assert_eq!(published.head().as_ptr(), head);
-            assert!(mi_block_next(page, head).is_null());
+            assert!(block_next(page, head).is_null());
             assert_eq!(
                 detached.expect("tail").head().map(BlockPtr::as_ptr),
                 Some(tail_ptr.as_ptr())
             );
             published.leave_published();
             for block in blocks {
-                crate::allocator::free::mi_free(block.cast());
+                crate::allocator::free::free(block.cast());
             }
         }
     }

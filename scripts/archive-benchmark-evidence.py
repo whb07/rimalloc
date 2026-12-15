@@ -41,9 +41,9 @@ COMMON_FILES = {"manifest.json", "environment.txt", "commands.txt"}
 ASSEMBLY_SYMBOLS = {
     "rimalloc_alloc.asm",
     "rimalloc_free.asm",
-    "mi_route_free.asm",
-    "mi_free_block_local.asm",
-    "_mi_theap_malloc_zero.asm",
+    "route_free.asm",
+    "free_block_local.asm",
+    "theap_alloc.asm",
 }
 
 

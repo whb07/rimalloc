@@ -3,8 +3,7 @@
 use core::num::NonZeroUsize;
 
 use super::constants::{
-    MI_PAGE_FLAG_MASK, MI_PAGE_HAS_INTERIOR_POINTERS, MI_PAGE_IN_FULL_QUEUE,
-    MI_THREADID_ABANDONED_MAPPED,
+    PAGE_FLAG_MASK, PAGE_HAS_INTERIOR_POINTERS, PAGE_IN_FULL_QUEUE, THREADID_ABANDONED_MAPPED,
 };
 use super::scalar::{PageMapIndex, PageMapSubIndex};
 use core::ffi::c_void;
@@ -15,13 +14,13 @@ use core::ffi::c_void;
 pub(crate) struct PageFlags(usize);
 
 impl PageFlags {
-    pub(crate) const IN_FULL_QUEUE: Self = Self(MI_PAGE_IN_FULL_QUEUE);
-    pub(crate) const HAS_INTERIOR_POINTERS: Self = Self(MI_PAGE_HAS_INTERIOR_POINTERS);
+    pub(crate) const IN_FULL_QUEUE: Self = Self(PAGE_IN_FULL_QUEUE);
+    pub(crate) const HAS_INTERIOR_POINTERS: Self = Self(PAGE_HAS_INTERIOR_POINTERS);
 
     #[cfg(test)]
     #[inline(always)]
     pub(crate) const fn new(bits: usize) -> Option<Self> {
-        if (bits & !MI_PAGE_FLAG_MASK) == 0 {
+        if (bits & !PAGE_FLAG_MASK) == 0 {
             Some(Self(bits))
         } else {
             None
@@ -40,7 +39,7 @@ impl PageFlags {
 
     #[inline(always)]
     pub(crate) const fn from_low_bits(bits: usize) -> Self {
-        Self(bits & MI_PAGE_FLAG_MASK)
+        Self(bits & PAGE_FLAG_MASK)
     }
 }
 
@@ -53,7 +52,7 @@ pub(crate) struct ThreadId(NonZeroUsize);
 impl ThreadId {
     #[inline(always)]
     pub(crate) fn new(id: usize) -> Option<Self> {
-        if id <= MI_THREADID_ABANDONED_MAPPED || (id & MI_PAGE_FLAG_MASK) != 0 {
+        if id <= THREADID_ABANDONED_MAPPED || (id & PAGE_FLAG_MASK) != 0 {
             None
         } else {
             // SAFETY: the branch rejects zero, the mapped-abandoned sentinel,
@@ -63,8 +62,8 @@ impl ThreadId {
     }
 
     /// # Safety
-    /// `id` must be non-zero, distinct from `MI_THREADID_ABANDONED_MAPPED`, and
-    /// must not conflict with `MI_PAGE_FLAG_MASK`.
+    /// `id` must be non-zero, distinct from `THREADID_ABANDONED_MAPPED`, and
+    /// must not conflict with `PAGE_FLAG_MASK`.
     // SAFETY: callers must prove the raw thread id is non-zero, is not the
     // mapped-abandoned sentinel, and has no page flag bits set.
     #[inline(always)]
@@ -103,7 +102,7 @@ impl PageThreadId {
         let tid_val = match owner {
             PageOwnerId::Thread(tid) => tid.get(),
             PageOwnerId::Abandoned => 0,
-            PageOwnerId::AbandonedMapped => MI_THREADID_ABANDONED_MAPPED,
+            PageOwnerId::AbandonedMapped => THREADID_ABANDONED_MAPPED,
         };
         Self(tid_val | flags.bits())
     }
@@ -120,7 +119,7 @@ impl PageThreadId {
 
     #[inline(always)]
     pub(crate) fn owner_bits(self) -> usize {
-        self.0 & !MI_PAGE_FLAG_MASK
+        self.0 & !PAGE_FLAG_MASK
     }
 
     #[inline(always)]
@@ -130,7 +129,7 @@ impl PageThreadId {
 
     #[inline(always)]
     pub(crate) fn is_abandoned_mapped(self) -> bool {
-        self.owner_bits() == MI_THREADID_ABANDONED_MAPPED
+        self.owner_bits() == THREADID_ABANDONED_MAPPED
     }
 
     #[inline(always)]
@@ -143,9 +142,9 @@ impl PageThreadId {
         let delta = current.get() ^ self.0;
         if delta == 0 {
             FreePathKind::LocalFast
-        } else if delta <= MI_PAGE_FLAG_MASK {
+        } else if delta <= PAGE_FLAG_MASK {
             FreePathKind::LocalSlowFlags
-        } else if (delta & MI_PAGE_FLAG_MASK) == 0 {
+        } else if (delta & PAGE_FLAG_MASK) == 0 {
             FreePathKind::RemotePlain
         } else {
             FreePathKind::RemoteSlowFlags
@@ -194,12 +193,12 @@ impl PageMapLocation {
     /// The location `offset` bytes above the start of the map.
     #[inline(always)]
     fn from_offset(offset: usize) -> Option<Self> {
-        let slice = offset >> crate::allocator::arena::MI_ARENA_SLICE_SHIFT;
+        let slice = offset >> crate::allocator::arena::ARENA_SLICE_SHIFT;
         let index = super::scalar::PageMapIndex::new(
-            slice / crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT,
+            slice / crate::allocator::page_map::PAGE_MAP_SUB_COUNT,
         )?;
         let sub_index =
-            PageMapSubIndex::new(slice % crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT)?;
+            PageMapSubIndex::new(slice % crate::allocator::page_map::PAGE_MAP_SUB_COUNT)?;
         Some(Self { index, sub_index })
     }
 

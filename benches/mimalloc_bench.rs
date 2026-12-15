@@ -590,8 +590,10 @@ mod dylib {
                     assert_symbol_owner(symbol, name, expected_library);
                 }
             }
-            let bench_diagnostics_reset = optional_symbol(handle, c"mi_bench_diagnostics_reset");
-            let bench_diagnostics_json = optional_symbol(handle, c"mi_bench_diagnostics_json");
+            let bench_diagnostics_reset =
+                optional_symbol(handle, c"rimalloc_bench_diagnostics_reset");
+            let bench_diagnostics_json =
+                optional_symbol(handle, c"rimalloc_bench_diagnostics_json");
 
             DylibAllocator {
                 malloc: std::mem::transmute::<

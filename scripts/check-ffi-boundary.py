@@ -40,8 +40,8 @@ BUILD_RS_REQUIRED_MARKERS = [
 ]
 
 REENTRY_PATTERNS = [
-    re.compile(r"\b(?:crate|\$crate)::raw::mi_[A-Za-z0-9_]+\s*\("),
-    re.compile(r"\b(?:crate|\$crate)::abi::mi_[A-Za-z0-9_]+\s*\("),
+    re.compile(r"\b(?:crate|\$crate)::raw::[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*\s*\("),
+    re.compile(r"\b(?:crate|\$crate)::abi::[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*\s*\("),
 ]
 
 
@@ -91,9 +91,10 @@ def main() -> int:
                     if any(pattern.search(line) for pattern in EXPORT_PATTERNS):
                         occurrences.append((rel, line_number, classification, line.strip()))
 
-        for line_number, line in source_lines(text):
-            if any(pattern.search(line) for pattern in REENTRY_PATTERNS):
-                reentry_offenders.append(f"{rel}:{line_number}: {line.strip()}")
+        if not rel.startswith("src/raw/"):
+            for line_number, line in source_lines(text):
+                if any(pattern.search(line) for pattern in REENTRY_PATTERNS):
+                    reentry_offenders.append(f"{rel}:{line_number}: {line.strip()}")
 
     require(
         not offenders,
@@ -101,7 +102,7 @@ def main() -> int:
     )
     require(
         not reentry_offenders,
-        "internal source re-enters public raw/ABI mi_* functions:\n"
+        "internal source re-enters raw/ABI functions:\n"
         + "\n".join(reentry_offenders),
     )
 

@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use super::atomic::{AtomicPageThreadId, AtomicThreadFree};
 use super::constants::{Arena, Block, HeapMeta, Page, PageQueue, Subproc, ThreadHeap, Tld};
 use super::freelist_wrappers::{
-    AvailableFreeList, LocalFreeList, PageKeys, mi_block_nextx, mi_block_set_next_typed,
+    AvailableFreeList, LocalFreeList, PageKeys, block_next_with_keys, set_block_next_ptr,
 };
 use super::scalar::{
     ArenaIndex, Bin, BlockSize, DirectBin, PageCapacity, ReservedBlockCount, SliceCount,
@@ -74,14 +74,14 @@ pub(crate) fn ptr_is_aligned<T>(ptr: *const T, alignment: usize) -> bool {
 #[inline(always)]
 pub(crate) fn ptr_align_up<T>(ptr: *const T, alignment: usize) -> *mut c_void {
     ptr.cast::<c_void>()
-        .map_addr(|addr| crate::internal::_mi_align_up(addr, alignment))
+        .map_addr(|addr| crate::internal::align_up(addr, alignment))
         .cast_mut()
 }
 
 #[inline(always)]
 pub(crate) fn ptr_align_down<T>(ptr: *const T, alignment: usize) -> *mut c_void {
     ptr.cast::<c_void>()
-        .map_addr(|addr| crate::internal::_mi_align_down(addr, alignment))
+        .map_addr(|addr| crate::internal::align_down(addr, alignment))
         .cast_mut()
 }
 
@@ -100,7 +100,7 @@ impl PagePtr {
         // SAFETY: the caller keeps the initialized page metadata live and
         // readable, so its block-size field may be copied without aliasing it.
         let block_size = unsafe { ptr::read(ptr::addr_of!((*raw).block_size)) };
-        crate::internal::mi_assert_internal!(block_size > 0);
+        crate::internal::alloc_debug_assert!(block_size > 0);
         // SAFETY: asserted above; initialized pages keep block_size non-zero.
         unsafe { BlockSize::new_unchecked(block_size) }
     }
@@ -342,7 +342,7 @@ impl BlockPtr {
     #[inline(always)]
     pub(crate) unsafe fn next(self, page: PagePtr) -> Option<BlockPtr> {
         let keys = unsafe { page.keys() };
-        BlockPtr::new(unsafe { mi_block_nextx(page.as_ptr(), self.as_ptr(), keys.as_raw()) })
+        BlockPtr::new(unsafe { block_next_with_keys(page.as_ptr(), self.as_ptr(), keys.as_raw()) })
     }
 
     /// # Safety
@@ -352,7 +352,7 @@ impl BlockPtr {
     /// free-list domain.
     #[inline(always)]
     pub(crate) unsafe fn set_next(self, page: PagePtr, next: Option<BlockPtr>) {
-        unsafe { mi_block_set_next_typed(page, self, next) };
+        unsafe { set_block_next_ptr(page, self, next) };
     }
 }
 define_ptr_wrapper!(HeapPtr, HeapMeta, "Non-null raw heap metadata");
@@ -497,7 +497,7 @@ impl ThreadHeapPtr {
         let raw = self.as_ptr();
         let start = start.as_usize();
         let end = end.as_usize();
-        crate::internal::mi_assert_internal!(start <= end);
+        crate::internal::alloc_debug_assert!(start <= end);
         let page = page.as_ptr();
         // SAFETY: typed bins bound the inclusive initialized cache range; the
         // caller exclusively owns every projected slot and supplies a non-null value.
@@ -573,9 +573,9 @@ impl ArenaPtr {
         // SAFETY: the caller keeps the initialized arena live and its non-zero
         // slice count stable and readable for this snapshot.
         let count = unsafe { ptr::read(ptr::addr_of!((*raw).slice_count)) };
-        crate::internal::mi_assert_internal!(count != 0);
+        crate::internal::alloc_debug_assert!(count != 0);
         SliceCount::from_usize(count).unwrap_or_else(|| {
-            crate::internal::mi_assert_internal!(false);
+            crate::internal::alloc_debug_assert!(false);
             // SAFETY: the caller guarantees a representable non-zero slice
             // count; one only preserves release behavior after impossible failure.
             unsafe { SliceCount::new_unchecked(1) }

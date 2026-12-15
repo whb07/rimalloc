@@ -33,11 +33,11 @@ use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
 };
-use crate::types::MI_MIB;
+use crate::types::MIB;
 use crate::types::ThreadHeap;
 
 pub(crate) use lock::Lock;
-#[cfg(any(test, mi_errno))]
+#[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
 
@@ -166,7 +166,7 @@ impl contract::Memory for Os {
             } != 0
             {
                 let base = unsafe { info.assume_init() }.AllocationBase;
-                if !base.is_null() && base < raw && (raw as usize) - (base as usize) < 4 * MI_MIB {
+                if !base.is_null() && base < raw && (raw as usize) - (base as usize) < 4 * MIB {
                     return win32_ok(unsafe { sys::VirtualFree(base, 0, sys::MEM_RELEASE) });
                 }
             }
@@ -361,7 +361,7 @@ impl contract::Services for Os {
         }
     }
 
-    #[cfg(any(test, mi_errno_get))]
+    #[cfg(any(test, rimalloc_errno_get))]
     fn get_errno() -> c_int {
         // SAFETY: UCRT's `_errno()` returns this thread's errno slot.
         let slot = unsafe { sys::_errno() };
@@ -373,7 +373,7 @@ impl contract::Services for Os {
         }
     }
 
-    #[cfg(any(test, mi_errno))]
+    #[cfg(any(test, rimalloc_errno))]
     fn set_errno(err: c_int) {
         // SAFETY: UCRT's `_errno()` returns this thread's writable errno slot.
         let slot = unsafe { sys::_errno() };
@@ -531,7 +531,7 @@ fn current_module_is_dll() -> bool {
 #[cfg(not(miri))]
 extern "C" fn crt_done() {
     // SAFETY: invoked once at DLL unload after static destructors.
-    unsafe { crate::pal::mi_process_detach() };
+    unsafe { crate::pal::process_detach() };
 }
 
 #[cfg(not(miri))]
@@ -549,7 +549,7 @@ unsafe extern "system" fn loader_attach(_module: *mut c_void, reason: u32, _rese
     core::hint::black_box(&raw const sys::_tls_used);
     if reason == sys::DLL_PROCESS_ATTACH {
         // SAFETY: the loader calls this once, before any other thread runs.
-        unsafe { crate::pal::mi_process_attach() };
+        unsafe { crate::pal::process_attach() };
     }
 }
 
@@ -560,9 +560,9 @@ unsafe extern "system" fn loader_detach(module: *mut c_void, reason: u32, _reser
     unsafe {
         match reason {
             sys::DLL_PROCESS_DETACH if !module_is_dll(module.cast_const()) => {
-                crate::pal::mi_process_detach();
+                crate::pal::process_detach();
             }
-            sys::DLL_THREAD_DETACH => crate::allocator::init::_mi_thread_done(ptr::null_mut()),
+            sys::DLL_THREAD_DETACH => crate::allocator::init::thread_done(ptr::null_mut()),
             _ => {}
         }
     }

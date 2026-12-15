@@ -6,14 +6,14 @@
 
 mod contract;
 
-#[cfg(any(test, mi_errno))]
+#[cfg(any(test, rimalloc_errno))]
 use core::ffi::c_int;
 use core::ffi::{CStr, c_void};
 use core::ptr::NonNull;
 
 use crate::types::{ThreadHeap, ThreadId};
 use backend::Os;
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 pub(crate) use contract::ProcessInfo;
 pub(crate) use contract::{
     CommitMode, CommitOutcome, DecommitOutcome, LargePageRequest, OsAlloc, OsAllocRequest, OsError,
@@ -43,9 +43,9 @@ macro_rules! cfg_select {
 // Each arm names one target backend. Adding a target means adding a backend
 // module that implements the contract traits and a single arm here.
 cfg_select! {
-    // Checked first so `--cfg mi_pal="hooks"` can run the no-OS backend on a
+    // Checked first so `--cfg rimalloc_pal="hooks"` can run the no-OS backend on a
     // host target as well as on bare metal (`target_os = "none"`).
-    any(mi_pal = "hooks", target_os = "none") => {
+    any(rimalloc_pal = "hooks", target_os = "none") => {
         #[path = "backend/hooks.rs"]
         mod backend;
         pub use backend::api as hooks;
@@ -124,7 +124,7 @@ cfg_select! {
     }
 }
 
-#[cfg(mi_c_malloc_fast)]
+#[cfg(rimalloc_c_malloc_fast)]
 pub(crate) use arch::CPU_STOSB_MAX;
 pub(crate) use arch::{cpu_init, memcpy_fast, memset_fast, static_addr};
 
@@ -155,7 +155,7 @@ macro_rules! elf_hidden_static {
 pub(crate) use elf_hidden_static;
 
 pub(crate) use backend::Lock;
-#[cfg(any(test, mi_errno))]
+#[cfg(any(test, rimalloc_errno))]
 pub(crate) use backend::{EINVAL, ENOMEM};
 
 /// RAII guard for short local IRQ-critical bitmap handoffs; a no-op on every
@@ -218,7 +218,7 @@ pub(crate) fn tls_process_init() {
 }
 
 /// See [`Tls::process_done`].
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 pub(crate) fn tls_process_done() {
     <backend::Tls as Tls>::process_done();
 }
@@ -364,7 +364,7 @@ pub(crate) unsafe fn thread_exit_hook_install() {
 /// # Safety
 ///
 /// Must be called during process teardown.
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[inline(always)]
 pub(crate) unsafe fn thread_exit_hook_remove() {
     unsafe { <Os as Threads>::exit_hook_remove() }
@@ -434,21 +434,21 @@ pub(crate) fn numa_node_count() -> usize {
     <Os as Services>::numa_node_count()
 }
 
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[inline(always)]
 pub(crate) fn process_info(pinfo: &mut ProcessInfo) {
     <Os as Services>::process_info(pinfo);
 }
 
 /// Reads the calling thread's `errno`, where there is one (`0` otherwise).
-#[cfg(any(test, mi_errno_get))]
+#[cfg(any(test, rimalloc_errno_get))]
 #[inline(always)]
 pub(crate) fn get_errno() -> c_int {
     <Os as Services>::get_errno()
 }
 
 /// Publishes `err` to the calling thread's `errno`, where there is one.
-#[cfg(any(test, mi_errno))]
+#[cfg(any(test, rimalloc_errno))]
 #[inline(always)]
 pub(crate) fn set_errno(err: c_int) {
     <Os as Services>::set_errno(err);
@@ -472,20 +472,20 @@ pub(crate) fn register_fork_handlers(
 ///
 /// Must be called only by the process attach constructor or an equivalent
 /// process initialization path.
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn mi_process_attach() {
-    unsafe { crate::allocator::init::_mi_auto_process_init() }
+pub(crate) unsafe extern "C" fn process_attach() {
+    unsafe { crate::allocator::init::auto_process_init() }
 }
 
 /// # Safety
 ///
 /// Must be called only by the process detach destructor or an equivalent
 /// process teardown path.
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn mi_process_detach() {
-    unsafe { crate::allocator::init::_mi_auto_process_done() }
+pub(crate) unsafe extern "C" fn process_detach() {
+    unsafe { crate::allocator::init::auto_process_done() }
 }
 
 #[cfg(test)]

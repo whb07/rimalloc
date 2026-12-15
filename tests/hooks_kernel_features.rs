@@ -1,8 +1,8 @@
 //! Kernel-oriented `hooks` features: small 4 MiB fixed region donation,
 //! IRQ/preemption-safe `lock_enter`/`lock_exit` nesting, and lock-free
-//! `try_alloc_atomic` / `try_alloc_zeroed_atomic`. Build with `--cfg mi_pal="hooks"`.
+//! `try_alloc_atomic` / `try_alloc_zeroed_atomic`. Build with `--cfg rimalloc_pal="hooks"`.
 
-#![cfg(mi_pal = "hooks")]
+#![cfg(rimalloc_pal = "hooks")]
 
 use core::alloc::Layout;
 use core::ptr::NonNull;
@@ -185,7 +185,7 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
     Rimalloc.collect(true);
 
     // Re-allocate small pages after Chunk 0 was tagged by medium/singleton pages
-    // (`mi_bbitmap_try_find_and_clear_generic` higher-bin fallback) and verify
+    // (`try_find_and_clear_generic` higher-bin fallback) and verify
     // `Stats::capture()` takes and releases the subprocess `heaps_lock` (balance
     // checked by `KernelBoard::lock_exit`).
     let heap = Heap::new().expect("isolated heap in 4 MiB fixed region");

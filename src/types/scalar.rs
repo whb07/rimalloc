@@ -54,7 +54,7 @@ impl RequestedSize {
     #[inline]
     pub(crate) fn checked_padded(self) -> Result<PaddedSize, AllocSizeError> {
         self.0
-            .checked_add(crate::types::MI_PADDING_SIZE)
+            .checked_add(crate::types::PADDING_SIZE)
             .and_then(NonZeroUsize::new)
             .map(PaddedSize)
             .ok_or(AllocSizeError::Overflow)
@@ -64,20 +64,20 @@ impl RequestedSize {
     ///
     /// # Safety
     ///
-    /// The caller must guarantee `self.get() + MI_PADDING_SIZE` does not overflow
+    /// The caller must guarantee `self.get() + PADDING_SIZE` does not overflow
     /// and is non-zero. On the small allocation path this holds because
-    /// `size <= MI_SMALL_SIZE_MAX` (≤ 1024) and `size > 0`; on other paths where
+    /// `size <= SMALL_SIZE_MAX` (≤ 1024) and `size > 0`; on other paths where
     /// zero or overflow is possible, use `checked_padded` instead.
     #[inline(always)]
     pub(crate) unsafe fn padded_unchecked(self) -> PaddedSize {
-        crate::internal::mi_debug_assert!(
+        crate::internal::alloc_debug_assert!(
             matches!(
-                self.0.checked_add(crate::types::MI_PADDING_SIZE),
+                self.0.checked_add(crate::types::PADDING_SIZE),
                 Some(sum) if sum > 0
             ),
             "requested size + padding must be non-zero and not overflow"
         );
-        unsafe { PaddedSize::new_unchecked(self.0.wrapping_add(crate::types::MI_PADDING_SIZE)) }
+        unsafe { PaddedSize::new_unchecked(self.0.wrapping_add(crate::types::PADDING_SIZE)) }
     }
 }
 
@@ -99,7 +99,7 @@ impl EffectiveSize {
     }
 }
 
-/// Padded request (requested + MI_PADDING_SIZE). Never zero.
+/// Padded request (requested + PADDING_SIZE). Never zero.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct PaddedSize(NonZeroUsize);
@@ -170,20 +170,18 @@ impl BlockSize {
     ///
     /// # Safety (invariant)
     ///
-    /// For any initialized page, `mi_page_block_size` returns a value that already
-    /// includes `MI_PADDING_SIZE` (padding is reserved when the page is sized), so
-    /// `block_size >= MI_PADDING_SIZE` always holds. The `debug_assert!` catches
+    /// For any initialized page, `page_block_size` returns a value that already
+    /// includes `PADDING_SIZE` (padding is reserved when the page is sized), so
+    /// `block_size >= PADDING_SIZE` always holds. The `debug_assert!` catches
     /// corruption in debug builds. If this invariant cannot be guaranteed at a
     /// call site, the caller must validate before constructing the `BlockSize`.
     #[inline(always)]
     pub(crate) fn usable(self) -> UsableSize {
-        crate::internal::mi_debug_assert!(
-            self.get()
-                .checked_sub(crate::types::MI_PADDING_SIZE)
-                .is_some(),
+        crate::internal::alloc_debug_assert!(
+            self.get().checked_sub(crate::types::PADDING_SIZE).is_some(),
             "Block size must be at least as large as padding size"
         );
-        UsableSize(self.get().wrapping_sub(crate::types::MI_PADDING_SIZE))
+        UsableSize(self.get().wrapping_sub(crate::types::PADDING_SIZE))
     }
 }
 
@@ -317,7 +315,7 @@ impl UsedBlockCount {
 
     #[inline(always)]
     pub(crate) fn decrement(self) -> Self {
-        crate::internal::mi_debug_assert!(self.0 > 0);
+        crate::internal::alloc_debug_assert!(self.0 > 0);
         Self(self.0 - 1)
     }
 }
@@ -462,7 +460,7 @@ impl OsPageSize {
     }
 }
 
-/// Top-level page-map index. Must be within `MI_PAGE_MAP_COUNT`.
+/// Top-level page-map index. Must be within `PAGE_MAP_MAX_COUNT`.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct PageMapIndex(usize);
@@ -470,7 +468,7 @@ pub(crate) struct PageMapIndex(usize);
 impl PageMapIndex {
     #[inline(always)]
     pub(crate) const fn new(index: usize) -> Option<Self> {
-        if index < crate::allocator::page_map::MI_PAGE_MAP_COUNT {
+        if index < crate::allocator::page_map::PAGE_MAP_MAX_COUNT {
             Some(Self(index))
         } else {
             None
@@ -478,7 +476,7 @@ impl PageMapIndex {
     }
 
     /// # Safety
-    /// `index` must be less than `MI_PAGE_MAP_COUNT`.
+    /// `index` must be less than `PAGE_MAP_MAX_COUNT`.
     #[inline(always)]
     pub(crate) const unsafe fn new_unchecked(index: usize) -> Self {
         Self(index)
@@ -490,7 +488,7 @@ impl PageMapIndex {
     }
 }
 
-/// Submap index. Must be within `MI_PAGE_MAP_SUB_COUNT`.
+/// Submap index. Must be within `PAGE_MAP_SUB_COUNT`.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct PageMapSubIndex(usize);
@@ -498,7 +496,7 @@ pub(crate) struct PageMapSubIndex(usize);
 impl PageMapSubIndex {
     #[inline(always)]
     pub(crate) const fn new(index: usize) -> Option<Self> {
-        if index < crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT {
+        if index < crate::allocator::page_map::PAGE_MAP_SUB_COUNT {
             Some(Self(index))
         } else {
             None
@@ -506,7 +504,7 @@ impl PageMapSubIndex {
     }
 
     /// # Safety
-    /// `index` must be less than `MI_PAGE_MAP_SUB_COUNT`.
+    /// `index` must be less than `PAGE_MAP_SUB_COUNT`.
     #[inline(always)]
     pub(crate) const unsafe fn new_unchecked(index: usize) -> Self {
         Self(index)
@@ -518,7 +516,7 @@ impl PageMapSubIndex {
     }
 }
 
-/// Bin index (0 … MI_BIN_COUNT-1).
+/// Bin index (0 … BIN_COUNT-1).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct Bin(u16);
@@ -526,14 +524,14 @@ pub(crate) struct Bin(u16);
 impl Bin {
     #[inline(always)]
     pub(crate) const fn new(index: u16) -> Option<Self> {
-        if (index as usize) < crate::types::MI_BIN_COUNT {
+        if (index as usize) < crate::types::BIN_COUNT {
             Some(Self(index))
         } else {
             None
         }
     }
     /// # Safety
-    /// `index` must be less than `MI_BIN_COUNT`.
+    /// `index` must be less than `BIN_COUNT`.
     #[inline(always)]
     pub(crate) const unsafe fn new_unchecked(index: u16) -> Self {
         Self(index)
@@ -544,14 +542,14 @@ impl Bin {
     }
 }
 
-/// Direct bin index (0 … MI_PAGES_DIRECT-1).
+/// Direct bin index (0 … PAGES_DIRECT-1).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct DirectBin(u16);
 
 impl DirectBin {
     /// # Safety
-    /// `index` must be less than `MI_PAGES_DIRECT`.
+    /// `index` must be less than `PAGES_DIRECT`.
     #[inline(always)]
     pub(crate) const unsafe fn new_unchecked(index: u16) -> Self {
         Self(index)
@@ -596,7 +594,7 @@ impl SliceCount {
     }
 }
 
-/// Arena index (0 … MI_MAX_ARENAS-1).
+/// Arena index (0 … MAX_ARENAS-1).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct ArenaIndex(u16);
@@ -604,7 +602,7 @@ pub(crate) struct ArenaIndex(u16);
 impl ArenaIndex {
     #[inline(always)]
     pub(crate) const fn new(idx: u16) -> Option<Self> {
-        if (idx as usize) < crate::types::MI_MAX_ARENAS {
+        if (idx as usize) < crate::types::MAX_ARENAS {
             Some(Self(idx))
         } else {
             None
@@ -615,7 +613,7 @@ impl ArenaIndex {
         Self::new(u16::try_from(idx).ok()?)
     }
     /// # Safety
-    /// `idx` must be less than `MI_MAX_ARENAS`.
+    /// `idx` must be less than `MAX_ARENAS`.
     #[inline(always)]
     pub(crate) const unsafe fn new_unchecked(idx: u16) -> Self {
         Self(idx)

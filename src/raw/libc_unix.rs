@@ -1,7 +1,7 @@
 //! Unix libc allocator override exports and Linux x86-64 fast-path assembly
 //! stubs.
 //!
-//! `build.rs` sets `mi_export_libc_aliases` and `mi_c_malloc_fast` based on
+//! `build.rs` sets `rimalloc_export_libc_aliases` and `rimalloc_c_malloc_fast` based on
 //! target and Cargo features. macOS interposition in `macos_interpose.c` calls
 //! the libmalloc originals, so it exports none of these symbols.
 
@@ -10,7 +10,7 @@
 // regressing Redis while preserving the larson win from the stubs. Anchor the
 // block to a cache line so unrelated code-size changes cannot shift `free` and
 // `malloc` off that layout (`free` at line offset 32, `malloc` at offset 0).
-#[cfg(all(not(windows), mi_c_malloc_fast))]
+#[cfg(all(not(windows), rimalloc_c_malloc_fast))]
 mod c_fast_aliases {
     use core::ffi::c_void;
     use core::mem::offset_of;
@@ -19,15 +19,21 @@ mod c_fast_aliases {
     // operate directly on unencoded freelists and hardcoded struct offsets.
     // Fail at compile time if any configuration or layout assumption drifts.
     const _: () = {
-        use crate::internal::MI_DEBUG;
-        use crate::types::{MI_ENCODE_FREELIST, MI_PADDING, MI_STAT, Page, ThreadHeap};
-        assert!(!MI_DEBUG, "mi_c_malloc_fast requires !MI_DEBUG");
+        use crate::internal::DEBUG_MODE;
+        use crate::types::{ENCODE_FREELIST, PADDING_ENABLED, Page, STATS_ENABLED, ThreadHeap};
+        assert!(!DEBUG_MODE, "rimalloc_c_malloc_fast requires !DEBUG_MODE");
         assert!(
-            !MI_ENCODE_FREELIST,
-            "mi_c_malloc_fast requires unencoded freelists"
+            !ENCODE_FREELIST,
+            "rimalloc_c_malloc_fast requires unencoded freelists"
         );
-        assert!(!MI_PADDING, "mi_c_malloc_fast requires !MI_PADDING");
-        assert!(!MI_STAT, "mi_c_malloc_fast requires !MI_STAT");
+        assert!(
+            !PADDING_ENABLED,
+            "rimalloc_c_malloc_fast requires !PADDING_ENABLED"
+        );
+        assert!(
+            !STATS_ENABLED,
+            "rimalloc_c_malloc_fast requires !STATS_ENABLED"
+        );
         assert!(offset_of!(ThreadHeap, pages_free_direct) == 0xf8);
         assert!(offset_of!(Page, xthread_id) == 0x0);
         assert!(offset_of!(Page, free) == 0x8);
@@ -42,23 +48,21 @@ mod c_fast_aliases {
 
     // Values the assembly (here and in `_Znwm`) spells as literals.
     const _: () = {
-        use crate::allocator::arena::MI_ARENA_SLICE_SHIFT;
-        use crate::allocator::page_map::{MI_PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot};
-        use crate::types::{
-            Block, MI_INTPTR_SIZE, MI_PAGE_FLAG_MASK, MI_SMALL_SIZE_MAX, ThreadFreeWord,
-        };
+        use crate::allocator::arena::ARENA_SLICE_SHIFT;
+        use crate::allocator::page_map::{PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot};
+        use crate::types::{Block, INTPTR_SIZE, PAGE_FLAG_MASK, SMALL_SIZE_MAX, ThreadFreeWord};
         use core::mem::size_of;
         // Page-map lookup in `free`: `shr 29`, `shr 16`, `and 0x1fff`, and
         // 8-byte top-level and submap entries.
-        assert!(MI_ARENA_SLICE_SHIFT == 16);
-        assert!(MI_PAGE_MAP_SUB_SHIFT + MI_ARENA_SLICE_SHIFT == 29);
-        assert!((1usize << MI_PAGE_MAP_SUB_SHIFT) - 1 == 0x1fff);
+        assert!(ARENA_SLICE_SHIFT == 16);
+        assert!(PAGE_MAP_SUB_SHIFT + ARENA_SLICE_SHIFT == 29);
+        assert!((1usize << PAGE_MAP_SUB_SHIFT) - 1 == 0x1fff);
         assert!(size_of::<TopSlot>() == 8 && size_of::<SubmapSlot>() == 8);
         // `cmp rsi, 1024` and `shr rax, 3`, the word index into `pages_free_direct`.
-        assert!(MI_SMALL_SIZE_MAX == 1024);
-        assert!(MI_INTPTR_SIZE == 8);
+        assert!(SMALL_SIZE_MAX == 1024);
+        assert!(INTPTR_SIZE == 8);
         // `cmp rdx, 3` / `test dl, 3`: the page-flag bits of the thread-id word.
-        assert!(MI_PAGE_FLAG_MASK == 3);
+        assert!(PAGE_FLAG_MASK == 3);
         // `or rcx, 1` / `and r8, -2` / `test al, 1`: the thread-free owner bit.
         assert!(ThreadFreeWord::OWNED_BIT == 1);
         // `mov qword ptr [rsi], rax`: a free block's link is its first word.
@@ -67,8 +71,8 @@ mod c_fast_aliases {
 
     #[cold]
     #[inline(never)]
-    extern "C" fn mi_calloc_overflow_slow() -> *mut c_void {
-        crate::allocator::options::_mi_error_message_fmt(
+    extern "C" fn calloc_overflow_slow() -> *mut c_void {
+        crate::allocator::options::error_message(
             crate::types::DiagnosticError::Overflow,
             format_args!("calloc allocation request overflow\n"),
         );
@@ -78,36 +82,36 @@ mod c_fast_aliases {
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn mi_page_retire_c(page: *mut crate::types::Page) {
-        unsafe { crate::allocator::page::_mi_page_retire(page) };
+    unsafe extern "C" fn page_retire_c(page: *mut crate::types::Page) {
+        unsafe { crate::allocator::page::retire_page(page) };
     }
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn mi_free_try_collect_mt_c(
+    unsafe extern "C" fn try_collect_remote_free_list_c(
         page: *mut crate::types::Page,
         mt_free: *mut crate::types::Block,
     ) {
-        unsafe { crate::allocator::free::mi_free_try_collect_mt(page, mt_free) };
+        unsafe { crate::allocator::free::try_collect_remote_free_list(page, mt_free) };
     }
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn mi_free_generic_local_c(page: *mut crate::types::Page, p: *mut c_void) {
-        unsafe { crate::allocator::free::mi_free_generic_local(page, p) };
+    unsafe extern "C" fn free_generic_local_c(page: *mut crate::types::Page, p: *mut c_void) {
+        unsafe { crate::allocator::free::free_generic_local(page, p) };
     }
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn mi_free_generic_mt_c(page: *mut crate::types::Page, p: *mut c_void) {
-        unsafe { crate::allocator::free::mi_free_generic_mt(page, p) };
+    unsafe extern "C" fn free_generic_remote_c(page: *mut crate::types::Page, p: *mut c_void) {
+        unsafe { crate::allocator::free::free_generic_remote(page, p) };
     }
 
     /// The assembly's allocation miss target. It inlines the generic path's
-    /// body rather than calling `_mi_malloc_generic`, so a miss costs no extra
+    /// body rather than calling `malloc_generic`, so a miss costs no extra
     /// call layer even though `errno` must be set after it here.
     #[inline(never)]
-    unsafe extern "C" fn mi_malloc_generic_c_slow(
+    unsafe extern "C" fn malloc_generic_c_slow(
         theap: *mut crate::types::ThreadHeap,
         size: usize,
         zero_huge_alignment: usize,
@@ -215,19 +219,19 @@ mod c_fast_aliases {
         "mov rsi, rdi",
         "mov rdi, qword ptr fs:[rax]",
         "cmp rsi, 1024",
-        "ja .Lmi_malloc_slow",
+        "ja .Lrimalloc_malloc_slow",
         "lea rax, [rsi + 7]",
         "shr rax, 3",
         "mov rdx, qword ptr [rdi + rax*8 + 0xf8]",
         "mov rax, qword ptr [rdx + 0x8]",
         "test rax, rax",
-        "je .Lmi_malloc_slow",
+        "je .Lrimalloc_malloc_slow",
         "mov rcx, qword ptr [rax]",
         "add word ptr [rdx + 0x10], 1",
         "mov qword ptr [rdx + 0x8], rcx",
         "mov qword ptr [rax], 0",
         "ret",
-        ".Lmi_malloc_slow:",
+        ".Lrimalloc_malloc_slow:",
         "xor ecx, ecx",
         "xor edx, edx",
         "jmp {malloc_generic}",
@@ -244,43 +248,43 @@ mod c_fast_aliases {
         "mov rax, rdi",
         "mov rdi, qword ptr fs:[rdx]",
         "cmp rax, 1",
-        "je .Lmi_calloc_total",
+        "je .Lrimalloc_calloc_total",
         "mul rsi",
         "mov rsi, rax",
-        "jo .Lmi_calloc_overflow",
-        ".Lmi_calloc_total:",
+        "jo .Lrimalloc_calloc_overflow",
+        ".Lrimalloc_calloc_total:",
         "cmp rsi, 1024",
-        "ja .Lmi_calloc_slow",
+        "ja .Lrimalloc_calloc_slow",
         "lea rax, [rsi + 7]",
         "shr rax, 3",
         "mov rax, qword ptr [rdi + rax*8 + 0xf8]",
         "mov r8, qword ptr [rax + 0x8]",
         "test r8, r8",
-        "je .Lmi_calloc_slow",
+        "je .Lrimalloc_calloc_slow",
         "mov rdx, qword ptr [r8]",
         "add word ptr [rax + 0x10], 1",
         "cmp byte ptr [rax + 0x17], 0",
         "mov rcx, qword ptr [rax + 0x28]",
         "mov qword ptr [rax + 0x8], rdx",
-        "je .Lmi_calloc_zero",
+        "je .Lrimalloc_calloc_zero",
         "mov qword ptr [r8], 0",
         "mov rax, r8",
         "ret",
-        ".Lmi_calloc_slow:",
+        ".Lrimalloc_calloc_slow:",
         "xor ecx, ecx",
         "mov edx, 1",
         "jmp {malloc_generic}",
-        ".Lmi_calloc_overflow:",
+        ".Lrimalloc_calloc_overflow:",
         "jmp {calloc_overflow}",
-        ".Lmi_calloc_zero:",
+        ".Lrimalloc_calloc_zero:",
         "cmp qword ptr [rip + {stosb_max}], rcx",
-        "jb .Lmi_calloc_memset",
+        "jb .Lrimalloc_calloc_memset",
         "mov rdi, r8",
         "xor eax, eax",
         "rep stosb",
         "mov rax, r8",
         "ret",
-        ".Lmi_calloc_memset:",
+        ".Lrimalloc_calloc_memset:",
         "sub rsp, 8",
         "mov rdx, rcx",
         "xor esi, esi",
@@ -293,34 +297,34 @@ mod c_fast_aliases {
         ".type __libc_calloc,@function",
         ".set __libc_calloc, calloc",
         page_map = sym crate::allocator::page_map::PAGE_MAP,
-        retire = sym mi_page_retire_c,
-        collect_mt = sym mi_free_try_collect_mt_c,
-        generic_local = sym mi_free_generic_local_c,
-        generic_mt = sym mi_free_generic_mt_c,
-        malloc_generic = sym mi_malloc_generic_c_slow,
-        calloc_overflow = sym mi_calloc_overflow_slow,
+        retire = sym page_retire_c,
+        collect_mt = sym try_collect_remote_free_list_c,
+        generic_local = sym free_generic_local_c,
+        generic_mt = sym free_generic_remote_c,
+        malloc_generic = sym malloc_generic_c_slow,
+        calloc_overflow = sym calloc_overflow_slow,
         stosb_max = sym crate::pal::CPU_STOSB_MAX,
     );
 }
 
 #[cfg(all(
     target_family = "unix",
-    mi_os_process,
+    rimalloc_os_process,
     any(
-        all(test, not(mi_c_malloc_fast)),
-        all(mi_export_libc_aliases, not(mi_sanitizer_runtime))
+        all(test, not(rimalloc_c_malloc_fast)),
+        all(rimalloc_export_libc_aliases, not(rimalloc_sanitizer_runtime))
     )
 ))]
 mod unix_alloc {
     use core::ffi::c_void;
 
-    #[cfg(not(mi_c_malloc_fast))]
+    #[cfg(not(rimalloc_c_malloc_fast))]
     use crate::raw::bootstrap;
-    #[cfg(not(mi_c_malloc_fast))]
+    #[cfg(not(rimalloc_c_malloc_fast))]
     use crate::raw::errno_alloc::oom_null;
     use crate::raw::errno_alloc::{alloc_malloc_errno, finish_alloc};
 
-    #[cfg(not(mi_c_malloc_fast))]
+    #[cfg(not(rimalloc_c_malloc_fast))]
     #[cold]
     #[inline(never)]
     fn bootstrap_alloc_cold(
@@ -345,13 +349,13 @@ mod unix_alloc {
     /// Callers then allocate from the main allocator themselves. Keeping that
     /// path out of a shared generic helper lets each export inline the
     /// allocator fast path; this check must inline too, so it is `always`.
-    #[cfg(not(mi_c_malloc_fast))]
+    #[cfg(not(rimalloc_c_malloc_fast))]
     #[inline(always)]
     pub(super) unsafe fn bootstrap_alloc(
         alloc: impl FnOnce() -> *mut c_void,
     ) -> Option<*mut c_void> {
-        use crate::allocator::init::{InterposedAlloc, mi_interposed_alloc};
-        let state = mi_interposed_alloc();
+        use crate::allocator::init::{InterposedAlloc, interposed_alloc};
+        let state = interposed_alloc();
         if state == InterposedAlloc::Allocator {
             return None;
         }
@@ -362,8 +366,8 @@ mod unix_alloc {
     // path itself. Left to `#[inline]`, the extra caller in `realloc` keeps this
     // out of line and every export becomes a jump to it.
     #[inline(always)]
-    pub(super) unsafe fn mi_unix_malloc(size: usize) -> *mut c_void {
-        #[cfg(not(mi_c_malloc_fast))]
+    pub(super) unsafe fn unix_malloc(size: usize) -> *mut c_void {
+        #[cfg(not(rimalloc_c_malloc_fast))]
         if let Some(p) = unsafe { bootstrap_alloc(|| bootstrap::malloc(size)) } {
             return p;
         }
@@ -371,14 +375,14 @@ mod unix_alloc {
     }
 
     #[inline]
-    pub(super) unsafe fn mi_unix_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
+    pub(super) unsafe fn unix_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
         unsafe {
             if p.is_null() {
-                return mi_unix_malloc(newsize);
+                return unix_malloc(newsize);
             }
-            #[cfg(not(mi_c_malloc_fast))]
+            #[cfg(not(rimalloc_c_malloc_fast))]
             if let Some(oldsize) = bootstrap::usable_size(p) {
-                let newp = mi_unix_malloc(newsize);
+                let newp = unix_malloc(newsize);
                 if !newp.is_null() {
                     core::ptr::copy_nonoverlapping(
                         p.cast::<u8>(),
@@ -399,25 +403,25 @@ mod unix_alloc {
     }
 
     #[inline]
-    pub(super) unsafe fn mi_unix_free(p: *mut c_void) {
+    pub(super) unsafe fn unix_free(p: *mut c_void) {
         unsafe {
             if p.is_null() {
                 return;
             }
-            #[cfg(not(mi_c_malloc_fast))]
+            #[cfg(not(rimalloc_c_malloc_fast))]
             if bootstrap::free(p) {
                 return;
             }
-            crate::allocator::free::mi_free(p);
+            crate::allocator::free::free(p);
         }
     }
 
     #[inline]
-    pub(super) unsafe fn mi_unix_reallocf(p: *mut c_void, newsize: usize) -> *mut c_void {
+    pub(super) unsafe fn unix_reallocf(p: *mut c_void, newsize: usize) -> *mut c_void {
         unsafe {
-            let newp = mi_unix_realloc(p, newsize);
+            let newp = unix_realloc(p, newsize);
             if newp.is_null() && !p.is_null() {
-                mi_unix_free(p);
+                unix_free(p);
             }
             newp
         }
@@ -426,26 +430,26 @@ mod unix_alloc {
 
 #[cfg(all(
     target_family = "unix",
-    mi_os_process,
-    mi_export_libc_aliases,
-    not(mi_sanitizer_runtime)
+    rimalloc_os_process,
+    rimalloc_export_libc_aliases,
+    not(rimalloc_sanitizer_runtime)
 ))]
 mod libc_aliases {
     use core::ffi::{c_int, c_void};
 
-    use super::unix_alloc::{mi_unix_free, mi_unix_realloc, mi_unix_reallocf};
+    use super::unix_alloc::{unix_free, unix_realloc, unix_reallocf};
 
-    #[cfg(not(mi_c_malloc_fast))]
+    #[cfg(not(rimalloc_c_malloc_fast))]
     mod non_fast {
         use core::ffi::c_void;
 
         use crate::raw::bootstrap;
 
-        use super::super::unix_alloc::{bootstrap_alloc, mi_unix_free, mi_unix_malloc};
+        use super::super::unix_alloc::{bootstrap_alloc, unix_free, unix_malloc};
 
-        // `always`, as for `mi_unix_malloc`.
+        // `always`, as for `unix_malloc`.
         #[inline(always)]
-        pub(super) unsafe fn mi_unix_calloc(count: usize, size: usize) -> *mut c_void {
+        pub(super) unsafe fn unix_calloc(count: usize, size: usize) -> *mut c_void {
             if let Some(p) = unsafe { bootstrap_alloc(|| bootstrap::calloc(count, size)) } {
                 return p;
             }
@@ -455,134 +459,131 @@ mod libc_aliases {
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "malloc")]
-        pub unsafe extern "C" fn mi_unix_malloc_export(size: usize) -> *mut c_void {
-            unsafe { mi_unix_malloc(size) }
+        pub unsafe extern "C" fn unix_malloc_export(size: usize) -> *mut c_void {
+            unsafe { unix_malloc(size) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "calloc")]
-        pub unsafe extern "C" fn mi_unix_calloc_export(count: usize, size: usize) -> *mut c_void {
-            unsafe { mi_unix_calloc(count, size) }
+        pub unsafe extern "C" fn unix_calloc_export(count: usize, size: usize) -> *mut c_void {
+            unsafe { unix_calloc(count, size) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "free")]
-        pub unsafe extern "C" fn mi_unix_free_export(p: *mut c_void) {
-            unsafe { mi_unix_free(p) }
+        pub unsafe extern "C" fn unix_free_export(p: *mut c_void) {
+            unsafe { unix_free(p) }
         }
     }
 
     #[inline]
-    unsafe fn mi_unix_malloc_size(p: *const c_void) -> usize {
+    unsafe fn unix_malloc_size(p: *const c_void) -> usize {
         unsafe {
-            #[cfg(not(mi_c_malloc_fast))]
+            #[cfg(not(rimalloc_c_malloc_fast))]
             if let Some(size) = crate::raw::bootstrap::usable_size(p) {
                 return size;
             }
-            crate::allocator::free::mi_usable_size(p)
+            crate::allocator::free::usable_size(p)
         }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "realloc")]
-    pub unsafe extern "C" fn mi_unix_realloc_export(p: *mut c_void, newsize: usize) -> *mut c_void {
-        unsafe { mi_unix_realloc(p, newsize) }
+    pub unsafe extern "C" fn unix_realloc_export(p: *mut c_void, newsize: usize) -> *mut c_void {
+        unsafe { unix_realloc(p, newsize) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "reallocf")]
-    pub unsafe extern "C" fn mi_unix_reallocf_export(
-        p: *mut c_void,
-        newsize: usize,
-    ) -> *mut c_void {
-        unsafe { mi_unix_reallocf(p, newsize) }
+    pub unsafe extern "C" fn unix_reallocf_export(p: *mut c_void, newsize: usize) -> *mut c_void {
+        unsafe { unix_reallocf(p, newsize) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "malloc_size")]
-    pub unsafe extern "C" fn mi_unix_malloc_size_export(p: *const c_void) -> usize {
-        unsafe { mi_unix_malloc_size(p) }
+    pub unsafe extern "C" fn unix_malloc_size_export(p: *const c_void) -> usize {
+        unsafe { unix_malloc_size(p) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "malloc_good_size")]
-    pub unsafe extern "C" fn mi_unix_malloc_good_size_export(size: usize) -> usize {
-        crate::allocator::page::bins::mi_good_size(size)
+    pub unsafe extern "C" fn unix_malloc_good_size_export(size: usize) -> usize {
+        crate::allocator::page::bins::rounded_alloc_size(size)
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "malloc_usable_size")]
-    pub unsafe extern "C" fn mi_unix_malloc_usable_size_export(p: *const c_void) -> usize {
-        unsafe { mi_unix_malloc_size(p) }
+    pub unsafe extern "C" fn unix_malloc_usable_size_export(p: *const c_void) -> usize {
+        unsafe { unix_malloc_size(p) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "valloc")]
-    pub unsafe extern "C" fn mi_unix_valloc_export(size: usize) -> *mut c_void {
-        unsafe { crate::raw::posix::mi_valloc(size) }
+    pub unsafe extern "C" fn unix_valloc_export(size: usize) -> *mut c_void {
+        unsafe { crate::raw::posix::valloc(size) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "posix_memalign")]
-    pub unsafe extern "C" fn mi_unix_posix_memalign_export(
+    pub unsafe extern "C" fn unix_posix_memalign_export(
         p: *mut *mut c_void,
         alignment: usize,
         size: usize,
     ) -> c_int {
-        unsafe { crate::raw::posix::mi_posix_memalign(p, alignment, size) }
+        unsafe { crate::raw::posix::posix_memalign(p, alignment, size) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "aligned_alloc")]
-    pub unsafe extern "C" fn mi_unix_aligned_alloc_export(
+    pub unsafe extern "C" fn unix_aligned_alloc_export(
         alignment: usize,
         size: usize,
     ) -> *mut c_void {
-        unsafe { crate::raw::posix::mi_memalign(alignment, size) }
+        unsafe { crate::raw::posix::memalign(alignment, size) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "cfree")]
-    pub unsafe extern "C" fn mi_unix_cfree_export(p: *mut c_void) {
-        unsafe { mi_unix_free(p) }
+    pub unsafe extern "C" fn unix_cfree_export(p: *mut c_void) {
+        unsafe { unix_free(p) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "pvalloc")]
-    pub unsafe extern "C" fn mi_unix_pvalloc_export(size: usize) -> *mut c_void {
-        unsafe { crate::raw::posix::mi_pvalloc(size) }
+    pub unsafe extern "C" fn unix_pvalloc_export(size: usize) -> *mut c_void {
+        unsafe { crate::raw::posix::pvalloc(size) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "memalign")]
-    pub unsafe extern "C" fn mi_unix_memalign_export(alignment: usize, size: usize) -> *mut c_void {
-        unsafe { crate::raw::posix::mi_memalign(alignment, size) }
+    pub unsafe extern "C" fn unix_memalign_export(alignment: usize, size: usize) -> *mut c_void {
+        unsafe { crate::raw::posix::memalign(alignment, size) }
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(export_name = "reallocarray")]
-    pub unsafe extern "C" fn mi_unix_reallocarray_export(
+    pub unsafe extern "C" fn unix_reallocarray_export(
         p: *mut c_void,
         count: usize,
         size: usize,
     ) -> *mut c_void {
         unsafe {
             match count.checked_mul(size) {
-                Some(total) => mi_unix_realloc(p, total),
+                Some(total) => unix_realloc(p, total),
                 None => crate::raw::errno_alloc::oom_null(),
             }
         }
@@ -592,94 +593,99 @@ mod libc_aliases {
     mod linux_libc {
         use core::ffi::{c_int, c_void};
 
-        use super::super::unix_alloc::{mi_unix_free, mi_unix_realloc};
+        use super::super::unix_alloc::{unix_free, unix_realloc};
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[cfg(not(mi_c_malloc_fast))]
+        #[cfg(not(rimalloc_c_malloc_fast))]
         #[unsafe(export_name = "__libc_malloc")]
-        pub unsafe extern "C" fn mi_linux_libc_malloc_export(size: usize) -> *mut c_void {
-            unsafe { super::super::unix_alloc::mi_unix_malloc(size) }
+        pub unsafe extern "C" fn linux_libc_malloc_export(size: usize) -> *mut c_void {
+            unsafe { super::super::unix_alloc::unix_malloc(size) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[cfg(not(mi_c_malloc_fast))]
+        #[cfg(not(rimalloc_c_malloc_fast))]
         #[unsafe(export_name = "__libc_calloc")]
-        pub unsafe extern "C" fn mi_linux_libc_calloc_export(
+        pub unsafe extern "C" fn linux_libc_calloc_export(
             count: usize,
             size: usize,
         ) -> *mut c_void {
-            unsafe { super::non_fast::mi_unix_calloc(count, size) }
+            unsafe { super::non_fast::unix_calloc(count, size) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "__libc_realloc")]
-        pub unsafe extern "C" fn mi_linux_libc_realloc_export(
+        pub unsafe extern "C" fn linux_libc_realloc_export(
             p: *mut c_void,
             size: usize,
         ) -> *mut c_void {
-            unsafe { mi_unix_realloc(p, size) }
+            unsafe { unix_realloc(p, size) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
-        #[cfg(not(mi_c_malloc_fast))]
+        #[cfg(not(rimalloc_c_malloc_fast))]
         #[unsafe(export_name = "__libc_free")]
-        pub unsafe extern "C" fn mi_linux_libc_free_export(p: *mut c_void) {
-            unsafe { mi_unix_free(p) }
+        pub unsafe extern "C" fn linux_libc_free_export(p: *mut c_void) {
+            unsafe { unix_free(p) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "__libc_cfree")]
-        pub unsafe extern "C" fn mi_linux_libc_cfree_export(p: *mut c_void) {
-            unsafe { mi_unix_free(p) }
+        pub unsafe extern "C" fn linux_libc_cfree_export(p: *mut c_void) {
+            unsafe { unix_free(p) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "__libc_valloc")]
-        pub unsafe extern "C" fn mi_linux_libc_valloc_export(size: usize) -> *mut c_void {
-            unsafe { crate::raw::posix::mi_valloc(size) }
+        pub unsafe extern "C" fn linux_libc_valloc_export(size: usize) -> *mut c_void {
+            unsafe { crate::raw::posix::valloc(size) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "__libc_pvalloc")]
-        pub unsafe extern "C" fn mi_linux_libc_pvalloc_export(size: usize) -> *mut c_void {
-            unsafe { crate::raw::posix::mi_pvalloc(size) }
+        pub unsafe extern "C" fn linux_libc_pvalloc_export(size: usize) -> *mut c_void {
+            unsafe { crate::raw::posix::pvalloc(size) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "__libc_memalign")]
-        pub unsafe extern "C" fn mi_linux_libc_memalign_export(
+        pub unsafe extern "C" fn linux_libc_memalign_export(
             alignment: usize,
             size: usize,
         ) -> *mut c_void {
-            unsafe { crate::raw::posix::mi_memalign(alignment, size) }
+            unsafe { crate::raw::posix::memalign(alignment, size) }
         }
 
         /// # Safety
         /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
         #[unsafe(export_name = "__posix_memalign")]
-        pub unsafe extern "C" fn mi_linux_posix_memalign_export(
+        pub unsafe extern "C" fn linux_posix_memalign_export(
             p: *mut *mut c_void,
             alignment: usize,
             size: usize,
         ) -> c_int {
-            unsafe { crate::raw::posix::mi_posix_memalign(p, alignment, size) }
+            unsafe { crate::raw::posix::posix_memalign(p, alignment, size) }
         }
     }
 }
 
-#[cfg(all(test, target_family = "unix", mi_os_process, not(mi_c_malloc_fast)))]
+#[cfg(all(
+    test,
+    target_family = "unix",
+    rimalloc_os_process,
+    not(rimalloc_c_malloc_fast)
+))]
 mod tests {
     use crate::raw::bootstrap;
 
-    use super::unix_alloc::{mi_unix_free, mi_unix_realloc, mi_unix_reallocf};
+    use super::unix_alloc::{unix_free, unix_realloc, unix_reallocf};
 
     #[test]
     fn unix_wrappers_can_realloc_and_free_bootstrap_allocations_after_init() {
@@ -687,7 +693,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         unsafe {
-            crate::allocator::init::mi_process_init();
+            crate::allocator::init::process_init();
 
             let p = bootstrap::malloc(8);
             assert!(!p.is_null());
@@ -695,22 +701,22 @@ mod tests {
                 p.cast::<u8>().add(i).write(i as u8);
             }
 
-            let q = mi_unix_realloc(p, 32);
+            let q = unix_realloc(p, 32);
             assert!(!q.is_null());
             assert!(!bootstrap::contains(p));
             for i in 0..8 {
                 assert_eq!(q.cast::<u8>().add(i).read(), i as u8);
             }
-            mi_unix_free(q);
+            unix_free(q);
 
             // `reallocf(p, 0)` on a bootstrap allocation must allocate a fresh
             // minimum-sized block and release `p` once without double-freeing.
             let p0 = bootstrap::malloc(16);
             assert!(!p0.is_null());
-            let q0 = mi_unix_reallocf(p0, 0);
+            let q0 = unix_reallocf(p0, 0);
             assert!(!q0.is_null());
             assert!(!bootstrap::contains(p0));
-            mi_unix_free(q0);
+            unix_free(q0);
         }
     }
 }

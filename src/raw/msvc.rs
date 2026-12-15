@@ -1,4 +1,4 @@
-//! Windows MSVC CRT allocator override exports (`mi_export_msvc_aliases`).
+//! Windows MSVC CRT allocator override exports (`rimalloc_export_msvc_aliases`).
 
 #![cfg(windows)]
 
@@ -20,35 +20,35 @@ fn finish_aligned(p: *mut c_void, alignment: usize) -> *mut c_void {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _expand(block: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { crate::allocator::alloc::mi_expand(block, size) }
+    unsafe { crate::allocator::alloc::try_expand_in_place(block, size) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _msize_base(block: *mut c_void) -> usize {
-    unsafe { crate::allocator::free::mi_usable_size(block) }
+    unsafe { crate::allocator::free::usable_size(block) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _msize(block: *mut c_void) -> usize {
-    unsafe { crate::allocator::free::mi_usable_size(block) }
+    unsafe { crate::allocator::free::usable_size(block) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _free_base(block: *mut c_void) {
-    unsafe { crate::allocator::free::mi_free(block) }
+    unsafe { crate::allocator::free::free(block) }
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(block: *mut c_void) {
-    unsafe { crate::allocator::free::mi_free(block) }
+    unsafe { crate::allocator::free::free(block) }
 }
 
 /// # Safety
@@ -69,14 +69,14 @@ pub unsafe extern "C" fn _malloc_base(size: usize) -> *mut c_void {
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _realloc_base(block: *mut c_void, size: usize) -> *mut c_void {
-    finish_alloc(unsafe { crate::allocator::alloc::mi_realloc(block, size) })
+    finish_alloc(unsafe { crate::allocator::alloc::realloc(block, size) })
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void {
-    finish_alloc(unsafe { crate::allocator::alloc::mi_realloc(block, size) })
+    finish_alloc(unsafe { crate::allocator::alloc::realloc(block, size) })
 }
 
 /// # Safety
@@ -101,21 +101,21 @@ pub unsafe extern "C" fn _recalloc_base(
     count: usize,
     size: usize,
 ) -> *mut c_void {
-    finish_alloc(unsafe { crate::allocator::alloc::mi_recalloc(block, count, size) })
+    finish_alloc(unsafe { crate::allocator::alloc::recalloc(block, count, size) })
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _recalloc(block: *mut c_void, count: usize, size: usize) -> *mut c_void {
-    finish_alloc(unsafe { crate::allocator::alloc::mi_recalloc(block, count, size) })
+    finish_alloc(unsafe { crate::allocator::alloc::recalloc(block, count, size) })
 }
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
-    unsafe { crate::allocator::free::mi_free(block) }
+    unsafe { crate::allocator::free::free(block) }
 }
 
 /// # Safety
@@ -123,7 +123,7 @@ pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::aligned::mi_malloc_aligned_at(size, alignment, 0) },
+        unsafe { crate::allocator::aligned::alloc_aligned_at(size, alignment, 0) },
         alignment,
     )
 }
@@ -137,7 +137,7 @@ pub unsafe extern "C" fn _aligned_offset_malloc(
     offset: usize,
 ) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::aligned::mi_malloc_aligned_at(size, alignment, offset) },
+        unsafe { crate::allocator::aligned::alloc_aligned_at(size, alignment, offset) },
         alignment,
     )
 }
@@ -150,7 +150,7 @@ pub unsafe extern "C" fn _aligned_msize(
     _alignment: usize,
     _offset: usize,
 ) -> usize {
-    unsafe { crate::allocator::free::mi_usable_size(block) }
+    unsafe { crate::allocator::free::usable_size(block) }
 }
 
 /// # Safety
@@ -163,7 +163,7 @@ pub unsafe extern "C" fn _aligned_offset_realloc(
     offset: usize,
 ) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::aligned::mi_realloc_aligned_at(block, size, alignment, offset) },
+        unsafe { crate::allocator::aligned::realloc_aligned_at(block, size, alignment, offset) },
         alignment,
     )
 }
@@ -180,7 +180,7 @@ pub unsafe extern "C" fn _aligned_offset_recalloc(
 ) -> *mut c_void {
     finish_aligned(
         unsafe {
-            crate::allocator::aligned::mi_recalloc_aligned_at(block, count, size, alignment, offset)
+            crate::allocator::aligned::recalloc_aligned_at(block, count, size, alignment, offset)
         },
         alignment,
     )
@@ -195,7 +195,7 @@ pub unsafe extern "C" fn _aligned_realloc(
     alignment: usize,
 ) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::aligned::mi_realloc_aligned_at(block, size, alignment, 0) },
+        unsafe { crate::allocator::aligned::realloc_aligned_at(block, size, alignment, 0) },
         alignment,
     )
 }
@@ -210,9 +210,7 @@ pub unsafe extern "C" fn _aligned_recalloc(
     alignment: usize,
 ) -> *mut c_void {
     finish_aligned(
-        unsafe {
-            crate::allocator::aligned::mi_recalloc_aligned_at(block, count, size, alignment, 0)
-        },
+        unsafe { crate::allocator::aligned::recalloc_aligned_at(block, count, size, alignment, 0) },
         alignment,
     )
 }

@@ -11,11 +11,11 @@ mod fixture;
 mod tests;
 
 #[cfg(test)]
-pub(crate) use ffi::mi_bench_diagnostics_reset;
+pub(crate) use ffi::rimalloc_bench_diagnostics_reset;
 #[cfg(feature = "bench")]
 pub use ffi::{
-    mi_bench_page_batch_fixture_destroy, mi_bench_page_batch_fixture_new,
-    mi_bench_page_batch_fixture_prepare, mi_bench_page_batch_fixture_run,
+    rimalloc_bench_page_batch_fixture_destroy, rimalloc_bench_page_batch_fixture_new,
+    rimalloc_bench_page_batch_fixture_prepare, rimalloc_bench_page_batch_fixture_run,
 };
 
 macro_rules! counters {
@@ -125,18 +125,18 @@ fn reset_counters() {
 }
 
 fn page_occupancy() -> (usize, usize) {
-    crate::allocator::init::mi_thread_init();
+    crate::allocator::init::thread_init();
     let stats = crate::allocator::stats::subproc_stats_snapshot();
     let mut used_bytes = 0usize;
     let mut capacity_bytes = 0usize;
-    for bin in 0..crate::types::MI_BIN_HUGE {
-        let block_size = crate::allocator::page::_mi_bin_size(bin);
-        let page_size = if block_size <= crate::allocator::page::MI_SMALL_MAX_OBJ_SIZE {
-            crate::types::MI_SMALL_PAGE_SIZE
-        } else if block_size <= crate::allocator::page::MI_MEDIUM_MAX_OBJ_SIZE {
-            crate::types::MI_MEDIUM_PAGE_SIZE
-        } else if block_size <= crate::allocator::page::MI_LARGE_MAX_OBJ_SIZE {
-            crate::types::MI_LARGE_PAGE_SIZE
+    for bin in 0..crate::types::BIN_HUGE {
+        let block_size = crate::allocator::page::bin_block_size(bin);
+        let page_size = if block_size <= crate::allocator::page::SMALL_MAX_OBJ_SIZE {
+            crate::types::SMALL_PAGE_SIZE
+        } else if block_size <= crate::allocator::page::MEDIUM_MAX_OBJ_SIZE {
+            crate::types::MEDIUM_PAGE_SIZE
+        } else if block_size <= crate::allocator::page::LARGE_MAX_OBJ_SIZE {
+            crate::types::LARGE_PAGE_SIZE
         } else {
             0
         };

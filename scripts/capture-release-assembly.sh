@@ -109,10 +109,10 @@ capture_symbol() {
 
 capture_symbol rimalloc_alloc
 capture_symbol rimalloc_free
-capture_symbol mi_route_free
-capture_symbol mi_route_free mi_free_block_local \
-  'mi_free_block_local is inlined into this emitted caller'
-capture_symbol _mi_theap_malloc_zero _mi_theap_malloc_zero \
-  '_mi_theap_malloc_zero_ex and its typed implementation are inlined into this emitted zero-allocation dispatch owner'
+capture_symbol route_free
+capture_symbol route_free free_block_local \
+  'free_block_local is inlined into this emitted caller'
+capture_symbol theap_alloc theap_alloc \
+  'theap_alloc_ex and its typed implementation are inlined into this emitted allocation dispatch owner'
 
 printf 'manifest -> %s\n' "$out_dir/manifest.txt"

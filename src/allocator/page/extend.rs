@@ -5,16 +5,16 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 
-use crate::allocator::os::{_mi_os_commit, _mi_os_page_size_typed};
-use crate::allocator::thread_heap::_mi_theap_random_next;
-use crate::internal::{_mi_align_up, MI_SECURE};
+use crate::allocator::os::{os_commit, os_page_size_typed};
+use crate::allocator::thread_heap::theap_random_next;
+use crate::internal::{SECURE_MODE, align_up};
 use crate::types::{
-    Block, MI_PAGE_MIN_COMMIT_SIZE, MI_STAT, Page, PageBlockLayout, PageBlockRange, PagePtr,
+    Block, PAGE_MIN_COMMIT_SIZE, Page, PageBlockLayout, PageBlockRange, PagePtr, STATS_ENABLED,
 };
 
 use super::{
-    MI_MAX_SLICE_SHIFT, MI_MIN_SLICES, mi_page_set_slice_committed, mi_page_slice_committed,
-    mi_page_slice_offset_of, mi_page_slice_start,
+    MAX_SLICE_SHIFT, MIN_SLICES, page_set_slice_committed, page_slice_committed,
+    page_slice_offset_of, page_slice_start,
 };
 
 #[inline]
@@ -26,7 +26,7 @@ use super::{
 /// aligned block headers in writable committed backing, and extending current capacity without
 /// exceeding reserved blocks. Existing local/free heads and link words must remain stable except
 /// for this publication epoch, and tracking state must permit the balanced link accesses.
-unsafe fn mi_page_free_list_extend_secure_typed(
+unsafe fn extend_free_list_secure(
     theap: crate::types::ThreadHeapLocal,
     page: crate::types::PagePtr,
     block_range: PageBlockRange,
@@ -36,31 +36,31 @@ unsafe fn mi_page_free_list_extend_secure_typed(
     let extend = block_range.block_count();
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::free_list_extend(block_range.block_count());
-    if !MI_SECURE {
+    if !SECURE_MODE {
         // SAFETY: the caller exclusively stabilizes the initialized available-list head. Keeping
         // this read in the assertion operand preserves assertion-only evaluation and read order.
-        crate::internal::mi_assert_internal!(unsafe { page.free().is_empty() });
+        crate::internal::alloc_debug_assert!(unsafe { page.free().is_empty() });
         // SAFETY: the same live page's local-list head remains stable and is read only after the
         // available-list assertion, exactly as required by the secure builder preflight.
-        crate::internal::mi_assert_internal!(unsafe { page.local_free().is_empty() });
+        crate::internal::alloc_debug_assert!(unsafe { page.local_free().is_empty() });
     }
     // SAFETY: the caller keeps the live initialized page counts stable through partition setup.
     let capacity = unsafe { page.capacity() };
     // SAFETY: the same stable count snapshot permits the assertion-only reserved read after
     // capacity; the caller guarantees the extension stays within the page's reserved range.
-    crate::internal::mi_assert_internal!(
+    crate::internal::alloc_debug_assert!(
         capacity.as_usize() + extend <= unsafe { page.reserved().as_usize() }
     );
-    let mut shift = MI_MAX_SLICE_SHIFT;
+    let mut shift = MAX_SLICE_SHIFT;
     while (extend >> shift) == 0 {
         shift -= 1;
     }
     let slice_count = 1usize << shift;
     let slice_extend = extend / slice_count;
-    crate::internal::mi_assert_internal!(slice_extend >= 1);
+    crate::internal::alloc_debug_assert!(slice_extend >= 1);
 
-    let mut blocks = [ptr::null_mut::<Block>(); 1 << MI_MAX_SLICE_SHIFT];
-    let mut counts = [0usize; 1 << MI_MAX_SLICE_SHIFT];
+    let mut blocks = [ptr::null_mut::<Block>(); 1 << MAX_SLICE_SHIFT];
+    let mut counts = [0usize; 1 << MAX_SLICE_SHIFT];
     let head_step = slice_extend * bsize;
     let mut head = block_range.first().as_ptr();
     for i in 0..slice_count {
@@ -75,7 +75,7 @@ unsafe fn mi_page_free_list_extend_secure_typed(
 
     // SAFETY: the caller exclusively owns the live current-thread heap's random state; this is the
     // algorithm's single random-state read/mutation after partition construction.
-    let r = unsafe { _mi_theap_random_next(theap) };
+    let r = unsafe { theap_random_next(theap) };
     let mut current = r % slice_count;
     counts[current] -= 1;
     let free_start = blocks[current];
@@ -133,16 +133,16 @@ unsafe fn mi_page_free_list_extend_secure_typed(
 /// aligned block headers in writable committed backing and extending current capacity without
 /// exceeding reserved blocks. Existing local/free heads and link words must remain stable except
 /// for this publication epoch, and tracking state must permit the balanced link accesses.
-unsafe fn mi_page_free_list_extend_typed(page: crate::types::PagePtr, block_range: PageBlockRange) {
+unsafe fn extend_free_list_linear(page: crate::types::PagePtr, block_range: PageBlockRange) {
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::free_list_extend(block_range.block_count());
-    if !MI_SECURE {
+    if !SECURE_MODE {
         // SAFETY: the caller exclusively stabilizes the initialized available-list head. Keeping
         // this read in the assertion operand preserves assertion-only evaluation and read order.
-        crate::internal::mi_assert_internal!(unsafe { page.free().is_empty() });
+        crate::internal::alloc_debug_assert!(unsafe { page.free().is_empty() });
         // SAFETY: the same live page's local-list head remains stable and is read only after the
         // available-list assertion, exactly as required by the sequential builder preflight.
-        crate::internal::mi_assert_internal!(unsafe { page.local_free().is_empty() });
+        crate::internal::alloc_debug_assert!(unsafe { page.local_free().is_empty() });
     }
     let start = block_range.first();
     let last = block_range.last();
@@ -180,21 +180,21 @@ unsafe fn mi_page_free_list_extend_typed(page: crate::types::PagePtr, block_rang
 /// balanced access to newly linked blocks followed by final undefined/no-access restoration over
 /// the complete reserved [`PageBlockLayout::area`].
 #[inline(never)]
-pub(super) unsafe fn mi_page_extend_free(
+pub(super) unsafe fn page_extend_free(
     theap: crate::types::ThreadHeapLocal,
     page_ptr: PagePtr,
 ) -> bool {
     let theap_local = theap;
     let theap = theap.ptr().as_ptr();
     let page = page_ptr.as_ptr();
-    if !MI_SECURE {
+    if !SECURE_MODE {
         // SAFETY: the caller exclusively owns the live page's initialized available-list head. This
         // remains the first list read before the assertion and local-list check.
         let free_empty = unsafe { page_ptr.free().is_empty() };
-        crate::internal::mi_assert!(free_empty);
+        crate::internal::alloc_debug_assert!(free_empty);
         // SAFETY: the same page's initialized local-list head remains stable. Keeping this read in
         // the assertion operand preserves its original assertion-only evaluation.
-        crate::internal::mi_assert!(unsafe { page_ptr.local_free().is_empty() });
+        crate::internal::alloc_debug_assert!(unsafe { page_ptr.local_free().is_empty() });
         if !free_empty {
             return true;
         }
@@ -218,43 +218,43 @@ pub(super) unsafe fn mi_page_extend_free(
     };
     let extend = usize::from(extend.get());
 
-    crate::internal::mi_assert_internal!(extend > 0);
-    crate::internal::mi_assert_internal!(extend + capacity.as_usize() <= reserved.as_usize());
-    crate::internal::mi_assert_internal!(u16::try_from(extend).is_ok());
+    crate::internal::alloc_debug_assert!(extend > 0);
+    crate::internal::alloc_debug_assert!(extend + capacity.as_usize() <= reserved.as_usize());
+    crate::internal::alloc_debug_assert!(u16::try_from(extend).is_ok());
 
     // SAFETY: the caller keeps the initialized page start/block-size/reserved geometry and backing
     // stable; `block_size` is the value snapshotted from this same page.
     let Some(block_layout) = (unsafe { PageBlockLayout::from_page(page_ptr, block_size) }) else {
-        crate::internal::mi_assert_internal!(false);
+        crate::internal::alloc_debug_assert!(false);
         return false;
     };
     let Some(block_range) = block_layout.nonempty_range(capacity.as_usize(), extend) else {
-        crate::internal::mi_assert_internal!(false);
+        crate::internal::alloc_debug_assert!(false);
         return false;
     };
     // SAFETY: the caller keeps this live page's initialized committed boundary stable for this
     // first read, before any possible commit or boundary publication.
-    if let Some(committed) = unsafe { mi_page_slice_committed(page) } {
+    if let Some(committed) = unsafe { page_slice_committed(page) } {
         let needed_size = (capacity.as_usize() + extend) * bsize;
         // SAFETY: the page-slice start and stable geometry place `needed_size` within this page's
         // allocation; this computes the same page-relative extent used by the commit policy.
-        let needed_commit = _mi_align_up(
-            unsafe { mi_page_slice_offset_of(page, needed_size) },
-            MI_PAGE_MIN_COMMIT_SIZE,
+        let needed_commit = align_up(
+            unsafe { page_slice_offset_of(page, needed_size) },
+            PAGE_MIN_COMMIT_SIZE,
         );
         if needed_commit > committed.get() {
             // SAFETY: initialized OS configuration remains stable through this assertion-only page
             // size read.
-            crate::internal::mi_assert_internal!(
-                (needed_commit - committed.get()).is_multiple_of(_mi_os_page_size_typed().get())
+            crate::internal::alloc_debug_assert!(
+                (needed_commit - committed.get()).is_multiple_of(os_page_size_typed().get())
             );
             // SAFETY: this coherent commit-and-publication epoch covers a page-backed range derived
             // from the stable slice geometry. OS configuration, current-subprocess accounting, and
             // the primitive callback state remain valid and stable; incompatible reentry and unwind
             // are excluded. The committed boundary is published only after a successful callback.
             let committed_update_succeeded = unsafe {
-                if _mi_os_commit(
-                    mi_page_slice_start(page)
+                if os_commit(
+                    page_slice_start(page)
                         .cast::<u8>()
                         .add(committed.get())
                         .cast::<c_void>(),
@@ -264,7 +264,7 @@ pub(super) unsafe fn mi_page_extend_free(
                 {
                     false
                 } else {
-                    mi_page_set_slice_committed(page, core::num::NonZeroUsize::new(needed_commit));
+                    page_set_slice_committed(page, core::num::NonZeroUsize::new(needed_commit));
                     true
                 }
             };
@@ -274,19 +274,19 @@ pub(super) unsafe fn mi_page_extend_free(
         }
     }
 
-    if MI_STAT {
+    if STATS_ENABLED {
         // SAFETY: the caller exclusively owns this live current-thread heap's statistics. Preserve
         // the pages-extended counter update before any free-list or capacity publication.
         unsafe { (*theap).stats.pages_extended.increase(1) };
     }
 
-    if extend < MI_MIN_SLICES || !MI_SECURE {
+    if extend < MIN_SLICES || !SECURE_MODE {
         // SAFETY: this coherent builder-and-capacity publication epoch exclusively owns the live
         // page's local free list and capacity. `block_range` is the same-page nonempty range now
         // backed by writable committed memory; keys and existing heads remain stable, and remote
         // publication is confined to its atomic protocol.
         unsafe {
-            mi_page_free_list_extend_typed(page_ptr, block_range);
+            extend_free_list_linear(page_ptr, block_range);
             Page::add_capacity(page, extend as u16);
         }
     } else {
@@ -294,11 +294,11 @@ pub(super) unsafe fn mi_page_extend_free(
         // backing guarantees as the plain branch. It additionally has exclusive access to this
         // heap's live random state through randomized link construction and capacity publication.
         unsafe {
-            mi_page_free_list_extend_secure_typed(theap_local, page_ptr, block_range);
+            extend_free_list_secure(theap_local, page_ptr, block_range);
             Page::add_capacity(page, extend as u16);
         }
     }
-    if MI_STAT {
+    if STATS_ENABLED {
         // SAFETY: capacity publication is complete and the caller still exclusively owns the live
         // heap statistics. Preserve the page-committed byte update after capacity.
         unsafe {

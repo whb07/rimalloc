@@ -512,7 +512,7 @@ def brokenUnmap : StepFn := fun c ord s a =>
     else none
   | _ => step c ord s a
 
-/-- Broken on purpose: `mi_free`'s local-path load of `xthread_id` may return
+/-- Broken on purpose: `free`'s local-path load of `xthread_id` may return
 any write in the page's history, ignoring what the thread already knows is
 overwritten (violating modification-order coherence). -/
 def incoherentFree : StepFn := fun c ord s a =>

@@ -11,7 +11,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use super::sys;
-use crate::internal::{MI_DEBUG, MI_SECURE};
+use crate::internal::{DEBUG_MODE, SECURE_MODE};
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
@@ -189,7 +189,7 @@ pub(crate) unsafe fn finish_decommit(
     res: Result<(), OsError>,
 ) -> Result<DecommitOutcome, OsError> {
     res?;
-    let guarded = MI_DEBUG || MI_SECURE;
+    let guarded = DEBUG_MODE || SECURE_MODE;
     if guarded {
         let _ = unsafe { mprotect(start, size, sys::PROT_NONE) };
     }
@@ -335,8 +335,7 @@ pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
             && entry[..name_bytes.len()].eq_ignore_ascii_case(name_bytes)
         {
             let value = &entry[name_bytes.len() + 1..];
-            // Truncate like upstream's `_mi_strlcpy(result, value, size)`,
-            // which keeps `size - 1` bytes, rather than dropping the value.
+            // Truncate to `result.len() - 1` bytes rather than dropping the value.
             let len = value.len().min(result.len().saturating_sub(1));
             result[..len].copy_from_slice(&value[..len]);
             return Some(len);
@@ -359,12 +358,12 @@ pub(crate) const fn encode_pthread_key(key: sys::pthread_key_t) -> u64 {
 
 const PTHREAD_KEY_INVALID: u64 = u64::MAX;
 
-/// The key whose destructor runs `_mi_thread_done` for an exiting thread.
+/// The key whose destructor runs `thread_done` for an exiting thread.
 static THREAD_EXIT_KEY: AtomicU64 = AtomicU64::new(PTHREAD_KEY_INVALID);
 
 unsafe extern "C" fn thread_exit_destructor(value: *mut c_void) {
     if !value.is_null() {
-        unsafe { crate::allocator::init::_mi_thread_done(value.cast::<ThreadHeap>()) };
+        unsafe { crate::allocator::init::thread_done(value.cast::<ThreadHeap>()) };
     }
 }
 
@@ -372,7 +371,7 @@ impl contract::Threads for super::Os {
     #[inline]
     unsafe fn exit_hook_install() {
         unsafe {
-            crate::internal::mi_assert_internal!(
+            crate::internal::alloc_debug_assert!(
                 THREAD_EXIT_KEY.load(Ordering::Acquire) == PTHREAD_KEY_INVALID
             );
             let mut created: sys::pthread_key_t = 0;
@@ -385,7 +384,7 @@ impl contract::Threads for super::Os {
         }
     }
 
-    #[cfg(mi_os_process)]
+    #[cfg(rimalloc_os_process)]
     #[inline]
     unsafe fn exit_hook_remove() {
         let key = THREAD_EXIT_KEY.swap(PTHREAD_KEY_INVALID, Ordering::AcqRel);

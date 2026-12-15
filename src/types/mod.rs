@@ -30,7 +30,7 @@ pub(crate) use scalar::{
     ThreadLocalKey, UsableSize, UsedBlockCount,
 };
 
-#[cfg(any(test, mi_export_msvc_aliases))]
+#[cfg(any(test, rimalloc_export_msvc_aliases))]
 pub(crate) use layout::CallocRequest;
 pub(crate) use layout::{
     AllocatedBlock, LayoutRequest, MallocGenericFlags, OldAllocation, PreserveBytes,
@@ -75,7 +75,7 @@ pub(crate) use page_queues::{
     FullPageQueue, FullQueue, HugePageQueue, NormalPageQueue, NormalQueue, QueuedPage,
 };
 
-#[cfg(any(test, mi_os_process))]
+#[cfg(any(test, rimalloc_os_process))]
 pub(crate) use heap::MainHeap;
 pub(crate) use heap::{OwnedHeap, ThreadHeapState};
 

@@ -9,7 +9,7 @@ use super::{page_occupancy, reset_counters, write_diagnostics_json};
 
 /// Create an opaque page-batch slow-path benchmark fixture.
 #[unsafe(no_mangle)]
-pub extern "C" fn mi_bench_page_batch_fixture_new(
+pub extern "C" fn rimalloc_bench_page_batch_fixture_new(
     kind: u8,
     len: usize,
     destination_len: usize,
@@ -23,7 +23,7 @@ pub extern "C" fn mi_bench_page_batch_fixture_new(
 /// `fixture` must be null or a live handle returned by the matching constructor,
 /// and operations on a non-null handle must be serialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mi_bench_page_batch_fixture_prepare(fixture: *mut c_void) -> bool {
+pub unsafe extern "C" fn rimalloc_bench_page_batch_fixture_prepare(fixture: *mut c_void) -> bool {
     let Some(fixture) = (unsafe { fixture.cast::<PageBatchBenchFixture>().as_ref() }) else {
         return false;
     };
@@ -37,7 +37,7 @@ pub unsafe extern "C" fn mi_bench_page_batch_fixture_prepare(fixture: *mut c_voi
 /// `fixture` must be a live, prepared handle with no concurrent operation on
 /// the same fixture.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mi_bench_page_batch_fixture_run(fixture: *mut c_void) -> bool {
+pub unsafe extern "C" fn rimalloc_bench_page_batch_fixture_run(fixture: *mut c_void) -> bool {
     let Some(fixture) = (unsafe { fixture.cast::<PageBatchBenchFixture>().as_ref() }) else {
         return false;
     };
@@ -50,26 +50,26 @@ pub unsafe extern "C" fn mi_bench_page_batch_fixture_run(fixture: *mut c_void) -
 /// `fixture` must be null or a live unique handle and must not be used after a
 /// non-null handle is destroyed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mi_bench_page_batch_fixture_destroy(fixture: *mut c_void) {
+pub unsafe extern "C" fn rimalloc_bench_page_batch_fixture_destroy(fixture: *mut c_void) {
     let fixture = fixture.cast::<PageBatchBenchFixture>();
     if fixture.is_null() {
         return;
     }
     unsafe {
         ptr::drop_in_place(fixture);
-        crate::allocator::free::mi_free(fixture.cast());
+        crate::allocator::free::free(fixture.cast());
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn mi_bench_diagnostics_reset() {
+pub extern "C" fn rimalloc_bench_diagnostics_reset() {
     reset_counters();
 }
 
 /// # Safety
 /// Both pointers must be non-null and writable for one `usize`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mi_bench_page_occupancy(
+pub unsafe extern "C" fn rimalloc_bench_page_occupancy(
     used_bytes_out: *mut usize,
     capacity_bytes_out: *mut usize,
 ) -> bool {
@@ -136,7 +136,10 @@ impl fmt::Write for JsonBuf {
 /// # Safety
 /// If `buf` is non-null, it must point to `buf_len` writable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mi_bench_diagnostics_json(buf: *mut c_char, buf_len: usize) -> usize {
+pub unsafe extern "C" fn rimalloc_bench_diagnostics_json(
+    buf: *mut c_char,
+    buf_len: usize,
+) -> usize {
     let mut out = JsonBuf::new(buf, buf_len);
     write_diagnostics_json(&mut out);
     out.finish()

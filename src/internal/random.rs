@@ -101,7 +101,7 @@ impl RandomCtx {
         let mut key = [0u8; 32];
         if use_weak || !crate::pal::random_buf(&mut key) {
             if !use_weak {
-                crate::allocator::options::_mi_warning_message_fmt(format_args!(
+                crate::allocator::options::warning_message(format_args!(
                     "unable to use secure randomness\n"
                 ));
             }
@@ -142,7 +142,7 @@ impl RandomCtx {
     /// Derives an independent stream keyed from `self` using `nonce`.
     #[inline(never)]
     pub(crate) fn split(&self, nonce: u64) -> Self {
-        crate::internal::mi_debug_assert!(self.is_initialized());
+        crate::internal::alloc_debug_assert!(self.is_initialized());
         let mut child = Self {
             input: self.input,
             output: [0; 16],
@@ -153,7 +153,7 @@ impl RandomCtx {
         child.input[13] = 0;
         child.input[14] = nonce as u32;
         child.input[15] = (nonce >> 32) as u32;
-        crate::internal::mi_debug_assert!(
+        crate::internal::alloc_debug_assert!(
             self.input[14] != child.input[14] || self.input[15] != child.input[15]
         );
         child.chacha_block();
@@ -163,7 +163,7 @@ impl RandomCtx {
     /// Returns the next non-zero random word from this generator.
     #[inline(never)]
     pub(crate) fn next_nonzero(&mut self) -> NonZeroUsize {
-        crate::internal::mi_debug_assert!(self.is_initialized());
+        crate::internal::alloc_debug_assert!(self.is_initialized());
         loop {
             let r = ((self.chacha_next32() as usize) << 32) | (self.chacha_next32() as usize);
             if let Some(nz) = NonZeroUsize::new(r) {
@@ -209,7 +209,7 @@ fn os_random_weak() -> usize {
         x = shuffle(x);
         i += 1;
     }
-    crate::internal::mi_debug_assert!(x != 0);
+    crate::internal::alloc_debug_assert!(x != 0);
     x
 }
 

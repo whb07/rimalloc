@@ -18,7 +18,7 @@ pub(crate) type pthread_key_t = c_int;
 
 pub(crate) const EINTR: c_int = 4;
 pub(crate) const EAGAIN: c_int = 35;
-#[cfg(any(test, mi_errno))]
+#[cfg(any(test, rimalloc_errno))]
 pub(crate) const ENOMEM: c_int = 12;
 pub(crate) const EINVAL: c_int = 22;
 

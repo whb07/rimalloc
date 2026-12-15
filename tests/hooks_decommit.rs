@@ -1,7 +1,7 @@
 //! Verifies `Platform::CAN_DECOMMIT = true` with `os_decommit` and `os_commit`
-//! reclaim hooks on the `hooks` backend. Build with `--cfg mi_pal="hooks"`.
+//! reclaim hooks on the `hooks` backend. Build with `--cfg rimalloc_pal="hooks"`.
 
-#![cfg(mi_pal = "hooks")]
+#![cfg(rimalloc_pal = "hooks")]
 
 use core::alloc::Layout;
 use core::ptr::NonNull;

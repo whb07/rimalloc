@@ -43,7 +43,7 @@ const VALIDATE_BATCH_BLOCKS: bool = cfg!(any(
 
 #[inline]
 unsafe fn classify_foreign_link(page: PagePtr, block: BlockPtr) -> BatchValidationError {
-    let owner = unsafe { crate::allocator::page_map::_mi_ptr_page(block.as_ptr().cast()) };
+    let owner = unsafe { crate::allocator::page_map::lookup_page(block.as_ptr().cast()) };
     if !owner.is_null() && owner != page.as_ptr() {
         BatchValidationError::DifferentPage
     } else {
@@ -185,12 +185,12 @@ impl RemoteFreeBatch {
         current: LocalFreeList,
     ) {
         let owner = owner.page();
-        crate::internal::mi_debug_assert!(owner == self.0.page);
+        crate::internal::alloc_debug_assert!(owner == self.0.page);
         unsafe { self.0.tail.set_next(owner, current.head()) };
         unsafe {
             owner.set_local_free(LocalFreeList::from_head(self.0.head));
             let used = owner.used();
-            crate::internal::mi_debug_assert!(used.get() >= self.0.len.get());
+            crate::internal::alloc_debug_assert!(used.get() >= self.0.len.get());
             owner.set_used(UsedBlockCount::new(
                 used.get().wrapping_sub(self.0.len.get()),
             ));
@@ -208,7 +208,7 @@ impl LocalFreeBatch {
         available: AvailableFreeList,
     ) -> AvailableFreeList {
         let owner = owner.page();
-        crate::internal::mi_debug_assert!(owner == self.0.page);
+        crate::internal::alloc_debug_assert!(owner == self.0.page);
         unsafe { self.0.tail.set_next(owner, available.head()) };
         AvailableFreeList::from_head(self.0.head)
     }

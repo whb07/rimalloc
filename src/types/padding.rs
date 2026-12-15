@@ -2,7 +2,7 @@
 
 use core::ptr::NonNull;
 
-use super::freelist_wrappers::{PageKeys, mi_ptr_encode_canary};
+use super::freelist_wrappers::{PageKeys, ptr_encode_canary};
 use super::ptr::{BlockPtr, PagePtr};
 use super::scalar::UsableSize;
 
@@ -20,7 +20,7 @@ pub(crate) struct PaddingCanary(u32);
 impl PaddingCanary {
     #[inline(always)]
     pub(crate) fn from_page_block_keys(page: PagePtr, block: BlockPtr, keys: PageKeys) -> Self {
-        Self(mi_ptr_encode_canary(
+        Self(ptr_encode_canary(
             page.as_ptr().cast(),
             block.as_ptr().cast(),
             keys.as_raw(),

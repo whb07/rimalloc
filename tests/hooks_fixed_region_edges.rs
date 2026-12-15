@@ -1,11 +1,11 @@
 //! Fixed-region mode at its edges, with the default address span, hosted on a
 //! POSIX system: initialization before any memory exists, a refused region
 //! that the embedder goes on using, memory that is not zero, and a region
-//! that starts at an odd address. Build with `--cfg mi_pal="hooks"`.
+//! that starts at an odd address. Build with `--cfg rimalloc_pal="hooks"`.
 //!
 //! One test in its own binary: its steps depend on their order.
 
-#![cfg(mi_pal = "hooks")]
+#![cfg(rimalloc_pal = "hooks")]
 
 use core::alloc::Layout;
 use core::ptr::NonNull;
@@ -84,7 +84,7 @@ fn release(blocks: Vec<NonNull<u8>>, tag: u8) {
 #[test]
 fn initialization_refusal_dirty_memory_and_odd_addresses() {
     // Initialized with no memory at all: allocation fails, and foreign/null
-    // pointer checks must not fault while `_mi_page_map` is still null.
+    // pointer checks must not fault while `PAGE_MAP` is still null.
     hooks::init();
     let stack_word = 0usize;
     let foreign = core::ptr::addr_of!(stack_word).cast::<u8>();

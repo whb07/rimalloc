@@ -1,23 +1,23 @@
 //! Checks the selected backend against the contract in `contract.rs`.
 
-#[cfg(all(target_os = "macos", mi_os_process))]
+#[cfg(all(target_os = "macos", rimalloc_os_process))]
 mod apple;
-#[cfg(mi_pal = "hooks")]
+#[cfg(rimalloc_pal = "hooks")]
 mod hooks_host;
-#[cfg(all(target_os = "macos", mi_os_process))]
+#[cfg(all(target_os = "macos", rimalloc_os_process))]
 mod sys_apple;
-#[cfg(all(target_os = "freebsd", mi_os_process))]
+#[cfg(all(target_os = "freebsd", rimalloc_os_process))]
 mod sys_freebsd;
-#[cfg(all(any(target_os = "linux", target_os = "android"), mi_os_process))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), rimalloc_os_process))]
 mod sys_linux;
-#[cfg(all(windows, mi_os_process))]
+#[cfg(all(windows, rimalloc_os_process))]
 mod sys_windows;
 
 use core::ffi::c_void;
 use core::ptr;
 
 use super::{ThreadSlot, thread_id, tls_get, tls_set};
-use crate::types::{MI_PAGE_FLAG_MASK, MI_THREADID_ABANDONED_MAPPED};
+use crate::types::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
 
 fn slots() -> [*mut c_void; ThreadSlot::COUNT] {
     [
@@ -50,15 +50,15 @@ fn run_in_new_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'stati
 fn thread_id_meets_the_contract() {
     let tid = thread_id().get();
     assert_eq!(tid, thread_id().get());
-    assert_eq!(tid, crate::allocator::init::_mi_thread_id());
+    assert_eq!(tid, crate::allocator::init::current_thread_id());
     assert!(tid > 1);
-    assert_eq!(tid & MI_PAGE_FLAG_MASK, 0);
-    assert_ne!(tid, MI_THREADID_ABANDONED_MAPPED);
+    assert_eq!(tid & PAGE_FLAG_MASK, 0);
+    assert_ne!(tid, THREADID_ABANDONED_MAPPED);
 
     let child = run_in_new_thread(|| thread_id().get());
     assert!(child > 1);
-    assert_eq!(child & MI_PAGE_FLAG_MASK, 0);
-    assert_ne!(child, MI_THREADID_ABANDONED_MAPPED);
+    assert_eq!(child & PAGE_FLAG_MASK, 0);
+    assert_ne!(child, THREADID_ABANDONED_MAPPED);
     assert_ne!(tid, child);
 }
 
@@ -90,7 +90,7 @@ fn slots_start_at_their_initial_values_on_a_new_thread() {
         assert_eq!(libc::pthread_join(thread, ptr::null_mut()), 0);
     }
 
-    let theap_empty = crate::allocator::init::__mi_theap_empty() as usize;
+    let theap_empty = crate::allocator::init::empty_theap() as usize;
     let locals_empty = ptr::from_ref(&crate::allocator::threadlocal::THREAD_LOCALS_EMPTY) as usize;
     let expected = if super::TLS_INIT_AS_NULL {
         [0; ThreadSlot::COUNT]
@@ -142,29 +142,29 @@ fn a_slot_is_private_to_its_thread() {
     });
 }
 
-/// An explicit `mi_thread_done` must disarm the exit hook, or the destructor
+/// An explicit `thread_done` must disarm the exit hook, or the destructor
 /// would run on a heap that has already been released.
-#[cfg(all(unix, mi_os_process))]
+#[cfg(all(unix, rimalloc_os_process))]
 #[test]
 fn explicit_thread_done_disarms_the_exit_hook() {
-    use crate::allocator::init::{_mi_thread_done, mi_thread_init};
+    use crate::allocator::init::{thread_done, thread_init};
 
     let key = super::backend::thread_exit_key();
     let cleared = run_in_new_thread(move || {
         let mut cleared = true;
         for _ in 0..3 {
-            mi_thread_init();
+            thread_init();
             // SAFETY: initialization registered the process-lifetime key;
             // `pthread_getspecific` only reads this thread's value.
             assert!(!unsafe { libc::pthread_getspecific(key) }.is_null());
-            unsafe { _mi_thread_done(core::ptr::null_mut()) };
+            unsafe { thread_done(core::ptr::null_mut()) };
             // SAFETY: the key stays registered after thread teardown. Only the
             // pointer value is inspected, never the released heap.
             cleared &= unsafe { libc::pthread_getspecific(key) }.is_null();
         }
         // Restore a live association even when testing a broken version, so
         // its stale destructor cannot run while the failure is reported.
-        mi_thread_init();
+        thread_init();
         cleared
     });
     assert!(
@@ -173,11 +173,11 @@ fn explicit_thread_done_disarms_the_exit_hook() {
     );
 }
 
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[test]
 fn process_hooks_are_registered_with_the_loader() {
     // The attach hook is what ends preloading.
-    assert!(!crate::allocator::init::_mi_preloading());
+    assert!(!crate::allocator::init::is_preloading());
 }
 
 #[test]
@@ -256,7 +256,7 @@ fn prop_memcpy_and_memset_preserve_neighbors_across_sizes_and_alignments() {
     }
 }
 
-#[cfg(all(unix, mi_os_process))]
+#[cfg(all(unix, rimalloc_os_process))]
 #[test]
 fn write_stderr_preserves_errno_even_when_write_fails() {
     // Isolate FD 2 manipulation in a subprocess so parallel unit tests in the
@@ -288,7 +288,7 @@ fn write_stderr_preserves_errno_even_when_write_fails() {
     assert!(status.success(), "child process failed: {status}");
 }
 
-#[cfg(all(unix, mi_os_process))]
+#[cfg(all(unix, rimalloc_os_process))]
 #[test]
 fn decommit_failure_returns_err() {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
@@ -305,7 +305,7 @@ fn decommit_failure_returns_err() {
 /// process: changing the environment in this multi-threaded test binary would
 /// race other tests reading it.
 #[cfg(all(
-    mi_os_process,
+    rimalloc_os_process,
     any(target_os = "linux", target_os = "macos", target_os = "freebsd")
 ))]
 #[test]

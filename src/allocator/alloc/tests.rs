@@ -1,6 +1,6 @@
 use super::*;
-use crate::allocator::free::mi_free;
-use crate::allocator::thread_heap::mi_theap_is_initialized;
+use crate::allocator::free::free;
+use crate::allocator::thread_heap::theap_is_initialized;
 
 type Entry = unsafe fn(usize) -> *mut c_void;
 
@@ -9,19 +9,19 @@ fn empty() -> *mut ThreadHeap {
 }
 
 // Every small entry point on the inline fast path. On a fresh thread both the default heap and
-// the explicit `_mi_theap_empty` are the uninitialized empty sentinel.
+// the explicit `THEAP_EMPTY` are the uninitialized empty sentinel.
 const SMALL_ENTRIES: [(&str, Entry, bool); 5] = [
-    ("mi_malloc", |n| mi_malloc(n), false),
-    ("mi_zalloc", |n| mi_zalloc(n), true),
-    ("mi_calloc", |n| mi_calloc(1, n), true),
+    ("malloc", |n| malloc(n), false),
+    ("zalloc", |n| zalloc(n), true),
+    ("calloc", |n| calloc(1, n), true),
     (
-        "mi_theap_malloc_zero_fast(default)",
-        |n| unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), n, false) },
+        "theap_alloc_fast(default)",
+        |n| unsafe { theap_alloc_fast(default_theap(), n, false) },
         false,
     ),
     (
-        "mi_theap_malloc_zero_fast(empty)",
-        |n| unsafe { mi_theap_malloc_zero_fast(empty(), n, false) },
+        "theap_alloc_fast(empty)",
+        |n| unsafe { theap_alloc_fast(empty(), n, false) },
         false,
     ),
 ];
@@ -53,7 +53,7 @@ extern "C" fn first_alloc(arg: *mut c_void) -> *mut c_void {
     let (entry, zeroed, failure) = unsafe { &mut *arg.cast::<FirstAlloc>() };
     // SAFETY: the default slot read is thread-local, and a nonnull `p` is a live 64-byte block.
     *failure = unsafe {
-        if !ptr::eq(_mi_theap_default(), empty()) {
+        if !ptr::eq(default_theap(), empty()) {
             Some("thread heap already initialized")
         } else {
             let p = entry(64);
@@ -61,7 +61,7 @@ extern "C" fn first_alloc(arg: *mut c_void) -> *mut c_void {
                 Some("first allocation returned null")
             } else {
                 let bytes = core::slice::from_raw_parts(p.cast::<u8>(), 64);
-                let failure = if !mi_theap_is_initialized(_mi_theap_default()) {
+                let failure = if !theap_is_initialized(default_theap()) {
                     Some("thread heap not initialized")
                 } else if *zeroed && bytes.iter().any(|&b| b != 0) {
                     Some("memory not zeroed")
@@ -69,7 +69,7 @@ extern "C" fn first_alloc(arg: *mut c_void) -> *mut c_void {
                     None
                 };
                 ptr::write_bytes(p.cast::<u8>(), 0xAB, 64);
-                mi_free(p);
+                free(p);
                 failure
             }
         }
@@ -110,11 +110,11 @@ fn first_small_allocation_on_a_thread_resolves_the_empty_sentinel() {
 }
 
 // Core reallocation must preserve the original block without mutating `errno`.
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[test]
 fn realloc_of_an_unallocatable_size_preserves_errno_and_keeps_the_block() {
     unsafe {
-        let p = mi_malloc(32);
+        let p = malloc(32);
         assert!(!p.is_null());
         p.cast::<u8>().write_bytes(0x5a, 32);
         for zero in [false, true] {
@@ -128,15 +128,15 @@ fn realloc_of_an_unallocatable_size_preserves_errno_and_keeps_the_block() {
                 .iter()
                 .all(|&b| b == 0x5a)
         );
-        crate::allocator::free::mi_free(p);
+        crate::allocator::free::free(p);
     }
 }
 
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[test]
 fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
-    unsafe { crate::allocator::init::mi_process_init() };
-    let os_page = crate::allocator::os::_mi_os_page_size();
+    unsafe { crate::allocator::init::process_init() };
+    let os_page = crate::allocator::os::os_page_size();
     assert!(os_page >= 4096 && os_page.is_power_of_two());
     let mut prev = 0usize;
     for req in [
@@ -153,8 +153,9 @@ fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
         16 * 1024 * 1024,
         16 * 1024 * 1024 + 1,
     ] {
-        let good =
-            crate::allocator::page::bins::mi_good_size_typed(crate::types::RequestedSize::new(req));
+        let good = crate::allocator::page::bins::rounded_alloc_size_typed(
+            crate::types::RequestedSize::new(req),
+        );
         assert!(good >= req.max(core::mem::size_of::<usize>()));
         assert!(good >= prev);
         if req >= 16 * 1024 * 1024 {
@@ -169,7 +170,7 @@ static GUARDED_OPTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Guarded blocks destroyed with their heap are never freed, so their guard pages are still
 /// protected when the page returns to the arena; the next allocation there must not fault.
-#[cfg(all(feature = "guarded", mi_os_process))]
+#[cfg(all(feature = "guarded", rimalloc_os_process))]
 #[test]
 fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
     // In a process of its own: a test running beside this one could take the
@@ -186,18 +187,18 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         return;
     }
     std::thread::spawn(|| unsafe {
-        crate::allocator::init::mi_thread_init();
+        crate::allocator::init::thread_init();
         // Nothing below may be sampled as guarded except the heap's own blocks.
-        (*crate::allocator::init::_mi_theap_default())
+        (*crate::allocator::init::default_theap())
             .guarded
             .set_sample_rate(0);
 
-        let heap = crate::allocator::heap::mi_heap_new();
+        let heap = crate::allocator::heap::heap_create();
         assert!(!heap.is_null());
         // The first allocation creates the heap's thread heap.
         assert!(heap_alloc_with_usable(heap, 3000, false).is_some());
-        let theap = crate::allocator::init::_mi_heap_theap_peek(heap);
-        assert!(mi_theap_is_initialized(theap));
+        let theap = crate::allocator::init::heap_theap_peek(heap);
+        assert!(theap_is_initialized(theap));
         (*theap).guarded = crate::internal::guarded::GuardedSampler::from_clamped(1, 131_072, 1, 1);
 
         let mut block_size = 0;
@@ -206,19 +207,19 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
             let p = heap_alloc_with_usable(heap, 3000, false)
                 .expect("guarded heap alloc")
                 .as_c_void();
-            let page = crate::allocator::page_map::_mi_ptr_page(p);
-            assert!(crate::allocator::page::mi_page_has_interior_pointers(page));
-            block_size = crate::allocator::page::mi_page_block_size(page);
+            let page = crate::allocator::page_map::lookup_page(p);
+            assert!(crate::allocator::page::page_has_interior_pointers(page));
+            block_size = crate::allocator::page::page_block_size(page);
             guarded.push(p as usize);
         }
-        crate::allocator::heap::mi_heap_destroy(heap);
+        crate::allocator::heap::heap_destroy(heap);
 
         // Same size class from the default heap: the arena reuses the slices just released.
         let size = block_size - 64;
         let mut reused = false;
         let mut live = Vec::new();
         for _ in 0..64 {
-            let q = mi_malloc(size).cast::<u8>();
+            let q = malloc(size).cast::<u8>();
             assert!(!q.is_null());
             q.write_bytes(0xa5, size);
             let q = q as usize;
@@ -230,7 +231,7 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
             "the destroyed heap's page was not reused, so this test covered nothing"
         );
         for q in live {
-            crate::allocator::free::mi_free(q as *mut c_void);
+            crate::allocator::free::free(q as *mut c_void);
         }
     })
     .join()
@@ -246,8 +247,8 @@ fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     std::thread::spawn(|| unsafe {
-        crate::allocator::init::mi_thread_init();
-        let theap = crate::allocator::init::_mi_theap_default();
+        crate::allocator::init::thread_init();
+        let theap = crate::allocator::init::default_theap();
         assert!(!theap.is_null());
         (*theap).guarded = crate::internal::guarded::GuardedSampler::from_clamped(1, 131_072, 1, 1);
 
@@ -329,8 +330,8 @@ fn guarded_sampling_skips_the_inner_allocation_of_an_over_aligned_request() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     std::thread::spawn(|| unsafe {
-        crate::allocator::init::mi_thread_init();
-        let theap = crate::allocator::init::_mi_theap_default();
+        crate::allocator::init::thread_init();
+        let theap = crate::allocator::init::default_theap();
         assert!(!theap.is_null());
         // The request is below the guarded range, but the over-allocation
         // that aligns it (`size + align - 1`) is inside it.
@@ -365,8 +366,8 @@ fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
         true,
     );
     let result = std::thread::spawn(|| unsafe {
-        crate::allocator::init::mi_thread_init();
-        let theap = crate::allocator::init::_mi_theap_default();
+        crate::allocator::init::thread_init();
+        let theap = crate::allocator::init::default_theap();
         assert!(!theap.is_null());
         (*theap).guarded = crate::internal::guarded::GuardedSampler::from_clamped(1, 4096, 1, 1);
 
@@ -432,13 +433,13 @@ fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
     );
     let overalloc_failure = first_alloc_on_fresh_thread(
         |_| unsafe {
-            let p = crate::allocator::aligned::mi_malloc_aligned(4100, 64);
+            let p = crate::allocator::aligned::alloc_aligned(4100, 64);
             if !p.is_null() && (p as usize).is_multiple_of(64) {
                 ptr::write_bytes(p.cast::<u8>(), 0x5a, 4100);
                 p
             } else {
                 if !p.is_null() {
-                    mi_free(p);
+                    free(p);
                 }
                 ptr::null_mut()
             }
@@ -452,17 +453,17 @@ fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
     crate::allocator::options::option_set(crate::allocator::options::OptionId::GuardedMin, 1);
     let sampled_failure = first_alloc_on_fresh_thread(
         |_| unsafe {
-            let p = crate::allocator::aligned::mi_malloc_aligned(64, 32);
+            let p = crate::allocator::aligned::alloc_aligned(64, 32);
             if !p.is_null()
                 && (p as usize).is_multiple_of(32)
-                && crate::allocator::page::mi_page_has_interior_pointers(
-                    crate::allocator::page_map::_mi_ptr_page(p),
+                && crate::allocator::page::page_has_interior_pointers(
+                    crate::allocator::page_map::lookup_page(p),
                 )
             {
                 p
             } else {
                 if !p.is_null() {
-                    mi_free(p);
+                    free(p);
                 }
                 ptr::null_mut()
             }
@@ -500,8 +501,8 @@ fn guarded_zeroed_realloc_returns_zeros_and_large_guarded_places_guard_page_tigh
         crate::allocator::options::option_get(crate::allocator::options::OptionId::GuardedPrecise);
 
     let result = std::thread::spawn(|| unsafe {
-        crate::allocator::init::mi_thread_init();
-        let theap = crate::allocator::init::_mi_theap_default();
+        crate::allocator::init::thread_init();
+        let theap = crate::allocator::init::default_theap();
         assert!(!theap.is_null());
 
         // Regression: zeroed realloc of guarded allocations must never leak
@@ -531,7 +532,7 @@ fn guarded_zeroed_realloc_returns_zeros_and_large_guarded_places_guard_page_tigh
         let huge_layout = Layout::from_size_align(huge_size, 16).unwrap();
         let huge = crate::Rimalloc.allocate(huge_layout).unwrap();
         assert_eq!(
-            crate::allocator::free::mi_usable_size(huge.as_ptr().cast()),
+            crate::allocator::free::usable_size(huge.as_ptr().cast()),
             huge_size
         );
         crate::Rimalloc.deallocate(huge.cast(), huge_layout);
@@ -544,7 +545,7 @@ fn guarded_zeroed_realloc_returns_zeros_and_large_guarded_places_guard_page_tigh
             let edge_layout = Layout::from_size_align(edge_size, 1).unwrap();
             let edge = crate::Rimalloc.allocate(edge_layout).unwrap();
             assert_eq!(
-                crate::allocator::free::mi_usable_size(edge.as_ptr().cast()),
+                crate::allocator::free::usable_size(edge.as_ptr().cast()),
                 edge_size
             );
             crate::Rimalloc.deallocate(edge.cast(), edge_layout);
@@ -573,8 +574,8 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
         crate::allocator::options::option_get(crate::allocator::options::OptionId::GuardedPrecise);
 
     let result = std::thread::spawn(|| unsafe {
-        crate::allocator::init::mi_thread_init();
-        let theap = crate::allocator::init::_mi_theap_default();
+        crate::allocator::init::thread_init();
+        let theap = crate::allocator::init::default_theap();
         assert!(!theap.is_null());
 
         for precise in [false, true] {
@@ -589,20 +590,20 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
             let alignments = [1usize, 2, 4, 8, 16, 32, 64, 128, 256, 4096];
 
             // Deterministic zero-size coverage across every alignment, including
-            // `mi_malloc_aligned`, `mi_zalloc_aligned`, and aligned realloc-to-zero.
+            // `alloc_aligned`, `zalloc_aligned`, and aligned realloc-to-zero.
             for &align in &alignments {
-                let p = crate::allocator::aligned::mi_malloc_aligned(0, align);
+                let p = crate::allocator::aligned::alloc_aligned(0, align);
                 assert!(!p.is_null());
                 assert_eq!(p.addr() % align, 0);
-                assert!(crate::allocator::free::mi_usable_size(p) >= 1);
+                assert!(crate::allocator::free::usable_size(p) >= 1);
                 // Would SIGSEGV immediately if `p == guard_page` (`PROT_NONE`).
                 *p.cast::<u8>() = 0x5A;
-                crate::allocator::free::mi_free(p);
+                crate::allocator::free::free(p);
 
-                let z = crate::allocator::aligned::mi_zalloc_aligned(0, align);
+                let z = crate::allocator::aligned::zalloc_aligned(0, align);
                 assert!(!z.is_null());
                 assert_eq!(z.addr() % align, 0);
-                assert!(crate::allocator::free::mi_usable_size(z) >= 1);
+                assert!(crate::allocator::free::usable_size(z) >= 1);
                 assert_eq!(*z.cast::<u8>(), 0);
                 *z.cast::<u8>() = 0xA5;
 
@@ -613,9 +614,9 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
                 .expect("guarded aligned realloc to zero must succeed");
                 let rp = r.as_c_void();
                 assert_eq!(rp.addr() % align, 0);
-                assert!(crate::allocator::free::mi_usable_size(rp) >= 1);
+                assert!(crate::allocator::free::usable_size(rp) >= 1);
                 assert_eq!(*rp.cast::<u8>(), 0);
-                crate::allocator::free::mi_free(rp);
+                crate::allocator::free::free(rp);
             }
 
             // Randomized `(size, alignment)` pairs (including odd sizes and size 0).
@@ -629,13 +630,13 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
                 };
                 let zero = rng.gen_bool(0.5);
                 let p = if zero {
-                    crate::allocator::aligned::mi_zalloc_aligned(size, align)
+                    crate::allocator::aligned::zalloc_aligned(size, align)
                 } else {
-                    crate::allocator::aligned::mi_malloc_aligned(size, align)
+                    crate::allocator::aligned::alloc_aligned(size, align)
                 };
                 assert!(!p.is_null());
                 assert_eq!(p.addr() % align, 0);
-                let usable = crate::allocator::free::mi_usable_size(p);
+                let usable = crate::allocator::free::usable_size(p);
                 assert!(usable >= size.max(1));
                 if zero && size > 0 {
                     assert!(
@@ -645,7 +646,7 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
                     );
                 }
                 p.cast::<u8>().write_bytes(0x3C, size.max(1));
-                crate::allocator::free::mi_free(p);
+                crate::allocator::free::free(p);
             }
         }
     })

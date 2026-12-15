@@ -391,7 +391,7 @@ impl ForeignPage {
         let mut expected = atomic_tf.load_relaxed();
         let (previous, published) = loop {
             unsafe {
-                crate::types::freelist_wrappers::mi_block_set_nextx_typed(
+                crate::types::freelist_wrappers::set_block_next_with_keys(
                     page_ptr,
                     block,
                     expected.head(),

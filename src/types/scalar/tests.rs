@@ -4,7 +4,7 @@ use super::*;
 fn requested_size_padding_checks_overflow() {
     assert!(RequestedSize::new(16).checked_padded().is_ok());
     let largest = RequestedSize::new(usize::MAX).checked_padded();
-    if crate::types::MI_PADDING_SIZE == 0 {
+    if crate::types::PADDING_SIZE == 0 {
         assert_eq!(largest.unwrap().get(), usize::MAX);
     } else {
         assert_eq!(largest, Err(AllocSizeError::Overflow));
@@ -66,19 +66,19 @@ fn scalar_constructor_boundaries_cover_overflow_and_limits() {
 
 #[test]
 fn block_size_usable_subtracts_padding_domain() {
-    let raw = crate::types::MI_PADDING_SIZE + 64;
+    let raw = crate::types::PADDING_SIZE + 64;
     let block = unsafe { BlockSize::new_unchecked(raw) };
     assert_eq!(block.usable().get(), 64);
 }
 
 #[test]
 fn wsize_rounds_byte_size_up_to_words() {
-    use crate::internal::_mi_wsize_from_size;
+    use crate::internal::words_for_bytes;
     let word = core::mem::size_of::<usize>();
-    assert_eq!(_mi_wsize_from_size(0), 0);
-    assert_eq!(_mi_wsize_from_size(1), 1);
-    assert_eq!(_mi_wsize_from_size(word), 1);
-    assert_eq!(_mi_wsize_from_size(word + 1), 2);
+    assert_eq!(words_for_bytes(0), 0);
+    assert_eq!(words_for_bytes(1), 1);
+    assert_eq!(words_for_bytes(word), 1);
+    assert_eq!(words_for_bytes(word + 1), 2);
 }
 
 #[test]
@@ -143,10 +143,10 @@ fn diagnostic_variants_are_distinct() {
 fn bin_rejects_indexes_outside_page_queue_table() {
     assert_eq!(Bin::new(0).map(|bin| bin.0), Some(0));
     assert_eq!(
-        Bin::new((crate::types::MI_BIN_COUNT - 1) as u16).map(|bin| bin.0),
-        Some((crate::types::MI_BIN_COUNT - 1) as u16)
+        Bin::new((crate::types::BIN_COUNT - 1) as u16).map(|bin| bin.0),
+        Some((crate::types::BIN_COUNT - 1) as u16)
     );
-    assert!(Bin::new(crate::types::MI_BIN_COUNT as u16).is_none());
+    assert!(Bin::new(crate::types::BIN_COUNT as u16).is_none());
 
     let unchecked = unsafe { Bin::new_unchecked(3) };
     assert_eq!(unchecked.0, 3);
@@ -156,12 +156,12 @@ fn bin_rejects_indexes_outside_page_queue_table() {
 fn arena_index_rejects_indexes_outside_arena_table() {
     assert_eq!(ArenaIndex::new(0).map(ArenaIndex::get), Some(0));
     assert_eq!(
-        ArenaIndex::new((crate::types::MI_MAX_ARENAS - 1) as u16).map(ArenaIndex::get),
-        Some((crate::types::MI_MAX_ARENAS - 1) as u16)
+        ArenaIndex::new((crate::types::MAX_ARENAS - 1) as u16).map(ArenaIndex::get),
+        Some((crate::types::MAX_ARENAS - 1) as u16)
     );
-    assert!(ArenaIndex::new(crate::types::MI_MAX_ARENAS as u16).is_none());
+    assert!(ArenaIndex::new(crate::types::MAX_ARENAS as u16).is_none());
     assert_eq!(ArenaIndex::from_usize(1).map(ArenaIndex::get), Some(1));
-    assert!(ArenaIndex::from_usize(crate::types::MI_MAX_ARENAS).is_none());
+    assert!(ArenaIndex::from_usize(crate::types::MAX_ARENAS).is_none());
     assert!(ArenaIndex::from_usize(u16::MAX as usize + 1).is_none());
 
     let unchecked = unsafe { ArenaIndex::new_unchecked(3) };
@@ -172,19 +172,20 @@ fn arena_index_rejects_indexes_outside_arena_table() {
 fn page_map_indexes_enforce_domain_bounds() {
     assert_eq!(PageMapIndex::new(0).map(PageMapIndex::get), Some(0));
     assert_eq!(
-        PageMapIndex::new(crate::allocator::page_map::MI_PAGE_MAP_COUNT - 1).map(PageMapIndex::get),
-        Some(crate::allocator::page_map::MI_PAGE_MAP_COUNT - 1)
+        PageMapIndex::new(crate::allocator::page_map::PAGE_MAP_MAX_COUNT - 1)
+            .map(PageMapIndex::get),
+        Some(crate::allocator::page_map::PAGE_MAP_MAX_COUNT - 1)
     );
-    assert!(PageMapIndex::new(crate::allocator::page_map::MI_PAGE_MAP_COUNT).is_none());
+    assert!(PageMapIndex::new(crate::allocator::page_map::PAGE_MAP_MAX_COUNT).is_none());
     assert!(PageMapIndex::new(usize::MAX).is_none());
 
     assert_eq!(PageMapSubIndex::new(0).map(PageMapSubIndex::get), Some(0));
     assert_eq!(
-        PageMapSubIndex::new(crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT - 1)
+        PageMapSubIndex::new(crate::allocator::page_map::PAGE_MAP_SUB_COUNT - 1)
             .map(PageMapSubIndex::get),
-        Some(crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT - 1)
+        Some(crate::allocator::page_map::PAGE_MAP_SUB_COUNT - 1)
     );
-    assert!(PageMapSubIndex::new(crate::allocator::page_map::MI_PAGE_MAP_SUB_COUNT).is_none());
+    assert!(PageMapSubIndex::new(crate::allocator::page_map::PAGE_MAP_SUB_COUNT).is_none());
     assert!(PageMapSubIndex::new(usize::MAX).is_none());
 }
 

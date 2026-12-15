@@ -4,7 +4,7 @@
 //! mode every 2 MiB region a process touches becomes resident; arenas start each thread's search
 //! in a different chunk, so a small multi-threaded process holds several mostly empty huge pages.
 //! Here arenas are reserved without the request. The first time the arenas have handed out
-//! `MI_THP_ARENA_THRESHOLD` of pages, every arena and every later reservation asks for them, and what
+//! `THP_ARENA_THRESHOLD` of pages, every arena and every later reservation asks for them, and what
 //! the arenas already hold is collapsed into huge pages, so a heap that grew past the threshold is
 //! covered as under C (`larsonN`: 76 of 82 MiB, against 42 without the collapse). An arena
 //! reserved while another thread arms may miss the request; it then only runs without huge pages.
@@ -14,7 +14,7 @@ use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// Arena page bytes in use above which huge pages are requested.
-const MI_THP_ARENA_THRESHOLD: usize = 32 * MI_MIB;
+const THP_ARENA_THRESHOLD: usize = 32 * MIB;
 
 static ARENA_PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static THP_ARMED: AtomicBool = AtomicBool::new(false);
@@ -23,13 +23,13 @@ static THP_ARMED: AtomicBool = AtomicBool::new(false);
 ///
 /// # Safety
 /// `subproc` must be the live subprocess whose arenas served the pages.
-pub(super) unsafe fn mi_arena_thp_pages_added(subproc: SubprocPtr, bytes: usize) {
+pub(super) unsafe fn thp_pages_added(subproc: SubprocPtr, bytes: usize) {
     // Once armed the count is no longer needed.
     if THP_ARMED.load(Ordering::Relaxed) {
         return;
     }
     let total = ARENA_PAGE_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    if total < MI_THP_ARENA_THRESHOLD || THP_ARMED.swap(true, Ordering::AcqRel) {
+    if total < THP_ARENA_THRESHOLD || THP_ARMED.swap(true, Ordering::AcqRel) {
         return;
     }
     let allow_thp =
@@ -42,7 +42,7 @@ pub(super) unsafe fn mi_arena_thp_pages_added(subproc: SubprocPtr, bytes: usize)
             let slices = (*arena_raw).slice_count;
             crate::pal::thp_enable(
                 core::ptr::NonNull::new_unchecked(arena_raw.cast::<u8>()),
-                mi_size_of_slices(slices),
+                size_of_slices(slices),
                 allow_thp,
             );
         }
@@ -50,7 +50,7 @@ pub(super) unsafe fn mi_arena_thp_pages_added(subproc: SubprocPtr, bytes: usize)
 }
 
 /// Count `bytes` of arena pages returned.
-pub(super) fn mi_arena_thp_pages_removed(bytes: usize) {
+pub(super) fn thp_pages_removed(bytes: usize) {
     if !THP_ARMED.load(Ordering::Relaxed) {
         ARENA_PAGE_BYTES.fetch_sub(bytes, Ordering::Relaxed);
     }
@@ -69,13 +69,12 @@ mod tests {
         }
         // SAFETY: each block is allocated and freed once on this thread.
         unsafe {
-            let blocks: [*mut c_void; 16] = core::array::from_fn(|_| {
-                crate::allocator::alloc::mi_malloc(MI_THP_ARENA_THRESHOLD / 8)
-            });
+            let blocks: [*mut c_void; 16] =
+                core::array::from_fn(|_| crate::allocator::alloc::malloc(THP_ARENA_THRESHOLD / 8));
             assert!(blocks.iter().all(|p| !p.is_null()));
             assert!(THP_ARMED.load(Ordering::Relaxed));
             for p in blocks {
-                crate::allocator::free::mi_free(p);
+                crate::allocator::free::free(p);
             }
         }
     }

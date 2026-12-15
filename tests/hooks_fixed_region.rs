@@ -1,11 +1,11 @@
 //! The no-OS backend in fixed-region mode: no page allocator, memory donated
 //! once, and a page map based above zero. Build with
-//! `--cfg mi_pal="hooks"`.
+//! `--cfg rimalloc_pal="hooks"`.
 //!
 //! Everything runs in one test because the mode is process-wide: the region
 //! must be donated before the first allocation.
 
-#![cfg(mi_pal = "hooks")]
+#![cfg(rimalloc_pal = "hooks")]
 
 use core::alloc::Layout;
 use core::ptr::NonNull;

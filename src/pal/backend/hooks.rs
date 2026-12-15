@@ -9,7 +9,7 @@ use core::ffi::{c_int, c_void};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use crate::allocator::arena::{MI_ARENA_MIN_SIZE, MI_ARENA_SLICE_ALIGN};
+use crate::allocator::arena::{ARENA_MIN_SIZE, ARENA_SLICE_ALIGN};
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
     PageAccess, RawLock as _,
@@ -22,7 +22,7 @@ pub(crate) use tls::Tls;
 // The allocator reports its own errors with these numbers; there is no C
 // library `errno` to match.
 pub(crate) const ENOMEM: c_int = 12;
-#[cfg(any(test, mi_errno))]
+#[cfg(any(test, rimalloc_errno))]
 pub(crate) const EINVAL: c_int = 22;
 
 /// IRQ- and preemption-aware test-and-test-and-set spinlock for freestanding
@@ -436,9 +436,8 @@ pub mod api {
     use core::ptr::NonNull;
 
     use super::{
-        CARVE_CURSOR, CARVE_END, CARVE_IS_ZERO, CARVE_OWNER, MI_ARENA_MIN_SIZE,
-        MI_ARENA_SLICE_ALIGN, Ordering, REGION_LOCK, address_base, address_span, config,
-        has_os_alloc, tls,
+        ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, CARVE_CURSOR, CARVE_END, CARVE_IS_ZERO, CARVE_OWNER,
+        Ordering, REGION_LOCK, address_base, address_span, config, has_os_alloc, tls,
     };
     use crate::pal::contract::{RawLock as _, Tls as _};
 
@@ -452,7 +451,7 @@ pub mod api {
     pub const MIN_ARENA_SIZE_FLOOR: usize = 2 * 1024 * 1024;
 
     /// Maximum supported value of [`Platform::MIN_ARENA_SIZE`] (32 MiB).
-    pub const MAX_ARENA_SIZE_FLOOR: usize = MI_ARENA_MIN_SIZE;
+    pub const MAX_ARENA_SIZE_FLOOR: usize = ARENA_MIN_SIZE;
 
     /// A page range returned by [`Platform::os_alloc`].
     #[derive(Clone, Copy, Debug)]
@@ -670,7 +669,7 @@ pub mod api {
     const MAX_PAGE_SIZE: usize = if cfg!(feature = "secure") {
         16 * 1024
     } else {
-        MI_ARENA_SLICE_ALIGN
+        ARENA_SLICE_ALIGN
     };
 
     impl PlatformConfig {
@@ -691,7 +690,7 @@ pub mod api {
             assert!(
                 P::MIN_ARENA_SIZE >= MIN_ARENA_SIZE_FLOOR
                     && P::MIN_ARENA_SIZE <= MAX_ARENA_SIZE_FLOOR
-                    && P::MIN_ARENA_SIZE.is_multiple_of(MI_ARENA_SLICE_ALIGN),
+                    && P::MIN_ARENA_SIZE.is_multiple_of(ARENA_SLICE_ALIGN),
                 "Platform::MIN_ARENA_SIZE must be a 64 KiB multiple between 2 MiB and 32 MiB"
             );
             assert!(
@@ -743,7 +742,7 @@ pub mod api {
     pub fn init() {
         // SAFETY: process initialization runs once and is safe to request
         // from any thread.
-        unsafe { crate::allocator::init::mi_process_init() };
+        unsafe { crate::allocator::init::process_init() };
     }
 
     /// Attempts a lock-free, non-blocking allocation strictly from the calling
@@ -823,15 +822,15 @@ pub mod api {
         // region lock and its IRQ mask.
         let fixed_region = !has_os_alloc();
         REGION_LOCK.lock();
-        let arena_end = end & !(MI_ARENA_SLICE_ALIGN - 1);
+        let arena_end = end & !(ARENA_SLICE_ALIGN - 1);
         let aligned_arena_begin = |from: usize| {
-            from.checked_next_multiple_of(MI_ARENA_SLICE_ALIGN)
+            from.checked_next_multiple_of(ARENA_SLICE_ALIGN)
                 .filter(|&b| arena_end > b && arena_end - b >= min_arena)
         };
         // Refuse a region that is too small before anything is put in it.
         let reserve = if fixed_region {
             // SAFETY: `init` set up the platform's memory configuration.
-            crate::allocator::page_map::_mi_page_map_reserve_bound(end - begin)
+            crate::allocator::page_map::page_map_reserve_bound(end - begin)
         } else {
             0
         };
@@ -857,10 +856,7 @@ pub mod api {
         // SAFETY: the process is initialized, the caller owns the range, and
         // the lock keeps other threads from creating the page map.
         let mapped = unsafe {
-            crate::allocator::page_map::_mi_page_map_ensure_range(
-                start.as_ptr().cast(),
-                end - begin,
-            )
+            crate::allocator::page_map::page_map_ensure_range(start.as_ptr().cast(), end - begin)
         };
         let arena_begin = if fixed_region {
             CARVE_OWNER.store(0, Ordering::Release);
@@ -873,15 +869,15 @@ pub mod api {
         // tail too small to be an arena is left unused.
         let managed = mapped
             && aligned_arena_begin(arena_begin).is_some_and(|mut arena_begin| {
-                let max_arena = crate::allocator::arena::mi_arena_max_slice_count()
-                    * crate::allocator::arena::MI_ARENA_SLICE_SIZE;
+                let max_arena = crate::allocator::arena::arena_max_slice_count()
+                    * crate::allocator::arena::ARENA_SLICE_SIZE;
                 loop {
                     let len = (arena_end - arena_begin).min(max_arena);
                     // SAFETY: the caller donates this committed, exclusively owned
                     // range, which the page map now covers. It is pinned: the
                     // allocator never decommits or returns it.
                     if !unsafe {
-                        crate::allocator::arena::mi_manage_os_memory(
+                        crate::allocator::arena::manage_os_memory(
                             core::ptr::with_exposed_provenance_mut(arena_begin),
                             len,
                             is_zero,
@@ -911,7 +907,7 @@ pub mod api {
         let theap = tls::word(tls::EXIT_HEAP).cast::<crate::types::ThreadHeap>();
         if !theap.is_null() {
             // SAFETY: `theap` is the heap this thread armed, still live.
-            unsafe { crate::allocator::init::_mi_thread_done(theap) };
+            unsafe { crate::allocator::init::thread_done(theap) };
         }
         tls::clear();
     }
@@ -1034,7 +1030,7 @@ pub(crate) const fn region_bounds(
         Some(end) => end,
         // The region ends at the top of the address space: its last, partial
         // slice is left unused.
-        None if begin.checked_add(len - 1).is_some() => usize::MAX & !(MI_ARENA_SLICE_ALIGN - 1),
+        None if begin.checked_add(len - 1).is_some() => usize::MAX & !(ARENA_SLICE_ALIGN - 1),
         None => return None,
     };
     if end <= begin || begin < base || end - base > span {
@@ -1050,7 +1046,7 @@ pub(crate) use set_platform as set_platform_in_crate;
 
 #[cfg(test)]
 mod tests {
-    use super::{MI_ARENA_SLICE_ALIGN, region_bounds};
+    use super::{ARENA_SLICE_ALIGN, region_bounds};
 
     #[test]
     fn region_bounds_rejects_top_of_space_sub_slice_without_underflow() {
@@ -1064,15 +1060,15 @@ mod tests {
         assert_eq!(region_bounds(usize::MAX, 1, BASE, SPAN), None);
         // Starts before the final 64 KiB slice and reaches 2^64: accepted,
         // with `end` trimmed to the last whole 64 KiB slice boundary.
-        let top_slice = usize::MAX & !(MI_ARENA_SLICE_ALIGN - 1);
+        let top_slice = usize::MAX & !(ARENA_SLICE_ALIGN - 1);
         assert_eq!(
             region_bounds(
-                top_slice - MI_ARENA_SLICE_ALIGN,
-                2 * MI_ARENA_SLICE_ALIGN,
+                top_slice - ARENA_SLICE_ALIGN,
+                2 * ARENA_SLICE_ALIGN,
                 BASE,
                 SPAN
             ),
-            Some((top_slice - MI_ARENA_SLICE_ALIGN, top_slice))
+            Some((top_slice - ARENA_SLICE_ALIGN, top_slice))
         );
     }
 
@@ -1090,7 +1086,7 @@ mod tests {
         for &(base, span) in &spans {
             for _ in 0..256 {
                 let begin = match rng.gen_range(0..5) {
-                    0 => usize::MAX.wrapping_sub(rng.gen_range(0..=(2 * MI_ARENA_SLICE_ALIGN))),
+                    0 => usize::MAX.wrapping_sub(rng.gen_range(0..=(2 * ARENA_SLICE_ALIGN))),
                     1 => base.wrapping_add(rng.gen_range(0..=span.min(1 << 32))),
                     2 => base.wrapping_sub(rng.gen_range(0..=4096)),
                     _ => rng.r#gen::<usize>(),
@@ -1098,7 +1094,7 @@ mod tests {
                 let len = match rng.gen_range(0..5) {
                     0 => 0,
                     1 => (usize::MAX - begin).wrapping_add(1), // exact wrap to 2^64 if begin > 0
-                    2 => rng.gen_range(1..=(4 * MI_ARENA_SLICE_ALIGN)),
+                    2 => rng.gen_range(1..=(4 * ARENA_SLICE_ALIGN)),
                     3 => usize::MAX,
                     _ => rng.r#gen::<usize>(),
                 };

@@ -3,16 +3,16 @@
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(mi_os_process)]
-use crate::allocator::arena::mi_arenas_unsafe_destroy;
-#[cfg(mi_os_process)]
-use crate::allocator::heap::{_mi_heap_force_destroy, mi_heap_destroy};
+#[cfg(rimalloc_os_process)]
+use crate::allocator::arena::destroy_all_arenas;
+#[cfg(rimalloc_os_process)]
+use crate::allocator::heap::{heap_destroy, heap_force_destroy};
 use crate::allocator::options::options_init;
 use crate::internal::atomic::ReentrantOnce;
 use crate::types::{HeapMeta, Subproc, ThreadHeap};
 use crate::types::{HeapPtr, SubprocPtr};
 
-use super::mi_heap_main_init;
+use super::init_main_heap;
 
 static SUBPROC_MAIN_DESTROYED: AtomicBool = AtomicBool::new(false);
 
@@ -45,14 +45,14 @@ pub(super) fn main_init() {
 
 /// Whether [`unsafe_destroy_all`] has run.
 #[cfg(all(
-    mi_os_process,
-    any(test, all(mi_export_libc_aliases, not(mi_c_malloc_fast)))
+    rimalloc_os_process,
+    any(test, all(rimalloc_export_libc_aliases, not(rimalloc_c_malloc_fast)))
 ))]
 pub(super) fn main_destroyed() -> bool {
     SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire)
 }
 
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 pub(super) unsafe fn unsafe_destroy_all() {
     main_init();
     if SUBPROC_MAIN_DESTROYED.swap(true, Ordering::AcqRel) {
@@ -67,16 +67,16 @@ pub(super) unsafe fn unsafe_destroy_all() {
             break;
         }
         if !is_heap_main(heap) {
-            unsafe { mi_heap_destroy(heap) };
+            unsafe { heap_destroy(heap) };
         } else {
-            unsafe { _mi_heap_force_destroy(heap) };
+            unsafe { heap_force_destroy(heap) };
             break;
         }
     }
 
     unsafe {
-        mi_arenas_unsafe_destroy(subproc);
-        crate::allocator::page_map::_mi_page_map_unsafe_destroy(subproc.as_ptr());
+        destroy_all_arenas(subproc);
+        crate::allocator::page_map::page_map_destroy(subproc.as_ptr());
     }
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn current_ptr() -> *mut Subproc {
 /// main-heap initialization when needed. The raw result is non-owning and
 /// grants no dereference rights.
 pub(crate) fn heap_main() -> *mut HeapMeta {
-    mi_heap_main_init();
+    init_main_heap();
     super::HEAP_MAIN.as_ptr()
 }
 
@@ -102,10 +102,10 @@ pub(crate) fn is_heap_main(heap: *const HeapMeta) -> bool {
 
 #[inline(never)]
 pub(crate) unsafe fn is_theap_main(theap: *const ThreadHeap) -> bool {
-    if !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(theap) } {
+    if !unsafe { crate::allocator::thread_heap::theap_is_initialized(theap) } {
         return false;
     }
-    let heap = unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap) };
+    let heap = unsafe { crate::allocator::thread_heap::theap_heap(theap) };
     is_heap_main(heap)
 }
 

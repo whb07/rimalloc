@@ -177,18 +177,18 @@ impl LayoutRequest {
     /// Construct a layout from a size that already includes mimalloc padding.
     ///
     /// # Safety
-    /// `padded` must be the result of adding `MI_PADDING_SIZE` to the logical
+    /// `padded` must be the result of adding `PADDING_SIZE` to the logical
     /// requested size for this allocation path.
     #[inline(always)]
     pub(crate) unsafe fn from_padded_unchecked(padded: PaddedSize, zeroed: Zeroed) -> Self {
-        crate::internal::mi_debug_assert!(
+        crate::internal::alloc_debug_assert!(
             padded
                 .get()
-                .checked_sub(crate::types::MI_PADDING_SIZE)
+                .checked_sub(crate::types::PADDING_SIZE)
                 .is_some(),
             "padded allocation size must include padding"
         );
-        let requested_size = padded.get().wrapping_sub(crate::types::MI_PADDING_SIZE);
+        let requested_size = padded.get().wrapping_sub(crate::types::PADDING_SIZE);
         let effective_size = RequestedSize::new(requested_size).effective_size();
         Self {
             requested: RequestedSize::new(requested_size),
@@ -203,9 +203,9 @@ impl LayoutRequest {
     pub(crate) fn requested(self) -> RequestedSize {
         self.requested
     }
-    /// The padded size (`requested + MI_PADDING_SIZE`), computed once at
+    /// The padded size (`requested + PADDING_SIZE`), computed once at
     /// construction via `RequestedSize::checked_padded`. Lower layers that need
-    /// the padded size should read this instead of re-adding `MI_PADDING_SIZE`.
+    /// the padded size should read this instead of re-adding `PADDING_SIZE`.
     #[inline(always)]
     pub(crate) fn padded(self) -> PaddedSize {
         self.padded
@@ -225,13 +225,13 @@ impl LayoutRequest {
     }
 }
 
-#[cfg(any(test, mi_export_msvc_aliases))]
+#[cfg(any(test, rimalloc_export_msvc_aliases))]
 #[derive(Clone, Copy)]
 pub(crate) struct CallocRequest {
     layout: LayoutRequest,
 }
 
-#[cfg(any(test, mi_export_msvc_aliases))]
+#[cfg(any(test, rimalloc_export_msvc_aliases))]
 impl CallocRequest {
     #[cfg(test)]
     pub(crate) fn new(count: usize, size: usize) -> Result<Self, LayoutError> {
@@ -320,7 +320,7 @@ impl MallocGenericFlags {
             0
         };
         let align_raw = huge_alignment.map_or(0, Alignment::get);
-        crate::internal::mi_debug_assert!(
+        crate::internal::alloc_debug_assert!(
             (align_raw & Self::ZERO_BIT) == 0,
             "huge alignment must not collide with the zeroing flag"
         );

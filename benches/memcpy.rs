@@ -1,4 +1,4 @@
-//! Compare allocator `_mi_memcpy` against glibc `memcpy` for small sizes.
+//! Compare allocator `fast_memcpy` against glibc `memcpy` for small sizes.
 //!
 //! Run with:
 //! `cargo bench --features bench --bench memcpy`
@@ -52,30 +52,30 @@ fn bench_memcpy(c: &mut Criterion) {
 
     for &size in SIZES {
         {
-            let (src, mut mi_dst) = alloc_buffers(size);
+            let (src, mut rimalloc_dst) = alloc_buffers(size);
             let mut glibc_dst = vec![0u8; size];
             unsafe {
-                rimalloc::__bench::_mi_memcpy(
-                    mi_dst.as_mut_ptr().cast(),
+                rimalloc::__bench::fast_memcpy(
+                    rimalloc_dst.as_mut_ptr().cast(),
                     src.as_ptr().cast(),
                     size,
                 );
                 let _ = libc::memcpy(glibc_dst.as_mut_ptr().cast(), src.as_ptr().cast(), size);
             }
-            assert_eq!(mi_dst, glibc_dst);
-            assert_eq!(mi_dst, src);
+            assert_eq!(rimalloc_dst, glibc_dst);
+            assert_eq!(rimalloc_dst, src);
         }
 
         group.throughput(Throughput::Bytes(size as u64 * COPIES_PER_ITER));
 
-        group.bench_with_input(BenchmarkId::new("mi_memcpy", size), &size, |b, &size| {
+        group.bench_with_input(BenchmarkId::new("fast_memcpy", size), &size, |b, &size| {
             let (src, mut dst) = alloc_buffers(size);
             b.iter(|| unsafe {
                 let n = black_box(size);
                 let src_ptr = black_box(src.as_ptr()).cast();
                 let dst_ptr = black_box(dst.as_mut_ptr()).cast();
                 for _ in 0..COPIES_PER_ITER {
-                    rimalloc::__bench::_mi_memcpy(dst_ptr, src_ptr, n);
+                    rimalloc::__bench::fast_memcpy(dst_ptr, src_ptr, n);
                 }
                 black_box(dst.as_ptr());
             });

@@ -28,7 +28,7 @@ use crate::pal::contract::{
 };
 
 pub(crate) use lock::Lock;
-#[cfg(any(test, mi_errno))]
+#[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
 
@@ -166,12 +166,12 @@ impl contract::Services for Os {
         pinfo.peak_rss = usage.ru_maxrss as usize;
     }
 
-    #[cfg(any(test, mi_errno_get))]
+    #[cfg(any(test, rimalloc_errno_get))]
     fn get_errno() -> c_int {
         posix::last_errno()
     }
 
-    #[cfg(any(test, mi_errno))]
+    #[cfg(any(test, rimalloc_errno))]
     fn set_errno(err: c_int) {
         posix::set_errno(err);
     }
@@ -196,19 +196,19 @@ impl contract::Services for Os {
 #[used]
 #[unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")]
 // This loader section must contain only function pointers, without ASan global redzones.
-#[cfg_attr(mi_sanitizer_runtime, sanitize(address = "off"))]
+#[cfg_attr(rimalloc_sanitizer_runtime, sanitize(address = "off"))]
 pub(crate) static PROCESS_ATTACH: unsafe extern "C" fn() = process_attach;
 
 #[cfg(not(miri))]
 unsafe extern "C" fn process_attach() {
     extern "C" fn detach(_arg: *mut c_void) {
         // SAFETY: libc runs `__cxa_atexit` handlers once, during image unload or process exit.
-        unsafe { crate::pal::mi_process_detach() }
+        unsafe { crate::pal::process_detach() }
     }
     // SAFETY: the loader runs this constructor once, before `main`, and `__dso_handle`
     // identifies this Mach-O image.
     unsafe {
-        crate::pal::mi_process_attach();
+        crate::pal::process_attach();
         let _ = sys::__cxa_atexit(
             detach,
             core::ptr::null_mut(),

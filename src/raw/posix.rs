@@ -1,22 +1,22 @@
 //! POSIX aligned-allocation helpers for C/libc interposition.
 
-#[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
+#[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 use super::aligned_failure;
-use crate::allocator::aligned::mi_malloc_aligned;
-#[cfg(mi_export_libc_aliases)]
-use crate::internal::_mi_align_up;
+use crate::allocator::aligned::alloc_aligned;
+#[cfg(rimalloc_export_libc_aliases)]
+use crate::internal::align_up;
 use crate::pal::{EINVAL, ENOMEM};
 use crate::types::ptr_is_aligned;
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
-#[cfg(any(test, mi_export_libc_aliases))]
+#[cfg(any(test, rimalloc_export_libc_aliases))]
 use core::ptr;
 
 /// # Safety
 ///
 /// `p` must be valid for writing one pointer. On success the written pointer
 /// must be released through mimalloc-compatible free APIs.
-pub unsafe extern "C" fn mi_posix_memalign(
+pub unsafe extern "C" fn posix_memalign(
     p: *mut *mut c_void,
     alignment: usize,
     size: usize,
@@ -34,12 +34,12 @@ pub unsafe extern "C" fn mi_posix_memalign(
     // memory. `posix_memalign` reports through its result and leaves `errno`
     // as it was, whatever the OS calls underneath did to it.
     let saved_errno = crate::pal::get_errno();
-    let q = unsafe { mi_malloc_aligned(size, alignment) };
+    let q = unsafe { alloc_aligned(size, alignment) };
     crate::pal::set_errno(saved_errno);
     if q.is_null() {
         return ENOMEM;
     }
-    crate::internal::mi_assert_internal!(ptr_is_aligned(q, alignment));
+    crate::internal::alloc_debug_assert!(ptr_is_aligned(q, alignment));
     unsafe { *p = q };
     0
 }
@@ -48,13 +48,13 @@ pub unsafe extern "C" fn mi_posix_memalign(
 ///
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
-#[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
-pub unsafe extern "C" fn mi_memalign(alignment: usize, size: usize) -> *mut c_void {
-    let p = unsafe { mi_malloc_aligned(size, alignment) };
+#[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
+pub unsafe extern "C" fn memalign(alignment: usize, size: usize) -> *mut c_void {
+    let p = unsafe { alloc_aligned(size, alignment) };
     if p.is_null() {
         return aligned_failure(alignment);
     }
-    crate::internal::mi_assert_internal!(ptr_is_aligned(p, alignment));
+    crate::internal::alloc_debug_assert!(ptr_is_aligned(p, alignment));
     p
 }
 
@@ -62,42 +62,42 @@ pub unsafe extern "C" fn mi_memalign(alignment: usize, size: usize) -> *mut c_vo
 ///
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
-#[cfg(any(mi_export_libc_aliases, mi_osx_interpose))]
-pub unsafe extern "C" fn mi_valloc(size: usize) -> *mut c_void {
-    unsafe { mi_memalign(crate::allocator::os::_mi_os_page_size_typed().get(), size) }
+#[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
+pub unsafe extern "C" fn valloc(size: usize) -> *mut c_void {
+    unsafe { memalign(crate::allocator::os::os_page_size_typed().get(), size) }
 }
 
 /// # Safety
 ///
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
-#[cfg(mi_export_libc_aliases)]
-pub unsafe extern "C" fn mi_pvalloc(size: usize) -> *mut c_void {
-    let psize = crate::allocator::os::_mi_os_page_size_typed().get();
+#[cfg(rimalloc_export_libc_aliases)]
+pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
+    let psize = crate::allocator::os::os_page_size_typed().get();
     if size >= usize::MAX - psize {
         crate::pal::set_errno(ENOMEM);
         return ptr::null_mut();
     }
-    let asize = _mi_align_up(size, psize);
-    unsafe { mi_memalign(psize, asize) }
+    let asize = align_up(size, psize);
+    unsafe { memalign(psize, asize) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::allocator::free::{mi_free, mi_usable_size};
+    use crate::allocator::free::{free, usable_size};
 
     #[test]
     fn posix_memalign_enforces_alignment_and_rejects_invalid_alignments() {
         for exp in 3..=14 {
             let align = 1usize << exp;
             let mut out = ptr::null_mut();
-            let rc = unsafe { mi_posix_memalign(&mut out, align, align * 2) };
+            let rc = unsafe { posix_memalign(&mut out, align, align * 2) };
             assert_eq!(rc, 0);
             assert!(!out.is_null());
             assert_eq!((out as usize) % align, 0);
-            assert!(unsafe { mi_usable_size(out) } >= align * 2);
-            unsafe { mi_free(out) };
+            assert!(unsafe { usable_size(out) } >= align * 2);
+            unsafe { free(out) };
         }
 
         let sentinel = ptr::without_provenance_mut::<c_void>(0x1234);
@@ -108,10 +108,7 @@ mod tests {
                 continue;
             }
             let mut out = sentinel;
-            assert_eq!(
-                unsafe { mi_posix_memalign(&mut out, bad_align, 64) },
-                EINVAL
-            );
+            assert_eq!(unsafe { posix_memalign(&mut out, bad_align, 64) }, EINVAL);
             assert_eq!(crate::pal::get_errno(), expected_42);
             assert_eq!(out, sentinel);
         }
@@ -121,14 +118,14 @@ mod tests {
         crate::pal::set_errno(37);
         let expected_37 = crate::pal::get_errno();
         let mut out = ptr::null_mut();
-        assert_eq!(unsafe { mi_posix_memalign(&mut out, 64, 128) }, 0);
+        assert_eq!(unsafe { posix_memalign(&mut out, 64, 128) }, 0);
         assert_eq!(crate::pal::get_errno(), expected_37);
-        unsafe { mi_free(out) };
+        unsafe { free(out) };
 
         let mut fail_out = sentinel;
         crate::pal::set_errno(37);
         assert_eq!(
-            unsafe { mi_posix_memalign(&mut fail_out, 64, usize::MAX - 16) },
+            unsafe { posix_memalign(&mut fail_out, 64, usize::MAX - 16) },
             ENOMEM
         );
         assert_eq!(crate::pal::get_errno(), expected_37);
@@ -140,7 +137,7 @@ mod tests {
             let mut oom_out = sentinel;
             crate::pal::set_errno(37);
             assert_eq!(
-                unsafe { mi_posix_memalign(&mut oom_out, 64, 1usize << 50) },
+                unsafe { posix_memalign(&mut oom_out, 64, 1usize << 50) },
                 ENOMEM
             );
             assert_eq!(crate::pal::get_errno(), expected_37);

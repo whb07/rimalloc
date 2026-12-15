@@ -12,9 +12,9 @@ use std::time::Instant;
 
 #[cfg(feature = "bench-diagnostics")]
 unsafe extern "C" {
-    fn mi_bench_diagnostics_reset();
-    fn mi_bench_diagnostics_json(buf: *mut c_char, len: usize) -> usize;
-    fn mi_bench_page_occupancy(used_bytes: *mut usize, capacity_bytes: *mut usize) -> bool;
+    fn rimalloc_bench_diagnostics_reset();
+    fn rimalloc_bench_diagnostics_json(buf: *mut c_char, len: usize) -> usize;
+    fn rimalloc_bench_page_occupancy(used_bytes: *mut usize, capacity_bytes: *mut usize) -> bool;
 }
 
 struct Block {
@@ -82,7 +82,7 @@ fn main() {
     let usage_before = usage();
     #[cfg(feature = "bench-diagnostics")]
     unsafe {
-        mi_bench_diagnostics_reset();
+        rimalloc_bench_diagnostics_reset();
     }
     let mut samples = Vec::with_capacity(20_000);
     for index in 0..20_000 {
@@ -160,7 +160,7 @@ fn main() {
     #[cfg(feature = "bench-diagnostics")]
     let diagnostics = {
         let mut buffer = vec![0_u8; 8192];
-        unsafe { mi_bench_diagnostics_json(buffer.as_mut_ptr().cast(), buffer.len()) };
+        unsafe { rimalloc_bench_diagnostics_json(buffer.as_mut_ptr().cast(), buffer.len()) };
         std::ffi::CStr::from_bytes_until_nul(&buffer)
             .expect("diagnostic JSON terminator")
             .to_str()
@@ -174,7 +174,7 @@ fn main() {
         let (mut used, mut cap) = (0usize, 0usize);
         // SAFETY: both outputs are valid local `usize` storage.
         (
-            unsafe { mi_bench_page_occupancy(&mut used, &mut cap) },
+            unsafe { rimalloc_bench_page_occupancy(&mut used, &mut cap) },
             used,
             cap,
         )

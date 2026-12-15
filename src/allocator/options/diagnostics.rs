@@ -4,12 +4,12 @@ use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
-use crate::allocator::init::{_mi_is_main_thread, _mi_preloading, _mi_thread_id};
-use crate::internal::MI_DEBUG;
+use crate::allocator::init::{current_thread_id, is_main_thread, is_preloading};
+use crate::internal::DEBUG_MODE;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::stack_str::StackStr;
 use crate::pal::{self, ThreadSlot};
-use crate::types::{DiagnosticError, MI_MALLOC_VERSION};
+use crate::types::{ALLOCATOR_VERSION, DiagnosticError};
 
 use super::{OptionId, storage};
 
@@ -103,7 +103,7 @@ impl RecurseGuard {
     fn try_enter() -> Option<Self> {
         // A lazy cold slot is created on first use, which is too early while
         // the process is still loading.
-        if pal::TLS_LAZY_COLD_SLOTS && _mi_preloading() {
+        if pal::TLS_LAZY_COLD_SLOTS && is_preloading() {
             return None;
         }
         if !pal::tls_get::<{ ThreadSlot::RECURSE }>().is_null() {
@@ -129,7 +129,7 @@ fn fputs_inner(prefix: Option<&str>, message: &str) {
 
 /// Writes `prefix`, if any, and `message` as one diagnostic message.
 #[inline(never)]
-pub(crate) fn _mi_fputs(prefix: Option<&str>, message: &str) {
+pub(crate) fn write_diagnostic_message(prefix: Option<&str>, message: &str) {
     let Some(_guard) = RecurseGuard::try_enter() else {
         return;
     };
@@ -138,7 +138,7 @@ pub(crate) fn _mi_fputs(prefix: Option<&str>, message: &str) {
 
 fn fprintf(args: fmt::Arguments<'_>) {
     let text = StackStr::<1024>::format(args);
-    _mi_fputs(None, text.as_str());
+    write_diagnostic_message(None, text.as_str());
 }
 
 fn vfprintf(prefix: &str, args: fmt::Arguments<'_>) {
@@ -151,9 +151,9 @@ fn vfprintf(prefix: &str, args: fmt::Arguments<'_>) {
 
 /// Calls `f` with `prefix`, extended by the thread id when not on the main thread.
 fn with_thread_prefix(prefix: &str, f: impl FnOnce(&str)) {
-    if !_mi_is_main_thread() && prefix.len() <= 32 {
+    if !is_main_thread() && prefix.len() <= 32 {
         let tprefix =
-            StackStr::<64>::format(format_args!("{prefix}thread 0x{:x}: ", _mi_thread_id()));
+            StackStr::<64>::format(format_args!("{prefix}thread 0x{:x}: ", current_thread_id()));
         f(tprefix.as_str());
         return;
     }
@@ -165,7 +165,7 @@ fn vfprintf_thread(prefix: &str, args: fmt::Arguments<'_>) {
 }
 
 #[inline(never)]
-pub(crate) fn _mi_verbose_message(args: fmt::Arguments<'_>) {
+pub(crate) fn verbose_message(args: fmt::Arguments<'_>) {
     if !storage::option_is_enabled(OptionId::Verbose) {
         return;
     }
@@ -194,7 +194,7 @@ fn show_error_message(args: fmt::Arguments<'_>) {
 }
 
 #[inline(never)]
-pub(crate) fn _mi_warning_message_fmt(args: fmt::Arguments<'_>) {
+pub(crate) fn warning_message(args: fmt::Arguments<'_>) {
     if !should_show(&MAX_WARNING_COUNT, &WARNING_COUNT) {
         return;
     }
@@ -202,21 +202,21 @@ pub(crate) fn _mi_warning_message_fmt(args: fmt::Arguments<'_>) {
 }
 
 #[inline(never)]
-pub(crate) fn _mi_error_message_fmt(err: DiagnosticError, args: fmt::Arguments<'_>) {
+pub(crate) fn error_message(err: DiagnosticError, args: fmt::Arguments<'_>) {
     show_error_message(args);
     error_default(err);
 }
 
 fn error_default(err: DiagnosticError) {
-    if err == DiagnosticError::Corruption && (MI_DEBUG || cfg!(feature = "secure")) {
+    if err == DiagnosticError::Corruption && (DEBUG_MODE || cfg!(feature = "secure")) {
         pal::abort();
     }
 }
 
 pub(crate) fn options_print() {
-    let vermajor = MI_MALLOC_VERSION / 10000;
-    let verminor = (MI_MALLOC_VERSION % 10000) / 100;
-    let verpatch = MI_MALLOC_VERSION % 100;
+    let vermajor = ALLOCATOR_VERSION / 10000;
+    let verminor = (ALLOCATOR_VERSION % 10000) / 100;
+    let verpatch = ALLOCATOR_VERSION % 100;
     fprintf(format_args!(
         "v{vermajor}.{verminor}.{verpatch} (Rust translation)\n"
     ));
@@ -234,11 +234,11 @@ pub(crate) fn options_print() {
     ));
     fprintf(format_args!(
         "secure level: {}\n",
-        if crate::internal::MI_SECURE { 4 } else { 0 }
+        if crate::internal::SECURE_MODE { 4 } else { 0 }
     ));
     fprintf(format_args!(
         "mem tracking: {}\n",
-        crate::internal::MI_TRACK_ENABLED
+        crate::internal::TRACK_ENABLED
     ));
     if storage::option_get(OptionId::GuardedSampleRate) != 0 {
         fprintf(format_args!("guarded build: enabled\n"));

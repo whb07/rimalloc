@@ -3,10 +3,10 @@
 mod diagnostics;
 mod storage;
 
-#[cfg(mi_os_process)]
-pub(crate) use diagnostics::_mi_fputs;
+#[cfg(rimalloc_os_process)]
+pub(crate) use diagnostics::write_diagnostic_message;
 pub(crate) use diagnostics::{
-    _mi_error_message_fmt, _mi_verbose_message, _mi_warning_message_fmt, assert_fail, options_print,
+    assert_fail, error_message, options_print, verbose_message, warning_message,
 };
 pub(crate) use storage::{
     option_disable, option_enable, option_get, option_get_clamp, option_get_size,
@@ -80,12 +80,12 @@ pub(crate) fn options_init() {
     );
 
     // Only a guarded build places guard pages, so only it needs small OS pages.
-    if crate::internal::MI_GUARDED
+    if crate::internal::GUARDED_MODE
         && option_get(OptionId::GuardedSampleRate) > 0
         && option_is_enabled(OptionId::AllowLargeOsPages)
     {
         option_disable(OptionId::AllowLargeOsPages);
-        _mi_warning_message_fmt(format_args!(
+        warning_message(format_args!(
             "option 'allow_large_os_pages' is disabled to allow for guarded objects\n"
         ));
     }
@@ -108,17 +108,17 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
 
     #[test]
-    fn mimalloc_assert_fail_aborts_instead_of_unwinding() {
-        const CHILD_ENV: &str = "MI_FFI_PANIC_AUDIT_ASSERT_CHILD";
+    fn assert_fail_aborts_instead_of_unwinding() {
+        const CHILD_ENV: &str = "RIMALLOC_FFI_PANIC_AUDIT_ASSERT_CHILD";
         const TEST_NAME: &str =
-            "allocator::options::tests::mimalloc_assert_fail_aborts_instead_of_unwinding";
+            "allocator::options::tests::assert_fail_aborts_instead_of_unwinding";
 
         if std::env::var_os(CHILD_ENV).is_some() {
             assert_fail(
                 "false",
                 "options.rs",
                 line!(),
-                Some("mimalloc_assert_fail_aborts_instead_of_unwinding"),
+                Some("assert_fail_aborts_instead_of_unwinding"),
             );
         }
 

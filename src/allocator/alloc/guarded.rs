@@ -4,24 +4,24 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 
-use crate::allocator::options::{_mi_error_message_fmt, OptionId, option_is_enabled};
-use crate::allocator::os::_mi_os_page_size_typed;
+use crate::allocator::options::{OptionId, error_message, option_is_enabled};
+use crate::allocator::os::os_page_size_typed;
 use crate::allocator::page::{
-    _mi_malloc_generic_typed, _mi_theap_or_default_typed, MI_MAX_ALLOC_SIZE, mi_page_block_size,
-    mi_page_set_has_interior_pointers,
+    MAX_ALLOC_SIZE, malloc_generic_request, page_block_size, page_set_has_interior_pointers,
+    resolve_theap_or_default,
 };
-use crate::allocator::page_map::_mi_ptr_page;
+use crate::allocator::page_map::lookup_page;
 use crate::allocator::tracking::{
-    mi_track_align, mi_track_malloc, mi_track_mem_defined, mi_track_mem_undefined,
+    track_align, track_malloc, track_mem_defined, track_mem_undefined,
 };
-use crate::internal::{_mi_align_up, MI_GUARDED};
+use crate::internal::{GUARDED_MODE, align_up};
 use crate::types::{
-    AllocatedBlock, Block, DiagnosticError, MI_MAX_ALIGN_SIZE, MI_PADDING_SIZE, MI_STAT,
+    AllocatedBlock, Block, DiagnosticError, MAX_ALIGN_SIZE, PADDING_SIZE, STATS_ENABLED,
     ThreadHeap, UserPtr, ptr_is_aligned,
 };
 
-use super::_mi_theap_malloc_zero;
-use crate::allocator::free::mi_free;
+use super::theap_alloc;
+use crate::allocator::free::free;
 
 /// # Safety
 /// `block` must identify a live exclusively owned allocated block. When guarded allocation is
@@ -31,7 +31,7 @@ use crate::allocator::free::mi_free;
 /// and OS page-size configuration must remain stable through the operation; the caller must
 /// exclusively own non-atomic page metadata mutation. The derived offset
 /// `block_size - os_page_size - obj_size` must exceed one block header and be at most
-/// `MI_PAGE_MAX_OVERALLOC_ALIGN`. The prospective guard range must be the aligned, live trailing
+/// `PAGE_MAX_OVERALLOC_ALIGN`. The prospective guard range must be the aligned, live trailing
 /// page within that backing and be suitable for the OS protection primitive when the memory is not
 /// pinned. Registered diagnostic callbacks used by protection failure reporting must remain valid
 /// for synchronous invocation, must not retain transient formatting state or reenter operations
@@ -39,74 +39,74 @@ use crate::allocator::free::mi_free;
 /// transition: on an internal size-geometry failure it frees the block exactly once and returns
 /// `None`; otherwise the returned user pointer lies within the block and the caller retains
 /// allocation ownership.
-unsafe fn mi_block_ptr_set_guarded(
+unsafe fn guard_block_ptr(
     block: crate::types::GuardedBlock,
     obj_size: crate::types::UsableSize,
 ) -> Option<UserPtr> {
     let block = block.block().as_ptr();
     let obj_size = obj_size.get();
-    if !MI_GUARDED {
+    if !GUARDED_MODE {
         // SAFETY: the consumed guarded-block witness carries a nonnull block pointer, which is the
         // unchanged user address when guarded allocation support is disabled.
         return Some(unsafe { UserPtr::new_unchecked(block.cast()) });
     }
     // SAFETY: the caller keeps this nonnull block's page metadata live and
     // stable while its page identity is derived.
-    let page = unsafe { _mi_ptr_page(block.cast()) };
+    let page = unsafe { lookup_page(block.cast()) };
     // SAFETY: this guarded allocation exclusively owns non-atomic page metadata
     // and publishes the interior-pointer state before geometry validation.
     unsafe {
-        mi_page_set_has_interior_pointers(crate::types::PagePtr::new_unchecked(page), true);
+        page_set_has_interior_pointers(crate::types::PagePtr::new_unchecked(page), true);
     }
     // SAFETY: the caller keeps the page's initialized block-size metadata live
     // and stable through this operation.
-    let block_size = unsafe { mi_page_block_size(page) };
+    let block_size = unsafe { page_block_size(page) };
     // SAFETY: allocator initialization keeps this nonzero OS-page configuration
     // frozen and readable for the guarded allocation operation.
-    let os_page_size = _mi_os_page_size_typed().get();
-    crate::internal::mi_assert_internal!(
+    let os_page_size = os_page_size_typed().get();
+    crate::internal::alloc_debug_assert!(
         block_size >= obj_size + os_page_size + size_of::<Block>()
     );
     if block_size < obj_size + os_page_size + size_of::<Block>() {
         // SAFETY: failed geometry consumes this unpublished guarded block by
         // its sole terminal free, with no later block or page access.
-        unsafe { mi_free(block.cast()) };
+        unsafe { free(block.cast()) };
         return None;
     }
 
     // SAFETY: validated geometry keeps this guard-page offset inside the live
     // block backing and representable.
     let guard_page = unsafe { block.cast::<u8>().add(block_size - os_page_size) };
-    crate::internal::mi_assert_internal!(ptr_is_aligned(block, os_page_size));
-    crate::internal::mi_assert_internal!(ptr_is_aligned(guard_page, os_page_size));
+    crate::internal::alloc_debug_assert!(ptr_is_aligned(block, os_page_size));
+    crate::internal::alloc_debug_assert!(ptr_is_aligned(guard_page, os_page_size));
     // SAFETY: the initialized MemId remains stable. Its pinned read deliberately
     // precedes the repeated alignment read, preserving the original short circuit.
     if !unsafe { (*page).memid.is_pinned() } && ptr_is_aligned(guard_page, os_page_size) {
         // SAFETY: the validated trailing guard page is live, aligned, and
         // suitable for the synchronous OS protection primitive when unpinned.
-        let ok = unsafe { crate::allocator::os::_mi_os_protect(guard_page.cast(), os_page_size) };
+        let ok = unsafe { crate::allocator::os::os_protect(guard_page.cast(), os_page_size) };
         if !ok {
-            crate::allocator::options::_mi_warning_message_fmt(format_args!(
+            crate::allocator::options::warning_message(format_args!(
                 "failed to set a guard page behind an object (object {block:p} of size {block_size})\n"
             ));
         }
     } else {
-        crate::allocator::options::_mi_warning_message_fmt(format_args!(
+        crate::allocator::options::warning_message(format_args!(
             "unable to set a guard page behind an object due to pinned memory (large OS pages?) (object {block:p} of size {block_size})\n"
         ));
     }
 
     let offset = block_size - os_page_size - obj_size;
-    crate::internal::mi_assert_internal!(offset >= size_of::<Block>());
-    // SAFETY: `offset < block_size`, so `mi_page_ptr_unalign_typed` recovers
+    crate::internal::alloc_debug_assert!(offset >= size_of::<Block>());
+    // SAFETY: `offset < block_size`, so `block_start_for_ptr` recovers
     // `block` for any guarded block size (including huge pages >= 2 MiB and
     // `GuardedPrecise=1` allocations near large bin boundaries).
     unsafe {
         let p = block.cast::<u8>().add(offset).cast::<c_void>();
-        crate::internal::mi_assert_internal!(p.cast::<u8>() == guard_page.sub(obj_size));
-        mi_track_align(block.cast(), p, offset, obj_size);
-        mi_track_mem_undefined(p, obj_size);
-        mi_track_mem_defined(block.cast(), size_of::<Block>());
+        crate::internal::alloc_debug_assert!(p.cast::<u8>() == guard_page.sub(obj_size));
+        track_align(block.cast(), p, offset, obj_size);
+        track_mem_undefined(p, obj_size);
+        track_mem_defined(block.cast(), size_of::<Block>());
         Some(UserPtr::new_unchecked(p))
     }
 }
@@ -126,21 +126,21 @@ unsafe fn mi_block_ptr_set_guarded(
 /// Oversized or failed requests return null without publishing an allocation. On success the
 /// returned pointer identifies `size` usable bytes, zeroed exactly when `zero` is true, within a
 /// live allocator allocation. Protection is attempted for a suitable unpinned trailing page; an
-/// `_mi_os_protect` failure is reported but the allocation remains valid. If guarded user-pointer
+/// `os_protect` failure is reported but the allocation remains valid. If guarded user-pointer
 /// initialization rejects the backing geometry, that helper frees the unpublished backing exactly
 /// once before this call returns null.
-pub(crate) unsafe fn _mi_theap_malloc_guarded(
+pub(crate) unsafe fn theap_alloc_guarded(
     theap: *mut ThreadHeap,
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
-    if !MI_GUARDED {
+    if !GUARDED_MODE {
         // SAFETY: the caller supplies the supported raw current-thread heap lifecycle; the
         // disabled guarded path delegates unchanged size/zero policy.
-        return unsafe { _mi_theap_malloc_zero(theap, size, zero) };
+        return unsafe { theap_alloc(theap, size, zero) };
     }
-    if size >= MI_MAX_ALLOC_SIZE - MI_PADDING_SIZE {
-        _mi_error_message_fmt(
+    if size >= MAX_ALLOC_SIZE - PADDING_SIZE {
+        error_message(
             DiagnosticError::Overflow,
             format_args!("(guarded) allocation request is too large ({size} bytes)\n"),
         );
@@ -149,19 +149,19 @@ pub(crate) unsafe fn _mi_theap_malloc_guarded(
 
     // SAFETY: allocator initialization keeps this nonzero OS-page configuration
     // frozen and readable for guarded allocation.
-    let os_page_size = _mi_os_page_size_typed().get();
+    let os_page_size = os_page_size_typed().get();
     let effective = size.max(crate::types::RequestedSize::MIN_ZERO_SIZE);
     let precise = option_is_enabled(OptionId::GuardedPrecise);
     let obj_size = if precise {
         effective
     } else {
-        _mi_align_up(effective, MI_MAX_ALIGN_SIZE)
+        align_up(effective, MAX_ALIGN_SIZE)
     };
-    let bsize = _mi_align_up(
-        _mi_align_up(obj_size, MI_MAX_ALIGN_SIZE) + size_of::<Block>(),
-        MI_MAX_ALIGN_SIZE,
+    let bsize = align_up(
+        align_up(obj_size, MAX_ALIGN_SIZE) + size_of::<Block>(),
+        MAX_ALIGN_SIZE,
     );
-    let req_size = _mi_align_up(bsize + os_page_size, os_page_size);
+    let req_size = align_up(bsize + os_page_size, os_page_size);
     // SAFETY: the size rejection above bounds every alignment addition, so this
     // padded request contains its header, object, and trailing guard page.
     let layout = unsafe {
@@ -172,11 +172,11 @@ pub(crate) unsafe fn _mi_theap_malloc_guarded(
     };
     // SAFETY: the raw heap satisfies the supported lazy/default or live
     // current-thread protocol while the resolver localizes it.
-    let theap_typed = unsafe { _mi_theap_or_default_typed(theap) }?;
+    let theap_typed = unsafe { resolve_theap_or_default(theap) }?;
     // SAFETY: successful localization proves exclusive local allocation state;
     // allocation failure publishes no guarded block.
     let allocated = unsafe {
-        _mi_malloc_generic_typed(
+        malloc_generic_request(
             theap_typed,
             layout,
             crate::types::MallocGenericFlags::new(crate::types::Zeroed::No, None),
@@ -192,7 +192,7 @@ pub(crate) unsafe fn _mi_theap_malloc_guarded(
     // establish the helper's geometry contract; it consumes and frees once on
     // rejection, or returns the in-block user address on success.
     let user = unsafe {
-        mi_block_ptr_set_guarded(
+        guard_block_ptr(
             crate::types::GuardedBlock::after_guarded_detection(block_ptr),
             crate::types::UsableSize::new(obj_size),
         )
@@ -205,27 +205,27 @@ pub(crate) unsafe fn _mi_theap_malloc_guarded(
     }
     // SAFETY: tracking observes the live initialized guarded allocation before
     // it is published to the caller.
-    unsafe { mi_track_malloc(p, obj_size, zero) };
+    unsafe { track_malloc(p, obj_size, zero) };
     // SAFETY: `theap_typed` was resolved above to an initialized live
     // current-thread heap; this epoch exclusively updates its guarded stats.
     let stats_theap = theap_typed.as_ptr();
     unsafe { (*stats_theap).stats.malloc_guarded_count.increase(1) };
-    if MI_STAT {
+    if STATS_ENABLED {
         unsafe {
-            // `_mi_page_malloc_zero_typed` only accounts `malloc_requested`
-            // for non-huge blocks (`bsize <= MI_LARGE_MAX_OBJ_SIZE`), and
-            // records `req_size - MI_PADDING_SIZE`. Mirror that condition
+            // `page_alloc` only accounts `malloc_requested`
+            // for non-huge blocks (`bsize <= LARGE_MAX_OBJ_SIZE`), and
+            // records `req_size - PADDING_SIZE`. Mirror that condition
             // so guarded allocations never drift `malloc_requested` negative.
-            if allocated.usable <= crate::types::MI_LARGE_MAX_OBJ_SIZE {
+            if allocated.usable <= crate::types::LARGE_MAX_OBJ_SIZE {
                 (*stats_theap)
                     .stats
                     .malloc_requested
-                    .adjust_decrease(req_size - MI_PADDING_SIZE);
+                    .adjust_decrease(req_size - PADDING_SIZE);
             }
             (*stats_theap).stats.malloc_requested.increase(size);
         }
     }
-    // Guarded blocks defer exact usable capacity to `resolve_usable` / `mi_usable_size`.
+    // Guarded blocks defer exact usable capacity to `resolve_usable` / `usable_size`.
     Some(AllocatedBlock::new(
         unsafe { ptr::NonNull::new_unchecked(p.cast::<u8>()) },
         0,

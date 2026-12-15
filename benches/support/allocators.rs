@@ -14,9 +14,9 @@ unsafe impl GlobalAlloc for RawMiMalloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe {
             if rimalloc::__bench::satisfies_alignment(layout.size(), layout.align()) {
-                rimalloc::__bench::mi_malloc(layout.size()).cast()
+                rimalloc::__bench::malloc(layout.size()).cast()
             } else {
-                rimalloc::__bench::mi_malloc_aligned(layout.size(), layout.align()).cast()
+                rimalloc::__bench::alloc_aligned(layout.size(), layout.align()).cast()
             }
         }
     }
@@ -25,25 +25,25 @@ unsafe impl GlobalAlloc for RawMiMalloc {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         unsafe {
             if rimalloc::__bench::satisfies_alignment(layout.size(), layout.align()) {
-                rimalloc::__bench::mi_zalloc(layout.size()).cast()
+                rimalloc::__bench::zalloc(layout.size()).cast()
             } else {
-                rimalloc::__bench::mi_zalloc_aligned(layout.size(), layout.align()).cast()
+                rimalloc::__bench::zalloc_aligned(layout.size(), layout.align()).cast()
             }
         }
     }
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-        unsafe { rimalloc::__bench::mi_free(ptr.cast()) };
+        unsafe { rimalloc::__bench::free(ptr.cast()) };
     }
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         unsafe {
             if rimalloc::__bench::satisfies_alignment(new_size, layout.align()) {
-                rimalloc::__bench::mi_realloc(ptr.cast(), new_size).cast()
+                rimalloc::__bench::realloc(ptr.cast(), new_size).cast()
             } else {
-                rimalloc::__bench::mi_realloc_aligned(ptr.cast(), new_size, layout.align()).cast()
+                rimalloc::__bench::realloc_aligned(ptr.cast(), new_size, layout.align()).cast()
             }
         }
     }

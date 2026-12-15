@@ -3,9 +3,9 @@ use core::ptr;
 use core::sync::atomic::Ordering;
 
 use super::ffi::{
-    mi_bench_diagnostics_json, mi_bench_page_batch_fixture_destroy,
-    mi_bench_page_batch_fixture_new, mi_bench_page_batch_fixture_prepare,
-    mi_bench_page_batch_fixture_run, mi_bench_page_occupancy,
+    rimalloc_bench_diagnostics_json, rimalloc_bench_page_batch_fixture_destroy,
+    rimalloc_bench_page_batch_fixture_new, rimalloc_bench_page_batch_fixture_prepare,
+    rimalloc_bench_page_batch_fixture_run, rimalloc_bench_page_occupancy,
 };
 use super::fixture::PageBatchKind;
 use super::*;
@@ -21,16 +21,16 @@ fn counter(c: Counter) -> u64 {
 #[test]
 fn remote_free_retry_counter_is_reported() {
     let _guard = test_lock();
-    mi_bench_diagnostics_reset();
+    rimalloc_bench_diagnostics_reset();
     remote_free_cas_retry();
     assert_eq!(counter(Counter::RemoteFreeCasRetries), 1);
-    mi_bench_diagnostics_reset();
+    rimalloc_bench_diagnostics_reset();
 }
 
 #[test]
 fn diagnostic_counters_ignore_non_owner_threads() {
     let _guard = test_lock();
-    mi_bench_diagnostics_reset();
+    rimalloc_bench_diagnostics_reset();
 
     std::thread::spawn(remote_free_cas_retry)
         .join()
@@ -39,13 +39,13 @@ fn diagnostic_counters_ignore_non_owner_threads() {
 
     remote_free_cas_retry();
     assert_eq!(counter(Counter::RemoteFreeCasRetries), 1);
-    mi_bench_diagnostics_reset();
+    rimalloc_bench_diagnostics_reset();
 }
 
 #[test]
 fn collection_counter_relationships_and_histograms_are_consistent() {
     let _guard = test_lock();
-    mi_bench_diagnostics_reset();
+    rimalloc_bench_diagnostics_reset();
 
     page_free_collect_local_call(true);
     page_free_collect_local_call(false);
@@ -82,19 +82,19 @@ fn collection_counter_relationships_and_histograms_are_consistent() {
     assert_eq!(counter(Counter::PageQueueSelected2To4), 1);
     assert_eq!(counter(Counter::PageQueueSelected5To8), 1);
     assert_eq!(counter(Counter::PageQueueSelected9Plus), 1);
-    mi_bench_diagnostics_reset();
+    rimalloc_bench_diagnostics_reset();
 }
 
 #[test]
 fn validation_failure_reasons_are_distinct() {
     let _guard = test_lock();
-    mi_bench_diagnostics_reset();
+    rimalloc_bench_diagnostics_reset();
     remote_validation_failure(crate::types::BatchValidationError::DifferentPage);
     remote_validation_failure(crate::types::BatchValidationError::InvalidLink);
 
     assert_eq!(counter(Counter::RemoteValidationDifferentPage), 1);
     assert_eq!(counter(Counter::RemoteValidationInvalidLink), 1);
-    mi_bench_diagnostics_reset();
+    rimalloc_bench_diagnostics_reset();
 }
 
 #[test]
@@ -103,12 +103,15 @@ fn page_occupancy_rejects_null_and_returns_bounded_totals() {
     let mut used = usize::MAX;
     let mut capacity = usize::MAX;
     unsafe {
-        assert!(!mi_bench_page_occupancy(
+        assert!(!rimalloc_bench_page_occupancy(
             core::ptr::null_mut(),
             &mut capacity
         ));
-        assert!(!mi_bench_page_occupancy(&mut used, core::ptr::null_mut()));
-        let available = mi_bench_page_occupancy(&mut used, &mut capacity);
+        assert!(!rimalloc_bench_page_occupancy(
+            &mut used,
+            core::ptr::null_mut()
+        ));
+        let available = rimalloc_bench_page_occupancy(&mut used, &mut capacity);
         assert_eq!(available, capacity != 0);
     }
     assert!(used <= capacity);
@@ -116,12 +119,12 @@ fn page_occupancy_rejects_null_and_returns_bounded_totals() {
 
 #[test]
 fn page_batch_fixture_rejects_invalid_inputs_and_runs_each_transition() {
-    assert!(mi_bench_page_batch_fixture_new(PageBatchKind::Local as u8, 0, 0).is_null());
-    assert!(mi_bench_page_batch_fixture_new(PageBatchKind::Remote as u8 + 1, 1, 0).is_null());
+    assert!(rimalloc_bench_page_batch_fixture_new(PageBatchKind::Local as u8, 0, 0).is_null());
+    assert!(rimalloc_bench_page_batch_fixture_new(PageBatchKind::Remote as u8 + 1, 1, 0).is_null());
     unsafe {
-        assert!(!mi_bench_page_batch_fixture_prepare(ptr::null_mut()));
-        assert!(!mi_bench_page_batch_fixture_run(ptr::null_mut()));
-        mi_bench_page_batch_fixture_destroy(ptr::null_mut());
+        assert!(!rimalloc_bench_page_batch_fixture_prepare(ptr::null_mut()));
+        assert!(!rimalloc_bench_page_batch_fixture_run(ptr::null_mut()));
+        rimalloc_bench_page_batch_fixture_destroy(ptr::null_mut());
     }
 
     for kind in [
@@ -129,12 +132,12 @@ fn page_batch_fixture_rejects_invalid_inputs_and_runs_each_transition() {
         PageBatchKind::Local as u8,
         PageBatchKind::Remote as u8,
     ] {
-        let fixture = mi_bench_page_batch_fixture_new(kind, 8, 3);
+        let fixture = rimalloc_bench_page_batch_fixture_new(kind, 8, 3);
         assert!(!fixture.is_null());
         unsafe {
-            assert!(mi_bench_page_batch_fixture_prepare(fixture));
-            assert!(mi_bench_page_batch_fixture_run(fixture));
-            mi_bench_page_batch_fixture_destroy(fixture);
+            assert!(rimalloc_bench_page_batch_fixture_prepare(fixture));
+            assert!(rimalloc_bench_page_batch_fixture_run(fixture));
+            rimalloc_bench_page_batch_fixture_destroy(fixture);
         }
     }
 }
@@ -142,29 +145,30 @@ fn page_batch_fixture_rejects_invalid_inputs_and_runs_each_transition() {
 #[test]
 fn json_reports_needed_length_and_nul_terminates_truncated_buffers() {
     let _guard = test_lock();
-    mi_bench_diagnostics_reset();
+    rimalloc_bench_diagnostics_reset();
 
-    let null_needed = unsafe { mi_bench_diagnostics_json(core::ptr::null_mut(), 0) };
+    let null_needed = unsafe { rimalloc_bench_diagnostics_json(core::ptr::null_mut(), 0) };
     assert!(null_needed > COUNTER_COUNT);
 
     let mut zero_len = [0xA5_u8; 1];
     let zero_needed =
-        unsafe { mi_bench_diagnostics_json(zero_len.as_mut_ptr().cast::<c_char>(), 0) };
+        unsafe { rimalloc_bench_diagnostics_json(zero_len.as_mut_ptr().cast::<c_char>(), 0) };
     assert!(zero_needed >= null_needed);
     assert_eq!(zero_len[0], 0xA5);
 
     let mut one_byte = [0xA5_u8; 1];
     let one_needed =
-        unsafe { mi_bench_diagnostics_json(one_byte.as_mut_ptr().cast::<c_char>(), 1) };
+        unsafe { rimalloc_bench_diagnostics_json(one_byte.as_mut_ptr().cast::<c_char>(), 1) };
     assert!(one_needed >= null_needed);
     assert_eq!(one_byte[0], 0);
 
     let mut small = [0xA5_u8; 8];
-    let needed =
-        unsafe { mi_bench_diagnostics_json(small.as_mut_ptr().cast::<c_char>(), small.len()) };
+    let needed = unsafe {
+        rimalloc_bench_diagnostics_json(small.as_mut_ptr().cast::<c_char>(), small.len())
+    };
     assert!(needed >= small.len());
     assert_eq!(&small[..7], b"{\"page_");
     assert_eq!(small[7], 0);
 
-    mi_bench_diagnostics_reset();
+    rimalloc_bench_diagnostics_reset();
 }

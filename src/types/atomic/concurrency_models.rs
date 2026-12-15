@@ -666,7 +666,7 @@ fn bitmap_set_and_chunkmap_try_clear_never_hide_set_bit() {
 
 /// Covers the three-level `page_map` publication chain (`PAGE_MAP_COMMIT`
 /// `Release` -> top-level submap CAS `AcqRel` -> `PublishedSubmap::store_release`)
-/// vs `_mi_safe_ptr_page_registered` (`Acquire` loads at each level): an
+/// vs `lookup_registered_page` (`Acquire` loads at each level): an
 /// arbitrary-pointer lookup without block hand-off must observe initialized
 /// page-map header/entry-0 state, zeroed submap memory, and initialized page
 /// metadata.
@@ -694,12 +694,12 @@ fn page_map_release_store_and_acquire_lookup_publish_page_metadata() {
         let register = {
             let state = LoomArc::clone(&state);
             thread::spawn(move || {
-                // `_mi_page_map_init` publishes initial `base[0] = sub0` and
+                // `page_map_init` publishes initial `base[0] = sub0` and
                 // `PAGE_MAP_COUNT` via `PAGE_MAP_COMMIT` `Release`.
                 cell_write(&state.page_map_init, 1);
                 state.commit.store(1, LoomOrdering::Release);
 
-                // `mi_page_map_ensure_submap_at` zero-initializes the submap before CAS.
+                // `page_map_ensure_submap_at` zero-initializes the submap before CAS.
                 cell_write(&state.submap_ready, 1);
                 assert_eq!(
                     state.top_slot.compare_exchange(
@@ -711,7 +711,7 @@ fn page_map_release_store_and_acquire_lookup_publish_page_metadata() {
                     Ok(0)
                 );
 
-                // `_mi_page_map_register` initializes page metadata before `store_release`.
+                // `page_map_register` initializes page metadata before `store_release`.
                 cell_write(&state.page_meta, 0x1234);
                 state.submap_slot.store(1, LoomOrdering::Release);
             })
@@ -735,7 +735,7 @@ fn page_map_release_store_and_acquire_lookup_publish_page_metadata() {
     });
 }
 
-/// Covers `_mi_unchecked_ptr_page`'s relaxed three-level lookup after block
+/// Covers `lookup_page_unchecked`'s relaxed three-level lookup after block
 /// hand-off (`free_resolves` / `userView`): once the program synchronizes
 /// hand-off of a live pointer, all three page-map loads (`PAGE_MAP`, top slot,
 /// submap slot) can be `Relaxed` and still observe initialized page metadata.

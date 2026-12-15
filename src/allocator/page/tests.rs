@@ -1,6 +1,6 @@
 use super::*;
-use crate::allocator::stats::MI_BIN_HUGE;
-use crate::types::MI_INTPTR_SIZE;
+use crate::allocator::stats::BIN_HUGE;
+use crate::types::INTPTR_SIZE;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 
@@ -12,10 +12,10 @@ fn generic_allocations_keep_c_maintenance_cadence() {
         // Allocate the bookkeeping first: in test builds the global allocator is this one,
         // so growing a Vec inside the loop would add generic allocations of its own.
         let mut live = Vec::with_capacity(1000);
-        let warm = _mi_malloc_generic(ptr::null_mut(), 16, 0).expect("warmup alloc");
-        crate::allocator::free::mi_free(warm.as_c_void());
-        let theap = crate::allocator::init::_mi_theap_default();
-        assert!(mi_theap_is_initialized(theap));
+        let warm = malloc_generic(ptr::null_mut(), 16, 0).expect("warmup alloc");
+        crate::allocator::free::free(warm.as_c_void());
+        let theap = crate::allocator::init::default_theap();
+        assert!(theap_is_initialized(theap));
         let interval = crate::allocator::policy::CompatPolicy::generic_maintenance_interval().get();
         let mut expected = (*theap).generic_count;
         let mut collect_count = (*theap).generic_collect_count;
@@ -32,13 +32,13 @@ fn generic_allocations_keep_c_maintenance_cadence() {
                 let flags = crate::types::MallocGenericFlags::from_raw(zero);
                 let layout =
                     crate::types::LayoutRequest::from_padded_unchecked(padded, flags.zeroed());
-                _mi_malloc_generic_typed(
+                malloc_generic_request(
                     crate::types::ThreadHeapPtr::new_unchecked(theap),
                     layout,
                     flags,
                 )
             } else {
-                _mi_malloc_generic(theap, size, zero)
+                malloc_generic(theap, size, zero)
             };
             let block = p.unwrap_or_else(|| panic!("allocation {i} of {size} bytes failed"));
             let p = block.as_c_void();
@@ -46,7 +46,7 @@ fn generic_allocations_keep_c_maintenance_cadence() {
             if i % 3 == 0 {
                 live.push(p);
             } else {
-                crate::allocator::free::mi_free(p);
+                crate::allocator::free::free(p);
             }
             expected += 1;
             let wrapped = expected >= interval;
@@ -67,12 +67,12 @@ fn generic_allocations_keep_c_maintenance_cadence() {
             collect_count = now;
         }
         for p in live {
-            crate::allocator::free::mi_free(p);
+            crate::allocator::free::free(p);
         }
         let empty = crate::allocator::init::THEAP_EMPTY.as_ptr();
         let before = (*empty).generic_count;
-        let p = _mi_malloc_generic(empty, 8192, 0).expect("empty sentinel alloc");
-        crate::allocator::free::mi_free(p.as_c_void());
+        let p = malloc_generic(empty, 8192, 0).expect("empty sentinel alloc");
+        crate::allocator::free::free(p.as_c_void());
         assert_eq!(
             (*empty).generic_count,
             before,
@@ -83,10 +83,10 @@ fn generic_allocations_keep_c_maintenance_cadence() {
     .unwrap();
 }
 
-const LARGE_WSIZE_MAX_FOR_BIN_TEST: usize = (4 * 1024 * 1024) / MI_INTPTR_SIZE;
+const LARGE_WSIZE_MAX_FOR_BIN_TEST: usize = (4 * 1024 * 1024) / INTPTR_SIZE;
 
 fn upstream_bin4(size: usize) -> u8 {
-    let wsize = _mi_wsize_from_size(size);
+    let wsize = words_for_bytes(size);
     if wsize <= 1 {
         return 1;
     }
@@ -94,7 +94,7 @@ fn upstream_bin4(size: usize) -> u8 {
         return ((wsize + 1) & !1) as u8;
     }
     if wsize > LARGE_WSIZE_MAX_FOR_BIN_TEST {
-        return MI_BIN_HUGE as u8;
+        return BIN_HUGE as u8;
     }
 
     let b = wsize.ilog2() as u8;
@@ -110,19 +110,19 @@ fn owner_frees_are_reused_first_and_calloc_still_zeroes() {
         // while allocated.
         unsafe {
             let live: [*mut c_void; 8] =
-                core::array::from_fn(|_| crate::allocator::alloc::mi_malloc(48));
+                core::array::from_fn(|_| crate::allocator::alloc::malloc(48));
             let reused = live[3];
             ptr::write_bytes(reused.cast::<u8>(), 0xAB, 48);
-            crate::allocator::free::mi_free(reused);
-            let p = crate::allocator::alloc::mi_calloc(1, 48);
+            crate::allocator::free::free(reused);
+            let p = crate::allocator::alloc::calloc(1, 48);
             assert_eq!(p, reused);
             assert!((0..48).all(|i| *p.cast::<u8>().add(i) == 0));
-            crate::allocator::free::mi_free(p);
-            assert_eq!(crate::allocator::alloc::mi_malloc(48), reused);
-            crate::allocator::free::mi_free(reused);
+            crate::allocator::free::free(p);
+            assert_eq!(crate::allocator::alloc::malloc(48), reused);
+            crate::allocator::free::free(reused);
             for (i, block) in live.into_iter().enumerate() {
                 if i != 3 {
-                    crate::allocator::free::mi_free(block);
+                    crate::allocator::free::free(block);
                 }
             }
         }
@@ -136,10 +136,10 @@ fn bin_classification_characterization_retains_huge_bounds() {
     let mut last_bin = 0usize;
     let mut transitions = 0usize;
     for wsize in 1..=((4 * 1024 * 1024) / 8 + 1024) {
-        let size = wsize * MI_INTPTR_SIZE;
-        let bin = bins::mi_bin_impl(size);
+        let size = wsize * INTPTR_SIZE;
+        let bin = bins::bin_index_for_size(size);
         let alt_bin = upstream_bin4(size);
-        assert!(alt_bin <= MI_BIN_HUGE as u8);
+        assert!(alt_bin <= BIN_HUGE as u8);
         if bin != last_bin {
             transitions += 1;
             last_bin = bin;
@@ -168,8 +168,8 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         );
 
         let block_size = crate::types::BlockSize::new_unchecked(64);
-        let normal_queue = owner.ptr().page_queue(mi_bin_from_block_size(block_size));
-        assert!(mi_page_queue_is_valid_typed(owner, normal_queue));
+        let normal_queue = owner.ptr().page_queue(bin_from_block_size(block_size));
+        assert!(page_queue_is_valid(owner, normal_queue));
 
         let thread_id = crate::types::ThreadId::new(0x1000)
             .expect("fixture thread id must not overlap page flag bits");
@@ -189,22 +189,17 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         normal_queue.set_first(Some(normal));
         normal_queue.set_last(Some(normal));
         normal_queue.set_count(1);
-        assert!(mi_page_queue_is_valid_typed(owner, normal_queue));
+        assert!(page_queue_is_valid(owner, normal_queue));
+        assert_eq!(page_bin(normal_raw), bin_from_block_size(block_size));
         assert_eq!(
-            mi_page_bin_typed(normal_raw),
-            mi_bin_from_block_size(block_size)
-        );
-        assert_eq!(
-            mi_theap_page_queue_of(theap_raw, normal_raw),
+            theap_page_queue_of(theap_raw, normal_raw),
             normal_queue.as_ptr()
         );
-        assert_eq!(mi_page_queue_of(normal_raw), normal_queue.as_ptr());
+        assert_eq!(page_queue_of(normal_raw), normal_queue.as_ptr());
 
-        let huge_queue = owner
-            .ptr()
-            .page_queue(Bin::new_unchecked(MI_BIN_HUGE as u16));
+        let huge_queue = owner.ptr().page_queue(Bin::new_unchecked(BIN_HUGE as u16));
         let huge_block_size =
-            crate::types::BlockSize::new_unchecked(MI_LARGE_MAX_OBJ_SIZE + size_of::<usize>());
+            crate::types::BlockSize::new_unchecked(LARGE_MAX_OBJ_SIZE + size_of::<usize>());
         let huge_raw = huge_page.as_mut_ptr();
         (*huge_raw).theap = theap_raw;
         (*huge_raw).reserved = 1;
@@ -222,17 +217,15 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         huge_queue.set_first(Some(huge));
         huge_queue.set_last(Some(huge));
         huge_queue.set_count(1);
-        assert!(mi_page_queue_is_valid_typed(owner, huge_queue));
-        assert_eq!(mi_page_bin_typed(huge_raw).as_usize(), MI_BIN_HUGE);
+        assert!(page_queue_is_valid(owner, huge_queue));
+        assert_eq!(page_bin(huge_raw).as_usize(), BIN_HUGE);
         assert_eq!(
-            mi_theap_page_queue_of(theap_raw, huge_raw),
+            theap_page_queue_of(theap_raw, huge_raw),
             huge_queue.as_ptr()
         );
-        assert_eq!(mi_page_queue_of(huge_raw), huge_queue.as_ptr());
+        assert_eq!(page_queue_of(huge_raw), huge_queue.as_ptr());
 
-        let full_queue = owner
-            .ptr()
-            .page_queue(Bin::new_unchecked(MI_BIN_FULL as u16));
+        let full_queue = owner.ptr().page_queue(Bin::new_unchecked(BIN_FULL as u16));
         let full_raw = full_page.as_mut_ptr();
         (*full_raw).theap = theap_raw;
         (*full_raw).reserved = 1;
@@ -250,12 +243,12 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         full_queue.set_first(Some(full));
         full_queue.set_last(Some(full));
         full_queue.set_count(1);
-        assert!(mi_page_queue_is_valid_typed(owner, full_queue));
-        assert_eq!(mi_page_bin_typed(full_raw).as_usize(), MI_BIN_FULL);
+        assert!(page_queue_is_valid(owner, full_queue));
+        assert_eq!(page_bin(full_raw).as_usize(), BIN_FULL);
         assert_eq!(
-            mi_theap_page_queue_of(theap_raw, full_raw),
+            theap_page_queue_of(theap_raw, full_raw),
             full_queue.as_ptr()
         );
-        assert_eq!(mi_page_queue_of(full_raw), full_queue.as_ptr());
+        assert_eq!(page_queue_of(full_raw), full_queue.as_ptr());
     }
 }

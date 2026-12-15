@@ -40,9 +40,9 @@ fn dangling_for(layout: Layout) -> NonNull<u8> {
 #[inline]
 unsafe fn dealloc_raw(ptr: *mut u8, layout: Layout) {
     // SAFETY: caller proves `ptr` is a live allocation from this allocator
-    // matching `layout`; `mi_free_size_aligned` validates size and alignment
-    // only when `MI_DEBUG != 0` and inlines straight to `mi_free` in release.
-    unsafe { free::mi_free_size_aligned(ptr.cast(), layout.size(), layout.align()) };
+    // matching `layout`; `free_size_aligned` validates size and alignment
+    // only when `DEBUG_MODE` is true and inlines straight to `free` in release.
+    unsafe { free::free_size_aligned(ptr.cast(), layout.size(), layout.align()) };
 }
 
 #[inline]
@@ -71,7 +71,7 @@ pub(crate) unsafe fn alloc_routed<R: alloc::AllocResult>(
     align: usize,
     zero: bool,
 ) -> R {
-    let natural = aligned::mi_malloc_satisfies_alignment(size, align);
+    let natural = aligned::malloc_satisfies_alignment(size, align);
     unsafe {
         match (heap, natural) {
             (None, true) => alloc::alloc_with_usable(size, zero),
@@ -138,7 +138,7 @@ pub(crate) unsafe fn realloc_in(
     ptr_aligned: bool,
 ) -> Option<crate::types::ReallocOutcome> {
     debug_assert!(!ptr_aligned || is_aligned_pow2(ptr, new_align));
-    let natural = ptr_aligned && aligned::mi_malloc_satisfies_alignment(new_size, new_align);
+    let natural = ptr_aligned && aligned::malloc_satisfies_alignment(new_size, new_align);
     // SAFETY: forwarded from the caller's contract.
     unsafe {
         match (heap_ptr, natural) {
@@ -454,7 +454,7 @@ impl Rimalloc {
     #[must_use]
     pub unsafe fn usable_size(&self, ptr: NonNull<u8>) -> usize {
         // SAFETY: caller proves `ptr` is a live non-ZST allocation from this allocator.
-        unsafe { free::mi_usable_size(ptr.as_ptr().cast()) }
+        unsafe { free::usable_size(ptr.as_ptr().cast()) }
     }
 
     /// Returns `true` if `ptr` maps to a registered allocator page slice
@@ -469,10 +469,10 @@ impl Rimalloc {
     #[inline]
     #[must_use]
     pub fn owns(&self, ptr: *const u8) -> bool {
-        // SAFETY: `mi_check_owned` reads only the immortal atomic page map and
+        // SAFETY: `check_owned` reads only the immortal atomic page map and
         // accepts null and arbitrary foreign pointers without dereferencing
         // page metadata.
-        unsafe { heap::mi_check_owned(ptr.cast()) }
+        unsafe { heap::check_owned(ptr.cast()) }
     }
 
     /// Triggers garbage collection and memory reclamation for the current
@@ -480,7 +480,7 @@ impl Rimalloc {
     #[inline]
     pub fn collect(&self, force: bool) {
         // SAFETY: safe to invoke on any live thread.
-        unsafe { thread_heap::mi_collect(force) };
+        unsafe { thread_heap::collect(force) };
     }
 }
 
@@ -554,9 +554,9 @@ impl Heap {
     /// Creates a new isolated heap owned by the calling thread.
     #[inline]
     pub fn new() -> Result<Self, AllocError> {
-        // SAFETY: `mi_heap_new` initializes allocator state as needed and
+        // SAFETY: `heap_create` initializes allocator state as needed and
         // returns either a valid thread-owned heap or null on OOM.
-        let raw = unsafe { heap::mi_heap_new() };
+        let raw = unsafe { heap::heap_create() };
         let ptr = NonNull::new(raw).ok_or(AllocError)?;
         Ok(Self {
             ptr,
@@ -652,16 +652,16 @@ impl Heap {
     pub fn owns(&self, ptr: *const u8) -> bool {
         // SAFETY: `self.ptr` is live, `Heap` is `!Send`/`!Sync` so any active
         // thread heap belongs exclusively to the calling thread, and
-        // `mi_heap_contains` accepts arbitrary `ptr` without dereferencing
+        // `heap_contains` accepts arbitrary `ptr` without dereferencing
         // foreign page metadata.
-        unsafe { heap::mi_heap_contains(self.ptr.as_ptr().cast_const(), ptr.cast()) }
+        unsafe { heap::heap_contains(self.ptr.as_ptr().cast_const(), ptr.cast()) }
     }
 
     /// Collects unused memory belonging to this heap.
     #[inline]
     pub fn collect(&self, force: bool) {
         // SAFETY: `self.ptr` is a live heap owned by the calling thread.
-        unsafe { thread_heap::mi_heap_collect(self.ptr.as_ptr(), force) };
+        unsafe { thread_heap::heap_collect(self.ptr.as_ptr(), force) };
     }
 }
 
@@ -669,7 +669,7 @@ impl Drop for Heap {
     #[inline]
     fn drop(&mut self) {
         // SAFETY: `self.ptr` is owned exclusively by this `Heap` and destroyed once.
-        unsafe { heap::mi_heap_destroy(self.ptr.as_ptr()) };
+        unsafe { heap::heap_destroy(self.ptr.as_ptr()) };
     }
 }
 
@@ -721,7 +721,7 @@ impl Stats {
             if v <= 0 { 0 } else { v as u64 }
         }
 
-        let Some(raw) = stats::mi_stats_summary_get() else {
+        let Some(raw) = stats::stats_summary() else {
             return Self::default();
         };
         Self {
@@ -776,8 +776,8 @@ impl Config {
     #[must_use]
     pub fn eager_commit() -> bool {
         // SAFETY: process initialization is idempotent and thread-safe.
-        unsafe { init::mi_process_init() };
-        arena::mi_arena_eager_commit()
+        unsafe { init::process_init() };
+        arena::arena_eager_commit_enabled()
     }
 
     /// Forces eager commit on or off, replacing the platform default.
@@ -845,7 +845,7 @@ impl Config {
         commit: bool,
         allow_large: bool,
     ) -> Result<(), AllocError> {
-        arena::mi_reserve_os_memory(bytes, commit, allow_large)
+        arena::reserve_os_memory(bytes, commit, allow_large)
     }
 }
 

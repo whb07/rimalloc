@@ -21,7 +21,7 @@ impl NormalPageQueue {
     #[inline(always)]
     pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
         let block_size = unsafe { ptr.block_size()? };
-        if block_size.get() <= crate::types::MI_LARGE_MAX_OBJ_SIZE {
+        if block_size.get() <= crate::types::LARGE_MAX_OBJ_SIZE {
             Some(Self(ptr))
         } else {
             None
@@ -47,7 +47,7 @@ impl NormalPageQueue {
     /// sentinel, never the full queue).
     #[inline(always)]
     pub(crate) unsafe fn new_unchecked(ptr: PageQueuePtr) -> Self {
-        crate::internal::mi_debug_assert!(unsafe { !(*ptr.as_ptr()).is_full() });
+        crate::internal::alloc_debug_assert!(unsafe { !(*ptr.as_ptr()).is_full() });
         Self(ptr)
     }
 
@@ -150,14 +150,13 @@ impl QueuedPage<NormalQueue> {
         let queue_ptr = queue.ptr().as_ptr();
         let page_ptr = page.page().as_ptr();
         if unsafe {
-            crate::allocator::page::mi_page_queue_contains(queue_ptr, page_ptr)
-                && !crate::allocator::page::mi_page_is_in_full(page_ptr)
+            crate::allocator::page::page_queue_contains(queue_ptr, page_ptr)
+                && !crate::allocator::page::page_is_in_full(page_ptr)
                 && (queue
                     .ptr()
                     .block_size()
                     .is_some_and(|block_size| page.page().block_size().get() == block_size.get())
-                    || (crate::allocator::page::mi_page_is_huge(page_ptr)
-                        && (*queue_ptr).is_huge()))
+                    || (crate::allocator::page::page_is_huge(page_ptr) && (*queue_ptr).is_huge()))
         } {
             Ok(Self {
                 page: page.page(),
@@ -191,8 +190,8 @@ impl QueuedPage<NormalQueue> {
     /// adjacent links, queue metadata, and in-full flag transition.
     pub(crate) unsafe fn into_full(self, to: FullPageQueue) -> crate::types::FullPage {
         unsafe {
-            crate::allocator::page::mi_page_queue_enqueue_from_raw(to.ptr(), self.queue, self.page);
-            crate::allocator::page::mi_page_set_in_full(self.page.as_ptr(), true);
+            crate::allocator::page::page_queue_enqueue_from_raw(to.ptr(), self.queue, self.page);
+            crate::allocator::page::page_set_in_full(self.page.as_ptr(), true);
             crate::types::FullPage::new_unchecked(self.page)
         }
     }
@@ -225,10 +224,8 @@ impl QueuedPage<FullQueue> {
         queue: FullPageQueue,
     ) -> Result<Self, crate::types::FullPage> {
         if unsafe {
-            crate::allocator::page::mi_page_queue_contains(
-                queue.ptr().as_ptr(),
-                page.page().as_ptr(),
-            ) && crate::allocator::page::mi_page_is_in_full(page.page().as_ptr())
+            crate::allocator::page::page_queue_contains(queue.ptr().as_ptr(), page.page().as_ptr())
+                && crate::allocator::page::page_is_in_full(page.page().as_ptr())
         } {
             Ok(Self {
                 page: page.page(),
@@ -247,8 +244,8 @@ impl QueuedPage<FullQueue> {
     /// own the move, adjacent links, queue metadata, and in-full flag transition.
     pub(crate) unsafe fn unfull(self, to: NormalPageQueue) -> crate::types::ActivePage {
         unsafe {
-            crate::allocator::page::mi_page_queue_enqueue_from_raw(to.ptr(), self.queue, self.page);
-            crate::allocator::page::mi_page_set_in_full(self.page.as_ptr(), false);
+            crate::allocator::page::page_queue_enqueue_from_raw(to.ptr(), self.queue, self.page);
+            crate::allocator::page::page_set_in_full(self.page.as_ptr(), false);
             crate::types::ActivePage::new_unchecked(self.page)
         }
     }

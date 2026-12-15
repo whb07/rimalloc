@@ -80,7 +80,7 @@ impl ThreadFreeWord {
     pub(crate) fn from_parts(head: Option<BlockPtr>, owned: ThreadFreeOwner) -> Self {
         let base = match head {
             Some(ptr) => {
-                crate::internal::mi_assert_internal!((ptr.as_ptr().addr() & Self::OWNED_BIT) == 0);
+                crate::internal::alloc_debug_assert!((ptr.as_ptr().addr() & Self::OWNED_BIT) == 0);
                 ptr.as_ptr()
             }
             None => ptr::null_mut(),

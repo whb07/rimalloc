@@ -25,7 +25,7 @@ unsupported targets are rejected with a single `compile_error!`.
 
 ## Freestanding / Kernel Backend (`hooks`)
 
-On `target_os = "none"` targets (or on a hosted target with `--cfg mi_pal="hooks"`),
+On `target_os = "none"` targets (or on a hosted target with `--cfg rimalloc_pal="hooks"`),
 the crate selects the `hooks` backend and exports `rimalloc::hooks` and
 `rimalloc::set_platform!`.
 

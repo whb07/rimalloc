@@ -1,6 +1,6 @@
 use super::*;
 use crate::types::{
-    MI_BIN_FULL, Page, PageFlags, PageOwnerId, PageQueue, PageThreadId, ThreadHeap, ThreadId,
+    BIN_FULL, Page, PageFlags, PageOwnerId, PageQueue, PageThreadId, ThreadHeap, ThreadId,
 };
 use core::{mem::MaybeUninit, ptr};
 
@@ -64,7 +64,7 @@ fn normal_queue_constructor_accepts_initialized_non_special_queues() {
 
 #[test]
 fn special_queue_constructors_accept_only_matching_sentinel_sizes() {
-    let huge_size = crate::types::MI_LARGE_MAX_OBJ_SIZE + size_of::<usize>();
+    let huge_size = crate::types::LARGE_MAX_OBJ_SIZE + size_of::<usize>();
     with_queue(huge_size, |queue| {
         assert!(unsafe { NormalPageQueue::new(queue) }.is_none());
         // SAFETY: this fixture's live queue has the initialized huge sentinel
@@ -75,7 +75,7 @@ fn special_queue_constructors_accept_only_matching_sentinel_sizes() {
         assert!(unsafe { FullPageQueue::new(queue) }.is_none());
     });
 
-    let full_size = crate::types::MI_LARGE_MAX_OBJ_SIZE + (2 * size_of::<usize>());
+    let full_size = crate::types::LARGE_MAX_OBJ_SIZE + (2 * size_of::<usize>());
     with_queue(full_size, |queue| {
         assert!(unsafe { NormalPageQueue::new(queue) }.is_none());
         // SAFETY: this fixture's initialized full sentinel is distinct from
@@ -137,8 +137,8 @@ fn queued_normal_page_requires_page_linked_in_normal_queue() {
         assert!(unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }.is_err());
     });
 
-    let huge_size = crate::types::MI_LARGE_MAX_OBJ_SIZE + size_of::<usize>();
-    let page_huge_size = crate::types::MI_LARGE_MAX_OBJ_SIZE + 1;
+    let huge_size = crate::types::LARGE_MAX_OBJ_SIZE + size_of::<usize>();
+    let page_huge_size = crate::types::LARGE_MAX_OBJ_SIZE + 1;
     with_page_in_queue_with_page_block_size(huge_size, page_huge_size, true, |page, queue| {
         unsafe {
             (*page.as_ptr()).capacity = 1;
@@ -157,7 +157,7 @@ fn queued_normal_page_requires_page_linked_in_normal_queue() {
 
 #[test]
 fn queued_full_page_requires_page_linked_in_full_queue() {
-    let full_size = crate::types::MI_LARGE_MAX_OBJ_SIZE + (2 * size_of::<usize>());
+    let full_size = crate::types::LARGE_MAX_OBJ_SIZE + (2 * size_of::<usize>());
     let mut page = MaybeUninit::<Page>::zeroed();
     let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
     // SAFETY: the stack-local fixture initializes the page association and the embedded full queue
@@ -166,7 +166,7 @@ fn queued_full_page_requires_page_linked_in_full_queue() {
     unsafe {
         let page_raw = page.as_mut_ptr();
         let theap_raw = theap.as_mut_ptr();
-        let queue_raw = ptr::addr_of_mut!((*theap_raw).pages[MI_BIN_FULL]);
+        let queue_raw = ptr::addr_of_mut!((*theap_raw).pages[BIN_FULL]);
         (*page_raw).theap = theap_raw;
         Page::thread_id_cell(page_raw).store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
         (*queue_raw).block_size = full_size;

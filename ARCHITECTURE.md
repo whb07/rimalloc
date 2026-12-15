@@ -11,7 +11,7 @@ Layer (`src/pal/`), and a separate C/interposition artifact crate (`capi/`).
   `AllocError`. Zero runtime `[dependencies]` and zero unmangled C exports in
   default `rlib` builds.
 - **Embedder Interface (`src/pal/backend/hooks.rs`):**
-  On `target_os = "none"` or `--cfg mi_pal="hooks"`, the crate root also exports
+  On `target_os = "none"` or `--cfg rimalloc_pal="hooks"`, the crate root also exports
   `rimalloc::hooks` and `rimalloc::set_platform!` so kernels and bare-metal
   runtimes can supply per-CPU/thread contexts, memory regions or page
   allocators, IRQ/preemption-safe `lock_enter`/`lock_exit` hooks, and optional

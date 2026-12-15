@@ -4,7 +4,7 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::allocator::init::_mi_thread_id;
+use crate::allocator::init::current_thread_id;
 use crate::pal::{self, RawLock as _};
 
 /// Interior-mutable static cell for process-lifetime allocator singletons.
@@ -241,7 +241,7 @@ impl ReentrantOnce {
     #[cold]
     #[inline(never)]
     fn call_once_slow(&self, f: impl FnOnce()) {
-        let current_tid = _mi_thread_id();
+        let current_tid = current_thread_id();
         let once_tid = self.tid.load(Ordering::Acquire);
         if once_tid == 1 || once_tid == current_tid {
             return;
@@ -278,7 +278,7 @@ impl ReentrantOnce {
 }
 
 // Fork gate. Every held allocator lock holds an entry in `FORK_GATE`. Before
-// `fork`, `_mi_fork_prepare` waits until no thread holds an allocator lock and
+// `fork`, `fork_prepare` waits until no thread holds an allocator lock and
 // closes the gate, so the child never inherits a lock owned by a thread that
 // does not exist there. The gate closes only at zero, so a thread already
 // holding a lock can always take nested ones. The forking thread may still
@@ -301,7 +301,7 @@ impl ForkGateGuard {
         let mut state = FORK_GATE.load(Ordering::Acquire);
         loop {
             if state & FORK_GATE_CLOSED != 0
-                && FORK_OWNER.load(Ordering::Acquire) != _mi_thread_id()
+                && FORK_OWNER.load(Ordering::Acquire) != current_thread_id()
             {
                 return None;
             }
@@ -322,15 +322,15 @@ impl Drop for ForkGateGuard {
     #[inline]
     fn drop(&mut self) {
         let prev = FORK_GATE.fetch_sub(1, Ordering::Release);
-        crate::internal::mi_assert_internal!((prev & !FORK_GATE_CLOSED) > 0);
+        crate::internal::alloc_debug_assert!((prev & !FORK_GATE_CLOSED) > 0);
     }
 }
 
 /// `pthread_atfork` / Darwin zone `force_lock` prepare handler: waits until no
 /// thread holds an allocator lock, then keeps other threads from taking one
 /// until the fork completes.
-pub(crate) extern "C" fn _mi_fork_prepare() {
-    let tid = _mi_thread_id();
+pub(crate) extern "C" fn fork_prepare() {
+    let tid = current_thread_id();
     // Serialize concurrent `fork()` callers before publishing ownership so a
     // second forking thread cannot overwrite `FORK_OWNER` while the first holds
     // the closed gate.
@@ -350,7 +350,7 @@ pub(crate) extern "C" fn _mi_fork_prepare() {
 
 /// `pthread_atfork` / Darwin zone `force_unlock` & `reinit_lock` handler:
 /// reopens the gate and releases fork-prepare serialization.
-pub(crate) extern "C" fn _mi_fork_reopen() {
+pub(crate) extern "C" fn fork_reopen() {
     FORK_GATE.store(0, Ordering::Release);
     FORK_OWNER.store(0, Ordering::Release);
 }

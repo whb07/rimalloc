@@ -3,18 +3,18 @@
 //! The parent arena module keeps allocation/search hot paths; this module owns
 //! reserve growth, public managed-memory entrypoints, and huge-page reservation.
 
-use super::metadata::mi_arena_initialize;
+use super::metadata::init_arena;
 use super::*;
 
 fn align_managed_memory(start: *mut c_void, size: usize) -> Option<(*mut c_void, usize)> {
     let address = start.addr();
-    let remainder = address % MI_ARENA_SLICE_SIZE;
+    let remainder = address % ARENA_SLICE_SIZE;
     if remainder == 0 {
         return Some((start, size));
     }
-    let adjustment = MI_ARENA_SLICE_SIZE - remainder;
+    let adjustment = ARENA_SLICE_SIZE - remainder;
     let aligned_address = address.checked_add(adjustment)?;
-    if adjustment >= size || size - adjustment < MI_ARENA_SLICE_SIZE {
+    if adjustment >= size || size - adjustment < ARENA_SLICE_SIZE {
         return None;
     }
     Some((start.map_addr(|_| aligned_address), size - adjustment))
@@ -28,7 +28,7 @@ fn align_managed_memory(start: *mut c_void, size: usize) -> Option<(*mut c_void,
 /// `commit_size` must accurately describe that range's OS commitment. The
 /// backing must remain valid for the selected commit primitive. Arena teardown
 /// and non-protocol bitmap mutation must not race this operation.
-pub(super) unsafe fn mi_arena_commit(
+pub(super) unsafe fn arena_commit(
     arena: ArenaPtr,
     range: crate::types::SliceRange,
     commit_size: crate::types::CommittedBytes,
@@ -36,11 +36,11 @@ pub(super) unsafe fn mi_arena_commit(
     // SAFETY: the claimed range is within the caller-stabilized arena backing;
     // its start slice therefore projects a valid commit-range address.
     let start = unsafe {
-        mi_arena_slice_start(arena, range.start_usize())
+        arena_slice_start(arena, range.start_usize())
             .as_ptr()
             .cast::<c_void>()
     };
-    unsafe { _mi_os_commit(start, commit_size.get()) }.ok()
+    unsafe { os_commit(start, commit_size.get()) }.ok()
 }
 
 #[derive(Clone, Copy)]
@@ -57,7 +57,7 @@ pub(super) struct ArenaOsAllocRequest {
 /// remain stable for this synchronous attempt.
 /// On success the caller is responsible for releasing the returned backing with
 /// its paired [`MemId`].
-pub(super) unsafe fn mi_arena_os_alloc_aligned(
+pub(super) unsafe fn arena_os_alloc_aligned(
     request: ArenaOsAllocRequest,
     commit: bool,
     allow_large: bool,
@@ -68,7 +68,7 @@ pub(super) unsafe fn mi_arena_os_alloc_aligned(
 
     if request.align_offset > 0 {
         unsafe {
-            _mi_os_alloc_aligned_at_offset(
+            os_alloc_aligned_at_offset(
                 request.size,
                 request.alignment,
                 request.align_offset,
@@ -77,7 +77,7 @@ pub(super) unsafe fn mi_arena_os_alloc_aligned(
             )
         }
     } else {
-        unsafe { _mi_os_alloc_aligned(request.size, request.alignment, commit, allow_large) }
+        unsafe { os_alloc_aligned(request.size, request.alignment, commit, allow_large) }
     }
 }
 
@@ -89,7 +89,7 @@ pub(super) unsafe fn mi_arena_os_alloc_aligned(
 /// subprocess reserve lock. Allocator OS state and callbacks must remain valid
 /// and non-unwinding. Subprocess/arena teardown must not race; concurrent arena
 /// claims may proceed through their atomic protocols.
-pub(super) unsafe fn mi_arena_reserve(
+pub(super) unsafe fn reserve_arena(
     subproc: SubprocPtr,
     req_size: crate::types::ReservedBytes,
     numa_node: crate::types::NumaNode,
@@ -100,7 +100,7 @@ pub(super) unsafe fn mi_arena_reserve(
     // SAFETY: the live subprocess owns an initialized atomic arena count, and
     // the caller-held reserve lock excludes registry teardown during the load.
     let arena_count = unsafe { subproc_ptr.arena_count(core::sync::atomic::Ordering::Relaxed) };
-    if arena_count > (MI_MAX_ARENAS - 4) {
+    if arena_count > (MAX_ARENAS - 4) {
         return false;
     }
 
@@ -111,10 +111,10 @@ pub(super) unsafe fn mi_arena_reserve(
 
     // SAFETY: allocator OS configuration is initialized and stable while the
     // reserve policy snapshots virtual-reservation support.
-    if !_mi_os_has_virtual_reserve() {
+    if !os_has_virtual_reserve() {
         arena_reserve /= 4;
     }
-    arena_reserve = _mi_align_up(arena_reserve, MI_ARENA_SLICE_SIZE);
+    arena_reserve = align_up(arena_reserve, ARENA_SLICE_SIZE);
 
     if (1..=128).contains(&arena_count) {
         let multiplier = 1usize << (arena_count / 8).clamp(0, 16);
@@ -124,25 +124,25 @@ pub(super) unsafe fn mi_arena_reserve(
     }
 
     let min_reserve = crate::pal::arena_min_size();
-    let small_meta_headroom = MI_ARENA_SLICE_SIZE * 4;
+    let small_meta_headroom = ARENA_SLICE_SIZE * 4;
     // Compact small-arena reservations (`min_reserve < 32 MiB`) only apply when
     // `req_size + info_slices` fits inside Chunk 0 (`<= 32 MiB`). Requests that
     // cannot fit inside Chunk 0 alongside `info_slices` must start at Chunk 1
-    // and occupy whole 32 MiB (`MI_ARENA_MAX_CHUNK_OBJ_SIZE`) bbitmap chunks.
-    let (req_align, meta_headroom) = if min_reserve < MI_ARENA_MIN_SIZE
-        && req_size.saturating_add(small_meta_headroom) <= MI_ARENA_MIN_SIZE
+    // and occupy whole 32 MiB (`ARENA_MAX_CHUNK_OBJ_SIZE`) bbitmap chunks.
+    let (req_align, meta_headroom) = if min_reserve < ARENA_MIN_SIZE
+        && req_size.saturating_add(small_meta_headroom) <= ARENA_MIN_SIZE
     {
         (min_reserve, small_meta_headroom)
     } else {
-        (MI_ARENA_MAX_CHUNK_OBJ_SIZE, MI_ARENA_MAX_CHUNK_OBJ_SIZE)
+        (ARENA_MAX_CHUNK_OBJ_SIZE, ARENA_MAX_CHUNK_OBJ_SIZE)
     };
-    let req_size = _mi_align_up(req_size.saturating_add(meta_headroom), req_align);
+    let req_size = align_up(req_size.saturating_add(meta_headroom), req_align);
     if arena_reserve < req_size {
         arena_reserve = req_size;
     }
 
     // SAFETY: arenas are reserved after the OS configuration is initialized.
-    let max_reserve = mi_size_of_slices(mi_arena_max_slice_count());
+    let max_reserve = size_of_slices(arena_max_slice_count());
     if arena_reserve < min_reserve {
         arena_reserve = min_reserve;
     } else if arena_reserve > max_reserve {
@@ -152,12 +152,12 @@ pub(super) unsafe fn mi_arena_reserve(
         return false;
     }
 
-    let arena_commit = mi_arena_eager_commit();
+    let arena_commit = arena_eager_commit_enabled();
     let try_reserve = |reserve_size: usize| {
         // SAFETY: the reserve lock stabilizes the live subprocess registry and OS
         // callbacks through allocation, registration, and possible rollback.
         unsafe {
-            mi_reserve_os_memory_ex2(
+            reserve_os_arena(
                 subproc_ptr,
                 crate::types::ReservedBytes::new(reserve_size),
                 numa_node,
@@ -169,10 +169,10 @@ pub(super) unsafe fn mi_arena_reserve(
 
     let mut res = try_reserve(arena_reserve);
     if res.is_err() {
-        let small_arena_reserve = if min_reserve < MI_ARENA_MIN_SIZE {
+        let small_arena_reserve = if min_reserve < ARENA_MIN_SIZE {
             min_reserve
         } else {
-            4 * MI_ARENA_MIN_SIZE
+            4 * ARENA_MIN_SIZE
         };
         if arena_reserve > small_arena_reserve && small_arena_reserve >= req_size {
             res = try_reserve(small_arena_reserve);
@@ -189,7 +189,7 @@ pub(super) unsafe fn mi_arena_reserve(
 /// allocation, registration, and rollback. Registry/subprocess teardown must
 /// not race; successful registration transfers backing lifetime management to
 /// the arena registry.
-unsafe fn mi_reserve_os_memory_ex2(
+unsafe fn reserve_os_arena(
     subproc: SubprocPtr,
     size: crate::types::ReservedBytes,
     numa_node: crate::types::NumaNode,
@@ -205,24 +205,22 @@ unsafe fn mi_reserve_os_memory_ex2(
     }
     let size = size
         .get()
-        .checked_next_multiple_of(MI_ARENA_SLICE_SIZE)
+        .checked_next_multiple_of(ARENA_SLICE_SIZE)
         .ok_or(crate::AllocError)?;
-    // SAFETY: `mi_reserve_os_memory` initializes the process, and with it the OS configuration.
-    if size < crate::pal::arena_min_size() || size > mi_size_of_slices(mi_arena_max_slice_count()) {
+    // SAFETY: `reserve_os_memory` initializes the process, and with it the OS configuration.
+    if size < crate::pal::arena_min_size() || size > size_of_slices(arena_max_slice_count()) {
         return Err(crate::AllocError);
     }
-    let effective_commit = commit
-        || !crate::pal::can_decommit()
-        || !crate::allocator::os::_mi_os_has_virtual_reserve();
-    let adjust = _mi_os_has_overcommit() && effective_commit;
+    let effective_commit =
+        commit || !crate::pal::can_decommit() || !crate::allocator::os::os_has_virtual_reserve();
+    let adjust = os_has_overcommit() && effective_commit;
     if adjust {
-        // Pre-adjust before `_mi_os_alloc_aligned` so its initial commit charge
+        // Pre-adjust before `os_alloc_aligned` so its initial commit charge
         // does not spike `committed.peak` on overcommit OSes; slices are charged
-        // on first use in `mi_arena_try_alloc_at`.
+        // on first use in `arena_try_alloc_at`.
         unsafe { (*subproc).stats.committed.adjust_decrease(size) };
     }
-    let Some(alloc) =
-        (unsafe { _mi_os_alloc_aligned(size, MI_ARENA_SLICE_ALIGN, commit, allow_large) })
+    let Some(alloc) = (unsafe { os_alloc_aligned(size, ARENA_SLICE_ALIGN, commit, allow_large) })
     else {
         if adjust {
             unsafe { (*subproc).stats.committed.adjust_increase(size) };
@@ -232,7 +230,7 @@ unsafe fn mi_reserve_os_memory_ex2(
     let start = alloc.as_ptr();
     let memid = alloc.memid;
     // Pinned (huge-page) arenas are not charged slice-by-slice on first use in
-    // `mi_arena_try_alloc_at`, so restore the pre-adjustment when pinned or uncommitted.
+    // `arena_try_alloc_at`, so restore the pre-adjustment when pinned or uncommitted.
     let deferred_overcommit = if adjust && (memid.is_pinned() || !memid.initially_committed()) {
         unsafe { (*subproc).stats.committed.adjust_increase(size) };
         false
@@ -243,7 +241,7 @@ unsafe fn mi_reserve_os_memory_ex2(
     // SAFETY: the fresh OS allocation and MemId describe the exact live backing;
     // the subprocess registry remains valid for registration.
     if unsafe {
-        mi_manage_os_memory_ex2(
+        register_managed_arena(
             SubprocPtr::new_unchecked(subproc),
             OsMemPtr::new_unchecked(start),
             crate::types::ReservedBytes::new(size),
@@ -251,7 +249,7 @@ unsafe fn mi_reserve_os_memory_ex2(
             memid,
         )
     } {
-        crate::allocator::options::_mi_verbose_message(format_args!(
+        crate::allocator::options::verbose_message(format_args!(
             "reserved {} KiB memory{}\n",
             size.div_ceil(1024),
             if memid.is_pinned() {
@@ -266,7 +264,7 @@ unsafe fn mi_reserve_os_memory_ex2(
         // allocation is released using its exact size and actual MemId initial
         // commit charge, and any overcommit pre-adjustment is restored.
         unsafe {
-            _mi_os_free_ex(
+            os_free_with_commit(
                 start,
                 size,
                 memid.initially_committed(),
@@ -277,7 +275,7 @@ unsafe fn mi_reserve_os_memory_ex2(
                 (*subproc).stats.committed.adjust_increase(size);
             }
         };
-        crate::allocator::options::_mi_verbose_message(format_args!(
+        crate::allocator::options::verbose_message(format_args!(
             "failed to reserve {} KiB memory\n",
             size.div_ceil(1024)
         ));
@@ -290,28 +288,28 @@ unsafe fn mi_reserve_os_memory_ex2(
 /// nothing, because the OS overcommits or large pages are allowed.
 ///
 /// The OS configuration this reads is final once the process is initialized.
-pub(crate) fn mi_arena_eager_commit() -> bool {
+pub(crate) fn arena_eager_commit_enabled() -> bool {
     match option_get(OptionId::ArenaEagerCommit) {
-        2 => _mi_os_has_overcommit() || option_is_enabled(OptionId::AllowLargeOsPages),
+        2 => os_has_overcommit() || option_is_enabled(OptionId::AllowLargeOsPages),
         1 => true,
         _ => false,
     }
 }
 
 /// Reserve OS memory and register it in the active subprocess arena registry.
-pub(crate) fn mi_reserve_os_memory(
+pub(crate) fn reserve_os_memory(
     size: usize,
     commit: bool,
     allow_large: bool,
 ) -> Result<(), crate::AllocError> {
     // Ensure OS page-size/overcommit/virtual-reserve configuration and the main
     // subprocess registry are initialized before allocating OS arenas.
-    // SAFETY: `mi_process_init` is idempotent and thread-safe, and the active
+    // SAFETY: `process_init` is idempotent and thread-safe, and the active
     // subprocess and OS state are allocator-owned and remain live for the call.
     unsafe {
-        crate::allocator::init::mi_process_init();
-        mi_reserve_os_memory_ex2(
-            SubprocPtr::new_unchecked(_mi_subproc()),
+        crate::allocator::init::process_init();
+        reserve_os_arena(
+            SubprocPtr::new_unchecked(current_subproc()),
             crate::types::ReservedBytes::new(size),
             crate::types::NumaNode::any(),
             crate::types::InitiallyCommitted(commit),
@@ -332,7 +330,7 @@ pub(crate) fn mi_reserve_os_memory(
 /// invocations, must not retain temporary output pointers, and must not unwind.
 /// Registry/backing teardown or relinking must not race registration;
 /// concurrent registry growth may use its atomic protocol.
-unsafe fn mi_manage_os_memory_ex2(
+unsafe fn register_managed_arena(
     subproc: SubprocPtr,
     start: OsMemPtr,
     size: crate::types::ReservedBytes,
@@ -343,7 +341,7 @@ unsafe fn mi_manage_os_memory_ex2(
     let start = start.as_ptr();
     let size = size.get();
     let Some((start, size)) = align_managed_memory(start, size) else {
-        crate::allocator::options::_mi_warning_message_fmt(format_args!(
+        crate::allocator::options::warning_message(format_args!(
             "after alignment, the size of the arena becomes too small (memory at {:p} with size {})\n",
             start, size
         ));
@@ -351,38 +349,37 @@ unsafe fn mi_manage_os_memory_ex2(
     };
 
     let min_arena_size = crate::pal::arena_min_size();
-    let slice_granularity = if min_arena_size < MI_ARENA_MIN_SIZE {
+    let slice_granularity = if min_arena_size < ARENA_MIN_SIZE {
         1
     } else {
         BCHUNK_BITS
     };
-    let slice_count =
-        crate::internal::_mi_align_down(size / MI_ARENA_SLICE_SIZE, slice_granularity);
+    let slice_count = crate::internal::align_down(size / ARENA_SLICE_SIZE, slice_granularity);
     // SAFETY: memory is managed after the OS configuration is initialized.
-    if slice_count > mi_arena_max_slice_count() {
-        crate::allocator::options::_mi_warning_message_fmt(format_args!(
+    if slice_count > arena_max_slice_count() {
+        crate::allocator::options::warning_message(format_args!(
             "cannot use OS memory since it is too large for one arena (size {} MiB)\n",
-            size / crate::types::MI_MIB
+            size / crate::types::MIB
         ));
         return false;
     }
-    let total_size = mi_size_of_slices(slice_count);
+    let total_size = size_of_slices(slice_count);
     if total_size < min_arena_size {
-        crate::allocator::options::_mi_warning_message_fmt(format_args!(
+        crate::allocator::options::warning_message(format_args!(
             "cannot use OS memory since it is not large enough (size {} KiB, minimum required is {} KiB)",
-            size / crate::types::MI_KIB,
-            min_arena_size / crate::types::MI_KIB
+            size / crate::types::KIB,
+            min_arena_size / crate::types::KIB
         ));
         return false;
     }
 
     let Some(typed_slice_count) = crate::types::SliceCount::from_usize(slice_count) else {
-        crate::internal::mi_assert_internal!(false);
+        crate::internal::alloc_debug_assert!(false);
         return false;
     };
     // SAFETY: the caller's managed-memory contract covers this aligned range.
     !unsafe {
-        mi_arena_initialize(
+        init_arena(
             SubprocPtr::new_unchecked(subproc),
             OsMemPtr::new_unchecked(start),
             typed_slice_count,
@@ -401,8 +398,8 @@ unsafe fn mi_manage_os_memory_ex2(
 /// for allocator use for the rest of the program, and `is_zero` must be true
 /// only if every byte of it is zero. Backing teardown and non-protocol mutation
 /// must not race allocator use.
-#[cfg(mi_pal = "hooks")]
-pub(crate) unsafe fn mi_manage_os_memory(start: *mut c_void, size: usize, is_zero: bool) -> bool {
+#[cfg(rimalloc_pal = "hooks")]
+pub(crate) unsafe fn manage_os_memory(start: *mut c_void, size: usize, is_zero: bool) -> bool {
     let memid = crate::types::MemId::external(
         crate::types::OsMemPtr::new(start),
         crate::types::ReservedBytes::new(size),
@@ -416,8 +413,8 @@ pub(crate) unsafe fn mi_manage_os_memory(start: *mut c_void, size: usize, is_zer
     // SAFETY: the caller keeps the external backing valid; allocator-owned
     // subprocess state remains live during registration.
     unsafe {
-        mi_manage_os_memory_ex2(
-            SubprocPtr::new_unchecked(_mi_subproc()),
+        register_managed_arena(
+            SubprocPtr::new_unchecked(current_subproc()),
             start_ptr,
             crate::types::ReservedBytes::new(size),
             crate::types::NumaNode::any(),
@@ -432,7 +429,7 @@ mod tests {
 
     #[test]
     fn managed_memory_alignment_checks_size_and_address_boundaries() {
-        let slice = MI_ARENA_SLICE_SIZE;
+        let slice = ARENA_SLICE_SIZE;
         let aligned = ptr::without_provenance_mut::<c_void>(slice);
         assert_eq!(align_managed_memory(aligned, slice), Some((aligned, slice)));
 

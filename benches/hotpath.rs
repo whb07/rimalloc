@@ -59,7 +59,7 @@ const POOL_SIZE: usize = 8192;
 ///   16   — smallest small-page bin (tightest fast path)
 ///   64   — common small object
 ///   256  — mid small-page
-///   1024 — boundary of MI_SMALL_SIZE_MAX (small-page path limit)
+///   1024 — boundary of SMALL_SIZE_MAX (small-page path limit)
 ///   4096 — large page (different page-queue path)
 ///   32768 — direct/large allocation (OS-backed)
 const HOT_SIZES: &[usize] = &[16, 64, 256, 1024, 4096, 32768];

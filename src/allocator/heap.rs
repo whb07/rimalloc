@@ -7,20 +7,20 @@ use core::ptr;
 use core::sync::atomic::Ordering;
 
 use crate::allocator::alloc::heap_alloc_with_usable;
-use crate::allocator::arena::_mi_heap_destroy_pages;
-use crate::allocator::free::mi_free;
-use crate::allocator::init::_mi_is_heap_main;
-use crate::allocator::init::{_mi_theap_cached_set, _mi_theap_default_safe, mi_heap_main};
-use crate::allocator::options::{_mi_error_message_fmt, _mi_warning_message_fmt};
-use crate::allocator::page_map::_mi_safe_ptr_page_registered;
-use crate::allocator::thread_heap::{_mi_theap_create, _mi_theap_free, DetachLockPolicy};
+use crate::allocator::arena::destroy_heap_pages;
+use crate::allocator::free::free;
+use crate::allocator::init::is_heap_main;
+use crate::allocator::init::{default_theap_safe, heap_main, theap_cached_set};
+use crate::allocator::options::{error_message, warning_message};
+use crate::allocator::page_map::lookup_registered_page;
+use crate::allocator::thread_heap::{DetachLockPolicy, create_theap, free_theap_raw};
 use crate::allocator::threadlocal::{
-    _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get, _mi_thread_local_reserve,
-    _mi_thread_local_set,
+    thread_local_create, thread_local_free, thread_local_get, thread_local_reserve,
+    thread_local_set,
 };
 use crate::internal::atomic::AllocLock;
 use crate::pal;
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 use crate::types::MainHeap;
 use crate::types::{DiagnosticError, HeapPtr, OwnedHeap, SubprocPtr};
 use crate::types::{HeapMeta, ThreadHeap};
@@ -30,9 +30,9 @@ use crate::types::{HeapMeta, ThreadHeap};
 /// The allocator runtime must be initialized or safe to initialize on this
 /// thread. The returned heap, when non-null, owns initialized metadata linked
 /// into its subprocess and must later be released through heap destruction.
-pub(crate) unsafe fn mi_heap_new() -> *mut HeapMeta {
-    crate::allocator::init::mi_thread_init();
-    let heap_main = mi_heap_main();
+pub(crate) unsafe fn heap_create() -> *mut HeapMeta {
+    crate::allocator::init::thread_init();
+    let heap_main = heap_main();
     // SAFETY: `heap_main` is the initialized allocation owner. The construction
     // contract keeps allocator callbacks and state valid; a nonnull result is
     // uniquely owned zeroed storage for one complete `HeapMeta`.
@@ -43,14 +43,14 @@ pub(crate) unsafe fn mi_heap_new() -> *mut HeapMeta {
     };
     let heap = block.as_c_void().cast::<HeapMeta>();
 
-    let Some(theap_slot) = _mi_thread_local_create() else {
-        _mi_error_message_fmt(
+    let Some(theap_slot) = thread_local_create() else {
+        error_message(
             DiagnosticError::Corruption,
             format_args!("unable to dynamically create a thread local for a heap\n"),
         );
         // SAFETY: the zeroed heap metadata remains uniquely owned and
         // unpublished, so TLS-slot failure rollback releases it exactly once.
-        unsafe { mi_free(heap.cast::<c_void>()) };
+        unsafe { free(heap.cast::<c_void>()) };
         return ptr::null_mut();
     };
 
@@ -93,7 +93,7 @@ pub(crate) unsafe fn mi_heap_new() -> *mut HeapMeta {
 /// callbacks and opaque arguments must remain valid for synchronous use, must
 /// not incompatibly reenter either protected list, and must not unwind. A
 /// successfully detached node may be released and must not be accessed again.
-unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
+unsafe fn heap_free_theaps(heap: HeapPtr) {
     let heap = heap.as_ptr();
     loop {
         // SAFETY: the exclusive teardown epoch keeps the heap list, lock, and
@@ -109,7 +109,7 @@ unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
             let mut theap = (*heap).theaps;
             while !theap.is_null() {
                 let next = (*theap).hnext;
-                if !_mi_theap_free(theap, DetachLockPolicy::HeapLocked) {
+                if !free_theap_raw(theap, DetachLockPolicy::HeapLocked) {
                     all_freed = false;
                 }
                 theap = next;
@@ -121,7 +121,7 @@ unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
             // SAFETY: no concurrent attach/relink is permitted by the
             // teardown contract, and the successful pass emptied the list.
             let empty = unsafe { (*heap).theaps.is_null() };
-            crate::internal::mi_assert_internal!(empty);
+            crate::internal::alloc_debug_assert!(empty);
             break;
         }
 
@@ -152,7 +152,7 @@ unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
 /// synchronous use, must not incompatibly reenter this heap/subprocess
 /// teardown, and must not unwind. No heap field may be accessed after the
 /// final backing release.
-unsafe fn mi_heap_free(heap: OwnedHeap) {
+unsafe fn free_heap_meta(heap: OwnedHeap) {
     let heap = heap.ptr();
     let heap_raw = heap.as_ptr();
     // SAFETY: the final-teardown contract keeps the heap and subprocess
@@ -161,12 +161,12 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
     // owned page-table allocation before its terminal free; no cell is accessed
     // afterward.
     unsafe {
-        crate::internal::mi_assert_internal!(!heap_raw.is_null() && !_mi_is_heap_main(heap_raw));
+        crate::internal::alloc_debug_assert!(!heap_raw.is_null() && !is_heap_main(heap_raw));
         let _lock = (*heap_raw).arena_pages_lock.lock();
         for arena_pages in &mut (*heap_raw).arena_pages {
             let pages = arena_pages.swap(ptr::null_mut(), Ordering::Relaxed);
             if !pages.is_null() {
-                mi_free(pages.cast());
+                free(pages.cast());
             }
         }
     }
@@ -176,19 +176,19 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
     // mutation began. The live main heap remains the destination for the
     // destructive source-stat merge.
     unsafe {
-        (*mi_heap_main()).stats.merge_atomic(&(*heap_raw).stats);
+        (*heap_main()).stats.merge_atomic(&(*heap_raw).stats);
     }
 
     // SAFETY: the heap is now drained, merged, and unlinked. Its TLS key and
     // three unheld locks remain live and exclusively owned for ordered
     // destruction. Preserve TLS release before lock destruction and destroy
-    // the locks in their original order. The final `mi_free` consumes the heap
+    // the locks in their original order. The final `free` consumes the heap
     // backing, so no access through `heap_raw` or `heap` follows this block.
     unsafe {
         if let Some(key) = (*heap_raw).theap {
-            _mi_thread_local_free(key);
+            thread_local_free(key);
         }
-        mi_free(heap_raw.cast::<c_void>());
+        free(heap_raw.cast::<c_void>());
     }
 }
 
@@ -201,9 +201,9 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
 /// heap must happen-before this call, and no allocation, attachment, claim,
 /// local or remote free, queue/list relink, block read/write, or competing
 /// destroy may overlap it.
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[inline(never)]
-pub(crate) unsafe fn _mi_heap_force_destroy(heap: *mut HeapMeta) {
+pub(crate) unsafe fn heap_force_destroy(heap: *mut HeapMeta) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;
     };
@@ -211,7 +211,7 @@ pub(crate) unsafe fn _mi_heap_force_destroy(heap: *mut HeapMeta) {
     // while its static heap metadata remains live.
     unsafe {
         if let Some(heap) = MainHeap::new(heap) {
-            mi_heap_free_theaps_in(heap.ptr());
+            heap_free_theaps(heap.ptr());
         }
     }
 }
@@ -225,25 +225,25 @@ pub(crate) unsafe fn _mi_heap_force_destroy(heap: *mut HeapMeta) {
 /// - No allocation, claim, local or remote free, or read/write of any block
 ///   from `heap` may overlap this call, and neither `heap` nor any block
 ///   allocated from it may be used again after this call returns.
-pub(crate) unsafe fn mi_heap_destroy(heap: *mut HeapMeta) {
+pub(crate) unsafe fn heap_destroy(heap: *mut HeapMeta) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;
     };
     let Some(heap) = (unsafe { OwnedHeap::new(heap) }) else {
-        _mi_warning_message_fmt(format_args!("cannot destroy the main heap\n"));
+        warning_message(format_args!("cannot destroy the main heap\n"));
         return;
     };
     let heap_ptr = heap.ptr();
     let heap_raw = heap_ptr.as_ptr();
     // SAFETY: unlink from `subproc.heaps` first under `heaps_lock` so
-    // concurrent `Stats::capture()` / `mi_subproc_visit_heaps` callers never
-    // observe half-drained heap state or race `_mi_stats_merge_into`'s zeroing.
+    // concurrent `Stats::capture()` / `visit_heaps` callers never
+    // observe half-drained heap state or race `AtomicStats::merge_atomic`'s zeroing.
     unsafe {
         let subproc = SubprocPtr::new_unchecked((*heap_raw).subproc);
         subproc_heaps::remove(subproc, heap_ptr);
-        mi_heap_free_theaps_in(heap_ptr);
-        _mi_heap_destroy_pages(&heap);
-        mi_heap_free(heap);
+        heap_free_theaps(heap_ptr);
+        destroy_heap_pages(&heap);
+        free_heap_meta(heap);
     }
 }
 
@@ -252,27 +252,27 @@ pub(crate) unsafe fn mi_heap_destroy(heap: *mut HeapMeta) {
 /// `heap` must remain live for this call, and any active thread heap for
 /// `heap` must be exclusively owned by the calling thread. `p` may be null or
 /// arbitrary.
-pub(crate) unsafe fn mi_heap_contains(heap: *const HeapMeta, p: *const c_void) -> bool {
-    let Some(target_page) = (unsafe { _mi_safe_ptr_page_registered(p) }) else {
+pub(crate) unsafe fn heap_contains(heap: *const HeapMeta, p: *const c_void) -> bool {
+    let Some(target_page) = (unsafe { lookup_registered_page(p) }) else {
         return false;
     };
     let Some(heap_ptr) = HeapPtr::new(heap.cast_mut()) else {
         return false;
     };
-    // SAFETY: `heap_ptr` is live and `_mi_heap_contains_page_local` never
+    // SAFETY: `heap_ptr` is live and `heap_contains_page_local` never
     // dereferences `target_page`.
-    unsafe { crate::allocator::arena::_mi_heap_contains_page_local(heap_ptr, target_page) }
+    unsafe { crate::allocator::arena::heap_contains_page_local(heap_ptr, target_page) }
 }
 
 /// # Safety
 ///
 /// `p` may be null. A non-null pointer must be suitable for mimalloc's safe
 /// page lookup, such as an allocation pointer or supported interior pointer.
-pub(crate) unsafe fn mi_check_owned(p: *const c_void) -> bool {
+pub(crate) unsafe fn check_owned(p: *const c_void) -> bool {
     // Only read the immortal atomic page map; never dereference the returned
     // page metadata pointer, which could be unmapped concurrently by another
     // thread.
-    unsafe { _mi_safe_ptr_page_registered(p) }.is_some()
+    unsafe { lookup_registered_page(p) }.is_some()
 }
 
 /// # Safety
@@ -281,33 +281,33 @@ pub(crate) unsafe fn mi_check_owned(p: *const c_void) -> bool {
 /// key `key` is currently unset for this thread. Its subprocess association,
 /// locks, and list metadata must remain live and stable through the call.
 #[inline(never)]
-unsafe fn mi_heap_init_theap_slot(
+unsafe fn heap_init_theap_slot(
     heap: *mut HeapMeta,
     key: crate::types::ThreadLocalKey,
 ) -> *mut ThreadHeap {
     // Reserve this current-thread slot before allocating the thread heap
     // so final publication cannot fail due to slot-table growth.
-    if !_mi_thread_local_reserve(key) {
-        _mi_error_message_fmt(
+    if !thread_local_reserve(key) {
+        error_message(
             DiagnosticError::Corruption,
             format_args!("unable to allocate memory for thread local storage\n"),
         );
         return ptr::null_mut();
     }
-    let default_theap = _mi_theap_default_safe();
-    if !unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(default_theap) } {
+    let default_theap = default_theap_safe();
+    if !unsafe { crate::allocator::thread_heap::theap_is_initialized(default_theap) } {
         return ptr::null_mut();
     }
-    let theap = unsafe { _mi_theap_create(heap, ThreadHeap::tld_local(default_theap)) };
+    let theap = unsafe { create_theap(heap, ThreadHeap::tld_local(default_theap)) };
     if theap.is_null() {
-        _mi_error_message_fmt(
+        error_message(
             DiagnosticError::Corruption,
             format_args!("unable to allocate memory for a thread local heap\n"),
         );
         return ptr::null_mut();
     }
-    let published = _mi_thread_local_set(key, theap.cast::<c_void>());
-    crate::internal::mi_assert_internal!(published);
+    let published = thread_local_set(key, theap.cast::<c_void>());
+    crate::internal::alloc_debug_assert!(published);
     theap
 }
 
@@ -316,13 +316,13 @@ unsafe fn mi_heap_init_theap_slot(
 /// `heap` may be null or point to a live heap. Non-main heaps must have a valid
 /// thread-local slot and must not be concurrently destroyed.
 #[inline(never)]
-pub(crate) unsafe fn _mi_heap_theap_get_peek(heap: *const HeapMeta) -> *mut ThreadHeap {
+pub(crate) unsafe fn heap_peek_theap(heap: *const HeapMeta) -> *mut ThreadHeap {
     unsafe {
-        if heap.is_null() || _mi_is_heap_main(heap) {
-            crate::allocator::init::_mi_theap_main_safe()
+        if heap.is_null() || is_heap_main(heap) {
+            crate::allocator::init::main_theap_safe()
         } else {
             (*heap).theap.map_or(ptr::null_mut(), |key| {
-                _mi_thread_local_get(key).cast::<ThreadHeap>()
+                thread_local_get(key).cast::<ThreadHeap>()
             })
         }
     }
@@ -333,41 +333,41 @@ pub(crate) unsafe fn _mi_heap_theap_get_peek(heap: *const HeapMeta) -> *mut Thre
 /// `heap` may be null or point to a live heap. Non-main heaps must have a valid
 /// thread-local slot and must not be concurrently destroyed.
 #[inline(never)]
-pub(crate) unsafe fn _mi_heap_theap_get_or_init(
+pub(crate) unsafe fn heap_get_or_init_theap(
     heap: *const HeapMeta,
 ) -> Option<crate::types::ThreadHeapPtr> {
-    let theap = if heap.is_null() || _mi_is_heap_main(heap) {
-        crate::allocator::init::_mi_theap_main_safe()
+    let theap = if heap.is_null() || is_heap_main(heap) {
+        crate::allocator::init::main_theap_safe()
     } else {
         let Some(key) = (unsafe { (*heap).theap }) else {
-            crate::internal::mi_assert_internal!(false);
-            _mi_error_message_fmt(
+            crate::internal::alloc_debug_assert!(false);
+            error_message(
                 DiagnosticError::Corruption,
                 format_args!("no thread-local reserved for heap ({:p})\n", heap),
             );
             return None;
         };
-        let existing = _mi_thread_local_get(key).cast::<ThreadHeap>();
+        let existing = thread_local_get(key).cast::<ThreadHeap>();
         if existing.is_null() {
-            unsafe { mi_heap_init_theap_slot(heap.cast_mut(), key) }
+            unsafe { heap_init_theap_slot(heap.cast_mut(), key) }
         } else {
             existing
         }
     };
     let theap_ptr = crate::types::ThreadHeapPtr::new(theap)?;
-    unsafe { _mi_theap_cached_set(theap_ptr.as_ptr()) };
+    unsafe { theap_cached_set(theap_ptr.as_ptr()) };
     Some(theap_ptr)
 }
 
-#[cfg(all(test, feature = "std", mi_os_process))]
+#[cfg(all(test, feature = "std", rimalloc_os_process))]
 mod regression_tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use crate::allocator::alloc::{heap_alloc_with_usable, mi_malloc, realloc_with_usable};
-    use crate::allocator::free::{mi_free, mi_usable_size};
-    use crate::allocator::heap::{mi_heap_destroy, mi_heap_new};
-    use crate::allocator::init::{_mi_thread_done, mi_process_init, mi_thread_init};
+    use crate::allocator::alloc::{heap_alloc_with_usable, malloc, realloc_with_usable};
+    use crate::allocator::free::{free, usable_size};
+    use crate::allocator::heap::{heap_create, heap_destroy};
+    use crate::allocator::init::{process_init, thread_done, thread_init};
     use crate::types::HeapMeta;
 
     #[test]
@@ -375,9 +375,9 @@ mod regression_tests {
         const SIZES: [usize; 6] = [1, 24, 512, 8 << 10, 200 << 10, 3 << 20];
         let tagged = |size: usize, tag: u8| -> *mut u8 {
             unsafe {
-                let p = mi_malloc(size).cast::<u8>();
+                let p = malloc(size).cast::<u8>();
                 assert!(!p.is_null(), "allocation of {size} bytes failed");
-                assert!(mi_usable_size(p.cast()) >= size);
+                assert!(usable_size(p.cast()) >= size);
                 p.write_bytes(tag, size);
                 p
             }
@@ -387,21 +387,21 @@ mod regression_tests {
                 .iter()
                 .all(|&b| b == tag);
             assert!(intact, "block of {size} bytes was overwritten");
-            mi_free(p.cast());
+            free(p.cast());
         };
 
         thread::spawn(move || {
-            unsafe { mi_process_init() };
+            unsafe { process_init() };
             let kept = tagged(4096, 0x11);
             for round in 0..4u8 {
-                // Calling `_mi_thread_done` twice and continuing to allocate must
+                // Calling `thread_done` twice and continuing to allocate must
                 // re-initialize cleanly without crashing or leaking.
                 unsafe {
-                    _mi_thread_done(core::ptr::null_mut());
-                    _mi_thread_done(core::ptr::null_mut());
+                    thread_done(core::ptr::null_mut());
+                    thread_done(core::ptr::null_mut());
                 }
                 if round % 2 == 1 {
-                    mi_thread_init();
+                    thread_init();
                 }
                 let blocks = SIZES.map(|size| (tagged(size, round), size));
                 let grown =
@@ -432,13 +432,13 @@ mod regression_tests {
                 }
 
                 unsafe {
-                    let heap = mi_heap_new();
+                    let heap = heap_create();
                     assert!(!heap.is_null());
                     let p = heap_alloc_with_usable(heap, 100, false)
                         .expect("heap alloc should succeed")
                         .as_ptr();
                     p.write_bytes(1, 100);
-                    mi_heap_destroy(heap);
+                    heap_destroy(heap);
                 }
             }
             release(kept, 4096, 0x11);
@@ -449,9 +449,9 @@ mod regression_tests {
 
     #[test]
     fn concurrent_heap_destroy_and_thread_exit_no_deadlock() {
-        unsafe { mi_process_init() };
+        unsafe { process_init() };
         for _ in 0..32 {
-            let heap = unsafe { mi_heap_new() };
+            let heap = unsafe { heap_create() };
             assert!(!heap.is_null());
             let heap_addr = heap as usize;
             let ready = Arc::new(Barrier::new(5));
@@ -464,14 +464,14 @@ mod regression_tests {
                             let p = heap_alloc_with_usable(heap, 64, false)
                                 .expect("heap alloc should succeed")
                                 .as_c_void();
-                            mi_free(p);
+                            free(p);
                         }
                         ready.wait();
                     })
                 })
                 .collect();
             ready.wait();
-            unsafe { mi_heap_destroy(heap) };
+            unsafe { heap_destroy(heap) };
             for worker in workers {
                 worker.join().unwrap();
             }
@@ -480,10 +480,10 @@ mod regression_tests {
 
     #[test]
     fn short_lived_threads_do_not_abandon_pages() {
-        unsafe { mi_process_init() };
+        unsafe { process_init() };
         // Measure on a private heap so parallel tests in the same binary cannot
         // perturb `pages_abandoned`.
-        let heap = unsafe { mi_heap_new() };
+        let heap = unsafe { heap_create() };
         assert!(!heap.is_null());
         let heap_addr = heap as usize;
         for round in 0..32usize {
@@ -499,7 +499,7 @@ mod regression_tests {
                     live.push(p);
                 }
                 for p in live {
-                    mi_free(p.cast());
+                    free(p.cast());
                 }
             })
             .join()
@@ -512,7 +512,7 @@ mod regression_tests {
                 .iter()
                 .map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
                 .sum();
-            mi_heap_destroy(heap);
+            heap_destroy(heap);
             (stats_abandoned, bin_abandoned_sum)
         };
         assert_eq!(

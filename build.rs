@@ -150,7 +150,7 @@ fn compile_track_shim(define: &str) {
 fn compile_cxx_new_shim(fast_new: bool) {
     let mut flags = vec!["-std=c++17", "-O3", "-fPIC"];
     if fast_new {
-        flags.push("-DMI_CXX_USE_FAST_NEW=1");
+        flags.push("-DRIMALLOC_CXX_USE_FAST_NEW=1");
     }
     compile_static_shim(
         "cxx_new_shim",
@@ -252,13 +252,13 @@ fn append_elf_exports(exports: &mut String, symbols: &[&str]) {
 /// Internal benchmark diagnostics symbols exported only when explicitly built
 /// with `--features bench-diagnostics` for `scripts/run-page-batch-diagnostics.py`.
 const BENCH_DIAGNOSTICS_EXPORTS: [&str; 7] = [
-    "mi_bench_page_batch_fixture_new",
-    "mi_bench_page_batch_fixture_prepare",
-    "mi_bench_page_batch_fixture_run",
-    "mi_bench_page_batch_fixture_destroy",
-    "mi_bench_diagnostics_reset",
-    "mi_bench_page_occupancy",
-    "mi_bench_diagnostics_json",
+    "rimalloc_bench_page_batch_fixture_new",
+    "rimalloc_bench_page_batch_fixture_prepare",
+    "rimalloc_bench_page_batch_fixture_run",
+    "rimalloc_bench_page_batch_fixture_destroy",
+    "rimalloc_bench_diagnostics_reset",
+    "rimalloc_bench_page_occupancy",
+    "rimalloc_bench_diagnostics_json",
 ];
 
 /// Writes the exact symbol allowlist a Linux shared library exports, and hands
@@ -316,7 +316,7 @@ fn main() {
     let c_abi = feature_enabled("C_ABI") || feature_enabled("INTERPOSE");
     let cxx_overrides = feature_enabled("CXX_OVERRIDES") || feature_enabled("INTERPOSE");
     let interpose = feature_enabled("INTERPOSE");
-    let sanitizer_runtime = env::var_os("CARGO_CFG_MI_SANITIZER_RUNTIME").is_some();
+    let sanitizer_runtime = env::var_os("CARGO_CFG_RIMALLOC_SANITIZER_RUNTIME").is_some();
     let macos_interpose = target_os == "macos" && interpose && !sanitizer_runtime;
     // Unix C and Itanium C++ allocator names exported from Rust. Mach-O
     // two-level namespaces bind such definitions only to the defining image's
@@ -326,7 +326,7 @@ fn main() {
     let apple = required_env("CARGO_CFG_TARGET_VENDOR") == "apple";
     // The no-OS backend has no C library to stand in for: it exports no libc
     // or C++ allocator names and builds none of the hosted C glue.
-    let hooks_backend = env::var("CARGO_CFG_MI_PAL").as_deref() == Ok("hooks");
+    let hooks_backend = env::var("CARGO_CFG_RIMALLOC_PAL").as_deref() == Ok("hooks");
     let hooks = target_os == "none" || hooks_backend;
     if hooks {
         for (feature, name) in [
@@ -339,12 +339,12 @@ fn main() {
             assert!(
                 !feature_enabled(feature),
                 "the `{name}` feature needs a hosted target; it cannot be combined with the no-OS \
-                 backend (target_os = \"none\" or --cfg mi_pal=\"hooks\")"
+                 backend (target_os = \"none\" or --cfg rimalloc_pal=\"hooks\")"
             );
         }
     }
     // Never export libc or C++ allocator symbols in default Rust `rlib` builds,
-    // or when running under a compiler sanitizer runtime (`mi_sanitizer_runtime`),
+    // or when running under a compiler sanitizer runtime (`rimalloc_sanitizer_runtime`),
     // where partial C++ / libc symbol exports would split allocations across heaps.
     let unix_alias_target = !hooks && !apple && target_os != "windows" && !sanitizer_runtime;
     let export_libc_aliases = unix_alias_target && interpose;
@@ -386,66 +386,66 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_GUARDED");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_BENCH_DIAGNOSTICS");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_DEBUG_ASSERTIONS");
-    println!("cargo:rerun-if-env-changed=CARGO_CFG_MI_SANITIZER_RUNTIME");
-    println!("cargo:rerun-if-env-changed=CARGO_CFG_MI_PAL");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_RIMALLOC_SANITIZER_RUNTIME");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_RIMALLOC_PAL");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_MIRI");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=AR");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
-    println!("cargo:rustc-check-cfg=cfg(mi_c_malloc_fast)");
-    println!("cargo:rustc-check-cfg=cfg(mi_osx_interpose)");
-    println!("cargo:rustc-check-cfg=cfg(mi_export_libc_aliases)");
-    println!("cargo:rustc-check-cfg=cfg(mi_export_msvc_aliases)");
-    println!("cargo:rustc-check-cfg=cfg(mi_export_cxx_aliases)");
-    println!("cargo:rustc-check-cfg=cfg(mi_pal, values(\"hooks\"))");
-    println!("cargo:rustc-check-cfg=cfg(mi_os_process)");
-    println!("cargo:rustc-check-cfg=cfg(mi_sanitizer_runtime)");
-    println!("cargo:rustc-check-cfg=cfg(mi_errno)");
-    println!("cargo:rustc-check-cfg=cfg(mi_errno_get)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_c_malloc_fast)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_osx_interpose)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_export_libc_aliases)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_export_msvc_aliases)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_export_cxx_aliases)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_pal, values(\"hooks\"))");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_os_process)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_sanitizer_runtime)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_errno)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_errno_get)");
 
     if target_os == "none" && !hooks_backend {
-        println!("cargo:rustc-cfg=mi_pal=\"hooks\"");
+        println!("cargo:rustc-cfg=rimalloc_pal=\"hooks\"");
     }
-    // `mi_os_process`: the allocator runs in an ordinary OS process, so it has
+    // `rimalloc_os_process`: the allocator runs in an ordinary OS process, so it has
     // process teardown, exit statistics and process information, and tests may
     // spawn children. Not so on the no-OS backend, nor under Miri. `src/lib.rs`
     // rejects a build where this disagrees with the flags the compiler was given.
     if !hooks && env::var_os("CARGO_CFG_MIRI").is_none() {
-        println!("cargo:rustc-cfg=mi_os_process");
+        println!("cargo:rustc-cfg=rimalloc_os_process");
     }
 
     if export_cxx_aliases {
-        println!("cargo:rustc-cfg=mi_export_cxx_aliases");
+        println!("cargo:rustc-cfg=rimalloc_export_cxx_aliases");
         compile_cxx_new_shim(default_fast_override);
     }
     if matches!(target_os.as_str(), "linux" | "android" | "freebsd") && c_abi {
         write_linux_cdylib_exports(interpose, cxx_overrides, bench_diagnostics);
     }
     if default_fast_override {
-        println!("cargo:rustc-cfg=mi_c_malloc_fast");
+        println!("cargo:rustc-cfg=rimalloc_c_malloc_fast");
     }
     if apple && c_abi {
         write_apple_cdylib_exports(bench_diagnostics);
     }
     if macos_interpose {
-        println!("cargo:rustc-cfg=mi_osx_interpose");
+        println!("cargo:rustc-cfg=rimalloc_osx_interpose");
         compile_macos_interpose();
     }
     if export_libc_aliases {
-        println!("cargo:rustc-cfg=mi_export_libc_aliases");
+        println!("cargo:rustc-cfg=rimalloc_export_libc_aliases");
     }
     if export_msvc_aliases {
-        println!("cargo:rustc-cfg=mi_export_msvc_aliases");
+        println!("cargo:rustc-cfg=rimalloc_export_msvc_aliases");
     }
-    // `mi_errno`: an exported entry point sets `errno`, so the PAL provides
-    // `set_errno`, `EINVAL` and `ENOMEM`. `mi_errno_get`: one also saves and
+    // `rimalloc_errno`: an exported entry point sets `errno`, so the PAL provides
+    // `set_errno`, `EINVAL` and `ENOMEM`. `rimalloc_errno_get`: one also saves and
     // restores it, so the PAL provides `get_errno`.
     if export_libc_aliases || macos_interpose || export_msvc_aliases {
-        println!("cargo:rustc-cfg=mi_errno");
+        println!("cargo:rustc-cfg=rimalloc_errno");
     }
     if export_libc_aliases || macos_interpose {
-        println!("cargo:rustc-cfg=mi_errno_get");
+        println!("cargo:rustc-cfg=rimalloc_errno_get");
     }
 
     // The crate that builds the C artifact defines the panic handler unless
@@ -455,8 +455,8 @@ fn main() {
     }
 
     match (valgrind, asan) {
-        (true, _) => compile_track_shim("MI_TRACK_VALGRIND=1"),
-        (false, true) => compile_track_shim("MI_TRACK_ASAN=1"),
+        (true, _) => compile_track_shim("RIMALLOC_TRACK_VALGRIND=1"),
+        (false, true) => compile_track_shim("RIMALLOC_TRACK_ASAN=1"),
         (false, false) => {}
     }
 }

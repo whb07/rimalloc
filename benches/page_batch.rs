@@ -5,8 +5,8 @@
 use core::ffi::c_void;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rimalloc::__bench::{
-    mi_bench_page_batch_fixture_destroy, mi_bench_page_batch_fixture_new,
-    mi_bench_page_batch_fixture_prepare, mi_bench_page_batch_fixture_run,
+    rimalloc_bench_page_batch_fixture_destroy, rimalloc_bench_page_batch_fixture_new,
+    rimalloc_bench_page_batch_fixture_prepare, rimalloc_bench_page_batch_fixture_run,
 };
 use std::env;
 use std::time::{Duration, Instant};
@@ -46,21 +46,21 @@ impl Fixture {
     fn new(kind: u8, len: usize, destination_len: usize) -> Self {
         // SAFETY: the benchmark-only constructor validates its scalar inputs
         // and returns an opaque uniquely owned handle.
-        let fixture = mi_bench_page_batch_fixture_new(kind, len, destination_len);
+        let fixture = rimalloc_bench_page_batch_fixture_new(kind, len, destination_len);
         assert!(!fixture.is_null(), "page-batch fixture allocation failed");
         Self(fixture)
     }
 
     fn prepare(&mut self) {
         // SAFETY: `self` owns the live handle and serializes all operations.
-        assert!(unsafe { mi_bench_page_batch_fixture_prepare(self.0) });
+        assert!(unsafe { rimalloc_bench_page_batch_fixture_prepare(self.0) });
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
         // SAFETY: this is the final use of the uniquely owned live handle.
-        unsafe { mi_bench_page_batch_fixture_destroy(self.0) };
+        unsafe { rimalloc_bench_page_batch_fixture_destroy(self.0) };
     }
 }
 
@@ -71,7 +71,7 @@ fn measure_prepared_transition(fixture: &mut Fixture, iterations: u64) -> Durati
         let start = Instant::now();
         // SAFETY: prepare restored the fixture and `&mut` serializes the timed
         // transition with all setup and teardown outside this interval.
-        let completed = unsafe { mi_bench_page_batch_fixture_run(fixture.0) };
+        let completed = unsafe { rimalloc_bench_page_batch_fixture_run(fixture.0) };
         elapsed += start.elapsed();
         assert!(completed, "prepared page-batch transition failed");
     }

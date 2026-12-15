@@ -33,7 +33,7 @@ struct RawAlloc<T> {
 
 impl<T> RawAlloc<T> {
     unsafe fn zalloc_array(count: usize) -> Option<Self> {
-        let p = crate::allocator::alloc::mi_zalloc(count * mem::size_of::<T>()).cast::<T>();
+        let p = crate::allocator::alloc::zalloc(count * mem::size_of::<T>()).cast::<T>();
         ptr::NonNull::new(p).map(|ptr| Self { ptr })
     }
 
@@ -50,7 +50,7 @@ impl<T> RawAlloc<T> {
 
 impl<T> Drop for RawAlloc<T> {
     fn drop(&mut self) {
-        unsafe { crate::allocator::free::mi_free(self.ptr.as_ptr().cast()) };
+        unsafe { crate::allocator::free::free(self.ptr.as_ptr().cast()) };
     }
 }
 
@@ -165,7 +165,7 @@ impl PageBatchBenchFixture {
     pub(super) unsafe fn run(&self) -> bool {
         if self.kind == PageBatchKind::Force {
             unsafe {
-                crate::allocator::page::_mi_page_free_collect(self.page_storage.as_ptr(), true)
+                crate::allocator::page::page_collect_free_lists(self.page_storage.as_ptr(), true)
             };
             return true;
         }

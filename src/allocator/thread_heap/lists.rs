@@ -43,7 +43,7 @@ impl IntrusiveLinks for TldThreadLinks {
 
 /// Links `theap` at the front of `tld.theaps` under `tld.theaps_lock` and, if
 /// another thread heap was already present, splits its RNG state while still
-/// holding the lock so a concurrent `mi_heap_destroy` cannot free the previous
+/// holding the lock so a concurrent `heap_destroy` cannot free the previous
 /// head before the split reads it.
 ///
 /// # Safety
@@ -80,7 +80,7 @@ pub(super) unsafe fn push_heap_front(heap: HeapPtr, theap: ThreadHeapPtr) {
 /// already be held, and `theap` must be linked in that heap's thread-heap list.
 pub(super) unsafe fn remove_from_heap(heap: HeapPtr, theap: ThreadHeapPtr) {
     unsafe {
-        crate::internal::mi_assert_internal!(
+        crate::internal::alloc_debug_assert!(
             !(*theap.as_ptr()).hprev.is_null() || heap.thread_heaps() == Some(theap)
         );
         let head = ptr::addr_of_mut!((*heap.as_ptr()).theaps);
@@ -93,7 +93,7 @@ pub(super) unsafe fn remove_from_heap(heap: HeapPtr, theap: ThreadHeapPtr) {
 /// already be held, and `theap` must be linked in that TLD's thread-heap list.
 pub(super) unsafe fn remove_from_tld(tld: TldPtr, theap: ThreadHeapPtr) {
     unsafe {
-        crate::internal::mi_assert_internal!(
+        crate::internal::alloc_debug_assert!(
             !(*theap.as_ptr()).tprev.is_null() || tld.thread_heaps() == Some(theap)
         );
         let head = ptr::addr_of_mut!((*tld.as_ptr()).theaps);

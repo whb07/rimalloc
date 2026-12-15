@@ -14,14 +14,13 @@ impl SyntheticPage {
     fn new(used: u16) -> Self {
         unsafe {
             let page_storage: *mut Page =
-                crate::allocator::alloc::mi_zalloc(core::mem::size_of::<Page>()).cast();
-            let blocks: *mut Block = crate::allocator::alloc::mi_zalloc(
-                SYNTHETIC_CAPACITY * core::mem::size_of::<Block>(),
-            )
-            .cast();
+                crate::allocator::alloc::zalloc(core::mem::size_of::<Page>()).cast();
+            let blocks: *mut Block =
+                crate::allocator::alloc::zalloc(SYNTHETIC_CAPACITY * core::mem::size_of::<Block>())
+                    .cast();
             if page_storage.is_null() || blocks.is_null() {
-                crate::allocator::free::mi_free(blocks.cast());
-                crate::allocator::free::mi_free(page_storage.cast());
+                crate::allocator::free::free(blocks.cast());
+                crate::allocator::free::free(page_storage.cast());
                 panic!("synthetic page allocation failed");
             }
             Self {
@@ -104,8 +103,8 @@ impl SyntheticPage {
 impl Drop for SyntheticPage {
     fn drop(&mut self) {
         unsafe {
-            crate::allocator::free::mi_free(self.blocks.cast());
-            crate::allocator::free::mi_free(self.page_storage.cast());
+            crate::allocator::free::free(self.blocks.cast());
+            crate::allocator::free::free(self.page_storage.cast());
         }
     }
 }
@@ -208,7 +207,7 @@ unsafe fn reference_available_pop(page: PagePtr) -> BlockPtr {
     }
 }
 
-const MAX_PAGE_BLOCKS: usize = crate::types::constants::MI_SMALL_PAGE_SIZE / 16;
+const MAX_PAGE_BLOCKS: usize = crate::types::constants::SMALL_PAGE_SIZE / 16;
 const MAX_TRACKED_BLOCKS: usize = MAX_PAGE_BLOCKS * 2;
 
 struct SamePageBlocks {
@@ -233,7 +232,7 @@ impl SamePageBlocks {
             let mut selected_page: *mut Page = core::ptr::null_mut();
 
             while selected_len < required {
-                let block = crate::allocator::alloc::mi_malloc(16).cast::<Block>();
+                let block = crate::allocator::alloc::malloc(16).cast::<Block>();
                 assert!(!block.is_null());
                 assert!(
                     all_len < MAX_TRACKED_BLOCKS,
@@ -241,7 +240,7 @@ impl SamePageBlocks {
                 );
                 all[all_len] = block;
                 all_len += 1;
-                let page = crate::allocator::page_map::_mi_ptr_page(block.cast());
+                let page = crate::allocator::page_map::lookup_page(block.cast());
                 if selected_page.is_null() {
                     selected_page = page;
                 }
@@ -280,14 +279,14 @@ impl SamePageBlocks {
 
     fn full_page() -> Self {
         unsafe {
-            let heap = crate::allocator::heap::mi_heap_new();
+            let heap = crate::allocator::heap::heap_create();
             assert!(!heap.is_null());
             #[cfg(feature = "guarded")]
             {
                 // Disable guarded sampling on this fixture's private thread heap so
                 // filling a full 4096-block page never diverts a sampled block onto
                 // a separate guarded page mid-fill.
-                let theap = crate::allocator::init::_mi_heap_theap(heap)
+                let theap = crate::allocator::init::heap_theap(heap)
                     .expect("heap has a thread heap")
                     .as_ptr();
                 (*theap).guarded = crate::internal::guarded::GuardedSampler::DISABLED;
@@ -296,7 +295,7 @@ impl SamePageBlocks {
                 .expect("first fixture block")
                 .as_c_void()
                 .cast::<Block>();
-            let page = crate::allocator::page_map::_mi_ptr_page(first.cast());
+            let page = crate::allocator::page_map::lookup_page(first.cast());
             let mut fixture = Self {
                 all: [core::ptr::null_mut(); MAX_TRACKED_BLOCKS],
                 all_len: 1,
@@ -325,7 +324,7 @@ impl SamePageBlocks {
                 fixture.all[fixture.all_len] = block;
                 fixture.all_len += 1;
                 assert_eq!(
-                    crate::allocator::page_map::_mi_ptr_page(block.cast()),
+                    crate::allocator::page_map::lookup_page(block.cast()),
                     fixture.page.as_ptr(),
                     "dedicated heap changed page before capacity"
                 );
@@ -340,10 +339,10 @@ impl Drop for SamePageBlocks {
     fn drop(&mut self) {
         unsafe {
             for &block in &self.all[..self.all_len] {
-                crate::allocator::free::mi_free(block.cast());
+                crate::allocator::free::free(block.cast());
             }
             if !self.heap.is_null() {
-                crate::allocator::heap::mi_heap_destroy(self.heap);
+                crate::allocator::heap::heap_destroy(self.heap);
             }
         }
     }
@@ -462,10 +461,10 @@ fn capacity_bound_rejects_cycles_self_loops_and_duplicate_nodes() {
 fn rejects_a_link_to_a_different_page_without_following_it() {
     unsafe {
         let first = SamePageBlocks::new(1);
-        let foreign_raw = crate::allocator::alloc::mi_malloc(32768).cast::<Block>();
+        let foreign_raw = crate::allocator::alloc::malloc(32768).cast::<Block>();
         assert!(!foreign_raw.is_null());
         assert_ne!(
-            crate::allocator::page_map::_mi_ptr_page(foreign_raw.cast()),
+            crate::allocator::page_map::lookup_page(foreign_raw.cast()),
             first.page.as_ptr()
         );
         let foreign = BlockPtr::new_unchecked(foreign_raw);
@@ -474,7 +473,7 @@ fn rejects_a_link_to_a_different_page_without_following_it() {
             scan_detached_chain(first.page, first.block(0), first.page.capacity()).unwrap_err(),
             BatchValidationError::DifferentPage
         );
-        crate::allocator::free::mi_free(foreign_raw.cast());
+        crate::allocator::free::free(foreign_raw.cast());
     }
 }
 

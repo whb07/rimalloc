@@ -3,7 +3,7 @@
 `rimalloc` exposes a deliberately minimal five-type Rust public API (`Rimalloc`,
 `Heap`, `Stats`, `Config`, `AllocError`) plus the freestanding kernel embedder
 interface (`hooks`, `set_platform!`) on `target_os = "none"` /
-`--cfg mi_pal="hooks"`.
+`--cfg rimalloc_pal="hooks"`.
 
 ## Allocation Ownership & Lifetimes
 

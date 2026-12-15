@@ -3,7 +3,7 @@
 use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use crate::allocator::init::_mi_subproc;
+use crate::allocator::init::current_subproc;
 use crate::pal::{self, ProcessInfo};
 
 const CLOCK_UNINIT: i64 = i64::MIN;
@@ -21,7 +21,7 @@ fn clock_start() -> i64 {
     pal::clock_now()
 }
 
-pub(crate) fn _mi_stats_init() {
+pub(crate) fn stats_init() {
     if PROCESS_START.load(Ordering::Relaxed) == CLOCK_UNINIT {
         let start = clock_start();
         let _ = PROCESS_START.compare_exchange(
@@ -49,7 +49,7 @@ pub(super) fn process_info() -> ProcessInfo {
         elapsed: clock_end(PROCESS_START.load(Ordering::Relaxed)),
         ..Default::default()
     };
-    let subproc = _mi_subproc();
+    let subproc = current_subproc();
     if !subproc.is_null() {
         // SAFETY: `subproc` is the live process-main subprocess; `AtomicStats` supports
         // concurrent relaxed reads.

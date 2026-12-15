@@ -344,8 +344,8 @@ def main() -> int:
             offenders.append(f"{rel}: forbidden={sorted(forbidden)}")
 
     synthetic = (
-        "fn bad() { let _ = crate::internal::MI_DEBUG; "
-        "let _ = crate::allocator::options::mi_option_get; "
+        "fn bad() { let _ = crate::internal::DEBUG_MODE; "
+        "let _ = crate::allocator::options::option_get; "
         "let _ = crate::allocator::unknown_owner::bad; }"
     )
     require(

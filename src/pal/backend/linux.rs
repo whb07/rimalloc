@@ -32,17 +32,17 @@ use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
 };
-use crate::types::MI_MIB;
+use crate::types::MIB;
 
 pub(crate) use lock::Lock;
-#[cfg(any(test, mi_errno))]
+#[cfg(any(test, rimalloc_errno))]
 pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
 
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
 
-const LARGE_PAGE_SIZE: usize = 2 * MI_MIB;
+const LARGE_PAGE_SIZE: usize = 2 * MIB;
 
 static LARGE_PAGE_TRY_OK: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
@@ -349,12 +349,12 @@ impl contract::Services for Os {
         posix::process_info_kib(pinfo);
     }
 
-    #[cfg(any(test, mi_errno_get))]
+    #[cfg(any(test, rimalloc_errno_get))]
     fn get_errno() -> c_int {
         posix::last_errno()
     }
 
-    #[cfg(any(test, mi_errno))]
+    #[cfg(any(test, rimalloc_errno))]
     fn set_errno(err: c_int) {
         posix::set_errno(err);
     }
@@ -381,11 +381,11 @@ impl contract::Services for Os {
 #[cfg(not(miri))]
 #[used]
 #[unsafe(link_section = ".init_array")]
-pub(crate) static PROCESS_ATTACH: unsafe extern "C" fn() = crate::pal::mi_process_attach;
+pub(crate) static PROCESS_ATTACH: unsafe extern "C" fn() = crate::pal::process_attach;
 
 #[cfg(not(miri))]
 #[used]
 #[unsafe(link_section = ".fini_array")]
-pub(crate) static PROCESS_DETACH: unsafe extern "C" fn() = crate::pal::mi_process_detach;
+pub(crate) static PROCESS_DETACH: unsafe extern "C" fn() = crate::pal::process_detach;
 
 const _: () = assert!(size_of::<c_long>() == 8);

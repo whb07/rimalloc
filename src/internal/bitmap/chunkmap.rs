@@ -49,13 +49,13 @@ impl ChunkBin {
 impl BitmapRef<'_> {
     #[inline]
     pub(super) fn mark_chunk_nonempty(&self, chunk_idx: usize) {
-        crate::internal::mi_debug_assert!(chunk_idx < self.chunks.len());
+        crate::internal::alloc_debug_assert!(chunk_idx < self.chunks.len());
         self.chunkmap.set_bit(chunk_idx);
     }
 
     #[inline(never)]
     pub(super) fn try_mark_chunk_empty(&self, chunk_idx: usize) -> bool {
-        crate::internal::mi_debug_assert!(chunk_idx < self.chunks.len());
+        crate::internal::alloc_debug_assert!(chunk_idx < self.chunks.len());
         let chunk = &self.chunks[chunk_idx];
         if !chunk.all_clear_relaxed() {
             return false;
@@ -72,7 +72,7 @@ impl BitmapRef<'_> {
 impl BinnedBitmapRef<'_> {
     #[inline(never)]
     pub(super) fn set_chunk_bin(&self, chunk_idx: usize, bin: Option<ChunkBin>) {
-        crate::internal::mi_debug_assert!(chunk_idx < self.base.chunks.len());
+        crate::internal::alloc_debug_assert!(chunk_idx < self.base.chunks.len());
         for ibin in ChunkBin::ALL {
             let bin_map = &self.chunkmap_bins[ibin.index()];
             if Some(ibin) == bin {
@@ -93,7 +93,7 @@ impl BinnedBitmapRef<'_> {
 
     #[inline]
     pub(super) fn mark_chunk_nonempty(&self, chunk_idx: usize, reset_bin_if_full: bool) {
-        crate::internal::mi_debug_assert!(chunk_idx < self.base.chunks.len());
+        crate::internal::alloc_debug_assert!(chunk_idx < self.base.chunks.len());
         if reset_bin_if_full && self.base.chunks[chunk_idx].all_set_relaxed() {
             self.set_chunk_bin(chunk_idx, None);
         }

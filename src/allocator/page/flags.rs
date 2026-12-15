@@ -4,17 +4,17 @@ use core::ffi::c_void;
 
 use crate::types::{Page, ThreadHeap};
 
-use super::MI_LARGE_MAX_OBJ_SIZE;
+use super::LARGE_MAX_OBJ_SIZE;
 
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_is_huge(page: *const Page) -> bool {
+pub(crate) unsafe fn page_is_huge(page: *const Page) -> bool {
     unsafe {
-        if !crate::allocator::page::mi_page_is_singleton(page) {
+        if !crate::allocator::page::page_is_singleton(page) {
             return false;
         }
-        if crate::allocator::page::mi_page_block_size(page) > MI_LARGE_MAX_OBJ_SIZE {
+        if crate::allocator::page::page_block_size(page) > LARGE_MAX_OBJ_SIZE {
             return true;
         }
         match (*page).memid {
@@ -29,14 +29,14 @@ pub(crate) unsafe fn mi_page_is_huge(page: *const Page) -> bool {
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_is_in_full(page: *const Page) -> bool {
-    unsafe { super::helpers::mi_page_flags(page) }.contains(crate::types::PageFlags::IN_FULL_QUEUE)
+pub(crate) unsafe fn page_is_in_full(page: *const Page) -> bool {
+    unsafe { super::helpers::page_flags(page) }.contains(crate::types::PageFlags::IN_FULL_QUEUE)
 }
 
 /// # Safety
 /// `page` must point to mutable page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_set_in_full(page: *mut Page, in_full: bool) {
+pub(crate) unsafe fn page_set_in_full(page: *mut Page, in_full: bool) {
     unsafe {
         crate::types::PagePtr::new_unchecked(page)
             .thread_id_cell()
@@ -47,22 +47,22 @@ pub(crate) unsafe fn mi_page_set_in_full(page: *mut Page, in_full: bool) {
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_is_abandoned(page: *const Page) -> bool {
-    let tid = unsafe { super::helpers::mi_page_xthread_id(page) };
+pub(crate) unsafe fn page_is_abandoned(page: *const Page) -> bool {
+    let tid = unsafe { super::helpers::page_xthread_id(page) };
     tid.is_abandoned() || tid.is_abandoned_mapped()
 }
 
 /// # Safety
 /// `page` must be valid. `theap` must be null or a valid thread heap for this allocator.
 #[inline]
-pub(crate) unsafe fn mi_page_set_theap(page: *mut Page, theap: *mut ThreadHeap) {
+pub(crate) unsafe fn page_set_theap(page: *mut Page, theap: *mut ThreadHeap) {
     unsafe {
         let page_ptr = crate::types::PagePtr::new_unchecked(page);
         (*page).theap = theap;
         let owner = if !theap.is_null() {
             let tid = (*ThreadHeap::tld_local(theap)).thread_id;
             let thread_id = crate::types::ThreadId::new(tid).unwrap_or_else(|| {
-                crate::internal::mi_assert_internal!(false);
+                crate::internal::alloc_debug_assert!(false);
                 // SAFETY: local thread-heap ownership requires TLD initialization
                 // with a real platform thread id, never a page-owner sentinel.
                 crate::types::ThreadId::new_unchecked(tid)
@@ -78,10 +78,10 @@ pub(crate) unsafe fn mi_page_set_theap(page: *mut Page, theap: *mut ThreadHeap) 
 /// # Safety
 /// `page` must be valid and must not be abandoned.
 #[inline]
-pub(crate) unsafe fn mi_page_theap(page: *const Page) -> *mut ThreadHeap {
+pub(crate) unsafe fn page_theap(page: *const Page) -> *mut ThreadHeap {
     unsafe {
-        crate::internal::mi_assert_internal!(!mi_page_is_abandoned(page));
-        crate::internal::mi_assert_internal!(!(*page).theap.is_null());
+        crate::internal::alloc_debug_assert!(!page_is_abandoned(page));
+        crate::internal::alloc_debug_assert!(!(*page).theap.is_null());
         (*page).theap
     }
 }

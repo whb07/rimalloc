@@ -31,7 +31,7 @@ Key integration suites under `tests/`:
 - `scripts/check-hooks-backend.sh`: runs the unit suite and all 7 `hooks_*`
   integration tests (`os_alloc`, `fixed_region`, `fixed_region_edges`,
   `context_reuse`, `main_heap_owner`, `kernel_features`, `decommit`) in both
-  debug and release modes with `--cfg mi_pal="hooks"`.
+  debug and release modes with `--cfg rimalloc_pal="hooks"`.
 - `scripts/check-bare-metal-qemu.sh`: builds `tests/bare_metal_kernel/` for
   `aarch64-unknown-none` (debug and release) and boots it on `qemu-system-aarch64`
   with a 4 MiB dirty RAM heap, hardware `DAIF` IRQ masking, and zero-lock
@@ -80,7 +80,7 @@ scripts/check-docs.sh
 ## Sanitizers, Fuzzing, Loom, and Miri
 
 - `scripts/check-sanitizers.sh` (`SANITIZER=address` or `SANITIZER=thread`):
-  runs nightly ASan/TSan suites with `--cfg mi_sanitizer_runtime`.
+  runs nightly ASan/TSan suites with `--cfg rimalloc_sanitizer_runtime`.
 - `scripts/check-fuzz-smoke.sh`: runs the standalone `fuzz/` target over seed
   and generated inputs.
 - `scripts/check-concurrency-models.sh`: runs Loom concurrency models for

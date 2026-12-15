@@ -43,7 +43,7 @@ fn padding_canary_uses_typed_page_and_block() {
 
     assert_eq!(
         PaddingCanary::from_page_block_keys(page, block, keys).get(),
-        mi_ptr_encode_canary(page.as_ptr().cast(), block.as_ptr().cast(), keys.as_raw())
+        ptr_encode_canary(page.as_ptr().cast(), block.as_ptr().cast(), keys.as_raw())
     );
 }
 
@@ -67,7 +67,7 @@ fn padding_ptr_reads_and_writes_stack_metadata() {
     assert_eq!(unsafe { ptr.read() }.delta(), PaddingDelta(8));
 }
 
-#[cfg(not(mi_c_malloc_fast))]
+#[cfg(not(rimalloc_c_malloc_fast))]
 #[test]
 fn padding_ptr_can_update_delta_without_touching_canary() {
     let mut raw = BlockPadding {

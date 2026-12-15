@@ -31,7 +31,7 @@ Exactly five core types are exported at the crate root:
 - `AllocError`: allocation or reservation failure error (`Copy`, `Clone`,
   `Debug`, `PartialEq`, `Eq`, `Hash`, `Display`, `core::error::Error`).
 
-## Freestanding / Kernel Embedder (`target_os = "none"` or `--cfg mi_pal="hooks"`)
+## Freestanding / Kernel Embedder (`target_os = "none"` or `--cfg rimalloc_pal="hooks"`)
 
 When the `hooks` backend is selected, the crate root additionally exports:
 

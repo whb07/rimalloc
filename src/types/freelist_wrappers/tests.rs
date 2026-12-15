@@ -54,7 +54,7 @@ fn available_pop_consumes_available_page_witness() {
         ptr::addr_of_mut!((*raw_page).start).write(ptr::addr_of_mut!(block).cast());
         ptr::addr_of_mut!((*raw_page).free).write(ptr::addr_of_mut!(block));
         ptr::addr_of_mut!((*raw_page).used).write(0);
-        mi_block_set_next(raw_page, ptr::addr_of_mut!(block), ptr::null());
+        set_block_next(raw_page, ptr::addr_of_mut!(block), ptr::null());
 
         let active = ActivePage::new_unchecked(PagePtr::new_unchecked(raw_page));
         let available = active
@@ -84,7 +84,7 @@ fn owner_push_requires_free_block_witness() {
         let list = AvailableFreeList::from_raw(ptr::null_mut()).push(&local_page, free);
 
         assert_eq!(list.as_raw(), block_ptr.as_ptr());
-        assert!(mi_block_next(raw_page, block_ptr.as_ptr()).is_null());
+        assert!(block_next(raw_page, block_ptr.as_ptr()).is_null());
     }
 }
 
@@ -99,14 +99,14 @@ fn block_next_derives_provenance_from_page_start() {
         ptr::addr_of_mut!((*raw_page).start).write(blocks_base.cast());
 
         let second = blocks_base.add(1);
-        mi_block_set_next(raw_page, blocks_base, second);
+        set_block_next(raw_page, blocks_base, second);
 
         // Narrow provenance strictly to `blocks[0]`; decoding the link must
         // derive provenance from `page.start` so accessing `blocks[1]` is valid
         // under Miri's strict-provenance / Stacked Borrows rules.
         let keys = *Page::keys(raw_page).as_raw();
         let narrowed_first: *const Block = &blocks[0];
-        let decoded = mi_block_nextx(raw_page, narrowed_first, &keys);
+        let decoded = block_next_with_keys(raw_page, narrowed_first, &keys);
         assert_eq!(decoded.addr(), second.addr());
         (*decoded).next = 0xDEAD_BEEF;
         assert_eq!((*decoded).next, 0xDEAD_BEEF);

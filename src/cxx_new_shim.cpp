@@ -72,7 +72,7 @@ static void* rimalloc_cxx_new_aligned_impl(size_t size, std::align_val_t alignme
   return p;
 }
 
-#if !defined(MI_CXX_USE_FAST_NEW)
+#if !defined(RIMALLOC_CXX_USE_FAST_NEW)
 void* operator new(size_t size) {
   return rimalloc_cxx_new_impl(size);
 }

@@ -4,22 +4,22 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 
-use crate::allocator::free::{_mi_usable_size_typed, mi_free};
-use crate::allocator::init::{_mi_heap_theap, _mi_theap_default};
-use crate::allocator::page::{_mi_theap_or_default_typed, mi_page_heap};
-use crate::allocator::page_map::_mi_ptr_page;
-use crate::allocator::thread_heap::_mi_theap_heap;
-use crate::allocator::tracking::mi_track_mem_defined;
-use crate::internal::MI_GUARDED;
+use crate::allocator::free::{free, usable_size_typed};
+use crate::allocator::init::{default_theap, heap_theap};
+use crate::allocator::page::{page_heap, resolve_theap_or_default};
+use crate::allocator::page_map::lookup_page;
+use crate::allocator::thread_heap::theap_heap;
+use crate::allocator::tracking::track_mem_defined;
+use crate::internal::GUARDED_MODE;
 use crate::pal::memcpy_fast;
-use crate::types::MI_PADDING;
+use crate::types::PADDING_ENABLED;
 use crate::types::{
     AllocatedBlock, Block, HeapMeta, HeapPtr, ReallocOutcome, ThreadHeap, ThreadHeapLocal,
 };
 
-#[cfg(mi_export_msvc_aliases)]
+#[cfg(rimalloc_export_msvc_aliases)]
 use super::calloc_request_or_report;
-use super::{_mi_theap_malloc_zero_ex_typed, malloc_layout_or_report, mi_block_debug_fills};
+use super::{block_needs_debug_fill, malloc_layout_or_report, theap_alloc_request};
 
 /// Zeroes the part of a block that a zeroed reallocation moves into but does
 /// not copy over: everything from `preserved` on.
@@ -32,18 +32,18 @@ use super::{_mi_theap_malloc_zero_ex_typed, malloc_layout_or_report, mi_block_de
 /// `block` must be the block this thread has just allocated for the
 /// reallocation, without zeroing, and nothing may have been freed to its page
 /// since.
-pub(crate) unsafe fn mi_realloc_zero_rest(block: AllocatedBlock, preserved: usize) {
+pub(crate) unsafe fn zero_grown_tail(block: AllocatedBlock, preserved: usize) {
     let newp = block.as_c_void();
-    let (usable, page) = if !MI_PADDING && !MI_GUARDED && block.usable != 0 {
+    let (usable, page) = if !PADDING_ENABLED && !GUARDED_MODE && block.usable != 0 {
         if preserved >= block.usable {
             return;
         }
         // SAFETY: `newp` is a live allocation of this allocator.
-        (block.usable, unsafe { _mi_ptr_page(newp) })
+        (block.usable, unsafe { lookup_page(newp) })
     } else {
         // SAFETY: `newp` is a live allocation of this allocator.
-        let page = unsafe { _mi_ptr_page(newp) };
-        let usable = unsafe { _mi_usable_size_typed(newp, page) }.get();
+        let page = unsafe { lookup_page(newp) };
+        let usable = unsafe { usable_size_typed(newp, page) }.get();
         if preserved >= usable {
             return;
         }
@@ -52,13 +52,13 @@ pub(crate) unsafe fn mi_realloc_zero_rest(block: AllocatedBlock, preserved: usiz
     // A page whose free blocks are all zero hands out zero memory, except
     // for the word that linked the block in the free list — and guarded
     // blocks when padding fills write `0xDE` into slack overlapping the user
-    // buffer before `mi_block_ptr_set_guarded` places `p`.
+    // buffer before `guard_block_ptr` places `p`.
     let rest = if unsafe {
         (*page).free_is_zero
-            && !mi_block_debug_fills(page)
-            && !(crate::types::MI_PADDING_CHECK
-                && MI_GUARDED
-                && crate::allocator::page::mi_page_has_interior_pointers(page))
+            && !block_needs_debug_fill(page)
+            && !(crate::types::PADDING_CHECK
+                && GUARDED_MODE
+                && crate::allocator::page::page_has_interior_pointers(page))
     } {
         size_of::<Block>().min(usable).saturating_sub(preserved)
     } else {
@@ -68,7 +68,7 @@ pub(crate) unsafe fn mi_realloc_zero_rest(block: AllocatedBlock, preserved: usiz
     unsafe {
         let tail = block.as_ptr().add(preserved);
         crate::pal::memset_fast(tail, 0, rest);
-        mi_track_mem_defined(tail.cast(), usable - preserved);
+        track_mem_defined(tail.cast(), usable - preserved);
     }
 }
 
@@ -77,9 +77,9 @@ pub(crate) unsafe fn mi_realloc_zero_rest(block: AllocatedBlock, preserved: usiz
 /// allocator, not yet freed, and valid for this operation. Its page and
 /// allocation metadata must remain stable for this call, with no concurrent
 /// free or reallocation of `p`.
-#[cfg(mi_export_msvc_aliases)]
-pub(crate) unsafe fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
-    if MI_PADDING {
+#[cfg(rimalloc_export_msvc_aliases)]
+pub(crate) unsafe fn try_expand_in_place(p: *mut c_void, newsize: usize) -> *mut c_void {
+    if PADDING_ENABLED {
         return ptr::null_mut();
     }
     if p.is_null() {
@@ -87,13 +87,13 @@ pub(crate) unsafe fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
     }
     // SAFETY: the caller supplies a live compatible allocator allocation;
     // its stable metadata permits deriving the owning page from `p`.
-    let page = unsafe { _mi_ptr_page(p) };
+    let page = unsafe { lookup_page(p) };
     if page.is_null() {
         return ptr::null_mut();
     }
     // SAFETY: `page` was derived from this live allocation, and the caller
     // keeps their matching allocation metadata stable for the operation.
-    let size = unsafe { _mi_usable_size_typed(p, page) };
+    let size = unsafe { usable_size_typed(p, page) };
     if newsize > size.get() {
         return ptr::null_mut();
     }
@@ -116,7 +116,7 @@ pub(crate) unsafe fn mi_expand(p: *mut c_void, newsize: usize) -> *mut c_void {
 /// success it remains the returned allocation. On moved success this call copies
 /// the preserved prefix and frees the old allocation before returning the new one.
 #[inline(always)]
-unsafe fn mi_theap_realloc_validated_core(
+unsafe fn theap_realloc_validated(
     theap: ThreadHeapLocal,
     old: Option<crate::types::OldAllocation>,
     layout: crate::types::LayoutRequest,
@@ -132,7 +132,7 @@ unsafe fn mi_theap_realloc_validated_core(
             && newsize > 0
             // SAFETY: numeric checks above short-circuit before the old-page
             // and current-heap metadata reads; the caller keeps both stable.
-            && unsafe { mi_page_heap(old.page().as_ptr()) == _mi_theap_heap(theap.ptr().as_ptr()) }
+            && unsafe { page_heap(old.page().as_ptr()) == theap_heap(theap.ptr().as_ptr()) }
         {
             // SAFETY: `old.ptr()` is the live non-null old allocation kept in place.
             let block = AllocatedBlock::new(
@@ -145,15 +145,15 @@ unsafe fn mi_theap_realloc_validated_core(
 
     // SAFETY: the caller keeps the current-thread heap's local allocation state
     // exclusive and `layout` is validated. A zeroed request is allocated without
-    // zeroing: the prefix is about to be copied over, and `mi_realloc_zero_rest`
+    // zeroing: the prefix is about to be copied over, and `zero_grown_tail`
     // zeroes the rest only if needed.
-    let block = unsafe { _mi_theap_malloc_zero_ex_typed(theap, layout.unzeroed(), None) }?;
+    let block = unsafe { theap_alloc_request(theap, layout.unzeroed(), None) }?;
     let copysize = old.map_or(0, |old| {
         crate::types::PreserveBytes::new(old.usable(), new_requested).get()
     });
     if layout.zeroed() == crate::types::Zeroed::Yes {
         // SAFETY: `block` was just allocated unzeroed and its page is untouched since.
-        unsafe { mi_realloc_zero_rest(block, copysize) };
+        unsafe { zero_grown_tail(block, copysize) };
     } else if newsize == 0 {
         // SAFETY: `block` is the newly allocated writable block.
         unsafe { *block.as_ptr() = 0 };
@@ -164,9 +164,9 @@ unsafe fn mi_theap_realloc_validated_core(
         // tracking is restored before the copy, which precedes this sole
         // terminal free with no later old-page access.
         unsafe {
-            mi_track_mem_defined(p, copysize);
+            track_mem_defined(p, copysize);
             memcpy_fast(block.as_ptr(), p.cast::<u8>(), copysize);
-            mi_free(p);
+            free(p);
         }
         old.usable().get()
     } else {
@@ -193,13 +193,13 @@ pub(crate) enum ReallocTarget {
 /// long as the returned `OldAllocation` is used. Diagnostic callbacks and their
 /// opaque arguments must remain valid, must not incompatibly reenter allocator
 /// state, and must not unwind.
-pub(crate) unsafe fn mi_realloc_old_from_ptr(p: *mut c_void) -> ReallocTarget {
+pub(crate) unsafe fn resolve_realloc_target(p: *mut c_void) -> ReallocTarget {
     if p.is_null() {
         return ReallocTarget::Fresh;
     }
     // SAFETY: the caller keeps this nonnull allocator allocation and its
     // metadata stable through use of the returned witness.
-    let lookup = unsafe { crate::allocator::free::mi_validate_pointer(p, "mi_realloc") };
+    let lookup = unsafe { crate::allocator::free::validate_pointer(p, "realloc") };
     let crate::types::PointerLookup::Valid(valid) = lookup else {
         return ReallocTarget::Invalid;
     };
@@ -208,7 +208,7 @@ pub(crate) unsafe fn mi_realloc_old_from_ptr(p: *mut c_void) -> ReallocTarget {
     // supplies the block location derived by the validation boundary. The
     // caller keeps that geometry live and stable through the returned witness.
     unsafe {
-        let usable = crate::allocator::free::mi_usable_size_from_validated_location(page, location);
+        let usable = crate::allocator::free::usable_size_from_validated_location(page, location);
         ReallocTarget::Existing(crate::types::OldAllocation::from_validated_parts(
             user, usable, page,
         ))
@@ -235,14 +235,14 @@ pub(crate) unsafe fn theap_realloc_layout(
     layout: crate::types::LayoutRequest,
     in_place_grow: bool,
 ) -> Option<ReallocOutcome> {
-    let old = match unsafe { mi_realloc_old_from_ptr(p) } {
+    let old = match unsafe { resolve_realloc_target(p) } {
         ReallocTarget::Fresh => None,
         ReallocTarget::Existing(old) => Some(old),
         ReallocTarget::Invalid => return None,
     };
-    let theap = unsafe { _mi_theap_or_default_typed(theap) }?;
+    let theap = unsafe { resolve_theap_or_default(theap) }?;
     unsafe {
-        mi_theap_realloc_validated_core(
+        theap_realloc_validated(
             ThreadHeapLocal::new_unchecked(theap),
             old,
             layout,
@@ -259,11 +259,11 @@ pub(crate) unsafe fn theap_realloc_layout(
 #[cfg(any(
     all(test, not(miri)),
     feature = "bench",
-    mi_export_msvc_aliases,
-    mi_osx_interpose
+    rimalloc_export_msvc_aliases,
+    rimalloc_osx_interpose
 ))]
 #[inline]
-pub unsafe fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
+pub unsafe fn realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
     unsafe { realloc_with_usable(p, newsize, false, false) }
         .map_or(ptr::null_mut(), ReallocOutcome::as_c_void)
 }
@@ -271,19 +271,19 @@ pub unsafe fn mi_realloc(p: *mut c_void, newsize: usize) -> *mut c_void {
 /// # Safety
 /// `p` must be null or identify a live allocation returned by this allocator.
 #[inline]
-pub(crate) unsafe fn mi_rezalloc(p: *mut c_void, newsize: usize) -> *mut c_void {
+pub(crate) unsafe fn rezalloc(p: *mut c_void, newsize: usize) -> *mut c_void {
     unsafe { realloc_with_usable(p, newsize, true, false) }
         .map_or(ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
 /// # Safety
 /// `p` must be null or identify a live allocation returned by this allocator.
-#[cfg(mi_export_msvc_aliases)]
-pub(crate) unsafe fn mi_recalloc(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
+#[cfg(rimalloc_export_msvc_aliases)]
+pub(crate) unsafe fn recalloc(p: *mut c_void, count: usize, size: usize) -> *mut c_void {
     let Some(req) = calloc_request_or_report(count, size) else {
         return ptr::null_mut();
     };
-    unsafe { theap_realloc_layout(_mi_theap_default(), p, req.layout(), false) }
+    unsafe { theap_realloc_layout(default_theap(), p, req.layout(), false) }
         .map_or(ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
@@ -299,7 +299,7 @@ pub(crate) unsafe fn realloc_with_usable(
     in_place_grow: bool,
 ) -> Option<ReallocOutcome> {
     let layout = malloc_layout_or_report(newsize, zero)?;
-    unsafe { theap_realloc_layout(_mi_theap_default(), p, layout, in_place_grow) }
+    unsafe { theap_realloc_layout(default_theap(), p, layout, in_place_grow) }
 }
 
 /// Internal isolated-heap reallocation returning pre/post usable block sizes.
@@ -317,42 +317,42 @@ pub(crate) unsafe fn heap_realloc_with_usable(
 ) -> Option<ReallocOutcome> {
     let heap = HeapPtr::new(heap)?;
     let layout = malloc_layout_or_report(newsize, zero)?;
-    let theap = unsafe { _mi_heap_theap(heap.as_ptr()) }?;
+    let theap = unsafe { heap_theap(heap.as_ptr()) }?;
     unsafe { theap_realloc_layout(theap.as_ptr(), p, layout, in_place_grow) }
 }
 
 // Runs on every platform, unlike the Unix child-process tests in `alloc/tests.rs`:
-// `mi_realloc` is otherwise reached only from the interposed C entry points.
+// `realloc` is otherwise reached only from the interposed C entry points.
 // Miri cannot map memory.
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use super::mi_realloc;
-    use crate::allocator::alloc::mi_malloc;
+    use super::realloc;
+    use crate::allocator::alloc::malloc;
 
     #[test]
     fn realloc_grows_shrinks_and_preserves_contents() {
         unsafe {
-            let p = mi_malloc(24).cast::<u8>();
+            let p = malloc(24).cast::<u8>();
             assert!(!p.is_null());
             p.write_bytes(0x5a, 24);
-            let grown = mi_realloc(p.cast(), 64 << 10).cast::<u8>();
+            let grown = realloc(p.cast(), 64 << 10).cast::<u8>();
             assert!(!grown.is_null());
             assert!(
                 core::slice::from_raw_parts(grown, 24)
                     .iter()
                     .all(|&b| b == 0x5a)
             );
-            let shrunk = mi_realloc(grown.cast(), 8).cast::<u8>();
+            let shrunk = realloc(grown.cast(), 8).cast::<u8>();
             assert!(!shrunk.is_null());
             assert!(
                 core::slice::from_raw_parts(shrunk, 8)
                     .iter()
                     .all(|&b| b == 0x5a)
             );
-            let fresh = mi_realloc(core::ptr::null_mut(), 16);
+            let fresh = realloc(core::ptr::null_mut(), 16);
             assert!(!fresh.is_null());
-            crate::allocator::free::mi_free(fresh);
-            crate::allocator::free::mi_free(shrunk.cast());
+            crate::allocator::free::free(fresh);
+            crate::allocator::free::free(shrunk.cast());
         }
     }
 

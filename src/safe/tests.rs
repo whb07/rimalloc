@@ -153,12 +153,12 @@ fn stats_capture_does_not_initialize_fresh_thread() {
         // allocate through rimalloc before the closure runs; explicitly
         // tear down the thread's allocator state so we always test the
         // uninitialized -> `Stats::capture()` -> still uninitialized path.
-        unsafe { crate::allocator::init::_mi_thread_done(core::ptr::null_mut()) };
-        assert!(!unsafe { crate::allocator::init::_mi_thread_is_initialized() });
+        unsafe { crate::allocator::init::thread_done(core::ptr::null_mut()) };
+        assert!(!unsafe { crate::allocator::init::thread_is_initialized() });
         let stats = Stats::capture();
         assert!(stats.peak_reserved_bytes >= stats.reserved_bytes);
         assert!(stats.peak_committed_bytes >= stats.committed_bytes);
-        assert!(!unsafe { crate::allocator::init::_mi_thread_is_initialized() });
+        assert!(!unsafe { crate::allocator::init::thread_is_initialized() });
     })
     .join()
     .unwrap();
@@ -222,7 +222,7 @@ fn try_alloc_atomic_handles_zst_and_sub_align_layouts() {
         assert!(unsafe { alloc.try_alloc_zeroed_atomic(zst) }.is_none());
     }
 
-    // `0 < size < align <= 16` must succeed cleanly without tripping MI_PADDING assertions.
+    // `0 < size < align <= 16` must succeed cleanly without tripping PADDING_ENABLED assertions.
     for &(size, align) in &[(1usize, 8usize), (4, 16), (12, 16)] {
         let layout = Layout::from_size_align(size, align).unwrap();
         if let Some(p) = unsafe { alloc.try_alloc_zeroed_atomic(layout) } {
@@ -439,7 +439,7 @@ fn concurrent_stats_capture_during_heap_drop() {
 
 #[test]
 fn usable_size_dangling_zst_returns_zero_safely() {
-    // Ensure page map is initialized, then verify `mi_usable_size` returns 0
+    // Ensure page map is initialized, then verify `usable_size` returns 0
     // rather than crashing on dangling ZST addresses.
     let warm_layout = Layout::from_size_align(32, 16).unwrap();
     let warm = Rimalloc.allocate(warm_layout).unwrap();
@@ -447,7 +447,7 @@ fn usable_size_dangling_zst_returns_zero_safely() {
     for align in [1usize, 8, 16, 4096] {
         let dangling = super::dangling_for(Layout::from_size_align(0, align).unwrap());
         assert_eq!(
-            unsafe { crate::allocator::free::mi_usable_size(dangling.as_ptr().cast()) },
+            unsafe { crate::allocator::free::usable_size(dangling.as_ptr().cast()) },
             0
         );
     }
@@ -511,7 +511,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
             unsafe { Rimalloc.deallocate(block.cast(), over_os) };
         }
         unsafe {
-            let alloc = crate::allocator::os::_mi_os_alloc_aligned_at_offset(
+            let alloc = crate::allocator::os::os_alloc_aligned_at_offset(
                 256 * 1024,
                 128 * 1024,
                 64 * 1024,
@@ -519,7 +519,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
                 false,
             )
             .expect("offset OS allocation should succeed");
-            crate::allocator::os::_mi_os_free(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
+            crate::allocator::os::os_free(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
         }
         Rimalloc.collect(true);
         // A fresh OS mapping in a 512 MiB region the page map has not covered
@@ -530,7 +530,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
     }
 
     // 3. Extreme `purge_delay_ms` values with `collect(true)` must never
-    // overflow `mi_arena_purge_delay()` or wedge `purge_expire`.
+    // overflow `arena_purge_delay_ms()` or wedge `purge_expire`.
     let prev = Config::purge_delay_ms();
     Config::set_purge_delay_ms(i64::MAX);
     Rimalloc.collect(true);
@@ -543,7 +543,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
     // committed, and is purged by a forced collect once the delay is zero.
     // The block's range mixes a slice purged above with slices never used
     // before, which are counted on first use.
-    #[cfg(not(mi_pal = "hooks"))]
+    #[cfg(not(rimalloc_pal = "hooks"))]
     if crate::pal::can_decommit() {
         let purged_bytes = || {
             crate::allocator::stats::subproc_stats_snapshot()
@@ -575,7 +575,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         let committed = Stats::capture().committed_bytes;
         let page_map_growth =
             (crate::allocator::page_map::page_map_committed_bytes() - page_map_idle) as u64;
-        if crate::internal::MI_DEBUG || crate::internal::MI_SECURE {
+        if crate::internal::DEBUG_MODE || crate::internal::SECURE_MODE {
             assert!(
                 committed <= idle + page_map_growth,
                 "{idle} -> {queued} -> {committed} (page map grew {page_map_growth})"

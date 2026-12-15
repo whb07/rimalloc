@@ -1,7 +1,7 @@
 use super::*;
-use crate::allocator::heap::mi_heap_destroy;
-use crate::allocator::heap::mi_heap_new;
-use crate::allocator::init::mi_heap_main;
+use crate::allocator::heap::heap_create;
+use crate::allocator::heap::heap_destroy;
+use crate::allocator::init::heap_main;
 use crate::types::{HeapMeta, ThreadHeap, Tld};
 use core::mem::MaybeUninit;
 
@@ -40,41 +40,41 @@ fn heap_witnesses_preserve_heap_pointer() {
 
 #[test]
 fn main_heap_checked_constructor_accepts_only_main_heap() {
-    let main_raw = mi_heap_main();
+    let main_raw = heap_main();
     let main_ptr = unsafe { HeapPtr::new_unchecked(main_raw) };
     let main = unsafe { MainHeap::new(main_ptr) }.expect("main heap should be accepted");
     assert_eq!(main.ptr().as_ptr(), main_raw);
 
-    let owned_raw = unsafe { mi_heap_new() };
+    let owned_raw = unsafe { heap_create() };
     assert!(!owned_raw.is_null());
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     assert!(
         unsafe { MainHeap::new(owned_ptr) }.is_none(),
         "non-main heaps must not produce MainHeap witnesses"
     );
-    unsafe { mi_heap_destroy(owned_raw) };
+    unsafe { heap_destroy(owned_raw) };
 }
 
 #[test]
 fn owned_heap_checked_constructor_rejects_main_heap() {
-    let main_raw = mi_heap_main();
+    let main_raw = heap_main();
     let main_ptr = unsafe { HeapPtr::new_unchecked(main_raw) };
     assert!(
         unsafe { OwnedHeap::new(main_ptr) }.is_none(),
         "main heap must not produce an OwnedHeap witness"
     );
 
-    let owned_raw = unsafe { mi_heap_new() };
+    let owned_raw = unsafe { heap_create() };
     assert!(!owned_raw.is_null());
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     let owned = unsafe { OwnedHeap::new(owned_ptr) }.expect("non-main heap should be accepted");
     assert_eq!(owned.ptr().as_ptr(), owned_raw);
-    unsafe { mi_heap_destroy(owned_raw) };
+    unsafe { heap_destroy(owned_raw) };
 }
 
 #[test]
 fn main_heap_cannot_create_owned_delete_witness() {
-    let main_raw = mi_heap_main();
+    let main_raw = heap_main();
     let main_ptr = unsafe { HeapPtr::new_unchecked(main_raw) };
 
     assert!(unsafe { MainHeap::new(main_ptr) }.is_some());
@@ -86,7 +86,7 @@ fn main_heap_cannot_create_owned_delete_witness() {
 
 #[test]
 fn thread_heap_state_classifies_main_initialized_uninitialized_and_deleted() {
-    let main_raw = mi_heap_main();
+    let main_raw = heap_main();
     let main_ptr = unsafe { HeapPtr::new_unchecked(main_raw) };
     with_thread_heap_ptr(Some(main_ptr), None, |theap| {
         match unsafe { theap.state() } {
@@ -95,7 +95,7 @@ fn thread_heap_state_classifies_main_initialized_uninitialized_and_deleted() {
         }
     });
 
-    let owned_raw = unsafe { mi_heap_new() };
+    let owned_raw = unsafe { heap_create() };
     assert!(!owned_raw.is_null());
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     with_thread_heap_ptr(Some(owned_ptr), None, |theap| {
@@ -106,7 +106,7 @@ fn thread_heap_state_classifies_main_initialized_uninitialized_and_deleted() {
             _ => panic!("non-main initialized thread-heap should classify as initialized"),
         }
     });
-    unsafe { mi_heap_destroy(owned_raw) };
+    unsafe { heap_destroy(owned_raw) };
 
     let tld = unsafe { TldPtr::new_unchecked(core::ptr::NonNull::<Tld>::dangling().as_ptr()) };
     with_thread_heap_ptr(None, Some(tld), |theap| match unsafe { theap.state() } {
@@ -122,7 +122,7 @@ fn thread_heap_state_classifies_main_initialized_uninitialized_and_deleted() {
 
 #[test]
 fn thread_heap_converts_to_local_only_for_matching_thread() {
-    let owned_raw = unsafe { mi_heap_new() };
+    let owned_raw = unsafe { heap_create() };
     assert!(!owned_raw.is_null());
     let mut tld = MaybeUninit::<Tld>::zeroed();
     let tld_raw = tld.as_mut_ptr();
@@ -146,7 +146,7 @@ fn thread_heap_converts_to_local_only_for_matching_thread() {
             "different thread id should not produce ThreadHeapLocal"
         );
     });
-    unsafe { mi_heap_destroy(owned_raw) };
+    unsafe { heap_destroy(owned_raw) };
 }
 
 #[test]

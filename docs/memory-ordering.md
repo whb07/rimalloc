@@ -62,9 +62,9 @@ page-field publication (including `page->theap`) travels via
 
 Page-map submaps and page-registration slots are published with `Release` /
 `AcqRel` semantics. Arbitrary-pointer lookups without block hand-off
-(`_mi_safe_ptr_page_registered`, `_mi_checked_ptr_page`) must load each level
+(`lookup_registered_page`, `lookup_page_checked`) must load each level
 with `Acquire` before dereferencing page metadata. Valid-pointer fast-path
-lookups (`_mi_unchecked_ptr_page`) are already ordered after initialization and
+lookups (`lookup_page_unchecked`) are already ordered after initialization and
 registration via allocation plus program hand-off (`free_resolves` /
 `userView`), so all three loads use `Relaxed`.
 

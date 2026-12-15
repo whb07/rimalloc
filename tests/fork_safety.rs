@@ -100,7 +100,7 @@ fn forked_child_can_allocate_while_parent_threads_hold_locks() {
     );
 }
 
-/// Property regression for concurrent `_mi_fork_prepare` serialization and
+/// Property regression for concurrent `fork_prepare` serialization and
 /// `PURGE_GUARD` quiescence across `fork()` while threads allocate and purge.
 #[test]
 fn prop_concurrent_fork_and_purge_never_deadlocks() {
@@ -126,7 +126,7 @@ fn prop_concurrent_fork_and_purge_never_deadlocks() {
                     // SAFETY: allocation is owned by this worker and freed once.
                     unsafe { Rimalloc.deallocate(slice.cast(), layout) };
                     if rng.gen_bool(0.25) {
-                        // Repeatedly enters `mi_arenas_try_purge` / `PURGE_GUARD`.
+                        // Repeatedly enters `arenas_try_purge` / `PURGE_GUARD`.
                         Rimalloc.collect(true);
                     }
                 }
@@ -134,7 +134,7 @@ fn prop_concurrent_fork_and_purge_never_deadlocks() {
         })
         .collect();
 
-    // Two threads fork concurrently to stress `FORK_OWNER` serialization in `_mi_fork_prepare`.
+    // Two threads fork concurrently to stress `FORK_OWNER` serialization in `fork_prepare`.
     let forker_handles: [_; 2] = core::array::from_fn(|_| {
         thread::spawn(|| {
             let mut hung = 0usize;

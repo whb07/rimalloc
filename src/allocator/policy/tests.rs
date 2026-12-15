@@ -1,4 +1,4 @@
-use crate::allocator::page::{MI_MEDIUM_MAX_OBJ_SIZE, MI_SMALL_MAX_OBJ_SIZE};
+use crate::allocator::page::{MEDIUM_MAX_OBJ_SIZE, SMALL_MAX_OBJ_SIZE};
 use crate::types::{BlockSize, PageCapacity, PageReclaimLimit, ReservedBlockCount, UsedBlockCount};
 
 use super::CompatPolicy;
@@ -52,8 +52,8 @@ fn page_extension_respects_bounds_and_remaining_capacity() {
         (1024, 0, 100, 4usize.max(MIN_EXTEND) as u16),
         (2048, 0, 100, 2usize.max(MIN_EXTEND) as u16),
         (4096, 0, 100, MIN_EXTEND as u16),
-        (MI_SMALL_MAX_OBJ_SIZE, 0, 100, MIN_EXTEND as u16),
-        (MI_MEDIUM_MAX_OBJ_SIZE, 0, 100, MIN_EXTEND as u16),
+        (SMALL_MAX_OBJ_SIZE, 0, 100, MIN_EXTEND as u16),
+        (MEDIUM_MAX_OBJ_SIZE, 0, 100, MIN_EXTEND as u16),
         (64, 98, 100, 2),
         (64, u16::MAX - 3, u16::MAX, 3),
     ];
@@ -72,7 +72,7 @@ fn page_extension_respects_bounds_and_remaining_capacity() {
     }
 }
 
-/// Upstream `mi_page_extend_free` (`page.c`), written out independently of
+/// Upstream `page_extend_free` (`page.c`), written out independently of
 /// `CompatPolicy` so the exhaustive test below compares against the source
 /// formula rather than against itself.
 const fn upstream_extend_count(bsize: usize, capacity: u16, reserved: u16) -> u16 {
@@ -104,9 +104,9 @@ fn page_extension_matches_upstream_formula_exhaustively() {
         4095,
         4096,
         4097,
-        MI_SMALL_MAX_OBJ_SIZE,
-        MI_SMALL_MAX_OBJ_SIZE + 1,
-        MI_MEDIUM_MAX_OBJ_SIZE,
+        SMALL_MAX_OBJ_SIZE,
+        SMALL_MAX_OBJ_SIZE + 1,
+        MEDIUM_MAX_OBJ_SIZE,
     ];
     // The formula observes capacity and reserved only through their
     // difference: try every difference, each at the lowest, middle, and highest
@@ -179,15 +179,15 @@ fn thread_heap_policy_keeps_independent_option_reads_distinct() {
 fn retirement_uses_small_and_medium_cycle_counts() {
     assert_eq!(CompatPolicy::retire_expire(block_size(1)).get(), 16);
     assert_eq!(
-        CompatPolicy::retire_expire(block_size(MI_SMALL_MAX_OBJ_SIZE)).get(),
+        CompatPolicy::retire_expire(block_size(SMALL_MAX_OBJ_SIZE)).get(),
         16
     );
     assert_eq!(
-        CompatPolicy::retire_expire(block_size(MI_SMALL_MAX_OBJ_SIZE + 1)).get(),
+        CompatPolicy::retire_expire(block_size(SMALL_MAX_OBJ_SIZE + 1)).get(),
         4
     );
     assert_eq!(
-        CompatPolicy::retire_expire(block_size(MI_MEDIUM_MAX_OBJ_SIZE)).get(),
+        CompatPolicy::retire_expire(block_size(MEDIUM_MAX_OBJ_SIZE)).get(),
         4
     );
 }
@@ -195,11 +195,11 @@ fn retirement_uses_small_and_medium_cycle_counts() {
 #[test]
 fn remote_collection_switches_at_the_compatibility_boundary() {
     assert_eq!(
-        CompatPolicy::remote_collect_mode(block_size(crate::types::MI_SMALL_SIZE_MAX)),
+        CompatPolicy::remote_collect_mode(block_size(crate::types::SMALL_SIZE_MAX)),
         super::RemoteCollectMode::PartialKeepPublishedHead
     );
     assert_eq!(
-        CompatPolicy::remote_collect_mode(block_size(crate::types::MI_SMALL_SIZE_MAX + 1)),
+        CompatPolicy::remote_collect_mode(block_size(crate::types::SMALL_SIZE_MAX + 1)),
         super::RemoteCollectMode::FullDetach
     );
 }
@@ -208,7 +208,7 @@ fn remote_collection_switches_at_the_compatibility_boundary() {
 #[test]
 fn option_dependent_policy_calls_preserve_fast_read_counts() {
     let _guard = crate::allocator::bench_diagnostics::test_support::lock();
-    crate::allocator::bench_diagnostics::mi_bench_diagnostics_reset();
+    crate::allocator::bench_diagnostics::rimalloc_bench_diagnostics_reset();
     let _ = CompatPolicy::page_candidate_limit();
     let _ = CompatPolicy::reclaim_on_free_mode();
     let _ = CompatPolicy::reclaim_limit(super::ReclaimContext::SameThreadHeap);

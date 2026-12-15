@@ -12,7 +12,7 @@ use core::ptr::NonNull;
 use crate::types::{ThreadHeap, ThreadId};
 
 /// Process-level timing and memory counters filled by the platform backend.
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProcessInfo {
     pub elapsed: i64,
@@ -25,7 +25,7 @@ pub(crate) struct ProcessInfo {
     pub page_faults: usize,
 }
 
-#[cfg(mi_os_process)]
+#[cfg(rimalloc_os_process)]
 impl ProcessInfo {
     #[inline]
     fn clamp_msecs(value: i64) -> usize {
@@ -63,7 +63,7 @@ impl OsError {
         Self(code)
     }
 
-    #[cfg(not(any(mi_pal = "hooks", target_os = "none")))]
+    #[cfg(not(any(rimalloc_pal = "hooks", target_os = "none")))]
     #[inline(always)]
     pub(crate) const fn code(self) -> c_int {
         self.0
@@ -196,12 +196,12 @@ pub(crate) trait Tls {
     fn process_init() {}
 
     /// Returns what the slots took from the process, at process exit.
-    #[cfg(mi_os_process)]
+    #[cfg(rimalloc_os_process)]
     fn process_done() {}
 
     /// Unique among live threads, stable for the thread's life, greater than
     /// one, with its low two bits clear, and never
-    /// `MI_THREADID_ABANDONED_MAPPED`.
+    /// `THREADID_ABANDONED_MAPPED`.
     fn thread_id() -> ThreadId;
 }
 
@@ -240,7 +240,7 @@ pub(crate) trait Memory {
     /// embedders can configure smaller arenas down to 2 MiB.
     #[inline(always)]
     fn arena_min_size() -> usize {
-        crate::allocator::arena::MI_ARENA_MIN_SIZE
+        crate::allocator::arena::ARENA_MIN_SIZE
     }
 
     /// Default of the `arena_reserve` option, in KiB: how much address space
@@ -294,10 +294,10 @@ pub(crate) trait Memory {
 /// Thread lifecycle. A thread's heap is created lazily on its first
 /// allocation, so only its exit needs the platform.
 pub(crate) trait Threads {
-    /// Arranges for `_mi_thread_done` to run when a thread that has a heap
+    /// Arranges for `thread_done` to run when a thread that has a heap
     /// exits.
     unsafe fn exit_hook_install();
-    #[cfg(mi_os_process)]
+    #[cfg(rimalloc_os_process)]
     unsafe fn exit_hook_remove();
     /// Called when a thread first gets a heap, and with `None` when it gives
     /// the heap up.
@@ -355,15 +355,15 @@ pub(crate) trait Services {
     }
 
     /// Fills in what the platform knows; the core has set its own counters.
-    #[cfg(mi_os_process)]
+    #[cfg(rimalloc_os_process)]
     fn process_info(_pinfo: &mut ProcessInfo) {}
 
-    #[cfg(any(test, mi_errno_get))]
+    #[cfg(any(test, rimalloc_errno_get))]
     fn get_errno() -> c_int {
         0
     }
 
-    #[cfg(any(test, mi_errno))]
+    #[cfg(any(test, rimalloc_errno))]
     fn set_errno(_err: c_int) {}
 
     /// Registers the allocator's `fork` handlers.

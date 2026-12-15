@@ -71,37 +71,19 @@ pub const MI_PAGE_BLOCK_START_MAX_OFFSET: usize = 8 * MI_INTPTR_BITS;
 // Retains upstream diagnostic/color constants and traversal markers used by
 // compatibility paths outside the routine Rust test target.
 
+const fn page_slice_count(page_size: usize) -> crate::types::SliceCount {
+    let slices = mi_slice_count_of_size(page_size);
+    assert!(slices > 0 && slices <= u32::MAX as usize);
+    match crate::types::SliceCount::from_usize_const(slices) {
+        Some(count) => count,
+        None => unreachable!(),
+    }
+}
+
 const MI_ARENA_BIN_COUNT: usize = MI_BIN_COUNT;
-const _: () = assert!(mi_slice_count_of_size(MI_SMALL_PAGE_SIZE) > 0);
-const _: () = assert!(mi_slice_count_of_size(MI_SMALL_PAGE_SIZE) <= u32::MAX as usize);
-const MI_SMALL_PAGE_SLICE_COUNT: crate::types::SliceCount = {
-    match crate::types::SliceCount::from_usize_const(mi_slice_count_of_size(
-        MI_SMALL_PAGE_SIZE,
-    )) {
-        Some(count) => count,
-        None => unreachable!(),
-    }
-};
-const _: () = assert!(mi_slice_count_of_size(MI_MEDIUM_PAGE_SIZE) > 0);
-const _: () = assert!(mi_slice_count_of_size(MI_MEDIUM_PAGE_SIZE) <= u32::MAX as usize);
-const MI_MEDIUM_PAGE_SLICE_COUNT: crate::types::SliceCount = {
-    match crate::types::SliceCount::from_usize_const(mi_slice_count_of_size(
-        MI_MEDIUM_PAGE_SIZE,
-    )) {
-        Some(count) => count,
-        None => unreachable!(),
-    }
-};
-const _: () = assert!(mi_slice_count_of_size(MI_LARGE_PAGE_SIZE) > 0);
-const _: () = assert!(mi_slice_count_of_size(MI_LARGE_PAGE_SIZE) <= u32::MAX as usize);
-const MI_LARGE_PAGE_SLICE_COUNT: crate::types::SliceCount = {
-    match crate::types::SliceCount::from_usize_const(mi_slice_count_of_size(
-        MI_LARGE_PAGE_SIZE,
-    )) {
-        Some(count) => count,
-        None => unreachable!(),
-    }
-};
+const MI_SMALL_PAGE_SLICE_COUNT: crate::types::SliceCount = page_slice_count(MI_SMALL_PAGE_SIZE);
+const MI_MEDIUM_PAGE_SLICE_COUNT: crate::types::SliceCount = page_slice_count(MI_MEDIUM_PAGE_SIZE);
+const MI_LARGE_PAGE_SLICE_COUNT: crate::types::SliceCount = page_slice_count(MI_LARGE_PAGE_SIZE);
 
 mod abandoned;
 pub(crate) mod geometry;
@@ -542,12 +524,10 @@ unsafe fn mi_arena_try_alloc_at(
             unsafe { mi_track_mem_undefined(p.as_ptr(), slice_count * MI_ARENA_SLICE_SIZE) };
         }
     } else {
-        let is_committed = slices_committed.all_set(slice_index, slice_count);
+        let already_committed_count = slices_committed.popcount_range(slice_index, slice_count);
+        let is_committed = already_committed_count == slice_count;
         claim.memid_mut().set_initially_committed(is_committed);
-        if !claim.memid().initially_committed() {
-            let already_committed_count = slices_committed
-                .set_range(slice_index, slice_count)
-                .already_set;
+        if !is_committed && already_committed_count > 0 {
             slices_committed.clear_range(slice_index, slice_count);
             unsafe {
                 (*(*arena).subproc).stats.committed.adjust_decrease(
@@ -932,7 +912,7 @@ pub(crate) unsafe fn _mi_arenas_alloc_aligned(
             } {
                 return Some(OsAllocation {
                     ptr: p,
-                    memid: allocation.into_memid(),
+                    memid: allocation.memid(),
                 });
             }
         }
@@ -1133,7 +1113,7 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
         if let Some((arena_start, allocation)) = arena_allocation {
             let arena = allocation.arena();
             let range = allocation.range();
-            let memid = allocation.into_memid();
+            let memid = allocation.memid();
             let start = arena_start.as_ptr().cast::<u8>();
             // SAFETY: successful arena allocation returned live backing and a
             // matching memid owned by this pending transaction.

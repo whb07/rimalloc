@@ -5,8 +5,6 @@
 //! target and Cargo features. macOS interposition in `macos_interpose.c` calls
 //! the libmalloc originals, so it exports none of these symbols.
 
-#![allow(clippy::must_use_candidate)]
-
 // Keep the fast override entrypoints on the validated cache-line layout. The
 // sized-delete stubs below remove an extra Rust call frame; this pad avoids
 // regressing Redis while preserving the larson win from the stubs. Anchor the
@@ -15,6 +13,30 @@
 #[cfg(all(not(windows), mi_c_malloc_fast))]
 mod c_fast_aliases {
     use core::ffi::c_void;
+    use core::mem::offset_of;
+
+    // The fast x86-64 assembly entry stubs below and in `src/raw/cxx.rs`
+    // operate directly on unencoded freelists and hardcoded struct offsets.
+    // Fail at compile time if any configuration or layout assumption drifts.
+    const _: () = {
+        use crate::internal::MI_DEBUG;
+        use crate::types::{MI_ENCODE_FREELIST, MI_PADDING, MI_STAT, Page, ThreadHeap};
+        assert!(!MI_DEBUG, "mi_c_malloc_fast requires !MI_DEBUG");
+        assert!(
+            !MI_ENCODE_FREELIST,
+            "mi_c_malloc_fast requires unencoded freelists"
+        );
+        assert!(!MI_PADDING, "mi_c_malloc_fast requires !MI_PADDING");
+        assert!(!MI_STAT, "mi_c_malloc_fast requires !MI_STAT");
+        assert!(offset_of!(ThreadHeap, pages_free_direct) == 0x110);
+        assert!(offset_of!(Page, xthread_id) == 0x0);
+        assert!(offset_of!(Page, free) == 0x8);
+        assert!(offset_of!(Page, used) == 0x10);
+        assert!(offset_of!(Page, retire_expire) == 0x16);
+        assert!(offset_of!(Page, free_is_zero) == 0x17);
+        assert!(offset_of!(Page, xthread_free) == 0x20);
+        assert!(offset_of!(Page, block_size) == 0x28);
+    };
 
     #[cold]
     #[inline(never)]
@@ -278,48 +300,54 @@ mod unix_alloc {
     #[cfg(not(mi_c_malloc_fast))]
     use crate::raw::bootstrap;
 
-    #[cfg(not(mi_c_malloc_fast))]
-    pub(super) enum BootstrapResult {
-        Allocated(core::ptr::NonNull<u8>),
-        OutOfMemory,
-        UseMainAllocator,
+    #[inline(always)]
+    fn finish_alloc(p: *mut c_void) -> *mut c_void {
+        if p.is_null() {
+            crate::pal::set_errno(crate::pal::ENOMEM);
+        }
+        p
     }
 
     /// Serves an allocation from the bootstrap allocator while the main
-    /// allocator cannot be used for it.
+    /// allocator cannot be used for it, falling through to `main` otherwise.
     #[cfg(not(mi_c_malloc_fast))]
     #[inline]
-    pub(super) unsafe fn bootstrap_alloc(alloc: impl FnOnce() -> *mut c_void) -> BootstrapResult {
+    pub(super) unsafe fn alloc_with_bootstrap(
+        boot: impl FnOnce() -> *mut c_void,
+        main: impl FnOnce() -> *mut c_void,
+    ) -> *mut c_void {
         use crate::allocator::init::{InterposedAlloc, mi_interposed_alloc};
         let state = mi_interposed_alloc();
-        if state == InterposedAlloc::Allocator {
-            return BootstrapResult::UseMainAllocator;
-        }
-        if let Some(p) = core::ptr::NonNull::new(alloc().cast::<u8>()) {
-            BootstrapResult::Allocated(p)
-        } else if state == InterposedAlloc::BeforeAttach {
+        if state != InterposedAlloc::Allocator {
+            let p = boot();
+            if !p.is_null() {
+                return p;
+            }
+            if state != InterposedAlloc::BeforeAttach {
+                crate::pal::set_errno(crate::pal::ENOMEM);
+                return core::ptr::null_mut();
+            }
             // The bootstrap table is full, which the loader's own few
             // allocations never do: the allocator can initialize by now.
-            BootstrapResult::UseMainAllocator
-        } else {
-            crate::pal::set_errno(crate::pal::ENOMEM);
-            BootstrapResult::OutOfMemory
         }
+        finish_alloc(main())
     }
 
     #[inline]
     pub(super) unsafe fn mi_unix_malloc(size: usize) -> *mut c_void {
         #[cfg(not(mi_c_malloc_fast))]
-        match unsafe { bootstrap_alloc(|| bootstrap::malloc(size)) } {
-            BootstrapResult::Allocated(p) => return p.as_ptr().cast(),
-            BootstrapResult::OutOfMemory => return core::ptr::null_mut(),
-            BootstrapResult::UseMainAllocator => {}
+        {
+            unsafe {
+                alloc_with_bootstrap(
+                    || bootstrap::malloc(size),
+                    || crate::allocator::alloc::mi_malloc(size),
+                )
+            }
         }
-        let p = crate::allocator::alloc::mi_malloc(size);
-        if p.is_null() {
-            crate::pal::set_errno(crate::pal::ENOMEM);
+        #[cfg(mi_c_malloc_fast)]
+        {
+            finish_alloc(crate::allocator::alloc::mi_malloc(size))
         }
-        p
     }
 
     #[inline]
@@ -343,10 +371,7 @@ mod unix_alloc {
             }
             let newp = crate::allocator::alloc::realloc_with_usable(p, newsize, false, false)
                 .map_or(core::ptr::null_mut(), crate::types::ReallocOutcome::as_c_void);
-            if newp.is_null() {
-                crate::pal::set_errno(crate::pal::ENOMEM);
-            }
-            newp
+            finish_alloc(newp)
         }
     }
 
@@ -378,10 +403,9 @@ mod unix_alloc {
 
 #[cfg(all(
     target_family = "unix",
-    not(mi_pal = "hooks"),
+    mi_os_process,
     mi_export_libc_aliases,
-    not(mi_sanitizer_runtime),
-    not(miri)
+    not(mi_sanitizer_runtime)
 ))]
 mod libc_aliases {
     use core::ffi::{c_int, c_void};
@@ -394,20 +418,16 @@ mod libc_aliases {
 
         use crate::raw::bootstrap;
 
-        use super::super::unix_alloc::{BootstrapResult, bootstrap_alloc, mi_unix_free, mi_unix_malloc};
+        use super::super::unix_alloc::{alloc_with_bootstrap, mi_unix_free, mi_unix_malloc};
 
         #[inline]
         pub(super) unsafe fn mi_unix_calloc(count: usize, size: usize) -> *mut c_void {
-            match unsafe { bootstrap_alloc(|| bootstrap::calloc(count, size)) } {
-                BootstrapResult::Allocated(p) => return p.as_ptr().cast(),
-                BootstrapResult::OutOfMemory => return core::ptr::null_mut(),
-                BootstrapResult::UseMainAllocator => {}
+            unsafe {
+                alloc_with_bootstrap(
+                    || bootstrap::calloc(count, size),
+                    || crate::allocator::alloc::mi_calloc(count, size),
+                )
             }
-            let p = crate::allocator::alloc::mi_calloc(count, size);
-            if p.is_null() {
-                crate::pal::set_errno(crate::pal::ENOMEM);
-            }
-            p
         }
 
         /// # Safety
@@ -645,9 +665,8 @@ mod libc_aliases {
 #[cfg(all(
     test,
     target_family = "unix",
-    not(mi_pal = "hooks"),
-    not(mi_c_malloc_fast),
-    not(miri)
+    mi_os_process,
+    not(mi_c_malloc_fast)
 ))]
 mod tests {
     use crate::raw::bootstrap;

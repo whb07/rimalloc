@@ -71,9 +71,7 @@ pub(crate) use process::_mi_stats_init;
 use render::stats_print;
 
 #[cfg(feature = "bench-diagnostics")]
-pub(crate) fn stats_get_bin_size(bin: usize) -> usize {
-    counters::stats_get_bin_size(bin)
-}
+pub(crate) use counters::stats_get_bin_size;
 
 /// # Safety
 /// `theap` must remain a live initialized current-thread local thread heap with a live associated

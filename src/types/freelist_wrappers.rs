@@ -207,34 +207,7 @@ pub(crate) unsafe fn mi_is_in_same_page(p: *const c_void, q: *const c_void) -> b
 /// initialized `keys` field remains readable and stable for the snapshot.
 #[inline]
 pub(crate) unsafe fn mi_page_keys(page: *const Page) -> [usize; 2] {
-    #[cfg(any(
-        feature = "secure",
-        debug_assertions,
-        feature = "track-valgrind",
-        feature = "track-asan"
-    ))]
-    {
-        unsafe { (*page).keys }
-    }
-
-    #[cfg(not(any(
-        feature = "secure",
-        debug_assertions,
-        feature = "track-valgrind",
-        feature = "track-asan"
-    )))]
-    {
-        let _ = page;
-        [0, 0]
-    }
-}
-
-/// # Safety
-/// When keys are enabled, `page` must refer to aligned live page backing with
-/// a writable `keys` field.
-#[inline]
-pub(crate) unsafe fn mi_page_set_keys(page: PagePtr, keys: PageKeys) {
-    unsafe { page.set_keys(keys) }
+    *unsafe { Page::keys(page) }.as_raw()
 }
 
 /// # Safety
@@ -351,6 +324,7 @@ pub(crate) unsafe fn mi_block_set_next_typed(
 /// # Safety
 /// `page` must be non-null, aligned, live initialized page metadata and own
 /// `block` plus every non-null `next`.
+#[cfg(test)]
 #[inline]
 pub(crate) unsafe fn mi_block_set_next(
     page: *const Page,
@@ -426,11 +400,9 @@ impl AvailableFreeList {
     /// `page` must be a valid `LocalPage` whose `free` field matches `self`.
     #[inline(always)]
     pub(crate) unsafe fn push(self, page: &LocalPage, block: FreeBlock) -> Self {
-        let raw_page = page.page().as_ptr();
-        let block_raw = block.as_ptr().as_ptr();
-        let prev_raw = self.as_raw();
-        unsafe { mi_block_set_next(raw_page, block_raw, prev_raw) };
-        Self(Some(unsafe { BlockPtr::new_unchecked(block_raw) }))
+        let block_ptr = block.as_ptr();
+        unsafe { mi_block_set_next_typed(page.page(), block_ptr, self.0) };
+        Self(Some(block_ptr))
     }
 
     /// Construct from a raw `Block*` head (the value of `(*page).free`).

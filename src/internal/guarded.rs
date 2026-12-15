@@ -75,12 +75,12 @@ impl GuardedSampler {
             GuardedDecision::SkipAndUpdate {
                 next_sample_count: count,
             }
-        } else if self.contains_size(size) && self.sample_rate != 0 {
+        } else if self.sample_rate == 0 {
+            GuardedDecision::SkipUnchanged
+        } else if self.contains_size(size) {
             GuardedDecision::UseGuarded {
                 next_sample_count: self.sample_rate,
             }
-        } else if self.sample_rate == 0 {
-            GuardedDecision::SkipUnchanged
         } else {
             GuardedDecision::SkipAndUpdate {
                 next_sample_count: 1,

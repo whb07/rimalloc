@@ -104,17 +104,13 @@ impl ThreadHeapPtr {
         self,
         current: crate::types::ThreadId,
     ) -> Result<ThreadHeapLocal, ThreadHeapPtr> {
-        match unsafe { self.state() } {
-            ThreadHeapState::Initialized(_) | ThreadHeapState::Main(_) => {}
-            ThreadHeapState::Uninitialized | ThreadHeapState::Deleted => return Err(self),
-        }
-
-        let theap = self.as_ptr();
-        let tld = unsafe { crate::types::ThreadHeap::tld_acquire(theap) };
-        if tld.is_null() {
+        if unsafe { self.heap() }.is_none() {
             return Err(self);
         }
-        let tld_thread_id = unsafe { (*tld).thread_id };
+        let Some(tld) = (unsafe { self.tld() }) else {
+            return Err(self);
+        };
+        let tld_thread_id = unsafe { (*tld.as_ptr()).thread_id };
         if tld_thread_id == 0 || tld_thread_id == current.get() {
             Ok(unsafe { ThreadHeapLocal::new_unchecked(self) })
         } else {
@@ -128,7 +124,7 @@ impl ThreadHeapPtr {
     /// `self` must point to a valid `ThreadHeap`.
     #[inline]
     pub(crate) unsafe fn heap(self) -> Option<HeapPtr> {
-        HeapPtr::new(unsafe { crate::allocator::thread_heap::_mi_theap_heap(self.as_ptr()) })
+        HeapPtr::new(unsafe { crate::types::ThreadHeap::heap_acquire(self.as_ptr()) })
     }
 
     /// The thread-local data (`tld`) of this thread-heap, loaded with acquire

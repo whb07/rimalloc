@@ -34,17 +34,6 @@ use crate::types::PageMapSubIndex;
 ///
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
-#[inline(never)]
-pub(crate) unsafe fn _mi_safe_ptr_page(p: *const c_void) -> *mut Page {
-    unsafe { _mi_safe_ptr_page_registered(p) }
-        .map(PagePtr::as_ptr)
-        .unwrap_or(ptr::null_mut())
-}
-
-/// # Safety
-///
-/// `p` may be null or arbitrary. The page map must be initialized and not
-/// concurrently destroyed while this lookup runs.
 #[inline(always)]
 pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<PagePtr> {
     if p.is_null() {
@@ -74,7 +63,7 @@ pub(crate) unsafe fn _mi_safe_ptr_page_registered(p: *const c_void) -> Option<Pa
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
 pub(crate) unsafe fn mi_is_in_heap_region(p: *const c_void) -> bool {
-    !unsafe { _mi_safe_ptr_page(p) }.is_null()
+    unsafe { _mi_safe_ptr_page_registered(p) }.is_some()
 }
 
 pub(crate) const MI_PAGE_MAP_SUB_SHIFT: usize = 13;
@@ -269,58 +258,11 @@ fn mi_page_map_cannot_commit() {
     ));
 }
 
-#[inline]
-fn mi_page_map_index(raw: usize) -> Option<crate::types::PageMapIndex> {
-    crate::types::PageMapIndex::new(raw)
-}
-
-#[inline]
-fn mi_page_map_sub_index(raw: usize) -> Option<crate::types::PageMapSubIndex> {
-    crate::types::PageMapSubIndex::new(raw)
-}
-
 type PageMapGetIndex = (
     crate::types::PageMapIndex,
     crate::types::PageMapSubIndex,
     SliceCount,
 );
-
-struct PageMapPageSpan {
-    page_start: crate::types::ptr::PageStart,
-    slice_count: SliceCount,
-}
-
-/// # Safety
-/// `page` must identify live initialized page metadata whose allocation area, slice metadata, and
-/// backing remain readable and stable through the returned span's use. The area's start must be at
-/// or after its slice start in the same allocation, and the capped page size plus their address
-/// difference must be representable as a nonzero `SliceCount`. Concurrent page teardown, metadata
-/// relink, or backing release must be excluded.
-unsafe fn mi_page_map_page_span(page: PagePtr) -> Option<PageMapPageSpan> {
-    // SAFETY: `PagePtr` proves live initialized page metadata for the
-    // registered block-area range.
-    let area = unsafe { page.area()? };
-    let page_start = area.start();
-    let mut page_size = area.byte_len();
-    let page = page.as_ptr();
-    if page_size > MI_LARGE_PAGE_SIZE {
-        page_size = MI_LARGE_PAGE_SIZE - MI_ARENA_SLICE_SIZE;
-    }
-    let slice_start = unsafe { mi_page_slice_start(page) };
-    let slice_count = mi_slice_count_of_size(page_size)
-        + (crate::types::ptr_addr_diff(page_start.as_ptr(), slice_start)
-            / MI_ARENA_SLICE_SIZE);
-    let slice_count = SliceCount::from_usize(slice_count)?;
-    Some(PageMapPageSpan {
-        page_start,
-        slice_count,
-    })
-}
-
-fn mi_page_map_get_idx_from_span(_page: PagePtr, span: PageMapPageSpan) -> Option<PageMapGetIndex> {
-    let location = PageMapLocation::from_ptr(span.page_start.as_ptr().cast::<c_void>())?;
-    Some((location.index(), location.sub_index(), span.slice_count))
-}
 
 /// # Safety
 /// `page` must identify live initialized page metadata whose allocation area, slice start, size, and
@@ -328,8 +270,20 @@ fn mi_page_map_get_idx_from_span(_page: PagePtr, span: PageMapPageSpan) -> Optio
 /// belong to the same allocation with the area start no earlier than the slice start. Concurrent
 /// page-map teardown, page metadata relink, or backing release must be excluded.
 unsafe fn mi_page_map_get_idx(page: PagePtr) -> Option<PageMapGetIndex> {
-    let span = unsafe { mi_page_map_page_span(page) }?;
-    mi_page_map_get_idx_from_span(page, span)
+    // SAFETY: `PagePtr` proves live initialized page metadata for the
+    // registered block-area range.
+    let area = unsafe { page.area()? };
+    let page_start = area.start();
+    let mut page_size = area.byte_len();
+    if page_size > MI_LARGE_PAGE_SIZE {
+        page_size = MI_LARGE_PAGE_SIZE - MI_ARENA_SLICE_SIZE;
+    }
+    let slice_start = unsafe { mi_page_slice_start(page.as_ptr()) };
+    let slice_count = mi_slice_count_of_size(page_size)
+        + (crate::types::ptr_addr_diff(page_start.as_ptr(), slice_start) / MI_ARENA_SLICE_SIZE);
+    let slice_count = SliceCount::from_usize(slice_count)?;
+    let location = PageMapLocation::from_ptr(page_start.as_ptr().cast::<c_void>())?;
+    Some((location.index(), location.sub_index(), slice_count))
 }
 
 #[inline]
@@ -540,7 +494,7 @@ pub(crate) unsafe fn _mi_page_map_ensure_range(start: *const c_void, len: usize)
         if idx >= PAGE_MAP_COUNT.load(Ordering::Acquire) {
             return false;
         }
-        let Some(idx) = mi_page_map_index(idx) else {
+        let Some(idx) = crate::types::PageMapIndex::new(idx) else {
             return false;
         };
         if unsafe { mi_page_map_ensure_submap_at(idx) }.is_none() {
@@ -567,7 +521,7 @@ pub(crate) unsafe fn _mi_page_map_unsafe_destroy(subproc: *mut Subproc) {
     let mut meta = PAGE_MAP_META.lock();
     let count = PAGE_MAP_COUNT.load(Ordering::Acquire);
     for idx in 1..count {
-        let Some(map_idx) = mi_page_map_index(idx) else {
+        let Some(map_idx) = crate::types::PageMapIndex::new(idx) else {
             crate::internal::mi_assert_internal!(false);
             continue;
         };
@@ -689,13 +643,13 @@ unsafe fn mi_page_map_write_range_prim(
         while slice_count > 0 && map_sub_idx.get() < MI_PAGE_MAP_SUB_COUNT {
             unsafe { sub.store_release(map_sub_idx, page) };
             slice_count -= 1;
-            map_sub_idx = match mi_page_map_sub_index(map_sub_idx.get() + 1) {
+            map_sub_idx = match crate::types::PageMapSubIndex::new(map_sub_idx.get() + 1) {
                 Some(next) => next,
                 None => break,
             };
         }
         if slice_count > 0 {
-            let Some(next_idx) = mi_page_map_index(idx.get() + 1) else {
+            let Some(next_idx) = crate::types::PageMapIndex::new(idx.get() + 1) else {
                 crate::internal::mi_assert_internal!(false);
                 return false;
             };
@@ -911,8 +865,9 @@ mod tests {
             let p = ptr::without_provenance::<c_void>(raw);
             // SAFETY: arbitrary address lookup must not dereference null or OOB.
             let checked = unsafe { crate::allocator::page_map::_mi_checked_ptr_page(p) };
-            let safe = unsafe { _mi_safe_ptr_page(p) };
-            assert_eq!(checked, safe);
+            let registered = unsafe { _mi_safe_ptr_page_registered(p) }
+                .map_or(ptr::null_mut(), PagePtr::as_ptr);
+            assert_eq!(checked, registered);
         }
     }
 }

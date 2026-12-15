@@ -116,25 +116,19 @@ pub(crate) unsafe fn mi_track_align(p: *mut c_void, _alignedp: *mut c_void, offs
 /// usable size is at least `reqsize`.
 #[inline]
 pub(crate) unsafe fn mi_track_malloc(p: *mut c_void, reqsize: usize, zero: bool) {
-    if p.is_null() {
+    if p.is_null() || (!cfg!(debug_assertions) && !MI_TRACK_ENABLED) {
         return;
     }
+    let usable = unsafe { crate::allocator::free::mi_usable_size(p.cast_const()) };
     if crate::types::MI_PADDING {
-        let usable = unsafe { crate::allocator::free::mi_usable_size(p.cast_const()) };
         crate::internal::mi_assert_internal!(
             usable == reqsize
                 || (reqsize == 0 && usable >= crate::types::RequestedSize::MIN_ZERO_SIZE)
         );
-        if MI_TRACK_ENABLED {
-            unsafe { mi_track_malloc_size(p, reqsize, usable, zero) };
-        }
-    } else if MI_TRACK_ENABLED {
-        let usable = unsafe { crate::allocator::free::mi_usable_size(p.cast_const()) };
-        crate::internal::mi_assert_internal!(usable >= reqsize);
-        unsafe { mi_track_malloc_size(p, reqsize, usable, zero) };
     } else {
-        crate::internal::mi_assert_internal!(
-            unsafe { crate::allocator::free::mi_usable_size(p.cast_const()) } >= reqsize
-        );
+        crate::internal::mi_assert_internal!(usable >= reqsize);
+    }
+    if MI_TRACK_ENABLED {
+        unsafe { mi_track_malloc_size(p, reqsize, usable, zero) };
     }
 }

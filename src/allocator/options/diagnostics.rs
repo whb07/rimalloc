@@ -120,16 +120,20 @@ impl Drop for RecurseGuard {
     }
 }
 
+fn fputs_inner(prefix: Option<&str>, message: &str) {
+    if let Some(prefix) = prefix {
+        out(prefix.as_bytes());
+    }
+    out(message.as_bytes());
+}
+
 /// Writes `prefix`, if any, and `message` as one diagnostic message.
 #[inline(never)]
 pub(crate) fn _mi_fputs(prefix: Option<&str>, message: &str) {
     let Some(_guard) = RecurseGuard::try_enter() else {
         return;
     };
-    if let Some(prefix) = prefix {
-        out(prefix.as_bytes());
-    }
-    out(message.as_bytes());
+    fputs_inner(prefix, message);
 }
 
 fn fprintf(args: fmt::Arguments<'_>) {
@@ -138,13 +142,11 @@ fn fprintf(args: fmt::Arguments<'_>) {
 }
 
 fn vfprintf(prefix: &str, args: fmt::Arguments<'_>) {
-    let text = {
-        let Some(_guard) = RecurseGuard::try_enter() else {
-            return;
-        };
-        StackStr::<1024>::format(args)
+    let Some(_guard) = RecurseGuard::try_enter() else {
+        return;
     };
-    _mi_fputs(Some(prefix), text.as_str());
+    let text = StackStr::<1024>::format(args);
+    fputs_inner(Some(prefix), text.as_str());
 }
 
 /// Calls `f` with `prefix`, extended by the thread id when not on the main thread.
@@ -211,7 +213,7 @@ fn error_default(err: DiagnosticError) {
     }
 }
 
-pub(super) fn options_print() {
+pub(crate) fn options_print() {
     let vermajor = MI_MALLOC_VERSION / 10000;
     let verminor = (MI_MALLOC_VERSION % 10000) / 100;
     let verpatch = MI_MALLOC_VERSION % 100;

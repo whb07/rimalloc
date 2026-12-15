@@ -565,10 +565,12 @@ impl Bin {
 }
 
 /// Stats bin index (0 … MI_BIN_HUGE).
+#[cfg(any(mi_os_process, feature = "bench-diagnostics", test))]
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) struct StatsBin(u16);
 
+#[cfg(any(mi_os_process, feature = "bench-diagnostics", test))]
 impl StatsBin {
     #[cfg(any(test, feature = "bench-diagnostics"))]
     #[inline(always)]
@@ -581,6 +583,7 @@ impl StatsBin {
     }
     /// # Safety
     /// `index` must be less than or equal to `MI_BIN_HUGE`.
+    #[cfg(any(mi_os_process, test))]
     #[inline(always)]
     pub(crate) const unsafe fn new_unchecked(index: u16) -> Self {
         Self(index)

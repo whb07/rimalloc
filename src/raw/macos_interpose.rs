@@ -7,9 +7,8 @@
 
 use core::ffi::{c_int, c_void};
 
-#[unsafe(no_mangle)]
-pub extern "C" fn __rimalloc_macos_malloc(size: usize) -> *mut c_void {
-    let p = crate::allocator::alloc::mi_malloc(size);
+#[inline(always)]
+fn finish_alloc(p: *mut c_void) -> *mut c_void {
     if p.is_null() {
         crate::pal::set_errno(crate::pal::ENOMEM);
     }
@@ -17,23 +16,20 @@ pub extern "C" fn __rimalloc_macos_malloc(size: usize) -> *mut c_void {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn __rimalloc_macos_malloc(size: usize) -> *mut c_void {
+    finish_alloc(crate::allocator::alloc::mi_malloc(size))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_zalloc(size: usize) -> *mut c_void {
-    let p = crate::allocator::alloc::mi_zalloc(size);
-    if p.is_null() {
-        crate::pal::set_errno(crate::pal::ENOMEM);
-    }
-    p
+    finish_alloc(crate::allocator::alloc::mi_zalloc(size))
 }
 
 /// # Safety
 /// `p` may be null or a live allocation owned by this allocator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_realloc(p: *mut c_void, size: usize) -> *mut c_void {
-    let newp = unsafe { crate::allocator::alloc::mi_realloc(p, size) };
-    if newp.is_null() {
-        crate::pal::set_errno(crate::pal::ENOMEM);
-    }
-    newp
+    finish_alloc(unsafe { crate::allocator::alloc::mi_realloc(p, size) })
 }
 
 /// Frees `p` and returns true when this allocator owns it; returns false and

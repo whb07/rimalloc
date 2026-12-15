@@ -132,24 +132,6 @@ pub(crate) unsafe fn mi_page_queue_of(page: *const Page) -> *mut PageQueue {
 /// last links and nonzero count, every linked page and adjacent link, the heap's direct cache and
 /// nonzero page count, and the page's owner, class, flag, and link metadata must remain live,
 /// initialized, and internally consistent.
-///
-/// The caller must exclusively own local queue-link, queue-count, direct-cache, page-count, and
-/// page-flag mutation throughout the removal; protocol atomic remote-free publication is
-/// permitted. Allocator diagnostics must remain valid, must not unwind, and must not incompatibly
-/// reenter page, queue, or heap mutation. On return the page is detached with both links and its
-/// full-queue flag cleared, both counts are decremented, and the direct cache reflects a changed
-/// queue front where applicable.
-pub(crate) unsafe fn mi_page_queue_remove_raw(queue: *mut PageQueue, page: *mut Page) {
-    // SAFETY: the raw contract supplies one live queue and its exactly linked live page under an
-    // exclusive local removal epoch. Constructing non-owning typed views and immediately
-    // dispatching preserves that ownership and does not extend any lifetime.
-    unsafe {
-        let queue = PageQueuePtr::new_unchecked(queue);
-        let page = PagePtr::new_unchecked(page);
-        mi_page_queue_remove_typed(queue, page);
-    }
-}
-
 /// Detach one page from its owning heap queue.
 ///
 /// # Safety
@@ -203,43 +185,6 @@ pub(crate) unsafe fn mi_page_queue_remove_typed(queue: PageQueuePtr, page: PageP
 /// Link one detached page at the front of an owning heap queue.
 ///
 /// # Safety
-/// `theap` must identify a live initialized locally owned heap under current-thread ownership or
-/// exclusive initialization/reclaim access. `queue` must be a live initialized normal, huge, or
-/// full queue in that heap, and `page` must be a live initialized page owned by `theap`, detached
-/// from every queue, absent from `queue`, and block-size/classification compatible with `queue`.
-/// The queue's first/last links and count, every linked page and adjacent link, the heap's direct
-/// cache and page count, and the page's owner, class, flag, and link metadata must remain live,
-/// initialized, and internally consistent. Both counts must permit one increment.
-///
-/// The caller must exclusively own local queue-link, queue-count, direct-cache, page-count, and
-/// page-flag mutation throughout the insertion; protocol atomic remote-free publication is
-/// permitted. Allocator diagnostics must remain valid, must not unwind, and must not incompatibly
-/// reenter page, queue, or heap mutation. On return the page is linked at the queue front, its full
-/// flag matches the queue class, both counts are incremented, and the direct cache reflects the new
-/// front where applicable.
-pub(super) unsafe fn mi_page_queue_push_raw(
-    theap: *mut ThreadHeap,
-    queue: *mut PageQueue,
-    page: *mut Page,
-) {
-    // SAFETY: the raw contract supplies the live nonnull heap, queue, and detached page under one
-    // exclusive local insertion epoch. Constructing the non-owning typed views and immediately
-    // dispatching preserves that ownership and does not extend any lifetime.
-    unsafe {
-        let theap = crate::types::ThreadHeapLocal::new_unchecked(
-            crate::types::ThreadHeapPtr::new_unchecked(theap),
-        );
-        mi_page_queue_push_internal(
-            theap,
-            PageQueuePtr::new_unchecked(queue),
-            PagePtr::new_unchecked(page),
-        );
-    }
-}
-
-/// Link one detached page at the front of an owning heap queue.
-///
-/// # Safety
 /// `theap` must be the live locally exclusive owner of `queue` and `page`. `queue` must be a live
 /// initialized queue in that heap with consistent first/last links and count. `page` must be live,
 /// initialized, detached from every queue, absent from `queue`, owned by `theap`, and block-size/
@@ -249,7 +194,7 @@ pub(super) unsafe fn mi_page_queue_push_raw(
 /// mutation, and heap teardown are excluded; protocol atomic remote-free publication is permitted.
 /// Allocator diagnostics must remain valid, non-unwinding, and free of incompatible reentry.
 #[inline]
-unsafe fn mi_page_queue_push_internal(
+pub(super) unsafe fn mi_page_queue_push_internal(
     theap: crate::types::ThreadHeapLocal,
     queue: PageQueuePtr,
     page: PagePtr,
@@ -366,8 +311,9 @@ pub(super) unsafe fn mi_page_queue_push_at_end_typed(
 /// must remain live, initialized, and stable, and both counts must permit one increment. Protocol
 /// atomic remote-free publication is permitted. Diagnostics must not unwind or incompatibly
 /// reenter mutation of the participating page, queue, or heap.
+#[cfg(test)]
 #[inline]
-pub(super) unsafe fn mi_page_queue_push_typed(
+unsafe fn mi_page_queue_push_typed(
     theap: crate::types::ThreadHeapLocal,
     queue: crate::types::NormalPageQueue,
     page: crate::types::ActivePage,
@@ -661,7 +607,7 @@ mod tests {
             assert_eq!(owner.ptr().direct_page(direct_idx), first);
             assert_eq!((*theap).page_count, 4);
 
-            mi_page_queue_remove_raw(normal.as_ptr(), first.as_ptr());
+            mi_page_queue_remove_typed(normal, first);
             assert_eq!(normal.first(), Some(remaining));
             assert_eq!(normal.last(), Some(tail));
             assert_eq!(normal.count(), 2);

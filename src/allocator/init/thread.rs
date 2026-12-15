@@ -13,9 +13,7 @@ use crate::allocator::thread_heap::{
 };
 use crate::internal::atomic::AllocLock;
 use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
-use crate::types::{
-    DiagnosticError, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr,
-};
+use crate::types::{DiagnosticError, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, TldPtr};
 #[cfg(feature = "guarded")]
 use crate::types::GuardedSampler;
 use crate::types::{ThreadHeap, Tld};
@@ -63,12 +61,8 @@ pub(super) unsafe fn done(theap: *mut ThreadHeap) {
 /// valid for synchronous invocation, tolerate compatible allocator reentry,
 /// preserve the teardown topology, and must not unwind.
 unsafe fn done_typed(default_theap: ThreadHeapPtr) {
-    let theap = match unsafe { default_theap.state() } {
-        ThreadHeapState::Initialized(theap) | ThreadHeapState::Main(theap) => theap,
-        ThreadHeapState::Uninitialized | ThreadHeapState::Deleted => return,
-    };
     let current = crate::pal::thread_id();
-    let Ok(default_theap) = (unsafe { theap.try_local(current) }) else {
+    let Ok(default_theap) = (unsafe { default_theap.try_local(current) }) else {
         return;
     };
     crate::allocator::threadlocal::_mi_thread_locals_thread_done();
@@ -80,7 +74,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
         unsafe { (*heap).stats.threads.decrease(1) };
     }
 
-    if unsafe { (*tld).thread_id } != crate::pal::thread_id().get() {
+    if unsafe { (*tld).thread_id } != current.get() {
         return;
     }
 

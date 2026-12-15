@@ -14,7 +14,9 @@ use super::sys;
 use crate::internal::{MI_DEBUG, MI_SECURE};
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
-use crate::pal::contract::{CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess};
+use crate::pal::contract::{
+    CommitMode, CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess,
+};
 use crate::types::{ThreadHeap};
 
 /// Saves and restores the calling thread's `errno` on drop.
@@ -155,6 +157,14 @@ pub(crate) unsafe fn mmap_anonymous(
 pub(crate) unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOutcome, OsError> {
     unsafe { mprotect(start, size, sys::PROT_READ | sys::PROT_WRITE) }?;
     Ok(CommitOutcome { is_zero: false })
+}
+
+#[inline]
+pub(crate) const fn commit_prot(mode: CommitMode) -> c_int {
+    match mode {
+        CommitMode::Commit => sys::PROT_READ | sys::PROT_WRITE,
+        CommitMode::ReserveOnly => sys::PROT_NONE,
+    }
 }
 
 /// # Safety

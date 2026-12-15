@@ -2,7 +2,9 @@ use core::mem::size_of;
 use core::ptr;
 
 use super::*;
-use crate::types::{InitiallyCommitted, InitiallyZero, OsPageSize, Pinned, ptr_exposed_addr};
+use crate::types::{
+    InitiallyCommitted, InitiallyZero, OsMemId, OsPageSize, Pinned, ptr_exposed_addr,
+};
 
 #[cfg(all(unix, mi_os_process))]
 #[test]
@@ -132,7 +134,7 @@ fn os_commit_no_effective_range_reports_success_without_zeroing() {
 fn aligned_allocation_rejects_zero_without_inert_memid() {
     // SAFETY: zero size returns before consulting OS configuration or
     // attempting any primitive allocation.
-    let result = unsafe { mi_os_alloc_aligned_memid(0, 1, true, false) };
+    let result = unsafe { _mi_os_alloc_aligned(0, 1, true, false) };
     assert!(result.is_none());
 }
 

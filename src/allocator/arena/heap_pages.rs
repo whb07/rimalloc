@@ -44,7 +44,6 @@ unsafe fn mi_page_unguard_remaining_blocks(page: *mut Page) {
 /// published before the epoch began is collected here.
 unsafe fn mi_heap_destroy_page(page_ptr: PagePtr) {
     let page = page_ptr.as_ptr();
-    let current_theap = ptr::null_mut::<ThreadHeap>();
     // SAFETY: the destroy epoch keeps this page's initialized owner state stable for
     // classification before any queue/list mutation.
     let is_abandoned = unsafe { mi_page_is_abandoned(page) };
@@ -106,9 +105,7 @@ unsafe fn mi_heap_destroy_page(page_ptr: PagePtr) {
         Page::set_used_count(page, crate::types::UsedBlockCount::new(0));
         let abandoned = crate::types::AbandonedPage::new_unchecked(owned.page());
         let all_free = crate::types::AllFreePage::from_abandoned_unchecked(abandoned);
-        let current_theap = crate::types::ThreadHeapPtr::new(current_theap)
-            .map(|ptr| crate::types::ThreadHeapLocal::new_unchecked(ptr));
-        let destroyed = _mi_arenas_page_free_internal(all_free, current_theap);
+        let destroyed = _mi_arenas_page_free_internal(all_free, None);
         let _ = destroyed.page();
     }
 }
@@ -119,7 +116,8 @@ unsafe fn mi_heap_destroy_page(page_ptr: PagePtr) {
 /// `heap` must be live in its exclusive destroy epoch (see [`mi_heap_destroy_page`]), with all of
 /// its thread heaps already freed and its arena-page tables, OS-abandoned list, and page backing
 /// live for this synchronous traversal.
-unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
+#[inline(never)]
+pub(crate) unsafe fn _mi_heap_destroy_pages(heap: &OwnedHeap) {
     let heap_ptr = heap.ptr();
     let heap = heap_ptr.as_ptr();
     for arena in unsafe { ArenaRingIter::for_heap(heap_ptr, 0) } {
@@ -175,21 +173,6 @@ unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
             });
         }
     }
-}
-
-#[inline(never)]
-pub(crate) unsafe fn _mi_heap_destroy_pages(heap_from: *mut HeapMeta) {
-    if _mi_is_heap_main(heap_from) {
-        return;
-    }
-    let Some(heap_from) = HeapPtr::new(heap_from) else {
-        crate::internal::mi_assert_internal!(false);
-        return;
-    };
-    let Some(heap_from) = (unsafe { OwnedHeap::new(heap_from) }) else {
-        return;
-    };
-    unsafe { mi_heap_destroy_pages(heap_from) };
 }
 
 /// Checks whether `target_page` belongs to `heap` without ever dereferencing

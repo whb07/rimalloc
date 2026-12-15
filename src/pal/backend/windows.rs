@@ -155,10 +155,9 @@ impl contract::Memory for Os {
         let _preserve = PreserveLastError::enter();
         let raw = addr.as_ptr().cast::<c_void>();
         // SAFETY: `addr` is, or lies just inside, a region `alloc` reserved.
-        if win32_ok(unsafe { sys::VirtualFree(raw, 0, sys::MEM_RELEASE) }).is_ok() {
+        let Err(err) = win32_ok(unsafe { sys::VirtualFree(raw, 0, sys::MEM_RELEASE) }) else {
             return Ok(());
-        }
-        let err = last_error();
+        };
         if err.code() == sys::ERROR_INVALID_ADDRESS as c_int {
             // The OS layer's aligned fallback can hand back a pointer just
             // inside the reserved region; release the region from its base.

@@ -71,13 +71,6 @@ pub(super) unsafe fn mi_abandoned_page_unown(
             // SAFETY: after owned collection, the caller stabilizes used/free
             // accounting sufficiently to test the complete all-free state.
             if unsafe { mi_page_all_free(page) } {
-                // SAFETY: current_theap_raw is the same live current-thread
-                // local heap consumed for the checks above and remains valid.
-                let current_theap = unsafe {
-                    crate::types::ThreadHeapLocal::new_unchecked(
-                        crate::types::ThreadHeapPtr::new_unchecked(current_theap_raw),
-                    )
-                };
                 // SAFETY: the page is all-free with active claimed ownership;
                 // competing mutation is excluded and current_theap owns stats.
                 unsafe { _mi_arenas_page_unabandon_internal(&owned_page, Some(current_theap)) };
@@ -294,16 +287,9 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         // arena range/table membership live for the publication snapshot.
         let Some(membership) = (unsafe { PageArenaMembership::from_page(page_ptr) }) else {
             crate::internal::mi_assert_internal!(false);
-            // SAFETY: invalid membership is outside the function contract, but the claimed page and
-            // current thread heap remain live; release the claim rather than leaking ownership in a
-            // non-asserting build.
-            let current_theap = unsafe {
-                crate::types::ThreadHeapLocal::new_unchecked(
-                    crate::types::ThreadHeapPtr::new_unchecked(current_theap_raw),
-                )
-            };
-            // SAFETY: the same active claim and live thread heap described above remain valid for
-            // the synchronous claim release or terminal all-free cleanup.
+            // SAFETY: invalid membership is outside the function contract, but
+            // the claimed page and current thread heap remain live; release the
+            // claim rather than leaking ownership in a non-asserting build.
             return unsafe { mi_abandoned_page_unown(page, current_theap) };
         };
         let arena = membership.arena().as_ptr();
@@ -353,27 +339,15 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
             HeapMeta::abandoned_count_cell(heap, bin)
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
-        // SAFETY: current_theap is the live current-thread stats owner and this
-        // transition has exclusive non-atomic access to its counter.
-        unsafe { (*current_theap_raw).stats.pages_abandoned.increase(1) };
-    } else {
-        if !is_arena {
-            // SAFETY: `heap` owns this live detached non-arena page; tracking
-            // every OS-backed abandoned page guarantees `Heap::drop` and
-            // `Heap::owns` never miss or leak OS pages.
-            unsafe { os_abandoned::push_front(HeapPtr::new_unchecked(heap), page_ptr) };
-        }
-        // SAFETY: current_theap remains the live current-thread stats owner and
-        // exclusively updates its local abandoned-page count.
-        unsafe { (*current_theap_raw).stats.pages_abandoned.increase(1) };
+    } else if !is_arena {
+        // SAFETY: `heap` owns this live detached non-arena page; tracking
+        // every OS-backed abandoned page guarantees `Heap::drop` and
+        // `Heap::owns` never miss or leak OS pages.
+        unsafe { os_abandoned::push_front(HeapPtr::new_unchecked(heap), page_ptr) };
     }
-    // SAFETY: current_theap_raw is the same live current-thread local heap
-    // consumed at entry and remains valid through synchronous publication.
-    let current_theap = unsafe {
-        crate::types::ThreadHeapLocal::new_unchecked(crate::types::ThreadHeapPtr::new_unchecked(
-            current_theap_raw,
-        ))
-    };
+    // SAFETY: current_theap is the live current-thread stats owner and this
+    // transition has exclusive non-atomic access to its counter.
+    unsafe { (*current_theap_raw).stats.pages_abandoned.increase(1) };
     // SAFETY: active claimed page ownership is carried through all bitmap,
     // list, and stats publication; competing mutation is excluded and
     // current_theap remains live for release.

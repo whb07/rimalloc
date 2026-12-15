@@ -88,14 +88,18 @@ pub struct PageQueue {
 }
 
 impl PageQueue {
+    pub(crate) const HUGE_BLOCK_SIZE: usize = MI_LARGE_MAX_OBJ_SIZE + core::mem::size_of::<usize>();
+    pub(crate) const FULL_BLOCK_SIZE: usize =
+        MI_LARGE_MAX_OBJ_SIZE + (2 * core::mem::size_of::<usize>());
+
     #[inline(always)]
     pub(crate) const fn is_huge(&self) -> bool {
-        self.block_size == MI_LARGE_MAX_OBJ_SIZE + core::mem::size_of::<usize>()
+        self.block_size == Self::HUGE_BLOCK_SIZE
     }
 
     #[inline(always)]
     pub(crate) const fn is_full(&self) -> bool {
-        self.block_size == MI_LARGE_MAX_OBJ_SIZE + (2 * core::mem::size_of::<usize>())
+        self.block_size == Self::FULL_BLOCK_SIZE
     }
 
     #[inline(always)]
@@ -322,15 +326,70 @@ impl Page {
     }
 
     /// # Safety
-    /// `this` must point to live page metadata with readable `used`, `capacity`, and `reserved`.
+    /// `this` must point to live page metadata with readable `capacity` (and
+    /// `used`/`reserved` when internal assertions are enabled).
     #[inline(always)]
     pub(crate) unsafe fn capacity_count(this: *const Self) -> super::PageCapacity {
-        let used = unsafe { core::ptr::read(core::ptr::addr_of!((*this).used)) };
         let capacity = unsafe { core::ptr::read(core::ptr::addr_of!((*this).capacity)) };
-        let reserved = unsafe { core::ptr::read(core::ptr::addr_of!((*this).reserved)) };
-        crate::internal::mi_assert_internal!(used <= capacity && capacity <= reserved);
+        crate::internal::mi_assert_internal!(unsafe {
+            Self::used_count(this).get() <= capacity
+                && capacity <= Self::reserved_count(this).get()
+        });
         // SAFETY: page metadata maintains `used <= capacity <= reserved`.
         unsafe { super::PageCapacity::new_unchecked(capacity) }
+    }
+
+    /// # Safety
+    /// When keys are enabled, `this` must point to live page metadata whose
+    /// initialized `keys` field is stable and readable.
+    #[inline(always)]
+    pub(crate) unsafe fn keys(this: *const Self) -> super::PageKeys {
+        #[cfg(any(
+            feature = "secure",
+            debug_assertions,
+            feature = "track-valgrind",
+            feature = "track-asan"
+        ))]
+        {
+            super::PageKeys::from_raw(unsafe { core::ptr::read(core::ptr::addr_of!((*this).keys)) })
+        }
+
+        #[cfg(not(any(
+            feature = "secure",
+            debug_assertions,
+            feature = "track-valgrind",
+            feature = "track-asan"
+        )))]
+        {
+            let _ = this;
+            super::PageKeys::from_raw([0, 0])
+        }
+    }
+
+    /// # Safety
+    /// When keys are enabled, `this` must point to live writable page backing
+    /// with exclusive access to `keys`.
+    #[inline(always)]
+    pub(crate) unsafe fn set_keys(this: *mut Self, keys: super::PageKeys) {
+        #[cfg(any(
+            feature = "secure",
+            debug_assertions,
+            feature = "track-valgrind",
+            feature = "track-asan"
+        ))]
+        {
+            unsafe { core::ptr::write(core::ptr::addr_of_mut!((*this).keys), *keys.as_raw()) };
+        }
+
+        #[cfg(not(any(
+            feature = "secure",
+            debug_assertions,
+            feature = "track-valgrind",
+            feature = "track-asan"
+        )))]
+        {
+            let _ = (this, keys);
+        }
     }
 
     /// # Safety

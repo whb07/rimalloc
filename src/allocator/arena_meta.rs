@@ -200,20 +200,23 @@ pub(crate) unsafe fn _mi_meta_zalloc(size: usize) -> Option<OsAllocation> {
         crate::internal::mi_assert_internal!(block_count > 0 && block_count < BCHUNK_BITS);
         let meta_block_count = meta_block_count(block_count);
 
+        let try_alloc_from_meta_page = |mpage: *mut MetaPage| -> Option<OsAllocation> {
+            let block_idx = BinnedBitmap::from_raw(ptr::addr_of!((*mpage).blocks_free))
+                .try_find_and_clear(0, block_count)?;
+            let block_index = meta_block_index(block_idx);
+            let ptr = core::ptr::NonNull::new(mi_meta_block_start(mpage, block_index))?;
+            Some(OsAllocation {
+                ptr,
+                memid: mi_meta_memid(mpage, block_index, meta_block_count),
+            })
+        };
+
         loop {
             let mpage0 = mi_meta_page_list_head();
             let mut mpage = mpage0;
             while !mpage.is_null() {
-                if let Some(block_idx) =
-                    BinnedBitmap::from_raw(ptr::addr_of!((*mpage).blocks_free))
-                        .try_find_and_clear(0, block_count)
-                {
-                    let block_index = meta_block_index(block_idx);
-                    let ptr = core::ptr::NonNull::new(mi_meta_block_start(mpage, block_index))?;
-                    return Some(OsAllocation {
-                        ptr,
-                        memid: mi_meta_memid(mpage, block_index, meta_block_count),
-                    });
+                if let Some(alloc) = try_alloc_from_meta_page(mpage) {
+                    return Some(alloc);
                 }
                 mpage = mi_meta_page_next(mpage);
             }
@@ -224,16 +227,9 @@ pub(crate) unsafe fn _mi_meta_zalloc(size: usize) -> Option<OsAllocation> {
 
             mpage = mi_meta_page_zalloc();
             if !mpage.is_null()
-                && let Some(block_idx) =
-                    BinnedBitmap::from_raw(ptr::addr_of!((*mpage).blocks_free))
-                        .try_find_and_clear(0, block_count)
+                && let Some(alloc) = try_alloc_from_meta_page(mpage)
             {
-                let block_index = meta_block_index(block_idx);
-                let ptr = core::ptr::NonNull::new(mi_meta_block_start(mpage, block_index))?;
-                return Some(OsAllocation {
-                    ptr,
-                    memid: mi_meta_memid(mpage, block_index, meta_block_count),
-                });
+                return Some(alloc);
             }
 
             return _mi_os_zalloc(size);

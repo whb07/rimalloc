@@ -13,7 +13,6 @@ use crate::allocator::tracking::{
 use crate::internal::{_mi_align_up, MI_SECURE};
 use crate::types::{
     Block, MI_PAGE_MIN_COMMIT_SIZE, MI_STAT, Page, PageBlockLayout, PageBlockRange, PagePtr,
-    ThreadHeap,
 };
 
 use super::{
@@ -187,31 +186,7 @@ unsafe fn mi_page_free_list_extend_typed(
 /// balanced access to newly linked blocks followed by final undefined/no-access restoration over
 /// the complete reserved [`PageBlockLayout::area`].
 #[inline(never)]
-pub(super) unsafe fn mi_page_extend_free(theap: *mut ThreadHeap, page: *mut Page) -> bool {
-    // SAFETY: the caller supplies the matching live current-thread heap/page pair, exclusive local
-    // extension ownership, stable backing/keys, valid commit callbacks, and balanced tracking.
-    unsafe {
-        let theap = crate::types::ThreadHeapLocal::new_unchecked(
-            crate::types::ThreadHeapPtr::new_unchecked(theap),
-        );
-        mi_page_extend_free_typed(theap, PagePtr::new_unchecked(page))
-    }
-}
-
-#[inline]
-/// # Safety
-/// `theap` must remain the live current-thread owner of `page_ptr`. The page must be initialized
-/// with stable block geometry, encoded-list keys, backing, and
-/// `used <= capacity <= reserved`. The caller must exclusively own its local free-list, capacity,
-/// commitment, heap statistics, and, when selected, secure-builder heap random-state mutation;
-/// protocol atomic remote-free publication is permitted. The not-yet-capacity block interval must
-/// be writable if already committed or suitable for the page-covering OS commit operation. OS
-/// configuration and current-subprocess commit accounting must be initialized and remain stable
-/// and live through extension. Any primitive commit callback and opaque argument must remain valid
-/// for synchronous invocation, must not incompatibly reenter this heap's local extension state,
-/// and must not unwind. Tracking must permit link initialization in the new range followed by
-/// undefined/no-access restoration over the complete reserved [`PageBlockLayout::area`].
-unsafe fn mi_page_extend_free_typed(
+pub(super) unsafe fn mi_page_extend_free(
     theap: crate::types::ThreadHeapLocal,
     page_ptr: PagePtr,
 ) -> bool {

@@ -154,7 +154,6 @@ PLATFORM_LAYER = ("src/pal/",)
 TIER_C = {
     "src/raw/bootstrap.rs",
     "src/raw/cxx.rs",
-    "src/raw/fast_override.rs",
     "src/raw/libc_unix.rs",
     "src/raw/macos_interpose.rs",
     "src/raw/msvc.rs",

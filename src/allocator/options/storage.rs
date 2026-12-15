@@ -443,41 +443,43 @@ pub(super) fn option_get_fast(option: OptionId) -> i64 {
     option_value_load(option)
 }
 
-pub(super) fn option_get(option: OptionId) -> i64 {
+pub(crate) fn option_get(option: OptionId) -> i64 {
     if option_init_load(option) == OptionInit::Uninit {
         // Parse environment variables outside the lock before publishing
         // `Defaulted`/`Initialized`, so concurrent readers never observe an
         // in-flight default and an explicit `option_set` is never clobbered.
         let parsed = parse_option_from_env(option_spec(option));
-        let won = {
-            let _lock = OPTIONS_LOCK.lock();
-            if option_init_load(option) != OptionInit::Uninit {
-                false
-            } else {
-                match parsed.parsed {
-                    ParsedOptionValue::Initialized(value) => {
-                        set_option_locked(option, value, false)
+        if !matches!(parsed.parsed, ParsedOptionValue::Uninit) {
+            let won = {
+                let _lock = OPTIONS_LOCK.lock();
+                if option_init_load(option) != OptionInit::Uninit {
+                    false
+                } else {
+                    match parsed.parsed {
+                        ParsedOptionValue::Initialized(value) => {
+                            set_option_locked(option, value, false)
+                        }
+                        ParsedOptionValue::Defaulted => {
+                            option_init_store(option, OptionInit::Defaulted);
+                        }
+                        ParsedOptionValue::Uninit => unreachable!(),
                     }
-                    ParsedOptionValue::Defaulted => {
-                        option_init_store(option, OptionInit::Defaulted);
-                    }
-                    ParsedOptionValue::Uninit => {}
+                    true
                 }
-                true
-            }
-        };
+            };
 
-        if won && let Some(warning) = parsed.warning {
-            match warning {
-                OptionEnvWarning::Deprecated(legacy, name) => {
-                    _mi_warning_message_fmt(format_args!(
-                        "environment option \"mimalloc_{legacy}\" is deprecated -- use \"mimalloc_{name}\" instead.\n"
-                    ));
-                }
-                OptionEnvWarning::Invalid(name) => {
-                    _mi_warning_message_fmt(format_args!(
-                        "environment option mimalloc_{name} has an invalid value.\n"
-                    ));
+            if won && let Some(warning) = parsed.warning {
+                match warning {
+                    OptionEnvWarning::Deprecated(legacy, name) => {
+                        _mi_warning_message_fmt(format_args!(
+                            "environment option \"mimalloc_{legacy}\" is deprecated -- use \"mimalloc_{name}\" instead.\n"
+                        ));
+                    }
+                    OptionEnvWarning::Invalid(name) => {
+                        _mi_warning_message_fmt(format_args!(
+                            "environment option mimalloc_{name} has an invalid value.\n"
+                        ));
+                    }
                 }
             }
         }
@@ -486,11 +488,11 @@ pub(super) fn option_get(option: OptionId) -> i64 {
     option_value_load(option)
 }
 
-pub(super) fn option_get_clamp(option: OptionId, min: i64, max: i64) -> i64 {
+pub(crate) fn option_get_clamp(option: OptionId, min: i64, max: i64) -> i64 {
     option_get(option).clamp(min, max)
 }
 
-pub(super) fn option_get_size(option: OptionId) -> usize {
+pub(crate) fn option_get_size(option: OptionId) -> usize {
     let x = option_get(option);
     let mut size = if x < 0 { 0 } else { x as usize };
     if option_spec(option).uses_kib() {
@@ -502,28 +504,28 @@ pub(super) fn option_get_size(option: OptionId) -> usize {
     size
 }
 
-pub(super) fn option_set(option: OptionId, value: i64) {
+pub(crate) fn option_set(option: OptionId, value: i64) {
     let _lock = OPTIONS_LOCK.lock();
     set_option_locked(option, value, true);
 }
 
 #[inline]
-pub(super) fn option_is_enabled(option: OptionId) -> bool {
+pub(crate) fn option_is_enabled(option: OptionId) -> bool {
     option_get(option) != 0
 }
 
 #[inline]
-pub(super) fn option_set_enabled(option: OptionId, enable: bool) {
+pub(crate) fn option_set_enabled(option: OptionId, enable: bool) {
     option_set(option, i64::from(enable));
 }
 
 #[inline]
-pub(super) fn option_enable(option: OptionId) {
+pub(crate) fn option_enable(option: OptionId) {
     option_set_enabled(option, true);
 }
 
 #[inline]
-pub(super) fn option_disable(option: OptionId) {
+pub(crate) fn option_disable(option: OptionId) {
     option_set_enabled(option, false);
 }
 

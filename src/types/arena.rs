@@ -1,7 +1,5 @@
 //! DT-11: Arena and slice domain types.
 
-use core::num::NonZeroU32;
-
 use super::memid::MemId;
 use super::ptr::ArenaPtr;
 use super::scalar::SliceCount;
@@ -42,11 +40,6 @@ impl ArenaAllocation {
     pub(crate) fn memid(self) -> MemId {
         self.memid
     }
-
-    #[inline(always)]
-    pub(crate) fn into_memid(self) -> MemId {
-        self.memid
-    }
 }
 
 /// Error when creating an arena slice range.
@@ -69,10 +62,9 @@ impl SliceRange {
         arena_slices: SliceCount,
     ) -> Result<Self, SliceError> {
         let start_u32: u32 = start.try_into().map_err(|_| SliceError::Overflow)?;
-        let count_u32: u32 = count.try_into().map_err(|_| SliceError::Overflow)?;
-        let nz_count = NonZeroU32::new(count_u32).ok_or(SliceError::Overflow)?;
+        let count = SliceCount::from_usize(count).ok_or(SliceError::Overflow)?;
         let end = start_u32
-            .checked_add(count_u32)
+            .checked_add(count.get())
             .ok_or(SliceError::Overflow)?;
         if end > arena_slices.get() {
             return Err(SliceError::OutOfBounds);
@@ -80,7 +72,7 @@ impl SliceRange {
 
         Ok(Self {
             start: start_u32,
-            count: unsafe { SliceCount::new_unchecked(nz_count.get()) },
+            count,
         })
     }
 
@@ -88,10 +80,11 @@ impl SliceRange {
         if offset >= self.count_usize() {
             return Err(SliceError::OutOfBounds);
         }
-        let start = self.checked_add_offset(offset)?;
 
         Ok(Self {
-            start: start as u32,
+            // `SliceRange` invariants guarantee `start + count <= u32::MAX`,
+            // and `offset < count`.
+            start: self.start + offset as u32,
             count: unsafe { SliceCount::new_unchecked(1) },
         })
     }
@@ -106,19 +99,16 @@ impl SliceRange {
     }
 
     #[inline(always)]
-    pub(crate) fn count_usize(self) -> usize {
+    pub(crate) const fn count_usize(self) -> usize {
         self.count.get() as usize
     }
 
     #[inline(always)]
-    pub(crate) fn end_usize(self) -> usize {
-        self.checked_add_offset(self.count_usize())
-            .unwrap_or_else(|_| {
-                crate::internal::mi_assert_internal!(false);
-                0
-            })
+    pub(crate) const fn end_usize(self) -> usize {
+        self.start_usize() + self.count_usize()
     }
 
+    #[cfg(test)]
     pub(crate) fn checked_add_offset(self, offset: usize) -> Result<usize, SliceError> {
         let index = self
             .start_usize()

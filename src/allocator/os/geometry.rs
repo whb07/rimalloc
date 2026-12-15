@@ -15,12 +15,7 @@ impl OsAlignment {
     #[inline]
     pub(super) fn normalized(requested: usize, page_size: OsPageSize) -> Option<Self> {
         let page_size = page_size.get();
-        let remainder = requested % page_size;
-        let normalized = if remainder == 0 {
-            requested
-        } else {
-            requested.checked_add(page_size - remainder)?
-        };
+        let normalized = requested.checked_next_multiple_of(page_size)?;
         if normalized < page_size || !normalized.is_power_of_two() {
             return None;
         }
@@ -78,12 +73,7 @@ impl OsPageRange {
         let end = address.checked_add(size.get())?;
         let alignment = page_size.get();
         let aligned_start = address - (address % alignment);
-        let remainder = end % alignment;
-        let aligned_end = if remainder == 0 {
-            end
-        } else {
-            end.checked_add(alignment - remainder)?
-        };
+        let aligned_end = end.checked_next_multiple_of(alignment)?;
         Self::from_bounds(start, aligned_start, aligned_end)
     }
 
@@ -100,12 +90,7 @@ impl OsPageRange {
         let address = ptr_exposed_addr(addr);
         let end = address.checked_add(size.get())?;
         let alignment = page_size.get();
-        let remainder = address % alignment;
-        let aligned_start = if remainder == 0 {
-            address
-        } else {
-            address.checked_add(alignment - remainder)?
-        };
+        let aligned_start = address.checked_next_multiple_of(alignment)?;
         let aligned_end = end - (end % alignment);
         Self::from_bounds(start, aligned_start, aligned_end)
     }

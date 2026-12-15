@@ -48,7 +48,6 @@ pub(crate) struct Tls;
 impl contract::Tls for Tls {
     const INIT_AS_NULL: bool = false;
 
-    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn get<const SLOT: usize>() -> *mut c_void {
         const {
@@ -56,8 +55,10 @@ impl contract::Tls for Tls {
         }
         let value: *mut c_void;
         // SAFETY: the linker resolves the block's offset from the thread
-        // pointer, FS is the thread pointer, and `SLOT` is within the block.
+        // pointer, the architecture's thread pointer register addresses the
+        // calling thread's TLS block, and `SLOT` is within the block.
         unsafe {
+            #[cfg(target_arch = "x86_64")]
             asm!(
                 "mov {offset}, qword ptr [rip + __rimalloc_tls_v1@GOTTPOFF]",
                 "mov {value}, qword ptr fs:[{offset} + {slot}]",
@@ -66,58 +67,7 @@ impl contract::Tls for Tls {
                 slot = const SLOT * 8,
                 options(nostack, preserves_flags, readonly),
             );
-        }
-        value
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    fn set<const SLOT: usize>(value: *mut c_void) {
-        const {
-            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
-        }
-        // SAFETY: as in `get`; the block belongs to the calling thread.
-        unsafe {
-            asm!(
-                "mov {offset}, qword ptr [rip + __rimalloc_tls_v1@GOTTPOFF]",
-                "mov qword ptr fs:[{offset} + {slot}], {value}",
-                offset = out(reg) _,
-                value = in(reg) value,
-                slot = const SLOT * 8,
-                options(nostack, preserves_flags),
-            );
-        }
-    }
-
-    /// The thread pointer: the x86-64 psABI stores the thread control block's
-    /// own address at `fs:0` on every C library.
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    fn thread_id() -> ThreadId {
-        let tid: usize;
-        // SAFETY: `fs:0` is readable on every thread and holds the aligned,
-        // non-null thread control block address.
-        unsafe {
-            asm!(
-                "mov {tid}, qword ptr fs:[0]",
-                tid = out(reg) tid,
-                options(nostack, preserves_flags, readonly),
-            );
-            ThreadId::new_unchecked(tid)
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline(always)]
-    fn get<const SLOT: usize>() -> *mut c_void {
-        const {
-            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
-        }
-        let value: *mut c_void;
-        // SAFETY: the linker resolves the block's offset from the thread
-        // pointer, TPIDR_EL0 is the thread pointer, and `SLOT` is within the
-        // block.
-        unsafe {
+            #[cfg(target_arch = "aarch64")]
             asm!(
                 "adrp {offset}, :gottprel:__rimalloc_tls_v1",
                 "ldr {offset}, [{offset}, :gottprel_lo12:__rimalloc_tls_v1]",
@@ -130,60 +80,7 @@ impl contract::Tls for Tls {
                 slot = const SLOT * 8,
                 options(nostack, preserves_flags, readonly),
             );
-        }
-        value
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[inline(always)]
-    fn set<const SLOT: usize>(value: *mut c_void) {
-        const {
-            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
-        }
-        // SAFETY: as in `get`; the block belongs to the calling thread.
-        unsafe {
-            asm!(
-                "adrp {offset}, :gottprel:__rimalloc_tls_v1",
-                "ldr {offset}, [{offset}, :gottprel_lo12:__rimalloc_tls_v1]",
-                "mrs {tp}, tpidr_el0",
-                "add {tp}, {tp}, {offset}",
-                "str {value}, [{tp}, #{slot}]",
-                offset = out(reg) _,
-                tp = out(reg) _,
-                value = in(reg) value,
-                slot = const SLOT * 8,
-                options(nostack, preserves_flags),
-            );
-        }
-    }
-
-    /// The thread pointer.
-    #[cfg(target_arch = "aarch64")]
-    #[inline(always)]
-    fn thread_id() -> ThreadId {
-        let tid: usize;
-        // SAFETY: reading the thread pointer register has no preconditions and
-        // yields the aligned, non-null thread control block address.
-        unsafe {
-            asm!(
-                "mrs {tid}, tpidr_el0",
-                tid = out(reg) tid,
-                options(nomem, nostack, preserves_flags),
-            );
-            ThreadId::new_unchecked(tid)
-        }
-    }
-
-    #[cfg(target_arch = "riscv64")]
-    #[inline(always)]
-    fn get<const SLOT: usize>() -> *mut c_void {
-        const {
-            assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
-        }
-        let value: *mut c_void;
-        // SAFETY: the linker resolves the block's offset from the thread
-        // pointer, `tp` is the thread pointer, and `SLOT` is within the block.
-        unsafe {
+            #[cfg(target_arch = "riscv64")]
             asm!(
                 "la.tls.ie {offset}, __rimalloc_tls_v1",
                 "add {offset}, {offset}, tp",
@@ -197,7 +94,6 @@ impl contract::Tls for Tls {
         value
     }
 
-    #[cfg(target_arch = "riscv64")]
     #[inline(always)]
     fn set<const SLOT: usize>(value: *mut c_void) {
         const {
@@ -205,6 +101,29 @@ impl contract::Tls for Tls {
         }
         // SAFETY: as in `get`; the block belongs to the calling thread.
         unsafe {
+            #[cfg(target_arch = "x86_64")]
+            asm!(
+                "mov {offset}, qword ptr [rip + __rimalloc_tls_v1@GOTTPOFF]",
+                "mov qword ptr fs:[{offset} + {slot}], {value}",
+                offset = out(reg) _,
+                value = in(reg) value,
+                slot = const SLOT * 8,
+                options(nostack, preserves_flags),
+            );
+            #[cfg(target_arch = "aarch64")]
+            asm!(
+                "adrp {offset}, :gottprel:__rimalloc_tls_v1",
+                "ldr {offset}, [{offset}, :gottprel_lo12:__rimalloc_tls_v1]",
+                "mrs {tp}, tpidr_el0",
+                "add {tp}, {tp}, {offset}",
+                "str {value}, [{tp}, #{slot}]",
+                offset = out(reg) _,
+                tp = out(reg) _,
+                value = in(reg) value,
+                slot = const SLOT * 8,
+                options(nostack, preserves_flags),
+            );
+            #[cfg(target_arch = "riscv64")]
             asm!(
                 "la.tls.ie {offset}, __rimalloc_tls_v1",
                 "add {offset}, {offset}, tp",
@@ -217,14 +136,26 @@ impl contract::Tls for Tls {
         }
     }
 
-    /// The thread pointer.
-    #[cfg(target_arch = "riscv64")]
+    /// The thread pointer (on x86-64 psABI, the TCB's own address at `fs:0`).
     #[inline(always)]
     fn thread_id() -> ThreadId {
         let tid: usize;
-        // SAFETY: reading the thread pointer register has no preconditions and
-        // yields the aligned, non-null thread control block address.
+        // SAFETY: reading the thread pointer yields the aligned, non-null
+        // thread control block address for the calling thread.
         unsafe {
+            #[cfg(target_arch = "x86_64")]
+            asm!(
+                "mov {tid}, qword ptr fs:[0]",
+                tid = out(reg) tid,
+                options(nostack, preserves_flags, readonly),
+            );
+            #[cfg(target_arch = "aarch64")]
+            asm!(
+                "mrs {tid}, tpidr_el0",
+                tid = out(reg) tid,
+                options(nomem, nostack, preserves_flags),
+            );
+            #[cfg(target_arch = "riscv64")]
             asm!(
                 "mv {tid}, tp",
                 tid = out(reg) tid,

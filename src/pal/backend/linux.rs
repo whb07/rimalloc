@@ -26,6 +26,7 @@ use core::ffi::{CStr, c_char, c_int, c_long, c_void};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::internal::stack_str::StackStr;
 use crate::types::MI_MIB;
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
@@ -116,67 +117,6 @@ fn detect_thp() -> bool {
     }
 }
 
-unsafe fn mmap(req: OsAllocRequest, protect_flags: c_int) -> Result<OsAlloc, OsError> {
-    let size = req.size.get();
-    let mut flags = sys::MAP_PRIVATE | sys::MAP_ANONYMOUS;
-    if req.overcommit {
-        flags |= sys::MAP_NORESERVE;
-    }
-    if req.large_pages.explicit_hugetlb {
-        let try_ok = LARGE_PAGE_TRY_OK.load(Ordering::Acquire);
-        if try_ok > 0 {
-            let _ = LARGE_PAGE_TRY_OK.compare_exchange(
-                try_ok,
-                try_ok - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        } else {
-            let lflags = (flags & !sys::MAP_NORESERVE) | sys::MAP_HUGETLB | sys::MAP_HUGE_2MB;
-            if let Ok(ptr) =
-                unsafe { posix::mmap_anonymous(req.hint, size, protect_flags, lflags, -1) }
-            {
-                return Ok(OsAlloc {
-                    ptr,
-                    is_large: true,
-                    is_zero: true,
-                });
-            }
-            LARGE_PAGE_TRY_OK.store(8, Ordering::Release);
-        }
-    }
-    let ptr = unsafe { posix::mmap_anonymous(req.hint, size, protect_flags, flags, -1) }?;
-    if req.large_pages.transparent_huge_pages && THP_ARMED.load(Ordering::Relaxed) {
-        let _ = unsafe { posix::madvise(ptr, size, sys::MADV_HUGEPAGE) };
-    }
-    Ok(OsAlloc {
-        ptr,
-        is_large: false,
-        is_zero: true,
-    })
-}
-
-fn numa_node_path(node: usize, buf: &mut [u8; 64]) -> *const c_char {
-    const PREFIX: &[u8] = b"/sys/devices/system/node/node";
-    buf[..PREFIX.len()].copy_from_slice(PREFIX);
-    let mut digits = [0u8; 20];
-    let mut n = node + 1;
-    let mut i = digits.len();
-    loop {
-        i -= 1;
-        digits[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let num = &digits[i..];
-    let end = PREFIX.len() + num.len();
-    buf[PREFIX.len()..end].copy_from_slice(num);
-    buf[end] = 0;
-    buf.as_ptr().cast::<c_char>()
-}
-
 pub(crate) struct Os;
 
 impl contract::Memory for Os {
@@ -193,11 +133,44 @@ impl contract::Memory for Os {
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
-        let protect_flags = match req.commit {
-            crate::pal::CommitMode::Commit => sys::PROT_READ | sys::PROT_WRITE,
-            crate::pal::CommitMode::ReserveOnly => sys::PROT_NONE,
-        };
-        unsafe { mmap(req, protect_flags) }
+        let protect_flags = posix::commit_prot(req.commit);
+        let size = req.size.get();
+        let mut flags = sys::MAP_PRIVATE | sys::MAP_ANONYMOUS;
+        if req.overcommit {
+            flags |= sys::MAP_NORESERVE;
+        }
+        if req.large_pages.explicit_hugetlb {
+            let try_ok = LARGE_PAGE_TRY_OK.load(Ordering::Acquire);
+            if try_ok > 0 {
+                let _ = LARGE_PAGE_TRY_OK.compare_exchange(
+                    try_ok,
+                    try_ok - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            } else {
+                let lflags = (flags & !sys::MAP_NORESERVE) | sys::MAP_HUGETLB | sys::MAP_HUGE_2MB;
+                if let Ok(ptr) =
+                    unsafe { posix::mmap_anonymous(req.hint, size, protect_flags, lflags, -1) }
+                {
+                    return Ok(OsAlloc {
+                        ptr,
+                        is_large: true,
+                        is_zero: true,
+                    });
+                }
+                LARGE_PAGE_TRY_OK.store(8, Ordering::Release);
+            }
+        }
+        let ptr = unsafe { posix::mmap_anonymous(req.hint, size, protect_flags, flags, -1) }?;
+        if req.large_pages.transparent_huge_pages && THP_ARMED.load(Ordering::Relaxed) {
+            let _ = unsafe { posix::madvise(ptr, size, sys::MADV_HUGEPAGE) };
+        }
+        Ok(OsAlloc {
+            ptr,
+            is_large: false,
+            is_zero: true,
+        })
     }
 
     unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError> {
@@ -387,11 +360,13 @@ impl contract::Services for Os {
             return 1;
         }
         let mut node: usize = 0;
-        let mut buf = [0u8; 64];
         while node < 256 {
-            let path = numa_node_path(node, &mut buf);
-            // SAFETY: `path` is the nul-terminated string in `buf`.
-            if unsafe { sys::access(path, sys::R_OK) } != 0 {
+            let path = StackStr::<64>::format(format_args!(
+                "/sys/devices/system/node/node{}\0",
+                node + 1
+            ));
+            // SAFETY: `path` holds a NUL-terminated ASCII path (<= 33 bytes).
+            if unsafe { sys::access(path.as_bytes().as_ptr().cast::<c_char>(), sys::R_OK) } != 0 {
                 break;
             }
             node += 1;

@@ -151,35 +151,6 @@ unsafe fn mi_theap_visit_pages_typed(
     true
 }
 
-unsafe fn mi_theap_page_is_valid_typed(theap: ThreadHeapPtr, page: PagePtr) -> bool {
-    unsafe {
-        let page = page.as_ptr();
-        crate::internal::mi_assert_internal!(mi_page_theap(page) == theap.as_ptr());
-        true
-    }
-}
-
-/// Collect one page reached through its owning thread-heap queue.
-///
-/// # Safety
-/// `theap` must be the current-thread-local owner of the live initialized
-/// `page`, and `queue` must be that page's compatible owning normal, huge, or
-/// full queue. The caller must exclusively own local mutation of the heap TLD,
-/// queue links, page free lists, capacity/countdown fields, and stats; protocol
-/// remote-free publication may continue only through allocator atomics. Page
-/// metadata, geometry, backing, arena membership, MemId, heap/TLD, and queue
-/// storage must remain live until the page is either retained or consumed by a
-/// terminal free/abandon transition. A page satisfying the terminal release
-/// predicate must already have been transitioned out of retired state by the
-/// preceding retired-page collection; a retained retired page has a nonzero
-/// countdown. The page's used count, retirement countdown, and full
-/// classification must remain stable between each read and the corresponding
-/// consuming transition. Arena, purge, commit, tracking, and diagnostic
-/// callbacks and opaque arguments must remain valid for synchronous invocation,
-/// exclude incompatible reentry that mutates this heap/page/queue transaction,
-/// and must not unwind. A terminal branch consumes the sole local-page
-/// capability and neither this function nor its caller may access the page
-/// afterward.
 unsafe fn mi_theap_page_collect_typed(
     theap: ThreadHeapLocal,
     queue: PageQueuePtr,
@@ -190,7 +161,7 @@ unsafe fn mi_theap_page_collect_typed(
     // epoch permit validation, construction of the sole local capability, and
     // collection of the remote list into local page state in this exact order.
     let local_page = unsafe {
-        crate::internal::mi_assert_internal!(mi_theap_page_is_valid_typed(theap.ptr(), page));
+        crate::internal::mi_assert_internal!(mi_page_theap(page.as_ptr()) == theap.ptr().as_ptr());
         let local_page = crate::types::LocalPage::new_unchecked(page);
         _mi_page_free_collect(
             local_page.page().as_ptr(),
@@ -345,15 +316,8 @@ unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: CollectMode
     }
 }
 
-/// # Safety
-///
-/// `theap` must be null or identify a live initialized thread heap under
-/// current-thread local ownership or exclusive teardown ownership. Its TLD,
-/// backing heap, queues, pages, and registered deferred-free callback state
-/// must satisfy `mi_theap_collect_ex_typed` for the call. No concurrent destroy
-/// or queue relinking is permitted; protocol remote frees remain allowed.
-#[inline(never)]
-pub(crate) unsafe fn _mi_theap_collect_abandon(theap: *mut ThreadHeap) {
+#[inline]
+unsafe fn mi_theap_collect_mode(theap: *mut ThreadHeap, collect: CollectMode) {
     let Some(theap) = ThreadHeapPtr::new(theap) else {
         return;
     };
@@ -363,11 +327,21 @@ pub(crate) unsafe fn _mi_theap_collect_abandon(theap: *mut ThreadHeap) {
         return;
     }
     // SAFETY: the caller's ownership proves the initialized thread heap is
-    // local for this operation; the collection core's lifecycle and callback
-    // requirements hold through abandonment.
-    unsafe {
-        mi_theap_collect_ex_typed(ThreadHeapLocal::new_unchecked(theap), CollectMode::Abandon)
-    };
+    // local for this operation, and the collection core's lifecycle and
+    // callback requirements hold for the selected mode.
+    unsafe { mi_theap_collect_ex_typed(ThreadHeapLocal::new_unchecked(theap), collect) };
+}
+
+/// # Safety
+///
+/// `theap` must be null or identify a live initialized thread heap under
+/// current-thread local ownership or exclusive teardown ownership. Its TLD,
+/// backing heap, queues, pages, and registered deferred-free callback state
+/// must satisfy `mi_theap_collect_ex_typed` for the call. No concurrent destroy
+/// or queue relinking is permitted; protocol remote frees remain allowed.
+#[inline(never)]
+pub(crate) unsafe fn _mi_theap_collect_abandon(theap: *mut ThreadHeap) {
+    unsafe { mi_theap_collect_mode(theap, CollectMode::Abandon) };
 }
 
 /// # Safety
@@ -378,23 +352,12 @@ pub(crate) unsafe fn _mi_theap_collect_abandon(theap: *mut ThreadHeap) {
 /// must satisfy `mi_theap_collect_ex_typed` for the call. No concurrent destroy
 /// or queue relinking is permitted; protocol remote frees remain allowed.
 pub(crate) unsafe fn mi_theap_collect(theap: *mut ThreadHeap, force: bool) {
-    let Some(theap) = ThreadHeapPtr::new(theap) else {
-        return;
-    };
-    // SAFETY: the caller keeps this thread heap live and stable while its
-    // initialized state is read under local or exclusive teardown ownership.
-    if !unsafe { mi_theap_is_initialized(theap.as_ptr()) } {
-        return;
-    }
     let collect = if force {
         CollectMode::Force
     } else {
         CollectMode::Normal
     };
-    // SAFETY: the caller's ownership proves the initialized thread heap is
-    // local for this operation, and the collection core's lifecycle and
-    // callback requirements hold for the selected mode.
-    unsafe { mi_theap_collect_ex_typed(ThreadHeapLocal::new_unchecked(theap), collect) };
+    unsafe { mi_theap_collect_mode(theap, collect) };
 }
 
 /// # Safety
@@ -528,28 +491,6 @@ pub(crate) unsafe fn _mi_theap_create(
         return ptr::null_mut();
     };
 
-    // SAFETY: the raw contract supplies the live heap/TLD owners, stable policy
-    // and allocation state, exclusive lifecycle epoch, and callback obligations
-    // required by the typed allocation-and-publication transaction.
-    unsafe { _mi_theap_create_typed(heap, tld) }
-        .map(ThreadHeapPtr::as_ptr)
-        .unwrap_or(ptr::null_mut())
-}
-
-/// Allocate, initialize, and publish one thread heap.
-///
-/// # Safety
-/// `heap` and `tld` must be live initialized matching owners under an exclusive
-/// create/publication epoch. Their allocation policy, exclusive-arena field,
-/// thread sequence, NUMA node, list heads/locks, options, random state,
-/// subprocess association/stats, and guarded configuration must remain stable.
-/// No concurrent teardown, relink, or premature use of the new metadata is
-/// permitted. Allocation, commit, purge, guarded, tracking, and diagnostic
-/// callbacks and opaque arguments must remain valid for synchronous invocation,
-/// exclude incompatible reentry, and must not unwind. Failure publishes no
-/// thread heap; success returns the initialized heap linked into both owners.
-#[inline]
-unsafe fn _mi_theap_create_typed(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHeapPtr> {
     // SAFETY: the live metadata allocator and callbacks return zeroed backing
     // for the requested object together with its ownership MemId.
     let Some(alloc) = (unsafe { _mi_meta_zalloc(size_of::<ThreadHeap>()) }) else {
@@ -557,7 +498,7 @@ unsafe fn _mi_theap_create_typed(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHea
             DiagnosticError::OutOfMemory,
             format_args!("unable to allocate theap meta-data\n"),
         );
-        return None;
+        return ptr::null_mut();
     };
     let theap = alloc.ptr.as_ptr().cast::<ThreadHeap>();
 
@@ -566,10 +507,10 @@ unsafe fn _mi_theap_create_typed(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHea
     // storage through the complete initialization/list transaction.
     unsafe {
         (*theap).memid = alloc.memid;
-        let theap = ThreadHeapPtr::new_unchecked(theap);
-        _mi_theap_init_typed(theap, heap, tld);
-        Some(theap)
+        let theap_ptr = ThreadHeapPtr::new_unchecked(theap);
+        _mi_theap_init_typed(theap_ptr, heap, tld);
     }
+    theap
 }
 
 /// # Safety
@@ -577,18 +518,7 @@ unsafe fn _mi_theap_create_typed(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHea
 /// `theap` must point to a valid initialized thread heap.
 #[inline(never)]
 pub(crate) unsafe fn _mi_theap_random_next(theap: *mut ThreadHeap) -> usize {
-    unsafe {
-        let theap = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
-        _mi_theap_random_next_typed(theap)
-    }
-}
-
-#[inline(always)]
-unsafe fn _mi_theap_random_next_typed(theap: ThreadHeapLocal) -> usize {
-    unsafe {
-        let theap = theap.ptr().as_ptr();
-        (*theap).random.next_nonzero().get()
-    }
+    unsafe { (*theap).random.next_nonzero().get() }
 }
 
 /// Release thread-heap metadata after its final reference is consumed.

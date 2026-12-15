@@ -217,8 +217,14 @@ unsafe fn mi_theap_malloc_zero_no_guarded(
     // non-zero `sample_rate` and guard this inner allocation.
     #[cfg(feature = "guarded")]
     let (raw_theap, _suspend) = {
-        let resolved = unsafe { crate::allocator::page::_mi_theap_or_default_typed(raw_theap) }?;
+        let resolved = match theap {
+            Some(local) => local.ptr(),
+            None => unsafe { crate::allocator::page::_mi_theap_or_default_typed(raw_theap) }?,
+        };
         let ptr = resolved.as_ptr();
+        crate::internal::mi_assert_internal!(unsafe {
+            crate::allocator::thread_heap::mi_theap_is_initialized(ptr)
+        });
         let suspend = unsafe { GuardedSamplingSuspend::suspend(ptr) };
         (ptr, suspend)
     };
@@ -281,26 +287,43 @@ unsafe fn mi_theap_malloc_zero_aligned_at_overalloc(
     crate::internal::mi_assert_internal!(adjust < alignment_raw);
     let aligned_p = unsafe { block.as_ptr().add(adjust) }.cast::<c_void>();
 
-    let page = unsafe { _mi_ptr_page(p) };
-    if aligned_p != p {
-        unsafe {
-            mi_page_set_has_interior_pointers(crate::types::PagePtr::new_unchecked(page), true)
-        };
-        if MI_GUARDED && adjust >= size_of::<Block>() {
-            let block_ptr = p.cast::<Block>();
-            let block_ptr = unsafe { crate::types::BlockPtr::new_unchecked(block_ptr) };
-            unsafe {
-                crate::types::BlockTag::write_aligned_to(block_ptr);
-            }
-        }
-        unsafe { _mi_padding_shrink(page, p.cast::<Block>(), adjust + size) };
+    if aligned_p == p {
+        crate::internal::mi_assert_internal!(
+            unsafe { mi_page_usable_block_size(_mi_ptr_page(p)) }.get() >= size
+        );
+        crate::internal::mi_assert_internal!(
+            aligned_p
+                .addr()
+                .wrapping_add(offset_raw)
+                .is_multiple_of(alignment_raw)
+        );
+        crate::internal::mi_assert_internal!(
+            unsafe { crate::allocator::free::mi_usable_size(aligned_p) } >= size
+        );
+        return Some(block);
     }
+
+    let page = unsafe { _mi_ptr_page(p) };
+    unsafe {
+        mi_page_set_has_interior_pointers(crate::types::PagePtr::new_unchecked(page), true)
+    };
+    if MI_GUARDED && adjust >= size_of::<Block>() {
+        let block_ptr = p.cast::<Block>();
+        let block_ptr = unsafe { crate::types::BlockPtr::new_unchecked(block_ptr) };
+        unsafe {
+            crate::types::BlockTag::write_aligned_to(block_ptr);
+        }
+    }
+    unsafe { _mi_padding_shrink(page, p.cast::<Block>(), adjust + size) };
 
     crate::internal::mi_assert_internal!(
         unsafe { mi_page_usable_block_size(page) }.get() >= adjust + size
     );
     crate::internal::mi_assert_internal!(
-        aligned_p.addr().wrapping_add(offset_raw).is_multiple_of(alignment_raw)
+        aligned_p
+            .addr()
+            .wrapping_add(offset_raw)
+            .is_multiple_of(alignment_raw)
     );
     crate::internal::mi_assert_internal!(
         unsafe { crate::allocator::free::mi_usable_size(aligned_p) } >= size
@@ -310,17 +333,16 @@ unsafe fn mi_theap_malloc_zero_aligned_at_overalloc(
             == unsafe { crate::allocator::free::mi_usable_size(aligned_p) } + adjust
     );
 
-    if p != aligned_p {
-        let usable_size =
-            unsafe { crate::allocator::free::_mi_usable_size_typed(aligned_p, page) }.get();
-        unsafe { mi_track_align(p, aligned_p, adjust, usable_size) };
-        Some(crate::types::AllocatedBlock::new(
-            unsafe { core::ptr::NonNull::new_unchecked(aligned_p.cast::<u8>()) },
-            usable_size,
-        ))
-    } else {
-        Some(block)
+    let usable_size = unsafe {
+        crate::allocator::free::mi_page_usable_size_of_typed(page, p.cast(), false)
     }
+    .checked_sub(adjust)
+    .map_or(0, crate::types::UsableSize::get);
+    unsafe { mi_track_align(p, aligned_p, adjust, usable_size) };
+    Some(crate::types::AllocatedBlock::new(
+        unsafe { core::ptr::NonNull::new_unchecked(aligned_p.cast::<u8>()) },
+        usable_size,
+    ))
 }
 
 /// # Safety
@@ -376,27 +398,35 @@ unsafe fn mi_theap_malloc_zero_aligned_at_generic(
     mi_osx_interpose,
     mi_export_msvc_aliases
 ))]
-pub(crate) unsafe fn try_malloc_aligned(
+unsafe fn try_malloc_aligned_at_default(
     size: usize,
     alignment: usize,
+    offset: usize,
 ) -> Result<core::ptr::NonNull<u8>, AllocFailure> {
-    let (layout, alignment, offset) = aligned_layout_or_report(size, alignment, 0, false)?;
+    let (layout, alignment, offset) = aligned_layout_or_report(size, alignment, offset, false)?;
     let theap = unsafe { raw_theap_to_local_opt(_mi_theap_default()) };
     unsafe { mi_theap_malloc_zero_aligned_at_req(theap, layout, alignment, offset) }
         .map(|block| block.ptr)
         .ok_or(AllocFailure::OutOfMemory)
 }
 
+#[cfg(any(
+    test,
+    mi_export_libc_aliases,
+    mi_osx_interpose,
+    mi_export_msvc_aliases
+))]
+pub(crate) unsafe fn try_malloc_aligned(
+    size: usize,
+    alignment: usize,
+) -> Result<core::ptr::NonNull<u8>, AllocFailure> {
+    unsafe { try_malloc_aligned_at_default(size, alignment, 0) }
+}
+
 /// # Safety
 /// `alignment` must be valid for aligned allocation. Returned memory must be released through this
 /// allocator.
-#[cfg(any(
-    test,
-    feature = "bench",
-    mi_export_libc_aliases,
-    mi_export_cxx_aliases,
-    mi_osx_interpose
-))]
+#[cfg(any(test, feature = "bench", mi_export_cxx_aliases))]
 pub unsafe fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut c_void {
     unsafe { mi_theap_malloc_zero_aligned_at(_mi_theap_default(), size, alignment, 0, false) }
         .map_or(core::ptr::null_mut(), crate::types::AllocatedBlock::as_c_void)
@@ -417,13 +447,7 @@ pub(crate) unsafe fn mi_heap_zalloc_aligned(
     size: usize,
     alignment: usize,
 ) -> *mut c_void {
-    let Some(heap) = HeapPtr::new(heap) else {
-        return core::ptr::null_mut();
-    };
-    let Some(theap) = (unsafe { _mi_heap_theap(heap.as_ptr()) }) else {
-        return core::ptr::null_mut();
-    };
-    unsafe { mi_theap_malloc_zero_aligned_at(theap.as_ptr(), size, alignment, 0, true) }
+    unsafe { heap_alloc_aligned_with_usable(heap, size, alignment, true) }
         .map_or(core::ptr::null_mut(), crate::types::AllocatedBlock::as_c_void)
 }
 
@@ -516,7 +540,7 @@ unsafe fn theap_realloc_aligned_at(
     let copysize = preserve.get();
     if layout.zeroed() == crate::types::Zeroed::Yes {
         // SAFETY: `block` was just allocated unzeroed and its page is untouched since.
-        unsafe { crate::allocator::alloc::mi_realloc_zero_rest(block.as_c_void(), copysize) };
+        unsafe { crate::allocator::alloc::mi_realloc_zero_rest(block, copysize) };
     }
     unsafe {
         crate::allocator::tracking::mi_track_mem_defined(p, copysize);
@@ -646,10 +670,7 @@ mod msvc_aliases {
     use crate::allocator::init::_mi_theap_default;
     use crate::types::{AllocFailure, Alignment, ThreadHeap};
 
-    use super::{
-        aligned_layout_or_report, mi_theap_malloc_zero_aligned_at_req, raw_theap_to_local_opt,
-        theap_realloc_aligned_at,
-    };
+    use super::{theap_realloc_aligned_at, try_malloc_aligned_at_default};
 
     /// # Safety
     /// Returned memory must be released through this allocator.
@@ -658,11 +679,7 @@ mod msvc_aliases {
         alignment: usize,
         offset: usize,
     ) -> Result<NonNull<u8>, AllocFailure> {
-        let (layout, alignment, offset) = aligned_layout_or_report(size, alignment, offset, false)?;
-        let theap = unsafe { raw_theap_to_local_opt(_mi_theap_default()) };
-        unsafe { mi_theap_malloc_zero_aligned_at_req(theap, layout, alignment, offset) }
-            .map(|block| block.ptr)
-            .ok_or(AllocFailure::OutOfMemory)
+        unsafe { try_malloc_aligned_at_default(size, alignment, offset) }
     }
 
     #[inline]

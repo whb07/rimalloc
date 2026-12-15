@@ -206,20 +206,6 @@ pub(crate) unsafe fn mi_page_usable_size_of_typed(
 }
 
 /// # Safety
-/// `page` must be nonnull and identify the live owning page (pointer validity, lifetime,
-/// initialization, ownership) and `block` must be the aligned start of a live block in that page
-/// (pointer validity, aliasing, initialization, threading) that remains stable for the query. When
-/// `is_guarded` is true it must truthfully classify the block. No concurrent free/realloc or
-/// teardown may race, and no unwind is expected.
-unsafe fn mi_page_usable_size_of(
-    page: *const Page,
-    block: *const Block,
-    is_guarded: bool,
-) -> usize {
-    unsafe { mi_page_usable_size_of_typed(page, block, is_guarded).get() }
-}
-
-/// # Safety
 /// `page` must be nonnull and identify the live owning page of the freed block (pointer validity,
 /// lifetime, initialization, ownership). `block` must be the start of that live block (pointer
 /// validity, aliasing) but is otherwise ignored on non-stat builds. The page's usable-size and
@@ -241,10 +227,8 @@ unsafe fn mi_stat_free(page: *const Page, block: *const Block) {
     let bsize = unsafe { mi_page_usable_block_size(page) };
     if bsize.get() <= MI_LARGE_MAX_OBJ_SIZE {
         unsafe { (*theap).stats.malloc_normal.decrease(bsize.get()) };
-        if crate::types::MI_STAT {
-            let bin = mi_bin_from_usable(bsize);
-            unsafe { (*theap).stats.malloc_bins[bin.as_usize()].decrease(1) };
-        }
+        let bin = mi_bin_from_usable(bsize);
+        unsafe { (*theap).stats.malloc_bins[bin.as_usize()].decrease(1) };
     } else {
         let page_block_size = unsafe { mi_page_block_size(page) };
         unsafe { (*theap).stats.malloc_huge.decrease(page_block_size) };
@@ -296,9 +280,10 @@ unsafe fn mi_free_block_local(
         unsafe { mi_check_padding(page, block) };
     }
     unsafe { mi_stat_free(page, block) };
-    let usable = unsafe { mi_page_usable_size_of(page, block, was_guarded) };
-    unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
-    if MI_DEBUG && !MI_TRACK_ENABLED && !was_guarded {
+    if MI_TRACK_ENABLED {
+        let usable = unsafe { mi_page_usable_size_of_typed(page, block, was_guarded).get() };
+        unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
+    } else if MI_DEBUG && !was_guarded {
         let block_size = unsafe { mi_page_block_size(page) };
         unsafe {
             crate::pal::memset_fast(block.cast::<u8>(), MI_DEBUG_FREED, block_size);
@@ -362,10 +347,11 @@ pub(crate) unsafe fn mi_free_block_mt(
     let was_guarded = block_wrapper.is_guarded();
 
     unsafe { mi_stat_free(page, block) };
-    let usable = unsafe { mi_page_usable_size_of_typed(page, block, was_guarded).get() };
-    unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
-
-    if MI_DEBUG && !MI_TRACK_ENABLED && !was_guarded {
+    if MI_TRACK_ENABLED {
+        let usable = unsafe { mi_page_usable_size_of_typed(page, block, was_guarded).get() };
+        unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
+    } else if MI_DEBUG && !was_guarded {
+        let usable = unsafe { mi_page_usable_size_of_typed(page, block, false).get() };
         let dbgsize = usable.min(MI_MIB);
         unsafe {
             crate::pal::memset_fast(block.cast::<u8>(), MI_DEBUG_FREED, dbgsize);

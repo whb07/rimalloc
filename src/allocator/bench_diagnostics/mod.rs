@@ -19,7 +19,7 @@ pub use ffi::{
 pub(crate) use ffi::mi_bench_diagnostics_reset;
 
 macro_rules! counters {
-    ($($variant:ident => $name:literal,)*) => {
+    ($($variant:ident => $name:literal $(=> $fn_name:ident)?,)*) => {
         #[repr(usize)]
         #[derive(Clone, Copy)]
         enum Counter {
@@ -28,6 +28,13 @@ macro_rules! counters {
 
         const COUNTER_NAMES: [&str; COUNTER_COUNT] = [$($name,)*];
         const COUNTER_COUNT: usize = [$($name,)*].len();
+
+        $($(
+            #[inline(always)]
+            pub(crate) fn $fn_name() {
+                inc(Counter::$variant, 1);
+            }
+        )?)*
     };
 }
 
@@ -35,27 +42,27 @@ counters! {
     PageFreeCollectCalls => "page_free_collect_calls",
     PageFreeCollectForce => "page_free_collect_force",
     PageFreeCollectNoForce => "page_free_collect_no_force",
-    PageFreeCollectLocalEmpty => "page_free_collect_local_empty",
+    PageFreeCollectLocalEmpty => "page_free_collect_local_empty" => page_free_collect_local_empty,
     PageFreeCollectMovedToFree => "page_free_collect_moved_to_free",
     PageFreeCollectForceSplice => "page_free_collect_force_splice",
-    PageFreeCollectNoopLocalBlocked => "page_free_collect_noop_local_blocked",
+    PageFreeCollectNoopLocalBlocked => "page_free_collect_noop_local_blocked" => page_free_collect_noop_local_blocked,
     PageFreeCollectPartlyCalls => "page_free_collect_partly_calls",
     PageFreeCollectPartlyNullHead => "page_free_collect_partly_null_head",
-    PageFreeCollectPartlyDetached => "page_free_collect_partly_detached",
-    PageFreeCollectPartlyFinalCollect => "page_free_collect_partly_final_collect",
+    PageFreeCollectPartlyDetached => "page_free_collect_partly_detached" => page_free_collect_partly_detached,
+    PageFreeCollectPartlyFinalCollect => "page_free_collect_partly_final_collect" => page_free_collect_partly_final_collect,
     FreeListExtendCalls => "free_list_extend_calls",
     FreeListExtendBlocks => "free_list_extend_blocks",
-    AbandonedReclaimAttempts => "abandoned_reclaim_attempts",
-    AbandonedReclaimSuccess => "abandoned_reclaim_success",
-    AbandonedReclaimFailThreadUninit => "abandoned_reclaim_fail_thread_uninit",
-    AbandonedReclaimFailNoTheap => "abandoned_reclaim_fail_no_theap",
-    AbandonedReclaimFailReclaimDisabled => "abandoned_reclaim_fail_reclaim_disabled",
-    AbandonedReclaimFailQueueLimit => "abandoned_reclaim_fail_queue_limit",
-    ReabandonAttempts => "reabandon_attempts",
-    ReabandonSuccess => "reabandon_success",
-    ReabandonFailMostlyUsed => "reabandon_fail_mostly_used",
-    ReabandonFailNonArena => "reabandon_fail_non_arena",
-    ReabandonFailAlreadyMapped => "reabandon_fail_already_mapped",
+    AbandonedReclaimAttempts => "abandoned_reclaim_attempts" => abandoned_reclaim_attempt,
+    AbandonedReclaimSuccess => "abandoned_reclaim_success" => abandoned_reclaim_success,
+    AbandonedReclaimFailThreadUninit => "abandoned_reclaim_fail_thread_uninit" => abandoned_reclaim_fail_thread_uninit,
+    AbandonedReclaimFailNoTheap => "abandoned_reclaim_fail_no_theap" => abandoned_reclaim_fail_no_theap,
+    AbandonedReclaimFailReclaimDisabled => "abandoned_reclaim_fail_reclaim_disabled" => abandoned_reclaim_fail_reclaim_disabled,
+    AbandonedReclaimFailQueueLimit => "abandoned_reclaim_fail_queue_limit" => abandoned_reclaim_fail_queue_limit,
+    ReabandonAttempts => "reabandon_attempts" => reabandon_attempt,
+    ReabandonSuccess => "reabandon_success" => reabandon_success,
+    ReabandonFailMostlyUsed => "reabandon_fail_mostly_used" => reabandon_fail_mostly_used,
+    ReabandonFailNonArena => "reabandon_fail_non_arena" => reabandon_fail_non_arena,
+    ReabandonFailAlreadyMapped => "reabandon_fail_already_mapped" => reabandon_fail_already_mapped,
     PageQueueSearches => "page_queue_searches",
     PageQueueCandidatesScanned => "page_queue_candidates_scanned",
     PageQueueSuccess => "page_queue_success",
@@ -68,12 +75,12 @@ counters! {
     OptionReadsPageMaxReclaim => "option_reads_page_max_reclaim",
     OptionReadsPageCrossThreadMaxReclaim => "option_reads_page_cross_thread_max_reclaim",
     OptionReadsPageMaxCandidates => "option_reads_page_max_candidates",
-    RemoteFreeCasRetries => "remote_free_cas_retries",
+    RemoteFreeCasRetries => "remote_free_cas_retries" => remote_free_cas_retry,
     PageFreeCollectLocalForce => "page_free_collect_local_force",
     PageFreeCollectLocalNoForce => "page_free_collect_local_no_force",
     PageFreeCollectAbandonedForce => "page_free_collect_abandoned_force",
     PageFreeCollectAbandonedNoForce => "page_free_collect_abandoned_no_force",
-    RemoteListsDetached => "remote_lists_detached",
+    RemoteListsDetached => "remote_lists_detached" => remote_list_detached,
     RemoteListBlocksScanned => "remote_list_blocks_scanned",
     RemoteListLen1 => "remote_list_len_1",
     RemoteListLen2To4 => "remote_list_len_2_to_4",
@@ -88,12 +95,12 @@ counters! {
     RemoteValidationInvalidLink => "remote_validation_invalid_link",
     LocalTailScanCalls => "local_tail_scan_calls",
     LocalTailBlocksScanned => "local_tail_blocks_scanned",
-    OwnershipReleaseCasAttempts => "ownership_release_cas_attempts",
-    OwnershipReleaseCasRetries => "ownership_release_cas_retries",
-    OwnershipReleaseNestedCollections => "ownership_release_nested_collections",
-    ReabandonFailArenaReject => "reabandon_fail_arena_reject",
-    PageQueueFreshAllocations => "page_queue_fresh_allocations",
-    PageQueueRetries => "page_queue_retries",
+    OwnershipReleaseCasAttempts => "ownership_release_cas_attempts" => ownership_release_cas_attempt,
+    OwnershipReleaseCasRetries => "ownership_release_cas_retries" => ownership_release_cas_retry,
+    OwnershipReleaseNestedCollections => "ownership_release_nested_collections" => ownership_release_nested_collection,
+    ReabandonFailArenaReject => "reabandon_fail_arena_reject" => reabandon_fail_arena_reject,
+    PageQueueFreshAllocations => "page_queue_fresh_allocations" => page_queue_fresh_allocation,
+    PageQueueRetries => "page_queue_retries" => page_queue_retry,
     PageQueueSelectedFirst => "page_queue_selected_first",
     PageQueueSelected2To4 => "page_queue_selected_2_to_4",
     PageQueueSelected5To8 => "page_queue_selected_5_to_8",
@@ -186,21 +193,11 @@ pub(crate) fn page_free_collect_abandoned_call(force: bool) {
 }
 
 #[inline(always)]
-pub(crate) fn page_free_collect_local_empty() {
-    inc(Counter::PageFreeCollectLocalEmpty, 1);
-}
-
-#[inline(always)]
 pub(crate) fn page_free_collect_moved_to_free(force_splice: bool) {
     inc(Counter::PageFreeCollectMovedToFree, 1);
     if force_splice {
         inc(Counter::PageFreeCollectForceSplice, 1);
     }
-}
-
-#[inline(always)]
-pub(crate) fn page_free_collect_noop_local_blocked() {
-    inc(Counter::PageFreeCollectNoopLocalBlocked, 1);
 }
 
 #[inline(always)]
@@ -212,74 +209,9 @@ pub(crate) fn page_free_collect_partly_call(head_is_null: bool) {
 }
 
 #[inline(always)]
-pub(crate) fn page_free_collect_partly_detached() {
-    inc(Counter::PageFreeCollectPartlyDetached, 1);
-}
-
-#[inline(always)]
-pub(crate) fn page_free_collect_partly_final_collect() {
-    inc(Counter::PageFreeCollectPartlyFinalCollect, 1);
-}
-
-#[inline(always)]
 pub(crate) fn free_list_extend(blocks: usize) {
     inc(Counter::FreeListExtendCalls, 1);
     inc(Counter::FreeListExtendBlocks, blocks as u64);
-}
-
-#[inline(always)]
-pub(crate) fn abandoned_reclaim_attempt() {
-    inc(Counter::AbandonedReclaimAttempts, 1);
-}
-
-#[inline(always)]
-pub(crate) fn abandoned_reclaim_success() {
-    inc(Counter::AbandonedReclaimSuccess, 1);
-}
-
-#[inline(always)]
-pub(crate) fn abandoned_reclaim_fail_thread_uninit() {
-    inc(Counter::AbandonedReclaimFailThreadUninit, 1);
-}
-
-#[inline(always)]
-pub(crate) fn abandoned_reclaim_fail_no_theap() {
-    inc(Counter::AbandonedReclaimFailNoTheap, 1);
-}
-
-#[inline(always)]
-pub(crate) fn abandoned_reclaim_fail_reclaim_disabled() {
-    inc(Counter::AbandonedReclaimFailReclaimDisabled, 1);
-}
-
-#[inline(always)]
-pub(crate) fn abandoned_reclaim_fail_queue_limit() {
-    inc(Counter::AbandonedReclaimFailQueueLimit, 1);
-}
-
-#[inline(always)]
-pub(crate) fn reabandon_attempt() {
-    inc(Counter::ReabandonAttempts, 1);
-}
-
-#[inline(always)]
-pub(crate) fn reabandon_success() {
-    inc(Counter::ReabandonSuccess, 1);
-}
-
-#[inline(always)]
-pub(crate) fn reabandon_fail_mostly_used() {
-    inc(Counter::ReabandonFailMostlyUsed, 1);
-}
-
-#[inline(always)]
-pub(crate) fn reabandon_fail_non_arena() {
-    inc(Counter::ReabandonFailNonArena, 1);
-}
-
-#[inline(always)]
-pub(crate) fn reabandon_fail_already_mapped() {
-    inc(Counter::ReabandonFailAlreadyMapped, 1);
 }
 
 #[inline(always)]
@@ -295,16 +227,6 @@ pub(crate) fn page_queue_search(candidates_scanned: usize, success: bool, failed
     if failed_extend {
         inc(Counter::PageQueueFailedExtend, 1);
     }
-}
-
-#[inline(always)]
-pub(crate) fn remote_free_cas_retry() {
-    inc(Counter::RemoteFreeCasRetries, 1);
-}
-
-#[inline(always)]
-pub(crate) fn remote_list_detached() {
-    inc(Counter::RemoteListsDetached, 1);
 }
 
 #[inline(always)]
@@ -349,36 +271,6 @@ pub(crate) fn remote_validation_failure(error: crate::types::BatchValidationErro
 pub(crate) fn local_tail_scan(blocks: usize) {
     inc(Counter::LocalTailScanCalls, 1);
     inc(Counter::LocalTailBlocksScanned, blocks as u64);
-}
-
-#[inline(always)]
-pub(crate) fn ownership_release_cas_attempt() {
-    inc(Counter::OwnershipReleaseCasAttempts, 1);
-}
-
-#[inline(always)]
-pub(crate) fn ownership_release_cas_retry() {
-    inc(Counter::OwnershipReleaseCasRetries, 1);
-}
-
-#[inline(always)]
-pub(crate) fn ownership_release_nested_collection() {
-    inc(Counter::OwnershipReleaseNestedCollections, 1);
-}
-
-#[inline(always)]
-pub(crate) fn reabandon_fail_arena_reject() {
-    inc(Counter::ReabandonFailArenaReject, 1);
-}
-
-#[inline(always)]
-pub(crate) fn page_queue_fresh_allocation() {
-    inc(Counter::PageQueueFreshAllocations, 1);
-}
-
-#[inline(always)]
-pub(crate) fn page_queue_retry() {
-    inc(Counter::PageQueueRetries, 1);
 }
 
 #[inline(always)]

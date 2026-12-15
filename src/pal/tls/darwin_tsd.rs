@@ -89,9 +89,6 @@ const _: () = assert!(ThreadSlot::COUNT == 5);
 
 #[inline(always)]
 fn cold_key<const SLOT: usize>() -> &'static LazyKey {
-    const {
-        assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
-    }
     match SLOT {
         ThreadSlot::THEAP_MAIN => &THEAP_MAIN,
         ThreadSlot::THREAD_LOCALS => &THREAD_LOCALS,

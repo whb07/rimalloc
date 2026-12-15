@@ -32,20 +32,20 @@ pub(super) unsafe fn mi_arena_thp_pages_added(subproc: SubprocPtr, bytes: usize)
     if total < MI_THP_ARENA_THRESHOLD || THP_ARMED.swap(true, Ordering::AcqRel) {
         return;
     }
+    let allow_thp = crate::allocator::options::option_is_enabled(
+        crate::allocator::options::OptionId::AllowThp,
+    );
     // SAFETY: registered arenas stay live, and each arena's header starts its mapping.
     unsafe {
-        for index in 0..mi_arenas_get_count_typed(subproc) {
-            let Some(index) = ArenaIndex::from_usize(index) else {
-                continue;
-            };
-            let arena = crate::types::Subproc::arena_at(subproc.as_ptr(), index);
-            if let Some(arena_ptr) = core::ptr::NonNull::new(arena.cast::<u8>()) {
-                let slices = (*arena).slice_count;
-                let allow_thp = crate::allocator::options::option_is_enabled(
-                    crate::allocator::options::OptionId::AllowThp,
-                );
-                crate::pal::thp_enable(arena_ptr, mi_size_of_slices(slices), allow_thp);
-            }
+        let count = mi_arenas_get_count_typed(subproc);
+        for arena in super::ArenaRingIter::for_subproc(subproc, count, 0) {
+            let arena_raw = arena.as_ptr();
+            let slices = (*arena_raw).slice_count;
+            crate::pal::thp_enable(
+                core::ptr::NonNull::new_unchecked(arena_raw.cast::<u8>()),
+                mi_size_of_slices(slices),
+                allow_thp,
+            );
         }
     }
 }

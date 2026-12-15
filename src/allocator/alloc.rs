@@ -568,32 +568,17 @@ pub(crate) unsafe fn _mi_theap_malloc_zero_ex(
     crate::internal::mi_assert!((huge_alignment & 1) == 0);
     let huge_alignment = optional_alignment_or_report(huge_alignment).ok()?;
     let layout = malloc_layout_or_report(size, zero)?;
-    if !theap.is_null() || !MI_THEAP_INITASNULL {
-        // SAFETY: the raw-boundary contract limits `theap` to resolver-accepted
-        // states, keeps any nonnull metadata readable through its probe, and
-        // permits current-thread initialization and default-heap lookup.
-        let theap = unsafe { _mi_theap_or_default_typed(theap) }?;
-        // SAFETY: successful resolution supplies an initialized nonnull
-        // current-thread heap. The caller keeps its local state exclusive and all
-        // reached callbacks valid and non-unwinding through this terminal dispatch.
-        unsafe {
-            _mi_theap_malloc_zero_ex_typed(
-                ThreadHeapLocal::new_unchecked(theap),
-                layout,
-                huge_alignment,
-            )
-        }
-    } else {
+    let lazy_null = MI_THEAP_INITASNULL && theap.is_null();
+    // SAFETY: the raw-boundary contract limits `theap` to resolver-accepted
+    // states, keeps any nonnull metadata readable through its probe, and
+    // permits current-thread initialization and default-heap lookup.
+    let theap = unsafe { _mi_theap_or_default_typed(theap) }?;
+    let local = unsafe { ThreadHeapLocal::new_unchecked(theap) };
+    if lazy_null {
         let flags = crate::types::MallocGenericFlags::new(layout.zeroed(), huge_alignment);
-        // SAFETY: this branch proves the configured lazy-null resolver state;
-        // the caller's process/TLS lifecycle permits current-thread
-        // initialization and default-heap lookup.
-        let theap = unsafe { _mi_theap_or_default_typed(theap) }?;
-        // SAFETY: successful lazy resolution supplies an initialized nonnull
-        // current-thread heap. The validated layout and flags preserve the
-        // requested zeroing/alignment policy; the caller keeps local state
-        // exclusive and callbacks valid and non-unwinding.
-        unsafe { mi_theap_malloc_generic(ThreadHeapLocal::new_unchecked(theap), layout, flags) }
+        unsafe { mi_theap_malloc_generic(local, layout, flags) }
+    } else {
+        unsafe { _mi_theap_malloc_zero_ex_typed(local, layout, huge_alignment) }
     }
 }
 
@@ -650,20 +635,7 @@ pub(crate) unsafe fn _mi_theap_malloc_zero(
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
-    if theap.is_null() && MI_THEAP_INITASNULL {
-        // SAFETY: the raw-boundary contract permits the configured lazy-null
-        // resolver state for this terminal unaligned allocation dispatch.
-        return unsafe { _mi_theap_malloc_zero_ex(theap, size, zero, 0) };
-    }
-    let layout = malloc_layout_or_report(size, zero)?;
-    // SAFETY: the raw-boundary contract limits `theap` to resolver-accepted
-    // states, keeps any nonnull metadata readable through its probe, and permits
-    // current-thread initialization and default-heap lookup.
-    let theap = unsafe { _mi_theap_or_default_typed(theap) }?;
-    // SAFETY: successful resolution supplies an initialized nonnull
-    // current-thread heap. The caller keeps local state exclusive and callbacks
-    // valid and non-unwinding through this terminal unaligned dispatch.
-    unsafe { _mi_theap_malloc_zero_ex_typed(ThreadHeapLocal::new_unchecked(theap), layout, None) }
+    unsafe { _mi_theap_malloc_zero_ex(theap, size, zero, 0) }
 }
 
 #[cfg(any(

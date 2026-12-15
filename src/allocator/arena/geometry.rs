@@ -109,22 +109,12 @@ impl PageArenaMembership {
 /// published arena-page table and bitmap must remain live and atomically
 /// accessible for the lookup; concurrent destruction is excluded.
 pub(super) unsafe fn mi_heap_has_page(heap: HeapPtr, arena: ArenaPtr, page: PagePtr) -> bool {
-    let arena = arena.as_ptr();
-    let page = page.as_ptr();
-    // SAFETY: the caller keeps the registered live arena's initialized table
-    // index stable and in bounds.
-    let arena_idx = unsafe { Arena::index_typed(arena) };
-    // SAFETY: the borrowed live heap owns the initialized atomic cell selected
-    // by the checked arena index; acquire observes table publication.
-    let arena_pages = unsafe {
-        HeapMeta::arena_pages_slot(heap.as_ptr(), arena_idx)
-            .load(core::sync::atomic::Ordering::Acquire)
-    };
+    let arena_pages = unsafe { mi_heap_arena_pages(heap, arena) };
     // SAFETY: the caller keeps this live page's initialized MemId stable for
     // the arena identity and slice-start membership checks.
-    match unsafe { (*page).memid.as_arena() } {
+    match unsafe { (*page.as_ptr()).memid.as_arena() } {
         Some(a) => {
-            a.arena().as_ptr() == arena
+            a.arena() == arena
                 && !arena_pages.is_null()
                 // SAFETY: the acquire-loaded non-null table and its bitmap stay
                 // live, and the typed arena range supplies an in-table start bit.

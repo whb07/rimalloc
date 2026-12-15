@@ -11,7 +11,7 @@ use crate::allocator::init::{
     _mi_theap_cached_set, _mi_theap_default_safe, mi_heap_main,
 };
 use crate::allocator::options::{_mi_error_message_fmt, _mi_warning_message_fmt};
-use crate::allocator::page_map::_mi_safe_ptr_page;
+use crate::allocator::page_map::_mi_safe_ptr_page_registered;
 use crate::allocator::thread_heap::{DetachLockPolicy, _mi_theap_create, _mi_theap_free};
 use crate::allocator::threadlocal::{
     _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get,
@@ -214,48 +214,26 @@ unsafe fn mi_heap_teardown_owned(heap: OwnedHeap) {
         let subproc = SubprocPtr::new_unchecked((*heap_raw).subproc);
         subproc_heaps::remove(subproc, heap_ptr);
         mi_heap_free_theaps_in(heap_ptr);
-        _mi_heap_destroy_pages(heap_raw);
+        _mi_heap_destroy_pages(&heap);
         mi_heap_free(heap);
     }
 }
 
 /// # Safety
 ///
-/// `heap` may be null. A non-null heap must be live and must not be accessed
-/// after destruction starts, except through allocator teardown internals.
+/// `heap` must be null or the live main heap during exclusive process teardown.
 #[cfg(mi_os_process)]
 #[inline(never)]
 pub(crate) unsafe fn _mi_heap_force_destroy(heap: *mut HeapMeta) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;
     };
+    // SAFETY: exclusive process teardown drains the main heap's thread heaps
+    // while its static heap metadata remains live.
     unsafe {
         if let Some(heap) = MainHeap::new(heap) {
-            mi_heap_force_destroy_main(heap);
-        } else if let Some(heap) = OwnedHeap::new(heap) {
-            mi_heap_teardown_owned(heap);
+            mi_heap_free_theaps_in(heap.ptr());
         }
-    }
-}
-
-/// Force-destroy all allocations attached to the main heap without freeing its
-/// static heap metadata.
-///
-/// # Safety
-/// The main heap and all attached thread heaps, pages, queues, locks, and page
-/// backing must remain live and initialized. The caller must own an exclusive
-/// process/subprocess teardown epoch: no new attachment, allocation, queue/list
-/// relink, or competing destroy may occur. Protocol remote-free publication may
-/// complete only as permitted by the page-destroy traversal contract.
-#[cfg(mi_os_process)]
-#[inline]
-unsafe fn mi_heap_force_destroy_main(heap: MainHeap) {
-    let heap = heap.ptr();
-    // SAFETY: the exclusive process teardown first drains thread heaps, then
-    // destroys pages while the permanent main-heap metadata remains live.
-    unsafe {
-        mi_heap_free_theaps_in(heap);
-        _mi_heap_destroy_pages(heap.as_ptr());
     }
 }
 
@@ -280,8 +258,7 @@ pub(crate) unsafe fn mi_heap_destroy(heap: *mut HeapMeta) {
 /// `heap` must be exclusively owned by the calling thread. `p` may be null or
 /// arbitrary.
 pub(crate) unsafe fn mi_heap_contains(heap: *const HeapMeta, p: *const c_void) -> bool {
-    let Some(target_page) = crate::types::PagePtr::new(unsafe { _mi_safe_ptr_page(p) })
-    else {
+    let Some(target_page) = (unsafe { _mi_safe_ptr_page_registered(p) }) else {
         return false;
     };
     let Some(heap_ptr) = HeapPtr::new(heap.cast_mut()) else {
@@ -300,7 +277,7 @@ pub(crate) unsafe fn mi_check_owned(p: *const c_void) -> bool {
     // Only read the immortal atomic page map; never dereference the returned
     // page metadata pointer, which could be unmapped concurrently by another
     // thread.
-    !unsafe { _mi_safe_ptr_page(p) }.is_null()
+    unsafe { _mi_safe_ptr_page_registered(p) }.is_some()
 }
 
 /// # Safety

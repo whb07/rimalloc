@@ -1,7 +1,7 @@
 //! Required types for page typestate signatures referenced in freelist_wrappers.
 
 use super::atomic::{PublishedRemoteHead, RemotePushResult};
-use super::freelist_wrappers::{AvailableFreeList, LocalFreeList, mi_block_set_next_typed};
+use super::freelist_wrappers::{AvailableFreeList, LocalFreeList};
 use super::ptr::{BlockPtr, PagePtr, ThreadHeapPtr};
 use super::validation::{FreeBlock, PoppedBlock};
 use core::{marker::PhantomData, ptr};
@@ -386,10 +386,18 @@ impl ForeignPage {
     #[inline]
     pub(crate) unsafe fn push_remote_free(self, block: BlockPtr) -> RemoteFreeTransition {
         let page_ptr = self.page();
+        let keys = unsafe { page_ptr.keys() };
         let atomic_tf = unsafe { page_ptr.thread_free_cell() };
         let mut expected = atomic_tf.load_relaxed();
         let (previous, published) = loop {
-            unsafe { mi_block_set_next_typed(page_ptr, block, expected.head()) };
+            unsafe {
+                crate::types::freelist_wrappers::mi_block_set_nextx_typed(
+                    page_ptr,
+                    block,
+                    expected.head(),
+                    keys,
+                )
+            };
             match atomic_tf.try_push(expected, block) {
                 RemotePushResult::Published { previous, head } => break (previous, head),
                 RemotePushResult::Retry { observed } => expected = observed,

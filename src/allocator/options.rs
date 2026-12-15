@@ -7,6 +7,11 @@ mod storage;
 pub(crate) use diagnostics::_mi_fputs;
 pub(crate) use diagnostics::{
     _mi_error_message_fmt, _mi_verbose_message, _mi_warning_message_fmt, assert_fail,
+    options_print,
+};
+pub(crate) use storage::{
+    option_disable, option_enable, option_get, option_get_clamp, option_get_size,
+    option_is_enabled, option_set, option_set_enabled,
 };
 
 #[repr(usize)]
@@ -110,56 +115,12 @@ pub(crate) fn option_get_fast(option: OptionId) -> i64 {
 }
 
 #[inline]
-pub(crate) fn option_get(option: OptionId) -> i64 {
-    storage::option_get(option)
-}
-
-#[inline]
-pub(crate) fn option_get_clamp(option: OptionId, min: i64, max: i64) -> i64 {
-    storage::option_get_clamp(option, min, max)
-}
-
-#[inline]
-pub(crate) fn option_get_size(option: OptionId) -> usize {
-    storage::option_get_size(option)
-}
-
-#[inline]
-pub(crate) fn option_set(option: OptionId, value: i64) {
-    storage::option_set(option, value);
-}
-
-#[inline]
-pub(crate) fn option_is_enabled(option: OptionId) -> bool {
-    storage::option_is_enabled(option)
-}
-
-#[inline]
-pub(crate) fn option_set_enabled(option: OptionId, enable: bool) {
-    storage::option_set_enabled(option, enable);
-}
-
-#[inline]
-pub(crate) fn option_enable(option: OptionId) {
-    storage::option_enable(option);
-}
-
-#[inline]
-pub(crate) fn option_disable(option: OptionId) {
-    storage::option_disable(option);
-}
-
-#[inline]
 pub(crate) fn option_eager_commit_mode() -> EagerCommitMode {
     match option_get(OptionId::ArenaEagerCommit) {
         2 => EagerCommitMode::Auto,
         1 => EagerCommitMode::Enabled,
         _ => EagerCommitMode::Disabled,
     }
-}
-
-pub(crate) fn options_print() {
-    diagnostics::options_print();
 }
 
 #[inline(never)]

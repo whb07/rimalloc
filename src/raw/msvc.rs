@@ -1,7 +1,6 @@
 //! Windows MSVC CRT allocator override exports (`mi_export_msvc_aliases`).
 
 #![cfg(windows)]
-#![allow(clippy::must_use_candidate)]
 
 use core::ffi::c_void;
 

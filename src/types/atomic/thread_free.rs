@@ -63,14 +63,14 @@ impl PublishedRemoteHead {
         self,
         page: &OwnedAbandonedPage,
     ) -> (PublishedRemoteHead, Option<DetachedRemoteList>) {
-        let page_raw = page.page().as_ptr();
-        let head_raw = self.0.as_ptr();
-        let next = unsafe { crate::types::freelist_wrappers::mi_block_next(page_raw, head_raw) };
-        if next.is_null() {
+        let page_ptr = page.page();
+        let next = unsafe {
+            crate::types::freelist_wrappers::mi_block_next(page_ptr.as_ptr(), self.0.as_ptr())
+        };
+        let Some(tail) = BlockPtr::new(next) else {
             return (self, None);
-        }
-        unsafe { crate::types::freelist_wrappers::mi_block_set_next(page_raw, head_raw, core::ptr::null_mut()) };
-        let tail = unsafe { BlockPtr::new_unchecked(next) };
+        };
+        unsafe { self.0.set_next(page_ptr, None) };
         (self, Some(DetachedRemoteList(Some(tail))))
     }
 }

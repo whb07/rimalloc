@@ -220,7 +220,8 @@ pub mod __capi {
         let Some(align) = valid_align(align) else {
             return ptr::null_mut();
         };
-        unsafe { crate::safe::realloc_in(heap, p.cast(), new_size, align, false, false) }
+        let ptr_aligned = (p.addr() & (align - 1)) == 0;
+        unsafe { crate::safe::realloc_in(heap, p.cast(), new_size, align, false, false, ptr_aligned) }
             .map_or(ptr::null_mut(), crate::types::ReallocOutcome::as_c_void)
     }
 

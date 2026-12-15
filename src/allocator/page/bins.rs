@@ -124,10 +124,10 @@ pub(crate) unsafe fn mi_page_bin_typed(page: *const Page) -> crate::types::Bin {
     unsafe { crate::types::Bin::new_unchecked(bin as u16) }
 }
 
-#[inline]
-pub(crate) unsafe fn _mi_page_stats_bin_typed(
-    page: *const Page,
-) -> crate::types::StatsBin {
+/// # Safety
+/// `page` must point to page metadata owned by this allocator.
+#[inline(never)]
+pub(crate) unsafe fn _mi_page_stats_bin(page: *const Page) -> usize {
     unsafe {
         let bin = if mi_page_is_huge(page) {
             MI_BIN_HUGE
@@ -137,19 +137,6 @@ pub(crate) unsafe fn _mi_page_stats_bin_typed(
             ))
             .as_usize()
         };
-        crate::internal::mi_assert_internal!(bin <= MI_BIN_HUGE);
-        crate::internal::mi_debug_assert!(u16::try_from(bin).is_ok());
-        // SAFETY: the assertion above proves `bin <= MI_BIN_HUGE`.
-        crate::types::StatsBin::new_unchecked(bin as u16)
-    }
-}
-
-/// # Safety
-/// `page` must point to page metadata owned by this allocator.
-#[inline(never)]
-pub(crate) unsafe fn _mi_page_stats_bin(page: *const Page) -> usize {
-    unsafe {
-        let bin = _mi_page_stats_bin_typed(page).as_usize();
         crate::internal::mi_assert_internal!(bin <= MI_BIN_HUGE);
         bin
     }

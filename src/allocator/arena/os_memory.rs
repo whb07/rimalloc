@@ -166,76 +166,41 @@ pub(super) unsafe fn mi_arena_reserve(
     let arena_commit = mi_arena_eager_commit();
 
     let adjust = overcommit && arena_commit;
-    if adjust {
-        // SAFETY: the live subprocess committed counter is atomic-compatible;
-        // this pre-adjustment prevents double charging eager overcommit.
-        unsafe {
-            (*subproc)
-                .stats
-                .committed
-                .adjust_decrease(crate::types::CommittedBytes::new(arena_reserve).get());
-        }
-    }
-
-    // SAFETY: the reserve lock stabilizes the live subprocess registry and OS
-    // callbacks through allocation, registration, and possible rollback.
-    let mut res = unsafe {
-        mi_reserve_os_memory_ex2(
-            subproc_ptr,
-            crate::types::ReservedBytes::new(arena_reserve),
-            numa_node,
-            crate::types::InitiallyCommitted(arena_commit),
-            crate::types::AllowPinned::new(allow_large),
-        )
-    };
-    if res.is_err() {
+    let try_reserve = |reserve_size: usize| {
+        let bytes = crate::types::CommittedBytes::new(reserve_size).get();
         if adjust {
+            // SAFETY: the live subprocess committed counter is atomic-compatible;
+            // this pre-adjustment prevents double charging eager overcommit.
+            unsafe { (*subproc).stats.committed.adjust_decrease(bytes) };
+        }
+        // SAFETY: the reserve lock stabilizes the live subprocess registry and OS
+        // callbacks through allocation, registration, and possible rollback.
+        let res = unsafe {
+            mi_reserve_os_memory_ex2(
+                subproc_ptr,
+                crate::types::ReservedBytes::new(reserve_size),
+                numa_node,
+                crate::types::InitiallyCommitted(arena_commit),
+                crate::types::AllowPinned::new(allow_large),
+            )
+        };
+        if res.is_err() && adjust {
             // SAFETY: failed registration did not consume the pre-adjustment;
             // restore it through the subprocess's atomic-compatible counter.
-            unsafe {
-                (*subproc)
-                    .stats
-                    .committed
-                    .adjust_increase(crate::types::CommittedBytes::new(arena_reserve).get());
-            }
+            unsafe { (*subproc).stats.committed.adjust_increase(bytes) };
         }
+        res
+    };
+
+    let mut res = try_reserve(arena_reserve);
+    if res.is_err() {
         let small_arena_reserve = if min_reserve < MI_ARENA_MIN_SIZE {
             min_reserve
         } else {
             4 * MI_ARENA_MIN_SIZE
         };
         if arena_reserve > small_arena_reserve && small_arena_reserve >= req_size {
-            if adjust {
-                // SAFETY: the smaller eager-overcommit retry needs the same
-                // atomic pre-adjustment against the live subprocess counter.
-                unsafe {
-                    (*subproc)
-                        .stats
-                        .committed
-                        .adjust_decrease(crate::types::CommittedBytes::new(small_arena_reserve).get());
-                }
-            }
-            // SAFETY: the reserve lock and function contract remain in force
-            // for the bounded smaller allocation and registration retry.
-            res = unsafe {
-                mi_reserve_os_memory_ex2(
-                    subproc_ptr,
-                    crate::types::ReservedBytes::new(small_arena_reserve),
-                    numa_node,
-                    crate::types::InitiallyCommitted(arena_commit),
-                    crate::types::AllowPinned::new(allow_large),
-                )
-            };
-            if res.is_err() && adjust {
-                // SAFETY: failed smaller registration leaves its pre-adjustment
-                // unconsumed, so restore the live atomic-compatible counter.
-                unsafe {
-                    (*subproc)
-                        .stats
-                        .committed
-                        .adjust_increase(crate::types::CommittedBytes::new(small_arena_reserve).get());
-                }
-            }
+            res = try_reserve(small_arena_reserve);
         }
     }
     res.is_ok()

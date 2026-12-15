@@ -174,9 +174,8 @@ unsafe fn release_abandoned_ownership(
 /// must describe the active reclaim-on-free policy for this operation.
 unsafe fn try_reclaim_abandoned(
     page: crate::types::OwnedAbandonedPage,
-    decision: crate::allocator::policy::ReclaimDecision,
+    reclaim_on_free: crate::types::PageReclaimOnFree,
 ) -> Result<crate::types::ActivePage, crate::types::OwnedAbandonedPage> {
-    let reclaim_on_free = decision.reclaim_on_free();
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::abandoned_reclaim_attempt();
 
@@ -242,11 +241,7 @@ unsafe fn try_reclaim_abandoned(
         )
     };
 
-    let decision = crate::allocator::policy::ReclaimDecision::new(
-        reclaim_on_free,
-        max_reclaim.as_queue_count(),
-    );
-    if let Some(max_reclaim) = decision.max_queue_count() {
+    if let Some(max_reclaim) = max_reclaim.as_queue_count() {
         // SAFETY: `owner` retains the live current-thread heap witness. The validated block size
         // selects its matching live queue, whose count remains stable under exclusive local access.
         let within_limit = unsafe {
@@ -377,11 +372,10 @@ pub(super) unsafe fn collect_after_remote_free(
         Err(page) => page,
     };
     if block_size <= MI_MEDIUM_MAX_OBJ_SIZE && reclaim_on_free.is_enabled() {
-        let decision = crate::allocator::policy::ReclaimDecision::new(reclaim_on_free, None);
         // SAFETY: the non-all-free claimed page retains stable backing, MemId,
         // associated-heap, and arena state. The validated policy permits this
         // consuming reclaim attempt; failure returns the same claim.
-        page = match unsafe { try_reclaim_abandoned(page, decision) } {
+        page = match unsafe { try_reclaim_abandoned(page, reclaim_on_free) } {
             Ok(page) => return crate::types::AbandonedDisposition::Reclaimed(page),
             Err(page) => page,
         };

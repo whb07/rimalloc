@@ -67,28 +67,30 @@ impl AllocLock {
 
     #[inline]
     pub(crate) fn lock(&self) -> AllocLockGuard<'_> {
-        while !fork_gate_try_enter() {
+        let _fork_gate = loop {
+            if let Some(guard) = ForkGateGuard::try_enter() {
+                break guard;
+            }
             crate::pal::thread_yield();
-        }
+        };
         self.lock.lock();
         AllocLockGuard {
             lock: self,
+            _fork_gate,
             _not_send: core::marker::PhantomData,
         }
     }
 
     #[inline]
     pub(crate) fn try_lock(&self) -> Option<AllocLockGuard<'_>> {
-        if !fork_gate_try_enter() {
-            return None;
-        }
+        let _fork_gate = ForkGateGuard::try_enter()?;
         if self.lock.try_lock() {
             Some(AllocLockGuard {
                 lock: self,
+                _fork_gate,
                 _not_send: core::marker::PhantomData,
             })
         } else {
-            fork_gate_exit();
             None
         }
     }
@@ -106,15 +108,17 @@ impl Default for AllocLock {
 /// that acquired them.
 pub(crate) struct AllocLockGuard<'a> {
     lock: &'a AllocLock,
+    _fork_gate: ForkGateGuard,
     _not_send: core::marker::PhantomData<*const ()>,
 }
 
 impl Drop for AllocLockGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: `self` holds exclusive ownership of `self.lock`.
+        // SAFETY: `self` holds exclusive ownership of `self.lock`. Rust drops
+        // struct fields after `Drop::drop`, so `self.lock` is unlocked before
+        // `_fork_gate` exits `FORK_GATE`.
         unsafe { self.lock.lock.unlock() };
-        fork_gate_exit();
     }
 }
 

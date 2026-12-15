@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use crate::allocator::aligned::mi_zalloc_aligned;
 use crate::allocator::alloc::mi_rezalloc;
 use crate::allocator::free::mi_free;
-use crate::internal::atomic::AllocLock;
+use crate::internal::atomic::{AllocLock, SyncSentinel};
 use crate::internal::bitmap::{BCHUNK_SIZE, Bitmap, ClaimDecision};
 use crate::pal::{self, ThreadSlot};
 use crate::types::{MI_SIZE_BITS, ThreadLocalKey};
@@ -23,7 +23,7 @@ struct TlsSlot {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ThreadLocals {
+pub(crate) struct ThreadLocals {
     count: usize,
     slots: [TlsSlot; 1],
 }
@@ -82,13 +82,8 @@ pub const MI_TLS_IDX_MAX: usize = MI_TLS_IDX_MASK;
 pub const MI_TLS_VERSION_MAX: usize = usize::MAX >> MI_TLS_IDX_BITS;
 
 /// The table every thread starts with: no slots. Never written.
-#[repr(transparent)]
-pub(crate) struct ThreadLocalsEmpty(ThreadLocals);
-
 // SAFETY: the empty table is immutable; its slot pointer is null.
-unsafe impl Sync for ThreadLocalsEmpty {}
-
-pub(crate) static THREAD_LOCALS_EMPTY: ThreadLocalsEmpty = ThreadLocalsEmpty(ThreadLocals {
+pub(crate) static THREAD_LOCALS_EMPTY: SyncSentinel<ThreadLocals> = SyncSentinel::new(ThreadLocals {
     count: 0,
     slots: [TlsSlot {
         version: 0,
@@ -98,7 +93,7 @@ pub(crate) static THREAD_LOCALS_EMPTY: ThreadLocalsEmpty = ThreadLocalsEmpty(Thr
 
 #[inline]
 fn thread_locals_empty_ptr() -> *mut ThreadLocals {
-    ptr::from_ref(&THREAD_LOCALS_EMPTY.0).cast_mut()
+    THREAD_LOCALS_EMPTY.as_ptr()
 }
 
 static THREAD_LOCALS_LOCK: AllocLock = AllocLock::new();
@@ -372,20 +367,13 @@ pub(crate) fn _mi_thread_locals_done() {
 #[inline(never)]
 pub(crate) fn _mi_thread_local_reserve(key: ThreadLocalKey) -> bool {
     let idx = mi_key_index(key);
-    let has_slot = {
-        // SAFETY: this entry creates the sole operation-scoped view of the
-        // current thread's stable TLS pointer.
-        let tls = unsafe { CurrentThreadLocals::current_unchecked() };
-        idx.get() < tls.count()
-    };
-    if has_slot {
+    // SAFETY: this entry creates the sole operation-scoped view of the
+    // current thread's stable TLS pointer and consumes it on expansion.
+    let tls = unsafe { CurrentThreadLocals::current_unchecked() };
+    if idx.get() < tls.count() {
         return true;
     }
-    // SAFETY: this slow entry holds the only current-thread view and consumes
-    // it through expansion before the TLS pointer can change.
-    unsafe { CurrentThreadLocals::current_unchecked() }
-        .expand_to_include(idx)
-        .is_some()
+    tls.expand_to_include(idx).is_some()
 }
 
 #[inline(never)]

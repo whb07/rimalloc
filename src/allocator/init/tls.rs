@@ -66,16 +66,26 @@ pub(crate) unsafe fn _mi_thread_is_initialized() -> bool {
     unsafe { crate::allocator::thread_heap::mi_theap_is_initialized(_mi_theap_default_raw()) }
 }
 
+#[inline(always)]
+unsafe fn cached_theap_for(heap: *const HeapMeta) -> Option<ThreadHeapPtr> {
+    if !heap.is_null() {
+        let theap = unsafe { _mi_theap_cached() };
+        if !theap.is_null()
+            && unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap) } == heap.cast_mut()
+        {
+            return ThreadHeapPtr::new(theap);
+        }
+    }
+    None
+}
+
 /// # Safety
 ///
 /// `heap` must be null or point to a heap object managed by this allocator.
 #[inline]
 pub(crate) unsafe fn _mi_heap_theap(heap: *const HeapMeta) -> Option<ThreadHeapPtr> {
-    if !heap.is_null() {
-        let theap = unsafe { _mi_theap_cached() };
-        if !theap.is_null() && unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap) } == heap.cast_mut() {
-            return ThreadHeapPtr::new(theap);
-        }
+    if let Some(theap) = unsafe { cached_theap_for(heap) } {
+        return Some(theap);
     }
     unsafe { _mi_heap_theap_get_or_init(heap) }
 }
@@ -85,11 +95,8 @@ pub(crate) unsafe fn _mi_heap_theap(heap: *const HeapMeta) -> Option<ThreadHeapP
 /// `heap` must be null or point to a heap object managed by this allocator.
 #[inline]
 pub(crate) unsafe fn _mi_heap_theap_peek(heap: *const HeapMeta) -> *mut ThreadHeap {
-    if !heap.is_null() {
-        let theap = unsafe { _mi_theap_cached() };
-        if !theap.is_null() && unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap) } == heap.cast_mut() {
-            return theap;
-        }
+    if let Some(theap) = unsafe { cached_theap_for(heap) } {
+        return theap.as_ptr();
     }
     unsafe { _mi_heap_theap_get_peek(heap) }
 }
@@ -158,26 +165,21 @@ pub(super) fn current_thread_id() -> usize {
 }
 
 pub(super) unsafe fn theap_default_set(theap: *mut ThreadHeap) {
-    let theap_old = unsafe { _mi_theap_default_raw() };
+    let theap_old = ThreadHeapPtr::new(unsafe { _mi_theap_default_raw() });
     crate::internal::mi_assert_internal!(!theap.is_null());
     crate::internal::mi_assert_internal!(
         unsafe { (*ThreadHeap::tld_local(theap)).thread_id } == 0
             || unsafe { (*ThreadHeap::tld_local(theap)).thread_id }
                 == crate::allocator::init::_mi_thread_id()
     );
-    let theap = unsafe { ThreadHeapPtr::new_unchecked(theap) };
-    unsafe { theap_default_set_typed(theap, ThreadHeapPtr::new(theap_old)) };
-}
-
-unsafe fn theap_default_set_typed(theap_ptr: ThreadHeapPtr, theap_old: Option<ThreadHeapPtr>) {
-    let theap_raw = theap_ptr.as_ptr();
-    let new_heap = unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap_raw) };
-    pal::tls_set::<{ ThreadSlot::THEAP_DEFAULT }>(theap_raw.cast());
+    let theap_ptr = unsafe { ThreadHeapPtr::new_unchecked(theap) };
+    let new_heap = unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap) };
+    pal::tls_set::<{ ThreadSlot::THEAP_DEFAULT }>(theap.cast());
 
     if !new_heap.is_null() {
         // SAFETY: default thread-heap publication writes the validated local heap pointer into the selected TLS backend.
         unsafe {
-            crate::pal::thread_exit_hook_arm(core::ptr::NonNull::new(theap_raw));
+            crate::pal::thread_exit_hook_arm(Some(theap_ptr.as_non_null()));
         };
         if crate::allocator::init::_mi_is_heap_main(new_heap) {
             mi_theap_main_tls_set(Some(theap_ptr));
@@ -187,7 +189,8 @@ unsafe fn theap_default_set_typed(theap_ptr: ThreadHeapPtr, theap_old: Option<Th
             // do this when clearing `THEAP_DEFAULT` to the empty sentinel on
             // thread teardown, or lazy-key backends allocate `THEAP_MAIN`
             // inside the exit destructor right before `theaps_done` clears it.
-            let old_heap = unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap_old.as_ptr()) };
+            let old_heap =
+                unsafe { crate::allocator::thread_heap::_mi_theap_heap(theap_old.as_ptr()) };
             if !old_heap.is_null() && crate::allocator::init::_mi_is_heap_main(old_heap) {
                 mi_theap_main_tls_set(Some(theap_old));
             }
@@ -209,14 +212,6 @@ pub(super) unsafe fn theap_cached_set(theap: *mut ThreadHeap) {
     if ptr::eq(prev, stored) {
         return;
     }
-    unsafe { theap_cached_set_typed(stored, ThreadHeapPtr::new(theap), ThreadHeapPtr::new(prev)) };
-}
-
-unsafe fn theap_cached_set_typed(
-    stored: *mut ThreadHeap,
-    theap: Option<ThreadHeapPtr>,
-    prev: Option<ThreadHeapPtr>,
-) {
     pal::tls_set::<{ ThreadSlot::THEAP_CACHED }>(stored.cast());
 
     // SAFETY: TLS now holds the new live thread-heap pointer before its AcqRel
@@ -225,10 +220,10 @@ unsafe fn theap_cached_set_typed(
     // Preserve new incref before old decref; the latter is terminal, so `prev`
     // is not accessed afterward.
     unsafe {
-        if let Some(theap) = theap {
+        if let Some(theap) = ThreadHeapPtr::new(theap) {
             _mi_theap_incref_typed(theap);
         }
-        if let Some(prev) = prev {
+        if let Some(prev) = ThreadHeapPtr::new(prev) {
             mi_theap_decref_inline(prev);
         }
     }

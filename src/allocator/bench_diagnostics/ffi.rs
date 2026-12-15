@@ -1,16 +1,10 @@
 //! Exported C ABI shims for benchmark diagnostics and fixtures.
 
-#[cfg(test)]
-use core::ffi::c_ulonglong;
 use core::ffi::{c_char, c_void};
 use core::fmt;
 use core::ptr;
-#[cfg(test)]
-use core::sync::atomic::Ordering;
 
 use super::fixture::PageBatchBenchFixture;
-#[cfg(test)]
-use super::{COUNTER_COUNT, COUNTERS};
 use super::{page_occupancy, reset_counters, write_diagnostics_json};
 
 /// Create an opaque page-batch slow-path benchmark fixture.
@@ -67,12 +61,6 @@ pub unsafe extern "C" fn mi_bench_page_batch_fixture_destroy(fixture: *mut c_voi
     }
 }
 
-#[cfg(test)]
-#[repr(C)]
-pub(super) struct mi_bench_diagnostics_snapshot_t {
-    pub(super) values: [c_ulonglong; COUNTER_COUNT],
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_bench_diagnostics_reset() {
     reset_counters();
@@ -94,23 +82,6 @@ pub unsafe extern "C" fn mi_bench_page_occupancy(
         capacity_bytes_out.write(capacity_bytes);
     }
     capacity_bytes != 0
-}
-
-/// # Safety
-/// `out` must be null or point to writable storage for one snapshot.
-#[cfg(test)]
-pub(super) unsafe extern "C" fn mi_bench_diagnostics_snapshot(
-    out: *mut mi_bench_diagnostics_snapshot_t,
-) -> bool {
-    if out.is_null() {
-        return false;
-    }
-    unsafe {
-        for (idx, counter) in COUNTERS.iter().enumerate() {
-            (*out).values[idx] = counter.load(Ordering::Relaxed) as c_ulonglong;
-        }
-    }
-    true
 }
 
 struct JsonBuf {

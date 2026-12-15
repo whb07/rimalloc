@@ -219,18 +219,27 @@ pub(crate) const TLS_LAZY_COLD_SLOTS: bool = <backend::Tls as Tls>::LAZY_COLD_SL
 /// Reads the calling thread's slot `SLOT`, a [`ThreadSlot`] index.
 #[inline(always)]
 pub(crate) fn tls_get<const SLOT: usize>() -> *mut c_void {
+    const {
+        assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+    }
     <backend::Tls as Tls>::get::<SLOT>()
 }
 
 /// Writes the calling thread's slot `SLOT`, a [`ThreadSlot`] index.
 #[inline(always)]
 pub(crate) fn tls_set<const SLOT: usize>(value: *mut c_void) {
+    const {
+        assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+    }
     <backend::Tls as Tls>::set::<SLOT>(value);
 }
 
 /// See [`Tls::slot_exists`].
 #[inline(always)]
 pub(crate) fn tls_slot_exists<const SLOT: usize>() -> bool {
+    const {
+        assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
+    }
     <backend::Tls as Tls>::slot_exists::<SLOT>()
 }
 

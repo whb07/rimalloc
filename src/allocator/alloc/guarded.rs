@@ -4,7 +4,6 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 
-use crate::allocator::init::_mi_theap_default;
 use crate::allocator::options::{_mi_error_message_fmt, OptionId, option_is_enabled};
 use crate::allocator::os::_mi_os_page_size_typed;
 use crate::allocator::page::{
@@ -12,7 +11,6 @@ use crate::allocator::page::{
     mi_page_set_has_interior_pointers,
 };
 use crate::allocator::page_map::_mi_ptr_page;
-use crate::allocator::thread_heap::mi_theap_is_initialized;
 use crate::allocator::tracking::{mi_track_align, mi_track_malloc, mi_track_mem_defined};
 use crate::internal::{_mi_align_up, _mi_is_aligned, MI_GUARDED};
 use crate::types::{
@@ -209,33 +207,23 @@ pub(crate) unsafe fn _mi_theap_malloc_guarded(
     // SAFETY: tracking observes the live initialized guarded allocation before
     // it is published to the caller.
     unsafe { mi_track_malloc(p, obj_size, zero) };
-    // SAFETY: the caller-provided raw heap is either initialized or a supported
-    // default/lazy value while the initialized-state probe is evaluated.
-    let stats_theap = unsafe {
-        if mi_theap_is_initialized(theap) {
-            theap
-        } else {
-            _mi_theap_default()
-        }
-    };
-    // SAFETY: allocator lifecycle keeps the selected default heap live; this
-    // current-thread epoch exclusively updates its guarded/requested statistics.
-    if unsafe { mi_theap_is_initialized(stats_theap) } {
-        unsafe { (*stats_theap).stats.malloc_guarded_count.increase(1) };
-        if MI_STAT {
-            unsafe {
-                // `_mi_page_malloc_zero_typed` only accounts `malloc_requested`
-                // for non-huge blocks (`bsize <= MI_LARGE_MAX_OBJ_SIZE`), and
-                // records `req_size - MI_PADDING_SIZE`. Mirror that condition
-                // so guarded allocations never drift `malloc_requested` negative.
-                if allocated.usable <= crate::types::MI_LARGE_MAX_OBJ_SIZE {
-                    (*stats_theap)
-                        .stats
-                        .malloc_requested
-                        .adjust_decrease(req_size - MI_PADDING_SIZE);
-                }
-                (*stats_theap).stats.malloc_requested.increase(size);
+    // SAFETY: `theap_typed` was resolved above to an initialized live
+    // current-thread heap; this epoch exclusively updates its guarded stats.
+    let stats_theap = theap_typed.as_ptr();
+    unsafe { (*stats_theap).stats.malloc_guarded_count.increase(1) };
+    if MI_STAT {
+        unsafe {
+            // `_mi_page_malloc_zero_typed` only accounts `malloc_requested`
+            // for non-huge blocks (`bsize <= MI_LARGE_MAX_OBJ_SIZE`), and
+            // records `req_size - MI_PADDING_SIZE`. Mirror that condition
+            // so guarded allocations never drift `malloc_requested` negative.
+            if allocated.usable <= crate::types::MI_LARGE_MAX_OBJ_SIZE {
+                (*stats_theap)
+                    .stats
+                    .malloc_requested
+                    .adjust_decrease(req_size - MI_PADDING_SIZE);
             }
+            (*stats_theap).stats.malloc_requested.increase(size);
         }
     }
     // Guarded blocks defer exact usable capacity to `resolve_usable` / `mi_usable_size`.

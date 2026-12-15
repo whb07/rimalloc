@@ -1,8 +1,6 @@
 //! C++ `operator new` / `operator delete` override exports and C++ shim bridge
 //! (`mi_export_cxx_aliases`).
 
-#![allow(clippy::must_use_candidate)]
-
 mod cxx_shim_bridge {
     use core::ffi::c_void;
 

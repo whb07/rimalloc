@@ -1,11 +1,11 @@
-use core::ffi::{c_char, c_ulonglong};
+use core::ffi::c_char;
 use core::ptr;
 use core::sync::atomic::Ordering;
 
 use super::ffi::{
-    mi_bench_diagnostics_json, mi_bench_diagnostics_snapshot, mi_bench_diagnostics_snapshot_t,
-    mi_bench_page_batch_fixture_destroy, mi_bench_page_batch_fixture_new,
-    mi_bench_page_batch_fixture_prepare, mi_bench_page_batch_fixture_run, mi_bench_page_occupancy,
+    mi_bench_diagnostics_json, mi_bench_page_batch_fixture_destroy,
+    mi_bench_page_batch_fixture_new, mi_bench_page_batch_fixture_prepare,
+    mi_bench_page_batch_fixture_run, mi_bench_page_occupancy,
 };
 use super::fixture::PageBatchKind;
 use super::*;
@@ -14,24 +14,8 @@ fn test_lock() -> test_support::Guard {
     test_support::lock()
 }
 
-#[test]
-fn snapshot_rejects_null_and_copies_counter_values() {
-    let _guard = test_lock();
-    mi_bench_diagnostics_reset();
-
-    let counter = Counter::ReabandonFailAlreadyMapped;
-    let sentinel = u64::MAX / 4;
-    COUNTERS[counter as usize].store(sentinel, Ordering::Relaxed);
-
-    assert!(!unsafe { mi_bench_diagnostics_snapshot(core::ptr::null_mut()) });
-
-    let mut snapshot = mi_bench_diagnostics_snapshot_t {
-        values: [0; COUNTER_COUNT],
-    };
-    assert!(unsafe { mi_bench_diagnostics_snapshot(&mut snapshot) });
-    assert!(snapshot.values[counter as usize] >= sentinel as c_ulonglong);
-
-    mi_bench_diagnostics_reset();
+fn counter(c: Counter) -> u64 {
+    COUNTERS[c as usize].load(Ordering::Relaxed)
 }
 
 #[test]
@@ -39,11 +23,7 @@ fn remote_free_retry_counter_is_reported() {
     let _guard = test_lock();
     mi_bench_diagnostics_reset();
     remote_free_cas_retry();
-    let mut snapshot = mi_bench_diagnostics_snapshot_t {
-        values: [0; COUNTER_COUNT],
-    };
-    assert!(unsafe { mi_bench_diagnostics_snapshot(&mut snapshot) });
-    assert_eq!(snapshot.values[Counter::RemoteFreeCasRetries as usize], 1);
+    assert_eq!(counter(Counter::RemoteFreeCasRetries), 1);
     mi_bench_diagnostics_reset();
 }
 
@@ -55,16 +35,10 @@ fn diagnostic_counters_ignore_non_owner_threads() {
     std::thread::spawn(remote_free_cas_retry)
         .join()
         .expect("diagnostic worker thread");
-    assert_eq!(
-        COUNTERS[Counter::RemoteFreeCasRetries as usize].load(Ordering::Relaxed),
-        0
-    );
+    assert_eq!(counter(Counter::RemoteFreeCasRetries), 0);
 
     remote_free_cas_retry();
-    assert_eq!(
-        COUNTERS[Counter::RemoteFreeCasRetries as usize].load(Ordering::Relaxed),
-        1
-    );
+    assert_eq!(counter(Counter::RemoteFreeCasRetries), 1);
     mi_bench_diagnostics_reset();
 }
 
@@ -89,30 +63,25 @@ fn collection_counter_relationships_and_histograms_are_consistent() {
     page_queue_selected(6);
     page_queue_selected(9);
 
-    let mut snapshot = mi_bench_diagnostics_snapshot_t {
-        values: [0; COUNTER_COUNT],
-    };
-    assert!(unsafe { mi_bench_diagnostics_snapshot(&mut snapshot) });
-    let value = |counter: Counter| snapshot.values[counter as usize];
-    assert_eq!(value(Counter::PageFreeCollectCalls), 3);
-    assert_eq!(value(Counter::PageFreeCollectForce), 1);
-    assert_eq!(value(Counter::PageFreeCollectNoForce), 2);
-    assert_eq!(value(Counter::PageFreeCollectLocalForce), 1);
-    assert_eq!(value(Counter::PageFreeCollectLocalNoForce), 1);
-    assert_eq!(value(Counter::PageFreeCollectAbandonedNoForce), 1);
-    assert_eq!(value(Counter::RemoteListsDetached), 3);
-    assert_eq!(value(Counter::RemoteListBlocksScanned), 70);
-    assert_eq!(value(Counter::RemoteListLen1), 1);
-    assert_eq!(value(Counter::RemoteListLen2To4), 1);
-    assert_eq!(value(Counter::RemoteListLen65Plus), 1);
-    assert_eq!(value(Counter::LocalTailScanCalls), 1);
-    assert_eq!(value(Counter::LocalTailBlocksScanned), 7);
-    assert_eq!(value(Counter::OwnershipReleaseCasAttempts), 2);
-    assert_eq!(value(Counter::OwnershipReleaseCasRetries), 1);
-    assert_eq!(value(Counter::PageQueueSelectedFirst), 1);
-    assert_eq!(value(Counter::PageQueueSelected2To4), 1);
-    assert_eq!(value(Counter::PageQueueSelected5To8), 1);
-    assert_eq!(value(Counter::PageQueueSelected9Plus), 1);
+    assert_eq!(counter(Counter::PageFreeCollectCalls), 3);
+    assert_eq!(counter(Counter::PageFreeCollectForce), 1);
+    assert_eq!(counter(Counter::PageFreeCollectNoForce), 2);
+    assert_eq!(counter(Counter::PageFreeCollectLocalForce), 1);
+    assert_eq!(counter(Counter::PageFreeCollectLocalNoForce), 1);
+    assert_eq!(counter(Counter::PageFreeCollectAbandonedNoForce), 1);
+    assert_eq!(counter(Counter::RemoteListsDetached), 3);
+    assert_eq!(counter(Counter::RemoteListBlocksScanned), 70);
+    assert_eq!(counter(Counter::RemoteListLen1), 1);
+    assert_eq!(counter(Counter::RemoteListLen2To4), 1);
+    assert_eq!(counter(Counter::RemoteListLen65Plus), 1);
+    assert_eq!(counter(Counter::LocalTailScanCalls), 1);
+    assert_eq!(counter(Counter::LocalTailBlocksScanned), 7);
+    assert_eq!(counter(Counter::OwnershipReleaseCasAttempts), 2);
+    assert_eq!(counter(Counter::OwnershipReleaseCasRetries), 1);
+    assert_eq!(counter(Counter::PageQueueSelectedFirst), 1);
+    assert_eq!(counter(Counter::PageQueueSelected2To4), 1);
+    assert_eq!(counter(Counter::PageQueueSelected5To8), 1);
+    assert_eq!(counter(Counter::PageQueueSelected9Plus), 1);
     mi_bench_diagnostics_reset();
 }
 
@@ -123,18 +92,8 @@ fn validation_failure_reasons_are_distinct() {
     remote_validation_failure(crate::types::BatchValidationError::DifferentPage);
     remote_validation_failure(crate::types::BatchValidationError::InvalidLink);
 
-    let mut snapshot = mi_bench_diagnostics_snapshot_t {
-        values: [0; COUNTER_COUNT],
-    };
-    assert!(unsafe { mi_bench_diagnostics_snapshot(&mut snapshot) });
-    assert_eq!(
-        snapshot.values[Counter::RemoteValidationDifferentPage as usize],
-        1
-    );
-    assert_eq!(
-        snapshot.values[Counter::RemoteValidationInvalidLink as usize],
-        1
-    );
+    assert_eq!(counter(Counter::RemoteValidationDifferentPage), 1);
+    assert_eq!(counter(Counter::RemoteValidationInvalidLink), 1);
     mi_bench_diagnostics_reset();
 }
 

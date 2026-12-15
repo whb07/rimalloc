@@ -70,10 +70,7 @@ impl contract::Memory for Os {
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
-        let protect_flags = match req.commit {
-            crate::pal::CommitMode::Commit => sys::PROT_READ | sys::PROT_WRITE,
-            crate::pal::CommitMode::ReserveOnly => sys::PROT_NONE,
-        };
+        let protect_flags = posix::commit_prot(req.commit);
         let mut flags = sys::MAP_PRIVATE | sys::MAP_ANONYMOUS;
         if req.overcommit {
             flags |= sys::MAP_NORESERVE;

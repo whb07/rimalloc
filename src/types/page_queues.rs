@@ -1,8 +1,8 @@
 //! DT-10: Page queue types.
 
+use super::constants::PageQueue;
 use super::ptr::{PagePtr, PageQueuePtr};
 use core::marker::PhantomData;
-use core::mem::size_of;
 
 #[derive(Debug)]
 pub(crate) enum NormalQueue {}
@@ -35,7 +35,7 @@ impl NormalPageQueue {
     #[inline(always)]
     pub(crate) unsafe fn new_non_full(ptr: PageQueuePtr) -> Option<Self> {
         let block_size = unsafe { ptr.block_size()? };
-        if block_size.get() <= crate::types::MI_LARGE_MAX_OBJ_SIZE + size_of::<usize>() {
+        if block_size.get() <= PageQueue::HUGE_BLOCK_SIZE {
             Some(Self(ptr))
         } else {
             None
@@ -67,7 +67,7 @@ impl HugePageQueue {
     #[inline(always)]
     pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
         let block_size = unsafe { ptr.block_size()? };
-        if block_size.get() == crate::types::MI_LARGE_MAX_OBJ_SIZE + size_of::<usize>() {
+        if block_size.get() == PageQueue::HUGE_BLOCK_SIZE {
             Some(Self(ptr))
         } else {
             None
@@ -87,10 +87,11 @@ pub(crate) struct FullPageQueue(PageQueuePtr);
 impl FullPageQueue {
     /// # Safety
     /// `ptr` must point to initialized page queue metadata.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
         let block_size = unsafe { ptr.block_size()? };
-        if block_size.get() == crate::types::MI_LARGE_MAX_OBJ_SIZE + (2 * size_of::<usize>()) {
+        if block_size.get() == PageQueue::FULL_BLOCK_SIZE {
             Some(Self(ptr))
         } else {
             None
@@ -140,6 +141,7 @@ impl QueuedPage<NormalQueue> {
 
     /// # Safety
     /// `page` and `queue` must belong to the same initialized heap metadata.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn try_queue(
         page: crate::types::ActivePage,
@@ -194,18 +196,6 @@ impl QueuedPage<NormalQueue> {
 
     #[inline(always)]
     /// # Safety
-    /// The page and normal queue must remain live with `self.page` still linked
-    /// in `self.queue`. The caller must exclusively own unlinking and stabilize
-    /// all adjacent page links and queue metadata for the operation.
-    pub(crate) unsafe fn remove(self) -> crate::types::ActivePage {
-        unsafe {
-            crate::allocator::page::mi_page_queue_remove_typed(self.queue, self.page);
-            crate::types::ActivePage::new_unchecked(self.page)
-        }
-    }
-
-    #[inline(always)]
-    /// # Safety
     /// `self` must remain linked in its live normal queue and `to` must be the
     /// owning heap's live full queue. The caller must exclusively own the move,
     /// adjacent links, queue metadata, and in-full flag transition.
@@ -245,6 +235,7 @@ impl QueuedPage<FullQueue> {
 
     /// # Safety
     /// `page` and `queue` must belong to the same initialized heap metadata.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn try_queue_full(
         page: crate::types::FullPage,
@@ -279,18 +270,6 @@ impl QueuedPage<FullQueue> {
                 self.page,
             );
             crate::allocator::page::mi_page_set_in_full(self.page.as_ptr(), false);
-            crate::types::ActivePage::new_unchecked(self.page)
-        }
-    }
-
-    #[inline(always)]
-    /// # Safety
-    /// The page and full queue must remain live with `self.page` still linked
-    /// in `self.queue`. The caller must exclusively own unlinking and stabilize
-    /// all adjacent page links and queue metadata for the operation.
-    pub(crate) unsafe fn remove(self) -> crate::types::ActivePage {
-        unsafe {
-            crate::allocator::page::mi_page_queue_remove_typed(self.queue, self.page);
             crate::types::ActivePage::new_unchecked(self.page)
         }
     }

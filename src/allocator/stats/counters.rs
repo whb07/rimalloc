@@ -370,7 +370,7 @@ macro_rules! define_stats_structs {
 for_each_stat_field!(define_stats_structs);
 
 #[cfg(feature = "bench-diagnostics")]
-pub(super) fn stats_get_bin_size(bin: usize) -> usize {
+pub(crate) fn stats_get_bin_size(bin: usize) -> usize {
     u16::try_from(bin)
         .ok()
         .and_then(StatsBin::new)

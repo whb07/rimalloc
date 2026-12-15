@@ -1,7 +1,5 @@
 use core::num::NonZeroU16;
 
-use crate::types::PageReclaimOnFree;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ThreadHeapPolicy {
     allow_page_reclaim: bool,
@@ -56,7 +54,7 @@ impl ThreadHeapPolicy {
 pub(crate) struct PageFullRetain(i64);
 
 impl PageFullRetain {
-    pub(super) const fn new(value: i64) -> Self {
+    pub(crate) const fn new(value: i64) -> Self {
         Self(value)
     }
 
@@ -90,6 +88,7 @@ impl GenericMaintenanceInterval {
         Self(value)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) const fn get(self) -> i64 {
         self.0
@@ -112,32 +111,4 @@ pub(crate) enum ReclaimContext {
     SameThreadHeap,
     CrossThreadHeap,
     ThreadPool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReclaimDecision {
-    reclaim_on_free: PageReclaimOnFree,
-    max_queue_count: Option<usize>,
-}
-
-impl ReclaimDecision {
-    pub(crate) const fn new(
-        reclaim_on_free: PageReclaimOnFree,
-        max_queue_count: Option<usize>,
-    ) -> Self {
-        Self {
-            reclaim_on_free,
-            max_queue_count,
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn reclaim_on_free(self) -> PageReclaimOnFree {
-        self.reclaim_on_free
-    }
-
-    #[inline(always)]
-    pub(crate) const fn max_queue_count(self) -> Option<usize> {
-        self.max_queue_count
-    }
 }

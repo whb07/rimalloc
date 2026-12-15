@@ -18,7 +18,6 @@ EXPORT_FILE_CLASSIFICATION = {
     "src/pal/mod.rs": "runtime-boundary",
     "src/pal/tls/elf.rs": "runtime-boundary",
     "src/raw/cxx.rs": "malloc-cxx-override",
-    "src/raw/fast_override.rs": "malloc-cxx-override",
     "src/raw/libc_unix.rs": "malloc-cxx-override",
     "src/raw/macos_interpose.rs": "runtime-boundary",
     "src/raw/msvc.rs": "malloc-cxx-override",

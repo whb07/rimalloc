@@ -22,9 +22,6 @@ unsafe impl RawLock for Lock {
         {
             // Waiters spin on a shared read, not on the exchange.
             while self.0.load(Ordering::Relaxed) != 0 {
-                #[cfg(any(mi_pal = "hooks", target_os = "none"))]
-                super::relax();
-                #[cfg(not(any(mi_pal = "hooks", target_os = "none")))]
                 core::hint::spin_loop();
             }
         }

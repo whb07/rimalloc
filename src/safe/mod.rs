@@ -97,16 +97,23 @@ fn allocate_in(
     Ok(unsafe { finish_slice(block, layout.size()) })
 }
 
+#[inline(always)]
+fn is_aligned_pow2(ptr: *const u8, align: usize) -> bool {
+    debug_assert!(align.is_power_of_two());
+    (ptr.addr() & (align - 1)) == 0
+}
+
 /// Reallocates `ptr` to `new_size > 0` bytes aligned to the power of two
 /// `new_align`, in `heap_ptr` or the calling thread's default heap.
 ///
 /// This is the one place that chooses between the plain and the aligned
 /// reallocation paths: the plain one keeps a block in place, so it is only
-/// taken when `ptr` already has the alignment.
+/// taken when `ptr` already has the alignment (`ptr_aligned`).
 ///
 /// # Safety
-/// `ptr` must be null or a live allocation of this allocator, and `heap_ptr`,
-/// if any, a live heap that the calling thread may allocate from.
+/// `ptr` must be null or a live allocation of this allocator, `heap_ptr`,
+/// if any, a live heap that the calling thread may allocate from, and when
+/// `ptr_aligned` is `true`, `ptr` must already be aligned to `new_align`.
 #[inline]
 pub(crate) unsafe fn realloc_in(
     heap_ptr: Option<NonNull<HeapMeta>>,
@@ -115,9 +122,10 @@ pub(crate) unsafe fn realloc_in(
     new_align: usize,
     zero: bool,
     in_place_grow: bool,
+    ptr_aligned: bool,
 ) -> Option<crate::types::ReallocOutcome> {
-    let natural = aligned::mi_malloc_satisfies_alignment(new_size, new_align)
-        && (ptr as usize).is_multiple_of(new_align);
+    debug_assert!(!ptr_aligned || is_aligned_pow2(ptr, new_align));
+    let natural = ptr_aligned && aligned::mi_malloc_satisfies_alignment(new_size, new_align);
     // SAFETY: forwarded from the caller's contract.
     unsafe {
         match (heap_ptr, natural) {
@@ -187,11 +195,11 @@ unsafe fn resize_in(
             )
         });
     }
-    if new_layout.align() <= old_layout.align()
-        || (ptr.as_ptr() as usize).is_multiple_of(new_layout.align())
+    if new_layout.align() <= old_layout.align() || is_aligned_pow2(ptr.as_ptr(), new_layout.align())
     {
         let in_place_grow = new_layout.size() >= old_layout.size();
-        // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`.
+        // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`,
+        // and the branch condition proves `ptr` is aligned to `new_layout.align()`.
         let outcome = unsafe {
             realloc_in(
                 heap_ptr,
@@ -200,6 +208,7 @@ unsafe fn resize_in(
                 new_layout.align(),
                 false,
                 in_place_grow,
+                true,
             )
         }
         .ok_or(AllocError)?;
@@ -219,10 +228,10 @@ unsafe fn grow_zeroed_in(
     if old_layout.size() == 0 {
         return allocate_in(heap_ptr, new_layout, true);
     }
-    if new_layout.align() <= old_layout.align()
-        || (ptr.as_ptr() as usize).is_multiple_of(new_layout.align())
+    if new_layout.align() <= old_layout.align() || is_aligned_pow2(ptr.as_ptr(), new_layout.align())
     {
-        // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`.
+        // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`,
+        // and the branch condition proves `ptr` is aligned to `new_layout.align()`.
         // Zero-aware realloc keeps freshly mapped OS zero pages demand-zeroed when moving.
         let outcome = unsafe {
             realloc_in(
@@ -230,6 +239,7 @@ unsafe fn grow_zeroed_in(
                 ptr.as_ptr(),
                 new_layout.size(),
                 new_layout.align(),
+                true,
                 true,
                 true,
             )
@@ -495,6 +505,7 @@ unsafe impl GlobalAlloc for Rimalloc {
                 layout.align(),
                 false,
                 new_size >= layout.size(),
+                true,
             )
         }
         .map_or(ptr::null_mut(), crate::types::ReallocOutcome::as_ptr)

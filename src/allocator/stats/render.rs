@@ -138,47 +138,36 @@ fn stat_print_ex(
     notok: Option<&str>,
 ) {
     out.print(format_args!("  {msg:<10}:"));
+    let scale = match unit {
+        StatUnit::Count => AmountScale::Count,
+        StatUnit::Bytes => AmountScale::Bytes(1),
+        StatUnit::BytesNoSuffix => AmountScale::BytesNoSuffix,
+        StatUnit::Blocks(block_size) => AmountScale::Bytes(block_size),
+    };
+    print_amount(stat.peak, scale, out, true);
+    print_amount(stat.total, scale, out, true);
+    print_amount(stat.current, scale, out, true);
     match unit {
         StatUnit::Count => {
-            print_amount(stat.peak, AmountScale::Count, out, true);
-            print_amount(stat.total, AmountScale::Count, out, true);
-            print_amount(stat.current, AmountScale::Count, out, true);
             out.print(format_args!("\n"));
+            return;
         }
-        StatUnit::Bytes | StatUnit::BytesNoSuffix | StatUnit::Blocks(_) => {
-            match unit {
-                StatUnit::Bytes => {
-                    print_amount(stat.peak, AmountScale::Bytes(1), out, true);
-                    print_amount(stat.total, AmountScale::Bytes(1), out, true);
-                    print_amount(stat.current, AmountScale::Bytes(1), out, true);
-                    out.print(format_args!("{:>24}", ""));
-                }
-                StatUnit::BytesNoSuffix => {
-                    print_amount(stat.peak, AmountScale::BytesNoSuffix, out, true);
-                    print_amount(stat.total, AmountScale::BytesNoSuffix, out, true);
-                    print_amount(stat.current, AmountScale::BytesNoSuffix, out, true);
-                    out.print(format_args!("{:>24}", ""));
-                }
-                StatUnit::Blocks(block_size) => {
-                    let scale = AmountScale::Bytes(block_size);
-                    print_amount(stat.peak, scale, out, true);
-                    print_amount(stat.total, scale, out, true);
-                    print_amount(stat.current, scale, out, true);
-                    print_amount(block_size, AmountScale::Bytes(1), out, true);
-                    if block_size == 1 {
-                        out.print(format_args!("{:>12}", " "));
-                    } else {
-                        print_amount(stat.total, AmountScale::Count, out, true);
-                    }
-                }
-                StatUnit::Count => unreachable!(),
-            }
-            if stat.current != 0 {
-                out.print(format_args!("  {}\n", notok.unwrap_or("not all freed")));
+        StatUnit::Bytes | StatUnit::BytesNoSuffix => {
+            out.print(format_args!("{:>24}", ""));
+        }
+        StatUnit::Blocks(block_size) => {
+            print_amount(block_size, AmountScale::Bytes(1), out, true);
+            if block_size == 1 {
+                out.print(format_args!("{:>12}", " "));
             } else {
-                out.print(format_args!("  ok\n"));
+                print_amount(stat.total, AmountScale::Count, out, true);
             }
         }
+    }
+    if stat.current != 0 {
+        out.print(format_args!("  {}\n", notok.unwrap_or("not all freed")));
+    } else {
+        out.print(format_args!("  ok\n"));
     }
 }
 
@@ -326,13 +315,13 @@ pub(super) fn stats_print(stats: &LocalStats) {
         stat_counter_print(&stats.reset_calls, "resets", out);
         stat_counter_print(&stats.purge_calls, "purges", out);
         stat_counter_print(&stats.malloc_guarded_count, "guarded", out);
-        stat_print_ex(&stats.theaps, "theaps", StatUnit::Count, out, Some(""));
-        stat_print_ex(&stats.heaps, "heaps", StatUnit::Count, out, Some(""));
+        stat_print(&stats.theaps, "theaps", StatUnit::Count, out);
+        stat_print(&stats.heaps, "heaps", StatUnit::Count, out);
         stat_counter_print(&stats.heaps_delete_wait, "heap waits", out);
         out.print(format_args!("\n"));
 
         print_header("process", out);
-        stat_print_ex(&stats.threads, "threads", StatUnit::Count, out, Some(""));
+        stat_print(&stats.threads, "threads", StatUnit::Count, out);
         out.print(format_args!(
             "  {:<10}: {:>5}\n",
             "numa nodes",

@@ -165,10 +165,7 @@ impl PagePtr {
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn used(self) -> UsedBlockCount {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the page metadata live and grants readable
-        // access to its initialized `used` field for this copy.
-        UsedBlockCount::new(unsafe { ptr::read(ptr::addr_of!((*raw).used)) })
+        unsafe { Page::used_count(self.as_ptr()) }
     }
 
     /// # Safety
@@ -178,10 +175,7 @@ impl PagePtr {
     /// current initialized, stable capacity.
     #[inline(always)]
     pub(crate) unsafe fn set_used(self, used: UsedBlockCount) {
-        let raw = self.as_ptr();
-        // SAFETY: the caller grants exclusive access to the in-bounds `used`
-        // field in live page backing; the coupled capacity bound was proven.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).used), used.get()) };
+        unsafe { Page::set_used_count(self.as_ptr(), used) };
     }
 
     /// # Safety
@@ -189,31 +183,14 @@ impl PagePtr {
     /// `used <= capacity <= reserved`.
     #[inline(always)]
     pub(crate) unsafe fn capacity(self) -> PageCapacity {
-        let raw = self.as_ptr();
-        // SAFETY: the caller's initialized-page contract permits a stable
-        // snapshot of the coupled used/capacity/reserved fields.
-        let used = unsafe { self.used() };
-        // SAFETY: the same stable page snapshot permits reading `reserved`.
-        let reserved = unsafe { self.reserved() };
-        // SAFETY: `raw` remains live and readable throughout this snapshot;
-        // the caller also guarantees the initialized capacity invariant.
-        let capacity = unsafe { ptr::read(ptr::addr_of!((*raw).capacity)) };
-        crate::internal::mi_assert_internal!(used.get() <= capacity);
-        crate::internal::mi_assert_internal!(capacity <= reserved.get());
-        PageCapacity::new(used, capacity, reserved)
-            // SAFETY: the caller guarantees these page counts satisfy the
-            // invariant; this fallback preserves release behavior if assertions vanish.
-            .unwrap_or_else(|| unsafe { PageCapacity::new_unchecked(capacity) })
+        unsafe { Page::capacity_count(self.as_ptr()) }
     }
 
     /// # Safety
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn reserved(self) -> ReservedBlockCount {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized page live and readable
-        // while its reserved-block count is copied.
-        ReservedBlockCount::new(unsafe { ptr::read(ptr::addr_of!((*raw).reserved)) })
+        unsafe { Page::reserved_count(self.as_ptr()) }
     }
 
     /// # Safety
@@ -339,29 +316,7 @@ impl PagePtr {
     /// initialized `keys` field must be stable and readable for this snapshot.
     #[inline(always)]
     pub(crate) unsafe fn keys(self) -> PageKeys {
-        #[cfg(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        ))]
-        {
-            let raw = self.as_ptr();
-            // SAFETY: the caller keeps the initialized page live and its
-            // encoding keys stable and readable for this two-word snapshot.
-            PageKeys::from_raw(unsafe { ptr::read(ptr::addr_of!((*raw).keys)) })
-        }
-
-        #[cfg(not(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        )))]
-        {
-            let _ = self;
-            PageKeys::from_raw([0, 0])
-        }
+        unsafe { Page::keys(self.as_ptr()) }
     }
 
     /// # Safety
@@ -371,28 +326,7 @@ impl PagePtr {
     /// replace that field before any encoded-list operation can observe it.
     #[inline(always)]
     pub(crate) unsafe fn set_keys(self, keys: PageKeys) {
-        #[cfg(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        ))]
-        {
-            let raw = self.as_ptr();
-            // SAFETY: the caller exclusively owns the in-bounds keys field in
-            // live page backing; `keys` is its complete initialized value.
-            unsafe { ptr::write(ptr::addr_of_mut!((*raw).keys), *keys.as_raw()) };
-        }
-
-        #[cfg(not(any(
-            feature = "secure",
-            debug_assertions,
-            feature = "track-valgrind",
-            feature = "track-asan"
-        )))]
-        {
-            let _ = (self, keys);
-        }
+        unsafe { Page::set_keys(self.as_ptr(), keys) }
     }
 
     /// # Safety

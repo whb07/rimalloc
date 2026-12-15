@@ -12,7 +12,7 @@ use crate::allocator::options::{option_get, option_is_enabled};
 use crate::allocator::options::{OptionId, options_post_init};
 use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
-use crate::types::{HeapPtr, SubprocPtr};
+use crate::types::HeapPtr;
 use crate::types::MemId;
 use crate::internal::random::RandomCtx;
 use crate::types::{
@@ -25,20 +25,6 @@ pub(crate) use tls::{
     _mi_theap_default, _mi_thread_is_initialized, MI_THEAP_INITASNULL, mi_theap_main_tls_peek,
     mi_theap_main_tls_set,
 };
-
-pub(crate) const fn mi_memid_none() -> MemId {
-    MemId::none()
-}
-
-pub(crate) const fn mi_memid_static() -> MemId {
-    MemId::static_mem()
-}
-
-#[cfg(test)]
-#[inline]
-fn mi_memid_is_static(memid: MemId) -> bool {
-    memid.is_static()
-}
 
 const fn empty_queue(sz: usize) -> PageQueue {
     PageQueue {
@@ -67,7 +53,7 @@ crate::pal::elf_hidden_static! {
         thread_total_count: AtomicUsize::new(1),
         heap_count: AtomicUsize::new(0),
         heap_total_count: AtomicUsize::new(0),
-        memid: mi_memid_none(),
+        memid: MemId::none(),
         stats: AtomicStats::new(),
     });
 }
@@ -80,7 +66,7 @@ static TLD_EMPTY: SyncSentinel<Tld> = SyncSentinel::new(Tld {
     theaps: ptr::null_mut(),
     theaps_lock: AllocLock::new(),
     is_in_threadpool: false,
-    memid: mi_memid_static(),
+    memid: MemId::static_mem(),
 });
 
 static TLD_MAIN: SyncCell<Tld> = SyncCell::new(Tld {
@@ -91,7 +77,7 @@ static TLD_MAIN: SyncCell<Tld> = SyncCell::new(Tld {
     theaps: ptr::addr_of!(THEAP_MAIN).cast::<ThreadHeap>().cast_mut(),
     theaps_lock: AllocLock::new(),
     is_in_threadpool: false,
-    memid: mi_memid_static(),
+    memid: MemId::static_mem(),
 });
 
 pub(crate) static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
@@ -118,7 +104,7 @@ pub(crate) static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
     next: ptr::null_mut(),
     prev: ptr::null_mut(),
     slice_committed: crate::allocator::arena::MI_ARENA_SLICE_SIZE,
-    memid: mi_memid_static(),
+    memid: MemId::static_mem(),
 });
 
 pub(crate) const fn empty_page_ptr() -> *mut Page {
@@ -242,7 +228,7 @@ crate::pal::elf_hidden_static! {
         guarded: crate::internal::guarded::GuardedSampler::DISABLED,
         pages_free_direct: small_pages_empty(),
         pages: page_queues_empty(),
-        memid: mi_memid_static(),
+        memid: MemId::static_mem(),
         stats: LocalStats::new(),
     });
 }
@@ -271,7 +257,7 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap {
     guarded: crate::internal::guarded::GuardedSampler::DISABLED,
     pages_free_direct: small_pages_empty(),
     pages: page_queues_empty(),
-    memid: mi_memid_static(),
+    memid: MemId::static_mem(),
     stats: LocalStats::new(),
 });
 
@@ -292,15 +278,6 @@ static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta {
 });
 
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
-
-unsafe fn mi_subproc_heap_main_raw(subproc: *mut Subproc) -> *mut HeapMeta {
-    let Some(subproc) = SubprocPtr::new(subproc) else {
-        return ptr::null_mut();
-    };
-    unsafe { subproc::heap_main_typed(subproc) }
-        .map(HeapPtr::as_ptr)
-        .unwrap_or(ptr::null_mut())
-}
 
 #[inline(never)]
 pub(crate) fn _mi_thread_id() -> usize {
@@ -695,7 +672,7 @@ mod tests {
         // SAFETY: process initialization has completed; these reads observe settled fields.
         unsafe {
             let theap = super::THEAP_MAIN.as_ptr();
-            assert!(super::mi_memid_is_static((*theap).memid));
+            assert!((*theap).memid.is_static());
             assert_ne!((*theap).cookie, 0);
             let retain = crate::allocator::policy::CompatPolicy::thread_heap_policy()
                 .page_full_retain()

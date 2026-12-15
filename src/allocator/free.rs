@@ -2,7 +2,7 @@
 
 mod abandoned;
 
-use core::ffi::{CStr, c_char, c_void};
+use core::ffi::c_void;
 use core::{cmp, ptr};
 
 use crate::allocator::arena::{
@@ -17,7 +17,7 @@ use crate::allocator::page::{
 };
 use crate::allocator::tracking::{mi_track_free_size, mi_track_mem_defined, mi_track_mem_noaccess};
 use crate::types::MI_INTPTR_SIZE;
-use crate::core_types::Errno;
+use crate::core_types::DiagnosticError;
 use crate::allocator::os::_mi_os_page_size_typed;
 use crate::allocator::page::{mi_block_ptr_is_guarded, mi_page_all_free, mi_page_block_size, mi_page_has_interior_pointers, mi_page_is_abandoned_mapped, mi_page_is_full, mi_page_is_mostly_used, mi_page_is_owned, mi_page_is_singleton, mi_page_queue, mi_page_start, mi_page_thread_free, mi_page_usable_block_size};
 use crate::allocator::page_map::{_mi_ptr_page, _mi_safe_ptr_page_registered};
@@ -132,7 +132,7 @@ unsafe fn mi_check_is_double_freex(page: *const mi_page_t, block: *const mi_bloc
         // registered error callback is synchronous, non-unwinding, and does
         // not incompatibly reenter page/list mutation.
         _mi_error_message_fmt(
-            Errno::EAGAIN,
+            DiagnosticError::Recoverable,
             format_args!("double free detected of block {block:p} with size {block_size}\n"),
         );
         return true;
@@ -140,29 +140,32 @@ unsafe fn mi_check_is_double_freex(page: *const mi_page_t, block: *const mi_bloc
     false
 }
 
+/// Validated padding metadata decoded from an allocated block's trailer.
+struct DecodedPadding {
+    block_size: usize,
+    delta: usize,
+}
+
+/// Detected padding corruption or buffer overflow details.
+struct PaddingFailure {
+    block_size: usize,
+    wrong_offset: usize,
+}
+
 /// Decode one allocated block's padding trailer into its stored delta and page
-/// usable block size.
+/// usable block size, or `Err(block_size)` if the canary or delta is invalid.
 ///
 /// # Safety
 /// `page` must identify live initialized page metadata and `block` must be the
-/// aligned start of a live allocated block owned by that page. The page's usable
-/// size, padding keys, block backing, and initialized padding trailer must remain
-/// readable and stable with no concurrent free, realloc, or trailer mutation.
+/// aligned start of a live allocated block owned by that page.
 unsafe fn mi_page_decode_padding(
     page: *const mi_page_t,
     block: *const mi_block_t,
-    delta: &mut usize,
-    bsize: &mut usize,
-) -> bool {
-    // SAFETY: the caller couples this live block start to `page` and keeps its
-    // usable size, complete backing, padding trailer, and page keys initialized
-    // and stable. Tracking visibility is restored after the trailer read and
-    // canary check.
-    let canary_ok = unsafe {
+) -> Result<DecodedPadding, usize> {
+    let (block_size, delta, canary_ok) = unsafe {
         let page_ptr = crate::core_types::PagePtr::new_unchecked(page.cast_mut());
         let block_ptr = crate::core_types::BlockPtr::new_unchecked(block.cast_mut());
         let usable_size = mi_page_usable_block_size(page);
-        *bsize = usable_size.get();
         let padding = crate::core_types::PaddingPtr::from_block_usable(block_ptr, usable_size);
         let padding_ptr = padding.as_ptr();
         mi_track_mem_defined(
@@ -170,7 +173,7 @@ unsafe fn mi_page_decode_padding(
             crate::core_types::PaddingPtr::SIZE,
         );
         let metadata = padding.read();
-        *delta = metadata.delta().get() as usize;
+        let delta = metadata.delta().get() as usize;
         let canary = metadata.canary().get();
         let keys = crate::core_types::PageKeys::from_raw(mi_page_keys(page));
         let canary_ok =
@@ -180,9 +183,13 @@ unsafe fn mi_page_decode_padding(
             padding_ptr.cast::<c_void>(),
             crate::core_types::PaddingPtr::SIZE,
         );
-        canary_ok
+        (usable_size.get(), delta, canary_ok)
     };
-    canary_ok && *delta <= *bsize
+    if canary_ok && delta <= block_size {
+        Ok(DecodedPadding { block_size, delta })
+    } else {
+        Err(block_size)
+    }
 }
 
 #[inline]
@@ -192,30 +199,26 @@ unsafe fn mi_page_decode_padding(
 /// # Safety
 /// When padding is enabled, `page` must identify live initialized page metadata
 /// and `block` must be the aligned start of a live allocated block owned by that
-/// page. The caller must exclusively own mutation of its initialized padding
-/// trailer while page usable-size metadata, keys, and backing remain live and
-/// stable with no concurrent free or realloc. If shrinking is required,
-/// `bsize - min_size` must fit the padding trailer's `u32` delta field, as it
-/// does for allocator-produced aligned allocation layouts.
+/// page.
 pub(crate) unsafe fn _mi_padding_shrink(
     page: *const mi_page_t,
     block: *const mi_block_t,
     min_size: usize,
 ) {
-    if MI_PADDING == 0 {
-        let _ = page;
-        let _ = block;
-        let _ = min_size;
+    if !MI_PADDING {
         return;
     }
 
-    let mut bsize = 0usize;
-    let mut delta = 0usize;
-    // SAFETY: the caller provides this matching live page/block pair and keeps
-    // its usable size, keys, backing, and initialized padding trailer stable.
-    let ok = unsafe { mi_page_decode_padding(page, block, &mut delta, &mut bsize) };
-    crate::internal::mi_assert_internal!(ok);
-    if !ok || (bsize - delta) >= min_size {
+    let decoded = unsafe { mi_page_decode_padding(page, block) };
+    crate::internal::mi_assert_internal!(decoded.is_ok());
+    let Ok(DecodedPadding {
+        block_size: bsize,
+        delta,
+    }) = decoded
+    else {
+        return;
+    };
+    if (bsize - delta) >= min_size {
         return;
     }
 
@@ -226,10 +229,6 @@ pub(crate) unsafe fn _mi_padding_shrink(
 
     let new_delta = bsize - min_size;
     crate::internal::mi_assert_internal!(new_delta < bsize);
-    // SAFETY: the caller exclusively owns this live block's padding mutation;
-    // `new_delta < bsize` and the caller's allocator-layout bound make the delta
-    // representable for this trailer. Tracking visibility is balanced around
-    // the write.
     unsafe {
         let padding = crate::core_types::PaddingPtr::from_block_usable(
             crate::core_types::BlockPtr::new_unchecked(block.cast_mut()),
@@ -260,76 +259,67 @@ pub(crate) unsafe fn _mi_padding_shrink(
 /// # Safety
 ///
 /// `page` must be a live initialized page and `block` must be a live allocated
-/// block owned by that page. The page's usable-size metadata, padding-canary
-/// keys, block backing, and padding metadata must remain initialized, readable,
-/// and stable; the trailing bytes covered by the padding check must likewise
-/// remain stable for the call, with no concurrent mutation or free of the block.
+/// block owned by that page.
 unsafe fn mi_verify_padding(
     page: *const mi_page_t,
     block: *const mi_block_t,
-    size: &mut usize,
-    wrong: &mut usize,
-) -> bool {
-    let mut bsize = 0usize;
-    let mut delta = 0usize;
-    // SAFETY: the caller provides this matching live page/block pair and keeps
-    // its usable size, keys, backing, and initialized padding trailer stable.
-    let mut ok = unsafe { mi_page_decode_padding(page, block, &mut delta, &mut bsize) };
-    *size = bsize;
-    *wrong = bsize;
-    if !ok {
-        return false;
-    }
+) -> Result<(), PaddingFailure> {
+    let DecodedPadding {
+        block_size: bsize,
+        delta,
+    } = match unsafe { mi_page_decode_padding(page, block) } {
+        Ok(decoded) => decoded,
+        Err(block_size) => {
+            return Err(PaddingFailure {
+                block_size,
+                wrong_offset: block_size,
+            });
+        }
+    };
     crate::internal::mi_assert_internal!(bsize >= delta);
-    *size = bsize - delta;
-    // SAFETY: the caller keeps the live page's initialized huge-page flag
-    // readable and stable. For a non-huge page, the validated delta bounds the
-    // initialized trailing fill inside this live block; concurrent mutation is
-    // excluded and tracking visibility is balanced around the bytewise check.
+    let size = bsize - delta;
     unsafe {
         if !mi_page_is_huge(page) {
-            let fill = block.cast::<u8>().add(bsize - delta);
+            let fill = block.cast::<u8>().add(size);
             let maxpad = cmp::min(delta, MI_MAX_ALIGN_SIZE);
             mi_track_mem_defined(fill.cast_mut().cast::<c_void>(), maxpad);
+            let mut wrong = None;
             for i in 0..maxpad {
                 if *fill.add(i) != MI_DEBUG_PADDING {
-                    *wrong = bsize - delta + i;
-                    ok = false;
+                    wrong = Some(size + i);
                     break;
                 }
             }
             mi_track_mem_noaccess(fill.cast_mut().cast::<c_void>(), maxpad);
+            if let Some(wrong_offset) = wrong {
+                return Err(PaddingFailure {
+                    block_size: size,
+                    wrong_offset,
+                });
+            }
         }
     }
-    ok
+    Ok(())
 }
 
 /// # Safety
 ///
 /// When padding checks are enabled, `page` must be a live initialized page and
-/// `block` must be a live allocated block owned by that page. The page's usable-
-/// size metadata, padding-canary keys, block backing, padding metadata, and the
-/// trailing bytes covered by the check must be initialized, readable, and
-/// stable for the call, with no concurrent mutation or free of the block.
-/// Registered diagnostic callbacks and opaque arguments must remain valid for
-/// synchronous error reporting, must not incompatibly reenter this check, and
-/// must not unwind. When padding checks are disabled, the function returns
-/// without dereferencing `page` or `block`.
+/// `block` must be a live allocated block owned by that page.
 pub unsafe fn mi_check_padding(page: *const mi_page_t, block: *const mi_block_t) {
-    if MI_PADDING == 0 || MI_PADDING_CHECK == 0 {
+    if !MI_PADDING || !MI_PADDING_CHECK {
         return;
     }
 
-    let mut size = 0usize;
-    let mut wrong = 0usize;
-    // SAFETY: the caller supplies the matching live page and allocated block,
-    // stable usable-size/keys/backing/padding metadata, and valid diagnostics.
-    let valid = unsafe { mi_verify_padding(page, block, &mut size, &mut wrong) };
-    if !valid {
+    if let Err(PaddingFailure {
+        block_size,
+        wrong_offset,
+    }) = unsafe { mi_verify_padding(page, block) }
+    {
         _mi_error_message_fmt(
-            Errno::EFAULT,
+            DiagnosticError::Corruption,
             format_args!(
-                "buffer overflow in theap block {block:p} of size {size}: write after {wrong} bytes\n"
+                "buffer overflow in theap block {block:p} of size {block_size}: write after {wrong_offset} bytes\n"
             ),
         );
     }
@@ -345,7 +335,7 @@ pub unsafe fn mi_check_padding(page: *const mi_page_t, block: *const mi_block_t)
 /// the remote head only after initializing each readable link and must not relink an
 /// already-published node. Any registered diagnostic callback must not unwind.
 pub unsafe fn mi_check_is_double_free(page: *const mi_page_t, block: *const mi_block_t) -> bool {
-    if MI_ENCODE_FREELIST == 0 || (crate::internal::MI_SECURE < 4 && MI_DEBUG == 0) {
+    if !MI_ENCODE_FREELIST || (!crate::internal::MI_SECURE && !MI_DEBUG) {
         return false;
     }
 
@@ -391,18 +381,16 @@ pub(crate) unsafe fn mi_page_usable_size_of_typed(
             .checked_sub(os_page_size)
             .unwrap_or_else(|_| crate::core_types::UsableSize::new(0));
     }
-    if MI_PADDING == 0 {
+    if !MI_PADDING {
         let _ = block;
         return unsafe { mi_page_usable_block_size(page) };
     }
 
-    let mut bsize = 0usize;
-    let mut delta = 0usize;
-    let ok = unsafe { mi_page_decode_padding(page, block, &mut delta, &mut bsize) };
-    crate::internal::mi_assert_internal!(ok);
-    crate::internal::mi_assert_internal!(delta <= bsize);
-    if ok {
-        crate::core_types::UsableSize::new(bsize)
+    let decoded = unsafe { mi_page_decode_padding(page, block) };
+    crate::internal::mi_assert_internal!(decoded.is_ok());
+    if let Ok(DecodedPadding { block_size, delta }) = decoded {
+        crate::internal::mi_assert_internal!(delta <= block_size);
+        crate::core_types::UsableSize::new(block_size)
             .checked_sub(delta)
             .unwrap_or_else(|_| crate::core_types::UsableSize::new(0))
     } else {
@@ -433,7 +421,7 @@ pub unsafe fn mi_page_usable_size_of(
 /// expected from stats helpers.
 pub unsafe fn mi_stat_free(page: *const mi_page_t, block: *const mi_block_t) {
     let _ = block;
-    if crate::types::MI_STAT == 0 {
+    if !crate::types::MI_STAT {
         return;
     }
 
@@ -446,7 +434,7 @@ pub unsafe fn mi_stat_free(page: *const mi_page_t, block: *const mi_block_t) {
     let bsize = unsafe { mi_page_usable_block_size(page) };
     if bsize.get() <= MI_LARGE_MAX_OBJ_SIZE {
         unsafe { (*theap).stats.malloc_normal.decrease(bsize.get()) };
-        if crate::types::MI_STAT > 1 {
+        if crate::types::MI_STAT {
             let bin = mi_bin_from_usable(bsize);
             unsafe { (*theap).stats.malloc_bins[bin.as_usize()].decrease(1) };
         }
@@ -487,7 +475,7 @@ pub(crate) unsafe fn mi_free_block_local(
     unsafe { mi_stat_free(page, block) };
     let usable = unsafe { mi_page_usable_size_of(page, block, was_guarded) };
     unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
-    if MI_DEBUG > 0 && MI_TRACK_ENABLED == 0 && !was_guarded {
+    if MI_DEBUG && !MI_TRACK_ENABLED && !was_guarded {
         let block_size = unsafe { mi_page_block_size(page) };
         unsafe {
             crate::pal::memset_fast(block.cast::<u8>(), MI_DEBUG_FREED, block_size);
@@ -500,7 +488,7 @@ pub(crate) unsafe fn mi_free_block_local(
     let used = unsafe { page_wrapper.push_free_block(block_wrapper.into_free_block()) };
     if used.get() == 0 {
         let expire_is_zero =
-            unsafe { crate::allocator::page::mi_page_retire_expire(page).is_zero() };
+            unsafe { crate::allocator::page::mi_page_retire_expire(page).is_none() };
         if expire_is_zero {
             let active = unsafe {
                 crate::allocator::raw_bridge::assume_active_page(
@@ -551,7 +539,7 @@ pub(crate) unsafe fn mi_free_block_mt(
     let usable = unsafe { mi_page_usable_size_of_typed(page, block, was_guarded).get() };
     unsafe { mi_track_free_size(block.cast::<c_void>(), usable) };
 
-    if MI_DEBUG > 0 && MI_TRACK_ENABLED == 0 && !was_guarded {
+    if MI_DEBUG && !MI_TRACK_ENABLED && !was_guarded {
         let dbgsize = usable.min(MI_MiB);
         unsafe {
             crate::pal::memset_fast(block.cast::<u8>(), MI_DEBUG_FREED, dbgsize);
@@ -603,7 +591,7 @@ unsafe fn mi_block_unguard(
     block: crate::core_types::GuardedBlock,
     p: crate::core_types::UserPtr,
 ) {
-    if MI_GUARDED == 0 {
+    if !MI_GUARDED {
         return;
     }
 
@@ -645,7 +633,7 @@ pub(crate) unsafe fn mi_block_check_unguard(
     p: crate::core_types::UserPtr,
 ) -> bool {
     let block_ptr = block.block();
-    if MI_GUARDED == 0 || !block.is_guarded() {
+    if !MI_GUARDED || !block.is_guarded() {
         return false;
     }
 
@@ -667,7 +655,6 @@ pub(crate) unsafe fn mi_block_check_unguard(
     true
 }
 
-#[allow(clippy::absurd_extreme_comparisons)]
 // The fast-malloc assembly reaches this through the generic free shims below.
 /// # Safety
 /// `page` must identify live registered page metadata and `user` must identify a live user pointer
@@ -681,7 +668,7 @@ pub(crate) unsafe fn mi_validate_block_from_ptr(
 ) -> crate::core_types::PointerLookup {
     // SAFETY: the caller couples `user` to this live page and keeps its complete block geometry,
     // backing, and guard/interior metadata stable for the coherent location calculation.
-    let location = unsafe { mi_pointer_location(page, user, MI_SECURE > 0, true) };
+    let location = unsafe { mi_pointer_location(page, user, MI_SECURE, true) };
 
     crate::core_types::PointerLookup::valid(user, page, location)
 }
@@ -697,7 +684,7 @@ unsafe fn mi_lookup_pointer_page(
     user: crate::core_types::UserPtr,
 ) -> Option<crate::core_types::PagePtr> {
     let p = user.as_ptr();
-    if MI_DEBUG != 0 || cfg!(feature = "secure") {
+    if MI_DEBUG || cfg!(feature = "secure") {
         // SAFETY: the allocator page map is initialized and stable against teardown. The registered
         // lookup accepts an arbitrary nonnull address and returns a live page registration, if any;
         // that page's backing and area metadata remain readable while containment is checked.
@@ -757,7 +744,7 @@ unsafe fn mi_pointer_location(
 
         let offset =
             crate::core_types::BlockOffset((user_raw as usize) - (block.as_ptr() as usize));
-        if MI_GUARDED != 0 && mi_block_ptr_is_guarded(block.as_ptr(), user_raw) {
+        if MI_GUARDED && mi_block_ptr_is_guarded(block.as_ptr(), user_raw) {
             crate::core_types::PointerLocation::Guarded {
                 block: crate::core_types::GuardedBlock::after_guarded_detection(block),
                 offset,
@@ -869,7 +856,7 @@ pub(crate) unsafe extern "C" fn mi_free_generic_mt(page: *mut mi_page_t, p: *mut
 /// and must not unwind.
 pub(crate) unsafe fn mi_validate_pointer(
     p: *mut c_void,
-    msg: *const c_char,
+    msg: &'static str,
 ) -> crate::core_types::PointerLookup {
     use crate::core_types::{PointerLookup, UserPtr};
     if p.is_null() {
@@ -879,17 +866,13 @@ pub(crate) unsafe fn mi_validate_pointer(
     // allocation-liveness claim beyond recording this nonnull address.
     let user_ptr = unsafe { UserPtr::new_unchecked(p) };
 
-    if (MI_DEBUG != 0 || cfg!(feature = "secure"))
+    if (MI_DEBUG || cfg!(feature = "secure"))
         && ((p as usize) & (MI_INTPTR_SIZE - 1)) != 0
         && !option_is_enabled(OptionId::GuardedPrecise)
     {
-        // SAFETY: this diagnostic branch is the first access to `msg`; the
-        // caller keeps its NUL-terminated bytes live, and the synchronous error
-        // callback satisfies the validity, reentry, and non-unwind contract.
-        let msg_str = unsafe { core::str::from_utf8_unchecked(CStr::from_ptr(msg).to_bytes()) };
         _mi_error_message_fmt(
-            Errno::EINVAL,
-            format_args!("{msg_str}: invalid (unaligned) pointer: {p:p}\n"),
+            DiagnosticError::InvalidInput,
+            format_args!("{msg}: invalid (unaligned) pointer: {p:p}\n"),
         );
         return PointerLookup::Invalid;
     }
@@ -900,14 +883,10 @@ pub(crate) unsafe fn mi_validate_pointer(
     let registered_page = unsafe { mi_lookup_pointer_page(user_ptr) };
 
     let Some(page_ptr) = registered_page else {
-        if MI_DEBUG != 0 || cfg!(feature = "secure") {
-            // SAFETY: this diagnostic branch is the first access to `msg`; the
-            // caller keeps its NUL-terminated bytes live, and the synchronous
-            // error callback satisfies the function contract.
-            let msg_str = unsafe { core::str::from_utf8_unchecked(CStr::from_ptr(msg).to_bytes()) };
+        if MI_DEBUG || cfg!(feature = "secure") {
             _mi_error_message_fmt(
-                Errno::EINVAL,
-                format_args!("{msg_str}: invalid pointer: {p:p}\n"),
+                DiagnosticError::InvalidInput,
+                format_args!("{msg}: invalid pointer: {p:p}\n"),
             );
         }
         return PointerLookup::Invalid;
@@ -980,10 +959,10 @@ unsafe fn mi_free_validated(validated: crate::core_types::ValidatedFree) {
 #[inline(always)]
 fn mi_free_fast_path_enabled() -> bool {
     !cfg!(debug_assertions)
-        && MI_DEBUG == 0
-        && MI_SECURE == 0
-        && MI_GUARDED == 0
-        && MI_PADDING == 0
+        && !MI_DEBUG
+        && !MI_SECURE
+        && !MI_GUARDED
+        && !MI_PADDING
 }
 
 #[inline(always)]
@@ -1123,7 +1102,7 @@ pub(crate) unsafe fn mi_free_ex_slow(
 /// may occur only through allocator atomics. `msg` must be live NUL-terminated diagnostic text when
 /// validation can use it. Registered callbacks and opaque arguments must be synchronously valid, exclude incompatible
 /// reentry, and must not unwind.
-pub(crate) unsafe fn mi_route_free(p: *mut c_void, msg: *const c_char) {
+pub(crate) unsafe fn mi_route_free(p: *mut c_void, msg: &'static str) {
     if p.is_null() {
         return;
     }
@@ -1155,7 +1134,7 @@ pub(crate) unsafe fn mi_free_if_owned(p: *mut c_void) -> bool {
         if mi_free_fast_path_enabled() {
             mi_free_fast_page(p, registered.page());
         } else {
-            mi_route_free_validated(p, c"free".as_ptr());
+            mi_route_free_validated(p, "free");
         }
     }
     true
@@ -1230,7 +1209,7 @@ pub(crate) unsafe fn mi_allocation_is_owned(p: *const c_void) -> bool {
 
 /// # Safety
 /// Same contract as `mi_route_free` for a nonnull `p`.
-unsafe fn mi_route_free_validated(p: *mut c_void, msg: *const c_char) {
+unsafe fn mi_route_free_validated(p: *mut c_void, msg: &'static str) {
     // SAFETY: the caller supplies the live pointer, page-map/backing stability, diagnostic text, and
     // callback validity required to classify `p` without racing free/realloc or teardown.
     let lookup = unsafe { mi_validate_pointer(p, msg) };
@@ -1259,12 +1238,12 @@ unsafe fn mi_route_free_validated(p: *mut c_void, msg: *const c_char) {
 /// validation, and must not unwind.
 pub(crate) unsafe fn mi_route_usable_size_typed(
     p: *const c_void,
-    msg: *const c_char,
+    msg: &'static str,
 ) -> crate::core_types::UsableSize {
     if p.is_null() {
         return crate::core_types::UsableSize::new(0);
     }
-    if MI_DEBUG == 0 && !cfg!(feature = "secure") && MI_GUARDED == 0 {
+    if !MI_DEBUG && !cfg!(feature = "secure") && !MI_GUARDED {
         // Use `_mi_checked_ptr_page` so uninitialized page maps or dangling
         // ZST pointers return `0` safely rather than dereferencing a null
         // page-map/submap slot.
@@ -1301,7 +1280,7 @@ pub(crate) unsafe fn mi_route_usable_size_typed(
     }
 }
 
-pub(crate) unsafe fn mi_route_usable_size(p: *const c_void, msg: *const c_char) -> usize {
+pub(crate) unsafe fn mi_route_usable_size(p: *const c_void, msg: &'static str) -> usize {
     unsafe { mi_route_usable_size_typed(p, msg).get() }
 }
 
@@ -1310,7 +1289,7 @@ pub(crate) unsafe fn mi_route_usable_size(p: *const c_void, msg: *const c_char) 
 #[inline]
 pub unsafe extern "C" fn mi_free(p: *mut c_void) {
     unsafe {
-        mi_route_free(p, c"mi_free".as_ptr());
+        mi_route_free(p, "mi_free");
     }
 }
 
@@ -1423,7 +1402,7 @@ pub(crate) unsafe fn _mi_usable_size_typed(
 /// (or `0` if unavailable).
 #[inline]
 pub(crate) unsafe fn resolve_usable(p: *const c_void, core_usable: usize) -> usize {
-    if crate::types::MI_PADDING == 0 && MI_GUARDED == 0 && core_usable != 0 {
+    if !crate::types::MI_PADDING && !MI_GUARDED && core_usable != 0 {
         core_usable
     } else {
         unsafe { mi_usable_size(p) }
@@ -1433,7 +1412,7 @@ pub(crate) unsafe fn resolve_usable(p: *const c_void, core_usable: usize) -> usi
 /// # Safety
 /// `p` must be null or a pointer previously returned by this allocator.
 pub unsafe extern "C" fn mi_usable_size(p: *const c_void) -> usize {
-    unsafe { mi_route_usable_size(p, c"mi_usable_size".as_ptr()) }
+    unsafe { mi_route_usable_size(p, "mi_usable_size") }
 }
 
 /// # Safety
@@ -1442,8 +1421,8 @@ pub unsafe extern "C" fn mi_usable_size(p: *const c_void) -> usize {
 pub unsafe extern "C" fn mi_free_size(p: *mut c_void, size: usize) {
     unsafe {
         let _ = size;
-        if MI_DEBUG != 0 {
-            let available = mi_route_usable_size(p, c"mi_free_size".as_ptr());
+        if MI_DEBUG {
+            let available = mi_route_usable_size(p, "mi_free_size");
             crate::internal::mi_assert!(p.is_null() || size <= available || available == 0);
         }
         mi_free(p);
@@ -1583,25 +1562,25 @@ mod tests {
         let _quiet_expected_errors = ShowErrorsGuard::disabled();
         unsafe {
             assert!(matches!(
-                mi_validate_pointer(ptr::null_mut(), c"free-test".as_ptr()),
+                mi_validate_pointer(ptr::null_mut(), "free-test"),
                 PointerLookup::Null
             ));
 
             // Addresses outside the heap are only accepted where the page
             // lookup is checked. Other release builds require an allocator
             // pointer, as C does, and fault on anything else.
-            if MI_DEBUG != 0 || cfg!(feature = "secure") || pal::HAS_FOREIGN_POINTERS {
+            if MI_DEBUG || cfg!(feature = "secure") || pal::HAS_FOREIGN_POINTERS {
                 let mut aligned_non_heap = 0usize;
                 assert!(matches!(
                     mi_validate_pointer(
                         ptr::addr_of_mut!(aligned_non_heap).cast(),
-                        c"free-test".as_ptr()
+                        "free-test"
                     ),
                     PointerLookup::Invalid
                 ));
 
                 assert!(matches!(
-                    mi_validate_pointer(ptr::dangling_mut::<u8>().cast(), c"free-test".as_ptr()),
+                    mi_validate_pointer(ptr::dangling_mut::<u8>().cast(), "free-test"),
                     PointerLookup::Invalid
                 ));
             }

@@ -211,7 +211,8 @@ pub mod __capi {
         let Some(align) = valid_align(align) else {
             return ptr::null_mut();
         };
-        unsafe { crate::safe::alloc_routed(heap, size, align, zero, ptr::null_mut()).cast() }
+        unsafe { crate::safe::alloc_routed(heap, size, align, zero) }
+            .map_or(ptr::null_mut(), crate::types::AllocatedBlock::as_c_void)
     }
 
     #[inline]
@@ -220,8 +221,7 @@ pub mod __capi {
             return ptr::null_mut();
         };
         unsafe { crate::safe::realloc_in(heap, p.cast(), new_size, align, false, false) }
-            .0
-            .cast()
+            .map_or(ptr::null_mut(), crate::types::ReallocOutcome::as_c_void)
     }
 
     /// # Safety

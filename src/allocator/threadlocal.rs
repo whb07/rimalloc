@@ -14,7 +14,7 @@ use crate::allocator::aligned::mi_zalloc_aligned;
 use crate::allocator::alloc::mi_rezalloc;
 use crate::allocator::free::mi_free;
 use crate::pal::{self, ThreadSlot};
-use crate::types::{mi_thread_local_t, mi_thread_locals_t, mi_tls_slot_t};
+use crate::types::{ThreadLocalKey, mi_thread_locals_t, mi_tls_slot_t};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,11 +64,7 @@ impl ThreadLocalKeyVersion {
     }
 }
 
-pub const MI_TLS_IDX_BITS: usize = if MI_SIZE_BITS < 64 {
-    MI_SIZE_BITS / 2
-} else {
-    MI_SIZE_BITS / 4
-};
+pub const MI_TLS_IDX_BITS: usize = MI_SIZE_BITS / 4;
 pub const MI_TLS_IDX_MASK: usize = (1usize << MI_TLS_IDX_BITS) - 1;
 pub const MI_TLS_IDX_MAX: usize = MI_TLS_IDX_MASK;
 pub const MI_TLS_VERSION_MAX: usize = usize::MAX >> MI_TLS_IDX_BITS;
@@ -159,7 +155,7 @@ impl CurrentThreadLocals {
     }
 
     #[inline]
-    fn try_set(&self, key: mi_thread_local_t, value: *mut core::ffi::c_void) -> bool {
+    fn try_set(&self, key: ThreadLocalKey, value: *mut core::ffi::c_void) -> bool {
         let Some(slot) = self.slot(mi_key_index(key)) else {
             return false;
         };
@@ -173,7 +169,7 @@ impl CurrentThreadLocals {
     }
 
     #[inline]
-    fn get(&self, key: mi_thread_local_t) -> *mut core::ffi::c_void {
+    fn get(&self, key: ThreadLocalKey) -> *mut core::ffi::c_void {
         let Some(slot) = self.slot(mi_key_index(key)) else {
             return ptr::null_mut();
         };
@@ -249,29 +245,30 @@ fn thread_locals_size(slot_count: ThreadLocalSlotCount) -> Option<usize> {
 }
 
 #[inline]
-fn mi_key_index(key: mi_thread_local_t) -> ThreadLocalSlotIndex {
-    ThreadLocalSlotIndex::new(key & MI_TLS_IDX_MASK)
+fn mi_key_index(key: ThreadLocalKey) -> ThreadLocalSlotIndex {
+    ThreadLocalSlotIndex::new(key.get() & MI_TLS_IDX_MASK)
 }
 
 #[inline]
-fn mi_key_version(key: mi_thread_local_t) -> ThreadLocalKeyVersion {
-    ThreadLocalKeyVersion::new(key >> MI_TLS_IDX_BITS)
+fn mi_key_version(key: ThreadLocalKey) -> ThreadLocalKeyVersion {
+    ThreadLocalKeyVersion::new(key.get() >> MI_TLS_IDX_BITS)
 }
 
 #[inline]
 fn mi_key_create(
     slot_index: ThreadLocalSlotIndex,
     version: ThreadLocalKeyVersion,
-) -> mi_thread_local_t {
+) -> ThreadLocalKey {
     crate::internal::mi_debug_assert!(version.get() != 0 && version.get() <= MI_TLS_VERSION_MAX);
     crate::internal::mi_debug_assert!(slot_index.get() <= MI_TLS_IDX_MAX);
     let key = (version.get() << MI_TLS_IDX_BITS) | slot_index.get();
     crate::internal::mi_debug_assert!(key != 0);
-    key
+    // SAFETY: `version >= 1`, so shifting it into the upper bits is always non-zero.
+    unsafe { ThreadLocalKey::new_unchecked(key) }
 }
 
 #[inline(never)]
-fn mi_thread_local_set_expand(key: mi_thread_local_t, val: *mut core::ffi::c_void) -> bool {
+fn mi_thread_local_set_expand(key: ThreadLocalKey, val: *mut core::ffi::c_void) -> bool {
     if val.is_null() {
         return true;
     }
@@ -289,27 +286,24 @@ fn mi_thread_local_set_expand(key: mi_thread_local_t, val: *mut core::ffi::c_voi
     true
 }
 
-fn mi_thread_local_claim() -> mi_thread_local_t {
+fn mi_thread_local_claim() -> Option<ThreadLocalKey> {
     let slots = mi_thread_locals_free.load(Ordering::Acquire);
     if slots.is_null() {
-        return 0;
+        return None;
     }
     let bitmap = unsafe { Bitmap::from_raw(slots) };
-    if let Some(idx) = bitmap.try_find_and_claim(0, |_| ClaimDecision::Claimed) {
-        let mut version = mi_thread_locals_version
-            .load(Ordering::Relaxed)
-            .wrapping_add(1);
-        if version >= MI_TLS_VERSION_MAX {
-            version = 1;
-        }
-        mi_thread_locals_version.store(version, Ordering::Relaxed);
-        mi_key_create(
-            ThreadLocalSlotIndex::new(idx),
-            ThreadLocalKeyVersion::new(version),
-        )
-    } else {
-        0
+    let idx = bitmap.try_find_and_claim(0, |_| ClaimDecision::Claimed)?;
+    let mut version = mi_thread_locals_version
+        .load(Ordering::Relaxed)
+        .wrapping_add(1);
+    if version >= MI_TLS_VERSION_MAX {
+        version = 1;
     }
+    mi_thread_locals_version.store(version, Ordering::Relaxed);
+    Some(mi_key_create(
+        ThreadLocalSlotIndex::new(idx),
+        ThreadLocalKeyVersion::new(version),
+    ))
 }
 
 fn mi_thread_local_create_expand() -> bool {
@@ -364,8 +358,7 @@ pub extern "C" fn _mi_thread_locals_done() {
 
 /// Ensures this thread's slot array can store `key` without writing a value.
 #[inline(never)]
-pub(crate) fn _mi_thread_local_reserve(key: mi_thread_local_t) -> bool {
-    crate::internal::mi_debug_assert!(key != 0);
+pub(crate) fn _mi_thread_local_reserve(key: ThreadLocalKey) -> bool {
     let idx = mi_key_index(key);
     let has_slot = {
         // SAFETY: this entry creates the sole operation-scoped view of the
@@ -384,11 +377,7 @@ pub(crate) fn _mi_thread_local_reserve(key: mi_thread_local_t) -> bool {
 }
 
 #[inline(never)]
-pub extern "C" fn _mi_thread_local_set(
-    key: mi_thread_local_t,
-    val: *mut core::ffi::c_void,
-) -> bool {
-    crate::internal::mi_debug_assert!(key != 0);
+pub(crate) fn _mi_thread_local_set(key: ThreadLocalKey, val: *mut core::ffi::c_void) -> bool {
     let was_set = {
         // SAFETY: this entry creates the sole operation-scoped view of the
         // current thread's stable TLS pointer.
@@ -403,15 +392,14 @@ pub extern "C" fn _mi_thread_local_set(
 }
 
 #[inline(never)]
-pub extern "C" fn _mi_thread_local_get(key: mi_thread_local_t) -> *mut core::ffi::c_void {
-    crate::internal::mi_debug_assert!(key != 0);
+pub(crate) fn _mi_thread_local_get(key: ThreadLocalKey) -> *mut core::ffi::c_void {
     // SAFETY: this entry creates the sole operation-scoped view of the current
     // thread's stable TLS pointer and performs no reallocating call.
     unsafe { CurrentThreadLocals::current_unchecked() }.get(key)
 }
 
 #[inline(never)]
-pub extern "C" fn _mi_thread_locals_thread_done() {
+pub(crate) fn _mi_thread_locals_thread_done() {
     if !mi_thread_locals_ever_used.load(Ordering::Acquire) {
         return;
     }
@@ -420,20 +408,20 @@ pub extern "C" fn _mi_thread_locals_thread_done() {
     unsafe { CurrentThreadLocals::current_unchecked() }.release();
 }
 
-pub extern "C" fn _mi_thread_local_create() -> mi_thread_local_t {
+pub(crate) fn _mi_thread_local_create() -> Option<ThreadLocalKey> {
     let _guard = THREAD_LOCALS_LOCK.lock();
-    let mut key = mi_thread_local_claim();
-    if key == 0 && mi_thread_local_create_expand() {
-        key = mi_thread_local_claim();
+    if let Some(key) = mi_thread_local_claim() {
+        return Some(key);
     }
-    key
+    if mi_thread_local_create_expand() {
+        mi_thread_local_claim()
+    } else {
+        None
+    }
 }
 
 #[inline(never)]
-pub extern "C" fn _mi_thread_local_free(key: mi_thread_local_t) {
-    if key == 0 {
-        return;
-    }
+pub(crate) fn _mi_thread_local_free(key: ThreadLocalKey) {
     let idx = mi_key_index(key);
     let _guard = THREAD_LOCALS_LOCK.lock();
     let slots = mi_thread_locals_free.load(Ordering::Acquire);

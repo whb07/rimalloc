@@ -30,7 +30,7 @@ fn layout_request_from_parts_is_the_checked_padding_path() {
     let req = LayoutRequest::from_parts(
         RequestedSize::new(0),
         unsafe { EffectiveSize::new_unchecked(1) },
-        unsafe { MaybeAlignment::new_unchecked(0) },
+        None,
         Zeroed::No,
     )
     .expect("layout from parts");
@@ -49,7 +49,7 @@ fn zeroing_and_alignment_flags_are_explicit() {
     assert_eq!(zalloc.zeroed(), Zeroed::Yes);
 
     let aligned = LayoutRequest::aligned_at(8, 64, AlignmentOffset::new(0), Zeroed::No).expect("aligned layout");
-    assert_eq!(aligned.alignment().get(), 64);
+    assert_eq!(aligned.alignment().map(Alignment::get), Some(64));
 
     assert_eq!(
         LayoutRequest::aligned_at(8, 24, AlignmentOffset::new(0), Zeroed::No).err(),
@@ -95,15 +95,24 @@ fn preserve_bytes_is_min_of_old_usable_and_new_requested() {
 
 #[test]
 fn generic_flags_pack_zero_bit_and_huge_alignment() {
-    let flags = MallocGenericFlags::new(Zeroed::Yes, MaybeHugeAlignment::new(64));
+    let align64 = Alignment::new(64).expect("power of two");
+    let flags = MallocGenericFlags::new(Zeroed::Yes, Some(align64));
     assert_eq!(flags.zeroed(), Zeroed::Yes);
-    assert_eq!(flags.huge_alignment().get(), 64);
+    assert!(flags.has_huge_alignment());
+    assert_eq!(flags.huge_alignment(), Ok(Some(align64)));
 
     let raw = MallocGenericFlags::from_raw(128);
     assert_eq!(raw.zeroed(), Zeroed::No);
-    assert_eq!(raw.huge_alignment().get(), 128);
+    assert_eq!(raw.huge_alignment().unwrap().map(Alignment::get), Some(128));
 
     let raw_zero_huge = MallocGenericFlags::from_raw(65);
     assert_eq!(raw_zero_huge.zeroed(), Zeroed::Yes);
-    assert_eq!(raw_zero_huge.huge_alignment().get(), 64);
+    assert_eq!(raw_zero_huge.huge_alignment(), Ok(Some(align64)));
+
+    let none = MallocGenericFlags::new(Zeroed::No, None);
+    assert!(!none.has_huge_alignment());
+    assert_eq!(none.huge_alignment(), Ok(None));
+
+    let bad = MallocGenericFlags::from_raw(24);
+    assert_eq!(bad.huge_alignment(), Err(LayoutError::AlignmentInvalid));
 }

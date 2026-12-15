@@ -9,7 +9,7 @@ use crate::internal::MI_DEBUG;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::stack_str::StackStr;
 use crate::pal::{self, ThreadSlot};
-use crate::types::{Errno, MI_MALLOC_VERSION};
+use crate::types::{DiagnosticError, MI_MALLOC_VERSION};
 
 use super::{OptionId, storage};
 
@@ -200,13 +200,13 @@ pub(crate) fn _mi_warning_message_fmt(args: fmt::Arguments<'_>) {
 }
 
 #[inline(never)]
-pub(crate) fn _mi_error_message_fmt(err: Errno, args: fmt::Arguments<'_>) {
+pub(crate) fn _mi_error_message_fmt(err: DiagnosticError, args: fmt::Arguments<'_>) {
     show_error_message(args);
     error_default(err);
 }
 
-fn error_default(err: Errno) {
-    if err == Errno::EFAULT && (MI_DEBUG > 0 || cfg!(feature = "secure")) {
+fn error_default(err: DiagnosticError) {
+    if err == DiagnosticError::Corruption && (MI_DEBUG || cfg!(feature = "secure")) {
         pal::abort();
     }
 }
@@ -232,11 +232,11 @@ pub(super) fn options_print() {
     ));
     fprintf(format_args!(
         "secure level: {}\n",
-        crate::internal::MI_SECURE
+        if crate::internal::MI_SECURE { 4 } else { 0 }
     ));
     fprintf(format_args!(
         "mem tracking: {}\n",
-        crate::internal::MI_TRACK_ENABLED != 0
+        crate::internal::MI_TRACK_ENABLED
     ));
     if storage::option_get(OptionId::GuardedSampleRate) != 0 {
         fprintf(format_args!("guarded build: enabled\n"));

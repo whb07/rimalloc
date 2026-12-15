@@ -30,7 +30,6 @@ fn scalar_constructors_preserve_zero_and_upper_bound_values() {
     assert_eq!(PageQueueCount::new(usize::MAX).get(), usize::MAX);
     assert_eq!(UsedBlockCount::new(u16::MAX).get(), u16::MAX);
     assert_eq!(ReservedBlockCount::new(u16::MAX).get(), u16::MAX);
-    assert_eq!(RetireExpire::new(u8::MAX).get(), u8::MAX);
     assert_eq!(NumaNode::new(i32::MAX).get(), i32::MAX);
     assert_eq!(NumaNode::new(i32::MIN).get(), i32::MIN);
     assert_eq!(ThreadSeq::new(usize::MAX).get(), usize::MAX);
@@ -45,10 +44,6 @@ fn scalar_constructor_boundaries_cover_overflow_and_limits() {
     let max_power_of_two = 1usize << (usize::BITS - 1);
     assert_eq!(
         Alignment::new(max_power_of_two).map(Alignment::get),
-        Some(max_power_of_two)
-    );
-    assert_eq!(
-        MaybeAlignment::new(max_power_of_two).map(MaybeAlignment::get),
         Some(max_power_of_two)
     );
 
@@ -138,16 +133,6 @@ fn page_capacity_checks_used_capacity_reserved_ordering() {
 }
 
 #[test]
-fn retire_expire_models_zero_and_countdown_values() {
-    assert!(RetireExpire::zero().is_zero());
-    assert_eq!(RetireExpire::zero().get(), 0);
-
-    let expire = RetireExpire::new(3);
-    assert!(!expire.is_zero());
-    assert_eq!(expire.decrement().get(), 2);
-}
-
-#[test]
 fn numa_node_models_any_and_normalized_affinity() {
     let any = NumaNode::any();
     let node = NumaNode::new(5);
@@ -181,12 +166,12 @@ fn os_page_size_preserves_nonzero_raw_value() {
 }
 
 #[test]
-fn errno_preserves_raw_error_codes() {
-    assert_eq!(Errno::EAGAIN.get(), crate::types::EAGAIN);
-    assert_eq!(Errno::ENOMEM.get(), crate::types::ENOMEM);
-    assert_eq!(Errno::EFAULT.get(), crate::types::EFAULT);
-    assert_eq!(Errno::EINVAL.get(), crate::types::EINVAL);
-    assert_eq!(Errno::EOVERFLOW.get(), crate::types::EOVERFLOW);
+fn diagnostic_and_alloc_failure_variants_are_distinct() {
+    assert_ne!(DiagnosticError::Corruption, DiagnosticError::InvalidInput);
+    assert_ne!(DiagnosticError::Overflow, DiagnosticError::OutOfMemory);
+    assert_ne!(DiagnosticError::OutOfMemory, DiagnosticError::Recoverable);
+    assert_ne!(AllocFailure::InvalidAlignment, AllocFailure::Overflow);
+    assert_ne!(AllocFailure::Overflow, AllocFailure::OutOfMemory);
 }
 
 #[test]
@@ -229,16 +214,6 @@ fn arena_index_rejects_indexes_outside_arena_table() {
 
     let unchecked = unsafe { ArenaIndex::new_unchecked(3) };
     assert_eq!(unchecked.get(), 3);
-}
-
-#[test]
-fn maybe_alignment_accepts_zero_or_power_of_two() {
-    assert_eq!(MaybeAlignment::new(0).map(MaybeAlignment::get), Some(0));
-    assert_eq!(MaybeAlignment::new(64).map(MaybeAlignment::get), Some(64));
-    assert!(MaybeAlignment::new(24).is_none());
-
-    let unchecked = unsafe { MaybeAlignment::new_unchecked(24) };
-    assert_eq!(unchecked.get(), 24);
 }
 
 #[test]

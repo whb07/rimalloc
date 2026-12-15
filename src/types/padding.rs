@@ -108,7 +108,6 @@ impl PaddingPtr {
 
     /// # Safety
     /// The padding memory must be valid for writes.
-    #[cfg(not(mi_c_malloc_fast))]
     #[inline(always)]
     pub(crate) unsafe fn write_delta(self, delta: PaddingDelta) {
         unsafe { (*self.as_ptr()).delta = delta.get() };

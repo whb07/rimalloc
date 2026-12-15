@@ -41,7 +41,8 @@ use super::{malloc_layout_or_report, mi_heap_malloc_typed};
 ))]
 #[inline]
 pub extern "C" fn mi_zalloc(size: usize) -> *mut c_void {
-    unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), size, true, ptr::null_mut()) }
+    unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), size, true) }
+        .map_or(ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
 }
 
 /// # Safety
@@ -69,16 +70,9 @@ pub unsafe extern "C" fn mi_heap_zalloc(heap: *mut mi_heap_t, size: usize) -> *m
     mi_export_msvc_aliases
 ))]
 pub extern "C" fn mi_calloc(count: usize, size: usize) -> *mut c_void {
-    if let Some(req) = calloc_request_or_report(count, size) {
-        unsafe {
-            mi_theap_malloc_zero_fast(
-                _mi_theap_default(),
-                req.layout().requested().get(),
-                true,
-                ptr::null_mut(),
-            )
-        }
-    } else {
-        core::ptr::null_mut()
-    }
+    let Some(req) = calloc_request_or_report(count, size) else {
+        return core::ptr::null_mut();
+    };
+    unsafe { mi_theap_malloc_zero_fast(_mi_theap_default(), req.layout().requested().get(), true) }
+        .map_or(ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
 }

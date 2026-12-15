@@ -108,7 +108,7 @@ mod unix_bootstrap {
                 .checked_add(core::mem::size_of::<BootstrapHeader>())
                 .and_then(|total| total.checked_next_multiple_of(BOOTSTRAP_PAGE_SIZE))
             else {
-                crate::pal::set_errno(crate::types::ENOMEM);
+                crate::pal::set_errno(crate::pal::ENOMEM);
                 return ptr::null_mut();
             };
             let Some(base) = crate::pal::bootstrap_mmap(map_size) else {
@@ -135,7 +135,7 @@ mod unix_bootstrap {
     #[cfg(all(mi_export_libc_aliases, not(mi_sanitizer_runtime)))]
     pub(super) unsafe fn calloc(count: usize, size: usize) -> *mut c_void {
         let Some(total) = count.checked_mul(size) else {
-            crate::pal::set_errno(crate::types::ENOMEM);
+            crate::pal::set_errno(crate::pal::ENOMEM);
             return ptr::null_mut();
         };
         unsafe { malloc(total) }
@@ -259,11 +259,28 @@ mod c_fast_aliases {
     #[inline(never)]
     extern "C" fn mi_calloc_overflow_slow() -> *mut c_void {
         crate::allocator::options::_mi_error_message_fmt(
-            crate::core_types::Errno::EOVERFLOW,
+            crate::core_types::DiagnosticError::Overflow,
             format_args!("calloc allocation request overflow\n"),
         );
-        crate::pal::set_errno(crate::types::ENOMEM);
+        crate::pal::set_errno(crate::pal::ENOMEM);
         core::ptr::null_mut()
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe extern "C" fn mi_malloc_generic_c_slow(
+        theap: *mut crate::types::mi_theap_t,
+        size: usize,
+        zero_huge_alignment: usize,
+    ) -> *mut c_void {
+        let p = unsafe {
+            crate::allocator::page::_mi_malloc_generic(theap, size, zero_huge_alignment)
+                .map_or(core::ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
+        };
+        if p.is_null() {
+            crate::pal::set_errno(crate::pal::ENOMEM);
+        }
+        p
     }
 
     core::arch::global_asm!(
@@ -443,7 +460,7 @@ mod c_fast_aliases {
         collect_mt = sym crate::allocator::free::mi_free_try_collect_mt,
         generic_local = sym crate::allocator::free::mi_free_generic_local,
         generic_mt = sym crate::allocator::free::mi_free_generic_mt,
-        malloc_generic = sym crate::allocator::page::_mi_malloc_generic,
+        malloc_generic = sym mi_malloc_generic_c_slow,
         calloc_overflow = sym mi_calloc_overflow_slow,
         stosb_max = sym crate::pal::CPU_STOSB_MAX,
     );
@@ -452,6 +469,14 @@ mod c_fast_aliases {
 #[cfg(all(windows, mi_export_msvc_aliases))]
 mod msvc_aliases {
     use core::ffi::c_void;
+
+    #[inline(always)]
+    fn finish_alloc(p: *mut c_void) -> *mut c_void {
+        if p.is_null() {
+            crate::pal::set_errno(crate::pal::ENOMEM);
+        }
+        p
+    }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
@@ -492,42 +517,42 @@ mod msvc_aliases {
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
-        crate::allocator::alloc::mi_malloc(size)
+        finish_alloc(crate::allocator::alloc::mi_malloc(size))
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn _malloc_base(size: usize) -> *mut c_void {
-        crate::allocator::alloc::mi_malloc(size)
+        finish_alloc(crate::allocator::alloc::mi_malloc(size))
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn _realloc_base(block: *mut c_void, size: usize) -> *mut c_void {
-        unsafe { crate::allocator::alloc::mi_realloc(block, size) }
+        finish_alloc(unsafe { crate::allocator::alloc::mi_realloc(block, size) })
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void {
-        unsafe { crate::allocator::alloc::mi_realloc(block, size) }
+        finish_alloc(unsafe { crate::allocator::alloc::mi_realloc(block, size) })
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn _calloc_base(count: usize, size: usize) -> *mut c_void {
-        crate::allocator::alloc::mi_calloc(count, size)
+        finish_alloc(crate::allocator::alloc::mi_calloc(count, size))
     }
 
     /// # Safety
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
-        crate::allocator::alloc::mi_calloc(count, size)
+        finish_alloc(crate::allocator::alloc::mi_calloc(count, size))
     }
 
     /// # Safety
@@ -538,7 +563,7 @@ mod msvc_aliases {
         count: usize,
         size: usize,
     ) -> *mut c_void {
-        unsafe { crate::allocator::alloc::mi_recalloc(block, count, size) }
+        finish_alloc(unsafe { crate::allocator::alloc::mi_recalloc(block, count, size) })
     }
 
     /// # Safety
@@ -549,7 +574,7 @@ mod msvc_aliases {
         count: usize,
         size: usize,
     ) -> *mut c_void {
-        unsafe { crate::allocator::alloc::mi_recalloc(block, count, size) }
+        finish_alloc(unsafe { crate::allocator::alloc::mi_recalloc(block, count, size) })
     }
 
     /// # Safety
@@ -563,7 +588,13 @@ mod msvc_aliases {
     /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
-        unsafe { crate::allocator::aligned::mi_malloc_aligned(size, alignment) }
+        match unsafe { crate::allocator::aligned::try_malloc_aligned(size, alignment) } {
+            Ok(ptr) => ptr.as_ptr().cast::<c_void>(),
+            Err(err) => {
+                crate::pal::set_errno(err.to_errno());
+                core::ptr::null_mut()
+            }
+        }
     }
 
     /// # Safety
@@ -574,7 +605,9 @@ mod msvc_aliases {
         alignment: usize,
         offset: usize,
     ) -> *mut c_void {
-        unsafe { crate::allocator::aligned::mi_malloc_aligned_at(size, alignment, offset) }
+        finish_alloc(unsafe {
+            crate::allocator::aligned::mi_malloc_aligned_at(size, alignment, offset)
+        })
     }
 
     /// # Safety
@@ -597,7 +630,9 @@ mod msvc_aliases {
         alignment: usize,
         offset: usize,
     ) -> *mut c_void {
-        unsafe { crate::allocator::aligned::mi_realloc_aligned_at(block, size, alignment, offset) }
+        finish_alloc(unsafe {
+            crate::allocator::aligned::mi_realloc_aligned_at(block, size, alignment, offset)
+        })
     }
 
     /// # Safety
@@ -610,11 +645,11 @@ mod msvc_aliases {
         alignment: usize,
         offset: usize,
     ) -> *mut c_void {
-        unsafe {
+        finish_alloc(unsafe {
             crate::allocator::aligned::mi_recalloc_aligned_at(
                 block, count, size, alignment, offset,
             )
-        }
+        })
     }
 
     /// # Safety
@@ -625,7 +660,9 @@ mod msvc_aliases {
         size: usize,
         alignment: usize,
     ) -> *mut c_void {
-        unsafe { crate::allocator::aligned::mi_realloc_aligned(block, size, alignment) }
+        finish_alloc(unsafe {
+            crate::allocator::aligned::mi_realloc_aligned(block, size, alignment)
+        })
     }
 
     /// # Safety
@@ -637,7 +674,9 @@ mod msvc_aliases {
         size: usize,
         alignment: usize,
     ) -> *mut c_void {
-        unsafe { crate::allocator::aligned::mi_recalloc_aligned(block, count, size, alignment) }
+        finish_alloc(unsafe {
+            crate::allocator::aligned::mi_recalloc_aligned(block, count, size, alignment)
+        })
     }
 }
 
@@ -767,38 +806,48 @@ mod unix_alloc {
     #[cfg(not(mi_c_malloc_fast))]
     use super::unix_bootstrap;
 
-    /// Serves an allocation from the bootstrap allocator while the allocator
-    /// cannot be used for it, and says so by returning `Some`.
+    #[cfg(not(mi_c_malloc_fast))]
+    pub(super) enum BootstrapResult {
+        Allocated(core::ptr::NonNull<u8>),
+        OutOfMemory,
+        UseMainAllocator,
+    }
+
+    /// Serves an allocation from the bootstrap allocator while the main
+    /// allocator cannot be used for it.
     #[cfg(not(mi_c_malloc_fast))]
     #[inline]
-    pub(super) unsafe fn bootstrap_alloc(
-        alloc: impl FnOnce() -> *mut c_void,
-    ) -> Option<*mut c_void> {
+    pub(super) unsafe fn bootstrap_alloc(alloc: impl FnOnce() -> *mut c_void) -> BootstrapResult {
         use crate::allocator::init::{InterposedAlloc, mi_interposed_alloc};
         let state = mi_interposed_alloc();
         if state == InterposedAlloc::Allocator {
-            return None;
+            return BootstrapResult::UseMainAllocator;
         }
-        let p = alloc();
-        if !p.is_null() {
-            Some(p)
+        if let Some(p) = core::ptr::NonNull::new(alloc().cast::<u8>()) {
+            BootstrapResult::Allocated(p)
         } else if state == InterposedAlloc::BeforeAttach {
             // The bootstrap table is full, which the loader's own few
             // allocations never do: the allocator can initialize by now.
-            None
+            BootstrapResult::UseMainAllocator
         } else {
-            crate::pal::set_errno(crate::types::ENOMEM);
-            Some(p)
+            crate::pal::set_errno(crate::pal::ENOMEM);
+            BootstrapResult::OutOfMemory
         }
     }
 
     #[inline]
     pub(super) unsafe fn mi_unix_malloc(size: usize) -> *mut c_void {
         #[cfg(not(mi_c_malloc_fast))]
-        if let Some(p) = unsafe { bootstrap_alloc(|| unix_bootstrap::malloc(size)) } {
-            return p;
+        match unsafe { bootstrap_alloc(|| unix_bootstrap::malloc(size)) } {
+            BootstrapResult::Allocated(p) => return p.as_ptr().cast(),
+            BootstrapResult::OutOfMemory => return core::ptr::null_mut(),
+            BootstrapResult::UseMainAllocator => {}
         }
-        crate::allocator::alloc::mi_malloc(size)
+        let p = crate::allocator::alloc::mi_malloc(size);
+        if p.is_null() {
+            crate::pal::set_errno(crate::pal::ENOMEM);
+        }
+        p
     }
 
     #[inline]
@@ -820,7 +869,11 @@ mod unix_alloc {
                 }
                 return newp;
             }
-            crate::allocator::alloc::mi_realloc(p, newsize)
+            let newp = crate::allocator::alloc::mi_realloc(p, newsize);
+            if newp.is_null() {
+                crate::pal::set_errno(crate::pal::ENOMEM);
+            }
+            newp
         }
     }
 
@@ -871,12 +924,19 @@ mod libc_aliases {
 
         #[inline]
         pub(super) unsafe fn mi_unix_calloc(count: usize, size: usize) -> *mut c_void {
-            if let Some(p) = unsafe {
+            use super::super::unix_alloc::BootstrapResult;
+            match unsafe {
                 super::super::unix_alloc::bootstrap_alloc(|| unix_bootstrap::calloc(count, size))
             } {
-                return p;
+                BootstrapResult::Allocated(p) => return p.as_ptr().cast(),
+                BootstrapResult::OutOfMemory => return core::ptr::null_mut(),
+                BootstrapResult::UseMainAllocator => {}
             }
-            crate::allocator::alloc::mi_calloc(count, size)
+            let p = crate::allocator::alloc::mi_calloc(count, size);
+            if p.is_null() {
+                crate::pal::set_errno(crate::pal::ENOMEM);
+            }
+            p
         }
 
         /// # Safety
@@ -1017,7 +1077,7 @@ mod libc_aliases {
             match count.checked_mul(size) {
                 Some(total) => mi_unix_realloc(p, total),
                 None => {
-                    crate::pal::set_errno(crate::types::ENOMEM);
+                    crate::pal::set_errno(crate::pal::ENOMEM);
                     core::ptr::null_mut()
                 }
             }

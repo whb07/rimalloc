@@ -8,12 +8,13 @@ use core::sync::atomic::Ordering;
 use crate::allocator::options::_mi_error_message_fmt;
 #[cfg(feature = "guarded")]
 use crate::allocator::options::{OptionId, option_get, option_get_clamp};
-use crate::allocator::thread_heap::{_mi_theap_collect_abandon, _mi_theap_create, _mi_theap_free};
+use crate::allocator::thread_heap::{
+    DetachLockPolicy, _mi_theap_collect_abandon, _mi_theap_create, _mi_theap_free,
+};
 use crate::internal::atomic::AllocLock;
-use crate::core_types::MemId;
 use crate::allocator::arena_meta::{_mi_meta_free, _mi_meta_zalloc};
 use crate::types::{
-    Errno, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr,
+    DiagnosticError, SubprocPtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr,
 };
 #[cfg(feature = "guarded")]
 use crate::types::GuardedConfig;
@@ -256,17 +257,16 @@ fn tld_alloc_non_main() -> *mut mi_tld_t {
     // and `_mi_meta_zalloc` allocates a fresh zeroed TLD block.
     unsafe {
         let main_subproc = SubprocPtr::new_unchecked(super::subproc::main_addr());
-        let mut memid = MemId::none();
-        let tld_raw =
-            _mi_meta_zalloc(size_of::<mi_tld_t>(), ptr::addr_of_mut!(memid)).cast::<mi_tld_t>();
-        let Some(tld) = TldPtr::new(tld_raw) else {
+        let Some(alloc) = _mi_meta_zalloc(size_of::<mi_tld_t>()) else {
             _mi_error_message_fmt(
-                Errno::ENOMEM,
+                DiagnosticError::OutOfMemory,
                 format_args!("unable to allocate memory for thread local data\n"),
             );
             return ptr::null_mut();
         };
-        ptr::write(tld.memid_ptr(), memid);
+        let tld_raw = alloc.ptr.as_ptr().cast::<mi_tld_t>();
+        let tld = TldPtr::new_unchecked(tld_raw);
+        ptr::write(tld.memid_ptr(), alloc.memid);
         tld.set_thread_heaps(None);
         ptr::addr_of_mut!((*tld_raw).theaps_lock).write(AllocLock::new());
         tld.set_subproc(Some(main_subproc));
@@ -479,7 +479,7 @@ unsafe fn theaps_done(tld: TldPtr) {
             while !theap.is_null() {
                 let next = (*theap).tnext;
                 crate::internal::mi_assert_internal!((*theap).page_count == 0);
-                if !_mi_theap_free(theap, true, false) {
+                if !_mi_theap_free(theap, DetachLockPolicy::TldLocked) {
                     all_freed = false;
                 }
                 theap = next;

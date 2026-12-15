@@ -109,18 +109,19 @@ fn first_small_allocation_on_a_thread_resolves_the_empty_sentinel() {
     assert_eq!(sentinel_state(empty()), empty_before);
 }
 
-// The no-OS backend has no `errno`.
+// Core reallocation must preserve the original block without mutating `errno`.
 #[cfg(mi_os_process)]
 #[test]
-fn realloc_of_an_unallocatable_size_sets_enomem_and_keeps_the_block() {
+fn realloc_of_an_unallocatable_size_preserves_errno_and_keeps_the_block() {
     unsafe {
         let p = mi_malloc(32);
         assert!(!p.is_null());
         p.cast::<u8>().write_bytes(0x5a, 32);
         for zero in [false, true] {
-            crate::pal::set_errno(0);
-            assert!(realloc_with_usable(p, usize::MAX, zero, false).0.is_null());
-            assert_eq!(crate::pal::get_errno(), crate::types::ENOMEM);
+            crate::pal::set_errno(37);
+            let expected = crate::pal::get_errno();
+            assert!(realloc_with_usable(p, usize::MAX, zero, false).is_none());
+            assert_eq!(crate::pal::get_errno(), expected);
         }
         assert!(core::slice::from_raw_parts(p.cast::<u8>(), 32).iter().all(|&b| b == 0x5a));
         crate::allocator::free::mi_free(p);
@@ -190,7 +191,7 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         let heap = crate::allocator::heap::mi_heap_new();
         assert!(!heap.is_null());
         // The first allocation creates the heap's thread heap.
-        assert!(!heap_alloc_with_usable(heap, 3000, false, ptr::null_mut()).is_null());
+        assert!(heap_alloc_with_usable(heap, 3000, false).is_some());
         let theap = crate::allocator::init::_mi_heap_theap_peek(heap);
         assert!(mi_theap_is_initialized(theap));
         (*theap).guarded_size_min = 1;
@@ -201,8 +202,9 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         let mut block_size = 0;
         let mut guarded = Vec::new();
         for _ in 0..4 {
-            let p = heap_alloc_with_usable(heap, 3000, false, ptr::null_mut());
-            assert!(!p.is_null());
+            let p = heap_alloc_with_usable(heap, 3000, false)
+                .expect("guarded heap alloc")
+                .as_c_void();
             let page = crate::allocator::page_map::_mi_ptr_page(p);
             assert!(crate::allocator::page::mi_page_has_interior_pointers(page));
             block_size = crate::allocator::page::mi_page_block_size(page);

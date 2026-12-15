@@ -26,32 +26,13 @@ pub const MI_MAX_VABITS: usize = crate::pal::MAX_VABITS;
 
 pub const MI_MAX_ALIGN_SIZE: usize = 16;
 
-pub const MI_STAT: usize = if MI_DEBUG > 0 || cfg!(feature = "bench-diagnostics") {
-    2
-} else {
-    0
-};
-pub const MI_PADDING: usize = if cfg!(feature = "secure")
-    || MI_DEBUG >= 1
-    || crate::allocator::tracking::MI_TRACK_VALGRIND != 0
-    || crate::allocator::tracking::MI_TRACK_ASAN != 0
-{
-    1
-} else {
-    0
-};
-pub const MI_PADDING_CHECK: usize =
-    if MI_PADDING != 0 && (cfg!(feature = "secure") || MI_DEBUG >= 1) {
-        1
-    } else {
-        0
-    };
-pub const MI_ENCODE_FREELIST: usize = if cfg!(feature = "secure") || MI_DEBUG >= 1 {
-    1
-} else {
-    0
-};
-pub const MI_PAGE_META_ALIGNED_FREE_SMALL: usize = 0;
+pub const MI_STAT: bool = MI_DEBUG || cfg!(feature = "bench-diagnostics");
+pub const MI_PADDING: bool = cfg!(feature = "secure")
+    || MI_DEBUG
+    || crate::allocator::tracking::MI_TRACK_VALGRIND
+    || crate::allocator::tracking::MI_TRACK_ASAN;
+pub const MI_PADDING_CHECK: bool = MI_PADDING && (cfg!(feature = "secure") || MI_DEBUG);
+pub const MI_ENCODE_FREELIST: bool = cfg!(feature = "secure") || MI_DEBUG;
 const MI_ARENA_SLICE_ALIGN: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub const MI_ARENA_MIN_OBJ_SLICES: usize = 1;
 pub const MI_ARENA_MIN_OBJ_SIZE: usize =
@@ -64,13 +45,11 @@ pub const MI_MAX_ARENAS: usize = 160;
 pub const MI_ARENA_MAX_SIZE: usize =
     crate::internal::bitmap::BITMAP_MAX_BIT_COUNT * crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub const MI_ARENA_BIN_COUNT: usize = MI_BIN_COUNT;
-pub(crate) use crate::pal::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
 pub const MI_DEBUG_UNINIT: u8 = 0xD0;
 pub const MI_DEBUG_FREED: u8 = 0xDF;
 pub const MI_DEBUG_PADDING: u8 = 0xDE;
 
 pub const MI_MALLOC_VERSION: i32 = 30302;
-pub const MI_ENABLE_LARGE_PAGES: usize = 1;
 pub const MI_SMALL_WSIZE_MAX: usize = 128;
 pub const MI_SMALL_SIZE_MAX: usize = MI_SMALL_WSIZE_MAX * core::mem::size_of::<*const c_void>();
 pub const MI_BIN_HUGE: usize = crate::allocator::stats::MI_BIN_HUGE;
@@ -84,16 +63,11 @@ pub const MI_PAGES_DIRECT: usize = MI_SMALL_WSIZE_MAX + MI_PADDING_WSIZE + 1;
 pub const MI_SMALL_PAGE_SIZE: usize = crate::allocator::arena::MI_ARENA_SLICE_SIZE;
 pub const MI_MEDIUM_PAGE_SIZE: usize = 8 * MI_SMALL_PAGE_SIZE;
 pub const MI_LARGE_PAGE_SIZE: usize = core::mem::size_of::<usize>() * MI_MEDIUM_PAGE_SIZE;
-pub const MI_LARGE_MAX_OBJ_SIZE: usize = if MI_ENABLE_LARGE_PAGES != 0 {
-    MI_LARGE_PAGE_SIZE / 8
-} else {
-    MI_MEDIUM_PAGE_SIZE / 8
-};
+pub const MI_LARGE_MAX_OBJ_SIZE: usize = MI_LARGE_PAGE_SIZE / 8;
 pub const MI_LARGE_MAX_OBJ_WSIZE: usize = MI_LARGE_MAX_OBJ_SIZE / core::mem::size_of::<usize>();
 
 pub type mi_threadid_t = usize;
 pub type mi_msecs_t = i64;
-pub type mi_thread_local_t = usize;
 
 pub type mi_theap_t = mi_theap_s;
 pub type mi_page_t = mi_page_s;
@@ -104,7 +78,7 @@ pub(crate) type mi_bitmap_t = crate::internal::bitmap::Bitmap;
 pub(crate) type mi_bbitmap_t = crate::internal::bitmap::BinnedBitmap;
 pub type mi_encoded_t = usize;
 
-pub const MI_PADDING_SIZE: usize = if MI_PADDING != 0 {
+pub const MI_PADDING_SIZE: usize = if MI_PADDING {
     core::mem::size_of::<mi_padding_t>()
 } else {
     0
@@ -206,7 +180,7 @@ pub struct mi_heap_s {
     pub heap_seq: usize,
     pub next: *mut mi_heap_t,
     pub prev: *mut mi_heap_t,
-    pub theap: mi_thread_local_t,
+    pub(crate) theap: Option<super::ThreadLocalKey>,
     pub theaps: *mut mi_theap_t,
     pub theaps_lock: mi_lock_t,
     pub abandoned_count: [AtomicUsize; MI_BIN_COUNT],
@@ -318,13 +292,15 @@ mod tests {
 
     #[test]
     fn secure_feature_constants_follow_c_mode_rules() {
-        if cfg!(feature = "secure") {
-            assert_eq!(crate::internal::MI_SECURE, 4);
-            assert_eq!(MI_PADDING, 1);
-            assert_eq!(MI_PADDING_CHECK, 1);
-            assert_eq!(MI_ENCODE_FREELIST, 1);
-        } else {
-            assert_eq!(crate::internal::MI_SECURE, 0);
+        const {
+            if cfg!(feature = "secure") {
+                assert!(crate::internal::MI_SECURE);
+                assert!(MI_PADDING);
+                assert!(MI_PADDING_CHECK);
+                assert!(MI_ENCODE_FREELIST);
+            } else {
+                assert!(!crate::internal::MI_SECURE);
+            }
         }
     }
 

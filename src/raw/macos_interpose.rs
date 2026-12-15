@@ -9,19 +9,31 @@ use core::ffi::{c_int, c_void};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_malloc(size: usize) -> *mut c_void {
-    crate::allocator::alloc::mi_malloc(size)
+    let p = crate::allocator::alloc::mi_malloc(size);
+    if p.is_null() {
+        crate::pal::set_errno(crate::pal::ENOMEM);
+    }
+    p
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __rimalloc_macos_zalloc(size: usize) -> *mut c_void {
-    crate::allocator::alloc::mi_zalloc(size)
+    let p = crate::allocator::alloc::mi_zalloc(size);
+    if p.is_null() {
+        crate::pal::set_errno(crate::pal::ENOMEM);
+    }
+    p
 }
 
 /// # Safety
 /// `p` may be null or a live allocation owned by this allocator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rimalloc_macos_realloc(p: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { crate::allocator::alloc::mi_realloc(p, size) }
+    let newp = unsafe { crate::allocator::alloc::mi_realloc(p, size) };
+    if newp.is_null() {
+        crate::pal::set_errno(crate::pal::ENOMEM);
+    }
+    newp
 }
 
 /// Frees `p` and returns true when this allocator owns it; returns false and
@@ -67,7 +79,7 @@ pub unsafe extern "C" fn __rimalloc_macos_malloc_aligned(
     size: usize,
     alignment: usize,
 ) -> *mut c_void {
-    unsafe { crate::allocator::aligned::mi_malloc_aligned(size, alignment) }
+    unsafe { crate::raw::posix::mi_memalign(alignment, size) }
 }
 
 #[unsafe(no_mangle)]

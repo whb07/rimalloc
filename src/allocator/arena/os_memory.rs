@@ -33,9 +33,8 @@ pub(super) unsafe fn mi_arena_commit(
     arena: ArenaPtr,
     range: crate::types::SliceRange,
     commit_size: crate::types::CommittedBytes,
-    is_zero: &mut bool,
     already_committed: crate::types::CommittedBytes,
-) -> bool {
+) -> Option<crate::core_types::InitiallyZero> {
     // SAFETY: the claimed range is within the caller-stabilized arena backing;
     // its start slice therefore projects a valid commit-range address.
     let start = unsafe {
@@ -44,18 +43,11 @@ pub(super) unsafe fn mi_arena_commit(
             .cast::<c_void>()
     };
     let size = commit_size.get();
-    let result = if !already_committed.is_zero() {
-        // SAFETY: the contract couples the live backing range with both byte
-        // counts for the typed commit result.
-        unsafe { _mi_os_commit_ex(start, size, already_committed) }
+    if !already_committed.is_zero() {
+        unsafe { _mi_os_commit_ex(start, size, already_committed) }.ok()
     } else {
-        // SAFETY: the claimed live backing covers `size`, and the caller keeps
-        // OS configuration initialized while the typed result is produced.
-        unsafe { _mi_os_commit(start, size) }
-    };
-    let success = result.success();
-    *is_zero = result.initially_zero().0;
-    success
+        unsafe { _mi_os_commit(start, size) }.ok()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -71,22 +63,17 @@ pub(super) struct ArenaOsAllocRequest {
 /// Allocator OS configuration and primitive callbacks must be initialized and
 /// remain stable for this synchronous attempt.
 /// On success the caller is responsible for releasing the returned backing with
-/// the returned MemId. This function does not otherwise establish a Rust
-/// ownership or lifetime guarantee for the pointer.
+/// its paired [`MemId`].
 pub(super) unsafe fn mi_arena_os_alloc_aligned(
     request: ArenaOsAllocRequest,
     commit: bool,
     allow_large: bool,
-) -> Result<(NonNull<c_void>, crate::core_types::MemId), crate::core_types::MemId> {
-    let mut memid = crate::core_types::MemId::none();
+) -> Option<crate::allocator::os::OsAllocation> {
     if option_is_enabled(OptionId::DisallowOsAlloc) {
-        mi_set_errno(ENOMEM);
-        return Err(memid);
+        return None;
     }
 
-    let start = if request.align_offset > 0 {
-        // SAFETY: initialized OS configuration accepts this request; the local
-        // MemId output is uniquely writable and remains paired with the result.
+    if request.align_offset > 0 {
         unsafe {
             _mi_os_alloc_aligned_at_offset(
                 request.size,
@@ -94,42 +81,11 @@ pub(super) unsafe fn mi_arena_os_alloc_aligned(
                 request.align_offset,
                 commit,
                 allow_large,
-                &mut memid,
             )
         }
     } else {
-        // SAFETY: initialized OS configuration accepts this request; the local
-        // MemId output is uniquely writable and remains paired with the result.
-        unsafe {
-            _mi_os_alloc_aligned(
-                request.size,
-                request.alignment,
-                commit,
-                allow_large,
-                &mut memid,
-            )
-        }
-    };
-    match NonNull::new(start) {
-        Some(start) => Ok((start, memid)),
-        None => Err(memid),
+        unsafe { _mi_os_alloc_aligned(request.size, request.alignment, commit, allow_large) }
     }
-}
-
-/// Write an OS allocation result through the allocator's raw MemId ABI.
-///
-/// The returned pointer is the successful non-null address or null on failure;
-/// `memid` receives the matching result state in both cases.
-pub(super) fn mi_write_arena_os_allocation_result(
-    result: Result<(NonNull<c_void>, crate::core_types::MemId), crate::core_types::MemId>,
-    memid: &mut crate::core_types::MemId,
-) -> *mut c_void {
-    let (start, allocated_memid) = match result {
-        Ok((start, memid)) => (start.as_ptr(), memid),
-        Err(memid) => (ptr::null_mut(), memid),
-    };
-    *memid = allocated_memid;
-    start
 }
 
 /// Grow a subprocess arena registry by reserving OS backing.
@@ -223,7 +179,7 @@ pub(super) unsafe fn mi_arena_reserve(
 
     // SAFETY: the reserve lock stabilizes the live subprocess registry and OS
     // callbacks through allocation, registration, and possible rollback.
-    let mut err = unsafe {
+    let mut res = unsafe {
         mi_reserve_os_memory_ex2(
             subproc_ptr,
             crate::types::ReservedBytes::new(arena_reserve),
@@ -232,7 +188,7 @@ pub(super) unsafe fn mi_arena_reserve(
             crate::types::AllowPinned::new(allow_large),
         )
     };
-    if err != 0 {
+    if res.is_err() {
         if adjust {
             // SAFETY: failed registration did not consume the pre-adjustment;
             // restore it through the subprocess's atomic-compatible counter.
@@ -261,7 +217,7 @@ pub(super) unsafe fn mi_arena_reserve(
             }
             // SAFETY: the reserve lock and function contract remain in force
             // for the bounded smaller allocation and registration retry.
-            err = unsafe {
+            res = unsafe {
                 mi_reserve_os_memory_ex2(
                     subproc_ptr,
                     crate::types::ReservedBytes::new(small_arena_reserve),
@@ -270,7 +226,7 @@ pub(super) unsafe fn mi_arena_reserve(
                     crate::types::AllowPinned::new(allow_large),
                 )
             };
-            if err != 0 && adjust {
+            if res.is_err() && adjust {
                 // SAFETY: failed smaller registration leaves its pre-adjustment
                 // unconsumed, so restore the live atomic-compatible counter.
                 unsafe {
@@ -282,7 +238,7 @@ pub(super) unsafe fn mi_arena_reserve(
             }
         }
     }
-    err == 0
+    res.is_ok()
 }
 
 /// Reserve aligned OS backing and register it in `subproc` as an arena.
@@ -299,32 +255,28 @@ unsafe fn mi_reserve_os_memory_ex2(
     numa_node: crate::types::NumaNode,
     commit: crate::types::InitiallyCommitted,
     allow_large: crate::types::AllowPinned,
-) -> c_int {
+) -> Result<(), crate::AllocError> {
     let subproc = subproc.as_ptr();
     let commit = commit.0;
     let allow_large = allow_large.get();
 
     if size.get() == 0 {
-        return ENOMEM;
+        return Err(crate::AllocError);
     }
-    let Some(size) = size.get().checked_next_multiple_of(MI_ARENA_SLICE_SIZE) else {
-        return ENOMEM;
-    };
+    let size = size
+        .get()
+        .checked_next_multiple_of(MI_ARENA_SLICE_SIZE)
+        .ok_or(crate::AllocError)?;
     // SAFETY: `mi_reserve_os_memory` initializes the process, and with it the OS configuration.
     if size < crate::pal::arena_min_size()
         || size > mi_size_of_slices(mi_arena_max_slice_count())
     {
-        return ENOMEM;
+        return Err(crate::AllocError);
     }
-    let mut memid = crate::core_types::MemId::none();
-    // SAFETY: allocator OS state is initialized; the local MemId output is
-    // uniquely writable and will remain paired with this allocation.
-    let start = unsafe {
-        _mi_os_alloc_aligned(size, MI_ARENA_SLICE_ALIGN, commit, allow_large, &mut memid)
-    };
-    if start.is_null() {
-        return ENOMEM;
-    }
+    let alloc = unsafe { _mi_os_alloc_aligned(size, MI_ARENA_SLICE_ALIGN, commit, allow_large) }
+        .ok_or(crate::AllocError)?;
+    let start = alloc.as_ptr();
+    let memid = alloc.memid;
 
     // SAFETY: the fresh OS allocation and MemId describe the exact live backing;
     // the subprocess registry remains valid for registration.
@@ -346,7 +298,7 @@ unsafe fn mi_reserve_os_memory_ex2(
                 ""
             }
         ));
-        0
+        Ok(())
     } else {
         // SAFETY: registration failed without taking ownership; the live OS
         // allocation is released using its exact size, actual MemId initial
@@ -365,7 +317,7 @@ unsafe fn mi_reserve_os_memory_ex2(
             "failed to reserve {} KiB memory\n",
             size.div_ceil(1024)
         ));
-        ENOMEM
+        Err(crate::AllocError)
     }
 }
 
@@ -385,11 +337,11 @@ pub(crate) fn mi_arena_eager_commit() -> bool {
 }
 
 /// Reserve OS memory and register it in the active subprocess arena registry.
-pub(crate) extern "C" fn mi_reserve_os_memory(
+pub(crate) fn mi_reserve_os_memory(
     size: usize,
     commit: bool,
     allow_large: bool,
-) -> c_int {
+) -> Result<(), crate::AllocError> {
     // Ensure OS page-size/overcommit/virtual-reserve configuration and the main
     // subprocess registry are initialized before allocating OS arenas.
     // SAFETY: `mi_process_init` is idempotent and thread-safe, and the active

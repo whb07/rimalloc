@@ -10,13 +10,13 @@ use core::mem::offset_of;
 const _: () = {
     use crate::internal::MI_DEBUG;
     use crate::types::{MI_ENCODE_FREELIST, MI_PADDING, MI_STAT, mi_page_t, mi_theap_t};
-    assert!(MI_DEBUG == 0, "mi_c_malloc_fast requires MI_DEBUG == 0");
+    assert!(!MI_DEBUG, "mi_c_malloc_fast requires !MI_DEBUG");
     assert!(
-        MI_ENCODE_FREELIST == 0,
+        !MI_ENCODE_FREELIST,
         "mi_c_malloc_fast requires unencoded freelists"
     );
-    assert!(MI_PADDING == 0, "mi_c_malloc_fast requires MI_PADDING == 0");
-    assert!(MI_STAT == 0, "mi_c_malloc_fast requires MI_STAT == 0");
+    assert!(!MI_PADDING, "mi_c_malloc_fast requires !MI_PADDING");
+    assert!(!MI_STAT, "mi_c_malloc_fast requires !MI_STAT");
     assert!(offset_of!(mi_theap_t, pages_free_direct) == 0x110);
     assert!(offset_of!(mi_page_t, xthread_id) == 0x0);
     assert!(offset_of!(mi_page_t, free) == 0x8);

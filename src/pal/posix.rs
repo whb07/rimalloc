@@ -187,7 +187,7 @@ pub(crate) unsafe fn finish_decommit(
     res: Result<(), OsError>,
 ) -> Result<DecommitOutcome, OsError> {
     res?;
-    let guarded = MI_DEBUG != 0 || MI_SECURE != 0;
+    let guarded = MI_DEBUG || MI_SECURE;
     if guarded {
         let _ = unsafe { mprotect(start, size, sys::PROT_NONE) };
     }

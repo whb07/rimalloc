@@ -3,7 +3,7 @@ use core::num::NonZeroU16;
 use crate::allocator::options::{OptionId, option_get, option_get_fast};
 use crate::allocator::page::MI_SMALL_MAX_OBJ_SIZE;
 use crate::core_types::{
-    BlockSize, PageCapacity, PageReclaimLimit, PageReclaimOnFree, ReservedBlockCount, RetireExpire,
+    BlockSize, PageCapacity, PageReclaimLimit, PageReclaimOnFree, ReservedBlockCount,
 };
 use crate::types::MI_SMALL_SIZE_MAX;
 
@@ -16,11 +16,7 @@ use super::{
 pub(crate) struct CompatPolicy;
 
 pub(super) const MAX_EXTEND_SIZE: usize = 4 * 1024;
-pub(super) const MIN_EXTEND: usize = if crate::internal::MI_SECURE != 0 {
-    8 * crate::internal::MI_SECURE
-} else {
-    1
-};
+pub(super) const MIN_EXTEND: usize = if crate::internal::MI_SECURE { 32 } else { 1 };
 
 const fn clamp_i64(value: i64, min: i64, max: i64) -> i64 {
     if value < min {
@@ -124,12 +120,20 @@ impl CompatPolicy {
     }
 
     #[inline(always)]
-    pub(crate) const fn retire_expire(block_size: BlockSize) -> RetireExpire {
-        RetireExpire::new(if block_size.get() <= MI_SMALL_MAX_OBJ_SIZE {
-            16
+    pub(crate) const fn retire_expire(block_size: BlockSize) -> core::num::NonZeroU8 {
+        const SMALL: core::num::NonZeroU8 = match core::num::NonZeroU8::new(16) {
+            Some(n) => n,
+            None => unreachable!(),
+        };
+        const OTHER: core::num::NonZeroU8 = match core::num::NonZeroU8::new(4) {
+            Some(n) => n,
+            None => unreachable!(),
+        };
+        if block_size.get() <= MI_SMALL_MAX_OBJ_SIZE {
+            SMALL
         } else {
-            4
-        })
+            OTHER
+        }
     }
 
     #[inline(always)]

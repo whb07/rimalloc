@@ -3,13 +3,12 @@
 use core::ffi::c_void;
 
 // Valgrind takes precedence when both tracking features are enabled.
-pub const MI_TRACK_VALGRIND: usize = cfg!(feature = "track-valgrind") as usize;
-pub const MI_TRACK_ASAN: usize =
-    cfg!(all(feature = "track-asan", not(feature = "track-valgrind"))) as usize;
+pub const MI_TRACK_VALGRIND: bool = cfg!(feature = "track-valgrind");
+pub const MI_TRACK_ASAN: bool = cfg!(all(feature = "track-asan", not(feature = "track-valgrind")));
 
-pub const MI_TRACK_ENABLED: usize = MI_TRACK_VALGRIND | MI_TRACK_ASAN;
+pub const MI_TRACK_ENABLED: bool = MI_TRACK_VALGRIND || MI_TRACK_ASAN;
 // At most one tracking tool is active (checked by the all-features build).
-const _: () = assert!(MI_TRACK_VALGRIND == 0 || MI_TRACK_ASAN == 0);
+const _: () = assert!(!(MI_TRACK_VALGRIND && MI_TRACK_ASAN));
 
 #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
 unsafe extern "C" {
@@ -120,16 +119,16 @@ pub unsafe fn mi_track_malloc(p: *mut c_void, reqsize: usize, zero: bool) {
     if p.is_null() {
         return;
     }
-    if crate::types::MI_PADDING != 0 {
+    if crate::types::MI_PADDING {
         let usable = unsafe { crate::allocator::free::mi_usable_size(p.cast_const()) };
         crate::internal::mi_assert_internal!(
             usable == reqsize
                 || (reqsize == 0 && usable >= crate::core_types::RequestedSize::MIN_ZERO_SIZE)
         );
-        if MI_TRACK_ENABLED != 0 {
+        if MI_TRACK_ENABLED {
             unsafe { mi_track_malloc_size(p, reqsize, usable, zero) };
         }
-    } else if MI_TRACK_ENABLED != 0 {
+    } else if MI_TRACK_ENABLED {
         let usable = unsafe { crate::allocator::free::mi_usable_size(p.cast_const()) };
         crate::internal::mi_assert_internal!(usable >= reqsize);
         unsafe { mi_track_malloc_size(p, reqsize, usable, zero) };

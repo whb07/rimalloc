@@ -2,9 +2,73 @@
 
 use super::ptr::{PagePtr, UserPtr};
 use super::scalar::{
-    Alignment, AlignmentOffset, EffectiveSize, MaybeAlignment, PaddedSize, RequestedSize,
-    UsableSize,
+    Alignment, AlignmentOffset, EffectiveSize, PaddedSize, RequestedSize, UsableSize,
 };
+
+/// A live allocation paired with its known usable capacity in bytes (`0` if
+/// deferred to page-map lookup, e.g. guarded blocks).
+///
+/// `Option<AllocatedBlock>` uses `NonNull` niche optimization so it fits in
+/// two machine words (`rax:rdx` / `x0:x1`) with zero stack spill.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AllocatedBlock {
+    pub(crate) ptr: core::ptr::NonNull<u8>,
+    pub(crate) usable: usize,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<Option<AllocatedBlock>>() == 2 * core::mem::size_of::<usize>()
+);
+
+impl AllocatedBlock {
+    #[inline(always)]
+    pub(crate) const fn new(ptr: core::ptr::NonNull<u8>, usable: usize) -> Self {
+        Self { ptr, usable }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn as_ptr(self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    #[inline(always)]
+    pub(crate) const fn as_c_void(self) -> *mut core::ffi::c_void {
+        self.ptr.as_ptr().cast()
+    }
+}
+
+/// Outcome of an internal reallocation operation, carrying usable capacities
+/// by value without `*mut usize` out-parameters.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReallocOutcome {
+    /// Kept the existing allocation in place (no copy or free performed).
+    InPlace { block: AllocatedBlock },
+    /// Allocated a new block (fresh from null, or moved from an old block with
+    /// `old_usable` prior usable bytes).
+    Moved {
+        block: AllocatedBlock,
+        old_usable: usize,
+    },
+}
+
+impl ReallocOutcome {
+    #[inline(always)]
+    pub(crate) const fn block(self) -> AllocatedBlock {
+        match self {
+            Self::InPlace { block } | Self::Moved { block, .. } => block,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn as_ptr(self) -> *mut u8 {
+        self.block().as_ptr()
+    }
+
+    #[inline(always)]
+    pub(crate) const fn as_c_void(self) -> *mut core::ffi::c_void {
+        self.block().as_c_void()
+    }
+}
 
 /// Represents an explicit zeroing request.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,34 +86,6 @@ impl Zeroed {
     #[inline(always)]
     pub(crate) const fn as_bool(self) -> bool {
         matches!(self, Self::Yes)
-    }
-}
-
-/// Represents the optional huge-page alignment payload packed into the generic
-/// allocation flag word. The raw value must keep bit 0 clear; bit 0 is reserved
-/// for the zeroing flag.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct MaybeHugeAlignment(usize);
-
-impl MaybeHugeAlignment {
-    #[inline(always)]
-    pub(crate) const fn none() -> Self {
-        Self(0)
-    }
-
-    #[inline(always)]
-    pub(crate) fn new(alignment: usize) -> Self {
-        crate::internal::mi_debug_assert!(
-            (alignment & MallocGenericFlags::ZERO_BIT) == 0,
-            "huge alignment must not collide with the zeroing flag"
-        );
-        Self(alignment)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> usize {
-        self.0
     }
 }
 
@@ -71,7 +107,7 @@ pub(crate) struct LayoutRequest {
     requested: RequestedSize,
     effective: EffectiveSize,
     padded: PaddedSize,
-    alignment: MaybeAlignment,
+    alignment: Option<Alignment>,
     zeroed: Zeroed,
 }
 
@@ -79,7 +115,7 @@ impl LayoutRequest {
     fn from_parts(
         requested: RequestedSize,
         effective: EffectiveSize,
-        alignment: MaybeAlignment,
+        alignment: Option<Alignment>,
         zeroed: Zeroed,
     ) -> Result<Self, LayoutError> {
         let padded = RequestedSize::new(effective.get())
@@ -102,12 +138,7 @@ impl LayoutRequest {
         // `PaddedSize`.
         let eff_size = requested.effective_size();
         let effective = unsafe { EffectiveSize::new_unchecked(eff_size) };
-        Self::from_parts(
-            requested,
-            effective,
-            unsafe { MaybeAlignment::new_unchecked(0) },
-            Zeroed::No,
-        )
+        Self::from_parts(requested, effective, None, Zeroed::No)
     }
 
     pub(crate) fn zalloc(size: usize) -> Result<Self, LayoutError> {
@@ -122,12 +153,13 @@ impl LayoutRequest {
         self
     }
 
-    fn maybe_alignment_from_raw(alignment: usize) -> Result<MaybeAlignment, LayoutError> {
+    fn optional_alignment_from_raw(alignment: usize) -> Result<Option<Alignment>, LayoutError> {
         if alignment == 0 {
-            return Ok(unsafe { MaybeAlignment::new_unchecked(0) });
+            return Ok(None);
         }
-        let alignment = Alignment::new(alignment).ok_or(LayoutError::AlignmentInvalid)?;
-        Ok(unsafe { MaybeAlignment::new_unchecked(alignment.get()) })
+        Alignment::new(alignment)
+            .map(Some)
+            .ok_or(LayoutError::AlignmentInvalid)
     }
 
     pub(crate) fn aligned_at(
@@ -136,9 +168,10 @@ impl LayoutRequest {
         offset: AlignmentOffset,
         zeroed: Zeroed,
     ) -> Result<Self, LayoutError> {
-        let alignment = Self::maybe_alignment_from_raw(alignment)?;
+        let alignment = Self::optional_alignment_from_raw(alignment)?;
+        let align_raw = alignment.map_or(0, Alignment::get);
         // Basic overflow check for the `aligned_at` calculation
-        if size.checked_add(offset.get()).is_none() || size.checked_add(alignment.get()).is_none() {
+        if size.checked_add(offset.get()).is_none() || size.checked_add(align_raw).is_none() {
             return Err(LayoutError::AlignmentOverflow);
         }
 
@@ -155,7 +188,7 @@ impl LayoutRequest {
     /// requested size for this allocation path.
     pub(crate) unsafe fn from_padded_unchecked(padded: PaddedSize, zeroed: Zeroed) -> Self {
         crate::internal::mi_debug_assert!(
-            padded.get() >= crate::types::MI_PADDING_SIZE,
+            padded.get().checked_sub(crate::types::MI_PADDING_SIZE).is_some(),
             "padded allocation size must include padding"
         );
         let requested_size = padded.get().wrapping_sub(crate::types::MI_PADDING_SIZE);
@@ -164,7 +197,7 @@ impl LayoutRequest {
             requested: RequestedSize::new(requested_size),
             effective: unsafe { EffectiveSize::new_unchecked(effective_size) },
             padded,
-            alignment: unsafe { MaybeAlignment::new_unchecked(0) },
+            alignment: None,
             zeroed,
         }
     }
@@ -185,7 +218,7 @@ impl LayoutRequest {
     pub(crate) fn zeroed(self) -> Zeroed {
         self.zeroed
     }
-    pub(crate) fn alignment(self) -> MaybeAlignment {
+    pub(crate) fn alignment(self) -> Option<Alignment> {
         self.alignment
     }
 }
@@ -336,17 +369,18 @@ impl MallocGenericFlags {
     const ZERO_BIT: usize = 1;
 
     #[inline(always)]
-    pub(crate) fn new(zeroed: Zeroed, huge_alignment: MaybeHugeAlignment) -> Self {
+    pub(crate) fn new(zeroed: Zeroed, huge_alignment: Option<Alignment>) -> Self {
         let z = if zeroed == Zeroed::Yes {
             Self::ZERO_BIT
         } else {
             0
         };
+        let align_raw = huge_alignment.map_or(0, Alignment::get);
         crate::internal::mi_debug_assert!(
-            (huge_alignment.get() & Self::ZERO_BIT) == 0,
+            (align_raw & Self::ZERO_BIT) == 0,
             "huge alignment must not collide with the zeroing flag"
         );
-        Self(z | huge_alignment.get())
+        Self(z | align_raw)
     }
 
     /// Decode the raw C-compatible flag word. Bit 0 selects zeroing and every
@@ -367,8 +401,20 @@ impl MallocGenericFlags {
     }
 
     #[inline(always)]
-    pub(crate) fn huge_alignment(self) -> MaybeHugeAlignment {
-        MaybeHugeAlignment(self.0 & !Self::ZERO_BIT)
+    pub(crate) const fn has_huge_alignment(self) -> bool {
+        (self.0 & !Self::ZERO_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn huge_alignment(self) -> Result<Option<Alignment>, LayoutError> {
+        let raw = self.0 & !Self::ZERO_BIT;
+        if raw == 0 {
+            Ok(None)
+        } else {
+            Alignment::new(raw)
+                .map(Some)
+                .ok_or(LayoutError::AlignmentInvalid)
+        }
     }
 }
 

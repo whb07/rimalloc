@@ -12,7 +12,7 @@ use crate::allocator::init::{
 };
 use crate::allocator::options::{_mi_error_message_fmt, _mi_warning_message_fmt};
 use crate::allocator::page_map::_mi_safe_ptr_page;
-use crate::allocator::thread_heap::{_mi_theap_create, _mi_theap_free};
+use crate::allocator::thread_heap::{DetachLockPolicy, _mi_theap_create, _mi_theap_free};
 use crate::allocator::threadlocal::{
     _mi_thread_local_create, _mi_thread_local_free, _mi_thread_local_get,
     _mi_thread_local_reserve, _mi_thread_local_set,
@@ -20,7 +20,7 @@ use crate::allocator::threadlocal::{
 use crate::internal::atomic::AllocLock;
 #[cfg(mi_os_process)]
 use crate::core_types::MainHeap;
-use crate::core_types::{Errno, HeapPtr, OwnedHeap, SubprocPtr};
+use crate::core_types::{DiagnosticError, HeapPtr, OwnedHeap, SubprocPtr};
 use crate::allocator::init::_mi_is_heap_main;
 use crate::allocator::alloc::mi_heap_zalloc;
 use crate::allocator::free::mi_free;
@@ -47,17 +47,16 @@ pub unsafe extern "C" fn mi_heap_new() -> *mut mi_heap_t {
         return ptr::null_mut();
     }
 
-    let theap_slot = _mi_thread_local_create();
-    if theap_slot == 0 {
+    let Some(theap_slot) = _mi_thread_local_create() else {
         _mi_error_message_fmt(
-            Errno::EFAULT,
+            DiagnosticError::Corruption,
             format_args!("unable to dynamically create a thread local for a heap\n"),
         );
         // SAFETY: the zeroed heap metadata remains uniquely owned and
         // unpublished, so TLS-slot failure rollback releases it exactly once.
         unsafe { mi_free(heap.cast::<c_void>()) };
         return ptr::null_mut();
-    }
+    };
 
     // SAFETY: `heap` is uniquely owned, writable, zeroed backing for a complete
     // heap and remains unpublished. `heap_main` and its initialized subprocess
@@ -65,7 +64,7 @@ pub unsafe extern "C" fn mi_heap_new() -> *mut mi_heap_t {
     // projection. Initialize identity, counter, policy, stats, and lock fields
     // in their original order before publication.
     unsafe {
-        (*heap).theap = theap_slot;
+        (*heap).theap = Some(theap_slot);
         (*heap).subproc = (*heap_main).subproc;
         (*heap).heap_seq = crate::core_types::HeapSeq::new(
             (*(*heap_main).subproc)
@@ -117,7 +116,7 @@ unsafe fn mi_heap_free_theaps_in(heap: HeapPtr) {
             let mut theap = (*heap).theaps;
             while !theap.is_null() {
                 let next = (*theap).hnext;
-                if !_mi_theap_free(theap, false, true) {
+                if !_mi_theap_free(theap, DetachLockPolicy::HeapLocked) {
                     all_freed = false;
                 }
                 theap = next;
@@ -193,7 +192,9 @@ unsafe fn mi_heap_free(heap: OwnedHeap) {
     // the locks in their original order. The final `mi_free` consumes the heap
     // backing, so no access through `heap_raw` or `heap` follows this block.
     unsafe {
-        _mi_thread_local_free((*heap_raw).theap);
+        if let Some(key) = (*heap_raw).theap {
+            _mi_thread_local_free(key);
+        }
         mi_free(heap_raw.cast::<c_void>());
     }
 }
@@ -346,28 +347,27 @@ unsafe extern "C" fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap
     crate::internal::mi_assert_internal!(
         // SAFETY: the caller keeps the live non-main heap's reserved TLS key
         // initialized and stable for this assertion-only validation.
-        unsafe { (*heap).theap != 0 }
+        unsafe { (*heap).theap.is_some() }
     );
     // SAFETY: the caller keeps the live non-main heap's reserved TLS key
     // initialized and stable for this runtime validation.
-    if unsafe { (*heap).theap == 0 } {
+    let Some(key) = (unsafe { (*heap).theap }) else {
         _mi_error_message_fmt(
-            Errno::EFAULT,
+            DiagnosticError::Corruption,
             format_args!("no thread-local reserved for heap ({:p})\n", heap),
         );
         return ptr::null_mut();
-    }
+    };
 
     // SAFETY: the caller keeps the live non-main heap's reserved TLS key
     // initialized and stable for the current-thread lookup.
-    let mut theap = _mi_thread_local_get(unsafe { (*heap).theap }).cast::<mi_theap_t>();
+    let mut theap = _mi_thread_local_get(key).cast::<mi_theap_t>();
     if theap.is_null() {
         // Reserve this current-thread slot before allocating the thread heap
         // so final publication cannot fail due to slot-table growth.
-        let key = unsafe { (*heap).theap };
         if !_mi_thread_local_reserve(key) {
             _mi_error_message_fmt(
-                Errno::EFAULT,
+                DiagnosticError::Corruption,
                 format_args!("unable to allocate memory for thread local storage\n"),
             );
             return ptr::null_mut();
@@ -378,7 +378,7 @@ unsafe extern "C" fn mi_heap_init_theap(heap: *const mi_heap_t) -> *mut mi_theap
         theap = unsafe { _mi_theap_create(heap, (*_mi_theap_default_safe()).tld) };
         if theap.is_null() {
             _mi_error_message_fmt(
-                Errno::EFAULT,
+                DiagnosticError::Corruption,
                 format_args!("unable to allocate memory for a thread local heap\n"),
             );
             return ptr::null_mut();
@@ -399,7 +399,9 @@ pub(crate) unsafe extern "C" fn _mi_heap_theap_get_peek(heap: *const mi_heap_t) 
         if heap.is_null() || _mi_is_heap_main(heap) {
             crate::allocator::init::_mi_theap_main_safe()
         } else {
-            _mi_thread_local_get((*heap).theap).cast::<mi_theap_t>()
+            (*heap)
+                .theap
+                .map_or(ptr::null_mut(), |key| _mi_thread_local_get(key).cast::<mi_theap_t>())
         }
     }
 }
@@ -466,8 +468,9 @@ mod regression_tests {
                     mi_thread_init();
                 }
                 let blocks = SIZES.map(|size| (tagged(size, round), size));
-                let grown = unsafe { realloc_with_usable(tagged(24, 0x77).cast(), 64 << 10, false, false).0 }.cast::<u8>();
-                assert!(!grown.is_null());
+                let grown = unsafe { realloc_with_usable(tagged(24, 0x77).cast(), 64 << 10, false, false) }
+                    .expect("realloc should succeed")
+                    .as_ptr();
                 release(grown, 24, 0x77);
 
                 let workers: Vec<_> = blocks
@@ -494,9 +497,9 @@ mod regression_tests {
                 unsafe {
                     let heap = mi_heap_new();
                     assert!(!heap.is_null());
-                    let p =
-                        heap_alloc_with_usable(heap, 100, false, core::ptr::null_mut()).cast::<u8>();
-                    assert!(!p.is_null());
+                    let p = heap_alloc_with_usable(heap, 100, false)
+                        .expect("heap alloc should succeed")
+                        .as_ptr();
                     p.write_bytes(1, 100);
                     mi_heap_destroy(heap);
                 }
@@ -521,9 +524,9 @@ mod regression_tests {
                     thread::spawn(move || {
                         let heap = heap_addr as *mut mi_heap_t;
                         unsafe {
-                            let p =
-                                heap_alloc_with_usable(heap, 64, false, core::ptr::null_mut());
-                            assert!(!p.is_null());
+                            let p = heap_alloc_with_usable(heap, 64, false)
+                                .expect("heap alloc should succeed")
+                                .as_c_void();
                             mi_free(p);
                         }
                         ready.wait();
@@ -552,9 +555,9 @@ mod regression_tests {
                 let mut live = Vec::with_capacity(16);
                 for i in 0..16usize {
                     let size = 16 + ((round * 37 + i * 131) % 2048);
-                    let p =
-                        heap_alloc_with_usable(heap, size, false, core::ptr::null_mut()).cast::<u8>();
-                    assert!(!p.is_null());
+                    let p = heap_alloc_with_usable(heap, size, false)
+                        .expect("heap alloc should succeed")
+                        .as_ptr();
                     p.write_bytes(0x77, size);
                     live.push(p);
                 }

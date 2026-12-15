@@ -35,7 +35,13 @@ use crate::pal::contract::ProcessInfo;
 use crate::types::{mi_msecs_t, mi_theap_t};
 
 pub(crate) use lock::Lock;
-pub(crate) use sys::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW};
+#[cfg(any(
+    test,
+    mi_export_libc_aliases,
+    mi_osx_interpose,
+    mi_export_msvc_aliases
+))]
+pub(crate) use sys::{EINVAL, ENOMEM};
 pub(crate) use tls::Tls;
 
 /// The calling thread's last Win32 error as a non-zero [`OsError`].
@@ -375,7 +381,7 @@ impl contract::Services for Os {
         }
     }
 
-    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
+    #[cfg(test)]
     fn get_errno() -> c_int {
         // SAFETY: UCRT's `_errno()` returns this thread's errno slot.
         let slot = unsafe { sys::_errno() };
@@ -387,6 +393,12 @@ impl contract::Services for Os {
         }
     }
 
+    #[cfg(any(
+        test,
+        mi_export_libc_aliases,
+        mi_osx_interpose,
+        mi_export_msvc_aliases
+    ))]
     fn set_errno(err: c_int) {
         // SAFETY: UCRT's `_errno()` returns this thread's writable errno slot.
         let slot = unsafe { sys::_errno() };

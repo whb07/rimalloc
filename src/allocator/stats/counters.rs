@@ -276,7 +276,7 @@ macro_rules! define_stats_structs {
             #[cfg(any(test, mi_os_process, feature = "bench-diagnostics"))]
             pub(crate) fn add_atomic(&mut self, src: &AtomicStats) {
                 $(self.$field.add(src.$field.snapshot());)*
-                if MI_STAT > 1 {
+                if MI_STAT {
                     for (dst, src) in self.malloc_bins.iter_mut().zip(src.malloc_bins.iter()) {
                         dst.add(src.snapshot());
                     }
@@ -326,7 +326,7 @@ macro_rules! define_stats_structs {
             /// Folds `from` into `self` atomically and resets `from` to zero.
             pub(crate) fn merge_local(&self, from: &mut LocalStats) {
                 $(self.$field.add(from.$field);)*
-                if MI_STAT > 1 {
+                if MI_STAT {
                     for (dst, &src) in self.malloc_bins.iter().zip(from.malloc_bins.iter()) {
                         dst.add(src);
                     }
@@ -343,7 +343,7 @@ macro_rules! define_stats_structs {
                     return;
                 }
                 $(self.$field.add(from.$field.take());)*
-                if MI_STAT > 1 {
+                if MI_STAT {
                     for (dst, src) in self.malloc_bins.iter().zip(from.malloc_bins.iter()) {
                         dst.add(src.take());
                     }

@@ -33,11 +33,7 @@ pub(super) fn mi_arena_info_slices_needed(
     let bitmaps_count = 4 + MI_ARENA_BIN_COUNT;
     let bitmaps_size = (bitmaps_count * Bitmap::layout(slice_count).bytes)
         + BinnedBitmap::layout(slice_count).bytes;
-    let pages_size = if crate::internal::MI_PAGE_META_IS_SEPARATED != 0 {
-        slice_count * size_of::<mi_page_t>()
-    } else {
-        0
-    };
+    let pages_size = slice_count * size_of::<mi_page_t>();
     let size = base_size + bitmaps_size + pages_size;
     let info_size = _mi_align_up(size, os_page_size.get()) + secure_guard_size;
     let info_slices = mi_slice_count_of_size(info_size);
@@ -354,7 +350,7 @@ pub(super) unsafe fn mi_arena_initialize(
         if !memid.is_pinned() {
             commit_size -= secure_guard_size;
         }
-        let ok = unsafe { _mi_os_commit(arena.cast::<c_void>(), commit_size) }.success();
+        let ok = unsafe { _mi_os_commit(arena.cast::<c_void>(), commit_size) }.is_ok();
         if !ok {
             crate::allocator::options::_mi_warning_message_fmt(format_args!(
                 "unable to commit meta-data for OS memory"
@@ -449,18 +445,12 @@ pub(super) unsafe fn mi_arena_initialize(
                 mi_arena_bitmap_init(slice_count, &mut base)
         };
     }
-    if crate::internal::MI_PAGE_META_IS_SEPARATED != 0 {
-        // SAFETY: after all bitmaps the validated layout reserves a writable
-        // aligned mi_page_t array with one entry per slice; cursor advancement
-        // remains within the metadata prefix.
-        unsafe {
-            (*arena).pages_meta = base.cast::<mi_page_t>();
-            base = base.add(slice_count_usize * size_of::<mi_page_t>());
-        }
-    } else {
-        // SAFETY: this unpublished prefix is exclusively writable; null is the
-        // complete initialized representation for colocated page metadata.
-        unsafe { (*arena).pages_meta = ptr::null_mut() };
+    // SAFETY: after all bitmaps the validated layout reserves a writable
+    // aligned mi_page_t array with one entry per slice; cursor advancement
+    // remains within the metadata prefix.
+    unsafe {
+        (*arena).pages_meta = base.cast::<mi_page_t>();
+        base = base.add(slice_count_usize * size_of::<mi_page_t>());
     }
     crate::internal::mi_assert_internal!(
         mi_size_of_slices(info_slices)
@@ -526,13 +516,13 @@ mod tests {
                 assert!(info_slices(max + BCHUNK_BITS) >= MI_ARENA_BCHUNK_BITS);
             }
             // Refused before any memory is mapped for it.
-            assert_eq!(
+            assert!(
                 crate::allocator::arena::mi_reserve_os_memory(
                     mi_size_of_slices(max) + MI_ARENA_SLICE_SIZE,
                     false,
                     false
-                ),
-                ENOMEM
+                )
+                .is_err()
             );
         }
     }

@@ -483,7 +483,7 @@ impl BlockPtr {
         // SAFETY: the tracking transition above makes this exact initialized
         // link word readable for the duration of the raw word snapshot.
         let link = unsafe { EncodedPtr::read_word_from_raw(self.as_ptr()) };
-        let next = if crate::types::MI_ENCODE_FREELIST != 0 {
+        let next = if crate::types::MI_ENCODE_FREELIST {
             // SAFETY: the caller supplied the owning live page; its stable keys
             // decode this block's initialized encoded link in the same domain.
             unsafe { link.decode_block(self.as_ptr(), page, page.keys()) }
@@ -517,7 +517,7 @@ impl BlockPtr {
                 core::mem::size_of::<mi_block_t>(),
             )
         };
-        let link = if crate::types::MI_ENCODE_FREELIST != 0 {
+        let link = if crate::types::MI_ENCODE_FREELIST {
             // SAFETY: `page` is the live owner of this block; its initialized,
             // stable keys encode `next` in the same free-list domain.
             unsafe { EncodedPtr::encode_block(next, page, page.keys()) }

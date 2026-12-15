@@ -14,7 +14,7 @@ use crate::allocator::arena::{_mi_arenas_alloc_aligned, _mi_arenas_free};
 use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_is_aligned, MI_SECURE};
 use crate::allocator::init::mi_heap_main;
 use crate::allocator::os::{
-    _mi_os_secure_guard_page_set_at, _mi_os_secure_guard_page_set_before,
+    OsAllocation, _mi_os_secure_guard_page_set_at, _mi_os_secure_guard_page_set_before,
     _mi_os_secure_guard_page_size, _mi_os_zalloc,
 };
 
@@ -106,28 +106,23 @@ pub unsafe fn mi_meta_block_start(
 
 unsafe fn mi_meta_page_zalloc() -> *mut mi_meta_page_t {
     unsafe {
-        let mut memid = MemId::none();
-        let base = _mi_arenas_alloc_aligned(
+        let Some(alloc) = _mi_arenas_alloc_aligned(
             mi_heap_main(),
             MI_META_PAGE_SIZE,
             MI_ARENA_SLICE_ALIGN,
-            0,
             true,
-            MI_SECURE == 0,
-            0,
-            -1,
-            ptr::addr_of_mut!(memid),
-        )
-        .cast::<u8>();
-        if base.is_null() {
+            !MI_SECURE,
+        ) else {
             return ptr::null_mut();
-        }
+        };
+        let base = alloc.as_ptr().cast::<u8>();
+        let memid = alloc.memid;
         crate::internal::mi_assert_internal!(_mi_is_aligned(base.cast(), MI_ARENA_SLICE_ALIGN));
         if !memid.initially_zero() {
             crate::pal::memset_fast(base, 0, MI_ARENA_SLICE_SIZE);
         }
 
-        if MI_SECURE != 0 {
+        if MI_SECURE {
             _mi_os_secure_guard_page_set_at(base.cast(), memid);
             _mi_os_secure_guard_page_set_before(base.add(MI_META_PAGE_SIZE).cast(), memid);
         }
@@ -159,50 +154,56 @@ unsafe fn mi_meta_page_zalloc() -> *mut mi_meta_page_t {
 
 /// # Safety
 ///
-/// `pmemid` must be valid for writing one `mi_memid_t`. The returned pointer,
-/// when non-null, must be released with `_mi_meta_free` using the returned memid.
-pub(crate) unsafe extern "C" fn _mi_meta_zalloc(
-    size: usize,
-    pmemid: *mut MemId,
-) -> *mut c_void {
+/// The returned allocation, when `Some`, must be released with `_mi_meta_free`
+/// using its paired `memid`.
+pub(crate) unsafe fn _mi_meta_zalloc(size: usize) -> Option<OsAllocation> {
     unsafe {
-        crate::internal::mi_assert_internal!(!pmemid.is_null());
         let size = _mi_align_up(size, MI_META_BLOCK_SIZE);
         if size == 0 || size > MI_META_MAX_SIZE {
-            return ptr::null_mut();
+            return None;
         }
         let block_count = size.div_ceil(MI_META_BLOCK_SIZE);
         crate::internal::mi_assert_internal!(block_count > 0 && block_count < BCHUNK_BITS);
         let meta_block_count = meta_block_count(block_count);
 
-        let mpage0 = mi_meta_page_list_head();
-        let mut mpage = mpage0;
-        while !mpage.is_null() {
-            if let Some(block_idx) = BinnedBitmap::from_raw(ptr::addr_of!((*mpage).blocks_free))
-                .try_find_and_clear(0, block_count)
+        loop {
+            let mpage0 = mi_meta_page_list_head();
+            let mut mpage = mpage0;
+            while !mpage.is_null() {
+                if let Some(block_idx) =
+                    BinnedBitmap::from_raw(ptr::addr_of!((*mpage).blocks_free))
+                        .try_find_and_clear(0, block_count)
+                {
+                    let block_index = meta_block_index(block_idx);
+                    let ptr = core::ptr::NonNull::new(mi_meta_block_start(mpage, block_index))?;
+                    return Some(OsAllocation {
+                        ptr,
+                        memid: mi_meta_memid(mpage, block_index, meta_block_count),
+                    });
+                }
+                mpage = mi_meta_page_next(mpage);
+            }
+
+            if mi_meta_page_list_changed_since(mpage0) {
+                continue;
+            }
+
+            mpage = mi_meta_page_zalloc();
+            if !mpage.is_null()
+                && let Some(block_idx) =
+                    BinnedBitmap::from_raw(ptr::addr_of!((*mpage).blocks_free))
+                        .try_find_and_clear(0, block_count)
             {
                 let block_index = meta_block_index(block_idx);
-                *pmemid = mi_meta_memid(mpage, block_index, meta_block_count);
-                return mi_meta_block_start(mpage, block_index);
+                let ptr = core::ptr::NonNull::new(mi_meta_block_start(mpage, block_index))?;
+                return Some(OsAllocation {
+                    ptr,
+                    memid: mi_meta_memid(mpage, block_index, meta_block_count),
+                });
             }
-            mpage = mi_meta_page_next(mpage);
-        }
 
-        if mi_meta_page_list_changed_since(mpage0) {
-            return _mi_meta_zalloc(size, pmemid);
+            return _mi_os_zalloc(size);
         }
-
-        mpage = mi_meta_page_zalloc();
-        if !mpage.is_null()
-            && let Some(block_idx) = BinnedBitmap::from_raw(ptr::addr_of!((*mpage).blocks_free))
-                .try_find_and_clear(0, block_count)
-        {
-            let block_index = meta_block_index(block_idx);
-            *pmemid = mi_meta_memid(mpage, block_index, meta_block_count);
-            return mi_meta_block_start(mpage, block_index);
-        }
-
-        _mi_os_zalloc(size, pmemid)
     }
 }
 

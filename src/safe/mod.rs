@@ -46,46 +46,36 @@ unsafe fn dealloc_raw(ptr: *mut u8, layout: Layout) {
 }
 
 #[inline]
-unsafe fn finish_slice(
-    raw: *mut u8,
-    usable: usize,
-    min_size: usize,
-) -> Result<NonNull<[u8]>, AllocError> {
-    let ptr = NonNull::new(raw).ok_or(AllocError)?;
-    // SAFETY: `ptr` is a live allocation just returned by this allocator.
-    let len = unsafe { free::resolve_usable(ptr.as_ptr().cast(), usable) }.max(min_size);
-    Ok(NonNull::slice_from_raw_parts(ptr, len))
+unsafe fn finish_slice(block: crate::types::AllocatedBlock, min_size: usize) -> NonNull<[u8]> {
+    // SAFETY: `block.ptr` is a live allocation just returned by this allocator.
+    let len = unsafe { free::resolve_usable(block.as_c_void(), block.usable) }.max(min_size);
+    NonNull::slice_from_raw_parts(block.ptr, len)
 }
 
 /// Allocates `size > 0` bytes aligned to the power of two `align`, from `heap`
-/// or from the calling thread's default heap, and stores the block's usable
-/// size in `usable` (when non-null) where the allocation path knows it.
+/// or from the calling thread's default heap, returning both pointer and known
+/// usable size in two registers.
 ///
 /// This is the one place that chooses between the plain and the aligned
 /// allocation paths.
 ///
 /// # Safety
 /// `heap`, if any, must be a live heap that the calling thread may allocate from.
-/// If `usable` is non-null it must be writable for one `usize`.
 #[inline]
 pub(crate) unsafe fn alloc_routed(
     heap: Option<NonNull<mi_heap_t>>,
     size: usize,
     align: usize,
     zero: bool,
-    usable: *mut usize,
-) -> *mut u8 {
+) -> Option<crate::types::AllocatedBlock> {
     let natural = aligned::mi_malloc_satisfies_alignment(size, align);
     unsafe {
         match (heap, natural) {
-            (None, true) => alloc::alloc_with_usable(size, zero, usable).cast(),
-            (None, false) => aligned::alloc_aligned_with_usable(size, align, zero, usable).cast(),
-            (Some(h), true) => {
-                alloc::heap_alloc_with_usable(h.as_ptr(), size, zero, usable).cast()
-            }
+            (None, true) => alloc::alloc_with_usable(size, zero),
+            (None, false) => aligned::alloc_aligned_with_usable(size, align, zero),
+            (Some(h), true) => alloc::heap_alloc_with_usable(h.as_ptr(), size, zero),
             (Some(h), false) => {
-                aligned::heap_alloc_aligned_with_usable(h.as_ptr(), size, align, zero, usable)
-                    .cast()
+                aligned::heap_alloc_aligned_with_usable(h.as_ptr(), size, align, zero)
             }
         }
     }
@@ -100,17 +90,15 @@ fn allocate_in(
     if layout.size() == 0 {
         return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
     }
-    let mut usable = 0usize;
     // SAFETY: `layout.size() > 0`, `layout.align()` is a power of two, and any
     // `Some(h)` is a live heap owned by the calling thread.
-    let raw =
-        unsafe { alloc_routed(heap_ptr, layout.size(), layout.align(), zero, &mut usable) };
-    unsafe { finish_slice(raw, usable, layout.size()) }
+    let block = unsafe { alloc_routed(heap_ptr, layout.size(), layout.align(), zero) }
+        .ok_or(AllocError)?;
+    Ok(unsafe { finish_slice(block, layout.size()) })
 }
 
 /// Reallocates `ptr` to `new_size > 0` bytes aligned to the power of two
-/// `new_align`, in `heap_ptr` or the calling thread's default heap. Returns the
-/// new pointer with the usable sizes before and after, where known.
+/// `new_align`, in `heap_ptr` or the calling thread's default heap.
 ///
 /// This is the one place that chooses between the plain and the aligned
 /// reallocation paths: the plain one keeps a block in place, so it is only
@@ -127,11 +115,11 @@ pub(crate) unsafe fn realloc_in(
     new_align: usize,
     zero: bool,
     in_place_grow: bool,
-) -> (*mut u8, usize, usize) {
+) -> Option<crate::types::ReallocOutcome> {
     let natural = aligned::mi_malloc_satisfies_alignment(new_size, new_align)
         && (ptr as usize).is_multiple_of(new_align);
     // SAFETY: forwarded from the caller's contract.
-    let (raw, usable_pre, usable_post) = unsafe {
+    unsafe {
         match (heap_ptr, natural) {
             (None, true) => {
                 alloc::realloc_with_usable(ptr.cast(), new_size, zero, in_place_grow)
@@ -155,8 +143,7 @@ pub(crate) unsafe fn realloc_in(
                 in_place_grow,
             ),
         }
-    };
-    (raw.cast(), usable_pre, usable_post)
+    }
 }
 
 #[inline]
@@ -193,14 +180,19 @@ unsafe fn resize_in(
         return Ok(NonNull::slice_from_raw_parts(dangling_for(new_layout), 0));
     }
     if old_layout == new_layout {
-        return unsafe { finish_slice(ptr.as_ptr(), 0, new_layout.size()) };
+        return Ok(unsafe {
+            finish_slice(
+                crate::types::AllocatedBlock::new(ptr, 0),
+                new_layout.size(),
+            )
+        });
     }
     if new_layout.align() <= old_layout.align()
         || (ptr.as_ptr() as usize).is_multiple_of(new_layout.align())
     {
         let in_place_grow = new_layout.size() >= old_layout.size();
         // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`.
-        let (raw, _, usable_post) = unsafe {
+        let outcome = unsafe {
             realloc_in(
                 heap_ptr,
                 ptr.as_ptr(),
@@ -209,8 +201,9 @@ unsafe fn resize_in(
                 false,
                 in_place_grow,
             )
-        };
-        return unsafe { finish_slice(raw, usable_post, new_layout.size()) };
+        }
+        .ok_or(AllocError)?;
+        return Ok(unsafe { finish_slice(outcome.block(), new_layout.size()) });
     }
     let copy_len = old_layout.size().min(new_layout.size());
     unsafe { alloc_copy_dealloc(heap_ptr, ptr, old_layout, new_layout, copy_len, false) }
@@ -231,7 +224,7 @@ unsafe fn grow_zeroed_in(
     {
         // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`.
         // Zero-aware realloc keeps freshly mapped OS zero pages demand-zeroed when moving.
-        let (raw, usable_pre, usable_post) = unsafe {
+        let outcome = unsafe {
             realloc_in(
                 heap_ptr,
                 ptr.as_ptr(),
@@ -240,20 +233,25 @@ unsafe fn grow_zeroed_in(
                 true,
                 true,
             )
-        };
-        let grown = unsafe { finish_slice(raw, usable_post, new_layout.size())? };
+        }
+        .ok_or(AllocError)?;
+        let block = outcome.block();
+        let grown = unsafe { finish_slice(block, new_layout.size()) };
         let new_len = grown.len();
         // Stayed in place: zero newly exposed bytes up to usable capacity.
         // Moved to a newly zeroed block: only clear copied old slack beyond `old_layout.size()`.
-        let zero_end = if raw == ptr.as_ptr() {
-            new_len
-        } else {
-            usable_pre.min(new_layout.size()).min(new_len)
+        let zero_end = match outcome {
+            crate::types::ReallocOutcome::InPlace { .. } => new_len,
+            crate::types::ReallocOutcome::Moved { old_usable, .. } => {
+                old_usable.min(new_layout.size()).min(new_len)
+            }
         };
         if zero_end > old_layout.size() {
-            // SAFETY: `raw` is valid for `new_len >= zero_end >= old_layout.size()` bytes.
+            // SAFETY: `block` is valid for `new_len >= zero_end >= old_layout.size()` bytes.
             unsafe {
-                raw.add(old_layout.size())
+                block
+                    .as_ptr()
+                    .add(old_layout.size())
                     .write_bytes(0, zero_end - old_layout.size());
             }
         }
@@ -468,13 +466,15 @@ unsafe impl GlobalAlloc for Rimalloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: `GlobalAlloc::alloc` guarantees `layout.size() > 0`.
-        unsafe { alloc_routed(None, layout.size(), layout.align(), false, ptr::null_mut()) }
+        unsafe { alloc_routed(None, layout.size(), layout.align(), false) }
+            .map_or(ptr::null_mut(), crate::types::AllocatedBlock::as_ptr)
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: `GlobalAlloc::alloc_zeroed` guarantees `layout.size() > 0`.
-        unsafe { alloc_routed(None, layout.size(), layout.align(), true, ptr::null_mut()) }
+        unsafe { alloc_routed(None, layout.size(), layout.align(), true) }
+            .map_or(ptr::null_mut(), crate::types::AllocatedBlock::as_ptr)
     }
 
     #[inline]
@@ -496,8 +496,8 @@ unsafe impl GlobalAlloc for Rimalloc {
                 false,
                 new_size >= layout.size(),
             )
-            .0
         }
+        .map_or(ptr::null_mut(), crate::types::ReallocOutcome::as_ptr)
     }
 }
 
@@ -816,11 +816,7 @@ impl Config {
     /// Pre-reserves `bytes` of OS arena memory up front.
     #[inline]
     pub fn reserve_os_memory(bytes: usize, commit: bool, allow_large: bool) -> Result<(), AllocError> {
-        if arena::mi_reserve_os_memory(bytes, commit, allow_large) == 0 {
-            Ok(())
-        } else {
-            Err(AllocError)
-        }
+        arena::mi_reserve_os_memory(bytes, commit, allow_large)
     }
 }
 
@@ -1325,17 +1321,15 @@ mod tests {
                 unsafe { Rimalloc.deallocate(block.cast(), over_os) };
             }
             unsafe {
-                let mut memid = crate::types::MemId::none();
-                let off_p = crate::allocator::os::_mi_os_alloc_aligned_at_offset(
+                let alloc = crate::allocator::os::_mi_os_alloc_aligned_at_offset(
                     256 * 1024,
                     128 * 1024,
                     64 * 1024,
                     true,
                     false,
-                    &mut memid,
-                );
-                assert!(!off_p.is_null());
-                crate::allocator::os::_mi_os_free(off_p, 256 * 1024, memid);
+                )
+                .expect("offset OS allocation should succeed");
+                crate::allocator::os::_mi_os_free(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
             }
             Rimalloc.collect(true);
             assert_eq!(Stats::capture().committed_bytes, baseline);
@@ -1378,7 +1372,7 @@ mod tests {
             // A decommit lowers the committed count only where the memory then
             // has to be committed again before use: debug and `secure` builds.
             let committed = Stats::capture().committed_bytes;
-            if crate::internal::MI_DEBUG != 0 || crate::internal::MI_SECURE != 0 {
+            if crate::internal::MI_DEBUG || crate::internal::MI_SECURE {
                 assert!(committed <= idle, "{idle} -> {queued} -> {committed}");
             } else {
                 assert_eq!(committed, queued);

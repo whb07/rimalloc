@@ -472,7 +472,6 @@ pub(super) unsafe fn mi_page_queue_move_to_front_typed(
 pub(crate) unsafe fn mi_page_queue_enqueue_from_raw(
     to: crate::core_types::PageQueuePtr,
     from: crate::core_types::PageQueuePtr,
-    enqueue_at_end: bool,
     page: crate::core_types::PagePtr,
 ) {
     let to_ptr = to;
@@ -536,32 +535,13 @@ pub(crate) unsafe fn mi_page_queue_enqueue_from_raw(
         mi_page_queue_decrement_count(from);
 
         mi_page_queue_increment_count(to);
-        if enqueue_at_end {
-            page_ptr.set_queue_prev(to_ptr.last());
-            page_ptr.set_queue_next(None);
-            if let Some(last) = to_ptr.last() {
-                crate::internal::mi_assert_internal!(theap == mi_page_theap(last.as_ptr()));
-                last.set_queue_next(Some(page_ptr));
-                to_ptr.set_last(PagePtr::new(page));
-            } else {
-                to_ptr.set_first(PagePtr::new(page));
-                to_ptr.set_last(PagePtr::new(page));
-                mi_theap_queue_first_update(theap, to);
-            }
-        } else if let Some(first) = to_ptr.first() {
-            crate::internal::mi_assert_internal!(theap == mi_page_theap(first.as_ptr()));
-            let next = first.queue_next();
-            page_ptr.set_queue_prev(Some(first));
-            page_ptr.set_queue_next(next);
-            first.set_queue_next(Some(page_ptr));
-            if let Some(next) = next {
-                next.set_queue_prev(Some(page_ptr));
-            } else {
-                to_ptr.set_last(PagePtr::new(page));
-            }
+        page_ptr.set_queue_prev(to_ptr.last());
+        page_ptr.set_queue_next(None);
+        if let Some(last) = to_ptr.last() {
+            crate::internal::mi_assert_internal!(theap == mi_page_theap(last.as_ptr()));
+            last.set_queue_next(Some(page_ptr));
+            to_ptr.set_last(PagePtr::new(page));
         } else {
-            page_ptr.set_queue_prev(None);
-            page_ptr.set_queue_next(None);
             to_ptr.set_first(PagePtr::new(page));
             to_ptr.set_last(PagePtr::new(page));
             mi_theap_queue_first_update(theap, to);
@@ -946,7 +926,7 @@ mod tests {
             mi_theap_queue_first_update_typed(owner, normal_queue);
             let direct_idx = mi_direct_bin_from_size(block_size.get());
 
-            mi_page_queue_enqueue_from_raw(full, normal, true, middle);
+            mi_page_queue_enqueue_from_raw(full, normal, middle);
 
             assert_eq!(normal.first(), Some(first));
             assert_eq!(normal.last(), Some(last));
@@ -965,7 +945,7 @@ mod tests {
             assert_eq!((*theap).page_count, 3);
 
             mi_page_set_in_full(middle.as_ptr(), true);
-            mi_page_queue_enqueue_from_raw(normal, full, true, middle);
+            mi_page_queue_enqueue_from_raw(normal, full, middle);
 
             assert_eq!(full.first(), None);
             assert_eq!(full.last(), None);

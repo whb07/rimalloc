@@ -21,7 +21,7 @@ const DEFAULT_ARENA_MAX_OBJECT_SIZE: i64 =
     ((MI_SIZE_BITS * MI_ARENA_BCHUNK_BITS * MI_ARENA_SLICE_SIZE) / MI_KiB) as i64;
 const DEFAULT_DISALLOW_ARENA_ALLOC: i64 = 0;
 const DEFAULT_ALLOW_LARGE_OS_PAGES: i64 = 0;
-const DEFAULT_GUARDED_SAMPLE_RATE: i64 = if MI_GUARDED != 0 && !cfg!(debug_assertions) {
+const DEFAULT_GUARDED_SAMPLE_RATE: i64 = if MI_GUARDED && !cfg!(debug_assertions) {
     4000
 } else {
     0

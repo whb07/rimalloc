@@ -291,10 +291,10 @@ impl SamePageBlocks {
                 (*theap).guarded_sample_rate = 0;
                 (*theap).guarded_sample_count = 0;
             }
-            let first =
-                crate::allocator::alloc::heap_alloc_with_usable(heap, 16, false, core::ptr::null_mut())
-                    .cast::<mi_block_t>();
-            assert!(!first.is_null());
+            let first = crate::allocator::alloc::heap_alloc_with_usable(heap, 16, false)
+                .expect("first fixture block")
+                .as_c_void()
+                .cast::<mi_block_t>();
             let page = crate::allocator::page_map::_mi_ptr_page(first.cast());
             let mut fixture = Self {
                 all: [core::ptr::null_mut(); MAX_TRACKED_BLOCKS],
@@ -313,14 +313,10 @@ impl SamePageBlocks {
                 if fixture.selected_len == capacity {
                     return fixture;
                 }
-                let block = crate::allocator::alloc::heap_alloc_with_usable(
-                    heap,
-                    16,
-                    false,
-                    core::ptr::null_mut(),
-                )
-                .cast::<mi_block_t>();
-                assert!(!block.is_null());
+                let block = crate::allocator::alloc::heap_alloc_with_usable(heap, 16, false)
+                    .expect("fixture block")
+                    .as_c_void()
+                    .cast::<mi_block_t>();
                 assert!(
                     fixture.all_len < MAX_TRACKED_BLOCKS,
                     "fixture allocation bound exceeded"

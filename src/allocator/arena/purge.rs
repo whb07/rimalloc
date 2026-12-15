@@ -115,7 +115,7 @@ pub(crate) unsafe fn _mi_arenas_free(
                 || slice_end > arena_slice_count
             {
                 crate::allocator::options::_mi_error_message_fmt(
-                    Errno::EINVAL,
+                    DiagnosticError::InvalidInput,
                     format_args!(
                         "trying to free from an invalid arena block: {:p}, size {}\n",
                         p, size
@@ -138,7 +138,7 @@ pub(crate) unsafe fn _mi_arenas_free(
                 .set_range(slice_index, slice_count);
             if !all_inuse {
                 crate::allocator::options::_mi_error_message_fmt(
-                    Errno::EAGAIN,
+                    DiagnosticError::Recoverable,
                     format_args!(
                         "trying to free an already freed arena block: {:p}, size {}\n",
                         p, size
@@ -282,17 +282,41 @@ unsafe fn mi_arena_try_purge_visit(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PurgeOutcome {
+    /// Arena is pinned, unscheduled, or had no slices to purge.
+    Idle,
+    /// Arena has a scheduled purge whose expiration has not elapsed yet.
+    Pending,
+    /// At least one slice range was purged.
+    Purged,
+}
+
+/// Whether arena purging obeys scheduled expiration delays or drains immediately.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PurgeMode {
+    Scheduled,
+    Force,
+}
+
+/// How many arenas to scan in a single purge pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum VisitScope {
+    Partial,
+    All,
+}
+
 /// # Safety
 /// `arena` must identify live initialized arena/subprocess metadata with initialized expiration and
 /// purge bitmaps. Scheduled ranges, their backing, and optional callback state must remain valid
 /// through synchronous visitation; teardown/backing or callback invalidation must not race, and
 /// callbacks must not unwind. Concurrent allocation attempts are serialized by free-bitmap claims.
-unsafe fn mi_arena_try_purge(arena: ArenaPtr, now: mi_msecs_t, force: bool) -> c_int {
+unsafe fn mi_arena_try_purge(arena: ArenaPtr, now: mi_msecs_t, mode: PurgeMode) -> PurgeOutcome {
     let arena_ptr = arena;
     let arena = arena.as_ptr();
     // SAFETY: the contract keeps initialized arena policy metadata live and readable.
     if unsafe { (*arena).memid.is_pinned() } {
-        return -1;
+        return PurgeOutcome::Idle;
     }
 
     // SAFETY: the contract keeps the aligned initialized expiration atomic live; this relaxed load
@@ -303,12 +327,12 @@ unsafe fn mi_arena_try_purge(arena: ArenaPtr, now: mi_msecs_t, force: bool) -> c
         )
         .load(crate::core_types::MemoryOrder::Relaxed)
     };
-    if !force {
+    if mode == PurgeMode::Scheduled {
         if expire == 0 {
-            return -1;
+            return PurgeOutcome::Idle;
         }
         if expire > now {
-            return 0;
+            return PurgeOutcome::Pending;
         }
     }
 
@@ -338,7 +362,11 @@ unsafe fn mi_arena_try_purge(arena: ArenaPtr, now: mi_msecs_t, force: bool) -> c
         core::ops::ControlFlow::Continue(())
     });
 
-    if any_purged { 1 } else { -1 }
+    if any_purged {
+        PurgeOutcome::Purged
+    } else {
+        PurgeOutcome::Idle
+    }
 }
 
 /// # Safety
@@ -346,11 +374,13 @@ unsafe fn mi_arena_try_purge(arena: ArenaPtr, now: mi_msecs_t, force: bool) -> c
 /// expiration atomic. Registered arenas and their backing must remain live during guarded
 /// visitation; registry teardown/destruction must not race, and `tseq` must be its valid seed.
 unsafe fn mi_arenas_try_purge(
-    force: bool,
-    visit_all: bool,
+    mode: PurgeMode,
+    scope: VisitScope,
     subproc: SubprocPtr,
     tseq: crate::core_types::ThreadSeq,
 ) {
+    let force = mode == PurgeMode::Force;
+    let visit_all = scope == VisitScope::All;
     let subproc_ptr = subproc;
     let subproc = subproc.as_ptr();
     let delay = mi_arena_purge_delay();
@@ -427,12 +457,14 @@ unsafe fn mi_arenas_try_purge(
             if let Some(arena) = ArenaPtr::new(arena) {
                 // SAFETY: the registry entry is live under the subprocess/guard contract; its
                 // purge bitmap, backing, and callback state remain stable for this visit.
-                let purged = unsafe { mi_arena_try_purge(arena, now, force) };
-                if purged >= 0 {
-                    any_purged = true;
-                    if purged == 0 {
+                match unsafe { mi_arena_try_purge(arena, now, mode) } {
+                    PurgeOutcome::Idle => {}
+                    PurgeOutcome::Pending => {
+                        any_purged = true;
                         any_still_pending = true;
-                    } else {
+                    }
+                    PurgeOutcome::Purged => {
+                        any_purged = true;
                         if max_purge_count <= 1 {
                             all_visited = false;
                             break;
@@ -461,17 +493,13 @@ unsafe fn mi_arenas_try_purge(
 /// `tld` must be non-null, aligned, and point to live initialized current-thread TLD metadata. Its
 /// subprocess association/registry and thread sequence must remain stable; teardown or arena
 /// destruction/relink must not race this synchronous collection.
-pub(crate) unsafe extern "C" fn _mi_arenas_collect(
-    force_purge: bool,
-    visit_all: bool,
-    tld: *mut mi_tld_t,
-) {
+pub(crate) unsafe fn _mi_arenas_collect(mode: PurgeMode, scope: VisitScope, tld: *mut mi_tld_t) {
     // SAFETY: the wrapper contract keeps TLD fields readable and its associated subprocess live;
     // the extracted association and sequence satisfy the synchronous guarded traversal.
     unsafe {
         mi_arenas_try_purge(
-            force_purge,
-            visit_all,
+            mode,
+            scope,
             SubprocPtr::new_unchecked((*tld).subproc),
             crate::core_types::ThreadSeq::new((*tld).thread_seq),
         )

@@ -65,7 +65,7 @@ fn thread_free_word_clears_head_without_decoding_owner() {
 
 #[test]
 fn default_freelist_links_are_raw_pointers() {
-    if crate::types::MI_ENCODE_FREELIST != 0 {
+    if crate::types::MI_ENCODE_FREELIST {
         return;
     }
 

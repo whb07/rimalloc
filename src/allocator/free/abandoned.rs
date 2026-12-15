@@ -356,7 +356,7 @@ pub(super) unsafe fn collect_after_remote_free(
     };
 
     let reclaim_on_free = crate::allocator::policy::ActivePolicy::reclaim_on_free_mode();
-    if MI_DEBUG > 1 {
+    if MI_DEBUG {
         // SAFETY: the retained unique claim keeps the page's initialized flags
         // and counts readable for these debug-only consistency checks.
         unsafe {

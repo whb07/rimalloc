@@ -2,8 +2,6 @@
 
 use core::sync::atomic::Ordering;
 
-use crate::types::MI_ENABLE_LARGE_PAGES;
-
 use super::{BCHUNK_BITS, BFIELD_BITS, BinnedBitmapRef, BitmapRef};
 
 /// Size-class bin assigned to chunks in a [`super::BinnedBitmap`].
@@ -38,7 +36,7 @@ impl ChunkBin {
             Self::Small
         } else if slice_count == 8 {
             Self::Medium
-        } else if MI_ENABLE_LARGE_PAGES != 0 && slice_count == BFIELD_BITS {
+        } else if slice_count == BFIELD_BITS {
             Self::Large
         } else if slice_count > BCHUNK_BITS {
             Self::Huge

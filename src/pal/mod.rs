@@ -6,7 +6,14 @@
 
 mod contract;
 
-use core::ffi::{CStr, c_int, c_void};
+#[cfg(any(
+    test,
+    mi_export_libc_aliases,
+    mi_osx_interpose,
+    mi_export_msvc_aliases
+))]
+use core::ffi::c_int;
+use core::ffi::{CStr, c_void};
 use core::ptr::NonNull;
 
 use backend::Os;
@@ -166,7 +173,14 @@ macro_rules! elf_hidden_static {
 }
 pub(crate) use elf_hidden_static;
 
-pub(crate) use backend::{EAGAIN, EFAULT, EINVAL, ENOMEM, EOVERFLOW, Lock};
+#[cfg(any(
+    test,
+    mi_export_libc_aliases,
+    mi_osx_interpose,
+    mi_export_msvc_aliases
+))]
+pub(crate) use backend::{EINVAL, ENOMEM};
+pub(crate) use backend::Lock;
 
 /// RAII guard for short local IRQ-critical bitmap handoffs; zero-sized no-op
 /// on every hosted OS backend.
@@ -454,13 +468,19 @@ pub(crate) fn process_info(pinfo: &mut ProcessInfo) {
 }
 
 /// Reads the calling thread's `errno`, where there is one (`0` otherwise).
-#[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn get_errno() -> c_int {
     <Os as Services>::get_errno()
 }
 
 /// Publishes `err` to the calling thread's `errno`, where there is one.
+#[cfg(any(
+    test,
+    mi_export_libc_aliases,
+    mi_osx_interpose,
+    mi_export_msvc_aliases
+))]
 #[inline(always)]
 pub(crate) fn set_errno(err: c_int) {
     <Os as Services>::set_errno(err);

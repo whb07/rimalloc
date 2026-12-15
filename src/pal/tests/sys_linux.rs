@@ -10,11 +10,9 @@ const _: () = {
     assert!(sys::EINTR == libc::EINTR);
     assert!(sys::EAGAIN == libc::EAGAIN);
     assert!(sys::ENOMEM == libc::ENOMEM);
-    assert!(sys::EFAULT == libc::EFAULT);
     assert!(sys::EINVAL == libc::EINVAL);
     #[cfg(target_os = "linux")]
     assert!(sys::ENOSYS == libc::ENOSYS);
-    assert!(sys::EOVERFLOW == libc::EOVERFLOW);
     assert!(sys::PROT_NONE == libc::PROT_NONE);
     assert!(sys::PROT_READ == libc::PROT_READ);
     assert!(sys::PROT_WRITE == libc::PROT_WRITE);

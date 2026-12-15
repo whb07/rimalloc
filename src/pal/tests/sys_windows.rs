@@ -139,11 +139,8 @@ const _: () = {
 
 // The C runtime's error numbers.
 const _: () = {
-    assert!(sys::EAGAIN == libc::EAGAIN);
     assert!(sys::ENOMEM == libc::ENOMEM);
-    assert!(sys::EFAULT == libc::EFAULT);
     assert!(sys::EINVAL == libc::EINVAL);
-    assert!(sys::EOVERFLOW == libc::EOVERFLOW);
 };
 
 #[test]

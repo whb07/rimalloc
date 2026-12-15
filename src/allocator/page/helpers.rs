@@ -9,7 +9,7 @@ use crate::core_types::{
     BlockLink, BlockSize, DirectBin, PaddedSize, PageFlags, PageOwnerId, PagePtr, PageQueuePtr,
     PageThreadId, UsableSize,
 };
-use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_wsize_from_size, MI_GUARDED, MI_PAGE_META_IS_SEPARATED};
+use crate::internal::{_mi_align_down_ptr, _mi_align_up, _mi_wsize_from_size, MI_GUARDED};
 use crate::types::{
     MI_LARGE_MAX_OBJ_SIZE, MI_PAGES_DIRECT, mi_block_t, mi_heap_t, mi_page_flags_t,
     mi_page_queue_t, mi_page_t, mi_theap_t, mi_threadid_t,
@@ -132,13 +132,9 @@ pub(crate) unsafe fn mi_page_is_in_arena(page: *const mi_page_t) -> bool {
 #[inline]
 pub(crate) unsafe fn mi_page_meta_is_separated(page: *const mi_page_t) -> bool {
     unsafe {
-        if MI_PAGE_META_IS_SEPARATED != 0 {
-            mi_page_is_in_arena(page)
-                && page.cast_mut().cast::<c_void>()
-                    != _mi_align_down_ptr((*page).page_start.cast(), MI_ARENA_SLICE_ALIGN)
-        } else {
-            false
-        }
+        mi_page_is_in_arena(page)
+            && page.cast_mut().cast::<c_void>()
+                != _mi_align_down_ptr((*page).page_start.cast(), MI_ARENA_SLICE_ALIGN)
     }
 }
 
@@ -297,7 +293,7 @@ pub(crate) unsafe fn mi_page_queue(
 #[inline]
 pub(crate) unsafe fn mi_block_ptr_is_guarded(block: *const mi_block_t, p: *const c_void) -> bool {
     unsafe {
-        if MI_GUARDED == 0 {
+        if !MI_GUARDED {
             return false;
         }
         let offset = p.cast::<u8>().offset_from(block.cast::<u8>());

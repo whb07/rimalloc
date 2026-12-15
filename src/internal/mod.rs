@@ -13,11 +13,10 @@ pub(crate) mod stack_str;
 use core::ffi::c_void;
 use core::mem::size_of;
 
-pub const MI_DEBUG: usize = if cfg!(debug_assertions) { 2 } else { 0 };
-pub const MI_SECURE: usize = if cfg!(feature = "secure") { 4 } else { 0 };
-pub const MI_TRACK_ENABLED: usize = crate::allocator::tracking::MI_TRACK_ENABLED;
-pub const MI_GUARDED: usize = if cfg!(feature = "guarded") { 1 } else { 0 };
-pub const MI_PAGE_META_IS_SEPARATED: usize = 1;
+pub const MI_DEBUG: bool = cfg!(debug_assertions);
+pub const MI_SECURE: bool = cfg!(feature = "secure");
+pub const MI_TRACK_ENABLED: bool = crate::allocator::tracking::MI_TRACK_ENABLED;
+pub const MI_GUARDED: bool = cfg!(feature = "guarded");
 
 #[cold]
 pub(crate) fn _mi_rust_assert_fail(assertion: &str, fname: &str, line: u32) -> ! {

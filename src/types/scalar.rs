@@ -4,10 +4,7 @@
 //! constructors validate raw inputs, while unchecked constructors are reserved
 //! for call sites that have already proved the scalar domain.
 
-use core::{
-    ffi::c_int,
-    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
-};
+use core::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 
 /// Domain-specific error for allocation size overflows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -15,22 +12,46 @@ pub(crate) enum AllocSizeError {
     Overflow,
 }
 
-/// POSIX-style errno value used by internal error reporting.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct Errno(c_int);
+/// Severity/category for internal allocator diagnostic error messages.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DiagnosticError {
+    /// Memory corruption, double-free, or broken invariant (aborts in debug/secure).
+    Corruption,
+    /// Invalid caller pointer or argument.
+    InvalidInput,
+    /// Allocation size or alignment overflow.
+    Overflow,
+    /// Out of memory.
+    OutOfMemory,
+    /// Recoverable diagnostic condition (e.g. double-free skip, arena mismatch).
+    Recoverable,
+}
 
-impl Errno {
-    pub(crate) const EAGAIN: Self = Self(crate::types::EAGAIN);
-    pub(crate) const ENOMEM: Self = Self(crate::types::ENOMEM);
-    pub(crate) const EFAULT: Self = Self(crate::types::EFAULT);
-    pub(crate) const EINVAL: Self = Self(crate::types::EINVAL);
-    pub(crate) const EOVERFLOW: Self = Self(crate::types::EOVERFLOW);
+/// Typed allocation failure returned across core-to-raw boundaries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AllocFailure {
+    /// Alignment was zero or not a power of two.
+    InvalidAlignment,
+    /// Requested size or `count * size` overflowed the maximum allocatable size.
+    Overflow,
+    /// Backing allocation failed (out of memory).
+    #[cfg(any(
+        test,
+        mi_export_libc_aliases,
+        mi_osx_interpose,
+        mi_export_msvc_aliases
+    ))]
+    OutOfMemory,
+}
 
-    #[cfg(test)]
+#[cfg(any(mi_export_libc_aliases, mi_osx_interpose, mi_export_msvc_aliases))]
+impl AllocFailure {
     #[inline(always)]
-    pub(crate) const fn get(self) -> c_int {
-        self.0
+    pub(crate) const fn to_errno(self) -> core::ffi::c_int {
+        match self {
+            Self::InvalidAlignment => crate::pal::EINVAL,
+            Self::Overflow | Self::OutOfMemory => crate::pal::ENOMEM,
+        }
     }
 }
 
@@ -147,27 +168,6 @@ impl UsableSize {
     }
 }
 
-/// Nullable `usize*` out-parameter used by `mi_u*` allocation/free APIs.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct UsableOut(*mut usize);
-
-impl UsableOut {
-    #[inline(always)]
-    pub(crate) const fn new(out: *mut usize) -> Self {
-        Self(out)
-    }
-
-    /// # Safety
-    /// If non-null, the wrapped pointer must be valid for a `usize` write.
-    #[inline(always)]
-    pub(crate) unsafe fn write_if_present(self, usable: UsableSize) {
-        if !self.0.is_null() {
-            unsafe { *self.0 = usable.get() };
-        }
-    }
-}
-
 /// Raw page block size (includes padding). Never zero.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -206,7 +206,7 @@ impl BlockSize {
     #[inline(always)]
     pub(crate) fn usable(self) -> UsableSize {
         crate::internal::mi_debug_assert!(
-            self.get() >= crate::types::MI_PADDING_SIZE,
+            self.get().checked_sub(crate::types::MI_PADDING_SIZE).is_some(),
             "Block size must be at least as large as padding size"
         );
         UsableSize(self.get().wrapping_sub(crate::types::MI_PADDING_SIZE))
@@ -240,29 +240,25 @@ impl Alignment {
     }
 }
 
-/// Optional alignment (0 means “default / no explicit alignment”).
+/// Non-zero dynamic thread-local storage key (slot index + generation version).
+///
+/// `Option<ThreadLocalKey>` uses `NonZeroUsize` niche optimization (`None == 0`)
+/// and has the exact layout of `usize`.
 #[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct MaybeAlignment(usize);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct ThreadLocalKey(NonZeroUsize);
 
-impl MaybeAlignment {
-    #[inline(always)]
-    pub(crate) const fn new(align: usize) -> Option<Self> {
-        if align == 0 || align.is_power_of_two() {
-            Some(Self(align))
-        } else {
-            None
-        }
-    }
+impl ThreadLocalKey {
     /// # Safety
-    /// `align` must be zero or a power of two.
+    /// `raw` must be non-zero.
     #[inline(always)]
-    pub(crate) const unsafe fn new_unchecked(align: usize) -> Self {
-        Self(align)
+    pub(crate) const unsafe fn new_unchecked(raw: usize) -> Self {
+        Self(unsafe { NonZeroUsize::new_unchecked(raw) })
     }
+
     #[inline(always)]
     pub(crate) const fn get(self) -> usize {
-        self.0
+        self.0.get()
     }
 }
 
@@ -491,39 +487,6 @@ impl PageCapacity {
     ) -> Option<Self> {
         let capacity = self.0.checked_add(extend)?;
         Self::new(used, capacity, reserved)
-    }
-}
-
-/// Page retirement countdown. Zero means the page is not pending retirement.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct RetireExpire(u8);
-
-impl RetireExpire {
-    #[inline(always)]
-    pub(crate) const fn new(countdown: u8) -> Self {
-        Self(countdown)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn zero() -> Self {
-        Self(0)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> u8 {
-        self.0
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_zero(self) -> bool {
-        self.0 == 0
-    }
-
-    #[inline(always)]
-    pub(crate) fn decrement(self) -> Self {
-        crate::internal::mi_debug_assert!(self.0 > 0);
-        Self(self.0 - 1)
     }
 }
 

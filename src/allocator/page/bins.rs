@@ -5,30 +5,15 @@ use crate::allocator::init::_mi_theap_empty;
 use crate::allocator::stats::MI_BIN_HUGE;
 use crate::types::{MI_LARGE_MAX_OBJ_WSIZE, mi_theap_t};
 
-const MI_ALIGN4W: bool = cfg!(target_pointer_width = "32");
-const MI_ALIGN2W: bool = cfg!(target_pointer_width = "64");
-
 #[inline(always)]
 pub(crate) fn mi_bin_impl(size: usize) -> usize {
     let mut wsize = crate::internal::_mi_wsize_from_size(size);
-    if MI_ALIGN4W {
-        if wsize <= 4 {
-            return if wsize <= 1 { 1 } else { (wsize + 1) & !1 };
-        }
-    } else if MI_ALIGN2W {
-        if wsize <= 8 {
-            return if wsize <= 1 { 1 } else { (wsize + 1) & !1 };
-        }
-    } else if wsize <= 8 {
-        return if wsize == 0 { 1 } else { wsize };
+    if wsize <= 8 {
+        return if wsize <= 1 { 1 } else { (wsize + 1) & !1 };
     }
 
     if wsize > MI_LARGE_MAX_OBJ_WSIZE {
         return MI_BIN_HUGE;
-    }
-
-    if MI_ALIGN4W && wsize <= 16 {
-        wsize = (wsize + 3) & !3;
     }
 
     wsize -= 1;

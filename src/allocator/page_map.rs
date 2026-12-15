@@ -14,7 +14,9 @@ use crate::allocator::page::MI_LARGE_PAGE_SIZE;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::bitmap::BFIELD_BITS;
 use crate::types::{MI_KiB, MI_MAX_VABITS};
-use crate::core_types::{Errno, MemId, PageMapLocation, PagePtr, RegisteredPageRange, SliceCount};
+use crate::core_types::{
+    DiagnosticError, MemId, PageMapLocation, PagePtr, RegisteredPageRange, SliceCount,
+};
 use crate::allocator::os::{_mi_os_free, _mi_os_has_overcommit};
 use crate::internal::_mi_align_up;
 #[cfg(mi_os_process)]
@@ -95,8 +97,7 @@ pub(crate) unsafe fn _mi_ptr_page(p: *const c_void) -> *mut mi_page_t {
         crate::internal::mi_assert_internal!(
             p.is_null() || lookup::mi_is_in_heap_region(p)
         );
-        if crate::internal::MI_DEBUG != 0
-            || crate::internal::MI_SECURE != 0
+        if crate::internal::MI_DEBUG || crate::internal::MI_SECURE
             || crate::pal::HAS_FOREIGN_POINTERS
         {
             _mi_checked_ptr_page(p)
@@ -318,13 +319,14 @@ unsafe fn mi_page_map_ensure_committed(
     if !commit.is_committed() {
         let base = _mi_page_map.load(Ordering::Acquire);
         let start = unsafe { base.cast::<u8>().add(commit.byte_offset()) };
-        if !unsafe {
+        if unsafe {
             _mi_os_commit(
                 start.cast::<c_void>(),
                 MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<mi_submap_t>(),
             )
-            .success()
-        } {
+        }
+        .is_err()
+        {
             mi_page_map_cannot_commit();
             return None;
         }
@@ -409,20 +411,19 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
         || option_is_enabled(OptionId::PageMapCommit)
         || _mi_os_has_overcommit();
 
-    let mut memid = MemId::none();
-    let base = unsafe { _mi_os_alloc_aligned(reserve_size, 1, commit, true, &raw mut memid) }
-        as *mut mi_submap_t;
-    if base.is_null() {
+    let Some(alloc) = (unsafe { _mi_os_alloc_aligned(reserve_size, 1, commit, true) }) else {
         drop(meta);
         _mi_error_message_fmt(
-            Errno::ENOMEM,
+            DiagnosticError::OutOfMemory,
             format_args!(
                 "unable to reserve virtual memory for the page map ({} KiB)\n",
                 page_map_size / MI_KiB
             ),
         );
         return false;
-    }
+    };
+    let base = alloc.ptr.as_ptr().cast::<mi_submap_t>();
+    let memid = alloc.memid;
 
     // Prepare the entire top-level entry 0 and `sub0` before publishing
     // `_mi_page_map` and `mi_page_map_commit`, so concurrent lock-free
@@ -435,7 +436,7 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
 
     let sub0 = unsafe { base.cast::<u8>().add(page_map_size) }.cast::<*mut mi_page_t>();
     if !memid.initially_committed()
-        && !unsafe { _mi_os_commit(sub0.cast::<c_void>(), submap_size) }.success()
+        && unsafe { _mi_os_commit(sub0.cast::<c_void>(), submap_size) }.is_err()
     {
         unsafe { _mi_os_free(base.cast::<c_void>(), reserve_size, memid) };
         drop(meta);
@@ -451,13 +452,14 @@ pub(crate) unsafe extern "C" fn _mi_page_map_init() -> bool {
     let initial_commit_mask = if memid.initially_committed() {
         usize::MAX
     } else {
-        if !unsafe {
+        if unsafe {
             _mi_os_commit(
                 base.cast::<c_void>(),
                 MI_PAGE_MAP_ENTRIES_PER_CBIT * core::mem::size_of::<mi_submap_t>(),
             )
-            .success()
-        } {
+        }
+        .is_err()
+        {
             unsafe { _mi_os_free(base.cast::<c_void>(), reserve_size, memid) };
             drop(meta);
             mi_page_map_cannot_commit();
@@ -602,20 +604,21 @@ unsafe fn mi_page_map_ensure_submap_at(
             crate::core_types::AtomicPtrField::from_raw(unsafe { base.add(idx.get()) });
         let mut loaded = unsafe { atomic_submap.load(crate::core_types::MemoryOrder::Acquire) };
         if loaded.is_null() {
-            let mut memid = MemId::none();
-            let new_sub = unsafe { _mi_os_zalloc(MI_PAGE_MAP_SUB_SIZE, &raw mut memid) }
-                .cast::<*mut mi_page_t>();
-            if new_sub.is_null() {
-                _mi_warning_message_fmt(format_args!(
-                    "internal error: unable to extend the page map\n"
-                ));
-            } else {
-                let mut expect: mi_submap_t = ptr::null_mut();
-                if !unsafe { atomic_submap.compare_exchange_acq_rel(&mut expect, new_sub) } {
-                    unsafe { _mi_os_free(new_sub.cast::<c_void>(), MI_PAGE_MAP_SUB_SIZE, memid) };
-                    loaded = expect;
-                } else {
-                    loaded = new_sub;
+            match unsafe { _mi_os_zalloc(MI_PAGE_MAP_SUB_SIZE) } {
+                None => {
+                    _mi_warning_message_fmt(format_args!(
+                        "internal error: unable to extend the page map\n"
+                    ));
+                }
+                Some(alloc) => {
+                    let new_sub = alloc.ptr.as_ptr().cast::<*mut mi_page_t>();
+                    let mut expect: mi_submap_t = ptr::null_mut();
+                    if !unsafe { atomic_submap.compare_exchange_acq_rel(&mut expect, new_sub) } {
+                        unsafe { _mi_os_free(alloc.ptr.as_ptr(), MI_PAGE_MAP_SUB_SIZE, alloc.memid) };
+                        loaded = expect;
+                    } else {
+                        loaded = new_sub;
+                    }
                 }
             }
         }

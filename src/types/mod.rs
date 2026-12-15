@@ -26,11 +26,11 @@ pub(crate) use ptr::{
 };
 
 pub(crate) use scalar::{
-    Alignment, AlignmentOffset, ArenaIndex, BatchLen, Bin, BlockSize, DirectBin, EffectiveSize,
-    Errno, GoodSize, HeapSeq, MaybeAlignment, NumaNode, OsPageSize, PaddedSize, PageCapacity,
-    PageMapIndex, PageMapPrimaryIndex, PageMapSubIndex, PageQueueCount, PageReclaimLimit,
-    PageReclaimOnFree, RequestedSize, ReservedBlockCount, RetireExpire, SliceCount, SliceIndex,
-    StatsBin, ThreadSeq, UsableOut, UsableSize, UsedBlockCount,
+    Alignment, AlignmentOffset, AllocFailure, ArenaIndex, BatchLen, Bin, BlockSize,
+    DiagnosticError, DirectBin, EffectiveSize, GoodSize, HeapSeq, NumaNode, OsPageSize, PaddedSize,
+    PageCapacity, PageMapIndex, PageMapPrimaryIndex, PageMapSubIndex, PageQueueCount,
+    PageReclaimLimit, PageReclaimOnFree, RequestedSize, ReservedBlockCount, SliceCount, SliceIndex,
+    StatsBin, ThreadLocalKey, ThreadSeq, UsableSize, UsedBlockCount,
 };
 
 #[cfg(any(
@@ -40,8 +40,8 @@ pub(crate) use scalar::{
 ))]
 pub(crate) use layout::CallocRequest;
 pub(crate) use layout::{
-    LayoutRequest, MallocGenericFlags, MaybeHugeAlignment, OldAllocation, PreserveBytes,
-    ReallocRequest, Zeroed,
+    AllocatedBlock, LayoutRequest, MallocGenericFlags, OldAllocation, PreserveBytes,
+    ReallocOutcome, ReallocRequest, Zeroed,
 };
 
 pub(crate) use page::{

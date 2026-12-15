@@ -13,7 +13,7 @@ use super::*;
 /// `page` must be a live page whose metadata and block area the caller
 /// exclusively owns.
 unsafe fn mi_page_unguard_remaining_blocks(page: *mut mi_page_t) {
-    if crate::internal::MI_GUARDED == 0 {
+    if !crate::internal::MI_GUARDED {
         return;
     }
     // SAFETY: the caller owns the live page; the range is the part of its block
@@ -155,7 +155,7 @@ unsafe fn mi_heap_destroy_pages(heap: OwnedHeap) {
         unsafe { mi_heap_destroy_page(current) };
     }
 
-    if MI_DEBUG > 1 {
+    if MI_DEBUG {
         for i in 0..MI_ARENA_BIN_COUNT {
             let Some(arena_idx) = ArenaIndex::from_usize(i) else {
                 crate::internal::mi_assert_internal!(false);

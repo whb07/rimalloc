@@ -365,11 +365,17 @@ pub(crate) trait Services {
     #[cfg(mi_os_process)]
     fn process_info(_pinfo: &mut ProcessInfo) {}
 
-    #[cfg(any(test, mi_export_libc_aliases, mi_osx_interpose))]
+    #[cfg(test)]
     fn get_errno() -> c_int {
         0
     }
 
+    #[cfg(any(
+        test,
+        mi_export_libc_aliases,
+        mi_osx_interpose,
+        mi_export_msvc_aliases
+    ))]
     fn set_errno(_err: c_int) {}
 
     /// Registers the allocator's `fork` handlers.

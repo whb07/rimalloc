@@ -297,7 +297,7 @@ static heap_main: SyncCell<mi_heap_t> = SyncCell::new(mi_heap_t {
     heap_seq: 0,
     next: ptr::null_mut(),
     prev: ptr::null_mut(),
-    theap: 0,
+    theap: None,
     theaps: ptr::null_mut(),
     theaps_lock: AllocLock::new(),
     abandoned_count: [const { AtomicUsize::new(0) }; MI_BIN_COUNT],

@@ -12,7 +12,8 @@ use super::mi_theap_malloc_zero_fast;
 /// pointer field is initialized and readable.
 #[inline]
 pub unsafe extern "C" fn mi_theap_malloc(theap: *mut mi_theap_t, size: usize) -> *mut c_void {
-    unsafe { mi_theap_malloc_zero_fast(theap, size, false, ptr::null_mut()) }
+    unsafe { mi_theap_malloc_zero_fast(theap, size, false) }
+        .map_or(ptr::null_mut(), crate::core_types::AllocatedBlock::as_c_void)
 }
 
 /// Allocate `size` bytes from the current thread's default heap.

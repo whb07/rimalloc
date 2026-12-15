@@ -21,11 +21,14 @@ pub(crate) use tls::Tls;
 
 // The allocator reports its own errors with these numbers; there is no C
 // library `errno` to match.
-pub(crate) const EAGAIN: c_int = 11;
 pub(crate) const ENOMEM: c_int = 12;
-pub(crate) const EFAULT: c_int = 14;
+#[cfg(any(
+    test,
+    mi_export_libc_aliases,
+    mi_osx_interpose,
+    mi_export_msvc_aliases
+))]
 pub(crate) const EINVAL: c_int = 22;
-pub(crate) const EOVERFLOW: c_int = 75;
 
 /// IRQ- and preemption-aware test-and-test-and-set spinlock for freestanding
 /// targets. Calls [`Platform::lock_enter`] before attempting acquisition and

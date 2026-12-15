@@ -18,10 +18,14 @@ pub(crate) type pthread_key_t = c_int;
 
 pub(crate) const EINTR: c_int = 4;
 pub(crate) const EAGAIN: c_int = 35;
+#[cfg(any(
+    test,
+    mi_export_libc_aliases,
+    mi_osx_interpose,
+    mi_export_msvc_aliases
+))]
 pub(crate) const ENOMEM: c_int = 12;
-pub(crate) const EFAULT: c_int = 14;
 pub(crate) const EINVAL: c_int = 22;
-pub(crate) const EOVERFLOW: c_int = 84;
 
 pub(crate) const PROT_NONE: c_int = 0x00;
 pub(crate) const PROT_READ: c_int = 0x01;

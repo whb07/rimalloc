@@ -350,7 +350,7 @@ pub(crate) unsafe fn _mi_arenas_page_abandon_internal(
         // byte count for comparison with arena commitment publication.
         let committed = unsafe { crate::allocator::page::mi_page_slice_committed(page_raw) };
         crate::internal::mi_assert_internal!(
-            !committed.is_zero()
+            committed.is_some()
                 // SAFETY: the validated live arena committed bitmap covers this
                 // exact membership range and remains readable during claim.
                 || unsafe {
@@ -485,7 +485,7 @@ pub(crate) unsafe fn _mi_arenas_page_unabandon_internal(
         // snapshot for comparison with arena commitment publication.
         let committed = unsafe { crate::allocator::page::mi_page_slice_committed(page) };
         crate::internal::mi_assert_internal!(
-            !committed.is_zero()
+            committed.is_some()
                 // SAFETY: the validated live committed bitmap covers this exact
                 // membership range and remains readable during removal.
                 || unsafe {

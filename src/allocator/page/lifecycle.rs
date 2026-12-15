@@ -1,6 +1,7 @@
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::core_types::{
-    AvailableFreeList, BatchValidationError, DetachedRemoteList, Errno, LocalFreeList, LocalPage,
+    AvailableFreeList, BatchValidationError, DetachedRemoteList, DiagnosticError, LocalFreeList,
+    LocalPage,
     OwnedAbandonedPage, PagePtr, PublishedRemoteHead,
 };
 use crate::types::freelist_wrappers::mi_block_next;
@@ -17,13 +18,16 @@ use core::ptr;
 
 use super::mi_page_used_count;
 
+/// Returns `None` when the page is fully committed up front, or `Some(bytes)`
+/// when lazy incremental commit has committed `bytes` so far.
+///
 /// # Safety
 /// `page` must point to valid page metadata.
 #[inline(always)]
 pub(crate) unsafe fn mi_page_slice_committed(
     page: *const mi_page_t,
-) -> crate::core_types::CommittedBytes {
-    unsafe { crate::core_types::CommittedBytes::new((*page).slice_committed) }
+) -> Option<core::num::NonZeroUsize> {
+    core::num::NonZeroUsize::new(unsafe { (*page).slice_committed })
 }
 
 /// # Safety
@@ -31,20 +35,23 @@ pub(crate) unsafe fn mi_page_slice_committed(
 #[inline(always)]
 pub(crate) unsafe fn mi_page_set_slice_committed(
     page: *mut mi_page_t,
-    committed: crate::core_types::CommittedBytes,
+    committed: Option<core::num::NonZeroUsize>,
 ) {
     unsafe {
-        (*page).slice_committed = committed.get();
+        (*page).slice_committed = committed.map_or(0, core::num::NonZeroUsize::get);
     }
 }
 
+/// Returns `None` when the page is not pending retirement, or `Some(countdown)`
+/// for an active retirement countdown.
+///
 /// # Safety
 /// `page` must point to valid page metadata.
 #[inline(always)]
 pub(crate) unsafe fn mi_page_retire_expire(
     page: *const mi_page_t,
-) -> crate::core_types::RetireExpire {
-    unsafe { crate::core_types::RetireExpire::new((*page).retire_expire) }
+) -> Option<core::num::NonZeroU8> {
+    core::num::NonZeroU8::new(unsafe { (*page).retire_expire })
 }
 
 /// # Safety
@@ -52,10 +59,10 @@ pub(crate) unsafe fn mi_page_retire_expire(
 #[inline(always)]
 pub(crate) unsafe fn mi_page_set_retire_expire(
     page: *mut mi_page_t,
-    expire: crate::core_types::RetireExpire,
+    expire: Option<core::num::NonZeroU8>,
 ) {
     unsafe {
-        (*page).retire_expire = expire.get();
+        (*page).retire_expire = expire.map_or(0, core::num::NonZeroU8::get);
     }
 }
 
@@ -64,20 +71,25 @@ pub(crate) unsafe fn mi_page_set_retire_expire(
 #[inline(always)]
 pub(crate) unsafe fn mi_page_reset_retire_expire(page: *mut mi_page_t) {
     unsafe {
-        mi_page_set_retire_expire(page, crate::core_types::RetireExpire::zero());
+        mi_page_set_retire_expire(page, None);
     }
 }
 
+/// Decrements a live retirement countdown, returning `None` once it reaches
+/// zero or `Some(remaining)` while still pending.
+///
 /// # Safety
 /// `page` must point to writable page metadata with a nonzero retire countdown.
 #[inline(always)]
 pub(crate) unsafe fn mi_page_decrement_retire_expire(
     page: *mut mi_page_t,
-) -> crate::core_types::RetireExpire {
+) -> Option<core::num::NonZeroU8> {
     unsafe {
-        let expire = mi_page_retire_expire(page).decrement();
-        mi_page_set_retire_expire(page, expire);
-        expire
+        let current = (*page).retire_expire;
+        crate::internal::mi_debug_assert!(current > 0);
+        let next = core::num::NonZeroU8::new(current - 1);
+        mi_page_set_retire_expire(page, next);
+        next
     }
 }
 
@@ -89,7 +101,7 @@ fn report_remote_list_corruption(error: BatchValidationError) -> BatchValidation
         }
         _ => format_args!("corrupted thread-free list\n"),
     };
-    _mi_error_message_fmt(Errno::EFAULT, message);
+    _mi_error_message_fmt(DiagnosticError::Corruption, message);
     error
 }
 
@@ -101,7 +113,7 @@ fn report_local_list_corruption(error: BatchValidationError) -> BatchValidationE
         }
         _ => format_args!("corrupted local free list\n"),
     };
-    _mi_error_message_fmt(Errno::EFAULT, message);
+    _mi_error_message_fmt(DiagnosticError::Corruption, message);
     error
 }
 

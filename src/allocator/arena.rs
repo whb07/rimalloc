@@ -1,6 +1,6 @@
 //! Arena management
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
@@ -21,8 +21,8 @@ use crate::internal::bitmap::{
 };
 use crate::types::{MI_INTPTR_BITS, MI_MiB};
 use crate::core_types::{
-    ArenaIndex, ArenaPtr, BorrowedHeap, Errno, HeapPtr, MemId, OsMemPtr, OwnedHeap, PagePtr,
-    SliceCount, SliceIndex, SubprocPtr,
+    ArenaIndex, ArenaPtr, BorrowedHeap, DiagnosticError, HeapPtr, MemId, OsMemPtr, OwnedHeap,
+    PagePtr, SliceCount, SliceIndex, SubprocPtr,
 };
 use crate::allocator::arena_meta::_mi_meta_free;
 use crate::allocator::init::{_mi_is_heap_main, _mi_preloading, _mi_subproc, _mi_thread_id};
@@ -33,15 +33,14 @@ use crate::internal::{_mi_align_up, MI_DEBUG, mi_mem_is_zero};
 use crate::allocator::aligned::mi_heap_zalloc_aligned;
 use crate::allocator::init::mi_heap_main;
 use crate::allocator::os::{
-    _mi_os_alloc_aligned, _mi_os_alloc_aligned_at_offset, _mi_os_minimal_purge_size,
+    OsAllocation, _mi_os_alloc_aligned, _mi_os_alloc_aligned_at_offset, _mi_os_minimal_purge_size,
 };
-use crate::pal::set_errno as mi_set_errno;
-use crate::allocator::init::{_mi_page_associated_theap_peek};
+use crate::allocator::init::_mi_page_associated_theap_peek;
 use crate::types::{
-    ENOMEM, MI_ARENA_MAX_SIZE, MI_ARENA_MIN_OBJ_SIZE, MI_BIN_COUNT, MI_ENABLE_LARGE_PAGES,
-    MI_MAX_ARENAS, MI_PAGE_ALIGN, MI_PAGE_MAX_OVERALLOC_ALIGN, MI_PAGE_MAX_START_BLOCK_ALIGN2,
-    MI_PAGE_META_ALIGNED_FREE_SMALL, MI_PAGE_MIN_COMMIT_SIZE, MI_SMALL_SIZE_MAX, mi_arena_pages_t,
-    mi_arena_t, mi_heap_t, mi_msecs_t, mi_page_t, mi_subproc_t, mi_theap_t, mi_tld_t,
+    MI_ARENA_MAX_SIZE, MI_ARENA_MIN_OBJ_SIZE, MI_BIN_COUNT, MI_MAX_ARENAS, MI_PAGE_ALIGN,
+    MI_PAGE_MAX_OVERALLOC_ALIGN, MI_PAGE_MAX_START_BLOCK_ALIGN2, MI_PAGE_MIN_COMMIT_SIZE,
+    mi_arena_pages_t, mi_arena_t, mi_heap_t, mi_msecs_t, mi_page_t,
+    mi_subproc_t, mi_theap_t, mi_tld_t,
 };
 
 pub(crate) const MI_ARENA_SLICE_SHIFT: usize = 13 + crate::types::MI_SIZE_SHIFT;
@@ -136,7 +135,6 @@ pub(crate) use metadata::mi_arena_max_slice_count;
 pub(crate) use metadata::mi_arenas_unsafe_destroy;
 use os_memory::{
     ArenaOsAllocRequest, mi_arena_commit, mi_arena_os_alloc_aligned, mi_arena_reserve,
-    mi_write_arena_os_allocation_result,
 };
 #[cfg(mi_pal = "hooks")]
 pub(crate) use os_memory::mi_manage_os_memory;
@@ -145,7 +143,7 @@ use prefix::{
     mi_arena_from_index_typed, mi_arena_index, mi_heap_abandoned_count, mi_heap_arena_page_cell,
     mi_subproc_arena_cell,
 };
-pub(crate) use purge::{_mi_arenas_collect, _mi_arenas_free};
+pub(crate) use purge::{PurgeMode, VisitScope, _mi_arenas_collect, _mi_arenas_free};
 
 /// Read the current published arena count without stabilizing later registry
 /// entries.
@@ -475,36 +473,30 @@ unsafe fn mi_arena_try_alloc_at(
 
     if commit {
         if already_committed < slice_count {
-            let commit_run = |run_start: usize, run_len: usize, is_zero_out: &mut bool| -> bool {
+            let commit_run = |run_start: usize, run_len: usize| -> Option<crate::core_types::InitiallyZero> {
                 let Ok(sub_range) = crate::core_types::SliceRange::new(
                     run_start,
                     run_len,
                     unsafe { arena_ptr.slice_count() },
                 ) else {
                     crate::internal::mi_assert_internal!(false);
-                    return false;
+                    return None;
                 };
-                if !unsafe {
+                let is_zero = unsafe {
                     mi_arena_commit(
                         arena_ptr,
                         sub_range,
                         crate::core_types::CommittedBytes::new(mi_size_of_slices(run_len)),
-                        is_zero_out,
                         crate::allocator::arena::mi_committed_bytes_of_slices(run_len),
                     )
-                } {
-                    return false;
-                }
+                }?;
                 let _ = slices_committed.set_range(run_start, run_len);
-                true
+                Some(is_zero)
             };
 
             if already_committed == 0 {
-                let mut commit_zero = false;
-                if !commit_run(slice_index, slice_count, &mut commit_zero) {
-                    return None;
-                }
-                if commit_zero {
+                let commit_zero = commit_run(slice_index, slice_count)?;
+                if commit_zero.0 {
                     claim.memid_mut().set_initially_zero(true);
                 }
             } else {
@@ -517,8 +509,7 @@ unsafe fn mi_arena_try_alloc_at(
                     slice_count,
                     false,
                     |run_start, run_len| {
-                        let mut sub_zero = false;
-                        if commit_run(run_start, run_len, &mut sub_zero) {
+                        if commit_run(run_start, run_len).is_some() {
                             core::ops::ControlFlow::Continue(())
                         } else {
                             core::ops::ControlFlow::Break(())
@@ -529,12 +520,12 @@ unsafe fn mi_arena_try_alloc_at(
                     return None;
                 }
             }
-            if MI_DEBUG > 1
+            if MI_DEBUG
                 && claim.memid().initially_zero()
                 && !unsafe { mi_mem_is_zero(p.as_ptr(), mi_size_of_slices(slice_count)) }
             {
                 crate::allocator::options::_mi_error_message_fmt(
-                    Errno::EFAULT,
+                    DiagnosticError::Corruption,
                     format_args!("internal error: arena allocation was not zero-initialized!\n"),
                 );
                 claim.memid_mut().set_initially_zero(false);
@@ -920,18 +911,6 @@ unsafe fn mi_arenas_try_alloc(
     }
 }
 
-struct ArenaAllocTypedArgs {
-    heap: Option<HeapPtr>,
-    layout: crate::core_types::LayoutRequest,
-    align_offset: crate::core_types::AlignmentOffset,
-    arena_slice_count: Option<crate::core_types::SliceCount>,
-    commit: bool,
-    allow_large: bool,
-    tseq: crate::core_types::ThreadSeq,
-    numa_node: crate::core_types::NumaNode,
-    memid: *mut MemId,
-}
-
 #[inline(always)]
 fn mi_arena_slice_count_for_request(
     size: crate::core_types::RequestedSize,
@@ -940,136 +919,76 @@ fn mi_arena_slice_count_for_request(
 }
 
 /// # Safety
-/// If present, `heap` must identify a live initialized borrowed heap with a stable subprocess
-/// association; the heap/subprocess must not be torn down during the call. `memid` must be non-null, aligned, and uniquely
-/// writable on every successful arena or OS allocation. Allocator OS configuration and any stored
-/// arena commit or primitive allocation callback, including opaque arguments, must remain valid for
-/// synchronous invocation and must not unwind. Arena registry or backing teardown must not race;
-/// concurrent claims and growth may use their allocator protocols.
-unsafe fn mi_arenas_alloc_aligned_typed(args: ArenaAllocTypedArgs) -> *mut c_void {
-    let ArenaAllocTypedArgs {
-        heap,
-        layout,
-        align_offset,
-        arena_slice_count,
-        commit,
-        allow_large,
-        tseq,
-        numa_node,
-        memid,
-    } = args;
-    let size = layout.requested();
-    let alignment = layout.alignment();
-
-    if !option_is_enabled(OptionId::DisallowArenaAlloc)
-        && size.get() >= MI_ARENA_MIN_OBJ_SIZE
-        && size.get() <= mi_arena_max_object_size()
-        && alignment.get() <= MI_ARENA_SLICE_ALIGN
-        && align_offset.get() == 0
-        && let (Some(slice_count), Some(heap)) = (arena_slice_count, heap)
-    {
-        let arena_alignment = crate::core_types::Alignment::new(alignment.get())
-            .unwrap_or_else(|| unsafe { crate::core_types::Alignment::new_unchecked(1) });
-        // SAFETY: the function contract keeps this non-null borrowed heap initialized with a stable
-        // subprocess association for the synchronous allocation attempt.
-        let heap = unsafe { BorrowedHeap::new_unchecked(heap) };
-        // SAFETY: the function contract keeps the heap association, registry, and
-        // visited arena backing live while the allocation result is produced.
-        let arena_allocation = unsafe {
-            mi_arenas_try_alloc(
-                heap,
-                slice_count,
-                arena_alignment,
-                commit,
-                allow_large,
-                tseq,
-                numa_node,
-            )
-        };
-        if let Some((p, allocation)) = arena_allocation {
-            // SAFETY: the typed allocator boundary requires a uniquely writable memid output; the
-            // owned allocation result supplies its fully initialized value.
-            unsafe { *memid = allocation.into_memid() };
-            return p.as_ptr();
-        }
-    }
-
-    let result = unsafe {
-        mi_arena_os_alloc_aligned(
-            ArenaOsAllocRequest {
-                size: size.get(),
-                alignment: alignment.get(),
-                align_offset: align_offset.get(),
-            },
-            commit,
-            allow_large,
-        )
-    };
-    // SAFETY: the raw boundary keeps `memid` aligned and uniquely writable while
-    // the helper writes the MemId matching this fallback pointer result.
-    unsafe { mi_write_arena_os_allocation_result(result, &mut *memid) }
-}
-
-/// # Safety
 /// `size` must be nonzero. If non-null, `heap` must be a live initialized
-/// borrowed heap with a stable subprocess association. `memid` must be non-null, aligned, and
-/// uniquely writable for successful result publication. Allocator OS state and
+/// borrowed heap with a stable subprocess association. Allocator OS state and
 /// every stored arena commit or primitive allocation callback and opaque argument
 /// must remain valid for synchronous invocation and must not unwind. Heap,
 /// subprocess, arena registry, and backing teardown must not race; concurrent
 /// arena claims and growth may proceed through their atomic protocols.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_arenas_alloc_aligned(
+pub(crate) unsafe fn _mi_arenas_alloc_aligned(
     heap: *mut mi_heap_t,
     size: usize,
     alignment: usize,
-    align_offset: usize,
     commit: bool,
     allow_large: bool,
-    tseq: usize,
-    numa_node: c_int,
-    memid: *mut MemId,
-) -> *mut c_void {
-    crate::internal::mi_assert_internal!(!memid.is_null());
+) -> Option<OsAllocation> {
     crate::internal::mi_assert_internal!(size > 0);
 
-    match crate::core_types::LayoutRequest::aligned_at(
+    if let Ok(layout) = crate::core_types::LayoutRequest::aligned_at(
         size,
         alignment,
-        crate::core_types::AlignmentOffset::new(align_offset),
+        crate::core_types::AlignmentOffset::new(0),
         crate::core_types::Zeroed::No,
     ) {
-        Ok(layout) => unsafe {
-            mi_arenas_alloc_aligned_typed(ArenaAllocTypedArgs {
-                heap: HeapPtr::new(heap),
-                layout,
-                align_offset: crate::core_types::AlignmentOffset::new(align_offset),
-                arena_slice_count: mi_arena_slice_count_for_request(layout.requested()),
-                commit,
-                allow_large,
-                tseq: crate::core_types::ThreadSeq::new(tseq),
-                numa_node: crate::core_types::NumaNode::new(numa_node),
-                memid,
-            })
-        },
-        Err(_) => {
-            // SAFETY: the raw contract keeps OS configuration and the requested
-            // arena live for this synchronous fallback attempt.
-            let result = unsafe {
-                mi_arena_os_alloc_aligned(
-                    ArenaOsAllocRequest {
-                        size,
-                        alignment,
-                        align_offset,
-                    },
+        let req_size = layout.requested();
+        let req_align = layout.alignment();
+        let req_align_raw = req_align.map_or(0, crate::core_types::Alignment::get);
+        if !option_is_enabled(OptionId::DisallowArenaAlloc)
+            && req_size.get() >= MI_ARENA_MIN_OBJ_SIZE
+            && req_size.get() <= mi_arena_max_object_size()
+            && req_align_raw <= MI_ARENA_SLICE_ALIGN
+            && let (Some(slice_count), Some(heap)) =
+                (mi_arena_slice_count_for_request(req_size), HeapPtr::new(heap))
+        {
+            let arena_alignment = req_align
+                .unwrap_or_else(|| unsafe { crate::core_types::Alignment::new_unchecked(1) });
+            // SAFETY: the function contract keeps this non-null borrowed heap initialized with a
+            // stable subprocess association for the synchronous allocation attempt.
+            let heap = unsafe { BorrowedHeap::new_unchecked(heap) };
+            // SAFETY: the function contract keeps the heap association, registry, and
+            // visited arena backing live while the allocation result is produced.
+            if let Some((p, allocation)) = unsafe {
+                mi_arenas_try_alloc(
+                    heap,
+                    slice_count,
+                    arena_alignment,
                     commit,
                     allow_large,
+                    crate::core_types::ThreadSeq::new(0),
+                    crate::core_types::NumaNode::new(-1),
                 )
-            };
-            // SAFETY: the raw boundary keeps `memid` aligned and uniquely
-            // writable while the helper writes the matching fallback MemId.
-            unsafe { mi_write_arena_os_allocation_result(result, &mut *memid) }
+            } {
+                return Some(OsAllocation {
+                    ptr: p,
+                    memid: allocation.into_memid(),
+                });
+            }
         }
+    }
+
+    // SAFETY: the contract keeps OS configuration and callbacks live for this
+    // synchronous fallback attempt.
+    unsafe {
+        mi_arena_os_alloc_aligned(
+            ArenaOsAllocRequest {
+                size,
+                alignment,
+                align_offset: 0,
+            },
+            commit,
+            allow_large,
+        )
     }
 }
 
@@ -1169,7 +1088,7 @@ unsafe fn mi_arenas_page_try_find_abandoned(
         // commitment field for this assertion-only snapshot.
         let committed = unsafe { crate::allocator::page::mi_page_slice_committed(page_raw) };
         crate::internal::mi_assert_internal!(
-            !committed.is_zero()
+            committed.is_some()
                 // SAFETY: the live arena membership covers this exact
                 // committed-bitmap range during the claim.
                 || unsafe {
@@ -1227,10 +1146,10 @@ unsafe fn mi_arenas_page_try_find_abandoned(
 unsafe fn mi_arenas_page_alloc_fresh_area(
     theap: *mut mi_theap_t,
     slice_count: crate::core_types::SliceCount,
-    block_alignment: crate::core_types::MaybeAlignment,
+    block_alignment: Option<crate::core_types::Alignment>,
     commit: bool,
 ) -> Option<PendingFreshPage> {
-    let block_alignment = block_alignment.get();
+    let block_alignment = block_alignment.map_or(0, crate::core_types::Alignment::get);
     let os_align = block_alignment > MI_PAGE_MAX_OVERALLOC_ALIGN;
     let allow_large = true;
     let page_alignment = MI_ARENA_SLICE_ALIGN;
@@ -1326,13 +1245,11 @@ unsafe fn mi_arenas_page_alloc_fresh_area(
             }
         };
         // SAFETY: the fresh-area contract keeps OS state and callbacks live for the synchronous allocation result.
-        let (start, memid) =
-            unsafe { mi_arena_os_alloc_aligned(request, commit, allow_large) }
-                .ok()?;
-        let start = start.cast::<u8>();
+        let alloc = unsafe { mi_arena_os_alloc_aligned(request, commit, allow_large) }?;
+        let start = alloc.ptr.cast::<u8>();
         // SAFETY: the OS allocator returned this live allocation and matching
         // memid; both are now exclusively owned by the pending transaction.
-        unsafe { PendingFreshPage::new(start.as_ptr(), alloc_size, memid) }
+        unsafe { PendingFreshPage::new(start.as_ptr(), alloc_size, alloc.memid) }
     };
     let start = pending.start();
     crate::internal::mi_assert_internal!(crate::internal::_mi_is_aligned(
@@ -1393,11 +1310,11 @@ unsafe fn mi_arenas_page_alloc_fresh(
     theap: *mut mi_theap_t,
     slice_count: crate::core_types::SliceCount,
     block_size: crate::core_types::BlockSize,
-    block_alignment: crate::core_types::MaybeAlignment,
+    block_alignment: Option<crate::core_types::Alignment>,
     commit: bool,
 ) -> Option<crate::core_types::Page<crate::core_types::Uninit>> {
     let block_size_raw = block_size.get();
-    let block_alignment_raw = block_alignment.get();
+    let block_alignment_raw = block_alignment.map_or(0, crate::core_types::Alignment::get);
     let os_align = block_alignment_raw > MI_PAGE_MAX_OVERALLOC_ALIGN;
     let slice_count_usize = slice_count.get() as usize;
     let alloc_size = mi_size_of_slices(slice_count_usize);
@@ -1428,22 +1345,18 @@ unsafe fn mi_arenas_page_alloc_fresh(
             // SAFETY: this transaction exclusively owns the selected fresh
             // metadata slot, whose block_size field is initialized/readable.
             crate::internal::mi_assert_internal!(unsafe { (*page_meta).block_size == 0 });
-            if block_size_raw > MI_SMALL_SIZE_MAX || MI_PAGE_META_ALIGNED_FREE_SMALL == 0 {
-                page = page_meta;
-                page_meta_is_separate = true;
-                block_start = 0;
-                if block_size_raw >= size_of::<usize>()
-                    && block_size_raw <= MI_PAGE_BLOCK_START_MAX_OFFSET
-                    && block_size_raw.is_power_of_two()
-                {
-                    block_start += block_size_raw;
-                }
-                // SAFETY: this transaction exclusively owns the aligned live
-                // separate metadata slot and may initialize its full extent.
-                unsafe {
-                    crate::pal::memset_fast(page.cast::<u8>(), 0, size_of::<mi_page_t>())
-                };
+            page = page_meta;
+            page_meta_is_separate = true;
+            block_start = 0;
+            if block_size_raw >= size_of::<usize>()
+                && block_size_raw <= MI_PAGE_BLOCK_START_MAX_OFFSET
+                && block_size_raw.is_power_of_two()
+            {
+                block_start += block_size_raw;
             }
+            // SAFETY: this transaction exclusively owns the aligned live
+            // separate metadata slot and may initialize its full extent.
+            unsafe { crate::pal::memset_fast(page.cast::<u8>(), 0, size_of::<mi_page_t>()) };
         }
     }
     if page.is_null() {
@@ -1467,24 +1380,19 @@ unsafe fn mi_arenas_page_alloc_fresh(
         }
         commit_size = crate::core_types::CommittedBytes::new(commit_size_raw);
         // SAFETY: an uncommitted pending backing necessarily carries its exact
-        // arena/range MemId; the backing and callback remain live, and is_zero
-        // is uniquely writable for this synchronous commit.
-        let mut is_zero = false;
-        if !unsafe {
-            let Some(a) = memid.as_arena() else {
-                crate::internal::mi_assert_internal!(false);
-                return None;
-            };
+        // arena/range MemId; the backing and callback remain live for this synchronous commit.
+        let Some(a) = memid.as_arena() else {
+            crate::internal::mi_assert_internal!(false);
+            return None;
+        };
+        unsafe {
             mi_arena_commit(
                 a.arena(),
                 a.range(),
                 commit_size,
-                &mut is_zero,
                 crate::core_types::CommittedBytes::new(0),
             )
-        } {
-            return None;
-        }
+        }?;
     }
     if !memid.initially_zero() && !page_meta_is_separate {
         // SAFETY: colocated page metadata lies within this transaction's live
@@ -1507,7 +1415,7 @@ unsafe fn mi_arenas_page_alloc_fresh(
             };
         }
     }
-    if MI_DEBUG > 1
+    if MI_DEBUG
         && memid.initially_zero()
         && memid.initially_committed()
         // SAFETY: the committed live backing covers the complete pending page
@@ -1515,7 +1423,7 @@ unsafe fn mi_arenas_page_alloc_fresh(
         && !unsafe { mi_mem_is_zero(slice_start.cast(), page_noguard_size) }
     {
         crate::allocator::options::_mi_error_message_fmt(
-            Errno::EFAULT,
+            DiagnosticError::Corruption,
             format_args!("internal error: page memory was not zero initialized.\n"),
         );
         memid.set_initially_zero(false);
@@ -1542,7 +1450,10 @@ unsafe fn mi_arenas_page_alloc_fresh(
         );
         (*page).page_start = slice_start.add(block_start);
         (*page).block_size = block_size_raw;
-        crate::allocator::page::mi_page_set_slice_committed(page, commit_size);
+        crate::allocator::page::mi_page_set_slice_committed(
+            page,
+            core::num::NonZeroUsize::new(commit_size.get()),
+        );
         (*page).memid = memid;
         (*page).free_is_zero = memid.initially_zero();
     };
@@ -1694,13 +1605,7 @@ unsafe fn mi_arenas_page_regular_alloc(
     // backing transaction, page map, and callbacks live; zero alignment selects
     // ordinary page geometry for this checked size-class slice count.
     let page_uninit = (unsafe {
-        mi_arenas_page_alloc_fresh(
-            theap,
-            slice_count,
-            block_size,
-            crate::core_types::MaybeAlignment::new_unchecked(0),
-            commit,
-        )
+        mi_arenas_page_alloc_fresh(theap, slice_count, block_size, None, commit)
     })?;
     let page = page_uninit.ptr().as_ptr();
     // SAFETY: the registered uninitialized page keeps its initialized memid
@@ -1722,23 +1627,17 @@ unsafe fn mi_arenas_page_regular_alloc(
 unsafe fn mi_arenas_page_singleton_alloc(
     owner: crate::core_types::ThreadHeapLocal,
     block_size: crate::core_types::BlockSize,
-    block_alignment: crate::core_types::MaybeAlignment,
+    block_alignment: Option<crate::core_types::Alignment>,
 ) -> Option<ArenaPageAllocation> {
     let theap = owner.ptr().as_ptr();
     let block_size_raw = block_size.get();
-    let block_alignment_raw = block_alignment.get();
+    let block_alignment_raw = block_alignment.map_or(0, crate::core_types::Alignment::get);
     let os_align = block_alignment_raw > MI_PAGE_MAX_OVERALLOC_ALIGN;
     // SAFETY: allocator OS page configuration is initialized and stable during singleton layout.
     let info_size = unsafe { mi_page_block_start(block_size, os_align) };
-    let Some(full_size) = info_size.checked_add(block_size_raw) else {
-        mi_set_errno(ENOMEM);
-        return None;
-    };
+    let full_size = info_size.checked_add(block_size_raw)?;
     let slice_count = mi_slice_count_of_size(full_size);
-    let Some(slice_count) = crate::core_types::SliceCount::from_usize(slice_count) else {
-        mi_set_errno(ENOMEM);
-        return None;
-    };
+    let slice_count = crate::core_types::SliceCount::from_usize(slice_count)?;
     // SAFETY: the singleton-allocation contract keeps the current thread heap,
     // backing transaction, page map, and callbacks live for this derived slice
     // count and caller-validated optional alignment.
@@ -1766,10 +1665,10 @@ unsafe fn mi_arenas_page_singleton_alloc(
 pub(crate) unsafe fn _mi_arenas_page_alloc(
     owner: crate::core_types::ThreadHeapLocal,
     block_size: crate::core_types::BlockSize,
-    block_alignment: crate::core_types::MaybeAlignment,
+    block_alignment: Option<crate::core_types::Alignment>,
 ) -> Option<ArenaPageAllocation> {
     let block_size_raw = block_size.get();
-    let block_alignment_raw = block_alignment.get();
+    let block_alignment_raw = block_alignment.map_or(0, crate::core_types::Alignment::get);
     let allocation = if block_alignment_raw > MI_PAGE_MAX_OVERALLOC_ALIGN {
         crate::internal::mi_assert_internal!(block_alignment_raw.is_power_of_two());
         // SAFETY: the outer contract keeps the thread heap, registry/backing,
@@ -1779,7 +1678,7 @@ pub(crate) unsafe fn _mi_arenas_page_alloc(
         unsafe { mi_arenas_page_regular_alloc(owner, MI_SMALL_PAGE_SLICE_COUNT, block_size) }
     } else if block_size_raw <= MI_MEDIUM_MAX_OBJ_SIZE {
         unsafe { mi_arenas_page_regular_alloc(owner, MI_MEDIUM_PAGE_SLICE_COUNT, block_size) }
-    } else if MI_ENABLE_LARGE_PAGES != 0 && block_size_raw <= MI_LARGE_MAX_OBJ_SIZE {
+    } else if block_size_raw <= MI_LARGE_MAX_OBJ_SIZE {
         // Fall back to a singleton page when an arena cannot fit a full 4 MiB
         // large page (for example 2-4 MiB fixed-region kernel heaps).
         unsafe { mi_arenas_page_regular_alloc(owner, MI_LARGE_PAGE_SLICE_COUNT, block_size) }
@@ -1944,7 +1843,7 @@ pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
 
     // SAFETY: the page's initialized full flag remains stable; short circuiting
     // preserves the original debug-gate-before-full-read order.
-    if MI_DEBUG > 1
+    if MI_DEBUG
         && !unsafe { mi_page_is_full_local(page) }
         && let Some(membership) = arena_membership.as_ref()
     {
@@ -1965,7 +1864,7 @@ pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
             );
             let committed = crate::allocator::page::mi_page_slice_committed(page);
             crate::internal::mi_assert_internal!(
-                !committed.is_zero()
+                committed.is_some()
                     || Bitmap::from_raw((*arena).slices_committed)
                         .all_set(slice_index, slice_count)
             );
@@ -1996,8 +1895,7 @@ pub(crate) unsafe fn _mi_arenas_page_free_internal<S>(
         unsafe { Bitmap::from_raw((*arena_pages).pages) }.clear_bit(slice_index);
         // SAFETY: the page metadata remains live after unregister and before
         // backing release; preserve the committed-size read after page-bit clear.
-        let committed = unsafe { crate::allocator::page::mi_page_slice_committed(page) };
-        if !committed.is_zero() {
+        if let Some(committed) = unsafe { crate::allocator::page::mi_page_slice_committed(page) } {
             let total_slices = committed.get() / MI_ARENA_SLICE_SIZE;
             crate::internal::mi_assert_internal!(slice_count >= total_slices);
             if total_slices > 0 {

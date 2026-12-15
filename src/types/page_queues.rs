@@ -223,7 +223,6 @@ impl QueuedPage<NormalQueue> {
             crate::allocator::page::mi_page_queue_enqueue_from_raw(
                 to.ptr(),
                 self.queue.ptr,
-                true,
                 self.page,
             );
             crate::allocator::page::mi_page_set_in_full(self.page.as_ptr(), true);
@@ -284,7 +283,6 @@ impl QueuedPage<FullQueue> {
             crate::allocator::page::mi_page_queue_enqueue_from_raw(
                 to.ptr(),
                 self.queue.ptr,
-                true,
                 self.page,
             );
             crate::allocator::page::mi_page_set_in_full(self.page.as_ptr(), false);

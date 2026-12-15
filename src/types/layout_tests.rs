@@ -80,7 +80,10 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(EffectiveSize, NonZeroUsize);
     assert_layout!(PaddedSize, NonZeroUsize);
     assert_layout!(UsableSize, usize);
-    assert_layout!(UsableOut, *mut usize);
+    assert_eq!(
+        size_of::<Option<AllocatedBlock>>(),
+        2 * size_of::<usize>()
+    );
     assert_layout!(BlockSize, NonZeroUsize);
     assert_layout!(Alignment, NonZeroUsize);
     assert_layout!(AlignmentOffset, usize);
@@ -91,16 +94,16 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(BatchLen, core::num::NonZeroU16);
     assert_layout!(PageCapacity, u16);
     assert_layout!(ReservedBlockCount, u16);
-    assert_layout!(RetireExpire, u8);
+    assert_layout!(Option<core::num::NonZeroU8>, u8);
+    assert_layout!(Option<ThreadLocalKey>, usize);
+    assert_layout!(Option<Alignment>, usize);
     assert_layout!(NumaNode, i32);
     assert_layout!(ThreadSeq, usize);
     assert_layout!(HeapSeq, usize);
     assert_layout!(scalar::Heartbeat, u64);
     assert_layout!(OsPageSize, NonZeroUsize);
-    assert_layout!(Errno, core::ffi::c_int);
     assert_layout!(PageMapIndex, usize);
     assert_layout!(PageMapSubIndex, usize);
-    assert_layout!(MaybeAlignment, usize);
     assert_layout!(Bin, u16);
     assert_layout!(StatsBin, u16);
     assert_layout!(DirectBin, u16);
@@ -113,7 +116,6 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(PageThreadId, usize);
     assert_layout!(page::XThreadDelta, usize);
     assert_layout!(validation::BlockOffset, usize);
-    assert_layout!(layout::MaybeHugeAlignment, usize);
     assert_layout!(memid::CommittedBytes, usize);
     assert_layout!(memid::ReservedBytes, usize);
     assert_layout!(memid::InitiallyCommitted, bool);

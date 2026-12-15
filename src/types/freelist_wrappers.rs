@@ -9,7 +9,7 @@ use core::{ffi::c_void, marker::PhantomData, mem::size_of, ptr};
 use super::constants::{MI_ENCODE_FREELIST, mi_block_t, mi_page_t};
 use super::page_states::{AvailablePage, LocalPage};
 use super::ptr::{BlockPtr, PagePtr};
-use super::scalar::Errno;
+use super::scalar::DiagnosticError;
 use super::validation_extra::{AllocatedBlock, FreeBlock};
 use crate::allocator::options::_mi_error_message_fmt;
 
@@ -316,7 +316,7 @@ pub(crate) unsafe fn mi_block_nextx(
         )
     };
     let link = unsafe { EncodedPtr::read_word_from_raw(block) };
-    let next = if MI_ENCODE_FREELIST != 0 {
+    let next = if MI_ENCODE_FREELIST {
         unsafe { link.decode_block_raw(block.cast_mut(), null, PageKeys::from_raw(*keys)) }
     } else {
         link.as_unencoded_raw(block.cast_mut())
@@ -345,7 +345,7 @@ pub(crate) unsafe fn mi_block_set_nextx_typed(
             size_of::<mi_block_t>(),
         )
     };
-    let link = if MI_ENCODE_FREELIST != 0 {
+    let link = if MI_ENCODE_FREELIST {
         unsafe { EncodedPtr::encode_block(next, page, keys) }
     } else {
         EncodedPtr::from_unencoded_raw(
@@ -374,13 +374,13 @@ pub(crate) unsafe fn mi_block_next(
 ) -> *mut mi_block_t {
     let keys = unsafe { mi_page_keys(page) };
     let mut next = unsafe { mi_block_nextx(page.cast(), block, &keys) };
-    if MI_ENCODE_FREELIST == 0 {
+    if !MI_ENCODE_FREELIST {
         return next;
     }
     if !next.is_null() && !unsafe { mi_is_in_same_page(block.cast(), next.cast()) } {
         let block_size = unsafe { (*page).block_size };
         _mi_error_message_fmt(
-            Errno::EFAULT,
+            DiagnosticError::Corruption,
             format_args!(
                 "corrupted free list entry of size {block_size}b at {block:p}: value 0x{:x}\n",
                 next.addr()

@@ -37,6 +37,20 @@ struct PrimitiveOsAllocation {
     pinned: Pinned,
 }
 
+/// An allocated OS or metadata memory block paired with its provenance [`MemId`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OsAllocation {
+    pub(crate) ptr: NonNull<c_void>,
+    pub(crate) memid: MemId,
+}
+
+impl OsAllocation {
+    #[inline(always)]
+    pub(crate) const fn as_ptr(self) -> *mut c_void {
+        self.ptr.as_ptr()
+    }
+}
+
 /// A successful plain OS allocation that is already committed.
 ///
 /// This records mapping status only; it does not own the mapping or release it
@@ -46,34 +60,6 @@ struct CommittedOsAllocation {
     size: ReservedBytes,
     initially_zero: InitiallyZero,
     pinned: Pinned,
-}
-
-/// Result of an OS commit attempt, including whether the committed bytes were
-/// reported as initially zero. This is a status value, not mapping ownership.
-pub(crate) struct OsCommitResult {
-    success: bool,
-    initially_zero: InitiallyZero,
-}
-
-impl OsCommitResult {
-    #[inline]
-    pub(crate) fn success(&self) -> bool {
-        self.success
-    }
-
-    #[inline]
-    pub(crate) fn initially_zero(self) -> InitiallyZero {
-        self.initially_zero
-    }
-}
-
-/// Result of an effective primitive decommit attempt.
-///
-/// `None` from the helper means page containment produced no effective range;
-/// callers retain their distinct legacy no-op defaults in that case.
-struct OsDecommitResult {
-    success: bool,
-    needs_recommit: bool,
 }
 
 const DEFAULT_OS_MEM_CONFIG: OsMemConfig = OsMemConfig {
@@ -431,9 +417,8 @@ pub unsafe extern "C" fn _mi_os_get_aligned_hint(try_alignment: usize, size: usi
 }
 
 #[inline]
-#[allow(clippy::absurd_extreme_comparisons)]
 pub(crate) fn _mi_os_secure_guard_page_size() -> usize {
-    if MI_SECURE > 0 {
+    if MI_SECURE {
         _mi_os_guard_page_size()
     } else {
         0
@@ -448,7 +433,6 @@ pub(crate) fn _mi_os_secure_guard_page_size() -> usize {
 /// keep the range and argument valid for any later use retained by the callback,
 /// and the callback must not unwind.
 #[inline(never)]
-#[allow(clippy::absurd_extreme_comparisons)]
 pub unsafe fn _mi_os_secure_guard_page_set_at(
     addr: *mut c_void,
     memid: MemId,
@@ -456,7 +440,7 @@ pub unsafe fn _mi_os_secure_guard_page_set_at(
     if addr.is_null() {
         return true;
     }
-    if MI_SECURE > 0 && !memid.is_pinned() {
+    if MI_SECURE && !memid.is_pinned() {
         return unsafe { _mi_os_decommit(addr, _mi_os_secure_guard_page_size()) };
     }
     true
@@ -495,7 +479,7 @@ pub(crate) unsafe fn _mi_os_commit_ex(
     addr: *mut c_void,
     size: usize,
     stat_size: CommittedBytes,
-) -> OsCommitResult {
+) -> Result<InitiallyZero, pal::OsError> {
     // SAFETY: the caller keeps the configuration, subprocess statistics, and
     // nonempty primitive range valid for this coherent commit/accounting epoch.
     unsafe {
@@ -507,10 +491,7 @@ pub(crate) unsafe fn _mi_os_commit_ex(
         let Some(range) =
             OsPageRange::covering(addr, ReservedBytes::new(size), _mi_os_page_size_typed())
         else {
-            return OsCommitResult {
-                success: true,
-                initially_zero: InitiallyZero(false),
-            };
+            return Ok(InitiallyZero(false));
         };
         let start = range.start();
         let csize = range.size().get();
@@ -520,19 +501,13 @@ pub(crate) unsafe fn _mi_os_commit_ex(
                 if !subproc.is_null() {
                     (*subproc).stats.committed.increase(stat_size.get());
                 }
-                OsCommitResult {
-                    success: true,
-                    initially_zero: InitiallyZero(outcome.is_zero),
-                }
+                Ok(InitiallyZero(outcome.is_zero))
             }
             Err(err) => {
                 _mi_warning_message_fmt(format_args!(
                     "cannot commit OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
                 ));
-                OsCommitResult {
-                    success: false,
-                    initially_zero: InitiallyZero(false),
-                }
+                Err(err)
             }
         }
     }
@@ -544,7 +519,10 @@ pub(crate) unsafe fn _mi_os_commit_ex(
 /// current subprocess statistics must remain live and initialized. Null or
 /// empty input is accepted as a successful no-op.
 #[inline(never)]
-pub(crate) unsafe fn _mi_os_commit(addr: *mut c_void, size: usize) -> OsCommitResult {
+pub(crate) unsafe fn _mi_os_commit(
+    addr: *mut c_void,
+    size: usize,
+) -> Result<InitiallyZero, pal::OsError> {
     // SAFETY: the full range size is also its committed-byte accounting, and
     // the remaining lifetime and primitive requirements are inherited.
     unsafe { _mi_os_commit_ex(addr, size, CommittedBytes::new(size)) }
@@ -561,12 +539,16 @@ unsafe fn mi_os_decommit_ex(
     addr: *mut c_void,
     size: usize,
     stat_size: CommittedBytes,
-) -> Option<OsDecommitResult> {
-    // SAFETY: the caller supplies the live primitive range and exact accounting;
-    // the primitive's in/out flag remains local to this decommit epoch.
+) -> Result<pal::DecommitOutcome, pal::OsError> {
+    // SAFETY: the caller supplies the live primitive range and exact accounting.
     unsafe {
-        let range =
-            OsPageRange::contained(addr, ReservedBytes::new(size), _mi_os_page_size_typed())?;
+        let Some(range) =
+            OsPageRange::contained(addr, ReservedBytes::new(size), _mi_os_page_size_typed())
+        else {
+            return Ok(pal::DecommitOutcome {
+                needs_recommit: true,
+            });
+        };
         let start = range.start();
         let csize = range.size().get();
 
@@ -578,20 +560,14 @@ unsafe fn mi_os_decommit_ex(
                         (*subproc).stats.committed.decrease(stat_size.get());
                     }
                 }
-                Some(OsDecommitResult {
-                    success: true,
-                    needs_recommit: outcome.needs_recommit,
-                })
+                Ok(outcome)
             }
             Err(err) => {
                 _mi_warning_message_fmt(format_args!(
                     "cannot decommit OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
                 ));
                 crate::internal::mi_assert_internal!(false);
-                Some(OsDecommitResult {
-                    success: false,
-                    needs_recommit: false,
-                })
+                Err(err)
             }
         }
     }
@@ -600,11 +576,10 @@ unsafe fn mi_os_decommit_ex(
 /// # Safety
 /// `addr..addr+size` must designate a valid virtual memory range for the active OS primitive layer.
 #[inline(never)]
-pub unsafe extern "C" fn _mi_os_decommit(addr: *mut c_void, size: usize) -> bool {
+pub(crate) unsafe fn _mi_os_decommit(addr: *mut c_void, size: usize) -> bool {
     // SAFETY: the caller keeps the primitive range live and its full committed
     // size supplies the accounting for an effective decommit.
-    unsafe { mi_os_decommit_ex(addr, size, CommittedBytes::new(size)) }
-        .is_none_or(|result| result.success)
+    unsafe { mi_os_decommit_ex(addr, size, CommittedBytes::new(size)) }.is_ok()
 }
 
 /// # Safety
@@ -635,7 +610,7 @@ pub unsafe extern "C" fn _mi_os_reset(addr: *mut c_void, size: usize) -> bool {
         }
     }
 
-    if MI_DEBUG > 1 && MI_SECURE == 0 && MI_TRACK_ENABLED == 0 {
+    if MI_DEBUG && !MI_SECURE && !MI_TRACK_ENABLED {
         // SAFETY: the caller keeps the contained reset range writable in the
         // configuration where debug reset poisoning is enabled.
         unsafe { core::ptr::write_bytes(start, 0, csize) };
@@ -701,7 +676,7 @@ pub(crate) unsafe fn _mi_os_purge(p: *mut c_void, size: usize) -> bool {
         // SAFETY: the caller exclusively controls the live reserved range and
         // supplies its exact committed-byte accounting for OS decommit.
         return unsafe { mi_os_decommit_ex(p, size, CommittedBytes::new(size)) }
-            .is_none_or(|result| result.needs_recommit);
+            .is_ok_and(|outcome| outcome.needs_recommit);
     }
 
     // SAFETY: the caller exclusively controls the live reserved range for
@@ -1219,8 +1194,7 @@ unsafe fn mi_os_alloc_aligned_memid(
             if has_virtual_reserve && commit {
                 // SAFETY: `p..p+size` lies within the live uncommitted over-reserve;
                 // successful commitment charges exactly `size` bytes.
-                let commit_res = unsafe { _mi_os_commit(p, size) };
-                if !commit_res.success() {
+                let Ok(initially_zero) = (unsafe { _mi_os_commit(p, size) }) else {
                     // SAFETY: commit failure leaves the full over-reserve releasable
                     // with zero committed-byte accounting.
                     unsafe {
@@ -1232,8 +1206,8 @@ unsafe fn mi_os_alloc_aligned_memid(
                         )
                     };
                     return None;
-                }
-                os_is_zero = commit_res.initially_zero().0;
+                };
+                os_is_zero = initially_zero.0;
             }
         } else {
             // SAFETY: checked `over_size` remains a nonzero page multiple; OS
@@ -1333,170 +1307,111 @@ unsafe fn mi_os_alloc_committed(size: usize) -> Option<CommittedOsAllocation> {
 }
 
 /// # Safety
-/// `memid` must be null or point to aligned uniquely writable MemId storage. OS
-/// configuration, primitive dispatch, and current subprocess statistics must
+/// OS configuration, primitive dispatch, and current subprocess statistics must
 /// remain live and initialized. On success, the caller must eventually release
-/// the returned mapping with the published MemId. A nonnull output is set to
-/// NONE before validation and remains NONE on failure.
+/// the returned mapping with its paired [`MemId`].
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_alloc(size: usize, memid: *mut MemId) -> *mut c_void {
-    if !memid.is_null() {
-        // SAFETY: the boundary contract makes the nonnull output uniquely writable.
-        unsafe { *memid = MemId::none() };
-    }
-    if size == 0 || memid.is_null() {
-        return core::ptr::null_mut();
+pub(crate) unsafe fn _mi_os_alloc(size: usize) -> Option<OsAllocation> {
+    if size == 0 {
+        return None;
     }
 
-    // SAFETY: the boundary keeps OS configuration, primitive dispatch, and
-    // subprocess statistics live for this committed allocation attempt.
-    let allocation = unsafe { mi_os_alloc_committed(size) };
-    let Some(CommittedOsAllocation {
+    let CommittedOsAllocation {
         base,
         size,
         initially_zero,
         pinned,
-    }) = allocation
-    else {
-        return core::ptr::null_mut();
-    };
-    let p = base.as_ptr();
-
-    // SAFETY: the output remains uniquely writable, and the committed status
-    // supplies metadata for exactly the mapping returned to the caller.
-    unsafe {
-        *memid = MemId::os(
-            Some(base),
-            size,
-            crate::core_types::InitiallyCommitted(true),
-            initially_zero,
-            pinned,
-        );
-    }
-    p
+    } = unsafe { mi_os_alloc_committed(size) }?;
+    let ptr = NonNull::new(base.as_ptr())?;
+    let memid = MemId::os(
+        Some(base),
+        size,
+        crate::core_types::InitiallyCommitted(true),
+        initially_zero,
+        pinned,
+    );
+    Some(OsAllocation { ptr, memid })
 }
 
 /// # Safety
-/// `memid` must be null or point to aligned uniquely writable MemId storage. OS
-/// configuration, primitive dispatch, and current subprocess statistics must
+/// OS configuration, primitive dispatch, and current subprocess statistics must
 /// remain live and initialized. On success, the caller must eventually release
-/// the returned mapping with the published MemId. A nonnull output is set to
-/// NONE before validation and remains NONE on failure.
+/// the returned mapping with its paired [`MemId`].
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_os_zalloc(size: usize, memid: *mut MemId) -> *mut c_void {
-    if !memid.is_null() {
-        // SAFETY: the boundary contract makes the nonnull output uniquely writable.
-        unsafe { *memid = MemId::none() };
-    }
-    if size == 0 || memid.is_null() {
-        return core::ptr::null_mut();
+pub(crate) unsafe fn _mi_os_zalloc(size: usize) -> Option<OsAllocation> {
+    if size == 0 {
+        return None;
     }
 
-    // SAFETY: the boundary keeps OS configuration, primitive dispatch, and
-    // subprocess statistics live for this committed allocation attempt.
-    let allocation = unsafe { mi_os_alloc_committed(size) };
-    let Some(CommittedOsAllocation {
+    let CommittedOsAllocation {
         base,
         size: backing_size,
         initially_zero,
         pinned,
-    }) = allocation
-    else {
-        return core::ptr::null_mut();
-    };
-    let p = base.as_ptr();
+    } = unsafe { mi_os_alloc_committed(size) }?;
+    let ptr = NonNull::new(base.as_ptr())?;
     if !initially_zero.0 {
         // SAFETY: the successful committed mapping is writable for at least the
-        // original requested `size`, matching the legacy zalloc zeroing extent.
-        unsafe { crate::pal::memset_fast(p.cast::<u8>(), 0, size) };
+        // original requested `size`.
+        unsafe { crate::pal::memset_fast(ptr.as_ptr().cast::<u8>(), 0, size) };
     }
-
-    // SAFETY: the output remains uniquely writable, and zalloc has established
-    // zeroed requested bytes before publishing the matching committed MemId.
-    unsafe {
-        *memid = MemId::os(
-            Some(base),
-            backing_size,
-            crate::core_types::InitiallyCommitted(true),
-            InitiallyZero(true),
-            pinned,
-        );
-    }
-    p
+    let memid = MemId::os(
+        Some(base),
+        backing_size,
+        crate::core_types::InitiallyCommitted(true),
+        InitiallyZero(true),
+        pinned,
+    );
+    Some(OsAllocation { ptr, memid })
 }
 
 /// # Safety
-/// `memid` must point to writable memory-id storage.
+/// OS configuration, primitive dispatch, and current subprocess statistics must
+/// remain live and initialized. On success, the caller must eventually release
+/// the returned mapping with its paired [`MemId`].
 #[inline(never)]
-pub unsafe extern "C" fn _mi_os_alloc_aligned(
+pub(crate) unsafe fn _mi_os_alloc_aligned(
     size: usize,
     alignment: usize,
     commit: bool,
     allow_large: bool,
-    memid: *mut MemId,
-) -> *mut c_void {
-    if !memid.is_null() {
-        unsafe {
-            *memid = MemId::none();
-        }
-    }
-    if size == 0 || memid.is_null() {
-        return core::ptr::null_mut();
+) -> Option<OsAllocation> {
+    if size == 0 {
+        return None;
     }
 
-    // SAFETY: the raw boundary keeps OS configuration and subprocess state
-    // live while the helper produces a matching pointer and MemId pair.
-    let Some((p, new_memid)) =
-        (unsafe { mi_os_alloc_aligned_memid(size, alignment, commit, allow_large) })
-    else {
-        return core::ptr::null_mut();
-    };
-    // SAFETY: the boundary contract makes `memid` uniquely writable, and the
-    // typed result guarantees this raw MemId describes the returned pointer.
-    unsafe { *memid = new_memid };
-    p.as_ptr()
+    let (p, memid) = unsafe { mi_os_alloc_aligned_memid(size, alignment, commit, allow_large) }?;
+    Some(OsAllocation {
+        ptr: NonNull::new(p.as_ptr())?,
+        memid,
+    })
 }
 
 /// # Safety
-/// `memid` must point to writable memory-id storage. `offset` must be within `size`.
-pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
+/// `offset` must be within `size`. OS configuration, primitive dispatch, and
+/// current subprocess statistics must remain live and initialized.
+pub(crate) unsafe fn _mi_os_alloc_aligned_at_offset(
     size: usize,
     alignment: usize,
     offset: usize,
     commit: bool,
     allow_large: bool,
-    memid: *mut MemId,
-) -> *mut c_void {
-    if !memid.is_null() {
-        unsafe {
-            *memid = MemId::none();
-        }
-    }
+) -> Option<OsAllocation> {
     let os_page_size = _mi_os_page_size_typed();
-    if memid.is_null() || offset > size {
-        return core::ptr::null_mut();
+    if offset > size {
+        return None;
     }
-    let Some(alignment) = OsAlignment::from_page_multiple(alignment, os_page_size) else {
-        return core::ptr::null_mut();
-    };
+    let alignment = OsAlignment::from_page_multiple(alignment, os_page_size)?;
     if offset == 0 {
-        return unsafe { _mi_os_alloc_aligned(size, alignment.get(), commit, allow_large, memid) };
+        return unsafe { _mi_os_alloc_aligned(size, alignment.get(), commit, allow_large) };
     }
 
-    let Some(extra) = alignment
+    let extra = alignment
         .align_up(offset)
-        .and_then(|aligned| aligned.checked_sub(offset))
-    else {
-        return core::ptr::null_mut();
-    };
-    let Some(oversize) = size.checked_add(extra).filter(|total| *total < usize::MAX) else {
-        return core::ptr::null_mut();
-    };
-    let start =
-        unsafe { _mi_os_alloc_aligned(oversize, alignment.get(), commit, allow_large, memid) };
-    if start.is_null() {
-        return core::ptr::null_mut();
-    }
+        .and_then(|aligned| aligned.checked_sub(offset))?;
+    let oversize = size.checked_add(extra).filter(|total| *total < usize::MAX)?;
+    let alloc = unsafe { _mi_os_alloc_aligned(oversize, alignment.get(), commit, allow_large) }?;
+    let start = alloc.as_ptr();
 
     let p = unsafe { start.cast::<u8>().add(extra) }.cast::<c_void>();
     crate::internal::mi_assert!(unsafe {
@@ -1509,7 +1424,7 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
     {
         let dstart = range.start();
         let dsize = range.size().get();
-        // SAFETY: OS memory callers preserve memid, page-size, alignment, and out-pointer contracts.
+        // SAFETY: OS memory callers preserve memid, page-size, and alignment contracts.
         if let Err(err) = unsafe { pal::decommit(range.start_non_null(), dsize) } {
             _mi_warning_message_fmt(format_args!(
                 "unable to decommit OS memory (error: {err}, address: {dstart:p}, size: 0x{dsize:x} bytes)\n",
@@ -1526,7 +1441,10 @@ pub unsafe extern "C" fn _mi_os_alloc_aligned_at_offset(
             }
         }
     }
-    p
+    Some(OsAllocation {
+        ptr: NonNull::new(p)?,
+        memid: alloc.memid,
+    })
 }
 
 /// Return the process-wide NUMA node count, initializing its atomic cache when needed.
@@ -1636,9 +1554,10 @@ mod tests {
             assert!(alignment.is_power_of_two());
 
             let alloc_and_check = || {
-                let mut memid = MemId::none();
-                let p = _mi_os_alloc_aligned(size, alignment, true, false, &mut memid);
-                assert!(!p.is_null());
+                let alloc = _mi_os_alloc_aligned(size, alignment, true, false)
+                    .expect("aligned OS allocation");
+                let p = alloc.as_ptr();
+                let memid = alloc.memid;
                 let os = memid.as_os().expect("expected OS memid");
                 assert_eq!(os.base.map(OsMemPtr::as_ptr), Some(p));
                 assert_eq!(os.size.get(), size);
@@ -1728,8 +1647,7 @@ mod tests {
         // SAFETY: null and empty input is the documented no-op case; default OS
         // configuration and subprocess statistics remain live for the call.
         let result = unsafe { _mi_os_commit(ptr::null_mut(), 0) };
-        assert!(result.success());
-        assert!(!result.initially_zero().0);
+        assert_eq!(result.ok(), Some(InitiallyZero(false)));
     }
 
     #[test]
@@ -1741,30 +1659,11 @@ mod tests {
     }
 
     #[test]
-    fn plain_allocators_publish_none_for_zero_size() {
-        let os_memid = || {
-            MemId::os(
-                None,
-                ReservedBytes::new(16),
-                InitiallyCommitted(true),
-                InitiallyZero(false),
-                Pinned(false),
-            )
-        };
-
-        let mut alloc_memid = os_memid();
-        // SAFETY: `alloc_memid` is uniquely writable; zero size rejects before
-        // consulting OS configuration or invoking a primitive allocation.
-        let alloc = unsafe { _mi_os_alloc(0, &mut alloc_memid) };
-        assert!(alloc.is_null());
-        assert_eq!(alloc_memid, MemId::None);
-
-        let mut zalloc_memid = os_memid();
-        // SAFETY: `zalloc_memid` is uniquely writable; zero size rejects before
-        // consulting OS configuration or invoking a primitive allocation.
-        let zalloc = unsafe { _mi_os_zalloc(0, &mut zalloc_memid) };
-        assert!(zalloc.is_null());
-        assert_eq!(zalloc_memid, MemId::None);
+    fn plain_allocators_return_none_for_zero_size() {
+        // SAFETY: zero size rejects before consulting OS configuration or
+        // invoking a primitive allocation.
+        assert!(unsafe { _mi_os_alloc(0) }.is_none());
+        assert!(unsafe { _mi_os_zalloc(0) }.is_none());
     }
 
     fn assert_range(range: OsPageRange, start: usize, size: usize) {
@@ -2235,10 +2134,10 @@ mod tests {
         for _ in 0..16 {
             let pages = rng.gen_range(2..=6usize);
             let total_size = pages * guard_size;
-            let mut memid = MemId::none();
             // SAFETY: allocates a private OS range owned exclusively by this test.
-            let base = unsafe { _mi_os_alloc(total_size, &mut memid) };
-            assert!(!base.is_null());
+            let alloc = unsafe { _mi_os_alloc(total_size) }.expect("OS allocation");
+            let base = alloc.as_ptr();
+            let memid = alloc.memid;
 
             let guard_addr: *mut c_void =
                 unsafe { base.cast::<u8>().add(total_size - guard_size).cast() };
@@ -2268,7 +2167,7 @@ mod tests {
             assert!(is_readable(byte_before_guard));
 
             // Recommit restores read/write access before `_mi_os_free`.
-            assert!(unsafe { _mi_os_commit(guard_addr, guard_size) }.success());
+            assert!(unsafe { _mi_os_commit(guard_addr, guard_size) }.is_ok());
             unsafe {
                 guard_addr.cast::<u8>().write_bytes(0xCD, guard_size);
                 assert_eq!(*guard_addr.cast::<u8>().add(guard_size - 1), 0xCD);

@@ -6,14 +6,14 @@ mod lists;
 
 use core::{mem::size_of, ptr};
 
-use crate::allocator::arena::_mi_arenas_collect;
+use crate::allocator::arena::{PurgeMode, VisitScope, _mi_arenas_collect};
 use crate::allocator::options::_mi_error_message_fmt;
 use crate::allocator::page::{
     _mi_page_abandon_internal, _mi_page_free_active_internal, _mi_page_free_collect,
     _mi_page_free_full_internal, _mi_theap_collect_retired, mi_page_theap,
 };
 use crate::core_types::{
-    Bin, Errno, HeapPtr,
+    Bin, DiagnosticError, HeapPtr,
     PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr, ThreadHeapState, TldPtr};
 use crate::core_types::MemId;
 use crate::allocator::arena::_mi_arenas_free;
@@ -163,7 +163,7 @@ unsafe fn mi_theap_visit_pages_typed(
             crate::internal::mi_assert_internal!(
                 unsafe { mi_page_theap(current_ptr) } == theap_ptr
             );
-            if crate::internal::MI_DEBUG > 1 {
+            if crate::internal::MI_DEBUG {
                 count += 1;
             }
             if !visitor(theap, queue, current) {
@@ -174,7 +174,7 @@ unsafe fn mi_theap_visit_pages_typed(
     }
 
     crate::internal::mi_assert_internal!(
-        !include_full || crate::internal::MI_DEBUG <= 1 || count == total
+        !include_full || !crate::internal::MI_DEBUG || count == total
     );
     true
 }
@@ -237,7 +237,7 @@ unsafe fn mi_theap_page_collect_typed(
         let release = force || {
             // SAFETY: the page remains live and exclusively locally owned,
             // so its initialized retirement countdown is stable here.
-            unsafe { crate::allocator::page::mi_page_retire_expire(page).is_zero() }
+            unsafe { crate::allocator::page::mi_page_retire_expire(page).is_none() }
         };
         if release {
             // SAFETY: the live locally owned page retains its initialized stable full flag until
@@ -357,12 +357,18 @@ unsafe fn mi_theap_collect_ex_typed(theap: ThreadHeapLocal, collect: mi_collect_
     // SAFETY: page traversal has returned and its callbacks preserve the live
     // heap/TLD, arena registry, and stats. Preserve the original post-traversal
     // TLD read, then arena collection followed by destructive stats merge.
+    let purge_mode = if collect == mi_collect_t::MI_FORCE {
+        PurgeMode::Force
+    } else {
+        PurgeMode::Scheduled
+    };
+    let visit_scope = if force {
+        VisitScope::All
+    } else {
+        VisitScope::Partial
+    };
     unsafe {
-        _mi_arenas_collect(
-            collect == mi_collect_t::MI_FORCE,
-            collect as i32 >= mi_collect_t::MI_FORCE as i32,
-            (*theap_raw).tld,
-        );
+        _mi_arenas_collect(purge_mode, visit_scope, (*theap_raw).tld);
         mi_theap_merge_stats_typed(theap_ptr);
     }
 }
@@ -575,26 +581,22 @@ pub(crate) unsafe extern "C" fn _mi_theap_create(
 /// thread heap; success returns the initialized heap linked into both owners.
 #[inline]
 unsafe fn _mi_theap_create_typed(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHeapPtr> {
-    let mut memid = MemId::none();
-    // SAFETY: the live metadata allocator and callbacks accept the writable
-    // MemId out-slot and return zeroed backing for the requested object.
-    let theap = unsafe {
-        _mi_meta_zalloc(size_of::<mi_theap_t>(), ptr::addr_of_mut!(memid)).cast::<mi_theap_t>()
-    };
-
-    if theap.is_null() {
+    // SAFETY: the live metadata allocator and callbacks return zeroed backing
+    // for the requested object together with its ownership MemId.
+    let Some(alloc) = (unsafe { _mi_meta_zalloc(size_of::<mi_theap_t>()) }) else {
         _mi_error_message_fmt(
-            Errno::ENOMEM,
+            DiagnosticError::OutOfMemory,
             format_args!("unable to allocate theap meta-data\n"),
         );
         return None;
-    }
+    };
+    let theap = alloc.ptr.as_ptr().cast::<mi_theap_t>();
 
     // SAFETY: successful allocation returned live aligned writable backing and
     // matching MemId. Publish the MemId before consuming the uninitialized
     // storage through the complete initialization/list transaction.
     unsafe {
-        (*theap).memid = memid;
+        (*theap).memid = alloc.memid;
         let theap = ThreadHeapPtr::new_unchecked(theap);
         _mi_theap_init_typed(theap, heap, tld);
         Some(theap)
@@ -714,37 +716,43 @@ pub(crate) unsafe fn mi_theap_decref_inline(theap: ThreadHeapPtr) {
     unsafe { mi_theap_free_mem_typed(theap, memid, size) };
 }
 
+/// Which thread-heap list lock the caller already holds when detaching a
+/// [`mi_theap_t`] via [`_mi_theap_free`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DetachLockPolicy {
+    /// Caller holds `heap.theaps_lock`; callee must try-acquire `tld.theaps_lock`.
+    HeapLocked,
+    /// Caller holds `tld.theaps_lock`; callee must try-acquire `heap.theaps_lock`.
+    TldLocked,
+}
+
 /// # Safety
 ///
 /// `theap` must point to live allocator-owned thread-heap metadata whose heap
 /// field may be atomically detached by this call. For an initialized heap, its
 /// associated heap, TLD, list links, source and destination stats, refcount,
 /// MemId, and backing must remain live through the terminal decref. The caller
-/// must own the teardown/unlink epoch: no concurrent heap-field detach, list
-/// relink, stats reset, TLD clear, or non-refcounted metadata access may occur.
-/// If an acquire flag is `true`, this call acquires/releases that list lock; if
-/// it is `false`, the caller must already hold the matching heap or TLD lock.
+/// must own the teardown/unlink epoch and hold the lock named by `caller_lock`.
 /// Existing references may finish only through the refcount protocol. Release,
 /// arena, tracking, and diagnostic callbacks and opaque arguments must remain
 /// valid for synchronous invocation, exclude incompatible reentry, and must not
 /// unwind. `true` means this call detached and unlinked the heap; `false` means
-/// it was uninitialized, deleted, already detached, or that a list lock this
-/// call must take was contended, in which case the caller retries after
-/// releasing its own lock.
+/// it was uninitialized, deleted, already detached, or that the opposite list
+/// lock was contended, in which case the caller retries after releasing its own
+/// lock.
 #[inline(never)]
-pub(crate) unsafe extern "C" fn _mi_theap_free(
+pub(crate) unsafe fn _mi_theap_free(
     theap: *mut mi_theap_t,
-    acquire_heap_theaps_lock: bool,
-    acquire_tld_theaps_lock: bool,
+    caller_lock: DetachLockPolicy,
 ) -> bool {
     crate::internal::mi_assert!(!theap.is_null());
     let Some(theap) = ThreadHeapPtr::new(theap) else {
         return true;
     };
     // SAFETY: the raw boundary contract keeps all lifecycle metadata and locks
-    // live, grants the exclusive detach/unlink epoch, defines each lock flag's
-    // polarity, and retains backing validity through terminal decref.
-    unsafe { _mi_theap_free_typed(theap, acquire_heap_theaps_lock, acquire_tld_theaps_lock) }
+    // live, grants the exclusive detach/unlink epoch, specifies which lock the
+    // caller holds, and retains backing validity through terminal decref.
+    unsafe { _mi_theap_free_typed(theap, caller_lock) }
 }
 
 /// Detach active pages still queued on `theap` during `mi_heap_destroy`
@@ -811,11 +819,7 @@ unsafe fn mi_theap_detach_pages_for_heap_teardown(theap_ptr: ThreadHeapPtr, heap
 /// remain valid for synchronous invocation, exclude incompatible reentry, and
 /// must not unwind. After terminal decref no field of `theap` may be accessed.
 #[inline]
-unsafe fn _mi_theap_free_typed(
-    theap: ThreadHeapPtr,
-    acquire_heap_theaps_lock: bool,
-    acquire_tld_theaps_lock: bool,
-) -> bool {
+unsafe fn _mi_theap_free_typed(theap: ThreadHeapPtr, caller_lock: DetachLockPolicy) -> bool {
     // SAFETY: the caller keeps metadata live for state classification and owns
     // the lifecycle epoch against concurrent detach or state mutation.
     let theap_ptr = unsafe {
@@ -826,38 +830,35 @@ unsafe fn _mi_theap_free_typed(
     };
     let theap = theap_ptr.as_ptr();
 
-    // Acquire any unheld list lock with try-acquire BEFORE claiming `theap->heap`
+    // Acquire the opposite list lock with try-acquire BEFORE claiming `theap->heap`
     // so `theaps_done` (`tld -> heap`) and `mi_heap_free_theaps_in` (`heap -> tld`)
     // cannot AB-BA deadlock: on contention, return `false` so the caller's retry
-    // loop releases its lock, yields, and retries. Scope the RAII guards so both
-    // locks drop in LIFO order (TLD, then heap) before terminal decref.
+    // loop releases its lock, yields, and retries. Scope the RAII guards so locks
+    // drop before terminal decref.
     {
-        let _heap_lock = if acquire_heap_theaps_lock {
-            // SAFETY: caller holds `tld->theaps_lock` (or exclusive ownership), keeping
-            // any non-null owning heap live until unlinking completes.
-            let Some(heap_ptr) = (unsafe { theap_ptr.heap() }) else {
-                return false;
-            };
-            let Some(guard) = (unsafe { heap_ptr.thread_heaps_lock() }).try_lock() else {
-                return false;
-            };
-            Some(guard)
-        } else {
-            None
-        };
-
-        let (tld_locked, _tld_lock) = if acquire_tld_theaps_lock {
-            // SAFETY: caller holds `heap->theaps_lock` (or exclusive ownership), keeping
-            // any non-null TLD live until unlinking completes.
-            let Some(tld_ptr) = (unsafe { theap_ptr.tld() }) else {
-                return false;
-            };
-            let Some(guard) = (unsafe { tld_ptr.thread_heaps_lock() }).try_lock() else {
-                return false;
-            };
-            (Some(tld_ptr), Some(guard))
-        } else {
-            (None, None)
+        let (_heap_lock, tld_locked, _tld_lock) = match caller_lock {
+            DetachLockPolicy::TldLocked => {
+                // SAFETY: caller holds `tld->theaps_lock`, keeping any non-null
+                // owning heap live until unlinking completes.
+                let Some(heap_ptr) = (unsafe { theap_ptr.heap() }) else {
+                    return false;
+                };
+                let Some(guard) = (unsafe { heap_ptr.thread_heaps_lock() }).try_lock() else {
+                    return false;
+                };
+                (Some(guard), None, None)
+            }
+            DetachLockPolicy::HeapLocked => {
+                // SAFETY: caller holds `heap->theaps_lock`, keeping any non-null
+                // TLD live until unlinking completes.
+                let Some(tld_ptr) = (unsafe { theap_ptr.tld() }) else {
+                    return false;
+                };
+                let Some(guard) = (unsafe { tld_ptr.thread_heaps_lock() }).try_lock() else {
+                    return false;
+                };
+                (None, Some(tld_ptr), Some(guard))
+            }
         };
 
         // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are held here,

@@ -9,13 +9,11 @@ use crate::allocator::alloc::GuardedSampler;
 use crate::allocator::arena::meta;
 use crate::allocator::heap::SubprocPtr;
 use crate::allocator::options::{self, error_message};
-use crate::allocator::os;
 use crate::allocator::page::PROCESS_MULTI_THREADED;
 use crate::allocator::scalar::DiagnosticError;
 use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr, Tld, TldPtr, create_theap};
 use crate::allocator::thread_local;
 use crate::internal::alloc_debug_assert;
-use crate::internal::atomic::AllocLock;
 
 use super::{
     MAIN_THREAD_ID, THEAP_MAIN, TLD_MAIN, default_theap, empty_theap, heap_main, heap_main_stats,
@@ -153,9 +151,7 @@ pub(super) fn tld_main_init() {
     // SAFETY: called strictly once inside `HEAP_MAIN_INIT` before any reader
     // observes `MAIN_THREAD_ID != 0`.
     let tid = crate::pal::thread_id().get();
-    unsafe {
-        (*TLD_MAIN.as_ptr()).thread_id = tid;
-    }
+    unsafe { TldPtr::new_unchecked(TLD_MAIN.as_ptr()).set_thread_id(tid) };
     MAIN_THREAD_ID.store(tid, Ordering::Release);
 }
 
@@ -188,16 +184,7 @@ fn tld_alloc_non_main() -> Option<TldPtr> {
             .fetch_add(1, Ordering::Relaxed);
         ptr::write(
             tld,
-            Tld {
-                thread_id: crate::pal::thread_id().get(),
-                thread_seq,
-                numa_node: os::current_numa_node(),
-                subproc: main_subproc.as_ptr(),
-                theaps: ptr::null_mut(),
-                theaps_lock: AllocLock::new(),
-                is_in_threadpool: crate::pal::thread_is_in_threadpool(),
-                memid: alloc.memid,
-            },
+            Tld::new_for_thread(thread_seq, main_subproc, alloc.memid),
         );
         PROCESS_MULTI_THREADED.store(true, Ordering::Relaxed);
         Some(TldPtr::new_unchecked(tld))

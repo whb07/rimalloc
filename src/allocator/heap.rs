@@ -31,16 +31,16 @@ use crate::internal::{DEBUG_MODE, GUARDED_MODE, alloc_debug_assert};
 /// `AllocLock` fields onto a single cache line on Unix.
 #[repr(C)]
 pub struct Subproc {
-    pub arena_count: AtomicUsize,
-    pub arenas: [AtomicPtr<Arena>; MAX_ARENAS],
-    pub arena_reserve_lock: AllocLock,
-    pub(crate) purge_expire: AtomicPurgeExpire,
-    pub heaps: *mut HeapMeta,
-    pub heaps_lock: AllocLock,
-    pub thread_total_count: AtomicUsize,
-    pub heap_count: AtomicUsize,
-    pub heap_total_count: AtomicUsize,
-    pub stats: AtomicStats,
+    arena_count: AtomicUsize,
+    arenas: [AtomicPtr<Arena>; MAX_ARENAS],
+    arena_reserve_lock: AllocLock,
+    purge_expire: AtomicPurgeExpire,
+    heaps: Option<NonNull<HeapMeta>>,
+    heaps_lock: AllocLock,
+    thread_total_count: AtomicUsize,
+    heap_count: AtomicUsize,
+    heap_total_count: AtomicUsize,
+    stats: AtomicStats,
 }
 
 /// Per-heap metadata shared across threads. `#[repr(C)]` keeps each lock on the
@@ -48,27 +48,68 @@ pub struct Subproc {
 /// cache lines, and keeps hot `abandoned_count[1]` off read-mostly cache line 0.
 #[repr(C)]
 pub struct HeapMeta {
-    pub subproc: *mut Subproc,
-    pub heap_seq: usize,
-    pub next: *mut HeapMeta,
-    pub prev: *mut HeapMeta,
-    pub(crate) theap: Option<ThreadLocalKey>,
-    pub theaps: *mut ThreadHeap,
-    pub theaps_lock: AllocLock,
-    pub abandoned_count: [AtomicUsize; BIN_COUNT],
-    pub os_abandoned_pages: *mut Page,
-    pub os_abandoned_pages_lock: AllocLock,
-    pub arena_pages: [AtomicPtr<ArenaPages>; MAX_ARENAS],
-    pub arena_pages_lock: AllocLock,
-    pub stats: AtomicStats,
+    subproc: Option<NonNull<Subproc>>,
+    heap_seq: usize,
+    next: Option<NonNull<HeapMeta>>,
+    prev: Option<NonNull<HeapMeta>>,
+    theap: Option<ThreadLocalKey>,
+    theaps: Option<NonNull<ThreadHeap>>,
+    theaps_lock: AllocLock,
+    abandoned_count: [AtomicUsize; BIN_COUNT],
+    os_abandoned_pages: Option<NonNull<Page>>,
+    os_abandoned_pages_lock: AllocLock,
+    arena_pages: [AtomicPtr<ArenaPages>; MAX_ARENAS],
+    arena_pages_lock: AllocLock,
+    stats: AtomicStats,
+}
+
+impl Subproc {
+    /// The process-main subprocess before initialization: no arenas or heaps.
+    pub(crate) const fn new_main() -> Self {
+        Self {
+            arena_count: AtomicUsize::new(0),
+            arenas: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
+            arena_reserve_lock: AllocLock::new(),
+            purge_expire: AtomicPurgeExpire::unscheduled(),
+            heaps: None,
+            heaps_lock: AllocLock::new(),
+            thread_total_count: AtomicUsize::new(1),
+            heap_count: AtomicUsize::new(0),
+            heap_total_count: AtomicUsize::new(0),
+            stats: AtomicStats::new(),
+        }
+    }
+}
+
+impl HeapMeta {
+    /// The process-main heap before initialization links it to its subprocess
+    /// and main thread heap.
+    pub(crate) const fn new_main() -> Self {
+        Self {
+            subproc: None,
+            heap_seq: 0,
+            next: None,
+            prev: None,
+            theap: None,
+            theaps: None,
+            theaps_lock: AllocLock::new(),
+            abandoned_count: [const { AtomicUsize::new(0) }; BIN_COUNT],
+            os_abandoned_pages: None,
+            os_abandoned_pages_lock: AllocLock::new(),
+            arena_pages: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
+            arena_pages_lock: AllocLock::new(),
+            stats: AtomicStats::new(),
+        }
+    }
 }
 
 define_ptr_wrapper!(
     SubprocPtr,
     Subproc,
     "Non-null raw subproc metadata",
-    new,
-    new_unchecked
+    new_unchecked,
+    from_non_null,
+    as_non_null
 );
 
 impl SubprocPtr {
@@ -159,14 +200,19 @@ impl SubprocPtr {
     #[cfg(rimalloc_os_process)]
     #[inline(always)]
     pub(crate) unsafe fn heaps(self) -> Option<HeapPtr> {
-        HeapPtr::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).heaps)) })
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).heaps)) }.map(HeapPtr::from_non_null)
     }
 
     /// # Safety
     /// The subproc pointer must refer to writable subproc metadata.
     #[inline(always)]
-    pub(crate) unsafe fn set_heaps_head(self, head: *mut HeapMeta) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).heaps), head) };
+    pub(crate) unsafe fn set_heaps_head(self, head: HeapPtr) {
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*self.as_ptr()).heaps),
+                Some(head.as_non_null()),
+            )
+        };
     }
 
     /// # Safety
@@ -198,7 +244,7 @@ impl HeapPtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the initialized heap live and its `subproc`
         // association stable and readable for this pointer-value copy.
-        SubprocPtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).subproc)) })
+        unsafe { ptr::read(ptr::addr_of!((*raw).subproc)) }.map(SubprocPtr::from_non_null)
     }
 
     /// # Safety
@@ -208,7 +254,7 @@ impl HeapPtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the initialized heap live and stabilizes its
         // thread-heap list head while this pointer value is copied.
-        ThreadHeapPtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).theaps)) })
+        unsafe { ptr::read(ptr::addr_of!((*raw).theaps)) }.map(ThreadHeapPtr::from_non_null)
     }
 
     /// # Safety
@@ -280,15 +326,36 @@ impl HeapPtr {
     /// # Safety
     /// The heap pointer must refer to writable heap metadata.
     #[inline(always)]
-    pub(crate) unsafe fn set_theaps_head(self, head: *mut ThreadHeap) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).theaps), head) };
+    pub(crate) unsafe fn set_theaps_head(self, head: ThreadHeapPtr) {
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*self.as_ptr()).theaps),
+                Some(head.as_non_null()),
+            )
+        };
+    }
+
+    /// The thread-heap list head, for the list helpers in `thread_heap`.
+    ///
+    /// # Safety
+    /// The heap pointer must refer to live heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn thread_heaps_head(
+        self,
+    ) -> *mut crate::internal::intrusive::Link<ThreadHeap> {
+        unsafe { ptr::addr_of_mut!((*self.as_ptr()).theaps) }
     }
 
     /// # Safety
     /// The heap pointer must refer to writable heap metadata.
     #[inline(always)]
-    pub(crate) unsafe fn set_subproc(self, subproc: *mut Subproc) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).subproc), subproc) };
+    pub(crate) unsafe fn set_subproc(self, subproc: SubprocPtr) {
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*self.as_ptr()).subproc),
+                Some(subproc.as_non_null()),
+            )
+        };
     }
 
     /// # Safety
@@ -376,12 +443,12 @@ mod subproc_heaps {
         type Node = HeapMeta;
 
         #[inline(always)]
-        unsafe fn prev_slot(node: NonNull<HeapMeta>) -> *mut *mut HeapMeta {
+        unsafe fn prev_slot(node: NonNull<HeapMeta>) -> *mut intrusive::Link<HeapMeta> {
             unsafe { ptr::addr_of_mut!((*node.as_ptr()).prev) }
         }
 
         #[inline(always)]
-        unsafe fn next_slot(node: NonNull<HeapMeta>) -> *mut *mut HeapMeta {
+        unsafe fn next_slot(node: NonNull<HeapMeta>) -> *mut intrusive::Link<HeapMeta> {
             unsafe { ptr::addr_of_mut!((*node.as_ptr()).next) }
         }
     }
@@ -446,13 +513,13 @@ mod os_abandoned {
         type Node = Page;
 
         #[inline(always)]
-        unsafe fn prev_slot(node: NonNull<Page>) -> *mut *mut Page {
-            unsafe { PagePtr::from_non_null(node).link_slots().prev.cast() }
+        unsafe fn prev_slot(node: NonNull<Page>) -> *mut intrusive::Link<Page> {
+            unsafe { PagePtr::from_non_null(node).link_slots().prev }
         }
 
         #[inline(always)]
-        unsafe fn next_slot(node: NonNull<Page>) -> *mut *mut Page {
-            unsafe { PagePtr::from_non_null(node).link_slots().next.cast() }
+        unsafe fn next_slot(node: NonNull<Page>) -> *mut intrusive::Link<Page> {
+            unsafe { PagePtr::from_non_null(node).link_slots().next }
         }
     }
 
@@ -497,7 +564,7 @@ mod os_abandoned {
         pub(super) unsafe fn os_abandoned_is_empty(self) -> bool {
             unsafe {
                 let _guard = self.os_abandoned_pages_lock().lock();
-                (*self.as_ptr()).os_abandoned_pages.is_null()
+                (*self.as_ptr()).os_abandoned_pages.is_none()
             }
         }
 
@@ -932,7 +999,7 @@ pub(crate) unsafe fn create() -> *mut HeapMeta {
     let subproc = unsafe {
         let subproc = heap_main_ptr.subproc().unwrap_unchecked();
         heap_ptr.set_theap_key(Some(theap_slot));
-        heap_ptr.set_subproc(subproc.as_ptr());
+        heap_ptr.set_subproc(subproc);
         (*heap).heap_seq = subproc
             .heap_total_count_cell()
             .fetch_add(1, Ordering::Relaxed);

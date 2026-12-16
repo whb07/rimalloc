@@ -168,7 +168,7 @@ fn free_validation_covers_guarded_pointer_lookup() {
 fn validated_free_of_a_guarded_allocation_marks_its_block_guarded() {
     std::thread::spawn(|| unsafe {
         crate::allocator::init::thread_init();
-        (*crate::allocator::init::default_theap().as_ptr()).guarded =
+        *crate::allocator::init::default_theap().guarded_ptr() =
             crate::allocator::alloc::GuardedSampler::from_clamped(1, 131_072, 1, 1);
         let p = crate::allocator::alloc::malloc(3000);
         assert!(!p.is_null());

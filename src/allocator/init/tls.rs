@@ -237,12 +237,9 @@ mod tests {
         // so `main_theap_safe`'s debug assertions pass without triggering
         // OS init (works on `hooks` and under Miri on every target).
         // SAFETY: `empty` is the static initialized sentinel.
-        let local_main = unsafe { ptr::read(empty.as_ptr()) };
-        local_main
-            .heap
-            .store(main_heap.as_ptr(), core::sync::atomic::Ordering::Relaxed);
-        let expected_main =
-            unsafe { ThreadHeapPtr::new_unchecked((&raw const local_main).cast_mut()) };
+        let mut local_main = unsafe { ptr::read(empty.as_ptr()) };
+        let expected_main = unsafe { ThreadHeapPtr::new_unchecked(&raw mut local_main) };
+        unsafe { expected_main.set_heap(Some(main_heap)) };
         // Simulate `INIT_AS_NULL = false`: `THEAP_CACHED` holds `empty_theap`
         // (non-null, with `.heap == null`) while `THEAP_MAIN` holds the thread's
         // main-heap entry.

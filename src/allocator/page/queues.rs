@@ -861,12 +861,11 @@ impl ThreadHeapPtr {
     /// that heap's page queues.
     #[inline]
     unsafe fn contains_queue(self, pq: PageQueuePtr) -> bool {
-        let theap = self.as_ptr();
         unsafe {
-            let start = ptr::addr_of!((*theap).pages[0]).addr();
-            let end = ptr::addr_of!((*theap).pages[BIN_FULL]).addr();
+            let start = self.page_queues_base();
+            let end = start.add(BIN_FULL).addr();
             let queue = pq.as_ptr().addr();
-            queue >= start && queue <= end
+            queue >= start.addr() && queue <= end
         }
     }
 
@@ -874,11 +873,7 @@ impl ThreadHeapPtr {
     /// `queue` must point into `self`'s page queue table.
     #[inline]
     pub(super) unsafe fn queue_index(self, queue: PageQueuePtr) -> usize {
-        unsafe {
-            queue
-                .as_ptr()
-                .offset_from(ptr::addr_of!((*self.as_ptr()).pages[0])) as usize
-        }
+        unsafe { queue.as_ptr().offset_from(self.page_queues_base()) as usize }
     }
 
     /// # Safety
@@ -961,8 +956,9 @@ mod tests {
     use core::ptr::NonNull;
 
     use super::*;
-    use crate::allocator::init::{empty_page, page_queues_empty, small_pages_empty};
+    use crate::allocator::init::empty_page;
     use crate::allocator::page::{Page, PageFlags, PageOwnerId, PageThreadId, ThreadId};
+    use crate::allocator::scalar::Bin;
     use crate::allocator::thread_heap::ThreadHeap;
 
     #[test]
@@ -976,18 +972,18 @@ mod tests {
         // pages, and every exclusively mutated field remain live throughout each removal.
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = page_queues_empty();
-            (*theap).pages_free_direct = small_pages_empty();
-            (*theap).page_count = 5;
+            ThreadHeapPtr::new_unchecked(theap).init_queues_for_test();
+            ThreadHeapPtr::new_unchecked(theap).set_page_count(5);
 
             let block_size = BlockSize::new_unchecked(64);
             let thread_id = ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let normal = PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
-                (*theap).pages[bin_from_block_size(block_size).as_usize()]
+            let normal = ThreadHeapPtr::new_unchecked(theap).page_queue(Bin::new_unchecked(
+                (bin_from_block_size(block_size).as_usize()) as u16,
             ));
-            let full = PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[BIN_FULL]));
+            let full = ThreadHeapPtr::new_unchecked(theap)
+                .page_queue(Bin::new_unchecked((BIN_FULL) as u16));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = NonNull::new(theap);
@@ -1029,7 +1025,7 @@ mod tests {
             assert_eq!(middle.queue_next(), None);
             assert!(!middle.is_in_full());
             assert_eq!(owner.ptr().direct_page(direct_idx), first);
-            assert_eq!((*theap).page_count, 4);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 4);
 
             normal.remove(first);
             assert_eq!(normal.first(), Some(remaining));
@@ -1042,7 +1038,7 @@ mod tests {
             assert_eq!(tail.queue_prev(), Some(remaining));
             assert_eq!(tail.queue_next(), None);
             assert_eq!(owner.ptr().direct_page(direct_idx), remaining);
-            assert_eq!((*theap).page_count, 3);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 3);
 
             normal.remove(tail);
             assert_eq!(normal.first(), Some(remaining));
@@ -1053,7 +1049,7 @@ mod tests {
             assert_eq!(tail.queue_prev(), None);
             assert_eq!(tail.queue_next(), None);
             assert_eq!(owner.ptr().direct_page(direct_idx), remaining);
-            assert_eq!((*theap).page_count, 2);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 2);
 
             normal.remove(remaining);
             assert_eq!(normal.first(), None);
@@ -1062,7 +1058,7 @@ mod tests {
             assert_eq!(remaining.queue_prev(), None);
             assert_eq!(remaining.queue_next(), None);
             assert_eq!(owner.ptr().direct_page(direct_idx), empty_page());
-            assert_eq!((*theap).page_count, 1);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 1);
 
             full_page.set_in_full(true);
             full_page.set_queue_prev(None);
@@ -1078,7 +1074,7 @@ mod tests {
             assert_eq!(full_page.queue_prev(), None);
             assert_eq!(full_page.queue_next(), None);
             assert!(!full_page.is_in_full());
-            assert_eq!((*theap).page_count, 0);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 0);
         }
     }
 
@@ -1093,19 +1089,18 @@ mod tests {
         // exclusively owned metadata remain live through the empty and nonempty front/tail cases.
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = page_queues_empty();
-            (*theap).pages_free_direct = small_pages_empty();
+            ThreadHeapPtr::new_unchecked(theap).init_queues_for_test();
 
             let front_size = BlockSize::new_unchecked(64);
             let tail_size = BlockSize::new_unchecked(128);
             let thread_id = ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let front = PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
-                (*theap).pages[bin_from_block_size(front_size).as_usize()]
+            let front = ThreadHeapPtr::new_unchecked(theap).page_queue(Bin::new_unchecked(
+                (bin_from_block_size(front_size).as_usize()) as u16,
             ));
-            let tail = PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
-                (*theap).pages[bin_from_block_size(tail_size).as_usize()]
+            let tail = ThreadHeapPtr::new_unchecked(theap).page_queue(Bin::new_unchecked(
+                (bin_from_block_size(tail_size).as_usize()) as u16,
             ));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
@@ -1139,7 +1134,7 @@ mod tests {
                     .direct_page(direct_bin_from_size(front_size.get())),
                 front_first
             );
-            assert_eq!((*theap).page_count, 1);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 1);
 
             let _ = owner.push_page(front_queue, ActivePage::new_unchecked(front_second));
             assert_eq!(front.first(), Some(front_second));
@@ -1156,7 +1151,7 @@ mod tests {
                     .direct_page(direct_bin_from_size(front_size.get())),
                 front_second
             );
-            assert_eq!((*theap).page_count, 2);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 2);
 
             let _ = owner.push_page_back(tail_queue, ActivePage::new_unchecked(tail_first));
             assert_eq!(tail.first(), Some(tail_first));
@@ -1171,7 +1166,7 @@ mod tests {
                     .direct_page(direct_bin_from_size(tail_size.get())),
                 tail_first
             );
-            assert_eq!((*theap).page_count, 3);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 3);
 
             let _ = owner.push_page_back(tail_queue, ActivePage::new_unchecked(tail_second));
             assert_eq!(tail.first(), Some(tail_first));
@@ -1188,7 +1183,7 @@ mod tests {
                     .direct_page(direct_bin_from_size(tail_size.get())),
                 tail_first
             );
-            assert_eq!((*theap).page_count, 4);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 4);
         }
     }
 
@@ -1203,18 +1198,18 @@ mod tests {
         // exclusively owned and live through both transfers.
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = page_queues_empty();
-            (*theap).pages_free_direct = small_pages_empty();
-            (*theap).page_count = 3;
+            ThreadHeapPtr::new_unchecked(theap).init_queues_for_test();
+            ThreadHeapPtr::new_unchecked(theap).set_page_count(3);
 
             let block_size = BlockSize::new_unchecked(64);
             let thread_id = ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let normal = PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
-                (*theap).pages[bin_from_block_size(block_size).as_usize()]
+            let normal = ThreadHeapPtr::new_unchecked(theap).page_queue(Bin::new_unchecked(
+                (bin_from_block_size(block_size).as_usize()) as u16,
             ));
-            let full = PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[BIN_FULL]));
+            let full = ThreadHeapPtr::new_unchecked(theap)
+                .page_queue(Bin::new_unchecked((BIN_FULL) as u16));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = NonNull::new(theap);
@@ -1255,7 +1250,7 @@ mod tests {
             assert_eq!(middle.queue_next(), None);
             assert!(!middle.is_in_full());
             assert_eq!(owner.ptr().direct_page(direct_idx), first);
-            assert_eq!((*theap).page_count, 3);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 3);
 
             middle.set_in_full(true);
             normal.enqueue_from(full, middle);
@@ -1274,7 +1269,7 @@ mod tests {
             assert_eq!(middle.queue_next(), None);
             assert!(middle.is_in_full());
             assert_eq!(owner.ptr().direct_page(direct_idx), first);
-            assert_eq!((*theap).page_count, 3);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 3);
             middle.set_in_full(false);
         }
     }
@@ -1286,17 +1281,16 @@ mod tests {
 
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = page_queues_empty();
-            (*theap).pages_free_direct = small_pages_empty();
-            (*theap).page_count = 3;
+            ThreadHeapPtr::new_unchecked(theap).init_queues_for_test();
+            ThreadHeapPtr::new_unchecked(theap).set_page_count(3);
 
             let block_size = BlockSize::new_unchecked(64);
             let thread_id = ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
             let bin = bin_from_block_size(block_size);
-            let queue =
-                PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[bin.as_usize()]));
+            let queue = ThreadHeapPtr::new_unchecked(theap)
+                .page_queue(Bin::new_unchecked((bin.as_usize()) as u16));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = NonNull::new(theap);
@@ -1334,7 +1328,7 @@ mod tests {
             assert_eq!(last.queue_prev(), Some(first));
             assert_eq!(last.queue_next(), None);
             assert_eq!(queue.count(), 3);
-            assert_eq!((*theap).page_count, 3);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 3);
             assert_eq!(first.thread_id_cell().load().raw(), thread_id);
             assert_eq!(middle.thread_id_cell().load().raw(), thread_id);
             assert_eq!(last.thread_id_cell().load().raw(), thread_id);
@@ -1354,7 +1348,7 @@ mod tests {
             assert_eq!(first.queue_prev(), Some(middle));
             assert_eq!(first.queue_next(), None);
             assert_eq!(queue.count(), 3);
-            assert_eq!((*theap).page_count, 3);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 3);
             assert_eq!(first.thread_id_cell().load().raw(), thread_id);
             assert_eq!(middle.thread_id_cell().load().raw(), thread_id);
             assert_eq!(last.thread_id_cell().load().raw(), thread_id);
@@ -1374,7 +1368,7 @@ mod tests {
             assert_eq!(first.queue_prev(), Some(middle));
             assert_eq!(first.queue_next(), None);
             assert_eq!(queue.count(), 3);
-            assert_eq!((*theap).page_count, 3);
+            assert_eq!(ThreadHeapPtr::new_unchecked(theap).page_count(), 3);
             assert_eq!(first.thread_id_cell().load().raw(), thread_id);
             assert_eq!(middle.thread_id_cell().load().raw(), thread_id);
             assert_eq!(last.thread_id_cell().load().raw(), thread_id);
@@ -1510,7 +1504,9 @@ mod tests {
         unsafe {
             let page_raw = page.as_mut_ptr();
             let theap_raw = theap.as_mut_ptr();
-            let queue_raw = ptr::addr_of_mut!((*theap_raw).pages[BIN_FULL]);
+            let queue_raw = ThreadHeapPtr::new_unchecked(theap_raw)
+                .page_queue(Bin::new_unchecked(BIN_FULL as u16))
+                .as_ptr();
             let page_ptr = PagePtr::new_unchecked(page_raw);
             (*page_raw).theap = NonNull::new(theap_raw);
             page_ptr

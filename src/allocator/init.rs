@@ -3,26 +3,22 @@
 mod subproc;
 mod thread;
 mod tls;
-use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-#[cfg(feature = "guarded")]
-use crate::allocator::alloc::GuardedSampler;
-use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE, MAX_ARENAS, PAGES_DIRECT};
-use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
-use crate::allocator::memid::MemId;
+use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE};
+use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc, SubprocPtr};
 use crate::allocator::options::{self, OptionId, warning_message};
 use crate::allocator::os;
 use crate::allocator::page::{Page, PagePtr, PageQueue, PageQueueKind, bins::bin_block_size_const};
 use crate::allocator::page_map;
-use crate::allocator::scalar::{AtomicPurgeExpire, NumaNode, PageFullRetain};
+use crate::allocator::scalar::PageFullRetain;
 #[cfg(rimalloc_os_process)]
 use crate::allocator::stats;
-use crate::allocator::stats::{AtomicStats, LocalStats};
-use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr, Tld};
+use crate::allocator::thread_heap::{StaticThreadHeap, ThreadHeap, ThreadHeapPtr, Tld};
 #[cfg(rimalloc_os_process)]
 use crate::allocator::thread_local;
-use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
+use crate::internal::atomic::{ReentrantOnce, SyncCell, SyncSentinel};
 use crate::internal::random::RandomCtx;
 pub(crate) use subproc::{
     current_ptr as current_subproc, heap_main, heap_main_stats, subproc_stats, visit_heaps,
@@ -43,41 +39,26 @@ static MAIN_THREAD_ID: AtomicUsize = AtomicUsize::new(0);
 static PROCESS_DONE: AtomicBool = AtomicBool::new(false);
 static OS_PRELOADING: AtomicBool = AtomicBool::new(true);
 crate::pal::elf_hidden_static! {
-    static SUBPROC_MAIN: SyncCell<Subproc> = SyncCell::new(Subproc {
-        arena_count: AtomicUsize::new(0),
-        arenas: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
-        arena_reserve_lock: AllocLock::new(),
-        purge_expire: AtomicPurgeExpire::unscheduled(),
-        heaps: ptr::null_mut(),
-        heaps_lock: AllocLock::new(),
-        thread_total_count: AtomicUsize::new(1),
-        heap_count: AtomicUsize::new(0),
-        heap_total_count: AtomicUsize::new(0),
-        stats: AtomicStats::new(),
-    });
+    static SUBPROC_MAIN: SyncCell<Subproc> = SyncCell::new(Subproc::new_main());
 }
 
-static TLD_EMPTY: SyncSentinel<Tld> = SyncSentinel::new(Tld {
-    thread_id: 0,
-    thread_seq: 0,
-    numa_node: NumaNode::Node(0),
-    subproc: ptr::addr_of!(SUBPROC_MAIN).cast::<Subproc>().cast_mut(),
-    theaps: ptr::null_mut(),
-    theaps_lock: AllocLock::new(),
-    is_in_threadpool: false,
-    memid: MemId::static_mem(),
-});
+/// Addresses of the statics that point at each other.
+const fn static_addr<T>(cell: *mut T) -> NonNull<T> {
+    // SAFETY: the address of a static is never null.
+    unsafe { NonNull::new_unchecked(cell) }
+}
 
-static TLD_MAIN: SyncCell<Tld> = SyncCell::new(Tld {
-    thread_id: 0,
-    thread_seq: 0,
-    numa_node: NumaNode::Node(0),
-    subproc: ptr::addr_of!(SUBPROC_MAIN).cast::<Subproc>().cast_mut(),
-    theaps: ptr::addr_of!(THEAP_MAIN).cast::<ThreadHeap>().cast_mut(),
-    theaps_lock: AllocLock::new(),
-    is_in_threadpool: false,
-    memid: MemId::static_mem(),
-});
+static TLD_EMPTY: SyncSentinel<Tld> = SyncSentinel::new(Tld::new_static(
+    static_addr(ptr::addr_of!(SUBPROC_MAIN).cast::<Subproc>().cast_mut()),
+    None,
+));
+
+static TLD_MAIN: SyncCell<Tld> = SyncCell::new(Tld::new_static(
+    static_addr(ptr::addr_of!(SUBPROC_MAIN).cast::<Subproc>().cast_mut()),
+    Some(static_addr(
+        ptr::addr_of!(THEAP_MAIN).cast::<ThreadHeap>().cast_mut(),
+    )),
+));
 
 static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page::empty());
 
@@ -87,10 +68,6 @@ pub(crate) fn empty_page() -> PagePtr {
     // SAFETY: `PAGE_EMPTY` has static storage, a stable nonnull address, and the
     // initialized empty-page sentinel representation required by direct-cache slots.
     unsafe { PagePtr::new_unchecked(PAGE_EMPTY.as_ptr()) }
-}
-
-pub(crate) const fn small_pages_empty() -> [*mut Page; PAGES_DIRECT] {
-    [PAGE_EMPTY.as_ptr(); PAGES_DIRECT]
 }
 
 pub(crate) const fn page_queues_empty() -> [PageQueue; BIN_COUNT] {
@@ -111,72 +88,32 @@ pub(crate) const fn page_queues_empty() -> [PageQueue; BIN_COUNT] {
 }
 
 crate::pal::elf_hidden_static! {
-    pub(crate) static THEAP_EMPTY: SyncSentinel<ThreadHeap> = SyncSentinel::new(ThreadHeap {
-        tld: AtomicPtr::new(TLD_EMPTY.as_ptr()),
-        heap: AtomicPtr::new(ptr::null_mut()),
-        refcount: AtomicUsize::new(1),
-        random: RandomCtx::EMPTY,
-        page_count: 0,
-        page_retired_min: BIN_FULL,
-        page_retired_max: 0,
-        generic_count: 0,
-        generic_collect_count: 0,
-        tnext: ptr::null_mut(),
-        tprev: ptr::null_mut(),
-        hnext: ptr::null_mut(),
-        hprev: ptr::null_mut(),
-        page_full_retain: PageFullRetain::NONE,
-        allow_page_reclaim: false,
-        allow_page_abandon: true,
-        #[cfg(feature = "guarded")]
-        guarded: GuardedSampler::DISABLED,
-        pages_free_direct: small_pages_empty(),
-        pages: page_queues_empty(),
-        memid: MemId::static_mem(),
-        stats: LocalStats::new(),
-    });
+    pub(crate) static THEAP_EMPTY: SyncSentinel<ThreadHeap> = SyncSentinel::new(ThreadHeap::new_static(
+        StaticThreadHeap {
+            tld: static_addr(TLD_EMPTY.as_ptr()),
+            heap: None,
+            random: RandomCtx::EMPTY,
+            page_full_retain: PageFullRetain::NONE,
+            allow_page_reclaim: false,
+        },
+        static_addr(PAGE_EMPTY.as_ptr()),
+    ));
 }
 
-static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap {
-    tld: AtomicPtr::new(ptr::addr_of!(TLD_MAIN).cast::<Tld>().cast_mut()),
-    heap: AtomicPtr::new(ptr::addr_of!(HEAP_MAIN).cast::<HeapMeta>().cast_mut()),
-    refcount: AtomicUsize::new(1),
-    random: RandomCtx::MAIN_INIT,
-    page_count: 0,
-    page_retired_min: BIN_FULL,
-    page_retired_max: 0,
-    generic_count: 0,
-    generic_collect_count: 0,
-    tnext: ptr::null_mut(),
-    tprev: ptr::null_mut(),
-    hnext: ptr::null_mut(),
-    hprev: ptr::null_mut(),
-    page_full_retain: PageFullRetain::DEFAULT_MAIN,
-    allow_page_reclaim: true,
-    allow_page_abandon: true,
-    #[cfg(feature = "guarded")]
-    guarded: GuardedSampler::DISABLED,
-    pages_free_direct: small_pages_empty(),
-    pages: page_queues_empty(),
-    memid: MemId::static_mem(),
-    stats: LocalStats::new(),
-});
+static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap::new_static(
+    StaticThreadHeap {
+        tld: static_addr(ptr::addr_of!(TLD_MAIN).cast::<Tld>().cast_mut()),
+        heap: Some(static_addr(
+            ptr::addr_of!(HEAP_MAIN).cast::<HeapMeta>().cast_mut(),
+        )),
+        random: RandomCtx::MAIN_INIT,
+        page_full_retain: PageFullRetain::DEFAULT_MAIN,
+        allow_page_reclaim: true,
+    },
+    static_addr(PAGE_EMPTY.as_ptr()),
+));
 
-static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta {
-    subproc: ptr::null_mut(),
-    heap_seq: 0,
-    next: ptr::null_mut(),
-    prev: ptr::null_mut(),
-    theap: None,
-    theaps: ptr::null_mut(),
-    theaps_lock: AllocLock::new(),
-    abandoned_count: [const { AtomicUsize::new(0) }; BIN_COUNT],
-    os_abandoned_pages: ptr::null_mut(),
-    os_abandoned_pages_lock: AllocLock::new(),
-    arena_pages: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
-    arena_pages_lock: AllocLock::new(),
-    stats: AtomicStats::new(),
-});
+static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta::new_main());
 
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -208,12 +145,12 @@ fn init_main_heap() {
         // before any concurrent caller observes `HEAP_MAIN_INIT` as complete.
         unsafe {
             let heap = HeapPtr::new_unchecked(HEAP_MAIN.as_ptr());
-            heap.set_theaps_head(THEAP_MAIN.as_ptr());
+            heap.set_theaps_head(ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()));
             thread::theap_main_init();
             subproc::main_init();
             thread::tld_main_init();
 
-            heap.set_subproc(subproc::main_addr());
+            heap.set_subproc(SubprocPtr::new_unchecked(subproc::main_addr()));
         }
     });
 }
@@ -391,6 +328,7 @@ pub(crate) unsafe fn process_done() {
 
 #[cfg(test)]
 mod tests {
+    use crate::allocator::thread_heap::ThreadHeapPtr;
     #[cfg(all(target_os = "linux", not(rimalloc_pal = "hooks")))]
     #[test]
     fn process_init_initializes_large_page_config() {
@@ -475,10 +413,13 @@ mod tests {
         // SAFETY: process initialization has completed; these reads observe settled fields.
         unsafe {
             let theap = super::THEAP_MAIN.as_ptr();
-            assert!((*theap).memid.is_static());
-            assert!((*theap).random.is_initialized());
+            assert!(ThreadHeapPtr::new_unchecked(theap).memid().is_static());
+            assert!((*ThreadHeapPtr::new_unchecked(theap).random_ptr()).is_initialized());
             let retain = crate::allocator::options::thread_heap_policy().page_full_retain();
-            assert_eq!((*theap).page_full_retain, retain);
+            assert_eq!(
+                ThreadHeapPtr::new_unchecked(theap).page_full_retain(),
+                retain
+            );
         }
     }
 

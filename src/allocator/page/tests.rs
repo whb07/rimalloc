@@ -21,8 +21,8 @@ fn generic_allocations_keep_c_maintenance_cadence() {
         assert!(theap.is_initialized());
         let theap_raw = theap.as_ptr();
         let interval = crate::allocator::policy::CompatPolicy::generic_maintenance_interval().get();
-        let mut expected = (*theap_raw).generic_count;
-        let mut collect_count = (*theap_raw).generic_collect_count;
+        let mut expected = ThreadHeapPtr::new_unchecked(theap_raw).generic_count();
+        let mut collect_count = ThreadHeapPtr::new_unchecked(theap_raw).generic_collect_count();
         for i in 1..=2500usize {
             let size = [8192, 16384, 3000, 0, 4096, 1500, 65536][i % 7];
             let zero = i % 11 == 0;
@@ -57,11 +57,11 @@ fn generic_allocations_keep_c_maintenance_cadence() {
                 expected = 0;
             }
             assert_eq!(
-                (*theap_raw).generic_count,
+                ThreadHeapPtr::new_unchecked(theap_raw).generic_count(),
                 expected,
                 "generic count after allocation {i}"
             );
-            let now = (*theap_raw).generic_collect_count;
+            let now = ThreadHeapPtr::new_unchecked(theap_raw).generic_collect_count();
             assert_eq!(
                 now != collect_count,
                 wrapped,
@@ -73,11 +73,11 @@ fn generic_allocations_keep_c_maintenance_cadence() {
             crate::allocator::free::free(p);
         }
         let empty = crate::allocator::init::empty_theap();
-        let before = (*empty.as_ptr()).generic_count;
+        let before = empty.generic_count();
         let p = malloc_generic(Some(empty), 8192, false).expect("empty sentinel alloc");
         crate::allocator::free::free(p.as_c_void());
         assert_eq!(
-            (*empty.as_ptr()).generic_count,
+            empty.generic_count(),
             before,
             "the empty sentinel must not be counted"
         );
@@ -116,9 +116,7 @@ fn owner_frees_are_reused_first_and_calloc_still_zeroes() {
             #[cfg(feature = "guarded")]
             {
                 crate::allocator::init::thread_init();
-                (*crate::allocator::init::default_theap().as_ptr())
-                    .guarded
-                    .set_sample_rate(0);
+                (*crate::allocator::init::default_theap().guarded_ptr()).set_sample_rate(0);
             }
             let live: [*mut c_void; 8] =
                 core::array::from_fn(|_| crate::allocator::alloc::malloc(48));
@@ -173,7 +171,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
     // or teardown during each read-only validation/selection.
     unsafe {
         let theap_raw = theap.as_mut_ptr();
-        (*theap_raw).pages = crate::allocator::init::page_queues_empty();
+        ThreadHeapPtr::new_unchecked(theap_raw).init_queues_for_test();
         let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
             crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap_raw),
         );

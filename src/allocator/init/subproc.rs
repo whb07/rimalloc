@@ -29,7 +29,7 @@ pub(super) fn main_init() {
         unsafe {
             let main = SubprocPtr::new_unchecked(main_addr());
             options::init();
-            main.set_heaps_head(super::HEAP_MAIN.as_ptr());
+            main.set_heaps_head(HeapPtr::new_unchecked(super::HEAP_MAIN.as_ptr()));
             main.heap_total_count_cell().store(1, Ordering::Relaxed);
             main.heap_count_cell().store(1, Ordering::Relaxed);
             main.stats().heaps.increase(1);

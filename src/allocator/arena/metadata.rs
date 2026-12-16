@@ -146,9 +146,9 @@ impl MetadataCursor {
     #[inline]
     unsafe fn init_arena_pages(&mut self, dst: *mut ArenaPages, slice_count: SliceCount) {
         unsafe {
-            (*dst).pages = self.alloc_bitmap(slice_count);
+            (*dst).pages = NonNull::new(self.alloc_bitmap(slice_count));
             for slot in &mut (*dst).pages_abandoned {
-                *slot = self.alloc_bitmap(slice_count);
+                *slot = NonNull::new(self.alloc_bitmap(slice_count));
             }
         }
     }
@@ -306,7 +306,7 @@ impl SubprocPtr {
         // caller-owned and its index/subproc fields may be reset before rollback.
         unsafe {
             (*arena).index = 0;
-            (*arena).subproc = ptr::null_mut();
+            (*arena).subproc = None;
         }
         false
     }
@@ -410,7 +410,7 @@ impl SubprocPtr {
         // exclusively unpublished; initialize every arena-prefix field before any
         // registry release publication can expose it.
         unsafe {
-            (*arena).subproc = subproc_raw;
+            (*arena).subproc = NonNull::new(subproc_raw);
             (*arena).memid = memid;
             (*arena).slice_count = slice_count_usize;
             (*arena).info_slices = info_slices;
@@ -431,12 +431,12 @@ impl SubprocPtr {
         let base = unsafe { arena_ptr.start().as_ptr().add(bitmap_base) };
         let mut cursor = unsafe { MetadataCursor::new(base, info_bytes - bitmap_base) };
         unsafe {
-            (*arena).slices_free = cursor.alloc_bbitmap(slice_count);
-            (*arena).slices_committed = cursor.alloc_bitmap(slice_count);
-            (*arena).slices_dirty = cursor.alloc_bitmap(slice_count);
-            (*arena).slices_purge = cursor.alloc_bitmap(slice_count);
+            (*arena).slices_free = NonNull::new(cursor.alloc_bbitmap(slice_count));
+            (*arena).slices_committed = NonNull::new(cursor.alloc_bitmap(slice_count));
+            (*arena).slices_dirty = NonNull::new(cursor.alloc_bitmap(slice_count));
+            (*arena).slices_purge = NonNull::new(cursor.alloc_bitmap(slice_count));
             cursor.init_arena_pages(ptr::addr_of_mut!((*arena).pages_main), slice_count);
-            (*arena).pages_meta = cursor.alloc_array::<Page>(slice_count_usize);
+            (*arena).pages_meta = NonNull::new(cursor.alloc_array::<Page>(slice_count_usize));
         }
 
         // SAFETY: the initialized free bbitmap covers every slice; the validated

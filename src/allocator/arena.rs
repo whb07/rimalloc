@@ -1760,7 +1760,7 @@ mod claim_tests {
             let mut arena = MaybeUninit::<Arena>::zeroed();
             let arena_raw = arena.as_mut_ptr();
             ptr::addr_of_mut!((*arena_raw).slice_count).write(16);
-            ptr::addr_of_mut!((*arena_raw).slices_free).write(bitmap);
+            ptr::addr_of_mut!((*arena_raw).slices_free).write(NonNull::new(bitmap));
             let arena = ArenaPtr::new_unchecked(arena_raw);
 
             test(arena, bitmap);
@@ -1819,7 +1819,7 @@ mod claim_tests {
             Bitmap::init_in_place(bitmap, 16);
 
             let mut arena_pages = MaybeUninit::<ArenaPages>::zeroed();
-            ptr::addr_of_mut!((*arena_pages.as_mut_ptr()).pages).write(bitmap);
+            ptr::addr_of_mut!((*arena_pages.as_mut_ptr()).pages).write(NonNull::new(bitmap));
             let mut backing = MaybeUninit::<u8>::uninit();
             let mut page_meta = MaybeUninit::<Page>::zeroed();
             let page_meta_ptr = PagePtr::new_unchecked(page_meta.as_mut_ptr());
@@ -1855,7 +1855,7 @@ mod claim_tests {
         unsafe {
             Bitmap::init_in_place(bitmap, 16);
             let mut arena_pages = MaybeUninit::<ArenaPages>::zeroed();
-            ptr::addr_of_mut!((*arena_pages.as_mut_ptr()).pages).write(bitmap);
+            ptr::addr_of_mut!((*arena_pages.as_mut_ptr()).pages).write(NonNull::new(bitmap));
             let arena_pages_nn = NonNull::new_unchecked(arena_pages.as_mut_ptr());
             let mut backing = MaybeUninit::<u8>::uninit();
             let backing_nn = NonNull::new_unchecked(backing.as_mut_ptr());
@@ -1890,11 +1890,11 @@ mod claim_tests {
 
             let subproc_raw = subproc.as_mut_ptr();
             let arena_raw = arena.as_mut_ptr();
-            ptr::addr_of_mut!((*arena_raw).subproc).write(subproc_raw);
+            ptr::addr_of_mut!((*arena_raw).subproc).write(NonNull::new(subproc_raw));
             ptr::addr_of_mut!((*arena_raw).slice_count).write(16);
             ptr::addr_of_mut!((*arena_raw).info_slices).write(1);
-            ptr::addr_of_mut!((*arena_raw).slices_free).write(free_bm);
-            ptr::addr_of_mut!((*arena_raw).slices_committed).write(committed_bm);
+            ptr::addr_of_mut!((*arena_raw).slices_free).write(NonNull::new(free_bm));
+            ptr::addr_of_mut!((*arena_raw).slices_committed).write(NonNull::new(committed_bm));
             // Pinned arena skips OS purge scheduling while still releasing free bits.
             ptr::addr_of_mut!((*arena_raw).memid).write(MemId::os(
                 None,
@@ -1916,7 +1916,10 @@ mod claim_tests {
 
             // Simulate a 2.5-slice partial commit (`2 * 64 KiB + 4096`) already charged to stats.
             let partial = 2 * ARENA_SLICE_SIZE + 4096;
-            (*subproc_raw).stats.committed.increase(partial);
+            SubprocPtr::new_unchecked(subproc_raw)
+                .stats()
+                .committed
+                .increase(partial);
 
             let mut pending = PendingFreshPage::new(
                 NonNull::new_unchecked(backing.as_mut_ptr()),
@@ -1934,7 +1937,10 @@ mod claim_tests {
             assert!(BinnedBitmap::from_raw(free_bm).all_set(5, 4));
             // The sub-slice 4096-byte remainder must be deducted, leaving 2 full slices charged.
             assert_eq!(
-                (*subproc_raw).stats.committed.current(),
+                SubprocPtr::new_unchecked(subproc_raw)
+                    .stats()
+                    .committed
+                    .current(),
                 (2 * ARENA_SLICE_SIZE) as i64
             );
         }

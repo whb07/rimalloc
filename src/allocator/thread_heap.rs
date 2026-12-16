@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 use core::ops::ControlFlow;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 #[cfg(feature = "guarded")]
@@ -30,40 +30,127 @@ use crate::pal::memcpy_fast;
 /// Per-thread local data. `#[repr(C)]` keeps `theaps` and `theaps_lock` adjacent.
 #[repr(C)]
 pub struct Tld {
-    pub thread_id: usize,
-    pub thread_seq: usize,
-    pub(crate) numa_node: NumaNode,
-    pub subproc: *mut Subproc,
-    pub theaps: *mut ThreadHeap,
-    pub theaps_lock: AllocLock,
-    pub is_in_threadpool: bool,
-    pub memid: MemId,
+    thread_id: usize,
+    thread_seq: usize,
+    numa_node: NumaNode,
+    subproc: Option<NonNull<Subproc>>,
+    theaps: Option<NonNull<ThreadHeap>>,
+    theaps_lock: AllocLock,
+    is_in_threadpool: bool,
+    memid: MemId,
 }
 
 #[repr(C)]
 pub struct ThreadHeap {
-    pub tld: AtomicPtr<Tld>,
-    pub heap: AtomicPtr<HeapMeta>,
-    pub refcount: AtomicUsize,
-    pub random: RandomCtx,
-    pub page_count: usize,
-    pub page_retired_min: usize,
-    pub page_retired_max: usize,
-    pub generic_count: u64,
-    pub generic_collect_count: u64,
-    pub tnext: *mut ThreadHeap,
-    pub tprev: *mut ThreadHeap,
-    pub hnext: *mut ThreadHeap,
-    pub hprev: *mut ThreadHeap,
-    pub(crate) page_full_retain: PageFullRetain,
-    pub allow_page_reclaim: bool,
-    pub allow_page_abandon: bool,
+    tld: AtomicPtr<Tld>,
+    heap: AtomicPtr<HeapMeta>,
+    refcount: AtomicUsize,
+    random: RandomCtx,
+    page_count: usize,
+    page_retired_min: usize,
+    page_retired_max: usize,
+    generic_count: u64,
+    generic_collect_count: u64,
+    tnext: Option<NonNull<ThreadHeap>>,
+    tprev: Option<NonNull<ThreadHeap>>,
+    hnext: Option<NonNull<ThreadHeap>>,
+    hprev: Option<NonNull<ThreadHeap>>,
+    page_full_retain: PageFullRetain,
+    allow_page_reclaim: bool,
+    allow_page_abandon: bool,
     #[cfg(feature = "guarded")]
-    pub(crate) guarded: GuardedSampler,
-    pub pages_free_direct: [*mut Page; PAGES_DIRECT],
-    pub pages: [PageQueue; BIN_COUNT],
-    pub memid: MemId,
-    pub stats: LocalStats,
+    guarded: GuardedSampler,
+    /// Never null once initialized: an unused slot points at the empty page.
+    /// `Option` only because thread heaps are carved out of zeroed memory.
+    pages_free_direct: [Option<NonNull<Page>>; PAGES_DIRECT],
+    pages: [PageQueue; BIN_COUNT],
+    memid: MemId,
+    stats: LocalStats,
+}
+
+impl Tld {
+    /// A statically allocated TLD (the empty sentinel's or the main thread's),
+    /// owned by `subproc`, whose thread-heap list starts at `theaps`.
+    pub(crate) const fn new_static(
+        subproc: NonNull<Subproc>,
+        theaps: Option<NonNull<ThreadHeap>>,
+    ) -> Self {
+        Self {
+            thread_id: 0,
+            thread_seq: 0,
+            numa_node: NumaNode::Node(0),
+            subproc: Some(subproc),
+            theaps,
+            theaps_lock: AllocLock::new(),
+            is_in_threadpool: false,
+            memid: MemId::static_mem(),
+        }
+    }
+
+    /// A freshly allocated TLD for the calling thread.
+    pub(crate) fn new_for_thread(thread_seq: usize, subproc: SubprocPtr, memid: MemId) -> Self {
+        Self {
+            thread_id: crate::pal::thread_id().get(),
+            thread_seq,
+            numa_node: crate::allocator::os::current_numa_node(),
+            subproc: Some(subproc.as_non_null()),
+            theaps: None,
+            theaps_lock: AllocLock::new(),
+            is_in_threadpool: crate::pal::thread_is_in_threadpool(),
+            memid,
+        }
+    }
+}
+
+impl ThreadHeap {
+    /// Byte offset of the direct page cache; the release assembly indexes it.
+    #[cfg(any(all(test, not(feature = "guarded")), rimalloc_c_malloc_fast))]
+    pub(crate) const PAGES_FREE_DIRECT_OFFSET: usize =
+        core::mem::offset_of!(ThreadHeap, pages_free_direct);
+}
+
+/// Settings that tell the two statically allocated thread heaps apart.
+pub(crate) struct StaticThreadHeap {
+    pub(crate) tld: NonNull<Tld>,
+    /// `None` for the uninitialized sentinel.
+    pub(crate) heap: Option<NonNull<HeapMeta>>,
+    pub(crate) random: RandomCtx,
+    pub(crate) page_full_retain: PageFullRetain,
+    pub(crate) allow_page_reclaim: bool,
+}
+
+impl ThreadHeap {
+    /// A statically allocated thread heap whose direct cache points every
+    /// slot at `empty_page` and whose queues are all empty.
+    pub(crate) const fn new_static(config: StaticThreadHeap, empty_page: NonNull<Page>) -> Self {
+        Self {
+            tld: AtomicPtr::new(config.tld.as_ptr()),
+            heap: AtomicPtr::new(match config.heap {
+                Some(heap) => heap.as_ptr(),
+                None => ptr::null_mut(),
+            }),
+            refcount: AtomicUsize::new(1),
+            random: config.random,
+            page_count: 0,
+            page_retired_min: BIN_FULL,
+            page_retired_max: 0,
+            generic_count: 0,
+            generic_collect_count: 0,
+            tnext: None,
+            tprev: None,
+            hnext: None,
+            hprev: None,
+            page_full_retain: config.page_full_retain,
+            allow_page_reclaim: config.allow_page_reclaim,
+            allow_page_abandon: true,
+            #[cfg(feature = "guarded")]
+            guarded: GuardedSampler::DISABLED,
+            pages_free_direct: [Some(empty_page); PAGES_DIRECT],
+            pages: crate::allocator::init::page_queues_empty(),
+            memid: MemId::static_mem(),
+            stats: LocalStats::new(),
+        }
+    }
 }
 
 define_ptr_wrapper!(
@@ -82,7 +169,15 @@ impl TldPtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the initialized TLD live and stabilizes its
         // subprocess association while this raw pointer value is copied.
-        SubprocPtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).subproc)) })
+        unsafe { ptr::read(ptr::addr_of!((*raw).subproc)) }.map(SubprocPtr::from_non_null)
+    }
+
+    /// # Safety
+    /// The TLD pointer must refer to writable thread-local metadata that no
+    /// other thread reads yet.
+    #[inline(always)]
+    pub(crate) unsafe fn set_thread_id(self, thread_id: usize) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).thread_id), thread_id) };
     }
 
     /// # Safety
@@ -92,7 +187,7 @@ impl TldPtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the initialized TLD live and stabilizes its
         // thread-heap list head while this raw pointer value is copied.
-        ThreadHeapPtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).theaps)) })
+        unsafe { ptr::read(ptr::addr_of!((*raw).theaps)) }.map(ThreadHeapPtr::from_non_null)
     }
 
     /// # Safety
@@ -234,6 +329,35 @@ impl ThreadHeapPtr {
         unsafe { PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*raw).pages[bin.as_usize()])) }
     }
 
+    /// Gives a hand-built thread heap empty page queues and a direct cache
+    /// pointing at the empty page, as a fresh thread heap has.
+    ///
+    /// # Safety
+    /// The thread-heap pointer must refer to writable thread-heap storage.
+    #[cfg(test)]
+    pub(crate) unsafe fn init_queues_for_test(self) {
+        let raw = self.as_ptr();
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*raw).pages),
+                crate::allocator::init::page_queues_empty(),
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*raw).pages_free_direct),
+                [Some(empty_page().as_non_null()); PAGES_DIRECT],
+            );
+        }
+    }
+
+    /// The first entry of the page-queue table, for computing a queue's index.
+    ///
+    /// # Safety
+    /// The thread-heap pointer must refer to live thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn page_queues_base(self) -> *mut PageQueue {
+        unsafe { ptr::addr_of_mut!((*self.as_ptr()).pages).cast::<PageQueue>() }
+    }
+
     /// # Safety
     /// The thread-heap pointer must refer to initialized thread-heap metadata.
     /// Every direct-cache slot must contain either the non-null empty-page
@@ -243,9 +367,8 @@ impl ThreadHeapPtr {
         let raw = self.as_ptr();
         // SAFETY: the initialized direct cache never contains null slots.
         unsafe {
-            PagePtr::new_unchecked(ptr::read(ptr::addr_of!(
-                (*raw).pages_free_direct[bin.get() as usize]
-            )))
+            let slot = ptr::read(ptr::addr_of!((*raw).pages_free_direct[bin.get() as usize]));
+            PagePtr::from_non_null(slot.unwrap_unchecked())
         }
     }
 
@@ -260,11 +383,11 @@ impl ThreadHeapPtr {
         let start = start.as_usize();
         let end = end.as_usize();
         alloc_debug_assert!(start <= end);
-        let page = page.as_ptr();
+        let page = Some(page.as_non_null());
         // SAFETY: typed bins bound the inclusive initialized cache range; the
         // caller exclusively owns every projected slot and supplies a non-null value.
         unsafe {
-            let pages = ptr::addr_of_mut!((*raw).pages_free_direct).cast::<*mut Page>();
+            let pages = ptr::addr_of_mut!((*raw).pages_free_direct).cast::<Option<NonNull<Page>>>();
             core::slice::from_raw_parts_mut(pages.add(start), end - start + 1).fill(page);
         }
     }
@@ -540,12 +663,12 @@ mod lists {
         type Node = ThreadHeap;
 
         #[inline(always)]
-        unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut *mut ThreadHeap {
+        unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut intrusive::Link<ThreadHeap> {
             unsafe { ptr::addr_of_mut!((*node.as_ptr()).hprev) }
         }
 
         #[inline(always)]
-        unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut *mut ThreadHeap {
+        unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut intrusive::Link<ThreadHeap> {
             unsafe { ptr::addr_of_mut!((*node.as_ptr()).hnext) }
         }
     }
@@ -556,12 +679,12 @@ mod lists {
         type Node = ThreadHeap;
 
         #[inline(always)]
-        unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut *mut ThreadHeap {
+        unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut intrusive::Link<ThreadHeap> {
             unsafe { ptr::addr_of_mut!((*node.as_ptr()).tprev) }
         }
 
         #[inline(always)]
-        unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut *mut ThreadHeap {
+        unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut intrusive::Link<ThreadHeap> {
             unsafe { ptr::addr_of_mut!((*node.as_ptr()).tnext) }
         }
     }
@@ -596,7 +719,7 @@ mod lists {
         pub(super) unsafe fn remove_theap(self, theap: ThreadHeapPtr) {
             unsafe {
                 alloc_debug_assert!(
-                    !(*theap.as_ptr()).tprev.is_null() || self.thread_heaps() == Some(theap)
+                    (*theap.as_ptr()).tprev.is_some() || self.thread_heaps() == Some(theap)
                 );
                 let head = ptr::addr_of_mut!((*self.as_ptr()).theaps);
                 intrusive::unlink::<TldThreadLinks>(head, theap.as_non_null());
@@ -625,7 +748,7 @@ mod lists {
         pub(super) unsafe fn push_theap_front(self, theap: ThreadHeapPtr) {
             unsafe {
                 let _guard = self.thread_heaps_lock().lock();
-                let head = ptr::addr_of_mut!((*self.as_ptr()).theaps);
+                let head = self.thread_heaps_head();
                 intrusive::push_front::<HeapThreadLinks>(head, theap.as_non_null());
             }
         }
@@ -636,9 +759,9 @@ mod lists {
         pub(super) unsafe fn remove_theap(self, theap: ThreadHeapPtr) {
             unsafe {
                 alloc_debug_assert!(
-                    !(*theap.as_ptr()).hprev.is_null() || self.thread_heaps() == Some(theap)
+                    (*theap.as_ptr()).hprev.is_some() || self.thread_heaps() == Some(theap)
                 );
-                let head = ptr::addr_of_mut!((*self.as_ptr()).theaps);
+                let head = self.thread_heaps_head();
                 intrusive::unlink::<HeapThreadLinks>(head, theap.as_non_null());
             }
         }
@@ -653,7 +776,7 @@ mod lists {
         /// `self.thread_heaps_lock()`.
         #[inline(always)]
         pub(super) unsafe fn iter_theaps(self) -> impl Iterator<Item = ThreadHeapPtr> {
-            unsafe { intrusive::iter::<HeapThreadLinks>((*self.as_ptr()).theaps) }
+            unsafe { intrusive::iter::<HeapThreadLinks>(*self.thread_heaps_head()) }
                 .map(ThreadHeapPtr::from_non_null)
         }
     }

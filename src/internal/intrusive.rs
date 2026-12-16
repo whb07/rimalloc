@@ -3,21 +3,27 @@
 //! Used by lock-protected metadata registries (`Subproc::heaps`,
 //! `HeapMeta::theaps`, `Tld::theaps`, and `HeapMeta::os_abandoned_pages`) so
 //! every doubly-linked list shares one tested implementation.
+//!
+//! Heads and links are `Option<NonNull<Node>>`: `None` ends the list, and
+//! zeroed memory is a valid empty head or detached node.
 
 use core::marker::PhantomData;
-use core::ptr::{self, NonNull};
+use core::ptr::NonNull;
 
-/// Selects the `prev` and `next` raw pointer fields on an intrusive node type.
+/// A link field of an intrusive list node: the next or previous node, if any.
+pub(crate) type Link<N> = Option<NonNull<N>>;
+
+/// Selects the `prev` and `next` link fields on an intrusive node type.
 pub(crate) trait IntrusiveLinks {
     type Node;
 
     /// # Safety
     /// `node` must point to live metadata whose `prev` link slot is accessible.
-    unsafe fn prev_slot(node: NonNull<Self::Node>) -> *mut *mut Self::Node;
+    unsafe fn prev_slot(node: NonNull<Self::Node>) -> *mut Link<Self::Node>;
 
     /// # Safety
     /// `node` must point to live metadata whose `next` link slot is accessible.
-    unsafe fn next_slot(node: NonNull<Self::Node>) -> *mut *mut Self::Node;
+    unsafe fn next_slot(node: NonNull<Self::Node>) -> *mut Link<Self::Node>;
 }
 
 /// Link `node` at the front of the list rooted at `*head`, returning the
@@ -28,24 +34,24 @@ pub(crate) trait IntrusiveLinks {
 /// any existing head node must be live with exclusively writable link slots.
 #[inline(always)]
 pub(crate) unsafe fn push_front<L: IntrusiveLinks>(
-    head: *mut *mut L::Node,
+    head: *mut Link<L::Node>,
     node: NonNull<L::Node>,
-) -> Option<NonNull<L::Node>> {
+) -> Link<L::Node> {
     unsafe {
-        let first = NonNull::new(*head);
-        *L::prev_slot(node) = ptr::null_mut();
-        *L::next_slot(node) = first.map_or(ptr::null_mut(), NonNull::as_ptr);
+        let first = *head;
+        *L::prev_slot(node) = None;
+        *L::next_slot(node) = first;
         if let Some(first) = first {
-            *L::prev_slot(first) = node.as_ptr();
+            *L::prev_slot(first) = Some(node);
         }
-        *head = node.as_ptr();
+        *head = Some(node);
         first
     }
 }
 
 /// Unlink `node` from the list rooted at `*head` and clear `node`'s links.
 ///
-/// Tolerates an already-detached node (`prev == null`, `next == null`,
+/// Tolerates an already-detached node (no `prev`, no `next`, and
 /// `*head != node`) without modifying `*head`, matching idempotent removal on
 /// `os_abandoned_pages`.
 ///
@@ -53,38 +59,41 @@ pub(crate) unsafe fn push_front<L: IntrusiveLinks>(
 /// `head` must be exclusively writable, `node` and any linked neighbors must be
 /// live with exclusively writable link slots.
 #[inline(always)]
-pub(crate) unsafe fn unlink<L: IntrusiveLinks>(head: *mut *mut L::Node, node: NonNull<L::Node>) {
+pub(crate) unsafe fn unlink<L: IntrusiveLinks>(head: *mut Link<L::Node>, node: NonNull<L::Node>) {
     unsafe {
-        let prev = NonNull::new(*L::prev_slot(node));
-        let next = NonNull::new(*L::next_slot(node));
+        let prev = *L::prev_slot(node);
+        let next = *L::next_slot(node);
         if let Some(next) = next {
-            *L::prev_slot(next) = prev.map_or(ptr::null_mut(), NonNull::as_ptr);
+            *L::prev_slot(next) = prev;
         }
         if let Some(prev) = prev {
-            *L::next_slot(prev) = next.map_or(ptr::null_mut(), NonNull::as_ptr);
-        } else if ptr::eq(*head, node.as_ptr()) {
-            *head = next.map_or(ptr::null_mut(), NonNull::as_ptr);
+            *L::next_slot(prev) = next;
+        } else if *head == Some(node) {
+            *head = next;
         }
-        *L::next_slot(node) = ptr::null_mut();
-        *L::prev_slot(node) = ptr::null_mut();
+        *L::next_slot(node) = None;
+        *L::prev_slot(node) = None;
     }
 }
 
 /// Non-mutating iterator over an intrusive list using `L::next_slot`.
 pub(crate) struct IntrusiveIter<L: IntrusiveLinks> {
-    current: Option<NonNull<L::Node>>,
+    current: Link<L::Node>,
     _marker: PhantomData<L>,
 }
 
 /// Create an iterator over the intrusive list starting at `head`.
 ///
+/// The iterator reads a node's `next` link before yielding the node, so the
+/// caller may unlink or free the node it was just given.
+///
 /// # Safety
 /// Every reachable node in the list must remain live and its `next` link must
 /// remain stable until the iterator advances past it.
 #[inline(always)]
-pub(crate) unsafe fn iter<L: IntrusiveLinks>(head: *mut L::Node) -> IntrusiveIter<L> {
+pub(crate) unsafe fn iter<L: IntrusiveLinks>(head: Link<L::Node>) -> IntrusiveIter<L> {
     IntrusiveIter {
-        current: NonNull::new(head),
+        current: head,
         _marker: PhantomData,
     }
 }
@@ -96,27 +105,29 @@ impl<L: IntrusiveLinks> Iterator for IntrusiveIter<L> {
     fn next(&mut self) -> Option<Self::Item> {
         let node = self.current?;
         // SAFETY: caller guarantees reachable nodes remain live while iterating.
-        self.current = NonNull::new(unsafe { *L::next_slot(node) });
+        self.current = unsafe { *L::next_slot(node) };
         Some(node)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use core::ptr;
+
     use super::*;
 
     struct TestNode {
         id: usize,
-        prev: *mut TestNode,
-        next: *mut TestNode,
+        prev: Link<TestNode>,
+        next: Link<TestNode>,
     }
 
     impl TestNode {
         const fn new(id: usize) -> Self {
             Self {
                 id,
-                prev: ptr::null_mut(),
-                next: ptr::null_mut(),
+                prev: None,
+                next: None,
             }
         }
     }
@@ -125,18 +136,18 @@ mod tests {
     impl IntrusiveLinks for TestLinks {
         type Node = TestNode;
 
-        unsafe fn prev_slot(node: NonNull<TestNode>) -> *mut *mut TestNode {
+        unsafe fn prev_slot(node: NonNull<TestNode>) -> *mut Link<TestNode> {
             unsafe { ptr::addr_of_mut!((*node.as_ptr()).prev) }
         }
 
-        unsafe fn next_slot(node: NonNull<TestNode>) -> *mut *mut TestNode {
+        unsafe fn next_slot(node: NonNull<TestNode>) -> *mut Link<TestNode> {
             unsafe { ptr::addr_of_mut!((*node.as_ptr()).next) }
         }
     }
 
     #[test]
     fn push_unlink_and_iter_preserve_doubly_linked_invariants() {
-        let mut head: *mut TestNode = ptr::null_mut();
+        let mut head: Link<TestNode> = None;
         let mut nodes = [TestNode::new(1), TestNode::new(2), TestNode::new(3)];
         unsafe {
             let n0 = NonNull::new_unchecked(ptr::addr_of_mut!(nodes[0]));
@@ -157,18 +168,18 @@ mod tests {
 
             // Unlink middle.
             unlink::<TestLinks>(&mut head, n1);
-            assert!((*n1.as_ptr()).prev.is_null() && (*n1.as_ptr()).next.is_null());
+            assert!((*n1.as_ptr()).prev.is_none() && (*n1.as_ptr()).next.is_none());
             assert_eq!(iter::<TestLinks>(head).count(), 2);
 
             // Idempotent unlink of already-detached node leaves head intact.
             unlink::<TestLinks>(&mut head, n1);
-            assert_eq!(head, n2.as_ptr());
+            assert_eq!(head, Some(n2));
 
             // Unlink head then tail.
             unlink::<TestLinks>(&mut head, n2);
-            assert_eq!(head, n0.as_ptr());
+            assert_eq!(head, Some(n0));
             unlink::<TestLinks>(&mut head, n0);
-            assert!(head.is_null());
+            assert!(head.is_none());
         }
     }
 }

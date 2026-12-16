@@ -15,15 +15,10 @@ fn with_thread_heap_ptr(heap: Option<HeapPtr>, tld: Option<TldPtr>, f: impl FnOn
     let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
     let raw = theap.as_mut_ptr();
     unsafe {
-        (*raw).heap.store(
-            heap.map(HeapPtr::as_ptr).unwrap_or(core::ptr::null_mut()),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        (*raw).tld.store(
-            tld.map(TldPtr::as_ptr).unwrap_or(core::ptr::null_mut()),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        f(ThreadHeapPtr::new_unchecked(raw));
+        let theap = ThreadHeapPtr::new_unchecked(raw);
+        theap.set_heap(heap);
+        theap.set_tld(tld);
+        f(theap);
     }
 }
 
@@ -87,9 +82,7 @@ fn thread_heap_converts_to_local_only_for_matching_thread() {
     assert!(!owned_raw.is_null());
     let mut tld = MaybeUninit::<Tld>::zeroed();
     let tld_raw = tld.as_mut_ptr();
-    unsafe {
-        (*tld_raw).thread_id = 16;
-    }
+    unsafe { TldPtr::new_unchecked(tld_raw).set_thread_id(16) };
 
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     let tld_ptr = unsafe { TldPtr::new_unchecked(tld_raw) };
@@ -291,4 +284,31 @@ mod regression_tests {
         );
         assert_eq!(bin_abandoned_sum, 0);
     }
+}
+
+/// Locks sit right after the list heads they protect, and the heap's three
+/// locks sit on distinct cache lines.
+#[test]
+fn shared_metadata_keeps_lock_locality_and_cache_line_isolation() {
+    use core::mem::{offset_of, size_of};
+    assert_eq!(
+        offset_of!(Subproc, heaps_lock) - offset_of!(Subproc, heaps),
+        size_of::<*mut HeapMeta>()
+    );
+    assert_eq!(
+        offset_of!(HeapMeta, theaps_lock) - offset_of!(HeapMeta, theaps),
+        size_of::<*mut ThreadHeap>()
+    );
+    assert_eq!(
+        offset_of!(HeapMeta, os_abandoned_pages_lock) - offset_of!(HeapMeta, os_abandoned_pages),
+        size_of::<*mut crate::allocator::page::Page>()
+    );
+    assert_ne!(
+        offset_of!(HeapMeta, theaps_lock) / 64,
+        offset_of!(HeapMeta, os_abandoned_pages_lock) / 64
+    );
+    assert_ne!(
+        offset_of!(HeapMeta, os_abandoned_pages_lock) / 64,
+        offset_of!(HeapMeta, arena_pages_lock) / 64
+    );
 }

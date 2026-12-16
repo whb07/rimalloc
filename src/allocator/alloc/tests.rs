@@ -33,11 +33,13 @@ fn sentinel_state(theap: ThreadHeapPtr) -> [usize; 5] {
     unsafe {
         [
             theap.heap().map_or(0, |heap| heap.as_ptr() as usize),
-            (*raw).generic_count as usize,
-            (*raw).page_count,
-            (*raw).pages_free_direct[1] as usize,
+            ThreadHeapPtr::new_unchecked(raw).generic_count() as usize,
+            theap.page_count(),
+            theap
+                .direct_page(crate::allocator::scalar::DirectBin::new_unchecked(1))
+                .as_ptr() as usize,
             #[cfg(feature = "guarded")]
-            (*raw).guarded.sample_count(),
+            (*ThreadHeapPtr::new_unchecked(raw).guarded_ptr()).sample_count(),
             #[cfg(not(feature = "guarded"))]
             0,
         ]
@@ -206,9 +208,7 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
     std::thread::spawn(|| unsafe {
         crate::allocator::init::thread_init();
         // Nothing below may be sampled as guarded except the heap's own blocks.
-        (*crate::allocator::init::default_theap().as_ptr())
-            .guarded
-            .set_sample_rate(0);
+        (*crate::allocator::init::default_theap().guarded_ptr()).set_sample_rate(0);
 
         let heap = crate::allocator::heap::create();
         let heap_ptr = HeapPtr::new(heap).expect("heap::create succeeded");
@@ -216,7 +216,7 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         assert!(heap_ptr.alloc_with_usable(3000, false).is_some());
         let theap = heap_ptr.theap_peek().expect("heap has theap");
         assert!(theap.is_initialized());
-        (*theap.as_ptr()).guarded =
+        *theap.guarded_ptr() =
             crate::allocator::alloc::GuardedSampler::from_clamped(1, 131_072, 1, 1);
 
         let mut block_size = 0;
@@ -269,7 +269,8 @@ fn guarded_usable_size_excludes_guard_page_and_realloc_succeeds() {
     std::thread::spawn(|| unsafe {
         crate::allocator::init::thread_init();
         let theap = crate::allocator::init::default_theap().as_ptr();
-        (*theap).guarded = crate::allocator::alloc::GuardedSampler::from_clamped(1, 131_072, 1, 1);
+        *ThreadHeapPtr::new_unchecked(theap).guarded_ptr() =
+            crate::allocator::alloc::GuardedSampler::from_clamped(1, 131_072, 1, 1);
 
         // Exercise multi-size, unaligned, aligned, zeroed, and realloc (grow/shrink)
         // under guarded pages (guards against trailing PROT_NONE faults in --release
@@ -351,7 +352,7 @@ fn guarded_sampling_skips_the_inner_allocation_of_an_over_aligned_request() {
         let theap = crate::allocator::init::default_theap().as_ptr();
         // The request is below the guarded range, but the over-allocation
         // that aligns it (`size + align - 1`) is inside it.
-        (*theap).guarded =
+        *ThreadHeapPtr::new_unchecked(theap).guarded_ptr() =
             crate::allocator::alloc::GuardedSampler::from_clamped(4150, 131_072, 1, 1);
 
         let layout = Layout::from_size_align(4100, 64).unwrap();
@@ -377,7 +378,8 @@ fn guarded_precise_honors_explicit_alignment_for_unpadded_sizes() {
     std::thread::spawn(|| unsafe {
         crate::allocator::init::thread_init();
         let theap = crate::allocator::init::default_theap().as_ptr();
-        (*theap).guarded = crate::allocator::alloc::GuardedSampler::from_clamped(1, 4096, 1, 1);
+        *ThreadHeapPtr::new_unchecked(theap).guarded_ptr() =
+            crate::allocator::alloc::GuardedSampler::from_clamped(1, 4096, 1, 1);
 
         // Unpadded sizes where `align <= 16 && align <= size && size % align != 0`
         // must still return properly aligned pointers (both Rust and C API).
@@ -491,7 +493,7 @@ fn guarded_zeroed_realloc_returns_zeros_and_large_guarded_places_guard_page_tigh
 
         // Regression: zeroed realloc of guarded allocations must never leak
         // `0xDE` padding fill bytes into the newly grown tail on fresh pages.
-        (*theap).guarded =
+        *ThreadHeapPtr::new_unchecked(theap).guarded_ptr() =
             crate::allocator::alloc::GuardedSampler::from_clamped(16_384, 4 * 1024 * 1024, 1, 1);
         for &target_size in &[22_000usize, 115_000, 215_000] {
             let old_layout = Layout::from_size_align(64, 8).unwrap();
@@ -553,7 +555,7 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
 
         for precise in [false, true] {
             options.set_enabled(crate::allocator::options::OptionId::GuardedPrecise, precise);
-            (*theap).guarded =
+            *ThreadHeapPtr::new_unchecked(theap).guarded_ptr() =
                 crate::allocator::alloc::GuardedSampler::from_clamped(0, 64 * 1024, 1, 1);
 
             let mut rng = StdRng::seed_from_u64(0x60A8_0001 ^ u64::from(precise));
@@ -638,12 +640,13 @@ fn guarded_huge_zeroed_realloc_stays_within_page_map_registration() {
     let result = std::thread::spawn(|| unsafe {
         crate::allocator::init::thread_init();
         let theap = crate::allocator::init::default_theap().as_ptr();
-        (*theap).guarded = crate::allocator::alloc::GuardedSampler::from_clamped(
-            0,
-            64 * crate::allocator::config::MIB,
-            1,
-            1,
-        );
+        *ThreadHeapPtr::new_unchecked(theap).guarded_ptr() =
+            crate::allocator::alloc::GuardedSampler::from_clamped(
+                0,
+                64 * crate::allocator::config::MIB,
+                1,
+                1,
+            );
 
         let huge_size = 32 * crate::allocator::config::MIB;
 

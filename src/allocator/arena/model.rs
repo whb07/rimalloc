@@ -14,8 +14,8 @@ use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::{BinnedBitmap, BinnedBitmapRef, Bitmap, BitmapRef};
 
 pub struct ArenaPages {
-    pub pages: *mut Bitmap,
-    pub pages_abandoned: [*mut Bitmap; ARENA_BIN_COUNT],
+    pub(in crate::allocator::arena) pages: Option<NonNull<Bitmap>>,
+    pub(in crate::allocator::arena) pages_abandoned: [Option<NonNull<Bitmap>>; ARENA_BIN_COUNT],
 }
 
 impl ArenaPages {
@@ -24,8 +24,8 @@ impl ArenaPages {
     /// bitmap remains live for `'a`.
     #[inline(always)]
     pub(crate) unsafe fn pages_bitmap<'a>(this: NonNull<Self>) -> BitmapRef<'a> {
-        let ptr = unsafe { ptr::read(ptr::addr_of!((*this.as_ptr()).pages)) };
-        unsafe { Bitmap::from_raw(ptr) }
+        let bitmap = unsafe { ptr::read(ptr::addr_of!((*this.as_ptr()).pages)) };
+        unsafe { Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
     }
 
     /// # Safety
@@ -33,12 +33,12 @@ impl ArenaPages {
     /// per-bin abandoned bitmap remains live for `'a`.
     #[inline(always)]
     pub(crate) unsafe fn abandoned_bitmap<'a>(this: NonNull<Self>, bin: Bin) -> BitmapRef<'a> {
-        let ptr = unsafe {
+        let bitmap = unsafe {
             ptr::read(ptr::addr_of!(
                 (*this.as_ptr()).pages_abandoned[bin.as_usize()]
             ))
         };
-        unsafe { Bitmap::from_raw(ptr) }
+        unsafe { Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
     }
 }
 
@@ -47,19 +47,19 @@ impl ArenaPages {
 /// initialization and isolates mutable `purge_expire` on cache line 1 (`offset 64`).
 #[repr(C)]
 pub struct Arena {
-    pub memid: MemId,
-    pub subproc: *mut Subproc,
-    pub index: usize,
-    pub slice_count: usize,
-    pub info_slices: usize,
-    pub(crate) numa_node: NumaNode,
-    pub(crate) purge_expire: AtomicPurgeExpire,
-    pub slices_free: *mut BinnedBitmap,
-    pub slices_committed: *mut Bitmap,
-    pub slices_dirty: *mut Bitmap,
-    pub slices_purge: *mut Bitmap,
-    pub pages_meta: *mut Page,
-    pub pages_main: ArenaPages,
+    pub(in crate::allocator::arena) memid: MemId,
+    pub(in crate::allocator::arena) subproc: Option<NonNull<Subproc>>,
+    pub(in crate::allocator::arena) index: usize,
+    pub(in crate::allocator::arena) slice_count: usize,
+    pub(in crate::allocator::arena) info_slices: usize,
+    pub(in crate::allocator::arena) numa_node: NumaNode,
+    pub(in crate::allocator::arena) purge_expire: AtomicPurgeExpire,
+    pub(in crate::allocator::arena) slices_free: Option<NonNull<BinnedBitmap>>,
+    pub(in crate::allocator::arena) slices_committed: Option<NonNull<Bitmap>>,
+    pub(in crate::allocator::arena) slices_dirty: Option<NonNull<Bitmap>>,
+    pub(in crate::allocator::arena) slices_purge: Option<NonNull<Bitmap>>,
+    pub(in crate::allocator::arena) pages_meta: Option<NonNull<Page>>,
+    pub(in crate::allocator::arena) pages_main: ArenaPages,
 }
 
 define_ptr_wrapper!(
@@ -127,6 +127,13 @@ impl ArenaPtr {
     }
 
     /// # Safety
+    /// The arena pointer must refer to writable arena storage.
+    #[cfg(test)]
+    pub(crate) unsafe fn set_slice_count_for_test(self, slice_count: usize) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).slice_count), slice_count) };
+    }
+
+    /// # Safety
     /// The arena pointer must refer to initialized arena metadata.
     #[inline(always)]
     pub(crate) unsafe fn numa_node(self) -> NumaNode {
@@ -139,8 +146,8 @@ impl ArenaPtr {
     #[inline(always)]
     pub(crate) unsafe fn subproc(self) -> SubprocPtr {
         let raw = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).subproc)) };
-        alloc_debug_assert!(!raw.is_null());
-        unsafe { SubprocPtr::new_unchecked(raw) }
+        alloc_debug_assert!(raw.is_some());
+        SubprocPtr::from_non_null(unsafe { raw.unwrap_unchecked() })
     }
 
     /// # Safety
@@ -155,8 +162,8 @@ impl ArenaPtr {
     /// `slices_free` binned bitmap for `'a`.
     #[inline(always)]
     pub(crate) unsafe fn slices_free<'a>(self) -> BinnedBitmapRef<'a> {
-        let ptr = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_free)) };
-        unsafe { BinnedBitmap::from_raw(ptr) }
+        let bitmap = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_free)) };
+        unsafe { BinnedBitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
     }
 
     /// # Safety
@@ -164,8 +171,8 @@ impl ArenaPtr {
     /// `slices_committed` bitmap for `'a`.
     #[inline(always)]
     pub(crate) unsafe fn slices_committed<'a>(self) -> BitmapRef<'a> {
-        let ptr = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_committed)) };
-        unsafe { Bitmap::from_raw(ptr) }
+        let bitmap = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_committed)) };
+        unsafe { Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
     }
 
     /// # Safety
@@ -173,8 +180,8 @@ impl ArenaPtr {
     /// `slices_dirty` bitmap for `'a`.
     #[inline(always)]
     pub(crate) unsafe fn slices_dirty<'a>(self) -> BitmapRef<'a> {
-        let ptr = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_dirty)) };
-        unsafe { Bitmap::from_raw(ptr) }
+        let bitmap = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_dirty)) };
+        unsafe { Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
     }
 
     /// # Safety
@@ -182,8 +189,8 @@ impl ArenaPtr {
     /// `slices_purge` bitmap for `'a`.
     #[inline(always)]
     pub(crate) unsafe fn slices_purge<'a>(self) -> BitmapRef<'a> {
-        let ptr = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_purge)) };
-        unsafe { Bitmap::from_raw(ptr) }
+        let bitmap = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_purge)) };
+        unsafe { Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
     }
 
     /// # Safety
@@ -192,6 +199,7 @@ impl ArenaPtr {
     #[inline(always)]
     pub(crate) unsafe fn pages_meta(self) -> *mut Page {
         unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).pages_meta)) }
+            .map_or(ptr::null_mut(), NonNull::as_ptr)
     }
 
     /// # Safety
@@ -558,6 +566,15 @@ impl PagePtr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cache line 0 of the 64 KiB-aligned arena header stays immutable after
+    /// initialization; the mutable `purge_expire` sits alone on cache line 1.
+    #[test]
+    fn arena_header_isolates_mutable_purge_expire() {
+        use core::mem::offset_of;
+        assert!(offset_of!(Arena, numa_node) < 64);
+        assert_eq!(offset_of!(Arena, purge_expire), 64);
+    }
     use crate::allocator::arena::Arena;
     use crate::allocator::heap::HeapMeta;
     use core::{mem::MaybeUninit, ptr, sync::atomic::Ordering};
@@ -580,7 +597,7 @@ mod tests {
             let page_raw = page.as_mut_ptr();
 
             Bitmap::init_in_place(bitmap_raw, 16);
-            ptr::addr_of_mut!((*arena_pages_raw).pages).write(bitmap_raw);
+            ptr::addr_of_mut!((*arena_pages_raw).pages).write(NonNull::new(bitmap_raw));
             (*arena_raw).index = 0;
             (*arena_raw).slice_count = 16;
             let arena_ptr = ArenaPtr::new_unchecked(arena_raw);
@@ -608,7 +625,9 @@ mod tests {
             page_ptr.set_memid(arena_memid);
             assert!(PageArenaMembership::from_page(page_ptr).is_none());
 
-            (*heap_raw).arena_pages[0].store(arena_pages_raw, Ordering::Release);
+            HeapPtr::new_unchecked(heap_raw)
+                .arena_pages_slot(crate::allocator::scalar::ArenaIndex::new(0).unwrap())
+                .store(arena_pages_raw, Ordering::Release);
             assert!(PageArenaMembership::from_page(page_ptr).is_none());
 
             assert!(Bitmap::from_raw(bitmap_raw).set_bit(5));

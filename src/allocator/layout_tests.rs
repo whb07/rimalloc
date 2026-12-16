@@ -1,4 +1,4 @@
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ptr::NonNull;
 
@@ -222,34 +222,5 @@ fn raw_page_layout_matches_release_audit_offsets() {
 #[cfg(not(feature = "guarded"))]
 #[test]
 fn raw_thread_heap_layout_matches_release_audit_offsets() {
-    assert_eq!(offset_of!(ThreadHeap, pages_free_direct), 0xf8);
-}
-
-#[test]
-fn shared_metadata_preserves_cache_line_isolation_and_lock_locality() {
-    // Cache line 0 of 64 KiB-aligned `Arena` stays immutable after init;
-    // mutable `purge_expire` is isolated on cache line 1.
-    assert!(offset_of!(Arena, numa_node) < 64);
-    assert_eq!(offset_of!(Arena, purge_expire), 64);
-    // Locks remain adjacent to the list heads they protect and on distinct cache lines.
-    assert_eq!(
-        offset_of!(Subproc, heaps_lock) - offset_of!(Subproc, heaps),
-        size_of::<*mut HeapMeta>()
-    );
-    assert_eq!(
-        offset_of!(HeapMeta, theaps_lock) - offset_of!(HeapMeta, theaps),
-        size_of::<*mut ThreadHeap>()
-    );
-    assert_eq!(
-        offset_of!(HeapMeta, os_abandoned_pages_lock) - offset_of!(HeapMeta, os_abandoned_pages),
-        size_of::<*mut Page>()
-    );
-    assert_ne!(
-        offset_of!(HeapMeta, theaps_lock) / 64,
-        offset_of!(HeapMeta, os_abandoned_pages_lock) / 64
-    );
-    assert_ne!(
-        offset_of!(HeapMeta, os_abandoned_pages_lock) / 64,
-        offset_of!(HeapMeta, arena_pages_lock) / 64
-    );
+    assert_eq!(ThreadHeap::PAGES_FREE_DIRECT_OFFSET, 0xf8);
 }

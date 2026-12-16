@@ -13,7 +13,6 @@
 #[cfg(all(not(windows), rimalloc_c_malloc_fast))]
 mod c_fast_aliases {
     use core::ffi::c_void;
-    use core::mem::offset_of;
 
     // The fast x86-64 assembly entry stubs below and in `src/raw/cxx.rs`
     // operate directly on unencoded freelists and hardcoded struct offsets.
@@ -36,7 +35,7 @@ mod c_fast_aliases {
             !STATS_ENABLED,
             "rimalloc_c_malloc_fast requires !STATS_ENABLED"
         );
-        assert!(offset_of!(ThreadHeap, pages_free_direct) == 0xf8);
+        assert!(ThreadHeap::PAGES_FREE_DIRECT_OFFSET == 0xf8);
         assert!(page::XTHREAD_ID == 0x0);
         assert!(page::FREE == 0x8);
         assert!(page::USED == 0x10);

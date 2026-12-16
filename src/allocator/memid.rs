@@ -463,7 +463,7 @@ mod tests {
     fn arena_memid_round_trips_slice_metadata() {
         let mut arena = MaybeUninit::<crate::allocator::arena::Arena>::zeroed();
         let arena_ptr = unsafe { ArenaPtr::new_unchecked(arena.as_mut_ptr()) };
-        unsafe { (*arena_ptr.as_ptr()).slice_count = 32 }
+        unsafe { arena_ptr.set_slice_count_for_test(32) }
         let range = SliceRange::new(11, 5, unsafe { arena_ptr.slice_count() }).unwrap();
         let memid = MemId::arena(
             arena_ptr,

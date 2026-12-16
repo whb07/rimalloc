@@ -237,8 +237,7 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
         let theap_raw = raw_theap.as_mut_ptr();
         let page_raw = raw_page.as_mut_ptr();
         let bin = DirectBin::new_unchecked(1);
-        ptr::addr_of_mut!((*theap_raw).pages_free_direct)
-            .write(crate::allocator::init::small_pages_empty());
+        ThreadHeapPtr::new_unchecked(theap_raw).init_queues_for_test();
         let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap_raw));
 
         assert!(owner.direct_available_page(bin).is_none());
@@ -246,7 +245,11 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
         ptr::addr_of_mut!((*page_raw).theap).write(NonNull::new(theap_raw));
         ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(local_id));
         ptr::addr_of_mut!((*page_raw).xthread_free).write(AtomicThreadFree::new(unowned));
-        (*theap_raw).pages_free_direct[bin.as_usize()] = page_raw;
+        ThreadHeapPtr::new_unchecked(theap_raw).fill_direct_pages(
+            bin,
+            bin,
+            PagePtr::new_unchecked(page_raw),
+        );
         assert!(owner.direct_available_page(bin).is_none());
 
         let free = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));

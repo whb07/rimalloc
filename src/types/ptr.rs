@@ -2,15 +2,17 @@
 //! All types are #[repr(transparent)], Copy, Clone, PartialEq, Eq, etc.
 //! They do not implement Deref or DerefMut.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::num::{NonZeroU8, NonZeroUsize};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use super::atomic::{AtomicPageThreadId, AtomicThreadFree};
 use super::constants::{
-    Arena, Block, HeapMeta, LARGE_MAX_OBJ_SIZE, PAGE_ALIGN, Page, PageQueue, PageQueueKind,
-    Subproc, ThreadHeap, Tld,
+    Arena, ArenaPages, Block, HeapMeta, LARGE_MAX_OBJ_SIZE, MAX_ARENAS, PAGE_ALIGN, Page,
+    PageKeysSlot, PageQueue, PageQueueKind, Subproc, ThreadHeap, Tld,
 };
 use super::freelist_wrappers::{
-    AvailableFreeList, LocalFreeList, PageKeys, block_next_with_keys, set_block_next_ptr,
+    AvailableFreeList, BlockTag, LocalFreeList, PageKeys, block_next_with_keys,
+    set_block_next_with_keys,
 };
 use super::memid::MemId;
 use super::page::{PageFlags, PageOwnerId, PageThreadId, ThreadId};
@@ -18,14 +20,37 @@ use super::scalar::{
     ArenaIndex, Bin, BlockSize, DirectBin, PageCapacity, ReservedBlockCount, SliceCount,
     UsableSize, UsedBlockCount,
 };
-use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::atomic::AllocLock;
 
 macro_rules! define_ptr_wrapper {
-    (@base $name:ident, $raw_type:ty, $doc:expr) => {
+    (@cap $name:ident, $raw_type:ty, new) => {
+        impl $name {
+            #[inline(always)]
+            pub(crate) fn new(ptr: *mut $raw_type) -> Option<Self> {
+                NonNull::new(ptr).map(Self)
+            }
+        }
+    };
+    (@cap $name:ident, $raw_type:ty, from_non_null) => {
+        impl $name {
+            #[inline(always)]
+            pub(crate) const fn from_non_null(ptr: NonNull<$raw_type>) -> Self {
+                Self(ptr)
+            }
+        }
+    };
+    (@cap $name:ident, $raw_type:ty, as_non_null) => {
+        impl $name {
+            #[inline(always)]
+            pub(crate) const fn as_non_null(self) -> NonNull<$raw_type> {
+                self.0
+            }
+        }
+    };
+    ($name:ident, $raw_type:ty, $doc:expr $(, $cap:ident)* $(,)?) => {
         #[doc = $doc]
         #[repr(transparent)]
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -36,18 +61,7 @@ macro_rules! define_ptr_wrapper {
             pub(crate) fn as_ptr(self) -> *mut $raw_type {
                 self.0.as_ptr()
             }
-        }
-    };
-    (@new $name:ident, $raw_type:ty) => {
-        impl $name {
-            #[inline(always)]
-            pub(crate) fn new(ptr: *mut $raw_type) -> Option<Self> {
-                NonNull::new(ptr).map(Self)
-            }
-        }
-    };
-    (@unchecked $name:ident, $raw_type:ty) => {
-        impl $name {
+
             /// # Safety
             /// `ptr` must be non-null. This constructor does not establish
             /// pointee validity, initialization, liveness, or ownership.
@@ -57,17 +71,9 @@ macro_rules! define_ptr_wrapper {
                 // wrapper neither dereferences it nor creates a reference.
                 Self(unsafe { NonNull::new_unchecked(ptr) })
             }
-
         }
-    };
-    ($name:ident, $raw_type:ty, $doc:expr) => {
-        define_ptr_wrapper!(@base $name, $raw_type, $doc);
-        define_ptr_wrapper!(@new $name, $raw_type);
-        define_ptr_wrapper!(@unchecked $name, $raw_type);
-    };
-    ($name:ident, $raw_type:ty, $doc:expr, no_new) => {
-        define_ptr_wrapper!(@base $name, $raw_type, $doc);
-        define_ptr_wrapper!(@unchecked $name, $raw_type);
+
+        $(define_ptr_wrapper!(@cap $name, $raw_type, $cap);)*
     };
 }
 
@@ -88,17 +94,16 @@ pub(crate) fn ptr_align_down<T>(ptr: *const T, alignment: usize) -> *mut T {
         .cast_mut()
 }
 
-define_ptr_wrapper!(PagePtr, Page, "Non-null, aligned raw page metadata");
+define_ptr_wrapper!(
+    PagePtr,
+    Page,
+    "Non-null, aligned raw page metadata",
+    new,
+    from_non_null,
+    as_non_null
+);
 
 impl PagePtr {
-    #[inline(always)]
-    pub(crate) const fn from_non_null(ptr: NonNull<Page>) -> Self {
-        Self(ptr)
-    }
-    #[inline(always)]
-    pub(crate) fn as_non_null(self) -> NonNull<Page> {
-        self.0
-    }
     /// # Safety
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
@@ -127,7 +132,7 @@ impl PagePtr {
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn used(self) -> UsedBlockCount {
-        unsafe { Page::used_count(self.as_ptr()) }
+        UsedBlockCount::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).used)) })
     }
 
     /// # Safety
@@ -137,7 +142,7 @@ impl PagePtr {
     /// current initialized, stable capacity.
     #[inline(always)]
     pub(crate) unsafe fn set_used(self, used: UsedBlockCount) {
-        unsafe { Page::set_used_count(self.as_ptr(), used) };
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).used), used.get()) };
     }
 
     /// # Safety
@@ -145,14 +150,44 @@ impl PagePtr {
     /// `used <= capacity <= reserved`.
     #[inline(always)]
     pub(crate) unsafe fn capacity(self) -> PageCapacity {
-        unsafe { Page::capacity_count(self.as_ptr()) }
+        let capacity = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).capacity)) };
+        crate::internal::alloc_debug_assert!(unsafe {
+            self.used().get() <= capacity && capacity <= self.reserved().get()
+        });
+        // SAFETY: page metadata maintains `used <= capacity <= reserved`.
+        unsafe { PageCapacity::new_unchecked(capacity) }
+    }
+
+    /// # Safety
+    /// The page pointer must refer to live page metadata with exclusive local
+    /// access to `used`, `capacity`, and `reserved`.
+    #[inline(always)]
+    pub(crate) unsafe fn add_capacity(self, extend: u16) -> PageCapacity {
+        let current = unsafe { self.capacity() };
+        let used = unsafe { self.used() };
+        let reserved = unsafe { self.reserved() };
+        let capacity = current.add(used, extend, reserved).unwrap_or_else(|| {
+            crate::internal::alloc_debug_assert!(false);
+            // SAFETY: fallback preserves existing wrapping behavior if violated.
+            unsafe { PageCapacity::new_unchecked(current.get().wrapping_add(extend)) }
+        });
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).capacity), capacity.get()) };
+        capacity
     }
 
     /// # Safety
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn reserved(self) -> ReservedBlockCount {
-        unsafe { Page::reserved_count(self.as_ptr()) }
+        ReservedBlockCount::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).reserved)) })
+    }
+
+    /// # Safety
+    /// The page pointer must refer to live writable page metadata with exclusive
+    /// access to `reserved`.
+    #[inline(always)]
+    pub(crate) unsafe fn set_reserved(self, reserved: ReservedBlockCount) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).reserved), reserved.get()) };
     }
 
     /// # Safety
@@ -296,7 +331,7 @@ impl PagePtr {
     /// initialized `keys` field must be stable and readable for this snapshot.
     #[inline(always)]
     pub(crate) unsafe fn keys(self) -> PageKeys {
-        unsafe { Page::keys(self.as_ptr()) }
+        unsafe { PageKeysSlot::read(ptr::addr_of!((*self.as_ptr()).keys)) }
     }
 
     /// # Safety
@@ -306,7 +341,88 @@ impl PagePtr {
     /// replace that field before any encoded-list operation can observe it.
     #[inline(always)]
     pub(crate) unsafe fn set_keys(self, keys: PageKeys) {
-        unsafe { Page::set_keys(self.as_ptr(), keys) }
+        unsafe { PageKeysSlot::write(ptr::addr_of_mut!((*self.as_ptr()).keys), keys) }
+    }
+
+    /// Returns `None` when the page is fully committed up front, or `Some(bytes)`
+    /// when lazy incremental commit has committed `bytes` so far.
+    ///
+    /// # Safety
+    /// The page pointer must refer to valid page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn slice_committed(self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slice_committed)) })
+    }
+
+    /// # Safety
+    /// The page pointer must refer to writable page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_slice_committed(self, committed: Option<NonZeroUsize>) {
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*self.as_ptr()).slice_committed),
+                committed.map_or(0, NonZeroUsize::get),
+            );
+        }
+    }
+
+    /// Returns `None` when the page is not pending retirement, or `Some(countdown)`
+    /// for an active retirement countdown.
+    ///
+    /// # Safety
+    /// The page pointer must refer to valid page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn retire_expire(self) -> Option<NonZeroU8> {
+        NonZeroU8::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).retire_expire)) })
+    }
+
+    /// # Safety
+    /// The page pointer must refer to writable page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_retire_expire(self, expire: Option<NonZeroU8>) {
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*self.as_ptr()).retire_expire),
+                expire.map_or(0, NonZeroU8::get),
+            );
+        }
+    }
+
+    /// # Safety
+    /// The page pointer must refer to writable page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn reset_retire_expire(self) {
+        unsafe { self.set_retire_expire(None) };
+    }
+
+    /// Decrements a live retirement countdown, returning `None` once it reaches
+    /// zero or `Some(remaining)` while still pending.
+    ///
+    /// # Safety
+    /// The page pointer must refer to writable page metadata with a nonzero
+    /// retirement countdown.
+    #[inline(always)]
+    pub(crate) unsafe fn decrement_retire_expire(self) -> Option<NonZeroU8> {
+        unsafe {
+            let current = ptr::read(ptr::addr_of!((*self.as_ptr()).retire_expire));
+            crate::internal::alloc_debug_assert!(current > 0);
+            let next = NonZeroU8::new(current - 1);
+            self.set_retire_expire(next);
+            next
+        }
+    }
+
+    /// Returns the owning heap of this page (falling back to the process main
+    /// heap when `(*page).heap` is null).
+    ///
+    /// # Safety
+    /// The page pointer must refer to live page metadata owned by this allocator.
+    #[inline]
+    pub(crate) unsafe fn heap(self) -> HeapPtr {
+        unsafe {
+            HeapPtr::new(ptr::read(ptr::addr_of!((*self.as_ptr()).heap)))
+                .unwrap_or_else(crate::allocator::init::heap_main)
+        }
     }
 
     /// # Safety
@@ -515,7 +631,7 @@ impl PagePtr {
             (*raw).theap = theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr);
             let owner = match theap {
                 Some(theap) => {
-                    let tid = (*ThreadHeap::tld_local(theap.as_ptr())).thread_id;
+                    let tid = (*theap.tld_local().as_ptr()).thread_id;
                     let thread_id = ThreadId::new(tid).unwrap_or_else(|| {
                         crate::internal::alloc_debug_assert!(false);
                         // SAFETY: local thread-heap ownership requires TLD initialization
@@ -558,7 +674,9 @@ impl PagePtr {
 define_ptr_wrapper!(
     BlockPtr,
     Block,
-    "Non-null block pointer, block-aligned for its page"
+    "Non-null block pointer, block-aligned for its page",
+    new,
+    from_non_null
 );
 
 impl BlockPtr {
@@ -573,7 +691,7 @@ impl BlockPtr {
     #[inline(always)]
     pub(crate) unsafe fn next(self, page: PagePtr) -> Option<BlockPtr> {
         let keys = unsafe { page.keys() };
-        BlockPtr::new(unsafe { block_next_with_keys(page.as_ptr(), self.as_ptr(), keys.as_raw()) })
+        BlockPtr::new(unsafe { block_next_with_keys(page, self, keys) })
     }
 
     /// # Safety
@@ -583,16 +701,36 @@ impl BlockPtr {
     /// free-list domain.
     #[inline(always)]
     pub(crate) unsafe fn set_next(self, page: PagePtr, next: Option<BlockPtr>) {
-        unsafe { set_block_next_ptr(page, self, next) };
+        let keys = unsafe { page.keys() };
+        unsafe { set_block_next_with_keys(page, self, next, keys) };
+    }
+
+    /// Returns true if `user` is a guarded allocation inside this block.
+    ///
+    /// # Safety
+    /// `self` and `user` must refer to the same allocated block when guarded
+    /// allocation is enabled.
+    #[inline]
+    pub(crate) unsafe fn is_guarded(self, user: UserPtr) -> bool {
+        if !crate::internal::GUARDED_MODE {
+            return false;
+        }
+        unsafe {
+            let offset = user.as_ptr().offset_from(self.as_ptr().cast::<u8>());
+            offset >= core::mem::size_of::<Block>() as isize && BlockTag::is_guarded(self)
+        }
     }
 }
-define_ptr_wrapper!(HeapPtr, HeapMeta, "Non-null raw heap metadata");
+define_ptr_wrapper!(
+    HeapPtr,
+    HeapMeta,
+    "Non-null raw heap metadata",
+    new,
+    from_non_null,
+    as_non_null
+);
 
 impl HeapPtr {
-    #[inline(always)]
-    pub(crate) fn as_non_null(self) -> NonNull<HeapMeta> {
-        self.0
-    }
     /// # Safety
     /// The heap pointer must refer to initialized heap metadata.
     #[inline(always)]
@@ -649,19 +787,76 @@ impl HeapPtr {
         // projecting its initialized stats field creates only a raw pointer.
         unsafe { ptr::addr_of!((*raw).stats) }
     }
+
+    /// # Safety
+    /// The heap pointer must refer to live initialized `HeapMeta` storage for `'a`.
+    #[inline(always)]
+    pub(crate) unsafe fn abandoned_count_cell<'a>(self, bin: Bin) -> &'a AtomicUsize {
+        // SAFETY: projects directly to the atomic element without creating `&HeapMeta`.
+        unsafe { &(*self.as_ptr()).abandoned_count[bin.as_usize()] }
+    }
+
+    /// # Safety
+    /// The heap pointer must refer to live initialized `HeapMeta` storage for `'a`.
+    #[inline(always)]
+    pub(crate) unsafe fn arena_pages_slot<'a>(self, idx: ArenaIndex) -> &'a AtomicPtr<ArenaPages> {
+        // SAFETY: projects directly to the atomic element without creating `&HeapMeta`.
+        unsafe { &(*self.as_ptr()).arena_pages[idx.get() as usize] }
+    }
 }
 
 define_ptr_wrapper!(
     ThreadHeapPtr,
     ThreadHeap,
-    "Non-null raw thread heap metadata"
+    "Non-null raw thread heap metadata",
+    new,
+    from_non_null,
+    as_non_null
 );
 
 impl ThreadHeapPtr {
+    /// The owning heap of this thread-heap, loaded with acquire ordering.
+    ///
+    /// # Safety
+    /// `self` must point to a valid `ThreadHeap`.
     #[inline(always)]
-    pub(crate) fn as_non_null(self) -> NonNull<ThreadHeap> {
-        self.0
+    pub(crate) unsafe fn heap(self) -> Option<HeapPtr> {
+        HeapPtr::new(unsafe { (*self.as_ptr()).heap.load(Ordering::Acquire) })
     }
+
+    /// Whether this thread-heap is currently bound to a live owning heap
+    /// (as opposed to the empty sentinel or a detached thread-heap).
+    ///
+    /// # Safety
+    /// `self` must point to a valid `ThreadHeap`.
+    #[inline(always)]
+    pub(crate) unsafe fn is_initialized(self) -> bool {
+        unsafe { self.heap().is_some() }
+    }
+
+    /// The thread-local data (`tld`) of this thread-heap, loaded with acquire
+    /// ordering so concurrent teardown (`set_tld(None)`) is race-free.
+    ///
+    /// # Safety
+    /// `self` must point to a valid `ThreadHeap`.
+    #[inline(always)]
+    pub(crate) unsafe fn tld(self) -> Option<TldPtr> {
+        TldPtr::new(unsafe { (*self.as_ptr()).tld.load(Ordering::Acquire) })
+    }
+
+    /// The thread-local data (`tld`) of a live current-thread or sentinel
+    /// thread-heap, loaded with relaxed ordering.
+    ///
+    /// # Safety
+    /// `self` must point to a live `ThreadHeap` whose `tld` pointer is non-null
+    /// and stable on this thread.
+    #[inline(always)]
+    pub(crate) unsafe fn tld_local(self) -> TldPtr {
+        let raw = unsafe { (*self.as_ptr()).tld.load(Ordering::Relaxed) };
+        crate::internal::alloc_debug_assert!(!raw.is_null());
+        unsafe { TldPtr::new_unchecked(raw) }
+    }
+
     /// # Safety
     /// The thread-heap pointer must refer to writable thread-heap metadata.
     #[inline(always)]
@@ -749,7 +944,7 @@ impl ThreadHeapPtr {
         unsafe { ptr::addr_of_mut!((*raw).stats) }
     }
 }
-define_ptr_wrapper!(TldPtr, Tld, "Non-null thread-local data");
+define_ptr_wrapper!(TldPtr, Tld, "Non-null thread-local data", new);
 
 impl TldPtr {
     /// # Safety
@@ -781,9 +976,21 @@ impl TldPtr {
         unsafe { &(*raw).theaps_lock }
     }
 }
-define_ptr_wrapper!(ArenaPtr, Arena, "Non-null raw arena metadata");
+define_ptr_wrapper!(ArenaPtr, Arena, "Non-null raw arena metadata", new);
 
 impl ArenaPtr {
+    /// # Safety
+    /// The arena pointer must refer to live initialized `Arena` storage with a
+    /// stable `index` field.
+    #[inline(always)]
+    pub(crate) unsafe fn index(self) -> ArenaIndex {
+        // SAFETY: reads only the immutable `index` field without creating `&Arena`.
+        let index = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).index)) };
+        crate::internal::alloc_debug_assert!(index < MAX_ARENAS);
+        // SAFETY: `index < MAX_ARENAS` is asserted above and enforced at registration.
+        unsafe { ArenaIndex::new_unchecked(index as u16) }
+    }
+
     /// # Safety
     /// The arena pointer must refer to writable arena metadata.
     #[inline(always)]
@@ -813,7 +1020,7 @@ impl ArenaPtr {
         })
     }
 }
-define_ptr_wrapper!(SubprocPtr, Subproc, "Non-null raw subproc metadata");
+define_ptr_wrapper!(SubprocPtr, Subproc, "Non-null raw subproc metadata", new);
 
 impl SubprocPtr {
     /// # Safety
@@ -831,16 +1038,6 @@ impl SubprocPtr {
     pub(crate) unsafe fn arena_reserve_lock<'a>(self) -> &'a AllocLock {
         let raw = self.as_ptr();
         unsafe { &(*raw).arena_reserve_lock }
-    }
-
-    /// # Safety
-    /// The subproc pointer must refer to initialized subproc metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn heaps(self) -> Option<HeapPtr> {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized subprocess live and its heap
-        // list head stable while this raw pointer value is copied.
-        HeapPtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).heaps)) })
     }
 
     /// # Safety
@@ -869,6 +1066,21 @@ impl SubprocPtr {
     }
 
     /// # Safety
+    /// The subproc pointer must refer to live initialized `Subproc` storage for `'a`.
+    #[inline(always)]
+    pub(crate) unsafe fn arena_slot<'a>(self, idx: ArenaIndex) -> &'a AtomicPtr<Arena> {
+        // SAFETY: projects directly to the atomic element without creating `&Subproc`.
+        unsafe { &(*self.as_ptr()).arenas[idx.get() as usize] }
+    }
+
+    /// # Safety
+    /// The subproc pointer must refer to live initialized `Subproc` storage.
+    #[inline(always)]
+    pub(crate) unsafe fn arena_at(self, idx: ArenaIndex) -> Option<ArenaPtr> {
+        ArenaPtr::new(unsafe { self.arena_slot(idx).load(Ordering::Acquire) })
+    }
+
+    /// # Safety
     /// The subproc pointer must refer to subproc metadata whose stats field is valid.
     #[inline(always)]
     pub(crate) unsafe fn stats(self) -> *const AtomicStats {
@@ -878,7 +1090,7 @@ impl SubprocPtr {
         unsafe { ptr::addr_of!((*raw).stats) }
     }
 }
-define_ptr_wrapper!(PageQueuePtr, PageQueue, "Non-null page queue", no_new);
+define_ptr_wrapper!(PageQueuePtr, PageQueue, "Non-null page queue");
 
 impl PageQueuePtr {
     /// # Safety
@@ -942,6 +1154,31 @@ impl PageQueuePtr {
         }
     }
 
+    /// Walk this queue and return true if `page` is currently linked in it.
+    ///
+    /// # Safety
+    /// The queue and every reachable page's forward/backward links must remain
+    /// live, initialized, and stable throughout traversal.
+    #[inline]
+    pub(crate) unsafe fn contains(self, page: PagePtr) -> bool {
+        for list_ptr in unsafe { self.iter() } {
+            crate::internal::alloc_debug_assert!(unsafe {
+                list_ptr
+                    .queue_next()
+                    .is_none_or(|next| next.queue_prev() == Some(list_ptr))
+            });
+            crate::internal::alloc_debug_assert!(unsafe {
+                list_ptr
+                    .queue_prev()
+                    .is_none_or(|prev| prev.queue_next() == Some(list_ptr))
+            });
+            if list_ptr == page {
+                return true;
+            }
+        }
+        false
+    }
+
     #[cfg(test)]
     /// # Safety
     /// The page-queue pointer must refer to initialized page-queue metadata.
@@ -980,11 +1217,11 @@ impl PageQueuePtr {
 
 define_ptr_wrapper!(
     UserPtr,
-    c_void,
+    u8,
     "Non-null pointer returned to/from user",
-    no_new
+    as_non_null
 );
-define_ptr_wrapper!(PageStart, u8, "Start of page block area", no_new);
+define_ptr_wrapper!(PageStart, u8, "Start of page block area");
 
 impl PageStart {
     /// The block at `addr` in this page, carrying the page start's provenance
@@ -998,28 +1235,15 @@ impl PageStart {
         unsafe { BlockPtr::new_unchecked(self.as_ptr().with_addr(addr).cast::<Block>()) }
     }
 }
-define_ptr_wrapper!(SliceStart, u8, "Aligned arena slice start", no_new);
-
-impl SliceStart {
-    #[inline(always)]
-    pub(crate) const fn as_non_null(self) -> NonNull<u8> {
-        self.0
-    }
-}
-
-define_ptr_wrapper!(OsMemPtr, u8, "OS allocation base");
-
-impl OsMemPtr {
-    #[inline(always)]
-    pub(crate) const fn from_non_null(ptr: NonNull<u8>) -> Self {
-        Self(ptr)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn as_non_null(self) -> NonNull<u8> {
-        self.0
-    }
-}
+define_ptr_wrapper!(SliceStart, u8, "Aligned arena slice start", as_non_null);
+define_ptr_wrapper!(
+    OsMemPtr,
+    u8,
+    "OS allocation base",
+    new,
+    from_non_null,
+    as_non_null
+);
 
 /// Geometry for a non-null start and a non-overflowing half-open exposed-address interval.
 ///

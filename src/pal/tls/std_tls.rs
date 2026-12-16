@@ -2,7 +2,6 @@
 //! foreign calls the native backends use.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,7 +9,7 @@ use crate::pal::contract::{self, ThreadSlot};
 use crate::types::ThreadId;
 
 std::thread_local! {
-    static SLOTS: [Cell<*mut c_void>; ThreadSlot::COUNT] =
+    static SLOTS: [Cell<*mut u8>; ThreadSlot::COUNT] =
         const { [const { Cell::new(ptr::null_mut()) }; ThreadSlot::COUNT] };
     static THREAD_ID: Cell<usize> = const { Cell::new(0) };
 }
@@ -21,12 +20,12 @@ impl contract::Tls for Tls {
     const INIT_AS_NULL: bool = true;
 
     #[inline]
-    fn get<const SLOT: usize>() -> *mut c_void {
+    fn get<const SLOT: usize>() -> *mut u8 {
         SLOTS.with(|slots| slots[SLOT].get())
     }
 
     #[inline]
-    fn set<const SLOT: usize>(value: *mut c_void) {
+    fn set<const SLOT: usize>(value: *mut u8) {
         SLOTS.with(|slots| slots[SLOT].set(value));
     }
 

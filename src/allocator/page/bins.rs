@@ -1,7 +1,21 @@
 use core::mem::size_of;
 
 use crate::allocator::stats::BIN_HUGE;
-use crate::types::{BIN_FULL, LARGE_MAX_OBJ_WORDS, PagePtr};
+use crate::internal::words_for_bytes;
+use crate::types::{BIN_FULL, DirectBin, LARGE_MAX_OBJ_WORDS, PAGES_DIRECT, PaddedSize, PagePtr};
+
+#[inline(always)]
+pub(crate) fn direct_bin_from_size(size: usize) -> DirectBin {
+    let idx = words_for_bytes(size);
+    crate::internal::alloc_debug_assert!(idx < PAGES_DIRECT);
+    crate::internal::alloc_debug_assert!(u16::try_from(idx).is_ok());
+    unsafe { DirectBin::new_unchecked(idx as u16) }
+}
+
+#[inline(always)]
+pub(crate) fn direct_bin_from_padded(padded: PaddedSize) -> DirectBin {
+    direct_bin_from_size(padded.get())
+}
 
 /// Word count for each normal page-queue bin plus the huge sentinel bin.
 const PAGE_QUEUE_WORD_SIZES: [usize; BIN_HUGE + 1] = [

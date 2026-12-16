@@ -4,11 +4,12 @@ use crate::allocator::options::{OptionId, option_get, option_get_fast};
 use crate::allocator::page::SMALL_MAX_OBJ_SIZE;
 use crate::types::SMALL_SIZE_MAX;
 use crate::types::{
-    BlockSize, PageCapacity, PageReclaimLimit, PageReclaimOnFree, ReservedBlockCount,
+    BlockSize, PageCapacity, PageFullRetain, PageReclaimLimit, PageReclaimOnFree,
+    ReservedBlockCount,
 };
 
 use super::{
-    GenericMaintenanceInterval, PageExtendCount, PageFullRetain, ReclaimContext, RemoteCollectMode,
+    GenericMaintenanceInterval, PageExtendCount, ReclaimContext, RemoteCollectMode,
     ThreadHeapPolicy,
 };
 
@@ -40,7 +41,7 @@ impl CompatPolicy {
     }
 
     pub(super) const fn generic_collect_limit_from_raw(raw: i64) -> GenericMaintenanceInterval {
-        GenericMaintenanceInterval::new(clamp_i64(raw, 1, 1_000_000))
+        GenericMaintenanceInterval::new(clamp_i64(raw, 1, 1_000_000) as u64)
     }
 
     #[inline]
@@ -59,16 +60,6 @@ impl CompatPolicy {
             reclaim_on_free >= 0,
             allow_abandon >= 0,
             PageFullRetain::new(clamp_i64(full_retain, -1, 32)),
-        )
-    }
-
-    #[inline(always)]
-    pub(crate) const fn adjust_for_thread_pool(policy: ThreadHeapPolicy) -> ThreadHeapPolicy {
-        let retain = policy.page_full_retain().get();
-        ThreadHeapPolicy::new(
-            policy.allow_page_reclaim(),
-            policy.allow_page_abandon(),
-            PageFullRetain::new(if retain > 0 { retain / 4 } else { retain }),
         )
     }
 
@@ -106,8 +97,7 @@ impl CompatPolicy {
         if block_size.get() > SMALL_MAX_OBJ_SIZE {
             0
         } else {
-            let retain = configured.get();
-            if retain > 0 { retain as usize } else { 0 }
+            configured.count()
         }
     }
 

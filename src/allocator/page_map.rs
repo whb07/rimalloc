@@ -1,6 +1,5 @@
 //! Page map management.
 
-use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
@@ -29,7 +28,7 @@ use crate::types::{PAGE_ALIGN, Page};
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
 #[inline(always)]
-pub(crate) unsafe fn lookup_registered_page(p: *const c_void) -> Option<PagePtr> {
+pub(crate) unsafe fn lookup_registered_page<T>(p: *const T) -> Option<PagePtr> {
     if p.is_null() {
         return None;
     }
@@ -57,7 +56,7 @@ pub(crate) unsafe fn lookup_registered_page(p: *const c_void) -> Option<PagePtr>
 ///
 /// `p` may be null or arbitrary. The page map must be initialized and not
 /// concurrently destroyed while this lookup runs.
-pub(crate) unsafe fn is_in_heap_region(p: *const c_void) -> bool {
+pub(crate) unsafe fn is_in_heap_region<T>(p: *const T) -> bool {
     unsafe { lookup_registered_page(p) }.is_some()
 }
 
@@ -94,7 +93,7 @@ pub(crate) unsafe fn page_map_load_slot(
 /// (`PAGE_MAP`, top-level submap slot, and submap entry) already happen-before
 /// this lookup via allocation and program hand-off.
 #[inline(always)]
-pub(crate) unsafe fn lookup_page_unchecked(p: *const c_void) -> *mut Page {
+pub(crate) unsafe fn lookup_page_unchecked<T>(p: *const T) -> Option<PagePtr> {
     unsafe {
         let location = PageMapLocation::from_ptr(p).unwrap_unchecked();
         // SAFETY: valid-pointer lookups are already ordered after
@@ -105,31 +104,21 @@ pub(crate) unsafe fn lookup_page_unchecked(p: *const c_void) -> *mut Page {
         // without hand-off must use `lookup_registered_page` (`Acquire`).
         let base = PAGE_MAP.load(Ordering::Relaxed);
         let sub = (*base.add(location.index().get())).load(Ordering::Relaxed);
-        (*sub.add(location.sub_index().get())).load(Ordering::Relaxed)
+        PagePtr::new((*sub.add(location.sub_index().get())).load(Ordering::Relaxed))
     }
-}
-
-/// # Safety
-/// `p` may be null or arbitrary. Concurrent unsafe page-map destruction must be
-/// excluded while this lookup runs.
-#[inline]
-pub(crate) unsafe fn lookup_page_checked(p: *const c_void) -> *mut Page {
-    unsafe { lookup_registered_page(p) }
-        .map(PagePtr::as_ptr)
-        .unwrap_or(ptr::null_mut())
 }
 
 /// # Safety
 /// `p` must be null or a pointer allocated by this allocator.
 #[inline]
-pub(crate) unsafe fn lookup_page(p: *const c_void) -> *mut Page {
+pub(crate) unsafe fn lookup_page<T>(p: *const T) -> Option<PagePtr> {
     unsafe {
         crate::internal::alloc_debug_assert!(p.is_null() || is_in_heap_region(p));
         if crate::internal::DEBUG_MODE
             || crate::internal::SECURE_MODE
             || crate::pal::HAS_FOREIGN_POINTERS
         {
-            lookup_page_checked(p)
+            lookup_registered_page(p)
         } else {
             lookup_page_unchecked(p)
         }
@@ -168,10 +157,11 @@ impl PublishedSubmap {
     }
 
     #[inline(always)]
-    unsafe fn store_release(&self, index: PageMapSubIndex, page: *mut Page) {
+    unsafe fn store_release(&self, index: PageMapSubIndex, page: Option<PagePtr>) {
+        let raw = page.map_or(ptr::null_mut(), PagePtr::as_ptr);
         // SAFETY: submap slots are read concurrently without a lock by
-        // `lookup_registered_page` and `lookup_page_checked`.
-        unsafe { (*self.slot_ptr(index).as_ptr()).store(page, Ordering::Release) };
+        // `lookup_registered_page`.
+        unsafe { (*self.slot_ptr(index).as_ptr()).store(raw, Ordering::Release) };
     }
 }
 
@@ -264,7 +254,7 @@ unsafe fn page_map_slice_range(page: PagePtr) -> Option<PageMapGetIndex> {
     let first_slice_offset = page_start.as_ptr().addr() % ARENA_SLICE_SIZE;
     let covered = first_slice_offset.checked_add(page_size)?;
     let slice_count = SliceCount::from_usize(slices_for_size(covered))?;
-    let location = PageMapLocation::from_ptr(page_start.as_ptr().cast::<c_void>())?;
+    let location = PageMapLocation::from_ptr(page_start.as_ptr())?;
     Some((location.index(), location.sub_index(), slice_count))
 }
 
@@ -430,11 +420,10 @@ pub(crate) unsafe fn page_map_init() -> bool {
         }
         .is_err()
         {
+            crate::allocator::init::subproc_stats()
+                .committed
+                .decrease(submap_size);
             unsafe {
-                let subproc = crate::allocator::init::current_subproc();
-                if !subproc.is_null() {
-                    (*subproc).stats.committed.decrease(submap_size);
-                }
                 os_free_with_commit(base.cast::<u8>(), reserve_size, false, memid, None);
             }
             drop(meta);
@@ -454,7 +443,7 @@ pub(crate) unsafe fn page_map_init() -> bool {
     drop(meta);
 
     crate::internal::alloc_debug_assert!(
-        unsafe { crate::allocator::page_map::lookup_page(ptr::null()) }.is_null()
+        unsafe { crate::allocator::page_map::lookup_page(ptr::null::<u8>()) }.is_none()
     );
     true
 }
@@ -469,7 +458,7 @@ pub(crate) unsafe fn page_map_init() -> bool {
 /// The process must be initialized, the page map not concurrently destroyed,
 /// and no other thread creating it.
 #[cfg(rimalloc_pal = "hooks")]
-pub(crate) unsafe fn page_map_ensure_range(start: *const c_void, len: usize) -> bool {
+pub(crate) unsafe fn page_map_ensure_range(start: *const u8, len: usize) -> bool {
     if len == 0 {
         return true;
     }
@@ -607,7 +596,7 @@ unsafe fn page_map_ensure_submap_at(idx: crate::types::PageMapIndex) -> Option<P
 }
 
 unsafe fn page_map_write_range(
-    page: *mut Page,
+    page: Option<PagePtr>,
     mut idx: crate::types::PageMapIndex,
     mut sub_idx: crate::types::PageMapSubIndex,
     slice_count: crate::types::SliceCount,
@@ -649,7 +638,6 @@ unsafe fn page_map_write_range(
 /// initialized and stable for registration.
 #[inline(never)]
 pub(crate) unsafe fn page_map_register(page: PagePtr) -> bool {
-    let page_raw = page.as_ptr();
     crate::internal::alloc_debug_assert!(unsafe { ptr_is_aligned(page.slice_start(), PAGE_ALIGN) });
     if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { page_map_init() } {
         return false;
@@ -659,8 +647,8 @@ pub(crate) unsafe fn page_map_register(page: PagePtr) -> bool {
         crate::internal::alloc_debug_assert!(false);
         return false;
     };
-    if !unsafe { page_map_write_range(page_raw, idx, sub_idx, slice_count) } {
-        unsafe { page_map_write_range(ptr::null_mut(), idx, sub_idx, slice_count) };
+    if !unsafe { page_map_write_range(Some(page), idx, sub_idx, slice_count) } {
+        unsafe { page_map_write_range(None, idx, sub_idx, slice_count) };
         return false;
     }
     true
@@ -682,7 +670,7 @@ pub(crate) unsafe fn page_map_unregister(page: PagePtr) {
         crate::internal::alloc_debug_assert!(false);
         return;
     };
-    unsafe { page_map_write_range(ptr::null_mut(), idx, sub_idx, slice_count) };
+    unsafe { page_map_write_range(None, idx, sub_idx, slice_count) };
 }
 
 /// A count that grows by exactly the bytes the page map commits as it covers
@@ -816,30 +804,25 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x9A6E_0001);
         let stack_word = 0usize;
         let samples = [
-            ptr::null::<c_void>(),
-            ptr::from_ref(&stack_word).cast::<c_void>(),
-            ptr::dangling::<u8>().cast::<c_void>(),
-            ptr::without_provenance::<c_void>(usize::MAX),
-            ptr::without_provenance::<c_void>(1usize << 47),
-            ptr::without_provenance::<c_void>(0x0001_6b00_0000),
+            ptr::null::<u8>(),
+            ptr::from_ref(&stack_word).cast::<u8>(),
+            ptr::dangling::<u8>(),
+            ptr::without_provenance::<u8>(usize::MAX),
+            ptr::without_provenance::<u8>(1usize << 47),
+            ptr::without_provenance::<u8>(0x0001_6b00_0000),
         ];
         for p in samples {
-            // SAFETY: `lookup_page_checked` and `lookup_registered_page`
-            // must safely reject null, uninitialized, uncommitted, or
-            // out-of-range pointers.
+            // SAFETY: `lookup_registered_page` must safely reject null,
+            // uninitialized, uncommitted, or out-of-range pointers.
             unsafe {
-                assert!(crate::allocator::page_map::lookup_page_checked(p).is_null());
                 assert!(lookup_registered_page(p).is_none());
             }
         }
         for _ in 0..64 {
             let raw = rng.r#gen::<usize>();
-            let p = ptr::without_provenance::<c_void>(raw);
+            let p = ptr::without_provenance::<u8>(raw);
             // SAFETY: arbitrary address lookup must not dereference null or OOB.
-            let checked = unsafe { crate::allocator::page_map::lookup_page_checked(p) };
-            let registered =
-                unsafe { lookup_registered_page(p) }.map_or(ptr::null_mut(), PagePtr::as_ptr);
-            assert_eq!(checked, registered);
+            let _ = unsafe { lookup_registered_page(p) };
         }
     }
 

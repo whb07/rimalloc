@@ -518,6 +518,61 @@ pub(crate) fn option_disable(option: OptionId) {
     option_set_enabled(option, false);
 }
 
+/// Test-only scope for changing process-global options. Holding one serializes the tests that
+/// change them; dropping it puts every option set through it, and that option's clamped peer,
+/// back as it was, initialization state included.
+#[cfg(test)]
+pub(crate) struct OptionOverrides {
+    saved: [(i64, u8); OptionId::COUNT],
+    changed: u64,
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl OptionOverrides {
+    pub(crate) fn lock() -> Self {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        const { assert!(OptionId::COUNT <= u64::BITS as usize) };
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = OPTIONS_LOCK.lock();
+        Self {
+            saved: core::array::from_fn(|i| {
+                (
+                    OPTION_VALUES[i].load(Ordering::Relaxed),
+                    OPTION_INITS[i].load(Ordering::Acquire),
+                )
+            }),
+            changed: 0,
+            _serial: serial,
+        }
+    }
+
+    pub(crate) fn set(&mut self, option: OptionId, value: i64) {
+        // Setting one guarded bound can move the other (`set_option_locked`).
+        let peers = (1 << OptionId::GuardedMin.index()) | (1 << OptionId::GuardedMax.index());
+        let bit = 1 << option.index();
+        self.changed |= if bit & peers != 0 { peers } else { bit };
+        option_set(option, value);
+    }
+
+    pub(crate) fn set_enabled(&mut self, option: OptionId, enable: bool) {
+        self.set(option, i64::from(enable));
+    }
+}
+
+#[cfg(test)]
+impl Drop for OptionOverrides {
+    fn drop(&mut self) {
+        let _lock = OPTIONS_LOCK.lock();
+        for (i, &(value, init)) in self.saved.iter().enumerate() {
+            if self.changed & (1 << i) != 0 {
+                OPTION_VALUES[i].store(value, Ordering::Relaxed);
+                OPTION_INITS[i].store(init, Ordering::Release);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,17 +602,11 @@ mod tests {
 
     #[test]
     fn env_init_clamp_preserves_uninit_peer_for_guarded_bounds() {
+        // Setting either bound through the guard has it restore both.
+        let mut options = OptionOverrides::lock();
+        options.set(OptionId::GuardedMin, 0);
         let _lock = OPTIONS_LOCK.lock();
-        let saved_min = (
-            option_value_load(OptionId::GuardedMin),
-            option_init_load(OptionId::GuardedMin),
-        );
-        let saved_max = (
-            option_value_load(OptionId::GuardedMax),
-            option_init_load(OptionId::GuardedMax),
-        );
 
-        option_value_store(OptionId::GuardedMin, 0);
         option_init_store(OptionId::GuardedMin, OptionInit::Uninit);
         option_value_store(OptionId::GuardedMax, GIB as i64);
         option_init_store(OptionId::GuardedMax, OptionInit::Uninit);
@@ -578,11 +627,6 @@ mod tests {
             option_init_load(OptionId::GuardedMax),
             OptionInit::Initialized
         );
-
-        option_value_store(OptionId::GuardedMin, saved_min.0);
-        option_init_store(OptionId::GuardedMin, saved_min.1);
-        option_value_store(OptionId::GuardedMax, saved_max.0);
-        option_init_store(OptionId::GuardedMax, saved_max.1);
     }
 
     /// Property test: `parse_option_value` must never panic on arbitrary UTF-8 inputs

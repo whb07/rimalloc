@@ -9,7 +9,7 @@ only `heap_destroy` (called by `Heap::drop` in the safe API and by
 `rimalloc_heap_destroy` in the C API). Destruction:
 
 1. unlinks the heap from `subproc.heaps` and frees its theaps
-   (`heap_destroy` → `heap_free_theaps`). For each theap with
+   (`heap_destroy` → `drain_heap_theaps`). For each theap with
    live pages, `theap_detach_pages_for_teardown` clears its queues,
    sets the owned bit on every active page (`claim_ownership`), clears
    `page->theap` (marking the page abandoned), and pushes non-arena (OS) pages

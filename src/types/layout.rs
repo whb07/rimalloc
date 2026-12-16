@@ -86,6 +86,16 @@ impl Zeroed {
     }
 }
 
+/// Policy for handling a reallocation that fits inside the existing block.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ShrinkPolicy {
+    /// Relocate to a smaller size class when the new size drops below half of
+    /// the current usable capacity.
+    MayShrink,
+    /// Keep the existing block in place whenever the new size fits.
+    KeepInPlace,
+}
+
 /// Internal errors when creating allocator layout structures.
 ///
 /// This is intentionally separate from the public safe facade's
@@ -225,55 +235,11 @@ impl LayoutRequest {
     }
 }
 
-#[cfg(any(test, rimalloc_export_msvc_aliases))]
-#[derive(Clone, Copy)]
-pub(crate) struct CallocRequest {
-    layout: LayoutRequest,
-}
-
-#[cfg(any(test, rimalloc_export_msvc_aliases))]
-impl CallocRequest {
-    #[cfg(test)]
-    pub(crate) fn new(count: usize, size: usize) -> Result<Self, LayoutError> {
-        let total_size = count.checked_mul(size).ok_or(LayoutError::SizeOverflow)?;
-        Self::from_checked_total(total_size)
-    }
-
-    /// Builds a zeroing request for a precomputed total size.
-    #[inline]
-    pub(crate) fn from_checked_total(total_size: usize) -> Result<Self, LayoutError> {
-        let layout = LayoutRequest::zalloc(total_size)?;
-        Ok(Self { layout })
-    }
-
-    pub(crate) fn total(self) -> RequestedSize {
-        self.layout.requested()
-    }
-
-    pub(crate) fn layout(self) -> LayoutRequest {
-        self.layout
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct OldAllocation {
     ptr: UserPtr,
     usable: UsableSize,
     page: PagePtr,
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct PreserveBytes(usize);
-
-impl PreserveBytes {
-    pub(crate) fn new(old: UsableSize, new: RequestedSize) -> Self {
-        Self(usize::min(old.get(), new.get()))
-    }
-
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
 }
 
 impl OldAllocation {
@@ -301,64 +267,6 @@ impl OldAllocation {
 
     pub(crate) fn page(self) -> PagePtr {
         self.page
-    }
-}
-
-/// Generic malloc flags enforcing mutual exclusion of alignment bits and zeroing bit.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MallocGenericFlags(usize);
-
-impl MallocGenericFlags {
-    const ZERO_BIT: usize = 1;
-
-    #[inline(always)]
-    pub(crate) fn new(zeroed: Zeroed, huge_alignment: Option<Alignment>) -> Self {
-        let z = if zeroed == Zeroed::Yes {
-            Self::ZERO_BIT
-        } else {
-            0
-        };
-        let align_raw = huge_alignment.map_or(0, Alignment::get);
-        crate::internal::alloc_debug_assert!(
-            (align_raw & Self::ZERO_BIT) == 0,
-            "huge alignment must not collide with the zeroing flag"
-        );
-        Self(z | align_raw)
-    }
-
-    /// Decode the raw C-compatible flag word. Bit 0 selects zeroing and every
-    /// remaining bit is retained as the huge-alignment payload; consumers
-    /// validate that payload before using it as an alignment.
-    #[inline(always)]
-    pub(crate) fn from_raw(raw: usize) -> Self {
-        Self(raw)
-    }
-
-    #[inline(always)]
-    pub(crate) fn zeroed(self) -> Zeroed {
-        if (self.0 & Self::ZERO_BIT) != 0 {
-            Zeroed::Yes
-        } else {
-            Zeroed::No
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) const fn has_huge_alignment(self) -> bool {
-        (self.0 & !Self::ZERO_BIT) != 0
-    }
-
-    #[inline(always)]
-    pub(crate) fn huge_alignment(self) -> Result<Option<Alignment>, LayoutError> {
-        let raw = self.0 & !Self::ZERO_BIT;
-        if raw == 0 {
-            Ok(None)
-        } else {
-            Alignment::new(raw)
-                .map(Some)
-                .ok_or(LayoutError::AlignmentInvalid)
-        }
     }
 }
 

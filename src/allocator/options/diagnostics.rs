@@ -2,7 +2,7 @@
 
 use core::fmt;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::allocator::init::{current_thread_id, is_main_thread, is_preloading};
 use crate::internal::DEBUG_MODE;
@@ -35,10 +35,43 @@ static DELAYED_OUTPUT: AllocMutex<DelayedOutput> = AllocMutex::new(DelayedOutput
 /// Whether messages go to the platform's diagnostic output. Until then they
 /// are kept in `DELAYED_OUTPUT`.
 static OUT_TO_STDERR: AtomicBool = AtomicBool::new(false);
-static MAX_ERROR_COUNT: AtomicI64 = AtomicI64::new(16);
-static MAX_WARNING_COUNT: AtomicI64 = AtomicI64::new(16);
-static ERROR_COUNT: AtomicUsize = AtomicUsize::new(0);
-static WARNING_COUNT: AtomicUsize = AtomicUsize::new(0);
+struct MessageThrottle {
+    /// Maximum number of messages (`usize::MAX` means unlimited, matching `< 0`).
+    limit: AtomicUsize,
+    count: AtomicUsize,
+}
+
+impl MessageThrottle {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit: AtomicUsize::new(limit),
+            count: AtomicUsize::new(0),
+        }
+    }
+
+    fn configure(&self, raw_limit: i64) {
+        let limit = usize::try_from(raw_limit).unwrap_or(usize::MAX);
+        self.limit.store(limit, Ordering::Release);
+        self.count.store(0, Ordering::Release);
+    }
+
+    /// Always show when verbose; otherwise only when `show_errors` is enabled
+    /// and `count` has not exceeded `limit`.
+    fn should_show(&self) -> bool {
+        if storage::option_is_enabled(OptionId::Verbose) {
+            return true;
+        }
+        if !storage::option_is_enabled(OptionId::ShowErrors) {
+            return false;
+        }
+        let limit = self.limit.load(Ordering::Acquire);
+        let count = self.count.fetch_add(1, Ordering::AcqRel);
+        count <= limit
+    }
+}
+
+static ERROR_THROTTLE: MessageThrottle = MessageThrottle::new(16);
+static WARNING_THROTTLE: MessageThrottle = MessageThrottle::new(16);
 
 fn out_buf(msg: &[u8]) {
     let mut n = msg.len();
@@ -168,22 +201,8 @@ pub(crate) fn verbose_message(args: fmt::Arguments<'_>) {
     write_fmt(Some("mimalloc: "), args);
 }
 
-/// Error/warning throttle: always show when verbose, otherwise only when
-/// `show_errors` is enabled and `count` has not exceeded `max_count`.
-fn should_show(max_count: &AtomicI64, count: &AtomicUsize) -> bool {
-    if storage::option_is_enabled(OptionId::Verbose) {
-        return true;
-    }
-    if !storage::option_is_enabled(OptionId::ShowErrors) {
-        return false;
-    }
-    let max_count = max_count.load(Ordering::Acquire);
-    let count = count.fetch_add(1, Ordering::AcqRel);
-    !(max_count >= 0 && (count as u64) > (max_count as u64))
-}
-
 fn show_error_message(args: fmt::Arguments<'_>) {
-    if !should_show(&MAX_ERROR_COUNT, &ERROR_COUNT) {
+    if !ERROR_THROTTLE.should_show() {
         return;
     }
     write_thread_prefixed("mimalloc: error: ", args);
@@ -191,7 +210,7 @@ fn show_error_message(args: fmt::Arguments<'_>) {
 
 #[inline(never)]
 pub(crate) fn warning_message(args: fmt::Arguments<'_>) {
-    if !should_show(&MAX_WARNING_COUNT, &WARNING_COUNT) {
+    if !WARNING_THROTTLE.should_show() {
         return;
     }
     write_thread_prefixed("mimalloc: warning: ", args);
@@ -270,10 +289,8 @@ pub(crate) fn assert_fail(assertion: &str, file: &str, line: u32, func: Option<&
 }
 
 pub(super) fn configure_error_limits(max_errors: i64, max_warnings: i64) {
-    MAX_ERROR_COUNT.store(max_errors, Ordering::Release);
-    MAX_WARNING_COUNT.store(max_warnings, Ordering::Release);
-    ERROR_COUNT.store(0, Ordering::Release);
-    WARNING_COUNT.store(0, Ordering::Release);
+    ERROR_THROTTLE.configure(max_errors);
+    WARNING_THROTTLE.configure(max_warnings);
 }
 
 pub(super) fn add_stderr_output() {

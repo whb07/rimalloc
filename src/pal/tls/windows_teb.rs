@@ -56,13 +56,13 @@ fn allocate_index(slot: usize) -> u32 {
 ///
 /// The calling thread must have a live TEB.
 #[inline(always)]
-unsafe fn teb_slot_ptr(index: u32) -> *mut *mut c_void {
+unsafe fn teb_slot_ptr(index: u32) -> *mut *mut u8 {
     if index < sys::TLS_DIRECT_SLOTS {
         // SAFETY: `index < 64` is within the TEB's direct `TlsSlots` array.
         unsafe {
             sys::teb()
                 .add(sys::TEB_TLS_SLOTS)
-                .cast::<*mut c_void>()
+                .cast::<*mut u8>()
                 .add(index as usize)
         }
     } else if index < sys::TLS_DIRECT_SLOTS + sys::TLS_EXPANSION_SLOTS {
@@ -70,7 +70,7 @@ unsafe fn teb_slot_ptr(index: u32) -> *mut *mut c_void {
         let expansion = unsafe {
             sys::teb()
                 .add(sys::TEB_TLS_EXPANSION_SLOTS)
-                .cast::<*mut *mut c_void>()
+                .cast::<*mut *mut u8>()
                 .read()
         };
         if expansion.is_null() {
@@ -116,7 +116,7 @@ impl contract::Tls for Tls {
     }
 
     #[inline(always)]
-    fn get<const SLOT: usize>() -> *mut c_void {
+    fn get<const SLOT: usize>() -> *mut u8 {
         // Acquire pairs with `allocate_index`'s AcqRel CAS so any prior
         // `TlsFree` zeroing of a recycled slot happens before our TEB read.
         let index = INDEX[SLOT].load(Ordering::Acquire);
@@ -133,7 +133,7 @@ impl contract::Tls for Tls {
     }
 
     #[inline]
-    fn set<const SLOT: usize>(value: *mut c_void) {
+    fn set<const SLOT: usize>(value: *mut u8) {
         let mut index = INDEX[SLOT].load(Ordering::Acquire);
         if index == sys::TLS_OUT_OF_INDEXES {
             if value.is_null() {
@@ -160,7 +160,7 @@ impl contract::Tls for Tls {
             }
             // Only reached on a thread's first non-null write to an expansion
             // slot (`index >= 64`) when `TlsExpansionSlots` is not yet allocated.
-            let _ = sys::TlsSetValue(index, value);
+            let _ = sys::TlsSetValue(index, value.cast::<c_void>());
         }
     }
 

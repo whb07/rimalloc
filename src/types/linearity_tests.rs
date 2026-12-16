@@ -10,14 +10,12 @@ use super::page_states::{
     PageAbandonOutcome, PageForAbandon, PageHandle, RetiredPage, Uninit,
 };
 use super::validation::{
-    BlockForFree, FreeBlock, GuardedBlock, LocatedBlock, PointerLocation, PointerLookup,
-    PoppedBlock, ValidPointerLookup, ValidatedFree,
+    BlockForFree, FreeBlock, GuardedBlock, PointerLocation, PointerLookup, PoppedBlock,
+    ValidatedFree,
 };
 
 assert_not_impl_any!(GuardedBlock: Copy, Clone);
 assert_not_impl_any!(PointerLocation: Copy, Clone);
-assert_not_impl_any!(LocatedBlock: Copy, Clone);
-assert_not_impl_any!(ValidPointerLookup: Copy, Clone);
 assert_not_impl_any!(BlockForFree: Copy, Clone);
 assert_not_impl_any!(ValidatedFree: Copy, Clone);
 assert_not_impl_any!(PointerLookup: Copy, Clone);

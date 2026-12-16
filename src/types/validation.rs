@@ -87,46 +87,24 @@ pub(crate) enum PointerLocation {
     },
 }
 
-/// Block facts derived from a validated pointer location.
-#[derive(PartialEq, Eq, Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct LocatedBlock {
-    block: BlockPtr,
-    was_guarded: WasGuarded,
-    offset: BlockOffset,
-}
-
-impl LocatedBlock {
+impl PointerLocation {
     #[inline(always)]
     pub(crate) fn block(&self) -> BlockPtr {
-        self.block
+        match self {
+            Self::Interior { block, .. } => *block,
+            Self::Guarded { block, .. } => block.block(),
+        }
     }
 
     #[inline(always)]
-    pub(crate) fn was_guarded(&self) -> WasGuarded {
-        self.was_guarded
+    pub(crate) fn is_guarded(&self) -> bool {
+        matches!(self, Self::Guarded { .. })
     }
 
     #[inline(always)]
     pub(crate) fn offset(&self) -> BlockOffset {
-        self.offset
-    }
-}
-
-impl PointerLocation {
-    #[inline(always)]
-    pub(crate) fn located_block(self) -> LocatedBlock {
         match self {
-            PointerLocation::Interior { block, offset } => LocatedBlock {
-                block,
-                was_guarded: WasGuarded::No,
-                offset,
-            },
-            PointerLocation::Guarded { block, offset } => LocatedBlock {
-                block: block.block(),
-                was_guarded: WasGuarded::Yes,
-                offset,
-            },
+            Self::Interior { offset, .. } | Self::Guarded { offset, .. } => *offset,
         }
     }
 }
@@ -134,63 +112,28 @@ impl PointerLocation {
 /// Result of a user pointer lookup.
 pub(crate) enum PointerLookup {
     Null,
-    Valid(ValidPointerLookup),
+    Valid {
+        user: UserPtr,
+        page: PagePtr,
+        location: PointerLocation,
+    },
     Invalid,
-}
-
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct ValidPointerLookup {
-    user: UserPtr,
-    page: PagePtr,
-    location: PointerLocation,
-}
-
-impl ValidPointerLookup {
-    #[inline(always)]
-    pub(crate) fn into_parts(self) -> (UserPtr, PagePtr, PointerLocation) {
-        (self.user, self.page, self.location)
-    }
-}
-
-impl PointerLookup {
-    #[inline(always)]
-    pub(crate) fn valid(user: UserPtr, page: PagePtr, location: PointerLocation) -> Self {
-        Self::Valid(ValidPointerLookup {
-            user,
-            page,
-            location,
-        })
-    }
-
-    #[inline(always)]
-    pub(crate) fn prepare_free(self) -> Option<ValidatedFree> {
-        let PointerLookup::Valid(valid) = self else {
-            return None;
-        };
-        let (user, page, location) = valid.into_parts();
-        let located = location.located_block();
-        let block = BlockForFree::new(located.block(), located.was_guarded());
-        Some(ValidatedFree { user, page, block })
-    }
-}
-
-/// Indicates whether a block was guarded before being passed to free.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum WasGuarded {
-    No,
-    Yes,
 }
 
 /// A block that has been completely validated and is ready for the typed free path.
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
 pub(crate) struct BlockForFree {
     block: BlockPtr,
-    was_guarded: WasGuarded,
+    was_guarded: bool,
 }
 
 impl BlockForFree {
+    /// # Safety
+    /// `block` must be the validated block start of a live allocation ready to
+    /// be freed, and `was_guarded` must truthfully reflect whether it came from
+    /// a guarded allocation.
     #[inline(always)]
-    fn new(block: BlockPtr, was_guarded: WasGuarded) -> Self {
+    pub(crate) unsafe fn new(block: BlockPtr, was_guarded: bool) -> Self {
         Self { block, was_guarded }
     }
 
@@ -202,7 +145,7 @@ impl BlockForFree {
     pub(crate) unsafe fn from_block_start_unchecked(block: BlockPtr) -> Self {
         Self {
             block,
-            was_guarded: WasGuarded::No,
+            was_guarded: false,
         }
     }
 
@@ -211,15 +154,9 @@ impl BlockForFree {
         self.block
     }
 
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) fn was_guarded(&self) -> WasGuarded {
-        self.was_guarded
-    }
-
     #[inline(always)]
     pub(crate) fn is_guarded(&self) -> bool {
-        self.was_guarded == WasGuarded::Yes
+        self.was_guarded
     }
 
     #[inline(always)]
@@ -231,17 +168,11 @@ impl BlockForFree {
 /// A fully validated free request ready to be routed.
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
 pub(crate) struct ValidatedFree {
-    pub(crate) user: UserPtr,
     pub(crate) page: PagePtr,
     pub(crate) block: BlockForFree,
 }
 
 impl ValidatedFree {
-    #[cfg(test)]
-    pub(crate) fn user(&self) -> UserPtr {
-        self.user
-    }
-
     #[cfg(test)]
     pub(crate) fn page(&self) -> PagePtr {
         self.page

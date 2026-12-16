@@ -22,7 +22,6 @@ pub(super) unsafe fn release_abandoned_claim(
     current_theap: crate::types::ThreadHeapLocal,
 ) -> crate::types::PageAbandonOutcome {
     let page_ptr = owned_page.page();
-    let current_theap_raw = current_theap.ptr().as_ptr();
     // SAFETY: the caller keeps the claimed abandoned page's initialized atomic
     // owner word live for this invariant check.
     crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_owned() });
@@ -32,7 +31,7 @@ pub(super) unsafe fn release_abandoned_claim(
     // SAFETY: current_theap and its TLD are caller-proven live initialized
     // current-thread metadata for this synchronous ownership transition.
     crate::internal::alloc_debug_assert!(unsafe {
-        current_thread_id() == (*ThreadHeap::tld_local(current_theap_raw)).thread_id
+        current_thread_id() == (*current_theap.ptr().tld_local().as_ptr()).thread_id
     });
     // SAFETY: the caller keeps the page's aligned atomic thread-free field live
     // under the remote-publication protocol.
@@ -143,12 +142,11 @@ pub(super) unsafe fn heap_ensure_arena_pages(
         return Some(arena_pages);
     }
 
-    let heap_raw = heap.as_ptr();
     let arena_raw = arena.as_ptr();
-    let arena_idx = unsafe { Arena::index_typed(arena_raw) };
+    let arena_idx = unsafe { arena.index() };
     // SAFETY: the caller keeps the initialized heap identity stable;
     // this predicate only compares it with the live main heap.
-    let arena_pages = if is_heap_main(heap_raw) {
+    let arena_pages = if is_heap_main(heap) {
         // SAFETY: the live main arena owns an initialized embedded page
         // table; lock ownership excludes concurrent publication.
         Some(unsafe { NonNull::new_unchecked(ptr::addr_of_mut!((*arena_raw).pages_main)) })
@@ -171,12 +169,12 @@ pub(super) unsafe fn heap_ensure_arena_pages(
     // the matching registered index; release-store publishes null or
     // the fully initialized table exactly as the existing protocol.
     unsafe {
-        HeapMeta::arena_pages_slot(heap_raw, arena_idx).store(
+        heap.arena_pages_slot(arena_idx).store(
             arena_pages.map_or(ptr::null_mut(), NonNull::as_ptr),
             core::sync::atomic::Ordering::Release,
         );
     }
-    if is_heap_main(heap_raw) {
+    if is_heap_main(heap) {
         crate::internal::alloc_debug_assert!(arena_pages.is_some());
     }
     arena_pages
@@ -209,8 +207,8 @@ pub(crate) unsafe fn arenas_abandon_page(
     // SAFETY: stable live page geometry provides a valid start address in the
     // page-map domain and must resolve back to this exact metadata.
     crate::internal::alloc_debug_assert!(
-        unsafe { crate::allocator::page_map::lookup_page(page_ptr.start().as_ptr().cast()) }
-            == page_raw
+        unsafe { crate::allocator::page_map::lookup_page(page_ptr.start().as_ptr()) }
+            == Some(page_ptr)
     );
     // SAFETY: OwnedAbandonedPage proves the live atomic owner claim remains set.
     crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_owned() });
@@ -228,11 +226,10 @@ pub(crate) unsafe fn arenas_abandon_page(
 
     // SAFETY: the live claimed page retains its initialized former heap pointer
     // until abandon publication and stats reconciliation complete.
-    let heap_ptr = unsafe { page_heap(page_ptr) };
-    let heap = heap_ptr.as_ptr();
+    let heap_ptr = unsafe { page_ptr.heap() };
     // SAFETY: current_theap is live initialized local metadata and its owning
     // heap association remains stable during this transition.
-    crate::internal::alloc_debug_assert!(heap == unsafe { theap_heap(current_theap_raw) });
+    crate::internal::alloc_debug_assert!(Some(heap_ptr) == unsafe { current_theap.ptr().heap() });
     // SAFETY: the caller keeps the page's initialized MemId stable until the
     // corresponding arena/OS abandoned publication branch completes.
     let is_arena = unsafe { (*page_raw).memid.is_arena() };
@@ -271,7 +268,7 @@ pub(crate) unsafe fn arenas_abandon_page(
         });
         // SAFETY: claimed ownership stabilizes this page's initialized committed
         // byte count for comparison with arena commitment publication.
-        let committed = unsafe { crate::allocator::page::page_slice_committed(page_raw) };
+        let committed = unsafe { page_ptr.slice_committed() };
         crate::internal::alloc_debug_assert!(
             committed.is_some()
                 // SAFETY: the validated live arena committed bitmap covers this
@@ -299,7 +296,8 @@ pub(crate) unsafe fn arenas_abandon_page(
         // SAFETY: heap and checked bin remain live; this atomic field is the
         // matching per-heap mapped-abandoned counter.
         unsafe {
-            HeapMeta::abandoned_count_cell(heap, bin)
+            heap_ptr
+                .abandoned_count_cell(bin)
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     } else if !is_arena {
@@ -346,8 +344,8 @@ pub(crate) unsafe fn arenas_reclaim_abandoned_page(
     // SAFETY: stable page geometry provides a valid start in the page-map
     // domain and must resolve to this exact live metadata pointer.
     crate::internal::alloc_debug_assert!(
-        unsafe { crate::allocator::page_map::lookup_page(page_ptr.start().as_ptr().cast()) }
-            == page
+        unsafe { crate::allocator::page_map::lookup_page(page_ptr.start().as_ptr()) }
+            == Some(page_ptr)
     );
     // SAFETY: OwnedAbandonedPage proves the live atomic owner claim remains set.
     crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_owned() });
@@ -355,13 +353,12 @@ pub(crate) unsafe fn arenas_reclaim_abandoned_page(
     // until list/bitmap/accounting removal completes.
     crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
     crate::internal::alloc_debug_assert!(current_theap.is_none_or(|theap| unsafe {
-        current_thread_id() == (*ThreadHeap::tld_local(theap.ptr().as_ptr())).thread_id
+        current_thread_id() == (*theap.ptr().tld_local().as_ptr()).thread_id
     }));
 
     // SAFETY: claimed live page metadata retains its initialized owning heap
     // pointer until abandoned publication and stats are removed.
-    let heap_ptr = unsafe { page_heap(page_ptr) };
-    let heap = heap_ptr.as_ptr();
+    let heap_ptr = unsafe { page_ptr.heap() };
     // SAFETY: the caller stabilizes the claimed page's initialized MemId for
     // choosing the mapped or non-arena removal path.
     let is_arena = unsafe { (*page).memid.is_arena() };
@@ -390,7 +387,7 @@ pub(crate) unsafe fn arenas_reclaim_abandoned_page(
         });
         // SAFETY: claimed ownership stabilizes the initialized committed-byte
         // snapshot for comparison with arena commitment publication.
-        let committed = unsafe { crate::allocator::page::page_slice_committed(page) };
+        let committed = unsafe { page_ptr.slice_committed() };
         crate::internal::alloc_debug_assert!(
             committed.is_some()
                 // SAFETY: the validated live committed bitmap covers this exact
@@ -409,7 +406,8 @@ pub(crate) unsafe fn arenas_reclaim_abandoned_page(
         // SAFETY: the live heap and checked bin select the matching atomic
         // mapped-abandoned counter decremented after bitmap removal.
         unsafe {
-            HeapMeta::abandoned_count_cell(heap, bin)
+            heap_ptr
+                .abandoned_count_cell(bin)
                 .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         }
     } else if !is_arena {
@@ -430,6 +428,6 @@ pub(crate) unsafe fn arenas_reclaim_abandoned_page(
     } else {
         // SAFETY: without a current local owner, the live heap's aligned shared
         // abandoned counter is updated only through the MT atomic helper.
-        unsafe { (*heap).stats.pages_abandoned.decrease(1) };
+        unsafe { (*heap_ptr.as_ptr()).stats.pages_abandoned.decrease(1) };
     }
 }

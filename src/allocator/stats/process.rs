@@ -1,9 +1,8 @@
 //! Process timing and operating-system information collection.
 
-use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use crate::allocator::init::current_subproc;
+use crate::allocator::init::subproc_stats;
 use crate::pal::{self, ProcessInfo};
 
 const CLOCK_UNINIT: i64 = i64::MIN;
@@ -49,14 +48,9 @@ pub(super) fn process_info() -> ProcessInfo {
         elapsed: clock_end(PROCESS_START.load(Ordering::Relaxed)),
         ..Default::default()
     };
-    let subproc = current_subproc();
-    if !subproc.is_null() {
-        // SAFETY: `subproc` is the live process-main subprocess; `AtomicStats` supports
-        // concurrent relaxed reads.
-        let committed = unsafe { &*ptr::addr_of!((*subproc).stats.committed) };
-        pinfo.current_commit = committed.current().max(0) as usize;
-        pinfo.peak_commit = committed.peak().max(0) as usize;
-    }
+    let committed = &subproc_stats().committed;
+    pinfo.current_commit = committed.current().max(0) as usize;
+    pinfo.peak_commit = committed.peak().max(0) as usize;
     pinfo.current_rss = pinfo.current_commit;
     pinfo.peak_rss = pinfo.peak_commit;
     pal::process_info(pinfo)

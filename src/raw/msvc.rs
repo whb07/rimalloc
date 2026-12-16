@@ -4,17 +4,8 @@
 
 use core::ffi::c_void;
 
-use super::aligned_failure;
 use super::errno_alloc::{alloc_calloc_errno, alloc_malloc_errno, finish_alloc};
-
-/// Sets `errno` from `alignment` if an aligned allocation returned null.
-#[inline(always)]
-fn finish_aligned(p: *mut c_void, alignment: usize) -> *mut c_void {
-    if p.is_null() {
-        return aligned_failure(alignment);
-    }
-    p
-}
+use super::finish_aligned;
 
 /// # Safety
 /// This compatibility wrapper has the same safety contract as the C/C++/libc allocation API it forwards to.

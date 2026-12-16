@@ -85,6 +85,7 @@ fn isolated_heap_bulk_destroy() {
 
 #[test]
 fn stats_and_config_smoke() {
+    let _options = crate::allocator::options::OptionOverrides::lock();
     let probe_layout = Layout::from_size_align(32, 8).unwrap();
     let probe = Rimalloc.allocate(probe_layout).unwrap();
     let stats = Stats::capture();
@@ -166,6 +167,7 @@ fn stats_capture_does_not_initialize_fresh_thread() {
 
 #[test]
 fn config_setters_and_reserve_os_memory_bounds() {
+    let _options = crate::allocator::options::OptionOverrides::lock();
     // Reserve rejects zero and overflow without panicking.
     assert_eq!(Config::reserve_os_memory(0, false, false), Err(AllocError));
     assert_eq!(

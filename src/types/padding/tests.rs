@@ -43,7 +43,7 @@ fn padding_canary_uses_typed_page_and_block() {
 
     assert_eq!(
         PaddingCanary::from_page_block_keys(page, block, keys).get(),
-        ptr_encode_canary(page.as_ptr().cast(), block.as_ptr().cast(), keys.as_raw())
+        ptr_encode_canary(page, block, keys)
     );
 }
 

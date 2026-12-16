@@ -5,7 +5,6 @@
 //! do not allocate.
 
 use core::arch::asm;
-use core::ffi::c_void;
 
 #[path = "lazy_key.rs"]
 mod lazy_key;
@@ -24,12 +23,12 @@ impl contract::Tls for Tls {
     const LAZY_COLD_SLOTS: bool = true;
 
     #[inline(always)]
-    fn get<const SLOT: usize>() -> *mut c_void {
+    fn get<const SLOT: usize>() -> *mut u8 {
         KEYS[SLOT].get()
     }
 
     #[inline(always)]
-    fn set<const SLOT: usize>(value: *mut c_void) {
+    fn set<const SLOT: usize>(value: *mut u8) {
         KEYS[SLOT].set(value);
     }
 

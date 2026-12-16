@@ -5,6 +5,7 @@
 //! for call sites that have already proved the scalar domain.
 
 use core::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+use core::sync::atomic::{AtomicI64, Ordering};
 
 /// Domain-specific error for allocation size overflows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -285,6 +286,153 @@ impl PageReclaimLimit {
         } else {
             Self::Bounded(value as usize)
         }
+    }
+}
+
+/// Number of full pages retained on a thread-heap normal queue (`-1..=32`).
+///
+/// Stored directly in `ThreadHeap` with the same 8-byte `i64` representation to
+/// preserve cache-line layout while keeping sentinel interpretation centralized.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PageFullRetain(i64);
+
+impl PageFullRetain {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const DEFAULT_MAIN: Self = Self(2);
+
+    #[inline(always)]
+    pub(crate) const fn new(value: i64) -> Self {
+        Self(value)
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) const fn get(self) -> i64 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn count(self) -> usize {
+        if self.0 > 0 { self.0 as usize } else { 0 }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn for_thread_pool(self) -> Self {
+        if self.0 > 0 { Self(self.0 / 4) } else { self }
+    }
+}
+
+/// Configured arena purge delay mode derived from `PurgeDelay` option values.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PurgeDelay {
+    /// Purging is disabled (`< 0`).
+    Disabled,
+    /// Purge immediately on slice free (`== 0`).
+    Immediate,
+    /// Delay purging by the given positive number of milliseconds (`> 0`).
+    DelayedMs(i64),
+}
+
+impl PurgeDelay {
+    #[inline(always)]
+    pub(crate) const fn from_raw(delay_ms: i64) -> Self {
+        if delay_ms < 0 {
+            Self::Disabled
+        } else if delay_ms == 0 {
+            Self::Immediate
+        } else {
+            Self::DelayedMs(delay_ms)
+        }
+    }
+}
+
+/// Decoded state of an arena or subprocess purge deadline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PurgeExpire {
+    /// No purge currently scheduled (`0`).
+    Unscheduled,
+    /// Scheduled purge expires at monotonic timestamp `ms`.
+    At(i64),
+    /// Clockless deferred purge (`i64::MAX`); drains only on forced collection.
+    Deferred,
+}
+
+impl PurgeExpire {
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: i64) -> Self {
+        match raw {
+            0 => Self::Unscheduled,
+            i64::MAX => Self::Deferred,
+            ms => Self::At(ms),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn into_raw(self) -> i64 {
+        match self {
+            Self::Unscheduled => 0,
+            Self::At(ms) => ms,
+            Self::Deferred => i64::MAX,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn schedule(now: Option<i64>, delay_ms: i64) -> Self {
+        match now {
+            Some(now) => Self::from_raw(now.saturating_add(delay_ms)),
+            None => Self::Deferred,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_pending_at(self, now: i64) -> bool {
+        match self {
+            Self::Unscheduled => false,
+            Self::At(ms) => ms > now,
+            Self::Deferred => now < i64::MAX,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_due_at(self, now: i64) -> bool {
+        match self {
+            Self::Unscheduled => false,
+            Self::At(ms) => ms <= now,
+            Self::Deferred => now == i64::MAX,
+        }
+    }
+}
+
+/// Atomic storage for an arena or subprocess [`PurgeExpire`] deadline.
+#[repr(transparent)]
+pub(crate) struct AtomicPurgeExpire(AtomicI64);
+
+impl AtomicPurgeExpire {
+    pub(crate) const fn unscheduled() -> Self {
+        Self(AtomicI64::new(0))
+    }
+
+    #[inline(always)]
+    pub(crate) fn load(&self, ordering: Ordering) -> PurgeExpire {
+        PurgeExpire::from_raw(self.0.load(ordering))
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear(&self, ordering: Ordering) {
+        self.0.store(0, ordering);
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_deadline(&self, deadline: PurgeExpire, ordering: Ordering) {
+        self.0.store(deadline.into_raw(), ordering);
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_schedule(&self, deadline: PurgeExpire) -> bool {
+        self.0
+            .compare_exchange(0, deadline.into_raw(), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 }
 

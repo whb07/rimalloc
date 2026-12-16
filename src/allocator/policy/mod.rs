@@ -7,6 +7,6 @@ mod tests;
 
 pub(crate) use compat::CompatPolicy;
 pub(crate) use decisions::{
-    GenericMaintenanceInterval, PageExtendCount, PageFullRetain, ReclaimContext, RemoteCollectMode,
+    GenericMaintenanceInterval, PageExtendCount, ReclaimContext, RemoteCollectMode,
     ThreadHeapPolicy,
 };

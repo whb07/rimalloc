@@ -224,14 +224,14 @@ unsafe fn try_reclaim_abandoned(
 
         let mut max_reclaim = crate::types::PageReclaimLimit::Bounded(0);
         if theap == (*page_raw).theap {
-            let context = if (*ThreadHeap::tld_local(theap)).is_in_threadpool {
+            let context = if (*associated.tld_local().as_ptr()).is_in_threadpool {
                 crate::allocator::policy::ReclaimContext::ThreadPool
             } else {
                 crate::allocator::policy::ReclaimContext::SameThreadHeap
             };
             max_reclaim = crate::allocator::policy::CompatPolicy::reclaim_limit(context);
         } else if reclaim_on_free.is_cross_thread_allowed()
-            && !(*ThreadHeap::tld_local(theap)).is_in_threadpool
+            && !(*associated.tld_local().as_ptr()).is_in_threadpool
             && !page_ptr.is_mostly_used()
             && (*page_raw).memid.is_arena()
         {
@@ -308,13 +308,12 @@ pub(super) unsafe fn collect_after_remote_free(
     // SAFETY: the unique claim keeps this page's initialized state, backing,
     // owner word, and block-size field live and stable while protocol remote
     // pushes may prepend to the published chain.
-    let (page_ptr, page_raw, block_size_typed) = unsafe {
+    let (page_ptr, block_size_typed) = unsafe {
         let page_ptr = page.page();
-        let page_raw = page_ptr.as_ptr();
         let block_size = page_ptr.block_size();
         crate::internal::alloc_debug_assert!(page_ptr.is_owned());
         crate::internal::alloc_debug_assert!(page_ptr.is_abandoned());
-        (page_ptr, page_raw, block_size)
+        (page_ptr, block_size)
     };
     let block_size = block_size_typed.get();
 
@@ -328,9 +327,7 @@ pub(super) unsafe fn collect_after_remote_free(
                 // can race this partial collection. The policy requires at least 16
                 // reserved blocks before using the partial path.
                 unsafe {
-                    crate::internal::alloc_debug_assert!(
-                        Page::reserved_count(page_raw).get() >= 16
-                    );
+                    crate::internal::alloc_debug_assert!(page_ptr.reserved().get() >= 16);
                     crate::allocator::page::page_collect_abandoned_remote_tail(&page, published);
                 }
                 crate::types::ThreadFreeWord::from_parts(

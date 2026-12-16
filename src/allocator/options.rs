@@ -8,6 +8,8 @@ pub(crate) use diagnostics::write_diagnostic_message;
 pub(crate) use diagnostics::{
     assert_fail, error_message, options_print, verbose_message, warning_message,
 };
+#[cfg(test)]
+pub(crate) use storage::OptionOverrides;
 pub(crate) use storage::{
     option_disable, option_enable, option_get, option_get_clamp, option_get_size,
     option_is_enabled, option_set, option_set_enabled,

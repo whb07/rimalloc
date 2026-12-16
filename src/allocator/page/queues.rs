@@ -66,37 +66,6 @@ unsafe fn push_back_node(queue: PageQueuePtr, page: PagePtr) -> bool {
     }
 }
 
-/// Return whether a nonnull page identity occurs in a queue's linked chain.
-///
-/// # Safety
-/// `queue` must be nonnull and identify a live initialized page queue whose finite linked chain,
-/// head, and every visited page and forward/backward link remain live, initialized, readable, and
-/// stable throughout traversal. `page` must be nonnull; it is used only as a comparison identity
-/// and is not independently dereferenced.
-#[inline]
-pub(crate) unsafe fn page_queue_contains(queue: *mut PageQueue, page: *const Page) -> bool {
-    crate::internal::alloc_debug_assert!(!page.is_null());
-    // SAFETY: the caller keeps the nonnull initialized queue metadata live throughout traversal.
-    let queue_ptr = unsafe { PageQueuePtr::new_unchecked(queue) };
-    for list_ptr in unsafe { queue_ptr.iter() } {
-        // SAFETY: the current and adjacent linked pages remain live with stable initialized links.
-        crate::internal::alloc_debug_assert!(unsafe {
-            list_ptr
-                .queue_next()
-                .is_none_or(|next| next.queue_prev() == Some(list_ptr))
-        });
-        crate::internal::alloc_debug_assert!(unsafe {
-            list_ptr
-                .queue_prev()
-                .is_none_or(|prev| prev.queue_next() == Some(list_ptr))
-        });
-        if ptr::eq(list_ptr.as_ptr(), page.cast_mut()) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Resolve the exact queue containing a non-abandoned page.
 ///
 /// # Safety
@@ -144,7 +113,7 @@ pub(crate) unsafe fn page_queue_remove(queue: PageQueuePtr, page_ptr: PagePtr) {
     // SAFETY: the contract keeps the live page, owning heap, source queue, classification, count,
     // and existing topology stable while this read-only preflight verifies the removal domain and
     // snapshots the heap association used by the subsequent publication epoch.
-    let theap = unsafe {
+    let theap_ptr = unsafe {
         crate::internal::alloc_debug_assert!((*queue).count >= 1);
         crate::internal::alloc_debug_assert!(
             (*queue)
@@ -153,8 +122,9 @@ pub(crate) unsafe fn page_queue_remove(queue: PageQueuePtr, page_ptr: PagePtr) {
                 || (page_ptr.is_huge() && (*queue).is_huge())
                 || (page_ptr.is_in_full() && (*queue).is_full())
         );
-        page_ptr.theap().as_ptr()
+        page_ptr.theap()
     };
+    let theap = theap_ptr.as_ptr();
 
     // SAFETY: the successful preflight and function contract give exclusive local ownership of
     // every affected adjacent link, queue endpoint/count, direct-cache entry, heap count, and page
@@ -163,8 +133,8 @@ pub(crate) unsafe fn page_queue_remove(queue: PageQueuePtr, page_ptr: PagePtr) {
     // retains the repeated endpoint reads used by the branch structure.
     unsafe {
         if unlink_node(queue_ptr, page_ptr) {
-            crate::internal::alloc_debug_assert!(theap_contains_queue(theap, queue));
-            sync_direct_page_cache(theap, queue);
+            crate::internal::alloc_debug_assert!(theap_contains_queue(theap_ptr, queue_ptr));
+            sync_direct_page_cache(theap_ptr, queue_ptr);
         }
         (*theap).page_count -= 1;
         (*queue).decrement_count();
@@ -192,13 +162,12 @@ unsafe fn push_page_internal(
 ) {
     let theap_raw = theap.ptr().as_ptr();
     let queue_raw = queue.as_ptr();
-    let page_raw = page.as_ptr();
 
     // SAFETY: the contract keeps the live page, owning heap, destination queue, classification,
     // and existing topology stable while this read-only preflight verifies the insertion domain.
     unsafe {
         crate::internal::alloc_debug_assert!(page.theap() == theap.ptr());
-        crate::internal::alloc_debug_assert!(!page_queue_contains(queue_raw, page_raw));
+        crate::internal::alloc_debug_assert!(!queue.contains(page));
         crate::internal::alloc_debug_assert!(
             (*queue_raw)
                 .block_size()
@@ -220,7 +189,7 @@ unsafe fn push_page_internal(
         };
         (*queue_raw).increment_count();
         if front_changed {
-            sync_direct_page_cache(theap_raw, queue_raw);
+            sync_direct_page_cache(theap.ptr(), queue);
         }
         (*theap_raw).page_count += 1;
     }
@@ -396,7 +365,6 @@ pub(crate) unsafe fn page_queue_enqueue_from_raw(
 
         page_ptr.theap()
     };
-    let theap = theap_ptr.as_ptr();
 
     // SAFETY: the preflight snapshot describes the page's unique source
     // position, and the caller exclusively owns every affected source link,
@@ -405,8 +373,8 @@ pub(crate) unsafe fn page_queue_enqueue_from_raw(
     // target-publication order.
     unsafe {
         if unlink_node(from_ptr, page_ptr) {
-            crate::internal::alloc_debug_assert!(theap_contains_queue(theap, from));
-            sync_direct_page_cache(theap, from);
+            crate::internal::alloc_debug_assert!(theap_contains_queue(theap_ptr, from_ptr));
+            sync_direct_page_cache(theap_ptr, from_ptr);
         }
         (*from).decrement_count();
 
@@ -415,7 +383,7 @@ pub(crate) unsafe fn page_queue_enqueue_from_raw(
             crate::internal::alloc_debug_assert!(theap_ptr == last.theap());
         }
         if push_back_node(to_ptr, page_ptr) {
-            sync_direct_page_cache(theap, to);
+            sync_direct_page_cache(theap_ptr, to_ptr);
         }
     }
 }
@@ -424,14 +392,12 @@ pub(crate) unsafe fn page_queue_enqueue_from_raw(
 /// `theap` must point to a valid thread heap, and `pq` must be a queue pointer to compare against
 /// that heap's page queues.
 #[inline]
-unsafe fn theap_contains_queue(
-    theap: *const crate::types::ThreadHeap,
-    pq: *const PageQueue,
-) -> bool {
+unsafe fn theap_contains_queue(theap: ThreadHeapPtr, pq: PageQueuePtr) -> bool {
+    let theap = theap.as_ptr();
     unsafe {
         let start = ptr::addr_of!((*theap).pages[0]).addr();
         let end = ptr::addr_of!((*theap).pages[BIN_FULL]).addr();
-        let queue = pq.addr();
+        let queue = pq.as_ptr().addr();
         queue >= start && queue <= end
     }
 }
@@ -451,15 +417,12 @@ pub(super) unsafe fn theap_queue_index(
 }
 
 /// # Safety
-/// `theap` must be valid, and `pq` must point to one of its page queues.
-unsafe fn sync_direct_page_cache(theap: *mut ThreadHeap, pq: *const PageQueue) {
+/// `theap` must be valid, and `queue` must point to one of its page queues.
+unsafe fn sync_direct_page_cache(theap: ThreadHeapPtr, queue: PageQueuePtr) {
     unsafe {
-        crate::internal::alloc_debug_assert!(theap_contains_queue(theap, pq));
-        let queue = PageQueuePtr::new_unchecked(pq.cast_mut());
+        crate::internal::alloc_debug_assert!(theap_contains_queue(theap, queue));
         if let Some(queue) = crate::types::NormalPageQueue::new(queue) {
-            let theap = crate::types::ThreadHeapLocal::new_unchecked(
-                crate::types::ThreadHeapPtr::new_unchecked(theap),
-            );
+            let theap = crate::types::ThreadHeapLocal::new_unchecked(theap);
             sync_direct_page_cache_typed(theap, queue);
         }
     }
@@ -527,6 +490,7 @@ unsafe fn sync_direct_page_cache_typed(
 mod tests {
     use super::*;
     use crate::allocator::init::PAGE_EMPTY;
+    use crate::types::{Page, ThreadHeap};
     use core::mem::MaybeUninit;
 
     #[test]
@@ -558,8 +522,9 @@ mod tests {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
                 (*page).block_size = block_size.get();
-                Page::thread_id_cell(page).store_raw(thread_id);
-                PagePtr::new_unchecked(page)
+                let page_ptr = PagePtr::new_unchecked(page);
+                page_ptr.thread_id_cell().store_raw(thread_id);
+                page_ptr
             });
             let [first, middle, remaining, tail, full_page] = page_ptrs;
 
@@ -680,8 +645,9 @@ mod tests {
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
-                Page::thread_id_cell(page).store_raw(thread_id);
-                PagePtr::new_unchecked(page)
+                let page_ptr = PagePtr::new_unchecked(page);
+                page_ptr.thread_id_cell().store_raw(thread_id);
+                page_ptr
             });
             page_ptrs[..2]
                 .iter()
@@ -808,8 +774,9 @@ mod tests {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
                 (*page).block_size = block_size.get();
-                Page::thread_id_cell(page).store_raw(thread_id);
-                PagePtr::new_unchecked(page)
+                let page_ptr = PagePtr::new_unchecked(page);
+                page_ptr.thread_id_cell().store_raw(thread_id);
+                page_ptr
             });
             let [first, middle, last] = page_ptrs;
 
@@ -892,8 +859,9 @@ mod tests {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
                 (*page).block_size = block_size.get();
-                Page::thread_id_cell(page).store_raw(thread_id);
-                PagePtr::new_unchecked(page)
+                let page_ptr = PagePtr::new_unchecked(page);
+                page_ptr.thread_id_cell().store_raw(thread_id);
+                page_ptr
             });
             let [first, middle, last] = page_ptrs;
 
@@ -927,12 +895,9 @@ mod tests {
             assert_eq!(last.queue_next(), None);
             assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
-            assert_eq!(Page::thread_id_cell(first.as_ptr()).load().raw(), thread_id);
-            assert_eq!(
-                Page::thread_id_cell(middle.as_ptr()).load().raw(),
-                thread_id
-            );
-            assert_eq!(Page::thread_id_cell(last.as_ptr()).load().raw(), thread_id);
+            assert_eq!(first.thread_id_cell().load().raw(), thread_id);
+            assert_eq!(middle.thread_id_cell().load().raw(), thread_id);
+            assert_eq!(last.thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), middle);
 
             let active = crate::types::ActivePage::new_unchecked(last);
@@ -950,12 +915,9 @@ mod tests {
             assert_eq!(first.queue_next(), None);
             assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
-            assert_eq!(Page::thread_id_cell(first.as_ptr()).load().raw(), thread_id);
-            assert_eq!(
-                Page::thread_id_cell(middle.as_ptr()).load().raw(),
-                thread_id
-            );
-            assert_eq!(Page::thread_id_cell(last.as_ptr()).load().raw(), thread_id);
+            assert_eq!(first.thread_id_cell().load().raw(), thread_id);
+            assert_eq!(middle.thread_id_cell().load().raw(), thread_id);
+            assert_eq!(last.thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
 
             let active = crate::types::ActivePage::new_unchecked(last);
@@ -973,12 +935,9 @@ mod tests {
             assert_eq!(first.queue_next(), None);
             assert_eq!(queue.count(), 3);
             assert_eq!((*theap).page_count, 3);
-            assert_eq!(Page::thread_id_cell(first.as_ptr()).load().raw(), thread_id);
-            assert_eq!(
-                Page::thread_id_cell(middle.as_ptr()).load().raw(),
-                thread_id
-            );
-            assert_eq!(Page::thread_id_cell(last.as_ptr()).load().raw(), thread_id);
+            assert_eq!(first.thread_id_cell().load().raw(), thread_id);
+            assert_eq!(middle.thread_id_cell().load().raw(), thread_id);
+            assert_eq!(last.thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
         }
     }

@@ -14,9 +14,9 @@ before taking the step; the proofs rely on it.
 | Act | Guard | mimalloc 3.3.2 | rimalloc |
 |---|---|---|---|
 | `init` | a run of free slices; a page id never used | `_mi_arenas_page_alloc` → `mi_bbitmap_try_find_and_clearN` (acquire), `mi_page_init`, `_mi_page_map_register` | `src/allocator/arena.rs` (`arenas_alloc_page`, `arena_try_alloc_at`), `src/allocator/page_map.rs` |
-| `release` | holder; in theap or abandoned (not mapped or claimed); `used == 0` | `_mi_arenas_page_free`, `_mi_page_map_unregister`, then `mi_bbitmap_setN` on its slices (release) | `src/allocator/arena.rs` (`arenas_free_page`, `arenas_free_page_typed`), `src/allocator/arena/purge.rs`, `src/allocator/page_map.rs` |
+| `release` | holder; in theap or abandoned (not mapped or claimed); `used == 0` | `_mi_arenas_page_free`, `_mi_page_map_unregister`, then `mi_bbitmap_setN` on its slices (release) | `src/allocator/arena.rs` (`arenas_free_page`), `src/allocator/arena/purge.rs`, `src/allocator/page_map.rs` |
 | `alloc` | holder; the pointer, `adj` bytes into the block, is aligned and inside the registered slices | `_mi_page_malloc` (`alloc.c`); `mi_heap_malloc_zero_aligned_at` moves the pointer | `src/allocator/alloc.rs` (`page_alloc`), `src/allocator/aligned.rs` |
-| `markInterior` | the program's thread, before the over-aligned pointer is returned; may no longer hold the page | `mi_page_set_has_interior_pointers(page, true)` (`alloc-aligned.c:112`), an atomic or | `page_set_has_interior_pointers` (`src/allocator/page/helpers.rs`) |
+| `markInterior` | the program's thread, before the over-aligned pointer is returned; may no longer hold the page | `mi_page_set_has_interior_pointers(page, true)` (`alloc-aligned.c:112`), an atomic or | `PagePtr::set_has_interior_pointers` (`src/types/ptr.rs`, called from `src/allocator/aligned.rs` and `src/allocator/alloc/guarded.rs`) |
 | `clearInterior` | holder; `used == 0` | `_mi_page_retire`, `_mi_page_free` (`page.c:409,438`) | `src/allocator/page.rs` |
 | `freeLocal` | a relaxed load of `xthread_id` names the thread | `mi_free_ex` (`free.c:185`), `mi_free_block_local` | `src/allocator/free.rs` |
 | `push` | the program holds the block | `mi_free_block_mt` CAS: always sets the owned bit; takes the page if the bit was clear | `src/allocator/free.rs` (`free_block_remote`), `AtomicThreadFree::try_push` |
@@ -132,7 +132,7 @@ Each transition was compared against the C and the Rust code.
   `page_collect_abandoned_remote_tail` leaves the head published and collects
   fully at `used == 1`. `release_abandoned_claim` collects until the list is
   empty or the page is all free, and calls `arenas_reclaim_abandoned_page`
-  before `arenas_free_page_typed`.
+  before `arenas_free_page`.
 - **Page-map entries:** the C code writes and reads them as plain memory
   (`sub[sub_idx] = page`). `is_in_heap_region` and the checked lookup read
   them for arbitrary pointers, so those reads can race with a concurrent
@@ -168,7 +168,7 @@ unconditionally tracking and destroying both arena and OS-backed pages.
 |---|---|---|---|
 | `init` | the heap is live; `os` marks a page straight from the OS | `_mi_arenas_page_alloc` for a theap of that heap | `src/allocator/arena.rs` |
 | `delStart` | heap quiescent; earlier work and block accesses handed over | `mi_heap_destroy` → `mi_heap_free_theaps` (`heap.c`) | `src/allocator/heap.rs` (`heap_destroy`, unlinking `subproc.heaps` first) |
-| `delClaim` | live page (arena or OS) of the heap, not yet claimed by the walk (the destroying thread's own theap pages included) | `mi_heap_delete_page`: `mi_page_claim_ownership` (result ignored), then `mi_page_set_theap(page, NULL)` for theap pages | `src/allocator/thread_heap.rs` (`theap_detach_pages_for_teardown`: clears queues, `claim_ownership`, `page_set_theap(null)`, pushes OS pages to `os_abandoned_pages`) + `src/allocator/arena/heap_pages.rs` (`destroy_heap_page`: `try_claim_ownership` for previously abandoned pages) |
+| `delClaim` | live page (arena or OS) of the heap, not yet claimed by the walk (the destroying thread's own theap pages included) | `mi_heap_delete_page`: `mi_page_claim_ownership` (result ignored), then `mi_page_set_theap(page, NULL)` for theap pages | `src/allocator/thread_heap.rs` (`theap_detach_pages_for_teardown`: clears queues, `claim_ownership`, `PagePtr::set_theap(None)`, pushes OS pages to `os_abandoned_pages`) + `src/allocator/arena/heap_pages.rs` (`destroy_heap_page`: `try_claim_ownership` for previously abandoned pages) |
 | core `unmap`, `release` | the walk holds the page | `_mi_arenas_page_unabandon`; `_mi_arenas_page_free` when `used == 0` | `arenas_reclaim_abandoned_page`; `arenas_free_page` |
 | `delDestroy` | held, abandoned, unmapped (arena or OS page) | `page->used = 0; _mi_arenas_page_free` | `src/allocator/arena/heap_pages.rs` (`destroy_heap_page`: `collect_page_free_lists_abandoned`, `unguard_remaining_page_blocks`, `used = 0`, `arenas_free_page`) |
 | `delFinish` | no live page (arena or OS) left in the heap | `mi_heap_free` | `src/allocator/heap.rs` (`free_heap_meta`) |
@@ -211,15 +211,15 @@ can always take a step and finish with zero live pages remaining.
      `arena.c:2336`), `rimalloc` v2 unconditionally tracks OS pages in
      `heap.os_abandoned_pages` (`src/allocator/arena/abandoned.rs`,
      `theap_detach_pages_for_teardown`) and destroys them in
-     `destroy_heap_pages` (`src/allocator/arena/heap_pages.rs:149-153`).
+     `destroy_heap_pages` (`src/allocator/arena/heap_pages.rs:142-144`).
   3. **Freed theaps no longer keep stale page pointers.**
-     `theap_detach_pages_for_teardown` (`src/allocator/thread_heap.rs:614-647`)
+     `theap_detach_pages_for_teardown` (`src/allocator/thread_heap.rs:540-568`)
      clears `pages_free_direct`, every `theap.pages` queue, and `page->theap`
      before unlinking and freeing the theap.
 - **The internal and public safety comments match the destroy precondition.**
   The `# Safety` comments on `destroy_heap_page` and
   `destroy_heap_pages` (`src/allocator/arena/heap_pages.rs`) and
-  `heap_force_destroy`, `heap_destroy` (`src/allocator/heap.rs`)
+  `heap_destroy` (`src/allocator/heap.rs`)
   explicitly require quiescence with prior operations and block accesses
   synchronized before entry, no concurrent allocation, claim, local or remote
   free, or block access, and no use after return.
@@ -235,15 +235,15 @@ can always take a step and finish with zero live pages remaining.
   every active theap page is pre-claimed by the destroying thread in
   `theap_detach_pages_for_teardown` (`claim_ownership`) and every
   previously abandoned page is unowned (`destroy_claim_unowned`), so
-  `destroy_heap_page`'s `if page_is_owned(page)` fast path
-  (`heap_pages.rs:60`) only hits pages pre-claimed by the same thread, and
+  `destroy_heap_page`'s `if page_ptr.is_owned()` fast path
+  (`heap_pages.rs:55`) only hits pages pre-claimed by the same thread, and
   `try_claim_ownership()` always succeeds on the rest.
   Outside the precondition, if another thread `T` concurrently holds an
   abandoned page:
-  - if `T` already holds the owned bit when `page_is_owned(page)` runs,
+  - if `T` already holds the owned bit when `page_ptr.is_owned()` runs,
     `rimalloc` v2 mistakes `T`'s ownership for a pre-claim and races/double-frees
     or hangs in `BitmapRef::clear_once_set`, just like C mimalloc;
-  - if `T` claims in the narrow window after `page_is_owned` returns `false`,
+  - if `T` claims in the narrow window after `page_ptr.is_owned()` returns `false`,
     `try_claim_ownership()` fails, `alloc_debug_assert!(false)` fires in debug
     builds, and `destroy_heap_page` returns while the `for_each_set` closure
     returns `ControlFlow::Continue(())` — skipping that single contested page

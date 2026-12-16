@@ -20,11 +20,7 @@ pub(crate) struct PaddingCanary(u32);
 impl PaddingCanary {
     #[inline(always)]
     pub(crate) fn from_page_block_keys(page: PagePtr, block: BlockPtr, keys: PageKeys) -> Self {
-        Self(ptr_encode_canary(
-            page.as_ptr().cast(),
-            block.as_ptr().cast(),
-            keys.as_raw(),
-        ))
+        Self(ptr_encode_canary(page, block, keys))
     }
 
     #[inline(always)]

@@ -5,7 +5,6 @@
 //! [`ThreadContext`] is. The context's address doubles as the thread id.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 use super::platform;
@@ -27,7 +26,7 @@ const _: () = assert!(EXIT_HEAP < WORDS);
 /// move while its thread can allocate.
 #[repr(C, align(64))]
 pub struct ThreadContext {
-    words: [Cell<*mut c_void>; WORDS],
+    words: [Cell<*mut u8>; WORDS],
 }
 
 // SAFETY: the allocator reads and writes a context only on the thread whose
@@ -77,7 +76,7 @@ fn current() -> NonNull<ThreadContext> {
 
 /// Reads pointer slot `index` of the calling thread's context.
 #[inline(always)]
-pub(super) fn word(index: usize) -> *mut c_void {
+pub(super) fn word(index: usize) -> *mut u8 {
     // SAFETY: the embedder returns the calling thread's live context, which
     // only this thread accesses.
     unsafe { current().as_ref() }.words[index].get()
@@ -85,7 +84,7 @@ pub(super) fn word(index: usize) -> *mut c_void {
 
 /// Writes pointer slot `index` of the calling thread's context.
 #[inline(always)]
-pub(super) fn set_word(index: usize, value: *mut c_void) {
+pub(super) fn set_word(index: usize, value: *mut u8) {
     // SAFETY: as in `word`.
     unsafe { current().as_ref() }.words[index].set(value);
 }
@@ -105,12 +104,12 @@ impl contract::Tls for Tls {
     const INIT_AS_NULL: bool = true;
 
     #[inline(always)]
-    fn get<const SLOT: usize>() -> *mut c_void {
+    fn get<const SLOT: usize>() -> *mut u8 {
         word(SLOT)
     }
 
     #[inline(always)]
-    fn set<const SLOT: usize>(value: *mut c_void) {
+    fn set<const SLOT: usize>(value: *mut u8) {
         set_word(SLOT, value);
     }
 

@@ -6,7 +6,6 @@
 //! here allocates or calls into the C library, on any thread, at any time.
 
 use core::arch::{asm, global_asm};
-use core::ffi::c_void;
 
 use crate::pal::contract::{self, ThreadSlot};
 use crate::types::ThreadId;
@@ -49,11 +48,11 @@ impl contract::Tls for Tls {
     const INIT_AS_NULL: bool = false;
 
     #[inline(always)]
-    fn get<const SLOT: usize>() -> *mut c_void {
+    fn get<const SLOT: usize>() -> *mut u8 {
         const {
             assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
         }
-        let value: *mut c_void;
+        let value: *mut u8;
         // SAFETY: the linker resolves the block's offset from the thread
         // pointer, the architecture's thread pointer register addresses the
         // calling thread's TLS block, and `SLOT` is within the block.
@@ -95,7 +94,7 @@ impl contract::Tls for Tls {
     }
 
     #[inline(always)]
-    fn set<const SLOT: usize>(value: *mut c_void) {
+    fn set<const SLOT: usize>(value: *mut u8) {
         const {
             assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
         }

@@ -50,7 +50,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
         // Warm process-global OS configuration before measuring.
         free_os(alloc_and_check());
 
-        let baseline = crate::allocator::stats::stats_summary().unwrap();
+        let baseline = crate::allocator::stats::stats_summary();
 
         // Repeating 16 rounds would leak 16 * 256 * page_size if over-aligned
         // prefix/suffix trimming forgot to deduct trimmed bytes from stats.
@@ -59,7 +59,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
             free_os(p);
         }
 
-        let after = crate::allocator::stats::stats_summary().unwrap();
+        let after = crate::allocator::stats::stats_summary();
         assert_eq!(
             after.reserved_current, baseline.reserved_current,
             "reserved bytes drifted across aligned OS trim rounds",

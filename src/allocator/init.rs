@@ -18,7 +18,8 @@ use crate::types::{
     NumaNode, PAGES_DIRECT, Page, PageKeysSlot, PageQueue, PageQueueKind, Subproc, ThreadHeap, Tld,
 };
 pub(crate) use subproc::{
-    current_ptr as current_subproc, heap_main, is_heap_main, is_theap_main, visit_heaps,
+    current_ptr as current_subproc, heap_main, heap_main_stats, is_heap_main, is_theap_main,
+    subproc_stats, visit_heaps,
 };
 pub(crate) use thread::{
     default_safe as default_theap_safe, done as thread_done, guarded_init as theap_guarded_init,
@@ -50,7 +51,7 @@ crate::pal::elf_hidden_static! {
         arena_count: AtomicUsize::new(0),
         arenas: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
         arena_reserve_lock: AllocLock::new(),
-        purge_expire: core::sync::atomic::AtomicI64::new(0),
+        purge_expire: crate::types::AtomicPurgeExpire::unscheduled(),
         heaps: ptr::null_mut(),
         heaps_lock: AllocLock::new(),
         thread_total_count: AtomicUsize::new(1),
@@ -143,7 +144,7 @@ crate::pal::elf_hidden_static! {
         tprev: ptr::null_mut(),
         hnext: ptr::null_mut(),
         hprev: ptr::null_mut(),
-        page_full_retain: 0,
+        page_full_retain: crate::types::PageFullRetain::NONE,
         allow_page_reclaim: false,
         allow_page_abandon: true,
         #[cfg(feature = "guarded")]
@@ -169,7 +170,7 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap {
     tprev: ptr::null_mut(),
     hnext: ptr::null_mut(),
     hprev: ptr::null_mut(),
-    page_full_retain: 2,
+    page_full_retain: crate::types::PageFullRetain::DEFAULT_MAIN,
     allow_page_reclaim: true,
     allow_page_abandon: true,
     #[cfg(feature = "guarded")]
@@ -259,9 +260,9 @@ unsafe fn process_init_inner() {
             // `thread::init_default()` assigns the static `theap_main` when this
             // thread owns `tld_main`, or allocates an ordinary TLD/theap if
             // another thread claimed `init_main_heap()` first.
-            if !crate::allocator::init::thread_is_initialized() && !thread::init_default().is_null()
+            if !crate::allocator::init::thread_is_initialized() && thread::init_default().is_some()
             {
-                (*heap_main()).stats.threads.increase(1);
+                heap_main_stats().threads.increase(1);
             }
         }
     });
@@ -281,7 +282,9 @@ static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
 unsafe fn reinit_main_random_if_weak() {
     if MAIN_RANDOM_REINIT.is_done()
         || !is_main_thread_fast()
-        || !unsafe { crate::allocator::thread_heap::theap_is_initialized(THEAP_MAIN.as_ptr()) }
+        || !unsafe {
+            crate::types::ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()).is_initialized()
+        }
     {
         return;
     }
@@ -472,9 +475,8 @@ mod tests {
         }
         unsafe {
             super::process_init();
-            crate::allocator::options::option_enable(
-                crate::allocator::options::OptionId::DestroyOnExit,
-            );
+            let mut options = crate::allocator::options::OptionOverrides::lock();
+            options.set_enabled(crate::allocator::options::OptionId::DestroyOnExit, true);
             super::process_done();
             let state = interposed_alloc();
             // The heaps are gone, and with them anything this process had
@@ -497,9 +499,8 @@ mod tests {
             let theap = super::THEAP_MAIN.as_ptr();
             assert!((*theap).memid.is_static());
             assert!((*theap).random.is_initialized());
-            let retain = crate::allocator::policy::CompatPolicy::thread_heap_policy()
-                .page_full_retain()
-                .get();
+            let retain =
+                crate::allocator::policy::CompatPolicy::thread_heap_policy().page_full_retain();
             assert_eq!((*theap).page_full_retain, retain);
         }
     }
@@ -509,16 +510,17 @@ mod tests {
     fn linux_theap_main_tls_is_thread_local() {
         let previous = super::main_theap_tls_peek();
         let marker = super::empty_theap();
-        let marker_addr = marker as usize;
+        let marker_addr = marker.as_ptr() as usize;
 
-        super::main_theap_tls_set(crate::types::ThreadHeapPtr::new(marker));
-        assert_eq!(super::main_theap_tls_peek(), marker);
+        super::main_theap_tls_set(Some(marker));
+        assert_eq!(super::main_theap_tls_peek(), Some(marker));
 
         let child = std::thread::spawn(move || {
-            let marker = marker_addr as *mut crate::types::ThreadHeap;
-            let before = super::main_theap_tls_peek() as usize;
-            super::main_theap_tls_set(crate::types::ThreadHeapPtr::new(marker));
-            let after = super::main_theap_tls_peek() as usize;
+            let marker =
+                crate::types::ThreadHeapPtr::new(marker_addr as *mut crate::types::ThreadHeap);
+            let before = super::main_theap_tls_peek().map_or(0, |theap| theap.as_ptr() as usize);
+            super::main_theap_tls_set(marker);
+            let after = super::main_theap_tls_peek().map_or(0, |theap| theap.as_ptr() as usize);
             super::main_theap_tls_set(None);
             (before, after)
         })
@@ -527,8 +529,8 @@ mod tests {
 
         assert_ne!(child.0, marker_addr);
         assert_eq!(child.1, marker_addr);
-        assert_eq!(super::main_theap_tls_peek(), marker);
+        assert_eq!(super::main_theap_tls_peek(), Some(marker));
 
-        super::main_theap_tls_set(crate::types::ThreadHeapPtr::new(previous));
+        super::main_theap_tls_set(previous);
     }
 }

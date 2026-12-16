@@ -1,10 +1,10 @@
 //! Core internal layouts, structs, metadata, and allocator constants.
 
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize};
 
 use super::atomic::{AtomicPageThreadId, AtomicThreadFree};
 use super::padding::BlockPadding;
+use super::scalar::{AtomicPurgeExpire, PageFullRetain};
 use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::DEBUG_MODE;
 use crate::internal::atomic::AllocLock;
@@ -46,7 +46,7 @@ pub const DEBUG_FREED_BYTE: u8 = 0xDF;
 pub const DEBUG_PADDING_BYTE: u8 = 0xDE;
 
 pub const SMALL_WORDS_MAX: usize = 128;
-pub const SMALL_SIZE_MAX: usize = SMALL_WORDS_MAX * core::mem::size_of::<*const c_void>();
+pub const SMALL_SIZE_MAX: usize = SMALL_WORDS_MAX * INTPTR_SIZE;
 pub const BIN_HUGE: usize = crate::allocator::stats::BIN_HUGE;
 pub const BIN_FULL: usize = crate::allocator::stats::BIN_HUGE + 1;
 pub const BIN_COUNT: usize = BIN_FULL + 1;
@@ -69,7 +69,7 @@ pub const PADDING_SIZE: usize = if PADDING_ENABLED {
 pub const PADDING_WORDS: usize = if PADDING_SIZE == 0 {
     0
 } else {
-    PADDING_SIZE.div_ceil(core::mem::size_of::<*const c_void>())
+    PADDING_SIZE.div_ceil(INTPTR_SIZE)
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,33 +168,13 @@ pub struct Subproc {
     pub arena_count: AtomicUsize,
     pub arenas: [AtomicPtr<Arena>; MAX_ARENAS],
     pub arena_reserve_lock: AllocLock,
-    pub purge_expire: AtomicI64,
+    pub(crate) purge_expire: AtomicPurgeExpire,
     pub heaps: *mut HeapMeta,
     pub heaps_lock: AllocLock,
     pub thread_total_count: AtomicUsize,
     pub heap_count: AtomicUsize,
     pub heap_total_count: AtomicUsize,
     pub stats: AtomicStats,
-}
-
-impl Subproc {
-    /// # Safety
-    /// `this` must point to live initialized `Subproc` storage for `'a`.
-    #[inline(always)]
-    pub(crate) unsafe fn arena_slot<'a>(
-        this: *const Self,
-        idx: super::ArenaIndex,
-    ) -> &'a AtomicPtr<Arena> {
-        // SAFETY: projects directly to the atomic element without creating `&Subproc`.
-        unsafe { &(*this).arenas[idx.get() as usize] }
-    }
-
-    /// # Safety
-    /// `this` must point to live initialized `Subproc` storage.
-    #[inline(always)]
-    pub(crate) unsafe fn arena_at(this: *const Self, idx: super::ArenaIndex) -> *mut Arena {
-        unsafe { Self::arena_slot(this, idx).load(Ordering::Acquire) }
-    }
 }
 
 /// Per-thread local data. `#[repr(C)]` keeps `theaps` and `theaps_lock` adjacent.
@@ -221,26 +201,13 @@ pub struct Arena {
     pub slice_count: usize,
     pub info_slices: usize,
     pub(crate) numa_node: super::NumaNode,
-    pub purge_expire: AtomicI64,
+    pub(crate) purge_expire: AtomicPurgeExpire,
     pub slices_free: *mut BinnedBitmap,
     pub slices_committed: *mut Bitmap,
     pub slices_dirty: *mut Bitmap,
     pub slices_purge: *mut Bitmap,
     pub pages_meta: *mut Page,
     pub pages_main: ArenaPages,
-}
-
-impl Arena {
-    /// # Safety
-    /// `this` must point to live initialized `Arena` storage with a stable `index` field.
-    #[inline(always)]
-    pub(crate) unsafe fn index_typed(this: *const Self) -> super::ArenaIndex {
-        // SAFETY: reads only the immutable `index` field without creating `&Arena`.
-        let index = unsafe { core::ptr::read(core::ptr::addr_of!((*this).index)) };
-        crate::internal::alloc_debug_assert!(index < MAX_ARENAS);
-        // SAFETY: `index < MAX_ARENAS` is asserted above and enforced at registration.
-        unsafe { super::ArenaIndex::new_unchecked(index as u16) }
-    }
 }
 
 /// Per-heap metadata shared across threads. `#[repr(C)]` keeps each lock on the
@@ -261,30 +228,6 @@ pub struct HeapMeta {
     pub arena_pages: [AtomicPtr<ArenaPages>; MAX_ARENAS],
     pub arena_pages_lock: AllocLock,
     pub stats: AtomicStats,
-}
-
-impl HeapMeta {
-    /// # Safety
-    /// `this` must point to live initialized `HeapMeta` storage for `'a`.
-    #[inline(always)]
-    pub(crate) unsafe fn abandoned_count_cell<'a>(
-        this: *const Self,
-        bin: super::Bin,
-    ) -> &'a AtomicUsize {
-        // SAFETY: projects directly to the atomic element without creating `&HeapMeta`.
-        unsafe { &(*this).abandoned_count[bin.as_usize()] }
-    }
-
-    /// # Safety
-    /// `this` must point to live initialized `HeapMeta` storage for `'a`.
-    #[inline(always)]
-    pub(crate) unsafe fn arena_pages_slot<'a>(
-        this: *const Self,
-        idx: super::ArenaIndex,
-    ) -> &'a AtomicPtr<ArenaPages> {
-        // SAFETY: projects directly to the atomic element without creating `&HeapMeta`.
-        unsafe { &(*this).arena_pages[idx.get() as usize] }
-    }
 }
 
 #[cfg(any(
@@ -369,7 +312,7 @@ impl Page {
     /// # Safety
     /// `this` must point to live storage with an initialized `xthread_id` field for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn thread_id_cell<'a>(this: *const Self) -> &'a AtomicPageThreadId {
+    pub(super) unsafe fn thread_id_cell<'a>(this: *const Self) -> &'a AtomicPageThreadId {
         // SAFETY: projects directly to `xthread_id` without creating `&Page`.
         unsafe { &(*this).xthread_id }
     }
@@ -377,85 +320,9 @@ impl Page {
     /// # Safety
     /// `this` must point to live storage with an initialized `xthread_free` field for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn thread_free_cell<'a>(this: *const Self) -> &'a AtomicThreadFree {
+    pub(super) unsafe fn thread_free_cell<'a>(this: *const Self) -> &'a AtomicThreadFree {
         // SAFETY: projects directly to `xthread_free` without creating `&Page`.
         unsafe { &(*this).xthread_free }
-    }
-
-    /// # Safety
-    /// `this` must point to live page metadata with a readable `used` field.
-    #[inline(always)]
-    pub(crate) unsafe fn used_count(this: *const Self) -> super::UsedBlockCount {
-        super::UsedBlockCount::new(unsafe { core::ptr::read(core::ptr::addr_of!((*this).used)) })
-    }
-
-    /// # Safety
-    /// `this` must point to live page metadata with exclusive write access to `used`.
-    #[inline(always)]
-    pub(crate) unsafe fn set_used_count(this: *mut Self, used: super::UsedBlockCount) {
-        unsafe { core::ptr::write(core::ptr::addr_of_mut!((*this).used), used.get()) };
-    }
-
-    /// # Safety
-    /// `this` must point to live page metadata with a readable `reserved` field.
-    #[inline(always)]
-    pub(crate) unsafe fn reserved_count(this: *const Self) -> super::ReservedBlockCount {
-        super::ReservedBlockCount::new(unsafe {
-            core::ptr::read(core::ptr::addr_of!((*this).reserved))
-        })
-    }
-
-    /// # Safety
-    /// `this` must point to live page metadata with exclusive write access to `reserved`.
-    #[inline(always)]
-    pub(crate) unsafe fn set_reserved_count(this: *mut Self, reserved: super::ReservedBlockCount) {
-        unsafe { core::ptr::write(core::ptr::addr_of_mut!((*this).reserved), reserved.get()) };
-    }
-
-    /// # Safety
-    /// `this` must point to live page metadata with readable `capacity` (and
-    /// `used`/`reserved` when internal assertions are enabled).
-    #[inline(always)]
-    pub(crate) unsafe fn capacity_count(this: *const Self) -> super::PageCapacity {
-        let capacity = unsafe { core::ptr::read(core::ptr::addr_of!((*this).capacity)) };
-        crate::internal::alloc_debug_assert!(unsafe {
-            Self::used_count(this).get() <= capacity && capacity <= Self::reserved_count(this).get()
-        });
-        // SAFETY: page metadata maintains `used <= capacity <= reserved`.
-        unsafe { super::PageCapacity::new_unchecked(capacity) }
-    }
-
-    /// # Safety
-    /// When keys are enabled, `this` must point to live page metadata whose
-    /// initialized `keys` field is stable and readable.
-    #[inline(always)]
-    pub(crate) unsafe fn keys(this: *const Self) -> super::PageKeys {
-        unsafe { PageKeysSlot::read(core::ptr::addr_of!((*this).keys)) }
-    }
-
-    /// # Safety
-    /// When keys are enabled, `this` must point to live writable page backing
-    /// with exclusive access to `keys`.
-    #[inline(always)]
-    pub(crate) unsafe fn set_keys(this: *mut Self, keys: super::PageKeys) {
-        unsafe { PageKeysSlot::write(core::ptr::addr_of_mut!((*this).keys), keys) };
-    }
-
-    /// # Safety
-    /// `this` must point to live page metadata with exclusive local access to `used`,
-    /// `capacity`, and `reserved` (without creating `&mut Page` across concurrent atomics).
-    #[inline(always)]
-    pub(crate) unsafe fn add_capacity(this: *mut Self, extend: u16) -> super::PageCapacity {
-        let current = unsafe { Self::capacity_count(this) };
-        let used = unsafe { Self::used_count(this) };
-        let reserved = unsafe { Self::reserved_count(this) };
-        let capacity = current.add(used, extend, reserved).unwrap_or_else(|| {
-            crate::internal::alloc_debug_assert!(false);
-            // SAFETY: fallback preserves existing saturating/wrapping behavior if violated.
-            unsafe { super::PageCapacity::new_unchecked(current.get().wrapping_add(extend)) }
-        });
-        unsafe { core::ptr::write(core::ptr::addr_of_mut!((*this).capacity), capacity.get()) };
-        capacity
     }
 }
 
@@ -468,13 +335,13 @@ pub struct ThreadHeap {
     pub page_count: usize,
     pub page_retired_min: usize,
     pub page_retired_max: usize,
-    pub generic_count: i64,
-    pub generic_collect_count: i64,
+    pub generic_count: u64,
+    pub generic_collect_count: u64,
     pub tnext: *mut ThreadHeap,
     pub tprev: *mut ThreadHeap,
     pub hnext: *mut ThreadHeap,
     pub hprev: *mut ThreadHeap,
-    pub page_full_retain: i64,
+    pub(crate) page_full_retain: PageFullRetain,
     pub allow_page_reclaim: bool,
     pub allow_page_abandon: bool,
     #[cfg(feature = "guarded")]
@@ -483,32 +350,6 @@ pub struct ThreadHeap {
     pub pages: [PageQueue; BIN_COUNT],
     pub memid: crate::types::MemId,
     pub stats: LocalStats,
-}
-
-impl ThreadHeap {
-    /// # Safety
-    /// `this` must point to live initialized `ThreadHeap` storage.
-    #[inline(always)]
-    pub(crate) unsafe fn tld_local(this: *const Self) -> *mut Tld {
-        // SAFETY: projects directly to `tld` without creating `&ThreadHeap`.
-        unsafe { (*this).tld.load(Ordering::Relaxed) }
-    }
-
-    /// # Safety
-    /// `this` must point to live initialized `ThreadHeap` storage.
-    #[inline(always)]
-    pub(crate) unsafe fn tld_acquire(this: *const Self) -> *mut Tld {
-        // SAFETY: projects directly to `tld` without creating `&ThreadHeap`.
-        unsafe { (*this).tld.load(Ordering::Acquire) }
-    }
-
-    /// # Safety
-    /// `this` must point to live initialized `ThreadHeap` storage.
-    #[inline(always)]
-    pub(crate) unsafe fn heap_acquire(this: *const Self) -> *mut HeapMeta {
-        // SAFETY: projects directly to `heap` without creating `&ThreadHeap`.
-        unsafe { (*this).heap.load(Ordering::Acquire) }
-    }
 }
 
 #[cfg(test)]

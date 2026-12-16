@@ -9,7 +9,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::allocator::arena::ARENA_SLICE_SIZE;
-use crate::allocator::init::{current_subproc, is_preloading};
+use crate::allocator::init::{is_preloading, subproc_stats};
 use crate::allocator::options::{
     OptionId, option_get, option_get_size, option_is_enabled, verbose_message, warning_message,
 };
@@ -203,7 +203,6 @@ pub(crate) fn os_init() {
 #[inline(never)]
 unsafe fn os_aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>> {
     use crate::allocator::init::default_theap;
-    use crate::allocator::thread_heap::theap_is_initialized;
     use crate::types::GIB;
 
     const HINT_ALIGN: usize = 4usize << 20;
@@ -234,12 +233,13 @@ unsafe fn os_aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u
             let theap = unsafe { default_theap() };
             // SAFETY: the lookup returned the current default-heap slot, whose
             // initialized-state field remains readable during this operation.
-            if unsafe { !theap_is_initialized(theap) } {
+            if !unsafe { theap.is_initialized() } {
                 return None;
             }
             // SAFETY: the initialized default heap is current-thread owned and
             // remains live while its random state is advanced.
-            let r = unsafe { crate::allocator::thread_heap::theap_random_next(theap) };
+            let local = unsafe { crate::types::ThreadHeapLocal::new_unchecked(theap) };
+            let r = unsafe { crate::allocator::thread_heap::theap_random_next(local) };
             init += (HINT_ALIGN * ((r >> 17) & 0xFFFFF)) % HINT_AREA;
         }
         let _ = ALIGNED_BASE.compare_exchange(
@@ -292,35 +292,27 @@ pub(crate) unsafe fn os_set_secure_guard_before(addr: *mut u8, memid: MemId) -> 
 /// empty input is accepted as a successful no-op.
 #[inline(never)]
 pub(crate) unsafe fn os_commit(addr: *mut u8, size: usize) -> Result<InitiallyZero, pal::OsError> {
-    // SAFETY: the caller keeps the configuration, subprocess statistics, and
-    // nonempty primitive range valid for this coherent commit/accounting epoch.
-    unsafe {
-        let subproc = current_subproc();
-        if !subproc.is_null() {
-            (*subproc).stats.commit_calls.increase(1);
+    subproc_stats().commit_calls.increase(1);
+
+    let Some(range) = OsPageRange::covering(addr, ReservedBytes::new(size), os_page_size_typed())
+    else {
+        return Ok(InitiallyZero(false));
+    };
+    let start = range.start();
+    let csize = range.size().get();
+
+    // SAFETY: the caller keeps the configuration and nonempty primitive range
+    // valid for this coherent commit/accounting epoch.
+    match unsafe { pal::commit(start, csize) } {
+        Ok(outcome) => {
+            subproc_stats().committed.increase(size);
+            Ok(InitiallyZero(outcome.is_zero))
         }
-
-        let Some(range) =
-            OsPageRange::covering(addr, ReservedBytes::new(size), os_page_size_typed())
-        else {
-            return Ok(InitiallyZero(false));
-        };
-        let start = range.start();
-        let csize = range.size().get();
-
-        match pal::commit(start, csize) {
-            Ok(outcome) => {
-                if !subproc.is_null() {
-                    (*subproc).stats.committed.increase(size);
-                }
-                Ok(InitiallyZero(outcome.is_zero))
-            }
-            Err(err) => {
-                warning_message(format_args!(
-                    "cannot commit OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
-                ));
-                Err(err)
-            }
+        Err(err) => {
+            warning_message(format_args!(
+                "cannot commit OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
+            ));
+            Err(err)
         }
     }
 }
@@ -350,10 +342,7 @@ unsafe fn os_decommit_range(
         match pal::decommit(start, csize) {
             Ok(outcome) => {
                 if outcome.needs_recommit {
-                    let subproc = current_subproc();
-                    if !subproc.is_null() {
-                        (*subproc).stats.committed.decrease(size);
-                    }
+                    subproc_stats().committed.decrease(size);
                 }
                 Ok(outcome)
             }
@@ -397,17 +386,9 @@ unsafe fn os_reset(addr: *mut u8, size: usize) -> bool {
     let start = range.start();
     let csize = range.size().get();
 
-    // The noninitializing lookup is safe; the operation contract keeps the
-    // returned subprocess statistics live for this synchronous update.
-    let subproc = current_subproc();
-    if !subproc.is_null() {
-        // SAFETY: the live subprocess prefix contains aligned atomic statistics;
-        // all concurrent accesses to these fields use the atomic MT protocol.
-        unsafe {
-            (*subproc).stats.reset.increase(csize);
-            (*subproc).stats.reset_calls.increase(1);
-        }
-    }
+    let stats = subproc_stats();
+    stats.reset.increase(csize);
+    stats.reset_calls.increase(1);
 
     if DEBUG_MODE && !SECURE_MODE && !TRACK_ENABLED {
         // SAFETY: the caller keeps the contained reset range writable in the
@@ -457,19 +438,15 @@ pub(crate) unsafe fn os_reuse(addr: *mut u8, size: usize) {
 /// configuration must be initialized. When the decommit branch is selected,
 /// all of `size` must be committed bytes charged to the caller.
 pub(crate) unsafe fn os_purge(p: *mut u8, size: usize) -> bool {
-    if option_get(OptionId::PurgeDelay) < 0 {
+    if crate::types::PurgeDelay::from_raw(option_get(OptionId::PurgeDelay))
+        == crate::types::PurgeDelay::Disabled
+    {
         return false;
     }
 
-    // SAFETY: the current subproc remains live while its atomic statistics are
-    // updated, and all concurrent access to these fields is atomic.
-    unsafe {
-        let subproc = current_subproc();
-        if !subproc.is_null() {
-            (*subproc).stats.purge_calls.increase(1);
-            (*subproc).stats.purged.increase(size);
-        }
-    }
+    let stats = subproc_stats();
+    stats.purge_calls.increase(1);
+    stats.purged.increase(size);
 
     if option_is_enabled(OptionId::PurgeDecommits) && !is_preloading() {
         // SAFETY: the caller exclusively controls the live reserved range.
@@ -563,14 +540,14 @@ unsafe fn os_free_raw_range(
                 size.get(),
             ));
         }
-        let subproc = subproc.or_else(|| SubprocPtr::new(current_subproc()));
-        if let Some(subproc) = subproc {
-            let stats = &(*subproc.as_ptr()).stats;
-            if !commit_size.is_zero() {
-                stats.committed.decrease(commit_size.get());
-            }
-            stats.reserved.decrease(size.get());
+        let stats = match subproc {
+            Some(subproc) => &(*subproc.as_ptr()).stats,
+            None => subproc_stats(),
+        };
+        if !commit_size.is_zero() {
+            stats.committed.decrease(commit_size.get());
         }
+        stats.reserved.decrease(size.get());
     }
 }
 
@@ -713,15 +690,12 @@ unsafe fn os_alloc_raw(
             ));
         }
 
-        let subproc = current_subproc();
-        if !subproc.is_null() {
-            let stats = &(*subproc).stats;
-            stats.mmap_calls.increase(1);
-            if result.is_ok() {
-                stats.reserved.increase(size);
-                if commit {
-                    stats.committed.increase(size);
-                }
+        let stats = subproc_stats();
+        stats.mmap_calls.increase(1);
+        if result.is_ok() {
+            stats.reserved.increase(size);
+            if commit {
+                stats.committed.increase(size);
             }
         }
         let alloc = result.ok()?;
@@ -1001,12 +975,7 @@ pub(crate) unsafe fn os_alloc_aligned_at_offset(
             // Deduct the decommitted leading `extra` prefix from `stats.committed`
             // so `OsFreeBackingRange` (`UsableSubrange`) balances to exact zero
             // when `p..p + size` is later freed.
-            unsafe {
-                let subproc = current_subproc();
-                if !subproc.is_null() {
-                    (*subproc).stats.committed.decrease(dsize);
-                }
-            }
+            subproc_stats().committed.decrease(dsize);
         }
     }
     Some(OsAllocation {
@@ -1021,7 +990,7 @@ pub(crate) unsafe fn os_alloc_aligned_at_offset(
 /// initialization before NUMA queries become reachable, and never mutates the
 /// platform NUMA dispatch statics afterward.
 #[inline(never)]
-pub(crate) fn os_numa_node_count() -> i32 {
+pub(crate) fn os_numa_node_count() -> usize {
     let mut count = NUMA_NODE_COUNT.load(Ordering::Acquire);
     if count == 0 {
         let ncount = option_get(OptionId::UseNumaNodes);
@@ -1045,7 +1014,7 @@ pub(crate) fn os_numa_node_count() -> i32 {
         }
     }
     crate::internal::alloc_debug_assert!(count > 0 && count <= i32::MAX as usize);
-    count as i32
+    count
 }
 
 /// Return the current process NUMA node in its scalar domain type. Allocator
@@ -1055,7 +1024,7 @@ pub(crate) fn os_current_numa_node() -> crate::types::NumaNode {
     let node = if NUMA_NODE_COUNT.load(Ordering::Relaxed) == 1 {
         0
     } else {
-        let numa_count = os_numa_node_count() as usize;
+        let numa_count = os_numa_node_count();
         if numa_count <= 1 {
             0
         } else {

@@ -204,3 +204,68 @@ fn slice_count_rejects_zero_and_too_large_values() {
     assert!(OVERFLOW.is_none());
     assert!(SliceCount::from_usize(usize::MAX).is_none());
 }
+
+#[test]
+fn purge_delay_decodes_negative_zero_and_positive_options() {
+    assert_eq!(PurgeDelay::from_raw(i64::MIN), PurgeDelay::Disabled);
+    assert_eq!(PurgeDelay::from_raw(-1), PurgeDelay::Disabled);
+    assert_eq!(PurgeDelay::from_raw(0), PurgeDelay::Immediate);
+    assert_eq!(PurgeDelay::from_raw(1), PurgeDelay::DelayedMs(1));
+    assert_eq!(
+        PurgeDelay::from_raw(i64::MAX),
+        PurgeDelay::DelayedMs(i64::MAX)
+    );
+}
+
+#[test]
+fn purge_expire_keeps_the_stored_word_and_its_sentinels() {
+    assert_eq!(PurgeExpire::from_raw(0), PurgeExpire::Unscheduled);
+    assert_eq!(PurgeExpire::from_raw(7), PurgeExpire::At(7));
+    assert_eq!(PurgeExpire::from_raw(i64::MAX), PurgeExpire::Deferred);
+    for raw in [i64::MIN, -5, 0, 1, 1000, i64::MAX - 1, i64::MAX] {
+        assert_eq!(PurgeExpire::from_raw(raw).into_raw(), raw);
+    }
+
+    assert_eq!(PurgeExpire::schedule(Some(100), 10), PurgeExpire::At(110));
+    // A deadline that saturates, or one set without a clock, waits for a forced collection.
+    assert_eq!(
+        PurgeExpire::schedule(Some(i64::MAX - 1), 10),
+        PurgeExpire::Deferred
+    );
+    assert_eq!(PurgeExpire::schedule(None, 10), PurgeExpire::Deferred);
+}
+
+#[test]
+fn purge_expire_is_pending_before_its_deadline_and_due_from_it() {
+    let at = PurgeExpire::At(100);
+    assert!(at.is_pending_at(99) && !at.is_due_at(99));
+    assert!(!at.is_pending_at(100) && at.is_due_at(100));
+    assert!(!at.is_pending_at(101) && at.is_due_at(101));
+
+    for now in [0, 100, i64::MAX] {
+        assert!(!PurgeExpire::Unscheduled.is_pending_at(now));
+        assert!(!PurgeExpire::Unscheduled.is_due_at(now));
+    }
+
+    // Only a forced collection, which passes the largest timestamp, reaches a deferred purge.
+    assert!(PurgeExpire::Deferred.is_pending_at(i64::MAX - 1));
+    assert!(!PurgeExpire::Deferred.is_due_at(i64::MAX - 1));
+    assert!(!PurgeExpire::Deferred.is_pending_at(i64::MAX));
+    assert!(PurgeExpire::Deferred.is_due_at(i64::MAX));
+}
+
+#[test]
+fn atomic_purge_expire_schedules_only_while_unscheduled() {
+    let expire = AtomicPurgeExpire::unscheduled();
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Unscheduled);
+    assert!(expire.try_schedule(PurgeExpire::At(50)));
+    assert!(!expire.try_schedule(PurgeExpire::At(60)));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::At(50));
+
+    expire.set_deadline(PurgeExpire::Deferred, Ordering::Relaxed);
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Deferred);
+
+    expire.clear(Ordering::Relaxed);
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Unscheduled);
+    assert!(expire.try_schedule(PurgeExpire::At(60)));
+}

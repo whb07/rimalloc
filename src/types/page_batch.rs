@@ -43,8 +43,8 @@ const VALIDATE_BATCH_BLOCKS: bool = cfg!(any(
 
 #[inline]
 unsafe fn classify_foreign_link(page: PagePtr, block: BlockPtr) -> BatchValidationError {
-    let owner = unsafe { crate::allocator::page_map::lookup_page(block.as_ptr().cast()) };
-    if !owner.is_null() && owner != page.as_ptr() {
+    let owner = unsafe { crate::allocator::page_map::lookup_page(block.as_ptr()) };
+    if owner.is_some_and(|owner| owner != page) {
         BatchValidationError::DifferentPage
     } else {
         BatchValidationError::InvalidLink

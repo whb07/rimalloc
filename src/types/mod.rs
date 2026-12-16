@@ -24,17 +24,14 @@ pub(crate) use ptr::{
 };
 
 pub(crate) use scalar::{
-    Alignment, ArenaIndex, BatchLen, Bin, BlockSize, DiagnosticError, DirectBin, EffectiveSize,
-    NumaNode, OsPageSize, PaddedSize, PageCapacity, PageMapIndex, PageMapSubIndex,
-    PageReclaimLimit, PageReclaimOnFree, RequestedSize, ReservedBlockCount, SliceCount,
-    ThreadLocalKey, UsableSize, UsedBlockCount,
+    Alignment, ArenaIndex, AtomicPurgeExpire, BatchLen, Bin, BlockSize, DiagnosticError, DirectBin,
+    EffectiveSize, NumaNode, OsPageSize, PaddedSize, PageCapacity, PageFullRetain, PageMapIndex,
+    PageMapSubIndex, PageReclaimLimit, PageReclaimOnFree, PurgeDelay, PurgeExpire, RequestedSize,
+    ReservedBlockCount, SliceCount, ThreadLocalKey, UsableSize, UsedBlockCount,
 };
 
-#[cfg(any(test, rimalloc_export_msvc_aliases))]
-pub(crate) use layout::CallocRequest;
 pub(crate) use layout::{
-    AllocatedBlock, LayoutRequest, MallocGenericFlags, OldAllocation, PreserveBytes,
-    ReallocOutcome, Zeroed,
+    AllocatedBlock, LayoutRequest, OldAllocation, ReallocOutcome, ShrinkPolicy, Zeroed,
 };
 
 pub(crate) use page::{
@@ -47,7 +44,6 @@ pub(crate) use freelist::{ThreadFreeOwner, ThreadFreeWord};
 pub(crate) use validation::FreeBlock;
 pub(crate) use validation::{
     BlockForFree, BlockOffset, GuardedBlock, PointerLocation, PointerLookup, ValidatedFree,
-    WasGuarded,
 };
 
 pub(crate) use memid::{

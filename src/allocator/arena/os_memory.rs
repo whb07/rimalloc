@@ -296,7 +296,7 @@ pub(crate) fn reserve_os_memory(
     unsafe {
         crate::allocator::init::process_init();
         reserve_os_arena(
-            SubprocPtr::new_unchecked(current_subproc()),
+            current_subproc(),
             crate::types::ReservedBytes::new(size),
             crate::types::NumaNode::Any,
             crate::types::InitiallyCommitted(commit),
@@ -400,7 +400,7 @@ pub(crate) unsafe fn manage_os_memory(start: *mut u8, size: usize, is_zero: bool
     // subprocess state remains live during registration.
     unsafe {
         register_managed_arena(
-            SubprocPtr::new_unchecked(current_subproc()),
+            current_subproc(),
             start_ptr,
             crate::types::ReservedBytes::new(size),
             crate::types::NumaNode::Any,

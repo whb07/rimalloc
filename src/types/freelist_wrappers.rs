@@ -4,9 +4,9 @@
 //! each next-block pointer from the owning page's root backing pointer
 //! (`Page::start`) via `ptr::with_addr`.
 
-use core::{ffi::c_void, mem::size_of, ptr};
+use core::{mem::size_of, ptr};
 
-use super::constants::{Block, ENCODE_FREELIST, Page};
+use super::constants::{Block, ENCODE_FREELIST};
 use super::page_states::{AvailablePage, LocalPage};
 use super::ptr::{BlockPtr, PagePtr};
 use super::scalar::DiagnosticError;
@@ -56,8 +56,9 @@ impl EncodedWord {
     /// `block` must point to a valid block whose `next` field is accessible for
     /// the current tracking state.
     #[inline(always)]
-    unsafe fn read_from_raw(block: *const Block) -> Self {
-        Self(unsafe { (*block.cast_mut()).next })
+    unsafe fn read_from(block: BlockPtr) -> Self {
+        let block = block.as_ptr();
+        Self(unsafe { (*block).next })
     }
 
     /// Write the raw encoded free-list word into a block link.
@@ -66,14 +67,15 @@ impl EncodedWord {
     /// `block` must point to a valid block whose `next` field is accessible for
     /// the current tracking state.
     #[inline(always)]
-    unsafe fn write_to_raw(self, block: BlockPtr) {
-        unsafe { (*block.as_ptr()).next = self.0 };
+    unsafe fn write_to(self, block: BlockPtr) {
+        let block = block.as_ptr();
+        unsafe { (*block).next = self.0 };
     }
 
     /// Wrap an unencoded raw block pointer as a free-list word.
     #[inline(always)]
-    fn from_unencoded(block: *const Block) -> Self {
-        Self(block.addr())
+    fn from_unencoded(block: Option<BlockPtr>) -> Self {
+        Self(block.map_or(0, |b| b.as_ptr().addr()))
     }
 
     /// Interpret this word as an unencoded raw block pointer, preserving
@@ -94,10 +96,33 @@ impl EncodedWord {
         null_context: PagePtr,
         keys: PageKeys,
     ) -> Self {
-        let p = block
-            .map(|b| b.as_ptr().cast::<c_void>())
-            .unwrap_or(ptr::null_mut());
-        ptr_encode(null_context.as_ptr().cast(), p, keys.as_raw())
+        let keys = keys.as_raw();
+        let x = match block {
+            Some(block) => block.as_ptr().addr(),
+            None => null_context.as_ptr().addr(),
+        };
+        Self::new(
+            (x ^ keys[1])
+                .rotate_left(keys[0] as u32)
+                .wrapping_add(keys[0]),
+        )
+    }
+
+    /// Decode an encoded block-pointer word, restoring provenance from `provenance`.
+    #[inline]
+    fn decode_raw(
+        self,
+        provenance: *mut Block,
+        null_context: PagePtr,
+        keys: PageKeys,
+    ) -> *mut Block {
+        let keys = keys.as_raw();
+        let decoded_addr = self.0.wrapping_sub(keys[0]).rotate_right(keys[0] as u32) ^ keys[1];
+        if decoded_addr == null_context.as_ptr().addr() {
+            ptr::null_mut()
+        } else {
+            provenance.with_addr(decoded_addr)
+        }
     }
 
     /// Decode an encoded block-pointer word back to a `BlockPtr`.
@@ -109,13 +134,7 @@ impl EncodedWord {
         null_context: PagePtr,
         keys: PageKeys,
     ) -> Option<BlockPtr> {
-        let raw = ptr_decode(
-            null_context.as_ptr().cast(),
-            provenance.cast(),
-            self,
-            keys.as_raw(),
-        );
-        BlockPtr::new(raw.cast())
+        BlockPtr::new(self.decode_raw(provenance, null_context, keys))
     }
 }
 
@@ -139,49 +158,24 @@ impl BlockTag {
     }
 
     #[inline(always)]
-    pub(crate) unsafe fn is_guarded_raw(block: *const Block) -> bool {
-        unsafe { (*block.cast_mut()).next == Self::GUARDED.0 }
+    pub(crate) unsafe fn is_guarded(block: BlockPtr) -> bool {
+        let block = block.as_ptr();
+        unsafe { (*block).next == Self::GUARDED.0 }
     }
 
     #[inline(always)]
     unsafe fn write_to(self, block: BlockPtr) {
-        unsafe { (*block.as_ptr()).next = self.0 };
+        let block = block.as_ptr();
+        unsafe { (*block).next = self.0 };
     }
-}
-
-/// Decodes an encoded pointer word, restoring provenance from `provenance`.
-#[inline]
-pub(crate) fn ptr_decode(
-    null: *const c_void,
-    provenance: *mut c_void,
-    x: EncodedWord,
-    keys: &[usize; 2],
-) -> *mut c_void {
-    let decoded_addr = x.get().wrapping_sub(keys[0]).rotate_right(keys[0] as u32) ^ keys[1];
-    if decoded_addr == null.addr() {
-        ptr::null_mut()
-    } else {
-        provenance.with_addr(decoded_addr)
-    }
-}
-
-/// Encodes a nullable pointer against page null sentinel `null` and `keys`.
-#[inline]
-pub(crate) fn ptr_encode(null: *const c_void, p: *const c_void, keys: &[usize; 2]) -> EncodedWord {
-    let x = if p.is_null() { null.addr() } else { p.addr() };
-    EncodedWord::new(
-        (x ^ keys[1])
-            .rotate_left(keys[0] as u32)
-            .wrapping_add(keys[0]),
-    )
 }
 
 /// Encodes a 32-bit padding canary with the buffer-adjacent low byte zeroed
 /// (all supported targets are little-endian) to catch NUL-terminated string
 /// overflows.
 #[inline]
-pub(crate) fn ptr_encode_canary(null: *const c_void, p: *const c_void, keys: &[usize; 2]) -> u32 {
-    (ptr_encode(null, p, keys).get() as u32) & 0xFFFF_FF00
+pub(crate) fn ptr_encode_canary(null: PagePtr, p: BlockPtr, keys: PageKeys) -> u32 {
+    (EncodedWord::encode_block(Some(p), null, keys).get() as u32) & 0xFFFF_FF00
 }
 
 /// # Safety
@@ -190,27 +184,27 @@ pub(crate) fn ptr_encode_canary(null: *const c_void, p: *const c_void, keys: &[u
 /// link word. `keys` must be the exact keys used to encode that list.
 #[inline]
 pub(crate) unsafe fn block_next_with_keys(
-    page: *const Page,
-    block: *const Block,
-    keys: &[usize; 2],
+    page: PagePtr,
+    block: BlockPtr,
+    keys: PageKeys,
 ) -> *mut Block {
     unsafe {
-        crate::allocator::tracking::track_mem_defined(block.cast_mut().cast(), size_of::<Block>())
-    };
-    let link = unsafe { EncodedWord::read_from_raw(block) };
+        crate::allocator::tracking::track_mem_defined(block.as_ptr(), size_of::<Block>());
+    }
+    let link = unsafe { EncodedWord::read_from(block) };
     // Derive the decoded next block's provenance from `(*page).start` (the
     // page's root mutable backing pointer) rather than `block`, so narrowed
     // provenance from a freed `Box<T>` / `&mut T` / `&Block` is never
     // propagated onto subsequent blocks in the free list.
-    let provenance = unsafe { ptr::read(ptr::addr_of!((*page).start)) }.cast::<c_void>();
+    let provenance = unsafe { ptr::read(ptr::addr_of!((*page.as_ptr()).start)) }.cast::<Block>();
     let next = if ENCODE_FREELIST {
-        ptr_decode(page.cast(), provenance, link, keys).cast()
+        link.decode_raw(provenance, page, keys)
     } else {
-        link.as_unencoded(provenance.cast())
+        link.as_unencoded(provenance)
     };
     unsafe {
-        crate::allocator::tracking::track_mem_noaccess(block.cast_mut().cast(), size_of::<Block>())
-    };
+        crate::allocator::tracking::track_mem_noaccess(block.as_ptr(), size_of::<Block>());
+    }
     next
 }
 
@@ -224,21 +218,17 @@ pub(crate) unsafe fn set_block_next_with_keys(
     keys: PageKeys,
 ) {
     unsafe {
-        crate::allocator::tracking::track_mem_undefined(block.as_ptr().cast(), size_of::<Block>())
-    };
+        crate::allocator::tracking::track_mem_undefined(block.as_ptr(), size_of::<Block>());
+    }
     let link = if ENCODE_FREELIST {
         EncodedWord::encode_block(next, page, keys)
     } else {
-        EncodedWord::from_unencoded(
-            next.map(BlockPtr::as_ptr)
-                .unwrap_or(ptr::null_mut())
-                .cast_const(),
-        )
+        EncodedWord::from_unencoded(next)
     };
-    unsafe { link.write_to_raw(block) };
+    unsafe { link.write_to(block) };
     unsafe {
-        crate::allocator::tracking::track_mem_noaccess(block.as_ptr().cast(), size_of::<Block>())
-    };
+        crate::allocator::tracking::track_mem_noaccess(block.as_ptr(), size_of::<Block>());
+    }
 }
 
 /// # Safety
@@ -246,50 +236,25 @@ pub(crate) unsafe fn set_block_next_with_keys(
 /// block size, and encoding keys. `block` must be an aligned initialized link
 /// node belonging to that page.
 #[inline]
-pub(crate) unsafe fn block_next(page: *const Page, block: *const Block) -> *mut Block {
-    let keys = *unsafe { Page::keys(page) }.as_raw();
-    let mut next = unsafe { block_next_with_keys(page, block, &keys) };
+pub(crate) unsafe fn block_next(page: PagePtr, block: BlockPtr) -> *mut Block {
+    let keys = unsafe { page.keys() };
+    let mut next = unsafe { block_next_with_keys(page, block, keys) };
     if !ENCODE_FREELIST {
         return next;
     }
-    if !next.is_null()
-        && !unsafe {
-            PagePtr::new_unchecked(page.cast_mut())
-                .area()
-                .is_some_and(|area| area.contains(next))
-        }
-    {
-        let block_size = unsafe { (*page).block_size };
+    if !next.is_null() && !unsafe { page.area().is_some_and(|area| area.contains(next)) } {
+        let block_size = unsafe { (*page.as_ptr()).block_size };
         error_message(
             DiagnosticError::Corruption,
             format_args!(
-                "corrupted free list entry of size {block_size}b at {block:p}: value 0x{:x}\n",
+                "corrupted free list entry of size {block_size}b at {:p}: value 0x{:x}\n",
+                block.as_ptr(),
                 next.addr()
             ),
         );
         next = ptr::null_mut();
     }
     next
-}
-
-/// # Safety
-/// `page` must be the live initialized owner of `block` and every non-null `next`.
-#[inline]
-pub(crate) unsafe fn set_block_next_ptr(page: PagePtr, block: BlockPtr, next: Option<BlockPtr>) {
-    let keys = unsafe { page.keys() };
-    unsafe { set_block_next_with_keys(page, block, next, keys) };
-}
-
-/// # Safety
-/// `page` must be non-null, aligned, live initialized page metadata and own
-/// `block` plus every non-null `next`.
-#[cfg(test)]
-#[inline]
-pub(crate) unsafe fn set_block_next(page: *const Page, block: *mut Block, next: *const Block) {
-    let page = unsafe { PagePtr::new_unchecked(page.cast_mut()) };
-    let block = unsafe { BlockPtr::new_unchecked(block) };
-    let next = BlockPtr::new(next.cast_mut());
-    unsafe { set_block_next_ptr(page, block, next) };
 }
 
 /// The available free list of a page. This is `page.free`: the LIFO stack of
@@ -348,10 +313,10 @@ impl AvailableFreeList {
     /// Same contract as [`Self::pop_one`].
     #[inline(always)]
     pub(crate) unsafe fn pop_one_raw(page: AvailablePage) -> (PoppedBlock, *mut Block) {
-        let raw_page = page.page().as_ptr();
-        let free = unsafe { AvailableFreeList::from_raw((*raw_page).free) };
+        let page_ptr = page.page();
+        let free = unsafe { AvailableFreeList::from_raw((*page_ptr.as_ptr()).free) };
         let head = unsafe { free.0.unwrap_unchecked() };
-        let next_raw = unsafe { block_next(raw_page, head.as_ptr()) };
+        let next_raw = unsafe { block_next(page_ptr, head) };
         (unsafe { PoppedBlock::new_unchecked(head) }, next_raw)
     }
 
@@ -363,7 +328,7 @@ impl AvailableFreeList {
     #[inline(always)]
     pub(crate) unsafe fn push(self, page: &LocalPage, block: FreeBlock) -> Self {
         let block_ptr = block.as_ptr();
-        unsafe { set_block_next_ptr(page.page(), block_ptr, self.0) };
+        unsafe { block_ptr.set_next(page.page(), self.0) };
         Self(Some(block_ptr))
     }
 
@@ -422,8 +387,8 @@ impl LocalFreeList {
 
 /// Zero-cost iterator over an encoded same-page free list.
 pub(crate) struct EncodedBlockIter {
-    page: *const Page,
-    current: *const Block,
+    page: PagePtr,
+    current: Option<BlockPtr>,
 }
 
 impl EncodedBlockIter {
@@ -431,7 +396,7 @@ impl EncodedBlockIter {
     /// `page` and every block reachable from `head` must remain live, readable,
     /// and unmutated while iterating.
     #[inline(always)]
-    pub(crate) unsafe fn new(page: *const Page, head: *const Block) -> Self {
+    pub(crate) unsafe fn new(page: PagePtr, head: Option<BlockPtr>) -> Self {
         Self {
             page,
             current: head,
@@ -440,16 +405,13 @@ impl EncodedBlockIter {
 }
 
 impl Iterator for EncodedBlockIter {
-    type Item = *const Block;
+    type Item = BlockPtr;
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.current.is_null() {
-            return None;
-        }
-        let block = self.current;
+        let block = self.current?;
         // SAFETY: caller guarantees the encoded list stays live and well-formed.
-        self.current = unsafe { block_next(self.page, block) };
+        self.current = BlockPtr::new(unsafe { block_next(self.page, block) });
         Some(block)
     }
 }

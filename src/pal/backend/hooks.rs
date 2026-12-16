@@ -5,9 +5,9 @@
 #[path = "../tls/context.rs"]
 mod tls;
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use crate::allocator::arena::{ARENA_MIN_SIZE, ARENA_SLICE_ALIGN};
 use crate::pal::contract::{
@@ -259,29 +259,72 @@ static REGION_LOCK: Lock = Lock::INIT;
 /// While `add_region` sets up a donated region in fixed-region mode, the
 /// allocator's own operating-system requests (the page map and its submaps)
 /// are carved from the front of that region. Guarded by `REGION_LOCK`; only
-/// the donating thread (`CARVE_OWNER`) allocates from it.
-static CARVE_CURSOR: AtomicUsize = AtomicUsize::new(0);
-static CARVE_END: AtomicUsize = AtomicUsize::new(0);
-static CARVE_IS_ZERO: AtomicU8 = AtomicU8::new(0);
-static CARVE_OWNER: AtomicUsize = AtomicUsize::new(0);
-
-fn carve(size: usize, align: usize) -> Option<(NonNull<u8>, bool)> {
-    use contract::Tls as _;
-    if CARVE_OWNER.load(Ordering::Acquire) != Tls::thread_id().get() {
-        return None;
-    }
-    let cursor = CARVE_CURSOR.load(Ordering::Relaxed);
-    // Page-aligned, as a page allocator's memory is: a donated region may
-    // start at any address.
-    let start = cursor.checked_next_multiple_of(align.max(config().page_size))?;
-    let end = start.checked_add(size)?;
-    if end > CARVE_END.load(Ordering::Relaxed) {
-        return None;
-    }
-    let ptr = NonNull::new(ptr::with_exposed_provenance_mut(start))?;
-    CARVE_CURSOR.store(end, Ordering::Relaxed);
-    Some((ptr, CARVE_IS_ZERO.load(Ordering::Relaxed) != 0))
+/// the donating thread (`owner`) allocates from it.
+struct CarveState {
+    cursor: AtomicPtr<u8>,
+    end: AtomicUsize,
+    is_zero: AtomicBool,
+    owner: AtomicUsize,
 }
+
+impl CarveState {
+    const fn new() -> Self {
+        Self {
+            cursor: AtomicPtr::new(ptr::null_mut()),
+            end: AtomicUsize::new(0),
+            is_zero: AtomicBool::new(false),
+            owner: AtomicUsize::new(0),
+        }
+    }
+
+    fn enter(&self, base: NonNull<u8>, end: usize, is_zero: bool) -> CarveScope<'_> {
+        use contract::Tls as _;
+        self.cursor.store(base.as_ptr(), Ordering::Relaxed);
+        self.end.store(end, Ordering::Relaxed);
+        self.is_zero.store(is_zero, Ordering::Relaxed);
+        self.owner.store(Tls::thread_id().get(), Ordering::Release);
+        CarveScope { state: self }
+    }
+
+    fn alloc(&self, size: usize, align: usize) -> Option<(NonNull<u8>, bool)> {
+        use contract::Tls as _;
+        if self.owner.load(Ordering::Acquire) != Tls::thread_id().get() {
+            return None;
+        }
+        let cursor = self.cursor.load(Ordering::Relaxed);
+        // Page-aligned, as a page allocator's memory is: a donated region may
+        // start at any address.
+        let start = cursor
+            .addr()
+            .checked_next_multiple_of(align.max(config().page_size))?;
+        let end = start.checked_add(size)?;
+        if end > self.end.load(Ordering::Relaxed) {
+            return None;
+        }
+        let ptr = NonNull::new(cursor.with_addr(start))?;
+        self.cursor.store(cursor.with_addr(end), Ordering::Relaxed);
+        Some((ptr, self.is_zero.load(Ordering::Relaxed)))
+    }
+}
+
+struct CarveScope<'a> {
+    state: &'a CarveState,
+}
+
+impl CarveScope<'_> {
+    fn finish(self) -> usize {
+        self.state.cursor.load(Ordering::Relaxed).addr()
+    }
+}
+
+impl Drop for CarveScope<'_> {
+    fn drop(&mut self) {
+        self.state.owner.store(0, Ordering::Release);
+        self.state.cursor.store(ptr::null_mut(), Ordering::Relaxed);
+    }
+}
+
+static CARVE: CarveState = CarveState::new();
 
 pub(crate) struct Os;
 
@@ -335,7 +378,7 @@ impl contract::Memory for Os {
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
         let size = req.size.get();
         let try_alignment = req.try_alignment.get();
-        if let Some((ptr, is_zero)) = carve(size, try_alignment) {
+        if let Some((ptr, is_zero)) = CARVE.alloc(size, try_alignment) {
             return Ok(OsAlloc {
                 ptr,
                 is_large: false,
@@ -411,7 +454,7 @@ impl contract::Threads for Os {
     unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
         tls::set_word(
             tls::EXIT_HEAP,
-            theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<c_void>()),
+            theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<u8>()),
         );
     }
 
@@ -465,10 +508,9 @@ pub mod api {
     use core::ptr::NonNull;
 
     use super::{
-        ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, CARVE_CURSOR, CARVE_END, CARVE_IS_ZERO, CARVE_OWNER,
-        Ordering, REGION_LOCK, address_base, address_span, config, has_os_alloc, tls,
+        ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, CARVE, REGION_LOCK, address_base, address_span, config,
+        has_os_alloc, tls,
     };
-    use crate::pal::contract::Tls as _;
 
     pub use super::tls::ThreadContext;
 
@@ -837,7 +879,7 @@ pub mod api {
     /// `is_zero` must be true only if every byte of it is zero.
     pub unsafe fn add_region(start: NonNull<u8>, len: usize, is_zero: bool) -> bool {
         let Some((begin, end)) =
-            super::region_bounds(start.as_ptr() as usize, len, address_base(), address_span())
+            super::region_bounds(start.addr().get(), len, address_base(), address_span())
         else {
             return false;
         };
@@ -871,26 +913,16 @@ pub mod api {
             return false;
         }
 
-        if fixed_region {
-            // The page map's own requests come out of the front of this
-            // region: the map itself for the first region, then the submaps
-            // covering the region.
-            CARVE_CURSOR.store(begin, Ordering::Relaxed);
-            CARVE_END.store(end, Ordering::Relaxed);
-            CARVE_IS_ZERO.store(u8::from(is_zero), Ordering::Relaxed);
-            CARVE_OWNER.store(super::Tls::thread_id().get(), Ordering::Release);
-        }
+        // In fixed-region mode, the page map's own requests come out of the
+        // front of this region: the map itself for the first region, then the
+        // submaps covering the region.
+        let carve_scope = fixed_region.then(|| CARVE.enter(start, end, is_zero));
         // SAFETY: the process is initialized, the caller owns the range, and
         // the lock keeps other threads from creating the page map.
         let mapped = unsafe {
-            crate::allocator::page_map::page_map_ensure_range(start.as_ptr().cast(), end - begin)
+            crate::allocator::page_map::page_map_ensure_range(start.as_ptr(), end - begin)
         };
-        let arena_begin = if fixed_region {
-            CARVE_OWNER.store(0, Ordering::Release);
-            CARVE_CURSOR.load(Ordering::Relaxed)
-        } else {
-            begin
-        };
+        let arena_begin = carve_scope.map_or(begin, super::CarveScope::finish);
 
         // One arena has a largest size, so a larger region becomes several. A
         // tail too small to be an arena is left unused.
@@ -905,7 +937,7 @@ pub mod api {
                     // allocator never decommits or returns it.
                     if !unsafe {
                         crate::allocator::arena::manage_os_memory(
-                            core::ptr::with_exposed_provenance_mut(arena_begin),
+                            start.as_ptr().with_addr(arena_begin),
                             len,
                             is_zero,
                         )

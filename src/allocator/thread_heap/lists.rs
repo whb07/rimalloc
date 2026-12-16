@@ -100,3 +100,31 @@ pub(super) unsafe fn remove_from_tld(tld: TldPtr, theap: ThreadHeapPtr) {
         intrusive::unlink::<TldThreadLinks>(head, theap.as_non_null());
     }
 }
+
+/// Iterate over thread heaps linked into `heap` (`hnext` links).
+///
+/// Snapshots each node's `hnext` before yielding so callers may unlink and
+/// release the yielded node during traversal.
+///
+/// # Safety
+/// `heap` must own initialized heap metadata, and the caller must hold
+/// `heap.thread_heaps_lock()`.
+#[inline(always)]
+pub(super) unsafe fn iter_heap(heap: HeapPtr) -> impl Iterator<Item = ThreadHeapPtr> {
+    unsafe { intrusive::iter::<HeapThreadLinks>((*heap.as_ptr()).theaps) }
+        .map(ThreadHeapPtr::from_non_null)
+}
+
+/// Iterate over thread heaps linked into `tld` (`tnext` links).
+///
+/// Snapshots each node's `tnext` before yielding so callers may unlink and
+/// release the yielded node during traversal.
+///
+/// # Safety
+/// `tld` must own initialized TLD metadata, and the caller must hold
+/// `tld.thread_heaps_lock()`.
+#[inline(always)]
+pub(super) unsafe fn iter_tld(tld: TldPtr) -> impl Iterator<Item = ThreadHeapPtr> {
+    unsafe { intrusive::iter::<TldThreadLinks>((*tld.as_ptr()).theaps) }
+        .map(ThreadHeapPtr::from_non_null)
+}

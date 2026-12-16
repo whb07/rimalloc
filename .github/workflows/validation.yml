@@ -39,6 +39,7 @@ jobs:
           scripts/check-layer-boundaries.py
           scripts/check-ffi-boundary.py
           scripts/check-symbols.py
+          scripts/check-hot-path-assembly.py
           scripts/check-strict-types.py
           scripts/check-policy-boundaries.py
       - name: No-default builds

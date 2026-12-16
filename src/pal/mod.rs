@@ -6,9 +6,9 @@
 
 mod contract;
 
+use core::ffi::CStr;
 #[cfg(any(test, rimalloc_errno))]
 use core::ffi::c_int;
-use core::ffi::{CStr, c_void};
 use core::ptr::NonNull;
 
 use crate::types::{ThreadHeap, ThreadId};
@@ -168,7 +168,7 @@ pub(crate) const TLS_LAZY_COLD_SLOTS: bool = <backend::Tls as Tls>::LAZY_COLD_SL
 
 /// Reads the calling thread's slot `SLOT`, a [`ThreadSlot`] index.
 #[inline(always)]
-pub(crate) fn tls_get<const SLOT: usize>() -> *mut c_void {
+pub(crate) fn tls_get<const SLOT: usize>() -> *mut u8 {
     const {
         assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
     }
@@ -177,7 +177,7 @@ pub(crate) fn tls_get<const SLOT: usize>() -> *mut c_void {
 
 /// Writes the calling thread's slot `SLOT`, a [`ThreadSlot`] index.
 #[inline(always)]
-pub(crate) fn tls_set<const SLOT: usize>(value: *mut c_void) {
+pub(crate) fn tls_set<const SLOT: usize>(value: *mut u8) {
     const {
         assert!(SLOT < ThreadSlot::COUNT, "ThreadSlot index out of range");
     }

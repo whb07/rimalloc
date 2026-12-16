@@ -26,11 +26,7 @@ static BOOTSTRAP_PTRS: [AtomicUsize; BOOTSTRAP_SLOT_COUNT] =
 
 #[inline]
 unsafe fn header_from_user(p: *mut c_void) -> *mut BootstrapHeader {
-    unsafe {
-        p.cast::<u8>()
-            .sub(core::mem::size_of::<BootstrapHeader>())
-            .cast::<BootstrapHeader>()
-    }
+    unsafe { p.cast::<BootstrapHeader>().sub(1) }
 }
 
 fn register(p: *mut c_void) -> bool {
@@ -82,16 +78,15 @@ fn unregister(p: *mut c_void) -> bool {
 pub(super) unsafe fn malloc(size: usize) -> *mut c_void {
     unsafe {
         let requested = size.max(1);
-        let Some(map_size) = requested
+        let Some(size) = requested
             .checked_add(core::mem::size_of::<BootstrapHeader>())
             .and_then(|total| total.checked_next_multiple_of(BOOTSTRAP_PAGE_SIZE))
+            .and_then(NonZeroUsize::new)
         else {
             crate::pal::set_errno(crate::pal::ENOMEM);
             return ptr::null_mut();
         };
-        let Some(size) = NonZeroUsize::new(map_size) else {
-            return ptr::null_mut();
-        };
+        let map_size = size.get();
         let request = crate::pal::OsAllocRequest {
             size,
             try_alignment: NonZeroUsize::MIN,

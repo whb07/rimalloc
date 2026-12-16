@@ -54,3 +54,18 @@ pub(super) unsafe fn remove(subproc: SubprocPtr, heap: HeapPtr) {
         intrusive::unlink::<SubprocHeapLinks>(head, heap.as_non_null());
     }
 }
+
+/// Calls `visit` for each heap in `subproc.heaps` under `heaps_lock`, stopping
+/// early if `visit` returns `false`.
+///
+/// # Safety
+/// `subproc` must own initialized subprocess metadata, and `visit` must not
+/// acquire `subproc.heaps_lock()` or unwind.
+pub(crate) unsafe fn visit(subproc: SubprocPtr, visit: impl FnMut(HeapPtr) -> bool) -> bool {
+    unsafe {
+        let _guard = subproc.heaps_lock().lock();
+        intrusive::iter::<SubprocHeapLinks>((*subproc.as_ptr()).heaps)
+            .map(HeapPtr::from_non_null)
+            .all(visit)
+    }
+}

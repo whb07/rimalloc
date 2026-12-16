@@ -4,7 +4,7 @@
 //! Dispatch is static; the traits exist so that a backend missing an operation
 //! fails to compile instead of falling through to a default.
 
-use core::ffi::{CStr, c_int, c_void};
+use core::ffi::{CStr, c_int};
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
@@ -197,8 +197,8 @@ pub(crate) trait Tls {
     /// core then avoids touching cold slots it can derive another way.
     const LAZY_COLD_SLOTS: bool = false;
 
-    fn get<const SLOT: usize>() -> *mut c_void;
-    fn set<const SLOT: usize>(value: *mut c_void);
+    fn get<const SLOT: usize>() -> *mut u8;
+    fn set<const SLOT: usize>(value: *mut u8);
 
     /// False only while a lazy cold slot has never been set on any thread.
     fn slot_exists<const SLOT: usize>() -> bool {

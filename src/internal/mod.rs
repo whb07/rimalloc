@@ -9,7 +9,6 @@ pub(crate) mod intrusive;
 pub(crate) mod random;
 pub(crate) mod stack_str;
 
-use core::ffi::c_void;
 use core::mem::size_of;
 
 pub const DEBUG_MODE: bool = cfg!(debug_assertions);
@@ -66,11 +65,11 @@ pub(crate) const fn align_down(sz: usize, alignment: usize) -> usize {
 /// # Safety
 /// `p..p + size` must be valid for reads.
 #[inline]
-pub(crate) unsafe fn mem_is_zero(p: *const c_void, size: usize) -> bool {
+pub(crate) unsafe fn mem_is_zero(p: *const u8, size: usize) -> bool {
     if size == 0 {
         return true;
     }
-    unsafe { core::slice::from_raw_parts(p.cast::<u8>(), size) }
+    unsafe { core::slice::from_raw_parts(p, size) }
         .iter()
         .all(|&b| b == 0)
 }

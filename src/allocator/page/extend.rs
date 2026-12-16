@@ -8,10 +8,10 @@ use crate::allocator::os::{os_commit, os_page_size_typed};
 use crate::allocator::thread_heap::theap_random_next;
 use crate::internal::{SECURE_MODE, align_up};
 use crate::types::{
-    Block, PAGE_MIN_COMMIT_SIZE, Page, PageBlockLayout, PageBlockRange, PagePtr, STATS_ENABLED,
+    Block, PAGE_MIN_COMMIT_SIZE, PageBlockLayout, PageBlockRange, PagePtr, STATS_ENABLED,
 };
 
-use super::{MAX_SLICE_SHIFT, MIN_SLICES, page_set_slice_committed, page_slice_committed};
+use super::{MAX_SLICE_SHIFT, MIN_SLICES};
 
 #[inline]
 /// # Safety
@@ -27,7 +27,6 @@ unsafe fn extend_free_list_secure(
     page: crate::types::PagePtr,
     block_range: PageBlockRange,
 ) {
-    let theap = theap.ptr().as_ptr();
     let bsize = block_range.block_size().get();
     let extend = block_range.block_count();
     #[cfg(feature = "bench-diagnostics")]
@@ -179,7 +178,6 @@ pub(super) unsafe fn page_extend_free(
 ) -> bool {
     let theap_local = theap;
     let theap = theap.ptr().as_ptr();
-    let page = page_ptr.as_ptr();
     if !SECURE_MODE {
         // SAFETY: the caller exclusively owns the live page's initialized available-list head. This
         // remains the first list read before the assertion and local-list check.
@@ -227,7 +225,7 @@ pub(super) unsafe fn page_extend_free(
     };
     // SAFETY: the caller keeps this live page's initialized committed boundary stable for this
     // first read, before any possible commit or boundary publication.
-    if let Some(committed) = unsafe { page_slice_committed(page) } {
+    if let Some(committed) = unsafe { page_ptr.slice_committed() } {
         let needed_size = (capacity.as_usize() + extend) * bsize;
         // SAFETY: the page-slice start and stable geometry place `needed_size` within this page's
         // allocation; this computes the same page-relative extent used by the commit policy.
@@ -256,7 +254,7 @@ pub(super) unsafe fn page_extend_free(
                 return false;
             }
             unsafe {
-                page_set_slice_committed(page, core::num::NonZeroUsize::new(needed_commit));
+                page_ptr.set_slice_committed(core::num::NonZeroUsize::new(needed_commit));
             }
         }
     }
@@ -274,7 +272,7 @@ pub(super) unsafe fn page_extend_free(
         // publication is confined to its atomic protocol.
         unsafe {
             extend_free_list_linear(page_ptr, block_range);
-            Page::add_capacity(page, extend as u16);
+            page_ptr.add_capacity(extend as u16);
         }
     } else {
         // SAFETY: this coherent secure-builder-and-capacity publication epoch has the same page and
@@ -282,7 +280,7 @@ pub(super) unsafe fn page_extend_free(
         // heap's live random state through randomized link construction and capacity publication.
         unsafe {
             extend_free_list_secure(theap_local, page_ptr, block_range);
-            Page::add_capacity(page, extend as u16);
+            page_ptr.add_capacity(extend as u16);
         }
     }
     if STATS_ENABLED {

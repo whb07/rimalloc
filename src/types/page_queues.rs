@@ -140,11 +140,7 @@ impl QueuedPage<NormalQueue> {
                 PageQueueKind::Full => false,
             }
         };
-        if unsafe {
-            crate::allocator::page::page_queue_contains(queue_ptr.as_ptr(), page_ptr.as_ptr())
-                && !page_ptr.is_in_full()
-        } && kind_matches
-        {
+        if unsafe { queue_ptr.contains(page_ptr) && !page_ptr.is_in_full() } && kind_matches {
             Ok(Self {
                 page: page_ptr,
                 queue: queue_ptr,
@@ -210,10 +206,7 @@ impl QueuedPage<FullQueue> {
         page: crate::types::FullPage,
         queue: FullPageQueue,
     ) -> Result<Self, crate::types::FullPage> {
-        if unsafe {
-            crate::allocator::page::page_queue_contains(queue.ptr().as_ptr(), page.page().as_ptr())
-                && page.page().is_in_full()
-        } {
+        if unsafe { queue.ptr().contains(page.page()) && page.page().is_in_full() } {
             Ok(Self {
                 page: page.page(),
                 queue: queue.ptr(),

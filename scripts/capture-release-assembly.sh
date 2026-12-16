@@ -108,6 +108,7 @@ capture_symbol() {
 }
 
 capture_symbol rimalloc_alloc
+capture_symbol rimalloc_zalloc
 capture_symbol rimalloc_free
 capture_symbol route_free
 capture_symbol route_free free_block_local \

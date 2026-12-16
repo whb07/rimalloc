@@ -7,9 +7,6 @@ use crate::types::{
 };
 use core::{mem::MaybeUninit, ptr};
 
-#[cfg(feature = "guarded")]
-use crate::types::WasGuarded;
-
 struct FreeFixture {
     page: MaybeUninit<Page>,
     blocks: [Block; 4],
@@ -45,7 +42,7 @@ impl FreeFixture {
             ptr::addr_of_mut!((*page).block_size).write(2 * core::mem::size_of::<Block>());
             ptr::addr_of_mut!((*page).start)
                 .write(ptr::addr_of_mut!(fixture.blocks[0]).cast::<u8>());
-            Page::set_keys(page, crate::types::PageKeys::from_raw([0, 0]));
+            page_ptr.set_keys(crate::types::PageKeys::from_raw([0, 0]));
         }
         fixture
     }
@@ -71,31 +68,16 @@ fn current_thread_owner() -> PageOwnerId {
     PageOwnerId::Thread(ThreadId::new(current_thread_id()).expect("current thread id is valid"))
 }
 
-struct ShowErrorsGuard {
-    previous: i64,
-}
-
-impl ShowErrorsGuard {
-    fn disabled() -> Self {
-        let option = crate::allocator::options::OptionId::ShowErrors;
-        let previous = crate::allocator::options::option_get(option);
-        crate::allocator::options::option_set(option, 0);
-        Self { previous }
-    }
-}
-
-impl Drop for ShowErrorsGuard {
-    fn drop(&mut self) {
-        crate::allocator::options::option_set(
-            crate::allocator::options::OptionId::ShowErrors,
-            self.previous,
-        );
-    }
+/// Silences the diagnostics a test provokes on purpose.
+fn quiet_expected_errors() -> crate::allocator::options::OptionOverrides {
+    let mut options = crate::allocator::options::OptionOverrides::lock();
+    options.set_enabled(crate::allocator::options::OptionId::ShowErrors, false);
+    options
 }
 
 #[test]
 fn free_validation_covers_null_invalid_and_bad_alignment() {
-    let _quiet_expected_errors = ShowErrorsGuard::disabled();
+    let _quiet_expected_errors = quiet_expected_errors();
     unsafe {
         assert!(matches!(
             validate_pointer(ptr::null_mut(), "free-test"),
@@ -129,7 +111,7 @@ fn free_validation_covers_interior_pointer_lookup() {
         let lookup = validate_block_from_ptr(page, user);
 
         match lookup {
-            PointerLookup::Valid(valid) => match valid.into_parts().2 {
+            PointerLookup::Valid { location, .. } => match location {
                 PointerLocation::Interior { block, offset } => {
                     assert_eq!(block.as_ptr(), fixture.block(0).as_ptr());
                     assert_eq!(offset.0, 1);
@@ -150,42 +132,50 @@ fn free_validation_covers_guarded_pointer_lookup() {
     unsafe {
         crate::types::BlockTag::write_guarded_to(fixture.block(0));
         let page = fixture.page();
-        let user = UserPtr::new_unchecked(
-            fixture
-                .user(0)
-                .as_ptr()
-                .cast::<u8>()
-                .add(core::mem::size_of::<Block>())
-                .cast(),
-        );
+        let user =
+            UserPtr::new_unchecked(fixture.user(0).as_ptr().add(core::mem::size_of::<Block>()));
 
         let lookup = validate_block_from_ptr(page, user);
         match lookup {
-            PointerLookup::Valid(valid) => match valid.into_parts().2 {
-                PointerLocation::Guarded { block, offset } => {
-                    assert_eq!(block.block().as_ptr(), fixture.block(0).as_ptr());
-                    assert_eq!(offset.0, core::mem::size_of::<Block>());
+            PointerLookup::Valid { location, .. } => {
+                assert!(location.is_guarded());
+                assert_eq!(location.block().as_ptr(), fixture.block(0).as_ptr());
+                assert_eq!(location.offset().0, core::mem::size_of::<Block>());
+                match location {
+                    PointerLocation::Guarded { block, offset } => {
+                        assert_eq!(block.block().as_ptr(), fixture.block(0).as_ptr());
+                        assert_eq!(offset.0, core::mem::size_of::<Block>());
+                    }
+                    PointerLocation::Interior { .. } => {
+                        panic!("guarded pointer did not produce a guarded location")
+                    }
                 }
-                PointerLocation::Interior { .. } => {
-                    panic!("guarded pointer did not produce a guarded location")
-                }
-            },
+            }
             _ => panic!("guarded pointer lookup was not valid"),
         }
-
-        let validated = validate_block_from_ptr(page, user)
-            .prepare_free()
-            .expect("guarded pointer prepares free witness");
-
-        assert_eq!(
-            validated.block().block().as_ptr(),
-            fixture.block(0).as_ptr()
-        );
-        assert_eq!(validated.block().was_guarded(), WasGuarded::Yes);
-        assert!(crate::types::BlockTag::is_guarded_raw(
-            fixture.block(0).as_ptr()
-        ));
+        assert!(crate::types::BlockTag::is_guarded(fixture.block(0)));
     }
+}
+
+/// A guarded pointer reaches the free path with its block marked guarded, which is what keeps
+/// the padding check and the debug fill away from it.
+#[cfg(all(feature = "guarded", not(miri)))]
+#[test]
+fn validated_free_of_a_guarded_allocation_marks_its_block_guarded() {
+    std::thread::spawn(|| unsafe {
+        crate::allocator::init::thread_init();
+        (*crate::allocator::init::default_theap().as_ptr()).guarded =
+            crate::internal::guarded::GuardedSampler::from_clamped(1, 131_072, 1, 1);
+        let p = crate::allocator::alloc::malloc(3000);
+        assert!(!p.is_null());
+
+        let validated =
+            prepare_validated_free(validate_pointer(p, "free")).expect("live guarded allocation");
+        assert!(validated.block.is_guarded());
+        free_validated(validated);
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]
@@ -199,7 +189,9 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
                 .expect("local free validates");
         assert_eq!(validated.block().block().as_ptr(), local.block(0).as_ptr());
         assert!(matches!(
-            Page::thread_id_cell(local.page().as_ptr())
+            local
+                .page()
+                .thread_id_cell()
                 .load()
                 .classify_free_path(current),
             FreePathKind::LocalFast
@@ -223,7 +215,9 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
                 .expect("remote free validates");
         assert_eq!(validated.block().block().as_ptr(), remote.block(0).as_ptr());
         assert!(matches!(
-            Page::thread_id_cell(remote.page().as_ptr())
+            remote
+                .page()
+                .thread_id_cell()
                 .load()
                 .classify_free_path(current),
             FreePathKind::RemotePlain
@@ -260,14 +254,14 @@ fn free_routes_flagged_pages_through_generic_free() {
         let interior = loop {
             let p = alloc_aligned(40, 128);
             assert!(!p.is_null());
-            let page = PagePtr::new(lookup_page(p)).expect("allocated page");
+            let page = lookup_page(p).expect("allocated page");
             if page.has_interior_pointers() {
                 break p;
             }
             aligned.push(p);
             assert!(aligned.len() < 64, "no interior-pointer page produced");
         };
-        let page = lookup_page(interior);
+        let page = lookup_page(interior).expect("interior page").as_ptr();
         let used = (*page).used;
         free(interior);
         assert_eq!((*page).used, used - 1);
@@ -277,7 +271,7 @@ fn free_routes_flagged_pages_through_generic_free() {
 
         // A filled page goes to the full queue, or is abandoned once other threads exist.
         let blocks: std::vec::Vec<_> = (0..512).map(|_| malloc(1024)).collect();
-        let page_ptr = PagePtr::new(lookup_page(blocks[0])).expect("allocated page");
+        let page_ptr = lookup_page(blocks[0]).expect("allocated page");
         let page = page_ptr.as_ptr();
         if page_ptr.is_in_full() {
             let used = (*page).used;
@@ -301,11 +295,11 @@ fn free_routes_flagged_pages_through_generic_free() {
 #[test]
 fn free_checks_cover_double_free_detection() {
     let mut fixture = FreeFixture::new(current_thread_owner(), PageFlags::new(0).unwrap());
-    let _quiet_expected_errors = ShowErrorsGuard::disabled();
+    let _quiet_expected_errors = quiet_expected_errors();
     unsafe {
         let page = fixture.page();
-        let block = fixture.block(0).as_ptr();
-        page.set_free(AvailableFreeList::from_head(fixture.block(0)));
+        let block = fixture.block(0);
+        page.set_free(AvailableFreeList::from_head(block));
         assert!(scan_lists_for_double_free(page, block));
     }
 }
@@ -343,7 +337,7 @@ fn prop_macos_classify_allocation_rejects_interior_and_foreign_ptrs() {
         unsafe {
             let p = malloc(size);
             assert!(!p.is_null());
-            let page = PagePtr::new(lookup_page(p)).expect("allocated page");
+            let page = lookup_page(p).expect("allocated page");
             let classified = macos_classify_allocation(p);
             let expected_usable = usable_size(p);
             assert_eq!(classified, Some(expected_usable));
@@ -377,7 +371,7 @@ fn validate_pointer_accepts_odd_offset_aligned_allocation() {
         assert_ne!((p as usize) % core::mem::size_of::<usize>(), 0);
         assert!(usable_size(p) >= 64);
         let lookup = validate_pointer(p, "test_offset_aligned");
-        assert!(matches!(lookup, crate::types::PointerLookup::Valid(_)));
+        assert!(matches!(lookup, crate::types::PointerLookup::Valid { .. }));
         free(p);
     }
 }

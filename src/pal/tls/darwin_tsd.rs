@@ -9,7 +9,6 @@
 //! `_tlv_exit` in teardown.
 
 use core::arch::asm;
-use core::ffi::c_void;
 
 #[path = "lazy_key.rs"]
 mod lazy_key;
@@ -25,8 +24,8 @@ const TSD_SLOT_THEAP_CACHED: usize = 109;
 
 /// Reads entry `SLOT` of the calling thread's TSD array.
 #[inline(always)]
-fn tsd_get<const SLOT: usize>() -> *mut c_void {
-    let value: *mut c_void;
+fn tsd_get<const SLOT: usize>() -> *mut u8 {
+    let value: *mut u8;
     #[cfg(target_arch = "aarch64")]
     // SAFETY: TPIDRRO_EL0, with the low CPU-number bits cleared, holds the
     // current thread's TSD array, and every Darwin slot index is in bounds.
@@ -55,7 +54,7 @@ fn tsd_get<const SLOT: usize>() -> *mut c_void {
 
 /// Writes entry `SLOT` of the calling thread's TSD array.
 #[inline(always)]
-fn tsd_set<const SLOT: usize>(value: *mut c_void) {
+fn tsd_set<const SLOT: usize>(value: *mut u8) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: as in `tsd_get`; slots 108 and 109 are otherwise unused.
     unsafe {
@@ -103,7 +102,7 @@ impl contract::Tls for Tls {
     const LAZY_COLD_SLOTS: bool = true;
 
     #[inline(always)]
-    fn get<const SLOT: usize>() -> *mut c_void {
+    fn get<const SLOT: usize>() -> *mut u8 {
         match SLOT {
             ThreadSlot::THEAP_DEFAULT => tsd_get::<TSD_SLOT_THEAP_DEFAULT>(),
             ThreadSlot::THEAP_CACHED => tsd_get::<TSD_SLOT_THEAP_CACHED>(),
@@ -112,7 +111,7 @@ impl contract::Tls for Tls {
     }
 
     #[inline(always)]
-    fn set<const SLOT: usize>(value: *mut c_void) {
+    fn set<const SLOT: usize>(value: *mut u8) {
         match SLOT {
             ThreadSlot::THEAP_DEFAULT => tsd_set::<TSD_SLOT_THEAP_DEFAULT>(value),
             ThreadSlot::THEAP_CACHED => tsd_set::<TSD_SLOT_THEAP_CACHED>(value),

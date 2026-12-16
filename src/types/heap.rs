@@ -1,7 +1,7 @@
 //! Heap ownership witnesses and thread-heap lifecycle classification.
 
 use super::page_states::ThreadHeapLocal;
-use super::ptr::{HeapPtr, ThreadHeapPtr, TldPtr};
+use super::ptr::{HeapPtr, ThreadHeapPtr};
 
 #[cfg(any(test, rimalloc_os_process))]
 #[repr(transparent)]
@@ -14,7 +14,7 @@ impl MainHeap {
     /// `heap` must point to initialized heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn new(heap: HeapPtr) -> Option<Self> {
-        if crate::allocator::init::is_heap_main(heap.as_ptr()) {
+        if crate::allocator::init::is_heap_main(heap) {
             Some(Self(heap))
         } else {
             None
@@ -44,7 +44,7 @@ impl OwnedHeap {
     /// delete or destroy path.
     #[inline(always)]
     pub(crate) unsafe fn new(heap: HeapPtr) -> Option<Self> {
-        if crate::allocator::init::is_heap_main(heap.as_ptr()) {
+        if crate::allocator::init::is_heap_main(heap) {
             None
         } else {
             Some(Self(heap))
@@ -85,7 +85,7 @@ impl ThreadHeapPtr {
             return ThreadHeapState::Uninitialized;
         };
 
-        if crate::allocator::init::is_heap_main(heap.as_ptr()) {
+        if crate::allocator::init::is_heap_main(heap) {
             ThreadHeapState::Main(self)
         } else {
             ThreadHeapState::Initialized(self)
@@ -116,25 +116,6 @@ impl ThreadHeapPtr {
         } else {
             Err(self)
         }
-    }
-
-    /// The owning heap of this thread-heap, loaded with acquire ordering.
-    ///
-    /// # Safety
-    /// `self` must point to a valid `ThreadHeap`.
-    #[inline]
-    pub(crate) unsafe fn heap(self) -> Option<HeapPtr> {
-        HeapPtr::new(unsafe { crate::types::ThreadHeap::heap_acquire(self.as_ptr()) })
-    }
-
-    /// The thread-local data (`tld`) of this thread-heap, loaded with acquire
-    /// ordering so concurrent teardown (`set_tld(None)`) is race-free.
-    ///
-    /// # Safety
-    /// `self` must point to a valid `ThreadHeap`.
-    #[inline]
-    pub(crate) unsafe fn tld(self) -> Option<TldPtr> {
-        TldPtr::new(unsafe { crate::types::ThreadHeap::tld_acquire(self.as_ptr()) })
     }
 }
 

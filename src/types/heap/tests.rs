@@ -2,7 +2,7 @@ use super::*;
 use crate::allocator::heap::heap_create;
 use crate::allocator::heap::heap_destroy;
 use crate::allocator::init::heap_main;
-use crate::types::{HeapMeta, ThreadHeap, Tld};
+use crate::types::{HeapMeta, ThreadHeap, Tld, TldPtr};
 use core::mem::MaybeUninit;
 
 fn with_heap_ptr(f: impl FnOnce(HeapPtr)) {
@@ -40,10 +40,9 @@ fn heap_witnesses_preserve_heap_pointer() {
 
 #[test]
 fn main_heap_checked_constructor_accepts_only_main_heap() {
-    let main_raw = heap_main();
-    let main_ptr = unsafe { HeapPtr::new_unchecked(main_raw) };
+    let main_ptr = heap_main();
     let main = unsafe { MainHeap::new(main_ptr) }.expect("main heap should be accepted");
-    assert_eq!(main.ptr().as_ptr(), main_raw);
+    assert_eq!(main.ptr(), main_ptr);
 
     let owned_raw = unsafe { heap_create() };
     assert!(!owned_raw.is_null());
@@ -57,8 +56,7 @@ fn main_heap_checked_constructor_accepts_only_main_heap() {
 
 #[test]
 fn owned_heap_checked_constructor_rejects_main_heap() {
-    let main_raw = heap_main();
-    let main_ptr = unsafe { HeapPtr::new_unchecked(main_raw) };
+    let main_ptr = heap_main();
     assert!(
         unsafe { OwnedHeap::new(main_ptr) }.is_none(),
         "main heap must not produce an OwnedHeap witness"
@@ -74,8 +72,7 @@ fn owned_heap_checked_constructor_rejects_main_heap() {
 
 #[test]
 fn main_heap_cannot_create_owned_delete_witness() {
-    let main_raw = heap_main();
-    let main_ptr = unsafe { HeapPtr::new_unchecked(main_raw) };
+    let main_ptr = heap_main();
 
     assert!(unsafe { MainHeap::new(main_ptr) }.is_some());
     assert!(
@@ -86,8 +83,7 @@ fn main_heap_cannot_create_owned_delete_witness() {
 
 #[test]
 fn thread_heap_state_classifies_main_initialized_uninitialized_and_deleted() {
-    let main_raw = heap_main();
-    let main_ptr = unsafe { HeapPtr::new_unchecked(main_raw) };
+    let main_ptr = heap_main();
     with_thread_heap_ptr(Some(main_ptr), None, |theap| {
         match unsafe { theap.state() } {
             ThreadHeapState::Main(main) => assert_eq!(main.as_ptr(), theap.as_ptr()),

@@ -251,9 +251,9 @@ impl contract::Services for Os {
         let Some(fd) = OwnedFd::open_readonly(c"/dev/urandom") else {
             return false;
         };
-        let mut count = 0usize;
-        while count < buf.len() {
-            let ret = fd.read_once(&mut buf[count..]);
+        let mut remaining = buf;
+        while !remaining.is_empty() {
+            let ret = fd.read_once(remaining);
             if ret == 0 {
                 break;
             }
@@ -262,10 +262,10 @@ impl contract::Services for Os {
                     break;
                 }
             } else {
-                count += ret as usize;
+                remaining = remaining.get_mut(ret as usize..).unwrap_or(&mut []);
             }
         }
-        count == buf.len()
+        remaining.is_empty()
     }
 
     fn write_stderr(msg: &[u8]) {

@@ -290,15 +290,9 @@ pub(crate) fn write_stderr(bytes: &[u8]) {
         return;
     }
     let _preserve = PreserveErrno::enter();
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let n = unsafe {
-            sys::write(
-                2,
-                bytes.as_ptr().add(written).cast::<c_void>(),
-                bytes.len() - written,
-            )
-        };
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let n = unsafe { sys::write(2, remaining.as_ptr().cast::<c_void>(), remaining.len()) };
         if n < 0 {
             if last_errno() == sys::EINTR {
                 continue;
@@ -308,7 +302,7 @@ pub(crate) fn write_stderr(bytes: &[u8]) {
         if n == 0 {
             break;
         }
-        written += n as usize;
+        remaining = remaining.get(n as usize..).unwrap_or(&[]);
     }
 }
 
@@ -350,7 +344,7 @@ pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
 /// into `u64` without sign-extending negative values into the sentinel range.
 #[inline(always)]
 #[allow(clippy::unnecessary_cast)]
-pub(crate) const fn encode_pthread_key(key: sys::pthread_key_t) -> u64 {
+const fn encode_pthread_key(key: sys::pthread_key_t) -> u64 {
     if size_of::<sys::pthread_key_t>() == 4 {
         (key as u32) as u64
     } else {
@@ -358,10 +352,85 @@ pub(crate) const fn encode_pthread_key(key: sys::pthread_key_t) -> u64 {
     }
 }
 
-const PTHREAD_KEY_INVALID: u64 = u64::MAX;
+/// Atomic slot owning a single lazily or once-created `pthread_key_t`.
+///
+/// Uses `u64::MAX` as the uninitialized sentinel (unreachable for 32-bit keys
+/// and guarded against for 64-bit keys) and creates keys lock-free via CAS so
+/// a concurrent `fork()` can never observe a held lock.
+pub(crate) struct PthreadKey(AtomicU64);
+
+impl PthreadKey {
+    const UNINIT: u64 = u64::MAX;
+
+    pub(crate) const fn uninit() -> Self {
+        Self(AtomicU64::new(Self::UNINIT))
+    }
+
+    #[inline(always)]
+    pub(crate) fn load(&self) -> Option<sys::pthread_key_t> {
+        let key = self.0.load(Ordering::Acquire);
+        (key != Self::UNINIT).then_some(key as sys::pthread_key_t)
+    }
+
+    /// Creates and publishes a key with `dtor` if none is published yet,
+    /// returning the published key (or `None` if creation fails).
+    #[inline(never)]
+    pub(crate) fn create_with(
+        &self,
+        dtor: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> Option<sys::pthread_key_t> {
+        if let Some(existing) = self.load() {
+            return Some(existing);
+        }
+        let mut created: sys::pthread_key_t = 0;
+        // SAFETY: `created` is writable; racing speculatively and deleting the
+        // loser on CAS avoids holding a lock across a concurrent `fork()`.
+        if unsafe { sys::pthread_key_create(&raw mut created, dtor) } != 0 {
+            return None;
+        }
+        let encoded = encode_pthread_key(created);
+        if encoded == Self::UNINIT {
+            // SAFETY: `created` was just allocated above and is unpublished.
+            let _ = unsafe { sys::pthread_key_delete(created) };
+            return None;
+        }
+        match self
+            .0
+            .compare_exchange(Self::UNINIT, encoded, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Some(created),
+            Err(winner) => {
+                // SAFETY: another thread published `winner` first; discard our
+                // unpublished key.
+                let _ = unsafe { sys::pthread_key_delete(created) };
+                (winner != Self::UNINIT).then_some(winner as sys::pthread_key_t)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_if_initialized(&self, value: *const c_void) {
+        if let Some(key) = self.load() {
+            // SAFETY: `key` was published by `create_with` and remains valid.
+            let _ = unsafe { sys::pthread_setspecific(key, value) };
+        }
+    }
+
+    /// Invalidates and deletes the published key, if any.
+    #[cfg(rimalloc_os_process)]
+    #[inline]
+    pub(crate) fn delete(&self) {
+        let key = self.0.swap(Self::UNINIT, Ordering::AcqRel);
+        if key != Self::UNINIT {
+            // SAFETY: `key` came from `pthread_key_create` and is invalidated
+            // before deletion so concurrent threads cannot use a deleted key.
+            let _ = unsafe { sys::pthread_key_delete(key as sys::pthread_key_t) };
+        }
+    }
+}
 
 /// The key whose destructor runs `thread_done` for an exiting thread.
-static THREAD_EXIT_KEY: AtomicU64 = AtomicU64::new(PTHREAD_KEY_INVALID);
+static THREAD_EXIT_KEY: PthreadKey = PthreadKey::uninit();
 
 unsafe extern "C" fn thread_exit_destructor(value: *mut c_void) {
     if !value.is_null() {
@@ -372,39 +441,20 @@ unsafe extern "C" fn thread_exit_destructor(value: *mut c_void) {
 impl contract::Threads for super::Os {
     #[inline]
     unsafe fn exit_hook_install() {
-        unsafe {
-            crate::internal::alloc_debug_assert!(
-                THREAD_EXIT_KEY.load(Ordering::Acquire) == PTHREAD_KEY_INVALID
-            );
-            let mut created: sys::pthread_key_t = 0;
-            if sys::pthread_key_create(&raw mut created, Some(thread_exit_destructor)) == 0 {
-                let encoded = encode_pthread_key(created);
-                if encoded != PTHREAD_KEY_INVALID {
-                    THREAD_EXIT_KEY.store(encoded, Ordering::Release);
-                }
-            }
-        }
+        crate::internal::alloc_debug_assert!(THREAD_EXIT_KEY.load().is_none());
+        let _ = THREAD_EXIT_KEY.create_with(Some(thread_exit_destructor));
     }
 
     #[cfg(rimalloc_os_process)]
     #[inline]
     unsafe fn exit_hook_remove() {
-        let key = THREAD_EXIT_KEY.swap(PTHREAD_KEY_INVALID, Ordering::AcqRel);
-        if key != PTHREAD_KEY_INVALID {
-            // SAFETY: `key` came from `pthread_key_create` and is invalidated
-            // before deletion so concurrent threads cannot arm a deleted key.
-            let _ = unsafe { sys::pthread_key_delete(key as sys::pthread_key_t) };
-        }
+        THREAD_EXIT_KEY.delete();
     }
 
     #[inline]
     unsafe fn exit_hook_arm(theap: Option<NonNull<ThreadHeap>>) {
-        let key = THREAD_EXIT_KEY.load(Ordering::Acquire);
-        if key != PTHREAD_KEY_INVALID {
-            let ptr = theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<c_void>());
-            // SAFETY: `key` was published by `exit_hook_install`.
-            let _ = unsafe { sys::pthread_setspecific(key as sys::pthread_key_t, ptr) };
-        }
+        let ptr = theap.map_or(ptr::null_mut(), |p| p.as_ptr().cast::<c_void>());
+        THREAD_EXIT_KEY.set_if_initialized(ptr);
     }
 
     #[inline]
@@ -416,5 +466,7 @@ impl contract::Threads for super::Os {
 
 #[cfg(all(test, not(miri)))]
 pub(crate) fn thread_exit_key() -> sys::pthread_key_t {
-    THREAD_EXIT_KEY.load(Ordering::Acquire) as sys::pthread_key_t
+    THREAD_EXIT_KEY
+        .load()
+        .expect("thread exit key must be initialized")
 }

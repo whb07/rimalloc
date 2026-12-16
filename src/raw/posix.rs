@@ -1,10 +1,8 @@
 //! POSIX aligned-allocation helpers for C/libc interposition.
 
 #[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
-use super::aligned_failure;
+use super::finish_aligned;
 use crate::allocator::aligned::alloc_aligned;
-#[cfg(rimalloc_export_libc_aliases)]
-use crate::internal::align_up;
 use crate::pal::{EINVAL, ENOMEM};
 use crate::types::ptr_is_aligned;
 use core::ffi::{c_int, c_void};
@@ -16,11 +14,7 @@ use core::ptr;
 ///
 /// `p` must be valid for writing one pointer. On success the written pointer
 /// must be released through mimalloc-compatible free APIs.
-pub unsafe extern "C" fn posix_memalign(
-    p: *mut *mut c_void,
-    alignment: usize,
-    size: usize,
-) -> c_int {
+pub(super) unsafe fn posix_memalign(p: *mut *mut c_void, alignment: usize, size: usize) -> c_int {
     if p.is_null() {
         return EINVAL;
     }
@@ -49,12 +43,11 @@ pub unsafe extern "C" fn posix_memalign(
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
 #[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
-pub unsafe extern "C" fn memalign(alignment: usize, size: usize) -> *mut c_void {
-    let p = unsafe { alloc_aligned(size, alignment) };
-    if p.is_null() {
-        return aligned_failure(alignment);
+pub(super) unsafe fn memalign(alignment: usize, size: usize) -> *mut c_void {
+    let p = finish_aligned(unsafe { alloc_aligned(size, alignment) }, alignment);
+    if !p.is_null() {
+        crate::internal::alloc_debug_assert!(ptr_is_aligned(p, alignment));
     }
-    crate::internal::alloc_debug_assert!(ptr_is_aligned(p, alignment));
     p
 }
 
@@ -63,7 +56,7 @@ pub unsafe extern "C" fn memalign(alignment: usize, size: usize) -> *mut c_void 
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
 #[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
-pub unsafe extern "C" fn valloc(size: usize) -> *mut c_void {
+pub(super) unsafe fn valloc(size: usize) -> *mut c_void {
     unsafe { memalign(crate::allocator::os::os_page_size_typed().get(), size) }
 }
 
@@ -72,13 +65,14 @@ pub unsafe extern "C" fn valloc(size: usize) -> *mut c_void {
 /// The returned pointer, when non-null, must be released through
 /// mimalloc-compatible free APIs.
 #[cfg(rimalloc_export_libc_aliases)]
-pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
+pub(super) unsafe fn pvalloc(size: usize) -> *mut c_void {
     let psize = crate::allocator::os::os_page_size_typed().get();
-    if size >= usize::MAX - psize {
+    crate::internal::alloc_debug_assert!(psize.is_power_of_two());
+    let mask = psize - 1;
+    let Some(asize) = size.checked_add(mask).map(|v| v & !mask) else {
         crate::pal::set_errno(ENOMEM);
         return ptr::null_mut();
-    }
-    let asize = align_up(size, psize);
+    };
     unsafe { memalign(psize, asize) }
 }
 

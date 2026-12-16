@@ -6,7 +6,6 @@
 //! remain in the parent module.
 
 use super::*;
-use crate::types::Subproc;
 
 pub(super) fn arena_pages_size(
     slice_count: crate::types::SliceCount,
@@ -150,10 +149,16 @@ pub(super) unsafe fn alloc_arena_pages(
     let slice_count = range.count();
     // SAFETY: allocator initialization keeps the main heap live; the matching
     // layout size requests zeroed BCHUNK-aligned writable table storage.
-    let arena_pages = NonNull::new(
-        unsafe { heap_zalloc_aligned(heap_main(), alloc_size.get(), BCHUNK_SIZE) }
-            .cast::<ArenaPages>(),
-    )?;
+    let arena_pages = unsafe {
+        crate::allocator::aligned::heap_alloc_aligned_with_usable(
+            heap_main(),
+            alloc_size.get(),
+            BCHUNK_SIZE,
+            true,
+        )
+    }?
+    .ptr
+    .cast::<ArenaPages>();
     let arena_pages_raw = arena_pages.as_ptr();
     // SAFETY: the caller-proven layout places bitmap_base..alloc_size within the
     // returned BCHUNK-aligned zeroed allocation.
@@ -184,15 +189,15 @@ pub(crate) unsafe fn destroy_all_arenas(subproc: SubprocPtr) {
     for arena_idx in ArenaIndex::iter_up_to(arena_count) {
         // SAFETY: exclusive teardown keeps the table live; the typed index is
         // within the stable count and registry capacity.
-        let Some(arena_ptr) = ArenaPtr::new(unsafe { Subproc::arena_at(subproc, arena_idx) })
-        else {
+        let Some(arena_ptr) = (unsafe { subproc_ptr.arena_at(arena_idx) }) else {
             continue;
         };
         let arena = arena_ptr.as_ptr();
         // SAFETY: exclusive teardown owns the live registry cell selected
         // by the checked index and publishes its removal with release order.
         unsafe {
-            Subproc::arena_slot(subproc, arena_idx)
+            subproc_ptr
+                .arena_slot(arena_idx)
                 .store(ptr::null_mut(), core::sync::atomic::Ordering::Release);
         }
         // SAFETY: the removed arena remains live with initialized stable
@@ -243,7 +248,8 @@ unsafe fn register_arena(subproc_ptr: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
         // and the published arena retains a live subproc pointer for the atomic count.
         unsafe {
             arena_ptr.set_index(arena_idx);
-            if Subproc::arena_slot(subproc, arena_idx)
+            if subproc_ptr
+                .arena_slot(arena_idx)
                 .compare_exchange(
                     ptr::null_mut(),
                     arena,
@@ -266,8 +272,7 @@ unsafe fn register_arena(subproc_ptr: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
     for arena_idx in ArenaIndex::iter_up_to(count) {
         // SAFETY: the checked index is within the acquired count snapshot and
         // the caller excludes registry destruction.
-        if unsafe { Subproc::arena_at(subproc, arena_idx) }.is_null() && try_publish_slot(arena_idx)
-        {
+        if unsafe { subproc_ptr.arena_at(arena_idx) }.is_none() && try_publish_slot(arena_idx) {
             return true;
         }
     }
@@ -417,7 +422,7 @@ pub(super) unsafe fn init_arena(
         // This unpublished arena is exclusively initialized here; write the
         // complete typed NUMA value before registry publication.
         (*arena).numa_node = numa_node;
-        (*arena).purge_expire.store(0, Ordering::Relaxed);
+        (*arena).purge_expire.clear(Ordering::Relaxed);
     }
 
     // SAFETY: the caller's slice-aligned live arena base and validated layout

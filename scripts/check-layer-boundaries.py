@@ -330,6 +330,47 @@ def check_platform_seam(src_files: list[tuple[str, str]]) -> None:
     )
 
 
+# Tests change process-global options through `OptionOverrides`, which serializes
+# them and restores the options; a bare setter races with every other test.
+BARE_OPTION_SETTER = re.compile(r"\b(?:option_set|option_set_enabled|option_enable|option_disable)\s*\(")
+OPTIONS_MODULE = "src/allocator/options"
+
+
+def bare_option_setters_in_tests(rel: str, text: str) -> int:
+    code = strip_strings_and_comments(text)
+    if "/tests/" in rel or rel.endswith("/tests.rs"):
+        return len(BARE_OPTION_SETTER.findall(code))
+    return len(BARE_OPTION_SETTER.findall(code)) - len(
+        BARE_OPTION_SETTER.findall(production_source(code))
+    )
+
+
+def check_test_option_setters() -> None:
+    sample = (
+        "fn production() { option_set(OptionId::Verbose, 1); }\n"
+        "#[cfg(test)]\nmod tests {\n    fn t() { option_set_enabled(OptionId::Verbose, true); }\n}\n"
+    )
+    require(
+        bare_option_setters_in_tests("src/allocator/os.rs", sample) == 1
+        and bare_option_setters_in_tests("src/allocator/os/tests.rs", sample) == 2,
+        "bare option setter detector regressed on synthetic test code",
+    )
+    offenders = []
+    for path in sorted((ROOT / "src").rglob("*.rs")):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith(OPTIONS_MODULE):
+            continue
+        count = bare_option_setters_in_tests(rel, path.read_text())
+        if count:
+            offenders.append(f"{rel}={count}")
+    require(
+        not offenders,
+        "tests must change options through OptionOverrides, not a bare setter: "
+        + ", ".join(offenders),
+    )
+    print("ok: tests change process-global options only through OptionOverrides")
+
+
 def main() -> int:
     src_files = production_files()
     capi_files = production_files(("capi/src",))
@@ -363,6 +404,7 @@ def main() -> int:
     )
     check_platform_seam(src_files)
     check_dead_code_suppressions([*src_files, *capi_files])
+    check_test_option_setters()
     return 0
 
 

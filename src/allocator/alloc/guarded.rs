@@ -1,20 +1,20 @@
 //! Guarded allocation path with trailing OS guard page placement.
 
-use core::ffi::c_void;
 use core::mem::size_of;
-use core::ptr;
 
 use crate::allocator::options::{OptionId, error_message, option_is_enabled};
 use crate::allocator::os::os_page_size_typed;
-use crate::allocator::page::{MAX_ALLOC_SIZE, malloc_generic_request, resolve_theap_or_default};
+use crate::allocator::page::{
+    MAX_ALLOC_SIZE, malloc_generic_guarded_request, resolve_theap_or_default,
+};
 use crate::allocator::page_map::lookup_page;
 use crate::allocator::tracking::{
-    track_align, track_malloc, track_mem_defined, track_mem_undefined,
+    track_malloc, track_mem_defined, track_mem_noaccess, track_mem_undefined,
 };
 use crate::internal::{GUARDED_MODE, align_up};
 use crate::types::{
-    AllocatedBlock, Block, DiagnosticError, MAX_ALIGN_SIZE, PADDING_SIZE, STATS_ENABLED,
-    ThreadHeap, UserPtr, ptr_is_aligned,
+    AllocatedBlock, Block, DiagnosticError, MAX_ALIGN_SIZE, PADDING_SIZE, STATS_ENABLED, UserPtr,
+    ptr_is_aligned,
 };
 
 use super::theap_alloc;
@@ -49,7 +49,7 @@ unsafe fn guard_block_ptr(
     }
     // SAFETY: the caller keeps this nonnull block's page metadata live and
     // stable while its page identity is derived.
-    let page = unsafe { crate::types::PagePtr::new_unchecked(lookup_page(block.cast())) };
+    let page = unsafe { lookup_page(block).unwrap_unchecked() };
     // SAFETY: this guarded allocation exclusively owns non-atomic page metadata
     // and publishes the interior-pointer state before geometry validation.
     unsafe { page.set_has_interior_pointers(true) };
@@ -97,11 +97,12 @@ unsafe fn guard_block_ptr(
     // `block` for any guarded block size (including huge pages >= 2 MiB and
     // `GuardedPrecise=1` allocations near large bin boundaries).
     unsafe {
-        let p = block.cast::<u8>().add(offset).cast::<c_void>();
-        crate::internal::alloc_debug_assert!(p.cast::<u8>() == guard_page.sub(obj_size));
-        track_align(block.cast(), p, offset, obj_size);
+        let p = block.cast::<u8>().add(offset);
+        crate::internal::alloc_debug_assert!(p == guard_page.sub(obj_size));
+        crate::internal::alloc_debug_assert!(lookup_page(p) == Some(page));
+        track_mem_noaccess(block, offset);
         track_mem_undefined(p, obj_size);
-        track_mem_defined(block.cast(), size_of::<Block>());
+        track_mem_defined(block, size_of::<Block>());
         Some(UserPtr::new_unchecked(p))
     }
 }
@@ -125,14 +126,14 @@ unsafe fn guard_block_ptr(
 /// initialization rejects the backing geometry, that helper frees the unpublished backing exactly
 /// once before this call returns null.
 pub(crate) unsafe fn theap_alloc_guarded(
-    theap: *mut ThreadHeap,
+    theap: crate::types::ThreadHeapLocal,
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
     if !GUARDED_MODE {
-        // SAFETY: the caller supplies the supported raw current-thread heap lifecycle; the
+        // SAFETY: the caller supplies the supported current-thread heap lifecycle; the
         // disabled guarded path delegates unchanged size/zero policy.
-        return unsafe { theap_alloc(theap, size, zero) };
+        return unsafe { theap_alloc(theap.ptr(), size, zero) };
     }
     if size >= MAX_ALLOC_SIZE - PADDING_SIZE {
         error_message(
@@ -165,22 +166,13 @@ pub(crate) unsafe fn theap_alloc_guarded(
             crate::types::Zeroed::No,
         )
     };
-    // SAFETY: the raw heap satisfies the supported lazy/default or live
+    // SAFETY: the heap satisfies the supported lazy/default or live
     // current-thread protocol while the resolver localizes it.
-    let theap_typed = unsafe { resolve_theap_or_default(theap) }?;
+    let theap_typed = unsafe { resolve_theap_or_default(Some(theap.ptr())) }?;
     // SAFETY: successful localization proves exclusive local allocation state;
     // allocation failure publishes no guarded block.
-    let allocated = unsafe {
-        malloc_generic_request(
-            theap_typed,
-            layout,
-            crate::types::MallocGenericFlags::new(crate::types::Zeroed::No, None),
-        )
-    }?;
-    let block = allocated.as_c_void().cast::<Block>();
-    // SAFETY: the nonnull unpublished generic block is the sole guarded-block
-    // transition input; its tag must be initialized before guarded setup.
-    let block_ptr = unsafe { crate::types::BlockPtr::new_unchecked(block) };
+    let allocated = unsafe { malloc_generic_guarded_request(theap_typed, layout) }?;
+    let block_ptr = crate::types::BlockPtr::from_non_null(allocated.ptr.cast());
     // SAFETY: exclusive ownership permits this guarded tag publication.
     unsafe { crate::types::BlockTag::write_guarded_to(block_ptr) };
     // SAFETY: guarded request construction and allocator size-class bounds
@@ -196,7 +188,7 @@ pub(crate) unsafe fn theap_alloc_guarded(
     if zero {
         // SAFETY: successful guarded setup yields `obj_size` writable user
         // bytes before publication.
-        unsafe { crate::pal::memset_fast(p.cast::<u8>(), 0, obj_size) };
+        unsafe { crate::pal::memset_fast(p, 0, obj_size) };
     }
     // SAFETY: tracking observes the live initialized guarded allocation before
     // it is published to the caller.
@@ -221,8 +213,5 @@ pub(crate) unsafe fn theap_alloc_guarded(
         }
     }
     // Guarded blocks defer exact usable capacity to `resolve_usable` / `usable_size`.
-    Some(AllocatedBlock::new(
-        unsafe { ptr::NonNull::new_unchecked(p.cast::<u8>()) },
-        0,
-    ))
+    Some(AllocatedBlock::new(user.as_non_null(), 0))
 }

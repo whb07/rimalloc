@@ -114,10 +114,14 @@ mod c_fast_aliases {
     unsafe extern "C" fn malloc_generic_c_slow(
         theap: *mut crate::types::ThreadHeap,
         size: usize,
-        zero_huge_alignment: usize,
+        zero: bool,
     ) -> *mut c_void {
         match unsafe {
-            crate::allocator::page::malloc_generic_entry(theap, size, zero_huge_alignment)
+            crate::allocator::page::malloc_generic_entry(
+                crate::types::ThreadHeapPtr::new(theap),
+                size,
+                zero,
+            )
         } {
             Some(block) => block.as_c_void(),
             None => crate::raw::errno_alloc::oom_null(),
@@ -382,11 +386,16 @@ mod unix_alloc {
                 }
                 return newp;
             }
-            let newp = crate::allocator::alloc::realloc_with_usable(p, newsize, false, false)
-                .map_or(
-                    core::ptr::null_mut(),
-                    crate::types::ReallocOutcome::as_c_void,
-                );
+            let newp = crate::allocator::alloc::realloc_with_usable(
+                p,
+                newsize,
+                crate::types::Zeroed::No,
+                crate::types::ShrinkPolicy::MayShrink,
+            )
+            .map_or(
+                core::ptr::null_mut(),
+                crate::types::ReallocOutcome::as_c_void,
+            );
             finish_alloc(newp)
         }
     }

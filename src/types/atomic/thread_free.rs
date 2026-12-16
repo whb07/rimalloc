@@ -64,9 +64,7 @@ impl PublishedRemoteHead {
         page: &OwnedAbandonedPage,
     ) -> (PublishedRemoteHead, Option<DetachedRemoteList>) {
         let page_ptr = page.page();
-        let next = unsafe {
-            crate::types::freelist_wrappers::block_next(page_ptr.as_ptr(), self.0.as_ptr())
-        };
+        let next = unsafe { crate::types::freelist_wrappers::block_next(page_ptr, self.0) };
         let Some(tail) = BlockPtr::new(next) else {
             return (self, None);
         };

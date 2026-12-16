@@ -30,7 +30,7 @@ mod errno_alloc {
     use core::ffi::c_void;
 
     use crate::allocator::alloc::AllocResult;
-    use crate::types::{AllocatedBlock, ThreadHeap};
+    use crate::types::AllocatedBlock;
 
     /// Sets `errno = ENOMEM` and returns null on an allocation failure.
     /// Outlined cold so hot allocation exports never inline errno TLS lookups.
@@ -58,19 +58,23 @@ mod errno_alloc {
 
     #[inline(never)]
     unsafe fn malloc_generic_errno(
-        theap: *mut ThreadHeap,
+        theap: crate::types::ThreadHeapPtr,
         padded: usize,
-        zero_huge_alignment: usize,
+        zero: bool,
     ) -> *mut c_void {
         // SAFETY: forwarded from `AllocResult::malloc_generic`.
         ErrnoPtr::from_block(unsafe {
-            crate::allocator::page::malloc_generic_entry(theap, padded, zero_huge_alignment)
+            crate::allocator::page::malloc_generic_entry(Some(theap), padded, zero)
         })
         .0
     }
 
     #[inline(never)]
-    unsafe fn theap_alloc_errno(theap: *mut ThreadHeap, size: usize, zero: bool) -> *mut c_void {
+    unsafe fn theap_alloc_errno(
+        theap: crate::types::ThreadHeapPtr,
+        size: usize,
+        zero: bool,
+    ) -> *mut c_void {
         // SAFETY: forwarded from `AllocResult::theap_alloc`.
         ErrnoPtr::from_block(unsafe {
             crate::allocator::alloc::theap_alloc_ex(theap, size, zero, None)
@@ -91,16 +95,16 @@ mod errno_alloc {
 
         #[inline(always)]
         unsafe fn malloc_generic(
-            theap: *mut ThreadHeap,
+            theap: crate::types::ThreadHeapPtr,
             padded: usize,
-            zero_huge_alignment: usize,
+            zero: bool,
         ) -> Self {
             // SAFETY: forwarded from caller.
-            Self(unsafe { malloc_generic_errno(theap, padded, zero_huge_alignment) })
+            Self(unsafe { malloc_generic_errno(theap, padded, zero) })
         }
 
         #[inline(always)]
-        unsafe fn theap_alloc(theap: *mut ThreadHeap, size: usize, zero: bool) -> Self {
+        unsafe fn theap_alloc(theap: crate::types::ThreadHeapPtr, size: usize, zero: bool) -> Self {
             // SAFETY: forwarded from caller.
             Self(unsafe { theap_alloc_errno(theap, size, zero) })
         }
@@ -155,6 +159,19 @@ fn aligned_failure(alignment: usize) -> *mut core::ffi::c_void {
     };
     crate::pal::set_errno(err);
     core::ptr::null_mut()
+}
+
+/// Sets `errno` from `alignment` if an aligned allocation returned null.
+#[cfg(rimalloc_errno)]
+#[inline(always)]
+pub(super) fn finish_aligned(
+    p: *mut core::ffi::c_void,
+    alignment: usize,
+) -> *mut core::ffi::c_void {
+    if p.is_null() {
+        return aligned_failure(alignment);
+    }
+    p
 }
 
 #[cfg(all(test, rimalloc_os_process))]

@@ -32,7 +32,7 @@ fn pointer_wrappers_match_nonnull_layout() {
     assert_layout!(ArenaPtr, NonNull<Arena>);
     assert_layout!(SubprocPtr, NonNull<Subproc>);
     assert_layout!(PageQueuePtr, NonNull<PageQueue>);
-    assert_layout!(UserPtr, NonNull<core::ffi::c_void>);
+    assert_layout!(UserPtr, NonNull<u8>);
     assert_layout!(ptr::PageStart, NonNull<u8>);
     assert_layout!(SliceStart, NonNull<u8>);
     assert_layout!(OsMemPtr, NonNull<u8>);
@@ -54,10 +54,7 @@ fn optional_pointer_wrappers_are_pointer_sized() {
         size_of::<Option<PageQueuePtr>>(),
         size_of::<*mut PageQueue>()
     );
-    assert_eq!(
-        size_of::<Option<UserPtr>>(),
-        size_of::<*mut core::ffi::c_void>()
-    );
+    assert_eq!(size_of::<Option<UserPtr>>(), size_of::<*mut u8>());
     assert_eq!(size_of::<Option<ptr::PageStart>>(), size_of::<*mut u8>());
     assert_eq!(size_of::<Option<SliceStart>>(), size_of::<*mut u8>());
     assert_eq!(size_of::<Option<OsMemPtr>>(), size_of::<*mut u8>());

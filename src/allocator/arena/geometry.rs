@@ -25,14 +25,13 @@ pub(super) unsafe fn heap_arena_pages(
     heap: HeapPtr,
     arena: ArenaPtr,
 ) -> Option<core::ptr::NonNull<ArenaPages>> {
-    let arena = arena.as_ptr();
     // SAFETY: the caller keeps the registered arena prefix live with its
     // initialized table index stable and in range.
-    let arena_idx = unsafe { Arena::index_typed(arena) };
+    let arena_idx = unsafe { arena.index() };
     // SAFETY: the borrowed heap remains live and owns the initialized atomic
     // cell at the checked arena index; acquire pairs with table publication.
     core::ptr::NonNull::new(unsafe {
-        HeapMeta::arena_pages_slot(heap.as_ptr(), arena_idx)
+        heap.arena_pages_slot(arena_idx)
             .load(core::sync::atomic::Ordering::Acquire)
     })
 }
@@ -62,7 +61,7 @@ impl PageArenaMembership {
         let arena = arena_mem.arena();
         // SAFETY: the caller stabilizes the page's live initialized heap field;
         // the decoded arena belongs to that heap's subproc and stays registered.
-        let arena_pages = unsafe { heap_arena_pages(page_heap(page), arena) }?;
+        let arena_pages = unsafe { heap_arena_pages(page.heap(), arena) }?;
         let range = arena_mem.range();
         // SAFETY: the non-null table and its published bitmap remain live; the
         // decoded typed range supplies its checked in-table start bit.
@@ -230,6 +229,7 @@ pub(super) unsafe fn page_full_size(page: PagePtr) -> crate::types::ReservedByte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::HeapMeta;
     use core::{mem::MaybeUninit, ptr, sync::atomic::Ordering};
 
     #[test]

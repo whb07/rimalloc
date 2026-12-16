@@ -1,6 +1,6 @@
 use super::*;
 use crate::allocator::stats::BIN_HUGE;
-use crate::types::INTPTR_SIZE;
+use crate::types::{INTPTR_SIZE, Page, ThreadHeap};
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 
@@ -12,16 +12,17 @@ fn generic_allocations_keep_c_maintenance_cadence() {
         // Allocate the bookkeeping first: in test builds the global allocator is this one,
         // so growing a Vec inside the loop would add generic allocations of its own.
         let mut live = Vec::with_capacity(1000);
-        let warm = malloc_generic(ptr::null_mut(), 16, 0).expect("warmup alloc");
+        let warm = malloc_generic(None, 16, false).expect("warmup alloc");
         crate::allocator::free::free(warm.as_c_void());
         let theap = crate::allocator::init::default_theap();
-        assert!(theap_is_initialized(theap));
+        assert!(theap.is_initialized());
+        let theap_raw = theap.as_ptr();
         let interval = crate::allocator::policy::CompatPolicy::generic_maintenance_interval().get();
-        let mut expected = (*theap).generic_count;
-        let mut collect_count = (*theap).generic_collect_count;
+        let mut expected = (*theap_raw).generic_count;
+        let mut collect_count = (*theap_raw).generic_collect_count;
         for i in 1..=2500usize {
             let size = [8192, 16384, 3000, 0, 4096, 1500, 65536][i % 7];
-            let zero = usize::from(i % 11 == 0);
+            let zero = i % 11 == 0;
             let p = if i % 5 == 0 {
                 let padded = if size == 0 {
                     crate::types::RequestedSize::new(crate::types::RequestedSize::MIN_ZERO_SIZE)
@@ -29,16 +30,13 @@ fn generic_allocations_keep_c_maintenance_cadence() {
                 } else {
                     crate::types::PaddedSize::new_unchecked(size)
                 };
-                let flags = crate::types::MallocGenericFlags::from_raw(zero);
-                let layout =
-                    crate::types::LayoutRequest::from_padded_unchecked(padded, flags.zeroed());
-                malloc_generic_request(
-                    crate::types::ThreadHeapPtr::new_unchecked(theap),
-                    layout,
-                    flags,
-                )
+                let layout = crate::types::LayoutRequest::from_padded_unchecked(
+                    padded,
+                    crate::types::Zeroed::from_bool(zero),
+                );
+                malloc_generic_request(theap, layout, None)
             } else {
-                malloc_generic(theap, size, zero)
+                malloc_generic(Some(theap), size, zero)
             };
             let block = p.unwrap_or_else(|| panic!("allocation {i} of {size} bytes failed"));
             let p = block.as_c_void();
@@ -54,11 +52,11 @@ fn generic_allocations_keep_c_maintenance_cadence() {
                 expected = 0;
             }
             assert_eq!(
-                (*theap).generic_count,
+                (*theap_raw).generic_count,
                 expected,
                 "generic count after allocation {i}"
             );
-            let now = (*theap).generic_collect_count;
+            let now = (*theap_raw).generic_collect_count;
             assert_eq!(
                 now != collect_count,
                 wrapped,
@@ -69,12 +67,12 @@ fn generic_allocations_keep_c_maintenance_cadence() {
         for p in live {
             crate::allocator::free::free(p);
         }
-        let empty = crate::allocator::init::THEAP_EMPTY.as_ptr();
-        let before = (*empty).generic_count;
-        let p = malloc_generic(empty, 8192, 0).expect("empty sentinel alloc");
+        let empty = crate::allocator::init::empty_theap();
+        let before = (*empty.as_ptr()).generic_count;
+        let p = malloc_generic(Some(empty), 8192, false).expect("empty sentinel alloc");
         crate::allocator::free::free(p.as_c_void());
         assert_eq!(
-            (*empty).generic_count,
+            (*empty.as_ptr()).generic_count,
             before,
             "the empty sentinel must not be counted"
         );
@@ -109,6 +107,14 @@ fn owner_frees_are_reused_first_and_calloc_still_zeroes() {
         // SAFETY: every block is allocated and freed once on this thread and written only
         // while allocated.
         unsafe {
+            // A block sampled as guarded is not the block the next allocation reuses.
+            #[cfg(feature = "guarded")]
+            {
+                crate::allocator::init::thread_init();
+                (*crate::allocator::init::default_theap().as_ptr())
+                    .guarded
+                    .set_sample_rate(0);
+            }
             let live: [*mut c_void; 8] =
                 core::array::from_fn(|_| crate::allocator::alloc::malloc(48));
             let reused = live[3];
@@ -176,14 +182,14 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         let normal_raw = normal_page.as_mut_ptr();
         (*normal_raw).theap = theap_raw;
         (*normal_raw).block_size = block_size.get();
-        Page::thread_id_cell(normal_raw).store_raw(
+        let normal = PagePtr::new_unchecked(normal_raw);
+        normal.thread_id_cell().store_raw(
             crate::types::PageThreadId::from_parts(
                 crate::types::PageOwnerId::Thread(thread_id),
                 crate::types::PageFlags::new(0).expect("zero page flags"),
             )
             .raw(),
         );
-        let normal = PagePtr::new_unchecked(normal_raw);
         normal.set_queue_prev(None);
         normal.set_queue_next(None);
         normal_queue.set_first(Some(normal));
@@ -201,14 +207,14 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         (*huge_raw).theap = theap_raw;
         (*huge_raw).reserved = 1;
         (*huge_raw).block_size = huge_block_size.get();
-        Page::thread_id_cell(huge_raw).store_raw(
+        let huge = PagePtr::new_unchecked(huge_raw);
+        huge.thread_id_cell().store_raw(
             crate::types::PageThreadId::from_parts(
                 crate::types::PageOwnerId::Thread(thread_id),
                 crate::types::PageFlags::new(0).expect("zero page flags"),
             )
             .raw(),
         );
-        let huge = PagePtr::new_unchecked(huge_raw);
         huge.set_queue_prev(None);
         huge.set_queue_next(None);
         huge_queue.set_first(Some(huge));
@@ -224,14 +230,14 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         (*full_raw).theap = theap_raw;
         (*full_raw).reserved = 1;
         (*full_raw).block_size = huge_block_size.get();
-        Page::thread_id_cell(full_raw).store_raw(
+        let full = PagePtr::new_unchecked(full_raw);
+        full.thread_id_cell().store_raw(
             crate::types::PageThreadId::from_parts(
                 crate::types::PageOwnerId::Thread(thread_id),
                 crate::types::PageFlags::IN_FULL_QUEUE,
             )
             .raw(),
         );
-        let full = PagePtr::new_unchecked(full_raw);
         full.set_queue_prev(None);
         full.set_queue_next(None);
         full_queue.set_first(Some(full));

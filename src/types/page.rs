@@ -6,7 +6,6 @@ use super::constants::{
     PAGE_FLAG_MASK, PAGE_HAS_INTERIOR_POINTERS, PAGE_IN_FULL_QUEUE, THREADID_ABANDONED_MAPPED,
 };
 use super::scalar::{PageMapIndex, PageMapSubIndex};
-use core::ffi::c_void;
 
 /// Represents the low bits in `xthread_id` specifying page status flags.
 #[repr(transparent)]
@@ -170,7 +169,7 @@ pub(crate) struct PageMapLocation {
 
 impl PageMapLocation {
     #[inline(always)]
-    pub(crate) fn from_ptr(ptr: *const c_void) -> Option<Self> {
+    pub(crate) fn from_ptr<T>(ptr: *const T) -> Option<Self> {
         let addr = ptr.addr();
         if crate::pal::HAS_ADDRESS_BASE {
             Self::from_based_addr(addr, crate::pal::address_base(), crate::pal::address_span())

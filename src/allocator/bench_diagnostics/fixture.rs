@@ -57,7 +57,6 @@ impl<T> Drop for RawAlloc<T> {
 pub(super) struct PageBatchBenchFixture {
     page_storage: RawAlloc<Page>,
     blocks: RawAlloc<Block>,
-    page: crate::types::PagePtr,
     len: usize,
     destination_len: usize,
     kind: PageBatchKind,
@@ -85,7 +84,7 @@ impl PageBatchBenchFixture {
         };
         unsafe {
             let page_raw = page_storage.as_ptr();
-            let page = crate::types::PagePtr::new_unchecked(page_raw);
+            let page = crate::types::PagePtr::from_non_null(page_storage.ptr);
             (*page_raw).capacity = block_count as u16;
             (*page_raw).reserved = block_count as u16;
             (*page_raw).block_size = mem::size_of::<Block>();
@@ -100,7 +99,6 @@ impl PageBatchBenchFixture {
                 Self {
                     page_storage,
                     blocks,
-                    page,
                     len,
                     destination_len,
                     kind,
@@ -108,6 +106,10 @@ impl PageBatchBenchFixture {
             );
         }
         fixture_storage.into_raw()
+    }
+
+    fn page(&self) -> crate::types::PagePtr {
+        crate::types::PagePtr::from_non_null(self.page_storage.ptr)
     }
 
     fn block(&self, slot: usize) -> crate::types::BlockPtr {
@@ -118,13 +120,11 @@ impl PageBatchBenchFixture {
         if len == 0 {
             return;
         }
+        let page = self.page();
         for slot in start + 1..start + len {
-            unsafe {
-                self.block(slot - 1)
-                    .set_next(self.page, Some(self.block(slot)))
-            };
+            unsafe { self.block(slot - 1).set_next(page, Some(self.block(slot))) };
         }
-        unsafe { self.block(start + len - 1).set_next(self.page, None) };
+        unsafe { self.block(start + len - 1).set_next(page, None) };
     }
 
     pub(super) unsafe fn prepare(&self) {
@@ -137,8 +137,9 @@ impl PageBatchBenchFixture {
         } else {
             Some(self.block(self.len))
         };
+        let page = self.page();
         unsafe {
-            self.page.set_used(crate::types::UsedBlockCount::new(
+            page.set_used(crate::types::UsedBlockCount::new(
                 if self.kind == PageBatchKind::Remote {
                     self.len as u16
                 } else {
@@ -146,15 +147,14 @@ impl PageBatchBenchFixture {
                 },
             ));
             if self.kind == PageBatchKind::Remote {
-                self.page.set_free(crate::types::AvailableFreeList::empty());
-                self.page.set_local_free(match destination {
+                page.set_free(crate::types::AvailableFreeList::empty());
+                page.set_local_free(match destination {
                     Some(head) => crate::types::LocalFreeList::from_head(head),
                     None => crate::types::LocalFreeList::empty(),
                 });
             } else {
-                self.page
-                    .set_local_free(crate::types::LocalFreeList::from_head(self.block(0)));
-                self.page.set_free(match destination {
+                page.set_local_free(crate::types::LocalFreeList::from_head(self.block(0)));
+                page.set_free(match destination {
                     Some(head) => crate::types::AvailableFreeList::from_head(head),
                     None => crate::types::AvailableFreeList::empty(),
                 });
@@ -163,33 +163,32 @@ impl PageBatchBenchFixture {
     }
 
     pub(super) unsafe fn run(&self) -> bool {
+        let page = self.page();
         if self.kind == PageBatchKind::Force {
-            unsafe {
-                crate::allocator::page::page_collect_free_lists(self.page_storage.as_ptr(), true)
-            };
+            unsafe { crate::allocator::page::page_collect_free_lists(page, true) };
             return true;
         }
-        let owner = unsafe { crate::types::LocalPage::new_unchecked(self.page) };
+        let owner = unsafe { crate::types::LocalPage::new_unchecked(page) };
         if self.kind == PageBatchKind::Local {
             let Ok(Some(batch)) = (unsafe { crate::types::detach_local_free_batch(&owner) }) else {
                 return false;
             };
-            let available = unsafe { self.page.free() };
+            let available = unsafe { page.free() };
             let available = unsafe { batch.prepend_to_available(&owner, available) };
-            unsafe { self.page.set_free(available) };
+            unsafe { page.set_free(available) };
             true
         } else {
             let Ok(batch) = (unsafe {
                 crate::types::RemoteFreeBatch::from_detached(
-                    self.page,
+                    page,
                     self.block(0),
-                    self.page.capacity(),
-                    self.page.used(),
+                    page.capacity(),
+                    page.used(),
                 )
             }) else {
                 return false;
             };
-            let local = unsafe { self.page.local_free() };
+            let local = unsafe { page.local_free() };
             unsafe { batch.collect_into(&owner, local) };
             true
         }

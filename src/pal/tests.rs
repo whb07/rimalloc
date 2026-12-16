@@ -13,13 +13,12 @@ mod sys_linux;
 #[cfg(all(windows, rimalloc_os_process))]
 mod sys_windows;
 
-use core::ffi::c_void;
 use core::ptr;
 
 use super::{ThreadSlot, thread_id, tls_get, tls_set};
 use crate::types::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
 
-fn slots() -> [*mut c_void; ThreadSlot::COUNT] {
+fn slots() -> [*mut u8; ThreadSlot::COUNT] {
     [
         tls_get::<{ ThreadSlot::THEAP_DEFAULT }>(),
         tls_get::<{ ThreadSlot::THEAP_CACHED }>(),
@@ -29,7 +28,7 @@ fn slots() -> [*mut c_void; ThreadSlot::COUNT] {
     ]
 }
 
-fn set(slot: usize, value: *mut c_void) {
+fn set(slot: usize, value: *mut u8) {
     match slot {
         ThreadSlot::THEAP_DEFAULT => tls_set::<{ ThreadSlot::THEAP_DEFAULT }>(value),
         ThreadSlot::THEAP_CACHED => tls_set::<{ ThreadSlot::THEAP_CACHED }>(value),
@@ -69,6 +68,8 @@ fn thread_id_meets_the_contract() {
 #[cfg(unix)]
 #[test]
 fn slots_start_at_their_initial_values_on_a_new_thread() {
+    use core::ffi::c_void;
+
     extern "C" fn read_slots(out: *mut c_void) -> *mut c_void {
         // SAFETY: `out` is the spawning thread's array, which outlives the join.
         unsafe {
@@ -90,7 +91,7 @@ fn slots_start_at_their_initial_values_on_a_new_thread() {
         assert_eq!(libc::pthread_join(thread, ptr::null_mut()), 0);
     }
 
-    let theap_empty = crate::allocator::init::empty_theap() as usize;
+    let theap_empty = crate::allocator::init::empty_theap().as_ptr() as usize;
     let locals_empty = ptr::from_ref(&crate::allocator::threadlocal::THREAD_LOCALS_EMPTY) as usize;
     let expected = if super::TLS_INIT_AS_NULL {
         [0; ThreadSlot::COUNT]

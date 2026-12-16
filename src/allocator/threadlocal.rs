@@ -1,6 +1,5 @@
 //! Dynamic thread-local key management.
 
-use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::ptr;
@@ -8,17 +7,17 @@ use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::allocator::aligned::zalloc_aligned;
-use crate::allocator::alloc::rezalloc;
+use crate::allocator::alloc::realloc_with_usable;
 use crate::allocator::free::free;
 use crate::internal::atomic::{AllocLock, SyncSentinel};
 use crate::internal::bitmap::{BCHUNK_SIZE, Bitmap, ClaimDecision};
 use crate::pal::{self, ThreadSlot};
-use crate::types::ThreadLocalKey;
+use crate::types::{ShrinkPolicy, ThreadHeapPtr, ThreadLocalKey, Zeroed};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TlsSlot {
     version: usize,
-    value: *mut c_void,
+    value: Option<ThreadHeapPtr>,
 }
 
 /// Fixed header for a thread's dynamic TLS table; `count` [`TlsSlot`] entries
@@ -30,6 +29,7 @@ pub(crate) struct ThreadLocals {
 }
 
 const _: () = {
+    assert!(size_of::<TlsSlot>() == 2 * size_of::<usize>());
     assert!(align_of::<ThreadLocals>() >= align_of::<TlsSlot>());
     assert!(size_of::<ThreadLocals>().is_multiple_of(align_of::<TlsSlot>()));
 };
@@ -158,25 +158,21 @@ impl CurrentThreadLocals {
     }
 
     #[inline]
-    fn try_set(&mut self, key: ThreadLocalKey, value: *mut core::ffi::c_void) -> bool {
+    fn try_set(&mut self, key: ThreadLocalKey, value: ThreadHeapPtr) -> bool {
         let Some(slot) = self.slots_mut().get_mut(key_index(key).get()) else {
             return false;
         };
-        slot.value = value;
+        slot.value = Some(value);
         slot.version = key_version(key).get();
         true
     }
 
     #[inline]
-    fn get(&self, key: ThreadLocalKey) -> *mut core::ffi::c_void {
-        let Some(slot) = self.slots().get(key_index(key).get()) else {
-            return ptr::null_mut();
-        };
-        if key_version(key).get() == slot.version {
-            slot.value
-        } else {
-            ptr::null_mut()
-        }
+    fn get(&self, key: ThreadLocalKey) -> Option<ThreadHeapPtr> {
+        let slot = self.slots().get(key_index(key).get())?;
+        (key_version(key).get() == slot.version)
+            .then_some(slot.value)
+            .flatten()
     }
 
     #[inline]
@@ -208,8 +204,12 @@ impl CurrentThreadLocals {
         };
         // SAFETY: a nonempty token owns this thread's allocation; the empty
         // sentinel maps to null. `size_new` covers the requested slot count.
-        let tls = unsafe { rezalloc(old_ptr, size_new).cast::<ThreadLocals>() };
-        let ptr = ptr::NonNull::new(tls)?;
+        let ptr = unsafe {
+            realloc_with_usable(old_ptr, size_new, Zeroed::Yes, ShrinkPolicy::MayShrink)
+        }?
+        .block()
+        .ptr
+        .cast::<ThreadLocals>();
         // SAFETY: the allocation is writable and sized for `count` slots.
         unsafe { (*ptr.as_ptr()).count = count };
         THREAD_LOCALS_EVER_USED.store(true, Ordering::Release);
@@ -256,10 +256,7 @@ fn make_key(slot_index: ThreadLocalSlotIndex, version: ThreadLocalKeyVersion) ->
 }
 
 #[inline(never)]
-fn thread_local_set_expand(key: ThreadLocalKey, val: *mut core::ffi::c_void) -> bool {
-    if val.is_null() {
-        return true;
-    }
+fn thread_local_set_expand(key: ThreadLocalKey, val: ThreadHeapPtr) -> bool {
     let idx = key_index(key);
     // SAFETY: this slow entry holds the only current-thread view and consumes
     // it through expansion before the TLS pointer can change.
@@ -358,7 +355,7 @@ pub(crate) fn thread_local_reserve(key: ThreadLocalKey) -> bool {
 }
 
 #[inline(never)]
-pub(crate) fn thread_local_set(key: ThreadLocalKey, val: *mut core::ffi::c_void) -> bool {
+pub(crate) fn thread_local_set(key: ThreadLocalKey, val: ThreadHeapPtr) -> bool {
     let was_set = {
         // SAFETY: this entry creates the sole operation-scoped view of the
         // current thread's stable TLS pointer.
@@ -373,7 +370,7 @@ pub(crate) fn thread_local_set(key: ThreadLocalKey, val: *mut core::ffi::c_void)
 }
 
 #[inline(never)]
-pub(crate) fn thread_local_get(key: ThreadLocalKey) -> *mut core::ffi::c_void {
+pub(crate) fn thread_local_get(key: ThreadLocalKey) -> Option<ThreadHeapPtr> {
     // SAFETY: this entry creates the sole operation-scoped view of the current
     // thread's stable TLS pointer and performs no reallocating call.
     unsafe { CurrentThreadLocals::current_unchecked() }.get(key)
@@ -451,7 +448,7 @@ mod tests {
             header: ThreadLocals { count: 3 },
             slots: [TlsSlot::default(); 3],
         };
-        let value = ptr::without_provenance_mut::<core::ffi::c_void>(0x1000);
+        let value = unsafe { ThreadHeapPtr::new_unchecked(ptr::without_provenance_mut(0x1000)) };
         let key = make_key(ThreadLocalSlotIndex::new(1), ThreadLocalKeyVersion::new(2));
         let stale = make_key(ThreadLocalSlotIndex::new(1), ThreadLocalKeyVersion::new(3));
         let out_of_bounds = make_key(ThreadLocalSlotIndex::new(3), ThreadLocalKeyVersion::new(2));
@@ -461,28 +458,20 @@ mod tests {
         {
             let mut tls = unsafe { fixture.token() };
             assert!(tls.try_set(key, value));
-            assert_eq!(tls.get(key), value);
-            assert!(tls.get(stale).is_null());
+            assert_eq!(tls.get(key), Some(value));
+            assert!(tls.get(stale).is_none());
             assert!(!tls.try_set(out_of_bounds, value));
-            assert!(tls.get(out_of_bounds).is_null());
+            assert!(tls.get(out_of_bounds).is_none());
         }
         assert_eq!(fixture.slots[1].version, 2);
-        assert_eq!(fixture.slots[1].value, value);
+        assert_eq!(fixture.slots[1].value, Some(value));
 
         fixture.header.count = 0;
         // SAFETY: the prior token is out of scope and this is the sole token
         // for the fixture during the empty-block checks.
         let mut empty = unsafe { fixture.token() };
         assert!(!empty.try_set(key, value));
-        assert!(empty.get(key).is_null());
-    }
-
-    #[test]
-    fn null_out_of_range_set_does_not_expand_current_tls() {
-        let before = thread_locals_ptr();
-        let key = make_key(ThreadLocalSlotIndex::new(17), ThreadLocalKeyVersion::new(2));
-        assert!(thread_local_set_expand(key, ptr::null_mut()));
-        assert_eq!(thread_locals_ptr(), before);
+        assert!(empty.get(key).is_none());
     }
 
     #[test]
@@ -493,13 +482,15 @@ mod tests {
 
             let first_key = make_key(ThreadLocalSlotIndex::new(1), ThreadLocalKeyVersion::new(2));
             let last_key = make_key(ThreadLocalSlotIndex::new(17), ThreadLocalKeyVersion::new(3));
-            let first_value = ptr::without_provenance_mut::<core::ffi::c_void>(0x1000);
-            let last_value = ptr::without_provenance_mut::<core::ffi::c_void>(0x2000);
+            let first_value =
+                unsafe { ThreadHeapPtr::new_unchecked(ptr::without_provenance_mut(0x1000)) };
+            let last_value =
+                unsafe { ThreadHeapPtr::new_unchecked(ptr::without_provenance_mut(0x2000)) };
 
             assert!(thread_local_set(first_key, first_value));
             assert!(thread_local_set(last_key, last_value));
-            assert_eq!(thread_local_get(first_key), first_value);
-            assert_eq!(thread_local_get(last_key), last_value);
+            assert_eq!(thread_local_get(first_key), Some(first_value));
+            assert_eq!(thread_local_get(last_key), Some(last_value));
             // SAFETY: no other current-thread token is live and these operations do
             // not change the TLS pointer.
             {

@@ -137,7 +137,7 @@ fn option_interpretation_preserves_clamps_and_signed_sentinels() {
     for raw in OPTION_VALUES {
         assert_eq!(
             CompatPolicy::generic_collect_limit_from_raw(raw).get(),
-            raw.clamp(1, 1_000_000)
+            raw.clamp(1, 1_000_000) as u64
         );
         assert_eq!(
             CompatPolicy::page_candidate_limit_from_raw(raw),
@@ -170,8 +170,7 @@ fn option_interpretation_preserves_clamps_and_signed_sentinels() {
 fn thread_pool_retain_adjustment_matches_integer_division() {
     for (raw, expected) in [(-1, -1), (0, 0), (1, 0), (2, 0), (3, 0), (4, 1), (32, 8)] {
         let policy = CompatPolicy::thread_heap_policy_from_raw(0, raw, raw);
-        let adjusted = CompatPolicy::adjust_for_thread_pool(policy);
-        assert_eq!(adjusted.page_full_retain().get(), expected);
+        assert_eq!(policy.page_full_retain().for_thread_pool().get(), expected);
     }
 }
 

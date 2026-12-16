@@ -1,13 +1,8 @@
 //! Process, heap, and thread-local allocator statistics.
 
-use core::ptr;
-
 use crate::allocator::init::{heap_theap_peek, visit_heaps};
-use crate::allocator::thread_heap::theap_is_initialized;
 #[cfg(rimalloc_os_process)]
-use crate::types::HeapMeta;
-#[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
-use crate::types::{HeapPtr, ThreadHeapLocal, ThreadHeapPtr};
+use crate::types::HeapPtr;
 
 pub const BIN_HUGE: usize = 73;
 
@@ -58,7 +53,7 @@ mod process;
 #[cfg(rimalloc_os_process)]
 mod render;
 
-pub(crate) use counters::{AtomicStats, LocalStats};
+pub(crate) use counters::{AtomicStatCounter, AtomicStats, LocalStats};
 #[cfg(rimalloc_os_process)]
 pub(crate) use counters::{StatCount, StatCounter};
 #[cfg(rimalloc_os_process)]
@@ -67,54 +62,9 @@ pub(crate) use process::stats_init;
 use render::stats_print;
 
 /// # Safety
-/// `theap` must remain a live initialized current-thread local thread heap with a live associated
-/// heap. Its local statistics must be exclusively accessible, and neither allocation nor their
-/// association may be torn down during the merge.
-#[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
-unsafe fn merge_local_theap_to_heap<'a>(theap: ThreadHeapLocal) -> Option<&'a AtomicStats> {
-    // SAFETY: the contract keeps the provided current-local thread heap and its association live.
-    let Some(heap) = (unsafe { theap.ptr().heap() }) else {
-        crate::internal::alloc_debug_assert!(false);
-        return None;
-    };
-    // SAFETY: the local witness provides exclusive mutable access to thread-heap stats, and the
-    // associated heap remains live with interior-mutable `AtomicStats`.
-    let local_stats = unsafe { &mut *ptr::addr_of_mut!((*theap.ptr().as_ptr()).stats) };
-    let heap_stats = unsafe { &*ptr::addr_of!((*heap.as_ptr()).stats) };
-    heap_stats.merge_local(local_stats);
-    Some(heap_stats)
-}
-
-/// # Safety
-/// `heap` must remain live and initialized without teardown or reassociation. If it has a local
-/// thread heap, that thread heap must be current-thread owned and exclusively accessible for its
-/// stats merge.
-#[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
-unsafe fn heap_stats_borrowed<'a>(heap: HeapPtr) -> Option<&'a AtomicStats> {
-    // SAFETY: reading current-thread initialization state does not access the borrowed heap.
-    if !unsafe { crate::allocator::init::thread_is_initialized() } {
-        // SAFETY: `heap` remains live for `'a`; `AtomicStats` permits shared concurrent reads.
-        return Some(unsafe { &*ptr::addr_of!((*heap.as_ptr()).stats) });
-    }
-    // SAFETY: the borrowed live heap remains associated while its current-thread theap is queried.
-    let theap = unsafe { heap_theap_peek(heap.as_ptr()) };
-    if !unsafe { crate::allocator::thread_heap::theap_is_initialized(theap) } {
-        Some(unsafe { &*ptr::addr_of!((*heap.as_ptr()).stats) })
-    } else {
-        // SAFETY: `heap_theap_peek` returned this current thread's live local thread heap.
-        let theap = unsafe { ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap)) };
-        unsafe { merge_local_theap_to_heap(theap) }
-    }
-}
-
-/// # Safety
 /// `heap` must identify a live initialized heap with a live associated subprocess.
 #[cfg(rimalloc_os_process)]
-pub(crate) unsafe fn merge_heap_stats_to_subproc(heap: *mut HeapMeta) {
-    let Some(heap) = HeapPtr::new(heap) else {
-        crate::internal::alloc_debug_assert!(false);
-        return;
-    };
+pub(crate) unsafe fn merge_heap_stats_to_subproc(heap: HeapPtr) {
     // SAFETY: the caller keeps the heap and its stable subprocess association live.
     let Some(subproc) = (unsafe { heap.subproc() }) else {
         crate::internal::alloc_debug_assert!(false);
@@ -130,15 +80,19 @@ pub(crate) unsafe fn merge_heap_stats_to_subproc(heap: *mut HeapMeta) {
 /// subprocess and all live heaps (merging the calling thread's local counters).
 #[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
 pub(crate) fn subproc_stats_snapshot() -> LocalStats {
-    let subproc = crate::allocator::init::current_subproc();
-    // SAFETY: `current_subproc()` returns the live process-main subprocess; `AtomicStats` supports
-    // concurrent relaxed snapshots.
-    let mut stats = unsafe { (*subproc).stats.snapshot() };
+    let mut stats = crate::allocator::init::subproc_stats().snapshot();
+    let thread_initialized = unsafe { crate::allocator::init::thread_is_initialized() };
     unsafe {
         visit_heaps(|heap| {
-            if let Some(heap_stats) = heap_stats_borrowed(heap) {
-                stats.add_atomic(heap_stats);
+            let heap_stats = &*heap.stats();
+            if thread_initialized
+                && let Some(theap) = heap_theap_peek(heap)
+                && let Some(theap_heap) = theap.heap()
+            {
+                crate::internal::alloc_debug_assert!(theap_heap == heap);
+                heap_stats.merge_local(&mut *theap.stats());
             }
+            stats.add_atomic(heap_stats);
             true
         });
     }
@@ -226,27 +180,21 @@ impl StatsSummary {
 
 /// Captures a lightweight scalar summary of the current subprocess's allocator
 /// statistics without initializing a thread heap or scanning bin histograms.
-pub(crate) fn stats_summary() -> Option<StatsSummary> {
-    let subproc = crate::allocator::init::current_subproc();
-    if subproc.is_null() {
-        return None;
-    }
-    // SAFETY: `subproc` is the live main subprocess; `AtomicStats` supports shared reads.
-    let mut summary = StatsSummary::from_atomic(unsafe { &*ptr::addr_of!((*subproc).stats) });
+pub(crate) fn stats_summary() -> StatsSummary {
+    let mut summary = StatsSummary::from_atomic(crate::allocator::init::subproc_stats());
     // Whether the calling thread has unflushed statistics of its own to add.
     // This never initializes the thread.
     let thread_initialized = unsafe { crate::allocator::init::thread_is_initialized() };
     unsafe {
         visit_heaps(|heap| {
-            let heap = heap.as_ptr();
             // SAFETY: the walk keeps `heap` live; its counters are read atomically.
-            summary.merge(StatsSummary::from_atomic(&*ptr::addr_of!((*heap).stats)));
-            if thread_initialized {
-                let theap = heap_theap_peek(heap.cast_const());
-                if theap_is_initialized(theap) {
-                    // SAFETY: `theap` belongs exclusively to the calling thread.
-                    summary.merge(StatsSummary::from_local(&*ptr::addr_of!((*theap).stats)));
-                }
+            summary.merge(StatsSummary::from_atomic(&*heap.stats()));
+            if thread_initialized
+                && let Some(theap) = heap_theap_peek(heap)
+                && theap.is_initialized()
+            {
+                // SAFETY: `theap` belongs exclusively to the calling thread.
+                summary.merge(StatsSummary::from_local(&*theap.stats()));
             }
             true
         });
@@ -257,7 +205,7 @@ pub(crate) fn stats_summary() -> Option<StatsSummary> {
     if summary.committed_peak < summary.committed_current {
         summary.committed_peak = summary.committed_current;
     }
-    Some(summary)
+    summary
 }
 
 /// Prints the statistics of the process to the diagnostic output.

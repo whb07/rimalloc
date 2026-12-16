@@ -229,7 +229,7 @@ impl SamePageBlocks {
             let mut all_len = 0;
             let mut selected = [None; MAX_PAGE_BLOCKS];
             let mut selected_len = 0;
-            let mut selected_page: *mut Page = core::ptr::null_mut();
+            let mut selected_page: Option<PagePtr> = None;
 
             while selected_len < required {
                 let block = crate::allocator::alloc::malloc(16).cast::<Block>();
@@ -240,8 +240,8 @@ impl SamePageBlocks {
                 );
                 all[all_len] = block;
                 all_len += 1;
-                let page = crate::allocator::page_map::lookup_page(block.cast());
-                if selected_page.is_null() {
+                let page = crate::allocator::page_map::lookup_page(block);
+                if selected_page.is_none() {
                     selected_page = page;
                 }
                 if page == selected_page {
@@ -253,7 +253,7 @@ impl SamePageBlocks {
             Self {
                 all,
                 all_len,
-                page: PagePtr::new_unchecked(selected_page),
+                page: selected_page.expect("selected page"),
                 selected,
                 selected_len,
                 heap: core::ptr::null_mut(),
@@ -280,26 +280,26 @@ impl SamePageBlocks {
     fn full_page() -> Self {
         unsafe {
             let heap = crate::allocator::heap::heap_create();
-            assert!(!heap.is_null());
+            let heap_ptr = crate::types::HeapPtr::new(heap).expect("heap_create succeeded");
             #[cfg(feature = "guarded")]
             {
                 // Disable guarded sampling on this fixture's private thread heap so
                 // filling a full 4096-block page never diverts a sampled block onto
                 // a separate guarded page mid-fill.
-                let theap = crate::allocator::init::heap_theap(heap)
+                let theap = crate::allocator::init::heap_theap(heap_ptr)
                     .expect("heap has a thread heap")
                     .as_ptr();
                 (*theap).guarded = crate::internal::guarded::GuardedSampler::DISABLED;
             }
-            let first = crate::allocator::alloc::heap_alloc_with_usable(heap, 16, false)
+            let first = crate::allocator::alloc::heap_alloc_with_usable(heap_ptr, 16, false)
                 .expect("first fixture block")
                 .as_c_void()
                 .cast::<Block>();
-            let page = crate::allocator::page_map::lookup_page(first.cast());
+            let page = crate::allocator::page_map::lookup_page(first).expect("first block page");
             let mut fixture = Self {
                 all: [core::ptr::null_mut(); MAX_TRACKED_BLOCKS],
                 all_len: 1,
-                page: PagePtr::new_unchecked(page),
+                page,
                 selected: [None; MAX_PAGE_BLOCKS],
                 selected_len: 1,
                 heap,
@@ -313,7 +313,7 @@ impl SamePageBlocks {
                 if fixture.selected_len == capacity {
                     return fixture;
                 }
-                let block = crate::allocator::alloc::heap_alloc_with_usable(heap, 16, false)
+                let block = crate::allocator::alloc::heap_alloc_with_usable(heap_ptr, 16, false)
                     .expect("fixture block")
                     .as_c_void()
                     .cast::<Block>();
@@ -324,8 +324,8 @@ impl SamePageBlocks {
                 fixture.all[fixture.all_len] = block;
                 fixture.all_len += 1;
                 assert_eq!(
-                    crate::allocator::page_map::lookup_page(block.cast()),
-                    fixture.page.as_ptr(),
+                    crate::allocator::page_map::lookup_page(block),
+                    Some(fixture.page),
                     "dedicated heap changed page before capacity"
                 );
                 fixture.selected[fixture.selected_len] = Some(BlockPtr::new_unchecked(block));
@@ -464,8 +464,8 @@ fn rejects_a_link_to_a_different_page_without_following_it() {
         let foreign_raw = crate::allocator::alloc::malloc(32768).cast::<Block>();
         assert!(!foreign_raw.is_null());
         assert_ne!(
-            crate::allocator::page_map::lookup_page(foreign_raw.cast()),
-            first.page.as_ptr()
+            crate::allocator::page_map::lookup_page(foreign_raw),
+            Some(first.page)
         );
         let foreign = BlockPtr::new_unchecked(foreign_raw);
         first.block(0).set_next(first.page, Some(foreign));
@@ -692,7 +692,7 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
             };
             fixture.page().thread_id_cell().store_owner(page_owner);
             let owner_bits = fixture.page().thread_id_cell().load().owner_bits();
-            Page::thread_free_cell(fixture.page_storage).store_relaxed(
+            fixture.page().thread_free_cell().store_relaxed(
                 crate::types::ThreadFreeWord::from_parts(
                     None,
                     crate::types::ThreadFreeOwner::Owned,

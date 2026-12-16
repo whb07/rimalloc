@@ -40,10 +40,12 @@ fn active_available_and_pop_free_block_update_page_state() {
         ptr::addr_of_mut!((*raw).start).write(ptr::addr_of_mut!(block).cast());
         ptr::addr_of_mut!((*raw).free).write(ptr::addr_of_mut!(block));
         ptr::addr_of_mut!((*raw).used).write(0);
-        Page::set_keys(raw, crate::types::PageKeys::from_raw([0, 0]));
-        crate::types::freelist_wrappers::set_block_next(raw, ptr::addr_of_mut!(block), ptr::null());
+        let page_ptr = PagePtr::new_unchecked(raw);
+        page_ptr.set_keys(crate::types::PageKeys::from_raw([0, 0]));
+        let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
+        block_ptr.set_next(page_ptr, None);
 
-        let active = ActivePage::new_unchecked(PagePtr::new_unchecked(raw));
+        let active = ActivePage::new_unchecked(page_ptr);
         let available = active
             .try_available()
             .expect("non-null free head is available");
@@ -69,9 +71,10 @@ fn owner_push_free_block_updates_free_list_zero_flag_and_used_count() {
         ptr::addr_of_mut!((*raw).free).write(ptr::null_mut());
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
         ptr::addr_of_mut!((*raw).used).write(1);
-        Page::set_keys(raw, crate::types::PageKeys::from_raw([0, 0]));
+        let page_ptr = PagePtr::new_unchecked(raw);
+        page_ptr.set_keys(crate::types::PageKeys::from_raw([0, 0]));
 
-        let local = LocalPage::new_unchecked(PagePtr::new_unchecked(raw));
+        let local = LocalPage::new_unchecked(page_ptr);
         let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
         let (used, _local) = local.push_free_block(FreeBlock::new_unchecked(block_ptr));
 
@@ -79,7 +82,7 @@ fn owner_push_free_block_updates_free_list_zero_flag_and_used_count() {
         assert_eq!((*raw).used, 0);
         assert_eq!((*raw).free, block_ptr.as_ptr());
         assert!(!(*raw).free_is_zero);
-        assert!(crate::types::freelist_wrappers::block_next(raw, block_ptr.as_ptr()).is_null());
+        assert!(crate::types::freelist_wrappers::block_next(page_ptr, block_ptr).is_null());
     }
 }
 

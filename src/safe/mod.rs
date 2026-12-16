@@ -17,7 +17,7 @@ use crate::allocator::init;
 use crate::allocator::options;
 use crate::allocator::stats;
 use crate::allocator::thread_heap;
-use crate::types::HeapMeta;
+use crate::types::HeapPtr;
 
 /// Error returned when an allocation or reservation fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -48,7 +48,7 @@ unsafe fn dealloc_raw(ptr: *mut u8, layout: Layout) {
 #[inline]
 unsafe fn finish_slice(block: crate::types::AllocatedBlock, min_size: usize) -> NonNull<[u8]> {
     // SAFETY: `block.ptr` is a live allocation just returned by this allocator.
-    let len = unsafe { free::resolve_usable(block.as_c_void(), block.usable) }.max(min_size);
+    let len = unsafe { free::resolve_usable(block) }.max(min_size);
     NonNull::slice_from_raw_parts(block.ptr, len)
 }
 
@@ -66,7 +66,7 @@ unsafe fn finish_slice(block: crate::types::AllocatedBlock, min_size: usize) -> 
 /// `heap`, if any, must be a live heap that the calling thread may allocate from.
 #[inline]
 pub(crate) unsafe fn alloc_routed<R: alloc::AllocResult>(
-    heap: Option<NonNull<HeapMeta>>,
+    heap: Option<HeapPtr>,
     size: usize,
     align: usize,
     zero: bool,
@@ -75,13 +75,10 @@ pub(crate) unsafe fn alloc_routed<R: alloc::AllocResult>(
     unsafe {
         match (heap, natural) {
             (None, true) => alloc::alloc_with_usable(size, zero),
-            (None, false) => R::from_block(aligned::alloc_aligned_with_usable(size, align, zero)),
-            (Some(h), true) => R::from_block(alloc::heap_alloc_with_usable(h.as_ptr(), size, zero)),
+            (None, false) => R::alloc_aligned(size, align, zero),
+            (Some(h), true) => R::from_block(alloc::heap_alloc_with_usable(h, size, zero)),
             (Some(h), false) => R::from_block(aligned::heap_alloc_aligned_with_usable(
-                h.as_ptr(),
-                size,
-                align,
-                zero,
+                h, size, align, zero,
             )),
         }
     }
@@ -89,7 +86,7 @@ pub(crate) unsafe fn alloc_routed<R: alloc::AllocResult>(
 
 #[inline]
 fn allocate_in(
-    heap_ptr: Option<NonNull<HeapMeta>>,
+    heap_ptr: Option<HeapPtr>,
     layout: Layout,
     zero: bool,
 ) -> Result<NonNull<[u8]>, AllocError> {
@@ -129,12 +126,12 @@ fn is_aligned_pow2(ptr: *const u8, align: usize) -> bool {
 /// `ptr_aligned` is `true`, `ptr` must already be aligned to `new_align`.
 #[inline]
 pub(crate) unsafe fn realloc_in(
-    heap_ptr: Option<NonNull<HeapMeta>>,
+    heap_ptr: Option<HeapPtr>,
     ptr: *mut u8,
     new_size: usize,
     new_align: usize,
-    zero: bool,
-    in_place_grow: bool,
+    zeroed: crate::types::Zeroed,
+    shrink: crate::types::ShrinkPolicy,
     ptr_aligned: bool,
 ) -> Option<crate::types::ReallocOutcome> {
     debug_assert!(!ptr_aligned || is_aligned_pow2(ptr, new_align));
@@ -142,28 +139,24 @@ pub(crate) unsafe fn realloc_in(
     // SAFETY: forwarded from the caller's contract.
     unsafe {
         match (heap_ptr, natural) {
-            (None, true) => alloc::realloc_with_usable(ptr.cast(), new_size, zero, in_place_grow),
+            (None, true) => alloc::realloc_with_usable(ptr.cast(), new_size, zeroed, shrink),
             (None, false) => aligned::realloc_aligned_with_usable(
                 ptr.cast(),
                 new_size,
                 new_align,
-                zero,
-                in_place_grow,
+                zeroed,
+                shrink,
             ),
-            (Some(h), true) => alloc::heap_realloc_with_usable(
-                h.as_ptr(),
-                ptr.cast(),
-                new_size,
-                zero,
-                in_place_grow,
-            ),
+            (Some(h), true) => {
+                alloc::heap_realloc_with_usable(h, ptr.cast(), new_size, zeroed, shrink)
+            }
             (Some(h), false) => aligned::heap_realloc_aligned_with_usable(
-                h.as_ptr(),
+                h,
                 ptr.cast(),
                 new_size,
                 new_align,
-                zero,
-                in_place_grow,
+                zeroed,
+                shrink,
             ),
         }
     }
@@ -171,7 +164,7 @@ pub(crate) unsafe fn realloc_in(
 
 #[inline]
 unsafe fn alloc_copy_dealloc(
-    heap_ptr: Option<NonNull<HeapMeta>>,
+    heap_ptr: Option<HeapPtr>,
     ptr: NonNull<u8>,
     old_layout: Layout,
     new_layout: Layout,
@@ -189,7 +182,7 @@ unsafe fn alloc_copy_dealloc(
 
 #[inline]
 unsafe fn resize_in(
-    heap_ptr: Option<NonNull<HeapMeta>>,
+    heap_ptr: Option<HeapPtr>,
     ptr: NonNull<u8>,
     old_layout: Layout,
     new_layout: Layout,
@@ -209,7 +202,11 @@ unsafe fn resize_in(
     }
     if new_layout.align() <= old_layout.align() || is_aligned_pow2(ptr.as_ptr(), new_layout.align())
     {
-        let in_place_grow = new_layout.size() >= old_layout.size();
+        let shrink = if new_layout.size() >= old_layout.size() {
+            crate::types::ShrinkPolicy::KeepInPlace
+        } else {
+            crate::types::ShrinkPolicy::MayShrink
+        };
         // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`,
         // and the branch condition proves `ptr` is aligned to `new_layout.align()`.
         let outcome = unsafe {
@@ -218,8 +215,8 @@ unsafe fn resize_in(
                 ptr.as_ptr(),
                 new_layout.size(),
                 new_layout.align(),
-                false,
-                in_place_grow,
+                crate::types::Zeroed::No,
+                shrink,
                 true,
             )
         }
@@ -232,7 +229,7 @@ unsafe fn resize_in(
 
 #[inline]
 unsafe fn grow_zeroed_in(
-    heap_ptr: Option<NonNull<HeapMeta>>,
+    heap_ptr: Option<HeapPtr>,
     ptr: NonNull<u8>,
     old_layout: Layout,
     new_layout: Layout,
@@ -251,8 +248,8 @@ unsafe fn grow_zeroed_in(
                 ptr.as_ptr(),
                 new_layout.size(),
                 new_layout.align(),
-                true,
-                true,
+                crate::types::Zeroed::Yes,
+                crate::types::ShrinkPolicy::KeepInPlace,
                 true,
             )
         }
@@ -509,6 +506,11 @@ unsafe impl GlobalAlloc for Rimalloc {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let shrink = if new_size >= layout.size() {
+            crate::types::ShrinkPolicy::KeepInPlace
+        } else {
+            crate::types::ShrinkPolicy::MayShrink
+        };
         // SAFETY: `GlobalAlloc::realloc` guarantees `ptr` is live with `layout`
         // and `new_size > 0`.
         unsafe {
@@ -517,8 +519,8 @@ unsafe impl GlobalAlloc for Rimalloc {
                 ptr,
                 new_size,
                 layout.align(),
-                false,
-                new_size >= layout.size(),
+                crate::types::Zeroed::No,
+                shrink,
                 true,
             )
         }
@@ -546,7 +548,7 @@ unsafe impl GlobalAlloc for Rimalloc {
 #[derive(Debug)]
 #[must_use = "dropping a Heap immediately bulk-frees all allocations belonging to it"]
 pub struct Heap {
-    ptr: NonNull<HeapMeta>,
+    ptr: HeapPtr,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -557,7 +559,7 @@ impl Heap {
         // SAFETY: `heap_create` initializes allocator state as needed and
         // returns either a valid thread-owned heap or null on OOM.
         let raw = unsafe { heap::heap_create() };
-        let ptr = NonNull::new(raw).ok_or(AllocError)?;
+        let ptr = HeapPtr::new(raw).ok_or(AllocError)?;
         Ok(Self {
             ptr,
             _not_send_sync: PhantomData,
@@ -661,7 +663,7 @@ impl Heap {
     #[inline]
     pub fn collect(&self, force: bool) {
         // SAFETY: `self.ptr` is a live heap owned by the calling thread.
-        unsafe { thread_heap::heap_collect(self.ptr.as_ptr(), force) };
+        unsafe { thread_heap::heap_collect(self.ptr, force) };
     }
 }
 
@@ -721,9 +723,7 @@ impl Stats {
             if v <= 0 { 0 } else { v as u64 }
         }
 
-        let Some(raw) = stats::stats_summary() else {
-            return Self::default();
-        };
+        let raw = stats::stats_summary();
         Self {
             reserved_bytes: clamp_u64(raw.reserved_current),
             peak_reserved_bytes: clamp_u64(raw.reserved_peak),

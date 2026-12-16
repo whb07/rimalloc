@@ -1,5 +1,7 @@
 use core::num::NonZeroU16;
 
+use crate::types::PageFullRetain;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ThreadHeapPolicy {
     allow_page_reclaim: bool,
@@ -21,19 +23,6 @@ impl ThreadHeapPolicy {
     }
 
     #[inline(always)]
-    pub(crate) const fn from_fields(
-        allow_page_reclaim: bool,
-        allow_page_abandon: bool,
-        page_full_retain: i64,
-    ) -> Self {
-        Self::new(
-            allow_page_reclaim,
-            allow_page_abandon,
-            PageFullRetain::new(page_full_retain),
-        )
-    }
-
-    #[inline(always)]
     pub(crate) const fn allow_page_reclaim(self) -> bool {
         self.allow_page_reclaim
     }
@@ -46,21 +35,6 @@ impl ThreadHeapPolicy {
     #[inline(always)]
     pub(crate) const fn page_full_retain(self) -> PageFullRetain {
         self.page_full_retain
-    }
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PageFullRetain(i64);
-
-impl PageFullRetain {
-    pub(crate) const fn new(value: i64) -> Self {
-        Self(value)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> i64 {
-        self.0
     }
 }
 
@@ -81,21 +55,21 @@ impl PageExtendCount {
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GenericMaintenanceInterval(i64);
+pub(crate) struct GenericMaintenanceInterval(u64);
 
 impl GenericMaintenanceInterval {
-    pub(super) const fn new(value: i64) -> Self {
+    pub(super) const fn new(value: u64) -> Self {
         Self(value)
     }
 
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) const fn get(self) -> i64 {
+    pub(crate) const fn get(self) -> u64 {
         self.0
     }
 
     #[inline(always)]
-    pub(crate) const fn reached_by(self, count: i64) -> bool {
+    pub(crate) const fn reached_by(self, count: u64) -> bool {
         count >= self.0
     }
 }

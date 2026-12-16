@@ -110,16 +110,18 @@ fn page_flags_new_rejects_bits_outside_flag_mask() {
 #[test]
 fn page_map_location_maps_null_and_slice_edges() {
     let slice_size = 1usize << crate::allocator::arena::ARENA_SLICE_SHIFT;
-    let zero = PageMapLocation::from_ptr(core::ptr::null()).expect("null slot is representable");
+    let zero =
+        PageMapLocation::from_ptr(core::ptr::null::<u8>()).expect("null slot is representable");
     assert_eq!(zero.index().get(), 0);
     assert_eq!(zero.sub_index().get(), 0);
 
-    let before_edge = PageMapLocation::from_ptr(core::ptr::without_provenance(slice_size - 1))
-        .expect("last byte of zero slice is representable");
+    let before_edge =
+        PageMapLocation::from_ptr(core::ptr::without_provenance::<u8>(slice_size - 1))
+            .expect("last byte of zero slice is representable");
     assert_eq!(before_edge.index().get(), 0);
     assert_eq!(before_edge.sub_index().get(), 0);
 
-    let at_edge = PageMapLocation::from_ptr(core::ptr::without_provenance(slice_size))
+    let at_edge = PageMapLocation::from_ptr(core::ptr::without_provenance::<u8>(slice_size))
         .expect("first byte of next slice is representable");
     {
         assert_eq!(at_edge.index().get(), 0);
@@ -131,13 +133,14 @@ fn page_map_location_maps_null_and_slice_edges() {
 fn page_map_location_handles_submap_rollover_and_domain_end() {
     let slice_shift = crate::allocator::arena::ARENA_SLICE_SHIFT;
     let last_sub_slice = crate::allocator::page_map::PAGE_MAP_SUB_COUNT - 1;
-    let before_rollover =
-        PageMapLocation::from_ptr(core::ptr::without_provenance(last_sub_slice << slice_shift))
-            .expect("last submap slot is representable");
+    let before_rollover = PageMapLocation::from_ptr(core::ptr::without_provenance::<u8>(
+        last_sub_slice << slice_shift,
+    ))
+    .expect("last submap slot is representable");
     assert_eq!(before_rollover.index().get(), 0);
     assert_eq!(before_rollover.sub_index().get(), last_sub_slice);
 
-    let rollover = PageMapLocation::from_ptr(core::ptr::without_provenance(
+    let rollover = PageMapLocation::from_ptr(core::ptr::without_provenance::<u8>(
         crate::allocator::page_map::PAGE_MAP_SUB_COUNT << slice_shift,
     ))
     .expect("first slot in the next submap is representable");
@@ -146,7 +149,7 @@ fn page_map_location_handles_submap_rollover_and_domain_end() {
 
     let total_slices = crate::allocator::page_map::PAGE_MAP_MAX_COUNT
         * crate::allocator::page_map::PAGE_MAP_SUB_COUNT;
-    let max_valid = PageMapLocation::from_ptr(core::ptr::without_provenance(
+    let max_valid = PageMapLocation::from_ptr(core::ptr::without_provenance::<u8>(
         (total_slices - 1) << slice_shift,
     ))
     .expect("final page-map slot is representable");
@@ -159,10 +162,12 @@ fn page_map_location_handles_submap_rollover_and_domain_end() {
         crate::allocator::page_map::PAGE_MAP_SUB_COUNT - 1
     );
     assert!(
-        PageMapLocation::from_ptr(core::ptr::without_provenance(total_slices << slice_shift))
-            .is_none()
+        PageMapLocation::from_ptr(core::ptr::without_provenance::<u8>(
+            total_slices << slice_shift
+        ))
+        .is_none()
     );
-    assert!(PageMapLocation::from_ptr(core::ptr::without_provenance(usize::MAX)).is_none());
+    assert!(PageMapLocation::from_ptr(core::ptr::without_provenance::<u8>(usize::MAX)).is_none());
 }
 
 /// A map based in the higher half covers exactly its span: canonical kernel

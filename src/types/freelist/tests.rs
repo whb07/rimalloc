@@ -51,20 +51,21 @@ fn default_freelist_links_are_raw_pointers() {
         return;
     }
 
-    let page = core::mem::MaybeUninit::<crate::types::Page>::zeroed();
+    let mut page = core::mem::MaybeUninit::<crate::types::Page>::zeroed();
+    let page_ptr = unsafe { crate::types::PagePtr::new_unchecked(page.as_mut_ptr()) };
     let first_target = crate::types::Block::default();
     let raw_next = ptr::addr_of!(first_target).cast_mut();
     let mut block = crate::types::Block {
         next: raw_next as usize,
     };
+    let block_ptr = unsafe { crate::types::BlockPtr::new_unchecked(&raw mut block) };
 
-    let decoded = unsafe { crate::types::freelist_wrappers::block_next(page.as_ptr(), &block) };
+    let decoded = unsafe { crate::types::freelist_wrappers::block_next(page_ptr, block_ptr) };
     assert_eq!(decoded, raw_next);
 
     let second_target = crate::types::Block::default();
-    let replacement = ptr::addr_of!(second_target);
-    unsafe {
-        crate::types::freelist_wrappers::set_block_next(page.as_ptr(), &mut block, replacement)
-    };
-    assert_eq!(block.next, replacement as usize);
+    let replacement =
+        unsafe { crate::types::BlockPtr::new_unchecked(ptr::addr_of!(second_target).cast_mut()) };
+    unsafe { block_ptr.set_next(page_ptr, Some(replacement)) };
+    assert_eq!(block.next, replacement.as_ptr() as usize);
 }

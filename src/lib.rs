@@ -190,7 +190,7 @@ pub mod __artifact {
 #[allow(missing_docs)]
 pub mod __capi {
     use core::ffi::c_void;
-    use core::ptr::{self, NonNull};
+    use core::ptr;
 
     #[repr(C)]
     #[derive(Debug)]
@@ -221,7 +221,7 @@ pub mod __capi {
         }
     }
 
-    type Heap = Option<NonNull<crate::types::HeapMeta>>;
+    type Heap = Option<crate::types::HeapPtr>;
 
     #[inline]
     unsafe fn alloc_in(heap: Heap, size: usize, align: usize, zero: bool) -> *mut c_void {
@@ -237,7 +237,17 @@ pub mod __capi {
             return ptr::null_mut();
         };
         let ptr_aligned = (p.addr() & (align - 1)) == 0;
-        unsafe { crate::safe::realloc_in(heap, p.cast(), new_size, align, false, false, ptr_aligned) }
+        unsafe {
+            crate::safe::realloc_in(
+                heap,
+                p.cast(),
+                new_size,
+                align,
+                crate::types::Zeroed::No,
+                crate::types::ShrinkPolicy::MayShrink,
+                ptr_aligned,
+            )
+        }
             .map_or(ptr::null_mut(), crate::types::ReallocOutcome::as_c_void)
     }
 
@@ -343,7 +353,7 @@ pub mod __capi {
     /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
     pub unsafe fn heap_alloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
-        match NonNull::new(heap.cast()) {
+        match crate::types::HeapPtr::new(heap.cast()) {
             Some(heap) => unsafe { alloc_in(Some(heap), size, align, false) },
             None => ptr::null_mut(),
         }
@@ -353,7 +363,7 @@ pub mod __capi {
     /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
     pub unsafe fn heap_zalloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
-        match NonNull::new(heap.cast()) {
+        match crate::types::HeapPtr::new(heap.cast()) {
             Some(heap) => unsafe { alloc_in(Some(heap), size, align, true) },
             None => ptr::null_mut(),
         }
@@ -369,7 +379,7 @@ pub mod __capi {
         new_size: usize,
         align: usize,
     ) -> *mut c_void {
-        match NonNull::new(heap.cast()) {
+        match crate::types::HeapPtr::new(heap.cast()) {
             Some(heap) => unsafe { realloc_in(Some(heap), p, new_size, align) },
             None => ptr::null_mut(),
         }

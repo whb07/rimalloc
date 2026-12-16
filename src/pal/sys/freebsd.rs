@@ -143,8 +143,8 @@ pub(crate) fn environ_block() -> *mut *mut c_char {
 
 #[inline]
 unsafe fn umtx_op(uaddr: *const u32, op: c_int, val: u32) {
+    let _preserve = super::posix::PreserveErrno::enter();
     unsafe {
-        let saved = *__error();
         let _ = _umtx_op(
             uaddr.cast_mut().cast(),
             op,
@@ -152,7 +152,6 @@ unsafe fn umtx_op(uaddr: *const u32, op: c_int, val: u32) {
             core::ptr::null_mut(),
             core::ptr::null_mut(),
         );
-        *__error() = saved;
     }
 }
 

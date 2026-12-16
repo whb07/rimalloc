@@ -336,13 +336,13 @@ impl contract::Services for Os {
             if handle.is_null() || handle == sys::INVALID_HANDLE_VALUE {
                 return;
             }
-            let mut offset = 0;
-            while offset < bytes.len() {
-                let chunk = u32::try_from(bytes.len() - offset).unwrap_or(u32::MAX);
+            let mut remaining = bytes;
+            while !remaining.is_empty() {
+                let chunk = u32::try_from(remaining.len()).unwrap_or(u32::MAX);
                 let mut written = 0;
                 if sys::WriteFile(
                     handle,
-                    bytes.as_ptr().add(offset),
+                    remaining.as_ptr(),
                     chunk,
                     &raw mut written,
                     ptr::null_mut(),
@@ -351,7 +351,7 @@ impl contract::Services for Os {
                 {
                     return;
                 }
-                offset += written as usize;
+                remaining = remaining.get(written as usize..).unwrap_or(&[]);
             }
         }
     }

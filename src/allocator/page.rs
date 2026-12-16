@@ -45,8 +45,8 @@ pub(crate) use model::{
     FreePathKind, Page, PageBlockLayout, PageBlockRange, PageOwnerId, PagePtr, ThreadId,
 };
 pub(crate) use queues::{
-    FullPageQueue, FullQueue, HugePageQueue, NormalPageQueue, NormalQueue, PageQueue,
-    PageQueueKind, PageQueuePtr, QueuedPage,
+    FullPageQueue, FullQueue, HugePageQueue, LocalNormalQueue, NormalPageQueue, NormalQueue,
+    PageQueue, PageQueueKind, PageQueuePtr, QueuedPage,
 };
 pub(crate) use states::{
     AbandonedDisposition, AbandonedPage, Active, ActivePage, AllFreePage, AvailablePage,
@@ -855,15 +855,10 @@ impl ThreadHeapPtr {
 
 impl ThreadHeapLocal<'_> {
     /// Single scan-and-allocate pass over `queue` for [`Self::find_free_page_in_queue`].
-    ///
-    /// # Safety
-    /// Same contract as [`Self::find_free_page_in_queue`].
     #[inline(never)]
-    unsafe fn find_free_page_in_queue_once(
-        self,
-        queue: NormalPageQueue,
-        block_size: BlockSize,
-    ) -> Option<ActivePage> {
+    fn find_free_page_in_queue_once(self, local_queue: LocalNormalQueue<'_>) -> Option<ActivePage> {
+        let queue = local_queue.queue();
+        let block_size = local_queue.block_size();
         let theap_ptr = self.ptr();
         let mut count = 0usize;
         let mut candidate_limit = 0usize;
@@ -976,70 +971,33 @@ impl ThreadHeapLocal<'_> {
     }
 
     /// Search a normal queue for an available page, extending, retiring, releasing, or allocating a
-    /// page as required (retrying once if the first pass fails to allocate or extend).
-    ///
-    /// # Safety
-    /// `self` must be the live current-thread owner of `queue`, and `queue` must be its live normal
-    /// queue for `block_size`. Every linked page, its backing, geometry, keys, free lists, queue links,
-    /// owner association, retirement state, and commit metadata must remain valid through the search.
-    /// The caller must exclusively own local queue, direct-cache, free-list, page-state, random-state,
-    /// and statistics mutation and exclude teardown, relinking, or other non-protocol page mutation;
-    /// protocol atomic remote-free publication and abandoned-page claims remain permitted. TLD,
-    /// subprocess, arena and page-map registries, OS configuration, and any stored release, purge, or
-    /// commit callbacks and their opaque arguments reached during extension, collection, or fresh
-    /// allocation must remain valid. Synchronous callbacks must not unwind or incompatibly reenter
-    /// operations that mutate the participating heap, queue, page, arena, or backing. A successful
-    /// result is the sole active capability returned from this search epoch.
+    /// page as required (retrying once if the first pass fails to allocate or extend). A successful
+    /// result is the sole active capability returned from this search.
     #[inline]
-    unsafe fn find_free_page_in_queue(
-        self,
-        queue: NormalPageQueue,
-        block_size: BlockSize,
-    ) -> Option<ActivePage> {
-        if let Some(page) = unsafe { self.find_free_page_in_queue_once(queue, block_size) } {
+    fn find_free_page_in_queue(self, queue: LocalNormalQueue<'_>) -> Option<ActivePage> {
+        if let Some(page) = self.find_free_page_in_queue_once(queue) {
             return Some(page);
         }
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::page_queue_retry();
-        unsafe { self.find_free_page_in_queue_once(queue, block_size) }
+        self.find_free_page_in_queue_once(queue)
     }
 
     /// Return an available page from the front of a normal queue or from the complete queue-search
     /// and fresh-page fallback.
-    ///
-    /// # Safety
-    /// `self` must be the live current-thread owner of `queue`, and `queue` must be its live normal
-    /// queue for `block_size`. Every linked page, its backing, geometry, keys, free lists, queue links,
-    /// owner association, retirement state, and commit metadata must remain valid. The caller must
-    /// exclusively own local queue, direct-cache, free-list, page-state, random-state, and statistics
-    /// mutation while excluding teardown, relinking, or non-protocol metadata mutation; protocol
-    /// atomic remote-free publication and abandoned-page claims remain permitted. TLD, subprocess,
-    /// arena/page-map registries, OS configuration, and stored release, purge, and commit callbacks
-    /// and their opaque arguments must remain valid. Synchronous callbacks must not unwind or
-    /// incompatibly reenter mutation of the participating heap, queue, page, arena, or backing.
     #[inline]
-    unsafe fn find_free_page_for_size(
-        self,
-        queue: NormalPageQueue,
-        block_size: BlockSize,
-    ) -> Option<AvailablePage> {
-        // SAFETY: forwarded contract; the front probe writes nothing on a miss.
-        if let Some(available) = unsafe { self.find_free_page_at_front(queue) } {
+    fn find_free_page_for_size(self, queue: LocalNormalQueue<'_>) -> Option<AvailablePage> {
+        if let Some(available) = self.find_free_page_at_front(queue) {
             return Some(available);
         }
-        // SAFETY: only front-page absence or failed availability refinement reaches this fallback. The
-        // caller-proven current-thread queue epoch covers the complete active search; success
-        // establishes immediate availability before the returned Active capability is consumed once.
-        unsafe { self.find_free_page_in_queue(queue, block_size) }
+        self.find_free_page_in_queue(queue)
             .and_then(|active| active.try_available().ok())
     }
 
     /// Fast case for `find_free_page_for_size`: the queue's first page after a quick local collect.
-    ///
-    /// # Safety
-    /// Same contract as `find_free_page_for_size`. A miss writes nothing.
+    /// A miss writes nothing.
     #[inline(always)]
-    unsafe fn find_free_page_at_front(self, queue: NormalPageQueue) -> Option<AvailablePage> {
+    fn find_free_page_at_front(self, queue: LocalNormalQueue<'_>) -> Option<AvailablePage> {
         // SAFETY: the caller keeps the exact live queue and its initialized head stable under
         // exclusive local ownership for this single front-page snapshot.
         if let Some(page) = unsafe { queue.ptr().first() } {
@@ -1180,15 +1138,11 @@ impl ThreadHeapLocal<'_> {
             }
         } else {
             // SAFETY: `size <= LARGE_MAX_OBJ_SIZE` always maps to a normal bin (`1..BIN_HUGE`).
-            unsafe {
-                let pq = self.ptr().page_queue(bin_from_padded(size));
-                let Some(block_size) = pq.block_size() else {
-                    alloc_debug_assert!(false);
-                    return None;
-                };
-                let queue = NormalPageQueue::new_unchecked(pq);
-                self.find_free_page_for_size(queue, block_size)
-            }
+            let Some(queue) = self.normal_queue(bin_from_padded(size)) else {
+                alloc_debug_assert!(false);
+                return None;
+            };
+            self.find_free_page_for_size(queue)
         }
     }
 }
@@ -1324,7 +1278,10 @@ impl ThreadHeapPtr {
             self.set_generic_count(count);
             let local_theap = ThreadHeapLocal::new_unchecked(&scope, self);
             let padded = PaddedSize::new_unchecked(size);
-            let queue = NormalPageQueue::new_unchecked(self.page_queue(bin_from_padded(padded)));
+            let queue = LocalNormalQueue::new_unchecked(
+                local_theap,
+                NormalPageQueue::new_unchecked(self.page_queue(bin_from_padded(padded))),
+            );
             let Some(available) = local_theap.find_free_page_at_front(queue) else {
                 return GenericFast::Counted;
             };

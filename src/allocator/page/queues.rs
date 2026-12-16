@@ -280,6 +280,68 @@ impl Iterator for PageQueueIter {
     }
 }
 
+/// Proof that a queue is one of the current thread's heap's normal queues,
+/// for as long as the heap proof it came from.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalNormalQueue<'t> {
+    queue: NormalPageQueue,
+    _scope: PhantomData<&'t ThreadScope>,
+}
+
+impl<'t> LocalNormalQueue<'t> {
+    /// # Safety
+    /// `queue` must be a normal queue of `theap`.
+    #[inline(always)]
+    pub(crate) unsafe fn new_unchecked(
+        _theap: ThreadHeapLocal<'t>,
+        queue: NormalPageQueue,
+    ) -> Self {
+        Self {
+            queue,
+            _scope: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn queue(self) -> NormalPageQueue {
+        self.queue
+    }
+
+    #[inline(always)]
+    pub(crate) fn ptr(self) -> PageQueuePtr {
+        self.queue.ptr()
+    }
+
+    /// The block size of every page in this queue.
+    #[inline(always)]
+    pub(crate) fn block_size(self) -> BlockSize {
+        // SAFETY: a heap's queues are initialized, and a normal queue's kind
+        // carries its block size.
+        unsafe {
+            let size = self.queue.ptr().block_size();
+            alloc_debug_assert!(size.is_some());
+            size.unwrap_unchecked()
+        }
+    }
+}
+
+impl<'t> ThreadHeapLocal<'t> {
+    /// This heap's normal queue for `bin`, or `None` for the huge and full bins.
+    #[inline(always)]
+    pub(crate) fn normal_queue(
+        self,
+        bin: crate::allocator::scalar::Bin,
+    ) -> Option<LocalNormalQueue<'t>> {
+        // SAFETY: the proof keeps this heap's queue table initialized; `Bin`
+        // is in range.
+        let queue = unsafe { NormalPageQueue::new(self.ptr().page_queue(bin)) }?;
+        Some(LocalNormalQueue {
+            queue,
+            _scope: PhantomData,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum NormalQueue {}
 #[derive(Debug)]
@@ -803,19 +865,11 @@ impl ThreadHeapLocal<'_> {
         }
     }
 
-    /// Refresh the direct-page cache entries represented by a normal queue's current front.
-    ///
-    /// # Safety
-    /// `self` must identify a live initialized locally owned heap under current-thread exclusive
-    /// queue/cache mutation or exclusive initialization/teardown access. `queue` must be a live normal
-    /// queue in that heap with stable initialized block-size, head, and link metadata. Its head, when
-    /// present, must be a live page owned by the heap and suitable for that size class; an empty queue
-    /// is represented by the allocator's static empty-page sentinel. The full direct cache and the
-    /// preceding queue entries inspected to derive the cache range must remain initialized, readable,
-    /// and exclusively writable where updated. Concurrent local queue relinking, cache mutation, and
-    /// heap teardown are excluded; protocol atomic remote-free publication is permitted.
+    /// Refresh the direct-page cache entries represented by a normal queue's current front; an
+    /// empty queue is represented by the empty page.
     #[inline]
-    unsafe fn sync_direct_cache_typed(self, queue: NormalPageQueue) {
+    fn sync_direct_cache_typed(self, local_queue: LocalNormalQueue<'_>) {
+        let queue = local_queue.queue();
         // SAFETY: the contract keeps this live normal queue's initialized block-size metadata readable
         // while excluding concurrent local queue mutation and heap teardown.
         let Some(block_size) = (unsafe { queue.ptr().block_size() }) else {
@@ -884,7 +938,7 @@ impl ThreadHeapPtr {
             alloc_debug_assert!(self.contains_queue(queue));
             if let Some(queue) = NormalPageQueue::new(queue) {
                 let theap = ThreadHeapLocal::new_unchecked(&scope, self);
-                theap.sync_direct_cache_typed(queue);
+                theap.sync_direct_cache_typed(LocalNormalQueue::new_unchecked(theap, queue));
             }
         }
     }
@@ -943,7 +997,7 @@ impl QueuedPage<NormalQueue> {
             // The page moves to the front, so the cache is synced unconditionally below.
             let _ = queue_ptr.unlink_node(page_ptr);
             queue_ptr.push_front_node(page_ptr);
-            theap.sync_direct_cache_typed(queue);
+            theap.sync_direct_cache_typed(LocalNormalQueue::new_unchecked(theap, queue));
 
             alloc_debug_assert!(queue_ptr.first() == Some(page_ptr));
             self
@@ -1010,7 +1064,7 @@ mod tests {
 
             let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
             let normal_queue = NormalPageQueue::new_unchecked(normal);
-            owner.sync_direct_cache_typed(normal_queue);
+            owner.sync_direct_cache_typed(LocalNormalQueue::new_unchecked(owner, normal_queue));
             let direct_idx = direct_bin_from_size(block_size.get());
 
             normal.remove(middle);
@@ -1235,7 +1289,7 @@ mod tests {
             normal.set_count(3);
             let normal_queue = NormalPageQueue::new_unchecked(normal);
             let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
-            owner.sync_direct_cache_typed(normal_queue);
+            owner.sync_direct_cache_typed(LocalNormalQueue::new_unchecked(owner, normal_queue));
             let direct_idx = direct_bin_from_size(block_size.get());
 
             full.enqueue_from(normal, middle);

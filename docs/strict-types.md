@@ -36,6 +36,9 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   constructor's contract covers the scope's lifetime. Methods whose only
   precondition is the proof are safe, and finding an available page in a
   probe's direct cache yields the `ThreadHeapLocal` it implies.
+  `LocalNormalQueue<'t>` (from `ThreadHeapLocal::normal_queue`) proves a queue
+  is that heap's normal queue and carries its block size, so the page search
+  (`find_free_page_*`) and the direct-cache refresh take it and are safe.
 - Fallible state transitions return the original capability on failure.
 - Raw compatibility entry points validate or classify input once before
   entering typed internal operations.

@@ -99,6 +99,9 @@ pub(super) unsafe fn arena_os_alloc_aligned(
 impl SubprocPtr {
     /// Grow a subprocess arena registry by reserving OS backing.
     ///
+    /// Fails when the registry is nearly full, `arena_reserve` is 0, the request
+    /// does not fit one arena, or the OS refuses the reservation.
+    ///
     /// # Safety
     /// `self` must remain live with initialized registry, reserve-lock, and
     /// atomic statistics fields. The caller must serialize registry growth with the
@@ -110,17 +113,17 @@ impl SubprocPtr {
         req_size: ReservedBytes,
         numa_node: NumaNode,
         allow_large: bool,
-    ) -> bool {
+    ) -> Result<(), crate::AllocError> {
         let req_size = req_size.get();
         // SAFETY: the live subprocess owns an initialized atomic arena count, and
         // the caller-held reserve lock excludes registry teardown during the load.
         let arena_count = unsafe { self.arena_count(Ordering::Relaxed) };
         if arena_count > (MAX_ARENAS - 4) {
-            return false;
+            return Err(crate::AllocError);
         }
 
         let Some(mut arena_reserve) = options::arena_reserve() else {
-            return false;
+            return Err(crate::AllocError);
         };
 
         // SAFETY: allocator OS configuration is initialized and stable while the
@@ -163,7 +166,7 @@ impl SubprocPtr {
             arena_reserve = max_reserve;
         }
         if arena_reserve < req_size {
-            return false;
+            return Err(crate::AllocError);
         }
 
         let arena_commit = eager_commit_enabled();
@@ -191,7 +194,7 @@ impl SubprocPtr {
                 res = try_reserve(small_arena_reserve);
             }
         }
-        res.is_ok()
+        res
     }
 
     /// Reserve aligned OS backing and register it in `self` as an arena.

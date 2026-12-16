@@ -98,7 +98,6 @@ pub(crate) fn subproc_snapshot() -> LocalStats {
                 heap_stats.merge_local(&mut *theap.stats());
             }
             stats.add_atomic(heap_stats);
-            true
         });
     }
     stats
@@ -201,7 +200,6 @@ pub(crate) fn summary() -> StatsSummary {
                 // SAFETY: `theap` belongs exclusively to the calling thread.
                 summary.merge(StatsSummary::from_local(&*theap.stats()));
             }
-            true
         });
     }
     if summary.reserved_peak < summary.reserved_current {

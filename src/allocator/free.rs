@@ -412,7 +412,8 @@ impl PagePtr {
 
         let gpage = unsafe { block_raw.cast::<u8>().add(bsize - psize) };
         if gpage.addr().is_multiple_of(psize) {
-            unsafe { os::unprotect(gpage, psize) };
+            // Best effort, as in mimalloc: a failure is reported as a warning.
+            let _ = unsafe { os::unprotect(gpage, psize) };
         }
     }
 

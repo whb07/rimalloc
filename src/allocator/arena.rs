@@ -383,8 +383,10 @@ impl ArenaPtr {
         }
         let mark_dirty = |claim: &mut ClaimedArenaSlices| {
             if initially_zero {
-                let is_zero = slices_dirty.set_range(slice_index, slice_count);
-                claim.memid_mut().set_initially_zero(is_zero);
+                // A slice is still zero exactly when it was never dirty, i.e. when
+                // marking it dirty now finds its bit clear.
+                let never_dirty = slices_dirty.set_range(slice_index, slice_count);
+                claim.memid_mut().set_initially_zero(never_dirty);
             }
         };
         let commit_run = |run_start: usize, run_len: usize| -> Option<InitiallyZero> {
@@ -769,6 +771,8 @@ impl HeapPtr {
             if arena_count == unsafe { subproc.arena_count(Ordering::Relaxed) } {
                 // SAFETY: the reserve lock and function contract keep the subprocess registry/stats live;
                 // reserve callbacks remain valid and non-unwinding for the synchronous growth attempt.
+                // A failed reservation leaves the second claim below to fail or to find an
+                // arena another thread reserved meanwhile.
                 let _ = unsafe {
                     subproc.reserve_arena(
                         ReservedBytes::new(size_of_slices(slice_count.get() as usize)),

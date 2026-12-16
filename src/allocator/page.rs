@@ -616,10 +616,7 @@ impl ThreadHeapLocal {
                     if expandable {
                         // SAFETY: the live reclaimed page and current-thread heap remain exclusively
                         // locally mutable; commit callbacks and backing stay valid through extension.
-                        let extended = unsafe { self.extend_page_free(page.page()) };
-                        if !extended {
-                            return None;
-                        }
+                        unsafe { self.extend_page_free(page.page()) }.ok()?;
                     } else {
                         alloc_debug_assert!(false);
                         return None;
@@ -726,7 +723,7 @@ impl ThreadHeapLocal {
 
         // SAFETY: the caller exclusively owns the current-thread page's capacity/free-list mutation;
         // backing and commit callback state remain valid. Failure leaves the same Uninit capability.
-        if !unsafe { self.extend_page_free(page_ptr) } {
+        if unsafe { self.extend_page_free(page_ptr) }.is_err() {
             return Err(page_uninit);
         }
         // Successful extension established the initialized available list; the typed transition
@@ -947,7 +944,7 @@ impl ThreadHeapLocal {
         let page = page_candidate.and_then(|page_ptr| {
             if !unsafe { page_ptr.has_immediate_free() } {
                 alloc_debug_assert!(unsafe { page_ptr.is_expandable() });
-                if !unsafe { self.extend_page_free(page_ptr) } {
+                if unsafe { self.extend_page_free(page_ptr) }.is_err() {
                     #[cfg(feature = "bench-diagnostics")]
                     {
                         failed_extend = true;
@@ -1074,6 +1071,8 @@ impl ThreadHeapLocal {
                 {
                     // SAFETY: the selected page and owner remain live and exclusively locally mutable;
                     // extension may synchronously use the caller-proven commit callback and its state.
+                    // Opportunistic: the page already has free blocks, so a failed extension is
+                    // only a missed chance to grow it.
                     let _ = unsafe { self.extend_page_free(avail_page) };
                 }
                 // SAFETY: extension has completed or was skipped, and the same live selected page's

@@ -132,8 +132,10 @@ impl MetaPage {
 
             let guard_size = os::secure_guard_page_size();
             if guard_size > 0 {
-                os::set_secure_guard_at(base, memid);
-                os::set_secure_guard_at(base.add(META_PAGE_SIZE - guard_size), memid);
+                // A failed decommit is reported as a warning; the page then stays
+                // usable metadata padding, only without overrun detection.
+                let _ = os::set_secure_guard_at(base, memid);
+                let _ = os::set_secure_guard_at(base.add(META_PAGE_SIZE - guard_size), memid);
             }
 
             let mpage = NonNull::new_unchecked(base.add(guard_size).cast::<Self>());

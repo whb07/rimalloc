@@ -123,15 +123,15 @@ impl ThreadHeapPtr {
     }
 }
 
-/// Calls `visit` for each heap of the process, under the heap-list lock, until
-/// it returns false. Returns false if it did, or if the heaps were destroyed.
+/// Calls `visit` for each heap of the process, under the heap-list lock. Does
+/// nothing once the heaps were destroyed.
 ///
 /// # Safety
 /// `visit` must not take the heap-list lock or unwind.
-pub(crate) unsafe fn visit_heaps(visit: impl FnMut(HeapPtr) -> bool) -> bool {
+pub(crate) unsafe fn visit_heaps(visit: impl FnMut(HeapPtr)) {
     main_init();
     if SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire) {
-        return false;
+        return;
     }
     // SAFETY: the main subprocess and its heap list are live; `visit_heaps` takes
     // `heaps_lock` and snapshots each `next` pointer before calling `visit`.

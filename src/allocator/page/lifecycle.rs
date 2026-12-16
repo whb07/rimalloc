@@ -18,7 +18,7 @@ use crate::allocator::block::BlockPtr;
 use core::ptr;
 
 #[inline]
-fn report_list_corruption(list_name: &str, error: BatchValidationError) -> BatchValidationError {
+fn report_list_corruption(list_name: &str, error: BatchValidationError) {
     match error {
         BatchValidationError::ExceedsUsed { .. } => {
             error_message(
@@ -33,9 +33,11 @@ fn report_list_corruption(list_name: &str, error: BatchValidationError) -> Batch
             );
         }
     }
-    error
 }
 
+/// A chain that fails validation is reported as corruption (fatal in debug
+/// and secure builds) and left uncollected.
+///
 /// # Safety
 /// `detached` must be a uniquely detached chain for `page`.
 #[inline]
@@ -43,14 +45,11 @@ pub(super) unsafe fn collect_remote_for_page<O: PageFreeListOwner>(
     page: &O,
     detached: DetachedRemoteList,
     local: LocalFreeList,
-) -> Result<(), BatchValidationError> {
+) {
     match unsafe { detached.into_batch(page) } {
-        Ok(None) => Ok(()),
-        Ok(Some(batch)) => {
-            unsafe { batch.collect_into(page, local) };
-            Ok(())
-        }
-        Err(error) => Err(report_list_corruption("thread-free list", error)),
+        Ok(None) => {}
+        Ok(Some(batch)) => unsafe { batch.collect_into(page, local) },
+        Err(error) => report_list_corruption("thread-free list", error),
     }
 }
 
@@ -60,7 +59,7 @@ unsafe fn collect_page_free_lists<O: PageFreeListOwner>(owner: &O, force: bool) 
     let remote = unsafe { page_ptr.thread_free_cell().detach_head() };
     if !remote.is_empty() {
         let local = unsafe { page_ptr.local_free() };
-        let _ = unsafe { owner.collect_remote(remote, local) };
+        unsafe { owner.collect_remote(remote, local) };
     }
 
     let local = unsafe { page_ptr.local_free() };
@@ -82,7 +81,7 @@ unsafe fn collect_page_free_lists<O: PageFreeListOwner>(owner: &O, force: bool) 
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = report_list_corruption("local free list", error);
+                    report_list_corruption("local free list", error);
                 }
             }
         } else {
@@ -166,7 +165,7 @@ impl OwnedAbandonedPage {
                 #[cfg(feature = "bench-diagnostics")]
                 bench_diagnostics::page_free_collect_partly_detached();
                 let local = page_ptr.local_free();
-                let _ = self.collect_remote(remote_tail, local);
+                self.collect_remote(remote_tail, local);
                 let local = page_ptr.local_free();
                 if !local.is_empty() && page_ptr.free().is_empty() {
                     self.transfer_local_to_available(local);

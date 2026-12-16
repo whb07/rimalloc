@@ -474,6 +474,7 @@ impl PageQueuePtr {
     /// Unlink `page` from `self` and clear `page`'s queue links.
     /// Returns `true` if `self.first` changed.
     #[inline(always)]
+    #[must_use = "a changed first page must be published to the direct cache"]
     unsafe fn unlink_node(self, page: PagePtr) -> bool {
         unsafe {
             let prev = page.queue_prev();
@@ -518,6 +519,7 @@ impl PageQueuePtr {
     /// Link detached `page` at the back of `self`.
     /// Returns `true` if `self` was previously empty (so `self.first` changed).
     #[inline(always)]
+    #[must_use = "a changed first page must be published to the direct cache"]
     unsafe fn push_back_node(self, page: PagePtr) -> bool {
         unsafe {
             let last = self.last();
@@ -908,7 +910,8 @@ impl QueuedPage<NormalQueue> {
                 alloc_debug_assert!(false);
                 return self;
             }
-            queue_ptr.unlink_node(page_ptr);
+            // The page moves to the front, so the cache is synced unconditionally below.
+            let _ = queue_ptr.unlink_node(page_ptr);
             queue_ptr.push_front_node(page_ptr);
             theap.sync_direct_cache_typed(queue);
 

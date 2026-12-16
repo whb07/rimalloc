@@ -116,6 +116,10 @@ impl ThreadHeapLocal {
         }
     }
 
+    /// Extend the page's free list by the next run of fresh blocks. `Ok` also
+    /// covers "nothing to do" (the page already has free blocks or is fully
+    /// extended); `Err` means the layout was invalid or committing memory failed.
+    ///
     /// # Safety
     /// `self` and `page_ptr` must be nonnull and live, with `self` the current-thread owner of the
     /// initialized page. The caller must exclusively own local free-list, capacity, commitment,
@@ -128,7 +132,10 @@ impl ThreadHeapLocal {
     /// balanced access to newly linked blocks followed by final undefined/no-access restoration over
     /// the complete reserved [`PageBlockLayout::area`].
     #[inline(never)]
-    pub(super) unsafe fn extend_page_free(self, page_ptr: PagePtr) -> bool {
+    pub(super) unsafe fn extend_page_free(
+        self,
+        page_ptr: PagePtr,
+    ) -> Result<(), crate::AllocError> {
         if !SECURE_MODE {
             // SAFETY: the caller exclusively owns the live page's initialized available-list head. This
             // remains the first list read before the assertion and local-list check.
@@ -138,7 +145,7 @@ impl ThreadHeapLocal {
             // the assertion operand preserves its original assertion-only evaluation.
             alloc_debug_assert!(unsafe { page_ptr.local_free().is_empty() });
             if !free_empty {
-                return true;
+                return Ok(());
             }
         }
         // SAFETY: the caller keeps the page's initialized capacity stable for this first count read.
@@ -149,12 +156,12 @@ impl ThreadHeapLocal {
         // SAFETY: the initialized nonzero block size remains stable and is read after both counts.
         let block_size = unsafe { page_ptr.block_size() };
         if capacity.get() >= reserved.get() {
-            return true;
+            return Ok(());
         }
 
         let bsize = block_size.get();
         let Some(extend) = CompatPolicy::page_extend_count(block_size, capacity, reserved) else {
-            return true;
+            return Ok(());
         };
         let extend = usize::from(extend.get());
 
@@ -167,11 +174,11 @@ impl ThreadHeapLocal {
         let Some(block_layout) = (unsafe { PageBlockLayout::from_page(page_ptr, block_size) })
         else {
             alloc_debug_assert!(false);
-            return false;
+            return Err(crate::AllocError);
         };
         let Some(block_range) = block_layout.nonempty_range(capacity.as_usize(), extend) else {
             alloc_debug_assert!(false);
-            return false;
+            return Err(crate::AllocError);
         };
         // SAFETY: the caller keeps this live page's initialized committed boundary stable for this
         // first read, before any possible commit or boundary publication.
@@ -201,7 +208,7 @@ impl ThreadHeapLocal {
                 }
                 .is_err()
                 {
-                    return false;
+                    return Err(crate::AllocError);
                 }
                 unsafe {
                     page_ptr.set_slice_committed(core::num::NonZeroUsize::new(needed_commit));
@@ -246,7 +253,7 @@ impl ThreadHeapLocal {
         // block area no-access, and each link write above restores its own word.
         // Re-marking the area would poison the blocks below `capacity` that the
         // program still holds.
-        true
+        Ok(())
     }
 }
 

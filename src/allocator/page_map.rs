@@ -1,5 +1,6 @@
 //! Page map management.
 
+use core::ops::ControlFlow;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
@@ -597,38 +598,82 @@ unsafe fn ensure_submap_at(idx: PageMapIndex) -> Option<PublishedSubmap> {
     Some(PublishedSubmap(new_sub))
 }
 
-unsafe fn write_range(page: Option<PagePtr>, span: PageMapSliceSpan) -> bool {
-    let mut idx = span.index;
-    let mut sub_idx = span.sub_index;
-    let mut slice_count = span.slices.get() as usize;
-    while slice_count > 0 {
-        if idx.get() >= PAGE_MAP_COUNT.load(Ordering::Acquire) {
-            alloc_debug_assert!(false);
-            return false;
-        }
-        // SAFETY: typed top-level index bounds submap commit/allocation before
-        // publishing or clearing entries, with lifecycle teardown excluded by the caller.
-        let Some(sub) = (unsafe { ensure_submap_at(idx) }) else {
-            return false;
-        };
-        let start = sub_idx.get();
-        let len = slice_count.min(PAGE_MAP_SUB_COUNT - start);
-        for s in start..start + len {
-            // SAFETY: `start + len <= PAGE_MAP_SUB_COUNT`, so `s` is in bounds.
-            let slot = unsafe { PageMapSubIndex::new_unchecked(s) };
-            unsafe { sub.store_release(slot, page) };
-        }
-        slice_count -= len;
-        if slice_count > 0 {
-            let Some(next_idx) = PageMapIndex::new(idx.get() + 1) else {
+impl PageMapSliceSpan {
+    /// Calls `visit` with each top-level index of the span and the run of
+    /// submap slots it covers there, stopping early when `visit` breaks.
+    /// Breaks itself when the span runs past the page map, which registration
+    /// rules out (debug builds assert).
+    fn for_each_segment(
+        self,
+        mut visit: impl FnMut(PageMapIndex, core::ops::Range<usize>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let mut idx = self.index;
+        let mut start = self.sub_index.get();
+        let mut slice_count = self.slices.get() as usize;
+        while slice_count > 0 {
+            if idx.get() >= PAGE_MAP_COUNT.load(Ordering::Acquire) {
                 alloc_debug_assert!(false);
-                return false;
-            };
-            idx = next_idx;
-            sub_idx = unsafe { PageMapSubIndex::new_unchecked(0) };
+                return ControlFlow::Break(());
+            }
+            let len = slice_count.min(PAGE_MAP_SUB_COUNT - start);
+            visit(idx, start..start + len)?;
+            slice_count -= len;
+            if slice_count > 0 {
+                let Some(next_idx) = PageMapIndex::new(idx.get() + 1) else {
+                    alloc_debug_assert!(false);
+                    return ControlFlow::Break(());
+                };
+                idx = next_idx;
+                start = 0;
+            }
         }
+        ControlFlow::Continue(())
     }
-    true
+}
+
+/// Points every entry of `span` at `page`, committing and allocating page-map
+/// memory as needed. Returns `false` if that memory could not be obtained,
+/// possibly after publishing a prefix of the span.
+///
+/// # Safety
+/// The page map must be initialized, and teardown must be excluded.
+unsafe fn publish_range(page: PagePtr, span: PageMapSliceSpan) -> bool {
+    span.for_each_segment(|idx, slots| {
+        // SAFETY: typed top-level index bounds submap commit/allocation before
+        // publishing entries, with lifecycle teardown excluded by the caller.
+        let Some(sub) = (unsafe { ensure_submap_at(idx) }) else {
+            return ControlFlow::Break(());
+        };
+        for s in slots {
+            // SAFETY: a segment never extends past `PAGE_MAP_SUB_COUNT`.
+            let slot = unsafe { PageMapSubIndex::new_unchecked(s) };
+            unsafe { sub.store_release(slot, Some(page)) };
+        }
+        ControlFlow::Continue(())
+    })
+    .is_continue()
+}
+
+/// Clears every entry of `span`. Entries under a top-level chunk that was
+/// never committed, or a submap that was never allocated, were never
+/// published, so they are skipped: clearing never allocates and cannot fail.
+///
+/// # Safety
+/// The page map must be initialized, and teardown must be excluded.
+unsafe fn clear_range(span: PageMapSliceSpan) {
+    let _ = span.for_each_segment(|idx, slots| {
+        if commit_status(idx).is_committed()
+            // SAFETY: the committed top-level slot holds null or a live submap.
+            && let Some(sub) = unsafe { PublishedSubmap::from_raw(submap_at(idx)) }
+        {
+            for s in slots {
+                // SAFETY: a segment never extends past `PAGE_MAP_SUB_COUNT`.
+                let slot = unsafe { PageMapSubIndex::new_unchecked(s) };
+                unsafe { sub.store_release(slot, None) };
+            }
+        }
+        ControlFlow::Continue(())
+    });
 }
 
 impl PagePtr {
@@ -647,8 +692,8 @@ impl PagePtr {
             alloc_debug_assert!(false);
             return false;
         };
-        if !unsafe { write_range(Some(self), span) } {
-            unsafe { write_range(None, span) };
+        if !unsafe { publish_range(self, span) } {
+            unsafe { clear_range(span) };
             return false;
         }
         true
@@ -670,7 +715,7 @@ impl PagePtr {
             alloc_debug_assert!(false);
             return;
         };
-        unsafe { write_range(None, span) };
+        unsafe { clear_range(span) };
     }
 }
 

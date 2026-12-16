@@ -37,8 +37,9 @@ impl ArenaPtr {
             PurgeDelay::Disabled => return,
             PurgeDelay::Immediate => {
                 // SAFETY: the live non-pinned arena and allocated in-bounds range satisfy immediate
-                // purge; teardown and reuse remain excluded by the scheduling contract.
-                unsafe { self.purge_range(range) };
+                // purge; teardown and reuse remain excluded by the scheduling contract. The
+                // committed bitmap records what was decommitted.
+                let _ = unsafe { self.purge_range(range) };
                 return;
             }
             PurgeDelay::DelayedMs(ms) => ms,
@@ -152,7 +153,9 @@ impl ArenaPtr {
     /// `self` must identify a live initialized non-pinned arena whose free and committed bitmaps cover
     /// `range`. The range must remain claimed/clear in `slices_free`; its backing and optional commit
     /// callback state must remain valid, stable, and non-unwinding through the synchronous OS purge.
-    unsafe fn purge_range(self, range: SliceRange) -> bool {
+    ///
+    /// Returns `Decommitted` when no slice of `range` is committed afterwards.
+    unsafe fn purge_range(self, range: SliceRange) -> os::PurgeEffect {
         let slice_index = range.start_usize();
         let slice_count = range.count_usize();
         #[cfg(debug_assertions)]
@@ -166,19 +169,19 @@ impl ArenaPtr {
         let slices_committed = unsafe { self.slices_committed() };
         let already_committed = slices_committed.popcount_range(slice_index, slice_count);
         if already_committed == 0 {
-            return false;
+            return os::PurgeEffect::Decommitted;
         }
 
-        let purge_run = |run_start: usize, run_len: usize| -> bool {
+        let purge_run = |run_start: usize, run_len: usize| -> os::PurgeEffect {
             let run_size = size_of_slices(run_len);
             // SAFETY: `run_start..run_start + run_len` lies within `range`.
             let run_p = unsafe { self.slice_start(run_start).as_ptr() };
             // SAFETY: `run_p..run_p + run_size` is a contiguous committed sub-run of `range`.
-            let decommitted = unsafe { os::purge(run_p, run_size) };
-            if decommitted {
+            let effect = unsafe { os::purge(run_p, run_size) };
+            if effect == os::PurgeEffect::Decommitted {
                 slices_committed.clear_range(run_start, run_len);
             }
-            decommitted
+            effect
         };
 
         if already_committed == slice_count {
@@ -188,15 +191,15 @@ impl ArenaPtr {
         // Mixed committed/decommitted range: purge only the committed sub-runs so
         // `Platform::os_decommit` never receives already-decommitted slices, and
         // only clear committed bits for sub-runs that actually decommitted.
-        let mut all_decommitted = true;
+        let mut effect = os::PurgeEffect::Decommitted;
         let _ =
             slices_committed.for_each_run(slice_index, slice_count, true, |run_start, run_len| {
-                if !purge_run(run_start, run_len) {
-                    all_decommitted = false;
+                if purge_run(run_start, run_len) == os::PurgeEffect::StillCommitted {
+                    effect = os::PurgeEffect::StillCommitted;
                 }
                 core::ops::ControlFlow::Continue(())
             });
-        all_decommitted
+        effect
     }
 
     /// # Safety
@@ -204,6 +207,8 @@ impl ArenaPtr {
     /// `range`. The range must be scheduled and free, its backing/callback state must satisfy
     /// `ArenaPtr::purge_range`, and arena teardown must not race. Concurrent allocation attempts are allowed:
     /// a successful free-bitmap claim gives this call exclusive range ownership until restoration.
+    ///
+    /// Returns whether it claimed the range: `false` means an allocation holds part of it.
     unsafe fn try_purge_range(self, range: SliceRange) -> bool {
         let slice_index = range.start_usize();
         let slice_count = range.count_usize();
@@ -214,9 +219,9 @@ impl ArenaPtr {
         if slices_free.try_clear_in_chunk(slice_index, slice_count) {
             // SAFETY: the successful clear makes the range exclusively claimed, and the contract keeps
             // its arena backing, bitmaps, and callback state valid through purge.
-            let decommitted = unsafe { self.purge_range(range) };
+            let effect = unsafe { self.purge_range(range) };
             alloc_debug_assert!(
-                !decommitted
+                effect == os::PurgeEffect::StillCommitted
                     // SAFETY: the initialized committed bitmap covers the exclusively claimed range;
                     // this reads the required post-decommit state before restoring its free bits.
                     || unsafe { self.slices_committed().all_clear(slice_index, slice_count) }
@@ -260,7 +265,8 @@ enum PurgeOutcome {
     Idle,
     /// Arena has a scheduled purge whose expiration has not elapsed yet.
     Pending,
-    /// At least one slice range was purged.
+    /// At least one scheduled range was claimed and purged (decommitted, or only
+    /// reset when `purge_decommits` is off).
     Purged,
 }
 

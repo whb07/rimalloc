@@ -62,7 +62,7 @@ impl OwnedAbandonedPage {
                 // detached and local lists belong to this live page, whose block
                 // geometry and encoding keys remain stable.
                 let local_free = unsafe {
-                    let _ = self.collect_remote(detached, local_free);
+                    self.collect_remote(detached, local_free);
                     page_ptr.local_free()
                 };
                 // SAFETY: collection retains exclusive access to this page's

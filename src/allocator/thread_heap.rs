@@ -1,6 +1,7 @@
 //! Per-thread local data (`Tld`, `TldPtr`) and thread-local heap (`ThreadHeap`, `ThreadHeapPtr`, `ThreadHeapLocal`).
 
 use core::mem::size_of;
+use core::ops::ControlFlow;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
@@ -727,17 +728,17 @@ impl ThreadHeapPtr {
     /// page into the unvisited traversal, invalidate the captured successor, alter
     /// that successor's forward link or the remaining forward chain, or invalidate
     /// metadata/backing needed by later callbacks before traversal resumes. A
-    /// `false` callback result stops traversal immediately without advancing to the
-    /// captured successor.
+    /// `Break` callback result stops traversal immediately without advancing to the
+    /// captured successor and is returned.
     unsafe fn visit_pages(
         self,
         include_full: bool,
-        mut visitor: impl FnMut(ThreadHeapPtr, PageQueuePtr, PagePtr) -> bool,
-    ) -> bool {
+        mut visitor: impl FnMut(ThreadHeapPtr, PageQueuePtr, PagePtr) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         // SAFETY: the contract keeps this initialized heap's page-count field live
         // and readable for the initial empty check. Callbacks have not run yet.
         if unsafe { self.page_count() == 0 } {
-            return false;
+            return ControlFlow::Continue(());
         }
         let mut count = 0usize;
         // SAFETY: preserve the original second page-count read before traversal;
@@ -753,19 +754,17 @@ impl ThreadHeapPtr {
                 if crate::internal::DEBUG_MODE {
                     count += 1;
                 }
-                if !visitor(self, queue, current) {
-                    return false;
-                }
+                visitor(self, queue, current)?;
             }
         }
 
         alloc_debug_assert!(!include_full || !crate::internal::DEBUG_MODE || count == total);
-        true
+        ControlFlow::Continue(())
     }
 }
 
 impl ThreadHeapLocal {
-    unsafe fn collect_page(self, queue: PageQueuePtr, page: PagePtr, collect: CollectMode) -> bool {
+    unsafe fn collect_page(self, queue: PageQueuePtr, page: PagePtr, collect: CollectMode) {
         // SAFETY: the live local heap/page/queue relation and exclusive mutation
         // epoch permit validation, construction of the sole local capability, and
         // collection of the remote list into local page state in this exact order.
@@ -798,7 +797,7 @@ impl ThreadHeapLocal {
                     let full = unsafe { local_page.into_full_after_classification() };
                     let Ok(all_free) = full.try_mark_all_free() else {
                         alloc_debug_assert!(false);
-                        return true;
+                        return;
                     };
                     // SAFETY: the repeated zero-used refinement and stable full classification prove
                     // the exact all-free/full queue capability consumed by terminal release. No page
@@ -813,7 +812,7 @@ impl ThreadHeapLocal {
                     let active = unsafe { local_page.into_active_after_classification() };
                     let Ok(all_free) = active.try_mark_all_free() else {
                         alloc_debug_assert!(false);
-                        return true;
+                        return;
                     };
                     // SAFETY: the repeated zero-used refinement and stable active classification prove
                     // the exact all-free/source queue capability consumed by terminal release. No page
@@ -844,8 +843,6 @@ impl ThreadHeapLocal {
                 let _ = page_for_abandon.abandon(queue, false);
             }
         }
-
-        true
     }
 
     /// # Safety
@@ -874,9 +871,11 @@ impl ThreadHeapLocal {
         // SAFETY: retired collection has completed and the caller exclusively owns
         // the live queues and pages during synchronous page collection.
         unsafe {
-            theap_ptr.visit_pages(collect != CollectMode::Normal, |_theap_ptr, queue, page| {
-                self.collect_page(queue, page, collect)
-            });
+            let _ =
+                theap_ptr.visit_pages(collect != CollectMode::Normal, |_theap_ptr, queue, page| {
+                    self.collect_page(queue, page, collect);
+                    ControlFlow::Continue(())
+                });
         }
 
         // SAFETY: page traversal has returned and its callbacks preserve the live
@@ -1158,17 +1157,17 @@ impl ThreadHeapPtr {
     /// incompatible reentry, and must not unwind. After terminal decref no field
     /// of `self` may be accessed.
     #[inline(never)]
-    unsafe fn free(self, caller_lock: DetachLockPolicy) -> bool {
+    unsafe fn free(self, caller_lock: DetachLockPolicy) -> DetachOutcome {
         // SAFETY: the caller holds one of the two teardown list locks and keeps
         // metadata live; a null `heap` field indicates an uninitialized or
         // already-detached thread heap.
         let Some(initial_heap) = (unsafe { self.heap() }) else {
-            return false;
+            return DetachOutcome::AlreadyDetached;
         };
 
         // Acquire the opposite list lock with try-acquire BEFORE claiming `theap->heap`
         // so `TldPtr::theaps_done` (`tld -> heap`) and `HeapPtr::drain_theaps` (`heap -> tld`)
-        // cannot AB-BA deadlock: on contention, return `false` so the caller's retry
+        // cannot AB-BA deadlock: on contention, return `Contended` so the caller's retry
         // loop releases its lock, yields, and retries. Scope the RAII guards so locks
         // drop before terminal decref.
         {
@@ -1178,7 +1177,7 @@ impl ThreadHeapPtr {
                     // live until unlinking completes.
                     let Some(guard) = (unsafe { initial_heap.thread_heaps_lock() }).try_lock()
                     else {
-                        return false;
+                        return DetachOutcome::Contended;
                     };
                     (Some(guard), None, None)
                 }
@@ -1186,10 +1185,10 @@ impl ThreadHeapPtr {
                     // SAFETY: caller holds `heap->theaps_lock`, keeping any non-null
                     // TLD live until unlinking completes.
                     let Some(tld_ptr) = (unsafe { self.tld() }) else {
-                        return false;
+                        return DetachOutcome::AlreadyDetached;
                     };
                     let Some(guard) = (unsafe { tld_ptr.thread_heaps_lock() }).try_lock() else {
-                        return false;
+                        return DetachOutcome::Contended;
                     };
                     (None, Some(tld_ptr), Some(guard))
                 }
@@ -1208,7 +1207,7 @@ impl ThreadHeapPtr {
             // SAFETY: the heap pointer field is live atomic storage. The AcqRel
             // exchange is the unique detach claim; null reports a prior detach.
             let Some(heap) = (unsafe { self.swap_heap(None) }) else {
-                return false;
+                return DetachOutcome::AlreadyDetached;
             };
 
             // SAFETY: successful detach exclusively owns this source stats reset, and
@@ -1236,7 +1235,7 @@ impl ThreadHeapPtr {
         unsafe {
             self.decref();
         }
-        true
+        DetachOutcome::Freed
     }
 }
 
@@ -1314,6 +1313,20 @@ pub(crate) unsafe fn create_theap(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHe
     Some(theap)
 }
 
+/// What [`ThreadHeapPtr::free`] did with one thread heap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
+enum DetachOutcome {
+    /// Detached, unlinked from both lists, and released.
+    Freed,
+    /// The opposite list lock was busy: release the held lock and retry.
+    Contended,
+    /// Its heap or TLD was already cleared. Both are set before the thread heap
+    /// is linked and cleared only while unlinking it under both locks, so a
+    /// linked thread heap never reports this.
+    AlreadyDetached,
+}
+
 /// Which thread-heap list lock the caller already holds when detaching a
 /// [`ThreadHeap`] via [`ThreadHeapPtr::free`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1351,8 +1364,12 @@ unsafe fn drain_theaps_with_retry<I: Iterator<Item = ThreadHeapPtr>>(
                 if policy == DetachLockPolicy::TldLocked {
                     alloc_debug_assert!(unsafe { theap.page_count() == 0 });
                 }
-                if !unsafe { theap.free(policy) } {
-                    all_freed = false;
+                match unsafe { theap.free(policy) } {
+                    DetachOutcome::Freed => {}
+                    DetachOutcome::Contended => all_freed = false,
+                    // Retrying cannot change it; the emptiness check below reports
+                    // a still-linked thread heap in debug builds.
+                    DetachOutcome::AlreadyDetached => {}
                 }
             }
             if all_freed {
@@ -1429,6 +1446,14 @@ mod tests {
                 stop_after,
                 detach_first,
             }
+        }
+    }
+
+    fn traversal_flow(keep_going: bool) -> ControlFlow<()> {
+        if keep_going {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
         }
     }
 
@@ -1530,9 +1555,16 @@ mod tests {
             full_queue.set_count(1);
 
             let mut normal_only = PageTraversalFixture::new(None, false);
-            assert!(theap.visit_pages(false, |t, q, p| {
-                record_page_traversal(&mut normal_only, t, q, p)
-            }));
+            assert!(
+                theap
+                    .visit_pages(false, |t, q, p| traversal_flow(record_page_traversal(
+                        &mut normal_only,
+                        t,
+                        q,
+                        p,
+                    )))
+                    .is_continue()
+            );
             assert_eq!(normal_only.len, 2);
             assert_eq!(&normal_only.seen_pages[..2], &[first_raw, second_raw]);
             assert_eq!(
@@ -1541,23 +1573,44 @@ mod tests {
             );
 
             let mut with_full = PageTraversalFixture::new(None, false);
-            assert!(theap.visit_pages(true, |t, q, p| {
-                record_page_traversal(&mut with_full, t, q, p)
-            }));
+            assert!(
+                theap
+                    .visit_pages(true, |t, q, p| traversal_flow(record_page_traversal(
+                        &mut with_full,
+                        t,
+                        q,
+                        p,
+                    )))
+                    .is_continue()
+            );
             assert_eq!(with_full.len, 3);
             assert_eq!(with_full.seen_pages, [first_raw, second_raw, full_raw]);
 
             let mut stopped = PageTraversalFixture::new(Some(2), false);
-            assert!(!theap.visit_pages(true, |t, q, p| {
-                record_page_traversal(&mut stopped, t, q, p)
-            }));
+            assert!(
+                theap
+                    .visit_pages(true, |t, q, p| traversal_flow(record_page_traversal(
+                        &mut stopped,
+                        t,
+                        q,
+                        p,
+                    )))
+                    .is_break()
+            );
             assert_eq!(stopped.len, 2);
             assert_eq!(&stopped.seen_pages[..2], &[first_raw, second_raw]);
 
             let mut detached = PageTraversalFixture::new(None, true);
-            assert!(theap.visit_pages(true, |t, q, p| {
-                record_page_traversal(&mut detached, t, q, p)
-            }));
+            assert!(
+                theap
+                    .visit_pages(true, |t, q, p| traversal_flow(record_page_traversal(
+                        &mut detached,
+                        t,
+                        q,
+                        p,
+                    )))
+                    .is_continue()
+            );
             assert_eq!(detached.seen_pages, [first_raw, second_raw, full_raw]);
             assert_eq!(normal_queue.first(), Some(second));
             assert_eq!(normal_queue.last(), Some(second));

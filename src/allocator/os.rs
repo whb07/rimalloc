@@ -268,6 +268,7 @@ pub(crate) fn secure_guard_page_size() -> usize {
 /// `addr`, when non-null, must designate the live guard page associated with
 /// `memid`, and OS page configuration and subprocess statistics must remain live.
 #[inline(never)]
+#[must_use = "a guard page that stays committed no longer catches overruns"]
 pub(crate) unsafe fn set_secure_guard_at(addr: *mut u8, memid: MemId) -> bool {
     if addr.is_null() {
         return true;
@@ -376,18 +377,20 @@ pub(crate) unsafe fn decommit_unaccounted(addr: *mut u8, size: usize) {
     let _ = unsafe { decommit_range(addr, size, false) };
 }
 
+/// A failure is reported as a warning; the memory stays committed either way.
+///
 /// # Safety
 /// A nonempty contained portion of `addr..addr+size` must remain a live
 /// caller-controlled range suitable for primitive reset. In high-debug builds
 /// it must also be writable. OS configuration, current subprocess statistics,
 /// and primitive dispatch must remain initialized and stable. Null, empty, or
-/// subpage input is accepted as a successful no-op.
-unsafe fn reset(addr: *mut u8, size: usize) -> bool {
+/// subpage input is accepted as a no-op.
+unsafe fn reset(addr: *mut u8, size: usize) {
     // SAFETY: the caller keeps initialized OS page configuration stable while
     // the contained reset geometry is derived.
     let page_size = page_size_typed();
     let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size) else {
-        return true;
+        return;
     };
     let start = range.start();
     let csize = range.size().get();
@@ -408,9 +411,7 @@ unsafe fn reset(addr: *mut u8, size: usize) -> bool {
         warning_message(format_args!(
             "cannot reset OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
         ));
-        return false;
     }
-    true
 }
 
 /// # Safety
@@ -437,15 +438,26 @@ pub(crate) unsafe fn reuse(addr: *mut u8, size: usize) {
     }
 }
 
+/// What a purge left behind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
+pub(crate) enum PurgeEffect {
+    /// Decommitted: the range must be recommitted before reuse.
+    Decommitted,
+    /// Still committed: purging is disabled, the memory was only reset, or the
+    /// decommit failed or was not needed.
+    StillCommitted,
+}
+
 /// # Safety
 /// `p..p+size` must designate a live caller-controlled range that remains valid
 /// for the purge operation. When an OS decommit or reset can be selected, the
 /// range must be suitable for the active OS primitive layer and its
 /// configuration must be initialized. When the decommit branch is selected,
 /// all of `size` must be committed bytes charged to the caller.
-pub(crate) unsafe fn purge(p: *mut u8, size: usize) -> bool {
+pub(crate) unsafe fn purge(p: *mut u8, size: usize) -> PurgeEffect {
     if options::purge_delay() == PurgeDelay::Disabled {
-        return false;
+        return PurgeEffect::StillCommitted;
     }
 
     let stats = subproc_stats();
@@ -454,13 +466,17 @@ pub(crate) unsafe fn purge(p: *mut u8, size: usize) -> bool {
 
     if options::purge_decommits() && !is_preloading() {
         // SAFETY: the caller exclusively controls the live reserved range.
-        return unsafe { decommit_effective(p, size) };
+        return if unsafe { decommit_effective(p, size) } {
+            PurgeEffect::Decommitted
+        } else {
+            PurgeEffect::StillCommitted
+        };
     }
 
     // SAFETY: the caller exclusively controls the live reserved range for
     // this OS reset operation.
     unsafe { reset(p, size) };
-    false
+    PurgeEffect::StillCommitted
 }
 
 /// Apply or remove primitive protection on the contained whole-page range.
@@ -502,6 +518,7 @@ unsafe fn set_protection(addr: *mut u8, size: usize, protect: bool) -> bool {
 /// suitable for primitive protection. OS configuration and dispatch must remain
 /// stable, and incompatible concurrent access must be excluded.
 #[inline(never)]
+#[must_use = "an unprotected guard page no longer catches overruns"]
 pub(crate) unsafe fn protect(addr: *mut u8, size: usize) -> bool {
     // SAFETY: the caller's live-range and concurrency contract permits the
     // requested protect transition.
@@ -513,6 +530,7 @@ pub(crate) unsafe fn protect(addr: *mut u8, size: usize) -> bool {
 /// suitable for removing primitive protection. OS configuration and dispatch
 /// must remain stable, and incompatible concurrent access must be excluded.
 #[inline(never)]
+#[must_use = "memory that stays protected faults on its next use"]
 pub(crate) unsafe fn unprotect(addr: *mut u8, size: usize) -> bool {
     // SAFETY: the caller's live-range and concurrency contract permits the
     // requested unprotect transition.

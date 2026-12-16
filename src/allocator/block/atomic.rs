@@ -496,9 +496,7 @@ mod tests {
             let local_before = page_ptr.local_free();
             let owned = OwnedAbandonedPage::new_unchecked(page_ptr);
             use crate::allocator::page::PageFreeListOwner;
-            owned
-                .collect_remote(remote, local_before)
-                .expect("empty detached list is valid");
+            owned.collect_remote(remote, local_before);
             assert_eq!(page_ptr.local_free().as_raw(), ptr::addr_of_mut!(local));
         }
     }

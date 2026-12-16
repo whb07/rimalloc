@@ -417,18 +417,17 @@ mod subproc_heaps {
             }
         }
 
-        /// Calls `visit` for each heap in `self.heaps` under `heaps_lock`, stopping
-        /// early if `visit` returns `false`.
+        /// Calls `visit` for each heap in `self.heaps` under `heaps_lock`.
         ///
         /// # Safety
         /// `self` must own initialized subprocess metadata, and `visit` must not
         /// acquire `self.heaps_lock()` or unwind.
-        pub(crate) unsafe fn visit_heaps(self, visit: impl FnMut(HeapPtr) -> bool) -> bool {
+        pub(crate) unsafe fn visit_heaps(self, visit: impl FnMut(HeapPtr)) {
             unsafe {
                 let _guard = self.heaps_lock().lock();
                 intrusive::iter::<SubprocHeapLinks>((*self.as_ptr()).heaps)
                     .map(HeapPtr::from_non_null)
-                    .all(visit)
+                    .for_each(visit);
             }
         }
     }
@@ -541,7 +540,9 @@ unsafe fn unguard_remaining_page_blocks(page_ptr: PagePtr) {
             return;
         }
         let handed_out = block_size * page_ptr.capacity().as_usize();
-        os::unprotect(page_ptr.start().as_ptr(), handed_out);
+        // Best effort, as in mimalloc: a failure is reported as a warning, and the
+        // page is being destroyed, so only a later reuse of its memory can fault.
+        let _ = os::unprotect(page_ptr.start().as_ptr(), handed_out);
     }
 }
 
@@ -846,6 +847,7 @@ impl HeapPtr {
             );
             return None;
         };
+        // Cannot fail: `reserve` above grew this thread's slot table to hold `key`.
         let published = key.store(theap);
         alloc_debug_assert!(published);
         Some(theap)

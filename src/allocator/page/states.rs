@@ -57,11 +57,7 @@ pub(crate) trait PageFreeListOwner {
     /// # Safety
     /// `detached` must be a uniquely detached chain for `self.page()`.
     #[inline]
-    unsafe fn collect_remote(
-        &self,
-        detached: DetachedRemoteList,
-        local: LocalFreeList,
-    ) -> Result<(), super::BatchValidationError>
+    unsafe fn collect_remote(&self, detached: DetachedRemoteList, local: LocalFreeList)
     where
         Self: Sized,
     {

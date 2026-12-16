@@ -713,6 +713,9 @@ impl BitmapRef<'_> {
     }
 
     #[inline]
+    /// An `idx..idx + n` past `max_bits` is a caller bug: debug builds assert,
+    /// and release builds clamp it, or return `None` when nothing is in range,
+    /// which makes the range operation report `false`.
     fn clamp_range(&self, idx: usize, n: usize) -> Option<usize> {
         alloc_debug_assert!(n > 0);
         let max_bits = self.max_bits();

@@ -458,7 +458,7 @@ pub(crate) fn register_fork_handlers(
 #[cfg(rimalloc_os_process)]
 #[inline(never)]
 pub(crate) unsafe extern "C" fn process_attach() {
-    unsafe { crate::allocator::init::auto_process_init() }
+    unsafe { crate::allocator::init::process_init() }
 }
 
 /// # Safety

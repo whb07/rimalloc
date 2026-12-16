@@ -1,22 +1,45 @@
 //! Arena header layout (`Arena`, `ArenaPages`), pointer wrapper (`ArenaPtr`), slice ranges, and geometry.
 
 use core::ptr::{self, NonNull};
+use core::sync::atomic::Ordering;
 
 use super::{ARENA_SLICE_SIZE, size_of_slices};
 use crate::allocator::config::{ARENA_BIN_COUNT, MAX_ARENAS};
 use crate::allocator::heap::{HeapPtr, Subproc, SubprocPtr};
-use crate::allocator::memid::MemId;
-use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, Pinned, ReservedBytes};
+use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes};
 use crate::allocator::page::{Page, PagePtr};
-use crate::allocator::ptr::define_ptr_wrapper;
-use crate::allocator::ptr::{OsMemPtr, SliceStart};
-use crate::allocator::scalar::{ArenaIndex, AtomicPurgeExpire, NumaNode, SliceCount};
+use crate::allocator::ptr::{OsMemPtr, SliceStart, define_ptr_wrapper};
+use crate::allocator::scalar::{ArenaIndex, AtomicPurgeExpire, Bin, NumaNode, SliceCount};
 use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::{BinnedBitmap, BinnedBitmapRef, Bitmap, BitmapRef};
 
 pub struct ArenaPages {
     pub pages: *mut Bitmap,
     pub pages_abandoned: [*mut Bitmap; ARENA_BIN_COUNT],
+}
+
+impl ArenaPages {
+    /// # Safety
+    /// `this` must refer to live initialized `ArenaPages` metadata whose `pages`
+    /// bitmap remains live for `'a`.
+    #[inline(always)]
+    pub(crate) unsafe fn pages_bitmap<'a>(this: NonNull<Self>) -> BitmapRef<'a> {
+        let ptr = unsafe { ptr::read(ptr::addr_of!((*this.as_ptr()).pages)) };
+        unsafe { Bitmap::from_raw(ptr) }
+    }
+
+    /// # Safety
+    /// `this` must refer to live initialized `ArenaPages` metadata whose
+    /// per-bin abandoned bitmap remains live for `'a`.
+    #[inline(always)]
+    pub(crate) unsafe fn abandoned_bitmap<'a>(this: NonNull<Self>, bin: Bin) -> BitmapRef<'a> {
+        let ptr = unsafe {
+            ptr::read(ptr::addr_of!(
+                (*this.as_ptr()).pages_abandoned[bin.as_usize()]
+            ))
+        };
+        unsafe { Bitmap::from_raw(ptr) }
+    }
 }
 
 /// Arena metadata header at the 64 KiB-aligned start of an arena. `#[repr(C)]`
@@ -39,7 +62,13 @@ pub struct Arena {
     pub pages_main: ArenaPages,
 }
 
-define_ptr_wrapper!(ArenaPtr, Arena, "Non-null raw arena metadata", new);
+define_ptr_wrapper!(
+    ArenaPtr,
+    Arena,
+    "Non-null raw arena metadata",
+    new,
+    new_unchecked
+);
 
 impl ArenaPtr {
     /// # Safety
@@ -412,10 +441,7 @@ impl HeapPtr {
         let arena_idx = unsafe { arena.index() };
         // SAFETY: the borrowed heap remains live and owns the initialized atomic
         // cell at the checked arena index; acquire pairs with table publication.
-        core::ptr::NonNull::new(unsafe {
-            self.arena_pages_slot(arena_idx)
-                .load(core::sync::atomic::Ordering::Acquire)
-        })
+        NonNull::new(unsafe { self.arena_pages_slot(arena_idx).load(Ordering::Acquire) })
     }
 
     /// # Safety
@@ -434,7 +460,7 @@ impl HeapPtr {
                 a.arena() == arena
                     // SAFETY: the acquire-loaded non-null table and its bitmap stay
                     // live, and the typed arena range supplies an in-table start bit.
-                    && unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }
+                    && unsafe { ArenaPages::pages_bitmap(arena_pages) }
                         .is_set(a.range().start_usize())
             }
             None => false,
@@ -449,7 +475,7 @@ impl HeapPtr {
 pub(crate) struct PageArenaMembership {
     arena: ArenaPtr,
     range: SliceRange,
-    arena_pages: core::ptr::NonNull<ArenaPages>,
+    arena_pages: NonNull<ArenaPages>,
 }
 
 impl PageArenaMembership {
@@ -470,7 +496,7 @@ impl PageArenaMembership {
         let range = arena_mem.range();
         // SAFETY: the non-null table and its published bitmap remain live; the
         // decoded typed range supplies its checked in-table start bit.
-        if !unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }.is_set(range.start_usize()) {
+        if !unsafe { ArenaPages::pages_bitmap(arena_pages) }.is_set(range.start_usize()) {
             return None;
         }
         Some(Self {
@@ -488,7 +514,7 @@ impl PageArenaMembership {
         self.range
     }
 
-    pub(super) fn arena_pages(&self) -> core::ptr::NonNull<ArenaPages> {
+    pub(super) fn arena_pages(&self) -> NonNull<ArenaPages> {
         self.arena_pages
     }
 }

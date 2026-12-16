@@ -1,13 +1,10 @@
 use core::mem::size_of;
 
-use crate::allocator::config::BIN_COUNT;
-use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_WORDS, PAGES_DIRECT};
+use crate::allocator::config::{BIN_COUNT, BIN_HUGE, LARGE_MAX_OBJ_WORDS, PAGES_DIRECT};
 use crate::allocator::os;
 use crate::allocator::page::PagePtr;
-use crate::allocator::scalar::{Bin, BlockSize, RequestedSize, UsableSize};
-use crate::allocator::scalar::{DirectBin, PaddedSize};
-use crate::allocator::stats::BIN_HUGE;
-use crate::internal::{alloc_debug_assert, words_for_bytes};
+use crate::allocator::scalar::{Bin, BlockSize, DirectBin, PaddedSize, RequestedSize, UsableSize};
+use crate::internal::{align_up, alloc_debug_assert, words_for_bytes};
 
 #[inline(always)]
 pub(crate) fn direct_bin_from_size(size: usize) -> DirectBin {
@@ -117,7 +114,7 @@ pub(crate) const fn bin_index_for_wsize(mut wsize: usize) -> usize {
 
 #[inline(always)]
 pub(crate) fn bin_index_for_size(size: usize) -> usize {
-    let bin = bin_index_for_wsize(crate::internal::words_for_bytes(size));
+    let bin = bin_index_for_wsize(words_for_bytes(size));
     alloc_debug_assert!(bin > 0 && bin <= BIN_HUGE);
     bin
 }
@@ -183,24 +180,20 @@ fn rounded_size_small(padded: PaddedSize) -> usize {
 }
 
 pub(crate) fn rounded_alloc_size_typed(size: RequestedSize) -> usize {
-    if size.get() == 0 {
+    let sz = size.get();
+    if sz == 0 {
         return size_of::<usize>();
     }
-    let sz = size.effective_size();
-    let size = RequestedSize::new(sz);
+    if sz > super::MAX_ALLOC_SIZE {
+        return sz;
+    }
+    let Ok(padded) = size.checked_padded() else {
+        return sz;
+    };
     if sz <= super::LARGE_MAX_OBJ_SIZE {
-        let Ok(padded) = size.checked_padded() else {
-            return sz;
-        };
         rounded_size_small(padded)
-    } else if sz <= super::MAX_ALLOC_SIZE {
-        let Ok(padded) = size.checked_padded() else {
-            return sz;
-        };
-        let os_page_size = os::page_size_typed().get();
-        crate::internal::align_up(padded.get(), os_page_size)
     } else {
-        sz
+        align_up(padded.get(), os::page_size())
     }
 }
 
@@ -225,26 +218,20 @@ impl PagePtr {
     pub(crate) unsafe fn bin(self) -> Bin {
         // SAFETY: the caller keeps this live page's initialized full flag stable for the first
         // classification read, which intentionally precedes all huge-page metadata reads.
-        let bin = if unsafe { self.is_in_full() } {
-            BIN_FULL
+        if unsafe { self.is_in_full() } {
+            Bin::FULL
         } else if unsafe {
             // SAFETY: after the full-page fast path, the caller keeps the page's initialized
             // geometry, MemId, reserved count, and block size live and stable for huge
             // classification.
             self.is_huge()
         } {
-            BIN_HUGE
+            Bin::HUGE
         } else {
             // SAFETY: the remaining normal page has a live initialized nonzero block size stable
             // for this read and unchecked typed materialization.
-            let block_size = unsafe { self.block_size() };
-            bin_from_block_size(block_size).as_usize()
-        };
-        alloc_debug_assert!(bin <= BIN_FULL);
-        alloc_debug_assert!(u16::try_from(bin).is_ok());
-        // SAFETY: `BIN_FULL` is the last valid bin, and the assertion above proves `bin` fits the
-        // fixed queue table and the `u16` representation.
-        unsafe { Bin::new_unchecked(bin as u16) }
+            bin_from_block_size(unsafe { self.block_size() })
+        }
     }
 
     /// # Safety

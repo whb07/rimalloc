@@ -14,6 +14,7 @@ use crate::allocator::page::{AvailablePage, LocalPage, PagePtr};
 use crate::allocator::ptr::{UserPtr, define_ptr_wrapper};
 use crate::allocator::scalar::DiagnosticError;
 use crate::allocator::tracking;
+use crate::internal::GUARDED_MODE;
 
 pub(crate) use atomic::{
     AtomicThreadFree, DetachedRemoteList, PublishedRemoteHead, ThreadFreeOwner, ThreadFreeWord,
@@ -31,7 +32,9 @@ define_ptr_wrapper!(
     Block,
     "Non-null block pointer, block-aligned for its page",
     new,
-    from_non_null
+    new_unchecked,
+    from_non_null,
+    as_non_null
 );
 
 impl BlockPtr {
@@ -67,7 +70,7 @@ impl BlockPtr {
     /// allocation is enabled.
     #[inline]
     pub(crate) unsafe fn is_guarded(self, user: UserPtr) -> bool {
-        if !crate::internal::GUARDED_MODE {
+        if !GUARDED_MODE {
             return false;
         }
         unsafe {
@@ -238,7 +241,7 @@ impl BlockTag {
 /// (all supported targets are little-endian) to catch NUL-terminated string
 /// overflows.
 #[inline]
-pub(crate) fn ptr_encode_canary(null: PagePtr, p: BlockPtr, keys: PageKeys) -> u32 {
+pub(super) fn ptr_encode_canary(null: PagePtr, p: BlockPtr, keys: PageKeys) -> u32 {
     (EncodedWord::encode_block(Some(p), null, keys).get() as u32) & 0xFFFF_FF00
 }
 
@@ -247,11 +250,7 @@ pub(crate) fn ptr_encode_canary(null: PagePtr, p: BlockPtr, keys: PageKeys) -> u
 /// readable. `block` must be aligned and point to a live, initialized block
 /// link word. `keys` must be the exact keys used to encode that list.
 #[inline]
-pub(crate) unsafe fn block_next_with_keys(
-    page: PagePtr,
-    block: BlockPtr,
-    keys: PageKeys,
-) -> *mut Block {
+unsafe fn block_next_with_keys(page: PagePtr, block: BlockPtr, keys: PageKeys) -> *mut Block {
     unsafe {
         tracking::mem_defined(block.as_ptr(), size_of::<Block>());
     }
@@ -307,7 +306,7 @@ pub(crate) unsafe fn block_next(page: PagePtr, block: BlockPtr) -> *mut Block {
         return next;
     }
     if !next.is_null() && !unsafe { page.area().is_some_and(|area| area.contains(next)) } {
-        let block_size = unsafe { (*page.as_ptr()).block_size };
+        let block_size = unsafe { page.block_size_raw() };
         error_message(
             DiagnosticError::Corruption,
             format_args!(
@@ -378,8 +377,7 @@ impl AvailableFreeList {
     #[inline(always)]
     pub(crate) unsafe fn pop_one_raw(page: AvailablePage) -> (PoppedBlock, *mut Block) {
         let page_ptr = page.page();
-        let free = unsafe { AvailableFreeList::from_raw((*page_ptr.as_ptr()).free) };
-        let head = unsafe { free.0.unwrap_unchecked() };
+        let head = unsafe { BlockPtr::new_unchecked(page_ptr.free_raw()) };
         let next_raw = unsafe { block_next(page_ptr, head) };
         (unsafe { PoppedBlock::new_unchecked(head) }, next_raw)
     }

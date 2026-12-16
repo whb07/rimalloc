@@ -408,12 +408,12 @@ fn abandoned_claim_ownership_uses_thread_free_ownership_bit() {
     with_page(0, |page| unsafe {
         let thread_free = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned);
         ptr::addr_of_mut!((*page.as_ptr()).xthread_free).write(AtomicThreadFree::new(thread_free));
-        let abandoned = AbandonedPageType::new_unchecked(page);
+        let abandoned = AbandonedPage::new_unchecked(page);
         let owned = abandoned
             .try_claim_ownership()
             .expect("unowned abandoned page can be claimed");
         assert_eq!(owned.page().as_ptr(), page.as_ptr());
-        let abandoned = AbandonedPageType::new_unchecked(page);
+        let abandoned = AbandonedPage::new_unchecked(page);
         let abandoned = abandoned
             .try_claim_ownership()
             .expect_err("owned thread-free word returns the abandoned capability");

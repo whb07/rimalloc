@@ -27,7 +27,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
     }
     unsafe {
         crate::allocator::init::process_init();
-        let page = page_size_typed().get();
+        let page = super::page_size();
         let size = page;
         let alignment = page.checked_mul(256).unwrap();
         assert!(alignment.is_power_of_two());
@@ -76,7 +76,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
 fn unix_prim_decommit_and_recommit_round_trip() {
     unsafe {
         crate::allocator::init::process_init();
-        let page_size = page_size_typed().get();
+        let page_size = super::page_size();
         let size = page_size * 4;
         let req = OsAllocRequest {
             size: NonZeroUsize::new(size).unwrap(),
@@ -505,7 +505,7 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
         }
     }
 
-    let page_size = page_size_typed().get();
+    let page_size = super::page_size();
     let guard_size = secure_guard_page_size();
     assert!(guard_size >= page_size);
 

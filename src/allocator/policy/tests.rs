@@ -160,7 +160,7 @@ fn option_interpretation_preserves_clamps_and_signed_sentinels() {
             crate::allocator::scalar::PageReclaimOnFree::from_raw(raw).is_cross_thread_allowed(),
             raw == 1
         );
-        let actual = CompatPolicy::thread_heap_policy_from_raw(raw, raw, raw);
+        let actual = CompatPolicy::thread_heap_policy_from_raw(raw, raw);
         assert_eq!(actual.allow_page_reclaim(), raw >= 0);
         assert_eq!(actual.allow_page_abandon(), raw >= 0);
         assert_eq!(actual.page_full_retain().get(), raw.clamp(-1, 32));
@@ -170,14 +170,14 @@ fn option_interpretation_preserves_clamps_and_signed_sentinels() {
 #[test]
 fn thread_pool_retain_adjustment_matches_integer_division() {
     for (raw, expected) in [(-1, -1), (0, 0), (1, 0), (2, 0), (3, 0), (4, 1), (32, 8)] {
-        let policy = CompatPolicy::thread_heap_policy_from_raw(0, raw, raw);
+        let policy = CompatPolicy::thread_heap_policy_from_raw(0, raw);
         assert_eq!(policy.page_full_retain().for_thread_pool().get(), expected);
     }
 }
 
 #[test]
 fn thread_heap_policy_keeps_independent_option_reads_distinct() {
-    let policy = CompatPolicy::thread_heap_policy_from_raw(-1, 0, 33);
+    let policy = CompatPolicy::thread_heap_policy_from_raw(-1, 33);
     assert!(!policy.allow_page_reclaim());
     assert!(policy.allow_page_abandon());
     assert_eq!(policy.page_full_retain().get(), 32);

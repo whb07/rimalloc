@@ -60,7 +60,7 @@ impl GuardedBlock {
         let block_size = unsafe { page.block_size().get() };
         // SAFETY: allocator initialization keeps this nonzero OS-page configuration
         // frozen and readable for the guarded allocation operation.
-        let os_page_size = os::page_size_typed().get();
+        let os_page_size = os::page_size();
         alloc_debug_assert!(block_size >= obj_size + os_page_size + size_of::<Block>());
         if block_size < obj_size + os_page_size + size_of::<Block>() {
             // SAFETY: failed geometry consumes this unpublished guarded block by
@@ -143,7 +143,7 @@ impl ThreadHeapLocal {
 
         // SAFETY: allocator initialization keeps this nonzero OS-page configuration
         // frozen and readable for guarded allocation.
-        let os_page_size = os::page_size_typed().get();
+        let os_page_size = os::page_size();
         let effective = size.max(RequestedSize::MIN_ZERO_SIZE);
         let precise = OptionId::GuardedPrecise.is_enabled();
         let obj_size = if precise {

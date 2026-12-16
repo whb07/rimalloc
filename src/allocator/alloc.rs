@@ -166,11 +166,7 @@ impl ThreadHeapLocal {
             // its block-size field, for the duration of this allocation.
             let block_size = unsafe { page_ptr.block_size_raw() };
             if block_size != 0 {
-                alloc_debug_assert!(
-                    // SAFETY: the caller keeps the available page metadata live and
-                    // readable for this assertion-only block-size check.
-                    unsafe { page_ptr.block_size().get() } >= size
-                );
+                alloc_debug_assert!(block_size >= size);
                 alloc_debug_assert!(ptr_is_aligned(
                     // SAFETY: the caller keeps the page metadata and backing live for
                     // this assertion-only slice-start projection.
@@ -186,7 +182,7 @@ impl ThreadHeapLocal {
 
             // SAFETY: `available` witnesses a nonempty initialized free list whose
             // head remains readable until the single pop below.
-            let block = unsafe { page_ptr.free().as_raw() };
+            let block = unsafe { page_ptr.free_raw() };
             alloc_debug_assert!(
                 !block.is_null()
                     &&
@@ -204,7 +200,7 @@ impl ThreadHeapLocal {
         {
             // SAFETY: the pop retained exclusive local-page mutation rights, so the
             // updated free-list head is initialized and readable here.
-            let free = unsafe { page_ptr.free().as_raw() };
+            let free = unsafe { page_ptr.free_raw() };
             alloc_debug_assert!(
                 free.is_null()
                     ||
@@ -250,7 +246,7 @@ impl ThreadHeapLocal {
                 // its full usable size, which remains within the live page backing;
                 // tracking marked it undefined immediately above.
                 unsafe {
-                    ptr::write_bytes(block.cast::<u8>(), DEBUG_UNINIT_BYTE, usable_size.get());
+                    ptr::write_bytes(block.cast::<u8>(), DEBUG_UNINIT_BYTE, bsize);
                 }
             }
         // SAFETY: this deliberately performs the second ordered read of the live
@@ -297,10 +293,7 @@ impl ThreadHeapLocal {
             unsafe {
                 padding.write(Padding::new(
                     PaddingCanary::from_page_block_keys(page_ptr, block_ptr, keys),
-                    PaddingDelta::for_usable(delta, usable_size).unwrap_or_else(|| {
-                        alloc_debug_assert!(false);
-                        PaddingDelta::new_unchecked(delta as u32)
-                    }),
+                    PaddingDelta::for_usable_or_truncate(delta, usable_size),
                 ));
                 tracking::mem_noaccess(padding_ptr, PaddingPtr::SIZE);
             }
@@ -321,11 +314,7 @@ impl ThreadHeapLocal {
             }
         }
 
-        // SAFETY: `allocated` came from a non-null popped free-list block.
-        AllocatedBlock::new(
-            unsafe { ptr::NonNull::new_unchecked(block.cast::<u8>()) },
-            bsize,
-        )
+        AllocatedBlock::new(block_ptr.as_non_null().cast::<u8>(), bsize)
     }
 
     /// # Safety
@@ -361,7 +350,7 @@ impl ThreadHeapLocal {
             size = RequestedSize::MIN_ZERO_SIZE;
         }
         let zero = zeroed.as_bool();
-        if crate::internal::GUARDED_MODE
+        if GUARDED_MODE
             // SAFETY: the caller grants exclusive guarded-sampling mutation on the
             // live current-thread heap; the normalized small size is nonzero.
             && unsafe {
@@ -529,8 +518,8 @@ pub(crate) fn report_calloc_mul_overflow(count: usize, size: usize) {
 }
 
 /// The layout request for `size` bytes, or `None` after reporting a size that cannot be allocated.
-pub(crate) fn malloc_layout_or_report(size: usize, zero: bool) -> Option<LayoutRequest> {
-    let layout = match Zeroed::from_bool(zero) {
+pub(super) fn malloc_layout_or_report(size: usize, zeroed: Zeroed) -> Option<LayoutRequest> {
+    let layout = match zeroed {
         Zeroed::No => LayoutRequest::malloc(size),
         Zeroed::Yes => LayoutRequest::zalloc(size),
     };
@@ -590,7 +579,7 @@ impl ThreadHeapPtr {
         zero: bool,
         huge_alignment: Option<Alignment>,
     ) -> Option<AllocatedBlock> {
-        let layout = malloc_layout_or_report(size, zero)?;
+        let layout = malloc_layout_or_report(size, Zeroed::from_bool(zero))?;
         // SAFETY: the caller limits `self` to resolver-accepted states, keeps its
         // metadata readable through its probe, and permits current-thread
         // initialization and default-heap lookup.
@@ -705,7 +694,7 @@ pub(crate) fn calloc_layout_or_report(count: usize, size: usize) -> Option<Layou
         report_calloc_mul_overflow(count, size);
         return None;
     };
-    malloc_layout_or_report(total, true)
+    malloc_layout_or_report(total, Zeroed::Yes)
 }
 
 /// Allocate `size` bytes from the current thread's default heap.

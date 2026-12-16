@@ -15,7 +15,8 @@ use crate::allocator::policy::CompatPolicy;
 use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::internal::{SECURE_MODE, align_up, alloc_debug_assert};
 
-use super::{MAX_SLICE_SHIFT, MIN_SLICES};
+const MAX_SLICE_SHIFT: usize = 6;
+const MIN_SLICES: usize = 2;
 
 impl ThreadHeapLocal {
     #[inline]
@@ -186,7 +187,7 @@ impl ThreadHeapLocal {
                 // SAFETY: initialized OS configuration remains stable through this assertion-only page
                 // size read.
                 alloc_debug_assert!(
-                    (needed_commit - committed.get()).is_multiple_of(os::page_size_typed().get())
+                    (needed_commit - committed.get()).is_multiple_of(os::page_size())
                 );
                 // SAFETY: this coherent commit-and-publication epoch covers a page-backed range derived
                 // from the stable slice geometry. OS configuration, current-subprocess accounting, and
@@ -221,7 +222,6 @@ impl ThreadHeapLocal {
             // publication is confined to its atomic protocol.
             unsafe {
                 page_ptr.extend_free_linear(block_range);
-                page_ptr.add_capacity(extend as u16);
             }
         } else {
             // SAFETY: this coherent secure-builder-and-capacity publication epoch has the same page and
@@ -229,9 +229,9 @@ impl ThreadHeapLocal {
             // heap's live random state through randomized link construction and capacity publication.
             unsafe {
                 self.extend_free_list_secure(page_ptr, block_range);
-                page_ptr.add_capacity(extend as u16);
             }
         }
+        unsafe { page_ptr.add_capacity(extend as u16) };
         if STATS_ENABLED {
             // SAFETY: capacity publication is complete and the caller still exclusively owns the live
             // heap statistics. Preserve the page-committed byte update after capacity.

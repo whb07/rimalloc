@@ -20,27 +20,24 @@ use crate::allocator::block::Block;
 use crate::allocator::block::BlockTag;
 #[cfg(rimalloc_c_malloc_fast)]
 use crate::allocator::block::PublishedRemoteHead;
-use crate::allocator::block::block_next_with_keys;
 use crate::allocator::block::{BlockPtr, EncodedBlockIter};
-use crate::allocator::config::INTPTR_SIZE;
-use crate::allocator::config::STATS_ENABLED;
-use crate::allocator::config::{DEBUG_FREED_BYTE, ENCODE_FREELIST, PADDING_ENABLED};
-use crate::allocator::config::{LARGE_MAX_OBJ_SIZE, MIB};
+use crate::allocator::config::{
+    DEBUG_FREED_BYTE, ENCODE_FREELIST, INTPTR_SIZE, LARGE_MAX_OBJ_SIZE, MIB, PADDING_ENABLED,
+    STATS_ENABLED,
+};
 use crate::allocator::init::default_theap;
 use crate::allocator::layout::AllocatedBlock;
 use crate::allocator::options::{OptionId, error_message};
 use crate::allocator::os;
 #[cfg(rimalloc_c_malloc_fast)]
 use crate::allocator::page::OwnedAbandonedPage;
-use crate::allocator::page::Page;
-use crate::allocator::page::bin_from_usable;
 use crate::allocator::page::{
-    ForeignPage, FreeRouteSnapshot, FullPageQueue, LocalPage, PagePtr, RemoteFreeTransition,
+    ForeignPage, FreeRouteSnapshot, FullPageQueue, LocalPage, Page, PagePtr, RemoteFreeTransition,
+    bin_from_usable,
 };
 use crate::allocator::page_map;
 use crate::allocator::ptr::UserPtr;
-use crate::allocator::scalar::DiagnosticError;
-use crate::allocator::scalar::UsableSize;
+use crate::allocator::scalar::{DiagnosticError, UsableSize};
 use crate::allocator::tracking;
 use crate::internal::{DEBUG_MODE, GUARDED_MODE, SECURE_MODE, TRACK_ENABLED, alloc_debug_assert};
 use crate::pal;
@@ -113,11 +110,11 @@ impl PagePtr {
     ///   remote publication of initialized links is permitted.
     /// - Unwind: diagnostic callback must not unwind.
     unsafe fn scan_lists_for_double_free(self, block: BlockPtr) -> bool {
-        let in_free = unsafe { self.free_list_contains(self.free().head(), block) };
-        let in_local_free = unsafe { self.free_list_contains(self.local_free().head(), block) };
-        let thread_free = BlockPtr::new(unsafe { self.thread_free_head() });
-        let in_thread_free = unsafe { self.free_list_contains(thread_free, block) };
-        if in_free || in_local_free || in_thread_free {
+        if unsafe {
+            self.free_list_contains(self.free().head(), block)
+                || self.free_list_contains(self.local_free().head(), block)
+                || self.free_list_contains(self.thread_free_head(), block)
+        } {
             let block_size = unsafe { self.block_size().get() };
             // `block`/`block_size` are validated for the diagnostic; the
             // registered error callback is synchronous, non-unwinding, and does
@@ -144,22 +141,17 @@ impl PagePtr {
     /// the remote head only after initializing each readable link and must not relink an
     /// already-published node. Any registered diagnostic callback must not unwind.
     unsafe fn check_double_free(self, block: BlockPtr) -> bool {
-        if !ENCODE_FREELIST || (!crate::internal::SECURE_MODE && !DEBUG_MODE) {
+        if !ENCODE_FREELIST || (!SECURE_MODE && !DEBUG_MODE) {
             return false;
         }
 
-        let keys = unsafe { self.keys() };
-        let n = unsafe { block_next_with_keys(self, block, keys) };
-        if !n.addr().is_multiple_of(INTPTR_SIZE) {
-            return false;
-        }
-        let same_page = if n.is_null() {
-            true
-        } else {
-            unsafe { self.area().is_some_and(|area| area.contains(n)) }
-        };
-        if !same_page {
-            return false;
+        if let Some(next) = unsafe { block.next(self) } {
+            let next_raw = next.as_ptr();
+            if !next_raw.addr().is_multiple_of(INTPTR_SIZE)
+                || !unsafe { self.area().is_some_and(|area| area.contains(next_raw)) }
+            {
+                return false;
+            }
         }
         unsafe { self.scan_lists_for_double_free(block) }
     }
@@ -180,10 +172,8 @@ impl PagePtr {
     pub(crate) unsafe fn usable_size_of(self, block: BlockPtr, is_guarded: bool) -> UsableSize {
         if is_guarded {
             let bsize = unsafe { self.block_size().get() };
-            let os_page_size = os::page_size_typed().get();
-            return UsableSize::new(bsize)
-                .checked_sub(os_page_size)
-                .unwrap_or_else(|_| UsableSize::new(0));
+            let os_page_size = os::page_size();
+            return UsableSize::new(bsize.saturating_sub(os_page_size));
         }
         if !PADDING_ENABLED {
             return unsafe { self.usable_block_size() };
@@ -193,9 +183,7 @@ impl PagePtr {
         alloc_debug_assert!(decoded.is_ok());
         if let Ok(DecodedPadding { block_size, delta }) = decoded {
             alloc_debug_assert!(delta <= block_size);
-            UsableSize::new(block_size)
-                .checked_sub(delta)
-                .unwrap_or_else(|_| UsableSize::new(0))
+            UsableSize::new(block_size.saturating_sub(delta))
         } else {
             UsableSize::new(0)
         }
@@ -217,14 +205,35 @@ impl PagePtr {
             return;
         }
 
+        let stats = unsafe { &mut *theap.stats() };
         let bsize = unsafe { self.usable_block_size() };
         if bsize.get() <= LARGE_MAX_OBJ_SIZE {
-            unsafe { (*theap.stats()).malloc_normal.decrease(bsize.get()) };
+            stats.malloc_normal.decrease(bsize.get());
             let bin = bin_from_usable(bsize);
-            unsafe { (*theap.stats()).malloc_bins[bin.as_usize()].decrease(1) };
+            stats.malloc_bins[bin.as_usize()].decrease(1);
         } else {
             let page_block_size = unsafe { self.block_size().get() };
-            unsafe { (*theap.stats()).malloc_huge.decrease(page_block_size) };
+            stats.malloc_huge.decrease(page_block_size);
+        }
+    }
+
+    /// Run padding validation, free-stat accounting, and sanitizer tracking on a freed block.
+    ///
+    /// # Safety
+    /// `self` and `block` must identify the validated freed block under the caller's free contract.
+    #[inline(always)]
+    unsafe fn account_and_track_free(self, block: BlockPtr, was_guarded: bool) {
+        if !was_guarded {
+            unsafe { self.check_padding(block) };
+        }
+        unsafe { self.record_free_stat() };
+        if TRACK_ENABLED {
+            let usable = unsafe { self.usable_size_of(block, was_guarded).get() };
+            let poison_size = unsafe { self.block_size().get() };
+            unsafe {
+                tracking::free_size(block.as_ptr(), usable);
+                tracking::mem_noaccess(block.as_ptr(), poison_size);
+            }
         }
     }
 }
@@ -303,21 +312,11 @@ impl LocalPage {
         if is_double_free {
             return;
         }
-        if !was_guarded {
-            unsafe { page_ptr.check_padding(block_ptr) };
-        }
-        unsafe { page_ptr.record_free_stat() };
-        if TRACK_ENABLED {
-            let usable = unsafe { page_ptr.usable_size_of(block_ptr, was_guarded).get() };
-            let poison_size = unsafe { page_ptr.block_size().get() };
-            unsafe {
-                tracking::free_size(block, usable);
-                tracking::mem_noaccess(block, poison_size);
-            }
-        } else if DEBUG_MODE && !was_guarded {
+        unsafe { page_ptr.account_and_track_free(block_ptr, was_guarded) };
+        if !TRACK_ENABLED && DEBUG_MODE && !was_guarded {
             let block_size = unsafe { page_ptr.block_size().get() };
             unsafe {
-                crate::pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, block_size);
+                pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, block_size);
             }
         }
 
@@ -356,22 +355,12 @@ impl ForeignPage {
         let block = bp.as_ptr();
         let was_guarded = block_wrapper.is_guarded();
 
-        if !was_guarded {
-            unsafe { page_ptr.check_padding(bp) };
-        }
-        unsafe { page_ptr.record_free_stat() };
-        if TRACK_ENABLED {
-            let usable = unsafe { page_ptr.usable_size_of(bp, was_guarded).get() };
-            let poison_size = unsafe { page_ptr.block_size().get() };
-            unsafe {
-                tracking::free_size(block, usable);
-                tracking::mem_noaccess(block, poison_size);
-            }
-        } else if DEBUG_MODE && !was_guarded {
+        unsafe { page_ptr.account_and_track_free(bp, was_guarded) };
+        if !TRACK_ENABLED && DEBUG_MODE && !was_guarded {
             let usable = unsafe { page_ptr.usable_size_of(bp, false).get() };
             let dbgsize = usable.min(MIB);
             unsafe {
-                crate::pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, dbgsize);
+                pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, dbgsize);
             }
         }
 
@@ -415,7 +404,7 @@ impl PagePtr {
         }
 
         let bsize = unsafe { self.block_size().get() };
-        let psize = os::page_size_typed().get();
+        let psize = os::page_size();
         alloc_debug_assert!(bsize > psize);
         if unsafe { self.memid().is_pinned() } {
             return;
@@ -511,6 +500,26 @@ unsafe fn lookup_pointer_page(user: UserPtr) -> Option<PagePtr> {
     }
 }
 
+/// Common validation prologue shared by [`free_generic_local`] and [`free_generic_remote`].
+///
+/// # Safety
+/// Same nonnull page/user and stable-metadata preconditions as those entry points.
+#[inline(always)]
+unsafe fn validate_generic_free(page: *mut Page, p: *mut c_void) -> Option<ValidatedFree> {
+    alloc_debug_assert!(!p.is_null() && !page.is_null());
+    // SAFETY: the assembly caller supplies nonnull page/user addresses for the same live allocation;
+    // these constructors record identity without dereferencing either pointer.
+    let (page, user) = unsafe {
+        (
+            PagePtr::new_unchecked(page),
+            UserPtr::new_unchecked(p.cast::<u8>()),
+        )
+    };
+    // SAFETY: the caller keeps this allocation's page geometry, backing, and guard metadata live and
+    // stable while validation derives the exact block and prepares any guard transition.
+    unsafe { page.validate_block(user).prepare_free() }
+}
+
 /// # Safety
 /// `page` and `p` must be nonnull and identify the same live allocation, with `p` at its block start
 /// unless the page's supported interior-pointer geometry says otherwise. The page must be owned by
@@ -523,19 +532,7 @@ unsafe fn lookup_pointer_page(user: UserPtr) -> Option<PagePtr> {
 #[inline(never)]
 // `raw::libc_unix` names this function as an assembly operand in fast-malloc builds.
 pub(crate) unsafe fn free_generic_local(page: *mut Page, p: *mut c_void) {
-    alloc_debug_assert!(!p.is_null() && !page.is_null());
-    // SAFETY: the assembly caller supplies nonnull page/user addresses for the same live allocation;
-    // these constructors record identity without dereferencing either pointer.
-    let (page, user) = unsafe {
-        (
-            PagePtr::new_unchecked(page),
-            UserPtr::new_unchecked(p.cast::<u8>()),
-        )
-    };
-    // SAFETY: the caller keeps this allocation's page geometry, backing, and guard metadata live and
-    // stable while validation derives the exact block and prepares any guard transition.
-    let validated = unsafe { page.validate_block(user).prepare_free() };
-    let Some(validated) = validated else {
+    let Some(validated) = (unsafe { validate_generic_free(page, p) }) else {
         return;
     };
 
@@ -561,19 +558,7 @@ pub(crate) unsafe fn free_generic_local(page: *mut Page, p: *mut c_void) {
 #[inline(never)]
 // `raw::libc_unix` names this function as an assembly operand in fast-malloc builds.
 pub(crate) unsafe fn free_generic_remote(page: *mut Page, p: *mut c_void) {
-    alloc_debug_assert!(!p.is_null() && !page.is_null());
-    // SAFETY: the assembly caller supplies nonnull page/user addresses for the same live allocation;
-    // these constructors record identity without dereferencing either pointer.
-    let (page, user) = unsafe {
-        (
-            PagePtr::new_unchecked(page),
-            UserPtr::new_unchecked(p.cast::<u8>()),
-        )
-    };
-    // SAFETY: the caller keeps this allocation's page geometry, backing, and guard metadata live and
-    // stable while validation derives the exact block and prepares any guard transition.
-    let validated = unsafe { page.validate_block(user).prepare_free() };
-    let Some(validated) = validated else {
+    let Some(validated) = (unsafe { validate_generic_free(page, p) }) else {
         return;
     };
 
@@ -1073,8 +1058,7 @@ impl PagePtr {
                 return size;
             }
             alloc_debug_assert!(adjust <= size.get());
-            size.checked_sub(adjust)
-                .unwrap_or_else(|_| UsableSize::new(0))
+            UsableSize::new(size.get().saturating_sub(adjust))
         }
     }
 

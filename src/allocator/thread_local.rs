@@ -162,18 +162,18 @@ impl CurrentThreadLocals {
 
     #[inline]
     fn try_set(&mut self, key: ThreadLocalKey, value: ThreadHeapPtr) -> bool {
-        let Some(slot) = self.slots_mut().get_mut(key_index(key).get()) else {
+        let Some(slot) = self.slots_mut().get_mut(key.index().get()) else {
             return false;
         };
         slot.value = Some(value);
-        slot.version = key_version(key).get();
+        slot.version = key.version().get();
         true
     }
 
     #[inline]
     fn get(&self, key: ThreadLocalKey) -> Option<ThreadHeapPtr> {
-        let slot = self.slots().get(key_index(key).get())?;
-        (key_version(key).get() == slot.version)
+        let slot = self.slots().get(key.index().get())?;
+        (key.version().get() == slot.version)
             .then_some(slot.value)
             .flatten()
     }
@@ -238,43 +238,7 @@ impl CurrentThreadLocals {
     }
 }
 
-#[inline]
-fn key_index(key: ThreadLocalKey) -> ThreadLocalSlotIndex {
-    ThreadLocalSlotIndex::new(key.get() & TLS_IDX_MASK)
-}
-
-#[inline]
-fn key_version(key: ThreadLocalKey) -> ThreadLocalKeyVersion {
-    ThreadLocalKeyVersion::new(key.get() >> TLS_IDX_BITS)
-}
-
-#[inline]
-fn make_key(slot_index: ThreadLocalSlotIndex, version: ThreadLocalKeyVersion) -> ThreadLocalKey {
-    alloc_debug_assert!(version.get() != 0 && version.get() <= TLS_VERSION_MAX);
-    alloc_debug_assert!(slot_index.get() <= TLS_IDX_MAX);
-    let key = (version.get() << TLS_IDX_BITS) | slot_index.get();
-    alloc_debug_assert!(key != 0);
-    // SAFETY: `version >= 1`, so shifting it into the upper bits is always non-zero.
-    unsafe { ThreadLocalKey::new_unchecked(key) }
-}
-
-#[inline(never)]
-fn thread_local_set_expand(key: ThreadLocalKey, val: ThreadHeapPtr) -> bool {
-    let idx = key_index(key);
-    // SAFETY: this slow entry holds the only current-thread view and consumes
-    // it through expansion before the TLS pointer can change.
-    let mut tls = match unsafe { CurrentThreadLocals::current_unchecked() }.expand_to_include(idx) {
-        Some(tls) => tls,
-        None => return false,
-    };
-    alloc_debug_assert!(tls.ptr.as_ptr() == thread_locals_ptr());
-    alloc_debug_assert!(idx.get() < tls.count());
-    let was_set = tls.try_set(key, val);
-    alloc_debug_assert!(was_set);
-    true
-}
-
-fn thread_local_claim() -> Option<ThreadLocalKey> {
+fn claim_key() -> Option<ThreadLocalKey> {
     let slots = THREAD_LOCALS_FREE.load(Ordering::Acquire);
     if slots.is_null() {
         return None;
@@ -288,13 +252,13 @@ fn thread_local_claim() -> Option<ThreadLocalKey> {
         version = 1;
     }
     THREAD_LOCALS_VERSION.store(version, Ordering::Relaxed);
-    Some(make_key(
+    Some(ThreadLocalKey::from_parts(
         ThreadLocalSlotIndex::new(idx),
         ThreadLocalKeyVersion::new(version),
     ))
 }
 
-fn thread_local_create_expand() -> bool {
+fn expand_free_bitmap() -> bool {
     let slots = THREAD_LOCALS_FREE.load(Ordering::Acquire);
     let oldcount = if slots.is_null() {
         0
@@ -345,10 +309,47 @@ pub(crate) fn done() {
 }
 
 impl ThreadLocalKey {
+    #[inline]
+    fn index(self) -> ThreadLocalSlotIndex {
+        ThreadLocalSlotIndex::new(self.get() & TLS_IDX_MASK)
+    }
+
+    #[inline]
+    fn version(self) -> ThreadLocalKeyVersion {
+        ThreadLocalKeyVersion::new(self.get() >> TLS_IDX_BITS)
+    }
+
+    #[inline]
+    fn from_parts(slot_index: ThreadLocalSlotIndex, version: ThreadLocalKeyVersion) -> Self {
+        alloc_debug_assert!(version.get() != 0 && version.get() <= TLS_VERSION_MAX);
+        alloc_debug_assert!(slot_index.get() <= TLS_IDX_MAX);
+        let key = (version.get() << TLS_IDX_BITS) | slot_index.get();
+        alloc_debug_assert!(key != 0);
+        // SAFETY: `version >= 1`, so shifting it into the upper bits is always non-zero.
+        unsafe { Self::new_unchecked(key) }
+    }
+
+    #[inline(never)]
+    fn store_expand(self, val: ThreadHeapPtr) -> bool {
+        let idx = self.index();
+        // SAFETY: this slow entry holds the only current-thread view and consumes
+        // it through expansion before the TLS pointer can change.
+        let mut tls =
+            match unsafe { CurrentThreadLocals::current_unchecked() }.expand_to_include(idx) {
+                Some(tls) => tls,
+                None => return false,
+            };
+        alloc_debug_assert!(tls.ptr.as_ptr() == thread_locals_ptr());
+        alloc_debug_assert!(idx.get() < tls.count());
+        let was_set = tls.try_set(self, val);
+        alloc_debug_assert!(was_set);
+        true
+    }
+
     /// Ensures this thread's slot array can store `self` without writing a value.
     #[inline(never)]
     pub(crate) fn reserve(self) -> bool {
-        let idx = key_index(self);
+        let idx = self.index();
         // SAFETY: this entry creates the sole operation-scoped view of the
         // current thread's stable TLS pointer and consumes it on expansion.
         let tls = unsafe { CurrentThreadLocals::current_unchecked() };
@@ -369,7 +370,7 @@ impl ThreadLocalKey {
         if was_set {
             true
         } else {
-            thread_local_set_expand(self, val)
+            self.store_expand(val)
         }
     }
 
@@ -382,11 +383,11 @@ impl ThreadLocalKey {
 
     pub(crate) fn create() -> Option<Self> {
         let _guard = THREAD_LOCALS_LOCK.lock();
-        if let Some(key) = thread_local_claim() {
+        if let Some(key) = claim_key() {
             return Some(key);
         }
-        if thread_local_create_expand() {
-            thread_local_claim()
+        if expand_free_bitmap() {
+            claim_key()
         } else {
             None
         }
@@ -394,7 +395,7 @@ impl ThreadLocalKey {
 
     #[inline(never)]
     pub(crate) fn free(self) {
-        let idx = key_index(self);
+        let idx = self.index();
         let _guard = THREAD_LOCALS_LOCK.lock();
         let slots = THREAD_LOCALS_FREE.load(Ordering::Acquire);
         if !slots.is_null() {
@@ -442,9 +443,12 @@ mod tests {
 
     #[test]
     fn key_helpers_split_index_and_version_domains() {
-        let key = make_key(ThreadLocalSlotIndex::new(17), ThreadLocalKeyVersion::new(3));
-        assert_eq!(key_index(key).get(), 17);
-        assert_eq!(key_version(key).get(), 3);
+        let key = ThreadLocalKey::from_parts(
+            ThreadLocalSlotIndex::new(17),
+            ThreadLocalKeyVersion::new(3),
+        );
+        assert_eq!(key.index().get(), 17);
+        assert_eq!(key.version().get(), 3);
     }
 
     #[test]
@@ -454,9 +458,12 @@ mod tests {
             slots: [TlsSlot::default(); 3],
         };
         let value = unsafe { ThreadHeapPtr::new_unchecked(ptr::without_provenance_mut(0x1000)) };
-        let key = make_key(ThreadLocalSlotIndex::new(1), ThreadLocalKeyVersion::new(2));
-        let stale = make_key(ThreadLocalSlotIndex::new(1), ThreadLocalKeyVersion::new(3));
-        let out_of_bounds = make_key(ThreadLocalSlotIndex::new(3), ThreadLocalKeyVersion::new(2));
+        let key =
+            ThreadLocalKey::from_parts(ThreadLocalSlotIndex::new(1), ThreadLocalKeyVersion::new(2));
+        let stale =
+            ThreadLocalKey::from_parts(ThreadLocalSlotIndex::new(1), ThreadLocalKeyVersion::new(3));
+        let out_of_bounds =
+            ThreadLocalKey::from_parts(ThreadLocalSlotIndex::new(3), ThreadLocalKeyVersion::new(2));
 
         // SAFETY: this is the sole token for `fixture` and it is dropped before
         // the fixture fields are inspected directly.
@@ -485,8 +492,14 @@ mod tests {
         std::thread::spawn(|| {
             assert_eq!(thread_locals_ptr(), thread_locals_empty_ptr());
 
-            let first_key = make_key(ThreadLocalSlotIndex::new(1), ThreadLocalKeyVersion::new(2));
-            let last_key = make_key(ThreadLocalSlotIndex::new(17), ThreadLocalKeyVersion::new(3));
+            let first_key = ThreadLocalKey::from_parts(
+                ThreadLocalSlotIndex::new(1),
+                ThreadLocalKeyVersion::new(2),
+            );
+            let last_key = ThreadLocalKey::from_parts(
+                ThreadLocalSlotIndex::new(17),
+                ThreadLocalKeyVersion::new(3),
+            );
             let first_value =
                 unsafe { ThreadHeapPtr::new_unchecked(ptr::without_provenance_mut(0x1000)) };
             let last_value =

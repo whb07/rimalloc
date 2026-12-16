@@ -7,12 +7,10 @@ use super::bins::{bin_from_block_size, direct_bin_from_size};
 use super::model::{Page, PagePtr};
 use super::{ActivePage, FullPage};
 use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_SIZE, SMALL_SIZE_MAX};
-use crate::allocator::init::PAGE_EMPTY;
+use crate::allocator::init::empty_page;
 use crate::allocator::ptr::define_ptr_wrapper;
-use crate::allocator::scalar::BlockSize;
-use crate::allocator::scalar::DirectBin;
-use crate::allocator::thread_heap::ThreadHeapLocal;
-use crate::allocator::thread_heap::ThreadHeapPtr;
+use crate::allocator::scalar::{BlockSize, DirectBin};
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
 use crate::internal::alloc_debug_assert;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,20 +57,12 @@ pub struct PageQueue {
     pub kind: PageQueueKind,
 }
 
-impl PageQueue {
-    #[inline(always)]
-    pub(crate) fn increment_count(&mut self) {
-        self.count += 1;
-    }
-
-    #[inline(always)]
-    pub(crate) fn decrement_count(&mut self) {
-        alloc_debug_assert!(self.count > 0);
-        self.count -= 1;
-    }
-}
-
-define_ptr_wrapper!(PageQueuePtr, PageQueue, "Non-null page queue");
+define_ptr_wrapper!(
+    PageQueuePtr,
+    PageQueue,
+    "Non-null page queue",
+    new_unchecked
+);
 
 impl PageQueuePtr {
     /// # Safety
@@ -182,8 +172,7 @@ impl PageQueuePtr {
     /// The page-queue pointer must refer to live exclusively writable queue metadata.
     #[inline(always)]
     pub(crate) unsafe fn increment_count(self) {
-        let raw = self.as_ptr();
-        unsafe { (*raw).increment_count() };
+        unsafe { (*self.as_ptr()).count += 1 };
     }
 
     /// # Safety
@@ -192,7 +181,10 @@ impl PageQueuePtr {
     #[inline(always)]
     pub(crate) unsafe fn decrement_count(self) {
         let raw = self.as_ptr();
-        unsafe { (*raw).decrement_count() };
+        unsafe {
+            alloc_debug_assert!((*raw).count > 0);
+            (*raw).count -= 1;
+        }
     }
 
     /// # Safety
@@ -253,11 +245,6 @@ impl Iterator for PageQueueIter {
         Some(current)
     }
 }
-
-/// Non-owning snapshot of a page's fixed-size block geometry.
-///
-/// This value validates the reserved block interval and can derive raw block
-/// pointers within it. It does not extend the backing allocation lifetime or
 
 #[derive(Debug)]
 pub(crate) enum NormalQueue {}
@@ -807,11 +794,7 @@ impl ThreadHeapLocal {
         // SAFETY: the caller keeps this live queue's initialized head link stable under exclusive
         // local queue mutation. Absence is preserved for the sentinel selection immediately below.
         let first = unsafe { queue.ptr().first() };
-        let page = first.unwrap_or_else(|| {
-            // SAFETY: `PAGE_EMPTY` has static storage, a stable nonnull address, and the initialized
-            // empty-page sentinel representation required by every direct-cache slot.
-            unsafe { PagePtr::new_unchecked(PAGE_EMPTY.as_ptr()) }
-        });
+        let page = first.unwrap_or_else(empty_page);
 
         let direct_idx = direct_bin_from_size(size);
         let idx = direct_idx.as_usize();
@@ -937,11 +920,12 @@ impl QueuedPage<NormalQueue> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::allocator::init::PAGE_EMPTY;
-    use crate::allocator::page::Page;
-    use crate::allocator::thread_heap::ThreadHeap;
     use core::mem::MaybeUninit;
+
+    use super::*;
+    use crate::allocator::init::{empty_page, page_queues_empty, small_pages_empty};
+    use crate::allocator::page::{Page, PageFlags, PageOwnerId, PageThreadId, ThreadId};
+    use crate::allocator::thread_heap::ThreadHeap;
 
     #[test]
     fn remove_detaches_middle_head_tail_sole_and_full_pages() {
@@ -954,20 +938,18 @@ mod tests {
         // pages, and every exclusively mutated field remain live throughout each removal.
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = crate::allocator::init::page_queues_empty();
-            (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
+            (*theap).pages = page_queues_empty();
+            (*theap).pages_free_direct = small_pages_empty();
             (*theap).page_count = 5;
 
-            let block_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
-            let thread_id = crate::allocator::page::ThreadId::new(8)
+            let block_size = BlockSize::new_unchecked(64);
+            let thread_id = ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let normal = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let normal = PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[bin_from_block_size(block_size).as_usize()]
             ));
-            let full = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
-                (*theap).pages[BIN_FULL]
-            ));
+            let full = PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[BIN_FULL]));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
@@ -990,10 +972,8 @@ mod tests {
             normal.set_last(Some(tail));
             normal.set_count(4);
 
-            let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
-                crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap),
-            );
-            let normal_queue = crate::allocator::page::NormalPageQueue::new_unchecked(normal);
+            let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
+            let normal_queue = NormalPageQueue::new_unchecked(normal);
             owner.sync_direct_cache_typed(normal_queue);
             let direct_idx = direct_bin_from_size(block_size.get());
 
@@ -1043,10 +1023,7 @@ mod tests {
             assert_eq!(normal.count(), 0);
             assert_eq!(remaining.queue_prev(), None);
             assert_eq!(remaining.queue_next(), None);
-            assert_eq!(
-                owner.ptr().direct_page(direct_idx).as_ptr(),
-                PAGE_EMPTY.as_ptr()
-            );
+            assert_eq!(owner.ptr().direct_page(direct_idx), empty_page());
             assert_eq!((*theap).page_count, 1);
 
             full_page.set_in_full(true);
@@ -1078,18 +1055,18 @@ mod tests {
         // exclusively owned metadata remain live through the empty and nonempty front/tail cases.
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = crate::allocator::init::page_queues_empty();
-            (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
+            (*theap).pages = page_queues_empty();
+            (*theap).pages_free_direct = small_pages_empty();
 
-            let front_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
-            let tail_size = crate::allocator::scalar::BlockSize::new_unchecked(128);
-            let thread_id = crate::allocator::page::ThreadId::new(8)
+            let front_size = BlockSize::new_unchecked(64);
+            let tail_size = BlockSize::new_unchecked(128);
+            let thread_id = ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let front = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let front = PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[bin_from_block_size(front_size).as_usize()]
             ));
-            let tail = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let tail = PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[bin_from_block_size(tail_size).as_usize()]
             ));
             let page_ptrs = pages.each_mut().map(|page| {
@@ -1107,16 +1084,11 @@ mod tests {
                 .for_each(|page| (*page.as_ptr()).block_size = tail_size.get());
             let [front_first, front_second, tail_first, tail_second] = page_ptrs;
 
-            let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
-                crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap),
-            );
-            let front_queue = crate::allocator::page::NormalPageQueue::new_unchecked(front);
-            let tail_queue = crate::allocator::page::NormalPageQueue::new_unchecked(tail);
+            let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
+            let front_queue = NormalPageQueue::new_unchecked(front);
+            let tail_queue = NormalPageQueue::new_unchecked(tail);
 
-            let _ = owner.push_page(
-                front_queue,
-                crate::allocator::page::ActivePage::new_unchecked(front_first),
-            );
+            let _ = owner.push_page(front_queue, ActivePage::new_unchecked(front_first));
             assert_eq!(front.first(), Some(front_first));
             assert_eq!(front.last(), Some(front_first));
             assert_eq!(front.count(), 1);
@@ -1131,10 +1103,7 @@ mod tests {
             );
             assert_eq!((*theap).page_count, 1);
 
-            let _ = owner.push_page(
-                front_queue,
-                crate::allocator::page::ActivePage::new_unchecked(front_second),
-            );
+            let _ = owner.push_page(front_queue, ActivePage::new_unchecked(front_second));
             assert_eq!(front.first(), Some(front_second));
             assert_eq!(front.last(), Some(front_first));
             assert_eq!(front.count(), 2);
@@ -1151,10 +1120,7 @@ mod tests {
             );
             assert_eq!((*theap).page_count, 2);
 
-            let _ = owner.push_page_back(
-                tail_queue,
-                crate::allocator::page::ActivePage::new_unchecked(tail_first),
-            );
+            let _ = owner.push_page_back(tail_queue, ActivePage::new_unchecked(tail_first));
             assert_eq!(tail.first(), Some(tail_first));
             assert_eq!(tail.last(), Some(tail_first));
             assert_eq!(tail.count(), 1);
@@ -1169,10 +1135,7 @@ mod tests {
             );
             assert_eq!((*theap).page_count, 3);
 
-            let _ = owner.push_page_back(
-                tail_queue,
-                crate::allocator::page::ActivePage::new_unchecked(tail_second),
-            );
+            let _ = owner.push_page_back(tail_queue, ActivePage::new_unchecked(tail_second));
             assert_eq!(tail.first(), Some(tail_first));
             assert_eq!(tail.last(), Some(tail_second));
             assert_eq!(tail.count(), 2);
@@ -1202,20 +1165,18 @@ mod tests {
         // exclusively owned and live through both transfers.
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = crate::allocator::init::page_queues_empty();
-            (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
+            (*theap).pages = page_queues_empty();
+            (*theap).pages_free_direct = small_pages_empty();
             (*theap).page_count = 3;
 
-            let block_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
-            let thread_id = crate::allocator::page::ThreadId::new(8)
+            let block_size = BlockSize::new_unchecked(64);
+            let thread_id = ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let normal = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let normal = PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[bin_from_block_size(block_size).as_usize()]
             ));
-            let full = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
-                (*theap).pages[BIN_FULL]
-            ));
+            let full = PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[BIN_FULL]));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
@@ -1235,10 +1196,8 @@ mod tests {
             normal.set_first(Some(first));
             normal.set_last(Some(last));
             normal.set_count(3);
-            let normal_queue = crate::allocator::page::NormalPageQueue::new_unchecked(normal);
-            let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
-                crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap),
-            );
+            let normal_queue = NormalPageQueue::new_unchecked(normal);
+            let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
             owner.sync_direct_cache_typed(normal_queue);
             let direct_idx = direct_bin_from_size(block_size.get());
 
@@ -1289,18 +1248,17 @@ mod tests {
 
         unsafe {
             let theap = theap.as_mut_ptr();
-            (*theap).pages = crate::allocator::init::page_queues_empty();
-            (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
+            (*theap).pages = page_queues_empty();
+            (*theap).pages_free_direct = small_pages_empty();
             (*theap).page_count = 3;
 
-            let block_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
-            let thread_id = crate::allocator::page::ThreadId::new(8)
+            let block_size = BlockSize::new_unchecked(64);
+            let thread_id = ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
             let bin = bin_from_block_size(block_size);
-            let queue = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
-                (*theap).pages[bin.as_usize()]
-            ));
+            let queue =
+                PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[bin.as_usize()]));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
                 (*page).theap = theap;
@@ -1321,14 +1279,12 @@ mod tests {
             queue.set_last(Some(last));
             queue.set_count(3);
 
-            let normal = crate::allocator::page::NormalPageQueue::new_unchecked(queue);
+            let normal = NormalPageQueue::new_unchecked(queue);
             let direct_idx = direct_bin_from_size(block_size.get());
-            let active = crate::allocator::page::ActivePage::new_unchecked(middle);
-            let queued = crate::allocator::page::QueuedPage::try_queue(active, normal)
+            let active = ActivePage::new_unchecked(middle);
+            let queued = QueuedPage::try_queue(active, normal)
                 .expect("middle page is linked in the normal queue");
-            let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
-                crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap),
-            );
+            let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
             let _ = queued.move_to_front(owner);
 
             assert_eq!(queue.first(), Some(middle));
@@ -1346,8 +1302,8 @@ mod tests {
             assert_eq!(last.thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), middle);
 
-            let active = crate::allocator::page::ActivePage::new_unchecked(last);
-            let queued = crate::allocator::page::QueuedPage::try_queue(active, normal)
+            let active = ActivePage::new_unchecked(last);
+            let queued = QueuedPage::try_queue(active, normal)
                 .expect("last page remains linked in the normal queue");
             let _ = queued.move_to_front(owner);
 
@@ -1366,8 +1322,8 @@ mod tests {
             assert_eq!(last.thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
 
-            let active = crate::allocator::page::ActivePage::new_unchecked(last);
-            let queued = crate::allocator::page::QueuedPage::try_queue(active, normal)
+            let active = ActivePage::new_unchecked(last);
+            let queued = QueuedPage::try_queue(active, normal)
                 .expect("front page remains linked in the normal queue");
             let _ = queued.move_to_front(owner);
 
@@ -1387,8 +1343,6 @@ mod tests {
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
         }
     }
-
-    use crate::allocator::page::{PageFlags, PageOwnerId, PageThreadId, ThreadId};
 
     fn fixture_page_thread_id(flags: PageFlags) -> usize {
         let owner = ThreadId::new(0x1000).expect("valid fixture thread id");
@@ -1423,13 +1377,12 @@ mod tests {
         };
         let queue_raw = ptr::addr_of_mut!(queue);
         unsafe {
+            let page_ptr = PagePtr::new_unchecked(page_raw);
             (*page_raw).block_size = page_block_size;
-            Page::thread_id_cell(page_raw)
+            page_ptr
+                .thread_id_cell()
                 .store_raw(fixture_page_thread_id(PageFlags::new(0).unwrap()));
-            f(
-                PagePtr::new_unchecked(page_raw),
-                PageQueuePtr::new_unchecked(queue_raw),
-            );
+            f(page_ptr, PageQueuePtr::new_unchecked(queue_raw));
         }
     }
 
@@ -1467,9 +1420,9 @@ mod tests {
     fn page_queue_kind_normal_rejects_zero_and_oversized_block_sizes() {
         assert!(PageQueueKind::normal(0).is_none());
         assert!(PageQueueKind::normal(u32::MAX as usize + 1).is_none());
-        assert!(PageQueueKind::normal(crate::allocator::config::LARGE_MAX_OBJ_SIZE).is_some());
+        assert!(PageQueueKind::normal(LARGE_MAX_OBJ_SIZE).is_some());
         with_queue(
-            PageQueueKind::normal(crate::allocator::config::LARGE_MAX_OBJ_SIZE + 8).unwrap(),
+            PageQueueKind::normal(LARGE_MAX_OBJ_SIZE + 8).unwrap(),
             |queue| {
                 assert!(unsafe { NormalPageQueue::new(queue) }.is_none());
             },
@@ -1480,7 +1433,7 @@ mod tests {
     fn queued_normal_page_requires_page_linked_in_normal_queue() {
         let normal64 = PageQueueKind::normal(64).unwrap();
         with_page_in_queue(normal64, 64, true, |page, queue| {
-            let active = unsafe { crate::allocator::page::ActivePage::new_unchecked(page) };
+            let active = unsafe { ActivePage::new_unchecked(page) };
             let normal = unsafe { NormalPageQueue::new(queue) }.expect("normal queue");
             let queued = unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }
                 .expect("linked page");
@@ -1489,7 +1442,7 @@ mod tests {
         });
 
         with_page_in_queue(normal64, 64, false, |page, queue| {
-            let active = unsafe { crate::allocator::page::ActivePage::new_unchecked(page) };
+            let active = unsafe { ActivePage::new_unchecked(page) };
             let normal = unsafe { NormalPageQueue::new(queue) }.expect("normal queue");
             let active = unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }
                 .expect_err("unlinked page is returned");
@@ -1497,18 +1450,18 @@ mod tests {
         });
 
         with_page_in_queue(normal64, 128, true, |page, queue| {
-            let active = unsafe { crate::allocator::page::ActivePage::new_unchecked(page) };
+            let active = unsafe { ActivePage::new_unchecked(page) };
             let normal = unsafe { NormalPageQueue::new(queue) }.expect("normal queue");
             assert!(unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }.is_err());
         });
 
-        let page_huge_size = crate::allocator::config::LARGE_MAX_OBJ_SIZE + 1;
+        let page_huge_size = LARGE_MAX_OBJ_SIZE + 1;
         with_page_in_queue(PageQueueKind::Huge, page_huge_size, true, |page, queue| {
             unsafe {
                 (*page.as_ptr()).capacity = 1;
                 (*page.as_ptr()).reserved = 1;
             }
-            let active = unsafe { crate::allocator::page::ActivePage::new_unchecked(page) };
+            let active = unsafe { ActivePage::new_unchecked(page) };
             let normal = unsafe { NormalPageQueue::new_unchecked(queue) };
             let queued =
                 unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }.expect("huge page");
@@ -1525,16 +1478,17 @@ mod tests {
             let page_raw = page.as_mut_ptr();
             let theap_raw = theap.as_mut_ptr();
             let queue_raw = ptr::addr_of_mut!((*theap_raw).pages[BIN_FULL]);
+            let page_ptr = PagePtr::new_unchecked(page_raw);
             (*page_raw).theap = theap_raw;
-            Page::thread_id_cell(page_raw)
+            page_ptr
+                .thread_id_cell()
                 .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
             (*queue_raw).kind = PageQueueKind::Full;
             (*queue_raw).first = page_raw;
             (*queue_raw).last = page_raw;
             (*queue_raw).count = 1;
-            let page_ptr = PagePtr::new_unchecked(page_raw);
             let queue_ptr = PageQueuePtr::new_unchecked(queue_raw);
-            let full_page = crate::allocator::page::FullPage::new_unchecked(page_ptr);
+            let full_page = FullPage::new_unchecked(page_ptr);
             let full_queue = FullPageQueue::new(queue_ptr).expect("full queue");
             let queued = QueuedPage::<FullQueue>::new_unchecked(full_page, full_queue);
             assert_eq!(queued.page().as_ptr(), page_raw);
@@ -1543,10 +1497,10 @@ mod tests {
 
         with_page_in_queue(PageQueueKind::Full, 64, true, |page, queue| {
             unsafe {
-                Page::thread_id_cell(page.as_ptr())
+                page.thread_id_cell()
                     .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
             }
-            let full_page = unsafe { crate::allocator::page::FullPage::new_unchecked(page) };
+            let full_page = unsafe { FullPage::new_unchecked(page) };
             let full_queue = unsafe { FullPageQueue::new(queue) }.expect("full queue");
             let queued = unsafe { QueuedPage::<FullQueue>::try_queue_full(full_page, full_queue) }
                 .expect("linked page");
@@ -1556,11 +1510,11 @@ mod tests {
 
         with_page_in_queue(PageQueueKind::Full, 64, true, |page, linked_queue| {
             unsafe {
-                Page::thread_id_cell(page.as_ptr())
+                page.thread_id_cell()
                     .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
             }
             with_queue(PageQueueKind::Full, |other_queue| {
-                let full_page = unsafe { crate::allocator::page::FullPage::new_unchecked(page) };
+                let full_page = unsafe { FullPage::new_unchecked(page) };
                 let other_full = unsafe { FullPageQueue::new(other_queue) }.expect("full queue");
                 let full_page =
                     unsafe { QueuedPage::<FullQueue>::try_queue_full(full_page, other_full) }

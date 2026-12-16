@@ -1,8 +1,7 @@
 use super::bins::direct_bin_from_size;
 use super::*;
-use crate::allocator::config::{INTPTR_SIZE, SMALL_SIZE_MAX};
+use crate::allocator::config::{BIN_HUGE, INTPTR_SIZE, SMALL_SIZE_MAX};
 use crate::allocator::page::Page;
-use crate::allocator::stats::BIN_HUGE;
 use crate::allocator::thread_heap::ThreadHeap;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
@@ -205,7 +204,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         assert_eq!(owner.ptr().page_queue_of(normal), normal_queue);
         assert_eq!(normal.queue(), normal_queue);
 
-        let huge_queue = owner.ptr().page_queue(Bin::new_unchecked(BIN_HUGE as u16));
+        let huge_queue = owner.ptr().page_queue(Bin::HUGE);
         let huge_block_size = crate::allocator::scalar::BlockSize::new_unchecked(
             LARGE_MAX_OBJ_SIZE + size_of::<usize>(),
         );
@@ -231,7 +230,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         assert_eq!(owner.ptr().page_queue_of(huge), huge_queue);
         assert_eq!(huge.queue(), huge_queue);
 
-        let full_queue = owner.ptr().page_queue(Bin::new_unchecked(BIN_FULL as u16));
+        let full_queue = owner.ptr().page_queue(Bin::FULL);
         let full_raw = full_page.as_mut_ptr();
         (*full_raw).theap = theap_raw;
         (*full_raw).reserved = 1;
@@ -270,16 +269,8 @@ fn const_bin_sizes_and_direct_cache_ranges_partition_small_bins() {
             .map(crate::allocator::scalar::BlockSize::get)
         );
     }
-    assert!(unsafe {
-        empty
-            .page_queue(Bin::new_unchecked(BIN_HUGE as u16))
-            .is_huge()
-    });
-    assert!(unsafe {
-        empty
-            .page_queue(Bin::new_unchecked(BIN_FULL as u16))
-            .is_full()
-    });
+    assert!(unsafe { empty.page_queue(Bin::HUGE).is_huge() });
+    assert!(unsafe { empty.page_queue(Bin::FULL).is_full() });
 
     let max_direct = SMALL_SIZE_MAX / core::mem::size_of::<usize>();
     let mut covered = [false; crate::allocator::config::PAGES_DIRECT];

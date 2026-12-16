@@ -3,9 +3,9 @@
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::allocator::heap::{HeapPtr, Subproc, SubprocPtr};
 #[cfg(rimalloc_os_process)]
-use crate::allocator::heap::{MainHeap, heap_destroy};
+use crate::allocator::heap::{self, MainHeap};
+use crate::allocator::heap::{HeapPtr, Subproc, SubprocPtr};
 use crate::allocator::options;
 #[cfg(rimalloc_os_process)]
 use crate::allocator::page_map;
@@ -32,7 +32,7 @@ pub(super) fn main_init() {
             main.set_heaps_head(super::HEAP_MAIN.as_ptr());
             main.heap_total_count_cell().store(1, Ordering::Relaxed);
             main.heap_count_cell().store(1, Ordering::Relaxed);
-            (*main.stats()).heaps.increase(1);
+            main.stats().heaps.increase(1);
         }
     });
 }
@@ -55,16 +55,16 @@ pub(super) unsafe fn unsafe_destroy_all() {
     let subproc = current_ptr();
     loop {
         let heaps_lock = unsafe { subproc.heaps_lock() }.lock();
-        let heap = unsafe { (*subproc.as_ptr()).heaps };
+        let heap = unsafe { subproc.heaps() };
         drop(heaps_lock);
-        let Some(heap_ptr) = HeapPtr::new(heap) else {
+        let Some(heap_ptr) = heap else {
             break;
         };
         if let Some(main) = unsafe { MainHeap::new(heap_ptr) } {
             unsafe { main.ptr().drain_theaps() };
             break;
         }
-        unsafe { heap_destroy(heap) };
+        unsafe { heap::destroy(heap_ptr.as_ptr()) };
     }
 
     unsafe {
@@ -106,7 +106,7 @@ pub(crate) fn heap_main_stats() -> &'static AtomicStats {
     let heap = heap_main();
     // SAFETY: `HEAP_MAIN` is a live `'static` `SyncCell` never accessed via
     // `&mut`, and `AtomicStats` is interior-mutable `Sync`.
-    unsafe { &*ptr::addr_of!((*heap.as_ptr()).stats) }
+    unsafe { heap.stats() }
 }
 
 impl HeapPtr {

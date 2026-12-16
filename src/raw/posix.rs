@@ -58,7 +58,7 @@ pub(super) unsafe fn memalign(alignment: usize, size: usize) -> *mut c_void {
 /// mimalloc-compatible free APIs.
 #[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 pub(super) unsafe fn valloc(size: usize) -> *mut c_void {
-    unsafe { memalign(crate::allocator::os::page_size_typed().get(), size) }
+    unsafe { memalign(crate::allocator::os::page_size(), size) }
 }
 
 /// # Safety
@@ -67,7 +67,7 @@ pub(super) unsafe fn valloc(size: usize) -> *mut c_void {
 /// mimalloc-compatible free APIs.
 #[cfg(rimalloc_export_libc_aliases)]
 pub(super) unsafe fn pvalloc(size: usize) -> *mut c_void {
-    let psize = crate::allocator::os::page_size_typed().get();
+    let psize = crate::allocator::os::page_size();
     alloc_debug_assert!(psize.is_power_of_two());
     let mask = psize - 1;
     let Some(asize) = size.checked_add(mask).map(|v| v & !mask) else {

@@ -10,27 +10,24 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
 use super::{
-    ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_SLICE_ALIGN, size_of_slices, slices_for_size,
+    ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_SLICE_ALIGN, Arena, ArenaPages, ArenaPtr,
+    size_of_slices, slices_for_size,
 };
-use crate::allocator::arena::SliceRange;
-use crate::allocator::arena::{Arena, ArenaPages, ArenaPtr};
 use crate::allocator::config::MAX_ARENAS;
 use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::{MemId, ReservedBytes};
-use crate::allocator::options::OptionId;
-use crate::allocator::options::warning_message;
+use crate::allocator::options::{OptionId, warning_message};
 use crate::allocator::os;
 use crate::allocator::page::Page;
 use crate::allocator::ptr::OsMemPtr;
-use crate::allocator::scalar::ArenaIndex;
-use crate::allocator::scalar::{NumaNode, OsPageSize, SliceCount};
+use crate::allocator::scalar::{ArenaIndex, NumaNode, OsPageSize, SliceCount};
 use crate::internal::bitmap::{
     BCHUNK_BITS, BCHUNK_SIZE, BITMAP_MAX_BIT_COUNT, BinnedBitmap, Bitmap,
 };
 use crate::internal::{align_up, alloc_debug_assert};
 
-pub(super) fn arena_pages_size(slice_count: SliceCount) -> (ReservedBytes, ReservedBytes) {
+fn arena_pages_size(slice_count: SliceCount) -> (ReservedBytes, ReservedBytes) {
     let slice_count = slice_count.get() as usize;
     let base_size = align_up(size_of::<ArenaPages>(), BCHUNK_SIZE);
     let bitmaps_count = 1 + ARENA_BIN_COUNT;
@@ -62,7 +59,7 @@ pub(super) fn arena_info_slices_needed(
 ///
 /// # Safety
 /// The OS memory configuration must be initialized.
-pub(crate) fn arena_max_slice_count() -> usize {
+pub(crate) fn max_slice_count() -> usize {
     let os_page_size = os::page_size_typed();
     let secure_guard_size = os::secure_guard_page_size();
     let mut slice_count = BITMAP_MAX_BIT_COUNT;
@@ -140,30 +137,34 @@ impl MetadataCursor {
         let bytes = count * size_of::<T>();
         self.advance(bytes).cast::<T>()
     }
+
+    /// Initialize an [`ArenaPages`] bitmap table from the current cursor position.
+    ///
+    /// # Safety
+    /// `dst` must point to live, exclusively writable [`ArenaPages`] storage, and the
+    /// remaining cursor region must hold `1 + ARENA_BIN_COUNT` zeroed, aligned bitmaps.
+    #[inline]
+    unsafe fn init_arena_pages(&mut self, dst: *mut ArenaPages, slice_count: SliceCount) {
+        unsafe {
+            (*dst).pages = self.alloc_bitmap(slice_count);
+            for slot in &mut (*dst).pages_abandoned {
+                *slot = self.alloc_bitmap(slice_count);
+            }
+        }
+    }
 }
 
 impl ArenaPtr {
-    /// Allocate and initialize one per-heap arena-page bitmap table.
+    /// Allocate and initialize one per-heap arena-page bitmap table for `self`.
     ///
     /// # Safety
-    /// `self` must remain live with initialized stable slice count. `range` must
-    /// start at zero and fit that arena. `alloc_size` and `bitmap_base` must be the
-    /// matching values produced by `arena_pages_size(range.count())`, large
-    /// enough for the main and every abandoned bitmap. The allocator's main heap
-    /// must be initialized; the caller owns publication or cleanup of the result.
-    pub(super) unsafe fn alloc_pages_table(
-        self,
-        range: SliceRange,
-        alloc_size: ReservedBytes,
-        bitmap_base: ReservedBytes,
-    ) -> Option<NonNull<ArenaPages>> {
-        alloc_debug_assert!(range.start_usize() == 0);
-        alloc_debug_assert!(
-            // SAFETY: the caller keeps the live arena's initialized slice count
-            // stable for validation against the typed range.
-            range.end_usize() <= unsafe { self.slice_count() }.get() as usize
-        );
-        let slice_count = range.count();
+    /// `self` must remain live with initialized stable slice count. The allocator's
+    /// main heap must be initialized; the caller owns publication or cleanup of the
+    /// returned table.
+    pub(super) unsafe fn alloc_pages_table(self) -> Option<NonNull<ArenaPages>> {
+        // SAFETY: the caller keeps the live arena's initialized slice count stable.
+        let slice_count = unsafe { self.slice_count() };
+        let (alloc_size, bitmap_base) = arena_pages_size(slice_count);
         // SAFETY: allocator initialization keeps the main heap live; the matching
         // layout size requests zeroed BCHUNK-aligned writable table storage.
         let arena_pages =
@@ -171,17 +172,12 @@ impl ArenaPtr {
                 .ptr
                 .cast::<ArenaPages>();
         let arena_pages_raw = arena_pages.as_ptr();
-        // SAFETY: the caller-proven layout places bitmap_base..alloc_size within the
+        // SAFETY: `arena_pages_size` places `bitmap_base..alloc_size` within the
         // returned BCHUNK-aligned zeroed allocation.
         let base = unsafe { arena_pages_raw.cast::<u8>().add(bitmap_base.get()) };
         alloc_debug_assert!((base as usize).is_multiple_of(BCHUNK_SIZE));
         let mut cursor = unsafe { MetadataCursor::new(base, alloc_size.get() - bitmap_base.get()) };
-        unsafe {
-            (*arena_pages_raw).pages = cursor.alloc_bitmap(slice_count);
-            for slot in &mut (*arena_pages_raw).pages_abandoned {
-                *slot = cursor.alloc_bitmap(slice_count);
-            }
-        }
+        unsafe { cursor.init_arena_pages(arena_pages_raw, slice_count) };
         Some(arena_pages)
     }
 }
@@ -196,7 +192,7 @@ impl SubprocPtr {
     pub(crate) unsafe fn destroy_all_arenas(self) {
         // SAFETY: exclusive teardown keeps the live subproc's initialized arena
         // count stable while the registry bound is copied.
-        let arena_count = unsafe { self.arena_count(core::sync::atomic::Ordering::Relaxed) };
+        let arena_count = unsafe { self.arena_count(Ordering::Relaxed) };
         for arena_idx in ArenaIndex::iter_up_to(arena_count) {
             // SAFETY: exclusive teardown keeps the table live; the typed index is
             // within the stable count and registry capacity.
@@ -207,7 +203,7 @@ impl SubprocPtr {
             // by the checked index and publishes its removal with release order.
             unsafe {
                 self.arena_slot(arena_idx)
-                    .store(ptr::null_mut(), core::sync::atomic::Ordering::Release);
+                    .store(ptr::null_mut(), Ordering::Release);
             }
             // SAFETY: the removed arena remains live with initialized stable
             // MemId while teardown decides whether it owns OS backing.
@@ -233,8 +229,8 @@ impl SubprocPtr {
             self.arena_count_cell().compare_exchange(
                 arena_count,
                 0,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
+                Ordering::AcqRel,
+                Ordering::Acquire,
             )
         };
     }
@@ -259,15 +255,10 @@ impl SubprocPtr {
                 arena_ptr.set_index(arena_idx);
                 if self
                     .arena_slot(arena_idx)
-                    .compare_exchange(
-                        ptr::null_mut(),
-                        arena,
-                        core::sync::atomic::Ordering::Release,
-                        core::sync::atomic::Ordering::Relaxed,
-                    )
+                    .compare_exchange(ptr::null_mut(), arena, Ordering::Release, Ordering::Relaxed)
                     .is_ok()
                 {
-                    (*arena_ptr.subproc().stats()).arena_count.increase(1);
+                    self.stats().arena_count.increase(1);
                     true
                 } else {
                     false
@@ -277,7 +268,7 @@ impl SubprocPtr {
 
         // SAFETY: the live subproc registry and atomic count remain initialized;
         // concurrent growth follows the same atomic protocol.
-        let mut count = unsafe { self.arena_count(core::sync::atomic::Ordering::Relaxed) };
+        let mut count = unsafe { self.arena_count(Ordering::Relaxed) };
         for arena_idx in ArenaIndex::iter_up_to(count) {
             // SAFETY: the checked index is within the acquired count snapshot and
             // the caller excludes registry destruction.
@@ -294,8 +285,8 @@ impl SubprocPtr {
                 self.arena_count_cell().compare_exchange(
                     count,
                     next_count,
-                    core::sync::atomic::Ordering::AcqRel,
-                    core::sync::atomic::Ordering::Acquire,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
                 )
             } {
                 Ok(_) => {
@@ -440,10 +431,7 @@ impl SubprocPtr {
             (*arena).slices_committed = cursor.alloc_bitmap(slice_count);
             (*arena).slices_dirty = cursor.alloc_bitmap(slice_count);
             (*arena).slices_purge = cursor.alloc_bitmap(slice_count);
-            (*arena).pages_main.pages = cursor.alloc_bitmap(slice_count);
-            for slot in &mut (*arena).pages_main.pages_abandoned {
-                *slot = cursor.alloc_bitmap(slice_count);
-            }
+            cursor.init_arena_pages(ptr::addr_of_mut!((*arena).pages_main), slice_count);
             (*arena).pages_meta = cursor.alloc_array::<Page>(slice_count_usize);
         }
 
@@ -469,7 +457,7 @@ impl SubprocPtr {
             // Reconcile metadata commit / guard-page decommit charges before caller
             // releases the backing with its original `memid.initially_committed()`.
             unsafe {
-                let stats = &*self.stats();
+                let stats = self.stats();
                 if committed_meta > 0 {
                     stats.committed.decrease(committed_meta);
                 }
@@ -502,7 +490,7 @@ mod tests {
                 )
                 .0
             };
-            let max = arena_max_slice_count();
+            let max = max_slice_count();
             assert!(max.is_multiple_of(BCHUNK_BITS));
             assert!(max <= BITMAP_MAX_BIT_COUNT);
             assert!(info_slices(max) < ARENA_BCHUNK_BITS);

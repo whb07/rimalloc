@@ -927,7 +927,7 @@ pub mod api {
         // tail too small to be an arena is left unused.
         mapped
             && aligned_arena_begin(arena_begin).is_some_and(|mut arena_begin| {
-                let max_arena = crate::allocator::arena::arena_max_slice_count()
+                let max_arena = crate::allocator::arena::max_slice_count()
                     * crate::allocator::arena::ARENA_SLICE_SIZE;
                 loop {
                     let len = (arena_end - arena_begin).min(max_arena);

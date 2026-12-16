@@ -91,32 +91,21 @@ fn format_amount(mut n: i64, scale: AmountScale) -> StackStr<32> {
             StackStr::new()
         }
     } else {
+        let units = if base == 1024 {
+            ["KiB", "MiB", "GiB"]
+        } else {
+            ["K ", "M ", "G "]
+        };
         let mut divider = base;
-        let mut magnitude = "K";
-        if pos >= divider * base {
+        let mut tier = 0usize;
+        while tier + 1 < units.len() && pos >= divider * base {
             divider *= base;
-            magnitude = "M";
-        }
-        if pos >= divider * base {
-            divider *= base;
-            magnitude = "G";
+            tier += 1;
         }
         let tens = n / (divider / 10);
         let whole = tens / 10;
         let frac1 = (tens % 10).abs();
-        let unitdesc = if base == 1024 {
-            match magnitude {
-                "K" => "KiB",
-                "M" => "MiB",
-                _ => "GiB",
-            }
-        } else {
-            match magnitude {
-                "K" => "K ",
-                "M" => "M ",
-                _ => "G ",
-            }
-        };
+        let unitdesc = units[tier];
         StackStr::format(format_args!("{whole}.{frac1} {unitdesc:<3}"))
     }
 }

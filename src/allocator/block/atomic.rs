@@ -280,7 +280,7 @@ impl AtomicThreadFree {
     /// uniquely owned chain instead of a raw `Block*`.
     #[inline]
     pub(crate) fn detach_head(&self) -> DetachedRemoteList {
-        let old = ThreadFreeWord::from_raw(self.0.load(Ordering::Relaxed));
+        let old = self.load_relaxed();
         alloc_debug_assert!(old.is_owned());
         if old.head().is_none() {
             return DetachedRemoteList(None);
@@ -311,7 +311,6 @@ impl AtomicThreadFree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::allocator::block::LocalFreeList;
     use crate::allocator::page::{Page, PagePtr};
     use core::{mem::MaybeUninit, ptr};
 
@@ -332,8 +331,8 @@ mod tests {
 
     #[test]
     fn thread_free_word_preserves_aligned_head_pointer() {
-        let mut block = crate::allocator::block::Block::default();
-        let head = unsafe { BlockPtr::new_unchecked(core::ptr::addr_of_mut!(block)) };
+        let mut block = Block::default();
+        let head = unsafe { BlockPtr::new_unchecked(ptr::addr_of_mut!(block)) };
 
         let word = ThreadFreeWord::from_parts(Some(head), ThreadFreeOwner::Owned);
         assert!(word.is_owned());
@@ -347,8 +346,8 @@ mod tests {
 
     #[test]
     fn thread_free_word_updates_owner_without_decoding_head() {
-        let mut block = crate::allocator::block::Block::default();
-        let head = unsafe { BlockPtr::new_unchecked(core::ptr::addr_of_mut!(block)) };
+        let mut block = Block::default();
+        let head = unsafe { BlockPtr::new_unchecked(ptr::addr_of_mut!(block)) };
         let word = ThreadFreeWord::from_parts(Some(head), ThreadFreeOwner::Owned);
 
         let unowned = word.with_owner(ThreadFreeOwner::Unowned);
@@ -365,24 +364,21 @@ mod tests {
             return;
         }
 
-        let mut page = core::mem::MaybeUninit::<crate::allocator::page::Page>::zeroed();
-        let page_ptr = unsafe { crate::allocator::page::PagePtr::new_unchecked(page.as_mut_ptr()) };
-        let first_target = crate::allocator::block::Block::default();
+        let mut page = MaybeUninit::<Page>::zeroed();
+        let page_ptr = unsafe { PagePtr::new_unchecked(page.as_mut_ptr()) };
+        let first_target = Block::default();
         let raw_next = ptr::addr_of!(first_target).cast_mut();
-        let mut block = crate::allocator::block::Block {
+        let mut block = Block {
             next: raw_next as usize,
         };
-        let block_ptr = unsafe { crate::allocator::block::BlockPtr::new_unchecked(&raw mut block) };
+        let block_ptr = unsafe { BlockPtr::new_unchecked(&raw mut block) };
 
-        let decoded = unsafe { crate::allocator::block::block_next(page_ptr, block_ptr) };
+        let decoded = unsafe { block_next(page_ptr, block_ptr) };
         assert_eq!(decoded, raw_next);
 
-        let second_target = crate::allocator::block::Block::default();
-        let replacement = unsafe {
-            crate::allocator::block::BlockPtr::new_unchecked(
-                ptr::addr_of!(second_target).cast_mut(),
-            )
-        };
+        let second_target = Block::default();
+        let replacement =
+            unsafe { BlockPtr::new_unchecked(ptr::addr_of!(second_target).cast_mut()) };
         unsafe { block_ptr.set_next(page_ptr, Some(replacement)) };
         assert_eq!(block.next, replacement.as_ptr() as usize);
     }
@@ -407,8 +403,8 @@ mod tests {
 
     #[test]
     fn atomic_thread_free_take_head_preserves_owner_bit() {
-        let mut block = crate::allocator::block::Block::default();
-        let head = unsafe { BlockPtr::new_unchecked(core::ptr::addr_of_mut!(block)) };
+        let mut block = Block::default();
+        let head = unsafe { BlockPtr::new_unchecked(ptr::addr_of_mut!(block)) };
         let word = ThreadFreeWord::from_parts(Some(head), ThreadFreeOwner::Owned);
         let field = AtomicThreadFree::new(word);
 
@@ -491,7 +487,7 @@ mod tests {
             let remote = page_ptr.thread_free_cell().detach_head();
             assert!(remote.head().is_none());
 
-            let local_before = LocalFreeList::from_raw((*raw_page).local_free);
+            let local_before = page_ptr.local_free();
             let owned = OwnedAbandonedPage::new_unchecked(page_ptr);
             use crate::allocator::page::PageFreeListOwner;
             owned

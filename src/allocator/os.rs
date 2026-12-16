@@ -116,15 +116,15 @@ pub(crate) fn has_virtual_reserve() -> bool {
 
 #[inline]
 pub(crate) fn page_size() -> usize {
-    mem_config().page_size
+    let size = mem_config().page_size;
+    alloc_debug_assert!(size > 0);
+    size
 }
 
 #[inline]
 pub(crate) fn page_size_typed() -> OsPageSize {
-    let size = page_size();
-    alloc_debug_assert!(size > 0);
-    // SAFETY: primitive initialization and the assertion establish nonzero size.
-    unsafe { OsPageSize::new_unchecked(size) }
+    // SAFETY: primitive initialization and `page_size()` establish nonzero size.
+    unsafe { OsPageSize::new_unchecked(page_size()) }
 }
 
 #[inline]
@@ -146,7 +146,7 @@ pub(crate) fn minimal_purge_size() -> usize {
 
 #[inline]
 pub(crate) fn guard_page_size() -> usize {
-    let gsize = page_size_typed().get();
+    let gsize = page_size();
     alloc_debug_assert!(gsize <= (ARENA_SLICE_SIZE / 4));
     gsize
 }
@@ -190,7 +190,7 @@ fn good_alloc_size_for_page_size(size: usize, os_page_size: usize) -> usize {
 
 #[inline]
 pub(crate) fn round_up_alloc_size(size: usize) -> usize {
-    good_alloc_size_for_page_size(size, page_size_typed().get())
+    good_alloc_size_for_page_size(size, page_size())
 }
 
 #[inline]
@@ -526,7 +526,7 @@ unsafe fn free_raw_range(
     // SAFETY: the caller keeps the primitive range, configuration, subprocess
     // registry, and accounting live for this ordered release/update epoch.
     unsafe {
-        alloc_debug_assert!(size.get().is_multiple_of(page_size_typed().get()));
+        alloc_debug_assert!(size.get().is_multiple_of(page_size()));
         if let Err(err) = pal::free(addr, size.get()) {
             warning_message(format_args!(
                 "unable to free OS memory (error: {err}, size: 0x{:x} bytes, address: {addr:p})\n",
@@ -534,7 +534,7 @@ unsafe fn free_raw_range(
             ));
         }
         let stats = match subproc {
-            Some(subproc) => &*subproc.stats(),
+            Some(subproc) => subproc.stats(),
             None => subproc_stats(),
         };
         if !commit_size.is_zero() {

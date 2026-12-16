@@ -129,8 +129,7 @@ impl LayoutRequest {
         // word-sized allocation before choosing a size class. Keep the original
         // requested size for API-visible accounting, but never build a zero
         // `PaddedSize`.
-        let eff_size = requested.effective_size();
-        let effective = unsafe { EffectiveSize::new_unchecked(eff_size) };
+        let effective = requested.effective();
         let padded = RequestedSize::new(effective.get())
             .checked_padded()
             .map_err(|_| LayoutError::SizeOverflow)?;
@@ -198,11 +197,10 @@ impl LayoutRequest {
             padded.get().checked_sub(PADDING_SIZE).is_some(),
             "padded allocation size must include padding"
         );
-        let requested_size = padded.get().wrapping_sub(PADDING_SIZE);
-        let effective_size = RequestedSize::new(requested_size).effective_size();
+        let requested = RequestedSize::new(padded.get().wrapping_sub(PADDING_SIZE));
         Self {
-            requested: RequestedSize::new(requested_size),
-            effective: unsafe { EffectiveSize::new_unchecked(effective_size) },
+            requested,
+            effective: requested.effective(),
             padded,
             alignment: None,
             zeroed,

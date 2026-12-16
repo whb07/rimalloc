@@ -8,7 +8,7 @@ use core::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use crate::allocator::config::{
-    BIN_COUNT, MAX_ARENAS, PADDING_SIZE, PAGE_MAP_MAX_COUNT, PAGE_MAP_SUB_COUNT,
+    BIN_COUNT, BIN_FULL, BIN_HUGE, MAX_ARENAS, PADDING_SIZE, PAGE_MAP_MAX_COUNT, PAGE_MAP_SUB_COUNT,
 };
 use crate::internal::alloc_debug_assert;
 
@@ -50,11 +50,11 @@ impl RequestedSize {
         self.0
     }
     #[inline(always)]
-    pub(crate) const fn effective_size(self) -> usize {
-        if self.0 == 0 {
-            Self::MIN_ZERO_SIZE
-        } else {
-            self.0
+    pub(crate) const fn effective(self) -> EffectiveSize {
+        const MIN_ZERO: NonZeroUsize = NonZeroUsize::new(RequestedSize::MIN_ZERO_SIZE).unwrap();
+        match NonZeroUsize::new(self.0) {
+            Some(nz) => EffectiveSize(nz),
+            None => EffectiveSize(MIN_ZERO),
         }
     }
     #[inline]
@@ -200,17 +200,9 @@ impl Alignment {
     /// Safely creates an `Alignment`, verifying it is a non-zero power of two.
     #[inline(always)]
     pub(crate) fn new(align: usize) -> Option<Self> {
-        if align.is_power_of_two() {
-            Some(unsafe { Self::new_unchecked(align) })
-        } else {
-            None
-        }
-    }
-    /// # Safety
-    /// `align` must be a non-zero power of two.
-    #[inline(always)]
-    pub(crate) const unsafe fn new_unchecked(align: usize) -> Self {
-        Self(unsafe { NonZeroUsize::new_unchecked(align) })
+        NonZeroUsize::new(align)
+            .filter(|nz| nz.is_power_of_two())
+            .map(Self)
     }
     #[inline(always)]
     pub(crate) const fn get(self) -> usize {
@@ -616,13 +608,6 @@ impl PageMapIndex {
         }
     }
 
-    /// # Safety
-    /// `index` must be less than `PAGE_MAP_MAX_COUNT`.
-    #[inline(always)]
-    pub(crate) const unsafe fn new_unchecked(index: usize) -> Self {
-        Self(index)
-    }
-
     #[inline(always)]
     pub(crate) const fn get(self) -> usize {
         self.0
@@ -663,6 +648,9 @@ impl PageMapSubIndex {
 pub(crate) struct Bin(u16);
 
 impl Bin {
+    pub(crate) const HUGE: Self = Self(BIN_HUGE as u16);
+    pub(crate) const FULL: Self = Self(BIN_FULL as u16);
+
     #[inline(always)]
     pub(crate) const fn new(index: u16) -> Option<Self> {
         if (index as usize) < BIN_COUNT {

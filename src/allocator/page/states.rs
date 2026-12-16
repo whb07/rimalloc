@@ -23,7 +23,16 @@ pub(crate) trait PageFreeListOwner {
     /// write access to both page-local list fields and `free_is_zero`.
     #[inline(always)]
     unsafe fn transfer_local_to_available(&self, local: LocalFreeList) {
-        unsafe { transfer_local_to_available(self.page(), local) };
+        let page = self.page();
+        // SAFETY: the caller proves exclusive access, that `local` is this page's
+        // current non-empty local list, and that the current available list is
+        // empty. Preserve the allocator publication order: publish free, clear
+        // local_free, then clear zero status.
+        unsafe {
+            page.set_free(local.into_available());
+            page.set_local_free(LocalFreeList::empty());
+            page.set_free_is_zero(false);
+        }
     }
 
     /// Publish an already-spliced recycled list as the page's available list.
@@ -34,7 +43,13 @@ pub(crate) trait PageFreeListOwner {
     /// and `free_is_zero`.
     #[inline(always)]
     unsafe fn publish_recycled_available(&self, available: AvailableFreeList) {
-        unsafe { publish_recycled_available(self.page(), available) };
+        let page = self.page();
+        // SAFETY: the caller proves exclusive access and that `available` is this
+        // page's new non-empty recycled list. Preserve free-before-flag ordering.
+        unsafe {
+            page.set_free(available);
+            page.set_free_is_zero(false);
+        }
     }
 
     /// Collect one detached remote free list into `local` for this page.
@@ -109,58 +124,13 @@ pub(crate) enum Full {}
 #[derive(Debug)]
 pub(crate) enum Abandoned {}
 
-#[repr(transparent)]
-#[derive(Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct ActivePage(PagePtr);
-
-#[repr(transparent)]
-#[derive(Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct FullPage(PagePtr);
-
-#[repr(transparent)]
-#[derive(Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct RetiredPage(PagePtr);
-
-#[repr(transparent)]
-#[derive(Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct AvailablePage(PagePtr);
-
-#[repr(transparent)]
-#[derive(Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct LocalPage(PagePtr);
-
-#[repr(transparent)]
-#[derive(Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct ForeignPage(PagePtr);
-
-#[repr(transparent)]
-#[derive(Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct AbandonedPageType(PagePtr);
-
-#[repr(transparent)]
-#[derive(Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct AbandonedMappedPageType(PagePtr);
-
-#[repr(transparent)]
-#[derive(Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct OwnedAbandonedPage(PagePtr);
-
-#[repr(transparent)]
-#[derive(Debug)]
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct DestroyedPage(PagePtr);
-
-macro_rules! impl_page_witness {
+macro_rules! define_page_witness {
     ($name:ident, $doc:expr) => {
+        #[repr(transparent)]
+        #[derive(Debug)]
+        #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
+        pub(crate) struct $name(PagePtr);
+
         impl $name {
             /// # Safety
             #[doc = $doc]
@@ -177,44 +147,43 @@ macro_rules! impl_page_witness {
     };
 }
 
-impl_page_witness!(
+define_page_witness!(
     ActivePage,
     "`page` must be live, initialized, exclusively thread-owned, and not currently full, retired, destroyed, or abandoned."
 );
-
-impl_page_witness!(
+define_page_witness!(
     FullPage,
     "`page` must be live, initialized, thread-owned, and currently present in its stable full queue."
 );
-impl_page_witness!(
+define_page_witness!(
     RetiredPage,
     "`page` must be initialized, thread-owned, and in the retired countdown state."
 );
-impl_page_witness!(
+define_page_witness!(
     AvailablePage,
     "`page` must be live, initialized, exclusively thread-owned, have a valid non-empty available list, and satisfy `used < capacity`."
 );
-impl_page_witness!(
+define_page_witness!(
     LocalPage,
     "`page` must be owned by the current thread heap for the operation being performed."
 );
-impl_page_witness!(
+define_page_witness!(
     ForeignPage,
     "`page` must be owned by another thread for the operation being performed."
 );
-impl_page_witness!(
-    AbandonedPageType,
+define_page_witness!(
+    AbandonedPage,
     "`page` must be live and initialized, marked abandoned, have a live aligned thread-free atomic governed by the remote-free protocol, and not be owned by a live thread heap."
 );
-impl_page_witness!(
-    AbandonedMappedPageType,
+define_page_witness!(
+    AbandonedMappedPage,
     "`page` must be marked abandoned-mapped and retain mapped abandoned state."
 );
-impl_page_witness!(
+define_page_witness!(
     OwnedAbandonedPage,
     "`page` must be an abandoned page whose thread-free ownership was claimed by the caller."
 );
-impl_page_witness!(
+define_page_witness!(
     DestroyedPage,
     "`page` must have completed the transition to destroyed/free-to-arena state."
 );
@@ -278,8 +247,7 @@ impl ActivePage {
     #[inline(always)]
     pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<Active>, ActivePage> {
         let page = self.page();
-        let used = unsafe { page.used().get() };
-        if used == 0 {
+        if unsafe { page.all_free() } {
             Ok(unsafe { AllFreePage::active_unchecked(self) })
         } else {
             Err(self)
@@ -311,8 +279,7 @@ impl FullPage {
     #[inline(always)]
     pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<Full>, FullPage> {
         let page = self.page();
-        let used = unsafe { page.used().get() };
-        if used == 0 {
+        if unsafe { page.all_free() } {
             Ok(unsafe { AllFreePage::full_unchecked(self) })
         } else {
             Err(self)
@@ -342,7 +309,7 @@ impl AllFreePage<Abandoned> {
     /// # Safety
     /// `page` must be an abandoned page whose blocks are all free.
     #[inline(always)]
-    pub(crate) unsafe fn from_abandoned_unchecked(page: AbandonedPageType) -> Self {
+    pub(crate) unsafe fn from_abandoned_unchecked(page: AbandonedPage) -> Self {
         Self {
             page: PageHandle {
                 ptr: page.page(),
@@ -472,7 +439,7 @@ impl LocalPage {
         let page = self.page();
         // SAFETY: the local owner proves the page metadata and its available
         // list are live for this exclusive page-local operation.
-        if !unsafe { page.free() }.is_empty() {
+        if unsafe { page.has_immediate_free() } {
             // SAFETY: the observed non-empty available list establishes the
             // available-page witness for the same locally owned page.
             return Ok(unsafe { AvailablePage::new_unchecked(page) });
@@ -485,7 +452,7 @@ impl LocalPage {
         }
         // SAFETY: the available list was observed empty and `local` is the
         // current non-empty local list loaded from this same owner.
-        unsafe { transfer_local_to_available(page, local) };
+        unsafe { self.transfer_local_to_available(local) };
         // SAFETY: the ordered transfer just published a non-empty available
         // list for this same locally owned page.
         Ok(unsafe { AvailablePage::new_unchecked(page) })
@@ -506,7 +473,7 @@ impl LocalPage {
         let free = unsafe { page.free() };
         let new_free = unsafe { free.push(&self, block) };
         let used = unsafe {
-            publish_recycled_available(page, new_free);
+            self.publish_recycled_available(new_free);
             let used = page.used().decrement();
             page.set_used(used);
             used
@@ -537,11 +504,11 @@ impl RetiredPage {
     }
 }
 
-impl AbandonedPageType {
+impl AbandonedPage {
     /// Atomically refine an abandoned-page witness into temporary ownership.
     /// The consumed abandoned witness carries the live atomic-field protocol.
     #[inline(always)]
-    pub(crate) fn try_claim_ownership(self) -> Result<OwnedAbandonedPage, AbandonedPageType> {
+    pub(crate) fn try_claim_ownership(self) -> Result<OwnedAbandonedPage, AbandonedPage> {
         let page = self.page();
         let atomic = unsafe { page.thread_free_cell() };
         // SAFETY: the consumed abandoned witness keeps this atomic field live
@@ -559,7 +526,7 @@ impl AbandonedPageType {
     }
 }
 
-impl AbandonedMappedPageType {
+impl AbandonedMappedPage {
     #[inline(always)]
     pub(crate) fn remote_free_page(self) -> ForeignPage {
         unsafe { ForeignPage::new_unchecked(self.page()) }
@@ -570,7 +537,7 @@ impl OwnedAbandonedPage {
     #[inline(always)]
     pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<Abandoned>, OwnedAbandonedPage> {
         let page = self.page();
-        if unsafe { page.used().get() == 0 } {
+        if unsafe { page.all_free() } {
             Ok(AllFreePage {
                 page: PageHandle {
                     ptr: page,
@@ -592,38 +559,6 @@ impl OwnedAbandonedPage {
         // SAFETY: the caller completed the pre-enqueue ownership/list transfer;
         // the page is exclusively active and ready for target-queue insertion.
         unsafe { ActivePage::new_unchecked(self.page()) }
-    }
-}
-
-#[inline(always)]
-/// # Safety
-/// `page` must remain live and exclusively locally owned. `local` must be its
-/// current non-empty local list, the available list must be empty, and the
-/// caller must exclusively own `free`, `local_free`, and `free_is_zero` for the
-/// ordered publication.
-unsafe fn transfer_local_to_available(page: PagePtr, local: LocalFreeList) {
-    // SAFETY: the caller proves exclusive access, that `local` is this page's
-    // current non-empty local list, and that the current available list is
-    // empty. Preserve the allocator publication order: publish free, clear
-    // local_free, then clear zero status.
-    unsafe {
-        page.set_free(local.into_available());
-        page.set_local_free(LocalFreeList::empty());
-        page.set_free_is_zero(false);
-    }
-}
-
-#[inline(always)]
-/// # Safety
-/// `page` must remain live under exclusive local or claimed-abandoned ownership.
-/// `available` must be its new non-empty recycled list, and the caller must
-/// exclusively own `free` and `free_is_zero` for the ordered publication.
-unsafe fn publish_recycled_available(page: PagePtr, available: AvailableFreeList) {
-    // SAFETY: the caller proves exclusive access and that `available` is this
-    // page's new non-empty recycled list. Preserve free-before-flag ordering.
-    unsafe {
-        page.set_free(available);
-        page.set_free_is_zero(false);
     }
 }
 
@@ -664,8 +599,8 @@ pub(crate) enum FreeRouteSnapshot {
     LocalSlow(LocalPage),
     ForeignPlain(ForeignPage),
     ForeignSlow(ForeignPage),
-    Abandoned(AbandonedPageType),
-    AbandonedMapped(AbandonedMappedPageType),
+    Abandoned(AbandonedPage),
+    AbandonedMapped(AbandonedMappedPage),
 }
 
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
@@ -726,11 +661,11 @@ impl PagePtr {
             remote_path => {
                 if tid.is_abandoned() {
                     // SAFETY: the thread-id word marks this page as abandoned.
-                    FreeRouteSnapshot::Abandoned(unsafe { AbandonedPageType::new_unchecked(self) })
+                    FreeRouteSnapshot::Abandoned(unsafe { AbandonedPage::new_unchecked(self) })
                 } else if tid.is_abandoned_mapped() {
                     // SAFETY: the thread-id word marks this page as abandoned-mapped.
                     FreeRouteSnapshot::AbandonedMapped(unsafe {
-                        AbandonedMappedPageType::new_unchecked(self)
+                        AbandonedMappedPage::new_unchecked(self)
                     })
                 } else if matches!(remote_path, FreePathKind::RemotePlain) {
                     // SAFETY: the owner bits classify this page as foreign to `current`.

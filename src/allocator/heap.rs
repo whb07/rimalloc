@@ -2,30 +2,29 @@
 
 use core::ffi::c_void;
 use core::mem::size_of;
-use core::ptr;
+use core::ops::ControlFlow;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use crate::allocator::arena::ArenaRingIter;
-use crate::allocator::arena::{Arena, ArenaPages, ArenaPtr};
+use crate::allocator::arena::{Arena, ArenaPages, ArenaPtr, ArenaRingIter};
 use crate::allocator::config::{BIN_COUNT, MAX_ARENAS};
 use crate::allocator::free::free;
-use crate::allocator::init::{default_theap_safe, heap_main, heap_main_stats, theap_cached_set};
-use crate::allocator::init::{main_theap_safe, thread_init, thread_is_initialized};
+use crate::allocator::init::{
+    default_theap_safe, heap_main, heap_main_stats, main_theap_safe, theap_cached_set, thread_init,
+    thread_is_initialized,
+};
 use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::os;
-use crate::allocator::page::{AbandonedPage, AllFreePage, OwnedAbandonedPage};
-use crate::allocator::page::{Page, PagePtr};
+use crate::allocator::page::{AbandonedPage, AllFreePage, OwnedAbandonedPage, Page, PagePtr};
 use crate::allocator::page_map;
 use crate::allocator::ptr::define_ptr_wrapper;
-use crate::allocator::scalar::UsedBlockCount;
 use crate::allocator::scalar::{
-    ArenaIndex, AtomicPurgeExpire, Bin, DiagnosticError, ThreadLocalKey,
+    ArenaIndex, AtomicPurgeExpire, Bin, DiagnosticError, ThreadLocalKey, UsedBlockCount,
 };
 use crate::allocator::stats::AtomicStats;
 use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr, create_theap};
 use crate::internal::atomic::AllocLock;
-use crate::internal::bitmap::Bitmap;
-use crate::internal::{DEBUG_MODE, alloc_debug_assert};
+use crate::internal::{DEBUG_MODE, GUARDED_MODE, alloc_debug_assert};
 
 /// Process-wide allocator state. `#[repr(C)]` keeps each lock adjacent to the
 /// list head it protects and prevents `#[repr(Rust)]` from packing all
@@ -64,7 +63,13 @@ pub struct HeapMeta {
     pub stats: AtomicStats,
 }
 
-define_ptr_wrapper!(SubprocPtr, Subproc, "Non-null raw subproc metadata", new);
+define_ptr_wrapper!(
+    SubprocPtr,
+    Subproc,
+    "Non-null raw subproc metadata",
+    new,
+    new_unchecked
+);
 
 impl SubprocPtr {
     /// # Safety
@@ -149,6 +154,15 @@ impl SubprocPtr {
     }
 
     /// # Safety
+    /// The subproc pointer must refer to initialized subproc metadata, and the
+    /// caller must hold `heaps_lock` or otherwise stabilize the list head.
+    #[cfg(rimalloc_os_process)]
+    #[inline(always)]
+    pub(crate) unsafe fn heaps(self) -> Option<HeapPtr> {
+        HeapPtr::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).heaps)) })
+    }
+
+    /// # Safety
     /// The subproc pointer must refer to writable subproc metadata.
     #[inline(always)]
     pub(crate) unsafe fn set_heaps_head(self, head: *mut HeapMeta) {
@@ -156,13 +170,13 @@ impl SubprocPtr {
     }
 
     /// # Safety
-    /// The subproc pointer must refer to subproc metadata whose stats field is valid.
+    /// The subproc pointer must refer to live initialized subproc metadata whose
+    /// stats field remains live for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn stats(self) -> *const AtomicStats {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the subprocess live and in bounds; projecting
-        // its initialized stats field creates only a raw pointer.
-        unsafe { ptr::addr_of!((*raw).stats) }
+    pub(crate) unsafe fn stats<'a>(self) -> &'a AtomicStats {
+        // SAFETY: projects directly to the interior-mutable `Sync` stats field
+        // without creating `&Subproc`.
+        unsafe { &(*self.as_ptr()).stats }
     }
 }
 
@@ -171,6 +185,7 @@ define_ptr_wrapper!(
     HeapMeta,
     "Non-null raw heap metadata",
     new,
+    new_unchecked,
     from_non_null,
     as_non_null
 );
@@ -224,13 +239,13 @@ impl HeapPtr {
     }
 
     /// # Safety
-    /// The heap pointer must refer to heap metadata whose stats field is valid.
+    /// The heap pointer must refer to live initialized heap metadata whose stats
+    /// field remains live for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn stats(self) -> *const AtomicStats {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the heap allocation live and in bounds;
-        // projecting its initialized stats field creates only a raw pointer.
-        unsafe { ptr::addr_of!((*raw).stats) }
+    pub(crate) unsafe fn stats<'a>(self) -> &'a AtomicStats {
+        // SAFETY: projects directly to the interior-mutable `Sync` stats field
+        // without creating `&HeapMeta`.
+        unsafe { &(*self.as_ptr()).stats }
     }
 
     /// # Safety
@@ -384,7 +399,7 @@ mod subproc_heaps {
                 }
 
                 self.heap_count_cell().fetch_add(1, Ordering::Relaxed);
-                (*self.stats()).heaps.increase(1);
+                self.stats().heaps.increase(1);
             }
         }
 
@@ -394,7 +409,7 @@ mod subproc_heaps {
         pub(super) unsafe fn remove_heap(self, heap: HeapPtr) {
             unsafe {
                 self.heap_count_cell().fetch_sub(1, Ordering::Relaxed);
-                (*self.stats()).heaps.decrease(1);
+                self.stats().heaps.decrease(1);
 
                 let _guard = self.heaps_lock().lock();
                 let head = ptr::addr_of_mut!((*self.as_ptr()).heaps);
@@ -511,21 +526,21 @@ mod os_abandoned {
 /// `page` must be a live page whose metadata and block area the caller
 /// exclusively owns.
 unsafe fn unguard_remaining_page_blocks(page_ptr: PagePtr) {
-    if !crate::internal::GUARDED_MODE {
+    if !GUARDED_MODE {
         return;
     }
-    let page = page_ptr.as_ptr();
     // SAFETY: the caller owns the live page; the range is the part of its block
     // area that was ever handed out, all of it mapped.
     unsafe {
-        if (*page).used == 0 || (*page).memid.is_pinned() || !page_ptr.has_interior_pointers() {
+        if page_ptr.all_free() || page_ptr.memid().is_pinned() || !page_ptr.has_interior_pointers()
+        {
             return;
         }
         let block_size = page_ptr.block_size().get();
-        if block_size <= os::page_size_typed().get() {
+        if block_size <= os::page_size() {
             return;
         }
-        let handed_out = block_size * usize::from((*page).capacity);
+        let handed_out = block_size * page_ptr.capacity().as_usize();
         os::unprotect(page_ptr.start().as_ptr(), handed_out);
     }
 }
@@ -625,13 +640,13 @@ impl OwnedHeap {
             // SAFETY: the destroy epoch keeps this registered arena and the heap's published table
             // for it live; the page bitmap is traversed synchronously.
             if let Some(arena_pages) = unsafe { heap_ptr.arena_pages(arena) } {
-                let pages = unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) };
+                let pages = unsafe { ArenaPages::pages_bitmap(arena_pages) };
                 let _ = pages.for_each_set(|slice_index| {
                     // SAFETY: bitmap traversal keeps the registered arena and page metadata live, and
                     // the index identifies an initialized page start of the heap in its exclusive
                     // destroy epoch.
                     unsafe { destroy_heap_page(arena.page_at_slice(slice_index)) };
-                    core::ops::ControlFlow::Continue(())
+                    ControlFlow::Continue(())
                 });
             }
         }
@@ -644,15 +659,12 @@ impl OwnedHeap {
 
         if DEBUG_MODE {
             for arena_idx in ArenaIndex::iter_up_to(MAX_ARENAS) {
-                let arena_pages = unsafe {
-                    heap_ptr
-                        .arena_pages_slot(arena_idx)
-                        .load(core::sync::atomic::Ordering::Acquire)
-                };
-                if !arena_pages.is_null() {
-                    alloc_debug_assert!(unsafe {
-                        Bitmap::from_raw((*arena_pages).pages).is_all_clear()
-                    });
+                if let Some(arena_pages) = NonNull::new(unsafe {
+                    heap_ptr.arena_pages_slot(arena_idx).load(Ordering::Acquire)
+                }) {
+                    alloc_debug_assert!(
+                        unsafe { ArenaPages::pages_bitmap(arena_pages) }.is_all_clear()
+                    );
                 }
             }
             alloc_debug_assert!(unsafe { heap_ptr.os_abandoned_is_empty() });
@@ -662,10 +674,7 @@ impl OwnedHeap {
                     continue;
                 };
                 alloc_debug_assert!(unsafe {
-                    heap_ptr
-                        .abandoned_count_cell(bin)
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                        == 0
+                    heap_ptr.abandoned_count_cell(bin).load(Ordering::Relaxed) == 0
                 });
             }
         }
@@ -711,7 +720,7 @@ impl OwnedHeap {
         // mutation began. The live main heap remains the destination for the
         // destructive source-stat merge.
         unsafe {
-            heap_main_stats().merge_atomic(&*heap.stats());
+            heap_main_stats().merge_atomic(heap.stats());
         }
 
         // SAFETY: the heap is now drained, merged, and unlinked. Its TLS key and
@@ -740,7 +749,7 @@ impl HeapPtr {
     /// exclusively owned by the calling thread (as guaranteed by Rust's `!Send`/
     /// `!Sync` `Heap`), and process teardown must not race this call. `target_page`
     /// is used solely as an address identity and is never dereferenced.
-    pub(crate) unsafe fn contains_page_local(self, target_page: PagePtr) -> bool {
+    unsafe fn contains_page_local(self, target_page: PagePtr) -> bool {
         let target_addr = target_page.as_ptr() as usize;
 
         // 1. Check all arena-backed pages registered to this heap via its per-arena
@@ -764,7 +773,7 @@ impl HeapPtr {
                 let slice_index = offset / size_of::<Page>();
                 if slice_index < slice_count
                     // SAFETY: `arena_pages.pages` covers `0..slice_count` and uses atomic loads.
-                    && unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }.is_set(slice_index)
+                    && unsafe { ArenaPages::pages_bitmap(arena_pages) }.is_set(slice_index)
                 {
                     return true;
                 }
@@ -784,7 +793,7 @@ impl HeapPtr {
                 // so every page on its queues is live and cannot be unmapped
                 // concurrently.
                 let queue = unsafe { theap.page_queue(Bin::new_unchecked(bin as u16)) };
-                if unsafe { queue.iter() }.any(|page| page == target_page) {
+                if unsafe { queue.contains(target_page) } {
                     return true;
                 }
             }
@@ -794,6 +803,20 @@ impl HeapPtr {
         // SAFETY: `self` is live and `os_abandoned_contains` holds the list lock
         // while comparing pointer identities without dereferencing `target_page`.
         unsafe { self.os_abandoned_contains(target_page) }
+    }
+
+    /// Checks whether `p` maps to a registered page slice currently owned by `self`.
+    ///
+    /// # Safety
+    /// `self` must remain live for this call, and any active thread heap for
+    /// `self` must be exclusively owned by the calling thread. `p` may be null or
+    /// arbitrary.
+    pub(crate) unsafe fn contains_ptr(self, p: *const c_void) -> bool {
+        let Some(target_page) = (unsafe { page_map::lookup_registered(p) }) else {
+            return false;
+        };
+        // SAFETY: `self` is live and `contains_page_local` never dereferences `target_page`.
+        unsafe { self.contains_page_local(target_page) }
     }
 
     /// # Safety
@@ -875,14 +898,13 @@ impl HeapPtr {
 /// The allocator runtime must be initialized or safe to initialize on this
 /// thread. The returned heap, when non-null, owns initialized metadata linked
 /// into its subprocess and must later be released through heap destruction.
-pub(crate) unsafe fn heap_create() -> *mut HeapMeta {
+pub(crate) unsafe fn create() -> *mut HeapMeta {
     thread_init();
     let heap_main_ptr = heap_main();
     // SAFETY: `heap_main` is the initialized allocation owner. The construction
     // contract keeps allocator callbacks and state valid; a nonnull result is
     // uniquely owned zeroed storage for one complete `HeapMeta`.
-    let Some(block) =
-        (unsafe { heap_main_ptr.alloc_with_usable(core::mem::size_of::<HeapMeta>(), true) })
+    let Some(block) = (unsafe { heap_main_ptr.alloc_with_usable(size_of::<HeapMeta>(), true) })
     else {
         return ptr::null_mut();
     };
@@ -936,7 +958,7 @@ pub(crate) unsafe fn heap_create() -> *mut HeapMeta {
 /// - No allocation, claim, local or remote free, or read/write of any block
 ///   from `heap` may overlap this call, and neither `heap` nor any block
 ///   allocated from it may be used again after this call returns.
-pub(crate) unsafe fn heap_destroy(heap: *mut HeapMeta) {
+pub(crate) unsafe fn destroy(heap: *mut HeapMeta) {
     let Some(heap) = HeapPtr::new(heap) else {
         return;
     };
@@ -955,23 +977,6 @@ pub(crate) unsafe fn heap_destroy(heap: *mut HeapMeta) {
         heap.destroy_pages();
         heap.free_meta();
     }
-}
-
-/// # Safety
-///
-/// `heap` must remain live for this call, and any active thread heap for
-/// `heap` must be exclusively owned by the calling thread. `p` may be null or
-/// arbitrary.
-pub(crate) unsafe fn heap_contains(heap: *const HeapMeta, p: *const c_void) -> bool {
-    let Some(target_page) = (unsafe { page_map::lookup_registered(p) }) else {
-        return false;
-    };
-    let Some(heap_ptr) = HeapPtr::new(heap.cast_mut()) else {
-        return false;
-    };
-    // SAFETY: `heap_ptr` is live and `HeapPtr::contains_page_local` never
-    // dereferences `target_page`.
-    unsafe { heap_ptr.contains_page_local(target_page) }
 }
 
 /// # Safety

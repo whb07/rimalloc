@@ -19,7 +19,7 @@ use crate::allocator::ptr::UserPtr;
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
 use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, alloc_debug_assert};
-use crate::pal::memcpy_fast;
+use crate::pal::{memcpy_fast, memset_fast};
 
 #[cfg(rimalloc_export_msvc_aliases)]
 use super::calloc_layout_or_report;
@@ -74,7 +74,7 @@ impl AllocatedBlock {
         // SAFETY: `preserved..usable` lies inside the new block.
         unsafe {
             let tail = self.as_ptr().add(preserved);
-            crate::pal::memset_fast(tail, 0, rest);
+            memset_fast(tail, 0, rest);
             tracking::mem_defined(tail, usable - preserved);
         }
     }
@@ -313,7 +313,7 @@ pub(crate) unsafe fn realloc_with_usable(
     zeroed: Zeroed,
     shrink: ShrinkPolicy,
 ) -> Option<ReallocOutcome> {
-    let layout = malloc_layout_or_report(newsize, zeroed == Zeroed::Yes)?;
+    let layout = malloc_layout_or_report(newsize, zeroed)?;
     unsafe { default_theap().realloc_layout(p, layout, shrink) }
 }
 
@@ -331,7 +331,7 @@ impl HeapPtr {
         zeroed: Zeroed,
         shrink: ShrinkPolicy,
     ) -> Option<ReallocOutcome> {
-        let layout = malloc_layout_or_report(newsize, zeroed == Zeroed::Yes)?;
+        let layout = malloc_layout_or_report(newsize, zeroed)?;
         let theap = unsafe { self.theap() }?;
         unsafe { theap.realloc_layout(p, layout, shrink) }
     }
@@ -344,6 +344,7 @@ impl HeapPtr {
 mod tests {
     use super::realloc;
     use crate::allocator::alloc::malloc;
+    use crate::allocator::free::free;
 
     #[test]
     fn realloc_grows_shrinks_and_preserves_contents() {
@@ -367,8 +368,8 @@ mod tests {
             );
             let fresh = realloc(core::ptr::null_mut(), 16);
             assert!(!fresh.is_null());
-            crate::allocator::free::free(fresh);
-            crate::allocator::free::free(shrunk.cast());
+            free(fresh);
+            free(shrunk.cast());
         }
     }
 

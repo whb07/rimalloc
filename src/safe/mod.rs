@@ -11,9 +11,9 @@ use core::ptr::{self, NonNull};
 use crate::allocator::alloc::{self, aligned};
 use crate::allocator::arena;
 use crate::allocator::free;
-use crate::allocator::heap;
-use crate::allocator::heap::HeapPtr;
+use crate::allocator::heap::{self, HeapPtr};
 use crate::allocator::init;
+use crate::allocator::layout::{AllocatedBlock, ReallocOutcome, ShrinkPolicy, Zeroed};
 use crate::allocator::options;
 use crate::allocator::stats;
 use crate::allocator::thread_heap;
@@ -45,10 +45,7 @@ unsafe fn dealloc_raw(ptr: *mut u8, layout: Layout) {
 }
 
 #[inline]
-unsafe fn finish_slice(
-    block: crate::allocator::layout::AllocatedBlock,
-    min_size: usize,
-) -> NonNull<[u8]> {
+unsafe fn finish_slice(block: AllocatedBlock, min_size: usize) -> NonNull<[u8]> {
     // SAFETY: `block.ptr` is a live allocation just returned by this allocator.
     let len = unsafe { block.resolve_usable() }.max(min_size);
     NonNull::slice_from_raw_parts(block.ptr, len)
@@ -96,12 +93,7 @@ fn allocate_in(
     // SAFETY: `layout.size() > 0`, `layout.align()` is a power of two, and any
     // `Some(h)` is a live heap owned by the calling thread.
     let block = unsafe {
-        alloc_routed::<Option<crate::allocator::layout::AllocatedBlock>>(
-            heap_ptr,
-            layout.size(),
-            layout.align(),
-            zero,
-        )
+        alloc_routed::<Option<AllocatedBlock>>(heap_ptr, layout.size(), layout.align(), zero)
     }
     .ok_or(AllocError)?;
     Ok(unsafe { finish_slice(block, layout.size()) })
@@ -130,10 +122,10 @@ pub(crate) unsafe fn realloc_in(
     ptr: *mut u8,
     new_size: usize,
     new_align: usize,
-    zeroed: crate::allocator::layout::Zeroed,
-    shrink: crate::allocator::layout::ShrinkPolicy,
+    zeroed: Zeroed,
+    shrink: ShrinkPolicy,
     ptr_aligned: bool,
-) -> Option<crate::allocator::layout::ReallocOutcome> {
+) -> Option<ReallocOutcome> {
     debug_assert!(!ptr_aligned || is_aligned_pow2(ptr, new_align));
     let natural = ptr_aligned && aligned::malloc_satisfies_alignment(new_size, new_align);
     // SAFETY: forwarded from the caller's contract.
@@ -189,19 +181,14 @@ unsafe fn resize_in(
         return Ok(NonNull::slice_from_raw_parts(dangling_for(new_layout), 0));
     }
     if old_layout == new_layout {
-        return Ok(unsafe {
-            finish_slice(
-                crate::allocator::layout::AllocatedBlock::new(ptr, 0),
-                new_layout.size(),
-            )
-        });
+        return Ok(unsafe { finish_slice(AllocatedBlock::new(ptr, 0), new_layout.size()) });
     }
     if new_layout.align() <= old_layout.align() || is_aligned_pow2(ptr.as_ptr(), new_layout.align())
     {
         let shrink = if new_layout.size() >= old_layout.size() {
-            crate::allocator::layout::ShrinkPolicy::KeepInPlace
+            ShrinkPolicy::KeepInPlace
         } else {
-            crate::allocator::layout::ShrinkPolicy::MayShrink
+            ShrinkPolicy::MayShrink
         };
         // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`,
         // and the branch condition proves `ptr` is aligned to `new_layout.align()`.
@@ -211,7 +198,7 @@ unsafe fn resize_in(
                 ptr.as_ptr(),
                 new_layout.size(),
                 new_layout.align(),
-                crate::allocator::layout::Zeroed::No,
+                Zeroed::No,
                 shrink,
                 true,
             )
@@ -244,8 +231,8 @@ unsafe fn grow_zeroed_in(
                 ptr.as_ptr(),
                 new_layout.size(),
                 new_layout.align(),
-                crate::allocator::layout::Zeroed::Yes,
-                crate::allocator::layout::ShrinkPolicy::KeepInPlace,
+                Zeroed::Yes,
+                ShrinkPolicy::KeepInPlace,
                 true,
             )
         }
@@ -256,8 +243,8 @@ unsafe fn grow_zeroed_in(
         // Stayed in place: zero newly exposed bytes up to usable capacity.
         // Moved to a newly zeroed block: only clear copied old slack beyond `old_layout.size()`.
         let zero_end = match outcome {
-            crate::allocator::layout::ReallocOutcome::InPlace { .. } => new_len,
-            crate::allocator::layout::ReallocOutcome::Moved { old_usable, .. } => {
+            ReallocOutcome::InPlace { .. } => new_len,
+            ReallocOutcome::Moved { old_usable, .. } => {
                 old_usable.min(new_layout.size()).min(new_len)
             }
         };
@@ -503,9 +490,9 @@ unsafe impl GlobalAlloc for Rimalloc {
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let shrink = if new_size >= layout.size() {
-            crate::allocator::layout::ShrinkPolicy::KeepInPlace
+            ShrinkPolicy::KeepInPlace
         } else {
-            crate::allocator::layout::ShrinkPolicy::MayShrink
+            ShrinkPolicy::MayShrink
         };
         // SAFETY: `GlobalAlloc::realloc` guarantees `ptr` is live with `layout`
         // and `new_size > 0`.
@@ -515,15 +502,12 @@ unsafe impl GlobalAlloc for Rimalloc {
                 ptr,
                 new_size,
                 layout.align(),
-                crate::allocator::layout::Zeroed::No,
+                Zeroed::No,
                 shrink,
                 true,
             )
         }
-        .map_or(
-            ptr::null_mut(),
-            crate::allocator::layout::ReallocOutcome::as_ptr,
-        )
+        .map_or(ptr::null_mut(), ReallocOutcome::as_ptr)
     }
 }
 
@@ -555,9 +539,9 @@ impl Heap {
     /// Creates a new isolated heap owned by the calling thread.
     #[inline]
     pub fn new() -> Result<Self, AllocError> {
-        // SAFETY: `heap_create` initializes allocator state as needed and
+        // SAFETY: `heap::create` initializes allocator state as needed and
         // returns either a valid thread-owned heap or null on OOM.
-        let raw = unsafe { heap::heap_create() };
+        let raw = unsafe { heap::create() };
         let ptr = HeapPtr::new(raw).ok_or(AllocError)?;
         Ok(Self {
             ptr,
@@ -653,9 +637,9 @@ impl Heap {
     pub fn owns(&self, ptr: *const u8) -> bool {
         // SAFETY: `self.ptr` is live, `Heap` is `!Send`/`!Sync` so any active
         // thread heap belongs exclusively to the calling thread, and
-        // `heap_contains` accepts arbitrary `ptr` without dereferencing
+        // `contains_ptr` accepts arbitrary `ptr` without dereferencing
         // foreign page metadata.
-        unsafe { heap::heap_contains(self.ptr.as_ptr().cast_const(), ptr.cast()) }
+        unsafe { self.ptr.contains_ptr(ptr.cast()) }
     }
 
     /// Collects unused memory belonging to this heap.
@@ -670,7 +654,7 @@ impl Drop for Heap {
     #[inline]
     fn drop(&mut self) {
         // SAFETY: `self.ptr` is owned exclusively by this `Heap` and destroyed once.
-        unsafe { heap::heap_destroy(self.ptr.as_ptr()) };
+        unsafe { heap::destroy(self.ptr.as_ptr()) };
     }
 }
 
@@ -776,7 +760,7 @@ impl Config {
     pub fn eager_commit() -> bool {
         // SAFETY: process initialization is idempotent and thread-safe.
         unsafe { init::process_init() };
-        arena::arena_eager_commit_enabled()
+        arena::eager_commit_enabled()
     }
 
     /// Forces eager commit on or off, replacing the platform default.

@@ -16,7 +16,8 @@ use crate::allocator::memid::MemId;
 use crate::allocator::options::{self, OptionId, warning_message};
 use crate::allocator::os;
 use crate::allocator::page::{
-    AtomicPageThreadId, Page, PageKeysSlot, PageQueue, PageQueueKind, bins::bin_block_size_const,
+    AtomicPageThreadId, Page, PageKeysSlot, PagePtr, PageQueue, PageQueueKind,
+    bins::bin_block_size_const,
 };
 use crate::allocator::page_map;
 use crate::allocator::scalar::{AtomicPurgeExpire, NumaNode, PageFullRetain};
@@ -92,7 +93,7 @@ static TLD_MAIN: SyncCell<Tld> = SyncCell::new(Tld {
     memid: MemId::static_mem(),
 });
 
-pub(crate) static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
+static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
     xthread_id: AtomicPageThreadId::new(0),
     free: ptr::null_mut(),
     used: 0,
@@ -113,8 +114,16 @@ pub(crate) static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
     memid: MemId::static_mem(),
 });
 
-pub(crate) const fn empty_page_ptr() -> *mut Page {
+const fn empty_page_ptr() -> *mut Page {
     PAGE_EMPTY.as_ptr()
+}
+
+/// Returns the stable address of the statically initialized empty-page sentinel.
+#[inline(always)]
+pub(crate) fn empty_page() -> PagePtr {
+    // SAFETY: `PAGE_EMPTY` has static storage, a stable nonnull address, and the
+    // initialized empty-page sentinel representation required by direct-cache slots.
+    unsafe { PagePtr::new_unchecked(PAGE_EMPTY.as_ptr()) }
 }
 
 pub(crate) const fn small_pages_empty() -> [*mut Page; PAGES_DIRECT] {
@@ -288,9 +297,9 @@ static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
 ///
 /// Must be called after `process_init_inner()` has initialized `theap_main`.
 unsafe fn reinit_main_random_if_weak() {
-    if MAIN_RANDOM_REINIT.is_done()
-        || !is_main_thread_fast()
-        || !unsafe { ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()).is_initialized() }
+    // SAFETY: `THEAP_MAIN` is a live `'static` `SyncCell`.
+    let theap = unsafe { ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()) };
+    if MAIN_RANDOM_REINIT.is_done() || !is_main_thread_fast() || !unsafe { theap.is_initialized() }
     {
         return;
     }
@@ -299,15 +308,17 @@ unsafe fn reinit_main_random_if_weak() {
         // `THEAP_MAIN` is initialized, so mutating `THEAP_MAIN.random` cannot
         // race with concurrent worker threads.
         unsafe {
-            if !(*THEAP_MAIN.as_ptr()).random.reinit_if_weak() {
+            if !(*theap.random_ptr()).reinit_if_weak() {
                 warning_message(format_args!("unable to use secure randomness\n"));
             }
         }
     });
 }
 
+/// # Safety
+/// Process-global initialization entry point (also invoked by the loader attach hook).
 #[inline(never)]
-pub(crate) unsafe fn auto_process_init() {
+pub(crate) unsafe fn process_init() {
     OS_PRELOADING.store(false, Ordering::Relaxed);
     unsafe { process_init_inner() };
     init_main_heap();
@@ -328,12 +339,6 @@ pub(crate) unsafe fn auto_process_init() {
             );
         }
     }
-}
-
-/// # Safety
-/// Public C ABI wrapper for process-global initialization.
-pub(crate) unsafe fn process_init() {
-    unsafe { auto_process_init() };
 }
 
 #[cfg(rimalloc_os_process)]
@@ -420,8 +425,8 @@ pub(crate) unsafe fn process_done() {
 mod tests {
     #[cfg(all(target_os = "linux", not(rimalloc_pal = "hooks")))]
     #[test]
-    fn auto_process_init_initializes_large_page_config() {
-        unsafe { super::auto_process_init() };
+    fn process_init_initializes_large_page_config() {
+        unsafe { super::process_init() };
         assert!(crate::allocator::os::can_use_large_page(1 << 30, 2 << 20));
     }
 
@@ -498,7 +503,7 @@ mod tests {
     /// random generator is seeded.
     #[test]
     fn main_theap_initialization_applies_options_and_random() {
-        unsafe { super::auto_process_init() };
+        unsafe { super::process_init() };
         // SAFETY: process initialization has completed; these reads observe settled fields.
         unsafe {
             let theap = super::THEAP_MAIN.as_ptr();

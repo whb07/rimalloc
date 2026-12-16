@@ -6,22 +6,20 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 #[cfg(feature = "guarded")]
 use crate::allocator::alloc::GuardedSampler;
-use crate::allocator::arena::meta;
-use crate::allocator::arena::{PurgeMode, VisitScope};
+use crate::allocator::arena::{PurgeMode, VisitScope, meta};
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, PAGES_DIRECT};
 use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc, SubprocPtr};
-use crate::allocator::init::empty_page_ptr;
-use crate::allocator::init::{default_theap, empty_theap, subproc_stats};
+use crate::allocator::init::{default_theap, empty_page, empty_theap, subproc_stats};
 use crate::allocator::memid::MemId;
-use crate::allocator::options::error_message;
-use crate::allocator::options::warning_message;
-use crate::allocator::page::{AvailablePage, Page, PagePtr, PageQueue, PageQueuePtr};
+use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::page::{
-    FullPageQueue, LocalPage, NormalPageQueue, ThreadId, direct_bin_from_padded,
+    AvailablePage, FullPageQueue, LocalPage, NormalPageQueue, Page, PagePtr, PageQueue,
+    PageQueuePtr, ThreadId, direct_bin_from_padded,
 };
 use crate::allocator::ptr::define_ptr_wrapper;
-use crate::allocator::scalar::{Bin, DiagnosticError, DirectBin, NumaNode, PageFullRetain};
-use crate::allocator::scalar::{EffectiveSize, PaddedSize};
+use crate::allocator::scalar::{
+    Bin, DiagnosticError, DirectBin, EffectiveSize, NumaNode, PaddedSize, PageFullRetain,
+};
 use crate::allocator::stats::{AtomicStatCounter, LocalStats};
 use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocLock;
@@ -67,7 +65,13 @@ pub struct ThreadHeap {
     pub stats: LocalStats,
 }
 
-define_ptr_wrapper!(TldPtr, Tld, "Non-null thread-local data", new);
+define_ptr_wrapper!(
+    TldPtr,
+    Tld,
+    "Non-null thread-local data",
+    new,
+    new_unchecked
+);
 
 impl TldPtr {
     /// # Safety
@@ -140,6 +144,7 @@ define_ptr_wrapper!(
     ThreadHeap,
     "Non-null raw thread heap metadata",
     new,
+    new_unchecked,
     from_non_null,
     as_non_null
 );
@@ -492,6 +497,7 @@ impl ThreadHeapLocal {
     }
 }
 
+#[cfg(test)]
 pub(crate) enum ThreadHeapState {
     Uninitialized,
     Initialized(ThreadHeapPtr),
@@ -502,6 +508,7 @@ pub(crate) enum ThreadHeapState {
 impl ThreadHeapPtr {
     /// # Safety
     /// `self` must point to thread-heap metadata allocated by this allocator.
+    #[cfg(test)]
     #[inline]
     pub(crate) unsafe fn state(self) -> ThreadHeapState {
         let Some(heap) = (unsafe { self.heap() }) else {
@@ -585,15 +592,12 @@ mod lists {
         }
     }
 
-    /// Links `theap` at the front of `tld.theaps` under `tld.theaps_lock` and, if
-    /// another thread heap was already present, splits its RNG state while still
-    /// holding the lock so a concurrent `heap_destroy` cannot free the previous
-    /// head before the split reads it.
-    ///
-    /// # Safety
-    /// `tld` must own initialized TLD metadata, and `theap` must be initialized
-    /// with clear TLD-list links.
     impl TldPtr {
+        /// Links `theap` at the front of `self.theaps` under `self.theaps_lock` and, if
+        /// another thread heap was already present, splits its RNG state while still
+        /// holding the lock so a concurrent `heap::destroy` cannot free the previous
+        /// head before the split reads it.
+        ///
         /// # Safety
         /// `self` must own initialized TLD metadata, and `theap` must be initialized
         /// with clear TLD-list links.
@@ -946,7 +950,7 @@ impl ThreadHeapPtr {
                 alloc_debug_assert!(false);
                 return;
             };
-            (*heap.stats()).merge_local(&mut *self.stats());
+            heap.stats().merge_local(&mut *self.stats());
         }
     }
 
@@ -978,6 +982,23 @@ impl ThreadHeapPtr {
             CollectMode::Normal
         };
         unsafe { self.collect_with_mode(collect) };
+    }
+
+    /// Seed this thread heap's PRNG directly from the platform entropy source
+    /// (or weak fallback when platform randomness is unavailable during init).
+    ///
+    /// # Safety
+    /// `self` must identify a live thread heap whose `random` field is
+    /// exclusively mutable.
+    pub(crate) unsafe fn init_random_fresh(self) {
+        let random = unsafe { &mut *self.random_ptr() };
+        if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
+            if !random.init() {
+                warning_message(format_args!("unable to use secure randomness\n"));
+            }
+        } else {
+            random.init_weak();
+        }
     }
 
     /// Initialize and publish newly allocated thread-heap metadata.
@@ -1032,15 +1053,10 @@ impl ThreadHeapPtr {
         // Subprocess/configuration state stay live while random, guarded state, and
         // stats are initialized in exact order.
         unsafe {
-            let random_dst = &mut *self.random_ptr();
             if let Some(random) = split_random {
-                *random_dst = random;
-            } else if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
-                if !random_dst.init() {
-                    warning_message(format_args!("unable to use secure randomness\n"));
-                }
+                *self.random_ptr() = random;
             } else {
-                random_dst.init_weak();
+                self.init_random_fresh();
             }
             // SAFETY: the initialized current-thread heap remains exclusively owned
             // during publication setup; guarded fields/random state are mutable,
@@ -1125,11 +1141,12 @@ impl ThreadHeapPtr {
     /// process `heap`'s arena and `os_abandoned_pages` lists immediately afterward.
     unsafe fn detach_pages_for_teardown(self, heap_ptr: HeapPtr) {
         let theap = self.as_ptr();
-        let empty_page = empty_page_ptr();
         unsafe {
-            for slot in &mut (*theap).pages_free_direct {
-                *slot = empty_page;
-            }
+            self.fill_direct_pages(
+                DirectBin::new_unchecked(0),
+                DirectBin::new_unchecked((PAGES_DIRECT - 1) as u16),
+                empty_page(),
+            );
             for pq in &mut (*theap).pages {
                 let pages = PageQueuePtr::new_unchecked(pq).iter();
                 pq.first = ptr::null_mut();
@@ -1166,13 +1183,11 @@ impl ThreadHeapPtr {
     /// of `self` may be accessed.
     #[inline(never)]
     unsafe fn free(self, caller_lock: DetachLockPolicy) -> bool {
-        // SAFETY: the caller keeps metadata live for state classification and owns
-        // the lifecycle epoch against concurrent detach or state mutation.
-        let theap_ptr = unsafe {
-            match self.state() {
-                ThreadHeapState::Initialized(theap) | ThreadHeapState::Main(theap) => theap,
-                ThreadHeapState::Uninitialized | ThreadHeapState::Deleted => return false,
-            }
+        // SAFETY: the caller holds one of the two teardown list locks and keeps
+        // metadata live; a null `heap` field indicates an uninitialized or
+        // already-detached thread heap.
+        let Some(initial_heap) = (unsafe { self.heap() }) else {
+            return false;
         };
 
         // Acquire the opposite list lock with try-acquire BEFORE claiming `theap->heap`
@@ -1183,12 +1198,10 @@ impl ThreadHeapPtr {
         {
             let (_heap_lock, tld_locked, _tld_lock) = match caller_lock {
                 DetachLockPolicy::TldLocked => {
-                    // SAFETY: caller holds `tld->theaps_lock`, keeping any non-null
-                    // owning heap live until unlinking completes.
-                    let Some(heap_ptr) = (unsafe { theap_ptr.heap() }) else {
-                        return false;
-                    };
-                    let Some(guard) = (unsafe { heap_ptr.thread_heaps_lock() }).try_lock() else {
+                    // SAFETY: caller holds `tld->theaps_lock`, keeping `initial_heap`
+                    // live until unlinking completes.
+                    let Some(guard) = (unsafe { initial_heap.thread_heaps_lock() }).try_lock()
+                    else {
                         return false;
                     };
                     (Some(guard), None, None)
@@ -1196,7 +1209,7 @@ impl ThreadHeapPtr {
                 DetachLockPolicy::HeapLocked => {
                     // SAFETY: caller holds `heap->theaps_lock`, keeping any non-null
                     // TLD live until unlinking completes.
-                    let Some(tld_ptr) = (unsafe { theap_ptr.tld() }) else {
+                    let Some(tld_ptr) = (unsafe { self.tld() }) else {
                         return false;
                     };
                     let Some(guard) = (unsafe { tld_ptr.thread_heaps_lock() }).try_lock() else {
@@ -1208,24 +1221,24 @@ impl ThreadHeapPtr {
 
             // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are held here,
             // excluding any concurrent `theaps_done` or `drain_theaps`.
-            if let Some(heap_ptr) = unsafe { theap_ptr.heap() }
-                && unsafe { theap_ptr.page_count() > 0 }
+            if let Some(heap_ptr) = unsafe { self.heap() }
+                && unsafe { self.page_count() > 0 }
             {
                 unsafe {
-                    theap_ptr.detach_pages_for_teardown(heap_ptr);
+                    self.detach_pages_for_teardown(heap_ptr);
                 }
             }
 
             // SAFETY: the heap pointer field is live atomic storage. The AcqRel
             // exchange is the unique detach claim; null reports a prior detach.
-            let Some(heap) = (unsafe { theap_ptr.swap_heap(None) }) else {
+            let Some(heap) = (unsafe { self.swap_heap(None) }) else {
                 return false;
             };
 
             // SAFETY: successful detach exclusively owns this source stats reset, and
             // the associated heap's atomic destination stats remain live for the merge.
             unsafe {
-                (*heap.stats()).merge_local(&mut *theap_ptr.stats());
+                heap.stats().merge_local(&mut *self.stats());
             }
 
             // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are now held.
@@ -1233,19 +1246,19 @@ impl ThreadHeapPtr {
             unsafe {
                 let tld = match tld_locked {
                     Some(tld) => tld,
-                    None => theap_ptr.tld().unwrap_unchecked(),
+                    None => self.tld().unwrap_unchecked(),
                 };
-                heap.remove_theap(theap_ptr);
-                tld.remove_theap(theap_ptr);
-                theap_ptr.set_tld(None);
+                heap.remove_theap(self);
+                tld.remove_theap(self);
+                self.set_tld(None);
             }
         }
 
         // SAFETY: all metadata reads and list mutations are complete. Consume the
         // final reference under the backing/MemId release contract; do not access
-        // `self` or `theap_ptr` after this call.
+        // `self` after this call.
         unsafe {
-            theap_ptr.decref();
+            self.decref();
         }
         true
     }
@@ -1284,7 +1297,7 @@ impl HeapPtr {
             drain_theaps_with_retry(
                 self.thread_heaps_lock(),
                 DetachLockPolicy::HeapLocked,
-                &(*self.stats()).heaps_delete_wait,
+                &self.stats().heaps_delete_wait,
                 || self.iter_theaps(),
                 || self.thread_heaps().is_none(),
             );
@@ -1360,7 +1373,7 @@ unsafe fn drain_theaps_with_retry<I: Iterator<Item = ThreadHeapPtr>>(
             let mut all_freed = true;
             for theap in iter_nodes() {
                 if policy == DetachLockPolicy::TldLocked {
-                    alloc_debug_assert!(unsafe { (*theap.as_ptr()).page_count == 0 });
+                    alloc_debug_assert!(unsafe { theap.page_count() == 0 });
                 }
                 if !unsafe { theap.free(policy) } {
                     all_freed = false;
@@ -1395,7 +1408,7 @@ impl TldPtr {
             let _guard = self.thread_heaps_lock().lock();
             for theap in self.iter_theaps() {
                 theap.collect_with_mode(CollectMode::Abandon);
-                alloc_debug_assert!((*theap.as_ptr()).page_count == 0);
+                alloc_debug_assert!(theap.page_count() == 0);
             }
         }
 
@@ -1404,7 +1417,7 @@ impl TldPtr {
             drain_theaps_with_retry(
                 self.thread_heaps_lock(),
                 DetachLockPolicy::TldLocked,
-                &(*subproc.stats()).heaps_delete_wait,
+                &subproc.stats().heaps_delete_wait,
                 || self.iter_theaps(),
                 || self.thread_heaps().is_none(),
             );
@@ -1414,9 +1427,14 @@ impl TldPtr {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::allocator::page::{Page, PageQueue};
     use core::mem::MaybeUninit;
+
+    use super::*;
+    use crate::allocator::init::page_queues_empty;
+    use crate::allocator::page::{
+        Page, PageFlags, PageOwnerId, PageQueue, PageThreadId, ThreadId, bin_from_block_size,
+    };
+    use crate::allocator::scalar::BlockSize;
 
     struct PageTraversalFixture {
         seen_pages: [*mut Page; 3],
@@ -1458,8 +1476,7 @@ mod tests {
                     return false;
                 };
                 let queue_count = queue.count();
-                let theap_raw = theap.as_ptr();
-                let page_count = (*theap_raw).page_count;
+                let page_count = theap.page_count();
                 if queue_count == 0 || page_count == 0 {
                     return false;
                 };
@@ -1468,7 +1485,7 @@ mod tests {
                 current.set_queue_next(None);
                 current.set_queue_prev(None);
                 queue.set_count(queue_count - 1);
-                (*theap_raw).page_count = page_count - 1;
+                theap.set_page_count(page_count - 1);
             }
 
             match fixture.stop_after {
@@ -1492,25 +1509,22 @@ mod tests {
         // successor, preserving that successor and the remaining topology.
         unsafe {
             let theap_raw = theap.as_mut_ptr();
-            (*theap_raw).pages = crate::allocator::init::page_queues_empty();
+            (*theap_raw).pages = page_queues_empty();
             (*theap_raw).page_count = 3;
             let theap = ThreadHeapPtr::new_unchecked(theap_raw);
-            let block_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
-            let normal_queue =
-                theap.page_queue(crate::allocator::page::bin_from_block_size(block_size));
-            let full_queue = theap.page_queue(Bin::new_unchecked(BIN_FULL as u16));
-            let thread_id = crate::allocator::page::ThreadId::new(0x1000)
-                .expect("fixture thread id must not overlap page flag bits");
-            let active_owner = crate::allocator::page::PageThreadId::from_parts(
-                crate::allocator::page::PageOwnerId::Thread(thread_id),
-                crate::allocator::page::PageFlags::new(0).expect("zero page flags"),
+            let block_size = BlockSize::new_unchecked(64);
+            let normal_queue = theap.page_queue(bin_from_block_size(block_size));
+            let full_queue = theap.page_queue(Bin::FULL);
+            let thread_id =
+                ThreadId::new(0x1000).expect("fixture thread id must not overlap page flag bits");
+            let active_owner = PageThreadId::from_parts(
+                PageOwnerId::Thread(thread_id),
+                PageFlags::new(0).expect("zero page flags"),
             )
             .raw();
-            let full_owner = crate::allocator::page::PageThreadId::from_parts(
-                crate::allocator::page::PageOwnerId::Thread(thread_id),
-                crate::allocator::page::PageFlags::IN_FULL_QUEUE,
-            )
-            .raw();
+            let full_owner =
+                PageThreadId::from_parts(PageOwnerId::Thread(thread_id), PageFlags::IN_FULL_QUEUE)
+                    .raw();
 
             let first_raw = first_page.as_mut_ptr();
             let second_raw = second_page.as_mut_ptr();

@@ -55,13 +55,6 @@ impl OptionId {
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
-
-    #[inline]
-    pub(crate) fn get_fast(self) -> i64 {
-        #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::option_read(self);
-        storage::option_get_fast(self)
-    }
 }
 
 #[inline(never)]

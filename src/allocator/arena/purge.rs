@@ -5,15 +5,13 @@
 
 use core::sync::atomic::Ordering;
 
-use super::SliceRange;
-use super::meta;
-use super::{ARENA_SLICE_SIZE, ArenaRingIter, size_of_slices, slices_for_size};
-use crate::allocator::arena::ArenaPtr;
+use super::{
+    ARENA_SLICE_SIZE, ArenaPtr, ArenaRingIter, SliceRange, meta, size_of_slices, slices_for_size,
+};
 use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::is_preloading;
 use crate::allocator::memid::MemId;
-use crate::allocator::options::OptionId;
-use crate::allocator::options::error_message;
+use crate::allocator::options::{OptionId, error_message};
 use crate::allocator::os;
 use crate::allocator::scalar::{DiagnosticError, PurgeDelay, PurgeExpire};
 use crate::allocator::thread_heap::TldPtr;
@@ -73,7 +71,7 @@ impl ArenaPtr {
 /// allocation returned by this allocator and not yet freed. The caller must own its free transition,
 /// and any arena, subprocess, metadata, or OS allocation named by `memid` must remain initialized
 /// and stable for the call.
-pub(crate) unsafe fn arenas_free_slices(p: *mut u8, size: usize, memid: MemId) {
+pub(crate) unsafe fn free_slices(p: *mut u8, size: usize, memid: MemId) {
     if p.is_null() || size == 0 {
         return;
     }
@@ -399,7 +397,6 @@ impl SubprocPtr {
                     );
                 }
             }
-            let arena_start = tseq % max_arena;
             let mut max_purge_count = if visit_all {
                 max_arena
             } else {
@@ -408,7 +405,7 @@ impl SubprocPtr {
             let mut all_visited = true;
             let mut any_purged = false;
             let mut any_still_pending = false;
-            for arena in unsafe { ArenaRingIter::for_subproc(self, max_arena, arena_start) } {
+            for arena in unsafe { ArenaRingIter::for_subproc(self, max_arena, tseq) } {
                 // SAFETY: the registry entry is live under the subprocess/guard contract; its
                 // purge bitmap, backing, and callback state remain stable for this visit.
                 match unsafe { arena.try_purge(now, mode) } {

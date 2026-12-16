@@ -427,12 +427,14 @@ fn set_option_locked(option: OptionId, value: i64, mark_peer_initialized: bool) 
     }
 }
 
-#[inline]
-pub(super) fn option_get_fast(option: OptionId) -> i64 {
-    option_value_load(option)
-}
-
 impl OptionId {
+    #[inline]
+    pub(crate) fn get_fast(self) -> i64 {
+        #[cfg(feature = "bench-diagnostics")]
+        crate::allocator::bench_diagnostics::option_read(self);
+        option_value_load(self)
+    }
+
     pub(crate) fn get(self) -> i64 {
         if option_init_load(self) == OptionInit::Uninit {
             // Parse environment variables outside the lock before publishing

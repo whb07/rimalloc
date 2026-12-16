@@ -167,8 +167,8 @@ impl OwnedAbandonedPage {
                 bench_diagnostics::page_free_collect_partly_detached();
                 let local = page_ptr.local_free();
                 let _ = self.collect_remote(remote_tail, local);
-                if !page_ptr.local_free().is_empty() && page_ptr.free().is_empty() {
-                    let local = page_ptr.local_free();
+                let local = page_ptr.local_free();
+                if !local.is_empty() && page_ptr.free().is_empty() {
                     self.transfer_local_to_available(local);
                 }
             }
@@ -183,8 +183,7 @@ impl OwnedAbandonedPage {
         // prove the final one-block list before the terminal full collection.
         unsafe {
             if page_ptr.used().get() == 1 {
-                let atomic_tf = page_ptr.thread_free_cell();
-                alloc_debug_assert!(atomic_tf.load_relaxed().head_raw() == head.as_ptr());
+                alloc_debug_assert!(page_ptr.thread_free_head() == Some(head));
                 alloc_debug_assert!(block_next(page_ptr, head).is_null());
                 #[cfg(feature = "bench-diagnostics")]
                 bench_diagnostics::page_free_collect_partly_final_collect();

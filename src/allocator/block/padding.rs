@@ -6,6 +6,7 @@ use super::{BlockPtr, PageKeys, ptr_encode_canary};
 use crate::allocator::config::BLOCK_PADDING_SIZE;
 use crate::allocator::page::PagePtr;
 use crate::allocator::scalar::UsableSize;
+use crate::internal::alloc_debug_assert;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,8 +47,11 @@ impl PaddingDelta {
     }
 
     #[inline(always)]
-    pub(crate) const fn new_unchecked(delta: u32) -> Self {
-        Self(delta)
+    pub(crate) fn for_usable_or_truncate(delta: usize, usable_size: UsableSize) -> Self {
+        Self::for_usable(delta, usable_size).unwrap_or_else(|| {
+            alloc_debug_assert!(false);
+            Self(delta as u32)
+        })
     }
 
     #[inline(always)]

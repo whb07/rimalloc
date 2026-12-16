@@ -11,7 +11,7 @@ use crate::internal::alloc_debug_assert;
 #[cfg(rimalloc_os_process)]
 use crate::pal::{self, ProcessInfo};
 
-pub(crate) use crate::allocator::config::BIN_HUGE;
+use crate::allocator::config::BIN_HUGE;
 
 /// Single source of truth for every scalar statistic field, tagged `count`
 /// (current/peak/total) or `counter` (monotonic total).
@@ -76,7 +76,7 @@ impl HeapPtr {
         };
         // SAFETY: both subprocess and heap remain live; `AtomicStats::merge_atomic` uses atomic ops.
         unsafe {
-            (*subproc.stats()).merge_atomic(&*self.stats());
+            subproc.stats().merge_atomic(self.stats());
         }
     }
 }
@@ -89,7 +89,7 @@ pub(crate) fn subproc_snapshot() -> LocalStats {
     let thread_initialized = unsafe { thread_is_initialized() };
     unsafe {
         visit_heaps(|heap| {
-            let heap_stats = &*heap.stats();
+            let heap_stats = heap.stats();
             if thread_initialized
                 && let Some(theap) = heap.theap_peek()
                 && let Some(theap_heap) = theap.heap()
@@ -193,7 +193,7 @@ pub(crate) fn summary() -> StatsSummary {
     unsafe {
         visit_heaps(|heap| {
             // SAFETY: the walk keeps `heap` live; its counters are read atomically.
-            summary.merge(StatsSummary::from_atomic(&*heap.stats()));
+            summary.merge(StatsSummary::from_atomic(heap.stats()));
             if thread_initialized
                 && let Some(theap) = heap.theap_peek()
                 && theap.is_initialized()

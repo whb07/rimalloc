@@ -1,11 +1,9 @@
-use super::*;
+use core::mem::MaybeUninit;
 
-use crate::allocator::heap::HeapMeta;
-use crate::allocator::heap::heap_create;
-use crate::allocator::heap::heap_destroy;
+use super::*;
+use crate::allocator::heap::{HeapMeta, create, destroy};
 use crate::allocator::init::heap_main;
 use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapState, Tld, TldPtr};
-use core::mem::MaybeUninit;
 
 fn with_heap_ptr(f: impl FnOnce(HeapPtr)) {
     let mut heap = MaybeUninit::<HeapMeta>::uninit();
@@ -46,14 +44,14 @@ fn main_heap_checked_constructor_accepts_only_main_heap() {
     let main = unsafe { MainHeap::new(main_ptr) }.expect("main heap should be accepted");
     assert_eq!(main.ptr(), main_ptr);
 
-    let owned_raw = unsafe { heap_create() };
+    let owned_raw = unsafe { create() };
     assert!(!owned_raw.is_null());
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     assert!(
         unsafe { MainHeap::new(owned_ptr) }.is_none(),
         "non-main heaps must not produce MainHeap witnesses"
     );
-    unsafe { heap_destroy(owned_raw) };
+    unsafe { destroy(owned_raw) };
 }
 
 #[test]
@@ -64,12 +62,12 @@ fn owned_heap_checked_constructor_rejects_main_heap() {
         "main heap must not produce an OwnedHeap witness"
     );
 
-    let owned_raw = unsafe { heap_create() };
+    let owned_raw = unsafe { create() };
     assert!(!owned_raw.is_null());
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     let owned = unsafe { OwnedHeap::new(owned_ptr) }.expect("non-main heap should be accepted");
     assert_eq!(owned.ptr().as_ptr(), owned_raw);
-    unsafe { heap_destroy(owned_raw) };
+    unsafe { destroy(owned_raw) };
 }
 
 #[test]
@@ -93,7 +91,7 @@ fn thread_heap_state_classifies_main_initialized_uninitialized_and_deleted() {
         }
     });
 
-    let owned_raw = unsafe { heap_create() };
+    let owned_raw = unsafe { create() };
     assert!(!owned_raw.is_null());
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     with_thread_heap_ptr(Some(owned_ptr), None, |theap| {
@@ -104,7 +102,7 @@ fn thread_heap_state_classifies_main_initialized_uninitialized_and_deleted() {
             _ => panic!("non-main initialized thread-heap should classify as initialized"),
         }
     });
-    unsafe { heap_destroy(owned_raw) };
+    unsafe { destroy(owned_raw) };
 
     let tld = unsafe { TldPtr::new_unchecked(core::ptr::NonNull::<Tld>::dangling().as_ptr()) };
     with_thread_heap_ptr(None, Some(tld), |theap| match unsafe { theap.state() } {
@@ -120,7 +118,7 @@ fn thread_heap_state_classifies_main_initialized_uninitialized_and_deleted() {
 
 #[test]
 fn thread_heap_converts_to_local_only_for_matching_thread() {
-    let owned_raw = unsafe { heap_create() };
+    let owned_raw = unsafe { create() };
     assert!(!owned_raw.is_null());
     let mut tld = MaybeUninit::<Tld>::zeroed();
     let tld_raw = tld.as_mut_ptr();
@@ -144,7 +142,7 @@ fn thread_heap_converts_to_local_only_for_matching_thread() {
             "different thread id should not produce ThreadHeapLocal"
         );
     });
-    unsafe { heap_destroy(owned_raw) };
+    unsafe { destroy(owned_raw) };
 }
 
 #[test]
@@ -169,8 +167,7 @@ mod regression_tests {
 
     use crate::allocator::alloc::{malloc, realloc_with_usable};
     use crate::allocator::free::{free, usable_size};
-    use crate::allocator::heap::{HeapMeta, HeapPtr};
-    use crate::allocator::heap::{heap_create, heap_destroy};
+    use crate::allocator::heap::{HeapMeta, HeapPtr, create, destroy};
     use crate::allocator::init::{process_init, thread_done, thread_init};
 
     #[test]
@@ -241,14 +238,14 @@ mod regression_tests {
                 }
 
                 unsafe {
-                    let heap = heap_create();
+                    let heap = create();
                     let heap_ptr = HeapPtr::new(heap).expect("heap_create succeeded");
                     let p = heap_ptr
                         .alloc_with_usable(100, false)
                         .expect("heap alloc should succeed")
                         .as_ptr();
                     p.write_bytes(1, 100);
-                    heap_destroy(heap);
+                    destroy(heap);
                 }
             }
             release(kept, 4096, 0x11);
@@ -261,7 +258,7 @@ mod regression_tests {
     fn concurrent_heap_destroy_and_thread_exit_no_deadlock() {
         unsafe { process_init() };
         for _ in 0..32 {
-            let heap = unsafe { heap_create() };
+            let heap = unsafe { create() };
             assert!(!heap.is_null());
             let heap_addr = heap as usize;
             let ready = Arc::new(Barrier::new(5));
@@ -282,7 +279,7 @@ mod regression_tests {
                 })
                 .collect();
             ready.wait();
-            unsafe { heap_destroy(heap) };
+            unsafe { destroy(heap) };
             for worker in workers {
                 worker.join().unwrap();
             }
@@ -294,7 +291,7 @@ mod regression_tests {
         unsafe { process_init() };
         // Measure on a private heap so parallel tests in the same binary cannot
         // perturb `pages_abandoned`.
-        let heap = unsafe { heap_create() };
+        let heap = unsafe { create() };
         assert!(!heap.is_null());
         let heap_addr = heap as usize;
         for round in 0..32usize {
@@ -324,7 +321,7 @@ mod regression_tests {
                 .iter()
                 .map(|c| c.load(core::sync::atomic::Ordering::Relaxed))
                 .sum();
-            heap_destroy(heap);
+            destroy(heap);
             (stats_abandoned, bin_abandoned_sum)
         };
         assert_eq!(

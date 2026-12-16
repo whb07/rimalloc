@@ -100,22 +100,6 @@ fn out_buf(msg: &[u8]) {
     }
 }
 
-/// Writes the delayed messages to the platform's diagnostic output, and marks
-/// all subsequent messages to go directly to stderr while still under lock so
-/// concurrent callers cannot drop messages during the transition.
-fn out_buf_flush() {
-    let mut delayed = DELAYED_OUTPUT.lock();
-    if delayed.flushed {
-        return;
-    }
-    let count = delayed.len.min(MAX_DELAY_OUTPUT);
-    delayed.flushed = true;
-    if count > 0 {
-        out_stderr(&delayed.buf[..count]);
-    }
-    OUT_TO_STDERR.store(true, Ordering::Release);
-}
-
 fn out_stderr(msg: &[u8]) {
     if !msg.is_empty() {
         pal::write_stderr(msg);
@@ -178,19 +162,14 @@ fn write_fmt(prefix: Option<&str>, args: fmt::Arguments<'_>) {
     write_parts(prefix, text.as_str());
 }
 
-/// Calls `f` with `prefix`, extended by the thread id when not on the main thread.
-fn with_thread_prefix(prefix: &str, f: impl FnOnce(&str)) {
+fn write_thread_prefixed(prefix: &str, args: fmt::Arguments<'_>) {
     if !is_main_thread() && prefix.len() <= 32 {
         let tprefix =
             StackStr::<64>::format(format_args!("{prefix}thread 0x{:x}: ", current_thread_id()));
-        f(tprefix.as_str());
+        write_fmt(Some(tprefix.as_str()), args);
         return;
     }
-    f(prefix);
-}
-
-fn write_thread_prefixed(prefix: &str, args: fmt::Arguments<'_>) {
-    with_thread_prefix(prefix, |prefix| write_fmt(Some(prefix), args));
+    write_fmt(Some(prefix), args);
 }
 
 #[inline(never)]
@@ -199,13 +178,6 @@ pub(crate) fn verbose_message(args: fmt::Arguments<'_>) {
         return;
     }
     write_fmt(Some("mimalloc: "), args);
-}
-
-fn show_error_message(args: fmt::Arguments<'_>) {
-    if !ERROR_THROTTLE.should_show() {
-        return;
-    }
-    write_thread_prefixed("mimalloc: error: ", args);
 }
 
 #[inline(never)]
@@ -218,11 +190,9 @@ pub(crate) fn warning_message(args: fmt::Arguments<'_>) {
 
 #[inline(never)]
 pub(crate) fn error_message(err: DiagnosticError, args: fmt::Arguments<'_>) {
-    show_error_message(args);
-    error_default(err);
-}
-
-fn error_default(err: DiagnosticError) {
+    if ERROR_THROTTLE.should_show() {
+        write_thread_prefixed("mimalloc: error: ", args);
+    }
     if err == DiagnosticError::Corruption && (DEBUG_MODE || cfg!(feature = "secure")) {
         pal::abort();
     }
@@ -293,9 +263,20 @@ pub(super) fn configure_error_limits(max_errors: i64, max_warnings: i64) {
     WARNING_THROTTLE.configure(max_warnings);
 }
 
+/// Writes delayed startup messages to stderr and switches subsequent messages
+/// directly to stderr under lock so concurrent callers cannot drop messages.
 pub(super) fn add_stderr_output() {
     if OUT_TO_STDERR.load(Ordering::Acquire) {
         return;
     }
-    out_buf_flush();
+    let mut delayed = DELAYED_OUTPUT.lock();
+    if delayed.flushed {
+        return;
+    }
+    let count = delayed.len.min(MAX_DELAY_OUTPUT);
+    delayed.flushed = true;
+    if count > 0 {
+        out_stderr(&delayed.buf[..count]);
+    }
+    OUT_TO_STDERR.store(true, Ordering::Release);
 }

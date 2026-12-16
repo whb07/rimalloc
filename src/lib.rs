@@ -336,7 +336,7 @@ pub mod __capi {
     /// Must not race with allocator teardown.
     #[inline]
     pub unsafe fn heap_new() -> *mut RawHeap {
-        unsafe { crate::allocator::heap::heap_create().cast::<RawHeap>() }
+        unsafe { crate::allocator::heap::create().cast::<RawHeap>() }
     }
 
     /// # Safety
@@ -344,7 +344,7 @@ pub mod __capi {
     /// concurrent operations on `heap`.
     #[inline]
     pub unsafe fn heap_destroy(heap: *mut RawHeap) {
-        unsafe { crate::allocator::heap::heap_destroy(heap.cast::<crate::allocator::heap::HeapMeta>()) }
+        unsafe { crate::allocator::heap::destroy(heap.cast::<crate::allocator::heap::HeapMeta>()) }
     }
 
     /// # Safety

@@ -8,6 +8,19 @@
 use core::ptr::NonNull;
 
 macro_rules! define_ptr_wrapper {
+    (@cap $name:ident, $raw_type:ty, new_unchecked) => {
+        impl $name {
+            /// # Safety
+            /// `ptr` must be non-null. This constructor does not establish
+            /// pointee validity, initialization, liveness, or ownership.
+            #[inline(always)]
+            pub(crate) unsafe fn new_unchecked(ptr: *mut $raw_type) -> Self {
+                // SAFETY: the caller proves `ptr` is non-null; constructing the
+                // wrapper neither dereferences it nor creates a reference.
+                Self(unsafe { core::ptr::NonNull::new_unchecked(ptr) })
+            }
+        }
+    };
     (@cap $name:ident, $raw_type:ty, new) => {
         impl $name {
             #[inline(always)]
@@ -43,16 +56,6 @@ macro_rules! define_ptr_wrapper {
             pub(crate) fn as_ptr(self) -> *mut $raw_type {
                 self.0.as_ptr()
             }
-
-            /// # Safety
-            /// `ptr` must be non-null. This constructor does not establish
-            /// pointee validity, initialization, liveness, or ownership.
-            #[inline(always)]
-            pub(crate) unsafe fn new_unchecked(ptr: *mut $raw_type) -> Self {
-                // SAFETY: the caller proves `ptr` is non-null; constructing the
-                // wrapper neither dereferences it nor creates a reference.
-                Self(unsafe { core::ptr::NonNull::new_unchecked(ptr) })
-            }
         }
 
         $(crate::allocator::ptr::define_ptr_wrapper!(@cap $name, $raw_type, $cap);)*
@@ -81,9 +84,16 @@ define_ptr_wrapper!(
     UserPtr,
     u8,
     "Non-null pointer returned to/from user",
+    new_unchecked,
     as_non_null
 );
-define_ptr_wrapper!(SliceStart, u8, "Aligned arena slice start", as_non_null);
+define_ptr_wrapper!(
+    SliceStart,
+    u8,
+    "Aligned arena slice start",
+    new_unchecked,
+    as_non_null
+);
 define_ptr_wrapper!(
     OsMemPtr,
     u8,

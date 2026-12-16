@@ -5,14 +5,15 @@ use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::allocator::arena::arenas_free_slices;
-use crate::allocator::arena::{ARENA_SLICE_ALIGN, ARENA_SLICE_SIZE, META_PAGE_SIZE};
+use crate::allocator::arena::{ARENA_SLICE_ALIGN, ARENA_SLICE_SIZE, META_PAGE_SIZE, free_slices};
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::{BlockIndex, MemId};
 use crate::allocator::options::OptionId;
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::ptr::{ptr_align_down, ptr_is_aligned};
-use crate::internal::bitmap::{BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap};
+use crate::internal::bitmap::{
+    BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap, BinnedBitmapRef,
+};
 use crate::internal::{SECURE_MODE, alloc_debug_assert};
 
 pub const META_BLOCK_SIZE: usize = 1 << (16 - BFIELD_BITS_SHIFT);
@@ -36,6 +37,13 @@ impl MetaPage {
     #[inline]
     fn list_changed_since(head: Option<NonNull<Self>>) -> bool {
         Self::list_head() != head
+    }
+
+    /// # Safety
+    /// `mpage` must point to a live meta page whose `blocks_free` bitmap stays valid for `'a`.
+    #[inline(always)]
+    unsafe fn blocks_free<'a>(mpage: NonNull<Self>) -> BinnedBitmapRef<'a> {
+        unsafe { BinnedBitmap::from_raw(ptr::addr_of!((*mpage.as_ptr()).blocks_free)) }
     }
 
     /// # Safety
@@ -138,7 +146,7 @@ impl MetaPage {
             let info_blocks = mpage_size.div_ceil(META_BLOCK_SIZE);
             let guard_blocks = os::secure_guard_page_size().div_ceil(META_BLOCK_SIZE);
             alloc_debug_assert!(info_blocks + 2 * guard_blocks < META_BLOCKS_PER_PAGE);
-            BinnedBitmap::from_raw(ptr::addr_of!((*mpage.as_ptr()).blocks_free)).init_set_range(
+            Self::blocks_free(mpage).init_set_range(
                 info_blocks + guard_blocks,
                 META_BLOCKS_PER_PAGE - info_blocks - 2 * guard_blocks,
             );
@@ -175,8 +183,7 @@ pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
         let meta_block_count = meta_block_count(block_count);
 
         let try_alloc_from_meta_page = |mpage: NonNull<MetaPage>| -> Option<OsAllocation> {
-            let block_idx = BinnedBitmap::from_raw(ptr::addr_of!((*mpage.as_ptr()).blocks_free))
-                .try_find_and_clear(0, block_count)?;
+            let block_idx = MetaPage::blocks_free(mpage).try_find_and_clear(0, block_count)?;
             let block_index = meta_block_index(block_idx);
             Some(OsAllocation {
                 ptr: MetaPage::block_start(mpage, block_index),
@@ -233,8 +240,7 @@ pub(crate) unsafe fn free(p: *mut u8, size: usize, memid: MemId) {
             alloc_debug_assert!(size.div_ceil(META_BLOCK_SIZE) == block_count);
             alloc_debug_assert!(MetaPage::of_ptr(p) == meta_page.as_ptr());
             alloc_debug_assert!(block_idx + block_count <= META_BLOCKS_PER_PAGE);
-            let blocks_free =
-                BinnedBitmap::from_raw(ptr::addr_of!((*meta_page.as_ptr()).blocks_free));
+            let blocks_free = MetaPage::blocks_free(meta_page);
             alloc_debug_assert!(blocks_free.all_clear(block_idx, block_count));
             crate::pal::memset_fast(
                 MetaPage::block_start(meta_page, block_index).as_ptr(),
@@ -243,7 +249,7 @@ pub(crate) unsafe fn free(p: *mut u8, size: usize, memid: MemId) {
             );
             blocks_free.set_range(block_idx, block_count);
         } else {
-            arenas_free_slices(p, size, memid);
+            free_slices(p, size, memid);
         }
     }
 }

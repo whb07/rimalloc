@@ -5,26 +5,26 @@
 //! published for those ownership checks.
 
 use core::ptr::{self, NonNull};
+use core::sync::atomic::Ordering;
 
-use super::metadata::arena_pages_size;
 use super::model::PageArenaMembership;
-use crate::allocator::arena::SliceRange;
 use crate::allocator::arena::{ArenaPages, ArenaPtr};
 #[cfg(debug_assertions)]
 use crate::allocator::config::PAGE_ALIGN;
 use crate::allocator::heap::HeapPtr;
 #[cfg(debug_assertions)]
 use crate::allocator::init::current_thread_id;
-use crate::allocator::page::PageFreeListOwner;
-use crate::allocator::page::bin_from_block_size;
-use crate::allocator::page::{AbandonedPage, OwnedAbandonedPage, PageAbandonOutcome, PageOwnerId};
+use crate::allocator::page::{
+    AbandonedPage, OwnedAbandonedPage, PageAbandonOutcome, PageFreeListOwner, PageOwnerId,
+    bin_from_block_size,
+};
 #[cfg(debug_assertions)]
 use crate::allocator::page_map;
 #[cfg(debug_assertions)]
 use crate::allocator::ptr::ptr_is_aligned;
 use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::internal::alloc_debug_assert;
-use crate::internal::bitmap::{Bitmap, ClaimDecision};
+use crate::internal::bitmap::ClaimDecision;
 
 /// Release a claimed abandoned page, first collecting any remote frees.
 ///
@@ -100,20 +100,20 @@ impl OwnedAbandonedPage {
 
 impl ArenaPtr {
     /// # Safety
-    /// `arena` must be aligned live initialized arena metadata with stable slice
+    /// `self` must be aligned live initialized arena metadata with stable slice
     /// count, page-metadata mode, and backing covering `slice_index`. That slice
     /// must start a live abandoned page with a valid atomic thread-free field.
     /// Concurrent page destruction or metadata relocation is excluded; competing
     /// claims may occur only through the atomic ownership protocol.
-    pub(super) unsafe fn try_claim_abandoned_at(slice_index: usize, arena: Self) -> ClaimDecision {
+    pub(super) unsafe fn try_claim_abandoned_at(self, slice_index: usize) -> ClaimDecision {
         alloc_debug_assert!(
             // SAFETY: the caller keeps the live arena's initialized slice count
             // stable for validation of the typed index.
-            slice_index < unsafe { arena.slice_count().get() as usize }
+            slice_index < unsafe { self.slice_count().get() as usize }
         );
         // SAFETY: every initialized arena owns a non-null `pages_meta` array with
         // one aligned `Page` entry per slice index; `slice_index` is in bounds.
-        let page_ptr = unsafe { arena.page_at_slice(slice_index) };
+        let page_ptr = unsafe { self.page_at_slice(slice_index) };
         // SAFETY: the caller guarantees this projected live page is initialized and
         // abandoned, with atomic ownership available for a competing claim.
         let abandoned = unsafe { AbandonedPage::new_unchecked(page_ptr) };
@@ -155,18 +155,8 @@ impl HeapPtr {
             // table; lock ownership excludes concurrent publication.
             Some(unsafe { arena.pages_main_ptr() })
         } else {
-            // SAFETY: the caller keeps the live arena's initialized nonzero
-            // slice count stable while constructing its complete table range.
-            let slice_count = unsafe { arena.slice_count() };
-            let Ok(range) = SliceRange::new(0, slice_count.get() as usize, slice_count) else {
-                alloc_debug_assert!(false);
-                return None;
-            };
-            let (alloc_size, bitmap_base) = arena_pages_size(slice_count);
-            // SAFETY: the complete typed range matches the stable arena
-            // slice count, and both layout values were derived from it;
-            // lock ownership grants exclusive allocation/publication.
-            unsafe { arena.alloc_pages_table(range, alloc_size, bitmap_base) }
+            // SAFETY: lock ownership grants exclusive allocation/publication.
+            unsafe { arena.alloc_pages_table() }
         };
         // SAFETY: this locked heap owns the initialized cell selected by
         // the matching registered index; release-store publishes null or
@@ -174,7 +164,7 @@ impl HeapPtr {
         unsafe {
             self.arena_pages_slot(arena_idx).store(
                 arena_pages.map_or(ptr::null_mut(), NonNull::as_ptr),
-                core::sync::atomic::Ordering::Release,
+                Ordering::Release,
             );
         }
         if self.is_main() {
@@ -244,7 +234,7 @@ impl OwnedAbandonedPage {
             };
             let range = membership.range();
             let slice_index = range.start_usize();
-            let arena_pages = membership.arena_pages().as_ptr();
+            let arena_pages = membership.arena_pages();
             #[cfg(debug_assertions)]
             // SAFETY: claimed ownership and validated membership keep this page's metadata and
             // arena free/committed/dirty bitmaps live and readable across `slice_index..+slice_count`.
@@ -267,8 +257,7 @@ impl OwnedAbandonedPage {
             // SAFETY: validated membership supplies the live per-bin bitmap and
             // in-range start bit; this transition owns its clear-to-set publication.
             let was_clear =
-                unsafe { Bitmap::from_raw((*arena_pages).pages_abandoned[bin.as_usize()]) }
-                    .set_bit(slice_index);
+                unsafe { ArenaPages::abandoned_bitmap(arena_pages, bin) }.set_bit(slice_index);
             let _ = was_clear;
             alloc_debug_assert!(was_clear);
             // SAFETY: heap and checked bin remain live; this atomic field is the
@@ -276,7 +265,7 @@ impl OwnedAbandonedPage {
             unsafe {
                 heap_ptr
                     .abandoned_count_cell(bin)
-                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    .fetch_add(1, Ordering::Relaxed);
             }
         } else if !is_arena {
             // SAFETY: `heap` owns this live detached non-arena page; tracking
@@ -343,7 +332,7 @@ impl OwnedAbandonedPage {
             };
             let range = membership.range();
             let slice_index = range.start_usize();
-            let arena_pages = membership.arena_pages().as_ptr();
+            let arena_pages = membership.arena_pages();
             #[cfg(debug_assertions)]
             // SAFETY: claimed ownership and validated membership keep the arena free and committed
             // bitmaps live and readable across `slice_index..+slice_count`.
@@ -358,8 +347,7 @@ impl OwnedAbandonedPage {
             }
             // SAFETY: validated membership selects the live per-bin abandoned
             // bitmap and in-range start bit, which this owned transition clears once.
-            unsafe { Bitmap::from_raw((*arena_pages).pages_abandoned[bin.as_usize()]) }
-                .clear_once_set(slice_index);
+            unsafe { ArenaPages::abandoned_bitmap(arena_pages, bin) }.clear_once_set(slice_index);
             // SAFETY: the claimed live page's aligned atomic owner field remains
             // stable; clearing mapped state preserves its abandoned ownership.
             unsafe { page_ptr.clear_abandoned_mapped() };
@@ -368,7 +356,7 @@ impl OwnedAbandonedPage {
             unsafe {
                 heap_ptr
                     .abandoned_count_cell(bin)
-                    .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                    .fetch_sub(1, Ordering::Relaxed);
             }
         } else if !is_arena {
             // SAFETY: `heap` owns this live claimed non-arena page; the helper
@@ -383,7 +371,7 @@ impl OwnedAbandonedPage {
         } else {
             // SAFETY: without a current local owner, the live heap's aligned shared
             // abandoned counter is updated only through the MT atomic helper.
-            unsafe { (*heap_ptr.stats()).pages_abandoned.decrease(1) };
+            unsafe { heap_ptr.stats().pages_abandoned.decrease(1) };
         }
     }
 }

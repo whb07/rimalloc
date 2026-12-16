@@ -280,9 +280,9 @@ impl SamePageBlocks {
 
     fn full_page() -> Self {
         unsafe {
-            let heap = crate::allocator::heap::heap_create();
+            let heap = crate::allocator::heap::create();
             let heap_ptr =
-                crate::allocator::heap::HeapPtr::new(heap).expect("heap_create succeeded");
+                crate::allocator::heap::HeapPtr::new(heap).expect("heap::create succeeded");
             #[cfg(feature = "guarded")]
             {
                 // Disable guarded sampling on this fixture's private thread heap so
@@ -344,7 +344,7 @@ impl Drop for SamePageBlocks {
                 crate::allocator::free::free(block.cast());
             }
             if !self.heap.is_null() {
-                crate::allocator::heap::heap_destroy(self.heap);
+                crate::allocator::heap::destroy(self.heap);
             }
         }
     }

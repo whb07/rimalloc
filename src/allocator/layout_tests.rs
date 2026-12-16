@@ -133,8 +133,8 @@ fn witness_wrappers_match_pointer_layout() {
     assert_layout!(states::AvailablePage, PagePtr);
     assert_layout!(states::LocalPage, PagePtr);
     assert_layout!(states::ForeignPage, PagePtr);
-    assert_layout!(states::AbandonedPageType, PagePtr);
-    assert_layout!(states::AbandonedMappedPageType, PagePtr);
+    assert_layout!(states::AbandonedPage, PagePtr);
+    assert_layout!(states::AbandonedMappedPage, PagePtr);
     assert_layout!(OwnedAbandonedPage, PagePtr);
     assert_layout!(DestroyedPage, PagePtr);
     assert_layout!(ThreadHeapLocal, ThreadHeapPtr);

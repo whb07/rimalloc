@@ -2,17 +2,15 @@
 
 use core::ptr;
 
-use crate::allocator::arena::ArenaPageAllocation;
-use crate::allocator::arena::{ARENA_SLICE_ALIGN, PurgeMode, VisitScope};
+use crate::allocator::arena::{ArenaPageAllocation, PurgeMode, VisitScope};
 #[cfg(feature = "bench-diagnostics")]
 use crate::allocator::bench_diagnostics;
 use crate::allocator::block::PageKeys;
 #[cfg(debug_assertions)]
 use crate::allocator::block::{ThreadFreeOwner, ThreadFreeWord};
-use crate::allocator::config::BIN_HUGE;
-use crate::allocator::config::KIB;
-use crate::allocator::config::{BIN_FULL, ENCODE_FREELIST, PADDING_ENABLED, STATS_ENABLED};
-use crate::allocator::heap::HeapPtr;
+use crate::allocator::config::{
+    BIN_FULL, ENCODE_FREELIST, KIB, PADDING_ENABLED, PAGE_ALIGN, STATS_ENABLED,
+};
 use crate::allocator::init::{default_theap, thread_init};
 use crate::allocator::layout::{AllocatedBlock, LayoutRequest, Zeroed};
 use crate::allocator::options::error_message;
@@ -20,8 +18,9 @@ use crate::allocator::os;
 use crate::allocator::page_map;
 use crate::allocator::policy::CompatPolicy;
 use crate::allocator::ptr::ptr_is_aligned;
-use crate::allocator::scalar::{Alignment, BlockSize, PaddedSize, RequestedSize};
-use crate::allocator::scalar::{Bin, DiagnosticError};
+use crate::allocator::scalar::{
+    Alignment, Bin, BlockSize, DiagnosticError, PaddedSize, RequestedSize,
+};
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
 use crate::allocator::tracking;
 use crate::internal::{SECURE_MODE, alloc_debug_assert};
@@ -49,10 +48,10 @@ pub(crate) use queues::{
     PageQueueKind, PageQueuePtr, QueuedPage,
 };
 pub(crate) use states::{
-    AbandonedDisposition, AbandonedPageType as AbandonedPage, Active, ActivePage, AllFreePage,
-    AvailablePage, DestroyedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage, LocalPage,
-    OwnedAbandonedPage, PageAbandonOutcome, PageForAbandon, PageFreeListOwner, PageHandle,
-    RemoteFreeTransition, Uninit,
+    AbandonedDisposition, AbandonedPage, Active, ActivePage, AllFreePage, AvailablePage,
+    DestroyedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage, LocalPage, OwnedAbandonedPage,
+    PageAbandonOutcome, PageForAbandon, PageFreeListOwner, PageHandle, RemoteFreeTransition,
+    Uninit,
 };
 #[cfg(test)]
 mod tests;
@@ -68,14 +67,10 @@ pub const DEFAULT_OS_PAGE_SIZE: usize = 4096;
 pub(crate) use crate::allocator::config::{
     LARGE_MAX_OBJ_SIZE, LARGE_PAGE_SIZE, MEDIUM_PAGE_SIZE, SMALL_PAGE_SIZE,
 };
-pub const MAX_SLICE_SHIFT: usize = 6;
-pub const MIN_SLICES: usize = 2;
 pub const PAGE_OSPAGE_BLOCK_ALIGN2: usize = 4 * KIB;
 pub const SMALL_MAX_OBJ_SIZE: usize = (SMALL_PAGE_SIZE - PAGE_OSPAGE_BLOCK_ALIGN2) / 6;
 pub const MEDIUM_MAX_OBJ_SIZE: usize = (MEDIUM_PAGE_SIZE - PAGE_OSPAGE_BLOCK_ALIGN2) / 6;
 pub const MAX_ALLOC_SIZE: usize = isize::MAX as usize;
-
-const PAGE_ALIGN: usize = ARENA_SLICE_ALIGN;
 
 impl FullPage {
     /// Move a full page back to its owning heap's normal block-size queue.
@@ -100,9 +95,9 @@ impl FullPage {
             // C asserts the theap cannot abandon; here a full page may also have been kept while
             // the process had one thread (`PROCESS_MULTI_THREADED`).
             let theap_ptr = page.theap();
-            let pqfull = theap_ptr.page_queue(Bin::new_unchecked(BIN_FULL as u16));
+            let pqfull = theap_ptr.page_queue(Bin::FULL);
             let target_bin = if page.is_huge() {
-                Bin::new_unchecked(BIN_HUGE as u16)
+                Bin::HUGE
             } else {
                 bin_from_block_size(page.block_size())
             };
@@ -136,7 +131,7 @@ impl ThreadHeapLocal {
             {
                 return;
             }
-            let full_queue = self.ptr().page_queue(Bin::new_unchecked(BIN_FULL as u16));
+            let full_queue = self.ptr().page_queue(Bin::FULL);
             while let Some(first) = full_queue.first() {
                 let full = FullPage::new_unchecked(first);
                 let _ = full.into_abandon_candidate().abandon(full_queue, true);
@@ -193,7 +188,7 @@ impl PagePtr {
             // capability through move/full-flag publication, then collect only through the
             // returned Full capability.
             unsafe {
-                let full_queue = theap_ptr.page_queue(Bin::new_unchecked(BIN_FULL as u16));
+                let full_queue = theap_ptr.page_queue(Bin::FULL);
                 let active = ActivePage::new_unchecked(self);
                 let normal_queue = NormalPageQueue::new_unchecked(pq);
                 let queued = QueuedPage::<NormalQueue>::new_unchecked(active, normal_queue);
@@ -413,69 +408,60 @@ impl ThreadHeapLocal {
         let mut min = BIN_FULL;
         let mut max = 0usize;
         for bin in retired_min..=retired_max {
-            let remains_retired = {
-                // SAFETY: the bounded bin belongs to the caller-owned live heap, whose initialized queue
-                // array remains stable while its exact queue is projected.
-                let queue_ptr = unsafe { theap_ptr.page_queue(Bin::new_unchecked(bin as u16)) };
-                // SAFETY: exclusive queue ownership keeps the initialized head link stable for this read.
-                let Some(page_ptr) = (unsafe { queue_ptr.first() }) else {
-                    continue;
-                };
-                // SAFETY: the selected live queue-front page and its initialized countdown remain stable
-                // under the caller's exclusive retired-page epoch.
-                if unsafe { page_ptr.retire_expire() }.is_none() {
-                    false
-                } else {
-                    // SAFETY: the live current-thread normal-queue front has the required nonzero
-                    // retirement countdown, and the caller excludes relink, conflicting mutation, and
-                    // teardown.
-                    let retired = unsafe { RetiredPage::new_unchecked(page_ptr) };
-                    // SAFETY: the caller keeps the retired page metadata live and stable while its
-                    // used-count predicate is snapshotted before any countdown or state transition.
-                    let all_free = unsafe { page_ptr.all_free() };
-                    if all_free {
-                        // SAFETY: the countdown was observed nonzero above and remains exclusively
-                        // mutable; preserve the original decrement-before-force-decision order.
-                        let expire = unsafe { page_ptr.decrement_retire_expire() };
-                        if expire.is_none() || force {
-                            // SAFETY: the caller owns this coherent reset-and-terminal-transition epoch.
-                            // A forced nonzero countdown is cleared before consuming RetiredPage into
-                            // Active; the all-free refinement then consumes the sole active capability
-                            // into terminal queue removal and release, with no subsequent access through
-                            // `page_ptr` or `retired`.
-                            unsafe {
-                                if expire.is_some() {
-                                    page_ptr.reset_retire_expire();
-                                }
-                                let active = retired.into_active_after_countdown_cleared();
-                                if let Ok(all_free) = active.try_mark_all_free() {
-                                    let queue = NormalPageQueue::new_unchecked(queue_ptr);
-                                    let _ = all_free.free_from_normal(queue);
-                                } else {
-                                    alloc_debug_assert!(false);
-                                }
-                            }
-                            false
-                        } else {
-                            true
-                        }
+            // SAFETY: the bounded bin belongs to the caller-owned live heap, whose initialized queue
+            // array remains stable while its exact queue is projected.
+            let queue_ptr = unsafe { theap_ptr.page_queue(Bin::new_unchecked(bin as u16)) };
+            // SAFETY: exclusive queue ownership keeps the initialized head link stable for this read.
+            let Some(page_ptr) = (unsafe { queue_ptr.first() }) else {
+                continue;
+            };
+            // SAFETY: the selected live queue-front page and its initialized countdown remain stable
+            // under the caller's exclusive retired-page epoch.
+            if unsafe { page_ptr.retire_expire() }.is_none() {
+                continue;
+            }
+            // SAFETY: the live current-thread normal-queue front has the required nonzero
+            // retirement countdown, and the caller excludes relink, conflicting mutation, and
+            // teardown.
+            let retired = unsafe { RetiredPage::new_unchecked(page_ptr) };
+            // SAFETY: the caller keeps the retired page metadata live and stable while its
+            // used-count predicate is snapshotted before any countdown or state transition.
+            if !unsafe { page_ptr.all_free() } {
+                // SAFETY: the caller exclusively owns the non-all-free retired page. Clear its
+                // countdown, then consume the retired witness into the matching active state
+                // without accessing the old capability afterward.
+                unsafe {
+                    page_ptr.reset_retire_expire();
+                    let _ = retired.into_active_after_countdown_cleared();
+                }
+                continue;
+            }
+            // SAFETY: the countdown was observed nonzero above and remains exclusively
+            // mutable; preserve the original decrement-before-force-decision order.
+            let expire = unsafe { page_ptr.decrement_retire_expire() };
+            if expire.is_none() || force {
+                // SAFETY: the caller owns this coherent reset-and-terminal-transition epoch.
+                // A forced nonzero countdown is cleared before consuming RetiredPage into
+                // Active; the all-free refinement then consumes the sole active capability
+                // into terminal queue removal and release, with no subsequent access through
+                // `page_ptr` or `retired`.
+                unsafe {
+                    if expire.is_some() {
+                        page_ptr.reset_retire_expire();
+                    }
+                    let active = retired.into_active_after_countdown_cleared();
+                    if let Ok(all_free) = active.try_mark_all_free() {
+                        let queue = NormalPageQueue::new_unchecked(queue_ptr);
+                        let _ = all_free.free_from_normal(queue);
                     } else {
-                        // SAFETY: the caller exclusively owns the non-all-free retired page. Clear its
-                        // countdown, then consume the retired witness into the matching active state
-                        // without accessing the old capability afterward.
-                        unsafe {
-                            page_ptr.reset_retire_expire();
-                            let _ = retired.into_active_after_countdown_cleared();
-                        }
-                        false
+                        alloc_debug_assert!(false);
                     }
                 }
-            };
-
-            if remains_retired {
-                min = min.min(bin);
-                max = max.max(bin);
+                continue;
             }
+
+            min = min.min(bin);
+            max = max.max(bin);
         }
 
         // SAFETY: the caller exclusively owns these live heap fields. All page epochs are complete, so
@@ -486,21 +472,21 @@ impl ThreadHeapLocal {
     }
 }
 
-/// Detach and abandon a current-thread page, or terminally release it when collection makes every
-/// block free.
-///
-/// # Safety
-/// `page_wrapper` must identify a live initialized current-thread page linked in `queue`, whose
-/// variant matches its active/full state. The caller must exclusively own local queue links, page
-/// lists and metadata, owner association, heap statistics, and the abandon transition. Page
-/// geometry, backing, keys, MemId, page-map/arena publication, the owning heap, and its nonnull TLD
-/// must remain live and stable. Protocol atomic remote-free publication is permitted, but competing
-/// claim, queue relink, non-protocol mutation, and page/heap/TLD/subprocess/arena teardown must not
-/// race this call. Stored release, purge, or commit callbacks and their arguments must remain valid
-/// for synchronous invocation, must not incompatibly reenter and mutate this page, queue, or heap,
-/// and must not unwind. The input capability is consumed; the result reports whether arena abandon
-/// publication retained the page or terminal release destroyed it.
 impl PageForAbandon {
+    /// Detach and abandon a current-thread page, or terminally release it when collection makes every
+    /// block free.
+    ///
+    /// # Safety
+    /// `self` must identify a live initialized current-thread page linked in `queue`, whose
+    /// variant matches its active/full state. The caller must exclusively own local queue links, page
+    /// lists and metadata, owner association, heap statistics, and the abandon transition. Page
+    /// geometry, backing, keys, MemId, page-map/arena publication, the owning heap, and its nonnull TLD
+    /// must remain live and stable. Protocol atomic remote-free publication is permitted, but competing
+    /// claim, queue relink, non-protocol mutation, and page/heap/TLD/subprocess/arena teardown must not
+    /// race this call. Stored release, purge, or commit callbacks and their arguments must remain valid
+    /// for synchronous invocation, must not incompatibly reenter and mutate this page, queue, or heap,
+    /// and must not unwind. The input capability is consumed; the result reports whether arena abandon
+    /// publication retained the page or terminal release destroyed it.
     pub(crate) unsafe fn abandon(
         self,
         queue: PageQueuePtr,
@@ -676,9 +662,7 @@ impl ThreadHeapLocal {
     ) -> Result<ActivePage, PageHandle<Uninit>> {
         // SAFETY: the caller keeps the live current-thread owner's initialized heap association stable
         // for this read, before any page metadata is published.
-        let page_heap = unsafe { self.ptr().heap() }
-            .filter(|&heap| !heap.is_main())
-            .map_or(ptr::null_mut(), HeapPtr::as_ptr);
+        let page_heap = unsafe { self.ptr().heap() }.filter(|&heap| !heap.is_main());
         let page_ptr = page_uninit.ptr();
         // SAFETY: `page_uninit` is the sole capability for this live detached page. Publish the selected
         // heap field before its thread-heap owner, preserving the initialization order exactly.
@@ -1186,7 +1170,7 @@ impl ThreadHeapLocal {
             // SAFETY: the caller keeps the live current-thread heap, OS configuration,
             // heap/arena registries, backing, stats, and callbacks valid through allocation.
             unsafe {
-                let pq = self.ptr().page_queue(Bin::new_unchecked(BIN_HUGE as u16));
+                let pq = self.ptr().page_queue(Bin::HUGE);
                 let Some(queue) = HugePageQueue::new(pq) else {
                     alloc_debug_assert!(false);
                     return None;

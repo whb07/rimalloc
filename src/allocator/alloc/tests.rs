@@ -210,8 +210,8 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
             .guarded
             .set_sample_rate(0);
 
-        let heap = crate::allocator::heap::heap_create();
-        let heap_ptr = HeapPtr::new(heap).expect("heap_create succeeded");
+        let heap = crate::allocator::heap::create();
+        let heap_ptr = HeapPtr::new(heap).expect("heap::create succeeded");
         // The first allocation creates the heap's thread heap.
         assert!(heap_ptr.alloc_with_usable(3000, false).is_some());
         let theap = heap_ptr.theap_peek().expect("heap has theap");
@@ -231,7 +231,7 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
             block_size = page.block_size().get();
             guarded.push(p as usize);
         }
-        crate::allocator::heap::heap_destroy(heap);
+        crate::allocator::heap::destroy(heap);
 
         // Same size class from the default heap, until every guarded block has been handed out
         // again: the arena reuses the released slices, though not always for the first page. The

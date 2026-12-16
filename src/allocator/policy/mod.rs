@@ -18,7 +18,7 @@ pub(crate) struct ThreadHeapPolicy {
 }
 
 impl ThreadHeapPolicy {
-    pub(super) const fn new(
+    const fn new(
         allow_page_reclaim: bool,
         allow_page_abandon: bool,
         page_full_retain: PageFullRetain,
@@ -51,7 +51,7 @@ impl ThreadHeapPolicy {
 pub(crate) struct PageExtendCount(NonZeroU16);
 
 impl PageExtendCount {
-    pub(super) const fn new(value: NonZeroU16) -> Self {
+    const fn new(value: NonZeroU16) -> Self {
         Self(value)
     }
 
@@ -66,7 +66,7 @@ impl PageExtendCount {
 pub(crate) struct GenericMaintenanceInterval(u64);
 
 impl GenericMaintenanceInterval {
-    pub(super) const fn new(value: u64) -> Self {
+    const fn new(value: u64) -> Self {
         Self(value)
     }
 
@@ -98,8 +98,8 @@ pub(crate) enum ReclaimContext {
 /// The exact tuning decisions used by the vendored mimalloc-compatible behavior.
 pub(crate) struct CompatPolicy;
 
-pub(super) const MAX_EXTEND_SIZE: usize = 4 * 1024;
-pub(super) const MIN_EXTEND: usize = if crate::internal::SECURE_MODE { 32 } else { 1 };
+const MAX_EXTEND_SIZE: usize = 4 * 1024;
+const MIN_EXTEND: usize = if crate::internal::SECURE_MODE { 32 } else { 1 };
 
 const fn clamp_i64(value: i64, min: i64, max: i64) -> i64 {
     if value < min {
@@ -122,7 +122,7 @@ impl CompatPolicy {
         Self::generic_collect_limit_from_raw(OptionId::GenericCollect.get())
     }
 
-    pub(super) const fn generic_collect_limit_from_raw(raw: i64) -> GenericMaintenanceInterval {
+    const fn generic_collect_limit_from_raw(raw: i64) -> GenericMaintenanceInterval {
         GenericMaintenanceInterval::new(clamp_i64(raw, 1, 1_000_000) as u64)
     }
 
@@ -130,17 +130,16 @@ impl CompatPolicy {
     pub(crate) fn thread_heap_policy() -> ThreadHeapPolicy {
         let reclaim_on_free = OptionId::PageReclaimOnFree.get();
         let full_retain = OptionId::PageFullRetain.get();
-        Self::thread_heap_policy_from_raw(reclaim_on_free, full_retain, full_retain)
+        Self::thread_heap_policy_from_raw(reclaim_on_free, full_retain)
     }
 
-    pub(super) const fn thread_heap_policy_from_raw(
+    const fn thread_heap_policy_from_raw(
         reclaim_on_free: i64,
-        allow_abandon: i64,
         full_retain: i64,
     ) -> ThreadHeapPolicy {
         ThreadHeapPolicy::new(
             reclaim_on_free >= 0,
-            allow_abandon >= 0,
+            full_retain >= 0,
             PageFullRetain::new(clamp_i64(full_retain, -1, 32)),
         )
     }
@@ -188,7 +187,7 @@ impl CompatPolicy {
         Self::page_candidate_limit_from_raw(OptionId::PageMaxCandidates.get_fast())
     }
 
-    pub(super) const fn page_candidate_limit_from_raw(raw: i64) -> usize {
+    const fn page_candidate_limit_from_raw(raw: i64) -> usize {
         if raw > 0 { raw as usize } else { 0 }
     }
 

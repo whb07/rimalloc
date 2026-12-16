@@ -10,7 +10,7 @@ use crate::allocator::arena::meta;
 use crate::allocator::heap::SubprocPtr;
 #[cfg(feature = "guarded")]
 use crate::allocator::options::OptionId;
-use crate::allocator::options::{error_message, warning_message};
+use crate::allocator::options::error_message;
 use crate::allocator::os;
 use crate::allocator::page::PROCESS_MULTI_THREADED;
 use crate::allocator::policy::CompatPolicy;
@@ -64,7 +64,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
     let tld_ptr = unsafe { default_theap.ptr().tld_local() };
     heap_main_stats().threads.decrease(1);
 
-    if unsafe { (*tld_ptr.as_ptr()).thread_id } != current.get() {
+    if unsafe { tld_ptr.thread_id() } != current.get() {
         return;
     }
 
@@ -171,14 +171,7 @@ pub(super) fn theap_main_init() {
     // SAFETY: called strictly once inside `HEAP_MAIN_INIT` before publication.
     unsafe {
         let theap_ptr = ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr());
-        let random = &mut *theap_ptr.random_ptr();
-        if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
-            if !random.init() {
-                warning_message(format_args!("unable to use secure randomness\n"));
-            }
-        } else {
-            random.init_weak();
-        }
+        theap_ptr.init_random_fresh();
         theap_ptr.init_options();
         theap_ptr.init_guarded();
     }

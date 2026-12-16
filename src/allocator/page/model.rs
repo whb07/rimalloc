@@ -103,24 +103,6 @@ pub struct Page {
     pub memid: MemId,
 }
 
-impl Page {
-    /// # Safety
-    /// `this` must point to live storage with an initialized `xthread_id` field for `'a`.
-    #[inline(always)]
-    pub(super) unsafe fn thread_id_cell<'a>(this: *const Self) -> &'a AtomicPageThreadId {
-        // SAFETY: projects directly to `xthread_id` without creating `&Page`.
-        unsafe { &(*this).xthread_id }
-    }
-
-    /// # Safety
-    /// `this` must point to live storage with an initialized `xthread_free` field for `'a`.
-    #[inline(always)]
-    pub(super) unsafe fn thread_free_cell<'a>(this: *const Self) -> &'a AtomicThreadFree {
-        // SAFETY: projects directly to `xthread_free` without creating `&Page`.
-        unsafe { &(*this).xthread_free }
-    }
-}
-
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct PageFlags(usize);
@@ -338,6 +320,7 @@ define_ptr_wrapper!(
     Page,
     "Non-null, aligned raw page metadata",
     new,
+    new_unchecked,
     from_non_null,
     as_non_null
 );
@@ -553,7 +536,7 @@ impl PagePtr {
     #[inline(always)]
     pub(crate) unsafe fn thread_id_cell<'a>(self) -> &'a AtomicPageThreadId {
         // SAFETY: projects directly to the owner word without creating `&Page`.
-        unsafe { Page::thread_id_cell(self.as_ptr()) }
+        unsafe { &(*self.as_ptr()).xthread_id }
     }
 
     /// # Safety
@@ -562,7 +545,7 @@ impl PagePtr {
     #[inline(always)]
     pub(crate) unsafe fn thread_free_cell<'a>(self) -> &'a AtomicThreadFree {
         // SAFETY: projects directly to the remote-free word without creating `&Page`.
-        unsafe { Page::thread_free_cell(self.as_ptr()) }
+        unsafe { &(*self.as_ptr()).xthread_free }
     }
 
     /// # Safety
@@ -651,6 +634,16 @@ impl PagePtr {
         }
     }
 
+    /// Returns the explicit owning heap stored on this page, or `None` when the
+    /// page uses the implicit process main heap.
+    ///
+    /// # Safety
+    /// The page pointer must refer to live page metadata owned by this allocator.
+    #[inline(always)]
+    pub(crate) unsafe fn explicit_heap(self) -> Option<HeapPtr> {
+        HeapPtr::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).heap)) })
+    }
+
     /// Returns the owning heap of this page (falling back to the process main
     /// heap when `(*page).heap` is null).
     ///
@@ -658,9 +651,7 @@ impl PagePtr {
     /// The page pointer must refer to live page metadata owned by this allocator.
     #[inline]
     pub(crate) unsafe fn heap(self) -> HeapPtr {
-        unsafe {
-            HeapPtr::new(ptr::read(ptr::addr_of!((*self.as_ptr()).heap))).unwrap_or_else(heap_main)
-        }
+        unsafe { self.explicit_heap() }.unwrap_or_else(heap_main)
     }
 
     /// # Safety
@@ -758,8 +749,8 @@ impl PagePtr {
     /// # Safety
     /// The page pointer must refer to live initialized page metadata.
     #[inline(always)]
-    pub(crate) unsafe fn thread_free_head(self) -> *mut Block {
-        unsafe { self.thread_free_cell().load_relaxed().head_raw() }
+    pub(crate) unsafe fn thread_free_head(self) -> Option<BlockPtr> {
+        unsafe { self.thread_free_cell().load_relaxed().head() }
     }
 
     /// # Safety
@@ -839,7 +830,7 @@ impl PagePtr {
             if self.block_size().get() > LARGE_MAX_OBJ_SIZE {
                 return true;
             }
-            match (*self.as_ptr()).memid {
+            match self.memid() {
                 MemId::Os { base, .. } => {
                     base.is_some_and(|base| base.as_ptr() < self.as_ptr().cast::<u8>())
                 }
@@ -893,8 +884,9 @@ impl PagePtr {
     /// # Safety
     /// The page pointer must refer to live writable page metadata.
     #[inline(always)]
-    pub(crate) unsafe fn set_heap(self, heap: *mut HeapMeta) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).heap), heap) };
+    pub(crate) unsafe fn set_heap(self, heap: Option<HeapPtr>) {
+        let raw = heap.map_or(ptr::null_mut(), HeapPtr::as_ptr);
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).heap), raw) };
     }
 
     /// # Safety
@@ -915,9 +907,8 @@ impl PagePtr {
     /// The page pointer must refer to live non-abandoned page metadata.
     #[inline(always)]
     pub(crate) unsafe fn theap(self) -> ThreadHeapPtr {
-        let raw = self.as_ptr();
         alloc_debug_assert!(!unsafe { self.is_abandoned() });
-        let theap = unsafe { (*raw).theap };
+        let theap = unsafe { self.theap_raw() };
         alloc_debug_assert!(!theap.is_null());
         unsafe { ThreadHeapPtr::new_unchecked(theap) }
     }
@@ -927,9 +918,8 @@ impl PagePtr {
     /// (if `Some`) must point to an initialized thread heap with a valid TLD.
     #[inline]
     pub(crate) unsafe fn set_theap(self, theap: Option<ThreadHeapPtr>) {
-        let raw = self.as_ptr();
         unsafe {
-            (*raw).theap = theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr);
+            self.set_theap_raw(theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr));
             let owner = match theap {
                 Some(theap) => {
                     let tid = theap.tld_local().thread_id();
@@ -951,12 +941,11 @@ impl PagePtr {
     /// The page pointer must refer to live initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn slice_start(self) -> *mut u8 {
-        let raw = self.as_ptr();
         unsafe {
-            if (*raw).memid.is_arena() {
-                ptr_align_down((*raw).start, PAGE_ALIGN)
+            if self.memid().is_arena() {
+                ptr_align_down(self.start().as_ptr(), PAGE_ALIGN)
             } else {
-                raw.cast::<u8>()
+                self.as_ptr().cast::<u8>()
             }
         }
     }
@@ -966,13 +955,13 @@ impl PagePtr {
     #[inline(always)]
     pub(crate) unsafe fn slice_offset_of(self, offset_relative_to_page_start: usize) -> usize {
         unsafe {
-            ((*self.as_ptr()).start.addr() - self.slice_start().addr())
+            (self.start().as_ptr().addr() - self.slice_start().addr())
                 + offset_relative_to_page_start
         }
     }
 }
 
-define_ptr_wrapper!(PageStart, u8, "Start of page block area");
+define_ptr_wrapper!(PageStart, u8, "Start of page block area", new_unchecked);
 
 impl PageStart {
     /// The block at `addr` in this page, carrying the page start's provenance
@@ -1050,6 +1039,10 @@ impl PageArea {
     }
 }
 
+/// Non-owning snapshot of a page's fixed-size block geometry.
+///
+/// This value validates the reserved block interval and can derive raw block
+/// pointers within it. It does not extend the backing allocation lifetime or
 /// prove ownership, initialization of block contents, or permission to access
 /// a returned pointer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1128,15 +1121,9 @@ impl PageBlockLayout {
     fn block_at_validated(self, index: usize) -> BlockPtr {
         let byte_offset = index * self.block_size.get();
         let address = self.area.start_address() + byte_offset;
-        let block = self
-            .area
-            .start()
-            .as_ptr()
-            .with_addr(address)
-            .cast::<Block>();
         // SAFETY: construction validated the full non-overflowing reserved
-        // interval, and `index` is inside it.
-        unsafe { BlockPtr::new_unchecked(block) }
+        // interval, and `index` is inside it, so `address` is non-zero.
+        unsafe { self.area.start().block_at(address) }
     }
 
     #[inline(always)]

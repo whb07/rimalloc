@@ -225,7 +225,7 @@ mod tests {
 
     /// Regression test: a cached empty sentinel (as on `INIT_AS_NULL = false`
     /// targets like Linux/FreeBSD) or a detached thread heap whose `.heap`
-    /// pointer is null must never false-match `heap_theap_peek`.
+    /// pointer is null must never false-match `HeapPtr::peek_theap`.
     #[test]
     fn cached_empty_theap_does_not_match_heap_lookup() {
         let prev_cached = pal::tls_get::<{ ThreadSlot::THEAP_CACHED }>();
@@ -262,7 +262,7 @@ mod tests {
         assert_ne!(
             got,
             Some(empty),
-            "heap_theap_peek(main_heap) must not return empty_theap from THEAP_CACHED"
+            "HeapPtr::peek_theap(main_heap) must not return empty_theap from THEAP_CACHED"
         );
         assert_eq!(got, Some(expected_main));
     }

@@ -3,7 +3,7 @@ use core::mem::MaybeUninit;
 use super::*;
 use crate::allocator::heap::{HeapMeta, create, destroy};
 use crate::allocator::init::heap_main;
-use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapState, Tld, TldPtr};
+use crate::allocator::thread_heap::{ThreadHeap, Tld, TldPtr};
 
 fn with_heap_ptr(f: impl FnOnce(HeapPtr)) {
     let mut heap = MaybeUninit::<HeapMeta>::uninit();
@@ -82,41 +82,6 @@ fn main_heap_cannot_create_owned_delete_witness() {
 }
 
 #[test]
-fn thread_heap_state_classifies_main_initialized_uninitialized_and_deleted() {
-    let main_ptr = heap_main();
-    with_thread_heap_ptr(Some(main_ptr), None, |theap| {
-        match unsafe { theap.state() } {
-            ThreadHeapState::Main(main) => assert_eq!(main.as_ptr(), theap.as_ptr()),
-            _ => panic!("main heap thread-heap should classify as main"),
-        }
-    });
-
-    let owned_raw = unsafe { create() };
-    assert!(!owned_raw.is_null());
-    let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
-    with_thread_heap_ptr(Some(owned_ptr), None, |theap| {
-        match unsafe { theap.state() } {
-            ThreadHeapState::Initialized(initialized) => {
-                assert_eq!(initialized.as_ptr(), theap.as_ptr())
-            }
-            _ => panic!("non-main initialized thread-heap should classify as initialized"),
-        }
-    });
-    unsafe { destroy(owned_raw) };
-
-    let tld = unsafe { TldPtr::new_unchecked(core::ptr::NonNull::<Tld>::dangling().as_ptr()) };
-    with_thread_heap_ptr(None, Some(tld), |theap| match unsafe { theap.state() } {
-        ThreadHeapState::Uninitialized => {}
-        _ => panic!("null heap with tld should classify as uninitialized"),
-    });
-
-    with_thread_heap_ptr(None, None, |theap| match unsafe { theap.state() } {
-        ThreadHeapState::Deleted => {}
-        _ => panic!("cleared heap and tld should classify as deleted"),
-    });
-}
-
-#[test]
 fn thread_heap_converts_to_local_only_for_matching_thread() {
     let owned_raw = unsafe { create() };
     assert!(!owned_raw.is_null());
@@ -149,10 +114,6 @@ fn thread_heap_converts_to_local_only_for_matching_thread() {
 fn deleted_thread_heap_cannot_be_promoted_to_local() {
     let current = crate::allocator::page::ThreadId::new(16).expect("valid thread id");
     with_thread_heap_ptr(None, None, |theap| {
-        match unsafe { theap.state() } {
-            ThreadHeapState::Deleted => {}
-            _ => panic!("cleared heap and tld should classify as deleted"),
-        }
         assert!(
             unsafe { theap.try_local(current) }.is_err(),
             "deleted thread heaps should be rejected before ThreadHeapLocal construction"

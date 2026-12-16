@@ -126,7 +126,7 @@ fn prop_concurrent_fork_and_purge_never_deadlocks() {
                     // SAFETY: allocation is owned by this worker and freed once.
                     unsafe { Rimalloc.deallocate(slice.cast(), layout) };
                     if rng.gen_bool(0.25) {
-                        // Repeatedly enters `arenas_try_purge` / `PURGE_GUARD`.
+                        // Repeatedly enters `SubprocPtr::try_purge_arenas` / `PURGE_GUARD`.
                         Rimalloc.collect(true);
                     }
                 }

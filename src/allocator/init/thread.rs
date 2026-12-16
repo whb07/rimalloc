@@ -329,7 +329,7 @@ pub(super) fn init_default() -> Option<ThreadHeapPtr> {
     }
     // The statically allocated thread heap serves one thread lifetime: the
     // first one of the thread that initialized the process. Releasing it
-    // detaches it for good (`free_theap` clears its heap), so its own
+    // detaches it for good (`ThreadHeapPtr::free` clears its heap), so its own
     // state, not the thread's identity, says whether it can be handed out.
     // After that the main thread, or a later thread the platform gives the
     // same id, gets an ordinary heap like any other thread.

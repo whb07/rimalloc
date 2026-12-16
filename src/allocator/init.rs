@@ -376,7 +376,7 @@ pub(crate) fn interposed_alloc() -> InterposedAlloc {
     } else {
         // Pairs with `OS_PRELOADING.store(true, Ordering::Release)` in `process_done`
         // so `PROCESS_DONE` and `SUBPROC_MAIN_DESTROYED` written earlier are visible.
-        let _ = OS_PRELOADING.load(Ordering::Acquire);
+        core::sync::atomic::fence(Ordering::Acquire);
         if !PROCESS_DONE.load(Ordering::Acquire) {
             InterposedAlloc::BeforeAttach
         } else if subproc::main_destroyed() {

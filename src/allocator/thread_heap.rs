@@ -497,34 +497,7 @@ impl ThreadHeapLocal {
     }
 }
 
-#[cfg(test)]
-pub(crate) enum ThreadHeapState {
-    Uninitialized,
-    Initialized(ThreadHeapPtr),
-    Main(ThreadHeapPtr),
-    Deleted,
-}
-
 impl ThreadHeapPtr {
-    /// # Safety
-    /// `self` must point to thread-heap metadata allocated by this allocator.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) unsafe fn state(self) -> ThreadHeapState {
-        let Some(heap) = (unsafe { self.heap() }) else {
-            if unsafe { self.tld() }.is_none() {
-                return ThreadHeapState::Deleted;
-            }
-            return ThreadHeapState::Uninitialized;
-        };
-
-        if heap.is_main() {
-            ThreadHeapState::Main(self)
-        } else {
-            ThreadHeapState::Initialized(self)
-        }
-    }
-
     /// If this thread-heap belongs to `current` (i.e. its `tld.thread_id` matches,
     /// or the tld is the main-thread tld with `thread_id == 0`), return it as a
     /// `ThreadHeapLocal` witness; otherwise return `Err(self)`.

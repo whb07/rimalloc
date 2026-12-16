@@ -102,6 +102,7 @@ impl ThreadFreeWord {
     }
 }
 
+#[must_use = "remote push outcomes must be consumed to preserve publication ownership"]
 pub(crate) enum RemotePushResult {
     Published {
         previous: ThreadFreeWord,

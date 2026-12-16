@@ -560,7 +560,7 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     // classification before any queue/list mutation.
     let is_abandoned = unsafe { page_ptr.is_abandoned() };
     let owned = if is_abandoned {
-        // Pages detached during `drain_heap_theaps` arrive pre-claimed
+        // Pages detached during `HeapPtr::drain_theaps` arrive pre-claimed
         // (`page_ptr.is_owned()`) so no concurrent remote `free` can
         // mutate `arena_pages` or `os_abandoned_pages` across the handoff.
         // Previously abandoned pages acquire that ownership claim here.

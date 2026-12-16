@@ -176,11 +176,16 @@ fn thread_pool_retain_adjustment_matches_integer_division() {
 }
 
 #[test]
-fn thread_heap_policy_keeps_independent_option_reads_distinct() {
+fn thread_heap_policy_reads_reclaim_separately_and_derives_abandon_from_full_retain() {
     let policy = CompatPolicy::thread_heap_policy_from_raw(-1, 33);
     assert!(!policy.allow_page_reclaim());
     assert!(policy.allow_page_abandon());
     assert_eq!(policy.page_full_retain().get(), 32);
+
+    let policy = CompatPolicy::thread_heap_policy_from_raw(0, -1);
+    assert!(policy.allow_page_reclaim());
+    assert!(!policy.allow_page_abandon());
+    assert_eq!(policy.page_full_retain().get(), -1);
 }
 
 #[test]

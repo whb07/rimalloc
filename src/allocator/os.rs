@@ -145,18 +145,6 @@ pub(crate) fn minimal_purge_size() -> usize {
 }
 
 #[inline]
-pub(crate) fn guard_page_size() -> usize {
-    let gsize = page_size();
-    // Two guard pages plus metadata must fit inside one 64 KiB `META_PAGE_SIZE`
-    // slice; skip guard pages when the host kernel uses > 16 KiB pages (e.g. 64 KiB aarch64).
-    if gsize <= (ARENA_SLICE_SIZE / 4) {
-        gsize
-    } else {
-        0
-    }
-}
-
-#[inline]
 pub(crate) fn virtual_address_bits() -> usize {
     let vbits = mem_config().virtual_address_bits;
     alloc_debug_assert!(vbits <= MAX_VA_BITS);
@@ -262,7 +250,17 @@ unsafe fn aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>>
 
 #[inline]
 pub(crate) fn secure_guard_page_size() -> usize {
-    if SECURE_MODE { guard_page_size() } else { 0 }
+    if !SECURE_MODE {
+        return 0;
+    }
+    let gsize = page_size();
+    // Two guard pages plus metadata must fit inside one 64 KiB `META_PAGE_SIZE`
+    // slice; skip guard pages when the host kernel uses > 16 KiB pages (e.g. 64 KiB aarch64).
+    if gsize <= (ARENA_SLICE_SIZE / 4) {
+        gsize
+    } else {
+        0
+    }
 }
 
 /// # Safety
@@ -278,16 +276,6 @@ pub(crate) unsafe fn set_secure_guard_at(addr: *mut u8, memid: MemId) -> bool {
         return unsafe { decommit_range(addr, guard_size, true) }.is_ok();
     }
     true
-}
-
-/// # Safety
-/// `addr` must be at least one secure guard page past the live guard range, and
-/// `memid` must describe that allocation. OS page configuration and subprocess
-/// statistics must remain live.
-#[inline(never)]
-pub(crate) unsafe fn set_secure_guard_before(addr: *mut u8, memid: MemId) -> bool {
-    // SAFETY: the caller keeps the preceding guard range and OS page size valid.
-    unsafe { set_secure_guard_at(addr.sub(secure_guard_page_size()), memid) }
 }
 
 /// # Safety
@@ -327,7 +315,7 @@ pub(crate) unsafe fn commit(addr: *mut u8, size: usize) -> Result<InitiallyZero,
 /// `addr..addr+size` must remain a live caller-controlled range suitable for
 /// the active primitive decommit operation. OS configuration and current
 /// subprocess statistics must remain live.
-#[inline]
+#[inline(never)]
 unsafe fn decommit_range(
     addr: *mut u8,
     size: usize,
@@ -369,7 +357,7 @@ unsafe fn decommit_range(
 /// # Safety
 /// `addr..addr+size` must designate a live committed virtual memory range for
 /// the active OS primitive layer.
-#[inline(never)]
+#[inline]
 pub(crate) unsafe fn decommit_effective(addr: *mut u8, size: usize) -> bool {
     // SAFETY: the caller keeps the committed range live.
     unsafe { decommit_range(addr, size, true) }.is_ok_and(|outcome| outcome.needs_recommit)
@@ -381,10 +369,10 @@ pub(crate) unsafe fn decommit_effective(addr: *mut u8, size: usize) -> bool {
 /// # Safety
 /// `addr..addr+size` must designate a live committed virtual memory range for
 /// the active OS primitive layer.
-#[inline(never)]
-pub(crate) unsafe fn decommit_unaccounted(addr: *mut u8, size: usize) -> bool {
+#[inline]
+pub(crate) unsafe fn decommit_unaccounted(addr: *mut u8, size: usize) {
     // SAFETY: the caller keeps the committed range live.
-    unsafe { decommit_range(addr, size, false) }.is_ok_and(|outcome| outcome.needs_recommit)
+    let _ = unsafe { decommit_range(addr, size, false) };
 }
 
 /// # Safety

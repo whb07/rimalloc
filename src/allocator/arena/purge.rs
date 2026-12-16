@@ -117,13 +117,10 @@ pub(crate) unsafe fn free_slices(p: *mut u8, size: usize, memid: MemId) {
                 return;
             }
 
-            // SAFETY: the arena metadata remains live and stable, so its immutable pin policy is
-            // readable before scheduling.
-            if !unsafe { arena_ptr.memid().is_pinned() } {
-                // SAFETY: validation above proves this allocated range belongs to the live arena;
-                // its free bits remain clear until publication below and teardown cannot race.
-                unsafe { arena_ptr.schedule_purge(range) };
-            }
+            // SAFETY: validation above proves this allocated range belongs to the live arena;
+            // its free bits remain clear until publication below and teardown cannot race.
+            // `schedule_purge` returns early for pinned arenas.
+            unsafe { arena_ptr.schedule_purge(range) };
 
             // SAFETY: the initialized free bitmap covers the validated range, and the caller owns
             // this atomic free publication.
@@ -384,56 +381,46 @@ impl SubprocPtr {
         let Some(_purge_guard) = PURGE_GUARD.try_lock() else {
             return;
         };
+
+        if let PurgeExpire::At(ms) = arenas_expire
+            && ms > now
         {
-            if let PurgeExpire::At(ms) = arenas_expire
-                && ms > now
-            {
-                // SAFETY: the subprocess expiration field stays live; the purge guard serializes this
-                // policy update and release publishes the shortened delay.
-                unsafe {
-                    self.purge_expire_cell().set_deadline(
-                        PurgeExpire::from_raw(now.saturating_add(delay_ms / 10)),
-                        Ordering::Release,
-                    );
-                }
+            // SAFETY: the subprocess expiration field stays live; the purge guard serializes this
+            // policy update and release publishes the shortened delay.
+            unsafe {
+                self.purge_expire_cell().set_deadline(
+                    PurgeExpire::from_raw(now.saturating_add(delay_ms / 10)),
+                    Ordering::Release,
+                );
             }
-            let mut max_purge_count = if visit_all {
-                max_arena
-            } else {
-                (max_arena / 4) + 1
-            };
-            let mut all_visited = true;
-            let mut any_purged = false;
-            let mut any_still_pending = false;
-            for arena in unsafe { ArenaRingIter::for_subproc(self, max_arena, tseq) } {
-                // SAFETY: the registry entry is live under the subprocess/guard contract; its
-                // purge bitmap, backing, and callback state remain stable for this visit.
-                match unsafe { arena.try_purge(now, mode) } {
-                    PurgeOutcome::Idle => {}
-                    PurgeOutcome::Pending => {
-                        any_purged = true;
-                        any_still_pending = true;
-                    }
-                    PurgeOutcome::Purged => {
-                        any_purged = true;
-                        if !visit_all {
-                            if max_purge_count <= 1 {
-                                all_visited = false;
-                                break;
-                            }
-                            max_purge_count -= 1;
+        }
+        let mut purge_budget = (max_arena / 4) + 1;
+        let mut all_visited = true;
+        let mut any_purged = false;
+        let mut any_pending = false;
+        for arena in unsafe { ArenaRingIter::for_subproc(self, max_arena, tseq) } {
+            // SAFETY: the registry entry is live under the subprocess/guard contract; its
+            // purge bitmap, backing, and callback state remain stable for this visit.
+            match unsafe { arena.try_purge(now, mode) } {
+                PurgeOutcome::Idle => {}
+                PurgeOutcome::Pending => any_pending = true,
+                PurgeOutcome::Purged => {
+                    any_purged = true;
+                    if !visit_all {
+                        if purge_budget <= 1 {
+                            all_visited = false;
+                            break;
                         }
+                        purge_budget -= 1;
                     }
                 }
             }
-            if all_visited
-                && (!any_purged || (!any_still_pending && arenas_expire == PurgeExpire::Deferred))
-            {
-                // SAFETY: the aligned live subprocess expiration field is cleared atomically once no
-                // arena has remaining pending work (including resetting the clockless `Deferred`
-                // sentinel after a complete forced drain so subsequent scheduled purges can publish).
-                unsafe { self.purge_expire_cell().clear(Ordering::Release) };
-            }
+        }
+        if all_visited && !any_pending && (!any_purged || arenas_expire == PurgeExpire::Deferred) {
+            // SAFETY: the aligned live subprocess expiration field is cleared atomically once no
+            // arena has remaining pending work (including resetting the clockless `Deferred`
+            // sentinel after a complete forced drain so subsequent scheduled purges can publish).
+            unsafe { self.purge_expire_cell().clear(Ordering::Release) };
         }
     }
 }

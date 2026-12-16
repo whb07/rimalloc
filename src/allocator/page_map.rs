@@ -49,7 +49,7 @@ pub(crate) unsafe fn lookup_registered<T>(p: *const T) -> Option<PagePtr> {
     if sub.is_null() {
         return None;
     }
-    PagePtr::new(unsafe { load_slot(sub, sub_idx) })
+    PagePtr::new(unsafe { (*sub.add(sub_idx.get())).load(Ordering::Acquire) })
 }
 
 /// # Safety
@@ -123,13 +123,6 @@ impl PageMapLocation {
 #[inline]
 unsafe fn submap_at(idx: PageMapIndex) -> Submap {
     unsafe { (*PAGE_MAP.load(Ordering::Acquire).add(idx.get())).load(Ordering::Acquire) }
-}
-
-/// # Safety
-/// `sub` must be a non-null published submap whose slot at `sub_idx` is live.
-#[inline(always)]
-unsafe fn load_slot(sub: Submap, sub_idx: PageMapSubIndex) -> *mut Page {
-    unsafe { (*sub.add(sub_idx.get())).load(Ordering::Acquire) }
 }
 
 /// # Safety

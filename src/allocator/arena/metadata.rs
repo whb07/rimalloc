@@ -389,7 +389,7 @@ impl SubprocPtr {
                     .add(size_of_slices(info_slices) - secure_guard_size)
             };
             if os::has_overcommit() {
-                let _ = unsafe { os::decommit_unaccounted(guard_addr, secure_guard_size) };
+                unsafe { os::decommit_unaccounted(guard_addr, secure_guard_size) };
             } else if unsafe { os::decommit_effective(guard_addr, secure_guard_size) } {
                 decommitted_guard = secure_guard_size;
             }

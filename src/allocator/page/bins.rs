@@ -174,11 +174,6 @@ pub(crate) fn direct_cache_start(bin: usize, direct_idx: usize) -> usize {
     start.min(direct_idx)
 }
 
-#[inline(always)]
-fn rounded_size_small(padded: PaddedSize) -> usize {
-    bin_block_size(bin_from_padded(padded).as_usize())
-}
-
 pub(crate) fn rounded_alloc_size_typed(size: RequestedSize) -> usize {
     let sz = size.get();
     if sz == 0 {
@@ -191,7 +186,7 @@ pub(crate) fn rounded_alloc_size_typed(size: RequestedSize) -> usize {
         return sz;
     };
     if sz <= super::LARGE_MAX_OBJ_SIZE {
-        rounded_size_small(padded)
+        bin_block_size(bin_from_padded(padded).as_usize())
     } else {
         align_up(padded.get(), os::page_size())
     }

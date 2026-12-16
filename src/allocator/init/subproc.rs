@@ -88,7 +88,7 @@ pub(crate) fn current_ptr() -> SubprocPtr {
 pub(crate) fn subproc_stats() -> &'static AtomicStats {
     // SAFETY: `SUBPROC_MAIN` is a live `'static` `SyncCell` never accessed via
     // `&mut`, and `AtomicStats` is interior-mutable `Sync`.
-    unsafe { &*ptr::addr_of!((*main_addr()).stats) }
+    unsafe { SubprocPtr::new_unchecked(main_addr()).stats() }
 }
 
 /// Returns the process-main subprocess's main heap, performing lazy one-time

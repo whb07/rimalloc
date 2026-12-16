@@ -114,10 +114,6 @@ static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
     memid: MemId::static_mem(),
 });
 
-const fn empty_page_ptr() -> *mut Page {
-    PAGE_EMPTY.as_ptr()
-}
-
 /// Returns the stable address of the statically initialized empty-page sentinel.
 #[inline(always)]
 pub(crate) fn empty_page() -> PagePtr {
@@ -127,7 +123,7 @@ pub(crate) fn empty_page() -> PagePtr {
 }
 
 pub(crate) const fn small_pages_empty() -> [*mut Page; PAGES_DIRECT] {
-    [empty_page_ptr(); PAGES_DIRECT]
+    [PAGE_EMPTY.as_ptr(); PAGES_DIRECT]
 }
 
 pub(crate) const fn page_queues_empty() -> [PageQueue; BIN_COUNT] {

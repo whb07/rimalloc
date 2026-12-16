@@ -20,37 +20,7 @@ ALLOWED_SAFE_BACKENDS = {
     "allocator::thread_heap",
 }
 
-BACKEND_MODULES = {
-    "alloc",
-    "alloc_aligned",
-    "alloc_override",
-    "alloc_posix",
-    "arena",
-    "arena_meta",
-    "atomic",
-    "bitmap",
-    "core_types",
-    "free",
-    "heap",
-    "init",
-    "internal",
-    "memory",
-    "mimalloc",
-    "options",
-    "os",
-    "page",
-    "page_map",
-    "pal",
-    "prim",
-    "raw",
-    "static_c",
-    "stats",
-    "theap",
-    "threadlocal",
-    "types",
-}
-
-OWNING_BACKEND_ROOTS = {"allocator", "ffi", "internal", "pal", "raw"}
+OWNING_BACKEND_ROOTS = {"allocator", "internal", "pal", "raw"}
 
 
 def require(condition: bool, message: str) -> None:
@@ -140,9 +110,6 @@ def backend_modules_used(text: str) -> set[str]:
         if module in OWNING_BACKEND_ROOTS:
             owner = re.match(r"([a-z][a-z0-9_]*)(?:::|;|\s+as\b)", text[match.end() :])
             modules.add(module if owner is None else f"{module}::{owner.group(1)}")
-            continue
-        if module in BACKEND_MODULES:
-            modules.add(module)
     return modules
 
 

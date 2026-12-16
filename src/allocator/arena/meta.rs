@@ -130,13 +130,13 @@ impl MetaPage {
                 crate::pal::memset_fast(base, 0, ARENA_SLICE_SIZE);
             }
 
-            if SECURE_MODE {
+            let guard_size = os::secure_guard_page_size();
+            if guard_size > 0 {
                 os::set_secure_guard_at(base, memid);
-                os::set_secure_guard_before(base.add(META_PAGE_SIZE), memid);
+                os::set_secure_guard_at(base.add(META_PAGE_SIZE - guard_size), memid);
             }
 
-            let mpage =
-                NonNull::new_unchecked(base.add(os::secure_guard_page_size()).cast::<Self>());
+            let mpage = NonNull::new_unchecked(base.add(guard_size).cast::<Self>());
             BinnedBitmap::init_in_place(
                 ptr::addr_of_mut!((*mpage.as_ptr()).blocks_free),
                 META_BLOCKS_PER_PAGE,
@@ -144,7 +144,7 @@ impl MetaPage {
             let mpage_size =
                 offset_of!(Self, blocks_free) + BinnedBitmap::layout(META_BLOCKS_PER_PAGE).bytes;
             let info_blocks = mpage_size.div_ceil(META_BLOCK_SIZE);
-            let guard_blocks = os::secure_guard_page_size().div_ceil(META_BLOCK_SIZE);
+            let guard_blocks = guard_size.div_ceil(META_BLOCK_SIZE);
             alloc_debug_assert!(info_blocks + 2 * guard_blocks < META_BLOCKS_PER_PAGE);
             Self::blocks_free(mpage).init_set_range(
                 info_blocks + guard_blocks,

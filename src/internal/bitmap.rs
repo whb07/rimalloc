@@ -12,7 +12,6 @@ use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::allocator::arena::ARENA_BCHUNK_BITS;
-use crate::types::{SIZE_SHIFT, SIZE_SIZE};
 
 mod bfield;
 mod chunkmap;
@@ -25,8 +24,8 @@ use bfield::{
 };
 use chunkmap::ChunkBin;
 
-pub(crate) const BFIELD_BITS_SHIFT: usize = SIZE_SHIFT + 3;
-pub(crate) const BFIELD_BITS: usize = 1 << BFIELD_BITS_SHIFT;
+pub(crate) const BFIELD_BITS: usize = usize::BITS as usize;
+pub(crate) const BFIELD_BITS_SHIFT: usize = BFIELD_BITS.trailing_zeros() as usize;
 const BFIELD_LO_BIT8: usize = (!0usize) / 0xFF;
 const BFIELD_HI_BIT8: usize = BFIELD_LO_BIT8 << 7;
 
@@ -76,7 +75,7 @@ impl Default for BitChunk {
 #[derive(Debug)]
 pub(crate) struct Bitmap {
     chunk_count: AtomicUsize,
-    _padding: [usize; BCHUNK_SIZE / SIZE_SIZE - 1],
+    _padding: [usize; BCHUNK_FIELDS - 1],
     chunkmap: BitChunk,
 }
 
@@ -89,7 +88,7 @@ pub(crate) struct BinnedBitmap {
     chunk_count: AtomicUsize,
     chunk_max_accessed: AtomicUsize,
     bit_count: AtomicUsize,
-    _padding: [usize; BCHUNK_SIZE / SIZE_SIZE - 3],
+    _padding: [usize; BCHUNK_FIELDS - 3],
     chunkmap: BitChunk,
     chunkmap_bins: [BitChunk; ChunkBin::COUNT],
 }
@@ -238,7 +237,7 @@ impl<const CHUNKS: usize> TestBitmap<CHUNKS> {
         Self {
             header: Bitmap {
                 chunk_count: AtomicUsize::new(0),
-                _padding: [0; BCHUNK_SIZE / SIZE_SIZE - 1],
+                _padding: [0; BCHUNK_FIELDS - 1],
                 chunkmap: BitChunk::default(),
             },
             chunks: core::array::from_fn(|_| BitChunk::default()),
@@ -288,7 +287,7 @@ impl<const CHUNKS: usize> TestBinnedBitmap<CHUNKS> {
                 chunk_count: AtomicUsize::new(0),
                 chunk_max_accessed: AtomicUsize::new(0),
                 bit_count: AtomicUsize::new(0),
-                _padding: [0; BCHUNK_SIZE / SIZE_SIZE - 3],
+                _padding: [0; BCHUNK_FIELDS - 3],
                 chunkmap: BitChunk::default(),
                 chunkmap_bins: core::array::from_fn(|_| BitChunk::default()),
             },

@@ -1,6 +1,5 @@
 //! Pure checked OS page-alignment, page-range, and backing-range geometry.
 
-use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use crate::pal::OsMemConfig;
@@ -53,14 +52,14 @@ impl OsAlignment {
 /// ownership, liveness, or that the interval may be accessed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct OsPageRange {
-    start: NonNull<c_void>,
+    start: NonNull<u8>,
     size: ReservedBytes,
 }
 
 impl OsPageRange {
     #[inline]
     pub(super) fn covering(
-        addr: *mut c_void,
+        addr: *mut u8,
         size: ReservedBytes,
         page_size: OsPageSize,
     ) -> Option<Self> {
@@ -78,7 +77,7 @@ impl OsPageRange {
 
     #[inline]
     pub(super) fn contained(
-        addr: *mut c_void,
+        addr: *mut u8,
         size: ReservedBytes,
         page_size: OsPageSize,
     ) -> Option<Self> {
@@ -95,16 +94,12 @@ impl OsPageRange {
     }
 
     #[inline]
-    fn from_bounds(
-        start: NonNull<c_void>,
-        aligned_start: usize,
-        aligned_end: usize,
-    ) -> Option<Self> {
+    fn from_bounds(start: NonNull<u8>, aligned_start: usize, aligned_end: usize) -> Option<Self> {
         let size = aligned_end.checked_sub(aligned_start)?;
         if size == 0 {
             return None;
         }
-        let aligned = start.as_ptr().map_addr(|_| aligned_start);
+        let aligned = start.as_ptr().with_addr(aligned_start);
         Some(Self {
             start: NonNull::new(aligned)?,
             size: ReservedBytes::new(size),
@@ -112,13 +107,8 @@ impl OsPageRange {
     }
 
     #[inline]
-    pub(super) fn start(self) -> *mut c_void {
-        self.start.as_ptr()
-    }
-
-    #[inline]
-    pub(super) fn start_non_null(self) -> NonNull<u8> {
-        self.start.cast::<u8>()
+    pub(super) fn start(self) -> NonNull<u8> {
+        self.start
     }
 
     #[inline]
@@ -160,7 +150,7 @@ impl OsFreeBackingRange {
     #[inline]
     #[cfg(test)]
     pub(super) fn from_usable(
-        usable: Option<NonNull<c_void>>,
+        usable: Option<NonNull<u8>>,
         usable_size: ReservedBytes,
         os: OsMemId,
         still_committed: bool,
@@ -178,7 +168,7 @@ impl OsFreeBackingRange {
 
     #[inline]
     pub(super) fn from_usable_with_mode(
-        usable: Option<NonNull<c_void>>,
+        usable: Option<NonNull<u8>>,
         usable_size: ReservedBytes,
         os: OsMemId,
         still_committed: bool,

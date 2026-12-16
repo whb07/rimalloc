@@ -26,11 +26,6 @@ impl IntrusiveLinks for OsAbandonedLinks {
     }
 }
 
-#[inline(always)]
-pub(super) unsafe fn page_next(page: PagePtr) -> Option<PagePtr> {
-    unsafe { PagePtr::new((*page.as_ptr()).next) }
-}
-
 /// # Safety
 /// `heap` must wrap valid heap metadata, and `page` must be an abandoned non-arena
 /// page whose list links are currently clear.
@@ -54,13 +49,16 @@ pub(super) unsafe fn remove(heap: HeapPtr, page: PagePtr) {
 }
 
 /// # Safety
-/// `heap` must wrap valid heap metadata. The returned page is a snapshot of
-/// the list head after acquiring and releasing the heap abandoned-page lock.
-pub(super) unsafe fn first_snapshot(heap: HeapPtr) -> Option<PagePtr> {
-    unsafe {
+/// `heap` must wrap valid heap metadata and the caller must exclude concurrent
+/// list mutations for the lifetime of the returned iterator. Each page's `next`
+/// link is read before it is yielded, so the caller may unlink and release the
+/// yielded page during iteration.
+pub(super) unsafe fn iter_snapshot(heap: HeapPtr) -> impl Iterator<Item = PagePtr> {
+    let head = unsafe {
         let _guard = heap.os_abandoned_pages_lock().lock();
-        PagePtr::new((*heap.as_ptr()).os_abandoned_pages)
-    }
+        (*heap.as_ptr()).os_abandoned_pages
+    };
+    unsafe { intrusive::iter::<OsAbandonedLinks>(head) }.map(PagePtr::from_non_null)
 }
 
 /// # Safety

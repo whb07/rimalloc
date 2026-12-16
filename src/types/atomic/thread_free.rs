@@ -167,23 +167,20 @@ impl AtomicThreadFree {
     /// claims ownership; failure only signals the caller to collect via
     /// `detach_head` (`Acquire`), so `Relaxed` suffices on failure).
     #[inline]
-    pub(crate) fn release_ownership(&self, expected: &mut ThreadFreeWord) -> bool {
+    pub(crate) fn release_ownership(&self, expected: ThreadFreeWord) -> Result<(), ThreadFreeWord> {
         if !expected.is_owned() {
-            return false;
+            return Err(expected);
         }
         let new = expected.with_owner(ThreadFreeOwner::Unowned);
-        match self.0.compare_exchange_weak(
-            expected.raw(),
-            new.raw(),
-            Ordering::Release,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => true,
-            Err(observed) => {
-                *expected = ThreadFreeWord::from_raw(observed);
-                false
-            }
-        }
+        self.0
+            .compare_exchange_weak(
+                expected.raw(),
+                new.raw(),
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .map(|_| ())
+            .map_err(ThreadFreeWord::from_raw)
     }
 
     /// Atomically detach the current remote free-list head while preserving the

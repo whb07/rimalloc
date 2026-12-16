@@ -1,6 +1,5 @@
 //! Per-thread heap initialization and teardown lifecycle.
 
-use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::Ordering;
@@ -220,7 +219,7 @@ fn tld_alloc_non_main() -> *mut Tld {
             Tld {
                 thread_id: crate::pal::thread_id().get(),
                 thread_seq,
-                numa_node: crate::allocator::os::os_current_numa_node().get(),
+                numa_node: crate::allocator::os::os_current_numa_node(),
                 subproc: main_subproc.as_ptr(),
                 theaps: ptr::null_mut(),
                 theaps_lock: AllocLock::new(),
@@ -241,7 +240,7 @@ fn tld_free(tld: *mut Tld) {
     // SAFETY: `tld` must point to a valid local `Tld`.
     unsafe {
         if !ptr::eq(tld, TLD_MAIN.as_ptr()) {
-            meta_free(tld.cast::<c_void>(), size_of::<Tld>(), (*tld).memid);
+            meta_free(tld.cast::<u8>(), size_of::<Tld>(), (*tld).memid);
         }
     }
 }

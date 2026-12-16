@@ -12,28 +12,23 @@ use super::*;
 /// # Safety
 /// `page` must be a live page whose metadata and block area the caller
 /// exclusively owns.
-unsafe fn unguard_remaining_page_blocks(page: *mut Page) {
+unsafe fn unguard_remaining_page_blocks(page_ptr: PagePtr) {
     if !crate::internal::GUARDED_MODE {
         return;
     }
+    let page = page_ptr.as_ptr();
     // SAFETY: the caller owns the live page; the range is the part of its block
     // area that was ever handed out, all of it mapped.
     unsafe {
-        if (*page).used == 0
-            || (*page).memid.is_pinned()
-            || !crate::allocator::page::page_has_interior_pointers(page)
-        {
+        if (*page).used == 0 || (*page).memid.is_pinned() || !page_ptr.has_interior_pointers() {
             return;
         }
-        let block_size = crate::allocator::page::page_block_size(page);
+        let block_size = page_ptr.block_size().get();
         if block_size <= crate::allocator::os::os_page_size_typed().get() {
             return;
         }
         let handed_out = block_size * usize::from((*page).capacity);
-        crate::allocator::os::os_unprotect(
-            crate::allocator::page::page_start(page).cast(),
-            handed_out,
-        );
+        crate::allocator::os::os_unprotect(page_ptr.start().as_ptr(), handed_out);
     }
 }
 
@@ -51,13 +46,13 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     let page = page_ptr.as_ptr();
     // SAFETY: the destroy epoch keeps this page's initialized owner state stable for
     // classification before any queue/list mutation.
-    let is_abandoned = unsafe { page_is_abandoned(page) };
+    let is_abandoned = unsafe { page_ptr.is_abandoned() };
     let owned = if is_abandoned {
         // Pages detached during `heap_free_theaps` arrive pre-claimed
-        // (`page_is_owned(page)`) so no concurrent remote `free` can
+        // (`page_ptr.is_owned()`) so no concurrent remote `free` can
         // mutate `arena_pages` or `os_abandoned_pages` across the handoff.
         // Previously abandoned pages acquire that ownership claim here.
-        let owned = if unsafe { page_is_owned(page) } {
+        let owned = if unsafe { page_ptr.is_owned() } {
             unsafe { crate::types::OwnedAbandonedPage::new_unchecked(page_ptr) }
         } else {
             let abandoned = unsafe { crate::types::AbandonedPage::new_unchecked(page_ptr) };
@@ -89,7 +84,7 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
         unsafe {
             page_ptr.set_queue_next(None);
             page_ptr.set_queue_prev(None);
-            page_set_theap(page, ptr::null_mut());
+            page_ptr.set_theap(None);
             crate::types::OwnedAbandonedPage::new_unchecked(page_ptr)
         }
     };
@@ -98,15 +93,15 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     unsafe { crate::allocator::page::collect_page_free_lists_abandoned(&owned, false) };
     // SAFETY: the abandoned branch claimed ownership before typed unabandon, while the local branch
     // idempotently set the owner bit before detaching and marking the page abandoned.
-    crate::internal::alloc_debug_assert!(unsafe { page_is_abandoned(page) });
+    crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
     // SAFETY: exclusive deletion keeps the initialized atomic owner bit set after either transition.
-    crate::internal::alloc_debug_assert!(unsafe { page_is_owned(page) });
+    crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_owned() });
 
     // SAFETY: claimed ownership keeps the used count stable. Whatever is still allocated is
     // released with the page, so the count is reset first; the detached, abandoned, owned page
     // then goes through the null current-thread release path.
     unsafe {
-        unguard_remaining_page_blocks(page);
+        unguard_remaining_page_blocks(page_ptr);
         Page::set_used_count(page, crate::types::UsedBlockCount::new(0));
         let abandoned = crate::types::AbandonedPage::new_unchecked(owned.page());
         let all_free = crate::types::AllFreePage::from_abandoned_unchecked(abandoned);
@@ -131,9 +126,8 @@ pub(crate) unsafe fn destroy_heap_pages(heap: &OwnedHeap) {
     for arena in unsafe { ArenaRingIter::for_heap(heap_ptr, 0) } {
         // SAFETY: the destroy epoch keeps this registered arena and the heap's published table
         // for it live; the page bitmap is traversed synchronously.
-        let arena_pages = unsafe { heap_arena_pages(heap_ptr, arena) };
-        if !arena_pages.is_null() {
-            let pages = unsafe { Bitmap::from_raw((*arena_pages).pages) };
+        if let Some(arena_pages) = unsafe { heap_arena_pages(heap_ptr, arena) } {
+            let pages = unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) };
             let _ = pages.for_each_set(|slice_index| {
                 // SAFETY: bitmap traversal keeps the registered arena and page metadata live, and
                 // the index identifies an initialized page start of the heap in its exclusive
@@ -145,19 +139,13 @@ pub(crate) unsafe fn destroy_heap_pages(heap: &OwnedHeap) {
     }
 
     // SAFETY: the destroy epoch excludes every other user of the list, so the snapshot taken
-    // under its lock stays the list; each page's link is read before the page is released.
-    let mut page = unsafe { super::os_abandoned::first_snapshot(heap_ptr) };
-    while let Some(current) = page {
-        page = unsafe { super::os_abandoned::page_next(current) };
+    // under its lock stays the list; `iter_snapshot` reads each page's next link before yielding.
+    for current in unsafe { super::os_abandoned::iter_snapshot(heap_ptr) } {
         unsafe { destroy_heap_page(current) };
     }
 
     if DEBUG_MODE {
-        for i in 0..crate::types::MAX_ARENAS {
-            let Some(arena_idx) = ArenaIndex::from_usize(i) else {
-                crate::internal::alloc_debug_assert!(false);
-                continue;
-            };
+        for arena_idx in ArenaIndex::iter_up_to(crate::types::MAX_ARENAS) {
             let arena_pages = unsafe {
                 HeapMeta::arena_pages_slot(heap_ptr.as_ptr(), arena_idx)
                     .load(core::sync::atomic::Ordering::Acquire)
@@ -202,10 +190,9 @@ pub(crate) unsafe fn heap_contains_page_local(heap_ptr: HeapPtr, target_page: Pa
     // bitmaps (atomic reads; never touches `target_page`).
     for arena in unsafe { ArenaRingIter::for_heap(heap_ptr, 0) } {
         // SAFETY: `heap` and every registered arena remain live for this lookup.
-        let arena_pages = unsafe { heap_arena_pages(heap_ptr, arena) };
-        if arena_pages.is_null() {
+        let Some(arena_pages) = (unsafe { heap_arena_pages(heap_ptr, arena) }) else {
             continue;
-        }
+        };
         let arena_raw = arena.as_ptr();
         // SAFETY: registered arena geometry (`slice_count`, `pages_meta`)
         // is immutable after registration and `pages_meta` is non-null.
@@ -217,7 +204,7 @@ pub(crate) unsafe fn heap_contains_page_local(heap_ptr: HeapPtr, target_page: Pa
             let slice_index = offset / size_of::<Page>();
             if slice_index < slice_count
                 // SAFETY: `arena_pages.pages` covers `0..slice_count` and uses atomic loads.
-                && unsafe { Bitmap::from_raw((*arena_pages).pages) }.is_set(slice_index)
+                && unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }.is_set(slice_index)
             {
                 return true;
             }

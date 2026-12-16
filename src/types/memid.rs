@@ -1,8 +1,9 @@
 //! Memory-origin identifiers (`MemId`): a single 24-byte native Rust enum.
 
-use core::ffi::c_void;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
+
+use crate::allocator::arena_meta::MetaPage;
 
 use super::arena::SliceRange;
 use super::ptr::{ArenaPtr, OsMemPtr};
@@ -89,7 +90,7 @@ pub(crate) enum MemId {
     Static = 2,
     Meta {
         flags: MemFlags,
-        meta_page: NonNull<c_void>,
+        meta_page: NonNull<MetaPage>,
         block_index: BlockIndex,
         block_count: NonZeroU32,
     } = 3,
@@ -182,7 +183,7 @@ impl MemId {
 
     #[inline(always)]
     pub(crate) const fn meta(
-        meta_page: NonNull<c_void>,
+        meta_page: NonNull<MetaPage>,
         block_index: BlockIndex,
         block_count: NonZeroU32,
     ) -> Self {

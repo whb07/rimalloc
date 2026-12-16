@@ -6,10 +6,7 @@ use core::ptr;
 
 use crate::allocator::options::{OptionId, error_message, option_is_enabled};
 use crate::allocator::os::os_page_size_typed;
-use crate::allocator::page::{
-    MAX_ALLOC_SIZE, malloc_generic_request, page_block_size, page_set_has_interior_pointers,
-    resolve_theap_or_default,
-};
+use crate::allocator::page::{MAX_ALLOC_SIZE, malloc_generic_request, resolve_theap_or_default};
 use crate::allocator::page_map::lookup_page;
 use crate::allocator::tracking::{
     track_align, track_malloc, track_mem_defined, track_mem_undefined,
@@ -52,15 +49,13 @@ unsafe fn guard_block_ptr(
     }
     // SAFETY: the caller keeps this nonnull block's page metadata live and
     // stable while its page identity is derived.
-    let page = unsafe { lookup_page(block.cast()) };
+    let page = unsafe { crate::types::PagePtr::new_unchecked(lookup_page(block.cast())) };
     // SAFETY: this guarded allocation exclusively owns non-atomic page metadata
     // and publishes the interior-pointer state before geometry validation.
-    unsafe {
-        page_set_has_interior_pointers(crate::types::PagePtr::new_unchecked(page), true);
-    }
+    unsafe { page.set_has_interior_pointers(true) };
     // SAFETY: the caller keeps the page's initialized block-size metadata live
     // and stable through this operation.
-    let block_size = unsafe { page_block_size(page) };
+    let block_size = unsafe { page.block_size().get() };
     // SAFETY: allocator initialization keeps this nonzero OS-page configuration
     // frozen and readable for the guarded allocation operation.
     let os_page_size = os_page_size_typed().get();
@@ -81,10 +76,10 @@ unsafe fn guard_block_ptr(
     crate::internal::alloc_debug_assert!(ptr_is_aligned(guard_page, os_page_size));
     // SAFETY: the initialized MemId remains stable. Its pinned read deliberately
     // precedes the repeated alignment read, preserving the original short circuit.
-    if !unsafe { (*page).memid.is_pinned() } && ptr_is_aligned(guard_page, os_page_size) {
+    if !unsafe { (*page.as_ptr()).memid.is_pinned() } && ptr_is_aligned(guard_page, os_page_size) {
         // SAFETY: the validated trailing guard page is live, aligned, and
         // suitable for the synchronous OS protection primitive when unpinned.
-        let ok = unsafe { crate::allocator::os::os_protect(guard_page.cast(), os_page_size) };
+        let ok = unsafe { crate::allocator::os::os_protect(guard_page, os_page_size) };
         if !ok {
             crate::allocator::options::warning_message(format_args!(
                 "failed to set a guard page behind an object (object {block:p} of size {block_size})\n"

@@ -232,8 +232,8 @@ pub(crate) fn address_span() -> usize {
 }
 
 #[inline(always)]
-pub(crate) fn mem_init(config: &mut OsMemConfig, allow_thp: bool) {
-    <Os as Memory>::mem_init(config, allow_thp);
+pub(crate) fn mem_init(allow_thp: bool) -> OsMemConfig {
+    <Os as Memory>::mem_init(allow_thp)
 }
 
 #[inline(always)]
@@ -418,8 +418,8 @@ pub(crate) fn numa_node_count() -> usize {
 
 #[cfg(rimalloc_os_process)]
 #[inline(always)]
-pub(crate) fn process_info(pinfo: &mut ProcessInfo) {
-    <Os as Services>::process_info(pinfo);
+pub(crate) fn process_info(pinfo: ProcessInfo) -> ProcessInfo {
+    <Os as Services>::process_info(pinfo)
 }
 
 /// Reads the calling thread's `errno`, where there is one (`0` otherwise).

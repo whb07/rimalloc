@@ -176,16 +176,12 @@ pub(crate) fn ptr_encode(null: *const c_void, p: *const c_void, keys: &[usize; 2
     )
 }
 
-/// Encodes a 32-bit padding canary with the buffer-adjacent byte zeroed to
-/// catch NUL-terminated string overflows.
+/// Encodes a 32-bit padding canary with the buffer-adjacent low byte zeroed
+/// (all supported targets are little-endian) to catch NUL-terminated string
+/// overflows.
 #[inline]
 pub(crate) fn ptr_encode_canary(null: *const c_void, p: *const c_void, keys: &[usize; 2]) -> u32 {
-    let x = ptr_encode(null, p, keys).get() as u32;
-    if cfg!(target_endian = "big") {
-        x & 0x00FF_FFFF
-    } else {
-        x & 0xFFFF_FF00
-    }
+    (ptr_encode(null, p, keys).get() as u32) & 0xFFFF_FF00
 }
 
 /// # Safety

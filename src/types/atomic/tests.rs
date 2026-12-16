@@ -45,12 +45,13 @@ fn atomic_thread_free_claims_and_releases_ownership_bit() {
     assert!(field.load_relaxed().is_owned());
     assert!(!field.claim_ownership());
     let mut expected = field.load_relaxed();
-    while !field.release_ownership(&mut expected) {
-        assert!(expected.is_owned());
+    while let Err(observed) = field.release_ownership(expected) {
+        assert!(observed.is_owned());
+        expected = observed;
     }
     assert!(!field.load_relaxed().is_owned());
-    let mut expected = field.load_relaxed();
-    assert!(!field.release_ownership(&mut expected));
+    let expected = field.load_relaxed();
+    assert!(field.release_ownership(expected).is_err());
 }
 
 #[test]

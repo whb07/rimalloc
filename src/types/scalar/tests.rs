@@ -28,8 +28,6 @@ fn scalar_constructors_preserve_zero_and_upper_bound_values() {
     assert_eq!(UsableSize::new(usize::MAX).get(), usize::MAX);
     assert_eq!(UsedBlockCount::new(u16::MAX).get(), u16::MAX);
     assert_eq!(ReservedBlockCount::new(u16::MAX).get(), u16::MAX);
-    assert_eq!(NumaNode::new(i32::MAX).get(), i32::MAX);
-    assert_eq!(NumaNode::new(i32::MIN).get(), i32::MIN);
 }
 
 #[test]
@@ -114,16 +112,15 @@ fn page_capacity_checks_used_capacity_reserved_ordering() {
 
 #[test]
 fn numa_node_models_any_and_normalized_affinity() {
-    let any = NumaNode::any();
-    let node = NumaNode::new(5);
+    let any = NumaNode::Any;
+    let node = NumaNode::Node(5);
 
-    assert_eq!(any.get(), -1);
     assert!(any.is_any());
     assert!(!node.is_any());
-    assert!(NumaNode::new(2).is_suitable_for(any));
+    assert!(NumaNode::Node(2).is_suitable_for(any));
     assert!(any.is_suitable_for(node));
-    assert!(NumaNode::new(5).is_suitable_for(node));
-    assert!(!NumaNode::new(4).is_suitable_for(node));
+    assert!(NumaNode::Node(5).is_suitable_for(node));
+    assert!(!NumaNode::Node(4).is_suitable_for(node));
 }
 
 #[test]

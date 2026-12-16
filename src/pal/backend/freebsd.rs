@@ -41,13 +41,8 @@ pub(crate) use posix::thread_exit_key;
 pub(crate) struct Os;
 
 impl contract::Memory for Os {
-    fn mem_init(config: &mut OsMemConfig, _allow_thp: bool) {
-        posix::mem_init_page_size(config);
-        config.large_page_size = 0;
-        config.has_overcommit = true;
-        config.has_partial_free = true;
-        config.has_virtual_reserve = true;
-        config.has_transparent_huge_pages = false;
+    fn mem_init(_allow_thp: bool) -> OsMemConfig {
+        posix::mem_init_config()
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
@@ -117,8 +112,8 @@ impl contract::Services for Os {
     }
 
     #[cfg(not(miri))]
-    fn process_info(pinfo: &mut ProcessInfo) {
-        posix::process_info_kib(pinfo);
+    fn process_info(pinfo: ProcessInfo) -> ProcessInfo {
+        posix::process_info_kib(pinfo)
     }
 
     #[cfg(any(test, rimalloc_errno_get))]

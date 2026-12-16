@@ -141,15 +141,23 @@ fn option_interpretation_preserves_clamps_and_signed_sentinels() {
         );
         assert_eq!(
             CompatPolicy::page_candidate_limit_from_raw(raw),
-            PageReclaimLimit::new(raw)
+            if raw > 0 { raw as usize } else { 0 }
         );
         assert_eq!(
-            CompatPolicy::reclaim_limit_from_raw(raw),
-            PageReclaimLimit::new(raw)
+            PageReclaimLimit::from_raw(raw),
+            if raw < 0 {
+                PageReclaimLimit::Unlimited
+            } else {
+                PageReclaimLimit::Bounded(raw as usize)
+            }
         );
         assert_eq!(
-            CompatPolicy::reclaim_on_free_mode_from_raw(raw).is_enabled(),
+            crate::types::PageReclaimOnFree::from_raw(raw).is_enabled(),
             raw >= 0
+        );
+        assert_eq!(
+            crate::types::PageReclaimOnFree::from_raw(raw).is_cross_thread_allowed(),
+            raw == 1
         );
         let actual = CompatPolicy::thread_heap_policy_from_raw(raw, raw, raw);
         assert_eq!(actual.allow_page_reclaim(), raw >= 0);

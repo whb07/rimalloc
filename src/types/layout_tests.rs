@@ -35,7 +35,7 @@ fn pointer_wrappers_match_nonnull_layout() {
     assert_layout!(UserPtr, NonNull<core::ffi::c_void>);
     assert_layout!(ptr::PageStart, NonNull<u8>);
     assert_layout!(SliceStart, NonNull<u8>);
-    assert_layout!(OsMemPtr, NonNull<core::ffi::c_void>);
+    assert_layout!(OsMemPtr, NonNull<u8>);
 }
 
 #[test]
@@ -60,10 +60,7 @@ fn optional_pointer_wrappers_are_pointer_sized() {
     );
     assert_eq!(size_of::<Option<ptr::PageStart>>(), size_of::<*mut u8>());
     assert_eq!(size_of::<Option<SliceStart>>(), size_of::<*mut u8>());
-    assert_eq!(
-        size_of::<Option<OsMemPtr>>(),
-        size_of::<*mut core::ffi::c_void>()
-    );
+    assert_eq!(size_of::<Option<OsMemPtr>>(), size_of::<*mut u8>());
 }
 
 #[test]
@@ -75,8 +72,10 @@ fn scalar_wrappers_match_raw_layout() {
     assert_eq!(size_of::<Option<AllocatedBlock>>(), 2 * size_of::<usize>());
     assert_layout!(BlockSize, NonZeroUsize);
     assert_layout!(Alignment, NonZeroUsize);
-    assert_layout!(PageReclaimOnFree, i64);
-    assert_layout!(PageReclaimLimit, i64);
+    assert_eq!(size_of::<PageReclaimOnFree>(), 1);
+    assert_eq!(size_of::<PageReclaimLimit>(), 2 * size_of::<usize>());
+    assert_eq!(size_of::<PageQueueKind>(), size_of::<usize>());
+    assert_eq!(size_of::<PageQueue>(), 4 * size_of::<usize>());
     assert_layout!(UsedBlockCount, u16);
     assert_layout!(BatchLen, core::num::NonZeroU16);
     assert_layout!(PageCapacity, u16);
@@ -84,7 +83,7 @@ fn scalar_wrappers_match_raw_layout() {
     assert_layout!(Option<core::num::NonZeroU8>, u8);
     assert_layout!(Option<ThreadLocalKey>, usize);
     assert_layout!(Option<Alignment>, usize);
-    assert_layout!(NumaNode, i32);
+    assert_eq!(size_of::<NumaNode>(), 8);
     assert_layout!(OsPageSize, NonZeroUsize);
     assert_layout!(PageMapIndex, usize);
     assert_layout!(PageMapSubIndex, usize);

@@ -5,10 +5,7 @@ use core::ptr;
 
 use crate::allocator::init::{THEAP_EMPTY, current_thread_id, default_theap, heap_theap};
 use crate::allocator::options::error_message;
-use crate::allocator::page::{
-    bin_from_usable, malloc_generic_request, page_slice_start, page_start, page_usable_block_size,
-    resolve_theap_or_default,
-};
+use crate::allocator::page::{bin_from_usable, malloc_generic_request, resolve_theap_or_default};
 use crate::allocator::page_map::lookup_page;
 use crate::allocator::thread_heap::{
     should_guard_allocation, theap_available_small_page, theap_is_initialized,
@@ -157,18 +154,18 @@ pub(crate) unsafe fn page_alloc(
         crate::internal::alloc_debug_assert!(
             // SAFETY: the caller keeps the available page metadata live and
             // readable for this assertion-only block-size check.
-            unsafe { crate::allocator::page::page_block_size(page) } >= size
+            unsafe { page_ptr.block_size().get() } >= size
         );
         crate::internal::alloc_debug_assert!(ptr_is_aligned(
             // SAFETY: the caller keeps the page metadata and backing live for
             // this assertion-only slice-start projection.
-            unsafe { page_slice_start(page) },
+            unsafe { page_ptr.slice_start() },
             crate::allocator::page::DEFAULT_OS_PAGE_SIZE
         ));
         crate::internal::alloc_debug_assert!(
             // SAFETY: the caller keeps the page metadata and backing live for
             // these assertion-only start and page-map projections.
-            unsafe { lookup_page(page_start(page).cast()) == page }
+            unsafe { lookup_page(page_ptr.start().as_ptr().cast()) == page }
         );
     }
 
@@ -201,7 +198,7 @@ pub(crate) unsafe fn page_alloc(
     );
 
     // SAFETY: the page remains live with initialized block-size metadata.
-    let usable_size = unsafe { page_usable_block_size(page) };
+    let usable_size = unsafe { page_ptr.usable_block_size() };
     let bsize = usable_size.get();
     let req_size = size - PADDING_SIZE;
     let track_size = if PADDING_ENABLED { req_size } else { bsize };
@@ -225,7 +222,7 @@ pub(crate) unsafe fn page_alloc(
         // writable, so its allocation tag may be initialized.
         unsafe { crate::types::BlockTag::write_aligned_to(block_ptr) };
         // SAFETY: the page remains live with initialized huge-page metadata.
-        if unsafe { block_needs_debug_fill(page) } {
+        if unsafe { block_needs_debug_fill(page_ptr) } {
             // SAFETY: the popped non-huge block is exclusively writable for
             // its full usable size, which remains within the live page backing;
             // tracking marked it undefined immediately above.
@@ -293,7 +290,7 @@ pub(crate) unsafe fn page_alloc(
         }
         if PADDING_CHECK
             // SAFETY: the page remains live with initialized huge-page metadata.
-            && !unsafe { crate::allocator::page::page_is_huge(page) }
+            && !unsafe { page_ptr.is_huge() }
         {
             // SAFETY: `delta` was derived from the block and its padding
             // boundary, so the selected trailing bytes remain within the
@@ -472,10 +469,8 @@ unsafe fn theap_alloc_generic(
 /// # Safety
 /// `page` must be live initialized page metadata.
 #[inline(always)]
-pub(super) unsafe fn block_needs_debug_fill(page: *const crate::types::Page) -> bool {
-    cfg!(debug_assertions)
-        && !TRACK_ENABLED
-        && !unsafe { crate::allocator::page::page_is_huge(page) }
+pub(super) unsafe fn block_needs_debug_fill(page: crate::types::PagePtr) -> bool {
+    cfg!(debug_assertions) && !TRACK_ENABLED && !unsafe { page.is_huge() }
 }
 
 #[cold]

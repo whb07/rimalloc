@@ -1,5 +1,4 @@
 use super::*;
-use core::ffi::c_void;
 use core::mem::MaybeUninit;
 
 #[test]
@@ -18,7 +17,7 @@ fn memid_layout_and_zeroed_representation() {
 #[test]
 fn os_memid_round_trips_flags_and_fields() {
     let mut byte = 0u8;
-    let base = unsafe { OsMemPtr::new_unchecked((&mut byte as *mut u8).cast::<c_void>()) };
+    let base = OsMemPtr::from_non_null(NonNull::from_mut(&mut byte));
     let normal = MemId::os(
         Some(base),
         ReservedBytes::new(2048),
@@ -41,7 +40,7 @@ fn os_memid_round_trips_flags_and_fields() {
 #[test]
 fn external_and_meta_memids_round_trip() {
     let mut byte = 0u8;
-    let base = unsafe { OsMemPtr::new_unchecked((&mut byte as *mut u8).cast::<c_void>()) };
+    let base = OsMemPtr::from_non_null(NonNull::from_mut(&mut byte));
     let external = MemId::external(
         Some(base),
         ReservedBytes::new(8192),
@@ -62,7 +61,7 @@ fn external_and_meta_memids_round_trip() {
     assert_eq!(size.get(), 8192);
 
     let mut meta_byte = 0u8;
-    let meta_page = NonNull::new((&mut meta_byte as *mut u8).cast::<c_void>()).unwrap();
+    let meta_page = NonNull::from_mut(&mut meta_byte).cast::<MetaPage>();
     let meta = MemId::meta(meta_page, BlockIndex(7), NonZeroU32::new(3).unwrap());
 
     let MemId::Meta {

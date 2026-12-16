@@ -69,7 +69,7 @@ mod tests {
         }
         // SAFETY: each block is allocated and freed once on this thread.
         unsafe {
-            let blocks: [*mut c_void; 16] =
+            let blocks: [_; 16] =
                 core::array::from_fn(|_| crate::allocator::alloc::malloc(THP_ARENA_THRESHOLD / 8));
             assert!(blocks.iter().all(|p| !p.is_null()));
             assert!(THP_ARMED.load(Ordering::Relaxed));

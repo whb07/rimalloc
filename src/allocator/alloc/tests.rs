@@ -207,9 +207,10 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
             let p = heap_alloc_with_usable(heap, 3000, false)
                 .expect("guarded heap alloc")
                 .as_c_void();
-            let page = crate::allocator::page_map::lookup_page(p);
-            assert!(crate::allocator::page::page_has_interior_pointers(page));
-            block_size = crate::allocator::page::page_block_size(page);
+            let page =
+                crate::types::PagePtr::new(crate::allocator::page_map::lookup_page(p)).unwrap();
+            assert!(page.has_interior_pointers());
+            block_size = page.block_size().get();
             guarded.push(p as usize);
         }
         crate::allocator::heap::heap_destroy(heap);
@@ -456,9 +457,8 @@ fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
             let p = crate::allocator::aligned::alloc_aligned(64, 32);
             if !p.is_null()
                 && (p as usize).is_multiple_of(32)
-                && crate::allocator::page::page_has_interior_pointers(
-                    crate::allocator::page_map::lookup_page(p),
-                )
+                && crate::types::PagePtr::new(crate::allocator::page_map::lookup_page(p))
+                    .is_some_and(|page| page.has_interior_pointers())
             {
                 p
             } else {

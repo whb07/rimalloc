@@ -254,15 +254,14 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
 fn free_routes_flagged_pages_through_generic_free() {
     use crate::allocator::aligned::alloc_aligned;
     use crate::allocator::alloc::malloc;
-    use crate::allocator::page::page_is_in_full;
     unsafe {
         // Interior pointers: an over-aligned small allocation lands inside its block.
         let mut aligned = std::vec::Vec::new();
         let interior = loop {
             let p = alloc_aligned(40, 128);
             assert!(!p.is_null());
-            let page = lookup_page(p);
-            if page_has_interior_pointers(page) {
+            let page = PagePtr::new(lookup_page(p)).expect("allocated page");
+            if page.has_interior_pointers() {
                 break p;
             }
             aligned.push(p);
@@ -278,14 +277,15 @@ fn free_routes_flagged_pages_through_generic_free() {
 
         // A filled page goes to the full queue, or is abandoned once other threads exist.
         let blocks: std::vec::Vec<_> = (0..512).map(|_| malloc(1024)).collect();
-        let page = lookup_page(blocks[0]);
-        if page_is_in_full(page) {
+        let page_ptr = PagePtr::new(lookup_page(blocks[0])).expect("allocated page");
+        let page = page_ptr.as_ptr();
+        if page_ptr.is_in_full() {
             let used = (*page).used;
             free(blocks[0]);
             assert_eq!((*page).used, used - 1);
-            assert!(!page_is_in_full(page));
+            assert!(!page_ptr.is_in_full());
         } else {
-            assert!(crate::allocator::page::page_is_abandoned(page));
+            assert!(page_ptr.is_abandoned());
             free(blocks[0]);
         }
         for p in blocks.into_iter().skip(1) {
@@ -303,9 +303,9 @@ fn free_checks_cover_double_free_detection() {
     let mut fixture = FreeFixture::new(current_thread_owner(), PageFlags::new(0).unwrap());
     let _quiet_expected_errors = ShowErrorsGuard::disabled();
     unsafe {
-        let page = fixture.page().as_ptr();
+        let page = fixture.page();
         let block = fixture.block(0).as_ptr();
-        PagePtr::new_unchecked(page).set_free(AvailableFreeList::from_head(fixture.block(0)));
+        page.set_free(AvailableFreeList::from_head(fixture.block(0)));
         assert!(scan_lists_for_double_free(page, block));
     }
 }
@@ -343,12 +343,12 @@ fn prop_macos_classify_allocation_rejects_interior_and_foreign_ptrs() {
         unsafe {
             let p = malloc(size);
             assert!(!p.is_null());
-            let page = lookup_page(p);
+            let page = PagePtr::new(lookup_page(p)).expect("allocated page");
             let classified = macos_classify_allocation(p);
             let expected_usable = usable_size(p);
             assert_eq!(classified, Some(expected_usable));
 
-            if !page_has_interior_pointers(page) && expected_usable > 1 {
+            if !page.has_interior_pointers() && expected_usable > 1 {
                 let interior_off = rng.gen_range(1..expected_usable);
                 let interior = p.cast::<u8>().add(interior_off).cast::<c_void>();
                 assert_eq!(

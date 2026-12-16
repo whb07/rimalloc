@@ -116,13 +116,13 @@ impl contract::Memory for Os {
     const TRANSPARENT_HUGE_PAGES: bool = true;
     const ALLOW_THP_BY_DEFAULT: bool = cfg!(not(target_os = "android"));
 
-    fn mem_init(config: &mut OsMemConfig, allow_thp: bool) {
-        posix::mem_init_page_size(config);
-        config.large_page_size = LARGE_PAGE_SIZE;
-        config.has_overcommit = detect_overcommit();
-        config.has_partial_free = true;
-        config.has_virtual_reserve = true;
-        config.has_transparent_huge_pages = allow_thp && detect_thp();
+    fn mem_init(allow_thp: bool) -> OsMemConfig {
+        OsMemConfig {
+            large_page_size: LARGE_PAGE_SIZE,
+            has_overcommit: detect_overcommit(),
+            has_transparent_huge_pages: allow_thp && detect_thp(),
+            ..posix::mem_init_config()
+        }
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
@@ -345,8 +345,8 @@ impl contract::Services for Os {
     }
 
     #[cfg(not(miri))]
-    fn process_info(pinfo: &mut ProcessInfo) {
-        posix::process_info_kib(pinfo);
+    fn process_info(pinfo: ProcessInfo) -> ProcessInfo {
+        posix::process_info_kib(pinfo)
     }
 
     #[cfg(any(test, rimalloc_errno_get))]

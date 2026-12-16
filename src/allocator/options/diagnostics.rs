@@ -9,7 +9,7 @@ use crate::internal::DEBUG_MODE;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::stack_str::StackStr;
 use crate::pal::{self, ThreadSlot};
-use crate::types::{ALLOCATOR_VERSION, DiagnosticError};
+use crate::types::DiagnosticError;
 
 use super::{OptionId, storage};
 
@@ -120,7 +120,7 @@ impl Drop for RecurseGuard {
     }
 }
 
-fn fputs_inner(prefix: Option<&str>, message: &str) {
+fn write_parts(prefix: Option<&str>, message: &str) {
     if let Some(prefix) = prefix {
         out(prefix.as_bytes());
     }
@@ -128,25 +128,21 @@ fn fputs_inner(prefix: Option<&str>, message: &str) {
 }
 
 /// Writes `prefix`, if any, and `message` as one diagnostic message.
+#[cfg(rimalloc_os_process)]
 #[inline(never)]
 pub(crate) fn write_diagnostic_message(prefix: Option<&str>, message: &str) {
     let Some(_guard) = RecurseGuard::try_enter() else {
         return;
     };
-    fputs_inner(prefix, message);
+    write_parts(prefix, message);
 }
 
-fn fprintf(args: fmt::Arguments<'_>) {
-    let text = StackStr::<1024>::format(args);
-    write_diagnostic_message(None, text.as_str());
-}
-
-fn vfprintf(prefix: &str, args: fmt::Arguments<'_>) {
+fn write_fmt(prefix: Option<&str>, args: fmt::Arguments<'_>) {
     let Some(_guard) = RecurseGuard::try_enter() else {
         return;
     };
     let text = StackStr::<1024>::format(args);
-    fputs_inner(Some(prefix), text.as_str());
+    write_parts(prefix, text.as_str());
 }
 
 /// Calls `f` with `prefix`, extended by the thread id when not on the main thread.
@@ -160,8 +156,8 @@ fn with_thread_prefix(prefix: &str, f: impl FnOnce(&str)) {
     f(prefix);
 }
 
-fn vfprintf_thread(prefix: &str, args: fmt::Arguments<'_>) {
-    with_thread_prefix(prefix, |prefix| vfprintf(prefix, args));
+fn write_thread_prefixed(prefix: &str, args: fmt::Arguments<'_>) {
+    with_thread_prefix(prefix, |prefix| write_fmt(Some(prefix), args));
 }
 
 #[inline(never)]
@@ -169,7 +165,7 @@ pub(crate) fn verbose_message(args: fmt::Arguments<'_>) {
     if !storage::option_is_enabled(OptionId::Verbose) {
         return;
     }
-    vfprintf("mimalloc: ", args);
+    write_fmt(Some("mimalloc: "), args);
 }
 
 /// Error/warning throttle: always show when verbose, otherwise only when
@@ -190,7 +186,7 @@ fn show_error_message(args: fmt::Arguments<'_>) {
     if !should_show(&MAX_ERROR_COUNT, &ERROR_COUNT) {
         return;
     }
-    vfprintf_thread("mimalloc: error: ", args);
+    write_thread_prefixed("mimalloc: error: ", args);
 }
 
 #[inline(never)]
@@ -198,7 +194,7 @@ pub(crate) fn warning_message(args: fmt::Arguments<'_>) {
     if !should_show(&MAX_WARNING_COUNT, &WARNING_COUNT) {
         return;
     }
-    vfprintf_thread("mimalloc: warning: ", args);
+    write_thread_prefixed("mimalloc: warning: ", args);
 }
 
 #[inline(never)]
@@ -214,36 +210,43 @@ fn error_default(err: DiagnosticError) {
 }
 
 pub(crate) fn options_print() {
-    let vermajor = ALLOCATOR_VERSION / 10000;
-    let verminor = (ALLOCATOR_VERSION % 10000) / 100;
-    let verpatch = ALLOCATOR_VERSION % 100;
-    fprintf(format_args!(
-        "v{vermajor}.{verminor}.{verpatch} (Rust translation)\n"
-    ));
+    write_fmt(
+        None,
+        format_args!("rimalloc v{}\n", env!("CARGO_PKG_VERSION")),
+    );
 
     for option in storage::all_options() {
         let value = storage::option_get(option);
         let spec = storage::option_spec(option);
         let unit = if spec.uses_kib() { "KiB" } else { "" };
-        fprintf(format_args!("option '{}': {value} {unit}\n", spec.name));
+        write_fmt(
+            None,
+            format_args!("option '{}': {value} {unit}\n", spec.name),
+        );
     }
 
-    fprintf(format_args!(
-        "debug level : {}\n",
-        if cfg!(debug_assertions) { 2 } else { 0 }
-    ));
-    fprintf(format_args!(
-        "secure level: {}\n",
-        if crate::internal::SECURE_MODE { 4 } else { 0 }
-    ));
-    fprintf(format_args!(
-        "mem tracking: {}\n",
-        crate::internal::TRACK_ENABLED
-    ));
+    write_fmt(
+        None,
+        format_args!(
+            "debug level : {}\n",
+            if cfg!(debug_assertions) { 2 } else { 0 }
+        ),
+    );
+    write_fmt(
+        None,
+        format_args!(
+            "secure level: {}\n",
+            if crate::internal::SECURE_MODE { 4 } else { 0 }
+        ),
+    );
+    write_fmt(
+        None,
+        format_args!("mem tracking: {}\n", crate::internal::TRACK_ENABLED),
+    );
     if storage::option_get(OptionId::GuardedSampleRate) != 0 {
-        fprintf(format_args!("guarded build: enabled\n"));
+        write_fmt(None, format_args!("guarded build: enabled\n"));
     } else {
-        fprintf(format_args!("guarded build: disabled\n"));
+        write_fmt(None, format_args!("guarded build: disabled\n"));
     }
 }
 
@@ -257,9 +260,12 @@ pub(crate) fn assert_fail(assertion: &str, file: &str, line: u32, func: Option<&
         "mimalloc PANIC or ASSERT FAILED: at {file}:{line}, {func}\n  assertion: {assertion}\n"
     ));
     pal::write_stderr(msg.as_bytes());
-    fprintf(format_args!(
-        "mimalloc: assertion failed: at \"{file}\":{line}, {func}\n  assertion: \"{assertion}\"\n"
-    ));
+    write_fmt(
+        None,
+        format_args!(
+            "mimalloc: assertion failed: at \"{file}\":{line}, {func}\n  assertion: \"{assertion}\"\n"
+        ),
+    );
     pal::abort();
 }
 

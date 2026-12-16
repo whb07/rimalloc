@@ -15,13 +15,8 @@ use crate::allocator::init::{default_theap, page_associated_theap_peek, thread_i
 use crate::allocator::options::{OptionId, error_message, option_is_enabled};
 use crate::allocator::os::os_page_size_typed;
 use crate::allocator::page::{
-    MEDIUM_MAX_OBJ_SIZE, bin_from_usable, page_is_abandoned, page_move_from_full_queue,
-    reclaim_page_for_theap, retire_local_page,
-};
-use crate::allocator::page::{
-    block_ptr_is_guarded, page_all_free, page_block_size, page_has_interior_pointers,
-    page_is_abandoned_mapped, page_is_full, page_is_mostly_used, page_is_owned, page_is_singleton,
-    page_queue_for_size, page_thread_free, page_usable_block_size,
+    MEDIUM_MAX_OBJ_SIZE, bin_from_block_size, bin_from_usable, block_ptr_is_guarded,
+    page_move_from_full_queue, reclaim_page_for_theap, retire_local_page,
 };
 use crate::allocator::page_map::{lookup_page, lookup_registered_page};
 use crate::allocator::thread_heap::theap_is_initialized;
@@ -80,7 +75,7 @@ unsafe fn block_start_for_ptr(
     let start = unsafe { page.start() };
     let user_addr = user.as_ptr().addr();
     let diff = user_addr.wrapping_sub(start.as_ptr().addr());
-    let block_size = unsafe { page_block_size(page.as_ptr()) };
+    let block_size = unsafe { page.block_size().get() };
     let adjust = if block_size.is_power_of_two() {
         diff & (block_size - 1)
     } else {
@@ -106,14 +101,14 @@ unsafe fn block_start_for_ptr(
 /// - Threading: concurrent local mutation is excluded; only protocol atomic
 ///   remote publication of initialized links is permitted.
 /// - Unwind: diagnostic callback must not unwind.
-unsafe fn scan_lists_for_double_free(page: *const Page, block: *const Block) -> bool {
-    let page_ptr = unsafe { crate::types::PagePtr::new_unchecked(page.cast_mut()) };
-    let in_free = unsafe { free_list_contains(page, page_ptr.free().as_raw(), block) };
-    let in_local_free = unsafe { free_list_contains(page, page_ptr.local_free().as_raw(), block) };
-    let thread_free = unsafe { page_thread_free(page) };
-    let in_thread_free = unsafe { free_list_contains(page, thread_free, block) };
+unsafe fn scan_lists_for_double_free(page: crate::types::PagePtr, block: *const Block) -> bool {
+    let page_raw = page.as_ptr();
+    let in_free = unsafe { free_list_contains(page_raw, page.free().as_raw(), block) };
+    let in_local_free = unsafe { free_list_contains(page_raw, page.local_free().as_raw(), block) };
+    let thread_free = unsafe { page.thread_free_head() };
+    let in_thread_free = unsafe { free_list_contains(page_raw, thread_free, block) };
     if in_free || in_local_free || in_thread_free {
-        let block_size = unsafe { page_block_size(page) };
+        let block_size = unsafe { page.block_size().get() };
         // `block`/`block_size` are validated for the diagnostic; the
         // registered error callback is synchronous, non-unwinding, and does
         // not incompatibly reenter page/list mutation.
@@ -135,25 +130,20 @@ unsafe fn scan_lists_for_double_free(page: *const Page, block: *const Block) -> 
 /// page or hold its abandoned-page claim. Concurrent protocol remote-free publication may update
 /// the remote head only after initializing each readable link and must not relink an
 /// already-published node. Any registered diagnostic callback must not unwind.
-unsafe fn check_double_free(page: *const Page, block: *const Block) -> bool {
+unsafe fn check_double_free(page: crate::types::PagePtr, block: *const Block) -> bool {
     if !ENCODE_FREELIST || (!crate::internal::SECURE_MODE && !DEBUG_MODE) {
         return false;
     }
 
-    let keys = *unsafe { Page::keys(page) }.as_raw();
-    let n = unsafe { block_next_with_keys(page, block, &keys) };
-    let aligned = ((n as usize) & (INTPTR_SIZE - 1)) == 0;
-    if !aligned {
+    let keys = *unsafe { page.keys() }.as_raw();
+    let n = unsafe { block_next_with_keys(page.as_ptr(), block, &keys) };
+    if !n.addr().is_multiple_of(INTPTR_SIZE) {
         return false;
     }
     let same_page = if n.is_null() {
         true
     } else {
-        unsafe {
-            crate::types::PagePtr::new_unchecked(page.cast_mut())
-                .area()
-                .is_some_and(|area| area.contains(n))
-        }
+        unsafe { page.area().is_some_and(|area| area.contains(n)) }
     };
     if !same_page {
         return false;
@@ -175,19 +165,19 @@ unsafe fn check_double_free(page: *const Page, block: *const Block) -> bool {
 /// configuration must be initialized and stable. The page registration, metadata, and backing must
 /// not be concurrently torn down or released. No unwind is expected.
 pub(crate) unsafe fn page_usable_size_of(
-    page: *const Page,
+    page: crate::types::PagePtr,
     block: *const Block,
     is_guarded: bool,
 ) -> crate::types::UsableSize {
     if is_guarded {
-        let bsize = unsafe { page_block_size(page) };
+        let bsize = unsafe { page.block_size().get() };
         let os_page_size = os_page_size_typed().get();
         return crate::types::UsableSize::new(bsize)
             .checked_sub(os_page_size)
             .unwrap_or_else(|_| crate::types::UsableSize::new(0));
     }
     if !PADDING_ENABLED {
-        return unsafe { page_usable_block_size(page) };
+        return unsafe { page.usable_block_size() };
     }
 
     let decoded = unsafe { decode_padding(page, block) };
@@ -203,12 +193,12 @@ pub(crate) unsafe fn page_usable_size_of(
 }
 
 /// # Safety
-/// `page` must be nonnull and identify the live owning page of the freed block (pointer validity,
+/// `page` must identify the live owning page of the freed block (pointer validity,
 /// lifetime, initialization, ownership). The page's usable-size and
 /// block-size metadata must remain readable and stable (aliasing, threading), and the current
 /// thread's heap stats must be live and exclusively mutable (ownership, threading). No unwind is
 /// expected from stats helpers.
-unsafe fn record_free_stat(page: *const Page) {
+unsafe fn record_free_stat(page: crate::types::PagePtr) {
     if !crate::types::STATS_ENABLED {
         return;
     }
@@ -219,13 +209,13 @@ unsafe fn record_free_stat(page: *const Page) {
         return;
     }
 
-    let bsize = unsafe { page_usable_block_size(page) };
+    let bsize = unsafe { page.usable_block_size() };
     if bsize.get() <= LARGE_MAX_OBJ_SIZE {
         unsafe { (*theap).stats.malloc_normal.decrease(bsize.get()) };
         let bin = bin_from_usable(bsize);
         unsafe { (*theap).stats.malloc_bins[bin.as_usize()].decrease(1) };
     } else {
-        let page_block_size = unsafe { page_block_size(page) };
+        let page_block_size = unsafe { page.block_size().get() };
         unsafe { (*theap).stats.malloc_huge.decrease(page_block_size) };
     }
 }
@@ -258,18 +248,17 @@ impl LocalFreeMode {
 #[cold]
 #[inline(never)]
 unsafe fn free_block_local_empty(local_page: crate::types::LocalPage) {
-    let page = local_page.page().as_ptr();
-    if unsafe { crate::allocator::page::page_is_in_full(page) } {
+    let page_ptr = local_page.page();
+    let page = page_ptr.as_ptr();
+    if unsafe { page_ptr.is_in_full() } {
         let full_page = unsafe { local_page.into_full_after_classification() };
         let Ok(all_free) = full_page.try_mark_all_free() else {
             crate::internal::alloc_debug_assert!(false);
             return;
         };
         unsafe {
-            let pq = crate::allocator::page::page_queue_of(page);
-            let full_queue = crate::types::FullPageQueue::new_unchecked(
-                crate::types::PageQueuePtr::new_unchecked(pq),
-            );
+            let pq = crate::allocator::page::page_queue_of(page_ptr);
+            let full_queue = crate::types::FullPageQueue::new_unchecked(pq);
             let _ = crate::allocator::page::free_full_page(all_free, full_queue);
         }
     } else if unsafe { crate::allocator::page::page_retire_expire(page).is_none() } {
@@ -299,28 +288,28 @@ unsafe fn free_block_local(
     block_wrapper: crate::types::BlockForFree,
     mode: LocalFreeMode,
 ) {
-    let page = page_wrapper.page().as_ptr();
+    let page_ptr = page_wrapper.page();
     let block = block_wrapper.block().as_ptr();
     let was_guarded = block_wrapper.is_guarded();
     let check_full = mode.check_full();
 
-    let is_double_free = unsafe { check_double_free(page, block) };
+    let is_double_free = unsafe { check_double_free(page_ptr, block) };
     if is_double_free {
         return;
     }
     if !was_guarded {
-        unsafe { check_padding(page, block) };
+        unsafe { check_padding(page_ptr, block) };
     }
-    unsafe { record_free_stat(page) };
+    unsafe { record_free_stat(page_ptr) };
     if TRACK_ENABLED {
-        let usable = unsafe { page_usable_size_of(page, block, was_guarded).get() };
-        let poison_size = unsafe { page_block_size(page) };
+        let usable = unsafe { page_usable_size_of(page_ptr, block, was_guarded).get() };
+        let poison_size = unsafe { page_ptr.block_size().get() };
         unsafe {
             track_free_size(block.cast::<c_void>(), usable);
             track_mem_noaccess(block.cast::<c_void>(), poison_size);
         }
     } else if DEBUG_MODE && !was_guarded {
-        let block_size = unsafe { page_block_size(page) };
+        let block_size = unsafe { page_ptr.block_size().get() };
         unsafe {
             crate::pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, block_size);
         }
@@ -334,7 +323,7 @@ unsafe fn free_block_local(
     if used.get() == 0 {
         unsafe { free_block_local_empty(local_page) };
     } else if check_full {
-        let is_full = unsafe { crate::allocator::page::page_is_in_full(page) };
+        let is_full = unsafe { page_ptr.is_in_full() };
         if is_full {
             let full_page = unsafe { local_page.into_full_after_classification() };
             let _ = unsafe { page_move_from_full_queue(full_page) };
@@ -359,24 +348,23 @@ pub(crate) unsafe fn free_block_remote(
     block_wrapper: crate::types::BlockForFree,
 ) {
     let page_ptr = page_wrapper.page();
-    let page = page_ptr.as_ptr();
     let bp = block_wrapper.block();
     let block = bp.as_ptr();
     let was_guarded = block_wrapper.is_guarded();
 
     if !was_guarded {
-        unsafe { check_padding(page, block) };
+        unsafe { check_padding(page_ptr, block) };
     }
-    unsafe { record_free_stat(page) };
+    unsafe { record_free_stat(page_ptr) };
     if TRACK_ENABLED {
-        let usable = unsafe { page_usable_size_of(page, block, was_guarded).get() };
-        let poison_size = unsafe { page_block_size(page) };
+        let usable = unsafe { page_usable_size_of(page_ptr, block, was_guarded).get() };
+        let poison_size = unsafe { page_ptr.block_size().get() };
         unsafe {
             track_free_size(block.cast::<c_void>(), usable);
             track_mem_noaccess(block.cast::<c_void>(), poison_size);
         }
     } else if DEBUG_MODE && !was_guarded {
-        let usable = unsafe { page_usable_size_of(page, block, false).get() };
+        let usable = unsafe { page_usable_size_of(page_ptr, block, false).get() };
         let dbgsize = usable.min(MIB);
         unsafe {
             crate::pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, dbgsize);
@@ -386,7 +374,7 @@ pub(crate) unsafe fn free_block_remote(
     match unsafe { page_wrapper.push_remote_free(bp) } {
         crate::types::RemoteFreeTransition::Published => {}
         crate::types::RemoteFreeTransition::ClaimedAbandoned { page: owned, head } => {
-            crate::internal::alloc_debug_assert!(unsafe { page_is_abandoned(page) });
+            crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
             unsafe { collect_after_remote_free(owned, head).discard() };
         }
     }
@@ -414,7 +402,7 @@ unsafe fn unguard_block(
     let block_raw = block.block().as_ptr();
     let p_raw = p.as_ptr();
     crate::internal::alloc_debug_assert!(unsafe { block_ptr_is_guarded(block_raw, p_raw) });
-    crate::internal::alloc_debug_assert!(unsafe { page_has_interior_pointers(page_raw) });
+    crate::internal::alloc_debug_assert!(unsafe { page.has_interior_pointers() });
     crate::internal::alloc_debug_assert!(unsafe {
         p_raw.cast::<u8>().offset_from(block_raw.cast::<u8>())
             >= core::mem::size_of::<Block>() as isize
@@ -423,15 +411,15 @@ unsafe fn unguard_block(
         crate::types::BlockTag::is_guarded_raw(block_raw)
     });
 
-    let bsize = unsafe { page_block_size(page_raw) };
+    let bsize = unsafe { page.block_size().get() };
     let psize = os_page_size_typed().get();
     crate::internal::alloc_debug_assert!(bsize > psize);
     if unsafe { (*page_raw).memid.is_pinned() } {
         return;
     }
 
-    let gpage = unsafe { block_raw.cast::<u8>().add(bsize - psize).cast::<c_void>() };
-    if (gpage as usize).is_multiple_of(psize) {
+    let gpage = unsafe { block_raw.cast::<u8>().add(bsize - psize) };
+    if gpage.addr().is_multiple_of(psize) {
         unsafe { crate::allocator::os::os_unprotect(gpage, psize) };
     }
 }
@@ -494,15 +482,15 @@ unsafe fn locate_pointer(
     // SAFETY: the caller couples the live user allocation to this page and keeps its complete block,
     // interior-pointer, backing, and guard geometry stable for this coherent classification epoch.
     unsafe {
-        let page_raw = page.as_ptr();
         let user_raw = user.as_ptr();
+        let has_interior = page.has_interior_pointers();
 
-        let block = if page_has_interior_pointers(page_raw) || force_unalign {
+        let block = if has_interior || force_unalign {
             block_start_for_ptr(page, user)
         } else {
             page.start().block_at(user_raw.addr())
         };
-        if assert_block_start && !page_has_interior_pointers(page_raw) {
+        if assert_block_start && !has_interior {
             crate::internal::alloc_debug_assert!(
                 block_start_for_ptr(page, user).as_ptr() == user_raw.cast()
             );
@@ -643,8 +631,8 @@ pub(crate) unsafe fn validate_pointer(
     };
 
     if (DEBUG_MODE || cfg!(feature = "secure"))
-        && ((p as usize) & (INTPTR_SIZE - 1)) != 0
-        && !unsafe { page_has_interior_pointers(page_ptr.as_ptr()) }
+        && !p.addr().is_multiple_of(INTPTR_SIZE)
+        && !unsafe { page_ptr.has_interior_pointers() }
         && !option_is_enabled(OptionId::GuardedPrecise)
     {
         error_message(
@@ -899,7 +887,7 @@ unsafe fn macos_classify_allocation(p: *const c_void) -> Option<usize> {
         if !area.contains(p) {
             return None;
         }
-        let block_size = page_block_size(page.as_ptr());
+        let block_size = page.block_size().get();
         let capacity_bytes = (page.capacity().get() as usize).saturating_mul(block_size);
         let offset_in_page = p.cast::<u8>().offset_from(area.start().as_ptr()) as usize;
         if offset_in_page >= capacity_bytes {
@@ -907,19 +895,10 @@ unsafe fn macos_classify_allocation(p: *const c_void) -> Option<usize> {
         }
         let user = crate::types::UserPtr::new_unchecked(p.cast_mut());
         let block = block_start_for_ptr(page, user);
-        if !page_has_interior_pointers(page.as_ptr()) && block.as_ptr().cast_const() != p.cast() {
+        if !page.has_interior_pointers() && block.as_ptr().cast_const() != p.cast() {
             return None;
         }
-        let is_guarded = block_ptr_is_guarded(block.as_ptr(), user.as_ptr());
-        let size = page_usable_size_of(page.as_ptr(), block.as_ptr(), is_guarded);
-        let adjust = user
-            .as_ptr()
-            .cast::<u8>()
-            .offset_from(block.as_ptr().cast::<u8>()) as usize;
-        if adjust > size.get() {
-            return None;
-        }
-        Some(size.get() - adjust)
+        block_usable_size_from_user(page, block, user).map(crate::types::UsableSize::get)
     }
 }
 
@@ -1035,30 +1014,51 @@ pub(crate) unsafe fn try_collect_remote_free_list(page: *mut Page, mt_free: *mut
     }
 }
 
+/// Compute the remaining usable bytes from `user` inside `block` on `page`,
+/// returning `None` if `user` lies before `block` or past the block's usable end.
+///
 /// # Safety
-/// `page` must identify the live page containing the nonnull allocation address `p`. The page's
-/// backing, start, block-size, interior-pointer, guard, and usable-size metadata must remain readable
-/// and stable through the query, without concurrent free, realloc, page-map teardown, or backing
-/// release. The derived block must precede or equal `p` within the same live user allocation.
-unsafe fn page_usable_aligned_size_of(
-    page: *const Page,
-    p: *const c_void,
-) -> crate::types::UsableSize {
-    // SAFETY: the contract couples this nonnull user address to the live page and keeps its backing,
-    // block, guard, and usable-size geometry stable for this direct aligned-size calculation.
+/// `block` must be the live block start in `page` for `user`, with stable page
+/// block-size, guard, and padding metadata through the query.
+#[inline]
+unsafe fn block_usable_size_from_user(
+    page: crate::types::PagePtr,
+    block: crate::types::BlockPtr,
+    user: crate::types::UserPtr,
+) -> Option<crate::types::UsableSize> {
     unsafe {
-        let page_ptr = crate::types::PagePtr::new_unchecked(page.cast_mut());
-        let user = crate::types::UserPtr::new_unchecked(p.cast_mut());
-        let block = block_start_for_ptr(page_ptr, user);
         let is_guarded = block_ptr_is_guarded(block.as_ptr(), user.as_ptr());
         let size = page_usable_size_of(page, block.as_ptr(), is_guarded);
         let adjust = user
             .as_ptr()
             .cast::<u8>()
             .offset_from(block.as_ptr().cast::<u8>());
-        crate::internal::alloc_debug_assert!(adjust >= 0 && adjust as usize <= size.get());
-        size.checked_sub(adjust as usize)
-            .unwrap_or_else(|_| crate::types::UsableSize::new(0))
+        let adjust = usize::try_from(adjust).ok()?;
+        size.checked_sub(adjust).ok()
+    }
+}
+
+/// # Safety
+/// `page` must identify the live page containing the nonnull allocation address `p`. The page's
+/// backing, start, block-size, interior-pointer, guard, and usable-size metadata must remain readable
+/// and stable through the query, without concurrent free, realloc, page-map teardown, or backing
+/// release. The derived block must precede or equal `p` within the same live user allocation.
+unsafe fn page_usable_aligned_size_of(
+    page: crate::types::PagePtr,
+    p: *const c_void,
+) -> crate::types::UsableSize {
+    // SAFETY: the contract couples this nonnull user address to the live page and keeps its backing,
+    // block, guard, and usable-size geometry stable for this direct aligned-size calculation.
+    unsafe {
+        let user = crate::types::UserPtr::new_unchecked(p.cast_mut());
+        let block = block_start_for_ptr(page, user);
+        match block_usable_size_from_user(page, block, user) {
+            Some(usable) => usable,
+            None => {
+                crate::internal::alloc_debug_assert!(false);
+                crate::types::UsableSize::new(0)
+            }
+        }
     }
 }
 
@@ -1076,7 +1076,7 @@ pub(crate) unsafe fn usable_size_from_validated_location(
     unsafe {
         let located = location.located_block();
         let was_guarded = located.was_guarded() == crate::types::WasGuarded::Yes;
-        let size = page_usable_size_of(page.as_ptr(), located.block().as_ptr(), was_guarded);
+        let size = page_usable_size_of(page, located.block().as_ptr(), was_guarded);
         let adjust = located.offset().0;
         if adjust == 0 {
             return size;
@@ -1100,13 +1100,13 @@ pub(crate) unsafe fn usable_size_typed(
     page: *const Page,
 ) -> crate::types::UsableSize {
     unsafe {
-        if page.is_null() {
+        let Some(page_ptr) = crate::types::PagePtr::new(page.cast_mut()) else {
             return crate::types::UsableSize::new(0);
-        }
-        if !page_has_interior_pointers(page) {
-            page_usable_size_of(page, p.cast(), false)
+        };
+        if !page_ptr.has_interior_pointers() {
+            page_usable_size_of(page_ptr, p.cast(), false)
         } else {
-            page_usable_aligned_size_of(page, p)
+            page_usable_aligned_size_of(page_ptr, p)
         }
     }
 }

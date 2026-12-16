@@ -76,7 +76,7 @@ pub(super) unsafe fn unsafe_destroy_all() {
 
     unsafe {
         destroy_all_arenas(subproc);
-        crate::allocator::page_map::page_map_destroy(subproc.as_ptr());
+        crate::allocator::page_map::page_map_destroy(subproc);
     }
 }
 

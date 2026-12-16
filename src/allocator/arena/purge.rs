@@ -76,14 +76,14 @@ unsafe fn arena_schedule_purge(arena: ArenaPtr, range: crate::types::SliceRange)
 /// allocation returned by this allocator and not yet freed. The caller must own its free transition,
 /// and any arena, subprocess, metadata, or OS allocation named by `memid` must remain initialized
 /// and stable for the call.
-pub(crate) unsafe fn arenas_free_slices(p: *mut c_void, size: usize, memid: crate::types::MemId) {
+pub(crate) unsafe fn arenas_free_slices(p: *mut u8, size: usize, memid: crate::types::MemId) {
     if p.is_null() || size == 0 {
         return;
     }
 
     // SAFETY: `(p, size)` is the live allocation range from the contract; tracking is invalidated
     // before its backing is returned.
-    unsafe { track_mem_undefined(p, size) };
+    unsafe { track_mem_undefined(p.cast(), size) };
     match memid {
         crate::types::MemId::Os { .. } => {
             // SAFETY: the decoded OS memid and `(p, size)` still identify the caller-owned live
@@ -189,11 +189,7 @@ unsafe fn arena_purge_range(arena: ArenaPtr, range: crate::types::SliceRange) ->
     let purge_run = |run_start: usize, run_len: usize| -> bool {
         let run_size = size_of_slices(run_len);
         // SAFETY: `run_start..run_start + run_len` lies within `range`.
-        let run_p = unsafe {
-            arena_slice_start(arena_ptr, run_start)
-                .as_ptr()
-                .cast::<c_void>()
-        };
+        let run_p = unsafe { arena_slice_start(arena_ptr, run_start).as_ptr() };
         // SAFETY: `run_p..run_p + run_size` is a contiguous committed sub-run of `range`.
         let decommitted = unsafe { crate::allocator::os::os_purge(run_p, run_size) };
         if decommitted {
@@ -255,28 +251,26 @@ unsafe fn arena_try_purge_range(arena: ArenaPtr, range: crate::types::SliceRange
 }
 
 /// # Safety
-/// `arena` and every subrange of `range` must satisfy `arena_try_purge_range`. `any_purged` must
-/// be exclusively writable for this synchronous visit.
-unsafe fn arena_try_purge_visit(
-    arena: ArenaPtr,
-    range: crate::types::SliceRange,
-    any_purged: &mut bool,
-) {
+/// `arena` and every subrange of `range` must satisfy `arena_try_purge_range`.
+unsafe fn arena_try_purge_visit(arena: ArenaPtr, range: crate::types::SliceRange) -> bool {
     // SAFETY: the caller supplies the live arena/bitmap/backing epoch for the complete range.
     if unsafe { arena_try_purge_range(arena, range) } {
-        *any_purged = true;
-    } else if range.count_usize() > 1 {
-        for i in 0..range.count_usize() {
-            let Ok(single) = range.single_at_offset(i) else {
-                crate::internal::alloc_debug_assert!(false);
-                continue;
-            };
-            // SAFETY: `single` is an in-bounds subrange and inherits the caller's live arena,
-            // backing, bitmap, and no-teardown guarantees.
-            let purged = unsafe { arena_try_purge_range(arena, single) };
-            *any_purged = *any_purged || purged;
-        }
+        return true;
     }
+    if range.count_usize() <= 1 {
+        return false;
+    }
+    let mut any_purged = false;
+    for i in 0..range.count_usize() {
+        let Ok(single) = range.single_at_offset(i) else {
+            crate::internal::alloc_debug_assert!(false);
+            continue;
+        };
+        // SAFETY: `single` is an in-bounds subrange and inherits the caller's live arena,
+        // backing, bitmap, and no-teardown guarantees.
+        any_purged |= unsafe { arena_try_purge_range(arena, single) };
+    }
+    any_purged
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,7 +342,7 @@ unsafe fn arena_try_purge(arena: ArenaPtr, now: i64, mode: PurgeMode) -> PurgeOu
     let purge_map = unsafe { Bitmap::from_raw((*arena).slices_purge) };
     let _ = purge_map.drain_aligned_ranges(minslices, |slice_index, slice_count| {
         if let Ok(range) = crate::types::SliceRange::new(slice_index, slice_count, arena_slices) {
-            unsafe { arena_try_purge_visit(arena_ptr, range, &mut any_purged) };
+            any_purged |= unsafe { arena_try_purge_visit(arena_ptr, range) };
         } else {
             crate::internal::alloc_debug_assert!(false);
         }

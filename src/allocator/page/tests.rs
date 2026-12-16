@@ -86,7 +86,7 @@ fn generic_allocations_keep_c_maintenance_cadence() {
 const LARGE_WSIZE_MAX_FOR_BIN_TEST: usize = (4 * 1024 * 1024) / INTPTR_SIZE;
 
 fn upstream_bin4(size: usize) -> u8 {
-    let wsize = words_for_bytes(size);
+    let wsize = crate::internal::words_for_bytes(size);
     if wsize <= 1 {
         return 1;
     }
@@ -190,12 +190,9 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         normal_queue.set_last(Some(normal));
         normal_queue.set_count(1);
         assert!(page_queue_is_valid(owner, normal_queue));
-        assert_eq!(page_bin(normal_raw), bin_from_block_size(block_size));
-        assert_eq!(
-            theap_page_queue_of(theap_raw, normal_raw),
-            normal_queue.as_ptr()
-        );
-        assert_eq!(page_queue_of(normal_raw), normal_queue.as_ptr());
+        assert_eq!(page_bin(normal), bin_from_block_size(block_size));
+        assert_eq!(theap_page_queue_of(owner.ptr(), normal), normal_queue);
+        assert_eq!(page_queue_of(normal), normal_queue);
 
         let huge_queue = owner.ptr().page_queue(Bin::new_unchecked(BIN_HUGE as u16));
         let huge_block_size =
@@ -218,12 +215,9 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         huge_queue.set_last(Some(huge));
         huge_queue.set_count(1);
         assert!(page_queue_is_valid(owner, huge_queue));
-        assert_eq!(page_bin(huge_raw).as_usize(), BIN_HUGE);
-        assert_eq!(
-            theap_page_queue_of(theap_raw, huge_raw),
-            huge_queue.as_ptr()
-        );
-        assert_eq!(page_queue_of(huge_raw), huge_queue.as_ptr());
+        assert_eq!(page_bin(huge).as_usize(), BIN_HUGE);
+        assert_eq!(theap_page_queue_of(owner.ptr(), huge), huge_queue);
+        assert_eq!(page_queue_of(huge), huge_queue);
 
         let full_queue = owner.ptr().page_queue(Bin::new_unchecked(BIN_FULL as u16));
         let full_raw = full_page.as_mut_ptr();
@@ -244,11 +238,47 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         full_queue.set_last(Some(full));
         full_queue.set_count(1);
         assert!(page_queue_is_valid(owner, full_queue));
-        assert_eq!(page_bin(full_raw).as_usize(), BIN_FULL);
-        assert_eq!(
-            theap_page_queue_of(theap_raw, full_raw),
-            full_queue.as_ptr()
-        );
-        assert_eq!(page_queue_of(full_raw), full_queue.as_ptr());
+        assert_eq!(page_bin(full).as_usize(), BIN_FULL);
+        assert_eq!(theap_page_queue_of(owner.ptr(), full), full_queue);
+        assert_eq!(page_queue_of(full), full_queue);
     }
+}
+
+#[test]
+fn const_bin_sizes_and_direct_cache_ranges_partition_small_bins() {
+    for bin in 0..BIN_HUGE {
+        assert_eq!(
+            Some(bins::bin_block_size(bin)),
+            unsafe { (*crate::allocator::init::THEAP_EMPTY.as_ptr()).pages[bin].block_size() }
+                .map(crate::types::BlockSize::get)
+        );
+    }
+    assert!(unsafe { (*crate::allocator::init::THEAP_EMPTY.as_ptr()).pages[BIN_HUGE].is_huge() });
+    assert!(unsafe { (*crate::allocator::init::THEAP_EMPTY.as_ptr()).pages[BIN_FULL].is_full() });
+
+    let max_direct = SMALL_SIZE_MAX / core::mem::size_of::<usize>();
+    let mut covered = [false; crate::types::PAGES_DIRECT];
+    for bin in 1..BIN_HUGE {
+        let block_size = bins::bin_block_size(bin);
+        if block_size > SMALL_SIZE_MAX {
+            break;
+        }
+        if bins::bin_index_for_size(block_size) != bin {
+            continue;
+        }
+        let end = direct_bin_from_size(block_size).as_usize();
+        let start = bins::direct_cache_start(bin, end);
+        assert!(start <= end);
+        for (idx, slot) in covered.iter_mut().enumerate().take(end + 1).skip(start) {
+            assert!(!*slot, "duplicate direct bin coverage at {idx}");
+            assert_eq!(
+                bins::bin_index_for_wsize(idx),
+                bin,
+                "direct slot {idx} should map to bin {bin}"
+            );
+            *slot = true;
+        }
+    }
+    assert!(covered[..=max_direct].iter().all(|&c| c));
+    assert!(covered[max_direct + 1..].iter().all(|&c| !c));
 }

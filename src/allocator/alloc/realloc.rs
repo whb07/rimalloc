@@ -53,12 +53,11 @@ pub(crate) unsafe fn zero_grown_tail(block: AllocatedBlock, preserved: usize) {
     // for the word that linked the block in the free list — and guarded
     // blocks when padding fills write `0xDE` into slack overlapping the user
     // buffer before `guard_block_ptr` places `p`.
+    let page_ptr = unsafe { crate::types::PagePtr::new_unchecked(page) };
     let rest = if unsafe {
         (*page).free_is_zero
-            && !block_needs_debug_fill(page)
-            && !(crate::types::PADDING_CHECK
-                && GUARDED_MODE
-                && crate::allocator::page::page_has_interior_pointers(page))
+            && !block_needs_debug_fill(page_ptr)
+            && !(crate::types::PADDING_CHECK && GUARDED_MODE && page_ptr.has_interior_pointers())
     } {
         size_of::<Block>().min(usable).saturating_sub(preserved)
     } else {
@@ -132,7 +131,7 @@ unsafe fn theap_realloc_validated(
             && newsize > 0
             // SAFETY: numeric checks above short-circuit before the old-page
             // and current-heap metadata reads; the caller keeps both stable.
-            && unsafe { page_heap(old.page().as_ptr()) == theap_heap(theap.ptr().as_ptr()) }
+            && unsafe { page_heap(old.page()).as_ptr() == theap_heap(theap.ptr().as_ptr()) }
         {
             // SAFETY: `old.ptr()` is the live non-null old allocation kept in place.
             let block = AllocatedBlock::new(

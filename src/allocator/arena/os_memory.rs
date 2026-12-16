@@ -6,18 +6,15 @@
 use super::metadata::init_arena;
 use super::*;
 
-fn align_managed_memory(start: *mut c_void, size: usize) -> Option<(*mut c_void, usize)> {
+fn align_managed_memory(start: *mut u8, size: usize) -> Option<(*mut u8, usize)> {
     let address = start.addr();
-    let remainder = address % ARENA_SLICE_SIZE;
-    if remainder == 0 {
-        return Some((start, size));
-    }
-    let adjustment = ARENA_SLICE_SIZE - remainder;
-    let aligned_address = address.checked_add(adjustment)?;
-    if adjustment >= size || size - adjustment < ARENA_SLICE_SIZE {
+    let aligned_address = address.checked_next_multiple_of(ARENA_SLICE_SIZE)?;
+    let adjustment = aligned_address - address;
+    let remaining = size.checked_sub(adjustment)?;
+    if remaining < ARENA_SLICE_SIZE {
         return None;
     }
-    Some((start.map_addr(|_| aligned_address), size - adjustment))
+    Some((start.with_addr(aligned_address), remaining))
 }
 
 /// Commit the backing bytes for one already-claimed arena slice range.
@@ -35,11 +32,7 @@ pub(super) unsafe fn arena_commit(
 ) -> Option<crate::types::InitiallyZero> {
     // SAFETY: the claimed range is within the caller-stabilized arena backing;
     // its start slice therefore projects a valid commit-range address.
-    let start = unsafe {
-        arena_slice_start(arena, range.start_usize())
-            .as_ptr()
-            .cast::<c_void>()
-    };
+    let start = unsafe { arena_slice_start(arena, range.start_usize()).as_ptr() };
     unsafe { os_commit(start, commit_size.get()) }.ok()
 }
 
@@ -264,13 +257,7 @@ unsafe fn reserve_os_arena(
         // allocation is released using its exact size and actual MemId initial
         // commit charge, and any overcommit pre-adjustment is restored.
         unsafe {
-            os_free_with_commit(
-                start,
-                size,
-                memid.initially_committed(),
-                memid,
-                ptr::null_mut(),
-            );
+            os_free_with_commit(start, size, memid.initially_committed(), memid, None);
             if deferred_overcommit {
                 (*subproc).stats.committed.adjust_increase(size);
             }
@@ -311,7 +298,7 @@ pub(crate) fn reserve_os_memory(
         reserve_os_arena(
             SubprocPtr::new_unchecked(current_subproc()),
             crate::types::ReservedBytes::new(size),
-            crate::types::NumaNode::any(),
+            crate::types::NumaNode::Any,
             crate::types::InitiallyCommitted(commit),
             crate::types::AllowPinned::new(allow_large),
         )
@@ -337,7 +324,6 @@ unsafe fn register_managed_arena(
     numa_node: crate::types::NumaNode,
     memid: crate::types::MemId,
 ) -> bool {
-    let subproc = subproc.as_ptr();
     let start = start.as_ptr();
     let size = size.get();
     let Some((start, size)) = align_managed_memory(start, size) else {
@@ -378,16 +364,16 @@ unsafe fn register_managed_arena(
         return false;
     };
     // SAFETY: the caller's managed-memory contract covers this aligned range.
-    !unsafe {
+    unsafe {
         init_arena(
-            SubprocPtr::new_unchecked(subproc),
+            subproc,
             OsMemPtr::new_unchecked(start),
             typed_slice_count,
             numa_node,
             memid,
         )
     }
-    .is_null()
+    .is_some()
 }
 
 /// Registers memory that the embedder donates as one arena. The memory is
@@ -399,17 +385,17 @@ unsafe fn register_managed_arena(
 /// only if every byte of it is zero. Backing teardown and non-protocol mutation
 /// must not race allocator use.
 #[cfg(rimalloc_pal = "hooks")]
-pub(crate) unsafe fn manage_os_memory(start: *mut c_void, size: usize, is_zero: bool) -> bool {
+pub(crate) unsafe fn manage_os_memory(start: *mut u8, size: usize, is_zero: bool) -> bool {
+    let Some(start_ptr) = crate::types::OsMemPtr::new(start) else {
+        return false;
+    };
     let memid = crate::types::MemId::external(
-        crate::types::OsMemPtr::new(start),
+        Some(start_ptr),
         crate::types::ReservedBytes::new(size),
         crate::types::InitiallyCommitted(true),
         crate::types::InitiallyZero(is_zero),
         crate::types::Pinned(true),
     );
-    let Some(start_ptr) = crate::types::OsMemPtr::new(start) else {
-        return false;
-    };
     // SAFETY: the caller keeps the external backing valid; allocator-owned
     // subprocess state remains live during registration.
     unsafe {
@@ -417,7 +403,7 @@ pub(crate) unsafe fn manage_os_memory(start: *mut c_void, size: usize, is_zero: 
             SubprocPtr::new_unchecked(current_subproc()),
             start_ptr,
             crate::types::ReservedBytes::new(size),
-            crate::types::NumaNode::any(),
+            crate::types::NumaNode::Any,
             memid,
         )
     }
@@ -430,16 +416,16 @@ mod tests {
     #[test]
     fn managed_memory_alignment_checks_size_and_address_boundaries() {
         let slice = ARENA_SLICE_SIZE;
-        let aligned = ptr::without_provenance_mut::<c_void>(slice);
+        let aligned = ptr::without_provenance_mut::<u8>(slice);
         assert_eq!(align_managed_memory(aligned, slice), Some((aligned, slice)));
 
-        let misaligned = ptr::without_provenance_mut::<c_void>(1);
+        let misaligned = ptr::without_provenance_mut::<u8>(1);
         let (start, size) = align_managed_memory(misaligned, 2 * slice).unwrap();
         assert_eq!(start.addr(), slice);
         assert_eq!(size, slice + 1);
         assert_eq!(align_managed_memory(misaligned, slice), None);
 
-        let overflowing = ptr::without_provenance_mut::<c_void>(usize::MAX);
+        let overflowing = ptr::without_provenance_mut::<u8>(usize::MAX);
         assert_eq!(align_managed_memory(overflowing, usize::MAX), None);
     }
 }

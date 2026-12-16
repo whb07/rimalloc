@@ -21,17 +21,20 @@ pub(super) unsafe fn arena_range_is_after_info_slices(
 /// `heap` and `arena` must remain live and belong to the same subproc. The arena
 /// must have a stable registered index in bounds for the heap's initialized
 /// atomic arena-page table. A non-null loaded result remains only a raw snapshot.
-pub(super) unsafe fn heap_arena_pages(heap: HeapPtr, arena: ArenaPtr) -> *mut ArenaPages {
+pub(super) unsafe fn heap_arena_pages(
+    heap: HeapPtr,
+    arena: ArenaPtr,
+) -> Option<core::ptr::NonNull<ArenaPages>> {
     let arena = arena.as_ptr();
     // SAFETY: the caller keeps the registered arena prefix live with its
     // initialized table index stable and in range.
     let arena_idx = unsafe { Arena::index_typed(arena) };
     // SAFETY: the borrowed heap remains live and owns the initialized atomic
     // cell at the checked arena index; acquire pairs with table publication.
-    unsafe {
+    core::ptr::NonNull::new(unsafe {
         HeapMeta::arena_pages_slot(heap.as_ptr(), arena_idx)
             .load(core::sync::atomic::Ordering::Acquire)
-    }
+    })
 }
 
 /// An operation-scoped snapshot of a page's validated arena membership.
@@ -52,16 +55,14 @@ impl PageArenaMembership {
         let page_raw = page.as_ptr();
         // SAFETY: the caller keeps the owned page metadata live with an
         // initialized atomic ownership word for this predicate.
-        crate::internal::alloc_debug_assert!(unsafe { page_is_owned(page_raw) });
+        crate::internal::alloc_debug_assert!(unsafe { page.is_owned() });
         // SAFETY: the caller stabilizes this live page's initialized MemId for
         // the complete membership lookup.
         let arena_mem = (unsafe { (*page_raw).memid.as_arena() })?;
         let arena = arena_mem.arena();
         // SAFETY: the caller stabilizes the page's live initialized heap field;
         // the decoded arena belongs to that heap's subproc and stays registered.
-        let arena_pages =
-            unsafe { heap_arena_pages(HeapPtr::new_unchecked(page_heap(page_raw)), arena) };
-        let arena_pages = core::ptr::NonNull::new(arena_pages)?;
+        let arena_pages = unsafe { heap_arena_pages(page_heap(page), arena) }?;
         let range = arena_mem.range();
         // SAFETY: the non-null table and its published bitmap remain live; the
         // decoded typed range supplies its checked in-table start bit.
@@ -94,16 +95,18 @@ impl PageArenaMembership {
 /// published arena-page table and bitmap must remain live and atomically
 /// accessible for the lookup; concurrent destruction is excluded.
 pub(super) unsafe fn heap_has_page(heap: HeapPtr, arena: ArenaPtr, page: PagePtr) -> bool {
-    let arena_pages = unsafe { heap_arena_pages(heap, arena) };
+    let Some(arena_pages) = (unsafe { heap_arena_pages(heap, arena) }) else {
+        return false;
+    };
     // SAFETY: the caller keeps this live page's initialized MemId stable for
     // the arena identity and slice-start membership checks.
     match unsafe { (*page.as_ptr()).memid.as_arena() } {
         Some(a) => {
             a.arena() == arena
-                && !arena_pages.is_null()
                 // SAFETY: the acquire-loaded non-null table and its bitmap stay
                 // live, and the typed arena range supplies an in-table start bit.
-                && unsafe { Bitmap::from_raw((*arena_pages).pages) }.is_set(a.range().start_usize())
+                && unsafe { Bitmap::from_raw((*arena_pages.as_ptr()).pages) }
+                    .is_set(a.range().start_usize())
         }
         None => false,
     }
@@ -171,19 +174,20 @@ pub(super) unsafe fn arena_page_at_slice(arena: ArenaPtr, slice_index: usize) ->
 }
 
 pub(super) unsafe fn create_arena_memid(
-    arena: *mut Arena,
+    arena: ArenaPtr,
     range: crate::types::SliceRange,
 ) -> crate::types::MemId {
+    let arena_raw = arena.as_ptr();
     let slice_index = range.start_usize();
     let slice_count = range.count_usize();
     crate::internal::alloc_debug_assert!(slice_count > 0);
-    crate::internal::alloc_debug_assert!(slice_index < unsafe { (*arena).slice_count });
+    crate::internal::alloc_debug_assert!(slice_index < unsafe { (*arena_raw).slice_count });
     crate::types::MemId::arena(
-        unsafe { crate::types::ArenaPtr::new_unchecked(arena) },
+        arena,
         range,
         crate::types::InitiallyCommitted(false),
         crate::types::InitiallyZero(false),
-        crate::types::Pinned(unsafe { (*arena).memid.is_pinned() }),
+        crate::types::Pinned(unsafe { (*arena_raw).memid.is_pinned() }),
     )
 }
 

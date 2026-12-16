@@ -59,6 +59,5 @@ pub(super) fn process_info() -> ProcessInfo {
     }
     pinfo.current_rss = pinfo.current_commit;
     pinfo.peak_rss = pinfo.peak_commit;
-    pal::process_info(&mut pinfo);
-    pinfo
+    pal::process_info(pinfo)
 }

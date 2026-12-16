@@ -1,7 +1,6 @@
 //! Page free-list extension (sequential and secure randomized) and on-demand
 //! slice commitment.
 
-use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
 
@@ -12,10 +11,7 @@ use crate::types::{
     Block, PAGE_MIN_COMMIT_SIZE, Page, PageBlockLayout, PageBlockRange, PagePtr, STATS_ENABLED,
 };
 
-use super::{
-    MAX_SLICE_SHIFT, MIN_SLICES, page_set_slice_committed, page_slice_committed,
-    page_slice_offset_of, page_slice_start,
-};
+use super::{MAX_SLICE_SHIFT, MIN_SLICES, page_set_slice_committed, page_slice_committed};
 
 #[inline]
 /// # Safety
@@ -51,10 +47,7 @@ unsafe fn extend_free_list_secure(
     crate::internal::alloc_debug_assert!(
         capacity.as_usize() + extend <= unsafe { page.reserved().as_usize() }
     );
-    let mut shift = MAX_SLICE_SHIFT;
-    while (extend >> shift) == 0 {
-        shift -= 1;
-    }
+    let shift = (extend.ilog2() as usize).min(MAX_SLICE_SHIFT);
     let slice_count = 1usize << shift;
     let slice_extend = extend / slice_count;
     crate::internal::alloc_debug_assert!(slice_extend >= 1);
@@ -239,7 +232,7 @@ pub(super) unsafe fn page_extend_free(
         // SAFETY: the page-slice start and stable geometry place `needed_size` within this page's
         // allocation; this computes the same page-relative extent used by the commit policy.
         let needed_commit = align_up(
-            unsafe { page_slice_offset_of(page, needed_size) },
+            unsafe { page_ptr.slice_offset_of(needed_size) },
             PAGE_MIN_COMMIT_SIZE,
         );
         if needed_commit > committed.get() {
@@ -252,24 +245,18 @@ pub(super) unsafe fn page_extend_free(
             // from the stable slice geometry. OS configuration, current-subprocess accounting, and
             // the primitive callback state remain valid and stable; incompatible reentry and unwind
             // are excluded. The committed boundary is published only after a successful callback.
-            let committed_update_succeeded = unsafe {
-                if os_commit(
-                    page_slice_start(page)
-                        .cast::<u8>()
-                        .add(committed.get())
-                        .cast::<c_void>(),
+            if unsafe {
+                os_commit(
+                    page_ptr.slice_start().add(committed.get()),
                     needed_commit - committed.get(),
                 )
-                .is_err()
-                {
-                    false
-                } else {
-                    page_set_slice_committed(page, core::num::NonZeroUsize::new(needed_commit));
-                    true
-                }
-            };
-            if !committed_update_succeeded {
+            }
+            .is_err()
+            {
                 return false;
+            }
+            unsafe {
+                page_set_slice_committed(page, core::num::NonZeroUsize::new(needed_commit));
             }
         }
     }

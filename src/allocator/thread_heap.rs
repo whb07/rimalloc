@@ -10,10 +10,9 @@ use crate::allocator::init::{
     current_subproc, default_theap, empty_theap, theap_guarded_init, theap_options_init,
 };
 use crate::allocator::options::error_message;
-use crate::allocator::page::page_all_free;
 use crate::allocator::page::{
     abandon_local_page, collect_retired_pages, free_active_page, free_full_page,
-    page_collect_free_lists, page_theap,
+    page_collect_free_lists,
 };
 use crate::pal::memcpy_fast;
 use crate::types::MemId;
@@ -126,9 +125,7 @@ unsafe fn theap_visit_pages(
         // SAFETY: the safe loop bounds keep `i` within the selected fixed-bin range.
         let queue = unsafe { theap.page_queue(Bin::new_unchecked(i as u16)) };
         for current in unsafe { queue.iter() } {
-            crate::internal::alloc_debug_assert!(
-                unsafe { page_theap(current.as_ptr()) } == theap_ptr
-            );
+            crate::internal::alloc_debug_assert!(unsafe { current.theap() } == theap);
             if crate::internal::DEBUG_MODE {
                 count += 1;
             }
@@ -154,16 +151,17 @@ unsafe fn collect_theap_page(
     // epoch permit validation, construction of the sole local capability, and
     // collection of the remote list into local page state in this exact order.
     let local_page = unsafe {
-        crate::internal::alloc_debug_assert!(page_theap(page.as_ptr()) == theap.ptr().as_ptr());
+        crate::internal::alloc_debug_assert!(page.theap() == theap.ptr());
         let local_page = crate::types::LocalPage::new_unchecked(page);
         page_collect_free_lists(local_page.page().as_ptr(), collect >= CollectMode::Force);
         local_page
     };
-    let page = local_page.page().as_ptr();
+    let page_ptr = local_page.page();
+    let page = page_ptr.as_ptr();
 
     // SAFETY: collection has completed and the caller-owned page metadata and
     // used/free-list state remain stable for this release predicate.
-    if unsafe { page_all_free(page) } {
+    if unsafe { page_ptr.all_free() } {
         let force = collect >= CollectMode::Force;
         // Preserve the original short circuit: forced collection does not read
         // the retirement countdown.
@@ -175,7 +173,7 @@ unsafe fn collect_theap_page(
         if release {
             // SAFETY: the live locally owned page retains its initialized stable full flag until
             // the corresponding capability transition below consumes `local_page`.
-            let is_full = unsafe { crate::allocator::page::page_is_in_full(page) };
+            let is_full = unsafe { page_ptr.is_in_full() };
             if is_full {
                 // SAFETY: the stable full classification and exact owning queue refine the sole
                 // local-page capability without duplicating it.
@@ -211,7 +209,7 @@ unsafe fn collect_theap_page(
     } else if collect == CollectMode::Abandon {
         // SAFETY: the retained non-all-free page remains live and locally owned with its initialized
         // full flag stable until the corresponding capability transition consumes `local_page`.
-        let is_full = unsafe { crate::allocator::page::page_is_in_full(page) };
+        let is_full = unsafe { page_ptr.is_in_full() };
         let page_for_abandon = if is_full {
             // SAFETY: the stable full classification and exact owning queue refine the sole local
             // capability before packaging it for the abandon transition.
@@ -614,25 +612,21 @@ unsafe fn theap_detach_pages_for_teardown(theap_ptr: ThreadHeapPtr, heap_ptr: He
             *slot = empty_page;
         }
         for pq in &mut (*theap).pages {
-            let mut page = pq.first;
+            let mut next = PagePtr::new(pq.first);
             pq.first = ptr::null_mut();
             pq.last = ptr::null_mut();
             pq.count = 0;
-            while !page.is_null() {
-                let page_ptr = PagePtr::new_unchecked(page);
-                let next = page_ptr
-                    .queue_next()
-                    .map_or(ptr::null_mut(), PagePtr::as_ptr);
+            while let Some(page_ptr) = next {
+                next = page_ptr.queue_next();
                 let _ = page_ptr.thread_free_cell().claim_ownership();
                 page_ptr.set_queue_next(None);
                 page_ptr.set_queue_prev(None);
-                crate::allocator::page::page_set_in_full(page, false);
-                crate::allocator::page::page_set_theap(page, ptr::null_mut());
+                page_ptr.set_in_full(false);
+                page_ptr.set_theap(None);
                 (*theap).stats.pages_abandoned.increase(1);
-                if !(*page).memid.is_arena() {
+                if !(*page_ptr.as_ptr()).memid.is_arena() {
                     crate::allocator::arena::os_abandoned_push(heap_ptr, page_ptr);
                 }
-                page = next;
             }
         }
         (*theap).page_count = 0;

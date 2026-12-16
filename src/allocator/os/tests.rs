@@ -43,7 +43,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
             (p, memid)
         };
 
-        let free_os = |(p, memid): (*mut c_void, MemId)| {
+        let free_os = |(p, memid): (*mut u8, MemId)| {
             os_free(p, size, memid);
         };
 
@@ -108,16 +108,8 @@ fn page_size(size: usize) -> OsPageSize {
     unsafe { OsPageSize::new_unchecked(size) }
 }
 
-fn aligned_ptr(storage: &mut [u8], alignment: usize) -> *mut c_void {
-    let base = storage.as_mut_ptr();
-    let address = base.addr();
-    let remainder = address % alignment;
-    let aligned = if remainder == 0 {
-        address
-    } else {
-        address + alignment - remainder
-    };
-    base.map_addr(|_| aligned).cast()
+fn aligned_ptr(storage: &mut [u8], alignment: usize) -> *mut u8 {
+    ptr_align_up(storage.as_mut_ptr(), alignment)
 }
 
 #[test]
@@ -144,11 +136,11 @@ fn plain_allocators_return_none_for_zero_size() {
 }
 
 fn assert_range(range: OsPageRange, start: usize, size: usize) {
-    assert_eq!(range.start().addr(), start);
+    assert_eq!(range.start().as_ptr().addr(), start);
     assert_eq!(range.size(), ReservedBytes::new(size));
 }
 
-fn os_memid(base: *mut c_void, size: usize) -> OsMemId {
+fn os_memid(base: *mut u8, size: usize) -> OsMemId {
     OsMemId {
         base: OsMemPtr::new(base),
         size: ReservedBytes::new(size),
@@ -259,7 +251,10 @@ fn os_page_range_rejects_interior_subpage_and_tracks_one_past() {
 
     assert!(OsPageRange::contained(interior, ReservedBytes::new(14), page).is_none());
     let range = OsPageRange::covering(interior, ReservedBytes::new(14), page).unwrap();
-    assert_eq!(range.start().addr() + range.size().get(), start + 16);
+    assert_eq!(
+        range.start().as_ptr().addr() + range.size().get(),
+        start + 16
+    );
 }
 
 #[test]
@@ -294,10 +289,10 @@ fn os_page_range_rejects_end_and_alignment_overflow() {
     let end_at_max = ReservedBytes::new(usize::MAX - address);
     assert!(OsPageRange::covering(aligned, end_at_max, page).is_none());
 
-    let near_zero = ptr::without_provenance_mut::<c_void>(1);
+    let near_zero = ptr::without_provenance_mut::<u8>(1);
     assert!(OsPageRange::covering(near_zero, ReservedBytes::new(1), page).is_none());
 
-    let near_max = ptr::without_provenance_mut::<c_void>(usize::MAX - 1);
+    let near_max = ptr::without_provenance_mut::<u8>(usize::MAX - 1);
     assert!(OsPageRange::contained(near_max, ReservedBytes::new(1), page).is_none());
 }
 
@@ -471,8 +466,8 @@ fn prop_good_alloc_size_is_always_multiple_of_page_size() {
 #[test]
 fn os_free_backing_range_rejects_checked_arithmetic_overflow() {
     let page = page_size(16);
-    let base = ptr::without_provenance_mut::<c_void>(16);
-    let usable = NonNull::new(ptr::without_provenance_mut::<c_void>(usize::MAX - 8));
+    let base = ptr::without_provenance_mut::<u8>(16);
+    let usable = NonNull::new(ptr::without_provenance_mut::<u8>(usize::MAX - 8));
     let bounded = os_memid(base, usize::MAX - 15);
     assert!(
         OsFreeBackingRange::from_usable(usable, ReservedBytes::new(32), bounded, true, page)
@@ -497,13 +492,13 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
 
     /// Writing to a pipe makes the kernel read the byte at `addr`, so the
     /// write fails with `EFAULT` exactly when that page is inaccessible.
-    fn is_readable(addr: *const c_void) -> bool {
+    fn is_readable(addr: *const u8) -> bool {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: `fds` receives two fresh descriptors that are closed
         // below; an unreadable `addr` makes `write` fail without faulting.
         unsafe {
             assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
-            let written = libc::write(fds[1], addr, 1);
+            let written = libc::write(fds[1], addr.cast(), 1);
             libc::close(fds[0]);
             libc::close(fds[1]);
             written == 1
@@ -523,13 +518,11 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
         let base = alloc.as_ptr();
         let memid = alloc.memid;
 
-        let guard_addr: *mut c_void =
-            unsafe { base.cast::<u8>().add(total_size - guard_size).cast() };
-        let last_guard_byte: *const c_void =
-            unsafe { guard_addr.cast::<u8>().add(guard_size - 1).cast() };
-        let byte_before_guard: *const c_void = unsafe { guard_addr.cast::<u8>().sub(1).cast() };
+        let guard_addr: *mut u8 = unsafe { base.add(total_size - guard_size) };
+        let last_guard_byte: *const u8 = unsafe { guard_addr.add(guard_size - 1) };
+        let byte_before_guard: *const u8 = unsafe { guard_addr.sub(1) };
         unsafe {
-            guard_addr.cast::<u8>().write_bytes(0xAB, guard_size);
+            guard_addr.write_bytes(0xAB, guard_size);
         }
 
         // Pinned ranges are skipped and stay accessible.
@@ -553,8 +546,8 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
         // Recommit restores read/write access before `os_free`.
         assert!(unsafe { os_commit(guard_addr, guard_size) }.is_ok());
         unsafe {
-            guard_addr.cast::<u8>().write_bytes(0xCD, guard_size);
-            assert_eq!(*guard_addr.cast::<u8>().add(guard_size - 1), 0xCD);
+            guard_addr.write_bytes(0xCD, guard_size);
+            assert_eq!(*guard_addr.add(guard_size - 1), 0xCD);
             os_free(base, total_size, memid);
         }
     }
@@ -588,10 +581,8 @@ fn prop_os_free_backing_range_tracks_uncommitted_tail_pages() {
         let usable_size = usable_pages * psize - intra_off;
         let backing_size = total_pages * psize;
 
-        let base = ptr::without_provenance_mut::<c_void>(base_addr);
-        let usable = NonNull::new(ptr::without_provenance_mut::<c_void>(
-            base_addr + usable_offset,
-        ));
+        let base = ptr::without_provenance_mut::<u8>(base_addr);
+        let usable = NonNull::new(ptr::without_provenance_mut::<u8>(base_addr + usable_offset));
         let os = OsMemId {
             base: OsMemPtr::new(base),
             size: ReservedBytes::new(backing_size),
@@ -641,9 +632,9 @@ fn prop_os_free_backing_range_tracks_uncommitted_tail_pages() {
         if let Some(prefix_range) =
             OsPageRange::contained(base, ReservedBytes::new(usable_offset), page)
         {
-            assert!(prefix_range.start().addr() >= base_addr);
+            assert!(prefix_range.start().addr().get() >= base_addr);
             assert!(
-                prefix_range.start().addr() + prefix_range.size().get()
+                prefix_range.start().addr().get() + prefix_range.size().get()
                     <= base_addr + usable_offset
             );
         }

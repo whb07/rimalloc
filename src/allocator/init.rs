@@ -3,7 +3,6 @@
 mod subproc;
 mod thread;
 mod tls;
-use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
@@ -15,8 +14,8 @@ use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
 use crate::internal::random::RandomCtx;
 use crate::types::MemId;
 use crate::types::{
-    AtomicPageThreadId, AtomicThreadFree, BIN_COUNT, BIN_FULL, HeapMeta, LARGE_MAX_OBJ_WORDS,
-    MAX_ARENAS, PAGES_DIRECT, Page, PageKeysSlot, PageQueue, Subproc, ThreadHeap, Tld,
+    AtomicPageThreadId, AtomicThreadFree, BIN_COUNT, BIN_FULL, BIN_HUGE, HeapMeta, MAX_ARENAS,
+    NumaNode, PAGES_DIRECT, Page, PageKeysSlot, PageQueue, PageQueueKind, Subproc, ThreadHeap, Tld,
 };
 pub(crate) use subproc::{
     current_ptr as current_subproc, heap_main, is_heap_main, is_theap_main, visit_heaps,
@@ -31,12 +30,12 @@ pub(crate) use tls::{
     thread_is_initialized,
 };
 
-const fn empty_queue(sz: usize) -> PageQueue {
+const fn empty_queue(kind: PageQueueKind) -> PageQueue {
     PageQueue {
         first: ptr::null_mut(),
         last: ptr::null_mut(),
         count: 0,
-        block_size: sz * size_of::<usize>(),
+        kind,
     }
 }
 
@@ -64,7 +63,7 @@ crate::pal::elf_hidden_static! {
 static TLD_EMPTY: SyncSentinel<Tld> = SyncSentinel::new(Tld {
     thread_id: 0,
     thread_seq: 0,
-    numa_node: 0,
+    numa_node: NumaNode::Node(0),
     subproc: ptr::addr_of!(SUBPROC_MAIN).cast::<Subproc>().cast_mut(),
     theaps: ptr::null_mut(),
     theaps_lock: AllocLock::new(),
@@ -75,7 +74,7 @@ static TLD_EMPTY: SyncSentinel<Tld> = SyncSentinel::new(Tld {
 static TLD_MAIN: SyncCell<Tld> = SyncCell::new(Tld {
     thread_id: 0,
     thread_seq: 0,
-    numa_node: 0,
+    numa_node: NumaNode::Node(0),
     subproc: ptr::addr_of!(SUBPROC_MAIN).cast::<Subproc>().cast_mut(),
     theaps: ptr::addr_of!(THEAP_MAIN).cast::<ThreadHeap>().cast_mut(),
     theaps_lock: AllocLock::new(),
@@ -112,91 +111,20 @@ pub(crate) const fn small_pages_empty() -> [*mut Page; PAGES_DIRECT] {
     [empty_page_ptr(); PAGES_DIRECT]
 }
 
-const PAGE_QUEUE_WORD_SIZES: [usize; BIN_COUNT] = [
-    1,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-    7,
-    8,
-    10,
-    12,
-    14,
-    16,
-    20,
-    24,
-    28,
-    32,
-    40,
-    48,
-    56,
-    64,
-    80,
-    96,
-    112,
-    128,
-    160,
-    192,
-    224,
-    256,
-    320,
-    384,
-    448,
-    512,
-    640,
-    768,
-    896,
-    1024,
-    1280,
-    1536,
-    1792,
-    2048,
-    2560,
-    3072,
-    3584,
-    4096,
-    5120,
-    6144,
-    7168,
-    8192,
-    10240,
-    12288,
-    14336,
-    16384,
-    20480,
-    24576,
-    28672,
-    32768,
-    40960,
-    49152,
-    57344,
-    65536,
-    81920,
-    98304,
-    114_688,
-    131_072,
-    163_840,
-    196_608,
-    229_376,
-    262_144,
-    327_680,
-    393_216,
-    458_752,
-    524_288,
-    LARGE_MAX_OBJ_WORDS + 1,
-    LARGE_MAX_OBJ_WORDS + 2,
-];
-
 pub(crate) const fn page_queues_empty() -> [PageQueue; BIN_COUNT] {
-    let mut queues = [empty_queue(0); BIN_COUNT];
+    let mut queues = [empty_queue(PageQueueKind::Full); BIN_COUNT];
     let mut i = 0;
-    while i < BIN_COUNT {
-        queues[i] = empty_queue(PAGE_QUEUE_WORD_SIZES[i]);
+    while i < BIN_HUGE {
+        let block_size = crate::allocator::page::bins::bin_block_size_const(i);
+        let kind = match PageQueueKind::normal(block_size) {
+            Some(kind) => kind,
+            None => unreachable!(),
+        };
+        queues[i] = empty_queue(kind);
         i += 1;
     }
+    queues[BIN_HUGE] = empty_queue(PageQueueKind::Huge);
+    queues[BIN_FULL] = empty_queue(PageQueueKind::Full);
     queues
 }
 

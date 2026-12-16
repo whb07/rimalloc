@@ -1,14 +1,88 @@
 use core::mem::size_of;
 
-use crate::allocator::init::THEAP_EMPTY;
 use crate::allocator::stats::BIN_HUGE;
-use crate::types::{BIN_FULL, LARGE_MAX_OBJ_WORDS, Page};
+use crate::types::{BIN_FULL, LARGE_MAX_OBJ_WORDS, PagePtr};
 
-use super::{page_block_size_typed, page_is_huge, page_is_in_full};
+/// Word count for each normal page-queue bin plus the huge sentinel bin.
+const PAGE_QUEUE_WORD_SIZES: [usize; BIN_HUGE + 1] = [
+    1,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    10,
+    12,
+    14,
+    16,
+    20,
+    24,
+    28,
+    32,
+    40,
+    48,
+    56,
+    64,
+    80,
+    96,
+    112,
+    128,
+    160,
+    192,
+    224,
+    256,
+    320,
+    384,
+    448,
+    512,
+    640,
+    768,
+    896,
+    1024,
+    1280,
+    1536,
+    1792,
+    2048,
+    2560,
+    3072,
+    3584,
+    4096,
+    5120,
+    6144,
+    7168,
+    8192,
+    10240,
+    12288,
+    14336,
+    16384,
+    20480,
+    24576,
+    28672,
+    32768,
+    40960,
+    49152,
+    57344,
+    65536,
+    81920,
+    98304,
+    114_688,
+    131_072,
+    163_840,
+    196_608,
+    229_376,
+    262_144,
+    327_680,
+    393_216,
+    458_752,
+    524_288,
+    LARGE_MAX_OBJ_WORDS + 1,
+];
 
 #[inline(always)]
-pub(crate) fn bin_index_for_size(size: usize) -> usize {
-    let mut wsize = crate::internal::words_for_bytes(size);
+pub(crate) const fn bin_index_for_wsize(mut wsize: usize) -> usize {
     if wsize <= 8 {
         return if wsize <= 1 { 1 } else { (wsize + 1) & !1 };
     }
@@ -18,9 +92,14 @@ pub(crate) fn bin_index_for_size(size: usize) -> usize {
     }
 
     wsize -= 1;
-    let b = (usize::BITS as usize - 1) - wsize.leading_zeros() as usize;
-    let bin = ((b << 2) + ((wsize >> (b - 2)) & 0x03)) - 3;
-    crate::internal::alloc_debug_assert!(bin > 0 && bin < BIN_HUGE);
+    let b = wsize.ilog2() as usize;
+    ((b << 2) + ((wsize >> (b - 2)) & 0x03)) - 3
+}
+
+#[inline(always)]
+pub(crate) fn bin_index_for_size(size: usize) -> usize {
+    let bin = bin_index_for_wsize(crate::internal::words_for_bytes(size));
+    crate::internal::alloc_debug_assert!(bin > 0 && bin <= BIN_HUGE);
     bin
 }
 
@@ -47,10 +126,40 @@ pub(crate) fn bin_from_usable(usable: crate::types::UsableSize) -> crate::types:
     bin_from_raw_size(usable.get())
 }
 
-#[inline(never)]
+/// Compile-time block size in bytes for `bin` (`0..=BIN_HUGE`), used by static
+/// queue-table construction.
+#[inline]
+pub(crate) const fn bin_block_size_const(bin: usize) -> usize {
+    assert!(bin <= BIN_HUGE);
+    PAGE_QUEUE_WORD_SIZES[bin] * size_of::<usize>()
+}
+
+/// Runtime block size in bytes for `bin` (`0..=BIN_HUGE`), using
+/// `alloc_debug_assert!` so a tripped debug check aborts cleanly without
+/// unwinding across an allocator/FFI boundary.
+#[inline]
 pub(crate) fn bin_block_size(bin: usize) -> usize {
     crate::internal::alloc_debug_assert!(bin <= BIN_HUGE);
-    unsafe { (*THEAP_EMPTY.as_ptr()).pages[bin].block_size }
+    PAGE_QUEUE_WORD_SIZES[bin] * size_of::<usize>()
+}
+
+/// First direct-cache word slot covered by `bin` (inclusive up to `direct_idx`).
+#[inline]
+pub(crate) fn direct_cache_start(bin: usize, direct_idx: usize) -> usize {
+    if direct_idx <= 1 {
+        return 0;
+    }
+    crate::internal::alloc_debug_assert!(bin > 0 && bin < BIN_HUGE);
+    let mut prev = bin - 1;
+    while prev > 0 && bin_index_for_wsize(PAGE_QUEUE_WORD_SIZES[prev]) == bin {
+        prev -= 1;
+    }
+    let start = 1 + PAGE_QUEUE_WORD_SIZES[prev];
+    if start < direct_idx {
+        start
+    } else {
+        direct_idx
+    }
 }
 
 #[inline(always)]
@@ -97,21 +206,21 @@ pub(crate) fn rounded_alloc_size(size: usize) -> usize {
 /// callback and opaque argument reached by an assertion must remain valid and
 /// must not unwind.
 #[inline]
-pub(crate) unsafe fn page_bin(page: *const Page) -> crate::types::Bin {
+pub(crate) unsafe fn page_bin(page: PagePtr) -> crate::types::Bin {
     // SAFETY: the caller keeps this live page's initialized full flag stable for the first
     // classification read, which intentionally precedes all huge-page metadata reads.
-    let bin = if unsafe { page_is_in_full(page) } {
+    let bin = if unsafe { page.is_in_full() } {
         BIN_FULL
     } else if unsafe {
         // SAFETY: after the full-page fast path, the caller keeps the page's initialized geometry,
         // MemId, reserved count, and block size live and stable for huge classification.
-        page_is_huge(page)
+        page.is_huge()
     } {
         BIN_HUGE
     } else {
         // SAFETY: the remaining normal page has a live initialized nonzero block size stable for
         // this read and unchecked typed materialization.
-        let block_size = unsafe { page_block_size_typed(page) };
+        let block_size = unsafe { page.block_size() };
         bin_from_block_size(block_size).as_usize()
     };
     crate::internal::alloc_debug_assert!(bin <= BIN_FULL);
@@ -124,12 +233,12 @@ pub(crate) unsafe fn page_bin(page: *const Page) -> crate::types::Bin {
 /// # Safety
 /// `page` must point to page metadata owned by this allocator.
 #[inline(never)]
-pub(crate) unsafe fn page_stats_bin(page: *const Page) -> usize {
+pub(crate) unsafe fn page_stats_bin(page: PagePtr) -> usize {
     unsafe {
-        let bin = if page_is_huge(page) {
+        let bin = if page.is_huge() {
             BIN_HUGE
         } else {
-            bin_from_block_size(page_block_size_typed(page)).as_usize()
+            bin_from_block_size(page.block_size()).as_usize()
         };
         crate::internal::alloc_debug_assert!(bin <= BIN_HUGE);
         bin

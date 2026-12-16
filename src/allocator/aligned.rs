@@ -10,7 +10,6 @@ use crate::allocator::options::error_message;
 use crate::allocator::page::{
     MAX_ALLOC_SIZE, PADDING_SIZE, PAGE_OSPAGE_BLOCK_ALIGN2, rounded_alloc_size_typed,
 };
-use crate::allocator::page::{page_set_has_interior_pointers, page_usable_block_size};
 use crate::allocator::page_map::lookup_page;
 use crate::allocator::thread_heap::should_guard_allocation;
 use crate::allocator::tracking::{track_align, track_malloc};
@@ -235,7 +234,9 @@ unsafe fn theap_alloc_aligned_by_overallocating(
 
     if aligned_p == p {
         crate::internal::alloc_debug_assert!(
-            unsafe { page_usable_block_size(lookup_page(p)) }.get() >= size
+            unsafe { crate::types::PagePtr::new_unchecked(lookup_page(p)).usable_block_size() }
+                .get()
+                >= size
         );
         crate::internal::alloc_debug_assert!(
             aligned_p
@@ -249,8 +250,8 @@ unsafe fn theap_alloc_aligned_by_overallocating(
         return Some(block);
     }
 
-    let page = unsafe { lookup_page(p) };
-    unsafe { page_set_has_interior_pointers(crate::types::PagePtr::new_unchecked(page), true) };
+    let page_ptr = unsafe { crate::types::PagePtr::new_unchecked(lookup_page(p)) };
+    unsafe { page_ptr.set_has_interior_pointers(true) };
     if GUARDED_MODE && adjust >= size_of::<Block>() {
         let block_ptr = p.cast::<Block>();
         let block_ptr = unsafe { crate::types::BlockPtr::new_unchecked(block_ptr) };
@@ -258,10 +259,10 @@ unsafe fn theap_alloc_aligned_by_overallocating(
             crate::types::BlockTag::write_aligned_to(block_ptr);
         }
     }
-    unsafe { shrink_padding(page, p.cast::<Block>(), adjust + size) };
+    unsafe { shrink_padding(page_ptr, p.cast::<Block>(), adjust + size) };
 
     crate::internal::alloc_debug_assert!(
-        unsafe { page_usable_block_size(page) }.get() >= adjust + size
+        unsafe { page_ptr.usable_block_size() }.get() >= adjust + size
     );
     crate::internal::alloc_debug_assert!(
         aligned_p
@@ -277,9 +278,10 @@ unsafe fn theap_alloc_aligned_by_overallocating(
             == unsafe { crate::allocator::free::usable_size(aligned_p) } + adjust
     );
 
-    let usable_size = unsafe { crate::allocator::free::page_usable_size_of(page, p.cast(), false) }
-        .checked_sub(adjust)
-        .map_or(0, crate::types::UsableSize::get);
+    let usable_size =
+        unsafe { crate::allocator::free::page_usable_size_of(page_ptr, p.cast(), false) }
+            .checked_sub(adjust)
+            .map_or(0, crate::types::UsableSize::get);
     unsafe { track_align(p, aligned_p, adjust, usable_size) };
     Some(crate::types::AllocatedBlock::new(
         unsafe { core::ptr::NonNull::new_unchecked(aligned_p.cast::<u8>()) },
@@ -489,7 +491,7 @@ unsafe fn theap_realloc_aligned_at(
         && newsize > 0
         && (p as usize).wrapping_add(offset).is_multiple_of(alignment)
         && unsafe {
-            crate::allocator::page::page_heap(old.page().as_ptr())
+            crate::allocator::page::page_heap(old.page()).as_ptr()
                 == crate::allocator::thread_heap::theap_heap(theap_ptr.as_ptr())
         }
     {

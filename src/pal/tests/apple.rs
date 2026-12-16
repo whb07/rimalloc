@@ -6,14 +6,13 @@ use core::ptr;
 
 use crate::pal::backend::{mmap_tag_fd, sys};
 use crate::pal::{
-    CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, ProcessInfo, alloc, commit,
-    decommit, free, mem_init, process_info, reuse,
+    CommitMode, LargePageRequest, OsAllocRequest, ProcessInfo, alloc, commit, decommit, free,
+    mem_init, process_info, reuse,
 };
 
 #[test]
 fn darwin_memory_configuration_matches_host() {
-    let mut config = OsMemConfig::default();
-    mem_init(&mut config, false);
+    let config = mem_init(false);
     // SAFETY: sysconf takes scalar query identifiers.
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     assert_eq!(config.page_size, page_size);
@@ -25,11 +24,10 @@ fn darwin_memory_configuration_matches_host() {
 fn darwin_process_peak_rss_is_reported_in_bytes() {
     let mut before = core::mem::MaybeUninit::<libc::rusage>::uninit();
     let mut after = core::mem::MaybeUninit::<libc::rusage>::uninit();
-    let mut info = ProcessInfo::default();
     // SAFETY: both rusage buffers are writable and have the required layout.
     unsafe {
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, before.as_mut_ptr()), 0);
-        process_info(&mut info);
+        let info = process_info(ProcessInfo::default());
         assert_eq!(libc::getrusage(libc::RUSAGE_SELF, after.as_mut_ptr()), 0);
         assert!(info.current_rss > 0);
         assert!(info.peak_rss >= before.assume_init().ru_maxrss as usize);

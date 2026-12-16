@@ -11,12 +11,7 @@ use crate::internal::atomic::AllocLock;
 use crate::internal::bitmap::{BinnedBitmap, Bitmap};
 use crate::internal::random::RandomCtx;
 
-pub const INTPTR_SHIFT: usize = 3;
-pub const SIZE_SHIFT: usize = 3;
-pub const INTPTR_SIZE: usize = 1 << INTPTR_SHIFT;
-pub const SIZE_SIZE: usize = 1 << SIZE_SHIFT;
-pub const INTPTR_BITS: usize = usize::BITS as usize;
-pub const SIZE_BITS: usize = usize::BITS as usize;
+pub const INTPTR_SIZE: usize = core::mem::size_of::<usize>();
 
 pub const KIB: usize = 1024;
 pub const MIB: usize = KIB * KIB;
@@ -50,7 +45,6 @@ pub const DEBUG_UNINIT_BYTE: u8 = 0xD0;
 pub const DEBUG_FREED_BYTE: u8 = 0xDF;
 pub const DEBUG_PADDING_BYTE: u8 = 0xDE;
 
-pub const ALLOCATOR_VERSION: i32 = 30302;
 pub const SMALL_WORDS_MAX: usize = 128;
 pub const SMALL_SIZE_MAX: usize = SMALL_WORDS_MAX * core::mem::size_of::<*const c_void>();
 pub const BIN_HUGE: usize = crate::allocator::stats::BIN_HUGE;
@@ -78,33 +72,69 @@ pub const PADDING_WORDS: usize = if PADDING_SIZE == 0 {
     PADDING_SIZE.div_ceil(core::mem::size_of::<*const c_void>())
 };
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageQueueKind {
+    Normal(core::num::NonZeroU32),
+    Huge,
+    Full,
+}
+
+impl PageQueueKind {
+    #[inline(always)]
+    pub(crate) const fn normal(block_size: usize) -> Option<Self> {
+        if block_size > u32::MAX as usize {
+            return None;
+        }
+        match core::num::NonZeroU32::new(block_size as u32) {
+            Some(size) => Some(Self::Normal(size)),
+            None => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_normal(self) -> bool {
+        matches!(self, Self::Normal(size) if size.get() as usize <= LARGE_MAX_OBJ_SIZE)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn block_size(self) -> Option<super::BlockSize> {
+        match self {
+            Self::Normal(size) => {
+                // SAFETY: `NonZeroU32` guarantees a non-zero `usize`.
+                Some(unsafe { super::BlockSize::new_unchecked(size.get() as usize) })
+            }
+            Self::Huge | Self::Full => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageQueue {
     pub first: *mut Page,
     pub last: *mut Page,
     pub count: usize,
-    pub block_size: usize,
+    pub kind: PageQueueKind,
 }
 
 impl PageQueue {
-    pub(crate) const HUGE_BLOCK_SIZE: usize = LARGE_MAX_OBJ_SIZE + core::mem::size_of::<usize>();
-    pub(crate) const FULL_BLOCK_SIZE: usize =
-        LARGE_MAX_OBJ_SIZE + (2 * core::mem::size_of::<usize>());
-
     #[inline(always)]
     pub(crate) const fn is_huge(&self) -> bool {
-        self.block_size == Self::HUGE_BLOCK_SIZE
+        matches!(self.kind, PageQueueKind::Huge)
     }
 
     #[inline(always)]
     pub(crate) const fn is_full(&self) -> bool {
-        self.block_size == Self::FULL_BLOCK_SIZE
+        matches!(self.kind, PageQueueKind::Full)
     }
 
     #[inline(always)]
     pub(crate) const fn is_special(&self) -> bool {
-        self.block_size > LARGE_MAX_OBJ_SIZE
+        !self.kind.is_normal()
+    }
+
+    #[inline(always)]
+    pub(crate) const fn block_size(&self) -> Option<super::BlockSize> {
+        self.kind.block_size()
     }
 
     #[inline(always)]
@@ -125,12 +155,14 @@ pub struct Block {
     pub next: usize,
 }
 
-#[repr(C)]
 pub struct ArenaPages {
     pub pages: *mut Bitmap,
     pub pages_abandoned: [*mut Bitmap; ARENA_BIN_COUNT],
 }
 
+/// Process-wide allocator state. `#[repr(C)]` keeps each lock adjacent to the
+/// list head it protects and prevents `#[repr(Rust)]` from packing all
+/// `AllocLock` fields onto a single cache line on Unix.
 #[repr(C)]
 pub struct Subproc {
     pub arena_count: AtomicUsize,
@@ -165,11 +197,12 @@ impl Subproc {
     }
 }
 
+/// Per-thread local data. `#[repr(C)]` keeps `theaps` and `theaps_lock` adjacent.
 #[repr(C)]
 pub struct Tld {
     pub thread_id: usize,
     pub thread_seq: usize,
-    pub numa_node: i32,
+    pub(crate) numa_node: super::NumaNode,
     pub subproc: *mut Subproc,
     pub theaps: *mut ThreadHeap,
     pub theaps_lock: AllocLock,
@@ -177,6 +210,9 @@ pub struct Tld {
     pub memid: crate::types::MemId,
 }
 
+/// Arena metadata header at the 64 KiB-aligned start of an arena. `#[repr(C)]`
+/// keeps cache line 0 (`0..64`, including `numa_node`) 100% immutable after
+/// initialization and isolates mutable `purge_expire` on cache line 1 (`offset 64`).
 #[repr(C)]
 pub struct Arena {
     pub memid: crate::types::MemId,
@@ -184,7 +220,7 @@ pub struct Arena {
     pub index: usize,
     pub slice_count: usize,
     pub info_slices: usize,
-    pub numa_node: i32,
+    pub(crate) numa_node: super::NumaNode,
     pub purge_expire: AtomicI64,
     pub slices_free: *mut BinnedBitmap,
     pub slices_committed: *mut Bitmap,
@@ -207,6 +243,9 @@ impl Arena {
     }
 }
 
+/// Per-heap metadata shared across threads. `#[repr(C)]` keeps each lock on the
+/// same cache line as the list it guards, separates independent locks across
+/// cache lines, and keeps hot `abandoned_count[1]` off read-mostly cache line 0.
 #[repr(C)]
 pub struct HeapMeta {
     pub subproc: *mut Subproc,
@@ -476,7 +515,9 @@ impl ThreadHeap {
 mod tests {
     use core::mem::{offset_of, size_of};
 
-    use super::{ENCODE_FREELIST, PADDING_CHECK, PADDING_ENABLED, Page, ThreadHeap};
+    use super::{
+        Arena, ENCODE_FREELIST, HeapMeta, PADDING_CHECK, PADDING_ENABLED, Page, Subproc, ThreadHeap,
+    };
     use crate::internal::atomic::SyncSentinel;
 
     fn assert_sync<T: Sync>() -> usize {
@@ -527,5 +568,35 @@ mod tests {
     #[test]
     fn raw_thread_heap_layout_matches_release_audit_offsets() {
         assert_eq!(offset_of!(ThreadHeap, pages_free_direct), 0xf8);
+    }
+
+    #[test]
+    fn shared_metadata_preserves_cache_line_isolation_and_lock_locality() {
+        // Cache line 0 of 64 KiB-aligned `Arena` stays immutable after init;
+        // mutable `purge_expire` is isolated on cache line 1.
+        assert!(offset_of!(Arena, numa_node) < 64);
+        assert_eq!(offset_of!(Arena, purge_expire), 64);
+        // Locks remain adjacent to the list heads they protect and on distinct cache lines.
+        assert_eq!(
+            offset_of!(Subproc, heaps_lock) - offset_of!(Subproc, heaps),
+            size_of::<*mut HeapMeta>()
+        );
+        assert_eq!(
+            offset_of!(HeapMeta, theaps_lock) - offset_of!(HeapMeta, theaps),
+            size_of::<*mut ThreadHeap>()
+        );
+        assert_eq!(
+            offset_of!(HeapMeta, os_abandoned_pages_lock)
+                - offset_of!(HeapMeta, os_abandoned_pages),
+            size_of::<*mut Page>()
+        );
+        assert_ne!(
+            offset_of!(HeapMeta, theaps_lock) / 64,
+            offset_of!(HeapMeta, os_abandoned_pages_lock) / 64
+        );
+        assert_ne!(
+            offset_of!(HeapMeta, os_abandoned_pages_lock) / 64,
+            offset_of!(HeapMeta, arena_pages_lock) / 64
+        );
     }
 }

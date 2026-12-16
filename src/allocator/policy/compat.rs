@@ -102,21 +102,22 @@ impl CompatPolicy {
     pub(crate) const fn initial_full_retain(
         block_size: BlockSize,
         configured: PageFullRetain,
-    ) -> PageReclaimLimit {
+    ) -> usize {
         if block_size.get() > SMALL_MAX_OBJ_SIZE {
-            PageReclaimLimit::new(0)
+            0
         } else {
-            PageReclaimLimit::new(configured.get())
+            let retain = configured.get();
+            if retain > 0 { retain as usize } else { 0 }
         }
     }
 
     #[inline(always)]
-    pub(crate) fn page_candidate_limit() -> PageReclaimLimit {
+    pub(crate) fn page_candidate_limit() -> usize {
         Self::page_candidate_limit_from_raw(option_get_fast(OptionId::PageMaxCandidates))
     }
 
-    pub(super) const fn page_candidate_limit_from_raw(raw: i64) -> PageReclaimLimit {
-        PageReclaimLimit::new(raw)
+    pub(super) const fn page_candidate_limit_from_raw(raw: i64) -> usize {
+        if raw > 0 { raw as usize } else { 0 }
     }
 
     #[inline(always)]
@@ -132,11 +133,7 @@ impl CompatPolicy {
 
     #[inline(always)]
     pub(crate) fn reclaim_on_free_mode() -> PageReclaimOnFree {
-        Self::reclaim_on_free_mode_from_raw(option_get_fast(OptionId::PageReclaimOnFree))
-    }
-
-    pub(super) const fn reclaim_on_free_mode_from_raw(raw: i64) -> PageReclaimOnFree {
-        PageReclaimOnFree::new(raw)
+        PageReclaimOnFree::from_raw(option_get_fast(OptionId::PageReclaimOnFree))
     }
 
     #[inline(always)]
@@ -147,11 +144,7 @@ impl CompatPolicy {
                 OptionId::PageCrossThreadMaxReclaim
             }
         };
-        Self::reclaim_limit_from_raw(option_get_fast(option))
-    }
-
-    pub(super) const fn reclaim_limit_from_raw(raw: i64) -> PageReclaimLimit {
-        PageReclaimLimit::new(raw)
+        PageReclaimLimit::from_raw(option_get_fast(option))
     }
 
     #[inline(always)]

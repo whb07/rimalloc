@@ -4,11 +4,10 @@ use core::cmp;
 use core::ffi::c_void;
 
 use crate::allocator::options::error_message;
-use crate::allocator::page::{page_is_huge, page_usable_block_size};
 use crate::allocator::tracking::{track_mem_defined, track_mem_noaccess};
 use crate::types::{
     Block, DEBUG_PADDING_BYTE, DiagnosticError, MAX_ALIGN_SIZE, PADDING_CHECK, PADDING_ENABLED,
-    Page,
+    PagePtr,
 };
 
 /// Validated padding metadata decoded from an allocated block's trailer.
@@ -30,23 +29,22 @@ struct PaddingFailure {
 /// `page` must identify live initialized page metadata and `block` must be the
 /// aligned start of a live allocated block owned by that page.
 pub(super) unsafe fn decode_padding(
-    page: *const Page,
+    page: PagePtr,
     block: *const Block,
 ) -> Result<DecodedPadding, usize> {
     let (block_size, delta, canary_ok) = unsafe {
-        let page_ptr = crate::types::PagePtr::new_unchecked(page.cast_mut());
         let block_ptr = crate::types::BlockPtr::new_unchecked(block.cast_mut());
-        let usable_size = page_usable_block_size(page);
+        let usable_size = page.usable_block_size();
         let padding = crate::types::PaddingPtr::from_block_usable(block_ptr, usable_size);
         let padding_ptr = padding.as_ptr();
         track_mem_defined(padding_ptr.cast::<c_void>(), crate::types::PaddingPtr::SIZE);
         let metadata = padding.read();
         let delta = metadata.delta().get() as usize;
         let canary = metadata.canary().get();
-        let keys = Page::keys(page);
-        let canary_ok =
-            crate::types::PaddingCanary::from_page_block_keys(page_ptr, block_ptr, keys).get()
-                == canary;
+        let keys = page.keys();
+        let canary_ok = crate::types::PaddingCanary::from_page_block_keys(page, block_ptr, keys)
+            .get()
+            == canary;
         track_mem_noaccess(padding_ptr.cast::<c_void>(), crate::types::PaddingPtr::SIZE);
         (usable_size.get(), delta, canary_ok)
     };
@@ -65,7 +63,7 @@ pub(super) unsafe fn decode_padding(
 /// When padding is enabled, `page` must identify live initialized page metadata
 /// and `block` must be the aligned start of a live allocated block owned by that
 /// page.
-pub(crate) unsafe fn shrink_padding(page: *const Page, block: *const Block, min_size: usize) {
+pub(crate) unsafe fn shrink_padding(page: PagePtr, block: *const Block, min_size: usize) {
     if !PADDING_ENABLED {
         return;
     }
@@ -112,7 +110,7 @@ pub(crate) unsafe fn shrink_padding(page: *const Page, block: *const Block, min_
 ///
 /// `page` must be a live initialized page and `block` must be a live allocated
 /// block owned by that page.
-unsafe fn verify_padding(page: *const Page, block: *const Block) -> Result<(), PaddingFailure> {
+unsafe fn verify_padding(page: PagePtr, block: *const Block) -> Result<(), PaddingFailure> {
     let DecodedPadding {
         block_size: bsize,
         delta,
@@ -128,7 +126,7 @@ unsafe fn verify_padding(page: *const Page, block: *const Block) -> Result<(), P
     crate::internal::alloc_debug_assert!(bsize >= delta);
     let size = bsize - delta;
     unsafe {
-        if !page_is_huge(page) {
+        if !page.is_huge() {
             let fill = block.cast::<u8>().add(size);
             let maxpad = cmp::min(delta, MAX_ALIGN_SIZE);
             track_mem_defined(fill.cast_mut().cast::<c_void>(), maxpad);
@@ -152,7 +150,7 @@ unsafe fn verify_padding(page: *const Page, block: *const Block) -> Result<(), P
 ///
 /// When padding checks are enabled, `page` must be a live initialized page and
 /// `block` must be a live allocated block owned by that page.
-pub(super) unsafe fn check_padding(page: *const Page, block: *const Block) {
+pub(super) unsafe fn check_padding(page: PagePtr, block: *const Block) {
     if !PADDING_ENABLED || !PADDING_CHECK {
         return;
     }

@@ -1,6 +1,6 @@
 //! DT-10: Page queue types.
 
-use super::constants::PageQueue;
+use super::constants::PageQueueKind;
 use super::ptr::{PagePtr, PageQueuePtr};
 use core::marker::PhantomData;
 
@@ -20,12 +20,7 @@ impl NormalPageQueue {
     /// `ptr` must point to initialized page queue metadata.
     #[inline(always)]
     pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
-        let block_size = unsafe { ptr.block_size()? };
-        if block_size.get() <= crate::types::LARGE_MAX_OBJ_SIZE {
-            Some(Self(ptr))
-        } else {
-            None
-        }
+        unsafe { ptr.kind() }.is_normal().then_some(Self(ptr))
     }
 
     /// Construct a witness for any non-full queue (normal or huge sentinel).
@@ -34,12 +29,11 @@ impl NormalPageQueue {
     /// `ptr` must point to initialized page queue metadata.
     #[inline(always)]
     pub(crate) unsafe fn new_non_full(ptr: PageQueuePtr) -> Option<Self> {
-        let block_size = unsafe { ptr.block_size()? };
-        if block_size.get() <= PageQueue::HUGE_BLOCK_SIZE {
-            Some(Self(ptr))
-        } else {
-            None
-        }
+        matches!(
+            unsafe { ptr.kind() },
+            PageQueueKind::Normal(_) | PageQueueKind::Huge
+        )
+        .then_some(Self(ptr))
     }
 
     /// # Safety
@@ -66,12 +60,7 @@ impl HugePageQueue {
     /// `ptr` must point to initialized page queue metadata.
     #[inline(always)]
     pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
-        let block_size = unsafe { ptr.block_size()? };
-        if block_size.get() == PageQueue::HUGE_BLOCK_SIZE {
-            Some(Self(ptr))
-        } else {
-            None
-        }
+        matches!(unsafe { ptr.kind() }, PageQueueKind::Huge).then_some(Self(ptr))
     }
 
     #[inline(always)]
@@ -90,12 +79,7 @@ impl FullPageQueue {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
-        let block_size = unsafe { ptr.block_size()? };
-        if block_size.get() == PageQueue::FULL_BLOCK_SIZE {
-            Some(Self(ptr))
-        } else {
-            None
-        }
+        matches!(unsafe { ptr.kind() }, PageQueueKind::Full).then_some(Self(ptr))
     }
 
     /// # Safety
@@ -147,20 +131,23 @@ impl QueuedPage<NormalQueue> {
         page: crate::types::ActivePage,
         queue: NormalPageQueue,
     ) -> Result<Self, crate::types::ActivePage> {
-        let queue_ptr = queue.ptr().as_ptr();
-        let page_ptr = page.page().as_ptr();
+        let queue_ptr = queue.ptr();
+        let page_ptr = page.page();
+        let kind_matches = unsafe {
+            match queue_ptr.kind() {
+                PageQueueKind::Normal(size) => page_ptr.block_size().get() == size.get() as usize,
+                PageQueueKind::Huge => page_ptr.is_huge(),
+                PageQueueKind::Full => false,
+            }
+        };
         if unsafe {
-            crate::allocator::page::page_queue_contains(queue_ptr, page_ptr)
-                && !crate::allocator::page::page_is_in_full(page_ptr)
-                && (queue
-                    .ptr()
-                    .block_size()
-                    .is_some_and(|block_size| page.page().block_size().get() == block_size.get())
-                    || (crate::allocator::page::page_is_huge(page_ptr) && (*queue_ptr).is_huge()))
-        } {
+            crate::allocator::page::page_queue_contains(queue_ptr.as_ptr(), page_ptr.as_ptr())
+                && !page_ptr.is_in_full()
+        } && kind_matches
+        {
             Ok(Self {
-                page: page.page(),
-                queue: queue.ptr(),
+                page: page_ptr,
+                queue: queue_ptr,
                 _kind: PhantomData,
             })
         } else {
@@ -191,7 +178,7 @@ impl QueuedPage<NormalQueue> {
     pub(crate) unsafe fn into_full(self, to: FullPageQueue) -> crate::types::FullPage {
         unsafe {
             crate::allocator::page::page_queue_enqueue_from_raw(to.ptr(), self.queue, self.page);
-            crate::allocator::page::page_set_in_full(self.page.as_ptr(), true);
+            self.page.set_in_full(true);
             crate::types::FullPage::new_unchecked(self.page)
         }
     }
@@ -225,7 +212,7 @@ impl QueuedPage<FullQueue> {
     ) -> Result<Self, crate::types::FullPage> {
         if unsafe {
             crate::allocator::page::page_queue_contains(queue.ptr().as_ptr(), page.page().as_ptr())
-                && crate::allocator::page::page_is_in_full(page.page().as_ptr())
+                && page.page().is_in_full()
         } {
             Ok(Self {
                 page: page.page(),
@@ -245,7 +232,7 @@ impl QueuedPage<FullQueue> {
     pub(crate) unsafe fn unfull(self, to: NormalPageQueue) -> crate::types::ActivePage {
         unsafe {
             crate::allocator::page::page_queue_enqueue_from_raw(to.ptr(), self.queue, self.page);
-            crate::allocator::page::page_set_in_full(self.page.as_ptr(), false);
+            self.page.set_in_full(false);
             crate::types::ActivePage::new_unchecked(self.page)
         }
     }

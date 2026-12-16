@@ -8,7 +8,7 @@ use crate::allocator::init::is_preloading;
 use crate::allocator::page::MAX_ALLOC_SIZE;
 use crate::internal::GUARDED_MODE;
 use crate::internal::atomic::AllocLock;
-use crate::types::{GIB, KIB, MIB, SIZE_BITS};
+use crate::types::{GIB, KIB, MIB};
 
 use super::OptionId;
 use super::diagnostics::warning_message;
@@ -18,7 +18,7 @@ const DEFAULT_VERBOSE: i64 = 0;
 const DEFAULT_ARENA_EAGER_COMMIT: i64 = 2;
 const DEFAULT_ARENA_RESERVE: i64 = crate::pal::ARENA_RESERVE_KIB_BY_DEFAULT as i64;
 const DEFAULT_ARENA_MAX_OBJECT_SIZE: i64 =
-    ((SIZE_BITS * ARENA_BCHUNK_BITS * ARENA_SLICE_SIZE) / KIB) as i64;
+    (((usize::BITS as usize) * ARENA_BCHUNK_BITS * ARENA_SLICE_SIZE) / KIB) as i64;
 const DEFAULT_DISALLOW_ARENA_ALLOC: i64 = 0;
 const DEFAULT_ALLOW_LARGE_OS_PAGES: i64 = 0;
 const DEFAULT_GUARDED_SAMPLE_RATE: i64 = if GUARDED_MODE && !cfg!(debug_assertions) {
@@ -272,24 +272,16 @@ fn get_env_value_stack<'a>(suffix: &[u8], value_buf: &'a mut [u8; 65]) -> Option
 
 #[inline]
 fn parse_i64_prefix(s: &str) -> Option<(i128, &str)> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let start = i;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let digits_start = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == digits_start {
+    let trimmed = s.trim_ascii_start();
+    let sign_len = usize::from(trimmed.starts_with(['+', '-']));
+    let digits_end = trimmed[sign_len..]
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(trimmed.len(), |i| sign_len + i);
+    if digits_end == sign_len {
         return None;
     }
-    let value = s[start..i].parse::<i128>().ok()?;
-    Some((value, &s[i..]))
+    let value = trimmed[..digits_end].parse::<i128>().ok()?;
+    Some((value, &trimmed[digits_end..]))
 }
 
 fn parse_option_value(raw: &str, unit: OptionUnit) -> Option<i64> {

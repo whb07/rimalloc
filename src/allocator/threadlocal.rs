@@ -2,8 +2,9 @@
 
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::size_of;
+use core::mem::{align_of, size_of};
 use core::ptr;
+use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::allocator::aligned::zalloc_aligned;
@@ -12,21 +13,26 @@ use crate::allocator::free::free;
 use crate::internal::atomic::{AllocLock, SyncSentinel};
 use crate::internal::bitmap::{BCHUNK_SIZE, Bitmap, ClaimDecision};
 use crate::pal::{self, ThreadSlot};
-use crate::types::{SIZE_BITS, ThreadLocalKey};
+use crate::types::ThreadLocalKey;
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TlsSlot {
     version: usize,
     value: *mut c_void,
 }
 
+/// Fixed header for a thread's dynamic TLS table; `count` [`TlsSlot`] entries
+/// immediately follow this header in memory whenever `count > 0`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ThreadLocals {
     count: usize,
-    slots: [TlsSlot; 1],
 }
+
+const _: () = {
+    assert!(align_of::<ThreadLocals>() >= align_of::<TlsSlot>());
+    assert!(size_of::<ThreadLocals>().is_multiple_of(align_of::<TlsSlot>()));
+};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,21 +66,14 @@ impl ThreadLocalKeyVersion {
     }
 }
 
-pub const TLS_IDX_BITS: usize = SIZE_BITS / 4;
+pub const TLS_IDX_BITS: usize = (usize::BITS as usize) / 4;
 pub const TLS_IDX_MASK: usize = (1usize << TLS_IDX_BITS) - 1;
 pub const TLS_IDX_MAX: usize = TLS_IDX_MASK;
 pub const TLS_VERSION_MAX: usize = usize::MAX >> TLS_IDX_BITS;
 
 /// The table every thread starts with: no slots. Never written.
-// SAFETY: the empty table is immutable; its slot pointer is null.
 pub(crate) static THREAD_LOCALS_EMPTY: SyncSentinel<ThreadLocals> =
-    SyncSentinel::new(ThreadLocals {
-        count: 0,
-        slots: [TlsSlot {
-            version: 0,
-            value: ptr::null_mut(),
-        }],
-    });
+    SyncSentinel::new(ThreadLocals { count: 0 });
 
 #[inline]
 fn thread_locals_empty_ptr() -> *mut ThreadLocals {
@@ -135,41 +134,46 @@ impl CurrentThreadLocals {
     }
 
     #[inline]
-    fn slot(&self, idx: ThreadLocalSlotIndex) -> Option<ptr::NonNull<TlsSlot>> {
-        if idx.get() >= self.count() {
-            return None;
+    fn slots(&self) -> &[TlsSlot] {
+        let count = self.count();
+        if count == 0 {
+            return &[];
         }
-        // SAFETY: the checked index is within this block's flexible slot array.
-        Some(unsafe {
-            let slots = ptr::addr_of_mut!((*self.ptr.as_ptr()).slots).cast::<TlsSlot>();
-            ptr::NonNull::new_unchecked(slots.add(idx.get()))
-        })
+        // SAFETY: `count > 0` implies `count` initialized `TlsSlot` entries
+        // immediately follow the `ThreadLocals` header in this allocation, and
+        // `self` is the sole current-thread token.
+        unsafe { slice::from_raw_parts(self.ptr.as_ptr().add(1).cast::<TlsSlot>(), count) }
     }
 
     #[inline]
-    fn try_set(&self, key: ThreadLocalKey, value: *mut core::ffi::c_void) -> bool {
-        let Some(slot) = self.slot(key_index(key)) else {
+    fn slots_mut(&mut self) -> &mut [TlsSlot] {
+        let count = self.count();
+        if count == 0 {
+            return &mut [];
+        }
+        // SAFETY: `count > 0` implies `count` writable `TlsSlot` entries
+        // immediately follow the `ThreadLocals` header in this allocation, and
+        // `&mut self` grants exclusive current-thread access.
+        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().add(1).cast::<TlsSlot>(), count) }
+    }
+
+    #[inline]
+    fn try_set(&mut self, key: ThreadLocalKey, value: *mut core::ffi::c_void) -> bool {
+        let Some(slot) = self.slots_mut().get_mut(key_index(key).get()) else {
             return false;
         };
-        // SAFETY: `slot` is bounded by this current-thread token and no other
-        // thread can access the underlying slot block.
-        unsafe {
-            ptr::addr_of_mut!((*slot.as_ptr()).value).write(value);
-            ptr::addr_of_mut!((*slot.as_ptr()).version).write(key_version(key).get());
-        }
+        slot.value = value;
+        slot.version = key_version(key).get();
         true
     }
 
     #[inline]
     fn get(&self, key: ThreadLocalKey) -> *mut core::ffi::c_void {
-        let Some(slot) = self.slot(key_index(key)) else {
+        let Some(slot) = self.slots().get(key_index(key).get()) else {
             return ptr::null_mut();
         };
-        // SAFETY: `slot` is bounded by this current-thread token and remains
-        // stable for the duration of both field reads.
-        let version = unsafe { ptr::addr_of!((*slot.as_ptr()).version).read() };
-        if key_version(key).get() == version {
-            unsafe { ptr::addr_of!((*slot.as_ptr()).value).read() }
+        if key_version(key).get() == slot.version {
+            slot.value
         } else {
             ptr::null_mut()
         }
@@ -259,7 +263,7 @@ fn thread_local_set_expand(key: ThreadLocalKey, val: *mut core::ffi::c_void) -> 
     let idx = key_index(key);
     // SAFETY: this slow entry holds the only current-thread view and consumes
     // it through expansion before the TLS pointer can change.
-    let tls = match unsafe { CurrentThreadLocals::current_unchecked() }.expand_to_include(idx) {
+    let mut tls = match unsafe { CurrentThreadLocals::current_unchecked() }.expand_to_include(idx) {
         Some(tls) => tls,
         None => return false,
     };
@@ -358,7 +362,7 @@ pub(crate) fn thread_local_set(key: ThreadLocalKey, val: *mut core::ffi::c_void)
     let was_set = {
         // SAFETY: this entry creates the sole operation-scoped view of the
         // current thread's stable TLS pointer.
-        let tls = unsafe { CurrentThreadLocals::current_unchecked() };
+        let mut tls = unsafe { CurrentThreadLocals::current_unchecked() };
         tls.try_set(key, val)
     };
     if was_set {
@@ -419,7 +423,7 @@ mod tests {
 
     #[repr(C)]
     struct ThreadLocalsFixture {
-        count: usize,
+        header: ThreadLocals,
         slots: [TlsSlot; 3],
     }
 
@@ -444,7 +448,7 @@ mod tests {
     #[test]
     fn current_thread_locals_bounds_and_versions_slot_access() {
         let mut fixture = ThreadLocalsFixture {
-            count: 3,
+            header: ThreadLocals { count: 3 },
             slots: [TlsSlot::default(); 3],
         };
         let value = ptr::without_provenance_mut::<core::ffi::c_void>(0x1000);
@@ -455,7 +459,7 @@ mod tests {
         // SAFETY: this is the sole token for `fixture` and it is dropped before
         // the fixture fields are inspected directly.
         {
-            let tls = unsafe { fixture.token() };
+            let mut tls = unsafe { fixture.token() };
             assert!(tls.try_set(key, value));
             assert_eq!(tls.get(key), value);
             assert!(tls.get(stale).is_null());
@@ -465,10 +469,10 @@ mod tests {
         assert_eq!(fixture.slots[1].version, 2);
         assert_eq!(fixture.slots[1].value, value);
 
-        fixture.count = 0;
+        fixture.header.count = 0;
         // SAFETY: the prior token is out of scope and this is the sole token
         // for the fixture during the empty-block checks.
-        let empty = unsafe { fixture.token() };
+        let mut empty = unsafe { fixture.token() };
         assert!(!empty.try_set(key, value));
         assert!(empty.get(key).is_null());
     }

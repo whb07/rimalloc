@@ -59,6 +59,22 @@ mod lock {
                 false
             }
         }
+
+        #[inline]
+        pub(super) fn guard(&self) -> LockGuard<'_> {
+            self.lock();
+            LockGuard(self)
+        }
+    }
+
+    pub(super) struct LockGuard<'a>(&'a Lock);
+
+    impl Drop for LockGuard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            // SAFETY: `LockGuard` is constructed only after `self.0.lock()` succeeded.
+            unsafe { self.0.unlock() };
+        }
     }
 
     // SAFETY: `locked == 1` grants exclusive ownership of the lock and its
@@ -176,11 +192,26 @@ fn address_span() -> usize {
     config().address_span
 }
 
-const OS_ALLOC_UNKNOWN: u8 = 0;
-const OS_ALLOC_PRESENT: u8 = 1;
-const OS_ALLOC_ABSENT: u8 = 2;
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OsAllocProbe {
+    Unknown = 0,
+    Present = 1,
+    Absent = 2,
+}
 
-static OS_ALLOC: AtomicU8 = AtomicU8::new(OS_ALLOC_UNKNOWN);
+impl OsAllocProbe {
+    #[inline]
+    fn load(order: Ordering) -> Self {
+        match OS_ALLOC.load(order) {
+            1 => Self::Present,
+            2 => Self::Absent,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+static OS_ALLOC: AtomicU8 = AtomicU8::new(OsAllocProbe::Unknown as u8);
 static OS_ALLOC_LOCK: Lock = Lock::INIT;
 
 /// True if the embedder implements `Platform::os_alloc`. Found by asking it
@@ -189,41 +220,37 @@ static OS_ALLOC_LOCK: Lock = Lock::INIT;
 /// so an interrupt on the same CPU can never preempt the one-time probe and
 /// spin-deadlock.
 fn has_os_alloc() -> bool {
-    match OS_ALLOC.load(Ordering::Acquire) {
-        OS_ALLOC_PRESENT => return true,
-        OS_ALLOC_ABSENT => return false,
-        _ => {}
+    match OsAllocProbe::load(Ordering::Acquire) {
+        OsAllocProbe::Present => return true,
+        OsAllocProbe::Absent => return false,
+        OsAllocProbe::Unknown => {}
     }
-    OS_ALLOC_LOCK.lock();
-    let state = OS_ALLOC.load(Ordering::Relaxed);
-    let present = if state == OS_ALLOC_UNKNOWN {
-        let page = config().page_size;
-        // SAFETY: `set_platform!` defines these symbols; the probe page is
-        // returned unused before publishing the result.
-        let ok = unsafe {
-            match platform::__rimalloc_hooks_v1_os_alloc(page, page) {
-                Some(allocation) => {
-                    platform::__rimalloc_hooks_v1_os_free(allocation.ptr, page);
-                    true
+    let _guard = OS_ALLOC_LOCK.guard();
+    match OsAllocProbe::load(Ordering::Relaxed) {
+        OsAllocProbe::Present => true,
+        OsAllocProbe::Absent => false,
+        OsAllocProbe::Unknown => {
+            let page = config().page_size;
+            // SAFETY: `set_platform!` defines these symbols; the probe page is
+            // returned unused before publishing the result.
+            let ok = unsafe {
+                match platform::__rimalloc_hooks_v1_os_alloc(page, page) {
+                    Some(allocation) => {
+                        platform::__rimalloc_hooks_v1_os_free(allocation.ptr, page);
+                        true
+                    }
+                    None => false,
                 }
-                None => false,
-            }
-        };
-        OS_ALLOC.store(
-            if ok {
-                OS_ALLOC_PRESENT
+            };
+            let next = if ok {
+                OsAllocProbe::Present
             } else {
-                OS_ALLOC_ABSENT
-            },
-            Ordering::Release,
-        );
-        ok
-    } else {
-        state == OS_ALLOC_PRESENT
-    };
-    // SAFETY: `OS_ALLOC_LOCK` was acquired immediately above on this CPU/thread.
-    unsafe { OS_ALLOC_LOCK.unlock() };
-    present
+                OsAllocProbe::Absent
+            };
+            OS_ALLOC.store(next as u8, Ordering::Release);
+            ok
+        }
+    }
 }
 
 /// Serializes `add_region` and guards the carve below.
@@ -279,16 +306,18 @@ impl contract::Memory for Os {
         config().min_arena_size
     }
 
-    fn mem_init(config_out: &mut OsMemConfig, _allow_thp: bool) {
+    fn mem_init(_allow_thp: bool) -> OsMemConfig {
         let config = config();
-        config_out.page_size = config.page_size;
-        config_out.alloc_granularity = config.page_size;
-        config_out.large_page_size = 0;
-        config_out.virtual_address_bits = config.address_span.trailing_zeros() as usize;
-        config_out.has_overcommit = false;
-        config_out.has_partial_free = false;
-        config_out.has_virtual_reserve = false;
-        config_out.has_transparent_huge_pages = false;
+        OsMemConfig {
+            page_size: config.page_size,
+            alloc_granularity: config.page_size,
+            large_page_size: 0,
+            virtual_address_bits: config.address_span.trailing_zeros() as usize,
+            has_overcommit: false,
+            has_partial_free: false,
+            has_virtual_reserve: false,
+            has_transparent_huge_pages: false,
+        }
     }
 
     fn os_alloc_available() -> bool {
@@ -439,7 +468,7 @@ pub mod api {
         ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, CARVE_CURSOR, CARVE_END, CARVE_IS_ZERO, CARVE_OWNER,
         Ordering, REGION_LOCK, address_base, address_span, config, has_os_alloc, tls,
     };
-    use crate::pal::contract::{RawLock as _, Tls as _};
+    use crate::pal::contract::Tls as _;
 
     pub use super::tls::ThreadContext;
 
@@ -821,7 +850,7 @@ pub mod api {
         // invokes `Platform::os_alloc` or spins in `relax()` while holding the
         // region lock and its IRQ mask.
         let fixed_region = !has_os_alloc();
-        REGION_LOCK.lock();
+        let _guard = REGION_LOCK.guard();
         let arena_end = end & !(ARENA_SLICE_ALIGN - 1);
         let aligned_arena_begin = |from: usize| {
             from.checked_next_multiple_of(ARENA_SLICE_ALIGN)
@@ -839,8 +868,6 @@ pub mod api {
             .and_then(aligned_arena_begin)
             .is_none()
         {
-            // SAFETY: this thread took the lock above.
-            unsafe { REGION_LOCK.unlock() };
             return false;
         }
 
@@ -867,7 +894,7 @@ pub mod api {
 
         // One arena has a largest size, so a larger region becomes several. A
         // tail too small to be an arena is left unused.
-        let managed = mapped
+        mapped
             && aligned_arena_begin(arena_begin).is_some_and(|mut arena_begin| {
                 let max_arena = crate::allocator::arena::arena_max_slice_count()
                     * crate::allocator::arena::ARENA_SLICE_SIZE;
@@ -890,10 +917,7 @@ pub mod api {
                         return true;
                     }
                 }
-            });
-        // SAFETY: this thread took the lock above.
-        unsafe { REGION_LOCK.unlock() };
-        managed
+            })
     }
 
     /// Releases the calling thread's allocator state. Blocks the thread still

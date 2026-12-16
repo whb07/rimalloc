@@ -53,13 +53,8 @@ impl contract::Memory for Os {
     const FOREIGN_POINTERS: bool = true;
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
 
-    fn mem_init(config: &mut OsMemConfig, _allow_thp: bool) {
-        posix::mem_init_page_size(config);
-        config.large_page_size = 0;
-        config.has_overcommit = true;
-        config.has_partial_free = true;
-        config.has_virtual_reserve = true;
-        config.has_transparent_huge_pages = false;
+    fn mem_init(_allow_thp: bool) -> OsMemConfig {
+        posix::mem_init_config()
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
@@ -144,9 +139,9 @@ impl contract::Services for Os {
     }
 
     #[cfg(not(miri))]
-    fn process_info(pinfo: &mut ProcessInfo) {
-        let Some(usage) = posix::process_info_rusage(pinfo) else {
-            return;
+    fn process_info(mut pinfo: ProcessInfo) -> ProcessInfo {
+        let Some(usage) = posix::process_info_rusage(&mut pinfo) else {
+            return pinfo;
         };
         let mut info = sys::mach_task_basic_info::default();
         let mut count = sys::MACH_TASK_BASIC_INFO_COUNT;
@@ -164,6 +159,7 @@ impl contract::Services for Os {
         }
         // Darwin reports the peak resident size in bytes.
         pinfo.peak_rss = usage.ru_maxrss as usize;
+        pinfo
     }
 
     #[cfg(any(test, rimalloc_errno_get))]

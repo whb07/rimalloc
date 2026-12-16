@@ -71,19 +71,20 @@ pub(crate) fn os_result(call: impl FnOnce() -> c_int) -> Result<(), OsError> {
     }
 }
 
-/// Fills in the page size and allocation granularity, which every POSIX system
-/// reports the same way.
-pub(crate) fn mem_init_page_size(config: &mut OsMemConfig) {
+/// Returns the shared POSIX memory configuration using the host's page size.
+pub(crate) fn mem_init_config() -> OsMemConfig {
     // SAFETY: `sysconf` takes scalar query identifiers.
     let psize = unsafe { sys::sysconf(sys::_SC_PAGESIZE) };
-    let Ok(psize) = usize::try_from(psize) else {
-        return;
+    let page_size = match usize::try_from(psize) {
+        Ok(psize) if psize > 0 => psize,
+        _ => OsMemConfig::DEFAULT.page_size,
     };
-    if psize == 0 {
-        return;
+    OsMemConfig {
+        page_size,
+        alloc_granularity: page_size,
+        has_partial_free: true,
+        ..OsMemConfig::DEFAULT
     }
-    config.page_size = psize;
-    config.alloc_granularity = psize;
 }
 
 /// # Safety
@@ -276,10 +277,11 @@ pub(crate) fn process_info_rusage(pinfo: &mut ProcessInfo) -> Option<sys::rusage
     any(target_os = "linux", target_os = "android", target_os = "freebsd")
 ))]
 #[inline]
-pub(crate) fn process_info_kib(pinfo: &mut ProcessInfo) {
-    if let Some(usage) = process_info_rusage(pinfo) {
+pub(crate) fn process_info_kib(mut pinfo: ProcessInfo) -> ProcessInfo {
+    if let Some(usage) = process_info_rusage(&mut pinfo) {
         pinfo.peak_rss = (usage.ru_maxrss as usize).saturating_mul(1024);
     }
+    pinfo
 }
 
 #[inline]

@@ -42,23 +42,22 @@ pub(crate) use alloc_debug_assert;
 
 #[inline]
 pub(crate) const fn align_up(sz: usize, alignment: usize) -> usize {
-    let mask = alignment.wrapping_sub(1);
-    if alignment != 0 && (alignment & mask) == 0 {
-        (sz + mask) & !mask
-    } else if alignment == 0 {
+    if alignment == 0 {
         sz
+    } else if alignment.is_power_of_two() {
+        let mask = alignment - 1;
+        (sz + mask) & !mask
     } else {
-        ((sz + mask) / alignment) * alignment
+        sz.next_multiple_of(alignment)
     }
 }
 
 #[inline]
 pub(crate) const fn align_down(sz: usize, alignment: usize) -> usize {
-    let mask = alignment.wrapping_sub(1);
-    if alignment != 0 && (alignment & mask) == 0 {
-        sz & !mask
-    } else if alignment == 0 {
+    if alignment == 0 {
         sz
+    } else if alignment.is_power_of_two() {
+        sz & !(alignment - 1)
     } else {
         (sz / alignment) * alignment
     }

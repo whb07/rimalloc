@@ -85,7 +85,7 @@ fn filetime_ms(time: sys::FILETIME) -> i64 {
 pub(crate) struct Os;
 
 impl contract::Memory for Os {
-    fn mem_init(config: &mut OsMemConfig, _allow_thp: bool) {
+    fn mem_init(_allow_thp: bool) -> OsMemConfig {
         // Anchor this CGU's loader/CRT callback tables so multi-CGU `rlib` and
         // `staticlib` links always pull in the `.drectve` `/INCLUDE:` entries.
         #[cfg(not(miri))]
@@ -100,21 +100,21 @@ impl contract::Memory for Os {
             sys::GetSystemInfo(info.as_mut_ptr());
             info.assume_init()
         };
+        let highest = info.lpMaximumApplicationAddress as usize;
+        let mut cfg = OsMemConfig {
+            has_overcommit: false,
+            ..OsMemConfig::DEFAULT
+        };
         if info.dwPageSize > 0 {
-            config.page_size = info.dwPageSize as usize;
+            cfg.page_size = info.dwPageSize as usize;
         }
         if info.dwAllocationGranularity > 0 {
-            config.alloc_granularity = info.dwAllocationGranularity as usize;
+            cfg.alloc_granularity = info.dwAllocationGranularity as usize;
         }
-        let highest = info.lpMaximumApplicationAddress as usize;
         if highest > 0 {
-            config.virtual_address_bits = (usize::BITS - highest.leading_zeros()) as usize;
+            cfg.virtual_address_bits = (usize::BITS - highest.leading_zeros()) as usize;
         }
-        config.large_page_size = 0;
-        config.has_overcommit = false;
-        config.has_partial_free = false;
-        config.has_virtual_reserve = true;
-        config.has_transparent_huge_pages = false;
+        cfg
     }
 
     unsafe fn alloc(req: OsAllocRequest) -> Result<OsAlloc, OsError> {
@@ -123,22 +123,17 @@ impl contract::Memory for Os {
             crate::pal::CommitMode::Commit => sys::MEM_RESERVE | sys::MEM_COMMIT,
             crate::pal::CommitMode::ReserveOnly => sys::MEM_RESERVE,
         };
-        // SAFETY: `VirtualAlloc` treats the address as a placement request.
-        let mut p = ptr::null_mut();
-        if let Some(hint) = req.hint {
-            p = unsafe {
-                sys::VirtualAlloc(
-                    hint.as_ptr().cast::<c_void>(),
-                    size,
-                    flags,
-                    sys::PAGE_READWRITE,
-                )
-            };
-        }
-        if p.is_null() {
-            p = unsafe { sys::VirtualAlloc(ptr::null_mut(), size, flags, sys::PAGE_READWRITE) };
-        }
-        let ptr = NonNull::new(p.cast::<u8>()).ok_or_else(last_error)?;
+        let try_alloc = |addr: *mut c_void| -> Option<NonNull<u8>> {
+            // SAFETY: `VirtualAlloc` treats the address as a placement request.
+            NonNull::new(
+                unsafe { sys::VirtualAlloc(addr, size, flags, sys::PAGE_READWRITE) }.cast::<u8>(),
+            )
+        };
+        let ptr = req
+            .hint
+            .and_then(|hint| try_alloc(hint.as_ptr().cast::<c_void>()))
+            .or_else(|| try_alloc(ptr::null_mut()))
+            .ok_or_else(last_error)?;
         Ok(OsAlloc {
             ptr,
             is_large: false,
@@ -436,7 +431,7 @@ impl contract::Services for Os {
     }
 
     #[cfg(not(miri))]
-    fn process_info(pinfo: &mut ProcessInfo) {
+    fn process_info(mut pinfo: ProcessInfo) -> ProcessInfo {
         // SAFETY: the system fills in the structures it is given.
         unsafe {
             let process = sys::GetCurrentProcess();
@@ -467,6 +462,7 @@ impl contract::Services for Os {
                 pinfo.page_faults = counters.PageFaultCount as usize;
             }
         }
+        pinfo
     }
 }
 

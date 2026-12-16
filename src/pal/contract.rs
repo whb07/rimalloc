@@ -77,7 +77,7 @@ impl fmt::Display for OsError {
 }
 
 /// What a backend reports about its memory system.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct OsMemConfig {
     pub(crate) page_size: usize,
@@ -88,6 +88,19 @@ pub(crate) struct OsMemConfig {
     pub(crate) has_partial_free: bool,
     pub(crate) has_virtual_reserve: bool,
     pub(crate) has_transparent_huge_pages: bool,
+}
+
+impl OsMemConfig {
+    pub(crate) const DEFAULT: Self = Self {
+        page_size: 4096,
+        large_page_size: 0,
+        alloc_granularity: 4096,
+        virtual_address_bits: crate::types::MAX_VA_BITS,
+        has_overcommit: true,
+        has_partial_free: false,
+        has_virtual_reserve: true,
+        has_transparent_huge_pages: false,
+    };
 }
 
 /// Whether a memory allocation request commits pages immediately.
@@ -254,8 +267,8 @@ pub(crate) trait Memory {
     /// map on demand costs more than committing it up front.
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = false;
 
-    /// Populates `config` with host memory geometry and capabilities.
-    fn mem_init(config: &mut OsMemConfig, allow_thp: bool);
+    /// Queries host memory geometry and capabilities.
+    fn mem_init(allow_thp: bool) -> OsMemConfig;
 
     /// False if `alloc` can never succeed, so the core serves only from
     /// memory it has been given.
@@ -354,9 +367,11 @@ pub(crate) trait Services {
         1
     }
 
-    /// Fills in what the platform knows; the core has set its own counters.
+    /// Fills in what the platform knows on top of the core's counters.
     #[cfg(rimalloc_os_process)]
-    fn process_info(_pinfo: &mut ProcessInfo) {}
+    fn process_info(pinfo: ProcessInfo) -> ProcessInfo {
+        pinfo
+    }
 
     #[cfg(any(test, rimalloc_errno_get))]
     fn get_errno() -> c_int {

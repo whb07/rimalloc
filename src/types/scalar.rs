@@ -234,60 +234,56 @@ impl ThreadLocalKey {
     }
 }
 
-/// Value of the `page_reclaim_on_free` option after raw option lookup.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct PageReclaimOnFree(i64);
+/// Mode for reclaiming abandoned pages during cross-thread free.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum PageReclaimOnFree {
+    /// Never reclaim abandoned pages on free (`page_reclaim_on_free < 0`).
+    Disabled,
+    /// Reclaim only pages originally owned by the freeing thread (`0` or `>= 2`).
+    SameThreadOnly,
+    /// Also reclaim pages owned by other threads (`1`).
+    CrossThread,
+}
 
 impl PageReclaimOnFree {
     #[inline(always)]
-    pub(crate) const fn new(value: i64) -> Self {
-        Self(value)
+    pub(crate) const fn from_raw(value: i64) -> Self {
+        if value < 0 {
+            Self::Disabled
+        } else if value == 1 {
+            Self::CrossThread
+        } else {
+            Self::SameThreadOnly
+        }
     }
 
     #[inline(always)]
     pub(crate) const fn is_enabled(self) -> bool {
-        self.0 >= 0
+        !matches!(self, Self::Disabled)
     }
 
     #[inline(always)]
     pub(crate) const fn is_cross_thread_allowed(self) -> bool {
-        self.0 == 1
+        matches!(self, Self::CrossThread)
     }
 }
 
-/// Maximum reclaim scan limit for page queues; negative means disabled.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct PageReclaimLimit(i64);
+/// Maximum number of pages a queue may hold when reclaiming an abandoned page.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum PageReclaimLimit {
+    /// No queue-length cap (`< 0`).
+    Unlimited,
+    /// Reclaim only while the target queue holds at most this many pages.
+    Bounded(usize),
+}
 
 impl PageReclaimLimit {
     #[inline(always)]
-    pub(crate) const fn new(value: i64) -> Self {
-        Self(value)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn decrement(self) -> Self {
-        Self(self.0 - 1)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_negative(self) -> bool {
-        self.0 < 0
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_exhausted(self) -> bool {
-        self.0 <= 0
-    }
-
-    #[inline(always)]
-    pub(crate) const fn as_queue_count(self) -> Option<usize> {
-        if self.0 < 0 {
-            None
+    pub(crate) const fn from_raw(value: i64) -> Self {
+        if value < 0 {
+            Self::Unlimited
         } else {
-            Some(self.0 as usize)
+            Self::Bounded(value as usize)
         }
     }
 }
@@ -409,35 +405,27 @@ impl PageCapacity {
     }
 }
 
-/// NUMA node affinity. Negative values mean any NUMA node.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct NumaNode(i32);
+/// NUMA node affinity.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum NumaNode {
+    /// Any NUMA node is acceptable.
+    Any,
+    /// Specific NUMA node index.
+    Node(u32),
+}
 
 impl NumaNode {
     #[inline(always)]
-    pub(crate) const fn new(node: i32) -> Self {
-        Self(node)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn any() -> Self {
-        Self(-1)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn get(self) -> i32 {
-        self.0
-    }
-
-    #[inline(always)]
     pub(crate) const fn is_any(self) -> bool {
-        self.0 < 0
+        matches!(self, Self::Any)
     }
 
     #[inline(always)]
     pub(crate) const fn is_suitable_for(self, requested: Self) -> bool {
-        requested.is_any() || self.is_any() || self.0 == requested.0
+        match (self, requested) {
+            (Self::Any, _) | (_, Self::Any) => true,
+            (Self::Node(a), Self::Node(b)) => a == b,
+        }
     }
 }
 
@@ -621,6 +609,14 @@ impl ArenaIndex {
     #[inline(always)]
     pub(crate) const fn get(self) -> u16 {
         self.0
+    }
+    /// Iterate valid arena indices `0..count.min(MAX_ARENAS)`.
+    #[inline]
+    pub(crate) fn iter_up_to(count: usize) -> impl Iterator<Item = Self> {
+        const { assert!(crate::types::MAX_ARENAS <= u16::MAX as usize) };
+        crate::internal::alloc_debug_assert!(count <= crate::types::MAX_ARENAS);
+        let limit = count.min(crate::types::MAX_ARENAS);
+        (0..limit as u16).map(Self)
     }
 }
 

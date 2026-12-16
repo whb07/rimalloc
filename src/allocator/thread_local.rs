@@ -344,39 +344,66 @@ pub(crate) fn thread_locals_done() {
     }
 }
 
-/// Ensures this thread's slot array can store `key` without writing a value.
-#[inline(never)]
-pub(crate) fn thread_local_reserve(key: ThreadLocalKey) -> bool {
-    let idx = key_index(key);
-    // SAFETY: this entry creates the sole operation-scoped view of the
-    // current thread's stable TLS pointer and consumes it on expansion.
-    let tls = unsafe { CurrentThreadLocals::current_unchecked() };
-    if idx.get() < tls.count() {
-        return true;
-    }
-    tls.expand_to_include(idx).is_some()
-}
-
-#[inline(never)]
-pub(crate) fn thread_local_set(key: ThreadLocalKey, val: ThreadHeapPtr) -> bool {
-    let was_set = {
+impl ThreadLocalKey {
+    /// Ensures this thread's slot array can store `self` without writing a value.
+    #[inline(never)]
+    pub(crate) fn reserve(self) -> bool {
+        let idx = key_index(self);
         // SAFETY: this entry creates the sole operation-scoped view of the
-        // current thread's stable TLS pointer.
-        let mut tls = unsafe { CurrentThreadLocals::current_unchecked() };
-        tls.try_set(key, val)
-    };
-    if was_set {
-        true
-    } else {
-        thread_local_set_expand(key, val)
+        // current thread's stable TLS pointer and consumes it on expansion.
+        let tls = unsafe { CurrentThreadLocals::current_unchecked() };
+        if idx.get() < tls.count() {
+            return true;
+        }
+        tls.expand_to_include(idx).is_some()
     }
-}
 
-#[inline(never)]
-pub(crate) fn thread_local_get(key: ThreadLocalKey) -> Option<ThreadHeapPtr> {
-    // SAFETY: this entry creates the sole operation-scoped view of the current
-    // thread's stable TLS pointer and performs no reallocating call.
-    unsafe { CurrentThreadLocals::current_unchecked() }.get(key)
+    #[inline(never)]
+    pub(crate) fn store(self, val: ThreadHeapPtr) -> bool {
+        let was_set = {
+            // SAFETY: this entry creates the sole operation-scoped view of the
+            // current thread's stable TLS pointer.
+            let mut tls = unsafe { CurrentThreadLocals::current_unchecked() };
+            tls.try_set(self, val)
+        };
+        if was_set {
+            true
+        } else {
+            thread_local_set_expand(self, val)
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn load(self) -> Option<ThreadHeapPtr> {
+        // SAFETY: this entry creates the sole operation-scoped view of the current
+        // thread's stable TLS pointer and performs no reallocating call.
+        unsafe { CurrentThreadLocals::current_unchecked() }.get(self)
+    }
+
+    pub(crate) fn create() -> Option<Self> {
+        let _guard = THREAD_LOCALS_LOCK.lock();
+        if let Some(key) = thread_local_claim() {
+            return Some(key);
+        }
+        if thread_local_create_expand() {
+            thread_local_claim()
+        } else {
+            None
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn free(self) {
+        let idx = key_index(self);
+        let _guard = THREAD_LOCALS_LOCK.lock();
+        let slots = THREAD_LOCALS_FREE.load(Ordering::Acquire);
+        if !slots.is_null() {
+            let bitmap = unsafe { Bitmap::from_raw(slots) };
+            if idx.get() < bitmap.max_bits() {
+                bitmap.set_bit(idx.get());
+            }
+        }
+    }
 }
 
 #[inline(never)]
@@ -387,31 +414,6 @@ pub(crate) fn thread_locals_thread_done() {
     // SAFETY: thread teardown creates the sole current-thread view and consumes
     // it while releasing any allocated block.
     unsafe { CurrentThreadLocals::current_unchecked() }.release();
-}
-
-pub(crate) fn thread_local_create() -> Option<ThreadLocalKey> {
-    let _guard = THREAD_LOCALS_LOCK.lock();
-    if let Some(key) = thread_local_claim() {
-        return Some(key);
-    }
-    if thread_local_create_expand() {
-        thread_local_claim()
-    } else {
-        None
-    }
-}
-
-#[inline(never)]
-pub(crate) fn thread_local_free(key: ThreadLocalKey) {
-    let idx = key_index(key);
-    let _guard = THREAD_LOCALS_LOCK.lock();
-    let slots = THREAD_LOCALS_FREE.load(Ordering::Acquire);
-    if !slots.is_null() {
-        let bitmap = unsafe { Bitmap::from_raw(slots) };
-        if idx.get() < bitmap.max_bits() {
-            bitmap.set_bit(idx.get());
-        }
-    }
 }
 
 #[cfg(test)]
@@ -490,10 +492,10 @@ mod tests {
             let last_value =
                 unsafe { ThreadHeapPtr::new_unchecked(ptr::without_provenance_mut(0x2000)) };
 
-            assert!(thread_local_set(first_key, first_value));
-            assert!(thread_local_set(last_key, last_value));
-            assert_eq!(thread_local_get(first_key), Some(first_value));
-            assert_eq!(thread_local_get(last_key), Some(last_value));
+            assert!(first_key.store(first_value));
+            assert!(last_key.store(last_value));
+            assert_eq!(first_key.load(), Some(first_value));
+            assert_eq!(last_key.load(), Some(last_value));
             // SAFETY: no other current-thread token is live and these operations do
             // not change the TLS pointer.
             {

@@ -331,7 +331,9 @@ def check_platform_seam(src_files: list[tuple[str, str]]) -> None:
 
 # Tests change process-global options through `OptionOverrides`, which serializes
 # them and restores the options; a bare setter races with every other test.
-BARE_OPTION_SETTER = re.compile(r"\b(?:option_set|option_set_enabled|option_enable|option_disable)\s*\(")
+BARE_OPTION_SETTER = re.compile(
+    r"\bOptionId::[A-Za-z0-9_]+\s*\.\s*(?:set|set_enabled|enable|disable)\s*\("
+)
 OPTIONS_MODULE = "src/allocator/options"
 
 
@@ -346,8 +348,8 @@ def bare_option_setters_in_tests(rel: str, text: str) -> int:
 
 def check_test_option_setters() -> None:
     sample = (
-        "fn production() { option_set(OptionId::Verbose, 1); }\n"
-        "#[cfg(test)]\nmod tests {\n    fn t() { option_set_enabled(OptionId::Verbose, true); }\n}\n"
+        "fn production() { OptionId::Verbose.set(1); }\n"
+        "#[cfg(test)]\nmod tests {\n    fn t() { OptionId::Verbose.set_enabled(true); }\n}\n"
     )
     require(
         bare_option_setters_in_tests("src/allocator/os.rs", sample) == 1

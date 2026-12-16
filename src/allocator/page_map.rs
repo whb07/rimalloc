@@ -10,9 +10,7 @@ use crate::allocator::config::{KIB, MAX_VA_BITS};
 #[cfg(rimalloc_os_process)]
 use crate::allocator::heap::SubprocPtr;
 use crate::allocator::memid::MemId;
-use crate::allocator::options::{
-    OptionId, error_message, option_get_clamp, option_is_enabled, warning_message,
-};
+use crate::allocator::options::{OptionId, error_message, warning_message};
 use crate::allocator::os::os_has_overcommit;
 use crate::allocator::os::{os_alloc_aligned, os_free_with_commit, os_zalloc};
 use crate::allocator::os::{os_commit, os_virtual_address_bits};
@@ -351,7 +349,7 @@ fn page_map_address_bits() -> usize {
     let mut vbits = if crate::pal::HAS_ADDRESS_BASE {
         0
     } else {
-        option_get_clamp(OptionId::MaxVaBits, 0, MAX_VA_BITS as i64) as usize
+        OptionId::MaxVaBits.get_clamp(0, MAX_VA_BITS as i64) as usize
     };
     if vbits == 0 {
         vbits = os_virtual_address_bits().min(MAX_VA_BITS);
@@ -419,9 +417,8 @@ pub(crate) unsafe fn page_map_init() -> bool {
     let page_map_size = page_map_top_level_size(vbits);
     let submap_size = PAGE_MAP_SUB_SIZE;
     let reserve_size = page_map_size + submap_size;
-    let commit = page_map_size <= 64 * KIB
-        || option_is_enabled(OptionId::PageMapCommit)
-        || os_has_overcommit();
+    let commit =
+        page_map_size <= 64 * KIB || OptionId::PageMapCommit.is_enabled() || os_has_overcommit();
 
     let Some(alloc) = (unsafe { os_alloc_aligned(reserve_size, 1, commit, true) }) else {
         drop(meta);
@@ -685,45 +682,47 @@ unsafe fn page_map_write_range(
     true
 }
 
-/// # Safety
-///
-/// `page` must point to a live page whose page area and slice metadata are
-/// initialized and stable for registration.
-#[inline(never)]
-pub(crate) unsafe fn page_map_register(page: PagePtr) -> bool {
-    alloc_debug_assert!(unsafe { ptr_is_aligned(page.slice_start(), PAGE_ALIGN) });
-    if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { page_map_init() } {
-        return false;
+impl PagePtr {
+    /// # Safety
+    ///
+    /// `self` must point to a live page whose page area and slice metadata are
+    /// initialized and stable for registration.
+    #[inline(never)]
+    pub(crate) unsafe fn register_in_page_map(self) -> bool {
+        alloc_debug_assert!(unsafe { ptr_is_aligned(self.slice_start(), PAGE_ALIGN) });
+        if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { page_map_init() } {
+            return false;
+        }
+        alloc_debug_assert!(!PAGE_MAP.load(Ordering::Acquire).is_null());
+        let Some((idx, sub_idx, slice_count)) = (unsafe { page_map_slice_range(self) }) else {
+            alloc_debug_assert!(false);
+            return false;
+        };
+        if !unsafe { page_map_write_range(Some(self), idx, sub_idx, slice_count) } {
+            unsafe { page_map_write_range(None, idx, sub_idx, slice_count) };
+            return false;
+        }
+        true
     }
-    alloc_debug_assert!(!PAGE_MAP.load(Ordering::Acquire).is_null());
-    let Some((idx, sub_idx, slice_count)) = (unsafe { page_map_slice_range(page) }) else {
-        alloc_debug_assert!(false);
-        return false;
-    };
-    if !unsafe { page_map_write_range(Some(page), idx, sub_idx, slice_count) } {
-        unsafe { page_map_write_range(None, idx, sub_idx, slice_count) };
-        return false;
-    }
-    true
-}
 
-/// # Safety
-///
-/// `page` must point to a previously registered live page whose slice metadata
-/// remains valid for unregistering.
-#[inline(never)]
-pub(crate) unsafe fn page_map_unregister(page: PagePtr) {
-    let base = PAGE_MAP.load(Ordering::Acquire);
-    alloc_debug_assert!(!base.is_null());
-    alloc_debug_assert!(unsafe { ptr_is_aligned(page.slice_start(), PAGE_ALIGN) });
-    if base.is_null() {
-        return;
+    /// # Safety
+    ///
+    /// `self` must point to a previously registered live page whose slice metadata
+    /// remains valid for unregistering.
+    #[inline(never)]
+    pub(crate) unsafe fn unregister_from_page_map(self) {
+        let base = PAGE_MAP.load(Ordering::Acquire);
+        alloc_debug_assert!(!base.is_null());
+        alloc_debug_assert!(unsafe { ptr_is_aligned(self.slice_start(), PAGE_ALIGN) });
+        if base.is_null() {
+            return;
+        }
+        let Some((idx, sub_idx, slice_count)) = (unsafe { page_map_slice_range(self) }) else {
+            alloc_debug_assert!(false);
+            return;
+        };
+        unsafe { page_map_write_range(None, idx, sub_idx, slice_count) };
     }
-    let Some((idx, sub_idx, slice_count)) = (unsafe { page_map_slice_range(page) }) else {
-        alloc_debug_assert!(false);
-        return;
-    };
-    unsafe { page_map_write_range(None, idx, sub_idx, slice_count) };
 }
 
 /// A count that grows by exactly the bytes the page map commits as it covers

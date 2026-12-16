@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicI64, Ordering};
 use crate::allocator::heap::HeapPtr;
 #[cfg(rimalloc_os_process)]
 use crate::allocator::init::subproc_stats;
-use crate::allocator::init::{heap_theap_peek, visit_heaps};
+use crate::allocator::init::visit_heaps;
 #[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
 use crate::internal::alloc_debug_assert;
 #[cfg(rimalloc_os_process)]
@@ -66,18 +66,20 @@ pub(crate) use counters::{StatCount, StatCounter};
 #[cfg(rimalloc_os_process)]
 use render::stats_print;
 
-/// # Safety
-/// `heap` must identify a live initialized heap with a live associated subprocess.
 #[cfg(rimalloc_os_process)]
-pub(crate) unsafe fn merge_heap_stats_to_subproc(heap: HeapPtr) {
-    // SAFETY: the caller keeps the heap and its stable subprocess association live.
-    let Some(subproc) = (unsafe { heap.subproc() }) else {
-        alloc_debug_assert!(false);
-        return;
-    };
-    // SAFETY: both subprocess and heap remain live; `AtomicStats::merge_atomic` uses atomic ops.
-    unsafe {
-        (*subproc.stats()).merge_atomic(&*heap.stats());
+impl HeapPtr {
+    /// # Safety
+    /// `self` must identify a live initialized heap with a live associated subprocess.
+    pub(crate) unsafe fn merge_stats_to_subproc(self) {
+        // SAFETY: the caller keeps the heap and its stable subprocess association live.
+        let Some(subproc) = (unsafe { self.subproc() }) else {
+            alloc_debug_assert!(false);
+            return;
+        };
+        // SAFETY: both subprocess and heap remain live; `AtomicStats::merge_atomic` uses atomic ops.
+        unsafe {
+            (*subproc.stats()).merge_atomic(&*self.stats());
+        }
     }
 }
 
@@ -91,7 +93,7 @@ pub(crate) fn subproc_stats_snapshot() -> LocalStats {
         visit_heaps(|heap| {
             let heap_stats = &*heap.stats();
             if thread_initialized
-                && let Some(theap) = heap_theap_peek(heap)
+                && let Some(theap) = heap.theap_peek()
                 && let Some(theap_heap) = theap.heap()
             {
                 alloc_debug_assert!(theap_heap == heap);
@@ -195,7 +197,7 @@ pub(crate) fn stats_summary() -> StatsSummary {
             // SAFETY: the walk keeps `heap` live; its counters are read atomically.
             summary.merge(StatsSummary::from_atomic(&*heap.stats()));
             if thread_initialized
-                && let Some(theap) = heap_theap_peek(heap)
+                && let Some(theap) = heap.theap_peek()
                 && theap.is_initialized()
             {
                 // SAFETY: `theap` belongs exclusively to the calling thread.

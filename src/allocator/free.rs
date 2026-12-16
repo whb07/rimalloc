@@ -21,215 +21,210 @@ use crate::allocator::config::INTPTR_SIZE;
 use crate::allocator::config::{DEBUG_FREED_BYTE, ENCODE_FREELIST, PADDING_ENABLED};
 use crate::allocator::config::{LARGE_MAX_OBJ_SIZE, MIB};
 use crate::allocator::init::default_theap;
-use crate::allocator::options::{OptionId, error_message, option_is_enabled};
+use crate::allocator::options::{OptionId, error_message};
 use crate::allocator::os::os_page_size_typed;
 use crate::allocator::page::Page;
-use crate::allocator::page::{bin_from_usable, page_move_from_full_queue, retire_local_page};
+use crate::allocator::page::bin_from_usable;
 use crate::allocator::page_map::{lookup_page, lookup_registered_page};
 use crate::allocator::scalar::DiagnosticError;
 use crate::allocator::tracking::{track_free_size, track_mem_noaccess};
 use crate::internal::{DEBUG_MODE, GUARDED_MODE, SECURE_MODE, TRACK_ENABLED, alloc_debug_assert};
 use crate::pal;
 
-use abandoned::collect_after_remote_free;
-pub(crate) use padding::shrink_padding;
-use padding::{DecodedPadding, check_padding, decode_padding};
+use padding::DecodedPadding;
 
-/// # Safety
-/// - Pointer validity: `page` must be non-null and point to live initialized
-///   page metadata; `list` must be null or point to a readable, well-formed,
-///   terminating encoded list of aligned blocks from that page.
-/// - Lifetime: `page` and the list head/links must remain live and stable for
-///   the traversal, or be a protocol-safe remote snapshot whose published links
-///   remain readable and are not relinked during the call.
-/// - Aliasing: shared read-only access to page keys and list links is
-///   permitted; no mutable alias may race the traversal.
-/// - Initialization: page keys and the encoded list must be initialized and
-///   well-formed (terminating, same-page).
-/// - Ownership: caller retains ownership of page and list storage.
-/// - Threading: concurrent local mutation is excluded; only protocol-safe
-///   remote-list publication of initialized links is permitted.
-/// - Unwind: must not unwind; `elem` is used only for pointer comparison and
-///   need not be dereferenceable.
-unsafe fn free_list_contains(
-    page: crate::allocator::page::PagePtr,
-    list: Option<crate::allocator::block::BlockPtr>,
-    elem: crate::allocator::block::BlockPtr,
-) -> bool {
-    unsafe { crate::allocator::block::EncodedBlockIter::new(page, list) }.any(|block| block == elem)
-}
-
-/// # Safety
-/// - Pointer validity: `page` must be a live initialized page and `user` must
-///   point into that page's backing allocation area.
-/// - Lifetime: page backing, start, and block-size metadata must remain live and
-///   readable and stable through the call.
-/// - Aliasing: shared read-only access to page geometry is permitted; no
-///   mutable alias may race the address-to-block calculation.
-/// - Initialization: page start and block size must be initialized and the
-///   allocation area must contain `user`; block size must partition the page
-///   geometry so the derived block start is non-null and no later than `user`.
-/// - Ownership: caller retains ownership of page and user storage.
-/// - Threading: concurrent free/realloc or page teardown must not race.
-/// - Unwind: must not unwind.
-#[inline(never)]
-unsafe fn block_start_for_ptr(
-    page: crate::allocator::page::PagePtr,
-    user: crate::allocator::ptr::UserPtr,
-) -> crate::allocator::block::BlockPtr {
-    let start = unsafe { page.start() };
-    let user_addr = user.as_ptr().addr();
-    let diff = user_addr.wrapping_sub(start.as_ptr().addr());
-    let block_size = unsafe { page.block_size().get() };
-    let adjust = if block_size.is_power_of_two() {
-        diff & (block_size - 1)
-    } else {
-        diff % block_size
-    };
-    // SAFETY: the block start is a page block, so its address is nonzero.
-    unsafe { start.block_at(user_addr.wrapping_sub(adjust)) }
-}
-
-/// # Safety
-/// - Pointer validity: `page` must be non-null live initialized page metadata;
-///   `block` must be a readable aligned block location in that page.
-/// - Lifetime: page backing, initialized keys, local lists, and any remote
-///   snapshot must remain live and stable for the call; the block may already
-///   be free but must remain comparable.
-/// - Aliasing: shared read-only access to keys/lists is permitted; no mutable
-///   alias may race the traversal.
-/// - Initialization: page keys and local lists must be initialized and
-///   well-formed; remote snapshot must contain initialized readable links not
-///   relinked after publication.
-/// - Ownership: caller must locally own the page or hold its abandoned-page
-///   claim; caller retains ownership.
-/// - Threading: concurrent local mutation is excluded; only protocol atomic
-///   remote publication of initialized links is permitted.
-/// - Unwind: diagnostic callback must not unwind.
-unsafe fn scan_lists_for_double_free(
-    page: crate::allocator::page::PagePtr,
-    block: crate::allocator::block::BlockPtr,
-) -> bool {
-    let in_free = unsafe { free_list_contains(page, page.free().head(), block) };
-    let in_local_free = unsafe { free_list_contains(page, page.local_free().head(), block) };
-    let thread_free = crate::allocator::block::BlockPtr::new(unsafe { page.thread_free_head() });
-    let in_thread_free = unsafe { free_list_contains(page, thread_free, block) };
-    if in_free || in_local_free || in_thread_free {
-        let block_size = unsafe { page.block_size().get() };
-        // `block`/`block_size` are validated for the diagnostic; the
-        // registered error callback is synchronous, non-unwinding, and does
-        // not incompatibly reenter page/list mutation.
-        error_message(
-            DiagnosticError::Recoverable,
-            format_args!(
-                "double free detected of block {:p} with size {block_size}\n",
-                block.as_ptr()
-            ),
-        );
-        return true;
-    }
-    false
-}
-
-/// # Safety
-/// `page` must identify live initialized page metadata (pointer validity, lifetime, initialization)
-/// and `block` must identify a readable, aligned block location in that page (pointer validity,
-/// aliasing, initialization); the block may already be free. The page backing,
-/// initialized encoded-list keys, and local free-list heads and links must remain readable and
-/// stable for the call (lifetime, aliasing, ownership, threading). The caller must locally own the
-/// page or hold its abandoned-page claim. Concurrent protocol remote-free publication may update
-/// the remote head only after initializing each readable link and must not relink an
-/// already-published node. Any registered diagnostic callback must not unwind.
-unsafe fn check_double_free(
-    page: crate::allocator::page::PagePtr,
-    block: crate::allocator::block::BlockPtr,
-) -> bool {
-    if !ENCODE_FREELIST || (!crate::internal::SECURE_MODE && !DEBUG_MODE) {
-        return false;
+impl crate::allocator::page::PagePtr {
+    /// # Safety
+    /// - Pointer validity: `self` must be non-null and point to live initialized
+    ///   page metadata; `list` must be null or point to a readable, well-formed,
+    ///   terminating encoded list of aligned blocks from that page.
+    /// - Lifetime: `self` and the list head/links must remain live and stable for
+    ///   the traversal, or be a protocol-safe remote snapshot whose published links
+    ///   remain readable and are not relinked during the call.
+    /// - Aliasing: shared read-only access to page keys and list links is
+    ///   permitted; no mutable alias may race the traversal.
+    /// - Initialization: page keys and the encoded list must be initialized and
+    ///   well-formed (terminating, same-page).
+    /// - Ownership: caller retains ownership of page and list storage.
+    /// - Threading: concurrent local mutation is excluded; only protocol-safe
+    ///   remote-list publication of initialized links is permitted.
+    /// - Unwind: must not unwind; `elem` is used only for pointer comparison and
+    ///   need not be dereferenceable.
+    unsafe fn free_list_contains(
+        self,
+        list: Option<crate::allocator::block::BlockPtr>,
+        elem: crate::allocator::block::BlockPtr,
+    ) -> bool {
+        unsafe { crate::allocator::block::EncodedBlockIter::new(self, list) }
+            .any(|block| block == elem)
     }
 
-    let keys = unsafe { page.keys() };
-    let n = unsafe { block_next_with_keys(page, block, keys) };
-    if !n.addr().is_multiple_of(INTPTR_SIZE) {
-        return false;
-    }
-    let same_page = if n.is_null() {
-        true
-    } else {
-        unsafe { page.area().is_some_and(|area| area.contains(n)) }
-    };
-    if !same_page {
-        return false;
-    }
-    unsafe { scan_lists_for_double_free(page, block) }
-}
-
-/// Return the usable size of one validated block, excluding padding or its
-/// trailing guard page as applicable.
-///
-/// # Safety
-/// `page` must identify live initialized page metadata with stable block-size
-/// and usable-size fields (pointer validity, lifetime, initialization). When padding is enabled and
-/// `is_guarded` is false, `block` must be the aligned start of a live block in `page` (pointer
-/// validity, aliasing); its initialized padding trailer and the page keys used by its canary must
-/// remain readable and stable (lifetime, aliasing, ownership, threading), with no concurrent free,
-/// realloc, or user write to that trailer. When `is_guarded` is true, it must truthfully classify
-/// the block and the page's block size must cover its trailing OS guard page; allocator OS-page
-/// configuration must be initialized and stable. The page registration, metadata, and backing must
-/// not be concurrently torn down or released. No unwind is expected.
-pub(crate) unsafe fn page_usable_size_of(
-    page: crate::allocator::page::PagePtr,
-    block: crate::allocator::block::BlockPtr,
-    is_guarded: bool,
-) -> crate::allocator::scalar::UsableSize {
-    if is_guarded {
-        let bsize = unsafe { page.block_size().get() };
-        let os_page_size = os_page_size_typed().get();
-        return crate::allocator::scalar::UsableSize::new(bsize)
-            .checked_sub(os_page_size)
-            .unwrap_or_else(|_| crate::allocator::scalar::UsableSize::new(0));
-    }
-    if !PADDING_ENABLED {
-        return unsafe { page.usable_block_size() };
+    /// # Safety
+    /// - Pointer validity: `self` must be a live initialized page and `user` must
+    ///   point into that page's backing allocation area.
+    /// - Lifetime: page backing, start, and block-size metadata must remain live and
+    ///   readable and stable through the call.
+    /// - Aliasing: shared read-only access to page geometry is permitted; no
+    ///   mutable alias may race the address-to-block calculation.
+    /// - Initialization: page start and block size must be initialized and the
+    ///   allocation area must contain `user`; block size must partition the page
+    ///   geometry so the derived block start is non-null and no later than `user`.
+    /// - Ownership: caller retains ownership of page and user storage.
+    /// - Threading: concurrent free/realloc or page teardown must not race.
+    /// - Unwind: must not unwind.
+    #[inline(never)]
+    unsafe fn block_start_for(
+        self,
+        user: crate::allocator::ptr::UserPtr,
+    ) -> crate::allocator::block::BlockPtr {
+        let start = unsafe { self.start() };
+        let user_addr = user.as_ptr().addr();
+        let diff = user_addr.wrapping_sub(start.as_ptr().addr());
+        let block_size = unsafe { self.block_size().get() };
+        let adjust = if block_size.is_power_of_two() {
+            diff & (block_size - 1)
+        } else {
+            diff % block_size
+        };
+        // SAFETY: the block start is a page block, so its address is nonzero.
+        unsafe { start.block_at(user_addr.wrapping_sub(adjust)) }
     }
 
-    let decoded = unsafe { decode_padding(page, block) };
-    alloc_debug_assert!(decoded.is_ok());
-    if let Ok(DecodedPadding { block_size, delta }) = decoded {
-        alloc_debug_assert!(delta <= block_size);
-        crate::allocator::scalar::UsableSize::new(block_size)
-            .checked_sub(delta)
-            .unwrap_or_else(|_| crate::allocator::scalar::UsableSize::new(0))
-    } else {
-        crate::allocator::scalar::UsableSize::new(0)
+    /// # Safety
+    /// - Pointer validity: `self` must be non-null live initialized page metadata;
+    ///   `block` must be a readable aligned block location in that page.
+    /// - Lifetime: page backing, initialized keys, local lists, and any remote
+    ///   snapshot must remain live and stable for the call; the block may already
+    ///   be free but must remain comparable.
+    /// - Aliasing: shared read-only access to keys/lists is permitted; no mutable
+    ///   alias may race the traversal.
+    /// - Initialization: page keys and local lists must be initialized and
+    ///   well-formed; remote snapshot must contain initialized readable links not
+    ///   relinked after publication.
+    /// - Ownership: caller must locally own the page or hold its abandoned-page
+    ///   claim; caller retains ownership.
+    /// - Threading: concurrent local mutation is excluded; only protocol atomic
+    ///   remote publication of initialized links is permitted.
+    /// - Unwind: diagnostic callback must not unwind.
+    unsafe fn scan_lists_for_double_free(self, block: crate::allocator::block::BlockPtr) -> bool {
+        let in_free = unsafe { self.free_list_contains(self.free().head(), block) };
+        let in_local_free = unsafe { self.free_list_contains(self.local_free().head(), block) };
+        let thread_free =
+            crate::allocator::block::BlockPtr::new(unsafe { self.thread_free_head() });
+        let in_thread_free = unsafe { self.free_list_contains(thread_free, block) };
+        if in_free || in_local_free || in_thread_free {
+            let block_size = unsafe { self.block_size().get() };
+            // `block`/`block_size` are validated for the diagnostic; the
+            // registered error callback is synchronous, non-unwinding, and does
+            // not incompatibly reenter page/list mutation.
+            error_message(
+                DiagnosticError::Recoverable,
+                format_args!(
+                    "double free detected of block {:p} with size {block_size}\n",
+                    block.as_ptr()
+                ),
+            );
+            return true;
+        }
+        false
     }
-}
 
-/// # Safety
-/// `page` must identify the live owning page of the freed block (pointer validity,
-/// lifetime, initialization, ownership). The page's usable-size and
-/// block-size metadata must remain readable and stable (aliasing, threading), and the current
-/// thread's heap stats must be live and exclusively mutable (ownership, threading). No unwind is
-/// expected from stats helpers.
-unsafe fn record_free_stat(page: crate::allocator::page::PagePtr) {
-    if !crate::allocator::config::STATS_ENABLED {
-        return;
+    /// # Safety
+    /// `self` must identify live initialized page metadata (pointer validity, lifetime, initialization)
+    /// and `block` must identify a readable, aligned block location in that page (pointer validity,
+    /// aliasing, initialization); the block may already be free. The page backing,
+    /// initialized encoded-list keys, and local free-list heads and links must remain readable and
+    /// stable for the call (lifetime, aliasing, ownership, threading). The caller must locally own the
+    /// page or hold its abandoned-page claim. Concurrent protocol remote-free publication may update
+    /// the remote head only after initializing each readable link and must not relink an
+    /// already-published node. Any registered diagnostic callback must not unwind.
+    unsafe fn check_double_free(self, block: crate::allocator::block::BlockPtr) -> bool {
+        if !ENCODE_FREELIST || (!crate::internal::SECURE_MODE && !DEBUG_MODE) {
+            return false;
+        }
+
+        let keys = unsafe { self.keys() };
+        let n = unsafe { block_next_with_keys(self, block, keys) };
+        if !n.addr().is_multiple_of(INTPTR_SIZE) {
+            return false;
+        }
+        let same_page = if n.is_null() {
+            true
+        } else {
+            unsafe { self.area().is_some_and(|area| area.contains(n)) }
+        };
+        if !same_page {
+            return false;
+        }
+        unsafe { self.scan_lists_for_double_free(block) }
     }
 
-    let theap = unsafe { default_theap() };
-    if !unsafe { theap.is_initialized() } {
-        return;
-    }
-    let theap = theap.as_ptr();
+    /// Return the usable size of one validated block, excluding padding or its
+    /// trailing guard page as applicable.
+    ///
+    /// # Safety
+    /// `self` must identify live initialized page metadata with stable block-size
+    /// and usable-size fields (pointer validity, lifetime, initialization). When padding is enabled and
+    /// `is_guarded` is false, `block` must be the aligned start of a live block in `self` (pointer
+    /// validity, aliasing); its initialized padding trailer and the page keys used by its canary must
+    /// remain readable and stable (lifetime, aliasing, ownership, threading), with no concurrent free,
+    /// realloc, or user write to that trailer. When `is_guarded` is true, it must truthfully classify
+    /// the block and the page's block size must cover its trailing OS guard page; allocator OS-page
+    /// configuration must be initialized and stable. The page registration, metadata, and backing must
+    /// not be concurrently torn down or released. No unwind is expected.
+    pub(crate) unsafe fn usable_size_of(
+        self,
+        block: crate::allocator::block::BlockPtr,
+        is_guarded: bool,
+    ) -> crate::allocator::scalar::UsableSize {
+        if is_guarded {
+            let bsize = unsafe { self.block_size().get() };
+            let os_page_size = os_page_size_typed().get();
+            return crate::allocator::scalar::UsableSize::new(bsize)
+                .checked_sub(os_page_size)
+                .unwrap_or_else(|_| crate::allocator::scalar::UsableSize::new(0));
+        }
+        if !PADDING_ENABLED {
+            return unsafe { self.usable_block_size() };
+        }
 
-    let bsize = unsafe { page.usable_block_size() };
-    if bsize.get() <= LARGE_MAX_OBJ_SIZE {
-        unsafe { (*theap).stats.malloc_normal.decrease(bsize.get()) };
-        let bin = bin_from_usable(bsize);
-        unsafe { (*theap).stats.malloc_bins[bin.as_usize()].decrease(1) };
-    } else {
-        let page_block_size = unsafe { page.block_size().get() };
-        unsafe { (*theap).stats.malloc_huge.decrease(page_block_size) };
+        let decoded = unsafe { self.decode_padding(block) };
+        alloc_debug_assert!(decoded.is_ok());
+        if let Ok(DecodedPadding { block_size, delta }) = decoded {
+            alloc_debug_assert!(delta <= block_size);
+            crate::allocator::scalar::UsableSize::new(block_size)
+                .checked_sub(delta)
+                .unwrap_or_else(|_| crate::allocator::scalar::UsableSize::new(0))
+        } else {
+            crate::allocator::scalar::UsableSize::new(0)
+        }
+    }
+
+    /// # Safety
+    /// `self` must identify the live owning page of the freed block (pointer validity,
+    /// lifetime, initialization, ownership). The page's usable-size and
+    /// block-size metadata must remain readable and stable (aliasing, threading), and the current
+    /// thread's heap stats must be live and exclusively mutable (ownership, threading). No unwind is
+    /// expected from stats helpers.
+    unsafe fn record_free_stat(self) {
+        if !crate::allocator::config::STATS_ENABLED {
+            return;
+        }
+
+        let theap = unsafe { default_theap() };
+        if !unsafe { theap.is_initialized() } {
+            return;
+        }
+
+        let bsize = unsafe { self.usable_block_size() };
+        if bsize.get() <= LARGE_MAX_OBJ_SIZE {
+            unsafe { (*theap.stats()).malloc_normal.decrease(bsize.get()) };
+            let bin = bin_from_usable(bsize);
+            unsafe { (*theap.stats()).malloc_bins[bin.as_usize()].decrease(1) };
+        } else {
+            let page_block_size = unsafe { self.block_size().get() };
+            unsafe { (*theap.stats()).malloc_huge.decrease(page_block_size) };
+        }
     }
 }
 
@@ -249,215 +244,262 @@ impl LocalFreeMode {
     }
 }
 
-/// Handle a locally owned page whose last allocated block was just freed.
-///
-/// Outlined cold so `free_block_local` stays tiny and inlines into
-/// `route_free` without spilling callee-saved registers.
-///
-/// # Safety
-/// Same ownership, queue, retirement, and callback obligations as
-/// `free_block_local` for a locally owned page whose `used` count just
-/// reached zero.
-#[cold]
-#[inline(never)]
-unsafe fn free_block_local_empty(local_page: crate::allocator::page::LocalPage) {
-    let page_ptr = local_page.page();
-    if unsafe { page_ptr.is_in_full() } {
-        let full_page = unsafe { local_page.into_full_after_classification() };
-        let Ok(all_free) = full_page.try_mark_all_free() else {
-            alloc_debug_assert!(false);
+impl crate::allocator::page::LocalPage {
+    /// Handle a locally owned page whose last allocated block was just freed.
+    ///
+    /// Outlined cold so `LocalPage::free_block` stays tiny and inlines into
+    /// `route_free` without spilling callee-saved registers.
+    ///
+    /// # Safety
+    /// Same ownership, queue, retirement, and callback obligations as
+    /// `LocalPage::free_block` for a locally owned page whose `used` count just
+    /// reached zero.
+    #[cold]
+    #[inline(never)]
+    unsafe fn free_block_empty(self) {
+        let page_ptr = self.page();
+        if unsafe { page_ptr.is_in_full() } {
+            let full_page = unsafe { self.into_full_after_classification() };
+            let Ok(all_free) = full_page.try_mark_all_free() else {
+                alloc_debug_assert!(false);
+                return;
+            };
+            unsafe {
+                let pq = page_ptr.queue();
+                let full_queue = crate::allocator::page::FullPageQueue::new_unchecked(pq);
+                let _ = all_free.free_from_full(full_queue);
+            }
+        } else if unsafe { page_ptr.retire_expire().is_none() } {
+            let active = unsafe { self.into_active_after_classification() };
+            let Ok(all_free) = active.try_mark_all_free() else {
+                alloc_debug_assert!(false);
+                return;
+            };
+            unsafe { all_free.retire() };
+        }
+    }
+
+    /// # Safety
+    /// `self` must identify a live page owned by the current thread and `block_wrapper` must
+    /// identify one allocated block from that page, already validated and not concurrently freed or
+    /// reallocated (pointer validity, lifetime, initialization, aliasing, ownership, threading). The
+    /// page registration, backing, geometry, keys, padding and guard metadata must remain live and
+    /// stable through the call. The caller must have exclusive access to the block link, local free
+    /// list, used count, retirement state, owning normal/full queue, and current-thread stats;
+    /// protocol remote publication may occur only through allocator atomics. When `mode` requests full
+    /// handling, the page's full-queue membership must match its flag. Tracking, diagnostic, arena, and
+    /// purge callbacks and opaque arguments must remain valid for synchronous invocation, exclude
+    /// incompatible reentry that mutates this page or heap, and must not unwind.
+    #[inline(always)]
+    unsafe fn free_block(
+        self,
+        block_wrapper: crate::allocator::free::BlockForFree,
+        mode: LocalFreeMode,
+    ) {
+        let page_ptr = self.page();
+        let block_ptr = block_wrapper.block();
+        let block = block_ptr.as_ptr();
+        let was_guarded = block_wrapper.is_guarded();
+        let check_full = mode.check_full();
+
+        let is_double_free = unsafe { page_ptr.check_double_free(block_ptr) };
+        if is_double_free {
             return;
-        };
-        unsafe {
-            let pq = crate::allocator::page::page_queue_of(page_ptr);
-            let full_queue = crate::allocator::page::FullPageQueue::new_unchecked(pq);
-            let _ = crate::allocator::page::free_full_page(all_free, full_queue);
         }
-    } else if unsafe { page_ptr.retire_expire().is_none() } {
-        let active = unsafe { local_page.into_active_after_classification() };
-        let Ok(all_free) = active.try_mark_all_free() else {
-            alloc_debug_assert!(false);
+        if !was_guarded {
+            unsafe { page_ptr.check_padding(block_ptr) };
+        }
+        unsafe { page_ptr.record_free_stat() };
+        if TRACK_ENABLED {
+            let usable = unsafe { page_ptr.usable_size_of(block_ptr, was_guarded).get() };
+            let poison_size = unsafe { page_ptr.block_size().get() };
+            unsafe {
+                track_free_size(block, usable);
+                track_mem_noaccess(block, poison_size);
+            }
+        } else if DEBUG_MODE && !was_guarded {
+            let block_size = unsafe { page_ptr.block_size().get() };
+            unsafe {
+                crate::pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, block_size);
+            }
+        }
+
+        // SAFETY: after validation/accounting, the caller still exclusively owns this page's block
+        // link, local list, used count, retirement state, and queue membership. This publication
+        // pushes the block onto the local free list with stable page keys encoding.
+        let (used, local_page) = unsafe { self.push_free_block(block_wrapper.into_free_block()) };
+        if used.get() == 0 {
+            unsafe { local_page.free_block_empty() };
+        } else if check_full {
+            let is_full = unsafe { page_ptr.is_in_full() };
+            if is_full {
+                let full_page = unsafe { local_page.into_full_after_classification() };
+                let _ = unsafe { full_page.move_from_full_queue() };
+            }
+        }
+    }
+}
+
+impl crate::allocator::page::ForeignPage {
+    /// # Safety
+    /// `self` must identify a live page not owned by the current thread and `block_wrapper` must
+    /// identify one allocated block from that page, already validated and not concurrently freed or
+    /// reallocated. The page registration, backing, geometry, keys, guard metadata, atomic owner word,
+    /// and atomic remote-free word must remain live through publication. The caller must exclusively own
+    /// the block link while it is encoded and published; concurrent owner changes and other remote frees
+    /// are permitted only through allocator atomics. If publication observes an abandoned owner, the
+    /// page's abandoned/arena metadata and backing must remain valid through collection. Current-thread
+    /// stats access and tracking must follow allocator protocol. Tracking, diagnostic, arena, and purge
+    /// callbacks and opaque arguments must remain valid for synchronous invocation, exclude incompatible
+    /// reentry that mutates this block or page, and must not unwind.
+    #[inline]
+    pub(crate) unsafe fn free_block(self, block_wrapper: crate::allocator::free::BlockForFree) {
+        let page_ptr = self.page();
+        let bp = block_wrapper.block();
+        let block = bp.as_ptr();
+        let was_guarded = block_wrapper.is_guarded();
+
+        if !was_guarded {
+            unsafe { page_ptr.check_padding(bp) };
+        }
+        unsafe { page_ptr.record_free_stat() };
+        if TRACK_ENABLED {
+            let usable = unsafe { page_ptr.usable_size_of(bp, was_guarded).get() };
+            let poison_size = unsafe { page_ptr.block_size().get() };
+            unsafe {
+                track_free_size(block, usable);
+                track_mem_noaccess(block, poison_size);
+            }
+        } else if DEBUG_MODE && !was_guarded {
+            let usable = unsafe { page_ptr.usable_size_of(bp, false).get() };
+            let dbgsize = usable.min(MIB);
+            unsafe {
+                crate::pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, dbgsize);
+            }
+        }
+
+        match unsafe { self.push_remote_free(bp) } {
+            crate::allocator::page::RemoteFreeTransition::Published => {}
+            crate::allocator::page::RemoteFreeTransition::ClaimedAbandoned {
+                page: owned,
+                head,
+            } => {
+                alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
+                unsafe { owned.collect_after_remote_free(head).discard() };
+            }
+        }
+    }
+}
+
+impl crate::allocator::page::PagePtr {
+    /// # Safety
+    /// `self`, `block`, and `p` must identify the same live guarded allocation (pointer validity,
+    /// lifetime, aliasing, initialization, ownership, threading). The page's backing, start, block size,
+    /// interior-pointer geometry, `MemId`, and guard tag must remain readable and stable through the
+    /// permission transition; the block must not be pinned or concurrently freed, reused, unmapped, or
+    /// torn down. The OS page size and protection dispatch must be initialized and stable, the derived
+    /// guard page must be aligned and mapped for unprotection, and warning callbacks and opaque
+    /// arguments must remain valid for synchronous, non-unwinding reporting and must not incompatibly
+    /// reenter this page/guard/OS-protection transition.
+    unsafe fn unguard_block(
+        self,
+        block: crate::allocator::free::GuardedBlock,
+        _p: crate::allocator::ptr::UserPtr,
+    ) {
+        if !GUARDED_MODE {
             return;
-        };
-        unsafe { retire_local_page(all_free) };
-    }
-}
+        }
 
-/// # Safety
-/// `page_wrapper` must identify a live page owned by the current thread and `block_wrapper` must
-/// identify one allocated block from that page, already validated and not concurrently freed or
-/// reallocated (pointer validity, lifetime, initialization, aliasing, ownership, threading). The
-/// page registration, backing, geometry, keys, padding and guard metadata must remain live and
-/// stable through the call. The caller must have exclusive access to the block link, local free
-/// list, used count, retirement state, owning normal/full queue, and current-thread stats;
-/// protocol remote publication may occur only through allocator atomics. When `mode` requests full
-/// handling, the page's full-queue membership must match its flag. Tracking, diagnostic, arena, and
-/// purge callbacks and opaque arguments must remain valid for synchronous invocation, exclude
-/// incompatible reentry that mutates this page or heap, and must not unwind.
-#[inline(always)]
-unsafe fn free_block_local(
-    page_wrapper: crate::allocator::page::LocalPage,
-    block_wrapper: crate::allocator::free::BlockForFree,
-    mode: LocalFreeMode,
-) {
-    let page_ptr = page_wrapper.page();
-    let block_ptr = block_wrapper.block();
-    let block = block_ptr.as_ptr();
-    let was_guarded = block_wrapper.is_guarded();
-    let check_full = mode.check_full();
-
-    let is_double_free = unsafe { check_double_free(page_ptr, block_ptr) };
-    if is_double_free {
-        return;
-    }
-    if !was_guarded {
-        unsafe { check_padding(page_ptr, block_ptr) };
-    }
-    unsafe { record_free_stat(page_ptr) };
-    if TRACK_ENABLED {
-        let usable = unsafe { page_usable_size_of(page_ptr, block_ptr, was_guarded).get() };
-        let poison_size = unsafe { page_ptr.block_size().get() };
+        let block_raw = block.block().as_ptr();
+        #[cfg(debug_assertions)]
+        // SAFETY: the validated guarded block and live page keep block tags and interior-pointer flags
+        // readable.
         unsafe {
-            track_free_size(block, usable);
-            track_mem_noaccess(block, poison_size);
+            let p_raw = _p.as_ptr();
+            alloc_debug_assert!(block.block().is_guarded(_p));
+            alloc_debug_assert!(self.has_interior_pointers());
+            alloc_debug_assert!(
+                p_raw.offset_from(block_raw.cast::<u8>()) >= core::mem::size_of::<Block>() as isize
+            );
+            alloc_debug_assert!(crate::allocator::block::BlockTag::is_guarded(block.block()));
         }
-    } else if DEBUG_MODE && !was_guarded {
-        let block_size = unsafe { page_ptr.block_size().get() };
+
+        let bsize = unsafe { self.block_size().get() };
+        let psize = os_page_size_typed().get();
+        alloc_debug_assert!(bsize > psize);
+        if unsafe { self.memid().is_pinned() } {
+            return;
+        }
+
+        let gpage = unsafe { block_raw.cast::<u8>().add(bsize - psize) };
+        if gpage.addr().is_multiple_of(psize) {
+            unsafe { crate::allocator::os::os_unprotect(gpage, psize) };
+        }
+    }
+
+    // The fast-malloc assembly reaches this through the generic free shims below.
+    /// # Safety
+    /// `self` must identify live registered page metadata and `user` must identify a live user pointer
+    /// within one block of that page. Page start/block-size/interior/guard metadata and backing must
+    /// remain readable and stable through the returned lookup's use, without concurrent free, realloc,
+    /// page-map teardown, or backing release. When block-start validation is enabled by the build, `user`
+    /// must be the exact block start unless the page permits interior pointers.
+    pub(crate) unsafe fn validate_block(
+        self,
+        user: crate::allocator::ptr::UserPtr,
+    ) -> crate::allocator::free::PointerLookup {
+        // SAFETY: the caller couples `user` to this live page and keeps its complete block geometry,
+        // backing, and guard/interior metadata stable for the coherent location calculation.
+        let location = unsafe { self.locate_pointer(user, SECURE_MODE, true) };
+
+        crate::allocator::free::PointerLookup::Valid {
+            user,
+            page: self,
+            location,
+        }
+    }
+
+    /// # Safety
+    /// `self` and `user` must identify the same live allocation. The page's backing, start, block size,
+    /// interior-pointer policy, and guard metadata must remain readable and stable through the call,
+    /// without concurrent free, realloc, page-map teardown, or backing release. When unalignment is
+    /// requested or supported, the allocation area must contain `user`, its nonzero block size must
+    /// partition the page geometry, and the derived block start must be nonnull and no later than
+    /// `user`. When `assert_block_start` is set, a page without interior pointers must have `user` at
+    /// its exact block start.
+    unsafe fn locate_pointer(
+        self,
+        user: crate::allocator::ptr::UserPtr,
+        force_unalign: bool,
+        assert_block_start: bool,
+    ) -> crate::allocator::free::PointerLocation {
+        // SAFETY: the caller couples the live user allocation to this page and keeps its complete block,
+        // interior-pointer, backing, and guard geometry stable for this coherent classification epoch.
         unsafe {
-            crate::pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, block_size);
+            let user_raw = user.as_ptr();
+            let has_interior = self.has_interior_pointers();
+
+            let block = if has_interior || force_unalign {
+                self.block_start_for(user)
+            } else {
+                self.start().block_at(user_raw.addr())
+            };
+            if assert_block_start && !has_interior {
+                alloc_debug_assert!(self.block_start_for(user).as_ptr() == user_raw.cast());
+            }
+
+            let offset = crate::allocator::free::BlockOffset(
+                (user_raw as usize) - (block.as_ptr() as usize),
+            );
+            if GUARDED_MODE && block.is_guarded(user) {
+                crate::allocator::free::PointerLocation::Guarded {
+                    block: crate::allocator::free::GuardedBlock::after_guarded_detection(block),
+                    offset,
+                }
+            } else {
+                crate::allocator::free::PointerLocation::Interior { block, offset }
+            }
         }
-    }
-
-    // SAFETY: after validation/accounting, the caller still exclusively owns this page's block
-    // link, local list, used count, retirement state, and queue membership. This publication
-    // pushes the block onto the local free list with stable page keys encoding.
-    let (used, local_page) =
-        unsafe { page_wrapper.push_free_block(block_wrapper.into_free_block()) };
-    if used.get() == 0 {
-        unsafe { free_block_local_empty(local_page) };
-    } else if check_full {
-        let is_full = unsafe { page_ptr.is_in_full() };
-        if is_full {
-            let full_page = unsafe { local_page.into_full_after_classification() };
-            let _ = unsafe { page_move_from_full_queue(full_page) };
-        }
-    }
-}
-
-/// # Safety
-/// `page_wrapper` must identify a live page not owned by the current thread and `block_wrapper` must
-/// identify one allocated block from that page, already validated and not concurrently freed or
-/// reallocated. The page registration, backing, geometry, keys, guard metadata, atomic owner word,
-/// and atomic remote-free word must remain live through publication. The caller must exclusively own
-/// the block link while it is encoded and published; concurrent owner changes and other remote frees
-/// are permitted only through allocator atomics. If publication observes an abandoned owner, the
-/// page's abandoned/arena metadata and backing must remain valid through collection. Current-thread
-/// stats access and tracking must follow allocator protocol. Tracking, diagnostic, arena, and purge
-/// callbacks and opaque arguments must remain valid for synchronous invocation, exclude incompatible
-/// reentry that mutates this block or page, and must not unwind.
-#[inline]
-pub(crate) unsafe fn free_block_remote(
-    page_wrapper: crate::allocator::page::ForeignPage,
-    block_wrapper: crate::allocator::free::BlockForFree,
-) {
-    let page_ptr = page_wrapper.page();
-    let bp = block_wrapper.block();
-    let block = bp.as_ptr();
-    let was_guarded = block_wrapper.is_guarded();
-
-    if !was_guarded {
-        unsafe { check_padding(page_ptr, bp) };
-    }
-    unsafe { record_free_stat(page_ptr) };
-    if TRACK_ENABLED {
-        let usable = unsafe { page_usable_size_of(page_ptr, bp, was_guarded).get() };
-        let poison_size = unsafe { page_ptr.block_size().get() };
-        unsafe {
-            track_free_size(block, usable);
-            track_mem_noaccess(block, poison_size);
-        }
-    } else if DEBUG_MODE && !was_guarded {
-        let usable = unsafe { page_usable_size_of(page_ptr, bp, false).get() };
-        let dbgsize = usable.min(MIB);
-        unsafe {
-            crate::pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, dbgsize);
-        }
-    }
-
-    match unsafe { page_wrapper.push_remote_free(bp) } {
-        crate::allocator::page::RemoteFreeTransition::Published => {}
-        crate::allocator::page::RemoteFreeTransition::ClaimedAbandoned { page: owned, head } => {
-            alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
-            unsafe { collect_after_remote_free(owned, head).discard() };
-        }
-    }
-}
-
-/// # Safety
-/// `page`, `block`, and `p` must identify the same live guarded allocation (pointer validity,
-/// lifetime, aliasing, initialization, ownership, threading). The page's backing, start, block size,
-/// interior-pointer geometry, `MemId`, and guard tag must remain readable and stable through the
-/// permission transition; the block must not be pinned or concurrently freed, reused, unmapped, or
-/// torn down. The OS page size and protection dispatch must be initialized and stable, the derived
-/// guard page must be aligned and mapped for unprotection, and warning callbacks and opaque
-/// arguments must remain valid for synchronous, non-unwinding reporting and must not incompatibly
-/// reenter this page/guard/OS-protection transition.
-unsafe fn unguard_block(
-    page: crate::allocator::page::PagePtr,
-    block: crate::allocator::free::GuardedBlock,
-    _p: crate::allocator::ptr::UserPtr,
-) {
-    if !GUARDED_MODE {
-        return;
-    }
-
-    let page_raw = page.as_ptr();
-    let block_raw = block.block().as_ptr();
-    #[cfg(debug_assertions)]
-    // SAFETY: the validated guarded block and live page keep block tags and interior-pointer flags
-    // readable.
-    unsafe {
-        let p_raw = _p.as_ptr();
-        alloc_debug_assert!(block.block().is_guarded(_p));
-        alloc_debug_assert!(page.has_interior_pointers());
-        alloc_debug_assert!(
-            p_raw.offset_from(block_raw.cast::<u8>()) >= core::mem::size_of::<Block>() as isize
-        );
-        alloc_debug_assert!(crate::allocator::block::BlockTag::is_guarded(block.block()));
-    }
-
-    let bsize = unsafe { page.block_size().get() };
-    let psize = os_page_size_typed().get();
-    alloc_debug_assert!(bsize > psize);
-    if unsafe { (*page_raw).memid.is_pinned() } {
-        return;
-    }
-
-    let gpage = unsafe { block_raw.cast::<u8>().add(bsize - psize) };
-    if gpage.addr().is_multiple_of(psize) {
-        unsafe { crate::allocator::os::os_unprotect(gpage, psize) };
-    }
-}
-
-// The fast-malloc assembly reaches this through the generic free shims below.
-/// # Safety
-/// `page` must identify live registered page metadata and `user` must identify a live user pointer
-/// within one block of that page. Page start/block-size/interior/guard metadata and backing must
-/// remain readable and stable through the returned lookup's use, without concurrent free, realloc,
-/// page-map teardown, or backing release. When block-start validation is enabled by the build, `user`
-/// must be the exact block start unless the page permits interior pointers.
-pub(crate) unsafe fn validate_block_from_ptr(
-    page: crate::allocator::page::PagePtr,
-    user: crate::allocator::ptr::UserPtr,
-) -> crate::allocator::free::PointerLookup {
-    // SAFETY: the caller couples `user` to this live page and keeps its complete block geometry,
-    // backing, and guard/interior metadata stable for the coherent location calculation.
-    let location = unsafe { locate_pointer(page, user, SECURE_MODE, true) };
-
-    crate::allocator::free::PointerLookup::Valid {
-        user,
-        page,
-        location,
     }
 }
 
@@ -487,48 +529,6 @@ unsafe fn lookup_pointer_page(
 }
 
 /// # Safety
-/// `page` and `user` must identify the same live allocation. The page's backing, start, block size,
-/// interior-pointer policy, and guard metadata must remain readable and stable through the call,
-/// without concurrent free, realloc, page-map teardown, or backing release. When unalignment is
-/// requested or supported, the allocation area must contain `user`, its nonzero block size must
-/// partition the page geometry, and the derived block start must be nonnull and no later than
-/// `user`. When `assert_block_start` is set, a page without interior pointers must have `user` at
-/// its exact block start.
-unsafe fn locate_pointer(
-    page: crate::allocator::page::PagePtr,
-    user: crate::allocator::ptr::UserPtr,
-    force_unalign: bool,
-    assert_block_start: bool,
-) -> crate::allocator::free::PointerLocation {
-    // SAFETY: the caller couples the live user allocation to this page and keeps its complete block,
-    // interior-pointer, backing, and guard geometry stable for this coherent classification epoch.
-    unsafe {
-        let user_raw = user.as_ptr();
-        let has_interior = page.has_interior_pointers();
-
-        let block = if has_interior || force_unalign {
-            block_start_for_ptr(page, user)
-        } else {
-            page.start().block_at(user_raw.addr())
-        };
-        if assert_block_start && !has_interior {
-            alloc_debug_assert!(block_start_for_ptr(page, user).as_ptr() == user_raw.cast());
-        }
-
-        let offset =
-            crate::allocator::free::BlockOffset((user_raw as usize) - (block.as_ptr() as usize));
-        if GUARDED_MODE && block.is_guarded(user) {
-            crate::allocator::free::PointerLocation::Guarded {
-                block: crate::allocator::free::GuardedBlock::after_guarded_detection(block),
-                offset,
-            }
-        } else {
-            crate::allocator::free::PointerLocation::Interior { block, offset }
-        }
-    }
-}
-
-/// # Safety
 /// `page` and `p` must be nonnull and identify the same live allocation, with `p` at its block start
 /// unless the page's supported interior-pointer geometry says otherwise. The page must be owned by
 /// the current thread, and its registration, backing, geometry, keys, guard metadata, local free
@@ -551,7 +551,7 @@ pub(crate) unsafe fn free_generic_local(page: *mut Page, p: *mut c_void) {
     };
     // SAFETY: the caller keeps this allocation's page geometry, backing, and guard metadata live and
     // stable while validation derives the exact block and prepares any guard transition.
-    let validated = unsafe { prepare_validated_free(validate_block_from_ptr(page, user)) };
+    let validated = unsafe { page.validate_block(user).prepare_free() };
     let Some(validated) = validated else {
         return;
     };
@@ -563,13 +563,7 @@ pub(crate) unsafe fn free_generic_local(page: *mut Page, p: *mut c_void) {
 
     // SAFETY: the caller supplies exclusive local page/free-list/full-queue/accounting access; the
     // validated block belongs to this page and callbacks cannot incompatibly reenter or unwind.
-    unsafe {
-        free_block_local(
-            page_wrapper,
-            validated.block,
-            LocalFreeMode::TrackAndCheckFull,
-        )
-    };
+    unsafe { page_wrapper.free_block(validated.block, LocalFreeMode::TrackAndCheckFull) };
 }
 
 /// # Safety
@@ -595,7 +589,7 @@ pub(crate) unsafe fn free_generic_remote(page: *mut Page, p: *mut c_void) {
     };
     // SAFETY: the caller keeps this allocation's page geometry, backing, and guard metadata live and
     // stable while validation derives the exact block and prepares any guard transition.
-    let validated = unsafe { prepare_validated_free(validate_block_from_ptr(page, user)) };
+    let validated = unsafe { page.validate_block(user).prepare_free() };
     let Some(validated) = validated else {
         return;
     };
@@ -608,7 +602,7 @@ pub(crate) unsafe fn free_generic_remote(page: *mut Page, p: *mut c_void) {
 
     // SAFETY: the validated block belongs to this live foreign page, whose atomic remote-free word
     // is the sole publication path; callbacks cannot incompatibly reenter or unwind.
-    unsafe { free_block_remote(page_wrapper, validated.block) };
+    unsafe { page_wrapper.free_block(validated.block) };
 }
 
 /// # Safety
@@ -655,7 +649,7 @@ pub(crate) unsafe fn validate_pointer(
     if (DEBUG_MODE || cfg!(feature = "secure"))
         && !p.addr().is_multiple_of(INTPTR_SIZE)
         && !unsafe { page_ptr.has_interior_pointers() }
-        && !option_is_enabled(OptionId::GuardedPrecise)
+        && !OptionId::GuardedPrecise.is_enabled()
     {
         error_message(
             DiagnosticError::InvalidInput,
@@ -667,7 +661,7 @@ pub(crate) unsafe fn validate_pointer(
     // SAFETY: successful lookup couples `user_ptr` to this live registered
     // page. Its initialized block geometry and guard metadata remain readable
     // and stable while the exact block and interior offset are classified.
-    let location = unsafe { locate_pointer(page_ptr, user_ptr, false, false) };
+    let location = unsafe { page_ptr.locate_pointer(user_ptr, false, false) };
 
     PointerLookup::Valid {
         user: user_ptr,
@@ -676,70 +670,123 @@ pub(crate) unsafe fn validate_pointer(
     }
 }
 
-#[inline(always)]
-/// # Safety
-/// A valid `lookup` must still identify the same live registered allocation, page backing, block,
-/// and guard metadata produced by pointer validation. They must remain stable against concurrent
-/// free, realloc, page-map teardown, or backing release through the returned witness's use. For a
-/// guarded block, its protection geometry and initialized OS protection dispatch must remain valid
-/// for synchronous unprotection. Warning callbacks and opaque arguments used by an unprotect
-/// failure must remain valid, exclude incompatible reentry, and must not unwind.
-unsafe fn prepare_validated_free(
-    lookup: crate::allocator::free::PointerLookup,
-) -> Option<crate::allocator::free::ValidatedFree> {
-    let crate::allocator::free::PointerLookup::Valid {
-        user,
-        page,
-        location,
-    } = lookup
-    else {
-        return None;
-    };
-    let block = match location {
-        crate::allocator::free::PointerLocation::Interior { block, .. } => {
-            // SAFETY: `PointerLookup::Valid` proved `block` is a live block start.
-            unsafe { crate::allocator::free::BlockForFree::new(block, false) }
-        }
-        crate::allocator::free::PointerLocation::Guarded { block, .. } => {
-            let block_ptr = block.block();
-            if GUARDED_MODE {
-                // SAFETY: `PointerLocation::Guarded` carries the guarded-block witness
-                // produced by `locate_pointer`, and the caller keeps page, block, and
-                // guard geometry live and stable.
-                unsafe { unguard_block(page, block, user) };
+impl crate::allocator::free::PointerLookup {
+    #[inline(always)]
+    /// # Safety
+    /// A valid `self` must still identify the same live registered allocation, page backing, block,
+    /// and guard metadata produced by pointer validation. They must remain stable against concurrent
+    /// free, realloc, page-map teardown, or backing release through the returned witness's use. For a
+    /// guarded block, its protection geometry and initialized OS protection dispatch must remain valid
+    /// for synchronous unprotection. Warning callbacks and opaque arguments used by an unprotect
+    /// failure must remain valid, exclude incompatible reentry, and must not unwind.
+    unsafe fn prepare_free(self) -> Option<crate::allocator::free::ValidatedFree> {
+        let crate::allocator::free::PointerLookup::Valid {
+            user,
+            page,
+            location,
+        } = self
+        else {
+            return None;
+        };
+        let block = match location {
+            crate::allocator::free::PointerLocation::Interior { block, .. } => {
+                // SAFETY: `PointerLookup::Valid` proved `block` is a live block start.
+                unsafe { crate::allocator::free::BlockForFree::new(block, false) }
             }
-            // SAFETY: `block_ptr` is the validated guarded block start just unguarded above.
-            unsafe { crate::allocator::free::BlockForFree::new(block_ptr, true) }
-        }
-    };
-    Some(crate::allocator::free::ValidatedFree { page, block })
+            crate::allocator::free::PointerLocation::Guarded { block, .. } => {
+                let block_ptr = block.block();
+                if GUARDED_MODE {
+                    // SAFETY: `PointerLocation::Guarded` carries the guarded-block witness
+                    // produced by `locate_pointer`, and the caller keeps page, block, and
+                    // guard geometry live and stable.
+                    unsafe { page.unguard_block(block, user) };
+                }
+                // SAFETY: `block_ptr` is the validated guarded block start just unguarded above.
+                unsafe { crate::allocator::free::BlockForFree::new(block_ptr, true) }
+            }
+        };
+        Some(crate::allocator::free::ValidatedFree { page, block })
+    }
 }
 
-#[inline(always)]
-/// # Safety
-/// `validated` must identify one live allocator allocation whose page registration, backing, block
-/// geometry, owner metadata, keys, free lists, and accounting remain valid through this terminal
-/// free. It must not race another free/realloc, page-map teardown, backing release, or non-protocol
-/// owner mutation. Local state must be exclusively mutable by the current thread; remote publication
-/// may occur only through the allocator atomics. Registered callbacks and opaque arguments
-/// must be valid for synchronous invocation, exclude incompatible reentry, and must not unwind.
-unsafe fn free_validated(validated: crate::allocator::free::ValidatedFree) {
-    // SAFETY: the primitive returns the executing thread id, and the validated page's owner word
-    // remains live and protocol-stable while it is loaded and classified exactly once.
-    let route = unsafe {
-        let current_tid = pal::thread_id();
-        validated.page.snapshot_free_route(current_tid)
-    };
+impl crate::allocator::free::ValidatedFree {
+    #[inline(always)]
+    /// # Safety
+    /// `self` must identify one live allocator allocation whose page registration, backing, block
+    /// geometry, owner metadata, keys, free lists, and accounting remain valid through this terminal
+    /// free. It must not race another free/realloc, page-map teardown, backing release, or non-protocol
+    /// owner mutation. Local state must be exclusively mutable by the current thread; remote publication
+    /// may occur only through the allocator atomics. Registered callbacks and opaque arguments
+    /// must be valid for synchronous invocation, exclude incompatible reentry, and must not unwind.
+    unsafe fn free(self) {
+        // SAFETY: the primitive returns the executing thread id, and the validated page's owner word
+        // remains live and protocol-stable while it is loaded and classified exactly once.
+        let route = unsafe {
+            let current_tid = pal::thread_id();
+            self.page.snapshot_free_route(current_tid)
+        };
 
-    match route {
-        crate::allocator::page::FreeRouteSnapshot::LocalFast(local_page) => {
-            // SAFETY: the route snapshot proves current-thread ownership; the caller supplies
-            // exclusive local free-list/accounting mutation and stable allocation metadata.
-            unsafe { free_block_local(local_page, validated.block, LocalFreeMode::TrackOnly) };
+        match route {
+            crate::allocator::page::FreeRouteSnapshot::LocalFast(local_page) => {
+                // SAFETY: the route snapshot proves current-thread ownership; the caller supplies
+                // exclusive local free-list/accounting mutation and stable allocation metadata.
+                unsafe { local_page.free_block(self.block, LocalFreeMode::TrackOnly) };
+            }
+            // SAFETY: `route` was sampled from `self.page` in the same stable owner epoch, and the
+            // caller supplies the matching local-exclusive or remote-atomic mutation obligations.
+            route => unsafe { self.free_slow(route) },
         }
-        // SAFETY: `route` was sampled from `validated.page` in the same stable owner epoch, and the
-        // caller supplies the matching local-exclusive or remote-atomic mutation obligations.
-        route => unsafe { free_slow(validated, route) },
+    }
+
+    #[cold]
+    #[inline(never)]
+    /// # Safety
+    /// `self` must identify one live validated allocation, and `route` must be the still-current owner
+    /// snapshot taken from that same page. Page registration, backing, geometry, keys, free lists, and
+    /// accounting must remain valid until the selected terminal mutation. Local routes require exclusive
+    /// current-thread mutation; foreign and abandoned routes permit only protocol atomic publication.
+    /// The operation must not race another free/realloc, teardown, backing release, or owner relink.
+    /// Registered callbacks and opaque arguments must be synchronously valid, exclude incompatible
+    /// reentry, and must not unwind.
+    pub(crate) unsafe fn free_slow(self, route: crate::allocator::page::FreeRouteSnapshot) {
+        let block = self.block;
+        // `self` was produced by `validate_pointer`, which already derived the
+        // interior-corrected block and resolved guard state. Route the typed witness
+        // directly to the block free functions instead of re-deriving from the raw
+        // pointer via `free_generic_local`/`free_generic_remote` (which would also
+        // double-call `unguard_block` on guarded blocks).
+        match route {
+            crate::allocator::page::FreeRouteSnapshot::LocalFast(local_page) => {
+                // SAFETY: this matching route proves current-thread ownership, and the caller supplies
+                // exclusive local free-list/accounting mutation for the validated block.
+                unsafe { local_page.free_block(block, LocalFreeMode::TrackOnly) };
+            }
+            crate::allocator::page::FreeRouteSnapshot::LocalSlow(local_page) => {
+                // Local page with flags set (e.g. in the full queue): check for unfull.
+                // SAFETY: this matching route proves current-thread ownership, and the caller supplies
+                // exclusive local free-list, full-queue, and accounting mutation.
+                unsafe { local_page.free_block(block, LocalFreeMode::TrackAndCheckFull) };
+            }
+            crate::allocator::page::FreeRouteSnapshot::ForeignPlain(foreign_page)
+            | crate::allocator::page::FreeRouteSnapshot::ForeignSlow(foreign_page) => {
+                // Remote (plain or with flags): push onto the owning thread's free list.
+                // The flag distinction collapses here because validation already resolved
+                // the block; `ForeignPage::free_block` does not branch on page flags.
+                // SAFETY: the matching foreign route and caller contract keep the page live while the
+                // block is published through its atomic remote-free protocol.
+                unsafe { foreign_page.free_block(block) };
+            }
+            crate::allocator::page::FreeRouteSnapshot::Abandoned(abandoned_page) => {
+                // SAFETY: the matching abandoned route keeps the page/arena ownership epoch live while
+                // the block is published and any protocol reclamation is attempted.
+                unsafe { abandoned_page.remote_free_page().free_block(block) };
+            }
+            crate::allocator::page::FreeRouteSnapshot::AbandonedMapped(abandoned_page) => {
+                // SAFETY: the matching mapped-abandoned route keeps page-map/backing ownership live
+                // while the block is published and any protocol reclamation is attempted.
+                unsafe { abandoned_page.remote_free_page().free_block(block) };
+            }
+        }
     }
 }
 
@@ -786,13 +833,13 @@ unsafe fn free_fast_page(p: *mut c_void, page_ptr: crate::allocator::page::PageP
                 let block = crate::allocator::free::BlockForFree::from_block_start_unchecked(
                     page_ptr.start().block_at(p.addr()),
                 );
-                free_block_local(local_page, block, LocalFreeMode::TrackOnly);
+                local_page.free_block(block, LocalFreeMode::TrackOnly);
             }
             crate::allocator::page::FreeRouteSnapshot::ForeignPlain(foreign_page) => {
                 let block = crate::allocator::free::BlockForFree::from_block_start_unchecked(
                     page_ptr.start().block_at(p.addr()),
                 );
-                free_block_remote(foreign_page, block);
+                foreign_page.free_block(block);
             }
             // As C `free`: flagged pages take the generic paths with the page in hand. This
             // configuration has no guard, padding, or pointer checks to add to that validation.
@@ -804,60 +851,6 @@ unsafe fn free_fast_page(p: *mut c_void, page_ptr: crate::allocator::page::PageP
             | crate::allocator::page::FreeRouteSnapshot::AbandonedMapped(_) => {
                 free_generic_remote(page_ptr.as_ptr(), p);
             }
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-/// # Safety
-/// `parts` must identify one live validated allocation, and `route` must be the still-current owner
-/// snapshot taken from that same page. Page registration, backing, geometry, keys, free lists, and
-/// accounting must remain valid until the selected terminal mutation. Local routes require exclusive
-/// current-thread mutation; foreign and abandoned routes permit only protocol atomic publication.
-/// The operation must not race another free/realloc, teardown, backing release, or owner relink.
-/// Registered callbacks and opaque arguments must be synchronously valid, exclude incompatible
-/// reentry, and must not unwind.
-pub(crate) unsafe fn free_slow(
-    validated: crate::allocator::free::ValidatedFree,
-    route: crate::allocator::page::FreeRouteSnapshot,
-) {
-    let block = validated.block;
-    // `validated` was produced by `validate_pointer`, which already derived the
-    // interior-corrected block and resolved guard state. Route the typed witness
-    // directly to the block free functions instead of re-deriving from the raw
-    // pointer via `free_generic_local`/`free_generic_remote` (which would also
-    // double-call `unguard_block` on guarded blocks).
-    match route {
-        crate::allocator::page::FreeRouteSnapshot::LocalFast(local_page) => {
-            // SAFETY: this matching route proves current-thread ownership, and the caller supplies
-            // exclusive local free-list/accounting mutation for the validated block.
-            unsafe { free_block_local(local_page, block, LocalFreeMode::TrackOnly) };
-        }
-        crate::allocator::page::FreeRouteSnapshot::LocalSlow(local_page) => {
-            // Local page with flags set (e.g. in the full queue): check for unfull.
-            // SAFETY: this matching route proves current-thread ownership, and the caller supplies
-            // exclusive local free-list, full-queue, and accounting mutation.
-            unsafe { free_block_local(local_page, block, LocalFreeMode::TrackAndCheckFull) };
-        }
-        crate::allocator::page::FreeRouteSnapshot::ForeignPlain(foreign_page)
-        | crate::allocator::page::FreeRouteSnapshot::ForeignSlow(foreign_page) => {
-            // Remote (plain or with flags): push onto the owning thread's free list.
-            // The flag distinction collapses here because validation already resolved
-            // the block; `free_block_remote` does not branch on page flags.
-            // SAFETY: the matching foreign route and caller contract keep the page live while the
-            // block is published through its atomic remote-free protocol.
-            unsafe { free_block_remote(foreign_page, block) };
-        }
-        crate::allocator::page::FreeRouteSnapshot::Abandoned(abandoned_page) => {
-            // SAFETY: the matching abandoned route keeps the page/arena ownership epoch live while
-            // the block is published and any protocol reclamation is attempted.
-            unsafe { free_block_remote(abandoned_page.remote_free_page(), block) };
-        }
-        crate::allocator::page::FreeRouteSnapshot::AbandonedMapped(abandoned_page) => {
-            // SAFETY: the matching mapped-abandoned route keeps page-map/backing ownership live
-            // while the block is published and any protocol reclamation is attempted.
-            unsafe { free_block_remote(abandoned_page.remote_free_page(), block) };
         }
     }
 }
@@ -932,11 +925,11 @@ unsafe fn macos_classify_allocation(p: *const c_void) -> Option<usize> {
             return None;
         }
         let user = crate::allocator::ptr::UserPtr::new_unchecked(p.cast::<u8>().cast_mut());
-        let block = block_start_for_ptr(page, user);
+        let block = page.block_start_for(user);
         if !page.has_interior_pointers() && block.as_ptr().cast_const() != p.cast() {
             return None;
         }
-        block_usable_size_from_user(page, block, user)
+        page.block_usable_size_from_user(block, user)
             .map(crate::allocator::scalar::UsableSize::get)
     }
 }
@@ -975,11 +968,11 @@ unsafe fn route_free_validated(p: *mut c_void, msg: &'static str) {
     let lookup = unsafe { validate_pointer(p, msg) };
     // SAFETY: successful validation remains live and stable through guarded unprotection and the
     // returned terminal-free witness; invalid/null lookup variants are not dereferenced.
-    let validated = unsafe { prepare_validated_free(lookup) };
+    let validated = unsafe { lookup.prepare_free() };
     if let Some(validated) = validated {
         // SAFETY: the caller supplies the allocation/owner epoch through the terminal local or
         // remote mutation.
-        unsafe { free_validated(validated) };
+        unsafe { validated.free() };
     }
 }
 
@@ -1011,7 +1004,7 @@ unsafe fn route_usable_size(p: *const c_void, msg: &'static str) -> usize {
             unsafe { crate::allocator::ptr::UserPtr::new_unchecked(p.cast::<u8>().cast_mut()) };
         // SAFETY: lookup couples `p` to this live page; its allocation geometry,
         // padding, guard metadata, and backing remain stable for the size query.
-        return unsafe { usable_size_typed(user, page) }.get();
+        return unsafe { page.usable_size_typed(user) }.get();
     }
     // SAFETY: the caller provides the conditional live-allocation and
     // diagnostic-string obligations required by pointer validation; page-map
@@ -1019,7 +1012,7 @@ unsafe fn route_usable_size(p: *const c_void, msg: &'static str) -> usize {
     let lookup = unsafe { validate_pointer(p.cast_mut(), msg) };
     match lookup {
         crate::allocator::free::PointerLookup::Valid { page, location, .. } => {
-            unsafe { usable_size_from_validated_location(page, location) }.get()
+            unsafe { page.usable_size_at(location) }.get()
         }
         _ => 0,
     }
@@ -1041,10 +1034,10 @@ pub(crate) unsafe fn try_collect_remote_free_list(page: *mut Page, mt_free: *mut
     unsafe {
         alloc_debug_assert!(!page.is_null());
         alloc_debug_assert!(!mt_free.is_null());
-        collect_after_remote_free(
-            crate::allocator::page::OwnedAbandonedPage::new_unchecked(
-                crate::allocator::page::PagePtr::new_unchecked(page),
-            ),
+        crate::allocator::page::OwnedAbandonedPage::new_unchecked(
+            crate::allocator::page::PagePtr::new_unchecked(page),
+        )
+        .collect_after_remote_free(
             crate::allocator::block::PublishedRemoteHead::from_raw_compat(
                 crate::allocator::block::BlockPtr::new_unchecked(mt_free),
             ),
@@ -1053,106 +1046,111 @@ pub(crate) unsafe fn try_collect_remote_free_list(page: *mut Page, mt_free: *mut
     }
 }
 
-/// Compute the remaining usable bytes from `user` inside `block` on `page`,
-/// returning `None` if `user` lies before `block` or past the block's usable end.
-///
-/// # Safety
-/// `block` must be the live block start in `page` for `user`, with stable page
-/// block-size, guard, and padding metadata through the query.
-#[inline]
-unsafe fn block_usable_size_from_user(
-    page: crate::allocator::page::PagePtr,
-    block: crate::allocator::block::BlockPtr,
-    user: crate::allocator::ptr::UserPtr,
-) -> Option<crate::allocator::scalar::UsableSize> {
-    unsafe {
-        let is_guarded = block.is_guarded(user);
-        let size = page_usable_size_of(page, block, is_guarded);
-        let adjust = user.as_ptr().offset_from(block.as_ptr().cast::<u8>());
-        let adjust = usize::try_from(adjust).ok()?;
-        size.checked_sub(adjust).ok()
+impl crate::allocator::page::PagePtr {
+    /// Compute the remaining usable bytes from `user` inside `block` on `self`,
+    /// returning `None` if `user` lies before `block` or past the block's usable end.
+    ///
+    /// # Safety
+    /// `block` must be the live block start in `self` for `user`, with stable page
+    /// block-size, guard, and padding metadata through the query.
+    #[inline]
+    unsafe fn block_usable_size_from_user(
+        self,
+        block: crate::allocator::block::BlockPtr,
+        user: crate::allocator::ptr::UserPtr,
+    ) -> Option<crate::allocator::scalar::UsableSize> {
+        unsafe {
+            let is_guarded = block.is_guarded(user);
+            let size = self.usable_size_of(block, is_guarded);
+            let adjust = user.as_ptr().offset_from(block.as_ptr().cast::<u8>());
+            let adjust = usize::try_from(adjust).ok()?;
+            size.checked_sub(adjust).ok()
+        }
     }
-}
 
-/// # Safety
-/// `page` must identify the live page containing the allocation address `user`. The page's
-/// backing, start, block-size, interior-pointer, guard, and usable-size metadata must remain readable
-/// and stable through the query, without concurrent free, realloc, page-map teardown, or backing
-/// release. The derived block must precede or equal `user` within the same live user allocation.
-unsafe fn page_usable_aligned_size_of(
-    page: crate::allocator::page::PagePtr,
-    user: crate::allocator::ptr::UserPtr,
-) -> crate::allocator::scalar::UsableSize {
-    // SAFETY: the contract couples this nonnull user address to the live page and keeps its backing,
-    // block, guard, and usable-size geometry stable for this direct aligned-size calculation.
-    unsafe {
-        let block = block_start_for_ptr(page, user);
-        match block_usable_size_from_user(page, block, user) {
-            Some(usable) => usable,
-            None => {
-                alloc_debug_assert!(false);
-                crate::allocator::scalar::UsableSize::new(0)
+    /// # Safety
+    /// `self` must identify the live page containing the allocation address `user`. The page's
+    /// backing, start, block-size, interior-pointer, guard, and usable-size metadata must remain readable
+    /// and stable through the query, without concurrent free, realloc, page-map teardown, or backing
+    /// release. The derived block must precede or equal `user` within the same live user allocation.
+    unsafe fn usable_aligned_size_of(
+        self,
+        user: crate::allocator::ptr::UserPtr,
+    ) -> crate::allocator::scalar::UsableSize {
+        // SAFETY: the contract couples this nonnull user address to the live page and keeps its backing,
+        // block, guard, and usable-size geometry stable for this direct aligned-size calculation.
+        unsafe {
+            let block = self.block_start_for(user);
+            match self.block_usable_size_from_user(block, user) {
+                Some(usable) => usable,
+                None => {
+                    alloc_debug_assert!(false);
+                    crate::allocator::scalar::UsableSize::new(0)
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// `self` and `location` must have been derived together under caller-proven stable allocation
+    /// geometry. The page's backing, usable-size and padding metadata, and the located block and guard
+    /// classification must remain live, readable, and stable through the query, without concurrent
+    /// free, realloc, page-map teardown, or backing release. The recorded offset must not exceed the
+    /// located block's usable size.
+    #[inline(always)]
+    pub(crate) unsafe fn usable_size_at(
+        self,
+        location: crate::allocator::free::PointerLocation,
+    ) -> crate::allocator::scalar::UsableSize {
+        unsafe {
+            let size = self.usable_size_of(location.block(), location.is_guarded());
+            let adjust = location.offset().0;
+            if adjust == 0 {
+                return size;
+            }
+            alloc_debug_assert!(adjust <= size.get());
+            size.checked_sub(adjust)
+                .unwrap_or_else(|_| crate::allocator::scalar::UsableSize::new(0))
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `self` must be the live page containing the allocation identified by `user`,
+    /// which must have been returned by this allocator, not yet freed, and remain
+    /// valid for this operation. Its geometry, padding, and allocation metadata
+    /// must remain stable for the call, with no concurrent free or reallocation of
+    /// `user`.
+    pub(crate) unsafe fn usable_size_typed(
+        self,
+        user: crate::allocator::ptr::UserPtr,
+    ) -> crate::allocator::scalar::UsableSize {
+        unsafe {
+            if !self.has_interior_pointers() {
+                let block =
+                    crate::allocator::block::BlockPtr::from_non_null(user.as_non_null().cast());
+                self.usable_size_of(block, false)
+            } else {
+                self.usable_aligned_size_of(user)
             }
         }
     }
 }
 
-/// # Safety
-/// `page` and `location` must have been derived together under caller-proven stable allocation
-/// geometry. The page's backing, usable-size and padding metadata, and the located block and guard
-/// classification must remain live, readable, and stable through the query, without concurrent
-/// free, realloc, page-map teardown, or backing release. The recorded offset must not exceed the
-/// located block's usable size.
-#[inline(always)]
-pub(crate) unsafe fn usable_size_from_validated_location(
-    page: crate::allocator::page::PagePtr,
-    location: crate::allocator::free::PointerLocation,
-) -> crate::allocator::scalar::UsableSize {
-    unsafe {
-        let size = page_usable_size_of(page, location.block(), location.is_guarded());
-        let adjust = location.offset().0;
-        if adjust == 0 {
-            return size;
-        }
-        alloc_debug_assert!(adjust <= size.get());
-        size.checked_sub(adjust)
-            .unwrap_or_else(|_| crate::allocator::scalar::UsableSize::new(0))
-    }
-}
-
-/// # Safety
-///
-/// `page` must be the live page containing the allocation identified by `user`,
-/// which must have been returned by this allocator, not yet freed, and remain
-/// valid for this operation. Its geometry, padding, and allocation metadata
-/// must remain stable for the call, with no concurrent free or reallocation of
-/// `user`.
-pub(crate) unsafe fn usable_size_typed(
-    user: crate::allocator::ptr::UserPtr,
-    page: crate::allocator::page::PagePtr,
-) -> crate::allocator::scalar::UsableSize {
-    unsafe {
-        if !page.has_interior_pointers() {
-            let block = crate::allocator::block::BlockPtr::from_non_null(user.as_non_null().cast());
-            page_usable_size_of(page, block, false)
+impl crate::allocator::layout::AllocatedBlock {
+    /// Resolve the exact user-visible usable byte capacity of a newly allocated or
+    /// reallocated block, avoiding a redundant page-map lookup when neither
+    /// padding nor guard pages alter the core block usable size.
+    ///
+    /// # Safety
+    /// `self` must identify a live allocation just returned by this allocator.
+    #[inline]
+    pub(crate) unsafe fn resolve_usable(self) -> usize {
+        if !crate::allocator::config::PADDING_ENABLED && !GUARDED_MODE && self.usable != 0 {
+            self.usable
         } else {
-            page_usable_aligned_size_of(page, user)
+            unsafe { usable_size(self.as_c_void()) }
         }
-    }
-}
-
-/// Resolve the exact user-visible usable byte capacity of a newly allocated or
-/// reallocated block, avoiding a redundant page-map lookup when neither
-/// padding nor guard pages alter the core block usable size.
-///
-/// # Safety
-/// `block` must identify a live allocation just returned by this allocator.
-#[inline]
-pub(crate) unsafe fn resolve_usable(block: crate::allocator::layout::AllocatedBlock) -> usize {
-    if !crate::allocator::config::PADDING_ENABLED && !GUARDED_MODE && block.usable != 0 {
-        block.usable
-    } else {
-        unsafe { usable_size(block.as_c_void()) }
     }
 }
 

@@ -216,53 +216,56 @@ pub(crate) fn rounded_alloc_size(size: usize) -> usize {
     rounded_alloc_size_typed(crate::allocator::scalar::RequestedSize::new(size))
 }
 
-/// Classify a page into its owning thread-heap queue bin.
-///
-/// # Safety
-/// `page` must be nonnull and point to live initialized allocator page
-/// metadata. Its full flag and the geometry, MemId, reserved count, and block
-/// size used by huge/normal classification must remain readable and stable for
-/// the reads reached by the full-then-huge short circuit. A normal page's block
-/// size must be nonzero. Page teardown, classification/geometry mutation, and
-/// incompatible diagnostic callback reentry are excluded; any diagnostic
-/// callback and opaque argument reached by an assertion must remain valid and
-/// must not unwind.
-#[inline]
-pub(crate) unsafe fn page_bin(page: PagePtr) -> crate::allocator::scalar::Bin {
-    // SAFETY: the caller keeps this live page's initialized full flag stable for the first
-    // classification read, which intentionally precedes all huge-page metadata reads.
-    let bin = if unsafe { page.is_in_full() } {
-        BIN_FULL
-    } else if unsafe {
-        // SAFETY: after the full-page fast path, the caller keeps the page's initialized geometry,
-        // MemId, reserved count, and block size live and stable for huge classification.
-        page.is_huge()
-    } {
-        BIN_HUGE
-    } else {
-        // SAFETY: the remaining normal page has a live initialized nonzero block size stable for
-        // this read and unchecked typed materialization.
-        let block_size = unsafe { page.block_size() };
-        bin_from_block_size(block_size).as_usize()
-    };
-    alloc_debug_assert!(bin <= BIN_FULL);
-    alloc_debug_assert!(u16::try_from(bin).is_ok());
-    // SAFETY: `BIN_FULL` is the last valid bin, and the assertion above proves `bin` fits the
-    // fixed queue table and the `u16` representation.
-    unsafe { crate::allocator::scalar::Bin::new_unchecked(bin as u16) }
-}
-
-/// # Safety
-/// `page` must point to page metadata owned by this allocator.
-#[inline(never)]
-pub(crate) unsafe fn page_stats_bin(page: PagePtr) -> usize {
-    unsafe {
-        let bin = if page.is_huge() {
+impl PagePtr {
+    /// Classify a page into its owning thread-heap queue bin.
+    ///
+    /// # Safety
+    /// `self` must be nonnull and point to live initialized allocator page
+    /// metadata. Its full flag and the geometry, MemId, reserved count, and block
+    /// size used by huge/normal classification must remain readable and stable for
+    /// the reads reached by the full-then-huge short circuit. A normal page's block
+    /// size must be nonzero. Page teardown, classification/geometry mutation, and
+    /// incompatible diagnostic callback reentry are excluded; any diagnostic
+    /// callback and opaque argument reached by an assertion must remain valid and
+    /// must not unwind.
+    #[inline]
+    pub(crate) unsafe fn bin(self) -> crate::allocator::scalar::Bin {
+        // SAFETY: the caller keeps this live page's initialized full flag stable for the first
+        // classification read, which intentionally precedes all huge-page metadata reads.
+        let bin = if unsafe { self.is_in_full() } {
+            BIN_FULL
+        } else if unsafe {
+            // SAFETY: after the full-page fast path, the caller keeps the page's initialized
+            // geometry, MemId, reserved count, and block size live and stable for huge
+            // classification.
+            self.is_huge()
+        } {
             BIN_HUGE
         } else {
-            bin_from_block_size(page.block_size()).as_usize()
+            // SAFETY: the remaining normal page has a live initialized nonzero block size stable
+            // for this read and unchecked typed materialization.
+            let block_size = unsafe { self.block_size() };
+            bin_from_block_size(block_size).as_usize()
         };
-        alloc_debug_assert!(bin <= BIN_HUGE);
-        bin
+        alloc_debug_assert!(bin <= BIN_FULL);
+        alloc_debug_assert!(u16::try_from(bin).is_ok());
+        // SAFETY: `BIN_FULL` is the last valid bin, and the assertion above proves `bin` fits the
+        // fixed queue table and the `u16` representation.
+        unsafe { crate::allocator::scalar::Bin::new_unchecked(bin as u16) }
+    }
+
+    /// # Safety
+    /// `self` must point to page metadata owned by this allocator.
+    #[inline(never)]
+    pub(crate) unsafe fn stats_bin(self) -> usize {
+        unsafe {
+            let bin = if self.is_huge() {
+                BIN_HUGE
+            } else {
+                bin_from_block_size(self.block_size()).as_usize()
+            };
+            alloc_debug_assert!(bin <= BIN_HUGE);
+            bin
+        }
     }
 }

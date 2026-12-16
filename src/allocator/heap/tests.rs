@@ -167,7 +167,7 @@ mod regression_tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use crate::allocator::alloc::{heap_alloc_with_usable, malloc, realloc_with_usable};
+    use crate::allocator::alloc::{malloc, realloc_with_usable};
     use crate::allocator::free::{free, usable_size};
     use crate::allocator::heap::{HeapMeta, HeapPtr};
     use crate::allocator::heap::{heap_create, heap_destroy};
@@ -243,7 +243,8 @@ mod regression_tests {
                 unsafe {
                     let heap = heap_create();
                     let heap_ptr = HeapPtr::new(heap).expect("heap_create succeeded");
-                    let p = heap_alloc_with_usable(heap_ptr, 100, false)
+                    let p = heap_ptr
+                        .alloc_with_usable(100, false)
                         .expect("heap alloc should succeed")
                         .as_ptr();
                     p.write_bytes(1, 100);
@@ -270,7 +271,8 @@ mod regression_tests {
                     thread::spawn(move || {
                         let heap = HeapPtr::new(heap_addr as *mut HeapMeta).unwrap();
                         unsafe {
-                            let p = heap_alloc_with_usable(heap, 64, false)
+                            let p = heap
+                                .alloc_with_usable(64, false)
                                 .expect("heap alloc should succeed")
                                 .as_c_void();
                             free(p);
@@ -301,7 +303,8 @@ mod regression_tests {
                 let mut live = Vec::with_capacity(16);
                 for i in 0..16usize {
                     let size = 16 + ((round * 37 + i * 131) % 2048);
-                    let p = heap_alloc_with_usable(heap, size, false)
+                    let p = heap
+                        .alloc_with_usable(size, false)
                         .expect("heap alloc should succeed")
                         .as_ptr();
                     p.write_bytes(0x77, size);

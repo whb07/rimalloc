@@ -14,13 +14,13 @@ const SMALL_ENTRIES: [(&str, Entry, bool); 5] = [
     ("zalloc", |n| zalloc(n), true),
     ("calloc", |n| calloc(1, n), true),
     (
-        "theap_alloc_fast(default)",
-        |n| unsafe { theap_alloc_fast(default_theap(), n, false) },
+        "ThreadHeapPtr::alloc_fast(default)",
+        |n| unsafe { default_theap().alloc_fast(n, false) },
         false,
     ),
     (
-        "theap_alloc_fast(empty)",
-        |n| unsafe { theap_alloc_fast(empty(), n, false) },
+        "ThreadHeapPtr::alloc_fast(empty)",
+        |n| unsafe { empty().alloc_fast(n, false) },
         false,
     ),
 ];
@@ -213,8 +213,8 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         let heap = crate::allocator::heap::heap_create();
         let heap_ptr = HeapPtr::new(heap).expect("heap_create succeeded");
         // The first allocation creates the heap's thread heap.
-        assert!(heap_alloc_with_usable(heap_ptr, 3000, false).is_some());
-        let theap = crate::allocator::init::heap_theap_peek(heap_ptr).expect("heap has theap");
+        assert!(heap_ptr.alloc_with_usable(3000, false).is_some());
+        let theap = heap_ptr.theap_peek().expect("heap has theap");
         assert!(theap.is_initialized());
         (*theap.as_ptr()).guarded =
             crate::allocator::alloc::GuardedSampler::from_clamped(1, 131_072, 1, 1);
@@ -222,7 +222,8 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         let mut block_size = 0;
         let mut guarded = Vec::new();
         for _ in 0..4 {
-            let p = heap_alloc_with_usable(heap_ptr, 3000, false)
+            let p = heap_ptr
+                .alloc_with_usable(3000, false)
                 .expect("guarded heap alloc")
                 .as_c_void();
             let page = crate::allocator::page_map::lookup_page(p).unwrap();

@@ -7,18 +7,13 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 #[cfg(feature = "guarded")]
 use crate::allocator::alloc::GuardedSampler;
 use crate::allocator::arena::meta::{meta_free, meta_zalloc};
-use crate::allocator::arena::{PurgeMode, VisitScope, arenas_collect};
+use crate::allocator::arena::{PurgeMode, VisitScope};
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, PAGES_DIRECT};
 use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc, SubprocPtr};
-use crate::allocator::init::{
-    default_theap, empty_theap, subproc_stats, theap_guarded_init, theap_options_init,
-};
+use crate::allocator::init::{default_theap, empty_theap, subproc_stats};
 use crate::allocator::memid::MemId;
 use crate::allocator::options::error_message;
-use crate::allocator::page::{
-    AvailablePage, Page, PagePtr, PageQueue, PageQueuePtr, abandon_local_page,
-    collect_retired_pages, free_active_page, free_full_page,
-};
+use crate::allocator::page::{AvailablePage, Page, PagePtr, PageQueue, PageQueuePtr};
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{Bin, DiagnosticError, DirectBin, NumaNode, PageFullRetain};
 use crate::allocator::stats::{AtomicStatCounter, LocalStats};
@@ -513,7 +508,7 @@ impl ThreadHeapPtr {
             return ThreadHeapState::Uninitialized;
         };
 
-        if crate::allocator::init::is_heap_main(heap) {
+        if heap.is_main() {
             ThreadHeapState::Main(self)
         } else {
             ThreadHeapState::Initialized(self)
@@ -595,126 +590,132 @@ mod lists {
     /// # Safety
     /// `tld` must own initialized TLD metadata, and `theap` must be initialized
     /// with clear TLD-list links.
-    pub(super) unsafe fn push_tld_front_and_split_random(
-        tld: TldPtr,
-        theap: ThreadHeapPtr,
-        nonce: u64,
-    ) -> Option<crate::internal::random::RandomCtx> {
-        unsafe {
-            let _guard = tld.thread_heaps_lock().lock();
-            let head = ptr::addr_of_mut!((*tld.as_ptr()).theaps);
-            let prev = intrusive::push_front::<TldThreadLinks>(head, theap.as_non_null())?;
-            // SAFETY: `tld.theaps_lock` prevents any concurrent unlink/free of
-            // `prev`, and `prev` is an initialized thread heap belonging to `tld`.
-            Some((*prev.as_ptr()).random.split(nonce))
-        }
-    }
-
-    /// # Safety
-    /// `heap` must own initialized heap metadata, and `theap` must be initialized
-    /// with clear heap-list links.
-    pub(super) unsafe fn push_heap_front(heap: HeapPtr, theap: ThreadHeapPtr) {
-        unsafe {
-            let _guard = heap.thread_heaps_lock().lock();
-            let head = ptr::addr_of_mut!((*heap.as_ptr()).theaps);
-            intrusive::push_front::<HeapThreadLinks>(head, theap.as_non_null());
-        }
-    }
-
-    /// # Safety
-    /// `heap` must own initialized heap metadata, `heap.thread_heaps_lock()` must
-    /// already be held, and `theap` must be linked in that heap's thread-heap list.
-    pub(super) unsafe fn remove_from_heap(heap: HeapPtr, theap: ThreadHeapPtr) {
-        unsafe {
-            alloc_debug_assert!(
-                !(*theap.as_ptr()).hprev.is_null() || heap.thread_heaps() == Some(theap)
-            );
-            let head = ptr::addr_of_mut!((*heap.as_ptr()).theaps);
-            intrusive::unlink::<HeapThreadLinks>(head, theap.as_non_null());
-        }
-    }
-
-    /// # Safety
-    /// `tld` must own initialized TLD metadata, `tld.thread_heaps_lock()` must
-    /// already be held, and `theap` must be linked in that TLD's thread-heap list.
-    pub(super) unsafe fn remove_from_tld(tld: TldPtr, theap: ThreadHeapPtr) {
-        unsafe {
-            alloc_debug_assert!(
-                !(*theap.as_ptr()).tprev.is_null() || tld.thread_heaps() == Some(theap)
-            );
-            let head = ptr::addr_of_mut!((*tld.as_ptr()).theaps);
-            intrusive::unlink::<TldThreadLinks>(head, theap.as_non_null());
-        }
-    }
-
-    /// Iterate over thread heaps linked into `heap` (`hnext` links).
-    ///
-    /// Snapshots each node's `hnext` before yielding so callers may unlink and
-    /// release the yielded node during traversal.
-    ///
-    /// # Safety
-    /// `heap` must own initialized heap metadata, and the caller must hold
-    /// `heap.thread_heaps_lock()`.
-    #[inline(always)]
-    pub(super) unsafe fn iter_heap(heap: HeapPtr) -> impl Iterator<Item = ThreadHeapPtr> {
-        unsafe { intrusive::iter::<HeapThreadLinks>((*heap.as_ptr()).theaps) }
-            .map(ThreadHeapPtr::from_non_null)
-    }
-
-    /// Iterate over thread heaps linked into `tld` (`tnext` links).
-    ///
-    /// Snapshots each node's `tnext` before yielding so callers may unlink and
-    /// release the yielded node during traversal.
-    ///
-    /// # Safety
-    /// `tld` must own initialized TLD metadata, and the caller must hold
-    /// `tld.thread_heaps_lock()`.
-    #[inline(always)]
-    pub(super) unsafe fn iter_tld(tld: TldPtr) -> impl Iterator<Item = ThreadHeapPtr> {
-        unsafe { intrusive::iter::<TldThreadLinks>((*tld.as_ptr()).theaps) }
-            .map(ThreadHeapPtr::from_non_null)
-    }
-}
-
-/// # Safety
-/// `padded` must derive from a normalized request no larger than
-/// `SMALL_SIZE_MAX`, so its direct bin is in range. `theap` and its
-/// initialized direct cache must remain live and locally owned for the call.
-#[inline]
-pub(crate) unsafe fn theap_available_small_page(
-    theap: ThreadHeapLocal,
-    padded: crate::allocator::scalar::PaddedSize,
-) -> Option<crate::allocator::page::AvailablePage> {
-    unsafe {
-        let bin = crate::allocator::page::direct_bin_from_padded(padded);
-        theap.direct_available_page(bin)
-    }
-}
-
-/// # Safety
-/// `theap` must be local to the current thread.
-#[inline]
-pub(crate) unsafe fn should_guard_allocation(
-    theap: ThreadHeapLocal,
-    size: crate::allocator::scalar::EffectiveSize,
-) -> bool {
-    #[cfg(feature = "guarded")]
-    {
-        unsafe {
-            let theap_ptr = theap.ptr();
-            let guarded = &mut *theap_ptr.guarded_ptr();
-            let decision = guarded.decide(size.get());
-            if let Some(next_sample_count) = decision.next_sample_count() {
-                alloc_debug_assert!(theap_ptr.is_initialized());
-                guarded.set_sample_count(next_sample_count);
+    impl TldPtr {
+        /// # Safety
+        /// `self` must own initialized TLD metadata, and `theap` must be initialized
+        /// with clear TLD-list links.
+        pub(super) unsafe fn push_theap_front_and_split_random(
+            self,
+            theap: ThreadHeapPtr,
+            nonce: u64,
+        ) -> Option<crate::internal::random::RandomCtx> {
+            unsafe {
+                let _guard = self.thread_heaps_lock().lock();
+                let head = ptr::addr_of_mut!((*self.as_ptr()).theaps);
+                let prev = intrusive::push_front::<TldThreadLinks>(head, theap.as_non_null())?;
+                // SAFETY: `self.theaps_lock` prevents any concurrent unlink/free of
+                // `prev`, and `prev` is an initialized thread heap belonging to `self`.
+                Some((*prev.as_ptr()).random.split(nonce))
             }
-            decision.is_guarded()
+        }
+
+        /// # Safety
+        /// `self` must own initialized TLD metadata, `self.thread_heaps_lock()` must
+        /// already be held, and `theap` must be linked in that TLD's thread-heap list.
+        pub(super) unsafe fn remove_theap(self, theap: ThreadHeapPtr) {
+            unsafe {
+                alloc_debug_assert!(
+                    !(*theap.as_ptr()).tprev.is_null() || self.thread_heaps() == Some(theap)
+                );
+                let head = ptr::addr_of_mut!((*self.as_ptr()).theaps);
+                intrusive::unlink::<TldThreadLinks>(head, theap.as_non_null());
+            }
+        }
+
+        /// Iterate over thread heaps linked into `self` (`tnext` links).
+        ///
+        /// Snapshots each node's `tnext` before yielding so callers may unlink and
+        /// release the yielded node during traversal.
+        ///
+        /// # Safety
+        /// `self` must own initialized TLD metadata, and the caller must hold
+        /// `self.thread_heaps_lock()`.
+        #[inline(always)]
+        pub(super) unsafe fn iter_theaps(self) -> impl Iterator<Item = ThreadHeapPtr> {
+            unsafe { intrusive::iter::<TldThreadLinks>((*self.as_ptr()).theaps) }
+                .map(ThreadHeapPtr::from_non_null)
         }
     }
-    #[cfg(not(feature = "guarded"))]
-    {
-        let _ = (theap, size);
-        false
+
+    impl HeapPtr {
+        /// # Safety
+        /// `self` must own initialized heap metadata, and `theap` must be initialized
+        /// with clear heap-list links.
+        pub(super) unsafe fn push_theap_front(self, theap: ThreadHeapPtr) {
+            unsafe {
+                let _guard = self.thread_heaps_lock().lock();
+                let head = ptr::addr_of_mut!((*self.as_ptr()).theaps);
+                intrusive::push_front::<HeapThreadLinks>(head, theap.as_non_null());
+            }
+        }
+
+        /// # Safety
+        /// `self` must own initialized heap metadata, `self.thread_heaps_lock()` must
+        /// already be held, and `theap` must be linked in that heap's thread-heap list.
+        pub(super) unsafe fn remove_theap(self, theap: ThreadHeapPtr) {
+            unsafe {
+                alloc_debug_assert!(
+                    !(*theap.as_ptr()).hprev.is_null() || self.thread_heaps() == Some(theap)
+                );
+                let head = ptr::addr_of_mut!((*self.as_ptr()).theaps);
+                intrusive::unlink::<HeapThreadLinks>(head, theap.as_non_null());
+            }
+        }
+
+        /// Iterate over thread heaps linked into `self` (`hnext` links).
+        ///
+        /// Snapshots each node's `hnext` before yielding so callers may unlink and
+        /// release the yielded node during traversal.
+        ///
+        /// # Safety
+        /// `self` must own initialized heap metadata, and the caller must hold
+        /// `self.thread_heaps_lock()`.
+        #[inline(always)]
+        pub(super) unsafe fn iter_theaps(self) -> impl Iterator<Item = ThreadHeapPtr> {
+            unsafe { intrusive::iter::<HeapThreadLinks>((*self.as_ptr()).theaps) }
+                .map(ThreadHeapPtr::from_non_null)
+        }
+    }
+}
+
+impl ThreadHeapLocal {
+    /// # Safety
+    /// `padded` must derive from a normalized request no larger than
+    /// `SMALL_SIZE_MAX`, so its direct bin is in range. `self` and its
+    /// initialized direct cache must remain live and locally owned for the call.
+    #[inline]
+    pub(crate) unsafe fn available_small_page(
+        self,
+        padded: crate::allocator::scalar::PaddedSize,
+    ) -> Option<crate::allocator::page::AvailablePage> {
+        unsafe {
+            let bin = crate::allocator::page::direct_bin_from_padded(padded);
+            self.direct_available_page(bin)
+        }
+    }
+
+    /// # Safety
+    /// `self` must be local to the current thread.
+    #[inline]
+    pub(crate) unsafe fn should_guard(self, size: crate::allocator::scalar::EffectiveSize) -> bool {
+        #[cfg(feature = "guarded")]
+        {
+            unsafe {
+                let theap_ptr = self.ptr();
+                let guarded = &mut *theap_ptr.guarded_ptr();
+                let decision = guarded.decide(size.get());
+                if let Some(next_sample_count) = decision.next_sample_count() {
+                    alloc_debug_assert!(theap_ptr.is_initialized());
+                    guarded.set_sample_count(next_sample_count);
+                }
+                decision.is_guarded()
+            }
+        }
+        #[cfg(not(feature = "guarded"))]
+        {
+            let _ = (self, size);
+            false
+        }
     }
 }
 
@@ -725,254 +726,533 @@ enum CollectMode {
     Abandon = 2,
 }
 
-/// Traverse the selected page queues of one thread heap.
-///
-/// # Safety
-/// `theap` must identify a live initialized locally owned thread heap under
-/// current-thread ownership or exclusive initialization/teardown access. Its
-/// page count and complete fixed-bin queue array must be initialized and
-/// readable for the initial snapshots, and every queue storage location must
-/// remain live throughout traversal. Every page, link, metadata object,
-/// geometry value, and backing allocation must be live and initialized when it
-/// is read, and each visited chain must be finite.
-/// Protocol remote-free publication may continue only through allocator
-/// atomics. If present, `state.visitor` must have the declared ABI, and it and
-/// both opaque arguments must remain valid for every synchronous invocation and
-/// must not unwind or incompatibly reenter traversal. After `next` is captured,
-/// the callback may detach and terminally consume the current page, including
-/// updating the owning queue's links/endpoints/count, the captured successor's
-/// predecessor link, and the heap page count. It must not relink the current
-/// page into the unvisited traversal, invalidate the captured successor, alter
-/// that successor's forward link or the remaining forward chain, or invalidate
-/// metadata/backing needed by later callbacks before traversal resumes. A
-/// `false` callback result stops traversal immediately without advancing to the
-/// captured successor.
-unsafe fn theap_visit_pages(
-    theap: ThreadHeapPtr,
-    include_full: bool,
-    mut visitor: impl FnMut(ThreadHeapPtr, PageQueuePtr, PagePtr) -> bool,
-) -> bool {
-    // SAFETY: the contract keeps this initialized heap's page-count field live
-    // and readable for the initial empty check. Callbacks have not run yet.
-    if unsafe { theap.page_count() == 0 } {
-        return false;
-    }
-    let mut count = 0usize;
-    // SAFETY: preserve the original second page-count read before traversal;
-    // the field is still live and callbacks have not yet run.
-    let total = unsafe { theap.page_count() };
-    let max_bin = if include_full { BIN_FULL } else { BIN_FULL - 1 };
+impl ThreadHeapPtr {
+    /// Traverse the selected page queues of one thread heap.
+    ///
+    /// # Safety
+    /// `self` must identify a live initialized locally owned thread heap under
+    /// current-thread ownership or exclusive initialization/teardown access. Its
+    /// page count and complete fixed-bin queue array must be initialized and
+    /// readable for the initial snapshots, and every queue storage location must
+    /// remain live throughout traversal. Every page, link, metadata object,
+    /// geometry value, and backing allocation must be live and initialized when it
+    /// is read, and each visited chain must be finite.
+    /// Protocol remote-free publication may continue only through allocator
+    /// atomics. If present, `state.visitor` must have the declared ABI, and it and
+    /// both opaque arguments must remain valid for every synchronous invocation and
+    /// must not unwind or incompatibly reenter traversal. After `next` is captured,
+    /// the callback may detach and terminally consume the current page, including
+    /// updating the owning queue's links/endpoints/count, the captured successor's
+    /// predecessor link, and the heap page count. It must not relink the current
+    /// page into the unvisited traversal, invalidate the captured successor, alter
+    /// that successor's forward link or the remaining forward chain, or invalidate
+    /// metadata/backing needed by later callbacks before traversal resumes. A
+    /// `false` callback result stops traversal immediately without advancing to the
+    /// captured successor.
+    unsafe fn visit_pages(
+        self,
+        include_full: bool,
+        mut visitor: impl FnMut(ThreadHeapPtr, PageQueuePtr, PagePtr) -> bool,
+    ) -> bool {
+        // SAFETY: the contract keeps this initialized heap's page-count field live
+        // and readable for the initial empty check. Callbacks have not run yet.
+        if unsafe { self.page_count() == 0 } {
+            return false;
+        }
+        let mut count = 0usize;
+        // SAFETY: preserve the original second page-count read before traversal;
+        // the field is still live and callbacks have not yet run.
+        let total = unsafe { self.page_count() };
+        let max_bin = if include_full { BIN_FULL } else { BIN_FULL - 1 };
 
-    for i in 0..=max_bin {
-        // SAFETY: the safe loop bounds keep `i` within the selected fixed-bin range.
-        let queue = unsafe { theap.page_queue(Bin::new_unchecked(i as u16)) };
-        for current in unsafe { queue.iter() } {
-            alloc_debug_assert!(unsafe { current.theap() } == theap);
-            if crate::internal::DEBUG_MODE {
-                count += 1;
+        for i in 0..=max_bin {
+            // SAFETY: the safe loop bounds keep `i` within the selected fixed-bin range.
+            let queue = unsafe { self.page_queue(Bin::new_unchecked(i as u16)) };
+            for current in unsafe { queue.iter() } {
+                alloc_debug_assert!(unsafe { current.theap() } == self);
+                if crate::internal::DEBUG_MODE {
+                    count += 1;
+                }
+                if !visitor(self, queue, current) {
+                    return false;
+                }
             }
-            if !visitor(theap, queue, current) {
-                return false;
+        }
+
+        alloc_debug_assert!(!include_full || !crate::internal::DEBUG_MODE || count == total);
+        true
+    }
+}
+
+impl ThreadHeapLocal {
+    unsafe fn collect_page(self, queue: PageQueuePtr, page: PagePtr, collect: CollectMode) -> bool {
+        // SAFETY: the live local heap/page/queue relation and exclusive mutation
+        // epoch permit validation, construction of the sole local capability, and
+        // collection of the remote list into local page state in this exact order.
+        let local_page = unsafe {
+            alloc_debug_assert!(page.theap() == self.ptr());
+            let local_page = crate::allocator::page::LocalPage::new_unchecked(page);
+            local_page.collect_free_lists(collect >= CollectMode::Force);
+            local_page
+        };
+        let page_ptr = local_page.page();
+
+        // SAFETY: collection has completed and the caller-owned page metadata and
+        // used/free-list state remain stable for this release predicate.
+        if unsafe { page_ptr.all_free() } {
+            let force = collect >= CollectMode::Force;
+            // Preserve the original short circuit: forced collection does not read
+            // the retirement countdown.
+            let release = force || {
+                // SAFETY: the page remains live and exclusively locally owned,
+                // so its initialized retirement countdown is stable here.
+                unsafe { page_ptr.retire_expire().is_none() }
+            };
+            if release {
+                // SAFETY: the live locally owned page retains its initialized stable full flag until
+                // the corresponding capability transition below consumes `local_page`.
+                let is_full = unsafe { page_ptr.is_in_full() };
+                if is_full {
+                    // SAFETY: the stable full classification and exact owning queue refine the sole
+                    // local-page capability without duplicating it.
+                    let full = unsafe { local_page.into_full_after_classification() };
+                    let Ok(all_free) = full.try_mark_all_free() else {
+                        alloc_debug_assert!(false);
+                        return true;
+                    };
+                    // SAFETY: the repeated zero-used refinement and stable full classification prove
+                    // the exact all-free/full queue capability consumed by terminal release. No page
+                    // access follows this call.
+                    unsafe {
+                        let full_queue =
+                            crate::allocator::page::FullPageQueue::new_unchecked(queue);
+                        let _ = all_free.free_from_full(full_queue);
+                    }
+                } else {
+                    // SAFETY: the stable non-full, non-retired classification and exact owning queue
+                    // refine the sole local-page capability without duplicating it.
+                    let active = unsafe { local_page.into_active_after_classification() };
+                    let Ok(all_free) = active.try_mark_all_free() else {
+                        alloc_debug_assert!(false);
+                        return true;
+                    };
+                    // SAFETY: the repeated zero-used refinement and stable active classification prove
+                    // the exact all-free/source queue capability consumed by terminal release. No page
+                    // access follows this call.
+                    unsafe {
+                        let normal_queue =
+                            crate::allocator::page::NormalPageQueue::new_unchecked(queue);
+                        let _ = all_free.free_from_normal(normal_queue);
+                    }
+                }
             }
+        } else if collect == CollectMode::Abandon {
+            // SAFETY: the retained non-all-free page remains live and locally owned with its initialized
+            // full flag stable until the corresponding capability transition consumes `local_page`.
+            let is_full = unsafe { page_ptr.is_in_full() };
+            let page_for_abandon = if is_full {
+                // SAFETY: the stable full classification and exact owning queue refine the sole local
+                // capability before packaging it for the abandon transition.
+                unsafe { local_page.into_full_after_classification() }.into_abandon_candidate()
+            } else {
+                // SAFETY: the stable active/non-full classification and exact owning queue refine the
+                // sole local capability before packaging it for the abandon transition.
+                unsafe { local_page.into_active_after_classification() }.into_abandon_candidate()
+            };
+            // SAFETY: the consumed active/full capability and exact owning queue remain live under the
+            // exclusive local epoch. Abandon may retain or terminally release the page; neither this
+            // function nor its caller accesses the consumed page afterward.
+            unsafe {
+                let _ = page_for_abandon.abandon(queue, false);
+            }
+        }
+
+        true
+    }
+
+    /// # Safety
+    ///
+    /// `self` must identify a live initialized thread heap under current-thread
+    /// local ownership or exclusive teardown ownership. Its TLD, backing heap,
+    /// page queues, page metadata, and page backing must remain live and stable for
+    /// the call, with no concurrent destroy or queue relinking. Protocol remote
+    /// frees may publish through the allocator's atomic remote-free lists. The
+    /// caller must exclusively own the thread heap's local queue/free-list,
+    /// retirement, arena collection, and source-stats reset operations; its TLD
+    /// pointer and associated heap must remain stable. Any registered deferred-free,
+    /// arena purge/commit, tracking, diagnostic, or page-collection callback and
+    /// opaque argument must remain valid for synchronous invocation on this thread,
+    /// tolerate allocator reentry, preserve the thread heap, TLD, page topology,
+    /// arena state, and stats needed by all later phases, and must not unwind.
+    unsafe fn collect_local(self, collect: CollectMode) {
+        let theap_ptr = self.ptr();
+
+        let force = collect >= CollectMode::Force;
+        // SAFETY: the local/exclusive lifecycle epoch permits retired-page collection.
+        unsafe {
+            self.collect_retired_pages(force);
+        }
+
+        // SAFETY: retired collection has completed and the caller exclusively owns
+        // the live queues and pages during synchronous page collection.
+        unsafe {
+            theap_ptr.visit_pages(collect != CollectMode::Normal, |_theap_ptr, queue, page| {
+                self.collect_page(queue, page, collect)
+            });
+        }
+
+        // SAFETY: page traversal has returned and its callbacks preserve the live
+        // heap/TLD, arena registry, and stats. Preserve the original post-traversal
+        // TLD read, then arena collection followed by destructive stats merge.
+        let purge_mode = if collect == CollectMode::Force {
+            PurgeMode::Force
+        } else {
+            PurgeMode::Scheduled
+        };
+        let visit_scope = if force {
+            VisitScope::All
+        } else {
+            VisitScope::Partial
+        };
+        unsafe {
+            theap_ptr
+                .tld_local()
+                .collect_arenas(purge_mode, visit_scope);
+            theap_ptr.merge_stats();
         }
     }
 
-    alloc_debug_assert!(!include_full || !crate::internal::DEBUG_MODE || count == total);
-    true
+    /// # Safety
+    ///
+    /// `self` must identify a valid initialized local thread heap.
+    #[inline(never)]
+    pub(crate) unsafe fn random_next(self) -> usize {
+        unsafe { (*self.ptr().random_ptr()).next_nonzero().get() }
+    }
 }
 
-unsafe fn collect_theap_page(
-    theap: ThreadHeapLocal,
-    queue: PageQueuePtr,
-    page: PagePtr,
-    collect: CollectMode,
-) -> bool {
-    // SAFETY: the live local heap/page/queue relation and exclusive mutation
-    // epoch permit validation, construction of the sole local capability, and
-    // collection of the remote list into local page state in this exact order.
-    let local_page = unsafe {
-        alloc_debug_assert!(page.theap() == theap.ptr());
-        let local_page = crate::allocator::page::LocalPage::new_unchecked(page);
-        crate::allocator::page::collect_page_free_lists_local(
-            &local_page,
-            collect >= CollectMode::Force,
-        );
-        local_page
-    };
-    let page_ptr = local_page.page();
+impl ThreadHeapPtr {
+    /// # Safety
+    ///
+    /// `self` must identify a live initialized thread heap whose associated heap
+    /// remains live and stable for the call. The caller must have exclusive access
+    /// to the thread heap's source stats because the merge resets them. The backing
+    /// heap's destination stats must be live, correctly aligned, atomic-compatible
+    /// storage, with all concurrent access to its fields performed atomically.
+    unsafe fn merge_stats(self) {
+        // SAFETY: the caller keeps the initialized thread heap and its associated
+        // backing heap live and stable, exclusively owns the source stats reset,
+        // and guarantees atomic-compatible access to the destination heap stats.
+        unsafe {
+            let Some(heap) = self.heap() else {
+                alloc_debug_assert!(false);
+                return;
+            };
+            (*heap.stats()).merge_local(&mut *self.stats());
+        }
+    }
 
-    // SAFETY: collection has completed and the caller-owned page metadata and
-    // used/free-list state remain stable for this release predicate.
-    if unsafe { page_ptr.all_free() } {
-        let force = collect >= CollectMode::Force;
-        // Preserve the original short circuit: forced collection does not read
-        // the retirement countdown.
-        let release = force || {
-            // SAFETY: the page remains live and exclusively locally owned,
-            // so its initialized retirement countdown is stable here.
-            unsafe { page_ptr.retire_expire().is_none() }
+    #[inline]
+    unsafe fn collect_with_mode(self, collect: CollectMode) {
+        // SAFETY: the caller keeps this thread heap live and stable while its
+        // initialized state is read under local or exclusive teardown ownership.
+        if !unsafe { self.is_initialized() } {
+            return;
+        }
+        // SAFETY: the caller's ownership proves the initialized thread heap is
+        // local for this operation, and the collection core's lifecycle and
+        // callback requirements hold for the selected mode.
+        unsafe { ThreadHeapLocal::new_unchecked(self).collect_local(collect) };
+    }
+
+    /// # Safety
+    ///
+    /// `self` must identify a live thread heap (or the empty sentinel) under
+    /// current-thread local ownership or exclusive teardown ownership. If
+    /// initialized, its TLD, backing heap, queues, pages, and registered
+    /// deferred-free callback state must satisfy `ThreadHeapLocal::collect_local` for the
+    /// call. No concurrent destroy or queue relinking is permitted; protocol remote
+    /// frees remain allowed.
+    pub(crate) unsafe fn collect(self, force: bool) {
+        let collect = if force {
+            CollectMode::Force
+        } else {
+            CollectMode::Normal
         };
-        if release {
-            // SAFETY: the live locally owned page retains its initialized stable full flag until
-            // the corresponding capability transition below consumes `local_page`.
-            let is_full = unsafe { page_ptr.is_in_full() };
-            if is_full {
-                // SAFETY: the stable full classification and exact owning queue refine the sole
-                // local-page capability without duplicating it.
-                let full = unsafe { local_page.into_full_after_classification() };
-                let Ok(all_free) = full.try_mark_all_free() else {
-                    alloc_debug_assert!(false);
-                    return true;
-                };
-                // SAFETY: the repeated zero-used refinement and stable full classification prove
-                // the exact all-free/full queue capability consumed by terminal release. No page
-                // access follows this call.
-                unsafe {
-                    let full_queue = crate::allocator::page::FullPageQueue::new_unchecked(queue);
-                    let _ = free_full_page(all_free, full_queue);
+        unsafe { self.collect_with_mode(collect) };
+    }
+
+    /// Initialize and publish newly allocated thread-heap metadata.
+    ///
+    /// # Safety
+    /// `self` must identify live, aligned, writable storage for one `ThreadHeap`
+    /// whose `memid` describes that exact backing. `heap` and `tld` must identify
+    /// live initialized owners for the new thread heap. The caller must exclusively
+    /// own initialization of `self` and the relevant heap/TLD list publication;
+    /// concurrent lookup, relink, teardown, or use before publication is excluded.
+    /// The template, subprocess stats, allocator options, random state, guarded
+    /// configuration, and list locks must remain initialized and live. Registered
+    /// diagnostic or guarded callbacks and opaque arguments must be valid for any
+    /// synchronous invocation, exclude incompatible reentry, and must not unwind.
+    #[inline]
+    unsafe fn init(self, heap: HeapPtr, tld: TldPtr, memid: MemId) {
+        // SAFETY: the caller exclusively owns this exact writable allocation. Copy
+        // the initialized empty template, then record its backing MemId and initial
+        // owner/refcount fields in the original order.
+        unsafe {
+            memcpy_fast(
+                self.as_ptr().cast::<u8>(),
+                empty_theap().as_ptr().cast_const().cast::<u8>(),
+                size_of::<ThreadHeap>(),
+            );
+            self.set_memid(memid);
+            self.refcount_cell().store(1, Ordering::SeqCst);
+            self.set_tld(Some(tld));
+            self.set_heap(Some(heap));
+        }
+
+        // SAFETY: the newly initialized metadata and live TLD are still exclusively
+        // owned. Options are initialized before applying the thread-pool override.
+        unsafe {
+            // SAFETY: `self` is live, initialized, current-thread local, and still
+            // unpublished; its policy fields are exclusively writable, and option
+            // storage plus any diagnostic callback/argument remain valid and
+            // non-unwinding for this synchronous snapshot.
+            self.init_options();
+            if tld.is_in_threadpool() {
+                self.set_page_full_retain(self.page_full_retain().for_thread_pool());
+            }
+        }
+
+        // SAFETY: the caller owns TLD-list publication, and `self` has initialized
+        // clear template links. Splitting the former head's RNG under `tld.theaps_lock`
+        // prevents a concurrent `heap_destroy` from freeing that head before the split.
+        let nonce = unsafe { self.random_ptr() }.addr() as u64;
+        let split_random = unsafe { tld.push_theap_front_and_split_random(self, nonce) };
+
+        // SAFETY: after TLD publication the caller still excludes concurrent use.
+        // Subprocess/configuration state stay live while random, guarded state, and
+        // stats are initialized in exact order.
+        unsafe {
+            let random_dst = &mut *self.random_ptr();
+            if let Some(random) = split_random {
+                *random_dst = random;
+            } else if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
+                if !random_dst.init() {
+                    crate::allocator::options::warning_message(format_args!(
+                        "unable to use secure randomness\n"
+                    ));
                 }
             } else {
-                // SAFETY: the stable non-full, non-retired classification and exact owning queue
-                // refine the sole local-page capability without duplicating it.
-                let active = unsafe { local_page.into_active_after_classification() };
-                let Ok(all_free) = active.try_mark_all_free() else {
-                    alloc_debug_assert!(false);
-                    return true;
-                };
-                // SAFETY: the repeated zero-used refinement and stable active classification prove
-                // the exact all-free/source queue capability consumed by terminal release. No page
-                // access follows this call.
-                unsafe {
-                    let normal_queue =
-                        crate::allocator::page::NormalPageQueue::new_unchecked(queue);
-                    let _ = free_active_page(all_free, normal_queue);
-                }
+                random_dst.init_weak();
+            }
+            // SAFETY: the initialized current-thread heap remains exclusively owned
+            // during publication setup; guarded fields/random state are mutable,
+            // option storage and diagnostics are valid and non-unwinding, and
+            // incompatible reentry is excluded.
+            self.init_guarded();
+            subproc_stats().theaps.increase(1);
+        }
+
+        // SAFETY: initialization and accounting are complete; the caller owns the
+        // live heap list and `self` has clear heap-list links for final publication.
+        unsafe { heap.push_theap_front(self) };
+    }
+
+    /// Add one live reference to refcounted thread-heap metadata.
+    ///
+    /// # Safety
+    /// `self` must remain live through the AcqRel increment, with a stable MemId
+    /// and refcount. The caller must already own a live reference or otherwise
+    /// exclude the final decrement and backing release until this increment lands.
+    #[inline(always)]
+    pub(crate) unsafe fn incref(self) {
+        // SAFETY: the caller keeps the MemId and atomic refcount live and excludes
+        // the terminal release while this conditional AcqRel increment executes.
+        unsafe {
+            if self.memid().is_refcounted() {
+                self.refcount_cell().fetch_add(1, Ordering::AcqRel);
             }
         }
-    } else if collect == CollectMode::Abandon {
-        // SAFETY: the retained non-all-free page remains live and locally owned with its initialized
-        // full flag stable until the corresponding capability transition consumes `local_page`.
-        let is_full = unsafe { page_ptr.is_in_full() };
-        let page_for_abandon = if is_full {
-            // SAFETY: the stable full classification and exact owning queue refine the sole local
-            // capability before packaging it for the abandon transition.
-            unsafe { local_page.into_full_after_classification() }.into_abandon_candidate()
-        } else {
-            // SAFETY: the stable active/non-full classification and exact owning queue refine the
-            // sole local capability before packaging it for the abandon transition.
-            unsafe { local_page.into_active_after_classification() }.into_abandon_candidate()
-        };
-        // SAFETY: the consumed active/full capability and exact owning queue remain live under the
-        // exclusive local epoch. Abandon may retain or terminally release the page; neither this
-        // function nor its caller accesses the consumed page afterward.
+    }
+
+    /// Drop one live reference, releasing backing on the final decrement.
+    ///
+    /// # Safety
+    /// `self` must identify live allocator-owned metadata with a stable MemId and
+    /// one reference owned by the caller. Its refcount, subprocess stats, backing,
+    /// and release callbacks/opaque arguments must remain valid through the AcqRel
+    /// decrement and possible terminal free. Concurrent users may act only through
+    /// valid references. The caller must not access `self` after this call because
+    /// it may free the backing.
+    #[inline(always)]
+    pub(crate) unsafe fn decref(self) {
+        // SAFETY: the owned live reference keeps the initialized MemId field
+        // readable and stable through this single raw snapshot.
+        let memid = unsafe { self.memid() };
+        if !memid.is_refcounted() {
+            return;
+        }
+
+        // SAFETY: the caller owns one live reference, the refcount field remains
+        // live for atomic access, and every concurrent user participates through
+        // the same reference protocol. AcqRel publishes prior reference use to the
+        // thread that observes the terminal transition.
+        let previous = unsafe { self.refcount_cell().fetch_sub(1, Ordering::AcqRel) };
+        if previous != 1 {
+            return;
+        }
+
+        // SAFETY: `previous == 1` exclusively owns the terminal release. Decrement
+        // subprocess thread-heap stats first, then release the backing once using
+        // the pre-decrement MemId snapshot. Do not access `self` afterward.
         unsafe {
-            let _ = abandon_local_page(page_for_abandon, queue, false);
+            subproc_stats().theaps.decrease(1);
+            meta_free(self.as_ptr().cast(), size_of::<ThreadHeap>(), memid);
         }
     }
 
-    true
-}
+    /// Detach active pages still queued on `self` during `heap_destroy`
+    /// before `self` is unlinked and freed.
+    ///
+    /// Unlike `PageForAbandon::abandon`, this runs safely from any thread
+    /// holding the exclusive heap-teardown epoch without touching `theap->tld`,
+    /// without asserting current-thread identity, without writing a dying `theap`
+    /// pointer back into `page->theap`, and without performing OS decommit syscalls
+    /// while holding `heap->theaps_lock` and `tld->theaps_lock`. Each detached page
+    /// keeps its `thread_free` owner bit claimed (`is_owned == 1`) until the
+    /// immediately following `OwnedHeap::destroy_pages` pass destroys it.
+    ///
+    /// # Safety
+    /// Both `heap->theaps_lock` and `tld->theaps_lock` must be held during an
+    /// exclusive heap-teardown epoch on `heap`, and `OwnedHeap::destroy_pages` must
+    /// process `heap`'s arena and `os_abandoned_pages` lists immediately afterward.
+    unsafe fn detach_pages_for_teardown(self, heap_ptr: HeapPtr) {
+        let theap = self.as_ptr();
+        let empty_page = crate::allocator::init::empty_page_ptr();
+        unsafe {
+            for slot in &mut (*theap).pages_free_direct {
+                *slot = empty_page;
+            }
+            for pq in &mut (*theap).pages {
+                let pages = PageQueuePtr::new_unchecked(pq).iter();
+                pq.first = ptr::null_mut();
+                pq.last = ptr::null_mut();
+                pq.count = 0;
+                for page_ptr in pages {
+                    let _ = page_ptr.thread_free_cell().claim_ownership();
+                    page_ptr.set_queue_next(None);
+                    page_ptr.set_queue_prev(None);
+                    page_ptr.set_in_full(false);
+                    page_ptr.set_theap(None);
+                    (*self.stats()).pages_abandoned.increase(1);
+                    if !page_ptr.memid().is_arena() {
+                        heap_ptr.push_os_abandoned(page_ptr);
+                    }
+                }
+            }
+            self.set_page_count(0);
+            self.set_retired_bounds(BIN_FULL, 0);
+        }
+    }
 
-/// # Safety
-///
-/// `theap` must identify a live initialized thread heap whose associated heap
-/// remains live and stable for the call. The caller must have exclusive access
-/// to the thread heap's source stats because the merge resets them. The backing
-/// heap's destination stats must be live, correctly aligned, atomic-compatible
-/// storage, with all concurrent access to its fields performed atomically.
-unsafe fn theap_merge_stats(theap: ThreadHeapPtr) {
-    // SAFETY: the caller keeps the initialized thread heap and its associated
-    // backing heap live and stable, exclusively owns the source stats reset,
-    // and guarantees atomic-compatible access to the destination heap stats.
-    unsafe {
-        let Some(heap) = theap.heap() else {
-            alloc_debug_assert!(false);
-            return;
+    /// Atomically detach and unlink one initialized thread heap.
+    ///
+    /// # Safety
+    /// `self` must identify live allocator-owned thread-heap metadata. Its heap
+    /// field, associated heap and TLD, list links, source/destination stats,
+    /// refcount, MemId, and backing must remain live until terminal decref. The
+    /// caller must exclude concurrent detach, list relink, stats reset, TLD clear,
+    /// teardown, and non-refcounted metadata access. Existing users may finish only
+    /// through refcounting. Release, arena, tracking, and diagnostic callbacks and
+    /// opaque arguments must remain valid for synchronous invocation, exclude
+    /// incompatible reentry, and must not unwind. After terminal decref no field
+    /// of `self` may be accessed.
+    #[inline(never)]
+    unsafe fn free(self, caller_lock: DetachLockPolicy) -> bool {
+        // SAFETY: the caller keeps metadata live for state classification and owns
+        // the lifecycle epoch against concurrent detach or state mutation.
+        let theap_ptr = unsafe {
+            match self.state() {
+                ThreadHeapState::Initialized(theap) | ThreadHeapState::Main(theap) => theap,
+                ThreadHeapState::Uninitialized | ThreadHeapState::Deleted => return false,
+            }
         };
-        (*heap.stats()).merge_local(&mut *theap.stats());
+
+        // Acquire the opposite list lock with try-acquire BEFORE claiming `theap->heap`
+        // so `TldPtr::theaps_done` (`tld -> heap`) and `HeapPtr::drain_theaps` (`heap -> tld`)
+        // cannot AB-BA deadlock: on contention, return `false` so the caller's retry
+        // loop releases its lock, yields, and retries. Scope the RAII guards so locks
+        // drop before terminal decref.
+        {
+            let (_heap_lock, tld_locked, _tld_lock) = match caller_lock {
+                DetachLockPolicy::TldLocked => {
+                    // SAFETY: caller holds `tld->theaps_lock`, keeping any non-null
+                    // owning heap live until unlinking completes.
+                    let Some(heap_ptr) = (unsafe { theap_ptr.heap() }) else {
+                        return false;
+                    };
+                    let Some(guard) = (unsafe { heap_ptr.thread_heaps_lock() }).try_lock() else {
+                        return false;
+                    };
+                    (Some(guard), None, None)
+                }
+                DetachLockPolicy::HeapLocked => {
+                    // SAFETY: caller holds `heap->theaps_lock`, keeping any non-null
+                    // TLD live until unlinking completes.
+                    let Some(tld_ptr) = (unsafe { theap_ptr.tld() }) else {
+                        return false;
+                    };
+                    let Some(guard) = (unsafe { tld_ptr.thread_heaps_lock() }).try_lock() else {
+                        return false;
+                    };
+                    (None, Some(tld_ptr), Some(guard))
+                }
+            };
+
+            // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are held here,
+            // excluding any concurrent `theaps_done` or `drain_theaps`.
+            if let Some(heap_ptr) = unsafe { theap_ptr.heap() }
+                && unsafe { theap_ptr.page_count() > 0 }
+            {
+                unsafe {
+                    theap_ptr.detach_pages_for_teardown(heap_ptr);
+                }
+            }
+
+            // SAFETY: the heap pointer field is live atomic storage. The AcqRel
+            // exchange is the unique detach claim; null reports a prior detach.
+            let Some(heap) = (unsafe { theap_ptr.swap_heap(None) }) else {
+                return false;
+            };
+
+            // SAFETY: successful detach exclusively owns this source stats reset, and
+            // the associated heap's atomic destination stats remain live for the merge.
+            unsafe {
+                (*heap.stats()).merge_local(&mut *theap_ptr.stats());
+            }
+
+            // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are now held.
+            // Snapshot the live TLD before clearing it and unlink from both lists.
+            unsafe {
+                let tld = match tld_locked {
+                    Some(tld) => tld,
+                    None => theap_ptr.tld().unwrap_unchecked(),
+                };
+                heap.remove_theap(theap_ptr);
+                tld.remove_theap(theap_ptr);
+                theap_ptr.set_tld(None);
+            }
+        }
+
+        // SAFETY: all metadata reads and list mutations are complete. Consume the
+        // final reference under the backing/MemId release contract; do not access
+        // `self` or `theap_ptr` after this call.
+        unsafe {
+            theap_ptr.decref();
+        }
+        true
     }
-}
-
-/// # Safety
-///
-/// `theap` must identify a live initialized thread heap under current-thread
-/// local ownership or exclusive teardown ownership. Its TLD, backing heap,
-/// page queues, page metadata, and page backing must remain live and stable for
-/// the call, with no concurrent destroy or queue relinking. Protocol remote
-/// frees may publish through the allocator's atomic remote-free lists. The
-/// caller must exclusively own the thread heap's local queue/free-list,
-/// retirement, arena collection, and source-stats reset operations; its TLD
-/// pointer and associated heap must remain stable. Any registered deferred-free,
-/// arena purge/commit, tracking, diagnostic, or page-collection callback and
-/// opaque argument must remain valid for synchronous invocation on this thread,
-/// tolerate allocator reentry, preserve the thread heap, TLD, page topology,
-/// arena state, and stats needed by all later phases, and must not unwind.
-unsafe fn theap_collect_local(theap: ThreadHeapLocal, collect: CollectMode) {
-    let theap_ptr = theap.ptr();
-
-    let force = collect >= CollectMode::Force;
-    // SAFETY: the local/exclusive lifecycle epoch permits retired-page collection.
-    unsafe {
-        collect_retired_pages(theap, force);
-    }
-
-    // SAFETY: retired collection has completed and the caller exclusively owns
-    // the live queues and pages during synchronous page collection.
-    unsafe {
-        theap_visit_pages(
-            theap_ptr,
-            collect != CollectMode::Normal,
-            |_theap_ptr, queue, page| collect_theap_page(theap, queue, page, collect),
-        );
-    }
-
-    // SAFETY: page traversal has returned and its callbacks preserve the live
-    // heap/TLD, arena registry, and stats. Preserve the original post-traversal
-    // TLD read, then arena collection followed by destructive stats merge.
-    let purge_mode = if collect == CollectMode::Force {
-        PurgeMode::Force
-    } else {
-        PurgeMode::Scheduled
-    };
-    let visit_scope = if force {
-        VisitScope::All
-    } else {
-        VisitScope::Partial
-    };
-    unsafe {
-        arenas_collect(purge_mode, visit_scope, theap_ptr.tld_local());
-        theap_merge_stats(theap_ptr);
-    }
-}
-
-#[inline]
-unsafe fn theap_collect_with_mode(theap: ThreadHeapPtr, collect: CollectMode) {
-    // SAFETY: the caller keeps this thread heap live and stable while its
-    // initialized state is read under local or exclusive teardown ownership.
-    if !unsafe { theap.is_initialized() } {
-        return;
-    }
-    // SAFETY: the caller's ownership proves the initialized thread heap is
-    // local for this operation, and the collection core's lifecycle and
-    // callback requirements hold for the selected mode.
-    unsafe { theap_collect_local(ThreadHeapLocal::new_unchecked(theap), collect) };
-}
-
-/// # Safety
-///
-/// `theap` must identify a live thread heap (or the empty sentinel) under
-/// current-thread local ownership or exclusive teardown ownership. If
-/// initialized, its TLD, backing heap, queues, pages, and registered
-/// deferred-free callback state must satisfy `theap_collect_local` for the
-/// call. No concurrent destroy or queue relinking is permitted; protocol remote
-/// frees remain allowed.
-pub(crate) unsafe fn theap_collect(theap: ThreadHeapPtr, force: bool) {
-    let collect = if force {
-        CollectMode::Force
-    } else {
-        CollectMode::Normal
-    };
-    unsafe { theap_collect_with_mode(theap, collect) };
 }
 
 /// # Safety
@@ -981,96 +1261,39 @@ pub(crate) unsafe fn theap_collect(theap: ThreadHeapPtr, force: bool) {
 /// the default thread heap accessible.
 pub(crate) unsafe fn collect(force: bool) {
     unsafe {
-        theap_collect(default_theap(), force);
+        default_theap().collect(force);
     }
 }
 
-/// # Safety
-///
-/// `heap` must point to a live heap managed by this allocator.
-pub(crate) unsafe fn heap_collect(heap: HeapPtr, force: bool) {
-    unsafe {
-        if let Some(theap) = crate::allocator::init::heap_theap(heap) {
-            theap_collect(theap, force);
-        }
-    }
-}
-
-/// Initialize and publish newly allocated thread-heap metadata.
-///
-/// # Safety
-/// `theap` must identify live, aligned, writable storage for one `ThreadHeap`
-/// whose `memid` describes that exact backing. `heap` and `tld` must identify
-/// live initialized owners for the new thread heap. The caller must exclusively
-/// own initialization of `theap` and the relevant heap/TLD list publication;
-/// concurrent lookup, relink, teardown, or use before publication is excluded.
-/// The template, subprocess stats, allocator options, random state, guarded
-/// configuration, and list locks must remain initialized and live. Registered
-/// diagnostic or guarded callbacks and opaque arguments must be valid for any
-/// synchronous invocation, exclude incompatible reentry, and must not unwind.
-#[inline]
-unsafe fn init_theap(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr, memid: MemId) {
-    // SAFETY: the caller exclusively owns this exact writable allocation. Copy
-    // the initialized empty template, then record its backing MemId and initial
-    // owner/refcount fields in the original order.
-    unsafe {
-        memcpy_fast(
-            theap.as_ptr().cast::<u8>(),
-            empty_theap().as_ptr().cast_const().cast::<u8>(),
-            size_of::<ThreadHeap>(),
-        );
-        theap.set_memid(memid);
-        theap.refcount_cell().store(1, Ordering::SeqCst);
-        theap.set_tld(Some(tld));
-        theap.set_heap(Some(heap));
-    }
-
-    // SAFETY: the newly initialized metadata and live TLD are still exclusively
-    // owned. Options are initialized before applying the thread-pool override.
-    unsafe {
-        // SAFETY: `theap` is live, initialized, current-thread local, and still
-        // unpublished; its policy fields are exclusively writable, and option
-        // storage plus any diagnostic callback/argument remain valid and
-        // non-unwinding for this synchronous snapshot.
-        theap_options_init(theap);
-        if tld.is_in_threadpool() {
-            theap.set_page_full_retain(theap.page_full_retain().for_thread_pool());
-        }
-    }
-
-    // SAFETY: the caller owns TLD-list publication, and `theap` has initialized
-    // clear template links. Splitting the former head's RNG under `tld.theaps_lock`
-    // prevents a concurrent `heap_destroy` from freeing that head before the split.
-    let nonce = unsafe { theap.random_ptr() }.addr() as u64;
-    let split_random = unsafe { lists::push_tld_front_and_split_random(tld, theap, nonce) };
-
-    // SAFETY: after TLD publication the caller still excludes concurrent use.
-    // Subprocess/configuration state stay live while random, guarded state, and
-    // stats are initialized in exact order.
-    unsafe {
-        let random_dst = &mut *theap.random_ptr();
-        if let Some(random) = split_random {
-            *random_dst = random;
-        } else if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
-            if !random_dst.init() {
-                crate::allocator::options::warning_message(format_args!(
-                    "unable to use secure randomness\n"
-                ));
+impl HeapPtr {
+    /// # Safety
+    ///
+    /// `self` must point to a live heap managed by this allocator.
+    pub(crate) unsafe fn collect(self, force: bool) {
+        unsafe {
+            if let Some(theap) = self.theap() {
+                theap.collect(force);
             }
-        } else {
-            random_dst.init_weak();
         }
-        // SAFETY: the initialized current-thread heap remains exclusively owned
-        // during publication setup; guarded fields/random state are mutable,
-        // option storage and diagnostics are valid and non-unwinding, and
-        // incompatible reentry is excluded.
-        theap_guarded_init(theap);
-        subproc_stats().theaps.increase(1);
     }
 
-    // SAFETY: initialization and accounting are complete; the caller owns the
-    // live heap list and `theap` has clear heap-list links for final publication.
-    unsafe { lists::push_heap_front(heap, theap) };
+    /// Drain and free every thread heap currently attached to `self`.
+    ///
+    /// # Safety
+    /// `self` must remain live with initialized thread-heap list, lock, statistics,
+    /// and list nodes during an exclusive heap delete/destroy epoch (no new thread
+    /// heap may attach and no competing teardown or list relink may occur).
+    pub(crate) unsafe fn drain_theaps(self) {
+        unsafe {
+            drain_theaps_with_retry(
+                self.thread_heaps_lock(),
+                DetachLockPolicy::HeapLocked,
+                &(*self.stats()).heaps_delete_wait,
+                || self.iter_theaps(),
+                || self.thread_heaps().is_none(),
+            );
+        }
+    }
 }
 
 /// # Safety
@@ -1101,74 +1324,13 @@ pub(crate) unsafe fn create_theap(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHe
     // SAFETY: successful allocation returned live aligned writable backing and
     // matching MemId for initialization and list publication.
     unsafe {
-        init_theap(theap, heap, tld, alloc.memid);
+        theap.init(heap, tld, alloc.memid);
     }
     Some(theap)
 }
 
-/// # Safety
-///
-/// `theap` must identify a valid initialized local thread heap.
-#[inline(never)]
-pub(crate) unsafe fn theap_random_next(theap: ThreadHeapLocal) -> usize {
-    unsafe { (*theap.ptr().random_ptr()).next_nonzero().get() }
-}
-
-/// Add one live reference to refcounted thread-heap metadata.
-///
-/// # Safety
-/// `theap` must remain live through the AcqRel increment, with a stable MemId
-/// and refcount. The caller must already own a live reference or otherwise
-/// exclude the final decrement and backing release until this increment lands.
-#[inline(always)]
-pub(crate) unsafe fn theap_incref(theap: ThreadHeapPtr) {
-    // SAFETY: the caller keeps the MemId and atomic refcount live and excludes
-    // the terminal release while this conditional AcqRel increment executes.
-    unsafe {
-        if theap.memid().is_refcounted() {
-            theap.refcount_cell().fetch_add(1, Ordering::AcqRel);
-        }
-    }
-}
-
-/// Drop one live reference, releasing backing on the final decrement.
-///
-/// # Safety
-/// `theap` must identify live allocator-owned metadata with a stable MemId and
-/// one reference owned by the caller. Its refcount, subprocess stats, backing,
-/// and release callbacks/opaque arguments must remain valid through the AcqRel
-/// decrement and possible terminal free. Concurrent users may act only through
-/// valid references. The caller must not access `theap` after this call because
-/// it may free the backing.
-#[inline(always)]
-pub(crate) unsafe fn theap_decref(theap: ThreadHeapPtr) {
-    // SAFETY: the owned live reference keeps the initialized MemId field
-    // readable and stable through this single raw snapshot.
-    let memid = unsafe { theap.memid() };
-    if !memid.is_refcounted() {
-        return;
-    }
-
-    // SAFETY: the caller owns one live reference, the refcount field remains
-    // live for atomic access, and every concurrent user participates through
-    // the same reference protocol. AcqRel publishes prior reference use to the
-    // thread that observes the terminal transition.
-    let previous = unsafe { theap.refcount_cell().fetch_sub(1, Ordering::AcqRel) };
-    if previous != 1 {
-        return;
-    }
-
-    // SAFETY: `previous == 1` exclusively owns the terminal release. Decrement
-    // subprocess thread-heap stats first, then release the backing once using
-    // the pre-decrement MemId snapshot. Do not access `theap` afterward.
-    unsafe {
-        subproc_stats().theaps.decrease(1);
-        meta_free(theap.as_ptr().cast(), size_of::<ThreadHeap>(), memid);
-    }
-}
-
 /// Which thread-heap list lock the caller already holds when detaching a
-/// [`ThreadHeap`] via [`free_theap`].
+/// [`ThreadHeap`] via [`ThreadHeapPtr::free`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DetachLockPolicy {
     /// Caller holds `heap.theaps_lock`; callee must try-acquire `tld.theaps_lock`.
@@ -1177,61 +1339,17 @@ enum DetachLockPolicy {
     TldLocked,
 }
 
-/// Detach active pages still queued on `theap` during `heap_destroy`
-/// before `theap` is unlinked and freed.
+/// Shared AB-BA try-lock drain retry loop for [`HeapPtr::drain_theaps`] and
+/// [`TldPtr::abandon_and_drain_theaps`].
 ///
-/// Unlike `abandon_local_page`, this runs safely from any thread
-/// holding the exclusive heap-teardown epoch without touching `theap->tld`,
-/// without asserting current-thread identity, without writing a dying `theap`
-/// pointer back into `page->theap`, and without performing OS decommit syscalls
-/// while holding `heap->theaps_lock` and `tld->theaps_lock`. Each detached page
-/// keeps its `thread_free` owner bit claimed (`is_owned == 1`) until the
-/// immediately following `destroy_heap_pages` pass destroys it.
-///
-/// # Safety
-/// Both `heap->theaps_lock` and `tld->theaps_lock` must be held during an
-/// exclusive heap-teardown epoch on `heap`, and `destroy_heap_pages` must
-/// process `heap`'s arena and `os_abandoned_pages` lists immediately afterward.
-unsafe fn theap_detach_pages_for_teardown(theap_ptr: ThreadHeapPtr, heap_ptr: HeapPtr) {
-    let theap = theap_ptr.as_ptr();
-    let empty_page = crate::allocator::init::empty_page_ptr();
-    unsafe {
-        for slot in &mut (*theap).pages_free_direct {
-            *slot = empty_page;
-        }
-        for pq in &mut (*theap).pages {
-            let pages = PageQueuePtr::new_unchecked(pq).iter();
-            pq.first = ptr::null_mut();
-            pq.last = ptr::null_mut();
-            pq.count = 0;
-            for page_ptr in pages {
-                let _ = page_ptr.thread_free_cell().claim_ownership();
-                page_ptr.set_queue_next(None);
-                page_ptr.set_queue_prev(None);
-                page_ptr.set_in_full(false);
-                page_ptr.set_theap(None);
-                (*theap_ptr.stats()).pages_abandoned.increase(1);
-                if !page_ptr.memid().is_arena() {
-                    crate::allocator::heap::os_abandoned::push_front(heap_ptr, page_ptr);
-                }
-            }
-        }
-        theap_ptr.set_page_count(0);
-        theap_ptr.set_retired_bounds(BIN_FULL, 0);
-    }
-}
-
-/// Shared AB-BA try-lock drain retry loop for [`drain_heap_theaps`] and
-/// [`abandon_and_drain_tld_theaps`].
-///
-/// Acquires `lock`, iterates every linked thread heap, and calls `free_theap`
+/// Acquires `lock`, iterates every linked thread heap, and calls `ThreadHeapPtr::free`
 /// under `policy`. If any node contended on the opposite list lock, releases
 /// `lock`, increments `wait_stat`, yields, and retries until the list is empty.
 ///
 /// # Safety
 /// `lock`, `wait_stat`, `iter_nodes`, and `is_empty` must refer to the same
 /// live teardown list (`heap.theaps` for `HeapLocked`, `tld.theaps` for
-/// `TldLocked`), and all safety invariants of [`free_theap`] must hold for
+/// `TldLocked`), and all safety invariants of [`ThreadHeapPtr::free`] must hold for
 /// every node visited.
 unsafe fn drain_theaps_with_retry<I: Iterator<Item = ThreadHeapPtr>>(
     lock: &AllocLock,
@@ -1248,7 +1366,7 @@ unsafe fn drain_theaps_with_retry<I: Iterator<Item = ThreadHeapPtr>>(
                 if policy == DetachLockPolicy::TldLocked {
                     alloc_debug_assert!(unsafe { (*theap.as_ptr()).page_count == 0 });
                 }
-                if !unsafe { free_theap(theap, policy) } {
+                if !unsafe { theap.free(policy) } {
                     all_freed = false;
                 }
             }
@@ -1266,157 +1384,36 @@ unsafe fn drain_theaps_with_retry<I: Iterator<Item = ThreadHeapPtr>>(
     }
 }
 
-/// Drain and free every thread heap currently attached to `heap`.
-///
-/// # Safety
-/// `heap` must remain live with initialized thread-heap list, lock, statistics,
-/// and list nodes during an exclusive heap delete/destroy epoch (no new thread
-/// heap may attach and no competing teardown or list relink may occur).
-pub(crate) unsafe fn drain_heap_theaps(heap: HeapPtr) {
-    unsafe {
-        drain_theaps_with_retry(
-            heap.thread_heaps_lock(),
-            DetachLockPolicy::HeapLocked,
-            &(*heap.as_ptr()).stats.heaps_delete_wait,
-            || lists::iter_heap(heap),
-            || heap.thread_heaps().is_none(),
-        );
-    }
-}
-
-/// Abandon all pages across every thread heap belonging to `tld`, then detach
-/// and free each thread heap with AB-BA contention retry.
-///
-/// # Safety
-/// `tld` must belong to the current thread during exclusive thread teardown,
-/// with its non-null subprocess association and all linked thread heaps live.
-pub(crate) unsafe fn abandon_and_drain_tld_theaps(tld: TldPtr) {
-    // SAFETY: exclusive thread teardown lets this thread abandon all pages of
-    // its linked thread heaps while holding `tld.theaps_lock`; abandonment
-    // preserves `tnext` links.
-    unsafe {
-        let _guard = tld.thread_heaps_lock().lock();
-        for theap in lists::iter_tld(tld) {
-            theap_collect_with_mode(theap, CollectMode::Abandon);
-            alloc_debug_assert!((*theap.as_ptr()).page_count == 0);
-        }
-    }
-
-    unsafe {
-        let subproc = tld.subproc().unwrap_unchecked();
-        drain_theaps_with_retry(
-            tld.thread_heaps_lock(),
-            DetachLockPolicy::TldLocked,
-            &(*subproc.stats()).heaps_delete_wait,
-            || lists::iter_tld(tld),
-            || tld.thread_heaps().is_none(),
-        );
-    }
-}
-
-/// Atomically detach and unlink one initialized thread heap.
-///
-/// # Safety
-/// `theap` must identify live allocator-owned thread-heap metadata. Its heap
-/// field, associated heap and TLD, list links, source/destination stats,
-/// refcount, MemId, and backing must remain live until terminal decref. The
-/// caller must exclude concurrent detach, list relink, stats reset, TLD clear,
-/// teardown, and non-refcounted metadata access. A `true` acquire flag means
-/// this function must acquire/release that list lock; a `false` flag means the
-/// caller already holds it. Existing users may finish only through refcounting.
-/// Release, arena, tracking, and diagnostic callbacks and opaque arguments must
-/// remain valid for synchronous invocation, exclude incompatible reentry, and
-/// must not unwind. After terminal decref no field of `theap` may be accessed.
-#[inline(never)]
-unsafe fn free_theap(theap: ThreadHeapPtr, caller_lock: DetachLockPolicy) -> bool {
-    // SAFETY: the caller keeps metadata live for state classification and owns
-    // the lifecycle epoch against concurrent detach or state mutation.
-    let theap_ptr = unsafe {
-        match theap.state() {
-            ThreadHeapState::Initialized(theap) | ThreadHeapState::Main(theap) => theap,
-            ThreadHeapState::Uninitialized | ThreadHeapState::Deleted => return false,
-        }
-    };
-
-    // Acquire the opposite list lock with try-acquire BEFORE claiming `theap->heap`
-    // so `theaps_done` (`tld -> heap`) and `drain_heap_theaps` (`heap -> tld`)
-    // cannot AB-BA deadlock: on contention, return `false` so the caller's retry
-    // loop releases its lock, yields, and retries. Scope the RAII guards so locks
-    // drop before terminal decref.
-    {
-        let (_heap_lock, tld_locked, _tld_lock) = match caller_lock {
-            DetachLockPolicy::TldLocked => {
-                // SAFETY: caller holds `tld->theaps_lock`, keeping any non-null
-                // owning heap live until unlinking completes.
-                let Some(heap_ptr) = (unsafe { theap_ptr.heap() }) else {
-                    return false;
-                };
-                let Some(guard) = (unsafe { heap_ptr.thread_heaps_lock() }).try_lock() else {
-                    return false;
-                };
-                (Some(guard), None, None)
-            }
-            DetachLockPolicy::HeapLocked => {
-                // SAFETY: caller holds `heap->theaps_lock`, keeping any non-null
-                // TLD live until unlinking completes.
-                let Some(tld_ptr) = (unsafe { theap_ptr.tld() }) else {
-                    return false;
-                };
-                let Some(guard) = (unsafe { tld_ptr.thread_heaps_lock() }).try_lock() else {
-                    return false;
-                };
-                (None, Some(tld_ptr), Some(guard))
-            }
-        };
-
-        // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are held here,
-        // excluding any concurrent `theaps_done` or `drain_heap_theaps`.
-        // During `theaps_done`, `theap_collect_and_abandon` has already drained
-        // `page_count` to 0 on the owning thread. During `heap_destroy`,
-        // detach remaining active pages safely (clearing
-        // `page->theap` and linking non-arena pages onto `os_abandoned_pages`
-        // under pre-claimed `thread_free` ownership) without touching foreign
-        // `tld` state or running OS purges under `theaps_lock`.
-        if let Some(heap_ptr) = unsafe { theap_ptr.heap() }
-            && unsafe { theap_ptr.page_count() > 0 }
-        {
-            unsafe {
-                theap_detach_pages_for_teardown(theap_ptr, heap_ptr);
-            }
-        }
-
-        // SAFETY: the heap pointer field is live atomic storage. The AcqRel
-        // exchange is the unique detach claim; null reports a prior detach.
-        let Some(heap) = (unsafe { theap_ptr.swap_heap(None) }) else {
-            return false;
-        };
-
-        // SAFETY: successful detach exclusively owns this source stats reset, and
-        // the associated heap's atomic destination stats remain live for the merge.
+impl TldPtr {
+    /// Abandon all pages across every thread heap belonging to `self`, then detach
+    /// and free each thread heap with AB-BA contention retry.
+    ///
+    /// # Safety
+    /// `self` must belong to the current thread during exclusive thread teardown,
+    /// with its non-null subprocess association and all linked thread heaps live.
+    pub(crate) unsafe fn abandon_and_drain_theaps(self) {
+        // SAFETY: exclusive thread teardown lets this thread abandon all pages of
+        // its linked thread heaps while holding `self.theaps_lock`; abandonment
+        // preserves `tnext` links.
         unsafe {
-            (*heap.stats()).merge_local(&mut *theap_ptr.stats());
+            let _guard = self.thread_heaps_lock().lock();
+            for theap in self.iter_theaps() {
+                theap.collect_with_mode(CollectMode::Abandon);
+                alloc_debug_assert!((*theap.as_ptr()).page_count == 0);
+            }
         }
 
-        // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are now held.
-        // Snapshot the live TLD before clearing it and unlink from both lists.
         unsafe {
-            let tld = match tld_locked {
-                Some(tld) => tld,
-                None => theap_ptr.tld().unwrap_unchecked(),
-            };
-            lists::remove_from_heap(heap, theap_ptr);
-            lists::remove_from_tld(tld, theap_ptr);
-            theap_ptr.set_tld(None);
+            let subproc = self.subproc().unwrap_unchecked();
+            drain_theaps_with_retry(
+                self.thread_heaps_lock(),
+                DetachLockPolicy::TldLocked,
+                &(*subproc.stats()).heaps_delete_wait,
+                || self.iter_theaps(),
+                || self.thread_heaps().is_none(),
+            );
         }
     }
-
-    // SAFETY: all metadata reads and list mutations are complete. Consume the
-    // final reference under the backing/MemId release contract; do not access
-    // `theap` or `theap_ptr` after this call.
-    unsafe {
-        theap_decref(theap_ptr);
-    }
-    true
 }
 
 #[cfg(test)]
@@ -1547,7 +1544,7 @@ mod tests {
             full_queue.set_count(1);
 
             let mut normal_only = PageTraversalFixture::new(None, false);
-            assert!(theap_visit_pages(theap, false, |t, q, p| {
+            assert!(theap.visit_pages(false, |t, q, p| {
                 record_page_traversal(&mut normal_only, t, q, p)
             }));
             assert_eq!(normal_only.len, 2);
@@ -1558,21 +1555,21 @@ mod tests {
             );
 
             let mut with_full = PageTraversalFixture::new(None, false);
-            assert!(theap_visit_pages(theap, true, |t, q, p| {
+            assert!(theap.visit_pages(true, |t, q, p| {
                 record_page_traversal(&mut with_full, t, q, p)
             }));
             assert_eq!(with_full.len, 3);
             assert_eq!(with_full.seen_pages, [first_raw, second_raw, full_raw]);
 
             let mut stopped = PageTraversalFixture::new(Some(2), false);
-            assert!(!theap_visit_pages(theap, true, |t, q, p| {
+            assert!(!theap.visit_pages(true, |t, q, p| {
                 record_page_traversal(&mut stopped, t, q, p)
             }));
             assert_eq!(stopped.len, 2);
             assert_eq!(&stopped.seen_pages[..2], &[first_raw, second_raw]);
 
             let mut detached = PageTraversalFixture::new(None, true);
-            assert!(theap_visit_pages(theap, true, |t, q, p| {
+            assert!(theap.visit_pages(true, |t, q, p| {
                 record_page_traversal(&mut detached, t, q, p)
             }));
             assert_eq!(detached.seen_pages, [first_raw, second_raw, full_raw]);

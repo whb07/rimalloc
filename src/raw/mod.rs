@@ -76,10 +76,7 @@ mod errno_alloc {
         zero: bool,
     ) -> *mut c_void {
         // SAFETY: forwarded from `AllocResult::theap_alloc`.
-        ErrnoPtr::from_block(unsafe {
-            crate::allocator::alloc::theap_alloc_ex(theap, size, zero, None)
-        })
-        .0
+        ErrnoPtr::from_block(unsafe { theap.alloc_ex(size, zero, None) }).0
     }
 
     impl AllocResult for ErrnoPtr {

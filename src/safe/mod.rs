@@ -50,7 +50,7 @@ unsafe fn finish_slice(
     min_size: usize,
 ) -> NonNull<[u8]> {
     // SAFETY: `block.ptr` is a live allocation just returned by this allocator.
-    let len = unsafe { free::resolve_usable(block) }.max(min_size);
+    let len = unsafe { block.resolve_usable() }.max(min_size);
     NonNull::slice_from_raw_parts(block.ptr, len)
 }
 
@@ -78,10 +78,8 @@ pub(crate) unsafe fn alloc_routed<R: alloc::AllocResult>(
         match (heap, natural) {
             (None, true) => alloc::alloc_with_usable(size, zero),
             (None, false) => R::alloc_aligned(size, align, zero),
-            (Some(h), true) => R::from_block(alloc::heap_alloc_with_usable(h, size, zero)),
-            (Some(h), false) => R::from_block(aligned::heap_alloc_aligned_with_usable(
-                h, size, align, zero,
-            )),
+            (Some(h), true) => R::from_block(h.alloc_with_usable(size, zero)),
+            (Some(h), false) => R::from_block(h.alloc_aligned_with_usable(size, align, zero)),
         }
     }
 }
@@ -149,17 +147,10 @@ pub(crate) unsafe fn realloc_in(
                 zeroed,
                 shrink,
             ),
-            (Some(h), true) => {
-                alloc::heap_realloc_with_usable(h, ptr.cast(), new_size, zeroed, shrink)
+            (Some(h), true) => h.realloc_with_usable(ptr.cast(), new_size, zeroed, shrink),
+            (Some(h), false) => {
+                h.realloc_aligned_with_usable(ptr.cast(), new_size, new_align, zeroed, shrink)
             }
-            (Some(h), false) => aligned::heap_realloc_aligned_with_usable(
-                h,
-                ptr.cast(),
-                new_size,
-                new_align,
-                zeroed,
-                shrink,
-            ),
         }
     }
 }
@@ -671,7 +662,7 @@ impl Heap {
     #[inline]
     pub fn collect(&self, force: bool) {
         // SAFETY: `self.ptr` is a live heap owned by the calling thread.
-        unsafe { thread_heap::heap_collect(self.ptr, force) };
+        unsafe { self.ptr.collect(force) };
     }
 }
 
@@ -764,13 +755,13 @@ impl Config {
     #[inline]
     #[must_use]
     pub fn purge_delay_ms() -> i64 {
-        options::option_get(options::OptionId::PurgeDelay)
+        options::OptionId::PurgeDelay.get()
     }
 
     /// Sets the purge delay in milliseconds (`0` = immediate, `< 0` = disabled).
     #[inline]
     pub fn set_purge_delay_ms(delay_ms: i64) {
-        options::option_set(options::OptionId::PurgeDelay, delay_ms);
+        options::OptionId::PurgeDelay.set(delay_ms);
     }
 
     /// Whether newly reserved memory is eagerly committed.
@@ -791,59 +782,59 @@ impl Config {
     /// Forces eager commit on or off, replacing the platform default.
     #[inline]
     pub fn set_eager_commit(enable: bool) {
-        options::option_set_enabled(options::OptionId::ArenaEagerCommit, enable);
+        options::OptionId::ArenaEagerCommit.set_enabled(enable);
     }
 
     /// Whether explicit huge / large OS pages are permitted.
     #[inline]
     #[must_use]
     pub fn allow_large_os_pages() -> bool {
-        options::option_is_enabled(options::OptionId::AllowLargeOsPages)
+        options::OptionId::AllowLargeOsPages.is_enabled()
     }
 
     /// Enables or disables explicit large OS pages.
     #[inline]
     pub fn set_allow_large_os_pages(enable: bool) {
-        options::option_set_enabled(options::OptionId::AllowLargeOsPages, enable);
+        options::OptionId::AllowLargeOsPages.set_enabled(enable);
     }
 
     /// Whether transparent huge pages (THP) may be requested on supporting OSes.
     #[inline]
     #[must_use]
     pub fn allow_thp() -> bool {
-        options::option_is_enabled(options::OptionId::AllowThp)
+        options::OptionId::AllowThp.is_enabled()
     }
 
     /// Enables or disables transparent huge pages.
     #[inline]
     pub fn set_allow_thp(enable: bool) {
-        options::option_set_enabled(options::OptionId::AllowThp, enable);
+        options::OptionId::AllowThp.set_enabled(enable);
     }
 
     /// Whether allocator errors are printed to diagnostic output.
     #[inline]
     #[must_use]
     pub fn show_errors() -> bool {
-        options::option_is_enabled(options::OptionId::ShowErrors)
+        options::OptionId::ShowErrors.is_enabled()
     }
 
     /// Enables or disables diagnostic error output.
     #[inline]
     pub fn set_show_errors(enable: bool) {
-        options::option_set_enabled(options::OptionId::ShowErrors, enable);
+        options::OptionId::ShowErrors.set_enabled(enable);
     }
 
     /// Whether allocator statistics are printed on process exit.
     #[inline]
     #[must_use]
     pub fn show_stats_on_exit() -> bool {
-        options::option_is_enabled(options::OptionId::ShowStats)
+        options::OptionId::ShowStats.is_enabled()
     }
 
     /// Enables or disables process-exit statistics output.
     #[inline]
     pub fn set_show_stats_on_exit(enable: bool) {
-        options::option_set_enabled(options::OptionId::ShowStats, enable);
+        options::OptionId::ShowStats.set_enabled(enable);
     }
 
     /// Pre-reserves `bytes` of OS arena memory up front.

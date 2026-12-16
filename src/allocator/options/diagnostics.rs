@@ -58,10 +58,10 @@ impl MessageThrottle {
     /// Always show when verbose; otherwise only when `show_errors` is enabled
     /// and `count` has not exceeded `limit`.
     fn should_show(&self) -> bool {
-        if storage::option_is_enabled(OptionId::Verbose) {
+        if OptionId::Verbose.is_enabled() {
             return true;
         }
-        if !storage::option_is_enabled(OptionId::ShowErrors) {
+        if !OptionId::ShowErrors.is_enabled() {
             return false;
         }
         let limit = self.limit.load(Ordering::Acquire);
@@ -195,7 +195,7 @@ fn write_thread_prefixed(prefix: &str, args: fmt::Arguments<'_>) {
 
 #[inline(never)]
 pub(crate) fn verbose_message(args: fmt::Arguments<'_>) {
-    if !storage::option_is_enabled(OptionId::Verbose) {
+    if !OptionId::Verbose.is_enabled() {
         return;
     }
     write_fmt(Some("mimalloc: "), args);
@@ -235,7 +235,7 @@ pub(crate) fn options_print() {
     );
 
     for option in storage::all_options() {
-        let value = storage::option_get(option);
+        let value = option.get();
         let spec = storage::option_spec(option);
         let unit = if spec.uses_kib() { "KiB" } else { "" };
         write_fmt(
@@ -262,7 +262,7 @@ pub(crate) fn options_print() {
         None,
         format_args!("mem tracking: {}\n", crate::internal::TRACK_ENABLED),
     );
-    if storage::option_get(OptionId::GuardedSampleRate) != 0 {
+    if OptionId::GuardedSampleRate.get() != 0 {
         write_fmt(None, format_args!("guarded build: enabled\n"));
     } else {
         write_fmt(None, format_args!("guarded build: disabled\n"));

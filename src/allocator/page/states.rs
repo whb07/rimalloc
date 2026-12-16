@@ -33,6 +33,22 @@ pub(crate) trait PageFreeListOwner {
     unsafe fn publish_recycled_available(&self, available: AvailableFreeList) {
         unsafe { publish_recycled_available(self.page(), available) };
     }
+
+    /// Collect one detached remote free list into `local` for this page.
+    ///
+    /// # Safety
+    /// `detached` must be a uniquely detached chain for `self.page()`.
+    #[inline]
+    unsafe fn collect_remote(
+        &self,
+        detached: crate::allocator::block::DetachedRemoteList,
+        local: LocalFreeList,
+    ) -> Result<(), super::BatchValidationError>
+    where
+        Self: Sized,
+    {
+        unsafe { super::lifecycle::collect_remote_for_page(self, detached, local) }
+    }
 }
 
 #[repr(transparent)]

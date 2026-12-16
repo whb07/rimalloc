@@ -39,7 +39,7 @@ fn generic_allocations_keep_c_maintenance_cadence() {
                     padded,
                     crate::allocator::layout::Zeroed::from_bool(zero),
                 );
-                malloc_generic_request(theap, layout, None)
+                theap.malloc_generic_request(layout, None)
             } else {
                 malloc_generic(Some(theap), size, zero)
             };
@@ -201,9 +201,9 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         normal_queue.set_last(Some(normal));
         normal_queue.set_count(1);
         assert!(page_queue_is_valid(owner, normal_queue));
-        assert_eq!(page_bin(normal), bin_from_block_size(block_size));
-        assert_eq!(theap_page_queue_of(owner.ptr(), normal), normal_queue);
-        assert_eq!(page_queue_of(normal), normal_queue);
+        assert_eq!(normal.bin(), bin_from_block_size(block_size));
+        assert_eq!(owner.ptr().page_queue_of(normal), normal_queue);
+        assert_eq!(normal.queue(), normal_queue);
 
         let huge_queue = owner.ptr().page_queue(Bin::new_unchecked(BIN_HUGE as u16));
         let huge_block_size = crate::allocator::scalar::BlockSize::new_unchecked(
@@ -227,9 +227,9 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         huge_queue.set_last(Some(huge));
         huge_queue.set_count(1);
         assert!(page_queue_is_valid(owner, huge_queue));
-        assert_eq!(page_bin(huge).as_usize(), BIN_HUGE);
-        assert_eq!(theap_page_queue_of(owner.ptr(), huge), huge_queue);
-        assert_eq!(page_queue_of(huge), huge_queue);
+        assert_eq!(huge.bin().as_usize(), BIN_HUGE);
+        assert_eq!(owner.ptr().page_queue_of(huge), huge_queue);
+        assert_eq!(huge.queue(), huge_queue);
 
         let full_queue = owner.ptr().page_queue(Bin::new_unchecked(BIN_FULL as u16));
         let full_raw = full_page.as_mut_ptr();
@@ -250,9 +250,9 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         full_queue.set_last(Some(full));
         full_queue.set_count(1);
         assert!(page_queue_is_valid(owner, full_queue));
-        assert_eq!(page_bin(full).as_usize(), BIN_FULL);
-        assert_eq!(theap_page_queue_of(owner.ptr(), full), full_queue);
-        assert_eq!(page_queue_of(full), full_queue);
+        assert_eq!(full.bin().as_usize(), BIN_FULL);
+        assert_eq!(owner.ptr().page_queue_of(full), full_queue);
+        assert_eq!(full.queue(), full_queue);
     }
 }
 

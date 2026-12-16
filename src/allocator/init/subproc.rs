@@ -4,16 +4,12 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(rimalloc_os_process)]
-use crate::allocator::arena::destroy_all_arenas;
-#[cfg(rimalloc_os_process)]
 use crate::allocator::heap::MainHeap;
 #[cfg(rimalloc_os_process)]
 use crate::allocator::heap::heap_destroy;
 use crate::allocator::heap::{HeapPtr, Subproc, SubprocPtr};
 use crate::allocator::options::options_init;
 use crate::allocator::stats::AtomicStats;
-#[cfg(rimalloc_os_process)]
-use crate::allocator::thread_heap::drain_heap_theaps;
 use crate::internal::atomic::ReentrantOnce;
 
 use super::init_main_heap;
@@ -64,14 +60,14 @@ pub(super) unsafe fn unsafe_destroy_all() {
             break;
         };
         if let Some(main) = unsafe { MainHeap::new(heap_ptr) } {
-            unsafe { drain_heap_theaps(main.ptr()) };
+            unsafe { main.ptr().drain_theaps() };
             break;
         }
         unsafe { heap_destroy(heap) };
     }
 
     unsafe {
-        destroy_all_arenas(subproc);
+        subproc.destroy_all_arenas();
         crate::allocator::page_map::page_map_destroy(subproc);
     }
 }
@@ -112,14 +108,18 @@ pub(crate) fn heap_main_stats() -> &'static AtomicStats {
     unsafe { &*ptr::addr_of!((*heap.as_ptr()).stats) }
 }
 
-#[inline(always)]
-pub(crate) fn is_heap_main(heap: HeapPtr) -> bool {
-    ptr::eq(heap.as_ptr(), super::HEAP_MAIN.as_ptr())
+impl HeapPtr {
+    #[inline(always)]
+    pub(crate) fn is_main(self) -> bool {
+        ptr::eq(self.as_ptr(), super::HEAP_MAIN.as_ptr())
+    }
 }
 
-#[inline(never)]
-pub(crate) unsafe fn is_theap_main(theap: crate::allocator::thread_heap::ThreadHeapPtr) -> bool {
-    unsafe { theap.heap() }.is_some_and(is_heap_main)
+impl crate::allocator::thread_heap::ThreadHeapPtr {
+    #[inline(never)]
+    pub(crate) unsafe fn is_main(self) -> bool {
+        unsafe { self.heap() }.is_some_and(HeapPtr::is_main)
+    }
 }
 
 /// Calls `visit` for each heap of the process, under the heap-list lock, until
@@ -132,7 +132,7 @@ pub(crate) unsafe fn visit_heaps(visit: impl FnMut(HeapPtr) -> bool) -> bool {
     if SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire) {
         return false;
     }
-    // SAFETY: the main subprocess and its heap list are live; `visit` takes
+    // SAFETY: the main subprocess and its heap list are live; `visit_heaps` takes
     // `heaps_lock` and snapshots each `next` pointer before calling `visit`.
-    unsafe { crate::allocator::heap::subproc_heaps::visit(current_ptr(), visit) }
+    unsafe { current_ptr().visit_heaps(visit) }
 }

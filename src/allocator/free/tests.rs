@@ -116,7 +116,7 @@ fn free_validation_covers_interior_pointer_lookup() {
     unsafe {
         let page = fixture.page();
         let user = UserPtr::new_unchecked(fixture.user(0).as_ptr().cast::<u8>().add(1).cast());
-        let lookup = validate_block_from_ptr(page, user);
+        let lookup = page.validate_block(user);
 
         match lookup {
             PointerLookup::Valid { location, .. } => match location {
@@ -143,7 +143,7 @@ fn free_validation_covers_guarded_pointer_lookup() {
         let user =
             UserPtr::new_unchecked(fixture.user(0).as_ptr().add(core::mem::size_of::<Block>()));
 
-        let lookup = validate_block_from_ptr(page, user);
+        let lookup = page.validate_block(user);
         match lookup {
             PointerLookup::Valid { location, .. } => {
                 assert!(location.is_guarded());
@@ -179,10 +179,11 @@ fn validated_free_of_a_guarded_allocation_marks_its_block_guarded() {
         let p = crate::allocator::alloc::malloc(3000);
         assert!(!p.is_null());
 
-        let validated =
-            prepare_validated_free(validate_pointer(p, "free")).expect("live guarded allocation");
+        let validated = validate_pointer(p, "free")
+            .prepare_free()
+            .expect("live guarded allocation");
         assert!(validated.block.is_guarded());
-        free_validated(validated);
+        validated.free();
     })
     .join()
     .unwrap();
@@ -194,9 +195,11 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
 
     let mut local = FreeFixture::new(current_thread_owner(), PageFlags::new(0).unwrap());
     unsafe {
-        let validated =
-            prepare_validated_free(validate_block_from_ptr(local.page(), local.user(0)))
-                .expect("local free validates");
+        let validated = local
+            .page()
+            .validate_block(local.user(0))
+            .prepare_free()
+            .expect("local free validates");
         assert_eq!(validated.block().block().as_ptr(), local.block(0).as_ptr());
         assert!(matches!(
             local
@@ -220,9 +223,11 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     let remote_owner = PageOwnerId::Thread(ThreadId::new(remote_raw).expect("valid remote id"));
     let mut remote = FreeFixture::new(remote_owner, PageFlags::new(0).unwrap());
     unsafe {
-        let validated =
-            prepare_validated_free(validate_block_from_ptr(remote.page(), remote.user(0)))
-                .expect("remote free validates");
+        let validated = remote
+            .page()
+            .validate_block(remote.user(0))
+            .prepare_free()
+            .expect("remote free validates");
         assert_eq!(validated.block().block().as_ptr(), remote.block(0).as_ptr());
         assert!(matches!(
             remote
@@ -240,9 +245,11 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
 
     let mut abandoned = FreeFixture::new(PageOwnerId::Abandoned, PageFlags::new(0).unwrap());
     unsafe {
-        let validated =
-            prepare_validated_free(validate_block_from_ptr(abandoned.page(), abandoned.user(0)))
-                .expect("abandoned free validates");
+        let validated = abandoned
+            .page()
+            .validate_block(abandoned.user(0))
+            .prepare_free()
+            .expect("abandoned free validates");
         assert_eq!(
             validated.block().block().as_ptr(),
             abandoned.block(0).as_ptr()
@@ -310,7 +317,7 @@ fn free_checks_cover_double_free_detection() {
         let page = fixture.page();
         let block = fixture.block(0);
         page.set_free(AvailableFreeList::from_head(block));
-        assert!(scan_lists_for_double_free(page, block));
+        assert!(page.scan_lists_for_double_free(block));
     }
 }
 

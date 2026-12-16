@@ -3,7 +3,7 @@
 use core::num::NonZeroU16;
 
 use crate::allocator::config::SMALL_SIZE_MAX;
-use crate::allocator::options::{OptionId, option_get, option_get_fast};
+use crate::allocator::options::OptionId;
 use crate::allocator::page::SMALL_MAX_OBJ_SIZE;
 use crate::allocator::scalar::{
     BlockSize, PageCapacity, PageFullRetain, PageReclaimLimit, PageReclaimOnFree,
@@ -119,7 +119,7 @@ impl CompatPolicy {
 
     #[inline(always)]
     pub(crate) fn generic_collect_limit() -> GenericMaintenanceInterval {
-        Self::generic_collect_limit_from_raw(option_get(OptionId::GenericCollect))
+        Self::generic_collect_limit_from_raw(OptionId::GenericCollect.get())
     }
 
     pub(super) const fn generic_collect_limit_from_raw(raw: i64) -> GenericMaintenanceInterval {
@@ -128,8 +128,8 @@ impl CompatPolicy {
 
     #[inline]
     pub(crate) fn thread_heap_policy() -> ThreadHeapPolicy {
-        let reclaim_on_free = option_get(OptionId::PageReclaimOnFree);
-        let full_retain = option_get(OptionId::PageFullRetain);
+        let reclaim_on_free = OptionId::PageReclaimOnFree.get();
+        let full_retain = OptionId::PageFullRetain.get();
         Self::thread_heap_policy_from_raw(reclaim_on_free, full_retain, full_retain)
     }
 
@@ -185,7 +185,7 @@ impl CompatPolicy {
 
     #[inline(always)]
     pub(crate) fn page_candidate_limit() -> usize {
-        Self::page_candidate_limit_from_raw(option_get_fast(OptionId::PageMaxCandidates))
+        Self::page_candidate_limit_from_raw(OptionId::PageMaxCandidates.get_fast())
     }
 
     pub(super) const fn page_candidate_limit_from_raw(raw: i64) -> usize {
@@ -205,7 +205,7 @@ impl CompatPolicy {
 
     #[inline(always)]
     pub(crate) fn reclaim_on_free_mode() -> PageReclaimOnFree {
-        PageReclaimOnFree::from_raw(option_get_fast(OptionId::PageReclaimOnFree))
+        PageReclaimOnFree::from_raw(OptionId::PageReclaimOnFree.get_fast())
     }
 
     #[inline(always)]
@@ -216,7 +216,7 @@ impl CompatPolicy {
                 OptionId::PageCrossThreadMaxReclaim
             }
         };
-        PageReclaimLimit::from_raw(option_get_fast(option))
+        PageReclaimLimit::from_raw(option.get_fast())
     }
 
     #[inline(always)]

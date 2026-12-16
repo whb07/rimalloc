@@ -10,10 +10,6 @@ pub(crate) use diagnostics::{
 };
 #[cfg(test)]
 pub(crate) use storage::OptionOverrides;
-pub(crate) use storage::{
-    option_disable, option_enable, option_get, option_get_clamp, option_get_size,
-    option_is_enabled, option_set, option_set_enabled,
-};
 
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,32 +57,29 @@ impl OptionId {
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
-}
 
-#[inline]
-pub(crate) fn option_get_fast(option: OptionId) -> i64 {
-    #[cfg(feature = "bench-diagnostics")]
-    crate::allocator::bench_diagnostics::option_read(option);
-    storage::option_get_fast(option)
+    #[inline]
+    pub(crate) fn get_fast(self) -> i64 {
+        #[cfg(feature = "bench-diagnostics")]
+        crate::allocator::bench_diagnostics::option_read(self);
+        storage::option_get_fast(self)
+    }
 }
 
 #[inline(never)]
 pub(crate) fn options_init() {
     for option in storage::all_options() {
-        let _ = option_get(option);
+        let _ = option.get();
     }
 
-    diagnostics::configure_error_limits(
-        option_get(OptionId::MaxErrors),
-        option_get(OptionId::MaxWarnings),
-    );
+    diagnostics::configure_error_limits(OptionId::MaxErrors.get(), OptionId::MaxWarnings.get());
 
     // Only a guarded build places guard pages, so only it needs small OS pages.
     if crate::internal::GUARDED_MODE
-        && option_get(OptionId::GuardedSampleRate) > 0
-        && option_is_enabled(OptionId::AllowLargeOsPages)
+        && OptionId::GuardedSampleRate.get() > 0
+        && OptionId::AllowLargeOsPages.is_enabled()
     {
-        option_disable(OptionId::AllowLargeOsPages);
+        OptionId::AllowLargeOsPages.disable();
         warning_message(format_args!(
             "option 'allow_large_os_pages' is disabled to allow for guarded objects\n"
         ));
@@ -96,7 +89,7 @@ pub(crate) fn options_init() {
 #[inline(never)]
 pub(crate) fn options_post_init() {
     diagnostics::add_stderr_output();
-    if option_is_enabled(OptionId::Verbose) {
+    if OptionId::Verbose.is_enabled() {
         options_print();
     }
 }

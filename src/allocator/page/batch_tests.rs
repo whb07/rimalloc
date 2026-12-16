@@ -288,12 +288,11 @@ impl SamePageBlocks {
                 // Disable guarded sampling on this fixture's private thread heap so
                 // filling a full 4096-block page never diverts a sampled block onto
                 // a separate guarded page mid-fill.
-                let theap = crate::allocator::init::heap_theap(heap_ptr)
-                    .expect("heap has a thread heap")
-                    .as_ptr();
+                let theap = heap_ptr.theap().expect("heap has a thread heap").as_ptr();
                 (*theap).guarded = crate::allocator::alloc::GuardedSampler::DISABLED;
             }
-            let first = crate::allocator::alloc::heap_alloc_with_usable(heap_ptr, 16, false)
+            let first = heap_ptr
+                .alloc_with_usable(16, false)
                 .expect("first fixture block")
                 .as_c_void()
                 .cast::<Block>();
@@ -315,7 +314,8 @@ impl SamePageBlocks {
                 if fixture.selected_len == capacity {
                     return fixture;
                 }
-                let block = crate::allocator::alloc::heap_alloc_with_usable(heap_ptr, 16, false)
+                let block = heap_ptr
+                    .alloc_with_usable(16, false)
                     .expect("fixture block")
                     .as_c_void()
                     .cast::<Block>();
@@ -607,7 +607,7 @@ fn full_collection_matches_c_local_list_cases() {
         (*empty.page_storage).free_is_zero = true;
         let links = empty.next_snapshot();
         let owner = LocalPage::new_unchecked(empty.page());
-        crate::allocator::page::collect_page_free_lists_local(&owner, false);
+        owner.collect_free_lists(false);
         assert_eq!(empty.head_index(empty.page().free().head()), Some(3));
         assert!(empty.page().local_free().is_empty());
         assert_eq!(empty.page().used().get(), 4);
@@ -627,7 +627,7 @@ fn full_collection_matches_c_local_list_cases() {
         (*transfer.page_storage).free_is_zero = true;
         let links = transfer.next_snapshot();
         let owner = LocalPage::new_unchecked(transfer.page());
-        crate::allocator::page::collect_page_free_lists_local(&owner, false);
+        owner.collect_free_lists(false);
         assert_eq!(transfer.head_index(transfer.page().free().head()), Some(0));
         assert!(transfer.page().local_free().is_empty());
         assert_eq!(transfer.next_snapshot(), links);
@@ -651,7 +651,7 @@ fn full_collection_matches_c_local_list_cases() {
                 .set_free(AvailableFreeList::from_head(fixture.block(3)));
             (*fixture.page_storage).free_is_zero = true;
             let owner = LocalPage::new_unchecked(fixture.page());
-            crate::allocator::page::collect_page_free_lists_local(&owner, force);
+            owner.collect_free_lists(force);
             if force {
                 assert!(fixture.page().local_free().is_empty());
                 assert_eq!(
@@ -704,10 +704,10 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
 
             if abandoned {
                 let owner = OwnedAbandonedPage::new_unchecked(fixture.page());
-                crate::allocator::page::collect_page_free_lists_abandoned(&owner, false);
+                owner.collect_free_lists(false);
             } else {
                 let owner = LocalPage::new_unchecked(fixture.page());
-                crate::allocator::page::collect_page_free_lists_local(&owner, false);
+                owner.collect_free_lists(false);
             }
 
             assert_eq!(
@@ -741,7 +741,7 @@ fn empty_available_transfer_preserves_secure_encoded_links() {
         (*fixture.page_storage).free_is_zero = true;
         let encoded_links = fixture.next_snapshot();
         let owner = LocalPage::new_unchecked(fixture.page());
-        crate::allocator::page::collect_page_free_lists_local(&owner, false);
+        owner.collect_free_lists(false);
         assert_eq!(fixture.next_snapshot(), encoded_links);
         assert_eq!(
             fixture.order_from(fixture.page().free().head()),

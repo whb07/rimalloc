@@ -5,11 +5,11 @@ use core::num::NonZeroU32;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::allocator::arena::arenas_free_slices;
 use crate::allocator::arena::{ARENA_SLICE_ALIGN, ARENA_SLICE_SIZE, META_PAGE_SIZE};
-use crate::allocator::arena::{arenas_alloc_aligned, arenas_free_slices};
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::{BlockIndex, MemId};
-use crate::allocator::options::{OptionId, option_is_enabled};
+use crate::allocator::options::OptionId;
 use crate::allocator::os::{
     OsAllocation, os_secure_guard_page_size, os_set_secure_guard_at, os_set_secure_guard_before,
     os_zalloc,
@@ -30,44 +30,123 @@ pub(crate) struct MetaPage {
 
 static META_PAGES: AtomicPtr<MetaPage> = AtomicPtr::new(ptr::null_mut());
 
-#[inline]
-fn meta_page_list_head() -> Option<NonNull<MetaPage>> {
-    NonNull::new(META_PAGES.load(Ordering::Acquire))
-}
+impl MetaPage {
+    #[inline]
+    fn list_head() -> Option<NonNull<Self>> {
+        NonNull::new(META_PAGES.load(Ordering::Acquire))
+    }
 
-#[inline]
-fn meta_page_list_changed_since(head: Option<NonNull<MetaPage>>) -> bool {
-    meta_page_list_head() != head
-}
+    #[inline]
+    fn list_changed_since(head: Option<NonNull<Self>>) -> bool {
+        Self::list_head() != head
+    }
 
-/// # Safety
-///
-/// `mpage` must point to a live meta page from the published stack.
-#[inline]
-unsafe fn meta_page_next(mpage: NonNull<MetaPage>) -> Option<NonNull<MetaPage>> {
-    unsafe { (*mpage.as_ptr()).next }
-}
+    /// # Safety
+    ///
+    /// `mpage` must point to a live meta page from the published stack.
+    #[inline]
+    unsafe fn next(mpage: NonNull<Self>) -> Option<NonNull<Self>> {
+        unsafe { (*mpage.as_ptr()).next }
+    }
 
-/// # Safety
-///
-/// `mpage` must be a fully initialized meta page that has not yet been
-/// published on the global meta-page stack.
-#[inline]
-unsafe fn meta_page_publish(mpage: NonNull<MetaPage>) -> NonNull<MetaPage> {
-    unsafe {
-        let mut old = meta_page_list_head();
-        loop {
-            (*mpage.as_ptr()).next = old;
-            let old_raw = old.map_or(ptr::null_mut(), NonNull::as_ptr);
-            match META_PAGES.compare_exchange_weak(
-                old_raw,
-                mpage.as_ptr(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return mpage,
-                Err(actual) => old = NonNull::new(actual),
+    /// # Safety
+    ///
+    /// `mpage` must be a fully initialized meta page that has not yet been
+    /// published on the global meta-page stack.
+    #[inline]
+    unsafe fn publish(mpage: NonNull<Self>) -> NonNull<Self> {
+        unsafe {
+            let mut old = Self::list_head();
+            loop {
+                (*mpage.as_ptr()).next = old;
+                let old_raw = old.map_or(ptr::null_mut(), NonNull::as_ptr);
+                match META_PAGES.compare_exchange_weak(
+                    old_raw,
+                    mpage.as_ptr(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return mpage,
+                    Err(actual) => old = NonNull::new(actual),
+                }
             }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `p` must point inside a meta allocation managed by the arena-meta allocator.
+    #[inline]
+    unsafe fn of_ptr(p: *mut u8) -> *mut Self {
+        unsafe {
+            ptr_align_down(p, ARENA_SLICE_ALIGN)
+                .add(os_secure_guard_page_size())
+                .cast::<Self>()
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `mpage` must point to a live meta page, and `block_index` must be within the
+    /// page's meta block range.
+    #[inline]
+    unsafe fn block_start(mpage: NonNull<Self>, block_index: BlockIndex) -> NonNull<u8> {
+        let block_idx = block_index.0 as usize;
+        let guard_size = os_secure_guard_page_size();
+        alloc_debug_assert!(ptr_is_aligned(
+            unsafe { mpage.as_ptr().cast::<u8>().sub(guard_size) },
+            ARENA_SLICE_ALIGN
+        ));
+        alloc_debug_assert!(block_idx < META_BLOCKS_PER_PAGE);
+        let p = unsafe {
+            mpage
+                .as_ptr()
+                .cast::<u8>()
+                .sub(guard_size)
+                .add(block_idx * META_BLOCK_SIZE)
+        };
+        alloc_debug_assert!(mpage.as_ptr() == unsafe { Self::of_ptr(p) });
+        // SAFETY: `p` lies inside the live slice allocation containing `mpage`.
+        unsafe { NonNull::new_unchecked(p) }
+    }
+
+    unsafe fn alloc() -> Option<NonNull<Self>> {
+        unsafe {
+            let alloc = heap_main().alloc_aligned_from_arenas(
+                META_PAGE_SIZE,
+                ARENA_SLICE_ALIGN,
+                true,
+                !SECURE_MODE,
+            )?;
+            let base = alloc.as_ptr();
+            let memid = alloc.memid;
+            alloc_debug_assert!(ptr_is_aligned(base, ARENA_SLICE_ALIGN));
+            if !memid.initially_zero() {
+                crate::pal::memset_fast(base, 0, ARENA_SLICE_SIZE);
+            }
+
+            if SECURE_MODE {
+                os_set_secure_guard_at(base, memid);
+                os_set_secure_guard_before(base.add(META_PAGE_SIZE), memid);
+            }
+
+            let mpage =
+                NonNull::new_unchecked(base.add(os_secure_guard_page_size()).cast::<Self>());
+            BinnedBitmap::init_in_place(
+                ptr::addr_of_mut!((*mpage.as_ptr()).blocks_free),
+                META_BLOCKS_PER_PAGE,
+            );
+            let mpage_size =
+                offset_of!(Self, blocks_free) + BinnedBitmap::layout(META_BLOCKS_PER_PAGE).bytes;
+            let info_blocks = mpage_size.div_ceil(META_BLOCK_SIZE);
+            let guard_blocks = os_secure_guard_page_size().div_ceil(META_BLOCK_SIZE);
+            alloc_debug_assert!(info_blocks + 2 * guard_blocks < META_BLOCKS_PER_PAGE);
+            BinnedBitmap::from_raw(ptr::addr_of!((*mpage.as_ptr()).blocks_free)).init_set_range(
+                info_blocks + guard_blocks,
+                META_BLOCKS_PER_PAGE - info_blocks - 2 * guard_blocks,
+            );
+
+            Some(Self::publish(mpage))
         }
     }
 }
@@ -82,84 +161,6 @@ fn meta_block_index(raw: usize) -> BlockIndex {
 fn meta_block_count(block_count: usize) -> NonZeroU32 {
     alloc_debug_assert!(block_count > 0 && block_count <= u32::MAX as usize);
     unsafe { NonZeroU32::new_unchecked(block_count as u32) }
-}
-
-/// # Safety
-///
-/// `p` must point inside a meta allocation managed by the arena-meta allocator.
-#[inline]
-unsafe fn meta_page_of_ptr(p: *mut u8) -> *mut MetaPage {
-    unsafe {
-        ptr_align_down(p, ARENA_SLICE_ALIGN)
-            .add(os_secure_guard_page_size())
-            .cast::<MetaPage>()
-    }
-}
-
-/// # Safety
-///
-/// `mpage` must point to a live meta page, and `block_index` must be within the
-/// page's meta block range.
-#[inline]
-unsafe fn meta_block_start(mpage: NonNull<MetaPage>, block_index: BlockIndex) -> NonNull<u8> {
-    let block_idx = block_index.0 as usize;
-    let guard_size = os_secure_guard_page_size();
-    alloc_debug_assert!(ptr_is_aligned(
-        unsafe { mpage.as_ptr().cast::<u8>().sub(guard_size) },
-        ARENA_SLICE_ALIGN
-    ));
-    alloc_debug_assert!(block_idx < META_BLOCKS_PER_PAGE);
-    let p = unsafe {
-        mpage
-            .as_ptr()
-            .cast::<u8>()
-            .sub(guard_size)
-            .add(block_idx * META_BLOCK_SIZE)
-    };
-    alloc_debug_assert!(mpage.as_ptr() == unsafe { meta_page_of_ptr(p) });
-    // SAFETY: `p` lies inside the live slice allocation containing `mpage`.
-    unsafe { NonNull::new_unchecked(p) }
-}
-
-unsafe fn alloc_meta_page() -> Option<NonNull<MetaPage>> {
-    unsafe {
-        let alloc = arenas_alloc_aligned(
-            heap_main(),
-            META_PAGE_SIZE,
-            ARENA_SLICE_ALIGN,
-            true,
-            !SECURE_MODE,
-        )?;
-        let base = alloc.as_ptr();
-        let memid = alloc.memid;
-        alloc_debug_assert!(ptr_is_aligned(base, ARENA_SLICE_ALIGN));
-        if !memid.initially_zero() {
-            crate::pal::memset_fast(base, 0, ARENA_SLICE_SIZE);
-        }
-
-        if SECURE_MODE {
-            os_set_secure_guard_at(base, memid);
-            os_set_secure_guard_before(base.add(META_PAGE_SIZE), memid);
-        }
-
-        let mpage =
-            NonNull::new_unchecked(base.add(os_secure_guard_page_size()).cast::<MetaPage>());
-        BinnedBitmap::init_in_place(
-            ptr::addr_of_mut!((*mpage.as_ptr()).blocks_free),
-            META_BLOCKS_PER_PAGE,
-        );
-        let mpage_size =
-            offset_of!(MetaPage, blocks_free) + BinnedBitmap::layout(META_BLOCKS_PER_PAGE).bytes;
-        let info_blocks = mpage_size.div_ceil(META_BLOCK_SIZE);
-        let guard_blocks = os_secure_guard_page_size().div_ceil(META_BLOCK_SIZE);
-        alloc_debug_assert!(info_blocks + 2 * guard_blocks < META_BLOCKS_PER_PAGE);
-        BinnedBitmap::from_raw(ptr::addr_of!((*mpage.as_ptr()).blocks_free)).init_set_range(
-            info_blocks + guard_blocks,
-            META_BLOCKS_PER_PAGE - info_blocks - 2 * guard_blocks,
-        );
-
-        Some(meta_page_publish(mpage))
-    }
 }
 
 /// # Safety
@@ -181,32 +182,32 @@ pub(crate) unsafe fn meta_zalloc(size: usize) -> Option<OsAllocation> {
                 .try_find_and_clear(0, block_count)?;
             let block_index = meta_block_index(block_idx);
             Some(OsAllocation {
-                ptr: meta_block_start(mpage, block_index),
+                ptr: MetaPage::block_start(mpage, block_index),
                 memid: MemId::meta(mpage, block_index, meta_block_count),
             })
         };
 
         loop {
-            let mpage0 = meta_page_list_head();
+            let mpage0 = MetaPage::list_head();
             let mut mpage = mpage0;
             while let Some(cur) = mpage {
                 if let Some(alloc) = try_alloc_from_meta_page(cur) {
                     return Some(alloc);
                 }
-                mpage = meta_page_next(cur);
+                mpage = MetaPage::next(cur);
             }
 
-            if meta_page_list_changed_since(mpage0) {
+            if MetaPage::list_changed_since(mpage0) {
                 continue;
             }
 
-            if let Some(fresh) = alloc_meta_page()
+            if let Some(fresh) = MetaPage::alloc()
                 && let Some(alloc) = try_alloc_from_meta_page(fresh)
             {
                 return Some(alloc);
             }
 
-            if option_is_enabled(OptionId::DisallowOsAlloc) {
+            if OptionId::DisallowOsAlloc.is_enabled() {
                 return None;
             }
             return os_zalloc(size);
@@ -233,13 +234,13 @@ pub(crate) unsafe fn meta_free(p: *mut u8, size: usize, memid: MemId) {
             let block_count = block_count.get() as usize;
             let block_idx = block_index.0 as usize;
             alloc_debug_assert!(size.div_ceil(META_BLOCK_SIZE) == block_count);
-            alloc_debug_assert!(meta_page_of_ptr(p) == meta_page.as_ptr());
+            alloc_debug_assert!(MetaPage::of_ptr(p) == meta_page.as_ptr());
             alloc_debug_assert!(block_idx + block_count <= META_BLOCKS_PER_PAGE);
             let blocks_free =
                 BinnedBitmap::from_raw(ptr::addr_of!((*meta_page.as_ptr()).blocks_free));
             alloc_debug_assert!(blocks_free.all_clear(block_idx, block_count));
             crate::pal::memset_fast(
-                meta_block_start(meta_page, block_index).as_ptr(),
+                MetaPage::block_start(meta_page, block_index).as_ptr(),
                 0,
                 block_count * META_BLOCK_SIZE,
             );

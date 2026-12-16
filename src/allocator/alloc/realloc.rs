@@ -5,9 +5,9 @@ use core::mem::size_of;
 
 use crate::allocator::block::Block;
 use crate::allocator::config::PADDING_ENABLED;
-use crate::allocator::free::{free, usable_size_typed};
+use crate::allocator::free::free;
 use crate::allocator::heap::HeapPtr;
-use crate::allocator::init::{default_theap, heap_theap};
+use crate::allocator::init::default_theap;
 use crate::allocator::layout::{
     AllocatedBlock, LayoutRequest, OldAllocation, ReallocOutcome, ShrinkPolicy, Zeroed,
 };
@@ -20,60 +20,62 @@ use crate::pal::memcpy_fast;
 
 #[cfg(rimalloc_export_msvc_aliases)]
 use super::calloc_layout_or_report;
-use super::{block_needs_debug_fill, malloc_layout_or_report, theap_alloc_request};
+use super::malloc_layout_or_report;
 
-/// Zeroes the part of a block that a zeroed reallocation moves into but does
-/// not copy over: everything from `preserved` on.
-///
-/// The block is requested without zeroing for this. Memory that is still zero
-/// from the OS is then left untouched, and a reused block has only its tail
-/// zeroed instead of all of it before the copy overwrites the rest.
-///
-/// # Safety
-/// `block` must be the block this thread has just allocated for the
-/// reallocation, without zeroing, and nothing may have been freed to its page
-/// since.
-unsafe fn zero_grown_tail(block: AllocatedBlock, preserved: usize) {
-    let (usable, page_ptr) = if !PADDING_ENABLED && !GUARDED_MODE && block.usable != 0 {
-        if preserved >= block.usable {
-            return;
-        }
-        // SAFETY: `block` is a live allocation of this allocator.
-        let page_ptr = unsafe { lookup_page(block.as_ptr()).unwrap_unchecked() };
-        (block.usable, page_ptr)
-    } else {
-        // SAFETY: `block` is a live allocation of this allocator.
-        let Some(page_ptr) = (unsafe { lookup_page(block.as_ptr()) }) else {
-            alloc_debug_assert!(false);
-            return;
+impl AllocatedBlock {
+    /// Zeroes the part of a block that a zeroed reallocation moves into but does
+    /// not copy over: everything from `preserved` on.
+    ///
+    /// The block is requested without zeroing for this. Memory that is still zero
+    /// from the OS is then left untouched, and a reused block has only its tail
+    /// zeroed instead of all of it before the copy overwrites the rest.
+    ///
+    /// # Safety
+    /// `self` must be the block this thread has just allocated for the
+    /// reallocation, without zeroing, and nothing may have been freed to its page
+    /// since.
+    unsafe fn zero_grown_tail(self, preserved: usize) {
+        let (usable, page_ptr) = if !PADDING_ENABLED && !GUARDED_MODE && self.usable != 0 {
+            if preserved >= self.usable {
+                return;
+            }
+            // SAFETY: `self` is a live allocation of this allocator.
+            let page_ptr = unsafe { lookup_page(self.as_ptr()).unwrap_unchecked() };
+            (self.usable, page_ptr)
+        } else {
+            // SAFETY: `self` is a live allocation of this allocator.
+            let Some(page_ptr) = (unsafe { lookup_page(self.as_ptr()) }) else {
+                alloc_debug_assert!(false);
+                return;
+            };
+            let user = unsafe { crate::allocator::ptr::UserPtr::new_unchecked(self.as_ptr()) };
+            let usable = unsafe { page_ptr.usable_size_typed(user) }.get();
+            if preserved >= usable {
+                return;
+            }
+            (usable, page_ptr)
         };
-        let user = unsafe { crate::allocator::ptr::UserPtr::new_unchecked(block.as_ptr()) };
-        let usable = unsafe { usable_size_typed(user, page_ptr) }.get();
-        if preserved >= usable {
-            return;
+        // A page whose free blocks are all zero hands out zero memory, except
+        // for the word that linked the block in the free list — and guarded
+        // blocks when padding fills write `0xDE` into slack overlapping the user
+        // buffer before `GuardedBlock::guard_ptr` places `p`.
+        let rest = if unsafe {
+            page_ptr.free_is_zero()
+                && !page_ptr.needs_debug_fill()
+                && !(crate::allocator::config::PADDING_CHECK
+                    && GUARDED_MODE
+                    && page_ptr.has_interior_pointers())
+        } {
+            size_of::<Block>().min(usable).saturating_sub(preserved)
+        } else {
+            usable - preserved
+        };
+        // SAFETY: `preserved..usable` lies inside the new block.
+        unsafe {
+            let tail = self.as_ptr().add(preserved);
+            crate::pal::memset_fast(tail, 0, rest);
+            track_mem_defined(tail, usable - preserved);
         }
-        (usable, page_ptr)
-    };
-    // A page whose free blocks are all zero hands out zero memory, except
-    // for the word that linked the block in the free list — and guarded
-    // blocks when padding fills write `0xDE` into slack overlapping the user
-    // buffer before `guard_block_ptr` places `p`.
-    let rest = if unsafe {
-        (*page_ptr.as_ptr()).free_is_zero
-            && !block_needs_debug_fill(page_ptr)
-            && !(crate::allocator::config::PADDING_CHECK
-                && GUARDED_MODE
-                && page_ptr.has_interior_pointers())
-    } {
-        size_of::<Block>().min(usable).saturating_sub(preserved)
-    } else {
-        usable - preserved
-    };
-    // SAFETY: `preserved..usable` lies inside the new block.
-    unsafe {
-        let tail = block.as_ptr().add(preserved);
-        crate::pal::memset_fast(tail, 0, rest);
-        track_mem_defined(tail, usable - preserved);
     }
 }
 
@@ -95,7 +97,7 @@ pub(crate) unsafe fn try_expand_in_place(p: *mut c_void, newsize: usize) -> *mut
     let user = unsafe { crate::allocator::ptr::UserPtr::new_unchecked(p.cast::<u8>()) };
     // SAFETY: `page` was derived from this live allocation, and the caller
     // keeps their matching allocation metadata stable for the operation.
-    let size = unsafe { usable_size_typed(user, page) };
+    let size = unsafe { page.usable_size_typed(user) };
     if newsize > size.get() {
         return core::ptr::null_mut();
     }
@@ -126,7 +128,7 @@ pub(crate) unsafe fn finish_realloc_move(
     let copysize = old.map_or(0, |old| old.usable().get().min(newsize));
     if layout.zeroed() == Zeroed::Yes {
         // SAFETY: `block` was just allocated unzeroed and its page is untouched since.
-        unsafe { zero_grown_tail(block, copysize) };
+        unsafe { block.zero_grown_tail(copysize) };
     } else if newsize == 0 {
         // SAFETY: `block` is the newly allocated writable block.
         unsafe { *block.as_ptr() = 0 };
@@ -148,50 +150,52 @@ pub(crate) unsafe fn finish_realloc_move(
     Some(ReallocOutcome::Moved { block, old_usable })
 }
 
-/// # Safety
-/// `theap` must identify a live current-thread heap whose local allocation state
-/// is exclusively mutable for this call; protocol atomic remote-free publication
-/// is permitted. If `old` is present, it must identify a live allocator
-/// allocation whose page-map registration, page and block metadata, and backing
-/// remain initialized and stable with no concurrent free, realloc, or teardown
-/// until this call returns or frees it. The Copy witness does not extend those
-/// lifetimes. Any synchronous allocation, deferred-free, collection, arena,
-/// guarded-allocation, tracking, or diagnostic callbacks and their opaque
-/// arguments must remain valid, must not incompatibly reenter local heap state,
-/// and must not unwind.
-///
-/// On allocation failure, an existing old allocation remains live. On in-place
-/// success it remains the returned allocation. On moved success this call copies
-/// the preserved prefix and frees the old allocation before returning the new one.
-#[inline(always)]
-unsafe fn theap_realloc_validated(
-    theap: ThreadHeapLocal,
-    old: Option<OldAllocation>,
-    layout: LayoutRequest,
-    shrink: ShrinkPolicy,
-) -> Option<ReallocOutcome> {
-    let newsize = layout.requested().get();
+impl ThreadHeapLocal {
+    /// # Safety
+    /// `self` must identify a live current-thread heap whose local allocation state
+    /// is exclusively mutable for this call; protocol atomic remote-free publication
+    /// is permitted. If `old` is present, it must identify a live allocator
+    /// allocation whose page-map registration, page and block metadata, and backing
+    /// remain initialized and stable with no concurrent free, realloc, or teardown
+    /// until this call returns or frees it. The Copy witness does not extend those
+    /// lifetimes. Any synchronous allocation, deferred-free, collection, arena,
+    /// guarded-allocation, tracking, or diagnostic callbacks and their opaque
+    /// arguments must remain valid, must not incompatibly reenter local heap state,
+    /// and must not unwind.
+    ///
+    /// On allocation failure, an existing old allocation remains live. On in-place
+    /// success it remains the returned allocation. On moved success this call copies
+    /// the preserved prefix and frees the old allocation before returning the new one.
+    #[inline(always)]
+    unsafe fn realloc_validated(
+        self,
+        old: Option<OldAllocation>,
+        layout: LayoutRequest,
+        shrink: ShrinkPolicy,
+    ) -> Option<ReallocOutcome> {
+        let newsize = layout.requested().get();
 
-    if let Some(old) = old {
-        let size = old.usable().get();
-        if newsize <= size
-            && (shrink == ShrinkPolicy::KeepInPlace || newsize >= (size / 2))
-            && newsize > 0
-            // SAFETY: numeric checks above short-circuit before the old-page
-            // and current-heap metadata reads; the caller keeps both stable.
-            && unsafe { Some(old.page().heap()) == theap.ptr().heap() }
-        {
-            let block = AllocatedBlock::new(old.ptr().as_non_null(), size);
-            return Some(ReallocOutcome::InPlace { block });
+        if let Some(old) = old {
+            let size = old.usable().get();
+            if newsize <= size
+                && (shrink == ShrinkPolicy::KeepInPlace || newsize >= (size / 2))
+                && newsize > 0
+                // SAFETY: numeric checks above short-circuit before the old-page
+                // and current-heap metadata reads; the caller keeps both stable.
+                && unsafe { Some(old.page().heap()) == self.ptr().heap() }
+            {
+                let block = AllocatedBlock::new(old.ptr().as_non_null(), size);
+                return Some(ReallocOutcome::InPlace { block });
+            }
         }
-    }
 
-    // SAFETY: the caller keeps the current-thread heap's local allocation state
-    // exclusive and `layout` is validated.
-    unsafe {
-        finish_realloc_move(old, layout, |dest_layout| {
-            theap_alloc_request(theap, dest_layout, None)
-        })
+        // SAFETY: the caller keeps the current-thread heap's local allocation state
+        // exclusive and `layout` is validated.
+        unsafe {
+            finish_realloc_move(old, layout, |dest_layout| {
+                self.alloc_request(dest_layout, None)
+            })
+        }
     }
 }
 
@@ -232,40 +236,43 @@ pub(crate) unsafe fn resolve_realloc_target(p: *mut c_void) -> ReallocTarget {
     // supplies the block location derived by the validation boundary. The
     // caller keeps that geometry live and stable through the returned witness.
     unsafe {
-        let usable = crate::allocator::free::usable_size_from_validated_location(page, location);
+        let usable = page.usable_size_at(location);
         ReallocTarget::Existing(
             crate::allocator::layout::OldAllocation::from_validated_parts(user, usable, page),
         )
     }
 }
 
-/// # Safety
-/// `theap` may be null only where the supported lazy/default heap protocol accepts it; otherwise
-/// it must resolve to a live initialized heap owned by the current thread, with exclusive local
-/// allocation mutation and no concurrent teardown or non-protocol mutation. Protocol atomic
-/// remote-free publication is permitted. `p` must be null or identify a live allocator allocation
-/// whose page and block metadata remain stable, without concurrent free or realloc, until this
-/// operation returns or consumes it. The temporary `OldAllocation` witness does not extend those
-/// lifetimes. `layout.zeroed()` specifies whether newly added bytes must be zeroed.
-///
-/// Invalid pointer validation returns null without freeing `p`. Heap-localization or core
-/// allocation failure after valid pointer classification leaves the old allocation live. A null
-/// `p` requests a new allocation. An in-place success returns the still-live old allocation; a
-/// moved success copies the preserved prefix, frees the old allocation, and returns the new one.
-#[inline(always)]
-pub(crate) unsafe fn theap_realloc_layout(
-    theap: ThreadHeapPtr,
-    p: *mut c_void,
-    layout: LayoutRequest,
-    shrink: ShrinkPolicy,
-) -> Option<ReallocOutcome> {
-    let old = match unsafe { resolve_realloc_target(p) } {
-        ReallocTarget::Fresh => None,
-        ReallocTarget::Existing(old) => Some(old),
-        ReallocTarget::Invalid => return None,
-    };
-    let theap = unsafe { resolve_theap_or_default(Some(theap)) }?;
-    unsafe { theap_realloc_validated(ThreadHeapLocal::new_unchecked(theap), old, layout, shrink) }
+impl ThreadHeapPtr {
+    /// # Safety
+    /// `self` must resolve to a live initialized heap owned by the current thread
+    /// (or the empty sentinel accepted by the lazy/default heap protocol), with
+    /// exclusive local allocation mutation and no concurrent teardown or non-protocol
+    /// mutation. Protocol atomic remote-free publication is permitted. `p` must be null
+    /// or identify a live allocator allocation whose page and block metadata remain
+    /// stable, without concurrent free or realloc, until this operation returns or
+    /// consumes it. The temporary `OldAllocation` witness does not extend those
+    /// lifetimes. `layout.zeroed()` specifies whether newly added bytes must be zeroed.
+    ///
+    /// Invalid pointer validation returns null without freeing `p`. Heap-localization or core
+    /// allocation failure after valid pointer classification leaves the old allocation live. A null
+    /// `p` requests a new allocation. An in-place success returns the still-live old allocation; a
+    /// moved success copies the preserved prefix, frees the old allocation, and returns the new one.
+    #[inline(always)]
+    pub(crate) unsafe fn realloc_layout(
+        self,
+        p: *mut c_void,
+        layout: LayoutRequest,
+        shrink: ShrinkPolicy,
+    ) -> Option<ReallocOutcome> {
+        let old = match unsafe { resolve_realloc_target(p) } {
+            ReallocTarget::Fresh => None,
+            ReallocTarget::Existing(old) => Some(old),
+            ReallocTarget::Invalid => return None,
+        };
+        let theap = unsafe { resolve_theap_or_default(Some(self)) }?;
+        unsafe { ThreadHeapLocal::new_unchecked(theap).realloc_validated(old, layout, shrink) }
+    }
 }
 
 /// The interposed `realloc` and the raw benchmark facade's. The Rust API and the C library
@@ -292,7 +299,7 @@ pub(crate) unsafe fn recalloc(p: *mut c_void, count: usize, size: usize) -> *mut
     let Some(layout) = calloc_layout_or_report(count, size) else {
         return core::ptr::null_mut();
     };
-    unsafe { theap_realloc_layout(default_theap(), p, layout, ShrinkPolicy::MayShrink) }
+    unsafe { default_theap().realloc_layout(p, layout, ShrinkPolicy::MayShrink) }
         .map_or(core::ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
@@ -308,25 +315,27 @@ pub(crate) unsafe fn realloc_with_usable(
     shrink: ShrinkPolicy,
 ) -> Option<ReallocOutcome> {
     let layout = malloc_layout_or_report(newsize, zeroed == Zeroed::Yes)?;
-    unsafe { theap_realloc_layout(default_theap(), p, layout, shrink) }
+    unsafe { default_theap().realloc_layout(p, layout, shrink) }
 }
 
-/// Internal isolated-heap reallocation returning pre/post usable block sizes.
-///
-/// # Safety
-/// `heap` must be a live heap owned by the calling thread, and `p` must be null
-/// or a live allocation belonging to `heap`.
-#[inline]
-pub(crate) unsafe fn heap_realloc_with_usable(
-    heap: HeapPtr,
-    p: *mut c_void,
-    newsize: usize,
-    zeroed: Zeroed,
-    shrink: ShrinkPolicy,
-) -> Option<ReallocOutcome> {
-    let layout = malloc_layout_or_report(newsize, zeroed == Zeroed::Yes)?;
-    let theap = unsafe { heap_theap(heap) }?;
-    unsafe { theap_realloc_layout(theap, p, layout, shrink) }
+impl HeapPtr {
+    /// Internal isolated-heap reallocation returning pre/post usable block sizes.
+    ///
+    /// # Safety
+    /// `self` must be a live heap owned by the calling thread, and `p` must be null
+    /// or a live allocation belonging to `self`.
+    #[inline]
+    pub(crate) unsafe fn realloc_with_usable(
+        self,
+        p: *mut c_void,
+        newsize: usize,
+        zeroed: Zeroed,
+        shrink: ShrinkPolicy,
+    ) -> Option<ReallocOutcome> {
+        let layout = malloc_layout_or_report(newsize, zeroed == Zeroed::Yes)?;
+        let theap = unsafe { self.theap() }?;
+        unsafe { theap.realloc_layout(p, layout, shrink) }
+    }
 }
 
 // Runs on every platform, unlike the Unix child-process tests in `alloc/tests.rs`:

@@ -41,7 +41,7 @@ fn report_local_list_corruption(error: BatchValidationError) -> BatchValidationE
 /// # Safety
 /// `detached` must be a uniquely detached chain for `page`.
 #[inline]
-pub(crate) unsafe fn collect_remote_for_page<O: crate::allocator::page::PageFreeListOwner>(
+pub(super) unsafe fn collect_remote_for_page<O: PageFreeListOwner>(
     page: &O,
     detached: DetachedRemoteList,
     local: LocalFreeList,
@@ -65,7 +65,7 @@ unsafe fn collect_page_free_lists<O: crate::allocator::page::PageFreeListOwner>(
     let remote = unsafe { page_ptr.thread_free_cell().detach_head() };
     if !remote.is_empty() {
         let local = unsafe { page_ptr.local_free() };
-        let _ = unsafe { collect_remote_for_page(owner, remote, local) };
+        let _ = unsafe { owner.collect_remote(remote, local) };
     }
 
     let local = unsafe { page_ptr.local_free() };
@@ -102,96 +102,99 @@ unsafe fn collect_page_free_lists<O: crate::allocator::page::PageFreeListOwner>(
     alloc_debug_assert!(!force || unsafe { page_ptr.local_free() }.is_empty());
 }
 
-/// Collect free lists for a page owned by the current thread heap.
-///
-/// # Safety
-/// `page` must remain the unique local collection owner for the call.
-#[inline]
-pub(crate) unsafe fn collect_page_free_lists_local(page: &LocalPage, force: bool) {
-    #[cfg(feature = "bench-diagnostics")]
-    crate::allocator::bench_diagnostics::page_free_collect_local_call(force);
-    unsafe { collect_page_free_lists(page, force) };
-}
-
-/// Collect free lists for a page whose abandoned ownership bit is claimed.
-///
-/// # Safety
-/// `page` must remain the unique abandoned collection owner for the call.
-#[inline]
-pub(crate) unsafe fn collect_page_free_lists_abandoned(page: &OwnedAbandonedPage, force: bool) {
-    #[cfg(feature = "bench-diagnostics")]
-    crate::allocator::bench_diagnostics::page_free_collect_abandoned_call(force);
-    unsafe { collect_page_free_lists(page, force) };
-}
-
-/// # Safety
-/// `page` must point to page metadata owned by the current thread heap. Owned
-/// abandoned pages must use `collect_page_free_lists_abandoned` instead.
-#[inline(never)]
-pub(crate) unsafe fn page_collect_free_lists(page: PagePtr, force: bool) {
-    unsafe {
-        let local_page = LocalPage::new_unchecked(page);
-        collect_page_free_lists_local(&local_page, force);
+impl LocalPage {
+    /// Collect free lists for a page owned by the current thread heap.
+    ///
+    /// # Safety
+    /// `self` must remain the unique local collection owner for the call.
+    #[inline]
+    pub(crate) unsafe fn collect_free_lists(&self, force: bool) {
+        #[cfg(feature = "bench-diagnostics")]
+        crate::allocator::bench_diagnostics::page_free_collect_local_call(force);
+        unsafe { collect_page_free_lists(self, force) };
     }
 }
 
-/// # Safety
-/// `owned_page` must retain the unique claim on a live abandoned page for this
-/// operation. `remote_head` must be the exact non-null head still published in
-/// that page's atomic thread-free word. The page backing, encoded-link keys,
-/// used count, and available/local free-list fields must remain live and
-/// structurally valid; the claimed ownership must exclude another collector,
-/// owner transition, relink, or backing release while remote frees may publish
-/// only through the atomic thread-free protocol. Any diagnostic callback and
-/// opaque argument must remain valid, must not incompatibly reenter page/list
-/// mutation, and must not unwind across its C ABI invocation.
-///
-/// The operation first detaches and collects only the published head's tail,
-/// leaves the head published, and only then observes `used == 1` to decide
-/// whether to collect the final one-block remote list.
-#[inline]
-pub(crate) unsafe fn page_collect_abandoned_remote_tail(
-    owned_page: &OwnedAbandonedPage,
-    remote_head: PublishedRemoteHead,
-) {
-    #[cfg(feature = "bench-diagnostics")]
-    crate::allocator::bench_diagnostics::page_free_collect_partly_call(false);
-    let page_ptr = owned_page.page();
-    let head = remote_head.head();
-
-    // SAFETY: the claimed abandoned owner and exact published head exclude a
-    // competing collector. Detaching severs only the head's tail; the detached
-    // chain and all page-local list fields remain exclusively mutable here.
-    // List snapshots are intentionally repeated to preserve publication order.
-    let remote_head = unsafe {
-        let (remote_head, remote_tail) = remote_head.detach_tail(owned_page);
-        if let Some(remote_tail) = remote_tail {
-            #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::page_free_collect_partly_detached();
-            let local = page_ptr.local_free();
-            let _ = collect_remote_for_page(owned_page, remote_tail, local);
-            if !page_ptr.local_free().is_empty() && page_ptr.free().is_empty() {
-                let local = page_ptr.local_free();
-                owned_page.transfer_local_to_available(local);
-            }
+impl PagePtr {
+    /// # Safety
+    /// `self` must point to page metadata owned by the current thread heap. Owned
+    /// abandoned pages must use `OwnedAbandonedPage::collect_free_lists` instead.
+    #[inline(never)]
+    pub(crate) unsafe fn collect_free_lists(self, force: bool) {
+        unsafe {
+            let local_page = LocalPage::new_unchecked(self);
+            local_page.collect_free_lists(force);
         }
-        remote_head
-    };
+    }
+}
 
-    remote_head.leave_published();
+impl OwnedAbandonedPage {
+    /// Collect free lists for a page whose abandoned ownership bit is claimed.
+    ///
+    /// # Safety
+    /// `self` must remain the unique abandoned collection owner for the call.
+    #[inline]
+    pub(crate) unsafe fn collect_free_lists(&self, force: bool) {
+        #[cfg(feature = "bench-diagnostics")]
+        crate::allocator::bench_diagnostics::page_free_collect_abandoned_call(force);
+        unsafe { collect_page_free_lists(self, force) };
+    }
 
-    // SAFETY: the page and its claimed ownership remain live after leaving the
-    // publication witness. The used-count check intentionally follows that
-    // transition; when one block remains, the atomic head and its null link
-    // prove the final one-block list before the terminal full collection.
-    unsafe {
-        if page_ptr.used().get() == 1 {
-            let atomic_tf = page_ptr.thread_free_cell();
-            alloc_debug_assert!(atomic_tf.load_relaxed().head_raw() == head.as_ptr());
-            alloc_debug_assert!(block_next(page_ptr, head).is_null());
-            #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::page_free_collect_partly_final_collect();
-            collect_page_free_lists_abandoned(owned_page, false);
+    /// # Safety
+    /// `self` must retain the unique claim on a live abandoned page for this
+    /// operation. `remote_head` must be the exact non-null head still published in
+    /// that page's atomic thread-free word. The page backing, encoded-link keys,
+    /// used count, and available/local free-list fields must remain live and
+    /// structurally valid; the claimed ownership must exclude another collector,
+    /// owner transition, relink, or backing release while remote frees may publish
+    /// only through the atomic thread-free protocol. Any diagnostic callback and
+    /// opaque argument must remain valid, must not incompatibly reenter page/list
+    /// mutation, and must not unwind across its C ABI invocation.
+    ///
+    /// The operation first detaches and collects only the published head's tail,
+    /// leaves the head published, and only then observes `used == 1` to decide
+    /// whether to collect the final one-block remote list.
+    #[inline]
+    pub(crate) unsafe fn collect_remote_tail(&self, remote_head: PublishedRemoteHead) {
+        #[cfg(feature = "bench-diagnostics")]
+        crate::allocator::bench_diagnostics::page_free_collect_partly_call(false);
+        let page_ptr = self.page();
+        let head = remote_head.head();
+
+        // SAFETY: the claimed abandoned owner and exact published head exclude a
+        // competing collector. Detaching severs only the head's tail; the detached
+        // chain and all page-local list fields remain exclusively mutable here.
+        // List snapshots are intentionally repeated to preserve publication order.
+        let remote_head = unsafe {
+            let (remote_head, remote_tail) = remote_head.detach_tail(self);
+            if let Some(remote_tail) = remote_tail {
+                #[cfg(feature = "bench-diagnostics")]
+                crate::allocator::bench_diagnostics::page_free_collect_partly_detached();
+                let local = page_ptr.local_free();
+                let _ = self.collect_remote(remote_tail, local);
+                if !page_ptr.local_free().is_empty() && page_ptr.free().is_empty() {
+                    let local = page_ptr.local_free();
+                    self.transfer_local_to_available(local);
+                }
+            }
+            remote_head
+        };
+
+        remote_head.leave_published();
+
+        // SAFETY: the page and its claimed ownership remain live after leaving the
+        // publication witness. The used-count check intentionally follows that
+        // transition; when one block remains, the atomic head and its null link
+        // prove the final one-block list before the terminal full collection.
+        unsafe {
+            if page_ptr.used().get() == 1 {
+                let atomic_tf = page_ptr.thread_free_cell();
+                alloc_debug_assert!(atomic_tf.load_relaxed().head_raw() == head.as_ptr());
+                alloc_debug_assert!(block_next(page_ptr, head).is_null());
+                #[cfg(feature = "bench-diagnostics")]
+                crate::allocator::bench_diagnostics::page_free_collect_partly_final_collect();
+                self.collect_free_lists(false);
+            }
         }
     }
 }

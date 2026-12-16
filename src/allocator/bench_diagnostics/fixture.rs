@@ -168,7 +168,7 @@ impl PageBatchBenchFixture {
     pub(super) unsafe fn run(&self) -> bool {
         let page = self.page();
         if self.kind == PageBatchKind::Force {
-            unsafe { crate::allocator::page::page_collect_free_lists(page, true) };
+            unsafe { page.collect_free_lists(true) };
             return true;
         }
         let owner = unsafe { crate::allocator::page::LocalPage::new_unchecked(page) };

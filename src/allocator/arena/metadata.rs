@@ -9,9 +9,6 @@ use core::mem::size_of;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
-#[cfg(rimalloc_os_process)]
-use super::model::arena_size;
-use super::model::arena_start;
 use super::{
     ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_SLICE_ALIGN, size_of_slices, slices_for_size,
 };
@@ -19,7 +16,7 @@ use crate::allocator::arena::{Arena, ArenaPages, ArenaPtr};
 use crate::allocator::config::MAX_ARENAS;
 use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::heap_main;
-use crate::allocator::options::{OptionId, option_is_enabled};
+use crate::allocator::options::OptionId;
 use crate::allocator::os::os_commit;
 use crate::allocator::page::Page;
 use crate::allocator::ptr::OsMemPtr;
@@ -155,349 +152,348 @@ impl MetadataCursor {
     }
 }
 
-/// Allocate and initialize one per-heap arena-page bitmap table.
-///
-/// # Safety
-/// `arena` must remain live with initialized stable slice count. `range` must
-/// start at zero and fit that arena. `alloc_size` and `bitmap_base` must be the
-/// matching values produced by `arena_pages_size(range.count())`, large
-/// enough for the main and every abandoned bitmap. The allocator's main heap
-/// must be initialized; the caller owns publication or cleanup of the result.
-pub(super) unsafe fn alloc_arena_pages(
-    arena: ArenaPtr,
-    range: crate::allocator::arena::SliceRange,
-    alloc_size: crate::allocator::memid::ReservedBytes,
-    bitmap_base: crate::allocator::memid::ReservedBytes,
-) -> Option<NonNull<ArenaPages>> {
-    alloc_debug_assert!(range.start_usize() == 0);
-    alloc_debug_assert!(
-        // SAFETY: the caller keeps the live arena's initialized slice count
-        // stable for validation against the typed range.
-        range.end_usize() <= unsafe { arena.slice_count() }.get() as usize
-    );
-    let slice_count = range.count();
-    // SAFETY: allocator initialization keeps the main heap live; the matching
-    // layout size requests zeroed BCHUNK-aligned writable table storage.
-    let arena_pages = unsafe {
-        crate::allocator::alloc::aligned::heap_alloc_aligned_with_usable(
-            heap_main(),
-            alloc_size.get(),
-            BCHUNK_SIZE,
-            true,
-        )
-    }?
-    .ptr
-    .cast::<ArenaPages>();
-    let arena_pages_raw = arena_pages.as_ptr();
-    // SAFETY: the caller-proven layout places bitmap_base..alloc_size within the
-    // returned BCHUNK-aligned zeroed allocation.
-    let base = unsafe { arena_pages_raw.cast::<u8>().add(bitmap_base.get()) };
-    alloc_debug_assert!((base as usize).is_multiple_of(BCHUNK_SIZE));
-    let mut cursor = unsafe { MetadataCursor::new(base, alloc_size.get() - bitmap_base.get()) };
-    unsafe {
-        (*arena_pages_raw).pages = cursor.alloc_bitmap(slice_count);
-        for slot in &mut (*arena_pages_raw).pages_abandoned {
-            *slot = cursor.alloc_bitmap(slice_count);
+impl ArenaPtr {
+    /// Allocate and initialize one per-heap arena-page bitmap table.
+    ///
+    /// # Safety
+    /// `self` must remain live with initialized stable slice count. `range` must
+    /// start at zero and fit that arena. `alloc_size` and `bitmap_base` must be the
+    /// matching values produced by `arena_pages_size(range.count())`, large
+    /// enough for the main and every abandoned bitmap. The allocator's main heap
+    /// must be initialized; the caller owns publication or cleanup of the result.
+    pub(super) unsafe fn alloc_pages_table(
+        self,
+        range: crate::allocator::arena::SliceRange,
+        alloc_size: crate::allocator::memid::ReservedBytes,
+        bitmap_base: crate::allocator::memid::ReservedBytes,
+    ) -> Option<NonNull<ArenaPages>> {
+        alloc_debug_assert!(range.start_usize() == 0);
+        alloc_debug_assert!(
+            // SAFETY: the caller keeps the live arena's initialized slice count
+            // stable for validation against the typed range.
+            range.end_usize() <= unsafe { self.slice_count() }.get() as usize
+        );
+        let slice_count = range.count();
+        // SAFETY: allocator initialization keeps the main heap live; the matching
+        // layout size requests zeroed BCHUNK-aligned writable table storage.
+        let arena_pages =
+            unsafe { heap_main().alloc_aligned_with_usable(alloc_size.get(), BCHUNK_SIZE, true) }?
+                .ptr
+                .cast::<ArenaPages>();
+        let arena_pages_raw = arena_pages.as_ptr();
+        // SAFETY: the caller-proven layout places bitmap_base..alloc_size within the
+        // returned BCHUNK-aligned zeroed allocation.
+        let base = unsafe { arena_pages_raw.cast::<u8>().add(bitmap_base.get()) };
+        alloc_debug_assert!((base as usize).is_multiple_of(BCHUNK_SIZE));
+        let mut cursor = unsafe { MetadataCursor::new(base, alloc_size.get() - bitmap_base.get()) };
+        unsafe {
+            (*arena_pages_raw).pages = cursor.alloc_bitmap(slice_count);
+            for slot in &mut (*arena_pages_raw).pages_abandoned {
+                *slot = cursor.alloc_bitmap(slice_count);
+            }
         }
+        Some(arena_pages)
     }
-    Some(arena_pages)
 }
 
-/// # Safety
-/// `subproc` must remain live and exclusively owned for final teardown. No
-/// thread may concurrently inspect or mutate its arena registry, arenas, pages,
-/// or accounting. Every published arena prefix and OS MemId must remain valid;
-/// OS-owned arena backing must be releasable exactly once by this operation.
-#[cfg(rimalloc_os_process)]
-pub(crate) unsafe fn destroy_all_arenas(subproc: SubprocPtr) {
-    // SAFETY: exclusive teardown keeps the live subproc's initialized arena
-    // count stable while the registry bound is copied.
-    let arena_count = unsafe { subproc.arena_count(core::sync::atomic::Ordering::Relaxed) };
-    for arena_idx in ArenaIndex::iter_up_to(arena_count) {
-        // SAFETY: exclusive teardown keeps the table live; the typed index is
-        // within the stable count and registry capacity.
-        let Some(arena_ptr) = (unsafe { subproc.arena_at(arena_idx) }) else {
-            continue;
-        };
-        // SAFETY: exclusive teardown owns the live registry cell selected
-        // by the checked index and publishes its removal with release order.
-        unsafe {
-            subproc
-                .arena_slot(arena_idx)
-                .store(ptr::null_mut(), core::sync::atomic::Ordering::Release);
-        }
-        // SAFETY: the removed arena remains live with initialized stable
-        // MemId while teardown decides whether it owns OS backing.
-        let memid = unsafe { arena_ptr.memid() };
-        if memid.is_os() {
-            // SAFETY: this OS-owned arena was unlinked exactly once; its
-            // live prefix provides matching base, size, MemId, and subproc
-            // for final committed backing release.
+impl SubprocPtr {
+    /// # Safety
+    /// `self` must remain live and exclusively owned for final teardown. No
+    /// thread may concurrently inspect or mutate its arena registry, arenas, pages,
+    /// or accounting. Every published arena prefix and OS MemId must remain valid;
+    /// OS-owned arena backing must be releasable exactly once by this operation.
+    #[cfg(rimalloc_os_process)]
+    pub(crate) unsafe fn destroy_all_arenas(self) {
+        // SAFETY: exclusive teardown keeps the live subproc's initialized arena
+        // count stable while the registry bound is copied.
+        let arena_count = unsafe { self.arena_count(core::sync::atomic::Ordering::Relaxed) };
+        for arena_idx in ArenaIndex::iter_up_to(arena_count) {
+            // SAFETY: exclusive teardown keeps the table live; the typed index is
+            // within the stable count and registry capacity.
+            let Some(arena_ptr) = (unsafe { self.arena_at(arena_idx) }) else {
+                continue;
+            };
+            // SAFETY: exclusive teardown owns the live registry cell selected
+            // by the checked index and publishes its removal with release order.
             unsafe {
-                crate::allocator::os::os_free_with_commit(
-                    arena_start(arena_ptr).as_ptr(),
-                    arena_size(arena_ptr).get(),
-                    true,
-                    memid,
-                    Some(subproc),
-                );
+                self.arena_slot(arena_idx)
+                    .store(ptr::null_mut(), core::sync::atomic::Ordering::Release);
+            }
+            // SAFETY: the removed arena remains live with initialized stable
+            // MemId while teardown decides whether it owns OS backing.
+            let memid = unsafe { arena_ptr.memid() };
+            if memid.is_os() {
+                // SAFETY: this OS-owned arena was unlinked exactly once; its
+                // live prefix provides matching base, size, MemId, and subproc
+                // for final committed backing release.
+                unsafe {
+                    crate::allocator::os::os_free_with_commit(
+                        arena_ptr.start().as_ptr(),
+                        arena_ptr.size().get(),
+                        true,
+                        memid,
+                        Some(self),
+                    );
+                }
             }
         }
-    }
-    // SAFETY: exclusive teardown owns the live aligned atomic arena-count
-    // field; all registry cells above are already cleared before publishing zero.
-    let _ = unsafe {
-        subproc.arena_count_cell().compare_exchange(
-            arena_count,
-            0,
-            core::sync::atomic::Ordering::AcqRel,
-            core::sync::atomic::Ordering::Acquire,
-        )
-    };
-}
-
-/// # Safety
-/// `subproc` must remain live with an initialized atomic arena registry.
-/// `arena_ptr` must be a live fully initialized but unpublished arena belonging
-/// to that subproc; its index and subproc fields are exclusively writable until
-/// successful publication. Concurrent registry growth must use this same atomic
-/// protocol, and arena destruction is excluded for the operation.
-unsafe fn register_arena(subproc_ptr: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
-    let arena = arena_ptr.as_ptr();
-    // SAFETY: the caller keeps the unpublished arena live with an initialized
-    // non-zero stable slice count.
-    alloc_debug_assert!(unsafe { arena_ptr.slice_count() }.get() > 0);
-
-    let try_publish_slot = |arena_idx: ArenaIndex| -> bool {
-        // SAFETY: before publication the caller exclusively owns this arena's
-        // index field; release CAS publishes the fully initialized arena once,
-        // and the published arena retains a live subproc pointer for the atomic count.
-        unsafe {
-            arena_ptr.set_index(arena_idx);
-            if subproc_ptr
-                .arena_slot(arena_idx)
-                .compare_exchange(
-                    ptr::null_mut(),
-                    arena,
-                    core::sync::atomic::Ordering::Release,
-                    core::sync::atomic::Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                (*arena_ptr.subproc().stats()).arena_count.increase(1);
-                true
-            } else {
-                false
-            }
-        }
-    };
-
-    // SAFETY: the live subproc registry and atomic count remain initialized;
-    // concurrent growth follows the same atomic protocol.
-    let mut count = unsafe { subproc_ptr.arena_count(core::sync::atomic::Ordering::Relaxed) };
-    for arena_idx in ArenaIndex::iter_up_to(count) {
-        // SAFETY: the checked index is within the acquired count snapshot and
-        // the caller excludes registry destruction.
-        if unsafe { subproc_ptr.arena_at(arena_idx) }.is_none() && try_publish_slot(arena_idx) {
-            return true;
-        }
-    }
-
-    while count < MAX_ARENAS {
-        let next_count = count + 1;
-        // SAFETY: the live aligned atomic count belongs to this subproc;
-        // acq-rel CAS reserves one new table slot under the registry protocol.
-        match unsafe {
-            subproc_ptr.arena_count_cell().compare_exchange(
-                count,
-                next_count,
+        // SAFETY: exclusive teardown owns the live aligned atomic arena-count
+        // field; all registry cells above are already cleared before publishing zero.
+        let _ = unsafe {
+            self.arena_count_cell().compare_exchange(
+                arena_count,
+                0,
                 core::sync::atomic::Ordering::AcqRel,
                 core::sync::atomic::Ordering::Acquire,
             )
-        } {
-            Ok(_) => {
-                let Some(arena_idx) = ArenaIndex::from_usize(count) else {
-                    alloc_debug_assert!(false);
-                    continue;
-                };
-                if try_publish_slot(arena_idx) {
-                    return true;
+        };
+    }
+
+    /// # Safety
+    /// `self` must remain live with an initialized atomic arena registry.
+    /// `arena_ptr` must be a live fully initialized but unpublished arena belonging
+    /// to that subproc; its index and subproc fields are exclusively writable until
+    /// successful publication. Concurrent registry growth must use this same atomic
+    /// protocol, and arena destruction is excluded for the operation.
+    unsafe fn register_arena(self, arena_ptr: ArenaPtr) -> bool {
+        let arena = arena_ptr.as_ptr();
+        // SAFETY: the caller keeps the unpublished arena live with an initialized
+        // non-zero stable slice count.
+        alloc_debug_assert!(unsafe { arena_ptr.slice_count() }.get() > 0);
+
+        let try_publish_slot = |arena_idx: ArenaIndex| -> bool {
+            // SAFETY: before publication the caller exclusively owns this arena's
+            // index field; release CAS publishes the fully initialized arena once,
+            // and the published arena retains a live subproc pointer for the atomic count.
+            unsafe {
+                arena_ptr.set_index(arena_idx);
+                if self
+                    .arena_slot(arena_idx)
+                    .compare_exchange(
+                        ptr::null_mut(),
+                        arena,
+                        core::sync::atomic::Ordering::Release,
+                        core::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    (*arena_ptr.subproc().stats()).arena_count.increase(1);
+                    true
+                } else {
+                    false
                 }
             }
-            Err(observed) => count = observed,
+        };
+
+        // SAFETY: the live subproc registry and atomic count remain initialized;
+        // concurrent growth follows the same atomic protocol.
+        let mut count = unsafe { self.arena_count(core::sync::atomic::Ordering::Relaxed) };
+        for arena_idx in ArenaIndex::iter_up_to(count) {
+            // SAFETY: the checked index is within the acquired count snapshot and
+            // the caller excludes registry destruction.
+            if unsafe { self.arena_at(arena_idx) }.is_none() && try_publish_slot(arena_idx) {
+                return true;
+            }
         }
-    }
 
-    // SAFETY: publication failed, so the arena prefix remains exclusively
-    // caller-owned and its index/subproc fields may be reset before rollback.
-    unsafe {
-        (*arena).index = 0;
-        (*arena).subproc = ptr::null_mut();
-    }
-    false
-}
-
-/// Initialize and publish an arena over caller-provided OS backing.
-///
-/// # Safety
-/// `subproc` must remain live with an initialized registry. `start` must be the
-/// exclusively owned, slice-aligned base of writable OS backing covering
-/// every requested slice; `memid` must describe that exact backing and its
-/// committed/zero/pinned state. Concurrent teardown is excluded; on success
-/// ownership transfers to the subproc registry, while failure leaves backing
-/// cleanup to the caller.
-pub(super) unsafe fn init_arena(
-    subproc: SubprocPtr,
-    start: OsMemPtr,
-    slice_count: crate::allocator::scalar::SliceCount,
-    numa_node: crate::allocator::scalar::NumaNode,
-    memid: crate::allocator::memid::MemId,
-) -> Option<ArenaPtr> {
-    let subproc_raw = subproc.as_ptr();
-    let start = start.as_ptr();
-    let slice_count_usize = slice_count.get() as usize;
-    alloc_debug_assert!((start as usize).is_multiple_of(ARENA_SLICE_ALIGN));
-    alloc_debug_assert!(size_of_slices(slice_count_usize) >= crate::pal::arena_min_size());
-
-    if slice_count_usize > BITMAP_MAX_BIT_COUNT {
-        crate::allocator::options::warning_message(format_args!(
-            "cannot use OS memory since it is too large (size {} MiB, maximum is {} MiB)",
-            size_of_slices(slice_count_usize) / (1024 * 1024),
-            size_of_slices(BITMAP_MAX_BIT_COUNT) / (1024 * 1024)
-        ));
-        return None;
-    }
-
-    let os_page_size = crate::allocator::os::os_page_size_typed();
-    let secure_guard_size = crate::allocator::os::os_secure_guard_page_size();
-    let (info_slices, bitmap_base) =
-        arena_info_slices_needed(slice_count, os_page_size, secure_guard_size);
-    if slice_count_usize < info_slices + 1 {
-        crate::allocator::options::warning_message(format_args!(
-            "cannot use OS memory since it is not large enough (size {} KiB, minimum required is {} KiB)",
-            size_of_slices(slice_count_usize) / 1024,
-            size_of_slices(info_slices + 1) / 1024
-        ));
-        return None;
-    } else if info_slices >= ARENA_BCHUNK_BITS {
-        crate::allocator::options::warning_message(format_args!(
-            "cannot use OS memory since it is too large with respect to the maximum object size (size {} MiB, meta-info slices {}, maximum object slices are {})",
-            size_of_slices(slice_count_usize) / (1024 * 1024),
-            info_slices,
-            ARENA_BCHUNK_BITS
-        ));
-        return None;
-    }
-
-    let arena_ptr = unsafe { ArenaPtr::new_unchecked(start.cast::<Arena>()) };
-    let arena = arena_ptr.as_ptr();
-    let mut committed_meta = 0usize;
-    let mut decommitted_guard = 0usize;
-    if !memid.initially_committed() {
-        let mut commit_size = size_of_slices(info_slices);
-        if !memid.is_pinned() {
-            commit_size -= secure_guard_size;
+        while count < MAX_ARENAS {
+            let next_count = count + 1;
+            // SAFETY: the live aligned atomic count belongs to this subproc;
+            // acq-rel CAS reserves one new table slot under the registry protocol.
+            match unsafe {
+                self.arena_count_cell().compare_exchange(
+                    count,
+                    next_count,
+                    core::sync::atomic::Ordering::AcqRel,
+                    core::sync::atomic::Ordering::Acquire,
+                )
+            } {
+                Ok(_) => {
+                    let Some(arena_idx) = ArenaIndex::from_usize(count) else {
+                        alloc_debug_assert!(false);
+                        continue;
+                    };
+                    if try_publish_slot(arena_idx) {
+                        return true;
+                    }
+                }
+                Err(observed) => count = observed,
+            }
         }
-        let ok = unsafe { os_commit(arena.cast::<u8>(), commit_size) }.is_ok();
-        if !ok {
+
+        // SAFETY: publication failed, so the arena prefix remains exclusively
+        // caller-owned and its index/subproc fields may be reset before rollback.
+        unsafe {
+            (*arena).index = 0;
+            (*arena).subproc = ptr::null_mut();
+        }
+        false
+    }
+
+    /// Initialize and publish an arena over caller-provided OS backing.
+    ///
+    /// # Safety
+    /// `self` must remain live with an initialized registry. `start` must be the
+    /// exclusively owned, slice-aligned base of writable OS backing covering
+    /// every requested slice; `memid` must describe that exact backing and its
+    /// committed/zero/pinned state. Concurrent teardown is excluded; on success
+    /// ownership transfers to the subproc registry, while failure leaves backing
+    /// cleanup to the caller.
+    pub(super) unsafe fn init_arena(
+        self,
+        start: OsMemPtr,
+        slice_count: crate::allocator::scalar::SliceCount,
+        numa_node: crate::allocator::scalar::NumaNode,
+        memid: crate::allocator::memid::MemId,
+    ) -> Option<ArenaPtr> {
+        let subproc_raw = self.as_ptr();
+        let start = start.as_ptr();
+        let slice_count_usize = slice_count.get() as usize;
+        alloc_debug_assert!((start as usize).is_multiple_of(ARENA_SLICE_ALIGN));
+        alloc_debug_assert!(size_of_slices(slice_count_usize) >= crate::pal::arena_min_size());
+
+        if slice_count_usize > BITMAP_MAX_BIT_COUNT {
             crate::allocator::options::warning_message(format_args!(
-                "unable to commit meta-data for OS memory"
+                "cannot use OS memory since it is too large (size {} MiB, maximum is {} MiB)",
+                size_of_slices(slice_count_usize) / (1024 * 1024),
+                size_of_slices(BITMAP_MAX_BIT_COUNT) / (1024 * 1024)
             ));
             return None;
         }
-        committed_meta = commit_size;
-    } else if !memid.is_pinned() && secure_guard_size > 0 {
-        // SAFETY: the committed unpinned backing covers all metadata slices;
-        // decommit the trailing guard page of the metadata prefix.
-        let guard_addr = unsafe {
-            arena
-                .cast::<u8>()
-                .add(size_of_slices(info_slices) - secure_guard_size)
-        };
-        if unsafe { crate::allocator::os::os_decommit_effective(guard_addr, secure_guard_size) } {
-            decommitted_guard = secure_guard_size;
+
+        let os_page_size = crate::allocator::os::os_page_size_typed();
+        let secure_guard_size = crate::allocator::os::os_secure_guard_page_size();
+        let (info_slices, bitmap_base) =
+            arena_info_slices_needed(slice_count, os_page_size, secure_guard_size);
+        if slice_count_usize < info_slices + 1 {
+            crate::allocator::options::warning_message(format_args!(
+                "cannot use OS memory since it is not large enough (size {} KiB, minimum required is {} KiB)",
+                size_of_slices(slice_count_usize) / 1024,
+                size_of_slices(info_slices + 1) / 1024
+            ));
+            return None;
+        } else if info_slices >= ARENA_BCHUNK_BITS {
+            crate::allocator::options::warning_message(format_args!(
+                "cannot use OS memory since it is too large with respect to the maximum object size (size {} MiB, meta-info slices {}, maximum object slices are {})",
+                size_of_slices(slice_count_usize) / (1024 * 1024),
+                info_slices,
+                ARENA_BCHUNK_BITS
+            ));
+            return None;
         }
-    }
-    if !memid.initially_zero() {
-        // SAFETY: metadata commitment succeeded and the caller's writable
-        // backing covers the non-guard prefix being initialized to zero.
-        unsafe {
-            crate::pal::memset_fast(
-                arena.cast::<u8>(),
-                0,
-                size_of_slices(info_slices) - secure_guard_size,
-            )
-        };
-    }
 
-    // SAFETY: the metadata prefix is now committed, zeroed, live, and still
-    // exclusively unpublished; initialize every arena-prefix field before any
-    // registry release publication can expose it.
-    unsafe {
-        (*arena).subproc = subproc_raw;
-        (*arena).memid = memid;
-        (*arena).slice_count = slice_count_usize;
-        (*arena).info_slices = info_slices;
-        let numa_node = if numa_node.is_any() && option_is_enabled(OptionId::ArenaIsNumaLocal) {
-            crate::allocator::os::os_current_numa_node()
-        } else {
-            numa_node
-        };
-        // This unpublished arena is exclusively initialized here; write the
-        // complete typed NUMA value before registry publication.
-        (*arena).numa_node = numa_node;
-        (*arena).purge_expire.clear(Ordering::Relaxed);
-    }
-
-    // SAFETY: the caller's slice-aligned live arena base and validated layout
-    // place bitmap_base..info_bytes within the committed writable metadata prefix.
-    let info_bytes = size_of_slices(info_slices);
-    let base = unsafe { arena_start(arena_ptr).as_ptr().add(bitmap_base) };
-    let mut cursor = unsafe { MetadataCursor::new(base, info_bytes - bitmap_base) };
-    unsafe {
-        (*arena).slices_free = cursor.alloc_bbitmap(slice_count);
-        (*arena).slices_committed = cursor.alloc_bitmap(slice_count);
-        (*arena).slices_dirty = cursor.alloc_bitmap(slice_count);
-        (*arena).slices_purge = cursor.alloc_bitmap(slice_count);
-        (*arena).pages_main.pages = cursor.alloc_bitmap(slice_count);
-        for slot in &mut (*arena).pages_main.pages_abandoned {
-            *slot = cursor.alloc_bitmap(slice_count);
-        }
-        (*arena).pages_meta = cursor.alloc_array::<Page>(slice_count_usize);
-    }
-
-    // SAFETY: the initialized free bbitmap covers every slice; the validated
-    // nonempty suffix after info_slices is in bounds and exclusively unpublished.
-    unsafe { arena_ptr.slices_free() }.init_set_range(info_slices, slice_count_usize - info_slices);
-    if memid.initially_committed() {
-        // SAFETY: the initialized committed bitmap covers the full slice count;
-        // MemId proves every backing slice was initially committed.
-        unsafe { arena_ptr.slices_committed() }.init_set_range(0, slice_count_usize);
-    }
-    if !memid.initially_zero() {
-        // SAFETY: the initialized dirty bitmap covers the full slice count;
-        // MemId proves the caller-provided backing was not initially zero.
-        unsafe { arena_ptr.slices_dirty() }.init_set_range(0, slice_count_usize);
-    }
-
-    // SAFETY: every prefix field, bitmap, page table, and backing-state
-    // bit is initialized; the caller keeps subproc/output storage live while
-    // register_arena performs the one release publication or rollback.
-    if !unsafe { register_arena(subproc, arena_ptr) } {
-        // Reconcile metadata commit / guard-page decommit charges before caller
-        // releases the backing with its original `memid.initially_committed()`.
-        unsafe {
-            let stats = &*subproc.stats();
-            if committed_meta > 0 {
-                stats.committed.decrease(committed_meta);
+        let arena_ptr = unsafe { ArenaPtr::new_unchecked(start.cast::<Arena>()) };
+        let arena = arena_ptr.as_ptr();
+        let mut committed_meta = 0usize;
+        let mut decommitted_guard = 0usize;
+        if !memid.initially_committed() {
+            let mut commit_size = size_of_slices(info_slices);
+            if !memid.is_pinned() {
+                commit_size -= secure_guard_size;
             }
-            if decommitted_guard > 0 {
-                stats.committed.adjust_increase(decommitted_guard);
+            let ok = unsafe { os_commit(arena.cast::<u8>(), commit_size) }.is_ok();
+            if !ok {
+                crate::allocator::options::warning_message(format_args!(
+                    "unable to commit meta-data for OS memory"
+                ));
+                return None;
+            }
+            committed_meta = commit_size;
+        } else if !memid.is_pinned() && secure_guard_size > 0 {
+            // SAFETY: the committed unpinned backing covers all metadata slices;
+            // decommit the trailing guard page of the metadata prefix.
+            let guard_addr = unsafe {
+                arena
+                    .cast::<u8>()
+                    .add(size_of_slices(info_slices) - secure_guard_size)
+            };
+            if unsafe { crate::allocator::os::os_decommit_effective(guard_addr, secure_guard_size) }
+            {
+                decommitted_guard = secure_guard_size;
             }
         }
-        return None;
+        if !memid.initially_zero() {
+            // SAFETY: metadata commitment succeeded and the caller's writable
+            // backing covers the non-guard prefix being initialized to zero.
+            unsafe {
+                crate::pal::memset_fast(
+                    arena.cast::<u8>(),
+                    0,
+                    size_of_slices(info_slices) - secure_guard_size,
+                )
+            };
+        }
+
+        // SAFETY: the metadata prefix is now committed, zeroed, live, and still
+        // exclusively unpublished; initialize every arena-prefix field before any
+        // registry release publication can expose it.
+        unsafe {
+            (*arena).subproc = subproc_raw;
+            (*arena).memid = memid;
+            (*arena).slice_count = slice_count_usize;
+            (*arena).info_slices = info_slices;
+            let numa_node = if numa_node.is_any() && OptionId::ArenaIsNumaLocal.is_enabled() {
+                crate::allocator::os::os_current_numa_node()
+            } else {
+                numa_node
+            };
+            // This unpublished arena is exclusively initialized here; write the
+            // complete typed NUMA value before registry publication.
+            (*arena).numa_node = numa_node;
+            (*arena).purge_expire.clear(Ordering::Relaxed);
+        }
+
+        // SAFETY: the caller's slice-aligned live arena base and validated layout
+        // place bitmap_base..info_bytes within the committed writable metadata prefix.
+        let info_bytes = size_of_slices(info_slices);
+        let base = unsafe { arena_ptr.start().as_ptr().add(bitmap_base) };
+        let mut cursor = unsafe { MetadataCursor::new(base, info_bytes - bitmap_base) };
+        unsafe {
+            (*arena).slices_free = cursor.alloc_bbitmap(slice_count);
+            (*arena).slices_committed = cursor.alloc_bitmap(slice_count);
+            (*arena).slices_dirty = cursor.alloc_bitmap(slice_count);
+            (*arena).slices_purge = cursor.alloc_bitmap(slice_count);
+            (*arena).pages_main.pages = cursor.alloc_bitmap(slice_count);
+            for slot in &mut (*arena).pages_main.pages_abandoned {
+                *slot = cursor.alloc_bitmap(slice_count);
+            }
+            (*arena).pages_meta = cursor.alloc_array::<Page>(slice_count_usize);
+        }
+
+        // SAFETY: the initialized free bbitmap covers every slice; the validated
+        // nonempty suffix after info_slices is in bounds and exclusively unpublished.
+        unsafe { arena_ptr.slices_free() }
+            .init_set_range(info_slices, slice_count_usize - info_slices);
+        if memid.initially_committed() {
+            // SAFETY: the initialized committed bitmap covers the full slice count;
+            // MemId proves every backing slice was initially committed.
+            unsafe { arena_ptr.slices_committed() }.init_set_range(0, slice_count_usize);
+        }
+        if !memid.initially_zero() {
+            // SAFETY: the initialized dirty bitmap covers the full slice count;
+            // MemId proves the caller-provided backing was not initially zero.
+            unsafe { arena_ptr.slices_dirty() }.init_set_range(0, slice_count_usize);
+        }
+
+        // SAFETY: every prefix field, bitmap, page table, and backing-state
+        // bit is initialized; the caller keeps subproc/output storage live while
+        // register_arena performs the one release publication or rollback.
+        if !unsafe { self.register_arena(arena_ptr) } {
+            // Reconcile metadata commit / guard-page decommit charges before caller
+            // releases the backing with its original `memid.initially_committed()`.
+            unsafe {
+                let stats = &*self.stats();
+                if committed_meta > 0 {
+                    stats.committed.decrease(committed_meta);
+                }
+                if decommitted_guard > 0 {
+                    stats.committed.adjust_increase(decommitted_guard);
+                }
+            }
+            return None;
+        }
+        Some(arena_ptr)
     }
-    Some(arena_ptr)
 }
 
 #[cfg(test)]

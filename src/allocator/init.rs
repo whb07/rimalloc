@@ -11,8 +11,6 @@ use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE, MAX_ARENAS, PAGES_
 use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
 use crate::allocator::memid::MemId;
 use crate::allocator::options::{OptionId, options_post_init};
-#[cfg(rimalloc_os_process)]
-use crate::allocator::options::{option_get, option_is_enabled};
 use crate::allocator::page::{AtomicPageThreadId, Page, PageKeysSlot, PageQueue, PageQueueKind};
 use crate::allocator::scalar::NumaNode;
 use crate::allocator::stats::{AtomicStats, LocalStats};
@@ -20,16 +18,14 @@ use crate::allocator::thread_heap::{ThreadHeap, Tld};
 use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
 use crate::internal::random::RandomCtx;
 pub(crate) use subproc::{
-    current_ptr as current_subproc, heap_main, heap_main_stats, is_heap_main, is_theap_main,
-    subproc_stats, visit_heaps,
+    current_ptr as current_subproc, heap_main, heap_main_stats, subproc_stats, visit_heaps,
 };
 pub(crate) use thread::{
-    default_safe as default_theap_safe, done as thread_done, guarded_init as theap_guarded_init,
-    init as thread_init, main_safe as main_theap_safe, options_init as theap_options_init,
+    default_safe as default_theap_safe, done as thread_done, init as thread_init,
+    main_safe as main_theap_safe,
 };
 pub(crate) use tls::{
-    default_theap, empty_theap, heap_theap, heap_theap_peek, main_theap_tls_peek,
-    main_theap_tls_set, page_associated_theap_peek, theap_cached_set, theap_default_set,
+    default_theap, empty_theap, main_theap_tls_peek, main_theap_tls_set, theap_cached_set,
     thread_is_initialized,
 };
 
@@ -249,7 +245,7 @@ unsafe fn process_init_inner() {
             crate::allocator::os::os_init();
             if !crate::pal::os_alloc_available() {
                 // Nothing to ask for memory: serve only from what was donated.
-                crate::allocator::options::option_enable(OptionId::DisallowOsAlloc);
+                OptionId::DisallowOsAlloc.enable();
             }
             init_main_heap();
             // With no page allocator the page map is carved from the first
@@ -338,7 +334,7 @@ pub(crate) unsafe fn process_init() {
 #[cfg(rimalloc_os_process)]
 #[inline(never)]
 pub(crate) unsafe fn auto_process_done() {
-    if option_get(OptionId::DestroyOnExit) > 1 {
+    if OptionId::DestroyOnExit.get() > 1 {
         return;
     }
     unsafe { process_done() };
@@ -392,7 +388,7 @@ pub(crate) unsafe fn process_done() {
     }
 
     unsafe {
-        let destroy_on_exit = option_is_enabled(OptionId::DestroyOnExit);
+        let destroy_on_exit = OptionId::DestroyOnExit.is_enabled();
         if destroy_on_exit {
             crate::allocator::thread_local::thread_locals_done();
             crate::pal::thread_exit_hook_remove();
@@ -401,8 +397,8 @@ pub(crate) unsafe fn process_done() {
         // Destroying the heaps folds their counters into the static main
         // heap's, which outlives them; fold those into the subprocess either
         // way, so that the exit statistics include them.
-        crate::allocator::stats::merge_heap_stats_to_subproc(heap_main());
-        if option_is_enabled(OptionId::ShowStats) || option_is_enabled(OptionId::Verbose) {
+        heap_main().merge_stats_to_subproc();
+        if OptionId::ShowStats.is_enabled() || OptionId::Verbose.is_enabled() {
             crate::allocator::stats::print_subproc_stats();
         }
         // Only release process-wide TLS keys/indices when the caller opted into

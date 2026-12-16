@@ -432,90 +432,92 @@ pub(super) fn option_get_fast(option: OptionId) -> i64 {
     option_value_load(option)
 }
 
-pub(crate) fn option_get(option: OptionId) -> i64 {
-    if option_init_load(option) == OptionInit::Uninit {
-        // Parse environment variables outside the lock before publishing
-        // `Defaulted`/`Initialized`, so concurrent readers never observe an
-        // in-flight default and an explicit `option_set` is never clobbered.
-        let parsed = parse_option_from_env(option_spec(option));
-        if !matches!(parsed.parsed, ParsedOptionValue::Uninit) {
-            let won = {
-                let _lock = OPTIONS_LOCK.lock();
-                if option_init_load(option) != OptionInit::Uninit {
-                    false
-                } else {
-                    match parsed.parsed {
-                        ParsedOptionValue::Initialized(value) => {
-                            set_option_locked(option, value, false)
+impl OptionId {
+    pub(crate) fn get(self) -> i64 {
+        if option_init_load(self) == OptionInit::Uninit {
+            // Parse environment variables outside the lock before publishing
+            // `Defaulted`/`Initialized`, so concurrent readers never observe an
+            // in-flight default and an explicit `OptionId::set` is never clobbered.
+            let parsed = parse_option_from_env(option_spec(self));
+            if !matches!(parsed.parsed, ParsedOptionValue::Uninit) {
+                let won = {
+                    let _lock = OPTIONS_LOCK.lock();
+                    if option_init_load(self) != OptionInit::Uninit {
+                        false
+                    } else {
+                        match parsed.parsed {
+                            ParsedOptionValue::Initialized(value) => {
+                                set_option_locked(self, value, false)
+                            }
+                            ParsedOptionValue::Defaulted => {
+                                option_init_store(self, OptionInit::Defaulted);
+                            }
+                            ParsedOptionValue::Uninit => unreachable!(),
                         }
-                        ParsedOptionValue::Defaulted => {
-                            option_init_store(option, OptionInit::Defaulted);
-                        }
-                        ParsedOptionValue::Uninit => unreachable!(),
+                        true
                     }
-                    true
-                }
-            };
+                };
 
-            if won && let Some(warning) = parsed.warning {
-                match warning {
-                    OptionEnvWarning::Deprecated(legacy, name) => {
-                        warning_message(format_args!(
-                            "environment option \"mimalloc_{legacy}\" is deprecated -- use \"mimalloc_{name}\" instead.\n"
-                        ));
-                    }
-                    OptionEnvWarning::Invalid(name) => {
-                        warning_message(format_args!(
-                            "environment option mimalloc_{name} has an invalid value.\n"
-                        ));
+                if won && let Some(warning) = parsed.warning {
+                    match warning {
+                        OptionEnvWarning::Deprecated(legacy, name) => {
+                            warning_message(format_args!(
+                                "environment option \"mimalloc_{legacy}\" is deprecated -- use \"mimalloc_{name}\" instead.\n"
+                            ));
+                        }
+                        OptionEnvWarning::Invalid(name) => {
+                            warning_message(format_args!(
+                                "environment option mimalloc_{name} has an invalid value.\n"
+                            ));
+                        }
                     }
                 }
             }
         }
+
+        option_value_load(self)
     }
 
-    option_value_load(option)
-}
+    pub(crate) fn get_clamp(self, min: i64, max: i64) -> i64 {
+        self.get().clamp(min, max)
+    }
 
-pub(crate) fn option_get_clamp(option: OptionId, min: i64, max: i64) -> i64 {
-    option_get(option).clamp(min, max)
-}
-
-pub(crate) fn option_get_size(option: OptionId) -> usize {
-    let x = option_get(option);
-    let mut size = if x < 0 { 0 } else { x as usize };
-    if option_spec(option).uses_kib() {
-        match size.checked_mul(KIB) {
-            Some(bytes) if bytes <= MAX_ALLOC_SIZE => size = bytes,
-            _ => size = MAX_ALLOC_SIZE,
+    pub(crate) fn get_size(self) -> usize {
+        let x = self.get();
+        let mut size = if x < 0 { 0 } else { x as usize };
+        if option_spec(self).uses_kib() {
+            match size.checked_mul(KIB) {
+                Some(bytes) if bytes <= MAX_ALLOC_SIZE => size = bytes,
+                _ => size = MAX_ALLOC_SIZE,
+            }
         }
+        size
     }
-    size
-}
 
-pub(crate) fn option_set(option: OptionId, value: i64) {
-    let _lock = OPTIONS_LOCK.lock();
-    set_option_locked(option, value, true);
-}
+    pub(crate) fn set(self, value: i64) {
+        let _lock = OPTIONS_LOCK.lock();
+        set_option_locked(self, value, true);
+    }
 
-#[inline]
-pub(crate) fn option_is_enabled(option: OptionId) -> bool {
-    option_get(option) != 0
-}
+    #[inline]
+    pub(crate) fn is_enabled(self) -> bool {
+        self.get() != 0
+    }
 
-#[inline]
-pub(crate) fn option_set_enabled(option: OptionId, enable: bool) {
-    option_set(option, i64::from(enable));
-}
+    #[inline]
+    pub(crate) fn set_enabled(self, enable: bool) {
+        self.set(i64::from(enable));
+    }
 
-#[inline]
-pub(crate) fn option_enable(option: OptionId) {
-    option_set_enabled(option, true);
-}
+    #[inline]
+    pub(crate) fn enable(self) {
+        self.set_enabled(true);
+    }
 
-#[inline]
-pub(crate) fn option_disable(option: OptionId) {
-    option_set_enabled(option, false);
+    #[inline]
+    pub(crate) fn disable(self) {
+        self.set_enabled(false);
+    }
 }
 
 /// Test-only scope for changing process-global options. Holding one serializes the tests that
@@ -552,7 +554,7 @@ impl OptionOverrides {
         let peers = (1 << OptionId::GuardedMin.index()) | (1 << OptionId::GuardedMax.index());
         let bit = 1 << option.index();
         self.changed |= if bit & peers != 0 { peers } else { bit };
-        option_set(option, value);
+        option.set(value);
     }
 
     pub(crate) fn set_enabled(&mut self, option: OptionId, enable: bool) {

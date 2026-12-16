@@ -8,17 +8,12 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 #[cfg(feature = "guarded")]
 use crate::allocator::alloc::GuardedSampler;
-use crate::allocator::arena::ARENA_SLICE_SIZE;
-use crate::allocator::block::AtomicThreadFree;
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE, MAX_ARENAS, PAGES_DIRECT};
 use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
 use crate::allocator::memid::MemId;
 use crate::allocator::options::{self, OptionId, warning_message};
 use crate::allocator::os;
-use crate::allocator::page::{
-    AtomicPageThreadId, Page, PageKeysSlot, PagePtr, PageQueue, PageQueueKind,
-    bins::bin_block_size_const,
-};
+use crate::allocator::page::{Page, PagePtr, PageQueue, PageQueueKind, bins::bin_block_size_const};
 use crate::allocator::page_map;
 use crate::allocator::scalar::{AtomicPurgeExpire, NumaNode, PageFullRetain};
 #[cfg(rimalloc_os_process)]
@@ -40,15 +35,6 @@ pub(crate) use tls::{
     default_theap, empty_theap, main_theap_tls_peek, main_theap_tls_set, theap_cached_set,
     thread_is_initialized,
 };
-
-const fn empty_queue(kind: PageQueueKind) -> PageQueue {
-    PageQueue {
-        first: ptr::null_mut(),
-        last: ptr::null_mut(),
-        count: 0,
-        kind,
-    }
-}
 
 static PROCESS_INIT: ReentrantOnce = ReentrantOnce::new();
 static OPTIONS_POST_INIT: ReentrantOnce = ReentrantOnce::new();
@@ -93,26 +79,7 @@ static TLD_MAIN: SyncCell<Tld> = SyncCell::new(Tld {
     memid: MemId::static_mem(),
 });
 
-static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
-    xthread_id: AtomicPageThreadId::new(0),
-    free: ptr::null_mut(),
-    used: 0,
-    capacity: 0,
-    reserved: 0,
-    retire_expire: 0,
-    free_is_zero: false,
-    local_free: ptr::null_mut(),
-    xthread_free: AtomicThreadFree::empty(),
-    block_size: 0,
-    start: ptr::null_mut(),
-    keys: PageKeysSlot::ZERO,
-    theap: ptr::null_mut(),
-    heap: ptr::null_mut(),
-    next: ptr::null_mut(),
-    prev: ptr::null_mut(),
-    slice_committed: ARENA_SLICE_SIZE,
-    memid: MemId::static_mem(),
-});
+static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page::empty());
 
 /// Returns the stable address of the statically initialized empty-page sentinel.
 #[inline(always)]
@@ -127,7 +94,7 @@ pub(crate) const fn small_pages_empty() -> [*mut Page; PAGES_DIRECT] {
 }
 
 pub(crate) const fn page_queues_empty() -> [PageQueue; BIN_COUNT] {
-    let mut queues = [empty_queue(PageQueueKind::Full); BIN_COUNT];
+    let mut queues = [PageQueue::empty(PageQueueKind::Full); BIN_COUNT];
     let mut i = 0;
     while i < BIN_HUGE {
         let block_size = bin_block_size_const(i);
@@ -135,11 +102,11 @@ pub(crate) const fn page_queues_empty() -> [PageQueue; BIN_COUNT] {
             Some(kind) => kind,
             None => unreachable!(),
         };
-        queues[i] = empty_queue(kind);
+        queues[i] = PageQueue::empty(kind);
         i += 1;
     }
-    queues[BIN_HUGE] = empty_queue(PageQueueKind::Huge);
-    queues[BIN_FULL] = empty_queue(PageQueueKind::Full);
+    queues[BIN_HUGE] = PageQueue::empty(PageQueueKind::Huge);
+    queues[BIN_FULL] = PageQueue::empty(PageQueueKind::Full);
     queues
 }
 

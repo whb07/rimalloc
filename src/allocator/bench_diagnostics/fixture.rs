@@ -13,7 +13,7 @@ use crate::allocator::page::Page;
 use crate::allocator::page::{
     LocalPage, PageOwnerId, PagePtr, RemoteFreeBatch, detach_local_free_batch,
 };
-use crate::allocator::scalar::UsedBlockCount;
+use crate::allocator::scalar::{ReservedBlockCount, UsedBlockCount};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageBatchKind {
@@ -93,12 +93,11 @@ impl PageBatchBenchFixture {
             return ptr::null_mut();
         };
         unsafe {
-            let page_raw = page_storage.as_ptr();
             let page = PagePtr::from_non_null(page_storage.ptr);
-            (*page_raw).capacity = block_count as u16;
-            (*page_raw).reserved = block_count as u16;
-            (*page_raw).block_size = mem::size_of::<Block>();
-            (*page_raw).start = blocks.as_ptr().cast();
+            page.set_capacity_raw(block_count as u16);
+            page.set_reserved(ReservedBlockCount::new(block_count as u16));
+            page.set_block_size_raw(mem::size_of::<Block>());
+            page.set_start_raw(blocks.as_ptr().cast());
             page.set_keys(PageKeys::disabled());
             page.thread_id_cell()
                 .store_owner(PageOwnerId::Thread(thread_id));

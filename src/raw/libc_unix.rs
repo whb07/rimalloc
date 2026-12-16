@@ -20,7 +20,7 @@ mod c_fast_aliases {
     // Fail at compile time if any configuration or layout assumption drifts.
     const _: () = {
         use crate::allocator::config::{ENCODE_FREELIST, PADDING_ENABLED, STATS_ENABLED};
-        use crate::allocator::page::Page;
+        use crate::allocator::page::offsets as page;
         use crate::allocator::thread_heap::ThreadHeap;
         use crate::internal::DEBUG_MODE;
         assert!(!DEBUG_MODE, "rimalloc_c_malloc_fast requires !DEBUG_MODE");
@@ -37,15 +37,15 @@ mod c_fast_aliases {
             "rimalloc_c_malloc_fast requires !STATS_ENABLED"
         );
         assert!(offset_of!(ThreadHeap, pages_free_direct) == 0xf8);
-        assert!(offset_of!(Page, xthread_id) == 0x0);
-        assert!(offset_of!(Page, free) == 0x8);
-        assert!(offset_of!(Page, used) == 0x10);
-        assert!(offset_of!(Page, retire_expire) == 0x16);
-        assert!(offset_of!(Page, free_is_zero) == 0x17);
-        assert!(offset_of!(Page, xthread_free) == 0x20);
-        assert!(offset_of!(Page, block_size) == 0x28);
+        assert!(page::XTHREAD_ID == 0x0);
+        assert!(page::FREE == 0x8);
+        assert!(page::USED == 0x10);
+        assert!(page::RETIRE_EXPIRE == 0x16);
+        assert!(page::FREE_IS_ZERO == 0x17);
+        assert!(page::XTHREAD_FREE == 0x20);
+        assert!(page::BLOCK_SIZE == 0x28);
         // `sub/add word ptr [page + 0x10]`: `used` is two bytes wide.
-        assert!(offset_of!(Page, capacity) == 0x12);
+        assert!(page::CAPACITY == 0x12);
     };
 
     // Values the assembly (here and in `_Znwm`) spells as literals.
@@ -69,7 +69,7 @@ mod c_fast_aliases {
         // `or rcx, 1` / `and r8, -2` / `test al, 1`: the thread-free owner bit.
         assert!(ThreadFreeWord::OWNED_BIT == 1);
         // `mov qword ptr [rsi], rax`: a free block's link is its first word.
-        assert!(offset_of!(Block, next) == 0);
+        assert!(Block::NEXT_OFFSET == 0);
     };
 
     #[cold]

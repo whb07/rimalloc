@@ -37,12 +37,13 @@ pub(crate) mod queues;
 pub(crate) mod states;
 
 pub(crate) use batch::{BatchValidationError, RemoteFreeBatch, detach_local_free_batch};
-pub(crate) use model::{
-    AtomicPageThreadId, FreePathKind, Page, PageBlockLayout, PageBlockRange, PageKeysSlot,
-    PageOwnerId, PagePtr, ThreadId,
-};
+#[cfg(any(test, rimalloc_c_malloc_fast))]
+pub(crate) use model::offsets;
 #[cfg(test)]
-pub(crate) use model::{PageFlags, PageStart, PageThreadId};
+pub(crate) use model::{AtomicPageThreadId, PageFlags, PageStart, PageThreadId};
+pub(crate) use model::{
+    FreePathKind, Page, PageBlockLayout, PageBlockRange, PageOwnerId, PagePtr, ThreadId,
+};
 pub(crate) use queues::{
     FullPageQueue, FullQueue, HugePageQueue, NormalPageQueue, NormalQueue, PageQueue,
     PageQueueKind, PageQueuePtr, QueuedPage,

@@ -1822,26 +1822,27 @@ mod claim_tests {
             ptr::addr_of_mut!((*arena_pages.as_mut_ptr()).pages).write(bitmap);
             let mut backing = MaybeUninit::<u8>::uninit();
             let mut page_meta = MaybeUninit::<Page>::zeroed();
-            ptr::addr_of_mut!((*page_meta.as_mut_ptr()).block_size).write(128);
+            let page_meta_ptr = PagePtr::new_unchecked(page_meta.as_mut_ptr());
+            page_meta_ptr.set_block_size_raw(128);
 
             let arena_pages_nn = NonNull::new_unchecked(arena_pages.as_mut_ptr());
             let backing_nn = NonNull::new_unchecked(backing.as_mut_ptr());
             let mut pending = PendingFreshPage::new(backing_nn, 1, MemId::none());
             assert!(pending.install_heap_page_bit(arena_pages_nn, 5));
-            pending.set_separate_page_meta(PagePtr::new_unchecked(page_meta.as_mut_ptr()));
+            pending.set_separate_page_meta(page_meta_ptr);
             assert!(Bitmap::from_raw(bitmap).is_set(5));
 
             drop(pending);
             assert!(Bitmap::from_raw(bitmap).all_clear(5, 1));
-            assert_eq!((*page_meta.as_ptr()).block_size, 0);
+            assert_eq!(page_meta_ptr.block_size_raw(), 0);
 
-            ptr::addr_of_mut!((*page_meta.as_mut_ptr()).block_size).write(256);
+            page_meta_ptr.set_block_size_raw(256);
             let mut reused = PendingFreshPage::new(backing_nn, 1, MemId::none());
             assert!(reused.install_heap_page_bit(arena_pages_nn, 5));
-            reused.set_separate_page_meta(PagePtr::new_unchecked(page_meta.as_mut_ptr()));
+            reused.set_separate_page_meta(page_meta_ptr);
             drop(reused);
             assert!(Bitmap::from_raw(bitmap).all_clear(5, 1));
-            assert_eq!((*page_meta.as_ptr()).block_size, 0);
+            assert_eq!(page_meta_ptr.block_size_raw(), 0);
         }
     }
 

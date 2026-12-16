@@ -1,7 +1,7 @@
 //! Page queues (`PageQueue`, `PageQueuePtr`, typed queue witnesses) and link/cache operations.
 
 use core::marker::PhantomData;
-use core::ptr;
+use core::ptr::{self, NonNull};
 
 use super::bins::{bin_from_block_size, direct_bin_from_size};
 use super::model::{Page, PagePtr};
@@ -51,10 +51,22 @@ impl PageQueueKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageQueue {
-    pub first: *mut Page,
-    pub last: *mut Page,
-    pub count: usize,
-    pub kind: PageQueueKind,
+    first: Option<NonNull<Page>>,
+    last: Option<NonNull<Page>>,
+    count: usize,
+    kind: PageQueueKind,
+}
+
+impl PageQueue {
+    /// An empty queue of `kind`.
+    pub(crate) const fn empty(kind: PageQueueKind) -> Self {
+        Self {
+            first: None,
+            last: None,
+            count: 0,
+            kind,
+        }
+    }
 }
 
 define_ptr_wrapper!(
@@ -72,7 +84,7 @@ impl PageQueuePtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the initialized queue live and its first-page
         // link stable under queue ownership while the pointer value is copied.
-        PagePtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).first)) })
+        unsafe { ptr::read(ptr::addr_of!((*raw).first)) }.map(PagePtr::from_non_null)
     }
 
     /// # Safety
@@ -82,10 +94,14 @@ impl PageQueuePtr {
     #[inline(always)]
     pub(crate) unsafe fn set_first(self, first: Option<PagePtr>) {
         let raw = self.as_ptr();
-        let first = first.map(PagePtr::as_ptr).unwrap_or(ptr::null_mut());
         // SAFETY: the live queue participates in the caller-owned transition;
         // its head field is exclusive and `first` is not dereferenced here.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).first), first) };
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*raw).first),
+                first.map(PagePtr::as_non_null),
+            )
+        };
     }
 
     /// # Safety
@@ -95,7 +111,7 @@ impl PageQueuePtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the initialized queue live and its last-page
         // link stable under queue ownership while the pointer value is copied.
-        PagePtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).last)) })
+        unsafe { ptr::read(ptr::addr_of!((*raw).last)) }.map(PagePtr::from_non_null)
     }
 
     /// # Safety
@@ -105,10 +121,14 @@ impl PageQueuePtr {
     #[inline(always)]
     pub(crate) unsafe fn set_last(self, last: Option<PagePtr>) {
         let raw = self.as_ptr();
-        let last = last.map(PagePtr::as_ptr).unwrap_or(ptr::null_mut());
         // SAFETY: the live queue participates in the caller-owned transition;
         // its tail field is exclusive and `last` is not dereferenced here.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).last), last) };
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*raw).last),
+                last.map(PagePtr::as_non_null),
+            )
+        };
     }
 
     /// Iterate over all pages currently linked in this queue.
@@ -166,6 +186,20 @@ impl PageQueuePtr {
     pub(crate) unsafe fn set_count(self, count: usize) {
         let raw = self.as_ptr();
         unsafe { ptr::write(ptr::addr_of_mut!((*raw).count), count) };
+    }
+
+    /// Empties the queue without touching its pages; the caller takes them over.
+    ///
+    /// # Safety
+    /// The page-queue pointer must refer to writable page-queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn clear(self) {
+        let raw = self.as_ptr();
+        unsafe {
+            ptr::write(ptr::addr_of_mut!((*raw).first), None);
+            ptr::write(ptr::addr_of_mut!((*raw).last), None);
+            ptr::write(ptr::addr_of_mut!((*raw).count), 0);
+        }
     }
 
     /// # Safety
@@ -924,6 +958,7 @@ impl QueuedPage<NormalQueue> {
 #[cfg(test)]
 mod tests {
     use core::mem::MaybeUninit;
+    use core::ptr::NonNull;
 
     use super::*;
     use crate::allocator::init::{empty_page, page_queues_empty, small_pages_empty};
@@ -955,7 +990,7 @@ mod tests {
             let full = PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[BIN_FULL]));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
-                (*page).theap = theap;
+                (*page).theap = NonNull::new(theap);
                 (*page).block_size = block_size.get();
                 let page_ptr = PagePtr::new_unchecked(page);
                 page_ptr.thread_id_cell().store_raw(thread_id);
@@ -1074,7 +1109,7 @@ mod tests {
             ));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
-                (*page).theap = theap;
+                (*page).theap = NonNull::new(theap);
                 let page_ptr = PagePtr::new_unchecked(page);
                 page_ptr.thread_id_cell().store_raw(thread_id);
                 page_ptr
@@ -1182,7 +1217,7 @@ mod tests {
             let full = PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[BIN_FULL]));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
-                (*page).theap = theap;
+                (*page).theap = NonNull::new(theap);
                 (*page).block_size = block_size.get();
                 let page_ptr = PagePtr::new_unchecked(page);
                 page_ptr.thread_id_cell().store_raw(thread_id);
@@ -1264,7 +1299,7 @@ mod tests {
                 PageQueuePtr::new_unchecked(ptr::addr_of_mut!((*theap).pages[bin.as_usize()]));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
-                (*page).theap = theap;
+                (*page).theap = NonNull::new(theap);
                 (*page).block_size = block_size.get();
                 let page_ptr = PagePtr::new_unchecked(page);
                 page_ptr.thread_id_cell().store_raw(thread_id);
@@ -1353,12 +1388,7 @@ mod tests {
     }
 
     fn with_queue(kind: PageQueueKind, f: impl FnOnce(PageQueuePtr)) {
-        let mut queue = PageQueue {
-            first: ptr::null_mut(),
-            last: ptr::null_mut(),
-            count: 0,
-            kind,
-        };
+        let mut queue = PageQueue::empty(kind);
         unsafe {
             f(PageQueuePtr::new_unchecked(ptr::addr_of_mut!(queue)));
         }
@@ -1373,8 +1403,8 @@ mod tests {
         let mut page = MaybeUninit::<Page>::zeroed();
         let page_raw = page.as_mut_ptr();
         let mut queue = PageQueue {
-            first: if linked { page_raw } else { ptr::null_mut() },
-            last: if linked { page_raw } else { ptr::null_mut() },
+            first: if linked { NonNull::new(page_raw) } else { None },
+            last: if linked { NonNull::new(page_raw) } else { None },
             count: usize::from(linked),
             kind: queue_kind,
         };
@@ -1482,13 +1512,13 @@ mod tests {
             let theap_raw = theap.as_mut_ptr();
             let queue_raw = ptr::addr_of_mut!((*theap_raw).pages[BIN_FULL]);
             let page_ptr = PagePtr::new_unchecked(page_raw);
-            (*page_raw).theap = theap_raw;
+            (*page_raw).theap = NonNull::new(theap_raw);
             page_ptr
                 .thread_id_cell()
                 .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
             (*queue_raw).kind = PageQueueKind::Full;
-            (*queue_raw).first = page_raw;
-            (*queue_raw).last = page_raw;
+            (*queue_raw).first = NonNull::new(page_raw);
+            (*queue_raw).last = NonNull::new(page_raw);
             (*queue_raw).count = 1;
             let queue_ptr = PageQueuePtr::new_unchecked(queue_raw);
             let full_page = FullPage::new_unchecked(page_ptr);

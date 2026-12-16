@@ -24,7 +24,13 @@ pub(crate) use padding::{Padding, PaddingCanary, PaddingDelta, PaddingPtr};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Block {
-    pub next: usize,
+    pub(in crate::allocator::block) next: usize,
+}
+
+impl Block {
+    /// Byte offset of the encoded link word; the release assembly writes it.
+    #[cfg(rimalloc_c_malloc_fast)]
+    pub(crate) const NEXT_OFFSET: usize = core::mem::offset_of!(Block, next);
 }
 
 define_ptr_wrapper!(
@@ -255,11 +261,11 @@ unsafe fn block_next_with_keys(page: PagePtr, block: BlockPtr, keys: PageKeys) -
         tracking::mem_defined(block.as_ptr(), size_of::<Block>());
     }
     let link = unsafe { EncodedWord::read_from(block) };
-    // Derive the decoded next block's provenance from `(*page).start` (the
+    // Derive the decoded next block's provenance from the page start (the
     // page's root mutable backing pointer) rather than `block`, so narrowed
     // provenance from a freed `Box<T>` / `&mut T` / `&Block` is never
     // propagated onto subsequent blocks in the free list.
-    let provenance = unsafe { ptr::read(ptr::addr_of!((*page.as_ptr()).start)) }.cast::<Block>();
+    let provenance = unsafe { page.start_raw() }.cast::<Block>();
     let next = if ENCODE_FREELIST {
         link.decode_raw(provenance, page, keys)
     } else {
@@ -533,9 +539,9 @@ mod tests {
             let raw_page = page.as_mut_ptr();
             let page_ptr = PagePtr::new_unchecked(raw_page);
             page_ptr.set_keys(PageKeys::from_raw([0x1234_5678, 0x8765_4321]));
-            ptr::addr_of_mut!((*raw_page).start).write(ptr::addr_of_mut!(block).cast());
-            ptr::addr_of_mut!((*raw_page).free).write(ptr::addr_of_mut!(block));
-            ptr::addr_of_mut!((*raw_page).used).write(0);
+            page_ptr.set_start_raw(ptr::addr_of_mut!(block).cast());
+            page_ptr.set_free_raw(ptr::addr_of_mut!(block));
+            page_ptr.set_used(crate::allocator::scalar::UsedBlockCount::new(0));
             let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
             block_ptr.set_next(page_ptr, None);
 
@@ -558,8 +564,8 @@ mod tests {
             let raw_page = page.as_mut_ptr();
             let page_ptr = PagePtr::new_unchecked(raw_page);
             page_ptr.set_keys(PageKeys::from_raw([0x1234_5678, 0x8765_4321]));
-            ptr::addr_of_mut!((*raw_page).start).write(ptr::addr_of_mut!(block).cast());
-            ptr::addr_of_mut!((*raw_page).free).write(ptr::null_mut());
+            page_ptr.set_start_raw(ptr::addr_of_mut!(block).cast());
+            page_ptr.set_free_raw(ptr::null_mut());
 
             let local_page = LocalPage::new_unchecked(page_ptr);
             let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
@@ -580,7 +586,7 @@ mod tests {
             let page_ptr = PagePtr::new_unchecked(raw_page);
             let blocks_base = blocks.as_mut_ptr();
             page_ptr.set_keys(PageKeys::from_raw([0x1234_5678, 0x8765_4321]));
-            ptr::addr_of_mut!((*raw_page).start).write(blocks_base.cast());
+            page_ptr.set_start_raw(blocks_base.cast());
 
             let second = BlockPtr::new_unchecked(blocks_base.add(1));
             BlockPtr::new_unchecked(blocks_base).set_next(page_ptr, Some(second));

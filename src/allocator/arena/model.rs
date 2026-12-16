@@ -593,22 +593,19 @@ mod tests {
                 crate::allocator::memid::InitiallyZero(false),
                 crate::allocator::memid::Pinned(false),
             );
-            ptr::addr_of_mut!((*page_raw).xthread_free).write(
-                crate::allocator::block::AtomicThreadFree::new(
-                    crate::allocator::block::ThreadFreeWord::from_parts(
-                        None,
-                        crate::allocator::block::ThreadFreeOwner::Owned,
-                    ),
-                ),
-            );
-            ptr::addr_of_mut!((*page_raw).heap).write(heap_raw);
             let page_ptr = PagePtr::new_unchecked(page_raw);
+            page_ptr.init_thread_free(crate::allocator::block::AtomicThreadFree::new(
+                crate::allocator::block::ThreadFreeWord::from_parts(
+                    None,
+                    crate::allocator::block::ThreadFreeOwner::Owned,
+                ),
+            ));
+            page_ptr.set_heap(HeapPtr::new(heap_raw));
 
-            ptr::addr_of_mut!((*page_ptr.as_ptr()).memid)
-                .write(crate::allocator::memid::MemId::none());
+            page_ptr.set_memid(crate::allocator::memid::MemId::none());
             assert!(PageArenaMembership::from_page(page_ptr).is_none());
 
-            ptr::addr_of_mut!((*page_ptr.as_ptr()).memid).write(arena_memid);
+            page_ptr.set_memid(arena_memid);
             assert!(PageArenaMembership::from_page(page_ptr).is_none());
 
             (*heap_raw).arena_pages[0].store(arena_pages_raw, Ordering::Release);

@@ -7,7 +7,7 @@ use crate::allocator::page::{AtomicPageThreadId, PageFlags, PageOwnerId, PageThr
 use crate::allocator::scalar::DirectBin;
 use crate::allocator::thread_heap::ThreadHeap;
 use crate::allocator::thread_heap::ThreadHeapPtr;
-use core::{mem::MaybeUninit, ptr};
+use core::{mem::MaybeUninit, ptr, ptr::NonNull};
 
 fn with_page<R>(xthread_id: usize, f: impl FnOnce(PagePtr) -> R) -> R {
     let mut page = MaybeUninit::<Page>::uninit();
@@ -40,8 +40,8 @@ fn active_available_and_pop_free_block_update_page_state() {
     let mut block = Block::default();
     unsafe {
         let raw = page.as_mut_ptr();
-        ptr::addr_of_mut!((*raw).start).write(ptr::addr_of_mut!(block).cast());
-        ptr::addr_of_mut!((*raw).free).write(ptr::addr_of_mut!(block));
+        ptr::addr_of_mut!((*raw).start).write(NonNull::new(ptr::addr_of_mut!(block).cast()));
+        ptr::addr_of_mut!((*raw).free).write(NonNull::new(ptr::addr_of_mut!(block)));
         ptr::addr_of_mut!((*raw).used).write(0);
         let page_ptr = PagePtr::new_unchecked(raw);
         page_ptr.set_keys(crate::allocator::block::PageKeys::from_raw([0, 0]));
@@ -55,7 +55,7 @@ fn active_available_and_pop_free_block_update_page_state() {
         let (allocated, active_again) = available.pop_free_block();
         assert_eq!(allocated.as_ptr().as_ptr(), ptr::addr_of_mut!(block));
         assert_eq!(active_again.page().as_ptr(), raw);
-        assert!((*raw).free.is_null());
+        assert!((*raw).free.is_none());
         assert_eq!((*raw).used, 1);
         let active_again = active_again
             .try_available()
@@ -70,8 +70,8 @@ fn owner_push_free_block_updates_free_list_zero_flag_and_used_count() {
     let mut block = Block::default();
     unsafe {
         let raw = page.as_mut_ptr();
-        ptr::addr_of_mut!((*raw).start).write(ptr::addr_of_mut!(block).cast());
-        ptr::addr_of_mut!((*raw).free).write(ptr::null_mut());
+        ptr::addr_of_mut!((*raw).start).write(NonNull::new(ptr::addr_of_mut!(block).cast()));
+        ptr::addr_of_mut!((*raw).free).write(None);
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
         ptr::addr_of_mut!((*raw).used).write(1);
         let page_ptr = PagePtr::new_unchecked(raw);
@@ -83,7 +83,7 @@ fn owner_push_free_block_updates_free_list_zero_flag_and_used_count() {
 
         assert_eq!(used.get(), 0);
         assert_eq!((*raw).used, 0);
-        assert_eq!((*raw).free, block_ptr.as_ptr());
+        assert_eq!((*raw).free, NonNull::new(block_ptr.as_ptr()));
         assert!(!(*raw).free_is_zero);
         assert!(crate::allocator::block::block_next(page_ptr, block_ptr).is_null());
     }
@@ -109,14 +109,14 @@ fn recycled_available_publication_updates_coupled_page_fields() {
         ptr::addr_of_mut!((*raw).xthread_free).write(AtomicThreadFree::new(
             ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned),
         ));
-        ptr::addr_of_mut!((*raw).free).write(ptr::null_mut());
-        ptr::addr_of_mut!((*raw).local_free).write(local_head.as_ptr());
+        ptr::addr_of_mut!((*raw).free).write(None);
+        ptr::addr_of_mut!((*raw).local_free).write(NonNull::new(local_head.as_ptr()));
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
 
         let local_owner = LocalPage::new_unchecked(page_ptr);
         local_owner.transfer_local_to_available(LocalFreeList::from_head(local_head));
-        assert_eq!((*raw).free, local_head.as_ptr());
-        assert!((*raw).local_free.is_null());
+        assert_eq!((*raw).free, NonNull::new(local_head.as_ptr()));
+        assert!((*raw).local_free.is_none());
         assert!(!(*raw).free_is_zero);
     }
 
@@ -135,14 +135,14 @@ fn recycled_available_publication_updates_coupled_page_fields() {
         ptr::addr_of_mut!((*raw).xthread_free).write(AtomicThreadFree::new(
             ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned),
         ));
-        ptr::addr_of_mut!((*raw).free).write(ptr::null_mut());
-        ptr::addr_of_mut!((*raw).local_free).write(ptr::null_mut());
+        ptr::addr_of_mut!((*raw).free).write(None);
+        ptr::addr_of_mut!((*raw).local_free).write(None);
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
 
         let abandoned_owner = OwnedAbandonedPage::new_unchecked(page_ptr);
         abandoned_owner.publish_recycled_available(AvailableFreeList::from_head(spliced_head));
-        assert_eq!((*raw).free, spliced_head.as_ptr());
-        assert!((*raw).local_free.is_null());
+        assert_eq!((*raw).free, NonNull::new(spliced_head.as_ptr()));
+        assert!((*raw).local_free.is_none());
         assert!(!(*raw).free_is_zero);
     }
 }
@@ -166,16 +166,16 @@ fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
         let local_head = BlockPtr::new_unchecked(ptr::addr_of_mut!(existing_local));
         ptr::addr_of_mut!((*raw).xthread_id).write(AtomicPageThreadId::new(local_id));
         ptr::addr_of_mut!((*raw).xthread_free).write(AtomicThreadFree::new(unowned));
-        ptr::addr_of_mut!((*raw).free).write(available_head.as_ptr());
-        ptr::addr_of_mut!((*raw).local_free).write(local_head.as_ptr());
+        ptr::addr_of_mut!((*raw).free).write(NonNull::new(available_head.as_ptr()));
+        ptr::addr_of_mut!((*raw).local_free).write(NonNull::new(local_head.as_ptr()));
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
 
         let available = LocalPage::new_unchecked(page)
             .try_ensure_available()
             .expect("existing available head must succeed");
         assert_eq!(available.page(), page);
-        assert_eq!((*raw).free, available_head.as_ptr());
-        assert_eq!((*raw).local_free, local_head.as_ptr());
+        assert_eq!((*raw).free, NonNull::new(available_head.as_ptr()));
+        assert_eq!((*raw).local_free, NonNull::new(local_head.as_ptr()));
         assert!((*raw).free_is_zero);
     }
 
@@ -193,8 +193,8 @@ fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
             .try_ensure_available()
             .expect_err("empty local page must preserve its owner witness");
         assert_eq!(local.page(), page);
-        assert!((*raw).free.is_null());
-        assert!((*raw).local_free.is_null());
+        assert!((*raw).free.is_none());
+        assert!((*raw).local_free.is_none());
         assert!((*raw).free_is_zero);
     }
 
@@ -208,15 +208,15 @@ fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
         let local_head = BlockPtr::new_unchecked(ptr::addr_of_mut!(transfer_block));
         ptr::addr_of_mut!((*raw).xthread_id).write(AtomicPageThreadId::new(local_id));
         ptr::addr_of_mut!((*raw).xthread_free).write(AtomicThreadFree::new(unowned));
-        ptr::addr_of_mut!((*raw).local_free).write(local_head.as_ptr());
+        ptr::addr_of_mut!((*raw).local_free).write(NonNull::new(local_head.as_ptr()));
         ptr::addr_of_mut!((*raw).free_is_zero).write(true);
 
         let available = LocalPage::new_unchecked(page)
             .try_ensure_available()
             .expect("non-empty local list must become available");
         assert_eq!(available.page(), page);
-        assert_eq!((*raw).free, local_head.as_ptr());
-        assert!((*raw).local_free.is_null());
+        assert_eq!((*raw).free, NonNull::new(local_head.as_ptr()));
+        assert!((*raw).local_free.is_none());
         assert!(!(*raw).free_is_zero);
     }
 }
@@ -243,14 +243,14 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
 
         assert!(owner.direct_available_page(bin).is_none());
 
-        ptr::addr_of_mut!((*page_raw).theap).write(theap_raw);
+        ptr::addr_of_mut!((*page_raw).theap).write(NonNull::new(theap_raw));
         ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(local_id));
         ptr::addr_of_mut!((*page_raw).xthread_free).write(AtomicThreadFree::new(unowned));
         (*theap_raw).pages_free_direct[bin.as_usize()] = page_raw;
         assert!(owner.direct_available_page(bin).is_none());
 
         let free = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
-        ptr::addr_of_mut!((*page_raw).free).write(free.as_ptr());
+        ptr::addr_of_mut!((*page_raw).free).write(NonNull::new(free.as_ptr()));
         let available = owner
             .direct_available_page(bin)
             .expect("non-empty direct page must be immediately available");
@@ -335,7 +335,7 @@ fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
         ptr::addr_of_mut!((*page_raw).xthread_free).write(AtomicThreadFree::new(
             ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned),
         ));
-        ptr::addr_of_mut!((*page_raw).theap).write(theap_raw);
+        ptr::addr_of_mut!((*page_raw).theap).write(NonNull::new(theap_raw));
         let page_ptr = PagePtr::new_unchecked(page_raw);
         page_ptr.set_queue_next(None);
         page_ptr.set_queue_prev(None);

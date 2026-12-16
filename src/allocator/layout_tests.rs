@@ -196,21 +196,26 @@ fn secure_feature_constants_follow_c_mode_rules() {
 
 #[test]
 fn raw_page_layout_matches_release_audit_offsets() {
-    assert_eq!(offset_of!(Page, free), 0x08);
-    assert_eq!(offset_of!(Page, used), 0x10);
-    assert_eq!(offset_of!(Page, local_free), 0x18);
-    assert_eq!(offset_of!(Page, xthread_free), 0x20);
-    assert_eq!(offset_of!(Page, block_size), 0x28);
-    assert_eq!(offset_of!(Page, start), 0x30);
+    use crate::allocator::page::offsets;
+    assert_eq!(offsets::XTHREAD_ID, 0x00);
+    assert_eq!(offsets::FREE, 0x08);
+    assert_eq!(offsets::USED, 0x10);
+    assert_eq!(offsets::CAPACITY, 0x12);
+    assert_eq!(offsets::RETIRE_EXPIRE, 0x16);
+    assert_eq!(offsets::FREE_IS_ZERO, 0x17);
+    assert_eq!(offsets::LOCAL_FREE, 0x18);
+    assert_eq!(offsets::XTHREAD_FREE, 0x20);
+    assert_eq!(offsets::BLOCK_SIZE, 0x28);
+    assert_eq!(offsets::START, 0x30);
     if PADDING_ENABLED {
         assert_eq!(size_of::<Page>(), 0x88);
-        assert_eq!(offset_of!(Page, keys), 0x38);
-        assert_eq!(offset_of!(Page, theap), 0x48);
-        assert_eq!(offset_of!(Page, memid), 0x70);
+        assert_eq!(offsets::KEYS, 0x38);
+        assert_eq!(offsets::THEAP, 0x48);
+        assert_eq!(offsets::MEMID, 0x70);
     } else {
         assert_eq!(size_of::<Page>(), 0x78);
-        assert_eq!(offset_of!(Page, theap), 0x38);
-        assert_eq!(offset_of!(Page, memid), 0x60);
+        assert_eq!(offsets::THEAP, 0x38);
+        assert_eq!(offsets::MEMID, 0x60);
     }
 }
 

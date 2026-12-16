@@ -15,6 +15,11 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   packed words when the distinction prevents invalid internal calls.
 - Pointer wrappers are non-null identities with explicit accessors. Allocator
   metadata wrappers do not implement `Deref` or `DerefMut`.
+- Metadata structs (`Page`, `PageQueue`, `Block`) keep their fields private to
+  their module tree, so the `*Ptr` accessors are the only way in. Nullable
+  pointer fields are `Option<NonNull<T>>`, which has the layout of `*mut T`
+  (`None` is null); offsets the release assembly hard-codes are exported as
+  constants (`page::offsets`, `Block::NEXT_OFFSET`) and asserted there.
 - Linear capabilities represent validated pointers, page state, queue
   membership, detached lists, and ownership transitions. They implement
   neither `Copy` nor `Clone`.

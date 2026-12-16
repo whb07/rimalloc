@@ -429,10 +429,8 @@ mod tests {
         let initial = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned);
         let mut page = MaybeUninit::<Page>::uninit();
         let raw_page = page.as_mut_ptr();
-        unsafe {
-            ptr::addr_of_mut!((*raw_page).xthread_free).write(AtomicThreadFree::new(initial))
-        };
         let page = unsafe { PagePtr::new_unchecked(raw_page) };
+        unsafe { page.init_thread_free(AtomicThreadFree::new(initial)) };
         let field = unsafe { page.thread_free_cell() };
 
         let published = loop {
@@ -466,8 +464,8 @@ mod tests {
         let stale = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned);
         let mut page = MaybeUninit::<Page>::uninit();
         let raw_page = page.as_mut_ptr();
-        unsafe { ptr::addr_of_mut!((*raw_page).xthread_free).write(AtomicThreadFree::new(live)) };
         let page = unsafe { PagePtr::new_unchecked(raw_page) };
+        unsafe { page.init_thread_free(AtomicThreadFree::new(live)) };
         let field = unsafe { page.thread_free_cell() };
 
         match field.try_push(stale, block) {
@@ -484,12 +482,14 @@ mod tests {
         let mut local = Block::default();
         unsafe {
             let raw_page = page.as_mut_ptr();
-            ptr::addr_of_mut!((*raw_page).xthread_free).write(AtomicThreadFree::new(
-                ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned),
-            ));
-            ptr::addr_of_mut!((*raw_page).local_free).write(ptr::addr_of_mut!(local));
-
             let page_ptr = PagePtr::new_unchecked(raw_page);
+            page_ptr.init_thread_free(AtomicThreadFree::new(ThreadFreeWord::from_parts(
+                None,
+                ThreadFreeOwner::Owned,
+            )));
+            page_ptr.set_local_free(crate::allocator::block::LocalFreeList::from_raw(
+                ptr::addr_of_mut!(local),
+            ));
             let remote = page_ptr.thread_free_cell().detach_head();
             assert!(remote.head().is_none());
 

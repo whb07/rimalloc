@@ -447,12 +447,12 @@ mod os_abandoned {
 
         #[inline(always)]
         unsafe fn prev_slot(node: NonNull<Page>) -> *mut *mut Page {
-            unsafe { ptr::addr_of_mut!((*node.as_ptr()).prev) }
+            unsafe { PagePtr::from_non_null(node).link_slots().prev.cast() }
         }
 
         #[inline(always)]
         unsafe fn next_slot(node: NonNull<Page>) -> *mut *mut Page {
-            unsafe { ptr::addr_of_mut!((*node.as_ptr()).next) }
+            unsafe { PagePtr::from_non_null(node).link_slots().next.cast() }
         }
     }
 

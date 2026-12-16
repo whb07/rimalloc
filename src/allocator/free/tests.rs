@@ -29,27 +29,21 @@ impl FreeFixture {
         unsafe {
             let page = fixture.page.as_mut_ptr();
             let page_ptr = PagePtr::new_unchecked(page);
-            ptr::addr_of_mut!((*page).xthread_id).write(
-                crate::allocator::page::AtomicPageThreadId::new(
-                    PageThreadId::from_parts(owner, flags).raw(),
-                ),
-            );
+            page_ptr.init_thread_id(crate::allocator::page::AtomicPageThreadId::new(
+                PageThreadId::from_parts(owner, flags).raw(),
+            ));
             page_ptr.set_free(AvailableFreeList::from_raw(ptr::null_mut()));
-            ptr::addr_of_mut!((*page).used).write(2);
-            ptr::addr_of_mut!((*page).capacity).write(2);
-            ptr::addr_of_mut!((*page).reserved).write(2);
-            ptr::addr_of_mut!((*page).retire_expire).write(1);
-            ptr::addr_of_mut!((*page).free_is_zero).write(false);
+            page_ptr.set_reserved(crate::allocator::scalar::ReservedBlockCount::new(2));
+            page_ptr.set_capacity_raw(2);
+            page_ptr.set_used(crate::allocator::scalar::UsedBlockCount::new(2));
+            page_ptr.set_retire_expire(core::num::NonZeroU8::new(1));
+            page_ptr.set_free_is_zero(false);
             page_ptr.set_local_free(LocalFreeList::empty());
-            ptr::addr_of_mut!((*page).xthread_free).write(
-                crate::allocator::block::AtomicThreadFree::new(ThreadFreeWord::from_parts(
-                    None,
-                    ThreadFreeOwner::Owned,
-                )),
-            );
-            ptr::addr_of_mut!((*page).block_size).write(2 * core::mem::size_of::<Block>());
-            ptr::addr_of_mut!((*page).start)
-                .write(ptr::addr_of_mut!(fixture.blocks[0]).cast::<u8>());
+            page_ptr.init_thread_free(crate::allocator::block::AtomicThreadFree::new(
+                ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned),
+            ));
+            page_ptr.set_block_size_raw(2 * core::mem::size_of::<Block>());
+            page_ptr.set_start_raw(ptr::addr_of_mut!(fixture.blocks[0]).cast::<u8>());
             page_ptr.set_keys(crate::allocator::block::PageKeys::from_raw([0, 0]));
         }
         fixture
@@ -57,9 +51,9 @@ impl FreeFixture {
 
     fn page(&mut self) -> PagePtr {
         unsafe {
-            ptr::addr_of_mut!((*self.page.as_mut_ptr()).start)
-                .write(ptr::addr_of_mut!(self.blocks[0]).cast::<u8>());
-            PagePtr::new_unchecked(self.page.as_mut_ptr())
+            let page = PagePtr::new_unchecked(self.page.as_mut_ptr());
+            page.set_start_raw(ptr::addr_of_mut!(self.blocks[0]).cast::<u8>());
+            page
         }
     }
 
@@ -278,10 +272,10 @@ fn free_routes_flagged_pages_through_generic_free() {
             aligned.push(p);
             assert!(aligned.len() < 64, "no interior-pointer page produced");
         };
-        let page = page_map::lookup(interior).expect("interior page").as_ptr();
-        let used = (*page).used;
+        let page = page_map::lookup(interior).expect("interior page");
+        let used = page.used().get();
         free(interior);
-        assert_eq!((*page).used, used - 1);
+        assert_eq!(page.used().get(), used - 1);
         for p in aligned {
             free(p);
         }
@@ -289,11 +283,10 @@ fn free_routes_flagged_pages_through_generic_free() {
         // A filled page goes to the full queue, or is abandoned once other threads exist.
         let blocks: std::vec::Vec<_> = (0..512).map(|_| malloc(1024)).collect();
         let page_ptr = page_map::lookup(blocks[0]).expect("allocated page");
-        let page = page_ptr.as_ptr();
         if page_ptr.is_in_full() {
-            let used = (*page).used;
+            let used = page_ptr.used().get();
             free(blocks[0]);
-            assert_eq!((*page).used, used - 1);
+            assert_eq!(page_ptr.used().get(), used - 1);
             assert!(!page_ptr.is_in_full());
         } else {
             assert!(page_ptr.is_abandoned());

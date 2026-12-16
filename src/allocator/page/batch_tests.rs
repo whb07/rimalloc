@@ -1,3 +1,5 @@
+use core::ptr::NonNull;
+
 use super::*;
 use crate::allocator::block::Block;
 use crate::allocator::page::{AvailablePage, LocalPage, OwnedAbandonedPage, Page};
@@ -41,7 +43,7 @@ impl SyntheticPage {
             (*raw_page).capacity = SYNTHETIC_CAPACITY as u16;
             (*raw_page).reserved = SYNTHETIC_CAPACITY as u16;
             (*raw_page).block_size = core::mem::size_of::<Block>();
-            (*raw_page).start = self.blocks.cast();
+            (*raw_page).start = NonNull::new(self.blocks.cast());
             page.set_keys(crate::allocator::block::PageKeys::disabled());
             page.thread_free_cell()
                 .store_relaxed(crate::allocator::block::ThreadFreeWord::owned_empty());

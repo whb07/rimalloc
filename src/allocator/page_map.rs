@@ -925,11 +925,11 @@ mod tests {
             // SAFETY: synthetic page metadata stays live on the stack; `slice_range`
             // reads only `start`, `block_size`, and `reserved` without dereferencing `start`.
             let span = unsafe {
-                ptr::addr_of_mut!((*raw).start)
-                    .write(ptr::without_provenance_mut::<u8>(page_start_addr));
-                ptr::addr_of_mut!((*raw).block_size).write(block_size);
-                ptr::addr_of_mut!((*raw).reserved).write(reserved);
-                slice_range(PagePtr::new_unchecked(raw)).expect("valid page map coords")
+                let page = PagePtr::new_unchecked(raw);
+                page.set_start_raw(ptr::without_provenance_mut::<u8>(page_start_addr));
+                page.set_block_size_raw(block_size);
+                page.set_reserved(crate::allocator::scalar::ReservedBlockCount::new(reserved));
+                slice_range(page).expect("valid page map coords")
             };
 
             let registered_first_slice =

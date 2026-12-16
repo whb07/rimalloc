@@ -1123,10 +1123,9 @@ impl ThreadHeapPtr {
                 empty_page(),
             );
             for pq in &mut (*theap).pages {
-                let pages = PageQueuePtr::new_unchecked(pq).iter();
-                pq.first = ptr::null_mut();
-                pq.last = ptr::null_mut();
-                pq.count = 0;
+                let queue = PageQueuePtr::new_unchecked(pq);
+                let pages = queue.iter();
+                queue.clear();
                 for page_ptr in pages {
                     let _ = page_ptr.thread_free_cell().claim_ownership();
                     page_ptr.set_queue_next(None);
@@ -1534,12 +1533,12 @@ mod tests {
             let second = PagePtr::new_unchecked(second_raw);
             let full = PagePtr::new_unchecked(full_raw);
             for page in [first, second] {
-                (*page.as_ptr()).theap = theap_raw;
-                (*page.as_ptr()).block_size = block_size.get();
+                page.set_theap_raw(theap_raw);
+                page.set_block_size_raw(block_size.get());
                 page.thread_id_cell().store_raw(active_owner);
             }
-            (*full_raw).theap = theap_raw;
-            (*full_raw).block_size = block_size.get();
+            full.set_theap_raw(theap_raw);
+            full.set_block_size_raw(block_size.get());
             full.thread_id_cell().store_raw(full_owner);
             first.set_queue_prev(None);
             first.set_queue_next(Some(second));

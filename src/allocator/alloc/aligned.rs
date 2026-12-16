@@ -28,7 +28,7 @@ use crate::allocator::page::{
 };
 use crate::allocator::page_map;
 use crate::allocator::ptr::{ptr_align_up, ptr_is_aligned};
-use crate::allocator::scalar::{Alignment, DiagnosticError, RequestedSize};
+use crate::allocator::scalar::{Alignment, DiagnosticError, HugeAlignment, RequestedSize};
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapProbe, ThreadHeapPtr, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::{DEBUG_MODE, GUARDED_MODE, alloc_debug_assert};
@@ -142,20 +142,19 @@ impl ThreadHeapLocal<'_> {
 }
 
 impl ThreadHeapProbe<'_> {
-    /// # Safety
-    /// Under `guarded` the heap must be initialized, as
-    /// [`ThreadHeapProbe::alloc_aligned_request`] ensures.
+    /// Allocates with guarded sampling paused, so an over-allocated aligned
+    /// block is never itself a guarded one. The sentinel's sampling rate is zero,
+    /// so it is never written.
     #[inline]
-    unsafe fn alloc_unguarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
+    fn alloc_unguarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
         let theap_ptr = self.ptr();
         // The caller has already decided this request is not guarded. Its inner
         // allocation is larger and must not be sampled again: the caller aligns
         // inside the block, which a guarded block does not allow.
-        // SAFETY: `self` is the caller's live local thread heap. Only a nonzero
-        // rate is written, which the constant empty thread heap never has.
+        // SAFETY: a probe's sampler is readable. Only a nonzero rate is written,
+        // which the read-only sentinel never has.
         #[cfg(feature = "guarded")]
         let rate = unsafe {
-            alloc_debug_assert!(theap_ptr.is_initialized());
             let guarded_ptr = theap_ptr.guarded_ptr();
             let rate = (&*guarded_ptr).sample_rate();
             if rate != 0 {
@@ -171,10 +170,7 @@ impl ThreadHeapProbe<'_> {
         block
     }
 
-    /// # Safety
-    /// `self` must be the current thread's heap or its empty sentinel, and
-    /// `alignment` a non-zero power of two.
-    unsafe fn alloc_aligned_by_overallocating(
+    fn alloc_aligned_by_overallocating(
         self,
         layout: LayoutRequest,
         alignment: Alignment,
@@ -200,7 +196,10 @@ impl ThreadHeapProbe<'_> {
             } else {
                 size
             };
-            unsafe { self.ptr().alloc_ex(oversize, zero, Some(alignment)) }?
+            unsafe {
+                self.ptr()
+                    .alloc_ex(oversize, zero, HugeAlignment::new(alignment))
+            }?
         } else {
             alloc_debug_assert!(
                 size <= (MAX_ALLOC_SIZE - PADDING_SIZE)
@@ -208,7 +207,7 @@ impl ThreadHeapProbe<'_> {
             );
             alloc_debug_assert!(size < usize::MAX - alignment_raw);
             let oversize = usize::max(size, MAX_ALIGN_SIZE) + alignment_raw - 1;
-            unsafe { self.alloc_unguarded(oversize, zero) }?
+            self.alloc_unguarded(oversize, zero)?
         };
         let p = block.as_c_void();
 
@@ -261,13 +260,10 @@ impl ThreadHeapProbe<'_> {
     }
 
     /// Out of line, so the over-allocating path stays out of
-    /// [`ThreadHeapLocal::alloc_aligned_request`]'s fast path.
+    /// [`ThreadHeapProbe::alloc_aligned_request`]'s fast path.
     ///
-    /// # Safety
-    /// `self` must be the current thread's heap or its empty sentinel, and
-    /// `alignment` a non-zero power of two.
     #[inline(never)]
-    unsafe fn alloc_aligned_slow(
+    fn alloc_aligned_slow(
         self,
         layout: LayoutRequest,
         alignment: Alignment,
@@ -287,7 +283,7 @@ impl ThreadHeapProbe<'_> {
 
         if offset == 0 && malloc_is_naturally_aligned(layout.requested(), alignment) {
             let zero = layout.zeroed().as_bool();
-            let block = unsafe { self.alloc_unguarded(size, zero) }?;
+            let block = self.alloc_unguarded(size, zero)?;
             let p = block.as_c_void();
             alloc_debug_assert!(p.addr().is_multiple_of(alignment_raw));
             if (p.addr() & (alignment_raw - 1)) == 0 {
@@ -297,12 +293,10 @@ impl ThreadHeapProbe<'_> {
             unsafe { free::free(p) };
         }
 
-        unsafe { self.alloc_aligned_by_overallocating(layout, alignment, offset) }
+        self.alloc_aligned_by_overallocating(layout, alignment, offset)
     }
 
-    /// # Safety
-    /// `self` must be the current thread's heap or its empty sentinel.
-    unsafe fn alloc_aligned_request(
+    fn alloc_aligned_request(
         self,
         layout: LayoutRequest,
         alignment: Alignment,
@@ -364,7 +358,7 @@ impl ThreadHeapProbe<'_> {
             }
         }
 
-        unsafe { theap.alloc_aligned_slow(layout, alignment, offset) }
+        theap.alloc_aligned_slow(layout, alignment, offset)
     }
 }
 
@@ -388,7 +382,7 @@ impl ThreadHeapPtr {
         let (layout, alignment) =
             aligned_layout_or_report(size, alignment, offset, Zeroed::from_bool(zero))?;
         let theap = unsafe { ThreadHeapProbe::new_unchecked(&scope, self) };
-        unsafe { theap.alloc_aligned_request(layout, alignment, offset) }
+        theap.alloc_aligned_request(layout, alignment, offset)
     }
 }
 
@@ -447,8 +441,7 @@ impl ThreadHeapPtr {
         let old = match unsafe { resolve_realloc_target(p) } {
             ReallocTarget::Fresh => {
                 let theap = unsafe { ThreadHeapProbe::new_unchecked(&scope, self) };
-                let block =
-                    unsafe { theap.alloc_aligned_request(layout, alignment_typed, offset) }?;
+                let block = theap.alloc_aligned_request(layout, alignment_typed, offset)?;
                 return Some(ReallocOutcome::Moved {
                     block,
                     old_usable: 0,

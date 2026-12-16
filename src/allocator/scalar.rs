@@ -210,6 +210,26 @@ impl Alignment {
     }
 }
 
+/// An alignment too large to reach by over-allocating within a page (above
+/// `PAGE_MAX_OVERALLOC_ALIGN`): a block with it gets a singleton page whose
+/// backing the OS aligns.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct HugeAlignment(Alignment);
+
+impl HugeAlignment {
+    #[inline(always)]
+    pub(crate) fn new(alignment: Alignment) -> Option<Self> {
+        (alignment.get() > crate::allocator::config::PAGE_MAX_OVERALLOC_ALIGN)
+            .then_some(Self(alignment))
+    }
+
+    #[inline(always)]
+    pub(crate) const fn get(self) -> Alignment {
+        self.0
+    }
+}
+
 /// Non-zero dynamic thread-local storage key (slot index + generation version).
 ///
 /// `Option<ThreadLocalKey>` uses `NonZeroUsize` niche optimization (`None == 0`)

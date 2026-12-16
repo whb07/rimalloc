@@ -39,6 +39,10 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   `LocalNormalQueue<'t>` (from `ThreadHeapLocal::normal_queue`) proves a queue
   is that heap's normal queue and carries its block size, so the page search
   (`find_free_page_*`) and the direct-cache refresh take it and are safe.
+  `HugeAlignment` (an `Alignment` above `PAGE_MAX_OVERALLOC_ALIGN`) is the only
+  form a huge-page alignment takes, so the generic allocation path
+  (`alloc_request`, `alloc_generic`, `find_page_for_size`, `alloc_huge_page`)
+  and the aligned path (`alloc_aligned_request` and its slow paths) are safe.
 - Fallible state transitions return the original capability on failure.
 - Raw compatibility entry points validate or classify input once before
   entering typed internal operations.

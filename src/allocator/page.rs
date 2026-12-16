@@ -19,7 +19,7 @@ use crate::allocator::page_map;
 use crate::allocator::policy::CompatPolicy;
 use crate::allocator::ptr::ptr_is_aligned;
 use crate::allocator::scalar::{
-    Alignment, Bin, BlockSize, DiagnosticError, PaddedSize, RequestedSize,
+    Alignment, Bin, BlockSize, DiagnosticError, HugeAlignment, PaddedSize, RequestedSize,
 };
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
 use crate::allocator::tracking;
@@ -1032,34 +1032,28 @@ impl ThreadHeapLocal<'_> {
         None
     }
 
-    /// Allocate one singleton huge page and return its available-list capability.
+    /// Allocate one singleton huge page into this heap's huge queue and return its
+    /// available-list capability.
     ///
-    /// # Safety
-    /// `self` must be the live current-thread owner of `queue`, and `queue` must be its live huge
-    /// queue. `layout` and `page_alignment` must describe the requested huge-page allocation. The
-    /// caller must exclusively own local huge-queue and statistics mutation while heap/TLD/subprocess,
-    /// arena/page-map registries, page backing and metadata remain live and stable against teardown,
-    /// relinking, or non-protocol mutation. Protocol abandoned claims and atomic remote-free
-    /// publication remain permitted. Stored release, purge, and commit callbacks and their opaque
-    /// arguments reached synchronously must remain valid and must not unwind or incompatibly reenter
-    /// operations that mutate the participating heap, queue, page, arena, or backing.
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
     #[inline]
-    unsafe fn alloc_huge_page(
+    fn alloc_huge_page(
         self,
         layout: LayoutRequest,
-        page_alignment: Option<Alignment>,
-        queue: HugePageQueue,
+        page_alignment: Option<HugeAlignment>,
     ) -> Option<AvailablePage> {
-        // SAFETY: the caller-proven current-thread heap and exact huge queue remain live under
-        // exclusive local queue/stat mutation. The typed layout/alignment are passed unchanged through
-        // the outlined arena/reclaim/publication transaction; backing registries and synchronous
-        // release, purge, and commit callbacks remain stable, nonunwinding, and nonreentrant under its
-        // contract.
+        // SAFETY: the proof keeps this heap's queue table initialized.
+        let Some(queue) = (unsafe { HugePageQueue::new(self.ptr().page_queue(Bin::HUGE)) }) else {
+            alloc_debug_assert!(false);
+            return None;
+        };
+        // SAFETY: `queue` is this heap's huge queue, which takes any block size.
         let active = unsafe {
             self.alloc_fresh_page_for_queue(
                 queue.ptr(),
                 BlockSize::from_padded(layout.padded()),
-                page_alignment,
+                page_alignment.map(HugeAlignment::get),
             )
         }?;
         let page = active.page();
@@ -1083,26 +1077,16 @@ impl ThreadHeapLocal<'_> {
         active.try_available().ok()
     }
 
-    #[inline(always)]
-    /// Select an available page for a validated padded allocation request.
+    /// Select an available page for a padded allocation request; an oversized
+    /// request is reported and fails.
     ///
-    /// # Safety
-    /// `self` must remain the live current-thread heap, with exclusive access to
-    /// its local direct cache, page queues, free lists, random state, and statistics
-    /// while protocol atomic remote-free publication and abandoned-page claims may
-    /// proceed. `size` must be the exact nonzero padded size for the request and
-    /// `huge_alignment` its validated optional huge alignment. The heap's TLD and
-    /// subprocess association, queue links and page metadata, arena/page-map
-    /// registries, backing allocations, and initialized OS configuration must remain
-    /// live and stable against teardown, relinking, or non-protocol mutation.
-    /// Registered diagnostic, release, purge, and commit callbacks and their opaque
-    /// arguments must remain valid for synchronous invocation, must not unwind, and
-    /// must not incompatibly reenter mutation of the participating heap, queue,
-    /// page, arena, or backing.
-    unsafe fn find_page_for_size<const EXACT_HUGE: bool>(
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
+    #[inline(always)]
+    fn find_page_for_size<const EXACT_HUGE: bool>(
         self,
         size: PaddedSize,
-        huge_alignment: Option<Alignment>,
+        huge_alignment: Option<HugeAlignment>,
     ) -> Option<AvailablePage> {
         let req_size = size.get().wrapping_sub(PADDING_SIZE);
         if req_size > MAX_ALLOC_SIZE {
@@ -1117,11 +1101,6 @@ impl ThreadHeapLocal<'_> {
             // SAFETY: the caller keeps the live current-thread heap, OS configuration,
             // heap/arena registries, backing, stats, and callbacks valid through allocation.
             unsafe {
-                let pq = self.ptr().page_queue(Bin::HUGE);
-                let Some(queue) = HugePageQueue::new(pq) else {
-                    alloc_debug_assert!(false);
-                    return None;
-                };
                 // Guarded huge blocks keep their exact OS-page-aligned `req_size`
                 // so trailing guard placement cannot push the user pointer past the
                 // clamped huge-page `PAGE_MAP` registration window (`LARGE_PAGE_SIZE - ARENA_SLICE_SIZE`).
@@ -1134,7 +1113,7 @@ impl ThreadHeapLocal<'_> {
                     PaddedSize::new_unchecked(block_size),
                     Zeroed::No,
                 );
-                self.alloc_huge_page(layout, huge_alignment, queue)
+                self.alloc_huge_page(layout, huge_alignment)
             }
         } else {
             // SAFETY: `size <= LARGE_MAX_OBJ_SIZE` always maps to a normal bin (`1..BIN_HUGE`).
@@ -1203,7 +1182,7 @@ impl ThreadHeapPtr {
     unsafe fn malloc_generic_request_inner<const EXACT_HUGE: bool>(
         self,
         layout: LayoutRequest,
-        huge_alignment: Option<Alignment>,
+        huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
         // SAFETY: forwards this function's contract unchanged.
         unsafe {
@@ -1222,7 +1201,7 @@ impl ThreadHeapPtr {
     pub(crate) unsafe fn malloc_generic_request(
         self,
         layout: LayoutRequest,
-        huge_alignment: Option<Alignment>,
+        huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
         unsafe { self.malloc_generic_request_inner::<false>(layout, huge_alignment) }
     }
@@ -1256,7 +1235,7 @@ impl ThreadHeapPtr {
         self,
         size: usize,
         zeroed: Zeroed,
-        huge_alignment: Option<Alignment>,
+        huge_alignment: Option<HugeAlignment>,
     ) -> GenericFast {
         let scope = ThreadScope::new();
         // Bound the requested size, so a padded size that wrapped still reaches C's overflow error.
@@ -1306,7 +1285,7 @@ impl ThreadHeapPtr {
     unsafe fn malloc_generic_outlined<const COUNTED: bool, const EXACT_HUGE: bool>(
         self,
         layout: LayoutRequest,
-        huge_alignment: Option<Alignment>,
+        huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
         let scope = ThreadScope::new();
         let size = layout.padded().get();

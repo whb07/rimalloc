@@ -330,3 +330,16 @@ fn destroy_on_exit_decodes_option_values() {
     assert!(!DestroyOnExit::Yes.skips_auto_teardown());
     assert!(DestroyOnExit::YesWithoutAutoTeardown.skips_auto_teardown());
 }
+
+#[test]
+fn huge_alignment_starts_above_the_overallocation_limit() {
+    use crate::allocator::config::PAGE_MAX_OVERALLOC_ALIGN;
+    let at_limit = Alignment::new(PAGE_MAX_OVERALLOC_ALIGN).unwrap();
+    let above = Alignment::new(PAGE_MAX_OVERALLOC_ALIGN * 2).unwrap();
+    assert_eq!(HugeAlignment::new(Alignment::new(8).unwrap()), None);
+    assert_eq!(HugeAlignment::new(at_limit), None);
+    assert_eq!(
+        HugeAlignment::new(above).map(HugeAlignment::get),
+        Some(above)
+    );
+}

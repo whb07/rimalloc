@@ -23,9 +23,10 @@ Layer (`src/pal/`), and a separate C/interposition artifact crate (`capi/`).
   libc/C++ interposition shims (`interpose`, `cxx-overrides`) that are only
   exported when explicitly enabled. `build.rs` emits strict ELF
   `--version-script` and Mach-O `-exported_symbols_list` allowlists.
-- **Allocator Core (`src/allocator/`, `src/types/`, `src/internal/`):**
-  Crate-private page/arena/thread-heap implementation, strict invariant-carrying
-  wrapper types, atomics, bitmaps, and statistics. Contains zero OS/arch `cfg`
+- **Allocator Core (`src/allocator/`, `src/internal/`):**
+  Crate-private domain-organized page/arena/thread-heap implementation, strict
+  invariant-carrying wrapper types (co-located in their owning `src/allocator/`
+  domains), atomics, bitmaps, and statistics. Contains zero OS/arch `cfg`
   predicates (`scripts/check-layer-boundaries.py` enforces a ceiling of 0).
 - **Platform Abstraction Layer (`src/pal/`):**
   The sole layer that knows the target OS or CPU. Selects one backend (`linux`,
@@ -53,13 +54,16 @@ Layer (`src/pal/`), and a separate C/interposition artifact crate (`capi/`).
 | Public Rust API (`Rimalloc`, `Heap`, `Stats`, `Config`, `AllocError`) | `src/safe/mod.rs`, `src/lib.rs` |
 | Sealed 14-symbol C API & header | `include/rimalloc.h`, `capi/src/lib.rs`, `src/lib.rs` (`__capi`) |
 | Opt-in libc / C++ interposition shims | `src/raw/` (`libc_unix.rs` with the x86_64 fast-path assembly, `posix.rs`, `bootstrap.rs`, `cxx.rs`, `macos_interpose.rs`, `msvc.rs`), `build.rs` |
-| Allocation & aligned allocation | `src/allocator/alloc.rs`, `src/allocator/aligned.rs` |
-| Free routing & abandoned reclaim | `src/allocator/free.rs`, `src/allocator/free/abandoned.rs` |
-| Page lifecycle & queues | `src/allocator/page.rs` and `src/allocator/page/` |
+| Allocation & aligned allocation | `src/allocator/alloc.rs`, `src/allocator/alloc/` (`aligned.rs`, `guarded.rs`, `realloc.rs`) |
+| Free routing & abandoned reclaim | `src/allocator/free.rs`, `src/allocator/free/` (`abandoned.rs`, `padding.rs`, `validation.rs`) |
+| Blocks & atomic free-list protocol | `src/allocator/block.rs`, `src/allocator/block/` (`atomic.rs`, `padding.rs`) |
+| Page lifecycle, queues & state model | `src/allocator/page.rs` and `src/allocator/page/` |
 | Arena lifecycle, purge & OS memory | `src/allocator/arena.rs` and `src/allocator/arena/` |
+| Heaps & thread-local heaps | `src/allocator/heap.rs`, `src/allocator/thread_heap.rs`, `src/allocator/thread_local.rs` |
 | Process, thread, TLS & subprocess init | `src/allocator/init.rs` and `src/allocator/init/` |
 | Options & statistics internals | `src/allocator/options.rs`, `src/allocator/stats.rs` |
-| OS memory policy | `src/allocator/os.rs` |
+| OS memory policy & page map | `src/allocator/os.rs`, `src/allocator/page_map.rs` |
+| Shared scalar, layout, pointer & memid types | `src/allocator/{config,layout,memid,ptr,scalar}.rs` |
 | Platform abstraction & kernel hooks | `src/pal/contract.rs`, `src/pal/backend/`, `src/pal/sys/` |
 
 See [docs/api-inventory.md](docs/api-inventory.md), [docs/abi.md](docs/abi.md),

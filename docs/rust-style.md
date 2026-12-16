@@ -14,9 +14,10 @@ This guide defines the Rust-facing style for `rimalloc`.
   shims, exported only when `interpose` or `cxx-overrides` is enabled.
 - **Platform Abstraction Layer (`src/pal/`):** the sole place where OS/arch
   `cfg` predicates and raw OS declarations live.
-- **Allocator Core (`src/allocator/`, `src/types/`, `src/internal/`):**
-  crate-private implementation using strict transparent wrapper types for
-  invariants without adding hot-path overhead.
+- **Allocator Core (`src/allocator/`, `src/internal/`):**
+  crate-private implementation using strict transparent wrapper types
+  co-located in their owning `src/allocator/` domains to enforce invariants
+  without adding hot-path overhead.
 
 ## Naming & Error Handling
 

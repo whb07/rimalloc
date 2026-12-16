@@ -38,10 +38,10 @@ reporting on `os_alloc`, `os_commit`, and `hooks::add_region`.
 
 ## Internal Boundaries & Strict Types
 
-Allocator internals (`src/allocator/`, `src/types/`, `src/internal/`,
-`src/pal/`, `src/raw/`) are crate-private. Strict transparent wrapper types in
-`src/types/` encode non-null pointers, free-list ownership, page states,
-layouts, and atomic ordering without changing hot-path codegen.
+Allocator internals (`src/allocator/`, `src/internal/`, `src/pal/`, `src/raw/`)
+are crate-private. Strict transparent wrapper types co-located in their owning
+`src/allocator/` domains encode non-null pointers, free-list ownership, page
+states, layouts, and atomic ordering without changing hot-path codegen.
 
 See [docs/unsafe-audit.md](unsafe-audit.md) and [docs/rust-style.md](rust-style.md)
 for unsafe-code documentation rules and [docs/strict-types.md](strict-types.md)

@@ -1,9 +1,13 @@
 # Strict Internal Types
 
-The crate-private types under `src/types/` encode allocator invariants without
-changing the C ABI or hot-path representation. Internal C-shaped layouts remain
-in `src/types/constants.rs`; the sealed public C surface lives in
-`include/rimalloc.h` and `capi/`.
+The crate-private types co-located under `src/allocator/` (shared scalars,
+layouts, pointers, and memory-ID descriptors in
+`src/allocator/{config,layout,memid,ptr,scalar}.rs`, plus domain models in
+`block`, `page`, `arena`, `heap`, `thread_heap`, and `free`) encode allocator
+invariants without changing the C ABI or hot-path representation. Internal
+constants and layout definitions live in `src/allocator/config.rs` and each
+domain's model; the sealed public C surface lives in `include/rimalloc.h` and
+`capi/`.
 
 ## Design rules
 
@@ -23,7 +27,7 @@ in `src/types/constants.rs`; the sealed public C surface lives in
 
 ## Enforcement
 
-Compiler assertions in `src/types/linearity_tests.rs` verify that ownership
+Compiler assertions in `src/allocator/linearity_tests.rs` verify that ownership
 capabilities are not `Copy` or `Clone`. Unit tests cover constructors, layout,
 state transitions, and boundary values.
 

@@ -8,11 +8,13 @@ it.
 
 ## Atomic Wrapper Boundary
 
-Raw field-to-atomic casts are centralized in `src/types/atomic.rs`. Allocator
-code should use the typed wrappers instead of spelling `AtomicUsize::from_ptr`,
-`AtomicPtr::from_ptr`, or direct pointer casts at call sites. This keeps
-provenance, alignment, and field-domain assumptions visible at the boundary
-where C layout is reinterpreted as Rust atomics.
+Raw field-to-atomic casts are centralized in `src/allocator/block/atomic.rs`
+and `src/allocator/page/model.rs` (alongside the scalar atomic wrappers in
+`src/allocator/scalar.rs`). Allocator code should use the typed wrappers instead
+of spelling `AtomicUsize::from_ptr`, `AtomicPtr::from_ptr`, or direct pointer
+casts at call sites. This keeps provenance, alignment, and field-domain
+assumptions visible at the boundary where C layout is reinterpreted as Rust
+atomics.
 
 `src/internal/atomic.rs` remains the C-shaped compatibility layer for the
 upstream `mi_atomic_*` API. New internal code should prefer the typed wrappers
@@ -62,9 +64,9 @@ page-field publication (including `page->theap`) travels via
 
 Page-map submaps and page-registration slots are published with `Release` /
 `AcqRel` semantics. Arbitrary-pointer lookups without block hand-off
-(`lookup_registered_page`, `lookup_page_checked`) must load each level
+(`page_map::lookup_registered`, `page_map::lookup`) must load each level
 with `Acquire` before dereferencing page metadata. Valid-pointer fast-path
-lookups (`lookup_page_unchecked`) are already ordered after initialization and
+lookups (`page_map::lookup_unchecked`) are already ordered after initialization and
 registration via allocation plus program hand-off (`free_resolves` /
 `userView`), so all three loads use `Relaxed`.
 

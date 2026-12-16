@@ -2,7 +2,7 @@
 
 `rimalloc` intentionally keeps its public surface minimal, sealed, and free of
 C-mimalloc parity baggage. All allocator internals (`allocator`, `internal`,
-`pal`, `raw`, `safe`, `types`) are crate-private.
+`pal`, `raw`, `safe`) are crate-private.
 
 Checked automatically by `scripts/check-api-inventory.py` against
 `docs/api-snapshots/tier-s-u.txt`.

@@ -101,6 +101,34 @@ The atomic once implementation uses acquire on observation, acqrel on entry,
 and release on completion, matching the upstream one-time initialization
 contract.
 
+The four metadata lists are owned by their locks: `Subproc::heaps`,
+`HeapMeta::theaps`, `HeapMeta::os_abandoned_pages`, and `Tld::theaps` are each
+an `AllocMutex<IntrusiveList<_>>`, so linking and unlinking needs the guard.
+The one access outside the lock is heap destruction, which walks a snapshot of
+the OS-abandoned list under its destroy epoch
+(`HeapPtr::iter_os_abandoned_snapshot`). `arena_pages_lock`,
+`arena_reserve_lock`, `THREAD_LOCALS_LOCK`, and `OPTIONS_LOCK` stay plain
+locks: they serialize writes to atomics that readers load without the lock.
+
+Lock order, outer to inner:
+
+| Held | Then takes | Where |
+|---|---|---|
+| A heap's thread-heap list | a TLD's thread-heap list, `try_lock` only | `HeapPtr::drain_theaps` |
+| A TLD's thread-heap list | a heap's thread-heap list, `try_lock` only | `TldPtr::abandon_and_drain_theaps` |
+| Both thread-heap lists | the heap's OS-abandoned list | `ThreadHeapPtr::detach_locked` |
+| A TLD's thread-heap list | the OS-abandoned list, arena locks, `PURGE_GUARD` | abandoning pages during thread teardown |
+| A heap's `arena_pages_lock` | main-heap allocation: `arena_reserve_lock`, `PAGE_MAP_META` | `ensure_arena_pages` |
+| `arena_reserve_lock` | arena registration, `PAGE_MAP_META` | `reserve_arena` |
+| `THREAD_LOCALS_LOCK` | allocation and free | thread-local slot table growth |
+| A `ReentrantOnce` | all of initialization | process and heap init |
+
+The two thread-heap list locks are taken in either order, so the second is
+always a `try_lock`; on contention the drain releases its lock, yields, and
+retries. `OPTIONS_LOCK`, `DELAYED_OUTPUT`, and the subprocess heap list are
+leaf locks: nothing is taken while they are held (`visit_heaps` callbacks must
+not lock).
+
 ## Stats And Diagnostics
 
 Stats, error counters, benchmark counters, and test-only accounting may use

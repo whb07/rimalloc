@@ -151,6 +151,16 @@ impl<T> AllocMutex<T> {
             data: self.data.get(),
         }
     }
+
+    /// Takes the lock if it is free right now.
+    #[inline]
+    pub(crate) fn try_lock(&self) -> Option<AllocMutexGuard<'_, T>> {
+        let _guard = self.lock.try_lock()?;
+        Some(AllocMutexGuard {
+            _guard,
+            data: self.data.get(),
+        })
+    }
 }
 
 pub(crate) struct AllocMutexGuard<'a, T> {

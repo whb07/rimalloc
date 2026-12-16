@@ -186,7 +186,7 @@ fn small_arena_irq_lock_hooks_and_atomic_fast_path() {
 
     // Re-allocate small pages after Chunk 0 was tagged by medium/singleton pages
     // (`try_find_and_clear_generic` higher-bin fallback) and verify
-    // `Stats::capture()` takes and releases the subprocess `heaps_lock` (balance
+    // `Stats::capture()` takes and releases the subprocess heap-list lock (balance
     // checked by `KernelBoard::lock_exit`).
     let heap = Heap::new().expect("isolated heap in 4 MiB fixed region");
     let hblock = heap

@@ -23,19 +23,19 @@ use crate::allocator::scalar::{
 };
 use crate::allocator::stats::{AtomicStatCounter, LocalStats};
 use crate::internal::alloc_debug_assert;
-use crate::internal::atomic::AllocLock;
+use crate::internal::atomic::AllocMutex;
+use crate::internal::intrusive::{IntrusiveLinks, IntrusiveList, Link};
 use crate::internal::random::RandomCtx;
 use crate::pal::memcpy_fast;
 
-/// Per-thread local data. `#[repr(C)]` keeps `theaps` and `theaps_lock` adjacent.
+/// Per-thread local data.
 #[repr(C)]
 pub struct Tld {
     thread_id: usize,
     thread_seq: usize,
     numa_node: NumaNode,
     subproc: Option<NonNull<Subproc>>,
-    theaps: Option<NonNull<ThreadHeap>>,
-    theaps_lock: AllocLock,
+    theaps: AllocMutex<IntrusiveList<TldThreadLinks>>,
     is_in_threadpool: bool,
     memid: MemId,
 }
@@ -80,8 +80,10 @@ impl Tld {
             thread_seq: 0,
             numa_node: NumaNode::Node(0),
             subproc: Some(subproc),
-            theaps,
-            theaps_lock: AllocLock::new(),
+            theaps: AllocMutex::new(match theaps {
+                Some(theap) => IntrusiveList::with_head(theap),
+                None => IntrusiveList::new(),
+            }),
             is_in_threadpool: false,
             memid: MemId::static_mem(),
         }
@@ -94,8 +96,7 @@ impl Tld {
             thread_seq,
             numa_node: crate::allocator::os::current_numa_node(),
             subproc: Some(subproc.as_non_null()),
-            theaps: None,
-            theaps_lock: AllocLock::new(),
+            theaps: AllocMutex::new(IntrusiveList::new()),
             is_in_threadpool: crate::pal::thread_is_in_threadpool(),
             memid,
         }
@@ -180,23 +181,15 @@ impl TldPtr {
         unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).thread_id), thread_id) };
     }
 
+    /// The TLD's thread-heap list, under its lock.
+    ///
     /// # Safety
-    /// The TLD pointer must refer to initialized thread-local metadata.
+    /// The TLD pointer must refer to live thread-local metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn thread_heaps(self) -> Option<ThreadHeapPtr> {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized TLD live and stabilizes its
-        // thread-heap list head while this raw pointer value is copied.
-        unsafe { ptr::read(ptr::addr_of!((*raw).theaps)) }.map(ThreadHeapPtr::from_non_null)
-    }
-
-    /// # Safety
-    /// The TLD pointer must refer to live thread-local metadata whose lock
-    /// field stays valid for `'a`.
-    #[inline(always)]
-    pub(crate) unsafe fn thread_heaps_lock<'a>(self) -> &'a AllocLock {
-        let raw = self.as_ptr();
-        unsafe { &(*raw).theaps_lock }
+    pub(crate) unsafe fn thread_heaps_list<'a>(
+        self,
+    ) -> &'a AllocMutex<IntrusiveList<TldThreadLinks>> {
+        unsafe { &(*self.as_ptr()).theaps }
     }
 
     /// # Safety
@@ -649,135 +642,74 @@ impl ThreadHeapPtr {
     }
 }
 
-mod lists {
-    use core::ptr::{self, NonNull};
+/// Links of a heap's thread-heap list (`hprev`/`hnext`).
+pub(crate) struct HeapThreadLinks;
 
-    use super::{ThreadHeap, ThreadHeapPtr, TldPtr};
-    use crate::allocator::heap::HeapPtr;
-    use crate::internal::alloc_debug_assert;
-    use crate::internal::intrusive::{self, IntrusiveLinks};
+impl IntrusiveLinks for HeapThreadLinks {
+    type Node = ThreadHeap;
 
-    struct HeapThreadLinks;
-
-    impl IntrusiveLinks for HeapThreadLinks {
-        type Node = ThreadHeap;
-
-        #[inline(always)]
-        unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut intrusive::Link<ThreadHeap> {
-            unsafe { ptr::addr_of_mut!((*node.as_ptr()).hprev) }
-        }
-
-        #[inline(always)]
-        unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut intrusive::Link<ThreadHeap> {
-            unsafe { ptr::addr_of_mut!((*node.as_ptr()).hnext) }
-        }
+    #[inline(always)]
+    unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut Link<ThreadHeap> {
+        unsafe { ptr::addr_of_mut!((*node.as_ptr()).hprev) }
     }
 
-    struct TldThreadLinks;
+    #[inline(always)]
+    unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut Link<ThreadHeap> {
+        unsafe { ptr::addr_of_mut!((*node.as_ptr()).hnext) }
+    }
+}
 
-    impl IntrusiveLinks for TldThreadLinks {
-        type Node = ThreadHeap;
+/// Links of a TLD's thread-heap list (`tprev`/`tnext`).
+pub(crate) struct TldThreadLinks;
 
-        #[inline(always)]
-        unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut intrusive::Link<ThreadHeap> {
-            unsafe { ptr::addr_of_mut!((*node.as_ptr()).tprev) }
-        }
+impl IntrusiveLinks for TldThreadLinks {
+    type Node = ThreadHeap;
 
-        #[inline(always)]
-        unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut intrusive::Link<ThreadHeap> {
-            unsafe { ptr::addr_of_mut!((*node.as_ptr()).tnext) }
-        }
+    #[inline(always)]
+    unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut Link<ThreadHeap> {
+        unsafe { ptr::addr_of_mut!((*node.as_ptr()).tprev) }
     }
 
-    impl TldPtr {
-        /// Links `theap` at the front of `self.theaps` under `self.theaps_lock` and, if
-        /// another thread heap was already present, splits its RNG state while still
-        /// holding the lock so a concurrent `heap::destroy` cannot free the previous
-        /// head before the split reads it.
-        ///
-        /// # Safety
-        /// `self` must own initialized TLD metadata, and `theap` must be initialized
-        /// with clear TLD-list links.
-        pub(super) unsafe fn push_theap_front_and_split_random(
-            self,
-            theap: ThreadHeapPtr,
-            nonce: u64,
-        ) -> Option<crate::internal::random::RandomCtx> {
-            unsafe {
-                let _guard = self.thread_heaps_lock().lock();
-                let head = ptr::addr_of_mut!((*self.as_ptr()).theaps);
-                let prev = intrusive::push_front::<TldThreadLinks>(head, theap.as_non_null())?;
-                // SAFETY: `self.theaps_lock` prevents any concurrent unlink/free of
-                // `prev`, and `prev` is an initialized thread heap belonging to `self`.
-                Some((*prev.as_ptr()).random.split(nonce))
-            }
-        }
+    #[inline(always)]
+    unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut Link<ThreadHeap> {
+        unsafe { ptr::addr_of_mut!((*node.as_ptr()).tnext) }
+    }
+}
 
-        /// # Safety
-        /// `self` must own initialized TLD metadata, `self.thread_heaps_lock()` must
-        /// already be held, and `theap` must be linked in that TLD's thread-heap list.
-        pub(super) unsafe fn remove_theap(self, theap: ThreadHeapPtr) {
-            unsafe {
-                alloc_debug_assert!(
-                    (*theap.as_ptr()).tprev.is_some() || self.thread_heaps() == Some(theap)
-                );
-                let head = ptr::addr_of_mut!((*self.as_ptr()).theaps);
-                intrusive::unlink::<TldThreadLinks>(head, theap.as_non_null());
-            }
-        }
-
-        /// Iterate over thread heaps linked into `self` (`tnext` links).
-        ///
-        /// Snapshots each node's `tnext` before yielding so callers may unlink and
-        /// release the yielded node during traversal.
-        ///
-        /// # Safety
-        /// `self` must own initialized TLD metadata, and the caller must hold
-        /// `self.thread_heaps_lock()`.
-        #[inline(always)]
-        pub(super) unsafe fn iter_theaps(self) -> impl Iterator<Item = ThreadHeapPtr> {
-            unsafe { intrusive::iter::<TldThreadLinks>((*self.as_ptr()).theaps) }
-                .map(ThreadHeapPtr::from_non_null)
+impl TldPtr {
+    /// Links `theap` at the front of the TLD's thread-heap list and, if another
+    /// thread heap was already there, splits its RNG state while still holding
+    /// the lock, so a concurrent `heap::destroy` cannot free that thread heap
+    /// before the split reads it.
+    ///
+    /// # Safety
+    /// `self` must own initialized TLD metadata, and `theap` must be initialized
+    /// with clear TLD-list links.
+    unsafe fn push_theap_front_and_split_random(
+        self,
+        theap: ThreadHeapPtr,
+        nonce: u64,
+    ) -> Option<RandomCtx> {
+        unsafe {
+            let mut theaps = self.thread_heaps_list().lock();
+            let prev = theaps.push_front(theap.as_non_null())?;
+            // SAFETY: the held lock keeps `prev`, an initialized thread heap of
+            // this TLD, from being unlinked or freed.
+            Some((*prev.as_ptr()).random.split(nonce))
         }
     }
+}
 
-    impl HeapPtr {
-        /// # Safety
-        /// `self` must own initialized heap metadata, and `theap` must be initialized
-        /// with clear heap-list links.
-        pub(super) unsafe fn push_theap_front(self, theap: ThreadHeapPtr) {
-            unsafe {
-                let _guard = self.thread_heaps_lock().lock();
-                let head = self.thread_heaps_head();
-                intrusive::push_front::<HeapThreadLinks>(head, theap.as_non_null());
-            }
-        }
-
-        /// # Safety
-        /// `self` must own initialized heap metadata, `self.thread_heaps_lock()` must
-        /// already be held, and `theap` must be linked in that heap's thread-heap list.
-        pub(super) unsafe fn remove_theap(self, theap: ThreadHeapPtr) {
-            unsafe {
-                alloc_debug_assert!(
-                    (*theap.as_ptr()).hprev.is_some() || self.thread_heaps() == Some(theap)
-                );
-                let head = self.thread_heaps_head();
-                intrusive::unlink::<HeapThreadLinks>(head, theap.as_non_null());
-            }
-        }
-
-        /// Iterate over thread heaps linked into `self` (`hnext` links).
-        ///
-        /// Snapshots each node's `hnext` before yielding so callers may unlink and
-        /// release the yielded node during traversal.
-        ///
-        /// # Safety
-        /// `self` must own initialized heap metadata, and the caller must hold
-        /// `self.thread_heaps_lock()`.
-        #[inline(always)]
-        pub(super) unsafe fn iter_theaps(self) -> impl Iterator<Item = ThreadHeapPtr> {
-            unsafe { intrusive::iter::<HeapThreadLinks>(*self.thread_heaps_head()) }
-                .map(ThreadHeapPtr::from_non_null)
+impl HeapPtr {
+    /// # Safety
+    /// `self` must own initialized heap metadata, and `theap` must be initialized
+    /// with clear heap-list links.
+    unsafe fn push_theap_front(self, theap: ThreadHeapPtr) {
+        unsafe {
+            let _ = self
+                .thread_heaps_list()
+                .lock()
+                .push_front(theap.as_non_null());
         }
     }
 }
@@ -1142,7 +1074,7 @@ impl ThreadHeapPtr {
         }
 
         // SAFETY: the caller owns TLD-list publication, and `self` has initialized
-        // clear template links. Splitting the former head's RNG under `tld.theaps_lock`
+        // clear template links. Splitting the former head's RNG under the TLD list lock
         // prevents a concurrent `heap::destroy` from freeing that head before the split.
         let nonce = unsafe { self.random_ptr() }.addr() as u64;
         let split_random = unsafe { tld.push_theap_front_and_split_random(self, nonce) };
@@ -1229,12 +1161,12 @@ impl ThreadHeapPtr {
     /// holding the exclusive heap-teardown epoch without touching `theap->tld`,
     /// without asserting current-thread identity, without writing a dying `theap`
     /// pointer back into `page->theap`, and without performing OS decommit syscalls
-    /// while holding `heap->theaps_lock` and `tld->theaps_lock`. Each detached page
+    /// while holding the heap and TLD thread-heap list locks. Each detached page
     /// keeps its `thread_free` owner bit claimed (`is_owned == 1`) until the
     /// immediately following `OwnedHeap::destroy_pages` pass destroys it.
     ///
     /// # Safety
-    /// Both `heap->theaps_lock` and `tld->theaps_lock` must be held during an
+    /// Both the heap and TLD thread-heap list locks must be held during an
     /// exclusive heap-teardown epoch on `heap`, and `OwnedHeap::destroy_pages` must
     /// process `heap`'s arena and `os_abandoned_pages` lists immediately afterward.
     unsafe fn detach_pages_for_teardown(self, heap_ptr: HeapPtr) {
@@ -1279,7 +1211,7 @@ impl ThreadHeapPtr {
     /// incompatible reentry, and must not unwind. After terminal decref no field
     /// of `self` may be accessed.
     #[inline(never)]
-    unsafe fn free(self, caller_lock: DetachLockPolicy) -> DetachOutcome {
+    unsafe fn free(self, held: HeldList<'_>) -> DetachOutcome {
         // SAFETY: the caller holds one of the two teardown list locks and keeps
         // metadata live; a null `heap` field indicates an uninitialized or
         // already-detached thread heap.
@@ -1287,75 +1219,73 @@ impl ThreadHeapPtr {
             return DetachOutcome::AlreadyDetached;
         };
 
-        // Acquire the opposite list lock with try-acquire BEFORE claiming `theap->heap`
-        // so `TldPtr::theaps_done` (`tld -> heap`) and `HeapPtr::drain_theaps` (`heap -> tld`)
-        // cannot AB-BA deadlock: on contention, return `Contended` so the caller's retry
-        // loop releases its lock, yields, and retries. Scope the RAII guards so locks
-        // drop before terminal decref.
-        {
-            let (_heap_lock, tld_locked, _tld_lock) = match caller_lock {
-                DetachLockPolicy::TldLocked => {
-                    // SAFETY: caller holds `tld->theaps_lock`, keeping `initial_heap`
-                    // live until unlinking completes.
-                    let Some(guard) = (unsafe { initial_heap.thread_heaps_lock() }).try_lock()
-                    else {
-                        return DetachOutcome::Contended;
-                    };
-                    (Some(guard), None, None)
-                }
-                DetachLockPolicy::HeapLocked => {
-                    // SAFETY: caller holds `heap->theaps_lock`, keeping any non-null
-                    // TLD live until unlinking completes.
-                    let Some(tld_ptr) = (unsafe { self.tld() }) else {
-                        return DetachOutcome::AlreadyDetached;
-                    };
-                    let Some(guard) = (unsafe { tld_ptr.thread_heaps_lock() }).try_lock() else {
-                        return DetachOutcome::Contended;
-                    };
-                    (None, Some(tld_ptr), Some(guard))
-                }
-            };
-
-            // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are held here,
-            // excluding any concurrent `theaps_done` or `drain_theaps`.
-            if let Some(heap_ptr) = unsafe { self.heap() }
-                && unsafe { self.page_count() > 0 }
-            {
-                unsafe {
-                    self.detach_pages_for_teardown(heap_ptr);
-                }
-            }
-
-            // SAFETY: the heap pointer field is live atomic storage. The AcqRel
-            // exchange is the unique detach claim; null reports a prior detach.
-            let Some(heap) = (unsafe { self.swap_heap(None) }) else {
-                return DetachOutcome::AlreadyDetached;
-            };
-
-            // SAFETY: successful detach exclusively owns this source stats reset, and
-            // the associated heap's atomic destination stats remain live for the merge.
-            unsafe {
-                heap.stats().merge_local(&mut *self.stats());
-            }
-
-            // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are now held.
-            // Snapshot the live TLD before clearing it and unlink from both lists.
-            unsafe {
-                let tld = match tld_locked {
-                    Some(tld) => tld,
-                    None => self.tld().unwrap_unchecked(),
+        // Take the opposite list lock with a try-lock BEFORE claiming `heap`, so
+        // `TldPtr::abandon_and_drain_theaps` (tld, then heap) and
+        // `HeapPtr::drain_theaps` (heap, then tld) cannot AB-BA deadlock: on
+        // contention return `Contended`, and the caller's retry loop releases its
+        // lock, yields, and retries. The guard drops before the terminal decref.
+        let outcome = match held {
+            HeldList::Tld(tld_list) => {
+                alloc_debug_assert!(unsafe { self.page_count() == 0 });
+                // SAFETY: the caller's TLD list lock keeps `initial_heap` live.
+                let Some(mut heap_list) = (unsafe { initial_heap.thread_heaps_list() }).try_lock()
+                else {
+                    return DetachOutcome::Contended;
                 };
-                heap.remove_theap(self);
-                tld.remove_theap(self);
-                self.set_tld(None);
+                unsafe { self.detach_locked(&mut heap_list, tld_list) }
             }
+            HeldList::Heap(heap_list) => {
+                // SAFETY: the caller's heap list lock keeps any linked TLD live.
+                let Some(tld) = (unsafe { self.tld() }) else {
+                    return DetachOutcome::AlreadyDetached;
+                };
+                let Some(mut tld_list) = (unsafe { tld.thread_heaps_list() }).try_lock() else {
+                    return DetachOutcome::Contended;
+                };
+                unsafe { self.detach_locked(heap_list, &mut tld_list) }
+            }
+        };
+
+        if outcome == DetachOutcome::Freed {
+            // SAFETY: all metadata reads and list mutations are complete. Consume
+            // the final reference under the backing/MemId release contract; do not
+            // access `self` after this call.
+            unsafe { self.decref() };
+        }
+        outcome
+    }
+
+    /// Detaches `self` from its heap with both of its lists locked: hands its
+    /// pages to the heap, folds its statistics in, and unlinks it from both.
+    ///
+    /// # Safety
+    /// `heap_list` and `tld_list` must be the locked lists of `self`'s heap and
+    /// TLD, which `self` is linked into; the rest is [`Self::free`]'s contract.
+    unsafe fn detach_locked(
+        self,
+        heap_list: &mut IntrusiveList<HeapThreadLinks>,
+        tld_list: &mut IntrusiveList<TldThreadLinks>,
+    ) -> DetachOutcome {
+        // SAFETY: both list locks are held, excluding any concurrent drain.
+        if let Some(heap_ptr) = unsafe { self.heap() }
+            && unsafe { self.page_count() > 0 }
+        {
+            unsafe { self.detach_pages_for_teardown(heap_ptr) };
         }
 
-        // SAFETY: all metadata reads and list mutations are complete. Consume the
-        // final reference under the backing/MemId release contract; do not access
-        // `self` after this call.
+        // SAFETY: the heap pointer field is live atomic storage. The AcqRel
+        // exchange is the unique detach claim; null reports a prior detach.
+        let Some(heap) = (unsafe { self.swap_heap(None) }) else {
+            return DetachOutcome::AlreadyDetached;
+        };
+
+        // SAFETY: the successful detach exclusively owns this source stats reset,
+        // and the heap's atomic destination stats remain live for the merge.
         unsafe {
-            self.decref();
+            heap.stats().merge_local(&mut *self.stats());
+            heap_list.unlink(self.as_non_null());
+            tld_list.unlink(self.as_non_null());
+            self.set_tld(None);
         }
         DetachOutcome::Freed
     }
@@ -1391,13 +1321,7 @@ impl HeapPtr {
     /// heap may attach and no competing teardown or list relink may occur).
     pub(crate) unsafe fn drain_theaps(self) {
         unsafe {
-            drain_theaps_with_retry(
-                self.thread_heaps_lock(),
-                DetachLockPolicy::HeapLocked,
-                &self.stats().heaps_delete_wait,
-                || self.iter_theaps(),
-                || self.thread_heaps().is_none(),
-            );
+            drain_theaps_with_retry(self.thread_heaps_list(), &self.stats().heaps_delete_wait);
         }
     }
 }
@@ -1449,44 +1373,53 @@ enum DetachOutcome {
     AlreadyDetached,
 }
 
-/// Which thread-heap list lock the caller already holds when detaching a
-/// [`ThreadHeap`] via [`ThreadHeapPtr::free`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DetachLockPolicy {
-    /// Caller holds `heap.theaps_lock`; callee must try-acquire `tld.theaps_lock`.
-    HeapLocked,
-    /// Caller holds `tld.theaps_lock`; callee must try-acquire `heap.theaps_lock`.
-    TldLocked,
+/// The thread-heap list whose lock the caller of [`ThreadHeapPtr::free`]
+/// already holds; `free` try-locks the other one.
+enum HeldList<'a> {
+    Heap(&'a mut IntrusiveList<HeapThreadLinks>),
+    Tld(&'a mut IntrusiveList<TldThreadLinks>),
+}
+
+/// The two thread-heap lists a thread heap is linked into.
+trait ThreadHeapList: IntrusiveLinks<Node = ThreadHeap> + Sized {
+    fn held(list: &mut IntrusiveList<Self>) -> HeldList<'_>;
+}
+
+impl ThreadHeapList for HeapThreadLinks {
+    fn held(list: &mut IntrusiveList<Self>) -> HeldList<'_> {
+        HeldList::Heap(list)
+    }
+}
+
+impl ThreadHeapList for TldThreadLinks {
+    fn held(list: &mut IntrusiveList<Self>) -> HeldList<'_> {
+        HeldList::Tld(list)
+    }
 }
 
 /// Shared AB-BA try-lock drain retry loop for [`HeapPtr::drain_theaps`] and
 /// [`TldPtr::abandon_and_drain_theaps`].
 ///
-/// Acquires `lock`, iterates every linked thread heap, and calls `ThreadHeapPtr::free`
-/// under `policy`. If any node contended on the opposite list lock, releases
-/// `lock`, increments `wait_stat`, yields, and retries until the list is empty.
+/// Locks `list` and calls [`ThreadHeapPtr::free`] on every linked thread heap.
+/// If one contended on its other list's lock, releases `list`, counts a wait in
+/// `wait_stat`, yields, and retries until the list is empty.
 ///
 /// # Safety
-/// `lock`, `wait_stat`, `iter_nodes`, and `is_empty` must refer to the same
-/// live teardown list (`heap.theaps` for `HeapLocked`, `tld.theaps` for
-/// `TldLocked`), and all safety invariants of [`ThreadHeapPtr::free`] must hold for
-/// every node visited.
-unsafe fn drain_theaps_with_retry<I: Iterator<Item = ThreadHeapPtr>>(
-    lock: &AllocLock,
-    policy: DetachLockPolicy,
+/// `list` must be a live teardown list, and the contract of
+/// [`ThreadHeapPtr::free`] must hold for every thread heap linked into it.
+unsafe fn drain_theaps_with_retry<L: ThreadHeapList>(
+    list: &AllocMutex<IntrusiveList<L>>,
     wait_stat: &AtomicStatCounter,
-    mut iter_nodes: impl FnMut() -> I,
-    mut is_empty: impl FnMut() -> bool,
 ) {
     loop {
         let all_freed = {
-            let _guard = lock.lock();
+            let mut theaps = list.lock();
             let mut all_freed = true;
-            for theap in iter_nodes() {
-                if policy == DetachLockPolicy::TldLocked {
-                    alloc_debug_assert!(unsafe { theap.page_count() == 0 });
-                }
-                match unsafe { theap.free(policy) } {
+            let mut next = theaps.head();
+            while let Some(node) = next {
+                // Read the link first: freeing unlinks and releases `node`.
+                next = unsafe { theaps.next(node) };
+                match unsafe { ThreadHeapPtr::from_non_null(node).free(L::held(&mut theaps)) } {
                     DetachOutcome::Freed => {}
                     DetachOutcome::Contended => all_freed = false,
                     // Retrying cannot change it; the emptiness check below reports
@@ -1495,7 +1428,7 @@ unsafe fn drain_theaps_with_retry<I: Iterator<Item = ThreadHeapPtr>>(
                 }
             }
             if all_freed {
-                alloc_debug_assert!(is_empty());
+                alloc_debug_assert!(theaps.is_empty());
             }
             all_freed
         };
@@ -1517,11 +1450,11 @@ impl TldPtr {
     /// with its non-null subprocess association and all linked thread heaps live.
     pub(crate) unsafe fn abandon_and_drain_theaps(self) {
         // SAFETY: exclusive thread teardown lets this thread abandon all pages of
-        // its linked thread heaps while holding `self.theaps_lock`; abandonment
+        // its linked thread heaps while holding its thread-heap list lock; abandonment
         // preserves `tnext` links.
         unsafe {
-            let _guard = self.thread_heaps_lock().lock();
-            for theap in self.iter_theaps() {
+            let theaps = self.thread_heaps_list().lock();
+            for theap in theaps.iter().map(ThreadHeapPtr::from_non_null) {
                 theap.collect_with_mode(CollectMode::Abandon);
                 alloc_debug_assert!(theap.page_count() == 0);
             }
@@ -1529,13 +1462,7 @@ impl TldPtr {
 
         unsafe {
             let subproc = self.subproc().unwrap_unchecked();
-            drain_theaps_with_retry(
-                self.thread_heaps_lock(),
-                DetachLockPolicy::TldLocked,
-                &subproc.stats().heaps_delete_wait,
-                || self.iter_theaps(),
-                || self.thread_heaps().is_none(),
-            );
+            drain_theaps_with_retry(self.thread_heaps_list(), &subproc.stats().heaps_delete_wait);
         }
     }
 }

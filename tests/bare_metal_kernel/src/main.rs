@@ -317,7 +317,7 @@ extern "C" fn kmain() -> ! {
         GLOBAL.dealloc(atomic_z.as_ptr(), small);
     }
 
-    // 4. `Stats::capture()` takes the subprocess `heaps_lock` under hardware
+    // 4. `Stats::capture()` takes the subprocess heap-list lock under hardware
     // `DAIF` save/restore: verify IRQs remain unmasked afterward.
     let snap = Stats::capture();
     assert!(snap.reserved_bytes > 0);

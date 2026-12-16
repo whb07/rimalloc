@@ -29,7 +29,10 @@ pub(super) fn main_init() {
         unsafe {
             let main = SubprocPtr::new_unchecked(main_addr());
             options::init();
-            main.set_heaps_head(HeapPtr::new_unchecked(super::HEAP_MAIN.as_ptr()));
+            let _ = main
+                .heaps_list()
+                .lock()
+                .push_front(HeapPtr::new_unchecked(super::HEAP_MAIN.as_ptr()).as_non_null());
             main.heap_total_count_cell().store(1, Ordering::Relaxed);
             main.heap_count_cell().store(1, Ordering::Relaxed);
             main.stats().heaps.increase(1);
@@ -54,10 +57,8 @@ pub(super) unsafe fn unsafe_destroy_all() {
     }
     let subproc = current_ptr();
     loop {
-        let heaps_lock = unsafe { subproc.heaps_lock() }.lock();
-        let heap = unsafe { subproc.heaps() };
-        drop(heaps_lock);
-        let Some(heap_ptr) = heap else {
+        let head = unsafe { subproc.heaps_list() }.lock().head();
+        let Some(heap_ptr) = head.map(HeapPtr::from_non_null) else {
             break;
         };
         if let Some(main) = unsafe { MainHeap::new(heap_ptr) } {
@@ -134,6 +135,6 @@ pub(crate) unsafe fn visit_heaps(visit: impl FnMut(HeapPtr)) {
         return;
     }
     // SAFETY: the main subprocess and its heap list are live; `visit_heaps` takes
-    // `heaps_lock` and snapshots each `next` pointer before calling `visit`.
+    // the heap-list lock and holds it while calling `visit`.
     unsafe { current_ptr().visit_heaps(visit) }
 }

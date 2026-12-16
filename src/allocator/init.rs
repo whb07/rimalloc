@@ -145,7 +145,10 @@ fn init_main_heap() {
         // before any concurrent caller observes `HEAP_MAIN_INIT` as complete.
         unsafe {
             let heap = HeapPtr::new_unchecked(HEAP_MAIN.as_ptr());
-            heap.set_theaps_head(ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()));
+            let _ = heap
+                .thread_heaps_list()
+                .lock()
+                .push_front(ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()).as_non_null());
             thread::theap_main_init();
             subproc::main_init();
             thread::tld_main_init();

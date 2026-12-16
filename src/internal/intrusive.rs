@@ -110,6 +110,87 @@ impl<L: IntrusiveLinks> Iterator for IntrusiveIter<L> {
     }
 }
 
+/// The head of an intrusive list. Keep it under the lock that guards the
+/// list's links (`AllocMutex<IntrusiveList<_>>`), so every mutation goes
+/// through `&mut` access the lock hands out.
+pub(crate) struct IntrusiveList<L: IntrusiveLinks> {
+    head: Link<L::Node>,
+    _links: PhantomData<L>,
+}
+
+// SAFETY: the list only stores pointers to allocator metadata; the nodes are
+// touched through it only by whoever holds the lock that owns the list.
+unsafe impl<L: IntrusiveLinks> Send for IntrusiveList<L> {}
+
+impl<L: IntrusiveLinks> IntrusiveList<L> {
+    /// An empty list. Zeroed memory is also a valid empty list.
+    pub(crate) const fn new() -> Self {
+        Self {
+            head: None,
+            _links: PhantomData,
+        }
+    }
+
+    /// A list whose only node is `node`, which must have clear links. For
+    /// statics that start out linked to each other.
+    pub(crate) const fn with_head(node: NonNull<L::Node>) -> Self {
+        Self {
+            head: Some(node),
+            _links: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn head(&self) -> Link<L::Node> {
+        self.head
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
+    /// Links `node` at the front and returns the previous front node.
+    ///
+    /// # Safety
+    /// `node` must be live and detached, and every linked node must be live.
+    #[inline(always)]
+    pub(crate) unsafe fn push_front(&mut self, node: NonNull<L::Node>) -> Link<L::Node> {
+        unsafe { push_front::<L>(&mut self.head, node) }
+    }
+
+    /// Unlinks `node` and clears its links; a detached node is left alone.
+    ///
+    /// # Safety
+    /// `node` must be live and either linked in this list or detached, and
+    /// every linked node must be live.
+    #[inline(always)]
+    pub(crate) unsafe fn unlink(&mut self, node: NonNull<L::Node>) {
+        unsafe { unlink::<L>(&mut self.head, node) }
+    }
+
+    /// The node after `node`.
+    ///
+    /// # Safety
+    /// `node` must be live and linked in this list.
+    #[inline(always)]
+    pub(crate) unsafe fn next(&self, node: NonNull<L::Node>) -> Link<L::Node> {
+        // A list that links `node` is not empty.
+        crate::internal::alloc_debug_assert!(!self.is_empty());
+        unsafe { *L::next_slot(node) }
+    }
+
+    /// Iterates the nodes front to back. The borrow keeps the list unchanged
+    /// for the iterator's lifetime.
+    ///
+    /// # Safety
+    /// Every linked node must be live.
+    #[inline(always)]
+    pub(crate) unsafe fn iter(&self) -> IntrusiveIter<L> {
+        unsafe { iter::<L>(self.head) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::ptr;
@@ -142,6 +223,26 @@ mod tests {
 
         unsafe fn next_slot(node: NonNull<TestNode>) -> *mut Link<TestNode> {
             unsafe { ptr::addr_of_mut!((*node.as_ptr()).next) }
+        }
+    }
+
+    #[test]
+    fn list_head_tracks_pushes_and_unlinks() {
+        let mut list = IntrusiveList::<TestLinks>::new();
+        let mut nodes = [TestNode::new(1), TestNode::new(2)];
+        unsafe {
+            let n0 = NonNull::new_unchecked(ptr::addr_of_mut!(nodes[0]));
+            let n1 = NonNull::new_unchecked(ptr::addr_of_mut!(nodes[1]));
+            assert!(list.is_empty());
+            assert_eq!(list.push_front(n0), None);
+            assert_eq!(list.push_front(n1), Some(n0));
+            assert_eq!(list.head(), Some(n1));
+            assert_eq!(list.next(n1), Some(n0));
+            assert_eq!(list.iter().count(), 2);
+            list.unlink(n1);
+            assert_eq!(list.head(), Some(n0));
+            list.unlink(n0);
+            assert!(list.is_empty());
         }
     }
 

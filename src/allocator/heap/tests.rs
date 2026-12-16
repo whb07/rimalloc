@@ -286,29 +286,18 @@ mod regression_tests {
     }
 }
 
-/// Locks sit right after the list heads they protect, and the heap's three
-/// locks sit on distinct cache lines.
+/// Each list lives in one `AllocMutex` with its lock, so lock and head share
+/// a cache line by construction; the heap's three locks stay on distinct
+/// cache lines.
 #[test]
-fn shared_metadata_keeps_lock_locality_and_cache_line_isolation() {
-    use core::mem::{offset_of, size_of};
-    assert_eq!(
-        offset_of!(Subproc, heaps_lock) - offset_of!(Subproc, heaps),
-        size_of::<*mut HeapMeta>()
-    );
-    assert_eq!(
-        offset_of!(HeapMeta, theaps_lock) - offset_of!(HeapMeta, theaps),
-        size_of::<*mut ThreadHeap>()
-    );
-    assert_eq!(
-        offset_of!(HeapMeta, os_abandoned_pages_lock) - offset_of!(HeapMeta, os_abandoned_pages),
-        size_of::<*mut crate::allocator::page::Page>()
+fn shared_metadata_keeps_heap_locks_on_distinct_cache_lines() {
+    use core::mem::offset_of;
+    assert_ne!(
+        offset_of!(HeapMeta, theaps) / 64,
+        offset_of!(HeapMeta, os_abandoned_pages) / 64
     );
     assert_ne!(
-        offset_of!(HeapMeta, theaps_lock) / 64,
-        offset_of!(HeapMeta, os_abandoned_pages_lock) / 64
-    );
-    assert_ne!(
-        offset_of!(HeapMeta, os_abandoned_pages_lock) / 64,
+        offset_of!(HeapMeta, os_abandoned_pages) / 64,
         offset_of!(HeapMeta, arena_pages_lock) / 64
     );
 }

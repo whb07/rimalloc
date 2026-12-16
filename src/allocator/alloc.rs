@@ -8,10 +8,8 @@ use crate::allocator::options::error_message;
 use crate::allocator::page::{bin_from_usable, malloc_generic_request, resolve_theap_or_default};
 use crate::allocator::page_map::lookup_page;
 use crate::allocator::thread_heap::{should_guard_allocation, theap_available_small_page};
-use crate::allocator::tracking::{
-    TRACK_ENABLED, track_malloc, track_mem_defined, track_mem_undefined,
-};
-use crate::internal::{GUARDED_MODE, alloc_debug_assert};
+use crate::allocator::tracking::{track_malloc, track_mem_defined, track_mem_undefined};
+use crate::internal::{GUARDED_MODE, TRACK_ENABLED, alloc_debug_assert};
 use crate::types::{
     AllocatedBlock, DEBUG_UNINIT_BYTE, DiagnosticError, HeapPtr, LARGE_MAX_OBJ_SIZE,
     MAX_ALIGN_SIZE, PADDING_CHECK, PADDING_ENABLED, PADDING_SIZE, SMALL_SIZE_MAX, STATS_ENABLED,
@@ -24,6 +22,8 @@ mod realloc;
 #[cfg(all(test, unix))]
 mod tests;
 
+#[cfg(feature = "guarded")]
+pub(crate) use guarded::GuardedSampler;
 pub(crate) use guarded::theap_alloc_guarded;
 #[cfg(any(
     feature = "bench",

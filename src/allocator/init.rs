@@ -148,7 +148,7 @@ crate::pal::elf_hidden_static! {
         allow_page_reclaim: false,
         allow_page_abandon: true,
         #[cfg(feature = "guarded")]
-        guarded: crate::internal::guarded::GuardedSampler::DISABLED,
+        guarded: crate::allocator::alloc::GuardedSampler::DISABLED,
         pages_free_direct: small_pages_empty(),
         pages: page_queues_empty(),
         memid: MemId::static_mem(),
@@ -174,7 +174,7 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap {
     allow_page_reclaim: true,
     allow_page_abandon: true,
     #[cfg(feature = "guarded")]
-    guarded: crate::internal::guarded::GuardedSampler::DISABLED,
+    guarded: crate::allocator::alloc::GuardedSampler::DISABLED,
     pages_free_direct: small_pages_empty(),
     pages: page_queues_empty(),
     memid: MemId::static_mem(),
@@ -293,7 +293,11 @@ unsafe fn reinit_main_random_if_weak() {
         // `THEAP_MAIN` is initialized, so mutating `THEAP_MAIN.random` cannot
         // race with concurrent worker threads.
         unsafe {
-            (*THEAP_MAIN.as_ptr()).random.reinit_if_weak();
+            if !(*THEAP_MAIN.as_ptr()).random.reinit_if_weak() {
+                crate::allocator::options::warning_message(format_args!(
+                    "unable to use secure randomness\n"
+                ));
+            }
         }
     });
 }

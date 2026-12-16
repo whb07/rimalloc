@@ -289,7 +289,7 @@ impl SamePageBlocks {
                 let theap = crate::allocator::init::heap_theap(heap_ptr)
                     .expect("heap has a thread heap")
                     .as_ptr();
-                (*theap).guarded = crate::internal::guarded::GuardedSampler::DISABLED;
+                (*theap).guarded = crate::allocator::alloc::GuardedSampler::DISABLED;
             }
             let first = crate::allocator::alloc::heap_alloc_with_usable(heap_ptr, 16, false)
                 .expect("first fixture block")

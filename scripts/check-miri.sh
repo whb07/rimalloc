@@ -49,8 +49,11 @@ if (($# > 0)); then
 else
   filters=(
     allocator::init::tls::tests::
+    allocator::layout::
+    allocator::memid::
     allocator::os::tests::prop_good_alloc_size_is_always_multiple_of_page_size
     allocator::page_map::tests::
+    allocator::scalar::
     internal::bitmap::tests::
     internal::intrusive::tests::
     internal::stack_str::tests::
@@ -59,15 +62,12 @@ else
     types::atomic::
     types::freelist::
     types::freelist_wrappers::
-    types::layout::
     types::layout_tests::
-    types::memid::
     types::padding::
     types::page::
     types::page_queues::
     types::page_states::
     types::ptr::
-    types::scalar::
     types::validation::
   )
 fi

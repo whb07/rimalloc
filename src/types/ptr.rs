@@ -20,80 +20,14 @@ use super::scalar::{
     ArenaIndex, Bin, BlockSize, DirectBin, PageCapacity, ReservedBlockCount, SliceCount,
     UsableSize, UsedBlockCount,
 };
-use core::ptr::{self, NonNull};
+use core::ptr;
 
+pub(crate) use crate::allocator::ptr::{
+    OsMemPtr, SliceStart, UserPtr, define_ptr_wrapper, ptr_align_down, ptr_align_up, ptr_is_aligned,
+};
 use crate::allocator::stats::{AtomicStats, LocalStats};
 use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocLock;
-
-macro_rules! define_ptr_wrapper {
-    (@cap $name:ident, $raw_type:ty, new) => {
-        impl $name {
-            #[inline(always)]
-            pub(crate) fn new(ptr: *mut $raw_type) -> Option<Self> {
-                NonNull::new(ptr).map(Self)
-            }
-        }
-    };
-    (@cap $name:ident, $raw_type:ty, from_non_null) => {
-        impl $name {
-            #[inline(always)]
-            pub(crate) const fn from_non_null(ptr: NonNull<$raw_type>) -> Self {
-                Self(ptr)
-            }
-        }
-    };
-    (@cap $name:ident, $raw_type:ty, as_non_null) => {
-        impl $name {
-            #[inline(always)]
-            pub(crate) const fn as_non_null(self) -> NonNull<$raw_type> {
-                self.0
-            }
-        }
-    };
-    ($name:ident, $raw_type:ty, $doc:expr $(, $cap:ident)* $(,)?) => {
-        #[doc = $doc]
-        #[repr(transparent)]
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-        pub(crate) struct $name(NonNull<$raw_type>);
-
-        impl $name {
-            #[inline(always)]
-            pub(crate) fn as_ptr(self) -> *mut $raw_type {
-                self.0.as_ptr()
-            }
-
-            /// # Safety
-            /// `ptr` must be non-null. This constructor does not establish
-            /// pointee validity, initialization, liveness, or ownership.
-            #[inline(always)]
-            pub(crate) unsafe fn new_unchecked(ptr: *mut $raw_type) -> Self {
-                // SAFETY: the caller proves `ptr` is non-null; constructing the
-                // wrapper neither dereferences it nor creates a reference.
-                Self(unsafe { NonNull::new_unchecked(ptr) })
-            }
-        }
-
-        $(define_ptr_wrapper!(@cap $name, $raw_type, $cap);)*
-    };
-}
-
-#[inline(always)]
-pub(crate) fn ptr_is_aligned<T>(ptr: *const T, alignment: usize) -> bool {
-    alignment == 0 || ptr.addr().is_multiple_of(alignment)
-}
-
-#[inline(always)]
-pub(crate) fn ptr_align_up<T>(ptr: *const T, alignment: usize) -> *mut T {
-    ptr.map_addr(|addr| crate::internal::align_up(addr, alignment))
-        .cast_mut()
-}
-
-#[inline(always)]
-pub(crate) fn ptr_align_down<T>(ptr: *const T, alignment: usize) -> *mut T {
-    ptr.map_addr(|addr| crate::internal::align_down(addr, alignment))
-        .cast_mut()
-}
 
 define_ptr_wrapper!(
     PagePtr,
@@ -1216,12 +1150,6 @@ impl PageQueuePtr {
     }
 }
 
-define_ptr_wrapper!(
-    UserPtr,
-    u8,
-    "Non-null pointer returned to/from user",
-    as_non_null
-);
 define_ptr_wrapper!(PageStart, u8, "Start of page block area");
 
 impl PageStart {
@@ -1236,15 +1164,6 @@ impl PageStart {
         unsafe { BlockPtr::new_unchecked(self.as_ptr().with_addr(addr).cast::<Block>()) }
     }
 }
-define_ptr_wrapper!(SliceStart, u8, "Aligned arena slice start", as_non_null);
-define_ptr_wrapper!(
-    OsMemPtr,
-    u8,
-    "OS allocation base",
-    new,
-    from_non_null,
-    as_non_null
-);
 
 /// Geometry for a non-null start and a non-overflowing half-open exposed-address interval.
 ///

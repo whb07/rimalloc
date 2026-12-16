@@ -3,74 +3,21 @@
 use core::sync::atomic::{AtomicPtr, AtomicUsize};
 
 use super::atomic::{AtomicPageThreadId, AtomicThreadFree};
-use super::padding::BlockPadding;
 use super::scalar::{AtomicPurgeExpire, PageFullRetain};
+pub(crate) use crate::allocator::config::{
+    ARENA_BIN_COUNT, ARENA_MAX_SIZE, ARENA_MIN_OBJ_SIZE, BIN_COUNT, BIN_FULL, BIN_HUGE,
+    DEBUG_FREED_BYTE, DEBUG_PADDING_BYTE, DEBUG_UNINIT_BYTE, ENCODE_FREELIST, GIB, INTPTR_SIZE,
+    KIB, LARGE_MAX_OBJ_SIZE, LARGE_MAX_OBJ_WORDS, LARGE_PAGE_SIZE, MAX_ALIGN_SIZE, MAX_ARENAS,
+    MAX_VA_BITS, MEDIUM_PAGE_SIZE, MIB, PADDING_CHECK, PADDING_ENABLED, PADDING_SIZE, PAGE_ALIGN,
+    PAGE_FLAG_MASK, PAGE_HAS_INTERIOR_POINTERS, PAGE_IN_FULL_QUEUE, PAGE_MAX_OVERALLOC_ALIGN,
+    PAGE_MAX_START_BLOCK_ALIGN2, PAGE_MIN_COMMIT_SIZE, PAGES_DIRECT, SMALL_PAGE_SIZE,
+    SMALL_SIZE_MAX, STATS_ENABLED, THREADID_ABANDONED_MAPPED,
+};
 use crate::allocator::stats::{AtomicStats, LocalStats};
+use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocLock;
 use crate::internal::bitmap::{BinnedBitmap, Bitmap};
 use crate::internal::random::RandomCtx;
-use crate::internal::{DEBUG_MODE, alloc_debug_assert};
-
-pub const INTPTR_SIZE: usize = core::mem::size_of::<usize>();
-
-pub const KIB: usize = 1024;
-pub const MIB: usize = KIB * KIB;
-pub const GIB: usize = MIB * KIB;
-
-/// Maximum virtual address bits in a user-space pointer, as in `mimalloc/bits.h`.
-pub const MAX_VA_BITS: usize = crate::pal::MAX_VABITS;
-
-pub const MAX_ALIGN_SIZE: usize = 16;
-
-pub const STATS_ENABLED: bool = DEBUG_MODE || cfg!(feature = "bench-diagnostics");
-pub const PADDING_ENABLED: bool = cfg!(feature = "secure")
-    || DEBUG_MODE
-    || crate::allocator::tracking::TRACK_VALGRIND
-    || crate::allocator::tracking::TRACK_ASAN;
-pub const PADDING_CHECK: bool = PADDING_ENABLED && (cfg!(feature = "secure") || DEBUG_MODE);
-pub const ENCODE_FREELIST: bool = cfg!(feature = "secure") || DEBUG_MODE;
-const ARENA_SLICE_ALIGN: usize = crate::allocator::arena::ARENA_SLICE_SIZE;
-pub const ARENA_MIN_OBJ_SLICES: usize = 1;
-pub const ARENA_MIN_OBJ_SIZE: usize =
-    ARENA_MIN_OBJ_SLICES * crate::allocator::arena::ARENA_SLICE_SIZE;
-pub const PAGE_MIN_COMMIT_SIZE: usize = crate::allocator::arena::ARENA_SLICE_SIZE;
-pub const PAGE_MAX_OVERALLOC_ALIGN: usize = crate::allocator::arena::ARENA_SLICE_SIZE;
-pub const PAGE_ALIGN: usize = ARENA_SLICE_ALIGN;
-pub const PAGE_MAX_START_BLOCK_ALIGN2: usize = 4 * KIB;
-pub const MAX_ARENAS: usize = 160;
-pub const ARENA_MAX_SIZE: usize =
-    crate::internal::bitmap::BITMAP_MAX_BIT_COUNT * crate::allocator::arena::ARENA_SLICE_SIZE;
-pub const ARENA_BIN_COUNT: usize = BIN_COUNT;
-pub const DEBUG_UNINIT_BYTE: u8 = 0xD0;
-pub const DEBUG_FREED_BYTE: u8 = 0xDF;
-pub const DEBUG_PADDING_BYTE: u8 = 0xDE;
-
-pub const SMALL_WORDS_MAX: usize = 128;
-pub const SMALL_SIZE_MAX: usize = SMALL_WORDS_MAX * INTPTR_SIZE;
-pub const BIN_HUGE: usize = crate::allocator::stats::BIN_HUGE;
-pub const BIN_FULL: usize = crate::allocator::stats::BIN_HUGE + 1;
-pub const BIN_COUNT: usize = BIN_FULL + 1;
-pub const PAGE_IN_FULL_QUEUE: usize = 0x01;
-pub const PAGE_HAS_INTERIOR_POINTERS: usize = 0x02;
-pub const PAGE_FLAG_MASK: usize = 0x03;
-pub const THREADID_ABANDONED_MAPPED: usize = PAGE_FLAG_MASK + 1;
-pub const PAGES_DIRECT: usize = SMALL_WORDS_MAX + PADDING_WORDS + 1;
-pub const SMALL_PAGE_SIZE: usize = crate::allocator::arena::ARENA_SLICE_SIZE;
-pub const MEDIUM_PAGE_SIZE: usize = 8 * SMALL_PAGE_SIZE;
-pub const LARGE_PAGE_SIZE: usize = core::mem::size_of::<usize>() * MEDIUM_PAGE_SIZE;
-pub const LARGE_MAX_OBJ_SIZE: usize = LARGE_PAGE_SIZE / 8;
-pub const LARGE_MAX_OBJ_WORDS: usize = LARGE_MAX_OBJ_SIZE / core::mem::size_of::<usize>();
-
-pub const PADDING_SIZE: usize = if PADDING_ENABLED {
-    core::mem::size_of::<BlockPadding>()
-} else {
-    0
-};
-pub const PADDING_WORDS: usize = if PADDING_SIZE == 0 {
-    0
-} else {
-    PADDING_SIZE.div_ceil(INTPTR_SIZE)
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageQueueKind {
@@ -345,7 +292,7 @@ pub struct ThreadHeap {
     pub allow_page_reclaim: bool,
     pub allow_page_abandon: bool,
     #[cfg(feature = "guarded")]
-    pub(crate) guarded: crate::internal::guarded::GuardedSampler,
+    pub(crate) guarded: crate::allocator::alloc::GuardedSampler,
     pub pages_free_direct: [*mut Page; PAGES_DIRECT],
     pub pages: [PageQueue; BIN_COUNT],
     pub memid: crate::types::MemId,

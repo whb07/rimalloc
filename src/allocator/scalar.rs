@@ -7,6 +7,9 @@
 use core::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use core::sync::atomic::{AtomicI64, Ordering};
 
+use crate::allocator::config::{
+    BIN_COUNT, MAX_ARENAS, PADDING_SIZE, PAGE_MAP_MAX_COUNT, PAGE_MAP_SUB_COUNT,
+};
 use crate::internal::alloc_debug_assert;
 
 /// Domain-specific error for allocation size overflows.
@@ -57,7 +60,7 @@ impl RequestedSize {
     #[inline]
     pub(crate) fn checked_padded(self) -> Result<PaddedSize, AllocSizeError> {
         self.0
-            .checked_add(crate::types::PADDING_SIZE)
+            .checked_add(PADDING_SIZE)
             .and_then(NonZeroUsize::new)
             .map(PaddedSize)
             .ok_or(AllocSizeError::Overflow)
@@ -75,12 +78,12 @@ impl RequestedSize {
     pub(crate) unsafe fn padded_unchecked(self) -> PaddedSize {
         alloc_debug_assert!(
             matches!(
-                self.0.checked_add(crate::types::PADDING_SIZE),
+                self.0.checked_add(PADDING_SIZE),
                 Some(sum) if sum > 0
             ),
             "requested size + padding must be non-zero and not overflow"
         );
-        unsafe { PaddedSize::new_unchecked(self.0.wrapping_add(crate::types::PADDING_SIZE)) }
+        unsafe { PaddedSize::new_unchecked(self.0.wrapping_add(PADDING_SIZE)) }
     }
 }
 
@@ -181,10 +184,10 @@ impl BlockSize {
     #[inline(always)]
     pub(crate) fn usable(self) -> UsableSize {
         alloc_debug_assert!(
-            self.get().checked_sub(crate::types::PADDING_SIZE).is_some(),
+            self.get().checked_sub(PADDING_SIZE).is_some(),
             "Block size must be at least as large as padding size"
         );
-        UsableSize(self.get().wrapping_sub(crate::types::PADDING_SIZE))
+        UsableSize(self.get().wrapping_sub(PADDING_SIZE))
     }
 }
 
@@ -606,7 +609,7 @@ pub(crate) struct PageMapIndex(usize);
 impl PageMapIndex {
     #[inline(always)]
     pub(crate) const fn new(index: usize) -> Option<Self> {
-        if index < crate::allocator::page_map::PAGE_MAP_MAX_COUNT {
+        if index < PAGE_MAP_MAX_COUNT {
             Some(Self(index))
         } else {
             None
@@ -634,7 +637,7 @@ pub(crate) struct PageMapSubIndex(usize);
 impl PageMapSubIndex {
     #[inline(always)]
     pub(crate) const fn new(index: usize) -> Option<Self> {
-        if index < crate::allocator::page_map::PAGE_MAP_SUB_COUNT {
+        if index < PAGE_MAP_SUB_COUNT {
             Some(Self(index))
         } else {
             None
@@ -662,7 +665,7 @@ pub(crate) struct Bin(u16);
 impl Bin {
     #[inline(always)]
     pub(crate) const fn new(index: u16) -> Option<Self> {
-        if (index as usize) < crate::types::BIN_COUNT {
+        if (index as usize) < BIN_COUNT {
             Some(Self(index))
         } else {
             None
@@ -740,7 +743,7 @@ pub(crate) struct ArenaIndex(u16);
 impl ArenaIndex {
     #[inline(always)]
     pub(crate) const fn new(idx: u16) -> Option<Self> {
-        if (idx as usize) < crate::types::MAX_ARENAS {
+        if (idx as usize) < MAX_ARENAS {
             Some(Self(idx))
         } else {
             None
@@ -763,9 +766,9 @@ impl ArenaIndex {
     /// Iterate valid arena indices `0..count.min(MAX_ARENAS)`.
     #[inline]
     pub(crate) fn iter_up_to(count: usize) -> impl Iterator<Item = Self> {
-        const { assert!(crate::types::MAX_ARENAS <= u16::MAX as usize) };
-        alloc_debug_assert!(count <= crate::types::MAX_ARENAS);
-        let limit = count.min(crate::types::MAX_ARENAS);
+        const { assert!(MAX_ARENAS <= u16::MAX as usize) };
+        alloc_debug_assert!(count <= MAX_ARENAS);
+        let limit = count.min(MAX_ARENAS);
         (0..limit as u16).map(Self)
     }
 }

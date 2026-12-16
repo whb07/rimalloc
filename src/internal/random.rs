@@ -99,14 +99,10 @@ impl RandomCtx {
     }
 
     #[inline]
-    fn init_with_mode(&mut self, use_weak: bool) {
+    fn init_with_mode(&mut self, use_weak: bool) -> bool {
         let mut key = [0u8; 32];
-        if use_weak || !crate::pal::random_buf(&mut key) {
-            if !use_weak {
-                crate::allocator::options::warning_message(format_args!(
-                    "unable to use secure randomness\n"
-                ));
-            }
+        let used_secure = !use_weak && crate::pal::random_buf(&mut key);
+        if !used_secure {
             let mut x = os_random_weak();
             for chunk in key.chunks_exact_mut(4) {
                 x = shuffle(x);
@@ -119,25 +115,30 @@ impl RandomCtx {
         }
         let nonce = core::ptr::from_ref(self).addr() as u64;
         self.chacha_init(&key, nonce);
+        used_secure
     }
 
     /// Seeds this generator from the platform entropy source (falling back to weak seeding).
+    /// Returns `true` when platform entropy succeeded and `false` if it fell back to weak seeding.
     #[inline(never)]
-    pub(crate) fn init(&mut self) {
-        self.init_with_mode(false);
+    pub(crate) fn init(&mut self) -> bool {
+        self.init_with_mode(false)
     }
 
     /// Seeds this generator using only weak non-blocking entropy.
     #[inline(never)]
     pub(crate) fn init_weak(&mut self) {
-        self.init_with_mode(true);
+        let _ = self.init_with_mode(true);
     }
 
     /// Upgrades a weak generator using platform entropy when available.
+    /// Returns `true` if already strong or upgraded cleanly, and `false` on weak fallback.
     #[inline(never)]
-    pub(crate) fn reinit_if_weak(&mut self) {
+    pub(crate) fn reinit_if_weak(&mut self) -> bool {
         if self.weak {
-            self.init_with_mode(false);
+            self.init_with_mode(false)
+        } else {
+            true
         }
     }
 

@@ -6,7 +6,7 @@ use crate::internal::alloc_debug_assert;
 #[cfg(rimalloc_os_process)]
 use crate::types::HeapPtr;
 
-pub const BIN_HUGE: usize = 73;
+pub(crate) use crate::allocator::config::BIN_HUGE;
 
 /// Single source of truth for every scalar statistic field, tagged `count`
 /// (current/peak/total) or `counter` (monotonic total).

@@ -168,7 +168,11 @@ pub(super) fn theap_main_init() {
     let theap = THEAP_MAIN.as_ptr();
     unsafe {
         if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
-            (*theap).random.init();
+            if !(*theap).random.init() {
+                crate::allocator::options::warning_message(format_args!(
+                    "unable to use secure randomness\n"
+                ));
+            }
         } else {
             (*theap).random.init_weak();
         }

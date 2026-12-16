@@ -130,7 +130,7 @@ fn packed_and_atomic_wrappers_match_raw_layout() {
     assert_layout!(EncodedWord, usize);
     assert_layout!(BlockTag, usize);
     #[cfg(feature = "guarded")]
-    assert_layout!(crate::internal::guarded::GuardedSampler, [usize; 4]);
+    assert_layout!(crate::allocator::alloc::GuardedSampler, [usize; 4]);
     assert_layout!(AvailableFreeList, Option<BlockPtr>);
     assert_layout!(LocalFreeList, Option<BlockPtr>);
     assert_layout!(atomic::DetachedRemoteList, Option<BlockPtr>);

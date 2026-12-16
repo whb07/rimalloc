@@ -24,25 +24,11 @@ use crate::types::{
     ArenaIndex, ArenaPtr, DiagnosticError, HeapPtr, MemId, PagePtr, SliceCount, SubprocPtr,
 };
 
-pub const ARENA_SLICE_SIZE: usize = 8192 * size_of::<usize>();
-pub(crate) const ARENA_SLICE_SHIFT: usize = ARENA_SLICE_SIZE.trailing_zeros() as usize;
-pub const ARENA_SLICE_ALIGN: usize = ARENA_SLICE_SIZE;
-
-#[inline]
-pub(crate) const fn slices_for_size(size: usize) -> usize {
-    size.div_ceil(ARENA_SLICE_SIZE)
-}
-
-#[inline]
-pub(crate) const fn size_of_slices(bcount: usize) -> usize {
-    bcount * ARENA_SLICE_SIZE
-}
-
-pub const ARENA_BCHUNK_BITS: usize = 64 * size_of::<usize>();
-pub const ARENA_MIN_SIZE: usize = ARENA_BCHUNK_BITS * ARENA_SLICE_SIZE;
-const ARENA_MAX_CHUNK_OBJ_SIZE: usize = ARENA_MIN_SIZE;
-pub const META_PAGE_SIZE: usize = ARENA_SLICE_SIZE;
-pub const PAGE_BLOCK_START_MAX_OFFSET: usize = 8 * (usize::BITS as usize);
+pub(crate) use crate::allocator::config::{
+    ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_MAX_CHUNK_OBJ_SIZE, ARENA_MIN_SIZE,
+    ARENA_SLICE_ALIGN, ARENA_SLICE_SHIFT, ARENA_SLICE_SIZE, META_PAGE_SIZE,
+    PAGE_BLOCK_START_MAX_OFFSET, size_of_slices, slices_for_size,
+};
 
 const fn page_slice_count(page_size: usize) -> crate::types::SliceCount {
     let slices = slices_for_size(page_size);
@@ -53,7 +39,6 @@ const fn page_slice_count(page_size: usize) -> crate::types::SliceCount {
     }
 }
 
-const ARENA_BIN_COUNT: usize = BIN_COUNT;
 const SMALL_PAGE_SLICE_COUNT: crate::types::SliceCount = page_slice_count(SMALL_PAGE_SIZE);
 const MEDIUM_PAGE_SLICE_COUNT: crate::types::SliceCount = page_slice_count(MEDIUM_PAGE_SIZE);
 const LARGE_PAGE_SLICE_COUNT: crate::types::SliceCount = page_slice_count(LARGE_PAGE_SIZE);

@@ -12,7 +12,6 @@ use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::alloc_debug_assert;
-use crate::allocator::arena::ARENA_BCHUNK_BITS;
 
 mod bfield;
 mod chunkmap;
@@ -30,7 +29,7 @@ pub(crate) const BFIELD_BITS_SHIFT: usize = BFIELD_BITS.trailing_zeros() as usiz
 const BFIELD_LO_BIT8: usize = (!0usize) / 0xFF;
 const BFIELD_HI_BIT8: usize = BFIELD_LO_BIT8 << 7;
 
-pub(crate) const BCHUNK_BITS: usize = ARENA_BCHUNK_BITS;
+pub(crate) const BCHUNK_BITS: usize = 64 * core::mem::size_of::<usize>();
 pub(crate) const BCHUNK_SIZE: usize = BCHUNK_BITS / 8;
 pub(crate) const BCHUNK_FIELDS: usize = BCHUNK_BITS / BFIELD_BITS;
 

@@ -60,11 +60,9 @@ pub(crate) unsafe fn is_in_heap_region<T>(p: *const T) -> bool {
     unsafe { lookup_registered_page(p) }.is_some()
 }
 
-pub(crate) const PAGE_MAP_SUB_SHIFT: usize = 13;
-pub(crate) const PAGE_MAP_SUB_COUNT: usize = 1usize << PAGE_MAP_SUB_SHIFT;
-pub(crate) const PAGE_MAP_SHIFT: usize =
-    MAX_VA_BITS - PAGE_MAP_SUB_SHIFT - crate::allocator::arena::ARENA_SLICE_SHIFT;
-pub(crate) const PAGE_MAP_MAX_COUNT: usize = 1usize << PAGE_MAP_SHIFT;
+pub(crate) use crate::allocator::config::{
+    PAGE_MAP_MAX_COUNT, PAGE_MAP_SUB_COUNT, PAGE_MAP_SUB_SHIFT,
+};
 
 pub(crate) type SubmapSlot = AtomicPtr<Page>;
 pub(crate) type Submap = *mut SubmapSlot;

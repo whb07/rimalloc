@@ -5,7 +5,6 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::alloc_debug_assert;
-use crate::allocator::init::current_thread_id;
 use crate::pal::{self, RawLock as _};
 
 /// Interior-mutable static cell for process-lifetime allocator singletons.
@@ -242,7 +241,7 @@ impl ReentrantOnce {
     #[cold]
     #[inline(never)]
     fn call_once_slow(&self, f: impl FnOnce()) {
-        let current_tid = current_thread_id();
+        let current_tid = pal::thread_id().get();
         let once_tid = self.tid.load(Ordering::Acquire);
         if once_tid == 1 || once_tid == current_tid {
             return;
@@ -302,7 +301,7 @@ impl ForkGateGuard {
         let mut state = FORK_GATE.load(Ordering::Acquire);
         loop {
             if state & FORK_GATE_CLOSED != 0
-                && FORK_OWNER.load(Ordering::Acquire) != current_thread_id()
+                && FORK_OWNER.load(Ordering::Acquire) != pal::thread_id().get()
             {
                 return None;
             }
@@ -331,7 +330,7 @@ impl Drop for ForkGateGuard {
 /// thread holds an allocator lock, then keeps other threads from taking one
 /// until the fork completes.
 pub(crate) extern "C" fn fork_prepare() {
-    let tid = current_thread_id();
+    let tid = pal::thread_id().get();
     // Serialize concurrent `fork()` callers before publishing ownership so a
     // second forking thread cannot overwrite `FORK_OWNER` while the first holds
     // the closed gate.

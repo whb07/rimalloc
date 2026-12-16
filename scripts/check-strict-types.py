@@ -26,7 +26,7 @@ METADATA_DEREF_RE = re.compile(
 
 ALLOWED_DIRECT_MEMID = {
     "src/types/constants.rs",
-    "src/types/memid.rs",
+    "src/allocator/memid.rs",
 }
 ALLOWED_BLOCK_NEXT = {
     "src/types/constants.rs",

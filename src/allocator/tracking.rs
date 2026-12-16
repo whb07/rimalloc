@@ -3,15 +3,7 @@
 #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
 use core::ffi::c_void;
 
-use crate::internal::alloc_debug_assert;
-
-// Valgrind takes precedence when both tracking features are enabled.
-pub const TRACK_VALGRIND: bool = cfg!(feature = "track-valgrind");
-pub const TRACK_ASAN: bool = cfg!(all(feature = "track-asan", not(feature = "track-valgrind")));
-
-pub const TRACK_ENABLED: bool = TRACK_VALGRIND || TRACK_ASAN;
-// At most one tracking tool is active (checked by the all-features build).
-const _: () = assert!(!(TRACK_VALGRIND && TRACK_ASAN));
+use crate::internal::{TRACK_ENABLED, alloc_debug_assert};
 
 #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
 unsafe extern "C" {

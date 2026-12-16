@@ -13,6 +13,9 @@ pub(crate) struct BlockPadding {
     pub(crate) delta: u32,
 }
 
+const _: () =
+    assert!(core::mem::size_of::<BlockPadding>() == crate::allocator::config::BLOCK_PADDING_SIZE);
+
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct PaddingCanary(u32);

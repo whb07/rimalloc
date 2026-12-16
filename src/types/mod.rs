@@ -5,17 +5,16 @@ pub(crate) mod arena;
 pub(crate) mod constants;
 pub(crate) mod freelist;
 pub(crate) mod freelist_wrappers;
-pub(crate) mod layout;
-pub(crate) mod memid;
 pub(crate) mod page;
 pub(crate) mod page_batch;
 pub(crate) mod page_queues;
 pub(crate) mod page_states;
 pub(crate) mod ptr;
-pub(crate) mod scalar;
 pub(crate) mod validation;
 
-#[cfg(any(test, all(not(windows), rimalloc_c_malloc_fast)))]
+pub(crate) use crate::allocator::{layout, memid, scalar};
+
+#[cfg(any(test, rimalloc_c_malloc_fast))]
 pub(crate) use constants::PAGE_FLAG_MASK;
 pub(crate) use constants::{
     ARENA_MAX_SIZE, ARENA_MIN_OBJ_SIZE, Arena, ArenaPages, BIN_COUNT, BIN_FULL, BIN_HUGE, Block,
@@ -75,7 +74,7 @@ pub(crate) use freelist_wrappers::EncodedWord;
 pub(crate) use freelist_wrappers::{AvailableFreeList, BlockTag, LocalFreeList, PageKeys};
 
 #[cfg(feature = "guarded")]
-pub(crate) use crate::internal::guarded::GuardedSampler;
+pub(crate) use crate::allocator::alloc::GuardedSampler;
 
 pub(crate) use page_queues::{
     FullPageQueue, FullQueue, HugePageQueue, NormalPageQueue, NormalQueue, QueuedPage,

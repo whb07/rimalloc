@@ -400,7 +400,11 @@ unsafe fn init_theap(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr, memid: Me
         if let Some(random) = split_random {
             (*theap_raw).random = random;
         } else if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
-            (*theap_raw).random.init();
+            if !(*theap_raw).random.init() {
+                crate::allocator::options::warning_message(format_args!(
+                    "unable to use secure randomness\n"
+                ));
+            }
         } else {
             (*theap_raw).random.init_weak();
         }

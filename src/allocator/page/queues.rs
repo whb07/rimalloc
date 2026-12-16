@@ -1,9 +1,473 @@
+//! Page queues (`PageQueue`, `PageQueuePtr`, typed queue witnesses) and link/cache operations.
+
+use core::marker::PhantomData;
 use core::ptr;
 
 use super::bins::{bin_from_block_size, direct_bin_from_size};
+use super::model::{Page, PagePtr};
+use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_SIZE, SMALL_SIZE_MAX};
 use crate::allocator::init::PAGE_EMPTY;
+use crate::allocator::ptr::define_ptr_wrapper;
+use crate::allocator::scalar::BlockSize;
+use crate::allocator::thread_heap::ThreadHeapPtr;
 use crate::internal::alloc_debug_assert;
-use crate::types::{BIN_FULL, PagePtr, PageQueuePtr, SMALL_SIZE_MAX, ThreadHeapPtr};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageQueueKind {
+    Normal(core::num::NonZeroU32),
+    Huge,
+    Full,
+}
+
+impl PageQueueKind {
+    #[inline(always)]
+    pub(crate) const fn normal(block_size: usize) -> Option<Self> {
+        if block_size > u32::MAX as usize {
+            return None;
+        }
+        match core::num::NonZeroU32::new(block_size as u32) {
+            Some(size) => Some(Self::Normal(size)),
+            None => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_normal(self) -> bool {
+        matches!(self, Self::Normal(size) if size.get() as usize <= LARGE_MAX_OBJ_SIZE)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn block_size(self) -> Option<BlockSize> {
+        match self {
+            Self::Normal(size) => {
+                // SAFETY: `NonZeroU32` guarantees a non-zero `usize`.
+                Some(unsafe { BlockSize::new_unchecked(size.get() as usize) })
+            }
+            Self::Huge | Self::Full => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageQueue {
+    pub first: *mut Page,
+    pub last: *mut Page,
+    pub count: usize,
+    pub kind: PageQueueKind,
+}
+
+impl PageQueue {
+    #[inline(always)]
+    pub(crate) const fn is_huge(&self) -> bool {
+        matches!(self.kind, PageQueueKind::Huge)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_full(&self) -> bool {
+        matches!(self.kind, PageQueueKind::Full)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_special(&self) -> bool {
+        !self.kind.is_normal()
+    }
+
+    #[inline(always)]
+    pub(crate) const fn block_size(&self) -> Option<BlockSize> {
+        self.kind.block_size()
+    }
+
+    #[inline(always)]
+    pub(crate) fn increment_count(&mut self) {
+        self.count += 1;
+    }
+
+    #[inline(always)]
+    pub(crate) fn decrement_count(&mut self) {
+        alloc_debug_assert!(self.count > 0);
+        self.count -= 1;
+    }
+}
+
+define_ptr_wrapper!(PageQueuePtr, PageQueue, "Non-null page queue");
+
+impl PageQueuePtr {
+    /// # Safety
+    /// The page-queue pointer must refer to initialized page-queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn first(self) -> Option<PagePtr> {
+        let raw = self.as_ptr();
+        // SAFETY: the caller keeps the initialized queue live and its first-page
+        // link stable under queue ownership while the pointer value is copied.
+        PagePtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).first)) })
+    }
+
+    /// # Safety
+    /// The page-queue pointer must remain live and the caller must exclusively
+    /// own its head transition. A non-null `first` must be suitable for that
+    /// caller-owned queue transition.
+    #[inline(always)]
+    pub(crate) unsafe fn set_first(self, first: Option<PagePtr>) {
+        let raw = self.as_ptr();
+        let first = first.map(PagePtr::as_ptr).unwrap_or(ptr::null_mut());
+        // SAFETY: the live queue participates in the caller-owned transition;
+        // its head field is exclusive and `first` is not dereferenced here.
+        unsafe { ptr::write(ptr::addr_of_mut!((*raw).first), first) };
+    }
+
+    /// # Safety
+    /// The page-queue pointer must refer to initialized page-queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn last(self) -> Option<PagePtr> {
+        let raw = self.as_ptr();
+        // SAFETY: the caller keeps the initialized queue live and its last-page
+        // link stable under queue ownership while the pointer value is copied.
+        PagePtr::new(unsafe { ptr::read(ptr::addr_of!((*raw).last)) })
+    }
+
+    /// # Safety
+    /// The page-queue pointer must remain live and the caller must exclusively
+    /// own its tail transition. A non-null `last` must be suitable for that
+    /// caller-owned queue transition.
+    #[inline(always)]
+    pub(crate) unsafe fn set_last(self, last: Option<PagePtr>) {
+        let raw = self.as_ptr();
+        let last = last.map(PagePtr::as_ptr).unwrap_or(ptr::null_mut());
+        // SAFETY: the live queue participates in the caller-owned transition;
+        // its tail field is exclusive and `last` is not dereferenced here.
+        unsafe { ptr::write(ptr::addr_of_mut!((*raw).last), last) };
+    }
+
+    /// Iterate over all pages currently linked in this queue.
+    ///
+    /// Captures each page's `next` link before yielding so callers may safely
+    /// unlink or release the yielded page without invalidating traversal.
+    ///
+    /// # Safety
+    /// The queue and every reachable page's forward link must remain live and
+    /// initialized until the iterator advances past that page.
+    #[inline(always)]
+    pub(crate) unsafe fn iter(self) -> PageQueueIter {
+        PageQueueIter {
+            next: unsafe { self.first() },
+        }
+    }
+
+    /// Walk this queue and return true if `page` is currently linked in it.
+    ///
+    /// # Safety
+    /// The queue and every reachable page's forward/backward links must remain
+    /// live, initialized, and stable throughout traversal.
+    #[inline]
+    pub(crate) unsafe fn contains(self, page: PagePtr) -> bool {
+        for list_ptr in unsafe { self.iter() } {
+            alloc_debug_assert!(unsafe {
+                list_ptr
+                    .queue_next()
+                    .is_none_or(|next| next.queue_prev() == Some(list_ptr))
+            });
+            alloc_debug_assert!(unsafe {
+                list_ptr
+                    .queue_prev()
+                    .is_none_or(|prev| prev.queue_next() == Some(list_ptr))
+            });
+            if list_ptr == page {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    /// # Safety
+    /// The page-queue pointer must refer to initialized page-queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn count(self) -> usize {
+        let raw = self.as_ptr();
+        unsafe { ptr::read(ptr::addr_of!((*raw).count)) }
+    }
+
+    #[cfg(test)]
+    /// # Safety
+    /// The page-queue pointer must refer to writable page-queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_count(self, count: usize) {
+        let raw = self.as_ptr();
+        unsafe { ptr::write(ptr::addr_of_mut!((*raw).count), count) };
+    }
+
+    /// # Safety
+    /// The page-queue pointer must refer to initialized page-queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn kind(self) -> PageQueueKind {
+        let raw = self.as_ptr();
+        // SAFETY: the caller keeps the initialized queue live and its kind
+        // classification stable and readable.
+        unsafe { ptr::read(ptr::addr_of!((*raw).kind)) }
+    }
+
+    /// # Safety
+    /// The page-queue pointer must refer to initialized page-queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn block_size(self) -> Option<BlockSize> {
+        unsafe { self.kind() }.block_size()
+    }
+}
+
+/// Removal-safe iterator over a [`PageQueue`]'s linked pages.
+///
+/// Snapshots `next` before yielding each [`PagePtr`] so callers can safely
+/// detach, move, or destroy the yielded page mid-iteration.
+pub(crate) struct PageQueueIter {
+    next: Option<PagePtr>,
+}
+
+impl Iterator for PageQueueIter {
+    type Item = PagePtr;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        let current = self.next?;
+        // SAFETY: caller keeps each reachable page's forward link initialized until visited.
+        self.next = unsafe { current.queue_next() };
+        Some(current)
+    }
+}
+
+/// Non-owning snapshot of a page's fixed-size block geometry.
+///
+/// This value validates the reserved block interval and can derive raw block
+/// pointers within it. It does not extend the backing allocation lifetime or
+
+#[derive(Debug)]
+pub(crate) enum NormalQueue {}
+#[derive(Debug)]
+pub(crate) enum FullQueue {}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct NormalPageQueue(PageQueuePtr);
+
+impl NormalPageQueue {
+    /// Construct a witness for a strictly normal (non-huge, non-full) queue.
+    ///
+    /// # Safety
+    /// `ptr` must point to initialized page queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
+        unsafe { ptr.kind() }.is_normal().then_some(Self(ptr))
+    }
+
+    /// Construct a witness for any non-full queue (normal or huge sentinel).
+    ///
+    /// # Safety
+    /// `ptr` must point to initialized page queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn new_non_full(ptr: PageQueuePtr) -> Option<Self> {
+        matches!(
+            unsafe { ptr.kind() },
+            PageQueueKind::Normal(_) | PageQueueKind::Huge
+        )
+        .then_some(Self(ptr))
+    }
+
+    /// # Safety
+    /// `ptr` must point to an initialized non-full queue (normal or huge
+    /// sentinel, never the full queue).
+    #[inline(always)]
+    pub(crate) unsafe fn new_unchecked(ptr: PageQueuePtr) -> Self {
+        alloc_debug_assert!(unsafe { !(*ptr.as_ptr()).is_full() });
+        Self(ptr)
+    }
+
+    #[inline(always)]
+    pub(crate) fn ptr(self) -> PageQueuePtr {
+        self.0
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct HugePageQueue(PageQueuePtr);
+
+impl HugePageQueue {
+    /// # Safety
+    /// `ptr` must point to initialized page queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
+        matches!(unsafe { ptr.kind() }, PageQueueKind::Huge).then_some(Self(ptr))
+    }
+
+    #[inline(always)]
+    pub(crate) fn ptr(self) -> PageQueuePtr {
+        self.0
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct FullPageQueue(PageQueuePtr);
+
+impl FullPageQueue {
+    /// # Safety
+    /// `ptr` must point to initialized page queue metadata.
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
+        matches!(unsafe { ptr.kind() }, PageQueueKind::Full).then_some(Self(ptr))
+    }
+
+    /// # Safety
+    /// `ptr` must point to the heap full page queue, proven by queue lookup or
+    /// queue initialization code.
+    #[inline(always)]
+    pub(crate) unsafe fn new_unchecked(ptr: PageQueuePtr) -> Self {
+        Self(ptr)
+    }
+
+    #[inline(always)]
+    pub(crate) fn ptr(self) -> PageQueuePtr {
+        self.0
+    }
+}
+
+/// Witness that a page is currently inside a specific queue.
+#[derive(Debug)]
+#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
+pub(crate) struct QueuedPage<K> {
+    page: PagePtr,
+    queue: PageQueuePtr,
+    _kind: PhantomData<K>,
+}
+
+impl<K> QueuedPage<K> {
+    #[inline(always)]
+    pub(crate) fn page(&self) -> PagePtr {
+        self.page
+    }
+}
+
+impl QueuedPage<NormalQueue> {
+    #[inline(always)]
+    pub(crate) fn normal_queue(&self) -> NormalPageQueue {
+        NormalPageQueue(self.queue)
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_active(self) -> crate::allocator::page::ActivePage {
+        unsafe { crate::allocator::page::ActivePage::new_unchecked(self.page) }
+    }
+
+    /// # Safety
+    /// `page` and `queue` must belong to the same initialized heap metadata.
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_queue(
+        page: crate::allocator::page::ActivePage,
+        queue: NormalPageQueue,
+    ) -> Result<Self, crate::allocator::page::ActivePage> {
+        let queue_ptr = queue.ptr();
+        let page_ptr = page.page();
+        let kind_matches = unsafe {
+            match queue_ptr.kind() {
+                PageQueueKind::Normal(size) => page_ptr.block_size().get() == size.get() as usize,
+                PageQueueKind::Huge => page_ptr.is_huge(),
+                PageQueueKind::Full => false,
+            }
+        };
+        if unsafe { queue_ptr.contains(page_ptr) && !page_ptr.is_in_full() } && kind_matches {
+            Ok(Self {
+                page: page_ptr,
+                queue: queue_ptr,
+                _kind: PhantomData,
+            })
+        } else {
+            Err(page)
+        }
+    }
+
+    /// # Safety
+    /// `page` must be known to be currently linked in `queue`, not marked full,
+    /// and have a block size compatible with `queue`.
+    #[inline(always)]
+    pub(crate) unsafe fn new_unchecked(
+        page: crate::allocator::page::ActivePage,
+        queue: NormalPageQueue,
+    ) -> Self {
+        Self {
+            page: page.page(),
+            queue: queue.ptr(),
+            _kind: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    /// # Safety
+    /// `self` must remain linked in its live normal queue and `to` must be the
+    /// owning heap's live full queue. The caller must exclusively own the move,
+    /// adjacent links, queue metadata, and in-full flag transition.
+    pub(crate) unsafe fn into_full(self, to: FullPageQueue) -> crate::allocator::page::FullPage {
+        unsafe {
+            page_queue_enqueue_from_raw(to.ptr(), self.queue, self.page);
+            self.page.set_in_full(true);
+            crate::allocator::page::FullPage::new_unchecked(self.page)
+        }
+    }
+}
+
+impl QueuedPage<FullQueue> {
+    /// Construct the exact full-queue membership capability without rechecking metadata.
+    ///
+    /// # Safety
+    /// `page` must be a live initialized page currently linked in `queue`, marked full, and owned
+    /// by the same live initialized heap as that queue. The page, adjacent links, queue metadata,
+    /// and owning heap association must remain stable, and the caller must exclude local relink or
+    /// teardown while the returned capability is used. Protocol atomic remote-free publication is
+    /// permitted.
+    #[inline(always)]
+    pub(crate) unsafe fn new_unchecked(
+        page: crate::allocator::page::FullPage,
+        queue: FullPageQueue,
+    ) -> Self {
+        Self {
+            page: page.page(),
+            queue: queue.ptr(),
+            _kind: PhantomData,
+        }
+    }
+
+    /// # Safety
+    /// `page` and `queue` must belong to the same initialized heap metadata.
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) unsafe fn try_queue_full(
+        page: crate::allocator::page::FullPage,
+        queue: FullPageQueue,
+    ) -> Result<Self, crate::allocator::page::FullPage> {
+        if unsafe { queue.ptr().contains(page.page()) && page.page().is_in_full() } {
+            Ok(Self {
+                page: page.page(),
+                queue: queue.ptr(),
+                _kind: PhantomData,
+            })
+        } else {
+            Err(page)
+        }
+    }
+
+    #[inline(always)]
+    /// # Safety
+    /// `self` must remain linked in its live full queue and `to` must be the
+    /// owning heap's compatible live normal queue. The caller must exclusively
+    /// own the move, adjacent links, queue metadata, and in-full flag transition.
+    pub(crate) unsafe fn unfull(self, to: NormalPageQueue) -> crate::allocator::page::ActivePage {
+        unsafe {
+            page_queue_enqueue_from_raw(to.ptr(), self.queue, self.page);
+            self.page.set_in_full(false);
+            crate::allocator::page::ActivePage::new_unchecked(self.page)
+        }
+    }
+}
 
 /// Unlink `page` from `queue` and clear `page`'s queue links.
 /// Returns `true` if `queue.first` changed.
@@ -159,7 +623,7 @@ pub(crate) unsafe fn page_queue_remove(queue: PageQueuePtr, page_ptr: PagePtr) {
 /// Allocator diagnostics must remain valid, non-unwinding, and free of incompatible reentry.
 #[inline]
 unsafe fn push_page_internal(
-    theap: crate::types::ThreadHeapLocal,
+    theap: crate::allocator::thread_heap::ThreadHeapLocal,
     queue: PageQueuePtr,
     page: PagePtr,
     at_end: bool,
@@ -202,7 +666,7 @@ unsafe fn push_page_internal(
 /// Link one detached page at the front of an owning heap queue.
 #[inline]
 pub(super) unsafe fn page_queue_push_front(
-    theap: crate::types::ThreadHeapLocal,
+    theap: crate::allocator::thread_heap::ThreadHeapLocal,
     queue: PageQueuePtr,
     page: PagePtr,
 ) {
@@ -221,16 +685,18 @@ pub(super) unsafe fn page_queue_push_front(
 /// reenter mutation of the participating page, queue, or heap.
 #[inline]
 pub(super) unsafe fn page_queue_push_back(
-    theap: crate::types::ThreadHeapLocal,
-    queue: crate::types::NormalPageQueue,
-    page: crate::types::ActivePage,
-) -> crate::types::QueuedPage<crate::types::NormalQueue> {
+    theap: crate::allocator::thread_heap::ThreadHeapLocal,
+    queue: crate::allocator::page::NormalPageQueue,
+    page: crate::allocator::page::ActivePage,
+) -> crate::allocator::page::QueuedPage<crate::allocator::page::NormalQueue> {
     // SAFETY: the typed inputs and caller contract establish the unique detached active page and
     // its exact owning normal queue. The insertion completes before that capability is consumed
     // into the resulting queued-page witness.
     unsafe {
         push_page_internal(theap, queue.ptr(), page.page(), true);
-        crate::types::QueuedPage::<crate::types::NormalQueue>::new_unchecked(page, queue)
+        crate::allocator::page::QueuedPage::<crate::allocator::page::NormalQueue>::new_unchecked(
+            page, queue,
+        )
     }
 }
 
@@ -247,16 +713,18 @@ pub(super) unsafe fn page_queue_push_back(
 #[cfg(test)]
 #[inline]
 unsafe fn page_queue_push(
-    theap: crate::types::ThreadHeapLocal,
-    queue: crate::types::NormalPageQueue,
-    page: crate::types::ActivePage,
-) -> crate::types::QueuedPage<crate::types::NormalQueue> {
+    theap: crate::allocator::thread_heap::ThreadHeapLocal,
+    queue: crate::allocator::page::NormalPageQueue,
+    page: crate::allocator::page::ActivePage,
+) -> crate::allocator::page::QueuedPage<crate::allocator::page::NormalQueue> {
     // SAFETY: the typed inputs and caller contract establish the unique detached active page and
     // its exact owning normal queue. The insertion completes before that capability is consumed
     // into the resulting queued-page witness.
     unsafe {
         page_queue_push_front(theap, queue.ptr(), page.page());
-        crate::types::QueuedPage::<crate::types::NormalQueue>::new_unchecked(page, queue)
+        crate::allocator::page::QueuedPage::<crate::allocator::page::NormalQueue>::new_unchecked(
+            page, queue,
+        )
     }
 }
 
@@ -279,10 +747,10 @@ unsafe fn page_queue_push(
 /// cache is updated; queue and heap page counts and the page's full flag are unchanged.
 #[inline]
 pub(super) unsafe fn page_queue_move_to_front(
-    theap: crate::types::ThreadHeapLocal,
-    queue: crate::types::NormalPageQueue,
-    queued: crate::types::QueuedPage<crate::types::NormalQueue>,
-) -> crate::types::QueuedPage<crate::types::NormalQueue> {
+    theap: crate::allocator::thread_heap::ThreadHeapLocal,
+    queue: crate::allocator::page::NormalPageQueue,
+    queued: crate::allocator::page::QueuedPage<crate::allocator::page::NormalQueue>,
+) -> crate::allocator::page::QueuedPage<crate::allocator::page::NormalQueue> {
     let page_ptr = queued.page();
     let page = page_ptr.as_ptr();
     let queue_ptr;
@@ -340,9 +808,9 @@ pub(super) unsafe fn page_queue_move_to_front(
 /// this helper returns. Allocator diagnostics must not unwind or incompatibly reenter page, queue,
 /// or heap mutation. This helper leaves the heap page count and the page's full-queue flag unchanged.
 pub(crate) unsafe fn page_queue_enqueue_from_raw(
-    to: crate::types::PageQueuePtr,
-    from: crate::types::PageQueuePtr,
-    page_ptr: crate::types::PagePtr,
+    to: crate::allocator::page::PageQueuePtr,
+    from: crate::allocator::page::PageQueuePtr,
+    page_ptr: crate::allocator::page::PagePtr,
 ) {
     let to_ptr = to;
     let from_ptr = from;
@@ -410,7 +878,7 @@ unsafe fn theap_contains_queue(theap: ThreadHeapPtr, pq: PageQueuePtr) -> bool {
 /// `queue` must point into `theap`'s page queue table.
 #[inline]
 pub(super) unsafe fn theap_queue_index(
-    theap: crate::types::ThreadHeapPtr,
+    theap: crate::allocator::thread_heap::ThreadHeapPtr,
     queue: PageQueuePtr,
 ) -> usize {
     unsafe {
@@ -425,8 +893,8 @@ pub(super) unsafe fn theap_queue_index(
 unsafe fn sync_direct_page_cache(theap: ThreadHeapPtr, queue: PageQueuePtr) {
     unsafe {
         alloc_debug_assert!(theap_contains_queue(theap, queue));
-        if let Some(queue) = crate::types::NormalPageQueue::new(queue) {
-            let theap = crate::types::ThreadHeapLocal::new_unchecked(theap);
+        if let Some(queue) = crate::allocator::page::NormalPageQueue::new(queue) {
+            let theap = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(theap);
             sync_direct_page_cache_typed(theap, queue);
         }
     }
@@ -445,8 +913,8 @@ unsafe fn sync_direct_page_cache(theap: ThreadHeapPtr, queue: PageQueuePtr) {
 /// heap teardown are excluded; protocol atomic remote-free publication is permitted.
 #[inline]
 unsafe fn sync_direct_page_cache_typed(
-    theap: crate::types::ThreadHeapLocal,
-    queue: crate::types::NormalPageQueue,
+    theap: crate::allocator::thread_heap::ThreadHeapLocal,
+    queue: crate::allocator::page::NormalPageQueue,
 ) {
     // SAFETY: the contract keeps this live normal queue's initialized block-size metadata readable
     // while excluding concurrent local queue mutation and heap teardown.
@@ -465,7 +933,7 @@ unsafe fn sync_direct_page_cache_typed(
     let page = first.unwrap_or_else(|| {
         // SAFETY: `PAGE_EMPTY` has static storage, a stable nonnull address, and the initialized
         // empty-page sentinel representation required by every direct-cache slot.
-        unsafe { crate::types::PagePtr::new_unchecked(PAGE_EMPTY.as_ptr()) }
+        unsafe { crate::allocator::page::PagePtr::new_unchecked(PAGE_EMPTY.as_ptr()) }
     });
 
     let direct_idx = direct_bin_from_size(size);
@@ -482,7 +950,7 @@ unsafe fn sync_direct_page_cache_typed(
 
     alloc_debug_assert!(start <= idx);
     // SAFETY: `start <= idx`, and `direct_idx` witnesses `idx` is in the direct-cache domain.
-    let direct_start = unsafe { crate::types::DirectBin::new_unchecked(start as u16) };
+    let direct_start = unsafe { crate::allocator::scalar::DirectBin::new_unchecked(start as u16) };
     // SAFETY: the caller exclusively owns the live initialized direct cache; `direct_start` through
     // `direct_idx` is the bounded inclusive range for which the queue head or static sentinel is
     // suitable. This publication remains the final operation.
@@ -493,7 +961,8 @@ unsafe fn sync_direct_page_cache_typed(
 mod tests {
     use super::*;
     use crate::allocator::init::PAGE_EMPTY;
-    use crate::types::{Page, ThreadHeap};
+    use crate::allocator::page::Page;
+    use crate::allocator::thread_heap::ThreadHeap;
     use core::mem::MaybeUninit;
 
     #[test]
@@ -511,14 +980,14 @@ mod tests {
             (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
             (*theap).page_count = 5;
 
-            let block_size = crate::types::BlockSize::new_unchecked(64);
-            let thread_id = crate::types::ThreadId::new(8)
+            let block_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
+            let thread_id = crate::allocator::page::ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let normal = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let normal = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[bin_from_block_size(block_size).as_usize()]
             ));
-            let full = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let full = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[BIN_FULL]
             ));
             let page_ptrs = pages.each_mut().map(|page| {
@@ -543,10 +1012,10 @@ mod tests {
             normal.set_last(Some(tail));
             normal.set_count(4);
 
-            let owner = crate::types::ThreadHeapLocal::new_unchecked(
-                crate::types::ThreadHeapPtr::new_unchecked(theap),
+            let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
+                crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap),
             );
-            let normal_queue = crate::types::NormalPageQueue::new_unchecked(normal);
+            let normal_queue = crate::allocator::page::NormalPageQueue::new_unchecked(normal);
             sync_direct_page_cache_typed(owner, normal_queue);
             let direct_idx = direct_bin_from_size(block_size.get());
 
@@ -634,15 +1103,15 @@ mod tests {
             (*theap).pages = crate::allocator::init::page_queues_empty();
             (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
 
-            let front_size = crate::types::BlockSize::new_unchecked(64);
-            let tail_size = crate::types::BlockSize::new_unchecked(128);
-            let thread_id = crate::types::ThreadId::new(8)
+            let front_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
+            let tail_size = crate::allocator::scalar::BlockSize::new_unchecked(128);
+            let thread_id = crate::allocator::page::ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let front = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let front = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[bin_from_block_size(front_size).as_usize()]
             ));
-            let tail = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let tail = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[bin_from_block_size(tail_size).as_usize()]
             ));
             let page_ptrs = pages.each_mut().map(|page| {
@@ -660,16 +1129,16 @@ mod tests {
                 .for_each(|page| (*page.as_ptr()).block_size = tail_size.get());
             let [front_first, front_second, tail_first, tail_second] = page_ptrs;
 
-            let owner = crate::types::ThreadHeapLocal::new_unchecked(
-                crate::types::ThreadHeapPtr::new_unchecked(theap),
+            let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
+                crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap),
             );
-            let front_queue = crate::types::NormalPageQueue::new_unchecked(front);
-            let tail_queue = crate::types::NormalPageQueue::new_unchecked(tail);
+            let front_queue = crate::allocator::page::NormalPageQueue::new_unchecked(front);
+            let tail_queue = crate::allocator::page::NormalPageQueue::new_unchecked(tail);
 
             let _ = page_queue_push(
                 owner,
                 front_queue,
-                crate::types::ActivePage::new_unchecked(front_first),
+                crate::allocator::page::ActivePage::new_unchecked(front_first),
             );
             assert_eq!(front.first(), Some(front_first));
             assert_eq!(front.last(), Some(front_first));
@@ -688,7 +1157,7 @@ mod tests {
             let _ = page_queue_push(
                 owner,
                 front_queue,
-                crate::types::ActivePage::new_unchecked(front_second),
+                crate::allocator::page::ActivePage::new_unchecked(front_second),
             );
             assert_eq!(front.first(), Some(front_second));
             assert_eq!(front.last(), Some(front_first));
@@ -709,7 +1178,7 @@ mod tests {
             let _ = page_queue_push_back(
                 owner,
                 tail_queue,
-                crate::types::ActivePage::new_unchecked(tail_first),
+                crate::allocator::page::ActivePage::new_unchecked(tail_first),
             );
             assert_eq!(tail.first(), Some(tail_first));
             assert_eq!(tail.last(), Some(tail_first));
@@ -728,7 +1197,7 @@ mod tests {
             let _ = page_queue_push_back(
                 owner,
                 tail_queue,
-                crate::types::ActivePage::new_unchecked(tail_second),
+                crate::allocator::page::ActivePage::new_unchecked(tail_second),
             );
             assert_eq!(tail.first(), Some(tail_first));
             assert_eq!(tail.last(), Some(tail_second));
@@ -763,14 +1232,14 @@ mod tests {
             (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
             (*theap).page_count = 3;
 
-            let block_size = crate::types::BlockSize::new_unchecked(64);
-            let thread_id = crate::types::ThreadId::new(8)
+            let block_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
+            let thread_id = crate::allocator::page::ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
-            let normal = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let normal = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[bin_from_block_size(block_size).as_usize()]
             ));
-            let full = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let full = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[BIN_FULL]
             ));
             let page_ptrs = pages.each_mut().map(|page| {
@@ -792,9 +1261,9 @@ mod tests {
             normal.set_first(Some(first));
             normal.set_last(Some(last));
             normal.set_count(3);
-            let normal_queue = crate::types::NormalPageQueue::new_unchecked(normal);
-            let owner = crate::types::ThreadHeapLocal::new_unchecked(
-                crate::types::ThreadHeapPtr::new_unchecked(theap),
+            let normal_queue = crate::allocator::page::NormalPageQueue::new_unchecked(normal);
+            let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
+                crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap),
             );
             sync_direct_page_cache_typed(owner, normal_queue);
             let direct_idx = direct_bin_from_size(block_size.get());
@@ -850,12 +1319,12 @@ mod tests {
             (*theap).pages_free_direct = crate::allocator::init::small_pages_empty();
             (*theap).page_count = 3;
 
-            let block_size = crate::types::BlockSize::new_unchecked(64);
-            let thread_id = crate::types::ThreadId::new(8)
+            let block_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
+            let thread_id = crate::allocator::page::ThreadId::new(8)
                 .expect("fixture thread id must not overlap page flag bits")
                 .get();
             let bin = bin_from_block_size(block_size);
-            let queue = crate::types::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
+            let queue = crate::allocator::page::PageQueuePtr::new_unchecked(ptr::addr_of_mut!(
                 (*theap).pages[bin.as_usize()]
             ));
             let page_ptrs = pages.each_mut().map(|page| {
@@ -878,13 +1347,13 @@ mod tests {
             queue.set_last(Some(last));
             queue.set_count(3);
 
-            let normal = crate::types::NormalPageQueue::new_unchecked(queue);
+            let normal = crate::allocator::page::NormalPageQueue::new_unchecked(queue);
             let direct_idx = direct_bin_from_size(block_size.get());
-            let active = crate::types::ActivePage::new_unchecked(middle);
-            let queued = crate::types::QueuedPage::try_queue(active, normal)
+            let active = crate::allocator::page::ActivePage::new_unchecked(middle);
+            let queued = crate::allocator::page::QueuedPage::try_queue(active, normal)
                 .expect("middle page is linked in the normal queue");
-            let owner = crate::types::ThreadHeapLocal::new_unchecked(
-                crate::types::ThreadHeapPtr::new_unchecked(theap),
+            let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
+                crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap),
             );
             let _ = page_queue_move_to_front(owner, normal, queued);
 
@@ -903,8 +1372,8 @@ mod tests {
             assert_eq!(last.thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), middle);
 
-            let active = crate::types::ActivePage::new_unchecked(last);
-            let queued = crate::types::QueuedPage::try_queue(active, normal)
+            let active = crate::allocator::page::ActivePage::new_unchecked(last);
+            let queued = crate::allocator::page::QueuedPage::try_queue(active, normal)
                 .expect("last page remains linked in the normal queue");
             let _ = page_queue_move_to_front(owner, normal, queued);
 
@@ -923,8 +1392,8 @@ mod tests {
             assert_eq!(last.thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
 
-            let active = crate::types::ActivePage::new_unchecked(last);
-            let queued = crate::types::QueuedPage::try_queue(active, normal)
+            let active = crate::allocator::page::ActivePage::new_unchecked(last);
+            let queued = crate::allocator::page::QueuedPage::try_queue(active, normal)
                 .expect("front page remains linked in the normal queue");
             let _ = page_queue_move_to_front(owner, normal, queued);
 
@@ -943,5 +1412,188 @@ mod tests {
             assert_eq!(last.thread_id_cell().load().raw(), thread_id);
             assert_eq!(owner.ptr().direct_page(direct_idx), last);
         }
+    }
+
+    use crate::allocator::page::{PageFlags, PageOwnerId, PageThreadId, ThreadId};
+
+    fn fixture_page_thread_id(flags: PageFlags) -> usize {
+        let owner = ThreadId::new(0x1000).expect("valid fixture thread id");
+        PageThreadId::from_parts(PageOwnerId::Thread(owner), flags).raw()
+    }
+
+    fn with_queue(kind: PageQueueKind, f: impl FnOnce(PageQueuePtr)) {
+        let mut queue = PageQueue {
+            first: ptr::null_mut(),
+            last: ptr::null_mut(),
+            count: 0,
+            kind,
+        };
+        unsafe {
+            f(PageQueuePtr::new_unchecked(ptr::addr_of_mut!(queue)));
+        }
+    }
+
+    fn with_page_in_queue(
+        queue_kind: PageQueueKind,
+        page_block_size: usize,
+        linked: bool,
+        f: impl FnOnce(PagePtr, PageQueuePtr),
+    ) {
+        let mut page = MaybeUninit::<Page>::zeroed();
+        let page_raw = page.as_mut_ptr();
+        let mut queue = PageQueue {
+            first: if linked { page_raw } else { ptr::null_mut() },
+            last: if linked { page_raw } else { ptr::null_mut() },
+            count: usize::from(linked),
+            kind: queue_kind,
+        };
+        let queue_raw = ptr::addr_of_mut!(queue);
+        unsafe {
+            (*page_raw).block_size = page_block_size;
+            Page::thread_id_cell(page_raw)
+                .store_raw(fixture_page_thread_id(PageFlags::new(0).unwrap()));
+            f(
+                PagePtr::new_unchecked(page_raw),
+                PageQueuePtr::new_unchecked(queue_raw),
+            );
+        }
+    }
+
+    #[test]
+    fn normal_queue_constructor_accepts_initialized_non_special_queues() {
+        with_queue(PageQueueKind::normal(64).unwrap(), |queue| {
+            let normal = unsafe { NormalPageQueue::new(queue) }
+                .expect("ordinary block-size queue should be normal");
+            assert_eq!(normal.ptr().as_ptr(), queue.as_ptr());
+            assert!(unsafe { HugePageQueue::new(queue) }.is_none());
+            assert!(unsafe { FullPageQueue::new(queue) }.is_none());
+        });
+    }
+
+    #[test]
+    fn special_queue_constructors_accept_only_matching_queue_kinds() {
+        with_queue(PageQueueKind::Huge, |queue| {
+            assert!(unsafe { NormalPageQueue::new(queue) }.is_none());
+            assert!(unsafe { NormalPageQueue::new_non_full(queue) }.is_some());
+            let huge = unsafe { HugePageQueue::new(queue) }.expect("huge queue should be huge");
+            assert_eq!(huge.ptr().as_ptr(), queue.as_ptr());
+            assert!(unsafe { FullPageQueue::new(queue) }.is_none());
+        });
+
+        with_queue(PageQueueKind::Full, |queue| {
+            assert!(unsafe { NormalPageQueue::new(queue) }.is_none());
+            assert!(unsafe { NormalPageQueue::new_non_full(queue) }.is_none());
+            assert!(unsafe { HugePageQueue::new(queue) }.is_none());
+            let full = unsafe { FullPageQueue::new(queue) }.expect("full queue should be full");
+            assert_eq!(full.ptr().as_ptr(), queue.as_ptr());
+        });
+    }
+
+    #[test]
+    fn page_queue_kind_normal_rejects_zero_and_oversized_block_sizes() {
+        assert!(PageQueueKind::normal(0).is_none());
+        assert!(PageQueueKind::normal(u32::MAX as usize + 1).is_none());
+        assert!(PageQueueKind::normal(crate::allocator::config::LARGE_MAX_OBJ_SIZE).is_some());
+        with_queue(
+            PageQueueKind::normal(crate::allocator::config::LARGE_MAX_OBJ_SIZE + 8).unwrap(),
+            |queue| {
+                assert!(unsafe { NormalPageQueue::new(queue) }.is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn queued_normal_page_requires_page_linked_in_normal_queue() {
+        let normal64 = PageQueueKind::normal(64).unwrap();
+        with_page_in_queue(normal64, 64, true, |page, queue| {
+            let active = unsafe { crate::allocator::page::ActivePage::new_unchecked(page) };
+            let normal = unsafe { NormalPageQueue::new(queue) }.expect("normal queue");
+            let queued = unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }
+                .expect("linked page");
+            assert_eq!(queued.page().as_ptr(), page.as_ptr());
+            assert_eq!(queued.queue.as_ptr(), queue.as_ptr());
+        });
+
+        with_page_in_queue(normal64, 64, false, |page, queue| {
+            let active = unsafe { crate::allocator::page::ActivePage::new_unchecked(page) };
+            let normal = unsafe { NormalPageQueue::new(queue) }.expect("normal queue");
+            let active = unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }
+                .expect_err("unlinked page is returned");
+            assert_eq!(active.page().as_ptr(), page.as_ptr());
+        });
+
+        with_page_in_queue(normal64, 128, true, |page, queue| {
+            let active = unsafe { crate::allocator::page::ActivePage::new_unchecked(page) };
+            let normal = unsafe { NormalPageQueue::new(queue) }.expect("normal queue");
+            assert!(unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }.is_err());
+        });
+
+        let page_huge_size = crate::allocator::config::LARGE_MAX_OBJ_SIZE + 1;
+        with_page_in_queue(PageQueueKind::Huge, page_huge_size, true, |page, queue| {
+            unsafe {
+                (*page.as_ptr()).capacity = 1;
+                (*page.as_ptr()).reserved = 1;
+            }
+            let active = unsafe { crate::allocator::page::ActivePage::new_unchecked(page) };
+            let normal = unsafe { NormalPageQueue::new_unchecked(queue) };
+            let queued =
+                unsafe { QueuedPage::<NormalQueue>::try_queue(active, normal) }.expect("huge page");
+            assert_eq!(queued.page().as_ptr(), page.as_ptr());
+            assert_eq!(queued.queue.as_ptr(), queue.as_ptr());
+        });
+    }
+
+    #[test]
+    fn queued_full_page_requires_page_linked_in_full_queue() {
+        let mut page = MaybeUninit::<Page>::zeroed();
+        let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
+        unsafe {
+            let page_raw = page.as_mut_ptr();
+            let theap_raw = theap.as_mut_ptr();
+            let queue_raw = ptr::addr_of_mut!((*theap_raw).pages[BIN_FULL]);
+            (*page_raw).theap = theap_raw;
+            Page::thread_id_cell(page_raw)
+                .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
+            (*queue_raw).kind = PageQueueKind::Full;
+            (*queue_raw).first = page_raw;
+            (*queue_raw).last = page_raw;
+            (*queue_raw).count = 1;
+            let page_ptr = PagePtr::new_unchecked(page_raw);
+            let queue_ptr = PageQueuePtr::new_unchecked(queue_raw);
+            let full_page = crate::allocator::page::FullPage::new_unchecked(page_ptr);
+            let full_queue = FullPageQueue::new(queue_ptr).expect("full queue");
+            let queued = QueuedPage::<FullQueue>::new_unchecked(full_page, full_queue);
+            assert_eq!(queued.page().as_ptr(), page_raw);
+            assert_eq!(queued.queue.as_ptr(), queue_raw);
+        }
+
+        with_page_in_queue(PageQueueKind::Full, 64, true, |page, queue| {
+            unsafe {
+                Page::thread_id_cell(page.as_ptr())
+                    .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
+            }
+            let full_page = unsafe { crate::allocator::page::FullPage::new_unchecked(page) };
+            let full_queue = unsafe { FullPageQueue::new(queue) }.expect("full queue");
+            let queued = unsafe { QueuedPage::<FullQueue>::try_queue_full(full_page, full_queue) }
+                .expect("linked page");
+            assert_eq!(queued.page().as_ptr(), page.as_ptr());
+            assert_eq!(queued.queue.as_ptr(), queue.as_ptr());
+        });
+
+        with_page_in_queue(PageQueueKind::Full, 64, true, |page, linked_queue| {
+            unsafe {
+                Page::thread_id_cell(page.as_ptr())
+                    .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
+            }
+            with_queue(PageQueueKind::Full, |other_queue| {
+                let full_page = unsafe { crate::allocator::page::FullPage::new_unchecked(page) };
+                let other_full = unsafe { FullPageQueue::new(other_queue) }.expect("full queue");
+                let full_page =
+                    unsafe { QueuedPage::<FullQueue>::try_queue_full(full_page, other_full) }
+                        .expect_err("page linked in a different full queue is returned");
+                assert_eq!(full_page.page().as_ptr(), page.as_ptr());
+                assert_ne!(linked_queue.as_ptr(), other_queue.as_ptr());
+            });
+        });
     }
 }

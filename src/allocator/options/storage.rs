@@ -4,11 +4,11 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
 use crate::allocator::arena::{ARENA_BCHUNK_BITS, ARENA_SLICE_SIZE};
+use crate::allocator::config::{GIB, KIB, MIB};
 use crate::allocator::init::is_preloading;
 use crate::allocator::page::MAX_ALLOC_SIZE;
 use crate::internal::GUARDED_MODE;
 use crate::internal::atomic::AllocLock;
-use crate::types::{GIB, KIB, MIB};
 
 use super::OptionId;
 use super::diagnostics::warning_message;

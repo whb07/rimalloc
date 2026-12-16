@@ -1,0 +1,856 @@
+use crate::allocator::block::{ThreadFreeOwner, ThreadFreeWord};
+use crate::allocator::page::{PageFlags, PageOwnerId, PageThreadId};
+use loom::cell::UnsafeCell as LoomUnsafeCell;
+use loom::sync::Arc as LoomArc;
+use loom::sync::atomic::{AtomicUsize as LoomAtomicUsize, Ordering as LoomOrdering};
+use loom::thread;
+
+const HEAD_A: usize = 0x10;
+const HEAD_B: usize = 0x20;
+const TAIL: usize = 0x30;
+
+fn head_bits(raw: usize) -> usize {
+    raw & !ThreadFreeWord::OWNED_BIT
+}
+
+fn push_remote_word(cell: &LoomAtomicUsize, next: &LoomAtomicUsize, head: usize) {
+    let mut old = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Relaxed));
+    loop {
+        next.store(head_bits(old.raw_addr()), LoomOrdering::Relaxed);
+        let new = ThreadFreeWord::from_raw_addr(head | ThreadFreeWord::OWNED_BIT);
+        match cell.compare_exchange_weak(
+            old.raw_addr(),
+            new.raw_addr(),
+            LoomOrdering::AcqRel,
+            LoomOrdering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(actual) => old = ThreadFreeWord::from_raw_addr(actual),
+        }
+    }
+}
+
+fn collect_word(cell: &LoomAtomicUsize) -> usize {
+    let old = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Relaxed));
+    assert!(old.is_owned());
+    if head_bits(old.raw_addr()) == 0 {
+        return 0;
+    }
+    let prev =
+        ThreadFreeWord::from_raw_addr(cell.swap(ThreadFreeWord::OWNED_BIT, LoomOrdering::Acquire));
+    assert!(prev.is_owned());
+    head_bits(prev.raw_addr())
+}
+
+fn claim_word(cell: &LoomAtomicUsize) -> bool {
+    (cell.fetch_or(ThreadFreeWord::OWNED_BIT, LoomOrdering::Acquire) & ThreadFreeWord::OWNED_BIT)
+        == 0
+}
+
+fn release_ownership_word(cell: &LoomAtomicUsize) -> bool {
+    let mut current = cell.load(LoomOrdering::Relaxed);
+    loop {
+        let current_word = ThreadFreeWord::from_raw_addr(current);
+        let new = current_word.with_owner(ThreadFreeOwner::Unowned).raw_addr();
+        match cell.compare_exchange_weak(current, new, LoomOrdering::Release, LoomOrdering::Relaxed)
+        {
+            Ok(_) => return current_word.is_owned(),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn next_for(head: usize, next_a: &LoomAtomicUsize, next_b: &LoomAtomicUsize) -> usize {
+    match head {
+        HEAD_A => next_a.load(LoomOrdering::Acquire),
+        HEAD_B => next_b.load(LoomOrdering::Acquire),
+        _ => panic!("unexpected modeled head value: {head:#x}"),
+    }
+}
+
+fn mark_reachable(
+    mut head: usize,
+    next_a: &LoomAtomicUsize,
+    next_b: &LoomAtomicUsize,
+    seen: &mut [bool; 2],
+) {
+    let mut steps = 0;
+    while head != 0 {
+        steps += 1;
+        assert!(steps <= 2, "modeled free list contains a cycle");
+        match head {
+            HEAD_A => {
+                assert!(!seen[0], "HEAD_A appeared more than once");
+                seen[0] = true;
+            }
+            HEAD_B => {
+                assert!(!seen[1], "HEAD_B appeared more than once");
+                seen[1] = true;
+            }
+            _ => panic!("unexpected modeled head value: {head:#x}"),
+        }
+        head = next_for(head, next_a, next_b);
+    }
+}
+
+#[test]
+fn concurrent_remote_pushes_keep_both_nodes_reachable() {
+    loom::model(|| {
+        let cell = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+        let next_a = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+        let next_b = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+
+        let push_a = {
+            let cell = loom::sync::Arc::clone(&cell);
+            let next_a = loom::sync::Arc::clone(&next_a);
+            thread::spawn(move || push_remote_word(&cell, &next_a, HEAD_A))
+        };
+        let push_b = {
+            let cell = loom::sync::Arc::clone(&cell);
+            let next_b = loom::sync::Arc::clone(&next_b);
+            thread::spawn(move || push_remote_word(&cell, &next_b, HEAD_B))
+        };
+
+        push_a.join().expect("push A thread failed");
+        push_b.join().expect("push B thread failed");
+
+        let final_word = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire));
+        assert!(final_word.is_owned());
+
+        let mut seen = [false; 2];
+        mark_reachable(
+            head_bits(final_word.raw_addr()),
+            &next_a,
+            &next_b,
+            &mut seen,
+        );
+        assert_eq!(seen, [true, true]);
+    });
+}
+
+#[test]
+fn collect_racing_with_push_does_not_drop_nodes() {
+    loom::model(|| {
+        let cell = loom::sync::Arc::new(LoomAtomicUsize::new(HEAD_A | ThreadFreeWord::OWNED_BIT));
+        let next_a = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+        let next_b = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+        let collected = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+
+        let collect = {
+            let cell = loom::sync::Arc::clone(&cell);
+            let collected = loom::sync::Arc::clone(&collected);
+            thread::spawn(move || {
+                collected.store(collect_word(&cell), LoomOrdering::Release);
+            })
+        };
+        let push = {
+            let cell = loom::sync::Arc::clone(&cell);
+            let next_b = loom::sync::Arc::clone(&next_b);
+            thread::spawn(move || push_remote_word(&cell, &next_b, HEAD_B))
+        };
+
+        collect.join().expect("collect thread failed");
+        push.join().expect("push thread failed");
+
+        let final_word = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire));
+        assert!(final_word.is_owned());
+
+        let mut seen = [false; 2];
+        mark_reachable(
+            collected.load(LoomOrdering::Acquire),
+            &next_a,
+            &next_b,
+            &mut seen,
+        );
+        mark_reachable(
+            head_bits(final_word.raw_addr()),
+            &next_a,
+            &next_b,
+            &mut seen,
+        );
+        assert_eq!(seen, [true, true]);
+    });
+}
+
+#[test]
+fn atomic_detach_grants_batch_conversion_to_only_one_collector() {
+    loom::model(|| {
+        let cell = loom::sync::Arc::new(LoomAtomicUsize::new(HEAD_A | ThreadFreeWord::OWNED_BIT));
+        let first = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+        let second = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+        let conversions = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+
+        let collect_first = {
+            let cell = loom::sync::Arc::clone(&cell);
+            let result = loom::sync::Arc::clone(&first);
+            let conversions = loom::sync::Arc::clone(&conversions);
+            thread::spawn(move || {
+                let detached = collect_word(&cell);
+                result.store(detached, LoomOrdering::Release);
+                if detached != 0 {
+                    conversions.fetch_add(1, LoomOrdering::Relaxed);
+                }
+            })
+        };
+        let collect_second = {
+            let cell = loom::sync::Arc::clone(&cell);
+            let result = loom::sync::Arc::clone(&second);
+            let conversions = loom::sync::Arc::clone(&conversions);
+            thread::spawn(move || {
+                let detached = collect_word(&cell);
+                result.store(detached, LoomOrdering::Release);
+                if detached != 0 {
+                    conversions.fetch_add(1, LoomOrdering::Relaxed);
+                }
+            })
+        };
+
+        collect_first.join().expect("first collector failed");
+        collect_second.join().expect("second collector failed");
+
+        let first = first.load(LoomOrdering::Acquire);
+        let second = second.load(LoomOrdering::Acquire);
+        assert!(matches!((first, second), (HEAD_A, 0) | (0, HEAD_A)));
+        assert_eq!(conversions.load(LoomOrdering::Acquire), 1);
+        assert_eq!(head_bits(cell.load(LoomOrdering::Acquire)), 0);
+    });
+}
+
+#[test]
+fn published_head_remains_visible_while_tail_detaches_and_pushes_race() {
+    loom::model(|| {
+        let cell = loom::sync::Arc::new(LoomAtomicUsize::new(HEAD_A | ThreadFreeWord::OWNED_BIT));
+        let next_a = loom::sync::Arc::new(LoomAtomicUsize::new(TAIL));
+        let next_b = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+        let detached = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+
+        let detach_tail = {
+            let next_a = loom::sync::Arc::clone(&next_a);
+            let detached = loom::sync::Arc::clone(&detached);
+            thread::spawn(move || {
+                let tail = next_a.load(LoomOrdering::Acquire);
+                next_a.store(0, LoomOrdering::Release);
+                detached.store(tail, LoomOrdering::Release);
+            })
+        };
+        let push = {
+            let cell = loom::sync::Arc::clone(&cell);
+            let next_b = loom::sync::Arc::clone(&next_b);
+            thread::spawn(move || push_remote_word(&cell, &next_b, HEAD_B))
+        };
+
+        detach_tail.join().expect("tail detach failed");
+        push.join().expect("concurrent push failed");
+
+        assert_eq!(head_bits(cell.load(LoomOrdering::Acquire)), HEAD_B);
+        assert_eq!(next_b.load(LoomOrdering::Acquire), HEAD_A);
+        assert_eq!(next_a.load(LoomOrdering::Acquire), 0);
+        assert_eq!(detached.load(LoomOrdering::Acquire), TAIL);
+    });
+}
+
+#[test]
+fn concurrent_claims_allow_exactly_one_owner_transition() {
+    loom::model(|| {
+        let cell = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+        let wins = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+
+        let first = {
+            let cell = loom::sync::Arc::clone(&cell);
+            let wins = loom::sync::Arc::clone(&wins);
+            thread::spawn(move || {
+                if claim_word(&cell) {
+                    wins.fetch_add(1, LoomOrdering::Relaxed);
+                }
+            })
+        };
+        let second = {
+            let cell = loom::sync::Arc::clone(&cell);
+            let wins = loom::sync::Arc::clone(&wins);
+            thread::spawn(move || {
+                if claim_word(&cell) {
+                    wins.fetch_add(1, LoomOrdering::Relaxed);
+                }
+            })
+        };
+
+        first.join().expect("first claim thread failed");
+        second.join().expect("second claim thread failed");
+
+        assert_eq!(wins.load(LoomOrdering::Acquire), 1);
+        assert_eq!(
+            cell.load(LoomOrdering::Acquire) & ThreadFreeWord::OWNED_BIT,
+            ThreadFreeWord::OWNED_BIT
+        );
+    });
+}
+
+#[test]
+fn release_ownership_racing_with_push_preserves_heads() {
+    loom::model(|| {
+        let cell = loom::sync::Arc::new(LoomAtomicUsize::new(HEAD_A | ThreadFreeWord::OWNED_BIT));
+        let next_a = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+        let next_b = loom::sync::Arc::new(LoomAtomicUsize::new(0));
+
+        let release = {
+            let cell = loom::sync::Arc::clone(&cell);
+            thread::spawn(move || {
+                assert!(release_ownership_word(&cell));
+            })
+        };
+        let push = {
+            let cell = loom::sync::Arc::clone(&cell);
+            let next_b = loom::sync::Arc::clone(&next_b);
+            thread::spawn(move || push_remote_word(&cell, &next_b, HEAD_B))
+        };
+
+        release.join().expect("release thread failed");
+        push.join().expect("push thread failed");
+
+        let final_word = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Acquire));
+        let mut seen = [false; 2];
+        mark_reachable(
+            head_bits(final_word.raw_addr()),
+            &next_a,
+            &next_b,
+            &mut seen,
+        );
+        assert_eq!(seen, [true, true]);
+    });
+}
+
+fn store_owner_word(cell: &LoomAtomicUsize, owner: PageOwnerId) {
+    let mut current = cell.load(LoomOrdering::Relaxed);
+    loop {
+        let new = PageThreadId::new(current).with_owner(owner).raw();
+        match cell.compare_exchange_weak(current, new, LoomOrdering::Relaxed, LoomOrdering::Relaxed)
+        {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+#[test]
+fn store_owner_racing_with_interior_flag_preserves_both() {
+    loom::model(|| {
+        let initial = PageThreadId::from_parts(PageOwnerId::Abandoned, PageFlags::from_low_bits(0));
+        let cell = loom::sync::Arc::new(LoomAtomicUsize::new(initial.raw()));
+
+        let map_owner = {
+            let cell = loom::sync::Arc::clone(&cell);
+            thread::spawn(move || store_owner_word(&cell, PageOwnerId::AbandonedMapped))
+        };
+        let mark_interior = {
+            let cell = loom::sync::Arc::clone(&cell);
+            thread::spawn(move || {
+                cell.fetch_or(
+                    PageFlags::HAS_INTERIOR_POINTERS.bits(),
+                    LoomOrdering::Relaxed,
+                );
+            })
+        };
+
+        map_owner.join().expect("map owner thread failed");
+        mark_interior.join().expect("mark interior thread failed");
+
+        let final_tid = PageThreadId::new(cell.load(LoomOrdering::Acquire));
+        assert!(final_tid.is_abandoned_mapped());
+        assert!(final_tid.flags().contains(PageFlags::HAS_INTERIOR_POINTERS));
+    });
+}
+
+fn cell_read(cell: &LoomUnsafeCell<usize>) -> usize {
+    cell.with(|ptr| unsafe { *ptr })
+}
+
+fn cell_write(cell: &LoomUnsafeCell<usize>, value: usize) {
+    cell.with_mut(|ptr| unsafe {
+        *ptr = value;
+    });
+}
+
+fn push_remote_taking_ownership(
+    cell: &LoomAtomicUsize,
+    block_next: &LoomUnsafeCell<usize>,
+    head: usize,
+) -> bool {
+    let mut old = ThreadFreeWord::from_raw_addr(cell.load(LoomOrdering::Relaxed));
+    loop {
+        cell_write(block_next, head_bits(old.raw_addr()));
+        let new = ThreadFreeWord::from_raw_addr(head | ThreadFreeWord::OWNED_BIT);
+        match cell.compare_exchange_weak(
+            old.raw_addr(),
+            new.raw_addr(),
+            LoomOrdering::AcqRel,
+            LoomOrdering::Relaxed,
+        ) {
+            Ok(_) => return !old.is_owned(),
+            Err(actual) => old = ThreadFreeWord::from_raw_addr(actual),
+        }
+    }
+}
+
+fn bitmap_clear_once_set_word(bfield: &LoomAtomicUsize, mask: usize) {
+    let mut old = bfield.load(LoomOrdering::Relaxed);
+    loop {
+        if (old & mask) == 0 {
+            old = bfield.load(LoomOrdering::Acquire);
+            while (old & mask) == 0 {
+                thread::yield_now();
+                old = bfield.load(LoomOrdering::Acquire);
+            }
+        }
+        match bfield.compare_exchange_weak(
+            old,
+            old & !mask,
+            LoomOrdering::AcqRel,
+            LoomOrdering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(next) => old = next,
+        }
+    }
+}
+
+fn bitmap_chunkmap_try_clear_word(
+    bfield0: &LoomAtomicUsize,
+    bfield1: &LoomAtomicUsize,
+    chunkmap: &LoomAtomicUsize,
+) {
+    if bfield0.load(LoomOrdering::Relaxed) != 0 || bfield1.load(LoomOrdering::Relaxed) != 0 {
+        return;
+    }
+    chunkmap.fetch_and(!1usize, LoomOrdering::AcqRel);
+    if bfield0.load(LoomOrdering::Relaxed) != 0 || bfield1.load(LoomOrdering::Relaxed) != 0 {
+        chunkmap.fetch_or(1usize, LoomOrdering::AcqRel);
+    }
+}
+
+/// Covers `Site.push` (Release) + `Site.collect` (Acquire): a remote pusher's
+/// non-atomic `block->next` store must happen-before the owner's `detach_head`
+/// reads that link.
+#[test]
+fn remote_push_release_and_collect_acquire_publish_block_link() {
+    loom::model(|| {
+        let cell = LoomArc::new(LoomAtomicUsize::new(TAIL | ThreadFreeWord::OWNED_BIT));
+        let block_next = LoomArc::new(LoomUnsafeCell::new(0));
+
+        let push = {
+            let cell = LoomArc::clone(&cell);
+            let block_next = LoomArc::clone(&block_next);
+            thread::spawn(move || {
+                assert!(!push_remote_taking_ownership(&cell, &block_next, HEAD_A));
+            })
+        };
+        let collect = thread::spawn(move || {
+            if collect_word(&cell) == HEAD_A {
+                assert_eq!(cell_read(&block_next), TAIL);
+            }
+        });
+
+        push.join().expect("push thread failed");
+        collect.join().expect("collect thread failed");
+    });
+}
+
+/// Covers `Site.unown` (Release) + `Site.push` (Acquire): when a remote push
+/// takes ownership of an unowned abandoned page, the previous owner's plain
+/// page-field mutations before `release_ownership` must happen-before the
+/// pusher touches those page fields.
+#[test]
+fn unown_release_and_push_acquire_transfer_page_fields() {
+    loom::model(|| {
+        let cell = LoomArc::new(LoomAtomicUsize::new(ThreadFreeWord::OWNED_BIT));
+        let page_fields = LoomArc::new(LoomUnsafeCell::new(0));
+
+        let unown = {
+            let cell = LoomArc::clone(&cell);
+            let page_fields = LoomArc::clone(&page_fields);
+            thread::spawn(move || {
+                cell_write(&page_fields, 1);
+                assert!(release_ownership_word(&cell));
+            })
+        };
+        let push = thread::spawn(move || {
+            let block_next = LoomUnsafeCell::new(0);
+            if push_remote_taking_ownership(&cell, &block_next, HEAD_A) {
+                assert_eq!(cell_read(&page_fields), 1);
+                cell_write(&page_fields, 2);
+            }
+        });
+
+        unown.join().expect("unown thread failed");
+        push.join().expect("push thread failed");
+    });
+}
+
+/// Covers `Site.mapSet` (Release) + `Site.findClear` (Acquire) and
+/// `Site.unown` (Release) + `Site.claim` (Acquire): mapping an abandoned page
+/// publishes its immutable header to bitmap claimers, and unowning publishes
+/// its mutable page fields to whoever wins `claim_ownership`.
+#[test]
+fn map_release_find_acquire_and_unown_release_claim_acquire_publish_page() {
+    struct State {
+        abandoned_bit: LoomAtomicUsize,
+        xthread_free: LoomAtomicUsize,
+        page_hdr: LoomUnsafeCell<usize>,
+        page_fields: LoomUnsafeCell<usize>,
+    }
+
+    loom::model(|| {
+        let state = LoomArc::new(State {
+            abandoned_bit: LoomAtomicUsize::new(0),
+            xthread_free: LoomAtomicUsize::new(ThreadFreeWord::OWNED_BIT),
+            page_hdr: LoomUnsafeCell::new(0),
+            page_fields: LoomUnsafeCell::new(0),
+        });
+
+        let abandon = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                cell_write(&state.page_hdr, 0xCAFE);
+                // `mapSet` (`BitmapRef::set_bit` on `pages_abandoned`)
+                assert_eq!(state.abandoned_bit.fetch_or(1, LoomOrdering::AcqRel), 0);
+                cell_write(&state.page_fields, 1);
+                // `unown` (`release_ownership`)
+                assert!(release_ownership_word(&state.xthread_free));
+            })
+        };
+        let claimer = thread::spawn(move || {
+            // `findClear` (`BitmapRef::try_find_and_claim`)
+            if (state.abandoned_bit.fetch_and(!1, LoomOrdering::AcqRel) & 1) != 0 {
+                assert_eq!(cell_read(&state.page_hdr), 0xCAFE);
+                // `claim` (`claim_ownership`)
+                if claim_word(&state.xthread_free) {
+                    assert_eq!(cell_read(&state.page_fields), 1);
+                    cell_write(&state.page_fields, 2);
+                } else {
+                    // `rearm` (`BitmapRef::set_bit`)
+                    state.abandoned_bit.fetch_or(1, LoomOrdering::AcqRel);
+                }
+            }
+        });
+
+        abandon.join().expect("abandon thread failed");
+        claimer.join().expect("claimer thread failed");
+    });
+}
+
+/// Covers `Site.rearm` (Release) + `Site.unmapClear` (Acquire) and the
+/// `BitmapRef::clear_once_set` wait: a failed claimer inspecting the page's
+/// header before rearming the abandoned bit must happen-before the owner's
+/// unabandon tears down the page.
+#[test]
+fn rearm_release_and_unmap_acquire_order_failed_claimer_before_release() {
+    struct State {
+        abandoned_bit: LoomAtomicUsize,
+        xthread_free: LoomAtomicUsize,
+        page_hdr: LoomUnsafeCell<usize>,
+    }
+
+    loom::model(|| {
+        let state = LoomArc::new(State {
+            abandoned_bit: LoomAtomicUsize::new(1),
+            xthread_free: LoomAtomicUsize::new(ThreadFreeWord::OWNED_BIT),
+            page_hdr: LoomUnsafeCell::new(0xBEEF),
+        });
+
+        let owner_unmap = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                // `unmapClear` (`BitmapRef::clear_once_set`)
+                bitmap_clear_once_set_word(&state.abandoned_bit, 1);
+                // Tear down / release page header after unabandon succeeds.
+                assert_eq!(cell_read(&state.page_hdr), 0xBEEF);
+                cell_write(&state.page_hdr, 0);
+            })
+        };
+        let failed_claimer = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                // `findClear`
+                if (state.abandoned_bit.fetch_and(!1, LoomOrdering::AcqRel) & 1) != 0 {
+                    // Inspect page metadata while holding the cleared bitmap bit.
+                    assert_eq!(cell_read(&state.page_hdr), 0xBEEF);
+                    // Claim fails because owner already holds `OWNED_BIT`.
+                    assert!(!claim_word(&state.xthread_free));
+                    // `rearm` (`BitmapRef::set_bit`)
+                    state.abandoned_bit.fetch_or(1, LoomOrdering::AcqRel);
+                }
+            })
+        };
+
+        owner_unmap.join().expect("owner unmap thread failed");
+        failed_claimer.join().expect("failed claimer thread failed");
+
+        assert_eq!(state.abandoned_bit.load(LoomOrdering::Acquire), 0);
+        assert_eq!(cell_read(&state.page_hdr), 0);
+    });
+}
+
+/// Covers `Site.pageFree` (Release) + `Site.pageAlloc` (Acquire): freeing a
+/// slice in `slices_free` publishes all prior accesses to the previous page's
+/// memory before the next page claims and reinitializes that slice.
+#[test]
+fn slice_free_release_and_alloc_acquire_publish_reused_page_memory() {
+    loom::model(|| {
+        let slices_free = LoomArc::new(LoomAtomicUsize::new(0));
+        let slice_mem = LoomArc::new(LoomUnsafeCell::new(0));
+
+        let releaser = {
+            let slices_free = LoomArc::clone(&slices_free);
+            let slice_mem = LoomArc::clone(&slice_mem);
+            thread::spawn(move || {
+                cell_write(&slice_mem, 1);
+                // `pageFree` (`BinnedBitmapRef::set_range`)
+                assert_eq!(slices_free.fetch_or(1, LoomOrdering::AcqRel), 0);
+            })
+        };
+        let allocator = thread::spawn(move || {
+            // `pageAlloc` (`BinnedBitmapRef::try_find_and_clear`)
+            if (slices_free.fetch_and(!1, LoomOrdering::AcqRel) & 1) != 0 {
+                assert_eq!(cell_read(&slice_mem), 1);
+                cell_write(&slice_mem, 2);
+            }
+        });
+
+        releaser.join().expect("releaser thread failed");
+        allocator.join().expect("allocator thread failed");
+    });
+}
+
+/// Covers the real bitmap `bfield` + `chunkmap` Dekker synchronization
+/// (`BitmapRef::clear_range` / `BitmapRef::try_mark_chunk_empty` racing with
+/// `BitmapRef::set_bit`, which is outside the Lean single-bit model): setting a
+/// bit in `bfield1` while `bfield0` clears to zero and tries to clear the chunk
+/// summary bit must never leave a set bit hidden behind a cleared `chunkmap`
+/// bit.
+#[test]
+fn bitmap_set_and_chunkmap_try_clear_never_hide_set_bit() {
+    struct State {
+        bfield0: LoomAtomicUsize,
+        bfield1: LoomAtomicUsize,
+        chunkmap: LoomAtomicUsize,
+    }
+
+    loom::model(|| {
+        let state = LoomArc::new(State {
+            bfield0: LoomAtomicUsize::new(1),
+            bfield1: LoomAtomicUsize::new(0),
+            chunkmap: LoomAtomicUsize::new(1),
+        });
+
+        let clear_bit0 = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                assert_eq!(state.bfield0.fetch_and(!1, LoomOrdering::AcqRel), 1);
+                bitmap_chunkmap_try_clear_word(&state.bfield0, &state.bfield1, &state.chunkmap);
+            })
+        };
+        let set_bit1 = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                state.bfield1.fetch_or(1, LoomOrdering::AcqRel);
+                state.chunkmap.fetch_or(1, LoomOrdering::AcqRel);
+            })
+        };
+
+        clear_bit0.join().expect("clear bit 0 thread failed");
+        set_bit1.join().expect("set bit 1 thread failed");
+
+        assert_eq!(state.bfield0.load(LoomOrdering::Acquire), 0);
+        assert_eq!(state.bfield1.load(LoomOrdering::Acquire), 1);
+        assert_eq!(state.chunkmap.load(LoomOrdering::Acquire), 1);
+    });
+}
+
+/// Covers the three-level `page_map` publication chain (`PAGE_MAP_COMMIT`
+/// `Release` -> top-level submap CAS `AcqRel` -> `PublishedSubmap::store_release`)
+/// vs `lookup_registered_page` (`Acquire` loads at each level): an
+/// arbitrary-pointer lookup without block hand-off must observe initialized
+/// page-map header/entry-0 state, zeroed submap memory, and initialized page
+/// metadata.
+#[test]
+fn page_map_release_store_and_acquire_lookup_publish_page_metadata() {
+    struct State {
+        commit: LoomAtomicUsize,
+        page_map_init: LoomUnsafeCell<usize>,
+        top_slot: LoomAtomicUsize,
+        submap_ready: LoomUnsafeCell<usize>,
+        submap_slot: LoomAtomicUsize,
+        page_meta: LoomUnsafeCell<usize>,
+    }
+
+    loom::model(|| {
+        let state = LoomArc::new(State {
+            commit: LoomAtomicUsize::new(0),
+            page_map_init: LoomUnsafeCell::new(0),
+            top_slot: LoomAtomicUsize::new(0),
+            submap_ready: LoomUnsafeCell::new(0),
+            submap_slot: LoomAtomicUsize::new(0),
+            page_meta: LoomUnsafeCell::new(0),
+        });
+
+        let register = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                // `page_map_init` publishes initial `base[0] = sub0` and
+                // `PAGE_MAP_COUNT` via `PAGE_MAP_COMMIT` `Release`.
+                cell_write(&state.page_map_init, 1);
+                state.commit.store(1, LoomOrdering::Release);
+
+                // `page_map_ensure_submap_at` zero-initializes the submap before CAS.
+                cell_write(&state.submap_ready, 1);
+                assert_eq!(
+                    state.top_slot.compare_exchange(
+                        0,
+                        1,
+                        LoomOrdering::AcqRel,
+                        LoomOrdering::Acquire,
+                    ),
+                    Ok(0)
+                );
+
+                // `page_map_register` initializes page metadata before `store_release`.
+                cell_write(&state.page_meta, 0x1234);
+                state.submap_slot.store(1, LoomOrdering::Release);
+            })
+        };
+        let lookup = thread::spawn(move || {
+            if state.commit.load(LoomOrdering::Acquire) == 0 {
+                return;
+            }
+            assert_eq!(cell_read(&state.page_map_init), 1);
+            if state.top_slot.load(LoomOrdering::Acquire) == 0 {
+                return;
+            }
+            assert_eq!(cell_read(&state.submap_ready), 1);
+            if state.submap_slot.load(LoomOrdering::Acquire) != 0 {
+                assert_eq!(cell_read(&state.page_meta), 0x1234);
+            }
+        });
+
+        register.join().expect("register thread failed");
+        lookup.join().expect("lookup thread failed");
+    });
+}
+
+/// Covers `lookup_page_unchecked`'s relaxed three-level lookup after block
+/// hand-off (`free_resolves` / `userView`): once the program synchronizes
+/// hand-off of a live pointer, all three page-map loads (`PAGE_MAP`, top slot,
+/// submap slot) can be `Relaxed` and still observe initialized page metadata.
+#[test]
+fn page_map_unchecked_relaxed_lookup_after_block_handoff() {
+    struct State {
+        base: LoomAtomicUsize,
+        top_slot: LoomAtomicUsize,
+        submap_slot: LoomAtomicUsize,
+        page_meta: LoomUnsafeCell<usize>,
+        block_handoff: LoomAtomicUsize,
+    }
+
+    loom::model(|| {
+        let state = LoomArc::new(State {
+            base: LoomAtomicUsize::new(0),
+            top_slot: LoomAtomicUsize::new(0),
+            submap_slot: LoomAtomicUsize::new(0),
+            page_meta: LoomUnsafeCell::new(0),
+            block_handoff: LoomAtomicUsize::new(0),
+        });
+
+        let alloc_and_handoff = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                state.base.store(1, LoomOrdering::Release);
+                assert_eq!(
+                    state.top_slot.compare_exchange(
+                        0,
+                        1,
+                        LoomOrdering::AcqRel,
+                        LoomOrdering::Acquire,
+                    ),
+                    Ok(0)
+                );
+                cell_write(&state.page_meta, 0x1234);
+                state.submap_slot.store(1, LoomOrdering::Release);
+                // Program synchronizes handing the live pointer to another thread.
+                state.block_handoff.store(1, LoomOrdering::Release);
+            })
+        };
+        let unchecked_lookup = thread::spawn(move || {
+            if state.block_handoff.load(LoomOrdering::Acquire) == 0 {
+                return;
+            }
+            assert_eq!(state.base.load(LoomOrdering::Relaxed), 1);
+            assert_eq!(state.top_slot.load(LoomOrdering::Relaxed), 1);
+            assert_eq!(state.submap_slot.load(LoomOrdering::Relaxed), 1);
+            assert_eq!(cell_read(&state.page_meta), 0x1234);
+        });
+
+        alloc_and_handoff.join().expect("alloc thread failed");
+        unchecked_lookup.join().expect("lookup thread failed");
+    });
+}
+
+/// Covers `AtomicPageThreadId::store_owner` using `Relaxed`/`Relaxed` while
+/// `page->theap` and the mapped owner state (`holder_mapped_iff`) are
+/// published via `AtomicThreadFree::release_ownership` (`Release`) ->
+/// `claim_ownership` (`Acquire`), concurrently with a relaxed
+/// `HAS_INTERIOR_POINTERS` `fetch_or`.
+#[test]
+fn relaxed_xthread_id_cas_and_unown_release_publish_theap() {
+    struct State {
+        xthread_id: LoomAtomicUsize,
+        xthread_free: LoomAtomicUsize,
+        page_theap: LoomUnsafeCell<usize>,
+    }
+
+    loom::model(|| {
+        let initial = PageThreadId::from_parts(PageOwnerId::Abandoned, PageFlags::from_low_bits(0));
+        let state = LoomArc::new(State {
+            xthread_id: LoomAtomicUsize::new(initial.raw()),
+            xthread_free: LoomAtomicUsize::new(ThreadFreeWord::OWNED_BIT),
+            page_theap: LoomUnsafeCell::new(0),
+        });
+
+        let abandon = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                cell_write(&state.page_theap, 0x7777);
+                store_owner_word(&state.xthread_id, PageOwnerId::AbandonedMapped);
+                assert!(release_ownership_word(&state.xthread_free));
+            })
+        };
+        let mark_interior = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                state.xthread_id.fetch_or(
+                    PageFlags::HAS_INTERIOR_POINTERS.bits(),
+                    LoomOrdering::Relaxed,
+                );
+            })
+        };
+        let claim = {
+            let state = LoomArc::clone(&state);
+            thread::spawn(move || {
+                if claim_word(&state.xthread_free) {
+                    assert!(
+                        PageThreadId::new(state.xthread_id.load(LoomOrdering::Relaxed))
+                            .is_abandoned_mapped()
+                    );
+                    assert_eq!(cell_read(&state.page_theap), 0x7777);
+                    cell_write(&state.page_theap, 0x8888);
+                }
+            })
+        };
+
+        abandon.join().expect("abandon thread failed");
+        mark_interior.join().expect("mark interior thread failed");
+        claim.join().expect("claim thread failed");
+
+        let final_tid = PageThreadId::new(state.xthread_id.load(LoomOrdering::Acquire));
+        assert!(final_tid.is_abandoned_mapped());
+        assert!(final_tid.flags().contains(PageFlags::HAS_INTERIOR_POINTERS));
+    });
+}

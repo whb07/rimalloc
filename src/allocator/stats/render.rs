@@ -9,7 +9,7 @@ use crate::allocator::page::{
 };
 use crate::internal::stack_str::StackStr;
 
-use super::process::process_info;
+use super::process_info;
 use super::{BIN_HUGE, LocalStats, StatCount, StatCounter};
 
 /// Collects the statistics text and hands it to the diagnostic output a line

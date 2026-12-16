@@ -25,24 +25,17 @@ METADATA_DEREF_RE = re.compile(
 )
 
 ALLOWED_DIRECT_MEMID = {
-    "src/types/constants.rs",
     "src/allocator/memid.rs",
 }
 ALLOWED_BLOCK_NEXT = {
-    "src/types/constants.rs",
-    "src/types/freelist_wrappers.rs",
+    "src/allocator/block.rs",
 }
 ALLOWED_XTHREAD_ID = {
-    "src/types/atomic.rs",
-    "src/types/atomic/page_thread.rs",
-    "src/types/constants.rs",
-    "src/types/page.rs",
+    "src/allocator/page/model.rs",
 }
 ALLOWED_XTHREAD_FREE = {
-    "src/types/atomic.rs",
-    "src/types/atomic/thread_free.rs",
-    "src/types/constants.rs",
-    "src/types/freelist.rs",
+    "src/allocator/block/atomic.rs",
+    "src/allocator/page/model.rs",
 }
 
 RAW_STRING_RE = re.compile(r'(?:b|c)?r(?P<hashes>#{0,255})"')
@@ -319,8 +312,8 @@ def main() -> int:
 
         if not (
             rel == "src/internal/atomic.rs"
-            or rel.startswith("src/types/atomic/")
-            or rel == "src/types/atomic.rs"
+            or rel == "src/allocator/block/atomic.rs"
+            or rel == "src/allocator/page/model.rs"
         ):
             add_pattern_violations(
                 violations,
@@ -331,7 +324,7 @@ def main() -> int:
                 message="pointer-to-atomic casts must stay in atomic owners",
             )
 
-        if rel.startswith(("src/allocator/", "src/internal/", "src/pal/", "src/types/")):
+        if rel.startswith(("src/allocator/", "src/internal/", "src/pal/")):
             add_pattern_violations(
                 violations,
                 rel=rel,

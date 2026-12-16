@@ -26,13 +26,13 @@ use core::ffi::{CStr, c_char, c_int, c_long, c_void};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::allocator::config::MIB;
 use crate::internal::stack_str::StackStr;
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
 };
-use crate::types::MIB;
 
 pub(crate) use lock::Lock;
 #[cfg(any(test, rimalloc_errno))]

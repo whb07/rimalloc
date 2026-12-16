@@ -114,7 +114,7 @@ pub unsafe extern "C" fn _aligned_free(block: *mut c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _aligned_malloc(size: usize, alignment: usize) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::aligned::alloc_aligned_at(size, alignment, 0) },
+        unsafe { crate::allocator::alloc::aligned::alloc_aligned_at(size, alignment, 0) },
         alignment,
     )
 }
@@ -128,7 +128,7 @@ pub unsafe extern "C" fn _aligned_offset_malloc(
     offset: usize,
 ) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::aligned::alloc_aligned_at(size, alignment, offset) },
+        unsafe { crate::allocator::alloc::aligned::alloc_aligned_at(size, alignment, offset) },
         alignment,
     )
 }
@@ -154,7 +154,9 @@ pub unsafe extern "C" fn _aligned_offset_realloc(
     offset: usize,
 ) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::aligned::realloc_aligned_at(block, size, alignment, offset) },
+        unsafe {
+            crate::allocator::alloc::aligned::realloc_aligned_at(block, size, alignment, offset)
+        },
         alignment,
     )
 }
@@ -171,7 +173,9 @@ pub unsafe extern "C" fn _aligned_offset_recalloc(
 ) -> *mut c_void {
     finish_aligned(
         unsafe {
-            crate::allocator::aligned::recalloc_aligned_at(block, count, size, alignment, offset)
+            crate::allocator::alloc::aligned::recalloc_aligned_at(
+                block, count, size, alignment, offset,
+            )
         },
         alignment,
     )
@@ -186,7 +190,7 @@ pub unsafe extern "C" fn _aligned_realloc(
     alignment: usize,
 ) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::aligned::realloc_aligned_at(block, size, alignment, 0) },
+        unsafe { crate::allocator::alloc::aligned::realloc_aligned_at(block, size, alignment, 0) },
         alignment,
     )
 }
@@ -201,7 +205,9 @@ pub unsafe extern "C" fn _aligned_recalloc(
     alignment: usize,
 ) -> *mut c_void {
     finish_aligned(
-        unsafe { crate::allocator::aligned::recalloc_aligned_at(block, count, size, alignment, 0) },
+        unsafe {
+            crate::allocator::alloc::aligned::recalloc_aligned_at(block, count, size, alignment, 0)
+        },
         alignment,
     )
 }

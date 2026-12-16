@@ -10,11 +10,11 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use crate::allocator::arena::{ARENA_MIN_SIZE, ARENA_SLICE_ALIGN};
+use crate::allocator::thread_heap::ThreadHeap;
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig,
     PageAccess, RawLock as _,
 };
-use crate::types::ThreadHeap;
 
 pub(crate) use lock::Lock;
 pub(crate) use tls::Tls;
@@ -960,7 +960,7 @@ pub mod api {
     /// Must be called on the exiting thread, after its last allocator call
     /// and before its context is freed or reused.
     pub unsafe fn thread_exit() {
-        let theap = tls::word(tls::EXIT_HEAP).cast::<crate::types::ThreadHeap>();
+        let theap = tls::word(tls::EXIT_HEAP).cast::<crate::allocator::thread_heap::ThreadHeap>();
         if !theap.is_null() {
             // SAFETY: `theap` is the heap this thread armed, still live.
             unsafe { crate::allocator::init::thread_done(theap) };

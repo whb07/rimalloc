@@ -89,8 +89,8 @@ fn collection_counter_relationships_and_histograms_are_consistent() {
 fn validation_failure_reasons_are_distinct() {
     let _guard = test_lock();
     rimalloc_bench_diagnostics_reset();
-    remote_validation_failure(crate::types::BatchValidationError::DifferentPage);
-    remote_validation_failure(crate::types::BatchValidationError::InvalidLink);
+    remote_validation_failure(crate::allocator::page::BatchValidationError::DifferentPage);
+    remote_validation_failure(crate::allocator::page::BatchValidationError::InvalidLink);
 
     assert_eq!(counter(Counter::RemoteValidationDifferentPage), 1);
     assert_eq!(counter(Counter::RemoteValidationInvalidLink), 1);

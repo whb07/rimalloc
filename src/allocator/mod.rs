@@ -1,9 +1,8 @@
-pub(crate) mod aligned;
 pub(crate) mod alloc;
 pub(crate) mod arena;
-pub(crate) mod arena_meta;
 #[cfg(feature = "bench-diagnostics")]
 pub(crate) mod bench_diagnostics;
+pub(crate) mod block;
 pub(crate) mod config;
 pub(crate) mod free;
 pub(crate) mod heap;
@@ -19,5 +18,10 @@ pub(crate) mod ptr;
 pub(crate) mod scalar;
 pub(crate) mod stats;
 pub(crate) mod thread_heap;
-pub(crate) mod threadlocal;
+pub(crate) mod thread_local;
 pub(crate) mod tracking;
+
+#[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
+mod linearity_tests;

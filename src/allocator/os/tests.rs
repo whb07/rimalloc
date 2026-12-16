@@ -2,7 +2,8 @@ use core::mem::size_of;
 use core::ptr;
 
 use super::*;
-use crate::types::{InitiallyCommitted, InitiallyZero, OsMemId, OsPageSize, Pinned};
+use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, OsMemId, Pinned};
+use crate::allocator::scalar::OsPageSize;
 
 #[cfg(all(unix, rimalloc_os_process))]
 #[test]

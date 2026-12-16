@@ -9,7 +9,8 @@ use core::fmt;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
-use crate::types::{ThreadHeap, ThreadId};
+use crate::allocator::page::ThreadId;
+use crate::allocator::thread_heap::ThreadHeap;
 
 /// Process-level timing and memory counters filled by the platform backend.
 #[cfg(rimalloc_os_process)]
@@ -95,7 +96,7 @@ impl OsMemConfig {
         page_size: 4096,
         large_page_size: 0,
         alloc_granularity: 4096,
-        virtual_address_bits: crate::types::MAX_VA_BITS,
+        virtual_address_bits: crate::allocator::config::MAX_VA_BITS,
         has_overcommit: true,
         has_partial_free: false,
         has_virtual_reserve: true,

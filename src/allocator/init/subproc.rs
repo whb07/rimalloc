@@ -6,15 +6,15 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(rimalloc_os_process)]
 use crate::allocator::arena::destroy_all_arenas;
 #[cfg(rimalloc_os_process)]
+use crate::allocator::heap::MainHeap;
+#[cfg(rimalloc_os_process)]
 use crate::allocator::heap::heap_destroy;
+use crate::allocator::heap::{HeapPtr, Subproc, SubprocPtr};
 use crate::allocator::options::options_init;
 use crate::allocator::stats::AtomicStats;
 #[cfg(rimalloc_os_process)]
 use crate::allocator::thread_heap::drain_heap_theaps;
 use crate::internal::atomic::ReentrantOnce;
-#[cfg(rimalloc_os_process)]
-use crate::types::MainHeap;
-use crate::types::{HeapPtr, Subproc, SubprocPtr};
 
 use super::init_main_heap;
 
@@ -118,7 +118,7 @@ pub(crate) fn is_heap_main(heap: HeapPtr) -> bool {
 }
 
 #[inline(never)]
-pub(crate) unsafe fn is_theap_main(theap: crate::types::ThreadHeapPtr) -> bool {
+pub(crate) unsafe fn is_theap_main(theap: crate::allocator::thread_heap::ThreadHeapPtr) -> bool {
     unsafe { theap.heap() }.is_some_and(is_heap_main)
 }
 

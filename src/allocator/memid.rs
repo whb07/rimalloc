@@ -3,9 +3,9 @@
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
-use crate::allocator::arena_meta::MetaPage;
+use crate::allocator::arena::meta::MetaPage;
+use crate::allocator::arena::{ArenaPtr, SliceRange};
 use crate::allocator::ptr::OsMemPtr;
-use crate::types::{ArenaPtr, SliceRange};
 
 /// Compact 1-byte flags carried by non-sentinel [`MemId`] variants.
 #[repr(transparent)]
@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn arena_memid_round_trips_slice_metadata() {
-        let mut arena = MaybeUninit::<crate::types::Arena>::zeroed();
+        let mut arena = MaybeUninit::<crate::allocator::arena::Arena>::zeroed();
         let arena_ptr = unsafe { ArenaPtr::new_unchecked(arena.as_mut_ptr()) };
         unsafe { (*arena_ptr.as_ptr()).slice_count = 32 }
         let range = SliceRange::new(11, 5, unsafe { arena_ptr.slice_count() }).unwrap();

@@ -70,7 +70,7 @@
 //! API:
 //!
 //! ```rust,compile_fail
-//! use rimalloc::{allocator, internal, pal, raw, types};
+//! use rimalloc::{allocator, internal, pal, raw, safe};
 //! ```
 
 #![cfg_attr(rimalloc_sanitizer_runtime, feature(sanitize))]
@@ -168,8 +168,6 @@ mod pal;
 mod raw;
 #[cfg(any())]
 mod safe;
-#[cfg(any())]
-mod types;
 
 supported_target! {
 
@@ -221,7 +219,7 @@ pub mod __capi {
         }
     }
 
-    type Heap = Option<crate::types::HeapPtr>;
+    type Heap = Option<crate::allocator::heap::HeapPtr>;
 
     #[inline]
     unsafe fn alloc_in(heap: Heap, size: usize, align: usize, zero: bool) -> *mut c_void {
@@ -243,12 +241,12 @@ pub mod __capi {
                 p.cast(),
                 new_size,
                 align,
-                crate::types::Zeroed::No,
-                crate::types::ShrinkPolicy::MayShrink,
+                crate::allocator::layout::Zeroed::No,
+                crate::allocator::layout::ShrinkPolicy::MayShrink,
                 ptr_aligned,
             )
         }
-            .map_or(ptr::null_mut(), crate::types::ReallocOutcome::as_c_void)
+            .map_or(ptr::null_mut(), crate::allocator::layout::ReallocOutcome::as_c_void)
     }
 
     /// # Safety
@@ -346,14 +344,14 @@ pub mod __capi {
     /// concurrent operations on `heap`.
     #[inline]
     pub unsafe fn heap_destroy(heap: *mut RawHeap) {
-        unsafe { crate::allocator::heap::heap_destroy(heap.cast::<crate::types::HeapMeta>()) }
+        unsafe { crate::allocator::heap::heap_destroy(heap.cast::<crate::allocator::heap::HeapMeta>()) }
     }
 
     /// # Safety
     /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
     pub unsafe fn heap_alloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
-        match crate::types::HeapPtr::new(heap.cast()) {
+        match crate::allocator::heap::HeapPtr::new(heap.cast()) {
             Some(heap) => unsafe { alloc_in(Some(heap), size, align, false) },
             None => ptr::null_mut(),
         }
@@ -363,7 +361,7 @@ pub mod __capi {
     /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
     pub unsafe fn heap_zalloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
-        match crate::types::HeapPtr::new(heap.cast()) {
+        match crate::allocator::heap::HeapPtr::new(heap.cast()) {
             Some(heap) => unsafe { alloc_in(Some(heap), size, align, true) },
             None => ptr::null_mut(),
         }
@@ -379,7 +377,7 @@ pub mod __capi {
         new_size: usize,
         align: usize,
     ) -> *mut c_void {
-        match crate::types::HeapPtr::new(heap.cast()) {
+        match crate::allocator::heap::HeapPtr::new(heap.cast()) {
             Some(heap) => unsafe { realloc_in(Some(heap), p, new_size, align) },
             None => ptr::null_mut(),
         }
@@ -396,14 +394,13 @@ mod internal;
 mod pal;
 mod raw;
 mod safe;
-pub(crate) mod types;
 
 /// Hidden helpers for Criterion benches only. Not part of the public API.
 #[cfg(feature = "bench")]
 #[doc(hidden)]
 #[allow(missing_docs, missing_debug_implementations)]
 pub mod __bench {
-    pub use crate::allocator::aligned::{
+    pub use crate::allocator::alloc::aligned::{
         alloc_aligned, realloc_aligned, zalloc_aligned,
     };
     pub use crate::allocator::alloc::{malloc, realloc, zalloc};
@@ -430,7 +427,7 @@ pub mod __bench {
 
     #[inline(always)]
     pub const fn satisfies_alignment(size: usize, alignment: usize) -> bool {
-        crate::allocator::aligned::malloc_satisfies_alignment(size, alignment)
+        crate::allocator::alloc::aligned::malloc_satisfies_alignment(size, alignment)
     }
 }
 

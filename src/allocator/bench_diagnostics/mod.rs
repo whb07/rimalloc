@@ -129,14 +129,14 @@ fn page_occupancy() -> (usize, usize) {
     let stats = crate::allocator::stats::subproc_stats_snapshot();
     let mut used_bytes = 0usize;
     let mut capacity_bytes = 0usize;
-    for bin in 0..crate::types::BIN_HUGE {
+    for bin in 0..crate::allocator::config::BIN_HUGE {
         let block_size = crate::allocator::page::bin_block_size(bin);
         let page_size = if block_size <= crate::allocator::page::SMALL_MAX_OBJ_SIZE {
-            crate::types::SMALL_PAGE_SIZE
+            crate::allocator::config::SMALL_PAGE_SIZE
         } else if block_size <= crate::allocator::page::MEDIUM_MAX_OBJ_SIZE {
-            crate::types::MEDIUM_PAGE_SIZE
+            crate::allocator::config::MEDIUM_PAGE_SIZE
         } else if block_size <= crate::allocator::page::LARGE_MAX_OBJ_SIZE {
-            crate::types::LARGE_PAGE_SIZE
+            crate::allocator::config::LARGE_PAGE_SIZE
         } else {
             0
         };
@@ -247,17 +247,21 @@ pub(crate) fn remote_list_scanned(blocks: usize) {
 }
 
 #[inline(always)]
-pub(crate) fn remote_validation_failure(error: crate::types::BatchValidationError) {
+pub(crate) fn remote_validation_failure(error: crate::allocator::page::BatchValidationError) {
     inc(
         match error {
-            crate::types::BatchValidationError::TooLong { .. } => Counter::RemoteValidationTooLong,
-            crate::types::BatchValidationError::ExceedsUsed { .. } => {
+            crate::allocator::page::BatchValidationError::TooLong { .. } => {
+                Counter::RemoteValidationTooLong
+            }
+            crate::allocator::page::BatchValidationError::ExceedsUsed { .. } => {
                 Counter::RemoteValidationExceedsUsed
             }
-            crate::types::BatchValidationError::DifferentPage => {
+            crate::allocator::page::BatchValidationError::DifferentPage => {
                 Counter::RemoteValidationDifferentPage
             }
-            crate::types::BatchValidationError::InvalidLink => Counter::RemoteValidationInvalidLink,
+            crate::allocator::page::BatchValidationError::InvalidLink => {
+                Counter::RemoteValidationInvalidLink
+            }
         },
         1,
     );

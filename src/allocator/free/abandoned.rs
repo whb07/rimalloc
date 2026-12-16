@@ -12,8 +12,8 @@ use crate::allocator::page::{MEDIUM_MAX_OBJ_SIZE, bin_from_block_size, reclaim_p
 use crate::internal::{DEBUG_MODE, alloc_debug_assert};
 
 unsafe fn try_free_abandoned(
-    page: crate::types::OwnedAbandonedPage,
-) -> Result<crate::types::DestroyedPage, crate::types::OwnedAbandonedPage> {
+    page: crate::allocator::page::OwnedAbandonedPage,
+) -> Result<crate::allocator::page::DestroyedPage, crate::allocator::page::OwnedAbandonedPage> {
     // SAFETY: the owned witness keeps this page's initialized used count stable
     // while only protocol remote-head publication may race.
     if !unsafe { page.page().all_free() } {
@@ -49,8 +49,9 @@ unsafe fn try_free_abandoned(
 /// the original ownership witness unchanged; success consumes it into the exact
 /// terminal disposition.
 unsafe fn try_reabandon_mapped(
-    page: crate::types::OwnedAbandonedPage,
-) -> Result<crate::types::AbandonedDisposition, crate::types::OwnedAbandonedPage> {
+    page: crate::allocator::page::OwnedAbandonedPage,
+) -> Result<crate::allocator::page::AbandonedDisposition, crate::allocator::page::OwnedAbandonedPage>
+{
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::reabandon_attempt();
     let page_ptr = page.page();
@@ -115,9 +116,9 @@ unsafe fn try_reabandon_mapped(
 /// into `Destroyed` or `Mapped`, after which this function performs no page
 /// access.
 unsafe fn release_abandoned_ownership(
-    mut page: crate::types::OwnedAbandonedPage,
-    mut tf_expect: crate::types::ThreadFreeWord,
-) -> crate::types::AbandonedDisposition {
+    mut page: crate::allocator::page::OwnedAbandonedPage,
+    mut tf_expect: crate::allocator::block::ThreadFreeWord,
+) -> crate::allocator::page::AbandonedDisposition {
     // SAFETY: the unique claimed witness and function contract keep the page's
     // initialized state and atomic thread-free field live. Snapshot the atomic
     // field only after validating the exact abandoned, owned, non-all-free state.
@@ -150,7 +151,7 @@ unsafe fn release_abandoned_ownership(
             // lifecycle contract permit freeing an all-free page. Success
             // consumes it, so this function returns without further page use.
             page = match unsafe { try_free_abandoned(page) } {
-                Ok(page) => return crate::types::AbandonedDisposition::Destroyed(page),
+                Ok(page) => return crate::allocator::page::AbandonedDisposition::Destroyed(page),
                 Err(page) => page,
             };
             // SAFETY: a non-all-free retained claim still satisfies the stable
@@ -165,7 +166,7 @@ unsafe fn release_abandoned_ownership(
         #[cfg(feature = "bench-diagnostics")]
         crate::allocator::bench_diagnostics::ownership_release_cas_attempt();
     }
-    crate::types::AbandonedDisposition::StillAbandoned
+    crate::allocator::page::AbandonedDisposition::StillAbandoned
 }
 
 /// # Safety
@@ -179,10 +180,10 @@ unsafe fn release_abandoned_ownership(
 /// opaque arguments must remain valid for synchronous invocation and must not unwind. `decision`
 /// must describe the active reclaim-on-free policy for this operation.
 unsafe fn try_reclaim_abandoned(
-    page: crate::types::OwnedAbandonedPage,
-    block_size: crate::types::BlockSize,
-    reclaim_on_free: crate::types::PageReclaimOnFree,
-) -> Result<crate::types::ActivePage, crate::types::OwnedAbandonedPage> {
+    page: crate::allocator::page::OwnedAbandonedPage,
+    block_size: crate::allocator::scalar::BlockSize,
+    reclaim_on_free: crate::allocator::scalar::PageReclaimOnFree,
+) -> Result<crate::allocator::page::ActivePage, crate::allocator::page::OwnedAbandonedPage> {
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::abandoned_reclaim_attempt();
 
@@ -226,7 +227,7 @@ unsafe fn try_reclaim_abandoned(
             return Err(page);
         }
 
-        let mut max_reclaim = crate::types::PageReclaimLimit::Bounded(0);
+        let mut max_reclaim = crate::allocator::scalar::PageReclaimLimit::Bounded(0);
         if theap == (*page_raw).theap {
             let context = if (*associated.tld_local().as_ptr()).is_in_threadpool {
                 crate::allocator::policy::ReclaimContext::ThreadPool
@@ -244,12 +245,12 @@ unsafe fn try_reclaim_abandoned(
             );
         }
         (
-            crate::types::ThreadHeapLocal::new_unchecked(associated),
+            crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(associated),
             max_reclaim,
         )
     };
 
-    if let crate::types::PageReclaimLimit::Bounded(max_reclaim) = max_reclaim {
+    if let crate::allocator::scalar::PageReclaimLimit::Bounded(max_reclaim) = max_reclaim {
         // SAFETY: `owner` retains the live current-thread heap witness. The validated block size
         // selects its matching live queue, whose count remains stable under exclusive local access.
         let within_limit = unsafe {
@@ -306,9 +307,9 @@ unsafe fn try_reclaim_abandoned(
 #[cold]
 #[inline(never)]
 pub(super) unsafe fn collect_after_remote_free(
-    page: crate::types::OwnedAbandonedPage,
-    published: crate::types::PublishedRemoteHead,
-) -> crate::types::AbandonedDisposition {
+    page: crate::allocator::page::OwnedAbandonedPage,
+    published: crate::allocator::block::PublishedRemoteHead,
+) -> crate::allocator::page::AbandonedDisposition {
     // SAFETY: the unique claim keeps this page's initialized state, backing,
     // owner word, and block-size field live and stable while protocol remote
     // pushes may prepend to the published chain.
@@ -334,9 +335,9 @@ pub(super) unsafe fn collect_after_remote_free(
                     alloc_debug_assert!(page_ptr.reserved().get() >= 16);
                     crate::allocator::page::page_collect_abandoned_remote_tail(&page, published);
                 }
-                crate::types::ThreadFreeWord::from_parts(
+                crate::allocator::block::ThreadFreeWord::from_parts(
                     Some(mt_free),
-                    crate::types::ThreadFreeOwner::Owned,
+                    crate::allocator::block::ThreadFreeOwner::Owned,
                 )
             }
             crate::allocator::policy::RemoteCollectMode::FullDetach => {
@@ -347,7 +348,10 @@ pub(super) unsafe fn collect_after_remote_free(
                 unsafe {
                     crate::allocator::page::collect_page_free_lists_abandoned(&page, false);
                 }
-                crate::types::ThreadFreeWord::from_parts(None, crate::types::ThreadFreeOwner::Owned)
+                crate::allocator::block::ThreadFreeWord::from_parts(
+                    None,
+                    crate::allocator::block::ThreadFreeOwner::Owned,
+                )
             }
         };
 
@@ -369,7 +373,7 @@ pub(super) unsafe fn collect_after_remote_free(
     // its arena registration and backing remain live for the terminal all-free
     // check and possible destruction. Success consumes the page exactly once.
     let mut page = match unsafe { try_free_abandoned(page) } {
-        Ok(page) => return crate::types::AbandonedDisposition::Destroyed(page),
+        Ok(page) => return crate::allocator::page::AbandonedDisposition::Destroyed(page),
         Err(page) => page,
     };
     if block_size <= MEDIUM_MAX_OBJ_SIZE && reclaim_on_free.is_enabled() {
@@ -377,7 +381,7 @@ pub(super) unsafe fn collect_after_remote_free(
         // associated-heap, and arena state. The validated policy permits this
         // consuming reclaim attempt; failure returns the same claim.
         page = match unsafe { try_reclaim_abandoned(page, block_size_typed, reclaim_on_free) } {
-            Ok(page) => return crate::types::AbandonedDisposition::Reclaimed(page),
+            Ok(page) => return crate::allocator::page::AbandonedDisposition::Reclaimed(page),
             Err(page) => page,
         };
     }

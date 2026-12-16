@@ -3,20 +3,23 @@
 //! The parent arena module keeps allocation/search hot paths; this module owns
 //! reserve growth, public managed-memory entrypoints, and huge-page reservation.
 
-use super::geometry::arena_slice_start;
 use super::metadata::{arena_max_slice_count, init_arena};
+use super::model::arena_slice_start;
 use super::{
     ARENA_MAX_CHUNK_OBJ_SIZE, ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, ARENA_SLICE_SIZE, size_of_slices,
 };
+use crate::allocator::arena::ArenaPtr;
+use crate::allocator::config::MAX_ARENAS;
+use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::current_subproc;
 use crate::allocator::options::{OptionId, option_get, option_get_size, option_is_enabled};
 use crate::allocator::os::{
     os_alloc_aligned, os_alloc_aligned_at_offset, os_commit, os_free_with_commit,
     os_has_overcommit, os_has_virtual_reserve,
 };
+use crate::allocator::ptr::OsMemPtr;
 use crate::internal::bitmap::BCHUNK_BITS;
 use crate::internal::{align_up, alloc_debug_assert};
-use crate::types::{ArenaPtr, MAX_ARENAS, OsMemPtr, SubprocPtr};
 
 fn align_managed_memory(start: *mut u8, size: usize) -> Option<(*mut u8, usize)> {
     let address = start.addr();
@@ -39,9 +42,9 @@ fn align_managed_memory(start: *mut u8, size: usize) -> Option<(*mut u8, usize)>
 /// and non-protocol bitmap mutation must not race this operation.
 pub(super) unsafe fn arena_commit(
     arena: ArenaPtr,
-    range: crate::types::SliceRange,
-    commit_size: crate::types::CommittedBytes,
-) -> Option<crate::types::InitiallyZero> {
+    range: crate::allocator::arena::SliceRange,
+    commit_size: crate::allocator::memid::CommittedBytes,
+) -> Option<crate::allocator::memid::InitiallyZero> {
     // SAFETY: the claimed range is within the caller-stabilized arena backing;
     // its start slice therefore projects a valid commit-range address.
     let start = unsafe { arena_slice_start(arena, range.start_usize()).as_ptr() };
@@ -96,8 +99,8 @@ pub(super) unsafe fn arena_os_alloc_aligned(
 /// claims may proceed through their atomic protocols.
 pub(super) unsafe fn reserve_arena(
     subproc: SubprocPtr,
-    req_size: crate::types::ReservedBytes,
-    numa_node: crate::types::NumaNode,
+    req_size: crate::allocator::memid::ReservedBytes,
+    numa_node: crate::allocator::scalar::NumaNode,
     allow_large: bool,
 ) -> bool {
     let subproc_ptr = subproc;
@@ -164,10 +167,10 @@ pub(super) unsafe fn reserve_arena(
         unsafe {
             reserve_os_arena(
                 subproc_ptr,
-                crate::types::ReservedBytes::new(reserve_size),
+                crate::allocator::memid::ReservedBytes::new(reserve_size),
                 numa_node,
-                crate::types::InitiallyCommitted(arena_commit),
-                crate::types::AllowPinned::new(allow_large),
+                crate::allocator::memid::InitiallyCommitted(arena_commit),
+                crate::allocator::arena::AllowPinned::new(allow_large),
             )
         }
     };
@@ -196,10 +199,10 @@ pub(super) unsafe fn reserve_arena(
 /// the arena registry.
 unsafe fn reserve_os_arena(
     subproc: SubprocPtr,
-    size: crate::types::ReservedBytes,
-    numa_node: crate::types::NumaNode,
-    commit: crate::types::InitiallyCommitted,
-    allow_large: crate::types::AllowPinned,
+    size: crate::allocator::memid::ReservedBytes,
+    numa_node: crate::allocator::scalar::NumaNode,
+    commit: crate::allocator::memid::InitiallyCommitted,
+    allow_large: crate::allocator::arena::AllowPinned,
 ) -> Result<(), crate::AllocError> {
     let subproc = subproc.as_ptr();
     let commit = commit.0;
@@ -249,7 +252,7 @@ unsafe fn reserve_os_arena(
         register_managed_arena(
             SubprocPtr::new_unchecked(subproc),
             OsMemPtr::new_unchecked(start),
-            crate::types::ReservedBytes::new(size),
+            crate::allocator::memid::ReservedBytes::new(size),
             numa_node,
             memid,
         )
@@ -309,10 +312,10 @@ pub(crate) fn reserve_os_memory(
         crate::allocator::init::process_init();
         reserve_os_arena(
             current_subproc(),
-            crate::types::ReservedBytes::new(size),
-            crate::types::NumaNode::Any,
-            crate::types::InitiallyCommitted(commit),
-            crate::types::AllowPinned::new(allow_large),
+            crate::allocator::memid::ReservedBytes::new(size),
+            crate::allocator::scalar::NumaNode::Any,
+            crate::allocator::memid::InitiallyCommitted(commit),
+            crate::allocator::arena::AllowPinned::new(allow_large),
         )
     }
 }
@@ -332,9 +335,9 @@ pub(crate) fn reserve_os_memory(
 unsafe fn register_managed_arena(
     subproc: SubprocPtr,
     start: OsMemPtr,
-    size: crate::types::ReservedBytes,
-    numa_node: crate::types::NumaNode,
-    memid: crate::types::MemId,
+    size: crate::allocator::memid::ReservedBytes,
+    numa_node: crate::allocator::scalar::NumaNode,
+    memid: crate::allocator::memid::MemId,
 ) -> bool {
     let start = start.as_ptr();
     let size = size.get();
@@ -357,7 +360,7 @@ unsafe fn register_managed_arena(
     if slice_count > arena_max_slice_count() {
         crate::allocator::options::warning_message(format_args!(
             "cannot use OS memory since it is too large for one arena (size {} MiB)\n",
-            size / crate::types::MIB
+            size / crate::allocator::config::MIB
         ));
         return false;
     }
@@ -365,13 +368,14 @@ unsafe fn register_managed_arena(
     if total_size < min_arena_size {
         crate::allocator::options::warning_message(format_args!(
             "cannot use OS memory since it is not large enough (size {} KiB, minimum required is {} KiB)",
-            size / crate::types::KIB,
-            min_arena_size / crate::types::KIB
+            size / crate::allocator::config::KIB,
+            min_arena_size / crate::allocator::config::KIB
         ));
         return false;
     }
 
-    let Some(typed_slice_count) = crate::types::SliceCount::from_usize(slice_count) else {
+    let Some(typed_slice_count) = crate::allocator::scalar::SliceCount::from_usize(slice_count)
+    else {
         alloc_debug_assert!(false);
         return false;
     };
@@ -398,15 +402,15 @@ unsafe fn register_managed_arena(
 /// must not race allocator use.
 #[cfg(rimalloc_pal = "hooks")]
 pub(crate) unsafe fn manage_os_memory(start: *mut u8, size: usize, is_zero: bool) -> bool {
-    let Some(start_ptr) = crate::types::OsMemPtr::new(start) else {
+    let Some(start_ptr) = crate::allocator::ptr::OsMemPtr::new(start) else {
         return false;
     };
-    let memid = crate::types::MemId::external(
+    let memid = crate::allocator::memid::MemId::external(
         Some(start_ptr),
-        crate::types::ReservedBytes::new(size),
-        crate::types::InitiallyCommitted(true),
-        crate::types::InitiallyZero(is_zero),
-        crate::types::Pinned(true),
+        crate::allocator::memid::ReservedBytes::new(size),
+        crate::allocator::memid::InitiallyCommitted(true),
+        crate::allocator::memid::InitiallyZero(is_zero),
+        crate::allocator::memid::Pinned(true),
     );
     // SAFETY: the caller keeps the external backing valid; allocator-owned
     // subprocess state remains live during registration.
@@ -414,8 +418,8 @@ pub(crate) unsafe fn manage_os_memory(start: *mut u8, size: usize, is_zero: bool
         register_managed_arena(
             current_subproc(),
             start_ptr,
-            crate::types::ReservedBytes::new(size),
-            crate::types::NumaNode::Any,
+            crate::allocator::memid::ReservedBytes::new(size),
+            crate::allocator::scalar::NumaNode::Any,
             memid,
         )
     }

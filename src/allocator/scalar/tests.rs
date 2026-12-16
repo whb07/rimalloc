@@ -4,7 +4,7 @@ use super::*;
 fn requested_size_padding_checks_overflow() {
     assert!(RequestedSize::new(16).checked_padded().is_ok());
     let largest = RequestedSize::new(usize::MAX).checked_padded();
-    if crate::types::PADDING_SIZE == 0 {
+    if crate::allocator::config::PADDING_SIZE == 0 {
         assert_eq!(largest.unwrap().get(), usize::MAX);
     } else {
         assert_eq!(largest, Err(AllocSizeError::Overflow));
@@ -64,7 +64,7 @@ fn scalar_constructor_boundaries_cover_overflow_and_limits() {
 
 #[test]
 fn block_size_usable_subtracts_padding_domain() {
-    let raw = crate::types::PADDING_SIZE + 64;
+    let raw = crate::allocator::config::PADDING_SIZE + 64;
     let block = unsafe { BlockSize::new_unchecked(raw) };
     assert_eq!(block.usable().get(), 64);
 }
@@ -140,10 +140,10 @@ fn diagnostic_variants_are_distinct() {
 fn bin_rejects_indexes_outside_page_queue_table() {
     assert_eq!(Bin::new(0).map(|bin| bin.0), Some(0));
     assert_eq!(
-        Bin::new((crate::types::BIN_COUNT - 1) as u16).map(|bin| bin.0),
-        Some((crate::types::BIN_COUNT - 1) as u16)
+        Bin::new((crate::allocator::config::BIN_COUNT - 1) as u16).map(|bin| bin.0),
+        Some((crate::allocator::config::BIN_COUNT - 1) as u16)
     );
-    assert!(Bin::new(crate::types::BIN_COUNT as u16).is_none());
+    assert!(Bin::new(crate::allocator::config::BIN_COUNT as u16).is_none());
 
     let unchecked = unsafe { Bin::new_unchecked(3) };
     assert_eq!(unchecked.0, 3);
@@ -153,12 +153,12 @@ fn bin_rejects_indexes_outside_page_queue_table() {
 fn arena_index_rejects_indexes_outside_arena_table() {
     assert_eq!(ArenaIndex::new(0).map(ArenaIndex::get), Some(0));
     assert_eq!(
-        ArenaIndex::new((crate::types::MAX_ARENAS - 1) as u16).map(ArenaIndex::get),
-        Some((crate::types::MAX_ARENAS - 1) as u16)
+        ArenaIndex::new((crate::allocator::config::MAX_ARENAS - 1) as u16).map(ArenaIndex::get),
+        Some((crate::allocator::config::MAX_ARENAS - 1) as u16)
     );
-    assert!(ArenaIndex::new(crate::types::MAX_ARENAS as u16).is_none());
+    assert!(ArenaIndex::new(crate::allocator::config::MAX_ARENAS as u16).is_none());
     assert_eq!(ArenaIndex::from_usize(1).map(ArenaIndex::get), Some(1));
-    assert!(ArenaIndex::from_usize(crate::types::MAX_ARENAS).is_none());
+    assert!(ArenaIndex::from_usize(crate::allocator::config::MAX_ARENAS).is_none());
     assert!(ArenaIndex::from_usize(u16::MAX as usize + 1).is_none());
 
     let unchecked = unsafe { ArenaIndex::new_unchecked(3) };

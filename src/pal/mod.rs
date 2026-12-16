@@ -11,7 +11,8 @@ use core::ffi::CStr;
 use core::ffi::c_int;
 use core::ptr::NonNull;
 
-use crate::types::{ThreadHeap, ThreadId};
+use crate::allocator::page::ThreadId;
+use crate::allocator::thread_heap::ThreadHeap;
 use backend::Os;
 #[cfg(rimalloc_os_process)]
 pub(crate) use contract::ProcessInfo;

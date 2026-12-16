@@ -4,17 +4,19 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::Ordering;
 
-use crate::allocator::arena_meta::{meta_free, meta_zalloc};
+#[cfg(feature = "guarded")]
+use crate::allocator::alloc::GuardedSampler;
+use crate::allocator::arena::meta::{meta_free, meta_zalloc};
+use crate::allocator::heap::SubprocPtr;
 use crate::allocator::options::error_message;
 #[cfg(feature = "guarded")]
 use crate::allocator::options::{OptionId, option_get, option_get_clamp};
+use crate::allocator::scalar::DiagnosticError;
+use crate::allocator::thread_heap::{ThreadHeap, Tld};
+use crate::allocator::thread_heap::{ThreadHeapPtr, TldPtr};
 use crate::allocator::thread_heap::{abandon_and_drain_tld_theaps, create_theap};
 use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocLock;
-#[cfg(feature = "guarded")]
-use crate::types::GuardedSampler;
-use crate::types::{DiagnosticError, SubprocPtr, ThreadHeapPtr, TldPtr};
-use crate::types::{ThreadHeap, Tld};
 
 use super::{
     MAIN_THREAD_ID, THEAP_MAIN, TLD_MAIN, heap_main, heap_main_stats, init_main_heap,
@@ -57,7 +59,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
     let Ok(default_theap) = (unsafe { default_theap.try_local(current) }) else {
         return;
     };
-    crate::allocator::threadlocal::thread_locals_thread_done();
+    crate::allocator::thread_local::thread_locals_thread_done();
 
     let tld_ptr = unsafe { default_theap.ptr().tld_local() };
     heap_main_stats().threads.decrease(1);

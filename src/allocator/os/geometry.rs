@@ -2,8 +2,9 @@
 
 use core::ptr::NonNull;
 
+use crate::allocator::memid::{CommittedBytes, OsMemId, ReservedBytes};
+use crate::allocator::scalar::OsPageSize;
 use crate::pal::OsMemConfig;
-use crate::types::{CommittedBytes, OsMemId, OsPageSize, ReservedBytes};
 
 /// A checked power-of-two OS allocation alignment normalized to whole pages.
 #[repr(transparent)]

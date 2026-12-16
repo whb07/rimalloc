@@ -106,10 +106,11 @@ pub(crate) unsafe fn track_malloc<T>(p: *const T, reqsize: usize, zero: bool) {
         return;
     }
     let usable = unsafe { crate::allocator::free::usable_size(p.cast()) };
-    if crate::types::PADDING_ENABLED {
+    if crate::allocator::config::PADDING_ENABLED {
         alloc_debug_assert!(
             usable == reqsize
-                || (reqsize == 0 && usable >= crate::types::RequestedSize::MIN_ZERO_SIZE)
+                || (reqsize == 0
+                    && usable >= crate::allocator::scalar::RequestedSize::MIN_ZERO_SIZE)
         );
     } else {
         alloc_debug_assert!(usable >= reqsize);

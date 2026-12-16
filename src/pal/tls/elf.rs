@@ -7,8 +7,8 @@
 
 use core::arch::{asm, global_asm};
 
+use crate::allocator::page::ThreadId;
 use crate::pal::contract::{self, ThreadSlot};
-use crate::types::ThreadId;
 
 const _: () = assert!(ThreadSlot::COUNT <= 8 && size_of::<usize>() == 8);
 const _: () = assert!(ThreadSlot::THEAP_DEFAULT == 0 && ThreadSlot::THEAP_CACHED == 1);
@@ -39,7 +39,7 @@ global_asm!(
     ".quad 0",
     ".popsection",
     theap_empty = sym crate::allocator::init::THEAP_EMPTY,
-    thread_locals_empty = sym crate::allocator::threadlocal::THREAD_LOCALS_EMPTY,
+    thread_locals_empty = sym crate::allocator::thread_local::THREAD_LOCALS_EMPTY,
 );
 
 pub(crate) struct Tls;

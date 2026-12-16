@@ -10,39 +10,45 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
 #[cfg(rimalloc_os_process)]
-use super::geometry::arena_size;
-use super::geometry::arena_start;
+use super::model::arena_size;
+use super::model::arena_start;
 use super::{
     ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_SLICE_ALIGN, size_of_slices, slices_for_size,
 };
+use crate::allocator::arena::{Arena, ArenaPages, ArenaPtr};
+use crate::allocator::config::MAX_ARENAS;
+use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::heap_main;
 use crate::allocator::options::{OptionId, option_is_enabled};
 use crate::allocator::os::os_commit;
+use crate::allocator::page::Page;
+use crate::allocator::ptr::OsMemPtr;
+use crate::allocator::scalar::ArenaIndex;
 use crate::internal::bitmap::{
     BCHUNK_BITS, BCHUNK_SIZE, BITMAP_MAX_BIT_COUNT, BinnedBitmap, Bitmap,
 };
 use crate::internal::{align_up, alloc_debug_assert};
-use crate::types::{
-    Arena, ArenaIndex, ArenaPages, ArenaPtr, MAX_ARENAS, OsMemPtr, Page, SubprocPtr,
-};
 
 pub(super) fn arena_pages_size(
-    slice_count: crate::types::SliceCount,
-) -> (crate::types::ReservedBytes, crate::types::ReservedBytes) {
+    slice_count: crate::allocator::scalar::SliceCount,
+) -> (
+    crate::allocator::memid::ReservedBytes,
+    crate::allocator::memid::ReservedBytes,
+) {
     let slice_count = slice_count.get() as usize;
     let base_size = align_up(size_of::<ArenaPages>(), BCHUNK_SIZE);
     let bitmaps_count = 1 + ARENA_BIN_COUNT;
     let bitmaps_size = bitmaps_count * Bitmap::layout(slice_count).bytes;
     let size = base_size + bitmaps_size;
     (
-        crate::types::ReservedBytes::new(size),
-        crate::types::ReservedBytes::new(base_size),
+        crate::allocator::memid::ReservedBytes::new(size),
+        crate::allocator::memid::ReservedBytes::new(base_size),
     )
 }
 
 pub(super) fn arena_info_slices_needed(
-    slice_count: crate::types::SliceCount,
-    os_page_size: crate::types::OsPageSize,
+    slice_count: crate::allocator::scalar::SliceCount,
+    os_page_size: crate::allocator::scalar::OsPageSize,
     secure_guard_size: usize,
 ) -> (usize, usize) {
     let slice_count = slice_count.get() as usize;
@@ -68,7 +74,7 @@ pub(crate) fn arena_max_slice_count() -> usize {
     let secure_guard_size = crate::allocator::os::os_secure_guard_page_size();
     let mut slice_count = BITMAP_MAX_BIT_COUNT;
     while slice_count > BCHUNK_BITS {
-        let Some(typed) = crate::types::SliceCount::from_usize(slice_count) else {
+        let Some(typed) = crate::allocator::scalar::SliceCount::from_usize(slice_count) else {
             alloc_debug_assert!(false);
             break;
         };
@@ -114,7 +120,10 @@ impl MetadataCursor {
     /// # Safety
     /// The remaining region must be zeroed and aligned for [`Bitmap`].
     #[inline]
-    unsafe fn alloc_bitmap(&mut self, slice_count: crate::types::SliceCount) -> *mut Bitmap {
+    unsafe fn alloc_bitmap(
+        &mut self,
+        slice_count: crate::allocator::scalar::SliceCount,
+    ) -> *mut Bitmap {
         let count = slice_count.get() as usize;
         let bytes = Bitmap::layout(count).bytes;
         let bitmap = self.advance(bytes).cast::<Bitmap>();
@@ -127,7 +136,10 @@ impl MetadataCursor {
     /// # Safety
     /// The remaining region must be zeroed and aligned for [`BinnedBitmap`].
     #[inline]
-    unsafe fn alloc_bbitmap(&mut self, slice_count: crate::types::SliceCount) -> *mut BinnedBitmap {
+    unsafe fn alloc_bbitmap(
+        &mut self,
+        slice_count: crate::allocator::scalar::SliceCount,
+    ) -> *mut BinnedBitmap {
         let count = slice_count.get() as usize;
         let bytes = BinnedBitmap::layout(count).bytes;
         let bbitmap = self.advance(bytes).cast::<BinnedBitmap>();
@@ -153,9 +165,9 @@ impl MetadataCursor {
 /// must be initialized; the caller owns publication or cleanup of the result.
 pub(super) unsafe fn alloc_arena_pages(
     arena: ArenaPtr,
-    range: crate::types::SliceRange,
-    alloc_size: crate::types::ReservedBytes,
-    bitmap_base: crate::types::ReservedBytes,
+    range: crate::allocator::arena::SliceRange,
+    alloc_size: crate::allocator::memid::ReservedBytes,
+    bitmap_base: crate::allocator::memid::ReservedBytes,
 ) -> Option<NonNull<ArenaPages>> {
     alloc_debug_assert!(range.start_usize() == 0);
     alloc_debug_assert!(
@@ -167,7 +179,7 @@ pub(super) unsafe fn alloc_arena_pages(
     // SAFETY: allocator initialization keeps the main heap live; the matching
     // layout size requests zeroed BCHUNK-aligned writable table storage.
     let arena_pages = unsafe {
-        crate::allocator::aligned::heap_alloc_aligned_with_usable(
+        crate::allocator::alloc::aligned::heap_alloc_aligned_with_usable(
             heap_main(),
             alloc_size.get(),
             BCHUNK_SIZE,
@@ -340,9 +352,9 @@ unsafe fn register_arena(subproc_ptr: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
 pub(super) unsafe fn init_arena(
     subproc: SubprocPtr,
     start: OsMemPtr,
-    slice_count: crate::types::SliceCount,
-    numa_node: crate::types::NumaNode,
-    memid: crate::types::MemId,
+    slice_count: crate::allocator::scalar::SliceCount,
+    numa_node: crate::allocator::scalar::NumaNode,
+    memid: crate::allocator::memid::MemId,
 ) -> Option<ArenaPtr> {
     let subproc_raw = subproc.as_ptr();
     let start = start.as_ptr();
@@ -509,7 +521,7 @@ mod tests {
             crate::allocator::init::process_init();
             let info_slices = |slice_count: usize| {
                 arena_info_slices_needed(
-                    crate::types::SliceCount::from_usize(slice_count).unwrap(),
+                    crate::allocator::scalar::SliceCount::from_usize(slice_count).unwrap(),
                     crate::allocator::os::os_page_size_typed(),
                     crate::allocator::os::os_secure_guard_page_size(),
                 )
@@ -536,7 +548,7 @@ mod tests {
 
     #[test]
     fn arena_metadata_size_helpers_preserve_aligned_layout_components() {
-        let slice_count = crate::types::SliceCount::from_usize(ARENA_BCHUNK_BITS)
+        let slice_count = crate::allocator::scalar::SliceCount::from_usize(ARENA_BCHUNK_BITS)
             .expect("one bitmap chunk is a valid arena slice count");
         let (pages_size, bitmap_base) = arena_pages_size(slice_count);
         assert!(bitmap_base.get().is_multiple_of(BCHUNK_SIZE));
@@ -544,7 +556,7 @@ mod tests {
 
         // SAFETY: the synthetic page size is explicitly nonzero and is used
         // only by the pure alignment calculation in this test.
-        let page_size = unsafe { crate::types::OsPageSize::new_unchecked(4096) };
+        let page_size = unsafe { crate::allocator::scalar::OsPageSize::new_unchecked(4096) };
         let (info_slices, arena_bitmap_base) =
             arena_info_slices_needed(slice_count, page_size, 4096);
         assert_eq!(arena_bitmap_base, align_up(size_of::<Arena>(), BCHUNK_SIZE));

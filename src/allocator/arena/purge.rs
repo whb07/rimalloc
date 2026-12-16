@@ -5,22 +5,24 @@
 
 use core::sync::atomic::Ordering;
 
-use super::geometry::{arena_range_is_after_info_slices, arena_slice_start};
+use super::meta::meta_free;
+use super::model::{arena_range_is_after_info_slices, arena_slice_start};
 use super::{ARENA_SLICE_SIZE, ArenaRingIter, size_of_slices, slices_for_size};
-use crate::allocator::arena_meta::meta_free;
+use crate::allocator::arena::ArenaPtr;
+use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::is_preloading;
 use crate::allocator::options::{OptionId, option_get};
 use crate::allocator::os::{os_free, os_minimal_purge_size};
+use crate::allocator::scalar::{DiagnosticError, PurgeDelay, PurgeExpire};
 use crate::allocator::tracking::track_mem_undefined;
 use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::{BCHUNK_BITS, BinnedBitmap, Bitmap};
-use crate::types::{ArenaPtr, DiagnosticError, PurgeDelay, PurgeExpire, SubprocPtr};
 
 /// # Safety
 /// `arena` must identify live initialized arena metadata whose slice/free/purge bitmaps cover
 /// `range`. The range must still be allocated (clear in `slices_free`), the arena's subprocess and
 /// expiration fields must remain live, and teardown must not race this atomic publication.
-unsafe fn arena_schedule_purge(arena: ArenaPtr, range: crate::types::SliceRange) {
+unsafe fn arena_schedule_purge(arena: ArenaPtr, range: crate::allocator::arena::SliceRange) {
     let arena_ptr = arena;
     let arena = arena.as_ptr();
     let slice_index = range.start_usize();
@@ -70,7 +72,11 @@ unsafe fn arena_schedule_purge(arena: ArenaPtr, range: crate::types::SliceRange)
 /// allocation returned by this allocator and not yet freed. The caller must own its free transition,
 /// and any arena, subprocess, metadata, or OS allocation named by `memid` must remain initialized
 /// and stable for the call.
-pub(crate) unsafe fn arenas_free_slices(p: *mut u8, size: usize, memid: crate::types::MemId) {
+pub(crate) unsafe fn arenas_free_slices(
+    p: *mut u8,
+    size: usize,
+    memid: crate::allocator::memid::MemId,
+) {
     if p.is_null() || size == 0 {
         return;
     }
@@ -79,12 +85,12 @@ pub(crate) unsafe fn arenas_free_slices(p: *mut u8, size: usize, memid: crate::t
     // before its backing is returned.
     unsafe { track_mem_undefined(p, size) };
     match memid {
-        crate::types::MemId::Os { .. } => {
+        crate::allocator::memid::MemId::Os { .. } => {
             // SAFETY: the decoded OS memid and `(p, size)` still identify the caller-owned live
             // allocation; this branch consumes its free transition.
             unsafe { os_free(p, size, memid) };
         }
-        crate::types::MemId::Arena {
+        crate::allocator::memid::MemId::Arena {
             arena: arena_ptr,
             range,
             ..
@@ -139,14 +145,14 @@ pub(crate) unsafe fn arenas_free_slices(p: *mut u8, size: usize, memid: crate::t
                 );
             }
         }
-        crate::types::MemId::Meta { .. } => {
+        crate::allocator::memid::MemId::Meta { .. } => {
             // SAFETY: the metadata memid and `(p, size)` identify the same caller-owned live
             // metadata allocation, whose free transition is consumed here.
             unsafe { meta_free(p, size, memid) };
         }
-        crate::types::MemId::None | crate::types::MemId::Static => {}
+        crate::allocator::memid::MemId::None | crate::allocator::memid::MemId::Static => {}
         #[cfg(any(test, rimalloc_pal = "hooks"))]
-        crate::types::MemId::External { .. } => {}
+        crate::allocator::memid::MemId::External { .. } => {}
     }
 }
 
@@ -161,7 +167,7 @@ fn arena_purge_delay() -> PurgeDelay {
 /// `arena` must identify a live initialized non-pinned arena whose free and committed bitmaps cover
 /// `range`. The range must remain claimed/clear in `slices_free`; its backing and optional commit
 /// callback state must remain valid, stable, and non-unwinding through the synchronous OS purge.
-unsafe fn arena_purge_range(arena: ArenaPtr, range: crate::types::SliceRange) -> bool {
+unsafe fn arena_purge_range(arena: ArenaPtr, range: crate::allocator::arena::SliceRange) -> bool {
     let arena_ptr = arena;
     let arena = arena_ptr.as_ptr();
     let slice_index = range.start_usize();
@@ -216,7 +222,10 @@ unsafe fn arena_purge_range(arena: ArenaPtr, range: crate::types::SliceRange) ->
 /// `range`. The range must be scheduled and free, its backing/callback state must satisfy
 /// `arena_purge_range`, and arena teardown must not race. Concurrent allocation attempts are allowed:
 /// a successful free-bitmap claim gives this call exclusive range ownership until restoration.
-unsafe fn arena_try_purge_range(arena: ArenaPtr, range: crate::types::SliceRange) -> bool {
+unsafe fn arena_try_purge_range(
+    arena: ArenaPtr,
+    range: crate::allocator::arena::SliceRange,
+) -> bool {
     let arena_ptr = arena;
     let arena = arena_ptr.as_ptr();
     let slice_index = range.start_usize();
@@ -248,7 +257,10 @@ unsafe fn arena_try_purge_range(arena: ArenaPtr, range: crate::types::SliceRange
 
 /// # Safety
 /// `arena` and every subrange of `range` must satisfy `arena_try_purge_range`.
-unsafe fn arena_try_purge_visit(arena: ArenaPtr, range: crate::types::SliceRange) -> bool {
+unsafe fn arena_try_purge_visit(
+    arena: ArenaPtr,
+    range: crate::allocator::arena::SliceRange,
+) -> bool {
     // SAFETY: the caller supplies the live arena/bitmap/backing epoch for the complete range.
     if unsafe { arena_try_purge_range(arena, range) } {
         return true;
@@ -329,7 +341,9 @@ unsafe fn arena_try_purge(arena: ArenaPtr, now: i64, mode: PurgeMode) -> PurgeOu
     // and `any_purged`, arena backing, and callback state remain valid throughout.
     let purge_map = unsafe { Bitmap::from_raw((*arena).slices_purge) };
     let _ = purge_map.drain_aligned_ranges(minslices, |slice_index, slice_count| {
-        if let Ok(range) = crate::types::SliceRange::new(slice_index, slice_count, arena_slices) {
+        if let Ok(range) =
+            crate::allocator::arena::SliceRange::new(slice_index, slice_count, arena_slices)
+        {
             any_purged |= unsafe { arena_try_purge_visit(arena_ptr, range) };
         } else {
             alloc_debug_assert!(false);
@@ -446,7 +460,11 @@ unsafe fn arenas_try_purge(mode: PurgeMode, scope: VisitScope, subproc: SubprocP
 /// subprocess association/registry and thread sequence must remain stable;
 /// teardown or arena destruction/relink must not race this synchronous
 /// collection.
-pub(crate) unsafe fn arenas_collect(mode: PurgeMode, scope: VisitScope, tld: crate::types::TldPtr) {
+pub(crate) unsafe fn arenas_collect(
+    mode: PurgeMode,
+    scope: VisitScope,
+    tld: crate::allocator::thread_heap::TldPtr,
+) {
     let tld = tld.as_ptr();
     // SAFETY: the wrapper contract keeps TLD fields readable and its associated subprocess live;
     // the extracted association and sequence satisfy the synchronous guarded traversal.

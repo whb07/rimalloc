@@ -3,11 +3,14 @@
 
 use core::ptr;
 
+use crate::allocator::config::THREADID_ABANDONED_MAPPED;
+use crate::allocator::heap::HeapPtr;
 use crate::allocator::heap::{heap_get_or_init_theap, heap_peek_theap};
+use crate::allocator::page::PagePtr;
+use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr};
 use crate::allocator::thread_heap::{theap_decref, theap_incref};
 use crate::internal::alloc_debug_assert;
 use crate::pal::{self, ThreadSlot};
-use crate::types::{HeapPtr, PagePtr, THREADID_ABANDONED_MAPPED, ThreadHeap, ThreadHeapPtr};
 
 /// Returns the stable address of the statically initialized empty thread-heap
 /// sentinel. The pointer is non-owning and grants no dereference rights.

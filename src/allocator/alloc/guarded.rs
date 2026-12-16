@@ -2,20 +2,21 @@
 
 use core::mem::size_of;
 
+use crate::allocator::block::Block;
+use crate::allocator::config::{MAX_ALIGN_SIZE, PADDING_SIZE, STATS_ENABLED};
+use crate::allocator::layout::AllocatedBlock;
 use crate::allocator::options::{OptionId, error_message, option_is_enabled};
 use crate::allocator::os::os_page_size_typed;
 use crate::allocator::page::{
     MAX_ALLOC_SIZE, malloc_generic_guarded_request, resolve_theap_or_default,
 };
 use crate::allocator::page_map::lookup_page;
+use crate::allocator::ptr::{UserPtr, ptr_is_aligned};
+use crate::allocator::scalar::DiagnosticError;
 use crate::allocator::tracking::{
     track_malloc, track_mem_defined, track_mem_noaccess, track_mem_undefined,
 };
 use crate::internal::{GUARDED_MODE, align_up, alloc_debug_assert};
-use crate::types::{
-    AllocatedBlock, Block, DiagnosticError, MAX_ALIGN_SIZE, PADDING_SIZE, STATS_ENABLED, UserPtr,
-    ptr_is_aligned,
-};
 
 use super::theap_alloc;
 use crate::allocator::free::free;
@@ -37,8 +38,8 @@ use crate::allocator::free::free;
 /// `None`; otherwise the returned user pointer lies within the block and the caller retains
 /// allocation ownership.
 unsafe fn guard_block_ptr(
-    block: crate::types::GuardedBlock,
-    obj_size: crate::types::UsableSize,
+    block: crate::allocator::free::GuardedBlock,
+    obj_size: crate::allocator::scalar::UsableSize,
 ) -> Option<UserPtr> {
     let block = block.block().as_ptr();
     let obj_size = obj_size.get();
@@ -124,7 +125,7 @@ unsafe fn guard_block_ptr(
 /// initialization rejects the backing geometry, that helper frees the unpublished backing exactly
 /// once before this call returns null.
 pub(crate) unsafe fn theap_alloc_guarded(
-    theap: crate::types::ThreadHeapLocal,
+    theap: crate::allocator::thread_heap::ThreadHeapLocal,
     size: usize,
     zero: bool,
 ) -> Option<AllocatedBlock> {
@@ -144,7 +145,7 @@ pub(crate) unsafe fn theap_alloc_guarded(
     // SAFETY: allocator initialization keeps this nonzero OS-page configuration
     // frozen and readable for guarded allocation.
     let os_page_size = os_page_size_typed().get();
-    let effective = size.max(crate::types::RequestedSize::MIN_ZERO_SIZE);
+    let effective = size.max(crate::allocator::scalar::RequestedSize::MIN_ZERO_SIZE);
     let precise = option_is_enabled(OptionId::GuardedPrecise);
     let obj_size = if precise {
         effective
@@ -159,9 +160,9 @@ pub(crate) unsafe fn theap_alloc_guarded(
     // SAFETY: the size rejection above bounds every alignment addition, so this
     // padded request contains its header, object, and trailing guard page.
     let layout = unsafe {
-        crate::types::LayoutRequest::from_padded_unchecked(
-            crate::types::PaddedSize::new_unchecked(req_size),
-            crate::types::Zeroed::No,
+        crate::allocator::layout::LayoutRequest::from_padded_unchecked(
+            crate::allocator::scalar::PaddedSize::new_unchecked(req_size),
+            crate::allocator::layout::Zeroed::No,
         )
     };
     // SAFETY: the heap satisfies the supported lazy/default or live
@@ -170,16 +171,16 @@ pub(crate) unsafe fn theap_alloc_guarded(
     // SAFETY: successful localization proves exclusive local allocation state;
     // allocation failure publishes no guarded block.
     let allocated = unsafe { malloc_generic_guarded_request(theap_typed, layout) }?;
-    let block_ptr = crate::types::BlockPtr::from_non_null(allocated.ptr.cast());
+    let block_ptr = crate::allocator::block::BlockPtr::from_non_null(allocated.ptr.cast());
     // SAFETY: exclusive ownership permits this guarded tag publication.
-    unsafe { crate::types::BlockTag::write_guarded_to(block_ptr) };
+    unsafe { crate::allocator::block::BlockTag::write_guarded_to(block_ptr) };
     // SAFETY: guarded request construction and allocator size-class bounds
     // establish the helper's geometry contract; it consumes and frees once on
     // rejection, or returns the in-block user address on success.
     let user = unsafe {
         guard_block_ptr(
-            crate::types::GuardedBlock::after_guarded_detection(block_ptr),
-            crate::types::UsableSize::new(obj_size),
+            crate::allocator::free::GuardedBlock::after_guarded_detection(block_ptr),
+            crate::allocator::scalar::UsableSize::new(obj_size),
         )
     }?;
     let p = user.as_ptr();
@@ -201,7 +202,7 @@ pub(crate) unsafe fn theap_alloc_guarded(
             // for non-huge blocks (`bsize <= LARGE_MAX_OBJ_SIZE`), and
             // records `req_size - PADDING_SIZE`. Mirror that condition
             // so guarded allocations never drift `malloc_requested` negative.
-            if allocated.usable <= crate::types::LARGE_MAX_OBJ_SIZE {
+            if allocated.usable <= crate::allocator::config::LARGE_MAX_OBJ_SIZE {
                 (*stats_theap)
                     .stats
                     .malloc_requested

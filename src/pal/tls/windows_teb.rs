@@ -14,8 +14,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::sys;
+use crate::allocator::page::ThreadId;
 use crate::pal::contract::{self, ThreadSlot};
-use crate::types::ThreadId;
 
 /// The `TlsAlloc` index of each slot; `TLS_OUT_OF_INDEXES` until first written.
 static INDEX: [AtomicU32; ThreadSlot::COUNT] =

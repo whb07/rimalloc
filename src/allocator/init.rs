@@ -6,17 +6,19 @@ mod tls;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
+use crate::allocator::block::AtomicThreadFree;
+use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE, MAX_ARENAS, PAGES_DIRECT};
+use crate::allocator::heap::{HeapMeta, Subproc};
+use crate::allocator::memid::MemId;
 use crate::allocator::options::{OptionId, options_post_init};
 #[cfg(rimalloc_os_process)]
 use crate::allocator::options::{option_get, option_is_enabled};
+use crate::allocator::page::{AtomicPageThreadId, Page, PageKeysSlot, PageQueue, PageQueueKind};
+use crate::allocator::scalar::NumaNode;
 use crate::allocator::stats::{AtomicStats, LocalStats};
+use crate::allocator::thread_heap::{ThreadHeap, Tld};
 use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
 use crate::internal::random::RandomCtx;
-use crate::types::MemId;
-use crate::types::{
-    AtomicPageThreadId, AtomicThreadFree, BIN_COUNT, BIN_FULL, BIN_HUGE, HeapMeta, MAX_ARENAS,
-    NumaNode, PAGES_DIRECT, Page, PageKeysSlot, PageQueue, PageQueueKind, Subproc, ThreadHeap, Tld,
-};
 pub(crate) use subproc::{
     current_ptr as current_subproc, heap_main, heap_main_stats, is_heap_main, is_theap_main,
     subproc_stats, visit_heaps,
@@ -51,7 +53,7 @@ crate::pal::elf_hidden_static! {
         arena_count: AtomicUsize::new(0),
         arenas: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
         arena_reserve_lock: AllocLock::new(),
-        purge_expire: crate::types::AtomicPurgeExpire::unscheduled(),
+        purge_expire: crate::allocator::scalar::AtomicPurgeExpire::unscheduled(),
         heaps: ptr::null_mut(),
         heaps_lock: AllocLock::new(),
         thread_total_count: AtomicUsize::new(1),
@@ -144,7 +146,7 @@ crate::pal::elf_hidden_static! {
         tprev: ptr::null_mut(),
         hnext: ptr::null_mut(),
         hprev: ptr::null_mut(),
-        page_full_retain: crate::types::PageFullRetain::NONE,
+        page_full_retain: crate::allocator::scalar::PageFullRetain::NONE,
         allow_page_reclaim: false,
         allow_page_abandon: true,
         #[cfg(feature = "guarded")]
@@ -170,7 +172,7 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap {
     tprev: ptr::null_mut(),
     hnext: ptr::null_mut(),
     hprev: ptr::null_mut(),
-    page_full_retain: crate::types::PageFullRetain::DEFAULT_MAIN,
+    page_full_retain: crate::allocator::scalar::PageFullRetain::DEFAULT_MAIN,
     allow_page_reclaim: true,
     allow_page_abandon: true,
     #[cfg(feature = "guarded")]
@@ -283,7 +285,8 @@ unsafe fn reinit_main_random_if_weak() {
     if MAIN_RANDOM_REINIT.is_done()
         || !is_main_thread_fast()
         || !unsafe {
-            crate::types::ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()).is_initialized()
+            crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr())
+                .is_initialized()
         }
     {
         return;
@@ -391,7 +394,7 @@ pub(crate) unsafe fn process_done() {
     unsafe {
         let destroy_on_exit = option_is_enabled(OptionId::DestroyOnExit);
         if destroy_on_exit {
-            crate::allocator::threadlocal::thread_locals_done();
+            crate::allocator::thread_local::thread_locals_done();
             crate::pal::thread_exit_hook_remove();
             subproc::unsafe_destroy_all();
         }
@@ -520,8 +523,9 @@ mod tests {
         assert_eq!(super::main_theap_tls_peek(), Some(marker));
 
         let child = std::thread::spawn(move || {
-            let marker =
-                crate::types::ThreadHeapPtr::new(marker_addr as *mut crate::types::ThreadHeap);
+            let marker = crate::allocator::thread_heap::ThreadHeapPtr::new(
+                marker_addr as *mut crate::allocator::thread_heap::ThreadHeap,
+            );
             let before = super::main_theap_tls_peek().map_or(0, |theap| theap.as_ptr() as usize);
             super::main_theap_tls_set(marker);
             let after = super::main_theap_tls_peek().map_or(0, |theap| theap.as_ptr() as usize);

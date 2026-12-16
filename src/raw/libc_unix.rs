@@ -19,8 +19,10 @@ mod c_fast_aliases {
     // operate directly on unencoded freelists and hardcoded struct offsets.
     // Fail at compile time if any configuration or layout assumption drifts.
     const _: () = {
+        use crate::allocator::config::{ENCODE_FREELIST, PADDING_ENABLED, STATS_ENABLED};
+        use crate::allocator::page::Page;
+        use crate::allocator::thread_heap::ThreadHeap;
         use crate::internal::DEBUG_MODE;
-        use crate::types::{ENCODE_FREELIST, PADDING_ENABLED, Page, STATS_ENABLED, ThreadHeap};
         assert!(!DEBUG_MODE, "rimalloc_c_malloc_fast requires !DEBUG_MODE");
         assert!(
             !ENCODE_FREELIST,
@@ -49,8 +51,9 @@ mod c_fast_aliases {
     // Values the assembly (here and in `_Znwm`) spells as literals.
     const _: () = {
         use crate::allocator::arena::ARENA_SLICE_SHIFT;
+        use crate::allocator::block::{Block, ThreadFreeWord};
+        use crate::allocator::config::{INTPTR_SIZE, PAGE_FLAG_MASK, SMALL_SIZE_MAX};
         use crate::allocator::page_map::{PAGE_MAP_SUB_SHIFT, SubmapSlot, TopSlot};
-        use crate::types::{Block, INTPTR_SIZE, PAGE_FLAG_MASK, SMALL_SIZE_MAX, ThreadFreeWord};
         use core::mem::size_of;
         // Page-map lookup in `free`: `shr 29`, `shr 16`, `and 0x1fff`, and
         // 8-byte top-level and submap entries.
@@ -73,7 +76,7 @@ mod c_fast_aliases {
     #[inline(never)]
     extern "C" fn calloc_overflow_slow() -> *mut c_void {
         crate::allocator::options::error_message(
-            crate::types::DiagnosticError::Overflow,
+            crate::allocator::scalar::DiagnosticError::Overflow,
             format_args!("calloc allocation request overflow\n"),
         );
         crate::pal::set_errno(crate::pal::ENOMEM);
@@ -82,28 +85,34 @@ mod c_fast_aliases {
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn page_retire_c(page: *mut crate::types::Page) {
+    unsafe extern "C" fn page_retire_c(page: *mut crate::allocator::page::Page) {
         unsafe { crate::allocator::page::retire_page(page) };
     }
 
     #[cold]
     #[inline(never)]
     unsafe extern "C" fn try_collect_remote_free_list_c(
-        page: *mut crate::types::Page,
-        mt_free: *mut crate::types::Block,
+        page: *mut crate::allocator::page::Page,
+        mt_free: *mut crate::allocator::block::Block,
     ) {
         unsafe { crate::allocator::free::try_collect_remote_free_list(page, mt_free) };
     }
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn free_generic_local_c(page: *mut crate::types::Page, p: *mut c_void) {
+    unsafe extern "C" fn free_generic_local_c(
+        page: *mut crate::allocator::page::Page,
+        p: *mut c_void,
+    ) {
         unsafe { crate::allocator::free::free_generic_local(page, p) };
     }
 
     #[cold]
     #[inline(never)]
-    unsafe extern "C" fn free_generic_remote_c(page: *mut crate::types::Page, p: *mut c_void) {
+    unsafe extern "C" fn free_generic_remote_c(
+        page: *mut crate::allocator::page::Page,
+        p: *mut c_void,
+    ) {
         unsafe { crate::allocator::free::free_generic_remote(page, p) };
     }
 
@@ -112,13 +121,13 @@ mod c_fast_aliases {
     /// call layer even though `errno` must be set after it here.
     #[inline(never)]
     unsafe extern "C" fn malloc_generic_c_slow(
-        theap: *mut crate::types::ThreadHeap,
+        theap: *mut crate::allocator::thread_heap::ThreadHeap,
         size: usize,
         zero: bool,
     ) -> *mut c_void {
         match unsafe {
             crate::allocator::page::malloc_generic_entry(
-                crate::types::ThreadHeapPtr::new(theap),
+                crate::allocator::thread_heap::ThreadHeapPtr::new(theap),
                 size,
                 zero,
             )
@@ -389,12 +398,12 @@ mod unix_alloc {
             let newp = crate::allocator::alloc::realloc_with_usable(
                 p,
                 newsize,
-                crate::types::Zeroed::No,
-                crate::types::ShrinkPolicy::MayShrink,
+                crate::allocator::layout::Zeroed::No,
+                crate::allocator::layout::ShrinkPolicy::MayShrink,
             )
             .map_or(
                 core::ptr::null_mut(),
-                crate::types::ReallocOutcome::as_c_void,
+                crate::allocator::layout::ReallocOutcome::as_c_void,
             );
             finish_alloc(newp)
         }

@@ -2,10 +2,10 @@
 
 #[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 use super::finish_aligned;
-use crate::allocator::aligned::alloc_aligned;
+use crate::allocator::alloc::aligned::alloc_aligned;
+use crate::allocator::ptr::ptr_is_aligned;
 use crate::internal::alloc_debug_assert;
 use crate::pal::{EINVAL, ENOMEM};
-use crate::types::ptr_is_aligned;
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
 #[cfg(any(test, rimalloc_export_libc_aliases))]

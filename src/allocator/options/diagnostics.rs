@@ -5,11 +5,11 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::allocator::init::{current_thread_id, is_main_thread, is_preloading};
+use crate::allocator::scalar::DiagnosticError;
 use crate::internal::DEBUG_MODE;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::stack_str::StackStr;
 use crate::pal::{self, ThreadSlot};
-use crate::types::DiagnosticError;
 
 use super::{OptionId, storage};
 

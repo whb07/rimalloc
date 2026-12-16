@@ -9,17 +9,19 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::allocator::arena::ARENA_SLICE_SIZE;
+use crate::allocator::config::{KIB, MAX_VA_BITS, MIB};
+use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::{is_preloading, subproc_stats};
+use crate::allocator::memid::{
+    CommittedBytes, InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes,
+};
 use crate::allocator::options::{
     OptionId, option_get, option_get_size, option_is_enabled, verbose_message, warning_message,
 };
+use crate::allocator::ptr::{OsMemPtr, ptr_align_up, ptr_is_aligned};
 use crate::internal::atomic::{ReentrantOnce, SyncCell};
 use crate::internal::{DEBUG_MODE, SECURE_MODE, TRACK_ENABLED, align_up, alloc_debug_assert};
 use crate::pal::{self, CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, PageAccess};
-use crate::types::{
-    CommittedBytes, InitiallyCommitted, InitiallyZero, KIB, MAX_VA_BITS, MIB, MemId, OsMemPtr,
-    Pinned, ReservedBytes, SubprocPtr, ptr_align_up, ptr_is_aligned,
-};
 
 use geometry::{OsAlignment, OsCommitChargeMode, OsFreeBackingRange, OsPageRange};
 
@@ -118,11 +120,11 @@ pub(crate) fn os_page_size() -> usize {
 }
 
 #[inline]
-pub(crate) fn os_page_size_typed() -> crate::types::OsPageSize {
+pub(crate) fn os_page_size_typed() -> crate::allocator::scalar::OsPageSize {
     let page_size = os_page_size();
     alloc_debug_assert!(page_size > 0);
     // SAFETY: primitive initialization and the assertion establish nonzero size.
-    unsafe { crate::types::OsPageSize::new_unchecked(page_size) }
+    unsafe { crate::allocator::scalar::OsPageSize::new_unchecked(page_size) }
 }
 
 #[inline]
@@ -202,8 +204,8 @@ pub(crate) fn os_init() {
 /// while its random state is advanced.
 #[inline(never)]
 unsafe fn os_aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>> {
+    use crate::allocator::config::GIB;
     use crate::allocator::init::default_theap;
-    use crate::types::GIB;
 
     const HINT_ALIGN: usize = 4usize << 20;
     const HINT_BASE: usize = 2usize << 40;
@@ -238,7 +240,8 @@ unsafe fn os_aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u
             }
             // SAFETY: the initialized default heap is current-thread owned and
             // remains live while its random state is advanced.
-            let local = unsafe { crate::types::ThreadHeapLocal::new_unchecked(theap) };
+            let local =
+                unsafe { crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(theap) };
             let r = unsafe { crate::allocator::thread_heap::theap_random_next(local) };
             init += (HINT_ALIGN * ((r >> 17) & 0xFFFFF)) % HINT_AREA;
         }
@@ -438,8 +441,8 @@ pub(crate) unsafe fn os_reuse(addr: *mut u8, size: usize) {
 /// configuration must be initialized. When the decommit branch is selected,
 /// all of `size` must be committed bytes charged to the caller.
 pub(crate) unsafe fn os_purge(p: *mut u8, size: usize) -> bool {
-    if crate::types::PurgeDelay::from_raw(option_get(OptionId::PurgeDelay))
-        == crate::types::PurgeDelay::Disabled
+    if crate::allocator::scalar::PurgeDelay::from_raw(option_get(OptionId::PurgeDelay))
+        == crate::allocator::scalar::PurgeDelay::Disabled
     {
         return false;
     }
@@ -578,7 +581,7 @@ pub(crate) unsafe fn os_free_with_commit(
     // SAFETY: the caller keeps the backing, configuration, primitive dispatch,
     // and accounting subprocess valid for this complete plan/dispatch epoch.
     unsafe {
-        let os_page_size = crate::types::OsPageSize::new_unchecked(cfg.page_size);
+        let os_page_size = crate::allocator::scalar::OsPageSize::new_unchecked(cfg.page_size);
         let range = OsFreeBackingRange::from_usable_with_mode(
             addr,
             size,
@@ -854,7 +857,8 @@ pub(crate) unsafe fn os_alloc_aligned(
     let size = good_alloc_size_for_page_size(size, cfg.page_size);
     alloc_debug_assert!(cfg.page_size > 0);
     // SAFETY: primitive initialization guarantees a non-zero page size.
-    let os_page_size = unsafe { crate::types::OsPageSize::new_unchecked(cfg.page_size) };
+    let os_page_size =
+        unsafe { crate::allocator::scalar::OsPageSize::new_unchecked(cfg.page_size) };
     let alignment = OsAlignment::normalized(alignment, os_page_size)?;
 
     let try_direct_alloc = alignment.get() <= cfg.alloc_granularity || alignment.get() <= size / 4;
@@ -920,7 +924,7 @@ pub(crate) unsafe fn os_zalloc(size: usize) -> Option<OsAllocation> {
     let memid = MemId::os(
         Some(base),
         ReservedBytes::new(backing_size),
-        crate::types::InitiallyCommitted(true),
+        crate::allocator::memid::InitiallyCommitted(true),
         InitiallyZero(true),
         pinned,
     );
@@ -1020,7 +1024,7 @@ pub(crate) fn os_numa_node_count() -> usize {
 /// Return the current process NUMA node in its scalar domain type. Allocator
 /// lifecycle guarantees primitive initialization before this API is used.
 #[inline(never)]
-pub(crate) fn os_current_numa_node() -> crate::types::NumaNode {
+pub(crate) fn os_current_numa_node() -> crate::allocator::scalar::NumaNode {
     let node = if NUMA_NODE_COUNT.load(Ordering::Relaxed) == 1 {
         0
     } else {
@@ -1036,5 +1040,5 @@ pub(crate) fn os_current_numa_node() -> crate::types::NumaNode {
             numa_node as u32
         }
     };
-    crate::types::NumaNode::Node(node)
+    crate::allocator::scalar::NumaNode::Node(node)
 }

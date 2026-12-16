@@ -28,13 +28,13 @@ use core::ptr::{self, NonNull};
 #[cfg(not(miri))]
 use core::sync::atomic::Ordering;
 
+use crate::allocator::config::MIB;
+use crate::allocator::thread_heap::ThreadHeap;
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
     self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
 };
-use crate::types::MIB;
-use crate::types::ThreadHeap;
 
 pub(crate) use lock::Lock;
 #[cfg(any(test, rimalloc_errno))]

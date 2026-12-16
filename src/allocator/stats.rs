@@ -1,10 +1,17 @@
 //! Process, heap, and thread-local allocator statistics.
 
+#[cfg(rimalloc_os_process)]
+use core::sync::atomic::{AtomicI64, Ordering};
+
+#[cfg(rimalloc_os_process)]
+use crate::allocator::heap::HeapPtr;
+#[cfg(rimalloc_os_process)]
+use crate::allocator::init::subproc_stats;
 use crate::allocator::init::{heap_theap_peek, visit_heaps};
 #[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
 use crate::internal::alloc_debug_assert;
 #[cfg(rimalloc_os_process)]
-use crate::types::HeapPtr;
+use crate::pal::{self, ProcessInfo};
 
 pub(crate) use crate::allocator::config::BIN_HUGE;
 
@@ -51,15 +58,11 @@ macro_rules! for_each_stat_field {
 
 mod counters;
 #[cfg(rimalloc_os_process)]
-mod process;
-#[cfg(rimalloc_os_process)]
 mod render;
 
 pub(crate) use counters::{AtomicStatCounter, AtomicStats, LocalStats};
 #[cfg(rimalloc_os_process)]
 pub(crate) use counters::{StatCount, StatCounter};
-#[cfg(rimalloc_os_process)]
-pub(crate) use process::stats_init;
 #[cfg(rimalloc_os_process)]
 use render::stats_print;
 
@@ -215,4 +218,62 @@ pub(crate) fn stats_summary() -> StatsSummary {
 pub(crate) fn print_subproc_stats() {
     let stats = subproc_stats_snapshot();
     stats_print(&stats);
+}
+
+#[cfg(rimalloc_os_process)]
+const CLOCK_UNINIT: i64 = i64::MIN;
+
+#[cfg(rimalloc_os_process)]
+static CLOCK_DIFF: AtomicI64 = AtomicI64::new(CLOCK_UNINIT);
+#[cfg(rimalloc_os_process)]
+static PROCESS_START: AtomicI64 = AtomicI64::new(CLOCK_UNINIT);
+
+#[cfg(rimalloc_os_process)]
+fn clock_start() -> i64 {
+    if CLOCK_DIFF.load(Ordering::Relaxed) == CLOCK_UNINIT {
+        let t0 = pal::clock_now();
+        let diff = pal::clock_now().saturating_sub(t0);
+        let _ =
+            CLOCK_DIFF.compare_exchange(CLOCK_UNINIT, diff, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    pal::clock_now()
+}
+
+#[cfg(rimalloc_os_process)]
+pub(crate) fn stats_init() {
+    if PROCESS_START.load(Ordering::Relaxed) == CLOCK_UNINIT {
+        let start = clock_start();
+        let _ = PROCESS_START.compare_exchange(
+            CLOCK_UNINIT,
+            start,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+#[cfg(rimalloc_os_process)]
+fn clock_end(start: i64) -> i64 {
+    if start == CLOCK_UNINIT {
+        return 0;
+    }
+    let diff = match CLOCK_DIFF.load(Ordering::Relaxed) {
+        CLOCK_UNINIT => 0,
+        d => d,
+    };
+    pal::clock_now().saturating_sub(start).saturating_sub(diff)
+}
+
+#[cfg(rimalloc_os_process)]
+pub(super) fn process_info() -> ProcessInfo {
+    let mut pinfo = ProcessInfo {
+        elapsed: clock_end(PROCESS_START.load(Ordering::Relaxed)),
+        ..Default::default()
+    };
+    let committed = &subproc_stats().committed;
+    pinfo.current_commit = committed.current().max(0) as usize;
+    pinfo.peak_commit = committed.peak().max(0) as usize;
+    pinfo.current_rss = pinfo.current_commit;
+    pinfo.peak_rss = pinfo.peak_commit;
+    pal::process_info(pinfo)
 }

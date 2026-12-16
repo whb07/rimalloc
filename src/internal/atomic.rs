@@ -354,3 +354,57 @@ pub(crate) extern "C" fn fork_reopen() {
     FORK_GATE.store(0, Ordering::Release);
     FORK_OWNER.store(0, Ordering::Release);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_try_lock_acquires_once_and_releases_on_drop() {
+        let lock = AtomicTryLock::new();
+        let guard = lock.try_lock().expect("first acquire succeeds");
+        assert!(lock.try_lock().is_none());
+
+        drop(guard);
+        assert!(lock.try_lock().is_some());
+    }
+
+    #[test]
+    fn reentrant_once_runs_once_and_permits_same_thread_reentrancy() {
+        let once = ReentrantOnce::new();
+        let mut runs = 0usize;
+        assert!(!once.is_done());
+
+        once.call_once(|| {
+            runs += 1;
+            // Same-thread reentrant call must return immediately without deadlocking.
+            once.call_once(|| {
+                runs += 100;
+            });
+        });
+
+        assert!(once.is_done());
+        assert_eq!(runs, 1);
+        once.call_once(|| {
+            runs += 10;
+        });
+        assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn alloc_lock_and_mutex_acquire_and_release_on_drop() {
+        let lock = AllocLock::new();
+        let guard = lock.lock();
+        assert!(lock.try_lock().is_none());
+        drop(guard);
+        let guard = lock.try_lock().expect("lock released on drop");
+        drop(guard);
+
+        let mutex = AllocMutex::new(41usize);
+        {
+            let mut value = mutex.lock();
+            *value += 1;
+        }
+        assert_eq!(*mutex.lock(), 42);
+    }
+}

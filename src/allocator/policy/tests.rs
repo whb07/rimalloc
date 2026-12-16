@@ -1,8 +1,9 @@
 use crate::allocator::page::{MEDIUM_MAX_OBJ_SIZE, SMALL_MAX_OBJ_SIZE};
-use crate::types::{BlockSize, PageCapacity, PageReclaimLimit, ReservedBlockCount, UsedBlockCount};
+use crate::allocator::scalar::{
+    BlockSize, PageCapacity, PageReclaimLimit, ReservedBlockCount, UsedBlockCount,
+};
 
-use super::CompatPolicy;
-use super::compat::MIN_EXTEND;
+use super::{CompatPolicy, MIN_EXTEND};
 
 const OPTION_VALUES: [i64; 13] = [
     i64::MIN,
@@ -152,11 +153,11 @@ fn option_interpretation_preserves_clamps_and_signed_sentinels() {
             }
         );
         assert_eq!(
-            crate::types::PageReclaimOnFree::from_raw(raw).is_enabled(),
+            crate::allocator::scalar::PageReclaimOnFree::from_raw(raw).is_enabled(),
             raw >= 0
         );
         assert_eq!(
-            crate::types::PageReclaimOnFree::from_raw(raw).is_cross_thread_allowed(),
+            crate::allocator::scalar::PageReclaimOnFree::from_raw(raw).is_cross_thread_allowed(),
             raw == 1
         );
         let actual = CompatPolicy::thread_heap_policy_from_raw(raw, raw, raw);
@@ -202,11 +203,11 @@ fn retirement_uses_small_and_medium_cycle_counts() {
 #[test]
 fn remote_collection_switches_at_the_compatibility_boundary() {
     assert_eq!(
-        CompatPolicy::remote_collect_mode(block_size(crate::types::SMALL_SIZE_MAX)),
+        CompatPolicy::remote_collect_mode(block_size(crate::allocator::config::SMALL_SIZE_MAX)),
         super::RemoteCollectMode::PartialKeepPublishedHead
     );
     assert_eq!(
-        CompatPolicy::remote_collect_mode(block_size(crate::types::SMALL_SIZE_MAX + 1)),
+        CompatPolicy::remote_collect_mode(block_size(crate::allocator::config::SMALL_SIZE_MAX + 1)),
         super::RemoteCollectMode::FullDetach
     );
 }

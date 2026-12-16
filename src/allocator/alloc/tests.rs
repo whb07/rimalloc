@@ -117,12 +117,20 @@ fn realloc_of_an_unallocatable_size_preserves_errno_and_keeps_the_block() {
         let p = malloc(32);
         assert!(!p.is_null());
         p.cast::<u8>().write_bytes(0x5a, 32);
-        for zero in [crate::types::Zeroed::No, crate::types::Zeroed::Yes] {
+        for zero in [
+            crate::allocator::layout::Zeroed::No,
+            crate::allocator::layout::Zeroed::Yes,
+        ] {
             crate::pal::set_errno(37);
             let expected = crate::pal::get_errno();
             assert!(
-                realloc_with_usable(p, usize::MAX, zero, crate::types::ShrinkPolicy::MayShrink)
-                    .is_none()
+                realloc_with_usable(
+                    p,
+                    usize::MAX,
+                    zero,
+                    crate::allocator::layout::ShrinkPolicy::MayShrink
+                )
+                .is_none()
             );
             assert_eq!(crate::pal::get_errno(), expected);
         }
@@ -139,7 +147,7 @@ fn realloc_of_an_unallocatable_size_preserves_errno_and_keeps_the_block() {
 fn calloc_layout_multiplies_zeroes_and_rejects_overflow() {
     let layout = calloc_layout_or_report(4, 32).expect("calloc layout");
     assert_eq!(layout.requested().get(), 128);
-    assert_eq!(layout.zeroed(), crate::types::Zeroed::Yes);
+    assert_eq!(layout.zeroed(), crate::allocator::layout::Zeroed::Yes);
 
     assert!(calloc_layout_or_report(usize::MAX, 2).is_none());
 }
@@ -166,7 +174,7 @@ fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
         16 * 1024 * 1024 + 1,
     ] {
         let good = crate::allocator::page::bins::rounded_alloc_size_typed(
-            crate::types::RequestedSize::new(req),
+            crate::allocator::scalar::RequestedSize::new(req),
         );
         assert!(good >= req.max(core::mem::size_of::<usize>()));
         assert!(good >= prev);
@@ -428,7 +436,7 @@ fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
     options.set(crate::allocator::options::OptionId::GuardedSampleRate, 1);
     let overalloc_failure = first_alloc_on_fresh_thread(
         |_| unsafe {
-            let p = crate::allocator::aligned::alloc_aligned(4100, 64);
+            let p = crate::allocator::alloc::aligned::alloc_aligned(4100, 64);
             if !p.is_null() && (p as usize).is_multiple_of(64) {
                 ptr::write_bytes(p.cast::<u8>(), 0x5a, 4100);
                 p
@@ -448,7 +456,7 @@ fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
     options.set(crate::allocator::options::OptionId::GuardedMin, 1);
     let sampled_failure = first_alloc_on_fresh_thread(
         |_| unsafe {
-            let p = crate::allocator::aligned::alloc_aligned(64, 32);
+            let p = crate::allocator::alloc::aligned::alloc_aligned(64, 32);
             if !p.is_null()
                 && (p as usize).is_multiple_of(32)
                 && crate::allocator::page_map::lookup_page(p)
@@ -553,7 +561,7 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
             // Deterministic zero-size coverage across every alignment, including
             // `alloc_aligned`, `zalloc_aligned`, and aligned realloc-to-zero.
             for &align in &alignments {
-                let p = crate::allocator::aligned::alloc_aligned(0, align);
+                let p = crate::allocator::alloc::aligned::alloc_aligned(0, align);
                 assert!(!p.is_null());
                 assert_eq!(p.addr() % align, 0);
                 assert!(crate::allocator::free::usable_size(p) >= 1);
@@ -561,7 +569,7 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
                 *p.cast::<u8>() = 0x5A;
                 crate::allocator::free::free(p);
 
-                let z = crate::allocator::aligned::zalloc_aligned(0, align);
+                let z = crate::allocator::alloc::aligned::zalloc_aligned(0, align);
                 assert!(!z.is_null());
                 assert_eq!(z.addr() % align, 0);
                 assert!(crate::allocator::free::usable_size(z) >= 1);
@@ -569,12 +577,12 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
                 *z.cast::<u8>() = 0xA5;
 
                 // Realloc to zero size (which writes `*block = 0` inside `finish_realloc_move`).
-                let r = crate::allocator::aligned::realloc_aligned_with_usable(
+                let r = crate::allocator::alloc::aligned::realloc_aligned_with_usable(
                     z,
                     0,
                     align,
-                    crate::types::Zeroed::No,
-                    crate::types::ShrinkPolicy::MayShrink,
+                    crate::allocator::layout::Zeroed::No,
+                    crate::allocator::layout::ShrinkPolicy::MayShrink,
                 )
                 .expect("guarded aligned realloc to zero must succeed");
                 let rp = r.as_c_void();
@@ -595,9 +603,9 @@ fn prop_guarded_zero_size_and_aligned_alloc_realloc_never_return_guard_page() {
                 };
                 let zero = rng.gen_bool(0.5);
                 let p = if zero {
-                    crate::allocator::aligned::zalloc_aligned(size, align)
+                    crate::allocator::alloc::aligned::zalloc_aligned(size, align)
                 } else {
-                    crate::allocator::aligned::alloc_aligned(size, align)
+                    crate::allocator::alloc::aligned::alloc_aligned(size, align)
                 };
                 assert!(!p.is_null());
                 assert_eq!(p.addr() % align, 0);
@@ -629,10 +637,14 @@ fn guarded_huge_zeroed_realloc_stays_within_page_map_registration() {
     let result = std::thread::spawn(|| unsafe {
         crate::allocator::init::thread_init();
         let theap = crate::allocator::init::default_theap().as_ptr();
-        (*theap).guarded =
-            crate::allocator::alloc::GuardedSampler::from_clamped(0, 64 * crate::types::MIB, 1, 1);
+        (*theap).guarded = crate::allocator::alloc::GuardedSampler::from_clamped(
+            0,
+            64 * crate::allocator::config::MIB,
+            1,
+            1,
+        );
 
-        let huge_size = 32 * crate::types::MIB;
+        let huge_size = 32 * crate::allocator::config::MIB;
 
         // 1. Plain zeroed realloc from small -> 32 MiB guarded huge block.
         let p = malloc(64);
@@ -642,8 +654,8 @@ fn guarded_huge_zeroed_realloc_stays_within_page_map_registration() {
         let outcome = realloc_with_usable(
             p,
             huge_size,
-            crate::types::Zeroed::Yes,
-            crate::types::ShrinkPolicy::KeepInPlace,
+            crate::allocator::layout::Zeroed::Yes,
+            crate::allocator::layout::ShrinkPolicy::KeepInPlace,
         )
         .expect("32 MiB guarded zeroed realloc must succeed");
         let grown = outcome.as_c_void();
@@ -656,18 +668,18 @@ fn guarded_huge_zeroed_realloc_stays_within_page_map_registration() {
         crate::allocator::free::free(grown);
 
         // 2. Overaligned (32 KiB) zeroed realloc -> 32 MiB guarded huge block.
-        let a = crate::allocator::aligned::alloc_aligned(64, 32 * 1024);
+        let a = crate::allocator::alloc::aligned::alloc_aligned(64, 32 * 1024);
         assert!(!a.is_null());
         let old_aligned_usable = crate::allocator::free::usable_size(a);
         assert!(old_aligned_usable >= 64);
         a.cast::<u8>().write_bytes(0xA5, 64);
 
-        let aligned_outcome = crate::allocator::aligned::realloc_aligned_with_usable(
+        let aligned_outcome = crate::allocator::alloc::aligned::realloc_aligned_with_usable(
             a,
             huge_size,
             32 * 1024,
-            crate::types::Zeroed::Yes,
-            crate::types::ShrinkPolicy::KeepInPlace,
+            crate::allocator::layout::Zeroed::Yes,
+            crate::allocator::layout::ShrinkPolicy::KeepInPlace,
         )
         .expect("32 MiB aligned guarded zeroed realloc must succeed");
         let aligned_grown = aligned_outcome.as_c_void();

@@ -71,7 +71,7 @@ pub unsafe extern "C" fn __rimalloc_macos_malloc_aligned(
     alignment: usize,
 ) -> *mut c_void {
     // The C shim validates the alignment and sets `errno` on a null result.
-    unsafe { crate::allocator::aligned::alloc_aligned(size, alignment) }
+    unsafe { crate::allocator::alloc::aligned::alloc_aligned(size, alignment) }
 }
 
 #[unsafe(no_mangle)]

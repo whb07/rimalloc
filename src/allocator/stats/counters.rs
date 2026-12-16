@@ -3,7 +3,7 @@
 use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use crate::types::STATS_ENABLED;
+use crate::allocator::config::STATS_ENABLED;
 
 use super::BIN_HUGE;
 

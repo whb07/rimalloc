@@ -1,10 +1,10 @@
 //! DT-3 allocation layout types.
 
 use crate::allocator::config::PADDING_SIZE;
+use crate::allocator::page::PagePtr;
 use crate::allocator::ptr::UserPtr;
 use crate::allocator::scalar::{Alignment, EffectiveSize, PaddedSize, RequestedSize, UsableSize};
 use crate::internal::alloc_debug_assert;
-use crate::types::PagePtr;
 
 /// A live allocation paired with its known usable capacity in bytes (`0` if
 /// deferred to page-map lookup, e.g. guarded blocks).

@@ -11,13 +11,13 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use super::sys;
+use crate::allocator::thread_heap::ThreadHeap;
 use crate::internal::{DEBUG_MODE, SECURE_MODE, alloc_debug_assert};
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
     self, CommitMode, CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess,
 };
-use crate::types::ThreadHeap;
 
 /// Saves and restores the calling thread's `errno` on drop.
 pub(crate) struct PreserveErrno(c_int);

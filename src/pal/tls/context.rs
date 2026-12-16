@@ -8,8 +8,8 @@ use core::cell::Cell;
 use core::ptr::{self, NonNull};
 
 use super::platform;
+use crate::allocator::page::ThreadId;
 use crate::pal::contract::{self, ThreadSlot};
-use crate::types::ThreadId;
 
 /// Words in a context: the five slots, the armed exit heap, and two spare.
 const WORDS: usize = 8;

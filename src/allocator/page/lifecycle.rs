@@ -1,15 +1,16 @@
+use crate::allocator::block::block_next;
+use crate::allocator::block::{DetachedRemoteList, LocalFreeList, PublishedRemoteHead};
 use crate::allocator::options::error_message;
-use crate::internal::alloc_debug_assert;
-use crate::types::freelist_wrappers::block_next;
-use crate::types::{
-    BatchValidationError, DetachedRemoteList, DiagnosticError, LocalFreeList, LocalPage,
-    OwnedAbandonedPage, PageFreeListOwner, PagePtr, PublishedRemoteHead,
+use crate::allocator::page::{
+    BatchValidationError, LocalPage, OwnedAbandonedPage, PageFreeListOwner, PagePtr,
 };
+use crate::allocator::scalar::DiagnosticError;
+use crate::internal::alloc_debug_assert;
 
 #[cfg(test)]
-use crate::types::Block;
+use crate::allocator::block::Block;
 #[cfg(test)]
-use crate::types::BlockPtr;
+use crate::allocator::block::BlockPtr;
 #[cfg(test)]
 use core::ptr;
 
@@ -40,7 +41,7 @@ fn report_local_list_corruption(error: BatchValidationError) -> BatchValidationE
 /// # Safety
 /// `detached` must be a uniquely detached chain for `page`.
 #[inline]
-pub(crate) unsafe fn collect_remote_for_page<O: crate::types::PageFreeListOwner>(
+pub(crate) unsafe fn collect_remote_for_page<O: crate::allocator::page::PageFreeListOwner>(
     page: &O,
     detached: DetachedRemoteList,
     local: LocalFreeList,
@@ -56,7 +57,10 @@ pub(crate) unsafe fn collect_remote_for_page<O: crate::types::PageFreeListOwner>
 }
 
 #[inline]
-unsafe fn collect_page_free_lists<O: crate::types::PageFreeListOwner>(owner: &O, force: bool) {
+unsafe fn collect_page_free_lists<O: crate::allocator::page::PageFreeListOwner>(
+    owner: &O,
+    force: bool,
+) {
     let page_ptr = owner.page();
     let remote = unsafe { page_ptr.thread_free_cell().detach_head() };
     if !remote.is_empty() {
@@ -72,7 +76,7 @@ unsafe fn collect_page_free_lists<O: crate::types::PageFreeListOwner>(owner: &O,
             #[cfg(feature = "bench-diagnostics")]
             crate::allocator::bench_diagnostics::page_free_collect_moved_to_free(false);
         } else if force {
-            match unsafe { crate::types::detach_local_free_batch(owner) } {
+            match unsafe { crate::allocator::page::detach_local_free_batch(owner) } {
                 Ok(Some(batch)) => {
                     let new_available = unsafe { batch.prepend_to_available(owner, available) };
                     // SAFETY: the splice result is now the owner's unique

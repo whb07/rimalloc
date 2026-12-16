@@ -1,0 +1,47 @@
+use static_assertions::assert_not_impl_any;
+
+use crate::allocator::block::atomic::{DetachedRemoteList, PublishedRemoteHead};
+use crate::allocator::block::{AvailableFreeList, LocalFreeList};
+use crate::allocator::free::validation::{
+    BlockForFree, FreeBlock, GuardedBlock, PointerLocation, PointerLookup, PoppedBlock,
+    ValidatedFree,
+};
+use crate::allocator::page::batch::{LocalFreeBatch, RemoteFreeBatch};
+use crate::allocator::page::queues::{NormalQueue, QueuedPage};
+use crate::allocator::page::states::{
+    AbandonedMappedPageType, AbandonedPageType, Active, ActivePage, AllFreePage, AvailablePage,
+    DestroyedPage, ForeignPage, FreeRouteSnapshot, FullPage, LocalPage, OwnedAbandonedPage,
+    PageAbandonOutcome, PageForAbandon, PageHandle, RetiredPage, Uninit,
+};
+
+assert_not_impl_any!(GuardedBlock: Copy, Clone);
+assert_not_impl_any!(PointerLocation: Copy, Clone);
+assert_not_impl_any!(BlockForFree: Copy, Clone);
+assert_not_impl_any!(ValidatedFree: Copy, Clone);
+assert_not_impl_any!(PointerLookup: Copy, Clone);
+
+assert_not_impl_any!(PoppedBlock: Copy, Clone);
+assert_not_impl_any!(FreeBlock: Copy, Clone);
+assert_not_impl_any!(AvailableFreeList: Copy, Clone);
+assert_not_impl_any!(LocalFreeList: Copy, Clone);
+assert_not_impl_any!(PublishedRemoteHead: Copy, Clone);
+assert_not_impl_any!(DetachedRemoteList: Copy, Clone);
+assert_not_impl_any!(RemoteFreeBatch: Copy, Clone);
+assert_not_impl_any!(LocalFreeBatch: Copy, Clone);
+
+assert_not_impl_any!(PageHandle<Uninit>: Copy, Clone);
+assert_not_impl_any!(ActivePage: Copy, Clone);
+assert_not_impl_any!(FullPage: Copy, Clone);
+assert_not_impl_any!(RetiredPage: Copy, Clone);
+assert_not_impl_any!(AvailablePage: Copy, Clone);
+assert_not_impl_any!(LocalPage: Copy, Clone);
+assert_not_impl_any!(ForeignPage: Copy, Clone);
+assert_not_impl_any!(AbandonedPageType: Copy, Clone);
+assert_not_impl_any!(AbandonedMappedPageType: Copy, Clone);
+assert_not_impl_any!(OwnedAbandonedPage: Copy, Clone);
+assert_not_impl_any!(DestroyedPage: Copy, Clone);
+assert_not_impl_any!(AllFreePage<Active>: Copy, Clone);
+assert_not_impl_any!(PageForAbandon: Copy, Clone);
+assert_not_impl_any!(PageAbandonOutcome: Copy, Clone);
+assert_not_impl_any!(FreeRouteSnapshot: Copy, Clone);
+assert_not_impl_any!(QueuedPage<NormalQueue>: Copy, Clone);

@@ -48,27 +48,26 @@ if (($# > 0)); then
   filters=("$@")
 else
   filters=(
+    allocator::arena::model::tests::
+    allocator::block::atomic::tests::
+    allocator::block::padding::tests::
+    allocator::block::tests::
+    allocator::free::validation::tests::
     allocator::init::tls::tests::
-    allocator::layout::
-    allocator::memid::
+    allocator::layout::tests::
+    allocator::layout_tests::
+    allocator::memid::tests::
     allocator::os::tests::prop_good_alloc_size_is_always_multiple_of_page_size
+    allocator::page::model::tests::
+    allocator::page::queues::tests::
+    allocator::page::states::tests::
     allocator::page_map::tests::
-    allocator::scalar::
+    allocator::scalar::tests::
+    internal::atomic::tests::
     internal::bitmap::tests::
     internal::intrusive::tests::
     internal::stack_str::tests::
     pal::tests::
-    types::arena::
-    types::atomic::
-    types::freelist::
-    types::freelist_wrappers::
-    types::layout_tests::
-    types::padding::
-    types::page::
-    types::page_queues::
-    types::page_states::
-    types::ptr::
-    types::validation::
   )
 fi
 

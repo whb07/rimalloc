@@ -15,8 +15,8 @@ mod lazy_key;
 
 use lazy_key::LazyKey;
 
+use crate::allocator::page::ThreadId;
 use crate::pal::contract::{self, ThreadSlot};
-use crate::types::ThreadId;
 
 const TSD_SLOT_PTHREAD_SELF: usize = 0;
 const TSD_SLOT_THEAP_DEFAULT: usize = 108;

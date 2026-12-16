@@ -4,12 +4,12 @@
 use core::mem::size_of;
 use core::ptr;
 
+use crate::allocator::block::Block;
+use crate::allocator::config::{PAGE_MIN_COMMIT_SIZE, STATS_ENABLED};
 use crate::allocator::os::{os_commit, os_page_size_typed};
+use crate::allocator::page::{PageBlockLayout, PageBlockRange, PagePtr};
 use crate::allocator::thread_heap::theap_random_next;
 use crate::internal::{SECURE_MODE, align_up, alloc_debug_assert};
-use crate::types::{
-    Block, PAGE_MIN_COMMIT_SIZE, PageBlockLayout, PageBlockRange, PagePtr, STATS_ENABLED,
-};
 
 use super::{MAX_SLICE_SHIFT, MIN_SLICES};
 
@@ -23,8 +23,8 @@ use super::{MAX_SLICE_SHIFT, MIN_SLICES};
 /// exceeding reserved blocks. Existing local/free heads and link words must remain stable except
 /// for this publication epoch, and tracking state must permit the balanced link accesses.
 unsafe fn extend_free_list_secure(
-    theap: crate::types::ThreadHeapLocal,
-    page: crate::types::PagePtr,
+    theap: crate::allocator::thread_heap::ThreadHeapLocal,
+    page: crate::allocator::page::PagePtr,
     block_range: PageBlockRange,
 ) {
     let bsize = block_range.block_size().get();
@@ -92,14 +92,14 @@ unsafe fn extend_free_list_secure(
         // `blocks[next]` is the next same-page partition head. Exclusive list mutation, stable page
         // keys, and tracking access permit this one encoded-link publication.
         unsafe {
-            crate::types::BlockPtr::new_unchecked(block)
-                .set_next(page, crate::types::BlockPtr::new(blocks[next]));
+            crate::allocator::block::BlockPtr::new_unchecked(block)
+                .set_next(page, crate::allocator::block::BlockPtr::new(blocks[next]));
         }
         current = next;
     }
     // SAFETY: the selected terminal partition retains a nonnull in-range block after the loop.
     // Materialize it before the intentionally late read of the prior page head.
-    let tail = unsafe { crate::types::BlockPtr::new_unchecked(blocks[current]) };
+    let tail = unsafe { crate::allocator::block::BlockPtr::new_unchecked(blocks[current]) };
     // SAFETY: the caller keeps the initialized prior available-list head stable until the new
     // terminal link is installed; this remains the algorithm's late `page.free` read.
     let prior_head = unsafe { page.free().head() };
@@ -109,8 +109,8 @@ unsafe fn extend_free_list_secure(
     // SAFETY: `free_start` was selected from the first nonempty partition and is nonnull, aligned,
     // and linked through `tail`; publish the new page head only after every link is initialized.
     unsafe {
-        page.set_free(crate::types::AvailableFreeList::from_head(
-            crate::types::BlockPtr::new_unchecked(free_start),
+        page.set_free(crate::allocator::block::AvailableFreeList::from_head(
+            crate::allocator::block::BlockPtr::new_unchecked(free_start),
         ));
     }
 }
@@ -123,7 +123,10 @@ unsafe fn extend_free_list_secure(
 /// aligned block headers in writable committed backing and extending current capacity without
 /// exceeding reserved blocks. Existing local/free heads and link words must remain stable except
 /// for this publication epoch, and tracking state must permit the balanced link accesses.
-unsafe fn extend_free_list_linear(page: crate::types::PagePtr, block_range: PageBlockRange) {
+unsafe fn extend_free_list_linear(
+    page: crate::allocator::page::PagePtr,
+    block_range: PageBlockRange,
+) {
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::free_list_extend(block_range.block_count());
     if !SECURE_MODE {
@@ -154,7 +157,7 @@ unsafe fn extend_free_list_linear(page: crate::types::PagePtr, block_range: Page
     // SAFETY: `start` is nonnull and now heads the completely initialized sequential chain; the
     // caller exclusively owns the live page's available-head publication.
     unsafe {
-        page.set_free(crate::types::AvailableFreeList::from_head(start));
+        page.set_free(crate::allocator::block::AvailableFreeList::from_head(start));
     }
 }
 
@@ -171,7 +174,7 @@ unsafe fn extend_free_list_linear(page: crate::types::PagePtr, block_range: Page
 /// the complete reserved [`PageBlockLayout::area`].
 #[inline(never)]
 pub(super) unsafe fn page_extend_free(
-    theap: crate::types::ThreadHeapLocal,
+    theap: crate::allocator::thread_heap::ThreadHeapLocal,
     page_ptr: PagePtr,
 ) -> bool {
     let theap_local = theap;
@@ -288,7 +291,7 @@ pub(super) unsafe fn page_extend_free(
             (*theap)
                 .stats
                 .page_committed
-                .increase(crate::types::CommittedBytes::new(extend * bsize).get());
+                .increase(crate::allocator::memid::CommittedBytes::new(extend * bsize).get());
         }
     }
 

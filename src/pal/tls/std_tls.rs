@@ -5,8 +5,8 @@ use core::cell::Cell;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::allocator::page::ThreadId;
 use crate::pal::contract::{self, ThreadSlot};
-use crate::types::ThreadId;
 
 std::thread_local! {
     static SLOTS: [Cell<*mut u8>; ThreadSlot::COUNT] =

@@ -8,16 +8,15 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 
-use crate::allocator::aligned;
-use crate::allocator::alloc;
+use crate::allocator::alloc::{self, aligned};
 use crate::allocator::arena;
 use crate::allocator::free;
 use crate::allocator::heap;
+use crate::allocator::heap::HeapPtr;
 use crate::allocator::init;
 use crate::allocator::options;
 use crate::allocator::stats;
 use crate::allocator::thread_heap;
-use crate::types::HeapPtr;
 
 /// Error returned when an allocation or reservation fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -46,7 +45,10 @@ unsafe fn dealloc_raw(ptr: *mut u8, layout: Layout) {
 }
 
 #[inline]
-unsafe fn finish_slice(block: crate::types::AllocatedBlock, min_size: usize) -> NonNull<[u8]> {
+unsafe fn finish_slice(
+    block: crate::allocator::layout::AllocatedBlock,
+    min_size: usize,
+) -> NonNull<[u8]> {
     // SAFETY: `block.ptr` is a live allocation just returned by this allocator.
     let len = unsafe { free::resolve_usable(block) }.max(min_size);
     NonNull::slice_from_raw_parts(block.ptr, len)
@@ -96,7 +98,7 @@ fn allocate_in(
     // SAFETY: `layout.size() > 0`, `layout.align()` is a power of two, and any
     // `Some(h)` is a live heap owned by the calling thread.
     let block = unsafe {
-        alloc_routed::<Option<crate::types::AllocatedBlock>>(
+        alloc_routed::<Option<crate::allocator::layout::AllocatedBlock>>(
             heap_ptr,
             layout.size(),
             layout.align(),
@@ -130,10 +132,10 @@ pub(crate) unsafe fn realloc_in(
     ptr: *mut u8,
     new_size: usize,
     new_align: usize,
-    zeroed: crate::types::Zeroed,
-    shrink: crate::types::ShrinkPolicy,
+    zeroed: crate::allocator::layout::Zeroed,
+    shrink: crate::allocator::layout::ShrinkPolicy,
     ptr_aligned: bool,
-) -> Option<crate::types::ReallocOutcome> {
+) -> Option<crate::allocator::layout::ReallocOutcome> {
     debug_assert!(!ptr_aligned || is_aligned_pow2(ptr, new_align));
     let natural = ptr_aligned && aligned::malloc_satisfies_alignment(new_size, new_align);
     // SAFETY: forwarded from the caller's contract.
@@ -197,15 +199,18 @@ unsafe fn resize_in(
     }
     if old_layout == new_layout {
         return Ok(unsafe {
-            finish_slice(crate::types::AllocatedBlock::new(ptr, 0), new_layout.size())
+            finish_slice(
+                crate::allocator::layout::AllocatedBlock::new(ptr, 0),
+                new_layout.size(),
+            )
         });
     }
     if new_layout.align() <= old_layout.align() || is_aligned_pow2(ptr.as_ptr(), new_layout.align())
     {
         let shrink = if new_layout.size() >= old_layout.size() {
-            crate::types::ShrinkPolicy::KeepInPlace
+            crate::allocator::layout::ShrinkPolicy::KeepInPlace
         } else {
-            crate::types::ShrinkPolicy::MayShrink
+            crate::allocator::layout::ShrinkPolicy::MayShrink
         };
         // SAFETY: caller proves `ptr` is live in `heap_ptr` with `old_layout`,
         // and the branch condition proves `ptr` is aligned to `new_layout.align()`.
@@ -215,7 +220,7 @@ unsafe fn resize_in(
                 ptr.as_ptr(),
                 new_layout.size(),
                 new_layout.align(),
-                crate::types::Zeroed::No,
+                crate::allocator::layout::Zeroed::No,
                 shrink,
                 true,
             )
@@ -248,8 +253,8 @@ unsafe fn grow_zeroed_in(
                 ptr.as_ptr(),
                 new_layout.size(),
                 new_layout.align(),
-                crate::types::Zeroed::Yes,
-                crate::types::ShrinkPolicy::KeepInPlace,
+                crate::allocator::layout::Zeroed::Yes,
+                crate::allocator::layout::ShrinkPolicy::KeepInPlace,
                 true,
             )
         }
@@ -260,8 +265,8 @@ unsafe fn grow_zeroed_in(
         // Stayed in place: zero newly exposed bytes up to usable capacity.
         // Moved to a newly zeroed block: only clear copied old slack beyond `old_layout.size()`.
         let zero_end = match outcome {
-            crate::types::ReallocOutcome::InPlace { .. } => new_len,
-            crate::types::ReallocOutcome::Moved { old_usable, .. } => {
+            crate::allocator::layout::ReallocOutcome::InPlace { .. } => new_len,
+            crate::allocator::layout::ReallocOutcome::Moved { old_usable, .. } => {
                 old_usable.min(new_layout.size()).min(new_len)
             }
         };
@@ -507,9 +512,9 @@ unsafe impl GlobalAlloc for Rimalloc {
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let shrink = if new_size >= layout.size() {
-            crate::types::ShrinkPolicy::KeepInPlace
+            crate::allocator::layout::ShrinkPolicy::KeepInPlace
         } else {
-            crate::types::ShrinkPolicy::MayShrink
+            crate::allocator::layout::ShrinkPolicy::MayShrink
         };
         // SAFETY: `GlobalAlloc::realloc` guarantees `ptr` is live with `layout`
         // and `new_size > 0`.
@@ -519,12 +524,15 @@ unsafe impl GlobalAlloc for Rimalloc {
                 ptr,
                 new_size,
                 layout.align(),
-                crate::types::Zeroed::No,
+                crate::allocator::layout::Zeroed::No,
                 shrink,
                 true,
             )
         }
-        .map_or(ptr::null_mut(), crate::types::ReallocOutcome::as_ptr)
+        .map_or(
+            ptr::null_mut(),
+            crate::allocator::layout::ReallocOutcome::as_ptr,
+        )
     }
 }
 

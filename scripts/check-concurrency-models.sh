@@ -3,7 +3,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd_repo_root
 
-model_filter="types::atomic::concurrency_models"
+model_filter="allocator::block::concurrency_models"
 if [[ "${MIMALLOC_TEST_CONCURRENCY_MODEL_ZERO_MATCH:-0}" == "1" ]]; then
   model_filter="does::not::exist"
 fi

@@ -18,7 +18,7 @@ mod cxx_shim_bridge {
         size: usize,
         alignment: usize,
     ) -> *mut c_void {
-        unsafe { crate::allocator::aligned::alloc_aligned(size, alignment) }
+        unsafe { crate::allocator::alloc::aligned::alloc_aligned(size, alignment) }
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]

@@ -9,16 +9,15 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ALLOWED_SAFE_BACKENDS = {
-    "allocator::aligned",
     "allocator::alloc",
     "allocator::arena",
     "allocator::free",
     "allocator::heap",
     "allocator::init",
+    "allocator::layout",
     "allocator::options",
     "allocator::stats",
     "allocator::thread_heap",
-    "types",
 }
 
 BACKEND_MODULES = {

@@ -1,7 +1,9 @@
 use super::bins::direct_bin_from_size;
 use super::*;
+use crate::allocator::config::{INTPTR_SIZE, SMALL_SIZE_MAX};
+use crate::allocator::page::Page;
 use crate::allocator::stats::BIN_HUGE;
-use crate::types::{INTPTR_SIZE, Page, SMALL_SIZE_MAX, ThreadHeap};
+use crate::allocator::thread_heap::ThreadHeap;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 
@@ -26,14 +28,16 @@ fn generic_allocations_keep_c_maintenance_cadence() {
             let zero = i % 11 == 0;
             let p = if i % 5 == 0 {
                 let padded = if size == 0 {
-                    crate::types::RequestedSize::new(crate::types::RequestedSize::MIN_ZERO_SIZE)
-                        .padded_unchecked()
+                    crate::allocator::scalar::RequestedSize::new(
+                        crate::allocator::scalar::RequestedSize::MIN_ZERO_SIZE,
+                    )
+                    .padded_unchecked()
                 } else {
-                    crate::types::PaddedSize::new_unchecked(size)
+                    crate::allocator::scalar::PaddedSize::new_unchecked(size)
                 };
-                let layout = crate::types::LayoutRequest::from_padded_unchecked(
+                let layout = crate::allocator::layout::LayoutRequest::from_padded_unchecked(
                     padded,
-                    crate::types::Zeroed::from_bool(zero),
+                    crate::allocator::layout::Zeroed::from_bool(zero),
                 );
                 malloc_generic_request(theap, layout, None)
             } else {
@@ -170,24 +174,24 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
     unsafe {
         let theap_raw = theap.as_mut_ptr();
         (*theap_raw).pages = crate::allocator::init::page_queues_empty();
-        let owner = crate::types::ThreadHeapLocal::new_unchecked(
-            crate::types::ThreadHeapPtr::new_unchecked(theap_raw),
+        let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
+            crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap_raw),
         );
 
-        let block_size = crate::types::BlockSize::new_unchecked(64);
+        let block_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
         let normal_queue = owner.ptr().page_queue(bin_from_block_size(block_size));
         assert!(page_queue_is_valid(owner, normal_queue));
 
-        let thread_id = crate::types::ThreadId::new(0x1000)
+        let thread_id = crate::allocator::page::ThreadId::new(0x1000)
             .expect("fixture thread id must not overlap page flag bits");
         let normal_raw = normal_page.as_mut_ptr();
         (*normal_raw).theap = theap_raw;
         (*normal_raw).block_size = block_size.get();
         let normal = PagePtr::new_unchecked(normal_raw);
         normal.thread_id_cell().store_raw(
-            crate::types::PageThreadId::from_parts(
-                crate::types::PageOwnerId::Thread(thread_id),
-                crate::types::PageFlags::new(0).expect("zero page flags"),
+            crate::allocator::page::PageThreadId::from_parts(
+                crate::allocator::page::PageOwnerId::Thread(thread_id),
+                crate::allocator::page::PageFlags::new(0).expect("zero page flags"),
             )
             .raw(),
         );
@@ -202,17 +206,18 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         assert_eq!(page_queue_of(normal), normal_queue);
 
         let huge_queue = owner.ptr().page_queue(Bin::new_unchecked(BIN_HUGE as u16));
-        let huge_block_size =
-            crate::types::BlockSize::new_unchecked(LARGE_MAX_OBJ_SIZE + size_of::<usize>());
+        let huge_block_size = crate::allocator::scalar::BlockSize::new_unchecked(
+            LARGE_MAX_OBJ_SIZE + size_of::<usize>(),
+        );
         let huge_raw = huge_page.as_mut_ptr();
         (*huge_raw).theap = theap_raw;
         (*huge_raw).reserved = 1;
         (*huge_raw).block_size = huge_block_size.get();
         let huge = PagePtr::new_unchecked(huge_raw);
         huge.thread_id_cell().store_raw(
-            crate::types::PageThreadId::from_parts(
-                crate::types::PageOwnerId::Thread(thread_id),
-                crate::types::PageFlags::new(0).expect("zero page flags"),
+            crate::allocator::page::PageThreadId::from_parts(
+                crate::allocator::page::PageOwnerId::Thread(thread_id),
+                crate::allocator::page::PageFlags::new(0).expect("zero page flags"),
             )
             .raw(),
         );
@@ -233,9 +238,9 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         (*full_raw).block_size = huge_block_size.get();
         let full = PagePtr::new_unchecked(full_raw);
         full.thread_id_cell().store_raw(
-            crate::types::PageThreadId::from_parts(
-                crate::types::PageOwnerId::Thread(thread_id),
-                crate::types::PageFlags::IN_FULL_QUEUE,
+            crate::allocator::page::PageThreadId::from_parts(
+                crate::allocator::page::PageOwnerId::Thread(thread_id),
+                crate::allocator::page::PageFlags::IN_FULL_QUEUE,
             )
             .raw(),
         );
@@ -257,14 +262,14 @@ fn const_bin_sizes_and_direct_cache_ranges_partition_small_bins() {
         assert_eq!(
             Some(bins::bin_block_size(bin)),
             unsafe { (*crate::allocator::init::THEAP_EMPTY.as_ptr()).pages[bin].block_size() }
-                .map(crate::types::BlockSize::get)
+                .map(crate::allocator::scalar::BlockSize::get)
         );
     }
     assert!(unsafe { (*crate::allocator::init::THEAP_EMPTY.as_ptr()).pages[BIN_HUGE].is_huge() });
     assert!(unsafe { (*crate::allocator::init::THEAP_EMPTY.as_ptr()).pages[BIN_FULL].is_full() });
 
     let max_direct = SMALL_SIZE_MAX / core::mem::size_of::<usize>();
-    let mut covered = [false; crate::types::PAGES_DIRECT];
+    let mut covered = [false; crate::allocator::config::PAGES_DIRECT];
     for bin in 1..BIN_HUGE {
         let block_size = bins::bin_block_size(bin);
         if block_size > SMALL_SIZE_MAX {

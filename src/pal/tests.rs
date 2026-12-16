@@ -16,7 +16,7 @@ mod sys_windows;
 use core::ptr;
 
 use super::{ThreadSlot, thread_id, tls_get, tls_set};
-use crate::types::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
+use crate::allocator::config::{PAGE_FLAG_MASK, THREADID_ABANDONED_MAPPED};
 
 fn slots() -> [*mut u8; ThreadSlot::COUNT] {
     [
@@ -92,7 +92,7 @@ fn slots_start_at_their_initial_values_on_a_new_thread() {
     }
 
     let theap_empty = crate::allocator::init::empty_theap().as_ptr() as usize;
-    let locals_empty = ptr::from_ref(&crate::allocator::threadlocal::THREAD_LOCALS_EMPTY) as usize;
+    let locals_empty = ptr::from_ref(&crate::allocator::thread_local::THREAD_LOCALS_EMPTY) as usize;
     let expected = if super::TLS_INIT_AS_NULL {
         [0; ThreadSlot::COUNT]
     } else {

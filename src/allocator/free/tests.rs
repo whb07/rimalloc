@@ -1,10 +1,13 @@
 use super::*;
-use crate::allocator::init::current_thread_id;
-use crate::types::{
-    AvailableFreeList, Block, BlockPtr, FreePathKind, FreeRouteSnapshot, LocalFreeList, Page,
-    PageFlags, PageOwnerId, PagePtr, PageThreadId, PointerLocation, PointerLookup, ThreadFreeOwner,
-    ThreadFreeWord, ThreadId, UserPtr,
+use crate::allocator::block::{
+    AvailableFreeList, Block, BlockPtr, LocalFreeList, ThreadFreeOwner, ThreadFreeWord,
 };
+use crate::allocator::free::{PointerLocation, PointerLookup};
+use crate::allocator::init::current_thread_id;
+use crate::allocator::page::{
+    FreePathKind, FreeRouteSnapshot, Page, PageFlags, PageOwnerId, PagePtr, PageThreadId, ThreadId,
+};
+use crate::allocator::ptr::UserPtr;
 use core::{mem::MaybeUninit, ptr};
 
 struct FreeFixture {
@@ -26,9 +29,11 @@ impl FreeFixture {
         unsafe {
             let page = fixture.page.as_mut_ptr();
             let page_ptr = PagePtr::new_unchecked(page);
-            ptr::addr_of_mut!((*page).xthread_id).write(crate::types::AtomicPageThreadId::new(
-                PageThreadId::from_parts(owner, flags).raw(),
-            ));
+            ptr::addr_of_mut!((*page).xthread_id).write(
+                crate::allocator::page::AtomicPageThreadId::new(
+                    PageThreadId::from_parts(owner, flags).raw(),
+                ),
+            );
             page_ptr.set_free(AvailableFreeList::from_raw(ptr::null_mut()));
             ptr::addr_of_mut!((*page).used).write(2);
             ptr::addr_of_mut!((*page).capacity).write(2);
@@ -36,13 +41,16 @@ impl FreeFixture {
             ptr::addr_of_mut!((*page).retire_expire).write(1);
             ptr::addr_of_mut!((*page).free_is_zero).write(false);
             page_ptr.set_local_free(LocalFreeList::empty());
-            ptr::addr_of_mut!((*page).xthread_free).write(crate::types::AtomicThreadFree::new(
-                ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned),
-            ));
+            ptr::addr_of_mut!((*page).xthread_free).write(
+                crate::allocator::block::AtomicThreadFree::new(ThreadFreeWord::from_parts(
+                    None,
+                    ThreadFreeOwner::Owned,
+                )),
+            );
             ptr::addr_of_mut!((*page).block_size).write(2 * core::mem::size_of::<Block>());
             ptr::addr_of_mut!((*page).start)
                 .write(ptr::addr_of_mut!(fixture.blocks[0]).cast::<u8>());
-            page_ptr.set_keys(crate::types::PageKeys::from_raw([0, 0]));
+            page_ptr.set_keys(crate::allocator::block::PageKeys::from_raw([0, 0]));
         }
         fixture
     }
@@ -130,7 +138,7 @@ fn free_validation_covers_interior_pointer_lookup() {
 fn free_validation_covers_guarded_pointer_lookup() {
     let mut fixture = FreeFixture::new(current_thread_owner(), PageFlags::HAS_INTERIOR_POINTERS);
     unsafe {
-        crate::types::BlockTag::write_guarded_to(fixture.block(0));
+        crate::allocator::block::BlockTag::write_guarded_to(fixture.block(0));
         let page = fixture.page();
         let user =
             UserPtr::new_unchecked(fixture.user(0).as_ptr().add(core::mem::size_of::<Block>()));
@@ -153,7 +161,9 @@ fn free_validation_covers_guarded_pointer_lookup() {
             }
             _ => panic!("guarded pointer lookup was not valid"),
         }
-        assert!(crate::types::BlockTag::is_guarded(fixture.block(0)));
+        assert!(crate::allocator::block::BlockTag::is_guarded(
+            fixture.block(0)
+        ));
     }
 }
 
@@ -246,7 +256,7 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
 
 #[test]
 fn free_routes_flagged_pages_through_generic_free() {
-    use crate::allocator::aligned::alloc_aligned;
+    use crate::allocator::alloc::aligned::alloc_aligned;
     use crate::allocator::alloc::malloc;
     unsafe {
         // Interior pointers: an over-aligned small allocation lands inside its block.
@@ -362,7 +372,7 @@ fn prop_macos_classify_allocation_rejects_interior_and_foreign_ptrs() {
 #[test]
 #[cfg(not(miri))]
 fn validate_pointer_accepts_odd_offset_aligned_allocation() {
-    use crate::allocator::aligned::alloc_aligned_at;
+    use crate::allocator::alloc::aligned::alloc_aligned_at;
 
     unsafe {
         let p = alloc_aligned_at(64, 64, 3);
@@ -371,7 +381,10 @@ fn validate_pointer_accepts_odd_offset_aligned_allocation() {
         assert_ne!((p as usize) % core::mem::size_of::<usize>(), 0);
         assert!(usable_size(p) >= 64);
         let lookup = validate_pointer(p, "test_offset_aligned");
-        assert!(matches!(lookup, crate::types::PointerLookup::Valid { .. }));
+        assert!(matches!(
+            lookup,
+            crate::allocator::free::PointerLookup::Valid { .. }
+        ));
         free(p);
     }
 }

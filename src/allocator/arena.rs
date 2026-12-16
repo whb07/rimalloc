@@ -22,7 +22,7 @@ use crate::allocator::page::{Page, PagePtr};
 use crate::allocator::page_map::{page_map_register, page_map_unregister};
 use crate::allocator::scalar::{ArenaIndex, DiagnosticError, SliceCount};
 use crate::allocator::tracking::{track_mem_defined, track_mem_undefined};
-use crate::internal::bitmap::{BCHUNK_SIZE, BinnedBitmap, Bitmap};
+use crate::internal::bitmap::{BCHUNK_SIZE, Bitmap};
 use crate::internal::{DEBUG_MODE, align_up, alloc_debug_assert, mem_is_zero};
 
 pub(crate) use crate::allocator::config::{
@@ -100,11 +100,10 @@ impl ClaimedArenaSlices {
     /// `arena` and its free bitmap must remain initialized and live until this
     /// claim is published or dropped, with concurrent arena teardown excluded.
     unsafe fn try_claim(arena: ArenaPtr, slice_count: SliceCount, tseq: usize) -> Option<Self> {
-        let arena_raw = arena.as_ptr();
         let count = slice_count.get() as usize;
         // SAFETY: the caller guarantees live arena metadata and free bitmap;
         // the bitmap operation atomically transfers one matching range.
-        let slices_free = unsafe { BinnedBitmap::from_raw((*arena_raw).slices_free) };
+        let slices_free = unsafe { arena.slices_free() };
         let start = slices_free.try_find_and_clear(tseq, count)?;
 
         let arena_slices = unsafe { arena.slice_count() };
@@ -151,13 +150,11 @@ impl ClaimedArenaSlices {
 
 impl Drop for ClaimedArenaSlices {
     fn drop(&mut self) {
-        let arena = self.arena().as_ptr();
         let range = self.range();
         // SAFETY: an unpublished value exclusively owns this exact cleared
         // free-bitmap range, and its construction contract keeps the bitmap
         // live through this drop.
-        unsafe { BinnedBitmap::from_raw((*arena).slices_free) }
-            .set_range(range.start_usize(), range.count_usize());
+        unsafe { self.arena().slices_free() }.set_range(range.start_usize(), range.count_usize());
     }
 }
 
@@ -266,18 +263,17 @@ impl PendingFreshPage {
         if self.partial_commit > 0
             && let Some(arena_memid) = self.memid.as_arena()
         {
-            let arena = arena_memid.arena().as_ptr();
+            let arena = arena_memid.arena();
             let slice_index = arena_memid.range().start_usize();
             let full_slices = self.partial_commit / ARENA_SLICE_SIZE;
             if full_slices > 0 {
                 // SAFETY: the transaction still exclusively owns this arena slice range.
-                let _ = unsafe { Bitmap::from_raw((*arena).slices_committed) }
-                    .set_range(slice_index, full_slices);
+                let _ = unsafe { arena.slices_committed() }.set_range(slice_index, full_slices);
             }
             let extra = self.partial_commit % ARENA_SLICE_SIZE;
             if extra > 0 {
                 // SAFETY: the live arena names its subprocess statistics.
-                unsafe { (*(*arena).subproc).stats.committed.decrease(extra) };
+                unsafe { (*arena.subproc().stats()).committed.decrease(extra) };
             }
         }
         if let Some(page) = self.separate_page_meta {
@@ -339,16 +335,14 @@ unsafe fn arena_try_alloc_at(
     commit: bool,
     tseq: usize,
 ) -> Option<(NonNull<u8>, crate::allocator::arena::ArenaAllocation)> {
-    let arena_ptr = arena;
-    let arena = arena.as_ptr();
     // SAFETY: arena allocation excludes concurrent teardown and keeps the
     // arena bitmap live until the claim is published or rolled back.
-    let mut claim = unsafe { ClaimedArenaSlices::try_claim(arena_ptr, slice_count, tseq)? };
+    let mut claim = unsafe { ClaimedArenaSlices::try_claim(arena, slice_count, tseq)? };
     let slice_count = slice_count.get() as usize;
     let range = claim.range();
     let slice_index = range.start_usize();
 
-    let p = unsafe { arena_slice_start(arena_ptr, slice_index) }.as_non_null();
+    let p = unsafe { arena_slice_start(arena, slice_index) }.as_non_null();
     // Where the OS overcommits, an eagerly committed arena's memory is not counted as committed
     // when it is reserved: a committed slice is counted the first time it is handed out, here.
     // (A slice that is not committed is counted when it is committed, below.) This has to be
@@ -356,12 +350,13 @@ unsafe fn arena_try_alloc_at(
     // bits, so every use of its committed slices counts as the first.
     // SAFETY: the claim keeps this range's bits in the live arena's bitmaps stable, and the
     // arena prefix and OS configuration stay initialized for the allocation epoch.
-    let slices_committed = unsafe { Bitmap::from_raw((*arena).slices_committed) };
-    let slices_dirty = unsafe { Bitmap::from_raw((*arena).slices_dirty) };
-    let initially_zero = unsafe { (*arena).memid.initially_zero() };
+    let slices_committed = unsafe { arena.slices_committed() };
+    let slices_dirty = unsafe { arena.slices_dirty() };
+    let arena_memid = unsafe { arena.memid() };
+    let initially_zero = arena_memid.initially_zero();
     let already_committed = slices_committed.popcount_range(slice_index, slice_count);
     let mut first_use_of_committed = 0usize;
-    if already_committed > 0 && os_has_overcommit() && !unsafe { (*arena).memid.is_pinned() } {
+    if already_committed > 0 && os_has_overcommit() && !arena_memid.is_pinned() {
         if !initially_zero {
             first_use_of_committed = already_committed;
         } else if already_committed == slice_count {
@@ -390,14 +385,14 @@ unsafe fn arena_try_alloc_at(
                       run_len: usize|
      -> Option<crate::allocator::memid::InitiallyZero> {
         let Ok(sub_range) = crate::allocator::arena::SliceRange::new(run_start, run_len, unsafe {
-            arena_ptr.slice_count()
+            arena.slice_count()
         }) else {
             alloc_debug_assert!(false);
             return None;
         };
         let is_zero = unsafe {
             arena_commit(
-                arena_ptr,
+                arena,
                 sub_range,
                 crate::allocator::memid::CommittedBytes::new(size_of_slices(run_len)),
             )
@@ -409,8 +404,7 @@ unsafe fn arena_try_alloc_at(
         if first_use_of_committed > 0 {
             // SAFETY: the live arena's subprocess statistics are updated atomically.
             unsafe {
-                (*(*arena).subproc)
-                    .stats
+                (*arena.subproc().stats())
                     .committed
                     .increase(size_of_slices(first_use_of_committed));
             }
@@ -495,7 +489,7 @@ unsafe fn arena_try_alloc_at(
         let mut all_decommitted = true;
         let _ =
             slices_committed.for_each_run(slice_index, slice_count, true, |run_start, run_len| {
-                let run_p = unsafe { arena_slice_start(arena_ptr, run_start).as_ptr() };
+                let run_p = unsafe { arena_slice_start(arena, run_start).as_ptr() };
                 let run_size = size_of_slices(run_len);
                 if unsafe { crate::allocator::os::os_decommit_effective(run_p, run_size) } {
                     slices_committed.clear_range(run_start, run_len);
@@ -514,9 +508,7 @@ unsafe fn arena_try_alloc_at(
         }
     }
 
-    alloc_debug_assert!(unsafe {
-        BinnedBitmap::from_raw((*arena).slices_free).all_clear(slice_index, slice_count)
-    });
+    alloc_debug_assert!(unsafe { arena.slices_free().all_clear(slice_index, slice_count) });
     if commit {
         alloc_debug_assert!(slices_committed.all_set(slice_index, slice_count));
         alloc_debug_assert!(claim.memid().initially_committed());
@@ -570,14 +562,13 @@ unsafe fn arena_matches_request(
     numa_node: crate::allocator::scalar::NumaNode,
     allow_pinned: crate::allocator::arena::AllowPinned,
 ) -> bool {
-    let arena_raw = arena.as_ptr();
     // SAFETY: the function contract keeps the registered arena prefix and its
     // initialized MemId pinned flag readable for this snapshot.
-    if !allow_pinned.get() && unsafe { (*arena_raw).memid.is_pinned() } {
+    if !allow_pinned.get() && unsafe { arena.memid().is_pinned() } {
         return false;
     }
     // SAFETY: the live stable arena prefix keeps its NUMA node readable.
-    let arena_numa = unsafe { (*arena_raw).numa_node };
+    let arena_numa = unsafe { arena.numa_node() };
     arena_numa.is_suitable_for(numa_node) == match_numa.get()
 }
 
@@ -614,11 +605,9 @@ impl ArenaRingIter {
             return Self::empty();
         };
         let (hseq, hcount) = unsafe {
-            let heap_raw = heap.as_ptr();
-            let subproc_raw = subproc.as_ptr();
             (
-                (*heap_raw).heap_seq,
-                (*subproc_raw).heap_count.load(Ordering::Relaxed),
+                heap.heap_seq(),
+                subproc.heap_count_cell().load(Ordering::Relaxed),
             )
         };
         let count = unsafe { subproc.arena_count(core::sync::atomic::Ordering::Relaxed) };
@@ -912,7 +901,6 @@ unsafe fn arenas_try_find_abandoned_page(
     slice_count: crate::allocator::scalar::SliceCount,
     block_size: crate::allocator::scalar::BlockSize,
 ) -> Option<crate::allocator::page::OwnedAbandonedPage> {
-    let theap = owner.ptr().as_ptr();
     // SAFETY: the raw contract keeps the current thread heap and its associated
     // borrowed heap live for this synchronous arena search.
     let Some(heap_ptr) = (unsafe { owner.ptr().heap() }) else {
@@ -921,7 +909,7 @@ unsafe fn arenas_try_find_abandoned_page(
     };
     // SAFETY: the caller keeps the thread heap's initialized TLD association
     // live and stable while its thread sequence is read.
-    let tseq = unsafe { (*owner.ptr().tld_local().as_ptr()).thread_seq };
+    let tseq = unsafe { owner.ptr().tld_local().thread_seq() };
     let slice_count_usize = slice_count.get() as usize;
 
     let bin = bin_from_block_size(block_size);
@@ -963,19 +951,20 @@ unsafe fn arenas_try_find_abandoned_page(
             heap_ptr
                 .abandoned_count_cell(bin)
                 .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-            (*theap).stats.pages_reclaim_on_alloc.increase(1);
-            (*theap).stats.pages_abandoned.decrease(1);
+            let stats = &mut *owner.ptr().stats();
+            stats.pages_reclaim_on_alloc.increase(1);
+            stats.pages_abandoned.decrease(1);
             crate::allocator::page::OwnedAbandonedPage::new_unchecked(page)
         };
         let page_ptr = owned_page.page();
         // SAFETY: the owned claim keeps this abandoned page's local and
         // remote free-list metadata live through collection.
         unsafe { crate::allocator::page::collect_page_free_lists_abandoned(&owned_page, false) };
-        let arena_raw = arena.as_ptr();
         // SAFETY: the claimed page and arena membership keep this exact
         // range's free bitmap live for the assertion-only check.
         alloc_debug_assert!(unsafe {
-            BinnedBitmap::from_raw((*arena_raw).slices_free)
+            arena
+                .slices_free()
                 .all_clear(slice_index, slice_count_usize)
         });
         // SAFETY: claimed ownership stabilizes the initialized page
@@ -985,15 +974,12 @@ unsafe fn arenas_try_find_abandoned_page(
             committed.is_some()
                 // SAFETY: the live arena membership covers this exact
                 // committed-bitmap range during the claim.
-                || unsafe {
-                    Bitmap::from_raw((*arena_raw).slices_committed)
-                        .all_set(slice_index, slice_count_usize)
-                }
+                || unsafe { arena.slices_committed().all_set(slice_index, slice_count_usize) }
         );
         // SAFETY: the live arena membership covers this exact dirty
         // bitmap range during the claim.
         alloc_debug_assert!(unsafe {
-            Bitmap::from_raw((*arena_raw).slices_dirty).all_set(slice_index, slice_count_usize)
+            arena.slices_dirty().all_set(slice_index, slice_count_usize)
         });
         // SAFETY: the owned abandoned page preserves geometry and
         // backing through these assertion-only metadata reads.
@@ -1034,9 +1020,9 @@ unsafe fn alloc_fresh_page_backing(
     let page_alignment = ARENA_SLICE_ALIGN;
     // SAFETY: the caller keeps the current thread heap's initialized TLD
     // association live and stable throughout the allocation attempt.
-    let tld = unsafe { owner.ptr().tld_local().as_ptr() };
+    let tld = unsafe { owner.ptr().tld_local() };
     // SAFETY: the live TLD keeps its initialized NUMA policy readable.
-    let numa_node = unsafe { (*tld).numa_node };
+    let numa_node = unsafe { tld.numa_node() };
 
     let slice_count_usize = slice_count.get() as usize;
     let alloc_size = size_of_slices(slice_count_usize);
@@ -1054,7 +1040,7 @@ unsafe fn alloc_fresh_page_backing(
         let page_alignment =
             unsafe { crate::allocator::scalar::Alignment::new_unchecked(page_alignment) };
         // SAFETY: the live initialized TLD remains stable under current-thread ownership.
-        let thread_seq = unsafe { (*tld).thread_seq };
+        let thread_seq = unsafe { tld.thread_seq() };
         // SAFETY: the fresh-page contract keeps the heap/TLD association, arena registry, and
         // backing live while the owned allocation result is produced.
         let arena_allocation = unsafe {
@@ -1177,7 +1163,6 @@ unsafe fn alloc_fresh_page(
     block_alignment: Option<crate::allocator::scalar::Alignment>,
     commit: bool,
 ) -> Option<crate::allocator::page::PageHandle<crate::allocator::page::Uninit>> {
-    let theap = owner.ptr().as_ptr();
     let block_size_raw = block_size.get();
     let block_alignment_raw = block_alignment.map_or(0, crate::allocator::scalar::Alignment::get);
     let os_align = block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN;
@@ -1191,13 +1176,13 @@ unsafe fn alloc_fresh_page(
     let mut memid = pending.memid();
 
     let (page, block_start) = if let Some(a) = memid.as_arena() {
-        let arena = a.arena().as_ptr();
         // SAFETY: every initialized arena owns a non-null `pages_meta` array
         // indexed by slice index, and `a.range().start_usize()` is in bounds.
-        let page_meta = unsafe { (*arena).pages_meta.add(a.range().start_usize()) };
+        let page_meta = unsafe { a.arena().pages_meta().add(a.range().start_usize()) };
+        let page_meta_ptr = unsafe { PagePtr::new_unchecked(page_meta) };
         // SAFETY: this transaction exclusively owns the selected fresh metadata
         // slot, whose `block_size` field is initialized and zeroed.
-        alloc_debug_assert!(unsafe { (*page_meta).block_size == 0 });
+        alloc_debug_assert!(unsafe { page_meta_ptr.block_size_raw() == 0 });
         let block_start = if block_size_raw >= size_of::<usize>()
             && block_size_raw <= PAGE_BLOCK_START_MAX_OFFSET
             && block_size_raw.is_power_of_two()
@@ -1211,7 +1196,7 @@ unsafe fn alloc_fresh_page(
         // again during rollback.
         unsafe {
             crate::pal::memset_fast(page_meta.cast::<u8>(), 0, size_of::<Page>());
-            pending.set_separate_page_meta(PagePtr::new_unchecked(page_meta));
+            pending.set_separate_page_meta(page_meta_ptr);
         }
         (page_meta, block_start)
     } else {
@@ -1289,11 +1274,11 @@ unsafe fn alloc_fresh_page(
         page_ptr.set_reserved(crate::allocator::scalar::ReservedBlockCount::new(
             reserved as u16,
         ));
-        (*page).start = slice_start.add(block_start);
-        (*page).block_size = block_size_raw;
+        page_ptr.set_start_raw(slice_start.add(block_start));
+        page_ptr.set_block_size_raw(block_size_raw);
         page_ptr.set_slice_committed(core::num::NonZeroUsize::new(commit_size.get()));
-        (*page).memid = memid;
-        (*page).free_is_zero = memid.initially_zero();
+        page_ptr.set_memid(memid);
+        page_ptr.set_free_is_zero(memid.initially_zero());
     };
     // SAFETY: the freshly initialized page's available-list head is readable
     // and remains transaction-exclusive before registration.
@@ -1321,9 +1306,10 @@ unsafe fn alloc_fresh_page(
     // registration now stabilizes the initialized page metadata used to select
     // and increment its exact page-bin counters.
     unsafe {
-        (*theap).stats.pages.increase(1);
+        let stats = &mut *owner.ptr().stats();
+        stats.pages.increase(1);
         let stats_bin = page_stats_bin(page_ptr);
-        (*theap).stats.page_bins[stats_bin].increase(1);
+        stats.page_bins[stats_bin].increase(1);
     };
 
     alloc_debug_assert!(crate::allocator::ptr::ptr_is_aligned(
@@ -1350,9 +1336,8 @@ unsafe fn alloc_fresh_page(
         // SAFETY: the live TLD names the subprocess whose arena served this
         // published page, and rollback is no longer possible past registration.
         unsafe {
-            let tld = owner.ptr().tld_local().as_ptr();
             thp_pages_added(
-                SubprocPtr::new_unchecked((*tld).subproc),
+                owner.ptr().tld_local().subproc().unwrap_unchecked(),
                 page_full_size(page_ptr).get(),
             );
         }
@@ -1443,11 +1428,11 @@ unsafe fn alloc_regular_page(
     // backing transaction, page map, and callbacks live; zero alignment selects
     // ordinary page geometry for this checked size-class slice count.
     let page_uninit = (unsafe { alloc_fresh_page(owner, slice_count, block_size, None, commit) })?;
-    let page = page_uninit.ptr().as_ptr();
     // SAFETY: the registered uninitialized page keeps its initialized memid
     // readable until the consuming initialization or cleanup below.
     alloc_debug_assert!(
-        unsafe { (*page).memid.as_arena() }.is_none_or(|a| a.range().count() == slice_count)
+        unsafe { page_uninit.ptr().memid().as_arena() }
+            .is_none_or(|a| a.range().count() == slice_count)
     );
     // SAFETY: the regular-allocation contract keeps the current thread heap
     // and returned registered page stable through consuming init-or-cleanup.
@@ -1569,7 +1554,6 @@ pub(crate) unsafe fn arenas_free_page<S>(
     current_theap: Option<crate::allocator::thread_heap::ThreadHeapLocal>,
 ) -> crate::allocator::page::DestroyedPage {
     let page_ptr = page_wrapper.page();
-    let page = page_ptr.as_ptr();
 
     // SAFETY: the claimed page keeps its initialized slice geometry live for
     // this assertion-only alignment check.
@@ -1591,7 +1575,7 @@ pub(crate) unsafe fn arenas_free_page<S>(
     }
     // SAFETY: the page's initialized MemId remains stable through this arena
     // classification before any publication is removed.
-    let arena_membership = if unsafe { (*page).memid.is_arena() } {
+    let arena_membership = if unsafe { page_ptr.memid().is_arena() } {
         // SAFETY: the caller-proven arena page retains its live heap, MemId,
         // arena table, and published start bit through the operation snapshot.
         let membership = unsafe { PageArenaMembership::from_page(page_ptr).unwrap_unchecked() };
@@ -1606,20 +1590,21 @@ pub(crate) unsafe fn arenas_free_page<S>(
     if let Some(current_theap) = current_theap {
         // SAFETY: the supplied current-thread stats owner remains live and
         // exclusively mutable; preserve bin-before-pages decrement order.
-        let current_theap_raw = current_theap.ptr().as_ptr();
         unsafe {
-            (*current_theap_raw).stats.page_bins[stats_bin].decrease(1);
-            (*current_theap_raw).stats.pages.decrease(1);
+            let stats = &mut *current_theap.ptr().stats();
+            stats.page_bins[stats_bin].decrease(1);
+            stats.pages.decrease(1);
         }
     } else {
         // SAFETY: the page's initialized heap association remains live and
         // stable while selecting the atomic statistics owner.
-        let heap = unsafe { page_ptr.heap() }.as_ptr();
+        let heap = unsafe { page_ptr.heap() };
         // SAFETY: the owning heap's atomic statistics remain live; preserve
         // bin-before-pages decrement order under the MT protocol.
         unsafe {
-            (*heap).stats.page_bins[stats_bin].decrease(1);
-            (*heap).stats.pages.decrease(1);
+            let stats = &*heap.stats();
+            stats.page_bins[stats_bin].decrease(1);
+            stats.pages.decrease(1);
         }
     }
 
@@ -1632,7 +1617,7 @@ pub(crate) unsafe fn arenas_free_page<S>(
         // SAFETY: the live page's initialized block size remains stable while
         // selecting the debug abandoned-bitmap bin.
         let bin = bin_from_block_size(unsafe { page_ptr.block_size() });
-        let arena = membership.arena().as_ptr();
+        let arena = membership.arena();
         let range = membership.range();
         let slice_index = range.start_usize();
         let slice_count = range.count_usize();
@@ -1641,14 +1626,10 @@ pub(crate) unsafe fn arenas_free_page<S>(
         // page table, and checked bitmap range live for the ordered debug-only
         // verification; no publication has been removed yet.
         unsafe {
-            alloc_debug_assert!(
-                BinnedBitmap::from_raw((*arena).slices_free).all_clear(slice_index, slice_count)
-            );
+            alloc_debug_assert!(arena.slices_free().all_clear(slice_index, slice_count));
             let committed = page_ptr.slice_committed();
             alloc_debug_assert!(
-                committed.is_some()
-                    || Bitmap::from_raw((*arena).slices_committed)
-                        .all_set(slice_index, slice_count)
+                committed.is_some() || arena.slices_committed().all_set(slice_index, slice_count)
             );
             alloc_debug_assert!(
                 !Bitmap::from_raw((*arena_pages).pages_abandoned[bin.as_usize()])
@@ -1665,7 +1646,7 @@ pub(crate) unsafe fn arenas_free_page<S>(
         thp_pages_removed(unsafe { page_full_size(page_ptr) }.get());
     }
     if let Some(membership) = arena_membership {
-        let arena = membership.arena().as_ptr();
+        let arena = membership.arena();
         let range = membership.range();
         let slice_index = range.start_usize();
         let slice_count = range.count_usize();
@@ -1681,27 +1662,24 @@ pub(crate) unsafe fn arenas_free_page<S>(
             if total_slices > 0 {
                 // SAFETY: the decoded arena range bounds `total_slices`; publish
                 // committed coverage only after clearing the heap page bit.
-                let _ = unsafe { Bitmap::from_raw((*arena).slices_committed) }
-                    .set_range(slice_index, total_slices);
+                let _ = unsafe { arena.slices_committed() }.set_range(slice_index, total_slices);
             }
             let extra = committed.get() % ARENA_SLICE_SIZE;
             if extra > 0 {
                 // SAFETY: the live arena names its live subprocess statistics;
                 // atomically remove the partial committed tail after bitmap publication.
-                unsafe {
-                    (*(*arena).subproc).stats.committed.decrease(extra);
-                }
+                unsafe { (*arena.subproc().stats()).committed.decrease(extra) };
             }
         } else {
             // SAFETY: the stable membership range covers initialized committed
             // bitmap storage for this assertion-only zero-commit check.
             alloc_debug_assert!(unsafe {
-                Bitmap::from_raw((*arena).slices_committed).all_set(slice_index, slice_count)
+                arena.slices_committed().all_set(slice_index, slice_count)
             });
         }
         // SAFETY: every arena page stores separated metadata in `pages_meta`;
         // clear its block size immediately before releasing the backing.
-        unsafe { (*page).block_size = 0 };
+        unsafe { page_ptr.set_block_size_raw(0) };
     }
     // SAFETY: all registration and arena publication has been removed in the
     // required order. Materialize slice start, full size, then MemId in the
@@ -1711,7 +1689,7 @@ pub(crate) unsafe fn arenas_free_page<S>(
         arenas_free_slices(
             page_ptr.slice_start(),
             page_full_size(page_ptr).get(),
-            (*page).memid,
+            page_ptr.memid(),
         );
         page_wrapper.into_destroyed_after_arena_free()
     }
@@ -1739,7 +1717,6 @@ pub(crate) unsafe fn try_reabandon_page_to_arena(
     unsafe {
         // Validate eligibility and the caller's decoded arena identity.
         let page_ptr = page.page();
-        let page_raw = page_ptr.as_ptr();
         alloc_debug_assert!(crate::allocator::ptr::ptr_is_aligned(
             page_ptr.slice_start(),
             PAGE_ALIGN
@@ -1754,7 +1731,7 @@ pub(crate) unsafe fn try_reabandon_page_to_arena(
         alloc_debug_assert!(!page_ptr.all_free());
         alloc_debug_assert!(!page_ptr.is_singleton());
 
-        alloc_debug_assert!((*page_raw).memid.as_arena() == Some(arena_memid));
+        alloc_debug_assert!(page_ptr.memid().as_arena() == Some(arena_memid));
         if page_ptr.is_full() || page_ptr.is_abandoned_mapped() {
             return Err(page);
         }
@@ -1763,10 +1740,10 @@ pub(crate) unsafe fn try_reabandon_page_to_arena(
         let Some(theap_ptr) = page_associated_theap_peek(page_ptr) else {
             return Err(page);
         };
-        let theap = theap_ptr.as_ptr();
 
-        (*theap).stats.pages_reabandon_full.increase(1);
-        (*theap).stats.pages_abandoned.adjust_decrease(1);
+        let stats = &mut *theap_ptr.stats();
+        stats.pages_reabandon_full.increase(1);
+        stats.pages_abandoned.adjust_decrease(1);
         // Consume claimed ownership through publication or terminal release.
         let outcome = arenas_abandon_page(
             page,
@@ -1811,10 +1788,9 @@ unsafe fn thp_pages_added(subproc: SubprocPtr, bytes: usize) {
     unsafe {
         let count = subproc.arena_count(Ordering::Relaxed);
         for arena in ArenaRingIter::for_subproc(subproc, count, 0) {
-            let arena_raw = arena.as_ptr();
-            let slices = (*arena_raw).slice_count;
+            let slices = arena.slice_count().get() as usize;
             crate::pal::thp_enable(
-                core::ptr::NonNull::new_unchecked(arena_raw.cast::<u8>()),
+                core::ptr::NonNull::new_unchecked(arena.as_ptr().cast::<u8>()),
                 size_of_slices(slices),
                 allow_thp,
             );
@@ -1833,7 +1809,7 @@ fn thp_pages_removed(bytes: usize) {
 mod claim_tests {
     use super::*;
     use crate::allocator::arena::Arena;
-    use crate::internal::bitmap::{TestBinnedBitmap, TestBitmap};
+    use crate::internal::bitmap::{BinnedBitmap, TestBinnedBitmap, TestBitmap};
     use core::mem::MaybeUninit;
     use core::ptr;
 

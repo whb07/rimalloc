@@ -58,26 +58,6 @@ pub struct PageQueue {
 
 impl PageQueue {
     #[inline(always)]
-    pub(crate) const fn is_huge(&self) -> bool {
-        matches!(self.kind, PageQueueKind::Huge)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_full(&self) -> bool {
-        matches!(self.kind, PageQueueKind::Full)
-    }
-
-    #[inline(always)]
-    pub(crate) const fn is_special(&self) -> bool {
-        !self.kind.is_normal()
-    }
-
-    #[inline(always)]
-    pub(crate) const fn block_size(&self) -> Option<BlockSize> {
-        self.kind.block_size()
-    }
-
-    #[inline(always)]
     pub(crate) fn increment_count(&mut self) {
         self.count += 1;
     }
@@ -178,7 +158,6 @@ impl PageQueuePtr {
         false
     }
 
-    #[cfg(test)]
     /// # Safety
     /// The page-queue pointer must refer to initialized page-queue metadata.
     #[inline(always)]
@@ -197,6 +176,23 @@ impl PageQueuePtr {
     }
 
     /// # Safety
+    /// The page-queue pointer must refer to live exclusively writable queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn increment_count(self) {
+        let raw = self.as_ptr();
+        unsafe { (*raw).increment_count() };
+    }
+
+    /// # Safety
+    /// The page-queue pointer must refer to live exclusively writable queue metadata
+    /// with a non-zero count.
+    #[inline(always)]
+    pub(crate) unsafe fn decrement_count(self) {
+        let raw = self.as_ptr();
+        unsafe { (*raw).decrement_count() };
+    }
+
+    /// # Safety
     /// The page-queue pointer must refer to initialized page-queue metadata.
     #[inline(always)]
     pub(crate) unsafe fn kind(self) -> PageQueueKind {
@@ -211,6 +207,27 @@ impl PageQueuePtr {
     #[inline(always)]
     pub(crate) unsafe fn block_size(self) -> Option<BlockSize> {
         unsafe { self.kind() }.block_size()
+    }
+
+    /// # Safety
+    /// The page-queue pointer must refer to initialized page-queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn is_huge(self) -> bool {
+        matches!(unsafe { self.kind() }, PageQueueKind::Huge)
+    }
+
+    /// # Safety
+    /// The page-queue pointer must refer to initialized page-queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn is_full(self) -> bool {
+        matches!(unsafe { self.kind() }, PageQueueKind::Full)
+    }
+
+    /// # Safety
+    /// The page-queue pointer must refer to initialized page-queue metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn is_special(self) -> bool {
+        !unsafe { self.kind() }.is_normal()
     }
 }
 
@@ -276,7 +293,7 @@ impl NormalPageQueue {
     /// sentinel, never the full queue).
     #[inline(always)]
     pub(crate) unsafe fn new_unchecked(ptr: PageQueuePtr) -> Self {
-        alloc_debug_assert!(unsafe { !(*ptr.as_ptr()).is_full() });
+        alloc_debug_assert!(unsafe { !ptr.is_full() });
         Self(ptr)
     }
 
@@ -575,24 +592,20 @@ pub(crate) unsafe fn page_queue_of(page: PagePtr) -> PageQueuePtr {
 /// published to the direct cache.
 #[inline]
 pub(crate) unsafe fn page_queue_remove(queue: PageQueuePtr, page_ptr: PagePtr) {
-    let queue_ptr = queue;
-    let queue = queue.as_ptr();
-
     // SAFETY: the contract keeps the live page, owning heap, source queue, classification, count,
     // and existing topology stable while this read-only preflight verifies the removal domain and
     // snapshots the heap association used by the subsequent publication epoch.
     let theap_ptr = unsafe {
-        alloc_debug_assert!((*queue).count >= 1);
+        alloc_debug_assert!(queue.count() >= 1);
         alloc_debug_assert!(
-            (*queue)
+            queue
                 .block_size()
                 .is_some_and(|sz| page_ptr.block_size() == sz)
-                || (page_ptr.is_huge() && (*queue).is_huge())
-                || (page_ptr.is_in_full() && (*queue).is_full())
+                || (page_ptr.is_huge() && queue.is_huge())
+                || (page_ptr.is_in_full() && queue.is_full())
         );
         page_ptr.theap()
     };
-    let theap = theap_ptr.as_ptr();
 
     // SAFETY: the successful preflight and function contract give exclusive local ownership of
     // every affected adjacent link, queue endpoint/count, direct-cache entry, heap count, and page
@@ -600,12 +613,12 @@ pub(crate) unsafe fn page_queue_remove(queue: PageQueuePtr, page_ptr: PagePtr) {
     // head/cache, heap count, queue count, link-clear, then full-flag-clear publication order and
     // retains the repeated endpoint reads used by the branch structure.
     unsafe {
-        if unlink_node(queue_ptr, page_ptr) {
-            alloc_debug_assert!(theap_contains_queue(theap_ptr, queue_ptr));
-            sync_direct_page_cache(theap_ptr, queue_ptr);
+        if unlink_node(queue, page_ptr) {
+            alloc_debug_assert!(theap_contains_queue(theap_ptr, queue));
+            sync_direct_page_cache(theap_ptr, queue);
         }
-        (*theap).page_count -= 1;
-        (*queue).decrement_count();
+        theap_ptr.dec_page_count();
+        queue.decrement_count();
         page_ptr.set_in_full(false);
     }
 }
@@ -628,38 +641,33 @@ unsafe fn push_page_internal(
     page: PagePtr,
     at_end: bool,
 ) {
-    let theap_raw = theap.ptr().as_ptr();
-    let queue_raw = queue.as_ptr();
-
     // SAFETY: the contract keeps the live page, owning heap, destination queue, classification,
     // and existing topology stable while this read-only preflight verifies the insertion domain.
     unsafe {
         alloc_debug_assert!(page.theap() == theap.ptr());
         alloc_debug_assert!(!queue.contains(page));
         alloc_debug_assert!(
-            (*queue_raw)
-                .block_size()
-                .is_some_and(|sz| page.block_size() == sz)
-                || (page.is_huge() && (*queue_raw).is_huge())
-                || (page.is_in_full() && (*queue_raw).is_full())
+            queue.block_size().is_some_and(|sz| page.block_size() == sz)
+                || (page.is_huge() && queue.is_huge())
+                || (page.is_in_full() && queue.is_full())
         );
     }
 
     // SAFETY: the successful preflight and function contract give exclusive local ownership of
     // every affected link, flag, queue/count, cache, and heap-count field.
     unsafe {
-        page.set_in_full((*queue_raw).is_full());
+        page.set_in_full(queue.is_full());
         let front_changed = if at_end {
             push_back_node(queue, page)
         } else {
             push_front_node(queue, page);
             true
         };
-        (*queue_raw).increment_count();
+        queue.increment_count();
         if front_changed {
             sync_direct_page_cache(theap.ptr(), queue);
         }
-        (*theap_raw).page_count += 1;
+        theap.ptr().inc_page_count();
     }
 }
 
@@ -812,26 +820,21 @@ pub(crate) unsafe fn page_queue_enqueue_from_raw(
     from: crate::allocator::page::PageQueuePtr,
     page_ptr: crate::allocator::page::PagePtr,
 ) {
-    let to_ptr = to;
-    let from_ptr = from;
-    let to = to.as_ptr();
-    let from = from.as_ptr();
-
     // SAFETY: the caller supplies two live compatible queues and their exactly
     // linked live page under exclusive local ownership. The initialized page
     // geometry, owning-heap association, and adjacent links remain stable
     // while this preflight snapshots the source position.
     let theap_ptr = unsafe {
-        alloc_debug_assert!((*from).count >= 1);
+        alloc_debug_assert!(from.count() >= 1);
         #[cfg(debug_assertions)]
         {
             let bsize = page_ptr.block_size();
-            let to_bsize = (*to).block_size();
-            let from_bsize = (*from).block_size();
+            let to_bsize = to.block_size();
+            let from_bsize = from.block_size();
             alloc_debug_assert!(
-                (to_bsize == Some(bsize) && (from_bsize == Some(bsize) || (*from).is_full()))
-                    || (from_bsize == Some(bsize) && (*to).is_full())
-                    || (page_ptr.is_huge() && ((*to).is_huge() || (*to).is_full()))
+                (to_bsize == Some(bsize) && (from_bsize == Some(bsize) || from.is_full()))
+                    || (from_bsize == Some(bsize) && to.is_full())
+                    || (page_ptr.is_huge() && (to.is_huge() || to.is_full()))
             );
         }
 
@@ -844,18 +847,18 @@ pub(crate) unsafe fn page_queue_enqueue_from_raw(
     // coherent epoch preserves the original unlink-then-count-transfer and
     // target-publication order.
     unsafe {
-        if unlink_node(from_ptr, page_ptr) {
-            alloc_debug_assert!(theap_contains_queue(theap_ptr, from_ptr));
-            sync_direct_page_cache(theap_ptr, from_ptr);
+        if unlink_node(from, page_ptr) {
+            alloc_debug_assert!(theap_contains_queue(theap_ptr, from));
+            sync_direct_page_cache(theap_ptr, from);
         }
-        (*from).decrement_count();
+        from.decrement_count();
 
-        (*to).increment_count();
-        if let Some(last) = to_ptr.last() {
+        to.increment_count();
+        if let Some(last) = to.last() {
             alloc_debug_assert!(theap_ptr == last.theap());
         }
-        if push_back_node(to_ptr, page_ptr) {
-            sync_direct_page_cache(theap_ptr, to_ptr);
+        if push_back_node(to, page_ptr) {
+            sync_direct_page_cache(theap_ptr, to);
         }
     }
 }

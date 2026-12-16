@@ -30,12 +30,12 @@ pub(super) fn main_init() {
     SUBPROC_MAIN_INIT.call_once(|| {
         // SAFETY: serialized one-time process initialization for main subproc metadata.
         unsafe {
-            let main = main_addr();
+            let main = SubprocPtr::new_unchecked(main_addr());
             options_init();
-            (*main).heaps = super::HEAP_MAIN.as_ptr();
-            (*main).heap_total_count.store(1, Ordering::Relaxed);
-            (*main).heap_count.store(1, Ordering::Relaxed);
-            (*main).stats.heaps.increase(1);
+            main.set_heaps_head(super::HEAP_MAIN.as_ptr());
+            main.heap_total_count_cell().store(1, Ordering::Relaxed);
+            main.heap_count_cell().store(1, Ordering::Relaxed);
+            (*main.stats()).heaps.increase(1);
         }
     });
 }

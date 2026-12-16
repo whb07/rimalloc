@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::allocator::block::AtomicThreadFree;
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE, MAX_ARENAS, PAGES_DIRECT};
-use crate::allocator::heap::{HeapMeta, Subproc};
+use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
 use crate::allocator::memid::MemId;
 use crate::allocator::options::{OptionId, options_post_init};
 #[cfg(rimalloc_os_process)]
@@ -228,13 +228,13 @@ fn init_main_heap() {
         // SAFETY: serialized one-time initialization of the static main heap
         // before any concurrent caller observes `HEAP_MAIN_INIT` as complete.
         unsafe {
-            let heap = HEAP_MAIN.as_ptr();
-            (*heap).theaps = THEAP_MAIN.as_ptr();
+            let heap = HeapPtr::new_unchecked(HEAP_MAIN.as_ptr());
+            heap.set_theaps_head(THEAP_MAIN.as_ptr());
             thread::theap_main_init();
             subproc::main_init();
             thread::tld_main_init();
 
-            (*heap).subproc = subproc::main_addr();
+            heap.set_subproc(subproc::main_addr());
         }
     });
 }

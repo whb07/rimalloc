@@ -845,6 +845,69 @@ impl PagePtr {
     }
 
     /// # Safety
+    /// The page pointer must refer to live initialized page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn free_is_zero(self) -> bool {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).free_is_zero)) }
+    }
+
+    /// # Safety
+    /// The page pointer must refer to live exclusively writable page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_free_is_zero(self, value: bool) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).free_is_zero), value) };
+    }
+
+    /// # Safety
+    /// The page pointer must refer to live initialized page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn memid(self) -> MemId {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).memid)) }
+    }
+
+    /// # Safety
+    /// The page pointer must refer to live writable page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_memid(self, memid: MemId) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).memid), memid) };
+    }
+
+    /// # Safety
+    /// The page pointer must refer to live writable page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_start_raw(self, start: *mut u8) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).start), start) };
+    }
+
+    /// # Safety
+    /// The page pointer must refer to live writable page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_block_size_raw(self, block_size: usize) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).block_size), block_size) };
+    }
+
+    /// # Safety
+    /// The page pointer must refer to live writable page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_heap(self, heap: *mut HeapMeta) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).heap), heap) };
+    }
+
+    /// # Safety
+    /// The page pointer must refer to live initialized page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn theap_raw(self) -> *mut ThreadHeap {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).theap)) }
+    }
+
+    /// # Safety
+    /// The page pointer must refer to live writable page metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_theap_raw(self, theap: *mut ThreadHeap) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).theap), theap) };
+    }
+
+    /// # Safety
     /// The page pointer must refer to live non-abandoned page metadata.
     #[inline(always)]
     pub(crate) unsafe fn theap(self) -> ThreadHeapPtr {
@@ -865,7 +928,7 @@ impl PagePtr {
             (*raw).theap = theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr);
             let owner = match theap {
                 Some(theap) => {
-                    let tid = (*theap.tld_local().as_ptr()).thread_id;
+                    let tid = theap.tld_local().thread_id();
                     let thread_id = ThreadId::new(tid).unwrap_or_else(|| {
                         alloc_debug_assert!(false);
                         // SAFETY: local thread-heap ownership requires TLD initialization

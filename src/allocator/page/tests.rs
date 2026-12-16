@@ -258,15 +258,28 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
 
 #[test]
 fn const_bin_sizes_and_direct_cache_ranges_partition_small_bins() {
+    let empty = crate::allocator::init::empty_theap();
     for bin in 0..BIN_HUGE {
         assert_eq!(
             Some(bins::bin_block_size(bin)),
-            unsafe { (*crate::allocator::init::THEAP_EMPTY.as_ptr()).pages[bin].block_size() }
-                .map(crate::allocator::scalar::BlockSize::get)
+            unsafe {
+                empty
+                    .page_queue(Bin::new_unchecked(bin as u16))
+                    .block_size()
+            }
+            .map(crate::allocator::scalar::BlockSize::get)
         );
     }
-    assert!(unsafe { (*crate::allocator::init::THEAP_EMPTY.as_ptr()).pages[BIN_HUGE].is_huge() });
-    assert!(unsafe { (*crate::allocator::init::THEAP_EMPTY.as_ptr()).pages[BIN_FULL].is_full() });
+    assert!(unsafe {
+        empty
+            .page_queue(Bin::new_unchecked(BIN_HUGE as u16))
+            .is_huge()
+    });
+    assert!(unsafe {
+        empty
+            .page_queue(Bin::new_unchecked(BIN_FULL as u16))
+            .is_full()
+    });
 
     let max_direct = SMALL_SIZE_MAX / core::mem::size_of::<usize>();
     let mut covered = [false; crate::allocator::config::PAGES_DIRECT];

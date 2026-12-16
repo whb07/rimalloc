@@ -97,6 +97,41 @@ impl TldPtr {
         let raw = self.as_ptr();
         unsafe { &(*raw).theaps_lock }
     }
+
+    /// # Safety
+    /// The TLD pointer must refer to initialized thread-local metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn thread_id(self) -> usize {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).thread_id)) }
+    }
+
+    /// # Safety
+    /// The TLD pointer must refer to initialized thread-local metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn thread_seq(self) -> usize {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).thread_seq)) }
+    }
+
+    /// # Safety
+    /// The TLD pointer must refer to initialized thread-local metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn numa_node(self) -> NumaNode {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).numa_node)) }
+    }
+
+    /// # Safety
+    /// The TLD pointer must refer to initialized thread-local metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn is_in_threadpool(self) -> bool {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).is_in_threadpool)) }
+    }
+
+    /// # Safety
+    /// The TLD pointer must refer to initialized thread-local metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn memid(self) -> MemId {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).memid)) }
+    }
 }
 
 define_ptr_wrapper!(
@@ -237,6 +272,180 @@ impl ThreadHeapPtr {
         // projecting its initialized stats field creates only a raw pointer.
         unsafe { ptr::addr_of_mut!((*raw).stats) }
     }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to initialized thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn page_count(self) -> usize {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).page_count)) }
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_page_count(self, count: usize) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).page_count), count) };
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn inc_page_count(self) {
+        unsafe { (*self.as_ptr()).page_count += 1 };
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn dec_page_count(self) {
+        unsafe { (*self.as_ptr()).page_count -= 1 };
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to initialized thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn allow_page_reclaim(self) -> bool {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).allow_page_reclaim)) }
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to writable thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_allow_page_reclaim(self, value: bool) {
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*self.as_ptr()).allow_page_reclaim),
+                value,
+            )
+        };
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to initialized thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn allow_page_abandon(self) -> bool {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).allow_page_abandon)) }
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to writable thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_allow_page_abandon(self, value: bool) {
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*self.as_ptr()).allow_page_abandon),
+                value,
+            )
+        };
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to initialized thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn page_full_retain(self) -> PageFullRetain {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).page_full_retain)) }
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to writable thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_page_full_retain(self, retain: PageFullRetain) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).page_full_retain), retain) };
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to initialized thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn retired_bounds(self) -> (usize, usize) {
+        let raw = self.as_ptr();
+        unsafe {
+            (
+                ptr::read(ptr::addr_of!((*raw).page_retired_min)),
+                ptr::read(ptr::addr_of!((*raw).page_retired_max)),
+            )
+        }
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_retired_bounds(self, min: usize, max: usize) {
+        let raw = self.as_ptr();
+        unsafe {
+            ptr::write(ptr::addr_of_mut!((*raw).page_retired_min), min);
+            ptr::write(ptr::addr_of_mut!((*raw).page_retired_max), max);
+        }
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to initialized thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn generic_count(self) -> u64 {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).generic_count)) }
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_generic_count(self, count: u64) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).generic_count), count) };
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to initialized thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn generic_collect_count(self) -> u64 {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).generic_collect_count)) }
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_generic_collect_count(self, count: u64) {
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*self.as_ptr()).generic_collect_count),
+                count,
+            )
+        };
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to initialized thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn memid(self) -> MemId {
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).memid)) }
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to writable thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn set_memid(self, memid: MemId) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).memid), memid) };
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to live thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn swap_heap(self, heap: Option<HeapPtr>) -> Option<HeapPtr> {
+        let heap = heap.map(HeapPtr::as_ptr).unwrap_or(ptr::null_mut());
+        HeapPtr::new(unsafe { (*self.as_ptr()).heap.swap(heap, Ordering::AcqRel) })
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to live thread-heap metadata.
+    #[inline(always)]
+    pub(crate) unsafe fn random_ptr(self) -> *mut RandomCtx {
+        unsafe { ptr::addr_of_mut!((*self.as_ptr()).random) }
+    }
+
+    /// # Safety
+    /// The thread-heap pointer must refer to live thread-heap metadata.
+    #[cfg(feature = "guarded")]
+    #[inline(always)]
+    pub(crate) unsafe fn guarded_ptr(self) -> *mut GuardedSampler {
+        unsafe { ptr::addr_of_mut!((*self.as_ptr()).guarded) }
+    }
 }
 
 /// A local thread heap representation
@@ -329,7 +538,7 @@ impl ThreadHeapPtr {
         let Some(tld) = (unsafe { self.tld() }) else {
             return Err(self);
         };
-        let tld_thread_id = unsafe { (*tld.as_ptr()).thread_id };
+        let tld_thread_id = unsafe { tld.thread_id() };
         if tld_thread_id == 0 || tld_thread_id == current.get() {
             Ok(unsafe { ThreadHeapLocal::new_unchecked(self) })
         } else {
@@ -493,11 +702,11 @@ pub(crate) unsafe fn should_guard_allocation(
     {
         unsafe {
             let theap_ptr = theap.ptr();
-            let theap = theap_ptr.as_ptr();
-            let decision = (*theap).guarded.decide(size.get());
+            let guarded = &mut *theap_ptr.guarded_ptr();
+            let decision = guarded.decide(size.get());
             if let Some(next_sample_count) = decision.next_sample_count() {
                 alloc_debug_assert!(theap_ptr.is_initialized());
-                (*theap).guarded.set_sample_count(next_sample_count);
+                guarded.set_sample_count(next_sample_count);
             }
             decision.is_guarded()
         }
@@ -543,16 +752,15 @@ unsafe fn theap_visit_pages(
     include_full: bool,
     mut visitor: impl FnMut(ThreadHeapPtr, PageQueuePtr, PagePtr) -> bool,
 ) -> bool {
-    let theap_ptr = theap.as_ptr();
     // SAFETY: the contract keeps this initialized heap's page-count field live
     // and readable for the initial empty check. Callbacks have not run yet.
-    if unsafe { (*theap_ptr).page_count == 0 } {
+    if unsafe { theap.page_count() == 0 } {
         return false;
     }
     let mut count = 0usize;
     // SAFETY: preserve the original second page-count read before traversal;
     // the field is still live and callbacks have not yet run.
-    let total = unsafe { (*theap_ptr).page_count };
+    let total = unsafe { theap.page_count() };
     let max_bin = if include_full { BIN_FULL } else { BIN_FULL - 1 };
 
     for i in 0..=max_bin {
@@ -802,18 +1010,16 @@ pub(crate) unsafe fn heap_collect(heap: HeapPtr, force: bool) {
 /// synchronous invocation, exclude incompatible reentry, and must not unwind.
 #[inline]
 unsafe fn init_theap(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr, memid: MemId) {
-    let theap_raw = theap.as_ptr();
-    let tld_raw = tld.as_ptr();
     // SAFETY: the caller exclusively owns this exact writable allocation. Copy
     // the initialized empty template, then record its backing MemId and initial
     // owner/refcount fields in the original order.
     unsafe {
         memcpy_fast(
-            theap_raw.cast::<u8>(),
+            theap.as_ptr().cast::<u8>(),
             empty_theap().as_ptr().cast_const().cast::<u8>(),
             size_of::<ThreadHeap>(),
         );
-        (*theap_raw).memid = memid;
+        theap.set_memid(memid);
         theap.refcount_cell().store(1, Ordering::SeqCst);
         theap.set_tld(Some(tld));
         theap.set_heap(Some(heap));
@@ -827,31 +1033,32 @@ unsafe fn init_theap(theap: ThreadHeapPtr, heap: HeapPtr, tld: TldPtr, memid: Me
         // storage plus any diagnostic callback/argument remain valid and
         // non-unwinding for this synchronous snapshot.
         theap_options_init(theap);
-        if (*tld_raw).is_in_threadpool {
-            (*theap_raw).page_full_retain = (*theap_raw).page_full_retain.for_thread_pool();
+        if tld.is_in_threadpool() {
+            theap.set_page_full_retain(theap.page_full_retain().for_thread_pool());
         }
     }
 
     // SAFETY: the caller owns TLD-list publication, and `theap` has initialized
     // clear template links. Splitting the former head's RNG under `tld.theaps_lock`
     // prevents a concurrent `heap_destroy` from freeing that head before the split.
-    let nonce = unsafe { ptr::addr_of!((*theap_raw).random) }.addr() as u64;
+    let nonce = unsafe { theap.random_ptr() }.addr() as u64;
     let split_random = unsafe { lists::push_tld_front_and_split_random(tld, theap, nonce) };
 
     // SAFETY: after TLD publication the caller still excludes concurrent use.
     // Subprocess/configuration state stay live while random, guarded state, and
     // stats are initialized in exact order.
     unsafe {
+        let random_dst = &mut *theap.random_ptr();
         if let Some(random) = split_random {
-            (*theap_raw).random = random;
+            *random_dst = random;
         } else if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
-            if !(*theap_raw).random.init() {
+            if !random_dst.init() {
                 crate::allocator::options::warning_message(format_args!(
                     "unable to use secure randomness\n"
                 ));
             }
         } else {
-            (*theap_raw).random.init_weak();
+            random_dst.init_weak();
         }
         // SAFETY: the initialized current-thread heap remains exclusively owned
         // during publication setup; guarded fields/random state are mutable,
@@ -904,7 +1111,7 @@ pub(crate) unsafe fn create_theap(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHe
 /// `theap` must identify a valid initialized local thread heap.
 #[inline(never)]
 pub(crate) unsafe fn theap_random_next(theap: ThreadHeapLocal) -> usize {
-    unsafe { (*theap.ptr().as_ptr()).random.next_nonzero().get() }
+    unsafe { (*theap.ptr().random_ptr()).next_nonzero().get() }
 }
 
 /// Add one live reference to refcounted thread-heap metadata.
@@ -918,7 +1125,7 @@ pub(crate) unsafe fn theap_incref(theap: ThreadHeapPtr) {
     // SAFETY: the caller keeps the MemId and atomic refcount live and excludes
     // the terminal release while this conditional AcqRel increment executes.
     unsafe {
-        if (*theap.as_ptr()).memid.is_refcounted() {
+        if theap.memid().is_refcounted() {
             theap.refcount_cell().fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -937,7 +1144,7 @@ pub(crate) unsafe fn theap_incref(theap: ThreadHeapPtr) {
 pub(crate) unsafe fn theap_decref(theap: ThreadHeapPtr) {
     // SAFETY: the owned live reference keeps the initialized MemId field
     // readable and stable through this single raw snapshot.
-    let memid = unsafe { ptr::read(ptr::addr_of!((*theap.as_ptr()).memid)) };
+    let memid = unsafe { theap.memid() };
     if !memid.is_refcounted() {
         return;
     }
@@ -1003,15 +1210,14 @@ unsafe fn theap_detach_pages_for_teardown(theap_ptr: ThreadHeapPtr, heap_ptr: He
                 page_ptr.set_queue_prev(None);
                 page_ptr.set_in_full(false);
                 page_ptr.set_theap(None);
-                (*theap).stats.pages_abandoned.increase(1);
-                if !(*page_ptr.as_ptr()).memid.is_arena() {
+                (*theap_ptr.stats()).pages_abandoned.increase(1);
+                if !page_ptr.memid().is_arena() {
                     crate::allocator::heap::os_abandoned::push_front(heap_ptr, page_ptr);
                 }
             }
         }
-        (*theap).page_count = 0;
-        (*theap).page_retired_min = BIN_FULL;
-        (*theap).page_retired_max = 0;
+        theap_ptr.set_page_count(0);
+        theap_ptr.set_retired_bounds(BIN_FULL, 0);
     }
 }
 
@@ -1131,7 +1337,6 @@ unsafe fn free_theap(theap: ThreadHeapPtr, caller_lock: DetachLockPolicy) -> boo
             ThreadHeapState::Uninitialized | ThreadHeapState::Deleted => return false,
         }
     };
-    let theap = theap_ptr.as_ptr();
 
     // Acquire the opposite list lock with try-acquire BEFORE claiming `theap->heap`
     // so `theaps_done` (`tld -> heap`) and `drain_heap_theaps` (`heap -> tld`)
@@ -1173,7 +1378,7 @@ unsafe fn free_theap(theap: ThreadHeapPtr, caller_lock: DetachLockPolicy) -> boo
         // under pre-claimed `thread_free` ownership) without touching foreign
         // `tld` state or running OS purges under `theaps_lock`.
         if let Some(heap_ptr) = unsafe { theap_ptr.heap() }
-            && unsafe { (*theap).page_count > 0 }
+            && unsafe { theap_ptr.page_count() > 0 }
         {
             unsafe {
                 theap_detach_pages_for_teardown(theap_ptr, heap_ptr);
@@ -1182,21 +1387,19 @@ unsafe fn free_theap(theap: ThreadHeapPtr, caller_lock: DetachLockPolicy) -> boo
 
         // SAFETY: the heap pointer field is live atomic storage. The AcqRel
         // exchange is the unique detach claim; null reports a prior detach.
-        let heap = unsafe { (*theap).heap.swap(ptr::null_mut(), Ordering::AcqRel) };
-        if heap.is_null() {
+        let Some(heap) = (unsafe { theap_ptr.swap_heap(None) }) else {
             return false;
-        }
+        };
 
         // SAFETY: successful detach exclusively owns this source stats reset, and
         // the associated heap's atomic destination stats remain live for the merge.
         unsafe {
-            (*heap).stats.merge_local(&mut (*theap).stats);
+            (*heap.stats()).merge_local(&mut *theap_ptr.stats());
         }
 
         // SAFETY: both `heap->theaps_lock` and `tld->theaps_lock` are now held.
         // Snapshot the live TLD before clearing it and unlink from both lists.
         unsafe {
-            let heap = HeapPtr::new_unchecked(heap);
             let tld = match tld_locked {
                 Some(tld) => tld,
                 None => theap_ptr.tld().unwrap_unchecked(),

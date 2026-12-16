@@ -210,28 +210,26 @@ pub(super) unsafe fn alloc_arena_pages(
 /// OS-owned arena backing must be releasable exactly once by this operation.
 #[cfg(rimalloc_os_process)]
 pub(crate) unsafe fn destroy_all_arenas(subproc: SubprocPtr) {
-    let subproc_ptr = subproc;
-    let subproc = subproc.as_ptr();
     // SAFETY: exclusive teardown keeps the live subproc's initialized arena
     // count stable while the registry bound is copied.
-    let arena_count = unsafe { subproc_ptr.arena_count(core::sync::atomic::Ordering::Relaxed) };
+    let arena_count = unsafe { subproc.arena_count(core::sync::atomic::Ordering::Relaxed) };
     for arena_idx in ArenaIndex::iter_up_to(arena_count) {
         // SAFETY: exclusive teardown keeps the table live; the typed index is
         // within the stable count and registry capacity.
-        let Some(arena_ptr) = (unsafe { subproc_ptr.arena_at(arena_idx) }) else {
+        let Some(arena_ptr) = (unsafe { subproc.arena_at(arena_idx) }) else {
             continue;
         };
-        let arena = arena_ptr.as_ptr();
         // SAFETY: exclusive teardown owns the live registry cell selected
         // by the checked index and publishes its removal with release order.
         unsafe {
-            subproc_ptr
+            subproc
                 .arena_slot(arena_idx)
                 .store(ptr::null_mut(), core::sync::atomic::Ordering::Release);
         }
         // SAFETY: the removed arena remains live with initialized stable
         // MemId while teardown decides whether it owns OS backing.
-        if unsafe { (*arena).memid.is_os() } {
+        let memid = unsafe { arena_ptr.memid() };
+        if memid.is_os() {
             // SAFETY: this OS-owned arena was unlinked exactly once; its
             // live prefix provides matching base, size, MemId, and subproc
             // for final committed backing release.
@@ -240,8 +238,8 @@ pub(crate) unsafe fn destroy_all_arenas(subproc: SubprocPtr) {
                     arena_start(arena_ptr).as_ptr(),
                     arena_size(arena_ptr).get(),
                     true,
-                    (*arena).memid,
-                    Some(subproc_ptr),
+                    memid,
+                    Some(subproc),
                 );
             }
         }
@@ -249,7 +247,7 @@ pub(crate) unsafe fn destroy_all_arenas(subproc: SubprocPtr) {
     // SAFETY: exclusive teardown owns the live aligned atomic arena-count
     // field; all registry cells above are already cleared before publishing zero.
     let _ = unsafe {
-        (*subproc).arena_count.compare_exchange(
+        subproc.arena_count_cell().compare_exchange(
             arena_count,
             0,
             core::sync::atomic::Ordering::AcqRel,
@@ -265,7 +263,6 @@ pub(crate) unsafe fn destroy_all_arenas(subproc: SubprocPtr) {
 /// successful publication. Concurrent registry growth must use this same atomic
 /// protocol, and arena destruction is excluded for the operation.
 unsafe fn register_arena(subproc_ptr: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
-    let subproc = subproc_ptr.as_ptr();
     let arena = arena_ptr.as_ptr();
     // SAFETY: the caller keeps the unpublished arena live with an initialized
     // non-zero stable slice count.
@@ -287,7 +284,7 @@ unsafe fn register_arena(subproc_ptr: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
                 )
                 .is_ok()
             {
-                (*(*arena).subproc).stats.arena_count.increase(1);
+                (*arena_ptr.subproc().stats()).arena_count.increase(1);
                 true
             } else {
                 false
@@ -311,7 +308,7 @@ unsafe fn register_arena(subproc_ptr: SubprocPtr, arena_ptr: ArenaPtr) -> bool {
         // SAFETY: the live aligned atomic count belongs to this subproc;
         // acq-rel CAS reserves one new table slot under the registry protocol.
         match unsafe {
-            (*subproc).arena_count.compare_exchange(
+            subproc_ptr.arena_count_cell().compare_exchange(
                 count,
                 next_count,
                 core::sync::atomic::Ordering::AcqRel,
@@ -471,19 +468,16 @@ pub(super) unsafe fn init_arena(
 
     // SAFETY: the initialized free bbitmap covers every slice; the validated
     // nonempty suffix after info_slices is in bounds and exclusively unpublished.
-    unsafe { BinnedBitmap::from_raw((*arena).slices_free) }
-        .init_set_range(info_slices, unsafe { (*arena).slice_count } - info_slices);
+    unsafe { arena_ptr.slices_free() }.init_set_range(info_slices, slice_count_usize - info_slices);
     if memid.initially_committed() {
         // SAFETY: the initialized committed bitmap covers the full slice count;
         // MemId proves every backing slice was initially committed.
-        unsafe { Bitmap::from_raw((*arena).slices_committed) }
-            .init_set_range(0, unsafe { (*arena).slice_count });
+        unsafe { arena_ptr.slices_committed() }.init_set_range(0, slice_count_usize);
     }
     if !memid.initially_zero() {
         // SAFETY: the initialized dirty bitmap covers the full slice count;
         // MemId proves the caller-provided backing was not initially zero.
-        unsafe { Bitmap::from_raw((*arena).slices_dirty) }
-            .init_set_range(0, unsafe { (*arena).slice_count });
+        unsafe { arena_ptr.slices_dirty() }.init_set_range(0, slice_count_usize);
     }
 
     // SAFETY: every prefix field, bitmap, page table, and backing-state
@@ -493,14 +487,12 @@ pub(super) unsafe fn init_arena(
         // Reconcile metadata commit / guard-page decommit charges before caller
         // releases the backing with its original `memid.initially_committed()`.
         unsafe {
+            let stats = &*subproc.stats();
             if committed_meta > 0 {
-                (*subproc_raw).stats.committed.decrease(committed_meta);
+                stats.committed.decrease(committed_meta);
             }
             if decommitted_guard > 0 {
-                (*subproc_raw)
-                    .stats
-                    .committed
-                    .adjust_increase(decommitted_guard);
+                stats.committed.adjust_increase(decommitted_guard);
             }
         }
         return None;

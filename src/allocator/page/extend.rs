@@ -178,7 +178,6 @@ pub(super) unsafe fn page_extend_free(
     page_ptr: PagePtr,
 ) -> bool {
     let theap_local = theap;
-    let theap = theap.ptr().as_ptr();
     if !SECURE_MODE {
         // SAFETY: the caller exclusively owns the live page's initialized available-list head. This
         // remains the first list read before the assertion and local-list check.
@@ -263,7 +262,7 @@ pub(super) unsafe fn page_extend_free(
     if STATS_ENABLED {
         // SAFETY: the caller exclusively owns this live current-thread heap's statistics. Preserve
         // the pages-extended counter update before any free-list or capacity publication.
-        unsafe { (*theap).stats.pages_extended.increase(1) };
+        unsafe { (*theap_local.ptr().stats()).pages_extended.increase(1) };
     }
 
     if extend < MIN_SLICES || !SECURE_MODE {
@@ -288,8 +287,7 @@ pub(super) unsafe fn page_extend_free(
         // SAFETY: capacity publication is complete and the caller still exclusively owns the live
         // heap statistics. Preserve the page-committed byte update after capacity.
         unsafe {
-            (*theap)
-                .stats
+            (*theap_local.ptr().stats())
                 .page_committed
                 .increase(crate::allocator::memid::CommittedBytes::new(extend * bsize).get());
         }

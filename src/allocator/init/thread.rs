@@ -120,7 +120,7 @@ pub(crate) unsafe fn guarded_init(theap: ThreadHeapPtr) {
         let sampler = GuardedSampler::from_clamped(size_min, size_max, sample_rate, sample_count);
         // SAFETY: the successful locality probe and caller contract keep the
         // heap live and its guarded sampler exclusively mutable.
-        unsafe { (*theap.ptr().as_ptr()).guarded = sampler };
+        unsafe { *theap.ptr().guarded_ptr() = sampler };
     }
     #[cfg(not(feature = "guarded"))]
     {
@@ -147,11 +147,11 @@ pub(crate) unsafe fn options_init(theap: ThreadHeapPtr) {
         let Ok(theap) = theap.try_local(current) else {
             return;
         };
-        let theap = theap.ptr().as_ptr();
+        let theap = theap.ptr();
         let policy = crate::allocator::policy::CompatPolicy::thread_heap_policy();
-        (*theap).allow_page_reclaim = policy.allow_page_reclaim();
-        (*theap).allow_page_abandon = policy.allow_page_abandon();
-        (*theap).page_full_retain = policy.page_full_retain();
+        theap.set_allow_page_reclaim(policy.allow_page_reclaim());
+        theap.set_allow_page_abandon(policy.allow_page_abandon());
+        theap.set_page_full_retain(policy.page_full_retain());
     }
 }
 
@@ -167,18 +167,18 @@ pub(super) fn tld_main_init() {
 
 pub(super) fn theap_main_init() {
     // SAFETY: called strictly once inside `HEAP_MAIN_INIT` before publication.
-    let theap = THEAP_MAIN.as_ptr();
     unsafe {
+        let theap_ptr = ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr());
+        let random = &mut *theap_ptr.random_ptr();
         if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
-            if !(*theap).random.init() {
+            if !random.init() {
                 crate::allocator::options::warning_message(format_args!(
                     "unable to use secure randomness\n"
                 ));
             }
         } else {
-            (*theap).random.init_weak();
+            random.init_weak();
         }
-        let theap_ptr = ThreadHeapPtr::new_unchecked(theap);
         super::theap_options_init(theap_ptr);
         super::theap_guarded_init(theap_ptr);
     }
@@ -221,11 +221,10 @@ fn tld_alloc_non_main() -> Option<TldPtr> {
 
 #[inline(never)]
 fn tld_free(tld: TldPtr) {
-    let tld = tld.as_ptr();
     // SAFETY: `tld` must point to a valid local `Tld`.
     unsafe {
-        if !ptr::eq(tld, TLD_MAIN.as_ptr()) {
-            meta_free(tld.cast::<u8>(), size_of::<Tld>(), (*tld).memid);
+        if !ptr::eq(tld.as_ptr(), TLD_MAIN.as_ptr()) {
+            meta_free(tld.as_ptr().cast::<u8>(), size_of::<Tld>(), tld.memid());
         }
     }
 }

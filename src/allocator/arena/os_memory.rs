@@ -204,7 +204,6 @@ unsafe fn reserve_os_arena(
     commit: crate::allocator::memid::InitiallyCommitted,
     allow_large: crate::allocator::arena::AllowPinned,
 ) -> Result<(), crate::AllocError> {
-    let subproc = subproc.as_ptr();
     let commit = commit.0;
     let allow_large = allow_large.get();
 
@@ -226,12 +225,12 @@ unsafe fn reserve_os_arena(
         // Pre-adjust before `os_alloc_aligned` so its initial commit charge
         // does not spike `committed.peak` on overcommit OSes; slices are charged
         // on first use in `arena_try_alloc_at`.
-        unsafe { (*subproc).stats.committed.adjust_decrease(size) };
+        unsafe { (*subproc.stats()).committed.adjust_decrease(size) };
     }
     let Some(alloc) = (unsafe { os_alloc_aligned(size, ARENA_SLICE_ALIGN, commit, allow_large) })
     else {
         if adjust {
-            unsafe { (*subproc).stats.committed.adjust_increase(size) };
+            unsafe { (*subproc.stats()).committed.adjust_increase(size) };
         }
         return Err(crate::AllocError);
     };
@@ -240,7 +239,7 @@ unsafe fn reserve_os_arena(
     // Pinned (huge-page) arenas are not charged slice-by-slice on first use in
     // `arena_try_alloc_at`, so restore the pre-adjustment when pinned or uncommitted.
     let deferred_overcommit = if adjust && (memid.is_pinned() || !memid.initially_committed()) {
-        unsafe { (*subproc).stats.committed.adjust_increase(size) };
+        unsafe { (*subproc.stats()).committed.adjust_increase(size) };
         false
     } else {
         adjust
@@ -250,7 +249,7 @@ unsafe fn reserve_os_arena(
     // the subprocess registry remains valid for registration.
     if unsafe {
         register_managed_arena(
-            SubprocPtr::new_unchecked(subproc),
+            subproc,
             OsMemPtr::new_unchecked(start),
             crate::allocator::memid::ReservedBytes::new(size),
             numa_node,
@@ -274,7 +273,7 @@ unsafe fn reserve_os_arena(
         unsafe {
             os_free_with_commit(start, size, memid.initially_committed(), memid, None);
             if deferred_overcommit {
-                (*subproc).stats.committed.adjust_increase(size);
+                (*subproc.stats()).committed.adjust_increase(size);
             }
         };
         crate::allocator::options::verbose_message(format_args!(

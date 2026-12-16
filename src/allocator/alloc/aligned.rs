@@ -156,18 +156,18 @@ unsafe fn theap_alloc_unguarded(
     // rate is written, which the constant empty thread heap never has.
     #[cfg(feature = "guarded")]
     let rate = unsafe {
-        let theap_raw = theap_ptr.as_ptr();
         alloc_debug_assert!(theap_ptr.is_initialized());
-        let rate = (*theap_raw).guarded.sample_rate();
+        let guarded = &mut *theap_ptr.guarded_ptr();
+        let rate = guarded.sample_rate();
         if rate != 0 {
-            (*theap_raw).guarded.set_sample_rate(0);
+            guarded.set_sample_rate(0);
         }
         rate
     };
     let block = unsafe { theap_alloc(theap_ptr, size, zero) };
     #[cfg(feature = "guarded")]
     if rate != 0 {
-        unsafe { (*theap_ptr.as_ptr()).guarded.set_sample_rate(rate) };
+        unsafe { (*theap_ptr.guarded_ptr()).set_sample_rate(rate) };
     }
     block
 }

@@ -194,22 +194,19 @@ pub(crate) unsafe fn theap_alloc_guarded(
     unsafe { track_malloc(p, obj_size, zero) };
     // SAFETY: `theap_typed` was resolved above to an initialized live
     // current-thread heap; this epoch exclusively updates its guarded stats.
-    let stats_theap = theap_typed.as_ptr();
-    unsafe { (*stats_theap).stats.malloc_guarded_count.increase(1) };
+    let stats = unsafe { &mut *theap_typed.stats() };
+    stats.malloc_guarded_count.increase(1);
     if STATS_ENABLED {
-        unsafe {
-            // `page_alloc` only accounts `malloc_requested`
-            // for non-huge blocks (`bsize <= LARGE_MAX_OBJ_SIZE`), and
-            // records `req_size - PADDING_SIZE`. Mirror that condition
-            // so guarded allocations never drift `malloc_requested` negative.
-            if allocated.usable <= crate::allocator::config::LARGE_MAX_OBJ_SIZE {
-                (*stats_theap)
-                    .stats
-                    .malloc_requested
-                    .adjust_decrease(req_size - PADDING_SIZE);
-            }
-            (*stats_theap).stats.malloc_requested.increase(size);
+        // `page_alloc` only accounts `malloc_requested`
+        // for non-huge blocks (`bsize <= LARGE_MAX_OBJ_SIZE`), and
+        // records `req_size - PADDING_SIZE`. Mirror that condition
+        // so guarded allocations never drift `malloc_requested` negative.
+        if allocated.usable <= crate::allocator::config::LARGE_MAX_OBJ_SIZE {
+            stats
+                .malloc_requested
+                .adjust_decrease(req_size - PADDING_SIZE);
         }
+        stats.malloc_requested.increase(size);
     }
     // Guarded blocks defer exact usable capacity to `resolve_usable` / `usable_size`.
     Some(AllocatedBlock::new(user.as_non_null(), 0))

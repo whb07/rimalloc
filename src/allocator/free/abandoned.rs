@@ -55,7 +55,6 @@ unsafe fn try_reabandon_mapped(
     #[cfg(feature = "bench-diagnostics")]
     crate::allocator::bench_diagnostics::reabandon_attempt();
     let page_ptr = page.page();
-    let page_raw = page_ptr.as_ptr();
     // SAFETY: the unique claimed witness keeps the initialized used/reserved
     // fields live and stable while protocol remote publication may continue.
     if unsafe { page_ptr.is_mostly_used() } {
@@ -65,7 +64,7 @@ unsafe fn try_reabandon_mapped(
     }
     // SAFETY: the contract keeps this claimed page's MemId field initialized,
     // readable, and stable through the classification and possible transition.
-    let memid = unsafe { (*page_raw).memid };
+    let memid = unsafe { page_ptr.memid() };
     let Some(arena_memid) = memid.as_arena() else {
         #[cfg(feature = "bench-diagnostics")]
         crate::allocator::bench_diagnostics::reabandon_fail_non_arena();
@@ -189,16 +188,15 @@ unsafe fn try_reclaim_abandoned(
 
     // SAFETY: the unique claimed page remains live with stable owner, used count, geometry, MemId,
     // and associated-heap metadata while this epoch validates its invariants.
-    let (page_ptr, page_raw) = unsafe {
+    let page_ptr = unsafe {
         let page_ptr = page.page();
-        let page_raw = page_ptr.as_ptr();
         alloc_debug_assert!(page_ptr.is_owned());
         alloc_debug_assert!(page_ptr.is_abandoned());
         alloc_debug_assert!(!page_ptr.all_free());
         alloc_debug_assert!(page_ptr.block_size() == block_size);
         alloc_debug_assert!(block_size.get() <= MEDIUM_MAX_OBJ_SIZE);
         alloc_debug_assert!(reclaim_on_free.is_enabled());
-        (page_ptr, page_raw)
+        page_ptr
     };
 
     // SAFETY: allocator lifecycle keeps the current thread-state slot initialized and readable.
@@ -215,30 +213,29 @@ unsafe fn try_reclaim_abandoned(
         crate::allocator::bench_diagnostics::abandoned_reclaim_fail_no_theap();
         return Err(page);
     };
-    let theap = associated.as_ptr();
 
     // SAFETY: the associated heap and its TLD, reclaim flag, arena selection, queue metadata, and
     // stats remain live and stable. Current-thread ownership gives exclusive local mutation rights;
     // the claimed page's owner, used count, MemId, and associated-heap identity remain stable.
     let (owner, max_reclaim) = unsafe {
-        if !(*theap).allow_page_reclaim {
+        if !associated.allow_page_reclaim() {
             #[cfg(feature = "bench-diagnostics")]
             crate::allocator::bench_diagnostics::abandoned_reclaim_fail_reclaim_disabled();
             return Err(page);
         }
 
         let mut max_reclaim = crate::allocator::scalar::PageReclaimLimit::Bounded(0);
-        if theap == (*page_raw).theap {
-            let context = if (*associated.tld_local().as_ptr()).is_in_threadpool {
+        if associated.as_ptr() == page_ptr.theap_raw() {
+            let context = if associated.tld_local().is_in_threadpool() {
                 crate::allocator::policy::ReclaimContext::ThreadPool
             } else {
                 crate::allocator::policy::ReclaimContext::SameThreadHeap
             };
             max_reclaim = crate::allocator::policy::CompatPolicy::reclaim_limit(context);
         } else if reclaim_on_free.is_cross_thread_allowed()
-            && !(*associated.tld_local().as_ptr()).is_in_threadpool
+            && !associated.tld_local().is_in_threadpool()
             && !page_ptr.is_mostly_used()
-            && (*page_raw).memid.is_arena()
+            && page_ptr.memid().is_arena()
         {
             max_reclaim = crate::allocator::policy::CompatPolicy::reclaim_limit(
                 crate::allocator::policy::ReclaimContext::CrossThreadHeap,
@@ -255,7 +252,7 @@ unsafe fn try_reclaim_abandoned(
         // selects its matching live queue, whose count remains stable under exclusive local access.
         let within_limit = unsafe {
             let pq = owner.ptr().page_queue(bin_from_block_size(block_size));
-            (*pq.as_ptr()).count <= max_reclaim
+            pq.count() <= max_reclaim
         };
         if !within_limit {
             #[cfg(feature = "bench-diagnostics")]
@@ -267,12 +264,12 @@ unsafe fn try_reclaim_abandoned(
     // SAFETY: the unique claimed page, its backing/MemId and abandoned publication, and `owner`
     // remain live through this terminal epoch. Unabandon first removes matching arena/list/stats
     // accounting; reclaim then consumes the claim and publishes the Active page to `owner`; only
-    // owner stats are touched afterward. Neither `page` nor `page_raw` is used after consumption,
+    // owner stats are touched afterward. Neither `page` nor `page_ptr` is used after consumption,
     // and callbacks cannot incompatibly reenter or unwind.
     let active = unsafe {
         arenas_reclaim_abandoned_page(&page, Some(owner));
         let active = reclaim_page_for_theap(page, owner);
-        (*theap).stats.pages_reclaim_on_free.increase(1);
+        (*associated.stats()).pages_reclaim_on_free.increase(1);
         active
     };
     #[cfg(feature = "bench-diagnostics")]

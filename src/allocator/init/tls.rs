@@ -112,8 +112,7 @@ pub(crate) unsafe fn page_associated_theap_peek(page: PagePtr) -> Option<ThreadH
         Some(heap) => unsafe { heap_theap_peek(heap) },
     };
     alloc_debug_assert!(theap.is_none_or(|theap| {
-        crate::allocator::init::current_thread_id()
-            == unsafe { (*theap.tld_local().as_ptr()).thread_id }
+        crate::allocator::init::current_thread_id() == unsafe { theap.tld_local().thread_id() }
     }));
     theap
 }
@@ -162,8 +161,8 @@ pub(super) fn current_thread_id() -> usize {
 pub(crate) unsafe fn theap_default_set(theap: ThreadHeapPtr) {
     let theap_old = ThreadHeapPtr::new(unsafe { default_theap_raw() });
     alloc_debug_assert!(
-        unsafe { (*theap.tld_local().as_ptr()).thread_id } == 0
-            || unsafe { (*theap.tld_local().as_ptr()).thread_id }
+        unsafe { theap.tld_local().thread_id() } == 0
+            || unsafe { theap.tld_local().thread_id() }
                 == crate::allocator::init::current_thread_id()
     );
     let new_heap = unsafe { theap.heap() };

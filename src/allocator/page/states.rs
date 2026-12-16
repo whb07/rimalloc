@@ -5,7 +5,7 @@ use crate::allocator::block::{AvailableFreeList, BlockPtr, LocalFreeList};
 use crate::allocator::free::validation::{FreeBlock, PoppedBlock};
 use crate::allocator::page::model::PagePtr;
 use crate::allocator::thread_heap::ThreadHeapLocal;
-use core::{marker::PhantomData, ptr};
+use core::marker::PhantomData;
 
 /// Common statically dispatched capability for page owners that can collect
 /// and recycle page-local and remote free lists (`LocalPage`, `OwnedAbandonedPage`).
@@ -594,7 +594,6 @@ impl OwnedAbandonedPage {
 /// caller must exclusively own `free`, `local_free`, and `free_is_zero` for the
 /// ordered publication.
 unsafe fn transfer_local_to_available(page: PagePtr, local: LocalFreeList) {
-    let raw = page.as_ptr();
     // SAFETY: the caller proves exclusive access, that `local` is this page's
     // current non-empty local list, and that the current available list is
     // empty. Preserve the allocator publication order: publish free, clear
@@ -602,7 +601,7 @@ unsafe fn transfer_local_to_available(page: PagePtr, local: LocalFreeList) {
     unsafe {
         page.set_free(local.into_available());
         page.set_local_free(LocalFreeList::empty());
-        ptr::addr_of_mut!((*raw).free_is_zero).write(false);
+        page.set_free_is_zero(false);
     }
 }
 
@@ -612,12 +611,11 @@ unsafe fn transfer_local_to_available(page: PagePtr, local: LocalFreeList) {
 /// `available` must be its new non-empty recycled list, and the caller must
 /// exclusively own `free` and `free_is_zero` for the ordered publication.
 unsafe fn publish_recycled_available(page: PagePtr, available: AvailableFreeList) {
-    let raw = page.as_ptr();
     // SAFETY: the caller proves exclusive access and that `available` is this
     // page's new non-empty recycled list. Preserve free-before-flag ordering.
     unsafe {
         page.set_free(available);
-        ptr::addr_of_mut!((*raw).free_is_zero).write(false);
+        page.set_free_is_zero(false);
     }
 }
 

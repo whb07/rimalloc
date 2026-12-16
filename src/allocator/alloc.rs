@@ -152,9 +152,8 @@ pub(crate) unsafe fn page_alloc(
     padded: crate::allocator::scalar::PaddedSize,
     zeroed: crate::allocator::layout::Zeroed,
 ) -> AllocatedBlock {
-    let theap = local_theap.ptr().as_ptr();
+    let theap_ptr = local_theap.ptr();
     let page_ptr = available.page();
-    let page = page_ptr.as_ptr();
     let size = padded.get();
     // SAFETY: `available` witnesses initialized live page metadata, including
     // its block-size field, for the duration of this allocation.
@@ -217,11 +216,14 @@ pub(crate) unsafe fn page_alloc(
     if STATS_ENABLED && bsize <= LARGE_MAX_OBJ_SIZE {
         // SAFETY: `local_theap` grants exclusive current-thread access to its
         // live local statistics for this allocation.
-        unsafe { (*theap).stats.malloc_normal.increase(bsize) };
-        unsafe { (*theap).stats.malloc_normal_count.increase(1) };
-        let bin = bin_from_usable(usable_size).as_usize();
-        unsafe { (*theap).stats.malloc_bins[bin].increase(1) };
-        unsafe { (*theap).stats.malloc_requested.increase(req_size) };
+        unsafe {
+            let stats = &mut *theap_ptr.stats();
+            stats.malloc_normal.increase(bsize);
+            stats.malloc_normal_count.increase(1);
+            let bin = bin_from_usable(usable_size).as_usize();
+            stats.malloc_bins[bin].increase(1);
+            stats.malloc_requested.increase(req_size);
+        }
     }
 
     if zeroed == crate::allocator::layout::Zeroed::No {
@@ -239,7 +241,7 @@ pub(crate) unsafe fn page_alloc(
         }
     // SAFETY: this deliberately performs the second ordered read of the live
     // page's initialized zero-state metadata after the nonzero policy branch.
-    } else if !unsafe { (*page).free_is_zero } {
+    } else if !unsafe { page_ptr.free_is_zero() } {
         // SAFETY: the popped block is aligned and exclusively writable for its
         // full usable size. Under tracking, unpoison the slack only while
         // zeroing and re-poison it immediately after.
@@ -351,7 +353,7 @@ unsafe fn theap_alloc_small<R: AllocResult>(
         // stable; preserve the original thread-id check.
         unsafe {
             let tid = current_thread_id();
-            let owner_tid = (*theap.ptr().tld_local().as_ptr()).thread_id;
+            let owner_tid = theap.ptr().tld_local().thread_id();
             alloc_debug_assert!(owner_tid == 0 || owner_tid == tid);
         }
     }
@@ -430,8 +432,8 @@ unsafe fn theap_alloc_generic(
     // by the thread-id query only when both stored-owner comparisons require it.
     unsafe {
         alloc_debug_assert!(
-            (*theap.ptr().tld_local().as_ptr()).thread_id == 0
-                || (*theap.ptr().tld_local().as_ptr()).thread_id == current_thread_id()
+            theap.ptr().tld_local().thread_id() == 0
+                || theap.ptr().tld_local().thread_id() == current_thread_id()
         );
     }
 

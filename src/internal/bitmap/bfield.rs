@@ -4,6 +4,7 @@ use core::hint::spin_loop;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{BCHUNK_BITS, BCHUNK_FIELDS, BFIELD_BITS};
+use crate::internal::alloc_debug_assert;
 
 /// Outcome of clearing one or more bits in a bitfield word or chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,8 +49,8 @@ pub(super) struct CycleBits {
 impl CycleBits {
     #[inline]
     pub(super) fn new(word: usize, tseq: usize, cycle: usize) -> Self {
-        crate::internal::alloc_debug_assert!(cycle > 0);
-        crate::internal::alloc_debug_assert!(cycle <= BFIELD_BITS);
+        alloc_debug_assert!(cycle > 0);
+        alloc_debug_assert!(cycle <= BFIELD_BITS);
         if word == 0 {
             return Self {
                 first: 0,
@@ -57,7 +58,7 @@ impl CycleBits {
             };
         }
         let start = (tseq as u32 as usize) % cycle;
-        crate::internal::alloc_debug_assert!(start < cycle);
+        alloc_debug_assert!(start < cycle);
         let cycle_mask = field_mask(cycle - start, start);
         Self {
             first: word & cycle_mask,
@@ -96,7 +97,7 @@ pub(super) struct FieldMasks {
 impl FieldMasks {
     #[inline]
     pub(super) fn new(cidx: usize, len: usize) -> Self {
-        crate::internal::alloc_debug_assert!(cidx + len <= BCHUNK_BITS);
+        alloc_debug_assert!(cidx + len <= BCHUNK_BITS);
         Self {
             field: cidx / BFIELD_BITS,
             bit_offset: cidx % BFIELD_BITS,
@@ -116,8 +117,8 @@ impl Iterator for FieldMasks {
         let field = self.field;
         let offset = self.bit_offset;
         let count = (BFIELD_BITS - offset).min(self.remaining);
-        crate::internal::alloc_debug_assert!(offset + count <= BFIELD_BITS);
-        crate::internal::alloc_debug_assert!(field < BCHUNK_FIELDS);
+        alloc_debug_assert!(offset + count <= BFIELD_BITS);
+        alloc_debug_assert!(field < BCHUNK_FIELDS);
         let mask = field_mask(count, offset);
         self.field += 1;
         self.bit_offset = 0;
@@ -184,9 +185,9 @@ pub(super) const fn highest_bit(word: usize) -> Option<usize> {
 
 #[inline]
 pub(super) fn field_mask(bit_count: usize, shift: usize) -> usize {
-    crate::internal::alloc_debug_assert!(bit_count > 0);
-    crate::internal::alloc_debug_assert!(shift < BFIELD_BITS);
-    crate::internal::alloc_debug_assert!(bit_count + shift <= BFIELD_BITS);
+    alloc_debug_assert!(bit_count > 0);
+    alloc_debug_assert!(shift < BFIELD_BITS);
+    alloc_debug_assert!(bit_count + shift <= BFIELD_BITS);
     let mask0 = if bit_count < BFIELD_BITS {
         (1usize << bit_count) - 1
     } else {
@@ -197,7 +198,7 @@ pub(super) fn field_mask(bit_count: usize, shift: usize) -> usize {
 
 #[inline]
 pub(super) fn atomic_clear_once_set(b: &AtomicUsize, idx: usize) {
-    crate::internal::alloc_debug_assert!(idx < BFIELD_BITS);
+    alloc_debug_assert!(idx < BFIELD_BITS);
     let mask = 1usize << idx;
     let mut old = b.load(Ordering::Relaxed);
     loop {
@@ -218,14 +219,14 @@ pub(super) fn atomic_clear_once_set(b: &AtomicUsize, idx: usize) {
 #[inline]
 /// Sets `mask` in `b`; returns `true` iff every masked bit was clear.
 pub(super) fn atomic_set_mask(b: &AtomicUsize, mask: usize) -> bool {
-    crate::internal::alloc_debug_assert!(mask != 0);
+    alloc_debug_assert!(mask != 0);
     let old = b.fetch_or(mask, Ordering::AcqRel);
     old & mask == 0
 }
 
 #[inline]
 pub(super) fn atomic_clear_mask(b: &AtomicUsize, mask: usize) -> ClearOutcome {
-    crate::internal::alloc_debug_assert!(mask != 0);
+    alloc_debug_assert!(mask != 0);
     let old = b.fetch_and(!mask, Ordering::AcqRel);
     ClearOutcome {
         all_were_set: (old & mask) == mask,
@@ -247,7 +248,7 @@ pub(super) fn atomic_try_clear_mask_of(
     mask: usize,
     mut expect: usize,
 ) -> Option<bool> {
-    crate::internal::alloc_debug_assert!(mask != 0);
+    alloc_debug_assert!(mask != 0);
     loop {
         if (expect & mask) != mask {
             return None;
@@ -262,7 +263,7 @@ pub(super) fn atomic_try_clear_mask_of(
 
 #[inline]
 pub(super) fn atomic_try_clear_mask(b: &AtomicUsize, mask: usize) -> Option<bool> {
-    crate::internal::alloc_debug_assert!(mask != 0);
+    alloc_debug_assert!(mask != 0);
     let expect = b.load(Ordering::Relaxed);
     atomic_try_clear_mask_of(b, mask, expect)
 }
@@ -276,13 +277,13 @@ pub(super) fn atomic_try_clear_all(b: &AtomicUsize) -> Option<bool> {
 
 #[inline]
 pub(super) fn atomic_is_set(b: &AtomicUsize, idx: usize) -> bool {
-    crate::internal::alloc_debug_assert!(idx < BFIELD_BITS);
+    alloc_debug_assert!(idx < BFIELD_BITS);
     (b.load(Ordering::Acquire) & (1usize << idx)) != 0
 }
 
 #[inline]
 pub(super) fn atomic_matches_mask(b: &AtomicUsize, mask: usize, expected_set: bool) -> bool {
-    crate::internal::alloc_debug_assert!(mask != 0);
+    alloc_debug_assert!(mask != 0);
     let bits = b.load(Ordering::Acquire) & mask;
     if expected_set {
         bits == mask

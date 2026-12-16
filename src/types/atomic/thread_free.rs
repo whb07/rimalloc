@@ -8,6 +8,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use super::BlockPtr;
+use crate::internal::alloc_debug_assert;
 use crate::types::Block;
 use crate::types::{
     BatchValidationError, OwnedAbandonedPage, PageFreeListOwner, RemoteFreeBatch, ThreadFreeOwner,
@@ -194,7 +195,7 @@ impl AtomicThreadFree {
     #[inline]
     pub(crate) fn detach_head(&self) -> DetachedRemoteList {
         let old = ThreadFreeWord::from_raw(self.0.load(Ordering::Relaxed));
-        crate::internal::alloc_debug_assert!(old.is_owned());
+        alloc_debug_assert!(old.is_owned());
         if old.head().is_none() {
             return DetachedRemoteList(None);
         }
@@ -202,7 +203,7 @@ impl AtomicThreadFree {
             self.0
                 .swap(ThreadFreeWord::owned_empty().raw(), Ordering::Acquire),
         );
-        crate::internal::alloc_debug_assert!(prev.is_owned());
+        alloc_debug_assert!(prev.is_owned());
         DetachedRemoteList(prev.head())
     }
 

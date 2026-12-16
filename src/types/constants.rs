@@ -6,10 +6,10 @@ use super::atomic::{AtomicPageThreadId, AtomicThreadFree};
 use super::padding::BlockPadding;
 use super::scalar::{AtomicPurgeExpire, PageFullRetain};
 use crate::allocator::stats::{AtomicStats, LocalStats};
-use crate::internal::DEBUG_MODE;
 use crate::internal::atomic::AllocLock;
 use crate::internal::bitmap::{BinnedBitmap, Bitmap};
 use crate::internal::random::RandomCtx;
+use crate::internal::{DEBUG_MODE, alloc_debug_assert};
 
 pub const INTPTR_SIZE: usize = core::mem::size_of::<usize>();
 
@@ -144,7 +144,7 @@ impl PageQueue {
 
     #[inline(always)]
     pub(crate) fn decrement_count(&mut self) {
-        crate::internal::alloc_debug_assert!(self.count > 0);
+        alloc_debug_assert!(self.count > 0);
         self.count -= 1;
     }
 }

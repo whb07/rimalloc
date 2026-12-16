@@ -9,7 +9,7 @@ use crate::allocator::arena::{
 };
 use crate::allocator::init::{page_associated_theap_peek, thread_is_initialized};
 use crate::allocator::page::{MEDIUM_MAX_OBJ_SIZE, bin_from_block_size, reclaim_page_for_theap};
-use crate::internal::DEBUG_MODE;
+use crate::internal::{DEBUG_MODE, alloc_debug_assert};
 
 unsafe fn try_free_abandoned(
     page: crate::types::OwnedAbandonedPage,
@@ -25,7 +25,7 @@ unsafe fn try_free_abandoned(
     let all_free = match page.try_mark_all_free() {
         Ok(all_free) => all_free,
         Err(page) => {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             return Err(page);
         }
     };
@@ -80,7 +80,7 @@ unsafe fn try_reabandon_mapped(
 
     // SAFETY: the claimed page is initialized and count-stable. The preceding
     // mostly-used rejection excludes a full page.
-    crate::internal::alloc_debug_assert!(!unsafe { page_ptr.is_full() });
+    alloc_debug_assert!(!unsafe { page_ptr.is_full() });
     // SAFETY: the retained unique claim, decoded matching arena MemId, stable
     // backing/map/heap state, and callback obligations establish the complete
     // consuming reabandon transaction. Failure returns the same witness.
@@ -123,9 +123,9 @@ unsafe fn release_abandoned_ownership(
     // field only after validating the exact abandoned, owned, non-all-free state.
     let atomic_tf = unsafe {
         let page_ptr = page.page();
-        crate::internal::alloc_debug_assert!(page_ptr.is_owned());
-        crate::internal::alloc_debug_assert!(page_ptr.is_abandoned());
-        crate::internal::alloc_debug_assert!(!page_ptr.all_free());
+        alloc_debug_assert!(page_ptr.is_owned());
+        alloc_debug_assert!(page_ptr.is_abandoned());
+        alloc_debug_assert!(!page_ptr.all_free());
         page_ptr.thread_free_cell()
     };
 
@@ -138,7 +138,7 @@ unsafe fn release_abandoned_ownership(
         tf_expect = observed;
         #[cfg(feature = "bench-diagnostics")]
         crate::allocator::bench_diagnostics::ownership_release_cas_retry();
-        crate::internal::alloc_debug_assert!(tf_expect.is_owned());
+        alloc_debug_assert!(tf_expect.is_owned());
         while tf_expect.head().is_some() {
             #[cfg(feature = "bench-diagnostics")]
             crate::allocator::bench_diagnostics::ownership_release_nested_collection();
@@ -162,7 +162,6 @@ unsafe fn release_abandoned_ownership(
             };
             tf_expect = atomic_tf.load_relaxed();
         }
-        crate::internal::alloc_debug_assert!(tf_expect.head().is_none());
         #[cfg(feature = "bench-diagnostics")]
         crate::allocator::bench_diagnostics::ownership_release_cas_attempt();
     }
@@ -192,12 +191,12 @@ unsafe fn try_reclaim_abandoned(
     let (page_ptr, page_raw) = unsafe {
         let page_ptr = page.page();
         let page_raw = page_ptr.as_ptr();
-        crate::internal::alloc_debug_assert!(page_ptr.is_owned());
-        crate::internal::alloc_debug_assert!(page_ptr.is_abandoned());
-        crate::internal::alloc_debug_assert!(!page_ptr.all_free());
-        crate::internal::alloc_debug_assert!(page_ptr.block_size() == block_size);
-        crate::internal::alloc_debug_assert!(block_size.get() <= MEDIUM_MAX_OBJ_SIZE);
-        crate::internal::alloc_debug_assert!(reclaim_on_free.is_enabled());
+        alloc_debug_assert!(page_ptr.is_owned());
+        alloc_debug_assert!(page_ptr.is_abandoned());
+        alloc_debug_assert!(!page_ptr.all_free());
+        alloc_debug_assert!(page_ptr.block_size() == block_size);
+        alloc_debug_assert!(block_size.get() <= MEDIUM_MAX_OBJ_SIZE);
+        alloc_debug_assert!(reclaim_on_free.is_enabled());
         (page_ptr, page_raw)
     };
 
@@ -316,8 +315,8 @@ pub(super) unsafe fn collect_after_remote_free(
     let (page_ptr, block_size_typed) = unsafe {
         let page_ptr = page.page();
         let block_size = page_ptr.block_size();
-        crate::internal::alloc_debug_assert!(page_ptr.is_owned());
-        crate::internal::alloc_debug_assert!(page_ptr.is_abandoned());
+        alloc_debug_assert!(page_ptr.is_owned());
+        alloc_debug_assert!(page_ptr.is_abandoned());
         (page_ptr, block_size)
     };
     let block_size = block_size_typed.get();
@@ -332,7 +331,7 @@ pub(super) unsafe fn collect_after_remote_free(
                 // can race this partial collection. The policy requires at least 16
                 // reserved blocks before using the partial path.
                 unsafe {
-                    crate::internal::alloc_debug_assert!(page_ptr.reserved().get() >= 16);
+                    alloc_debug_assert!(page_ptr.reserved().get() >= 16);
                     crate::allocator::page::page_collect_abandoned_remote_tail(&page, published);
                 }
                 crate::types::ThreadFreeWord::from_parts(
@@ -358,10 +357,10 @@ pub(super) unsafe fn collect_after_remote_free(
         // and counts readable for these debug-only consistency checks.
         unsafe {
             if page_ptr.is_singleton() {
-                crate::internal::alloc_debug_assert!(page_ptr.all_free());
+                alloc_debug_assert!(page_ptr.all_free());
             }
             if page_ptr.is_full() {
-                crate::internal::alloc_debug_assert!(page_ptr.is_mostly_used());
+                alloc_debug_assert!(page_ptr.is_mostly_used());
             }
         }
     }

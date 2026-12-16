@@ -2,6 +2,7 @@
 
 use super::ptr::{PagePtr, UserPtr};
 use super::scalar::{Alignment, EffectiveSize, PaddedSize, RequestedSize, UsableSize};
+use crate::internal::alloc_debug_assert;
 
 /// A live allocation paired with its known usable capacity in bytes (`0` if
 /// deferred to page-map lookup, e.g. guarded blocks).
@@ -191,7 +192,7 @@ impl LayoutRequest {
     /// requested size for this allocation path.
     #[inline(always)]
     pub(crate) unsafe fn from_padded_unchecked(padded: PaddedSize, zeroed: Zeroed) -> Self {
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(
             padded
                 .get()
                 .checked_sub(crate::types::PADDING_SIZE)

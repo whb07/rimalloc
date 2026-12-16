@@ -4,6 +4,7 @@ use core::cmp;
 
 use crate::allocator::options::error_message;
 use crate::allocator::tracking::{track_mem_defined, track_mem_noaccess};
+use crate::internal::alloc_debug_assert;
 use crate::types::{
     BlockPtr, DEBUG_PADDING_BYTE, DiagnosticError, MAX_ALIGN_SIZE, PADDING_CHECK, PADDING_ENABLED,
     PagePtr,
@@ -66,7 +67,7 @@ pub(crate) unsafe fn shrink_padding(page: PagePtr, block: BlockPtr, min_size: us
     }
 
     let decoded = unsafe { decode_padding(page, block) };
-    crate::internal::alloc_debug_assert!(decoded.is_ok());
+    alloc_debug_assert!(decoded.is_ok());
     let Ok(DecodedPadding {
         block_size: bsize,
         delta,
@@ -78,13 +79,13 @@ pub(crate) unsafe fn shrink_padding(page: PagePtr, block: BlockPtr, min_size: us
         return;
     }
 
-    crate::internal::alloc_debug_assert!(bsize >= min_size);
+    alloc_debug_assert!(bsize >= min_size);
     if bsize < min_size {
         return;
     }
 
     let new_delta = bsize - min_size;
-    crate::internal::alloc_debug_assert!(new_delta < bsize);
+    alloc_debug_assert!(new_delta < bsize);
     unsafe {
         let padding = crate::types::PaddingPtr::from_block_usable(
             block,
@@ -95,7 +96,7 @@ pub(crate) unsafe fn shrink_padding(page: PagePtr, block: BlockPtr, min_size: us
         padding.write_delta(
             crate::types::PaddingDelta::for_usable(new_delta, crate::types::UsableSize::new(bsize))
                 .unwrap_or_else(|| {
-                    crate::internal::alloc_debug_assert!(false);
+                    alloc_debug_assert!(false);
                     crate::types::PaddingDelta::new_unchecked(new_delta as u32)
                 }),
         );
@@ -120,7 +121,7 @@ unsafe fn verify_padding(page: PagePtr, block: BlockPtr) -> Result<(), PaddingFa
             });
         }
     };
-    crate::internal::alloc_debug_assert!(bsize >= delta);
+    alloc_debug_assert!(bsize >= delta);
     let size = bsize - delta;
     unsafe {
         if !page.is_huge() {

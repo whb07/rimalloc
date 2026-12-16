@@ -13,7 +13,7 @@ use crate::allocator::page::{
 use crate::allocator::page_map::lookup_page;
 use crate::allocator::thread_heap::should_guard_allocation;
 use crate::allocator::tracking::{track_malloc, track_mem_noaccess};
-use crate::internal::GUARDED_MODE;
+use crate::internal::{GUARDED_MODE, alloc_debug_assert};
 use crate::types::{
     AllocatedBlock, Block, BlockPtr, DiagnosticError, HeapPtr, MAX_ALIGN_SIZE,
     PAGE_MAX_OVERALLOC_ALIGN, PAGE_MAX_START_BLOCK_ALIGN2, SMALL_SIZE_MAX, ShrinkPolicy,
@@ -56,7 +56,7 @@ fn malloc_is_naturally_aligned(
             alignment == os_page_size && bsize.is_multiple_of(os_page_size)
         });
     if ok {
-        crate::internal::alloc_debug_assert!((bsize & (alignment - 1)) == 0);
+        alloc_debug_assert!((bsize & (alignment - 1)) == 0);
     }
     ok
 }
@@ -105,7 +105,7 @@ unsafe fn theap_alloc_guarded_aligned(
     let size = layout.effective().get();
     let alignment = alignment.get();
     let zero = layout.zeroed() == crate::types::Zeroed::Yes;
-    crate::internal::alloc_debug_assert!(alignment > 0 && alignment < PAGE_MAX_OVERALLOC_ALIGN);
+    alloc_debug_assert!(alignment > 0 && alignment < PAGE_MAX_OVERALLOC_ALIGN);
     if alignment >= PAGE_MAX_OVERALLOC_ALIGN || size > (MAX_ALLOC_SIZE - PADDING_SIZE - alignment) {
         error_message(
             DiagnosticError::Overflow,
@@ -122,8 +122,8 @@ unsafe fn theap_alloc_guarded_aligned(
     unsafe {
         track_mem_noaccess(base, p.addr() - base.addr());
     }
-    crate::internal::alloc_debug_assert!(unsafe { crate::allocator::free::usable_size(p) } >= size);
-    crate::internal::alloc_debug_assert!(ptr_is_aligned(p, alignment));
+    alloc_debug_assert!(unsafe { crate::allocator::free::usable_size(p) } >= size);
+    alloc_debug_assert!(ptr_is_aligned(p, alignment));
     Some(AllocatedBlock::new(
         unsafe { core::ptr::NonNull::new_unchecked(p.cast::<u8>()) },
         0,
@@ -149,7 +149,7 @@ unsafe fn theap_alloc_unguarded(
     #[cfg(feature = "guarded")]
     let rate = unsafe {
         let theap_raw = theap_ptr.as_ptr();
-        crate::internal::alloc_debug_assert!(theap_ptr.is_initialized());
+        alloc_debug_assert!(theap_ptr.is_initialized());
         let rate = (*theap_raw).guarded.sample_rate();
         if rate != 0 {
             (*theap_raw).guarded.set_sample_rate(0);
@@ -176,8 +176,7 @@ unsafe fn theap_alloc_aligned_by_overallocating(
     let size = layout.requested().get();
     let alignment_raw = alignment.get();
     let zero = layout.zeroed() == crate::types::Zeroed::Yes;
-    crate::internal::alloc_debug_assert!(size <= (MAX_ALLOC_SIZE - PADDING_SIZE));
-    crate::internal::alloc_debug_assert!(alignment_raw.is_power_of_two());
+    alloc_debug_assert!(size <= (MAX_ALLOC_SIZE - PADDING_SIZE));
 
     let block = if alignment_raw > PAGE_MAX_OVERALLOC_ALIGN {
         if offset != 0 {
@@ -196,10 +195,10 @@ unsafe fn theap_alloc_aligned_by_overallocating(
         };
         unsafe { theap_alloc_ex(theap.ptr(), oversize, zero, Some(alignment)) }?
     } else {
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(
             size <= (MAX_ALLOC_SIZE - PADDING_SIZE) && alignment_raw <= PAGE_MAX_OVERALLOC_ALIGN
         );
-        crate::internal::alloc_debug_assert!(size < usize::MAX - alignment_raw);
+        alloc_debug_assert!(size < usize::MAX - alignment_raw);
         let oversize = usize::max(size, MAX_ALIGN_SIZE) + alignment_raw - 1;
         unsafe { theap_alloc_unguarded(theap, oversize, zero) }?
     };
@@ -212,17 +211,13 @@ unsafe fn theap_alloc_aligned_by_overallocating(
     } else {
         alignment_raw - poffset
     };
-    crate::internal::alloc_debug_assert!(adjust < alignment_raw);
+    alloc_debug_assert!(adjust < alignment_raw);
     if adjust == 0 {
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(
             unsafe { lookup_page(p).unwrap_unchecked().usable_block_size() }.get() >= size
         );
-        crate::internal::alloc_debug_assert!(
-            p.addr().wrapping_add(offset).is_multiple_of(alignment_raw)
-        );
-        crate::internal::alloc_debug_assert!(
-            unsafe { crate::allocator::free::usable_size(p) } >= size
-        );
+        alloc_debug_assert!(p.addr().wrapping_add(offset).is_multiple_of(alignment_raw));
+        alloc_debug_assert!(unsafe { crate::allocator::free::usable_size(p) } >= size);
         return Some(block);
     }
 
@@ -238,19 +233,15 @@ unsafe fn theap_alloc_aligned_by_overallocating(
     }
     unsafe { shrink_padding(page_ptr, block_ptr, adjust + size) };
 
-    crate::internal::alloc_debug_assert!(
-        unsafe { page_ptr.usable_block_size() }.get() >= adjust + size
-    );
-    crate::internal::alloc_debug_assert!(
+    alloc_debug_assert!(unsafe { page_ptr.usable_block_size() }.get() >= adjust + size);
+    alloc_debug_assert!(
         aligned_p
             .addr()
             .wrapping_add(offset)
             .is_multiple_of(alignment_raw)
     );
-    crate::internal::alloc_debug_assert!(
-        unsafe { crate::allocator::free::usable_size(aligned_p) } >= size
-    );
-    crate::internal::alloc_debug_assert!(
+    alloc_debug_assert!(unsafe { crate::allocator::free::usable_size(aligned_p) } >= size);
+    alloc_debug_assert!(
         unsafe { crate::allocator::free::usable_size(p) }
             == unsafe { crate::allocator::free::usable_size(aligned_p) } + adjust
     );
@@ -278,7 +269,6 @@ unsafe fn theap_alloc_aligned_slow(
 ) -> Option<crate::types::AllocatedBlock> {
     let size = layout.requested().get();
     let alignment_raw = alignment.get();
-    crate::internal::alloc_debug_assert!(alignment_raw.is_power_of_two());
     if size > (MAX_ALLOC_SIZE - PADDING_SIZE) {
         error_message(
             DiagnosticError::Overflow,
@@ -293,11 +283,11 @@ unsafe fn theap_alloc_aligned_slow(
         let zero = layout.zeroed() == crate::types::Zeroed::Yes;
         let block = unsafe { theap_alloc_unguarded(theap, size, zero) }?;
         let p = block.as_c_void();
-        crate::internal::alloc_debug_assert!((p as usize).is_multiple_of(alignment_raw));
+        alloc_debug_assert!((p as usize).is_multiple_of(alignment_raw));
         if ((p as usize) & (alignment_raw - 1)) == 0 {
             return Some(block);
         }
-        crate::internal::alloc_debug_assert!(false);
+        alloc_debug_assert!(false);
         unsafe { crate::allocator::free::free(p) };
     }
 
@@ -367,7 +357,7 @@ unsafe fn theap_alloc_aligned_request(
                 // this exclusive local allocation epoch; its padded size fits the
                 // selected live page.
                 let block = unsafe { page_alloc(theap, available, padded, zeroed) };
-                crate::internal::alloc_debug_assert!(
+                alloc_debug_assert!(
                     block
                         .as_ptr()
                         .addr()

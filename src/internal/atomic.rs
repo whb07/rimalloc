@@ -4,6 +4,7 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use super::alloc_debug_assert;
 use crate::allocator::init::current_thread_id;
 use crate::pal::{self, RawLock as _};
 
@@ -322,7 +323,7 @@ impl Drop for ForkGateGuard {
     #[inline]
     fn drop(&mut self) {
         let prev = FORK_GATE.fetch_sub(1, Ordering::Release);
-        crate::internal::alloc_debug_assert!((prev & !FORK_GATE_CLOSED) > 0);
+        alloc_debug_assert!((prev & !FORK_GATE_CLOSED) > 0);
     }
 }
 

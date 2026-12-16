@@ -5,6 +5,7 @@ use core::ptr;
 
 use crate::allocator::heap::{heap_get_or_init_theap, heap_peek_theap};
 use crate::allocator::thread_heap::{theap_decref, theap_incref};
+use crate::internal::alloc_debug_assert;
 use crate::pal::{self, ThreadSlot};
 use crate::types::{HeapPtr, PagePtr, THREADID_ABANDONED_MAPPED, ThreadHeap, ThreadHeapPtr};
 
@@ -107,7 +108,7 @@ pub(crate) unsafe fn page_associated_theap_peek(page: PagePtr) -> Option<ThreadH
         None => main_theap_tls_peek(),
         Some(heap) => unsafe { heap_theap_peek(heap) },
     };
-    crate::internal::alloc_debug_assert!(theap.is_none_or(|theap| {
+    alloc_debug_assert!(theap.is_none_or(|theap| {
         crate::allocator::init::current_thread_id()
             == unsafe { (*theap.tld_local().as_ptr()).thread_id }
     }));
@@ -149,15 +150,15 @@ pub(crate) fn main_theap_tls_set(theap: Option<ThreadHeapPtr>) {
 #[inline]
 pub(super) fn current_thread_id() -> usize {
     let tid = pal::thread_id().get();
-    crate::internal::alloc_debug_assert!(tid > 1);
-    crate::internal::alloc_debug_assert!(tid != THREADID_ABANDONED_MAPPED);
-    crate::internal::alloc_debug_assert!(tid.trailing_zeros() >= 2);
+    alloc_debug_assert!(tid > 1);
+    alloc_debug_assert!(tid != THREADID_ABANDONED_MAPPED);
+    alloc_debug_assert!(tid.trailing_zeros() >= 2);
     tid
 }
 
 pub(crate) unsafe fn theap_default_set(theap: ThreadHeapPtr) {
     let theap_old = ThreadHeapPtr::new(unsafe { default_theap_raw() });
-    crate::internal::alloc_debug_assert!(
+    alloc_debug_assert!(
         unsafe { (*theap.tld_local().as_ptr()).thread_id } == 0
             || unsafe { (*theap.tld_local().as_ptr()).thread_id }
                 == crate::allocator::init::current_thread_id()

@@ -2,6 +2,8 @@
 
 use core::num::NonZeroUsize;
 
+use super::alloc_debug_assert;
+
 const CHACHA_ROUNDS: usize = 20;
 const SIGMA: [u32; 4] = [
     u32::from_le_bytes(*b"expa"),
@@ -142,7 +144,7 @@ impl RandomCtx {
     /// Derives an independent stream keyed from `self` using `nonce`.
     #[inline(never)]
     pub(crate) fn split(&self, nonce: u64) -> Self {
-        crate::internal::alloc_debug_assert!(self.is_initialized());
+        alloc_debug_assert!(self.is_initialized());
         let mut child = Self {
             input: self.input,
             output: [0; 16],
@@ -153,9 +155,7 @@ impl RandomCtx {
         child.input[13] = 0;
         child.input[14] = nonce as u32;
         child.input[15] = (nonce >> 32) as u32;
-        crate::internal::alloc_debug_assert!(
-            self.input[14] != child.input[14] || self.input[15] != child.input[15]
-        );
+        alloc_debug_assert!(self.input[14] != child.input[14] || self.input[15] != child.input[15]);
         child.chacha_block();
         child
     }
@@ -163,7 +163,7 @@ impl RandomCtx {
     /// Returns the next non-zero random word from this generator.
     #[inline(never)]
     pub(crate) fn next_nonzero(&mut self) -> NonZeroUsize {
-        crate::internal::alloc_debug_assert!(self.is_initialized());
+        alloc_debug_assert!(self.is_initialized());
         loop {
             let r = ((self.chacha_next32() as usize) << 32) | (self.chacha_next32() as usize);
             if let Some(nz) = NonZeroUsize::new(r) {
@@ -209,7 +209,7 @@ fn os_random_weak() -> usize {
         x = shuffle(x);
         i += 1;
     }
-    crate::internal::alloc_debug_assert!(x != 0);
+    alloc_debug_assert!(x != 0);
     x
 }
 

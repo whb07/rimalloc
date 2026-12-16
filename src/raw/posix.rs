@@ -3,6 +3,7 @@
 #[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 use super::finish_aligned;
 use crate::allocator::aligned::alloc_aligned;
+use crate::internal::alloc_debug_assert;
 use crate::pal::{EINVAL, ENOMEM};
 use crate::types::ptr_is_aligned;
 use core::ffi::{c_int, c_void};
@@ -33,7 +34,7 @@ pub(super) unsafe fn posix_memalign(p: *mut *mut c_void, alignment: usize, size:
     if q.is_null() {
         return ENOMEM;
     }
-    crate::internal::alloc_debug_assert!(ptr_is_aligned(q, alignment));
+    alloc_debug_assert!(ptr_is_aligned(q, alignment));
     unsafe { *p = q };
     0
 }
@@ -46,7 +47,7 @@ pub(super) unsafe fn posix_memalign(p: *mut *mut c_void, alignment: usize, size:
 pub(super) unsafe fn memalign(alignment: usize, size: usize) -> *mut c_void {
     let p = finish_aligned(unsafe { alloc_aligned(size, alignment) }, alignment);
     if !p.is_null() {
-        crate::internal::alloc_debug_assert!(ptr_is_aligned(p, alignment));
+        alloc_debug_assert!(ptr_is_aligned(p, alignment));
     }
     p
 }
@@ -67,7 +68,7 @@ pub(super) unsafe fn valloc(size: usize) -> *mut c_void {
 #[cfg(rimalloc_export_libc_aliases)]
 pub(super) unsafe fn pvalloc(size: usize) -> *mut c_void {
     let psize = crate::allocator::os::os_page_size_typed().get();
-    crate::internal::alloc_debug_assert!(psize.is_power_of_two());
+    alloc_debug_assert!(psize.is_power_of_two());
     let mask = psize - 1;
     let Some(asize) = size.checked_add(mask).map(|v| v & !mask) else {
         crate::pal::set_errno(ENOMEM);

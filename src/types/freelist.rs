@@ -4,6 +4,7 @@ use core::ptr;
 
 use super::constants::Block;
 use super::ptr::BlockPtr;
+use crate::internal::alloc_debug_assert;
 
 /// Represents ownership state of a thread-free word.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,7 +81,7 @@ impl ThreadFreeWord {
     pub(crate) fn from_parts(head: Option<BlockPtr>, owned: ThreadFreeOwner) -> Self {
         let base = match head {
             Some(ptr) => {
-                crate::internal::alloc_debug_assert!((ptr.as_ptr().addr() & Self::OWNED_BIT) == 0);
+                alloc_debug_assert!((ptr.as_ptr().addr() & Self::OWNED_BIT) == 0);
                 ptr.as_ptr()
             }
             None => ptr::null_mut(),

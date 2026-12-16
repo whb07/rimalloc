@@ -14,6 +14,7 @@ use crate::allocator::page::{
     abandon_local_page, collect_retired_pages, free_active_page, free_full_page,
 };
 use crate::allocator::stats::AtomicStatCounter;
+use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocLock;
 use crate::pal::memcpy_fast;
 use crate::types::MemId;
@@ -51,7 +52,7 @@ pub(crate) unsafe fn should_guard_allocation(
             let theap = theap_ptr.as_ptr();
             let decision = (*theap).guarded.decide(size.get());
             if let Some(next_sample_count) = decision.next_sample_count() {
-                crate::internal::alloc_debug_assert!(theap_ptr.is_initialized());
+                alloc_debug_assert!(theap_ptr.is_initialized());
                 (*theap).guarded.set_sample_count(next_sample_count);
             }
             decision.is_guarded()
@@ -114,7 +115,7 @@ unsafe fn theap_visit_pages(
         // SAFETY: the safe loop bounds keep `i` within the selected fixed-bin range.
         let queue = unsafe { theap.page_queue(Bin::new_unchecked(i as u16)) };
         for current in unsafe { queue.iter() } {
-            crate::internal::alloc_debug_assert!(unsafe { current.theap() } == theap);
+            alloc_debug_assert!(unsafe { current.theap() } == theap);
             if crate::internal::DEBUG_MODE {
                 count += 1;
             }
@@ -124,9 +125,7 @@ unsafe fn theap_visit_pages(
         }
     }
 
-    crate::internal::alloc_debug_assert!(
-        !include_full || !crate::internal::DEBUG_MODE || count == total
-    );
+    alloc_debug_assert!(!include_full || !crate::internal::DEBUG_MODE || count == total);
     true
 }
 
@@ -140,7 +139,7 @@ unsafe fn collect_theap_page(
     // epoch permit validation, construction of the sole local capability, and
     // collection of the remote list into local page state in this exact order.
     let local_page = unsafe {
-        crate::internal::alloc_debug_assert!(page.theap() == theap.ptr());
+        alloc_debug_assert!(page.theap() == theap.ptr());
         let local_page = crate::types::LocalPage::new_unchecked(page);
         crate::allocator::page::collect_page_free_lists_local(
             &local_page,
@@ -170,7 +169,7 @@ unsafe fn collect_theap_page(
                 // local-page capability without duplicating it.
                 let full = unsafe { local_page.into_full_after_classification() };
                 let Ok(all_free) = full.try_mark_all_free() else {
-                    crate::internal::alloc_debug_assert!(false);
+                    alloc_debug_assert!(false);
                     return true;
                 };
                 // SAFETY: the repeated zero-used refinement and stable full classification prove
@@ -185,7 +184,7 @@ unsafe fn collect_theap_page(
                 // refine the sole local-page capability without duplicating it.
                 let active = unsafe { local_page.into_active_after_classification() };
                 let Ok(all_free) = active.try_mark_all_free() else {
-                    crate::internal::alloc_debug_assert!(false);
+                    alloc_debug_assert!(false);
                     return true;
                 };
                 // SAFETY: the repeated zero-used refinement and stable active classification prove
@@ -234,7 +233,7 @@ unsafe fn theap_merge_stats(theap: ThreadHeapPtr) {
     // and guarantees atomic-compatible access to the destination heap stats.
     unsafe {
         let Some(heap) = theap.heap() else {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             return;
         };
         (*heap.stats()).merge_local(&mut *theap.stats());
@@ -592,16 +591,14 @@ unsafe fn drain_theaps_with_retry<I: Iterator<Item = ThreadHeapPtr>>(
             let mut all_freed = true;
             for theap in iter_nodes() {
                 if policy == DetachLockPolicy::TldLocked {
-                    crate::internal::alloc_debug_assert!(unsafe {
-                        (*theap.as_ptr()).page_count == 0
-                    });
+                    alloc_debug_assert!(unsafe { (*theap.as_ptr()).page_count == 0 });
                 }
                 if !unsafe { free_theap(theap, policy) } {
                     all_freed = false;
                 }
             }
             if all_freed {
-                crate::internal::alloc_debug_assert!(is_empty());
+                alloc_debug_assert!(is_empty());
             }
             all_freed
         };
@@ -646,7 +643,7 @@ pub(crate) unsafe fn abandon_and_drain_tld_theaps(tld: TldPtr) {
         let _guard = tld.thread_heaps_lock().lock();
         for theap in lists::iter_tld(tld) {
             theap_collect_with_mode(theap, CollectMode::Abandon);
-            crate::internal::alloc_debug_assert!((*theap.as_ptr()).page_count == 0);
+            alloc_debug_assert!((*theap.as_ptr()).page_count == 0);
         }
     }
 

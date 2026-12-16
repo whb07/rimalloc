@@ -14,8 +14,8 @@ use crate::allocator::os::{
     os_alloc_aligned, os_alloc_aligned_at_offset, os_commit, os_free_with_commit,
     os_has_overcommit, os_has_virtual_reserve,
 };
-use crate::internal::align_up;
 use crate::internal::bitmap::BCHUNK_BITS;
+use crate::internal::{align_up, alloc_debug_assert};
 use crate::types::{ArenaPtr, MAX_ARENAS, OsMemPtr, SubprocPtr};
 
 fn align_managed_memory(start: *mut u8, size: usize) -> Option<(*mut u8, usize)> {
@@ -372,7 +372,7 @@ unsafe fn register_managed_arena(
     }
 
     let Some(typed_slice_count) = crate::types::SliceCount::from_usize(slice_count) else {
-        crate::internal::alloc_debug_assert!(false);
+        alloc_debug_assert!(false);
         return false;
     };
     // SAFETY: the caller's managed-memory contract covers this aligned range.

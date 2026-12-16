@@ -19,6 +19,7 @@ use crate::allocator::threadlocal::{
     thread_local_create, thread_local_free, thread_local_get, thread_local_reserve,
     thread_local_set,
 };
+use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocLock;
 use crate::types::{DiagnosticError, HeapMeta, HeapPtr, OwnedHeap, SubprocPtr, ThreadHeapPtr};
 
@@ -103,7 +104,7 @@ unsafe fn free_heap_meta(heap: OwnedHeap) {
     // owned page-table allocation before its terminal free; no cell is accessed
     // afterward.
     unsafe {
-        crate::internal::alloc_debug_assert!(!is_heap_main(heap));
+        alloc_debug_assert!(!is_heap_main(heap));
         let _lock = (*heap_raw).arena_pages_lock.lock();
         for arena_pages in &mut (*heap_raw).arena_pages {
             let pages = arena_pages.swap(ptr::null_mut(), Ordering::Relaxed);
@@ -224,7 +225,7 @@ unsafe fn heap_init_theap_slot(
         return None;
     };
     let published = thread_local_set(key, theap);
-    crate::internal::alloc_debug_assert!(published);
+    alloc_debug_assert!(published);
     Some(theap)
 }
 
@@ -253,7 +254,7 @@ pub(crate) unsafe fn heap_get_or_init_theap(heap: HeapPtr) -> Option<ThreadHeapP
         crate::allocator::init::main_theap_safe()
     } else {
         let Some(key) = (unsafe { (*heap.as_ptr()).theap }) else {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             error_message(
                 DiagnosticError::Corruption,
                 format_args!("no thread-local reserved for heap ({:p})\n", heap.as_ptr()),

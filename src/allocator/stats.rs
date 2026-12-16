@@ -1,6 +1,8 @@
 //! Process, heap, and thread-local allocator statistics.
 
 use crate::allocator::init::{heap_theap_peek, visit_heaps};
+#[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
+use crate::internal::alloc_debug_assert;
 #[cfg(rimalloc_os_process)]
 use crate::types::HeapPtr;
 
@@ -67,7 +69,7 @@ use render::stats_print;
 pub(crate) unsafe fn merge_heap_stats_to_subproc(heap: HeapPtr) {
     // SAFETY: the caller keeps the heap and its stable subprocess association live.
     let Some(subproc) = (unsafe { heap.subproc() }) else {
-        crate::internal::alloc_debug_assert!(false);
+        alloc_debug_assert!(false);
         return;
     };
     // SAFETY: both subprocess and heap remain live; `AtomicStats::merge_atomic` uses atomic ops.
@@ -89,7 +91,7 @@ pub(crate) fn subproc_stats_snapshot() -> LocalStats {
                 && let Some(theap) = heap_theap_peek(heap)
                 && let Some(theap_heap) = theap.heap()
             {
-                crate::internal::alloc_debug_assert!(theap_heap == heap);
+                alloc_debug_assert!(theap_heap == heap);
                 heap_stats.merge_local(&mut *theap.stats());
             }
             stats.add_atomic(heap_stats);

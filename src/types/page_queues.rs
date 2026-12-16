@@ -2,6 +2,7 @@
 
 use super::constants::PageQueueKind;
 use super::ptr::{PagePtr, PageQueuePtr};
+use crate::internal::alloc_debug_assert;
 use core::marker::PhantomData;
 
 #[derive(Debug)]
@@ -41,7 +42,7 @@ impl NormalPageQueue {
     /// sentinel, never the full queue).
     #[inline(always)]
     pub(crate) unsafe fn new_unchecked(ptr: PageQueuePtr) -> Self {
-        crate::internal::alloc_debug_assert!(unsafe { !(*ptr.as_ptr()).is_full() });
+        alloc_debug_assert!(unsafe { !(*ptr.as_ptr()).is_full() });
         Self(ptr)
     }
 

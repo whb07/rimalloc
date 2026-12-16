@@ -2,6 +2,7 @@ use core::ptr;
 
 use super::bins::{bin_from_block_size, direct_bin_from_size};
 use crate::allocator::init::PAGE_EMPTY;
+use crate::internal::alloc_debug_assert;
 use crate::types::{BIN_FULL, PagePtr, PageQueuePtr, SMALL_SIZE_MAX, ThreadHeapPtr};
 
 /// Unlink `page` from `queue` and clear `page`'s queue links.
@@ -38,7 +39,7 @@ unsafe fn push_front_node(queue: PageQueuePtr, page: PagePtr) {
         page.set_queue_next(first);
         page.set_queue_prev(None);
         if let Some(first) = first {
-            crate::internal::alloc_debug_assert!(first.queue_prev().is_none());
+            alloc_debug_assert!(first.queue_prev().is_none());
             first.set_queue_prev(Some(page));
             queue.set_first(Some(page));
         } else {
@@ -57,7 +58,7 @@ unsafe fn push_back_node(queue: PageQueuePtr, page: PagePtr) -> bool {
         page.set_queue_prev(last);
         page.set_queue_next(None);
         if let Some(last) = last {
-            crate::internal::alloc_debug_assert!(last.queue_next().is_none());
+            alloc_debug_assert!(last.queue_next().is_none());
             last.set_queue_next(Some(page));
             queue.set_last(Some(page));
             false
@@ -117,8 +118,8 @@ pub(crate) unsafe fn page_queue_remove(queue: PageQueuePtr, page_ptr: PagePtr) {
     // and existing topology stable while this read-only preflight verifies the removal domain and
     // snapshots the heap association used by the subsequent publication epoch.
     let theap_ptr = unsafe {
-        crate::internal::alloc_debug_assert!((*queue).count >= 1);
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!((*queue).count >= 1);
+        alloc_debug_assert!(
             (*queue)
                 .block_size()
                 .is_some_and(|sz| page_ptr.block_size() == sz)
@@ -136,7 +137,7 @@ pub(crate) unsafe fn page_queue_remove(queue: PageQueuePtr, page_ptr: PagePtr) {
     // retains the repeated endpoint reads used by the branch structure.
     unsafe {
         if unlink_node(queue_ptr, page_ptr) {
-            crate::internal::alloc_debug_assert!(theap_contains_queue(theap_ptr, queue_ptr));
+            alloc_debug_assert!(theap_contains_queue(theap_ptr, queue_ptr));
             sync_direct_page_cache(theap_ptr, queue_ptr);
         }
         (*theap).page_count -= 1;
@@ -169,9 +170,9 @@ unsafe fn push_page_internal(
     // SAFETY: the contract keeps the live page, owning heap, destination queue, classification,
     // and existing topology stable while this read-only preflight verifies the insertion domain.
     unsafe {
-        crate::internal::alloc_debug_assert!(page.theap() == theap.ptr());
-        crate::internal::alloc_debug_assert!(!queue.contains(page));
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(page.theap() == theap.ptr());
+        alloc_debug_assert!(!queue.contains(page));
+        alloc_debug_assert!(
             (*queue_raw)
                 .block_size()
                 .is_some_and(|sz| page.block_size() == sz)
@@ -291,13 +292,13 @@ pub(super) unsafe fn page_queue_move_to_front(
     // queue endpoints, and link metadata stable while this read-only preflight verifies identity
     // and snapshots the current queue front.
     unsafe {
-        crate::internal::alloc_debug_assert!(page_ptr.theap() == theap.ptr());
-        crate::internal::alloc_debug_assert!(queue.ptr() == queued.normal_queue().ptr());
+        alloc_debug_assert!(page_ptr.theap() == theap.ptr());
+        alloc_debug_assert!(queue.ptr() == queued.normal_queue().ptr());
         queue_ptr = queue.ptr();
         first = queue_ptr.first();
     }
     let Some(first) = first else {
-        crate::internal::alloc_debug_assert!(false);
+        alloc_debug_assert!(false);
         return queued;
     };
     if ptr::eq(first.as_ptr(), page) {
@@ -310,16 +311,16 @@ pub(super) unsafe fn page_queue_move_to_front(
     // front publication, then cache-publication order without changing either count or the full
     // flag. The typed witness remains the sole membership capability for the same page and queue.
     unsafe {
-        crate::internal::alloc_debug_assert!(first.queue_prev().is_none());
+        alloc_debug_assert!(first.queue_prev().is_none());
         if page_ptr.queue_prev().is_none() {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             return queued;
         }
         unlink_node(queue_ptr, page_ptr);
         push_front_node(queue_ptr, page_ptr);
         sync_direct_page_cache_typed(theap, queue);
 
-        crate::internal::alloc_debug_assert!(queue_ptr.first() == Some(page_ptr));
+        alloc_debug_assert!(queue_ptr.first() == Some(page_ptr));
         queued
     }
 }
@@ -353,13 +354,13 @@ pub(crate) unsafe fn page_queue_enqueue_from_raw(
     // geometry, owning-heap association, and adjacent links remain stable
     // while this preflight snapshots the source position.
     let theap_ptr = unsafe {
-        crate::internal::alloc_debug_assert!((*from).count >= 1);
+        alloc_debug_assert!((*from).count >= 1);
         #[cfg(debug_assertions)]
         {
             let bsize = page_ptr.block_size();
             let to_bsize = (*to).block_size();
             let from_bsize = (*from).block_size();
-            crate::internal::alloc_debug_assert!(
+            alloc_debug_assert!(
                 (to_bsize == Some(bsize) && (from_bsize == Some(bsize) || (*from).is_full()))
                     || (from_bsize == Some(bsize) && (*to).is_full())
                     || (page_ptr.is_huge() && ((*to).is_huge() || (*to).is_full()))
@@ -376,14 +377,14 @@ pub(crate) unsafe fn page_queue_enqueue_from_raw(
     // target-publication order.
     unsafe {
         if unlink_node(from_ptr, page_ptr) {
-            crate::internal::alloc_debug_assert!(theap_contains_queue(theap_ptr, from_ptr));
+            alloc_debug_assert!(theap_contains_queue(theap_ptr, from_ptr));
             sync_direct_page_cache(theap_ptr, from_ptr);
         }
         (*from).decrement_count();
 
         (*to).increment_count();
         if let Some(last) = to_ptr.last() {
-            crate::internal::alloc_debug_assert!(theap_ptr == last.theap());
+            alloc_debug_assert!(theap_ptr == last.theap());
         }
         if push_back_node(to_ptr, page_ptr) {
             sync_direct_page_cache(theap_ptr, to_ptr);
@@ -423,7 +424,7 @@ pub(super) unsafe fn theap_queue_index(
 /// `theap` must be valid, and `queue` must point to one of its page queues.
 unsafe fn sync_direct_page_cache(theap: ThreadHeapPtr, queue: PageQueuePtr) {
     unsafe {
-        crate::internal::alloc_debug_assert!(theap_contains_queue(theap, queue));
+        alloc_debug_assert!(theap_contains_queue(theap, queue));
         if let Some(queue) = crate::types::NormalPageQueue::new(queue) {
             let theap = crate::types::ThreadHeapLocal::new_unchecked(theap);
             sync_direct_page_cache_typed(theap, queue);
@@ -450,7 +451,7 @@ unsafe fn sync_direct_page_cache_typed(
     // SAFETY: the contract keeps this live normal queue's initialized block-size metadata readable
     // while excluding concurrent local queue mutation and heap teardown.
     let Some(block_size) = (unsafe { queue.ptr().block_size() }) else {
-        crate::internal::alloc_debug_assert!(false);
+        alloc_debug_assert!(false);
         return;
     };
     let size = block_size.get();
@@ -469,7 +470,6 @@ unsafe fn sync_direct_page_cache_typed(
 
     let direct_idx = direct_bin_from_size(size);
     let idx = direct_idx.as_usize();
-    crate::internal::alloc_debug_assert!(idx < crate::types::PAGES_DIRECT);
     let theap_ptr = theap.ptr();
     // SAFETY: the caller keeps the full direct cache initialized and stable under exclusive local
     // mutation; this is the single cache-slot read before the equality fast return.
@@ -480,7 +480,7 @@ unsafe fn sync_direct_page_cache_typed(
 
     let start = super::bins::direct_cache_start(bin_from_block_size(block_size).as_usize(), idx);
 
-    crate::internal::alloc_debug_assert!(start <= idx);
+    alloc_debug_assert!(start <= idx);
     // SAFETY: `start <= idx`, and `direct_idx` witnesses `idx` is in the direct-cache domain.
     let direct_start = unsafe { crate::types::DirectBin::new_unchecked(start as u16) };
     // SAFETY: the caller exclusively owns the live initialized direct cache; `direct_start` through

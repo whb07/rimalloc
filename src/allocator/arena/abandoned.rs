@@ -10,10 +10,17 @@ use super::arenas_free_page;
 use super::geometry::{PageArenaMembership, arena_page_at_slice, heap_arena_pages};
 use super::metadata::{alloc_arena_pages, arena_pages_size};
 use super::os_abandoned;
-use crate::allocator::init::{current_thread_id, is_heap_main};
+#[cfg(debug_assertions)]
+use crate::allocator::init::current_thread_id;
+use crate::allocator::init::is_heap_main;
 use crate::allocator::page::bin_from_block_size;
-use crate::internal::bitmap::{BinnedBitmap, Bitmap, ClaimDecision};
-use crate::types::{ArenaPages, ArenaPtr, HeapPtr, PAGE_ALIGN, PageFreeListOwner};
+use crate::internal::alloc_debug_assert;
+#[cfg(debug_assertions)]
+use crate::internal::bitmap::BinnedBitmap;
+use crate::internal::bitmap::{Bitmap, ClaimDecision};
+#[cfg(debug_assertions)]
+use crate::types::PAGE_ALIGN;
+use crate::types::{ArenaPages, ArenaPtr, HeapPtr, PageFreeListOwner};
 
 /// Release a claimed abandoned page, first collecting any remote frees.
 ///
@@ -29,23 +36,21 @@ pub(super) unsafe fn release_abandoned_claim(
     current_theap: crate::types::ThreadHeapLocal,
 ) -> crate::types::PageAbandonOutcome {
     let page_ptr = owned_page.page();
-    // SAFETY: the caller keeps the claimed abandoned page's initialized atomic
-    // owner word live for this invariant check.
-    crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_owned() });
-    // SAFETY: the caller guarantees the live page remains in abandoned state
-    // throughout collection and release.
-    crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
-    // SAFETY: current_theap and its TLD are caller-proven live initialized
-    // current-thread metadata for this synchronous ownership transition.
-    crate::internal::alloc_debug_assert!(unsafe {
-        current_thread_id() == (*current_theap.ptr().tld_local().as_ptr()).thread_id
-    });
+    #[cfg(debug_assertions)]
+    // SAFETY: the caller keeps the claimed abandoned page and current-thread TLD live and stable.
+    unsafe {
+        alloc_debug_assert!(page_ptr.is_owned());
+        alloc_debug_assert!(page_ptr.is_abandoned());
+        alloc_debug_assert!(
+            current_thread_id() == (*current_theap.ptr().tld_local().as_ptr()).thread_id
+        );
+    }
     // SAFETY: the caller keeps the page's aligned atomic thread-free field live
     // under the remote-publication protocol.
     let atomic_tf = unsafe { page_ptr.thread_free_cell() };
     let mut tf_old = atomic_tf.load_relaxed();
     loop {
-        crate::internal::alloc_debug_assert!(tf_old.is_owned());
+        alloc_debug_assert!(tf_old.is_owned());
         while tf_old.head().is_some() {
             // SAFETY: claimed ownership gives exclusive page-local metadata
             // access while remote producers touch only the atomic head.
@@ -78,7 +83,7 @@ pub(super) unsafe fn release_abandoned_claim(
                 // competing mutation is excluded and current_theap owns stats.
                 unsafe { arenas_reclaim_abandoned_page(&owned_page, Some(current_theap)) };
                 let Ok(all_free) = owned_page.try_mark_all_free() else {
-                    crate::internal::alloc_debug_assert!(false);
+                    alloc_debug_assert!(false);
                     return crate::types::PageAbandonOutcome::Abandoned;
                 };
                 // SAFETY: unabandon removed publication/accounting while the
@@ -89,7 +94,6 @@ pub(super) unsafe fn release_abandoned_claim(
             }
             tf_old = atomic_tf.load_relaxed();
         }
-        crate::internal::alloc_debug_assert!(tf_old.head().is_none());
         match atomic_tf.release_ownership(tf_old) {
             Ok(()) => return crate::types::PageAbandonOutcome::Abandoned,
             Err(observed) => tf_old = observed,
@@ -107,7 +111,7 @@ pub(super) unsafe fn arena_try_claim_abandoned_at(
     slice_index: usize,
     arena: ArenaPtr,
 ) -> ClaimDecision {
-    crate::internal::alloc_debug_assert!(
+    alloc_debug_assert!(
         // SAFETY: the caller keeps the live arena's initialized slice count
         // stable for validation of the typed index.
         slice_index < unsafe { (*arena.as_ptr()).slice_count }
@@ -163,7 +167,7 @@ pub(super) unsafe fn heap_ensure_arena_pages(
         let slice_count = unsafe { arena.slice_count() };
         let Ok(range) = crate::types::SliceRange::new(0, slice_count.get() as usize, slice_count)
         else {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             return None;
         };
         let (alloc_size, bitmap_base) = arena_pages_size(slice_count);
@@ -182,7 +186,7 @@ pub(super) unsafe fn heap_ensure_arena_pages(
         );
     }
     if is_heap_main(heap) {
-        crate::internal::alloc_debug_assert!(arena_pages.is_some());
+        alloc_debug_assert!(arena_pages.is_some());
     }
     arena_pages
 }
@@ -205,38 +209,29 @@ pub(crate) unsafe fn arenas_abandon_page(
     let page_ptr = page.page();
     let page_raw = page_ptr.as_ptr();
     let current_theap_raw = current_theap.ptr().as_ptr();
-    crate::internal::alloc_debug_assert!(crate::types::ptr_is_aligned(
-        // SAFETY: the owned witness keeps initialized page geometry live and
-        // stable; its slice start is readable for the alignment invariant.
-        unsafe { page_ptr.slice_start() },
-        PAGE_ALIGN
-    ));
-    // SAFETY: stable live page geometry provides a valid start address in the
-    // page-map domain and must resolve back to this exact metadata.
-    crate::internal::alloc_debug_assert!(
-        unsafe { crate::allocator::page_map::lookup_page(page_ptr.start().as_ptr()) }
-            == Some(page_ptr)
-    );
-    // SAFETY: OwnedAbandonedPage proves the live atomic owner claim remains set.
-    crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_owned() });
-    // SAFETY: the witness and caller contract keep the page's abandoned owner
-    // state stable through publication.
-    crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
-    // SAFETY: the caller stabilizes page-local accounting and guarantees this
-    // claimed abandon path is not the all-free terminal transition.
-    crate::internal::alloc_debug_assert!(!unsafe { page_ptr.all_free() });
-    // SAFETY: the caller detached this live page before creating the owned
-    // abandon witness and keeps both initialized queue links stable and empty.
-    crate::internal::alloc_debug_assert!(unsafe {
-        page_ptr.queue_next().is_none() && page_ptr.queue_prev().is_none()
-    });
+    #[cfg(debug_assertions)]
+    // SAFETY: the owned abandon witness and caller contract keep this detached, non-all-free
+    // page's geometry, page-map entry, ownership, and links live and stable.
+    unsafe {
+        alloc_debug_assert!(crate::types::ptr_is_aligned(
+            page_ptr.slice_start(),
+            PAGE_ALIGN
+        ));
+        alloc_debug_assert!(
+            crate::allocator::page_map::lookup_page(page_ptr.start().as_ptr()) == Some(page_ptr)
+        );
+        alloc_debug_assert!(page_ptr.is_owned());
+        alloc_debug_assert!(page_ptr.is_abandoned());
+        alloc_debug_assert!(!page_ptr.all_free());
+        alloc_debug_assert!(page_ptr.queue_next().is_none() && page_ptr.queue_prev().is_none());
+    }
 
     // SAFETY: the live claimed page retains its initialized former heap pointer
     // until abandon publication and stats reconciliation complete.
     let heap_ptr = unsafe { page_ptr.heap() };
     // SAFETY: current_theap is live initialized local metadata and its owning
     // heap association remains stable during this transition.
-    crate::internal::alloc_debug_assert!(Some(heap_ptr) == unsafe { current_theap.ptr().heap() });
+    alloc_debug_assert!(Some(heap_ptr) == unsafe { current_theap.ptr().heap() });
     // SAFETY: the caller keeps the page's initialized MemId stable until the
     // corresponding arena/OS abandoned publication branch completes.
     let is_arena = unsafe { (*page_raw).memid.is_arena() };
@@ -254,41 +249,34 @@ pub(crate) unsafe fn arenas_abandon_page(
         // SAFETY: the owned page, stable MemId/heap, and claimed state keep its
         // arena range/table membership live for the publication snapshot.
         let Some(membership) = (unsafe { PageArenaMembership::from_page(page_ptr) }) else {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             // SAFETY: invalid membership is outside the function contract, but
             // the claimed page and current thread heap remain live; release the
             // claim rather than leaking ownership in a non-asserting build.
             return unsafe { release_abandoned_claim(page, current_theap) };
         };
-        let arena = membership.arena().as_ptr();
         let range = membership.range();
         let slice_index = range.start_usize();
-        let slice_count = range.count_usize();
         let arena_pages = membership.arena_pages().as_ptr();
-        // SAFETY: claimed stable page metadata remains readable for the
-        // singleton invariant before publishing a normal abandoned-page bit.
-        crate::internal::alloc_debug_assert!(!unsafe { page_ptr.is_singleton() });
-        // SAFETY: the validated membership range indexes the live arena free
-        // bbitmap, which remains stable and must still mark these slices in use.
-        crate::internal::alloc_debug_assert!(unsafe {
-            BinnedBitmap::from_raw((*arena).slices_free).all_clear(slice_index, slice_count)
-        });
-        // SAFETY: claimed ownership stabilizes this page's initialized committed
-        // byte count for comparison with arena commitment publication.
-        let committed = unsafe { page_ptr.slice_committed() };
-        crate::internal::alloc_debug_assert!(
-            committed.is_some()
-                // SAFETY: the validated live arena committed bitmap covers this
-                // exact membership range and remains readable during claim.
-                || unsafe {
-                    Bitmap::from_raw((*arena).slices_committed).all_set(slice_index, slice_count)
-                }
-        );
-        // SAFETY: the validated live arena dirty bitmap covers this exact
-        // membership range and remains readable during publication.
-        crate::internal::alloc_debug_assert!(unsafe {
-            Bitmap::from_raw((*arena).slices_dirty).all_set(slice_index, slice_count)
-        });
+        #[cfg(debug_assertions)]
+        // SAFETY: claimed ownership and validated membership keep this page's metadata and
+        // arena free/committed/dirty bitmaps live and readable across `slice_index..+slice_count`.
+        unsafe {
+            let arena = membership.arena().as_ptr();
+            let slice_count = range.count_usize();
+            alloc_debug_assert!(!page_ptr.is_singleton());
+            alloc_debug_assert!(
+                BinnedBitmap::from_raw((*arena).slices_free).all_clear(slice_index, slice_count)
+            );
+            alloc_debug_assert!(
+                page_ptr.slice_committed().is_some()
+                    || Bitmap::from_raw((*arena).slices_committed)
+                        .all_set(slice_index, slice_count)
+            );
+            alloc_debug_assert!(
+                Bitmap::from_raw((*arena).slices_dirty).all_set(slice_index, slice_count)
+            );
+        }
 
         // SAFETY: the owned page keeps its aligned atomic thread-id field live;
         // this owner publication precedes the arena abandoned bit.
@@ -299,7 +287,7 @@ pub(crate) unsafe fn arenas_abandon_page(
         let was_clear = unsafe { Bitmap::from_raw((*arena_pages).pages_abandoned[bin.as_usize()]) }
             .set_bit(slice_index);
         let _ = was_clear;
-        crate::internal::alloc_debug_assert!(was_clear);
+        alloc_debug_assert!(was_clear);
         // SAFETY: heap and checked bin remain live; this atomic field is the
         // matching per-heap mapped-abandoned counter.
         unsafe {
@@ -342,26 +330,23 @@ pub(crate) unsafe fn arenas_reclaim_abandoned_page(
     let page_ptr = page.page();
     let page = page_ptr.as_ptr();
 
-    crate::internal::alloc_debug_assert!(crate::types::ptr_is_aligned(
-        // SAFETY: the owned witness keeps initialized page geometry live and
-        // stable; its slice start is readable for the alignment invariant.
-        unsafe { page_ptr.slice_start() },
-        PAGE_ALIGN
-    ));
-    // SAFETY: stable page geometry provides a valid start in the page-map
-    // domain and must resolve to this exact live metadata pointer.
-    crate::internal::alloc_debug_assert!(
-        unsafe { crate::allocator::page_map::lookup_page(page_ptr.start().as_ptr()) }
-            == Some(page_ptr)
-    );
-    // SAFETY: OwnedAbandonedPage proves the live atomic owner claim remains set.
-    crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_owned() });
-    // SAFETY: the witness and caller contract keep abandoned owner state stable
-    // until list/bitmap/accounting removal completes.
-    crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
-    crate::internal::alloc_debug_assert!(current_theap.is_none_or(|theap| unsafe {
-        current_thread_id() == (*theap.ptr().tld_local().as_ptr()).thread_id
-    }));
+    #[cfg(debug_assertions)]
+    // SAFETY: the owned witness and optional current-thread heap keep page geometry,
+    // page-map entry, ownership, and TLD live and stable.
+    unsafe {
+        alloc_debug_assert!(crate::types::ptr_is_aligned(
+            page_ptr.slice_start(),
+            PAGE_ALIGN
+        ));
+        alloc_debug_assert!(
+            crate::allocator::page_map::lookup_page(page_ptr.start().as_ptr()) == Some(page_ptr)
+        );
+        alloc_debug_assert!(page_ptr.is_owned());
+        alloc_debug_assert!(page_ptr.is_abandoned());
+        alloc_debug_assert!(current_theap.is_none_or(|theap| {
+            current_thread_id() == (*theap.ptr().tld_local().as_ptr()).thread_id
+        }));
+    }
 
     // SAFETY: claimed live page metadata retains its initialized owning heap
     // pointer until abandoned publication and stats are removed.
@@ -372,37 +357,34 @@ pub(crate) unsafe fn arenas_reclaim_abandoned_page(
     // SAFETY: active claimed ownership stabilizes the atomic owner word while
     // competing mutation is excluded for the mapped-abandoned state check.
     if unsafe { page_ptr.is_abandoned_mapped() } {
-        crate::internal::alloc_debug_assert!(is_arena);
+        alloc_debug_assert!(is_arena);
         // SAFETY: the claimed page's initialized block size remains stable for
         // the matching per-bin abandoned counter and bitmap selection.
         let bin = bin_from_block_size(unsafe { page_ptr.block_size() });
         // SAFETY: claimed page ownership and stable MemId/heap keep its arena
         // range, start bit, and owning table live for removal.
         let Some(membership) = (unsafe { PageArenaMembership::from_page(page_ptr) }) else {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             return;
         };
-        let arena = membership.arena().as_ptr();
         let range = membership.range();
         let slice_index = range.start_usize();
-        let slice_count = range.count_usize();
         let arena_pages = membership.arena_pages().as_ptr();
-        // SAFETY: validated membership indexes the live arena free bbitmap,
-        // which must still mark the owned page's slices unavailable.
-        crate::internal::alloc_debug_assert!(unsafe {
-            BinnedBitmap::from_raw((*arena).slices_free).all_clear(slice_index, slice_count)
-        });
-        // SAFETY: claimed ownership stabilizes the initialized committed-byte
-        // snapshot for comparison with arena commitment publication.
-        let committed = unsafe { page_ptr.slice_committed() };
-        crate::internal::alloc_debug_assert!(
-            committed.is_some()
-                // SAFETY: the validated live committed bitmap covers this exact
-                // membership range and remains readable during removal.
-                || unsafe {
-                    Bitmap::from_raw((*arena).slices_committed).all_set(slice_index, slice_count)
-                }
-        );
+        #[cfg(debug_assertions)]
+        // SAFETY: claimed ownership and validated membership keep the arena free and committed
+        // bitmaps live and readable across `slice_index..+slice_count`.
+        unsafe {
+            let arena = membership.arena().as_ptr();
+            let slice_count = range.count_usize();
+            alloc_debug_assert!(
+                BinnedBitmap::from_raw((*arena).slices_free).all_clear(slice_index, slice_count)
+            );
+            alloc_debug_assert!(
+                page_ptr.slice_committed().is_some()
+                    || Bitmap::from_raw((*arena).slices_committed)
+                        .all_set(slice_index, slice_count)
+            );
+        }
         // SAFETY: validated membership selects the live per-bin abandoned
         // bitmap and in-range start bit, which this owned transition clears once.
         unsafe { Bitmap::from_raw((*arena_pages).pages_abandoned[bin.as_usize()]) }

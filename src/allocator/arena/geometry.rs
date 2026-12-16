@@ -4,6 +4,7 @@
 //! narrow arena-local module while preserving the existing C ABI exports.
 
 use super::{ARENA_SLICE_SIZE, size_of_slices};
+use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::Bitmap;
 use crate::types::{ArenaPages, ArenaPtr, HeapPtr, Page, PagePtr};
 
@@ -56,7 +57,7 @@ impl PageArenaMembership {
         let page_raw = page.as_ptr();
         // SAFETY: the caller keeps the owned page metadata live with an
         // initialized atomic ownership word for this predicate.
-        crate::internal::alloc_debug_assert!(unsafe { page.is_owned() });
+        alloc_debug_assert!(unsafe { page.is_owned() });
         // SAFETY: the caller stabilizes this live page's initialized MemId for
         // the complete membership lookup.
         let arena_mem = (unsafe { (*page_raw).memid.as_arena() })?;
@@ -143,7 +144,7 @@ pub(super) unsafe fn arena_slice_start(
     slice_index: usize,
 ) -> crate::types::SliceStart {
     let arena_raw = arena.as_ptr();
-    crate::internal::alloc_debug_assert!(
+    alloc_debug_assert!(
         // SAFETY: the caller keeps the initialized live arena prefix and its
         // slice count stable for the bounds assertion.
         slice_index < unsafe { (*arena_raw).slice_count }
@@ -162,7 +163,7 @@ pub(super) unsafe fn arena_slice_start(
 /// `pages_meta` array, and `slice_index` must be in range.
 pub(super) unsafe fn arena_page_at_slice(arena: ArenaPtr, slice_index: usize) -> PagePtr {
     let arena = arena.as_ptr();
-    crate::internal::alloc_debug_assert!(
+    alloc_debug_assert!(
         // SAFETY: the caller keeps the live arena's initialized slice count
         // stable for this bounds assertion.
         slice_index < unsafe { (*arena).slice_count }
@@ -170,7 +171,7 @@ pub(super) unsafe fn arena_page_at_slice(arena: ArenaPtr, slice_index: usize) ->
     // SAFETY: every initialized arena owns a non-null `pages_meta` array with
     // one aligned `Page` entry per slice index.
     let pages_meta = unsafe { (*arena).pages_meta };
-    crate::internal::alloc_debug_assert!(!pages_meta.is_null());
+    alloc_debug_assert!(!pages_meta.is_null());
     unsafe { PagePtr::new_unchecked(pages_meta.add(slice_index)) }
 }
 
@@ -180,9 +181,7 @@ pub(super) unsafe fn create_arena_memid(
 ) -> crate::types::MemId {
     let arena_raw = arena.as_ptr();
     let slice_index = range.start_usize();
-    let slice_count = range.count_usize();
-    crate::internal::alloc_debug_assert!(slice_count > 0);
-    crate::internal::alloc_debug_assert!(slice_index < unsafe { (*arena_raw).slice_count });
+    alloc_debug_assert!(slice_index < unsafe { (*arena_raw).slice_count });
     crate::types::MemId::arena(
         arena,
         range,
@@ -202,11 +201,11 @@ fn page_full_size_from_base(
     };
     let base_addr = base.as_ptr().addr();
     let page_addr = page_raw.addr();
-    crate::internal::alloc_debug_assert!(base_addr <= page_addr);
+    alloc_debug_assert!(base_addr <= page_addr);
     let Some(presize) = page_addr.checked_sub(base_addr) else {
         return crate::types::ReservedBytes::new(0);
     };
-    crate::internal::alloc_debug_assert!(os_size >= presize);
+    alloc_debug_assert!(os_size >= presize);
     crate::types::ReservedBytes::new(os_size.saturating_sub(presize))
 }
 

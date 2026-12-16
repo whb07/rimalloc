@@ -5,8 +5,8 @@ use core::ptr;
 
 use super::geometry::{arena_page_at_slice, heap_arena_pages};
 use super::{ArenaRingIter, arenas_free_page, arenas_reclaim_abandoned_page};
-use crate::internal::DEBUG_MODE;
 use crate::internal::bitmap::Bitmap;
+use crate::internal::{DEBUG_MODE, alloc_debug_assert};
 use crate::types::{ArenaIndex, BIN_COUNT, HeapPtr, OwnedHeap, Page, PagePtr};
 
 /// Makes a page's blocks writable again before it is released with blocks
@@ -64,7 +64,7 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
         } else {
             let abandoned = unsafe { crate::types::AbandonedPage::new_unchecked(page_ptr) };
             let Ok(owned) = abandoned.try_claim_ownership() else {
-                crate::internal::alloc_debug_assert!(false);
+                alloc_debug_assert!(false);
                 return;
             };
             owned
@@ -98,11 +98,12 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     // SAFETY: drain remote frees published before the epoch under the claimed abandoned
     // witness, so the page's free lists are consistent when it is released.
     unsafe { crate::allocator::page::collect_page_free_lists_abandoned(&owned, false) };
-    // SAFETY: the abandoned branch claimed ownership before typed unabandon, while the local branch
-    // idempotently set the owner bit before detaching and marking the page abandoned.
-    crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
-    // SAFETY: exclusive deletion keeps the initialized atomic owner bit set after either transition.
-    crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_owned() });
+    #[cfg(debug_assertions)]
+    // SAFETY: both branches above leave the page abandoned and exclusively owned.
+    unsafe {
+        alloc_debug_assert!(page_ptr.is_abandoned());
+        alloc_debug_assert!(page_ptr.is_owned());
+    }
 
     // SAFETY: claimed ownership keeps the used count stable. Whatever is still allocated is
     // released with the page, so the count is reset first; the detached, abandoned, owned page
@@ -158,18 +159,18 @@ pub(crate) unsafe fn destroy_heap_pages(heap: &OwnedHeap) {
                     .load(core::sync::atomic::Ordering::Acquire)
             };
             if !arena_pages.is_null() {
-                crate::internal::alloc_debug_assert!(unsafe {
+                alloc_debug_assert!(unsafe {
                     Bitmap::from_raw((*arena_pages).pages).is_all_clear()
                 });
             }
         }
-        crate::internal::alloc_debug_assert!(unsafe { super::os_abandoned::is_empty(heap_ptr) });
+        alloc_debug_assert!(unsafe { super::os_abandoned::is_empty(heap_ptr) });
         for i in 0..BIN_COUNT {
             let Some(bin) = crate::types::Bin::new(i as u16) else {
-                crate::internal::alloc_debug_assert!(false);
+                alloc_debug_assert!(false);
                 continue;
             };
-            crate::internal::alloc_debug_assert!(unsafe {
+            alloc_debug_assert!(unsafe {
                 heap_ptr
                     .abandoned_count_cell(bin)
                     .load(core::sync::atomic::Ordering::Relaxed)

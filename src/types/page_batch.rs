@@ -1,5 +1,6 @@
 //! Linear ownership values for detached, page-homogeneous block chains.
 
+use crate::internal::alloc_debug_assert;
 use crate::types::{
     AvailableFreeList, BatchLen, BlockPtr, LocalFreeList, PageBlockLayout, PageCapacity,
     PageFreeListOwner, PagePtr, UsedBlockCount,
@@ -185,12 +186,12 @@ impl RemoteFreeBatch {
         current: LocalFreeList,
     ) {
         let owner = owner.page();
-        crate::internal::alloc_debug_assert!(owner == self.0.page);
+        alloc_debug_assert!(owner == self.0.page);
         unsafe { self.0.tail.set_next(owner, current.head()) };
         unsafe {
             owner.set_local_free(LocalFreeList::from_head(self.0.head));
             let used = owner.used();
-            crate::internal::alloc_debug_assert!(used.get() >= self.0.len.get());
+            alloc_debug_assert!(used.get() >= self.0.len.get());
             owner.set_used(UsedBlockCount::new(
                 used.get().wrapping_sub(self.0.len.get()),
             ));
@@ -208,7 +209,7 @@ impl LocalFreeBatch {
         available: AvailableFreeList,
     ) -> AvailableFreeList {
         let owner = owner.page();
-        crate::internal::alloc_debug_assert!(owner == self.0.page);
+        alloc_debug_assert!(owner == self.0.page);
         unsafe { self.0.tail.set_next(owner, available.head()) };
         AvailableFreeList::from_head(self.0.head)
     }

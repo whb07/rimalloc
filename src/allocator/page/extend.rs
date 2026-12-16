@@ -6,7 +6,7 @@ use core::ptr;
 
 use crate::allocator::os::{os_commit, os_page_size_typed};
 use crate::allocator::thread_heap::theap_random_next;
-use crate::internal::{SECURE_MODE, align_up};
+use crate::internal::{SECURE_MODE, align_up, alloc_debug_assert};
 use crate::types::{
     Block, PAGE_MIN_COMMIT_SIZE, PageBlockLayout, PageBlockRange, PagePtr, STATS_ENABLED,
 };
@@ -34,22 +34,20 @@ unsafe fn extend_free_list_secure(
     if !SECURE_MODE {
         // SAFETY: the caller exclusively stabilizes the initialized available-list head. Keeping
         // this read in the assertion operand preserves assertion-only evaluation and read order.
-        crate::internal::alloc_debug_assert!(unsafe { page.free().is_empty() });
+        alloc_debug_assert!(unsafe { page.free().is_empty() });
         // SAFETY: the same live page's local-list head remains stable and is read only after the
         // available-list assertion, exactly as required by the secure builder preflight.
-        crate::internal::alloc_debug_assert!(unsafe { page.local_free().is_empty() });
+        alloc_debug_assert!(unsafe { page.local_free().is_empty() });
     }
     // SAFETY: the caller keeps the live initialized page counts stable through partition setup.
     let capacity = unsafe { page.capacity() };
     // SAFETY: the same stable count snapshot permits the assertion-only reserved read after
     // capacity; the caller guarantees the extension stays within the page's reserved range.
-    crate::internal::alloc_debug_assert!(
-        capacity.as_usize() + extend <= unsafe { page.reserved().as_usize() }
-    );
+    alloc_debug_assert!(capacity.as_usize() + extend <= unsafe { page.reserved().as_usize() });
     let shift = (extend.ilog2() as usize).min(MAX_SLICE_SHIFT);
     let slice_count = 1usize << shift;
     let slice_extend = extend / slice_count;
-    crate::internal::alloc_debug_assert!(slice_extend >= 1);
+    alloc_debug_assert!(slice_extend >= 1);
 
     let mut blocks = [ptr::null_mut::<Block>(); 1 << MAX_SLICE_SHIFT];
     let mut counts = [0usize; 1 << MAX_SLICE_SHIFT];
@@ -131,10 +129,10 @@ unsafe fn extend_free_list_linear(page: crate::types::PagePtr, block_range: Page
     if !SECURE_MODE {
         // SAFETY: the caller exclusively stabilizes the initialized available-list head. Keeping
         // this read in the assertion operand preserves assertion-only evaluation and read order.
-        crate::internal::alloc_debug_assert!(unsafe { page.free().is_empty() });
+        alloc_debug_assert!(unsafe { page.free().is_empty() });
         // SAFETY: the same live page's local-list head remains stable and is read only after the
         // available-list assertion, exactly as required by the sequential builder preflight.
-        crate::internal::alloc_debug_assert!(unsafe { page.local_free().is_empty() });
+        alloc_debug_assert!(unsafe { page.local_free().is_empty() });
     }
     let start = block_range.first();
     let last = block_range.last();
@@ -182,10 +180,10 @@ pub(super) unsafe fn page_extend_free(
         // SAFETY: the caller exclusively owns the live page's initialized available-list head. This
         // remains the first list read before the assertion and local-list check.
         let free_empty = unsafe { page_ptr.free().is_empty() };
-        crate::internal::alloc_debug_assert!(free_empty);
+        alloc_debug_assert!(free_empty);
         // SAFETY: the same page's initialized local-list head remains stable. Keeping this read in
         // the assertion operand preserves its original assertion-only evaluation.
-        crate::internal::alloc_debug_assert!(unsafe { page_ptr.local_free().is_empty() });
+        alloc_debug_assert!(unsafe { page_ptr.local_free().is_empty() });
         if !free_empty {
             return true;
         }
@@ -209,18 +207,18 @@ pub(super) unsafe fn page_extend_free(
     };
     let extend = usize::from(extend.get());
 
-    crate::internal::alloc_debug_assert!(extend > 0);
-    crate::internal::alloc_debug_assert!(extend + capacity.as_usize() <= reserved.as_usize());
-    crate::internal::alloc_debug_assert!(u16::try_from(extend).is_ok());
+    alloc_debug_assert!(extend > 0);
+    alloc_debug_assert!(extend + capacity.as_usize() <= reserved.as_usize());
+    alloc_debug_assert!(u16::try_from(extend).is_ok());
 
     // SAFETY: the caller keeps the initialized page start/block-size/reserved geometry and backing
     // stable; `block_size` is the value snapshotted from this same page.
     let Some(block_layout) = (unsafe { PageBlockLayout::from_page(page_ptr, block_size) }) else {
-        crate::internal::alloc_debug_assert!(false);
+        alloc_debug_assert!(false);
         return false;
     };
     let Some(block_range) = block_layout.nonempty_range(capacity.as_usize(), extend) else {
-        crate::internal::alloc_debug_assert!(false);
+        alloc_debug_assert!(false);
         return false;
     };
     // SAFETY: the caller keeps this live page's initialized committed boundary stable for this
@@ -236,7 +234,7 @@ pub(super) unsafe fn page_extend_free(
         if needed_commit > committed.get() {
             // SAFETY: initialized OS configuration remains stable through this assertion-only page
             // size read.
-            crate::internal::alloc_debug_assert!(
+            alloc_debug_assert!(
                 (needed_commit - committed.get()).is_multiple_of(os_page_size_typed().get())
             );
             // SAFETY: this coherent commit-and-publication epoch covers a page-backed range derived

@@ -11,6 +11,7 @@ use core::ops::ControlFlow;
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use super::alloc_debug_assert;
 use crate::allocator::arena::ARENA_BCHUNK_BITS;
 
 mod bfield;
@@ -142,7 +143,7 @@ impl Bitmap {
         if layout.bytes == 0 {
             return;
         }
-        crate::internal::alloc_debug_assert!(layout.chunk_count <= BITMAP_MAX_CHUNK_COUNT);
+        alloc_debug_assert!(layout.chunk_count <= BITMAP_MAX_CHUNK_COUNT);
         unsafe {
             (*ptr::addr_of!((*ptr).chunk_count)).store(layout.chunk_count, Ordering::Release);
         }
@@ -192,7 +193,7 @@ impl BinnedBitmap {
         if layout.bytes == 0 {
             return;
         }
-        crate::internal::alloc_debug_assert!(layout.chunk_count <= BITMAP_MAX_CHUNK_COUNT);
+        alloc_debug_assert!(layout.chunk_count <= BITMAP_MAX_CHUNK_COUNT);
         unsafe {
             (*ptr::addr_of!((*ptr).chunk_count)).store(layout.chunk_count, Ordering::Release);
             (*ptr::addr_of!((*ptr).bit_count)).store(bit_count, Ordering::Release);
@@ -351,7 +352,7 @@ enum ChunkFindClear {
 impl BitChunk {
     #[inline]
     fn set_bit(&self, cidx: usize) -> bool {
-        crate::internal::alloc_debug_assert!(cidx < BCHUNK_BITS);
+        alloc_debug_assert!(cidx < BCHUNK_BITS);
         atomic_set_mask(
             &self.bfields[cidx / BFIELD_BITS],
             1usize << (cidx % BFIELD_BITS),
@@ -360,16 +361,16 @@ impl BitChunk {
 
     #[inline]
     fn set_range_up_to_field(&self, cidx: usize, n: usize) -> bool {
-        crate::internal::alloc_debug_assert!(cidx < BCHUNK_BITS);
-        crate::internal::alloc_debug_assert!(n > 0 && n <= BFIELD_BITS);
+        alloc_debug_assert!(cidx < BCHUNK_BITS);
+        alloc_debug_assert!(n > 0 && n <= BFIELD_BITS);
         let field = cidx / BFIELD_BITS;
         let idx = cidx % BFIELD_BITS;
         if idx + n <= BFIELD_BITS {
             atomic_set_mask(&self.bfields[field], field_mask(n, idx))
         } else {
             let first = BFIELD_BITS - idx;
-            crate::internal::alloc_debug_assert!(first < n);
-            crate::internal::alloc_debug_assert!(field + 1 < BCHUNK_FIELDS);
+            alloc_debug_assert!(first < n);
+            alloc_debug_assert!(field + 1 < BCHUNK_FIELDS);
             let newly_set1 = atomic_set_mask(&self.bfields[field], field_mask(first, idx));
             let newly_set2 = atomic_set_mask(&self.bfields[field + 1], field_mask(n - first, 0));
             newly_set1 && newly_set2
@@ -378,7 +379,7 @@ impl BitChunk {
 
     #[inline(never)]
     fn set_range_multi(&self, cidx: usize, n: usize) -> bool {
-        crate::internal::alloc_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
+        alloc_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
         let mut all_newly_set = true;
         for (field, mask) in FieldMasks::new(cidx, n) {
             all_newly_set &= atomic_set_mask(&self.bfields[field], mask);
@@ -388,7 +389,7 @@ impl BitChunk {
 
     #[inline]
     fn set_range(&self, cidx: usize, n: usize) -> bool {
-        crate::internal::alloc_debug_assert!(n > 0 && n <= BCHUNK_BITS);
+        alloc_debug_assert!(n > 0 && n <= BCHUNK_BITS);
         if n == 1 {
             self.set_bit(cidx)
         } else if n <= BFIELD_BITS {
@@ -400,7 +401,7 @@ impl BitChunk {
 
     #[inline]
     fn clear_bit(&self, cidx: usize) -> ClearOutcome {
-        crate::internal::alloc_debug_assert!(cidx < BCHUNK_BITS);
+        alloc_debug_assert!(cidx < BCHUNK_BITS);
         atomic_clear_mask(
             &self.bfields[cidx / BFIELD_BITS],
             1usize << (cidx % BFIELD_BITS),
@@ -409,7 +410,7 @@ impl BitChunk {
 
     #[inline(never)]
     fn clear_range_multi(&self, cidx: usize, n: usize) -> ClearOutcome {
-        crate::internal::alloc_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
+        alloc_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
         let mut all_were_set = true;
         let mut maybe_all_clear = true;
         for (field, mask) in FieldMasks::new(cidx, n) {
@@ -425,7 +426,7 @@ impl BitChunk {
 
     #[inline]
     fn clear_range(&self, cidx: usize, n: usize) -> ClearOutcome {
-        crate::internal::alloc_debug_assert!(n > 0 && n <= BCHUNK_BITS);
+        alloc_debug_assert!(n > 0 && n <= BCHUNK_BITS);
         if n == 1 {
             self.clear_bit(cidx)
         } else {
@@ -435,7 +436,7 @@ impl BitChunk {
 
     #[inline]
     fn popcount_range(&self, cidx: usize, n: usize) -> usize {
-        crate::internal::alloc_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
+        alloc_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
         let field = cidx / BFIELD_BITS;
         let idx = cidx % BFIELD_BITS;
         if n == 1 {
@@ -451,7 +452,7 @@ impl BitChunk {
 
     #[inline]
     fn all_in_state(&self, cidx: usize, n: usize, expected_set: bool) -> bool {
-        crate::internal::alloc_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
+        alloc_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
         let field = cidx / BFIELD_BITS;
         let idx = cidx % BFIELD_BITS;
         if n == 1 {
@@ -466,8 +467,8 @@ impl BitChunk {
 
     #[inline]
     fn try_clear_up_to_field(&self, cidx: usize, n: usize) -> TryClear {
-        crate::internal::alloc_debug_assert!(cidx < BCHUNK_BITS);
-        crate::internal::alloc_debug_assert!(n > 0 && n <= BFIELD_BITS);
+        alloc_debug_assert!(cidx < BCHUNK_BITS);
+        alloc_debug_assert!(n > 0 && n <= BFIELD_BITS);
         let field = cidx / BFIELD_BITS;
         let idx = cidx % BFIELD_BITS;
         if idx + n <= BFIELD_BITS {
@@ -477,8 +478,8 @@ impl BitChunk {
             }
         } else {
             let first = BFIELD_BITS - idx;
-            crate::internal::alloc_debug_assert!(first < n);
-            crate::internal::alloc_debug_assert!(field + 1 < BCHUNK_FIELDS);
+            alloc_debug_assert!(first < n);
+            alloc_debug_assert!(field + 1 < BCHUNK_FIELDS);
             let mask1 = field_mask(first, idx);
             let Some(field1_clear) = atomic_try_clear_mask(&self.bfields[field], mask1) else {
                 return TryClear::Contended;
@@ -495,7 +496,7 @@ impl BitChunk {
 
     #[inline(never)]
     fn try_clear_multi(&self, cidx: usize, n: usize) -> TryClear {
-        crate::internal::alloc_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
+        alloc_debug_assert!(n > 0 && cidx + n <= BCHUNK_BITS);
         let mut maybe_all_clear = true;
         for (cleared_fields, (field, mask)) in FieldMasks::new(cidx, n).enumerate() {
             let res = if mask == !0usize {
@@ -528,7 +529,7 @@ impl BitChunk {
 
     #[inline]
     fn try_clear_range(&self, cidx: usize, n: usize) -> TryClear {
-        crate::internal::alloc_debug_assert!(n > 0);
+        alloc_debug_assert!(n > 0);
         if n <= BFIELD_BITS {
             self.try_clear_up_to_field(cidx, n)
         } else {
@@ -544,7 +545,7 @@ impl BitChunk {
                 && atomic_try_clear_mask_of(field, 1usize << idx, word).is_some()
             {
                 let cidx = (i * BFIELD_BITS) + idx;
-                crate::internal::alloc_debug_assert!(cidx < BCHUNK_BITS);
+                alloc_debug_assert!(cidx < BCHUNK_BITS);
                 return Some(cidx);
             }
         }
@@ -557,11 +558,11 @@ impl BitChunk {
             let word = field.load(Ordering::Relaxed);
             let has_set8 = (((!word).wrapping_sub(BFIELD_LO_BIT8)) & (word & BFIELD_HI_BIT8)) >> 7;
             if let Some(idx) = least_bit(has_set8) {
-                crate::internal::alloc_debug_assert!(idx <= BFIELD_BITS - 8);
-                crate::internal::alloc_debug_assert!(idx.is_multiple_of(8));
+                alloc_debug_assert!(idx <= BFIELD_BITS - 8);
+                alloc_debug_assert!(idx.is_multiple_of(8));
                 if atomic_try_clear_mask_of(field, 0xFFusize << idx, word).is_some() {
                     let cidx = (i * BFIELD_BITS) + idx;
-                    crate::internal::alloc_debug_assert!(cidx + 8 <= BCHUNK_BITS);
+                    alloc_debug_assert!(cidx + 8 <= BCHUNK_BITS);
                     return Some(cidx);
                 }
             }
@@ -584,11 +585,11 @@ impl BitChunk {
                     break;
                 }
                 let bmask = mask << idx;
-                crate::internal::alloc_debug_assert!(bmask >> idx == mask);
+                alloc_debug_assert!(bmask >> idx == mask);
                 if (word & bmask) == bmask {
                     if atomic_try_clear_mask_of(&self.bfields[i], bmask, word0).is_some() {
                         let cidx = (i * BFIELD_BITS) + idx;
-                        crate::internal::alloc_debug_assert!(cidx + n <= BCHUNK_BITS);
+                        alloc_debug_assert!(cidx + n <= BCHUNK_BITS);
                         return ChunkFindClear::Found { cidx, rolled_back };
                     }
                     word0 = self.bfields[i].load(Ordering::Acquire);
@@ -607,7 +608,7 @@ impl BitChunk {
                         let cidx = (i * BFIELD_BITS) + (BFIELD_BITS - post);
                         match self.try_clear_up_to_field(cidx, n) {
                             TryClear::Cleared(_) => {
-                                crate::internal::alloc_debug_assert!(cidx + n <= BCHUNK_BITS);
+                                alloc_debug_assert!(cidx + n <= BCHUNK_BITS);
                                 return ChunkFindClear::Found { cidx, rolled_back };
                             }
                             TryClear::RolledBack => rolled_back = true,
@@ -657,7 +658,7 @@ impl BitChunk {
             if m == 0 {
                 match self.try_clear_range(cidx, n) {
                     TryClear::Cleared(_) => {
-                        crate::internal::alloc_debug_assert!(cidx + n <= BCHUNK_BITS);
+                        alloc_debug_assert!(cidx + n <= BCHUNK_BITS);
                         return ChunkFindClear::Found { cidx, rolled_back };
                     }
                     TryClear::RolledBack => rolled_back = true,
@@ -671,7 +672,7 @@ impl BitChunk {
 
     #[inline]
     fn clear_once_set(&self, cidx: usize) {
-        crate::internal::alloc_debug_assert!(cidx < BCHUNK_BITS);
+        alloc_debug_assert!(cidx < BCHUNK_BITS);
         atomic_clear_once_set(&self.bfields[cidx / BFIELD_BITS], cidx % BFIELD_BITS);
     }
 
@@ -714,9 +715,9 @@ impl BitmapRef<'_> {
 
     #[inline]
     fn clamp_range(&self, idx: usize, n: usize) -> Option<usize> {
-        crate::internal::alloc_debug_assert!(n > 0);
+        alloc_debug_assert!(n > 0);
         let max_bits = self.max_bits();
-        crate::internal::alloc_debug_assert!(idx + n <= max_bits);
+        alloc_debug_assert!(idx + n <= max_bits);
         if idx >= max_bits {
             None
         } else {
@@ -726,7 +727,7 @@ impl BitmapRef<'_> {
 
     /// Non-concurrent bulk set used right after initialization.
     pub(crate) fn init_set_range(&self, idx: usize, mut n: usize) {
-        crate::internal::alloc_debug_assert!(n > 0 && idx + n <= self.max_bits());
+        alloc_debug_assert!(n > 0 && idx + n <= self.max_bits());
         let mut chunk_idx = idx / BCHUNK_BITS;
         let cidx = idx % BCHUNK_BITS;
         let ccount = (cidx + n).div_ceil(BCHUNK_BITS);
@@ -749,7 +750,7 @@ impl BitmapRef<'_> {
         }
 
         if n > 0 {
-            crate::internal::alloc_debug_assert!(n < BCHUNK_BITS);
+            alloc_debug_assert!(n < BCHUNK_BITS);
             self.chunks[chunk_idx].set_range(0, n);
         }
     }
@@ -797,7 +798,7 @@ impl BitmapRef<'_> {
 
     /// Spins until bit `idx` becomes set by another thread, then clears it.
     pub(crate) fn clear_once_set(&self, idx: usize) {
-        crate::internal::alloc_debug_assert!(idx < self.max_bits());
+        alloc_debug_assert!(idx < self.max_bits());
         self.chunks[idx / BCHUNK_BITS].clear_once_set(idx % BCHUNK_BITS);
     }
 
@@ -870,18 +871,18 @@ impl BitmapRef<'_> {
             };
             for eidx in CycleBits::new(cmap_entry, tseq % 8, hi + 1) {
                 let chunk_idx = (i * BFIELD_BITS) + eidx;
-                crate::internal::alloc_debug_assert!(chunk_idx < self.chunk_count());
+                alloc_debug_assert!(chunk_idx < self.chunk_count());
                 let _irq_guard = crate::pal::IrqGuard::enter();
                 if let Some(cidx) = self.chunks[chunk_idx].try_find_and_clear_one() {
                     let bit_idx = (chunk_idx * BCHUNK_BITS) + cidx;
-                    crate::internal::alloc_debug_assert!(bit_idx < self.max_bits());
+                    alloc_debug_assert!(bit_idx < self.max_bits());
                     match claim(bit_idx) {
                         ClaimDecision::Claimed => return Some(bit_idx),
                         ClaimDecision::DeclineAndRestore => {
                             // Restore both the chunk bit and its chunkmap summary bit so a
                             // concurrent empty-chunk clear cannot hide this bit from scans.
                             let was_clear = self.set_bit(bit_idx);
-                            crate::internal::alloc_debug_assert!(was_clear);
+                            alloc_debug_assert!(was_clear);
                         }
                     }
                 } else {
@@ -905,7 +906,7 @@ impl BitmapRef<'_> {
             return ControlFlow::Continue(());
         }
         let end = idx + n;
-        crate::internal::alloc_debug_assert!(end <= self.max_bits());
+        alloc_debug_assert!(end <= self.max_bits());
         let mut cur = idx;
         let mut run_start: Option<usize> = None;
         while cur < end {
@@ -998,9 +999,9 @@ impl BitmapRef<'_> {
                     let rng = (!(b >> bidx)).trailing_zeros() as usize;
                     rngcount += rng;
                     let idx = base_idx + bidx;
-                    crate::internal::alloc_debug_assert!((1..=BFIELD_BITS).contains(&rng));
-                    crate::internal::alloc_debug_assert!((idx % BFIELD_BITS) + rng <= BFIELD_BITS);
-                    crate::internal::alloc_debug_assert!(idx / BCHUNK_BITS < self.chunk_count());
+                    alloc_debug_assert!((1..=BFIELD_BITS).contains(&rng));
+                    alloc_debug_assert!((idx % BFIELD_BITS) + rng <= BFIELD_BITS);
+                    alloc_debug_assert!(idx / BCHUNK_BITS < self.chunk_count());
                     b &= !field_mask(rng, bidx);
                     if visit(idx, rng).is_break() {
                         if b != 0 {
@@ -1010,7 +1011,7 @@ impl BitmapRef<'_> {
                         return ControlFlow::Break(());
                     }
                 }
-                crate::internal::alloc_debug_assert!(rngcount == bpopcount);
+                alloc_debug_assert!(rngcount == bpopcount);
             }
             self.try_mark_chunk_empty(chunk_idx);
             ControlFlow::Continue(())
@@ -1049,7 +1050,7 @@ impl BitmapRef<'_> {
                             } else {
                                 0
                             };
-                            crate::internal::alloc_debug_assert!((notyet_visited & skipped) == 0);
+                            alloc_debug_assert!((notyet_visited & skipped) == 0);
                             let restore = notyet_visited | skipped;
                             if restore != 0 {
                                 field.fetch_or(restore, Ordering::AcqRel);
@@ -1118,12 +1119,12 @@ impl BinnedBitmapRef<'_> {
 
     /// Atomically clears `idx..idx + n` within a single chunk if all bits are set.
     pub(crate) fn try_clear_in_chunk(&self, idx: usize, n: usize) -> bool {
-        crate::internal::alloc_debug_assert!(n > 0 && n <= BCHUNK_BITS);
-        crate::internal::alloc_debug_assert!(idx + n <= self.max_bits());
+        alloc_debug_assert!(n > 0 && n <= BCHUNK_BITS);
+        alloc_debug_assert!(idx + n <= self.max_bits());
         let chunk_idx = idx / BCHUNK_BITS;
         let cidx = idx % BCHUNK_BITS;
-        crate::internal::alloc_debug_assert!(cidx + n <= BCHUNK_BITS);
-        crate::internal::alloc_debug_assert!(chunk_idx < self.chunk_count());
+        alloc_debug_assert!(cidx + n <= BCHUNK_BITS);
+        alloc_debug_assert!(chunk_idx < self.chunk_count());
         if cidx + n > BCHUNK_BITS {
             return false;
         }
@@ -1197,7 +1198,7 @@ impl BinnedBitmapRef<'_> {
                             }
                         }
                         let bit_idx = (chunk_idx * BCHUNK_BITS) + cidx;
-                        crate::internal::alloc_debug_assert!(bit_idx + n <= self.max_bits());
+                        alloc_debug_assert!(bit_idx + n <= self.max_bits());
                         return Some(bit_idx);
                     }
                     ChunkFindClear::NotFound { rolled_back } => {
@@ -1281,7 +1282,7 @@ impl BinnedBitmapRef<'_> {
 
     #[inline]
     fn try_clear_multi_chunk(&self, chunk_idx: usize, n: usize) -> bool {
-        crate::internal::alloc_debug_assert!((chunk_idx * BCHUNK_BITS) + n <= self.max_bits());
+        alloc_debug_assert!((chunk_idx * BCHUNK_BITS) + n <= self.max_bits());
         let mut remaining = n;
         let mut cleared = 0usize;
         while remaining > 0 {
@@ -1309,7 +1310,7 @@ impl BinnedBitmapRef<'_> {
 
     #[inline(never)]
     fn try_find_and_clear_multi_chunk(&self, n: usize) -> Option<usize> {
-        crate::internal::alloc_debug_assert!(n > 0);
+        alloc_debug_assert!(n > 0);
         let chunk_max = self.chunk_count();
         let chunk_req = n.div_ceil(BCHUNK_BITS);
         if chunk_max < chunk_req {
@@ -1329,7 +1330,7 @@ impl BinnedBitmapRef<'_> {
                     self.set_chunk_bin(chunk_idx + i, Some(ChunkBin::Huge));
                 }
                 let bit_idx = chunk_idx * BCHUNK_BITS;
-                crate::internal::alloc_debug_assert!(bit_idx + n <= self.max_bits());
+                alloc_debug_assert!(bit_idx + n <= self.max_bits());
                 return Some(bit_idx);
             }
             chunk_idx += if count == chunk_req { 1 } else { count + 1 };

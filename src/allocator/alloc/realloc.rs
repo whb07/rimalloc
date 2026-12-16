@@ -8,7 +8,7 @@ use crate::allocator::init::{default_theap, heap_theap};
 use crate::allocator::page::resolve_theap_or_default;
 use crate::allocator::page_map::lookup_page;
 use crate::allocator::tracking::track_mem_defined;
-use crate::internal::GUARDED_MODE;
+use crate::internal::{GUARDED_MODE, alloc_debug_assert};
 use crate::pal::memcpy_fast;
 use crate::types::PADDING_ENABLED;
 use crate::types::{
@@ -42,7 +42,7 @@ unsafe fn zero_grown_tail(block: AllocatedBlock, preserved: usize) {
     } else {
         // SAFETY: `block` is a live allocation of this allocator.
         let Some(page_ptr) = (unsafe { lookup_page(block.as_ptr()) }) else {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             return;
         };
         let user = unsafe { crate::types::UserPtr::new_unchecked(block.as_ptr()) };

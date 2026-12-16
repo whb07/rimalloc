@@ -1,4 +1,5 @@
 use crate::allocator::options::error_message;
+use crate::internal::alloc_debug_assert;
 use crate::types::freelist_wrappers::block_next;
 use crate::types::{
     BatchValidationError, DetachedRemoteList, DiagnosticError, LocalFreeList, LocalPage,
@@ -94,7 +95,7 @@ unsafe fn collect_page_free_lists<O: crate::types::PageFreeListOwner>(owner: &O,
         crate::allocator::bench_diagnostics::page_free_collect_local_empty();
     }
 
-    crate::internal::alloc_debug_assert!(!force || unsafe { page_ptr.local_free() }.is_empty());
+    alloc_debug_assert!(!force || unsafe { page_ptr.local_free() }.is_empty());
 }
 
 /// Collect free lists for a page owned by the current thread heap.
@@ -182,10 +183,8 @@ pub(crate) unsafe fn page_collect_abandoned_remote_tail(
     unsafe {
         if page_ptr.used().get() == 1 {
             let atomic_tf = page_ptr.thread_free_cell();
-            crate::internal::alloc_debug_assert!(
-                atomic_tf.load_relaxed().head_raw() == head.as_ptr()
-            );
-            crate::internal::alloc_debug_assert!(block_next(page_ptr, head).is_null());
+            alloc_debug_assert!(atomic_tf.load_relaxed().head_raw() == head.as_ptr());
+            alloc_debug_assert!(block_next(page_ptr, head).is_null());
             #[cfg(feature = "bench-diagnostics")]
             crate::allocator::bench_diagnostics::page_free_collect_partly_final_collect();
             collect_page_free_lists_abandoned(owned_page, false);

@@ -13,12 +13,14 @@ use crate::allocator::os::os_page_size_typed;
 use crate::allocator::page::{bin_from_usable, page_move_from_full_queue, retire_local_page};
 use crate::allocator::page_map::{lookup_page, lookup_registered_page};
 use crate::allocator::tracking::{track_free_size, track_mem_noaccess};
-use crate::internal::{DEBUG_MODE, GUARDED_MODE, SECURE_MODE, TRACK_ENABLED};
+use crate::internal::{DEBUG_MODE, GUARDED_MODE, SECURE_MODE, TRACK_ENABLED, alloc_debug_assert};
 use crate::pal;
+#[cfg(any(debug_assertions, rimalloc_c_malloc_fast))]
+use crate::types::Block;
 use crate::types::DiagnosticError;
 use crate::types::INTPTR_SIZE;
 use crate::types::freelist_wrappers::block_next_with_keys;
-use crate::types::{Block, DEBUG_FREED_BYTE, ENCODE_FREELIST, PADDING_ENABLED, Page};
+use crate::types::{DEBUG_FREED_BYTE, ENCODE_FREELIST, PADDING_ENABLED, Page};
 use crate::types::{LARGE_MAX_OBJ_SIZE, MIB};
 
 use abandoned::collect_after_remote_free;
@@ -182,9 +184,9 @@ pub(crate) unsafe fn page_usable_size_of(
     }
 
     let decoded = unsafe { decode_padding(page, block) };
-    crate::internal::alloc_debug_assert!(decoded.is_ok());
+    alloc_debug_assert!(decoded.is_ok());
     if let Ok(DecodedPadding { block_size, delta }) = decoded {
-        crate::internal::alloc_debug_assert!(delta <= block_size);
+        alloc_debug_assert!(delta <= block_size);
         crate::types::UsableSize::new(block_size)
             .checked_sub(delta)
             .unwrap_or_else(|_| crate::types::UsableSize::new(0))
@@ -253,7 +255,7 @@ unsafe fn free_block_local_empty(local_page: crate::types::LocalPage) {
     if unsafe { page_ptr.is_in_full() } {
         let full_page = unsafe { local_page.into_full_after_classification() };
         let Ok(all_free) = full_page.try_mark_all_free() else {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             return;
         };
         unsafe {
@@ -264,7 +266,7 @@ unsafe fn free_block_local_empty(local_page: crate::types::LocalPage) {
     } else if unsafe { page_ptr.retire_expire().is_none() } {
         let active = unsafe { local_page.into_active_after_classification() };
         let Ok(all_free) = active.try_mark_all_free() else {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             return;
         };
         unsafe { retire_local_page(all_free) };
@@ -375,7 +377,7 @@ pub(crate) unsafe fn free_block_remote(
     match unsafe { page_wrapper.push_remote_free(bp) } {
         crate::types::RemoteFreeTransition::Published => {}
         crate::types::RemoteFreeTransition::ClaimedAbandoned { page: owned, head } => {
-            crate::internal::alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
+            alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
             unsafe { collect_after_remote_free(owned, head).discard() };
         }
     }
@@ -393,7 +395,7 @@ pub(crate) unsafe fn free_block_remote(
 unsafe fn unguard_block(
     page: crate::types::PagePtr,
     block: crate::types::GuardedBlock,
-    p: crate::types::UserPtr,
+    _p: crate::types::UserPtr,
 ) {
     if !GUARDED_MODE {
         return;
@@ -401,19 +403,22 @@ unsafe fn unguard_block(
 
     let page_raw = page.as_ptr();
     let block_raw = block.block().as_ptr();
-    let p_raw = p.as_ptr();
-    crate::internal::alloc_debug_assert!(unsafe { block.block().is_guarded(p) });
-    crate::internal::alloc_debug_assert!(unsafe { page.has_interior_pointers() });
-    crate::internal::alloc_debug_assert!(unsafe {
-        p_raw.offset_from(block_raw.cast::<u8>()) >= core::mem::size_of::<Block>() as isize
-    });
-    crate::internal::alloc_debug_assert!(unsafe {
-        crate::types::BlockTag::is_guarded(block.block())
-    });
+    #[cfg(debug_assertions)]
+    // SAFETY: the validated guarded block and live page keep block tags and interior-pointer flags
+    // readable.
+    unsafe {
+        let p_raw = _p.as_ptr();
+        alloc_debug_assert!(block.block().is_guarded(_p));
+        alloc_debug_assert!(page.has_interior_pointers());
+        alloc_debug_assert!(
+            p_raw.offset_from(block_raw.cast::<u8>()) >= core::mem::size_of::<Block>() as isize
+        );
+        alloc_debug_assert!(crate::types::BlockTag::is_guarded(block.block()));
+    }
 
     let bsize = unsafe { page.block_size().get() };
     let psize = os_page_size_typed().get();
-    crate::internal::alloc_debug_assert!(bsize > psize);
+    alloc_debug_assert!(bsize > psize);
     if unsafe { (*page_raw).memid.is_pinned() } {
         return;
     }
@@ -495,9 +500,7 @@ unsafe fn locate_pointer(
             page.start().block_at(user_raw.addr())
         };
         if assert_block_start && !has_interior {
-            crate::internal::alloc_debug_assert!(
-                block_start_for_ptr(page, user).as_ptr() == user_raw.cast()
-            );
+            alloc_debug_assert!(block_start_for_ptr(page, user).as_ptr() == user_raw.cast());
         }
 
         let offset = crate::types::BlockOffset((user_raw as usize) - (block.as_ptr() as usize));
@@ -524,7 +527,7 @@ unsafe fn locate_pointer(
 #[inline(never)]
 // `raw::libc_unix` names this function as an assembly operand in fast-malloc builds.
 pub(crate) unsafe fn free_generic_local(page: *mut Page, p: *mut c_void) {
-    crate::internal::alloc_debug_assert!(!p.is_null() && !page.is_null());
+    alloc_debug_assert!(!p.is_null() && !page.is_null());
     // SAFETY: the assembly caller supplies nonnull page/user addresses for the same live allocation;
     // these constructors record identity without dereferencing either pointer.
     let (page, user) = unsafe {
@@ -568,7 +571,7 @@ pub(crate) unsafe fn free_generic_local(page: *mut Page, p: *mut c_void) {
 #[inline(never)]
 // `raw::libc_unix` names this function as an assembly operand in fast-malloc builds.
 pub(crate) unsafe fn free_generic_remote(page: *mut Page, p: *mut c_void) {
-    crate::internal::alloc_debug_assert!(!p.is_null() && !page.is_null());
+    alloc_debug_assert!(!p.is_null() && !page.is_null());
     // SAFETY: the assembly caller supplies nonnull page/user addresses for the same live allocation;
     // these constructors record identity without dereferencing either pointer.
     let (page, user) = unsafe {
@@ -1019,8 +1022,8 @@ pub unsafe fn free(p: *mut c_void) {
 #[inline(never)]
 pub(crate) unsafe fn try_collect_remote_free_list(page: *mut Page, mt_free: *mut Block) {
     unsafe {
-        crate::internal::alloc_debug_assert!(!page.is_null());
-        crate::internal::alloc_debug_assert!(!mt_free.is_null());
+        alloc_debug_assert!(!page.is_null());
+        alloc_debug_assert!(!mt_free.is_null());
         collect_after_remote_free(
             crate::types::OwnedAbandonedPage::new_unchecked(crate::types::PagePtr::new_unchecked(
                 page,
@@ -1070,7 +1073,7 @@ unsafe fn page_usable_aligned_size_of(
         match block_usable_size_from_user(page, block, user) {
             Some(usable) => usable,
             None => {
-                crate::internal::alloc_debug_assert!(false);
+                alloc_debug_assert!(false);
                 crate::types::UsableSize::new(0)
             }
         }
@@ -1094,7 +1097,7 @@ pub(crate) unsafe fn usable_size_from_validated_location(
         if adjust == 0 {
             return size;
         }
-        crate::internal::alloc_debug_assert!(adjust <= size.get());
+        alloc_debug_assert!(adjust <= size.get());
         size.checked_sub(adjust)
             .unwrap_or_else(|_| crate::types::UsableSize::new(0))
     }
@@ -1149,9 +1152,7 @@ pub(crate) unsafe fn free_size(p: *mut c_void, size: usize) {
     unsafe {
         if DEBUG_MODE {
             let available = route_usable_size(p, "free_size");
-            crate::internal::alloc_debug_assert!(
-                p.is_null() || size <= available || available == 0
-            );
+            alloc_debug_assert!(p.is_null() || size <= available || available == 0);
         }
         free(p);
     }
@@ -1162,7 +1163,7 @@ pub(crate) unsafe fn free_size(p: *mut c_void, size: usize) {
 #[inline]
 pub(crate) unsafe fn free_size_aligned(p: *mut c_void, size: usize, alignment: usize) {
     unsafe {
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(
             alignment.is_power_of_two() && (p.is_null() || (p as usize).is_multiple_of(alignment))
         );
         free_size(p, size);
@@ -1174,7 +1175,7 @@ pub(crate) unsafe fn free_size_aligned(p: *mut c_void, size: usize, alignment: u
 #[cfg(rimalloc_export_cxx_aliases)]
 pub(crate) unsafe fn free_aligned(p: *mut c_void, alignment: usize) {
     unsafe {
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(
             alignment.is_power_of_two() && (p.is_null() || (p as usize).is_multiple_of(alignment))
         );
         free(p);

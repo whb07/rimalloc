@@ -11,7 +11,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use super::sys;
-use crate::internal::{DEBUG_MODE, SECURE_MODE};
+use crate::internal::{DEBUG_MODE, SECURE_MODE, alloc_debug_assert};
 #[cfg(not(miri))]
 use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
@@ -441,7 +441,7 @@ unsafe extern "C" fn thread_exit_destructor(value: *mut c_void) {
 impl contract::Threads for super::Os {
     #[inline]
     unsafe fn exit_hook_install() {
-        crate::internal::alloc_debug_assert!(THREAD_EXIT_KEY.load().is_none());
+        alloc_debug_assert!(THREAD_EXIT_KEY.load().is_none());
         let _ = THREAD_EXIT_KEY.create_with(Some(thread_exit_destructor));
     }
 

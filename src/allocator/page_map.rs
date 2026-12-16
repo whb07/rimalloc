@@ -12,9 +12,9 @@ use crate::allocator::os::os_has_overcommit;
 use crate::allocator::os::{os_alloc_aligned, os_free_with_commit, os_zalloc};
 use crate::allocator::os::{os_commit, os_virtual_address_bits};
 use crate::allocator::page::LARGE_PAGE_SIZE;
-use crate::internal::align_up;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::bitmap::BFIELD_BITS;
+use crate::internal::{align_up, alloc_debug_assert};
 use crate::types::PageMapSubIndex;
 #[cfg(rimalloc_os_process)]
 use crate::types::SubprocPtr;
@@ -113,7 +113,7 @@ pub(crate) unsafe fn lookup_page_unchecked<T>(p: *const T) -> Option<PagePtr> {
 #[inline]
 pub(crate) unsafe fn lookup_page<T>(p: *const T) -> Option<PagePtr> {
     unsafe {
-        crate::internal::alloc_debug_assert!(p.is_null() || is_in_heap_region(p));
+        alloc_debug_assert!(p.is_null() || is_in_heap_region(p));
         if crate::internal::DEBUG_MODE
             || crate::internal::SECURE_MODE
             || crate::pal::HAS_FOREIGN_POINTERS
@@ -176,7 +176,7 @@ impl PageMapCommitStatus {
     #[inline(always)]
     fn from_index_and_word(idx: crate::types::PageMapIndex, commit: usize) -> Self {
         let bit_index = idx.get() / PAGE_MAP_ENTRIES_PER_CBIT;
-        crate::internal::alloc_debug_assert!(bit_index < BFIELD_BITS);
+        alloc_debug_assert!(bit_index < BFIELD_BITS);
         Self {
             bit_index,
             committed: (commit & (1usize << bit_index)) != 0,
@@ -363,7 +363,7 @@ pub(crate) unsafe fn page_map_init() -> bool {
 
     let vbits = page_map_address_bits();
     let count = 1usize << (vbits - PAGE_MAP_SUB_SHIFT - ARENA_SLICE_SHIFT);
-    crate::internal::alloc_debug_assert!(count <= PAGE_MAP_MAX_COUNT);
+    alloc_debug_assert!(count <= PAGE_MAP_MAX_COUNT);
 
     let page_map_size = page_map_top_level_size(vbits);
     let submap_size = PAGE_MAP_SUB_SIZE;
@@ -442,7 +442,7 @@ pub(crate) unsafe fn page_map_init() -> bool {
     PAGE_MAP_COMMIT.store(initial_commit_mask, Ordering::Release);
     drop(meta);
 
-    crate::internal::alloc_debug_assert!(
+    alloc_debug_assert!(
         unsafe { crate::allocator::page_map::lookup_page(ptr::null::<u8>()) }.is_none()
     );
     true
@@ -493,7 +493,7 @@ pub(crate) unsafe fn page_map_ensure_range(start: *const u8, len: usize) -> bool
 #[inline(never)]
 pub(crate) unsafe fn page_map_destroy(subproc: SubprocPtr) {
     let base = PAGE_MAP.load(Ordering::Acquire);
-    crate::internal::alloc_debug_assert!(!base.is_null());
+    alloc_debug_assert!(!base.is_null());
     if base.is_null() {
         return;
     }
@@ -502,7 +502,7 @@ pub(crate) unsafe fn page_map_destroy(subproc: SubprocPtr) {
     let count = PAGE_MAP_COUNT.load(Ordering::Acquire);
     for idx in 1..count {
         let Some(map_idx) = crate::types::PageMapIndex::new(idx) else {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             continue;
         };
         if page_map_commit_status(map_idx).is_committed() {
@@ -534,7 +534,7 @@ pub(crate) unsafe fn page_map_destroy(subproc: SubprocPtr) {
         #[cfg(any(test, rimalloc_pal = "hooks"))]
         MemId::External { size, .. } => size.get(),
         _ => {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             0
         }
     };
@@ -604,7 +604,7 @@ unsafe fn page_map_write_range(
     let mut slice_count = slice_count.get() as usize;
     while slice_count > 0 {
         if idx.get() >= PAGE_MAP_COUNT.load(Ordering::Acquire) {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             return false;
         }
         // SAFETY: typed top-level index bounds submap commit/allocation before
@@ -622,7 +622,7 @@ unsafe fn page_map_write_range(
         slice_count -= len;
         if slice_count > 0 {
             let Some(next_idx) = crate::types::PageMapIndex::new(idx.get() + 1) else {
-                crate::internal::alloc_debug_assert!(false);
+                alloc_debug_assert!(false);
                 return false;
             };
             idx = next_idx;
@@ -638,13 +638,13 @@ unsafe fn page_map_write_range(
 /// initialized and stable for registration.
 #[inline(never)]
 pub(crate) unsafe fn page_map_register(page: PagePtr) -> bool {
-    crate::internal::alloc_debug_assert!(unsafe { ptr_is_aligned(page.slice_start(), PAGE_ALIGN) });
+    alloc_debug_assert!(unsafe { ptr_is_aligned(page.slice_start(), PAGE_ALIGN) });
     if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { page_map_init() } {
         return false;
     }
-    crate::internal::alloc_debug_assert!(!PAGE_MAP.load(Ordering::Acquire).is_null());
+    alloc_debug_assert!(!PAGE_MAP.load(Ordering::Acquire).is_null());
     let Some((idx, sub_idx, slice_count)) = (unsafe { page_map_slice_range(page) }) else {
-        crate::internal::alloc_debug_assert!(false);
+        alloc_debug_assert!(false);
         return false;
     };
     if !unsafe { page_map_write_range(Some(page), idx, sub_idx, slice_count) } {
@@ -661,13 +661,13 @@ pub(crate) unsafe fn page_map_register(page: PagePtr) -> bool {
 #[inline(never)]
 pub(crate) unsafe fn page_map_unregister(page: PagePtr) {
     let base = PAGE_MAP.load(Ordering::Acquire);
-    crate::internal::alloc_debug_assert!(!base.is_null());
-    crate::internal::alloc_debug_assert!(unsafe { ptr_is_aligned(page.slice_start(), PAGE_ALIGN) });
+    alloc_debug_assert!(!base.is_null());
+    alloc_debug_assert!(unsafe { ptr_is_aligned(page.slice_start(), PAGE_ALIGN) });
     if base.is_null() {
         return;
     }
     let Some((idx, sub_idx, slice_count)) = (unsafe { page_map_slice_range(page) }) else {
-        crate::internal::alloc_debug_assert!(false);
+        alloc_debug_assert!(false);
         return;
     };
     unsafe { page_map_write_range(None, idx, sub_idx, slice_count) };

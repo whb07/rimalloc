@@ -6,6 +6,7 @@
 
 use core::ptr::{self, NonNull};
 
+use crate::internal::alloc_debug_assert;
 use crate::internal::intrusive::{self, IntrusiveLinks};
 use crate::types::{HeapPtr, ThreadHeap, ThreadHeapPtr, TldPtr};
 
@@ -80,7 +81,7 @@ pub(super) unsafe fn push_heap_front(heap: HeapPtr, theap: ThreadHeapPtr) {
 /// already be held, and `theap` must be linked in that heap's thread-heap list.
 pub(super) unsafe fn remove_from_heap(heap: HeapPtr, theap: ThreadHeapPtr) {
     unsafe {
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(
             !(*theap.as_ptr()).hprev.is_null() || heap.thread_heaps() == Some(theap)
         );
         let head = ptr::addr_of_mut!((*heap.as_ptr()).theaps);
@@ -93,7 +94,7 @@ pub(super) unsafe fn remove_from_heap(heap: HeapPtr, theap: ThreadHeapPtr) {
 /// already be held, and `theap` must be linked in that TLD's thread-heap list.
 pub(super) unsafe fn remove_from_tld(tld: TldPtr, theap: ThreadHeapPtr) {
     unsafe {
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(
             !(*theap.as_ptr()).tprev.is_null() || tld.thread_heaps() == Some(theap)
         );
         let head = ptr::addr_of_mut!((*tld.as_ptr()).theaps);

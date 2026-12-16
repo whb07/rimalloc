@@ -23,6 +23,7 @@ use super::scalar::{
 use core::ptr::{self, NonNull};
 
 use crate::allocator::stats::{AtomicStats, LocalStats};
+use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocLock;
 
 macro_rules! define_ptr_wrapper {
@@ -112,7 +113,7 @@ impl PagePtr {
         // SAFETY: the caller keeps the initialized page metadata live and
         // readable, so its block-size field may be copied without aliasing it.
         let block_size = unsafe { ptr::read(ptr::addr_of!((*raw).block_size)) };
-        crate::internal::alloc_debug_assert!(block_size > 0);
+        alloc_debug_assert!(block_size > 0);
         // SAFETY: asserted above; initialized pages keep block_size non-zero.
         unsafe { BlockSize::new_unchecked(block_size) }
     }
@@ -151,7 +152,7 @@ impl PagePtr {
     #[inline(always)]
     pub(crate) unsafe fn capacity(self) -> PageCapacity {
         let capacity = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).capacity)) };
-        crate::internal::alloc_debug_assert!(unsafe {
+        alloc_debug_assert!(unsafe {
             self.used().get() <= capacity && capacity <= self.reserved().get()
         });
         // SAFETY: page metadata maintains `used <= capacity <= reserved`.
@@ -167,7 +168,7 @@ impl PagePtr {
         let used = unsafe { self.used() };
         let reserved = unsafe { self.reserved() };
         let capacity = current.add(used, extend, reserved).unwrap_or_else(|| {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             // SAFETY: fallback preserves existing wrapping behavior if violated.
             unsafe { PageCapacity::new_unchecked(current.get().wrapping_add(extend)) }
         });
@@ -405,7 +406,7 @@ impl PagePtr {
     pub(crate) unsafe fn decrement_retire_expire(self) -> Option<NonZeroU8> {
         unsafe {
             let current = ptr::read(ptr::addr_of!((*self.as_ptr()).retire_expire));
-            crate::internal::alloc_debug_assert!(current > 0);
+            alloc_debug_assert!(current > 0);
             let next = NonZeroU8::new(current - 1);
             self.set_retire_expire(next);
             next
@@ -513,7 +514,7 @@ impl PagePtr {
     /// The page pointer must refer to live abandoned-mapped page metadata.
     #[inline(always)]
     pub(crate) unsafe fn clear_abandoned_mapped(self) {
-        crate::internal::alloc_debug_assert!(unsafe { self.is_abandoned_mapped() });
+        alloc_debug_assert!(unsafe { self.is_abandoned_mapped() });
         unsafe { self.thread_id_cell().store_owner(PageOwnerId::Abandoned) };
     }
 
@@ -565,7 +566,7 @@ impl PagePtr {
     pub(crate) unsafe fn is_expandable(self) -> bool {
         let capacity = unsafe { self.capacity() };
         let reserved = unsafe { self.reserved() };
-        crate::internal::alloc_debug_assert!(capacity.get() <= reserved.get());
+        alloc_debug_assert!(capacity.get() <= reserved.get());
         capacity.get() < reserved.get()
     }
 
@@ -575,7 +576,7 @@ impl PagePtr {
     #[inline(always)]
     pub(crate) unsafe fn is_full(self) -> bool {
         let full = unsafe { self.reserved().get() == self.used().get() };
-        crate::internal::alloc_debug_assert!(!full || unsafe { self.free().is_empty() });
+        alloc_debug_assert!(!full || unsafe { self.free().is_empty() });
         full
     }
 
@@ -615,9 +616,9 @@ impl PagePtr {
     #[inline(always)]
     pub(crate) unsafe fn theap(self) -> ThreadHeapPtr {
         let raw = self.as_ptr();
-        crate::internal::alloc_debug_assert!(!unsafe { self.is_abandoned() });
+        alloc_debug_assert!(!unsafe { self.is_abandoned() });
         let theap = unsafe { (*raw).theap };
-        crate::internal::alloc_debug_assert!(!theap.is_null());
+        alloc_debug_assert!(!theap.is_null());
         unsafe { ThreadHeapPtr::new_unchecked(theap) }
     }
 
@@ -633,7 +634,7 @@ impl PagePtr {
                 Some(theap) => {
                     let tid = (*theap.tld_local().as_ptr()).thread_id;
                     let thread_id = ThreadId::new(tid).unwrap_or_else(|| {
-                        crate::internal::alloc_debug_assert!(false);
+                        alloc_debug_assert!(false);
                         // SAFETY: local thread-heap ownership requires TLD initialization
                         // with a real platform thread id, never a page-owner sentinel.
                         ThreadId::new_unchecked(tid)
@@ -853,7 +854,7 @@ impl ThreadHeapPtr {
     #[inline(always)]
     pub(crate) unsafe fn tld_local(self) -> TldPtr {
         let raw = unsafe { (*self.as_ptr()).tld.load(Ordering::Relaxed) };
-        crate::internal::alloc_debug_assert!(!raw.is_null());
+        alloc_debug_assert!(!raw.is_null());
         unsafe { TldPtr::new_unchecked(raw) }
     }
 
@@ -923,7 +924,7 @@ impl ThreadHeapPtr {
         let raw = self.as_ptr();
         let start = start.as_usize();
         let end = end.as_usize();
-        crate::internal::alloc_debug_assert!(start <= end);
+        alloc_debug_assert!(start <= end);
         let page = page.as_ptr();
         // SAFETY: typed bins bound the inclusive initialized cache range; the
         // caller exclusively owns every projected slot and supplies a non-null value.
@@ -986,7 +987,7 @@ impl ArenaPtr {
     pub(crate) unsafe fn index(self) -> ArenaIndex {
         // SAFETY: reads only the immutable `index` field without creating `&Arena`.
         let index = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).index)) };
-        crate::internal::alloc_debug_assert!(index < MAX_ARENAS);
+        alloc_debug_assert!(index < MAX_ARENAS);
         // SAFETY: `index < MAX_ARENAS` is asserted above and enforced at registration.
         unsafe { ArenaIndex::new_unchecked(index as u16) }
     }
@@ -1011,9 +1012,9 @@ impl ArenaPtr {
         // SAFETY: the caller keeps the initialized arena live and its non-zero
         // slice count stable and readable for this snapshot.
         let count = unsafe { ptr::read(ptr::addr_of!((*raw).slice_count)) };
-        crate::internal::alloc_debug_assert!(count != 0);
+        alloc_debug_assert!(count != 0);
         SliceCount::from_usize(count).unwrap_or_else(|| {
-            crate::internal::alloc_debug_assert!(false);
+            alloc_debug_assert!(false);
             // SAFETY: the caller guarantees a representable non-zero slice
             // count; one only preserves release behavior after impossible failure.
             unsafe { SliceCount::new_unchecked(1) }
@@ -1162,12 +1163,12 @@ impl PageQueuePtr {
     #[inline]
     pub(crate) unsafe fn contains(self, page: PagePtr) -> bool {
         for list_ptr in unsafe { self.iter() } {
-            crate::internal::alloc_debug_assert!(unsafe {
+            alloc_debug_assert!(unsafe {
                 list_ptr
                     .queue_next()
                     .is_none_or(|next| next.queue_prev() == Some(list_ptr))
             });
-            crate::internal::alloc_debug_assert!(unsafe {
+            alloc_debug_assert!(unsafe {
                 list_ptr
                     .queue_prev()
                     .is_none_or(|prev| prev.queue_next() == Some(list_ptr))

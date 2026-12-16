@@ -11,7 +11,7 @@ use crate::allocator::page_map::lookup_page;
 use crate::allocator::tracking::{
     track_malloc, track_mem_defined, track_mem_noaccess, track_mem_undefined,
 };
-use crate::internal::{GUARDED_MODE, align_up};
+use crate::internal::{GUARDED_MODE, align_up, alloc_debug_assert};
 use crate::types::{
     AllocatedBlock, Block, DiagnosticError, MAX_ALIGN_SIZE, PADDING_SIZE, STATS_ENABLED, UserPtr,
     ptr_is_aligned,
@@ -59,9 +59,7 @@ unsafe fn guard_block_ptr(
     // SAFETY: allocator initialization keeps this nonzero OS-page configuration
     // frozen and readable for the guarded allocation operation.
     let os_page_size = os_page_size_typed().get();
-    crate::internal::alloc_debug_assert!(
-        block_size >= obj_size + os_page_size + size_of::<Block>()
-    );
+    alloc_debug_assert!(block_size >= obj_size + os_page_size + size_of::<Block>());
     if block_size < obj_size + os_page_size + size_of::<Block>() {
         // SAFETY: failed geometry consumes this unpublished guarded block by
         // its sole terminal free, with no later block or page access.
@@ -72,8 +70,8 @@ unsafe fn guard_block_ptr(
     // SAFETY: validated geometry keeps this guard-page offset inside the live
     // block backing and representable.
     let guard_page = unsafe { block.cast::<u8>().add(block_size - os_page_size) };
-    crate::internal::alloc_debug_assert!(ptr_is_aligned(block, os_page_size));
-    crate::internal::alloc_debug_assert!(ptr_is_aligned(guard_page, os_page_size));
+    alloc_debug_assert!(ptr_is_aligned(block, os_page_size));
+    alloc_debug_assert!(ptr_is_aligned(guard_page, os_page_size));
     // SAFETY: the initialized MemId remains stable. Its pinned read deliberately
     // precedes the repeated alignment read, preserving the original short circuit.
     if !unsafe { (*page.as_ptr()).memid.is_pinned() } && ptr_is_aligned(guard_page, os_page_size) {
@@ -92,14 +90,14 @@ unsafe fn guard_block_ptr(
     }
 
     let offset = block_size - os_page_size - obj_size;
-    crate::internal::alloc_debug_assert!(offset >= size_of::<Block>());
+    alloc_debug_assert!(offset >= size_of::<Block>());
     // SAFETY: `offset < block_size`, so `block_start_for_ptr` recovers
     // `block` for any guarded block size (including huge pages >= 2 MiB and
     // `GuardedPrecise=1` allocations near large bin boundaries).
     unsafe {
         let p = block.cast::<u8>().add(offset);
-        crate::internal::alloc_debug_assert!(p == guard_page.sub(obj_size));
-        crate::internal::alloc_debug_assert!(lookup_page(p) == Some(page));
+        alloc_debug_assert!(p == guard_page.sub(obj_size));
+        alloc_debug_assert!(lookup_page(p) == Some(page));
         track_mem_noaccess(block, offset);
         track_mem_undefined(p, obj_size);
         track_mem_defined(block, size_of::<Block>());

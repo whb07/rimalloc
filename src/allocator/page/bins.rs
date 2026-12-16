@@ -1,14 +1,14 @@
 use core::mem::size_of;
 
 use crate::allocator::stats::BIN_HUGE;
-use crate::internal::words_for_bytes;
+use crate::internal::{alloc_debug_assert, words_for_bytes};
 use crate::types::{BIN_FULL, DirectBin, LARGE_MAX_OBJ_WORDS, PAGES_DIRECT, PaddedSize, PagePtr};
 
 #[inline(always)]
 pub(crate) fn direct_bin_from_size(size: usize) -> DirectBin {
     let idx = words_for_bytes(size);
-    crate::internal::alloc_debug_assert!(idx < PAGES_DIRECT);
-    crate::internal::alloc_debug_assert!(u16::try_from(idx).is_ok());
+    alloc_debug_assert!(idx < PAGES_DIRECT);
+    alloc_debug_assert!(u16::try_from(idx).is_ok());
     unsafe { DirectBin::new_unchecked(idx as u16) }
 }
 
@@ -113,15 +113,15 @@ pub(crate) const fn bin_index_for_wsize(mut wsize: usize) -> usize {
 #[inline(always)]
 pub(crate) fn bin_index_for_size(size: usize) -> usize {
     let bin = bin_index_for_wsize(crate::internal::words_for_bytes(size));
-    crate::internal::alloc_debug_assert!(bin > 0 && bin <= BIN_HUGE);
+    alloc_debug_assert!(bin > 0 && bin <= BIN_HUGE);
     bin
 }
 
 #[inline(always)]
 fn bin_from_raw_size(size: usize) -> crate::types::Bin {
     let bin = bin_index_for_size(size);
-    crate::internal::alloc_debug_assert!(u16::try_from(bin).is_ok());
-    crate::internal::alloc_debug_assert!(bin < crate::types::BIN_COUNT);
+    alloc_debug_assert!(u16::try_from(bin).is_ok());
+    alloc_debug_assert!(bin < crate::types::BIN_COUNT);
     unsafe { crate::types::Bin::new_unchecked(bin as u16) }
 }
 
@@ -153,7 +153,7 @@ pub(crate) const fn bin_block_size_const(bin: usize) -> usize {
 /// unwinding across an allocator/FFI boundary.
 #[inline]
 pub(crate) fn bin_block_size(bin: usize) -> usize {
-    crate::internal::alloc_debug_assert!(bin <= BIN_HUGE);
+    alloc_debug_assert!(bin <= BIN_HUGE);
     PAGE_QUEUE_WORD_SIZES[bin] * size_of::<usize>()
 }
 
@@ -163,7 +163,7 @@ pub(crate) fn direct_cache_start(bin: usize, direct_idx: usize) -> usize {
     if direct_idx <= 1 {
         return 0;
     }
-    crate::internal::alloc_debug_assert!(bin > 0 && bin < BIN_HUGE);
+    alloc_debug_assert!(bin > 0 && bin < BIN_HUGE);
     let mut prev = bin - 1;
     while prev > 0 && bin_index_for_wsize(PAGE_QUEUE_WORD_SIZES[prev]) == bin {
         prev -= 1;
@@ -237,8 +237,8 @@ pub(crate) unsafe fn page_bin(page: PagePtr) -> crate::types::Bin {
         let block_size = unsafe { page.block_size() };
         bin_from_block_size(block_size).as_usize()
     };
-    crate::internal::alloc_debug_assert!(bin <= BIN_FULL);
-    crate::internal::alloc_debug_assert!(u16::try_from(bin).is_ok());
+    alloc_debug_assert!(bin <= BIN_FULL);
+    alloc_debug_assert!(u16::try_from(bin).is_ok());
     // SAFETY: `BIN_FULL` is the last valid bin, and the assertion above proves `bin` fits the
     // fixed queue table and the `u16` representation.
     unsafe { crate::types::Bin::new_unchecked(bin as u16) }
@@ -254,7 +254,7 @@ pub(crate) unsafe fn page_stats_bin(page: PagePtr) -> usize {
         } else {
             bin_from_block_size(page.block_size()).as_usize()
         };
-        crate::internal::alloc_debug_assert!(bin <= BIN_HUGE);
+        alloc_debug_assert!(bin <= BIN_HUGE);
         bin
     }
 }

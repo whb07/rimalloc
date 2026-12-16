@@ -3,6 +3,8 @@
 #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
 use core::ffi::c_void;
 
+use crate::internal::alloc_debug_assert;
+
 // Valgrind takes precedence when both tracking features are enabled.
 pub const TRACK_VALGRIND: bool = cfg!(feature = "track-valgrind");
 pub const TRACK_ASAN: bool = cfg!(all(feature = "track-asan", not(feature = "track-valgrind")));
@@ -113,12 +115,12 @@ pub(crate) unsafe fn track_malloc<T>(p: *const T, reqsize: usize, zero: bool) {
     }
     let usable = unsafe { crate::allocator::free::usable_size(p.cast()) };
     if crate::types::PADDING_ENABLED {
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(
             usable == reqsize
                 || (reqsize == 0 && usable >= crate::types::RequestedSize::MIN_ZERO_SIZE)
         );
     } else {
-        crate::internal::alloc_debug_assert!(usable >= reqsize);
+        alloc_debug_assert!(usable >= reqsize);
     }
     if TRACK_ENABLED {
         unsafe { track_malloc_size(p, reqsize, usable, zero) };

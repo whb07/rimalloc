@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use crate::allocator::aligned::zalloc_aligned;
 use crate::allocator::alloc::realloc_with_usable;
 use crate::allocator::free::free;
+use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::{AllocLock, SyncSentinel};
 use crate::internal::bitmap::{BCHUNK_SIZE, Bitmap, ClaimDecision};
 use crate::pal::{self, ThreadSlot};
@@ -247,10 +248,10 @@ fn key_version(key: ThreadLocalKey) -> ThreadLocalKeyVersion {
 
 #[inline]
 fn make_key(slot_index: ThreadLocalSlotIndex, version: ThreadLocalKeyVersion) -> ThreadLocalKey {
-    crate::internal::alloc_debug_assert!(version.get() != 0 && version.get() <= TLS_VERSION_MAX);
-    crate::internal::alloc_debug_assert!(slot_index.get() <= TLS_IDX_MAX);
+    alloc_debug_assert!(version.get() != 0 && version.get() <= TLS_VERSION_MAX);
+    alloc_debug_assert!(slot_index.get() <= TLS_IDX_MAX);
     let key = (version.get() << TLS_IDX_BITS) | slot_index.get();
-    crate::internal::alloc_debug_assert!(key != 0);
+    alloc_debug_assert!(key != 0);
     // SAFETY: `version >= 1`, so shifting it into the upper bits is always non-zero.
     unsafe { ThreadLocalKey::new_unchecked(key) }
 }
@@ -264,10 +265,10 @@ fn thread_local_set_expand(key: ThreadLocalKey, val: ThreadHeapPtr) -> bool {
         Some(tls) => tls,
         None => return false,
     };
-    crate::internal::alloc_debug_assert!(tls.ptr.as_ptr() == thread_locals_ptr());
-    crate::internal::alloc_debug_assert!(idx.get() < tls.count());
+    alloc_debug_assert!(tls.ptr.as_ptr() == thread_locals_ptr());
+    alloc_debug_assert!(idx.get() < tls.count());
     let was_set = tls.try_set(key, val);
-    crate::internal::alloc_debug_assert!(was_set);
+    alloc_debug_assert!(was_set);
     true
 }
 

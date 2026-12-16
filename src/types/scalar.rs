@@ -7,6 +7,8 @@
 use core::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use core::sync::atomic::{AtomicI64, Ordering};
 
+use crate::internal::alloc_debug_assert;
+
 /// Domain-specific error for allocation size overflows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AllocSizeError {
@@ -71,7 +73,7 @@ impl RequestedSize {
     /// zero or overflow is possible, use `checked_padded` instead.
     #[inline(always)]
     pub(crate) unsafe fn padded_unchecked(self) -> PaddedSize {
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(
             matches!(
                 self.0.checked_add(crate::types::PADDING_SIZE),
                 Some(sum) if sum > 0
@@ -178,7 +180,7 @@ impl BlockSize {
     /// call site, the caller must validate before constructing the `BlockSize`.
     #[inline(always)]
     pub(crate) fn usable(self) -> UsableSize {
-        crate::internal::alloc_debug_assert!(
+        alloc_debug_assert!(
             self.get().checked_sub(crate::types::PADDING_SIZE).is_some(),
             "Block size must be at least as large as padding size"
         );
@@ -459,7 +461,7 @@ impl UsedBlockCount {
 
     #[inline(always)]
     pub(crate) fn decrement(self) -> Self {
-        crate::internal::alloc_debug_assert!(self.0 > 0);
+        alloc_debug_assert!(self.0 > 0);
         Self(self.0 - 1)
     }
 }
@@ -762,7 +764,7 @@ impl ArenaIndex {
     #[inline]
     pub(crate) fn iter_up_to(count: usize) -> impl Iterator<Item = Self> {
         const { assert!(crate::types::MAX_ARENAS <= u16::MAX as usize) };
-        crate::internal::alloc_debug_assert!(count <= crate::types::MAX_ARENAS);
+        alloc_debug_assert!(count <= crate::types::MAX_ARENAS);
         let limit = count.min(crate::types::MAX_ARENAS);
         (0..limit as u16).map(Self)
     }

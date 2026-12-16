@@ -14,7 +14,7 @@ use crate::allocator::options::{
     OptionId, option_get, option_get_size, option_is_enabled, verbose_message, warning_message,
 };
 use crate::internal::atomic::{ReentrantOnce, SyncCell};
-use crate::internal::{DEBUG_MODE, SECURE_MODE, TRACK_ENABLED, align_up};
+use crate::internal::{DEBUG_MODE, SECURE_MODE, TRACK_ENABLED, align_up, alloc_debug_assert};
 use crate::pal::{self, CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, PageAccess};
 use crate::types::{
     CommittedBytes, InitiallyCommitted, InitiallyZero, KIB, MAX_VA_BITS, MIB, MemId, OsMemPtr,
@@ -120,7 +120,7 @@ pub(crate) fn os_page_size() -> usize {
 #[inline]
 pub(crate) fn os_page_size_typed() -> crate::types::OsPageSize {
     let page_size = os_page_size();
-    crate::internal::alloc_debug_assert!(page_size > 0);
+    alloc_debug_assert!(page_size > 0);
     // SAFETY: primitive initialization and the assertion establish nonzero size.
     unsafe { crate::types::OsPageSize::new_unchecked(page_size) }
 }
@@ -145,14 +145,14 @@ pub(crate) fn os_minimal_purge_size() -> usize {
 #[inline]
 pub(crate) fn os_guard_page_size() -> usize {
     let gsize = os_page_size_typed().get();
-    crate::internal::alloc_debug_assert!(gsize <= (ARENA_SLICE_SIZE / 4));
+    alloc_debug_assert!(gsize <= (ARENA_SLICE_SIZE / 4));
     gsize
 }
 
 #[inline]
 pub(crate) fn os_virtual_address_bits() -> usize {
     let vbits = os_mem_config().virtual_address_bits;
-    crate::internal::alloc_debug_assert!(vbits <= MAX_VA_BITS);
+    alloc_debug_assert!(vbits <= MAX_VA_BITS);
     vbits
 }
 
@@ -350,7 +350,7 @@ unsafe fn os_decommit_range(
                 warning_message(format_args!(
                     "cannot decommit OS memory (error: {err}, address: {start:p}, size: 0x{csize:x} bytes)\n",
                 ));
-                crate::internal::alloc_debug_assert!(false);
+                alloc_debug_assert!(false);
                 Err(err)
             }
         }
@@ -533,7 +533,7 @@ unsafe fn os_free_raw_range(
     // SAFETY: the caller keeps the primitive range, configuration, subprocess
     // registry, and accounting live for this ordered release/update epoch.
     unsafe {
-        crate::internal::alloc_debug_assert!(size.get().is_multiple_of(os_page_size_typed().get()));
+        alloc_debug_assert!(size.get().is_multiple_of(os_page_size_typed().get()));
         if let Err(err) = pal::free(addr, size.get()) {
             warning_message(format_args!(
                 "unable to free OS memory (error: {err}, size: 0x{:x} bytes, address: {addr:p})\n",
@@ -587,7 +587,7 @@ pub(crate) unsafe fn os_free_with_commit(
             os_page_size,
             OsCommitChargeMode::from_config(cfg),
         );
-        crate::internal::alloc_debug_assert!(range.is_some());
+        alloc_debug_assert!(range.is_some());
         let Some(range) = range else { return };
         let Some(base) = range.memid.base else { return };
         os_free_raw_range(
@@ -629,7 +629,7 @@ unsafe fn os_alloc_raw(
     // geometry; raw primitive outputs remain local to this allocation epoch.
     unsafe {
         let cfg = os_mem_config();
-        crate::internal::alloc_debug_assert!(size > 0 && size.is_multiple_of(cfg.page_size));
+        alloc_debug_assert!(size > 0 && size.is_multiple_of(cfg.page_size));
         if size == 0 {
             return None;
         }
@@ -744,12 +744,12 @@ unsafe fn os_alloc_aligned_overreserve(
     let aligned_nn = NonNull::new(aligned_p)?;
     let pre_size = aligned_p.addr() - raw_p.addr();
     let post_size = over_size - pre_size - size;
-    crate::internal::alloc_debug_assert!(size.is_multiple_of(cfg.page_size));
+    alloc_debug_assert!(size.is_multiple_of(cfg.page_size));
 
     if !cfg.has_partial_free {
         let mut uncommitted_tail_pages = 0u32;
         if has_virtual_reserve {
-            crate::internal::alloc_debug_assert!(post_size.is_multiple_of(cfg.page_size));
+            alloc_debug_assert!(post_size.is_multiple_of(cfg.page_size));
             uncommitted_tail_pages = u32::try_from(post_size / cfg.page_size).unwrap_or(0);
             if commit {
                 // SAFETY: `aligned_p..aligned_p+size` lies within the live uncommitted
@@ -852,7 +852,7 @@ pub(crate) unsafe fn os_alloc_aligned(
     let commit = commit || !pal::can_decommit() || !cfg.has_virtual_reserve;
 
     let size = good_alloc_size_for_page_size(size, cfg.page_size);
-    crate::internal::alloc_debug_assert!(cfg.page_size > 0);
+    alloc_debug_assert!(cfg.page_size > 0);
     // SAFETY: primitive initialization guarantees a non-zero page size.
     let os_page_size = unsafe { crate::types::OsPageSize::new_unchecked(cfg.page_size) };
     let alignment = OsAlignment::normalized(alignment, os_page_size)?;
@@ -958,7 +958,7 @@ pub(crate) unsafe fn os_alloc_aligned_at_offset(
     let start = alloc.as_ptr();
 
     let p = unsafe { start.add(extra) };
-    crate::internal::alloc_debug_assert!(unsafe { ptr_is_aligned(p.add(offset), alignment.get()) });
+    alloc_debug_assert!(unsafe { ptr_is_aligned(p.add(offset), alignment.get()) });
     if commit
         && OsCommitChargeMode::from_config(os_mem_config()) == OsCommitChargeMode::UsableSubrange
         && extra >= os_page_size.get()
@@ -1013,7 +1013,7 @@ pub(crate) fn os_numa_node_count() -> usize {
             verbose_message(format_args!("using {} numa regions\n", count));
         }
     }
-    crate::internal::alloc_debug_assert!(count > 0 && count <= i32::MAX as usize);
+    alloc_debug_assert!(count > 0 && count <= i32::MAX as usize);
     count
 }
 

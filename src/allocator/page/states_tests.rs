@@ -6,7 +6,7 @@ use crate::allocator::page::Page;
 use crate::allocator::page::{AtomicPageThreadId, PageFlags, PageOwnerId, PageThreadId, ThreadId};
 use crate::allocator::scalar::DirectBin;
 use crate::allocator::thread_heap::ThreadHeap;
-use crate::allocator::thread_heap::ThreadHeapPtr;
+use crate::allocator::thread_heap::{ThreadHeapPtr, ThreadScope};
 use core::{mem::MaybeUninit, ptr, ptr::NonNull};
 
 fn with_page<R>(xthread_id: usize, f: impl FnOnce(PagePtr) -> R) -> R {
@@ -18,11 +18,14 @@ fn with_page<R>(xthread_id: usize, f: impl FnOnce(PagePtr) -> R) -> R {
     }
 }
 
-fn heap_owner() -> ThreadHeapLocal {
+fn heap_owner() -> ThreadHeapLocal<'static> {
+    // A zero-sized scope leaks nothing; the fixtures never tear a heap down.
+    let scope: &'static ThreadScope = Box::leak(Box::new(ThreadScope::new()));
     unsafe {
-        ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(
-            core::ptr::NonNull::<ThreadHeap>::dangling().as_ptr(),
-        ))
+        ThreadHeapLocal::new_unchecked(
+            scope,
+            ThreadHeapPtr::new_unchecked(core::ptr::NonNull::<ThreadHeap>::dangling().as_ptr()),
+        )
     }
 }
 
@@ -223,6 +226,7 @@ fn local_page_ensure_available_covers_existing_empty_and_transfer_states() {
 
 #[test]
 fn direct_available_page_decodes_sentinel_and_free_head_states() {
+    let scope = ThreadScope::new();
     let mut raw_theap = MaybeUninit::<ThreadHeap>::zeroed();
     let mut raw_page = MaybeUninit::<Page>::zeroed();
     let mut block = Block::default();
@@ -238,9 +242,9 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
         let page_raw = raw_page.as_mut_ptr();
         let bin = DirectBin::new_unchecked(1);
         ThreadHeapPtr::new_unchecked(theap_raw).init_queues_for_test();
-        let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap_raw));
+        let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap_raw));
 
-        assert!(owner.direct_available_page(bin).is_none());
+        assert!(owner.probe().direct_available_page(bin).is_none());
 
         ptr::addr_of_mut!((*page_raw).theap).write(NonNull::new(theap_raw));
         ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(local_id));
@@ -250,11 +254,12 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
             bin,
             PagePtr::new_unchecked(page_raw),
         );
-        assert!(owner.direct_available_page(bin).is_none());
+        assert!(owner.probe().direct_available_page(bin).is_none());
 
         let free = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
         ptr::addr_of_mut!((*page_raw).free).write(NonNull::new(free.as_ptr()));
-        let available = owner
+        let (_, available) = owner
+            .probe()
             .direct_available_page(bin)
             .expect("non-empty direct page must be immediately available");
         assert_eq!(available.page().as_ptr(), page_raw);

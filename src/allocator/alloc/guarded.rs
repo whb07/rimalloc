@@ -108,26 +108,10 @@ impl GuardedBlock {
     }
 }
 
-impl ThreadHeapLocal {
-    /// # Safety
-    /// `self` must identify a live initialized current-thread heap (or empty sentinel
-    /// accepted by the lazy/default heap protocol) with exclusive mutation of its local
-    /// TLD, caches, page queues, free lists, and statistics. Protocol atomic remote-free publication
-    /// is permitted; heap teardown or non-protocol mutation must not race this operation. Allocator
-    /// initialization must have frozen the OS page-size configuration and keep option storage live;
-    /// concurrent protocol option updates are permitted and the sampled guarded-precision value
-    /// governs this call. The selected heap/statistics association must remain stable. Any allocator
-    /// or diagnostic callbacks invoked synchronously during allocation or failure reporting, together
-    /// with their opaque arguments, must remain valid, must not retain transient formatting state or
-    /// reenter incompatible mutation of the allocation, page, or selected heap, and must not unwind.
-    ///
-    /// Oversized or failed requests return null without publishing an allocation. On success the
-    /// returned pointer identifies `size` usable bytes, zeroed exactly when `zero` is true, within a
-    /// live allocator allocation. Protection is attempted for a suitable unpinned trailing page; an
-    /// `os_protect` failure is reported but the allocation remains valid. If guarded user-pointer
-    /// initialization rejects the backing geometry, that helper frees the unpublished backing exactly
-    /// once before this call returns null.
-    pub(crate) unsafe fn alloc_guarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
+impl ThreadHeapLocal<'_> {
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
+    pub(crate) fn alloc_guarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
         if !GUARDED_MODE {
             // SAFETY: the caller supplies the supported current-thread heap lifecycle; the
             // disabled guarded path delegates unchanged size/zero policy.

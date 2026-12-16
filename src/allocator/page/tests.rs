@@ -2,7 +2,7 @@ use super::bins::direct_bin_from_size;
 use super::*;
 use crate::allocator::config::{BIN_HUGE, INTPTR_SIZE, SMALL_SIZE_MAX};
 use crate::allocator::page::Page;
-use crate::allocator::thread_heap::ThreadHeap;
+use crate::allocator::thread_heap::{ThreadHeap, ThreadScope};
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::NonNull;
@@ -159,6 +159,7 @@ fn bin_classification_characterization_retains_huge_bounds() {
 
 #[test]
 fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
+    let scope = ThreadScope::new();
     let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
     let mut normal_page = MaybeUninit::<Page>::zeroed();
     let mut huge_page = MaybeUninit::<Page>::zeroed();
@@ -173,6 +174,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         let theap_raw = theap.as_mut_ptr();
         ThreadHeapPtr::new_unchecked(theap_raw).init_queues_for_test();
         let owner = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(
+            &scope,
             crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap_raw),
         );
 

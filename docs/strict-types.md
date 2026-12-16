@@ -28,6 +28,14 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
 - Linear capabilities represent validated pointers, page state, queue
   membership, detached lists, and ownership transitions. They implement
   neither `Copy` nor `Clone`.
+- Context proofs are different: `ThreadHeapLocal<'t>` (the current thread's
+  initialized heap, with local mutation rights) and `ThreadHeapProbe<'t>` (that
+  heap or the read-only uninitialized sentinel) are `Copy`, like `&'t T`, and
+  `!Send`. Their lifetime borrows a `ThreadScope` created by the function that
+  makes the proof, so a proof cannot outlive that function; the unsafe
+  constructor's contract covers the scope's lifetime. Methods whose only
+  precondition is the proof are safe, and finding an available page in a
+  probe's direct cache yields the `ThreadHeapLocal` it implies.
 - Fallible state transitions return the original capability on failure.
 - Raw compatibility entry points validate or classify input once before
   entering typed internal operations.

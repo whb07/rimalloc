@@ -21,7 +21,7 @@ use crate::allocator::ptr::ptr_is_aligned;
 use crate::allocator::scalar::{
     Alignment, Bin, BlockSize, DiagnosticError, PaddedSize, RequestedSize,
 };
-use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::{SECURE_MODE, alloc_debug_assert};
 use states::RetiredPage;
@@ -117,13 +117,12 @@ impl FullPage {
 pub(crate) static PROCESS_MULTI_THREADED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     /// Abandon the full pages a theap kept while the process had one thread, as C would have when they
     /// filled, once another thread exists to reclaim them.
-    ///
-    /// # Safety
-    /// `self` must be the live current-thread theap, with exclusive access to its queues.
-    pub(crate) unsafe fn abandon_kept_full_pages(self) {
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
+    pub(crate) fn abandon_kept_full_pages(self) {
         // SAFETY: the caller owns the live theap and its queues; each iteration abandons (or frees)
         // the first full-queue page, removing it from the queue.
         unsafe {
@@ -350,13 +349,14 @@ impl<S> AllFreePage<S> {
     /// not unwind. The returned witness is terminal identity only; the released page must not be
     /// accessed again.
     unsafe fn free_detached(self) -> DestroyedPage {
+        let scope = ThreadScope::new();
         let page_ptr = self.page();
         // SAFETY: the caller keeps the detached all-free page and its current-thread owner/TLD
         // live and stable. Snapshot both owner capabilities before the terminal page transition
         // begins.
         let (owner, tld) = unsafe {
             let theap = page_ptr.theap();
-            let owner = ThreadHeapLocal::new_unchecked(theap);
+            let owner = ThreadHeapLocal::new_unchecked(&scope, theap);
             let tld = theap.tld_local();
             (owner, tld)
         };
@@ -388,17 +388,10 @@ pub(crate) unsafe fn retire_page(page: *mut Page) {
     }
 }
 
-impl ThreadHeapLocal {
-    /// # Safety
-    /// `self` must remain the live current-thread heap with exclusive mutation of its local queues,
-    /// retirement countdowns, and bounded retirement min/max fields. Each nonempty retired-bin head
-    /// and its page metadata, owner association, keys, geometry, and backing must remain live and
-    /// stable until that bin is processed. Protocol atomic remote-free publication is permitted, but
-    /// queue relinking, non-protocol page mutation, and heap/page/TLD/arena teardown must not race the
-    /// scan. Release and purge callbacks reached by terminal page freeing must remain valid for
-    /// synchronous invocation, must not incompatibly reenter and mutate this heap or queues, and must
-    /// not unwind. An expired page consumed by terminal release must not be accessed afterward.
-    pub(crate) unsafe fn collect_retired_pages(self, force: bool) {
+impl ThreadHeapLocal<'_> {
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
+    pub(crate) fn collect_retired_pages(self, force: bool) {
         let theap_ptr = self.ptr();
         // SAFETY: the caller keeps the live current-thread heap stable and exclusively owns its
         // initialized retirement bounds while they are snapshotted for this scan.
@@ -493,6 +486,7 @@ impl PageForAbandon {
         queue: PageQueuePtr,
         retain_theap_hint: bool,
     ) -> PageAbandonOutcome {
+        let scope = ThreadScope::new();
         let page_ptr = match &self {
             Self::Active(page) => page.page(),
             Self::Full(page) => page.page(),
@@ -551,7 +545,7 @@ impl PageForAbandon {
             // release.
             let (owner, tld) = unsafe {
                 let theap_ptr = detached_page.theap();
-                let owner = ThreadHeapLocal::new_unchecked(theap_ptr);
+                let owner = ThreadHeapLocal::new_unchecked(&scope, theap_ptr);
                 let tld = theap_ptr.tld_local();
                 (owner, tld)
             };
@@ -578,7 +572,7 @@ impl PageForAbandon {
     }
 }
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     /// Allocate, reclaim if needed, and publish one page into its target queue.
     ///
     /// # Safety
@@ -597,10 +591,7 @@ impl ThreadHeapLocal {
         block_size: BlockSize,
         page_alignment: Option<Alignment>,
     ) -> Option<ActivePage> {
-        // SAFETY: the caller keeps the current-thread heap, exact target queue, arena/page-map
-        // registry, backing, and synchronous allocation callbacks live and stable for this allocation
-        // or abandoned-page claim. The typed request values pass through unchanged.
-        let allocation = (unsafe { self.alloc_page_from_arenas(block_size, page_alignment) })?;
+        let allocation = self.alloc_page_from_arenas(block_size, page_alignment)?;
         let page = match allocation {
             ArenaPageAllocation::Claimed(page) => {
                 // SAFETY: the claimed abandoned page, current-thread owner, arena registration,
@@ -751,7 +742,7 @@ impl OwnedAbandonedPage {
     /// collecting lists must remain valid for synchronous invocation and must not unwind. This
     /// call consumes the owned-abandoned transition, reassigns the owner, publishes the page in
     /// the target normal queue, and returns the resulting active-page witness.
-    pub(crate) unsafe fn reclaim_for(self, target: ThreadHeapLocal) -> ActivePage {
+    pub(crate) unsafe fn reclaim_for(self, target: ThreadHeapLocal<'_>) -> ActivePage {
         let page_ptr = self.page();
         // SAFETY: the caller supplies the live exclusively claimed abandoned page, stable geometry
         // and free-list metadata, plus the live current-thread target with exclusive queue
@@ -862,7 +853,7 @@ impl ThreadHeapPtr {
     }
 }
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     /// Single scan-and-allocate pass over `queue` for [`Self::find_free_page_in_queue`].
     ///
     /// # Safety
@@ -960,9 +951,7 @@ impl ThreadHeapLocal {
         let Some(page_ptr) = page else {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::page_queue_search(count, false, failed_extend);
-            unsafe {
-                self.collect_retired_pages(false);
-            }
+            self.collect_retired_pages(false);
             let fresh = unsafe { self.alloc_fresh_page_for_queue(queue.ptr(), block_size, None) }?;
             alloc_debug_assert!(block_size.get() == unsafe { fresh.page().block_size().get() });
             alloc_debug_assert!(unsafe { queue.ptr() == self.ptr().page_queue_of(fresh.page()) });
@@ -1315,6 +1304,7 @@ impl ThreadHeapPtr {
         zeroed: Zeroed,
         huge_alignment: Option<Alignment>,
     ) -> GenericFast {
+        let scope = ThreadScope::new();
         // Bound the requested size, so a padded size that wrapped still reaches C's overflow error.
         let req_size = size.wrapping_sub(PADDING_SIZE);
         if zeroed != Zeroed::No
@@ -1332,7 +1322,7 @@ impl ThreadHeapPtr {
                 return GenericFast::NotCounted;
             }
             self.set_generic_count(count);
-            let local_theap = ThreadHeapLocal::new_unchecked(self);
+            let local_theap = ThreadHeapLocal::new_unchecked(&scope, self);
             let padded = PaddedSize::new_unchecked(size);
             let queue = NormalPageQueue::new_unchecked(self.page_queue(bin_from_padded(padded)));
             let Some(available) = local_theap.find_free_page_at_front(queue) else {
@@ -1361,6 +1351,7 @@ impl ThreadHeapPtr {
         layout: LayoutRequest,
         huge_alignment: Option<Alignment>,
     ) -> Option<AllocatedBlock> {
+        let scope = ThreadScope::new();
         let size = layout.padded().get();
         let zeroed = layout.zeroed();
 
@@ -1369,7 +1360,7 @@ impl ThreadHeapPtr {
         // then performs deferred-free, retired-page, and optional full collection synchronously while
         // their callbacks and heap metadata remain valid and incompatible reentry is excluded.
         let local_theap = unsafe {
-            let local_theap = ThreadHeapLocal::new_unchecked(self);
+            let local_theap = ThreadHeapLocal::new_unchecked(&scope, self);
             // A fast-path miss already counted this call and found maintenance not due.
             if !COUNTED {
                 let generic_count = self.generic_count() + 1;

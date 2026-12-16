@@ -28,7 +28,7 @@ use crate::allocator::ptr::ptr_is_aligned;
 use crate::allocator::scalar::{
     Alignment, ArenaIndex, BlockSize, DiagnosticError, NumaNode, ReservedBlockCount, SliceCount,
 };
-use crate::allocator::thread_heap::ThreadHeapLocal;
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::bitmap::BCHUNK_SIZE;
 use crate::internal::{DEBUG_MODE, align_up, alloc_debug_assert, mem_is_zero};
@@ -843,7 +843,7 @@ impl HeapPtr {
     }
 }
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     /// Search the current heap's suitable arenas for a matching abandoned page and
     /// return its claimed ownership capability.
     ///
@@ -1081,7 +1081,7 @@ fn page_block_start_offset(block_size: BlockSize, os_align: bool) -> usize {
     }
 }
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     /// Allocate, initialize, register, and publish one fresh uninitialized page.
     ///
     /// # Safety
@@ -1298,7 +1298,7 @@ impl ArenaPageAllocation {
     }
 }
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     /// Complete fresh-page initialization or release the still-uninitialized page
     /// through its matching allocation identity.
     ///
@@ -1372,14 +1372,10 @@ impl ThreadHeapLocal {
         unsafe { self.finish_fresh_page(page_uninit) }.map(ArenaPageAllocation::Active)
     }
 
-    /// # Safety
-    /// `self` must identify the current thread's live initialized thread heap with
-    /// local access to fresh-page initialization. Its heap/TLD, arena
-    /// registry and backing, page map, allocator OS state, and stored callbacks must
-    /// remain live and stable; synchronously invoked callbacks must not unwind and
-    /// teardown must not race.
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
     #[inline(never)]
-    unsafe fn alloc_singleton_page(
+    fn alloc_singleton_page(
         self,
         block_size: BlockSize,
         block_alignment: Option<Alignment>,
@@ -1405,14 +1401,10 @@ impl ThreadHeapLocal {
         unsafe { self.finish_fresh_page(page_uninit) }.map(ArenaPageAllocation::Active)
     }
 
-    /// # Safety
-    /// `self` must identify the current thread's live initialized thread heap with
-    /// local access to page allocation and initialization. Its heap/TLD, arena
-    /// registry and backing, page map, allocator OS state, and stored callbacks must
-    /// remain live and stable; synchronously invoked callbacks must not unwind and
-    /// teardown or non-protocol relinking must not race.
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
     #[inline(never)]
-    pub(crate) unsafe fn alloc_page_from_arenas(
+    pub(crate) fn alloc_page_from_arenas(
         self,
         block_size: BlockSize,
         block_alignment: Option<Alignment>,
@@ -1420,9 +1412,7 @@ impl ThreadHeapLocal {
         let block_size_raw = block_size.get();
         let block_alignment_raw = block_alignment.map_or(0, Alignment::get);
         let allocation = if block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN {
-            // SAFETY: the outer contract keeps the thread heap, registry/backing,
-            // page map, OS state, and callbacks live for singleton initialization.
-            unsafe { self.alloc_singleton_page(block_size, block_alignment) }
+            self.alloc_singleton_page(block_size, block_alignment)
         } else if block_size_raw <= SMALL_MAX_OBJ_SIZE {
             unsafe { self.alloc_regular_page(SMALL_PAGE_SLICE_COUNT, block_size) }
         } else if block_size_raw <= MEDIUM_MAX_OBJ_SIZE {
@@ -1431,11 +1421,9 @@ impl ThreadHeapLocal {
             // Fall back to a singleton page when an arena cannot fit a full 4 MiB
             // large page (for example 2-4 MiB fixed-region kernel heaps).
             unsafe { self.alloc_regular_page(LARGE_PAGE_SLICE_COUNT, block_size) }
-                .or_else(|| unsafe { self.alloc_singleton_page(block_size, block_alignment) })
+                .or_else(|| self.alloc_singleton_page(block_size, block_alignment))
         } else {
-            // SAFETY: the outer contract keeps the thread heap, registry/backing,
-            // page map, OS state, and callbacks live for singleton initialization.
-            unsafe { self.alloc_singleton_page(block_size, block_alignment) }
+            self.alloc_singleton_page(block_size, block_alignment)
         };
         let allocation = allocation?;
         let page_ptr = allocation.page();
@@ -1486,7 +1474,7 @@ impl<S> AllFreePage<S> {
     /// the released page.
     pub(crate) unsafe fn release_to_arena(
         self,
-        current_theap: Option<ThreadHeapLocal>,
+        current_theap: Option<ThreadHeapLocal<'_>>,
     ) -> DestroyedPage {
         let page_ptr = self.page();
 
@@ -1631,6 +1619,7 @@ impl OwnedAbandonedPage {
         self,
         arena_memid: ArenaMemId,
     ) -> Result<AbandonedDisposition, Self> {
+        let scope = ThreadScope::new();
         // SAFETY: the contract keeps the claimed page, decoded arena identity,
         // associated heap, stats, page map, metadata, and backing stable for this
         // synchronous transaction. The block consumes the ownership witness once
@@ -1661,7 +1650,7 @@ impl OwnedAbandonedPage {
             stats.pages_reabandon_full.increase(1);
             stats.pages_abandoned.adjust_decrease(1);
             // Consume claimed ownership through publication or terminal release.
-            let outcome = self.abandon_to_arena(ThreadHeapLocal::new_unchecked(theap_ptr));
+            let outcome = self.abandon_to_arena(ThreadHeapLocal::new_unchecked(&scope, theap_ptr));
             match outcome {
                 PageAbandonOutcome::Abandoned => Ok(AbandonedDisposition::Mapped),
                 PageAbandonOutcome::Destroyed => Ok(AbandonedDisposition::Destroyed(

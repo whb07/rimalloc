@@ -45,3 +45,9 @@ assert_not_impl_any!(PageForAbandon: Copy, Clone);
 assert_not_impl_any!(PageAbandonOutcome: Copy, Clone);
 assert_not_impl_any!(FreeRouteSnapshot: Copy, Clone);
 assert_not_impl_any!(QueuedPage<NormalQueue>: Copy, Clone);
+
+// Proofs about the current thread's heap mean nothing on another thread.
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapProbe, ThreadScope};
+assert_not_impl_any!(ThreadScope: Send, Sync, Copy, Clone);
+assert_not_impl_any!(ThreadHeapLocal<'static>: Send, Sync);
+assert_not_impl_any!(ThreadHeapProbe<'static>: Send, Sync);

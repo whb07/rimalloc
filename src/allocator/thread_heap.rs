@@ -1,5 +1,6 @@
 //! Per-thread local data (`Tld`, `TldPtr`) and thread-local heap (`ThreadHeap`, `ThreadHeapPtr`, `ThreadHeapLocal`).
 
+use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ops::ControlFlow;
 use core::ptr::{self, NonNull};
@@ -571,45 +572,126 @@ impl ThreadHeapPtr {
     }
 }
 
-/// A local thread heap representation
+/// A span of code during which the current thread's heaps stay in place: no
+/// thread teardown and no destruction of a heap this thread uses. Proofs about
+/// the current thread's heap borrow it, so they cannot outlive the span.
+///
+/// Zero-sized and `!Send`: a scope means nothing on another thread.
+pub(crate) struct ThreadScope {
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl ThreadScope {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            _not_send: PhantomData,
+        }
+    }
+}
+
+/// Proof that a thread heap is the current thread's, with local mutation rights,
+/// for the lifetime of the borrowed [`ThreadScope`]. It is a context proof, not
+/// an ownership capability, so it is `Copy`.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
-pub(crate) struct ThreadHeapLocal(ThreadHeapPtr);
+pub(crate) struct ThreadHeapLocal<'t> {
+    theap: ThreadHeapPtr,
+    _scope: PhantomData<&'t ThreadScope>,
+}
 
-impl ThreadHeapLocal {
+impl<'t> ThreadHeapLocal<'t> {
     /// # Safety
-    /// `theap` must be initialized and known to belong to the current thread, or
-    /// be at an initialization/reclaim boundary that establishes local ownership.
+    /// `theap` must be initialized and belong to the current thread, or be at
+    /// an initialization/reclaim boundary that establishes local ownership, and
+    /// stay so for as long as `scope` is borrowed.
     #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(theap: ThreadHeapPtr) -> Self {
-        Self(theap)
+    pub(crate) unsafe fn new_unchecked(_scope: &'t ThreadScope, theap: ThreadHeapPtr) -> Self {
+        Self {
+            theap,
+            _scope: PhantomData,
+        }
     }
 
     #[inline(always)]
     pub(crate) fn ptr(self) -> ThreadHeapPtr {
-        self.0
+        self.theap
     }
 
-    /// Load an immediately available page from this thread heap's direct
-    /// cache. The empty-page sentinel and ordinary pages with an empty current
-    /// `free` head are both fast misses.
-    ///
-    /// # Safety
-    /// This witness must identify the current live local thread heap. Its
-    /// direct-cache slot must be the initialized empty-page sentinel or a live
-    /// locally owned page whose current `free` head is valid to inspect.
+    /// This heap as a probe; an initialized heap is a valid one.
     #[inline(always)]
-    pub(crate) unsafe fn direct_available_page(self, bin: DirectBin) -> Option<AvailablePage> {
-        // SAFETY: the caller proves the direct-cache metadata is initialized.
-        let page = unsafe { self.ptr().direct_page(bin) };
-        // SAFETY: the caller proves either initialized sentinel metadata or a
-        // live local page; a null free head is the shared fast-miss encoding.
+    pub(crate) fn probe(self) -> ThreadHeapProbe<'t> {
+        ThreadHeapProbe {
+            theap: self.theap,
+            _scope: PhantomData,
+        }
+    }
+}
+
+/// The current thread's heap as the allocation fast path finds it: either an
+/// initialized heap with local mutation rights, or the uninitialized
+/// `THEAP_EMPTY` sentinel, a static that may only be read. The sentinel's direct
+/// cache points every slot at the empty page and its guarded sampling is off,
+/// so every read through a probe misses, and a miss resolves an initialized
+/// heap before anything is written.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadHeapProbe<'t> {
+    theap: ThreadHeapPtr,
+    _scope: PhantomData<&'t ThreadScope>,
+}
+
+impl<'t> ThreadHeapProbe<'t> {
+    /// # Safety
+    /// `theap` must be the uninitialized sentinel, or satisfy
+    /// [`ThreadHeapLocal::new_unchecked`]'s contract, for as long as `scope` is
+    /// borrowed.
+    #[inline(always)]
+    pub(crate) unsafe fn new_unchecked(_scope: &'t ThreadScope, theap: ThreadHeapPtr) -> Self {
+        Self {
+            theap,
+            _scope: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn ptr(self) -> ThreadHeapPtr {
+        self.theap
+    }
+
+    /// The heap as a local proof, unless it is the uninitialized sentinel.
+    #[inline]
+    pub(crate) fn local(self) -> Option<ThreadHeapLocal<'t>> {
+        // SAFETY: a probe's heap, sentinel included, has a readable `heap` field.
+        unsafe { self.theap.is_initialized() }.then_some(ThreadHeapLocal {
+            theap: self.theap,
+            _scope: PhantomData,
+        })
+    }
+
+    /// Load an immediately available page from the direct cache, together with
+    /// the local proof that finding one establishes: the sentinel's cache only
+    /// holds the empty page, which never has a free block. The empty page and
+    /// ordinary pages with an empty `free` head are both fast misses.
+    #[inline(always)]
+    pub(crate) fn direct_available_page(
+        self,
+        bin: DirectBin,
+    ) -> Option<(ThreadHeapLocal<'t>, AvailablePage)> {
+        // SAFETY: a probe's direct cache is initialized, with every slot pointing
+        // at the empty page or a live page of this heap.
+        let page = unsafe { self.theap.direct_page(bin) };
+        // SAFETY: that page's `free` head is readable; null is the miss encoding.
         if unsafe { page.free_raw().is_null() } {
             None
         } else {
-            // SAFETY: a non-null direct-cache free head proves immediate
-            // availability on the same locally owned page.
-            Some(unsafe { AvailablePage::new_unchecked(page) })
+            let local = ThreadHeapLocal {
+                theap: self.theap,
+                _scope: PhantomData,
+            };
+            // SAFETY: a non-null free head on a page of this heap's direct cache
+            // proves an immediately available, locally owned page.
+            Some((local, unsafe { AvailablePage::new_unchecked(page) }))
         }
     }
 }
@@ -621,12 +703,13 @@ impl ThreadHeapPtr {
     ///
     /// # Safety
     /// `self` must point to a valid `ThreadHeap`, and its TLD must not be
-    /// concurrently torn down.
+    /// torn down while `scope` is borrowed.
     #[inline]
-    pub(crate) unsafe fn try_local(
+    pub(crate) unsafe fn try_local<'t>(
         self,
+        scope: &'t ThreadScope,
         current: ThreadId,
-    ) -> Result<ThreadHeapLocal, ThreadHeapPtr> {
+    ) -> Result<ThreadHeapLocal<'t>, ThreadHeapPtr> {
         if unsafe { self.heap() }.is_none() {
             return Err(self);
         }
@@ -635,7 +718,7 @@ impl ThreadHeapPtr {
         };
         let tld_thread_id = unsafe { tld.thread_id() };
         if tld_thread_id == 0 || tld_thread_id == current.get() {
-            Ok(unsafe { ThreadHeapLocal::new_unchecked(self) })
+            Ok(unsafe { ThreadHeapLocal::new_unchecked(scope, self) })
         } else {
             Err(self)
         }
@@ -714,31 +797,30 @@ impl HeapPtr {
     }
 }
 
-impl ThreadHeapLocal {
+impl<'t> ThreadHeapProbe<'t> {
     /// # Safety
     /// `padded` must derive from a normalized request no larger than
-    /// `SMALL_SIZE_MAX`, so its direct bin is in range. `self` and its
-    /// initialized direct cache must remain live and locally owned for the call.
+    /// `SMALL_SIZE_MAX`, so its direct bin is in range.
     #[inline]
-    pub(crate) unsafe fn available_small_page(self, padded: PaddedSize) -> Option<AvailablePage> {
-        unsafe {
-            let bin = direct_bin_from_padded(padded);
-            self.direct_available_page(bin)
-        }
+    pub(crate) unsafe fn available_small_page(
+        self,
+        padded: PaddedSize,
+    ) -> Option<(ThreadHeapLocal<'t>, AvailablePage)> {
+        self.direct_available_page(direct_bin_from_padded(padded))
     }
 
-    /// # Safety
-    /// `self` must be local to the current thread.
+    /// Whether to serve an allocation of `size` from a guarded page, counting
+    /// down the sampling interval.
     #[inline]
-    pub(crate) unsafe fn should_guard(self, size: EffectiveSize) -> bool {
+    pub(crate) fn should_guard(self, size: EffectiveSize) -> bool {
         #[cfg(feature = "guarded")]
         {
             unsafe {
                 let theap_ptr = self.ptr();
                 let guarded_ptr = theap_ptr.guarded_ptr();
-                // SAFETY: `THEAP_EMPTY` is an immutable static sentinel; read via `&`
-                // and only mutate when `decide` returns a next sample count (which
-                // requires a live initialized thread heap).
+                // SAFETY: the sentinel is an immutable static, so read through `&`
+                // and write only when `decide` asks for a new count, which its
+                // disabled sampler never does.
                 let decision = (&*guarded_ptr).decide(size.get());
                 if let Some(next_sample_count) = decision.next_sample_count() {
                     alloc_debug_assert!(theap_ptr.is_initialized());
@@ -818,7 +900,7 @@ impl ThreadHeapPtr {
     }
 }
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     unsafe fn collect_page(self, queue: PageQueuePtr, page: PagePtr, collect: CollectMode) {
         // SAFETY: the live local heap/page/queue relation and exclusive mutation
         // epoch permit validation, construction of the sole local capability, and
@@ -900,28 +982,13 @@ impl ThreadHeapLocal {
         }
     }
 
-    /// # Safety
-    ///
-    /// `self` must identify a live initialized thread heap under current-thread
-    /// local ownership or exclusive teardown ownership. Its TLD, backing heap,
-    /// page queues, page metadata, and page backing must remain live and stable for
-    /// the call, with no concurrent destroy or queue relinking. Protocol remote
-    /// frees may publish through the allocator's atomic remote-free lists. The
-    /// caller must exclusively own the thread heap's local queue/free-list,
-    /// retirement, arena collection, and source-stats reset operations; its TLD
-    /// pointer and associated heap must remain stable. Any registered deferred-free,
-    /// arena purge/commit, tracking, diagnostic, or page-collection callback and
-    /// opaque argument must remain valid for synchronous invocation on this thread,
-    /// tolerate allocator reentry, preserve the thread heap, TLD, page topology,
-    /// arena state, and stats needed by all later phases, and must not unwind.
-    unsafe fn collect_local(self, collect: CollectMode) {
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
+    fn collect_local(self, collect: CollectMode) {
         let theap_ptr = self.ptr();
 
         let force = collect >= CollectMode::Force;
-        // SAFETY: the local/exclusive lifecycle epoch permits retired-page collection.
-        unsafe {
-            self.collect_retired_pages(force);
-        }
+        self.collect_retired_pages(force);
 
         // SAFETY: retired collection has completed and the caller exclusively owns
         // the live queues and pages during synchronous page collection.
@@ -954,11 +1021,10 @@ impl ThreadHeapLocal {
         }
     }
 
-    /// # Safety
-    ///
-    /// `self` must identify a valid initialized local thread heap.
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
     #[inline(never)]
-    pub(crate) unsafe fn random_next(self) -> usize {
+    pub(crate) fn random_next(self) -> usize {
         unsafe { (*self.ptr().random_ptr()).next_nonzero().get() }
     }
 }
@@ -986,6 +1052,7 @@ impl ThreadHeapPtr {
 
     #[inline]
     unsafe fn collect_with_mode(self, collect: CollectMode) {
+        let scope = ThreadScope::new();
         // SAFETY: the caller keeps this thread heap live and stable while its
         // initialized state is read under local or exclusive teardown ownership.
         if !unsafe { self.is_initialized() } {
@@ -994,7 +1061,7 @@ impl ThreadHeapPtr {
         // SAFETY: the caller's ownership proves the initialized thread heap is
         // local for this operation, and the collection core's lifecycle and
         // callback requirements hold for the selected mode.
-        unsafe { ThreadHeapLocal::new_unchecked(self).collect_local(collect) };
+        unsafe { ThreadHeapLocal::new_unchecked(&scope, self).collect_local(collect) };
     }
 
     /// # Safety

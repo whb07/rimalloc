@@ -18,7 +18,7 @@ use crate::allocator::memid::{
 use crate::allocator::options::{self, verbose_message, warning_message};
 use crate::allocator::ptr::{OsMemPtr, ptr_align_up, ptr_is_aligned};
 use crate::allocator::scalar::{NumaNode, OsPageSize, PurgeDelay, ThpPolicy};
-use crate::allocator::thread_heap::ThreadHeapLocal;
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
 use crate::internal::atomic::{ReentrantOnce, SyncCell};
 use crate::internal::{DEBUG_MODE, SECURE_MODE, TRACK_ENABLED, align_up, alloc_debug_assert};
 use crate::pal::{self, CommitMode, LargePageRequest, OsAllocRequest, OsMemConfig, PageAccess};
@@ -198,6 +198,7 @@ pub(crate) fn init() {
 /// while its random state is advanced.
 #[inline(never)]
 unsafe fn aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>> {
+    let scope = ThreadScope::new();
     const HINT_ALIGN: usize = 4usize << 20;
     const HINT_BASE: usize = 2usize << 40;
     const HINT_AREA: usize = 4usize << 40;
@@ -231,8 +232,8 @@ unsafe fn aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>>
             }
             // SAFETY: the initialized default heap is current-thread owned and
             // remains live while its random state is advanced.
-            let local = unsafe { ThreadHeapLocal::new_unchecked(theap) };
-            let r = unsafe { local.random_next() };
+            let local = unsafe { ThreadHeapLocal::new_unchecked(&scope, theap) };
+            let r = local.random_next();
             init += (HINT_ALIGN * ((r >> 17) & 0xFFFFF)) % HINT_AREA;
         }
         let _ = ALIGNED_BASE.compare_exchange(

@@ -29,7 +29,7 @@ use crate::allocator::page::{
 use crate::allocator::page_map;
 use crate::allocator::ptr::{ptr_align_up, ptr_is_aligned};
 use crate::allocator::scalar::{Alignment, DiagnosticError, RequestedSize};
-use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapProbe, ThreadHeapPtr, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::{DEBUG_MODE, GUARDED_MODE, alloc_debug_assert};
 
@@ -102,11 +102,10 @@ fn aligned_layout_or_report(
     }
 }
 
-impl ThreadHeapLocal {
-    /// # Safety
-    /// `self` must be initialized and local to the current thread.
-    /// `alignment` must be valid for aligned allocation.
-    unsafe fn alloc_guarded_aligned(
+impl ThreadHeapLocal<'_> {
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
+    fn alloc_guarded_aligned(
         self,
         layout: LayoutRequest,
         alignment: Alignment,
@@ -127,7 +126,7 @@ impl ThreadHeapLocal {
             return None;
         }
         let oversize = size + alignment - 1;
-        let base_block = unsafe { self.alloc_guarded(oversize, zero) }?;
+        let base_block = self.alloc_guarded(oversize, zero)?;
         let base = base_block.as_c_void();
         let p = ptr_align_up(base, alignment);
         unsafe {
@@ -140,12 +139,13 @@ impl ThreadHeapLocal {
             0,
         ))
     }
+}
 
-    #[inline]
+impl ThreadHeapProbe<'_> {
     /// # Safety
-    /// `self` must point to the current thread's heap or an immutable empty
-    /// sentinel; under `guarded` it must be initialized, as
-    /// [`ThreadHeapLocal::alloc_aligned_request`] ensures.
+    /// Under `guarded` the heap must be initialized, as
+    /// [`ThreadHeapProbe::alloc_aligned_request`] ensures.
+    #[inline]
     unsafe fn alloc_unguarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
         let theap_ptr = self.ptr();
         // The caller has already decided this request is not guarded. Its inner
@@ -308,6 +308,8 @@ impl ThreadHeapLocal {
         alignment: Alignment,
         offset: usize,
     ) -> Option<AllocatedBlock> {
+        #[cfg(feature = "guarded")]
+        let scope = ThreadScope::new();
         let size = layout.requested().get();
         let alignment_raw = alignment.get();
         let zeroed = layout.zeroed();
@@ -318,7 +320,7 @@ impl ThreadHeapLocal {
         #[cfg(feature = "guarded")]
         let theap = {
             let resolved = unsafe { resolve_theap_or_default(Some(self.ptr())) }?;
-            unsafe { ThreadHeapLocal::new_unchecked(resolved) }
+            unsafe { ThreadHeapLocal::new_unchecked(&scope, resolved) }.probe()
         };
         #[cfg(not(feature = "guarded"))]
         let theap = self;
@@ -326,23 +328,29 @@ impl ThreadHeapLocal {
         if GUARDED_MODE
             && offset == 0
             && alignment_raw < PAGE_MAX_OVERALLOC_ALIGN
-            && unsafe { theap.should_guard(layout.effective()) }
+            && theap.should_guard(layout.effective())
         {
-            return unsafe { theap.alloc_guarded_aligned(layout, alignment) };
+            // The sentinel never samples, so a guarded decision means an
+            // initialized heap.
+            let Some(local) = theap.local() else {
+                alloc_debug_assert!(false);
+                return None;
+            };
+            return local.alloc_guarded_aligned(layout, alignment);
         }
 
         if size <= SMALL_SIZE_MAX && alignment_raw <= size {
             let align_mask = alignment_raw - 1;
             let padded = layout.padded();
             let available = unsafe { theap.available_small_page(padded) };
-            if let Some(available) = available {
+            if let Some((local, available)) = available {
                 let page_ptr = available.page();
                 let free = unsafe { page_ptr.free_raw() };
                 if free.addr().wrapping_add(offset) & align_mask == 0 {
                     // SAFETY: `available` came from `theap`'s direct cache in
                     // this exclusive local allocation epoch; its padded size fits the
                     // selected live page.
-                    let block = unsafe { theap.alloc_from_page(available, padded, zeroed) };
+                    let block = unsafe { local.alloc_from_page(available, padded, zeroed) };
                     alloc_debug_assert!(
                         block
                             .as_ptr()
@@ -376,9 +384,10 @@ impl ThreadHeapPtr {
         offset: usize,
         zero: bool,
     ) -> Option<AllocatedBlock> {
+        let scope = ThreadScope::new();
         let (layout, alignment) =
             aligned_layout_or_report(size, alignment, offset, Zeroed::from_bool(zero))?;
-        let theap = unsafe { ThreadHeapLocal::new_unchecked(self) };
+        let theap = unsafe { ThreadHeapProbe::new_unchecked(&scope, self) };
         unsafe { theap.alloc_aligned_request(layout, alignment, offset) }
     }
 }
@@ -428,6 +437,7 @@ impl ThreadHeapPtr {
         zeroed: Zeroed,
         shrink: ShrinkPolicy,
     ) -> Option<ReallocOutcome> {
+        let scope = ThreadScope::new();
         if can_use_unaligned_realloc(p, newsize, alignment, offset) {
             let layout = malloc_layout_or_report(newsize, zeroed)?;
             return unsafe { self.realloc_layout(p, layout, shrink) };
@@ -436,7 +446,7 @@ impl ThreadHeapPtr {
             aligned_layout_or_report(newsize, alignment, offset, zeroed)?;
         let old = match unsafe { resolve_realloc_target(p) } {
             ReallocTarget::Fresh => {
-                let theap = unsafe { ThreadHeapLocal::new_unchecked(self) };
+                let theap = unsafe { ThreadHeapProbe::new_unchecked(&scope, self) };
                 let block =
                     unsafe { theap.alloc_aligned_request(layout, alignment_typed, offset) }?;
                 return Some(ReallocOutcome::Moved {
@@ -460,10 +470,12 @@ impl ThreadHeapPtr {
             });
         }
 
-        let theap_local = unsafe { ThreadHeapLocal::new_unchecked(theap_ptr) };
+        let theap_local = unsafe { ThreadHeapLocal::new_unchecked(&scope, theap_ptr) };
         unsafe {
             finish_realloc_move(Some(old), layout, |dest_layout| {
-                theap_local.alloc_aligned_request(dest_layout, alignment_typed, offset)
+                theap_local
+                    .probe()
+                    .alloc_aligned_request(dest_layout, alignment_typed, offset)
             })
         }
     }

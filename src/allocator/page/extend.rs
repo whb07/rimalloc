@@ -18,7 +18,7 @@ use crate::internal::{SECURE_MODE, align_up, alloc_debug_assert};
 const MAX_SLICE_SHIFT: usize = 6;
 const MIN_SLICES: usize = 2;
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     #[inline]
     /// # Safety
     /// `self` must remain the live current-thread owner of `page`, with exclusive mutation of its
@@ -65,9 +65,7 @@ impl ThreadHeapLocal {
         }
         counts[slice_count - 1] += extend % slice_count;
 
-        // SAFETY: the caller exclusively owns the live current-thread heap's random state; this is the
-        // algorithm's single random-state read/mutation after partition construction.
-        let r = unsafe { self.random_next() };
+        let r = self.random_next();
         let mut current = r % slice_count;
         counts[current] -= 1;
         let free_start = blocks[current];

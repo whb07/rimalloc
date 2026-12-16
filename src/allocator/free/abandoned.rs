@@ -15,7 +15,7 @@ use crate::allocator::page::{
 };
 use crate::allocator::policy::{CompatPolicy, ReclaimContext, RemoteCollectMode};
 use crate::allocator::scalar::{BlockSize, PageReclaimLimit, PageReclaimOnFree};
-use crate::allocator::thread_heap::ThreadHeapLocal;
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
 use crate::internal::{DEBUG_MODE, alloc_debug_assert};
 
 impl OwnedAbandonedPage {
@@ -184,6 +184,7 @@ impl OwnedAbandonedPage {
         block_size: BlockSize,
         reclaim_on_free: PageReclaimOnFree,
     ) -> Result<ActivePage, Self> {
+        let scope = ThreadScope::new();
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::abandoned_reclaim_attempt();
 
@@ -243,7 +244,10 @@ impl OwnedAbandonedPage {
             } else {
                 PageReclaimLimit::Bounded(0)
             };
-            (ThreadHeapLocal::new_unchecked(associated), max_reclaim)
+            (
+                ThreadHeapLocal::new_unchecked(&scope, associated),
+                max_reclaim,
+            )
         };
 
         if let PageReclaimLimit::Bounded(max_reclaim) = max_reclaim {

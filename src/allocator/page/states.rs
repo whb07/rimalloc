@@ -551,7 +551,7 @@ impl OwnedAbandonedPage {
     /// non-full active metadata ready for insertion. The page must not yet be
     /// linked in a target queue, and concurrent teardown must remain excluded.
     #[inline(always)]
-    pub(crate) unsafe fn into_reclaimed(self, _target: ThreadHeapLocal) -> ActivePage {
+    pub(crate) unsafe fn into_reclaimed(self, _target: ThreadHeapLocal<'_>) -> ActivePage {
         // SAFETY: the caller completed the pre-enqueue ownership/list transfer;
         // the page is exclusively active and ready for target-queue insertion.
         unsafe { ActivePage::new_unchecked(self.page()) }

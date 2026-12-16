@@ -24,7 +24,7 @@ use crate::allocator::page_map;
 use crate::allocator::ptr::ptr_is_aligned;
 use crate::allocator::scalar::DiagnosticError;
 use crate::allocator::scalar::{Alignment, EffectiveSize, PaddedSize, RequestedSize};
-use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapProbe, ThreadHeapPtr, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, TRACK_ENABLED, alloc_debug_assert};
 
@@ -140,7 +140,7 @@ impl AllocResult for *mut c_void {
     }
 }
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     /// # Safety
     /// `self` must be the live current-thread heap that owns `available`; its
     /// local queues, free list, direct cache, and statistics must be exclusively
@@ -318,86 +318,6 @@ impl ThreadHeapLocal {
     }
 
     /// # Safety
-    /// `self` must be a live current-thread heap whose TLD, page queues, and small
-    /// page metadata remain initialized for this allocation, or the empty sentinel:
-    /// its direct pages are all empty and its zero guarded sample rate is never
-    /// written (debug builds assert this), so it misses into `malloc_generic`,
-    /// which initializes the thread or returns null. The caller
-    /// must hold exclusive current-thread mutation rights over its direct-page cache, local
-    /// page queues and free lists, guarded-sampling state, and local statistics;
-    /// protocol atomic remote-free publication is permitted. `size` must not exceed
-    /// `SMALL_SIZE_MAX`. The page map, backing metadata, guarded configuration,
-    /// and allocator lifecycle must remain stable. Heap collection, deferred-free,
-    /// arena allocation/commit/purge/release, guarded protection, tracking, and
-    /// diagnostic callbacks plus their opaque arguments must remain valid for
-    /// synchronous invocation, must not incompatibly reenter this heap's local
-    /// allocation state, and must not unwind.
-    #[inline(always)]
-    unsafe fn alloc_small<R: AllocResult>(self, size: RequestedSize, zeroed: Zeroed) -> R {
-        let mut size = size.get();
-        alloc_debug_assert!(size <= SMALL_SIZE_MAX);
-        if cfg!(debug_assertions) {
-            // SAFETY: the caller keeps the current-thread heap and its TLD live and
-            // stable; preserve the original thread-id check.
-            unsafe {
-                let tid = current_thread_id();
-                let owner_tid = self.ptr().tld_local().thread_id();
-                alloc_debug_assert!(owner_tid == 0 || owner_tid == tid);
-            }
-        }
-        let requested_size = size;
-        if size == 0 {
-            size = RequestedSize::MIN_ZERO_SIZE;
-        }
-        let zero = zeroed.as_bool();
-        if GUARDED_MODE
-            // SAFETY: the caller grants exclusive guarded-sampling mutation on the
-            // live current-thread heap; the normalized small size is nonzero.
-            && unsafe {
-                self.should_guard(EffectiveSize::new_unchecked(size))
-            }
-        {
-            // SAFETY: the caller keeps the heap, backing state, OS configuration,
-            // and synchronous guarded allocation/protection callbacks valid; this
-            // terminal branch preserves the original guarded allocation dispatch.
-            return R::from_block(unsafe { self.alloc_guarded(size, zero) });
-        }
-
-        // Compute the padded size once via the typed `PaddedSize` boundary so both
-        // the page lookup and the page-malloc use the same value, instead of
-        // open-coding `size + PADDING_SIZE` twice. Uses the branchless unchecked
-        // path: `size <= SMALL_SIZE_MAX` (≤ 1024, guarded upstream) and is
-        // normalized to non-zero above, so the sum cannot overflow or yield zero.
-        // The preceding bound and normalization establish the branchless padded
-        // size calculation's representability and nonzero requirements.
-        // SAFETY: `size <= SMALL_SIZE_MAX` and `size > 0`, so `size + PADDING_SIZE`
-        // is strictly positive and cannot overflow.
-        let padded = unsafe { RequestedSize::new(size).padded_unchecked() };
-        // SAFETY: the caller keeps the live current-thread heap's initialized direct
-        // cache locally owned; `padded` derives from the bounded normalized request.
-        let available = unsafe { self.available_small_page(padded) };
-        let block = if let Some(available) = available {
-            // SAFETY: `available` came from this heap's direct cache for `padded`;
-            // its page/free-list metadata remains valid through this terminal fast allocation.
-            R::from_block(Some(unsafe {
-                self.alloc_from_page(available, padded, zeroed)
-            }))
-        } else {
-            // SAFETY: `padded` was derived from the normalized logical request and
-            // includes exactly the allocator padding size; the flag word carries the
-            // zeroing policy and no huge alignment. The caller keeps the heap (or
-            // sentinel), its queues, backing state, stats, and synchronous allocator
-            // callbacks valid and locally exclusive.
-            unsafe { R::malloc_generic(self.ptr(), padded.get(), zero) }
-        };
-        // SAFETY: either allocation arm returns null or a live allocation covering
-        // the original request; the tracking backend remains valid and cannot
-        // incompatibly reenter or unwind.
-        unsafe { tracking::malloc(block.as_c_void(), requested_size, zero) };
-        block
-    }
-
-    /// # Safety
     /// `self` must identify a live current-thread heap. The caller must have
     /// exclusive mutation rights over its local TLD state, direct cache, page queues,
     /// free lists, guarded-sampling state, and statistics; protocol atomic remote-free
@@ -429,12 +349,9 @@ impl ThreadHeapLocal {
             && huge_alignment.is_none()
             // SAFETY: the caller grants exclusive guarded-sampling mutation on the
             // live current-thread heap; `layout` supplies the validated effective size.
-            && unsafe { self.should_guard(layout.effective()) }
+            && self.probe().should_guard(layout.effective())
         {
-            // SAFETY: the caller keeps the heap, backing state, OS configuration,
-            // and synchronous guarded allocation/protection callbacks valid; this
-            // terminal branch preserves the original guarded allocation dispatch.
-            return unsafe { self.alloc_guarded(size, zero) };
+            return self.alloc_guarded(size, zero);
         }
 
         // SAFETY: the caller keeps the current-thread heap's queues, backing state,
@@ -473,7 +390,7 @@ impl ThreadHeapLocal {
             alloc_debug_assert!(huge_alignment.is_none());
             // SAFETY: the function contract supplies the live current-thread heap and
             // exclusive local allocation epoch.
-            unsafe { self.alloc_small(requested, layout.zeroed()) }
+            unsafe { self.probe().alloc_small(requested, layout.zeroed()) }
         } else {
             // SAFETY: the function contract supplies the live current-thread heap and
             // exclusive local allocation epoch.
@@ -532,6 +449,89 @@ pub(super) fn malloc_layout_or_report(size: usize, zeroed: Zeroed) -> Option<Lay
     }
 }
 
+impl ThreadHeapProbe<'_> {
+    /// # Safety
+    /// `self` must be a live current-thread heap whose TLD, page queues, and small
+    /// page metadata remain initialized for this allocation, or the empty sentinel:
+    /// its direct pages are all empty and its zero guarded sample rate is never
+    /// written (debug builds assert this), so it misses into `malloc_generic`,
+    /// which initializes the thread or returns null. The caller
+    /// must hold exclusive current-thread mutation rights over its direct-page cache, local
+    /// page queues and free lists, guarded-sampling state, and local statistics;
+    /// protocol atomic remote-free publication is permitted. `size` must not exceed
+    /// `SMALL_SIZE_MAX`. The page map, backing metadata, guarded configuration,
+    /// and allocator lifecycle must remain stable. Heap collection, deferred-free,
+    /// arena allocation/commit/purge/release, guarded protection, tracking, and
+    /// diagnostic callbacks plus their opaque arguments must remain valid for
+    /// synchronous invocation, must not incompatibly reenter this heap's local
+    /// allocation state, and must not unwind.
+    #[inline(always)]
+    unsafe fn alloc_small<R: AllocResult>(self, size: RequestedSize, zeroed: Zeroed) -> R {
+        let mut size = size.get();
+        alloc_debug_assert!(size <= SMALL_SIZE_MAX);
+        if cfg!(debug_assertions) {
+            // SAFETY: the caller keeps the current-thread heap and its TLD live and
+            // stable; preserve the original thread-id check.
+            unsafe {
+                let tid = current_thread_id();
+                let owner_tid = self.ptr().tld_local().thread_id();
+                alloc_debug_assert!(owner_tid == 0 || owner_tid == tid);
+            }
+        }
+        let requested_size = size;
+        if size == 0 {
+            size = RequestedSize::MIN_ZERO_SIZE;
+        }
+        let zero = zeroed.as_bool();
+        if GUARDED_MODE
+            // SAFETY: the caller grants exclusive guarded-sampling mutation on the
+            // live current-thread heap; the normalized small size is nonzero.
+            && self.should_guard(unsafe { EffectiveSize::new_unchecked(size) })
+        {
+            // The sentinel never samples, so a guarded decision means an
+            // initialized heap.
+            let Some(local) = self.local() else {
+                alloc_debug_assert!(false);
+                return R::from_block(None);
+            };
+            return R::from_block(local.alloc_guarded(size, zero));
+        }
+
+        // Compute the padded size once via the typed `PaddedSize` boundary so both
+        // the page lookup and the page-malloc use the same value, instead of
+        // open-coding `size + PADDING_SIZE` twice. Uses the branchless unchecked
+        // path: `size <= SMALL_SIZE_MAX` (≤ 1024, guarded upstream) and is
+        // normalized to non-zero above, so the sum cannot overflow or yield zero.
+        // The preceding bound and normalization establish the branchless padded
+        // size calculation's representability and nonzero requirements.
+        // SAFETY: `size <= SMALL_SIZE_MAX` and `size > 0`, so `size + PADDING_SIZE`
+        // is strictly positive and cannot overflow.
+        let padded = unsafe { RequestedSize::new(size).padded_unchecked() };
+        // SAFETY: the caller keeps the live current-thread heap's initialized direct
+        // cache locally owned; `padded` derives from the bounded normalized request.
+        let available = unsafe { self.available_small_page(padded) };
+        let block = if let Some((local, available)) = available {
+            // SAFETY: `available` came from this heap's direct cache for `padded`;
+            // its page/free-list metadata remains valid through this terminal fast allocation.
+            R::from_block(Some(unsafe {
+                local.alloc_from_page(available, padded, zeroed)
+            }))
+        } else {
+            // SAFETY: `padded` was derived from the normalized logical request and
+            // includes exactly the allocator padding size; the flag word carries the
+            // zeroing policy and no huge alignment. The caller keeps the heap (or
+            // sentinel), its queues, backing state, stats, and synchronous allocator
+            // callbacks valid and locally exclusive.
+            unsafe { R::malloc_generic(self.ptr(), padded.get(), zero) }
+        };
+        // SAFETY: either allocation arm returns null or a live allocation covering
+        // the original request; the tracking backend remains valid and cannot
+        // incompatibly reenter or unwind.
+        unsafe { tracking::malloc(block.as_c_void(), requested_size, zero) };
+        block
+    }
+}
+
 impl ThreadHeapPtr {
     /// `theap_alloc` with C's small fast path inline: a small request on a nonnull
     /// `self` pops straight from the direct pages, and an uninitialized sentinel misses into the
@@ -541,6 +541,7 @@ impl ThreadHeapPtr {
     /// Same contract as `theap_alloc`.
     #[inline(always)]
     unsafe fn alloc_fast<R: AllocResult>(self, size: usize, zero: bool) -> R {
+        let scope = ThreadScope::new();
         if size <= SMALL_SIZE_MAX {
             // The only uninitialized heap allowed here is `THEAP_EMPTY`, which the
             // small path reads but never writes.
@@ -549,9 +550,9 @@ impl ThreadHeapPtr {
                 unsafe { self.is_initialized() } || ptr::eq(self.as_ptr(), THEAP_EMPTY.as_ptr())
             );
             // SAFETY: `self` under this contract is a live current-thread heap or a
-            // sentinel, which `ThreadHeapLocal::alloc_small` accepts; the request is bounded.
+            // sentinel, which a probe accepts; the request is bounded.
             return unsafe {
-                ThreadHeapLocal::new_unchecked(self)
+                ThreadHeapProbe::new_unchecked(&scope, self)
                     .alloc_small(RequestedSize::new(size), Zeroed::from_bool(zero))
             };
         }
@@ -579,12 +580,13 @@ impl ThreadHeapPtr {
         zero: bool,
         huge_alignment: Option<Alignment>,
     ) -> Option<AllocatedBlock> {
+        let scope = ThreadScope::new();
         let layout = malloc_layout_or_report(size, Zeroed::from_bool(zero))?;
         // SAFETY: the caller limits `self` to resolver-accepted states, keeps its
         // metadata readable through its probe, and permits current-thread
         // initialization and default-heap lookup.
         let theap = unsafe { resolve_theap_or_default(Some(self)) }?;
-        let local = unsafe { ThreadHeapLocal::new_unchecked(theap) };
+        let local = unsafe { ThreadHeapLocal::new_unchecked(&scope, theap) };
         unsafe { local.alloc_request(layout, huge_alignment) }
     }
 
@@ -619,6 +621,7 @@ pub(crate) unsafe fn try_alloc_local_fast(
     layout: core::alloc::Layout,
     zero: bool,
 ) -> Option<core::ptr::NonNull<u8>> {
+    let scope = ThreadScope::new();
     let size = layout.size();
     if size == 0 {
         return None;
@@ -630,17 +633,17 @@ pub(crate) unsafe fn try_alloc_local_fast(
     }
     // SAFETY: non-initializing TLS peek of the current thread's default heap.
     // Uninitialized/empty/wrong sentinels point every `pages_free_direct` slot
-    // at `PAGE_EMPTY` (`free == null`), so `ThreadHeapLocal::available_small_page`
+    // at `PAGE_EMPTY` (`free == null`), so `ThreadHeapProbe::available_small_page`
     // returns `None` without any atomic Acquire load.
     let theap_ptr = unsafe { default_theap() };
     // SAFETY: `0 < effective <= SMALL_SIZE_MAX`, so adding padding is non-zero and cannot overflow.
     let padded_lookup = unsafe { RequestedSize::new(effective).padded_unchecked() };
     // SAFETY: `theap_ptr` is either an initialized local thread heap or a static
     // empty sentinel whose `pages_free_direct` entries are only read here.
-    let local_theap = unsafe { ThreadHeapLocal::new_unchecked(theap_ptr) };
+    let probe = unsafe { ThreadHeapProbe::new_unchecked(&scope, theap_ptr) };
     // SAFETY: direct cache lookup touches only this thread heap's local page
     // pointer and its local `free` head, never taking locks or calling OS hooks.
-    let available = unsafe { local_theap.available_small_page(padded_lookup) }?;
+    let (local_theap, available) = unsafe { probe.available_small_page(padded_lookup) }?;
     alloc_debug_assert!(unsafe { theap_ptr.is_initialized() });
     // Verify alignment of the head free block (covers both `align > MAX_ALIGN_SIZE`
     // naturally-aligned classes like `(64, 64)` and padded classes where bin size may

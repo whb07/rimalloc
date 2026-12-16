@@ -78,6 +78,7 @@ fn main_heap_cannot_create_owned_delete_witness() {
 
 #[test]
 fn thread_heap_converts_to_local_only_for_matching_thread() {
+    let scope = crate::allocator::thread_heap::ThreadScope::new();
     let owned_raw = unsafe { create() };
     assert!(!owned_raw.is_null());
     let mut tld = MaybeUninit::<Tld>::zeroed();
@@ -88,7 +89,7 @@ fn thread_heap_converts_to_local_only_for_matching_thread() {
     let tld_ptr = unsafe { TldPtr::new_unchecked(tld_raw) };
     with_thread_heap_ptr(Some(owned_ptr), Some(tld_ptr), |theap| {
         let current = crate::allocator::page::ThreadId::new(16).expect("valid thread id");
-        let local = match unsafe { theap.try_local(current) } {
+        let local = match unsafe { theap.try_local(&scope, current) } {
             Ok(local) => local,
             Err(_) => panic!("matching thread id should produce ThreadHeapLocal"),
         };
@@ -96,7 +97,7 @@ fn thread_heap_converts_to_local_only_for_matching_thread() {
 
         let other = crate::allocator::page::ThreadId::new(24).expect("valid thread id");
         assert!(
-            unsafe { theap.try_local(other) }.is_err(),
+            unsafe { theap.try_local(&scope, other) }.is_err(),
             "different thread id should not produce ThreadHeapLocal"
         );
     });
@@ -105,10 +106,11 @@ fn thread_heap_converts_to_local_only_for_matching_thread() {
 
 #[test]
 fn deleted_thread_heap_cannot_be_promoted_to_local() {
+    let scope = crate::allocator::thread_heap::ThreadScope::new();
     let current = crate::allocator::page::ThreadId::new(16).expect("valid thread id");
     with_thread_heap_ptr(None, None, |theap| {
         assert!(
-            unsafe { theap.try_local(current) }.is_err(),
+            unsafe { theap.try_local(&scope, current) }.is_err(),
             "deleted thread heaps should be rejected before ThreadHeapLocal construction"
         );
     });

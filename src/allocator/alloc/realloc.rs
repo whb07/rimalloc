@@ -16,7 +16,7 @@ use crate::allocator::layout::{
 use crate::allocator::page::resolve_theap_or_default;
 use crate::allocator::page_map;
 use crate::allocator::ptr::UserPtr;
-use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, alloc_debug_assert};
 use crate::pal::{memcpy_fast, memset_fast};
@@ -151,7 +151,7 @@ pub(crate) unsafe fn finish_realloc_move(
     Some(ReallocOutcome::Moved { block, old_usable })
 }
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     /// # Safety
     /// `self` must identify a live current-thread heap whose local allocation state
     /// is exclusively mutable for this call; protocol atomic remote-free publication
@@ -264,13 +264,16 @@ impl ThreadHeapPtr {
         layout: LayoutRequest,
         shrink: ShrinkPolicy,
     ) -> Option<ReallocOutcome> {
+        let scope = ThreadScope::new();
         let old = match unsafe { resolve_realloc_target(p) } {
             ReallocTarget::Fresh => None,
             ReallocTarget::Existing(old) => Some(old),
             ReallocTarget::Invalid => return None,
         };
         let theap = unsafe { resolve_theap_or_default(Some(self)) }?;
-        unsafe { ThreadHeapLocal::new_unchecked(theap).realloc_validated(old, layout, shrink) }
+        unsafe {
+            ThreadHeapLocal::new_unchecked(&scope, theap).realloc_validated(old, layout, shrink)
+        }
     }
 }
 

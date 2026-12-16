@@ -36,7 +36,10 @@ use crate::internal::bitmap::ClaimDecision;
 /// atomic free publication may continue, but concurrent claim, reclaim, queue
 /// mutation, or teardown is excluded.
 impl OwnedAbandonedPage {
-    pub(super) unsafe fn release_claim(self, current_theap: ThreadHeapLocal) -> PageAbandonOutcome {
+    pub(super) unsafe fn release_claim(
+        self,
+        current_theap: ThreadHeapLocal<'_>,
+    ) -> PageAbandonOutcome {
         let page_ptr = self.page();
         #[cfg(debug_assertions)]
         // SAFETY: the caller keeps the claimed abandoned page and current-thread TLD live and stable.
@@ -188,7 +191,7 @@ impl HeapPtr {
 impl OwnedAbandonedPage {
     pub(crate) unsafe fn abandon_to_arena(
         self,
-        current_theap: ThreadHeapLocal,
+        current_theap: ThreadHeapLocal<'_>,
     ) -> PageAbandonOutcome {
         let page_ptr = self.page();
         #[cfg(debug_assertions)]
@@ -295,7 +298,7 @@ impl OwnedAbandonedPage {
     /// protocol remote frees may continue through the page's atomic remote head.
     /// This operation does not release the thread-free claim; the borrowed witness
     /// remains the active ownership capability after publication removal.
-    pub(crate) unsafe fn unabandon_from_arena(&self, current_theap: Option<ThreadHeapLocal>) {
+    pub(crate) unsafe fn unabandon_from_arena(&self, current_theap: Option<ThreadHeapLocal<'_>>) {
         let page_ptr = self.page();
 
         #[cfg(debug_assertions)]

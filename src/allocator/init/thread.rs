@@ -50,8 +50,9 @@ pub(crate) unsafe fn done(theap: *mut ThreadHeap) {
 /// valid for synchronous invocation, tolerate compatible allocator reentry,
 /// preserve the teardown topology, and must not unwind.
 unsafe fn done_typed(default_theap: ThreadHeapPtr) {
+    let scope = crate::allocator::thread_heap::ThreadScope::new();
     let current = crate::pal::thread_id();
-    let Ok(default_theap) = (unsafe { default_theap.try_local(current) }) else {
+    let Ok(default_theap) = (unsafe { default_theap.try_local(&scope, current) }) else {
         return;
     };
     thread_local::thread_done();
@@ -85,12 +86,13 @@ impl ThreadHeapPtr {
     pub(crate) unsafe fn init_guarded(self) {
         #[cfg(feature = "guarded")]
         {
+            let scope = crate::allocator::thread_heap::ThreadScope::new();
             // SAFETY: the caller keeps this heap and stable TLD ownership metadata
             // live through the probe; the primitive supplies the executing thread's
             // valid allocator thread ID.
             let theap = unsafe {
                 let current = crate::pal::thread_id();
-                let Ok(theap) = self.try_local(current) else {
+                let Ok(theap) = self.try_local(&scope, current) else {
                     return;
                 };
                 theap
@@ -99,11 +101,7 @@ impl ThreadHeapPtr {
             let sample_rate = options::guarded_sample_rate();
             let mut sample_count = sample_rate;
             if sample_rate > 1 {
-                // SAFETY: locality classification above proves current-thread
-                // ownership, and the contract grants exclusive access to the live
-                // heap's random state when no seed is configured.
-                let seed = options::guarded_sample_seed()
-                    .unwrap_or_else(|| unsafe { theap.random_next() });
+                let seed = options::guarded_sample_seed().unwrap_or_else(|| theap.random_next());
                 sample_count = (seed % sample_rate) + 1;
             }
             let (size_min, size_max) = options::guarded_size_range();
@@ -131,11 +129,12 @@ impl ThreadHeapPtr {
     /// option updates and protocol remote-free publication remain permitted.
     #[inline(never)]
     pub(crate) unsafe fn init_options(self) {
+        let scope = crate::allocator::thread_heap::ThreadScope::new();
         // SAFETY: the caller keeps the heap and stable TLD ownership metadata live.
         // Successful locality classification grants exclusive policy-field mutation.
         unsafe {
             let current = crate::pal::thread_id();
-            let Ok(theap) = self.try_local(current) else {
+            let Ok(theap) = self.try_local(&scope, current) else {
                 return;
             };
             let theap = theap.ptr();

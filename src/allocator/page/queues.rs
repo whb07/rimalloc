@@ -10,7 +10,7 @@ use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_SIZE, SMALL_SIZE_MAX};
 use crate::allocator::init::empty_page;
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{BlockSize, DirectBin};
-use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
 use crate::internal::alloc_debug_assert;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -706,7 +706,7 @@ impl PagePtr {
     }
 }
 
-impl ThreadHeapLocal {
+impl ThreadHeapLocal<'_> {
     /// Link one detached page at the front or back of an owning heap queue.
     ///
     /// # Safety
@@ -879,10 +879,11 @@ impl ThreadHeapPtr {
     /// # Safety
     /// `self` must be valid, and `queue` must point to one of its page queues.
     unsafe fn sync_direct_cache(self, queue: PageQueuePtr) {
+        let scope = ThreadScope::new();
         unsafe {
             alloc_debug_assert!(self.contains_queue(queue));
             if let Some(queue) = NormalPageQueue::new(queue) {
-                let theap = ThreadHeapLocal::new_unchecked(self);
+                let theap = ThreadHeapLocal::new_unchecked(&scope, self);
                 theap.sync_direct_cache_typed(queue);
             }
         }
@@ -908,7 +909,7 @@ impl QueuedPage<NormalQueue> {
     /// and the direct cache is updated; queue and heap page counts and the page's full flag are
     /// unchanged.
     #[inline]
-    pub(super) unsafe fn move_to_front(self, theap: ThreadHeapLocal) -> Self {
+    pub(super) unsafe fn move_to_front(self, theap: ThreadHeapLocal<'_>) -> Self {
         let page_ptr = self.page();
         let queue = self.normal_queue();
         let queue_ptr = queue.ptr();
@@ -963,6 +964,7 @@ mod tests {
 
     #[test]
     fn remove_detaches_middle_head_tail_sole_and_full_pages() {
+        let scope = ThreadScope::new();
         let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
         let mut pages = [const { MaybeUninit::<Page>::zeroed() }; 5];
 
@@ -1006,7 +1008,7 @@ mod tests {
             normal.set_last(Some(tail));
             normal.set_count(4);
 
-            let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
+            let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
             let normal_queue = NormalPageQueue::new_unchecked(normal);
             owner.sync_direct_cache_typed(normal_queue);
             let direct_idx = direct_bin_from_size(block_size.get());
@@ -1080,6 +1082,7 @@ mod tests {
 
     #[test]
     fn push_front_and_tail_publish_empty_and_nonempty_queues() {
+        let scope = ThreadScope::new();
         let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
         let mut pages = [const { MaybeUninit::<Page>::zeroed() }; 4];
 
@@ -1117,7 +1120,7 @@ mod tests {
                 .for_each(|page| (*page.as_ptr()).block_size = tail_size.get());
             let [front_first, front_second, tail_first, tail_second] = page_ptrs;
 
-            let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
+            let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
             let front_queue = NormalPageQueue::new_unchecked(front);
             let tail_queue = NormalPageQueue::new_unchecked(tail);
 
@@ -1189,6 +1192,7 @@ mod tests {
 
     #[test]
     fn enqueue_from_transfers_links_counts_and_preserves_full_flag() {
+        let scope = ThreadScope::new();
         let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
         let mut pages = [const { MaybeUninit::<Page>::zeroed() }; 3];
 
@@ -1230,7 +1234,7 @@ mod tests {
             normal.set_last(Some(last));
             normal.set_count(3);
             let normal_queue = NormalPageQueue::new_unchecked(normal);
-            let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
+            let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
             owner.sync_direct_cache_typed(normal_queue);
             let direct_idx = direct_bin_from_size(block_size.get());
 
@@ -1276,6 +1280,7 @@ mod tests {
 
     #[test]
     fn move_to_front_relinks_without_changing_counts_or_flags() {
+        let scope = ThreadScope::new();
         let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
         let mut pages = [const { MaybeUninit::<Page>::zeroed() }; 3];
 
@@ -1316,7 +1321,7 @@ mod tests {
             let active = ActivePage::new_unchecked(middle);
             let queued = QueuedPage::try_queue(active, normal)
                 .expect("middle page is linked in the normal queue");
-            let owner = ThreadHeapLocal::new_unchecked(ThreadHeapPtr::new_unchecked(theap));
+            let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
             let _ = queued.move_to_front(owner);
 
             assert_eq!(queue.first(), Some(middle));

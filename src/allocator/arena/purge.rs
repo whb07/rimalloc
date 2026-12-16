@@ -5,9 +5,15 @@
 
 use core::sync::atomic::Ordering;
 
-use crate::types::{PurgeDelay, PurgeExpire};
-
-use super::*;
+use super::geometry::{arena_range_is_after_info_slices, arena_slice_start};
+use super::{ARENA_SLICE_SIZE, ArenaRingIter, size_of_slices, slices_for_size};
+use crate::allocator::arena_meta::meta_free;
+use crate::allocator::init::is_preloading;
+use crate::allocator::options::{OptionId, option_get};
+use crate::allocator::os::{os_free, os_minimal_purge_size};
+use crate::allocator::tracking::track_mem_undefined;
+use crate::internal::bitmap::{BCHUNK_BITS, BinnedBitmap, Bitmap};
+use crate::types::{ArenaPtr, DiagnosticError, PurgeDelay, PurgeExpire, SubprocPtr};
 
 /// # Safety
 /// `arena` must identify live initialized arena metadata whose slice/free/purge bitmaps cover

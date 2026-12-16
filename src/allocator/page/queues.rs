@@ -1,5 +1,8 @@
-use super::*;
+use core::ptr;
+
+use super::bins::{bin_from_block_size, direct_bin_from_size};
 use crate::allocator::init::PAGE_EMPTY;
+use crate::types::{BIN_FULL, PagePtr, PageQueuePtr, SMALL_SIZE_MAX, ThreadHeapPtr};
 
 /// Unlink `page` from `queue` and clear `page`'s queue links.
 /// Returns `true` if `queue.first` changed.

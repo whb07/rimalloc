@@ -15,7 +15,17 @@ pub(crate) mod ptr;
 pub(crate) mod scalar;
 pub(crate) mod validation;
 
-pub(crate) use constants::*;
+#[cfg(any(test, all(not(windows), rimalloc_c_malloc_fast)))]
+pub(crate) use constants::PAGE_FLAG_MASK;
+pub(crate) use constants::{
+    ARENA_MAX_SIZE, ARENA_MIN_OBJ_SIZE, Arena, ArenaPages, BIN_COUNT, BIN_FULL, BIN_HUGE, Block,
+    DEBUG_FREED_BYTE, DEBUG_PADDING_BYTE, DEBUG_UNINIT_BYTE, ENCODE_FREELIST, GIB, HeapMeta,
+    INTPTR_SIZE, KIB, LARGE_MAX_OBJ_SIZE, LARGE_MAX_OBJ_WORDS, LARGE_PAGE_SIZE, MAX_ALIGN_SIZE,
+    MAX_ARENAS, MAX_VA_BITS, MEDIUM_PAGE_SIZE, MIB, PADDING_CHECK, PADDING_ENABLED, PADDING_SIZE,
+    PAGE_ALIGN, PAGE_MAX_OVERALLOC_ALIGN, PAGE_MAX_START_BLOCK_ALIGN2, PAGE_MIN_COMMIT_SIZE,
+    PAGES_DIRECT, Page, PageKeysSlot, PageQueue, PageQueueKind, SMALL_PAGE_SIZE, SMALL_SIZE_MAX,
+    STATS_ENABLED, Subproc, THREADID_ABANDONED_MAPPED, ThreadHeap, Tld,
+};
 
 pub(crate) use ptr::{
     ArenaPtr, BlockPtr, HeapPtr, OsMemPtr, PageBlockLayout, PageBlockRange, PagePtr, PageQueuePtr,

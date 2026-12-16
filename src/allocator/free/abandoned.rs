@@ -4,7 +4,12 @@
 //! collect the remote free list, then either free, reclaim, reabandon, or
 //! release ownership back to the thread-free word.
 
-use super::*;
+use crate::allocator::arena::{
+    arenas_free_page, arenas_reclaim_abandoned_page, try_reabandon_page_to_arena,
+};
+use crate::allocator::init::{page_associated_theap_peek, thread_is_initialized};
+use crate::allocator::page::{MEDIUM_MAX_OBJ_SIZE, bin_from_block_size, reclaim_page_for_theap};
+use crate::internal::DEBUG_MODE;
 
 unsafe fn try_free_abandoned(
     page: crate::types::OwnedAbandonedPage,

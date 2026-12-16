@@ -7,16 +7,10 @@ mod tests;
 
 use core::ffi::c_void;
 
-use crate::allocator::arena::{
-    arenas_free_page, arenas_reclaim_abandoned_page, try_reabandon_page_to_arena,
-};
-use crate::allocator::init::{default_theap, page_associated_theap_peek, thread_is_initialized};
+use crate::allocator::init::default_theap;
 use crate::allocator::options::{OptionId, error_message, option_is_enabled};
 use crate::allocator::os::os_page_size_typed;
-use crate::allocator::page::{
-    MEDIUM_MAX_OBJ_SIZE, bin_from_block_size, bin_from_usable, page_move_from_full_queue,
-    reclaim_page_for_theap, retire_local_page,
-};
+use crate::allocator::page::{bin_from_usable, page_move_from_full_queue, retire_local_page};
 use crate::allocator::page_map::{lookup_page, lookup_registered_page};
 use crate::allocator::tracking::{track_free_size, track_mem_noaccess};
 use crate::internal::{DEBUG_MODE, GUARDED_MODE, SECURE_MODE, TRACK_ENABLED};

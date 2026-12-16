@@ -4,11 +4,10 @@
 //! `HeapMeta::os_abandoned_pages_lock` is held. Keep that raw list protocol
 //! local to this module.
 
-use core::ptr::NonNull;
+use core::ptr::{self, NonNull};
 
 use crate::internal::intrusive::{self, IntrusiveLinks};
-
-use super::*;
+use crate::types::{HeapPtr, Page, PagePtr};
 
 struct OsAbandonedLinks;
 

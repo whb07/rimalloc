@@ -3,8 +3,20 @@
 //! The parent arena module keeps allocation/search hot paths; this module owns
 //! reserve growth, public managed-memory entrypoints, and huge-page reservation.
 
-use super::metadata::init_arena;
-use super::*;
+use super::geometry::arena_slice_start;
+use super::metadata::{arena_max_slice_count, init_arena};
+use super::{
+    ARENA_MAX_CHUNK_OBJ_SIZE, ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, ARENA_SLICE_SIZE, size_of_slices,
+};
+use crate::allocator::init::current_subproc;
+use crate::allocator::options::{OptionId, option_get, option_get_size, option_is_enabled};
+use crate::allocator::os::{
+    os_alloc_aligned, os_alloc_aligned_at_offset, os_commit, os_free_with_commit,
+    os_has_overcommit, os_has_virtual_reserve,
+};
+use crate::internal::align_up;
+use crate::internal::bitmap::BCHUNK_BITS;
+use crate::types::{ArenaPtr, MAX_ARENAS, OsMemPtr, SubprocPtr};
 
 fn align_managed_memory(start: *mut u8, size: usize) -> Option<(*mut u8, usize)> {
     let address = start.addr();
@@ -411,6 +423,8 @@ pub(crate) unsafe fn manage_os_memory(start: *mut u8, size: usize, is_zero: bool
 
 #[cfg(test)]
 mod tests {
+    use core::ptr;
+
     use super::*;
 
     #[test]

@@ -4,9 +4,16 @@
 //! back into a thread heap and where the heap-local arena page table is lazily
 //! published for those ownership checks.
 
+use core::ptr::{self, NonNull};
+
+use super::arenas_free_page;
+use super::geometry::{PageArenaMembership, arena_page_at_slice, heap_arena_pages};
 use super::metadata::{alloc_arena_pages, arena_pages_size};
-use super::*;
-use crate::types::PageFreeListOwner;
+use super::os_abandoned;
+use crate::allocator::init::{current_thread_id, is_heap_main};
+use crate::allocator::page::bin_from_block_size;
+use crate::internal::bitmap::{BinnedBitmap, Bitmap, ClaimDecision};
+use crate::types::{ArenaPages, ArenaPtr, HeapPtr, PAGE_ALIGN, PageFreeListOwner};
 
 /// Release a claimed abandoned page, first collecting any remote frees.
 ///

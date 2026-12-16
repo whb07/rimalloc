@@ -15,7 +15,7 @@ use crate::allocator::thread_heap::theap_random_next;
 use crate::allocator::tracking::track_mem_noaccess;
 use crate::internal::SECURE_MODE;
 use crate::types::KIB;
-use crate::types::{BIN_FULL, ENCODE_FREELIST, PADDING_ENABLED, SMALL_SIZE_MAX, STATS_ENABLED};
+use crate::types::{BIN_FULL, ENCODE_FREELIST, PADDING_ENABLED, STATS_ENABLED};
 use crate::types::{
     Bin, DiagnosticError, HeapPtr, PageKeys, PagePtr, PageQueuePtr, ThreadHeapLocal, ThreadHeapPtr,
 };
@@ -31,8 +31,8 @@ mod tests;
 #[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
 pub(crate) use bins::bin_block_size;
 pub(crate) use bins::{
-    bin_from_block_size, bin_from_padded, bin_from_usable, direct_bin_from_padded,
-    direct_bin_from_size, page_bin, page_stats_bin, rounded_alloc_size_typed,
+    bin_from_block_size, bin_from_padded, bin_from_usable, direct_bin_from_padded, page_bin,
+    page_stats_bin, rounded_alloc_size_typed,
 };
 use extend::page_extend_free;
 pub(crate) use lifecycle::{

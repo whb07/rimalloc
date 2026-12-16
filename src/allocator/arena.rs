@@ -1,20 +1,12 @@
 //! Arena management
 
 use core::mem::size_of;
-use core::ptr::{self, NonNull};
+use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
-use crate::allocator::arena_meta::meta_free;
-use crate::allocator::init::heap_main;
-use crate::allocator::init::page_associated_theap_peek;
-use crate::allocator::init::{current_subproc, current_thread_id, is_heap_main, is_preloading};
+use crate::allocator::init::{is_preloading, page_associated_theap_peek};
 use crate::allocator::options::{OptionId, option_get, option_get_size, option_is_enabled};
-use crate::allocator::os::{
-    OsAllocation, os_alloc_aligned, os_alloc_aligned_at_offset, os_minimal_purge_size,
-};
-use crate::allocator::os::{
-    os_commit, os_free, os_free_with_commit, os_has_overcommit, os_has_virtual_reserve, os_reuse,
-};
+use crate::allocator::os::{OsAllocation, os_has_overcommit, os_reuse};
 use crate::allocator::page::{
     LARGE_MAX_OBJ_SIZE, LARGE_PAGE_SIZE, MEDIUM_MAX_OBJ_SIZE, MEDIUM_PAGE_SIZE,
     PAGE_OSPAGE_BLOCK_ALIGN2, SMALL_MAX_OBJ_SIZE, SMALL_PAGE_SIZE, bin_from_block_size,
@@ -22,18 +14,14 @@ use crate::allocator::page::{
 };
 use crate::allocator::page_map::{page_map_register, page_map_unregister};
 use crate::allocator::tracking::{track_mem_defined, track_mem_undefined};
-use crate::internal::bitmap::{
-    BCHUNK_BITS, BCHUNK_SIZE, BITMAP_MAX_BIT_COUNT, BinnedBitmap, Bitmap, ClaimDecision,
-};
+use crate::internal::bitmap::{BCHUNK_SIZE, BinnedBitmap, Bitmap};
 use crate::internal::{DEBUG_MODE, align_up, mem_is_zero};
-use crate::types::MIB;
 use crate::types::{
-    ARENA_MAX_SIZE, ARENA_MIN_OBJ_SIZE, Arena, ArenaPages, BIN_COUNT, MAX_ARENAS, PAGE_ALIGN,
+    ARENA_MAX_SIZE, ARENA_MIN_OBJ_SIZE, ArenaPages, BIN_COUNT, PAGE_ALIGN,
     PAGE_MAX_OVERALLOC_ALIGN, PAGE_MAX_START_BLOCK_ALIGN2, PAGE_MIN_COMMIT_SIZE, Page,
 };
 use crate::types::{
-    ArenaIndex, ArenaPtr, DiagnosticError, HeapPtr, MemId, OsMemPtr, OwnedHeap, PagePtr,
-    SliceCount, SubprocPtr,
+    ArenaIndex, ArenaPtr, DiagnosticError, HeapPtr, MemId, PagePtr, SliceCount, SubprocPtr,
 };
 
 pub const ARENA_SLICE_SIZE: usize = 8192 * size_of::<usize>();
@@ -81,13 +69,12 @@ mod thp;
 
 use abandoned::{arena_try_claim_abandoned_at, heap_ensure_arena_pages};
 pub(crate) use abandoned::{arenas_abandon_page, arenas_reclaim_abandoned_page};
-#[cfg(rimalloc_os_process)]
-use geometry::arena_size;
 use geometry::{
-    PageArenaMembership, arena_page_at_slice, arena_range_is_after_info_slices, arena_slice_start,
-    arena_start, create_arena_memid, heap_arena_pages, heap_has_page, page_full_size,
+    PageArenaMembership, arena_page_at_slice, arena_slice_start, create_arena_memid,
+    heap_arena_pages, heap_has_page, page_full_size,
 };
 pub(crate) use heap_pages::{destroy_heap_pages, heap_contains_page_local};
+#[cfg(rimalloc_pal = "hooks")]
 pub(crate) use metadata::arena_max_slice_count;
 #[cfg(rimalloc_os_process)]
 pub(crate) use metadata::destroy_all_arenas;
@@ -1804,7 +1791,9 @@ pub(crate) unsafe fn try_reabandon_page_to_arena(
 mod claim_tests {
     use super::*;
     use crate::internal::bitmap::{TestBinnedBitmap, TestBitmap};
+    use crate::types::Arena;
     use core::mem::MaybeUninit;
+    use core::ptr;
 
     #[test]
     fn arena_start_index_stays_inside_the_typed_cycle_domain() {

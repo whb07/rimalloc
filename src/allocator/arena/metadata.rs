@@ -5,7 +5,26 @@
 //! page metadata. Allocation policy and raw compatibility entrypoints
 //! remain in the parent module.
 
-use super::*;
+use core::mem::size_of;
+use core::ptr::{self, NonNull};
+use core::sync::atomic::Ordering;
+
+#[cfg(rimalloc_os_process)]
+use super::geometry::arena_size;
+use super::geometry::arena_start;
+use super::{
+    ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_SLICE_ALIGN, size_of_slices, slices_for_size,
+};
+use crate::allocator::init::heap_main;
+use crate::allocator::options::{OptionId, option_is_enabled};
+use crate::allocator::os::os_commit;
+use crate::internal::align_up;
+use crate::internal::bitmap::{
+    BCHUNK_BITS, BCHUNK_SIZE, BITMAP_MAX_BIT_COUNT, BinnedBitmap, Bitmap,
+};
+use crate::types::{
+    Arena, ArenaIndex, ArenaPages, ArenaPtr, MAX_ARENAS, OsMemPtr, Page, SubprocPtr,
+};
 
 pub(super) fn arena_pages_size(
     slice_count: crate::types::SliceCount,
@@ -484,6 +503,8 @@ pub(super) unsafe fn init_arena(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(miri))]
+    use crate::allocator::arena::ARENA_SLICE_SIZE;
 
     #[cfg(not(miri))]
     #[test]

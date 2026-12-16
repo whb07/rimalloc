@@ -1,6 +1,13 @@
 //! Heap-owned page teardown and local page-ownership queries.
 
-use super::*;
+use core::mem::size_of;
+use core::ptr;
+
+use super::geometry::{arena_page_at_slice, heap_arena_pages};
+use super::{ArenaRingIter, arenas_free_page, arenas_reclaim_abandoned_page};
+use crate::internal::DEBUG_MODE;
+use crate::internal::bitmap::Bitmap;
+use crate::types::{ArenaIndex, BIN_COUNT, HeapPtr, OwnedHeap, Page, PagePtr};
 
 /// Makes a page's blocks writable again before it is released with blocks
 /// still allocated in it.

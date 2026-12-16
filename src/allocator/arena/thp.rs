@@ -9,9 +9,10 @@
 //! covered as under C (`larsonN`: 76 of 82 MiB, against 42 without the collapse). An arena
 //! reserved while another thread arms may miss the request; it then only runs without huge pages.
 
-use super::*;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use core::sync::atomic::{AtomicBool, AtomicUsize};
+use super::size_of_slices;
+use crate::types::{MIB, SubprocPtr};
 
 /// Arena page bytes in use above which huge pages are requested.
 const THP_ARENA_THRESHOLD: usize = 32 * MIB;

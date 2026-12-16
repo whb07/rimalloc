@@ -3,7 +3,9 @@
 //! These helpers keep raw address projection and arena-page table access in one
 //! narrow arena-local module while preserving the existing C ABI exports.
 
-use super::*;
+use super::{ARENA_SLICE_SIZE, size_of_slices};
+use crate::internal::bitmap::Bitmap;
+use crate::types::{ArenaPages, ArenaPtr, HeapPtr, Page, PagePtr};
 
 /// # Safety
 /// `arena` must remain live initialized arena metadata with a stable readable
@@ -229,7 +231,7 @@ pub(super) unsafe fn page_full_size(page: PagePtr) -> crate::types::ReservedByte
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::HeapMeta;
+    use crate::types::{Arena, HeapMeta};
     use core::{mem::MaybeUninit, ptr, sync::atomic::Ordering};
 
     #[test]

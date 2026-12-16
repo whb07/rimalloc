@@ -1,6 +1,7 @@
+use super::bins::direct_bin_from_size;
 use super::*;
 use crate::allocator::stats::BIN_HUGE;
-use crate::types::{INTPTR_SIZE, Page, ThreadHeap};
+use crate::types::{INTPTR_SIZE, Page, SMALL_SIZE_MAX, ThreadHeap};
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 

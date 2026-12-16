@@ -20,14 +20,26 @@ SCOPED_OPTIONS = (
 # The `OptionId::` path is optional so a glob import (`use OptionId::*`) and a
 # bare variant name cannot slip a scoped read past the check.
 OPTION_READ_RE = re.compile(
-    r"\b(?:option_get_fast|option_get|option_get_clamp|option_get_size|option_is_enabled)\s*\([^;]*?"
-    + r"\b(?:OptionId::)?(?:" + "|".join(SCOPED_OPTIONS) + r")\b",
+    r"\b(?:OptionId::)?(?:"
+    + "|".join(SCOPED_OPTIONS)
+    + r")\s*\.\s*(?:get_fast|get|get_clamp|get_size|is_enabled)\s*\(",
     re.DOTALL,
 )
 OLD_CONSTANT_RE = re.compile(r"\b(?:MI_MAX_EXTEND_SIZE|MI_MIN_EXTEND|MI_RETIRE_CYCLES)\b")
 
 
+def check_self_test() -> None:
+    for sample in (
+        "let x = OptionId::PageFullRetain.get();",
+        "let y = PageMaxCandidates.get_fast();",
+        "let z = OptionId::PageReclaimOnFree.is_enabled();",
+    ):
+        assert OPTION_READ_RE.search(sample), f"policy boundary regex missed synthetic violation: {sample}"
+    assert not OPTION_READ_RE.search("let x = OptionId::Verbose.is_enabled();")
+
+
 def main() -> int:
+    check_self_test()
     failures: list[str] = []
     for path in sorted((ROOT / "src" / "allocator").rglob("*.rs")):
         if path.is_relative_to(POLICY_ROOT):

@@ -10,8 +10,9 @@ Current intentional differences are:
 - a minimalist 5-type safe Rust facade (`Rimalloc`, `Heap`, `Stats`, `Config`,
   `AllocError`) with zero unmangled exports in the default `rlib`, plus a
   separate sealed 14-symbol C/interposition crate (`rimalloc-capi`);
-- crate-private semantic types in `src/types/`, internally aliased as
-  `core_types`, around the translated C-compatible representation;
+- crate-private semantic types colocated with their owning `src/allocator/`
+  domains (`scalar`, `ptr`, `memid`, `layout`, `page/{model,queues,states}`,
+  `block`, `arena/model`) around the translated C-compatible representation;
 - opt-in C ABI/interposition build modes instead of unconditional symbol
   override in normal Rust-library builds;
 - benchmark-only relaxed diagnostic counters and evidence probes, which do not

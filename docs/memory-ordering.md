@@ -16,9 +16,10 @@ casts at call sites. This keeps provenance, alignment, and field-domain
 assumptions visible at the boundary where C layout is reinterpreted as Rust
 atomics.
 
-`src/internal/atomic.rs` remains the C-shaped compatibility layer for the
-upstream `mi_atomic_*` API. New internal code should prefer the typed wrappers
-when it is operating on allocator metadata fields.
+`src/internal/atomic.rs` provides the allocator's synchronization primitives
+(`SyncCell`, `SyncSentinel`, `AllocLock`, `AllocMutex`, `AtomicTryLock`,
+`ReentrantOnce`, and `ForkGateGuard`). Allocator subsystems use the typed
+metadata wrappers when operating on page, block, arena, and heap fields.
 
 ## Ordering Vocabulary
 
@@ -64,18 +65,13 @@ page-field publication (including `page->theap`) travels via
 
 Page-map submaps and page-registration slots are published with `Release` /
 `AcqRel` semantics. Arbitrary-pointer lookups without block hand-off
-(`page_map::lookup_registered`, `page_map::lookup`) must load each level
-with `Acquire` before dereferencing page metadata. Valid-pointer fast-path
-lookups (`page_map::lookup_unchecked`) are already ordered after initialization and
-registration via allocation plus program hand-off (`free_resolves` /
-`userView`), so all three loads use `Relaxed`.
-
-## Deferred Free Callback
-
-The deferred-free function pointer and its argument are a publication pair.
-The setter stores the argument and callback with release ordering; the caller
-loads them with acquire ordering before invocation. This preserves callback
-data visibility without requiring a global lock in the hot path.
+(`page_map::lookup_registered`, `page_map::is_in_heap_region`) must load each
+level with `Acquire` before dereferencing page metadata. Valid-pointer
+fast-path lookups (`page_map::lookup_unchecked`, which `page_map::lookup`
+delegates to on release builds without `secure` or foreign-pointer platforms)
+are already ordered after initialization and registration via allocation plus
+program hand-off (`free_resolves` / `userView`), so all three loads use
+`Relaxed`.
 
 ## Arena State
 
@@ -90,12 +86,13 @@ or retry decisions where a stale value merely causes another scan or CAS.
 Linux x86_64 TLS cells are not Rust atomics themselves, but the dynamic TLS
 slot list and initialization state are shared allocator metadata:
 
-- `mi_thread_locals_initialized` uses acqrel compare-exchange on first
-  initialization and acquire on failed contenders.
-- `mi_thread_locals_free` is stored with release, loaded with acquire, and
-  drained with acqrel swap.
-- `mi_thread_locals_version` is a generation counter guarded by the TLS lock,
-  so relaxed loads/stores are sufficient.
+- `THREAD_LOCALS_EVER_USED` is stored with `Release` after a thread allocates
+  its first dynamic TLS table and loaded with `Acquire` during thread teardown
+  (`thread_local::thread_done`).
+- `THREAD_LOCALS_FREE` is stored with `Release`, loaded with `Acquire`, and
+  drained with `AcqRel` swap under `THREAD_LOCALS_LOCK`.
+- `THREAD_LOCALS_VERSION` is a generation counter guarded by `THREAD_LOCALS_LOCK`,
+  so `Relaxed` loads/stores are sufficient.
 
 ## Locks And Once
 

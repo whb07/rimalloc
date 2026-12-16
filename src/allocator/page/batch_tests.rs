@@ -495,6 +495,20 @@ fn rejects_a_misaligned_in_page_link_without_following_it() {
 }
 
 #[test]
+fn rejects_an_arbitrary_non_heap_link_as_invalid_link() {
+    unsafe {
+        let fixture = SamePageBlocks::new(1);
+        let bogus = BlockPtr::new_unchecked(core::ptr::without_provenance_mut(0xdead_beef_0000));
+        fixture.block(0).set_next(fixture.page, Some(bogus));
+        assert_eq!(
+            scan_detached_chain(fixture.page, fixture.block(0), fixture.page.capacity())
+                .unwrap_err(),
+            BatchValidationError::InvalidLink
+        );
+    }
+}
+
+#[test]
 fn zero_capacity_rejects_a_nonempty_chain_before_traversal() {
     unsafe {
         let fixture = SamePageBlocks::new(1);

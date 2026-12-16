@@ -220,6 +220,9 @@ impl SubprocPtr {
             .get()
             .checked_next_multiple_of(ARENA_SLICE_SIZE)
             .ok_or(crate::AllocError)?;
+        // Match the rounded size that `os::alloc_aligned` will map and charge
+        // so overcommit pre-adjust, registration, and rollback stay balanced.
+        let size = os::round_up_alloc_size(size);
         // SAFETY: `reserve_os_memory` initializes the process, and with it the OS configuration.
         if size < crate::pal::arena_min_size() || size > size_of_slices(max_slice_count()) {
             return Err(crate::AllocError);

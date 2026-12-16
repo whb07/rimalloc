@@ -706,11 +706,14 @@ impl ThreadHeapLocal {
         {
             unsafe {
                 let theap_ptr = self.ptr();
-                let guarded = &mut *theap_ptr.guarded_ptr();
-                let decision = guarded.decide(size.get());
+                let guarded_ptr = theap_ptr.guarded_ptr();
+                // SAFETY: `THEAP_EMPTY` is an immutable static sentinel; read via `&`
+                // and only mutate when `decide` returns a next sample count (which
+                // requires a live initialized thread heap).
+                let decision = (&*guarded_ptr).decide(size.get());
                 if let Some(next_sample_count) = decision.next_sample_count() {
                     alloc_debug_assert!(theap_ptr.is_initialized());
-                    guarded.set_sample_count(next_sample_count);
+                    (*guarded_ptr).set_sample_count(next_sample_count);
                 }
                 decision.is_guarded()
             }
@@ -1045,7 +1048,7 @@ impl ThreadHeapPtr {
 
         // SAFETY: the caller owns TLD-list publication, and `self` has initialized
         // clear template links. Splitting the former head's RNG under `tld.theaps_lock`
-        // prevents a concurrent `heap_destroy` from freeing that head before the split.
+        // prevents a concurrent `heap::destroy` from freeing that head before the split.
         let nonce = unsafe { self.random_ptr() }.addr() as u64;
         let split_random = unsafe { tld.push_theap_front_and_split_random(self, nonce) };
 
@@ -1124,7 +1127,7 @@ impl ThreadHeapPtr {
         }
     }
 
-    /// Detach active pages still queued on `self` during `heap_destroy`
+    /// Detach active pages still queued on `self` during `heap::destroy`
     /// before `self` is unlinked and freed.
     ///
     /// Unlike `PageForAbandon::abandon`, this runs safely from any thread

@@ -750,7 +750,10 @@ impl PagePtr {
     /// The page pointer must refer to live initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn thread_free_head(self) -> Option<BlockPtr> {
-        unsafe { self.thread_free_cell().load_relaxed().head() }
+        // `Acquire` pairs with `AtomicThreadFree::try_push` (`AcqRel`) so callers
+        // that traverse the remote free chain (e.g., `scan_lists_for_double_free`)
+        // synchronize with the remote producer's encoded link write.
+        unsafe { self.thread_free_cell().load_acquire().head() }
     }
 
     /// # Safety

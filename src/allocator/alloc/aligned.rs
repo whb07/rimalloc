@@ -156,10 +156,10 @@ impl ThreadHeapLocal {
         #[cfg(feature = "guarded")]
         let rate = unsafe {
             alloc_debug_assert!(theap_ptr.is_initialized());
-            let guarded = &mut *theap_ptr.guarded_ptr();
-            let rate = guarded.sample_rate();
+            let guarded_ptr = theap_ptr.guarded_ptr();
+            let rate = (&*guarded_ptr).sample_rate();
             if rate != 0 {
-                guarded.set_sample_rate(0);
+                (*guarded_ptr).set_sample_rate(0);
             }
             rate
         };

@@ -507,6 +507,10 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
 
     let page_size = super::page_size();
     let guard_size = secure_guard_page_size();
+    if guard_size == 0 {
+        // Hosts with > 16 KiB OS pages (e.g. 64 KiB aarch64) skip meta guard pages.
+        return;
+    }
     assert!(guard_size >= page_size);
 
     let mut rng = StdRng::seed_from_u64(0x5EC0_0001);

@@ -180,6 +180,10 @@ MIRI_SYS_EXEMPTION = re.compile(
 )
 
 
+def is_test_file(rel: str) -> bool:
+    return "/tests/" in rel or rel.endswith(("/tests.rs", "_tests.rs", "/concurrency_models.rs"))
+
+
 def production_files(roots: tuple[str, ...] = ("src",)) -> list[tuple[str, str]]:
     files = []
     for root in roots:
@@ -188,7 +192,7 @@ def production_files(roots: tuple[str, ...] = ("src",)) -> list[tuple[str, str]]
             continue
         for path in sorted(root_dir.rglob("*.rs")):
             rel = path.relative_to(ROOT).as_posix()
-            if "/tests/" in rel or rel.endswith("/tests.rs"):
+            if is_test_file(rel):
                 continue
             files.append((rel, production_source(path.read_text())))
     return files
@@ -339,7 +343,7 @@ OPTIONS_MODULE = "src/allocator/options"
 
 def bare_option_setters_in_tests(rel: str, text: str) -> int:
     code = strip_strings_and_comments(text)
-    if "/tests/" in rel or rel.endswith("/tests.rs"):
+    if is_test_file(rel):
         return len(BARE_OPTION_SETTER.findall(code))
     return len(BARE_OPTION_SETTER.findall(code)) - len(
         BARE_OPTION_SETTER.findall(production_source(code))
@@ -353,7 +357,8 @@ def check_test_option_setters() -> None:
     )
     require(
         bare_option_setters_in_tests("src/allocator/os.rs", sample) == 1
-        and bare_option_setters_in_tests("src/allocator/os/tests.rs", sample) == 2,
+        and bare_option_setters_in_tests("src/allocator/os/tests.rs", sample) == 2
+        and bare_option_setters_in_tests("src/allocator/page/batch_tests.rs", sample) == 2,
         "bare option setter detector regressed on synthetic test code",
     )
     offenders = []
@@ -387,7 +392,7 @@ def main() -> int:
 
     synthetic = (
         "fn bad() { let _ = crate::internal::DEBUG_MODE; "
-        "let _ = crate::allocator::options::option_get; "
+        "let _ = crate::allocator::options::OptionId::Verbose; "
         "let _ = crate::allocator::unknown_owner::bad; }"
     )
     require(

@@ -215,6 +215,11 @@ impl AtomicThreadFree {
     }
 
     #[inline(always)]
+    pub(crate) fn load_acquire(&self) -> ThreadFreeWord {
+        ThreadFreeWord::from_raw(self.0.load(Ordering::Acquire))
+    }
+
+    #[inline(always)]
     pub(crate) fn store_relaxed(&self, word: ThreadFreeWord) {
         self.0.store(word.raw(), Ordering::Relaxed);
     }

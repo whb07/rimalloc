@@ -147,8 +147,13 @@ pub(crate) fn minimal_purge_size() -> usize {
 #[inline]
 pub(crate) fn guard_page_size() -> usize {
     let gsize = page_size();
-    alloc_debug_assert!(gsize <= (ARENA_SLICE_SIZE / 4));
-    gsize
+    // Two guard pages plus metadata must fit inside one 64 KiB `META_PAGE_SIZE`
+    // slice; skip guard pages when the host kernel uses > 16 KiB pages (e.g. 64 KiB aarch64).
+    if gsize <= (ARENA_SLICE_SIZE / 4) {
+        gsize
+    } else {
+        0
+    }
 }
 
 #[inline]
@@ -268,8 +273,9 @@ pub(crate) unsafe fn set_secure_guard_at(addr: *mut u8, memid: MemId) -> bool {
     if addr.is_null() {
         return true;
     }
-    if SECURE_MODE && !memid.is_pinned() {
-        return unsafe { decommit_range(addr, secure_guard_page_size()) }.is_ok();
+    let guard_size = secure_guard_page_size();
+    if guard_size != 0 && !memid.is_pinned() {
+        return unsafe { decommit_range(addr, guard_size, true) }.is_ok();
     }
     true
 }
@@ -322,7 +328,11 @@ pub(crate) unsafe fn commit(addr: *mut u8, size: usize) -> Result<InitiallyZero,
 /// the active primitive decommit operation. OS configuration and current
 /// subprocess statistics must remain live.
 #[inline]
-unsafe fn decommit_range(addr: *mut u8, size: usize) -> Result<pal::DecommitOutcome, pal::OsError> {
+unsafe fn decommit_range(
+    addr: *mut u8,
+    size: usize,
+    charge_stats: bool,
+) -> Result<pal::DecommitOutcome, pal::OsError> {
     // SAFETY: the caller supplies the live primitive range.
     unsafe {
         let Some(range) = OsPageRange::contained(addr, ReservedBytes::new(size), page_size_typed())
@@ -336,7 +346,7 @@ unsafe fn decommit_range(addr: *mut u8, size: usize) -> Result<pal::DecommitOutc
 
         match pal::decommit(start, csize) {
             Ok(outcome) => {
-                if outcome.needs_recommit {
+                if charge_stats && outcome.needs_recommit {
                     subproc_stats().committed.decrease(size);
                 }
                 Ok(outcome)
@@ -362,7 +372,19 @@ unsafe fn decommit_range(addr: *mut u8, size: usize) -> Result<pal::DecommitOutc
 #[inline(never)]
 pub(crate) unsafe fn decommit_effective(addr: *mut u8, size: usize) -> bool {
     // SAFETY: the caller keeps the committed range live.
-    unsafe { decommit_range(addr, size) }.is_ok_and(|outcome| outcome.needs_recommit)
+    unsafe { decommit_range(addr, size, true) }.is_ok_and(|outcome| outcome.needs_recommit)
+}
+
+/// Decommits `addr..addr+size` without modifying `stats.committed` (used when
+/// the range's initial commit charge was already pre-adjusted away on overcommit OSes).
+///
+/// # Safety
+/// `addr..addr+size` must designate a live committed virtual memory range for
+/// the active OS primitive layer.
+#[inline(never)]
+pub(crate) unsafe fn decommit_unaccounted(addr: *mut u8, size: usize) -> bool {
+    // SAFETY: the caller keeps the committed range live.
+    unsafe { decommit_range(addr, size, false) }.is_ok_and(|outcome| outcome.needs_recommit)
 }
 
 /// # Safety

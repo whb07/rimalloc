@@ -28,10 +28,10 @@ The toolchain is pinned in `lean-toolchain` (Lean 4.36.0, installed by
 | L1 one page | `Model/Page.lean`, `Proofs/PageInv.lean`, `Proofs/Refine.lean` | `inv_*`: every block is in exactly one of free, local free, thread-free or allocated, and `used` is exact; `refines`: a page implements the contract for requests that fit it |
 | L2 threads and slices | `Model/Protocol.lean`, `Model/Invariant.lean`, `Proofs/Step.lean`, `Proofs/Protocol.lean`, `Proofs/ThreadId.lean` | `reachable_inv`, `reachable_raceFree`: for any number of threads, blocks and slices and any orderings at least `requiredOrders` (mimalloc's: `mimallocOrders_sufficient`), the invariant holds and no step accesses memory whose latest write it has not seen — including `freeLocal` decided solely by a relaxed load of `xthread_id` |
 | Reuse | `Proofs/Reuse.lean` | `reachable_reuse`: pages are placed on any free slices, a released page's slices are reused by pages of any geometry, and whoever has seen a location of a page's memory has seen every location of the pages that held its slices before |
-| L2 → L0 | `Proofs/Linearize.lean` | `linearizes`: every step is one contract step or invisible to the contract (the contract sees, for each allocated block, the memory from the pointer handed out, possibly into the block, to the block's end); `absL_wf`: live allocations never overlap, which follows from slice ownership; `pageMap_sound`: the slice owners name the right page for every byte of a live block; `free_resolves`: for every pointer the program holds, including over-aligned interior ones, the page map names its page and `block_start_for_ptr` (taken when the load shows the interior flag) finds the start of its block |
+| L2 → L0 | `Proofs/Linearize.lean` | `linearizes`: every step is one contract step or invisible to the contract (the contract sees, for each allocated block, the memory from the pointer handed out, possibly into the block, to the block's end); `absL_wf`: live allocations never overlap, which follows from slice ownership; `pageMap_sound`: the slice owners name the right page for every byte of a live block; `free_resolves`: for every pointer the program holds, including over-aligned interior ones, the page map names its page and `PagePtr::block_start_for` (taken when the load shows the interior flag) finds the start of its block |
 | Thread-id word | `Proofs/ThreadId.lean`, `Proofs/HeapThreadId.lean` | `free_local_owner`: a thread whose relaxed load of `xthread_id` returns its own id holds the page, in its theap, so `free`'s local path is safe; `holder_reads_exact` / `holder_mapped_iff`: the holder's relaxed load gives the page's current owner and (for non-claimed pages) abandoned-mapped state; with heaps, `hfree_local_owner` holds for every live page outside a currently-destroying heap (no post-destroy barrier needed) |
 | L3 arena | `Model/Arena.lean`, `Proofs/Arena.lean`, `Proofs/Slices.lean` | `owns_disjoint`, `owner_stable`: slice claims are exclusive even though they clear and roll back one bit at a time; `committed_only_owner`: committing within a claimed range only ever touches slices owned by that agent (derived from `Inv`, not a ghost guard); `arena_refines`, `init_claims`, `release_frees`: the bit-by-bit claim implements the atomic slice claims the page model uses |
-| Heaps (`rimalloc` v2) | `Model/Heap.lean`, `Proofs/Heap.lean`, `Proofs/HeapThreadId.lean` | `hreachable_inv`, `hreachable_raceFree`: `heap_destroy` keeps every invariant and never races for both arena and OS-backed pages (including `freeLocal` decided by `xthread_id` alone), under the destroy precondition stated as guards; `destroy_progress`: the walk can always take a step or finish (with zero live arena or OS pages left); `destroy_claim_unowned`: its claim of an abandoned page never fails; `hlinearizes`: `delDestroy` frees each page's live blocks in one step |
+| Heaps (`rimalloc` v2) | `Model/Heap.lean`, `Proofs/Heap.lean`, `Proofs/HeapThreadId.lean` | `hreachable_inv`, `hreachable_raceFree`: `heap::destroy` keeps every invariant and never races for both arena and OS-backed pages (including `freeLocal` decided by `xthread_id` alone), under the destroy precondition stated as guards; `destroy_progress`: the walk can always take a step or finish (with zero live arena or OS pages left); `destroy_claim_unowned`: its claim of an abandoned page never fails; `hlinearizes`: `delDestroy` frees each page's live blocks in one step |
 
 The invariants also give:
 
@@ -61,7 +61,7 @@ The invariants also give:
   move are not modelled.
 - An allocation's pointer must lie in the slices the page map registers
   (`alloc`'s guard). For huge pages the map registers only a prefix
-  (`page_map_slice_range`), so this is an obligation on the huge-alignment
+  (`PageMapSliceSpan` / `PagePtr::register_in_page_map`), so this is an obligation on the huge-alignment
   path, not a theorem.
 - `requiredOrders` relaxes six bitmap ordering halves (`mapSet`, `findClear`,
   `rearm`, `unmapClear`, `pageFree`, `pageAlloc`) relative to `AcqRel`, but the
@@ -78,14 +78,14 @@ The invariants also give:
 - `pageMap_sound` is about the slice owners and covers every byte of a live
   block. The real page map (`pmap`) is what `free_resolves` uses; it covers
   the pointers the program holds. Checked arbitrary-pointer lookups
-  (`lookup_registered_page`, `macos_classify_allocation`, etc.) are
+  (`page_map::lookup_registered`, `macos_classify_allocation`, etc.) are
   outside the model and still require release-acquire ordering on page-map
   entries.
 
 ## The heap destroy precondition (`rimalloc` v2)
 
 `rimalloc` v2 removed `mi_heap_delete` / page migration and unconditionally
-tracks and destroys OS-backed pages alongside arena pages in `heap_destroy`
+tracks and destroys OS-backed pages alongside arena pages in `heap::destroy`
 (called by `Heap::drop` and `rimalloc_heap_destroy`). Because destroy takes
 over the heap's pages without checking whether another thread is still using
 them, it is sound only if the caller guarantees all of the following

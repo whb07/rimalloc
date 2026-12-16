@@ -46,7 +46,10 @@ const VALIDATE_BATCH_BLOCKS: bool = cfg!(any(
 
 #[inline]
 unsafe fn classify_foreign_link(page: PagePtr, block: BlockPtr) -> BatchValidationError {
-    let owner = unsafe { page_map::lookup(block.as_ptr()) };
+    // Corrupted links may point to arbitrary or unmapped addresses, so never use
+    // `page_map::lookup` (which asserts heap-region membership in debug builds and
+    // uses unchecked relaxed loads in release builds).
+    let owner = unsafe { page_map::lookup_registered(block.as_ptr()) };
     if owner.is_some_and(|owner| owner != page) {
         BatchValidationError::DifferentPage
     } else {

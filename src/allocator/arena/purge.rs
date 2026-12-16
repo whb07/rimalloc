@@ -416,11 +416,13 @@ impl SubprocPtr {
                     }
                     PurgeOutcome::Purged => {
                         any_purged = true;
-                        if max_purge_count <= 1 {
-                            all_visited = false;
-                            break;
+                        if !visit_all {
+                            if max_purge_count <= 1 {
+                                all_visited = false;
+                                break;
+                            }
+                            max_purge_count -= 1;
                         }
-                        max_purge_count -= 1;
                     }
                 }
             }

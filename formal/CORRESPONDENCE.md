@@ -146,9 +146,9 @@ Each transition was compared against the C and the Rust code.
   `macos_classify_allocation`) run without block hand-off and immediately
   dereference `page->area()`, `page->heap`, and `page->block_size`; therefore
   `store_release` / `Acquire` on `page_map::lookup_registered` is **required**
-  and must not be weakened to relaxed. (Note: `check_owned` /
-  `heap_contains` in rimalloc v2 are zero-deref via
-  `HeapPtr::contains_page_local`, and `mi_heap_of` was removed.)
+  and must not be weakened to relaxed. (Note: `heap::check_owned` is zero-deref
+  via `page_map::lookup_registered`, `HeapPtr::contains_ptr` / `Heap::owns` is
+  zero-deref via `HeapPtr::contains_page_local`, and `mi_heap_of` was removed.)
 - **One divergence, and rimalloc is better.** On a failed claim, C sets
   only the chunk bit again (`bitmap.c:1327-1328`), not the summary bit in the
   bitmap's chunkmap. A concurrent `mi_bitmap_chunkmap_try_clear` can then hide
@@ -162,13 +162,13 @@ Each transition was compared against the C and the Rust code.
 
 `rimalloc` v2 removed `mi_heap_delete` / page migration (`Heap::abandon`,
 `_mi_heap_move_pages`, `mi_heap_delete*`) and supports only heap destruction
-(`heap_destroy`, called by `Heap::drop` and `rimalloc_heap_destroy`),
+(`heap::destroy`, called by `Heap::drop` and `rimalloc_heap_destroy`),
 unconditionally tracking and destroying both arena and OS-backed pages.
 
 | HAct | Guard | mimalloc 3.3.2 | rimalloc v2 |
 |---|---|---|---|
 | `init` | the heap is live; `os` marks a page straight from the OS | `_mi_arenas_page_alloc` for a theap of that heap | `src/allocator/arena.rs` |
-| `delStart` | heap quiescent; earlier work and block accesses handed over | `mi_heap_destroy` → `mi_heap_free_theaps` (`heap.c`) | `src/allocator/heap.rs` (`heap_destroy`, unlinking `subproc.heaps` first) |
+| `delStart` | heap quiescent; earlier work and block accesses handed over | `mi_heap_destroy` → `mi_heap_free_theaps` (`heap.c`) | `src/allocator/heap.rs` (`heap::destroy`, unlinking `subproc.heaps` first) |
 | `delClaim` | live page (arena or OS) of the heap, not yet claimed by the walk (the destroying thread's own theap pages included) | `mi_heap_delete_page`: `mi_page_claim_ownership` (result ignored), then `mi_page_set_theap(page, NULL)` for theap pages | `src/allocator/thread_heap.rs` (`ThreadHeapPtr::detach_pages_for_teardown`: clears queues, `claim_ownership`, `PagePtr::set_theap(None)`, pushes OS pages to `os_abandoned_pages`) + `src/allocator/heap.rs` (`destroy_heap_page`: `try_claim_ownership` for previously abandoned pages) |
 | core `unmap`, `release` | the walk holds the page | `_mi_arenas_page_unabandon`; `_mi_arenas_page_free` when `used == 0` | `OwnedAbandonedPage::unabandon_from_arena`; `AllFreePage::release_to_arena` |
 | `delDestroy` | held, abandoned, unmapped (arena or OS page) | `page->used = 0; _mi_arenas_page_free` | `src/allocator/heap.rs` (`destroy_heap_page`: `OwnedAbandonedPage::collect_free_lists`, `unguard_remaining_page_blocks`, `used = 0`, `AllFreePage::release_to_arena`) |
@@ -219,14 +219,14 @@ can always take a step and finish with zero live pages remaining.
      before unlinking and freeing the theap.
 - **The internal and public safety comments match the destroy precondition.**
   The `# Safety` comments on `destroy_heap_page`,
-  `OwnedHeap::destroy_pages`, and `heap_destroy` (`src/allocator/heap.rs`)
+  `OwnedHeap::destroy_pages`, and `heap::destroy` (`src/allocator/heap.rs`)
   explicitly require quiescence with prior operations and block accesses
   synchronized before entry, no concurrent allocation, claim, local or remote
   free, or block access, and no use after return.
 - **The safe Rust API (`src/safe/mod.rs`) meets the precondition.**
   `Heap` is `!Send` and `!Sync`, `Heap::allocate` returns raw `NonNull<[u8]>`
   (which safe code cannot dereference or free), and `Heap::drop` calls
-  `heap_destroy` (destroying both arena and OS-backed pages). Purely safe
+  `heap::destroy` (destroying both arena and OS-backed pages). Purely safe
   Rust therefore satisfies all preconditions — including forgotten OS-backed
   allocations. `unsafe` callers that share raw pointers across threads must
   still uphold preconditions 1–3 (`Rimalloc::deallocate` and `Heap::drop`).
@@ -268,7 +268,7 @@ can always take a step and finish with zero live pages remaining.
   `src/allocator/arena/purge.rs`).
   - Real multi-slice claims can cross 512-bit chunk boundaries when
     `n > BCHUNK_BITS` (`BinnedBitmapRef::try_find_and_clear_multi_chunk` in
-    `src/internal/bitmap.rs:1312`); the model allows any contiguous range,
+    `src/internal/bitmap.rs:1311`); the model allows any contiguous range,
     covering both intra-chunk and cross-chunk claims.
   - The chunkmap is only a search hint, so it does not affect exclusivity
     (though its Dekker synchronization does constrain relaxing bitmap atomics).

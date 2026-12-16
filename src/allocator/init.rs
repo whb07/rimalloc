@@ -377,12 +377,17 @@ pub(crate) enum InterposedAlloc {
 pub(crate) fn interposed_alloc() -> InterposedAlloc {
     if !OS_PRELOADING.load(Ordering::Relaxed) {
         InterposedAlloc::Allocator
-    } else if !PROCESS_DONE.load(Ordering::Acquire) {
-        InterposedAlloc::BeforeAttach
-    } else if subproc::main_destroyed() {
-        InterposedAlloc::AfterDestroy
     } else {
-        InterposedAlloc::Allocator
+        // Pairs with `OS_PRELOADING.store(true, Ordering::Release)` in `process_done`
+        // so `PROCESS_DONE` and `SUBPROC_MAIN_DESTROYED` written earlier are visible.
+        let _ = OS_PRELOADING.load(Ordering::Acquire);
+        if !PROCESS_DONE.load(Ordering::Acquire) {
+            InterposedAlloc::BeforeAttach
+        } else if subproc::main_destroyed() {
+            InterposedAlloc::AfterDestroy
+        } else {
+            InterposedAlloc::Allocator
+        }
     }
 }
 
@@ -417,7 +422,7 @@ pub(crate) unsafe fn process_done() {
         if destroy_on_exit {
             crate::pal::tls_process_done();
         }
-        OS_PRELOADING.store(true, Ordering::Relaxed);
+        OS_PRELOADING.store(true, Ordering::Release);
     }
 }
 

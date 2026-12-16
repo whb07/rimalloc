@@ -239,7 +239,7 @@ mod regression_tests {
 
                 unsafe {
                     let heap = create();
-                    let heap_ptr = HeapPtr::new(heap).expect("heap_create succeeded");
+                    let heap_ptr = HeapPtr::new(heap).expect("heap::create succeeded");
                     let p = heap_ptr
                         .alloc_with_usable(100, false)
                         .expect("heap alloc should succeed")

@@ -297,7 +297,7 @@ unsafe fn grow_zeroed_in(
 ///
 /// Implements [`GlobalAlloc`] for use with `#[global_allocator]`, and provides
 /// inherent allocation, reallocation, ownership, collection, and lock-free
-/// atomic fast-path methods with zero crate dependencies.
+/// atomic fast-path methods.
 ///
 /// ```rust,no_run
 /// use rimalloc::Rimalloc;

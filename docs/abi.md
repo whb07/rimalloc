@@ -47,7 +47,7 @@ non-zero, non-power-of-two alignments return `NULL`.
   C/C++ interposition routed through Mach-O `__DATA,__interpose` and libmalloc's
   default zone).
 
-Internal statics (`__rimalloc_THEAP_EMPTY`, `__rimalloc_cpu_stosb_max`),
+Internal statics (`__rimalloc_THEAP_EMPTY`),
 C/C++ helper shims (`src/track_shim.c`, `src/cxx_new_shim.cpp`,
 `src/macos_interpose.c`), and `capi`'s `rust_eh_personality` stub are all
 compiled with hidden visibility so they never leak out of shared libraries.

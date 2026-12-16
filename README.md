@@ -1,12 +1,12 @@
 # rimalloc
 
-Fast, `no_std`, zero-dependency Rust allocator with a kernel-ready freestanding
+Fast, `no_std` Rust allocator with a kernel-ready freestanding
 backend and an optional sealed C/interposition library (`rimalloc-capi`).
 
 ## Highlights
 
 - **Minimalist Rust API (5 types):** `Rimalloc`, `Heap`, `Stats`, `Config`,
-  `AllocError`. Zero runtime `[dependencies]`.
+  `AllocError`. Single `#![no_std]` runtime dependency (`faststrings`).
 - **Zero-export Rust core `rlib`:** A default `rimalloc` Rust library exports
   **0** unmangled C, libc, or C++ symbols.
 - **Sealed 14-symbol C API (`include/rimalloc.h`):** Built explicitly via

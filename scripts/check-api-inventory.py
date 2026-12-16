@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import pathlib
 import re
+import tomllib
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -31,6 +32,10 @@ DOC_HIDDEN_ROOT_MODULES = {
 
 EXPECTED_EXPORTED_MACROS = {
     "set_platform",
+}
+
+ALLOWED_RUNTIME_DEPENDENCIES = {
+    "faststrings",
 }
 
 
@@ -129,17 +134,14 @@ def expected_snapshot() -> str:
     return "\n".join(lines)
 
 
-def check_zero_runtime_dependencies(cargo_toml: str) -> None:
-    match = re.search(r"^\[dependencies\]\s*\n(.*?)(?=^\[|\Z)", cargo_toml, flags=re.M | re.S)
-    require(match is not None, "Cargo.toml missing [dependencies] section")
-    deps_body = [
-        line.strip()
-        for line in match.group(1).splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
+def check_runtime_dependencies(cargo_toml: str) -> None:
+    manifest = tomllib.loads(cargo_toml)
+    require("dependencies" in manifest, "Cargo.toml missing [dependencies] section")
+    actual_deps = set(manifest["dependencies"])
     require(
-        not deps_body,
-        f"rimalloc must have zero runtime [dependencies], found: {deps_body}",
+        actual_deps == ALLOWED_RUNTIME_DEPENDENCIES,
+        "rimalloc runtime [dependencies] drifted: "
+        f"actual={sorted(actual_deps)}, expected={sorted(ALLOWED_RUNTIME_DEPENDENCIES)}",
     )
     require(
         "c-header-macros" not in cargo_toml,
@@ -183,7 +185,7 @@ def main() -> int:
     require(not (ROOT / "src/ffi").exists(), "legacy src/ffi directory must not exist")
 
     cargo_toml = (ROOT / "Cargo.toml").read_text()
-    check_zero_runtime_dependencies(cargo_toml)
+    check_runtime_dependencies(cargo_toml)
 
     require(SNAPSHOT.exists(), f"missing API snapshot {SNAPSHOT.relative_to(ROOT)}")
     require(
@@ -200,7 +202,7 @@ def main() -> int:
     print(
         f"ok: minimalist Rust API verified ({len(CORE_ROOT_ITEMS)} core types, "
         f"{len(FREESTANDING_ROOT_ITEMS)} embedder module, {len(EXPECTED_EXPORTED_MACROS)} macro, "
-        f"0 runtime dependencies)"
+        f"runtime dependencies: {', '.join(sorted(ALLOWED_RUNTIME_DEPENDENCIES))})"
     )
     return 0
 

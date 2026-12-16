@@ -56,7 +56,7 @@ scripts/check-docs.sh
 
 - `scripts/check-api-inventory.py`: verifies the exact 5-type crate root
   (`Rimalloc`, `Heap`, `Stats`, `Config`, `AllocError`), `hooks`/`set_platform!`,
-  and zero runtime `[dependencies]`.
+  and runtime `[dependencies]` allowlist (`faststrings`).
 - `scripts/check-symbols.py`: asserts 0 unmangled exports in the default `rlib`
   and exact export allowlists on `rimalloc-capi` shared libraries, plus a C
   consumer smoke test against `include/rimalloc.h`.

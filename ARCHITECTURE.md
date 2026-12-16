@@ -8,8 +8,8 @@ Layer (`src/pal/`), and a separate C/interposition artifact crate (`capi/`).
 
 - **Public Rust API (`src/safe/mod.rs`, re-exported by `src/lib.rs`):**
   Exposes exactly five core types: `Rimalloc`, `Heap`, `Stats`, `Config`, and
-  `AllocError`. Zero runtime `[dependencies]` and zero unmangled C exports in
-  default `rlib` builds.
+  `AllocError`. Minimal runtime `[dependencies]` (`faststrings` only) and zero
+  unmangled C exports in default `rlib` builds.
 - **Embedder Interface (`src/pal/backend/hooks.rs`):**
   On `target_os = "none"` or `--cfg rimalloc_pal="hooks"`, the crate root also exports
   `rimalloc::hooks` and `rimalloc::set_platform!` so kernels and bare-metal
@@ -38,8 +38,8 @@ Layer (`src/pal/`), and a separate C/interposition artifact crate (`capi/`).
   reviewed backend modules enforced by `scripts/check-layer-boundaries.py`.
 - `scripts/check-api-inventory.py` locks the crate-root public surface to the
   five core types (`Rimalloc`, `Heap`, `Stats`, `Config`, `AllocError`) plus
-  `hooks`/`set_platform!` on freestanding targets, with zero runtime
-  dependencies.
+  `hooks`/`set_platform!` on freestanding targets, with `faststrings` as the
+  sole runtime dependency.
 - `scripts/check-ffi-boundary.py` restricts `#[unsafe(no_mangle)]`,
   `#[unsafe(export_name = ...)]`, and inline export assembly to classified
   boundary files.

@@ -157,6 +157,7 @@ lto = "fat"
 codegen-units = 1
 
 [dependencies]
+faststrings = { git = "https://github.com/whb07/faststrings.git", branch = "master" }
 
 [dev-dependencies]
 criterion = "0.5"

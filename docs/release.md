@@ -15,8 +15,8 @@ notes explicitly announce extended support.
 `docs/api-snapshots/tier-s-u.txt` is the checked API snapshot:
 
 - **Rust library (`rimalloc`):** five core types (`Rimalloc`, `Heap`, `Stats`,
-  `Config`, `AllocError`) with zero runtime dependencies and zero unmangled C
-  exports in default `rlib` builds.
+  `Config`, `AllocError`) with `faststrings` as the sole runtime dependency and
+  zero unmangled C exports in default `rlib` builds.
 - **Freestanding / kernel embedder (`hooks`, `set_platform!`):** present on
   `target_os = "none"` and `--cfg rimalloc_pal="hooks"`.
 - **Sealed C ABI (`rimalloc-capi` + `include/rimalloc.h`):** 14 `rimalloc_*`
@@ -33,8 +33,8 @@ scripts/check-api-inventory.py
 
 ## Distribution Model
 
-- **crates.io (`rimalloc`):** the pure `#![no_std]` zero-dependency Rust
-  allocator library, validated by `scripts/check-package.sh`.
+- **crates.io (`rimalloc`):** the pure `#![no_std]` Rust allocator library,
+  validated by `scripts/check-package.sh`.
 - **GitHub release assets (`rimalloc-capi`):** built from the tagged checkout
   with `scripts/build-release-artifacts.py`, shipping `include/rimalloc.h`,
   `librimalloc.so` / `librimalloc.dylib` (`c-abi` and `interpose`), preview

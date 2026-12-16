@@ -45,7 +45,7 @@ source audit and fast-path benchmark check.
 
 Internal allocator globals used by assembly are hidden from the dynamic ABI.
 `global_asm!` declarations and the Linux version script work together so that
-implementation details such as heap sentinels and CPU thresholds do not become
+implementation details such as heap sentinels do not become
 public ABI. Public symbol changes must be reflected in the ABI policy and
 symbol audit.
 

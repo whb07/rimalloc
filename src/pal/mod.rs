@@ -97,9 +97,6 @@ mod fmt_apple;
 #[path = "backend/freebsd.rs"]
 mod fmt_freebsd;
 #[cfg(any())]
-#[path = "arch/generic.rs"]
-mod fmt_generic;
-#[cfg(any())]
 #[path = "backend/hooks.rs"]
 mod fmt_hooks;
 #[cfg(any())]
@@ -108,25 +105,10 @@ mod fmt_linux;
 #[cfg(any())]
 #[path = "backend/windows.rs"]
 mod fmt_windows;
-#[cfg(any())]
-#[path = "arch/x86_64.rs"]
-mod fmt_x86_64;
 
-cfg_select! {
-    // The x86-64 copy is written with SSE2, which kernel targets leave off.
-    all(target_arch = "x86_64", target_feature = "sse2") => {
-        #[path = "arch/x86_64.rs"]
-        mod arch;
-    }
-    _ => {
-        #[path = "arch/generic.rs"]
-        mod arch;
-    }
-}
+mod arch;
 
-#[cfg(rimalloc_c_malloc_fast)]
-pub(crate) use arch::CPU_STOSB_MAX;
-pub(crate) use arch::{cpu_init, memcpy_fast, memset_fast, static_addr};
+pub(crate) use arch::{memcpy_fast, memset_fast, static_addr};
 
 /// Highest virtual address bits of a user-space pointer: x86-64 canonical
 /// user addresses end at 47 bits (even on `x86_64-unknown-none` without SSE2).

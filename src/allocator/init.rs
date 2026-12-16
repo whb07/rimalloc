@@ -312,7 +312,6 @@ unsafe fn process_init_inner() {
     PROCESS_INIT.call_once(|| {
         unsafe {
             PROCESS_INITIALIZED.store(true, Ordering::Release);
-            crate::pal::cpu_init();
             subproc::main_init();
             #[cfg(rimalloc_os_process)]
             crate::allocator::stats::stats_init();

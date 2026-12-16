@@ -1,4 +1,4 @@
-//! Fast, `no_std`, zero-dependency Rust allocator with a kernel-ready backend
+//! Fast, `no_std` Rust allocator with a kernel-ready backend
 //! and an optional sealed C/interposition library (`rimalloc-capi`).
 //!
 //! # Rust API

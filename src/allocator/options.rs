@@ -2,12 +2,14 @@
 
 mod diagnostics;
 mod storage;
+mod typed;
 
 #[cfg(rimalloc_os_process)]
 pub(crate) use diagnostics::write_diagnostic_message;
 pub(crate) use diagnostics::{assert_fail, error_message, print, verbose_message, warning_message};
 #[cfg(test)]
 pub(crate) use storage::OptionOverrides;
+pub(crate) use typed::*;
 
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -15,7 +15,7 @@ use crate::allocator::heap::{HeapPtr, SubprocPtr};
 use crate::allocator::init::is_preloading;
 use crate::allocator::layout::{LayoutRequest, Zeroed};
 use crate::allocator::memid::{ArenaMemId, CommittedBytes, InitiallyZero, MemId, ReservedBytes};
-use crate::allocator::options::{OptionId, error_message};
+use crate::allocator::options::{self, error_message};
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::page::{
     AbandonedDisposition, ActivePage, AllFreePage, DestroyedPage, LARGE_MAX_OBJ_SIZE,
@@ -72,7 +72,7 @@ pub(crate) use os_memory::{eager_commit_enabled, reserve_os_memory};
 pub(crate) use purge::{PurgeMode, VisitScope, free_slices};
 
 fn arena_max_object_size() -> usize {
-    let max_size = align_up(OptionId::ArenaMaxObjectSize.get_size(), ARENA_SLICE_SIZE);
+    let max_size = align_up(options::arena_max_object_size(), ARENA_SLICE_SIZE);
     if max_size <= ARENA_MIN_OBJ_SIZE {
         ARENA_MIN_OBJ_SIZE
     } else if max_size >= ARENA_MAX_SIZE - BCHUNK_SIZE {
@@ -750,7 +750,7 @@ impl HeapPtr {
         if is_preloading() {
             return None;
         }
-        if OptionId::DisallowOsAlloc.is_enabled() {
+        if options::disallow_os_alloc() {
             return None;
         }
 
@@ -804,7 +804,7 @@ impl HeapPtr {
         if let Ok(layout) = LayoutRequest::aligned_at(size, alignment, 0, Zeroed::No) {
             let req_size = layout.requested();
             let req_align_raw = layout.alignment().map_or(0, Alignment::get);
-            if !OptionId::DisallowArenaAlloc.is_enabled()
+            if !options::disallow_arena_alloc()
                 && req_size.get() >= ARENA_MIN_OBJ_SIZE
                 && req_size.get() <= arena_max_object_size()
                 && req_align_raw <= ARENA_SLICE_ALIGN
@@ -976,7 +976,7 @@ impl ThreadHeapLocal {
 
         let slice_count_usize = slice_count.get() as usize;
         let alloc_size = size_of_slices(slice_count_usize);
-        let arena_pending = if !OptionId::DisallowArenaAlloc.is_enabled()
+        let arena_pending = if !options::disallow_arena_alloc()
             && !os_align
             && slice_count_usize <= arena_max_object_size() / ARENA_SLICE_SIZE
         {
@@ -1347,13 +1347,11 @@ impl ThreadHeapLocal {
             return Some(ArenaPageAllocation::Claimed(page));
         }
 
-        let commit_on_demand = OptionId::PageCommitOnDemand.get();
         let slice_count_usize = slice_count.get() as usize;
         let commit = slice_count_usize <= slices_for_size(PAGE_MIN_COMMIT_SIZE)
-            // SAFETY: allocator OS configuration remains initialized and stable for
-            // this policy read during fresh-page selection.
-            || (commit_on_demand == 2 && os::has_overcommit())
-            || commit_on_demand == 0;
+            // Allocator OS configuration is initialized and stable for this
+            // policy read during fresh-page selection.
+            || options::page_commit_on_demand().commits_up_front(os::has_overcommit());
         // SAFETY: the regular-allocation contract keeps the current thread heap,
         // backing transaction, page map, and callbacks live; zero alignment selects
         // ordinary page geometry for this checked size-class slice count.
@@ -1691,7 +1689,7 @@ impl SubprocPtr {
         if total < THP_ARENA_THRESHOLD || THP_ARMED.swap(true, Ordering::AcqRel) {
             return;
         }
-        let allow_thp = OptionId::AllowThp.is_enabled();
+        let allow_thp = options::thp_policy().is_enabled();
         // SAFETY: registered arenas stay live, and each arena's header starts its mapping.
         unsafe {
             let count = self.arena_count(Ordering::Relaxed);

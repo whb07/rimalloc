@@ -27,7 +27,7 @@ use crate::allocator::config::{
 };
 use crate::allocator::init::default_theap;
 use crate::allocator::layout::AllocatedBlock;
-use crate::allocator::options::{OptionId, error_message};
+use crate::allocator::options::{self, error_message};
 use crate::allocator::os;
 #[cfg(rimalloc_c_malloc_fast)]
 use crate::allocator::page::OwnedAbandonedPage;
@@ -611,7 +611,7 @@ pub(crate) unsafe fn validate_pointer(p: *mut c_void, msg: &'static str) -> Poin
     if (DEBUG_MODE || cfg!(feature = "secure"))
         && !p.addr().is_multiple_of(INTPTR_SIZE)
         && !unsafe { page_ptr.has_interior_pointers() }
-        && !OptionId::GuardedPrecise.is_enabled()
+        && !options::guarded_precise()
     {
         error_message(
             DiagnosticError::InvalidInput,

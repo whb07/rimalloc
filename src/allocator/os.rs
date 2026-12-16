@@ -15,9 +15,9 @@ use crate::allocator::init::{default_theap, is_preloading, subproc_stats};
 use crate::allocator::memid::{
     CommittedBytes, InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes,
 };
-use crate::allocator::options::{OptionId, verbose_message, warning_message};
+use crate::allocator::options::{self, verbose_message, warning_message};
 use crate::allocator::ptr::{OsMemPtr, ptr_align_up, ptr_is_aligned};
-use crate::allocator::scalar::{NumaNode, OsPageSize, PurgeDelay};
+use crate::allocator::scalar::{NumaNode, OsPageSize, PurgeDelay, ThpPolicy};
 use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::internal::atomic::{ReentrantOnce, SyncCell};
 use crate::internal::{DEBUG_MODE, SECURE_MODE, TRACK_ENABLED, align_up, alloc_debug_assert};
@@ -80,7 +80,7 @@ impl OsMemConfigCell {
     #[inline(never)]
     fn init_slow(&self) {
         self.once.call_once(|| {
-            let allow_thp = OptionId::AllowThp.is_enabled();
+            let allow_thp = options::thp_policy().is_enabled();
             let cfg = pal::mem_init(allow_thp);
             // SAFETY: initializing a stack-local copy avoids any aliasing
             // hazard if initialization ever re-enters; the single write below
@@ -130,10 +130,11 @@ pub(crate) fn page_size_typed() -> OsPageSize {
 #[inline]
 pub(crate) fn minimal_purge_size() -> usize {
     let cfg = mem_config();
-    let minsize = OptionId::MinimalPurgeSize.get_size();
-    if minsize != 0 {
+    if let Some(minsize) = options::minimal_purge_size() {
         align_up(minsize, cfg.page_size)
-    } else if cfg.has_transparent_huge_pages && OptionId::AllowThp.get() == 2 {
+    } else if cfg.has_transparent_huge_pages
+        && options::thp_policy() == ThpPolicy::OnWithThpSizedPurge
+    {
         if cfg.large_page_size != 0 {
             cfg.large_page_size
         } else {
@@ -443,7 +444,7 @@ pub(crate) unsafe fn reuse(addr: *mut u8, size: usize) {
 /// configuration must be initialized. When the decommit branch is selected,
 /// all of `size` must be committed bytes charged to the caller.
 pub(crate) unsafe fn purge(p: *mut u8, size: usize) -> bool {
-    if PurgeDelay::from_raw(OptionId::PurgeDelay.get()) == PurgeDelay::Disabled {
+    if options::purge_delay() == PurgeDelay::Disabled {
         return false;
     }
 
@@ -451,7 +452,7 @@ pub(crate) unsafe fn purge(p: *mut u8, size: usize) -> bool {
     stats.purge_calls.increase(1);
     stats.purged.increase(size);
 
-    if OptionId::PurgeDecommits.is_enabled() && !is_preloading() {
+    if options::purge_decommits() && !is_preloading() {
         // SAFETY: the caller exclusively controls the live reserved range.
         return unsafe { decommit_effective(p, size) };
     }
@@ -676,10 +677,10 @@ unsafe fn alloc_raw(
             hint,
             overcommit: cfg.has_overcommit,
             large_pages: LargePageRequest {
-                explicit_hugetlb: large_page_eligible && OptionId::AllowLargeOsPages.is_enabled(),
-                transparent_huge_pages: large_page_eligible && OptionId::AllowThp.is_enabled(),
+                explicit_hugetlb: large_page_eligible && options::allow_large_os_pages(),
+                transparent_huge_pages: large_page_eligible && options::thp_policy().is_enabled(),
             },
-            os_tag: OptionId::OsTag.get(),
+            os_tag: options::os_tag(),
         };
         let result = pal::alloc(req);
         if let Err(err) = result {
@@ -994,9 +995,8 @@ pub(crate) unsafe fn alloc_aligned_at_offset(
 pub(crate) fn numa_node_count() -> usize {
     let mut count = NUMA_NODE_COUNT.load(Ordering::Acquire);
     if count == 0 {
-        let ncount = OptionId::UseNumaNodes.get();
-        count = if ncount > 0 && ncount < i32::MAX as _ {
-            ncount as usize
+        count = if let Some(configured) = options::numa_node_override() {
+            configured
         } else {
             // SAFETY: allocator lifecycle completed `os::init` and primitive
             // initialization, and excludes concurrent or subsequent mutation of

@@ -429,13 +429,13 @@ fn set_option_locked(option: OptionId, value: i64, mark_peer_initialized: bool) 
 
 impl OptionId {
     #[inline]
-    pub(crate) fn get_fast(self) -> i64 {
+    pub(super) fn get_fast(self) -> i64 {
         #[cfg(feature = "bench-diagnostics")]
         crate::allocator::bench_diagnostics::option_read(self);
         option_value_load(self)
     }
 
-    pub(crate) fn get(self) -> i64 {
+    pub(super) fn get(self) -> i64 {
         if option_init_load(self) == OptionInit::Uninit {
             // Parse environment variables outside the lock before publishing
             // `Defaulted`/`Initialized`, so concurrent readers never observe an
@@ -480,11 +480,11 @@ impl OptionId {
         option_value_load(self)
     }
 
-    pub(crate) fn get_clamp(self, min: i64, max: i64) -> i64 {
+    pub(super) fn get_clamp(self, min: i64, max: i64) -> i64 {
         self.get().clamp(min, max)
     }
 
-    pub(crate) fn get_size(self) -> usize {
+    pub(super) fn get_size(self) -> usize {
         let x = self.get();
         let mut size = if x < 0 { 0 } else { x as usize };
         if option_spec(self).uses_kib() {
@@ -502,7 +502,7 @@ impl OptionId {
     }
 
     #[inline]
-    pub(crate) fn is_enabled(self) -> bool {
+    pub(super) fn is_enabled(self) -> bool {
         self.get() != 0
     }
 

@@ -11,7 +11,7 @@ use super::{
 use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::is_preloading;
 use crate::allocator::memid::MemId;
-use crate::allocator::options::{OptionId, error_message};
+use crate::allocator::options::{arena_purge_delay, error_message};
 use crate::allocator::os;
 use crate::allocator::scalar::{DiagnosticError, PurgeDelay, PurgeExpire};
 use crate::allocator::thread_heap::TldPtr;
@@ -144,14 +144,6 @@ pub(crate) unsafe fn free_slices(p: *mut u8, size: usize, memid: MemId) {
         #[cfg(any(test, rimalloc_pal = "hooks"))]
         MemId::External { .. } => {}
     }
-}
-
-fn arena_purge_delay() -> PurgeDelay {
-    PurgeDelay::from_raw(
-        OptionId::PurgeDelay
-            .get()
-            .saturating_mul(OptionId::ArenaPurgeMult.get()),
-    )
 }
 
 impl ArenaPtr {

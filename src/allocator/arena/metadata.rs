@@ -17,7 +17,7 @@ use crate::allocator::config::MAX_ARENAS;
 use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::{MemId, ReservedBytes};
-use crate::allocator::options::{OptionId, warning_message};
+use crate::allocator::options::{self, warning_message};
 use crate::allocator::os;
 use crate::allocator::page::Page;
 use crate::allocator::ptr::OsMemPtr;
@@ -414,7 +414,7 @@ impl SubprocPtr {
             (*arena).memid = memid;
             (*arena).slice_count = slice_count_usize;
             (*arena).info_slices = info_slices;
-            let numa_node = if numa_node.is_any() && OptionId::ArenaIsNumaLocal.is_enabled() {
+            let numa_node = if numa_node.is_any() && options::arena_is_numa_local() {
                 os::current_numa_node()
             } else {
                 numa_node

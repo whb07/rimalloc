@@ -269,3 +269,64 @@ fn atomic_purge_expire_schedules_only_while_unscheduled() {
     assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Unscheduled);
     assert!(expire.try_schedule(PurgeExpire::At(60)));
 }
+
+#[test]
+fn arena_eager_commit_decodes_option_values() {
+    assert_eq!(ArenaEagerCommit::from_raw(0), ArenaEagerCommit::Never);
+    assert_eq!(ArenaEagerCommit::from_raw(-1), ArenaEagerCommit::Never);
+    assert_eq!(ArenaEagerCommit::from_raw(3), ArenaEagerCommit::Never);
+    assert_eq!(ArenaEagerCommit::from_raw(1), ArenaEagerCommit::Always);
+    assert_eq!(ArenaEagerCommit::from_raw(2), ArenaEagerCommit::Auto);
+
+    assert!(!ArenaEagerCommit::Never.is_enabled(|| true));
+    assert!(ArenaEagerCommit::Always.is_enabled(|| unreachable!()));
+    assert!(ArenaEagerCommit::Auto.is_enabled(|| true));
+    assert!(!ArenaEagerCommit::Auto.is_enabled(|| false));
+}
+
+#[test]
+fn page_commit_on_demand_decodes_option_values() {
+    assert_eq!(PageCommitOnDemand::from_raw(0), PageCommitOnDemand::Never);
+    assert_eq!(PageCommitOnDemand::from_raw(1), PageCommitOnDemand::Always);
+    assert_eq!(PageCommitOnDemand::from_raw(-1), PageCommitOnDemand::Always);
+    assert_eq!(PageCommitOnDemand::from_raw(3), PageCommitOnDemand::Always);
+    assert_eq!(
+        PageCommitOnDemand::from_raw(2),
+        PageCommitOnDemand::UnlessOvercommit
+    );
+
+    assert!(PageCommitOnDemand::Never.commits_up_front(false));
+    assert!(!PageCommitOnDemand::Always.commits_up_front(true));
+    assert!(PageCommitOnDemand::UnlessOvercommit.commits_up_front(true));
+    assert!(!PageCommitOnDemand::UnlessOvercommit.commits_up_front(false));
+}
+
+#[test]
+fn thp_policy_decodes_option_values() {
+    assert_eq!(ThpPolicy::from_raw(0), ThpPolicy::Off);
+    assert_eq!(ThpPolicy::from_raw(1), ThpPolicy::On);
+    assert_eq!(ThpPolicy::from_raw(-1), ThpPolicy::On);
+    assert_eq!(ThpPolicy::from_raw(3), ThpPolicy::On);
+    assert_eq!(ThpPolicy::from_raw(2), ThpPolicy::OnWithThpSizedPurge);
+
+    assert!(!ThpPolicy::Off.is_enabled());
+    assert!(ThpPolicy::On.is_enabled());
+    assert!(ThpPolicy::OnWithThpSizedPurge.is_enabled());
+}
+
+#[test]
+fn destroy_on_exit_decodes_option_values() {
+    assert_eq!(DestroyOnExit::from_raw(0), DestroyOnExit::No);
+    assert_eq!(DestroyOnExit::from_raw(1), DestroyOnExit::Yes);
+    assert_eq!(DestroyOnExit::from_raw(-1), DestroyOnExit::Yes);
+    assert_eq!(
+        DestroyOnExit::from_raw(2),
+        DestroyOnExit::YesWithoutAutoTeardown
+    );
+
+    assert!(!DestroyOnExit::No.destroys_heaps());
+    assert!(DestroyOnExit::Yes.destroys_heaps());
+    assert!(DestroyOnExit::YesWithoutAutoTeardown.destroys_heaps());
+    assert!(!DestroyOnExit::Yes.skips_auto_teardown());
+    assert!(DestroyOnExit::YesWithoutAutoTeardown.skips_auto_teardown());
+}

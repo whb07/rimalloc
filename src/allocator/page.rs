@@ -13,7 +13,7 @@ use crate::allocator::config::{
 };
 use crate::allocator::init::{default_theap, thread_init};
 use crate::allocator::layout::{AllocatedBlock, LayoutRequest, Zeroed};
-use crate::allocator::options::error_message;
+use crate::allocator::options::{self, error_message};
 use crate::allocator::os;
 use crate::allocator::page_map;
 use crate::allocator::policy::CompatPolicy;
@@ -909,7 +909,7 @@ impl ThreadHeapLocal {
             } else {
                 let replace = match page_candidate {
                     None => {
-                        candidate_limit = CompatPolicy::page_candidate_limit();
+                        candidate_limit = options::page_candidate_limit();
                         true
                     }
                     Some(prev) if unsafe { prev.all_free() } => {
@@ -1381,7 +1381,7 @@ impl ThreadHeapPtr {
                     local_theap.collect_retired_pages(false);
                     local_theap.abandon_kept_full_pages();
 
-                    let generic_collect = CompatPolicy::generic_collect_limit();
+                    let generic_collect = options::generic_collect_limit();
                     if generic_collect.reached_by(collect_count) {
                         self.set_generic_collect_count(0);
                         local_theap.ptr().collect(false);

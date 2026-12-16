@@ -11,7 +11,7 @@ use crate::allocator::init::subproc_stats;
 use crate::allocator::memid::MemId;
 #[cfg(rimalloc_os_process)]
 use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, Pinned, ReservedBytes};
-use crate::allocator::options::{OptionId, error_message, warning_message};
+use crate::allocator::options::{self, error_message, warning_message};
 use crate::allocator::os;
 use crate::allocator::page::{LARGE_PAGE_SIZE, Page, PagePtr};
 #[cfg(rimalloc_os_process)]
@@ -324,14 +324,12 @@ unsafe fn ensure_committed(idx: PageMapIndex) -> bool {
 /// The number of address bits the page map covers.
 fn address_bits() -> usize {
     // A platform with an address base fixes the mapped span itself.
-    let mut vbits = if pal::HAS_ADDRESS_BASE {
-        0
+    let configured = if pal::HAS_ADDRESS_BASE {
+        None
     } else {
-        OptionId::MaxVaBits.get_clamp(0, MAX_VA_BITS as i64) as usize
+        options::max_va_bits(MAX_VA_BITS)
     };
-    if vbits == 0 {
-        vbits = os::virtual_address_bits().min(MAX_VA_BITS);
-    }
+    let vbits = configured.unwrap_or_else(|| os::virtual_address_bits().min(MAX_VA_BITS));
     vbits.max(PAGE_MAP_SUB_SHIFT + ARENA_SLICE_SHIFT)
 }
 
@@ -387,8 +385,7 @@ pub(crate) unsafe fn init() -> bool {
     let page_map_size = top_level_size(vbits);
     let submap_size = PAGE_MAP_SUB_SIZE;
     let reserve_size = page_map_size + submap_size;
-    let commit =
-        page_map_size <= 64 * KIB || OptionId::PageMapCommit.is_enabled() || os::has_overcommit();
+    let commit = page_map_size <= 64 * KIB || options::page_map_commit() || os::has_overcommit();
 
     let Some(alloc) = (unsafe { os::alloc_aligned(reserve_size, 1, commit, true) }) else {
         drop(meta);

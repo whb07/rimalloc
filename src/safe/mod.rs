@@ -739,7 +739,7 @@ impl Config {
     #[inline]
     #[must_use]
     pub fn purge_delay_ms() -> i64 {
-        options::OptionId::PurgeDelay.get()
+        options::purge_delay_ms()
     }
 
     /// Sets the purge delay in milliseconds (`0` = immediate, `< 0` = disabled).
@@ -773,7 +773,7 @@ impl Config {
     #[inline]
     #[must_use]
     pub fn allow_large_os_pages() -> bool {
-        options::OptionId::AllowLargeOsPages.is_enabled()
+        options::allow_large_os_pages()
     }
 
     /// Enables or disables explicit large OS pages.
@@ -786,7 +786,7 @@ impl Config {
     #[inline]
     #[must_use]
     pub fn allow_thp() -> bool {
-        options::OptionId::AllowThp.is_enabled()
+        options::thp_policy().is_enabled()
     }
 
     /// Enables or disables transparent huge pages.
@@ -799,7 +799,7 @@ impl Config {
     #[inline]
     #[must_use]
     pub fn show_errors() -> bool {
-        options::OptionId::ShowErrors.is_enabled()
+        options::show_errors()
     }
 
     /// Enables or disables diagnostic error output.
@@ -812,7 +812,7 @@ impl Config {
     #[inline]
     #[must_use]
     pub fn show_stats_on_exit() -> bool {
-        options::OptionId::ShowStats.is_enabled()
+        options::show_stats()
     }
 
     /// Enables or disables process-exit statistics output.

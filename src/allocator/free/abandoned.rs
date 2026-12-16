@@ -8,6 +8,7 @@
 use crate::allocator::bench_diagnostics;
 use crate::allocator::block::{PublishedRemoteHead, ThreadFreeOwner, ThreadFreeWord};
 use crate::allocator::init::thread_is_initialized;
+use crate::allocator::options;
 use crate::allocator::page::{
     AbandonedDisposition, ActivePage, DestroyedPage, MEDIUM_MAX_OBJ_SIZE, OwnedAbandonedPage,
     bin_from_block_size,
@@ -232,13 +233,13 @@ impl OwnedAbandonedPage {
                 } else {
                     ReclaimContext::SameThreadHeap
                 };
-                CompatPolicy::reclaim_limit(context)
+                options::reclaim_limit(context)
             } else if reclaim_on_free.is_cross_thread_allowed()
                 && !associated.tld_local().is_in_threadpool()
                 && !page_ptr.is_mostly_used()
                 && page_ptr.memid().is_arena()
             {
-                CompatPolicy::reclaim_limit(ReclaimContext::CrossThreadHeap)
+                options::reclaim_limit(ReclaimContext::CrossThreadHeap)
             } else {
                 PageReclaimLimit::Bounded(0)
             };
@@ -344,7 +345,7 @@ impl OwnedAbandonedPage {
             }
         };
 
-        let reclaim_on_free = CompatPolicy::reclaim_on_free_mode();
+        let reclaim_on_free = options::reclaim_on_free_mode();
         if DEBUG_MODE {
             // SAFETY: the retained unique claim keeps the page's initialized flags
             // and counts readable for these debug-only consistency checks.

@@ -1,0 +1,228 @@
+//! Typed reads of allocator options.
+//!
+//! Options are stored as raw `i64` values that the public `Config` setters can
+//! change at any time, so each read here decodes the current value into the
+//! type its readers act on. The raw accessors on [`OptionId`] are private to
+//! the options module: code elsewhere names the option it reads and gets a
+//! meaning back, not a number.
+
+use super::OptionId;
+use crate::allocator::policy::{
+    CompatPolicy, GenericMaintenanceInterval, ReclaimContext, ThreadHeapPolicy,
+};
+#[cfg(rimalloc_os_process)]
+use crate::allocator::scalar::DestroyOnExit;
+use crate::allocator::scalar::{
+    ArenaEagerCommit, PageCommitOnDemand, PageReclaimLimit, PageReclaimOnFree, PurgeDelay,
+    ThpPolicy,
+};
+
+// Diagnostics and lifecycle.
+
+#[inline]
+pub(crate) fn show_errors() -> bool {
+    OptionId::ShowErrors.is_enabled()
+}
+
+#[inline]
+pub(crate) fn show_stats() -> bool {
+    OptionId::ShowStats.is_enabled()
+}
+
+#[cfg(rimalloc_os_process)]
+#[inline]
+pub(crate) fn verbose() -> bool {
+    OptionId::Verbose.is_enabled()
+}
+
+#[cfg(rimalloc_os_process)]
+#[inline]
+pub(crate) fn destroy_on_exit() -> DestroyOnExit {
+    DestroyOnExit::from_raw(OptionId::DestroyOnExit.get())
+}
+
+// OS memory.
+
+#[inline]
+pub(crate) fn allow_large_os_pages() -> bool {
+    OptionId::AllowLargeOsPages.is_enabled()
+}
+
+#[inline]
+pub(crate) fn thp_policy() -> ThpPolicy {
+    ThpPolicy::from_raw(OptionId::AllowThp.get())
+}
+
+/// The tag passed to the OS with each mapping (used for accounting on macOS).
+#[inline]
+pub(crate) fn os_tag() -> i64 {
+    OptionId::OsTag.get()
+}
+
+#[inline]
+pub(crate) fn disallow_os_alloc() -> bool {
+    OptionId::DisallowOsAlloc.is_enabled()
+}
+
+/// A configured NUMA node count, or `None` to ask the OS.
+#[inline]
+pub(crate) fn numa_node_override() -> Option<usize> {
+    let count = OptionId::UseNumaNodes.get();
+    (count > 0 && count < i64::from(i32::MAX)).then_some(count as usize)
+}
+
+/// A configured virtual address width, or `None` to ask the OS.
+#[inline]
+pub(crate) fn max_va_bits(limit: usize) -> Option<usize> {
+    let bits = OptionId::MaxVaBits.get_clamp(0, limit as i64) as usize;
+    (bits != 0).then_some(bits)
+}
+
+#[inline]
+pub(crate) fn page_map_commit() -> bool {
+    OptionId::PageMapCommit.is_enabled()
+}
+
+// Purging.
+
+/// The configured purge delay, as `Config::purge_delay_ms` reports it.
+#[inline]
+pub(crate) fn purge_delay_ms() -> i64 {
+    OptionId::PurgeDelay.get()
+}
+
+/// The purge delay for OS-level purges, without the arena multiplier.
+#[inline]
+pub(crate) fn purge_delay() -> PurgeDelay {
+    PurgeDelay::from_raw(OptionId::PurgeDelay.get())
+}
+
+/// The purge delay for arena slices: the purge delay times `arena_purge_mult`.
+#[inline]
+pub(crate) fn arena_purge_delay() -> PurgeDelay {
+    PurgeDelay::from_raw(
+        OptionId::PurgeDelay
+            .get()
+            .saturating_mul(OptionId::ArenaPurgeMult.get()),
+    )
+}
+
+/// Whether a purge decommits memory (`true`) or only resets it.
+#[inline]
+pub(crate) fn purge_decommits() -> bool {
+    OptionId::PurgeDecommits.is_enabled()
+}
+
+/// A configured minimum purge size in bytes, or `None` for the OS default.
+#[inline]
+pub(crate) fn minimal_purge_size() -> Option<usize> {
+    let size = OptionId::MinimalPurgeSize.get_size();
+    (size != 0).then_some(size)
+}
+
+// Arenas.
+
+#[inline]
+pub(crate) fn arena_eager_commit() -> ArenaEagerCommit {
+    ArenaEagerCommit::from_raw(OptionId::ArenaEagerCommit.get())
+}
+
+/// How much to reserve for a new arena in bytes, or `None` to never reserve.
+#[inline]
+pub(crate) fn arena_reserve() -> Option<usize> {
+    let size = OptionId::ArenaReserve.get_size();
+    (size != 0).then_some(size)
+}
+
+/// The configured largest arena object in bytes, before arena clamping.
+#[inline]
+pub(crate) fn arena_max_object_size() -> usize {
+    OptionId::ArenaMaxObjectSize.get_size()
+}
+
+#[inline]
+pub(crate) fn arena_is_numa_local() -> bool {
+    OptionId::ArenaIsNumaLocal.is_enabled()
+}
+
+#[inline]
+pub(crate) fn disallow_arena_alloc() -> bool {
+    OptionId::DisallowArenaAlloc.is_enabled()
+}
+
+// Pages and thread heaps.
+
+#[inline]
+pub(crate) fn page_commit_on_demand() -> PageCommitOnDemand {
+    PageCommitOnDemand::from_raw(OptionId::PageCommitOnDemand.get())
+}
+
+#[inline]
+pub(crate) fn generic_collect_limit() -> GenericMaintenanceInterval {
+    CompatPolicy::generic_collect_limit_from_raw(OptionId::GenericCollect.get())
+}
+
+#[inline]
+pub(crate) fn thread_heap_policy() -> ThreadHeapPolicy {
+    CompatPolicy::thread_heap_policy_from_raw(
+        OptionId::PageReclaimOnFree.get(),
+        OptionId::PageFullRetain.get(),
+    )
+}
+
+/// How many pages a queue search inspects. Read with a plain load: the page
+/// search runs on the allocation slow path.
+#[inline(always)]
+pub(crate) fn page_candidate_limit() -> usize {
+    CompatPolicy::page_candidate_limit_from_raw(OptionId::PageMaxCandidates.get_fast())
+}
+
+/// Read with a plain load: it runs on the free slow path.
+#[inline(always)]
+pub(crate) fn reclaim_on_free_mode() -> PageReclaimOnFree {
+    PageReclaimOnFree::from_raw(OptionId::PageReclaimOnFree.get_fast())
+}
+
+/// Read with a plain load: it runs on the free slow path.
+#[inline(always)]
+pub(crate) fn reclaim_limit(context: ReclaimContext) -> PageReclaimLimit {
+    let option = match context {
+        ReclaimContext::SameThreadHeap => OptionId::PageMaxReclaim,
+        ReclaimContext::CrossThreadHeap | ReclaimContext::ThreadPool => {
+            OptionId::PageCrossThreadMaxReclaim
+        }
+    };
+    PageReclaimLimit::from_raw(option.get_fast())
+}
+
+// Guarded allocation.
+
+#[inline]
+pub(crate) fn guarded_precise() -> bool {
+    OptionId::GuardedPrecise.is_enabled()
+}
+
+/// One in how many eligible allocations is guarded; `0` disables sampling.
+#[cfg(feature = "guarded")]
+#[inline]
+pub(crate) fn guarded_sample_rate() -> usize {
+    OptionId::GuardedSampleRate.get_clamp(0, i64::MAX) as usize
+}
+
+/// A fixed sampling seed, or `None` to draw one from the thread's random state.
+#[cfg(feature = "guarded")]
+#[inline]
+pub(crate) fn guarded_sample_seed() -> Option<usize> {
+    let seed = OptionId::GuardedSampleSeed.get() as usize;
+    (seed != 0).then_some(seed)
+}
+
+/// The inclusive size range of guarded allocations, as `(min, max)`.
+#[cfg(feature = "guarded")]
+#[inline]
+pub(crate) fn guarded_size_range() -> (usize, usize) {
+    (
+        OptionId::GuardedMin.get_clamp(0, i64::MAX) as usize,
+        OptionId::GuardedMax.get_clamp(0, i64::MAX) as usize,
+    )
+}

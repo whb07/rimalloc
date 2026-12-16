@@ -18,7 +18,7 @@ use crate::allocator::memid::Pinned;
 use crate::allocator::memid::{
     CommittedBytes, InitiallyCommitted, InitiallyZero, MemId, ReservedBytes,
 };
-use crate::allocator::options::{OptionId, verbose_message, warning_message};
+use crate::allocator::options::{self, verbose_message, warning_message};
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::ptr::OsMemPtr;
 use crate::allocator::scalar::{NumaNode, SliceCount};
@@ -77,7 +77,7 @@ pub(super) unsafe fn arena_os_alloc_aligned(
     commit: bool,
     allow_large: bool,
 ) -> Option<OsAllocation> {
-    if OptionId::DisallowOsAlloc.is_enabled() {
+    if options::disallow_os_alloc() {
         return None;
     }
 
@@ -119,10 +119,9 @@ impl SubprocPtr {
             return false;
         }
 
-        let mut arena_reserve = OptionId::ArenaReserve.get_size();
-        if arena_reserve == 0 {
+        let Some(mut arena_reserve) = options::arena_reserve() else {
             return false;
-        }
+        };
 
         // SAFETY: allocator OS configuration is initialized and stable while the
         // reserve policy snapshots virtual-reservation support.
@@ -355,17 +354,13 @@ impl SubprocPtr {
     }
 }
 
-/// Whether a newly reserved arena is committed up front. The option has three
-/// states: 0 is never, 1 is always, and 2 (the default) is only where it costs
-/// nothing, because the OS overcommits or large pages are allowed.
+/// Whether a newly reserved arena is committed up front; see
+/// [`ArenaEagerCommit`](crate::allocator::scalar::ArenaEagerCommit).
 ///
 /// The OS configuration this reads is final once the process is initialized.
 pub(crate) fn eager_commit_enabled() -> bool {
-    match OptionId::ArenaEagerCommit.get() {
-        2 => os::has_overcommit() || OptionId::AllowLargeOsPages.is_enabled(),
-        1 => true,
-        _ => false,
-    }
+    options::arena_eager_commit()
+        .is_enabled(|| os::has_overcommit() || options::allow_large_os_pages())
 }
 
 /// Reserve OS memory and register it in the active subprocess arena registry.

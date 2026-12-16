@@ -340,7 +340,7 @@ pub(crate) unsafe fn process_init() {
 #[cfg(rimalloc_os_process)]
 #[inline(never)]
 pub(crate) unsafe fn auto_process_done() {
-    if OptionId::DestroyOnExit.get() > 1 {
+    if options::destroy_on_exit().skips_auto_teardown() {
         return;
     }
     unsafe { process_done() };
@@ -399,7 +399,7 @@ pub(crate) unsafe fn process_done() {
     }
 
     unsafe {
-        let destroy_on_exit = OptionId::DestroyOnExit.is_enabled();
+        let destroy_on_exit = options::destroy_on_exit().destroys_heaps();
         if destroy_on_exit {
             thread_local::done();
             crate::pal::thread_exit_hook_remove();
@@ -409,7 +409,7 @@ pub(crate) unsafe fn process_done() {
         // heap's, which outlives them; fold those into the subprocess either
         // way, so that the exit statistics include them.
         heap_main().merge_stats_to_subproc();
-        if OptionId::ShowStats.is_enabled() || OptionId::Verbose.is_enabled() {
+        if options::show_stats() || options::verbose() {
             stats::print_subproc();
         }
         // Only release process-wide TLS keys/indices when the caller opted into
@@ -510,8 +510,7 @@ mod tests {
             let theap = super::THEAP_MAIN.as_ptr();
             assert!((*theap).memid.is_static());
             assert!((*theap).random.is_initialized());
-            let retain =
-                crate::allocator::policy::CompatPolicy::thread_heap_policy().page_full_retain();
+            let retain = crate::allocator::options::thread_heap_policy().page_full_retain();
             assert_eq!((*theap).page_full_retain, retain);
         }
     }

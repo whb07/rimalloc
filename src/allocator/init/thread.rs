@@ -8,12 +8,9 @@ use core::sync::atomic::Ordering;
 use crate::allocator::alloc::GuardedSampler;
 use crate::allocator::arena::meta;
 use crate::allocator::heap::SubprocPtr;
-#[cfg(feature = "guarded")]
-use crate::allocator::options::OptionId;
-use crate::allocator::options::error_message;
+use crate::allocator::options::{self, error_message};
 use crate::allocator::os;
 use crate::allocator::page::PROCESS_MULTI_THREADED;
-use crate::allocator::policy::CompatPolicy;
 use crate::allocator::scalar::DiagnosticError;
 use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr, Tld, TldPtr, create_theap};
 use crate::allocator::thread_local;
@@ -101,22 +98,17 @@ impl ThreadHeapPtr {
                 theap
             };
 
-            let sample_rate = OptionId::GuardedSampleRate.get_clamp(0, i64::MAX) as usize;
+            let sample_rate = options::guarded_sample_rate();
             let mut sample_count = sample_rate;
             if sample_rate > 1 {
-                let seed = OptionId::GuardedSampleSeed.get() as usize;
                 // SAFETY: locality classification above proves current-thread
                 // ownership, and the contract grants exclusive access to the live
-                // heap's random state when the configured seed requests one.
-                let seed = if seed == 0 {
-                    unsafe { theap.random_next() }
-                } else {
-                    seed
-                };
+                // heap's random state when no seed is configured.
+                let seed = options::guarded_sample_seed()
+                    .unwrap_or_else(|| unsafe { theap.random_next() });
                 sample_count = (seed % sample_rate) + 1;
             }
-            let size_min = OptionId::GuardedMin.get_clamp(0, i64::MAX) as usize;
-            let size_max = OptionId::GuardedMax.get_clamp(0, i64::MAX) as usize;
+            let (size_min, size_max) = options::guarded_size_range();
             let sampler =
                 GuardedSampler::from_clamped(size_min, size_max, sample_rate, sample_count);
             // SAFETY: the successful locality probe and caller contract keep the
@@ -149,7 +141,7 @@ impl ThreadHeapPtr {
                 return;
             };
             let theap = theap.ptr();
-            let policy = CompatPolicy::thread_heap_policy();
+            let policy = options::thread_heap_policy();
             theap.set_allow_page_reclaim(policy.allow_page_reclaim());
             theap.set_allow_page_abandon(policy.allow_page_abandon());
             theap.set_page_full_retain(policy.page_full_retain());

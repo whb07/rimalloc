@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use crate::allocator::arena::{ARENA_SLICE_ALIGN, ARENA_SLICE_SIZE, META_PAGE_SIZE, free_slices};
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::{BlockIndex, MemId};
-use crate::allocator::options::OptionId;
+use crate::allocator::options;
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::ptr::{ptr_align_down, ptr_is_aligned};
 use crate::internal::bitmap::{
@@ -211,7 +211,7 @@ pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
                 return Some(alloc);
             }
 
-            if OptionId::DisallowOsAlloc.is_enabled() {
+            if options::disallow_os_alloc() {
                 return None;
             }
             return os::zalloc(size);

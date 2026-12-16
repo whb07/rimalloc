@@ -3,12 +3,8 @@
 use core::num::NonZeroU16;
 
 use crate::allocator::config::SMALL_SIZE_MAX;
-use crate::allocator::options::OptionId;
 use crate::allocator::page::SMALL_MAX_OBJ_SIZE;
-use crate::allocator::scalar::{
-    BlockSize, PageCapacity, PageFullRetain, PageReclaimLimit, PageReclaimOnFree,
-    ReservedBlockCount,
-};
+use crate::allocator::scalar::{BlockSize, PageCapacity, PageFullRetain, ReservedBlockCount};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ThreadHeapPolicy {
@@ -118,22 +114,12 @@ impl CompatPolicy {
     }
 
     #[inline(always)]
-    pub(crate) fn generic_collect_limit() -> GenericMaintenanceInterval {
-        Self::generic_collect_limit_from_raw(OptionId::GenericCollect.get())
-    }
-
-    const fn generic_collect_limit_from_raw(raw: i64) -> GenericMaintenanceInterval {
+    pub(crate) const fn generic_collect_limit_from_raw(raw: i64) -> GenericMaintenanceInterval {
         GenericMaintenanceInterval::new(clamp_i64(raw, 1, 1_000_000) as u64)
     }
 
-    #[inline]
-    pub(crate) fn thread_heap_policy() -> ThreadHeapPolicy {
-        let reclaim_on_free = OptionId::PageReclaimOnFree.get();
-        let full_retain = OptionId::PageFullRetain.get();
-        Self::thread_heap_policy_from_raw(reclaim_on_free, full_retain)
-    }
-
-    const fn thread_heap_policy_from_raw(
+    #[inline(always)]
+    pub(crate) const fn thread_heap_policy_from_raw(
         reclaim_on_free: i64,
         full_retain: i64,
     ) -> ThreadHeapPolicy {
@@ -183,11 +169,7 @@ impl CompatPolicy {
     }
 
     #[inline(always)]
-    pub(crate) fn page_candidate_limit() -> usize {
-        Self::page_candidate_limit_from_raw(OptionId::PageMaxCandidates.get_fast())
-    }
-
-    const fn page_candidate_limit_from_raw(raw: i64) -> usize {
+    pub(crate) const fn page_candidate_limit_from_raw(raw: i64) -> usize {
         if raw > 0 { raw as usize } else { 0 }
     }
 
@@ -200,22 +182,6 @@ impl CompatPolicy {
         } else {
             OTHER
         }
-    }
-
-    #[inline(always)]
-    pub(crate) fn reclaim_on_free_mode() -> PageReclaimOnFree {
-        PageReclaimOnFree::from_raw(OptionId::PageReclaimOnFree.get_fast())
-    }
-
-    #[inline(always)]
-    pub(crate) fn reclaim_limit(context: ReclaimContext) -> PageReclaimLimit {
-        let option = match context {
-            ReclaimContext::SameThreadHeap => OptionId::PageMaxReclaim,
-            ReclaimContext::CrossThreadHeap | ReclaimContext::ThreadPool => {
-                OptionId::PageCrossThreadMaxReclaim
-            }
-        };
-        PageReclaimLimit::from_raw(option.get_fast())
     }
 
     #[inline(always)]

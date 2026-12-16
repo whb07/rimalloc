@@ -10,7 +10,7 @@ use crate::allocator::free::GuardedBlock;
 use crate::allocator::layout::AllocatedBlock;
 use crate::allocator::layout::{LayoutRequest, Zeroed};
 use crate::allocator::options::warning_message;
-use crate::allocator::options::{OptionId, error_message};
+use crate::allocator::options::{self, error_message};
 use crate::allocator::os;
 use crate::allocator::page::{MAX_ALLOC_SIZE, resolve_theap_or_default};
 use crate::allocator::page_map;
@@ -145,7 +145,7 @@ impl ThreadHeapLocal {
         // frozen and readable for guarded allocation.
         let os_page_size = os::page_size();
         let effective = size.max(RequestedSize::MIN_ZERO_SIZE);
-        let precise = OptionId::GuardedPrecise.is_enabled();
+        let precise = options::guarded_precise();
         let obj_size = if precise {
             effective
         } else {

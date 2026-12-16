@@ -61,7 +61,7 @@ Layer (`src/pal/`), and a separate C/interposition artifact crate (`capi/`).
 | Arena lifecycle, purge & OS memory | `src/allocator/arena.rs` and `src/allocator/arena/` |
 | Heaps & thread-local heaps | `src/allocator/heap.rs`, `src/allocator/thread_heap.rs`, `src/allocator/thread_local.rs` |
 | Process, thread, TLS & subprocess init | `src/allocator/init.rs` and `src/allocator/init/` |
-| Options & statistics internals | `src/allocator/options.rs`, `src/allocator/stats.rs` |
+| Options (typed readers in `options/typed.rs`; raw storage private to `options/`) & statistics internals | `src/allocator/options.rs`, `src/allocator/options/`, `src/allocator/stats.rs` |
 | OS memory policy & page map | `src/allocator/os.rs`, `src/allocator/page_map.rs` |
 | Shared scalar, layout, pointer & memid types | `src/allocator/{config,layout,memid,ptr,scalar}.rs` |
 | Platform abstraction & kernel hooks | `src/pal/contract.rs`, `src/pal/backend/`, `src/pal/sys/` |

@@ -9,6 +9,9 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 POLICY_ROOT = ROOT / "src" / "allocator" / "policy"
+# Raw option reads are private to the options module, whose typed readers
+# (`options/typed.rs`) decode these options through the policy formulas.
+OPTIONS_ROOT = ROOT / "src" / "allocator" / "options"
 SCOPED_OPTIONS = (
     "GenericCollect",
     "PageReclaimOnFree",
@@ -42,7 +45,7 @@ def main() -> int:
     check_self_test()
     failures: list[str] = []
     for path in sorted((ROOT / "src" / "allocator").rglob("*.rs")):
-        if path.is_relative_to(POLICY_ROOT):
+        if path.is_relative_to(POLICY_ROOT) or path.is_relative_to(OPTIONS_ROOT):
             continue
         text = path.read_text(encoding="utf-8")
         if match := OPTION_READ_RE.search(text):

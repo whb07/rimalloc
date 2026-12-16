@@ -344,6 +344,134 @@ impl PurgeDelay {
     }
 }
 
+/// Whether a newly reserved arena is committed up front (`arena_eager_commit`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ArenaEagerCommit {
+    /// Never commit up front (`0`, and any value other than `1` or `2`).
+    Never,
+    /// Always commit up front (`1`).
+    Always,
+    /// Commit up front only where it costs nothing (`2`, the default).
+    Auto,
+}
+
+impl ArenaEagerCommit {
+    #[inline(always)]
+    pub(crate) const fn from_raw(value: i64) -> Self {
+        match value {
+            1 => Self::Always,
+            2 => Self::Auto,
+            _ => Self::Never,
+        }
+    }
+
+    /// `free_commit` says whether committing costs nothing here (the OS
+    /// overcommits or large OS pages are allowed); it runs only for `Auto`.
+    #[inline(always)]
+    pub(crate) fn is_enabled(self, free_commit: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Always => true,
+            Self::Auto => free_commit(),
+        }
+    }
+}
+
+/// Whether fresh regular pages are committed on demand (`page_commit_on_demand`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PageCommitOnDemand {
+    /// Commit every fresh page up front (`0`).
+    Never,
+    /// Commit on demand (`1`, and any value other than `0` or `2`).
+    Always,
+    /// Commit on demand unless the OS overcommits (`2`).
+    UnlessOvercommit,
+}
+
+impl PageCommitOnDemand {
+    #[inline(always)]
+    pub(crate) const fn from_raw(value: i64) -> Self {
+        match value {
+            0 => Self::Never,
+            2 => Self::UnlessOvercommit,
+            _ => Self::Always,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn commits_up_front(self, has_overcommit: bool) -> bool {
+        match self {
+            Self::Never => true,
+            Self::Always => false,
+            Self::UnlessOvercommit => has_overcommit,
+        }
+    }
+}
+
+/// Transparent huge page use (`allow_thp`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ThpPolicy {
+    /// No transparent huge pages (`0`).
+    Off,
+    /// Transparent huge pages allowed (any nonzero value other than `2`).
+    On,
+    /// Allowed, and purges are no smaller than a huge page (`2`).
+    OnWithThpSizedPurge,
+}
+
+impl ThpPolicy {
+    #[inline(always)]
+    pub(crate) const fn from_raw(value: i64) -> Self {
+        match value {
+            0 => Self::Off,
+            2 => Self::OnWithThpSizedPurge,
+            _ => Self::On,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Process-exit teardown (`destroy_on_exit`).
+#[cfg(any(test, rimalloc_os_process))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DestroyOnExit {
+    /// Keep heaps alive at exit (`0`).
+    No,
+    /// Destroy every heap at exit (`1`, and negative values).
+    Yes,
+    /// Destroy heaps, but only when teardown is called explicitly: the
+    /// automatic exit hook does nothing (`> 1`).
+    YesWithoutAutoTeardown,
+}
+
+#[cfg(any(test, rimalloc_os_process))]
+impl DestroyOnExit {
+    #[inline(always)]
+    pub(crate) const fn from_raw(value: i64) -> Self {
+        if value == 0 {
+            Self::No
+        } else if value > 1 {
+            Self::YesWithoutAutoTeardown
+        } else {
+            Self::Yes
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn destroys_heaps(self) -> bool {
+        !matches!(self, Self::No)
+    }
+
+    #[inline(always)]
+    pub(crate) const fn skips_auto_teardown(self) -> bool {
+        matches!(self, Self::YesWithoutAutoTeardown)
+    }
+}
+
 /// Decoded state of an arena or subprocess purge deadline.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PurgeExpire {

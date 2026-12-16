@@ -506,14 +506,14 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         Rimalloc.collect(true);
 
         let baseline = Stats::capture().committed_bytes;
-        let page_map_baseline = crate::allocator::page_map::page_map_committed_bytes();
+        let page_map_baseline = crate::allocator::page_map::committed_bytes();
         for _ in 0..4 {
             let block = Rimalloc.allocate_zeroed(over_os).unwrap();
             assert_eq!((block.as_ptr().cast::<u8>() as usize) % (256 * 1024), 0);
             unsafe { Rimalloc.deallocate(block.cast(), over_os) };
         }
         unsafe {
-            let alloc = crate::allocator::os::os_alloc_aligned_at_offset(
+            let alloc = crate::allocator::os::alloc_aligned_at_offset(
                 256 * 1024,
                 128 * 1024,
                 64 * 1024,
@@ -521,13 +521,13 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
                 false,
             )
             .expect("offset OS allocation should succeed");
-            crate::allocator::os::os_free(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
+            crate::allocator::os::free(alloc.ptr.as_ptr(), 256 * 1024, alloc.memid);
         }
         Rimalloc.collect(true);
         // A fresh OS mapping in a 512 MiB region the page map has not covered
         // yet adds page-map metadata, which is kept.
         let page_map_growth =
-            (crate::allocator::page_map::page_map_committed_bytes() - page_map_baseline) as u64;
+            (crate::allocator::page_map::committed_bytes() - page_map_baseline) as u64;
         assert_eq!(Stats::capture().committed_bytes, baseline + page_map_growth);
     }
 
@@ -547,14 +547,10 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
     // before, which are counted on first use.
     #[cfg(not(rimalloc_pal = "hooks"))]
     if crate::pal::can_decommit() {
-        let purged_bytes = || {
-            crate::allocator::stats::subproc_stats_snapshot()
-                .purged
-                .total
-        };
+        let purged_bytes = || crate::allocator::stats::subproc_snapshot().purged.total;
         Rimalloc.collect(true);
         let idle = Stats::capture().committed_bytes;
-        let page_map_idle = crate::allocator::page_map::page_map_committed_bytes();
+        let page_map_idle = crate::allocator::page_map::committed_bytes();
         Config::set_purge_delay_ms(60_000);
         let big = Layout::from_size_align(8 << 20, 4096).unwrap();
         let block = Rimalloc.allocate(big).unwrap();
@@ -576,7 +572,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         // commits a submap for it, which stays committed.
         let committed = Stats::capture().committed_bytes;
         let page_map_growth =
-            (crate::allocator::page_map::page_map_committed_bytes() - page_map_idle) as u64;
+            (crate::allocator::page_map::committed_bytes() - page_map_idle) as u64;
         if crate::internal::DEBUG_MODE || crate::internal::SECURE_MODE {
             assert!(
                 committed <= idle + page_map_growth,

@@ -241,7 +241,7 @@ impl SamePageBlocks {
                 );
                 all[all_len] = block;
                 all_len += 1;
-                let page = crate::allocator::page_map::lookup_page(block);
+                let page = crate::allocator::page_map::lookup(block);
                 if selected_page.is_none() {
                     selected_page = page;
                 }
@@ -296,7 +296,7 @@ impl SamePageBlocks {
                 .expect("first fixture block")
                 .as_c_void()
                 .cast::<Block>();
-            let page = crate::allocator::page_map::lookup_page(first).expect("first block page");
+            let page = crate::allocator::page_map::lookup(first).expect("first block page");
             let mut fixture = Self {
                 all: [core::ptr::null_mut(); MAX_TRACKED_BLOCKS],
                 all_len: 1,
@@ -326,7 +326,7 @@ impl SamePageBlocks {
                 fixture.all[fixture.all_len] = block;
                 fixture.all_len += 1;
                 assert_eq!(
-                    crate::allocator::page_map::lookup_page(block),
+                    crate::allocator::page_map::lookup(block),
                     Some(fixture.page),
                     "dedicated heap changed page before capacity"
                 );
@@ -466,7 +466,7 @@ fn rejects_a_link_to_a_different_page_without_following_it() {
         let foreign_raw = crate::allocator::alloc::malloc(32768).cast::<Block>();
         assert!(!foreign_raw.is_null());
         assert_ne!(
-            crate::allocator::page_map::lookup_page(foreign_raw),
+            crate::allocator::page_map::lookup(foreign_raw),
             Some(first.page)
         );
         let foreign = BlockPtr::new_unchecked(foreign_raw);

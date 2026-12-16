@@ -156,7 +156,7 @@ fn calloc_layout_multiplies_zeroes_and_rejects_overflow() {
 #[test]
 fn good_size_is_monotonic_and_huge_sizes_align_to_os_page() {
     unsafe { crate::allocator::init::process_init() };
-    let os_page = crate::allocator::os::os_page_size();
+    let os_page = crate::allocator::os::page_size();
     assert!(os_page >= 4096 && os_page.is_power_of_two());
     let mut prev = 0usize;
     for req in [
@@ -226,7 +226,7 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
                 .alloc_with_usable(3000, false)
                 .expect("guarded heap alloc")
                 .as_c_void();
-            let page = crate::allocator::page_map::lookup_page(p).unwrap();
+            let page = crate::allocator::page_map::lookup(p).unwrap();
             assert!(page.has_interior_pointers());
             block_size = page.block_size().get();
             guarded.push(p as usize);
@@ -460,7 +460,7 @@ fn first_aligned_allocation_on_fresh_thread_handles_guarded_sampling() {
             let p = crate::allocator::alloc::aligned::alloc_aligned(64, 32);
             if !p.is_null()
                 && (p as usize).is_multiple_of(32)
-                && crate::allocator::page_map::lookup_page(p)
+                && crate::allocator::page_map::lookup(p)
                     .is_some_and(|page| page.has_interior_pointers())
             {
                 p
@@ -660,7 +660,7 @@ fn guarded_huge_zeroed_realloc_stays_within_page_map_registration() {
         )
         .expect("32 MiB guarded zeroed realloc must succeed");
         let grown = outcome.as_c_void();
-        assert!(crate::allocator::page_map::lookup_page(grown).is_some());
+        assert!(crate::allocator::page_map::lookup(grown).is_some());
         assert!(crate::allocator::free::usable_size(grown) >= huge_size);
         let bytes = core::slice::from_raw_parts(grown.cast::<u8>(), huge_size);
         assert!(bytes[..64].iter().all(|&b| b == 0x5A));
@@ -685,7 +685,7 @@ fn guarded_huge_zeroed_realloc_stays_within_page_map_registration() {
         .expect("32 MiB aligned guarded zeroed realloc must succeed");
         let aligned_grown = aligned_outcome.as_c_void();
         assert_eq!(aligned_grown.addr() % (32 * 1024), 0);
-        assert!(crate::allocator::page_map::lookup_page(aligned_grown).is_some());
+        assert!(crate::allocator::page_map::lookup(aligned_grown).is_some());
         assert!(crate::allocator::free::usable_size(aligned_grown) >= huge_size);
         let aligned_bytes = core::slice::from_raw_parts(aligned_grown.cast::<u8>(), huge_size);
         assert!(aligned_bytes[..64].iter().all(|&b| b == 0xA5));

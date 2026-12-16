@@ -12,6 +12,7 @@ use crate::allocator::config::{
     THREADID_ABANDONED_MAPPED,
 };
 use crate::allocator::heap::{HeapMeta, HeapPtr};
+use crate::allocator::init::heap_main;
 use crate::allocator::memid::MemId;
 use crate::allocator::ptr::{define_ptr_wrapper, ptr_align_down, ptr_is_aligned};
 use crate::allocator::scalar::{
@@ -27,6 +28,8 @@ use crate::internal::alloc_debug_assert;
     feature = "track-asan"
 ))]
 mod page_keys_slot {
+    use super::PageKeys;
+
     /// Per-page freelist/padding key storage.
     #[repr(transparent)]
     #[derive(Clone, Copy)]
@@ -36,12 +39,12 @@ mod page_keys_slot {
         pub(crate) const ZERO: Self = Self([0, 0]);
 
         #[inline(always)]
-        pub(crate) unsafe fn read(this: *const Self) -> crate::allocator::block::PageKeys {
-            crate::allocator::block::PageKeys::from_raw(unsafe { core::ptr::read(this).0 })
+        pub(crate) unsafe fn read(this: *const Self) -> PageKeys {
+            PageKeys::from_raw(unsafe { core::ptr::read(this).0 })
         }
 
         #[inline(always)]
-        pub(crate) unsafe fn write(this: *mut Self, keys: crate::allocator::block::PageKeys) {
+        pub(crate) unsafe fn write(this: *mut Self, keys: PageKeys) {
             unsafe { core::ptr::write(this, Self(*keys.as_raw())) };
         }
     }
@@ -54,6 +57,8 @@ mod page_keys_slot {
     feature = "track-asan"
 )))]
 mod page_keys_slot {
+    use super::PageKeys;
+
     /// Zero-sized placeholder when neither freelist encoding nor padding is enabled.
     /// Alignment matches `usize` (and adjacent pointer fields) so `#[repr(C)]` layout
     /// adds zero bytes of padding.
@@ -65,12 +70,12 @@ mod page_keys_slot {
         pub(crate) const ZERO: Self = Self([]);
 
         #[inline(always)]
-        pub(crate) unsafe fn read(_this: *const Self) -> crate::allocator::block::PageKeys {
-            crate::allocator::block::PageKeys::from_raw([0, 0])
+        pub(crate) unsafe fn read(_this: *const Self) -> PageKeys {
+            PageKeys::from_raw([0, 0])
         }
 
         #[inline(always)]
-        pub(crate) unsafe fn write(_this: *mut Self, _keys: crate::allocator::block::PageKeys) {}
+        pub(crate) unsafe fn write(_this: *mut Self, _keys: PageKeys) {}
     }
 }
 
@@ -95,7 +100,7 @@ pub struct Page {
     pub next: *mut Page,
     pub prev: *mut Page,
     pub slice_committed: usize,
-    pub memid: crate::allocator::memid::MemId,
+    pub memid: MemId,
 }
 
 impl Page {
@@ -654,8 +659,7 @@ impl PagePtr {
     #[inline]
     pub(crate) unsafe fn heap(self) -> HeapPtr {
         unsafe {
-            HeapPtr::new(ptr::read(ptr::addr_of!((*self.as_ptr()).heap)))
-                .unwrap_or_else(crate::allocator::init::heap_main)
+            HeapPtr::new(ptr::read(ptr::addr_of!((*self.as_ptr()).heap))).unwrap_or_else(heap_main)
         }
     }
 

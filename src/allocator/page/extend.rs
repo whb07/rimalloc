@@ -4,15 +4,20 @@
 use core::mem::size_of;
 use core::ptr;
 
+#[cfg(feature = "bench-diagnostics")]
+use crate::allocator::bench_diagnostics;
 use crate::allocator::block::Block;
+use crate::allocator::block::{AvailableFreeList, BlockPtr};
 use crate::allocator::config::{PAGE_MIN_COMMIT_SIZE, STATS_ENABLED};
-use crate::allocator::os::{os_commit, os_page_size_typed};
+use crate::allocator::os;
 use crate::allocator::page::{PageBlockLayout, PageBlockRange, PagePtr};
+use crate::allocator::policy::CompatPolicy;
+use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::internal::{SECURE_MODE, align_up, alloc_debug_assert};
 
 use super::{MAX_SLICE_SHIFT, MIN_SLICES};
 
-impl crate::allocator::thread_heap::ThreadHeapLocal {
+impl ThreadHeapLocal {
     #[inline]
     /// # Safety
     /// `self` must remain the live current-thread owner of `page`, with exclusive mutation of its
@@ -26,7 +31,7 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
         let bsize = block_range.block_size().get();
         let extend = block_range.block_count();
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::free_list_extend(block_range.block_count());
+        bench_diagnostics::free_list_extend(block_range.block_count());
         if !SECURE_MODE {
             // SAFETY: the caller exclusively stabilizes the initialized available-list head. Keeping
             // this read in the assertion operand preserves assertion-only evaluation and read order.
@@ -88,14 +93,13 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
             // `blocks[next]` is the next same-page partition head. Exclusive list mutation, stable page
             // keys, and tracking access permit this one encoded-link publication.
             unsafe {
-                crate::allocator::block::BlockPtr::new_unchecked(block)
-                    .set_next(page, crate::allocator::block::BlockPtr::new(blocks[next]));
+                BlockPtr::new_unchecked(block).set_next(page, BlockPtr::new(blocks[next]));
             }
             current = next;
         }
         // SAFETY: the selected terminal partition retains a nonnull in-range block after the loop.
         // Materialize it before the intentionally late read of the prior page head.
-        let tail = unsafe { crate::allocator::block::BlockPtr::new_unchecked(blocks[current]) };
+        let tail = unsafe { BlockPtr::new_unchecked(blocks[current]) };
         // SAFETY: the caller keeps the initialized prior available-list head stable until the new
         // terminal link is installed; this remains the algorithm's late `page.free` read.
         let prior_head = unsafe { page.free().head() };
@@ -105,9 +109,9 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
         // SAFETY: `free_start` was selected from the first nonempty partition and is nonnull, aligned,
         // and linked through `tail`; publish the new page head only after every link is initialized.
         unsafe {
-            page.set_free(crate::allocator::block::AvailableFreeList::from_head(
-                crate::allocator::block::BlockPtr::new_unchecked(free_start),
-            ));
+            page.set_free(AvailableFreeList::from_head(BlockPtr::new_unchecked(
+                free_start,
+            )));
         }
     }
 
@@ -148,9 +152,7 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
         }
 
         let bsize = block_size.get();
-        let Some(extend) = crate::allocator::policy::CompatPolicy::page_extend_count(
-            block_size, capacity, reserved,
-        ) else {
+        let Some(extend) = CompatPolicy::page_extend_count(block_size, capacity, reserved) else {
             return true;
         };
         let extend = usize::from(extend.get());
@@ -184,14 +186,14 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
                 // SAFETY: initialized OS configuration remains stable through this assertion-only page
                 // size read.
                 alloc_debug_assert!(
-                    (needed_commit - committed.get()).is_multiple_of(os_page_size_typed().get())
+                    (needed_commit - committed.get()).is_multiple_of(os::page_size_typed().get())
                 );
                 // SAFETY: this coherent commit-and-publication epoch covers a page-backed range derived
                 // from the stable slice geometry. OS configuration, current-subprocess accounting, and
                 // the primitive callback state remain valid and stable; incompatible reentry and unwind
                 // are excluded. The committed boundary is published only after a successful callback.
                 if unsafe {
-                    os_commit(
+                    os::commit(
                         page_ptr.slice_start().add(committed.get()),
                         needed_commit - committed.get(),
                     )
@@ -236,7 +238,7 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
             unsafe {
                 (*self.ptr().stats())
                     .page_committed
-                    .increase(crate::allocator::memid::CommittedBytes::new(extend * bsize).get());
+                    .increase(extend * bsize);
             }
         }
 
@@ -260,7 +262,7 @@ impl PagePtr {
     /// accesses.
     unsafe fn extend_free_linear(self, block_range: PageBlockRange) {
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::free_list_extend(block_range.block_count());
+        bench_diagnostics::free_list_extend(block_range.block_count());
         if !SECURE_MODE {
             // SAFETY: the caller exclusively stabilizes the initialized available-list head. Keeping
             // this read in the assertion operand preserves assertion-only evaluation and read order.
@@ -289,7 +291,7 @@ impl PagePtr {
         // SAFETY: `start` is nonnull and now heads the completely initialized sequential chain; the
         // caller exclusively owns the live page's available-head publication.
         unsafe {
-            self.set_free(crate::allocator::block::AvailableFreeList::from_head(start));
+            self.set_free(AvailableFreeList::from_head(start));
         }
     }
 }

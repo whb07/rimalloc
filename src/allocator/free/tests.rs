@@ -271,14 +271,14 @@ fn free_routes_flagged_pages_through_generic_free() {
         let interior = loop {
             let p = alloc_aligned(40, 128);
             assert!(!p.is_null());
-            let page = lookup_page(p).expect("allocated page");
+            let page = page_map::lookup(p).expect("allocated page");
             if page.has_interior_pointers() {
                 break p;
             }
             aligned.push(p);
             assert!(aligned.len() < 64, "no interior-pointer page produced");
         };
-        let page = lookup_page(interior).expect("interior page").as_ptr();
+        let page = page_map::lookup(interior).expect("interior page").as_ptr();
         let used = (*page).used;
         free(interior);
         assert_eq!((*page).used, used - 1);
@@ -288,7 +288,7 @@ fn free_routes_flagged_pages_through_generic_free() {
 
         // A filled page goes to the full queue, or is abandoned once other threads exist.
         let blocks: std::vec::Vec<_> = (0..512).map(|_| malloc(1024)).collect();
-        let page_ptr = lookup_page(blocks[0]).expect("allocated page");
+        let page_ptr = page_map::lookup(blocks[0]).expect("allocated page");
         let page = page_ptr.as_ptr();
         if page_ptr.is_in_full() {
             let used = (*page).used;
@@ -354,7 +354,7 @@ fn prop_macos_classify_allocation_rejects_interior_and_foreign_ptrs() {
         unsafe {
             let p = malloc(size);
             assert!(!p.is_null());
-            let page = lookup_page(p).expect("allocated page");
+            let page = page_map::lookup(p).expect("allocated page");
             let classified = macos_classify_allocation(p);
             let expected_usable = usable_size(p);
             assert_eq!(classified, Some(expected_usable));

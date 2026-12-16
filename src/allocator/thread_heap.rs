@@ -6,16 +6,22 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 #[cfg(feature = "guarded")]
 use crate::allocator::alloc::GuardedSampler;
-use crate::allocator::arena::meta::{meta_free, meta_zalloc};
+use crate::allocator::arena::meta;
 use crate::allocator::arena::{PurgeMode, VisitScope};
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, PAGES_DIRECT};
 use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc, SubprocPtr};
+use crate::allocator::init::empty_page_ptr;
 use crate::allocator::init::{default_theap, empty_theap, subproc_stats};
 use crate::allocator::memid::MemId;
 use crate::allocator::options::error_message;
+use crate::allocator::options::warning_message;
 use crate::allocator::page::{AvailablePage, Page, PagePtr, PageQueue, PageQueuePtr};
+use crate::allocator::page::{
+    FullPageQueue, LocalPage, NormalPageQueue, ThreadId, direct_bin_from_padded,
+};
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{Bin, DiagnosticError, DirectBin, NumaNode, PageFullRetain};
+use crate::allocator::scalar::{EffectiveSize, PaddedSize};
 use crate::allocator::stats::{AtomicStatCounter, LocalStats};
 use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocLock;
@@ -32,7 +38,7 @@ pub struct Tld {
     pub theaps: *mut ThreadHeap,
     pub theaps_lock: AllocLock,
     pub is_in_threadpool: bool,
-    pub memid: crate::allocator::memid::MemId,
+    pub memid: MemId,
 }
 
 #[repr(C)]
@@ -57,7 +63,7 @@ pub struct ThreadHeap {
     pub(crate) guarded: GuardedSampler,
     pub pages_free_direct: [*mut Page; PAGES_DIRECT],
     pub pages: [PageQueue; BIN_COUNT],
-    pub memid: crate::allocator::memid::MemId,
+    pub memid: MemId,
     pub stats: LocalStats,
 }
 
@@ -471,10 +477,7 @@ impl ThreadHeapLocal {
     /// direct-cache slot must be the initialized empty-page sentinel or a live
     /// locally owned page whose current `free` head is valid to inspect.
     #[inline(always)]
-    pub(crate) unsafe fn direct_available_page(
-        self,
-        bin: crate::allocator::scalar::DirectBin,
-    ) -> Option<AvailablePage> {
+    pub(crate) unsafe fn direct_available_page(self, bin: DirectBin) -> Option<AvailablePage> {
         // SAFETY: the caller proves the direct-cache metadata is initialized.
         let page = unsafe { self.ptr().direct_page(bin) };
         // SAFETY: the caller proves either initialized sentinel metadata or a
@@ -525,7 +528,7 @@ impl ThreadHeapPtr {
     #[inline]
     pub(crate) unsafe fn try_local(
         self,
-        current: crate::allocator::page::ThreadId,
+        current: ThreadId,
     ) -> Result<ThreadHeapLocal, ThreadHeapPtr> {
         if unsafe { self.heap() }.is_none() {
             return Err(self);
@@ -684,12 +687,9 @@ impl ThreadHeapLocal {
     /// `SMALL_SIZE_MAX`, so its direct bin is in range. `self` and its
     /// initialized direct cache must remain live and locally owned for the call.
     #[inline]
-    pub(crate) unsafe fn available_small_page(
-        self,
-        padded: crate::allocator::scalar::PaddedSize,
-    ) -> Option<crate::allocator::page::AvailablePage> {
+    pub(crate) unsafe fn available_small_page(self, padded: PaddedSize) -> Option<AvailablePage> {
         unsafe {
-            let bin = crate::allocator::page::direct_bin_from_padded(padded);
+            let bin = direct_bin_from_padded(padded);
             self.direct_available_page(bin)
         }
     }
@@ -697,7 +697,7 @@ impl ThreadHeapLocal {
     /// # Safety
     /// `self` must be local to the current thread.
     #[inline]
-    pub(crate) unsafe fn should_guard(self, size: crate::allocator::scalar::EffectiveSize) -> bool {
+    pub(crate) unsafe fn should_guard(self, size: EffectiveSize) -> bool {
         #[cfg(feature = "guarded")]
         {
             unsafe {
@@ -791,7 +791,7 @@ impl ThreadHeapLocal {
         // collection of the remote list into local page state in this exact order.
         let local_page = unsafe {
             alloc_debug_assert!(page.theap() == self.ptr());
-            let local_page = crate::allocator::page::LocalPage::new_unchecked(page);
+            let local_page = LocalPage::new_unchecked(page);
             local_page.collect_free_lists(collect >= CollectMode::Force);
             local_page
         };
@@ -824,8 +824,7 @@ impl ThreadHeapLocal {
                     // the exact all-free/full queue capability consumed by terminal release. No page
                     // access follows this call.
                     unsafe {
-                        let full_queue =
-                            crate::allocator::page::FullPageQueue::new_unchecked(queue);
+                        let full_queue = FullPageQueue::new_unchecked(queue);
                         let _ = all_free.free_from_full(full_queue);
                     }
                 } else {
@@ -840,8 +839,7 @@ impl ThreadHeapLocal {
                     // the exact all-free/source queue capability consumed by terminal release. No page
                     // access follows this call.
                     unsafe {
-                        let normal_queue =
-                            crate::allocator::page::NormalPageQueue::new_unchecked(queue);
+                        let normal_queue = NormalPageQueue::new_unchecked(queue);
                         let _ = all_free.free_from_normal(normal_queue);
                     }
                 }
@@ -1039,9 +1037,7 @@ impl ThreadHeapPtr {
                 *random_dst = random;
             } else if crate::pal::RANDOM_BUF_DURING_HEAP_INIT {
                 if !random_dst.init() {
-                    crate::allocator::options::warning_message(format_args!(
-                        "unable to use secure randomness\n"
-                    ));
+                    warning_message(format_args!("unable to use secure randomness\n"));
                 }
             } else {
                 random_dst.init_weak();
@@ -1108,7 +1104,7 @@ impl ThreadHeapPtr {
         // the pre-decrement MemId snapshot. Do not access `self` afterward.
         unsafe {
             subproc_stats().theaps.decrease(1);
-            meta_free(self.as_ptr().cast(), size_of::<ThreadHeap>(), memid);
+            meta::free(self.as_ptr().cast(), size_of::<ThreadHeap>(), memid);
         }
     }
 
@@ -1129,7 +1125,7 @@ impl ThreadHeapPtr {
     /// process `heap`'s arena and `os_abandoned_pages` lists immediately afterward.
     unsafe fn detach_pages_for_teardown(self, heap_ptr: HeapPtr) {
         let theap = self.as_ptr();
-        let empty_page = crate::allocator::init::empty_page_ptr();
+        let empty_page = empty_page_ptr();
         unsafe {
             for slot in &mut (*theap).pages_free_direct {
                 *slot = empty_page;
@@ -1312,7 +1308,7 @@ impl HeapPtr {
 pub(crate) unsafe fn create_theap(heap: HeapPtr, tld: TldPtr) -> Option<ThreadHeapPtr> {
     // SAFETY: the live metadata allocator and callbacks return zeroed backing
     // for the requested object together with its ownership MemId.
-    let Some(alloc) = (unsafe { meta_zalloc(size_of::<ThreadHeap>()) }) else {
+    let Some(alloc) = (unsafe { meta::zalloc(size_of::<ThreadHeap>()) }) else {
         error_message(
             DiagnosticError::OutOfMemory,
             format_args!("unable to allocate theap meta-data\n"),

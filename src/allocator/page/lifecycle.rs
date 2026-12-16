@@ -1,6 +1,9 @@
+#[cfg(feature = "bench-diagnostics")]
+use crate::allocator::bench_diagnostics;
 use crate::allocator::block::block_next;
 use crate::allocator::block::{DetachedRemoteList, LocalFreeList, PublishedRemoteHead};
 use crate::allocator::options::error_message;
+use crate::allocator::page::detach_local_free_batch;
 use crate::allocator::page::{
     BatchValidationError, LocalPage, OwnedAbandonedPage, PageFreeListOwner, PagePtr,
 };
@@ -15,26 +18,21 @@ use crate::allocator::block::BlockPtr;
 use core::ptr;
 
 #[inline]
-fn report_remote_list_corruption(error: BatchValidationError) -> BatchValidationError {
-    let message = match error {
+fn report_list_corruption(list_name: &str, error: BatchValidationError) -> BatchValidationError {
+    match error {
         BatchValidationError::ExceedsUsed { .. } => {
-            format_args!("corrupted meta-data in thread-free list\n")
+            error_message(
+                DiagnosticError::Corruption,
+                format_args!("corrupted meta-data in {list_name}\n"),
+            );
         }
-        _ => format_args!("corrupted thread-free list\n"),
-    };
-    error_message(DiagnosticError::Corruption, message);
-    error
-}
-
-#[inline]
-fn report_local_list_corruption(error: BatchValidationError) -> BatchValidationError {
-    let message = match error {
-        BatchValidationError::ExceedsUsed { .. } => {
-            format_args!("corrupted meta-data in local free list\n")
+        _ => {
+            error_message(
+                DiagnosticError::Corruption,
+                format_args!("corrupted {list_name}\n"),
+            );
         }
-        _ => format_args!("corrupted local free list\n"),
-    };
-    error_message(DiagnosticError::Corruption, message);
+    }
     error
 }
 
@@ -52,15 +50,12 @@ pub(super) unsafe fn collect_remote_for_page<O: PageFreeListOwner>(
             unsafe { batch.collect_into(page, local) };
             Ok(())
         }
-        Err(error) => Err(report_remote_list_corruption(error)),
+        Err(error) => Err(report_list_corruption("thread-free list", error)),
     }
 }
 
 #[inline]
-unsafe fn collect_page_free_lists<O: crate::allocator::page::PageFreeListOwner>(
-    owner: &O,
-    force: bool,
-) {
+unsafe fn collect_page_free_lists<O: PageFreeListOwner>(owner: &O, force: bool) {
     let page_ptr = owner.page();
     let remote = unsafe { page_ptr.thread_free_cell().detach_head() };
     if !remote.is_empty() {
@@ -74,29 +69,29 @@ unsafe fn collect_page_free_lists<O: crate::allocator::page::PageFreeListOwner>(
         if available.is_empty() {
             unsafe { owner.transfer_local_to_available(local) };
             #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::page_free_collect_moved_to_free(false);
+            bench_diagnostics::page_free_collect_moved_to_free(false);
         } else if force {
-            match unsafe { crate::allocator::page::detach_local_free_batch(owner) } {
+            match unsafe { detach_local_free_batch(owner) } {
                 Ok(Some(batch)) => {
                     let new_available = unsafe { batch.prepend_to_available(owner, available) };
                     // SAFETY: the splice result is now the owner's unique
                     // recycled available-list head.
                     unsafe { owner.publish_recycled_available(new_available) };
                     #[cfg(feature = "bench-diagnostics")]
-                    crate::allocator::bench_diagnostics::page_free_collect_moved_to_free(true);
+                    bench_diagnostics::page_free_collect_moved_to_free(true);
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = report_local_list_corruption(error);
+                    let _ = report_list_corruption("local free list", error);
                 }
             }
         } else {
             #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::page_free_collect_noop_local_blocked();
+            bench_diagnostics::page_free_collect_noop_local_blocked();
         }
     } else {
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::page_free_collect_local_empty();
+        bench_diagnostics::page_free_collect_local_empty();
     }
 
     alloc_debug_assert!(!force || unsafe { page_ptr.local_free() }.is_empty());
@@ -110,7 +105,7 @@ impl LocalPage {
     #[inline]
     pub(crate) unsafe fn collect_free_lists(&self, force: bool) {
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::page_free_collect_local_call(force);
+        bench_diagnostics::page_free_collect_local_call(force);
         unsafe { collect_page_free_lists(self, force) };
     }
 }
@@ -136,7 +131,7 @@ impl OwnedAbandonedPage {
     #[inline]
     pub(crate) unsafe fn collect_free_lists(&self, force: bool) {
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::page_free_collect_abandoned_call(force);
+        bench_diagnostics::page_free_collect_abandoned_call(force);
         unsafe { collect_page_free_lists(self, force) };
     }
 
@@ -157,7 +152,7 @@ impl OwnedAbandonedPage {
     #[inline]
     pub(crate) unsafe fn collect_remote_tail(&self, remote_head: PublishedRemoteHead) {
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::page_free_collect_partly_call(false);
+        bench_diagnostics::page_free_collect_partly_call(false);
         let page_ptr = self.page();
         let head = remote_head.head();
 
@@ -169,7 +164,7 @@ impl OwnedAbandonedPage {
             let (remote_head, remote_tail) = remote_head.detach_tail(self);
             if let Some(remote_tail) = remote_tail {
                 #[cfg(feature = "bench-diagnostics")]
-                crate::allocator::bench_diagnostics::page_free_collect_partly_detached();
+                bench_diagnostics::page_free_collect_partly_detached();
                 let local = page_ptr.local_free();
                 let _ = self.collect_remote(remote_tail, local);
                 if !page_ptr.local_free().is_empty() && page_ptr.free().is_empty() {
@@ -192,7 +187,7 @@ impl OwnedAbandonedPage {
                 alloc_debug_assert!(atomic_tf.load_relaxed().head_raw() == head.as_ptr());
                 alloc_debug_assert!(block_next(page_ptr, head).is_null());
                 #[cfg(feature = "bench-diagnostics")]
-                crate::allocator::bench_diagnostics::page_free_collect_partly_final_collect();
+                bench_diagnostics::page_free_collect_partly_final_collect();
                 self.collect_free_lists(false);
             }
         }
@@ -213,11 +208,11 @@ mod tests {
             }
             let mut chosen = None;
             'outer: for i in 0..blocks.len() {
-                let Some(page) = crate::allocator::page_map::lookup_page(blocks[i]) else {
+                let Some(page) = crate::allocator::page_map::lookup(blocks[i]) else {
                     continue;
                 };
                 for j in (i + 1)..blocks.len() {
-                    if crate::allocator::page_map::lookup_page(blocks[j]) == Some(page) {
+                    if crate::allocator::page_map::lookup(blocks[j]) == Some(page) {
                         chosen = Some((page, blocks[i], blocks[j]));
                         break 'outer;
                     }

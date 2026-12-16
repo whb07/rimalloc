@@ -1,7 +1,10 @@
 //! Linear ownership values for detached, page-homogeneous block chains.
 
+#[cfg(feature = "bench-diagnostics")]
+use crate::allocator::bench_diagnostics;
 use crate::allocator::block::{AvailableFreeList, BlockPtr, LocalFreeList};
 use crate::allocator::page::{PageBlockLayout, PageFreeListOwner, PagePtr};
+use crate::allocator::page_map;
 use crate::allocator::scalar::{BatchLen, PageCapacity, UsedBlockCount};
 use crate::internal::alloc_debug_assert;
 
@@ -13,7 +16,7 @@ pub(crate) enum BatchValidationError {
     },
     ExceedsUsed {
         len: BatchLen,
-        used: crate::allocator::scalar::UsedBlockCount,
+        used: UsedBlockCount,
     },
     DifferentPage,
     InvalidLink,
@@ -43,7 +46,7 @@ const VALIDATE_BATCH_BLOCKS: bool = cfg!(any(
 
 #[inline]
 unsafe fn classify_foreign_link(page: PagePtr, block: BlockPtr) -> BatchValidationError {
-    let owner = unsafe { crate::allocator::page_map::lookup_page(block.as_ptr()) };
+    let owner = unsafe { page_map::lookup(block.as_ptr()) };
     if owner.is_some_and(|owner| owner != page) {
         BatchValidationError::DifferentPage
     } else {
@@ -151,26 +154,26 @@ impl RemoteFreeBatch {
         used: UsedBlockCount,
     ) -> Result<Self, BatchValidationError> {
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::remote_list_detached();
+        bench_diagnostics::remote_list_detached();
         let core = match unsafe {
             scan_detached_chain_impl::<VALIDATE_BATCH_BLOCKS>(page, head, capacity)
         } {
             Ok(core) => core,
             Err(error) => {
                 #[cfg(feature = "bench-diagnostics")]
-                crate::allocator::bench_diagnostics::remote_validation_failure(error);
+                bench_diagnostics::remote_validation_failure(error);
                 return Err(error);
             }
         };
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::remote_list_scanned(core.len.get() as usize);
+        bench_diagnostics::remote_list_scanned(core.len.get() as usize);
         if core.len.get() > used.get() {
             let error = BatchValidationError::ExceedsUsed {
                 len: core.len,
                 used,
             };
             #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::remote_validation_failure(error);
+            bench_diagnostics::remote_validation_failure(error);
             return Err(error);
         }
         Ok(Self(core))
@@ -230,7 +233,7 @@ pub(crate) unsafe fn detach_local_free_batch<O: PageFreeListOwner>(
     let capacity = unsafe { page.capacity() };
     let core = unsafe { scan_detached_chain_impl::<VALIDATE_BATCH_BLOCKS>(page, head, capacity) }?;
     #[cfg(feature = "bench-diagnostics")]
-    crate::allocator::bench_diagnostics::local_tail_scan(core.len.get() as usize);
+    bench_diagnostics::local_tail_scan(core.len.get() as usize);
     unsafe { page.set_local_free(LocalFreeList::empty()) };
     Ok(Some(LocalFreeBatch(core)))
 }

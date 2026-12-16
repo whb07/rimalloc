@@ -1,9 +1,12 @@
 //! Required types for page typestate signatures referenced in freelist_wrappers.
 
+use super::{FreePathKind, ThreadId};
 use crate::allocator::block::atomic::{PublishedRemoteHead, RemotePushResult};
 use crate::allocator::block::{AvailableFreeList, BlockPtr, LocalFreeList};
+use crate::allocator::block::{DetachedRemoteList, set_block_next_with_keys};
 use crate::allocator::free::validation::{FreeBlock, PoppedBlock};
 use crate::allocator::page::model::PagePtr;
+use crate::allocator::scalar::UsedBlockCount;
 use crate::allocator::thread_heap::ThreadHeapLocal;
 use core::marker::PhantomData;
 
@@ -41,7 +44,7 @@ pub(crate) trait PageFreeListOwner {
     #[inline]
     unsafe fn collect_remote(
         &self,
-        detached: crate::allocator::block::DetachedRemoteList,
+        detached: DetachedRemoteList,
         local: LocalFreeList,
     ) -> Result<(), super::BatchValidationError>
     where
@@ -355,8 +358,7 @@ impl AvailablePage {
     #[inline(always)]
     pub(crate) fn pop_free_block(self) -> (PoppedBlock, ActivePage) {
         let page = self.page();
-        let (block, next) =
-            unsafe { crate::allocator::block::AvailableFreeList::pop_one_raw(self) };
+        let (block, next) = unsafe { AvailableFreeList::pop_one_raw(self) };
         unsafe {
             page.set_free_raw(next);
             page.set_used(page.used().increment_wrapping());
@@ -408,14 +410,7 @@ impl ForeignPage {
         let atomic_tf = unsafe { page_ptr.thread_free_cell() };
         let mut expected = atomic_tf.load_relaxed();
         let (previous, published) = loop {
-            unsafe {
-                crate::allocator::block::set_block_next_with_keys(
-                    page_ptr,
-                    block,
-                    expected.head(),
-                    keys,
-                )
-            };
+            unsafe { set_block_next_with_keys(page_ptr, block, expected.head(), keys) };
             match atomic_tf.try_push(expected, block) {
                 RemotePushResult::Published { previous, head } => break (previous, head),
                 RemotePushResult::Retry { observed } => expected = observed,
@@ -506,10 +501,7 @@ impl LocalPage {
     /// its link word plus the page's available-list head, `free_is_zero`, and
     /// used-count transition.
     #[inline(always)]
-    pub(crate) unsafe fn push_free_block(
-        self,
-        block: FreeBlock,
-    ) -> (crate::allocator::scalar::UsedBlockCount, Self) {
+    pub(crate) unsafe fn push_free_block(self, block: FreeBlock) -> (UsedBlockCount, Self) {
         let page = self.page();
         let free = unsafe { page.free() };
         let new_free = unsafe { free.push(&self, block) };
@@ -720,17 +712,14 @@ impl PagePtr {
     /// `self` must identify live initialized page metadata registered for the
     /// free operation, and `current` must identify the executing thread.
     #[inline(always)]
-    pub(crate) unsafe fn snapshot_free_route(
-        self,
-        current: crate::allocator::page::ThreadId,
-    ) -> FreeRouteSnapshot {
+    pub(crate) unsafe fn snapshot_free_route(self, current: ThreadId) -> FreeRouteSnapshot {
         let tid = unsafe { self.thread_id_cell().load() };
         match tid.classify_free_path(current) {
-            crate::allocator::page::FreePathKind::LocalFast => {
+            FreePathKind::LocalFast => {
                 // SAFETY: the owner bits classify this page as local to `current`.
                 FreeRouteSnapshot::LocalFast(unsafe { LocalPage::new_unchecked(self) })
             }
-            crate::allocator::page::FreePathKind::LocalSlowFlags => {
+            FreePathKind::LocalSlowFlags => {
                 // SAFETY: the owner bits classify this page as local to `current`.
                 FreeRouteSnapshot::LocalSlow(unsafe { LocalPage::new_unchecked(self) })
             }
@@ -743,10 +732,7 @@ impl PagePtr {
                     FreeRouteSnapshot::AbandonedMapped(unsafe {
                         AbandonedMappedPageType::new_unchecked(self)
                     })
-                } else if matches!(
-                    remote_path,
-                    crate::allocator::page::FreePathKind::RemotePlain
-                ) {
+                } else if matches!(remote_path, FreePathKind::RemotePlain) {
                     // SAFETY: the owner bits classify this page as foreign to `current`.
                     FreeRouteSnapshot::ForeignPlain(unsafe { ForeignPage::new_unchecked(self) })
                 } else {

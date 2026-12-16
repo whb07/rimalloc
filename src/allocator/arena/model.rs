@@ -6,8 +6,10 @@ use super::{ARENA_SLICE_SIZE, size_of_slices};
 use crate::allocator::config::{ARENA_BIN_COUNT, MAX_ARENAS};
 use crate::allocator::heap::{HeapPtr, Subproc, SubprocPtr};
 use crate::allocator::memid::MemId;
+use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, Pinned, ReservedBytes};
 use crate::allocator::page::{Page, PagePtr};
 use crate::allocator::ptr::define_ptr_wrapper;
+use crate::allocator::ptr::{OsMemPtr, SliceStart};
 use crate::allocator::scalar::{ArenaIndex, AtomicPurgeExpire, NumaNode, SliceCount};
 use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::{BinnedBitmap, BinnedBitmapRef, Bitmap, BitmapRef};
@@ -22,7 +24,7 @@ pub struct ArenaPages {
 /// initialization and isolates mutable `purge_expire` on cache line 1 (`offset 64`).
 #[repr(C)]
 pub struct Arena {
-    pub memid: crate::allocator::memid::MemId,
+    pub memid: MemId,
     pub subproc: *mut Subproc,
     pub index: usize,
     pub slice_count: usize,
@@ -322,10 +324,7 @@ impl ArenaPtr {
     /// # Safety
     /// `self` must remain live initialized arena metadata with a stable readable
     /// `info_slices` field.
-    pub(super) unsafe fn range_is_after_info_slices(
-        self,
-        range: crate::allocator::arena::SliceRange,
-    ) -> bool {
+    pub(super) unsafe fn range_is_after_info_slices(self, range: SliceRange) -> bool {
         // SAFETY: the caller keeps the arena's initialized information-slice count
         // live and stable for this comparison.
         range.start_usize() >= unsafe { self.info_slices() }
@@ -335,21 +334,19 @@ impl ArenaPtr {
     /// `self` must remain live initialized metadata with a stable slice count that
     /// is valid for `size_of_slices` and whose byte conversion does not overflow.
     #[cfg(rimalloc_os_process)]
-    pub(super) unsafe fn size(self) -> crate::allocator::memid::ReservedBytes {
+    pub(super) unsafe fn size(self) -> ReservedBytes {
         // SAFETY: the caller keeps the live arena prefix and its initialized valid
         // slice count stable while the count is read and converted to bytes.
-        crate::allocator::memid::ReservedBytes::new(size_of_slices(unsafe {
-            self.slice_count().get() as usize
-        }))
+        ReservedBytes::new(size_of_slices(unsafe { self.slice_count().get() as usize }))
     }
 
     /// # Safety
     /// `self` must be the non-null slice-aligned base of a live arena backing
     /// allocation, not merely an arbitrary non-null metadata pointer.
-    pub(super) unsafe fn start(self) -> crate::allocator::ptr::SliceStart {
+    pub(super) unsafe fn start(self) -> SliceStart {
         // SAFETY: the caller proves the arena base has the non-null alignment and
         // backing identity required by SliceStart; this conversion does not read it.
-        unsafe { crate::allocator::ptr::SliceStart::new_unchecked(self.as_ptr().cast::<u8>()) }
+        unsafe { SliceStart::new_unchecked(self.as_ptr().cast::<u8>()) }
     }
 
     #[inline(never)]
@@ -357,10 +354,7 @@ impl ArenaPtr {
     /// `self` must remain live with stable initialized slice count and backing
     /// geometry. `slice_index` must be in range, and the backing allocation must
     /// cover the computed whole-slice offset without address overflow.
-    pub(super) unsafe fn slice_start(
-        self,
-        slice_index: usize,
-    ) -> crate::allocator::ptr::SliceStart {
+    pub(super) unsafe fn slice_start(self, slice_index: usize) -> SliceStart {
         alloc_debug_assert!(
             // SAFETY: the caller keeps the initialized live arena prefix and its
             // slice count stable for the bounds assertion.
@@ -371,7 +365,7 @@ impl ArenaPtr {
         let start = unsafe { self.start().as_ptr().add(size_of_slices(slice_index)) };
         // SAFETY: adding a whole-slice offset to the aligned arena base preserves
         // non-null slice alignment within the caller-proven backing allocation.
-        unsafe { crate::allocator::ptr::SliceStart::new_unchecked(start) }
+        unsafe { SliceStart::new_unchecked(start) }
     }
 
     #[inline(never)]
@@ -391,18 +385,15 @@ impl ArenaPtr {
         unsafe { PagePtr::new_unchecked(pages_meta.add(slice_index)) }
     }
 
-    pub(super) unsafe fn create_memid(
-        self,
-        range: crate::allocator::arena::SliceRange,
-    ) -> crate::allocator::memid::MemId {
+    pub(super) unsafe fn create_memid(self, range: SliceRange) -> MemId {
         let slice_index = range.start_usize();
         alloc_debug_assert!(slice_index < unsafe { self.slice_count().get() as usize });
-        crate::allocator::memid::MemId::arena(
+        MemId::arena(
             self,
             range,
-            crate::allocator::memid::InitiallyCommitted(false),
-            crate::allocator::memid::InitiallyZero(false),
-            crate::allocator::memid::Pinned(unsafe { self.memid().is_pinned() }),
+            InitiallyCommitted(false),
+            InitiallyZero(false),
+            Pinned(unsafe { self.memid().is_pinned() }),
         )
     }
 }
@@ -457,7 +448,7 @@ impl HeapPtr {
 /// components become stale after the owning operation mutates that membership.
 pub(crate) struct PageArenaMembership {
     arena: ArenaPtr,
-    range: crate::allocator::arena::SliceRange,
+    range: SliceRange,
     arena_pages: core::ptr::NonNull<ArenaPages>,
 }
 
@@ -493,7 +484,7 @@ impl PageArenaMembership {
         self.arena
     }
 
-    pub(super) fn range(&self) -> crate::allocator::arena::SliceRange {
+    pub(super) fn range(&self) -> SliceRange {
         self.range
     }
 
@@ -504,38 +495,36 @@ impl PageArenaMembership {
 
 fn page_full_size_from_base(
     page_raw: *const Page,
-    base: Option<crate::allocator::ptr::OsMemPtr>,
+    base: Option<OsMemPtr>,
     os_size: usize,
-) -> crate::allocator::memid::ReservedBytes {
+) -> ReservedBytes {
     let Some(base) = base else {
-        return crate::allocator::memid::ReservedBytes::new(0);
+        return ReservedBytes::new(0);
     };
     let base_addr = base.as_ptr().addr();
     let page_addr = page_raw.addr();
     alloc_debug_assert!(base_addr <= page_addr);
     let Some(presize) = page_addr.checked_sub(base_addr) else {
-        return crate::allocator::memid::ReservedBytes::new(0);
+        return ReservedBytes::new(0);
     };
     alloc_debug_assert!(os_size >= presize);
-    crate::allocator::memid::ReservedBytes::new(os_size.saturating_sub(presize))
+    ReservedBytes::new(os_size.saturating_sub(presize))
 }
 
 impl PagePtr {
-    pub(super) unsafe fn full_size(self) -> crate::allocator::memid::ReservedBytes {
+    pub(super) unsafe fn full_size(self) -> ReservedBytes {
         let page_raw = self.as_ptr();
         let memid = unsafe { self.memid() };
         match memid {
-            crate::allocator::memid::MemId::Arena { range, .. } => {
-                crate::allocator::memid::ReservedBytes::new(range.count_usize() * ARENA_SLICE_SIZE)
+            MemId::Arena { range, .. } => {
+                ReservedBytes::new(range.count_usize() * ARENA_SLICE_SIZE)
             }
-            crate::allocator::memid::MemId::Os { base, size, .. } => {
-                page_full_size_from_base(page_raw, base, size.get())
-            }
+            MemId::Os { base, size, .. } => page_full_size_from_base(page_raw, base, size.get()),
             #[cfg(any(test, rimalloc_pal = "hooks"))]
-            crate::allocator::memid::MemId::External { base, size, .. } => {
+            MemId::External { base, size, .. } => {
                 page_full_size_from_base(page_raw, base, size.get())
             }
-            _ => crate::allocator::memid::ReservedBytes::new(0),
+            _ => ReservedBytes::new(0),
         }
     }
 }

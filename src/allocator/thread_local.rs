@@ -331,7 +331,7 @@ fn thread_local_create_expand() -> bool {
 
 #[cfg(rimalloc_os_process)]
 #[inline(never)]
-pub(crate) fn thread_locals_done() {
+pub(crate) fn done() {
     if THREAD_LOCALS_FREE.load(Ordering::Acquire).is_null() {
         return;
     }
@@ -407,7 +407,7 @@ impl ThreadLocalKey {
 }
 
 #[inline(never)]
-pub(crate) fn thread_locals_thread_done() {
+pub(crate) fn thread_done() {
     if !THREAD_LOCALS_EVER_USED.load(Ordering::Acquire) {
         return;
     }
@@ -503,7 +503,7 @@ mod tests {
                 assert!(tls.count() > 17);
             }
 
-            thread_locals_thread_done();
+            thread_done();
             assert_eq!(thread_locals_ptr(), thread_locals_empty_ptr());
         })
         .join()

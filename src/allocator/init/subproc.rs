@@ -3,13 +3,14 @@
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(rimalloc_os_process)]
-use crate::allocator::heap::MainHeap;
-#[cfg(rimalloc_os_process)]
-use crate::allocator::heap::heap_destroy;
 use crate::allocator::heap::{HeapPtr, Subproc, SubprocPtr};
-use crate::allocator::options::options_init;
+#[cfg(rimalloc_os_process)]
+use crate::allocator::heap::{MainHeap, heap_destroy};
+use crate::allocator::options;
+#[cfg(rimalloc_os_process)]
+use crate::allocator::page_map;
 use crate::allocator::stats::AtomicStats;
+use crate::allocator::thread_heap::ThreadHeapPtr;
 use crate::internal::atomic::ReentrantOnce;
 
 use super::init_main_heap;
@@ -27,7 +28,7 @@ pub(super) fn main_init() {
         // SAFETY: serialized one-time process initialization for main subproc metadata.
         unsafe {
             let main = SubprocPtr::new_unchecked(main_addr());
-            options_init();
+            options::init();
             main.set_heaps_head(super::HEAP_MAIN.as_ptr());
             main.heap_total_count_cell().store(1, Ordering::Relaxed);
             main.heap_count_cell().store(1, Ordering::Relaxed);
@@ -68,7 +69,7 @@ pub(super) unsafe fn unsafe_destroy_all() {
 
     unsafe {
         subproc.destroy_all_arenas();
-        crate::allocator::page_map::page_map_destroy(subproc);
+        page_map::destroy(subproc);
     }
 }
 
@@ -115,7 +116,7 @@ impl HeapPtr {
     }
 }
 
-impl crate::allocator::thread_heap::ThreadHeapPtr {
+impl ThreadHeapPtr {
     #[inline(never)]
     pub(crate) unsafe fn is_main(self) -> bool {
         unsafe { self.heap() }.is_some_and(HeapPtr::is_main)

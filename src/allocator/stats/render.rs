@@ -3,7 +3,7 @@
 use core::{fmt, str};
 
 use crate::allocator::options::write_diagnostic_message;
-use crate::allocator::os::os_numa_node_count;
+use crate::allocator::os;
 use crate::allocator::page::{
     LARGE_MAX_OBJ_SIZE, MEDIUM_MAX_OBJ_SIZE, SMALL_MAX_OBJ_SIZE, bin_block_size,
 };
@@ -235,7 +235,7 @@ fn stats_print_bins(bins: &[StatCount], out: &mut LineOut) {
     }
 }
 
-pub(super) fn stats_print(stats: &LocalStats) {
+pub(super) fn print(stats: &LocalStats) {
     let out = &mut LineOut {
         buf: [0; 256],
         used: 0,
@@ -331,7 +331,7 @@ pub(super) fn stats_print(stats: &LocalStats) {
         out.print(format_args!(
             "  {:<10}: {:>5}\n",
             "numa nodes",
-            os_numa_node_count()
+            os::numa_node_count()
         ));
         process_info_print_out(out);
     }

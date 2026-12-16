@@ -5,10 +5,13 @@ use core::ptr;
 
 use super::bins::{bin_from_block_size, direct_bin_from_size};
 use super::model::{Page, PagePtr};
+use super::{ActivePage, FullPage};
 use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_SIZE, SMALL_SIZE_MAX};
 use crate::allocator::init::PAGE_EMPTY;
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::BlockSize;
+use crate::allocator::scalar::DirectBin;
+use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::allocator::thread_heap::ThreadHeapPtr;
 use crate::internal::alloc_debug_assert;
 
@@ -371,8 +374,8 @@ impl QueuedPage<NormalQueue> {
     }
 
     #[inline(always)]
-    pub(crate) fn into_active(self) -> crate::allocator::page::ActivePage {
-        unsafe { crate::allocator::page::ActivePage::new_unchecked(self.page) }
+    pub(crate) fn into_active(self) -> ActivePage {
+        unsafe { ActivePage::new_unchecked(self.page) }
     }
 
     /// # Safety
@@ -380,9 +383,9 @@ impl QueuedPage<NormalQueue> {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn try_queue(
-        page: crate::allocator::page::ActivePage,
+        page: ActivePage,
         queue: NormalPageQueue,
-    ) -> Result<Self, crate::allocator::page::ActivePage> {
+    ) -> Result<Self, ActivePage> {
         let queue_ptr = queue.ptr();
         let page_ptr = page.page();
         let kind_matches = unsafe {
@@ -407,10 +410,7 @@ impl QueuedPage<NormalQueue> {
     /// `page` must be known to be currently linked in `queue`, not marked full,
     /// and have a block size compatible with `queue`.
     #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(
-        page: crate::allocator::page::ActivePage,
-        queue: NormalPageQueue,
-    ) -> Self {
+    pub(crate) unsafe fn new_unchecked(page: ActivePage, queue: NormalPageQueue) -> Self {
         Self {
             page: page.page(),
             queue: queue.ptr(),
@@ -423,11 +423,11 @@ impl QueuedPage<NormalQueue> {
     /// `self` must remain linked in its live normal queue and `to` must be the
     /// owning heap's live full queue. The caller must exclusively own the move,
     /// adjacent links, queue metadata, and in-full flag transition.
-    pub(crate) unsafe fn into_full(self, to: FullPageQueue) -> crate::allocator::page::FullPage {
+    pub(crate) unsafe fn into_full(self, to: FullPageQueue) -> FullPage {
         unsafe {
             to.ptr().enqueue_from(self.queue, self.page);
             self.page.set_in_full(true);
-            crate::allocator::page::FullPage::new_unchecked(self.page)
+            FullPage::new_unchecked(self.page)
         }
     }
 }
@@ -442,10 +442,7 @@ impl QueuedPage<FullQueue> {
     /// teardown while the returned capability is used. Protocol atomic remote-free publication is
     /// permitted.
     #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(
-        page: crate::allocator::page::FullPage,
-        queue: FullPageQueue,
-    ) -> Self {
+    pub(crate) unsafe fn new_unchecked(page: FullPage, queue: FullPageQueue) -> Self {
         Self {
             page: page.page(),
             queue: queue.ptr(),
@@ -458,9 +455,9 @@ impl QueuedPage<FullQueue> {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn try_queue_full(
-        page: crate::allocator::page::FullPage,
+        page: FullPage,
         queue: FullPageQueue,
-    ) -> Result<Self, crate::allocator::page::FullPage> {
+    ) -> Result<Self, FullPage> {
         if unsafe { queue.ptr().contains(page.page()) && page.page().is_in_full() } {
             Ok(Self {
                 page: page.page(),
@@ -477,11 +474,11 @@ impl QueuedPage<FullQueue> {
     /// `self` must remain linked in its live full queue and `to` must be the
     /// owning heap's compatible live normal queue. The caller must exclusively
     /// own the move, adjacent links, queue metadata, and in-full flag transition.
-    pub(crate) unsafe fn unfull(self, to: NormalPageQueue) -> crate::allocator::page::ActivePage {
+    pub(crate) unsafe fn unfull(self, to: NormalPageQueue) -> ActivePage {
         unsafe {
             to.ptr().enqueue_from(self.queue, self.page);
             self.page.set_in_full(false);
-            crate::allocator::page::ActivePage::new_unchecked(self.page)
+            ActivePage::new_unchecked(self.page)
         }
     }
 }
@@ -686,7 +683,7 @@ impl PagePtr {
     }
 }
 
-impl crate::allocator::thread_heap::ThreadHeapLocal {
+impl ThreadHeapLocal {
     /// Link one detached page at the front or back of an owning heap queue.
     ///
     /// # Safety
@@ -749,17 +746,15 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
     #[inline]
     pub(super) unsafe fn push_page_back(
         self,
-        queue: crate::allocator::page::NormalPageQueue,
-        page: crate::allocator::page::ActivePage,
-    ) -> crate::allocator::page::QueuedPage<crate::allocator::page::NormalQueue> {
+        queue: NormalPageQueue,
+        page: ActivePage,
+    ) -> QueuedPage<NormalQueue> {
         // SAFETY: the typed inputs and caller contract establish the unique detached active page and
         // its exact owning normal queue. The insertion completes before that capability is consumed
         // into the resulting queued-page witness.
         unsafe {
             self.push_page_internal(queue.ptr(), page.page(), true);
-            crate::allocator::page::QueuedPage::<crate::allocator::page::NormalQueue>::new_unchecked(
-                page, queue,
-            )
+            QueuedPage::<NormalQueue>::new_unchecked(page, queue)
         }
     }
 
@@ -775,19 +770,13 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
     /// reenter mutation of the participating page, queue, or heap.
     #[cfg(test)]
     #[inline]
-    unsafe fn push_page(
-        self,
-        queue: crate::allocator::page::NormalPageQueue,
-        page: crate::allocator::page::ActivePage,
-    ) -> crate::allocator::page::QueuedPage<crate::allocator::page::NormalQueue> {
+    unsafe fn push_page(self, queue: NormalPageQueue, page: ActivePage) -> QueuedPage<NormalQueue> {
         // SAFETY: the typed inputs and caller contract establish the unique detached active page and
         // its exact owning normal queue. The insertion completes before that capability is consumed
         // into the resulting queued-page witness.
         unsafe {
             self.push_page_front(queue.ptr(), page.page());
-            crate::allocator::page::QueuedPage::<crate::allocator::page::NormalQueue>::new_unchecked(
-                page, queue,
-            )
+            QueuedPage::<NormalQueue>::new_unchecked(page, queue)
         }
     }
 
@@ -803,7 +792,7 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
     /// and exclusively writable where updated. Concurrent local queue relinking, cache mutation, and
     /// heap teardown are excluded; protocol atomic remote-free publication is permitted.
     #[inline]
-    unsafe fn sync_direct_cache_typed(self, queue: crate::allocator::page::NormalPageQueue) {
+    unsafe fn sync_direct_cache_typed(self, queue: NormalPageQueue) {
         // SAFETY: the contract keeps this live normal queue's initialized block-size metadata readable
         // while excluding concurrent local queue mutation and heap teardown.
         let Some(block_size) = (unsafe { queue.ptr().block_size() }) else {
@@ -821,7 +810,7 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
         let page = first.unwrap_or_else(|| {
             // SAFETY: `PAGE_EMPTY` has static storage, a stable nonnull address, and the initialized
             // empty-page sentinel representation required by every direct-cache slot.
-            unsafe { crate::allocator::page::PagePtr::new_unchecked(PAGE_EMPTY.as_ptr()) }
+            unsafe { PagePtr::new_unchecked(PAGE_EMPTY.as_ptr()) }
         });
 
         let direct_idx = direct_bin_from_size(size);
@@ -839,8 +828,7 @@ impl crate::allocator::thread_heap::ThreadHeapLocal {
 
         alloc_debug_assert!(start <= idx);
         // SAFETY: `start <= idx`, and `direct_idx` witnesses `idx` is in the direct-cache domain.
-        let direct_start =
-            unsafe { crate::allocator::scalar::DirectBin::new_unchecked(start as u16) };
+        let direct_start = unsafe { DirectBin::new_unchecked(start as u16) };
         // SAFETY: the caller exclusively owns the live initialized direct cache; `direct_start` through
         // `direct_idx` is the bounded inclusive range for which the queue head or static sentinel is
         // suitable. This publication remains the final operation.
@@ -879,8 +867,8 @@ impl ThreadHeapPtr {
     unsafe fn sync_direct_cache(self, queue: PageQueuePtr) {
         unsafe {
             alloc_debug_assert!(self.contains_queue(queue));
-            if let Some(queue) = crate::allocator::page::NormalPageQueue::new(queue) {
-                let theap = crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(self);
+            if let Some(queue) = NormalPageQueue::new(queue) {
+                let theap = ThreadHeapLocal::new_unchecked(self);
                 theap.sync_direct_cache_typed(queue);
             }
         }
@@ -906,10 +894,7 @@ impl QueuedPage<NormalQueue> {
     /// and the direct cache is updated; queue and heap page counts and the page's full flag are
     /// unchanged.
     #[inline]
-    pub(super) unsafe fn move_to_front(
-        self,
-        theap: crate::allocator::thread_heap::ThreadHeapLocal,
-    ) -> Self {
+    pub(super) unsafe fn move_to_front(self, theap: ThreadHeapLocal) -> Self {
         let page_ptr = self.page();
         let queue = self.normal_queue();
         let queue_ptr = queue.ptr();

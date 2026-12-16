@@ -722,7 +722,7 @@ impl Stats {
             if v <= 0 { 0 } else { v as u64 }
         }
 
-        let raw = stats::stats_summary();
+        let raw = stats::summary();
         Self {
             reserved_bytes: clamp_u64(raw.reserved_current),
             peak_reserved_bytes: clamp_u64(raw.reserved_peak),

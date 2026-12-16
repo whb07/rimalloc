@@ -27,14 +27,13 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
     }
     unsafe {
         crate::allocator::init::process_init();
-        let page = os_page_size_typed().get();
+        let page = page_size_typed().get();
         let size = page;
         let alignment = page.checked_mul(256).unwrap();
         assert!(alignment.is_power_of_two());
 
         let alloc_and_check = || {
-            let alloc =
-                os_alloc_aligned(size, alignment, true, false).expect("aligned OS allocation");
+            let alloc = alloc_aligned(size, alignment, true, false).expect("aligned OS allocation");
             let p = alloc.as_ptr();
             let memid = alloc.memid;
             let os = memid.as_os().expect("expected OS memid");
@@ -45,13 +44,13 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
         };
 
         let free_os = |(p, memid): (*mut u8, MemId)| {
-            os_free(p, size, memid);
+            free(p, size, memid);
         };
 
         // Warm process-global OS configuration before measuring.
         free_os(alloc_and_check());
 
-        let baseline = crate::allocator::stats::stats_summary();
+        let baseline = crate::allocator::stats::summary();
 
         // Repeating 16 rounds would leak 16 * 256 * page_size if over-aligned
         // prefix/suffix trimming forgot to deduct trimmed bytes from stats.
@@ -60,7 +59,7 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
             free_os(p);
         }
 
-        let after = crate::allocator::stats::stats_summary();
+        let after = crate::allocator::stats::summary();
         assert_eq!(
             after.reserved_current, baseline.reserved_current,
             "reserved bytes drifted across aligned OS trim rounds",
@@ -77,14 +76,14 @@ fn committed_aligned_os_trim_balances_reserved_and_committed_stats() {
 fn unix_prim_decommit_and_recommit_round_trip() {
     unsafe {
         crate::allocator::init::process_init();
-        let page_size = os_page_size_typed().get();
+        let page_size = page_size_typed().get();
         let size = page_size * 4;
         let req = OsAllocRequest {
             size: NonZeroUsize::new(size).unwrap(),
             try_alignment: NonZeroUsize::new(page_size).unwrap(),
             commit: CommitMode::Commit,
             hint: None,
-            overcommit: os_has_overcommit(),
+            overcommit: has_overcommit(),
             large_pages: LargePageRequest::default(),
             os_tag: 254,
         };
@@ -117,7 +116,7 @@ fn aligned_ptr(storage: &mut [u8], alignment: usize) -> *mut u8 {
 fn os_commit_no_effective_range_reports_success_without_zeroing() {
     // SAFETY: null and empty input is the documented no-op case; default OS
     // configuration and subprocess statistics remain live for the call.
-    let result = unsafe { os_commit(ptr::null_mut(), 0) };
+    let result = unsafe { commit(ptr::null_mut(), 0) };
     assert_eq!(result.ok(), Some(InitiallyZero(false)));
 }
 
@@ -125,7 +124,7 @@ fn os_commit_no_effective_range_reports_success_without_zeroing() {
 fn aligned_allocation_rejects_zero_without_inert_memid() {
     // SAFETY: zero size returns before consulting OS configuration or
     // attempting any primitive allocation.
-    let result = unsafe { os_alloc_aligned(0, 1, true, false) };
+    let result = unsafe { alloc_aligned(0, 1, true, false) };
     assert!(result.is_none());
 }
 
@@ -133,7 +132,7 @@ fn aligned_allocation_rejects_zero_without_inert_memid() {
 fn plain_allocators_return_none_for_zero_size() {
     // SAFETY: zero size rejects before consulting OS configuration or
     // invoking a primitive allocation.
-    assert!(unsafe { os_zalloc(0) }.is_none());
+    assert!(unsafe { zalloc(0) }.is_none());
 }
 
 fn assert_range(range: OsPageRange, start: usize, size: usize) {
@@ -506,8 +505,8 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
         }
     }
 
-    let page_size = os_page_size_typed().get();
-    let guard_size = os_secure_guard_page_size();
+    let page_size = page_size_typed().get();
+    let guard_size = secure_guard_page_size();
     assert!(guard_size >= page_size);
 
     let mut rng = StdRng::seed_from_u64(0x5EC0_0001);
@@ -515,7 +514,7 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
         let pages = rng.gen_range(2..=6usize);
         let total_size = pages * guard_size;
         // SAFETY: allocates a private OS range owned exclusively by this test.
-        let alloc = unsafe { os_zalloc(total_size) }.expect("OS allocation");
+        let alloc = unsafe { zalloc(total_size) }.expect("OS allocation");
         let base = alloc.as_ptr();
         let memid = alloc.memid;
 
@@ -535,21 +534,21 @@ fn prop_secure_guard_page_set_and_reset_fallback() {
             InitiallyZero(memid.initially_zero()),
             Pinned(true),
         );
-        assert!(unsafe { os_set_secure_guard_at(guard_addr, pinned_memid) });
+        assert!(unsafe { set_secure_guard_at(guard_addr, pinned_memid) });
         assert!(is_readable(guard_addr));
 
         // Unpinned OS-backed ranges lose access to exactly the guard page.
-        assert!(unsafe { os_set_secure_guard_at(guard_addr, memid) });
+        assert!(unsafe { set_secure_guard_at(guard_addr, memid) });
         assert!(!is_readable(guard_addr));
         assert!(!is_readable(last_guard_byte));
         assert!(is_readable(byte_before_guard));
 
-        // Recommit restores read/write access before `os_free`.
-        assert!(unsafe { os_commit(guard_addr, guard_size) }.is_ok());
+        // Recommit restores read/write access before `os::free`.
+        assert!(unsafe { commit(guard_addr, guard_size) }.is_ok());
         unsafe {
             guard_addr.write_bytes(0xCD, guard_size);
             assert_eq!(*guard_addr.add(guard_size - 1), 0xCD);
-            os_free(base, total_size, memid);
+            free(base, total_size, memid);
         }
     }
 }

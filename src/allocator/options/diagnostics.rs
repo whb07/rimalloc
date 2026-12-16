@@ -228,7 +228,7 @@ fn error_default(err: DiagnosticError) {
     }
 }
 
-pub(crate) fn options_print() {
+pub(crate) fn print() {
     write_fmt(
         None,
         format_args!("rimalloc v{}\n", env!("CARGO_PKG_VERSION")),

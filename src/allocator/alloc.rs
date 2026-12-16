@@ -3,6 +3,8 @@
 use core::ffi::c_void;
 use core::ptr;
 
+use crate::allocator::block::{BlockTag, Padding, PaddingCanary, PaddingDelta, PaddingPtr};
+use crate::allocator::config::DEBUG_PADDING_BYTE;
 use crate::allocator::config::{
     DEBUG_UNINIT_BYTE, LARGE_MAX_OBJ_SIZE, MAX_ALIGN_SIZE, PADDING_CHECK, PADDING_ENABLED,
     PADDING_SIZE, SMALL_SIZE_MAX, STATS_ENABLED,
@@ -10,13 +12,20 @@ use crate::allocator::config::{
 use crate::allocator::heap::HeapPtr;
 use crate::allocator::init::{THEAP_EMPTY, current_thread_id, default_theap};
 use crate::allocator::layout::AllocatedBlock;
+use crate::allocator::layout::{LayoutRequest, Zeroed};
 use crate::allocator::options::error_message;
+#[cfg(debug_assertions)]
+use crate::allocator::page::DEFAULT_OS_PAGE_SIZE;
+use crate::allocator::page::{AvailablePage, PagePtr, malloc_generic};
 use crate::allocator::page::{bin_from_usable, resolve_theap_or_default};
-use crate::allocator::page_map::lookup_page;
+#[cfg(debug_assertions)]
+use crate::allocator::page_map;
+#[cfg(debug_assertions)]
 use crate::allocator::ptr::ptr_is_aligned;
 use crate::allocator::scalar::DiagnosticError;
+use crate::allocator::scalar::{Alignment, EffectiveSize, PaddedSize, RequestedSize};
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
-use crate::allocator::tracking::{track_malloc, track_mem_defined, track_mem_undefined};
+use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, TRACK_ENABLED, alloc_debug_assert};
 
 pub(crate) mod aligned;
@@ -73,9 +82,7 @@ pub(crate) trait AllocResult: Sized {
     #[inline(always)]
     unsafe fn alloc_aligned(size: usize, alignment: usize, zero: bool) -> Self {
         // SAFETY: forwarded from the caller.
-        Self::from_block(unsafe {
-            crate::allocator::alloc::aligned::alloc_aligned_with_usable(size, alignment, zero)
-        })
+        Self::from_block(unsafe { aligned::alloc_aligned_with_usable(size, alignment, zero) })
     }
 }
 
@@ -93,7 +100,7 @@ impl AllocResult for Option<AllocatedBlock> {
     #[inline(always)]
     unsafe fn malloc_generic(theap: ThreadHeapPtr, padded: usize, zero: bool) -> Self {
         // SAFETY: forwarded from the caller.
-        unsafe { crate::allocator::page::malloc_generic(Some(theap), padded, zero) }
+        unsafe { malloc_generic(Some(theap), padded, zero) }
     }
 
     #[inline(always)]
@@ -129,7 +136,7 @@ impl AllocResult for *mut c_void {
     #[inline(always)]
     unsafe fn alloc_aligned(size: usize, alignment: usize, zero: bool) -> Self {
         // SAFETY: forwarded from the caller.
-        unsafe { crate::allocator::alloc::aligned::alloc_aligned_raw(size, alignment, zero) }
+        unsafe { aligned::alloc_aligned_raw(size, alignment, zero) }
     }
 }
 
@@ -146,60 +153,69 @@ impl ThreadHeapLocal {
     #[inline]
     pub(crate) unsafe fn alloc_from_page(
         self,
-        available: crate::allocator::page::AvailablePage,
-        padded: crate::allocator::scalar::PaddedSize,
-        zeroed: crate::allocator::layout::Zeroed,
+        available: AvailablePage,
+        padded: PaddedSize,
+        zeroed: Zeroed,
     ) -> AllocatedBlock {
         let theap_ptr = self.ptr();
         let page_ptr = available.page();
         let size = padded.get();
-        // SAFETY: `available` witnesses initialized live page metadata, including
-        // its block-size field, for the duration of this allocation.
-        let block_size = unsafe { page_ptr.block_size_raw() };
-        if block_size != 0 {
-            alloc_debug_assert!(
-                // SAFETY: the caller keeps the available page metadata live and
-                // readable for this assertion-only block-size check.
-                unsafe { page_ptr.block_size().get() } >= size
-            );
-            alloc_debug_assert!(ptr_is_aligned(
-                // SAFETY: the caller keeps the page metadata and backing live for
-                // this assertion-only slice-start projection.
-                unsafe { page_ptr.slice_start() },
-                crate::allocator::page::DEFAULT_OS_PAGE_SIZE
-            ));
-            alloc_debug_assert!(
-                // SAFETY: the caller keeps the page metadata and backing live for
-                // these assertion-only start and page-map projections.
-                unsafe { lookup_page(page_ptr.start().as_ptr()) == Some(page_ptr) }
-            );
-        }
+        #[cfg(debug_assertions)]
+        let block_size = {
+            // SAFETY: `available` witnesses initialized live page metadata, including
+            // its block-size field, for the duration of this allocation.
+            let block_size = unsafe { page_ptr.block_size_raw() };
+            if block_size != 0 {
+                alloc_debug_assert!(
+                    // SAFETY: the caller keeps the available page metadata live and
+                    // readable for this assertion-only block-size check.
+                    unsafe { page_ptr.block_size().get() } >= size
+                );
+                alloc_debug_assert!(ptr_is_aligned(
+                    // SAFETY: the caller keeps the page metadata and backing live for
+                    // this assertion-only slice-start projection.
+                    unsafe { page_ptr.slice_start() },
+                    DEFAULT_OS_PAGE_SIZE
+                ));
+                alloc_debug_assert!(
+                    // SAFETY: the caller keeps the page metadata and backing live for
+                    // these assertion-only start and page-map projections.
+                    unsafe { page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr) }
+                );
+            }
 
-        // SAFETY: `available` witnesses a nonempty initialized free list whose
-        // head remains readable until the single pop below.
-        let block = unsafe { page_ptr.free().as_raw() };
-        alloc_debug_assert!(
-            !block.is_null()
-                &&
-                // SAFETY: the nonnull free-list head belongs to this live page;
-                // this assertion-only lookup verifies the caller-provided witness.
-                unsafe { lookup_page(block) == Some(page_ptr) }
-        );
+            // SAFETY: `available` witnesses a nonempty initialized free list whose
+            // head remains readable until the single pop below.
+            let block = unsafe { page_ptr.free().as_raw() };
+            alloc_debug_assert!(
+                !block.is_null()
+                    &&
+                    // SAFETY: the nonnull free-list head belongs to this live page;
+                    // this assertion-only lookup verifies the caller-provided witness.
+                    unsafe { page_map::lookup(block) == Some(page_ptr) }
+            );
+            block_size
+        };
 
         let (allocated, _) = available.pop_free_block();
         let block_ptr = allocated.into_ptr();
         let block = block_ptr.as_ptr();
-        // SAFETY: the pop retained exclusive local-page mutation rights, so the
-        // updated free-list head is initialized and readable here.
-        let free = unsafe { page_ptr.free().as_raw() };
-        alloc_debug_assert!(
-            free.is_null()
-                ||
-                // SAFETY: any remaining free-list head belongs to the same live
-                // page; this assertion-only lookup verifies that invariant.
-                unsafe { lookup_page(free) == Some(page_ptr) }
-        );
-        alloc_debug_assert!(block_size < MAX_ALIGN_SIZE || ptr_is_aligned(block, MAX_ALIGN_SIZE));
+        #[cfg(debug_assertions)]
+        {
+            // SAFETY: the pop retained exclusive local-page mutation rights, so the
+            // updated free-list head is initialized and readable here.
+            let free = unsafe { page_ptr.free().as_raw() };
+            alloc_debug_assert!(
+                free.is_null()
+                    ||
+                    // SAFETY: any remaining free-list head belongs to the same live
+                    // page; this assertion-only lookup verifies that invariant.
+                    unsafe { page_map::lookup(free) == Some(page_ptr) }
+            );
+            alloc_debug_assert!(
+                block_size < MAX_ALIGN_SIZE || ptr_is_aligned(block, MAX_ALIGN_SIZE)
+            );
+        }
 
         // SAFETY: the page remains live with initialized block-size metadata.
         let usable_size = unsafe { page_ptr.usable_block_size() };
@@ -209,7 +225,7 @@ impl ThreadHeapLocal {
         // SAFETY: the popped block is exclusively owned and writable for its full
         // usable range within the live page backing; under tracking + padding, keep
         // intra-block slack (`req_size..bsize`) poisoned.
-        unsafe { track_mem_undefined(block, track_size) };
+        unsafe { tracking::mem_undefined(block, track_size) };
 
         if STATS_ENABLED && bsize <= LARGE_MAX_OBJ_SIZE {
             // SAFETY: `self` grants exclusive current-thread access to its
@@ -224,10 +240,10 @@ impl ThreadHeapLocal {
             }
         }
 
-        if zeroed == crate::allocator::layout::Zeroed::No {
+        if zeroed == Zeroed::No {
             // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
             // writable, so its allocation tag may be initialized.
-            unsafe { crate::allocator::block::BlockTag::write_aligned_to(block_ptr) };
+            unsafe { BlockTag::write_aligned_to(block_ptr) };
             // SAFETY: the page remains live with initialized huge-page metadata.
             if unsafe { page_ptr.needs_debug_fill() } {
                 // SAFETY: the popped non-huge block is exclusively writable for
@@ -245,38 +261,33 @@ impl ThreadHeapLocal {
             // zeroing and re-poison it immediately after.
             unsafe {
                 if TRACK_ENABLED && PADDING_ENABLED && bsize > req_size {
-                    track_mem_undefined(block.cast::<u8>().add(req_size), bsize - req_size);
+                    tracking::mem_undefined(block.cast::<u8>().add(req_size), bsize - req_size);
                 }
                 crate::pal::memset_fast(block.cast::<u8>(), 0, bsize);
                 if TRACK_ENABLED && PADDING_ENABLED && bsize > req_size {
-                    crate::allocator::tracking::track_mem_noaccess(
-                        block.cast::<u8>().add(req_size),
-                        bsize - req_size,
-                    );
+                    tracking::mem_noaccess(block.cast::<u8>().add(req_size), bsize - req_size);
                 }
             }
         } else {
             // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
             // writable, so its allocation tag may be initialized.
-            unsafe { crate::allocator::block::BlockTag::write_aligned_to(block_ptr) };
+            unsafe { BlockTag::write_aligned_to(block_ptr) };
             // SAFETY: the zero-state metadata proves the exclusively owned usable
             // block range is initialized.
-            unsafe { track_mem_defined(block, track_size) };
+            unsafe { tracking::mem_defined(block, track_size) };
         }
 
         if PADDING_ENABLED {
             // SAFETY: the popped block is nonnull and aligned, and its usable-size
             // boundary is followed by writable padding metadata.
-            let padding = unsafe {
-                crate::allocator::block::PaddingPtr::from_block_usable(block_ptr, usable_size)
-            };
+            let padding = unsafe { PaddingPtr::from_block_usable(block_ptr, usable_size) };
             let padding_ptr = padding.as_ptr();
             let delta = padding_ptr.addr().wrapping_sub(block.addr()) - req_size;
             alloc_debug_assert!(delta <= bsize && bsize >= (req_size + delta));
             // SAFETY: the padding pointer addresses live writable metadata at the
             // end of the exclusively owned block.
             unsafe {
-                track_mem_defined(padding_ptr, crate::allocator::block::PaddingPtr::SIZE);
+                tracking::mem_defined(padding_ptr, PaddingPtr::SIZE);
             }
             // SAFETY: the page remains live and its initialized key array is stable
             // throughout padding-canary construction.
@@ -284,20 +295,14 @@ impl ThreadHeapLocal {
             // SAFETY: the page/block witnesses refer to the same live allocation,
             // and the derived padding metadata remains exclusively writable.
             unsafe {
-                padding.write(crate::allocator::block::Padding::new(
-                    crate::allocator::block::PaddingCanary::from_page_block_keys(
-                        page_ptr, block_ptr, keys,
-                    ),
-                    crate::allocator::block::PaddingDelta::for_usable(delta, usable_size)
-                        .unwrap_or_else(|| {
-                            alloc_debug_assert!(false);
-                            crate::allocator::block::PaddingDelta::new_unchecked(delta as u32)
-                        }),
+                padding.write(Padding::new(
+                    PaddingCanary::from_page_block_keys(page_ptr, block_ptr, keys),
+                    PaddingDelta::for_usable(delta, usable_size).unwrap_or_else(|| {
+                        alloc_debug_assert!(false);
+                        PaddingDelta::new_unchecked(delta as u32)
+                    }),
                 ));
-                crate::allocator::tracking::track_mem_noaccess(
-                    padding_ptr,
-                    crate::allocator::block::PaddingPtr::SIZE,
-                );
+                tracking::mem_noaccess(padding_ptr, PaddingPtr::SIZE);
             }
             if PADDING_CHECK
                 // SAFETY: the page remains live with initialized huge-page metadata.
@@ -309,9 +314,9 @@ impl ThreadHeapLocal {
                 unsafe {
                     let fill = padding_ptr.cast::<u8>().sub(delta);
                     let fill_len = delta.min(MAX_ALIGN_SIZE);
-                    track_mem_defined(fill, fill_len);
-                    fill.write_bytes(crate::allocator::config::DEBUG_PADDING_BYTE, fill_len);
-                    crate::allocator::tracking::track_mem_noaccess(fill, fill_len);
+                    tracking::mem_defined(fill, fill_len);
+                    fill.write_bytes(DEBUG_PADDING_BYTE, fill_len);
+                    tracking::mem_noaccess(fill, fill_len);
                 }
             }
         }
@@ -339,11 +344,7 @@ impl ThreadHeapLocal {
     /// synchronous invocation, must not incompatibly reenter this heap's local
     /// allocation state, and must not unwind.
     #[inline(always)]
-    unsafe fn alloc_small<R: AllocResult>(
-        self,
-        size: crate::allocator::scalar::RequestedSize,
-        zeroed: crate::allocator::layout::Zeroed,
-    ) -> R {
+    unsafe fn alloc_small<R: AllocResult>(self, size: RequestedSize, zeroed: Zeroed) -> R {
         let mut size = size.get();
         alloc_debug_assert!(size <= SMALL_SIZE_MAX);
         if cfg!(debug_assertions) {
@@ -357,14 +358,14 @@ impl ThreadHeapLocal {
         }
         let requested_size = size;
         if size == 0 {
-            size = crate::allocator::scalar::RequestedSize::MIN_ZERO_SIZE;
+            size = RequestedSize::MIN_ZERO_SIZE;
         }
         let zero = zeroed.as_bool();
         if crate::internal::GUARDED_MODE
             // SAFETY: the caller grants exclusive guarded-sampling mutation on the
             // live current-thread heap; the normalized small size is nonzero.
             && unsafe {
-                self.should_guard(crate::allocator::scalar::EffectiveSize::new_unchecked(size))
+                self.should_guard(EffectiveSize::new_unchecked(size))
             }
         {
             // SAFETY: the caller keeps the heap, backing state, OS configuration,
@@ -382,8 +383,7 @@ impl ThreadHeapLocal {
         // size calculation's representability and nonzero requirements.
         // SAFETY: `size <= SMALL_SIZE_MAX` and `size > 0`, so `size + PADDING_SIZE`
         // is strictly positive and cannot overflow.
-        let padded =
-            unsafe { crate::allocator::scalar::RequestedSize::new(size).padded_unchecked() };
+        let padded = unsafe { RequestedSize::new(size).padded_unchecked() };
         // SAFETY: the caller keeps the live current-thread heap's initialized direct
         // cache locally owned; `padded` derives from the bounded normalized request.
         let available = unsafe { self.available_small_page(padded) };
@@ -404,7 +404,7 @@ impl ThreadHeapLocal {
         // SAFETY: either allocation arm returns null or a live allocation covering
         // the original request; the tracking backend remains valid and cannot
         // incompatibly reenter or unwind.
-        unsafe { track_malloc(block.as_c_void(), requested_size, zero) };
+        unsafe { tracking::malloc(block.as_c_void(), requested_size, zero) };
         block
     }
 
@@ -421,8 +421,8 @@ impl ThreadHeapLocal {
     /// and must not unwind.
     unsafe fn alloc_generic(
         self,
-        layout: crate::allocator::layout::LayoutRequest,
-        huge_alignment: Option<crate::allocator::scalar::Alignment>,
+        layout: LayoutRequest,
+        huge_alignment: Option<Alignment>,
     ) -> Option<AllocatedBlock> {
         let size = layout.requested().get();
         let zero = layout.zeroed().as_bool();
@@ -456,7 +456,7 @@ impl ThreadHeapLocal {
         // requested size; the tracking backend remains valid and cannot
         // incompatibly reenter or unwind.
         if let Some(block) = block {
-            unsafe { track_malloc(block.as_ptr(), size, zero) };
+            unsafe { tracking::malloc(block.as_ptr(), size, zero) };
         }
         block
     }
@@ -475,8 +475,8 @@ impl ThreadHeapLocal {
     /// request.
     pub(super) unsafe fn alloc_request(
         self,
-        layout: crate::allocator::layout::LayoutRequest,
-        huge_alignment: Option<crate::allocator::scalar::Alignment>,
+        layout: LayoutRequest,
+        huge_alignment: Option<Alignment>,
     ) -> Option<AllocatedBlock> {
         let requested = layout.requested();
         let size = requested.get();
@@ -493,7 +493,7 @@ impl ThreadHeapLocal {
     }
 }
 
-impl crate::allocator::page::PagePtr {
+impl PagePtr {
     /// Whether a block of `self` that is handed out without zeroing is filled with
     /// `DEBUG_UNINIT_BYTE`.
     ///
@@ -529,17 +529,10 @@ pub(crate) fn report_calloc_mul_overflow(count: usize, size: usize) {
 }
 
 /// The layout request for `size` bytes, or `None` after reporting a size that cannot be allocated.
-pub(crate) fn malloc_layout_or_report(
-    size: usize,
-    zero: bool,
-) -> Option<crate::allocator::layout::LayoutRequest> {
-    let layout = match crate::allocator::layout::Zeroed::from_bool(zero) {
-        crate::allocator::layout::Zeroed::No => {
-            crate::allocator::layout::LayoutRequest::malloc(size)
-        }
-        crate::allocator::layout::Zeroed::Yes => {
-            crate::allocator::layout::LayoutRequest::zalloc(size)
-        }
+pub(crate) fn malloc_layout_or_report(size: usize, zero: bool) -> Option<LayoutRequest> {
+    let layout = match Zeroed::from_bool(zero) {
+        Zeroed::No => LayoutRequest::malloc(size),
+        Zeroed::Yes => LayoutRequest::zalloc(size),
     };
     match layout {
         Ok(layout) => Some(layout),
@@ -569,10 +562,8 @@ impl ThreadHeapPtr {
             // SAFETY: `self` under this contract is a live current-thread heap or a
             // sentinel, which `ThreadHeapLocal::alloc_small` accepts; the request is bounded.
             return unsafe {
-                ThreadHeapLocal::new_unchecked(self).alloc_small(
-                    crate::allocator::scalar::RequestedSize::new(size),
-                    crate::allocator::layout::Zeroed::from_bool(zero),
-                )
+                ThreadHeapLocal::new_unchecked(self)
+                    .alloc_small(RequestedSize::new(size), Zeroed::from_bool(zero))
             };
         }
         // SAFETY: forwarded from this function's contract.
@@ -597,7 +588,7 @@ impl ThreadHeapPtr {
         self,
         size: usize,
         zero: bool,
-        huge_alignment: Option<crate::allocator::scalar::Alignment>,
+        huge_alignment: Option<Alignment>,
     ) -> Option<AllocatedBlock> {
         let layout = malloc_layout_or_report(size, zero)?;
         // SAFETY: the caller limits `self` to resolver-accepted states, keeps its
@@ -652,10 +643,9 @@ pub(crate) unsafe fn try_alloc_local_fast(
     // Uninitialized/empty/wrong sentinels point every `pages_free_direct` slot
     // at `PAGE_EMPTY` (`free == null`), so `ThreadHeapLocal::available_small_page`
     // returns `None` without any atomic Acquire load.
-    let theap_ptr = unsafe { crate::allocator::init::default_theap() };
+    let theap_ptr = unsafe { default_theap() };
     // SAFETY: `0 < effective <= SMALL_SIZE_MAX`, so adding padding is non-zero and cannot overflow.
-    let padded_lookup =
-        unsafe { crate::allocator::scalar::RequestedSize::new(effective).padded_unchecked() };
+    let padded_lookup = unsafe { RequestedSize::new(effective).padded_unchecked() };
     // SAFETY: `theap_ptr` is either an initialized local thread heap or a static
     // empty sentinel whose `pages_free_direct` entries are only read here.
     let local_theap = unsafe { ThreadHeapLocal::new_unchecked(theap_ptr) };
@@ -667,23 +657,17 @@ pub(crate) unsafe fn try_alloc_local_fast(
     // naturally-aligned classes like `(64, 64)` and padded classes where bin size may
     // exceed a power of two).
     let free = unsafe { available.page().free_raw() };
-    if (free as usize) & (align - 1) != 0 {
+    if free.addr() & (align - 1) != 0 {
         return None;
     }
     // SAFETY: `0 < size <= effective <= SMALL_SIZE_MAX`, so adding padding is non-zero and cannot overflow.
-    let padded_req =
-        unsafe { crate::allocator::scalar::RequestedSize::new(size).padded_unchecked() };
+    let padded_req = unsafe { RequestedSize::new(size).padded_unchecked() };
     // SAFETY: `available` witnesses a non-empty local free list with block size
     // `>= padded_lookup >= padded_req`, and the head block satisfies `align`.
-    let block = unsafe {
-        local_theap.alloc_from_page(
-            available,
-            padded_req,
-            crate::allocator::layout::Zeroed::from_bool(zero),
-        )
-    };
+    let block =
+        unsafe { local_theap.alloc_from_page(available, padded_req, Zeroed::from_bool(zero)) };
     // SAFETY: `block` is the live allocation just popped from the local free list.
-    unsafe { track_malloc(block.as_c_void(), size, zero) };
+    unsafe { tracking::malloc(block.as_c_void(), size, zero) };
     Some(block.ptr)
 }
 
@@ -712,10 +696,7 @@ pub(crate) unsafe fn theap_alloc(
 }
 
 #[cfg(any(test, rimalloc_export_msvc_aliases))]
-pub(crate) fn calloc_layout_or_report(
-    count: usize,
-    size: usize,
-) -> Option<crate::allocator::layout::LayoutRequest> {
+pub(crate) fn calloc_layout_or_report(count: usize, size: usize) -> Option<LayoutRequest> {
     let total = if count == 1 {
         size
     } else if let Some(total) = count.checked_mul(size) {

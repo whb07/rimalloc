@@ -5,9 +5,7 @@ use core::sync::atomic::{AtomicI64, Ordering};
 
 #[cfg(rimalloc_os_process)]
 use crate::allocator::heap::HeapPtr;
-#[cfg(rimalloc_os_process)]
-use crate::allocator::init::subproc_stats;
-use crate::allocator::init::visit_heaps;
+use crate::allocator::init::{subproc_stats, thread_is_initialized, visit_heaps};
 #[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
 use crate::internal::alloc_debug_assert;
 #[cfg(rimalloc_os_process)]
@@ -64,7 +62,7 @@ pub(crate) use counters::{AtomicStatCounter, AtomicStats, LocalStats};
 #[cfg(rimalloc_os_process)]
 pub(crate) use counters::{StatCount, StatCounter};
 #[cfg(rimalloc_os_process)]
-use render::stats_print;
+use render::print;
 
 #[cfg(rimalloc_os_process)]
 impl HeapPtr {
@@ -86,9 +84,9 @@ impl HeapPtr {
 /// Captures a complete process-wide statistics snapshot across the main
 /// subprocess and all live heaps (merging the calling thread's local counters).
 #[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
-pub(crate) fn subproc_stats_snapshot() -> LocalStats {
-    let mut stats = crate::allocator::init::subproc_stats().snapshot();
-    let thread_initialized = unsafe { crate::allocator::init::thread_is_initialized() };
+pub(crate) fn subproc_snapshot() -> LocalStats {
+    let mut stats = subproc_stats().snapshot();
+    let thread_initialized = unsafe { thread_is_initialized() };
     unsafe {
         visit_heaps(|heap| {
             let heap_stats = &*heap.stats();
@@ -187,11 +185,11 @@ impl StatsSummary {
 
 /// Captures a lightweight scalar summary of the current subprocess's allocator
 /// statistics without initializing a thread heap or scanning bin histograms.
-pub(crate) fn stats_summary() -> StatsSummary {
-    let mut summary = StatsSummary::from_atomic(crate::allocator::init::subproc_stats());
+pub(crate) fn summary() -> StatsSummary {
+    let mut summary = StatsSummary::from_atomic(subproc_stats());
     // Whether the calling thread has unflushed statistics of its own to add.
     // This never initializes the thread.
-    let thread_initialized = unsafe { crate::allocator::init::thread_is_initialized() };
+    let thread_initialized = unsafe { thread_is_initialized() };
     unsafe {
         visit_heaps(|heap| {
             // SAFETY: the walk keeps `heap` live; its counters are read atomically.
@@ -217,9 +215,9 @@ pub(crate) fn stats_summary() -> StatsSummary {
 
 /// Prints the statistics of the process to the diagnostic output.
 #[cfg(rimalloc_os_process)]
-pub(crate) fn print_subproc_stats() {
-    let stats = subproc_stats_snapshot();
-    stats_print(&stats);
+pub(crate) fn print_subproc() {
+    let stats = subproc_snapshot();
+    print(&stats);
 }
 
 #[cfg(rimalloc_os_process)]
@@ -242,7 +240,7 @@ fn clock_start() -> i64 {
 }
 
 #[cfg(rimalloc_os_process)]
-pub(crate) fn stats_init() {
+pub(crate) fn init() {
     if PROCESS_START.load(Ordering::Relaxed) == CLOCK_UNINIT {
         let start = clock_start();
         let _ = PROCESS_START.compare_exchange(

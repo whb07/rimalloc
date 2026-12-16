@@ -10,10 +10,7 @@ use crate::allocator::arena::{ARENA_SLICE_ALIGN, ARENA_SLICE_SIZE, META_PAGE_SIZ
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::{BlockIndex, MemId};
 use crate::allocator::options::OptionId;
-use crate::allocator::os::{
-    OsAllocation, os_secure_guard_page_size, os_set_secure_guard_at, os_set_secure_guard_before,
-    os_zalloc,
-};
+use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::ptr::{ptr_align_down, ptr_is_aligned};
 use crate::internal::bitmap::{BCHUNK_BITS, BCHUNK_SIZE, BFIELD_BITS_SHIFT, BinnedBitmap};
 use crate::internal::{SECURE_MODE, alloc_debug_assert};
@@ -80,7 +77,7 @@ impl MetaPage {
     unsafe fn of_ptr(p: *mut u8) -> *mut Self {
         unsafe {
             ptr_align_down(p, ARENA_SLICE_ALIGN)
-                .add(os_secure_guard_page_size())
+                .add(os::secure_guard_page_size())
                 .cast::<Self>()
         }
     }
@@ -92,7 +89,7 @@ impl MetaPage {
     #[inline]
     unsafe fn block_start(mpage: NonNull<Self>, block_index: BlockIndex) -> NonNull<u8> {
         let block_idx = block_index.0 as usize;
-        let guard_size = os_secure_guard_page_size();
+        let guard_size = os::secure_guard_page_size();
         alloc_debug_assert!(ptr_is_aligned(
             unsafe { mpage.as_ptr().cast::<u8>().sub(guard_size) },
             ARENA_SLICE_ALIGN
@@ -126,12 +123,12 @@ impl MetaPage {
             }
 
             if SECURE_MODE {
-                os_set_secure_guard_at(base, memid);
-                os_set_secure_guard_before(base.add(META_PAGE_SIZE), memid);
+                os::set_secure_guard_at(base, memid);
+                os::set_secure_guard_before(base.add(META_PAGE_SIZE), memid);
             }
 
             let mpage =
-                NonNull::new_unchecked(base.add(os_secure_guard_page_size()).cast::<Self>());
+                NonNull::new_unchecked(base.add(os::secure_guard_page_size()).cast::<Self>());
             BinnedBitmap::init_in_place(
                 ptr::addr_of_mut!((*mpage.as_ptr()).blocks_free),
                 META_BLOCKS_PER_PAGE,
@@ -139,7 +136,7 @@ impl MetaPage {
             let mpage_size =
                 offset_of!(Self, blocks_free) + BinnedBitmap::layout(META_BLOCKS_PER_PAGE).bytes;
             let info_blocks = mpage_size.div_ceil(META_BLOCK_SIZE);
-            let guard_blocks = os_secure_guard_page_size().div_ceil(META_BLOCK_SIZE);
+            let guard_blocks = os::secure_guard_page_size().div_ceil(META_BLOCK_SIZE);
             alloc_debug_assert!(info_blocks + 2 * guard_blocks < META_BLOCKS_PER_PAGE);
             BinnedBitmap::from_raw(ptr::addr_of!((*mpage.as_ptr()).blocks_free)).init_set_range(
                 info_blocks + guard_blocks,
@@ -165,9 +162,9 @@ fn meta_block_count(block_count: usize) -> NonZeroU32 {
 
 /// # Safety
 ///
-/// The returned allocation, when `Some`, must be released with `meta_free`
+/// The returned allocation, when `Some`, must be released with `meta::free`
 /// using its paired `memid`.
-pub(crate) unsafe fn meta_zalloc(size: usize) -> Option<OsAllocation> {
+pub(crate) unsafe fn zalloc(size: usize) -> Option<OsAllocation> {
     unsafe {
         let size = size.checked_next_multiple_of(META_BLOCK_SIZE)?;
         if size == 0 || size > META_MAX_SIZE {
@@ -210,7 +207,7 @@ pub(crate) unsafe fn meta_zalloc(size: usize) -> Option<OsAllocation> {
             if OptionId::DisallowOsAlloc.is_enabled() {
                 return None;
             }
-            return os_zalloc(size);
+            return os::zalloc(size);
         }
     }
 }
@@ -218,8 +215,8 @@ pub(crate) unsafe fn meta_zalloc(size: usize) -> Option<OsAllocation> {
 /// # Safety
 ///
 /// `p` may be null. Otherwise `p`, `size`, and `memid` must describe a live
-/// allocation returned by `meta_zalloc` or its arena fallback.
-pub(crate) unsafe fn meta_free(p: *mut u8, size: usize, memid: MemId) {
+/// allocation returned by `meta::zalloc` or its arena fallback.
+pub(crate) unsafe fn free(p: *mut u8, size: usize, memid: MemId) {
     unsafe {
         if p.is_null() {
             return;

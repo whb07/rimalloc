@@ -1,5 +1,6 @@
 //! Exported C ABI shims for benchmark diagnostics and fixtures.
 
+use crate::allocator::free::free;
 use core::ffi::{c_char, c_void};
 use core::fmt;
 use core::ptr;
@@ -57,7 +58,7 @@ pub unsafe extern "C" fn rimalloc_bench_page_batch_fixture_destroy(fixture: *mut
     }
     unsafe {
         ptr::drop_in_place(fixture);
-        crate::allocator::free::free(fixture.cast());
+        free(fixture.cast());
     }
 }
 

@@ -3,13 +3,15 @@
 use core::cmp;
 
 use crate::allocator::block::BlockPtr;
+use crate::allocator::block::{PaddingCanary, PaddingDelta, PaddingPtr};
 use crate::allocator::config::{
     DEBUG_PADDING_BYTE, MAX_ALIGN_SIZE, PADDING_CHECK, PADDING_ENABLED,
 };
 use crate::allocator::options::error_message;
 use crate::allocator::page::PagePtr;
 use crate::allocator::scalar::DiagnosticError;
-use crate::allocator::tracking::{track_mem_defined, track_mem_noaccess};
+use crate::allocator::scalar::UsableSize;
+use crate::allocator::tracking;
 use crate::internal::alloc_debug_assert;
 
 /// Validated padding metadata decoded from an allocated block's trailer.
@@ -34,19 +36,15 @@ impl PagePtr {
     pub(super) unsafe fn decode_padding(self, block: BlockPtr) -> Result<DecodedPadding, usize> {
         let (block_size, delta, canary_ok) = unsafe {
             let usable_size = self.usable_block_size();
-            let padding =
-                crate::allocator::block::PaddingPtr::from_block_usable(block, usable_size);
+            let padding = PaddingPtr::from_block_usable(block, usable_size);
             let padding_ptr = padding.as_ptr();
-            track_mem_defined(padding_ptr, crate::allocator::block::PaddingPtr::SIZE);
+            tracking::mem_defined(padding_ptr, PaddingPtr::SIZE);
             let metadata = padding.read();
             let delta = metadata.delta().get() as usize;
             let canary = metadata.canary().get();
             let keys = self.keys();
-            let canary_ok =
-                crate::allocator::block::PaddingCanary::from_page_block_keys(self, block, keys)
-                    .get()
-                    == canary;
-            track_mem_noaccess(padding_ptr, crate::allocator::block::PaddingPtr::SIZE);
+            let canary_ok = PaddingCanary::from_page_block_keys(self, block, keys).get() == canary;
+            tracking::mem_noaccess(padding_ptr, PaddingPtr::SIZE);
             (usable_size.get(), delta, canary_ok)
         };
         if canary_ok && delta <= block_size {
@@ -90,23 +88,16 @@ impl PagePtr {
         let new_delta = bsize - min_size;
         alloc_debug_assert!(new_delta < bsize);
         unsafe {
-            let padding = crate::allocator::block::PaddingPtr::from_block_usable(
-                block,
-                crate::allocator::scalar::UsableSize::new(bsize),
-            );
+            let padding = PaddingPtr::from_block_usable(block, UsableSize::new(bsize));
             let padding_ptr = padding.as_ptr();
-            track_mem_defined(padding_ptr, crate::allocator::block::PaddingPtr::SIZE);
+            tracking::mem_defined(padding_ptr, PaddingPtr::SIZE);
             padding.write_delta(
-                crate::allocator::block::PaddingDelta::for_usable(
-                    new_delta,
-                    crate::allocator::scalar::UsableSize::new(bsize),
-                )
-                .unwrap_or_else(|| {
+                PaddingDelta::for_usable(new_delta, UsableSize::new(bsize)).unwrap_or_else(|| {
                     alloc_debug_assert!(false);
-                    crate::allocator::block::PaddingDelta::new_unchecked(new_delta as u32)
+                    PaddingDelta::new_unchecked(new_delta as u32)
                 }),
             );
-            track_mem_noaccess(padding_ptr, crate::allocator::block::PaddingPtr::SIZE);
+            tracking::mem_noaccess(padding_ptr, PaddingPtr::SIZE);
         }
     }
 
@@ -133,12 +124,12 @@ impl PagePtr {
             if !self.is_huge() {
                 let fill = block.as_ptr().cast::<u8>().add(size);
                 let maxpad = cmp::min(delta, MAX_ALIGN_SIZE);
-                track_mem_defined(fill, maxpad);
+                tracking::mem_defined(fill, maxpad);
                 let wrong = core::slice::from_raw_parts(fill, maxpad)
                     .iter()
                     .position(|&b| b != DEBUG_PADDING_BYTE)
                     .map(|i| size + i);
-                track_mem_noaccess(fill, maxpad);
+                tracking::mem_noaccess(fill, maxpad);
                 if let Some(wrong_offset) = wrong {
                     return Err(PaddingFailure {
                         block_size: size,

@@ -12,40 +12,36 @@ use core::sync::atomic::Ordering;
 use super::{
     ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_SLICE_ALIGN, size_of_slices, slices_for_size,
 };
+use crate::allocator::arena::SliceRange;
 use crate::allocator::arena::{Arena, ArenaPages, ArenaPtr};
 use crate::allocator::config::MAX_ARENAS;
 use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::heap_main;
+use crate::allocator::memid::{MemId, ReservedBytes};
 use crate::allocator::options::OptionId;
-use crate::allocator::os::os_commit;
+use crate::allocator::options::warning_message;
+use crate::allocator::os;
 use crate::allocator::page::Page;
 use crate::allocator::ptr::OsMemPtr;
 use crate::allocator::scalar::ArenaIndex;
+use crate::allocator::scalar::{NumaNode, OsPageSize, SliceCount};
 use crate::internal::bitmap::{
     BCHUNK_BITS, BCHUNK_SIZE, BITMAP_MAX_BIT_COUNT, BinnedBitmap, Bitmap,
 };
 use crate::internal::{align_up, alloc_debug_assert};
 
-pub(super) fn arena_pages_size(
-    slice_count: crate::allocator::scalar::SliceCount,
-) -> (
-    crate::allocator::memid::ReservedBytes,
-    crate::allocator::memid::ReservedBytes,
-) {
+pub(super) fn arena_pages_size(slice_count: SliceCount) -> (ReservedBytes, ReservedBytes) {
     let slice_count = slice_count.get() as usize;
     let base_size = align_up(size_of::<ArenaPages>(), BCHUNK_SIZE);
     let bitmaps_count = 1 + ARENA_BIN_COUNT;
     let bitmaps_size = bitmaps_count * Bitmap::layout(slice_count).bytes;
     let size = base_size + bitmaps_size;
-    (
-        crate::allocator::memid::ReservedBytes::new(size),
-        crate::allocator::memid::ReservedBytes::new(base_size),
-    )
+    (ReservedBytes::new(size), ReservedBytes::new(base_size))
 }
 
 pub(super) fn arena_info_slices_needed(
-    slice_count: crate::allocator::scalar::SliceCount,
-    os_page_size: crate::allocator::scalar::OsPageSize,
+    slice_count: SliceCount,
+    os_page_size: OsPageSize,
     secure_guard_size: usize,
 ) -> (usize, usize) {
     let slice_count = slice_count.get() as usize;
@@ -67,11 +63,11 @@ pub(super) fn arena_info_slices_needed(
 /// # Safety
 /// The OS memory configuration must be initialized.
 pub(crate) fn arena_max_slice_count() -> usize {
-    let os_page_size = crate::allocator::os::os_page_size_typed();
-    let secure_guard_size = crate::allocator::os::os_secure_guard_page_size();
+    let os_page_size = os::page_size_typed();
+    let secure_guard_size = os::secure_guard_page_size();
     let mut slice_count = BITMAP_MAX_BIT_COUNT;
     while slice_count > BCHUNK_BITS {
-        let Some(typed) = crate::allocator::scalar::SliceCount::from_usize(slice_count) else {
+        let Some(typed) = SliceCount::from_usize(slice_count) else {
             alloc_debug_assert!(false);
             break;
         };
@@ -117,10 +113,7 @@ impl MetadataCursor {
     /// # Safety
     /// The remaining region must be zeroed and aligned for [`Bitmap`].
     #[inline]
-    unsafe fn alloc_bitmap(
-        &mut self,
-        slice_count: crate::allocator::scalar::SliceCount,
-    ) -> *mut Bitmap {
+    unsafe fn alloc_bitmap(&mut self, slice_count: SliceCount) -> *mut Bitmap {
         let count = slice_count.get() as usize;
         let bytes = Bitmap::layout(count).bytes;
         let bitmap = self.advance(bytes).cast::<Bitmap>();
@@ -133,10 +126,7 @@ impl MetadataCursor {
     /// # Safety
     /// The remaining region must be zeroed and aligned for [`BinnedBitmap`].
     #[inline]
-    unsafe fn alloc_bbitmap(
-        &mut self,
-        slice_count: crate::allocator::scalar::SliceCount,
-    ) -> *mut BinnedBitmap {
+    unsafe fn alloc_bbitmap(&mut self, slice_count: SliceCount) -> *mut BinnedBitmap {
         let count = slice_count.get() as usize;
         let bytes = BinnedBitmap::layout(count).bytes;
         let bbitmap = self.advance(bytes).cast::<BinnedBitmap>();
@@ -163,9 +153,9 @@ impl ArenaPtr {
     /// must be initialized; the caller owns publication or cleanup of the result.
     pub(super) unsafe fn alloc_pages_table(
         self,
-        range: crate::allocator::arena::SliceRange,
-        alloc_size: crate::allocator::memid::ReservedBytes,
-        bitmap_base: crate::allocator::memid::ReservedBytes,
+        range: SliceRange,
+        alloc_size: ReservedBytes,
+        bitmap_base: ReservedBytes,
     ) -> Option<NonNull<ArenaPages>> {
         alloc_debug_assert!(range.start_usize() == 0);
         alloc_debug_assert!(
@@ -227,7 +217,7 @@ impl SubprocPtr {
                 // live prefix provides matching base, size, MemId, and subproc
                 // for final committed backing release.
                 unsafe {
-                    crate::allocator::os::os_free_with_commit(
+                    os::free_with_commit(
                         arena_ptr.start().as_ptr(),
                         arena_ptr.size().get(),
                         true,
@@ -342,9 +332,9 @@ impl SubprocPtr {
     pub(super) unsafe fn init_arena(
         self,
         start: OsMemPtr,
-        slice_count: crate::allocator::scalar::SliceCount,
-        numa_node: crate::allocator::scalar::NumaNode,
-        memid: crate::allocator::memid::MemId,
+        slice_count: SliceCount,
+        numa_node: NumaNode,
+        memid: MemId,
     ) -> Option<ArenaPtr> {
         let subproc_raw = self.as_ptr();
         let start = start.as_ptr();
@@ -353,7 +343,7 @@ impl SubprocPtr {
         alloc_debug_assert!(size_of_slices(slice_count_usize) >= crate::pal::arena_min_size());
 
         if slice_count_usize > BITMAP_MAX_BIT_COUNT {
-            crate::allocator::options::warning_message(format_args!(
+            warning_message(format_args!(
                 "cannot use OS memory since it is too large (size {} MiB, maximum is {} MiB)",
                 size_of_slices(slice_count_usize) / (1024 * 1024),
                 size_of_slices(BITMAP_MAX_BIT_COUNT) / (1024 * 1024)
@@ -361,19 +351,19 @@ impl SubprocPtr {
             return None;
         }
 
-        let os_page_size = crate::allocator::os::os_page_size_typed();
-        let secure_guard_size = crate::allocator::os::os_secure_guard_page_size();
+        let os_page_size = os::page_size_typed();
+        let secure_guard_size = os::secure_guard_page_size();
         let (info_slices, bitmap_base) =
             arena_info_slices_needed(slice_count, os_page_size, secure_guard_size);
         if slice_count_usize < info_slices + 1 {
-            crate::allocator::options::warning_message(format_args!(
+            warning_message(format_args!(
                 "cannot use OS memory since it is not large enough (size {} KiB, minimum required is {} KiB)",
                 size_of_slices(slice_count_usize) / 1024,
                 size_of_slices(info_slices + 1) / 1024
             ));
             return None;
         } else if info_slices >= ARENA_BCHUNK_BITS {
-            crate::allocator::options::warning_message(format_args!(
+            warning_message(format_args!(
                 "cannot use OS memory since it is too large with respect to the maximum object size (size {} MiB, meta-info slices {}, maximum object slices are {})",
                 size_of_slices(slice_count_usize) / (1024 * 1024),
                 info_slices,
@@ -391,11 +381,9 @@ impl SubprocPtr {
             if !memid.is_pinned() {
                 commit_size -= secure_guard_size;
             }
-            let ok = unsafe { os_commit(arena.cast::<u8>(), commit_size) }.is_ok();
+            let ok = unsafe { os::commit(arena.cast::<u8>(), commit_size) }.is_ok();
             if !ok {
-                crate::allocator::options::warning_message(format_args!(
-                    "unable to commit meta-data for OS memory"
-                ));
+                warning_message(format_args!("unable to commit meta-data for OS memory"));
                 return None;
             }
             committed_meta = commit_size;
@@ -407,8 +395,7 @@ impl SubprocPtr {
                     .cast::<u8>()
                     .add(size_of_slices(info_slices) - secure_guard_size)
             };
-            if unsafe { crate::allocator::os::os_decommit_effective(guard_addr, secure_guard_size) }
-            {
+            if unsafe { os::decommit_effective(guard_addr, secure_guard_size) } {
                 decommitted_guard = secure_guard_size;
             }
         }
@@ -433,7 +420,7 @@ impl SubprocPtr {
             (*arena).slice_count = slice_count_usize;
             (*arena).info_slices = info_slices;
             let numa_node = if numa_node.is_any() && OptionId::ArenaIsNumaLocal.is_enabled() {
-                crate::allocator::os::os_current_numa_node()
+                os::current_numa_node()
             } else {
                 numa_node
             };
@@ -510,8 +497,8 @@ mod tests {
             let info_slices = |slice_count: usize| {
                 arena_info_slices_needed(
                     crate::allocator::scalar::SliceCount::from_usize(slice_count).unwrap(),
-                    crate::allocator::os::os_page_size_typed(),
-                    crate::allocator::os::os_secure_guard_page_size(),
+                    os::page_size_typed(),
+                    os::secure_guard_page_size(),
                 )
                 .0
             };

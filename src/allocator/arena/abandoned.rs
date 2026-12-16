@@ -8,6 +8,7 @@ use core::ptr::{self, NonNull};
 
 use super::metadata::arena_pages_size;
 use super::model::PageArenaMembership;
+use crate::allocator::arena::SliceRange;
 use crate::allocator::arena::{ArenaPages, ArenaPtr};
 #[cfg(debug_assertions)]
 use crate::allocator::config::PAGE_ALIGN;
@@ -16,6 +17,12 @@ use crate::allocator::heap::HeapPtr;
 use crate::allocator::init::current_thread_id;
 use crate::allocator::page::PageFreeListOwner;
 use crate::allocator::page::bin_from_block_size;
+use crate::allocator::page::{AbandonedPage, OwnedAbandonedPage, PageAbandonOutcome, PageOwnerId};
+#[cfg(debug_assertions)]
+use crate::allocator::page_map;
+#[cfg(debug_assertions)]
+use crate::allocator::ptr::ptr_is_aligned;
+use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::{Bitmap, ClaimDecision};
 
@@ -28,11 +35,8 @@ use crate::internal::bitmap::{Bitmap, ClaimDecision};
 /// caller must exclusively own page-local lists and metadata; protocol remote
 /// atomic free publication may continue, but concurrent claim, reclaim, queue
 /// mutation, or teardown is excluded.
-impl crate::allocator::page::OwnedAbandonedPage {
-    pub(super) unsafe fn release_claim(
-        self,
-        current_theap: crate::allocator::thread_heap::ThreadHeapLocal,
-    ) -> crate::allocator::page::PageAbandonOutcome {
+impl OwnedAbandonedPage {
+    pub(super) unsafe fn release_claim(self, current_theap: ThreadHeapLocal) -> PageAbandonOutcome {
         let page_ptr = self.page();
         #[cfg(debug_assertions)]
         // SAFETY: the caller keeps the claimed abandoned page and current-thread TLD live and stable.
@@ -76,18 +80,18 @@ impl crate::allocator::page::OwnedAbandonedPage {
                     unsafe { self.unabandon_from_arena(Some(current_theap)) };
                     let Ok(all_free) = self.try_mark_all_free() else {
                         alloc_debug_assert!(false);
-                        return crate::allocator::page::PageAbandonOutcome::Abandoned;
+                        return PageAbandonOutcome::Abandoned;
                     };
                     // SAFETY: unabandon removed publication/accounting while the
                     // retained claim refined into this detached all-free witness.
                     let destroyed = unsafe { all_free.release_to_arena(Some(current_theap)) };
                     let _ = destroyed.page();
-                    return crate::allocator::page::PageAbandonOutcome::Destroyed;
+                    return PageAbandonOutcome::Destroyed;
                 }
                 tf_old = atomic_tf.load_relaxed();
             }
             match atomic_tf.release_ownership(tf_old) {
-                Ok(()) => return crate::allocator::page::PageAbandonOutcome::Abandoned,
+                Ok(()) => return PageAbandonOutcome::Abandoned,
                 Err(observed) => tf_old = observed,
             }
         }
@@ -112,7 +116,7 @@ impl ArenaPtr {
         let page_ptr = unsafe { arena.page_at_slice(slice_index) };
         // SAFETY: the caller guarantees this projected live page is initialized and
         // abandoned, with atomic ownership available for a competing claim.
-        let abandoned = unsafe { crate::allocator::page::AbandonedPage::new_unchecked(page_ptr) };
+        let abandoned = unsafe { AbandonedPage::new_unchecked(page_ptr) };
         if abandoned.try_claim_ownership().is_err() {
             ClaimDecision::DeclineAndRestore
         } else {
@@ -154,11 +158,7 @@ impl HeapPtr {
             // SAFETY: the caller keeps the live arena's initialized nonzero
             // slice count stable while constructing its complete table range.
             let slice_count = unsafe { arena.slice_count() };
-            let Ok(range) = crate::allocator::arena::SliceRange::new(
-                0,
-                slice_count.get() as usize,
-                slice_count,
-            ) else {
+            let Ok(range) = SliceRange::new(0, slice_count.get() as usize, slice_count) else {
                 alloc_debug_assert!(false);
                 return None;
             };
@@ -195,24 +195,18 @@ impl HeapPtr {
 /// the page and its stats. Page geometry, MemId, lists, heap and arena table
 /// membership must remain stable; the caller excludes concurrent relink,
 /// reclaim, or teardown while protocol remote frees may publish atomically.
-impl crate::allocator::page::OwnedAbandonedPage {
+impl OwnedAbandonedPage {
     pub(crate) unsafe fn abandon_to_arena(
         self,
-        current_theap: crate::allocator::thread_heap::ThreadHeapLocal,
-    ) -> crate::allocator::page::PageAbandonOutcome {
+        current_theap: ThreadHeapLocal,
+    ) -> PageAbandonOutcome {
         let page_ptr = self.page();
         #[cfg(debug_assertions)]
         // SAFETY: the owned abandon witness and caller contract keep this detached, non-all-free
         // page's geometry, page-map entry, ownership, and links live and stable.
         unsafe {
-            alloc_debug_assert!(crate::allocator::ptr::ptr_is_aligned(
-                page_ptr.slice_start(),
-                PAGE_ALIGN
-            ));
-            alloc_debug_assert!(
-                crate::allocator::page_map::lookup_page(page_ptr.start().as_ptr())
-                    == Some(page_ptr)
-            );
+            alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
+            alloc_debug_assert!(page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr));
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
             alloc_debug_assert!(!page_ptr.all_free());
@@ -269,7 +263,7 @@ impl crate::allocator::page::OwnedAbandonedPage {
             // SAFETY: the owned page keeps its aligned atomic thread-id field live;
             // this owner publication precedes the arena abandoned bit.
             let atomic_tid = unsafe { page_ptr.thread_id_cell() };
-            atomic_tid.store_owner(crate::allocator::page::PageOwnerId::AbandonedMapped);
+            atomic_tid.store_owner(PageOwnerId::AbandonedMapped);
             // SAFETY: validated membership supplies the live per-bin bitmap and
             // in-range start bit; this transition owns its clear-to-set publication.
             let was_clear =
@@ -312,24 +306,15 @@ impl crate::allocator::page::OwnedAbandonedPage {
     /// protocol remote frees may continue through the page's atomic remote head.
     /// This operation does not release the thread-free claim; the borrowed witness
     /// remains the active ownership capability after publication removal.
-    pub(crate) unsafe fn unabandon_from_arena(
-        &self,
-        current_theap: Option<crate::allocator::thread_heap::ThreadHeapLocal>,
-    ) {
+    pub(crate) unsafe fn unabandon_from_arena(&self, current_theap: Option<ThreadHeapLocal>) {
         let page_ptr = self.page();
 
         #[cfg(debug_assertions)]
         // SAFETY: the owned witness and optional current-thread heap keep page geometry,
         // page-map entry, ownership, and TLD live and stable.
         unsafe {
-            alloc_debug_assert!(crate::allocator::ptr::ptr_is_aligned(
-                page_ptr.slice_start(),
-                PAGE_ALIGN
-            ));
-            alloc_debug_assert!(
-                crate::allocator::page_map::lookup_page(page_ptr.start().as_ptr())
-                    == Some(page_ptr)
-            );
+            alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
+            alloc_debug_assert!(page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr));
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
             alloc_debug_assert!(current_theap.is_none_or(|theap| {

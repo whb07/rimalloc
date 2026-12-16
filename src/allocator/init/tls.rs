@@ -14,7 +14,7 @@ use crate::pal::{self, ThreadSlot};
 /// sentinel. The pointer is non-owning and grants no dereference rights.
 #[inline]
 pub(crate) fn empty_theap() -> ThreadHeapPtr {
-    let ptr = pal::static_addr!(crate::allocator::init::THEAP_EMPTY).cast();
+    let ptr = pal::static_addr!(super::THEAP_EMPTY).cast();
     // SAFETY: `THEAP_EMPTY` is a live `'static` sentinel with a non-null address.
     unsafe { ThreadHeapPtr::new_unchecked(ptr) }
 }
@@ -113,7 +113,7 @@ impl PagePtr {
             Some(heap) => unsafe { heap.theap_peek() },
         };
         alloc_debug_assert!(theap.is_none_or(|theap| {
-            crate::allocator::init::current_thread_id() == unsafe { theap.tld_local().thread_id() }
+            current_thread_id() == unsafe { theap.tld_local().thread_id() }
         }));
         theap
     }
@@ -165,8 +165,7 @@ impl ThreadHeapPtr {
         let theap_old = ThreadHeapPtr::new(unsafe { default_theap_raw() });
         alloc_debug_assert!(
             unsafe { self.tld_local().thread_id() } == 0
-                || unsafe { self.tld_local().thread_id() }
-                    == crate::allocator::init::current_thread_id()
+                || unsafe { self.tld_local().thread_id() } == current_thread_id()
         );
         let new_heap = unsafe { self.heap() };
         pal::tls_set::<{ ThreadSlot::THEAP_DEFAULT }>(self.as_ptr().cast());
@@ -233,8 +232,7 @@ mod tests {
         let prev_default = pal::tls_get::<{ ThreadSlot::THEAP_DEFAULT }>();
         let prev_main = pal::tls_get::<{ ThreadSlot::THEAP_MAIN }>();
         let empty = empty_theap();
-        let main_heap =
-            unsafe { HeapPtr::new_unchecked(crate::allocator::init::HEAP_MAIN.as_ptr()) };
+        let main_heap = unsafe { HeapPtr::new_unchecked(super::super::HEAP_MAIN.as_ptr()) };
         // Build a thread-private `ThreadHeap` pointing at `heap_main` directly
         // so `main_theap_safe`'s debug assertions pass without triggering
         // OS init (works on `hooks` and under Miri on every target).

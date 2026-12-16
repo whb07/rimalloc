@@ -3,7 +3,14 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::allocator::config::{BIN_HUGE, LARGE_PAGE_SIZE, MEDIUM_PAGE_SIZE, SMALL_PAGE_SIZE};
+use crate::allocator::init::thread_init;
 use crate::allocator::options::OptionId;
+use crate::allocator::page::{
+    BatchValidationError, LARGE_MAX_OBJ_SIZE, MEDIUM_MAX_OBJ_SIZE, SMALL_MAX_OBJ_SIZE,
+    bin_block_size,
+};
+use crate::allocator::stats;
 
 mod ffi;
 mod fixture;
@@ -125,18 +132,18 @@ fn reset_counters() {
 }
 
 fn page_occupancy() -> (usize, usize) {
-    crate::allocator::init::thread_init();
-    let stats = crate::allocator::stats::subproc_stats_snapshot();
+    thread_init();
+    let stats = stats::subproc_snapshot();
     let mut used_bytes = 0usize;
     let mut capacity_bytes = 0usize;
-    for bin in 0..crate::allocator::config::BIN_HUGE {
-        let block_size = crate::allocator::page::bin_block_size(bin);
-        let page_size = if block_size <= crate::allocator::page::SMALL_MAX_OBJ_SIZE {
-            crate::allocator::config::SMALL_PAGE_SIZE
-        } else if block_size <= crate::allocator::page::MEDIUM_MAX_OBJ_SIZE {
-            crate::allocator::config::MEDIUM_PAGE_SIZE
-        } else if block_size <= crate::allocator::page::LARGE_MAX_OBJ_SIZE {
-            crate::allocator::config::LARGE_PAGE_SIZE
+    for bin in 0..BIN_HUGE {
+        let block_size = bin_block_size(bin);
+        let page_size = if block_size <= SMALL_MAX_OBJ_SIZE {
+            SMALL_PAGE_SIZE
+        } else if block_size <= MEDIUM_MAX_OBJ_SIZE {
+            MEDIUM_PAGE_SIZE
+        } else if block_size <= LARGE_MAX_OBJ_SIZE {
+            LARGE_PAGE_SIZE
         } else {
             0
         };
@@ -247,21 +254,13 @@ pub(crate) fn remote_list_scanned(blocks: usize) {
 }
 
 #[inline(always)]
-pub(crate) fn remote_validation_failure(error: crate::allocator::page::BatchValidationError) {
+pub(crate) fn remote_validation_failure(error: BatchValidationError) {
     inc(
         match error {
-            crate::allocator::page::BatchValidationError::TooLong { .. } => {
-                Counter::RemoteValidationTooLong
-            }
-            crate::allocator::page::BatchValidationError::ExceedsUsed { .. } => {
-                Counter::RemoteValidationExceedsUsed
-            }
-            crate::allocator::page::BatchValidationError::DifferentPage => {
-                Counter::RemoteValidationDifferentPage
-            }
-            crate::allocator::page::BatchValidationError::InvalidLink => {
-                Counter::RemoteValidationInvalidLink
-            }
+            BatchValidationError::TooLong { .. } => Counter::RemoteValidationTooLong,
+            BatchValidationError::ExceedsUsed { .. } => Counter::RemoteValidationExceedsUsed,
+            BatchValidationError::DifferentPage => Counter::RemoteValidationDifferentPage,
+            BatchValidationError::InvalidLink => Counter::RemoteValidationInvalidLink,
         },
         1,
     );

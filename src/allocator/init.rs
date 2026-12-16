@@ -6,15 +6,26 @@ mod tls;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
+#[cfg(feature = "guarded")]
+use crate::allocator::alloc::GuardedSampler;
+use crate::allocator::arena::ARENA_SLICE_SIZE;
 use crate::allocator::block::AtomicThreadFree;
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE, MAX_ARENAS, PAGES_DIRECT};
 use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
 use crate::allocator::memid::MemId;
-use crate::allocator::options::{OptionId, options_post_init};
-use crate::allocator::page::{AtomicPageThreadId, Page, PageKeysSlot, PageQueue, PageQueueKind};
-use crate::allocator::scalar::NumaNode;
+use crate::allocator::options::{self, OptionId, warning_message};
+use crate::allocator::os;
+use crate::allocator::page::{
+    AtomicPageThreadId, Page, PageKeysSlot, PageQueue, PageQueueKind, bins::bin_block_size_const,
+};
+use crate::allocator::page_map;
+use crate::allocator::scalar::{AtomicPurgeExpire, NumaNode, PageFullRetain};
+#[cfg(rimalloc_os_process)]
+use crate::allocator::stats;
 use crate::allocator::stats::{AtomicStats, LocalStats};
-use crate::allocator::thread_heap::{ThreadHeap, Tld};
+use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr, Tld};
+#[cfg(rimalloc_os_process)]
+use crate::allocator::thread_local;
 use crate::internal::atomic::{AllocLock, ReentrantOnce, SyncCell, SyncSentinel};
 use crate::internal::random::RandomCtx;
 pub(crate) use subproc::{
@@ -49,7 +60,7 @@ crate::pal::elf_hidden_static! {
         arena_count: AtomicUsize::new(0),
         arenas: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_ARENAS],
         arena_reserve_lock: AllocLock::new(),
-        purge_expire: crate::allocator::scalar::AtomicPurgeExpire::unscheduled(),
+        purge_expire: AtomicPurgeExpire::unscheduled(),
         heaps: ptr::null_mut(),
         heaps_lock: AllocLock::new(),
         thread_total_count: AtomicUsize::new(1),
@@ -98,7 +109,7 @@ pub(crate) static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page {
     heap: ptr::null_mut(),
     next: ptr::null_mut(),
     prev: ptr::null_mut(),
-    slice_committed: crate::allocator::arena::ARENA_SLICE_SIZE,
+    slice_committed: ARENA_SLICE_SIZE,
     memid: MemId::static_mem(),
 });
 
@@ -114,7 +125,7 @@ pub(crate) const fn page_queues_empty() -> [PageQueue; BIN_COUNT] {
     let mut queues = [empty_queue(PageQueueKind::Full); BIN_COUNT];
     let mut i = 0;
     while i < BIN_HUGE {
-        let block_size = crate::allocator::page::bins::bin_block_size_const(i);
+        let block_size = bin_block_size_const(i);
         let kind = match PageQueueKind::normal(block_size) {
             Some(kind) => kind,
             None => unreachable!(),
@@ -142,11 +153,11 @@ crate::pal::elf_hidden_static! {
         tprev: ptr::null_mut(),
         hnext: ptr::null_mut(),
         hprev: ptr::null_mut(),
-        page_full_retain: crate::allocator::scalar::PageFullRetain::NONE,
+        page_full_retain: PageFullRetain::NONE,
         allow_page_reclaim: false,
         allow_page_abandon: true,
         #[cfg(feature = "guarded")]
-        guarded: crate::allocator::alloc::GuardedSampler::DISABLED,
+        guarded: GuardedSampler::DISABLED,
         pages_free_direct: small_pages_empty(),
         pages: page_queues_empty(),
         memid: MemId::static_mem(),
@@ -168,11 +179,11 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap {
     tprev: ptr::null_mut(),
     hnext: ptr::null_mut(),
     hprev: ptr::null_mut(),
-    page_full_retain: crate::allocator::scalar::PageFullRetain::DEFAULT_MAIN,
+    page_full_retain: PageFullRetain::DEFAULT_MAIN,
     allow_page_reclaim: true,
     allow_page_abandon: true,
     #[cfg(feature = "guarded")]
-    guarded: crate::allocator::alloc::GuardedSampler::DISABLED,
+    guarded: GuardedSampler::DISABLED,
     pages_free_direct: small_pages_empty(),
     pages: page_queues_empty(),
     memid: MemId::static_mem(),
@@ -241,8 +252,8 @@ unsafe fn process_init_inner() {
             PROCESS_INITIALIZED.store(true, Ordering::Release);
             subproc::main_init();
             #[cfg(rimalloc_os_process)]
-            crate::allocator::stats::stats_init();
-            crate::allocator::os::os_init();
+            stats::init();
+            os::init();
             if !crate::pal::os_alloc_available() {
                 // Nothing to ask for memory: serve only from what was donated.
                 OptionId::DisallowOsAlloc.enable();
@@ -251,15 +262,14 @@ unsafe fn process_init_inner() {
             // With no page allocator the page map is carved from the first
             // donated region, when one arrives.
             if crate::pal::os_alloc_available() {
-                let _ = crate::allocator::page_map::page_map_init();
+                let _ = page_map::init();
             }
             crate::pal::tls_process_init();
             crate::pal::thread_exit_hook_install();
             // `thread::init_default()` assigns the static `theap_main` when this
             // thread owns `tld_main`, or allocates an ordinary TLD/theap if
             // another thread claimed `init_main_heap()` first.
-            if !crate::allocator::init::thread_is_initialized() && thread::init_default().is_some()
-            {
+            if !thread_is_initialized() && thread::init_default().is_some() {
                 heap_main_stats().threads.increase(1);
             }
         }
@@ -280,10 +290,7 @@ static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
 unsafe fn reinit_main_random_if_weak() {
     if MAIN_RANDOM_REINIT.is_done()
         || !is_main_thread_fast()
-        || !unsafe {
-            crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr())
-                .is_initialized()
-        }
+        || !unsafe { ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()).is_initialized() }
     {
         return;
     }
@@ -293,9 +300,7 @@ unsafe fn reinit_main_random_if_weak() {
         // race with concurrent worker threads.
         unsafe {
             if !(*THEAP_MAIN.as_ptr()).random.reinit_if_weak() {
-                crate::allocator::options::warning_message(format_args!(
-                    "unable to use secure randomness\n"
-                ));
+                warning_message(format_args!("unable to use secure randomness\n"));
             }
         }
     });
@@ -306,7 +311,7 @@ pub(crate) unsafe fn auto_process_init() {
     OS_PRELOADING.store(false, Ordering::Relaxed);
     unsafe { process_init_inner() };
     init_main_heap();
-    OPTIONS_POST_INIT.call_once(options_post_init);
+    OPTIONS_POST_INIT.call_once(options::post_init);
     // SAFETY: `process_init_inner()` initialized `theap_main` above.
     unsafe { reinit_main_random_if_weak() };
     // Registered after initialization: registration may allocate.
@@ -390,7 +395,7 @@ pub(crate) unsafe fn process_done() {
     unsafe {
         let destroy_on_exit = OptionId::DestroyOnExit.is_enabled();
         if destroy_on_exit {
-            crate::allocator::thread_local::thread_locals_done();
+            thread_local::done();
             crate::pal::thread_exit_hook_remove();
             subproc::unsafe_destroy_all();
         }
@@ -399,7 +404,7 @@ pub(crate) unsafe fn process_done() {
         // way, so that the exit statistics include them.
         heap_main().merge_stats_to_subproc();
         if OptionId::ShowStats.is_enabled() || OptionId::Verbose.is_enabled() {
-            crate::allocator::stats::print_subproc_stats();
+            stats::print_subproc();
         }
         // Only release process-wide TLS keys/indices when the caller opted into
         // destructive teardown; during normal exit detached threads and later
@@ -417,10 +422,7 @@ mod tests {
     #[test]
     fn auto_process_init_initializes_large_page_config() {
         unsafe { super::auto_process_init() };
-        assert!(crate::allocator::os::os_can_use_large_page(
-            1 << 30,
-            2 << 20
-        ));
+        assert!(crate::allocator::os::can_use_large_page(1 << 30, 2 << 20));
     }
 
     /// Reruns the named test of this module in a process of its own, with

@@ -3,6 +3,9 @@
 #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
 use core::ffi::c_void;
 
+use crate::allocator::config::PADDING_ENABLED;
+use crate::allocator::free;
+use crate::allocator::scalar::RequestedSize;
 use crate::internal::{TRACK_ENABLED, alloc_debug_assert};
 
 #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
@@ -19,7 +22,7 @@ unsafe extern "C" {
 /// `p..p + size` must describe the allocation that should be reported to the
 /// enabled tracking backend. `reqsize` must be the requested user size.
 #[inline]
-pub(crate) unsafe fn track_malloc_size<T>(p: *const T, reqsize: usize, size: usize, zero: bool) {
+pub(crate) unsafe fn malloc_size<T>(p: *const T, reqsize: usize, size: usize, zero: bool) {
     #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
     unsafe {
         rimalloc_track_malloc_size_shim(p.cast_mut().cast::<c_void>(), reqsize, size, zero);
@@ -36,7 +39,7 @@ pub(crate) unsafe fn track_malloc_size<T>(p: *const T, reqsize: usize, size: usi
 /// `p..p + size` must describe the allocation being released from the enabled
 /// tracking backend.
 #[inline]
-pub(crate) unsafe fn track_free_size<T>(p: *const T, size: usize) {
+pub(crate) unsafe fn free_size<T>(p: *const T, size: usize) {
     #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
     unsafe {
         rimalloc_track_free_size_shim(p.cast_mut().cast::<c_void>(), size);
@@ -52,7 +55,7 @@ pub(crate) unsafe fn track_free_size<T>(p: *const T, size: usize) {
 ///
 /// `p..p + size` must be a valid tracked memory range to mark as defined.
 #[inline]
-pub(crate) unsafe fn track_mem_defined<T>(p: *const T, size: usize) {
+pub(crate) unsafe fn mem_defined<T>(p: *const T, size: usize) {
     #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
     unsafe {
         rimalloc_track_mem_defined_shim(p.cast_mut().cast::<c_void>(), size);
@@ -68,7 +71,7 @@ pub(crate) unsafe fn track_mem_defined<T>(p: *const T, size: usize) {
 ///
 /// `p..p + size` must be a valid tracked memory range to mark as undefined.
 #[inline]
-pub(crate) unsafe fn track_mem_undefined<T>(p: *const T, size: usize) {
+pub(crate) unsafe fn mem_undefined<T>(p: *const T, size: usize) {
     #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
     unsafe {
         rimalloc_track_mem_undefined_shim(p.cast_mut().cast::<c_void>(), size);
@@ -84,7 +87,7 @@ pub(crate) unsafe fn track_mem_undefined<T>(p: *const T, size: usize) {
 ///
 /// `p..p + size` must be a valid tracked memory range to mark as inaccessible.
 #[inline]
-pub(crate) unsafe fn track_mem_noaccess<T>(p: *const T, size: usize) {
+pub(crate) unsafe fn mem_noaccess<T>(p: *const T, size: usize) {
     #[cfg(any(feature = "track-valgrind", feature = "track-asan"))]
     unsafe {
         rimalloc_track_mem_noaccess_shim(p.cast_mut().cast::<c_void>(), size);
@@ -101,21 +104,19 @@ pub(crate) unsafe fn track_mem_noaccess<T>(p: *const T, size: usize) {
 /// `p` may be null. A non-null pointer must refer to a live allocation whose
 /// usable size is at least `reqsize`.
 #[inline]
-pub(crate) unsafe fn track_malloc<T>(p: *const T, reqsize: usize, zero: bool) {
+pub(crate) unsafe fn malloc<T>(p: *const T, reqsize: usize, zero: bool) {
     if p.is_null() || (!cfg!(debug_assertions) && !TRACK_ENABLED) {
         return;
     }
-    let usable = unsafe { crate::allocator::free::usable_size(p.cast()) };
-    if crate::allocator::config::PADDING_ENABLED {
+    let usable = unsafe { free::usable_size(p.cast()) };
+    if PADDING_ENABLED {
         alloc_debug_assert!(
-            usable == reqsize
-                || (reqsize == 0
-                    && usable >= crate::allocator::scalar::RequestedSize::MIN_ZERO_SIZE)
+            usable == reqsize || (reqsize == 0 && usable >= RequestedSize::MIN_ZERO_SIZE)
         );
     } else {
         alloc_debug_assert!(usable >= reqsize);
     }
     if TRACK_ENABLED {
-        unsafe { track_malloc_size(p, reqsize, usable, zero) };
+        unsafe { malloc_size(p, reqsize, usable, zero) };
     }
 }

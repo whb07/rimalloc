@@ -4,17 +4,20 @@ use core::ffi::c_void;
 use core::mem::size_of;
 
 use crate::allocator::block::Block;
+use crate::allocator::config::PADDING_CHECK;
 use crate::allocator::config::PADDING_ENABLED;
 use crate::allocator::free::free;
+use crate::allocator::free::{PointerLookup, validate_pointer};
 use crate::allocator::heap::HeapPtr;
 use crate::allocator::init::default_theap;
 use crate::allocator::layout::{
     AllocatedBlock, LayoutRequest, OldAllocation, ReallocOutcome, ShrinkPolicy, Zeroed,
 };
 use crate::allocator::page::resolve_theap_or_default;
-use crate::allocator::page_map::lookup_page;
+use crate::allocator::page_map;
+use crate::allocator::ptr::UserPtr;
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
-use crate::allocator::tracking::track_mem_defined;
+use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, alloc_debug_assert};
 use crate::pal::memcpy_fast;
 
@@ -40,15 +43,15 @@ impl AllocatedBlock {
                 return;
             }
             // SAFETY: `self` is a live allocation of this allocator.
-            let page_ptr = unsafe { lookup_page(self.as_ptr()).unwrap_unchecked() };
+            let page_ptr = unsafe { page_map::lookup(self.as_ptr()).unwrap_unchecked() };
             (self.usable, page_ptr)
         } else {
             // SAFETY: `self` is a live allocation of this allocator.
-            let Some(page_ptr) = (unsafe { lookup_page(self.as_ptr()) }) else {
+            let Some(page_ptr) = (unsafe { page_map::lookup(self.as_ptr()) }) else {
                 alloc_debug_assert!(false);
                 return;
             };
-            let user = unsafe { crate::allocator::ptr::UserPtr::new_unchecked(self.as_ptr()) };
+            let user = unsafe { UserPtr::new_unchecked(self.as_ptr()) };
             let usable = unsafe { page_ptr.usable_size_typed(user) }.get();
             if preserved >= usable {
                 return;
@@ -62,9 +65,7 @@ impl AllocatedBlock {
         let rest = if unsafe {
             page_ptr.free_is_zero()
                 && !page_ptr.needs_debug_fill()
-                && !(crate::allocator::config::PADDING_CHECK
-                    && GUARDED_MODE
-                    && page_ptr.has_interior_pointers())
+                && !(PADDING_CHECK && GUARDED_MODE && page_ptr.has_interior_pointers())
         } {
             size_of::<Block>().min(usable).saturating_sub(preserved)
         } else {
@@ -74,7 +75,7 @@ impl AllocatedBlock {
         unsafe {
             let tail = self.as_ptr().add(preserved);
             crate::pal::memset_fast(tail, 0, rest);
-            track_mem_defined(tail, usable - preserved);
+            tracking::mem_defined(tail, usable - preserved);
         }
     }
 }
@@ -91,10 +92,10 @@ pub(crate) unsafe fn try_expand_in_place(p: *mut c_void, newsize: usize) -> *mut
     }
     // SAFETY: the caller supplies a live compatible allocator allocation;
     // its stable metadata permits deriving the owning page from `p`.
-    let Some(page) = (unsafe { lookup_page(p) }) else {
+    let Some(page) = (unsafe { page_map::lookup(p) }) else {
         return core::ptr::null_mut();
     };
-    let user = unsafe { crate::allocator::ptr::UserPtr::new_unchecked(p.cast::<u8>()) };
+    let user = unsafe { UserPtr::new_unchecked(p.cast::<u8>()) };
     // SAFETY: `page` was derived from this live allocation, and the caller
     // keeps their matching allocation metadata stable for the operation.
     let size = unsafe { page.usable_size_typed(user) };
@@ -139,7 +140,7 @@ pub(crate) unsafe fn finish_realloc_move(
         // tracking is restored before the copy, which precedes this sole
         // terminal free with no later old-page access.
         unsafe {
-            track_mem_defined(p, copysize);
+            tracking::mem_defined(p, copysize);
             memcpy_fast(block.as_ptr(), p, copysize);
             free(p.cast());
         }
@@ -203,7 +204,7 @@ impl ThreadHeapLocal {
 pub(crate) enum ReallocTarget {
     /// `p` is null: allocate afresh.
     Fresh,
-    Existing(crate::allocator::layout::OldAllocation),
+    Existing(OldAllocation),
     /// `p` failed validation.
     Invalid,
 }
@@ -223,8 +224,8 @@ pub(crate) unsafe fn resolve_realloc_target(p: *mut c_void) -> ReallocTarget {
     }
     // SAFETY: the caller keeps this nonnull allocator allocation and its
     // metadata stable through use of the returned witness.
-    let lookup = unsafe { crate::allocator::free::validate_pointer(p, "realloc") };
-    let crate::allocator::free::PointerLookup::Valid {
+    let lookup = unsafe { validate_pointer(p, "realloc") };
+    let PointerLookup::Valid {
         user,
         page,
         location,
@@ -237,9 +238,7 @@ pub(crate) unsafe fn resolve_realloc_target(p: *mut c_void) -> ReallocTarget {
     // caller keeps that geometry live and stable through the returned witness.
     unsafe {
         let usable = page.usable_size_at(location);
-        ReallocTarget::Existing(
-            crate::allocator::layout::OldAllocation::from_validated_parts(user, usable, page),
-        )
+        ReallocTarget::Existing(OldAllocation::from_validated_parts(user, usable, page))
     }
 }
 

@@ -1,7 +1,10 @@
 use core::mem::size_of;
 
+use crate::allocator::config::BIN_COUNT;
 use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_WORDS, PAGES_DIRECT};
+use crate::allocator::os;
 use crate::allocator::page::PagePtr;
+use crate::allocator::scalar::{Bin, BlockSize, RequestedSize, UsableSize};
 use crate::allocator::scalar::{DirectBin, PaddedSize};
 use crate::allocator::stats::BIN_HUGE;
 use crate::internal::{alloc_debug_assert, words_for_bytes};
@@ -120,31 +123,25 @@ pub(crate) fn bin_index_for_size(size: usize) -> usize {
 }
 
 #[inline(always)]
-fn bin_from_raw_size(size: usize) -> crate::allocator::scalar::Bin {
+fn bin_from_raw_size(size: usize) -> Bin {
     let bin = bin_index_for_size(size);
     alloc_debug_assert!(u16::try_from(bin).is_ok());
-    alloc_debug_assert!(bin < crate::allocator::config::BIN_COUNT);
-    unsafe { crate::allocator::scalar::Bin::new_unchecked(bin as u16) }
+    alloc_debug_assert!(bin < BIN_COUNT);
+    unsafe { Bin::new_unchecked(bin as u16) }
 }
 
 #[inline(always)]
-pub(crate) fn bin_from_padded(
-    padded: crate::allocator::scalar::PaddedSize,
-) -> crate::allocator::scalar::Bin {
+pub(crate) fn bin_from_padded(padded: PaddedSize) -> Bin {
     bin_from_raw_size(padded.get())
 }
 
 #[inline(always)]
-pub(crate) fn bin_from_block_size(
-    block_size: crate::allocator::scalar::BlockSize,
-) -> crate::allocator::scalar::Bin {
+pub(crate) fn bin_from_block_size(block_size: BlockSize) -> Bin {
     bin_from_raw_size(block_size.get())
 }
 
 #[inline(always)]
-pub(crate) fn bin_from_usable(
-    usable: crate::allocator::scalar::UsableSize,
-) -> crate::allocator::scalar::Bin {
+pub(crate) fn bin_from_usable(usable: UsableSize) -> Bin {
     bin_from_raw_size(usable.get())
 }
 
@@ -177,24 +174,20 @@ pub(crate) fn direct_cache_start(bin: usize, direct_idx: usize) -> usize {
         prev -= 1;
     }
     let start = 1 + PAGE_QUEUE_WORD_SIZES[prev];
-    if start < direct_idx {
-        start
-    } else {
-        direct_idx
-    }
+    start.min(direct_idx)
 }
 
 #[inline(always)]
-fn rounded_size_small(padded: crate::allocator::scalar::PaddedSize) -> usize {
+fn rounded_size_small(padded: PaddedSize) -> usize {
     bin_block_size(bin_from_padded(padded).as_usize())
 }
 
-pub(crate) fn rounded_alloc_size_typed(size: crate::allocator::scalar::RequestedSize) -> usize {
+pub(crate) fn rounded_alloc_size_typed(size: RequestedSize) -> usize {
     if size.get() == 0 {
         return size_of::<usize>();
     }
     let sz = size.effective_size();
-    let size = crate::allocator::scalar::RequestedSize::new(sz);
+    let size = RequestedSize::new(sz);
     if sz <= super::LARGE_MAX_OBJ_SIZE {
         let Ok(padded) = size.checked_padded() else {
             return sz;
@@ -204,7 +197,7 @@ pub(crate) fn rounded_alloc_size_typed(size: crate::allocator::scalar::Requested
         let Ok(padded) = size.checked_padded() else {
             return sz;
         };
-        let os_page_size = crate::allocator::os::os_page_size_typed().get();
+        let os_page_size = os::page_size_typed().get();
         crate::internal::align_up(padded.get(), os_page_size)
     } else {
         sz
@@ -213,7 +206,7 @@ pub(crate) fn rounded_alloc_size_typed(size: crate::allocator::scalar::Requested
 
 #[cfg(any(rimalloc_export_libc_aliases, rimalloc_osx_interpose))]
 pub(crate) fn rounded_alloc_size(size: usize) -> usize {
-    rounded_alloc_size_typed(crate::allocator::scalar::RequestedSize::new(size))
+    rounded_alloc_size_typed(RequestedSize::new(size))
 }
 
 impl PagePtr {
@@ -229,7 +222,7 @@ impl PagePtr {
     /// callback and opaque argument reached by an assertion must remain valid and
     /// must not unwind.
     #[inline]
-    pub(crate) unsafe fn bin(self) -> crate::allocator::scalar::Bin {
+    pub(crate) unsafe fn bin(self) -> Bin {
         // SAFETY: the caller keeps this live page's initialized full flag stable for the first
         // classification read, which intentionally precedes all huge-page metadata reads.
         let bin = if unsafe { self.is_in_full() } {
@@ -251,7 +244,7 @@ impl PagePtr {
         alloc_debug_assert!(u16::try_from(bin).is_ok());
         // SAFETY: `BIN_FULL` is the last valid bin, and the assertion above proves `bin` fits the
         // fixed queue table and the `u16` representation.
-        unsafe { crate::allocator::scalar::Bin::new_unchecked(bin as u16) }
+        unsafe { Bin::new_unchecked(bin as u16) }
     }
 
     /// # Safety

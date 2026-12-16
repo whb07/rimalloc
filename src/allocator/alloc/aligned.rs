@@ -3,23 +3,33 @@
 use core::ffi::c_void;
 use core::mem::size_of;
 
+#[cfg(rimalloc_export_msvc_aliases)]
+use super::calloc_layout_or_report;
+use super::{ReallocTarget, finish_realloc_move, malloc_layout_or_report, resolve_realloc_target};
 use crate::allocator::alloc::theap_alloc;
+use crate::allocator::block::BlockTag;
 use crate::allocator::block::{Block, BlockPtr};
+use crate::allocator::config::PAGE_ALIGN;
 use crate::allocator::config::{
     MAX_ALIGN_SIZE, PAGE_MAX_OVERALLOC_ALIGN, PAGE_MAX_START_BLOCK_ALIGN2, SMALL_SIZE_MAX,
 };
+use crate::allocator::free;
 use crate::allocator::heap::HeapPtr;
 use crate::allocator::init::default_theap;
 use crate::allocator::layout::{AllocatedBlock, ShrinkPolicy, Zeroed};
+use crate::allocator::layout::{LayoutRequest, ReallocOutcome};
 use crate::allocator::options::error_message;
+use crate::allocator::os;
+use crate::allocator::page::resolve_theap_or_default;
 use crate::allocator::page::{
     MAX_ALLOC_SIZE, PADDING_SIZE, PAGE_OSPAGE_BLOCK_ALIGN2, rounded_alloc_size_typed,
 };
-use crate::allocator::page_map::lookup_page;
+use crate::allocator::page_map;
 use crate::allocator::ptr::{ptr_align_up, ptr_is_aligned};
 use crate::allocator::scalar::DiagnosticError;
+use crate::allocator::scalar::{Alignment, RequestedSize, UsableSize};
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr};
-use crate::allocator::tracking::{track_malloc, track_mem_noaccess};
+use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, alloc_debug_assert};
 
 /// Whether plain `malloc` of `size` bytes is aligned to `alignment`.
@@ -39,10 +49,7 @@ pub(crate) const fn malloc_satisfies_alignment(size: usize, alignment: usize) ->
 }
 
 #[inline]
-fn malloc_is_naturally_aligned(
-    size: crate::allocator::scalar::RequestedSize,
-    alignment: crate::allocator::scalar::Alignment,
-) -> bool {
+fn malloc_is_naturally_aligned(size: RequestedSize, alignment: Alignment) -> bool {
     let requested = size;
     let size = requested.get();
     let alignment = alignment.get();
@@ -53,8 +60,8 @@ fn malloc_is_naturally_aligned(
     let ok = (bsize <= PAGE_MAX_START_BLOCK_ALIGN2 && bsize.is_power_of_two())
         || (alignment == PAGE_OSPAGE_BLOCK_ALIGN2
             && bsize.is_multiple_of(PAGE_OSPAGE_BLOCK_ALIGN2))
-        || (alignment <= crate::allocator::config::PAGE_ALIGN / 4 && {
-            let os_page_size = crate::allocator::os::os_page_size_typed().get();
+        || (alignment <= PAGE_ALIGN / 4 && {
+            let os_page_size = os::page_size_typed().get();
             alignment == os_page_size && bsize.is_multiple_of(os_page_size)
         });
     if ok {
@@ -68,11 +75,8 @@ fn aligned_layout_or_report(
     alignment: usize,
     offset: usize,
     zero: bool,
-) -> Option<(
-    crate::allocator::layout::LayoutRequest,
-    crate::allocator::scalar::Alignment,
-)> {
-    let Some(alignment) = crate::allocator::scalar::Alignment::new(alignment) else {
+) -> Option<(LayoutRequest, Alignment)> {
+    let Some(alignment) = Alignment::new(alignment) else {
         if crate::internal::DEBUG_MODE {
             error_message(
                 DiagnosticError::Overflow,
@@ -83,9 +87,8 @@ fn aligned_layout_or_report(
         }
         return None;
     };
-    let zeroed = crate::allocator::layout::Zeroed::from_bool(zero);
-    match crate::allocator::layout::LayoutRequest::aligned_at(size, alignment.get(), offset, zeroed)
-    {
+    let zeroed = Zeroed::from_bool(zero);
+    match LayoutRequest::aligned_at(size, alignment.get(), offset, zeroed) {
         Ok(layout) => Some((layout, alignment)),
         Err(_) => {
             error_message(
@@ -106,12 +109,12 @@ impl ThreadHeapLocal {
     /// `alignment` must be valid for aligned allocation.
     unsafe fn alloc_guarded_aligned(
         self,
-        layout: crate::allocator::layout::LayoutRequest,
-        alignment: crate::allocator::scalar::Alignment,
+        layout: LayoutRequest,
+        alignment: Alignment,
     ) -> Option<AllocatedBlock> {
         let size = layout.effective().get();
         let alignment = alignment.get();
-        let zero = layout.zeroed() == crate::allocator::layout::Zeroed::Yes;
+        let zero = layout.zeroed() == Zeroed::Yes;
         alloc_debug_assert!(alignment > 0 && alignment < PAGE_MAX_OVERALLOC_ALIGN);
         if alignment >= PAGE_MAX_OVERALLOC_ALIGN
             || size > (MAX_ALLOC_SIZE - PADDING_SIZE - alignment)
@@ -129,9 +132,9 @@ impl ThreadHeapLocal {
         let base = base_block.as_c_void();
         let p = ptr_align_up(base, alignment);
         unsafe {
-            track_mem_noaccess(base, p.addr() - base.addr());
+            tracking::mem_noaccess(base, p.addr() - base.addr());
         }
-        alloc_debug_assert!(unsafe { crate::allocator::free::usable_size(p) } >= size);
+        alloc_debug_assert!(unsafe { free::usable_size(p) } >= size);
         alloc_debug_assert!(ptr_is_aligned(p, alignment));
         Some(AllocatedBlock::new(
             unsafe { core::ptr::NonNull::new_unchecked(p.cast::<u8>()) },
@@ -144,11 +147,7 @@ impl ThreadHeapLocal {
     /// `self` must point to the current thread's heap or an immutable empty
     /// sentinel; under `guarded` it must be initialized, as
     /// [`ThreadHeapLocal::alloc_aligned_request`] ensures.
-    unsafe fn alloc_unguarded(
-        self,
-        size: usize,
-        zero: bool,
-    ) -> Option<crate::allocator::layout::AllocatedBlock> {
+    unsafe fn alloc_unguarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
         let theap_ptr = self.ptr();
         // The caller has already decided this request is not guarded. Its inner
         // allocation is larger and must not be sampled again: the caller aligns
@@ -178,13 +177,13 @@ impl ThreadHeapLocal {
     /// `alignment` a non-zero power of two.
     unsafe fn alloc_aligned_by_overallocating(
         self,
-        layout: crate::allocator::layout::LayoutRequest,
-        alignment: crate::allocator::scalar::Alignment,
+        layout: LayoutRequest,
+        alignment: Alignment,
         offset: usize,
-    ) -> Option<crate::allocator::layout::AllocatedBlock> {
+    ) -> Option<AllocatedBlock> {
         let size = layout.requested().get();
         let alignment_raw = alignment.get();
-        let zero = layout.zeroed() == crate::allocator::layout::Zeroed::Yes;
+        let zero = layout.zeroed() == Zeroed::Yes;
         alloc_debug_assert!(size <= (MAX_ALLOC_SIZE - PADDING_SIZE));
 
         let block = if alignment_raw > PAGE_MAX_OVERALLOC_ALIGN {
@@ -224,21 +223,21 @@ impl ThreadHeapLocal {
         alloc_debug_assert!(adjust < alignment_raw);
         if adjust == 0 {
             alloc_debug_assert!(
-                unsafe { lookup_page(p).unwrap_unchecked().usable_block_size() }.get() >= size
+                unsafe { page_map::lookup(p).unwrap_unchecked().usable_block_size() }.get() >= size
             );
             alloc_debug_assert!(p.addr().wrapping_add(offset).is_multiple_of(alignment_raw));
-            alloc_debug_assert!(unsafe { crate::allocator::free::usable_size(p) } >= size);
+            alloc_debug_assert!(unsafe { free::usable_size(p) } >= size);
             return Some(block);
         }
 
         let aligned_ptr = unsafe { block.ptr.add(adjust) };
         let aligned_p = aligned_ptr.as_ptr().cast::<c_void>();
-        let page_ptr = unsafe { lookup_page(p).unwrap_unchecked() };
+        let page_ptr = unsafe { page_map::lookup(p).unwrap_unchecked() };
         let block_ptr = BlockPtr::from_non_null(block.ptr.cast());
         unsafe { page_ptr.set_has_interior_pointers(true) };
         if GUARDED_MODE && adjust >= size_of::<Block>() {
             unsafe {
-                crate::allocator::block::BlockTag::write_aligned_to(block_ptr);
+                BlockTag::write_aligned_to(block_ptr);
             }
         }
         unsafe { page_ptr.shrink_padding(block_ptr, adjust + size) };
@@ -250,20 +249,16 @@ impl ThreadHeapLocal {
                 .wrapping_add(offset)
                 .is_multiple_of(alignment_raw)
         );
-        alloc_debug_assert!(unsafe { crate::allocator::free::usable_size(aligned_p) } >= size);
+        alloc_debug_assert!(unsafe { free::usable_size(aligned_p) } >= size);
         alloc_debug_assert!(
-            unsafe { crate::allocator::free::usable_size(p) }
-                == unsafe { crate::allocator::free::usable_size(aligned_p) } + adjust
+            unsafe { free::usable_size(p) } == unsafe { free::usable_size(aligned_p) } + adjust
         );
 
         let usable_size = unsafe { page_ptr.usable_size_of(block_ptr, false) }
             .checked_sub(adjust)
-            .map_or(0, crate::allocator::scalar::UsableSize::get);
-        unsafe { track_mem_noaccess(p, adjust) };
-        Some(crate::allocator::layout::AllocatedBlock::new(
-            aligned_ptr,
-            usable_size,
-        ))
+            .map_or(0, UsableSize::get);
+        unsafe { tracking::mem_noaccess(p, adjust) };
+        Some(AllocatedBlock::new(aligned_ptr, usable_size))
     }
 
     /// Out of line, so the over-allocating path stays out of
@@ -275,10 +270,10 @@ impl ThreadHeapLocal {
     #[inline(never)]
     unsafe fn alloc_aligned_slow(
         self,
-        layout: crate::allocator::layout::LayoutRequest,
-        alignment: crate::allocator::scalar::Alignment,
+        layout: LayoutRequest,
+        alignment: Alignment,
         offset: usize,
-    ) -> Option<crate::allocator::layout::AllocatedBlock> {
+    ) -> Option<AllocatedBlock> {
         let size = layout.requested().get();
         let alignment_raw = alignment.get();
         if size > (MAX_ALLOC_SIZE - PADDING_SIZE) {
@@ -292,15 +287,15 @@ impl ThreadHeapLocal {
         }
 
         if offset == 0 && malloc_is_naturally_aligned(layout.requested(), alignment) {
-            let zero = layout.zeroed() == crate::allocator::layout::Zeroed::Yes;
+            let zero = layout.zeroed() == Zeroed::Yes;
             let block = unsafe { self.alloc_unguarded(size, zero) }?;
             let p = block.as_c_void();
-            alloc_debug_assert!((p as usize).is_multiple_of(alignment_raw));
-            if ((p as usize) & (alignment_raw - 1)) == 0 {
+            alloc_debug_assert!(p.addr().is_multiple_of(alignment_raw));
+            if (p.addr() & (alignment_raw - 1)) == 0 {
                 return Some(block);
             }
             alloc_debug_assert!(false);
-            unsafe { crate::allocator::free::free(p) };
+            unsafe { free::free(p) };
         }
 
         unsafe { self.alloc_aligned_by_overallocating(layout, alignment, offset) }
@@ -310,21 +305,20 @@ impl ThreadHeapLocal {
     /// `self` must be the current thread's heap or its empty sentinel.
     unsafe fn alloc_aligned_request(
         self,
-        layout: crate::allocator::layout::LayoutRequest,
-        alignment: crate::allocator::scalar::Alignment,
+        layout: LayoutRequest,
+        alignment: Alignment,
         offset: usize,
     ) -> Option<AllocatedBlock> {
         let size = layout.requested().get();
         let alignment_raw = alignment.get();
         let zeroed = layout.zeroed();
-        let zero = zeroed == crate::allocator::layout::Zeroed::Yes;
+        let zero = zeroed == Zeroed::Yes;
 
         // Guarded sampling reads and suspends the heap's sampling state, so an
         // uninitialized thread is initialized here, once, for every path below.
         #[cfg(feature = "guarded")]
         let theap = {
-            let resolved =
-                unsafe { crate::allocator::page::resolve_theap_or_default(Some(self.ptr())) }?;
+            let resolved = unsafe { resolve_theap_or_default(Some(self.ptr())) }?;
             unsafe { ThreadHeapLocal::new_unchecked(resolved) }
         };
         #[cfg(not(feature = "guarded"))]
@@ -357,7 +351,7 @@ impl ThreadHeapLocal {
                             .wrapping_add(offset)
                             .is_multiple_of(alignment_raw)
                     );
-                    unsafe { track_malloc(block.as_c_void(), size, zero) };
+                    unsafe { tracking::malloc(block.as_c_void(), size, zero) };
                     return Some(block);
                 }
             }
@@ -420,7 +414,7 @@ fn can_use_unaligned_realloc(
     alignment.is_power_of_two()
         && alignment <= size_of::<usize>()
         && offset == 0
-        && (p.is_null() || (p as usize).is_multiple_of(alignment))
+        && (p.is_null() || p.addr().is_multiple_of(alignment))
         && (!GUARDED_MODE || alignment <= 1 || newsize.is_multiple_of(alignment))
 }
 
@@ -433,43 +427,42 @@ impl ThreadHeapPtr {
         offset: usize,
         zeroed: Zeroed,
         shrink: ShrinkPolicy,
-    ) -> Option<crate::allocator::layout::ReallocOutcome> {
+    ) -> Option<ReallocOutcome> {
         if can_use_unaligned_realloc(p, newsize, alignment, offset) {
-            let layout =
-                crate::allocator::alloc::malloc_layout_or_report(newsize, zeroed.as_bool())?;
+            let layout = malloc_layout_or_report(newsize, zeroed.as_bool())?;
             return unsafe { self.realloc_layout(p, layout, shrink) };
         }
         let (layout, alignment_typed) =
             aligned_layout_or_report(newsize, alignment, offset, zeroed.as_bool())?;
-        let old = match unsafe { crate::allocator::alloc::resolve_realloc_target(p) } {
-            crate::allocator::alloc::ReallocTarget::Fresh => {
+        let old = match unsafe { resolve_realloc_target(p) } {
+            ReallocTarget::Fresh => {
                 let theap = unsafe { ThreadHeapLocal::new_unchecked(self) };
                 let block =
                     unsafe { theap.alloc_aligned_request(layout, alignment_typed, offset) }?;
-                return Some(crate::allocator::layout::ReallocOutcome::Moved {
+                return Some(ReallocOutcome::Moved {
                     block,
                     old_usable: 0,
                 });
             }
-            crate::allocator::alloc::ReallocTarget::Existing(old) => old,
-            crate::allocator::alloc::ReallocTarget::Invalid => return None,
+            ReallocTarget::Existing(old) => old,
+            ReallocTarget::Invalid => return None,
         };
-        let theap_ptr = unsafe { crate::allocator::page::resolve_theap_or_default(Some(self)) }?;
+        let theap_ptr = unsafe { resolve_theap_or_default(Some(self)) }?;
         let size = old.usable().get();
         if newsize <= size
             && (shrink == ShrinkPolicy::KeepInPlace || newsize >= size.div_ceil(2))
             && newsize > 0
-            && (p as usize).wrapping_add(offset).is_multiple_of(alignment)
+            && p.addr().wrapping_add(offset).is_multiple_of(alignment)
             && unsafe { Some(old.page().heap()) == theap_ptr.heap() }
         {
-            return Some(crate::allocator::layout::ReallocOutcome::InPlace {
+            return Some(ReallocOutcome::InPlace {
                 block: AllocatedBlock::new(old.ptr().as_non_null(), size),
             });
         }
 
         let theap_local = unsafe { ThreadHeapLocal::new_unchecked(theap_ptr) };
         unsafe {
-            crate::allocator::alloc::finish_realloc_move(Some(old), layout, |dest_layout| {
+            finish_realloc_move(Some(old), layout, |dest_layout| {
                 theap_local.alloc_aligned_request(dest_layout, alignment_typed, offset)
             })
         }
@@ -487,7 +480,7 @@ pub(crate) unsafe fn alloc_aligned_with_usable(
     size: usize,
     alignment: usize,
     zero: bool,
-) -> Option<crate::allocator::layout::AllocatedBlock> {
+) -> Option<AllocatedBlock> {
     unsafe { default_theap().alloc_aligned_at(size, alignment, 0, zero) }
 }
 
@@ -500,10 +493,8 @@ pub(crate) unsafe fn alloc_aligned_with_usable(
 /// Same contract as `alloc_aligned_with_usable`.
 #[inline(never)]
 pub(crate) unsafe fn alloc_aligned_raw(size: usize, alignment: usize, zero: bool) -> *mut c_void {
-    unsafe { alloc_aligned_with_usable(size, alignment, zero) }.map_or(
-        core::ptr::null_mut(),
-        crate::allocator::layout::AllocatedBlock::as_c_void,
-    )
+    unsafe { alloc_aligned_with_usable(size, alignment, zero) }
+        .map_or(core::ptr::null_mut(), AllocatedBlock::as_c_void)
 }
 
 impl HeapPtr {
@@ -519,7 +510,7 @@ impl HeapPtr {
         size: usize,
         alignment: usize,
         zero: bool,
-    ) -> Option<crate::allocator::layout::AllocatedBlock> {
+    ) -> Option<AllocatedBlock> {
         let theap = unsafe { self.theap() }?;
         unsafe { theap.alloc_aligned_at(size, alignment, 0, zero) }
     }
@@ -538,7 +529,7 @@ impl HeapPtr {
         alignment: usize,
         zeroed: Zeroed,
         shrink: ShrinkPolicy,
-    ) -> Option<crate::allocator::layout::ReallocOutcome> {
+    ) -> Option<ReallocOutcome> {
         let theap = unsafe { self.theap() }?;
         unsafe { theap.realloc_aligned_at(p, newsize, alignment, 0, zeroed, shrink) }
     }
@@ -556,7 +547,7 @@ pub(crate) unsafe fn realloc_aligned_with_usable(
     alignment: usize,
     zeroed: Zeroed,
     shrink: ShrinkPolicy,
-) -> Option<crate::allocator::layout::ReallocOutcome> {
+) -> Option<ReallocOutcome> {
     unsafe { default_theap().realloc_aligned_at(p, newsize, alignment, 0, zeroed, shrink) }
 }
 
@@ -575,20 +566,15 @@ pub unsafe fn realloc_aligned(p: *mut c_void, newsize: usize, alignment: usize) 
             ShrinkPolicy::MayShrink,
         )
     }
-    .map_or(
-        core::ptr::null_mut(),
-        crate::allocator::layout::ReallocOutcome::as_c_void,
-    )
+    .map_or(core::ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
 /// # Safety
 /// Returned memory must be released through this allocator.
 #[cfg(any(all(test, not(miri)), rimalloc_export_msvc_aliases))]
 pub(crate) unsafe fn alloc_aligned_at(size: usize, alignment: usize, offset: usize) -> *mut c_void {
-    unsafe { default_theap().alloc_aligned_at(size, alignment, offset, false) }.map_or(
-        core::ptr::null_mut(),
-        crate::allocator::layout::AllocatedBlock::as_c_void,
-    )
+    unsafe { default_theap().alloc_aligned_at(size, alignment, offset, false) }
+        .map_or(core::ptr::null_mut(), AllocatedBlock::as_c_void)
 }
 
 /// # Safety
@@ -610,10 +596,7 @@ pub(crate) unsafe fn realloc_aligned_at(
             ShrinkPolicy::MayShrink,
         )
     }
-    .map_or(
-        core::ptr::null_mut(),
-        crate::allocator::layout::ReallocOutcome::as_c_void,
-    )
+    .map_or(core::ptr::null_mut(), ReallocOutcome::as_c_void)
 }
 
 /// # Safety
@@ -626,7 +609,7 @@ pub(crate) unsafe fn recalloc_aligned_at(
     alignment: usize,
     offset: usize,
 ) -> *mut c_void {
-    let Some(layout) = crate::allocator::alloc::calloc_layout_or_report(count, size) else {
+    let Some(layout) = calloc_layout_or_report(count, size) else {
         return core::ptr::null_mut();
     };
     unsafe {
@@ -639,8 +622,5 @@ pub(crate) unsafe fn recalloc_aligned_at(
             ShrinkPolicy::MayShrink,
         )
     }
-    .map_or(
-        core::ptr::null_mut(),
-        crate::allocator::layout::ReallocOutcome::as_c_void,
-    )
+    .map_or(core::ptr::null_mut(), ReallocOutcome::as_c_void)
 }

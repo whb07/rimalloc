@@ -3,6 +3,7 @@
 use core::ptr::NonNull;
 
 use super::{BlockPtr, PageKeys, ptr_encode_canary};
+use crate::allocator::config::BLOCK_PADDING_SIZE;
 use crate::allocator::page::PagePtr;
 use crate::allocator::scalar::UsableSize;
 
@@ -13,8 +14,7 @@ pub(crate) struct BlockPadding {
     pub(crate) delta: u32,
 }
 
-const _: () =
-    assert!(core::mem::size_of::<BlockPadding>() == crate::allocator::config::BLOCK_PADDING_SIZE);
+const _: () = assert!(core::mem::size_of::<BlockPadding>() == BLOCK_PADDING_SIZE);
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -5,14 +5,19 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
+use crate::allocator::arena::ArenaRingIter;
 use crate::allocator::arena::{Arena, ArenaPages, ArenaPtr};
 use crate::allocator::config::{BIN_COUNT, MAX_ARENAS};
 use crate::allocator::free::free;
 use crate::allocator::init::{default_theap_safe, heap_main, heap_main_stats, theap_cached_set};
+use crate::allocator::init::{main_theap_safe, thread_init, thread_is_initialized};
 use crate::allocator::options::{error_message, warning_message};
+use crate::allocator::os;
+use crate::allocator::page::{AbandonedPage, AllFreePage, OwnedAbandonedPage};
 use crate::allocator::page::{Page, PagePtr};
-use crate::allocator::page_map::lookup_registered_page;
+use crate::allocator::page_map;
 use crate::allocator::ptr::define_ptr_wrapper;
+use crate::allocator::scalar::UsedBlockCount;
 use crate::allocator::scalar::{
     ArenaIndex, AtomicPurgeExpire, Bin, DiagnosticError, ThreadLocalKey,
 };
@@ -517,11 +522,11 @@ unsafe fn unguard_remaining_page_blocks(page_ptr: PagePtr) {
             return;
         }
         let block_size = page_ptr.block_size().get();
-        if block_size <= crate::allocator::os::os_page_size_typed().get() {
+        if block_size <= os::page_size_typed().get() {
             return;
         }
         let handed_out = block_size * usize::from((*page).capacity);
-        crate::allocator::os::os_unprotect(page_ptr.start().as_ptr(), handed_out);
+        os::unprotect(page_ptr.start().as_ptr(), handed_out);
     }
 }
 
@@ -545,10 +550,9 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
         // mutate `arena_pages` or `os_abandoned_pages` across the handoff.
         // Previously abandoned pages acquire that ownership claim here.
         let owned = if unsafe { page_ptr.is_owned() } {
-            unsafe { crate::allocator::page::OwnedAbandonedPage::new_unchecked(page_ptr) }
+            unsafe { OwnedAbandonedPage::new_unchecked(page_ptr) }
         } else {
-            let abandoned =
-                unsafe { crate::allocator::page::AbandonedPage::new_unchecked(page_ptr) };
+            let abandoned = unsafe { AbandonedPage::new_unchecked(page_ptr) };
             let Ok(owned) = abandoned.try_claim_ownership() else {
                 alloc_debug_assert!(false);
                 return;
@@ -578,7 +582,7 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
             page_ptr.set_queue_next(None);
             page_ptr.set_queue_prev(None);
             page_ptr.set_theap(None);
-            crate::allocator::page::OwnedAbandonedPage::new_unchecked(page_ptr)
+            OwnedAbandonedPage::new_unchecked(page_ptr)
         }
     };
     // SAFETY: drain remote frees published before the epoch under the claimed abandoned
@@ -596,9 +600,9 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     // then goes through the null current-thread release path.
     unsafe {
         unguard_remaining_page_blocks(page_ptr);
-        page_ptr.set_used(crate::allocator::scalar::UsedBlockCount::new(0));
-        let abandoned = crate::allocator::page::AbandonedPage::new_unchecked(owned.page());
-        let all_free = crate::allocator::page::AllFreePage::from_abandoned_unchecked(abandoned);
+        page_ptr.set_used(UsedBlockCount::new(0));
+        let abandoned = AbandonedPage::new_unchecked(owned.page());
+        let all_free = AllFreePage::from_abandoned_unchecked(abandoned);
         let destroyed = all_free.release_to_arena(None);
         let _ = destroyed.page();
     }
@@ -617,7 +621,7 @@ impl OwnedHeap {
     #[inline(never)]
     pub(crate) unsafe fn destroy_pages(&self) {
         let heap_ptr = self.ptr();
-        for arena in unsafe { crate::allocator::arena::ArenaRingIter::for_heap(heap_ptr, 0) } {
+        for arena in unsafe { ArenaRingIter::for_heap(heap_ptr, 0) } {
             // SAFETY: the destroy epoch keeps this registered arena and the heap's published table
             // for it live; the page bitmap is traversed synchronously.
             if let Some(arena_pages) = unsafe { heap_ptr.arena_pages(arena) } {
@@ -639,7 +643,7 @@ impl OwnedHeap {
         }
 
         if DEBUG_MODE {
-            for arena_idx in ArenaIndex::iter_up_to(crate::allocator::config::MAX_ARENAS) {
+            for arena_idx in ArenaIndex::iter_up_to(MAX_ARENAS) {
                 let arena_pages = unsafe {
                     heap_ptr
                         .arena_pages_slot(arena_idx)
@@ -653,7 +657,7 @@ impl OwnedHeap {
             }
             alloc_debug_assert!(unsafe { heap_ptr.os_abandoned_is_empty() });
             for i in 0..BIN_COUNT {
-                let Some(bin) = crate::allocator::scalar::Bin::new(i as u16) else {
+                let Some(bin) = Bin::new(i as u16) else {
                     alloc_debug_assert!(false);
                     continue;
                 };
@@ -741,7 +745,7 @@ impl HeapPtr {
 
         // 1. Check all arena-backed pages registered to this heap via its per-arena
         // bitmaps (atomic reads; never touches `target_page`).
-        for arena in unsafe { crate::allocator::arena::ArenaRingIter::for_heap(self, 0) } {
+        for arena in unsafe { ArenaRingIter::for_heap(self, 0) } {
             // SAFETY: `self` and every registered arena remain live for this lookup.
             let Some(arena_pages) = (unsafe { self.arena_pages(arena) }) else {
                 continue;
@@ -771,7 +775,7 @@ impl HeapPtr {
         // local thread heap for `self` without initializing a new thread heap.
         // SAFETY: reading thread-initialization state and peeking the current
         // thread's own `theap` for `self` is exclusively thread-local.
-        if unsafe { crate::allocator::init::thread_is_initialized() }
+        if unsafe { thread_is_initialized() }
             && let Some(theap) = unsafe { self.theap_peek() }
             && unsafe { theap.is_initialized() && theap.page_count() > 0 }
         {
@@ -779,9 +783,7 @@ impl HeapPtr {
                 // SAFETY: `theap` is exclusively owned by the calling thread,
                 // so every page on its queues is live and cannot be unmapped
                 // concurrently.
-                let queue = unsafe {
-                    theap.page_queue(crate::allocator::scalar::Bin::new_unchecked(bin as u16))
-                };
+                let queue = unsafe { theap.page_queue(Bin::new_unchecked(bin as u16)) };
                 if unsafe { queue.iter() }.any(|page| page == target_page) {
                     return true;
                 }
@@ -800,10 +802,7 @@ impl HeapPtr {
     /// key `key` is currently unset for this thread. Its subprocess association,
     /// locks, and list metadata must remain live and stable through the call.
     #[inline(never)]
-    unsafe fn init_theap_slot(
-        self,
-        key: crate::allocator::scalar::ThreadLocalKey,
-    ) -> Option<ThreadHeapPtr> {
+    unsafe fn init_theap_slot(self, key: ThreadLocalKey) -> Option<ThreadHeapPtr> {
         // Reserve this current-thread slot before allocating the thread heap
         // so final publication cannot fail due to slot-table growth.
         if !key.reserve() {
@@ -837,7 +836,7 @@ impl HeapPtr {
     pub(crate) unsafe fn peek_theap(self) -> Option<ThreadHeapPtr> {
         unsafe {
             if self.is_main() {
-                Some(crate::allocator::init::main_theap_safe())
+                Some(main_theap_safe())
             } else {
                 self.theap_key().and_then(ThreadLocalKey::load)
             }
@@ -851,7 +850,7 @@ impl HeapPtr {
     #[inline(never)]
     pub(crate) unsafe fn get_or_init_theap(self) -> Option<ThreadHeapPtr> {
         let theap = if self.is_main() {
-            crate::allocator::init::main_theap_safe()
+            main_theap_safe()
         } else {
             let Some(key) = (unsafe { self.theap_key() }) else {
                 alloc_debug_assert!(false);
@@ -877,7 +876,7 @@ impl HeapPtr {
 /// thread. The returned heap, when non-null, owns initialized metadata linked
 /// into its subprocess and must later be released through heap destruction.
 pub(crate) unsafe fn heap_create() -> *mut HeapMeta {
-    crate::allocator::init::thread_init();
+    thread_init();
     let heap_main_ptr = heap_main();
     // SAFETY: `heap_main` is the initialized allocation owner. The construction
     // contract keeps allocator callbacks and state valid; a nonnull result is
@@ -964,7 +963,7 @@ pub(crate) unsafe fn heap_destroy(heap: *mut HeapMeta) {
 /// `heap` must be exclusively owned by the calling thread. `p` may be null or
 /// arbitrary.
 pub(crate) unsafe fn heap_contains(heap: *const HeapMeta, p: *const c_void) -> bool {
-    let Some(target_page) = (unsafe { lookup_registered_page(p) }) else {
+    let Some(target_page) = (unsafe { page_map::lookup_registered(p) }) else {
         return false;
     };
     let Some(heap_ptr) = HeapPtr::new(heap.cast_mut()) else {
@@ -983,7 +982,7 @@ pub(crate) unsafe fn check_owned(p: *const c_void) -> bool {
     // Only read the immortal atomic page map; never dereference the returned
     // page metadata pointer, which could be unmapped concurrently by another
     // thread.
-    unsafe { lookup_registered_page(p) }.is_some()
+    unsafe { page_map::lookup_registered(p) }.is_some()
 }
 
 #[cfg(test)]

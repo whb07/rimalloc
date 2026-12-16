@@ -901,7 +901,7 @@ pub mod api {
         // Refuse a region that is too small before anything is put in it.
         let reserve = if fixed_region {
             // SAFETY: `init` set up the platform's memory configuration.
-            crate::allocator::page_map::page_map_reserve_bound(end - begin)
+            crate::allocator::page_map::reserve_bound(end - begin)
         } else {
             0
         };
@@ -919,9 +919,8 @@ pub mod api {
         let carve_scope = fixed_region.then(|| CARVE.enter(start, end, is_zero));
         // SAFETY: the process is initialized, the caller owns the range, and
         // the lock keeps other threads from creating the page map.
-        let mapped = unsafe {
-            crate::allocator::page_map::page_map_ensure_range(start.as_ptr(), end - begin)
-        };
+        let mapped =
+            unsafe { crate::allocator::page_map::ensure_range(start.as_ptr(), end - begin) };
         let arena_begin = carve_scope.map_or(begin, super::CarveScope::finish);
 
         // One arena has a largest size, so a larger region becomes several. A

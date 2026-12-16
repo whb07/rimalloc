@@ -3,7 +3,10 @@
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use super::block_next;
 use super::{Block, BlockPtr};
+#[cfg(feature = "bench-diagnostics")]
+use crate::allocator::bench_diagnostics;
 use crate::allocator::page::{
     BatchValidationError, OwnedAbandonedPage, PageFreeListOwner, RemoteFreeBatch,
 };
@@ -148,7 +151,7 @@ impl PublishedRemoteHead {
         page: &OwnedAbandonedPage,
     ) -> (PublishedRemoteHead, Option<DetachedRemoteList>) {
         let page_ptr = page.page();
-        let next = unsafe { crate::allocator::block::block_next(page_ptr, self.0) };
+        let next = unsafe { block_next(page_ptr, self.0) };
         let Some(tail) = BlockPtr::new(next) else {
             return (self, None);
         };
@@ -235,7 +238,7 @@ impl AtomicThreadFree {
             },
             Err(observed) => {
                 #[cfg(feature = "bench-diagnostics")]
-                crate::allocator::bench_diagnostics::remote_free_cas_retry();
+                bench_diagnostics::remote_free_cas_retry();
                 RemotePushResult::Retry {
                     observed: ThreadFreeWord::from_raw(observed),
                 }

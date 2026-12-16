@@ -3,8 +3,17 @@
 use core::mem;
 use core::ptr;
 
+use crate::allocator::alloc::zalloc;
 use crate::allocator::block::Block;
+use crate::allocator::block::{
+    AvailableFreeList, BlockPtr, LocalFreeList, PageKeys, ThreadFreeWord,
+};
+use crate::allocator::free::free;
 use crate::allocator::page::Page;
+use crate::allocator::page::{
+    LocalPage, PageOwnerId, PagePtr, RemoteFreeBatch, detach_local_free_batch,
+};
+use crate::allocator::scalar::UsedBlockCount;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageBatchKind {
@@ -34,7 +43,7 @@ struct RawAlloc<T> {
 
 impl<T> RawAlloc<T> {
     unsafe fn zalloc_array(count: usize) -> Option<Self> {
-        let p = crate::allocator::alloc::zalloc(count * mem::size_of::<T>()).cast::<T>();
+        let p = zalloc(count * mem::size_of::<T>()).cast::<T>();
         ptr::NonNull::new(p).map(|ptr| Self { ptr })
     }
 
@@ -51,7 +60,7 @@ impl<T> RawAlloc<T> {
 
 impl<T> Drop for RawAlloc<T> {
     fn drop(&mut self) {
-        unsafe { crate::allocator::free::free(self.ptr.as_ptr().cast()) };
+        unsafe { free(self.ptr.as_ptr().cast()) };
     }
 }
 
@@ -85,16 +94,16 @@ impl PageBatchBenchFixture {
         };
         unsafe {
             let page_raw = page_storage.as_ptr();
-            let page = crate::allocator::page::PagePtr::from_non_null(page_storage.ptr);
+            let page = PagePtr::from_non_null(page_storage.ptr);
             (*page_raw).capacity = block_count as u16;
             (*page_raw).reserved = block_count as u16;
             (*page_raw).block_size = mem::size_of::<Block>();
             (*page_raw).start = blocks.as_ptr().cast();
-            page.set_keys(crate::allocator::block::PageKeys::disabled());
+            page.set_keys(PageKeys::disabled());
             page.thread_id_cell()
-                .store_owner(crate::allocator::page::PageOwnerId::Thread(thread_id));
+                .store_owner(PageOwnerId::Thread(thread_id));
             page.thread_free_cell()
-                .store_relaxed(crate::allocator::block::ThreadFreeWord::owned_empty());
+                .store_relaxed(ThreadFreeWord::owned_empty());
             ptr::write(
                 fixture_storage.as_ptr(),
                 Self {
@@ -109,12 +118,12 @@ impl PageBatchBenchFixture {
         fixture_storage.into_raw()
     }
 
-    fn page(&self) -> crate::allocator::page::PagePtr {
-        crate::allocator::page::PagePtr::from_non_null(self.page_storage.ptr)
+    fn page(&self) -> PagePtr {
+        PagePtr::from_non_null(self.page_storage.ptr)
     }
 
-    fn block(&self, slot: usize) -> crate::allocator::block::BlockPtr {
-        unsafe { crate::allocator::block::BlockPtr::new_unchecked(self.blocks.as_ptr().add(slot)) }
+    fn block(&self, slot: usize) -> BlockPtr {
+        unsafe { BlockPtr::new_unchecked(self.blocks.as_ptr().add(slot)) }
     }
 
     unsafe fn link_range(&self, start: usize, len: usize) {
@@ -140,26 +149,22 @@ impl PageBatchBenchFixture {
         };
         let page = self.page();
         unsafe {
-            page.set_used(crate::allocator::scalar::UsedBlockCount::new(
-                if self.kind == PageBatchKind::Remote {
-                    self.len as u16
-                } else {
-                    0
-                },
-            ));
+            page.set_used(UsedBlockCount::new(if self.kind == PageBatchKind::Remote {
+                self.len as u16
+            } else {
+                0
+            }));
             if self.kind == PageBatchKind::Remote {
-                page.set_free(crate::allocator::block::AvailableFreeList::empty());
+                page.set_free(AvailableFreeList::empty());
                 page.set_local_free(match destination {
-                    Some(head) => crate::allocator::block::LocalFreeList::from_head(head),
-                    None => crate::allocator::block::LocalFreeList::empty(),
+                    Some(head) => LocalFreeList::from_head(head),
+                    None => LocalFreeList::empty(),
                 });
             } else {
-                page.set_local_free(crate::allocator::block::LocalFreeList::from_head(
-                    self.block(0),
-                ));
+                page.set_local_free(LocalFreeList::from_head(self.block(0)));
                 page.set_free(match destination {
-                    Some(head) => crate::allocator::block::AvailableFreeList::from_head(head),
-                    None => crate::allocator::block::AvailableFreeList::empty(),
+                    Some(head) => AvailableFreeList::from_head(head),
+                    None => AvailableFreeList::empty(),
                 });
             }
         }
@@ -171,11 +176,9 @@ impl PageBatchBenchFixture {
             unsafe { page.collect_free_lists(true) };
             return true;
         }
-        let owner = unsafe { crate::allocator::page::LocalPage::new_unchecked(page) };
+        let owner = unsafe { LocalPage::new_unchecked(page) };
         if self.kind == PageBatchKind::Local {
-            let Ok(Some(batch)) =
-                (unsafe { crate::allocator::page::detach_local_free_batch(&owner) })
-            else {
+            let Ok(Some(batch)) = (unsafe { detach_local_free_batch(&owner) }) else {
                 return false;
             };
             let available = unsafe { page.free() };
@@ -184,12 +187,7 @@ impl PageBatchBenchFixture {
             true
         } else {
             let Ok(batch) = (unsafe {
-                crate::allocator::page::RemoteFreeBatch::from_detached(
-                    page,
-                    self.block(0),
-                    page.capacity(),
-                    page.used(),
-                )
+                RemoteFreeBatch::from_detached(page, self.block(0), page.capacity(), page.used())
             }) else {
                 return false;
             };

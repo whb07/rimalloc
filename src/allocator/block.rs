@@ -13,6 +13,7 @@ use crate::allocator::options::error_message;
 use crate::allocator::page::{AvailablePage, LocalPage, PagePtr};
 use crate::allocator::ptr::{UserPtr, define_ptr_wrapper};
 use crate::allocator::scalar::DiagnosticError;
+use crate::allocator::tracking;
 
 pub(crate) use atomic::{
     AtomicThreadFree, DetachedRemoteList, PublishedRemoteHead, ThreadFreeOwner, ThreadFreeWord,
@@ -252,7 +253,7 @@ pub(crate) unsafe fn block_next_with_keys(
     keys: PageKeys,
 ) -> *mut Block {
     unsafe {
-        crate::allocator::tracking::track_mem_defined(block.as_ptr(), size_of::<Block>());
+        tracking::mem_defined(block.as_ptr(), size_of::<Block>());
     }
     let link = unsafe { EncodedWord::read_from(block) };
     // Derive the decoded next block's provenance from `(*page).start` (the
@@ -266,7 +267,7 @@ pub(crate) unsafe fn block_next_with_keys(
         link.as_unencoded(provenance)
     };
     unsafe {
-        crate::allocator::tracking::track_mem_noaccess(block.as_ptr(), size_of::<Block>());
+        tracking::mem_noaccess(block.as_ptr(), size_of::<Block>());
     }
     next
 }
@@ -281,7 +282,7 @@ pub(crate) unsafe fn set_block_next_with_keys(
     keys: PageKeys,
 ) {
     unsafe {
-        crate::allocator::tracking::track_mem_undefined(block.as_ptr(), size_of::<Block>());
+        tracking::mem_undefined(block.as_ptr(), size_of::<Block>());
     }
     let link = if ENCODE_FREELIST {
         EncodedWord::encode_block(next, page, keys)
@@ -290,7 +291,7 @@ pub(crate) unsafe fn set_block_next_with_keys(
     };
     unsafe { link.write_to(block) };
     unsafe {
-        crate::allocator::tracking::track_mem_noaccess(block.as_ptr(), size_of::<Block>());
+        tracking::mem_noaccess(block.as_ptr(), size_of::<Block>());
     }
 }
 

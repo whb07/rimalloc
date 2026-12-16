@@ -5,9 +5,7 @@ mod storage;
 
 #[cfg(rimalloc_os_process)]
 pub(crate) use diagnostics::write_diagnostic_message;
-pub(crate) use diagnostics::{
-    assert_fail, error_message, options_print, verbose_message, warning_message,
-};
+pub(crate) use diagnostics::{assert_fail, error_message, print, verbose_message, warning_message};
 #[cfg(test)]
 pub(crate) use storage::OptionOverrides;
 
@@ -67,7 +65,7 @@ impl OptionId {
 }
 
 #[inline(never)]
-pub(crate) fn options_init() {
+pub(crate) fn init() {
     for option in storage::all_options() {
         let _ = option.get();
     }
@@ -87,10 +85,10 @@ pub(crate) fn options_init() {
 }
 
 #[inline(never)]
-pub(crate) fn options_post_init() {
+pub(crate) fn post_init() {
     diagnostics::add_stderr_output();
     if OptionId::Verbose.is_enabled() {
-        options_print();
+        print();
     }
 }
 

@@ -4,11 +4,17 @@
 //! collect the remote free list, then either free, reclaim, reabandon, or
 //! release ownership back to the thread-free word.
 
+#[cfg(feature = "bench-diagnostics")]
+use crate::allocator::bench_diagnostics;
+use crate::allocator::block::{PublishedRemoteHead, ThreadFreeOwner, ThreadFreeWord};
 use crate::allocator::init::thread_is_initialized;
 use crate::allocator::page::{
     AbandonedDisposition, ActivePage, DestroyedPage, MEDIUM_MAX_OBJ_SIZE, OwnedAbandonedPage,
     bin_from_block_size,
 };
+use crate::allocator::policy::{CompatPolicy, ReclaimContext, RemoteCollectMode};
+use crate::allocator::scalar::{BlockSize, PageReclaimLimit, PageReclaimOnFree};
+use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::internal::{DEBUG_MODE, alloc_debug_assert};
 
 impl OwnedAbandonedPage {
@@ -49,13 +55,13 @@ impl OwnedAbandonedPage {
     /// terminal disposition.
     unsafe fn try_reabandon_mapped(self) -> Result<AbandonedDisposition, Self> {
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::reabandon_attempt();
+        bench_diagnostics::reabandon_attempt();
         let page_ptr = self.page();
         // SAFETY: the unique claimed witness keeps the initialized used/reserved
         // fields live and stable while protocol remote publication may continue.
         if unsafe { page_ptr.is_mostly_used() } {
             #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::reabandon_fail_mostly_used();
+            bench_diagnostics::reabandon_fail_mostly_used();
             return Err(self);
         }
         // SAFETY: the contract keeps this claimed page's MemId field initialized,
@@ -63,14 +69,14 @@ impl OwnedAbandonedPage {
         let memid = unsafe { page_ptr.memid() };
         let Some(arena_memid) = memid.as_arena() else {
             #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::reabandon_fail_non_arena();
+            bench_diagnostics::reabandon_fail_non_arena();
             return Err(self);
         };
         // SAFETY: the unique claim keeps the atomic owner/flag word live; protocol
         // remote-head publication does not change its mapped-abandoned flag.
         if unsafe { page_ptr.is_abandoned_mapped() } {
             #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::reabandon_fail_already_mapped();
+            bench_diagnostics::reabandon_fail_already_mapped();
             return Err(self);
         }
 
@@ -84,9 +90,9 @@ impl OwnedAbandonedPage {
         #[cfg(feature = "bench-diagnostics")]
         {
             if reabandoned.is_ok() {
-                crate::allocator::bench_diagnostics::reabandon_success();
+                bench_diagnostics::reabandon_success();
             } else {
-                crate::allocator::bench_diagnostics::reabandon_fail_arena_reject();
+                bench_diagnostics::reabandon_fail_arena_reject();
             }
         }
         reabandoned
@@ -110,10 +116,7 @@ impl OwnedAbandonedPage {
     /// the claim into `StillAbandoned`; nested collection may instead consume it
     /// into `Destroyed` or `Mapped`, after which this function performs no page
     /// access.
-    unsafe fn release_ownership(
-        mut self,
-        mut tf_expect: crate::allocator::block::ThreadFreeWord,
-    ) -> AbandonedDisposition {
+    unsafe fn release_ownership(mut self, mut tf_expect: ThreadFreeWord) -> AbandonedDisposition {
         // SAFETY: the unique claimed witness and function contract keep the page's
         // initialized state and atomic thread-free field live. Snapshot the atomic
         // field only after validating the exact abandoned, owned, non-all-free state.
@@ -126,18 +129,18 @@ impl OwnedAbandonedPage {
         };
 
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::ownership_release_cas_attempt();
+        bench_diagnostics::ownership_release_cas_attempt();
         // SAFETY: `atomic_tf` projects the retained live page's thread-free word;
         // `tf_expect` is the caller-provided owned observation and each failed CAS
         // refreshes it before the retry body examines the newly published head.
         while let Err(observed) = atomic_tf.release_ownership(tf_expect) {
             tf_expect = observed;
             #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::ownership_release_cas_retry();
+            bench_diagnostics::ownership_release_cas_retry();
             alloc_debug_assert!(tf_expect.is_owned());
             while tf_expect.head().is_some() {
                 #[cfg(feature = "bench-diagnostics")]
-                crate::allocator::bench_diagnostics::ownership_release_nested_collection();
+                bench_diagnostics::ownership_release_nested_collection();
                 // SAFETY: the retained unique claim keeps the page, encoded links,
                 // keys, counts, and backing stable while the observed remote head is
                 // collected into its abandoned-page free lists.
@@ -159,7 +162,7 @@ impl OwnedAbandonedPage {
                 tf_expect = atomic_tf.load_relaxed();
             }
             #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::ownership_release_cas_attempt();
+            bench_diagnostics::ownership_release_cas_attempt();
         }
         AbandonedDisposition::StillAbandoned
     }
@@ -177,11 +180,11 @@ impl OwnedAbandonedPage {
     /// reclaim-on-free policy for this operation.
     unsafe fn try_reclaim(
         self,
-        block_size: crate::allocator::scalar::BlockSize,
-        reclaim_on_free: crate::allocator::scalar::PageReclaimOnFree,
+        block_size: BlockSize,
+        reclaim_on_free: PageReclaimOnFree,
     ) -> Result<ActivePage, Self> {
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::abandoned_reclaim_attempt();
+        bench_diagnostics::abandoned_reclaim_attempt();
 
         // SAFETY: the unique claimed page remains live with stable owner, used count, geometry,
         // MemId, and associated-heap metadata while this epoch validates its invariants.
@@ -199,7 +202,7 @@ impl OwnedAbandonedPage {
         // SAFETY: allocator lifecycle keeps the current thread-state slot initialized and readable.
         if !unsafe { thread_is_initialized() } {
             #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::abandoned_reclaim_fail_thread_uninit();
+            bench_diagnostics::abandoned_reclaim_fail_thread_uninit();
             return Err(self);
         }
 
@@ -208,7 +211,7 @@ impl OwnedAbandonedPage {
         // transition.
         let Some(associated) = (unsafe { page_ptr.associated_theap_peek() }) else {
             #[cfg(feature = "bench-diagnostics")]
-            crate::allocator::bench_diagnostics::abandoned_reclaim_fail_no_theap();
+            bench_diagnostics::abandoned_reclaim_fail_no_theap();
             return Err(self);
         };
 
@@ -219,34 +222,30 @@ impl OwnedAbandonedPage {
         let (owner, max_reclaim) = unsafe {
             if !associated.allow_page_reclaim() {
                 #[cfg(feature = "bench-diagnostics")]
-                crate::allocator::bench_diagnostics::abandoned_reclaim_fail_reclaim_disabled();
+                bench_diagnostics::abandoned_reclaim_fail_reclaim_disabled();
                 return Err(self);
             }
 
-            let mut max_reclaim = crate::allocator::scalar::PageReclaimLimit::Bounded(0);
-            if associated.as_ptr() == page_ptr.theap_raw() {
+            let max_reclaim = if associated.as_ptr() == page_ptr.theap_raw() {
                 let context = if associated.tld_local().is_in_threadpool() {
-                    crate::allocator::policy::ReclaimContext::ThreadPool
+                    ReclaimContext::ThreadPool
                 } else {
-                    crate::allocator::policy::ReclaimContext::SameThreadHeap
+                    ReclaimContext::SameThreadHeap
                 };
-                max_reclaim = crate::allocator::policy::CompatPolicy::reclaim_limit(context);
+                CompatPolicy::reclaim_limit(context)
             } else if reclaim_on_free.is_cross_thread_allowed()
                 && !associated.tld_local().is_in_threadpool()
                 && !page_ptr.is_mostly_used()
                 && page_ptr.memid().is_arena()
             {
-                max_reclaim = crate::allocator::policy::CompatPolicy::reclaim_limit(
-                    crate::allocator::policy::ReclaimContext::CrossThreadHeap,
-                );
-            }
-            (
-                crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(associated),
-                max_reclaim,
-            )
+                CompatPolicy::reclaim_limit(ReclaimContext::CrossThreadHeap)
+            } else {
+                PageReclaimLimit::Bounded(0)
+            };
+            (ThreadHeapLocal::new_unchecked(associated), max_reclaim)
         };
 
-        if let crate::allocator::scalar::PageReclaimLimit::Bounded(max_reclaim) = max_reclaim {
+        if let PageReclaimLimit::Bounded(max_reclaim) = max_reclaim {
             // SAFETY: `owner` retains the live current-thread heap witness. The validated block
             // size selects its matching live queue, whose count remains stable under exclusive
             // local access.
@@ -256,7 +255,7 @@ impl OwnedAbandonedPage {
             };
             if !within_limit {
                 #[cfg(feature = "bench-diagnostics")]
-                crate::allocator::bench_diagnostics::abandoned_reclaim_fail_queue_limit();
+                bench_diagnostics::abandoned_reclaim_fail_queue_limit();
                 return Err(self);
             }
         }
@@ -273,7 +272,7 @@ impl OwnedAbandonedPage {
             active
         };
         #[cfg(feature = "bench-diagnostics")]
-        crate::allocator::bench_diagnostics::abandoned_reclaim_success();
+        bench_diagnostics::abandoned_reclaim_success();
         Ok(active)
     }
 
@@ -305,7 +304,7 @@ impl OwnedAbandonedPage {
     #[inline(never)]
     pub(super) unsafe fn collect_after_remote_free(
         self,
-        published: crate::allocator::block::PublishedRemoteHead,
+        published: PublishedRemoteHead,
     ) -> AbandonedDisposition {
         // SAFETY: the unique claim keeps this page's initialized state, backing,
         // owner word, and block-size field live and stable while protocol remote
@@ -320,39 +319,32 @@ impl OwnedAbandonedPage {
         let block_size = block_size_typed.get();
 
         let mt_free = published.head();
-        let expected_thread_free =
-            match crate::allocator::policy::CompatPolicy::remote_collect_mode(block_size_typed) {
-                crate::allocator::policy::RemoteCollectMode::PartialKeepPublishedHead => {
-                    // SAFETY: the claimed owner and matching captured publication keep
-                    // its link and tail structurally valid. Newer pushes may prepend but
-                    // cannot mutate that tail; no competing collector or page transition
-                    // can race this partial collection. The policy requires at least 16
-                    // reserved blocks before using the partial path.
-                    unsafe {
-                        alloc_debug_assert!(page_ptr.reserved().get() >= 16);
-                        self.collect_remote_tail(published);
-                    }
-                    crate::allocator::block::ThreadFreeWord::from_parts(
-                        Some(mt_free),
-                        crate::allocator::block::ThreadFreeOwner::Owned,
-                    )
+        let expected_thread_free = match CompatPolicy::remote_collect_mode(block_size_typed) {
+            RemoteCollectMode::PartialKeepPublishedHead => {
+                // SAFETY: the claimed owner and matching captured publication keep
+                // its link and tail structurally valid. Newer pushes may prepend but
+                // cannot mutate that tail; no competing collector or page transition
+                // can race this partial collection. The policy requires at least 16
+                // reserved blocks before using the partial path.
+                unsafe {
+                    alloc_debug_assert!(page_ptr.reserved().get() >= 16);
+                    self.collect_remote_tail(published);
                 }
-                crate::allocator::policy::RemoteCollectMode::FullDetach => {
-                    published.leave_published();
-                    // SAFETY: the unique abandoned-page claim keeps the complete
-                    // published chain, page-local lists, counts, keys, and backing live
-                    // while this full collection atomically detaches and consumes it.
-                    unsafe {
-                        self.collect_free_lists(false);
-                    }
-                    crate::allocator::block::ThreadFreeWord::from_parts(
-                        None,
-                        crate::allocator::block::ThreadFreeOwner::Owned,
-                    )
+                ThreadFreeWord::from_parts(Some(mt_free), ThreadFreeOwner::Owned)
+            }
+            RemoteCollectMode::FullDetach => {
+                published.leave_published();
+                // SAFETY: the unique abandoned-page claim keeps the complete
+                // published chain, page-local lists, counts, keys, and backing live
+                // while this full collection atomically detaches and consumes it.
+                unsafe {
+                    self.collect_free_lists(false);
                 }
-            };
+                ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned)
+            }
+        };
 
-        let reclaim_on_free = crate::allocator::policy::CompatPolicy::reclaim_on_free_mode();
+        let reclaim_on_free = CompatPolicy::reclaim_on_free_mode();
         if DEBUG_MODE {
             // SAFETY: the retained unique claim keeps the page's initialized flags
             // and counts readable for these debug-only consistency checks.

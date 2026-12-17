@@ -1,11 +1,11 @@
 //! Block padding canary verification and shrinking.
 
-use crate::allocator::block::{BlockPtr, PaddingCanary, PaddingDelta, PaddingPtr};
+use crate::allocator::block::{PaddingCanary, PaddingDelta, PaddingPtr};
 use crate::allocator::config::{
     DEBUG_PADDING_BYTE, MAX_ALIGN_SIZE, PADDING_CHECK, PADDING_ENABLED,
 };
+use crate::allocator::free::validation::LiveBlock;
 use crate::allocator::options::error_message;
-use crate::allocator::page::PageRef;
 use crate::allocator::scalar::{DiagnosticError, UsableSize};
 use crate::allocator::tracking;
 use crate::internal::alloc_debug_assert;
@@ -22,24 +22,23 @@ struct PaddingFailure {
     wrong_offset: usize,
 }
 
-impl PageRef<'_> {
-    /// Decode one allocated block's padding trailer into its stored delta and page
+impl LiveBlock<'_> {
+    /// Decode the block's padding trailer into its stored delta and the page's
     /// usable block size, or `Err(block_size)` if the canary or delta is invalid.
-    ///
-    /// # Safety
-    /// `self` must identify live initialized page metadata and `block` must be the
-    /// aligned start of a live allocated block owned by that page.
-    pub(super) unsafe fn decode_padding(self, block: BlockPtr) -> Result<DecodedPadding, usize> {
+    pub(super) fn decode_padding(self) -> Result<DecodedPadding, usize> {
+        let block = self.block();
+        // SAFETY: the trailer is the last bytes of the block's usable area, part
+        // of the live allocation.
         let (block_size, delta, canary_ok) = unsafe {
-            let usable_size = self.usable_block_size();
+            let usable_size = self.page().usable_block_size();
             let padding = PaddingPtr::from_block_usable(block, usable_size);
             let padding_ptr = padding.as_ptr();
             tracking::mem_defined(padding_ptr, PaddingPtr::SIZE);
             let metadata = padding.read();
             let delta = metadata.delta().get() as usize;
-            let keys = self.keys();
-            let canary_ok =
-                PaddingCanary::from_page_block_keys(self.ptr(), block, keys) == metadata.canary();
+            let keys = self.page().keys();
+            let canary_ok = PaddingCanary::from_page_block_keys(self.page().ptr(), block, keys)
+                == metadata.canary();
             tracking::mem_noaccess(padding_ptr, PaddingPtr::SIZE);
             (usable_size.get(), delta, canary_ok)
         };
@@ -50,20 +49,17 @@ impl PageRef<'_> {
         }
     }
 
+    /// Shrink the padding delta so at least `min_size` bytes are reported
+    /// usable, when the page's block size permits it. Any delta is safe: a
+    /// decoded one is checked against the block size before it is used.
     #[inline]
-    /// Shrink the logical padding delta so at least `min_size` bytes are reported
-    /// usable when the page's physical block size permits it.
-    ///
-    /// # Safety
-    /// When padding is enabled, `self` must identify live initialized page metadata
-    /// and `block` must be the aligned start of a live allocated block owned by that
-    /// page.
-    pub(crate) unsafe fn shrink_padding(self, block: BlockPtr, min_size: usize) {
+    pub(crate) fn shrink_padding(self, min_size: usize) {
+        let block = self.block();
         if !PADDING_ENABLED {
             return;
         }
 
-        let decoded = unsafe { self.decode_padding(block) };
+        let decoded = self.decode_padding();
         alloc_debug_assert!(decoded.is_ok());
         let Ok(DecodedPadding {
             block_size: bsize,
@@ -84,6 +80,8 @@ impl PageRef<'_> {
         let new_delta = bsize - min_size;
         alloc_debug_assert!(new_delta < bsize);
         let usable = UsableSize::new(bsize);
+        // SAFETY: the trailer is part of the live allocation, which is the
+        // caller's.
         unsafe {
             let padding = PaddingPtr::from_block_usable(block, usable);
             let padding_ptr = padding.as_ptr();
@@ -93,15 +91,14 @@ impl PageRef<'_> {
         }
     }
 
-    /// # Safety
-    ///
-    /// `self` must be a live initialized page and `block` must be a live allocated
-    /// block owned by that page.
-    unsafe fn verify_padding(self, block: BlockPtr) -> Result<(), PaddingFailure> {
+    /// Check the block's padding: the canary, and the fill bytes between the
+    /// requested size and the trailer.
+    fn verify_padding(self) -> Result<(), PaddingFailure> {
+        let block = self.block();
         let DecodedPadding {
             block_size: bsize,
             delta,
-        } = match unsafe { self.decode_padding(block) } {
+        } = match self.decode_padding() {
             Ok(decoded) => decoded,
             Err(block_size) => {
                 return Err(PaddingFailure {
@@ -112,8 +109,10 @@ impl PageRef<'_> {
         };
         alloc_debug_assert!(bsize >= delta);
         let size = bsize - delta;
+        // SAFETY: `delta <= bsize` was checked, so the fill bytes lie inside the
+        // block's usable area, part of the live allocation.
         unsafe {
-            if !self.is_huge() {
+            if !self.page().is_huge() {
                 let fill = block.as_ptr().cast::<u8>().add(size);
                 let maxpad = delta.min(MAX_ALIGN_SIZE);
                 tracking::mem_defined(fill, maxpad);
@@ -133,11 +132,10 @@ impl PageRef<'_> {
         Ok(())
     }
 
-    /// # Safety
-    ///
-    /// When padding checks are enabled, `self` must be a live initialized page and
-    /// `block` must be a live allocated block owned by that page.
-    pub(super) unsafe fn check_padding(self, block: BlockPtr) {
+    /// Report a corrupted canary or overwritten fill bytes in the block's
+    /// padding, when padding checks are on.
+    pub(super) fn check_padding(self) {
+        let block = self.block();
         if !PADDING_ENABLED || !PADDING_CHECK {
             return;
         }
@@ -145,7 +143,7 @@ impl PageRef<'_> {
         if let Err(PaddingFailure {
             block_size,
             wrong_offset,
-        }) = unsafe { self.verify_padding(block) }
+        }) = self.verify_padding()
         {
             error_message(
                 DiagnosticError::Corruption,

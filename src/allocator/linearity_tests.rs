@@ -3,7 +3,7 @@ use static_assertions::assert_not_impl_any;
 use crate::allocator::block::atomic::{DetachedRemoteList, PublishedRemoteHead};
 use crate::allocator::block::{AvailableFreeList, LocalFreeList};
 use crate::allocator::free::validation::{
-    BlockForFree, FreeBlock, GuardedBlock, PointerLocation, PointerLookup, PoppedBlock,
+    BlockForFree, FreeBlock, GuardedBlock, LivePtr, LocatedPtr, PointerLookup, PoppedBlock,
     ValidatedFree,
 };
 use crate::allocator::page::batch::{LocalFreeBatch, RemoteFreeBatch};
@@ -15,10 +15,11 @@ use crate::allocator::page::states::{
 };
 
 assert_not_impl_any!(GuardedBlock: Copy, Clone);
-assert_not_impl_any!(PointerLocation: Copy, Clone);
+assert_not_impl_any!(LivePtr<'static>: Copy, Clone);
+assert_not_impl_any!(LocatedPtr<'static>: Copy, Clone);
 assert_not_impl_any!(BlockForFree: Copy, Clone);
-assert_not_impl_any!(ValidatedFree: Copy, Clone);
-assert_not_impl_any!(PointerLookup: Copy, Clone);
+assert_not_impl_any!(ValidatedFree<'static>: Copy, Clone);
+assert_not_impl_any!(PointerLookup<'static>: Copy, Clone);
 
 assert_not_impl_any!(PoppedBlock: Copy, Clone);
 assert_not_impl_any!(FreeBlock: Copy, Clone);

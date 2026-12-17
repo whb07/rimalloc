@@ -2,7 +2,7 @@ use super::*;
 use crate::allocator::block::{
     AvailableFreeList, Block, BlockPtr, LocalFreeList, ThreadFreeOwner, ThreadFreeWord,
 };
-use crate::allocator::free::{PointerLocation, PointerLookup};
+use crate::allocator::free::{LivePtr, PointerLookup};
 use crate::allocator::init::current_thread_id;
 use crate::allocator::page::{
     FreePathKind, FreeRouteSnapshot, Page, PageFlags, PageOwnerId, PagePtr, PageThreadId, ThreadId,
@@ -116,20 +116,13 @@ fn free_validation_covers_interior_pointer_lookup() {
     unsafe {
         let page = fixture.page();
         let user = UserPtr::new_unchecked(fixture.user(0).as_ptr().cast::<u8>().add(1).cast());
-        let lookup = page.as_live().validate_block(user);
-
-        match lookup {
-            PointerLookup::Valid { location, .. } => match location {
-                PointerLocation::Interior { block, offset } => {
-                    assert_eq!(block.as_ptr(), fixture.block(0).as_ptr());
-                    assert_eq!(offset.0, 1);
-                }
-                PointerLocation::Guarded { .. } => {
-                    panic!("interior pointer did not produce an interior location")
-                }
-            },
-            _ => panic!("interior pointer lookup was not valid"),
-        }
+        let located = LivePtr::new_unchecked(page, user).locate_for_free();
+        assert!(
+            !located.is_guarded(),
+            "interior pointer was located as guarded"
+        );
+        assert_eq!(located.block().as_ptr(), fixture.block(0).as_ptr());
+        assert_eq!(located.offset().0, 1);
     }
 }
 
@@ -143,24 +136,13 @@ fn free_validation_covers_guarded_pointer_lookup() {
         let user =
             UserPtr::new_unchecked(fixture.user(0).as_ptr().add(core::mem::size_of::<Block>()));
 
-        let lookup = page.as_live().validate_block(user);
-        match lookup {
-            PointerLookup::Valid { location, .. } => {
-                assert!(location.is_guarded());
-                assert_eq!(location.block().as_ptr(), fixture.block(0).as_ptr());
-                assert_eq!(location.offset().0, core::mem::size_of::<Block>());
-                match location {
-                    PointerLocation::Guarded { block, offset } => {
-                        assert_eq!(block.block().as_ptr(), fixture.block(0).as_ptr());
-                        assert_eq!(offset.0, core::mem::size_of::<Block>());
-                    }
-                    PointerLocation::Interior { .. } => {
-                        panic!("guarded pointer did not produce a guarded location")
-                    }
-                }
-            }
-            _ => panic!("guarded pointer lookup was not valid"),
-        }
+        let located = LivePtr::new_unchecked(page, user).locate_for_free();
+        assert!(
+            located.is_guarded(),
+            "guarded pointer was not located as guarded"
+        );
+        assert_eq!(located.block().as_ptr(), fixture.block(0).as_ptr());
+        assert_eq!(located.offset().0, core::mem::size_of::<Block>());
         assert!(crate::allocator::block::BlockTag::is_guarded(
             fixture.block(0)
         ));
@@ -184,7 +166,7 @@ fn validated_free_of_a_guarded_allocation_marks_its_block_guarded() {
         let validated = validate_pointer(p, "free")
             .prepare_free()
             .expect("live guarded allocation");
-        assert!(validated.block.is_guarded());
+        assert!(validated.block().is_guarded());
         validated.free();
     })
     .join()
@@ -197,12 +179,9 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
 
     let mut local = FreeFixture::new(current_thread_owner(), PageFlags::new(0).unwrap());
     unsafe {
-        let validated = local
-            .page()
-            .as_live()
-            .validate_block(local.user(0))
-            .prepare_free()
-            .expect("local free validates");
+        let validated = LivePtr::new_unchecked(local.page(), local.user(0))
+            .locate_for_free()
+            .prepare_free();
         assert_eq!(validated.block().block().as_ptr(), local.block(0).as_ptr());
         assert!(matches!(
             local
@@ -213,7 +192,7 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
             FreePathKind::LocalFast
         ));
         assert!(matches!(
-            validated.page().snapshot_free_route(current),
+            validated.page().ptr().snapshot_free_route(current),
             FreeRouteSnapshot::LocalFast(_)
         ));
     }
@@ -226,12 +205,9 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     let remote_owner = PageOwnerId::Thread(ThreadId::new(remote_raw).expect("valid remote id"));
     let mut remote = FreeFixture::new(remote_owner, PageFlags::new(0).unwrap());
     unsafe {
-        let validated = remote
-            .page()
-            .as_live()
-            .validate_block(remote.user(0))
-            .prepare_free()
-            .expect("remote free validates");
+        let validated = LivePtr::new_unchecked(remote.page(), remote.user(0))
+            .locate_for_free()
+            .prepare_free();
         assert_eq!(validated.block().block().as_ptr(), remote.block(0).as_ptr());
         assert!(matches!(
             remote
@@ -242,25 +218,22 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
             FreePathKind::RemotePlain
         ));
         assert!(matches!(
-            validated.page().snapshot_free_route(current),
+            validated.page().ptr().snapshot_free_route(current),
             FreeRouteSnapshot::ForeignPlain(_)
         ));
     }
 
     let mut abandoned = FreeFixture::new(PageOwnerId::Abandoned, PageFlags::new(0).unwrap());
     unsafe {
-        let validated = abandoned
-            .page()
-            .as_live()
-            .validate_block(abandoned.user(0))
-            .prepare_free()
-            .expect("abandoned free validates");
+        let validated = LivePtr::new_unchecked(abandoned.page(), abandoned.user(0))
+            .locate_for_free()
+            .prepare_free();
         assert_eq!(
             validated.block().block().as_ptr(),
             abandoned.block(0).as_ptr()
         );
         assert!(matches!(
-            validated.page().snapshot_free_route(current),
+            validated.page().ptr().snapshot_free_route(current),
             FreeRouteSnapshot::Abandoned(_)
         ));
     }
@@ -321,7 +294,7 @@ fn free_checks_cover_double_free_detection() {
         let page = fixture.page();
         let block = fixture.block(0);
         page.as_held().set_free(AvailableFreeList::from_head(block));
-        assert!(page.as_live().scan_lists_for_double_free(block));
+        assert!(page.as_held().scan_lists_for_double_free(block));
     }
 }
 
@@ -394,7 +367,7 @@ fn validate_pointer_accepts_odd_offset_aligned_allocation() {
         let lookup = validate_pointer(p, "test_offset_aligned");
         assert!(matches!(
             lookup,
-            crate::allocator::free::PointerLookup::Valid { .. }
+            crate::allocator::free::PointerLookup::Valid(_)
         ));
         free(p);
     }

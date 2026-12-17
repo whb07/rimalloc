@@ -6,8 +6,8 @@ pub(crate) mod validation;
 
 pub(crate) use validation::FreeBlock;
 pub(crate) use validation::{
-    BlockForFree, BlockOffset, GuardedBlock, PointerLocation, PointerLookup, PoppedBlock,
-    ValidatedFree,
+    BlockForFree, BlockOffset, GuardedBlock, LiveBlock, LivePtr, LocatedPtr, PointerLookup,
+    PoppedBlock, ValidatedFree,
 };
 #[cfg(test)]
 mod tests;
@@ -32,7 +32,7 @@ use crate::allocator::os;
 #[cfg(rimalloc_c_malloc_fast)]
 use crate::allocator::page::OwnedAbandonedPage;
 use crate::allocator::page::{
-    ForeignPage, FreeRouteSnapshot, LocalClass, LocalPage, Page, PagePtr, PageRef,
+    ForeignPage, FreeRouteSnapshot, HeldPage, LocalClass, LocalPage, Page, PagePtr, PageRef,
     RemoteFreeTransition, bin_from_usable,
 };
 use crate::allocator::page_map;
@@ -56,77 +56,23 @@ pub(super) const fn block_offset(diff: usize, block_size: usize) -> usize {
     }
 }
 
-impl PageRef<'_> {
-    /// # Safety
-    /// - Pointer validity: `self` must be non-null and point to live initialized
-    ///   page metadata; `list` must be null or point to a readable, well-formed,
-    ///   terminating encoded list of aligned blocks from that page.
-    /// - Lifetime: `self` and the list head/links must remain live and stable for
-    ///   the traversal, or be a protocol-safe remote snapshot whose published links
-    ///   remain readable and are not relinked during the call.
-    /// - Aliasing: shared read-only access to page keys and list links is
-    ///   permitted; no mutable alias may race the traversal.
-    /// - Initialization: page keys and the encoded list must be initialized and
-    ///   well-formed (terminating, same-page).
-    /// - Ownership: caller retains ownership of page and list storage.
-    /// - Threading: concurrent local mutation is excluded; only protocol-safe
-    ///   remote-list publication of initialized links is permitted.
-    /// - Unwind: must not unwind; `elem` is used only for pointer comparison and
-    ///   need not be dereferenceable.
-    unsafe fn free_list_contains(self, list: Option<BlockPtr>, elem: BlockPtr) -> bool {
+impl HeldPage<'_> {
+    /// Whether `elem` is on the list that starts at `list`, which must be the
+    /// head of one of this page's own lists.
+    fn free_list_contains(self, list: Option<BlockPtr>, elem: BlockPtr) -> bool {
+        // SAFETY: the holder alone relinks the page's available and local
+        // lists, and a remote list only grows at its head: links already
+        // published are not rewritten. `elem` is only compared.
         unsafe { EncodedBlockIter::new(self.ptr(), list) }.any(|block| block == elem)
     }
 
-    /// # Safety
-    /// - Pointer validity: `self` must be a live initialized page and `user` must
-    ///   point into that page's backing allocation area.
-    /// - Lifetime: page backing, start, and block-size metadata must remain live and
-    ///   readable and stable through the call.
-    /// - Aliasing: shared read-only access to page geometry is permitted; no
-    ///   mutable alias may race the address-to-block calculation.
-    /// - Initialization: page start and block size must be initialized and the
-    ///   allocation area must contain `user`; block size must partition the page
-    ///   geometry so the derived block start is non-null and no later than `user`.
-    /// - Ownership: caller retains ownership of page and user storage.
-    /// - Threading: concurrent free/realloc or page teardown must not race.
-    /// - Unwind: must not unwind.
-    #[inline(never)]
-    unsafe fn block_start_for(self, user: UserPtr) -> BlockPtr {
-        let start = self.start();
-        let user_addr = user.as_ptr().addr();
-        let diff = user_addr.wrapping_sub(start.as_ptr().addr());
-        let block_size = self.block_size().get();
-        let adjust = block_offset(diff, block_size);
-        // SAFETY: the block start is a page block, so its address is nonzero.
-        unsafe { start.block_at(user_addr.wrapping_sub(adjust)) }
-    }
-
-    /// # Safety
-    /// - Pointer validity: `self` must be non-null live initialized page metadata;
-    ///   `block` must be a readable aligned block location in that page.
-    /// - Lifetime: page backing, initialized keys, local lists, and any remote
-    ///   snapshot must remain live and stable for the call; the block may already
-    ///   be free but must remain comparable.
-    /// - Aliasing: shared read-only access to keys/lists is permitted; no mutable
-    ///   alias may race the traversal.
-    /// - Initialization: page keys and local lists must be initialized and
-    ///   well-formed; remote snapshot must contain initialized readable links not
-    ///   relinked after publication.
-    /// - Ownership: caller must locally own the page or hold its abandoned-page
-    ///   claim; caller retains ownership.
-    /// - Threading: concurrent local mutation is excluded; only protocol atomic
-    ///   remote publication of initialized links is permitted.
-    /// - Unwind: diagnostic callback must not unwind.
-    unsafe fn scan_lists_for_double_free(self, block: BlockPtr) -> bool {
-        if unsafe {
-            self.free_list_contains(self.ptr().as_held().free().head(), block)
-                || self.free_list_contains(self.ptr().as_held().local_free().head(), block)
-                || self.free_list_contains(self.thread_free_head(), block)
-        } {
+    /// Whether `block` is on one of this page's free lists, with a report if so.
+    fn scan_lists_for_double_free(self, block: BlockPtr) -> bool {
+        if self.free_list_contains(self.free().head(), block)
+            || self.free_list_contains(self.local_free().head(), block)
+            || self.free_list_contains(self.thread_free_head(), block)
+        {
             let block_size = self.block_size().get();
-            // `block`/`block_size` are validated for the diagnostic; the
-            // registered error callback is synchronous, non-unwinding, and does
-            // not incompatibly reenter page/list mutation.
             error_message(
                 DiagnosticError::Recoverable,
                 format_args!(
@@ -139,20 +85,17 @@ impl PageRef<'_> {
         false
     }
 
-    /// # Safety
-    /// `self` must identify live initialized page metadata (pointer validity, lifetime, initialization)
-    /// and `block` must identify a readable, aligned block location in that page (pointer validity,
-    /// aliasing, initialization); the block may already be free. The page backing,
-    /// initialized encoded-list keys, and local free-list heads and links must remain readable and
-    /// stable for the call (lifetime, aliasing, ownership, threading). The caller must locally own the
-    /// page or hold its abandoned-page claim. Concurrent protocol remote-free publication may update
-    /// the remote head only after initializing each readable link and must not relink an
-    /// already-published node. Any registered diagnostic callback must not unwind.
-    unsafe fn check_double_free(self, block: BlockPtr) -> bool {
+    /// Whether `block`, which its owner says it is freeing, is in fact already
+    /// free. Checked only when free lists are encoded: a block whose first word
+    /// decodes to a pointer into this page is looked up in the page's lists.
+    fn check_double_free(self, block: LiveBlock<'_>) -> bool {
         if !ENCODE_FREELIST || (!SECURE_MODE && !DEBUG_MODE) {
             return false;
         }
 
+        let block = block.block();
+        // SAFETY: the block lies in a page's block area, so its first word is
+        // readable whether or not it is really still allocated.
         if let Some(next) = unsafe { block.next(self.ptr()) } {
             let next_raw = next.as_ptr();
             if !next_raw.addr().is_multiple_of(INTPTR_SIZE)
@@ -161,33 +104,40 @@ impl PageRef<'_> {
                 return false;
             }
         }
-        unsafe { self.scan_lists_for_double_free(block) }
+        self.scan_lists_for_double_free(block)
     }
+}
 
-    /// Return the usable size of one validated block, excluding padding or its
+impl LivePtr<'_> {
+    /// The start of the block the pointer is in.
+    #[inline(never)]
+    fn block_start(&self) -> BlockPtr {
+        let page = self.page();
+        let start = page.start();
+        let user_addr = self.user().as_ptr().addr();
+        let diff = user_addr.wrapping_sub(start.as_ptr().addr());
+        let adjust = block_offset(diff, page.block_size().get());
+        // SAFETY: the pointer is in one of the page's blocks, so rounding it
+        // down to a block boundary stays in the page's block area.
+        unsafe { start.block_at(user_addr.wrapping_sub(adjust)) }
+    }
+}
+
+impl LiveBlock<'_> {
+    /// The usable size of the allocation, excluding its padding or its
     /// trailing guard page as applicable.
-    ///
-    /// # Safety
-    /// `self` must identify live initialized page metadata with stable block-size
-    /// and usable-size fields (pointer validity, lifetime, initialization). When padding is enabled and
-    /// `is_guarded` is false, `block` must be the aligned start of a live block in `self` (pointer
-    /// validity, aliasing); its initialized padding trailer and the page keys used by its canary must
-    /// remain readable and stable (lifetime, aliasing, ownership, threading), with no concurrent free,
-    /// realloc, or user write to that trailer. When `is_guarded` is true, it must truthfully classify
-    /// the block and the page's block size must cover its trailing OS guard page; allocator OS-page
-    /// configuration must be initialized and stable. The page registration, metadata, and backing must
-    /// not be concurrently torn down or released. No unwind is expected.
-    pub(crate) unsafe fn usable_size_of(self, block: BlockPtr, is_guarded: bool) -> UsableSize {
-        if is_guarded {
-            let bsize = self.block_size().get();
+    pub(crate) fn usable_size(self) -> UsableSize {
+        let page = self.page();
+        if self.is_guarded() {
+            let bsize = page.block_size().get();
             let os_page_size = os::page_size();
             return UsableSize::new(bsize.saturating_sub(os_page_size));
         }
         if !PADDING_ENABLED {
-            return self.usable_block_size();
+            return page.usable_block_size();
         }
 
-        let decoded = unsafe { self.decode_padding(block) };
+        let decoded = self.decode_padding();
         alloc_debug_assert!(decoded.is_ok());
         if let Ok(DecodedPadding { block_size, delta }) = decoded {
             alloc_debug_assert!(delta <= block_size);
@@ -197,22 +147,43 @@ impl PageRef<'_> {
         }
     }
 
-    /// # Safety
-    /// `self` must identify the live owning page of the freed block (pointer validity,
-    /// lifetime, initialization, ownership). The page's usable-size and
-    /// block-size metadata must remain readable and stable (aliasing, threading), and the current
-    /// thread's heap stats must be live and exclusively mutable (ownership, threading). No unwind is
-    /// expected from stats helpers.
-    unsafe fn record_free_stat(self) {
+    /// Run padding validation, free-stat accounting, and sanitizer tracking on
+    /// a block that is being freed.
+    #[inline(always)]
+    fn account_and_track_free(self) {
+        if !self.is_guarded() {
+            self.check_padding();
+        }
+        self.page().record_free_stat();
+        if TRACK_ENABLED {
+            let usable = self.usable_size().get();
+            let poison_size = self.page().block_size().get();
+            // SAFETY: the block's own bytes, which its owner is giving back.
+            unsafe {
+                tracking::free_size(self.block().as_ptr(), usable);
+                tracking::mem_noaccess(self.block().as_ptr(), poison_size);
+            }
+        }
+    }
+}
+
+impl PageRef<'_> {
+    /// Take one freed block of this page out of the calling thread's
+    /// statistics.
+    fn record_free_stat(self) {
         if !STATS_ENABLED {
             return;
         }
 
+        // SAFETY: the slot holds the calling thread's default thread heap or
+        // the empty sentinel, both readable; an initialized one is this
+        // thread's, and only this thread touches its statistics.
         let theap = unsafe { default_theap() };
         if !unsafe { theap.as_ref().is_initialized() } {
             return;
         }
 
+        // SAFETY: as above.
         let stats = unsafe { theap.as_ref().stats() };
         let bsize = self.usable_block_size();
         if bsize.get() <= LARGE_MAX_OBJ_SIZE {
@@ -222,26 +193,6 @@ impl PageRef<'_> {
         } else {
             let page_block_size = self.block_size().get();
             stats.malloc_huge.decrease(page_block_size);
-        }
-    }
-
-    /// Run padding validation, free-stat accounting, and sanitizer tracking on a freed block.
-    ///
-    /// # Safety
-    /// `self` and `block` must identify the validated freed block under the caller's free contract.
-    #[inline(always)]
-    unsafe fn account_and_track_free(self, block: BlockPtr, was_guarded: bool) {
-        if !was_guarded {
-            unsafe { self.check_padding(block) };
-        }
-        unsafe { self.record_free_stat() };
-        if TRACK_ENABLED {
-            let usable = unsafe { self.usable_size_of(block, was_guarded).get() };
-            let poison_size = self.block_size().get();
-            unsafe {
-                tracking::free_size(block.as_ptr(), usable);
-                tracking::mem_noaccess(block.as_ptr(), poison_size);
-            }
         }
     }
 }
@@ -291,17 +242,11 @@ impl<'h> LocalPage<'h> {
         }
     }
 
+    /// Free one block of this page, which the current thread owns.
+    ///
     /// # Safety
-    /// `self` must identify a live page owned by the current thread and `block_wrapper` must
-    /// identify one allocated block from that page, already validated and not concurrently freed or
-    /// reallocated (pointer validity, lifetime, initialization, aliasing, ownership, threading). The
-    /// page registration, backing, geometry, keys, padding and guard metadata must remain live and
-    /// stable through the call. The caller must have exclusive access to the block link, local free
-    /// list, used count, retirement state, owning normal/full queue, and current-thread stats;
-    /// protocol remote publication may occur only through allocator atomics. When `mode` requests full
-    /// handling, the page's full-queue membership must match its flag. Tracking, diagnostic, arena, and
-    /// purge callbacks and opaque arguments must remain valid for synchronous invocation, exclude
-    /// incompatible reentry that mutates this page or heap, and must not unwind.
+    /// `block_wrapper` must be a currently allocated block of this page that
+    /// nothing else frees or reallocates.
     #[inline(always)]
     unsafe fn free_block(self, block_wrapper: BlockForFree, mode: LocalFreeMode) {
         let page_ptr = self.held();
@@ -310,26 +255,22 @@ impl<'h> LocalPage<'h> {
         let was_guarded = block_wrapper.is_guarded();
         let check_full = mode.check_full();
 
-        let is_double_free = unsafe { page_ptr.ptr().as_live().check_double_free(block_ptr) };
-        if is_double_free {
+        // SAFETY: the caller's contract.
+        let live = unsafe { LiveBlock::new_unchecked(page_ptr.live(), block_ptr, was_guarded) };
+        if page_ptr.check_double_free(live) {
             return;
         }
-        unsafe {
-            page_ptr
-                .ptr()
-                .as_live()
-                .account_and_track_free(block_ptr, was_guarded)
-        };
+        live.account_and_track_free();
         if !TRACK_ENABLED && DEBUG_MODE && !was_guarded {
             let block_size = page_ptr.block_size().get();
+            // SAFETY: the block's own bytes, which its owner is giving back.
             unsafe {
                 pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, block_size);
             }
         }
 
-        // SAFETY: after validation/accounting, the caller still exclusively owns this page's block
-        // link, local list, used count, retirement state, and queue membership. This publication
-        // pushes the block onto the local free list with stable page keys encoding.
+        // SAFETY: the block is this page's and no longer in use, so it can go on
+        // the page's free list.
         let (used, local_page) = unsafe { self.push_free_block(block_wrapper.into_free_block()) };
         if used.get() == 0 {
             local_page.free_block_empty();
@@ -340,17 +281,15 @@ impl<'h> LocalPage<'h> {
 }
 
 impl ForeignPage {
+    /// Free one block of this page, which another thread owns or which is
+    /// abandoned: publish it on the page's remote free list. If that claims an
+    /// abandoned page, collect it.
+    ///
     /// # Safety
-    /// `self` must identify a live page not owned by the current thread and `block_wrapper` must
-    /// identify one allocated block from that page, already validated and not concurrently freed or
-    /// reallocated. The page registration, backing, geometry, keys, guard metadata, atomic owner word,
-    /// and atomic remote-free word must remain live through publication. The caller must exclusively own
-    /// the block link while it is encoded and published; concurrent owner changes and other remote frees
-    /// are permitted only through allocator atomics. If publication observes an abandoned owner, the
-    /// page's abandoned/arena metadata and backing must remain valid through collection. Current-thread
-    /// stats access and tracking must follow allocator protocol. Tracking, diagnostic, arena, and purge
-    /// callbacks and opaque arguments must remain valid for synchronous invocation, exclude incompatible
-    /// reentry that mutates this block or page, and must not unwind.
+    /// `block_wrapper` must be a currently allocated block of this page that
+    /// nothing else frees or reallocates, and the calling thread must not be
+    /// inside another allocator operation: a claimed page may be reclaimed into
+    /// its heap.
     #[inline]
     pub(crate) unsafe fn free_block(self, block_wrapper: BlockForFree) {
         let page_ptr = self.page_ref();
@@ -358,128 +297,127 @@ impl ForeignPage {
         let block = bp.as_ptr();
         let was_guarded = block_wrapper.is_guarded();
 
-        unsafe { page_ptr.account_and_track_free(bp, was_guarded) };
+        // SAFETY: the caller's contract.
+        let live = unsafe { LiveBlock::new_unchecked(page_ptr, bp, was_guarded) };
+        live.account_and_track_free();
         if !TRACK_ENABLED && DEBUG_MODE && !was_guarded {
-            let usable = unsafe { page_ptr.usable_size_of(bp, false).get() };
-            let dbgsize = usable.min(MIB);
+            let dbgsize = live.usable_size().get().min(MIB);
+            // SAFETY: the block's own bytes, which its owner is giving back.
             unsafe {
                 pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, dbgsize);
             }
         }
 
+        // SAFETY: the block is this page's and no longer in use.
         match unsafe { self.push_remote_free(bp) } {
             RemoteFreeTransition::Published => {}
             RemoteFreeTransition::ClaimedAbandoned { page: owned, head } => {
                 // The push ended this thread's use of the page as a remote
                 // freer; it now reads the page through the claim it won.
                 alloc_debug_assert!(owned.held().is_abandoned());
+                // SAFETY: `head` is the link this push published, and the
+                // caller's contract covers a reclaim into this thread's heap.
                 unsafe { owned.collect_after_remote_free(head).discard() };
             }
         }
     }
 }
 
-impl PageRef<'_> {
-    /// # Safety
-    /// `self`, `block`, and `p` must identify the same live guarded allocation (pointer validity,
-    /// lifetime, aliasing, initialization, ownership, threading). The page's backing, start, block size,
-    /// interior-pointer geometry, `MemId`, and guard tag must remain readable and stable through the
-    /// permission transition; the block must not be pinned or concurrently freed, reused, unmapped, or
-    /// torn down. The OS page size and protection dispatch must be initialized and stable, the derived
-    /// guard page must be aligned and mapped for unprotection, and warning callbacks and opaque
-    /// arguments must remain valid for synchronous, non-unwinding reporting and must not incompatibly
-    /// reenter this page/guard/OS-protection transition.
-    unsafe fn unguard_block(self, block: GuardedBlock, _p: UserPtr) {
-        if !GUARDED_MODE {
+impl<'a> LivePtr<'a> {
+    /// The block the pointer is in, and how far into it the pointer is.
+    ///
+    /// With `force_unalign` the block start is computed even on a page
+    /// without interior pointers (secure builds do not trust a pointer to be a
+    /// block start); with `assert_block_start`, debug builds check that a
+    /// pointer on such a page is one.
+    #[inline]
+    fn locate(self, force_unalign: bool, assert_block_start: bool) -> LocatedPtr<'a> {
+        let page = self.page();
+        let user = self.user();
+        let user_raw = user.as_ptr();
+        let has_interior = page.has_interior_pointers();
+
+        let block = if has_interior || force_unalign {
+            self.block_start()
+        } else {
+            // SAFETY: a live allocation's address is not zero.
+            unsafe { page.start().block_at(user_raw.addr()) }
+        };
+        if assert_block_start && !has_interior {
+            alloc_debug_assert!(self.block_start().as_ptr() == user_raw.cast());
+        }
+
+        let offset = BlockOffset(user_raw.addr() - block.as_ptr().addr());
+        // SAFETY: the block's first word is part of the live allocation.
+        let guarded = unsafe { block.is_guarded(user) };
+        // SAFETY: `block` starts the allocation `user` is in, `offset` bytes
+        // before it, and this consumes the `LivePtr`.
+        unsafe {
+            LocatedPtr::new_unchecked(LiveBlock::new_unchecked(page, block, guarded), user, offset)
+        }
+    }
+
+    /// [`Self::locate`] as a free does it.
+    #[inline]
+    pub(crate) fn locate_for_free(self) -> LocatedPtr<'a> {
+        self.locate(SECURE_MODE, true)
+    }
+}
+
+impl<'a> LocatedPtr<'a> {
+    /// Make a guarded allocation's guard page writable again before the block
+    /// is freed. Does nothing for one that is not guarded.
+    fn unguard(&self) {
+        if !GUARDED_MODE || !self.is_guarded() {
             return;
         }
 
-        let block_raw = block.block().as_ptr();
+        let page = self.page();
+        let block_raw = self.block().as_ptr();
+        alloc_debug_assert!(page.has_interior_pointers());
         #[cfg(debug_assertions)]
-        // SAFETY: the validated guarded block and live page keep block tags and interior-pointer flags
-        // readable.
-        unsafe {
-            let p_raw = _p.as_ptr();
-            alloc_debug_assert!(block.block().is_guarded(_p));
-            alloc_debug_assert!(self.has_interior_pointers());
-            alloc_debug_assert!(
-                p_raw.offset_from(block_raw.cast::<u8>()) >= core::mem::size_of::<Block>() as isize
-            );
-            alloc_debug_assert!(BlockTag::is_guarded(block.block()));
+        {
+            alloc_debug_assert!(self.offset().0 >= core::mem::size_of::<Block>());
+            // SAFETY: the block's first word is part of the live allocation.
+            alloc_debug_assert!(unsafe { BlockTag::is_guarded(self.block()) });
         }
 
-        let bsize = self.block_size().get();
+        let bsize = page.block_size().get();
         let psize = os::page_size();
         alloc_debug_assert!(bsize > psize);
-        if self.memid().is_pinned() {
+        if page.memid().is_pinned() {
             return;
         }
 
+        // SAFETY: the guard page is the last OS page of the block, inside the
+        // allocation.
         let gpage = unsafe { block_raw.cast::<u8>().add(bsize - psize) };
         if gpage.addr().is_multiple_of(psize) {
             // Best effort, as in mimalloc: a failure is reported as a warning.
+            // SAFETY: the guard page is mapped, and part of the allocation.
             let _ = unsafe { os::unprotect(gpage, psize) };
         }
     }
 
-    // The fast-malloc assembly reaches this through the generic free shims below.
-    /// # Safety
-    /// `self` must identify live registered page metadata and `user` must identify a live user pointer
-    /// within one block of that page. Page start/block-size/interior/guard metadata and backing must
-    /// remain readable and stable through the returned lookup's use, without concurrent free, realloc,
-    /// page-map teardown, or backing release. When block-start validation is enabled by the build, `user`
-    /// must be the exact block start unless the page permits interior pointers.
-    pub(crate) unsafe fn validate_block(self, user: UserPtr) -> PointerLookup {
-        // SAFETY: the caller couples `user` to this live page and keeps its complete block geometry,
-        // backing, and guard/interior metadata stable for the coherent location calculation.
-        let location = unsafe { self.locate_pointer(user, SECURE_MODE, true) };
-
-        PointerLookup::Valid {
-            user,
-            page: self.ptr(),
-            location,
-        }
+    /// The allocation, ready to be freed: its guard page, if it has one,
+    /// writable again.
+    #[inline]
+    fn prepare_free(self) -> ValidatedFree<'a> {
+        self.unguard();
+        // SAFETY: unguarded just above.
+        unsafe { ValidatedFree::new_unchecked(self.live_block()) }
     }
 
-    /// # Safety
-    /// `self` and `user` must identify the same live allocation. The page's backing, start, block size,
-    /// interior-pointer policy, and guard metadata must remain readable and stable through the call,
-    /// without concurrent free, realloc, page-map teardown, or backing release. When unalignment is
-    /// requested or supported, the allocation area must contain `user`, its nonzero block size must
-    /// partition the page geometry, and the derived block start must be nonnull and no later than
-    /// `user`. When `assert_block_start` is set, a page without interior pointers must have `user` at
-    /// its exact block start.
-    unsafe fn locate_pointer(
-        self,
-        user: UserPtr,
-        force_unalign: bool,
-        assert_block_start: bool,
-    ) -> PointerLocation {
-        // SAFETY: the caller couples the live user allocation to this page and keeps its complete block,
-        // interior-pointer, backing, and guard geometry stable for this coherent classification epoch.
-        unsafe {
-            let user_raw = user.as_ptr();
-            let has_interior = self.has_interior_pointers();
-
-            let block = if has_interior || force_unalign {
-                self.block_start_for(user)
-            } else {
-                self.start().block_at(user_raw.addr())
-            };
-            if assert_block_start && !has_interior {
-                alloc_debug_assert!(self.block_start_for(user).as_ptr() == user_raw.cast());
-            }
-
-            let offset = BlockOffset(user_raw.addr() - block.as_ptr().addr());
-            if GUARDED_MODE && block.is_guarded(user) {
-                PointerLocation::Guarded {
-                    block: GuardedBlock::after_guarded_detection(block),
-                    offset,
-                }
-            } else {
-                PointerLocation::Interior { block, offset }
-            }
+    /// The usable size of the allocation from this pointer on.
+    #[inline(always)]
+    pub(crate) fn usable_size(self) -> UsableSize {
+        let size = self.live_block().usable_size();
+        let adjust = self.offset().0;
+        if adjust == 0 {
+            return size;
         }
+        alloc_debug_assert!(adjust <= size.get());
+        UsableSize::new(size.get().saturating_sub(adjust))
     }
 }
 
@@ -513,21 +451,19 @@ unsafe fn lookup_pointer_page(user: UserPtr) -> Option<PagePtr> {
 /// Common validation prologue shared by [`free_generic_local`] and [`free_generic_remote`].
 ///
 /// # Safety
-/// Same nonnull page/user and stable-metadata preconditions as those entry points.
+/// As for those entry points: `page` and `p` are a live allocation and its
+/// page, which the caller is freeing.
 #[inline(always)]
-unsafe fn validate_generic_free(page: *mut Page, p: *mut c_void) -> Option<ValidatedFree> {
+unsafe fn validate_generic_free<'a>(page: *mut Page, p: *mut c_void) -> ValidatedFree<'a> {
     alloc_debug_assert!(!p.is_null() && !page.is_null());
-    // SAFETY: the assembly caller supplies nonnull page/user addresses for the same live allocation;
-    // these constructors record identity without dereferencing either pointer.
-    let (page, user) = unsafe {
-        (
+    // SAFETY: the caller's contract; both pointers are non-null.
+    let live = unsafe {
+        LivePtr::new_unchecked(
             PagePtr::new_unchecked(page),
             UserPtr::new_unchecked(p.cast::<u8>()),
         )
     };
-    // SAFETY: the caller keeps this allocation's page geometry, backing, and guard metadata live and
-    // stable while validation derives the exact block and prepares any guard transition.
-    unsafe { page.as_live().validate_block(user).prepare_free() }
+    live.locate_for_free().prepare_free()
 }
 
 /// # Safety
@@ -542,18 +478,15 @@ unsafe fn validate_generic_free(page: *mut Page, p: *mut c_void) -> Option<Valid
 #[inline(never)]
 // `raw::libc_unix` names this function as an assembly operand in fast-malloc builds.
 pub(crate) unsafe fn free_generic_local(page: *mut Page, p: *mut c_void) {
-    let Some(validated) = (unsafe { validate_generic_free(page, p) }) else {
-        return;
-    };
+    // SAFETY: forwarded from this function's contract.
+    let validated = unsafe { validate_generic_free(page, p) };
 
-    // Validation completes before local ownership is classified from the assembly-selected entry.
-    // SAFETY: this local assembly operand is selected only after the fast caller classifies `page`
-    // as current-thread owned; that owner state remains stable through the terminal local mutation.
-    let page_wrapper = unsafe { LocalPage::new_unchecked(validated.page) };
+    // SAFETY: the assembly selects this entry only after classifying `page`
+    // as the current thread's.
+    let page_wrapper = unsafe { LocalPage::new_unchecked(validated.page().ptr()) };
 
-    // SAFETY: the caller supplies exclusive local page/free-list/full-queue/accounting access; the
-    // validated block belongs to this page and callbacks cannot incompatibly reenter or unwind.
-    unsafe { page_wrapper.free_block(validated.block, LocalFreeMode::TrackAndCheckFull) };
+    // SAFETY: the block is the validated one of this page.
+    unsafe { page_wrapper.free_block(validated.into_block(), LocalFreeMode::TrackAndCheckFull) };
 }
 
 /// # Safety
@@ -568,18 +501,16 @@ pub(crate) unsafe fn free_generic_local(page: *mut Page, p: *mut c_void) {
 #[inline(never)]
 // `raw::libc_unix` names this function as an assembly operand in fast-malloc builds.
 pub(crate) unsafe fn free_generic_remote(page: *mut Page, p: *mut c_void) {
-    let Some(validated) = (unsafe { validate_generic_free(page, p) }) else {
-        return;
-    };
+    // SAFETY: forwarded from this function's contract.
+    let validated = unsafe { validate_generic_free(page, p) };
 
-    // Validation completes before foreign ownership is classified from the assembly-selected entry.
-    // SAFETY: this remote assembly operand is selected only after the fast caller classifies `page`
-    // as foreign; that owner state remains protocol-stable through atomic publication.
-    let page_wrapper = unsafe { ForeignPage::new_unchecked(validated.page) };
+    // SAFETY: the assembly selects this entry only after classifying `page`
+    // as another thread's or abandoned.
+    let page_wrapper = unsafe { ForeignPage::new_unchecked(validated.page().ptr()) };
 
-    // SAFETY: the validated block belongs to this live foreign page, whose atomic remote-free word
-    // is the sole publication path; callbacks cannot incompatibly reenter or unwind.
-    unsafe { page_wrapper.free_block(validated.block) };
+    // SAFETY: the block is the validated one of this page, and the entry
+    // point's contract covers a reclaim into this thread's heap.
+    unsafe { page_wrapper.free_block(validated.into_block()) };
 }
 
 /// # Safety
@@ -595,7 +526,7 @@ pub(crate) unsafe fn free_generic_remote(page: *mut Page, p: *mut c_void) {
 /// Registered diagnostic callbacks and their opaque arguments must remain valid
 /// for synchronous invocation, must not incompatibly reenter pointer validation,
 /// and must not unwind.
-pub(crate) unsafe fn validate_pointer(p: *mut c_void, msg: &'static str) -> PointerLookup {
+pub(crate) unsafe fn validate_pointer<'a>(p: *mut c_void, msg: &'static str) -> PointerLookup<'a> {
     if p.is_null() {
         return PointerLookup::Null;
     }
@@ -630,79 +561,43 @@ pub(crate) unsafe fn validate_pointer(p: *mut c_void, msg: &'static str) -> Poin
         return PointerLookup::Invalid;
     }
 
-    // SAFETY: successful lookup couples `user_ptr` to this live registered
-    // page. Its initialized block geometry and guard metadata remain readable
-    // and stable while the exact block and interior offset are classified.
-    let location = unsafe { page_ptr.as_live().locate_pointer(user_ptr, false, false) };
-
-    PointerLookup::Valid {
-        user: user_ptr,
-        page: page_ptr,
-        location,
-    }
+    // SAFETY: the lookup found the page `user_ptr` is in, and the caller's
+    // contract makes it a live allocation of the caller's.
+    let live = unsafe { LivePtr::new_unchecked(page_ptr, user_ptr) };
+    PointerLookup::Valid(live.locate(false, false))
 }
 
-impl PointerLookup {
+impl<'a> PointerLookup<'a> {
+    /// A valid pointer's allocation, ready to be freed.
     #[inline(always)]
-    /// # Safety
-    /// A valid `self` must still identify the same live registered allocation, page backing, block,
-    /// and guard metadata produced by pointer validation. They must remain stable against concurrent
-    /// free, realloc, page-map teardown, or backing release through the returned witness's use. For a
-    /// guarded block, its protection geometry and initialized OS protection dispatch must remain valid
-    /// for synchronous unprotection. Warning callbacks and opaque arguments used by an unprotect
-    /// failure must remain valid, exclude incompatible reentry, and must not unwind.
-    unsafe fn prepare_free(self) -> Option<ValidatedFree> {
-        let PointerLookup::Valid {
-            user,
-            page,
-            location,
-        } = self
-        else {
+    fn prepare_free(self) -> Option<ValidatedFree<'a>> {
+        let PointerLookup::Valid(located) = self else {
             return None;
         };
-        let block = match location {
-            PointerLocation::Interior { block, .. } => {
-                // SAFETY: `PointerLookup::Valid` proved `block` is a live block start.
-                unsafe { BlockForFree::new(block, false) }
-            }
-            PointerLocation::Guarded { block, .. } => {
-                let block_ptr = block.block();
-                if GUARDED_MODE {
-                    // SAFETY: `PointerLocation::Guarded` carries the guarded-block witness
-                    // produced by `locate_pointer`, and the caller keeps page, block, and
-                    // guard geometry live and stable.
-                    unsafe { page.as_live().unguard_block(block, user) };
-                }
-                // SAFETY: `block_ptr` is the validated guarded block start just unguarded above.
-                unsafe { BlockForFree::new(block_ptr, true) }
-            }
-        };
-        Some(ValidatedFree { page, block })
+        Some(located.prepare_free())
     }
 }
 
-impl ValidatedFree {
-    #[inline(always)]
+impl ValidatedFree<'_> {
+    /// Free the allocation, routed by who owns its page now.
+    ///
     /// # Safety
-    /// `self` must identify one live allocator allocation whose page registration, backing, block
-    /// geometry, owner metadata, keys, free lists, and accounting remain valid through this terminal
-    /// free. It must not race another free/realloc, page-map teardown, backing release, or non-protocol
-    /// owner mutation. Local state must be exclusively mutable by the current thread; remote publication
-    /// may occur only through the allocator atomics. Registered callbacks and opaque arguments
-    /// must be valid for synchronous invocation, exclude incompatible reentry, and must not unwind.
+    /// The calling thread must not be inside another allocator operation: the
+    /// free may change a page of this thread's heap.
+    #[inline(always)]
     unsafe fn free(self) {
         // SAFETY: the primitive returns the executing thread id, and the validated page's owner word
         // remains live and protocol-stable while it is loaded and classified exactly once.
         let route = unsafe {
             let current_tid = pal::thread_id();
-            self.page.snapshot_free_route(current_tid)
+            self.page().ptr().snapshot_free_route(current_tid)
         };
 
         match route {
             FreeRouteSnapshot::LocalFast(local_page) => {
                 // SAFETY: the route snapshot proves current-thread ownership; the caller supplies
                 // exclusive local free-list/accounting mutation and stable allocation metadata.
-                unsafe { local_page.free_block(self.block, LocalFreeMode::TrackOnly) };
+                unsafe { local_page.free_block(self.into_block(), LocalFreeMode::TrackOnly) };
             }
             // SAFETY: `route` was sampled from `self.page` in the same stable owner epoch, and the
             // caller supplies the matching local-exclusive or remote-atomic mutation obligations.
@@ -710,18 +605,15 @@ impl ValidatedFree {
         }
     }
 
+    /// [`Self::free`] for the routes other than a plain local free.
+    ///
+    /// # Safety
+    /// As for [`Self::free`], and `route` must be the snapshot just taken
+    /// from this allocation's page.
     #[cold]
     #[inline(never)]
-    /// # Safety
-    /// `self` must identify one live validated allocation, and `route` must be the still-current owner
-    /// snapshot taken from that same page. Page registration, backing, geometry, keys, free lists, and
-    /// accounting must remain valid until the selected terminal mutation. Local routes require exclusive
-    /// current-thread mutation; foreign and abandoned routes permit only protocol atomic publication.
-    /// The operation must not race another free/realloc, teardown, backing release, or owner relink.
-    /// Registered callbacks and opaque arguments must be synchronously valid, exclude incompatible
-    /// reentry, and must not unwind.
-    pub(crate) unsafe fn free_slow(self, route: FreeRouteSnapshot<'_>) {
-        let block = self.block;
+    unsafe fn free_slow(self, route: FreeRouteSnapshot<'_>) {
+        let block = self.into_block();
         // `self` was produced by `validate_pointer`, which already derived the
         // interior-corrected block and resolved guard state. Route the typed witness
         // directly to the block free functions instead of re-deriving from the raw
@@ -890,32 +782,43 @@ pub(crate) unsafe fn free_if_owned(p: *mut c_void) -> bool {
 /// for foreign pointers, page headers, or invalid offsets.
 ///
 /// # Safety
-/// `p` may be null or arbitrary; registered pages must not be released concurrently.
+/// `p` may be null or arbitrary, and registered pages must not be released
+/// concurrently. A pointer into one of this allocator's blocks reads that
+/// block's first word and padding trailer: if another thread frees or
+/// reallocates that allocation at the same time, the reads race its writes,
+/// as they do in mimalloc.
 #[cfg(any(rimalloc_osx_interpose, all(test, not(miri))))]
 unsafe fn macos_classify_allocation(p: *const c_void) -> Option<usize> {
-    // SAFETY: the registered lookup accepts arbitrary addresses, and a registered page's
-    // initialized geometry stays readable while the caller keeps it live.
-    unsafe {
-        let page = page_map::lookup_registered(p)?;
-        let area = page.as_live().area()?;
-        if !area.contains(p) {
-            return None;
-        }
-        let block_size = page.as_live().block_size().get();
-        let capacity_bytes = (page.as_held().capacity().get() as usize).saturating_mul(block_size);
-        let offset_in_page = p.cast::<u8>().offset_from(area.start().as_ptr()) as usize;
-        if offset_in_page >= capacity_bytes {
-            return None;
-        }
-        let user = UserPtr::new_unchecked(p.cast::<u8>().cast_mut());
-        let block = page.as_live().block_start_for(user);
-        if !page.as_live().has_interior_pointers() && block.as_ptr().cast_const() != p.cast() {
-            return None;
-        }
-        page.as_live()
-            .block_usable_size_from_user(block, user)
-            .map(UsableSize::get)
+    // SAFETY: the registered lookup accepts arbitrary addresses.
+    let page = unsafe { page_map::lookup_registered(p) }?;
+    // SAFETY: the caller keeps a registered page live; its capacity is read as
+    // the C allocator does, possibly racing its owner.
+    let (area, block_size, capacity) = unsafe {
+        let live = page.as_live();
+        (
+            live.area()?,
+            live.block_size().get(),
+            page.as_held().capacity(),
+        )
+    };
+    if !area.contains(p) {
+        return None;
     }
+    let capacity_bytes = (capacity.get() as usize).saturating_mul(block_size);
+    let offset_in_page = p.addr() - area.start_address();
+    if offset_in_page >= capacity_bytes {
+        return None;
+    }
+    // SAFETY: `p` is in one of the page's handed-out blocks, so not null. For
+    // an allocation the caller owns this is a `LivePtr`; for one being freed
+    // or reallocated by another thread the two reads below race (above).
+    let live =
+        unsafe { LivePtr::new_unchecked(page, UserPtr::new_unchecked(p.cast::<u8>().cast_mut())) };
+    let (block, usable) = live.block_and_usable_size();
+    if !live.page().has_interior_pointers() && block.as_ptr().cast_const() != p.cast() {
+        return None;
+    }
+    usable.map(UsableSize::get)
 }
 
 /// Returns the usable size of the allocation that starts at `p`, or 0 when `p` is not one.
@@ -950,9 +853,7 @@ unsafe fn route_free_validated(p: *mut c_void, msg: &'static str) {
     // SAFETY: the caller supplies the live pointer, page-map/backing stability, diagnostic text, and
     // callback validity required to classify `p` without racing free/realloc or teardown.
     let lookup = unsafe { validate_pointer(p, msg) };
-    // SAFETY: successful validation remains live and stable through guarded unprotection and the
-    // returned terminal-free witness; invalid/null lookup variants are not dereferenced.
-    let validated = unsafe { lookup.prepare_free() };
+    let validated = lookup.prepare_free();
     if let Some(validated) = validated {
         // SAFETY: the caller supplies the allocation/owner epoch through the terminal local or
         // remote mutation.
@@ -984,19 +885,19 @@ unsafe fn route_usable_size(p: *const c_void, msg: &'static str) -> usize {
         let Some(page) = (unsafe { page_map::lookup_registered(p) }) else {
             return 0;
         };
-        let user = unsafe { UserPtr::new_unchecked(p.cast::<u8>().cast_mut()) };
-        // SAFETY: lookup couples `p` to this live page; its allocation geometry,
-        // padding, guard metadata, and backing remain stable for the size query.
-        return unsafe { page.as_live().usable_size_typed(user) }.get();
+        // SAFETY: the caller's contract: `p` is a live allocation of the
+        // caller's, and the lookup found its page.
+        let live = unsafe {
+            LivePtr::new_unchecked(page, UserPtr::new_unchecked(p.cast::<u8>().cast_mut()))
+        };
+        return live.usable_size().get();
     }
     // SAFETY: the caller provides the conditional live-allocation and
     // diagnostic-string obligations required by pointer validation; page-map
     // and allocation metadata remain stable throughout this query.
     let lookup = unsafe { validate_pointer(p.cast_mut(), msg) };
     match lookup {
-        PointerLookup::Valid { page, location, .. } => {
-            unsafe { page.as_live().usable_size_at(location) }.get()
-        }
+        PointerLookup::Valid(located) => located.usable_size().get(),
         _ => 0,
     }
 }
@@ -1025,81 +926,46 @@ pub(crate) unsafe fn try_collect_remote_free_list(page: *mut Page, mt_free: *mut
     }
 }
 
-impl PageRef<'_> {
-    /// Compute the remaining usable bytes from `user` inside `block` on `self`,
-    /// returning `None` if `user` lies before `block` or past the block's usable end.
-    ///
-    /// # Safety
-    /// `block` must be the live block start in `self` for `user`, with stable page
-    /// block-size, guard, and padding metadata through the query.
+impl LivePtr<'_> {
+    /// The start of the block the pointer is in, and the usable bytes from the
+    /// pointer to the end of its allocation (`None` if the pointer is past the
+    /// usable end).
     #[inline]
-    unsafe fn block_usable_size_from_user(
-        self,
-        block: BlockPtr,
-        user: UserPtr,
-    ) -> Option<UsableSize> {
-        unsafe {
-            let is_guarded = block.is_guarded(user);
-            let size = self.usable_size_of(block, is_guarded);
-            let adjust = user.as_ptr().offset_from(block.as_ptr().cast::<u8>());
-            let adjust = usize::try_from(adjust).ok()?;
-            size.checked_sub(adjust).ok()
-        }
+    fn block_and_usable_size(&self) -> (BlockPtr, Option<UsableSize>) {
+        let block = self.block_start();
+        let user = self.user();
+        // SAFETY: the block's first word is part of the live allocation.
+        let guarded = unsafe { block.is_guarded(user) };
+        // SAFETY: `block` starts the allocation the pointer is in.
+        let size = unsafe { LiveBlock::new_unchecked(self.page(), block, guarded) }.usable_size();
+        let usable = user
+            .as_ptr()
+            .addr()
+            .checked_sub(block.as_ptr().addr())
+            .and_then(|adjust| size.checked_sub(adjust).ok());
+        (block, usable)
     }
 
-    /// # Safety
-    /// `self` must identify the live page containing the allocation address `user`. The page's
-    /// backing, start, block-size, interior-pointer, guard, and usable-size metadata must remain readable
-    /// and stable through the query, without concurrent free, realloc, page-map teardown, or backing
-    /// release. The derived block must precede or equal `user` within the same live user allocation.
-    unsafe fn usable_aligned_size_of(self, user: UserPtr) -> UsableSize {
-        // SAFETY: the contract couples this nonnull user address to the live page and keeps its backing,
-        // block, guard, and usable-size geometry stable for this direct aligned-size calculation.
-        unsafe {
-            let block = self.block_start_for(user);
-            match self.block_usable_size_from_user(block, user) {
-                Some(usable) => usable,
-                None => {
-                    alloc_debug_assert!(false);
-                    UsableSize::new(0)
-                }
-            }
+    /// The usable bytes from the pointer to the end of its allocation.
+    pub(crate) fn usable_size(self) -> UsableSize {
+        if !self.page().has_interior_pointers() {
+            // SAFETY: on a page without interior pointers a live allocation
+            // starts at its block, and is not guarded (a guarded allocation
+            // sets its page's interior-pointer flag).
+            let block = unsafe {
+                LiveBlock::new_unchecked(
+                    self.page(),
+                    BlockPtr::from_non_null(self.user().as_non_null().cast()),
+                    false,
+                )
+            };
+            return block.usable_size();
         }
-    }
-
-    /// # Safety
-    /// `self` and `location` must have been derived together under caller-proven stable allocation
-    /// geometry. The page's backing, usable-size and padding metadata, and the located block and guard
-    /// classification must remain live, readable, and stable through the query, without concurrent
-    /// free, realloc, page-map teardown, or backing release. The recorded offset must not exceed the
-    /// located block's usable size.
-    #[inline(always)]
-    pub(crate) unsafe fn usable_size_at(self, location: PointerLocation) -> UsableSize {
-        unsafe {
-            let size = self.usable_size_of(location.block(), location.is_guarded());
-            let adjust = location.offset().0;
-            if adjust == 0 {
-                return size;
-            }
-            alloc_debug_assert!(adjust <= size.get());
-            UsableSize::new(size.get().saturating_sub(adjust))
-        }
-    }
-
-    /// # Safety
-    ///
-    /// `self` must be the live page containing the allocation identified by `user`,
-    /// which must have been returned by this allocator, not yet freed, and remain
-    /// valid for this operation. Its geometry, padding, and allocation metadata
-    /// must remain stable for the call, with no concurrent free or reallocation of
-    /// `user`.
-    pub(crate) unsafe fn usable_size_typed(self, user: UserPtr) -> UsableSize {
-        unsafe {
-            if !self.has_interior_pointers() {
-                let block = BlockPtr::from_non_null(user.as_non_null().cast());
-                self.usable_size_of(block, false)
-            } else {
-                self.usable_aligned_size_of(user)
+        match self.block_and_usable_size().1 {
+            Some(usable) => usable,
+            None => {
+                alloc_debug_assert!(false);
+                UsableSize::new(0)
             }
         }
     }

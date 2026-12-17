@@ -179,6 +179,19 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   `AllFreePage<Abandoned>::release_to_arena` is safe too. Reclaiming stays
   `unsafe`: it gives a page to the calling thread's heap, which the caller
   must be free to change.
+- A user pointer is tied to its page once, where its owner hands it in (a
+  free, a reallocation, a size query) or where the allocator has just made the
+  allocation: `LivePtr<'a>` (`free/validation.rs`) says the pointer is in a
+  live allocation of that page which only the caller frees or reallocates for
+  `'a`. Locating it gives a `LocatedPtr<'a>` (the allocation's block and the
+  pointer's offset into it), whose block is a `LiveBlock<'a>`. Neither
+  `LivePtr` nor `LocatedPtr` is `Copy`, so one pointer cannot become two
+  frees. The operations that read or mark the allocation's own bytes are safe
+  methods of these: the block start, the usable size, the padding checks and
+  shrink, unguarding, the free accounting, and the double-free check (on the
+  `HeldPage`). The page-side frees (`LocalPage::free_block`,
+  `ForeignPage::free_block`) stay `unsafe`: they take the block and the page
+  separately, and the block must be one of that page's.
 - Fallible state transitions return the original capability on failure.
 - Raw compatibility entry points validate or classify input once before
   entering typed internal operations.

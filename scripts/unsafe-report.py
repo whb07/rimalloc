@@ -79,6 +79,7 @@ CAPABILITIES = (
     "ThreadHeapLocal", "ThreadHeapProbe", "ActivePage", "DetachedPage", "LocalPage", "FullPage",
     "AvailablePage", "AllFreePage", "OwnedAbandonedPage", "QueuedPage", "HeldPage",
     "PageRef", "NormalPageQueue", "FullPageQueue", "LocalNormalQueue", "PageHandle",
+    "LivePtr", "LiveBlock", "LocatedPtr", "ValidatedFree",
 )  # fmt: skip
 MINT = re.compile(
     rf"\b(?:{'|'.join(CAPABILITIES)})(?:::<[^>]*>)?::new_unchecked\(|\bHeapToken::new\("

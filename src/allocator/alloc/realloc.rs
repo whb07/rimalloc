@@ -7,7 +7,7 @@ use crate::allocator::block::Block;
 use crate::allocator::config::PADDING_CHECK;
 use crate::allocator::config::PADDING_ENABLED;
 use crate::allocator::free::free;
-use crate::allocator::free::{PointerLookup, validate_pointer};
+use crate::allocator::free::{LivePtr, PointerLookup, validate_pointer};
 use crate::allocator::heap::HeapRef;
 use crate::allocator::init::default_theap;
 use crate::allocator::layout::{
@@ -51,8 +51,11 @@ impl AllocatedBlock {
                 alloc_debug_assert!(false);
                 return;
             };
-            let user = unsafe { UserPtr::new_unchecked(self.as_ptr()) };
-            let usable = unsafe { page_ptr.as_live().usable_size_typed(user) }.get();
+            // SAFETY: the allocation is the one this thread just made, and the
+            // lookup found its page.
+            let live =
+                unsafe { LivePtr::new_unchecked(page_ptr, UserPtr::new_unchecked(self.as_ptr())) };
+            let usable = live.usable_size().get();
             if preserved >= usable {
                 return;
             }
@@ -97,10 +100,10 @@ pub(crate) unsafe fn try_expand_in_place(p: *mut c_void, newsize: usize) -> *mut
     let Some(page) = (unsafe { page_map::lookup(p) }) else {
         return core::ptr::null_mut();
     };
-    let user = unsafe { UserPtr::new_unchecked(p.cast::<u8>()) };
-    // SAFETY: `page` was derived from this live allocation, and the caller
-    // keeps their matching allocation metadata stable for the operation.
-    let size = unsafe { page.usable_size_typed(user) };
+    // SAFETY: the caller's contract: `p` is a live allocation of the caller's,
+    // and the lookup found its page.
+    let size = unsafe { LivePtr::new_unchecked(page, UserPtr::new_unchecked(p.cast::<u8>())) }
+        .usable_size();
     if newsize > size.get() {
         return core::ptr::null_mut();
     }
@@ -221,21 +224,10 @@ pub(crate) unsafe fn resolve_realloc_target(p: *mut c_void) -> ReallocTarget {
     // SAFETY: the caller keeps this nonnull allocator allocation and its
     // metadata stable through use of the returned witness.
     let lookup = unsafe { validate_pointer(p, "realloc") };
-    let PointerLookup::Valid {
-        user,
-        page,
-        location,
-    } = lookup
-    else {
+    let PointerLookup::Valid(located) = lookup else {
         return ReallocTarget::Invalid;
     };
-    // SAFETY: `PointerLookup::Valid` proves `user` belongs to `page` and
-    // supplies the block location derived by the validation boundary. The
-    // caller keeps that geometry live and stable through the returned witness.
-    unsafe {
-        let usable = page.as_live().usable_size_at(location);
-        ReallocTarget::Existing(OldAllocation::from_validated_parts(user, usable, page))
-    }
+    ReallocTarget::Existing(OldAllocation::from_located(located))
 }
 
 impl ThreadHeapPtr {

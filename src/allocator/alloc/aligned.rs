@@ -15,6 +15,7 @@ use crate::allocator::config::{
     SMALL_SIZE_MAX,
 };
 use crate::allocator::free;
+use crate::allocator::free::LiveBlock;
 use crate::allocator::heap::HeapRef;
 use crate::allocator::init::default_theap;
 use crate::allocator::layout::{
@@ -272,7 +273,9 @@ impl ThreadHeapProbe<'_> {
                 BlockTag::write_aligned_to(block_ptr);
             }
         }
-        unsafe { page_ptr.as_live().shrink_padding(block_ptr, adjust + size) };
+        // SAFETY: the block is the unguarded allocation this thread just made.
+        let live = unsafe { LiveBlock::new_unchecked(page_ptr.as_live(), block_ptr, false) };
+        live.shrink_padding(adjust + size);
 
         alloc_debug_assert!(
             unsafe { page_ptr.as_live().usable_block_size() }.get() >= adjust + size
@@ -288,9 +291,7 @@ impl ThreadHeapProbe<'_> {
             unsafe { free::usable_size(p) } == unsafe { free::usable_size(aligned_p) } + adjust
         );
 
-        let usable_size = unsafe { page_ptr.as_live().usable_size_of(block_ptr, false) }
-            .get()
-            .saturating_sub(adjust);
+        let usable_size = live.usable_size().get().saturating_sub(adjust);
         unsafe { tracking::mem_noaccess(p, adjust) };
         Some(AllocatedBlock::new(aligned_ptr, usable_size))
     }

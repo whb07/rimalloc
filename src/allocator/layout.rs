@@ -1,6 +1,7 @@
 //! DT-3 allocation layout types.
 
 use crate::allocator::config::PADDING_SIZE;
+use crate::allocator::free::LocatedPtr;
 use crate::allocator::page::PagePtr;
 use crate::allocator::ptr::UserPtr;
 use crate::allocator::scalar::{Alignment, EffectiveSize, PaddedSize, RequestedSize, UsableSize};
@@ -241,18 +242,16 @@ pub(crate) struct OldAllocation {
 }
 
 impl OldAllocation {
-    /// Constructs an old allocation after pointer validation has proven the
-    /// user pointer and page belong together.
-    ///
-    /// # Safety
-    /// `ptr` and `page` must come from the same successful
-    /// `PointerLookup::Valid` result.
-    pub(crate) unsafe fn from_validated_parts(
-        ptr: UserPtr,
-        usable: UsableSize,
-        page: PagePtr,
-    ) -> Self {
-        Self { ptr, usable, page }
+    /// The allocation a located pointer is in. Keeps the pointer, its usable
+    /// size and its page; using the page later needs it to be live then.
+    pub(crate) fn from_located(located: LocatedPtr<'_>) -> Self {
+        let ptr = located.user();
+        let page = located.page().ptr();
+        Self {
+            ptr,
+            usable: located.usable_size(),
+            page,
+        }
     }
 
     pub(crate) fn ptr(self) -> UserPtr {

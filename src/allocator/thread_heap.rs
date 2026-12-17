@@ -980,70 +980,69 @@ impl ThreadHeapPtr {
     }
 }
 
-impl HeapToken<'_> {
-    unsafe fn collect_page(&mut self, page: PagePtr, collect: CollectMode) {
-        // SAFETY: the live local heap/page/queue relation and exclusive mutation
-        // epoch permit validation, construction of the sole local capability, and
-        // collection of the remote list into local page state in this exact order.
-        let local_page = unsafe {
-            alloc_debug_assert!(page.as_held().theap() == self.ptr());
-            let local_page = LocalPage::new_unchecked(page);
-            local_page.collect_free_lists(collect >= CollectMode::Force);
-            local_page
-        };
-        let page_ptr = local_page.held();
+/// Collect one page of the current thread's heap: gather its free lists,
+/// then release it if every block is free, or abandon it when asked to.
+fn collect_page(local_page: LocalPage<'_>, collect: CollectMode) {
+    local_page.collect_free_lists(collect >= CollectMode::Force);
+    let page_ptr = local_page.held();
 
-        if page_ptr.all_free() {
-            let force = collect >= CollectMode::Force;
-            // Preserve the original short circuit: forced collection does not read
-            // the retirement countdown.
-            let release = force || { page_ptr.retire_expire().is_none() };
-            if release {
-                match local_page.classify() {
-                    LocalClass::Full(full) => {
-                        let Ok(all_free) = full.try_mark_all_free() else {
-                            alloc_debug_assert!(false);
-                            return;
-                        };
-                        let _ = all_free.free_from_full();
-                    }
-                    LocalClass::Active(active) => {
-                        let Ok(all_free) = active.try_mark_all_free() else {
-                            alloc_debug_assert!(false);
-                            return;
-                        };
-                        let _ = all_free.free_from_normal();
-                    }
+    if page_ptr.all_free() {
+        let force = collect >= CollectMode::Force;
+        // Preserve the original short circuit: forced collection does not read
+        // the retirement countdown.
+        let release = force || { page_ptr.retire_expire().is_none() };
+        if release {
+            match local_page.classify() {
+                LocalClass::Full(full) => {
+                    let Ok(all_free) = full.try_mark_all_free() else {
+                        alloc_debug_assert!(false);
+                        return;
+                    };
+                    let _ = all_free.free_from_full();
+                }
+                LocalClass::Active(active) => {
+                    let Ok(all_free) = active.try_mark_all_free() else {
+                        alloc_debug_assert!(false);
+                        return;
+                    };
+                    let _ = all_free.free_from_normal();
                 }
             }
-        } else if collect == CollectMode::Abandon {
-            {
-                let _ = local_page.classify().abandon(false);
-            }
+        }
+    } else if collect == CollectMode::Abandon {
+        {
+            let _ = local_page.classify().abandon(false);
+        }
+    }
+}
+
+impl HeapToken<'_> {
+    /// Hand every page linked in this heap's queues to `visitor`, as its own
+    /// proof.
+    ///
+    /// The visitor gets no token, so it can change no page but the one it is
+    /// given. That one it may unlink, release or abandon: the walk reads each
+    /// page's successor before visiting it.
+    fn for_each_page(&mut self, include_full: bool, mut visitor: impl FnMut(LocalPage<'_>)) {
+        // SAFETY: the token gives this thread the heap's queues and every page
+        // linked in them, and the visitor cannot reach the rest of the walk.
+        unsafe {
+            let _ = self
+                .ptr()
+                .visit_pages(include_full, |_theap, _queue, page| {
+                    visitor(LocalPage::new_unchecked(page));
+                    ControlFlow::Continue(())
+                });
         }
     }
 
     fn collect_local(&mut self, collect: CollectMode) {
-        let theap_ptr = self.ptr();
-
         let force = collect >= CollectMode::Force;
         self.collect_retired_pages(force);
+        self.for_each_page(collect != CollectMode::Normal, |page| {
+            collect_page(page, collect);
+        });
 
-        // SAFETY: retired collection has completed and the caller exclusively owns
-        // the live queues and pages during synchronous page collection.
-        unsafe {
-            let _ = theap_ptr.visit_pages(
-                collect != CollectMode::Normal,
-                |_theap_ptr, _queue, page| {
-                    self.collect_page(page, collect);
-                    ControlFlow::Continue(())
-                },
-            );
-        }
-
-        // SAFETY: page traversal has returned and its callbacks preserve the live
-        // heap/TLD, arena registry, and stats. Preserve the original post-traversal
-        // TLD read, then arena collection followed by destructive stats merge.
         let purge_mode = if collect == CollectMode::Force {
             PurgeMode::Force
         } else {
@@ -1054,9 +1053,14 @@ impl HeapToken<'_> {
         } else {
             VisitScope::Partial
         };
-        unsafe {
-            self.tld().collect_arenas(purge_mode, visit_scope);
-            theap_ptr.merge_stats();
+        // SAFETY: callbacks reached by the purges follow this token's contract.
+        unsafe { self.tld().collect_arenas(purge_mode, visit_scope) };
+        // Arena collection first, then the stats merge, which resets the
+        // thread's counters.
+        if let Some(heap) = self.heap() {
+            heap.stats().merge_local(&mut self.stats().take());
+        } else {
+            alloc_debug_assert!(false);
         }
     }
 }
@@ -1071,28 +1075,6 @@ impl ThreadHeapLocal<'_> {
 }
 
 impl ThreadHeapPtr {
-    /// # Safety
-    ///
-    /// `self` must identify a live initialized thread heap whose associated heap
-    /// remains live and stable for the call. The caller must have exclusive access
-    /// to the thread heap's source stats because the merge resets them. The backing
-    /// heap's destination stats must be live, correctly aligned, atomic-compatible
-    /// storage, with all concurrent access to its fields performed atomically.
-    unsafe fn merge_stats(self) {
-        // SAFETY: the caller keeps the initialized thread heap and its associated
-        // backing heap live and stable, exclusively owns the source stats reset,
-        // and guarantees atomic-compatible access to the destination heap stats.
-        unsafe {
-            let Some(heap) = self.as_ref().heap() else {
-                alloc_debug_assert!(false);
-                return;
-            };
-            heap.as_ref()
-                .stats()
-                .merge_local(&mut self.as_ref().stats().take());
-        }
-    }
-
     #[inline]
     unsafe fn collect_with_mode(self, collect: CollectMode) {
         let scope = ThreadScope::new();

@@ -51,6 +51,7 @@ pub(crate) use queues::{
     FullPageQueue, HugePageQueue, LocalNormalQueue, NormalPageQueue, PageQueue, PageQueueKind,
     PageQueuePtr,
 };
+use queues::{NormalQueue, QueuedPage};
 pub(crate) use states::{
     AbandonedDisposition, AbandonedPage, Active, ActivePage, AllFreePage, ArenaClaimed,
     AvailablePage, DestroyedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage, LocalClass,
@@ -183,6 +184,17 @@ impl PagePtr {
                 full.collect_free_lists(false);
             }
         }
+    }
+}
+
+impl QueuedPage<'_, NormalQueue> {
+    /// Move this page, which has no block available now, to its heap's full
+    /// queue, or abandon it when the heap's policy says so.
+    pub(crate) fn move_to_full_queue(self) {
+        // SAFETY: the page is an active page of the current heap linked in its
+        // normal queue; callbacks reached by abandonment follow the heap
+        // token's contract (`HeapToken::new`).
+        unsafe { self.page().move_to_full_queue(self.normal_queue().ptr()) };
     }
 }
 
@@ -873,48 +885,56 @@ impl HeapToken<'_> {
         // SAFETY: the caller keeps the live current-thread heap initialized and stable.
         let mut page_full_retain =
             CompatPolicy::initial_full_retain(block_size, unsafe { theap_ptr.page_full_retain() });
-        let mut page_candidate: Option<PagePtr> = None;
+        let mut page_candidate: Option<QueuedPage<'h, NormalQueue>> = None;
         #[cfg(feature = "bench-diagnostics")]
         let mut failed_extend = false;
         #[cfg(feature = "bench-diagnostics")]
         let mut selected_position = 0usize;
 
-        for current in unsafe { queue.ptr().iter() } {
+        // SAFETY: the capabilities stay within this call, under the caller's
+        // borrow of the token; the loop changes only the pages it holds.
+        for current in unsafe { local_queue.pages::<'h>() } {
             count += 1;
             candidate_limit = candidate_limit.saturating_sub(1);
 
-            let mut immediate_available = unsafe { current.has_immediate_free() };
+            let mut immediate_available = current.held().has_immediate_free();
             if !immediate_available {
-                unsafe { current.collect_free_lists(false) };
-                immediate_available = unsafe { current.has_immediate_free() };
+                current.collect_free_lists(false);
+                immediate_available = current.held().has_immediate_free();
             }
 
-            if !immediate_available && !unsafe { current.is_expandable() } {
+            if !immediate_available && !current.held().is_expandable() {
                 if let Some(remaining) = page_full_retain.checked_sub(1) {
                     page_full_retain = remaining;
                 } else {
-                    unsafe {
-                        alloc_debug_assert!(!current.is_in_full() && !current.has_immediate_free());
-                        current.move_to_full_queue(queue.ptr());
-                    }
+                    alloc_debug_assert!(
+                        !current.held().is_in_full() && !current.held().has_immediate_free()
+                    );
+                    current.move_to_full_queue();
                 }
             } else {
-                let replace = match page_candidate {
+                let replace = match page_candidate.take() {
                     None => {
                         candidate_limit = options::page_candidate_limit();
                         true
                     }
-                    Some(prev) if unsafe { prev.all_free() } => {
+                    Some(prev) if prev.held().all_free() => {
+                        // SAFETY: the candidate is an all-free page linked in `queue`.
                         unsafe {
-                            let active = ActivePage::new_unchecked(prev);
-                            let all_free = active.try_mark_all_free().unwrap_unchecked();
+                            let all_free =
+                                prev.into_active().try_mark_all_free().unwrap_unchecked();
                             let _ = all_free.free_from_normal(queue);
                         }
                         true
                     }
-                    Some(prev) => unsafe {
-                        current.used() >= prev.used() && !current.is_mostly_used()
-                    },
+                    Some(prev) => {
+                        let better = current.held().used() >= prev.held().used()
+                            && !current.held().is_mostly_used();
+                        if !better {
+                            page_candidate = Some(prev);
+                        }
+                        better
+                    }
                 };
                 if replace {
                     page_candidate = Some(current);
@@ -936,10 +956,11 @@ impl HeapToken<'_> {
             stats.page_searches_count.increase(1);
         }
 
-        let page = page_candidate.and_then(|page_ptr| {
-            if !unsafe { page_ptr.has_immediate_free() } {
-                alloc_debug_assert!(unsafe { page_ptr.is_expandable() });
-                if unsafe { self.extend_page_free(page_ptr) }.is_err() {
+        let page = page_candidate.and_then(|candidate| {
+            if !candidate.held().has_immediate_free() {
+                alloc_debug_assert!(candidate.held().is_expandable());
+                // SAFETY: the candidate is a page of this heap, held by this thread.
+                if unsafe { self.extend_page_free(candidate.page()) }.is_err() {
                     #[cfg(feature = "bench-diagnostics")]
                     {
                         failed_extend = true;
@@ -947,11 +968,11 @@ impl HeapToken<'_> {
                     return None;
                 }
             }
-            alloc_debug_assert!(unsafe { page_ptr.has_immediate_free() });
-            Some(page_ptr)
+            alloc_debug_assert!(candidate.held().has_immediate_free());
+            Some(candidate)
         });
 
-        let Some(page_ptr) = page else {
+        let Some(candidate) = page else {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::page_queue_search(count, false, failed_extend);
             self.collect_retired_pages(false);
@@ -963,10 +984,10 @@ impl HeapToken<'_> {
             return Some(fresh);
         };
 
+        alloc_debug_assert!(queue.ptr() == candidate.held().queue());
+        // SAFETY: the candidate is linked in this heap's `queue`.
         let queued = unsafe {
-            let active = ActivePage::new_unchecked(page_ptr);
-            alloc_debug_assert!(queue.ptr() == active.page().queue());
-            let queued = active.into_queued().move_to_front(self.local());
+            let queued = candidate.move_to_front(self.local());
             queued.page().reset_retire_expire();
             model_event!(@lpage LSelect, queued.page());
             model_event!(@record_queue self.ptr(), queue.ptr());

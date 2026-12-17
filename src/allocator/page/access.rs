@@ -149,6 +149,7 @@ reads!(HeldPage:
     fn theap_raw() -> *mut ThreadHeap;
     fn all_free() -> bool;
     fn has_immediate_free() -> bool;
+    fn is_expandable() -> bool;
     fn is_full() -> bool;
     fn is_mostly_used() -> bool;
     fn queue() -> PageQueuePtr;

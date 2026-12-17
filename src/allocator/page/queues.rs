@@ -290,6 +290,28 @@ pub(crate) struct LocalNormalQueue<'t> {
 }
 
 impl<'t> LocalNormalQueue<'t> {
+    /// The pages linked in this queue, each as the capability that proves it is
+    /// there: a page in one of the current heap's normal queues is an owned page
+    /// of that heap with its in-full flag clear (`Inv.home`, `in_full_iff` in
+    /// `formal/Rimalloc/Proofs/Lifecycle.lean`). The next page is read before each
+    /// is yielded, so the loop may move or release the page it holds.
+    ///
+    /// # Safety
+    /// The yielded capabilities must not be used past the caller's borrow of its
+    /// heap token, and the loop may change no page but those already yielded.
+    #[inline(always)]
+    pub(crate) unsafe fn pages<'h>(self) -> impl Iterator<Item = QueuedPage<'h, NormalQueue>> {
+        let queue = self.queue;
+        // SAFETY: one of the current heap's queues, whose forward links stay
+        // valid ahead of the walk.
+        unsafe { queue.ptr().iter() }.map(move |page| {
+            // SAFETY: see above; this page is in `queue`.
+            unsafe {
+                QueuedPage::<NormalQueue>::new_unchecked(ActivePage::new_unchecked(page), queue)
+            }
+        })
+    }
+
     /// # Safety
     /// `queue` must be a normal queue of `theap`.
     #[inline(always)]
@@ -456,6 +478,13 @@ impl<'h, K> QueuedPage<'h, K> {
         // SAFETY: a queued page is held by its heap's thread for as long as
         // this capability lives.
         unsafe { super::HeldPage::new_unchecked(self.page) }
+    }
+
+    /// Collect this page's free lists.
+    #[inline]
+    pub(crate) fn collect_free_lists(&self, force: bool) {
+        // SAFETY: a queued page is held by the current thread's heap.
+        unsafe { super::LocalPage::new_unchecked(self.page) }.collect_free_lists(force);
     }
 }
 

@@ -17,8 +17,9 @@ run scripts/check-symbols.py
 run scripts/check-hot-path-assembly.py
 if command -v lake >/dev/null 2>&1; then
   run scripts/check-formal.sh
+  run scripts/check-model-trace.sh
 else
-  printf 'SKIPPED formal: lake not installed (scripts/check-formal.sh)\n'
+  printf 'SKIPPED formal: lake not installed (scripts/check-formal.sh, scripts/check-model-trace.sh)\n'
 fi
 run scripts/check-docs.sh
 run scripts/check-package.sh

@@ -17,7 +17,7 @@ impl PoppedBlock {
     }
 
     #[inline(always)]
-    #[cfg(test)]
+    #[cfg(any(test, rimalloc_model_trace))]
     pub(crate) fn as_ptr(&self) -> BlockPtr {
         self.0
     }

@@ -394,6 +394,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AR");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_c_malloc_fast)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_model_trace)");
+    println!(
+        "cargo:rustc-check-cfg=cfg(rimalloc_model_trace_mutant, values(\"abandoned-local-free\", \"lost-free-count\"))"
+    );
     println!("cargo:rustc-check-cfg=cfg(rimalloc_osx_interpose)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_export_libc_aliases)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_export_msvc_aliases)");

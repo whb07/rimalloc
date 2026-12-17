@@ -8,6 +8,7 @@
 use crate::allocator::bench_diagnostics;
 use crate::allocator::block::{PublishedRemoteHead, ThreadFreeOwner, ThreadFreeWord};
 use crate::allocator::init::thread_is_initialized;
+use crate::allocator::model_trace::model_event;
 use crate::allocator::options;
 use crate::allocator::page::{
     AbandonedDisposition, ActivePage, DestroyedPage, MEDIUM_MAX_OBJ_SIZE, OwnedAbandonedPage,
@@ -134,6 +135,8 @@ impl OwnedAbandonedPage {
         // SAFETY: `atomic_tf` projects the retained live page's thread-free word;
         // `tf_expect` is the caller-provided owned observation and each failed CAS
         // refreshes it before the retry body examines the newly published head.
+        #[cfg(rimalloc_model_trace)]
+        let page_addr = self.page().as_ptr().addr();
         while let Err(observed) = atomic_tf.release_ownership(tf_expect) {
             tf_expect = observed;
             #[cfg(feature = "bench-diagnostics")]
@@ -165,6 +168,7 @@ impl OwnedAbandonedPage {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::ownership_release_cas_attempt();
         }
+        model_event!(Unown, page_addr);
         AbandonedDisposition::StillAbandoned
     }
 

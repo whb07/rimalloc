@@ -11,6 +11,15 @@ re-run `lake build` and `lake exe explore`.
 Each `Act` is one atomic step. The "guard" column is what the code must know
 before taking the step; the proofs rely on it.
 
+In `--cfg rimalloc_model_trace` builds, each rimalloc site below records its
+step (`model_event!`, `src/allocator/model_trace.rs`), and
+`scripts/check-model-trace.sh` replays the recorded runs through the model
+(README, "Checking the Rust against the model"). A step that publishes
+something to other threads (`release`, `map`, `rearm`) is recorded just before
+its atomic operation, and one that consumes something (`find`, `claim`,
+`collect`, `push`) just after it, so a consumer is never recorded before what
+it consumed. When a site changes, keep its `model_event!` with it.
+
 | Act | Guard | mimalloc 3.3.2 | rimalloc |
 |---|---|---|---|
 | `init` | a run of free slices; a page id never used | `_mi_arenas_page_alloc` → `mi_bbitmap_try_find_and_clearN` (acquire), `mi_page_init`, `_mi_page_map_register` | `src/allocator/arena.rs` (`ThreadHeapLocal::alloc_page_from_arenas`, `ArenaPtr::try_alloc_at`), `src/allocator/page_map.rs` (`PagePtr::register_in_page_map`) |

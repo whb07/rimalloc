@@ -5,6 +5,7 @@ use crate::allocator::block::atomic::{PublishedRemoteHead, RemotePushResult};
 use crate::allocator::block::{AvailableFreeList, BlockPtr, LocalFreeList};
 use crate::allocator::block::{DetachedRemoteList, set_block_next_with_keys};
 use crate::allocator::free::validation::{FreeBlock, PoppedBlock};
+use crate::allocator::model_trace::model_event;
 use crate::allocator::page::model::PagePtr;
 use crate::allocator::scalar::UsedBlockCount;
 use crate::allocator::thread_heap::ThreadHeapLocal;
@@ -33,6 +34,7 @@ pub(crate) trait PageFreeListOwner {
             page.set_local_free(LocalFreeList::empty());
             page.set_free_is_zero(false);
         }
+        model_event!(MoveLocal, page.as_ptr().addr());
     }
 
     /// Publish an already-spliced recycled list as the page's available list.
@@ -326,6 +328,12 @@ impl AvailablePage {
             page.set_free_raw(next);
             page.set_used(page.used().increment_wrapping());
         }
+        model_event!(
+            Alloc,
+            page.as_ptr().addr(),
+            crate::allocator::model_trace::block_index(page, block.as_ptr().as_ptr().cast()),
+            crate::allocator::model_trace::used(page)
+        );
         (block, unsafe { ActivePage::new_unchecked(page) })
     }
 }
@@ -379,6 +387,12 @@ impl ForeignPage {
                 RemotePushResult::Retry { observed } => expected = observed,
             }
         };
+        model_event!(
+            Push,
+            page_ptr.as_ptr().addr(),
+            crate::allocator::model_trace::block_index(page_ptr, block.as_ptr().cast()),
+            !previous.is_owned()
+        );
         if !previous.is_owned() {
             RemoteFreeTransition::ClaimedAbandoned {
                 // SAFETY: the CAS above atomically flipped `xthread_free`'s
@@ -466,14 +480,25 @@ impl LocalPage {
     #[inline(always)]
     pub(crate) unsafe fn push_free_block(self, block: FreeBlock) -> (UsedBlockCount, Self) {
         let page = self.page();
+        #[cfg(rimalloc_model_trace)]
+        let index =
+            crate::allocator::model_trace::block_index(page, block.as_ptr().as_ptr().cast());
         let free = unsafe { page.free() };
         let new_free = unsafe { free.push(&self, block) };
         let used = unsafe {
             self.publish_recycled_available(new_free);
             let used = page.used().decrement();
+            // Negative control for the trace replay: lose one free's count.
+            #[cfg(rimalloc_model_trace_mutant = "lost-free-count")]
+            let used = if crate::allocator::model_trace::mutate_once() {
+                page.used()
+            } else {
+                used
+            };
             page.set_used(used);
             used
         };
+        model_event!(Free, page.as_ptr().addr(), index, used.get());
         (used, self)
     }
 }

@@ -1,0 +1,314 @@
+//! Records the steps of the Lean model's page protocol (`formal/`) so that
+//! `lake exe replay` can check a run against the proved model.
+//!
+//! Only builds with `--cfg rimalloc_model_trace` record anything. In every
+//! other build `model_event!` expands to nothing and its arguments are never
+//! evaluated, so production code and its machine code are unchanged.
+//!
+//! An event is recorded right after the operation it stands for. Recording
+//! reserves the event's slot with one `SeqCst` `fetch_add`, which is also its
+//! stamp. The buffer is a fixed static array, so recording never allocates.
+//! `formal/Rimalloc/Trace.lean` documents each operation and its arguments.
+
+/// Record one model step, e.g. `model_event!(Alloc, page_addr, block, used)`.
+/// Arguments are converted with `as usize` and are evaluated only in
+/// `rimalloc_model_trace` builds.
+macro_rules! model_event {
+    (@init $page:expr) => {
+        #[cfg(rimalloc_model_trace)]
+        $crate::allocator::model_trace::record_init($page);
+    };
+    ($op:ident $(, $arg:expr)* $(,)?) => {
+        #[cfg(rimalloc_model_trace)]
+        $crate::allocator::model_trace::record(
+            $crate::allocator::model_trace::Op::$op,
+            &[$(($arg) as usize),*],
+        );
+    };
+}
+pub(crate) use model_event;
+
+#[cfg(rimalloc_model_trace)]
+pub(crate) use recorder::*;
+
+#[cfg(rimalloc_model_trace)]
+pub(crate) mod recorder {
+    use core::fmt;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::allocator::page::{PageBlockLayout, PagePtr};
+
+    /// The model operations, named as in the trace format.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(usize)]
+    pub(crate) enum Op {
+        Init = 1,
+        Release,
+        Alloc,
+        Adjust,
+        Interior,
+        Uninterior,
+        Free,
+        Collect,
+        Partly,
+        MoveLocal,
+        Extend,
+        Abandon,
+        Map,
+        Unmap,
+        Reclaim,
+        Unown,
+        Push,
+        Find,
+        Claim,
+        Rearm,
+    }
+
+    impl Op {
+        const ALL: [Self; 20] = [
+            Self::Init,
+            Self::Release,
+            Self::Alloc,
+            Self::Adjust,
+            Self::Interior,
+            Self::Uninterior,
+            Self::Free,
+            Self::Collect,
+            Self::Partly,
+            Self::MoveLocal,
+            Self::Extend,
+            Self::Abandon,
+            Self::Map,
+            Self::Unmap,
+            Self::Reclaim,
+            Self::Unown,
+            Self::Push,
+            Self::Find,
+            Self::Claim,
+            Self::Rearm,
+        ];
+
+        const fn name(self) -> &'static str {
+            match self {
+                Self::Init => "init",
+                Self::Release => "release",
+                Self::Alloc => "alloc",
+                Self::Adjust => "adjust",
+                Self::Interior => "interior",
+                Self::Uninterior => "uninterior",
+                Self::Free => "free",
+                Self::Collect => "collect",
+                Self::Partly => "partly",
+                Self::MoveLocal => "movelocal",
+                Self::Extend => "extend",
+                Self::Abandon => "abandon",
+                Self::Map => "map",
+                Self::Unmap => "unmap",
+                Self::Reclaim => "reclaim",
+                Self::Unown => "unown",
+                Self::Push => "push",
+                Self::Find => "find",
+                Self::Claim => "claim",
+                Self::Rearm => "rearm",
+            }
+        }
+    }
+
+    const CAPACITY: usize = 1 << 17;
+    const MAX_ARGS: usize = 7;
+    /// Word 0: the operation (0 while the slot is unwritten); word 1: the
+    /// thread; then the arguments.
+    const WORDS: usize = 2 + MAX_ARGS;
+
+    struct Slot([AtomicUsize; WORDS]);
+
+    static SLOTS: [Slot; CAPACITY] =
+        [const { Slot([const { AtomicUsize::new(0) }; WORDS]) }; CAPACITY];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+    /// True the first time it is called: deliberately broken builds
+    /// (`rimalloc_model_trace_mutant`) break one operation, once.
+    #[cfg(any(
+        rimalloc_model_trace_mutant = "abandoned-local-free",
+        rimalloc_model_trace_mutant = "lost-free-count"
+    ))]
+    pub(crate) fn mutate_once() -> bool {
+        static DONE: AtomicBool = AtomicBool::new(false);
+        !DONE.swap(true, Ordering::Relaxed)
+    }
+
+    pub(crate) fn record(op: Op, args: &[usize]) {
+        reserve().fill(op, args);
+    }
+
+    /// A stamp taken now for an event whose arguments are known only later
+    /// (`collect`: the blocks taken, counted after the atomic detach). It
+    /// must be filled before the trace is written.
+    pub(crate) struct Reserved(usize);
+
+    pub(crate) fn reserve() -> Reserved {
+        Reserved(NEXT.fetch_add(1, Ordering::SeqCst))
+    }
+
+    impl Reserved {
+        pub(crate) fn fill(self, op: Op, args: &[usize]) {
+            debug_assert!(args.len() <= MAX_ARGS);
+            let Some(slot) = SLOTS.get(self.0) else {
+                OVERFLOW.store(true, Ordering::Relaxed);
+                return;
+            };
+            slot.0[1].store(
+                crate::allocator::init::current_thread_id(),
+                Ordering::Relaxed,
+            );
+            for (word, &arg) in slot.0[2..].iter().zip(args) {
+                word.store(arg, Ordering::Relaxed);
+            }
+            slot.0[0].store(op as usize, Ordering::Release);
+        }
+    }
+
+    /// The index of `block` in `page`, or `usize::MAX` (which the replayer
+    /// rejects) if it is not one of the page's blocks.
+    pub(crate) fn block_index(page: PagePtr, block: *const u8) -> usize {
+        // SAFETY: trace builds call this only on live pages they are operating on.
+        unsafe {
+            let reserved = page.reserved().get() as usize;
+            PageBlockLayout::from_current_page(page)
+                .and_then(|layout| layout.nonempty_range(0, reserved))
+                .and_then(|range| range.index_of(block.cast()))
+                .unwrap_or(usize::MAX)
+        }
+    }
+
+    /// The page's `used` count.
+    pub(crate) fn used(page: PagePtr) -> usize {
+        // SAFETY: trace builds call this only on live pages they are operating on.
+        usize::from(unsafe { page.used().get() })
+    }
+
+    /// The page's capacity.
+    pub(crate) fn capacity(page: PagePtr) -> usize {
+        // SAFETY: trace builds call this only on live pages they are operating on.
+        usize::from(unsafe { page.capacity().get() })
+    }
+
+    /// Record `init` for a page whose geometry and owner are initialized: its
+    /// arena and first slice (for an OS-backed page, its own address and slice
+    /// 0), slice count, block size, first-block offset and reserved count.
+    pub(crate) fn record_init(page: PagePtr) {
+        use crate::allocator::config::ARENA_SLICE_SIZE;
+        // SAFETY: trace builds call this only on the live page being initialized.
+        unsafe {
+            let Some(area) = page.area() else { return };
+            let slice_start = page.slice_start().addr();
+            let start = area.start_address();
+            let (arena, first, count) = match page.memid().as_arena() {
+                Some(arena) => (
+                    arena.arena().as_ptr().addr(),
+                    arena.range().start_usize(),
+                    arena.range().count_usize(),
+                ),
+                None => (
+                    slice_start,
+                    0,
+                    (start - slice_start + area.byte_len()).div_ceil(ARENA_SLICE_SIZE),
+                ),
+            };
+            record(
+                Op::Init,
+                &[
+                    page.as_ptr().addr(),
+                    arena,
+                    first,
+                    count,
+                    page.block_size().get(),
+                    start - slice_start,
+                    page.reserved().get() as usize,
+                ],
+            );
+        }
+    }
+
+    /// Why a trace could not be written.
+    #[derive(Debug)]
+    pub enum TraceError {
+        /// More events than the buffer holds; the trace would be incomplete.
+        Overflow,
+        /// An event was reserved but never written: a thread is still running.
+        Incomplete,
+        /// More distinct threads than the writer numbers.
+        TooManyThreads,
+        /// The output refused a write.
+        Write(fmt::Error),
+    }
+
+    /// Forget every recorded event.
+    pub fn reset() {
+        let used = NEXT.load(Ordering::SeqCst).min(CAPACITY);
+        for slot in &SLOTS[..used] {
+            for word in &slot.0 {
+                word.store(0, Ordering::Relaxed);
+            }
+        }
+        OVERFLOW.store(false, Ordering::Relaxed);
+        NEXT.store(0, Ordering::SeqCst);
+    }
+
+    /// Write the recorded events in the format `lake exe replay` reads, with
+    /// threads numbered in order of their first event. Call only once every
+    /// recording thread has finished. Returns the number of events.
+    pub fn write(out: &mut impl fmt::Write) -> Result<usize, TraceError> {
+        const MAX_THREADS: usize = 64;
+        if OVERFLOW.load(Ordering::Relaxed) {
+            return Err(TraceError::Overflow);
+        }
+        let count = NEXT.load(Ordering::SeqCst).min(CAPACITY);
+        let mut threads = [0usize; MAX_THREADS];
+        let mut thread_count = 0usize;
+        out.write_str("rimalloc-trace 1\n")
+            .map_err(TraceError::Write)?;
+        for (seq, slot) in SLOTS[..count].iter().enumerate() {
+            let op = slot.0[0].load(Ordering::Acquire);
+            let Some(op) = Op::ALL.iter().copied().find(|o| *o as usize == op) else {
+                return Err(TraceError::Incomplete);
+            };
+            let thread = slot.0[1].load(Ordering::Relaxed);
+            let tid = if let Some(i) = threads[..thread_count].iter().position(|&t| t == thread) {
+                i
+            } else {
+                if thread_count == MAX_THREADS {
+                    return Err(TraceError::TooManyThreads);
+                }
+                threads[thread_count] = thread;
+                thread_count += 1;
+                thread_count - 1
+            };
+            write!(out, "{seq} {tid} {}", op.name()).map_err(TraceError::Write)?;
+            for word in &slot.0[2..2 + arity(op)] {
+                write!(out, " {}", word.load(Ordering::Relaxed)).map_err(TraceError::Write)?;
+            }
+            out.write_char('\n').map_err(TraceError::Write)?;
+        }
+        Ok(count)
+    }
+
+    const fn arity(op: Op) -> usize {
+        match op {
+            Op::Init => 7,
+            Op::Alloc | Op::Adjust | Op::Free | Op::Collect | Op::Extend | Op::Push => 3,
+            Op::Interior | Op::Partly | Op::Claim => 2,
+            Op::Release
+            | Op::Uninterior
+            | Op::MoveLocal
+            | Op::Abandon
+            | Op::Map
+            | Op::Unmap
+            | Op::Reclaim
+            | Op::Unown
+            | Op::Find
+            | Op::Rearm => 1,
+        }
+    }
+}

@@ -13,14 +13,45 @@ orderings.
 ```sh
 scripts/check-formal.sh            # lake build; fails on any error or on sorry/admit/axiom
 scripts/check-formal.sh --explore  # also the bounded explorer, core and heap parts in parallel (~11 min)
+scripts/check-model-trace.sh       # replay recorded runs of rimalloc through the model (~2 min)
 ```
 
-`scripts/check-local.sh` runs the first form when `lake` is installed and says
-it skipped it otherwise. By hand, from `formal/`: `lake build`, then
+`scripts/check-local.sh` runs the first and last when `lake` is installed and
+says it skipped them otherwise. By hand, from `formal/`: `lake build`, then
 `lake exe explore` (~13 min), or `--core-only` / `--heap-only` for one part.
 
 The toolchain is pinned in `lean-toolchain` (Lean 4.36.0, installed by
 `elan`). There are no dependencies beyond Lean's core library.
+
+## Checking the Rust against the model
+
+The proofs are about the model. Trace replay checks that rimalloc's runs are
+runs of the model, so that the proofs say something about them.
+
+A build with `--cfg rimalloc_model_trace` records each step of the L2 model
+that the code takes, at the sites `CORRESPONDENCE.md` lists
+(`src/allocator/model_trace.rs`; in every other build the recording compiles
+to nothing). `tests/model_trace.rs` runs allocation, local and remote frees,
+reallocation, collection, over-aligned allocation, and threads that exit with
+live blocks (abandoning pages that others free into and reclaim).
+`lake exe replay` (`Rimalloc/Trace.lean`) replays each recorded step through
+`step`, and rejects the run if the model's guard refuses a step, if Rust
+hands out a block that is still allocated or frees one that is not, or if a
+count Rust reports (`used`, `capacity`, blocks collected, whether a push or a
+claim took the page) differs from the model's. A run that passes is a run of
+the model, so `reachable_inv` and `reachable_raceFree` hold for it.
+
+`scripts/check-model-trace.sh` replays a debug and a release run (about
+12,000 events each) and builds two deliberately broken allocators
+(`rimalloc_model_trace_mutant`), whose traces must be rejected:
+`abandoned-local-free` frees into an abandoned page without taking it, and
+`lost-free-count` loses one free's count.
+
+This is evidence, not proof: it covers the runs the test makes. It does not
+cover heap destroy, guard pages, or page geometry and pointer arithmetic, and
+`Rimalloc/Trace.lean` lists what the replayer adds to make Rust's steps line
+up with the model's (pairing blocks at allocation, owner-local steps the model
+allows at any time, the program's hand-off of a block between threads).
 
 ## What is proved
 

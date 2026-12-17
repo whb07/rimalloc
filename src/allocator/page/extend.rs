@@ -9,6 +9,7 @@ use crate::allocator::bench_diagnostics;
 use crate::allocator::block::Block;
 use crate::allocator::block::{AvailableFreeList, BlockPtr};
 use crate::allocator::config::{PAGE_MIN_COMMIT_SIZE, STATS_ENABLED};
+use crate::allocator::model_trace::model_event;
 use crate::allocator::os;
 use crate::allocator::page::{PageBlockLayout, PageBlockRange, PagePtr};
 use crate::allocator::policy::CompatPolicy;
@@ -237,6 +238,12 @@ impl ThreadHeapLocal<'_> {
             }
         }
         unsafe { page_ptr.add_capacity(extend as u16) };
+        model_event!(
+            Extend,
+            page_ptr.as_ptr().addr(),
+            extend,
+            crate::allocator::model_trace::capacity(page_ptr)
+        );
         if STATS_ENABLED {
             // SAFETY: capacity publication is complete and the caller still exclusively owns the live
             // heap statistics. Preserve the page-committed byte update after capacity.

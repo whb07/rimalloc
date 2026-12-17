@@ -14,6 +14,7 @@ use crate::allocator::config::PAGE_ALIGN;
 use crate::allocator::heap::HeapPtr;
 #[cfg(debug_assertions)]
 use crate::allocator::init::current_thread_id;
+use crate::allocator::model_trace::model_event;
 use crate::allocator::page::{
     AbandonedPage, OwnedAbandonedPage, PageAbandonOutcome, PageFreeListOwner, PageOwnerId,
     bin_from_block_size,
@@ -60,7 +61,12 @@ impl OwnedAbandonedPage {
                 let local_free = unsafe { page_ptr.local_free() };
                 // SAFETY: the live atomic field remains claimed; detaching preserves
                 // the owner bit while transferring the observed remote chain.
+                #[cfg(rimalloc_model_trace)]
+                let used_before = crate::allocator::model_trace::used(page_ptr);
                 let detached = atomic_tf.detach_head();
+                // Stamped right after the detach: a push stamped later is not in it.
+                #[cfg(rimalloc_model_trace)]
+                let stamp = crate::allocator::model_trace::reserve();
                 // SAFETY: `self` proves exclusive abandoned collection; both
                 // detached and local lists belong to this live page, whose block
                 // geometry and encoding keys remain stable.
@@ -68,6 +74,15 @@ impl OwnedAbandonedPage {
                     self.collect_remote(detached, local_free);
                     page_ptr.local_free()
                 };
+                #[cfg(rimalloc_model_trace)]
+                stamp.fill(
+                    crate::allocator::model_trace::Op::Collect,
+                    &[
+                        page_ptr.as_ptr().addr(),
+                        used_before - crate::allocator::model_trace::used(page_ptr),
+                        crate::allocator::model_trace::used(page_ptr),
+                    ],
+                );
                 // SAFETY: collection retains exclusive access to this page's
                 // initialized available-list head for the emptiness snapshot.
                 if unsafe { page_ptr.free().is_empty() } && !local_free.is_empty() {
@@ -94,7 +109,10 @@ impl OwnedAbandonedPage {
                 tf_old = atomic_tf.load_relaxed();
             }
             match atomic_tf.release_ownership(tf_old) {
-                Ok(()) => return PageAbandonOutcome::Abandoned,
+                Ok(()) => {
+                    model_event!(Unown, page_ptr.as_ptr().addr());
+                    return PageAbandonOutcome::Abandoned;
+                }
                 Err(observed) => tf_old = observed,
             }
         }
@@ -120,9 +138,15 @@ impl ArenaPtr {
         // SAFETY: the caller guarantees this projected live page is initialized and
         // abandoned, with atomic ownership available for a competing claim.
         let abandoned = unsafe { AbandonedPage::new_unchecked(page_ptr) };
+        // The bitmap search has just cleared this page's bit.
+        model_event!(Find, page_ptr.as_ptr().addr());
         if abandoned.try_claim_ownership().is_err() {
+            model_event!(Claim, page_ptr.as_ptr().addr(), 0);
+            // The search sets the bit again right after this returns.
+            model_event!(Rearm, page_ptr.as_ptr().addr());
             ClaimDecision::DeclineAndRestore
         } else {
+            model_event!(Claim, page_ptr.as_ptr().addr(), 1);
             ClaimDecision::Claimed
         }
     }
@@ -257,6 +281,8 @@ impl OwnedAbandonedPage {
             // this owner publication precedes the arena abandoned bit.
             let atomic_tid = unsafe { page_ptr.thread_id_cell() };
             atomic_tid.store_owner(PageOwnerId::AbandonedMapped);
+            // Recorded before the bit is set, so no `find` can be stamped first.
+            model_event!(Map, page_ptr.as_ptr().addr());
             // SAFETY: validated membership supplies the live per-bin bitmap and
             // in-range start bit; this transition owns its clear-to-set publication.
             let was_clear =
@@ -354,6 +380,7 @@ impl OwnedAbandonedPage {
             // SAFETY: the claimed live page's aligned atomic owner field remains
             // stable; clearing mapped state preserves its abandoned ownership.
             unsafe { page_ptr.clear_abandoned_mapped() };
+            model_event!(Unmap, page_ptr.as_ptr().addr());
             // SAFETY: the live heap and checked bin select the matching atomic
             // mapped-abandoned counter decremented after bitmap removal.
             unsafe {

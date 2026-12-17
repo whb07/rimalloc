@@ -808,5 +808,3 @@ def main (args : List String) : IO UInt32 := do
   return if failed then 1 else 0
 
 end Rimalloc.Explore
-
-def main (args : List String) : IO UInt32 := Rimalloc.Explore.main args

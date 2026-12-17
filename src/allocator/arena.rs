@@ -15,6 +15,7 @@ use crate::allocator::heap::{HeapPtr, SubprocPtr};
 use crate::allocator::init::is_preloading;
 use crate::allocator::layout::{LayoutRequest, Zeroed};
 use crate::allocator::memid::{ArenaMemId, CommittedBytes, InitiallyZero, MemId, ReservedBytes};
+use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{self, error_message};
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::page::{
@@ -1319,6 +1320,7 @@ impl ThreadHeapLocal<'_> {
                 // detached page with no used blocks; returning its owner to the
                 // abandoned state preserves the claimed thread-free owner bit.
                 unsafe { page_ptr.set_theap(None) };
+                model_event!(Abandon, page_ptr.as_ptr().addr());
                 // SAFETY: the failed-init page remains registered with stable MemId
                 // and geometry, has no used blocks or queue links, and the owner
                 // transition above established abandoned claimed ownership.
@@ -1559,6 +1561,7 @@ impl<S> AllFreePage<S> {
 
         // SAFETY: the page is still registered and the caller owns this terminal
         // transition; unregister it before clearing arena publication or backing.
+        model_event!(Release, page_ptr.as_ptr().addr());
         unsafe { page_ptr.unregister_from_page_map() };
         if crate::pal::HAS_TRANSPARENT_HUGE_PAGES && arena_membership.is_some() {
             thp_pages_removed(unsafe { page_ptr.full_size() }.get());

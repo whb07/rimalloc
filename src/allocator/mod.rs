@@ -9,6 +9,7 @@ pub(crate) mod heap;
 pub(crate) mod init;
 pub(crate) mod layout;
 pub(crate) mod memid;
+pub(crate) mod model_trace;
 pub(crate) mod options;
 pub(crate) mod os;
 pub(crate) mod page;

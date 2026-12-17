@@ -13,6 +13,7 @@ use crate::allocator::config::{
 };
 use crate::allocator::init::{default_theap, thread_init};
 use crate::allocator::layout::{AllocatedBlock, LayoutRequest, Zeroed};
+use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{self, error_message};
 use crate::allocator::os;
 use crate::allocator::page_map;
@@ -226,6 +227,7 @@ impl AllFreePage<Active> {
             alloc_debug_assert!(page_ptr.all_free());
 
             page_ptr.set_has_interior_pointers(false);
+            model_event!(Uninterior, page_ptr.as_ptr().addr());
             queue.ptr().remove(page_ptr);
 
             self.free_detached()
@@ -261,6 +263,7 @@ impl AllFreePage<Active> {
                 return;
             }
             page_ptr.set_has_interior_pointers(false);
+            model_event!(Uninterior, page_ptr.as_ptr().addr());
 
             let queue = page_ptr.queue();
             let is_sole = !queue.is_special()
@@ -327,6 +330,7 @@ impl AllFreePage<Full> {
             alloc_debug_assert!(page_ptr.all_free());
 
             page_ptr.set_has_interior_pointers(false);
+            model_event!(Uninterior, page_ptr.as_ptr().addr());
             queue.ptr().remove(page_ptr);
 
             // SAFETY: the raw full-queue removal above cleared both queue links and the full flag
@@ -368,6 +372,7 @@ impl<S> AllFreePage<S> {
         // arena release.
         let destroyed = unsafe {
             page_ptr.set_theap(None);
+            model_event!(Abandon, page_ptr.as_ptr().addr());
             self.release_to_arena(Some(owner))
         };
         // SAFETY: the captured live current-thread TLD and stable subprocess association outlive
@@ -562,6 +567,7 @@ impl PageForAbandon {
             // `page->theap` null so no dangling `ThreadHeap` pointer survives `theaps_done`.
             let owned = unsafe {
                 detached_page.set_theap(None);
+                model_event!(Abandon, detached_page.as_ptr().addr());
                 if retain_theap_hint {
                     detached_page.set_theap_raw(owner.ptr().as_ptr());
                 }
@@ -721,6 +727,7 @@ impl ThreadHeapLocal<'_> {
 
         // SAFETY: the caller exclusively owns the current-thread page's capacity/free-list mutation;
         // backing and commit callback state remain valid. Failure leaves the same Uninit capability.
+        model_event!(@init page_ptr);
         if unsafe { self.extend_page_free(page_ptr) }.is_err() {
             return Err(page_uninit);
         }
@@ -762,6 +769,7 @@ impl OwnedAbandonedPage {
             alloc_debug_assert!(page_ptr.is_abandoned());
 
             page_ptr.set_theap(Some(target.ptr()));
+            model_event!(Reclaim, page_ptr.as_ptr().addr());
 
             self.collect_free_lists(false);
             let pq = target.ptr().page_queue_of(page_ptr);

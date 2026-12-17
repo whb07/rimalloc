@@ -740,6 +740,16 @@ impl ValidatedFree {
                 unsafe { foreign_page.free_block(block) };
             }
             FreeRouteSnapshot::Abandoned(abandoned_page) => {
+                // Negative control for the trace replay: free one block of an abandoned page as if
+                // this thread owned it (on a page with other live blocks, so nothing else runs).
+                #[cfg(rimalloc_model_trace_mutant = "abandoned-local-free")]
+                if crate::allocator::model_trace::used(abandoned_page.page()) > 2
+                    && crate::allocator::model_trace::mutate_once()
+                {
+                    let local = unsafe { LocalPage::new_unchecked(abandoned_page.page()) };
+                    unsafe { local.free_block(block, LocalFreeMode::TrackOnly) };
+                    return;
+                }
                 // SAFETY: the matching abandoned route keeps the page/arena ownership epoch live while
                 // the block is published and any protocol reclamation is attempted.
                 unsafe { abandoned_page.remote_free_page().free_block(block) };

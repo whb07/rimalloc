@@ -25,7 +25,7 @@ fi
 
 cd formal
 run lake build
-run lake build explore
+run lake build explore replay
 
 # A proof that relies on `sorry`, `admit` or a new `axiom` proves nothing.
 if grep -rnwE 'sorry|admit|axiom' --include='*.lean' Rimalloc Rimalloc.lean; then

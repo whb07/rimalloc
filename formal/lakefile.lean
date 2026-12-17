@@ -8,4 +8,7 @@ package rimalloc where
 lean_lib Rimalloc
 
 lean_exe explore where
-  root := `Rimalloc.Explore
+  root := `Rimalloc.ExploreMain
+
+lean_exe replay where
+  root := `Rimalloc.ReplayMain

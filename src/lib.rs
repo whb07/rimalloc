@@ -431,6 +431,14 @@ pub mod __bench {
     }
 }
 
+/// Recording of the Lean model's steps for `formal/`'s trace replay. Exists only
+/// in builds with `--cfg rimalloc_model_trace`; not part of the API.
+#[cfg(rimalloc_model_trace)]
+#[doc(hidden)]
+pub mod __model_trace {
+    pub use crate::allocator::model_trace::recorder::{TraceError, reset, write};
+}
+
 pub use safe::{AllocError, Config, Heap, Rimalloc, Stats};
 
 }

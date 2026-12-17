@@ -28,6 +28,8 @@ DOC_HIDDEN_ROOT_MODULES = {
     "__artifact",
     "__bench",
     "__capi",
+    # Only in `--cfg rimalloc_model_trace` builds (formal/ trace replay).
+    "__model_trace",
 }
 
 EXPECTED_EXPORTED_MACROS = {

@@ -20,6 +20,7 @@ use crate::allocator::init::default_theap;
 use crate::allocator::layout::{
     AllocatedBlock, LayoutRequest, ReallocOutcome, ShrinkPolicy, Zeroed,
 };
+use crate::allocator::model_trace::model_event;
 use crate::allocator::options::error_message;
 use crate::allocator::os;
 use crate::allocator::page::{
@@ -249,6 +250,17 @@ impl ThreadHeapProbe<'_> {
         let page_ptr = unsafe { page_map::lookup(p).unwrap_unchecked() };
         let block_ptr = BlockPtr::from_non_null(block.ptr.cast());
         unsafe { page_ptr.set_has_interior_pointers(true) };
+        model_event!(
+            Adjust,
+            page_ptr.as_ptr().addr(),
+            crate::allocator::model_trace::block_index(page_ptr, p.cast()),
+            adjust
+        );
+        model_event!(
+            Interior,
+            page_ptr.as_ptr().addr(),
+            crate::allocator::model_trace::block_index(page_ptr, p.cast())
+        );
         if GUARDED_MODE && adjust >= size_of::<Block>() {
             unsafe {
                 BlockTag::write_aligned_to(block_ptr);

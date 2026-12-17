@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Check the Lean model in formal/: every theorem builds, and nothing is assumed.
+#
+#   scripts/check-formal.sh            lake build + no sorry/admit/axiom
+#   scripts/check-formal.sh --explore  also the bounded explorer (core and heap parts in parallel)
+
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+cd_repo_root
+
+explore=0
+for arg in "$@"; do
+  case "$arg" in
+    --explore) explore=1 ;;
+    *)
+      printf 'usage: %s [--explore]\n' "$0" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if ! command -v lake >/dev/null 2>&1; then
+  printf 'error: lake not found; install the toolchain in formal/lean-toolchain with elan\n' >&2
+  exit 1
+fi
+
+cd formal
+run lake build
+run lake build explore
+
+# A proof that relies on `sorry`, `admit` or a new `axiom` proves nothing.
+if grep -rnwE 'sorry|admit|axiom' --include='*.lean' Rimalloc Rimalloc.lean; then
+  printf 'error: formal/ uses sorry, admit or axiom (listed above)\n' >&2
+  exit 1
+fi
+
+if ((explore)); then
+  core_log="$(mktemp)"
+  heap_log="$(mktemp)"
+  trap 'rm -f "$core_log" "$heap_log"' EXIT
+  printf '+ lake exe explore --core-only & lake exe explore --heap-only\n'
+  lake exe explore --core-only >"$core_log" 2>&1 &
+  core_pid=$!
+  lake exe explore --heap-only >"$heap_log" 2>&1 &
+  heap_pid=$!
+  status=0
+  wait "$core_pid" || status=1
+  wait "$heap_pid" || status=1
+  # One line per check; the traces under each are left in the full logs.
+  grep -hE '^\s*\[' "$core_log" "$heap_log"
+  if ((status)); then
+    printf 'error: the explorer failed; full logs:\n' >&2
+    cat "$core_log" "$heap_log" >&2
+    exit 1
+  fi
+fi

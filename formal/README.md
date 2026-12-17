@@ -11,11 +11,13 @@ orderings.
 ## Checking it
 
 ```sh
-cd formal
-lake build            # every theorem; fails on any error
-grep -rn "sorry\|admit" Rimalloc   # must print nothing
-lake exe explore      # bounded exploration (~13 min; ~11 min in parallel with --core-only / --heap-only)
+scripts/check-formal.sh            # lake build; fails on any error or on sorry/admit/axiom
+scripts/check-formal.sh --explore  # also the bounded explorer, core and heap parts in parallel (~11 min)
 ```
+
+`scripts/check-local.sh` runs the first form when `lake` is installed and says
+it skipped it otherwise. By hand, from `formal/`: `lake build`, then
+`lake exe explore` (~13 min), or `--core-only` / `--heap-only` for one part.
 
 The toolchain is pinned in `lean-toolchain` (Lean 4.36.0, installed by
 `elan`). There are no dependencies beyond Lean's core library.

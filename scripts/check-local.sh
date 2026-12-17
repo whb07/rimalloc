@@ -15,5 +15,10 @@ run scripts/check-features.sh
 run scripts/check-lints.sh
 run scripts/check-symbols.py
 run scripts/check-hot-path-assembly.py
+if command -v lake >/dev/null 2>&1; then
+  run scripts/check-formal.sh
+else
+  printf 'SKIPPED formal: lake not installed (scripts/check-formal.sh)\n'
+fi
 run scripts/check-docs.sh
 run scripts/check-package.sh

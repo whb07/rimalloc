@@ -453,7 +453,11 @@ impl HeapPtr {
         let arena_idx = arena.index();
         // SAFETY: the borrowed heap remains live and owns the initialized atomic
         // cell at the checked arena index; acquire pairs with table publication.
-        NonNull::new(unsafe { self.arena_pages_slot(arena_idx).load(Ordering::Acquire) })
+        NonNull::new(unsafe {
+            self.as_ref()
+                .arena_pages_slot(arena_idx)
+                .load(Ordering::Acquire)
+        })
     }
 
     /// # Safety
@@ -630,6 +634,7 @@ mod tests {
             assert!(PageArenaMembership::from_page(page_ptr).is_none());
 
             HeapPtr::new_unchecked(heap_raw)
+                .as_ref()
                 .arena_pages_slot(crate::allocator::scalar::ArenaIndex::new(0).unwrap())
                 .store(arena_pages_raw, Ordering::Release);
             assert!(PageArenaMembership::from_page(page_ptr).is_none());

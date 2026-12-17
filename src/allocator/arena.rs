@@ -618,16 +618,13 @@ impl ArenaRingIter {
     /// `heap` must remain live and initialized with a stable subprocess
     /// association and registry for the lifetime of the iterator.
     pub(super) unsafe fn for_heap(heap: HeapPtr, tseq: usize) -> Self {
-        let Some(subproc) = (unsafe { heap.subproc() }) else {
-            alloc_debug_assert!(false);
-            return Self::empty();
-        };
-        let (hseq, hcount) = unsafe {
-            (
-                heap.heap_seq(),
-                subproc.heap_count_cell().load(Ordering::Relaxed),
-            )
-        };
+        // SAFETY: the caller keeps the heap live for the iterator's lifetime.
+        let heap = unsafe { heap.as_ref() };
+        let subproc = heap.subproc();
+        let (hseq, hcount) = (
+            heap.heap_seq(),
+            subproc.heap_count_cell().load(Ordering::Relaxed),
+        );
         let count = subproc.arena_count(Ordering::Relaxed);
         let cycle = count.saturating_sub(1);
         let Some(arena_cycle_idx) = ArenaIndex::from_usize(cycle) else {
@@ -761,10 +758,8 @@ impl HeapPtr {
             return None;
         }
 
-        let Some(subproc) = (unsafe { self.subproc() }) else {
-            alloc_debug_assert!(false);
-            return None;
-        };
+        // SAFETY: the caller keeps this heap live.
+        let subproc = unsafe { self.as_ref() }.subproc();
         let arena_count = subproc.arena_count(Ordering::Relaxed);
         {
             let _lock = subproc.arena_reserve_lock().lock();
@@ -880,7 +875,13 @@ impl HeapToken<'_> {
         alloc_debug_assert!(bin.as_usize() < BIN_COUNT);
         // SAFETY: the live heap prefix contains this bin's initialized atomic
         // abandoned count; concurrent updates use the same atomic protocol.
-        if unsafe { heap_ptr.abandoned_count_cell(bin).load(Ordering::Relaxed) } == 0 {
+        if unsafe {
+            heap_ptr
+                .as_ref()
+                .abandoned_count_cell(bin)
+                .load(Ordering::Relaxed)
+        } == 0
+        {
             return None;
         }
 
@@ -907,6 +908,7 @@ impl HeapToken<'_> {
                 alloc_debug_assert!(page.is_abandoned());
                 alloc_debug_assert!(heap_ptr.has_page(arena, page));
                 heap_ptr
+                    .as_ref()
                     .abandoned_count_cell(bin)
                     .fetch_sub(1, Ordering::Relaxed);
                 let stats = &mut *self.ptr().stats();
@@ -1527,7 +1529,7 @@ impl<'h, S> AllFreePage<'h, S> {
             // SAFETY: the owning heap's atomic statistics remain live; preserve
             // bin-before-pages decrement order under the MT protocol.
             unsafe {
-                let stats = heap.stats();
+                let stats = heap.as_ref().stats();
                 stats.page_bins[stats_bin].decrease(1);
                 stats.pages.decrease(1);
             }

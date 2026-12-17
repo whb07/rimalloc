@@ -105,7 +105,7 @@ pub(crate) fn heap_main_stats() -> &'static AtomicStats {
     let heap = heap_main();
     // SAFETY: `HEAP_MAIN` is a live `'static` `SyncCell` never accessed via
     // `&mut`, and `AtomicStats` is interior-mutable `Sync`.
-    unsafe { heap.stats() }
+    unsafe { heap.as_ref().stats() }
 }
 
 impl HeapPtr {

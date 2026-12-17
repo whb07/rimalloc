@@ -143,7 +143,7 @@ impl HeapPtr {
 
         // SAFETY: the caller keeps this heap's initialized arena-pages lock live;
         // holding it serializes table allocation and publication.
-        let _lock = unsafe { self.arena_pages_lock() }.lock();
+        let _lock = unsafe { self.as_ref().arena_pages_lock() }.lock();
         // SAFETY: under the live heap lock, recheck the matching atomic table
         // cell after acquiring prior publication.
         if let Some(arena_pages) = unsafe { self.arena_pages(arena) } {
@@ -163,7 +163,7 @@ impl HeapPtr {
         // the matching registered index; release-store publishes null or
         // the fully initialized table exactly as the existing protocol.
         unsafe {
-            self.arena_pages_slot(arena_idx).store(
+            self.as_ref().arena_pages_slot(arena_idx).store(
                 arena_pages.map_or(ptr::null_mut(), NonNull::as_ptr),
                 Ordering::Release,
             );
@@ -256,6 +256,7 @@ impl OwnedAbandonedPage {
             // matching per-heap mapped-abandoned counter.
             unsafe {
                 heap_ptr
+                    .as_ref()
                     .abandoned_count_cell(bin)
                     .fetch_add(1, Ordering::Relaxed);
             }
@@ -341,6 +342,7 @@ impl OwnedAbandonedPage {
             // mapped-abandoned counter decremented after bitmap removal.
             unsafe {
                 heap_ptr
+                    .as_ref()
                     .abandoned_count_cell(bin)
                     .fetch_sub(1, Ordering::Relaxed);
             }
@@ -357,7 +359,7 @@ impl OwnedAbandonedPage {
         } else {
             // SAFETY: without a current local owner, the live heap's aligned shared
             // abandoned counter is updated only through the MT atomic helper.
-            unsafe { heap_ptr.stats().pages_abandoned.decrease(1) };
+            unsafe { heap_ptr.as_ref().stats().pages_abandoned.decrease(1) };
         }
     }
 }

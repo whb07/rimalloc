@@ -63,6 +63,13 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   methods. `TldPtr` remains for the stored field, for creation, and for the
   thread-exit code that frees the TLD, which keeps the raw handle; code that
   holds only a `TldPtr` makes the one promise `TldPtr::as_ref` asks for.
+- A heap's metadata is read the same way, as `&HeapMeta`: once a heap is
+  published only its atomics, the lists under its locks and its
+  subprocess-list links change. Those links sit in cells that only the list
+  reaches, because other threads rewire them under the list's lock while the
+  heap is in use. The main heap names its subprocess from compile time.
+  `HeapPtr` remains the stored and compared handle, with `HeapPtr::as_ref` as
+  the one promise of liveness.
 - A heap proof does not prove that a page proof is still valid: being `Copy`,
   `ThreadHeapLocal` cannot stop one from being held across a call that
   allocates from, retires, frees or abandons that page. `HeapToken<'t>` can.

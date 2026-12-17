@@ -945,6 +945,7 @@ impl HeapPtr {
     unsafe fn push_theap_front(self, theap: ThreadHeapPtr) {
         unsafe {
             let _ = self
+                .as_ref()
                 .thread_heaps_list()
                 .lock()
                 .push_front(theap.as_non_null());
@@ -1186,7 +1187,7 @@ impl ThreadHeapPtr {
                 alloc_debug_assert!(false);
                 return;
             };
-            heap.stats().merge_local(&mut *self.stats());
+            heap.as_ref().stats().merge_local(&mut *self.stats());
         }
     }
 
@@ -1432,7 +1433,8 @@ impl ThreadHeapPtr {
             HeldList::Tld(tld_list) => {
                 alloc_debug_assert!(unsafe { self.page_count() == 0 });
                 // SAFETY: the caller's TLD list lock keeps `initial_heap` live.
-                let Some(mut heap_list) = (unsafe { initial_heap.thread_heaps_list() }).try_lock()
+                let Some(mut heap_list) =
+                    (unsafe { initial_heap.as_ref().thread_heaps_list() }).try_lock()
                 else {
                     return DetachOutcome::Contended;
                 };
@@ -1487,7 +1489,7 @@ impl ThreadHeapPtr {
         // SAFETY: the successful detach exclusively owns this source stats reset,
         // and the heap's atomic destination stats remain live for the merge.
         unsafe {
-            heap.stats().merge_local(&mut *self.stats());
+            heap.as_ref().stats().merge_local(&mut *self.stats());
             heap_list.unlink(self.as_non_null());
             tld_list.unlink(self.as_non_null());
             self.set_tld(None);
@@ -1526,7 +1528,10 @@ impl HeapPtr {
     /// heap may attach and no competing teardown or list relink may occur).
     pub(crate) unsafe fn drain_theaps(self) {
         unsafe {
-            drain_theaps_with_retry(self.thread_heaps_list(), &self.stats().heaps_delete_wait);
+            drain_theaps_with_retry(
+                self.as_ref().thread_heaps_list(),
+                &self.as_ref().stats().heaps_delete_wait,
+            );
         }
     }
 }

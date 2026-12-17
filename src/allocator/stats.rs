@@ -69,15 +69,9 @@ impl HeapPtr {
     /// # Safety
     /// `self` must identify a live initialized heap with a live associated subprocess.
     pub(crate) unsafe fn merge_stats_to_subproc(self) {
-        // SAFETY: the caller keeps the heap and its stable subprocess association live.
-        let Some(subproc) = (unsafe { self.subproc() }) else {
-            alloc_debug_assert!(false);
-            return;
-        };
-        // SAFETY: both subprocess and heap remain live; `AtomicStats::merge_atomic` uses atomic ops.
-        unsafe {
-            subproc.stats().merge_atomic(self.stats());
-        }
+        // SAFETY: the caller keeps the heap live.
+        let heap = unsafe { self.as_ref() };
+        heap.subproc().stats().merge_atomic(heap.stats());
     }
 }
 
@@ -89,7 +83,7 @@ pub(crate) fn subproc_snapshot() -> LocalStats {
     let thread_initialized = unsafe { thread_is_initialized() };
     unsafe {
         visit_heaps(|heap| {
-            let heap_stats = heap.stats();
+            let heap_stats = heap.as_ref().stats();
             if thread_initialized
                 && let Some(theap) = heap.theap_peek()
                 && let Some(theap_heap) = theap.heap()
@@ -192,7 +186,7 @@ pub(crate) fn summary() -> StatsSummary {
     unsafe {
         visit_heaps(|heap| {
             // SAFETY: the walk keeps `heap` live; its counters are read atomically.
-            summary.merge(StatsSummary::from_atomic(heap.stats()));
+            summary.merge(StatsSummary::from_atomic(heap.as_ref().stats()));
             if thread_initialized
                 && let Some(theap) = heap.theap_peek()
                 && theap.is_initialized()

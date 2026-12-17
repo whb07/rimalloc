@@ -113,7 +113,9 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap::new_static(
     static_addr(PAGE_EMPTY.as_ptr()),
 ));
 
-static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta::new_main());
+static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta::new_main(static_addr(
+    ptr::addr_of!(SUBPROC_MAIN).cast::<Subproc>().cast_mut(),
+)));
 
 static PROCESS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -146,14 +148,13 @@ fn init_main_heap() {
         unsafe {
             let heap = HeapPtr::new_unchecked(HEAP_MAIN.as_ptr());
             let _ = heap
+                .as_ref()
                 .thread_heaps_list()
                 .lock()
                 .push_front(ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()).as_non_null());
             thread::theap_main_init();
             subproc::main_init();
             thread::tld_main_init();
-
-            heap.set_subproc(subproc::current());
         }
     });
 }

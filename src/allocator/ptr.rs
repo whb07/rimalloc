@@ -1,6 +1,6 @@
 //! Zero-cost `NonNull` pointer-wrapper macro and shared address primitives.
 //!
-//! Domain-specific pointer wrappers (`PagePtr`, `BlockPtr`, `ArenaPtr`,
+//! Domain-specific pointer wrappers (`PagePtr`, `BlockPtr`, `ArenaRef`,
 //! `HeapPtr`, `ThreadHeapPtr`, `TldPtr`, `PageQueuePtr`) live
 //! alongside their owning structs and are defined with [`define_ptr_wrapper!`].
 //! None of them implement `Deref` or `DerefMut`.

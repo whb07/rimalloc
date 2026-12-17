@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use super::metadata::max_slice_count;
 use super::{
     ARENA_MAX_CHUNK_OBJ_SIZE, ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, ARENA_SLICE_SIZE, AllowPinned,
-    ArenaPtr, SliceRange, size_of_slices,
+    ArenaRef, SliceRange, size_of_slices,
 };
 use crate::allocator::config::{KIB, MAX_ARENAS, MIB};
 use crate::allocator::heap::Subproc;
@@ -37,12 +37,12 @@ fn align_managed_memory(start: OsMemPtr, size: usize) -> Option<(OsMemPtr, usize
     Some((OsMemPtr::new(raw.with_addr(aligned_address))?, remaining))
 }
 
-impl ArenaPtr {
+impl ArenaRef {
     /// Commit the backing bytes for one already-claimed arena slice range.
     ///
     /// # Safety
-    /// `self` must remain live and initialized, and `range` must identify slices
-    /// within its backing that this allocation transition exclusively claimed.
+    /// `range` must identify slices of this arena that this allocation
+    /// transition exclusively claimed.
     /// `commit_size` must accurately describe that range's OS commitment. The
     /// backing must remain valid for the selected commit primitive. Arena teardown
     /// and non-protocol bitmap mutation must not race this operation.
@@ -103,9 +103,7 @@ impl Subproc {
     /// does not fit one arena, or the OS refuses the reservation.
     ///
     /// # Safety
-    /// `self` must remain live with initialized registry, reserve-lock, and
-    /// atomic statistics fields. The caller must serialize registry growth with the
-    /// subprocess reserve lock. Allocator OS state and callbacks must remain valid
+    /// The caller must serialize registry growth with the subprocess reserve lock. Allocator OS state and callbacks must remain valid
     /// and non-unwinding. Subprocess/arena teardown must not race; concurrent arena
     /// claims may proceed through their atomic protocols.
     pub(super) unsafe fn reserve_arena(
@@ -198,7 +196,6 @@ impl Subproc {
     /// Reserve aligned OS backing and register it in `self` as an arena.
     ///
     /// # Safety
-    /// `self` must remain live with an initialized registry and statistics.
     /// Allocator OS configuration and primitive callbacks must remain valid for
     /// allocation, registration, and rollback. Registry/subprocess teardown must
     /// not race; successful registration transfers backing lifetime management to
@@ -232,7 +229,7 @@ impl Subproc {
         if adjust {
             // Pre-adjust before `os_alloc_aligned` so its initial commit charge
             // does not spike `committed.peak` on overcommit OSes; slices are charged
-            // on first use in `ArenaPtr::try_alloc_at`.
+            // on first use in `ArenaRef::try_alloc_at`.
             self.stats().committed.adjust_decrease(size);
         }
         let Some(alloc) =
@@ -246,7 +243,7 @@ impl Subproc {
         let start = alloc.as_ptr();
         let memid = alloc.memid;
         // Pinned (huge-page) arenas are not charged slice-by-slice on first use in
-        // `ArenaPtr::try_alloc_at`, so restore the pre-adjustment when pinned or uncommitted.
+        // `ArenaRef::try_alloc_at`, so restore the pre-adjustment when pinned or uncommitted.
         let deferred_overcommit = if adjust && (memid.is_pinned() || !memid.initially_committed()) {
             self.stats().committed.adjust_increase(size);
             false

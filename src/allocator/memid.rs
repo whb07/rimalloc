@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use crate::allocator::arena::meta::MetaPage;
-use crate::allocator::arena::{ArenaPtr, SliceRange};
+use crate::allocator::arena::{ArenaRef, SliceRange};
 use crate::allocator::ptr::OsMemPtr;
 
 /// Compact 1-byte flags carried by non-sentinel [`MemId`] variants.
@@ -105,7 +105,7 @@ pub(crate) enum MemId {
     } = 4,
     Arena {
         flags: MemFlags,
-        arena: ArenaPtr,
+        arena: ArenaRef,
         range: SliceRange,
     } = 5,
 }
@@ -169,7 +169,7 @@ impl MemId {
 
     #[inline(always)]
     pub(crate) const fn arena(
-        arena: ArenaPtr,
+        arena: ArenaRef,
         range: SliceRange,
         committed: InitiallyCommitted,
         zero: InitiallyZero,
@@ -360,13 +360,13 @@ pub(crate) struct OsMemId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ArenaMemId {
-    arena: ArenaPtr,
+    arena: ArenaRef,
     range: SliceRange,
 }
 
 impl ArenaMemId {
     #[inline(always)]
-    pub(crate) const fn arena(self) -> ArenaPtr {
+    pub(crate) const fn arena(self) -> ArenaRef {
         self.arena
     }
 
@@ -465,9 +465,10 @@ mod tests {
     #[test]
     fn arena_memid_round_trips_slice_metadata() {
         let mut arena = MaybeUninit::<crate::allocator::arena::Arena>::zeroed();
-        let arena_ptr = unsafe { ArenaPtr::new_unchecked(arena.as_mut_ptr()) };
-        unsafe { arena_ptr.set_slice_count_for_test(32) }
-        let range = SliceRange::new(11, 5, unsafe { arena_ptr.slice_count() }).unwrap();
+        unsafe { crate::allocator::arena::set_slice_count_for_test(arena.as_mut_ptr(), 32) }
+        let arena_ptr =
+            unsafe { ArenaRef::from_published(NonNull::new_unchecked(arena.as_mut_ptr())) };
+        let range = SliceRange::new(11, 5, arena_ptr.slice_count()).unwrap();
         let memid = MemId::arena(
             arena_ptr,
             range,

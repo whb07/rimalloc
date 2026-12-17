@@ -22,7 +22,7 @@ it consumed. When a site changes, keep its `model_event!` with it.
 
 | Act | Guard | mimalloc 3.3.2 | rimalloc |
 |---|---|---|---|
-| `init` | a run of free slices; a page id never used | `_mi_arenas_page_alloc` → `mi_bbitmap_try_find_and_clearN` (acquire), `mi_page_init`, `_mi_page_map_register` | `src/allocator/arena.rs` (`ThreadHeapLocal::alloc_page_from_arenas`, `ArenaPtr::try_alloc_at`), `src/allocator/page_map.rs` (`PagePtr::register_in_page_map`) |
+| `init` | a run of free slices; a page id never used | `_mi_arenas_page_alloc` → `mi_bbitmap_try_find_and_clearN` (acquire), `mi_page_init`, `_mi_page_map_register` | `src/allocator/arena.rs` (`ThreadHeapLocal::alloc_page_from_arenas`, `ArenaRef::try_alloc_at`), `src/allocator/page_map.rs` (`PagePtr::register_in_page_map`) |
 | `release` | holder; in theap or abandoned (not mapped or claimed); `used == 0` | `_mi_arenas_page_free`, `_mi_page_map_unregister`, then `mi_bbitmap_setN` on its slices (release) | `src/allocator/arena.rs` (`AllFreePage::release_to_arena`), `src/allocator/arena/purge.rs`, `src/allocator/page_map.rs` (`PagePtr::unregister_from_page_map`) |
 | `alloc` | holder; the pointer, `adj` bytes into the block, is aligned and inside the registered slices | `_mi_page_malloc` (`alloc.c`); `mi_heap_malloc_zero_aligned_at` moves the pointer | `src/allocator/alloc.rs` (`ThreadHeapLocal::alloc_from_page`), `src/allocator/alloc/aligned.rs` |
 | `markInterior` | the program's thread, before the over-aligned pointer is returned; may no longer hold the page | `mi_page_set_has_interior_pointers(page, true)` (`alloc-aligned.c:112`), an atomic or | `PagePtr::set_has_interior_pointers` (`src/allocator/page/model.rs`, called from `src/allocator/alloc/aligned.rs` and `src/allocator/alloc/guarded.rs`) |
@@ -261,6 +261,18 @@ can always take a step and finish with zero live pages remaining.
   Only the precondition makes destroy sound; making a failed claim fatal in
   release builds remains an optional hardening step (not made, not modelled).
 
+## Metadata lifetimes the models assume
+
+The models treat the subprocess, its arenas and the page map as always present:
+their actions read and update the arena registry, slice bitmaps and page-map
+entries, but never create or free those structures. rimalloc matches: no arena
+or subprocess is freed before exit teardown (`unsafe_destroy_all`,
+`src/allocator/init/subproc.rs`), whose contract forbids any later use. The
+Rust code relies on the same fact to reach them through `&'static` references
+(`&'static Subproc`, `ArenaRef`) with safe accessors. What changes inside them
+after setup, the slice bitmaps and the purge deadlines, is atomic, and the
+commit model (`Model/Commit.lean`) covers it.
+
 ## Other model files
 
 - `Model/Page.lean`: one page's lists. `ThreadHeapLocal::alloc_from_page`,
@@ -272,7 +284,7 @@ can always take a step and finish with zero live pages remaining.
   `mi_bbitmap_try_find_and_clearN`), which clears field by field and rolls back
   on failure (`BitChunk::try_clear_range` / `mi_bchunk_try_clearN`), and
   `BinnedBitmapRef::set_range` (`mi_bbitmap_setN`). Its users are
-  `ArenaPtr::try_alloc_at`, `ArenaPtr::try_purge_range` and `ArenaPtr::purge_range`
+  `ArenaRef::try_alloc_at`, `ArenaRef::try_purge_range` and `ArenaRef::purge_range`
   (`src/internal/bitmap.rs`, `src/allocator/arena.rs`,
   `src/allocator/arena/purge.rs`).
   - Real multi-slice claims can cross 512-bit chunk boundaries when
@@ -285,7 +297,7 @@ can always take a step and finish with zero live pages remaining.
     `slices_free` (`Arena.step .commit` checks the agent's claimed range
     `st ≤ i ∧ i < st + n`, and `committed_only_owner` derives exclusive
     ownership from `Inv`; rimalloc's `BitmapRef::for_each_run` sub-run updates
-    in `ArenaPtr::try_alloc_at` and `ArenaPtr::purge_range` remain strictly within the
+    in `ArenaRef::try_alloc_at` and `ArenaRef::purge_range` remain strictly within the
     claimed range). I checked `arena.c:253`, `292-293`, `1092`, `2036-2048` and
     arena initialisation at `1573`. The lazy page commit (`page.c:669`) does
     not touch the bitmap.
@@ -293,14 +305,14 @@ can always take a step and finish with zero live pages remaining.
 
   | Act | rimalloc |
   |---|---|
-  | `claim` | `ArenaPtr::try_alloc_at` → `ClaimedArenaSlices::try_claim` (`src/allocator/arena.rs`); the claim-time popcounts that pick the branch |
+  | `claim` | `ArenaRef::try_alloc_at` → `ClaimedArenaSlices::try_claim` (`src/allocator/arena.rs`); the claim-time popcounts that pick the branch |
   | `setupNext` | the rest of `try_alloc_at`, per slice: `charge_first_use`, `mark_dirty`, `commit_run` / `commit_uncommitted_runs` (`os::commit`), or the no-commit path's `os::decommit_effective` over committed runs |
   | `commitRest` | `try_alloc_at`'s no-commit path committing the rest when a decommit left memory committed |
   | `toPage` | `ThreadHeapLocal::alloc_fresh_page` taking `initially_committed` / `initially_zero` (`slice_committed`, `free_is_zero`) |
   | `extend` | `alloc_fresh_page`'s on-demand `commit_range`, and `extend_page_free`'s `os::commit` of the gap (`src/allocator/page/extend.rs`) |
-  | `release`, `reconcileNext` | `AllFreePage::release_to_arena` → `ArenaPtr::reconcile_partial_commit` |
-  | `scheduleNext`, `free` | `free_slices` → `ArenaPtr::schedule_purge` (skip, immediate `purge_range`, or `slices_purge`) → `slices_free.set_range` (`src/allocator/arena/purge.rs`) |
-  | `drain`, `purgeClaim`, `purgeNext`, `purgeFree` | `ArenaPtr::try_purge` → `drain_aligned_ranges` → `try_purge_range` / `try_clear_in_chunk` → `purge_range` (`os::purge`) → `set_range` |
+  | `release`, `reconcileNext` | `AllFreePage::release_to_arena` → `ArenaRef::reconcile_partial_commit` |
+  | `scheduleNext`, `free` | `free_slices` → `ArenaRef::schedule_purge` (skip, immediate `purge_range`, or `slices_purge`) → `slices_free.set_range` (`src/allocator/arena/purge.rs`) |
+  | `drain`, `purgeClaim`, `purgeNext`, `purgeFree` | `ArenaRef::try_purge` → `drain_aligned_ranges` → `try_purge_range` / `try_clear_in_chunk` → `purge_range` (`os::purge`) → `set_range` |
   | `State.init` | `Subproc::reserve_os_arena` (overcommit pre-adjust and restore, `src/allocator/arena/os_memory.rs`) and `init_arena` (`src/allocator/arena/metadata.rs`) |
 
   Each row's rimalloc site records its step in trace builds (`cclaim`,

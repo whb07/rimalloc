@@ -28,8 +28,11 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
 - Metadata that lives until exit teardown is reached through `&'static`
   references, so its accessors are safe: the one subprocess (`SUBPROC_MAIN`;
   none is ever created or freed) is `&'static Subproc`, and every subprocess
-  back-pointer names it. Only `unsafe_destroy_all` (`init/subproc.rs`) frees
-  such metadata, and its contract forbids any later use.
+  back-pointer names it; a published arena is an `ArenaRef` (`&'static Arena`,
+  compared by address), made only from a registry entry, an arena `MemId`, or
+  by `init_arena` after it publishes the arena, which it sets up through a raw
+  pointer until then. Only `unsafe_destroy_all` (`init/subproc.rs`) frees such
+  metadata, and its contract forbids any later use.
 - Linear capabilities represent validated pointers, page state, queue
   membership, detached lists, and ownership transitions. They implement
   neither `Copy` nor `Clone`.

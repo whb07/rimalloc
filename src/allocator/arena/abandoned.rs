@@ -8,7 +8,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
 use super::model::PageArenaMembership;
-use crate::allocator::arena::{ArenaPages, ArenaPtr};
+use crate::allocator::arena::{ArenaPages, ArenaRef};
 #[cfg(debug_assertions)]
 use crate::allocator::config::PAGE_ALIGN;
 use crate::allocator::heap::HeapPtr;
@@ -109,19 +109,14 @@ impl OwnedAbandonedPage {
     }
 }
 
-impl ArenaPtr {
+impl ArenaRef {
     /// # Safety
-    /// `self` must be aligned live initialized arena metadata with stable slice
-    /// count, page-metadata mode, and backing covering `slice_index`. That slice
-    /// must start a live abandoned page with a valid atomic thread-free field.
+    /// `slice_index` must be within this arena and start a live abandoned page
+    /// with a valid atomic thread-free field.
     /// Concurrent page destruction or metadata relocation is excluded; competing
     /// claims may occur only through the atomic ownership protocol.
     pub(super) unsafe fn try_claim_abandoned_at(self, slice_index: usize) -> ClaimDecision {
-        alloc_debug_assert!(
-            // SAFETY: the caller keeps the live arena's initialized slice count
-            // stable for validation of the typed index.
-            slice_index < unsafe { self.slice_count().get() as usize }
-        );
+        alloc_debug_assert!(slice_index < self.slice_count().get() as usize);
         // SAFETY: every initialized arena owns a non-null `pages_meta` array with
         // one aligned `Page` entry per slice index; `slice_index` is in bounds.
         let page_ptr = unsafe { self.page_at_slice(slice_index) };
@@ -148,7 +143,7 @@ impl HeapPtr {
     /// stable registered index. The heap arena-page cell and lock must be
     /// initialized; competing initialization must follow the same lock and
     /// release-publication protocol. Concurrent heap/arena teardown is excluded.
-    pub(super) unsafe fn ensure_arena_pages(self, arena: ArenaPtr) -> Option<NonNull<ArenaPages>> {
+    pub(super) unsafe fn ensure_arena_pages(self, arena: ArenaRef) -> Option<NonNull<ArenaPages>> {
         // SAFETY: the caller keeps the matching heap/arena/table live and stable
         // while the existing atomic table pointer is acquired.
         if let Some(arena_pages) = unsafe { self.arena_pages(arena) } {
@@ -164,13 +159,11 @@ impl HeapPtr {
             return Some(arena_pages);
         }
 
-        let arena_idx = unsafe { arena.index() };
+        let arena_idx = arena.index();
         // SAFETY: the caller keeps the initialized heap identity stable;
         // this predicate only compares it with the live main heap.
         let arena_pages = if self.is_main() {
-            // SAFETY: the live main arena owns an initialized embedded page
-            // table; lock ownership excludes concurrent publication.
-            Some(unsafe { arena.pages_main_ptr() })
+            Some(arena.pages_main_ptr())
         } else {
             // SAFETY: lock ownership grants exclusive allocation/publication.
             unsafe { arena.alloc_pages_table() }

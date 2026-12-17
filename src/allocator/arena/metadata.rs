@@ -10,7 +10,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
 use super::{
-    ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_SLICE_ALIGN, Arena, ArenaPages, ArenaPtr,
+    ARENA_BCHUNK_BITS, ARENA_BIN_COUNT, ARENA_SLICE_ALIGN, Arena, ArenaPages, ArenaRef,
     size_of_slices, slices_for_size,
 };
 use crate::allocator::config::MAX_ARENAS;
@@ -155,16 +155,14 @@ impl MetadataCursor {
     }
 }
 
-impl ArenaPtr {
+impl ArenaRef {
     /// Allocate and initialize one per-heap arena-page bitmap table for `self`.
     ///
     /// # Safety
-    /// `self` must remain live with initialized stable slice count. The allocator's
-    /// main heap must be initialized; the caller owns publication or cleanup of the
-    /// returned table.
+    /// The allocator's main heap must be initialized; the caller owns publication
+    /// or cleanup of the returned table.
     pub(super) unsafe fn alloc_pages_table(self) -> Option<NonNull<ArenaPages>> {
-        // SAFETY: the caller keeps the live arena's initialized slice count stable.
-        let slice_count = unsafe { self.slice_count() };
+        let slice_count = self.slice_count();
         let (alloc_size, bitmap_base) = arena_pages_size(slice_count);
         // SAFETY: allocator initialization keeps the main heap live; the matching
         // layout size requests zeroed BCHUNK-aligned writable table storage.
@@ -198,9 +196,7 @@ impl Subproc {
             };
             self.arena_slot(arena_idx)
                 .store(ptr::null_mut(), Ordering::Release);
-            // SAFETY: the removed arena remains live with initialized stable
-            // MemId while teardown decides whether it owns OS backing.
-            let memid = unsafe { arena_ptr.memid() };
+            let memid = arena_ptr.memid();
             if memid.is_os() {
                 // SAFETY: this OS-owned arena was unlinked exactly once; its
                 // live prefix provides matching base, size, MemId, and subproc
@@ -225,23 +221,19 @@ impl Subproc {
     }
 
     /// # Safety
-    /// `self` must remain live with an initialized atomic arena registry.
-    /// `arena_ptr` must be a live fully initialized but unpublished arena belonging
-    /// to that subproc; its index and subproc fields are exclusively writable until
-    /// successful publication. Concurrent registry growth must use this same atomic
-    /// protocol, and arena destruction is excluded for the operation.
-    unsafe fn register_arena(&self, arena_ptr: ArenaPtr) -> bool {
-        let arena = arena_ptr.as_ptr();
-        // SAFETY: the caller keeps the unpublished arena live with an initialized
-        // non-zero stable slice count.
-        alloc_debug_assert!(unsafe { arena_ptr.slice_count() }.get() > 0);
+    /// `arena` must be a fully set-up but unpublished arena belonging to this
+    /// subprocess, with no reference to it live: its index and subproc fields are
+    /// written here until publication. Arena destruction must not race.
+    unsafe fn register_arena(&self, arena: *mut Arena) -> bool {
+        // SAFETY: the caller's set-up arena has its slice count.
+        alloc_debug_assert!(unsafe { (*arena).slice_count } > 0);
 
         let try_publish_slot = |arena_idx: ArenaIndex| -> bool {
             // SAFETY: before publication the caller exclusively owns this arena's
             // index field; release CAS publishes the fully initialized arena once,
             // and the published arena retains a live subproc pointer for the atomic count.
             unsafe {
-                arena_ptr.set_index(arena_idx);
+                ptr::write(ptr::addr_of_mut!((*arena).index), arena_idx.get() as usize);
                 if self
                     .arena_slot(arena_idx)
                     .compare_exchange(ptr::null_mut(), arena, Ordering::Release, Ordering::Relaxed)
@@ -296,8 +288,7 @@ impl Subproc {
     /// Initialize and publish an arena over caller-provided OS backing.
     ///
     /// # Safety
-    /// `self` must remain live with an initialized registry. `start` must be the
-    /// exclusively owned, slice-aligned base of writable OS backing covering
+    /// `start` must be the exclusively owned, slice-aligned base of writable OS backing covering
     /// every requested slice; `memid` must describe that exact backing and its
     /// committed/zero/pinned state. Concurrent teardown is excluded; on success
     /// ownership transfers to the subproc registry, while failure leaves backing
@@ -308,7 +299,7 @@ impl Subproc {
         slice_count: SliceCount,
         numa_node: NumaNode,
         memid: MemId,
-    ) -> Option<ArenaPtr> {
+    ) -> Option<ArenaRef> {
         let subproc_raw = NonNull::from(self);
         let start = start.as_ptr();
         let slice_count_usize = slice_count.get() as usize;
@@ -345,8 +336,9 @@ impl Subproc {
             return None;
         }
 
-        let arena_ptr = unsafe { ArenaPtr::new_unchecked(start.cast::<Arena>()) };
-        let arena = arena_ptr.as_ptr();
+        // Set up through this raw pointer; the `ArenaRef` is made only once the
+        // arena is published.
+        let arena = start.cast::<Arena>();
         let mut committed_meta = 0usize;
         let mut decommitted_guard = 0usize;
         if !memid.initially_committed() {
@@ -410,34 +402,42 @@ impl Subproc {
         // SAFETY: the caller's slice-aligned live arena base and validated layout
         // place bitmap_base..info_bytes within the committed writable metadata prefix.
         let info_bytes = size_of_slices(info_slices);
-        let base = unsafe { arena_ptr.start().as_ptr().add(bitmap_base) };
+        let base = unsafe { start.add(bitmap_base) };
         let mut cursor = unsafe { MetadataCursor::new(base, info_bytes - bitmap_base) };
+        let (slices_free, slices_committed, slices_dirty);
         unsafe {
-            (*arena).slices_free = NonNull::new(cursor.alloc_bbitmap(slice_count));
-            (*arena).slices_committed = NonNull::new(cursor.alloc_bitmap(slice_count));
-            (*arena).slices_dirty = NonNull::new(cursor.alloc_bitmap(slice_count));
+            slices_free = cursor.alloc_bbitmap(slice_count);
+            slices_committed = cursor.alloc_bitmap(slice_count);
+            slices_dirty = cursor.alloc_bitmap(slice_count);
+            (*arena).slices_free = NonNull::new(slices_free);
+            (*arena).slices_committed = NonNull::new(slices_committed);
+            (*arena).slices_dirty = NonNull::new(slices_dirty);
             (*arena).slices_purge = NonNull::new(cursor.alloc_bitmap(slice_count));
             cursor.init_arena_pages(ptr::addr_of_mut!((*arena).pages_main), slice_count);
             (*arena).pages_meta = NonNull::new(cursor.alloc_array::<Page>(slice_count_usize));
         }
 
-        // SAFETY: the initialized free bbitmap covers every slice; the validated
-        // nonempty suffix after info_slices is in bounds and exclusively unpublished.
-        unsafe { arena_ptr.slices_free() }
-            .init_set_range(info_slices, slice_count_usize - info_slices);
+        // SAFETY: the bitmaps were just initialized in the committed metadata
+        // prefix, which lives as long as the arena.
+        let (slices_free, slices_committed, slices_dirty) = unsafe {
+            (
+                BinnedBitmap::from_raw(slices_free),
+                Bitmap::from_raw(slices_committed),
+                Bitmap::from_raw(slices_dirty),
+            )
+        };
+        slices_free.init_set_range(info_slices, slice_count_usize - info_slices);
         if memid.initially_committed() {
-            // SAFETY: the initialized committed bitmap covers the full slice count;
             // MemId proves every backing slice was initially committed.
-            unsafe { arena_ptr.slices_committed() }.init_set_range(0, slice_count_usize);
+            slices_committed.init_set_range(0, slice_count_usize);
         }
         if !memid.initially_zero() {
-            // SAFETY: the initialized dirty bitmap covers the full slice count;
             // MemId proves the caller-provided backing was not initially zero.
-            unsafe { arena_ptr.slices_dirty() }.init_set_range(0, slice_count_usize);
+            slices_dirty.init_set_range(0, slice_count_usize);
         }
         model_event!(
             CArena,
-            arena_ptr.as_ptr().addr(),
+            arena.addr(),
             slice_count_usize,
             info_slices,
             os::has_overcommit(),
@@ -450,7 +450,7 @@ impl Subproc {
         // SAFETY: every prefix field, bitmap, page table, and backing-state
         // bit is initialized; the caller keeps subproc/output storage live while
         // register_arena performs the one release publication or rollback.
-        if !unsafe { self.register_arena(arena_ptr) } {
+        if !unsafe { self.register_arena(arena) } {
             // Reconcile metadata commit / guard-page decommit charges before caller
             // releases the backing with its original `memid.initially_committed()`.
             let stats = self.stats();
@@ -462,7 +462,8 @@ impl Subproc {
             }
             return None;
         }
-        Some(arena_ptr)
+        // SAFETY: `register_arena` published the set-up arena.
+        Some(unsafe { ArenaRef::from_published(NonNull::new_unchecked(arena)) })
     }
 }
 

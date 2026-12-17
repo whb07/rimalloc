@@ -62,8 +62,10 @@ mod purge;
 
 #[cfg(rimalloc_pal = "hooks")]
 pub(crate) use metadata::max_slice_count;
+#[cfg(test)]
+pub(crate) use model::set_slice_count_for_test;
 pub(crate) use model::{
-    AllowPinned, Arena, ArenaAllocation, ArenaPages, ArenaPtr, MatchNuma, PageArenaMembership,
+    AllowPinned, Arena, ArenaAllocation, ArenaPages, ArenaRef, MatchNuma, PageArenaMembership,
     SliceRange,
 };
 #[cfg(rimalloc_pal = "hooks")]
@@ -97,14 +99,12 @@ impl ClaimedArenaSlices {
     ///
     /// `arena` and its free bitmap must remain initialized and live until this
     /// claim is published or dropped, with concurrent arena teardown excluded.
-    unsafe fn try_claim(arena: ArenaPtr, slice_count: SliceCount, tseq: usize) -> Option<Self> {
+    unsafe fn try_claim(arena: ArenaRef, slice_count: SliceCount, tseq: usize) -> Option<Self> {
         let count = slice_count.get() as usize;
-        // SAFETY: the caller guarantees live arena metadata and free bitmap;
-        // the bitmap operation atomically transfers one matching range.
-        let slices_free = unsafe { arena.slices_free() };
+        let slices_free = arena.slices_free();
         let start = slices_free.try_find_and_clear(tseq, count)?;
 
-        let arena_slices = unsafe { arena.slice_count() };
+        let arena_slices = arena.slice_count();
         let Ok(range) = SliceRange::new(start, count, arena_slices) else {
             alloc_debug_assert!(false);
             // SAFETY: the successful bitmap claim above owns this exact range,
@@ -112,15 +112,14 @@ impl ClaimedArenaSlices {
             slices_free.set_range(start, count);
             return None;
         };
-        // SAFETY: `range` is a checked range in this initialized arena.
-        let memid = unsafe { arena.create_memid(range) };
+        let memid = arena.create_memid(range);
         Some(Self {
             allocation: ArenaAllocation::new(arena, range, memid),
         })
     }
 
     #[inline(always)]
-    fn arena(&self) -> ArenaPtr {
+    fn arena(&self) -> ArenaRef {
         self.allocation.arena()
     }
 
@@ -149,10 +148,9 @@ impl ClaimedArenaSlices {
 impl Drop for ClaimedArenaSlices {
     fn drop(&mut self) {
         let range = self.range();
-        // SAFETY: an unpublished value exclusively owns this exact cleared
-        // free-bitmap range, and its construction contract keeps the bitmap
-        // live through this drop.
-        unsafe { self.arena().slices_free() }.set_range(range.start_usize(), range.count_usize());
+        self.arena()
+            .slices_free()
+            .set_range(range.start_usize(), range.count_usize());
     }
 }
 
@@ -300,22 +298,23 @@ impl RegisteredFreshPage {
     }
 }
 
-impl ArenaPtr {
+impl ArenaRef {
     /// Publish whole committed slices back into `slices_committed` and release
     /// any sub-slice committed tail from subprocess stats.
     ///
     /// # Safety
-    /// `self` must remain live with initialized `slices_committed` and subprocess
-    /// statistics, and the caller must exclusively own `range`'s release transition.
+    /// The caller must exclusively own `range`'s release transition.
     unsafe fn reconcile_partial_commit(self, range: SliceRange, committed_bytes: usize) {
         let full_slices = committed_bytes / ARENA_SLICE_SIZE;
         alloc_debug_assert!(range.count_usize() >= full_slices);
         if full_slices > 0 {
-            let _ = unsafe { self.slices_committed() }.set_range(range.start_usize(), full_slices);
+            let _ = self
+                .slices_committed()
+                .set_range(range.start_usize(), full_slices);
         }
         let extra = committed_bytes % ARENA_SLICE_SIZE;
         if extra > 0 {
-            unsafe { self.subproc().stats().committed.decrease(extra) };
+            self.subproc().stats().committed.decrease(extra);
         }
     }
 }
@@ -328,15 +327,13 @@ impl Drop for RegisteredFreshPage {
     }
 }
 
-impl ArenaPtr {
+impl ArenaRef {
     /// # Safety
-    /// `self` must identify live initialized registered arena metadata whose free, dirty, committed,
-    /// and accounting bitmap backing remains live through the claim. Its reserved slice backing and
-    /// subprocess stats must remain valid, and teardown must not race. Concurrent allocation attempts
-    /// are permitted through the bitmap claim protocol. When `commit` is true, the claimed OS range must
-    /// remain suitable for the arena commit/reuse and tracking operations until publication completes;
-    /// any stored commit callback and its opaque argument must remain valid for synchronous invocation
-    /// and the callback must not unwind.
+    /// Concurrent allocation attempts are permitted through the bitmap claim
+    /// protocol. When `commit` is true, the claimed OS range must remain suitable
+    /// for the arena commit/reuse and tracking operations until publication
+    /// completes; any stored commit callback and its opaque argument must remain
+    /// valid for synchronous invocation and the callback must not unwind.
     unsafe fn try_alloc_at(
         self,
         slice_count: SliceCount,
@@ -363,11 +360,9 @@ impl ArenaPtr {
         // (A slice that is not committed is counted when it is committed, below.) This has to be
         // read before the dirty bits are set. An arena that did not start out zeroed keeps no dirty
         // bits, so every use of its committed slices counts as the first.
-        // SAFETY: the claim keeps this range's bits in the live arena's bitmaps stable, and the
-        // arena prefix and OS configuration stay initialized for the allocation epoch.
-        let slices_committed = unsafe { self.slices_committed() };
-        let slices_dirty = unsafe { self.slices_dirty() };
-        let arena_memid = unsafe { self.memid() };
+        let slices_committed = self.slices_committed();
+        let slices_dirty = self.slices_dirty();
+        let arena_memid = self.memid();
         let initially_zero = arena_memid.initially_zero();
         let already_committed = slices_committed.popcount_range(slice_index, slice_count);
         let mut first_use_of_committed = 0usize;
@@ -399,8 +394,7 @@ impl ArenaPtr {
             }
         };
         let commit_run = |run_start: usize, run_len: usize| -> Option<InitiallyZero> {
-            let Ok(sub_range) = SliceRange::new(run_start, run_len, unsafe { self.slice_count() })
-            else {
+            let Ok(sub_range) = SliceRange::new(run_start, run_len, self.slice_count()) else {
                 alloc_debug_assert!(false);
                 return None;
             };
@@ -413,13 +407,10 @@ impl ArenaPtr {
         };
         let charge_first_use = || {
             if first_use_of_committed > 0 {
-                // SAFETY: the live arena's subprocess statistics are updated atomically.
-                unsafe {
-                    self.subproc()
-                        .stats()
-                        .committed
-                        .increase(size_of_slices(first_use_of_committed));
-                }
+                self.subproc()
+                    .stats()
+                    .committed
+                    .increase(size_of_slices(first_use_of_committed));
             }
         };
         let commit_uncommitted_runs = || -> bool {
@@ -528,7 +519,7 @@ impl ArenaPtr {
             }
         }
 
-        alloc_debug_assert!(unsafe { self.slices_free().all_clear(slice_index, slice_count) });
+        alloc_debug_assert!(self.slices_free().all_clear(slice_index, slice_count));
         if commit {
             alloc_debug_assert!(slices_committed.all_set(slice_index, slice_count));
             alloc_debug_assert!(claim.memid().initially_committed());
@@ -545,23 +536,16 @@ impl ArenaPtr {
         Some((p, claim.publish()))
     }
 
-    /// # Safety
-    /// `self` must remain live registered arena metadata with stable MemId,
-    /// pinned, and NUMA fields during the check. Registry/backing teardown or relinking must not race; allocator
-    /// protocol bitmap updates are permitted.
-    unsafe fn matches_request(
+    fn matches_request(
         self,
         match_numa: MatchNuma,
         numa_node: NumaNode,
         allow_pinned: AllowPinned,
     ) -> bool {
-        // SAFETY: the function contract keeps the registered arena prefix and its
-        // initialized MemId pinned flag readable for this snapshot.
-        if !allow_pinned.get() && unsafe { self.memid().is_pinned() } {
+        if !allow_pinned.get() && self.memid().is_pinned() {
             return false;
         }
-        // SAFETY: the live stable arena prefix keeps its NUMA node readable.
-        let arena_numa = unsafe { self.numa_node() };
+        let arena_numa = self.numa_node();
         arena_numa.is_suitable_for(numa_node) == match_numa.get()
     }
 }
@@ -667,7 +651,7 @@ impl ArenaRingIter {
 }
 
 impl Iterator for ArenaRingIter {
-    type Item = ArenaPtr;
+    type Item = ArenaRef;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -699,19 +683,18 @@ impl Iterator for ArenaRingIter {
 /// Iterate arenas matching the requested pinned and NUMA policy.
 ///
 /// # Safety
-/// Same registry stability requirements as [`ArenaRingIter::for_heap`], plus
-/// each arena's pinned and NUMA fields must remain stable during filtering.
+/// Same requirements as [`ArenaRingIter::for_heap`].
 unsafe fn suitable_arenas(
     heap: HeapPtr,
     tseq: usize,
     match_numa: bool,
     numa_node: NumaNode,
     allow_large: bool,
-) -> impl Iterator<Item = ArenaPtr> {
+) -> impl Iterator<Item = ArenaRef> {
     let match_numa = MatchNuma::new(match_numa);
     let allow_pinned = AllowPinned::new(allow_large);
     unsafe { ArenaRingIter::for_heap(heap, tseq) }
-        .filter(move |&arena| unsafe { arena.matches_request(match_numa, numa_node, allow_pinned) })
+        .filter(move |&arena| arena.matches_request(match_numa, numa_node, allow_pinned))
 }
 
 impl HeapPtr {
@@ -933,27 +916,21 @@ impl HeapToken<'_> {
             // SAFETY: the owned claim keeps this abandoned page's local and
             // remote free-list metadata live through collection.
             unsafe { owned_page.collect_free_lists(false) };
-            // SAFETY: the claimed page and arena membership keep this exact
-            // range's free bitmap live for the assertion-only check.
-            alloc_debug_assert!(unsafe {
+            alloc_debug_assert!(
                 arena
                     .slices_free()
                     .all_clear(slice_index, slice_count_usize)
-            });
+            );
             // SAFETY: claimed ownership stabilizes the initialized page
             // commitment field for this assertion-only snapshot.
             let committed = unsafe { page_ptr.slice_committed() };
             alloc_debug_assert!(
                 committed.is_some()
-                    // SAFETY: the live arena membership covers this exact
-                    // committed-bitmap range during the claim.
-                    || unsafe { arena.slices_committed().all_set(slice_index, slice_count_usize) }
+                    || arena
+                        .slices_committed()
+                        .all_set(slice_index, slice_count_usize)
             );
-            // SAFETY: the live arena membership covers this exact dirty
-            // bitmap range during the claim.
-            alloc_debug_assert!(unsafe {
-                arena.slices_dirty().all_set(slice_index, slice_count_usize)
-            });
+            alloc_debug_assert!(arena.slices_dirty().all_set(slice_index, slice_count_usize));
             // SAFETY: the owned abandoned page preserves geometry and
             // backing through these assertion-only metadata reads.
             unsafe {
@@ -1629,11 +1606,7 @@ impl<'h, S> AllFreePage<'h, S> {
                 #[cfg(rimalloc_model_trace_mutant = "skip-reconcile")]
                 let _ = committed;
             } else {
-                // SAFETY: the stable membership range covers initialized committed
-                // bitmap storage for this assertion-only zero-commit check.
-                alloc_debug_assert!(unsafe {
-                    arena.slices_committed().all_set(slice_index, slice_count)
-                });
+                alloc_debug_assert!(arena.slices_committed().all_set(slice_index, slice_count));
             }
             // SAFETY: every arena page stores separated metadata in `pages_meta`;
             // clear its block size immediately before releasing the backing.
@@ -1785,7 +1758,7 @@ mod claim_tests {
         }
     }
 
-    fn with_claim_fixture(test: impl FnOnce(ArenaPtr, *mut BinnedBitmap)) {
+    fn with_claim_fixture(test: impl FnOnce(ArenaRef, *mut BinnedBitmap)) {
         let mut bitmap_storage = TestBinnedBitmap::<1>::zeroed();
         let bitmap = bitmap_storage.as_mut_ptr();
         // SAFETY: the stack bitmap and arena remain live throughout `test`.
@@ -1797,7 +1770,7 @@ mod claim_tests {
             let arena_raw = arena.as_mut_ptr();
             ptr::addr_of_mut!((*arena_raw).slice_count).write(16);
             ptr::addr_of_mut!((*arena_raw).slices_free).write(NonNull::new(bitmap));
-            let arena = ArenaPtr::new_unchecked(arena_raw);
+            let arena = ArenaRef::from_published(NonNull::new_unchecked(arena_raw));
 
             test(arena, bitmap);
         }
@@ -1940,7 +1913,7 @@ mod claim_tests {
                 crate::allocator::memid::Pinned(true),
             ));
 
-            let arena_ptr = ArenaPtr::new_unchecked(arena_raw);
+            let arena_ptr = ArenaRef::from_published(NonNull::new_unchecked(arena_raw));
             let range = SliceRange::new(5, 4, arena_ptr.slice_count()).expect("valid range");
             let memid = MemId::arena(
                 arena_ptr,

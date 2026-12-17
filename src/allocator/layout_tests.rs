@@ -2,7 +2,7 @@ use core::mem::{align_of, size_of};
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ptr::NonNull;
 
-use super::arena::{self, Arena, ArenaPtr};
+use super::arena::{self, Arena, ArenaRef};
 use super::block::{
     AtomicThreadFree, AvailableFreeList, Block, BlockPtr, BlockTag, DetachedRemoteList,
     EncodedWord, LocalFreeList, PaddingCanary, PaddingDelta, PublishedRemoteHead, ThreadFreeWord,
@@ -50,7 +50,7 @@ fn pointer_wrappers_match_nonnull_layout() {
     assert_layout!(HeapPtr, NonNull<HeapMeta>);
     assert_layout!(ThreadHeapPtr, NonNull<ThreadHeap>);
     assert_layout!(TldPtr, NonNull<Tld>);
-    assert_layout!(ArenaPtr, NonNull<Arena>);
+    assert_layout!(ArenaRef, NonNull<Arena>);
     assert_layout!(PageQueuePtr, NonNull<PageQueue>);
     assert_layout!(UserPtr, NonNull<u8>);
     assert_layout!(PageStart, NonNull<u8>);
@@ -68,7 +68,7 @@ fn optional_pointer_wrappers_are_pointer_sized() {
         size_of::<*mut ThreadHeap>()
     );
     assert_eq!(size_of::<Option<TldPtr>>(), size_of::<*mut Tld>());
-    assert_eq!(size_of::<Option<ArenaPtr>>(), size_of::<*mut Arena>());
+    assert_eq!(size_of::<Option<ArenaRef>>(), size_of::<*mut Arena>());
     assert_eq!(size_of::<Option<&Subproc>>(), size_of::<*mut Subproc>());
     assert_eq!(
         size_of::<Option<PageQueuePtr>>(),

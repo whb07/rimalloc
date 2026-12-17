@@ -6,7 +6,7 @@ use core::ops::ControlFlow;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use crate::allocator::arena::{Arena, ArenaPages, ArenaPtr, ArenaRingIter};
+use crate::allocator::arena::{Arena, ArenaPages, ArenaRingIter};
 use crate::allocator::config::{BIN_COUNT, MAX_ARENAS};
 use crate::allocator::free::free;
 use crate::allocator::init::{
@@ -167,11 +167,6 @@ impl Subproc {
     #[inline(always)]
     pub(crate) fn arena_slot(&self, idx: ArenaIndex) -> &AtomicPtr<Arena> {
         &self.arenas[idx.get() as usize]
-    }
-
-    #[inline(always)]
-    pub(crate) fn arena_at(&self, idx: ArenaIndex) -> Option<ArenaPtr> {
-        ArenaPtr::new(self.arena_slot(idx).load(Ordering::Acquire))
     }
 
     #[inline(always)]
@@ -712,14 +707,10 @@ impl HeapPtr {
             let Some(arena_pages) = (unsafe { self.arena_pages(arena) }) else {
                 continue;
             };
-            // SAFETY: registered arena geometry (`slice_count`, `pages_meta`)
-            // is immutable after registration and `pages_meta` is non-null.
-            let (slice_count, base) = unsafe {
-                (
-                    arena.slice_count().get() as usize,
-                    arena.pages_meta().addr(),
-                )
-            };
+            let (slice_count, base) = (
+                arena.slice_count().get() as usize,
+                arena.pages_meta().addr(),
+            );
             if let Some(offset) = target_addr.checked_sub(base)
                 && offset.is_multiple_of(size_of::<Page>())
             {

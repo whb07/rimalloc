@@ -1,4 +1,4 @@
-//! Arena header layout (`Arena`, `ArenaPages`), pointer wrapper (`ArenaPtr`), slice ranges, and geometry.
+//! Arena header layout (`Arena`, `ArenaPages`), published-arena reference (`ArenaRef`), slice ranges, and geometry.
 
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
@@ -8,7 +8,7 @@ use crate::allocator::config::{ARENA_BIN_COUNT, MAX_ARENAS};
 use crate::allocator::heap::{HeapPtr, Subproc};
 use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes};
 use crate::allocator::page::{Page, PagePtr};
-use crate::allocator::ptr::{OsMemPtr, SliceStart, define_ptr_wrapper};
+use crate::allocator::ptr::{OsMemPtr, SliceStart};
 use crate::allocator::scalar::{ArenaIndex, AtomicPurgeExpire, Bin, NumaNode, SliceCount};
 use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::{BinnedBitmap, BinnedBitmapRef, Bitmap, BitmapRef};
@@ -62,165 +62,188 @@ pub struct Arena {
     pub(in crate::allocator::arena) pages_main: ArenaPages,
 }
 
-define_ptr_wrapper!(
-    ArenaPtr,
-    Arena,
-    "Non-null raw arena metadata",
-    new,
-    new_unchecked
-);
+/// A published arena: initialized and registered in its subprocess (or set up
+/// by the code about to register it, which writes nothing more). Arenas are
+/// freed only by exit teardown (`Subproc::destroy_all_arenas`), and once set up
+/// only their atomics change, so a published arena is a `&'static Arena` and its
+/// accessors are safe. Compared by address.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct ArenaRef(&'static Arena);
 
-impl ArenaPtr {
+// SAFETY: once an arena is set up only its atomics change: `purge_expire` and
+// the words of the bitmaps its pointer fields lead to. Every other field is
+// written during setup, before the release store that publishes the arena, and
+// only read afterwards. The page metadata behind `pages_meta` is reached as raw
+// `PagePtr`s and follows the page protocol.
+unsafe impl Sync for Arena {}
+
+impl ArenaRef {
     /// # Safety
-    /// The arena pointer must refer to live initialized `Arena` storage with a
-    /// stable `index` field.
+    /// `arena` must point to a fully set-up arena that is published in its
+    /// subprocess's registry, or that the caller publishes without writing any
+    /// non-atomic field again. It must not be freed before exit teardown.
     #[inline(always)]
-    pub(crate) unsafe fn index(self) -> ArenaIndex {
-        // SAFETY: reads only the immutable `index` field without creating `&Arena`.
-        let index = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).index)) };
-        alloc_debug_assert!(index < MAX_ARENAS);
-        // SAFETY: `index < MAX_ARENAS` is asserted above and enforced at registration.
-        unsafe { ArenaIndex::new_unchecked(index as u16) }
+    pub(crate) const unsafe fn from_published(arena: NonNull<Arena>) -> Self {
+        // SAFETY: the caller's contract.
+        Self(unsafe { arena.as_ref() })
     }
 
-    /// # Safety
-    /// The arena pointer must refer to writable arena metadata.
+    /// The arena's address, for identity and diagnostics. Never written through.
     #[inline(always)]
-    pub(crate) unsafe fn set_index(self, index: ArenaIndex) {
-        let raw = self.as_ptr();
-        // SAFETY: the caller exclusively owns initialization of this live
-        // arena's identity and supplies the typed published arena index.
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).index), index.get() as usize) };
+    pub(crate) fn as_ptr(self) -> *mut Arena {
+        ptr::from_ref(self.0).cast_mut()
+    }
+}
+
+impl PartialEq for ArenaRef {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for ArenaRef {}
+
+impl core::fmt::Debug for ArenaRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("ArenaRef").field(&self.as_ptr()).finish()
+    }
+}
+
+impl Subproc {
+    /// The arena published at `idx`, if any.
+    #[inline(always)]
+    pub(crate) fn arena_at(&self, idx: ArenaIndex) -> Option<ArenaRef> {
+        let arena = NonNull::new(self.arena_slot(idx).load(Ordering::Acquire))?;
+        // SAFETY: registry entries are published arenas (the acquire load pairs
+        // with the release store that published this one).
+        Some(unsafe { ArenaRef::from_published(arena) })
+    }
+}
+
+impl ArenaRef {
+    #[inline(always)]
+    pub(crate) fn index(self) -> ArenaIndex {
+        alloc_debug_assert!(self.0.index < MAX_ARENAS);
+        // SAFETY: registration stores an index below `MAX_ARENAS`.
+        unsafe { ArenaIndex::new_unchecked(self.0.index as u16) }
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata with non-zero
-    /// slice count. The count must remain stable and be representable as the
-    /// allocator's `u32`-backed `SliceCount` for the duration of the read.
     #[inline(always)]
-    pub(crate) unsafe fn slice_count(self) -> SliceCount {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized arena live and its non-zero
-        // slice count stable and readable for this snapshot.
-        let count = unsafe { ptr::read(ptr::addr_of!((*raw).slice_count)) };
+    pub(crate) fn slice_count(self) -> SliceCount {
+        let count = self.0.slice_count;
         alloc_debug_assert!(count != 0);
         SliceCount::from_usize(count).unwrap_or_else(|| {
             alloc_debug_assert!(false);
-            // SAFETY: the caller guarantees a representable non-zero slice
-            // count; one only preserves release behavior after impossible failure.
+            // SAFETY: setup stores a representable non-zero slice count; one
+            // only preserves release behavior after an impossible failure.
             unsafe { SliceCount::new_unchecked(1) }
         })
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata.
     #[inline(always)]
-    pub(crate) unsafe fn info_slices(self) -> usize {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).info_slices)) }
+    pub(crate) fn info_slices(self) -> usize {
+        self.0.info_slices
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata.
     #[inline(always)]
-    pub(crate) unsafe fn memid(self) -> MemId {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).memid)) }
+    pub(crate) fn memid(self) -> MemId {
+        self.0.memid
     }
 
-    /// # Safety
-    /// The arena pointer must refer to writable arena storage.
-    #[cfg(test)]
-    pub(crate) unsafe fn set_slice_count_for_test(self, slice_count: usize) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).slice_count), slice_count) };
+    #[inline(always)]
+    pub(crate) fn numa_node(self) -> NumaNode {
+        self.0.numa_node
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata.
     #[inline(always)]
-    pub(crate) unsafe fn numa_node(self) -> NumaNode {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).numa_node)) }
+    pub(crate) fn subproc(self) -> &'static Subproc {
+        alloc_debug_assert!(self.0.subproc.is_some());
+        // SAFETY: setup stores the never-freed `SUBPROC_MAIN` in every arena.
+        unsafe { self.0.subproc.unwrap_unchecked().as_ref() }
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata with a live
-    /// non-null `subproc`.
     #[inline(always)]
-    pub(crate) unsafe fn subproc(self) -> &'static Subproc {
-        let raw = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).subproc)) };
-        alloc_debug_assert!(raw.is_some());
-        // SAFETY: an initialized arena's subprocess is the never-freed `SUBPROC_MAIN`.
-        unsafe { raw.unwrap_unchecked().as_ref() }
+    pub(crate) fn purge_expire_cell(self) -> &'static AtomicPurgeExpire {
+        &self.0.purge_expire
     }
 
-    /// # Safety
-    /// The arena pointer must refer to live initialized arena metadata for `'a`.
+    // The bitmaps live in the arena's metadata slices, which live as long as
+    // the arena; setup points these fields at them.
+
     #[inline(always)]
-    pub(crate) unsafe fn purge_expire_cell<'a>(self) -> &'a AtomicPurgeExpire {
-        unsafe { &(*self.as_ptr()).purge_expire }
+    pub(crate) fn slices_free(self) -> BinnedBitmapRef<'static> {
+        let bitmap = self
+            .0
+            .slices_free
+            .map_or(ptr::null(), |b| b.as_ptr().cast_const());
+        // SAFETY: an initialized bitmap that lives as long as `self` (above).
+        unsafe { BinnedBitmap::from_raw(bitmap) }
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata with a live
-    /// `slices_free` binned bitmap for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn slices_free<'a>(self) -> BinnedBitmapRef<'a> {
-        let bitmap = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_free)) };
-        unsafe { BinnedBitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
+    pub(crate) fn slices_committed(self) -> BitmapRef<'static> {
+        let bitmap = self
+            .0
+            .slices_committed
+            .map_or(ptr::null(), |b| b.as_ptr().cast_const());
+        // SAFETY: an initialized bitmap that lives as long as `self` (above).
+        unsafe { Bitmap::from_raw(bitmap) }
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata with a live
-    /// `slices_committed` bitmap for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn slices_committed<'a>(self) -> BitmapRef<'a> {
-        let bitmap = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_committed)) };
-        unsafe { Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
+    pub(crate) fn slices_dirty(self) -> BitmapRef<'static> {
+        let bitmap = self
+            .0
+            .slices_dirty
+            .map_or(ptr::null(), |b| b.as_ptr().cast_const());
+        // SAFETY: an initialized bitmap that lives as long as `self` (above).
+        unsafe { Bitmap::from_raw(bitmap) }
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata with a live
-    /// `slices_dirty` bitmap for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn slices_dirty<'a>(self) -> BitmapRef<'a> {
-        let bitmap = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_dirty)) };
-        unsafe { Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
+    pub(crate) fn slices_purge(self) -> BitmapRef<'static> {
+        let bitmap = self
+            .0
+            .slices_purge
+            .map_or(ptr::null(), |b| b.as_ptr().cast_const());
+        // SAFETY: an initialized bitmap that lives as long as `self` (above).
+        unsafe { Bitmap::from_raw(bitmap) }
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata with a live
-    /// `slices_purge` bitmap for `'a`.
+    /// The arena's page metadata array, one `Page` per slice.
     #[inline(always)]
-    pub(crate) unsafe fn slices_purge<'a>(self) -> BitmapRef<'a> {
-        let bitmap = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slices_purge)) };
-        unsafe { Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
+    pub(crate) fn pages_meta(self) -> *mut Page {
+        self.0.pages_meta.map_or(ptr::null_mut(), NonNull::as_ptr)
     }
 
-    /// # Safety
-    /// The arena pointer must refer to initialized arena metadata with a live
-    /// `pages_meta` array.
+    /// The arena's main-heap page bitmaps, read-only after setup.
     #[inline(always)]
-    pub(crate) unsafe fn pages_meta(self) -> *mut Page {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).pages_meta)) }
-            .map_or(ptr::null_mut(), NonNull::as_ptr)
+    pub(crate) fn pages_main_ptr(self) -> NonNull<ArenaPages> {
+        NonNull::from(&self.0.pages_main)
     }
+}
 
-    /// # Safety
-    /// The arena pointer must refer to live initialized arena metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn pages_main_ptr(self) -> NonNull<ArenaPages> {
-        unsafe { NonNull::new_unchecked(ptr::addr_of_mut!((*self.as_ptr()).pages_main)) }
-    }
+/// Test fixtures: set an arena's slice count before it is used.
+///
+/// # Safety
+/// `arena` must point to writable arena storage with no live `ArenaRef`.
+#[cfg(test)]
+pub(crate) unsafe fn set_slice_count_for_test(arena: *mut Arena, slice_count: usize) {
+    unsafe { ptr::write(ptr::addr_of_mut!((*arena).slice_count), slice_count) };
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ArenaAllocation {
-    arena: ArenaPtr,
+    arena: ArenaRef,
     range: SliceRange,
     memid: MemId,
 }
 
 impl ArenaAllocation {
     #[inline(always)]
-    pub(crate) const fn new(arena: ArenaPtr, range: SliceRange, memid: MemId) -> Self {
+    pub(crate) const fn new(arena: ArenaRef, range: SliceRange, memid: MemId) -> Self {
         Self {
             arena,
             range,
@@ -229,7 +252,7 @@ impl ArenaAllocation {
     }
 
     #[inline(always)]
-    pub(crate) fn arena(self) -> ArenaPtr {
+    pub(crate) fn arena(self) -> ArenaRef {
         self.arena
     }
 
@@ -358,80 +381,58 @@ impl AllowPinned {
     }
 }
 
-impl ArenaPtr {
-    /// # Safety
-    /// `self` must remain live initialized arena metadata with a stable readable
-    /// `info_slices` field.
-    pub(super) unsafe fn range_is_after_info_slices(self, range: SliceRange) -> bool {
-        // SAFETY: the caller keeps the arena's initialized information-slice count
-        // live and stable for this comparison.
-        range.start_usize() >= unsafe { self.info_slices() }
+impl ArenaRef {
+    pub(super) fn range_is_after_info_slices(self, range: SliceRange) -> bool {
+        range.start_usize() >= self.info_slices()
     }
 
-    /// # Safety
-    /// `self` must remain live initialized metadata with a stable slice count that
-    /// is valid for `size_of_slices` and whose byte conversion does not overflow.
     #[cfg(rimalloc_os_process)]
-    pub(super) unsafe fn size(self) -> ReservedBytes {
-        // SAFETY: the caller keeps the live arena prefix and its initialized valid
-        // slice count stable while the count is read and converted to bytes.
-        ReservedBytes::new(size_of_slices(unsafe { self.slice_count().get() as usize }))
+    pub(super) fn size(self) -> ReservedBytes {
+        ReservedBytes::new(size_of_slices(self.slice_count().get() as usize))
     }
 
-    /// # Safety
-    /// `self` must be the non-null slice-aligned base of a live arena backing
-    /// allocation, not merely an arbitrary non-null metadata pointer.
-    pub(super) unsafe fn start(self) -> SliceStart {
-        // SAFETY: the caller proves the arena base has the non-null alignment and
-        // backing identity required by SliceStart; this conversion does not read it.
+    /// The start of the arena's backing, where its header lives.
+    pub(super) fn start(self) -> SliceStart {
+        // SAFETY: an arena header sits at the non-null, slice-aligned start of
+        // its backing.
         unsafe { SliceStart::new_unchecked(self.as_ptr().cast::<u8>()) }
     }
 
     #[inline(never)]
     /// # Safety
-    /// `self` must remain live with stable initialized slice count and backing
-    /// geometry. `slice_index` must be in range, and the backing allocation must
-    /// cover the computed whole-slice offset without address overflow.
+    /// `slice_index` must be below the arena's slice count.
     pub(super) unsafe fn slice_start(self, slice_index: usize) -> SliceStart {
-        alloc_debug_assert!(
-            // SAFETY: the caller keeps the initialized live arena prefix and its
-            // slice count stable for the bounds assertion.
-            slice_index < unsafe { self.slice_count().get() as usize }
-        );
-        // SAFETY: the caller proves the arena is a valid SliceStart and that the
-        // checked slice index's byte offset remains within its backing allocation.
+        alloc_debug_assert!(slice_index < self.slice_count().get() as usize);
+        // SAFETY: the caller's in-range index keeps the whole-slice offset within
+        // the arena's backing.
         let start = unsafe { self.start().as_ptr().add(size_of_slices(slice_index)) };
-        // SAFETY: adding a whole-slice offset to the aligned arena base preserves
-        // non-null slice alignment within the caller-proven backing allocation.
+        // SAFETY: a whole-slice offset from the aligned base stays non-null and
+        // slice-aligned.
         unsafe { SliceStart::new_unchecked(start) }
     }
 
     #[inline(never)]
     /// # Safety
-    /// `self` must remain live with stable initialized slice count and non-null
-    /// `pages_meta` array, and `slice_index` must be in range.
+    /// `slice_index` must be below the arena's slice count.
     pub(crate) unsafe fn page_at_slice(self, slice_index: usize) -> PagePtr {
-        alloc_debug_assert!(
-            // SAFETY: the caller keeps the live arena's initialized slice count
-            // stable for this bounds assertion.
-            slice_index < unsafe { self.slice_count().get() as usize }
-        );
-        // SAFETY: every initialized arena owns a non-null `pages_meta` array with
-        // one aligned `Page` entry per slice index.
-        let pages_meta = unsafe { self.pages_meta() };
+        alloc_debug_assert!(slice_index < self.slice_count().get() as usize);
+        let pages_meta = self.pages_meta();
         alloc_debug_assert!(!pages_meta.is_null());
+        // SAFETY: an arena's `pages_meta` array has one `Page` per slice, and the
+        // caller's index is in range.
         unsafe { PagePtr::new_unchecked(pages_meta.add(slice_index)) }
     }
+}
 
-    pub(super) unsafe fn create_memid(self, range: SliceRange) -> MemId {
-        let slice_index = range.start_usize();
-        alloc_debug_assert!(slice_index < unsafe { self.slice_count().get() as usize });
+impl ArenaRef {
+    pub(super) fn create_memid(self, range: SliceRange) -> MemId {
+        alloc_debug_assert!(range.start_usize() < self.slice_count().get() as usize);
         MemId::arena(
             self,
             range,
             InitiallyCommitted(false),
             InitiallyZero(false),
-            Pinned(unsafe { self.memid().is_pinned() }),
+            Pinned(self.memid().is_pinned()),
         )
     }
 }
@@ -443,11 +444,9 @@ impl HeapPtr {
     /// atomic arena-page table. A non-null loaded result remains only a raw snapshot.
     pub(crate) unsafe fn arena_pages(
         self,
-        arena: ArenaPtr,
+        arena: ArenaRef,
     ) -> Option<core::ptr::NonNull<ArenaPages>> {
-        // SAFETY: the caller keeps the registered arena prefix live with its
-        // initialized table index stable and in range.
-        let arena_idx = unsafe { arena.index() };
+        let arena_idx = arena.index();
         // SAFETY: the borrowed heap remains live and owns the initialized atomic
         // cell at the checked arena index; acquire pairs with table publication.
         NonNull::new(unsafe { self.arena_pages_slot(arena_idx).load(Ordering::Acquire) })
@@ -458,7 +457,7 @@ impl HeapPtr {
     /// registered index and the page's initialized MemId must remain stable. Any
     /// published arena-page table and bitmap must remain live and atomically
     /// accessible for the lookup; concurrent destruction is excluded.
-    pub(super) unsafe fn has_page(self, arena: ArenaPtr, page: PagePtr) -> bool {
+    pub(super) unsafe fn has_page(self, arena: ArenaRef, page: PagePtr) -> bool {
         let Some(arena_pages) = (unsafe { self.arena_pages(arena) }) else {
             return false;
         };
@@ -482,7 +481,7 @@ impl HeapPtr {
 /// This value does not own or freeze the arena bitmap membership. Its copied
 /// components become stale after the owning operation mutates that membership.
 pub(crate) struct PageArenaMembership {
-    arena: ArenaPtr,
+    arena: ArenaRef,
     range: SliceRange,
     arena_pages: NonNull<ArenaPages>,
 }
@@ -515,7 +514,7 @@ impl PageArenaMembership {
         })
     }
 
-    pub(super) fn arena(&self) -> ArenaPtr {
+    pub(super) fn arena(&self) -> ArenaRef {
         self.arena
     }
 
@@ -601,7 +600,7 @@ mod tests {
             ptr::addr_of_mut!((*arena_pages_raw).pages).write(NonNull::new(bitmap_raw));
             (*arena_raw).index = 0;
             (*arena_raw).slice_count = 16;
-            let arena_ptr = ArenaPtr::new_unchecked(arena_raw);
+            let arena_ptr = ArenaRef::from_published(NonNull::new_unchecked(arena_raw));
             let range =
                 crate::allocator::arena::SliceRange::new(5, 2, arena_ptr.slice_count()).unwrap();
             let arena_memid = crate::allocator::memid::MemId::arena(

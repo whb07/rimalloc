@@ -267,33 +267,26 @@ impl<'h> LocalPage<'h> {
     ///
     /// Outlined cold so `LocalPage::free_block` stays tiny and inlines into
     /// `route_free` without spilling callee-saved registers.
-    ///
-    /// # Safety
-    /// Same ownership, queue, retirement, and callback obligations as
-    /// `LocalPage::free_block` for a locally owned page whose `used` count just
-    /// reached zero.
     #[cold]
     #[inline(never)]
-    unsafe fn free_block_empty(self) {
-        let page_ptr = self.page();
+    fn free_block_empty(self) {
         match self.classify() {
             LocalClass::Full(full_page) => {
                 let Ok(all_free) = full_page.try_mark_all_free() else {
                     alloc_debug_assert!(false);
                     return;
                 };
-                // SAFETY: forwarded from the caller.
-                let _ = unsafe { all_free.free_from_full() };
+                let _ = all_free.free_from_full();
             }
             LocalClass::Active(active) => {
-                if unsafe { page_ptr.as_held().retire_expire().is_some() } {
+                if active.held().retire_expire().is_some() {
                     return;
                 }
                 let Ok(all_free) = active.try_mark_all_free() else {
                     alloc_debug_assert!(false);
                     return;
                 };
-                unsafe { all_free.retire() };
+                all_free.retire();
             }
         }
     }
@@ -339,7 +332,7 @@ impl<'h> LocalPage<'h> {
         // pushes the block onto the local free list with stable page keys encoding.
         let (used, local_page) = unsafe { self.push_free_block(block_wrapper.into_free_block()) };
         if used.get() == 0 {
-            unsafe { local_page.free_block_empty() };
+            local_page.free_block_empty();
         } else if check_full && let LocalClass::Full(full_page) = local_page.classify() {
             let _ = full_page.move_from_full_queue();
         }

@@ -127,9 +127,7 @@ impl ActivePage<'_> {
         let allow_page_abandon = unsafe { page.theap().as_ref() }.allow_page_abandon()
             && PROCESS_MULTI_THREADED.load(core::sync::atomic::Ordering::Relaxed);
         if allow_page_abandon {
-            // SAFETY: callbacks reached by abandonment follow the heap
-            // token's contract (`HeapToken::new`), which this page proof borrows.
-            let _ = unsafe { LocalClass::Active(self).abandon(true) };
+            let _ = LocalClass::Active(self).abandon(true);
         } else {
             self.into_queued().into_full().collect_free_lists(false);
         }
@@ -154,34 +152,17 @@ impl QueuedPage<'_, NormalQueue> {
 
 impl<'h> AllFreePage<'h, Active> {
     /// Unlink an all-free active page from its queue and release it.
-    ///
-    /// # Safety
-    /// As for [`AllFreePage::free_detached`].
-    pub(crate) unsafe fn free_from_normal(self) -> DestroyedPage {
+    pub(crate) fn free_from_normal(self) -> DestroyedPage {
         alloc_debug_assert!(self.held().all_free());
         // SAFETY: no block of an all-free page is in use, interior or not.
         unsafe { self.held().set_has_interior_pointers(false) };
-        // SAFETY: forwarded from the caller.
-        unsafe { self.unlink().free_detached() }
+        self.unlink().free_detached()
     }
 
     /// Retire a sole all-free normal page, or release it immediately when it cannot be retained.
-    ///
-    /// # Safety
-    /// `self` must represent a live initialized all-free active page linked in its current heap's
-    /// live queue, with stable page geometry, backing, keys, countdown, queue links, and owner
-    /// association. Its owner must be the live current-thread heap with exclusive local mutation
-    /// of the queue, page metadata, retirement bounds, and statistics; the bounds must remain
-    /// within the page-queue bin domain. Protocol atomic remote-free publication is permitted, but
-    /// queue relink, competing ownership, non-protocol metadata mutation, and
-    /// page/heap/TLD/arena teardown must not race this call. Any release or collection callback
-    /// reached by the immediate-free path and its opaque argument must remain valid for
-    /// synchronous invocation, must not incompatibly reenter and mutate this page, queue, or heap,
-    /// and must not unwind. On return the page is either the sole page retained with an
-    /// initialized countdown, or it has been detached and terminally released.
     #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn retire(self) {
+    pub(crate) fn retire(self) {
         let page_ptr = self.held();
         // SAFETY: the caller keeps this all-free page, its current queue, and adjacent queue
         // metadata live and stable under exclusive local ownership. This preflight validates the
@@ -226,61 +207,42 @@ impl<'h> AllFreePage<'h, Active> {
             return;
         }
 
-        // SAFETY: forwarded from the caller.
-        let _ = unsafe { self.free_from_normal() };
+        let _ = self.free_from_normal();
     }
 }
 
 impl<'h> AllFreePage<'h, Full> {
     /// Unlink an all-free full page from the full queue and release it.
-    ///
-    /// # Safety
-    /// As for [`AllFreePage::free_detached`].
     #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn free_from_full(self) -> DestroyedPage {
+    pub(crate) fn free_from_full(self) -> DestroyedPage {
         alloc_debug_assert!(self.held().all_free());
         // SAFETY: no block of an all-free page is in use, interior or not.
         unsafe { self.held().set_has_interior_pointers(false) };
-        // SAFETY: forwarded from the caller.
-        unsafe { self.unlink().free_detached() }
+        self.unlink().free_detached()
     }
 }
 
 impl<'h> AllFreePage<'h, Detached> {
-    /// Consume a queue-detached all-free page through terminal arena release.
-    ///
-    /// # Safety
-    /// `self` must represent a live initialized registered page with zero used blocks, no queue
-    /// links, and the thread-free ownership claim held for this release. Its current `theap` must
-    /// identify the live current-thread owner and statistics account, with a nonnull initialized
-    /// TLD whose subprocess association remains stable. Page geometry, MemId, page-map
-    /// registration, heap arena bit, arena metadata, and backing must remain valid until release
-    /// completes. The caller must exclusively own local page/heap mutation and exclude queue
-    /// relinking, competing claims, non-protocol metadata mutation, and heap/TLD/subprocess/arena
-    /// teardown; protocol atomic remote-free publication remains permitted. Stored release, purge,
-    /// or commit callbacks and their arguments reached synchronously must remain valid and must
-    /// not unwind. The returned witness is terminal identity only; the released page must not be
-    /// accessed again.
-    unsafe fn free_detached(self) -> DestroyedPage {
+    /// Release a detached all-free page to its arena.
+    fn free_detached(self) -> DestroyedPage {
         let scope = ThreadScope::new();
         let page_ptr = self.held();
-        // SAFETY: the caller keeps the detached all-free page and its current-thread owner/TLD
-        // live and stable. Snapshot both owner capabilities before the terminal page transition
-        // begins.
+        // SAFETY: a detached page is owned by a live thread heap of this thread.
         let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, page_ptr.theap()) };
         let tld = owner.tld();
-        // SAFETY: the captured owner and caller-proven page state cover this coherent terminal
-        // epoch: clear the page association, then consume the all-free page exactly once through
-        // arena release.
+        // SAFETY: clearing the owner leaves a detached, all-free, abandoned page
+        // whose thread-free claim this thread still holds, which is the state
+        // the release takes, and `owner` is the heap that counted the page.
+        // Callbacks and teardown follow the heap token's contract
+        // (`HeapToken::new`), which covers this page proof.
         let destroyed = unsafe {
             page_ptr.set_theap(None);
             model_event!(Abandon, page_ptr.ptr().as_ptr().addr());
             self.release_to_arena(Some(owner))
         };
-        // SAFETY: the captured live current-thread TLD and stable subprocess association outlive
-        // the released page; collection is synchronous and does not access the terminal page
-        // identity.
+        // SAFETY: as above for the callbacks. The TLD is the thread's, not the
+        // released page's.
         unsafe { tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial) };
         destroyed
     }
@@ -337,8 +299,7 @@ impl HeapToken<'_> {
                     page.reset_retire_expire();
                 }
                 if let Ok(all_free) = front.into_active().try_mark_all_free() {
-                    // SAFETY: the all-free page is linked in `queue`, its own normal queue.
-                    let _ = unsafe { all_free.free_from_normal() };
+                    let _ = all_free.free_from_normal();
                 } else {
                     alloc_debug_assert!(false);
                 }
@@ -356,11 +317,10 @@ impl HeapToken<'_> {
 impl<'h> LocalClass<'h> {
     /// Unlink and abandon a current-thread page, or release it when collection
     /// finds every block free.
-    ///
-    /// # Safety
-    /// As for [`AllFreePage::free_detached`]. With `retain_theap_hint`, the
-    /// page's former thread heap must outlive the page's abandoned state.
-    pub(crate) unsafe fn abandon(self, retain_theap_hint: bool) -> PageAbandonOutcome {
+    /// With `retain_theap_hint` the abandoned page keeps its former thread
+    /// heap's address as a reclaim hint. The hint is only ever compared, so it
+    /// may outlive that heap.
+    pub(crate) fn abandon(self, retain_theap_hint: bool) -> PageAbandonOutcome {
         let scope = ThreadScope::new();
         let page_ptr = match &self {
             Self::Active(page) => page.page(),
@@ -371,16 +331,14 @@ impl<'h> LocalClass<'h> {
         let detached = match self {
             Self::Full(page) => match page.try_mark_all_free() {
                 Ok(all_free) => {
-                    // SAFETY: forwarded from the caller.
-                    let _ = unsafe { all_free.free_from_full() };
+                    let _ = all_free.free_from_full();
                     return PageAbandonOutcome::Destroyed;
                 }
                 Err(page) => page.unlink(),
             },
             Self::Active(page) => match page.try_mark_all_free() {
                 Ok(all_free) => {
-                    // SAFETY: forwarded from the caller.
-                    let _ = unsafe { all_free.free_from_normal() };
+                    let _ = all_free.free_from_normal();
                     return PageAbandonOutcome::Destroyed;
                 }
                 Err(page) => page.unlink(),
@@ -405,11 +363,13 @@ impl<'h> LocalClass<'h> {
             }
             detached.into_owned_abandoned_after_owner_clear()
         };
-        // SAFETY: the typed owned-abandoned page and matching current-thread heap cover
-        // synchronous arena publication/unown; the outcome consumes the page capability.
+        // SAFETY: the page is detached, not all free, abandoned by the owner
+        // clear above with the thread-free claim still held, and `owner` is its
+        // former heap. Callbacks and teardown follow the heap token's contract
+        // (`HeapToken::new`), which covers the page proof this consumed.
         let outcome = unsafe { owned.abandon_to_arena(owner) };
-        // SAFETY: the captured TLD and subprocess association remain live independently of a
-        // possibly destroyed page; collection does not access the consumed page capability.
+        // SAFETY: as above for the callbacks. The TLD is the thread's, not the
+        // page's, which may be gone.
         unsafe { tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial) };
         outcome
     }

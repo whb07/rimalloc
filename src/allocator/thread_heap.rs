@@ -1005,30 +1005,19 @@ impl HeapToken<'_> {
                             alloc_debug_assert!(false);
                             return;
                         };
-                        // SAFETY: the zero-used refinement and the full classification prove the
-                        // exact all-free/full queue capability consumed by terminal release. No
-                        // page access follows this call.
-                        // SAFETY: forwarded from the caller.
-                        let _ = unsafe { all_free.free_from_full() };
+                        let _ = all_free.free_from_full();
                     }
                     LocalClass::Active(active) => {
                         let Ok(all_free) = active.try_mark_all_free() else {
                             alloc_debug_assert!(false);
                             return;
                         };
-                        // SAFETY: the zero-used refinement and the active classification prove the
-                        // exact all-free/source queue capability consumed by terminal release. No
-                        // page access follows this call.
-                        // SAFETY: forwarded from the caller.
-                        let _ = unsafe { all_free.free_from_normal() };
+                        let _ = all_free.free_from_normal();
                     }
                 }
             }
         } else if collect == CollectMode::Abandon {
-            // SAFETY: the consumed active/full capability and exact owning queue remain live under the
-            // exclusive local epoch. Abandon may retain or terminally release the page; neither this
-            // function nor its caller accesses the consumed page afterward.
-            unsafe {
+            {
                 let _ = local_page.classify().abandon(false);
             }
         }

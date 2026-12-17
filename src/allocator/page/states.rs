@@ -123,9 +123,12 @@ impl PageHandle<Uninit> {
     /// claimed thread-free owner bit, be marked abandoned, and have empty queue
     /// links. No competing mutation, relink, claim, or teardown may occur.
     #[inline(always)]
-    pub(crate) unsafe fn into_all_free_after_failed_init<'h>(self) -> AllFreePage<'h, Uninit> {
+    pub(crate) unsafe fn into_all_free_after_failed_init<'h>(self) -> AllFreePage<'h, Abandoned> {
         AllFreePage {
-            page: self,
+            page: PageHandle {
+                ptr: self.ptr,
+                _state: PhantomData,
+            },
             _heap: PhantomData,
         }
     }
@@ -269,43 +272,78 @@ define_page_witness!(
     AbandonedMappedPage,
     "`page` must be marked abandoned-mapped and retain mapped abandoned state."
 );
-/// An abandoned page the caller owns. `Held`: it won the page's thread-free
-/// owner bit, so if the page is mapped in its arena's abandoned bitmap, the
-/// bit is set or being restored by a finder that lost the race, and
-/// `unabandon_from_arena` can clear it. `ArenaClaimed`: it cleared that bit
-/// itself in an allocation search (`try_find_abandoned_page`), which already
-/// removed the page's abandoned accounting; the bit stays clear, so
-/// unabandoning it would wait forever. Only `reclaim_for` takes one.
+/// An abandoned page the caller owns: it holds the page's thread-free owner
+/// bit, so no other thread can claim, reclaim or release the page.
+///
+/// The state says whether the page is still in its heap's abandoned set:
+///
+/// * `Published`: it is counted as abandoned, and where that applies it is
+///   mapped in its arena's abandoned bitmap (an arena page that is not full)
+///   or linked in its heap's list of abandoned OS-backed pages. Every abandoned
+///   page whose owner bit is clear is published, so a claim won from another
+///   thread's abandoned page starts here.
+/// * `Unpublished`: it is in no abandoned set. A page being abandoned starts
+///   here, and so does one taken out by [`Self::unpublish`] or by an
+///   allocation search that cleared its arena bit itself.
+///
+/// The moves between the two consume the claim, so a page cannot be taken out
+/// of its heap's list twice, or put in twice.
 #[repr(transparent)]
 #[derive(Debug)]
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct OwnedAbandonedPage<S = Held>(PagePtr, PhantomData<S>);
+pub(crate) struct OwnedAbandonedPage<S = Published>(PagePtr, PhantomData<S>);
 
-/// [`OwnedAbandonedPage`] won through the page's thread-free owner bit.
+/// [`OwnedAbandonedPage`] that is still in its heap's abandoned set.
 #[derive(Debug)]
-pub(crate) enum Held {}
-/// [`OwnedAbandonedPage`] won by clearing its arena abandoned bit.
+pub(crate) enum Published {}
+/// [`OwnedAbandonedPage`] that is in no abandoned set.
 #[derive(Debug)]
-pub(crate) enum ArenaClaimed {}
+pub(crate) enum Unpublished {}
 
-impl OwnedAbandonedPage<Held> {
+impl OwnedAbandonedPage<Published> {
     /// # Safety
     /// `page` must be an abandoned page whose thread-free owner bit the caller
-    /// won.
+    /// holds, and that is in its heap's abandoned set: counted as abandoned,
+    /// and mapped in its arena's abandoned bitmap or linked in its heap's
+    /// OS-abandoned list where that applies.
     #[inline(always)]
     pub(crate) unsafe fn new_unchecked(page: PagePtr) -> Self {
         Self(page, PhantomData)
     }
+
+    /// The same claim once the caller has taken the page out of its heap's
+    /// abandoned set by hand.
+    ///
+    /// # Safety
+    /// The page must no longer be counted as abandoned, mapped in an arena's
+    /// abandoned bitmap, or linked in a heap's OS-abandoned list.
+    #[inline(always)]
+    pub(crate) unsafe fn assume_unpublished(self) -> OwnedAbandonedPage<Unpublished> {
+        OwnedAbandonedPage(self.0, PhantomData)
+    }
 }
 
-impl OwnedAbandonedPage<ArenaClaimed> {
+impl OwnedAbandonedPage<Unpublished> {
     /// # Safety
-    /// `page` must be an abandoned page whose arena abandoned bit the caller
-    /// cleared and whose thread-free owner bit it then won, with its abandoned
-    /// accounting removed.
+    /// `page` must be an abandoned page whose thread-free owner bit the caller
+    /// holds, that has no queue or list links, and that is in no abandoned
+    /// set: not counted as abandoned, not mapped in an arena's abandoned
+    /// bitmap, and not linked in a heap's OS-abandoned list.
     #[inline(always)]
-    pub(crate) unsafe fn arena_claimed_unchecked(page: PagePtr) -> Self {
+    pub(crate) unsafe fn unpublished_unchecked(page: PagePtr) -> Self {
         Self(page, PhantomData)
+    }
+
+    /// The same claim once the caller has put the page in its heap's abandoned
+    /// set by hand.
+    ///
+    /// # Safety
+    /// The page must be counted as abandoned, and mapped in its arena's
+    /// abandoned bitmap or linked in its heap's OS-abandoned list where that
+    /// applies.
+    #[inline(always)]
+    pub(crate) unsafe fn assume_published(self) -> OwnedAbandonedPage<Published> {
+        OwnedAbandonedPage(self.0, PhantomData)
     }
 }
 
@@ -321,7 +359,9 @@ impl<S> OwnedAbandonedPage<S> {
         // SAFETY: the claim holds its page for as long as it lives.
         unsafe { HeldPage::new_unchecked(self.0) }
     }
+}
 
+impl OwnedAbandonedPage<Unpublished> {
     /// # Safety
     /// The caller must have reassigned this live page's heap owner to `target`,
     /// collected its abandoned lists into local state, and established exclusive,
@@ -420,18 +460,27 @@ impl<'h> ActivePage<'h> {
 }
 
 impl<'h> DetachedPage<'h> {
-    /// Complete the externally performed detach-and-owner-clear transition.
+    /// Clear the page's owner. The page becomes an abandoned page whose claim
+    /// this thread holds and that is in no abandoned set yet.
     ///
-    /// # Safety
-    /// This live initialized page must be detached with empty queue links, marked abandoned after
-    /// its current-thread owner was cleared, and retain the claimed thread-free owner bit. Its
-    /// former heap association, page metadata, and remote-free atomic protocol must remain live and
-    /// stable, with competing claim, relink, mutation, and teardown excluded.
-    #[inline(always)]
-    pub(crate) unsafe fn into_owned_abandoned_after_owner_clear(self) -> OwnedAbandonedPage {
-        // SAFETY: the caller completed queue detach and abandoned-owner publication while retaining
-        // the thread-free claim; consuming Active leaves the sole replacement ownership capability.
-        unsafe { OwnedAbandonedPage::new_unchecked(self.page()) }
+    /// With `keep_hint` the page keeps its former thread heap's address as a
+    /// reclaim hint. The hint is only ever compared, so it may outlive that
+    /// heap; a thread that is exiting leaves none.
+    #[inline]
+    pub(crate) fn abandon(self, keep_hint: bool) -> OwnedAbandonedPage<Unpublished> {
+        let page = self.held();
+        let former = page.theap_raw();
+        // SAFETY: a detached page is linked in no queue, which is what an
+        // ownerless page must be, and clearing the owner keeps the thread-free
+        // claim. The hint is the former owner (see `set_theap_raw`).
+        unsafe {
+            page.set_theap(None);
+            model_event!(Abandon, page.ptr().as_ptr().addr());
+            if keep_hint {
+                page.set_theap_raw(former);
+            }
+            OwnedAbandonedPage::unpublished_unchecked(self.page())
+        }
     }
 }
 
@@ -448,7 +497,7 @@ impl<'h> FullPage<'h> {
     }
 }
 
-impl OwnedAbandonedPage {
+impl OwnedAbandonedPage<Unpublished> {
     /// For heap destroy: count the blocks still in use as freed and treat the
     /// page as all free, to release it with those blocks.
     ///
@@ -685,12 +734,10 @@ impl AbandonedMappedPage {
     }
 }
 
-impl OwnedAbandonedPage {
+impl OwnedAbandonedPage<Unpublished> {
     #[inline(always)]
     /// The all-free page belongs to no heap, so its proof is `'static`.
-    pub(crate) fn try_mark_all_free(
-        self,
-    ) -> Result<AllFreePage<'static, Abandoned>, OwnedAbandonedPage> {
+    pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<'static, Abandoned>, Self> {
         let page = self.held();
         if page.all_free() {
             Ok(AllFreePage {
@@ -714,6 +761,26 @@ impl<'h> AllFreePage<'h, Detached> {
         Self {
             page: PageHandle {
                 ptr: page.page(),
+                _state: PhantomData,
+            },
+            _heap: PhantomData,
+        }
+    }
+}
+
+impl AllFreePage<'_, Detached> {
+    /// Clear the page's owner. An all-free, detached page with no owner is an
+    /// abandoned page whose claim this thread still holds, in no abandoned set,
+    /// which is what a release takes.
+    #[inline]
+    pub(crate) fn abandon(self) -> AllFreePage<'static, Abandoned> {
+        // SAFETY: the page is linked in no queue, which is what an ownerless
+        // page must be.
+        unsafe { self.held().set_theap(None) };
+        model_event!(Abandon, self.page().as_ptr().addr());
+        AllFreePage {
+            page: PageHandle {
+                ptr: self.page(),
                 _state: PhantomData,
             },
             _heap: PhantomData,

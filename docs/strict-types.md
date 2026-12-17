@@ -163,13 +163,22 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   `in_full_iff`), and `ActivePage::into_queued` / `FullPage::into_queued`
   compute the queue the page is in. `QueuedPage::new_unchecked` is private to
   `page/queues.rs`, whose pushes are the only other source.
-- `OwnedAbandonedPage<S>` records how the caller came to own an abandoned
-  page. `Held` (the default) won its thread-free owner bit, so if the page is
-  mapped in its arena's abandoned bitmap the bit is set or being restored,
-  and `unabandon_from_arena` can clear it. `ArenaClaimed` cleared that bit in
-  an allocation search, which already removed the page's abandoned
-  accounting; unabandoning it would wait forever for the bit, so it offers
-  only `reclaim_for`.
+- `OwnedAbandonedPage<S>` is an abandoned page whose thread-free owner bit
+  the caller holds, and `S` says whether the page is still in its heap's
+  abandoned set. `Published` (the default): it is counted, and mapped in its
+  arena's abandoned bitmap or linked in its heap's OS-abandoned list where
+  that applies; a claim won from another thread's abandoned page starts here.
+  `Unpublished`: it is in no abandoned set; a page being abandoned starts
+  here, as does one an allocation search took by clearing its arena bit. The
+  moves consume the claim: `unpublish` takes a page out, `abandon_to_arena`
+  puts one in and gives the claim up. So a page cannot be unlinked from its
+  heap's list twice or linked twice, and those operations, with
+  `release_claim`, `try_reabandon_to_arena` and the free path's `try_free`,
+  `try_reabandon_mapped` and `release_ownership`, are safe. Only an
+  unpublished page can be reclaimed or, once every block is free, released:
+  `AllFreePage<Abandoned>::release_to_arena` is safe too. Reclaiming stays
+  `unsafe`: it gives a page to the calling thread's heap, which the caller
+  must be free to change.
 - Fallible state transitions return the original capability on failure.
 - Raw compatibility entry points validate or classify input once before
   entering typed internal operations.

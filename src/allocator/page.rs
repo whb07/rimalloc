@@ -52,10 +52,10 @@ pub(crate) use queues::{
 };
 use queues::{NormalQueue, QueuedPage};
 pub(crate) use states::{
-    AbandonedDisposition, AbandonedPage, Active, ActivePage, AllFreePage, ArenaClaimed,
-    AvailablePage, DestroyedPage, Detached, DetachedPage, ForeignPage, FreeRouteSnapshot, Full,
-    FullPage, LocalClass, LocalPage, OwnedAbandonedPage, PageAbandonOutcome, PageFreeListOwner,
-    PageHandle, RemoteFreeTransition, Uninit,
+    Abandoned, AbandonedDisposition, AbandonedPage, Active, ActivePage, AllFreePage, AvailablePage,
+    DestroyedPage, Detached, DetachedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage,
+    LocalClass, LocalPage, OwnedAbandonedPage, PageAbandonOutcome, PageFreeListOwner, PageHandle,
+    Published, RemoteFreeTransition, Uninit, Unpublished,
 };
 #[cfg(test)]
 mod tests;
@@ -227,20 +227,11 @@ impl<'h> AllFreePage<'h, Detached> {
     /// Release a detached all-free page to its arena.
     fn free_detached(self) -> DestroyedPage {
         let scope = ThreadScope::new();
-        let page_ptr = self.held();
         // SAFETY: a detached page is owned by a live thread heap of this thread.
-        let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, page_ptr.theap()) };
+        let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, self.held().theap()) };
         let tld = owner.tld();
-        // SAFETY: clearing the owner leaves a detached, all-free, abandoned page
-        // whose thread-free claim this thread still holds, which is the state
-        // the release takes, and `owner` is the heap that counted the page.
-        // Callbacks and teardown follow the heap token's contract
-        // (`HeapToken::new`), which covers this page proof.
-        let destroyed = unsafe {
-            page_ptr.set_theap(None);
-            model_event!(Abandon, page_ptr.ptr().as_ptr().addr());
-            self.release_to_arena(Some(owner))
-        };
+        let destroyed = self.abandon().release_to_arena(Some(owner));
+        // The TLD is the thread's, not the released page's.
         tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial);
         destroyed
     }
@@ -342,30 +333,14 @@ impl<'h> LocalClass<'h> {
                 Err(page) => page.unlink(),
             },
         };
-        let detached_page = detached.held();
         // SAFETY: a detached page is owned by a live thread heap of this thread.
         // Snapshot it and its TLD before the owner is cleared and the page is
         // possibly released.
-        let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, detached_page.theap()) };
+        let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, detached.held().theap()) };
         let tld = owner.tld();
-        // SAFETY: the page is detached and exclusively locally owned. Clearing its owner
-        // publishes abandoned state while retaining the claimed thread-free bit. Restore the
-        // same-thread reclaim hint only when `owner` itself remains alive
-        // (`retain_theap_hint`); when `owner` is abandoning pages for thread exit, leave
-        // `page->theap` null so no dangling `ThreadHeap` pointer survives `theaps_done`.
-        let owned = unsafe {
-            detached_page.set_theap(None);
-            model_event!(Abandon, detached_page.ptr().as_ptr().addr());
-            if retain_theap_hint {
-                detached_page.set_theap_raw(owner.ptr().as_ptr());
-            }
-            detached.into_owned_abandoned_after_owner_clear()
-        };
-        // SAFETY: the page is detached, not all free, abandoned by the owner
-        // clear above with the thread-free claim still held, and `owner` is its
-        // former heap. Callbacks and teardown follow the heap token's contract
-        // (`HeapToken::new`), which covers the page proof this consumed.
-        let outcome = unsafe { owned.abandon_to_arena(owner) };
+        // Keep the same-thread reclaim hint only when `owner` stays alive; a
+        // thread that is exiting leaves none.
+        let outcome = detached.abandon(retain_theap_hint).abandon_to_arena(owner);
         tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial);
         outcome
     }
@@ -513,7 +488,7 @@ impl HeapToken<'_> {
     }
 }
 
-impl<S> OwnedAbandonedPage<S> {
+impl OwnedAbandonedPage<Unpublished> {
     #[inline(never)]
     /// # Safety
     /// `self` must carry the caller's active ownership claim for a live initialized abandoned

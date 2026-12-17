@@ -557,14 +557,9 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
             };
             owned
         };
-        // SAFETY: the claimed page retains stable heap/MemId/list state; null
-        // current thread heap selects atomic source stats while abandoned
-        // publication is removed. Clear any stale `page->theap` hint before
-        // freeing.
-        unsafe {
-            owned.unabandon_from_arena(None);
-            page.set_theap_raw(ptr::null_mut());
-        }
+        let owned = owned.unpublish(None);
+        // SAFETY: an abandoned page has no owner; this drops a stale hint.
+        unsafe { page.set_theap_raw(ptr::null_mut()) };
         owned
     } else {
         // SAFETY: the live page's initialized thread-free atomic remains stable under exclusive
@@ -580,7 +575,7 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
             page_ptr.set_queue_next(None);
             page_ptr.set_queue_prev(None);
             page.set_theap(None);
-            OwnedAbandonedPage::new_unchecked(page_ptr)
+            OwnedAbandonedPage::unpublished_unchecked(page_ptr)
         }
     };
     // Drain remote frees published before the epoch, so the page's free lists

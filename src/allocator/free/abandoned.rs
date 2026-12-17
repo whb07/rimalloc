@@ -22,40 +22,15 @@ use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
 use crate::internal::{DEBUG_MODE, alloc_debug_assert};
 
 impl OwnedAbandonedPage {
-    unsafe fn try_free(self) -> Result<DestroyedPage, Self> {
-        if !self.held().all_free() {
-            return Err(self);
-        }
-        // SAFETY: active claimed ownership keeps heap/MemId/list publication stable
-        // while unabandon removes the matching bitmap/list/stat accounting.
-        unsafe { self.unabandon_from_arena(None) };
-        let all_free = match self.try_mark_all_free() {
-            Ok(all_free) => all_free,
-            Err(page) => {
-                alloc_debug_assert!(false);
-                return Err(page);
-            }
-        };
-        // SAFETY: the retained claim refined into the exact detached all-free page;
-        // its atomic heap stats remain live through terminal release.
-        Ok(unsafe { all_free.release_to_arena(None) })
+    /// Release the page if every one of its blocks is free.
+    fn try_free(self) -> Result<DestroyedPage, Self> {
+        self.unpublish_if_all_free(None)
+            .map(|all_free| all_free.release_to_arena(None))
     }
 
     /// Try to re-publish a claimed abandoned page through mapped-abandoned state.
-    ///
-    /// # Safety
-    /// `self` must be the unique live ownership claim for an initialized abandoned,
-    /// non-singleton, non-all-free page. Its count fields, flags, MemId, associated heap and stats,
-    /// arena membership, page-map registration, metadata, and backing must remain
-    /// live and stable until this call returns or consumes the claim. Concurrent
-    /// claim, reassignment, relink, backing release, or teardown is excluded;
-    /// protocol remote-free publication may continue through allocator atomics.
-    /// Arena, purge, commit, tracking, and diagnostic callbacks and opaque arguments
-    /// must remain valid for synchronous invocation, must not incompatibly reenter
-    /// this page, heap, or arena, and must not unwind. Every rejected path returns
-    /// the original ownership witness unchanged; success consumes it into the exact
-    /// terminal disposition.
-    unsafe fn try_reabandon_mapped<'h>(self) -> Result<AbandonedDisposition<'h>, Self> {
+    /// Every rejected path returns the claim unchanged; success consumes it.
+    fn try_reabandon_mapped(self) -> Result<AbandonedDisposition<'static>, Self> {
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::reabandon_attempt();
         let page_ptr = self.held();
@@ -64,12 +39,11 @@ impl OwnedAbandonedPage {
             bench_diagnostics::reabandon_fail_mostly_used();
             return Err(self);
         }
-        let memid = page_ptr.memid();
-        let Some(arena_memid) = memid.as_arena() else {
+        if !page_ptr.memid().is_arena() {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::reabandon_fail_non_arena();
             return Err(self);
-        };
+        }
         if page_ptr.is_abandoned_mapped() {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::reabandon_fail_already_mapped();
@@ -77,10 +51,7 @@ impl OwnedAbandonedPage {
         }
 
         alloc_debug_assert!(!page_ptr.is_full());
-        // SAFETY: the retained unique claim, decoded matching arena MemId, stable
-        // backing/map/heap state, and callback obligations establish the complete
-        // consuming reabandon transaction. Failure returns the same witness.
-        let reabandoned = unsafe { self.try_reabandon_to_arena(arena_memid) };
+        let reabandoned = self.try_reabandon_to_arena();
         #[cfg(feature = "bench-diagnostics")]
         {
             if reabandoned.is_ok() {
@@ -94,26 +65,11 @@ impl OwnedAbandonedPage {
 
     /// Release a claimed abandoned page back to the remote-free ownership protocol.
     ///
-    /// # Safety
-    /// `self` must be the unique live ownership claim for an initialized abandoned,
-    /// non-all-free page. Its atomic thread-free word, metadata, backing, encoded
-    /// links and keys, counts, MemId, arena/page-map registration, associated heap,
-    /// and stats must remain live through return or a terminal consuming path.
-    /// `tf_expect` must be an owned observation of that page's thread-free word
-    /// produced by the preceding collection transaction; its optional head must be
-    /// the exact head still published there. Protocol remote pushes may race only
-    /// through the atomic thread-free word; competing ownership transitions,
-    /// relinking, reclamation, backing release, and teardown are excluded. Arena,
-    /// purge, commit, tracking, and diagnostic callbacks plus opaque arguments must
-    /// remain valid for synchronous invocation, must not incompatibly reenter this
-    /// page, heap, or arena, and must not unwind. A successful release CAS consumes
-    /// the claim into `StillAbandoned`; nested collection may instead consume it
-    /// into `Destroyed` or `Mapped`, after which this function performs no page
-    /// access.
-    unsafe fn release_ownership<'h>(
-        mut self,
-        mut tf_expect: ThreadFreeWord,
-    ) -> AbandonedDisposition<'h> {
+    /// `tf_expect` is the thread-free word this thread last saw. If the word has
+    /// changed, the remote frees that arrived are collected first, and the page
+    /// is released or mapped again if that became possible. A stale `tf_expect`
+    /// only costs a retry.
+    fn release_ownership(mut self, mut tf_expect: ThreadFreeWord) -> AbandonedDisposition<'static> {
         // SAFETY: the unique claimed witness and function contract keep the page's
         // initialized state and atomic thread-free field live. Snapshot the atomic
         // field only after validating the exact abandoned, owned, non-all-free state.
@@ -143,17 +99,11 @@ impl OwnedAbandonedPage {
                 #[cfg(feature = "bench-diagnostics")]
                 bench_diagnostics::ownership_release_nested_collection();
                 self.collect_free_lists(false);
-                // SAFETY: after collection the same unique claim and terminal
-                // lifecycle contract permit freeing an all-free page. Success
-                // consumes it, so this function returns without further page use.
-                self = match unsafe { self.try_free() } {
+                self = match self.try_free() {
                     Ok(page) => return AbandonedDisposition::Destroyed(page),
                     Err(page) => page,
                 };
-                // SAFETY: a non-all-free retained claim still satisfies the stable
-                // MemId/arena/map and callback contract for the consuming mapped-
-                // reabandon attempt. Success is terminal; failure returns the claim.
-                self = match unsafe { self.try_reabandon_mapped() } {
+                self = match self.try_reabandon_mapped() {
                     Ok(disposition) => return disposition,
                     Err(page) => page,
                 };
@@ -260,8 +210,7 @@ impl OwnedAbandonedPage {
         // page to `owner`; only owner stats are touched afterward. Neither `self` nor `page_ptr`
         // is used after consumption, and callbacks cannot incompatibly reenter or unwind.
         let active = unsafe {
-            self.unabandon_from_arena(Some(owner));
-            let active = self.reclaim_for(owner);
+            let active = self.unpublish(Some(owner)).reclaim_for(owner);
             associated
                 .as_ref()
                 .stats()
@@ -344,10 +293,7 @@ impl OwnedAbandonedPage {
             }
         }
 
-        // SAFETY: remote collection has updated the retained claimed page's counts;
-        // its arena registration and backing remain live for the terminal all-free
-        // check and possible destruction. Success consumes the page exactly once.
-        let mut page = match unsafe { self.try_free() } {
+        let mut page = match self.try_free() {
             Ok(page) => return AbandonedDisposition::Destroyed(page),
             Err(page) => page,
         };
@@ -360,17 +306,11 @@ impl OwnedAbandonedPage {
                 Err(page) => page,
             };
         }
-        // SAFETY: the retained non-all-free claim and stable arena/MemId state
-        // permit the consuming mapped-reabandon attempt. Failure returns the claim.
-        let page = match unsafe { page.try_reabandon_mapped() } {
+        let page = match page.try_reabandon_mapped() {
             Ok(disposition) => return disposition,
             Err(page) => page,
         };
 
-        // SAFETY: the retained claim remains live and `expected_thread_free` is the
-        // exact owned observation produced by the preceding partial/full collection.
-        // A stale captured head is intentional: newer pushes force the release CAS
-        // into its collect/retry path before ownership can be cleared.
-        unsafe { page.release_ownership(expected_thread_free) }
+        page.release_ownership(expected_thread_free)
     }
 }

@@ -35,7 +35,7 @@ it consumed. When a site changes, keep its `model_event!` with it.
 | `extend` | holder; `capacity + n ≤ reserved` | `mi_page_extend_free` | `src/allocator/page/extend.rs` (`ThreadHeapLocal::extend_page_free`) |
 | `abandon` | holder; page in its theap | `_mi_page_abandon`, `mi_page_set_theap(page, NULL)` | `src/allocator/page.rs` (`LocalClass::abandon`) |
 | `map` | holder; abandoned, not mapped | `_mi_arenas_page_abandon`: set abandoned-mapped, set bitmap bit | `src/allocator/arena/abandoned.rs` (`OwnedAbandonedPage::abandon_to_arena`) |
-| `unmap` | holder; mapped; **waits until the bit is set** | `_mi_arenas_page_unabandon`: `mi_bitmap_clear_once_set` | `src/allocator/arena/abandoned.rs` (`OwnedAbandonedPage::unabandon_from_arena`), `src/internal/bitmap/bfield.rs` |
+| `unmap` | holder; mapped; **waits until the bit is set** | `_mi_arenas_page_unabandon`: `mi_bitmap_clear_once_set` | `src/allocator/arena/abandoned.rs` (`OwnedAbandonedPage::unpublish`), `src/internal/bitmap/bfield.rs` |
 | `reclaim` | holder; abandoned (not mapped) or claimed | `_mi_theap_page_reclaim` | `src/allocator/page.rs` (`OwnedAbandonedPage::reclaim_for`) |
 | `unown` | holder; abandoned or mapped; **`tf.length < used`** | `mi_abandoned_page_unown`, `mi_abandoned_page_unown_from_free` | `src/allocator/arena/abandoned.rs`, `src/allocator/free/abandoned.rs`, `AtomicThreadFree::release_ownership` |
 | `find` | bit set | `mi_bitmap_try_find_and_claim` clears the bit | `src/internal/bitmap.rs` (`BitmapRef::try_find_and_claim`) |
@@ -141,7 +141,7 @@ Each transition was compared against the C and the Rust code.
 - **Partial collect, unown, release:** the Rust code keeps the C shape.
   `OwnedAbandonedPage::collect_remote_tail` leaves the head published and collects
   fully at `used == 1`. `OwnedAbandonedPage::release_claim` collects until the list is
-  empty or the page is all free, and calls `OwnedAbandonedPage::unabandon_from_arena`
+  empty or the page is all free, and calls `OwnedAbandonedPage::unpublish`
   before `AllFreePage::release_to_arena`.
 - **Page-map entries:** the C code writes and reads them as plain memory
   (`sub[sub_idx] = page`). `is_in_heap_region` and the checked lookup read
@@ -179,7 +179,7 @@ unconditionally tracking and destroying both arena and OS-backed pages.
 | `init` | the heap is live; `os` marks a page straight from the OS | `_mi_arenas_page_alloc` for a theap of that heap | `src/allocator/arena.rs` |
 | `delStart` | heap quiescent; earlier work and block accesses handed over | `mi_heap_destroy` → `mi_heap_free_theaps` (`heap.c`) | `src/allocator/heap.rs` (`heap::destroy`, unlinking `subproc.heaps` first) |
 | `delClaim` | live page (arena or OS) of the heap, not yet claimed by the walk (the destroying thread's own theap pages included) | `mi_heap_delete_page`: `mi_page_claim_ownership` (result ignored), then `mi_page_set_theap(page, NULL)` for theap pages | `src/allocator/thread_heap.rs` (`ThreadHeapPtr::detach_pages_for_teardown`: clears queues, `claim_ownership`, `PagePtr::set_theap(None)`, pushes OS pages to `os_abandoned_pages`) + `src/allocator/heap.rs` (`destroy_heap_page`: `try_claim_ownership` for previously abandoned pages) |
-| core `unmap`, `release` | the walk holds the page | `_mi_arenas_page_unabandon`; `_mi_arenas_page_free` when `used == 0` | `OwnedAbandonedPage::unabandon_from_arena`; `AllFreePage::release_to_arena` |
+| core `unmap`, `release` | the walk holds the page | `_mi_arenas_page_unabandon`; `_mi_arenas_page_free` when `used == 0` | `OwnedAbandonedPage::unpublish`; `AllFreePage::release_to_arena` |
 | `delDestroy` | held, abandoned, unmapped (arena or OS page) | `page->used = 0; _mi_arenas_page_free` | `src/allocator/heap.rs` (`destroy_heap_page`: `OwnedAbandonedPage::collect_free_lists`, `unguard_remaining_page_blocks`, `used = 0`, `AllFreePage::release_to_arena`) |
 | `delFinish` | no live page (arena or OS) left in the heap | `mi_heap_free` | `src/allocator/heap.rs` (`OwnedHeap::free_meta`) |
 

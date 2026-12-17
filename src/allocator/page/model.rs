@@ -886,7 +886,8 @@ impl Page {
     }
 
     /// # Safety
-    /// `theap` must be null or the thread heap that owns this page.
+    /// `theap` must be null, the thread heap that owns this page, or, for an
+    /// abandoned page, its former owner kept as a hint that is only compared.
     #[inline(always)]
     pub(crate) unsafe fn set_theap_raw(&self, theap: *mut ThreadHeap) {
         // SAFETY: the cell's contents are writable through this reference.

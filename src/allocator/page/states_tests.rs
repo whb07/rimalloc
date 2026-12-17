@@ -303,7 +303,7 @@ fn all_free_preserves_page_identity() {
 #[test]
 fn abandon_and_reclaim_transitions_preserve_page_identity() {
     with_page(0, |page| unsafe {
-        let owned = OwnedAbandonedPage::new_unchecked(page);
+        let owned = OwnedAbandonedPage::unpublished_unchecked(page);
         ptr::addr_of_mut!((*page.as_ptr()).used).write(Cell::new(0));
         assert_eq!(
             owned
@@ -314,7 +314,7 @@ fn abandon_and_reclaim_transitions_preserve_page_identity() {
             page.as_ptr()
         );
         ptr::addr_of_mut!((*page.as_ptr()).used).write(Cell::new(1));
-        let owned = OwnedAbandonedPage::new_unchecked(page);
+        let owned = OwnedAbandonedPage::unpublished_unchecked(page);
         let owned = owned
             .try_mark_all_free()
             .expect_err("used abandoned page remains owned");
@@ -328,7 +328,6 @@ fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
     let current = crate::pal::thread_id();
     let local = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::new(0).unwrap());
     let full = PageThreadId::from_parts(PageOwnerId::Thread(current), PageFlags::IN_FULL_QUEUE);
-    let abandoned = PageThreadId::from_parts(PageOwnerId::Abandoned, PageFlags::new(0).unwrap());
     let mut page = MaybeUninit::<Page>::zeroed();
     let mut theap = MaybeUninit::<ThreadHeap>::zeroed();
     let page_raw = page.as_mut_ptr();
@@ -351,9 +350,12 @@ fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
         assert_eq!(full.page().as_ptr(), page_raw);
         let detached = DetachedPage::new_unchecked(page_ptr);
 
-        ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(abandoned.raw()));
-        let owned = detached.into_owned_abandoned_after_owner_clear();
+        // Abandoning clears the owner and keeps the claim.
+        let owned = detached.abandon(false);
         assert_eq!(owned.page().as_ptr(), page_raw);
+        assert!(owned.held().is_abandoned());
+        assert!(owned.held().is_owned());
+        assert!(owned.held().theap_raw().is_null());
 
         let mut active_page = MaybeUninit::<Page>::zeroed();
         let active_raw = active_page.as_mut_ptr();

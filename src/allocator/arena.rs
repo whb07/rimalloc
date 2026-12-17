@@ -14,15 +14,15 @@ use crate::allocator::config::{
 use crate::allocator::heap::{HeapRef, Subproc};
 use crate::allocator::init::is_preloading;
 use crate::allocator::layout::{LayoutRequest, Zeroed};
-use crate::allocator::memid::{ArenaMemId, CommittedBytes, InitiallyZero, MemId, ReservedBytes};
+use crate::allocator::memid::{CommittedBytes, InitiallyZero, MemId, ReservedBytes};
 use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{self, error_message};
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::page::{
-    AbandonedDisposition, AllFreePage, ArenaClaimed, DestroyedPage, DetachedPage, HeldPage,
+    Abandoned, AbandonedDisposition, AllFreePage, DestroyedPage, DetachedPage, HeldPage,
     LARGE_MAX_OBJ_SIZE, LARGE_PAGE_SIZE, MEDIUM_MAX_OBJ_SIZE, MEDIUM_PAGE_SIZE, OwnedAbandonedPage,
-    PAGE_OSPAGE_BLOCK_ALIGN2, Page, PageAbandonOutcome, PageHandle, PagePtr, SMALL_MAX_OBJ_SIZE,
-    SMALL_PAGE_SIZE, Uninit, bin_from_block_size,
+    PAGE_OSPAGE_BLOCK_ALIGN2, Page, PageAbandonOutcome, PageHandle, PagePtr, Published,
+    SMALL_MAX_OBJ_SIZE, SMALL_PAGE_SIZE, Uninit, Unpublished, bin_from_block_size,
 };
 use crate::allocator::page_map;
 use crate::allocator::ptr::ptr_is_aligned;
@@ -828,7 +828,7 @@ impl HeapToken<'_> {
         &mut self,
         slice_count: SliceCount,
         block_size: BlockSize,
-    ) -> Option<OwnedAbandonedPage<ArenaClaimed>> {
+    ) -> Option<OwnedAbandonedPage<Unpublished>> {
         let Some(heap_ptr) = self.heap() else {
             alloc_debug_assert!(false);
             return None;
@@ -866,7 +866,7 @@ impl HeapToken<'_> {
                 let stats = self.stats();
                 stats.pages_reclaim_on_alloc.increase(1);
                 stats.pages_abandoned.decrease(1);
-                OwnedAbandonedPage::arena_claimed_unchecked(page)
+                OwnedAbandonedPage::unpublished_unchecked(page)
             };
             let page_ptr = owned_page.held();
             alloc_debug_assert!(page_ptr.is_owned());
@@ -1214,7 +1214,7 @@ impl HeapToken<'_> {
 
 #[must_use = "the page-state capability must be consumed by the page allocator"]
 pub(crate) enum ArenaPageAllocation<'h> {
-    Claimed(OwnedAbandonedPage<ArenaClaimed>),
+    Claimed(OwnedAbandonedPage<Unpublished>),
     Fresh(DetachedPage<'h>),
 }
 
@@ -1259,10 +1259,7 @@ impl HeapToken<'_> {
                 // and geometry, has no used blocks or queue links, and the owner
                 // transition above established abandoned claimed ownership.
                 let all_free = unsafe { page.into_all_free_after_failed_init() };
-                // SAFETY: `self` is the matching live stats owner; the all-free
-                // witness carries the exact detached registered allocation through
-                // page-map, heap-bit, accounting, and backing release.
-                let destroyed = unsafe { all_free.release_to_arena(Some(self.local())) };
+                let destroyed = all_free.release_to_arena(Some(self.local()));
                 let _ = destroyed.page();
                 None
             }
@@ -1384,32 +1381,25 @@ impl HeapToken<'_> {
     }
 }
 
-impl<'h, S> AllFreePage<'h, S> {
+impl AllFreePage<'_, Abandoned> {
     /// Consume one all-free page through page-map removal, accounting, arena-bit
     /// release, and backing release.
     ///
-    /// # Safety
-    /// `self` must retain the claimed thread-free owner bit and represent a
-    /// live registered detached abandoned page with stable MemId, geometry, page-map
-    /// registration, heap arena bit, and backing. `current_theap`, when present,
-    /// must be the matching live current-thread stats owner; otherwise the owning
-    /// heap's atomic stats must remain live. For arena pages, the decoded range must
-    /// remain allocated and clear in `slices_free`, and its `(slice start, full
-    /// size, MemId)` must identify the same live, not-yet-freed backing allocation.
-    /// The arena table, free/committed/page bitmaps, subprocess statistics, tracking
-    /// state, and stored arena, purge, release, OS, diagnostic callbacks and opaque
-    /// arguments must remain live and valid for synchronous use, must not
-    /// incompatibly reenter this page, heap, or arena, and must not unwind. Relink,
-    /// competing claim, non-protocol metadata mutation, and teardown are excluded
-    /// through the terminal release; protocol remote-head publication remains
-    /// permitted. This call consumes the page and backing exactly once. The returned
-    /// `DestroyedPage` retains only terminal identity and must not be used to access
-    /// the released page.
-    pub(crate) unsafe fn release_to_arena(
+    /// The page's state is in its type: an all-free abandoned page belongs to
+    /// no heap and no abandoned set, and this thread holds its claim, so
+    /// nothing else can reach it. `current_theap`, when given, is the calling
+    /// thread's heap, whose statistics take the release; otherwise the page's
+    /// heap's do. The returned proof names the released page and must not be
+    /// used to reach it.
+    pub(crate) fn release_to_arena(
         self,
         current_theap: Option<ThreadHeapLocal<'_>>,
     ) -> DestroyedPage {
         let page_ptr = self.held();
+        // SAFETY (every `unsafe` block below): this thread alone can reach the
+        // page (above), which is still registered in the page map and, for an
+        // arena page, still holds its slices and its heap's page bit. Each is
+        // given up exactly once here, in the order the protocol requires.
 
         // SAFETY: the claimed page keeps its initialized slice geometry live for
         // this assertion-only alignment check.
@@ -1531,60 +1521,53 @@ impl<'h, S> AllFreePage<'h, S> {
     }
 }
 
-impl OwnedAbandonedPage {
-    /// Re-publish a claimed abandoned arena page through mapped-abandoned state.
+impl OwnedAbandonedPage<Published> {
+    /// Map a claimed abandoned arena page in its arena's abandoned bitmap, then
+    /// give up the claim. Such a page is published but unmapped when it was full
+    /// at the time it was abandoned; frees have since made room in it.
     ///
-    /// # Safety
-    /// `self` must be a live initialized claimed abandoned page that is neither full,
-    /// all-free, singleton, nor already mapped-abandoned. `arena_memid` must be the
-    /// arena MemId decoded from that same page. Its associated thread heap, stats,
-    /// arena membership, backing, and page metadata must remain live and stable for
-    /// the transition. Concurrent claim, relink, reassignment, or teardown is
-    /// excluded; protocol remote-free publication remains allowed.
+    /// The claim is returned unchanged for a page that is not in an arena, is
+    /// still full or is already mapped, and when the calling thread has no
+    /// thread heap for the page's heap.
     #[inline(never)]
-    pub(crate) unsafe fn try_reabandon_to_arena<'h>(
-        self,
-        arena_memid: ArenaMemId,
-    ) -> Result<AbandonedDisposition<'h>, Self> {
+    pub(crate) fn try_reabandon_to_arena(self) -> Result<AbandonedDisposition<'static>, Self> {
         let scope = ThreadScope::new();
-        // SAFETY: the contract keeps the claimed page, decoded arena identity,
-        // associated heap, stats, page map, metadata, and backing stable for this
-        // synchronous transaction. The block consumes the ownership witness once
-        // and returns the exact resulting disposition.
-        unsafe {
-            // Validate eligibility and the caller's decoded arena identity.
-            let page_ptr = self.page();
-            let page = self.held();
-            alloc_debug_assert!(ptr_is_aligned(page.slice_start(), PAGE_ALIGN));
-            alloc_debug_assert!(page_map::lookup(page.start().as_ptr()) == Some(page_ptr));
-            alloc_debug_assert!(page.is_owned());
-            alloc_debug_assert!(page.is_abandoned());
-            alloc_debug_assert!(!page.is_abandoned_mapped());
-            alloc_debug_assert!(!page.is_full());
-            alloc_debug_assert!(!page.all_free());
-            alloc_debug_assert!(!page.is_singleton());
+        let page_ptr = self.page();
+        let page = self.held();
+        alloc_debug_assert!(ptr_is_aligned(page.slice_start(), PAGE_ALIGN));
+        alloc_debug_assert!(
+            // SAFETY: a live page's block area is registered in the page map.
+            unsafe { page_map::lookup(page.start().as_ptr()) } == Some(page_ptr)
+        );
+        alloc_debug_assert!(page.is_owned());
+        alloc_debug_assert!(page.is_abandoned());
+        alloc_debug_assert!(!page.all_free());
+        alloc_debug_assert!(!page.is_singleton());
 
-            alloc_debug_assert!(page.memid().as_arena() == Some(arena_memid));
-            if page.is_full() || page.is_abandoned_mapped() {
-                return Err(self);
-            }
+        if !page.memid().is_arena() || page.is_full() || page.is_abandoned_mapped() {
+            return Err(self);
+        }
+        // SAFETY: the claim keeps the page live.
+        let Some(theap_ptr) = (unsafe { page_ptr.associated_theap_peek() }) else {
+            return Err(self);
+        };
+        // SAFETY: the peek returns the calling thread's own thread heap for the
+        // page's heap, or nothing.
+        let theap = unsafe { ThreadHeapLocal::new_unchecked(&scope, theap_ptr) };
 
-            // Reconcile source-heap stats before republishing the page.
-            let Some(theap_ptr) = page_ptr.associated_theap_peek() else {
-                return Err(self);
-            };
-
-            let stats = theap_ptr.as_ref().stats();
-            stats.pages_reabandon_full.increase(1);
-            stats.pages_abandoned.adjust_decrease(1);
-            // Consume claimed ownership through publication or terminal release.
-            let outcome = self.abandon_to_arena(ThreadHeapLocal::new_unchecked(&scope, theap_ptr));
-            match outcome {
-                PageAbandonOutcome::Abandoned => Ok(AbandonedDisposition::Mapped),
-                PageAbandonOutcome::Destroyed => Ok(AbandonedDisposition::Destroyed(
-                    DestroyedPage::new_unchecked(page_ptr),
-                )),
-            }
+        // The abandon below counts the page again.
+        let stats = theap.stats();
+        stats.pages_reabandon_full.increase(1);
+        stats.pages_abandoned.adjust_decrease(1);
+        // SAFETY: an arena page that is not mapped has nothing published but
+        // its count, which was just taken back.
+        let unpublished = unsafe { self.assume_unpublished() };
+        match unpublished.abandon_to_arena(theap) {
+            PageAbandonOutcome::Abandoned => Ok(AbandonedDisposition::Mapped),
+            // SAFETY: the abandon released the page.
+            PageAbandonOutcome::Destroyed => Ok(AbandonedDisposition::Destroyed(unsafe {
+                DestroyedPage::new_unchecked(page_ptr)
+            })),
         }
     }
 }

@@ -64,7 +64,7 @@ impl OsError {
         Self(code)
     }
 
-    #[cfg(not(any(rimalloc_pal = "hooks", target_os = "none")))]
+    #[cfg(not(any(rimalloc_pal = "hooks", target_os = "none", miri)))]
     #[inline(always)]
     pub(crate) const fn code(self) -> c_int {
         self.0

@@ -8,15 +8,19 @@ use core::ffi::CStr;
 use core::ffi::{c_int, c_void};
 use core::mem::MaybeUninit;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+#[cfg(not(miri))]
+use core::sync::atomic::AtomicI32;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::sys;
 use crate::allocator::thread_heap::ThreadHeap;
-use crate::internal::{DEBUG_MODE, SECURE_MODE, alloc_debug_assert};
+use crate::internal::alloc_debug_assert;
 #[cfg(not(miri))]
-use crate::pal::contract::ProcessInfo;
+use crate::internal::{DEBUG_MODE, SECURE_MODE};
+use crate::pal::contract;
+#[cfg(not(miri))]
 use crate::pal::contract::{
-    self, CommitMode, CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess,
+    CommitMode, CommitOutcome, DecommitOutcome, OsError, OsMemConfig, PageAccess, ProcessInfo,
 };
 
 /// Saves and restores the calling thread's `errno` on drop.
@@ -48,6 +52,7 @@ pub(crate) fn set_errno(err: c_int) {
     unsafe { *sys::errno_location() = err };
 }
 
+#[cfg(not(miri))]
 /// Converts the calling thread's `errno` after a failed syscall into a
 /// non-zero [`OsError`].
 #[inline]
@@ -58,6 +63,7 @@ pub(crate) fn last_os_error() -> OsError {
     }
 }
 
+#[cfg(not(miri))]
 /// Runs a C library call that returns 0 or -1 with `errno`, returning
 /// `Result<(), OsError>` while leaving the caller's `errno` unchanged: `free`
 /// reaches these calls and must not modify `errno`.
@@ -71,6 +77,7 @@ pub(crate) fn os_result(call: impl FnOnce() -> c_int) -> Result<(), OsError> {
     }
 }
 
+#[cfg(not(miri))]
 /// Returns the shared POSIX memory configuration using the host's page size.
 pub(crate) fn mem_init_config() -> OsMemConfig {
     // SAFETY: `sysconf` takes scalar query identifiers.
@@ -87,6 +94,7 @@ pub(crate) fn mem_init_config() -> OsMemConfig {
     }
 }
 
+#[cfg(not(miri))]
 /// # Safety
 ///
 /// `addr..addr + size` must be a range the backend mapped.
@@ -98,6 +106,7 @@ pub(crate) unsafe fn free(addr: NonNull<u8>, size: usize) -> Result<(), OsError>
     os_result(|| unsafe { sys::munmap(addr.as_ptr().cast::<c_void>(), size) })
 }
 
+#[cfg(not(miri))]
 /// # Safety
 ///
 /// `addr..addr + size` must be a range the backend mapped.
@@ -106,6 +115,7 @@ pub(crate) unsafe fn madvise(addr: NonNull<u8>, size: usize, advice: c_int) -> R
     os_result(|| unsafe { sys::madvise(addr.as_ptr().cast::<c_void>(), size, advice) })
 }
 
+#[cfg(not(miri))]
 /// # Safety
 ///
 /// `addr..addr + size` must be a range the backend mapped.
@@ -114,6 +124,7 @@ pub(crate) unsafe fn mprotect(addr: NonNull<u8>, size: usize, prot: c_int) -> Re
     os_result(|| unsafe { sys::mprotect(addr.as_ptr().cast::<c_void>(), size, prot) })
 }
 
+#[cfg(not(miri))]
 /// Anonymous `mmap`, trying an optional placement hint first.
 ///
 /// # Safety
@@ -143,6 +154,7 @@ pub(crate) unsafe fn mmap_anonymous(
     try_map(ptr::null_mut()).ok_or_else(last_os_error)
 }
 
+#[cfg(not(miri))]
 /// # Safety
 ///
 /// `start..start + size` must be a range the backend mapped.
@@ -152,6 +164,7 @@ pub(crate) unsafe fn commit(start: NonNull<u8>, size: usize) -> Result<CommitOut
     Ok(CommitOutcome { is_zero: false })
 }
 
+#[cfg(not(miri))]
 #[inline]
 pub(crate) const fn commit_prot(mode: CommitMode) -> c_int {
     match mode {
@@ -160,6 +173,7 @@ pub(crate) const fn commit_prot(mode: CommitMode) -> c_int {
     }
 }
 
+#[cfg(not(miri))]
 /// # Safety
 ///
 /// `start..start + size` must be a range the backend mapped.
@@ -176,6 +190,7 @@ pub(crate) unsafe fn protect(
     unsafe { mprotect(start, size, prot) }
 }
 
+#[cfg(not(miri))]
 /// Completes a Unix `decommit` after the backend's `madvise` call: reports
 /// whether the caller must recommit and, in debug or high-secure builds,
 /// guards successfully decommitted pages with `PROT_NONE`.
@@ -199,6 +214,7 @@ pub(crate) unsafe fn finish_decommit(
     })
 }
 
+#[cfg(not(miri))]
 #[inline]
 pub(crate) unsafe fn madvise_retry_eagain(
     start: NonNull<u8>,
@@ -213,6 +229,7 @@ pub(crate) unsafe fn madvise_retry_eagain(
     }
 }
 
+#[cfg(not(miri))]
 /// `MADV_FREE`, falling back for good to `MADV_DONTNEED` on a kernel without
 /// it.
 ///

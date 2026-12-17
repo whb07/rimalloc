@@ -23,6 +23,8 @@ pub(crate) mod thread_local;
 pub(crate) mod tracking;
 
 #[cfg(test)]
+mod end_to_end_tests;
+#[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
 mod linearity_tests;

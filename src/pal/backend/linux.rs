@@ -8,6 +8,9 @@ mod lock;
 #[cfg(miri)]
 #[path = "../lock/spin.rs"]
 mod lock;
+#[cfg(miri)]
+#[path = "../miri_memory.rs"]
+mod miri_memory;
 #[path = "../posix.rs"]
 mod posix;
 #[path = "../sys/linux.rs"]
@@ -22,16 +25,24 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
-use core::ffi::{CStr, c_char, c_int, c_long, c_void};
-use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-use crate::allocator::config::MIB;
-use crate::internal::stack_str::StackStr;
 #[cfg(not(miri))]
-use crate::pal::contract::ProcessInfo;
+use core::ffi::c_char;
+use core::ffi::{CStr, c_int, c_long, c_void};
+#[cfg(not(miri))]
+use core::ptr::{self, NonNull};
+#[cfg(not(miri))]
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(not(miri))]
+use crate::allocator::config::MIB;
+#[cfg(not(miri))]
+use crate::internal::stack_str::StackStr;
+use crate::pal::contract;
+#[cfg(not(miri))]
 use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+    CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+    ProcessInfo,
 };
 
 pub(crate) use lock::Lock;
@@ -42,12 +53,15 @@ pub(crate) use tls::Tls;
 #[cfg(all(test, not(miri)))]
 pub(crate) use posix::thread_exit_key;
 
+#[cfg(not(miri))]
 const LARGE_PAGE_SIZE: usize = 2 * MIB;
 
+#[cfg(not(miri))]
 static LARGE_PAGE_TRY_OK: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "linux")]
 static NO_GETRANDOM: AtomicBool = AtomicBool::new(false);
 /// Set by the first `thp_enable`: from then on new mappings ask for huge pages.
+#[cfg(not(miri))]
 static THP_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// RAII wrapper around a Linux file descriptor closed on drop.
@@ -87,6 +101,7 @@ impl Drop for OwnedFd {
 
 /// Reads the start of a `/proc` or `/sys` file into `buf` and returns the
 /// byte count, or `None` if it cannot be opened or read.
+#[cfg(not(miri))]
 fn read_file(path: &CStr, buf: &mut [u8]) -> Option<usize> {
     let fd = OwnedFd::open_readonly(path)?;
     usize::try_from(fd.read_once(buf))
@@ -94,6 +109,7 @@ fn read_file(path: &CStr, buf: &mut [u8]) -> Option<usize> {
         .filter(|&nread| nread > 0)
 }
 
+#[cfg(not(miri))]
 fn detect_overcommit() -> bool {
     let mut buf = [0u8; 32];
     match read_file(c"/proc/sys/vm/overcommit_memory", &mut buf) {
@@ -102,6 +118,7 @@ fn detect_overcommit() -> bool {
     }
 }
 
+#[cfg(not(miri))]
 fn detect_thp() -> bool {
     let mut buf = [0u8; 64];
     match read_file(c"/sys/kernel/mm/transparent_hugepage/enabled", &mut buf) {
@@ -112,6 +129,7 @@ fn detect_thp() -> bool {
 
 pub(crate) struct Os;
 
+#[cfg(not(miri))]
 impl contract::Memory for Os {
     const TRANSPARENT_HUGE_PAGES: bool = true;
     const ALLOW_THP_BY_DEFAULT: bool = cfg!(not(target_os = "android"));
@@ -308,6 +326,8 @@ impl contract::Services for Os {
     // Android has one node: its sandbox need not allow the NUMA system calls,
     // and upstream makes none there.
 
+    // Miri has neither `getcpu` nor `/sys`: one NUMA node there.
+    #[cfg(not(miri))]
     fn numa_node() -> usize {
         if cfg!(target_os = "android") {
             return 0;
@@ -327,6 +347,7 @@ impl contract::Services for Os {
         if err == 0 { node as usize } else { 0 }
     }
 
+    #[cfg(not(miri))]
     fn numa_node_count() -> usize {
         if cfg!(target_os = "android") {
             return 1;

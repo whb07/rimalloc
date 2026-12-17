@@ -86,5 +86,11 @@ scripts/check-docs.sh
 - `scripts/check-concurrency-models.sh`: runs Loom concurrency models for
   lock-free remote-free and ownership-claim transitions.
 - `scripts/check-miri.sh` / `scripts/check-miri-all.sh`: runs Miri over
-  platform-independent allocator, bitmap, page-map, and strict-type unit tests.
+  platform-independent allocator, bitmap, page-map, and strict-type unit tests,
+  and over whole-allocator runs (`src/allocator/end_to_end_tests.rs`): pages
+  returning to their arena, OS-backed pages being unmapped, a heap being
+  dropped, a thread exiting, and blocks freed and pages reclaimed across
+  threads. Under Miri the platform layer serves OS memory from plain
+  allocations (`src/pal/miri_memory.rs`), so a use of released memory, or of a
+  reference that outlived what it points to, is reported.
 - `scripts/check-local.sh` runs the full local validation pipeline end to end.

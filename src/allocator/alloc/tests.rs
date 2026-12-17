@@ -99,10 +99,6 @@ fn first_alloc_on_fresh_thread(entry: Entry, zeroed: bool) -> Option<&'static st
 
 #[cfg(unix)]
 #[test]
-#[cfg_attr(
-    miri,
-    ignore = "process init needs OS calls Miri lacks (MAP_NORESERVE mmap, /proc)"
-)]
 fn first_small_allocation_on_a_thread_resolves_the_empty_sentinel() {
     let empty_before = sentinel_state(empty());
     for (name, entry, zeroed) in SMALL_ENTRIES {

@@ -7,6 +7,9 @@ mod lock;
 #[cfg(not(miri))]
 #[path = "../lock/unfair.rs"]
 mod lock;
+#[cfg(miri)]
+#[path = "../miri_memory.rs"]
+mod miri_memory;
 #[path = "../posix.rs"]
 mod posix;
 #[path = "../sys/apple.rs"]
@@ -18,13 +21,17 @@ mod tls;
 #[path = "../tls/std_tls.rs"]
 mod tls;
 
-use core::ffi::{CStr, c_int, c_void};
+#[cfg(not(miri))]
+use core::ffi::c_void;
+use core::ffi::{CStr, c_int};
+#[cfg(not(miri))]
 use core::ptr::NonNull;
 
+use crate::pal::contract;
 #[cfg(not(miri))]
-use crate::pal::contract::ProcessInfo;
 use crate::pal::contract::{
-    self, CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+    CommitOutcome, DecommitOutcome, OsAlloc, OsAllocRequest, OsError, OsMemConfig, PageAccess,
+    ProcessInfo,
 };
 
 pub(crate) use lock::Lock;
@@ -38,6 +45,7 @@ pub(crate) use posix::thread_exit_key;
 /// The `fd` argument of an anonymous `mmap` carries the VM tag on Darwin:
 /// `VM_MAKE_TAG(id)` puts it in bits 24..31. Tags 1..99 are reserved by Apple
 /// and the LLVM sanitizers; an out-of-range option falls back to 254.
+#[cfg(not(miri))]
 pub(crate) const fn mmap_tag_fd(os_tag: i64) -> c_int {
     let tag = if os_tag >= 100 && os_tag <= 255 {
         os_tag as c_int
@@ -49,6 +57,7 @@ pub(crate) const fn mmap_tag_fd(os_tag: i64) -> c_int {
 
 pub(crate) struct Os;
 
+#[cfg(not(miri))]
 impl contract::Memory for Os {
     const FOREIGN_POINTERS: bool = true;
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
@@ -122,6 +131,8 @@ impl contract::Services for Os {
         posix::clock_now_ms()
     }
 
+    // Miri has no `arc4random_buf` on macOS; the core then seeds itself weakly.
+    #[cfg(not(miri))]
     fn random_buf(buf: &mut [u8]) -> bool {
         if !buf.is_empty() {
             // SAFETY: `buf` is writable for `buf.len()` bytes.

@@ -52,6 +52,7 @@ else
     allocator::block::atomic::tests::
     allocator::block::padding::tests::
     allocator::block::tests::
+    allocator::end_to_end_tests::
     allocator::free::validation::tests::
     allocator::init::tls::tests::
     allocator::layout::tests::
@@ -67,6 +68,7 @@ else
     internal::bitmap::tests::
     internal::intrusive::tests::
     internal::stack_str::tests::
+    internal::tests::
     pal::tests::
   )
 fi

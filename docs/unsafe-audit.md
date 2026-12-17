@@ -23,6 +23,17 @@ keeps upstream behavior and generated code reviewable. New Rust-native helpers
 should narrow the unsafe surface by validating once and returning a typed
 value, not by wrapping and immediately reconstructing raw state.
 
+## Kernels and `deny(unsafe_code)`
+
+Unsafe code belongs in a small set of kernel modules, where a fact enters the
+system or a protocol proved in `formal/` is encoded: page metadata, arena and
+OS memory with the page map, initialization and thread-local state, blocks and
+free lists, and the entry points. `KERNELS` in `scripts/unsafe-report.py`
+lists them. Every other module reaches zero unsafe and then carries
+`#![deny(unsafe_code)]`, so the compiler keeps it there; test modules that
+build fixtures may `#[allow(unsafe_code)]`. `scripts/unsafe-report.py` shows
+what remains outside the kernels.
+
 ## Safety documentation
 
 Public unsafe functions require a `# Safety` section describing caller

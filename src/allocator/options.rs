@@ -1,5 +1,7 @@
 //! Allocator option identifiers, storage accessors, and diagnostic reporting.
 
+#![deny(unsafe_code)]
+
 mod diagnostics;
 mod storage;
 mod typed;

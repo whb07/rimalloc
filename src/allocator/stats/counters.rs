@@ -1,5 +1,7 @@
 //! Local and atomic statistics counters, generated from a single field list.
 
+#![deny(unsafe_code)]
+
 use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
 

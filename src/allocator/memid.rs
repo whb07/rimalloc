@@ -1,5 +1,7 @@
 //! Memory-origin identifiers (`MemId`): a single 24-byte native Rust enum.
 
+#![deny(unsafe_code)]
+
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
@@ -375,6 +377,7 @@ impl ArenaMemId {
 }
 
 #[cfg(test)]
+#[allow(unsafe_code)]
 mod tests {
     use super::*;
     use core::mem::MaybeUninit;

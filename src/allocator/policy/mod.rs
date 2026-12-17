@@ -1,5 +1,7 @@
 //! Centralized compatibility policy values and tuning formulas.
 
+#![deny(unsafe_code)]
+
 use core::num::NonZeroU16;
 
 use crate::allocator::config::SMALL_SIZE_MAX;
@@ -195,4 +197,5 @@ impl CompatPolicy {
 }
 
 #[cfg(test)]
+#[allow(unsafe_code)]
 mod tests;

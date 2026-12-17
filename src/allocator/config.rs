@@ -4,6 +4,8 @@
 //! dependencies on runtime subsystems, breaking circular constant imports
 //! between arenas, pages, stats, options, OS memory, and the page map.
 
+#![deny(unsafe_code)]
+
 use core::mem::size_of;
 
 use crate::internal::bitmap::{BCHUNK_BITS, BITMAP_MAX_BIT_COUNT};

@@ -1,5 +1,7 @@
 //! Bounded text statistics rendering.
 
+#![deny(unsafe_code)]
+
 use core::{fmt, str};
 
 use crate::allocator::options::write_diagnostic_message;

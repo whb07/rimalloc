@@ -110,22 +110,11 @@ impl ThreadHeapLocal<'_> {
     /// covers "nothing to do" (the page already has free blocks or is fully
     /// extended); `Err` means the layout was invalid or committing memory failed.
     ///
-    /// # Safety
-    /// `self` and `page_ptr` must be nonnull and live, with `self` the current-thread owner of the
-    /// initialized page. The caller must exclusively own local free-list, capacity, commitment,
-    /// statistics, and, when selected, secure-builder heap random-state mutation while keeping page
-    /// geometry, encoded keys, backing, and the heap/page association stable; protocol atomic
-    /// remote-free publication is permitted. OS configuration and current-subprocess commit accounting
-    /// must be initialized and remain stable and live through extension. Any primitive commit callback
-    /// and opaque argument reached by extension must remain valid for synchronous invocation, must not
-    /// incompatibly reenter this heap's local extension state, and must not unwind. Tracking must permit
-    /// balanced access to newly linked blocks followed by final undefined/no-access restoration over
-    /// the complete reserved [`PageBlockLayout::area`].
+    /// The page's capability gives everything this needs from the page: only
+    /// blocks past its capacity, which were never handed out, are touched. The
+    /// random state and statistics used are `self`'s own.
     #[inline(never)]
-    pub(super) unsafe fn extend_page_free(
-        self,
-        page_ptr: HeldPage<'_>,
-    ) -> Result<(), crate::AllocError> {
+    pub(super) fn extend_page_free(self, page_ptr: HeldPage<'_>) -> Result<(), crate::AllocError> {
         if !SECURE_MODE {
             let free_empty = page_ptr.free().is_empty();
             alloc_debug_assert!(free_empty);
@@ -161,15 +150,11 @@ impl ThreadHeapLocal<'_> {
         };
         if let Some(committed) = page_ptr.slice_committed() {
             let needed_size = (capacity.as_usize() + extend) * bsize;
-            // SAFETY: the page-slice start and stable geometry place `needed_size` within this page's
-            // allocation; this computes the same page-relative extent used by the commit policy.
             let needed_commit = align_up(
                 page_ptr.live().slice_offset_of(needed_size),
                 PAGE_MIN_COMMIT_SIZE,
             );
             if needed_commit > committed.get() {
-                // SAFETY: initialized OS configuration remains stable through this assertion-only page
-                // size read.
                 alloc_debug_assert!(
                     (needed_commit - committed.get()).is_multiple_of(os::page_size())
                 );

@@ -401,9 +401,7 @@ impl HeapToken<'_> {
                 let page = unsafe { page.reclaim_for(self.local()) };
                 if !page.held().has_immediate_free() {
                     if page.held().is_expandable() {
-                        // SAFETY: the live reclaimed page and current-thread heap remain exclusively
-                        // locally mutable; commit callbacks and backing stay valid through extension.
-                        unsafe { self.extend_page_free(page.held()) }.ok()?;
+                        self.extend_page_free(page.held()).ok()?;
                     } else {
                         alloc_debug_assert!(false);
                         return None;
@@ -413,10 +411,8 @@ impl HeapToken<'_> {
             }
             ArenaPageAllocation::Fresh(page) => page.push_front(),
         };
-        // SAFETY: either publication path returned a live Active page owned by this heap. Preserve the
-        // final block-size assertion before the expensive validity assertion, with metadata stable.
-        unsafe {
-            alloc_debug_assert!(page.page().as_live().block_size().get() >= block_size.get());
+        {
+            alloc_debug_assert!(page.held().block_size().get() >= block_size.get());
         }
         Some(page)
     }
@@ -505,7 +501,7 @@ impl HeapToken<'_> {
         // SAFETY: the caller exclusively owns the current-thread page's capacity/free-list mutation;
         // backing and commit callback state remain valid. Failure leaves the same Uninit capability.
         model_event!(@record_init page_ptr);
-        if unsafe { self.extend_page_free(page) }.is_err() {
+        if self.extend_page_free(page).is_err() {
             return Err(page_uninit);
         }
         // Successful extension established the initialized available list; the typed transition
@@ -732,8 +728,7 @@ impl HeapToken<'_> {
         let page = page_candidate.and_then(|candidate| {
             if !candidate.held().has_immediate_free() {
                 alloc_debug_assert!(candidate.held().is_expandable());
-                // SAFETY: the candidate is a page of this heap, held by this thread.
-                if unsafe { self.extend_page_free(candidate.held()) }.is_err() {
+                if self.extend_page_free(candidate.held()).is_err() {
                     #[cfg(feature = "bench-diagnostics")]
                     {
                         failed_extend = true;
@@ -750,9 +745,7 @@ impl HeapToken<'_> {
             bench_diagnostics::page_queue_search(count, false, failed_extend);
             self.collect_retired_pages(false);
             let fresh = unsafe { self.alloc_fresh_page_for_queue(block_size, None) }?;
-            alloc_debug_assert!(
-                block_size.get() == unsafe { fresh.page().as_live().block_size().get() }
-            );
+            alloc_debug_assert!(block_size.get() == fresh.held().block_size().get());
             alloc_debug_assert!(unsafe { queue.ptr() == self.ptr().page_queue_of(fresh.page()) });
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::page_queue_fresh_allocation();
@@ -836,11 +829,7 @@ impl HeapToken<'_> {
                     && avail_page.capacity().get() < avail_page.reserved().get()
                     && ((self.random_next() & 1) == 1)
                 {
-                    // SAFETY: the selected page and owner remain live and exclusively locally mutable;
-                    // extension may synchronously use the caller-proven commit callback and its state.
-                    // Opportunistic: the page already has free blocks, so a failed extension is
-                    // only a missed chance to grow it.
-                    let _ = unsafe { self.extend_page_free(avail_page) };
+                    let _ = self.extend_page_free(avail_page);
                 }
                 avail_page.reset_retire_expire();
                 return Some(available);
@@ -1052,21 +1041,24 @@ impl HeapToken<'_> {
         let Some(available) = (unsafe { self.find_free_page_at_front(queue) }) else {
             return GenericFast::Counted;
         };
-        // SAFETY: `available` is a page of this heap with a free block of at least `padded`
-        // bytes; the page stays live for the large-page fullness test after the pop.
-        unsafe {
-            let page = available.page();
-            alloc_debug_assert!(page.as_live().block_size().get() >= size);
-            alloc_debug_assert!(ptr_is_aligned(page.as_live().slice_start(), PAGE_ALIGN));
-            alloc_debug_assert!(page_map::lookup(page.as_live().start().as_ptr()) == Some(page));
-            let block = local_theap.alloc_from_page(available, padded, Zeroed::No);
-            if page.as_live().block_size().get() > SMALL_MAX_OBJ_SIZE && page.as_held().is_full() {
-                // The page was just allocated from, so it is still an active
-                // page of this heap.
-                ActivePage::new_unchecked(page).move_to_full_cold();
-            }
-            GenericFast::Hit(block)
+        let page = available.page();
+        {
+            let held = available.held();
+            alloc_debug_assert!(held.block_size().get() >= size);
+            alloc_debug_assert!(ptr_is_aligned(held.slice_start(), PAGE_ALIGN));
+            // SAFETY: a live page's block area is registered in the page map.
+            alloc_debug_assert!(unsafe { page_map::lookup(held.start().as_ptr()) } == Some(page));
         }
+        // SAFETY: `available` is a page of this heap with a free block of at least
+        // `padded` bytes.
+        let block = unsafe { local_theap.alloc_from_page(available, padded, Zeroed::No) };
+        // SAFETY: the page was just allocated from, so it is still an active page
+        // of this heap.
+        let active = unsafe { ActivePage::new_unchecked(page) };
+        if active.held().block_size().get() > SMALL_MAX_OBJ_SIZE && active.held().is_full() {
+            active.move_to_full_cold();
+        }
+        GenericFast::Hit(block)
     }
 
     /// The generic path when the fast path did not allocate; `COUNTED` when it already counted the
@@ -1120,21 +1112,23 @@ impl HeapToken<'_> {
         // live page/free-list/backing relation through allocation. The layout supplies the required
         // padded-size fit. Block allocation and zeroing consume `available`, after which the page
         // remains live for the original large-page fullness test and possible queue transition.
-        unsafe {
-            let page = available.page();
-
-            alloc_debug_assert!(page.as_live().block_size().get() >= size);
-            alloc_debug_assert!(ptr_is_aligned(page.as_live().slice_start(), PAGE_ALIGN));
-            alloc_debug_assert!(page_map::lookup(page.as_live().start().as_ptr()) == Some(page));
-
-            let block = local_theap.alloc_from_page(available, layout.padded(), zeroed);
-
-            if page.as_live().block_size().get() > SMALL_MAX_OBJ_SIZE && page.as_held().is_full() {
-                // As in the fast path above.
-                ActivePage::new_unchecked(page).move_to_full_queue();
-            }
-            Some(block)
+        let page = available.page();
+        {
+            let held = available.held();
+            alloc_debug_assert!(held.block_size().get() >= size);
+            alloc_debug_assert!(ptr_is_aligned(held.slice_start(), PAGE_ALIGN));
+            // SAFETY: a live page's block area is registered in the page map.
+            alloc_debug_assert!(unsafe { page_map::lookup(held.start().as_ptr()) } == Some(page));
         }
+        // SAFETY: see the comment above.
+        let block = unsafe { local_theap.alloc_from_page(available, layout.padded(), zeroed) };
+        // SAFETY: as in the fast path: just allocated from, so still an active
+        // page of this heap.
+        let active = unsafe { ActivePage::new_unchecked(page) };
+        if active.held().block_size().get() > SMALL_MAX_OBJ_SIZE && active.held().is_full() {
+            active.move_to_full_queue();
+        }
+        Some(block)
     }
 }
 

@@ -514,6 +514,13 @@ impl ForeignPage {
         let page_ptr = self.page_ref();
         let keys = page_ptr.keys();
         let atomic_tf = unsafe { page_ptr.ptr().thread_free_cell() };
+        // The page may be released the moment the push publishes the block, so
+        // the trace reads what it needs from the page before then.
+        #[cfg(rimalloc_model_trace)]
+        let (page_addr, block_index) = (
+            page_ptr.ptr().as_ptr().addr(),
+            crate::allocator::model_trace::block_index(page_ptr.ptr(), block.as_ptr().cast()),
+        );
         let mut expected = atomic_tf.load_relaxed();
         let (previous, published) = loop {
             unsafe { set_block_next_with_keys(page_ptr.ptr(), block, expected.head(), keys) };
@@ -522,12 +529,7 @@ impl ForeignPage {
                 RemotePushResult::Retry { observed } => expected = observed,
             }
         };
-        model_event!(
-            Push,
-            page_ptr.ptr().as_ptr().addr(),
-            crate::allocator::model_trace::block_index(page_ptr.ptr(), block.as_ptr().cast()),
-            !previous.is_owned()
-        );
+        model_event!(Push, page_addr, block_index, !previous.is_owned());
         if !previous.is_owned() {
             RemoteFreeTransition::ClaimedAbandoned {
                 // SAFETY: the CAS above atomically flipped `xthread_free`'s

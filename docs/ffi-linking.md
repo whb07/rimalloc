@@ -142,11 +142,15 @@ size that is not a multiple of the alignment.
 Allocator locks are quiesced around `fork`: a prepare step waits until no
 thread holds an allocator lock and holds new acquisitions until the fork
 completes, so a forked child can allocate even when other threads were in
-allocator slow paths. On Unix targets process initialization registers this
-step as `pthread_atfork` handlers. Under macOS interposition it runs from the
-zone's `force_lock`, `force_unlock` and `reinit_lock` hooks instead, which
-libmalloc calls after libSystem's other fork-prepare steps, so the allocator is
-not closed while dyld or the Objective-C runtime may still need it.
+allocator slow paths. An arena slice claim holds the same gate until its dirty
+bits are set: `fork` copies memory while the other threads keep running, and
+without the gate a child could see slices another thread had just claimed and
+written to as unused, zeroed memory. On Unix targets process initialization
+registers this step as `pthread_atfork` handlers. Under macOS interposition it
+runs from the zone's `force_lock`, `force_unlock` and `reinit_lock` hooks
+instead, which libmalloc calls after libSystem's other fork-prepare steps, so
+the allocator is not closed while dyld or the Objective-C runtime may still
+need it.
 
 Native C and C++ consumers exercise constructor allocations, size/alignment,
 size classes, zeroing, overflow and errno, zone callbacks and promotion, foreign

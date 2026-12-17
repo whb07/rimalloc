@@ -67,12 +67,7 @@ impl AllocLock {
 
     #[inline]
     pub(crate) fn lock(&self) -> AllocLockGuard<'_> {
-        let _fork_gate = loop {
-            if let Some(guard) = ForkGateGuard::try_enter() {
-                break guard;
-            }
-            crate::pal::thread_yield();
-        };
+        let _fork_gate = ForkGateGuard::enter();
         self.lock.lock();
         AllocLockGuard {
             lock: self,
@@ -293,6 +288,10 @@ impl ReentrantOnce {
 // does not exist there. The gate closes only at zero, so a thread already
 // holding a lock can always take nested ones. The forking thread may still
 // take locks while the gate is closed: fork handlers run on it and allocate.
+//
+// Lock-free transitions whose steps the child must see all of or none of hold
+// an entry too. `fork` copies memory while the other threads keep running, so
+// the child can get one page from before a step and another from after it.
 static FORK_GATE: AtomicUsize = AtomicUsize::new(0);
 static FORK_OWNER: AtomicUsize = AtomicUsize::new(0);
 const FORK_GATE_CLOSED: usize = 1 << (usize::BITS - 1);
@@ -306,6 +305,17 @@ const FORK_GATE_CLOSED: usize = 1 << (usize::BITS - 1);
 pub(crate) struct ForkGateGuard(());
 
 impl ForkGateGuard {
+    /// Enters the gate, waiting out a fork in progress on another thread.
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        loop {
+            if let Some(guard) = Self::try_enter() {
+                return guard;
+            }
+            crate::pal::thread_yield();
+        }
+    }
+
     #[inline]
     pub(crate) fn try_enter() -> Option<Self> {
         let mut state = FORK_GATE.load(Ordering::Acquire);

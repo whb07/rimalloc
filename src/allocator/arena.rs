@@ -31,6 +31,7 @@ use crate::allocator::scalar::{
 };
 use crate::allocator::thread_heap::{HeapToken, ThreadHeapLocal, ThreadScope};
 use crate::allocator::tracking;
+use crate::internal::atomic::ForkGateGuard;
 use crate::internal::bitmap::BCHUNK_SIZE;
 use crate::internal::{DEBUG_MODE, align_up, alloc_debug_assert, mem_is_zero};
 
@@ -340,6 +341,11 @@ impl ArenaRef {
         commit: bool,
         tseq: usize,
     ) -> Option<(NonNull<u8>, ArenaAllocation)> {
+        // A fork must not land between the claim and its dirty bits: the child
+        // could then copy the free and dirty bitmaps from before this claim and
+        // the slices from after its owner wrote to them, and hand the slices out
+        // as never-used, zeroed memory.
+        let _fork_gate = ForkGateGuard::enter();
         // SAFETY: arena allocation excludes concurrent teardown and keeps the
         // arena bitmap live until the claim is published or rolled back.
         let mut claim = unsafe { ClaimedArenaSlices::try_claim(self, slice_count, tseq)? };
@@ -1734,6 +1740,50 @@ mod claim_tests {
             let start = arena_start_index(cycle * 3, cycle / 2 + 2, cycle * 5, index(cycle));
             assert!((start.get() as usize) < cycle);
         }
+    }
+
+    /// `fork` copies memory while the other threads keep running. If it could
+    /// land between a slice claim and the claim's dirty bits, the child could
+    /// get the bitmaps from before the claim and the slices from after their
+    /// owner wrote to them, and hand them out as never-used, zeroed memory. So
+    /// a claim holds the fork gate, and cannot run while a fork is in progress.
+    #[test]
+    fn a_slice_claim_waits_for_a_fork_in_progress() {
+        use core::alloc::Layout;
+        use core::time::Duration;
+        use std::sync::mpsc;
+
+        use crate::Rimalloc;
+        use crate::internal::atomic::{fork_prepare, fork_reopen};
+
+        let (ready, is_ready) = mpsc::channel();
+        let (go, may_go) = mpsc::channel::<()>();
+        let (done, is_done) = mpsc::channel();
+        let claimer = std::thread::spawn(move || {
+            // The thread's heap exists before the gate closes.
+            let small = Layout::from_size_align(64, 8).unwrap();
+            let first = Rimalloc.allocate(small).unwrap();
+            ready.send(()).unwrap();
+            may_go.recv().unwrap();
+            // A size class this thread has no page for, so it claims slices.
+            let other = Layout::from_size_align(3000, 8).unwrap();
+            let second = Rimalloc.allocate(other).unwrap();
+            done.send(()).unwrap();
+            // SAFETY: both blocks are live and freed once with their layouts.
+            unsafe {
+                Rimalloc.deallocate(first.cast(), small);
+                Rimalloc.deallocate(second.cast(), other);
+            }
+        });
+        is_ready.recv().unwrap();
+
+        fork_prepare();
+        go.send(()).unwrap();
+        let waited = is_done.recv_timeout(Duration::from_millis(100)).is_err();
+        fork_reopen();
+
+        claimer.join().unwrap();
+        assert!(waited, "a slice claim ran while a fork was in progress");
     }
 
     fn with_claim_fixture(test: impl FnOnce(ArenaRef, *mut BinnedBitmap)) {

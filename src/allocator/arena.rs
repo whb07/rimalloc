@@ -256,6 +256,7 @@ impl PendingFreshPage {
             // SAFETY: the transaction installed and still owns this exact bit.
             unsafe { ArenaPages::pages_bitmap(arena_pages) }.clear_bit(index);
         }
+        model_event!(@release self.memid, self.partial_commit);
         if self.partial_commit > 0
             && let Some(arena_memid) = self.memid.as_arena()
         {
@@ -348,6 +349,13 @@ impl ArenaPtr {
         let slice_count = slice_count.get() as usize;
         let range = claim.range();
         let slice_index = range.start_usize();
+        model_event!(
+            CClaim,
+            self.as_ptr().addr(),
+            slice_index,
+            slice_count,
+            commit
+        );
 
         let p = unsafe { self.slice_start(slice_index) }.as_non_null();
         // Where the OS overcommits, an eagerly committed arena's memory is not counted as committed
@@ -400,6 +408,7 @@ impl ArenaPtr {
                 self.commit_range(sub_range, CommittedBytes::new(size_of_slices(run_len)))
             }?;
             let _ = slices_committed.set_range(run_start, run_len);
+            model_event!(CRun, self.as_ptr().addr(), run_start, run_len, 0, is_zero.0);
             Some(is_zero)
         };
         let charge_first_use = || {
@@ -499,7 +508,9 @@ impl ArenaPtr {
                 |run_start, run_len| {
                     let run_p = unsafe { self.slice_start(run_start).as_ptr() };
                     let run_size = size_of_slices(run_len);
-                    if unsafe { os::decommit_effective(run_p, run_size) } {
+                    let effective = unsafe { os::decommit_effective(run_p, run_size) };
+                    model_event!(CRun, self.as_ptr().addr(), run_start, run_len, 1, effective);
+                    if effective {
                         slices_committed.clear_range(run_start, run_len);
                     } else {
                         all_decommitted = false;
@@ -523,6 +534,13 @@ impl ArenaPtr {
             alloc_debug_assert!(claim.memid().initially_committed());
         }
         alloc_debug_assert!(slices_dirty.all_set(slice_index, slice_count));
+        model_event!(
+            CSetup,
+            self.as_ptr().addr(),
+            slice_index,
+            claim.memid().initially_committed(),
+            claim.memid().initially_zero()
+        );
 
         Some((p, claim.publish()))
     }
@@ -1158,6 +1176,12 @@ impl ThreadHeapLocal<'_> {
                 return None;
             };
             unsafe { a.arena().commit_range(a.range(), commit_size) }?;
+            model_event!(
+                CExtend,
+                a.arena().as_ptr().addr(),
+                a.range().start_usize(),
+                commit_size.get() / ARENA_SLICE_SIZE
+            );
             pending.set_partial_commit(commit_size.get());
         }
         if !memid.initially_zero() && !memid.is_arena() {
@@ -1575,12 +1599,19 @@ impl<S> AllFreePage<S> {
             // SAFETY: the validated membership identifies this live heap table and
             // published start bit; this is its single terminal clear.
             unsafe { ArenaPages::pages_bitmap(arena_pages) }.clear_bit(slice_index);
+            model_event!(@release_page page_ptr);
             // SAFETY: the page metadata remains live after unregister and before
             // backing release; preserve the committed-size read after page-bit clear.
             if let Some(committed) = unsafe { page_ptr.slice_committed() } {
                 // SAFETY: the decoded arena range bounds `committed`; publish
                 // committed coverage and reconcile tail stats after clearing the page bit.
-                unsafe { arena.reconcile_partial_commit(range, committed.get()) };
+                // Negative control for the trace replay: forget the on-demand commits.
+                #[cfg(not(rimalloc_model_trace_mutant = "skip-reconcile"))]
+                unsafe {
+                    arena.reconcile_partial_commit(range, committed.get())
+                };
+                #[cfg(rimalloc_model_trace_mutant = "skip-reconcile")]
+                let _ = committed;
             } else {
                 // SAFETY: the stable membership range covers initialized committed
                 // bitmap storage for this assertion-only zero-commit check.

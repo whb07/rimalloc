@@ -15,3 +15,5 @@ import Rimalloc.Proofs.Slices
 import Rimalloc.Proofs.Reuse
 import Rimalloc.Proofs.ThreadId
 import Rimalloc.Proofs.HeapThreadId
+import Rimalloc.Model.Commit
+import Rimalloc.Proofs.Commit

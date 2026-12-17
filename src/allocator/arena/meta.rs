@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use crate::allocator::arena::{ARENA_SLICE_ALIGN, ARENA_SLICE_SIZE, META_PAGE_SIZE, free_slices};
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::{BlockIndex, MemId};
+use crate::allocator::model_trace::model_event;
 use crate::allocator::options;
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::ptr::{ptr_align_down, ptr_is_aligned};
@@ -251,6 +252,7 @@ pub(crate) unsafe fn free(p: *mut u8, size: usize, memid: MemId) {
             );
             blocks_free.set_range(block_idx, block_count);
         } else {
+            model_event!(@release memid, 0);
             free_slices(p, size, memid);
         }
     }

@@ -289,6 +289,29 @@ can always take a step and finish with zero live pages remaining.
     claimed range). I checked `arena.c:253`, `292-293`, `1092`, `2036-2048` and
     arena initialisation at `1573`. The lazy page commit (`page.c:669`) does
     not touch the bitmap.
+- `Model/Commit.lean` (L3b, commit and purge), step by step:
+
+  | Act | rimalloc |
+  |---|---|
+  | `claim` | `ArenaPtr::try_alloc_at` → `ClaimedArenaSlices::try_claim` (`src/allocator/arena.rs`); the claim-time popcounts that pick the branch |
+  | `setupNext` | the rest of `try_alloc_at`, per slice: `charge_first_use`, `mark_dirty`, `commit_run` / `commit_uncommitted_runs` (`os::commit`), or the no-commit path's `os::decommit_effective` over committed runs |
+  | `commitRest` | `try_alloc_at`'s no-commit path committing the rest when a decommit left memory committed |
+  | `toPage` | `ThreadHeapLocal::alloc_fresh_page` taking `initially_committed` / `initially_zero` (`slice_committed`, `free_is_zero`) |
+  | `extend` | `alloc_fresh_page`'s on-demand `commit_range`, and `extend_page_free`'s `os::commit` of the gap (`src/allocator/page/extend.rs`) |
+  | `release`, `reconcileNext` | `AllFreePage::release_to_arena` → `ArenaPtr::reconcile_partial_commit` |
+  | `scheduleNext`, `free` | `free_slices` → `ArenaPtr::schedule_purge` (skip, immediate `purge_range`, or `slices_purge`) → `slices_free.set_range` (`src/allocator/arena/purge.rs`) |
+  | `drain`, `purgeClaim`, `purgeNext`, `purgeFree` | `ArenaPtr::try_purge` → `drain_aligned_ranges` → `try_purge_range` / `try_clear_in_chunk` → `purge_range` (`os::purge`) → `set_range` |
+  | `State.init` | `SubprocPtr::reserve_os_arena` (overcommit pre-adjust and restore, `src/allocator/arena/os_memory.rs`) and `init_arena` (`src/allocator/arena/metadata.rs`) |
+
+  Each row's rimalloc site records its step in trace builds (`cclaim`,
+  `crun`, `csetup`, `cextend`, `crelease`, `csched`, `cfree`, `cpclaim`,
+  `cpfree`, and `carena` for `State.init`), replayed by
+  `Rimalloc/CommitTrace.lean`.
+
+  The explorer re-creates three bugs rimalloc had here and requires each to
+  be caught: clearing committed bits without decommitting (d952a0d6), not
+  reconciling a page's on-demand commits when it is given back (97b9bb3b),
+  and accounting off from arena creation (6ea87c89).
 - `Proofs/Slices.lean`: the page model's `init` and `release` are exactly
   atomic claims and frees of slice runs, and `arena_refines` shows the
   bit-by-bit claim of `Model/Arena.lean` implements those.

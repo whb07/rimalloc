@@ -41,14 +41,29 @@ count Rust reports (`used`, `capacity`, blocks collected, whether a push or a
 claim took the page) differs from the model's. A run that passes is a run of
 the model, so `reachable_inv` and `reachable_raceFree` hold for it.
 
-`scripts/check-model-trace.sh` replays a debug and a release run (about
-12,000 events each) and builds two deliberately broken allocators
+The same runs record what the arena code does to commit state (claims,
+commit and decommit runs, setup results, on-demand commits, release,
+reconcile, purge scheduling, purges), and `Rimalloc/CommitTrace.lean` replays
+those through the commit model (`Model/Commit.lean`), one instance per arena.
+It rejects a step the model refuses, a commit, decommit or purge Rust makes
+where the model does not (or skips one the model makes), an
+`initially_committed` that differs from the model's, an `initially_zero` the
+model cannot prove, and a reconcile count that differs from the page's
+on-demand commits. A run that passes is a run of the commit model, so its
+theorems (`stat_balanced` aside, whose counter Rust does not report) hold.
+
+`scripts/check-model-trace.sh` replays debug runs under four arena
+configurations (committed up front, reserved uncommitted, pages that commit
+on demand, immediate purges) and a release run, about 12,000 events each,
+and builds three deliberately broken allocators
 (`rimalloc_model_trace_mutant`), whose traces must be rejected:
-`abandoned-local-free` frees into an abandoned page without taking it, and
-`lost-free-count` loses one free's count.
+`abandoned-local-free` frees into an abandoned page without taking it,
+`lost-free-count` loses one free's count, and `skip-reconcile` gives back a
+page without reconciling its on-demand commits.
 
 This is evidence, not proof: it covers the runs the test makes. It does not
-cover heap destroy, guard pages, or page geometry and pointer arithmetic, and
+cover heap destroy, guard pages, a claim dropped after a failed commit,
+`stats.committed` itself, or page geometry and pointer arithmetic, and
 `Rimalloc/Trace.lean` lists what the replayer adds to make Rust's steps line
 up with the model's (pairing blocks at allocation, owner-local steps the model
 allows at any time, the program's hand-off of a block between threads).
@@ -64,6 +79,7 @@ allows at any time, the program's hand-off of a block between threads).
 | L2 → L0 | `Proofs/Linearize.lean` | `linearizes`: every step is one contract step or invisible to the contract (the contract sees, for each allocated block, the memory from the pointer handed out, possibly into the block, to the block's end); `absL_wf`: live allocations never overlap, which follows from slice ownership; `pageMap_sound`: the slice owners name the right page for every byte of a live block; `free_resolves`: for every pointer the program holds, including over-aligned interior ones, the page map names its page and `PagePtr::block_start_for` (taken when the load shows the interior flag) finds the start of its block |
 | Thread-id word | `Proofs/ThreadId.lean`, `Proofs/HeapThreadId.lean` | `free_local_owner`: a thread whose relaxed load of `xthread_id` returns its own id holds the page, in its theap, so `free`'s local path is safe; `holder_reads_exact` / `holder_mapped_iff`: the holder's relaxed load gives the page's current owner and (for non-claimed pages) abandoned-mapped state; with heaps, `hfree_local_owner` holds for every live page outside a currently-destroying heap (no post-destroy barrier needed) |
 | L3 arena | `Model/Arena.lean`, `Proofs/Arena.lean`, `Proofs/Slices.lean` | `owns_disjoint`, `owner_stable`: slice claims are exclusive even though they clear and roll back one bit at a time; `committed_only_owner`: committing within a claimed range only ever touches slices owned by that agent (derived from `Inv`, not a ghost guard); `arena_refines`, `init_claims`, `release_frees`: the bit-by-bit claim implements the atomic slice claims the page model uses |
+| L3b commit and purge | `Model/Commit.lean`, `Proofs/Commit.lean` | For every arena configuration (overcommit, pinned, zeroed, committed at reserve, purges that decommit or reset) and any number of slices and agents: `committed_sound`: a slice marked committed is committed by the OS; `free_marked`: a free slice is committed by the OS exactly when marked, so no commit leaks and no decommit is lost; `use_accessible`: a page only writes memory the OS has committed, including pages that commit on demand; `toPage_zero`: a range setup reports zero (`initially_zero`) is all zero bytes, if the OS reports zeroed commits truthfully; `changes_only_own`: only a slice's holder changes whether it is committed, so a purge decommits only slices it claimed; `stat_balanced`: `stats.committed` equals the committed slices (with overcommit, those in use); `commit_refines_slices`: its slice ownership changes by the atomic claims `Proofs/Slices.lean` shows the arena implements |
 | Heaps (`rimalloc` v2) | `Model/Heap.lean`, `Proofs/Heap.lean`, `Proofs/HeapThreadId.lean` | `hreachable_inv`, `hreachable_raceFree`: `heap::destroy` keeps every invariant and never races for both arena and OS-backed pages (including `freeLocal` decided by `xthread_id` alone), under the destroy precondition stated as guards; `destroy_progress`: the walk can always take a step or finish (with zero live arena or OS pages left); `destroy_claim_unowned`: its claim of an abandoned page never fails; `hlinearizes`: `delDestroy` frees each page's live blocks in one step |
 
 The invariants also give:
@@ -99,10 +115,17 @@ The invariants also give:
 - `requiredOrders` relaxes six bitmap ordering halves (`mapSet`, `findClear`,
   `rearm`, `unmapClear`, `pageFree`, `pageAlloc`) relative to `AcqRel`, but the
   model treats each bit independently and omits shared 64-bit `bfield` words,
-  the bitmap `chunkmap` Dekker synchronisation (`src/internal/bitmap/chunkmap.rs`),
-  and purge / `slices_committed` / `slices_dirty` interactions. Do not treat
-  those six bitmap relaxations as proved safe for rimalloc without modelling
-  the real bitmap and chunkmap protocol.
+  and the bitmap `chunkmap` Dekker synchronisation (`src/internal/bitmap/chunkmap.rs`).
+  Do not treat those six bitmap relaxations as proved safe for rimalloc
+  without modelling the real bitmap and chunkmap protocol. (Purge,
+  `slices_committed` and `slices_dirty` are modelled in `Model/Commit.lean`,
+  which keeps rimalloc's `AcqRel` claims.)
+- `stat_balanced` covers the configurations where the code means
+  `stats.committed` to balance. In an overcommitting arena whose memory was
+  not zeroed (memory the embedder provides, for example), `try_alloc_at`
+  charges every committed slice of a range again each time the range is
+  claimed, as mimalloc does, so the count drifts upward. The explorer checks
+  every other invariant in those configurations.
 - The start of a heap destroy gives the destroying thread every location of the
   heap's live pages. Real code needs the program's synchronisation for the
   theap owners' plain writes and prior block writes; it orders the rest itself
@@ -197,7 +220,8 @@ not depend on it.
 - **Atomic slice claims.** The page model claims and frees a page's slices in
   one step. `Proofs/Slices.lean` shows mimalloc's bit-by-bit claim with rollback
   implements exactly that. Purging only claims and frees slices, which adds
-  synchronisation, so it is not modelled in the page model.
+  synchronisation, so it is not modelled in the page model; `Model/Commit.lean`
+  models it with what it does to commit state.
 - **Page ids are never reused.** A new page on reused slices gets a new id.
   Its locations are new names, and `reachable_reuse` ties them to the earlier
   pages' locations.
@@ -207,7 +231,15 @@ not depend on it.
 - **Heaps.** Heaps are never reused, and heap 0 (the main heap) is never
   deleted. Freeing the heap's theaps, and the hand-over from the threads
   that used the heap, are one atomic step at the start of the walk.
-- **Not modelled:** statistics, options, secure mode, guard pages, encoded
+- **Commit model.** `Model/Commit.lean` claims ranges atomically
+  (`commit_refines_slices` ties that to `Proofs/Slices.lean`) and does the
+  code's per-slice work as one step per slice, in the code's order. A slice is
+  the unit: `PAGE_MIN_COMMIT_SIZE` is one slice, so pages commit whole slices.
+  The OS is ghost state (committed or not, zero or not); a decommit may report
+  the memory still committed, as POSIX release builds do. Purge deadlines
+  (when, not what) are not modelled, and losing a purge request or a deadline
+  is liveness, not safety.
+- **Not modelled:** statistics other than `stats.committed`, options, secure mode, guard pages, encoded
   free lists, heap visiting outside delete, sub-processes, the OS layer
   (OS-backed pages claim address ranges like arena pages), fork, thread-local
   storage and thread teardown. Huge allocations are a page with one block.

@@ -18,6 +18,18 @@ macro_rules! model_event {
         #[cfg(rimalloc_model_trace)]
         $crate::allocator::model_trace::record_init($page);
     };
+    (@extend $page:expr, $bytes:expr) => {
+        #[cfg(rimalloc_model_trace)]
+        $crate::allocator::model_trace::record_extend($page, $bytes);
+    };
+    (@release_page $page:expr) => {
+        #[cfg(rimalloc_model_trace)]
+        $crate::allocator::model_trace::record_release_page($page);
+    };
+    (@release $memid:expr, $committed:expr) => {
+        #[cfg(rimalloc_model_trace)]
+        $crate::allocator::model_trace::record_release($memid, $committed);
+    };
     ($op:ident $(, $arg:expr)* $(,)?) => {
         #[cfg(rimalloc_model_trace)]
         $crate::allocator::model_trace::record(
@@ -62,10 +74,20 @@ pub(crate) mod recorder {
         Find,
         Claim,
         Rearm,
+        CArena,
+        CClaim,
+        CRun,
+        CSetup,
+        CExtend,
+        CRelease,
+        CSched,
+        CFree,
+        CPClaim,
+        CPFree,
     }
 
     impl Op {
-        const ALL: [Self; 20] = [
+        const ALL: [Self; 30] = [
             Self::Init,
             Self::Release,
             Self::Alloc,
@@ -86,6 +108,16 @@ pub(crate) mod recorder {
             Self::Find,
             Self::Claim,
             Self::Rearm,
+            Self::CArena,
+            Self::CClaim,
+            Self::CRun,
+            Self::CSetup,
+            Self::CExtend,
+            Self::CRelease,
+            Self::CSched,
+            Self::CFree,
+            Self::CPClaim,
+            Self::CPFree,
         ];
 
         const fn name(self) -> &'static str {
@@ -110,12 +142,22 @@ pub(crate) mod recorder {
                 Self::Find => "find",
                 Self::Claim => "claim",
                 Self::Rearm => "rearm",
+                Self::CArena => "carena",
+                Self::CClaim => "cclaim",
+                Self::CRun => "crun",
+                Self::CSetup => "csetup",
+                Self::CExtend => "cextend",
+                Self::CRelease => "crelease",
+                Self::CSched => "csched",
+                Self::CFree => "cfree",
+                Self::CPClaim => "cpclaim",
+                Self::CPFree => "cpfree",
             }
         }
     }
 
     const CAPACITY: usize = 1 << 17;
-    const MAX_ARGS: usize = 7;
+    const MAX_ARGS: usize = 8;
     /// Word 0: the operation (0 while the slot is unwritten); word 1: the
     /// thread; then the arguments.
     const WORDS: usize = 2 + MAX_ARGS;
@@ -192,6 +234,46 @@ pub(crate) mod recorder {
     pub(crate) fn capacity(page: PagePtr) -> usize {
         // SAFETY: trace builds call this only on live pages they are operating on.
         usize::from(unsafe { page.capacity().get() })
+    }
+
+    /// Record `cextend`: a page that commits on demand committed `bytes` more
+    /// (whole slices: `PAGE_MIN_COMMIT_SIZE` is a slice).
+    pub(crate) fn record_extend(page: PagePtr, bytes: usize) {
+        use crate::allocator::config::ARENA_SLICE_SIZE;
+        // SAFETY: trace builds call this only on the live page being extended.
+        if let Some(arena) = unsafe { page.memid() }.as_arena() {
+            record(
+                Op::CExtend,
+                &[
+                    arena.arena().as_ptr().addr(),
+                    arena.range().start_usize(),
+                    bytes / ARENA_SLICE_SIZE,
+                ],
+            );
+        }
+    }
+
+    /// Record `crelease` for an arena range given back with `committed`
+    /// bytes committed on demand (0 when it was committed at setup).
+    pub(crate) fn record_release(memid: crate::allocator::memid::MemId, committed: usize) {
+        use crate::allocator::config::ARENA_SLICE_SIZE;
+        if let Some(arena) = memid.as_arena() {
+            record(
+                Op::CRelease,
+                &[
+                    arena.arena().as_ptr().addr(),
+                    arena.range().start_usize(),
+                    committed / ARENA_SLICE_SIZE,
+                ],
+            );
+        }
+    }
+
+    /// Record `crelease` for a page given back to its arena.
+    pub(crate) fn record_release_page(page: PagePtr) {
+        // SAFETY: trace builds call this only on the live page being released.
+        let (memid, committed) = unsafe { (page.memid(), page.slice_committed()) };
+        record_release(memid, committed.map_or(0, core::num::NonZeroUsize::get));
     }
 
     /// Record `init` for a page whose geometry and owner are initialized: its
@@ -296,6 +378,10 @@ pub(crate) mod recorder {
 
     const fn arity(op: Op) -> usize {
         match op {
+            Op::CArena => 8,
+            Op::CClaim | Op::CSetup | Op::CSched => 4,
+            Op::CRun => 5,
+            Op::CExtend | Op::CRelease | Op::CFree | Op::CPClaim | Op::CPFree => 3,
             Op::Init => 7,
             Op::Alloc | Op::Adjust | Op::Free | Op::Collect | Op::Extend | Op::Push => 3,
             Op::Interior | Op::Partly | Op::Claim => 2,

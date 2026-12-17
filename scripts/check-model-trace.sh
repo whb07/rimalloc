@@ -6,7 +6,8 @@
 # trace through the model with `lake exe replay` (formal/Rimalloc/Trace.lean):
 #
 # * the replayer's self-test, and its normalization check on a short trace;
-# * debug and release runs, which must replay;
+# * debug runs under several arena configurations and a release run, which
+#   must replay through the page protocol model and the commit model;
 # * deliberately broken builds (`rimalloc_model_trace_mutant`), whose traces
 #   must be rejected. Each runs in the profile where its bug is reached and
 #   not first stopped by rimalloc's own debug assertions.
@@ -22,46 +23,55 @@ fi
 target_root="${CARGO_TARGET_DIR:-target}/model-trace"
 mkdir -p "$target_root"
 target_root="$(cd "$target_root" && pwd)"
-# mutant:profile. `abandoned-local-free` changes the slow free path, which
-# release builds bypass; debug assertions catch `lost-free-count` first.
-mutants=(abandoned-local-free:debug lost-free-count:release)
+# Arena configurations each debug run is replayed under: committed up front
+# (the default here), reserved uncommitted, pages that commit on demand, and
+# immediate purges.
+configs=("" MIMALLOC_ARENA_EAGER_COMMIT=0 MIMALLOC_PAGE_COMMIT_ON_DEMAND=1 MIMALLOC_PURGE_DELAY=0)
+# mutant:profile:environment. `abandoned-local-free` changes the slow free
+# path, which release builds bypass; debug assertions catch `lost-free-count`
+# first; `skip-reconcile` needs pages that commit on demand.
+mutants=(abandoned-local-free:debug: lost-free-count:release: skip-reconcile:debug:MIMALLOC_PAGE_COMMIT_ON_DEMAND=1)
 
 (cd formal && run lake build replay && run lake exe replay --self-test)
 
-# Record one trace. Each configuration gets its own target directory so the
-# RUSTFLAGS of one never reuses another's build.
+# Record one trace. Each build gets its own target directory so the RUSTFLAGS
+# of one never reuses another's build. `$3` is an environment for the run.
 record() {
-  local name="$1" rustflags="$2"
-  shift 2
-  RUSTFLAGS="$rustflags" CARGO_TARGET_DIR="$target_root/$name" \
-    RIMALLOC_MODEL_TRACE_OUT="$target_root/$name.trace" \
-    run cargo test --quiet --features std --test model_trace "$@"
+  local name="$1" rustflags="$2" envs="$3" build="${4:-$1}"
+  shift 4
+  (
+    for kv in $envs; do export "${kv?}"; done
+    [[ -n "$envs" ]] && printf '+ (with %s)\n' "$envs"
+    RUSTFLAGS="$rustflags" CARGO_TARGET_DIR="$target_root/$build" \
+      RIMALLOC_MODEL_TRACE_OUT="$target_root/$name.trace" \
+      run cargo test --quiet --features std --test model_trace "$@"
+  )
 }
 
 replay() {
   (cd formal && run lake exe replay "$@")
 }
 
-for profile in debug release; do
-  args=()
-  [[ "$profile" == release ]] && args=(--release)
-  record "$profile" '--cfg rimalloc_model_trace' ${args[@]+"${args[@]}"}
-  replay "$target_root/$profile.trace"
+for config in "${configs[@]}"; do
+  name="debug${config:+-${config//=/-}}"
+  record "$name" '--cfg rimalloc_model_trace' "$config" debug
+  replay "$target_root/$name.trace"
 done
+record release '--cfg rimalloc_model_trace' "" release --release
+replay "$target_root/release.trace"
 
 # The replayer's tabulated state must take the same steps as the model's own.
 head -n 501 "$target_root/debug.trace" >"$target_root/prefix.trace"
 replay --check-normalize "$target_root/prefix.trace"
 
 for entry in "${mutants[@]}"; do
-  mutant="${entry%%:*}"
-  profile="${entry##*:}"
+  IFS=: read -r mutant profile envs <<<"$entry"
   args=()
   [[ "$profile" == release ]] && args=(--release)
   rm -f "$target_root/$mutant.trace"
   # A broken build may also fail the test; what matters is its trace.
   record "$mutant" "--cfg rimalloc_model_trace --cfg rimalloc_model_trace_mutant=\"$mutant\"" \
-    ${args[@]+"${args[@]}"} || true
+    "$envs" "$mutant" ${args[@]+"${args[@]}"} || true
   if [[ ! -s "$target_root/$mutant.trace" ]]; then
     printf 'error: mutant %s wrote no trace\n' "$mutant" >&2
     exit 1

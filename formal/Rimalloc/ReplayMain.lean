@@ -1,4 +1,5 @@
 import Rimalloc.Trace
+import Rimalloc.CommitTrace
 
 /-!
 # `lake exe replay`
@@ -54,7 +55,41 @@ def bad : List (String × List String) := [
 
 def run (lines : Array String) (checkNormalize : Bool) : Except String Nat := do
   let evs ← parse lines
-  replay evs checkNormalize
+  let n ← replay evs checkNormalize
+  let m ← (Rimalloc.CommitTrace.replay evs).mapError (s!"commit model: " ++ ·)
+  return n + m
+
+/-- Commit-model traces: one the model must accept, and broken ones. -/
+def goodCommit : List String := [
+  "1 0 carena 0x9000 6 1 1 0 1 1 1",
+  "2 0 cclaim 0x9000 1 2 1",
+  "3 0 csetup 0x9000 1 1 1",
+  "4 0 crelease 0x9000 1 0",
+  "5 0 csched 0x9000 1 2 2",
+  "6 0 cfree 0x9000 1 2",
+  "7 1 cpclaim 0x9000 1 2",
+  "8 1 crun 0x9000 1 2 2 1",
+  "9 1 cpfree 0x9000 1 2",
+  "10 0 cclaim 0x9000 1 3 0",
+  "11 0 crun 0x9000 3 1 1 1",
+  "12 0 csetup 0x9000 1 0 0",
+  "13 0 cextend 0x9000 1 2",
+  "14 0 crelease 0x9000 1 2",
+  "15 0 csched 0x9000 1 3 0",
+  "16 0 cfree 0x9000 1 3"]
+
+def badCommit : List (String × List String) := [
+  ("Rust reports zeroed memory that was dirtied", [
+    "1 0 carena 0x9000 6 1 1 0 1 1 1", "2 0 cclaim 0x9000 1 1 1", "3 0 csetup 0x9000 1 1 1",
+    "4 0 crelease 0x9000 1 0", "5 0 csched 0x9000 1 1 0", "6 0 cfree 0x9000 1 1",
+    "7 0 cclaim 0x9000 1 1 1", "8 0 csetup 0x9000 1 1 1"]),
+  ("a page that commits on demand releases without reconciling its commits", [
+    "1 0 carena 0x9000 6 1 1 0 1 0 1", "2 0 cclaim 0x9000 1 2 0", "3 0 csetup 0x9000 1 0 0",
+    "4 0 cextend 0x9000 1 1", "5 0 crelease 0x9000 1 0"]),
+  ("a purge claims a range a page holds", [
+    "1 0 carena 0x9000 6 1 1 0 1 1 1", "2 0 cclaim 0x9000 1 2 1", "3 0 csetup 0x9000 1 1 1",
+    "4 0 crelease 0x9000 1 0", "5 0 csched 0x9000 1 2 2", "6 0 cfree 0x9000 1 2",
+    "7 0 cclaim 0x9000 1 2 1", "8 0 csetup 0x9000 1 1 0", "9 1 cpclaim 0x9000 1 2"])]
 
 def selfTest : IO UInt32 := do
   let mut failed := false
@@ -63,7 +98,12 @@ def selfTest : IO UInt32 := do
   | .error msg =>
     failed := true
     IO.println s!"  [FAIL] the good trace is rejected:\n{msg}"
-  for (why, lines) in bad do
+  match run goodCommit.toArray false with
+  | .ok n => IO.println s!"  [ok] the good commit trace replays ({n} model steps)"
+  | .error msg =>
+    failed := true
+    IO.println s!"  [FAIL] the good commit trace is rejected:\n{msg}"
+  for (why, lines) in bad ++ badCommit do
     match run lines.toArray true with
     | .ok _ =>
       failed := true

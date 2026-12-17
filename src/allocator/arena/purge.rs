@@ -11,6 +11,7 @@ use super::{
 use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::is_preloading;
 use crate::allocator::memid::MemId;
+use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{arena_purge_delay, error_message};
 use crate::allocator::os;
 use crate::allocator::scalar::{DiagnosticError, PurgeDelay, PurgeExpire};
@@ -31,15 +32,20 @@ impl ArenaPtr {
         // immutable allocation policy may be read before any purge bitmap mutation.
         let is_pinned = unsafe { self.memid().is_pinned() };
         if is_pinned || is_preloading() || !crate::pal::can_decommit() {
+            model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 0);
             return;
         }
         let delay_ms = match arena_purge_delay() {
-            PurgeDelay::Disabled => return,
+            PurgeDelay::Disabled => {
+                model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 0);
+                return;
+            }
             PurgeDelay::Immediate => {
                 // SAFETY: the live non-pinned arena and allocated in-bounds range satisfy immediate
                 // purge; teardown and reuse remain excluded by the scheduling contract. The
                 // committed bitmap records what was decommitted.
                 let _ = unsafe { self.purge_range(range) };
+                model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 1);
                 return;
             }
             PurgeDelay::DelayedMs(ms) => ms,
@@ -64,6 +70,7 @@ impl ArenaPtr {
         // SAFETY: the initialized purge bitmap covers `range`; this atomic set publishes exactly the
         // scheduled slices while teardown is excluded.
         let _ = unsafe { self.slices_purge() }.set_range(slice_index, slice_count);
+        model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 2);
     }
 }
 
@@ -122,6 +129,8 @@ pub(crate) unsafe fn free_slices(p: *mut u8, size: usize, memid: MemId) {
             // its free bits remain clear until publication below and teardown cannot race.
             // `schedule_purge` returns early for pinned arenas.
             unsafe { arena_ptr.schedule_purge(range) };
+            // Recorded before the slices are free, so no claim is stamped first.
+            model_event!(CFree, arena_ptr.as_ptr().addr(), slice_index, slice_count);
 
             // SAFETY: the initialized free bitmap covers the validated range, and the caller owns
             // this atomic free publication.
@@ -178,6 +187,14 @@ impl ArenaPtr {
             let run_p = unsafe { self.slice_start(run_start).as_ptr() };
             // SAFETY: `run_p..run_p + run_size` is a contiguous committed sub-run of `range`.
             let effect = unsafe { os::purge(run_p, run_size) };
+            model_event!(
+                CRun,
+                self.as_ptr().addr(),
+                run_start,
+                run_len,
+                2,
+                effect == os::PurgeEffect::Decommitted
+            );
             if effect == os::PurgeEffect::Decommitted {
                 slices_committed.clear_range(run_start, run_len);
             }
@@ -217,6 +234,7 @@ impl ArenaPtr {
         // otherwise-free run exclusively for the purge attempt.
         let slices_free = unsafe { self.slices_free() };
         if slices_free.try_clear_in_chunk(slice_index, slice_count) {
+            model_event!(CPClaim, self.as_ptr().addr(), slice_index, slice_count);
             // SAFETY: the successful clear makes the range exclusively claimed, and the contract keeps
             // its arena backing, bitmaps, and callback state valid through purge.
             let effect = unsafe { self.purge_range(range) };
@@ -226,6 +244,7 @@ impl ArenaPtr {
                     // this reads the required post-decommit state before restoring its free bits.
                     || unsafe { self.slices_committed().all_clear(slice_index, slice_count) }
             );
+            model_event!(CPFree, self.as_ptr().addr(), slice_index, slice_count);
             // SAFETY: this restores exactly the free bits atomically claimed above before releasing the
             // purge attempt.
             slices_free.set_range(slice_index, slice_count);

@@ -17,6 +17,7 @@ use crate::allocator::config::MAX_ARENAS;
 use crate::allocator::heap::SubprocPtr;
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::{MemId, ReservedBytes};
+use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{self, warning_message};
 use crate::allocator::os;
 use crate::allocator::page::Page;
@@ -453,6 +454,17 @@ impl SubprocPtr {
             // MemId proves the caller-provided backing was not initially zero.
             unsafe { arena_ptr.slices_dirty() }.init_set_range(0, slice_count_usize);
         }
+        model_event!(
+            CArena,
+            arena_ptr.as_ptr().addr(),
+            slice_count_usize,
+            info_slices,
+            os::has_overcommit(),
+            memid.is_pinned(),
+            memid.initially_zero(),
+            memid.initially_committed(),
+            options::purge_decommits()
+        );
 
         // SAFETY: every prefix field, bitmap, page table, and backing-state
         // bit is initialized; the caller keeps subproc/output storage live while

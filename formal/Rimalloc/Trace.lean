@@ -111,6 +111,10 @@ def parseLine (line : Nat) (s : String) : Except String (Option Ev) := do
   | _ => throw s!"line {line}: expected `<seq> <thread> <op> <args>`"
 
 def arity : String → Option Nat
+  | "carena" => some 8
+  | "cclaim" | "csetup" | "csched" => some 4
+  | "crun" => some 5
+  | "cextend" | "crelease" | "cfree" | "cpclaim" | "cpfree" => some 3
   | "init" => some 7
   | "alloc" | "free" | "adjust" | "push" => some 3
   | "collect" | "extend" => some 3
@@ -545,8 +549,15 @@ def window : Nat := 8
 def showEv (e : Ev) : String :=
   s!"line {e.line}: {e.seq} {e.tid} {e.op} {e.args.toList}"
 
-/-- Replay a whole trace. On success, the number of model actions taken. -/
+/-- Whether an event belongs to the commit model (`Rimalloc.CommitTrace`). -/
+def isCommitOp (op : String) : Bool :=
+  op ∈ ["carena", "cclaim", "crun", "csetup", "cextend", "crelease", "csched", "cfree",
+        "cpclaim", "cpfree"]
+
+/-- Replay a whole trace's page-protocol events. On success, the number of
+model actions taken. -/
 def replay (evs : Array Ev) (checkNormalize : Bool) : Except String Nat := do
+  let evs := evs.filter fun e => !isCommitOp e.op
   let sh := shape evs
   let inst := sh.inst
   let init := tabulate inst State.init

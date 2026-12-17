@@ -5,8 +5,9 @@
 
 Each function is reported as identical, changed (with instruction counts),
 renamed with an identical body, or present on one side only. Rust hash
-suffixes, branch targets and static-data offsets are normalized, so a
-function that only moved does not count as changed.
+suffixes, branch targets and static-data offsets are normalized and the
+padding after a function is dropped, so a function that only moved does not
+count as changed.
 
 `scripts/check-hot-path-assembly.py` gates the hot entry points; this is the
 wider report a refactor quotes to show what else moved. Build the two
@@ -30,6 +31,8 @@ RUST_HASH = re.compile(r"17h[0-9a-f]{16}E")
 PAGE_USE = re.compile(
     r"(add|ldr|ldrb|ldrh|str|strb|strh|ldp|stp|ldrsw) ([^#]*?)\[?(\w+)(?:, )?#(0x[0-9a-f]+|\d+)\]?"
 )
+# What the linker puts between functions to align the next one.
+PADDING = re.compile(r"^(udf #0x0|int3|(cs |data16 )*nop\w*( .*)?)$")
 
 
 def functions(library: str) -> dict[str, list[str]]:
@@ -67,6 +70,9 @@ def functions(library: str) -> dict[str, list[str]]:
                 ins = ins.replace("#" + use.group(4), "#PAGEOFF")
                 page_registers.discard(use.group(3))
         current.append(ins)
+    for body in result.values():
+        while body and PADDING.match(body[-1]):
+            body.pop()
     return result
 
 

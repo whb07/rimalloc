@@ -112,16 +112,18 @@ pub(crate) static PROCESS_MULTI_THREADED: core::sync::atomic::AtomicBool =
 impl HeapToken<'_> {
     /// Abandon the full pages a theap kept while the process had one thread, as C would have when they
     /// filled, once another thread exists to reclaim them.
+    // `&mut` is the token's exclusivity: it may free the heap's pages.
+    #[allow(clippy::needless_pass_by_ref_mut)]
     pub(crate) fn abandon_kept_full_pages(&mut self) {
-        // SAFETY: the caller owns the live theap and its queues; each iteration abandons (or frees)
+        if !self.allow_page_abandon()
+            || !PROCESS_MULTI_THREADED.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let full_queue = self.page_queue(Bin::FULL);
+        // SAFETY: the token owns the live theap and its queues; each iteration abandons (or frees)
         // the first full-queue page, removing it from the queue.
         unsafe {
-            if !self.ptr().allow_page_abandon()
-                || !PROCESS_MULTI_THREADED.load(core::sync::atomic::Ordering::Relaxed)
-            {
-                return;
-            }
-            let full_queue = self.ptr().page_queue(Bin::FULL);
             while let Some(first) = full_queue.first() {
                 let full = FullPage::new_unchecked(first);
                 let _ = LocalClass::Full(full).abandon(full_queue, true);
@@ -351,12 +353,8 @@ impl<'h, S> AllFreePage<'h, S> {
         // SAFETY: the caller keeps the detached all-free page and its current-thread owner/TLD
         // live and stable. Snapshot both owner capabilities before the terminal page transition
         // begins.
-        let (owner, tld) = unsafe {
-            let theap = page_ptr.theap();
-            let owner = ThreadHeapLocal::new_unchecked(&scope, theap);
-            let tld = theap.tld_local();
-            (owner, tld)
-        };
+        let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, page_ptr.theap()) };
+        let tld = owner.tld().ptr();
         // SAFETY: the captured owner and caller-proven page state cover this coherent terminal
         // epoch: clear the page association, then consume the all-free page exactly once through
         // arena release.
@@ -391,9 +389,7 @@ impl HeapToken<'_> {
     #[allow(clippy::needless_pass_by_ref_mut)]
     pub(crate) fn collect_retired_pages(&mut self, force: bool) {
         let theap_ptr = self.ptr();
-        // SAFETY: the caller keeps the live current-thread heap stable and exclusively owns its
-        // initialized retirement bounds while they are snapshotted for this scan.
-        let (retired_min, retired_max) = unsafe { theap_ptr.retired_bounds() };
+        let (retired_min, retired_max) = self.retired_bounds();
         alloc_debug_assert!(retired_min <= BIN_FULL);
         alloc_debug_assert!(retired_max < BIN_FULL);
 
@@ -520,12 +516,8 @@ impl<'h> LocalClass<'h> {
             // SAFETY: the detached page retains its live current-thread association. Snapshot the
             // matching local heap and nonnull TLD before owner mutation and possible terminal
             // release.
-            let (owner, tld) = unsafe {
-                let theap_ptr = detached_page.theap();
-                let owner = ThreadHeapLocal::new_unchecked(&scope, theap_ptr);
-                let tld = theap_ptr.tld_local();
-                (owner, tld)
-            };
+            let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, detached_page.theap()) };
+            let tld = owner.tld().ptr();
             // SAFETY: the page is detached and exclusively locally owned. Clearing its owner
             // publishes abandoned state while retaining the claimed thread-free bit. Restore the
             // same-thread reclaim hint only when `owner` itself remains alive
@@ -632,9 +624,7 @@ impl HeapToken<'_> {
         &mut self,
         page_uninit: PageHandle<Uninit>,
     ) -> Result<ActivePage<'h>, PageHandle<Uninit>> {
-        // SAFETY: the caller keeps the live current-thread owner's initialized heap association stable
-        // for this read, before any page metadata is published.
-        let page_heap = unsafe { self.ptr().heap() }.filter(|&heap| !heap.is_main());
+        let page_heap = self.heap().filter(|&heap| !heap.is_main());
         let page_ptr = page_uninit.ptr();
         // SAFETY: `page_uninit` is the sole capability for this live detached page. Publish the selected
         // heap field before its thread-heap owner, preserving the initialization order exactly.
@@ -857,9 +847,8 @@ impl HeapToken<'_> {
         let theap_ptr = self.ptr();
         let mut count = 0usize;
         let mut candidate_limit = 0usize;
-        // SAFETY: the caller keeps the live current-thread heap initialized and stable.
         let mut page_full_retain =
-            CompatPolicy::initial_full_retain(block_size, unsafe { theap_ptr.page_full_retain() });
+            CompatPolicy::initial_full_retain(block_size, self.page_full_retain());
         let mut page_candidate: Option<QueuedPage<'h, NormalQueue>> = None;
         #[cfg(feature = "bench-diagnostics")]
         let mut failed_extend = false;
@@ -1182,77 +1171,64 @@ impl ThreadHeapPtr {
         unsafe { malloc_generic_entry(Some(self), size, zero) }
             .map_or(ptr::null_mut(), AllocatedBlock::as_c_void)
     }
+}
 
-    /// Allocate from the generic page path for a current-thread heap.
-    ///
-    /// # Safety
-    /// `self` must identify a live initialized heap owned by the current thread. The caller must
-    /// exclude concurrent local mutation of its counters, TLD, page queues, free lists, and stats;
-    /// protocol atomic remote-free publication is permitted. `layout` must describe a supported
-    /// padded allocation request, and `huge_alignment` must be `None` or a valid huge alignment.
-    /// Heap collection, deferred-free, arena commit/purge, and error callbacks plus their opaque
-    /// arguments must remain valid for synchronous invocation, must not incompatibly reenter this
-    /// heap's local allocation state, and must not unwind.
+impl HeapToken<'_> {
+    /// Allocate from the generic page path. By value, so the out-of-line part
+    /// takes the heap in one register; `&mut` callers lend theirs with
+    /// [`HeapToken::reborrow`].
     #[inline(always)]
-    unsafe fn malloc_generic_request_inner<const EXACT_HUGE: bool>(
-        self,
+    fn malloc_generic_request_inner<const EXACT_HUGE: bool>(
+        mut self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
-        // SAFETY: forwards this function's contract unchanged.
-        unsafe {
-            match self.malloc_generic_fast(layout.padded().get(), layout.zeroed(), huge_alignment) {
-                GenericFast::Hit(block) => Some(block),
-                GenericFast::Counted => {
-                    self.malloc_generic_outlined::<true, EXACT_HUGE>(layout, huge_alignment)
-                }
-                GenericFast::NotCounted => {
-                    self.malloc_generic_outlined::<false, EXACT_HUGE>(layout, huge_alignment)
-                }
+        match self.malloc_generic_fast(layout.padded().get(), layout.zeroed(), huge_alignment) {
+            GenericFast::Hit(block) => Some(block),
+            GenericFast::Counted => {
+                self.malloc_generic_outlined::<true, EXACT_HUGE>(layout, huge_alignment)
+            }
+            GenericFast::NotCounted => {
+                self.malloc_generic_outlined::<false, EXACT_HUGE>(layout, huge_alignment)
             }
         }
     }
 
-    pub(crate) unsafe fn malloc_generic_request(
-        self,
+    pub(crate) fn malloc_generic_request(
+        &mut self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
-        unsafe { self.malloc_generic_request_inner::<false>(layout, huge_alignment) }
+        self.reborrow()
+            .malloc_generic_request_inner::<false>(layout, huge_alignment)
     }
 
     /// Like [`Self::malloc_generic_request`], but keeps exact OS-page-aligned huge block
     /// sizes for guarded allocations so trailing guard placement stays inside the
     /// registered `PAGE_MAP` window.
-    ///
-    /// # Safety
-    /// Same contract as [`Self::malloc_generic_request`].
-    pub(crate) unsafe fn malloc_generic_guarded_request(
-        self,
+    pub(crate) fn malloc_generic_guarded_request(
+        &mut self,
         layout: LayoutRequest,
     ) -> Option<AllocatedBlock> {
-        unsafe { self.malloc_generic_request_inner::<true>(layout, None) }
+        self.reborrow()
+            .malloc_generic_request_inner::<true>(layout, None)
     }
 
     /// C `malloc_generic` for an ordinary size class when maintenance is not due and the
     /// queue's first page has a free block: count the call (first, as C does), quick-collect the
     /// first page, and pop a block. Every other case returns without allocating, so the caller
-    /// continues with exactly C's remaining steps.
-    ///
-    /// # Safety
-    /// `self` must satisfy the `malloc_generic_entry` contract.
+    /// continues with exactly C's remaining steps. `size` is the raw padded-size word.
     // Unoptimized builds give every inlined temporary its own stack slot, so inlining this would
     // keep its frame live under the generic body; loom's 32 KiB model stacks, which run this crate
     // as the test global allocator, overflow on a fresh-page allocation.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline(never))]
-    unsafe fn malloc_generic_fast(
-        self,
+    fn malloc_generic_fast(
+        &mut self,
         size: usize,
         zeroed: Zeroed,
         huge_alignment: Option<HugeAlignment>,
     ) -> GenericFast {
-        let scope = ThreadScope::new();
         // Bound the requested size, so a padded size that wrapped still reaches C's overflow error.
         let req_size = size.wrapping_sub(PADDING_SIZE);
         if zeroed != Zeroed::No
@@ -1261,25 +1237,30 @@ impl ThreadHeapPtr {
         {
             return GenericFast::NotCounted;
         }
-        // SAFETY: the contract keeps `self` live, initialized, and exclusively current-thread
-        // owned; an ordinary size (at most `LARGE_MAX_OBJ_SIZE`) selects a normal queue whose
-        // first page and free lists are locally owned for this allocation.
-        unsafe {
-            let count = self.generic_count() + 1;
-            if CompatPolicy::generic_maintenance_interval().reached_by(count) {
-                return GenericFast::NotCounted;
-            }
-            self.set_generic_count(count);
-            let local_theap = ThreadHeapLocal::new_unchecked(&scope, self);
-            let mut token = HeapToken::new(local_theap);
+        let count = self.generic_count() + 1;
+        if CompatPolicy::generic_maintenance_interval().reached_by(count) {
+            return GenericFast::NotCounted;
+        }
+        self.set_generic_count(count);
+        let local_theap = self.local();
+        // SAFETY: an ordinary size (checked above to be at most `LARGE_MAX_OBJ_SIZE`) is a
+        // padded size whose bin is one of this heap's normal queues.
+        let (padded, queue) = unsafe {
             let padded = PaddedSize::new_unchecked(size);
             let queue = LocalNormalQueue::new_unchecked(
                 local_theap,
-                NormalPageQueue::new_unchecked(self.page_queue(bin_from_padded(padded))),
+                NormalPageQueue::new_unchecked(local_theap.page_queue(bin_from_padded(padded))),
             );
-            let Some(available) = token.find_free_page_at_front(queue) else {
-                return GenericFast::Counted;
-            };
+            (padded, queue)
+        };
+        // SAFETY: the proof is consumed by `alloc_from_page` below, within this
+        // borrow of the token.
+        let Some(available) = (unsafe { self.find_free_page_at_front(queue) }) else {
+            return GenericFast::Counted;
+        };
+        // SAFETY: `available` is a page of this heap with a free block of at least `padded`
+        // bytes; the page stays live for the large-page fullness test after the pop.
+        unsafe {
             let page = available.page();
             alloc_debug_assert!(page.block_size().get() >= size);
             alloc_debug_assert!(ptr_is_aligned(page.slice_start(), PAGE_ALIGN));
@@ -1294,52 +1275,40 @@ impl ThreadHeapPtr {
 
     /// The generic path when the fast path did not allocate; `COUNTED` when it already counted the
     /// call and found maintenance not due. Out of line so the entries keep small frames.
-    ///
-    /// # Safety
-    /// Same contract as `Self::malloc_generic_request`.
     #[inline(never)]
-    unsafe fn malloc_generic_outlined<const COUNTED: bool, const EXACT_HUGE: bool>(
-        self,
+    fn malloc_generic_outlined<const COUNTED: bool, const EXACT_HUGE: bool>(
+        mut self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
-        let scope = ThreadScope::new();
         let size = layout.padded().get();
         let zeroed = layout.zeroed();
+        let local_theap = self.local();
 
-        // SAFETY: the contract keeps `self` live, initialized, current-thread owned, and exclusively
-        // mutable for local allocator state. This epoch preserves the original counter update order,
-        // then performs deferred-free, retired-page, and optional full collection synchronously while
-        // their callbacks and heap metadata remain valid and incompatible reentry is excluded.
-        // The contract also means the caller holds no token or page proof of this heap.
-        let mut token = unsafe { HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, self)) };
-        let local_theap = token.local();
-        unsafe {
-            // A fast-path miss already counted this call and found maintenance not due.
-            if !COUNTED {
-                let generic_count = self.generic_count() + 1;
-                self.set_generic_count(generic_count);
-                if CompatPolicy::generic_maintenance_interval().reached_by(generic_count) {
-                    let collect_count = self.generic_collect_count() + generic_count;
-                    self.set_generic_collect_count(collect_count);
-                    self.set_generic_count(0);
-                    token.collect_retired_pages(false);
-                    token.abandon_kept_full_pages();
+        // A fast-path miss already counted this call and found maintenance not due.
+        if !COUNTED {
+            let generic_count = self.generic_count() + 1;
+            self.set_generic_count(generic_count);
+            if CompatPolicy::generic_maintenance_interval().reached_by(generic_count) {
+                let collect_count = self.generic_collect_count() + generic_count;
+                self.set_generic_collect_count(collect_count);
+                self.set_generic_count(0);
+                self.collect_retired_pages(false);
+                self.abandon_kept_full_pages();
 
-                    let generic_collect = options::generic_collect_limit();
-                    if generic_collect.reached_by(collect_count) {
-                        self.set_generic_collect_count(0);
-                        token.collect(false);
-                    }
+                let generic_collect = options::generic_collect_limit();
+                if generic_collect.reached_by(collect_count) {
+                    self.set_generic_collect_count(0);
+                    self.collect(false);
                 }
             }
         }
 
         // The first search, a forced collection only on failure, and a single retry.
-        let mut available = token.find_page_for_size::<EXACT_HUGE>(layout.padded(), huge_alignment);
+        let mut available = self.find_page_for_size::<EXACT_HUGE>(layout.padded(), huge_alignment);
         if available.is_none() {
-            token.collect(true);
-            available = token.find_page_for_size::<EXACT_HUGE>(layout.padded(), huge_alignment);
+            self.collect(true);
+            available = self.find_page_for_size::<EXACT_HUGE>(layout.padded(), huge_alignment);
         }
 
         let Some(available) = available else {
@@ -1389,20 +1358,23 @@ pub(crate) unsafe fn malloc_generic_entry(
     if let Some(theap) = theap
         && unsafe { theap.is_initialized() }
     {
-        let fast = unsafe { theap.malloc_generic_fast(size, zeroed, None) };
-        match fast {
+        let scope = ThreadScope::new();
+        // SAFETY: an initialized heap passed here is the current thread's, and the contract
+        // excludes any other token or page proof of it.
+        let mut token = unsafe { HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, theap)) };
+        match token.malloc_generic_fast(size, zeroed, None) {
             GenericFast::Hit(block) => return Some(block),
-            // SAFETY: the fast path accepted this initialized heap and size.
+            // SAFETY: the fast path accepted this size as an ordinary padded size.
             GenericFast::Counted => {
-                return unsafe {
-                    theap.malloc_generic_outlined::<true, false>(
+                return token.malloc_generic_outlined::<true, false>(
+                    unsafe {
                         LayoutRequest::from_padded_unchecked(
                             PaddedSize::new_unchecked(size),
                             zeroed,
-                        ),
-                        None,
-                    )
-                };
+                        )
+                    },
+                    None,
+                );
             }
             GenericFast::NotCounted => {}
         }
@@ -1434,13 +1406,15 @@ unsafe fn malloc_generic_slow(
         LayoutRequest::from_padded_unchecked(padded, zeroed)
     };
 
+    let scope = ThreadScope::new();
     // SAFETY: the contract permits the supported raw heap states and current-thread
-    // initialization, keeps the selected heap's local allocation state exclusive, and keeps all
-    // callbacks, backing, and registries valid through generic dispatch.
-    unsafe {
+    // initialization; resolution returns the current thread's initialized heap, of which the
+    // caller holds no token or page proof.
+    let token = unsafe {
         let theap = resolve_theap_or_default(theap)?;
-        theap.malloc_generic_outlined::<false, false>(layout, None)
-    }
+        HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, theap))
+    };
+    token.malloc_generic_outlined::<false, false>(layout, None)
 }
 
 #[inline(always)]

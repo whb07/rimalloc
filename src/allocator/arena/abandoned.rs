@@ -42,13 +42,10 @@ impl OwnedAbandonedPage {
         current_theap: ThreadHeapLocal<'_>,
     ) -> PageAbandonOutcome {
         let page_ptr = self.held();
+        alloc_debug_assert!(page_ptr.is_owned());
+        alloc_debug_assert!(page_ptr.is_abandoned());
         #[cfg(debug_assertions)]
-        // SAFETY: the caller keeps the claimed abandoned page and current-thread TLD live and stable.
-        unsafe {
-            alloc_debug_assert!(page_ptr.is_owned());
-            alloc_debug_assert!(page_ptr.is_abandoned());
-            alloc_debug_assert!(current_thread_id() == current_theap.ptr().tld_local().thread_id());
-        }
+        alloc_debug_assert!(current_thread_id() == current_theap.tld().thread_id());
         // SAFETY: the caller keeps the page's aligned atomic thread-free field live
         // under the remote-publication protocol.
         let atomic_tf = unsafe { page_ptr.ptr().thread_free_cell() };
@@ -212,9 +209,7 @@ impl OwnedAbandonedPage {
         }
 
         let heap_ptr = page_ptr.heap();
-        // SAFETY: current_theap is live initialized local metadata and its owning
-        // heap association remains stable during this transition.
-        alloc_debug_assert!(Some(heap_ptr) == unsafe { current_theap.ptr().heap() });
+        alloc_debug_assert!(Some(heap_ptr) == current_theap.heap());
         let is_arena = page_ptr.memid().is_arena();
         let is_full = if is_arena { page_ptr.is_full() } else { false };
         if is_arena && !is_full {
@@ -305,9 +300,9 @@ impl OwnedAbandonedPage {
             );
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
-            alloc_debug_assert!(current_theap.is_none_or(|theap| {
-                current_thread_id() == theap.ptr().tld_local().thread_id()
-            }));
+            alloc_debug_assert!(
+                current_theap.is_none_or(|theap| current_thread_id() == theap.tld().thread_id())
+            );
         }
 
         let heap_ptr = page_ptr.heap();

@@ -56,7 +56,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
     };
     thread_local::thread_done();
 
-    let tld_ptr = unsafe { default_theap.ptr().tld_local() };
+    let tld_ptr = default_theap.tld().ptr();
     heap_main_stats().threads.decrease(1);
 
     if unsafe { tld_ptr.thread_id() } != current.get() {

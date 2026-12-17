@@ -39,7 +39,11 @@ fn generic_allocations_keep_c_maintenance_cadence() {
                     padded,
                     crate::allocator::layout::Zeroed::from_bool(zero),
                 );
-                theap.malloc_generic_request(layout, None)
+                let scope = crate::allocator::thread_heap::ThreadScope::new();
+                crate::allocator::thread_heap::HeapToken::new(
+                    crate::allocator::thread_heap::ThreadHeapLocal::new_unchecked(&scope, theap),
+                )
+                .malloc_generic_request(layout, None)
             } else {
                 malloc_generic(Some(theap), size, zero)
             };

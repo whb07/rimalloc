@@ -329,15 +329,9 @@ impl HeapToken<'_> {
     ) -> Option<AllocatedBlock> {
         let size = layout.requested().get();
         let zero = layout.zeroed().as_bool();
-        // SAFETY: the caller keeps the current-thread heap and its TLD live and
-        // stable; preserve the original short-circuit owner-field reads followed
-        // by the thread-id query only when both stored-owner comparisons require it.
-        unsafe {
-            alloc_debug_assert!(
-                self.ptr().tld_local().thread_id() == 0
-                    || self.ptr().tld_local().thread_id() == current_thread_id()
-            );
-        }
+        alloc_debug_assert!(
+            self.tld().thread_id() == 0 || self.tld().thread_id() == current_thread_id()
+        );
 
         if GUARDED_MODE
             && huge_alignment.is_none()
@@ -348,9 +342,7 @@ impl HeapToken<'_> {
             return self.alloc_guarded(size, zero);
         }
 
-        // SAFETY: the proof makes `self` the current thread's initialized heap; a
-        // `LayoutRequest` is a checked request and a `HugeAlignment` a valid one.
-        let block = unsafe { self.ptr().malloc_generic_request(layout, huge_alignment) };
+        let block = self.malloc_generic_request(layout, huge_alignment);
         // SAFETY: generic allocation returns None or a live allocation covering the
         // requested size; the tracking backend remains valid and cannot
         // incompatibly reenter or unwind.

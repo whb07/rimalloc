@@ -863,15 +863,11 @@ impl HeapToken<'_> {
         slice_count: SliceCount,
         block_size: BlockSize,
     ) -> Option<OwnedAbandonedPage<ArenaClaimed>> {
-        // SAFETY: the raw contract keeps the current thread heap and its associated
-        // borrowed heap live for this synchronous arena search.
-        let Some(heap_ptr) = (unsafe { self.ptr().heap() }) else {
+        let Some(heap_ptr) = self.heap() else {
             alloc_debug_assert!(false);
             return None;
         };
-        // SAFETY: the caller keeps the thread heap's initialized TLD association
-        // live and stable while its thread sequence is read.
-        let tseq = unsafe { self.ptr().tld_local().thread_seq() };
+        let tseq = self.tld().thread_seq();
         let slice_count_usize = slice_count.get() as usize;
 
         let bin = bin_from_block_size(block_size);
@@ -960,11 +956,8 @@ impl HeapToken<'_> {
         let os_align = block_alignment > PAGE_MAX_OVERALLOC_ALIGN;
         let allow_large = true;
         let page_alignment = ARENA_SLICE_ALIGN;
-        // SAFETY: the caller keeps the current thread heap's initialized TLD
-        // association live and stable throughout the allocation attempt.
-        let tld = unsafe { self.ptr().tld_local() };
-        // SAFETY: the live TLD keeps its initialized NUMA policy readable.
-        let numa_node = unsafe { tld.numa_node() };
+        let tld = self.tld();
+        let numa_node = tld.numa_node();
 
         let slice_count_usize = slice_count.get() as usize;
         let alloc_size = size_of_slices(slice_count_usize);
@@ -972,14 +965,11 @@ impl HeapToken<'_> {
             && !os_align
             && slice_count_usize <= arena_max_object_size() / ARENA_SLICE_SIZE
         {
-            // SAFETY: the fresh-area contract keeps the current thread heap and its
-            // borrowed heap association live for this synchronous allocation attempt.
-            let Some(heap_ptr) = (unsafe { self.ptr().heap() }) else {
+            let Some(heap_ptr) = self.heap() else {
                 alloc_debug_assert!(false);
                 return None;
             };
-            // SAFETY: the live initialized TLD remains stable under current-thread ownership.
-            let thread_seq = unsafe { tld.thread_seq() };
+            let thread_seq = tld.thread_seq();
             // SAFETY: the fresh-page contract keeps the heap/TLD association, arena registry, and
             // backing live while the owned allocation result is produced.
             let arena_allocation = unsafe {
@@ -1272,15 +1262,9 @@ impl HeapToken<'_> {
         }
 
         if crate::pal::HAS_TRANSPARENT_HUGE_PAGES && memid.is_arena() {
-            // SAFETY: the live TLD names the subprocess whose arena served this
-            // published page, and rollback is no longer possible past registration.
-            unsafe {
-                self.ptr()
-                    .tld_local()
-                    .subproc()
-                    .unwrap_unchecked()
-                    .thp_pages_added(alloc_size);
-            }
+            // The TLD names the subprocess whose arena served this published
+            // page, and rollback is no longer possible past registration.
+            self.tld().subproc().thp_pages_added(alloc_size);
         }
 
         Some(registered.publish())

@@ -633,6 +633,139 @@ impl<'t> ThreadHeapLocal<'t> {
     }
 }
 
+// Reads of the heap's own fields. The proof makes this the current thread's
+// heap for `'t`, so only this thread writes them (`theap_moves_by_owner` in
+// `formal/Rimalloc/Proofs/HeapAccess.lean`); heap destroy is the one other
+// writer and cannot run while a thread uses the heap (`ThreadScope`).
+impl<'t> ThreadHeapLocal<'t> {
+    /// The owning heap; `None` only before initialization completes.
+    #[inline(always)]
+    pub(crate) fn heap(self) -> Option<HeapPtr> {
+        // SAFETY: the proof keeps the thread heap live for `'t`.
+        unsafe { self.theap.heap() }
+    }
+
+    /// This thread's local data, live for `'t`.
+    #[inline(always)]
+    pub(crate) fn tld(self) -> TldRef<'t> {
+        TldRef {
+            // SAFETY: a local thread heap's TLD is set before the heap is
+            // published to its thread and cleared only at teardown.
+            tld: unsafe { self.theap.tld_local() },
+            _scope: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn retired_bounds(self) -> (usize, usize) {
+        // SAFETY: as for `heap`.
+        unsafe { self.theap.retired_bounds() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn generic_count(self) -> u64 {
+        // SAFETY: as for `heap`.
+        unsafe { self.theap.generic_count() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn generic_collect_count(self) -> u64 {
+        // SAFETY: as for `heap`.
+        unsafe { self.theap.generic_collect_count() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn allow_page_reclaim(self) -> bool {
+        // SAFETY: as for `heap`.
+        unsafe { self.theap.allow_page_reclaim() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn allow_page_abandon(self) -> bool {
+        // SAFETY: as for `heap`.
+        unsafe { self.theap.allow_page_abandon() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn page_full_retain(self) -> PageFullRetain {
+        // SAFETY: as for `heap`.
+        unsafe { self.theap.page_full_retain() }
+    }
+
+    /// The queue for `bin` (its address; reading it needs the queue's own proof).
+    #[inline(always)]
+    pub(crate) fn page_queue(self, bin: Bin) -> PageQueuePtr {
+        // SAFETY: as for `heap`; `Bin` bounds the queue table index.
+        unsafe { self.theap.page_queue(bin) }
+    }
+}
+
+// Counters that only steer when the slow path collects: any value is
+// memory-safe, so the heap's exclusive user may set them.
+impl HeapToken<'_> {
+    #[inline(always)]
+    pub(crate) fn set_generic_count(&mut self, count: u64) {
+        // SAFETY: the token is this thread's exclusive use of its live heap.
+        unsafe { self.ptr().set_generic_count(count) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_generic_collect_count(&mut self, count: u64) {
+        // SAFETY: as for `set_generic_count`.
+        unsafe { self.ptr().set_generic_collect_count(count) }
+    }
+}
+
+/// The current thread's local data, live while the borrowed [`ThreadScope`]
+/// is: a TLD is freed only when its thread exits. Its fields are set before
+/// the TLD is published (the main thread's id is set during process
+/// initialization, before any other thread can see it).
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct TldRef<'t> {
+    tld: TldPtr,
+    _scope: PhantomData<&'t ThreadScope>,
+}
+
+impl<'t> TldRef<'t> {
+    #[inline(always)]
+    pub(crate) fn ptr(self) -> TldPtr {
+        self.tld
+    }
+
+    #[inline(always)]
+    pub(crate) fn thread_id(self) -> usize {
+        // SAFETY: the TLD is live for `'t` and this field is fixed once published.
+        unsafe { self.tld.thread_id() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn thread_seq(self) -> usize {
+        // SAFETY: as for `thread_id`.
+        unsafe { self.tld.thread_seq() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn numa_node(self) -> NumaNode {
+        // SAFETY: as for `thread_id`.
+        unsafe { self.tld.numa_node() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_in_threadpool(self) -> bool {
+        // SAFETY: as for `thread_id`.
+        unsafe { self.tld.is_in_threadpool() }
+    }
+
+    /// The subprocess, which every initialized TLD names.
+    #[inline(always)]
+    pub(crate) fn subproc(self) -> &'static Subproc {
+        // SAFETY: as for `thread_id`; both static TLDs and every thread's TLD
+        // are created with their subprocess set.
+        unsafe { self.tld.subproc().unwrap_unchecked() }
+    }
+}
+
 /// Exclusive use of the current thread's heap. Operations that may act on any
 /// of the heap's pages (searching its queues, collecting, abandoning full
 /// pages, allocating on the slow paths) take it mutably, and the page proofs
@@ -664,6 +797,20 @@ impl<'t> HeapToken<'t> {
     #[inline(always)]
     pub(crate) fn local(&self) -> ThreadHeapLocal<'t> {
         self.local
+    }
+
+    /// This token, lent out by value for as long as `self` is borrowed, for
+    /// code that consumes one; `self` is usable again once it is dropped.
+    // `&mut` is what makes the lent token exclusive.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    #[inline(always)]
+    pub(crate) fn reborrow(&mut self) -> HeapToken<'_> {
+        HeapToken {
+            local: ThreadHeapLocal {
+                theap: self.local.theap,
+                _scope: PhantomData,
+            },
+        }
     }
 
     /// [`ThreadHeapPtr::collect`] through this token.

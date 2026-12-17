@@ -211,37 +211,30 @@ impl OwnedAbandonedPage {
             return Err(self);
         };
 
-        // SAFETY: the associated heap and its TLD, reclaim flag, arena selection, queue metadata,
-        // and stats remain live and stable. Current-thread ownership gives exclusive local
-        // mutation rights; the claimed page's owner, used count, MemId, and associated-heap
-        // identity remain stable.
-        let (owner, max_reclaim) = unsafe {
-            if !associated.allow_page_reclaim() {
-                #[cfg(feature = "bench-diagnostics")]
-                bench_diagnostics::abandoned_reclaim_fail_reclaim_disabled();
-                return Err(self);
-            }
+        // SAFETY: the peek returns the current thread's initialized heap for the
+        // page's heap, which stays so through the reclaim decision and transition.
+        let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, associated) };
+        if !owner.allow_page_reclaim() {
+            #[cfg(feature = "bench-diagnostics")]
+            bench_diagnostics::abandoned_reclaim_fail_reclaim_disabled();
+            return Err(self);
+        }
 
-            let max_reclaim = if associated.as_ptr() == page_ptr.theap_raw() {
-                let context = if associated.tld_local().is_in_threadpool() {
-                    ReclaimContext::ThreadPool
-                } else {
-                    ReclaimContext::SameThreadHeap
-                };
-                options::reclaim_limit(context)
-            } else if reclaim_on_free.is_cross_thread_allowed()
-                && !associated.tld_local().is_in_threadpool()
-                && !page_ptr.is_mostly_used()
-                && page_ptr.memid().is_arena()
-            {
-                options::reclaim_limit(ReclaimContext::CrossThreadHeap)
+        let max_reclaim = if associated.as_ptr() == page_ptr.theap_raw() {
+            let context = if owner.tld().is_in_threadpool() {
+                ReclaimContext::ThreadPool
             } else {
-                PageReclaimLimit::Bounded(0)
+                ReclaimContext::SameThreadHeap
             };
-            (
-                ThreadHeapLocal::new_unchecked(&scope, associated),
-                max_reclaim,
-            )
+            options::reclaim_limit(context)
+        } else if reclaim_on_free.is_cross_thread_allowed()
+            && !owner.tld().is_in_threadpool()
+            && !page_ptr.is_mostly_used()
+            && page_ptr.memid().is_arena()
+        {
+            options::reclaim_limit(ReclaimContext::CrossThreadHeap)
+        } else {
+            PageReclaimLimit::Bounded(0)
         };
 
         if let PageReclaimLimit::Bounded(max_reclaim) = max_reclaim {

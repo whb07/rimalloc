@@ -176,8 +176,8 @@ impl HeapToken<'_> {
                 && (shrink == ShrinkPolicy::KeepInPlace || newsize >= (size / 2))
                 && newsize > 0
                 // SAFETY: numeric checks above short-circuit before the old-page
-                // and current-heap metadata reads; the caller keeps both stable.
-                && unsafe { Some(old.page().heap()) == self.ptr().heap() }
+                // metadata read; the caller keeps it stable.
+                && Some(unsafe { old.page().heap() }) == self.heap()
             {
                 let block = AllocatedBlock::new(old.ptr().as_non_null(), size);
                 return Some(ReallocOutcome::InPlace { block });

@@ -47,13 +47,24 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   is that heap's normal queue and carries its block size, and `HugeAlignment`
   (an `Alignment` above `PAGE_MAX_OVERALLOC_ALIGN`) is the only form a
   huge-page alignment takes, so neither is a caller obligation.
+- `ThreadHeapLocal<'t>` also reads the heap's own fields safely (owning heap,
+  retire bounds, collection counters, reclaim and abandon policy, queue
+  addresses), and its `tld()` is a `TldRef<'t>` that reads the thread's local
+  data: only the owner writes those fields, and heap destroy, the one other
+  writer, cannot run while the thread uses the heap
+  (`formal/Rimalloc/Proofs/HeapAccess.lean`). Counters that only steer
+  collection are written through the token.
 - A heap proof does not prove that a page proof is still valid: being `Copy`,
   `ThreadHeapLocal` cannot stop one from being held across a call that
   allocates from, retires, frees or abandons that page. `HeapToken<'t>` can.
   It is not `Copy`, and the methods that may act on any of the heap's pages
   (`alloc_request`, `alloc_generic`, `alloc_guarded`, `alloc_guarded_aligned`,
+  `malloc_generic_request`, `malloc_generic_guarded_request`,
   `find_page_for_size`, `collect_local`, `collect_retired_pages`,
-  `abandon_kept_full_pages`, `collect`) take it mutably and are safe. The page
+  `abandon_kept_full_pages`, `collect`) take it mutably and are safe. Code
+  that consumes a token (the out-of-line generic path takes it by value, so
+  the heap still travels in one register) is lent one with
+  `HeapToken::reborrow`. The page
   proofs (`ActivePage<'h>`, `AvailablePage<'h>`, `FullPage<'h>`, `LocalPage<'h>`,
   `AllFreePage<'h, S>`, `QueuedPage<'h, K>`) carry the
   lifetime of a borrow of it, so none of those methods compiles while one is

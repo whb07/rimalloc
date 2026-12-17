@@ -12,7 +12,7 @@ use crate::allocator::layout::{LayoutRequest, Zeroed};
 use crate::allocator::options::warning_message;
 use crate::allocator::options::{self, error_message};
 use crate::allocator::os;
-use crate::allocator::page::{MAX_ALLOC_SIZE, resolve_theap_or_default};
+use crate::allocator::page::MAX_ALLOC_SIZE;
 use crate::allocator::page_map;
 use crate::allocator::ptr::{UserPtr, ptr_is_aligned};
 use crate::allocator::scalar::DiagnosticError;
@@ -143,12 +143,7 @@ impl HeapToken<'_> {
         let layout = unsafe {
             LayoutRequest::from_padded_unchecked(PaddedSize::new_unchecked(req_size), Zeroed::No)
         };
-        // SAFETY: the heap satisfies the supported lazy/default or live
-        // current-thread protocol while the resolver localizes it.
-        let theap_typed = unsafe { resolve_theap_or_default(Some(self.ptr())) }?;
-        // SAFETY: successful localization proves exclusive local allocation state;
-        // allocation failure publishes no guarded block.
-        let allocated = unsafe { theap_typed.malloc_generic_guarded_request(layout) }?;
+        let allocated = self.malloc_generic_guarded_request(layout)?;
         let block_ptr = BlockPtr::from_non_null(allocated.ptr.cast());
         // SAFETY: exclusive ownership permits this guarded tag publication.
         unsafe { BlockTag::write_guarded_to(block_ptr) };
@@ -167,9 +162,9 @@ impl HeapToken<'_> {
         // SAFETY: tracking observes the live initialized guarded allocation before
         // it is published to the caller.
         unsafe { tracking::malloc(p, obj_size, zero) };
-        // SAFETY: `theap_typed` was resolved above to an initialized live
-        // current-thread heap; this epoch exclusively updates its guarded stats.
-        let stats = unsafe { &mut *theap_typed.stats() };
+        // SAFETY: the token is this thread's exclusive use of its live heap, so
+        // this epoch exclusively updates its guarded stats.
+        let stats = unsafe { &mut *self.ptr().stats() };
         stats.malloc_guarded_count.increase(1);
         if STATS_ENABLED {
             // `ThreadHeapLocal::alloc_from_page` only accounts `malloc_requested`

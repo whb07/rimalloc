@@ -285,8 +285,15 @@ Writes to a page's lists and counters (`free`, `local_free`, `used`,
 extension, each the Rust form of a one-page operation of `Model/Page.lean`
 (`PageOp`), fed from the page itself or from a block of that page. So no list,
 block or count of one page is written into another (`page_changes_by_ops`,
-`freed_block_of_page`), and the raw setters on `PagePtr` stay private to the
-page module.
+`freed_block_of_page`), and the setters stay private to the page module.
+
+The field types in `Page` (`src/allocator/page/model.rs`) follow the table:
+fixed fields are plain, held fields are `Cell`s, and the `next`/`prev` links
+are `UnsafeCell` slots, since rimalloc also rewires them from the neighbours'
+holders under the lock of a heap's list of abandoned OS-backed pages, which
+the model does not describe. A page capability that holds its page lends a
+`&Page`, whose reads are safe; anything that only keeps the page live lends a
+`&SharedPage`, which reads the fixed and atomic fields.
 
 ## Thread heap access (`Proofs/HeapAccess.lean`)
 

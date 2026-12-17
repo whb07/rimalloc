@@ -54,7 +54,7 @@ impl BlockPtr {
     /// stable encoding keys.
     #[inline(always)]
     pub(crate) unsafe fn next(self, page: PagePtr) -> Option<BlockPtr> {
-        let keys = unsafe { page.keys() };
+        let keys = unsafe { page.as_live().keys() };
         BlockPtr::new(unsafe { block_next_with_keys(page, self, keys) })
     }
 
@@ -65,7 +65,7 @@ impl BlockPtr {
     /// free-list domain.
     #[inline(always)]
     pub(crate) unsafe fn set_next(self, page: PagePtr, next: Option<BlockPtr>) {
-        let keys = unsafe { page.keys() };
+        let keys = unsafe { page.as_live().keys() };
         unsafe { set_block_next_with_keys(page, self, next, keys) };
     }
 
@@ -265,7 +265,7 @@ unsafe fn block_next_with_keys(page: PagePtr, block: BlockPtr, keys: PageKeys) -
     // page's root mutable backing pointer) rather than `block`, so narrowed
     // provenance from a freed `Box<T>` / `&mut T` / `&Block` is never
     // propagated onto subsequent blocks in the free list.
-    let provenance = unsafe { page.start_raw() }.cast::<Block>();
+    let provenance = unsafe { page.as_live().start_raw() }.cast::<Block>();
     let next = if ENCODE_FREELIST {
         link.decode_raw(provenance, page, keys)
     } else {
@@ -306,12 +306,18 @@ pub(crate) unsafe fn set_block_next_with_keys(
 /// node belonging to that page.
 #[inline]
 pub(crate) unsafe fn block_next(page: PagePtr, block: BlockPtr) -> *mut Block {
-    let keys = unsafe { page.keys() };
+    let keys = unsafe { page.as_live().keys() };
     let mut next = unsafe { block_next_with_keys(page, block, keys) };
     if !ENCODE_FREELIST {
         return next;
     }
-    if !next.is_null() && !unsafe { page.area().is_some_and(|area| area.contains(next)) } {
+    if !next.is_null()
+        && !unsafe {
+            page.as_live()
+                .area()
+                .is_some_and(|area| area.contains(next))
+        }
+    {
         let block_size = unsafe { page.block_size_raw() };
         error_message(
             DiagnosticError::Corruption,
@@ -500,7 +506,7 @@ mod tests {
             page_ptr.set_keys(PageKeys::from_raw([0x1234_5678, 0x8765_4321]));
             let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
 
-            let keys = page_ptr.keys();
+            let keys = page_ptr.as_live().keys();
             let encoded = EncodedWord::encode_block(Some(block_ptr), page_ptr, keys);
             assert_eq!(
                 encoded
@@ -540,8 +546,10 @@ mod tests {
             let page_ptr = PagePtr::new_unchecked(raw_page);
             page_ptr.set_keys(PageKeys::from_raw([0x1234_5678, 0x8765_4321]));
             page_ptr.set_start_raw(ptr::addr_of_mut!(block).cast());
-            page_ptr.set_free_raw(ptr::addr_of_mut!(block));
-            page_ptr.set_used(crate::allocator::scalar::UsedBlockCount::new(0));
+            page_ptr.as_held().set_free_raw(ptr::addr_of_mut!(block));
+            page_ptr
+                .as_held()
+                .set_used(crate::allocator::scalar::UsedBlockCount::new(0));
             let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
             block_ptr.set_next(page_ptr, None);
 
@@ -565,7 +573,7 @@ mod tests {
             let page_ptr = PagePtr::new_unchecked(raw_page);
             page_ptr.set_keys(PageKeys::from_raw([0x1234_5678, 0x8765_4321]));
             page_ptr.set_start_raw(ptr::addr_of_mut!(block).cast());
-            page_ptr.set_free_raw(ptr::null_mut());
+            page_ptr.as_held().set_free_raw(ptr::null_mut());
 
             let local_page = LocalPage::new_unchecked(page_ptr);
             let block_ptr = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));
@@ -594,7 +602,7 @@ mod tests {
             // Narrow provenance strictly to `blocks[0]`; decoding the link must
             // derive provenance from `page.start` so accessing `blocks[1]` is valid
             // under Miri's strict-provenance / Stacked Borrows rules.
-            let keys = page_ptr.keys();
+            let keys = page_ptr.as_live().keys();
             let narrowed_first = BlockPtr::new_unchecked(ptr::from_ref(&blocks[0]).cast_mut());
             let decoded = block_next_with_keys(page_ptr, narrowed_first, keys);
             assert_eq!(decoded.addr(), second.as_ptr().addr());

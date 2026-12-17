@@ -105,7 +105,7 @@ impl PagePtr {
     /// `self` must point to a valid page object managed by this allocator.
     #[inline]
     pub(crate) unsafe fn associated_theap_peek(self) -> Option<ThreadHeapPtr> {
-        let theap = match unsafe { self.explicit_heap() } {
+        let theap = match unsafe { self.as_live().explicit_heap() } {
             None => main_theap_tls_peek(),
             // SAFETY: a valid page's heap is live.
             Some(heap) => unsafe { HeapRef::new_unchecked(heap) }.theap_peek(),

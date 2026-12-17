@@ -10,7 +10,7 @@ use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE};
 use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
 use crate::allocator::options::{self, OptionId, warning_message};
 use crate::allocator::os;
-use crate::allocator::page::{Page, PagePtr, PageQueue, PageQueueKind, bins::bin_block_size_const};
+use crate::allocator::page::{PageQueue, PageQueueKind, bins::bin_block_size_const, empty_page};
 use crate::allocator::page_map;
 use crate::allocator::scalar::PageFullRetain;
 #[cfg(rimalloc_os_process)]
@@ -60,16 +60,6 @@ static TLD_MAIN: SyncCell<Tld> = SyncCell::new(Tld::new_static(
     )),
 ));
 
-static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page::empty());
-
-/// Returns the stable address of the statically initialized empty-page sentinel.
-#[inline(always)]
-pub(crate) fn empty_page() -> PagePtr {
-    // SAFETY: `PAGE_EMPTY` has static storage, a stable nonnull address, and the
-    // initialized empty-page sentinel representation required by direct-cache slots.
-    unsafe { PagePtr::new_unchecked(PAGE_EMPTY.as_ptr()) }
-}
-
 pub(crate) const fn page_queues_empty() -> [PageQueue; BIN_COUNT] {
     let mut queues = [const { PageQueue::empty(PageQueueKind::Full) }; BIN_COUNT];
     let mut i = 0;
@@ -96,7 +86,7 @@ crate::pal::elf_hidden_static! {
             page_full_retain: PageFullRetain::NONE,
             allow_page_reclaim: false,
         },
-        static_addr(PAGE_EMPTY.as_ptr()),
+        empty_page().as_non_null(),
     ));
 }
 
@@ -110,7 +100,7 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap::new_static(
         page_full_retain: PageFullRetain::DEFAULT_MAIN,
         allow_page_reclaim: true,
     },
-    static_addr(PAGE_EMPTY.as_ptr()),
+    empty_page().as_non_null(),
 ));
 
 static HEAP_MAIN: SyncCell<HeapMeta> = SyncCell::new(HeapMeta::new_main(static_addr(

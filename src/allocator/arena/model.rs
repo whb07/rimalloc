@@ -460,7 +460,7 @@ impl HeapMeta {
         };
         // SAFETY: the caller keeps this live page's initialized MemId stable for
         // the arena identity and slice-start membership checks.
-        match unsafe { page.memid().as_arena() } {
+        match unsafe { page.as_live().memid().as_arena() } {
             Some(a) => {
                 a.arena() == arena
                     // SAFETY: the acquire-loaded non-null table and its bitmap stay
@@ -490,14 +490,14 @@ impl PageArenaMembership {
     pub(super) unsafe fn from_page(page: PagePtr) -> Option<Self> {
         // SAFETY: the caller keeps the owned page metadata live with an
         // initialized atomic ownership word for this predicate.
-        alloc_debug_assert!(unsafe { page.is_owned() });
+        alloc_debug_assert!(unsafe { page.as_live().is_owned() });
         // SAFETY: the caller stabilizes this live page's initialized MemId for
         // the complete membership lookup.
-        let arena_mem = (unsafe { page.memid().as_arena() })?;
+        let arena_mem = (unsafe { page.as_live().memid().as_arena() })?;
         let arena = arena_mem.arena();
         // SAFETY: the caller stabilizes the page's live initialized heap field;
         // the decoded arena belongs to that heap's subproc and stays registered.
-        let arena_pages = unsafe { page.heap().as_ref().arena_pages(arena) }?;
+        let arena_pages = unsafe { page.as_live().heap().as_ref().arena_pages(arena) }?;
         let range = arena_mem.range();
         // SAFETY: the non-null table and its published bitmap remain live; the
         // decoded typed range supplies its checked in-table start bit.
@@ -545,7 +545,7 @@ fn page_full_size_from_base(
 impl PagePtr {
     pub(super) unsafe fn full_size(self) -> ReservedBytes {
         let page_raw = self.as_ptr();
-        let memid = unsafe { self.memid() };
+        let memid = unsafe { self.as_live().memid() };
         match memid {
             MemId::Arena { range, .. } => {
                 ReservedBytes::new(range.count_usize() * ARENA_SLICE_SIZE)

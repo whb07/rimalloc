@@ -171,13 +171,15 @@ impl ThreadHeapLocal<'_> {
                 alloc_debug_assert!(ptr_is_aligned(
                     // SAFETY: the caller keeps the page metadata and backing live for
                     // this assertion-only slice-start projection.
-                    unsafe { page_ptr.slice_start() },
+                    unsafe { page_ptr.as_live().slice_start() },
                     DEFAULT_OS_PAGE_SIZE
                 ));
                 alloc_debug_assert!(
                     // SAFETY: the caller keeps the page metadata and backing live for
                     // these assertion-only start and page-map projections.
-                    unsafe { page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr) }
+                    unsafe {
+                        page_map::lookup(page_ptr.as_live().start().as_ptr()) == Some(page_ptr)
+                    }
                 );
             }
 
@@ -215,7 +217,7 @@ impl ThreadHeapLocal<'_> {
         }
 
         // SAFETY: the page remains live with initialized block-size metadata.
-        let usable_size = unsafe { page_ptr.usable_block_size() };
+        let usable_size = unsafe { page_ptr.as_live().usable_block_size() };
         let bsize = usable_size.get();
         let req_size = size - PADDING_SIZE;
         let track_size = if PADDING_ENABLED { req_size } else { bsize };
@@ -250,7 +252,7 @@ impl ThreadHeapLocal<'_> {
             }
         // SAFETY: this deliberately performs the second ordered read of the live
         // page's initialized zero-state metadata after the nonzero policy branch.
-        } else if !unsafe { page_ptr.free_is_zero() } {
+        } else if !unsafe { page_ptr.as_held().free_is_zero() } {
             // SAFETY: the popped block is aligned and exclusively writable for its
             // full usable size. Under tracking, unpoison the slack only while
             // zeroing and re-poison it immediately after.
@@ -286,7 +288,7 @@ impl ThreadHeapLocal<'_> {
             }
             // SAFETY: the page remains live and its initialized key array is stable
             // throughout padding-canary construction.
-            let keys = unsafe { page_ptr.keys() };
+            let keys = unsafe { page_ptr.as_live().keys() };
             // SAFETY: the page/block witnesses refer to the same live allocation,
             // and the derived padding metadata remains exclusively writable.
             unsafe {
@@ -298,7 +300,7 @@ impl ThreadHeapLocal<'_> {
             }
             if PADDING_CHECK
                 // SAFETY: the page remains live with initialized huge-page metadata.
-                && !unsafe { page_ptr.is_huge() }
+                && !unsafe { page_ptr.as_live().is_huge() }
             {
                 // SAFETY: `delta` was derived from the block and its padding
                 // boundary, so the selected trailing bytes remain within the
@@ -375,7 +377,7 @@ impl PagePtr {
     /// `self` must be live initialized page metadata.
     #[inline(always)]
     pub(super) unsafe fn needs_debug_fill(self) -> bool {
-        cfg!(debug_assertions) && !TRACK_ENABLED && !unsafe { self.is_huge() }
+        cfg!(debug_assertions) && !TRACK_ENABLED && !unsafe { self.as_live().is_huge() }
     }
 }
 

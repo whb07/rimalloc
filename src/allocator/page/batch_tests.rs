@@ -158,7 +158,7 @@ fn shuffled_indexes(state: &mut u64) -> [usize; SYNTHETIC_CAPACITY] {
 }
 
 unsafe fn reference_prepend_local_to_available(page: PagePtr) {
-    let local = unsafe { page.local_free() };
+    let local = unsafe { page.as_held().local_free() };
     let Some(mut tail) = local.head() else {
         return;
     };
@@ -169,10 +169,10 @@ unsafe fn reference_prepend_local_to_available(page: PagePtr) {
         tail = next;
     }
     unsafe {
-        let available = page.free();
+        let available = page.as_held().free();
         tail.set_next(page, available.head());
-        page.set_free(local.into_available());
-        page.set_local_free(LocalFreeList::empty());
+        page.as_held().set_free(local.into_available());
+        page.as_held().set_local_free(LocalFreeList::empty());
     }
 }
 
@@ -187,25 +187,28 @@ unsafe fn reference_collect_remote_into_local(page: PagePtr, head: BlockPtr) {
         count += 1;
     }
     unsafe {
-        let local = page.local_free();
+        let local = page.as_held().local_free();
         tail.set_next(page, local.head());
-        page.set_local_free(LocalFreeList::from_head(head));
-        page.set_used(UsedBlockCount::new(page.used().get() - count));
+        page.as_held()
+            .set_local_free(LocalFreeList::from_head(head));
+        page.as_held()
+            .set_used(UsedBlockCount::new(page.as_held().used().get() - count));
     }
 }
 
 unsafe fn reference_available_pop(page: PagePtr) -> BlockPtr {
     unsafe {
-        let available = page.free();
+        let available = page.as_held().free();
         let Some(head) = available.head() else {
             core::hint::unreachable_unchecked()
         };
         let next = head.next(page);
-        page.set_free(match next {
+        page.as_held().set_free(match next {
             Some(next) => AvailableFreeList::from_head(next),
             None => AvailableFreeList::empty(),
         });
-        page.set_used(page.used().increment_wrapping());
+        page.as_held()
+            .set_used(page.as_held().used().increment_wrapping());
         head
     }
 }
@@ -314,7 +317,7 @@ impl SamePageBlocks {
             fixture.selected[0] = Some(BlockPtr::new_unchecked(first));
 
             loop {
-                let capacity = fixture.page.capacity().as_usize();
+                let capacity = fixture.page.as_held().capacity().as_usize();
                 assert!(capacity <= MAX_PAGE_BLOCKS);
                 if fixture.selected_len == capacity {
                     return fixture;
@@ -359,7 +362,7 @@ impl Drop for SamePageBlocks {
 fn scans_basic_detached_chain_lengths_exactly() {
     unsafe {
         let fixture = SamePageBlocks::new(16);
-        let capacity = fixture.page.capacity();
+        let capacity = fixture.page.as_held().capacity();
         for len in [1usize, 2, 3, 4, 7, 8, 15, 16] {
             fixture.link_prefix(len);
             let core = scan_detached_chain(fixture.page, fixture.block(0), capacity)
@@ -385,7 +388,7 @@ fn scans_basic_detached_chain_lengths_exactly() {
 fn trusted_and_validating_scans_match_for_valid_chains() {
     unsafe {
         let fixture = SamePageBlocks::new(16);
-        let capacity = fixture.page.capacity();
+        let capacity = fixture.page.as_held().capacity();
         for len in [1usize, 2, 4, 8, 16] {
             fixture.link_prefix(len);
             let validating = scan_detached_chain(fixture.page, fixture.block(0), capacity)
@@ -404,7 +407,7 @@ fn trusted_and_validating_scans_match_for_valid_chains() {
 fn scans_capacity_boundary_lengths_exactly() {
     unsafe {
         let fixture = SamePageBlocks::full_page();
-        let capacity = fixture.page.capacity();
+        let capacity = fixture.page.as_held().capacity();
         assert!(capacity.get() > 1);
         for len in [capacity.as_usize() - 1, capacity.as_usize()] {
             fixture.link_prefix(len);
@@ -421,7 +424,7 @@ fn scans_capacity_boundary_lengths_exactly() {
 fn capacity_bound_rejects_cycles_self_loops_and_duplicate_nodes() {
     unsafe {
         let fixture = SamePageBlocks::new(3);
-        let capacity = fixture.page.capacity();
+        let capacity = fixture.page.as_held().capacity();
 
         fixture
             .block(0)
@@ -477,7 +480,8 @@ fn rejects_a_link_to_a_different_page_without_following_it() {
         let foreign = BlockPtr::new_unchecked(foreign_raw);
         first.block(0).set_next(first.page, Some(foreign));
         assert_eq!(
-            scan_detached_chain(first.page, first.block(0), first.page.capacity()).unwrap_err(),
+            scan_detached_chain(first.page, first.block(0), first.page.as_held().capacity())
+                .unwrap_err(),
             BatchValidationError::DifferentPage
         );
         crate::allocator::free::free(foreign_raw.cast());
@@ -492,8 +496,12 @@ fn rejects_a_misaligned_in_page_link_without_following_it() {
         let interior = BlockPtr::new_unchecked(interior);
         fixture.block(0).set_next(fixture.page, Some(interior));
         assert_eq!(
-            scan_detached_chain(fixture.page, fixture.block(0), fixture.page.capacity())
-                .unwrap_err(),
+            scan_detached_chain(
+                fixture.page,
+                fixture.block(0),
+                fixture.page.as_held().capacity()
+            )
+            .unwrap_err(),
             BatchValidationError::InvalidLink
         );
     }
@@ -506,8 +514,12 @@ fn rejects_an_arbitrary_non_heap_link_as_invalid_link() {
         let bogus = BlockPtr::new_unchecked(core::ptr::without_provenance_mut(0xdead_beef_0000));
         fixture.block(0).set_next(fixture.page, Some(bogus));
         assert_eq!(
-            scan_detached_chain(fixture.page, fixture.block(0), fixture.page.capacity())
-                .unwrap_err(),
+            scan_detached_chain(
+                fixture.page,
+                fixture.block(0),
+                fixture.page.as_held().capacity()
+            )
+            .unwrap_err(),
             BatchValidationError::InvalidLink
         );
     }
@@ -539,8 +551,8 @@ fn empty_local_list_converts_to_no_batch_without_mutation() {
                 .expect("empty local list is valid")
                 .is_none()
         );
-        assert!(fixture.page().local_free().is_empty());
-        assert_eq!(fixture.page().used().get(), 2);
+        assert!(fixture.page().as_held().local_free().is_empty());
+        assert_eq!(fixture.page().as_held().used().get(), 2);
     }
 }
 
@@ -564,12 +576,15 @@ fn remote_batch_splices_destinations_and_subtracts_used_once() {
                 Some(&head) => LocalFreeList::from_head(fixture.block(head)),
                 None => LocalFreeList::empty(),
             };
-            fixture.page().set_local_free(match destination.first() {
-                Some(&head) => LocalFreeList::from_head(fixture.block(head)),
-                None => LocalFreeList::empty(),
-            });
-            let capacity = fixture.page().capacity();
-            let used = fixture.page().used();
+            fixture
+                .page()
+                .as_held()
+                .set_local_free(match destination.first() {
+                    Some(&head) => LocalFreeList::from_head(fixture.block(head)),
+                    None => LocalFreeList::empty(),
+                });
+            let capacity = fixture.page().as_held().capacity();
+            let used = fixture.page().as_held().used();
             let page = fixture.page();
             let batch = RemoteFreeBatch::from_detached(page, fixture.block(0), capacity, used)
                 .expect("valid synthetic remote batch");
@@ -577,9 +592,9 @@ fn remote_batch_splices_destinations_and_subtracts_used_once() {
             batch.collect_into(&owner, local);
 
             let expected = ListOrder::from_slices(&[0, 1, 2], destination);
-            let collected = fixture.page().local_free();
+            let collected = fixture.page().as_held().local_free();
             assert_eq!(fixture.order_from(collected.head()), expected);
-            assert_eq!(fixture.page().used().get(), 4);
+            assert_eq!(fixture.page().as_held().used().get(), 4);
         }
     }
 }
@@ -594,6 +609,7 @@ fn local_batch_splices_destinations_without_changing_used() {
             fixture.link(destination);
             fixture
                 .page()
+                .as_held()
                 .set_local_free(LocalFreeList::from_head(fixture.block(0)));
             let available = match destination.first() {
                 Some(&head) => AvailableFreeList::from_head(fixture.block(head)),
@@ -603,12 +619,12 @@ fn local_batch_splices_destinations_without_changing_used() {
             let batch = detach_local_free_batch(&owner)
                 .expect("valid local chain")
                 .expect("nonempty local chain");
-            assert!(fixture.page().local_free().is_empty());
+            assert!(fixture.page().as_held().local_free().is_empty());
             let available = batch.prepend_to_available(&owner, available);
 
             let expected = ListOrder::from_slices(&[0, 1, 2], destination);
             assert_eq!(fixture.order_from(available.head()), expected);
-            assert_eq!(fixture.page().used().get(), 4);
+            assert_eq!(fixture.page().as_held().used().get(), 4);
         }
     }
 }
@@ -622,15 +638,22 @@ fn full_collection_matches_c_local_list_cases() {
         empty.link(&[3, 4]);
         empty
             .page()
+            .as_held()
             .set_free(AvailableFreeList::from_head(empty.block(3)));
         (*empty.page_storage).free_is_zero.set(true);
         let links = empty.next_snapshot();
         let owner = LocalPage::new_unchecked(empty.page());
         owner.collect_free_lists(false);
-        assert_eq!(empty.head_index(empty.page().free().head()), Some(3));
-        assert!(empty.page().local_free().is_empty());
-        assert_eq!(empty.page().used().get(), 4);
-        assert_eq!(empty.page().capacity().get(), SYNTHETIC_CAPACITY as u16);
+        assert_eq!(
+            empty.head_index(empty.page().as_held().free().head()),
+            Some(3)
+        );
+        assert!(empty.page().as_held().local_free().is_empty());
+        assert_eq!(empty.page().as_held().used().get(), 4);
+        assert_eq!(
+            empty.page().as_held().capacity().get(),
+            SYNTHETIC_CAPACITY as u16
+        );
         assert!((*empty.page_storage).free_is_zero.get());
         assert_eq!(empty.next_snapshot(), links);
     }
@@ -642,16 +665,23 @@ fn full_collection_matches_c_local_list_cases() {
         transfer.link(&[0, 1, 2]);
         transfer
             .page()
+            .as_held()
             .set_local_free(LocalFreeList::from_head(transfer.block(0)));
         (*transfer.page_storage).free_is_zero.set(true);
         let links = transfer.next_snapshot();
         let owner = LocalPage::new_unchecked(transfer.page());
         owner.collect_free_lists(false);
-        assert_eq!(transfer.head_index(transfer.page().free().head()), Some(0));
-        assert!(transfer.page().local_free().is_empty());
+        assert_eq!(
+            transfer.head_index(transfer.page().as_held().free().head()),
+            Some(0)
+        );
+        assert!(transfer.page().as_held().local_free().is_empty());
         assert_eq!(transfer.next_snapshot(), links);
-        assert_eq!(transfer.page().used().get(), 4);
-        assert_eq!(transfer.page().capacity().get(), SYNTHETIC_CAPACITY as u16);
+        assert_eq!(transfer.page().as_held().used().get(), 4);
+        assert_eq!(
+            transfer.page().as_held().capacity().get(),
+            SYNTHETIC_CAPACITY as u16
+        );
         assert!(!(*transfer.page_storage).free_is_zero.get());
     }
 
@@ -664,33 +694,38 @@ fn full_collection_matches_c_local_list_cases() {
             fixture.link(&[3, 4]);
             fixture
                 .page()
+                .as_held()
                 .set_local_free(LocalFreeList::from_head(fixture.block(0)));
             fixture
                 .page()
+                .as_held()
                 .set_free(AvailableFreeList::from_head(fixture.block(3)));
             (*fixture.page_storage).free_is_zero.set(true);
             let owner = LocalPage::new_unchecked(fixture.page());
             owner.collect_free_lists(force);
             if force {
-                assert!(fixture.page().local_free().is_empty());
+                assert!(fixture.page().as_held().local_free().is_empty());
                 assert_eq!(
-                    fixture.order_from(fixture.page().free().head()),
+                    fixture.order_from(fixture.page().as_held().free().head()),
                     ListOrder::from_slices(&[0, 1, 2], &[3, 4])
                 );
                 assert!(!(*fixture.page_storage).free_is_zero.get());
             } else {
                 assert_eq!(
-                    fixture.order_from(fixture.page().local_free().head()),
+                    fixture.order_from(fixture.page().as_held().local_free().head()),
                     ListOrder::from_slices(&[0, 1, 2], &[])
                 );
                 assert_eq!(
-                    fixture.order_from(fixture.page().free().head()),
+                    fixture.order_from(fixture.page().as_held().free().head()),
                     ListOrder::from_slices(&[3, 4], &[])
                 );
                 assert!((*fixture.page_storage).free_is_zero.get());
             }
-            assert_eq!(fixture.page().used().get(), 4);
-            assert_eq!(fixture.page().capacity().get(), SYNTHETIC_CAPACITY as u16);
+            assert_eq!(fixture.page().as_held().used().get(), 4);
+            assert_eq!(
+                fixture.page().as_held().capacity().get(),
+                SYNTHETIC_CAPACITY as u16
+            );
         }
     }
 }
@@ -704,6 +739,7 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
             fixture.link(&[0, 1]);
             fixture
                 .page()
+                .as_held()
                 .set_local_free(LocalFreeList::from_head(fixture.block(0)));
             let thread_id = crate::pal::thread_id();
             let page_owner = if abandoned {
@@ -734,8 +770,11 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
                 owner_bits
             );
             assert!(fixture.page().thread_free_cell().load_relaxed().is_owned());
-            assert_eq!(fixture.head_index(fixture.page().free().head()), Some(0));
-            assert!(fixture.page().local_free().is_empty());
+            assert_eq!(
+                fixture.head_index(fixture.page().as_held().free().head()),
+                Some(0)
+            );
+            assert!(fixture.page().as_held().local_free().is_empty());
             assert!(!(*fixture.page_storage).free_is_zero.get());
         }
     }
@@ -756,6 +795,7 @@ fn empty_available_transfer_preserves_secure_encoded_links() {
         fixture.link(&[0, 1, 2]);
         fixture
             .page()
+            .as_held()
             .set_local_free(LocalFreeList::from_head(fixture.block(0)));
         (*fixture.page_storage).free_is_zero.set(true);
         let encoded_links = fixture.next_snapshot();
@@ -763,7 +803,7 @@ fn empty_available_transfer_preserves_secure_encoded_links() {
         owner.collect_free_lists(false);
         assert_eq!(fixture.next_snapshot(), encoded_links);
         assert_eq!(
-            fixture.order_from(fixture.page().free().head()),
+            fixture.order_from(fixture.page().as_held().free().head()),
             ListOrder::from_slices(&[0, 1, 2], &[])
         );
         assert!(!(*fixture.page_storage).free_is_zero.get());
@@ -781,18 +821,20 @@ fn local_page_ensure_available_preserves_or_clears_zero_status_with_publication(
         available.link(&[2]);
         available
             .page()
+            .as_held()
             .set_free(AvailableFreeList::from_head(available.block(0)));
         available
             .page()
+            .as_held()
             .set_local_free(LocalFreeList::from_head(available.block(2)));
         (*available.page_storage).free_is_zero.set(true);
-        let available_head = available.page().free().head();
-        let local_head = available.page().local_free().head();
+        let available_head = available.page().as_held().free().head();
+        let local_head = available.page().as_held().local_free().head();
         let owner = LocalPage::new_unchecked(available.page());
         let result = owner.try_ensure_available();
         assert!(result.is_ok());
-        assert_eq!(available.page().free().head(), available_head);
-        assert_eq!(available.page().local_free().head(), local_head);
+        assert_eq!(available.page().as_held().free().head(), available_head);
+        assert_eq!(available.page().as_held().local_free().head(), local_head);
         assert!((*available.page_storage).free_is_zero.get());
     }
 
@@ -804,8 +846,8 @@ fn local_page_ensure_available_preserves_or_clears_zero_status_with_publication(
         let owner = LocalPage::new_unchecked(empty.page());
         let result = owner.try_ensure_available();
         assert!(result.is_err());
-        assert!(empty.page().free().is_empty());
-        assert!(empty.page().local_free().is_empty());
+        assert!(empty.page().as_held().free().is_empty());
+        assert!(empty.page().as_held().local_free().is_empty());
         assert!((*empty.page_storage).free_is_zero.get());
     }
 
@@ -817,13 +859,17 @@ fn local_page_ensure_available_preserves_or_clears_zero_status_with_publication(
         transfer.link(&[0, 1, 2]);
         transfer
             .page()
+            .as_held()
             .set_local_free(LocalFreeList::from_head(transfer.block(0)));
         (*transfer.page_storage).free_is_zero.set(true);
         let owner = LocalPage::new_unchecked(transfer.page());
         let result = owner.try_ensure_available();
         assert!(result.is_ok());
-        assert_eq!(transfer.head_index(transfer.page().free().head()), Some(0));
-        assert!(transfer.page().local_free().is_empty());
+        assert_eq!(
+            transfer.head_index(transfer.page().as_held().free().head()),
+            Some(0)
+        );
+        assert!(transfer.page().as_held().local_free().is_empty());
         assert!(!(*transfer.page_storage).free_is_zero.get());
     }
 }
@@ -837,6 +883,7 @@ fn abandoned_owner_detaches_and_splices_local_batch_without_local_proof() {
         fixture.link(&[3, 4]);
         fixture
             .page()
+            .as_held()
             .set_local_free(LocalFreeList::from_head(fixture.block(0)));
         let available = AvailableFreeList::from_head(fixture.block(3));
         let owner = OwnedAbandonedPage::new_unchecked(fixture.page());
@@ -845,12 +892,12 @@ fn abandoned_owner_detaches_and_splices_local_batch_without_local_proof() {
             .expect("nonempty abandoned local chain");
         let available = batch.prepend_to_available(&owner, available);
 
-        assert!(fixture.page().local_free().is_empty());
+        assert!(fixture.page().as_held().local_free().is_empty());
         assert_eq!(
             fixture.order_from(available.head()),
             ListOrder::from_slices(&[0, 1, 2], &[3, 4])
         );
-        assert_eq!(fixture.page().used().get(), 4);
+        assert_eq!(fixture.page().as_held().used().get(), 4);
     }
 }
 
@@ -863,8 +910,8 @@ fn remote_batch_rejects_length_greater_than_used_without_mutation() {
         let error = RemoteFreeBatch::from_detached(
             fixture.page(),
             fixture.block(0),
-            fixture.page().capacity(),
-            fixture.page().used(),
+            fixture.page().as_held().capacity(),
+            fixture.page().as_held().used(),
         )
         .unwrap_err();
         assert_eq!(
@@ -875,7 +922,7 @@ fn remote_batch_rejects_length_greater_than_used_without_mutation() {
                 used: UsedBlockCount::new(2),
             }
         );
-        assert_eq!(fixture.page().used().get(), 2);
+        assert_eq!(fixture.page().as_held().used().get(), 2);
         let head = fixture.block(0);
         assert_eq!(
             fixture.order_from(Some(head)),
@@ -907,12 +954,13 @@ fn randomized_reference_algorithms_match_batch_transitions() {
                 fixture.link(&indexes[local_len..local_len + destination_len]);
                 fixture
                     .page()
+                    .as_held()
                     .set_local_free(LocalFreeList::from_head(fixture.block(indexes[0])));
                 let available = match destination_len {
                     0 => AvailableFreeList::empty(),
                     _ => AvailableFreeList::from_head(fixture.block(indexes[local_len])),
                 };
-                fixture.page().set_free(available);
+                fixture.page().as_held().set_free(available);
             }
 
             reference_prepend_local_to_available(reference.page());
@@ -925,13 +973,13 @@ fn randomized_reference_algorithms_match_batch_transitions() {
             let batch = batch_result
                 .expect("checked successful local conversion")
                 .expect("checked nonempty local conversion");
-            let available = candidate.page().free();
+            let available = candidate.page().as_held().free();
             let available = batch.prepend_to_available(&owner, available);
-            candidate.page().set_free(available);
+            candidate.page().as_held().set_free(available);
 
             assert_eq!(
-                reference.order_from(reference.page().free().head()),
-                candidate.order_from(candidate.page().free().head()),
+                reference.order_from(reference.page().as_held().free().head()),
+                candidate.order_from(candidate.page().as_held().free().head()),
                 "local order mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
@@ -940,23 +988,23 @@ fn randomized_reference_algorithms_match_batch_transitions() {
                 "local links mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.head_index(reference.page().free().head()),
-                candidate.head_index(candidate.page().free().head()),
+                reference.head_index(reference.page().as_held().free().head()),
+                candidate.head_index(candidate.page().as_held().free().head()),
                 "local free-head mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.page().used(),
-                candidate.page().used(),
+                reference.page().as_held().used(),
+                candidate.page().as_held().used(),
                 "local used mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.page().capacity(),
-                candidate.page().capacity(),
+                reference.page().as_held().capacity(),
+                candidate.page().as_held().capacity(),
                 "local capacity mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert!(
-                reference.page().local_free().is_empty()
-                    && candidate.page().local_free().is_empty(),
+                reference.page().as_held().local_free().is_empty()
+                    && candidate.page().as_held().local_free().is_empty(),
                 "local head mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
         }
@@ -979,7 +1027,7 @@ fn randomized_reference_algorithms_match_batch_transitions() {
                     0 => LocalFreeList::empty(),
                     _ => LocalFreeList::from_head(fixture.block(indexes[remote_len])),
                 };
-                fixture.page().set_local_free(local);
+                fixture.page().as_held().set_local_free(local);
             }
 
             reference_collect_remote_into_local(reference.page(), reference.block(indexes[0]));
@@ -987,8 +1035,8 @@ fn randomized_reference_algorithms_match_batch_transitions() {
             let batch_result = RemoteFreeBatch::from_detached(
                 candidate.page(),
                 head,
-                candidate.page().capacity(),
-                candidate.page().used(),
+                candidate.page().as_held().capacity(),
+                candidate.page().as_held().used(),
             );
             assert!(
                 batch_result.is_ok(),
@@ -996,12 +1044,12 @@ fn randomized_reference_algorithms_match_batch_transitions() {
             );
             let batch = batch_result.expect("checked successful remote conversion");
             let owner = LocalPage::new_unchecked(candidate.page());
-            let local = candidate.page().local_free();
+            let local = candidate.page().as_held().local_free();
             batch.collect_into(&owner, local);
 
             assert_eq!(
-                reference.order_from(reference.page().local_free().head()),
-                candidate.order_from(candidate.page().local_free().head()),
+                reference.order_from(reference.page().as_held().local_free().head()),
+                candidate.order_from(candidate.page().as_held().local_free().head()),
                 "remote order mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
@@ -1010,23 +1058,23 @@ fn randomized_reference_algorithms_match_batch_transitions() {
                 "remote links mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.head_index(reference.page().local_free().head()),
-                candidate.head_index(candidate.page().local_free().head()),
+                reference.head_index(reference.page().as_held().local_free().head()),
+                candidate.head_index(candidate.page().as_held().local_free().head()),
                 "remote head mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.page().used(),
-                candidate.page().used(),
+                reference.page().as_held().used(),
+                candidate.page().as_held().used(),
                 "remote used mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.page().capacity(),
-                candidate.page().capacity(),
+                reference.page().as_held().capacity(),
+                candidate.page().as_held().capacity(),
                 "remote capacity mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.head_index(reference.page().free().head()),
-                candidate.head_index(candidate.page().free().head()),
+                reference.head_index(reference.page().as_held().free().head()),
+                candidate.head_index(candidate.page().as_held().free().head()),
                 "remote free-head mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
         }
@@ -1045,6 +1093,7 @@ fn randomized_reference_algorithms_match_batch_transitions() {
                 fixture.link(&indexes[..available_len]);
                 fixture
                     .page()
+                    .as_held()
                     .set_free(AvailableFreeList::from_head(fixture.block(indexes[0])));
             }
             let reference_block = reference_available_pop(reference.page());
@@ -1062,8 +1111,8 @@ fn randomized_reference_algorithms_match_batch_transitions() {
                 "candidate pop mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.order_from(reference.page().free().head()),
-                candidate.order_from(candidate.page().free().head()),
+                reference.order_from(reference.page().as_held().free().head()),
+                candidate.order_from(candidate.page().as_held().free().head()),
                 "pop order mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
@@ -1072,23 +1121,23 @@ fn randomized_reference_algorithms_match_batch_transitions() {
                 "pop links mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.head_index(reference.page().free().head()),
-                candidate.head_index(candidate.page().free().head()),
+                reference.head_index(reference.page().as_held().free().head()),
+                candidate.head_index(candidate.page().as_held().free().head()),
                 "pop head mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.page().used(),
-                candidate.page().used(),
+                reference.page().as_held().used(),
+                candidate.page().as_held().used(),
                 "pop used mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.page().capacity(),
-                candidate.page().capacity(),
+                reference.page().as_held().capacity(),
+                candidate.page().as_held().capacity(),
                 "pop capacity mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
             assert_eq!(
-                reference.head_index(reference.page().local_free().head()),
-                candidate.head_index(candidate.page().local_free().head()),
+                reference.head_index(reference.page().as_held().local_free().head()),
+                candidate.head_index(candidate.page().as_held().local_free().head()),
                 "pop local-head mismatch: initial_seed={INITIAL_SEED:#x} case_seed={case_seed:#x} iteration={iteration}"
             );
         }

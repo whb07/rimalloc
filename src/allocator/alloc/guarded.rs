@@ -54,10 +54,10 @@ impl GuardedBlock {
         let page = unsafe { page_map::lookup(block).unwrap_unchecked() };
         // SAFETY: this guarded allocation exclusively owns non-atomic page metadata
         // and publishes the interior-pointer state before geometry validation.
-        unsafe { page.set_has_interior_pointers(true) };
+        unsafe { page.as_held().set_has_interior_pointers(true) };
         // SAFETY: the caller keeps the page's initialized block-size metadata live
         // and stable through this operation.
-        let block_size = unsafe { page.block_size().get() };
+        let block_size = unsafe { page.as_live().block_size().get() };
         // SAFETY: allocator initialization keeps this nonzero OS-page configuration
         // frozen and readable for the guarded allocation operation.
         let os_page_size = os::page_size();
@@ -76,7 +76,9 @@ impl GuardedBlock {
         alloc_debug_assert!(ptr_is_aligned(guard_page, os_page_size));
         // SAFETY: the initialized MemId remains stable. Its pinned read deliberately
         // precedes the repeated alignment read, preserving the original short circuit.
-        if !unsafe { page.memid().is_pinned() } && ptr_is_aligned(guard_page, os_page_size) {
+        if !unsafe { page.as_live().memid().is_pinned() }
+            && ptr_is_aligned(guard_page, os_page_size)
+        {
             // SAFETY: the validated trailing guard page is live, aligned, and
             // suitable for the synchronous OS protection primitive when unpinned.
             let ok = unsafe { os::protect(guard_page, os_page_size) };

@@ -290,7 +290,7 @@ pub(super) fn registered_slices(first_slice_offset: usize, byte_len: usize) -> O
 unsafe fn slice_range(page: PagePtr) -> Option<PageMapSliceSpan> {
     // SAFETY: `PagePtr` proves live initialized page metadata for the
     // registered block-area range.
-    let area = unsafe { page.area()? };
+    let area = unsafe { page.as_live().area()? };
     let page_start = area.start();
     let first_slice_offset = page_start.as_ptr().addr() % ARENA_SLICE_SIZE;
     let slices = SliceCount::from_usize(registered_slices(first_slice_offset, area.byte_len())?)?;
@@ -692,7 +692,7 @@ impl PagePtr {
     /// initialized and stable for registration.
     #[inline(never)]
     pub(crate) unsafe fn register_in_page_map(self) -> bool {
-        alloc_debug_assert!(unsafe { ptr_is_aligned(self.slice_start(), PAGE_ALIGN) });
+        alloc_debug_assert!(unsafe { ptr_is_aligned(self.as_live().slice_start(), PAGE_ALIGN) });
         if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { init() } {
             return false;
         }
@@ -716,7 +716,7 @@ impl PagePtr {
     pub(crate) unsafe fn unregister_from_page_map(self) {
         let base = PAGE_MAP.load(Ordering::Acquire);
         alloc_debug_assert!(!base.is_null());
-        alloc_debug_assert!(unsafe { ptr_is_aligned(self.slice_start(), PAGE_ALIGN) });
+        alloc_debug_assert!(unsafe { ptr_is_aligned(self.as_live().slice_start(), PAGE_ALIGN) });
         if base.is_null() {
             return;
         }

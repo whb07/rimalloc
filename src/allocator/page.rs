@@ -45,7 +45,7 @@ pub(crate) use model::offsets;
 #[cfg(test)]
 pub(crate) use model::{AtomicPageThreadId, PageFlags, PageStart, PageThreadId};
 pub(crate) use model::{
-    FreePathKind, Page, PageBlockLayout, PageBlockRange, PageOwnerId, PagePtr, ThreadId,
+    FreePathKind, Page, PageBlockLayout, PageBlockRange, PageOwnerId, PagePtr, ThreadId, empty_page,
 };
 pub(crate) use queues::{
     FullPageQueue, HugePageQueue, LocalNormalQueue, NormalPageQueue, PageQueue, PageQueueKind,
@@ -152,13 +152,13 @@ impl PagePtr {
         // the source-queue, immediate-availability, then first full-state assertion reads exactly.
         unsafe {
             alloc_debug_assert!(pq == self.queue());
-            alloc_debug_assert!(!self.has_immediate_free());
-            alloc_debug_assert!(!self.is_in_full());
+            alloc_debug_assert!(!self.as_held().has_immediate_free());
+            alloc_debug_assert!(!self.as_live().is_in_full());
         }
 
         // SAFETY: the caller-proven current-thread ownership keeps the page association live and
         // stable for this owner snapshot after the assertion-only reads.
-        let theap_ptr = unsafe { self.theap() };
+        let theap_ptr = unsafe { self.as_held().theap() };
         // SAFETY: the captured owner remains live and its local abandonment policy is stable under
         // the caller's exclusive heap mutation epoch.
         let allow_page_abandon = unsafe { theap_ptr.as_ref().allow_page_abandon() }
@@ -174,7 +174,7 @@ impl PagePtr {
         } else if !unsafe {
             // SAFETY: only the non-abandon path performs this original second full-state read; the
             // live current-thread page remains stable under exclusive local queue mutation.
-            self.is_in_full()
+            self.as_live().is_in_full()
         } {
             // SAFETY: the non-full active page remains linked in its exact compatible normal or
             // huge source queue. Consume the linked Active capability through the move to the
@@ -223,7 +223,7 @@ impl<'h> AllFreePage<'h, Active> {
             alloc_debug_assert!(queue.ptr().contains(page_ptr.ptr()));
             alloc_debug_assert!(page_ptr.all_free());
 
-            page_ptr.ptr().set_has_interior_pointers(false);
+            page_ptr.set_has_interior_pointers(false);
             queue.ptr().remove(page_ptr.ptr());
 
             self.free_detached()
@@ -258,9 +258,9 @@ impl<'h> AllFreePage<'h, Active> {
             if page_ptr.retire_expire().is_some() {
                 return;
             }
-            page_ptr.ptr().set_has_interior_pointers(false);
+            page_ptr.set_has_interior_pointers(false);
 
-            let queue = page_ptr.queue();
+            let queue = page_ptr.ptr().queue();
             let is_sole = !queue.is_special()
                 && queue.first() == Some(page_ptr.ptr())
                 && queue.last() == Some(page_ptr.ptr());
@@ -270,7 +270,8 @@ impl<'h> AllFreePage<'h, Active> {
         if is_sole {
             // The sole page stays in its queue and counts down;
             // `collect_retired_pages` releases it if it is still all free then.
-            let theap_ptr = page_ptr.theap();
+            // SAFETY: a page linked in a queue is not abandoned.
+            let theap_ptr = unsafe { page_ptr.theap() };
             page_ptr.set_retire_expire(Some(CompatPolicy::retire_expire(page_ptr.block_size())));
             // SAFETY: the page's owner is the current, live thread heap, whose
             // statistics and retirement bounds this thread alone changes; `queue`
@@ -322,10 +323,10 @@ impl<'h> AllFreePage<'h, Full> {
         // alias or later accessing the page.
         unsafe {
             let page_ptr = self.held();
-            alloc_debug_assert!(queue.ptr() == page_ptr.queue());
+            alloc_debug_assert!(queue.ptr() == page_ptr.ptr().queue());
             alloc_debug_assert!(page_ptr.all_free());
 
-            page_ptr.ptr().set_has_interior_pointers(false);
+            page_ptr.set_has_interior_pointers(false);
             queue.ptr().remove(page_ptr.ptr());
 
             // SAFETY: the raw full-queue removal above cleared both queue links and the full flag
@@ -362,7 +363,7 @@ impl<'h, S> AllFreePage<'h, S> {
         // epoch: clear the page association, then consume the all-free page exactly once through
         // arena release.
         let destroyed = unsafe {
-            page_ptr.ptr().set_theap(None);
+            page_ptr.set_theap(None);
             model_event!(Abandon, page_ptr.ptr().as_ptr().addr());
             self.release_to_arena(Some(owner))
         };
@@ -471,7 +472,7 @@ impl<'h> LocalClass<'h> {
         // snapshotted.
         let all_free = unsafe {
             page_ptr.collect_free_lists(false);
-            page_ptr.all_free()
+            page_ptr.as_held().all_free()
         };
         if all_free {
             // SAFETY: the caller-proven queue/page epoch remains exclusive. Each arm consumes the
@@ -526,10 +527,10 @@ impl<'h> LocalClass<'h> {
             // (`retain_theap_hint`); when `owner` is abandoning pages for thread exit, leave
             // `page->theap` null so no dangling `ThreadHeap` pointer survives `theaps_done`.
             let owned = unsafe {
-                detached_page.ptr().set_theap(None);
+                detached_page.set_theap(None);
                 model_event!(Abandon, detached_page.ptr().as_ptr().addr());
                 if retain_theap_hint {
-                    detached_page.ptr().set_theap_raw(owner.ptr().as_ptr());
+                    detached_page.set_theap_raw(owner.ptr().as_ptr());
                 }
                 detached.into_owned_abandoned_after_owner_clear()
             };
@@ -573,14 +574,8 @@ impl HeapToken<'_> {
                 // geometry, and free-list metadata remain live and exclusively owned while reclaim
                 // consumes the claim and publishes the matching Active capability.
                 let page = unsafe { page.reclaim_for(self.local()) };
-                // SAFETY: the reclaimed Active page remains live with stable available-list metadata
-                // for this read before any optional extension.
-                let immediate_available = unsafe { page.page().has_immediate_free() };
-                if !immediate_available {
-                    // SAFETY: the same reclaimed page keeps its count and commit geometry stable while
-                    // expandability is classified after the failed availability read.
-                    let expandable = unsafe { page.page().is_expandable() };
-                    if expandable {
+                if !page.held().has_immediate_free() {
+                    if page.held().is_expandable() {
                         // SAFETY: the live reclaimed page and current-thread heap remain exclusively
                         // locally mutable; commit callbacks and backing stay valid through extension.
                         unsafe { self.extend_page_free(page.page()) }.ok()?;
@@ -603,7 +598,7 @@ impl HeapToken<'_> {
         // SAFETY: either publication path returned a live Active page owned by this heap. Preserve the
         // final block-size assertion before the expensive validity assertion, with metadata stable.
         unsafe {
-            alloc_debug_assert!(page.page().block_size().get() >= block_size.get());
+            alloc_debug_assert!(page.page().as_live().block_size().get() >= block_size.get());
         }
         Some(page)
     }
@@ -635,12 +630,12 @@ impl HeapToken<'_> {
         // heap field before its thread-heap owner, preserving the initialization order exactly.
         unsafe {
             page_ptr.set_heap(page_heap);
-            page_ptr.set_theap(Some(self.ptr()));
+            page_ptr.as_held().set_theap(Some(self.ptr()));
         }
 
         // SAFETY: the registered fresh page's initialized start, reserved count, block size, and backing
         // remain stable for this checked area projection after owner publication.
-        let Some(area) = (unsafe { page_ptr.area() }) else {
+        let Some(area) = (unsafe { page_ptr.as_live().area() }) else {
             alloc_debug_assert!(false);
             return Err(page_uninit);
         };
@@ -652,8 +647,10 @@ impl HeapToken<'_> {
         #[cfg(debug_assertions)]
         // SAFETY: the caller keeps the fresh page's initialized geometry and reserved count stable.
         unsafe {
-            alloc_debug_assert!(area.byte_len() / page_ptr.block_size().get() < (1usize << 16));
-            alloc_debug_assert!(page_ptr.reserved().get() > 0);
+            alloc_debug_assert!(
+                area.byte_len() / page_ptr.as_live().block_size().get() < (1usize << 16)
+            );
+            alloc_debug_assert!(page_ptr.as_live().reserved().get() > 0);
         }
 
         if PADDING_ENABLED || ENCODE_FREELIST {
@@ -670,22 +667,24 @@ impl HeapToken<'_> {
         // SAFETY: the caller holds the sole fresh-page capability with all metadata and keys
         // initialized above; protocol publication is excluded until activation.
         unsafe {
-            alloc_debug_assert!(!page_ptr.theap_raw().is_null());
-            alloc_debug_assert!(page_ptr.theap_raw() == page_ptr.theap().as_ptr());
-            alloc_debug_assert!(page_ptr.capacity().get() == 0);
-            alloc_debug_assert!(page_ptr.free().is_empty());
-            alloc_debug_assert!(page_ptr.used().get() == 0);
-            alloc_debug_assert!(page_ptr.is_owned());
+            alloc_debug_assert!(!page_ptr.as_held().theap_raw().is_null());
+            alloc_debug_assert!(
+                page_ptr.as_held().theap_raw() == page_ptr.as_held().theap().as_ptr()
+            );
+            alloc_debug_assert!(page_ptr.as_held().capacity().get() == 0);
+            alloc_debug_assert!(page_ptr.as_held().free().is_empty());
+            alloc_debug_assert!(page_ptr.as_held().used().get() == 0);
+            alloc_debug_assert!(page_ptr.as_live().is_owned());
             alloc_debug_assert!(
                 page_ptr.thread_free_cell().load_relaxed()
                     == ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned,)
             );
             alloc_debug_assert!(page_ptr.queue_next().is_none());
             alloc_debug_assert!(page_ptr.queue_prev().is_none());
-            alloc_debug_assert!(page_ptr.retire_expire().is_none());
-            alloc_debug_assert!(!page_ptr.has_interior_pointers());
+            alloc_debug_assert!(page_ptr.as_held().retire_expire().is_none());
+            alloc_debug_assert!(!page_ptr.as_live().has_interior_pointers());
             if ENCODE_FREELIST || PADDING_ENABLED {
-                let keys = page_ptr.keys();
+                let keys = page_ptr.as_live().keys();
                 alloc_debug_assert!(keys.as_raw()[0] != 0);
                 alloc_debug_assert!(keys.as_raw()[1] != 0);
             }
@@ -701,9 +700,7 @@ impl HeapToken<'_> {
         // consumes the sole Uninit capability exactly once with its matching owner.
         // SAFETY: the proof goes to this function's caller, whose contract ties it.
         let active = unsafe { page_uninit.initialize(self.local()) };
-        // SAFETY: the newly active page remains live and its available-list metadata is stable. Keeping
-        // this check in the assertion operand preserves assertion-only evaluation after consumption.
-        alloc_debug_assert!(unsafe { active.page().has_immediate_free() });
+        alloc_debug_assert!(active.held().has_immediate_free());
         Ok(active)
     }
 }
@@ -737,7 +734,7 @@ impl<S> OwnedAbandonedPage<S> {
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
 
-            page_ptr.ptr().set_theap(Some(target.ptr()));
+            page_ptr.set_theap(Some(target.ptr()));
             model_event!(Reclaim, page_ptr.ptr().as_ptr().addr());
 
             self.collect_free_lists(false);
@@ -774,17 +771,17 @@ pub(crate) unsafe fn page_queue_is_valid(theap: ThreadHeapLocal, pq: PageQueuePt
     let kind = unsafe { pq.kind() };
     for page_ptr in unsafe { pq.iter() } {
         alloc_debug_assert!(unsafe { page_ptr.queue_prev() } == prev);
-        if unsafe { page_ptr.is_in_full() } {
+        if unsafe { page_ptr.as_live().is_in_full() } {
             alloc_debug_assert!(kind == PageQueueKind::Full);
-        } else if unsafe { page_ptr.is_huge() } {
+        } else if unsafe { page_ptr.as_live().is_huge() } {
             alloc_debug_assert!(kind == PageQueueKind::Huge);
         } else {
             alloc_debug_assert!(
                 kind.block_size()
-                    .is_some_and(|sz| unsafe { page_ptr.block_size() } == sz)
+                    .is_some_and(|sz| unsafe { page_ptr.as_live().block_size() } == sz)
             );
         }
-        alloc_debug_assert!(unsafe { page_ptr.theap_raw() } == theap);
+        alloc_debug_assert!(unsafe { page_ptr.as_held().theap_raw() } == theap);
         if unsafe { page_ptr.queue_next() }.is_none() {
             alloc_debug_assert!(unsafe { pq.last() }.is_some_and(|last| last == page_ptr));
         }
@@ -818,7 +815,7 @@ impl ThreadHeapPtr {
     pub(super) unsafe fn page_queue_of(self, page: PagePtr) -> PageQueuePtr {
         // SAFETY: the caller keeps the page's initialized classification and geometry live and stable;
         // the helper preserves the full-then-huge-then-normal read order.
-        let bin = unsafe { page.bin() };
+        let bin = unsafe { page.as_live().bin() };
         // `PagePtr::bin` already selected the full, huge, or size-class bin; index the
         // queue table with it rather than recomputing the bin.
         // SAFETY: the bin is bounded by `PagePtr::bin`, and the caller keeps the complete
@@ -828,9 +825,10 @@ impl ThreadHeapPtr {
         // every repeated read in this assertion operand preserves its block-size, huge, then full
         // short-circuit order and assertion-only evaluation.
         alloc_debug_assert!(unsafe {
-            pq.block_size().is_some_and(|sz| page.block_size() == sz)
-                || (page.is_huge() && pq.is_huge())
-                || (page.is_in_full() && pq.is_full())
+            pq.block_size()
+                .is_some_and(|sz| page.as_live().block_size() == sz)
+                || (page.as_live().is_huge() && pq.is_huge())
+                || (page.as_live().is_in_full() && pq.is_full())
         });
         pq
     }
@@ -943,18 +941,20 @@ impl HeapToken<'_> {
             bench_diagnostics::page_queue_search(count, false, failed_extend);
             self.collect_retired_pages(false);
             let fresh = unsafe { self.alloc_fresh_page_for_queue(queue.ptr(), block_size, None) }?;
-            alloc_debug_assert!(block_size.get() == unsafe { fresh.page().block_size().get() });
+            alloc_debug_assert!(
+                block_size.get() == unsafe { fresh.page().as_live().block_size().get() }
+            );
             alloc_debug_assert!(unsafe { queue.ptr() == self.ptr().page_queue_of(fresh.page()) });
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::page_queue_fresh_allocation();
             return Some(fresh);
         };
 
-        alloc_debug_assert!(queue.ptr() == candidate.held().queue());
+        alloc_debug_assert!(queue.ptr() == unsafe { candidate.page().queue() });
         // SAFETY: the candidate is linked in this heap's `queue`.
         let queued = unsafe {
             let queued = candidate.move_to_front(self.local());
-            queued.page().reset_retire_expire();
+            queued.held().reset_retire_expire();
             model_event!(@lpage LSelect, queued.page());
             model_event!(@record_queue self.ptr(), queue.ptr());
             queued
@@ -1036,9 +1036,7 @@ impl HeapToken<'_> {
                     // only a missed chance to grow it.
                     let _ = unsafe { self.extend_page_free(avail_page.ptr()) };
                 }
-                // SAFETY: extension has completed or was skipped, and the same live selected page's
-                // retirement countdown is exclusively locally mutable before returning its witness.
-                unsafe { avail_page.ptr().reset_retire_expire() };
+                avail_page.reset_retire_expire();
                 return Some(available);
             }
         }
@@ -1258,11 +1256,11 @@ impl HeapToken<'_> {
         // bytes; the page stays live for the large-page fullness test after the pop.
         unsafe {
             let page = available.page();
-            alloc_debug_assert!(page.block_size().get() >= size);
-            alloc_debug_assert!(ptr_is_aligned(page.slice_start(), PAGE_ALIGN));
-            alloc_debug_assert!(page_map::lookup(page.start().as_ptr()) == Some(page));
+            alloc_debug_assert!(page.as_live().block_size().get() >= size);
+            alloc_debug_assert!(ptr_is_aligned(page.as_live().slice_start(), PAGE_ALIGN));
+            alloc_debug_assert!(page_map::lookup(page.as_live().start().as_ptr()) == Some(page));
             let block = local_theap.alloc_from_page(available, padded, Zeroed::No);
-            if page.block_size().get() > SMALL_MAX_OBJ_SIZE && page.is_full() {
+            if page.as_live().block_size().get() > SMALL_MAX_OBJ_SIZE && page.as_held().is_full() {
                 page.move_to_full_cold();
             }
             GenericFast::Hit(block)
@@ -1323,13 +1321,13 @@ impl HeapToken<'_> {
         unsafe {
             let page = available.page();
 
-            alloc_debug_assert!(page.block_size().get() >= size);
-            alloc_debug_assert!(ptr_is_aligned(page.slice_start(), PAGE_ALIGN));
-            alloc_debug_assert!(page_map::lookup(page.start().as_ptr()) == Some(page));
+            alloc_debug_assert!(page.as_live().block_size().get() >= size);
+            alloc_debug_assert!(ptr_is_aligned(page.as_live().slice_start(), PAGE_ALIGN));
+            alloc_debug_assert!(page_map::lookup(page.as_live().start().as_ptr()) == Some(page));
 
             let block = local_theap.alloc_from_page(available, layout.padded(), zeroed);
 
-            if page.block_size().get() > SMALL_MAX_OBJ_SIZE && page.is_full() {
+            if page.as_live().block_size().get() > SMALL_MAX_OBJ_SIZE && page.as_held().is_full() {
                 page.move_to_full_queue(page.queue());
             }
             Some(block)

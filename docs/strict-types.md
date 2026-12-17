@@ -70,6 +70,23 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   outside the normal queues. Code that holds only a `ThreadHeapPtr` (TLS
   lookups, initialization, teardown) makes the one promise
   `ThreadHeapPtr::as_ref` asks for.
+- A page is read through a reference too. `Page`'s field types say who writes
+  each field once the page is published: plain fields are fixed at set-up,
+  atomics are written by any thread, `Cell`s by the thread that holds the page,
+  and the queue links are `UnsafeCell` slots for the queue and list kernels. A
+  capability that holds its page lends a `HeldPage`, which dereferences to
+  `&Page`: every field reads safely. One that only keeps the page live lends a
+  `PageRef`, which dereferences to `&SharedPage`: the fixed and atomic fields.
+  Both views keep the raw handle and lend the reference one use at a time,
+  because the code that releases a page frees its metadata through that
+  handle. Writing a held field is an `unsafe` method of `Page` only when
+  unsafe code relies on the value (a free list must belong to its page, `used`
+  must count its blocks); its contract is about the value alone. `PagePtr`
+  keeps what a reference cannot do: set-up and release writes of the fixed
+  fields, the queue links, and the atomic words for the protocols that publish
+  a page. Code that has only a `PagePtr` makes one promise, with
+  `PagePtr::as_held` or `PagePtr::as_live`. The empty-page sentinel is not a
+  set-up page and is reached only as a `PagePtr`.
 - A thread's local data is a plain `&'t Tld` from `ThreadHeapLocal::tld()`.
   Once a TLD is published only its thread-heap list (under its lock) and the
   main thread's id (an atomic) change, so its accessors are ordinary `&self`

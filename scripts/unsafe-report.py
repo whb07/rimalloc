@@ -8,8 +8,9 @@ then carry `#![deny(unsafe_code)]`, which the compiler enforces. This script
 only reports: lexical counts are a guide to the remaining work, not a safety
 result. The figures that track what callers still have to promise are the
 allocator's own `unsafe fn` count (everything but the boundary), the places a
-capability is minted unchecked, and the places a capability is turned back
-into a raw handle (`.ptr().`).
+capability is minted unchecked, the places a raw page handle is read as a held
+or live page on the caller's word (`.as_held()`, `.as_live()`), and the places
+a capability is turned back into a raw handle (`.ptr().`).
 
     scripts/unsafe-report.py            per-module table, then totals
     scripts/unsafe-report.py --summary  totals only (for commit messages)
@@ -80,6 +81,7 @@ MINT = re.compile(
     rf"\b(?:{'|'.join(CAPABILITIES)})(?:::<[^>]*>)?::new_unchecked\(|\bHeapToken::new\("
 )
 RAW_ESCAPE = re.compile(r"\.ptr\(\)\s*\.")
+RAW_VIEW = re.compile(r"\.as_(?:held|live)\(\)")
 
 PATTERNS = {
     "fn": re.compile(r"\bunsafe\s+fn\b"),
@@ -129,7 +131,7 @@ def denies_unsafe(path: pathlib.Path) -> bool:
 def main() -> int:
     summary = "--summary" in sys.argv[1:]
     rows = []
-    mints = escapes = 0
+    mints = escapes = views = 0
     for source in SOURCES:
         for path in sorted(source.rglob("*.rs")):
             if is_test_file(path):
@@ -142,6 +144,7 @@ def main() -> int:
             if side_of(relative) != "boundary":
                 mints += len(MINT.findall(prod))
                 escapes += len(RAW_ESCAPE.findall(prod))
+                views += len(RAW_VIEW.findall(prod))
 
     totals = {side: dict.fromkeys(PATTERNS, 0) for side in ("boundary", "kernel", "outside")}
     for relative, counts, _ in rows:
@@ -176,7 +179,10 @@ def main() -> int:
     print(line("kernel", totals["kernel"]))
     print(line("outside", totals["outside"]))
     print(line("allocator", own) + "  (kernel + outside)")
-    print(f"capability mints {mints}, raw `.ptr().` escapes {escapes}  (allocator)")
+    print(
+        f"capability mints {mints}, raw page views {views}, "
+        f"raw `.ptr().` escapes {escapes}  (allocator)"
+    )
     denied = [r for r, _, d in rows if d]
     zero_outside = [
         r for r, c, d in rows if side_of(r) == "outside" and not d and not any(c.values())

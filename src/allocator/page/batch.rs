@@ -73,7 +73,7 @@ unsafe fn scan_detached_chain_impl<const VALIDATE_BLOCKS: bool>(
     let validated_range = if VALIDATE_BLOCKS {
         // SAFETY: the caller supplies initialized, stable page geometry and
         // block backing for the duration of this uniquely detached chain scan.
-        let Some(layout) = (unsafe { PageBlockLayout::from_current_page(page) }) else {
+        let Some(layout) = (unsafe { PageBlockLayout::from_current_page(&page.as_live()) }) else {
             return Err(unsafe { classify_foreign_link(page, head) });
         };
         let Some(range) = layout.nonempty_range(0, capacity.as_usize()) else {
@@ -194,10 +194,12 @@ impl RemoteFreeBatch {
         alloc_debug_assert!(owner == self.0.page);
         unsafe { self.0.tail.set_next(owner, current.head()) };
         unsafe {
-            owner.set_local_free(LocalFreeList::from_head(self.0.head));
-            let used = owner.used();
+            owner
+                .as_held()
+                .set_local_free(LocalFreeList::from_head(self.0.head));
+            let used = owner.as_held().used();
             alloc_debug_assert!(used.get() >= self.0.len.get());
-            owner.set_used(UsedBlockCount::new(
+            owner.as_held().set_used(UsedBlockCount::new(
                 used.get().wrapping_sub(self.0.len.get()),
             ));
         }
@@ -229,15 +231,15 @@ pub(crate) unsafe fn detach_local_free_batch<O: PageFreeListOwner>(
     owner: &O,
 ) -> Result<Option<LocalFreeBatch>, BatchValidationError> {
     let page = owner.page();
-    let local = unsafe { page.local_free() };
+    let local = unsafe { page.as_held().local_free() };
     let Some(head) = local.head() else {
         return Ok(None);
     };
-    let capacity = unsafe { page.capacity() };
+    let capacity = unsafe { page.as_held().capacity() };
     let core = unsafe { scan_detached_chain_impl::<VALIDATE_BATCH_BLOCKS>(page, head, capacity) }?;
     #[cfg(feature = "bench-diagnostics")]
     bench_diagnostics::local_tail_scan(core.len.get() as usize);
-    unsafe { page.set_local_free(LocalFreeList::empty()) };
+    unsafe { page.as_held().set_local_free(LocalFreeList::empty()) };
     Ok(Some(LocalFreeBatch(core)))
 }
 

@@ -8,8 +8,8 @@ use super::bins::{bin_from_block_size, direct_bin_from_size};
 use super::model::{Page, PagePtr};
 use super::{ActivePage, FullPage};
 use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_SIZE, SMALL_SIZE_MAX};
-use crate::allocator::init::empty_page;
 use crate::allocator::model_trace::model_event;
+use crate::allocator::page::empty_page;
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{Bin, BlockSize, DirectBin};
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
@@ -544,12 +544,12 @@ impl<'h> QueuedPage<'h, NormalQueue> {
     #[inline(always)]
     pub(crate) unsafe fn into_full(self) -> FullPage<'h> {
         unsafe {
-            let to = self.page.theap().as_ref().page_queue(Bin::FULL);
+            let to = self.page.as_held().theap().as_ref().page_queue(Bin::FULL);
             to.enqueue_from(self.queue, self.page);
-            self.page.set_in_full(true);
+            self.page.as_held().set_in_full(true);
             model_event!(@lpage LToFull, self.page);
-            model_event!(@record_queue self.page.theap(), self.queue);
-            model_event!(@record_queue self.page.theap(), to);
+            model_event!(@record_queue self.page.as_held().theap(), self.queue);
+            model_event!(@record_queue self.page.as_held().theap(), to);
             FullPage::new_unchecked(self.page)
         }
     }
@@ -581,7 +581,7 @@ impl<'h> QueuedPage<'h, FullQueue> {
         page: FullPage<'h>,
         queue: FullPageQueue,
     ) -> Result<Self, FullPage<'h>> {
-        if unsafe { queue.ptr().contains(page.page()) && page.page().is_in_full() } {
+        if unsafe { queue.ptr().contains(page.page()) && page.page().as_live().is_in_full() } {
             Ok(Self {
                 page: page.page(),
                 queue: queue.ptr(),
@@ -601,17 +601,17 @@ impl<'h> QueuedPage<'h, FullQueue> {
     pub(crate) unsafe fn unfull(self) -> ActivePage<'h> {
         unsafe {
             let page = self.page;
-            let bin = if page.is_huge() {
+            let bin = if page.as_live().is_huge() {
                 Bin::HUGE
             } else {
-                bin_from_block_size(page.block_size())
+                bin_from_block_size(page.as_live().block_size())
             };
-            let to = page.theap().as_ref().page_queue(bin);
+            let to = page.as_held().theap().as_ref().page_queue(bin);
             to.enqueue_from(self.queue, page);
-            page.set_in_full(false);
+            page.as_held().set_in_full(false);
             model_event!(@lpage LUnfull, page);
-            model_event!(@record_queue page.theap(), self.queue);
-            model_event!(@record_queue page.theap(), to);
+            model_event!(@record_queue page.as_held().theap(), self.queue);
+            model_event!(@record_queue page.as_held().theap(), to);
             ActivePage::new_unchecked(page)
         }
     }
@@ -742,11 +742,11 @@ impl PageQueuePtr {
             alloc_debug_assert!(self.count() >= 1);
             alloc_debug_assert!(
                 self.block_size()
-                    .is_some_and(|sz| page_ptr.block_size() == sz)
-                    || (page_ptr.is_huge() && self.is_huge())
-                    || (page_ptr.is_in_full() && self.is_full())
+                    .is_some_and(|sz| page_ptr.as_live().block_size() == sz)
+                    || (page_ptr.as_live().is_huge() && self.is_huge())
+                    || (page_ptr.as_live().is_in_full() && self.is_full())
             );
-            page_ptr.theap()
+            page_ptr.as_held().theap()
         };
 
         // SAFETY: the successful preflight and function contract give exclusive local ownership of
@@ -761,7 +761,7 @@ impl PageQueuePtr {
             }
             theap_ptr.as_ref().dec_page_count();
             self.decrement_count();
-            page_ptr.set_in_full(false);
+            page_ptr.as_held().set_in_full(false);
             model_event!(@lpage LRemove, page_ptr);
             model_event!(@record_queue theap_ptr, self);
         }
@@ -792,17 +792,17 @@ impl PageQueuePtr {
             alloc_debug_assert!(from.count() >= 1);
             #[cfg(debug_assertions)]
             {
-                let bsize = page_ptr.block_size();
+                let bsize = page_ptr.as_live().block_size();
                 let to_bsize = self.block_size();
                 let from_bsize = from.block_size();
                 alloc_debug_assert!(
                     (to_bsize == Some(bsize) && (from_bsize == Some(bsize) || from.is_full()))
                         || (from_bsize == Some(bsize) && self.is_full())
-                        || (page_ptr.is_huge() && (self.is_huge() || self.is_full()))
+                        || (page_ptr.as_live().is_huge() && (self.is_huge() || self.is_full()))
                 );
             }
 
-            page_ptr.theap()
+            page_ptr.as_held().theap()
         };
 
         // SAFETY: the preflight snapshot describes the page's unique source
@@ -819,7 +819,7 @@ impl PageQueuePtr {
 
             self.increment_count();
             if let Some(last) = self.last() {
-                alloc_debug_assert!(theap_ptr == last.theap());
+                alloc_debug_assert!(theap_ptr == last.as_held().theap());
             }
             if self.push_back_node(page_ptr) {
                 theap_ptr.sync_direct_cache(self);
@@ -850,7 +850,7 @@ impl PagePtr {
         // complete finite link topology live and stable. Resolve the owner, derive the queue, then
         // validate exact membership in that order as one coherent non-owning lookup epoch.
         unsafe {
-            let theap = self.theap();
+            let theap = self.as_held().theap();
             theap.page_queue_of(self)
         }
     }
@@ -873,19 +873,21 @@ impl ThreadHeapLocal<'_> {
         // SAFETY: the contract keeps the live page, owning heap, destination queue, classification,
         // and existing topology stable while this read-only preflight verifies the insertion domain.
         unsafe {
-            alloc_debug_assert!(page.theap() == self.ptr());
+            alloc_debug_assert!(page.as_held().theap() == self.ptr());
             alloc_debug_assert!(!queue.contains(page));
             alloc_debug_assert!(
-                queue.block_size().is_some_and(|sz| page.block_size() == sz)
-                    || (page.is_huge() && queue.is_huge())
-                    || (page.is_in_full() && queue.is_full())
+                queue
+                    .block_size()
+                    .is_some_and(|sz| page.as_live().block_size() == sz)
+                    || (page.as_live().is_huge() && queue.is_huge())
+                    || (page.as_live().is_in_full() && queue.is_full())
             );
         }
 
         // SAFETY: the successful preflight and function contract give exclusive local ownership of
         // every affected link, flag, queue/count, cache, and heap-count field.
         unsafe {
-            page.set_in_full(queue.is_full());
+            page.as_held().set_in_full(queue.is_full());
             let front_changed = if at_end {
                 queue.push_back_node(page)
             } else {
@@ -1088,7 +1090,7 @@ impl<'h> QueuedPage<'h, NormalQueue> {
         // flag. The typed witness remains the sole membership capability for the same page and queue.
         unsafe {
             alloc_debug_assert!(first.queue_prev().is_none());
-            if page_ptr.queue_prev().is_none() {
+            if page_ptr.ptr().queue_prev().is_none() {
                 alloc_debug_assert!(false);
                 return self;
             }
@@ -1109,7 +1111,7 @@ mod tests {
     use core::ptr::NonNull;
 
     use super::*;
-    use crate::allocator::init::empty_page;
+    use crate::allocator::page::empty_page;
     use crate::allocator::page::{Page, PageFlags, PageOwnerId, PageThreadId, ThreadId};
     use crate::allocator::scalar::Bin;
     use crate::allocator::thread_heap::ThreadHeap;
@@ -1183,7 +1185,7 @@ mod tests {
             assert_eq!(tail.queue_next(), None);
             assert_eq!(middle.queue_prev(), None);
             assert_eq!(middle.queue_next(), None);
-            assert!(!middle.is_in_full());
+            assert!(!middle.as_live().is_in_full());
             assert_eq!(owner.direct_page(direct_idx), first);
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 4);
 
@@ -1220,7 +1222,7 @@ mod tests {
             assert_eq!(owner.direct_page(direct_idx), empty_page());
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 1);
 
-            full_page.set_in_full(true);
+            full_page.as_held().set_in_full(true);
             full_page.set_queue_prev(None);
             full_page.set_queue_next(None);
             full.set_first(Some(full_page));
@@ -1233,7 +1235,7 @@ mod tests {
             assert_eq!(full.count(), 0);
             assert_eq!(full_page.queue_prev(), None);
             assert_eq!(full_page.queue_next(), None);
-            assert!(!full_page.is_in_full());
+            assert!(!full_page.as_live().is_in_full());
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 0);
         }
     }
@@ -1293,7 +1295,7 @@ mod tests {
             assert_eq!(front.count(), 1);
             assert_eq!(front_first.queue_prev(), None);
             assert_eq!(front_first.queue_next(), None);
-            assert!(!front_first.is_in_full());
+            assert!(!front_first.as_live().is_in_full());
             assert_eq!(
                 owner.direct_page(direct_bin_from_size(front_size.get())),
                 front_first
@@ -1308,7 +1310,7 @@ mod tests {
             assert_eq!(front_second.queue_next(), Some(front_first));
             assert_eq!(front_first.queue_prev(), Some(front_second));
             assert_eq!(front_first.queue_next(), None);
-            assert!(!front_second.is_in_full());
+            assert!(!front_second.as_live().is_in_full());
             assert_eq!(
                 owner.direct_page(direct_bin_from_size(front_size.get())),
                 front_second
@@ -1321,7 +1323,7 @@ mod tests {
             assert_eq!(tail.count(), 1);
             assert_eq!(tail_first.queue_prev(), None);
             assert_eq!(tail_first.queue_next(), None);
-            assert!(!tail_first.is_in_full());
+            assert!(!tail_first.as_live().is_in_full());
             assert_eq!(
                 owner.direct_page(direct_bin_from_size(tail_size.get())),
                 tail_first
@@ -1336,7 +1338,7 @@ mod tests {
             assert_eq!(tail_first.queue_next(), Some(tail_second));
             assert_eq!(tail_second.queue_prev(), Some(tail_first));
             assert_eq!(tail_second.queue_next(), None);
-            assert!(!tail_second.is_in_full());
+            assert!(!tail_second.as_live().is_in_full());
             assert_eq!(
                 owner.direct_page(direct_bin_from_size(tail_size.get())),
                 tail_first
@@ -1413,11 +1415,11 @@ mod tests {
             assert_eq!(full.count(), 1);
             assert_eq!(middle.queue_prev(), None);
             assert_eq!(middle.queue_next(), None);
-            assert!(!middle.is_in_full());
+            assert!(!middle.as_live().is_in_full());
             assert_eq!(owner.direct_page(direct_idx), first);
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 3);
 
-            middle.set_in_full(true);
+            middle.as_held().set_in_full(true);
             normal.enqueue_from(full, middle);
 
             assert_eq!(full.first(), None);
@@ -1432,10 +1434,10 @@ mod tests {
             assert_eq!(last.queue_next(), Some(middle));
             assert_eq!(middle.queue_prev(), Some(last));
             assert_eq!(middle.queue_next(), None);
-            assert!(middle.is_in_full());
+            assert!(middle.as_live().is_in_full());
             assert_eq!(owner.direct_page(direct_idx), first);
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 3);
-            middle.set_in_full(false);
+            middle.as_held().set_in_full(false);
         }
     }
 

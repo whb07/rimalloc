@@ -2,7 +2,7 @@
 
 use super::{FreePathKind, ThreadId};
 use crate::allocator::block::atomic::{PublishedRemoteHead, RemotePushResult};
-use crate::allocator::block::{AvailableFreeList, BlockPtr, LocalFreeList};
+use crate::allocator::block::{AtomicThreadFree, AvailableFreeList, BlockPtr, LocalFreeList};
 use crate::allocator::block::{DetachedRemoteList, set_block_next_with_keys};
 use crate::allocator::free::validation::{FreeBlock, PoppedBlock};
 use crate::allocator::model_trace::model_event;
@@ -31,9 +31,9 @@ pub(crate) trait PageFreeListOwner {
         // empty. Preserve the allocator publication order: publish free, clear
         // local_free, then clear zero status.
         unsafe {
-            page.set_free(local.into_available());
-            page.set_local_free(LocalFreeList::empty());
-            page.set_free_is_zero(false);
+            page.as_held().set_free(local.into_available());
+            page.as_held().set_local_free(LocalFreeList::empty());
+            page.as_held().set_free_is_zero(false);
         }
         model_event!(MoveLocal, page.as_ptr().addr());
     }
@@ -50,8 +50,8 @@ pub(crate) trait PageFreeListOwner {
         // SAFETY: the caller proves exclusive access and that `available` is this
         // page's new non-empty recycled list. Preserve free-before-flag ordering.
         unsafe {
-            page.set_free(available);
-            page.set_free_is_zero(false);
+            page.as_held().set_free(available);
+            page.as_held().set_free_is_zero(false);
         }
     }
 
@@ -441,7 +441,7 @@ impl OwnedAbandonedPage {
     pub(crate) unsafe fn into_all_free_for_destroy(self) -> AllFreePage<'static, Abandoned> {
         // SAFETY: the claim gives exclusive access to the count; the caller
         // ensures no block still counted is used again.
-        unsafe { self.page().set_used(UsedBlockCount::new(0)) };
+        unsafe { self.held().set_used(UsedBlockCount::new(0)) };
         AllFreePage {
             page: PageHandle {
                 ptr: self.page(),
@@ -460,8 +460,9 @@ impl<'h> AvailablePage<'h> {
         let page = self.page();
         let (block, next) = unsafe { AvailableFreeList::pop_one_raw(self) };
         unsafe {
-            page.set_free_raw(next);
-            page.set_used(page.used().increment_wrapping());
+            page.as_held().set_free_raw(next);
+            page.as_held()
+                .set_used(page.as_held().used().increment_wrapping());
         }
         model_event!(
             Alloc,
@@ -524,7 +525,8 @@ impl ForeignPage {
         let mut expected = atomic_tf.load_relaxed();
         let (previous, published) = loop {
             unsafe { set_block_next_with_keys(page_ptr.ptr(), block, expected.head(), keys) };
-            match atomic_tf.try_push(expected, block) {
+            // SAFETY: the page is live until this push publishes the block.
+            match unsafe { AtomicThreadFree::try_push(atomic_tf, expected, block) } {
                 RemotePushResult::Published { previous, head } => break (previous, head),
                 RemotePushResult::Retry { observed } => expected = observed,
             }
@@ -616,7 +618,7 @@ impl<'h> LocalPage<'h> {
             } else {
                 used
             };
-            page.ptr().set_used(used);
+            page.set_used(used);
             used
         };
         model_event!(Free, page.ptr().as_ptr().addr(), index, used.get());

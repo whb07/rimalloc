@@ -12,13 +12,13 @@ use crate::allocator::alloc::GuardedSampler;
 use crate::allocator::arena::{PurgeMode, VisitScope, meta};
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, PAGES_DIRECT};
 use crate::allocator::heap::{HeapMeta, HeapPtr, HeapRef, Subproc};
-use crate::allocator::init::{default_theap, empty_page, empty_theap, subproc_stats};
+use crate::allocator::init::{default_theap, empty_theap, subproc_stats};
 use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::page::{
     AvailablePage, FullPageQueue, LocalClass, LocalPage, NormalPageQueue, Page, PagePtr, PageQueue,
-    PageQueuePtr, ThreadId, direct_bin_from_padded,
+    PageQueuePtr, ThreadId, direct_bin_from_padded, empty_page,
 };
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{
@@ -967,7 +967,7 @@ impl ThreadHeapPtr {
             // SAFETY: the safe loop bounds keep `i` within the selected fixed-bin range.
             let queue = unsafe { self.as_ref().page_queue(Bin::new_unchecked(i as u16)) };
             for current in unsafe { queue.iter() } {
-                alloc_debug_assert!(unsafe { current.theap() } == self);
+                alloc_debug_assert!(unsafe { current.as_held().theap() } == self);
                 if crate::internal::DEBUG_MODE {
                     count += 1;
                 }
@@ -986,7 +986,7 @@ impl HeapToken<'_> {
         // epoch permit validation, construction of the sole local capability, and
         // collection of the remote list into local page state in this exact order.
         let local_page = unsafe {
-            alloc_debug_assert!(page.theap() == self.ptr());
+            alloc_debug_assert!(page.as_held().theap() == self.ptr());
             let local_page = LocalPage::new_unchecked(page);
             local_page.collect_free_lists(collect >= CollectMode::Force);
             local_page
@@ -1305,10 +1305,10 @@ impl ThreadHeapPtr {
                     let _ = page_ptr.thread_free_cell().claim_ownership();
                     page_ptr.set_queue_next(None);
                     page_ptr.set_queue_prev(None);
-                    page_ptr.set_in_full(false);
-                    page_ptr.set_theap(None);
+                    page_ptr.as_held().set_in_full(false);
+                    page_ptr.as_held().set_theap(None);
                     self.as_ref().stats().pages_abandoned.increase(1);
-                    if !page_ptr.memid().is_arena() {
+                    if !page_ptr.as_live().memid().is_arena() {
                         heap_ptr.as_ref().push_os_abandoned(page_ptr);
                     }
                 }
@@ -1719,11 +1719,11 @@ mod tests {
             let second = PagePtr::new_unchecked(second_raw);
             let full = PagePtr::new_unchecked(full_raw);
             for page in [first, second] {
-                page.set_theap_raw(theap_raw);
+                page.as_held().set_theap_raw(theap_raw);
                 page.set_block_size_raw(block_size.get());
                 page.thread_id_cell().store_raw(active_owner);
             }
-            full.set_theap_raw(theap_raw);
+            full.as_held().set_theap_raw(theap_raw);
             full.set_block_size_raw(block_size.get());
             full.thread_id_cell().store_raw(full_owner);
             first.set_queue_prev(None);

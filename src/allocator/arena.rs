@@ -874,8 +874,8 @@ impl HeapToken<'_> {
             // one matching abandoned page; this epoch projects and records it.
             let owned_page = unsafe {
                 let page = arena.page_at_slice(slice_index);
-                alloc_debug_assert!(page.is_owned());
-                alloc_debug_assert!(page.is_abandoned());
+                alloc_debug_assert!(page.as_live().is_owned());
+                alloc_debug_assert!(page.as_live().is_abandoned());
                 alloc_debug_assert!(heap_ptr.has_page(arena, page));
                 heap_ptr
                     .abandoned_count_cell(bin)
@@ -1190,10 +1190,10 @@ impl HeapToken<'_> {
         };
         // SAFETY: the freshly initialized page's available-list head is readable
         // and remains transaction-exclusive before registration.
-        alloc_debug_assert!(unsafe { page_ptr.free().is_empty() });
+        alloc_debug_assert!(unsafe { page_ptr.as_held().free().is_empty() });
         // SAFETY: the freshly initialized page geometry remains stable and its
         // recorded slice start must match the transaction backing.
-        alloc_debug_assert!(unsafe { page_ptr.slice_start() } == slice_start);
+        alloc_debug_assert!(unsafe { page_ptr.as_live().slice_start() } == slice_start);
 
         // SAFETY: the fresh page is transaction-exclusive and not yet registered
         // in `page_map` or `pages_abandoned`; initialize `xthread_free` directly to
@@ -1216,14 +1216,14 @@ impl HeapToken<'_> {
         unsafe {
             let stats = self.stats();
             stats.pages.increase(1);
-            let stats_bin = page_ptr.stats_bin();
+            let stats_bin = page_ptr.as_live().stats_bin();
             stats.page_bins[stats_bin].increase(1);
         };
 
         alloc_debug_assert!(ptr_is_aligned(
             // SAFETY: registration keeps the initialized page geometry live and
             // stable through this alignment validation.
-            unsafe { page_ptr.slice_start() },
+            unsafe { page_ptr.as_live().slice_start() },
             PAGE_ALIGN
         ));
         // SAFETY: registration keeps the initialized page start and page-map entry
@@ -1232,10 +1232,12 @@ impl HeapToken<'_> {
         // SAFETY: registration published this live initialized page in the page map with claimed
         // abandoned ownership and stable block size.
         unsafe {
-            alloc_debug_assert!(page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr));
-            alloc_debug_assert!(page_ptr.block_size().get() == block_size_raw);
-            alloc_debug_assert!(page_ptr.is_abandoned());
-            alloc_debug_assert!(page_ptr.is_owned());
+            alloc_debug_assert!(
+                page_map::lookup(page_ptr.as_live().start().as_ptr()) == Some(page_ptr)
+            );
+            alloc_debug_assert!(page_ptr.as_live().block_size().get() == block_size_raw);
+            alloc_debug_assert!(page_ptr.as_live().is_abandoned());
+            alloc_debug_assert!(page_ptr.as_live().is_owned());
         }
 
         if crate::pal::HAS_TRANSPARENT_HUGE_PAGES && memid.is_arena() {
@@ -1286,7 +1288,7 @@ impl HeapToken<'_> {
                 // SAFETY: failed initialization returns the same live, registered,
                 // detached page with no used blocks; returning its owner to the
                 // abandoned state preserves the claimed thread-free owner bit.
-                unsafe { page_ptr.set_theap(None) };
+                unsafe { page_ptr.as_held().set_theap(None) };
                 model_event!(Abandon, page_ptr.as_ptr().addr());
                 // SAFETY: the failed-init page remains registered with stable MemId
                 // and geometry, has no used blocks or queue links, and the owner
@@ -1335,7 +1337,7 @@ impl HeapToken<'_> {
         // SAFETY: the registered uninitialized page keeps its initialized memid
         // readable until the consuming initialization or cleanup below.
         alloc_debug_assert!(
-            unsafe { page_uninit.ptr().memid().as_arena() }
+            unsafe { page_uninit.ptr().as_live().memid().as_arena() }
                 .is_none_or(|a| a.range().count() == slice_count)
         );
         // SAFETY: the regular-allocation contract keeps the current thread heap
@@ -1370,7 +1372,7 @@ impl HeapToken<'_> {
         let page_ptr = page_uninit.ptr();
         // SAFETY: the registered uninitialized singleton keeps its reserved-count
         // metadata live and readable until consuming initialization or cleanup.
-        alloc_debug_assert!(unsafe { page_ptr.reserved().get() == 1 });
+        alloc_debug_assert!(unsafe { page_ptr.as_live().reserved().get() == 1 });
         // SAFETY: the singleton-allocation contract keeps the current thread heap
         // and returned registered page stable through consuming init-or-cleanup.
         unsafe { self.finish_fresh_page(page_uninit) }.map(ArenaPageAllocation::Active)
@@ -1409,20 +1411,20 @@ impl HeapToken<'_> {
         alloc_debug_assert!(ptr_is_aligned(
             // SAFETY: either returned capability keeps this live page's initialized
             // arena geometry readable through validation.
-            unsafe { page_ptr.slice_start() },
+            unsafe { page_ptr.as_live().slice_start() },
             PAGE_ALIGN
         ));
         // SAFETY: either returned capability keeps its initialized page start and
         // page-map association live for validation.
         alloc_debug_assert!(unsafe {
-            page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr)
+            page_map::lookup(page_ptr.as_live().start().as_ptr()) == Some(page_ptr)
         });
         alloc_debug_assert!(
             block_alignment_raw <= PAGE_MAX_OVERALLOC_ALIGN
                 || ptr_is_aligned(
                     // SAFETY: either returned capability keeps this initialized
                     // page start readable for the requested alignment check.
-                    unsafe { page_ptr.start().as_ptr() },
+                    unsafe { page_ptr.as_live().start().as_ptr() },
                     block_alignment_raw
                 )
         );
@@ -1471,7 +1473,7 @@ impl<'h, S> AllFreePage<'h, S> {
             alloc_debug_assert!(page_ptr.all_free());
             alloc_debug_assert!(page_ptr.is_abandoned());
             alloc_debug_assert!(
-                page_ptr.ptr().queue_next().is_none() && page_ptr.queue_prev().is_none()
+                page_ptr.ptr().queue_next().is_none() && page_ptr.ptr().queue_prev().is_none()
             );
         }
         let arena_membership = if page_ptr.memid().is_arena() {
@@ -1533,6 +1535,12 @@ impl<'h, S> AllFreePage<'h, S> {
         if crate::pal::HAS_TRANSPARENT_HUGE_PAGES && arena_membership.is_some() {
             thp_pages_removed(unsafe { page_ptr.ptr().full_size() }.get());
         }
+        // The page's backing, read while its metadata still describes a page:
+        // an arena page's metadata slot is given up below.
+        let slice_start = page_ptr.slice_start();
+        // SAFETY: the page is still live, with its memory identity set.
+        let full_size = unsafe { page_ptr.ptr().full_size() }.get();
+        let memid = page_ptr.memid();
         if let Some(membership) = arena_membership {
             let arena = membership.arena();
             let range = membership.range();
@@ -1557,19 +1565,15 @@ impl<'h, S> AllFreePage<'h, S> {
                 alloc_debug_assert!(arena.slices_committed().all_set(slice_index, slice_count));
             }
             // SAFETY: every arena page stores separated metadata in `pages_meta`;
-            // clear its block size immediately before releasing the backing.
+            // clear its block size immediately before releasing the backing. No
+            // view of the page is used after this: the slot no longer holds one.
             unsafe { page_ptr.ptr().set_block_size_raw(0) };
         }
         // SAFETY: all registration and arena publication has been removed in the
-        // required order. Materialize slice start, full size, then MemId in the
-        // original call expression, consume the backing once, and terminalize the
-        // all-free capability without any subsequent page access.
+        // required order. Consume the backing once, and terminalize the all-free
+        // capability without any subsequent page access.
         unsafe {
-            free_slices(
-                page_ptr.slice_start(),
-                page_ptr.ptr().full_size().get(),
-                page_ptr.memid(),
-            );
+            free_slices(slice_start, full_size, memid);
             self.into_destroyed_after_arena_free()
         }
     }
@@ -1598,17 +1602,19 @@ impl OwnedAbandonedPage {
         unsafe {
             // Validate eligibility and the caller's decoded arena identity.
             let page_ptr = self.page();
-            alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
-            alloc_debug_assert!(page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr));
-            alloc_debug_assert!(page_ptr.is_owned());
-            alloc_debug_assert!(page_ptr.is_abandoned());
-            alloc_debug_assert!(!page_ptr.is_abandoned_mapped());
-            alloc_debug_assert!(!page_ptr.is_full());
-            alloc_debug_assert!(!page_ptr.all_free());
-            alloc_debug_assert!(!page_ptr.is_singleton());
+            alloc_debug_assert!(ptr_is_aligned(page_ptr.as_live().slice_start(), PAGE_ALIGN));
+            alloc_debug_assert!(
+                page_map::lookup(page_ptr.as_live().start().as_ptr()) == Some(page_ptr)
+            );
+            alloc_debug_assert!(page_ptr.as_live().is_owned());
+            alloc_debug_assert!(page_ptr.as_live().is_abandoned());
+            alloc_debug_assert!(!page_ptr.as_live().is_abandoned_mapped());
+            alloc_debug_assert!(!page_ptr.as_held().is_full());
+            alloc_debug_assert!(!page_ptr.as_held().all_free());
+            alloc_debug_assert!(!page_ptr.as_live().is_singleton());
 
-            alloc_debug_assert!(page_ptr.memid().as_arena() == Some(arena_memid));
-            if page_ptr.is_full() || page_ptr.is_abandoned_mapped() {
+            alloc_debug_assert!(page_ptr.as_live().memid().as_arena() == Some(arena_memid));
+            if page_ptr.as_held().is_full() || page_ptr.as_live().is_abandoned_mapped() {
                 return Err(self);
             }
 

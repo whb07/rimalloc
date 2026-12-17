@@ -190,7 +190,7 @@ impl DetachedRemoteList {
         let Some(head) = self.0 else {
             return Ok(None);
         };
-        let (capacity, used) = unsafe { (page.capacity(), page.used()) };
+        let (capacity, used) = unsafe { (page.as_held().capacity(), page.as_held().used()) };
         unsafe { RemoteFreeBatch::from_detached(page, head, capacity, used) }.map(Some)
     }
 }
@@ -225,14 +225,29 @@ impl AtomicThreadFree {
         self.0.store(word.raw(), Ordering::Relaxed);
     }
 
+    /// Try to publish `block` as the new head of the remote free list.
+    ///
+    /// This takes the word's address, not `&self`: the moment the exchange
+    /// succeeds the page's owner may free the page, word included, and a
+    /// reference argument would have to stay valid until this returns. The
+    /// reference made here lives only for the exchange itself.
+    ///
+    /// # Safety
+    /// `this` must point to a live thread-free word until the exchange
+    /// succeeds.
     #[inline(always)]
-    pub(crate) fn try_push(&self, expected: ThreadFreeWord, block: BlockPtr) -> RemotePushResult {
+    pub(crate) unsafe fn try_push(
+        this: *const Self,
+        expected: ThreadFreeWord,
+        block: BlockPtr,
+    ) -> RemotePushResult {
         let new_tf = ThreadFreeWord::from_parts(Some(block), ThreadFreeOwner::Owned);
         // Success requires `AcqRel`: `Release` publishes `block->next` to the
         // owner's `detach_head`, and `Acquire` consumes prior owner mutations
         // when the push claims an unowned abandoned page. Failure only reloads
         // the head to retry without dereferencing it, so `Relaxed` suffices.
-        match self.0.compare_exchange_weak(
+        // SAFETY: the word is live until the exchange succeeds.
+        match unsafe { &(*this).0 }.compare_exchange_weak(
             expected.raw(),
             new_tf.raw(),
             Ordering::AcqRel,
@@ -257,13 +272,24 @@ impl AtomicThreadFree {
     /// publishes the owner's plain page-field mutations to the next thread that
     /// claims ownership; failure only signals the caller to collect via
     /// `detach_head` (`Acquire`), so `Relaxed` suffices on failure).
+    ///
+    /// Like [`Self::try_push`] this takes the word's address: once the owned
+    /// bit is clear another thread may claim the page and free it.
+    ///
+    /// # Safety
+    /// `this` must point to a live thread-free word until the exchange
+    /// succeeds.
     #[inline]
-    pub(crate) fn release_ownership(&self, expected: ThreadFreeWord) -> Result<(), ThreadFreeWord> {
+    pub(crate) unsafe fn release_ownership(
+        this: *const Self,
+        expected: ThreadFreeWord,
+    ) -> Result<(), ThreadFreeWord> {
         if !expected.is_owned() {
             return Err(expected);
         }
         let new = expected.with_owner(ThreadFreeOwner::Unowned);
-        self.0
+        // SAFETY: the word is live until the exchange succeeds.
+        unsafe { &(*this).0 }
             .compare_exchange_weak(
                 expected.raw(),
                 new.raw(),
@@ -398,13 +424,13 @@ mod tests {
         assert!(field.load_relaxed().is_owned());
         assert!(!field.claim_ownership());
         let mut expected = field.load_relaxed();
-        while let Err(observed) = field.release_ownership(expected) {
+        while let Err(observed) = unsafe { AtomicThreadFree::release_ownership(&field, expected) } {
             assert!(observed.is_owned());
             expected = observed;
         }
         assert!(!field.load_relaxed().is_owned());
         let expected = field.load_relaxed();
-        assert!(field.release_ownership(expected).is_err());
+        assert!(unsafe { AtomicThreadFree::release_ownership(&field, expected) }.is_err());
     }
 
     #[test]
@@ -434,7 +460,7 @@ mod tests {
         let field = unsafe { page.thread_free_cell() };
 
         let published = loop {
-            match field.try_push(initial, block) {
+            match unsafe { AtomicThreadFree::try_push(field, initial, block) } {
                 RemotePushResult::Published { previous, head } => {
                     assert_eq!(previous.raw(), initial.raw());
                     assert_eq!(head.head().as_ptr(), block.as_ptr());
@@ -468,7 +494,7 @@ mod tests {
         unsafe { page.init_thread_free(AtomicThreadFree::new(live)) };
         let field = unsafe { page.thread_free_cell() };
 
-        match field.try_push(stale, block) {
+        match unsafe { AtomicThreadFree::try_push(field, stale, block) } {
             RemotePushResult::Retry { observed } => assert_eq!(observed.raw(), live.raw()),
             RemotePushResult::Published { .. } => panic!("stale CAS must retry"),
         }
@@ -487,17 +513,22 @@ mod tests {
                 None,
                 ThreadFreeOwner::Owned,
             )));
-            page_ptr.set_local_free(crate::allocator::block::LocalFreeList::from_raw(
-                ptr::addr_of_mut!(local),
-            ));
+            page_ptr
+                .as_held()
+                .set_local_free(crate::allocator::block::LocalFreeList::from_raw(
+                    ptr::addr_of_mut!(local),
+                ));
             let remote = page_ptr.thread_free_cell().detach_head();
             assert!(remote.head().is_none());
 
-            let local_before = page_ptr.local_free();
+            let local_before = page_ptr.as_held().local_free();
             let owned = OwnedAbandonedPage::new_unchecked(page_ptr);
             use crate::allocator::page::PageFreeListOwner;
             owned.collect_remote(remote, local_before);
-            assert_eq!(page_ptr.local_free().as_raw(), ptr::addr_of_mut!(local));
+            assert_eq!(
+                page_ptr.as_held().local_free().as_raw(),
+                ptr::addr_of_mut!(local)
+            );
         }
     }
 }

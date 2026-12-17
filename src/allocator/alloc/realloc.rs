@@ -63,9 +63,9 @@ impl AllocatedBlock {
         // blocks when padding fills write `0xDE` into slack overlapping the user
         // buffer before `GuardedBlock::guard_ptr` places `p`.
         let rest = if unsafe {
-            page_ptr.free_is_zero()
+            page_ptr.as_held().free_is_zero()
                 && !page_ptr.needs_debug_fill()
-                && !(PADDING_CHECK && GUARDED_MODE && page_ptr.has_interior_pointers())
+                && !(PADDING_CHECK && GUARDED_MODE && page_ptr.as_live().has_interior_pointers())
         } {
             size_of::<Block>().min(usable).saturating_sub(preserved)
         } else {
@@ -177,7 +177,7 @@ impl HeapToken<'_> {
                 && newsize > 0
                 // SAFETY: numeric checks above short-circuit before the old-page
                 // metadata read; the caller keeps it stable.
-                && Some(unsafe { old.page().heap() }) == self.heap().map(HeapRef::ptr)
+                && Some(unsafe { old.page().as_live().heap() }) == self.heap().map(HeapRef::ptr)
             {
                 let block = AllocatedBlock::new(old.ptr().as_non_null(), size);
                 return Some(ReallocOutcome::InPlace { block });

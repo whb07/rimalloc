@@ -242,7 +242,14 @@ impl ThreadHeapProbe<'_> {
         alloc_debug_assert!(adjust < alignment_raw);
         if adjust == 0 {
             alloc_debug_assert!(
-                unsafe { page_map::lookup(p).unwrap_unchecked().usable_block_size() }.get() >= size
+                unsafe {
+                    page_map::lookup(p)
+                        .unwrap_unchecked()
+                        .as_live()
+                        .usable_block_size()
+                }
+                .get()
+                    >= size
             );
             alloc_debug_assert!(p.addr().wrapping_add(offset).is_multiple_of(alignment_raw));
             alloc_debug_assert!(unsafe { free::usable_size(p) } >= size);
@@ -253,7 +260,7 @@ impl ThreadHeapProbe<'_> {
         let aligned_p = aligned_ptr.as_ptr().cast::<c_void>();
         let page_ptr = unsafe { page_map::lookup(p).unwrap_unchecked() };
         let block_ptr = BlockPtr::from_non_null(block.ptr.cast());
-        unsafe { page_ptr.set_has_interior_pointers(true) };
+        unsafe { page_ptr.as_held().set_has_interior_pointers(true) };
         model_event!(
             Interior,
             page_ptr.as_ptr().addr(),
@@ -267,7 +274,9 @@ impl ThreadHeapProbe<'_> {
         }
         unsafe { page_ptr.shrink_padding(block_ptr, adjust + size) };
 
-        alloc_debug_assert!(unsafe { page_ptr.usable_block_size() }.get() >= adjust + size);
+        alloc_debug_assert!(
+            unsafe { page_ptr.as_live().usable_block_size() }.get() >= adjust + size
+        );
         alloc_debug_assert!(
             aligned_p
                 .addr()
@@ -503,7 +512,7 @@ impl ThreadHeapPtr {
             && (shrink == ShrinkPolicy::KeepInPlace || newsize >= size.div_ceil(2))
             && newsize > 0
             && p.addr().wrapping_add(offset).is_multiple_of(alignment)
-            && unsafe { Some(old.page().heap()) == theap_ptr.as_ref().heap() }
+            && unsafe { Some(old.page().as_live().heap()) == theap_ptr.as_ref().heap() }
         {
             return Some(ReallocOutcome::InPlace {
                 block: AllocatedBlock::new(old.ptr().as_non_null(), size),

@@ -216,7 +216,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         normal_queue.set_last(Some(normal));
         normal_queue.set_count(1);
         assert!(page_queue_is_valid(owner, normal_queue));
-        assert_eq!(normal.bin(), bin_from_block_size(block_size));
+        assert_eq!(normal.as_live().bin(), bin_from_block_size(block_size));
         assert_eq!(owner.ptr().page_queue_of(normal), normal_queue);
         assert_eq!(normal.queue(), normal_queue);
 
@@ -242,7 +242,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         huge_queue.set_last(Some(huge));
         huge_queue.set_count(1);
         assert!(page_queue_is_valid(owner, huge_queue));
-        assert_eq!(huge.bin().as_usize(), BIN_HUGE);
+        assert_eq!(huge.as_live().bin().as_usize(), BIN_HUGE);
         assert_eq!(owner.ptr().page_queue_of(huge), huge_queue);
         assert_eq!(huge.queue(), huge_queue);
 
@@ -265,7 +265,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         full_queue.set_last(Some(full));
         full_queue.set_count(1);
         assert!(page_queue_is_valid(owner, full_queue));
-        assert_eq!(full.bin().as_usize(), BIN_FULL);
+        assert_eq!(full.as_live().bin().as_usize(), BIN_FULL);
         assert_eq!(owner.ptr().page_queue_of(full), full_queue);
         assert_eq!(full.queue(), full_queue);
     }

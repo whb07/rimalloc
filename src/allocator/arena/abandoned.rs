@@ -9,6 +9,7 @@ use core::sync::atomic::Ordering;
 
 use super::model::PageArenaMembership;
 use crate::allocator::arena::{ArenaPages, ArenaRef};
+use crate::allocator::block::AtomicThreadFree;
 #[cfg(debug_assertions)]
 use crate::allocator::config::PAGE_ALIGN;
 use crate::allocator::heap::HeapRef;
@@ -89,7 +90,8 @@ impl OwnedAbandonedPage {
                 }
                 tf_old = atomic_tf.load_relaxed();
             }
-            match atomic_tf.release_ownership(tf_old) {
+            // SAFETY: this thread owns the page until the exchange succeeds.
+            match unsafe { AtomicThreadFree::release_ownership(atomic_tf, tf_old) } {
                 Ok(()) => {
                     model_event!(Unown, page_ptr.ptr().as_ptr().addr());
                     return PageAbandonOutcome::Abandoned;
@@ -189,7 +191,7 @@ impl OwnedAbandonedPage {
             alloc_debug_assert!(page_ptr.is_abandoned());
             alloc_debug_assert!(!page_ptr.all_free());
             alloc_debug_assert!(
-                page_ptr.ptr().queue_next().is_none() && page_ptr.queue_prev().is_none()
+                page_ptr.ptr().queue_next().is_none() && page_ptr.ptr().queue_prev().is_none()
             );
         }
 
@@ -314,7 +316,7 @@ impl OwnedAbandonedPage {
             unsafe { ArenaPages::abandoned_bitmap(arena_pages, bin) }.clear_once_set(slice_index);
             // SAFETY: the claimed live page's aligned atomic owner field remains
             // stable; clearing mapped state preserves its abandoned ownership.
-            unsafe { page_ptr.ptr().clear_abandoned_mapped() };
+            unsafe { page_ptr.clear_abandoned_mapped() };
             model_event!(Unmap, page_ptr.ptr().as_ptr().addr());
             // Decremented after the bitmap removal above.
             heap_ptr

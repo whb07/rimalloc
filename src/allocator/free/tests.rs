@@ -32,13 +32,19 @@ impl FreeFixture {
             page_ptr.init_thread_id(crate::allocator::page::AtomicPageThreadId::new(
                 PageThreadId::from_parts(owner, flags).raw(),
             ));
-            page_ptr.set_free(AvailableFreeList::from_raw(ptr::null_mut()));
+            page_ptr
+                .as_held()
+                .set_free(AvailableFreeList::from_raw(ptr::null_mut()));
             page_ptr.set_reserved(crate::allocator::scalar::ReservedBlockCount::new(2));
-            page_ptr.set_capacity_raw(2);
-            page_ptr.set_used(crate::allocator::scalar::UsedBlockCount::new(2));
-            page_ptr.set_retire_expire(core::num::NonZeroU8::new(1));
-            page_ptr.set_free_is_zero(false);
-            page_ptr.set_local_free(LocalFreeList::empty());
+            page_ptr.as_held().set_capacity_raw(2);
+            page_ptr
+                .as_held()
+                .set_used(crate::allocator::scalar::UsedBlockCount::new(2));
+            page_ptr
+                .as_held()
+                .set_retire_expire(core::num::NonZeroU8::new(1));
+            page_ptr.as_held().set_free_is_zero(false);
+            page_ptr.as_held().set_local_free(LocalFreeList::empty());
             page_ptr.init_thread_free(crate::allocator::block::AtomicThreadFree::new(
                 ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned),
             ));
@@ -268,16 +274,16 @@ fn free_routes_flagged_pages_through_generic_free() {
             let p = alloc_aligned(40, 128);
             assert!(!p.is_null());
             let page = page_map::lookup(p).expect("allocated page");
-            if page.has_interior_pointers() {
+            if page.as_live().has_interior_pointers() {
                 break p;
             }
             aligned.push(p);
             assert!(aligned.len() < 64, "no interior-pointer page produced");
         };
         let page = page_map::lookup(interior).expect("interior page");
-        let used = page.used().get();
+        let used = page.as_held().used().get();
         free(interior);
-        assert_eq!(page.used().get(), used - 1);
+        assert_eq!(page.as_held().used().get(), used - 1);
         for p in aligned {
             free(p);
         }
@@ -285,13 +291,13 @@ fn free_routes_flagged_pages_through_generic_free() {
         // A filled page goes to the full queue, or is abandoned once other threads exist.
         let blocks: std::vec::Vec<_> = (0..512).map(|_| malloc(1024)).collect();
         let page_ptr = page_map::lookup(blocks[0]).expect("allocated page");
-        if page_ptr.is_in_full() {
-            let used = page_ptr.used().get();
+        if page_ptr.as_live().is_in_full() {
+            let used = page_ptr.as_held().used().get();
             free(blocks[0]);
-            assert_eq!(page_ptr.used().get(), used - 1);
-            assert!(!page_ptr.is_in_full());
+            assert_eq!(page_ptr.as_held().used().get(), used - 1);
+            assert!(!page_ptr.as_live().is_in_full());
         } else {
-            assert!(page_ptr.is_abandoned());
+            assert!(page_ptr.as_live().is_abandoned());
             free(blocks[0]);
         }
         for p in blocks.into_iter().skip(1) {
@@ -311,7 +317,7 @@ fn free_checks_cover_double_free_detection() {
     unsafe {
         let page = fixture.page();
         let block = fixture.block(0);
-        page.set_free(AvailableFreeList::from_head(block));
+        page.as_held().set_free(AvailableFreeList::from_head(block));
         assert!(page.scan_lists_for_double_free(block));
     }
 }
@@ -354,7 +360,7 @@ fn prop_macos_classify_allocation_rejects_interior_and_foreign_ptrs() {
             let expected_usable = usable_size(p);
             assert_eq!(classified, Some(expected_usable));
 
-            if !page.has_interior_pointers() && expected_usable > 1 {
+            if !page.as_live().has_interior_pointers() && expected_usable > 1 {
                 let interior_off = rng.gen_range(1..expected_usable);
                 let interior = p.cast::<u8>().add(interior_off).cast::<c_void>();
                 assert_eq!(

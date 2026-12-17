@@ -3,41 +3,50 @@
 //!
 //! `Page` fields follow three access rules, proved for the protocol in
 //! `formal/Rimalloc/Proofs/Access.lean` and tabled in `formal/CORRESPONDENCE.md`
-//! ("Page field access"):
+//! ("Page field access"). The field types in [`Page`] encode them:
 //!
 //! * fixed fields (`reserved`, `start`, `block_size`, `keys`, `heap`, `memid`)
-//!   are written only while a page is set up or released (`hdr_kept`), so any
-//!   thread that keeps the page live may read them;
+//!   are plain. They are written only while a page is set up or released
+//!   (`hdr_kept`), so any thread that keeps the page live may read them;
 //! * atomic fields (`xthread_id`, `xthread_free`) may be read by any such thread;
 //! * held fields (`free`, `used`, `capacity`, `retire_expire`, `free_is_zero`,
-//!   `local_free`, `theap`, queue links, `slice_committed`) are touched only by
-//!   the page's holder (`held_by_holder`), and successive holders are ordered
-//!   (`reachable_raceFree`).
+//!   `local_free`, `theap`, `slice_committed`) are `Cell`s. They are touched only
+//!   by the page's holder (`held_by_holder`), and successive holders are ordered
+//!   (`reachable_raceFree`). The queue links are `UnsafeCell` slots that only
+//!   the queue and list kernels touch.
 //!
 //! A [`PageRef`] is borrowed from something that keeps its page live (a page
-//! capability, or a live block of the page) and reads fixed and atomic fields.
-//! A [`HeldPage`] is borrowed from a capability that holds its page and also
-//! reads held fields. Both are borrows, so they end before the capability is
+//! capability, or a live block of the page). It lends a [`SharedPage`], which
+//! reads the fixed and atomic fields. A [`HeldPage`] is borrowed from a
+//! capability that holds its page. It lends a [`Page`], which also reads the
+//! held fields. Both are borrows, so they end before the capability is
 //! consumed (for example by a release), and neither crosses threads.
 //!
-//! Only reads are safe here. Writes keep their `unsafe` contracts on
-//! [`PagePtr`]: a held field's value carries invariants other code relies on
-//! (a free list must belong to its page, `used` must count its blocks), so
-//! changing one is an operation of the page kernel, not of its readers.
+//! Both keep the page's raw handle and lend a reference for one use at a time.
+//! The functions that set a page up or release it write its fixed fields and
+//! free its memory through that handle; a reference held across either would
+//! be invalid, so none is.
+//!
+//! Reads are safe. So is a write whose value nothing unsafe relies on (the
+//! retirement countdown). Other writes are `unsafe` methods of [`Page`] with a
+//! contract about the value alone: a free list must belong to its page, `used`
+//! must count its blocks. Whether the page is live and held is no longer part
+//! of any of them.
 
 use core::marker::PhantomData;
-use core::num::{NonZeroU8, NonZeroUsize};
 use core::ops::Deref;
 
-use super::model::{Page, PagePtr, PageStart};
-use super::queues::PageQueuePtr;
-use crate::allocator::block::{AvailableFreeList, Block, BlockPtr, LocalFreeList, PageKeys};
-use crate::allocator::heap::{HeapPtr, HeapRef};
-use crate::allocator::memid::MemId;
-use crate::allocator::scalar::{BlockSize, PageCapacity, ReservedBlockCount, UsedBlockCount};
-use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr};
+use super::model::{Page, PagePtr, SharedPage};
+use crate::allocator::config::PAGE_ALIGN;
+use crate::allocator::heap::HeapRef;
+use crate::allocator::ptr::ptr_align_down;
 
-/// A page kept live for `'a`: its fixed and atomic fields read safely.
+/// A page kept live for `'a`: its fixed and atomic fields read safely, through
+/// [`SharedPage`].
+///
+/// It holds the page's raw handle, not a reference: the page may belong to
+/// another thread, and what it is borrowed from (a remote-free capability, for
+/// one) may give the page up while a reference would still be in scope.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub(crate) struct PageRef<'a> {
@@ -46,7 +55,10 @@ pub(crate) struct PageRef<'a> {
 }
 
 /// A page held for `'a` by the capability it is borrowed from (its owner or
-/// claimer): every field reads safely.
+/// claimer): every field reads safely, through [`Page`].
+///
+/// It also holds the raw handle and lends a `&Page` for each use, so the code
+/// that releases a page can keep using the handle after its last read.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub(crate) struct HeldPage<'a> {
@@ -55,7 +67,7 @@ pub(crate) struct HeldPage<'a> {
 
 impl<'a> PageRef<'a> {
     /// # Safety
-    /// `page` must be initialized and published, and must not be released or
+    /// `page`'s geometry must be set up, and `page` must not be released or
     /// reused for `'a`.
     #[inline(always)]
     pub(crate) const unsafe fn new_unchecked(page: PagePtr) -> Self {
@@ -70,13 +82,43 @@ impl<'a> PageRef<'a> {
     pub(crate) const fn ptr(self) -> PagePtr {
         self.page
     }
+
+    /// The start of the page's slice range: the block area's aligned base in
+    /// an arena, or the page metadata itself for an OS-backed page. It carries
+    /// the provenance of the page's backing, which a reference to the metadata
+    /// would not.
+    #[inline(always)]
+    pub(crate) fn slice_start(self) -> *mut u8 {
+        if self.memid().is_arena() {
+            ptr_align_down(self.start().as_ptr(), PAGE_ALIGN)
+        } else {
+            self.page.as_ptr().cast::<u8>()
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn slice_offset_of(self, offset_relative_to_page_start: usize) -> usize {
+        (self.start().as_ptr().addr() - self.slice_start().addr()) + offset_relative_to_page_start
+    }
+}
+
+impl Deref for PageRef<'_> {
+    type Target = SharedPage;
+
+    #[inline(always)]
+    fn deref(&self) -> &SharedPage {
+        // SAFETY: the page is set up and live for `'a`, which outlives this
+        // borrow; `SharedPage` reads only fields that no thread writes then,
+        // and atomics.
+        unsafe { &*self.page.as_ptr().cast::<SharedPage>() }
+    }
 }
 
 impl<'a> HeldPage<'a> {
     /// # Safety
-    /// The caller must hold `page` (as its owner, claimer, or under an
-    /// exclusive teardown epoch) for `'a`, and must not let the result cross
-    /// threads.
+    /// `page`'s geometry must be set up. The caller must hold `page` (as its
+    /// owner, claimer, or under an exclusive set-up or teardown) for `'a`, and
+    /// must not let the result cross threads.
     #[inline(always)]
     pub(crate) const unsafe fn new_unchecked(page: PagePtr) -> Self {
         Self {
@@ -97,91 +139,20 @@ impl<'a> HeldPage<'a> {
         // SAFETY: above.
         unsafe { HeapRef::new_unchecked(self.page.heap()) }
     }
-}
-
-impl<'a> Deref for HeldPage<'a> {
-    type Target = PageRef<'a>;
 
     #[inline(always)]
-    fn deref(&self) -> &PageRef<'a> {
-        &self.page
+    pub(crate) fn slice_start(self) -> *mut u8 {
+        self.page.slice_start()
     }
 }
 
-/// Safe forwarders to the `PagePtr` reads a page access level allows.
-macro_rules! reads {
-    ($ty:ident: $( fn $name:ident($($arg:ident: $t:ty),*) -> $ret:ty; )*) => {
-        impl<'a> $ty<'a> {
-            $(
-                #[inline(always)]
-                pub(crate) fn $name(self $(, $arg: $t)*) -> $ret {
-                    // SAFETY: the access rules above allow this read for
-                    // this access level, and the page is live for `'a`.
-                    unsafe { self.ptr().$name($($arg),*) }
-                }
-            )*
-        }
-    };
-}
-
-// Fixed and atomic fields, and what derives from them.
-reads!(PageRef:
-    fn block_size() -> BlockSize;
-    fn reserved() -> ReservedBlockCount;
-    fn keys() -> PageKeys;
-    fn heap() -> HeapPtr;
-    fn start() -> PageStart;
-    fn memid() -> MemId;
-    fn is_singleton() -> bool;
-    fn is_huge() -> bool;
-    fn slice_start() -> *mut u8;
-    fn is_in_full() -> bool;
-    fn is_abandoned() -> bool;
-    fn is_abandoned_mapped() -> bool;
-    fn thread_free_head() -> Option<BlockPtr>;
-    fn is_owned() -> bool;
-    fn stats_bin() -> usize;
-);
-
-// Held fields, and what derives from them.
-reads!(HeldPage:
-    fn used() -> UsedBlockCount;
-    fn capacity() -> PageCapacity;
-    fn free() -> AvailableFreeList;
-    fn free_raw() -> *mut Block;
-    fn local_free() -> LocalFreeList;
-    fn queue_prev() -> Option<PagePtr>;
-    fn slice_committed() -> Option<NonZeroUsize>;
-    fn retire_expire() -> Option<NonZeroU8>;
-    fn theap() -> ThreadHeapPtr;
-    fn theap_raw() -> *mut ThreadHeap;
-    fn all_free() -> bool;
-    fn has_immediate_free() -> bool;
-    fn is_expandable() -> bool;
-    fn is_full() -> bool;
-    fn is_mostly_used() -> bool;
-    fn queue() -> PageQueuePtr;
-);
-
-// The retire countdown only decides when an empty page is released, and a
-// release still needs every block free, so its holder may set it to anything.
-impl HeldPage<'_> {
-    #[inline(always)]
-    pub(crate) fn set_retire_expire(self, expire: Option<NonZeroU8>) {
-        // SAFETY: a held page's countdown is this thread's to change; any
-        // value is memory-safe (above).
-        unsafe { self.ptr().set_retire_expire(expire) }
-    }
+impl Deref for HeldPage<'_> {
+    type Target = Page;
 
     #[inline(always)]
-    pub(crate) fn reset_retire_expire(self) {
-        // SAFETY: as for `set_retire_expire`.
-        unsafe { self.ptr().reset_retire_expire() }
-    }
-
-    #[inline(always)]
-    pub(crate) fn decrement_retire_expire(self) -> Option<NonZeroU8> {
-        // SAFETY: as for `set_retire_expire`.
-        unsafe { self.ptr().decrement_retire_expire() }
+    fn deref(&self) -> &Page {
+        // SAFETY: the page is set up and held by this thread for `'a`, which
+        // outlives this borrow, so no other thread touches its cells.
+        unsafe { &*self.page.ptr().as_ptr() }
     }
 }

@@ -2,7 +2,7 @@ use core::mem::size_of;
 
 use crate::allocator::config::{BIN_COUNT, BIN_HUGE, LARGE_MAX_OBJ_WORDS, PAGES_DIRECT};
 use crate::allocator::os;
-use crate::allocator::page::PagePtr;
+use crate::allocator::page::model::SharedPage;
 use crate::allocator::scalar::{Bin, BlockSize, DirectBin, PaddedSize, RequestedSize, UsableSize};
 use crate::internal::{align_up, alloc_debug_assert, words_for_bytes};
 
@@ -197,50 +197,28 @@ pub(crate) fn rounded_alloc_size(size: usize) -> usize {
     rounded_alloc_size_typed(RequestedSize::new(size))
 }
 
-impl PagePtr {
-    /// Classify a page into its owning thread-heap queue bin.
-    ///
-    /// # Safety
-    /// `self` must be nonnull and point to live initialized allocator page
-    /// metadata. Its full flag and the geometry, MemId, reserved count, and block
-    /// size used by huge/normal classification must remain readable and stable for
-    /// the reads reached by the full-then-huge short circuit. A normal page's block
-    /// size must be nonzero. Page teardown, classification/geometry mutation, and
-    /// incompatible diagnostic callback reentry are excluded; any diagnostic
-    /// callback and opaque argument reached by an assertion must remain valid and
-    /// must not unwind.
+impl SharedPage {
+    /// Classify a page into its owning thread-heap queue bin. The in-full
+    /// flag is read first: a full page is not classified by size.
     #[inline]
-    pub(crate) unsafe fn bin(self) -> Bin {
-        // SAFETY: the caller keeps this live page's initialized full flag stable for the first
-        // classification read, which intentionally precedes all huge-page metadata reads.
-        if unsafe { self.is_in_full() } {
+    pub(crate) fn bin(&self) -> Bin {
+        if self.is_in_full() {
             Bin::FULL
-        } else if unsafe {
-            // SAFETY: after the full-page fast path, the caller keeps the page's initialized
-            // geometry, MemId, reserved count, and block size live and stable for huge
-            // classification.
-            self.is_huge()
-        } {
+        } else if self.is_huge() {
             Bin::HUGE
         } else {
-            // SAFETY: the remaining normal page has a live initialized nonzero block size stable
-            // for this read and unchecked typed materialization.
-            bin_from_block_size(unsafe { self.block_size() })
+            bin_from_block_size(self.block_size())
         }
     }
 
-    /// # Safety
-    /// `self` must point to page metadata owned by this allocator.
     #[inline(never)]
-    pub(crate) unsafe fn stats_bin(self) -> usize {
-        unsafe {
-            let bin = if self.is_huge() {
-                BIN_HUGE
-            } else {
-                bin_from_block_size(self.block_size()).as_usize()
-            };
-            alloc_debug_assert!(bin <= BIN_HUGE);
-            bin
-        }
+    pub(crate) fn stats_bin(&self) -> usize {
+        let bin = if self.is_huge() {
+            BIN_HUGE
+        } else {
+            bin_from_block_size(self.block_size()).as_usize()
+        };
+        alloc_debug_assert!(bin <= BIN_HUGE);
+        bin
     }
 }

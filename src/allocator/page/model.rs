@@ -2,6 +2,7 @@
 
 use core::cell::{Cell, UnsafeCell};
 use core::num::{NonZeroU8, NonZeroUsize};
+use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,19 +11,21 @@ use crate::allocator::block::{
     AtomicThreadFree, AvailableFreeList, Block, BlockPtr, LocalFreeList, PageKeys,
 };
 use crate::allocator::config::{
-    LARGE_MAX_OBJ_SIZE, PAGE_ALIGN, PAGE_FLAG_MASK, PAGE_HAS_INTERIOR_POINTERS, PAGE_IN_FULL_QUEUE,
+    LARGE_MAX_OBJ_SIZE, PAGE_FLAG_MASK, PAGE_HAS_INTERIOR_POINTERS, PAGE_IN_FULL_QUEUE,
     THREADID_ABANDONED_MAPPED,
 };
 use crate::allocator::heap::{HeapMeta, HeapPtr};
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
-use crate::allocator::ptr::{define_ptr_wrapper, ptr_align_down, ptr_is_aligned};
+use crate::allocator::page::access::{HeldPage, PageRef};
+use crate::allocator::ptr::{define_ptr_wrapper, ptr_is_aligned};
 use crate::allocator::scalar::{
     BlockSize, PageCapacity, ReservedBlockCount, UsableSize, UsedBlockCount,
 };
 use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr};
 use crate::internal::alloc_debug_assert;
+use crate::internal::atomic::SyncSentinel;
 
 #[cfg(any(
     feature = "secure",
@@ -144,8 +147,10 @@ pub struct Page {
 
 impl Page {
     /// The empty-page sentinel's contents: no blocks, so every free list is
-    /// empty and every allocation from it misses.
-    pub(crate) const fn empty() -> Self {
+    /// empty and every allocation from it misses. Private, because its
+    /// geometry is not set up: nothing outside this module can make a `Page`,
+    /// so every `&Page` and `&SharedPage` comes from a view of a real page.
+    const fn empty() -> Self {
         Self {
             xthread_id: AtomicPageThreadId::new(0),
             free: Cell::new(None),
@@ -167,6 +172,17 @@ impl Page {
             memid: MemId::static_mem(),
         }
     }
+}
+
+static PAGE_EMPTY: SyncSentinel<Page> = SyncSentinel::new(Page::empty());
+
+/// The empty-page sentinel: what a direct-cache slot points at when its size
+/// class has no page. Its free list is empty, so allocating from it misses.
+/// It is reached only as a raw handle, never through a view.
+#[inline(always)]
+pub(crate) const fn empty_page() -> PagePtr {
+    // SAFETY: the address of a static is never null.
+    PagePtr::from_non_null(unsafe { NonNull::new_unchecked(PAGE_EMPTY.as_ptr()) })
 }
 
 /// Byte offsets of [`Page`] fields, for layout checks outside this module:
@@ -454,36 +470,503 @@ define_ptr_wrapper!(
     as_non_null
 );
 
-impl PagePtr {
-    /// # Safety
-    /// The page pointer must refer to initialized page metadata.
+/// The part of a page that every thread keeping the page live may read: the
+/// fields fixed when the page was set up, and the atomic words.
+///
+/// A `&SharedPage` is lent by a [`PageRef`], or through [`Page`] by a
+/// [`HeldPage`]. Both are views of a page whose geometry is set up, so its
+/// block size is not zero and its block area has a start.
+#[repr(transparent)]
+pub struct SharedPage(Page);
+
+impl Deref for Page {
+    type Target = SharedPage;
+
     #[inline(always)]
-    pub(crate) unsafe fn block_size(self) -> BlockSize {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized page metadata live and
-        // readable, so its block-size field may be copied without aliasing it.
-        let block_size = unsafe { ptr::read(ptr::addr_of!((*raw).block_size)) };
-        alloc_debug_assert!(block_size > 0);
-        // SAFETY: asserted above; initialized pages keep block_size non-zero.
-        unsafe { BlockSize::new_unchecked(block_size) }
+    fn deref(&self) -> &SharedPage {
+        // SAFETY: `SharedPage` is a transparent wrapper of `Page`.
+        unsafe { &*ptr::from_ref(self).cast::<SharedPage>() }
+    }
+}
+
+impl SharedPage {
+    #[inline(always)]
+    pub(crate) fn block_size(&self) -> BlockSize {
+        alloc_debug_assert!(self.0.block_size > 0);
+        // SAFETY: a view exists only of a page whose geometry is set up, and
+        // set-up gives it a non-zero block size.
+        unsafe { BlockSize::new_unchecked(self.0.block_size) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn usable_block_size(&self) -> UsableSize {
+        self.block_size().usable()
+    }
+
+    #[inline(always)]
+    pub(crate) fn reserved(&self) -> ReservedBlockCount {
+        ReservedBlockCount::new(self.0.reserved)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_singleton(&self) -> bool {
+        self.0.reserved == 1
+    }
+
+    #[inline(always)]
+    pub(crate) fn keys(&self) -> PageKeys {
+        // SAFETY: the slot is a field of this page.
+        unsafe { PageKeysSlot::read(ptr::addr_of!(self.0.keys)) }
+    }
+
+    /// The explicit owning heap stored on this page, or `None` when the page
+    /// uses the implicit process main heap.
+    #[inline(always)]
+    pub(crate) fn explicit_heap(&self) -> Option<HeapPtr> {
+        self.0.heap.map(HeapPtr::from_non_null)
+    }
+
+    /// The owning heap of this page (the process main heap when the page
+    /// stores none).
+    #[inline]
+    pub(crate) fn heap(&self) -> HeapPtr {
+        self.explicit_heap().unwrap_or_else(|| heap_main().ptr())
+    }
+
+    /// The block-area start as stored. Free-list decoding derives each link's
+    /// provenance from it.
+    #[inline(always)]
+    pub(crate) fn start_raw(&self) -> *mut u8 {
+        // SAFETY: the field is readable through this reference.
+        unsafe { read_raw(ptr::addr_of!(self.0.start)) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn start(&self) -> PageStart {
+        // SAFETY: a view exists only of a page whose geometry is set up, and
+        // set-up gives it a block-area start.
+        unsafe { PageStart::new_unchecked(self.start_raw()) }
+    }
+
+    /// The page's block area, for address comparisons.
+    #[inline(always)]
+    pub(crate) fn area(&self) -> Option<PageArea> {
+        PageArea::from_page(self)
+    }
+
+    #[inline(always)]
+    pub(crate) fn memid(&self) -> MemId {
+        self.0.memid
+    }
+
+    #[inline]
+    pub(crate) fn is_huge(&self) -> bool {
+        if !self.is_singleton() {
+            return false;
+        }
+        if self.block_size().get() > LARGE_MAX_OBJ_SIZE {
+            return true;
+        }
+        match self.memid() {
+            MemId::Os { base, .. } => {
+                base.is_some_and(|base| base.as_ptr().addr() < ptr::from_ref(self).addr())
+            }
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn thread_id(&self) -> PageThreadId {
+        self.0.xthread_id.load()
+    }
+
+    #[inline(always)]
+    pub(crate) fn flags(&self) -> PageFlags {
+        self.thread_id().flags()
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_interior_pointers(&self) -> bool {
+        self.flags().contains(PageFlags::HAS_INTERIOR_POINTERS)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_in_full(&self) -> bool {
+        self.flags().contains(PageFlags::IN_FULL_QUEUE)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_abandoned(&self) -> bool {
+        let tid = self.thread_id();
+        tid.is_abandoned() || tid.is_abandoned_mapped()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_abandoned_mapped(&self) -> bool {
+        self.thread_id().is_abandoned_mapped()
+    }
+
+    #[inline(always)]
+    pub(crate) fn thread_free_head(&self) -> Option<BlockPtr> {
+        // `Acquire` pairs with `AtomicThreadFree::try_push` (`AcqRel`) so callers
+        // that traverse the remote free chain (e.g., `scan_lists_for_double_free`)
+        // synchronize with the remote producer's encoded link write.
+        self.0.xthread_free.load_acquire().head()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_owned(&self) -> bool {
+        self.0.xthread_free.load_relaxed().is_owned()
+    }
+}
+
+/// The fields only the thread that holds the page touches. A `&Page` is lent
+/// by a [`HeldPage`], so reading them needs no further promise. Writing one
+/// does when unsafe code relies on its value: a free list must be made of this
+/// page's free blocks, `used` must count its allocated blocks, and so on.
+impl Page {
+    /// This page as a raw handle, for trace events.
+    #[cfg(rimalloc_model_trace)]
+    #[inline(always)]
+    fn traced(&self) -> PagePtr {
+        // SAFETY: a reference is not null.
+        unsafe { PagePtr::new_unchecked(ptr::from_ref(self).cast_mut()) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn used(&self) -> UsedBlockCount {
+        UsedBlockCount::new(self.used.get())
+    }
+
+    kernel_writer! {
+        /// # Safety
+        /// `used` must be the number of this page's allocated blocks, and not
+        /// more than its capacity.
+        #[inline(always)]
+        unsafe fn set_used(&self, used: UsedBlockCount) {
+            self.used.set(used.get());
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> PageCapacity {
+        let capacity = self.capacity.get();
+        alloc_debug_assert!(self.used.get() <= capacity && capacity <= self.reserved().get());
+        // SAFETY: page metadata maintains `used <= capacity <= reserved`.
+        unsafe { PageCapacity::new_unchecked(capacity) }
+    }
+
+    kernel_writer! {
+        /// # Safety
+        /// The next `extend` blocks past the current capacity must be committed
+        /// and about to be linked into this page's free list.
+        #[inline(always)]
+        unsafe fn add_capacity(&self, extend: u16) -> PageCapacity {
+            let current = self.capacity();
+            let capacity = current
+                .add(self.used(), extend, self.reserved())
+                .unwrap_or_else(|| {
+                    alloc_debug_assert!(false);
+                    // SAFETY: fallback preserves existing wrapping behavior if violated.
+                    unsafe { PageCapacity::new_unchecked(current.get().wrapping_add(extend)) }
+                });
+            self.capacity.set(capacity.get());
+            capacity
+        }
+    }
+
+    /// Sets the capacity directly, for fixtures that lay out a page by hand.
+    ///
+    /// # Safety
+    /// The caller must keep `used <= capacity <= reserved`, with every block
+    /// below the capacity committed.
+    #[cfg(any(test, feature = "bench-diagnostics"))]
+    #[inline(always)]
+    pub(crate) unsafe fn set_capacity_raw(&self, capacity: u16) {
+        self.capacity.set(capacity);
+    }
+
+    #[inline(always)]
+    pub(crate) fn free(&self) -> AvailableFreeList {
+        // SAFETY: the head is null or a block of this page's free list.
+        unsafe { AvailableFreeList::from_raw(self.free_raw()) }
+    }
+
+    /// The available-list head as stored, null when the list is empty.
+    #[inline(always)]
+    pub(crate) fn free_raw(&self) -> *mut Block {
+        // SAFETY: the cell's contents are readable through this reference.
+        unsafe { read_raw(self.free.as_ptr()) }
+    }
+
+    kernel_writer! {
+        /// # Safety
+        /// `free` must be a list of this page's free blocks, disjoint from its
+        /// local and remote free lists.
+        #[inline(always)]
+        unsafe fn set_free(&self, free: AvailableFreeList) {
+            // SAFETY: the cell's contents are writable through this reference.
+            unsafe { write_raw(self.free.as_ptr(), free.as_raw()) };
+        }
+    }
+
+    kernel_writer! {
+        /// Store a decoded free-list link as the available-list head as is.
+        ///
+        /// The allocation pop uses this instead of [`Self::set_free`]: wrapping the
+        /// link in `Option<BlockPtr>` and back makes the compiler choose between
+        /// the link and a fresh null on every pop, since a link with address zero
+        /// still carries the page's provenance.
+        ///
+        /// # Safety
+        /// `head` must be null (address zero) or the head of a list of this
+        /// page's free blocks, disjoint from its local and remote free lists.
+        #[inline(always)]
+        unsafe fn set_free_raw(&self, head: *mut Block) {
+            // SAFETY: the cell's contents are writable through this reference.
+            unsafe { write_raw(self.free.as_ptr(), head) };
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn local_free(&self) -> LocalFreeList {
+        // SAFETY: the head is null or a block of this page's local free list.
+        unsafe { LocalFreeList::from_raw(read_raw(self.local_free.as_ptr())) }
+    }
+
+    kernel_writer! {
+        /// # Safety
+        /// `local_free` must be a list of this page's free blocks, disjoint from
+        /// its available and remote free lists.
+        #[inline(always)]
+        unsafe fn set_local_free(&self, local_free: LocalFreeList) {
+            // SAFETY: the cell's contents are writable through this reference.
+            unsafe { write_raw(self.local_free.as_ptr(), local_free.as_raw()) };
+        }
+    }
+
+    /// Returns `None` when the page is fully committed up front, or `Some(bytes)`
+    /// when lazy incremental commit has committed `bytes` so far.
+    #[inline(always)]
+    pub(crate) fn slice_committed(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.slice_committed.get())
     }
 
     /// # Safety
-    /// The page pointer must refer to initialized page metadata, or to fresh
-    /// metadata at a boundary where a zero block-size sentinel is valid.
+    /// `committed` must say how much of this page's backing is committed.
+    #[inline(always)]
+    pub(crate) unsafe fn set_slice_committed(&self, committed: Option<NonZeroUsize>) {
+        self.slice_committed
+            .set(committed.map_or(0, NonZeroUsize::get));
+    }
+
+    /// Returns `None` when the page is not pending retirement, or `Some(countdown)`
+    /// for an active retirement countdown.
+    #[inline(always)]
+    pub(crate) fn retire_expire(&self) -> Option<NonZeroU8> {
+        NonZeroU8::new(self.retire_expire.get())
+    }
+
+    /// Sets the retirement countdown. It only decides when an empty page is
+    /// released, and a release still needs every block free, so the page's
+    /// holder may set it to anything.
+    #[inline(always)]
+    pub(crate) fn set_retire_expire(&self, expire: Option<NonZeroU8>) {
+        self.retire_expire.set(expire.map_or(0, NonZeroU8::get));
+        model_event!(@lpage LRetire, self.traced());
+    }
+
+    #[inline(always)]
+    pub(crate) fn reset_retire_expire(&self) {
+        self.set_retire_expire(None);
+    }
+
+    /// Decrements a live retirement countdown, returning `None` once it reaches
+    /// zero or `Some(remaining)` while still pending.
+    #[inline(always)]
+    pub(crate) fn decrement_retire_expire(&self) -> Option<NonZeroU8> {
+        let current = self.retire_expire.get();
+        alloc_debug_assert!(current > 0);
+        let next = NonZeroU8::new(current.wrapping_sub(1));
+        self.set_retire_expire(next);
+        next
+    }
+
+    /// # Safety
+    /// The page must have no block allocated from it with an interior
+    /// (over-aligned) user pointer when `has_aligned` is false.
+    #[inline(always)]
+    pub(crate) unsafe fn set_has_interior_pointers(&self, has_aligned: bool) {
+        self.xthread_id
+            .set_flags(PageFlags::HAS_INTERIOR_POINTERS, has_aligned);
+        if !has_aligned {
+            model_event!(Uninterior, ptr::from_ref(self).addr());
+        }
+    }
+
+    /// # Safety
+    /// `in_full` must say whether the page is linked in its heap's full queue.
+    #[inline(always)]
+    pub(crate) unsafe fn set_in_full(&self, in_full: bool) {
+        self.xthread_id.set_flags(PageFlags::IN_FULL_QUEUE, in_full);
+    }
+
+    /// # Safety
+    /// The page must be abandoned-mapped, and the caller must have taken it
+    /// out of its arena's abandoned map.
+    #[inline(always)]
+    pub(crate) unsafe fn clear_abandoned_mapped(&self) {
+        alloc_debug_assert!(self.is_abandoned_mapped());
+        self.xthread_id.store_owner(PageOwnerId::Abandoned);
+    }
+
+    #[inline(always)]
+    pub(crate) fn all_free(&self) -> bool {
+        self.used.get() == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_immediate_free(&self) -> bool {
+        !self.free_raw().is_null()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_expandable(&self) -> bool {
+        let capacity = self.capacity();
+        let reserved = self.reserved();
+        alloc_debug_assert!(capacity.get() <= reserved.get());
+        capacity.get() < reserved.get()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_full(&self) -> bool {
+        let full = self.reserved().get() == self.used.get();
+        alloc_debug_assert!(!full || self.free_raw().is_null());
+        full
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_mostly_used(&self) -> bool {
+        let reserved = self.reserved().get();
+        let frac = reserved / 8u16;
+        reserved - self.used.get() <= frac
+    }
+
+    #[inline(always)]
+    pub(crate) fn free_is_zero(&self) -> bool {
+        self.free_is_zero.get()
+    }
+
+    kernel_writer! {
+        /// # Safety
+        /// When `value` is true, every block on the page's available list must
+        /// be zero past its link word.
+        #[inline(always)]
+        unsafe fn set_free_is_zero(&self, value: bool) {
+            self.free_is_zero.set(value);
+        }
+    }
+
+    /// The owning thread heap as stored, null for an abandoned page.
+    #[inline(always)]
+    pub(crate) fn theap_raw(&self) -> *mut ThreadHeap {
+        // SAFETY: the cell's contents are readable through this reference.
+        unsafe { read_raw(self.theap.as_ptr()) }
+    }
+
+    /// # Safety
+    /// The page must not be abandoned, so that it has an owning thread heap.
+    #[inline(always)]
+    pub(crate) unsafe fn theap(&self) -> ThreadHeapPtr {
+        alloc_debug_assert!(!self.is_abandoned());
+        let theap = self.theap_raw();
+        alloc_debug_assert!(!theap.is_null());
+        // SAFETY: the caller's contract.
+        unsafe { ThreadHeapPtr::new_unchecked(theap) }
+    }
+
+    /// # Safety
+    /// `theap` must be null or the thread heap that owns this page.
+    #[inline(always)]
+    pub(crate) unsafe fn set_theap_raw(&self, theap: *mut ThreadHeap) {
+        // SAFETY: the cell's contents are writable through this reference.
+        unsafe { write_raw(self.theap.as_ptr(), theap) };
+    }
+
+    /// Makes `theap` the page's owner, or abandons the page for `None`.
+    ///
+    /// # Safety
+    /// `theap` (if `Some`) must point to an initialized thread heap of the
+    /// current thread with a valid TLD, and the page's queue membership must
+    /// change to match.
+    #[inline]
+    pub(crate) unsafe fn set_theap(&self, theap: Option<ThreadHeapPtr>) {
+        unsafe {
+            self.set_theap_raw(theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr));
+            let owner = match theap {
+                Some(theap) => {
+                    let tid = theap.as_ref().tld_local().as_ref().thread_id();
+                    let thread_id = ThreadId::new(tid).unwrap_or_else(|| {
+                        alloc_debug_assert!(false);
+                        // SAFETY: local thread-heap ownership requires TLD initialization
+                        // with a real platform thread id, never a page-owner sentinel.
+                        ThreadId::new_unchecked(tid)
+                    });
+                    PageOwnerId::Thread(thread_id)
+                }
+                None => PageOwnerId::Abandoned,
+            };
+            self.xthread_id.store_owner(owner);
+        }
+    }
+}
+
+/// What stays on the raw handle: creating a view, writing the fixed fields
+/// while a page is set up or released, the queue links, and the atomic words
+/// for the protocols that publish a page or hand it to another thread.
+impl PagePtr {
+    /// The page as the thread that holds it sees it.
+    ///
+    /// # Safety
+    /// The page's geometry must be set up. For `'a` the page must stay live,
+    /// and this thread must hold it: as its owner or claimer, while setting it
+    /// up before it is published, or under an exclusive teardown. The result
+    /// must not cross threads.
+    #[inline(always)]
+    pub(crate) const unsafe fn as_held<'a>(self) -> HeldPage<'a> {
+        // SAFETY: the caller's contract.
+        unsafe { HeldPage::new_unchecked(self) }
+    }
+
+    /// The page as any thread that keeps it live sees it.
+    ///
+    /// # Safety
+    /// The page's geometry must be set up, and for `'a` the page must not be
+    /// released or reused.
+    #[inline(always)]
+    pub(crate) const unsafe fn as_live<'a>(self) -> PageRef<'a> {
+        // SAFETY: the caller's contract.
+        unsafe { PageRef::new_unchecked(self) }
+    }
+
+    /// The block size as stored: zero for a metadata slot that holds no page.
+    ///
+    /// # Safety
+    /// The page pointer must refer to live page metadata, set up or zeroed.
     #[inline(always)]
     pub(crate) unsafe fn block_size_raw(self) -> usize {
-        let raw = self.as_ptr();
-        // SAFETY: the caller permits reading the live page's initialized
-        // block-size field, including its fresh-page zero sentinel.
-        unsafe { ptr::read(ptr::addr_of!((*raw).block_size)) }
+        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).block_size)) }
     }
 
+    /// The available-list head of a page that may be the empty-page sentinel,
+    /// which no view describes.
+    ///
     /// # Safety
-    /// The page pointer must refer to initialized page metadata.
+    /// The page pointer must refer to the sentinel or to a page this thread
+    /// holds.
     #[inline(always)]
-    pub(crate) unsafe fn used(self) -> UsedBlockCount {
-        UsedBlockCount::new(unsafe { cell!(self, used) }.get())
+    pub(crate) unsafe fn free_raw(self) -> *mut Block {
+        unsafe { read_raw(cell!(self, free).as_ptr()) }
     }
 
     /// Lay out a fresh page: its block geometry, committed bytes, memory
@@ -501,58 +984,15 @@ impl PagePtr {
         slice_committed: Option<NonZeroUsize>,
         memid: MemId,
     ) {
+        let raw = self.as_ptr();
         // SAFETY: the caller's exclusive, unpublished page and described backing.
         unsafe {
-            self.set_reserved(reserved);
-            self.set_start_raw(start);
+            ptr::write(ptr::addr_of_mut!((*raw).reserved), reserved.get());
+            write_raw(ptr::addr_of_mut!((*raw).start), start);
             self.set_block_size_raw(block_size);
-            self.set_slice_committed(slice_committed);
-            self.set_memid(memid);
-            self.set_free_is_zero(memid.initially_zero());
-        }
-    }
-
-    kernel_writer! {
-        /// # Safety
-        /// The page backing allocation must remain live, aligned, and writable for
-        /// the `used` field; fresh metadata initialization is allowed. The caller
-        /// must have exclusive access to that field, and `used` must not exceed the
-        /// current initialized, stable capacity.
-        #[inline(always)]
-        unsafe fn set_used(self, used: UsedBlockCount) {
-            unsafe { cell!(self, used) }.set(used.get());
-        }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to initialized page metadata satisfying
-    /// `used <= capacity <= reserved`.
-    #[inline(always)]
-    pub(crate) unsafe fn capacity(self) -> PageCapacity {
-        let capacity = unsafe { cell!(self, capacity) }.get();
-        alloc_debug_assert!(unsafe {
-            self.used().get() <= capacity && capacity <= self.reserved().get()
-        });
-        // SAFETY: page metadata maintains `used <= capacity <= reserved`.
-        unsafe { PageCapacity::new_unchecked(capacity) }
-    }
-
-    kernel_writer! {
-        /// # Safety
-        /// The page pointer must refer to live page metadata with exclusive local
-        /// access to `used`, `capacity`, and `reserved`.
-        #[inline(always)]
-        unsafe fn add_capacity(self, extend: u16) -> PageCapacity {
-            let current = unsafe { self.capacity() };
-            let used = unsafe { self.used() };
-            let reserved = unsafe { self.reserved() };
-            let capacity = current.add(used, extend, reserved).unwrap_or_else(|| {
-                alloc_debug_assert!(false);
-                // SAFETY: fallback preserves existing wrapping behavior if violated.
-                unsafe { PageCapacity::new_unchecked(current.get().wrapping_add(extend)) }
-            });
-            unsafe { cell!(self, capacity) }.set(capacity.get());
-            capacity
+            cell!(self, slice_committed).set(slice_committed.map_or(0, NonZeroUsize::get));
+            ptr::write(ptr::addr_of_mut!((*raw).memid), memid);
+            cell!(self, free_is_zero).set(memid.initially_zero());
         }
     }
 
@@ -578,100 +1018,63 @@ impl PagePtr {
         unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).xthread_free), value) };
     }
 
-    /// Sets the capacity directly, for fixtures that lay out a page by hand.
+    /// Sets the reserved block count, for fixtures that lay out a page by hand.
     ///
     /// # Safety
-    /// The page pointer must refer to live writable page metadata, and the
-    /// caller must keep `used <= capacity <= reserved`.
+    /// The page pointer must refer to writable page storage with no view in use.
     #[cfg(any(test, feature = "bench-diagnostics"))]
-    #[inline(always)]
-    pub(crate) unsafe fn set_capacity_raw(self, capacity: u16) {
-        unsafe { cell!(self, capacity) }.set(capacity);
-    }
-
-    /// # Safety
-    /// The page pointer must refer to initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn reserved(self) -> ReservedBlockCount {
-        ReservedBlockCount::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).reserved)) })
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live writable page metadata with exclusive
-    /// access to `reserved`.
     #[inline(always)]
     pub(crate) unsafe fn set_reserved(self, reserved: ReservedBlockCount) {
         unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).reserved), reserved.get()) };
     }
 
+    /// Sets the block-area start, for fixtures that lay out a page by hand.
+    ///
     /// # Safety
-    /// The page pointer must refer to initialized page metadata.
+    /// The page pointer must refer to writable page storage with no view in use.
+    #[cfg(any(test, feature = "bench-diagnostics"))]
     #[inline(always)]
-    pub(crate) unsafe fn free(self) -> AvailableFreeList {
-        // SAFETY: the caller owns or otherwise stabilizes the live page's
-        // initialized available-list head for this raw-pointer snapshot.
-        unsafe { AvailableFreeList::from_raw(read_raw(cell!(self, free).as_ptr())) }
+    pub(crate) unsafe fn set_start_raw(self, start: *mut u8) {
+        unsafe { write_raw(ptr::addr_of_mut!((*self.as_ptr()).start), start) };
     }
 
+    /// Sets the memory identity, for fixtures that lay out a page by hand.
+    ///
     /// # Safety
-    /// The page pointer must refer to initialized page metadata.
+    /// The page pointer must refer to writable page storage with no view in use.
+    #[cfg(test)]
     #[inline(always)]
-    pub(crate) unsafe fn free_raw(self) -> *mut Block {
-        // SAFETY: the caller keeps the page and its available-list head live
-        // and stable while the raw head value is copied.
-        unsafe { read_raw(cell!(self, free).as_ptr()) }
-    }
-
-    kernel_writer! {
-        /// # Safety
-        /// The page pointer must refer to writable page metadata.
-        #[inline(always)]
-        unsafe fn set_free(self, free: AvailableFreeList) {
-            let head = free.as_raw();
-            // SAFETY: the caller exclusively owns publication of the live page's
-            // available-list head, and `free` supplies its initialized value.
-            unsafe { write_raw(cell!(self, free).as_ptr(), head) };
-        }
-    }
-
-    kernel_writer! {
-        /// Store a decoded free-list link as the available-list head as is.
-        ///
-        /// The allocation pop uses this instead of [`Self::set_free`]: wrapping the
-        /// link in `Option<BlockPtr>` and back makes the compiler choose between
-        /// the link and a fresh null on every pop, since a link with address zero
-        /// still carries the page's provenance.
-        ///
-        /// # Safety
-        /// The page pointer must refer to writable page metadata, and `head` must
-        /// be null (address zero) or a free block of this page.
-        #[inline(always)]
-        unsafe fn set_free_raw(self, head: *mut Block) {
-            // SAFETY: the caller exclusively owns publication of the live page's
-            // available-list head and supplies a valid link value.
-            unsafe { write_raw(cell!(self, free).as_ptr(), head) };
-        }
+    pub(crate) unsafe fn set_memid(self, memid: MemId) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).memid), memid) };
     }
 
     /// # Safety
-    /// The page pointer must refer to initialized page metadata.
+    /// The caller exclusively owns this page's metadata, with no view of the
+    /// page in use: it is being set up, or released.
     #[inline(always)]
-    pub(crate) unsafe fn local_free(self) -> LocalFreeList {
-        // SAFETY: the caller has local ownership of the live page and keeps
-        // its initialized local-list head stable for this snapshot.
-        unsafe { LocalFreeList::from_raw(read_raw(cell!(self, local_free).as_ptr())) }
+    pub(crate) unsafe fn set_block_size_raw(self, block_size: usize) {
+        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).block_size), block_size) };
     }
 
-    kernel_writer! {
-        /// # Safety
-        /// The page pointer must refer to writable page metadata.
-        #[inline(always)]
-        unsafe fn set_local_free(self, local_free: LocalFreeList) {
-            let head = local_free.as_raw();
-            // SAFETY: the caller has exclusive local ownership of this page field,
-            // and `local_free` is the initialized head to publish.
-            unsafe { write_raw(cell!(self, local_free).as_ptr(), head) };
-        }
+    /// # Safety
+    /// The caller exclusively owns this page's metadata, with no view of the
+    /// page in use and no encoded list of the page yet readable.
+    #[inline(always)]
+    pub(crate) unsafe fn set_keys(self, keys: PageKeys) {
+        unsafe { PageKeysSlot::write(ptr::addr_of_mut!((*self.as_ptr()).keys), keys) }
+    }
+
+    /// # Safety
+    /// The caller exclusively owns this page's metadata, with no view of the
+    /// page in use.
+    #[inline(always)]
+    pub(crate) unsafe fn set_heap(self, heap: Option<HeapPtr>) {
+        unsafe {
+            ptr::write(
+                ptr::addr_of_mut!((*self.as_ptr()).heap),
+                heap.map(HeapPtr::as_non_null),
+            )
+        };
     }
 
     /// The `prev` and `next` link fields, for intrusive lists that reuse the
@@ -763,431 +1166,6 @@ impl PagePtr {
         // SAFETY: projects directly to the remote-free word without creating `&Page`.
         unsafe { &(*self.as_ptr()).xthread_free }
     }
-
-    /// # Safety
-    /// When encoding or tracking is enabled, the page must remain live and its
-    /// initialized `keys` field must be stable and readable for this snapshot.
-    #[inline(always)]
-    pub(crate) unsafe fn keys(self) -> PageKeys {
-        unsafe { PageKeysSlot::read(ptr::addr_of!((*self.as_ptr()).keys)) }
-    }
-
-    /// # Safety
-    /// When encoding or tracking is enabled, the page backing allocation must
-    /// remain live, aligned, and writable for the `keys` field; fresh metadata
-    /// initialization is allowed. The caller must exclusively initialize or
-    /// replace that field before any encoded-list operation can observe it.
-    #[inline(always)]
-    pub(crate) unsafe fn set_keys(self, keys: PageKeys) {
-        unsafe { PageKeysSlot::write(ptr::addr_of_mut!((*self.as_ptr()).keys), keys) }
-    }
-
-    /// Returns `None` when the page is fully committed up front, or `Some(bytes)`
-    /// when lazy incremental commit has committed `bytes` so far.
-    ///
-    /// # Safety
-    /// The page pointer must refer to valid page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn slice_committed(self) -> Option<NonZeroUsize> {
-        NonZeroUsize::new(unsafe { cell!(self, slice_committed) }.get())
-    }
-
-    /// # Safety
-    /// The page pointer must refer to writable page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_slice_committed(self, committed: Option<NonZeroUsize>) {
-        unsafe { cell!(self, slice_committed) }.set(committed.map_or(0, NonZeroUsize::get));
-    }
-
-    /// Returns `None` when the page is not pending retirement, or `Some(countdown)`
-    /// for an active retirement countdown.
-    ///
-    /// # Safety
-    /// The page pointer must refer to valid page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn retire_expire(self) -> Option<NonZeroU8> {
-        NonZeroU8::new(unsafe { cell!(self, retire_expire) }.get())
-    }
-
-    /// # Safety
-    /// The page pointer must refer to writable page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_retire_expire(self, expire: Option<NonZeroU8>) {
-        unsafe { cell!(self, retire_expire) }.set(expire.map_or(0, NonZeroU8::get));
-        model_event!(@lpage LRetire, self);
-    }
-
-    /// # Safety
-    /// The page pointer must refer to writable page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn reset_retire_expire(self) {
-        unsafe { self.set_retire_expire(None) };
-    }
-
-    /// Decrements a live retirement countdown, returning `None` once it reaches
-    /// zero or `Some(remaining)` while still pending.
-    ///
-    /// # Safety
-    /// The page pointer must refer to writable page metadata with a nonzero
-    /// retirement countdown.
-    #[inline(always)]
-    pub(crate) unsafe fn decrement_retire_expire(self) -> Option<NonZeroU8> {
-        unsafe {
-            let current = cell!(self, retire_expire).get();
-            alloc_debug_assert!(current > 0);
-            let next = NonZeroU8::new(current - 1);
-            self.set_retire_expire(next);
-            next
-        }
-    }
-
-    /// Returns the explicit owning heap stored on this page, or `None` when the
-    /// page uses the implicit process main heap.
-    ///
-    /// # Safety
-    /// The page pointer must refer to live page metadata owned by this allocator.
-    #[inline(always)]
-    pub(crate) unsafe fn explicit_heap(self) -> Option<HeapPtr> {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).heap)) }.map(HeapPtr::from_non_null)
-    }
-
-    /// Returns the owning heap of this page (falling back to the process main
-    /// heap when the page stores none).
-    ///
-    /// # Safety
-    /// The page pointer must refer to live page metadata owned by this allocator.
-    #[inline]
-    pub(crate) unsafe fn heap(self) -> HeapPtr {
-        unsafe { self.explicit_heap() }.unwrap_or_else(|| heap_main().ptr())
-    }
-
-    /// # Safety
-    /// The page pointer must refer to initialized page metadata with a non-null
-    /// block-area start.
-    #[inline(always)]
-    pub(crate) unsafe fn start(self) -> PageStart {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized page metadata live and its
-        // non-null block-area start stable for this read and wrapper creation.
-        unsafe { PageStart::new_unchecked(read_raw(ptr::addr_of!((*raw).start))) }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata whose
-    /// block-area range is valid for address comparisons.
-    #[inline(always)]
-    pub(crate) unsafe fn area(self) -> Option<PageArea> {
-        // SAFETY: the caller proves the page metadata and its non-null block
-        // start are initialized for this read-only range projection.
-        unsafe { PageArea::from_page(self) }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn thread_id(self) -> PageThreadId {
-        unsafe { self.thread_id_cell().load() }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn flags(self) -> PageFlags {
-        unsafe { self.thread_id() }.flags()
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn has_interior_pointers(self) -> bool {
-        unsafe { self.flags() }.contains(PageFlags::HAS_INTERIOR_POINTERS)
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live mutable page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_has_interior_pointers(self, has_aligned: bool) {
-        unsafe {
-            self.thread_id_cell()
-                .set_flags(PageFlags::HAS_INTERIOR_POINTERS, has_aligned);
-        }
-        if !has_aligned {
-            model_event!(Uninterior, self.as_ptr().addr());
-        }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn is_in_full(self) -> bool {
-        unsafe { self.flags() }.contains(PageFlags::IN_FULL_QUEUE)
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live mutable page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_in_full(self, in_full: bool) {
-        unsafe {
-            self.thread_id_cell()
-                .set_flags(PageFlags::IN_FULL_QUEUE, in_full);
-        }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn is_abandoned(self) -> bool {
-        let tid = unsafe { self.thread_id() };
-        tid.is_abandoned() || tid.is_abandoned_mapped()
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn is_abandoned_mapped(self) -> bool {
-        unsafe { self.thread_id() }.is_abandoned_mapped()
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live abandoned-mapped page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn clear_abandoned_mapped(self) {
-        alloc_debug_assert!(unsafe { self.is_abandoned_mapped() });
-        unsafe { self.thread_id_cell().store_owner(PageOwnerId::Abandoned) };
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn thread_free_head(self) -> Option<BlockPtr> {
-        // `Acquire` pairs with `AtomicThreadFree::try_push` (`AcqRel`) so callers
-        // that traverse the remote free chain (e.g., `scan_lists_for_double_free`)
-        // synchronize with the remote producer's encoded link write.
-        unsafe { self.thread_free_cell().load_acquire().head() }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn is_owned(self) -> bool {
-        unsafe { self.thread_free_cell().load_relaxed().is_owned() }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn usable_block_size(self) -> UsableSize {
-        unsafe { self.block_size() }.usable()
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn is_singleton(self) -> bool {
-        unsafe { self.reserved() }.get() == 1
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn all_free(self) -> bool {
-        unsafe { self.used() }.get() == 0
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn has_immediate_free(self) -> bool {
-        !unsafe { self.free() }.is_empty()
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn is_expandable(self) -> bool {
-        let capacity = unsafe { self.capacity() };
-        let reserved = unsafe { self.reserved() };
-        alloc_debug_assert!(capacity.get() <= reserved.get());
-        capacity.get() < reserved.get()
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata whose
-    /// `reserved`, `used`, and `free` fields are stable under caller ownership.
-    #[inline(always)]
-    pub(crate) unsafe fn is_full(self) -> bool {
-        let full = unsafe { self.reserved().get() == self.used().get() };
-        alloc_debug_assert!(!full || unsafe { self.free().is_empty() });
-        full
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata with
-    /// stable `reserved` and `used` fields.
-    #[inline(always)]
-    pub(crate) unsafe fn is_mostly_used(self) -> bool {
-        let reserved = unsafe { self.reserved() }.get();
-        let used = unsafe { self.used() }.get();
-        let frac = reserved / 8u16;
-        reserved - used <= frac
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline]
-    pub(crate) unsafe fn is_huge(self) -> bool {
-        unsafe {
-            if !self.is_singleton() {
-                return false;
-            }
-            if self.block_size().get() > LARGE_MAX_OBJ_SIZE {
-                return true;
-            }
-            match self.memid() {
-                MemId::Os { base, .. } => {
-                    base.is_some_and(|base| base.as_ptr() < self.as_ptr().cast::<u8>())
-                }
-                _ => false,
-            }
-        }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn free_is_zero(self) -> bool {
-        unsafe { cell!(self, free_is_zero) }.get()
-    }
-
-    kernel_writer! {
-        /// # Safety
-        /// The page pointer must refer to live exclusively writable page metadata.
-        #[inline(always)]
-        unsafe fn set_free_is_zero(self, value: bool) {
-            unsafe { cell!(self, free_is_zero) }.set(value);
-        }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn memid(self) -> MemId {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).memid)) }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live writable page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_memid(self, memid: MemId) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).memid), memid) };
-    }
-
-    /// The block-area start as stored, null for a page that has none yet.
-    /// Free-list decoding derives each link's provenance from it.
-    ///
-    /// # Safety
-    /// The page pointer must refer to live page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn start_raw(self) -> *mut u8 {
-        unsafe { read_raw(ptr::addr_of!((*self.as_ptr()).start)) }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live writable page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_start_raw(self, start: *mut u8) {
-        unsafe { write_raw(ptr::addr_of_mut!((*self.as_ptr()).start), start) };
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live writable page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_block_size_raw(self, block_size: usize) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).block_size), block_size) };
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live writable page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_heap(self, heap: Option<HeapPtr>) {
-        unsafe {
-            ptr::write(
-                ptr::addr_of_mut!((*self.as_ptr()).heap),
-                heap.map(HeapPtr::as_non_null),
-            )
-        };
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn theap_raw(self) -> *mut ThreadHeap {
-        unsafe { read_raw(cell!(self, theap).as_ptr()) }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live writable page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_theap_raw(self, theap: *mut ThreadHeap) {
-        unsafe { write_raw(cell!(self, theap).as_ptr(), theap) };
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live non-abandoned page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn theap(self) -> ThreadHeapPtr {
-        alloc_debug_assert!(!unsafe { self.is_abandoned() });
-        let theap = unsafe { self.theap_raw() };
-        alloc_debug_assert!(!theap.is_null());
-        unsafe { ThreadHeapPtr::new_unchecked(theap) }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live writable page metadata, and `theap`
-    /// (if `Some`) must point to an initialized thread heap with a valid TLD.
-    #[inline]
-    pub(crate) unsafe fn set_theap(self, theap: Option<ThreadHeapPtr>) {
-        unsafe {
-            self.set_theap_raw(theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr));
-            let owner = match theap {
-                Some(theap) => {
-                    let tid = theap.as_ref().tld_local().as_ref().thread_id();
-                    let thread_id = ThreadId::new(tid).unwrap_or_else(|| {
-                        alloc_debug_assert!(false);
-                        // SAFETY: local thread-heap ownership requires TLD initialization
-                        // with a real platform thread id, never a page-owner sentinel.
-                        ThreadId::new_unchecked(tid)
-                    });
-                    PageOwnerId::Thread(thread_id)
-                }
-                None => PageOwnerId::Abandoned,
-            };
-            self.thread_id_cell().store_owner(owner);
-        }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn slice_start(self) -> *mut u8 {
-        unsafe {
-            if self.memid().is_arena() {
-                ptr_align_down(self.start().as_ptr(), PAGE_ALIGN)
-            } else {
-                self.as_ptr().cast::<u8>()
-            }
-        }
-    }
-
-    /// # Safety
-    /// The page pointer must refer to live initialized page metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn slice_offset_of(self, offset_relative_to_page_start: usize) -> usize {
-        unsafe {
-            (self.start().as_ptr().addr() - self.slice_start().addr())
-                + offset_relative_to_page_start
-        }
-    }
 }
 
 define_ptr_wrapper!(PageStart, u8, "Start of page block area", new_unchecked);
@@ -1223,21 +1201,13 @@ impl PageArea {
         Some(Self { start, byte_len })
     }
 
-    /// # Safety
-    /// `page` must refer to live initialized page metadata whose non-null
-    /// block-area start and reserved block count describe its current range.
     #[inline(always)]
-    unsafe fn from_page(page: PagePtr) -> Option<Self> {
-        // SAFETY: the caller proves the page metadata and block-area start are
-        // initialized; typed accessors preserve their scalar invariants.
-        let start = unsafe { page.start() };
-        // SAFETY: the caller proves initialized page sizing metadata.
-        let byte_len = unsafe {
-            page.block_size()
-                .get()
-                .checked_mul(page.reserved().as_usize())?
-        };
-        Self::from_start_and_len(start, byte_len)
+    fn from_page(page: &SharedPage) -> Option<Self> {
+        let byte_len = page
+            .block_size()
+            .get()
+            .checked_mul(page.reserved().as_usize())?;
+        Self::from_start_and_len(page.start(), byte_len)
     }
 
     #[inline(always)]
@@ -1310,30 +1280,16 @@ impl PageBlockLayout {
         })
     }
 
-    /// # Safety
-    /// `page` must refer to live initialized page metadata whose non-null block
-    /// start, block size, and reserved count describe the current backing
-    /// allocation. Concurrent mutation or teardown must be excluded while the
-    /// snapshot and pointers derived from it are used.
+    /// The page's block geometry. Using a pointer derived from it still needs
+    /// the page to stay live.
     #[inline(always)]
-    pub(crate) unsafe fn from_current_page(page: PagePtr) -> Option<Self> {
-        // SAFETY: the caller proves all three page geometry fields are
-        // initialized and stable for this snapshot.
-        let (start, block_size, reserved) =
-            unsafe { (page.start(), page.block_size(), page.reserved()) };
-        Self::from_parts(start, block_size, reserved)
+    pub(crate) fn from_current_page(page: &SharedPage) -> Option<Self> {
+        Self::from_parts(page.start(), page.block_size(), page.reserved())
     }
 
-    /// # Safety
-    /// `page` must refer to live initialized page metadata whose non-null block
-    /// start, block size, and reserved count describe the current backing
-    /// allocation. Concurrent mutation or teardown must be excluded while the
-    /// snapshot and pointers derived from it are used.
     #[inline(always)]
-    pub(crate) unsafe fn from_page(page: PagePtr, expected: BlockSize) -> Option<Self> {
-        // SAFETY: the caller provides the live, stable page geometry required
-        // by the delegated snapshot constructor.
-        let layout = unsafe { Self::from_current_page(page) }?;
+    pub(crate) fn from_page(page: &SharedPage, expected: BlockSize) -> Option<Self> {
+        let layout = Self::from_current_page(page)?;
         if layout.block_size != expected {
             return None;
         }
@@ -1689,19 +1645,25 @@ mod tests {
             ptr::addr_of_mut!((*raw).block_size).write(4);
             ptr::addr_of_mut!((*raw).reserved).write(2);
             let page = PagePtr::new_unchecked(raw);
-            let area = page.area().expect("4 * 2 byte page area is valid");
+            let area = page
+                .as_live()
+                .area()
+                .expect("4 * 2 byte page area is valid");
             assert_eq!(area.start().as_ptr(), bytes.as_mut_ptr());
             assert_eq!(area.byte_len(), bytes.len());
 
             ptr::addr_of_mut!((*raw).reserved).write(0);
             assert_eq!(
-                page.area().expect("zero reserved area is valid").byte_len(),
+                page.as_live()
+                    .area()
+                    .expect("zero reserved area is valid")
+                    .byte_len(),
                 0
             );
 
             ptr::addr_of_mut!((*raw).block_size).write(usize::MAX);
             ptr::addr_of_mut!((*raw).reserved).write(2);
-            assert!(page.area().is_none());
+            assert!(page.as_live().area().is_none());
         }
     }
 
@@ -1791,10 +1753,10 @@ mod tests {
             ptr::addr_of_mut!((*raw).reserved).write(2);
             let page = PagePtr::new_unchecked(raw);
             let expected = BlockSize::new_unchecked(size_of::<Block>());
-            assert!(PageBlockLayout::from_page(page, expected).is_some());
+            assert!(PageBlockLayout::from_page(&page.as_live(), expected).is_some());
 
             let mismatched = BlockSize::new_unchecked(2 * size_of::<Block>());
-            assert!(PageBlockLayout::from_page(page, mismatched).is_none());
+            assert!(PageBlockLayout::from_page(&page.as_live(), mismatched).is_none());
         }
     }
 

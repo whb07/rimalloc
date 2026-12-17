@@ -92,10 +92,10 @@ impl PagePtr {
     /// - Unwind: must not unwind.
     #[inline(never)]
     unsafe fn block_start_for(self, user: UserPtr) -> BlockPtr {
-        let start = unsafe { self.start() };
+        let start = unsafe { self.as_live().start() };
         let user_addr = user.as_ptr().addr();
         let diff = user_addr.wrapping_sub(start.as_ptr().addr());
-        let block_size = unsafe { self.block_size().get() };
+        let block_size = unsafe { self.as_live().block_size().get() };
         let adjust = block_offset(diff, block_size);
         // SAFETY: the block start is a page block, so its address is nonzero.
         unsafe { start.block_at(user_addr.wrapping_sub(adjust)) }
@@ -119,11 +119,11 @@ impl PagePtr {
     /// - Unwind: diagnostic callback must not unwind.
     unsafe fn scan_lists_for_double_free(self, block: BlockPtr) -> bool {
         if unsafe {
-            self.free_list_contains(self.free().head(), block)
-                || self.free_list_contains(self.local_free().head(), block)
-                || self.free_list_contains(self.thread_free_head(), block)
+            self.free_list_contains(self.as_held().free().head(), block)
+                || self.free_list_contains(self.as_held().local_free().head(), block)
+                || self.free_list_contains(self.as_live().thread_free_head(), block)
         } {
-            let block_size = unsafe { self.block_size().get() };
+            let block_size = unsafe { self.as_live().block_size().get() };
             // `block`/`block_size` are validated for the diagnostic; the
             // registered error callback is synchronous, non-unwinding, and does
             // not incompatibly reenter page/list mutation.
@@ -156,7 +156,11 @@ impl PagePtr {
         if let Some(next) = unsafe { block.next(self) } {
             let next_raw = next.as_ptr();
             if !next_raw.addr().is_multiple_of(INTPTR_SIZE)
-                || !unsafe { self.area().is_some_and(|area| area.contains(next_raw)) }
+                || !unsafe {
+                    self.as_live()
+                        .area()
+                        .is_some_and(|area| area.contains(next_raw))
+                }
             {
                 return false;
             }
@@ -179,12 +183,12 @@ impl PagePtr {
     /// not be concurrently torn down or released. No unwind is expected.
     pub(crate) unsafe fn usable_size_of(self, block: BlockPtr, is_guarded: bool) -> UsableSize {
         if is_guarded {
-            let bsize = unsafe { self.block_size().get() };
+            let bsize = unsafe { self.as_live().block_size().get() };
             let os_page_size = os::page_size();
             return UsableSize::new(bsize.saturating_sub(os_page_size));
         }
         if !PADDING_ENABLED {
-            return unsafe { self.usable_block_size() };
+            return unsafe { self.as_live().usable_block_size() };
         }
 
         let decoded = unsafe { self.decode_padding(block) };
@@ -214,13 +218,13 @@ impl PagePtr {
         }
 
         let stats = unsafe { theap.as_ref().stats() };
-        let bsize = unsafe { self.usable_block_size() };
+        let bsize = unsafe { self.as_live().usable_block_size() };
         if bsize.get() <= LARGE_MAX_OBJ_SIZE {
             stats.malloc_normal.decrease(bsize.get());
             let bin = bin_from_usable(bsize);
             stats.malloc_bins[bin.as_usize()].decrease(1);
         } else {
-            let page_block_size = unsafe { self.block_size().get() };
+            let page_block_size = unsafe { self.as_live().block_size().get() };
             stats.malloc_huge.decrease(page_block_size);
         }
     }
@@ -237,7 +241,7 @@ impl PagePtr {
         unsafe { self.record_free_stat() };
         if TRACK_ENABLED {
             let usable = unsafe { self.usable_size_of(block, was_guarded).get() };
-            let poison_size = unsafe { self.block_size().get() };
+            let poison_size = unsafe { self.as_live().block_size().get() };
             unsafe {
                 tracking::free_size(block.as_ptr(), usable);
                 tracking::mem_noaccess(block.as_ptr(), poison_size);
@@ -289,7 +293,7 @@ impl<'h> LocalPage<'h> {
                 }
             }
             LocalClass::Active(active) => {
-                if unsafe { page_ptr.retire_expire().is_some() } {
+                if unsafe { page_ptr.as_held().retire_expire().is_some() } {
                     return;
                 }
                 let Ok(all_free) = active.try_mark_all_free() else {
@@ -410,17 +414,17 @@ impl PagePtr {
         unsafe {
             let p_raw = _p.as_ptr();
             alloc_debug_assert!(block.block().is_guarded(_p));
-            alloc_debug_assert!(self.has_interior_pointers());
+            alloc_debug_assert!(self.as_live().has_interior_pointers());
             alloc_debug_assert!(
                 p_raw.offset_from(block_raw.cast::<u8>()) >= core::mem::size_of::<Block>() as isize
             );
             alloc_debug_assert!(BlockTag::is_guarded(block.block()));
         }
 
-        let bsize = unsafe { self.block_size().get() };
+        let bsize = unsafe { self.as_live().block_size().get() };
         let psize = os::page_size();
         alloc_debug_assert!(bsize > psize);
-        if unsafe { self.memid().is_pinned() } {
+        if unsafe { self.as_live().memid().is_pinned() } {
             return;
         }
 
@@ -468,12 +472,12 @@ impl PagePtr {
         // interior-pointer, backing, and guard geometry stable for this coherent classification epoch.
         unsafe {
             let user_raw = user.as_ptr();
-            let has_interior = self.has_interior_pointers();
+            let has_interior = self.as_live().has_interior_pointers();
 
             let block = if has_interior || force_unalign {
                 self.block_start_for(user)
             } else {
-                self.start().block_at(user_raw.addr())
+                self.as_live().start().block_at(user_raw.addr())
             };
             if assert_block_start && !has_interior {
                 alloc_debug_assert!(self.block_start_for(user).as_ptr() == user_raw.cast());
@@ -506,7 +510,11 @@ unsafe fn lookup_pointer_page(user: UserPtr) -> Option<PagePtr> {
         // lookup accepts an arbitrary nonnull address and returns a live page registration, if any;
         // that page's backing and area metadata remain readable while containment is checked.
         let page = unsafe { page_map::lookup_registered(p) }?;
-        let contains = unsafe { page.area().is_some_and(|area| area.contains(user.as_ptr())) };
+        let contains = unsafe {
+            page.as_live()
+                .area()
+                .is_some_and(|area| area.contains(user.as_ptr()))
+        };
         contains.then_some(page)
     } else {
         // SAFETY: unchecked configurations require `user` to belong to a live allocator allocation;
@@ -625,7 +633,7 @@ pub(crate) unsafe fn validate_pointer(p: *mut c_void, msg: &'static str) -> Poin
 
     if (DEBUG_MODE || cfg!(feature = "secure"))
         && !p.addr().is_multiple_of(INTPTR_SIZE)
-        && !unsafe { page_ptr.has_interior_pointers() }
+        && !unsafe { page_ptr.as_live().has_interior_pointers() }
         && !options::guarded_precise()
     {
         error_message(
@@ -818,13 +826,15 @@ unsafe fn free_fast_page(p: *mut c_void, page_ptr: PagePtr) {
         let current = pal::thread_id();
         match page_ptr.snapshot_free_route(current) {
             FreeRouteSnapshot::LocalFast(local_page) => {
-                let block =
-                    BlockForFree::from_block_start_unchecked(page_ptr.start().block_at(p.addr()));
+                let block = BlockForFree::from_block_start_unchecked(
+                    page_ptr.as_live().start().block_at(p.addr()),
+                );
                 local_page.free_block(block, LocalFreeMode::TrackOnly);
             }
             FreeRouteSnapshot::ForeignPlain(foreign_page) => {
-                let block =
-                    BlockForFree::from_block_start_unchecked(page_ptr.start().block_at(p.addr()));
+                let block = BlockForFree::from_block_start_unchecked(
+                    page_ptr.as_live().start().block_at(p.addr()),
+                );
                 foreign_page.free_block(block);
             }
             // As C `free`: flagged pages take the generic paths with the page in hand. This
@@ -900,19 +910,19 @@ unsafe fn macos_classify_allocation(p: *const c_void) -> Option<usize> {
     // initialized geometry stays readable while the caller keeps it live.
     unsafe {
         let page = page_map::lookup_registered(p)?;
-        let area = page.area()?;
+        let area = page.as_live().area()?;
         if !area.contains(p) {
             return None;
         }
-        let block_size = page.block_size().get();
-        let capacity_bytes = (page.capacity().get() as usize).saturating_mul(block_size);
+        let block_size = page.as_live().block_size().get();
+        let capacity_bytes = (page.as_held().capacity().get() as usize).saturating_mul(block_size);
         let offset_in_page = p.cast::<u8>().offset_from(area.start().as_ptr()) as usize;
         if offset_in_page >= capacity_bytes {
             return None;
         }
         let user = UserPtr::new_unchecked(p.cast::<u8>().cast_mut());
         let block = page.block_start_for(user);
-        if !page.has_interior_pointers() && block.as_ptr().cast_const() != p.cast() {
+        if !page.as_live().has_interior_pointers() && block.as_ptr().cast_const() != p.cast() {
             return None;
         }
         page.block_usable_size_from_user(block, user)
@@ -1097,7 +1107,7 @@ impl PagePtr {
     /// `user`.
     pub(crate) unsafe fn usable_size_typed(self, user: UserPtr) -> UsableSize {
         unsafe {
-            if !self.has_interior_pointers() {
+            if !self.as_live().has_interior_pointers() {
                 let block = BlockPtr::from_non_null(user.as_non_null().cast());
                 self.usable_size_of(block, false)
             } else {

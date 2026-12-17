@@ -516,18 +516,20 @@ unsafe fn unguard_remaining_page_blocks(page_ptr: PagePtr) {
     // SAFETY: the caller owns the live page; the range is the part of its block
     // area that was ever handed out, all of it mapped.
     unsafe {
-        if page_ptr.all_free() || page_ptr.memid().is_pinned() || !page_ptr.has_interior_pointers()
+        if page_ptr.as_held().all_free()
+            || page_ptr.as_live().memid().is_pinned()
+            || !page_ptr.as_live().has_interior_pointers()
         {
             return;
         }
-        let block_size = page_ptr.block_size().get();
+        let block_size = page_ptr.as_live().block_size().get();
         if block_size <= os::page_size() {
             return;
         }
-        let handed_out = block_size * page_ptr.capacity().as_usize();
+        let handed_out = block_size * page_ptr.as_held().capacity().as_usize();
         // Best effort, as in mimalloc: a failure is reported as a warning, and the
         // page is being destroyed, so only a later reuse of its memory can fault.
-        let _ = os::unprotect(page_ptr.start().as_ptr(), handed_out);
+        let _ = os::unprotect(page_ptr.as_live().start().as_ptr(), handed_out);
     }
 }
 
@@ -544,13 +546,13 @@ unsafe fn unguard_remaining_page_blocks(page_ptr: PagePtr) {
 unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     // SAFETY: the destroy epoch keeps this page's initialized owner state stable for
     // classification before any queue/list mutation.
-    let is_abandoned = unsafe { page_ptr.is_abandoned() };
+    let is_abandoned = unsafe { page_ptr.as_live().is_abandoned() };
     let owned = if is_abandoned {
         // Pages detached during `HeapPtr::drain_theaps` arrive pre-claimed
         // (`page_ptr.is_owned()`) so no concurrent remote `free` can
         // mutate `arena_pages` or `os_abandoned_pages` across the handoff.
         // Previously abandoned pages acquire that ownership claim here.
-        let owned = if unsafe { page_ptr.is_owned() } {
+        let owned = if unsafe { page_ptr.as_live().is_owned() } {
             unsafe { OwnedAbandonedPage::new_unchecked(page_ptr) }
         } else {
             let abandoned = unsafe { AbandonedPage::new_unchecked(page_ptr) };
@@ -566,7 +568,7 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
         // freeing.
         unsafe {
             owned.unabandon_from_arena(None);
-            page_ptr.set_theap_raw(ptr::null_mut());
+            page_ptr.as_held().set_theap_raw(ptr::null_mut());
         }
         owned
     } else {
@@ -582,7 +584,7 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
         unsafe {
             page_ptr.set_queue_next(None);
             page_ptr.set_queue_prev(None);
-            page_ptr.set_theap(None);
+            page_ptr.as_held().set_theap(None);
             OwnedAbandonedPage::new_unchecked(page_ptr)
         }
     };
@@ -592,8 +594,8 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     #[cfg(debug_assertions)]
     // SAFETY: both branches above leave the page abandoned and exclusively owned.
     unsafe {
-        alloc_debug_assert!(page_ptr.is_abandoned());
-        alloc_debug_assert!(page_ptr.is_owned());
+        alloc_debug_assert!(page_ptr.as_live().is_abandoned());
+        alloc_debug_assert!(page_ptr.as_live().is_owned());
     }
 
     // SAFETY: claimed ownership keeps the used count stable. Whatever is still allocated is

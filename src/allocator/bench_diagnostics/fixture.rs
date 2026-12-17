@@ -94,7 +94,7 @@ impl PageBatchBenchFixture {
         };
         unsafe {
             let page = PagePtr::from_non_null(page_storage.ptr);
-            page.set_capacity_raw(block_count as u16);
+            page.as_held().set_capacity_raw(block_count as u16);
             page.set_reserved(ReservedBlockCount::new(block_count as u16));
             page.set_block_size_raw(mem::size_of::<Block>());
             page.set_start_raw(blocks.as_ptr().cast());
@@ -148,20 +148,22 @@ impl PageBatchBenchFixture {
         };
         let page = self.page();
         unsafe {
-            page.set_used(UsedBlockCount::new(if self.kind == PageBatchKind::Remote {
-                self.len as u16
-            } else {
-                0
-            }));
+            page.as_held()
+                .set_used(UsedBlockCount::new(if self.kind == PageBatchKind::Remote {
+                    self.len as u16
+                } else {
+                    0
+                }));
             if self.kind == PageBatchKind::Remote {
-                page.set_free(AvailableFreeList::empty());
-                page.set_local_free(match destination {
+                page.as_held().set_free(AvailableFreeList::empty());
+                page.as_held().set_local_free(match destination {
                     Some(head) => LocalFreeList::from_head(head),
                     None => LocalFreeList::empty(),
                 });
             } else {
-                page.set_local_free(LocalFreeList::from_head(self.block(0)));
-                page.set_free(match destination {
+                page.as_held()
+                    .set_local_free(LocalFreeList::from_head(self.block(0)));
+                page.as_held().set_free(match destination {
                     Some(head) => AvailableFreeList::from_head(head),
                     None => AvailableFreeList::empty(),
                 });
@@ -180,17 +182,22 @@ impl PageBatchBenchFixture {
             let Ok(Some(batch)) = (unsafe { detach_local_free_batch(&owner) }) else {
                 return false;
             };
-            let available = unsafe { page.free() };
+            let available = unsafe { page.as_held().free() };
             let available = unsafe { batch.prepend_to_available(&owner, available) };
-            unsafe { page.set_free(available) };
+            unsafe { page.as_held().set_free(available) };
             true
         } else {
             let Ok(batch) = (unsafe {
-                RemoteFreeBatch::from_detached(page, self.block(0), page.capacity(), page.used())
+                RemoteFreeBatch::from_detached(
+                    page,
+                    self.block(0),
+                    page.as_held().capacity(),
+                    page.as_held().used(),
+                )
             }) else {
                 return false;
             };
-            let local = unsafe { page.local_free() };
+            let local = unsafe { page.as_held().local_free() };
             unsafe { batch.collect_into(&owner, local) };
             true
         }

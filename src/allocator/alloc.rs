@@ -24,7 +24,9 @@ use crate::allocator::page_map;
 use crate::allocator::ptr::ptr_is_aligned;
 use crate::allocator::scalar::DiagnosticError;
 use crate::allocator::scalar::{EffectiveSize, HugeAlignment, PaddedSize, RequestedSize};
-use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapProbe, ThreadHeapPtr, ThreadScope};
+use crate::allocator::thread_heap::{
+    HeapToken, ThreadHeapLocal, ThreadHeapProbe, ThreadHeapPtr, ThreadScope,
+};
 use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, TRACK_ENABLED, alloc_debug_assert};
 
@@ -153,7 +155,7 @@ impl ThreadHeapLocal<'_> {
     #[inline]
     pub(crate) unsafe fn alloc_from_page(
         self,
-        available: AvailablePage,
+        available: AvailablePage<'_>,
         padded: PaddedSize,
         zeroed: Zeroed,
     ) -> AllocatedBlock {
@@ -316,16 +318,15 @@ impl ThreadHeapLocal<'_> {
 
         AllocatedBlock::new(block_ptr.as_non_null().cast::<u8>(), bsize)
     }
+}
 
+impl HeapToken<'_> {
     /// Allocates through the generic page path (or a guarded page).
     ///
-    /// # Safety
-    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
-    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
-    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
-    /// unwind or reenter, and no teardown may race it.
-    unsafe fn alloc_generic(
-        self,
+    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
+    /// the heap's pages.
+    fn alloc_generic(
+        &mut self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
@@ -347,8 +348,7 @@ impl ThreadHeapLocal<'_> {
             // live current-thread heap; `layout` supplies the validated effective size.
             && self.probe().should_guard(layout.effective())
         {
-            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
-            return unsafe { self.alloc_guarded(size, zero) };
+            return self.alloc_guarded(size, zero);
         }
 
         // SAFETY: the proof makes `self` the current thread's initialized heap; a
@@ -366,13 +366,10 @@ impl ThreadHeapLocal<'_> {
     /// Allocates a checked request: small ones from the direct pages, the rest
     /// (and anything needing a huge alignment) through the generic path.
     ///
-    /// # Safety
-    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
-    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
-    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
-    /// unwind or reenter, and no teardown may race it.
-    pub(super) unsafe fn alloc_request(
-        self,
+    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
+    /// the heap's pages.
+    pub(super) fn alloc_request(
+        mut self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
     ) -> Option<AllocatedBlock> {
@@ -382,8 +379,7 @@ impl ThreadHeapLocal<'_> {
             // SAFETY: an initialized heap is a valid probe, and the request is small.
             unsafe { self.probe().alloc_small(requested, layout.zeroed()) }
         } else {
-            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
-            unsafe { self.alloc_generic(layout, huge_alignment) }
+            self.alloc_generic(layout, huge_alignment)
         }
     }
 }
@@ -484,8 +480,10 @@ impl ThreadHeapProbe<'_> {
                 alloc_debug_assert!(false);
                 return R::from_block(None);
             };
-            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
-            return R::from_block(unsafe { local.alloc_guarded(size, zero) });
+            // SAFETY: forwarded from this function's contract: the current thread's heap, with
+            // no token or page proof of it live.
+            let mut token = unsafe { HeapToken::new(local) };
+            return R::from_block(token.alloc_guarded(size, zero));
         }
 
         // Compute the padded size once via the typed `PaddedSize` boundary so both
@@ -577,10 +575,10 @@ impl ThreadHeapPtr {
         // metadata readable through its probe, and permits current-thread
         // initialization and default-heap lookup.
         let theap = unsafe { resolve_theap_or_default(Some(self)) }?;
-        // SAFETY: resolution returns the current thread's initialized heap.
-        let local = unsafe { ThreadHeapLocal::new_unchecked(&scope, theap) };
-        // SAFETY: no page proof of this heap is live here.
-        unsafe { local.alloc_request(layout, huge_alignment) }
+        // SAFETY: resolution returns the current thread's initialized heap, and the
+        // caller holds no token or page proof of it.
+        let token = unsafe { HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, theap)) };
+        token.alloc_request(layout, huge_alignment)
     }
 
     /// [`theap_alloc`] for entry points that return a bare pointer; see

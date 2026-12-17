@@ -30,7 +30,9 @@ use crate::allocator::page::{
 use crate::allocator::page_map;
 use crate::allocator::ptr::{ptr_align_up, ptr_is_aligned};
 use crate::allocator::scalar::{Alignment, DiagnosticError, HugeAlignment, RequestedSize};
-use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapProbe, ThreadHeapPtr, ThreadScope};
+use crate::allocator::thread_heap::{
+    HeapToken, ThreadHeapLocal, ThreadHeapProbe, ThreadHeapPtr, ThreadScope,
+};
 use crate::allocator::tracking;
 use crate::internal::{DEBUG_MODE, GUARDED_MODE, alloc_debug_assert};
 
@@ -117,14 +119,11 @@ fn aligned_layout_or_report(
     }
 }
 
-impl ThreadHeapLocal<'_> {
-    /// # Safety
-    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
-    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
-    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
-    /// unwind or reenter, and no teardown may race it.
-    unsafe fn alloc_guarded_aligned(
-        self,
+impl HeapToken<'_> {
+    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
+    /// the heap's pages.
+    fn alloc_guarded_aligned(
+        &mut self,
         layout: LayoutRequest,
         alignment: Alignment,
     ) -> Option<AllocatedBlock> {
@@ -144,8 +143,7 @@ impl ThreadHeapLocal<'_> {
             return None;
         }
         let oversize = size + alignment - 1;
-        // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
-        let base_block = unsafe { self.alloc_guarded(oversize, zero) }?;
+        let base_block = self.alloc_guarded(oversize, zero)?;
         let base = base_block.as_c_void();
         let p = ptr_align_up(base, alignment);
         unsafe {
@@ -378,8 +376,10 @@ impl ThreadHeapProbe<'_> {
                 alloc_debug_assert!(false);
                 return None;
             };
-            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
-            return unsafe { local.alloc_guarded_aligned(layout, alignment) };
+            // SAFETY: forwarded from this function's contract: the current thread's heap, with
+            // no token or page proof of it live.
+            let mut token = unsafe { HeapToken::new(local) };
+            return token.alloc_guarded_aligned(layout, alignment);
         }
 
         if size <= SMALL_SIZE_MAX && alignment_raw <= size {

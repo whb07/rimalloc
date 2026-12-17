@@ -16,7 +16,7 @@ use crate::allocator::layout::{
 use crate::allocator::page::resolve_theap_or_default;
 use crate::allocator::page_map;
 use crate::allocator::ptr::UserPtr;
-use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
+use crate::allocator::thread_heap::{HeapToken, ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, alloc_debug_assert};
 use crate::pal::{memcpy_fast, memset_fast};
@@ -151,7 +151,7 @@ pub(crate) unsafe fn finish_realloc_move(
     Some(ReallocOutcome::Moved { block, old_usable })
 }
 
-impl ThreadHeapLocal<'_> {
+impl HeapToken<'_> {
     /// # Safety
     /// `self` must identify a live current-thread heap whose local allocation state
     /// is exclusively mutable for this call; protocol atomic remote-free publication
@@ -271,8 +271,11 @@ impl ThreadHeapPtr {
             ReallocTarget::Invalid => return None,
         };
         let theap = unsafe { resolve_theap_or_default(Some(self)) }?;
+        // SAFETY: resolution returns the current thread's heap, of which the caller holds
+        // no token or page proof; `old` is the validated target.
         unsafe {
-            ThreadHeapLocal::new_unchecked(&scope, theap).realloc_validated(old, layout, shrink)
+            let token = HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, theap));
+            token.realloc_validated(old, layout, shrink)
         }
     }
 }

@@ -94,8 +94,11 @@ impl PageHandle<Uninit> {
         }
     }
 
+    /// # Safety
+    /// The returned proof is not tied to a heap token: the caller must not use it
+    /// past its own borrow of `_owner`'s token.
     #[inline(always)]
-    pub(crate) fn initialize(self, _owner: ThreadHeapLocal) -> ActivePage {
+    pub(crate) unsafe fn initialize<'h>(self, _owner: ThreadHeapLocal) -> ActivePage<'h> {
         unsafe { ActivePage::new_unchecked(self.ptr) }
     }
 
@@ -108,8 +111,11 @@ impl PageHandle<Uninit> {
     /// claimed thread-free owner bit, be marked abandoned, and have empty queue
     /// links. No competing mutation, relink, claim, or teardown may occur.
     #[inline(always)]
-    pub(crate) unsafe fn into_all_free_after_failed_init(self) -> AllFreePage<Uninit> {
-        AllFreePage { page: self }
+    pub(crate) unsafe fn into_all_free_after_failed_init<'h>(self) -> AllFreePage<'h, Uninit> {
+        AllFreePage {
+            page: self,
+            _heap: PhantomData,
+        }
     }
 }
 
@@ -123,6 +129,29 @@ pub(crate) enum Full {}
 pub(crate) enum Abandoned {}
 
 macro_rules! define_page_witness {
+    // A proof about a page of the current thread's heap, valid while the heap
+    // borrow `'h` lasts (`HeapToken`): an operation that may act on any of the
+    // heap's pages needs the heap mutably, so it cannot run while one is live.
+    ($name:ident<'h>, $doc:expr) => {
+        #[repr(transparent)]
+        #[derive(Debug)]
+        #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
+        pub(crate) struct $name<'h>(PagePtr, PhantomData<&'h ()>);
+
+        impl $name<'_> {
+            /// # Safety
+            #[doc = $doc]
+            #[inline(always)]
+            pub(crate) unsafe fn new_unchecked(page: PagePtr) -> Self {
+                Self(page, PhantomData)
+            }
+
+            #[inline(always)]
+            pub(crate) fn page(&self) -> PagePtr {
+                self.0
+            }
+        }
+    };
     ($name:ident, $doc:expr) => {
         #[repr(transparent)]
         #[derive(Debug)]
@@ -146,23 +175,23 @@ macro_rules! define_page_witness {
 }
 
 define_page_witness!(
-    ActivePage,
+    ActivePage<'h>,
     "`page` must be live, initialized, exclusively thread-owned, and not currently full, retired, destroyed, or abandoned."
 );
 define_page_witness!(
-    FullPage,
+    FullPage<'h>,
     "`page` must be live, initialized, thread-owned, and currently present in its stable full queue."
 );
 define_page_witness!(
-    RetiredPage,
+    RetiredPage<'h>,
     "`page` must be initialized, thread-owned, and in the retired countdown state."
 );
 define_page_witness!(
-    AvailablePage,
+    AvailablePage<'h>,
     "`page` must be live, initialized, exclusively thread-owned, have a valid non-empty available list, and satisfy `used < capacity`."
 );
 define_page_witness!(
-    LocalPage,
+    LocalPage<'h>,
     "`page` must be owned by the current thread heap for the operation being performed."
 );
 define_page_witness!(
@@ -189,11 +218,12 @@ define_page_witness!(
 #[repr(transparent)]
 #[derive(Debug)]
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct AllFreePage<S> {
+pub(crate) struct AllFreePage<'h, S> {
     page: PageHandle<S>,
+    _heap: PhantomData<&'h ()>,
 }
 
-impl<S> AllFreePage<S> {
+impl<'h, S> AllFreePage<'h, S> {
     #[inline(always)]
     pub(crate) fn page(&self) -> PagePtr {
         self.page.ptr()
@@ -214,25 +244,26 @@ impl<S> AllFreePage<S> {
     }
 }
 
-impl AllFreePage<Active> {
+impl<'h> AllFreePage<'h, Active> {
     /// # Safety
     /// `page` must be an active page whose blocks are all free.
     #[inline(always)]
-    pub(super) unsafe fn active_unchecked(page: ActivePage) -> Self {
+    pub(super) unsafe fn active_unchecked(page: ActivePage<'h>) -> Self {
         Self {
             page: PageHandle {
                 ptr: page.page(),
                 _state: PhantomData,
             },
+            _heap: PhantomData,
         }
     }
 }
 
-impl ActivePage {
+impl<'h> ActivePage<'h> {
     /// Return an available-page witness when this active page has a free head.
     /// The consumed active witness carries local ownership and metadata stability.
     #[inline(always)]
-    pub(crate) fn try_available(self) -> Result<AvailablePage, ActivePage> {
+    pub(crate) fn try_available(self) -> Result<AvailablePage<'h>, ActivePage<'h>> {
         let page = self.page();
         if unsafe { page.free_raw().is_null() } {
             Err(self)
@@ -243,7 +274,7 @@ impl ActivePage {
 
     /// Refine this locally owned active page when its stable used count is zero.
     #[inline(always)]
-    pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<Active>, ActivePage> {
+    pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<'h, Active>, ActivePage<'h>> {
         let page = self.page();
         if unsafe { page.all_free() } {
             Ok(unsafe { AllFreePage::active_unchecked(self) })
@@ -253,7 +284,7 @@ impl ActivePage {
     }
 
     #[inline(always)]
-    pub(crate) fn into_abandon_candidate(self) -> PageForAbandon {
+    pub(crate) fn into_abandon_candidate(self) -> PageForAbandon<'h> {
         PageForAbandon::Active(self)
     }
 
@@ -272,10 +303,10 @@ impl ActivePage {
     }
 }
 
-impl FullPage {
+impl<'h> FullPage<'h> {
     /// Refine this owned full page when its stable used count is zero.
     #[inline(always)]
-    pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<Full>, FullPage> {
+    pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<'h, Full>, FullPage<'h>> {
         let page = self.page();
         if unsafe { page.all_free() } {
             Ok(unsafe { AllFreePage::full_unchecked(self) })
@@ -285,7 +316,7 @@ impl FullPage {
     }
 
     #[inline(always)]
-    pub(crate) fn into_abandon_candidate(self) -> PageForAbandon {
+    pub(crate) fn into_abandon_candidate(self) -> PageForAbandon<'h> {
         PageForAbandon::Full(self)
     }
 
@@ -296,14 +327,14 @@ impl FullPage {
     /// its full queue. Its queue links must be empty, its full flag must be clear, and the caller
     /// must exclusively own the detach/state transition while excluding relink or teardown.
     #[inline(always)]
-    pub(crate) unsafe fn into_active_after_detach(self) -> ActivePage {
+    pub(crate) unsafe fn into_active_after_detach(self) -> ActivePage<'h> {
         // SAFETY: raw queue removal completed the full-to-detached-active metadata transition;
         // consuming Full leaves one replacement Active capability for the same page.
         unsafe { ActivePage::new_unchecked(self.page()) }
     }
 }
 
-impl AllFreePage<Abandoned> {
+impl<'h> AllFreePage<'h, Abandoned> {
     /// # Safety
     /// `page` must be an abandoned page whose blocks are all free.
     #[inline(always)]
@@ -313,15 +344,16 @@ impl AllFreePage<Abandoned> {
                 ptr: page.page(),
                 _state: PhantomData,
             },
+            _heap: PhantomData,
         }
     }
 }
 
-impl AvailablePage {
+impl<'h> AvailablePage<'h> {
     /// Pop one block while consuming the witness that proves a non-empty
     /// available list and exclusive local ownership of its accounting transition.
     #[inline(always)]
-    pub(crate) fn pop_free_block(self) -> (PoppedBlock, ActivePage) {
+    pub(crate) fn pop_free_block(self) -> (PoppedBlock, ActivePage<'h>) {
         let page = self.page();
         let (block, next) = unsafe { AvailableFreeList::pop_one_raw(self) };
         unsafe {
@@ -338,7 +370,7 @@ impl AvailablePage {
     }
 }
 
-impl PageFreeListOwner for LocalPage {
+impl PageFreeListOwner for LocalPage<'_> {
     #[inline(always)]
     fn page(&self) -> PagePtr {
         self.0
@@ -408,7 +440,7 @@ impl ForeignPage {
     }
 }
 
-impl LocalPage {
+impl<'h> LocalPage<'h> {
     /// Consume a locally owned page after classifying it as full.
     ///
     /// # Safety
@@ -417,7 +449,7 @@ impl LocalPage {
     /// must exclusively own local page and queue mutation, excluding relink or teardown while the
     /// returned capability is used. Protocol atomic remote-free publication remains permitted.
     #[inline(always)]
-    pub(crate) unsafe fn into_full_after_classification(self) -> FullPage {
+    pub(crate) unsafe fn into_full_after_classification(self) -> FullPage<'h> {
         // SAFETY: the caller-proven stable full classification refines the consumed local-page
         // capability into the corresponding full-page capability without duplicating ownership.
         unsafe { FullPage::new_unchecked(self.page()) }
@@ -431,7 +463,7 @@ impl LocalPage {
     /// must exclusively own local page and queue mutation, excluding relink or teardown while the
     /// returned capability is used. Protocol atomic remote-free publication remains permitted.
     #[inline(always)]
-    pub(crate) unsafe fn into_active_after_classification(self) -> ActivePage {
+    pub(crate) unsafe fn into_active_after_classification(self) -> ActivePage<'h> {
         // SAFETY: the caller-proven stable active classification refines the consumed local-page
         // capability into the corresponding active-page capability without duplicating ownership.
         unsafe { ActivePage::new_unchecked(self.page()) }
@@ -445,7 +477,7 @@ impl LocalPage {
     /// caller must have exclusive write access to the page-local list fields
     /// and `free_is_zero` if a local-list transfer is required.
     #[inline(always)]
-    pub(crate) unsafe fn try_ensure_available(self) -> Result<AvailablePage, LocalPage> {
+    pub(crate) unsafe fn try_ensure_available(self) -> Result<AvailablePage<'h>, LocalPage<'h>> {
         let page = self.page();
         // SAFETY: the local owner proves the page metadata and its available
         // list are live for this exclusive page-local operation.
@@ -503,14 +535,14 @@ impl LocalPage {
     }
 }
 
-impl AllFreePage<Active> {
+impl<'h> AllFreePage<'h, Active> {
     #[inline(always)]
-    pub(crate) fn into_retired(self) -> RetiredPage {
+    pub(crate) fn into_retired(self) -> RetiredPage<'h> {
         unsafe { RetiredPage::new_unchecked(self.page()) }
     }
 }
 
-impl RetiredPage {
+impl<'h> RetiredPage<'h> {
     /// Leave the retired state after its countdown has been cleared.
     ///
     /// # Safety
@@ -518,7 +550,7 @@ impl RetiredPage {
     /// countdown must already be zero, and the caller must exclusively own the countdown/state
     /// transition while preventing queue relink or teardown.
     #[inline(always)]
-    pub(crate) unsafe fn into_active_after_countdown_cleared(self) -> ActivePage {
+    pub(crate) unsafe fn into_active_after_countdown_cleared(self) -> ActivePage<'h> {
         // SAFETY: the caller has completed the external countdown-clear mutation; consuming the
         // retired witness leaves exactly one active capability for the same live queued page.
         unsafe { ActivePage::new_unchecked(self.page()) }
@@ -556,10 +588,14 @@ impl AbandonedMappedPage {
 
 impl OwnedAbandonedPage {
     #[inline(always)]
-    pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<Abandoned>, OwnedAbandonedPage> {
+    /// The all-free page belongs to no heap, so its proof is `'static`.
+    pub(crate) fn try_mark_all_free(
+        self,
+    ) -> Result<AllFreePage<'static, Abandoned>, OwnedAbandonedPage> {
         let page = self.page();
         if unsafe { page.all_free() } {
             Ok(AllFreePage {
+                _heap: PhantomData,
                 page: PageHandle {
                     ptr: page,
                     _state: PhantomData,
@@ -576,23 +612,24 @@ impl OwnedAbandonedPage {
     /// non-full active metadata ready for insertion. The page must not yet be
     /// linked in a target queue, and concurrent teardown must remain excluded.
     #[inline(always)]
-    pub(crate) unsafe fn into_reclaimed(self, _target: ThreadHeapLocal<'_>) -> ActivePage {
+    pub(crate) unsafe fn into_reclaimed<'h>(self, _target: ThreadHeapLocal<'_>) -> ActivePage<'h> {
         // SAFETY: the caller completed the pre-enqueue ownership/list transfer;
         // the page is exclusively active and ready for target-queue insertion.
         unsafe { ActivePage::new_unchecked(self.page()) }
     }
 }
 
-impl AllFreePage<Full> {
+impl<'h> AllFreePage<'h, Full> {
     /// # Safety
     /// `page` must be a full-queue page whose blocks are all free.
     #[inline(always)]
-    pub(super) unsafe fn full_unchecked(page: FullPage) -> Self {
+    pub(super) unsafe fn full_unchecked(page: FullPage<'h>) -> Self {
         Self {
             page: PageHandle {
                 ptr: page.page(),
                 _state: PhantomData,
             },
+            _heap: PhantomData,
         }
     }
 
@@ -604,7 +641,7 @@ impl AllFreePage<Full> {
     /// and the caller must exclusively own the detach/state transition while excluding relink or
     /// teardown.
     #[inline(always)]
-    pub(crate) unsafe fn into_active_after_detach(self) -> AllFreePage<Active> {
+    pub(crate) unsafe fn into_active_after_detach(self) -> AllFreePage<'h, Active> {
         // SAFETY: raw queue removal completed the full-to-detached-active metadata transition;
         // consuming the full all-free witness leaves one active all-free capability for the same
         // live page.
@@ -615,9 +652,9 @@ impl AllFreePage<Full> {
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
 /// A single-load snapshot coupling a page's free path with the corresponding
 /// owner capability.
-pub(crate) enum FreeRouteSnapshot {
-    LocalFast(LocalPage),
-    LocalSlow(LocalPage),
+pub(crate) enum FreeRouteSnapshot<'h> {
+    LocalFast(LocalPage<'h>),
+    LocalSlow(LocalPage<'h>),
     ForeignPlain(ForeignPage),
     ForeignSlow(ForeignPage),
     Abandoned(AbandonedPage),
@@ -625,9 +662,9 @@ pub(crate) enum FreeRouteSnapshot {
 }
 
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) enum PageForAbandon {
-    Active(ActivePage),
-    Full(FullPage),
+pub(crate) enum PageForAbandon<'h> {
+    Active(ActivePage<'h>),
+    Full(FullPage<'h>),
 }
 
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
@@ -637,14 +674,14 @@ pub(crate) enum PageAbandonOutcome {
 }
 
 #[must_use = "abandoned dispositions must be consumed or explicitly returned"]
-pub(crate) enum AbandonedDisposition {
+pub(crate) enum AbandonedDisposition<'h> {
     StillAbandoned,
     Mapped,
-    Reclaimed(ActivePage),
+    Reclaimed(ActivePage<'h>),
     Destroyed(DestroyedPage),
 }
 
-impl AbandonedDisposition {
+impl<'h> AbandonedDisposition<'h> {
     /// Explicitly discharge the terminal disposition at a caller that does
     /// not need to continue with the resulting page state.
     #[inline(always)]
@@ -668,7 +705,7 @@ impl PagePtr {
     /// `self` must identify live initialized page metadata registered for the
     /// free operation, and `current` must identify the executing thread.
     #[inline(always)]
-    pub(crate) unsafe fn snapshot_free_route(self, current: ThreadId) -> FreeRouteSnapshot {
+    pub(crate) unsafe fn snapshot_free_route<'h>(self, current: ThreadId) -> FreeRouteSnapshot<'h> {
         let tid = unsafe { self.thread_id_cell().load() };
         match tid.classify_free_path(current) {
             FreePathKind::LocalFast => {

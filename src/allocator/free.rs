@@ -262,7 +262,7 @@ impl LocalFreeMode {
     }
 }
 
-impl LocalPage {
+impl<'h> LocalPage<'h> {
     /// Handle a locally owned page whose last allocated block was just freed.
     ///
     /// Outlined cold so `LocalPage::free_block` stays tiny and inlines into
@@ -719,7 +719,7 @@ impl ValidatedFree {
     /// The operation must not race another free/realloc, teardown, backing release, or owner relink.
     /// Registered callbacks and opaque arguments must be synchronously valid, exclude incompatible
     /// reentry, and must not unwind.
-    pub(crate) unsafe fn free_slow(self, route: FreeRouteSnapshot) {
+    pub(crate) unsafe fn free_slow(self, route: FreeRouteSnapshot<'_>) {
         let block = self.block;
         // `self` was produced by `validate_pointer`, which already derived the
         // interior-corrected block and resolved guard state. Route the typed witness

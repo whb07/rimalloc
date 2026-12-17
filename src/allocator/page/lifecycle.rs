@@ -112,7 +112,7 @@ unsafe fn collect_page_free_lists<O: PageFreeListOwner>(owner: &O, force: bool) 
     alloc_debug_assert!(!force || unsafe { page_ptr.local_free() }.is_empty());
 }
 
-impl LocalPage {
+impl<'h> LocalPage<'h> {
     /// Collect free lists for a page owned by the current thread heap.
     ///
     /// # Safety

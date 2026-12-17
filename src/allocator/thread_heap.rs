@@ -629,6 +629,58 @@ impl<'t> ThreadHeapLocal<'t> {
     }
 }
 
+/// Exclusive use of the current thread's heap. Operations that may act on any
+/// of the heap's pages (searching its queues, collecting, abandoning full
+/// pages, allocating on the slow paths) take it mutably, and the page proofs
+/// they return borrow it, so none of those operations can run while a page
+/// proof is live: the rule `proofs_survive` in
+/// `formal/Rimalloc/Proofs/Lifecycle.lean` shows is enough, since an operation
+/// on one page keeps every other page's proofs.
+///
+/// It is not `Copy`. Read-only use goes through [`ThreadHeapLocal`], which it
+/// dereferences to.
+#[repr(transparent)]
+pub(crate) struct HeapToken<'t> {
+    local: ThreadHeapLocal<'t>,
+}
+
+impl<'t> HeapToken<'t> {
+    /// # Safety
+    /// For as long as the token lives: `local`'s contract holds; no page proof
+    /// of this heap is live except those borrowing this token, and no other
+    /// token for it creates one (an outer token is fine while a method holding
+    /// it mutably calls down to the code that minted this one); the callbacks
+    /// registered with the allocator neither unwind nor re-enter it; and no
+    /// teardown of the heap races its use.
+    #[inline(always)]
+    pub(crate) unsafe fn new(local: ThreadHeapLocal<'t>) -> Self {
+        Self { local }
+    }
+
+    #[inline(always)]
+    pub(crate) fn local(&self) -> ThreadHeapLocal<'t> {
+        self.local
+    }
+
+    /// [`ThreadHeapPtr::collect`] through this token.
+    pub(crate) fn collect(&mut self, force: bool) {
+        self.collect_local(if force {
+            CollectMode::Force
+        } else {
+            CollectMode::Normal
+        });
+    }
+}
+
+impl<'t> core::ops::Deref for HeapToken<'t> {
+    type Target = ThreadHeapLocal<'t>;
+
+    #[inline(always)]
+    fn deref(&self) -> &ThreadHeapLocal<'t> {
+        &self.local
+    }
+}
+
 /// The current thread's heap as the allocation fast path finds it: either an
 /// initialized heap with local mutation rights, or the uninitialized
 /// `THEAP_EMPTY` sentinel, a static that may only be read. The sentinel's direct
@@ -683,7 +735,7 @@ impl<'t> ThreadHeapProbe<'t> {
     pub(crate) unsafe fn direct_available_page(
         self,
         bin: DirectBin,
-    ) -> Option<(ThreadHeapLocal<'t>, AvailablePage)> {
+    ) -> Option<(ThreadHeapLocal<'t>, AvailablePage<'t>)> {
         // SAFETY: a probe's direct cache is initialized, with every slot pointing
         // at the empty page or a live page of this heap.
         let page = unsafe { self.theap.direct_page(bin) };
@@ -813,7 +865,7 @@ impl<'t> ThreadHeapProbe<'t> {
     pub(crate) unsafe fn available_small_page(
         self,
         padded: PaddedSize,
-    ) -> Option<(ThreadHeapLocal<'t>, AvailablePage)> {
+    ) -> Option<(ThreadHeapLocal<'t>, AvailablePage<'t>)> {
         // SAFETY: forwarded from this function's contract: no other page proof of the heap is live
         // and the caller consumes the returned one first.
         unsafe { self.direct_available_page(direct_bin_from_padded(padded)) }
@@ -910,8 +962,8 @@ impl ThreadHeapPtr {
     }
 }
 
-impl ThreadHeapLocal<'_> {
-    unsafe fn collect_page(self, queue: PageQueuePtr, page: PagePtr, collect: CollectMode) {
+impl HeapToken<'_> {
+    unsafe fn collect_page(&mut self, queue: PageQueuePtr, page: PagePtr, collect: CollectMode) {
         // SAFETY: the live local heap/page/queue relation and exclusive mutation
         // epoch permit validation, construction of the sole local capability, and
         // collection of the remote list into local page state in this exact order.
@@ -992,17 +1044,13 @@ impl ThreadHeapLocal<'_> {
         }
     }
 
-    /// # Safety
-    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
-    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
-    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
-    /// unwind or reenter, and no teardown may race it.
-    unsafe fn collect_local(self, collect: CollectMode) {
+    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
+    /// the heap's pages.
+    fn collect_local(&mut self, collect: CollectMode) {
         let theap_ptr = self.ptr();
 
         let force = collect >= CollectMode::Force;
-        // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
-        unsafe { self.collect_retired_pages(force) };
+        self.collect_retired_pages(force);
 
         // SAFETY: retired collection has completed and the caller exclusively owns
         // the live queues and pages during synchronous page collection.
@@ -1034,9 +1082,11 @@ impl ThreadHeapLocal<'_> {
             theap_ptr.merge_stats();
         }
     }
+}
 
-    /// Needs only the thread-heap proof plus the allocator-wide invariants:
-    /// registered callbacks do not unwind or reenter, and no teardown races it.
+impl ThreadHeapLocal<'_> {
+    /// The token carries the rest of what it needs: an exclusive current-thread
+    /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
     #[inline(never)]
     pub(crate) fn random_next(self) -> usize {
         unsafe { (*self.ptr().random_ptr()).next_nonzero().get() }
@@ -1075,7 +1125,8 @@ impl ThreadHeapPtr {
         // SAFETY: the caller's ownership proves the initialized thread heap is
         // local for this operation, and the collection core's lifecycle and
         // callback requirements hold for the selected mode.
-        unsafe { ThreadHeapLocal::new_unchecked(&scope, self).collect_local(collect) };
+        let mut token = unsafe { HeapToken::new(ThreadHeapLocal::new_unchecked(&scope, self)) };
+        token.collect_local(collect);
     }
 
     /// # Safety

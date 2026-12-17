@@ -55,7 +55,7 @@ impl OwnedAbandonedPage {
     /// this page, heap, or arena, and must not unwind. Every rejected path returns
     /// the original ownership witness unchanged; success consumes it into the exact
     /// terminal disposition.
-    unsafe fn try_reabandon_mapped(self) -> Result<AbandonedDisposition, Self> {
+    unsafe fn try_reabandon_mapped<'h>(self) -> Result<AbandonedDisposition<'h>, Self> {
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::reabandon_attempt();
         let page_ptr = self.page();
@@ -118,7 +118,10 @@ impl OwnedAbandonedPage {
     /// the claim into `StillAbandoned`; nested collection may instead consume it
     /// into `Destroyed` or `Mapped`, after which this function performs no page
     /// access.
-    unsafe fn release_ownership(mut self, mut tf_expect: ThreadFreeWord) -> AbandonedDisposition {
+    unsafe fn release_ownership<'h>(
+        mut self,
+        mut tf_expect: ThreadFreeWord,
+    ) -> AbandonedDisposition<'h> {
         // SAFETY: the unique claimed witness and function contract keep the page's
         // initialized state and atomic thread-free field live. Snapshot the atomic
         // field only after validating the exact abandoned, owned, non-all-free state.
@@ -183,11 +186,11 @@ impl OwnedAbandonedPage {
     /// purge, commit, tracking, and diagnostic callbacks and opaque arguments must remain valid
     /// for synchronous invocation and must not unwind. `reclaim_on_free` must describe the active
     /// reclaim-on-free policy for this operation.
-    unsafe fn try_reclaim(
+    unsafe fn try_reclaim<'h>(
         self,
         block_size: BlockSize,
         reclaim_on_free: PageReclaimOnFree,
-    ) -> Result<ActivePage, Self> {
+    ) -> Result<ActivePage<'h>, Self> {
         let scope = ThreadScope::new();
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::abandoned_reclaim_attempt();
@@ -311,10 +314,10 @@ impl OwnedAbandonedPage {
     /// `StillAbandoned`, with no page access after a terminal transition.
     #[cold]
     #[inline(never)]
-    pub(super) unsafe fn collect_after_remote_free(
+    pub(super) unsafe fn collect_after_remote_free<'h>(
         self,
         published: PublishedRemoteHead,
-    ) -> AbandonedDisposition {
+    ) -> AbandonedDisposition<'h> {
         // SAFETY: the unique claim keeps this page's initialized state, backing,
         // owner word, and block-size field live and stable while protocol remote
         // pushes may prepend to the published chain.

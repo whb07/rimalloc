@@ -39,21 +39,26 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   is that heap's normal queue and carries its block size, and `HugeAlignment`
   (an `Alignment` above `PAGE_MAX_OVERALLOC_ALIGN`) is the only form a
   huge-page alignment takes, so neither is a caller obligation.
-- A heap proof does not prove that a page proof is still valid. Being `Copy`,
-  it cannot stop a page proof (`AvailablePage`, `ActivePage`, ...) from being
-  held across a call that allocates from, retires, frees or abandons that page.
-  Methods that can do so (`alloc_request`, `alloc_generic`, `find_page_for_size`,
-  `find_free_page_*`, `collect_local`, `collect_retired_pages`,
-  `abandon_kept_full_pages`, the guarded and aligned allocation paths) are
-  `unsafe fn` whose contract is that no page proof of the heap is live, and
-  `direct_available_page` is `unsafe` because its proof must be consumed before
-  any of them runs. Methods that only read the heap, or only create and touch a
-  new page (`alloc_page_from_arenas`, `alloc_huge_page`), are safe. Making the
-  rest safe needs a non-`Copy` heap token that mutating methods borrow mutably
-  and page proofs borrow shared. `formal/Rimalloc/Proofs/Lifecycle.lean`
-  states the rule such a token enforces (`proofs_survive`): an operation on
-  one page keeps every page proof of every other page, so only operations
-  that may act on any page need exclusive access.
+- A heap proof does not prove that a page proof is still valid: being `Copy`,
+  `ThreadHeapLocal` cannot stop one from being held across a call that
+  allocates from, retires, frees or abandons that page. `HeapToken<'t>` can.
+  It is not `Copy`, and the methods that may act on any of the heap's pages
+  (`alloc_request`, `alloc_generic`, `alloc_guarded`, `alloc_guarded_aligned`,
+  `find_page_for_size`, `collect_local`, `collect_retired_pages`,
+  `abandon_kept_full_pages`, `collect`) take it mutably and are safe. The page
+  proofs (`ActivePage<'h>`, `AvailablePage<'h>`, `FullPage<'h>`, `LocalPage<'h>`,
+  `RetiredPage<'h>`, `AllFreePage<'h, S>`, `QueuedPage<'h, K>`) carry the
+  lifetime of a borrow of it, so none of those methods compiles while one is
+  live. `formal/Rimalloc/Proofs/Lifecycle.lean` (`proofs_survive`) shows that
+  rule suffices: an operation on one page keeps every proof of every other
+  page. The obligations moved to `HeapToken::new`, minted where the current
+  thread's heap is resolved. Internal helpers whose results the borrow checker
+  cannot yet tie (a proof returned on one branch while another reuses the
+  token) stay `unsafe` with the contract that their caller ties the proof, as
+  do the over-aligned paths on `ThreadHeapProbe` (the heap may be the
+  uninitialized sentinel there) and `direct_available_page` on the fast path,
+  where minting a token would add a load. An abandoned page's `AllFreePage` is
+  `'static`: it belongs to no heap.
 - Fallible state transitions return the original capability on failure.
 - Raw compatibility entry points validate or classify input once before
   entering typed internal operations.

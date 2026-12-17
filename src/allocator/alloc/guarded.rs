@@ -17,7 +17,7 @@ use crate::allocator::page_map;
 use crate::allocator::ptr::{UserPtr, ptr_is_aligned};
 use crate::allocator::scalar::DiagnosticError;
 use crate::allocator::scalar::{PaddedSize, RequestedSize, UsableSize};
-use crate::allocator::thread_heap::ThreadHeapLocal;
+use crate::allocator::thread_heap::HeapToken;
 use crate::allocator::tracking;
 use crate::internal::{GUARDED_MODE, align_up, alloc_debug_assert};
 
@@ -108,13 +108,10 @@ impl GuardedBlock {
     }
 }
 
-impl ThreadHeapLocal<'_> {
-    /// # Safety
-    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
-    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
-    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
-    /// unwind or reenter, and no teardown may race it.
-    pub(crate) unsafe fn alloc_guarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
+impl HeapToken<'_> {
+    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
+    /// the heap's pages.
+    pub(crate) fn alloc_guarded(&mut self, size: usize, zero: bool) -> Option<AllocatedBlock> {
         if !GUARDED_MODE {
             // SAFETY: the caller supplies the supported current-thread heap lifecycle; the
             // disabled guarded path delegates unchanged size/zero policy.

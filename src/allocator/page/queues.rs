@@ -438,27 +438,27 @@ impl FullPageQueue {
 /// Witness that a page is currently inside a specific queue.
 #[derive(Debug)]
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) struct QueuedPage<K> {
+pub(crate) struct QueuedPage<'h, K> {
     page: PagePtr,
     queue: PageQueuePtr,
-    _kind: PhantomData<K>,
+    _kind: PhantomData<(&'h (), K)>,
 }
 
-impl<K> QueuedPage<K> {
+impl<'h, K> QueuedPage<'h, K> {
     #[inline(always)]
     pub(crate) fn page(&self) -> PagePtr {
         self.page
     }
 }
 
-impl QueuedPage<NormalQueue> {
+impl<'h> QueuedPage<'h, NormalQueue> {
     #[inline(always)]
     pub(crate) fn normal_queue(&self) -> NormalPageQueue {
         NormalPageQueue(self.queue)
     }
 
     #[inline(always)]
-    pub(crate) fn into_active(self) -> ActivePage {
+    pub(crate) fn into_active(self) -> ActivePage<'h> {
         unsafe { ActivePage::new_unchecked(self.page) }
     }
 
@@ -467,9 +467,9 @@ impl QueuedPage<NormalQueue> {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn try_queue(
-        page: ActivePage,
+        page: ActivePage<'h>,
         queue: NormalPageQueue,
-    ) -> Result<Self, ActivePage> {
+    ) -> Result<Self, ActivePage<'h>> {
         let queue_ptr = queue.ptr();
         let page_ptr = page.page();
         let kind_matches = unsafe {
@@ -494,7 +494,7 @@ impl QueuedPage<NormalQueue> {
     /// `page` must be known to be currently linked in `queue`, not marked full,
     /// and have a block size compatible with `queue`.
     #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(page: ActivePage, queue: NormalPageQueue) -> Self {
+    pub(crate) unsafe fn new_unchecked(page: ActivePage<'h>, queue: NormalPageQueue) -> Self {
         Self {
             page: page.page(),
             queue: queue.ptr(),
@@ -507,7 +507,7 @@ impl QueuedPage<NormalQueue> {
     /// `self` must remain linked in its live normal queue and `to` must be the
     /// owning heap's live full queue. The caller must exclusively own the move,
     /// adjacent links, queue metadata, and in-full flag transition.
-    pub(crate) unsafe fn into_full(self, to: FullPageQueue) -> FullPage {
+    pub(crate) unsafe fn into_full(self, to: FullPageQueue) -> FullPage<'h> {
         unsafe {
             to.ptr().enqueue_from(self.queue, self.page);
             self.page.set_in_full(true);
@@ -519,7 +519,7 @@ impl QueuedPage<NormalQueue> {
     }
 }
 
-impl QueuedPage<FullQueue> {
+impl<'h> QueuedPage<'h, FullQueue> {
     /// Construct the exact full-queue membership capability without rechecking metadata.
     ///
     /// # Safety
@@ -529,7 +529,7 @@ impl QueuedPage<FullQueue> {
     /// teardown while the returned capability is used. Protocol atomic remote-free publication is
     /// permitted.
     #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(page: FullPage, queue: FullPageQueue) -> Self {
+    pub(crate) unsafe fn new_unchecked(page: FullPage<'h>, queue: FullPageQueue) -> Self {
         Self {
             page: page.page(),
             queue: queue.ptr(),
@@ -542,9 +542,9 @@ impl QueuedPage<FullQueue> {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn try_queue_full(
-        page: FullPage,
+        page: FullPage<'h>,
         queue: FullPageQueue,
-    ) -> Result<Self, FullPage> {
+    ) -> Result<Self, FullPage<'h>> {
         if unsafe { queue.ptr().contains(page.page()) && page.page().is_in_full() } {
             Ok(Self {
                 page: page.page(),
@@ -561,7 +561,7 @@ impl QueuedPage<FullQueue> {
     /// `self` must remain linked in its live full queue and `to` must be the
     /// owning heap's compatible live normal queue. The caller must exclusively
     /// own the move, adjacent links, queue metadata, and in-full flag transition.
-    pub(crate) unsafe fn unfull(self, to: NormalPageQueue) -> ActivePage {
+    pub(crate) unsafe fn unfull(self, to: NormalPageQueue) -> ActivePage<'h> {
         unsafe {
             to.ptr().enqueue_from(self.queue, self.page);
             self.page.set_in_full(false);
@@ -853,8 +853,8 @@ impl ThreadHeapLocal<'_> {
     pub(super) unsafe fn push_page_back(
         self,
         queue: NormalPageQueue,
-        page: ActivePage,
-    ) -> QueuedPage<NormalQueue> {
+        page: ActivePage<'_>,
+    ) -> QueuedPage<'_, NormalQueue> {
         // SAFETY: the typed inputs and caller contract establish the unique detached active page and
         // its exact owning normal queue. The insertion completes before that capability is consumed
         // into the resulting queued-page witness.
@@ -876,7 +876,11 @@ impl ThreadHeapLocal<'_> {
     /// reenter mutation of the participating page, queue, or heap.
     #[cfg(test)]
     #[inline]
-    unsafe fn push_page(self, queue: NormalPageQueue, page: ActivePage) -> QueuedPage<NormalQueue> {
+    unsafe fn push_page(
+        self,
+        queue: NormalPageQueue,
+        page: ActivePage<'_>,
+    ) -> QueuedPage<'_, NormalQueue> {
         // SAFETY: the typed inputs and caller contract establish the unique detached active page and
         // its exact owning normal queue. The insertion completes before that capability is consumed
         // into the resulting queued-page witness.
@@ -965,7 +969,7 @@ impl ThreadHeapPtr {
     }
 }
 
-impl QueuedPage<NormalQueue> {
+impl<'h> QueuedPage<'h, NormalQueue> {
     /// # Safety
     /// `theap` must identify the live initialized locally owned heap that owns `self.page()`, under
     /// current-thread ownership or exclusive collection access. The page must be live, initialized,

@@ -370,7 +370,7 @@ impl AvailableFreeList {
     /// `(*page).used`.
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) unsafe fn pop_one(page: AvailablePage) -> (PoppedBlock, AvailableFreeList) {
+    pub(crate) unsafe fn pop_one(page: AvailablePage<'_>) -> (PoppedBlock, AvailableFreeList) {
         let (block, next_raw) = unsafe { Self::pop_one_raw(page) };
         (block, AvailableFreeList(BlockPtr::new(next_raw)))
     }
@@ -381,7 +381,7 @@ impl AvailableFreeList {
     /// # Safety
     /// Same contract as [`Self::pop_one`].
     #[inline(always)]
-    pub(crate) unsafe fn pop_one_raw(page: AvailablePage) -> (PoppedBlock, *mut Block) {
+    pub(crate) unsafe fn pop_one_raw(page: AvailablePage<'_>) -> (PoppedBlock, *mut Block) {
         let page_ptr = page.page();
         let head = unsafe { BlockPtr::new_unchecked(page_ptr.free_raw()) };
         let next_raw = unsafe { block_next(page_ptr, head) };
@@ -394,7 +394,7 @@ impl AvailableFreeList {
     /// # Safety
     /// `page` must be a valid `LocalPage` whose `free` field matches `self`.
     #[inline(always)]
-    pub(crate) unsafe fn push(self, page: &LocalPage, block: FreeBlock) -> Self {
+    pub(crate) unsafe fn push(self, page: &LocalPage<'_>, block: FreeBlock) -> Self {
         let block_ptr = block.as_ptr();
         unsafe { block_ptr.set_next(page.page(), self.0) };
         Self(Some(block_ptr))

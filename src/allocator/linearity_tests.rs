@@ -30,24 +30,27 @@ assert_not_impl_any!(RemoteFreeBatch: Copy, Clone);
 assert_not_impl_any!(LocalFreeBatch: Copy, Clone);
 
 assert_not_impl_any!(PageHandle<Uninit>: Copy, Clone);
-assert_not_impl_any!(ActivePage: Copy, Clone);
-assert_not_impl_any!(FullPage: Copy, Clone);
-assert_not_impl_any!(RetiredPage: Copy, Clone);
-assert_not_impl_any!(AvailablePage: Copy, Clone);
-assert_not_impl_any!(LocalPage: Copy, Clone);
+assert_not_impl_any!(ActivePage<'_>: Copy, Clone);
+assert_not_impl_any!(FullPage<'_>: Copy, Clone);
+assert_not_impl_any!(RetiredPage<'_>: Copy, Clone);
+assert_not_impl_any!(AvailablePage<'_>: Copy, Clone);
+assert_not_impl_any!(LocalPage<'_>: Copy, Clone);
 assert_not_impl_any!(ForeignPage: Copy, Clone);
 assert_not_impl_any!(AbandonedPage: Copy, Clone);
 assert_not_impl_any!(AbandonedMappedPage: Copy, Clone);
 assert_not_impl_any!(OwnedAbandonedPage: Copy, Clone);
 assert_not_impl_any!(DestroyedPage: Copy, Clone);
-assert_not_impl_any!(AllFreePage<Active>: Copy, Clone);
-assert_not_impl_any!(PageForAbandon: Copy, Clone);
+assert_not_impl_any!(AllFreePage<'_, Active>: Copy, Clone);
+assert_not_impl_any!(PageForAbandon<'_>: Copy, Clone);
 assert_not_impl_any!(PageAbandonOutcome: Copy, Clone);
-assert_not_impl_any!(FreeRouteSnapshot: Copy, Clone);
-assert_not_impl_any!(QueuedPage<NormalQueue>: Copy, Clone);
+assert_not_impl_any!(FreeRouteSnapshot<'_>: Copy, Clone);
+assert_not_impl_any!(QueuedPage<'_, NormalQueue>: Copy, Clone);
+// The heap token's exclusivity is what keeps page proofs valid.
+assert_not_impl_any!(HeapToken<'_>: Copy, Clone);
 
 // Proofs about the current thread's heap mean nothing on another thread.
-use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapProbe, ThreadScope};
+use crate::allocator::thread_heap::{HeapToken, ThreadHeapLocal, ThreadHeapProbe, ThreadScope};
 assert_not_impl_any!(ThreadScope: Send, Sync, Copy, Clone);
 assert_not_impl_any!(ThreadHeapLocal<'static>: Send, Sync);
 assert_not_impl_any!(ThreadHeapProbe<'static>: Send, Sync);
+assert_not_impl_any!(HeapToken<'static>: Send, Sync);

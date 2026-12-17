@@ -96,11 +96,9 @@ struct ClaimedArenaSlices {
 }
 
 impl ClaimedArenaSlices {
-    /// # Safety
-    ///
-    /// `arena` and its free bitmap must remain initialized and live until this
-    /// claim is published or dropped, with concurrent arena teardown excluded.
-    unsafe fn try_claim(arena: ArenaRef, slice_count: SliceCount, tseq: usize) -> Option<Self> {
+    /// Claim `slice_count` free slices of `arena`. Dropping the claim gives them
+    /// back; [`Self::publish`] keeps them.
+    fn try_claim(arena: ArenaRef, slice_count: SliceCount, tseq: usize) -> Option<Self> {
         let count = slice_count.get() as usize;
         let slices_free = arena.slices_free();
         let start = slices_free.try_find_and_clear(tseq, count)?;
@@ -329,13 +327,10 @@ impl Drop for RegisteredFreshPage {
 }
 
 impl ArenaRef {
-    /// # Safety
-    /// Concurrent allocation attempts are permitted through the bitmap claim
-    /// protocol. When `commit` is true, the claimed OS range must remain suitable
-    /// for the arena commit/reuse and tracking operations until publication
-    /// completes; any stored commit callback and its opaque argument must remain
-    /// valid for synchronous invocation and the callback must not unwind.
-    unsafe fn try_alloc_at(
+    /// Claim `slice_count` slices of this arena and set them up as asked.
+    /// Concurrent attempts are decided by the free bitmap: everything done to
+    /// the range here is done while this call holds its claim.
+    fn try_alloc_at(
         self,
         slice_count: SliceCount,
         commit: bool,
@@ -346,9 +341,10 @@ impl ArenaRef {
         // the slices from after its owner wrote to them, and hand the slices out
         // as never-used, zeroed memory.
         let _fork_gate = ForkGateGuard::enter();
-        // SAFETY: arena allocation excludes concurrent teardown and keeps the
-        // arena bitmap live until the claim is published or rolled back.
-        let mut claim = unsafe { ClaimedArenaSlices::try_claim(self, slice_count, tseq)? };
+        let mut claim = ClaimedArenaSlices::try_claim(self, slice_count, tseq)?;
+        // SAFETY (every `unsafe` block below): each acts on the slices `claim`
+        // holds. They lie in this arena's backing, and until the claim is
+        // published or dropped nothing else commits, decommits or hands them out.
         let slice_count = slice_count.get() as usize;
         let range = claim.range();
         let slice_index = range.start_usize();
@@ -360,7 +356,7 @@ impl ArenaRef {
             commit
         );
 
-        let p = unsafe { self.slice_start(slice_index) }.as_non_null();
+        let p = self.slice_start(slice_index).as_non_null();
         // Where the OS overcommits, an eagerly committed arena's memory is not counted as committed
         // when it is reserved: a committed slice is counted the first time it is handed out, here.
         // (A slice that is not committed is counted when it is committed, below.) This has to be
@@ -503,7 +499,7 @@ impl ArenaRef {
                 slice_count,
                 true,
                 |run_start, run_len| {
-                    let run_p = unsafe { self.slice_start(run_start).as_ptr() };
+                    let run_p = self.slice_start(run_start).as_ptr();
                     let run_size = size_of_slices(run_len);
                     let effective = unsafe { os::decommit_effective(run_p, run_size) };
                     model_event!(CRun, self.as_ptr().addr(), run_start, run_len, 1, effective);
@@ -693,10 +689,8 @@ fn suitable_arenas(
 }
 
 impl HeapRef<'_> {
-    /// # Safety
-    /// When `commit` is true, any stored commit callback and opaque argument must
-    /// remain valid for synchronous invocation and the callback must not unwind.
-    unsafe fn try_find_free_arena(
+    /// Allocate from the first suitable arena of this heap that has room.
+    fn try_find_free_arena(
         self,
         slice_count: SliceCount,
         commit: bool,
@@ -704,23 +698,19 @@ impl HeapRef<'_> {
         tseq: usize,
         numa_node: NumaNode,
     ) -> Option<(NonNull<u8>, ArenaAllocation)> {
-        // SAFETY: the caller's contract covers the commit callback.
         let found = suitable_arenas(self, tseq, true, numa_node, allow_large)
-            .find_map(|arena| unsafe { arena.try_alloc_at(slice_count, commit, tseq) });
+            .find_map(|arena| arena.try_alloc_at(slice_count, commit, tseq));
         if found.is_some() || numa_node.is_any() {
             return found;
         }
 
-        // SAFETY: as above.
         suitable_arenas(self, tseq, false, numa_node, allow_large)
-            .find_map(|arena| unsafe { arena.try_alloc_at(slice_count, commit, tseq) })
+            .find_map(|arena| arena.try_alloc_at(slice_count, commit, tseq))
     }
 
-    /// # Safety
-    /// When `commit` is true, any stored commit callback and opaque argument must
-    /// remain valid for synchronous invocation and the callback must not unwind;
-    /// so must the callbacks reserving a new arena reaches.
-    unsafe fn try_alloc_arena(
+    /// Allocate from an arena of this heap, reserving a new arena if none has
+    /// room.
+    fn try_alloc_arena(
         self,
         slice_count: SliceCount,
         commit: bool,
@@ -731,9 +721,8 @@ impl HeapRef<'_> {
         if (slice_count.get() as usize).saturating_mul(ARENA_SLICE_SIZE) > ARENA_MAX_SIZE {
             return None;
         }
-        // SAFETY: the caller's contract covers the commit callback.
         if let Some((p, allocation)) =
-            unsafe { self.try_find_free_arena(slice_count, commit, allow_large, tseq, numa_node) }
+            self.try_find_free_arena(slice_count, commit, allow_large, tseq, numa_node)
         {
             return Some((p, allocation));
         }
@@ -765,8 +754,7 @@ impl HeapRef<'_> {
             }
         }
 
-        // SAFETY: the caller's contract covers the commit callback.
-        unsafe { self.try_find_free_arena(slice_count, commit, allow_large, tseq, numa_node) }
+        self.try_find_free_arena(slice_count, commit, allow_large, tseq, numa_node)
     }
 
     /// # Safety
@@ -791,16 +779,13 @@ impl HeapRef<'_> {
                 && req_size.get() <= arena_max_object_size()
                 && req_align_raw <= ARENA_SLICE_ALIGN
                 && let Some(slice_count) = SliceCount::from_usize(slices_for_size(req_size.get()))
-            {
-                // SAFETY: the caller's contract covers the callbacks.
-                if let Some((p, allocation)) = unsafe {
+                && let Some((p, allocation)) =
                     self.try_alloc_arena(slice_count, commit, allow_large, 0, NumaNode::Any)
-                } {
-                    return Some(OsAllocation {
-                        ptr: p,
-                        memid: allocation.memid(),
-                    });
-                }
+            {
+                return Some(OsAllocation {
+                    ptr: p,
+                    memid: allocation.memid(),
+                });
             }
         }
 
@@ -947,11 +932,8 @@ impl HeapToken<'_> {
                 return None;
             };
             let thread_seq = tld.thread_seq();
-            // SAFETY: the fresh-page contract keeps the heap/TLD association, arena registry, and
-            // backing live while the owned allocation result is produced.
-            let arena_allocation = unsafe {
-                heap_ptr.try_alloc_arena(slice_count, commit, allow_large, thread_seq, numa_node)
-            };
+            let arena_allocation =
+                heap_ptr.try_alloc_arena(slice_count, commit, allow_large, thread_seq, numa_node);
             if let Some((arena_start, allocation)) = arena_allocation {
                 let arena = allocation.arena();
                 let range = allocation.range();
@@ -1083,9 +1065,7 @@ impl HeapToken<'_> {
         let mut memid = pending.memid();
 
         let (page_ptr, block_start) = if let Some(a) = memid.as_arena() {
-            // SAFETY: every initialized arena owns a non-null `pages_meta` array
-            // indexed by slice index, and `a.range().start_usize()` is in bounds.
-            let page_meta_ptr = unsafe { a.arena().page_at_slice(a.range().start_usize()) };
+            let page_meta_ptr = a.arena().page_at_slice(a.range().start_usize());
             // SAFETY: this transaction exclusively owns the selected fresh metadata
             // slot, whose `block_size` field is initialized and zeroed.
             alloc_debug_assert!(unsafe { page_meta_ptr.block_size_raw() == 0 });
@@ -1748,11 +1728,8 @@ mod claim_tests {
     #[test]
     fn claimed_arena_slices_drop_restores_exact_free_range() {
         with_claim_fixture(|arena, bitmap| {
-            // SAFETY: the fixture owns initialized arena and bitmap storage for
-            // the complete claim lifetime and excludes concurrent teardown.
-            let claim = unsafe {
-                ClaimedArenaSlices::try_claim(arena, SliceCount::from_usize(3).unwrap(), 0).unwrap()
-            };
+            let claim = ClaimedArenaSlices::try_claim(arena, SliceCount::from_usize(3).unwrap(), 0)
+                .unwrap();
             assert_eq!(claim.range().start_usize(), 5);
             assert_eq!(claim.range().count_usize(), 3);
             // SAFETY: the fixture bitmap has 16 initialized bits.
@@ -1767,11 +1744,8 @@ mod claim_tests {
     #[test]
     fn published_arena_slices_keep_the_range_claimed() {
         with_claim_fixture(|arena, bitmap| {
-            // SAFETY: the fixture owns initialized arena and bitmap storage for
-            // the complete claim lifetime and excludes concurrent teardown.
-            let claim = unsafe {
-                ClaimedArenaSlices::try_claim(arena, SliceCount::from_usize(3).unwrap(), 0).unwrap()
-            };
+            let claim = ClaimedArenaSlices::try_claim(arena, SliceCount::from_usize(3).unwrap(), 0)
+                .unwrap();
             let allocation = claim.publish();
             assert_eq!(allocation.range().start_usize(), 5);
             assert_eq!(allocation.range().count_usize(), 3);

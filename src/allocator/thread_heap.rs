@@ -1053,8 +1053,7 @@ impl HeapToken<'_> {
         } else {
             VisitScope::Partial
         };
-        // SAFETY: callbacks reached by the purges follow this token's contract.
-        unsafe { self.tld().collect_arenas(purge_mode, visit_scope) };
+        self.tld().collect_arenas(purge_mode, visit_scope);
         // Arena collection first, then the stats merge, which resets the
         // thread's counters.
         if let Some(heap) = self.heap() {

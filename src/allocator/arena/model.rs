@@ -402,28 +402,38 @@ impl ArenaRef {
         unsafe { SliceStart::new_unchecked(self.as_ptr().cast::<u8>()) }
     }
 
+    /// Stops the process for a slice index that is not in this arena: every
+    /// caller takes its index from the arena's own bitmaps or ranges, so one
+    /// out of range is a bug, and an address computed from it would be outside
+    /// the arena's backing.
+    #[inline(always)]
+    fn check_slice_index(self, slice_index: usize) {
+        if slice_index >= self.slice_count().get() as usize {
+            crate::internal::assert_fail_impl("slice_index < slice_count", file!(), line!());
+        }
+    }
+
+    /// The start of slice `slice_index` of this arena.
     #[inline(never)]
-    /// # Safety
-    /// `slice_index` must be below the arena's slice count.
-    pub(super) unsafe fn slice_start(self, slice_index: usize) -> SliceStart {
-        alloc_debug_assert!(slice_index < self.slice_count().get() as usize);
-        // SAFETY: the caller's in-range index keeps the whole-slice offset within
-        // the arena's backing.
+    pub(super) fn slice_start(self, slice_index: usize) -> SliceStart {
+        self.check_slice_index(slice_index);
+        // SAFETY: the checked index keeps the whole-slice offset within the
+        // arena's backing.
         let start = unsafe { self.start().as_ptr().add(size_of_slices(slice_index)) };
         // SAFETY: a whole-slice offset from the aligned base stays non-null and
         // slice-aligned.
         unsafe { SliceStart::new_unchecked(start) }
     }
 
+    /// The metadata slot of the page that starts at slice `slice_index`. The
+    /// slot holds a page only while one is allocated there.
     #[inline(never)]
-    /// # Safety
-    /// `slice_index` must be below the arena's slice count.
-    pub(crate) unsafe fn page_at_slice(self, slice_index: usize) -> PagePtr {
-        alloc_debug_assert!(slice_index < self.slice_count().get() as usize);
+    pub(crate) fn page_at_slice(self, slice_index: usize) -> PagePtr {
+        self.check_slice_index(slice_index);
         let pages_meta = self.pages_meta();
         alloc_debug_assert!(!pages_meta.is_null());
         // SAFETY: an arena's `pages_meta` array has one `Page` per slice, and the
-        // caller's index is in range.
+        // index is checked.
         unsafe { PagePtr::new_unchecked(pages_meta.add(slice_index)) }
     }
 }

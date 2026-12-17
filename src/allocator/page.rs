@@ -241,9 +241,7 @@ impl<'h> AllFreePage<'h, Detached> {
             model_event!(Abandon, page_ptr.ptr().as_ptr().addr());
             self.release_to_arena(Some(owner))
         };
-        // SAFETY: as above for the callbacks. The TLD is the thread's, not the
-        // released page's.
-        unsafe { tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial) };
+        tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial);
         destroyed
     }
 }
@@ -368,9 +366,7 @@ impl<'h> LocalClass<'h> {
         // former heap. Callbacks and teardown follow the heap token's contract
         // (`HeapToken::new`), which covers the page proof this consumed.
         let outcome = unsafe { owned.abandon_to_arena(owner) };
-        // SAFETY: as above for the callbacks. The TLD is the thread's, not the
-        // page's, which may be gone.
-        unsafe { tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial) };
+        tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial);
         outcome
     }
 }

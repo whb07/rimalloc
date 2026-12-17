@@ -51,9 +51,7 @@ impl ArenaRef {
         range: SliceRange,
         commit_size: CommittedBytes,
     ) -> Option<InitiallyZero> {
-        // SAFETY: the claimed range is within the caller-stabilized arena backing;
-        // its start slice therefore projects a valid commit-range address.
-        let start = unsafe { self.slice_start(range.start_usize()).as_ptr() };
+        let start = self.slice_start(range.start_usize()).as_ptr();
         unsafe { os::commit(start, commit_size.get()) }.ok()
     }
 }

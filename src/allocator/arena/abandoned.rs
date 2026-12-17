@@ -110,9 +110,7 @@ impl ArenaRef {
     /// claims may occur only through the atomic ownership protocol.
     pub(super) unsafe fn try_claim_abandoned_at(self, slice_index: usize) -> ClaimDecision {
         alloc_debug_assert!(slice_index < self.slice_count().get() as usize);
-        // SAFETY: every initialized arena owns a non-null `pages_meta` array with
-        // one aligned `Page` entry per slice index; `slice_index` is in bounds.
-        let page_ptr = unsafe { self.page_at_slice(slice_index) };
+        let page_ptr = self.page_at_slice(slice_index);
         // SAFETY: the caller guarantees this projected live page is initialized and
         // abandoned, with atomic ownership available for a competing claim.
         let abandoned = unsafe { AbandonedPage::new_unchecked(page_ptr) };

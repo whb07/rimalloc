@@ -137,7 +137,7 @@ impl ArenaRef {
     #[inline(never)]
     /// # Safety
     /// `self` must not be pinned. `range` must be within this arena and remain
-    /// claimed (clear in `slices_free`); any commit callback must not unwind.
+    /// claimed (clear in `slices_free`) by the caller.
     ///
     /// Returns `Decommitted` when no slice of `range` is committed afterwards.
     unsafe fn purge_range(self, range: SliceRange) -> os::PurgeEffect {
@@ -155,8 +155,7 @@ impl ArenaRef {
 
         let purge_run = |run_start: usize, run_len: usize| -> os::PurgeEffect {
             let run_size = size_of_slices(run_len);
-            // SAFETY: `run_start..run_start + run_len` lies within `range`.
-            let run_p = unsafe { self.slice_start(run_start).as_ptr() };
+            let run_p = self.slice_start(run_start).as_ptr();
             // SAFETY: `run_p..run_p + run_size` is a contiguous committed sub-run of `range`.
             let effect = unsafe { os::purge(run_p, run_size) };
             model_event!(
@@ -191,30 +190,32 @@ impl ArenaRef {
         effect
     }
 
-    /// # Safety
-    /// `range` must be within this arena, scheduled and free, and satisfy
-    /// `ArenaRef::purge_range`'s callback rule. Concurrent allocation attempts are
-    /// allowed: a successful free-bitmap claim gives this call exclusive range
-    /// ownership until restoration.
+    /// Purge `range` if it is free: claim it in the free bitmap, purge it, and
+    /// give it back. Allocations may race this; the claim decides.
     ///
-    /// Returns whether it claimed the range: `false` means an allocation holds part of it.
-    unsafe fn try_purge_range(self, range: SliceRange) -> bool {
+    /// Returns whether it claimed the range: `false` means an allocation holds
+    /// part of it, or the range cannot be purged at all.
+    fn try_purge_range(self, range: SliceRange) -> bool {
         let slice_index = range.start_usize();
         let slice_count = range.count_usize();
         alloc_debug_assert!(slice_count < BCHUNK_BITS);
+        let in_arena = range.end_usize() <= self.slice_count().get() as usize;
+        alloc_debug_assert!(in_arena);
+        if !in_arena || self.memid().is_pinned() {
+            return false;
+        }
         let slices_free = self.slices_free();
         if slices_free.try_clear_in_chunk(slice_index, slice_count) {
             model_event!(CPClaim, self.as_ptr().addr(), slice_index, slice_count);
-            // SAFETY: the successful clear makes the range exclusively claimed, and the contract keeps
-            // its arena backing, bitmaps, and callback state valid through purge.
+            // SAFETY: the arena is not pinned, the range was checked to lie in
+            // it, and the successful clear claims it until the bits are set
+            // again below.
             let effect = unsafe { self.purge_range(range) };
             alloc_debug_assert!(
                 effect == os::PurgeEffect::StillCommitted
                     || self.slices_committed().all_clear(slice_index, slice_count)
             );
             model_event!(CPFree, self.as_ptr().addr(), slice_index, slice_count);
-            // SAFETY: this restores exactly the free bits atomically claimed above before releasing the
-            // purge attempt.
             slices_free.set_range(slice_index, slice_count);
             true
         } else {
@@ -222,11 +223,10 @@ impl ArenaRef {
         }
     }
 
-    /// # Safety
-    /// `self` and every subrange of `range` must satisfy `ArenaRef::try_purge_range`.
-    unsafe fn try_purge_visit(self, range: SliceRange) -> bool {
-        // SAFETY: the caller supplies the live arena/bitmap/backing epoch for the complete range.
-        if unsafe { self.try_purge_range(range) } {
+    /// [`Self::try_purge_range`] for the whole range, or failing that for each
+    /// of its slices.
+    fn try_purge_visit(self, range: SliceRange) -> bool {
+        if self.try_purge_range(range) {
             return true;
         }
         if range.count_usize() <= 1 {
@@ -238,9 +238,7 @@ impl ArenaRef {
                 alloc_debug_assert!(false);
                 continue;
             };
-            // SAFETY: `single` is an in-bounds subrange and inherits the caller's live arena,
-            // backing, bitmap, and no-teardown guarantees.
-            any_purged |= unsafe { self.try_purge_range(single) };
+            any_purged |= self.try_purge_range(single);
         }
         any_purged
     }
@@ -272,10 +270,10 @@ pub(crate) enum VisitScope {
 }
 
 impl ArenaRef {
-    /// # Safety
-    /// Callbacks must remain valid through synchronous visitation and must not
-    /// unwind. Concurrent allocation attempts are serialized by free-bitmap claims.
-    unsafe fn try_purge(self, now: i64, mode: PurgeMode) -> PurgeOutcome {
+    /// Purge this arena's scheduled ranges that are due (all of them when
+    /// forced). Allocation attempts may race it: each range is claimed in the
+    /// free bitmap before it is purged.
+    fn try_purge(self, now: i64, mode: PurgeMode) -> PurgeOutcome {
         if self.memid().is_pinned() {
             return PurgeOutcome::Idle;
         }
@@ -298,7 +296,7 @@ impl ArenaRef {
         let purge_map = self.slices_purge();
         let _ = purge_map.drain_aligned_ranges(minslices, |slice_index, slice_count| {
             if let Ok(range) = SliceRange::new(slice_index, slice_count, arena_slices) {
-                any_purged |= unsafe { self.try_purge_visit(range) };
+                any_purged |= self.try_purge_visit(range);
             } else {
                 alloc_debug_assert!(false);
             }
@@ -314,9 +312,9 @@ impl ArenaRef {
 }
 
 impl Subproc {
-    /// # Safety
-    /// Callbacks reached by the purges must remain valid and must not unwind.
-    unsafe fn try_purge_arenas(&'static self, mode: PurgeMode, scope: VisitScope, tseq: usize) {
+    /// Purge due ranges in this subprocess's arenas, within a budget unless
+    /// asked to visit all of them.
+    fn try_purge_arenas(&'static self, mode: PurgeMode, scope: VisitScope, tseq: usize) {
         let force = mode == PurgeMode::Force;
         let visit_all = scope == VisitScope::All;
         if is_preloading() {
@@ -365,9 +363,7 @@ impl Subproc {
         let mut any_purged = false;
         let mut any_pending = false;
         for arena in ArenaRingIter::for_subproc(self, max_arena, tseq) {
-            // SAFETY: the registry entry is live under the subprocess/guard contract; its
-            // purge bitmap, backing, and callback state remain stable for this visit.
-            match unsafe { arena.try_purge(now, mode) } {
+            match arena.try_purge(now, mode) {
                 PurgeOutcome::Idle => {}
                 PurgeOutcome::Pending => any_pending = true,
                 PurgeOutcome::Purged => {
@@ -389,13 +385,9 @@ impl Subproc {
 }
 
 impl Tld {
-    /// # Safety
-    /// Callbacks reached by the purges must remain valid and must not unwind.
-    pub(crate) unsafe fn collect_arenas(&self, mode: PurgeMode, scope: VisitScope) {
-        // SAFETY: the caller's contract.
-        unsafe {
-            self.subproc()
-                .try_purge_arenas(mode, scope, self.thread_seq())
-        };
+    /// Purge due ranges in this thread's subprocess's arenas.
+    pub(crate) fn collect_arenas(&self, mode: PurgeMode, scope: VisitScope) {
+        self.subproc()
+            .try_purge_arenas(mode, scope, self.thread_seq());
     }
 }

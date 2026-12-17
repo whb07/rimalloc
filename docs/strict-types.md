@@ -98,6 +98,17 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   look for it. The link writes themselves (`unlink_node`, `push_front_node`,
   `push_back_node`) are private to `page/queues.rs` and are checked against a
   `Vec` model in every state of a four-page queue.
+- Arena functions do not ask their callers to promise that platform
+  callbacks stay valid and do not unwind: that is the contract of the platform
+  itself (`unsafe trait Platform` for the hooks backend, the OS primitives
+  otherwise), made once. So claiming slices (`ClaimedArenaSlices::try_claim`,
+  `try_alloc_at`), finding or reserving an arena, and purging
+  (`collect_arenas`, `try_purge*`) are safe: each acts only on a range it has
+  itself claimed in the free bitmap. `slice_start` and `page_at_slice` check
+  their index and stop the process for one outside the arena. What stays
+  `unsafe` in the arena is acting on a range someone else claimed
+  (`commit_range`, `purge_range`, `schedule_purge`, `free_slices`), which the
+  caller must own.
 - A thread's local data is a plain `&'t Tld` from `ThreadHeapLocal::tld()`.
   Once a TLD is published only its thread-heap list (under its lock) and the
   main thread's id (an atomic) change, so its accessors are ordinary `&self`

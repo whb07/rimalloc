@@ -1300,7 +1300,7 @@ impl ThreadHeapPtr {
             for pq in &mut (*theap).pages {
                 let queue = PageQueuePtr::new_unchecked(pq);
                 let pages = queue.iter();
-                queue.clear();
+                queue.as_ref().clear();
                 for page_ptr in pages {
                     let _ = page_ptr.thread_free_cell().claim_ownership();
                     page_ptr.set_queue_next(None);
@@ -1661,16 +1661,16 @@ mod tests {
                 let Some(successor) = current.queue_next() else {
                     return false;
                 };
-                let queue_count = queue.count();
+                let queue_count = queue.as_ref().count();
                 let page_count = theap.as_ref().page_count();
                 if queue_count == 0 || page_count == 0 {
                     return false;
                 };
-                queue.set_first(Some(successor));
+                queue.as_ref().set_first(Some(successor));
                 successor.set_queue_prev(None);
                 current.set_queue_next(None);
                 current.set_queue_prev(None);
-                queue.set_count(queue_count - 1);
+                queue.as_ref().set_count(queue_count - 1);
                 theap.as_ref().set_page_count(page_count - 1);
             }
 
@@ -1732,12 +1732,12 @@ mod tests {
             second.set_queue_next(None);
             full.set_queue_prev(None);
             full.set_queue_next(None);
-            normal_queue.set_first(Some(first));
-            normal_queue.set_last(Some(second));
-            normal_queue.set_count(2);
-            full_queue.set_first(Some(full));
-            full_queue.set_last(Some(full));
-            full_queue.set_count(1);
+            normal_queue.as_ref().set_first(Some(first));
+            normal_queue.as_ref().set_last(Some(second));
+            normal_queue.as_ref().set_count(2);
+            full_queue.as_ref().set_first(Some(full));
+            full_queue.as_ref().set_last(Some(full));
+            full_queue.as_ref().set_count(1);
 
             let mut normal_only = PageTraversalFixture::new(None, false);
             assert!(
@@ -1797,9 +1797,9 @@ mod tests {
                     .is_continue()
             );
             assert_eq!(detached.seen_pages, [first_raw, second_raw, full_raw]);
-            assert_eq!(normal_queue.first(), Some(second));
-            assert_eq!(normal_queue.last(), Some(second));
-            assert_eq!(normal_queue.count(), 1);
+            assert_eq!(normal_queue.as_ref().first(), Some(second));
+            assert_eq!(normal_queue.as_ref().last(), Some(second));
+            assert_eq!(normal_queue.as_ref().count(), 1);
             assert_eq!((*theap_raw).page_count.get(), 2);
         }
     }

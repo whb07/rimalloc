@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 use core::marker::PhantomData;
-use core::ptr::{self, NonNull};
+use core::ptr::NonNull;
 
 use super::bins::{bin_from_block_size, direct_bin_from_size};
 use super::model::{Page, PagePtr};
@@ -81,71 +81,124 @@ define_ptr_wrapper!(
     new_unchecked
 );
 
+/// A queue's own fields are read and written only by the thread that owns its
+/// thread heap, so they are `Cell`s and reading them needs nothing more than a
+/// reference. Writing an endpoint or the count is `unsafe`: the code that walks
+/// and relinks the queue relies on them describing its links.
+impl PageQueue {
+    #[inline(always)]
+    pub(crate) fn first(&self) -> Option<PagePtr> {
+        self.first.get().map(PagePtr::from_non_null)
+    }
+
+    /// # Safety
+    /// `first` must be the first page linked in this queue, or `None` for an
+    /// empty queue.
+    #[inline(always)]
+    pub(crate) unsafe fn set_first(&self, first: Option<PagePtr>) {
+        self.first.set(first.map(PagePtr::as_non_null));
+    }
+
+    #[inline(always)]
+    pub(crate) fn last(&self) -> Option<PagePtr> {
+        self.last.get().map(PagePtr::from_non_null)
+    }
+
+    /// # Safety
+    /// `last` must be the last page linked in this queue, or `None` for an
+    /// empty queue.
+    #[inline(always)]
+    pub(crate) unsafe fn set_last(&self, last: Option<PagePtr>) {
+        self.last.set(last.map(PagePtr::as_non_null));
+    }
+
+    #[inline(always)]
+    pub(crate) fn count(&self) -> usize {
+        self.count.get()
+    }
+
+    /// # Safety
+    /// `count` must be the number of pages linked in this queue.
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) unsafe fn set_count(&self, count: usize) {
+        self.count.set(count);
+    }
+
+    /// # Safety
+    /// No page may be linked in this queue any more.
+    #[inline(always)]
+    pub(crate) unsafe fn clear(&self) {
+        self.first.set(None);
+        self.last.set(None);
+        self.count.set(0);
+    }
+
+    /// # Safety
+    /// One more page must have been linked in this queue.
+    #[inline(always)]
+    pub(crate) unsafe fn increment_count(&self) {
+        self.count.set(self.count.get() + 1);
+    }
+
+    /// # Safety
+    /// One page must have been unlinked from this queue.
+    #[inline(always)]
+    pub(crate) unsafe fn decrement_count(&self) {
+        alloc_debug_assert!(self.count.get() > 0);
+        self.count.set(self.count.get() - 1);
+    }
+
+    #[inline(always)]
+    pub(crate) fn kind(&self) -> PageQueueKind {
+        self.kind
+    }
+
+    #[inline(always)]
+    pub(crate) fn block_size(&self) -> Option<BlockSize> {
+        self.kind.block_size()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_huge(&self) -> bool {
+        matches!(self.kind, PageQueueKind::Huge)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_full(&self) -> bool {
+        matches!(self.kind, PageQueueKind::Full)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_special(&self) -> bool {
+        !self.kind.is_normal()
+    }
+}
+
 impl PageQueuePtr {
-    /// # Safety
-    /// The page-queue pointer must refer to initialized page-queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn first(self) -> Option<PagePtr> {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized queue live and its first-page
-        // link stable under queue ownership while the pointer value is copied.
-        unsafe { (*raw).first.get() }.map(PagePtr::from_non_null)
-    }
-
-    /// # Safety
-    /// The page-queue pointer must remain live and the caller must exclusively
-    /// own its head transition. A non-null `first` must be suitable for that
-    /// caller-owned queue transition.
-    #[inline(always)]
-    pub(crate) unsafe fn set_first(self, first: Option<PagePtr>) {
-        let raw = self.as_ptr();
-        // SAFETY: the live queue participates in the caller-owned transition;
-        // its head field is exclusive and `first` is not dereferenced here.
-        unsafe { (*raw).first.set(first.map(PagePtr::as_non_null)) };
-    }
-
-    /// # Safety
-    /// The page-queue pointer must refer to initialized page-queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn last(self) -> Option<PagePtr> {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized queue live and its last-page
-        // link stable under queue ownership while the pointer value is copied.
-        unsafe { (*raw).last.get() }.map(PagePtr::from_non_null)
-    }
-
-    /// # Safety
-    /// The page-queue pointer must remain live and the caller must exclusively
-    /// own its tail transition. A non-null `last` must be suitable for that
-    /// caller-owned queue transition.
-    #[inline(always)]
-    pub(crate) unsafe fn set_last(self, last: Option<PagePtr>) {
-        let raw = self.as_ptr();
-        // SAFETY: the live queue participates in the caller-owned transition;
-        // its tail field is exclusive and `last` is not dereferenced here.
-        unsafe { (*raw).last.set(last.map(PagePtr::as_non_null)) };
-    }
-
-    /// Iterate over all pages currently linked in this queue.
-    ///
-    /// Captures each page's `next` link before yielding so callers may safely
-    /// unlink or release the yielded page without invalidating traversal.
+    /// The queue as its owning thread sees it.
     ///
     /// # Safety
-    /// The queue and every reachable page's forward link must remain live and
-    /// initialized until the iterator advances past that page.
+    /// For `'a` the queue's thread heap must stay live, and this thread must
+    /// be the one that owns it or holds it under an exclusive teardown.
+    #[inline(always)]
+    pub(crate) unsafe fn as_ref<'a>(self) -> &'a PageQueue {
+        // SAFETY: the caller's contract.
+        unsafe { &*self.as_ptr() }
+    }
+
+    /// # Safety
+    /// As for [`Self::as_ref`], and the queue's links must stay as they are
+    /// while the iterator is used.
     #[inline(always)]
     pub(crate) unsafe fn iter(self) -> PageQueueIter {
         PageQueueIter {
-            next: unsafe { self.first() },
+            next: unsafe { self.as_ref() }.first(),
         }
     }
 
-    /// Walk this queue and return true if `page` is currently linked in it.
-    ///
     /// # Safety
-    /// The queue and every reachable page's forward/backward links must remain
-    /// live, initialized, and stable throughout traversal.
+    /// As for [`Self::iter`].
     #[inline]
     pub(crate) unsafe fn contains(self, page: PagePtr) -> bool {
         for list_ptr in unsafe { self.iter() } {
@@ -164,97 +217,6 @@ impl PageQueuePtr {
             }
         }
         false
-    }
-
-    /// # Safety
-    /// The page-queue pointer must refer to initialized page-queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn count(self) -> usize {
-        let raw = self.as_ptr();
-        unsafe { (*raw).count.get() }
-    }
-
-    #[cfg(test)]
-    /// # Safety
-    /// The page-queue pointer must refer to writable page-queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn set_count(self, count: usize) {
-        let raw = self.as_ptr();
-        unsafe { (*raw).count.set(count) };
-    }
-
-    /// Empties the queue without touching its pages; the caller takes them over.
-    ///
-    /// # Safety
-    /// The page-queue pointer must refer to writable page-queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn clear(self) {
-        let raw = self.as_ptr();
-        unsafe {
-            (*raw).first.set(None);
-            (*raw).last.set(None);
-            (*raw).count.set(0);
-        }
-    }
-
-    /// # Safety
-    /// The page-queue pointer must refer to live exclusively writable queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn increment_count(self) {
-        unsafe {
-            let count = &(*self.as_ptr()).count;
-            count.set(count.get() + 1);
-        }
-    }
-
-    /// # Safety
-    /// The page-queue pointer must refer to live exclusively writable queue metadata
-    /// with a non-zero count.
-    #[inline(always)]
-    pub(crate) unsafe fn decrement_count(self) {
-        let raw = self.as_ptr();
-        unsafe {
-            alloc_debug_assert!((*raw).count.get() > 0);
-            (*raw).count.set((*raw).count.get() - 1);
-        }
-    }
-
-    /// # Safety
-    /// The page-queue pointer must refer to initialized page-queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn kind(self) -> PageQueueKind {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized queue live and its kind
-        // classification stable and readable.
-        unsafe { ptr::read(ptr::addr_of!((*raw).kind)) }
-    }
-
-    /// # Safety
-    /// The page-queue pointer must refer to initialized page-queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn block_size(self) -> Option<BlockSize> {
-        unsafe { self.kind() }.block_size()
-    }
-
-    /// # Safety
-    /// The page-queue pointer must refer to initialized page-queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn is_huge(self) -> bool {
-        matches!(unsafe { self.kind() }, PageQueueKind::Huge)
-    }
-
-    /// # Safety
-    /// The page-queue pointer must refer to initialized page-queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn is_full(self) -> bool {
-        matches!(unsafe { self.kind() }, PageQueueKind::Full)
-    }
-
-    /// # Safety
-    /// The page-queue pointer must refer to initialized page-queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn is_special(self) -> bool {
-        !unsafe { self.kind() }.is_normal()
     }
 }
 
@@ -284,6 +246,17 @@ impl Iterator for PageQueueIter {
 pub(crate) struct LocalNormalQueue<'t> {
     queue: NormalPageQueue,
     _scope: PhantomData<&'t ThreadScope>,
+}
+
+impl core::ops::Deref for LocalNormalQueue<'_> {
+    type Target = PageQueue;
+
+    #[inline(always)]
+    fn deref(&self) -> &PageQueue {
+        // SAFETY: a queue of the current thread's heap, which stays live for
+        // `'t` and which only this thread reads and writes.
+        unsafe { self.queue.ptr().as_ref() }
+    }
 }
 
 impl<'t> LocalNormalQueue<'t> {
@@ -327,18 +300,13 @@ impl<'t> LocalNormalQueue<'t> {
         self.queue
     }
 
-    #[inline(always)]
-    pub(crate) fn ptr(self) -> PageQueuePtr {
-        self.queue.ptr()
-    }
-
     /// The block size of every page in this queue.
     #[inline(always)]
     pub(crate) fn block_size(self) -> BlockSize {
         // SAFETY: a heap's queues are initialized, and a normal queue's kind
         // carries its block size.
         unsafe {
-            let size = self.queue.ptr().block_size();
+            let size = self.queue.ptr().as_ref().block_size();
             alloc_debug_assert!(size.is_some());
             size.unwrap_unchecked()
         }
@@ -378,7 +346,9 @@ impl NormalPageQueue {
     /// `ptr` must point to initialized page queue metadata.
     #[inline(always)]
     pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
-        unsafe { ptr.kind() }.is_normal().then_some(Self(ptr))
+        unsafe { ptr.as_ref().kind() }
+            .is_normal()
+            .then_some(Self(ptr))
     }
 
     /// Construct a witness for any non-full queue (normal or huge sentinel).
@@ -388,7 +358,7 @@ impl NormalPageQueue {
     #[inline(always)]
     pub(crate) unsafe fn new_non_full(ptr: PageQueuePtr) -> Option<Self> {
         matches!(
-            unsafe { ptr.kind() },
+            unsafe { ptr.as_ref().kind() },
             PageQueueKind::Normal(_) | PageQueueKind::Huge
         )
         .then_some(Self(ptr))
@@ -399,7 +369,7 @@ impl NormalPageQueue {
     /// sentinel, never the full queue).
     #[inline(always)]
     pub(crate) unsafe fn new_unchecked(ptr: PageQueuePtr) -> Self {
-        alloc_debug_assert!(unsafe { !ptr.is_full() });
+        alloc_debug_assert!(unsafe { !ptr.as_ref().is_full() });
         Self(ptr)
     }
 
@@ -418,7 +388,7 @@ impl HugePageQueue {
     /// `ptr` must point to initialized page queue metadata.
     #[inline(always)]
     pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
-        matches!(unsafe { ptr.kind() }, PageQueueKind::Huge).then_some(Self(ptr))
+        matches!(unsafe { ptr.as_ref().kind() }, PageQueueKind::Huge).then_some(Self(ptr))
     }
 
     #[inline(always)]
@@ -437,7 +407,7 @@ impl FullPageQueue {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
-        matches!(unsafe { ptr.kind() }, PageQueueKind::Full).then_some(Self(ptr))
+        matches!(unsafe { ptr.as_ref().kind() }, PageQueueKind::Full).then_some(Self(ptr))
     }
 
     /// # Safety
@@ -507,7 +477,7 @@ impl<'h> QueuedPage<'h, NormalQueue> {
         let queue_ptr = queue.ptr();
         let page_ptr = page.held();
         let kind_matches = unsafe {
-            match queue_ptr.kind() {
+            match queue_ptr.as_ref().kind() {
                 PageQueueKind::Normal(size) => page_ptr.block_size().get() == size.get() as usize,
                 PageQueueKind::Huge => page_ptr.is_huge(),
                 PageQueueKind::Full => false,
@@ -657,12 +627,12 @@ impl PageQueuePtr {
             if let Some(next) = next {
                 next.set_queue_prev(prev);
             }
-            if self.last() == Some(page) {
-                self.set_last(prev);
+            if self.as_ref().last() == Some(page) {
+                self.as_ref().set_last(prev);
             }
-            let first_changed = self.first() == Some(page);
+            let first_changed = self.as_ref().first() == Some(page);
             if first_changed {
-                self.set_first(next);
+                self.as_ref().set_first(next);
             }
             page.set_queue_next(None);
             page.set_queue_prev(None);
@@ -674,16 +644,16 @@ impl PageQueuePtr {
     #[inline(always)]
     unsafe fn push_front_node(self, page: PagePtr) {
         unsafe {
-            let first = self.first();
+            let first = self.as_ref().first();
             page.set_queue_next(first);
             page.set_queue_prev(None);
             if let Some(first) = first {
                 alloc_debug_assert!(first.queue_prev().is_none());
                 first.set_queue_prev(Some(page));
-                self.set_first(Some(page));
+                self.as_ref().set_first(Some(page));
             } else {
-                self.set_first(Some(page));
-                self.set_last(Some(page));
+                self.as_ref().set_first(Some(page));
+                self.as_ref().set_last(Some(page));
             }
         }
     }
@@ -694,21 +664,22 @@ impl PageQueuePtr {
     #[must_use = "a changed first page must be published to the direct cache"]
     unsafe fn push_back_node(self, page: PagePtr) -> bool {
         unsafe {
-            let last = self.last();
+            let last = self.as_ref().last();
             page.set_queue_prev(last);
             page.set_queue_next(None);
             if let Some(last) = last {
                 alloc_debug_assert!(last.queue_next().is_none());
                 last.set_queue_next(Some(page));
-                self.set_last(Some(page));
+                self.as_ref().set_last(Some(page));
                 false
             } else {
-                self.set_first(Some(page));
-                self.set_last(Some(page));
+                self.as_ref().set_first(Some(page));
+                self.as_ref().set_last(Some(page));
                 // The broken build skips one sync that matters: a small size
                 // class's queue, which the direct cache publishes.
                 #[cfg(rimalloc_model_trace_mutant = "skip-direct-sync")]
                 if self
+                    .as_ref()
                     .block_size()
                     .is_some_and(|size| size.get() <= SMALL_SIZE_MAX)
                     && crate::allocator::model_trace::mutate_once()
@@ -739,12 +710,13 @@ impl PageQueuePtr {
         // count, and existing topology stable while this read-only preflight verifies the removal
         // domain and snapshots the heap association used by the subsequent publication epoch.
         let theap_ptr = unsafe {
-            alloc_debug_assert!(self.count() >= 1);
+            alloc_debug_assert!(self.as_ref().count() >= 1);
             alloc_debug_assert!(
-                self.block_size()
+                self.as_ref()
+                    .block_size()
                     .is_some_and(|sz| page_ptr.as_live().block_size() == sz)
-                    || (page_ptr.as_live().is_huge() && self.is_huge())
-                    || (page_ptr.as_live().is_in_full() && self.is_full())
+                    || (page_ptr.as_live().is_huge() && self.as_ref().is_huge())
+                    || (page_ptr.as_live().is_in_full() && self.as_ref().is_full())
             );
             page_ptr.as_held().theap()
         };
@@ -760,7 +732,7 @@ impl PageQueuePtr {
                 theap_ptr.sync_direct_cache(self);
             }
             theap_ptr.as_ref().dec_page_count();
-            self.decrement_count();
+            self.as_ref().decrement_count();
             page_ptr.as_held().set_in_full(false);
             model_event!(@lpage LRemove, page_ptr);
             model_event!(@record_queue theap_ptr, self);
@@ -789,16 +761,18 @@ impl PageQueuePtr {
         // geometry, owning-heap association, and adjacent links remain stable
         // while this preflight snapshots the source position.
         let theap_ptr = unsafe {
-            alloc_debug_assert!(from.count() >= 1);
+            alloc_debug_assert!(from.as_ref().count() >= 1);
             #[cfg(debug_assertions)]
             {
                 let bsize = page_ptr.as_live().block_size();
-                let to_bsize = self.block_size();
-                let from_bsize = from.block_size();
+                let to_bsize = self.as_ref().block_size();
+                let from_bsize = from.as_ref().block_size();
                 alloc_debug_assert!(
-                    (to_bsize == Some(bsize) && (from_bsize == Some(bsize) || from.is_full()))
-                        || (from_bsize == Some(bsize) && self.is_full())
-                        || (page_ptr.as_live().is_huge() && (self.is_huge() || self.is_full()))
+                    (to_bsize == Some(bsize)
+                        && (from_bsize == Some(bsize) || from.as_ref().is_full()))
+                        || (from_bsize == Some(bsize) && self.as_ref().is_full())
+                        || (page_ptr.as_live().is_huge()
+                            && (self.as_ref().is_huge() || self.as_ref().is_full()))
                 );
             }
 
@@ -815,10 +789,10 @@ impl PageQueuePtr {
                 alloc_debug_assert!(theap_ptr.contains_queue(from));
                 theap_ptr.sync_direct_cache(from);
             }
-            from.decrement_count();
+            from.as_ref().decrement_count();
 
-            self.increment_count();
-            if let Some(last) = self.last() {
+            self.as_ref().increment_count();
+            if let Some(last) = self.as_ref().last() {
                 alloc_debug_assert!(theap_ptr == last.as_held().theap());
             }
             if self.push_back_node(page_ptr) {
@@ -877,24 +851,25 @@ impl ThreadHeapLocal<'_> {
             alloc_debug_assert!(!queue.contains(page));
             alloc_debug_assert!(
                 queue
+                    .as_ref()
                     .block_size()
                     .is_some_and(|sz| page.as_live().block_size() == sz)
-                    || (page.as_live().is_huge() && queue.is_huge())
-                    || (page.as_live().is_in_full() && queue.is_full())
+                    || (page.as_live().is_huge() && queue.as_ref().is_huge())
+                    || (page.as_live().is_in_full() && queue.as_ref().is_full())
             );
         }
 
         // SAFETY: the successful preflight and function contract give exclusive local ownership of
         // every affected link, flag, queue/count, cache, and heap-count field.
         unsafe {
-            page.as_held().set_in_full(queue.is_full());
+            page.as_held().set_in_full(queue.as_ref().is_full());
             let front_changed = if at_end {
                 queue.push_back_node(page)
             } else {
                 queue.push_front_node(page);
                 true
             };
-            queue.increment_count();
+            queue.as_ref().increment_count();
             if front_changed {
                 self.ptr().sync_direct_cache(queue);
             }
@@ -968,7 +943,7 @@ impl ThreadHeapLocal<'_> {
         let queue = local_queue.queue();
         // SAFETY: the contract keeps this live normal queue's initialized block-size metadata readable
         // while excluding concurrent local queue mutation and heap teardown.
-        let Some(block_size) = (unsafe { queue.ptr().block_size() }) else {
+        let Some(block_size) = (unsafe { queue.ptr().as_ref().block_size() }) else {
             alloc_debug_assert!(false);
             return;
         };
@@ -979,7 +954,7 @@ impl ThreadHeapLocal<'_> {
 
         // SAFETY: the caller keeps this live queue's initialized head link stable under exclusive
         // local queue mutation. Absence is preserved for the sentinel selection immediately below.
-        let first = unsafe { queue.ptr().first() };
+        let first = unsafe { queue.ptr().as_ref().first() };
         let page = first.unwrap_or_else(empty_page);
 
         let direct_idx = direct_bin_from_size(size);
@@ -1073,7 +1048,7 @@ impl<'h> QueuedPage<'h, NormalQueue> {
         // verifies identity and snapshots the current queue front.
         let first = unsafe {
             alloc_debug_assert!(page_ptr.theap() == theap.ptr());
-            queue_ptr.first()
+            queue_ptr.as_ref().first()
         };
         let Some(first) = first else {
             alloc_debug_assert!(false);
@@ -1099,7 +1074,7 @@ impl<'h> QueuedPage<'h, NormalQueue> {
             queue_ptr.push_front_node(page_ptr.ptr());
             theap.sync_direct_cache_typed(LocalNormalQueue::new_unchecked(theap, queue));
 
-            alloc_debug_assert!(queue_ptr.first() == Some(page_ptr.ptr()));
+            alloc_debug_assert!(queue_ptr.as_ref().first() == Some(page_ptr.ptr()));
             self
         }
     }
@@ -1108,7 +1083,7 @@ impl<'h> QueuedPage<'h, NormalQueue> {
 #[cfg(test)]
 mod tests {
     use core::mem::MaybeUninit;
-    use core::ptr::NonNull;
+    use core::ptr::{self, NonNull};
 
     use super::*;
     use crate::allocator::page::empty_page;
@@ -1164,9 +1139,9 @@ mod tests {
             remaining.set_queue_next(Some(tail));
             tail.set_queue_prev(Some(remaining));
             tail.set_queue_next(None);
-            normal.set_first(Some(first));
-            normal.set_last(Some(tail));
-            normal.set_count(4);
+            normal.as_ref().set_first(Some(first));
+            normal.as_ref().set_last(Some(tail));
+            normal.as_ref().set_count(4);
 
             let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
             let normal_queue = NormalPageQueue::new_unchecked(normal);
@@ -1174,9 +1149,9 @@ mod tests {
             let direct_idx = direct_bin_from_size(block_size.get());
 
             normal.remove(middle);
-            assert_eq!(normal.first(), Some(first));
-            assert_eq!(normal.last(), Some(tail));
-            assert_eq!(normal.count(), 3);
+            assert_eq!(normal.as_ref().first(), Some(first));
+            assert_eq!(normal.as_ref().last(), Some(tail));
+            assert_eq!(normal.as_ref().count(), 3);
             assert_eq!(first.queue_prev(), None);
             assert_eq!(first.queue_next(), Some(remaining));
             assert_eq!(remaining.queue_prev(), Some(first));
@@ -1190,9 +1165,9 @@ mod tests {
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 4);
 
             normal.remove(first);
-            assert_eq!(normal.first(), Some(remaining));
-            assert_eq!(normal.last(), Some(tail));
-            assert_eq!(normal.count(), 2);
+            assert_eq!(normal.as_ref().first(), Some(remaining));
+            assert_eq!(normal.as_ref().last(), Some(tail));
+            assert_eq!(normal.as_ref().count(), 2);
             assert_eq!(first.queue_prev(), None);
             assert_eq!(first.queue_next(), None);
             assert_eq!(remaining.queue_prev(), None);
@@ -1203,9 +1178,9 @@ mod tests {
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 3);
 
             normal.remove(tail);
-            assert_eq!(normal.first(), Some(remaining));
-            assert_eq!(normal.last(), Some(remaining));
-            assert_eq!(normal.count(), 1);
+            assert_eq!(normal.as_ref().first(), Some(remaining));
+            assert_eq!(normal.as_ref().last(), Some(remaining));
+            assert_eq!(normal.as_ref().count(), 1);
             assert_eq!(remaining.queue_prev(), None);
             assert_eq!(remaining.queue_next(), None);
             assert_eq!(tail.queue_prev(), None);
@@ -1214,9 +1189,9 @@ mod tests {
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 2);
 
             normal.remove(remaining);
-            assert_eq!(normal.first(), None);
-            assert_eq!(normal.last(), None);
-            assert_eq!(normal.count(), 0);
+            assert_eq!(normal.as_ref().first(), None);
+            assert_eq!(normal.as_ref().last(), None);
+            assert_eq!(normal.as_ref().count(), 0);
             assert_eq!(remaining.queue_prev(), None);
             assert_eq!(remaining.queue_next(), None);
             assert_eq!(owner.direct_page(direct_idx), empty_page());
@@ -1225,14 +1200,14 @@ mod tests {
             full_page.as_held().set_in_full(true);
             full_page.set_queue_prev(None);
             full_page.set_queue_next(None);
-            full.set_first(Some(full_page));
-            full.set_last(Some(full_page));
-            full.set_count(1);
+            full.as_ref().set_first(Some(full_page));
+            full.as_ref().set_last(Some(full_page));
+            full.as_ref().set_count(1);
 
             full.remove(full_page);
-            assert_eq!(full.first(), None);
-            assert_eq!(full.last(), None);
-            assert_eq!(full.count(), 0);
+            assert_eq!(full.as_ref().first(), None);
+            assert_eq!(full.as_ref().last(), None);
+            assert_eq!(full.as_ref().count(), 0);
             assert_eq!(full_page.queue_prev(), None);
             assert_eq!(full_page.queue_next(), None);
             assert!(!full_page.as_live().is_in_full());
@@ -1290,9 +1265,9 @@ mod tests {
             let tail_queue = NormalPageQueue::new_unchecked(tail);
 
             let _ = owner.push_page(front_queue, ActivePage::new_unchecked(front_first));
-            assert_eq!(front.first(), Some(front_first));
-            assert_eq!(front.last(), Some(front_first));
-            assert_eq!(front.count(), 1);
+            assert_eq!(front.as_ref().first(), Some(front_first));
+            assert_eq!(front.as_ref().last(), Some(front_first));
+            assert_eq!(front.as_ref().count(), 1);
             assert_eq!(front_first.queue_prev(), None);
             assert_eq!(front_first.queue_next(), None);
             assert!(!front_first.as_live().is_in_full());
@@ -1303,9 +1278,9 @@ mod tests {
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 1);
 
             let _ = owner.push_page(front_queue, ActivePage::new_unchecked(front_second));
-            assert_eq!(front.first(), Some(front_second));
-            assert_eq!(front.last(), Some(front_first));
-            assert_eq!(front.count(), 2);
+            assert_eq!(front.as_ref().first(), Some(front_second));
+            assert_eq!(front.as_ref().last(), Some(front_first));
+            assert_eq!(front.as_ref().count(), 2);
             assert_eq!(front_second.queue_prev(), None);
             assert_eq!(front_second.queue_next(), Some(front_first));
             assert_eq!(front_first.queue_prev(), Some(front_second));
@@ -1318,9 +1293,9 @@ mod tests {
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 2);
 
             let _ = owner.push_page_back(tail_queue, ActivePage::new_unchecked(tail_first));
-            assert_eq!(tail.first(), Some(tail_first));
-            assert_eq!(tail.last(), Some(tail_first));
-            assert_eq!(tail.count(), 1);
+            assert_eq!(tail.as_ref().first(), Some(tail_first));
+            assert_eq!(tail.as_ref().last(), Some(tail_first));
+            assert_eq!(tail.as_ref().count(), 1);
             assert_eq!(tail_first.queue_prev(), None);
             assert_eq!(tail_first.queue_next(), None);
             assert!(!tail_first.as_live().is_in_full());
@@ -1331,9 +1306,9 @@ mod tests {
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 3);
 
             let _ = owner.push_page_back(tail_queue, ActivePage::new_unchecked(tail_second));
-            assert_eq!(tail.first(), Some(tail_first));
-            assert_eq!(tail.last(), Some(tail_second));
-            assert_eq!(tail.count(), 2);
+            assert_eq!(tail.as_ref().first(), Some(tail_first));
+            assert_eq!(tail.as_ref().last(), Some(tail_second));
+            assert_eq!(tail.as_ref().count(), 2);
             assert_eq!(tail_first.queue_prev(), None);
             assert_eq!(tail_first.queue_next(), Some(tail_second));
             assert_eq!(tail_second.queue_prev(), Some(tail_first));
@@ -1393,9 +1368,9 @@ mod tests {
             middle.set_queue_next(Some(last));
             last.set_queue_prev(Some(middle));
             last.set_queue_next(None);
-            normal.set_first(Some(first));
-            normal.set_last(Some(last));
-            normal.set_count(3);
+            normal.as_ref().set_first(Some(first));
+            normal.as_ref().set_last(Some(last));
+            normal.as_ref().set_count(3);
             let normal_queue = NormalPageQueue::new_unchecked(normal);
             let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
             owner.sync_direct_cache_typed(LocalNormalQueue::new_unchecked(owner, normal_queue));
@@ -1403,16 +1378,16 @@ mod tests {
 
             full.enqueue_from(normal, middle);
 
-            assert_eq!(normal.first(), Some(first));
-            assert_eq!(normal.last(), Some(last));
-            assert_eq!(normal.count(), 2);
+            assert_eq!(normal.as_ref().first(), Some(first));
+            assert_eq!(normal.as_ref().last(), Some(last));
+            assert_eq!(normal.as_ref().count(), 2);
             assert_eq!(first.queue_prev(), None);
             assert_eq!(first.queue_next(), Some(last));
             assert_eq!(last.queue_prev(), Some(first));
             assert_eq!(last.queue_next(), None);
-            assert_eq!(full.first(), Some(middle));
-            assert_eq!(full.last(), Some(middle));
-            assert_eq!(full.count(), 1);
+            assert_eq!(full.as_ref().first(), Some(middle));
+            assert_eq!(full.as_ref().last(), Some(middle));
+            assert_eq!(full.as_ref().count(), 1);
             assert_eq!(middle.queue_prev(), None);
             assert_eq!(middle.queue_next(), None);
             assert!(!middle.as_live().is_in_full());
@@ -1422,12 +1397,12 @@ mod tests {
             middle.as_held().set_in_full(true);
             normal.enqueue_from(full, middle);
 
-            assert_eq!(full.first(), None);
-            assert_eq!(full.last(), None);
-            assert_eq!(full.count(), 0);
-            assert_eq!(normal.first(), Some(first));
-            assert_eq!(normal.last(), Some(middle));
-            assert_eq!(normal.count(), 3);
+            assert_eq!(full.as_ref().first(), None);
+            assert_eq!(full.as_ref().last(), None);
+            assert_eq!(full.as_ref().count(), 0);
+            assert_eq!(normal.as_ref().first(), Some(first));
+            assert_eq!(normal.as_ref().last(), Some(middle));
+            assert_eq!(normal.as_ref().count(), 3);
             assert_eq!(first.queue_prev(), None);
             assert_eq!(first.queue_next(), Some(last));
             assert_eq!(last.queue_prev(), Some(first));
@@ -1478,9 +1453,9 @@ mod tests {
             middle.set_queue_next(Some(last));
             last.set_queue_prev(Some(middle));
             last.set_queue_next(None);
-            queue.set_first(Some(first));
-            queue.set_last(Some(last));
-            queue.set_count(3);
+            queue.as_ref().set_first(Some(first));
+            queue.as_ref().set_last(Some(last));
+            queue.as_ref().set_count(3);
 
             let normal = NormalPageQueue::new_unchecked(queue);
             let direct_idx = direct_bin_from_size(block_size.get());
@@ -1490,15 +1465,15 @@ mod tests {
             let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
             let _ = queued.move_to_front(owner);
 
-            assert_eq!(queue.first(), Some(middle));
-            assert_eq!(queue.last(), Some(last));
+            assert_eq!(queue.as_ref().first(), Some(middle));
+            assert_eq!(queue.as_ref().last(), Some(last));
             assert_eq!(middle.queue_prev(), None);
             assert_eq!(middle.queue_next(), Some(first));
             assert_eq!(first.queue_prev(), Some(middle));
             assert_eq!(first.queue_next(), Some(last));
             assert_eq!(last.queue_prev(), Some(first));
             assert_eq!(last.queue_next(), None);
-            assert_eq!(queue.count(), 3);
+            assert_eq!(queue.as_ref().count(), 3);
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 3);
             assert_eq!(first.thread_id_cell().load().raw(), thread_id);
             assert_eq!(middle.thread_id_cell().load().raw(), thread_id);
@@ -1510,15 +1485,15 @@ mod tests {
                 .expect("last page remains linked in the normal queue");
             let _ = queued.move_to_front(owner);
 
-            assert_eq!(queue.first(), Some(last));
-            assert_eq!(queue.last(), Some(first));
+            assert_eq!(queue.as_ref().first(), Some(last));
+            assert_eq!(queue.as_ref().last(), Some(first));
             assert_eq!(last.queue_prev(), None);
             assert_eq!(last.queue_next(), Some(middle));
             assert_eq!(middle.queue_prev(), Some(last));
             assert_eq!(middle.queue_next(), Some(first));
             assert_eq!(first.queue_prev(), Some(middle));
             assert_eq!(first.queue_next(), None);
-            assert_eq!(queue.count(), 3);
+            assert_eq!(queue.as_ref().count(), 3);
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 3);
             assert_eq!(first.thread_id_cell().load().raw(), thread_id);
             assert_eq!(middle.thread_id_cell().load().raw(), thread_id);
@@ -1530,15 +1505,15 @@ mod tests {
                 .expect("front page remains linked in the normal queue");
             let _ = queued.move_to_front(owner);
 
-            assert_eq!(queue.first(), Some(last));
-            assert_eq!(queue.last(), Some(first));
+            assert_eq!(queue.as_ref().first(), Some(last));
+            assert_eq!(queue.as_ref().last(), Some(first));
             assert_eq!(last.queue_prev(), None);
             assert_eq!(last.queue_next(), Some(middle));
             assert_eq!(middle.queue_prev(), Some(last));
             assert_eq!(middle.queue_next(), Some(first));
             assert_eq!(first.queue_prev(), Some(middle));
             assert_eq!(first.queue_next(), None);
-            assert_eq!(queue.count(), 3);
+            assert_eq!(queue.as_ref().count(), 3);
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 3);
             assert_eq!(first.thread_id_cell().load().raw(), thread_id);
             assert_eq!(middle.thread_id_cell().load().raw(), thread_id);

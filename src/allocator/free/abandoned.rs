@@ -245,7 +245,7 @@ impl OwnedAbandonedPage {
             // local access.
             let within_limit = unsafe {
                 let pq = owner.page_queue(bin_from_block_size(block_size));
-                pq.count() <= max_reclaim
+                pq.as_ref().count() <= max_reclaim
             };
             if !within_limit {
                 #[cfg(feature = "bench-diagnostics")]

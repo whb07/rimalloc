@@ -280,7 +280,7 @@ pub(crate) mod recorder {
         // of its queues, right after a queue operation.
         let args = unsafe {
             let index = theap.queue_index(queue);
-            let direct = match queue.block_size() {
+            let direct = match queue.as_ref().block_size() {
                 Some(size) if size.get() <= SMALL_SIZE_MAX => {
                     let page = theap.as_ref().direct_page(direct_bin_from_size(size.get()));
                     if page == empty_page() {
@@ -294,8 +294,8 @@ pub(crate) mod recorder {
             [
                 theap.as_ptr().addr(),
                 index,
-                queue.count(),
-                queue.first().map_or(0, |p| p.as_ptr().addr()),
+                queue.as_ref().count(),
+                queue.as_ref().first().map_or(0, |p| p.as_ptr().addr()),
                 direct,
                 theap.as_ref().page_count(),
             ]

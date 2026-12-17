@@ -212,9 +212,9 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         );
         normal.set_queue_prev(None);
         normal.set_queue_next(None);
-        normal_queue.set_first(Some(normal));
-        normal_queue.set_last(Some(normal));
-        normal_queue.set_count(1);
+        normal_queue.as_ref().set_first(Some(normal));
+        normal_queue.as_ref().set_last(Some(normal));
+        normal_queue.as_ref().set_count(1);
         assert!(page_queue_is_valid(owner, normal_queue));
         assert_eq!(normal.as_live().bin(), bin_from_block_size(block_size));
         assert_eq!(owner.ptr().page_queue_of(normal), normal_queue);
@@ -238,9 +238,9 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         );
         huge.set_queue_prev(None);
         huge.set_queue_next(None);
-        huge_queue.set_first(Some(huge));
-        huge_queue.set_last(Some(huge));
-        huge_queue.set_count(1);
+        huge_queue.as_ref().set_first(Some(huge));
+        huge_queue.as_ref().set_last(Some(huge));
+        huge_queue.as_ref().set_count(1);
         assert!(page_queue_is_valid(owner, huge_queue));
         assert_eq!(huge.as_live().bin().as_usize(), BIN_HUGE);
         assert_eq!(owner.ptr().page_queue_of(huge), huge_queue);
@@ -261,9 +261,9 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         );
         full.set_queue_prev(None);
         full.set_queue_next(None);
-        full_queue.set_first(Some(full));
-        full_queue.set_last(Some(full));
-        full_queue.set_count(1);
+        full_queue.as_ref().set_first(Some(full));
+        full_queue.as_ref().set_last(Some(full));
+        full_queue.as_ref().set_count(1);
         assert!(page_queue_is_valid(owner, full_queue));
         assert_eq!(full.as_live().bin().as_usize(), BIN_FULL);
         assert_eq!(owner.ptr().page_queue_of(full), full_queue);
@@ -281,13 +281,14 @@ fn const_bin_sizes_and_direct_cache_ranges_partition_small_bins() {
                 empty
                     .as_ref()
                     .page_queue(Bin::new_unchecked(bin as u16))
+                    .as_ref()
                     .block_size()
             }
             .map(crate::allocator::scalar::BlockSize::get)
         );
     }
-    assert!(unsafe { empty.as_ref().page_queue(Bin::HUGE).is_huge() });
-    assert!(unsafe { empty.as_ref().page_queue(Bin::FULL).is_full() });
+    assert!(unsafe { empty.as_ref().page_queue(Bin::HUGE).as_ref().is_huge() });
+    assert!(unsafe { empty.as_ref().page_queue(Bin::FULL).as_ref().is_full() });
 
     let max_direct = SMALL_SIZE_MAX / core::mem::size_of::<usize>();
     let mut covered = [false; crate::allocator::config::PAGES_DIRECT];

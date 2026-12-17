@@ -125,7 +125,7 @@ impl HeapToken<'_> {
         // SAFETY: the token owns the live theap and its queues; each iteration abandons (or frees)
         // the first full-queue page, removing it from the queue.
         unsafe {
-            while let Some(first) = full_queue.first() {
+            while let Some(first) = full_queue.as_ref().first() {
                 let full = FullPage::new_unchecked(first);
                 let _ = LocalClass::Full(full).abandon(full_queue, true);
             }
@@ -261,9 +261,9 @@ impl<'h> AllFreePage<'h, Active> {
             page_ptr.set_has_interior_pointers(false);
 
             let queue = page_ptr.ptr().queue();
-            let is_sole = !queue.is_special()
-                && queue.first() == Some(page_ptr.ptr())
-                && queue.last() == Some(page_ptr.ptr());
+            let is_sole = !queue.as_ref().is_special()
+                && queue.as_ref().first() == Some(page_ptr.ptr())
+                && queue.as_ref().last() == Some(page_ptr.ptr());
             (queue, is_sole)
         };
 
@@ -762,7 +762,7 @@ pub(crate) unsafe fn page_queue_is_valid(theap: ThreadHeapLocal, pq: PageQueuePt
     let mut count = 0usize;
     let mut prev = None;
     // SAFETY: the caller keeps this queue's initialized classification stable.
-    let kind = unsafe { pq.kind() };
+    let kind = unsafe { pq.as_ref().kind() };
     for page_ptr in unsafe { pq.iter() } {
         alloc_debug_assert!(unsafe { page_ptr.queue_prev() } == prev);
         if unsafe { page_ptr.as_live().is_in_full() } {
@@ -777,14 +777,14 @@ pub(crate) unsafe fn page_queue_is_valid(theap: ThreadHeapLocal, pq: PageQueuePt
         }
         alloc_debug_assert!(unsafe { page_ptr.as_held().theap_raw() } == theap);
         if unsafe { page_ptr.queue_next() }.is_none() {
-            alloc_debug_assert!(unsafe { pq.last() }.is_some_and(|last| last == page_ptr));
+            alloc_debug_assert!(unsafe { pq.as_ref().last() }.is_some_and(|last| last == page_ptr));
         }
         count += 1;
         prev = Some(page_ptr);
     }
     // SAFETY: the caller keeps the queue count initialized and stable. Keeping this read in the
     // assertion operand preserves its assertion-only evaluation.
-    alloc_debug_assert!(unsafe { pq.count() } == count);
+    alloc_debug_assert!(unsafe { pq.as_ref().count() } == count);
     true
 }
 
@@ -819,10 +819,11 @@ impl ThreadHeapPtr {
         // every repeated read in this assertion operand preserves its block-size, huge, then full
         // short-circuit order and assertion-only evaluation.
         alloc_debug_assert!(unsafe {
-            pq.block_size()
+            pq.as_ref()
+                .block_size()
                 .is_some_and(|sz| page.as_live().block_size() == sz)
-                || (page.as_live().is_huge() && pq.is_huge())
-                || (page.as_live().is_in_full() && pq.is_full())
+                || (page.as_live().is_huge() && pq.as_ref().is_huge())
+                || (page.as_live().is_in_full() && pq.as_ref().is_full())
         });
         pq
     }
@@ -1010,9 +1011,7 @@ impl HeapToken<'_> {
         &mut self,
         queue: LocalNormalQueue<'_>,
     ) -> Option<AvailablePage<'h>> {
-        // SAFETY: the caller keeps the exact live queue and its initialized head stable under
-        // exclusive local ownership for this single front-page snapshot.
-        if let Some(page) = unsafe { queue.ptr().first() } {
+        if let Some(page) = queue.first() {
             // SAFETY: the caller proves the front page is live and current-thread owned with stable
             // local/available free lists; construct and consume the Local capability exactly once.
             let local = unsafe { LocalPage::new_unchecked(page) };

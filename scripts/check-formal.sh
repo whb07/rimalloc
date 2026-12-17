@@ -46,7 +46,7 @@ fi
 rm -f "$tables"
 
 if ((explore)); then
-  parts=(core heap commit bitmap lifecycle)
+  parts=(core heap commit bitmap lifecycle access)
   logs=()
   pids=()
   trap 'rm -f ${logs[@]+"${logs[@]}"}' EXIT

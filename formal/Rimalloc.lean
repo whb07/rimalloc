@@ -23,3 +23,5 @@ import Rimalloc.Spec.Arith
 import Rimalloc.Spec.Tables
 import Rimalloc.Model.Lifecycle
 import Rimalloc.Proofs.Lifecycle
+import Rimalloc.Model.Access
+import Rimalloc.Proofs.Access

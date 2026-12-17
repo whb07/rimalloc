@@ -261,6 +261,24 @@ can always take a step and finish with zero live pages remaining.
   Only the precondition makes destroy sound; making a failed claim fatal in
   release builds remains an optional hardening step (not made, not modelled).
 
+## Page field access (`Model/Access.lean`)
+
+Each field of rimalloc's `Page` (`src/allocator/page/model.rs`) falls in one
+access class, which the model represents by one location:
+
+| Class | Rust fields | Model | Rule (`Proofs/Access.lean`) |
+|---|---|---|---|
+| fixed | `reserved`, `start`, `block_size`, `keys`, `heap`, `memid` | `.hdr p` | written only by `init` and `release` (`hdr_kept`); read by any thread reaching the page, which `rmwTf` checks never races |
+| atomic | `xthread_id`, `xthread_free` | `.xw p k`, `rmwTf` | atomic operations, any thread |
+| held | `free`, `used`, `capacity`, `retire_expire`, `free_is_zero`, `local_free`, `theap`, `next`, `prev`, `slice_committed` | `.fields p` | only the holder (`held_by_holder`) |
+
+A thread that does not hold a page reaches it only through a block it is
+freeing, and gives the block up with the free (`push_ends_use`); a released
+page has no block in use (`release_no_live_blocks`). `reachable_raceFree`
+orders every access to `.fields p` and `.hdr p` after the writes it depends
+on. `held` fields in the model include the queue links and flags rimalloc
+keeps in the page (the model's `fields` location stands for all of them).
+
 ## Metadata lifetimes the models assume
 
 The models treat the subprocess, its arenas and the page map as always present:

@@ -71,7 +71,7 @@ pub(crate) fn empty_page() -> PagePtr {
 }
 
 pub(crate) const fn page_queues_empty() -> [PageQueue; BIN_COUNT] {
-    let mut queues = [PageQueue::empty(PageQueueKind::Full); BIN_COUNT];
+    let mut queues = [const { PageQueue::empty(PageQueueKind::Full) }; BIN_COUNT];
     let mut i = 0;
     while i < BIN_HUGE {
         let block_size = bin_block_size_const(i);

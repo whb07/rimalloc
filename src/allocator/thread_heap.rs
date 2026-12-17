@@ -1,5 +1,6 @@
 //! Per-thread local data (`Tld`, `TldPtr`) and thread-local heap (`ThreadHeap`, `ThreadHeapPtr`, `ThreadHeapLocal`).
 
+use core::cell::{Cell, UnsafeCell};
 use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ops::ControlFlow;
@@ -51,27 +52,30 @@ pub struct ThreadHeap {
     tld: AtomicPtr<Tld>,
     heap: AtomicPtr<HeapMeta>,
     refcount: AtomicUsize,
-    random: RandomCtx,
-    page_count: usize,
-    page_retired_min: usize,
-    page_retired_max: usize,
-    generic_count: u64,
-    generic_collect_count: u64,
-    tnext: Option<NonNull<ThreadHeap>>,
-    tprev: Option<NonNull<ThreadHeap>>,
-    hnext: Option<NonNull<ThreadHeap>>,
-    hprev: Option<NonNull<ThreadHeap>>,
-    page_full_retain: PageFullRetain,
-    allow_page_reclaim: bool,
-    allow_page_abandon: bool,
+    random: UnsafeCell<RandomCtx>,
+    page_count: Cell<usize>,
+    page_retired_min: Cell<usize>,
+    page_retired_max: Cell<usize>,
+    generic_count: Cell<u64>,
+    generic_collect_count: Cell<u64>,
+    /// Links of the TLD's and the heap's thread-heap lists. Other threads
+    /// rewire them under those lists' locks while this thread heap is in use,
+    /// so they are cells that only the lists reach.
+    tnext: UnsafeCell<Link<ThreadHeap>>,
+    tprev: UnsafeCell<Link<ThreadHeap>>,
+    hnext: UnsafeCell<Link<ThreadHeap>>,
+    hprev: UnsafeCell<Link<ThreadHeap>>,
+    page_full_retain: Cell<PageFullRetain>,
+    allow_page_reclaim: Cell<bool>,
+    allow_page_abandon: Cell<bool>,
     #[cfg(feature = "guarded")]
-    guarded: GuardedSampler,
+    guarded: UnsafeCell<GuardedSampler>,
     /// Never null once initialized: an unused slot points at the empty page.
     /// `Option` only because thread heaps are carved out of zeroed memory.
-    pages_free_direct: [Option<NonNull<Page>>; PAGES_DIRECT],
+    pages_free_direct: Cell<[Option<NonNull<Page>>; PAGES_DIRECT]>,
     pages: [PageQueue; BIN_COUNT],
     memid: MemId,
-    stats: LocalStats,
+    stats: UnsafeCell<LocalStats>,
 }
 
 impl Tld {
@@ -141,25 +145,25 @@ impl ThreadHeap {
                 None => ptr::null_mut(),
             }),
             refcount: AtomicUsize::new(1),
-            random: config.random,
-            page_count: 0,
-            page_retired_min: BIN_FULL,
-            page_retired_max: 0,
-            generic_count: 0,
-            generic_collect_count: 0,
-            tnext: None,
-            tprev: None,
-            hnext: None,
-            hprev: None,
-            page_full_retain: config.page_full_retain,
-            allow_page_reclaim: config.allow_page_reclaim,
-            allow_page_abandon: true,
+            random: UnsafeCell::new(config.random),
+            page_count: Cell::new(0),
+            page_retired_min: Cell::new(BIN_FULL),
+            page_retired_max: Cell::new(0),
+            generic_count: Cell::new(0),
+            generic_collect_count: Cell::new(0),
+            tnext: UnsafeCell::new(None),
+            tprev: UnsafeCell::new(None),
+            hnext: UnsafeCell::new(None),
+            hprev: UnsafeCell::new(None),
+            page_full_retain: Cell::new(config.page_full_retain),
+            allow_page_reclaim: Cell::new(config.allow_page_reclaim),
+            allow_page_abandon: Cell::new(true),
             #[cfg(feature = "guarded")]
-            guarded: GuardedSampler::DISABLED,
-            pages_free_direct: [Some(empty_page); PAGES_DIRECT],
+            guarded: UnsafeCell::new(GuardedSampler::DISABLED),
+            pages_free_direct: Cell::new([Some(empty_page); PAGES_DIRECT]),
             pages: crate::allocator::init::page_queues_empty(),
             memid: MemId::static_mem(),
-            stats: LocalStats::new(),
+            stats: UnsafeCell::new(LocalStats::new()),
         }
     }
 }
@@ -345,7 +349,7 @@ impl ThreadHeapPtr {
             );
             ptr::write(
                 ptr::addr_of_mut!((*raw).pages_free_direct),
-                [Some(empty_page().as_non_null()); PAGES_DIRECT],
+                Cell::new([Some(empty_page().as_non_null()); PAGES_DIRECT]),
             );
         }
     }
@@ -368,7 +372,7 @@ impl ThreadHeapPtr {
         let raw = self.as_ptr();
         // SAFETY: the initialized direct cache never contains null slots.
         unsafe {
-            let slot = ptr::read(ptr::addr_of!((*raw).pages_free_direct[bin.get() as usize]));
+            let slot = (*raw).pages_free_direct.as_array_of_cells()[bin.get() as usize].get();
             PagePtr::from_non_null(slot.unwrap_unchecked())
         }
     }
@@ -388,7 +392,10 @@ impl ThreadHeapPtr {
         // SAFETY: typed bins bound the inclusive initialized cache range; the
         // caller exclusively owns every projected slot and supplies a non-null value.
         unsafe {
-            let pages = ptr::addr_of_mut!((*raw).pages_free_direct).cast::<Option<NonNull<Page>>>();
+            let pages = (*raw)
+                .pages_free_direct
+                .as_ptr()
+                .cast::<Option<NonNull<Page>>>();
             core::slice::from_raw_parts_mut(pages.add(start), end - start + 1).fill(page);
         }
     }
@@ -401,87 +408,83 @@ impl ThreadHeapPtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the thread heap allocation live and in bounds;
         // projecting its initialized stats field creates only a raw pointer.
-        unsafe { ptr::addr_of_mut!((*raw).stats) }
+        unsafe { UnsafeCell::raw_get(ptr::addr_of!((*raw).stats)) }
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to initialized thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn page_count(self) -> usize {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).page_count)) }
+        unsafe { (*self.as_ptr()).page_count.get() }
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn set_page_count(self, count: usize) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).page_count), count) };
+        unsafe { (*self.as_ptr()).page_count.set(count) };
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn inc_page_count(self) {
-        unsafe { (*self.as_ptr()).page_count += 1 };
+        unsafe {
+            let count = &(*self.as_ptr()).page_count;
+            count.set(count.get() + 1);
+        }
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn dec_page_count(self) {
-        unsafe { (*self.as_ptr()).page_count -= 1 };
+        unsafe {
+            let count = &(*self.as_ptr()).page_count;
+            count.set(count.get() - 1);
+        }
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to initialized thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn allow_page_reclaim(self) -> bool {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).allow_page_reclaim)) }
+        unsafe { (*self.as_ptr()).allow_page_reclaim.get() }
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to writable thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn set_allow_page_reclaim(self, value: bool) {
-        unsafe {
-            ptr::write(
-                ptr::addr_of_mut!((*self.as_ptr()).allow_page_reclaim),
-                value,
-            )
-        };
+        unsafe { (*self.as_ptr()).allow_page_reclaim.set(value) };
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to initialized thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn allow_page_abandon(self) -> bool {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).allow_page_abandon)) }
+        unsafe { (*self.as_ptr()).allow_page_abandon.get() }
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to writable thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn set_allow_page_abandon(self, value: bool) {
-        unsafe {
-            ptr::write(
-                ptr::addr_of_mut!((*self.as_ptr()).allow_page_abandon),
-                value,
-            )
-        };
+        unsafe { (*self.as_ptr()).allow_page_abandon.set(value) };
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to initialized thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn page_full_retain(self) -> PageFullRetain {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).page_full_retain)) }
+        unsafe { (*self.as_ptr()).page_full_retain.get() }
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to writable thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn set_page_full_retain(self, retain: PageFullRetain) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).page_full_retain), retain) };
+        unsafe { (*self.as_ptr()).page_full_retain.set(retain) };
     }
 
     /// # Safety
@@ -489,12 +492,7 @@ impl ThreadHeapPtr {
     #[inline(always)]
     pub(crate) unsafe fn retired_bounds(self) -> (usize, usize) {
         let raw = self.as_ptr();
-        unsafe {
-            (
-                ptr::read(ptr::addr_of!((*raw).page_retired_min)),
-                ptr::read(ptr::addr_of!((*raw).page_retired_max)),
-            )
-        }
+        unsafe { ((*raw).page_retired_min.get(), (*raw).page_retired_max.get()) }
     }
 
     /// # Safety
@@ -503,8 +501,8 @@ impl ThreadHeapPtr {
     pub(crate) unsafe fn set_retired_bounds(self, min: usize, max: usize) {
         let raw = self.as_ptr();
         unsafe {
-            ptr::write(ptr::addr_of_mut!((*raw).page_retired_min), min);
-            ptr::write(ptr::addr_of_mut!((*raw).page_retired_max), max);
+            (*raw).page_retired_min.set(min);
+            (*raw).page_retired_max.set(max);
         }
     }
 
@@ -512,33 +510,28 @@ impl ThreadHeapPtr {
     /// The thread-heap pointer must refer to initialized thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn generic_count(self) -> u64 {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).generic_count)) }
+        unsafe { (*self.as_ptr()).generic_count.get() }
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn set_generic_count(self, count: u64) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).generic_count), count) };
+        unsafe { (*self.as_ptr()).generic_count.set(count) };
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to initialized thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn generic_collect_count(self) -> u64 {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).generic_collect_count)) }
+        unsafe { (*self.as_ptr()).generic_collect_count.get() }
     }
 
     /// # Safety
     /// The thread-heap pointer must refer to exclusively writable thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn set_generic_collect_count(self, count: u64) {
-        unsafe {
-            ptr::write(
-                ptr::addr_of_mut!((*self.as_ptr()).generic_collect_count),
-                count,
-            )
-        };
+        unsafe { (*self.as_ptr()).generic_collect_count.set(count) };
     }
 
     /// # Safety
@@ -567,7 +560,7 @@ impl ThreadHeapPtr {
     /// The thread-heap pointer must refer to live thread-heap metadata.
     #[inline(always)]
     pub(crate) unsafe fn random_ptr(self) -> *mut RandomCtx {
-        unsafe { ptr::addr_of_mut!((*self.as_ptr()).random) }
+        unsafe { UnsafeCell::raw_get(ptr::addr_of!((*self.as_ptr()).random)) }
     }
 
     /// # Safety
@@ -575,7 +568,7 @@ impl ThreadHeapPtr {
     #[cfg(feature = "guarded")]
     #[inline(always)]
     pub(crate) unsafe fn guarded_ptr(self) -> *mut GuardedSampler {
-        unsafe { ptr::addr_of_mut!((*self.as_ptr()).guarded) }
+        unsafe { UnsafeCell::raw_get(ptr::addr_of!((*self.as_ptr()).guarded)) }
     }
 }
 
@@ -890,12 +883,12 @@ impl IntrusiveLinks for HeapThreadLinks {
 
     #[inline(always)]
     unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut Link<ThreadHeap> {
-        unsafe { ptr::addr_of_mut!((*node.as_ptr()).hprev) }
+        unsafe { UnsafeCell::raw_get(ptr::addr_of!((*node.as_ptr()).hprev)) }
     }
 
     #[inline(always)]
     unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut Link<ThreadHeap> {
-        unsafe { ptr::addr_of_mut!((*node.as_ptr()).hnext) }
+        unsafe { UnsafeCell::raw_get(ptr::addr_of!((*node.as_ptr()).hnext)) }
     }
 }
 
@@ -907,12 +900,12 @@ impl IntrusiveLinks for TldThreadLinks {
 
     #[inline(always)]
     unsafe fn prev_slot(node: NonNull<ThreadHeap>) -> *mut Link<ThreadHeap> {
-        unsafe { ptr::addr_of_mut!((*node.as_ptr()).tprev) }
+        unsafe { UnsafeCell::raw_get(ptr::addr_of!((*node.as_ptr()).tprev)) }
     }
 
     #[inline(always)]
     unsafe fn next_slot(node: NonNull<ThreadHeap>) -> *mut Link<ThreadHeap> {
-        unsafe { ptr::addr_of_mut!((*node.as_ptr()).tnext) }
+        unsafe { UnsafeCell::raw_get(ptr::addr_of!((*node.as_ptr()).tnext)) }
     }
 }
 
@@ -934,7 +927,7 @@ impl Tld {
             let prev = theaps.push_front(theap.as_non_null())?;
             // SAFETY: the held lock keeps `prev`, an initialized thread heap of
             // this TLD, from being unlinked or freed.
-            Some((*prev.as_ptr()).random.split(nonce))
+            Some((*(*prev.as_ptr()).random.get()).split(nonce))
         }
     }
 }
@@ -1778,7 +1771,7 @@ mod tests {
         unsafe {
             let theap_raw = theap.as_mut_ptr();
             (*theap_raw).pages = page_queues_empty();
-            (*theap_raw).page_count = 3;
+            (*theap_raw).page_count.set(3);
             let theap = ThreadHeapPtr::new_unchecked(theap_raw);
             let block_size = BlockSize::new_unchecked(64);
             let normal_queue = theap.page_queue(bin_from_block_size(block_size));
@@ -1882,7 +1875,7 @@ mod tests {
             assert_eq!(normal_queue.first(), Some(second));
             assert_eq!(normal_queue.last(), Some(second));
             assert_eq!(normal_queue.count(), 1);
-            assert_eq!((*theap_raw).page_count, 2);
+            assert_eq!((*theap_raw).page_count.get(), 2);
         }
     }
 }

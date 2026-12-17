@@ -1,5 +1,6 @@
 //! Page queues (`PageQueue`, `PageQueuePtr`, typed queue witnesses) and link/cache operations.
 
+use core::cell::Cell;
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 
@@ -50,11 +51,14 @@ impl PageQueueKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One of a thread heap's page queues. Only the owning thread changes the
+/// links and the count (heap destroy does too, in its exclusive epoch), so
+/// they are cells; `kind` is fixed.
+#[derive(Debug, PartialEq, Eq)]
 pub struct PageQueue {
-    first: Option<NonNull<Page>>,
-    last: Option<NonNull<Page>>,
-    count: usize,
+    first: Cell<Option<NonNull<Page>>>,
+    last: Cell<Option<NonNull<Page>>>,
+    count: Cell<usize>,
     kind: PageQueueKind,
 }
 
@@ -62,9 +66,9 @@ impl PageQueue {
     /// An empty queue of `kind`.
     pub(crate) const fn empty(kind: PageQueueKind) -> Self {
         Self {
-            first: None,
-            last: None,
-            count: 0,
+            first: Cell::new(None),
+            last: Cell::new(None),
+            count: Cell::new(0),
             kind,
         }
     }
@@ -85,7 +89,7 @@ impl PageQueuePtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the initialized queue live and its first-page
         // link stable under queue ownership while the pointer value is copied.
-        unsafe { ptr::read(ptr::addr_of!((*raw).first)) }.map(PagePtr::from_non_null)
+        unsafe { (*raw).first.get() }.map(PagePtr::from_non_null)
     }
 
     /// # Safety
@@ -97,12 +101,7 @@ impl PageQueuePtr {
         let raw = self.as_ptr();
         // SAFETY: the live queue participates in the caller-owned transition;
         // its head field is exclusive and `first` is not dereferenced here.
-        unsafe {
-            ptr::write(
-                ptr::addr_of_mut!((*raw).first),
-                first.map(PagePtr::as_non_null),
-            )
-        };
+        unsafe { (*raw).first.set(first.map(PagePtr::as_non_null)) };
     }
 
     /// # Safety
@@ -112,7 +111,7 @@ impl PageQueuePtr {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the initialized queue live and its last-page
         // link stable under queue ownership while the pointer value is copied.
-        unsafe { ptr::read(ptr::addr_of!((*raw).last)) }.map(PagePtr::from_non_null)
+        unsafe { (*raw).last.get() }.map(PagePtr::from_non_null)
     }
 
     /// # Safety
@@ -124,12 +123,7 @@ impl PageQueuePtr {
         let raw = self.as_ptr();
         // SAFETY: the live queue participates in the caller-owned transition;
         // its tail field is exclusive and `last` is not dereferenced here.
-        unsafe {
-            ptr::write(
-                ptr::addr_of_mut!((*raw).last),
-                last.map(PagePtr::as_non_null),
-            )
-        };
+        unsafe { (*raw).last.set(last.map(PagePtr::as_non_null)) };
     }
 
     /// Iterate over all pages currently linked in this queue.
@@ -177,7 +171,7 @@ impl PageQueuePtr {
     #[inline(always)]
     pub(crate) unsafe fn count(self) -> usize {
         let raw = self.as_ptr();
-        unsafe { ptr::read(ptr::addr_of!((*raw).count)) }
+        unsafe { (*raw).count.get() }
     }
 
     #[cfg(test)]
@@ -186,7 +180,7 @@ impl PageQueuePtr {
     #[inline(always)]
     pub(crate) unsafe fn set_count(self, count: usize) {
         let raw = self.as_ptr();
-        unsafe { ptr::write(ptr::addr_of_mut!((*raw).count), count) };
+        unsafe { (*raw).count.set(count) };
     }
 
     /// Empties the queue without touching its pages; the caller takes them over.
@@ -197,9 +191,9 @@ impl PageQueuePtr {
     pub(crate) unsafe fn clear(self) {
         let raw = self.as_ptr();
         unsafe {
-            ptr::write(ptr::addr_of_mut!((*raw).first), None);
-            ptr::write(ptr::addr_of_mut!((*raw).last), None);
-            ptr::write(ptr::addr_of_mut!((*raw).count), 0);
+            (*raw).first.set(None);
+            (*raw).last.set(None);
+            (*raw).count.set(0);
         }
     }
 
@@ -207,7 +201,10 @@ impl PageQueuePtr {
     /// The page-queue pointer must refer to live exclusively writable queue metadata.
     #[inline(always)]
     pub(crate) unsafe fn increment_count(self) {
-        unsafe { (*self.as_ptr()).count += 1 };
+        unsafe {
+            let count = &(*self.as_ptr()).count;
+            count.set(count.get() + 1);
+        }
     }
 
     /// # Safety
@@ -217,8 +214,8 @@ impl PageQueuePtr {
     pub(crate) unsafe fn decrement_count(self) {
         let raw = self.as_ptr();
         unsafe {
-            alloc_debug_assert!((*raw).count > 0);
-            (*raw).count -= 1;
+            alloc_debug_assert!((*raw).count.get() > 0);
+            (*raw).count.set((*raw).count.get() - 1);
         }
     }
 
@@ -1568,9 +1565,9 @@ mod tests {
         let mut page = MaybeUninit::<Page>::zeroed();
         let page_raw = page.as_mut_ptr();
         let mut queue = PageQueue {
-            first: if linked { NonNull::new(page_raw) } else { None },
-            last: if linked { NonNull::new(page_raw) } else { None },
-            count: usize::from(linked),
+            first: Cell::new(if linked { NonNull::new(page_raw) } else { None }),
+            last: Cell::new(if linked { NonNull::new(page_raw) } else { None }),
+            count: Cell::new(usize::from(linked)),
             kind: queue_kind,
         };
         let queue_raw = ptr::addr_of_mut!(queue);
@@ -1684,9 +1681,9 @@ mod tests {
                 .thread_id_cell()
                 .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));
             (*queue_raw).kind = PageQueueKind::Full;
-            (*queue_raw).first = NonNull::new(page_raw);
-            (*queue_raw).last = NonNull::new(page_raw);
-            (*queue_raw).count = 1;
+            (*queue_raw).first.set(NonNull::new(page_raw));
+            (*queue_raw).last.set(NonNull::new(page_raw));
+            (*queue_raw).count.set(1);
             let queue_ptr = PageQueuePtr::new_unchecked(queue_raw);
             let full_page = FullPage::new_unchecked(page_ptr);
             let full_queue = FullPageQueue::new(queue_ptr).expect("full queue");

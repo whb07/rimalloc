@@ -288,6 +288,18 @@ block or count of one page is written into another (`page_changes_by_ops`,
 `freed_block_of_page`), and the raw setters on `PagePtr` stay private to the
 page module.
 
+## Thread heap access (`Proofs/HeapAccess.lean`)
+
+A thread heap (`ThreadHeap`, `src/allocator/thread_heap.rs`) keeps its page
+queues, direct cache, page count, retire bounds and statistics for one thread.
+In the model they change when a page joins or leaves that thread's theap,
+which only that thread does (`theap_moves_by_owner`), and when its owner
+allocates and frees in its pages. The one other writer is heap destroy
+(`ThreadHeapPtr::detach_pages_for_teardown`), which during its epoch is the
+only thread acting on the heap's pages (`destroy_exclusive`). The Rust code
+gives the fields to the owning thread's `HeapToken` and to teardown under that
+epoch.
+
 ## Metadata lifetimes the models assume
 
 The models treat the subprocess, its arenas and the page map as always present:

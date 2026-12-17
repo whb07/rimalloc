@@ -50,10 +50,10 @@ pub(crate) use queues::{
     PageQueue, PageQueueKind, PageQueuePtr, QueuedPage,
 };
 pub(crate) use states::{
-    AbandonedDisposition, AbandonedPage, Active, ActivePage, AllFreePage, AvailablePage,
-    DestroyedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage, LocalPage, OwnedAbandonedPage,
-    PageAbandonOutcome, PageForAbandon, PageFreeListOwner, PageHandle, RemoteFreeTransition,
-    Uninit,
+    AbandonedDisposition, AbandonedPage, Active, ActivePage, AllFreePage, ArenaClaimed,
+    AvailablePage, DestroyedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage, LocalPage,
+    OwnedAbandonedPage, PageAbandonOutcome, PageForAbandon, PageFreeListOwner, PageHandle,
+    RemoteFreeTransition, Uninit,
 };
 #[cfg(test)]
 mod tests;
@@ -743,7 +743,7 @@ impl HeapToken<'_> {
     }
 }
 
-impl OwnedAbandonedPage {
+impl<S> OwnedAbandonedPage<S> {
     #[inline(never)]
     /// # Safety
     /// `self` must carry the caller's active ownership claim for a live initialized abandoned

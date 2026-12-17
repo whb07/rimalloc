@@ -206,10 +206,64 @@ define_page_witness!(
     AbandonedMappedPage,
     "`page` must be marked abandoned-mapped and retain mapped abandoned state."
 );
-define_page_witness!(
-    OwnedAbandonedPage,
-    "`page` must be an abandoned page whose thread-free ownership was claimed by the caller."
-);
+/// An abandoned page the caller owns. `Held`: it won the page's thread-free
+/// owner bit, so if the page is mapped in its arena's abandoned bitmap, the
+/// bit is set or being restored by a finder that lost the race, and
+/// `unabandon_from_arena` can clear it. `ArenaClaimed`: it cleared that bit
+/// itself in an allocation search (`try_find_abandoned_page`), which already
+/// removed the page's abandoned accounting; the bit stays clear, so
+/// unabandoning it would wait forever. Only `reclaim_for` takes one.
+#[repr(transparent)]
+#[derive(Debug)]
+#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
+pub(crate) struct OwnedAbandonedPage<S = Held>(PagePtr, PhantomData<S>);
+
+/// [`OwnedAbandonedPage`] won through the page's thread-free owner bit.
+#[derive(Debug)]
+pub(crate) enum Held {}
+/// [`OwnedAbandonedPage`] won by clearing its arena abandoned bit.
+#[derive(Debug)]
+pub(crate) enum ArenaClaimed {}
+
+impl OwnedAbandonedPage<Held> {
+    /// # Safety
+    /// `page` must be an abandoned page whose thread-free owner bit the caller
+    /// won.
+    #[inline(always)]
+    pub(crate) unsafe fn new_unchecked(page: PagePtr) -> Self {
+        Self(page, PhantomData)
+    }
+}
+
+impl OwnedAbandonedPage<ArenaClaimed> {
+    /// # Safety
+    /// `page` must be an abandoned page whose arena abandoned bit the caller
+    /// cleared and whose thread-free owner bit it then won, with its abandoned
+    /// accounting removed.
+    #[inline(always)]
+    pub(crate) unsafe fn arena_claimed_unchecked(page: PagePtr) -> Self {
+        Self(page, PhantomData)
+    }
+}
+
+impl<S> OwnedAbandonedPage<S> {
+    #[inline(always)]
+    pub(crate) fn page(&self) -> PagePtr {
+        self.0
+    }
+
+    /// # Safety
+    /// The caller must have reassigned this live page's heap owner to `target`,
+    /// collected its abandoned lists into local state, and established exclusive,
+    /// non-full active metadata ready for insertion. The page must not yet be
+    /// linked in a target queue, and concurrent teardown must remain excluded.
+    #[inline(always)]
+    pub(crate) unsafe fn into_reclaimed<'h>(self, _target: ThreadHeapLocal<'_>) -> ActivePage<'h> {
+        // SAFETY: the caller completed the pre-enqueue ownership/list transfer;
+        // the page is exclusively active and ready for target-queue insertion.
+        unsafe { ActivePage::new_unchecked(self.page()) }
+    }
+}
 define_page_witness!(
     DestroyedPage,
     "`page` must have completed the transition to destroyed/free-to-arena state."
@@ -377,7 +431,7 @@ impl PageFreeListOwner for LocalPage<'_> {
     }
 }
 
-impl PageFreeListOwner for OwnedAbandonedPage {
+impl<S> PageFreeListOwner for OwnedAbandonedPage<S> {
     #[inline(always)]
     fn page(&self) -> PagePtr {
         self.0
@@ -604,18 +658,6 @@ impl OwnedAbandonedPage {
         } else {
             Err(self)
         }
-    }
-
-    /// # Safety
-    /// The caller must have reassigned this live page's heap owner to `target`,
-    /// collected its abandoned lists into local state, and established exclusive,
-    /// non-full active metadata ready for insertion. The page must not yet be
-    /// linked in a target queue, and concurrent teardown must remain excluded.
-    #[inline(always)]
-    pub(crate) unsafe fn into_reclaimed<'h>(self, _target: ThreadHeapLocal<'_>) -> ActivePage<'h> {
-        // SAFETY: the caller completed the pre-enqueue ownership/list transfer;
-        // the page is exclusively active and ready for target-queue insertion.
-        unsafe { ActivePage::new_unchecked(self.page()) }
     }
 }
 

@@ -138,7 +138,7 @@ impl PagePtr {
     }
 }
 
-impl OwnedAbandonedPage {
+impl<S> OwnedAbandonedPage<S> {
     /// Collect free lists for a page whose abandoned ownership bit is claimed.
     ///
     /// # Safety

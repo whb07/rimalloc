@@ -19,7 +19,7 @@ use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{self, error_message};
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::page::{
-    AbandonedDisposition, ActivePage, AllFreePage, DestroyedPage, LARGE_MAX_OBJ_SIZE,
+    AbandonedDisposition, ActivePage, AllFreePage, ArenaClaimed, DestroyedPage, LARGE_MAX_OBJ_SIZE,
     LARGE_PAGE_SIZE, MEDIUM_MAX_OBJ_SIZE, MEDIUM_PAGE_SIZE, OwnedAbandonedPage,
     PAGE_OSPAGE_BLOCK_ALIGN2, Page, PageAbandonOutcome, PageHandle, PagePtr, SMALL_MAX_OBJ_SIZE,
     SMALL_PAGE_SIZE, Uninit, bin_from_block_size,
@@ -885,7 +885,7 @@ impl HeapToken<'_> {
         &mut self,
         slice_count: SliceCount,
         block_size: BlockSize,
-    ) -> Option<OwnedAbandonedPage> {
+    ) -> Option<OwnedAbandonedPage<ArenaClaimed>> {
         // SAFETY: the raw contract keeps the current thread heap and its associated
         // borrowed heap live for this synchronous arena search.
         let Some(heap_ptr) = (unsafe { self.ptr().heap() }) else {
@@ -933,7 +933,7 @@ impl HeapToken<'_> {
                 let stats = &mut *self.ptr().stats();
                 stats.pages_reclaim_on_alloc.increase(1);
                 stats.pages_abandoned.decrease(1);
-                OwnedAbandonedPage::new_unchecked(page)
+                OwnedAbandonedPage::arena_claimed_unchecked(page)
             };
             let page_ptr = owned_page.page();
             // SAFETY: the owned claim keeps this abandoned page's local and
@@ -1324,7 +1324,7 @@ impl HeapToken<'_> {
 
 #[must_use = "the page-state capability must be consumed by the page allocator"]
 pub(crate) enum ArenaPageAllocation<'h> {
-    Claimed(OwnedAbandonedPage),
+    Claimed(OwnedAbandonedPage<ArenaClaimed>),
     Active(ActivePage<'h>),
 }
 

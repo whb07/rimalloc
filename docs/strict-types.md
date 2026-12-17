@@ -59,6 +59,13 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   uninitialized sentinel there) and `direct_available_page` on the fast path,
   where minting a token would add a load. An abandoned page's `AllFreePage` is
   `'static`: it belongs to no heap.
+- `OwnedAbandonedPage<S>` records how the caller came to own an abandoned
+  page. `Held` (the default) won its thread-free owner bit, so if the page is
+  mapped in its arena's abandoned bitmap the bit is set or being restored,
+  and `unabandon_from_arena` can clear it. `ArenaClaimed` cleared that bit in
+  an allocation search, which already removed the page's abandoned
+  accounting; unabandoning it would wait forever for the bit, so it offers
+  only `reclaim_for`.
 - Fallible state transitions return the original capability on failure.
 - Raw compatibility entry points validate or classify input once before
   entering typed internal operations.

@@ -147,9 +147,9 @@ impl PublishedRemoteHead {
     /// `page` must own the abandoned-page thread-free protocol and `self`
     /// must be the head currently published for that page.
     #[inline(always)]
-    pub(crate) unsafe fn detach_tail(
+    pub(crate) unsafe fn detach_tail<S>(
         self,
-        page: &OwnedAbandonedPage,
+        page: &OwnedAbandonedPage<S>,
     ) -> (PublishedRemoteHead, Option<DetachedRemoteList>) {
         let page_ptr = page.page();
         let next = unsafe { block_next(page_ptr, self.0) };

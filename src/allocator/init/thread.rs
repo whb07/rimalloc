@@ -7,7 +7,6 @@ use core::sync::atomic::Ordering;
 #[cfg(feature = "guarded")]
 use crate::allocator::alloc::GuardedSampler;
 use crate::allocator::arena::meta;
-use crate::allocator::heap::SubprocPtr;
 use crate::allocator::options::{self, error_message};
 use crate::allocator::page::PROCESS_MULTI_THREADED;
 use crate::allocator::scalar::DiagnosticError;
@@ -169,7 +168,7 @@ fn tld_alloc_non_main() -> Option<TldPtr> {
     // SAFETY: `subproc_main` is the non-null process-lifetime static subprocess,
     // and `meta::zalloc` allocates a fresh zeroed TLD block.
     unsafe {
-        let main_subproc = SubprocPtr::new_unchecked(super::subproc::main_addr());
+        let main_subproc = super::subproc::current();
         let Some(alloc) = meta::zalloc(size_of::<Tld>()) else {
             error_message(
                 DiagnosticError::OutOfMemory,

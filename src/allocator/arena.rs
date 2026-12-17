@@ -11,7 +11,7 @@ use crate::allocator::config::{
     ARENA_MAX_SIZE, ARENA_MIN_OBJ_SIZE, BIN_COUNT, MIB, PAGE_ALIGN, PAGE_MAX_OVERALLOC_ALIGN,
     PAGE_MAX_START_BLOCK_ALIGN2, PAGE_MIN_COMMIT_SIZE,
 };
-use crate::allocator::heap::{HeapPtr, SubprocPtr};
+use crate::allocator::heap::{HeapPtr, Subproc};
 use crate::allocator::init::is_preloading;
 use crate::allocator::layout::{LayoutRequest, Zeroed};
 use crate::allocator::memid::{ArenaMemId, CommittedBytes, InitiallyZero, MemId, ReservedBytes};
@@ -603,7 +603,7 @@ fn arena_start_index(
 /// Zero-cost ring iterator over a subprocess's published arena registry in
 /// allocation or purge preference order.
 pub(super) struct ArenaRingIter {
-    subproc: Option<SubprocPtr>,
+    subproc: Option<&'static Subproc>,
     count: usize,
     cycle: usize,
     start: usize,
@@ -638,7 +638,7 @@ impl ArenaRingIter {
                 subproc.heap_count_cell().load(Ordering::Relaxed),
             )
         };
-        let count = unsafe { subproc.arena_count(Ordering::Relaxed) };
+        let count = subproc.arena_count(Ordering::Relaxed);
         let cycle = count.saturating_sub(1);
         let Some(arena_cycle_idx) = ArenaIndex::from_usize(cycle) else {
             alloc_debug_assert!(false);
@@ -655,10 +655,7 @@ impl ArenaRingIter {
     }
 
     /// Iterate `0..max_arena` on `subproc` starting at `start` and wrapping once.
-    ///
-    /// # Safety
-    /// `subproc` and its registry must remain live for the lifetime of the iterator.
-    pub(super) unsafe fn for_subproc(subproc: SubprocPtr, max_arena: usize, start: usize) -> Self {
+    pub(super) fn for_subproc(subproc: &'static Subproc, max_arena: usize, start: usize) -> Self {
         Self {
             subproc: Some(subproc),
             count: max_arena,
@@ -691,7 +688,7 @@ impl Iterator for ArenaRingIter {
                 alloc_debug_assert!(false);
                 continue;
             };
-            if let Some(arena) = unsafe { subproc.arena_at(arena_idx) } {
+            if let Some(arena) = subproc.arena_at(arena_idx) {
                 return Some(arena);
             }
         }
@@ -779,15 +776,12 @@ impl HeapPtr {
             alloc_debug_assert!(false);
             return None;
         };
-        // SAFETY: the function contract keeps the subprocess and initialized arena-count atomic live.
-        let arena_count = unsafe { subproc.arena_count(Ordering::Relaxed) };
+        let arena_count = subproc.arena_count(Ordering::Relaxed);
         {
-            // SAFETY: the live subprocess owns this initialized reserve lock; the guard serializes
-            // registry growth and releases the same lock at scope exit.
-            let _lock = unsafe { subproc.arena_reserve_lock() }.lock();
+            let _lock = subproc.arena_reserve_lock().lock();
             // SAFETY: the held reserve lock stabilizes registry growth while the live subprocess count
             // is compared with the pre-lock snapshot.
-            if arena_count == unsafe { subproc.arena_count(Ordering::Relaxed) } {
+            if arena_count == subproc.arena_count(Ordering::Relaxed) {
                 // SAFETY: the reserve lock and function contract keep the subprocess registry/stats live;
                 // reserve callbacks remain valid and non-unwinding for the synchronous growth attempt.
                 // A failed reservation leaves the second claim below to fail or to find an
@@ -1724,12 +1718,9 @@ const THP_ARENA_THRESHOLD: usize = 32 * MIB;
 static ARENA_PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static THP_ARMED: AtomicBool = AtomicBool::new(false);
 
-impl SubprocPtr {
+impl Subproc {
     /// Count `bytes` of arena pages handed out, and arm huge pages on first crossing the threshold.
-    ///
-    /// # Safety
-    /// `self` must be the live subprocess whose arenas served the pages.
-    unsafe fn thp_pages_added(self, bytes: usize) {
+    fn thp_pages_added(&'static self, bytes: usize) {
         // Once armed the count is no longer needed.
         if THP_ARMED.load(Ordering::Relaxed) {
             return;
@@ -1961,10 +1952,7 @@ mod claim_tests {
 
             // Simulate a 2.5-slice partial commit (`2 * 64 KiB + 4096`) already charged to stats.
             let partial = 2 * ARENA_SLICE_SIZE + 4096;
-            SubprocPtr::new_unchecked(subproc_raw)
-                .stats()
-                .committed
-                .increase(partial);
+            (*subproc_raw).stats().committed.increase(partial);
 
             let mut pending = PendingFreshPage::new(
                 NonNull::new_unchecked(backing.as_mut_ptr()),
@@ -1982,10 +1970,7 @@ mod claim_tests {
             assert!(BinnedBitmap::from_raw(free_bm).all_set(5, 4));
             // The sub-slice 4096-byte remainder must be deducted, leaving 2 full slices charged.
             assert_eq!(
-                SubprocPtr::new_unchecked(subproc_raw)
-                    .stats()
-                    .committed
-                    .current(),
+                (*subproc_raw).stats().committed.current(),
                 (2 * ARENA_SLICE_SIZE) as i64
             );
         }

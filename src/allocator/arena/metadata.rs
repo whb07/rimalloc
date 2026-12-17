@@ -14,7 +14,7 @@ use super::{
     size_of_slices, slices_for_size,
 };
 use crate::allocator::config::MAX_ARENAS;
-use crate::allocator::heap::SubprocPtr;
+use crate::allocator::heap::Subproc;
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::{MemId, ReservedBytes};
 use crate::allocator::model_trace::model_event;
@@ -183,29 +183,21 @@ impl ArenaPtr {
     }
 }
 
-impl SubprocPtr {
+impl Subproc {
     /// # Safety
     /// `self` must remain live and exclusively owned for final teardown. No
     /// thread may concurrently inspect or mutate its arena registry, arenas, pages,
     /// or accounting. Every published arena prefix and OS MemId must remain valid;
     /// OS-owned arena backing must be releasable exactly once by this operation.
     #[cfg(rimalloc_os_process)]
-    pub(crate) unsafe fn destroy_all_arenas(self) {
-        // SAFETY: exclusive teardown keeps the live subproc's initialized arena
-        // count stable while the registry bound is copied.
-        let arena_count = unsafe { self.arena_count(Ordering::Relaxed) };
+    pub(crate) unsafe fn destroy_all_arenas(&self) {
+        let arena_count = self.arena_count(Ordering::Relaxed);
         for arena_idx in ArenaIndex::iter_up_to(arena_count) {
-            // SAFETY: exclusive teardown keeps the table live; the typed index is
-            // within the stable count and registry capacity.
-            let Some(arena_ptr) = (unsafe { self.arena_at(arena_idx) }) else {
+            let Some(arena_ptr) = self.arena_at(arena_idx) else {
                 continue;
             };
-            // SAFETY: exclusive teardown owns the live registry cell selected
-            // by the checked index and publishes its removal with release order.
-            unsafe {
-                self.arena_slot(arena_idx)
-                    .store(ptr::null_mut(), Ordering::Release);
-            }
+            self.arena_slot(arena_idx)
+                .store(ptr::null_mut(), Ordering::Release);
             // SAFETY: the removed arena remains live with initialized stable
             // MemId while teardown decides whether it owns OS backing.
             let memid = unsafe { arena_ptr.memid() };
@@ -224,16 +216,12 @@ impl SubprocPtr {
                 }
             }
         }
-        // SAFETY: exclusive teardown owns the live aligned atomic arena-count
-        // field; all registry cells above are already cleared before publishing zero.
-        let _ = unsafe {
-            self.arena_count_cell().compare_exchange(
-                arena_count,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-        };
+        let _ = self.arena_count_cell().compare_exchange(
+            arena_count,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// # Safety
@@ -242,7 +230,7 @@ impl SubprocPtr {
     /// to that subproc; its index and subproc fields are exclusively writable until
     /// successful publication. Concurrent registry growth must use this same atomic
     /// protocol, and arena destruction is excluded for the operation.
-    unsafe fn register_arena(self, arena_ptr: ArenaPtr) -> bool {
+    unsafe fn register_arena(&self, arena_ptr: ArenaPtr) -> bool {
         let arena = arena_ptr.as_ptr();
         // SAFETY: the caller keeps the unpublished arena live with an initialized
         // non-zero stable slice count.
@@ -267,29 +255,22 @@ impl SubprocPtr {
             }
         };
 
-        // SAFETY: the live subproc registry and atomic count remain initialized;
-        // concurrent growth follows the same atomic protocol.
-        let mut count = unsafe { self.arena_count(Ordering::Relaxed) };
+        let mut count = self.arena_count(Ordering::Relaxed);
         for arena_idx in ArenaIndex::iter_up_to(count) {
-            // SAFETY: the checked index is within the acquired count snapshot and
-            // the caller excludes registry destruction.
-            if unsafe { self.arena_at(arena_idx) }.is_none() && try_publish_slot(arena_idx) {
+            if self.arena_at(arena_idx).is_none() && try_publish_slot(arena_idx) {
                 return true;
             }
         }
 
         while count < MAX_ARENAS {
             let next_count = count + 1;
-            // SAFETY: the live aligned atomic count belongs to this subproc;
-            // acq-rel CAS reserves one new table slot under the registry protocol.
-            match unsafe {
-                self.arena_count_cell().compare_exchange(
-                    count,
-                    next_count,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-            } {
+            // Acq-rel CAS reserves one new table slot under the registry protocol.
+            match self.arena_count_cell().compare_exchange(
+                count,
+                next_count,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => {
                     let Some(arena_idx) = ArenaIndex::from_usize(count) else {
                         alloc_debug_assert!(false);
@@ -322,13 +303,13 @@ impl SubprocPtr {
     /// ownership transfers to the subproc registry, while failure leaves backing
     /// cleanup to the caller.
     pub(super) unsafe fn init_arena(
-        self,
+        &'static self,
         start: OsMemPtr,
         slice_count: SliceCount,
         numa_node: NumaNode,
         memid: MemId,
     ) -> Option<ArenaPtr> {
-        let subproc_raw = self.as_ptr();
+        let subproc_raw = NonNull::from(self);
         let start = start.as_ptr();
         let slice_count_usize = slice_count.get() as usize;
         alloc_debug_assert!((start as usize).is_multiple_of(ARENA_SLICE_ALIGN));
@@ -411,7 +392,7 @@ impl SubprocPtr {
         // exclusively unpublished; initialize every arena-prefix field before any
         // registry release publication can expose it.
         unsafe {
-            (*arena).subproc = NonNull::new(subproc_raw);
+            (*arena).subproc = Some(subproc_raw);
             (*arena).memid = memid;
             (*arena).slice_count = slice_count_usize;
             (*arena).info_slices = info_slices;
@@ -472,14 +453,12 @@ impl SubprocPtr {
         if !unsafe { self.register_arena(arena_ptr) } {
             // Reconcile metadata commit / guard-page decommit charges before caller
             // releases the backing with its original `memid.initially_committed()`.
-            unsafe {
-                let stats = self.stats();
-                if committed_meta > 0 {
-                    stats.committed.decrease(committed_meta);
-                }
-                if decommitted_guard > 0 {
-                    stats.committed.adjust_increase(decommitted_guard);
-                }
+            let stats = self.stats();
+            if committed_meta > 0 {
+                stats.committed.decrease(committed_meta);
+            }
+            if decommitted_guard > 0 {
+                stats.committed.adjust_increase(decommitted_guard);
             }
             return None;
         }

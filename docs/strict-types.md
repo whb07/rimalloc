@@ -25,6 +25,11 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   exported as constants (`page::offsets`, `Block::NEXT_OFFSET`,
   `ThreadHeap::PAGES_FREE_DIRECT_OFFSET`) and asserted there; layout checks
   that need private fields live in the defining module's tests.
+- Metadata that lives until exit teardown is reached through `&'static`
+  references, so its accessors are safe: the one subprocess (`SUBPROC_MAIN`;
+  none is ever created or freed) is `&'static Subproc`, and every subprocess
+  back-pointer names it. Only `unsafe_destroy_all` (`init/subproc.rs`) frees
+  such metadata, and its contract forbids any later use.
 - Linear capabilities represent validated pointers, page state, queue
   membership, detached lists, and ownership transitions. They implement
   neither `Copy` nor `Clone`.

@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::allocator::arena::ARENA_SLICE_SIZE;
 use crate::allocator::config::{GIB, KIB, MAX_VA_BITS, MIB};
-use crate::allocator::heap::SubprocPtr;
+use crate::allocator::heap::Subproc;
 use crate::allocator::init::{default_theap, is_preloading, subproc_stats};
 use crate::allocator::memid::{
     CommittedBytes, InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes,
@@ -551,7 +551,7 @@ unsafe fn free_raw_range(
     addr: NonNull<u8>,
     size: ReservedBytes,
     commit_size: CommittedBytes,
-    subproc: Option<SubprocPtr>,
+    subproc: Option<&Subproc>,
 ) {
     // SAFETY: the caller keeps the primitive range, configuration, subprocess
     // registry, and accounting live for this ordered release/update epoch.
@@ -590,7 +590,7 @@ pub(crate) unsafe fn free_with_commit(
     size: usize,
     still_committed: bool,
     memid: MemId,
-    subproc: Option<SubprocPtr>,
+    subproc: Option<&Subproc>,
 ) {
     let Some(os) = memid.as_os() else {
         return;

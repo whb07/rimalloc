@@ -134,105 +134,64 @@ impl HeapMeta {
     }
 }
 
-define_ptr_wrapper!(
-    SubprocPtr,
-    Subproc,
-    "Non-null raw subproc metadata",
-    new_unchecked,
-    from_non_null,
-    as_non_null
-);
-
-impl SubprocPtr {
-    /// # Safety
-    /// The subproc pointer must refer to subproc metadata whose count field is valid.
+// There is one subprocess, the static `SUBPROC_MAIN`, never freed (process
+// teardown only drains it): every subprocess reference is `&'static Subproc`.
+// All its fields are atomics or locks, so it is `Sync` and shared freely.
+impl Subproc {
     #[inline(always)]
-    pub(crate) unsafe fn arena_count(self, order: Ordering) -> usize {
-        let raw = self.as_ptr();
-        unsafe { (*raw).arena_count.load(order) }
+    pub(crate) fn arena_count(&self, order: Ordering) -> usize {
+        self.arena_count.load(order)
     }
 
-    /// # Safety
-    /// The subproc pointer must refer to live subproc metadata whose lock field
-    /// stays valid for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn arena_reserve_lock<'a>(self) -> &'a AllocLock {
-        let raw = self.as_ptr();
-        unsafe { &(*raw).arena_reserve_lock }
+    pub(crate) fn arena_reserve_lock(&self) -> &AllocLock {
+        &self.arena_reserve_lock
     }
 
     /// The subprocess's heap list, under its lock.
-    ///
-    /// # Safety
-    /// The subproc pointer must refer to live subproc metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn heaps_list<'a>(self) -> &'a AllocMutex<IntrusiveList<SubprocHeapLinks>> {
-        unsafe { &(*self.as_ptr()).heaps }
+    pub(crate) fn heaps_list(&self) -> &AllocMutex<IntrusiveList<SubprocHeapLinks>> {
+        &self.heaps
     }
 
-    /// # Safety
-    /// The subproc pointer must refer to live subproc metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn thread_total_count_cell<'a>(self) -> &'a AtomicUsize {
-        let raw = self.as_ptr();
-        unsafe { &(*raw).thread_total_count }
+    pub(crate) fn thread_total_count_cell(&self) -> &AtomicUsize {
+        &self.thread_total_count
     }
 
-    /// # Safety
-    /// The subproc pointer must refer to live subproc metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn heap_count_cell<'a>(self) -> &'a AtomicUsize {
-        let raw = self.as_ptr();
-        unsafe { &(*raw).heap_count }
+    pub(crate) fn heap_count_cell(&self) -> &AtomicUsize {
+        &self.heap_count
     }
 
-    /// # Safety
-    /// The subproc pointer must refer to live initialized `Subproc` storage for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn arena_slot<'a>(self, idx: ArenaIndex) -> &'a AtomicPtr<Arena> {
-        // SAFETY: projects directly to the atomic element without creating `&Subproc`.
-        unsafe { &(*self.as_ptr()).arenas[idx.get() as usize] }
+    pub(crate) fn arena_slot(&self, idx: ArenaIndex) -> &AtomicPtr<Arena> {
+        &self.arenas[idx.get() as usize]
     }
 
-    /// # Safety
-    /// The subproc pointer must refer to live initialized `Subproc` storage.
     #[inline(always)]
-    pub(crate) unsafe fn arena_at(self, idx: ArenaIndex) -> Option<ArenaPtr> {
-        ArenaPtr::new(unsafe { self.arena_slot(idx).load(Ordering::Acquire) })
+    pub(crate) fn arena_at(&self, idx: ArenaIndex) -> Option<ArenaPtr> {
+        ArenaPtr::new(self.arena_slot(idx).load(Ordering::Acquire))
     }
 
-    /// # Safety
-    /// The subproc pointer must refer to live subproc metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn arena_count_cell<'a>(self) -> &'a AtomicUsize {
-        let raw = self.as_ptr();
-        unsafe { &(*raw).arena_count }
+    pub(crate) fn arena_count_cell(&self) -> &AtomicUsize {
+        &self.arena_count
     }
 
-    /// # Safety
-    /// The subproc pointer must refer to live subproc metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn purge_expire_cell<'a>(self) -> &'a AtomicPurgeExpire {
-        let raw = self.as_ptr();
-        unsafe { &(*raw).purge_expire }
+    pub(crate) fn purge_expire_cell(&self) -> &AtomicPurgeExpire {
+        &self.purge_expire
     }
 
-    /// # Safety
-    /// The subproc pointer must refer to live subproc metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn heap_total_count_cell<'a>(self) -> &'a AtomicUsize {
-        let raw = self.as_ptr();
-        unsafe { &(*raw).heap_total_count }
+    pub(crate) fn heap_total_count_cell(&self) -> &AtomicUsize {
+        &self.heap_total_count
     }
 
-    /// # Safety
-    /// The subproc pointer must refer to live initialized subproc metadata whose
-    /// stats field remains live for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn stats<'a>(self) -> &'a AtomicStats {
-        // SAFETY: projects directly to the interior-mutable `Sync` stats field
-        // without creating `&Subproc`.
-        unsafe { &(*self.as_ptr()).stats }
+    pub(crate) fn stats(&self) -> &AtomicStats {
+        &self.stats
     }
 }
 
@@ -250,11 +209,11 @@ impl HeapPtr {
     /// # Safety
     /// The heap pointer must refer to initialized heap metadata.
     #[inline(always)]
-    pub(crate) unsafe fn subproc(self) -> Option<SubprocPtr> {
+    pub(crate) unsafe fn subproc(self) -> Option<&'static Subproc> {
         let raw = self.as_ptr();
         // SAFETY: the caller keeps the initialized heap live and its `subproc`
-        // association stable and readable for this pointer-value copy.
-        unsafe { ptr::read(ptr::addr_of!((*raw).subproc)) }.map(SubprocPtr::from_non_null)
+        // association stable; a heap's subprocess is the never-freed `SUBPROC_MAIN`.
+        unsafe { ptr::read(ptr::addr_of!((*raw).subproc)).map(|s| s.as_ref()) }
     }
 
     /// The heap's thread-heap list, under its lock.
@@ -330,11 +289,11 @@ impl HeapPtr {
     /// # Safety
     /// The heap pointer must refer to writable heap metadata.
     #[inline(always)]
-    pub(crate) unsafe fn set_subproc(self, subproc: SubprocPtr) {
+    pub(crate) unsafe fn set_subproc(self, subproc: &'static Subproc) {
         unsafe {
             ptr::write(
                 ptr::addr_of_mut!((*self.as_ptr()).subproc),
-                Some(subproc.as_non_null()),
+                Some(NonNull::from(subproc)),
             )
         };
     }
@@ -414,13 +373,13 @@ impl OwnedHeap {
 mod subproc_heaps {
     use core::sync::atomic::Ordering;
 
-    use super::{HeapPtr, SubprocPtr};
+    use super::{HeapPtr, Subproc};
 
-    impl SubprocPtr {
+    impl Subproc {
         /// # Safety
-        /// `self` must own initialized subprocess metadata, and `heap` must be a
-        /// freshly initialized heap whose subprocess list links are not yet published.
-        pub(super) unsafe fn push_heap(self, heap: HeapPtr) {
+        /// `heap` must be a freshly initialized heap whose subprocess list links are
+        /// not yet published.
+        pub(super) unsafe fn push_heap(&self, heap: HeapPtr) {
             unsafe {
                 let _ = self.heaps_list().lock().push_front(heap.as_non_null());
                 self.heap_count_cell().fetch_add(1, Ordering::Relaxed);
@@ -429,9 +388,8 @@ mod subproc_heaps {
         }
 
         /// # Safety
-        /// `self` must own initialized subprocess metadata, and `heap` must be linked
-        /// in that subprocess heap list.
-        pub(super) unsafe fn remove_heap(self, heap: HeapPtr) {
+        /// `heap` must be linked in this subprocess's heap list.
+        pub(super) unsafe fn remove_heap(&self, heap: HeapPtr) {
             unsafe {
                 self.heap_count_cell().fetch_sub(1, Ordering::Relaxed);
                 self.stats().heaps.decrease(1);
@@ -442,9 +400,8 @@ mod subproc_heaps {
         /// Calls `visit` for each heap in the subprocess heap list, under its lock.
         ///
         /// # Safety
-        /// `self` must own initialized subprocess metadata, and `visit` must not
-        /// lock the heap list or unwind.
-        pub(crate) unsafe fn visit_heaps(self, visit: impl FnMut(HeapPtr)) {
+        /// `visit` must not lock the heap list or unwind.
+        pub(crate) unsafe fn visit_heaps(&self, visit: impl FnMut(HeapPtr)) {
             unsafe {
                 let heaps = self.heaps_list().lock();
                 heaps.iter().map(HeapPtr::from_non_null).for_each(visit);

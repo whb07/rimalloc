@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(rimalloc_os_process)]
 use crate::allocator::heap::{self, MainHeap};
-use crate::allocator::heap::{HeapPtr, Subproc, SubprocPtr};
+use crate::allocator::heap::{HeapPtr, Subproc};
 use crate::allocator::options;
 #[cfg(rimalloc_os_process)]
 use crate::allocator::page_map;
@@ -27,7 +27,7 @@ pub(super) fn main_init() {
     SUBPROC_MAIN_INIT.call_once(|| {
         // SAFETY: serialized one-time process initialization for main subproc metadata.
         unsafe {
-            let main = SubprocPtr::new_unchecked(main_addr());
+            let main = current();
             options::init();
             let _ = main
                 .heaps_list()
@@ -55,9 +55,9 @@ pub(super) unsafe fn unsafe_destroy_all() {
     if SUBPROC_MAIN_DESTROYED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let subproc = current_ptr();
+    let subproc = current();
     loop {
-        let head = unsafe { subproc.heaps_list() }.lock().head();
+        let head = subproc.heaps_list().lock().head();
         let Some(heap_ptr) = head.map(HeapPtr::from_non_null) else {
             break;
         };
@@ -77,19 +77,17 @@ pub(super) unsafe fn unsafe_destroy_all() {
 /// Returns the process-global main subprocess without forcing thread-local
 /// initialization.
 #[inline(never)]
-pub(crate) fn current_ptr() -> SubprocPtr {
-    // SAFETY: `main_addr` returns the non-null address of the process-global
-    // `SUBPROC_MAIN` static.
-    unsafe { SubprocPtr::new_unchecked(main_addr()) }
+pub(crate) fn current() -> &'static Subproc {
+    // SAFETY: `SUBPROC_MAIN` is a `'static` `SyncCell` that is never accessed
+    // through `&mut`: every field is an atomic or a lock.
+    unsafe { &*main_addr() }
 }
 
 /// Returns shared atomic statistics for the process-global main subprocess
 /// without forcing thread-local initialization.
 #[inline(always)]
 pub(crate) fn subproc_stats() -> &'static AtomicStats {
-    // SAFETY: `SUBPROC_MAIN` is a live `'static` `SyncCell` never accessed via
-    // `&mut`, and `AtomicStats` is interior-mutable `Sync`.
-    unsafe { SubprocPtr::new_unchecked(main_addr()).stats() }
+    current().stats()
 }
 
 /// Returns the process-main subprocess's main heap, performing lazy one-time
@@ -136,5 +134,5 @@ pub(crate) unsafe fn visit_heaps(visit: impl FnMut(HeapPtr)) {
     }
     // SAFETY: the main subprocess and its heap list are live; `visit_heaps` takes
     // the heap-list lock and holds it while calling `visit`.
-    unsafe { current_ptr().visit_heaps(visit) }
+    unsafe { current().visit_heaps(visit) }
 }

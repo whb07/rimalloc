@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use crate::allocator::arena::{ARENA_SLICE_SHIFT, ARENA_SLICE_SIZE, slices_for_size};
 use crate::allocator::config::{KIB, MAX_VA_BITS, PAGE_ALIGN};
 #[cfg(rimalloc_os_process)]
-use crate::allocator::heap::SubprocPtr;
+use crate::allocator::heap::Subproc;
 use crate::allocator::init::subproc_stats;
 use crate::allocator::memid::MemId;
 #[cfg(rimalloc_os_process)]
@@ -504,7 +504,7 @@ pub(crate) unsafe fn ensure_range(start: *const u8, len: usize) -> bool {
 /// No concurrent page-map users may remain.
 #[cfg(rimalloc_os_process)]
 #[inline(never)]
-pub(crate) unsafe fn destroy(subproc: SubprocPtr) {
+pub(crate) unsafe fn destroy(subproc: &Subproc) {
     let base = PAGE_MAP.load(Ordering::Acquire);
     alloc_debug_assert!(!base.is_null());
     if base.is_null() {

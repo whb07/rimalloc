@@ -11,7 +11,7 @@ use super::{
     ArenaPtr, SliceRange, size_of_slices,
 };
 use crate::allocator::config::{KIB, MAX_ARENAS, MIB};
-use crate::allocator::heap::SubprocPtr;
+use crate::allocator::heap::Subproc;
 use crate::allocator::init::{current_subproc, process_init};
 #[cfg(rimalloc_pal = "hooks")]
 use crate::allocator::memid::Pinned;
@@ -96,7 +96,7 @@ pub(super) unsafe fn arena_os_alloc_aligned(
     }
 }
 
-impl SubprocPtr {
+impl Subproc {
     /// Grow a subprocess arena registry by reserving OS backing.
     ///
     /// Fails when the registry is nearly full, `arena_reserve` is 0, the request
@@ -109,15 +109,13 @@ impl SubprocPtr {
     /// and non-unwinding. Subprocess/arena teardown must not race; concurrent arena
     /// claims may proceed through their atomic protocols.
     pub(super) unsafe fn reserve_arena(
-        self,
+        &'static self,
         req_size: ReservedBytes,
         numa_node: NumaNode,
         allow_large: bool,
     ) -> Result<(), crate::AllocError> {
         let req_size = req_size.get();
-        // SAFETY: the live subprocess owns an initialized atomic arena count, and
-        // the caller-held reserve lock excludes registry teardown during the load.
-        let arena_count = unsafe { self.arena_count(Ordering::Relaxed) };
+        let arena_count = self.arena_count(Ordering::Relaxed);
         if arena_count > (MAX_ARENAS - 4) {
             return Err(crate::AllocError);
         }
@@ -206,7 +204,7 @@ impl SubprocPtr {
     /// not race; successful registration transfers backing lifetime management to
     /// the arena registry.
     unsafe fn reserve_os_arena(
-        self,
+        &'static self,
         size: ReservedBytes,
         numa_node: NumaNode,
         commit: InitiallyCommitted,
@@ -235,13 +233,13 @@ impl SubprocPtr {
             // Pre-adjust before `os_alloc_aligned` so its initial commit charge
             // does not spike `committed.peak` on overcommit OSes; slices are charged
             // on first use in `ArenaPtr::try_alloc_at`.
-            unsafe { self.stats().committed.adjust_decrease(size) };
+            self.stats().committed.adjust_decrease(size);
         }
         let Some(alloc) =
             (unsafe { os::alloc_aligned(size, ARENA_SLICE_ALIGN, commit, allow_large) })
         else {
             if adjust {
-                unsafe { self.stats().committed.adjust_increase(size) };
+                self.stats().committed.adjust_increase(size);
             }
             return Err(crate::AllocError);
         };
@@ -250,7 +248,7 @@ impl SubprocPtr {
         // Pinned (huge-page) arenas are not charged slice-by-slice on first use in
         // `ArenaPtr::try_alloc_at`, so restore the pre-adjustment when pinned or uncommitted.
         let deferred_overcommit = if adjust && (memid.is_pinned() || !memid.initially_committed()) {
-            unsafe { self.stats().committed.adjust_increase(size) };
+            self.stats().committed.adjust_increase(size);
             false
         } else {
             adjust
@@ -307,7 +305,7 @@ impl SubprocPtr {
     /// Registry/backing teardown or relinking must not race registration;
     /// concurrent registry growth may use its atomic protocol.
     unsafe fn register_managed_arena(
-        self,
+        &'static self,
         start: OsMemPtr,
         size: ReservedBytes,
         numa_node: NumaNode,

@@ -21,7 +21,7 @@ ATOMIC_CAST_RE = re.compile(r"\bas\s+\*const\s+Atomic|\bas\s+\*mut\s+Atomic")
 DYNAMIC_DISPATCH_RE = re.compile(r"\bdyn\s+[A-Za-z_]")
 METADATA_DEREF_RE = re.compile(
     r"\bimpl(?:<[^>]*>)?\s+(?:core::ops::|std::ops::)?Deref(?:Mut)?\s+for\s+"
-    r"(?:PagePtr|BlockPtr|HeapPtr|ThreadHeapPtr|TldPtr|ArenaPtr|SubprocPtr|PageQueuePtr)"
+    r"(?:PagePtr|BlockPtr|HeapPtr|ThreadHeapPtr|TldPtr|ArenaPtr|PageQueuePtr)"
 )
 
 ALLOWED_DIRECT_MEMID = {

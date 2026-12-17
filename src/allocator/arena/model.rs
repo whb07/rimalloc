@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 
 use super::{ARENA_SLICE_SIZE, size_of_slices};
 use crate::allocator::config::{ARENA_BIN_COUNT, MAX_ARENAS};
-use crate::allocator::heap::{HeapPtr, Subproc, SubprocPtr};
+use crate::allocator::heap::{HeapPtr, Subproc};
 use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes};
 use crate::allocator::page::{Page, PagePtr};
 use crate::allocator::ptr::{OsMemPtr, SliceStart, define_ptr_wrapper};
@@ -144,10 +144,11 @@ impl ArenaPtr {
     /// The arena pointer must refer to initialized arena metadata with a live
     /// non-null `subproc`.
     #[inline(always)]
-    pub(crate) unsafe fn subproc(self) -> SubprocPtr {
+    pub(crate) unsafe fn subproc(self) -> &'static Subproc {
         let raw = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).subproc)) };
         alloc_debug_assert!(raw.is_some());
-        SubprocPtr::from_non_null(unsafe { raw.unwrap_unchecked() })
+        // SAFETY: an initialized arena's subprocess is the never-freed `SUBPROC_MAIN`.
+        unsafe { raw.unwrap_unchecked().as_ref() }
     }
 
     /// # Safety

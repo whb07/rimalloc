@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use crate::allocator::alloc::GuardedSampler;
 use crate::allocator::arena::{PurgeMode, VisitScope, meta};
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, PAGES_DIRECT};
-use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc, SubprocPtr};
+use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
 use crate::allocator::init::{default_theap, empty_page, empty_theap, subproc_stats};
 use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
@@ -92,12 +92,16 @@ impl Tld {
     }
 
     /// A freshly allocated TLD for the calling thread.
-    pub(crate) fn new_for_thread(thread_seq: usize, subproc: SubprocPtr, memid: MemId) -> Self {
+    pub(crate) fn new_for_thread(
+        thread_seq: usize,
+        subproc: &'static Subproc,
+        memid: MemId,
+    ) -> Self {
         Self {
             thread_id: crate::pal::thread_id().get(),
             thread_seq,
             numa_node: crate::allocator::os::current_numa_node(),
-            subproc: Some(subproc.as_non_null()),
+            subproc: Some(NonNull::from(subproc)),
             theaps: AllocMutex::new(IntrusiveList::new()),
             is_in_threadpool: crate::pal::thread_is_in_threadpool(),
             memid,
@@ -168,11 +172,11 @@ impl TldPtr {
     /// # Safety
     /// The TLD pointer must refer to initialized thread-local metadata.
     #[inline(always)]
-    pub(crate) unsafe fn subproc(self) -> Option<SubprocPtr> {
+    pub(crate) unsafe fn subproc(self) -> Option<&'static Subproc> {
         let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized TLD live and stabilizes its
-        // subprocess association while this raw pointer value is copied.
-        unsafe { ptr::read(ptr::addr_of!((*raw).subproc)) }.map(SubprocPtr::from_non_null)
+        // SAFETY: the caller keeps the initialized TLD live and its subprocess
+        // association stable; that subprocess is the never-freed `SUBPROC_MAIN`.
+        unsafe { ptr::read(ptr::addr_of!((*raw).subproc)).map(|s| s.as_ref()) }
     }
 
     /// # Safety

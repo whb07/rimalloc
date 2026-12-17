@@ -301,7 +301,7 @@ can always take a step and finish with zero live pages remaining.
   | `release`, `reconcileNext` | `AllFreePage::release_to_arena` → `ArenaPtr::reconcile_partial_commit` |
   | `scheduleNext`, `free` | `free_slices` → `ArenaPtr::schedule_purge` (skip, immediate `purge_range`, or `slices_purge`) → `slices_free.set_range` (`src/allocator/arena/purge.rs`) |
   | `drain`, `purgeClaim`, `purgeNext`, `purgeFree` | `ArenaPtr::try_purge` → `drain_aligned_ranges` → `try_purge_range` / `try_clear_in_chunk` → `purge_range` (`os::purge`) → `set_range` |
-  | `State.init` | `SubprocPtr::reserve_os_arena` (overcommit pre-adjust and restore, `src/allocator/arena/os_memory.rs`) and `init_arena` (`src/allocator/arena/metadata.rs`) |
+  | `State.init` | `Subproc::reserve_os_arena` (overcommit pre-adjust and restore, `src/allocator/arena/os_memory.rs`) and `init_arena` (`src/allocator/arena/metadata.rs`) |
 
   Each row's rimalloc site records its step in trace builds (`cclaim`,
   `crun`, `csetup`, `cextend`, `crelease`, `csched`, `cfree`, `cpclaim`,

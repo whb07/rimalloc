@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use super::{
     ARENA_SLICE_SIZE, ArenaPtr, ArenaRingIter, SliceRange, meta, size_of_slices, slices_for_size,
 };
-use crate::allocator::heap::SubprocPtr;
+use crate::allocator::heap::Subproc;
 use crate::allocator::init::is_preloading;
 use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
@@ -63,9 +63,7 @@ impl ArenaPtr {
         if unsafe { self.purge_expire_cell().try_schedule(expire) } {
             // SAFETY: the live arena metadata names its live subprocess under the no-teardown contract.
             let subproc = unsafe { self.subproc() };
-            // SAFETY: the subprocess expiration field is aligned and initialized; this atomic update
-            // publishes the arena's first expiration through the shared scheduling protocol.
-            let _ = unsafe { subproc.purge_expire_cell().try_schedule(expire) };
+            let _ = subproc.purge_expire_cell().try_schedule(expire);
         }
         // SAFETY: the initialized purge bitmap covers `range`; this atomic set publishes exactly the
         // scheduled slices while teardown is excluded.
@@ -354,12 +352,12 @@ impl ArenaPtr {
     }
 }
 
-impl SubprocPtr {
+impl Subproc {
     /// # Safety
     /// `self` must identify live initialized subprocess metadata, including its arena registry and
     /// expiration atomic. Registered arenas and their backing must remain live during guarded
     /// visitation; registry teardown/destruction must not race, and `tseq` must be its valid seed.
-    unsafe fn try_purge_arenas(self, mode: PurgeMode, scope: VisitScope, tseq: usize) {
+    unsafe fn try_purge_arenas(&'static self, mode: PurgeMode, scope: VisitScope, tseq: usize) {
         let force = mode == PurgeMode::Force;
         let visit_all = scope == VisitScope::All;
         if is_preloading() {
@@ -376,16 +374,12 @@ impl SubprocPtr {
         };
 
         let now = crate::pal::clock_now();
-        // SAFETY: the contract keeps the aligned initialized subprocess expiration field live; acquire
-        // observes its expiration publication. Purge bitmap traversal uses its own atomic protocol.
-        let arenas_expire = unsafe { self.purge_expire_cell().load(Ordering::Acquire) };
+        let arenas_expire = self.purge_expire_cell().load(Ordering::Acquire);
         if !visit_all && !force && !arenas_expire.is_due_at(now) {
             return;
         }
 
-        // SAFETY: the live subprocess registry remains initialized and stable; this typed count reads
-        // its current bounded high-water mark.
-        let max_arena = unsafe { self.arena_count(Ordering::Relaxed) };
+        let max_arena = self.arena_count(Ordering::Relaxed);
         if max_arena == 0 {
             return;
         }
@@ -402,20 +396,16 @@ impl SubprocPtr {
         if let PurgeExpire::At(ms) = arenas_expire
             && ms > now
         {
-            // SAFETY: the subprocess expiration field stays live; the purge guard serializes this
-            // policy update and release publishes the shortened delay.
-            unsafe {
-                self.purge_expire_cell().set_deadline(
-                    PurgeExpire::from_raw(now.saturating_add(delay_ms / 10)),
-                    Ordering::Release,
-                );
-            }
+            self.purge_expire_cell().set_deadline(
+                PurgeExpire::from_raw(now.saturating_add(delay_ms / 10)),
+                Ordering::Release,
+            );
         }
         let mut purge_budget = (max_arena / 4) + 1;
         let mut all_visited = true;
         let mut any_purged = false;
         let mut any_pending = false;
-        for arena in unsafe { ArenaRingIter::for_subproc(self, max_arena, tseq) } {
+        for arena in ArenaRingIter::for_subproc(self, max_arena, tseq) {
             // SAFETY: the registry entry is live under the subprocess/guard contract; its
             // purge bitmap, backing, and callback state remain stable for this visit.
             match unsafe { arena.try_purge(now, mode) } {
@@ -434,10 +424,7 @@ impl SubprocPtr {
             }
         }
         if all_visited && !any_pending && (!any_purged || arenas_expire == PurgeExpire::Deferred) {
-            // SAFETY: the aligned live subprocess expiration field is cleared atomically once no
-            // arena has remaining pending work (including resetting the clockless `Deferred`
-            // sentinel after a complete forced drain so subsequent scheduled purges can publish).
-            unsafe { self.purge_expire_cell().clear(Ordering::Release) };
+            self.purge_expire_cell().clear(Ordering::Release);
         }
     }
 }

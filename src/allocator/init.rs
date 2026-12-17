@@ -7,7 +7,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE};
-use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc, SubprocPtr};
+use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
 use crate::allocator::options::{self, OptionId, warning_message};
 use crate::allocator::os;
 use crate::allocator::page::{Page, PagePtr, PageQueue, PageQueueKind, bins::bin_block_size_const};
@@ -21,7 +21,7 @@ use crate::allocator::thread_local;
 use crate::internal::atomic::{ReentrantOnce, SyncCell, SyncSentinel};
 use crate::internal::random::RandomCtx;
 pub(crate) use subproc::{
-    current_ptr as current_subproc, heap_main, heap_main_stats, subproc_stats, visit_heaps,
+    current as current_subproc, heap_main, heap_main_stats, subproc_stats, visit_heaps,
 };
 pub(crate) use thread::{
     default_safe as default_theap_safe, done as thread_done, init as thread_init,
@@ -153,7 +153,7 @@ fn init_main_heap() {
             subproc::main_init();
             thread::tld_main_init();
 
-            heap.set_subproc(SubprocPtr::new_unchecked(subproc::main_addr()));
+            heap.set_subproc(subproc::current());
         }
     });
 }

@@ -9,7 +9,7 @@ use super::block::{
 };
 use super::config::{ENCODE_FREELIST, PADDING_CHECK, PADDING_ENABLED};
 use super::free::validation::{BlockOffset, FreeBlock, GuardedBlock, PoppedBlock};
-use super::heap::{HeapMeta, HeapPtr, MainHeap, OwnedHeap, Subproc, SubprocPtr};
+use super::heap::{HeapMeta, HeapPtr, MainHeap, OwnedHeap, Subproc};
 use super::layout::AllocatedBlock;
 use super::memid::{self, MemId};
 use super::page::{
@@ -51,7 +51,6 @@ fn pointer_wrappers_match_nonnull_layout() {
     assert_layout!(ThreadHeapPtr, NonNull<ThreadHeap>);
     assert_layout!(TldPtr, NonNull<Tld>);
     assert_layout!(ArenaPtr, NonNull<Arena>);
-    assert_layout!(SubprocPtr, NonNull<Subproc>);
     assert_layout!(PageQueuePtr, NonNull<PageQueue>);
     assert_layout!(UserPtr, NonNull<u8>);
     assert_layout!(PageStart, NonNull<u8>);
@@ -70,7 +69,7 @@ fn optional_pointer_wrappers_are_pointer_sized() {
     );
     assert_eq!(size_of::<Option<TldPtr>>(), size_of::<*mut Tld>());
     assert_eq!(size_of::<Option<ArenaPtr>>(), size_of::<*mut Arena>());
-    assert_eq!(size_of::<Option<SubprocPtr>>(), size_of::<*mut Subproc>());
+    assert_eq!(size_of::<Option<&Subproc>>(), size_of::<*mut Subproc>());
     assert_eq!(
         size_of::<Option<PageQueuePtr>>(),
         size_of::<*mut PageQueue>()

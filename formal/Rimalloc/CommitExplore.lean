@@ -14,7 +14,7 @@ requires each to be caught.
 namespace Rimalloc.Explore.Commit
 
 open Rimalloc.Model.Commit
-open Rimalloc.Explore (Sys explore showTrace)
+open Rimalloc.Explore (Sys explore showTrace expectCaught)
 open Rimalloc.Model (upd)
 
 /-- Agents in an explored instance. -/
@@ -53,7 +53,7 @@ structure Snap where
   stat : Int
   deriving BEq, Hashable
 
-def snap (c : Cfg) (s : State) : Snap :=
+def snap (c : Cfg) (s : State) (agents : Nat := agents) : Snap :=
   let n := c.slices
   { owner := Array.ofFn (n := n) fun i => s.owner i.1
     committed := Array.ofFn (n := n) fun i => s.committed i.1
@@ -81,9 +81,6 @@ def held : Pc → Option (Nat × Nat)
   | .setup st n _ _ _ _ _ _ | .page st n _ | .releasing st n _ _ | .scheduling st n _
   | .purging st n _ => some (st, n)
   | .idle | .drained _ _ => none
-
-/-- How many slices satisfy `f`. -/
-def cnt (c : Cfg) (f : Nat → Bool) : Nat := (List.range c.slices).countP f
 
 /-- The invariants of `Rimalloc.Proofs.Commit`, checked on a state. -/
 def violation (c : Cfg) (s : State) : Option String := Id.run do
@@ -136,11 +133,11 @@ def violation (c : Cfg) (s : State) : Option String := Id.run do
   -- The accounting, where the code means it to balance.
   if c.overcommit && !c.pinned then
     if c.initZero then
-      let want := cnt c fun i => s.acc i && s.dirty i
+      let want := cnt c.slices fun i => s.acc i && s.dirty i
       if s.stat != want then
         return some s!"stats.committed is {s.stat}, but {want} committed slices are in use"
   else
-    let want := cnt c fun i => s.acc i
+    let want := cnt c.slices fun i => s.acc i
     if s.stat != want then
       return some s!"stats.committed is {s.stat}, but {want} slices are committed"
   return none
@@ -160,7 +157,7 @@ def sys (c : Cfg) (stepFn : StepFn) (init : State) : Sys State Act Snap where
   acts := actions c
   next s a := (stepFn c s a).map fun s' =>
     (if balanced c then s' else { s' with stat := 0 }, false)
-  key := snap c
+  key := (snap c ·)
   unkey := unsnap c
   bad := violation c
 
@@ -262,13 +259,7 @@ def main : IO Bool := do
   for (name, c, f, init) in broken do
     match violation c init with
     | some msg => IO.println s!"  [caught] {name}: {msg} (initial state)"
-    | none =>
-      let r ← explore (sys c f init)
-      match r.failure with
-      | some (msg, tr) => IO.println s!"  [caught] {name}: {msg}\n      {showTrace tr}"
-      | none =>
-        ok := false
-        IO.println s!"  [MISSED] {name}"
+    | none => ok := (← expectCaught (sys c f init) name (trace := true)) && ok
   return ok
 
 end Rimalloc.Explore.Commit

@@ -3,7 +3,7 @@
 #
 # Builds tests/model_trace.rs with `--cfg rimalloc_model_trace`, which records
 # every step of the model's page protocol that a run takes, and replays each
-# trace through the model with `lake exe replay` (formal/Rimalloc/Trace.lean):
+# trace through the model with the `replay` executable (formal/Rimalloc/Trace.lean):
 #
 # * the replayer's self-test, and its normalization check on a short trace;
 # * debug runs under several configurations and a release run, which must
@@ -37,12 +37,14 @@ configs=("" MIMALLOC_ARENA_EAGER_COMMIT=0 MIMALLOC_PAGE_COMMIT_ON_DEMAND=1 MIMAL
 mutants=(abandoned-local-free:debug: lost-free-count:release: skip-reconcile:debug:MIMALLOC_PAGE_COMMIT_ON_DEMAND=1
   skip-direct-sync:debug:)
 
-(cd formal && run lake build replay && run lake exe replay --self-test)
+(cd formal && run lake build replay)
+replay_bin="$PWD/formal/.lake/build/bin/replay"
+run "$replay_bin" --self-test
 
 # Record one trace. Each build gets its own target directory so the RUSTFLAGS
 # of one never reuses another's build. `$3` is an environment for the run.
 record() {
-  local name="$1" rustflags="$2" envs="$3" build="${4:-$1}"
+  local name="$1" rustflags="$2" envs="$3" build="$4"
   shift 4
   (
     for kv in $envs; do export "${kv?}"; done
@@ -53,21 +55,14 @@ record() {
   )
 }
 
-replay() {
-  (cd formal && run lake exe replay "$@")
-}
-
+traces=()
 for config in "${configs[@]}"; do
   name="debug${config:+-${config//=/-}}"
   record "$name" '--cfg rimalloc_model_trace' "$config" debug
-  replay "$target_root/$name.trace"
+  traces+=("$name")
 done
 record release '--cfg rimalloc_model_trace' "" release --release
-replay "$target_root/release.trace"
-
-# The replayer's tabulated state must take the same steps as the model's own.
-head -n 501 "$target_root/debug.trace" >"$target_root/prefix.trace"
-replay --check-normalize "$target_root/prefix.trace"
+traces+=(release)
 
 for entry in "${mutants[@]}"; do
   IFS=: read -r mutant profile envs <<<"$entry"
@@ -81,9 +76,49 @@ for entry in "${mutants[@]}"; do
     printf 'error: mutant %s wrote no trace\n' "$mutant" >&2
     exit 1
   fi
-  if replay "$target_root/$mutant.trace"; then
-    printf 'error: the trace of mutant %s replays; replay misses that bug\n' "$mutant" >&2
-    exit 1
-  fi
-  printf 'mutant %s (%s): rejected, as it must be\n' "$mutant" "$profile"
 done
+
+# The replayer's tabulated state must take the same steps as the model's own.
+head -n 501 "$target_root/debug.trace" >"$target_root/prefix.trace"
+
+# Each replay takes seconds and is independent of the others: run them all at
+# once, then report in order.
+pids=()
+replay() {
+  local name="$1"
+  shift
+  "$replay_bin" "$@" >"$target_root/$name.replay.log" 2>&1 &
+  pids+=($!)
+}
+printf '+ %s on each trace, in parallel\n' "$replay_bin"
+for name in "${traces[@]}"; do
+  replay "$name" "$target_root/$name.trace"
+done
+replay prefix --check-normalize "$target_root/prefix.trace"
+for entry in "${mutants[@]}"; do
+  replay "${entry%%:*}" "$target_root/${entry%%:*}.trace"
+done
+
+status=0
+i=0
+for name in "${traces[@]}" prefix; do
+  if wait "${pids[$i]}"; then
+    cat "$target_root/$name.replay.log"
+  else
+    printf 'error: the %s trace is rejected:\n' "$name" >&2
+    cat "$target_root/$name.replay.log" >&2
+    status=1
+  fi
+  i=$((i + 1))
+done
+for entry in "${mutants[@]}"; do
+  IFS=: read -r mutant profile _ <<<"$entry"
+  if wait "${pids[$i]}"; then
+    printf 'error: the trace of mutant %s replays; replay misses that bug\n' "$mutant" >&2
+    status=1
+  else
+    printf 'mutant %s (%s): rejected, as it must be\n' "$mutant" "$profile"
+  fi
+  i=$((i + 1))
+done
+exit "$status"

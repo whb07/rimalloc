@@ -406,27 +406,12 @@ theorem step_inv {s s' : State} {a : Act} (inv : Inv c s) (h : step c s a = some
         (fun x => by simp [State.move, State.place])
         ((inv.direct.unlink.pushBack).of_eq rfl rfl)
     · cases h
-  | destroy p =>
+  | destroy p | abandon p =>
     simp only [step] at h
     split at h
     · simp only [Option.some.injEq] at h; subst h; exact inv.leave (by simp)
     · cases h
-  | abandon p =>
-    simp only [step] at h
-    split at h
-    · simp only [Option.some.injEq] at h; subst h; exact inv.leave (by simp)
-    · cases h
-  | retire p n =>
-    simp only [step] at h
-    split at h
-    · simp only [Option.some.injEq] at h; subst h; exact inv.retire _
-    · cases h
-  | unretire p =>
-    simp only [step] at h
-    split at h
-    · simp only [Option.some.injEq] at h; subst h; exact inv.retire _
-    · cases h
-  | tick p =>
+  | retire p _ | unretire p | tick p =>
     simp only [step] at h
     split at h
     · simp only [Option.some.injEq] at h; subst h; exact inv.retire _

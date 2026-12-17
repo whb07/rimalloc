@@ -322,9 +322,6 @@ impl ThreadHeapLocal<'_> {
 
 impl HeapToken<'_> {
     /// Allocates through the generic page path (or a guarded page).
-    ///
-    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
-    /// the heap's pages.
     fn alloc_generic(
         &mut self,
         layout: LayoutRequest,
@@ -365,9 +362,6 @@ impl HeapToken<'_> {
 
     /// Allocates a checked request: small ones from the direct pages, the rest
     /// (and anything needing a huge alignment) through the generic path.
-    ///
-    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
-    /// the heap's pages.
     pub(super) fn alloc_request(
         mut self,
         layout: LayoutRequest,

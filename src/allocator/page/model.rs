@@ -851,6 +851,9 @@ impl PagePtr {
             self.thread_id_cell()
                 .set_flags(PageFlags::HAS_INTERIOR_POINTERS, has_aligned);
         }
+        if !has_aligned {
+            model_event!(Uninterior, self.as_ptr().addr());
+        }
     }
 
     /// # Safety

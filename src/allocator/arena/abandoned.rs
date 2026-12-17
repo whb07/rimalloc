@@ -61,12 +61,9 @@ impl OwnedAbandonedPage {
                 let local_free = unsafe { page_ptr.local_free() };
                 // SAFETY: the live atomic field remains claimed; detaching preserves
                 // the owner bit while transferring the observed remote chain.
-                #[cfg(rimalloc_model_trace)]
-                let used_before = crate::allocator::model_trace::used(page_ptr);
                 let detached = atomic_tf.detach_head();
-                // Stamped right after the detach: a push stamped later is not in it.
                 #[cfg(rimalloc_model_trace)]
-                let stamp = crate::allocator::model_trace::reserve();
+                let collect = crate::allocator::model_trace::CollectStamp::new(page_ptr);
                 // SAFETY: `self` proves exclusive abandoned collection; both
                 // detached and local lists belong to this live page, whose block
                 // geometry and encoding keys remain stable.
@@ -75,14 +72,7 @@ impl OwnedAbandonedPage {
                     page_ptr.local_free()
                 };
                 #[cfg(rimalloc_model_trace)]
-                stamp.fill(
-                    crate::allocator::model_trace::Op::Collect,
-                    &[
-                        page_ptr.as_ptr().addr(),
-                        used_before - crate::allocator::model_trace::used(page_ptr),
-                        crate::allocator::model_trace::used(page_ptr),
-                    ],
-                );
+                collect.finish();
                 // SAFETY: collection retains exclusive access to this page's
                 // initialized available-list head for the emptiness snapshot.
                 if unsafe { page_ptr.free().is_empty() } && !local_free.is_empty() {

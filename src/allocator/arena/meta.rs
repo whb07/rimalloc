@@ -252,7 +252,7 @@ pub(crate) unsafe fn free(p: *mut u8, size: usize, memid: MemId) {
             );
             blocks_free.set_range(block_idx, block_count);
         } else {
-            model_event!(@release memid, 0);
+            model_event!(@record_release memid, 0);
             free_slices(p, size, memid);
         }
     }

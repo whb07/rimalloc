@@ -9,8 +9,8 @@
 
 use core::ops::ControlFlow;
 use core::ptr;
-// `--cfg loom` test builds run the real bitmap code under loom
-// (`loom_models.rs`, `scripts/check-concurrency-models.sh`).
+// `--cfg loom` test builds run the real bitmap code, including `bfield` and
+// `chunkmap`, under loom (`loom_models.rs`, `scripts/check-concurrency-models.sh`).
 #[cfg(not(all(test, loom)))]
 use core::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(all(test, loom))]

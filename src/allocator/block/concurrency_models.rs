@@ -622,7 +622,8 @@ fn slice_free_release_and_alloc_acquire_publish_reused_page_memory() {
 
 /// Covers the real bitmap `bfield` + `chunkmap` Dekker synchronization
 /// (`BitmapRef::clear_range` / `BitmapRef::try_mark_chunk_empty` racing with
-/// `BitmapRef::set_bit`, which is outside the Lean single-bit model): setting a
+/// `BitmapRef::set_bit`, modelled in `formal/Rimalloc/Model/Bitmap.lean`; the
+/// models in `internal::bitmap::loom_models` run the real code): setting a
 /// bit in `bfield1` while `bfield0` clears to zero and tries to clear the chunk
 /// summary bit must never leave a set bit hidden behind a cleared `chunkmap`
 /// bit.

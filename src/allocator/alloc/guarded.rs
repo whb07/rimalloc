@@ -109,8 +109,6 @@ impl GuardedBlock {
 }
 
 impl HeapToken<'_> {
-    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
-    /// the heap's pages.
     pub(crate) fn alloc_guarded(&mut self, size: usize, zero: bool) -> Option<AllocatedBlock> {
         if !GUARDED_MODE {
             // SAFETY: the caller supplies the supported current-thread heap lifecycle; the

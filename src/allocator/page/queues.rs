@@ -10,7 +10,7 @@ use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_SIZE, SMALL_SIZE_MAX};
 use crate::allocator::init::empty_page;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::ptr::define_ptr_wrapper;
-use crate::allocator::scalar::{BlockSize, DirectBin};
+use crate::allocator::scalar::{Bin, BlockSize, DirectBin};
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
 use crate::internal::alloc_debug_assert;
 
@@ -502,18 +502,20 @@ impl<'h> QueuedPage<'h, NormalQueue> {
         }
     }
 
-    #[inline(always)]
+    /// Move the page to its heap's full queue.
+    ///
     /// # Safety
-    /// `self` must remain linked in its live normal queue and `to` must be the
-    /// owning heap's live full queue. The caller must exclusively own the move,
-    /// adjacent links, queue metadata, and in-full flag transition.
-    pub(crate) unsafe fn into_full(self, to: FullPageQueue) -> FullPage<'h> {
+    /// `self` must remain linked in its live normal queue. The caller must exclusively own the
+    /// move, adjacent links, queue metadata, and in-full flag transition.
+    #[inline(always)]
+    pub(crate) unsafe fn into_full(self) -> FullPage<'h> {
         unsafe {
-            to.ptr().enqueue_from(self.queue, self.page);
+            let to = self.page.theap().page_queue(Bin::FULL);
+            to.enqueue_from(self.queue, self.page);
             self.page.set_in_full(true);
             model_event!(@lpage LToFull, self.page);
-            model_event!(@lqueue self.page.theap(), self.queue);
-            model_event!(@lqueue self.page.theap(), to.ptr());
+            model_event!(@record_queue self.page.theap(), self.queue);
+            model_event!(@record_queue self.page.theap(), to);
             FullPage::new_unchecked(self.page)
         }
     }
@@ -556,19 +558,27 @@ impl<'h> QueuedPage<'h, FullQueue> {
         }
     }
 
-    #[inline(always)]
+    /// Move the page back to the (normal or huge) queue its block size selects.
+    ///
     /// # Safety
-    /// `self` must remain linked in its live full queue and `to` must be the
-    /// owning heap's compatible live normal queue. The caller must exclusively
-    /// own the move, adjacent links, queue metadata, and in-full flag transition.
-    pub(crate) unsafe fn unfull(self, to: NormalPageQueue) -> ActivePage<'h> {
+    /// `self` must remain linked in its live full queue. The caller must exclusively own the
+    /// move, adjacent links, queue metadata, and in-full flag transition.
+    #[inline(always)]
+    pub(crate) unsafe fn unfull(self) -> ActivePage<'h> {
         unsafe {
-            to.ptr().enqueue_from(self.queue, self.page);
-            self.page.set_in_full(false);
-            model_event!(@lpage LUnfull, self.page);
-            model_event!(@lqueue self.page.theap(), self.queue);
-            model_event!(@lqueue self.page.theap(), to.ptr());
-            ActivePage::new_unchecked(self.page)
+            let page = self.page;
+            let bin = if page.is_huge() {
+                Bin::HUGE
+            } else {
+                bin_from_block_size(page.block_size())
+            };
+            let to = page.theap().page_queue(bin);
+            to.enqueue_from(self.queue, page);
+            page.set_in_full(false);
+            model_event!(@lpage LUnfull, page);
+            model_event!(@record_queue page.theap(), self.queue);
+            model_event!(@record_queue page.theap(), to);
+            ActivePage::new_unchecked(page)
         }
     }
 }
@@ -719,7 +729,7 @@ impl PageQueuePtr {
             self.decrement_count();
             page_ptr.set_in_full(false);
             model_event!(@lpage LRemove, page_ptr);
-            model_event!(@lqueue theap_ptr, self);
+            model_event!(@record_queue theap_ptr, self);
         }
     }
 
@@ -854,7 +864,7 @@ impl ThreadHeapLocal<'_> {
             }
             self.ptr().inc_page_count();
             model_event!(@lpage LPush, page, self.ptr().queue_index(queue), at_end);
-            model_event!(@lqueue self.ptr(), queue);
+            model_event!(@record_queue self.ptr(), queue);
         }
     }
 
@@ -976,7 +986,7 @@ impl ThreadHeapPtr {
     /// # Safety
     /// `queue` must point into `self`'s page queue table.
     #[inline]
-    pub(super) unsafe fn queue_index(self, queue: PageQueuePtr) -> usize {
+    pub(crate) unsafe fn queue_index(self, queue: PageQueuePtr) -> usize {
         unsafe { queue.as_ptr().offset_from(self.page_queues_base()) as usize }
     }
 

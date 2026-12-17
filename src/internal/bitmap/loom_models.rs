@@ -86,8 +86,8 @@ impl Map {
 }
 
 /// Run `actors` on spawned threads in every schedule loom explores, then
-/// `check`. Returns the number of schedules.
-fn model(init: fn() -> Arc<Map>, actors: &'static [fn(&Map)], check: fn(&Map)) -> usize {
+/// `check`.
+fn model(init: fn() -> Arc<Map>, actors: &'static [fn(&Map)], check: fn(&Map)) {
     let runs = StdArc::new(StdAtomicUsize::new(0));
     let counter = StdArc::clone(&runs);
     loom::model(move || {
@@ -111,7 +111,6 @@ fn model(init: fn() -> Arc<Map>, actors: &'static [fn(&Map)], check: fn(&Map)) -
         runs > 1,
         "loom explored a single schedule; the model checks nothing"
     );
-    runs
 }
 
 fn empty_check(map: &Map) {
@@ -175,8 +174,6 @@ fn claim_and_free_vs_empty_check() {
     );
 }
 
-static CLAIMS: StdAtomicUsize = StdAtomicUsize::new(0);
-
 /// Two claims race for one bit: exactly one wins.
 #[test]
 fn claims_are_exclusive() {
@@ -185,7 +182,6 @@ fn claims_are_exclusive() {
             map.chunkmap.bfields[1].fetch_add(1, Ordering::SeqCst);
         }
     }
-    CLAIMS.store(0, StdOrdering::Relaxed);
     model(
         || Map::new([1 << 5, 0], true),
         &[claim, claim],

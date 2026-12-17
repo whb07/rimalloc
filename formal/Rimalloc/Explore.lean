@@ -716,6 +716,34 @@ def useDuringDestroy : HStepFn := bypassWhen fun s a =>
 def showTrace {A : Type} [Repr A] (tr : List A) : String :=
   String.intercalate "\n      " (tr.map fun a => reprStr a)
 
+/-- Explore `sys`, which must hold: print `[ok]` with `what` it showed, or
+`[FAIL]` with the counterexample. Returns whether it held. -/
+def expectHolds {S A K : Type} [BEq K] [Hashable K] [Repr A] (sys : Sys S A K)
+    (what : String) : IO Bool := do
+  let r ← explore sys
+  match r.failure with
+  | none =>
+    IO.println s!"  [ok] {r.states} states, {what}"
+    return true
+  | some (msg, tr) =>
+    IO.println s!"  [FAIL] {msg} after {r.states} states\n      {showTrace tr}"
+    return false
+
+/-- Explore `sys`, a deliberately broken system that must fail: print
+`[caught]` (with the trace if `trace`) or `[MISSED]`. Returns whether it was
+caught. -/
+def expectCaught {S A K : Type} [BEq K] [Hashable K] [Repr A] (sys : Sys S A K)
+    (name : String) (trace := false) : IO Bool := do
+  let r ← explore sys
+  match r.failure with
+  | some (msg, tr) =>
+    let tr := if trace then s!"\n      {showTrace tr}" else ""
+    IO.println s!"  [caught] {name}: {msg}{tr}"
+    return true
+  | none =>
+    IO.println s!"  [MISSED] {name}"
+    return false
+
 def main (args : List String) : IO UInt32 := do
   -- A: one page, two blocks. B: two page ids on one slice, so a page's
   -- memory is reused by the next page.

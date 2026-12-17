@@ -167,6 +167,9 @@ def inRange (st n i : Nat) : Bool := st ≤ i && i < st + n
 /-- All of `st .. st+n-1` satisfies `f`. -/
 def allIn (st n : Nat) (f : Nat → Bool) : Bool := (List.range' st n).all f
 
+/-- How many of slices `0 .. N-1` satisfy `f`. -/
+def cnt (N : Nat) (f : Nat → Bool) : Nat := (List.range N).countP f
+
 /-- Decommit slice `i` (`os::decommit_effective` / `os::purge`). An
 effective decommit clears the committed bit and its charge; one that leaves
 the memory committed (`keep`, as POSIX release builds report) changes

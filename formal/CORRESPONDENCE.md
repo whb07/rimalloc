@@ -33,7 +33,7 @@ it consumed. When a site changes, keep its `model_event!` with it.
 | `collectPartly` | holder that took the page by pushing `b`; collects only below `b` | `_mi_page_free_collect_partly` | `src/allocator/page/lifecycle.rs` (`OwnedAbandonedPage::collect_remote_tail`) |
 | `moveLocal` | holder | `_mi_page_free_collect` | `src/allocator/page/lifecycle.rs` |
 | `extend` | holder; `capacity + n ≤ reserved` | `mi_page_extend_free` | `src/allocator/page/extend.rs` (`ThreadHeapLocal::extend_page_free`) |
-| `abandon` | holder; page in its theap | `_mi_page_abandon`, `mi_page_set_theap(page, NULL)` | `src/allocator/page.rs` (`PageForAbandon::abandon`) |
+| `abandon` | holder; page in its theap | `_mi_page_abandon`, `mi_page_set_theap(page, NULL)` | `src/allocator/page.rs` (`LocalClass::abandon`) |
 | `map` | holder; abandoned, not mapped | `_mi_arenas_page_abandon`: set abandoned-mapped, set bitmap bit | `src/allocator/arena/abandoned.rs` (`OwnedAbandonedPage::abandon_to_arena`) |
 | `unmap` | holder; mapped; **waits until the bit is set** | `_mi_arenas_page_unabandon`: `mi_bitmap_clear_once_set` | `src/allocator/arena/abandoned.rs` (`OwnedAbandonedPage::unabandon_from_arena`), `src/internal/bitmap/bfield.rs` |
 | `reclaim` | holder; abandoned (not mapped) or claimed | `_mi_theap_page_reclaim` | `src/allocator/page.rs` (`OwnedAbandonedPage::reclaim_for`) |
@@ -341,7 +341,7 @@ can always take a step and finish with zero live pages remaining.
   | `fresh`, `reclaim` | `push_page_front` (`alloc_fresh_page_for_queue`), `push_page_back` (`OwnedAbandonedPage::reclaim_for`) |
   | `select` | `QueuedPage::move_to_front` and `reset_retire_expire` in `find_free_page` (`page.rs`) |
   | `toFull`, `unfull` | `QueuedPage::into_full`, `QueuedPage::unfull` |
-  | `destroy`, `abandon` | `PageQueuePtr::remove` from `free_from_normal`, `free_from_full`, `PageForAbandon::abandon` (`page.rs`) |
+  | `destroy`, `abandon` | `PageQueuePtr::remove` from `free_from_normal`, `free_from_full`, `LocalClass::abandon` (`page.rs`) |
   | `retire`, `tick`, `unretire` | `set_retire_expire` (`page/model.rs`) from `AllFreePage::retire`, `collect_retired_pages` and the resets |
   | `teardown` | `detach_pages_for_teardown` (`thread_heap.rs`) |
   | `Proof` | `ActivePage`, `FullPage`, `QueuedPage<NormalQueue>`, `QueuedPage<FullQueue>`, `RetiredPage`, `OwnedAbandonedPage` |

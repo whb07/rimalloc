@@ -16,7 +16,7 @@ a set bit has its chunkmap bit set. Three broken protocols must be caught.
 namespace Rimalloc.Explore.Bitmap
 
 open Rimalloc.Model.Bitmap
-open Rimalloc.Explore (Sys explore showTrace)
+open Rimalloc.Explore (Sys expectCaught expectHolds)
 open Rimalloc.Model (upd)
 
 def agents : Nat := 3
@@ -168,22 +168,11 @@ def noRemark : StepFn := fun c s a =>
 
 def main : IO Bool := do
   IO.println s!"bitmap and chunkmap ({agents} agents, {words} words of {bits} bits, histories up to {hcap}):"
-  let mut ok := true
-  let r ← explore (sys step init)
-  match r.failure with
-  | none => IO.println s!"  [ok] {r.states} states, claims exclusive, no set bit hidden"
-  | some (msg, tr) =>
-    ok := false
-    IO.println s!"  [FAIL] {msg} after {r.states} states\n      {showTrace tr}"
+  let mut ok ← expectHolds (sys step init) "claims exclusive, no set bit hidden"
   for (name, f) in [("the empty check does not re-read", noRecheck),
                     ("the chunkmap clear is relaxed", relaxedClear),
                     ("a roll-back does not mark the chunk non-empty", noRemark)] do
-    let r ← explore (sys f init)
-    match r.failure with
-    | some (msg, _) => IO.println s!"  [caught] {name}: {msg}"
-    | none =>
-      ok := false
-      IO.println s!"  [MISSED] {name}"
+    ok := (← expectCaught (sys f init) name) && ok
   return ok
 
 end Rimalloc.Explore.Bitmap

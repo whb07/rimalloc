@@ -102,7 +102,7 @@ inductive Act
   /-- `free_from_normal`, `free_from_full`, an all-free abandon: `remove`,
   then the page is released. -/
   | destroy (p : Nat)
-  /-- `PageForAbandon::abandon` of a page with live blocks: `remove`. -/
+  /-- `LocalClass::abandon` of a page with live blocks: `remove`. -/
   | abandon (p : Nat)
   /-- `AllFreePage::retire` of the only page of a size class: countdown `n`. -/
   | retire (p n : Nat)

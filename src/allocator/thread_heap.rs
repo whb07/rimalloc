@@ -664,11 +664,7 @@ impl<'t> HeapToken<'t> {
 
     /// [`ThreadHeapPtr::collect`] through this token.
     pub(crate) fn collect(&mut self, force: bool) {
-        self.collect_local(if force {
-            CollectMode::Force
-        } else {
-            CollectMode::Normal
-        });
+        self.collect_local(CollectMode::from_force(force));
     }
 }
 
@@ -906,6 +902,13 @@ enum CollectMode {
     Abandon = 2,
 }
 
+impl CollectMode {
+    #[inline(always)]
+    const fn from_force(force: bool) -> Self {
+        if force { Self::Force } else { Self::Normal }
+    }
+}
+
 impl ThreadHeapPtr {
     /// Traverse the selected page queues of one thread heap.
     ///
@@ -1017,21 +1020,15 @@ impl HeapToken<'_> {
                 }
             }
         } else if collect == CollectMode::Abandon {
-            let page_for_abandon = match local_page.classify() {
-                LocalClass::Full(full) => full.into_abandon_candidate(),
-                LocalClass::Active(active) => active.into_abandon_candidate(),
-            };
             // SAFETY: the consumed active/full capability and exact owning queue remain live under the
             // exclusive local epoch. Abandon may retain or terminally release the page; neither this
             // function nor its caller accesses the consumed page afterward.
             unsafe {
-                let _ = page_for_abandon.abandon(queue, false);
+                let _ = local_page.classify().abandon(queue, false);
             }
         }
     }
 
-    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
-    /// the heap's pages.
     fn collect_local(&mut self, collect: CollectMode) {
         let theap_ptr = self.ptr();
 
@@ -1071,8 +1068,8 @@ impl HeapToken<'_> {
 }
 
 impl ThreadHeapLocal<'_> {
-    /// The token carries the rest of what it needs: an exclusive current-thread
-    /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
+    /// Needs only the thread-heap proof plus the allocator-wide invariants:
+    /// registered callbacks do not unwind or reenter, and no teardown races it.
     #[inline(never)]
     pub(crate) fn random_next(self) -> usize {
         unsafe { (*self.ptr().random_ptr()).next_nonzero().get() }
@@ -1124,12 +1121,7 @@ impl ThreadHeapPtr {
     /// call. No concurrent destroy or queue relinking is permitted; protocol remote
     /// frees remain allowed.
     pub(crate) unsafe fn collect(self, force: bool) {
-        let collect = if force {
-            CollectMode::Force
-        } else {
-            CollectMode::Normal
-        };
-        unsafe { self.collect_with_mode(collect) };
+        unsafe { self.collect_with_mode(CollectMode::from_force(force)) };
     }
 
     /// Seed this thread heap's PRNG directly from the platform entropy source
@@ -1275,7 +1267,7 @@ impl ThreadHeapPtr {
     /// Detach active pages still queued on `self` during `heap::destroy`
     /// before `self` is unlinked and freed.
     ///
-    /// Unlike `PageForAbandon::abandon`, this runs safely from any thread
+    /// Unlike `LocalClass::abandon`, this runs safely from any thread
     /// holding the exclusive heap-teardown epoch without touching `theap->tld`,
     /// without asserting current-thread identity, without writing a dying `theap`
     /// pointer back into `page->theap`, and without performing OS decommit syscalls

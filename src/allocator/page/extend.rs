@@ -209,7 +209,7 @@ impl ThreadHeapLocal<'_> {
                 {
                     return Err(crate::AllocError);
                 }
-                model_event!(@extend page_ptr, needed_commit - committed.get());
+                model_event!(@record_extend page_ptr, needed_commit - committed.get());
                 unsafe {
                     page_ptr.set_slice_committed(core::num::NonZeroUsize::new(needed_commit));
                 }

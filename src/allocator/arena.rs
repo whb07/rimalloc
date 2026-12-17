@@ -256,7 +256,7 @@ impl PendingFreshPage {
             // SAFETY: the transaction installed and still owns this exact bit.
             unsafe { ArenaPages::pages_bitmap(arena_pages) }.clear_bit(index);
         }
-        model_event!(@release self.memid, self.partial_commit);
+        model_event!(@record_release self.memid, self.partial_commit);
         if self.partial_commit > 0
             && let Some(arena_memid) = self.memid.as_arena()
         {
@@ -1191,12 +1191,7 @@ impl HeapToken<'_> {
                 return None;
             };
             unsafe { a.arena().commit_range(a.range(), commit_size) }?;
-            model_event!(
-                CExtend,
-                a.arena().as_ptr().addr(),
-                a.range().start_usize(),
-                commit_size.get() / ARENA_SLICE_SIZE
-            );
+            model_event!(@record_commit memid, commit_size.get());
             pending.set_partial_commit(commit_size.get());
         }
         if !memid.initially_zero() && !memid.is_arena() {
@@ -1626,7 +1621,7 @@ impl<'h, S> AllFreePage<'h, S> {
             // SAFETY: the validated membership identifies this live heap table and
             // published start bit; this is its single terminal clear.
             unsafe { ArenaPages::pages_bitmap(arena_pages) }.clear_bit(slice_index);
-            model_event!(@release_page page_ptr);
+            model_event!(@record_release_page page_ptr);
             // SAFETY: the page metadata remains live after unregister and before
             // backing release; preserve the committed-size read after page-bit clear.
             if let Some(committed) = unsafe { page_ptr.slice_committed() } {

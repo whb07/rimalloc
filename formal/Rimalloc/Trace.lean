@@ -31,8 +31,7 @@ small number per thread. The operations, with the model action each becomes:
 | `init` | page arena st n bs bo reserved | `init` on slices `st .. st+n-1` of arena `arena` |
 | `release` | page | `release` |
 | `alloc` | page block used | `alloc` (Rust's `used` after the pop is checked) |
-| `adjust` | page block adj | the pointer offset of the `alloc` just before it |
-| `interior` | page block | `markInterior` |
+| `interior` | page block adj | `markInterior`; `adj` is the pointer offset of the `alloc` just before it |
 | `uninterior` | page | `clearInterior` |
 | `free` | page block used | `freeLocal` |
 | `collect` | page n used | `collect`, which must take `n` blocks |
@@ -119,9 +118,9 @@ def arity : String → Option Nat
   | "lretire" | "lselect" | "ltofull" | "lunfull" | "lremove" => some 4
   | "lteardown" => some 1
   | "init" => some 7
-  | "alloc" | "free" | "adjust" | "push" => some 3
+  | "alloc" | "free" | "interior" | "push" => some 3
   | "collect" | "extend" => some 3
-  | "interior" | "claim" | "partly" => some 2
+  | "claim" | "partly" => some 2
   | "release" | "uninterior" | "movelocal" | "abandon" | "map" | "unmap" | "reclaim"
   | "unown" | "find" | "rearm" => some 1
   | _ => none
@@ -300,11 +299,13 @@ def Tab.state (i : Inst) (n : Tab) : State :=
   let B := i.blocks
   let S := i.slices
   let X := n.xlen
+  -- Computed once here: `idx` runs on every view and message lookup.
+  let xlens := n.xhists.map List.length
   let idx (l : Loc) : Option Nat :=
     match l with
     | .xw p k =>
       match n.xbase.getD p none with
-      | some b => if k < (n.xhists.getD p []).length then some (b + k) else none
+      | some b => if k < xlens.getD p 0 then some (b + k) else none
       | none => none
     | _ => none
   let tabd {α : Type} [Inhabited α] (arr : Array α) (m : Nat) (dflt : α) : Nat → α :=
@@ -451,13 +452,13 @@ def Replay.handTo (r : Replay) (t p m : Nat) : Except String Replay :=
   | some u => if u == t then pure r else r.act (.handoff u t p m)
   | none => throw s!"block {m} of page {p} has no user"
 
-/-- The pointer offset an `adjust` right after `evs[i]` (same thread) gives. -/
+/-- The pointer offset an `interior` right after `evs[i]` (same thread) gives. -/
 def adjustAfter (evs : Array Ev) (i : Nat) : Nat := Id.run do
   let e := evs[i]!
   for j in [i + 1 : evs.size] do
     let f := evs[j]!
     if f.tid == e.tid then
-      if f.op == "adjust" && f.args[0]! == e.args[0]! && f.args[1]! == e.args[1]! then
+      if f.op == "interior" && f.args[0]! == e.args[0]! && f.args[1]! == e.args[1]! then
         return f.args[2]!
       return 0
   return 0
@@ -490,7 +491,6 @@ def Replay.event (r : Replay) (sh : Shape) (evs : Array Ev) (i : Nat) : Except S
     let r ← r.act (.alloc t p 0 1 (adjustAfter evs i))
     Replay.check "used" a[2]! (r.s.page p).used
     return { r with blocks := r.blocks.insert (p, a[1]!) m }
-  | "adjust" => return r
   | "interior" =>
     let p ← r.page a[0]!
     let m ← r.block p a[1]!

@@ -31,9 +31,6 @@ namespace Rimalloc.Model.Commit
 
 open Rimalloc.Model (upd upd_same upd_ne upd_apply)
 
-/-- How many of slices `0 .. N-1` satisfy `f`. -/
-def cnt (N : Nat) (f : Nat → Bool) : Nat := (List.range N).countP f
-
 /-- Changing `f` at one slice below `N` changes the count by what changed there. -/
 theorem cnt_change {N i : Nat} (hi : i < N) {f g : Nat → Bool} (h : ∀ j, j ≠ i → g j = f j) :
     (cnt N g : Int) = cnt N f + (if g i then 1 else 0) - (if f i then 1 else 0) := by
@@ -1182,59 +1179,6 @@ theorem changes_only_own {c : Cfg} {s s' : State} {a : Act} (h : Reachable c s)
       | isTrue e => exact e
       | isFalse e => rw [(hj i e).1, (hj i e).2] at hchg; simp at hchg
   cases a with
-  | claim ag st n cmt =>
-    exfalso; simp only [step] at hs; split at hs
-    · simp only [Option.some.injEq] at hs; subst hs; simp at hchg
-    · cases hs
-  | toPage ag =>
-    exfalso; simp only [step] at hs; split at hs
-    · rename_i st n cmt partly kept _ _ k hpc
-      by_cases hk : k = n
-      · simp only [hk, ↓reduceIte] at hs
-        by_cases ha : allIn st n s.committed = true
-        · simp only [ha, ↓reduceIte, Option.some.injEq] at hs; subst hs; simp at hchg
-        · simp only [ha, Bool.false_eq_true, ↓reduceIte] at hs
-          by_cases hg : (!cmt && !(partly && kept)) = true
-          · simp only [hg, ↓reduceIte, Option.some.injEq] at hs; subst hs; simp at hchg
-          · simp only [hg, Bool.false_eq_true, ↓reduceIte] at hs; cases hs
-      · simp only [hk, ↓reduceIte] at hs; cases hs
-    · cases hs
-  | use ag j =>
-    exfalso; simp only [step] at hs; split at hs
-    · rename_i st n sc hpc
-      by_cases hg : (inRange st n j && sc.all (fun b => decide (j < st + b))) = true
-      · simp only [hg, ↓reduceIte, Option.some.injEq] at hs; subst hs; simp at hchg
-      · simp only [hg] at hs; cases hs
-    · cases hs
-  | release ag =>
-    exfalso; simp only [step] at hs; split at hs
-    · simp only [Option.some.injEq] at hs; subst hs; simp at hchg
-    · cases hs
-  | free ag =>
-    exfalso; simp only [step] at hs; split at hs
-    · split at hs
-      · simp only [Option.some.injEq] at hs; subst hs; simp at hchg
-      · cases hs
-    · cases hs
-  | drain ag st n =>
-    exfalso; simp only [step] at hs; split at hs
-    · simp only [Option.some.injEq] at hs; subst hs; simp at hchg
-    · cases hs
-  | purgeClaim ag ok =>
-    exfalso; simp only [step] at hs; split at hs
-    · cases ok with
-      | false => simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs; subst hs; simp at hchg
-      | true =>
-        simp only [↓reduceIte] at hs; split at hs
-        · simp only [Option.some.injEq] at hs; subst hs; simp at hchg
-        · cases hs
-    · cases hs
-  | purgeFree ag =>
-    exfalso; simp only [step] at hs; split at hs
-    · split at hs
-      · simp only [Option.some.injEq] at hs; subst hs; simp at hchg
-      · cases hs
-    · cases hs
   | setupNext ag rep keep =>
     simp only [step] at hs
     split at hs
@@ -1305,6 +1249,12 @@ theorem changes_only_own {c : Cfg} {s s' : State} {a : Act} (h : Reachable c s)
         subst e; simp only [Act.agent, hpc]; exact ⟨by omega, by omega⟩
       · simp only [hk, ↓reduceIte] at hs; cases hs
     · cases hs
+  | _ =>
+    exfalso; simp only [step] at hs
+    repeat' split at hs
+    all_goals first
+      | (cases hs; done)
+      | (injection hs with hs; subst hs; simp at hchg)
 
 theorem inRange_mem {st n j : Nat} : inRange st n j = true ↔ j ∈ sliceRange st n := by
   rw [inRange_iff, Arena.mem_sliceRange]

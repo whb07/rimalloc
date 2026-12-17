@@ -345,11 +345,6 @@ impl<'h> ActivePage<'h> {
         }
     }
 
-    #[inline(always)]
-    pub(crate) fn into_abandon_candidate(self) -> PageForAbandon<'h> {
-        PageForAbandon::Active(self)
-    }
-
     /// Complete the externally performed detach-and-owner-clear transition.
     ///
     /// # Safety
@@ -375,11 +370,6 @@ impl<'h> FullPage<'h> {
         } else {
             Err(self)
         }
-    }
-
-    #[inline(always)]
-    pub(crate) fn into_abandon_candidate(self) -> PageForAbandon<'h> {
-        PageForAbandon::Full(self)
     }
 
     /// Complete a raw full-queue removal that cleared the page's full flag.
@@ -699,12 +689,6 @@ pub(crate) enum FreeRouteSnapshot<'h> {
     ForeignSlow(ForeignPage),
     Abandoned(AbandonedPage),
     AbandonedMapped(AbandonedMappedPage),
-}
-
-#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
-pub(crate) enum PageForAbandon<'h> {
-    Active(ActivePage<'h>),
-    Full(FullPage<'h>),
 }
 
 #[must_use = "allocator state capabilities must be consumed or explicitly returned"]

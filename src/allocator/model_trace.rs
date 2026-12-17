@@ -12,24 +12,9 @@
 
 /// Record one model step, e.g. `model_event!(Alloc, page_addr, block, used)`.
 /// Arguments are converted with `as usize` and are evaluated only in
-/// `rimalloc_model_trace` builds.
+/// `rimalloc_model_trace` builds. `@lpage Op, page, extra...` records a
+/// page-queue event; `@record_x args...` calls the recorder's `record_x`.
 macro_rules! model_event {
-    (@init $page:expr) => {
-        #[cfg(rimalloc_model_trace)]
-        $crate::allocator::model_trace::record_init($page);
-    };
-    (@extend $page:expr, $bytes:expr) => {
-        #[cfg(rimalloc_model_trace)]
-        $crate::allocator::model_trace::record_extend($page, $bytes);
-    };
-    (@release_page $page:expr) => {
-        #[cfg(rimalloc_model_trace)]
-        $crate::allocator::model_trace::record_release_page($page);
-    };
-    (@release $memid:expr, $committed:expr) => {
-        #[cfg(rimalloc_model_trace)]
-        $crate::allocator::model_trace::record_release($memid, $committed);
-    };
     (@lpage $op:ident, $page:expr $(, $arg:expr)* $(,)?) => {
         #[cfg(rimalloc_model_trace)]
         $crate::allocator::model_trace::record_page_event(
@@ -38,9 +23,9 @@ macro_rules! model_event {
             &[$(($arg) as usize),*],
         );
     };
-    (@lqueue $theap:expr, $queue:expr) => {
+    (@$record:ident $($arg:expr),* $(,)?) => {
         #[cfg(rimalloc_model_trace)]
-        $crate::allocator::model_trace::record_queue($theap, $queue);
+        $crate::allocator::model_trace::$record($($arg),*);
     };
     ($op:ident $(, $arg:expr)* $(,)?) => {
         #[cfg(rimalloc_model_trace)]
@@ -60,144 +45,72 @@ pub(crate) mod recorder {
     use core::fmt;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use crate::allocator::config::{ARENA_SLICE_SIZE, slices_for_size};
+    use crate::allocator::memid::MemId;
     use crate::allocator::page::{PageBlockLayout, PagePtr, PageQueuePtr};
     use crate::allocator::thread_heap::ThreadHeapPtr;
 
-    /// The model operations, named as in the trace format.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(usize)]
-    pub(crate) enum Op {
-        Init = 1,
-        Release,
-        Alloc,
-        Adjust,
-        Interior,
-        Uninterior,
-        Free,
-        Collect,
-        Partly,
-        MoveLocal,
-        Extend,
-        Abandon,
-        Map,
-        Unmap,
-        Reclaim,
-        Unown,
-        Push,
-        Find,
-        Claim,
-        Rearm,
-        CArena,
-        CClaim,
-        CRun,
-        CSetup,
-        CExtend,
-        CRelease,
-        CSched,
-        CFree,
-        CPClaim,
-        CPFree,
-        LPush,
-        LSelect,
-        LToFull,
-        LUnfull,
-        LRemove,
-        LRetire,
-        LTeardown,
-        LObs,
+    /// Declares `Op` and `NAMES` from one table of operations and their
+    /// names in the trace format.
+    macro_rules! ops {
+        ($($op:ident $name:literal,)*) => {
+            /// The model operations.
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub(crate) enum Op {
+                $($op),*
+            }
+
+            /// Each operation's name in the trace format, indexed by `Op as usize`.
+            const NAMES: &[&str] = &[$($name),*];
+        };
     }
 
-    impl Op {
-        const ALL: [Self; 38] = [
-            Self::Init,
-            Self::Release,
-            Self::Alloc,
-            Self::Adjust,
-            Self::Interior,
-            Self::Uninterior,
-            Self::Free,
-            Self::Collect,
-            Self::Partly,
-            Self::MoveLocal,
-            Self::Extend,
-            Self::Abandon,
-            Self::Map,
-            Self::Unmap,
-            Self::Reclaim,
-            Self::Unown,
-            Self::Push,
-            Self::Find,
-            Self::Claim,
-            Self::Rearm,
-            Self::CArena,
-            Self::CClaim,
-            Self::CRun,
-            Self::CSetup,
-            Self::CExtend,
-            Self::CRelease,
-            Self::CSched,
-            Self::CFree,
-            Self::CPClaim,
-            Self::CPFree,
-            Self::LPush,
-            Self::LSelect,
-            Self::LToFull,
-            Self::LUnfull,
-            Self::LRemove,
-            Self::LRetire,
-            Self::LTeardown,
-            Self::LObs,
-        ];
-
-        const fn name(self) -> &'static str {
-            match self {
-                Self::Init => "init",
-                Self::Release => "release",
-                Self::Alloc => "alloc",
-                Self::Adjust => "adjust",
-                Self::Interior => "interior",
-                Self::Uninterior => "uninterior",
-                Self::Free => "free",
-                Self::Collect => "collect",
-                Self::Partly => "partly",
-                Self::MoveLocal => "movelocal",
-                Self::Extend => "extend",
-                Self::Abandon => "abandon",
-                Self::Map => "map",
-                Self::Unmap => "unmap",
-                Self::Reclaim => "reclaim",
-                Self::Unown => "unown",
-                Self::Push => "push",
-                Self::Find => "find",
-                Self::Claim => "claim",
-                Self::Rearm => "rearm",
-                Self::CArena => "carena",
-                Self::CClaim => "cclaim",
-                Self::CRun => "crun",
-                Self::CSetup => "csetup",
-                Self::CExtend => "cextend",
-                Self::CRelease => "crelease",
-                Self::CSched => "csched",
-                Self::CFree => "cfree",
-                Self::CPClaim => "cpclaim",
-                Self::CPFree => "cpfree",
-                Self::LPush => "lpush",
-                Self::LSelect => "lselect",
-                Self::LToFull => "ltofull",
-                Self::LUnfull => "lunfull",
-                Self::LRemove => "lremove",
-                Self::LRetire => "lretire",
-                Self::LTeardown => "lteardown",
-                Self::LObs => "lobs",
-            }
-        }
+    ops! {
+        Init "init",
+        Release "release",
+        Alloc "alloc",
+        Interior "interior",
+        Uninterior "uninterior",
+        Free "free",
+        Collect "collect",
+        Partly "partly",
+        MoveLocal "movelocal",
+        Extend "extend",
+        Abandon "abandon",
+        Map "map",
+        Unmap "unmap",
+        Reclaim "reclaim",
+        Unown "unown",
+        Push "push",
+        Find "find",
+        Claim "claim",
+        Rearm "rearm",
+        CArena "carena",
+        CClaim "cclaim",
+        CRun "crun",
+        CSetup "csetup",
+        CExtend "cextend",
+        CRelease "crelease",
+        CSched "csched",
+        CFree "cfree",
+        CPClaim "cpclaim",
+        CPFree "cpfree",
+        LPush "lpush",
+        LSelect "lselect",
+        LToFull "ltofull",
+        LUnfull "lunfull",
+        LRemove "lremove",
+        LRetire "lretire",
+        LTeardown "lteardown",
+        LObs "lobs",
     }
 
     const CAPACITY: usize = 1 << 17;
     const MAX_ARGS: usize = 8;
-    /// Word 0: the operation (0 while the slot is unwritten); word 1: the
-    /// thread; then the arguments.
+    /// Word 0: `Op as usize + 1` (0 while the slot is unwritten), with the
+    /// argument count above `OP_BITS`; word 1: the thread; then the arguments.
     const WORDS: usize = 2 + MAX_ARGS;
+    const OP_BITS: u32 = 8;
 
     struct Slot([AtomicUsize; WORDS]);
 
@@ -222,18 +135,18 @@ pub(crate) mod recorder {
         reserve().fill(op, args);
     }
 
-    /// A stamp taken now for an event whose arguments are known only later
-    /// (`collect`: the blocks taken, counted after the atomic detach). It
-    /// must be filled before the trace is written.
-    pub(crate) struct Reserved(usize);
+    /// A stamp taken now for an event whose arguments are known only later.
+    /// It must be filled before the trace is written.
+    struct Reserved(usize);
 
-    pub(crate) fn reserve() -> Reserved {
+    fn reserve() -> Reserved {
         Reserved(NEXT.fetch_add(1, Ordering::SeqCst))
     }
 
     impl Reserved {
-        pub(crate) fn fill(self, op: Op, args: &[usize]) {
+        fn fill(self, op: Op, args: &[usize]) {
             debug_assert!(args.len() <= MAX_ARGS);
+            let args = &args[..args.len().min(MAX_ARGS)];
             let Some(slot) = SLOTS.get(self.0) else {
                 OVERFLOW.store(true, Ordering::Relaxed);
                 return;
@@ -245,7 +158,37 @@ pub(crate) mod recorder {
             for (word, &arg) in slot.0[2..].iter().zip(args) {
                 word.store(arg, Ordering::Relaxed);
             }
-            slot.0[0].store(op as usize, Ordering::Release);
+            slot.0[0].store(
+                (op as usize + 1) | (args.len() << OP_BITS),
+                Ordering::Release,
+            );
+        }
+    }
+
+    /// A `collect`, stamped right after the thread-free detach (so a push
+    /// stamped later is not in it) and recorded by `finish` once the detached
+    /// blocks are collected.
+    pub(crate) struct CollectStamp {
+        stamp: Reserved,
+        page: PagePtr,
+        used_before: usize,
+    }
+
+    impl CollectStamp {
+        pub(crate) fn new(page: PagePtr) -> Self {
+            Self {
+                stamp: reserve(),
+                page,
+                used_before: used(page),
+            }
+        }
+
+        pub(crate) fn finish(self) {
+            let used = used(self.page);
+            self.stamp.fill(
+                Op::Collect,
+                &[self.page.as_ptr().addr(), self.used_before - used, used],
+            );
         }
     }
 
@@ -274,14 +217,13 @@ pub(crate) mod recorder {
         usize::from(unsafe { page.capacity().get() })
     }
 
-    /// Record `cextend`: a page that commits on demand committed `bytes` more
-    /// (whole slices: `PAGE_MIN_COMMIT_SIZE` is a slice).
-    pub(crate) fn record_extend(page: PagePtr, bytes: usize) {
-        use crate::allocator::config::ARENA_SLICE_SIZE;
-        // SAFETY: trace builds call this only on the live page being extended.
-        if let Some(arena) = unsafe { page.memid() }.as_arena() {
+    /// Record `op` (`cextend` or `crelease`) for `bytes` of the arena range
+    /// `memid` names, if it is one (whole slices: `PAGE_MIN_COMMIT_SIZE` is a
+    /// slice).
+    fn record_slices(op: Op, memid: MemId, bytes: usize) {
+        if let Some(arena) = memid.as_arena() {
             record(
-                Op::CExtend,
+                op,
                 &[
                     arena.arena().as_ptr().addr(),
                     arena.range().start_usize(),
@@ -291,20 +233,21 @@ pub(crate) mod recorder {
         }
     }
 
+    /// Record `cextend`: arena range `memid` committed `bytes` more on demand.
+    pub(crate) fn record_commit(memid: MemId, bytes: usize) {
+        record_slices(Op::CExtend, memid, bytes);
+    }
+
+    /// Record `cextend` for a page that committed `bytes` more on demand.
+    pub(crate) fn record_extend(page: PagePtr, bytes: usize) {
+        // SAFETY: trace builds call this only on the live page being extended.
+        record_commit(unsafe { page.memid() }, bytes);
+    }
+
     /// Record `crelease` for an arena range given back with `committed`
     /// bytes committed on demand (0 when it was committed at setup).
-    pub(crate) fn record_release(memid: crate::allocator::memid::MemId, committed: usize) {
-        use crate::allocator::config::ARENA_SLICE_SIZE;
-        if let Some(arena) = memid.as_arena() {
-            record(
-                Op::CRelease,
-                &[
-                    arena.arena().as_ptr().addr(),
-                    arena.range().start_usize(),
-                    committed / ARENA_SLICE_SIZE,
-                ],
-            );
-        }
+    pub(crate) fn record_release(memid: MemId, committed: usize) {
+        record_slices(Op::CRelease, memid, committed);
     }
 
     /// Record a page-queue event (`l…`) for `page`: its heap, the page, its
@@ -333,7 +276,7 @@ pub(crate) mod recorder {
         // SAFETY: trace builds call this only on the live owning heap and one
         // of its queues, right after a queue operation.
         let args = unsafe {
-            let index = queue.as_ptr().offset_from(theap.page_queues_base()) as usize;
+            let index = theap.queue_index(queue);
             let direct = match queue.block_size() {
                 Some(size) if size.get() <= SMALL_SIZE_MAX => {
                     let page = theap.direct_page(direct_bin_from_size(size.get()));
@@ -368,12 +311,10 @@ pub(crate) mod recorder {
     /// arena and first slice (for an OS-backed page, its own address and slice
     /// 0), slice count, block size, first-block offset and reserved count.
     pub(crate) fn record_init(page: PagePtr) {
-        use crate::allocator::config::ARENA_SLICE_SIZE;
         // SAFETY: trace builds call this only on the live page being initialized.
         unsafe {
             let Some(area) = page.area() else { return };
-            let slice_start = page.slice_start().addr();
-            let start = area.start_address();
+            let offset = page.slice_offset_of(0);
             let (arena, first, count) = match page.memid().as_arena() {
                 Some(arena) => (
                     arena.arena().as_ptr().addr(),
@@ -381,9 +322,9 @@ pub(crate) mod recorder {
                     arena.range().count_usize(),
                 ),
                 None => (
-                    slice_start,
+                    page.slice_start().addr(),
                     0,
-                    (start - slice_start + area.byte_len()).div_ceil(ARENA_SLICE_SIZE),
+                    slices_for_size(offset + area.byte_len()),
                 ),
             };
             record(
@@ -394,7 +335,7 @@ pub(crate) mod recorder {
                     first,
                     count,
                     page.block_size().get(),
-                    start - slice_start,
+                    offset,
                     page.reserved().get() as usize,
                 ],
             );
@@ -414,18 +355,6 @@ pub(crate) mod recorder {
         Write(fmt::Error),
     }
 
-    /// Forget every recorded event.
-    pub fn reset() {
-        let used = NEXT.load(Ordering::SeqCst).min(CAPACITY);
-        for slot in &SLOTS[..used] {
-            for word in &slot.0 {
-                word.store(0, Ordering::Relaxed);
-            }
-        }
-        OVERFLOW.store(false, Ordering::Relaxed);
-        NEXT.store(0, Ordering::SeqCst);
-    }
-
     /// Write the recorded events in the format `lake exe replay` reads, with
     /// threads numbered in order of their first event. Call only once every
     /// recording thread has finished. Returns the number of events.
@@ -440,8 +369,9 @@ pub(crate) mod recorder {
         out.write_str("rimalloc-trace 1\n")
             .map_err(TraceError::Write)?;
         for (seq, slot) in SLOTS[..count].iter().enumerate() {
-            let op = slot.0[0].load(Ordering::Acquire);
-            let Some(op) = Op::ALL.iter().copied().find(|o| *o as usize == op) else {
+            let header = slot.0[0].load(Ordering::Acquire);
+            let op = header & ((1 << OP_BITS) - 1);
+            let Some(name) = op.checked_sub(1).and_then(|op| NAMES.get(op)) else {
                 return Err(TraceError::Incomplete);
             };
             let thread = slot.0[1].load(Ordering::Relaxed);
@@ -455,37 +385,12 @@ pub(crate) mod recorder {
                 thread_count += 1;
                 thread_count - 1
             };
-            write!(out, "{seq} {tid} {}", op.name()).map_err(TraceError::Write)?;
-            for word in &slot.0[2..2 + arity(op)] {
+            write!(out, "{seq} {tid} {name}").map_err(TraceError::Write)?;
+            for word in &slot.0[2..2 + (header >> OP_BITS)] {
                 write!(out, " {}", word.load(Ordering::Relaxed)).map_err(TraceError::Write)?;
             }
             out.write_char('\n').map_err(TraceError::Write)?;
         }
         Ok(count)
-    }
-
-    const fn arity(op: Op) -> usize {
-        match op {
-            Op::CArena => 8,
-            Op::LPush | Op::LObs => 6,
-            Op::LSelect | Op::LToFull | Op::LUnfull | Op::LRemove | Op::LRetire => 4,
-            Op::LTeardown => 1,
-            Op::CClaim | Op::CSetup | Op::CSched => 4,
-            Op::CRun => 5,
-            Op::CExtend | Op::CRelease | Op::CFree | Op::CPClaim | Op::CPFree => 3,
-            Op::Init => 7,
-            Op::Alloc | Op::Adjust | Op::Free | Op::Collect | Op::Extend | Op::Push => 3,
-            Op::Interior | Op::Partly | Op::Claim => 2,
-            Op::Release
-            | Op::Uninterior
-            | Op::MoveLocal
-            | Op::Abandon
-            | Op::Map
-            | Op::Unmap
-            | Op::Reclaim
-            | Op::Unown
-            | Op::Find
-            | Op::Rearm => 1,
-        }
     }
 }

@@ -34,6 +34,7 @@ namespace Rimalloc.LifecycleTrace
 
 open Rimalloc.Model.Lifecycle
 open Rimalloc.Trace (Ev showEv isLifecycleOp)
+open Rimalloc.Trace.Replay (check)
 
 /-- rimalloc's queues: size classes `1 .. BIN_HUGE - 1`, then huge and full;
 classes of at most `SMALL_SIZE_MAX` (128 words) are in the direct cache. -/
@@ -74,9 +75,6 @@ def Heap.act (h : Heap) (p : Option Nat) (a : Act) : Except String Heap := do
   let pages := match p with | some p => h.pages.insert p | none => h.pages
   let h := { h with s := s', pages, steps := h.steps + 1 }
   return if h.steps % tabulateEvery == 0 then { h with s := h.tabulate } else h
-
-def check (what : String) (rust model : Nat) : Except String Unit :=
-  unless rust == model do throw s!"Rust reports {what} {rust}, the model {model}"
 
 structure Replay where
   heaps : Std.HashMap Nat Heap := {}

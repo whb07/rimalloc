@@ -120,8 +120,6 @@ fn aligned_layout_or_report(
 }
 
 impl HeapToken<'_> {
-    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
-    /// the heap's pages.
     fn alloc_guarded_aligned(
         &mut self,
         layout: LayoutRequest,
@@ -257,15 +255,10 @@ impl ThreadHeapProbe<'_> {
         let block_ptr = BlockPtr::from_non_null(block.ptr.cast());
         unsafe { page_ptr.set_has_interior_pointers(true) };
         model_event!(
-            Adjust,
+            Interior,
             page_ptr.as_ptr().addr(),
             crate::allocator::model_trace::block_index(page_ptr, p.cast()),
             adjust
-        );
-        model_event!(
-            Interior,
-            page_ptr.as_ptr().addr(),
-            crate::allocator::model_trace::block_index(page_ptr, p.cast())
         );
         if GUARDED_MODE && adjust >= size_of::<Block>() {
             unsafe {

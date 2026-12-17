@@ -1,11 +1,6 @@
 //! Chunk-level summary bitmaps (`chunkmap`) and size-class bin classification.
 
-#[cfg(not(all(test, loom)))]
-use core::sync::atomic::Ordering;
-#[cfg(all(test, loom))]
-use loom::sync::atomic::Ordering;
-
-use super::{BCHUNK_BITS, BFIELD_BITS, BinnedBitmapRef, BitmapRef};
+use super::{BCHUNK_BITS, BFIELD_BITS, BinnedBitmapRef, BitmapRef, Ordering};
 use crate::internal::alloc_debug_assert;
 
 /// Size-class bin assigned to chunks in a [`super::BinnedBitmap`].

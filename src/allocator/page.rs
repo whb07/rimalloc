@@ -52,8 +52,8 @@ pub(crate) use queues::{
 pub(crate) use states::{
     AbandonedDisposition, AbandonedPage, Active, ActivePage, AllFreePage, ArenaClaimed,
     AvailablePage, DestroyedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage, LocalClass,
-    LocalPage, OwnedAbandonedPage, PageAbandonOutcome, PageForAbandon, PageFreeListOwner,
-    PageHandle, RemoteFreeTransition, Uninit,
+    LocalPage, OwnedAbandonedPage, PageAbandonOutcome, PageFreeListOwner, PageHandle,
+    RemoteFreeTransition, Uninit,
 };
 #[cfg(test)]
 mod tests;
@@ -96,15 +96,7 @@ impl<'h> FullPage<'h> {
             alloc_debug_assert!(page.is_in_full());
             // C asserts the theap cannot abandon; here a full page may also have been kept while
             // the process had one thread (`PROCESS_MULTI_THREADED`).
-            let theap_ptr = page.theap();
-            let target_bin = if page.is_huge() {
-                Bin::HUGE
-            } else {
-                bin_from_block_size(page.block_size())
-            };
-            let pq = theap_ptr.page_queue(target_bin);
-            let to = NormalPageQueue::new_unchecked(pq);
-            self.into_queued().unfull(to)
+            self.into_queued().unfull()
         }
     }
 }
@@ -118,8 +110,6 @@ pub(crate) static PROCESS_MULTI_THREADED: core::sync::atomic::AtomicBool =
 impl HeapToken<'_> {
     /// Abandon the full pages a theap kept while the process had one thread, as C would have when they
     /// filled, once another thread exists to reclaim them.
-    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
-    /// the heap's pages.
     pub(crate) fn abandon_kept_full_pages(&mut self) {
         // SAFETY: the caller owns the live theap and its queues; each iteration abandons (or frees)
         // the first full-queue page, removing it from the queue.
@@ -132,7 +122,7 @@ impl HeapToken<'_> {
             let full_queue = self.ptr().page_queue(Bin::FULL);
             while let Some(first) = full_queue.first() {
                 let full = FullPage::new_unchecked(first);
-                let _ = full.into_abandon_candidate().abandon(full_queue, true);
+                let _ = LocalClass::Full(full).abandon(full_queue, true);
             }
         }
     }
@@ -174,7 +164,7 @@ impl PagePtr {
             // or terminal-release transition, then do not access the page again in this branch.
             unsafe {
                 let active = ActivePage::new_unchecked(self);
-                let _ = active.into_abandon_candidate().abandon(pq, true);
+                let _ = LocalClass::Active(active).abandon(pq, true);
             }
         } else if !unsafe {
             // SAFETY: only the non-abandon path performs this original second full-state read; the
@@ -182,16 +172,12 @@ impl PagePtr {
             self.is_in_full()
         } {
             // SAFETY: the non-full active page remains linked in its exact compatible normal or
-            // huge source queue. Derive the owner's full queue, consume the linked Active
-            // capability through move/full-flag publication, then collect only through the
-            // returned Full capability.
+            // huge source queue. Consume the linked Active capability through the move to the
+            // owner's full queue, then collect only through the returned Full capability.
             unsafe {
-                let full_queue = theap_ptr.page_queue(Bin::FULL);
                 let active = ActivePage::new_unchecked(self);
                 alloc_debug_assert!(pq == active.page().queue());
-                let full = active
-                    .into_queued()
-                    .into_full(FullPageQueue::new_unchecked(full_queue));
+                let full = active.into_queued().into_full();
                 full.page().collect_free_lists(false);
             }
         }
@@ -222,7 +208,6 @@ impl<'h> AllFreePage<'h, Active> {
             alloc_debug_assert!(page_ptr.all_free());
 
             page_ptr.set_has_interior_pointers(false);
-            model_event!(Uninterior, page_ptr.as_ptr().addr());
             queue.ptr().remove(page_ptr);
 
             self.free_detached()
@@ -258,7 +243,6 @@ impl<'h> AllFreePage<'h, Active> {
                 return;
             }
             page_ptr.set_has_interior_pointers(false);
-            model_event!(Uninterior, page_ptr.as_ptr().addr());
 
             let queue = page_ptr.queue();
             let is_sole = !queue.is_special()
@@ -325,7 +309,6 @@ impl<'h> AllFreePage<'h, Full> {
             alloc_debug_assert!(page_ptr.all_free());
 
             page_ptr.set_has_interior_pointers(false);
-            model_event!(Uninterior, page_ptr.as_ptr().addr());
             queue.ptr().remove(page_ptr);
 
             // SAFETY: the raw full-queue removal above cleared both queue links and the full flag
@@ -392,8 +375,6 @@ pub(crate) unsafe fn retire_page(page: *mut Page) {
 }
 
 impl HeapToken<'_> {
-    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
-    /// the heap's pages.
     // `&mut` is the token's exclusivity: it may free the heap's pages.
     #[allow(clippy::needless_pass_by_ref_mut)]
     pub(crate) fn collect_retired_pages(&mut self, force: bool) {
@@ -471,7 +452,7 @@ impl HeapToken<'_> {
     }
 }
 
-impl<'h> PageForAbandon<'h> {
+impl<'h> LocalClass<'h> {
     /// Detach and abandon a current-thread page, or terminally release it when collection makes every
     /// block free.
     ///
@@ -535,7 +516,7 @@ impl<'h> PageForAbandon<'h> {
         } else {
             // SAFETY: the input capability and live queue still describe the same
             // exclusively owned page. `queue.remove` unlinks it and
-            // clears the in-full flag before converting `PageForAbandon` to Active.
+            // clears the in-full flag before converting the classified page to Active.
             let detached = unsafe {
                 alloc_debug_assert!(queue.contains(page_ptr));
                 queue.remove(page_ptr);
@@ -726,7 +707,7 @@ impl HeapToken<'_> {
 
         // SAFETY: the caller exclusively owns the current-thread page's capacity/free-list mutation;
         // backing and commit callback state remain valid. Failure leaves the same Uninit capability.
-        model_event!(@init page_ptr);
+        model_event!(@record_init page_ptr);
         if unsafe { self.extend_page_free(page_ptr) }.is_err() {
             return Err(page_uninit);
         }
@@ -982,7 +963,7 @@ impl HeapToken<'_> {
             let queued = active.into_queued().move_to_front(self.local());
             queued.page().reset_retire_expire();
             model_event!(@lpage LSelect, queued.page());
-            model_event!(@lqueue self.ptr(), queue.ptr());
+            model_event!(@record_queue self.ptr(), queue.ptr());
             queued
         };
         #[cfg(feature = "bench-diagnostics")]
@@ -1017,9 +998,6 @@ impl HeapToken<'_> {
 
     /// Return an available page from the front of a normal queue or from the complete queue-search
     /// and fresh-page fallback.
-    ///
-    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
-    /// the heap's pages.
     #[inline]
     fn find_free_page_for_size(
         &mut self,
@@ -1081,26 +1059,20 @@ impl HeapToken<'_> {
 
     /// Allocate one singleton huge page into this heap's huge queue and return its
     /// available-list capability.
-    ///
-    /// The token carries the rest of what it needs: an exclusive current-thread
-    /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
-    ///
-    /// # Safety
-    /// The returned proof is not tied to the token: the caller must not use it past
-    /// its own borrow of the token.
     #[inline]
-    unsafe fn alloc_huge_page<'h>(
+    fn alloc_huge_page(
         &mut self,
         layout: LayoutRequest,
         page_alignment: Option<HugeAlignment>,
-    ) -> Option<AvailablePage<'h>> {
+    ) -> Option<AvailablePage<'_>> {
         let theap_ptr = self.ptr();
         // SAFETY: the proof keeps this heap's queue table initialized.
         let Some(queue) = (unsafe { HugePageQueue::new(theap_ptr.page_queue(Bin::HUGE)) }) else {
             alloc_debug_assert!(false);
             return None;
         };
-        // SAFETY: `queue` is this heap's huge queue, which takes any block size.
+        // SAFETY: `queue` is this heap's huge queue, which takes any block size,
+        // and the return type ties the proof to the token.
         let active = unsafe {
             self.alloc_fresh_page_for_queue(
                 queue.ptr(),
@@ -1131,9 +1103,6 @@ impl HeapToken<'_> {
 
     /// Select an available page for a padded allocation request; an oversized
     /// request is reported and fails.
-    ///
-    /// Takes the heap mutably: it can allocate from, retire, free or abandon any of
-    /// the heap's pages.
     #[inline(always)]
     fn find_page_for_size<const EXACT_HUGE: bool>(
         &mut self,

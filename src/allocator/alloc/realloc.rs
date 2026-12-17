@@ -153,16 +153,10 @@ pub(crate) unsafe fn finish_realloc_move(
 
 impl HeapToken<'_> {
     /// # Safety
-    /// `self` must identify a live current-thread heap whose local allocation state
-    /// is exclusively mutable for this call; protocol atomic remote-free publication
-    /// is permitted. If `old` is present, it must identify a live allocator
-    /// allocation whose page-map registration, page and block metadata, and backing
-    /// remain initialized and stable with no concurrent free, realloc, or teardown
-    /// until this call returns or frees it. The Copy witness does not extend those
-    /// lifetimes. Any synchronous allocation, deferred-free, collection, arena,
-    /// guarded-allocation, tracking, or diagnostic callbacks and their opaque
-    /// arguments must remain valid, must not incompatibly reenter local heap state,
-    /// and must not unwind.
+    /// If `old` is present, it must identify a live allocator allocation whose
+    /// page-map registration, page and block metadata, and backing remain
+    /// initialized and stable with no concurrent free, realloc, or teardown until
+    /// this call returns or frees it. The token covers the heap and callbacks.
     ///
     /// On allocation failure, an existing old allocation remains live. On in-place
     /// success it remains the returned allocation. On moved success this call copies

@@ -309,15 +309,6 @@ fn all_free_and_retire_preserve_page_identity() {
 #[test]
 fn abandon_and_reclaim_transitions_preserve_page_identity() {
     with_page(0, |page| unsafe {
-        match ActivePage::new_unchecked(page).into_abandon_candidate() {
-            PageForAbandon::Active(active) => assert_eq!(active.page().as_ptr(), page.as_ptr()),
-            PageForAbandon::Full(_) => panic!("active page became full abandon witness"),
-        }
-        match FullPage::new_unchecked(page).into_abandon_candidate() {
-            PageForAbandon::Full(full) => assert_eq!(full.page().as_ptr(), page.as_ptr()),
-            PageForAbandon::Active(_) => panic!("full page became active abandon witness"),
-        }
-
         let owned = OwnedAbandonedPage::new_unchecked(page);
         ptr::addr_of_mut!((*page.as_ptr()).used).write(0);
         assert_eq!(

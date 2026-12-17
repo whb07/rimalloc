@@ -19,7 +19,7 @@ left its size class's queue (`staleRetire`): reachable, as in mimalloc 3.3.2
 namespace Rimalloc.Explore.Lifecycle
 
 open Rimalloc.Model.Lifecycle
-open Rimalloc.Explore (Sys explore showTrace)
+open Rimalloc.Explore (Sys explore showTrace expectCaught expectHolds)
 open Rimalloc.Model (upd)
 
 def pages : Nat := 3
@@ -134,23 +134,12 @@ def removeKeepsFlag : StepFn := fun c s a =>
 
 def main : IO Bool := do
   IO.println s!"page queues ({cfg.bins} size classes, {pages} pages):"
-  let mut ok := true
-  let r ← explore (sys step violation)
-  match r.failure with
-  | none => IO.println s!"  [ok] {r.states} states, one queue per page, flag and direct cache exact"
-  | some (msg, tr) =>
-    ok := false
-    IO.println s!"  [FAIL] {msg} after {r.states} states\n      {showTrace tr}"
+  let mut ok ← expectHolds (sys step violation) "one queue per page, flag and direct cache exact"
   for (name, f) in [("push_back does not publish a new first page", noBackSync),
                     ("remove does not publish a new first page", noUnlinkSync),
                     ("into_full does not set the in-full flag", noFullFlag),
                     ("remove keeps the in-full flag", removeKeepsFlag)] do
-    let r ← explore (sys f violation)
-    match r.failure with
-    | some (msg, _) => IO.println s!"  [caught] {name}: {msg}"
-    | none =>
-      ok := false
-      IO.println s!"  [MISSED] {name}"
+    ok := (← expectCaught (sys f violation) name) && ok
   let r ← explore (sys step staleRetire)
   match r.failure with
   | some (msg, tr) => IO.println s!"  [finding] {msg}: {showTrace tr}"

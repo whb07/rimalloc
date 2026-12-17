@@ -436,7 +436,7 @@ pub mod __bench {
 #[cfg(rimalloc_model_trace)]
 #[doc(hidden)]
 pub mod __model_trace {
-    pub use crate::allocator::model_trace::recorder::{TraceError, reset, write};
+    pub use crate::allocator::model_trace::recorder::{TraceError, write};
 }
 
 pub use safe::{AllocError, Config, Heap, Rimalloc, Stats};

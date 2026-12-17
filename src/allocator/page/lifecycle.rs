@@ -57,24 +57,14 @@ pub(super) unsafe fn collect_remote_for_page<O: PageFreeListOwner>(
 #[inline]
 unsafe fn collect_page_free_lists<O: PageFreeListOwner>(owner: &O, force: bool) {
     let page_ptr = owner.page();
-    #[cfg(rimalloc_model_trace)]
-    let used_before = crate::allocator::model_trace::used(page_ptr);
     let remote = unsafe { page_ptr.thread_free_cell().detach_head() };
     if !remote.is_empty() {
-        // Stamped right after the detach: a push stamped later is not in it.
         #[cfg(rimalloc_model_trace)]
-        let stamp = crate::allocator::model_trace::reserve();
+        let collect = crate::allocator::model_trace::CollectStamp::new(page_ptr);
         let local = unsafe { page_ptr.local_free() };
         unsafe { owner.collect_remote(remote, local) };
         #[cfg(rimalloc_model_trace)]
-        stamp.fill(
-            crate::allocator::model_trace::Op::Collect,
-            &[
-                page_ptr.as_ptr().addr(),
-                used_before - crate::allocator::model_trace::used(page_ptr),
-                crate::allocator::model_trace::used(page_ptr),
-            ],
-        );
+        collect.finish();
     }
 
     let local = unsafe { page_ptr.local_free() };

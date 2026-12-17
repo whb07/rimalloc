@@ -24,8 +24,8 @@ if ! command -v lake >/dev/null 2>&1; then
 fi
 
 cd formal
-run lake build
-run lake build explore replay tables
+run lake build Rimalloc explore replay tables
+bin=.lake/build/bin
 
 # A proof that relies on `sorry`, `admit` or a new `axiom` proves nothing.
 if grep -rnwE 'sorry|admit|axiom' --include='*.lean' Rimalloc Rimalloc.lean; then
@@ -36,45 +36,36 @@ fi
 # src/allocator/spec_tables.txt holds what the proved arithmetic computes, for
 # src/allocator/spec_tables_tests.rs to compare with the Rust functions.
 tables="$(mktemp)"
-run lake exe tables "$tables"
+run "$bin/tables" "$tables"
 if ! cmp -s "$tables" ../src/allocator/spec_tables.txt; then
   { diff ../src/allocator/spec_tables.txt "$tables" || true; } | head -20 >&2
   rm -f "$tables"
-  printf 'error: src/allocator/spec_tables.txt is stale; run: (cd formal && lake exe tables ../src/allocator/spec_tables.txt)
-' >&2
+  printf 'error: src/allocator/spec_tables.txt is stale; run: (cd formal && lake exe tables ../src/allocator/spec_tables.txt)\n' >&2
   exit 1
 fi
 rm -f "$tables"
 
 if ((explore)); then
-  core_log="$(mktemp)"
-  heap_log="$(mktemp)"
-  commit_log="$(mktemp)"
-  bitmap_log="$(mktemp)"
-  lifecycle_log="$(mktemp)"
-  trap 'rm -f "$core_log" "$heap_log" "$commit_log" "$bitmap_log" "$lifecycle_log"' EXIT
-  printf '+ lake exe explore --core-only & --heap-only & --commit-only & --bitmap-only & --lifecycle-only\n'
-  lake exe explore --core-only >"$core_log" 2>&1 &
-  core_pid=$!
-  lake exe explore --heap-only >"$heap_log" 2>&1 &
-  heap_pid=$!
-  lake exe explore --commit-only >"$commit_log" 2>&1 &
-  commit_pid=$!
-  lake exe explore --bitmap-only >"$bitmap_log" 2>&1 &
-  bitmap_pid=$!
-  lake exe explore --lifecycle-only >"$lifecycle_log" 2>&1 &
-  lifecycle_pid=$!
+  parts=(core heap commit bitmap lifecycle)
+  logs=()
+  pids=()
+  trap 'rm -f ${logs[@]+"${logs[@]}"}' EXIT
+  printf '+ %s/explore --PART-only, in parallel for PART in: %s\n' "$bin" "${parts[*]}"
+  for part in "${parts[@]}"; do
+    log="$(mktemp)"
+    logs+=("$log")
+    "$bin/explore" "--$part-only" >"$log" 2>&1 &
+    pids+=($!)
+  done
   status=0
-  wait "$core_pid" || status=1
-  wait "$heap_pid" || status=1
-  wait "$commit_pid" || status=1
-  wait "$bitmap_pid" || status=1
-  wait "$lifecycle_pid" || status=1
+  for pid in "${pids[@]}"; do
+    wait "$pid" || status=1
+  done
   # One line per check; the traces under each are left in the full logs.
-  grep -hE '^\s*\[' "$core_log" "$heap_log" "$commit_log" "$bitmap_log" "$lifecycle_log"
+  grep -hE '^\s*\[' "${logs[@]}"
   if ((status)); then
     printf 'error: the explorer failed; full logs:\n' >&2
-    cat "$core_log" "$heap_log" "$commit_log" "$bitmap_log" "$lifecycle_log" >&2
+    cat "${logs[@]}" >&2
     exit 1
   fi
 fi

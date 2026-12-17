@@ -56,9 +56,11 @@ def bad : List (String × List String) := [
 
 def run (lines : Array String) (checkNormalize : Bool) : Except String Nat := do
   let evs ← parse lines
-  let n ← replay evs checkNormalize
+  -- The commit and queue models replay in milliseconds, the page protocol
+  -- model in seconds: a trace one of the first two rejects fails fast.
   let m ← (Rimalloc.CommitTrace.replay evs).mapError (s!"commit model: " ++ ·)
   let k ← (Rimalloc.LifecycleTrace.replay evs).mapError (s!"queue model: " ++ ·)
+  let n ← replay evs checkNormalize
   return n + m + k
 
 /-- Commit-model traces: one the model must accept, and broken ones. -/
@@ -123,21 +125,14 @@ def badQueues : List (String × List String) := [
 
 def selfTest : IO UInt32 := do
   let mut failed := false
-  match run good.toArray true with
-  | .ok n => IO.println s!"  [ok] the good trace replays ({n} model actions)"
-  | .error msg =>
-    failed := true
-    IO.println s!"  [FAIL] the good trace is rejected:\n{msg}"
-  match run goodCommit.toArray false with
-  | .ok n => IO.println s!"  [ok] the good commit trace replays ({n} model steps)"
-  | .error msg =>
-    failed := true
-    IO.println s!"  [FAIL] the good commit trace is rejected:\n{msg}"
-  match run goodQueues.toArray false with
-  | .ok n => IO.println s!"  [ok] the good page-queue trace replays ({n} model steps)"
-  | .error msg =>
-    failed := true
-    IO.println s!"  [FAIL] the good page-queue trace is rejected:\n{msg}"
+  for (what, lines, checkNormalize) in
+      [("trace", good, true), ("commit trace", goodCommit, false),
+       ("page-queue trace", goodQueues, false)] do
+    match run lines.toArray checkNormalize with
+    | .ok n => IO.println s!"  [ok] the good {what} replays ({n} model steps)"
+    | .error msg =>
+      failed := true
+      IO.println s!"  [FAIL] the good {what} is rejected:\n{msg}"
   for (why, lines) in bad ++ badCommit ++ badQueues do
     match run lines.toArray true with
     | .ok _ =>

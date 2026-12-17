@@ -4,10 +4,11 @@ import Rimalloc.BitmapExplore
 import Rimalloc.LifecycleExplore
 
 /-! The `lake exe explore` entry point, kept apart so other tools can import
-`Rimalloc.Explore`. `--commit-only` explores only the commit model
-(`Rimalloc.CommitExplore`); otherwise the page protocol and heap parts run as
-`Rimalloc.Explore.main` describes, followed by the commit model unless
-`--core-only` or `--heap-only` is given. -/
+`Rimalloc.Explore`. `--commit-only`, `--bitmap-only` and `--lifecycle-only`
+explore only the commit, bitmap or page-queue model (`Rimalloc.CommitExplore`,
+`BitmapExplore`, `LifecycleExplore`). Otherwise the page protocol and heap
+parts run as `Rimalloc.Explore.main` describes, followed by those three models
+unless `--core-only` or `--heap-only` is given. -/
 
 def main (args : List String) : IO UInt32 := do
   if args.contains "--commit-only" then

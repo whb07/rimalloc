@@ -1,5 +1,5 @@
 import Rimalloc.Trace
-import Rimalloc.Model.Commit
+import Rimalloc.CommitExplore
 
 /-!
 # Replaying rimalloc's commit and purge steps through the commit model
@@ -32,7 +32,6 @@ namespace Rimalloc.CommitTrace
 
 open Rimalloc.Model.Commit
 open Rimalloc.Trace (Ev showEv)
-open Rimalloc.Model (upd)
 
 /-- One OS operation on a run, waiting for the step that uses it. -/
 structure Run where
@@ -52,26 +51,13 @@ structure Arena where
 structure Replay where
   arenas : Std.HashMap Nat Arena := {}
   nextAgent : Nat := 0
-  steps : Nat := 0
 
 /-- How many steps may wrap the state's functions before it is tabulated. -/
 def tabulateEvery : Nat := 64
 
 /-- The state as array lookups over the arena's slices and the agents met so far. -/
 def tabulate (c : Cfg) (agents : Nat) (s : State) : State :=
-  let n := c.slices
-  let owner := Array.ofFn (n := n) fun i => s.owner i.1
-  let committed := Array.ofFn (n := n) fun i => s.committed i.1
-  let dirty := Array.ofFn (n := n) fun i => s.dirty i.1
-  let purgeReq := Array.ofFn (n := n) fun i => s.purgeReq i.1
-  let acc := Array.ofFn (n := n) fun i => s.acc i.1
-  let zero := Array.ofFn (n := n) fun i => s.zero i.1
-  let pc := Array.ofFn (n := agents) fun a => s.pc a.1
-  let init := State.init c
-  let tab {α : Type} (arr : Array α) (d : Nat → α) : Nat → α := fun i => arr.getD i (d i)
-  { owner := tab owner init.owner, committed := tab committed init.committed,
-    dirty := tab dirty init.dirty, purgeReq := tab purgeReq init.purgeReq, acc := tab acc init.acc,
-    zero := tab zero init.zero, pc := tab pc init.pc, stat := s.stat }
+  Rimalloc.Explore.Commit.unsnap c (Rimalloc.Explore.Commit.snap c s agents)
 
 def Arena.act (ar : Arena) (agents : Nat) (a : Act) : Except String Arena := do
   match step ar.cfg ar.s a with
@@ -80,6 +66,10 @@ def Arena.act (ar : Arena) (agents : Nat) (a : Act) : Except String Arena := do
     let steps := ar.steps + 1
     let s := if steps % tabulateEvery == 0 then tabulate ar.cfg agents s else s
     return { ar with s, steps }
+
+/-- Store arena `addr` once agent `g` has used up its recorded runs. -/
+def Replay.done (r : Replay) (addr : Nat) (ar : Arena) (g : Nat) : Replay :=
+  { r with arenas := r.arenas.insert addr { ar with runs := ar.runs.erase g } }
 
 def Replay.arena (r : Replay) (addr : Nat) : Except String Arena :=
   match r.arenas.get? addr with
@@ -114,8 +104,7 @@ def Replay.event (r : Replay) (e : Ev) : Except String Replay := do
     if a[1]! < ar.info then throw "cclaim: a claim of info slices"
     let g := r.nextAgent
     let ar ← ar.act (agents + 1) (.claim g (a[1]! - ar.info) a[2]! (a[3]! == 1))
-    return { r with arenas := r.arenas.insert a[0]! ({ ar with runs := ar.runs.insert g #[] } : Arena),
-                    nextAgent := g + 1 }
+    return { r.done a[0]! ar g with nextAgent := g + 1 }
   | "crun" =>
     let ar ← r.arena a[0]!
     let (_, g) ← ar.holder a[1]!
@@ -155,7 +144,7 @@ def Replay.event (r : Replay) (e : Ev) : Except String Replay := do
     if a[3]! == 1 && !(iz || fresh) then
       throw "Rust reports the range zeroed, which the model does not prove"
     ar ← ar.act agents (.toPage g)
-    return { r with arenas := r.arenas.insert a[0]! ({ ar with runs := ar.runs.insert g #[] } : Arena) }
+    return r.done a[0]! ar g
   | "cextend" =>
     let mut ar ← r.arena a[0]!
     let (_, g) ← ar.holder a[1]!
@@ -171,7 +160,7 @@ def Replay.event (r : Replay) (e : Ev) : Except String Replay := do
     ar ← ar.act agents (.release g)
     for _ in [:n] do
       ar ← ar.act agents (.reconcileNext g)
-    return { r with arenas := r.arenas.insert a[0]! ({ ar with runs := ar.runs.insert g #[] } : Arena) }
+    return r.done a[0]! ar g
   | "csched" =>
     let mut ar ← r.arena a[0]!
     let (_, g) ← ar.holder a[1]!
@@ -185,20 +174,19 @@ def Replay.event (r : Replay) (e : Ev) : Except String Replay := do
         throw s!"slice {st + k + ar.info}: Rust's purge {if run.isSome then "touches an uncommitted slice" else "skips a committed slice"}"
       let keep := !(run.getD true)
       ar ← ar.act agents (.scheduleNext g how keep)
-    return { r with arenas := r.arenas.insert a[0]! ({ ar with runs := ar.runs.insert g #[] } : Arena) }
+    return r.done a[0]! ar g
   | "cfree" =>
     let ar ← r.arena a[0]!
     let (_, g) ← ar.holder a[1]!
     let ar ← ar.act agents (.free g)
-    return { r with arenas := r.arenas.insert a[0]! ({ ar with runs := ar.runs.erase g } : Arena) }
+    return r.done a[0]! ar g
   | "cpclaim" =>
     let ar ← r.arena a[0]!
     if a[1]! < ar.info then throw "cpclaim: a claim of info slices"
     let g := r.nextAgent
     let ar ← ar.act (agents + 1) (.drain g (a[1]! - ar.info) a[2]!)
     let ar ← ar.act (agents + 1) (.purgeClaim g true)
-    return { r with arenas := r.arenas.insert a[0]! ({ ar with runs := ar.runs.insert g #[] } : Arena),
-                    nextAgent := g + 1 }
+    return { r.done a[0]! ar g with nextAgent := g + 1 }
   | "cpfree" =>
     let mut ar ← r.arena a[0]!
     let (_, g) ← ar.holder a[1]!
@@ -210,7 +198,7 @@ def Replay.event (r : Replay) (e : Ev) : Except String Replay := do
       let keep := !(run.getD true)
       ar ← ar.act agents (.purgeNext g keep)
     ar ← ar.act agents (.purgeFree g)
-    return { r with arenas := r.arenas.insert a[0]! ({ ar with runs := ar.runs.erase g } : Arena) }
+    return r.done a[0]! ar g
   | op => throw s!"unknown commit operation `{op}`"
 
 /-- Replay the commit events of a trace. On success, the number of model steps. -/

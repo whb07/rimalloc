@@ -51,10 +51,16 @@ impl ArenaRef {
         // `PurgeExpire::Deferred` so steady-state frees do not synchronously thrash
         // `os_decommit`/`os_commit`; explicit `collect(true)` (`force = true`)
         // purges every queued slice immediately.
-        let expire = PurgeExpire::schedule(crate::pal::clock_now_ms(), delay_ms);
-        if self.purge_expire_cell().try_schedule(expire) {
-            let subproc = self.subproc();
-            let _ = subproc.purge_expire_cell().try_schedule(expire);
+        // A purge that is already scheduled takes these slices too, so skip the
+        // clock read and the compare-and-swap: as if the swap had run, and
+        // failed, at this load.
+        let arena_expire = self.purge_expire_cell();
+        if arena_expire.load(Ordering::Acquire) == PurgeExpire::Unscheduled {
+            let expire = PurgeExpire::schedule(crate::pal::clock_now_ms(), delay_ms);
+            if arena_expire.try_schedule(expire) {
+                let subproc = self.subproc();
+                let _ = subproc.purge_expire_cell().try_schedule(expire);
+            }
         }
         let _ = self.slices_purge().set_range(slice_index, slice_count);
         model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 2);

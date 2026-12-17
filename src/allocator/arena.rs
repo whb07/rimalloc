@@ -387,13 +387,19 @@ impl ArenaRef {
         let arena_memid = self.memid();
         let initially_zero = arena_memid.initially_zero();
         let already_committed = slices_committed.popcount_range(slice_index, slice_count);
+        // Dirty bits are kept only in an arena that started zeroed, and are
+        // only ever set; nothing else sets them in a claimed range.
+        let already_dirty = if initially_zero {
+            slices_dirty.popcount_range(slice_index, slice_count)
+        } else {
+            0
+        };
         let mut first_use_of_committed = 0usize;
         if already_committed > 0 && os::has_overcommit() && !arena_memid.is_pinned() {
             if !initially_zero {
                 first_use_of_committed = already_committed;
             } else if already_committed == slice_count {
-                first_use_of_committed =
-                    slice_count - slices_dirty.popcount_range(slice_index, slice_count);
+                first_use_of_committed = slice_count - already_dirty;
             } else {
                 let _ = slices_committed.for_each_run(
                     slice_index,
@@ -410,8 +416,10 @@ impl ArenaRef {
         let mark_dirty = |claim: &mut ClaimedArenaSlices| {
             if initially_zero {
                 // A slice is still zero exactly when it was never dirty, i.e. when
-                // marking it dirty now finds its bit clear.
-                let never_dirty = slices_dirty.set_range(slice_index, slice_count);
+                // marking it dirty now finds its bit clear. A range that is all
+                // dirty already stays so; setting its bits would change nothing.
+                let never_dirty =
+                    already_dirty < slice_count && slices_dirty.set_range(slice_index, slice_count);
                 claim.memid_mut().set_initially_zero(never_dirty);
             }
         };

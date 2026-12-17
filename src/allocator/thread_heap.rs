@@ -1251,11 +1251,11 @@ impl ThreadHeapPtr {
     /// pointer back into `page->theap`, and without performing OS decommit syscalls
     /// while holding the heap and TLD thread-heap list locks. Each detached page
     /// keeps its `thread_free` owner bit claimed (`is_owned == 1`) until the
-    /// immediately following `OwnedHeap::destroy_pages` pass destroys it.
+    /// immediately following `DrainedHeap::destroy_pages` pass destroys it.
     ///
     /// # Safety
     /// Both the heap and TLD thread-heap list locks must be held during an
-    /// exclusive heap-teardown epoch on `heap`, and `OwnedHeap::destroy_pages` must
+    /// exclusive heap-teardown epoch on `heap`, and `DrainedHeap::destroy_pages` must
     /// process `heap`'s arena and `os_abandoned_pages` lists immediately afterward.
     unsafe fn detach_pages_for_teardown(self, heap_ptr: HeapPtr) {
         let theap = self.as_ptr();

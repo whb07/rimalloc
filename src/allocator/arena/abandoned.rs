@@ -8,7 +8,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
 use super::model::PageArenaMembership;
-use crate::allocator::arena::{ArenaPages, ArenaRef};
+use crate::allocator::arena::{ArenaPagesRef, ArenaRef};
 use crate::allocator::block::AtomicThreadFree;
 #[cfg(debug_assertions)]
 use crate::allocator::config::PAGE_ALIGN;
@@ -24,6 +24,7 @@ use crate::allocator::page::{
 use crate::allocator::page_map;
 #[cfg(debug_assertions)]
 use crate::allocator::ptr::ptr_is_aligned;
+use crate::allocator::scalar::Bin;
 use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::ClaimDecision;
@@ -89,47 +90,49 @@ impl OwnedAbandonedPage<Published> {
     }
 }
 
-impl ArenaRef {
-    /// # Safety
-    /// `slice_index` must be within this arena and start a live abandoned page
-    /// with a valid atomic thread-free field.
-    /// Concurrent page destruction or metadata relocation is excluded; competing
-    /// claims may occur only through the atomic ownership protocol.
-    pub(super) unsafe fn try_claim_abandoned_at(self, slice_index: usize) -> ClaimDecision {
-        alloc_debug_assert!(slice_index < self.slice_count().get() as usize);
-        let page_ptr = self.page_at_slice(slice_index);
-        // SAFETY: the caller guarantees this projected live page is initialized and
-        // abandoned, with atomic ownership available for a competing claim.
-        let abandoned = unsafe { AbandonedPage::new_unchecked(page_ptr) };
-        // The bitmap search has just cleared this page's bit.
-        model_event!(Find, page_ptr.as_ptr().addr());
-        if abandoned.try_claim_ownership().is_err() {
-            model_event!(Claim, page_ptr.as_ptr().addr(), 0);
-            // The search sets the bit again right after this returns.
-            model_event!(Rearm, page_ptr.as_ptr().addr());
-            ClaimDecision::DeclineAndRestore
-        } else {
-            model_event!(Claim, page_ptr.as_ptr().addr(), 1);
-            ClaimDecision::Claimed
-        }
+impl ArenaPagesRef<'_> {
+    /// Find an abandoned page of size bin `bin` in this table and claim it:
+    /// clear its abandoned bit and win its thread-free owner bit. Returns the
+    /// page's slice index. A page whose owner bit is already taken (a remote
+    /// free claimed it first) is left to that claim and its bit restored.
+    pub(super) fn find_and_claim_abandoned(self, bin: Bin, tseq: usize) -> Option<usize> {
+        let arena = self.arena();
+        self.abandoned(bin).try_find_and_claim(tseq, |slice_index| {
+            let page_ptr = arena.page_at_slice(slice_index);
+            // SAFETY: a set bit in a heap's abandoned bitmap marks the slot of
+            // an abandoned page of that heap in this arena; the bit is set only
+            // after the page is abandoned, and cleared before it is reused.
+            let abandoned = unsafe { AbandonedPage::new_unchecked(page_ptr) };
+            // The bitmap search has just cleared this page's bit.
+            model_event!(Find, page_ptr.as_ptr().addr());
+            if abandoned.try_claim_ownership().is_err() {
+                model_event!(Claim, page_ptr.as_ptr().addr(), 0);
+                // The search sets the bit again right after this returns.
+                model_event!(Rearm, page_ptr.as_ptr().addr());
+                ClaimDecision::DeclineAndRestore
+            } else {
+                model_event!(Claim, page_ptr.as_ptr().addr(), 1);
+                ClaimDecision::Claimed
+            }
+        })
     }
 }
 
-impl HeapRef<'_> {
+impl<'a> HeapRef<'a> {
     /// This heap's page table for `arena`, created on first use. The table is
     /// published once, under the heap's lock, and lives as long as the heap.
-    pub(super) fn ensure_arena_pages(self, arena: ArenaRef) -> Option<NonNull<ArenaPages>> {
-        if let Some(arena_pages) = self.arena_pages(arena) {
-            return Some(arena_pages);
+    pub(super) fn ensure_arena_pages(self, arena: ArenaRef) -> Option<ArenaPagesRef<'a>> {
+        if let Some(table) = self.arena_pages(arena) {
+            return Some(table);
         }
 
         // Holding the lock serializes table allocation and publication.
         let _lock = self.arena_pages_lock().lock();
-        if let Some(arena_pages) = self.arena_pages(arena) {
-            return Some(arena_pages);
+        if let Some(table) = self.arena_pages(arena) {
+            return Some(table);
         }
 
-        let arena_pages = if self.is_main() {
+        let table = if self.is_main() {
             Some(arena.pages_main_ptr())
         } else {
             // SAFETY: lock ownership grants exclusive allocation/publication.
@@ -137,13 +140,13 @@ impl HeapRef<'_> {
         };
         // The release store publishes null or the fully initialized table.
         self.arena_pages_slot(arena.index()).store(
-            arena_pages.map_or(ptr::null_mut(), NonNull::as_ptr),
+            table.map_or(ptr::null_mut(), NonNull::as_ptr),
             Ordering::Release,
         );
         if self.is_main() {
-            alloc_debug_assert!(arena_pages.is_some());
+            alloc_debug_assert!(table.is_some());
         }
-        arena_pages
+        table.map(|table| self.published_arena_pages(arena, table))
     }
 }
 
@@ -177,10 +180,7 @@ impl OwnedAbandonedPage<Unpublished> {
         let is_full = if is_arena { page_ptr.is_full() } else { false };
         if is_arena && !is_full {
             let bin = bin_from_block_size(page_ptr.block_size());
-            // SAFETY: the owned page, stable MemId/heap, and claimed state keep its
-            // arena range/table membership live for the publication snapshot.
-            let Some(membership) = (unsafe { PageArenaMembership::from_page(page_ptr.ptr()) })
-            else {
+            let Some(membership) = PageArenaMembership::of(page_ptr) else {
                 alloc_debug_assert!(false);
                 // Release the claim rather than leak it in a non-asserting build.
                 // SAFETY: nothing was published for it, but it is an arena
@@ -209,10 +209,8 @@ impl OwnedAbandonedPage<Unpublished> {
             atomic_tid.store_owner(PageOwnerId::AbandonedMapped);
             // Recorded before the bit is set, so no `find` can be stamped first.
             model_event!(Map, page_ptr.ptr().as_ptr().addr());
-            // SAFETY: validated membership supplies the live per-bin bitmap and
-            // in-range start bit; this transition owns its clear-to-set publication.
-            let was_clear =
-                unsafe { ArenaPages::abandoned_bitmap(arena_pages, bin) }.set_bit(slice_index);
+            // The claim holds the page, so this transition alone sets its bit.
+            let was_clear = arena_pages.abandoned(bin).set_bit(slice_index);
             let _ = was_clear;
             alloc_debug_assert!(was_clear);
             heap_ptr
@@ -281,10 +279,7 @@ impl OwnedAbandonedPage<Published> {
         if page_ptr.is_abandoned_mapped() {
             alloc_debug_assert!(is_arena);
             let bin = bin_from_block_size(page_ptr.block_size());
-            // SAFETY: claimed page ownership and stable MemId/heap keep its arena
-            // range, start bit, and owning table live for removal.
-            let Some(membership) = (unsafe { PageArenaMembership::from_page(page_ptr.ptr()) })
-            else {
+            let Some(membership) = PageArenaMembership::of(page_ptr) else {
                 alloc_debug_assert!(false);
                 // SAFETY: nothing could be found to take the page out of.
                 return unsafe { self.assume_unpublished() };
@@ -302,9 +297,8 @@ impl OwnedAbandonedPage<Published> {
                         || arena.slices_committed().all_set(slice_index, slice_count)
                 );
             }
-            // SAFETY: validated membership selects the live per-bin abandoned
-            // bitmap and in-range start bit, which this owned transition clears once.
-            unsafe { ArenaPages::abandoned_bitmap(arena_pages, bin) }.clear_once_set(slice_index);
+            // The claim holds the page, so this transition alone clears its bit.
+            arena_pages.abandoned(bin).clear_once_set(slice_index);
             // SAFETY: the claimed live page's aligned atomic owner field remains
             // stable; clearing mapped state preserves its abandoned ownership.
             unsafe { page_ptr.clear_abandoned_mapped() };

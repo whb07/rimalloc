@@ -1,13 +1,14 @@
 //! Arena header layout (`Arena`, `ArenaPages`), published-arena reference (`ArenaRef`), slice ranges, and geometry.
 
+use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering;
 
 use super::{ARENA_SLICE_SIZE, size_of_slices};
 use crate::allocator::config::{ARENA_BIN_COUNT, MAX_ARENAS};
-use crate::allocator::heap::{HeapMeta, Subproc};
+use crate::allocator::heap::{HeapMeta, HeapRef, Subproc};
 use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes};
-use crate::allocator::page::{Page, PagePtr};
+use crate::allocator::page::{HeldPage, Page, PagePtr, PageRef};
 use crate::allocator::ptr::{OsMemPtr, SliceStart};
 use crate::allocator::scalar::{ArenaIndex, AtomicPurgeExpire, Bin, NumaNode, SliceCount};
 use crate::internal::alloc_debug_assert;
@@ -18,27 +19,74 @@ pub struct ArenaPages {
     pub(in crate::allocator::arena) pages_abandoned: [Option<NonNull<Bitmap>>; ARENA_BIN_COUNT],
 }
 
-impl ArenaPages {
-    /// # Safety
-    /// `this` must refer to live initialized `ArenaPages` metadata whose `pages`
-    /// bitmap remains live for `'a`.
+/// One heap's page table for one arena: which of the arena's slices start a
+/// page of the heap, and, for each size bin, which of those pages are
+/// abandoned (and mapped for reclaim). A table is published once, with both
+/// of its bitmaps set up, and lives as long as its heap; the main heap's lives
+/// in the arena itself.
+#[derive(Clone, Copy)]
+pub(crate) struct ArenaPagesRef<'a> {
+    table: NonNull<ArenaPages>,
+    arena: ArenaRef,
+    _heap: PhantomData<&'a HeapMeta>,
+}
+
+impl<'a> ArenaPagesRef<'a> {
+    /// The arena this table describes.
     #[inline(always)]
-    pub(crate) unsafe fn pages_bitmap<'a>(this: NonNull<Self>) -> BitmapRef<'a> {
-        let bitmap = unsafe { ptr::read(ptr::addr_of!((*this.as_ptr()).pages)) };
-        unsafe { Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
+    pub(crate) fn arena(self) -> ArenaRef {
+        self.arena
     }
 
-    /// # Safety
-    /// `this` must refer to live initialized `ArenaPages` metadata whose
-    /// per-bin abandoned bitmap remains live for `'a`.
+    /// Which of the arena's slices start a page of the heap.
     #[inline(always)]
-    pub(crate) unsafe fn abandoned_bitmap<'a>(this: NonNull<Self>, bin: Bin) -> BitmapRef<'a> {
-        let bitmap = unsafe {
-            ptr::read(ptr::addr_of!(
-                (*this.as_ptr()).pages_abandoned[bin.as_usize()]
-            ))
-        };
-        unsafe { Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const())) }
+    pub(crate) fn pages(self) -> BitmapRef<'a> {
+        // SAFETY: a published table and its bitmaps are set up and live for `'a`.
+        unsafe {
+            let bitmap = ptr::read(ptr::addr_of!((*self.table.as_ptr()).pages));
+            Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const()))
+        }
+    }
+
+    /// Which of the heap's pages of size bin `bin` in the arena are abandoned
+    /// and mapped for reclaim.
+    #[inline(always)]
+    pub(crate) fn abandoned(self, bin: Bin) -> BitmapRef<'a> {
+        // SAFETY: as for `pages`.
+        unsafe {
+            let bitmap = ptr::read(ptr::addr_of!(
+                (*self.table.as_ptr()).pages_abandoned[bin.as_usize()]
+            ));
+            Bitmap::from_raw(bitmap.map_or(ptr::null(), |b| b.as_ptr().cast_const()))
+        }
+    }
+
+    /// Whether `page` is one of the heap's pages in this arena.
+    pub(crate) fn has_page(self, page: PageRef<'_>) -> bool {
+        match page.memid().as_arena() {
+            Some(a) => a.arena() == self.arena && self.pages().is_set(a.range().start_usize()),
+            None => false,
+        }
+    }
+
+    /// The table's address, for tests.
+    #[cfg(test)]
+    pub(crate) fn as_ptr(self) -> *mut ArenaPages {
+        self.table.as_ptr()
+    }
+
+    /// A table fixture with no arena behind it, for tests that only touch
+    /// its bitmaps.
+    ///
+    /// # Safety
+    /// `table`'s bitmaps must be set up and outlive `'a`.
+    #[cfg(test)]
+    pub(crate) unsafe fn for_test(table: NonNull<ArenaPages>) -> Self {
+        Self {
+            table,
+            arena: ArenaRef(NonNull::dangling()),
+            _heap: PhantomData,
+        }
     }
 }
 
@@ -452,85 +500,86 @@ impl ArenaRef {
 }
 
 impl HeapMeta {
-    /// This heap's page table for `arena`, if it has one yet. The result is a
-    /// raw snapshot of a table that lives as long as the heap.
-    pub(crate) fn arena_pages(&self, arena: ArenaRef) -> Option<core::ptr::NonNull<ArenaPages>> {
-        // Acquire pairs with the release store that publishes the table.
-        NonNull::new(self.arena_pages_slot(arena.index()).load(Ordering::Acquire))
-    }
-
-    /// # Safety
-    /// `self`, `arena`, and `page` must remain live within one subproc. The arena's
-    /// registered index and the page's initialized MemId must remain stable. Any
-    /// published arena-page table and bitmap must remain live and atomically
-    /// accessible for the lookup; concurrent destruction is excluded.
-    pub(super) unsafe fn has_page(&self, arena: ArenaRef, page: PagePtr) -> bool {
-        let Some(arena_pages) = self.arena_pages(arena) else {
-            return false;
-        };
-        // SAFETY: the caller keeps this live page's initialized MemId stable for
-        // the arena identity and slice-start membership checks.
-        match unsafe { page.as_live().memid().as_arena() } {
-            Some(a) => {
-                a.arena() == arena
-                    // SAFETY: the acquire-loaded non-null table and its bitmap stay
-                    // live, and the typed arena range supplies an in-table start bit.
-                    && unsafe { ArenaPages::pages_bitmap(arena_pages) }
-                        .is_set(a.range().start_usize())
-            }
-            None => false,
-        }
-    }
-}
-
-/// An operation-scoped snapshot of a page's validated arena membership.
-///
-/// This value does not own or freeze the arena bitmap membership. Its copied
-/// components become stale after the owning operation mutates that membership.
-pub(crate) struct PageArenaMembership {
-    arena: ArenaRef,
-    range: SliceRange,
-    arena_pages: NonNull<ArenaPages>,
-}
-
-impl PageArenaMembership {
-    /// # Safety
-    /// `page` must identify a live owned page whose heap, arena MemId, and
-    /// per-heap arena-page table remain stable while the returned value is used.
-    pub(super) unsafe fn from_page(page: PagePtr) -> Option<Self> {
-        // SAFETY: the caller keeps the owned page metadata live with an
-        // initialized atomic ownership word for this predicate.
-        alloc_debug_assert!(unsafe { page.as_live().is_owned() });
-        // SAFETY: the caller stabilizes this live page's initialized MemId for
-        // the complete membership lookup.
-        let arena_mem = (unsafe { page.as_live().memid().as_arena() })?;
-        let arena = arena_mem.arena();
-        // SAFETY: the caller stabilizes the page's live initialized heap field;
-        // the decoded arena belongs to that heap's subproc and stays registered.
-        let arena_pages = unsafe { page.as_live().heap().as_ref().arena_pages(arena) }?;
-        let range = arena_mem.range();
-        // SAFETY: the non-null table and its published bitmap remain live; the
-        // decoded typed range supplies its checked in-table start bit.
-        if !unsafe { ArenaPages::pages_bitmap(arena_pages) }.is_set(range.start_usize()) {
+    /// This heap's page table for `arena`, once it has been created. `None`
+    /// also for an arena of another subprocess.
+    #[inline]
+    pub(crate) fn arena_pages(&self, arena: ArenaRef) -> Option<ArenaPagesRef<'_>> {
+        if !ptr::eq(arena.subproc(), self.subproc()) {
+            alloc_debug_assert!(false);
             return None;
         }
-        Some(Self {
+        let table = NonNull::new(self.arena_pages_slot(arena.index()).load(Ordering::Acquire))?;
+        Some(ArenaPagesRef {
+            table,
             arena,
-            range,
-            arena_pages,
+            _heap: PhantomData,
         })
+    }
+}
+
+impl<'a> HeapRef<'a> {
+    /// [`HeapMeta::arena_pages`] for as long as the heap is live.
+    #[inline]
+    pub(crate) fn arena_pages(self, arena: ArenaRef) -> Option<ArenaPagesRef<'a>> {
+        // SAFETY: a `HeapRef<'a>` is live for `'a`.
+        let heap: &'a HeapMeta = unsafe { self.ptr().as_ref() };
+        heap.arena_pages(arena)
+    }
+
+    /// The table for `arena` given its published address: the one this heap's
+    /// slot holds, or the main heap's own table inside the arena.
+    #[inline]
+    pub(super) fn published_arena_pages(
+        self,
+        arena: ArenaRef,
+        table: NonNull<ArenaPages>,
+    ) -> ArenaPagesRef<'a> {
+        alloc_debug_assert!(
+            self.arena_pages(arena)
+                .is_some_and(|published| published.table == table)
+        );
+        ArenaPagesRef {
+            table,
+            arena,
+            _heap: PhantomData,
+        }
+    }
+}
+
+/// A page's arena membership: its arena, its slice range, and its heap's
+/// page table for that arena, in which the page's start bit is set.
+///
+/// A snapshot: the bits can change once the operation holding the page
+/// changes them.
+pub(crate) struct PageArenaMembership<'a> {
+    range: SliceRange,
+    table: ArenaPagesRef<'a>,
+}
+
+impl<'a> PageArenaMembership<'a> {
+    /// The membership of a held arena page, or `None` for a page that is not
+    /// in an arena or not in its heap's table.
+    pub(super) fn of(page: HeldPage<'a>) -> Option<Self> {
+        alloc_debug_assert!(page.is_owned());
+        let arena_mem = page.memid().as_arena()?;
+        let table = page.heap().arena_pages(arena_mem.arena())?;
+        let range = arena_mem.range();
+        if !table.pages().is_set(range.start_usize()) {
+            return None;
+        }
+        Some(Self { range, table })
     }
 
     pub(super) fn arena(&self) -> ArenaRef {
-        self.arena
+        self.table.arena()
     }
 
     pub(super) fn range(&self) -> SliceRange {
         self.range
     }
 
-    pub(super) fn arena_pages(&self) -> NonNull<ArenaPages> {
-        self.arena_pages
+    pub(super) fn arena_pages(&self) -> ArenaPagesRef<'a> {
+        self.table
     }
 }
 
@@ -607,6 +656,10 @@ mod tests {
             ptr::addr_of_mut!((*arena_pages_raw).pages).write(NonNull::new(bitmap_raw));
             (*arena_raw).index = 0;
             (*arena_raw).slice_count = 16;
+            // The heap and the arena belong to the same subprocess.
+            let subproc = crate::allocator::init::heap_main().subproc();
+            (*arena_raw).subproc = Some(NonNull::from(subproc));
+            HeapPtr::new_unchecked(heap_raw).set_subproc(subproc);
             let arena_ptr = ArenaRef::from_published(NonNull::new_unchecked(arena_raw));
             let range =
                 crate::allocator::arena::SliceRange::new(5, 2, arena_ptr.slice_count()).unwrap();
@@ -627,19 +680,19 @@ mod tests {
             page_ptr.set_heap(HeapPtr::new(heap_raw));
 
             page_ptr.set_memid(crate::allocator::memid::MemId::none());
-            assert!(PageArenaMembership::from_page(page_ptr).is_none());
+            assert!(PageArenaMembership::of(page_ptr.as_held()).is_none());
 
             page_ptr.set_memid(arena_memid);
-            assert!(PageArenaMembership::from_page(page_ptr).is_none());
+            assert!(PageArenaMembership::of(page_ptr.as_held()).is_none());
 
             HeapPtr::new_unchecked(heap_raw)
                 .as_ref()
                 .arena_pages_slot(crate::allocator::scalar::ArenaIndex::new(0).unwrap())
                 .store(arena_pages_raw, Ordering::Release);
-            assert!(PageArenaMembership::from_page(page_ptr).is_none());
+            assert!(PageArenaMembership::of(page_ptr.as_held()).is_none());
 
             assert!(Bitmap::from_raw(bitmap_raw).set_bit(5));
-            let membership = PageArenaMembership::from_page(page_ptr)
+            let membership = PageArenaMembership::of(page_ptr.as_held())
                 .expect("set start bit establishes exact membership");
             assert_eq!(membership.arena().as_ptr(), arena_raw);
             assert_eq!(membership.range().start_usize(), 5);

@@ -106,7 +106,7 @@ The four metadata lists are owned by their locks: `Subproc::heaps`,
 an `AllocMutex<IntrusiveList<_>>`, so linking and unlinking needs the guard.
 The one access outside the lock is heap destruction, which walks a snapshot of
 the OS-abandoned list under its destroy epoch
-(`HeapPtr::iter_os_abandoned_snapshot`). `arena_pages_lock`,
+(`DrainedHeap::destroy_pages`). `arena_pages_lock`,
 `arena_reserve_lock`, `THREAD_LOCALS_LOCK`, and `OPTIONS_LOCK` stay plain
 locks: they serialize writes to atomics that readers load without the lock.
 

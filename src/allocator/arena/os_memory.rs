@@ -8,16 +8,14 @@ use core::sync::atomic::Ordering;
 use super::metadata::max_slice_count;
 use super::{
     ARENA_MAX_CHUNK_OBJ_SIZE, ARENA_MIN_SIZE, ARENA_SLICE_ALIGN, ARENA_SLICE_SIZE, AllowPinned,
-    ArenaRef, SliceRange, size_of_slices,
+    size_of_slices,
 };
 use crate::allocator::config::{KIB, MAX_ARENAS, MIB};
 use crate::allocator::heap::Subproc;
 use crate::allocator::init::{current_subproc, process_init};
+use crate::allocator::memid::{InitiallyCommitted, MemId, ReservedBytes};
 #[cfg(rimalloc_pal = "hooks")]
-use crate::allocator::memid::Pinned;
-use crate::allocator::memid::{
-    CommittedBytes, InitiallyCommitted, InitiallyZero, MemId, ReservedBytes,
-};
+use crate::allocator::memid::{InitiallyZero, Pinned};
 use crate::allocator::options::{self, verbose_message, warning_message};
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::ptr::OsMemPtr;
@@ -35,25 +33,6 @@ fn align_managed_memory(start: OsMemPtr, size: usize) -> Option<(OsMemPtr, usize
         return None;
     }
     Some((OsMemPtr::new(raw.with_addr(aligned_address))?, remaining))
-}
-
-impl ArenaRef {
-    /// Commit the backing bytes for one already-claimed arena slice range.
-    ///
-    /// # Safety
-    /// `range` must identify slices of this arena that this allocation
-    /// transition exclusively claimed.
-    /// `commit_size` must accurately describe that range's OS commitment. The
-    /// backing must remain valid for the selected commit primitive. Arena teardown
-    /// and non-protocol bitmap mutation must not race this operation.
-    pub(super) unsafe fn commit_range(
-        self,
-        range: SliceRange,
-        commit_size: CommittedBytes,
-    ) -> Option<InitiallyZero> {
-        let start = self.slice_start(range.start_usize()).as_ptr();
-        unsafe { os::commit(start, commit_size.get()) }.ok()
-    }
 }
 
 #[derive(Clone, Copy)]

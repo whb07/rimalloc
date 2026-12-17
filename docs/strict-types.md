@@ -107,8 +107,21 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   itself claimed in the free bitmap. `slice_start` and `page_at_slice` check
   their index and stop the process for one outside the arena. What stays
   `unsafe` in the arena is acting on a range someone else claimed
-  (`commit_range`, `purge_range`, `schedule_purge`, `free_slices`), which the
-  caller must own.
+  (`purge_range`, `schedule_purge`, `free_slices`, `reconcile_partial_commit`),
+  which the caller must own.
+- A heap's page table for an arena is an `ArenaPagesRef<'a>`: it names its
+  arena and lives as long as the heap it is borrowed from, so its bitmaps are
+  read safely. Claiming an abandoned page from it
+  (`ArenaPagesRef::find_and_claim_abandoned`) and a page's membership
+  (`PageArenaMembership::of`, from a held page) are safe. A fresh page's
+  transaction (`PendingFreshPage<'a>`) owns its slices until it is registered:
+  setting its page bit, zeroing its metadata slot and committing its first
+  bytes are safe methods that act only on what it owns, and dropping it rolls
+  everything back.
+- Destroying a heap is a typestate: `OwnedHeap` (the one `unsafe` promise,
+  that the heap is quiescent and nobody else destroys it) is unlinked and
+  drained into a `DrainedHeap`, out of every list and with no thread heaps,
+  whose `destroy_pages` and `free_meta` are safe.
 - A thread's local data is a plain `&'t Tld` from `ThreadHeapLocal::tld()`.
   Once a TLD is published only its thread-heap list (under its lock) and the
   main thread's id (an atomic) change, so its accessors are ordinary `&self`

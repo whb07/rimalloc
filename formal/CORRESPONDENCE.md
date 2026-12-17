@@ -221,16 +221,16 @@ can always take a step and finish with zero live pages remaining.
      `arena.c:2336`), `rimalloc` v2 unconditionally tracks OS pages in
      `heap.os_abandoned_pages` (`src/allocator/arena/abandoned.rs`,
      `ThreadHeapPtr::detach_pages_for_teardown`) and destroys them in
-     `OwnedHeap::destroy_pages` (`src/allocator/heap.rs`).
+     `DrainedHeap::destroy_pages` (`src/allocator/heap.rs`).
   3. **Freed theaps no longer keep stale page pointers.**
      `ThreadHeapPtr::detach_pages_for_teardown` (`src/allocator/thread_heap.rs`)
      clears `pages_free_direct`, every `theap.pages` queue, and `page->theap`
      before unlinking and freeing the theap.
 - **The internal and public safety comments match the destroy precondition.**
-  The `# Safety` comments on `destroy_heap_page`,
-  `OwnedHeap::destroy_pages`, and `heap::destroy` (`src/allocator/heap.rs`)
-  explicitly require quiescence with prior operations and block accesses
-  synchronized before entry, no concurrent allocation, claim, local or remote
+  The `# Safety` comments on `heap::destroy` and `OwnedHeap::new`
+  (`src/allocator/heap.rs`), which `DrainedHeap::destroy_pages` and
+  `destroy_heap_page` rely on, explicitly require quiescence with prior
+  operations and block accesses synchronized before entry, no concurrent allocation, claim, local or remote
   free, or block access, and no use after return.
 - **The safe Rust API (`src/safe/mod.rs`) meets the precondition.**
   `Heap` is `!Send` and `!Sync`, `Heap::allocate` returns raw `NonNull<[u8]>`
@@ -355,7 +355,7 @@ commit model (`Model/Commit.lean`) covers it.
   | `setupNext` | the rest of `try_alloc_at`, per slice: `charge_first_use`, `mark_dirty`, `commit_run` / `commit_uncommitted_runs` (`os::commit`), or the no-commit path's `os::decommit_effective` over committed runs |
   | `commitRest` | `try_alloc_at`'s no-commit path committing the rest when a decommit left memory committed |
   | `toPage` | `ThreadHeapLocal::alloc_fresh_page` taking `initially_committed` / `initially_zero` (`slice_committed`, `free_is_zero`) |
-  | `extend` | `alloc_fresh_page`'s on-demand `commit_range`, and `extend_page_free`'s `os::commit` of the gap (`src/allocator/page/extend.rs`) |
+  | `extend` | `alloc_fresh_page`'s on-demand `PendingFreshPage::commit_prefix`, and `extend_page_free`'s `os::commit` of the gap (`src/allocator/page/extend.rs`) |
   | `release`, `reconcileNext` | `AllFreePage::release_to_arena` → `ArenaRef::reconcile_partial_commit` |
   | `scheduleNext`, `free` | `free_slices` → `ArenaRef::schedule_purge` (skip, immediate `purge_range`, or `slices_purge`) → `slices_free.set_range` (`src/allocator/arena/purge.rs`) |
   | `drain`, `purgeClaim`, `purgeNext`, `purgeFree` | `ArenaRef::try_purge` → `drain_aligned_ranges` → `try_purge_range` / `try_clear_in_chunk` → `purge_range` (`os::purge`) → `set_range` |

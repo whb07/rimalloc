@@ -370,13 +370,15 @@ impl MainHeap {
     }
 }
 
+/// A non-main heap that the caller is destroying.
 #[repr(transparent)]
 pub(crate) struct OwnedHeap(HeapPtr);
 
 impl OwnedHeap {
     /// # Safety
-    /// `heap` must point to initialized heap metadata owned by the current
-    /// delete or destroy path.
+    /// `heap` must be a live heap that the caller is destroying, quiescent as
+    /// [`destroy`] describes: no other thread uses it or any of its blocks,
+    /// during the destruction or after it, and no other path destroys it.
     #[inline(always)]
     pub(crate) unsafe fn new(heap: HeapPtr) -> Option<Self> {
         if heap.is_main() {
@@ -395,9 +397,39 @@ impl OwnedHeap {
         Self(heap)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn ptr(&self) -> HeapPtr {
         self.0
+    }
+
+    /// Take the heap out of its subprocess's list of heaps, then free its
+    /// thread heaps, handing their pages to the heap.
+    pub(crate) fn unlink_and_drain(self) -> DrainedHeap {
+        let heap = self.0;
+        // SAFETY: a live non-main heap is in its subprocess's list from its
+        // creation until this, which consumes the only claim to destroy it;
+        // in the destroy epoch no thread heap attaches to it meanwhile.
+        unsafe {
+            heap.as_ref().subproc().remove_heap(heap);
+            heap.drain_theaps();
+        }
+        DrainedHeap(heap)
+    }
+}
+
+/// A heap being destroyed that is out of its subprocess's list and has no
+/// thread heaps: what is left is its pages, which [`Self::destroy_pages`]
+/// releases, and its own metadata, which [`Self::free_meta`] frees.
+#[repr(transparent)]
+pub(crate) struct DrainedHeap(HeapPtr);
+
+impl DrainedHeap {
+    /// The heap, live until [`Self::free_meta`] consumes this.
+    #[inline(always)]
+    fn heap(&self) -> HeapRef<'_> {
+        // SAFETY: above.
+        unsafe { HeapRef::new_unchecked(self.0) }
     }
 }
 
@@ -444,9 +476,8 @@ mod subproc_heaps {
 }
 
 mod os_abandoned {
-    use super::{HeapMeta, OsAbandonedLinks};
+    use super::HeapMeta;
     use crate::allocator::page::PagePtr;
-    use crate::internal::intrusive;
 
     impl HeapMeta {
         /// # Safety
@@ -468,21 +499,6 @@ mod os_abandoned {
         pub(crate) unsafe fn remove_os_abandoned(&self, page: PagePtr) {
             // SAFETY: the caller's contract.
             unsafe { self.os_abandoned_list().lock().unlink(page.as_non_null()) };
-        }
-
-        /// Iterates the list as it stood when the lock was briefly taken, without
-        /// holding the lock. Each page's `next` link is read before the page is
-        /// yielded, so the caller may unlink and release the yielded page.
-        ///
-        /// # Safety
-        /// The caller must exclude concurrent list mutation for the lifetime of
-        /// the returned iterator (heap destruction holds the destroy epoch).
-        pub(super) unsafe fn iter_os_abandoned_snapshot(
-            &self,
-        ) -> impl Iterator<Item = PagePtr> + use<> {
-            let head = self.os_abandoned_list().lock().head();
-            // SAFETY: the caller's contract.
-            unsafe { intrusive::iter::<OsAbandonedLinks>(head) }.map(PagePtr::from_non_null)
         }
 
         pub(super) fn os_abandoned_is_empty(&self) -> bool {
@@ -532,12 +548,9 @@ unsafe fn unguard_remaining_page_blocks(page: HeldPage<'_>) {
 /// still allocated in it.
 ///
 /// # Safety
-/// `page_ptr` must be a live page of a heap in a quiescent, exclusive destroy
-/// epoch: all prior allocations, frees, claims, and block reads/writes on this
-/// heap must happen-before the epoch begins, and no allocation, claim, queue or
-/// list relink, heap reassignment, competing teardown, block read/write, or
-/// local or remote free of one of the heap's blocks may overlap this call. A
-/// remote free that published before the epoch began is collected here.
+/// `page_ptr` must be a live page of a [`DrainedHeap`]: one its page table or
+/// its list of OS-backed abandoned pages names. A remote free that published
+/// before the destroy began is collected here.
 unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     // SAFETY: in the destroy epoch this thread is the only one acting on the
     // heap's pages, so it holds each of them until it releases it below.
@@ -596,88 +609,62 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     }
 }
 
-impl OwnedHeap {
-    /// Releases every page of `self`: those in its arenas, then its OS-backed abandoned ones.
-    ///
-    /// # Safety
-    /// `self` must be live in a quiescent, exclusive destroy epoch (see
-    /// [`destroy_heap_page`]), with all prior operations and block reads/writes
-    /// synchronized before the epoch, all thread heaps already detached and freed,
-    /// no overlapping allocation, claim, local or remote free, or block access, and
-    /// its arena-page tables, OS-abandoned list, and page backing live for this
-    /// synchronous traversal.
+impl DrainedHeap {
+    /// Release every page of the heap: those in its arenas, then its OS-backed
+    /// abandoned ones, whatever blocks are still allocated in them.
     #[inline(never)]
-    pub(crate) unsafe fn destroy_pages(&self) {
-        // SAFETY: the heap is freed only after this walk, by `free_meta`.
-        let heap_ptr = unsafe { HeapRef::new_unchecked(self.ptr()) };
-        for arena in ArenaRingIter::for_heap(heap_ptr, 0) {
-            // SAFETY: the destroy epoch keeps the heap's published table for this
-            // arena live; the page bitmap is traversed synchronously.
-            if let Some(arena_pages) = heap_ptr.arena_pages(arena) {
-                let pages = unsafe { ArenaPages::pages_bitmap(arena_pages) };
-                let _ = pages.for_each_set(|slice_index| {
-                    // SAFETY: bitmap traversal keeps the registered arena and page metadata live, and
-                    // the index identifies an initialized page start of the heap in its exclusive
-                    // destroy epoch.
+    pub(crate) fn destroy_pages(&self) {
+        let heap = self.heap();
+        for arena in ArenaRingIter::for_heap(heap, 0) {
+            if let Some(table) = heap.arena_pages(arena) {
+                let _ = table.pages().for_each_set(|slice_index| {
+                    // SAFETY: a set bit in the heap's table marks a page of the
+                    // heap that starts at that slice.
                     unsafe { destroy_heap_page(arena.page_at_slice(slice_index)) };
                     ControlFlow::Continue(())
                 });
             }
         }
 
-        // SAFETY: the destroy epoch excludes every other user of the list, so the snapshot taken
-        // under its lock stays the list; `iter_os_abandoned_snapshot` reads each page's next link before yielding.
-        for current in unsafe { heap_ptr.iter_os_abandoned_snapshot() } {
+        // The list as it stood when the lock was briefly taken: each page's
+        // `next` link is read before the page is yielded, so the page can be
+        // unlinked and released. No other thread changes the list during the
+        // destroy.
+        let head = heap.os_abandoned_list().lock().head();
+        // SAFETY: as above; the list's pages are live until released here.
+        let pages = unsafe { crate::internal::intrusive::iter::<OsAbandonedLinks>(head) };
+        for current in pages.map(PagePtr::from_non_null) {
+            // SAFETY: the list holds abandoned OS-backed pages of the heap.
             unsafe { destroy_heap_page(current) };
         }
 
         if DEBUG_MODE {
-            for arena_idx in ArenaIndex::iter_up_to(MAX_ARENAS) {
-                if let Some(arena_pages) =
-                    NonNull::new(heap_ptr.arena_pages_slot(arena_idx).load(Ordering::Acquire))
-                {
-                    alloc_debug_assert!(
-                        unsafe { ArenaPages::pages_bitmap(arena_pages) }.is_all_clear()
-                    );
-                }
+            for arena in ArenaRingIter::for_heap(heap, 0) {
+                alloc_debug_assert!(
+                    heap.arena_pages(arena)
+                        .is_none_or(|table| table.pages().is_all_clear())
+                );
             }
-            alloc_debug_assert!(heap_ptr.os_abandoned_is_empty());
+            alloc_debug_assert!(heap.os_abandoned_is_empty());
             for i in 0..BIN_COUNT {
                 let Some(bin) = Bin::new(i as u16) else {
                     alloc_debug_assert!(false);
                     continue;
                 };
-                alloc_debug_assert!(
-                    heap_ptr.abandoned_count_cell(bin).load(Ordering::Relaxed) == 0
-                );
+                alloc_debug_assert!(heap.abandoned_count_cell(bin).load(Ordering::Relaxed) == 0);
             }
         }
     }
 
-    /// Release an already-unlinked, already-drained owned heap.
-    ///
-    /// # Safety
-    /// `self` must be live, non-main, already removed from `subproc.heaps`, and
-    /// exclusively owned for final teardown. Its thread heaps must already be
-    /// drained and its pages moved or destroyed. The arena-page table and each
-    /// nonnull table allocation, statistics, TLS slot, locks, and heap backing must
-    /// remain initialized and valid. The main heap and subprocess must remain live.
-    /// No concurrent source-stat update/reset, heap relink, teardown, arena-table
-    /// access, TLS use, lock use, or other metadata access may occur; concurrent
-    /// main-heap destination updates may continue through the allocator's atomic
-    /// stats protocol. Platform TLS/lock state and registered release, tracking,
-    /// and diagnostic callbacks and opaque arguments must remain valid for
-    /// synchronous use, must not incompatibly reenter this heap/subprocess
-    /// teardown, and must not unwind. No heap field may be accessed after the
-    /// final backing release.
-    unsafe fn free_meta(self) {
-        let heap = self.ptr();
+    /// Free the heap's own metadata: its page tables, its thread-local key and
+    /// the heap itself, after folding its statistics into the main heap's.
+    /// Pages not released by [`Self::destroy_pages`] first are leaked.
+    pub(crate) fn free_meta(self) {
+        let heap = self.0;
         let heap_raw = heap.as_ptr();
-        // SAFETY: the final-teardown contract keeps the heap and subprocess
-        // association live for the assertion-only main classification. It also
-        // keeps the arena-page cells and lock live. Each atomic swap detaches one
-        // owned page-table allocation before its terminal free; no cell is accessed
-        // afterward.
+        // SAFETY: the heap is live, out of every list and with no thread
+        // heaps, so this thread alone reaches its metadata. Each atomic swap
+        // detaches one page table before it is freed; no slot is read after.
         unsafe {
             alloc_debug_assert!(!heap.is_main());
             let _lock = heap.as_ref().arena_pages_lock().lock();
@@ -689,10 +676,7 @@ impl OwnedHeap {
             }
         }
 
-        // SAFETY: all heap pages/theaps are already drained and `heap` was already
-        // unlinked from `subproc.heaps` at delete/destroy entry before any teardown
-        // mutation began. The live main heap remains the destination for the
-        // destructive source-stat merge.
+        // SAFETY: as above; the main heap is live, and takes the statistics.
         unsafe {
             heap_main_stats().merge_atomic(heap.as_ref().stats());
         }
@@ -723,7 +707,7 @@ impl HeapRef<'_> {
         // 1. Check all arena-backed pages registered to this heap via its per-arena
         // bitmaps (atomic reads; never touches `target_page`).
         for arena in ArenaRingIter::for_heap(self, 0) {
-            let Some(arena_pages) = self.arena_pages(arena) else {
+            let Some(table) = self.arena_pages(arena) else {
                 continue;
             };
             let (slice_count, base) = (
@@ -734,10 +718,7 @@ impl HeapRef<'_> {
                 && offset.is_multiple_of(size_of::<Page>())
             {
                 let slice_index = offset / size_of::<Page>();
-                if slice_index < slice_count
-                    // SAFETY: `arena_pages.pages` covers `0..slice_count` and uses atomic loads.
-                    && unsafe { ArenaPages::pages_bitmap(arena_pages) }.is_set(slice_index)
-                {
+                if slice_index < slice_count && table.pages().is_set(slice_index) {
                     return true;
                 }
             }
@@ -918,17 +899,12 @@ pub(crate) unsafe fn destroy(heap: *mut HeapMeta) {
         warning_message(format_args!("cannot destroy the main heap\n"));
         return;
     };
-    let heap_ptr = heap.ptr();
-    // SAFETY: unlink from the subprocess heap list first, under its lock, so
-    // concurrent `Stats::capture()` / `visit_heaps` callers never
-    // observe half-drained heap state or race `AtomicStats::merge_atomic`'s zeroing.
-    unsafe {
-        let subproc = heap_ptr.as_ref().subproc();
-        subproc.remove_heap(heap_ptr);
-        heap_ptr.drain_theaps();
-        heap.destroy_pages();
-        heap.free_meta();
-    }
+    // Unlink from the subprocess heap list first, under its lock, so
+    // concurrent `Stats::capture()` / `visit_heaps` callers never observe
+    // half-drained heap state or race `AtomicStats::merge_atomic`'s zeroing.
+    let heap = heap.unlink_and_drain();
+    heap.destroy_pages();
+    heap.free_meta();
 }
 
 /// # Safety

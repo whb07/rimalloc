@@ -176,8 +176,16 @@ macro_rules! define_page_witness {
 
 define_page_witness!(
     ActivePage<'h>,
-    "`page` must be live, initialized, exclusively thread-owned, and not currently full, retired, destroyed, or abandoned."
+    "`page` must be live, initialized, exclusively thread-owned, in its own (normal or huge) queue, and not currently full, destroyed, or abandoned. It may be counting down to retirement (`RetiredPage` refines that)."
 );
+
+/// A [`LocalPage`] classified by its in-full flag ([`LocalPage::classify`]).
+#[derive(Debug)]
+#[must_use = "allocator state capabilities must be consumed or explicitly returned"]
+pub(crate) enum LocalClass<'h> {
+    Active(ActivePage<'h>),
+    Full(FullPage<'h>),
+}
 define_page_witness!(
     FullPage<'h>,
     "`page` must be live, initialized, thread-owned, and currently present in its stable full queue."
@@ -495,32 +503,22 @@ impl ForeignPage {
 }
 
 impl<'h> LocalPage<'h> {
-    /// Consume a locally owned page after classifying it as full.
-    ///
-    /// # Safety
-    /// This live initialized page must remain current-thread owned and its stable `in_full`
-    /// classification must prove that it is linked in the owning heap's full queue. The caller
-    /// must exclusively own local page and queue mutation, excluding relink or teardown while the
-    /// returned capability is used. Protocol atomic remote-free publication remains permitted.
+    /// The page as full or active, by its in-full flag: the flag is set
+    /// exactly for pages in the full queue (`in_full_iff` in
+    /// `formal/Rimalloc/Proofs/Lifecycle.lean`, checked against rimalloc by
+    /// trace replay).
     #[inline(always)]
-    pub(crate) unsafe fn into_full_after_classification(self) -> FullPage<'h> {
-        // SAFETY: the caller-proven stable full classification refines the consumed local-page
-        // capability into the corresponding full-page capability without duplicating ownership.
-        unsafe { FullPage::new_unchecked(self.page()) }
-    }
-
-    /// Consume a locally owned page after classifying it as active and non-full.
-    ///
-    /// # Safety
-    /// This live initialized page must remain current-thread owned and its stable classification
-    /// must prove that it is active rather than full, retired, abandoned, or destroyed. The caller
-    /// must exclusively own local page and queue mutation, excluding relink or teardown while the
-    /// returned capability is used. Protocol atomic remote-free publication remains permitted.
-    #[inline(always)]
-    pub(crate) unsafe fn into_active_after_classification(self) -> ActivePage<'h> {
-        // SAFETY: the caller-proven stable active classification refines the consumed local-page
-        // capability into the corresponding active-page capability without duplicating ownership.
-        unsafe { ActivePage::new_unchecked(self.page()) }
+    pub(crate) fn classify(self) -> LocalClass<'h> {
+        let page = self.page();
+        // SAFETY: the proof keeps this heap-owned page's metadata live; only
+        // this thread writes its flag.
+        if unsafe { page.is_in_full() } {
+            // SAFETY: an owned page whose flag is set is in the full queue.
+            LocalClass::Full(unsafe { FullPage::new_unchecked(page) })
+        } else {
+            // SAFETY: an owned page whose flag is clear is in its own queue.
+            LocalClass::Active(unsafe { ActivePage::new_unchecked(page) })
+        }
     }
 
     /// Ensure this locally owned page has an available block.

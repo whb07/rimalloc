@@ -494,7 +494,7 @@ impl<'h> QueuedPage<'h, NormalQueue> {
     /// `page` must be known to be currently linked in `queue`, not marked full,
     /// and have a block size compatible with `queue`.
     #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(page: ActivePage<'h>, queue: NormalPageQueue) -> Self {
+    unsafe fn new_unchecked(page: ActivePage<'h>, queue: NormalPageQueue) -> Self {
         Self {
             page: page.page(),
             queue: queue.ptr(),
@@ -529,7 +529,7 @@ impl<'h> QueuedPage<'h, FullQueue> {
     /// teardown while the returned capability is used. Protocol atomic remote-free publication is
     /// permitted.
     #[inline(always)]
-    pub(crate) unsafe fn new_unchecked(page: FullPage<'h>, queue: FullPageQueue) -> Self {
+    unsafe fn new_unchecked(page: FullPage<'h>, queue: FullPageQueue) -> Self {
         Self {
             page: page.page(),
             queue: queue.ptr(),
@@ -570,6 +570,31 @@ impl<'h> QueuedPage<'h, FullQueue> {
             model_event!(@lqueue self.page.theap(), to.ptr());
             ActivePage::new_unchecked(self.page)
         }
+    }
+}
+
+impl<'h> ActivePage<'h> {
+    /// The page with its queue: an active page is in its own (normal or huge)
+    /// queue (`Inv.home` in `formal/Rimalloc/Proofs/Lifecycle.lean`).
+    #[inline(always)]
+    pub(crate) fn into_queued(self) -> QueuedPage<'h, NormalQueue> {
+        // SAFETY: the proof keeps the page and its owning heap live, and its
+        // in-full flag clear, so the queue its block size selects is not full.
+        let queue = unsafe { NormalPageQueue::new_unchecked(self.page().queue()) };
+        // SAFETY: an owned page whose flag is clear is in that queue.
+        unsafe { QueuedPage::<NormalQueue>::new_unchecked(self, queue) }
+    }
+}
+
+impl<'h> FullPage<'h> {
+    /// The page with the full queue it is in (`in_full_iff`).
+    #[inline(always)]
+    pub(crate) fn into_queued(self) -> QueuedPage<'h, FullQueue> {
+        // SAFETY: the proof keeps the page and its owning heap live, and its
+        // in-full flag set, so `queue` is the heap's full queue.
+        let queue = unsafe { FullPageQueue::new_unchecked(self.page().queue()) };
+        // SAFETY: an owned page whose flag is set is in the full queue.
+        unsafe { QueuedPage::<FullQueue>::new_unchecked(self, queue) }
     }
 }
 

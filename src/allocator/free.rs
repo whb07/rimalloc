@@ -32,8 +32,8 @@ use crate::allocator::os;
 #[cfg(rimalloc_c_malloc_fast)]
 use crate::allocator::page::OwnedAbandonedPage;
 use crate::allocator::page::{
-    ForeignPage, FreeRouteSnapshot, FullPageQueue, LocalPage, Page, PagePtr, RemoteFreeTransition,
-    bin_from_usable,
+    ForeignPage, FreeRouteSnapshot, FullPageQueue, LocalClass, LocalPage, Page, PagePtr,
+    RemoteFreeTransition, bin_from_usable,
 };
 use crate::allocator::page_map;
 use crate::allocator::ptr::UserPtr;
@@ -276,24 +276,28 @@ impl<'h> LocalPage<'h> {
     #[inline(never)]
     unsafe fn free_block_empty(self) {
         let page_ptr = self.page();
-        if unsafe { page_ptr.is_in_full() } {
-            let full_page = unsafe { self.into_full_after_classification() };
-            let Ok(all_free) = full_page.try_mark_all_free() else {
-                alloc_debug_assert!(false);
-                return;
-            };
-            unsafe {
-                let pq = page_ptr.queue();
-                let full_queue = FullPageQueue::new_unchecked(pq);
-                let _ = all_free.free_from_full(full_queue);
+        match self.classify() {
+            LocalClass::Full(full_page) => {
+                let Ok(all_free) = full_page.try_mark_all_free() else {
+                    alloc_debug_assert!(false);
+                    return;
+                };
+                unsafe {
+                    let pq = page_ptr.queue();
+                    let full_queue = FullPageQueue::new_unchecked(pq);
+                    let _ = all_free.free_from_full(full_queue);
+                }
             }
-        } else if unsafe { page_ptr.retire_expire().is_none() } {
-            let active = unsafe { self.into_active_after_classification() };
-            let Ok(all_free) = active.try_mark_all_free() else {
-                alloc_debug_assert!(false);
-                return;
-            };
-            unsafe { all_free.retire() };
+            LocalClass::Active(active) => {
+                if unsafe { page_ptr.retire_expire().is_some() } {
+                    return;
+                }
+                let Ok(all_free) = active.try_mark_all_free() else {
+                    alloc_debug_assert!(false);
+                    return;
+                };
+                unsafe { all_free.retire() };
+            }
         }
     }
 
@@ -334,12 +338,8 @@ impl<'h> LocalPage<'h> {
         let (used, local_page) = unsafe { self.push_free_block(block_wrapper.into_free_block()) };
         if used.get() == 0 {
             unsafe { local_page.free_block_empty() };
-        } else if check_full {
-            let is_full = unsafe { page_ptr.is_in_full() };
-            if is_full {
-                let full_page = unsafe { local_page.into_full_after_classification() };
-                let _ = unsafe { full_page.move_from_full_queue() };
-            }
+        } else if check_full && let LocalClass::Full(full_page) = local_page.classify() {
+            let _ = unsafe { full_page.move_from_full_queue() };
         }
     }
 }

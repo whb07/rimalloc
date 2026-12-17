@@ -16,7 +16,7 @@ use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::page::{
-    AvailablePage, FullPageQueue, LocalPage, NormalPageQueue, Page, PagePtr, PageQueue,
+    AvailablePage, FullPageQueue, LocalClass, LocalPage, NormalPageQueue, Page, PagePtr, PageQueue,
     PageQueuePtr, ThreadId, direct_bin_from_padded,
 };
 use crate::allocator::ptr::define_ptr_wrapper;
@@ -987,53 +987,39 @@ impl HeapToken<'_> {
                 unsafe { page_ptr.retire_expire().is_none() }
             };
             if release {
-                // SAFETY: the live locally owned page retains its initialized stable full flag until
-                // the corresponding capability transition below consumes `local_page`.
-                let is_full = unsafe { page_ptr.is_in_full() };
-                if is_full {
-                    // SAFETY: the stable full classification and exact owning queue refine the sole
-                    // local-page capability without duplicating it.
-                    let full = unsafe { local_page.into_full_after_classification() };
-                    let Ok(all_free) = full.try_mark_all_free() else {
-                        alloc_debug_assert!(false);
-                        return;
-                    };
-                    // SAFETY: the repeated zero-used refinement and stable full classification prove
-                    // the exact all-free/full queue capability consumed by terminal release. No page
-                    // access follows this call.
-                    unsafe {
-                        let full_queue = FullPageQueue::new_unchecked(queue);
-                        let _ = all_free.free_from_full(full_queue);
+                match local_page.classify() {
+                    LocalClass::Full(full) => {
+                        let Ok(all_free) = full.try_mark_all_free() else {
+                            alloc_debug_assert!(false);
+                            return;
+                        };
+                        // SAFETY: the zero-used refinement and the full classification prove the
+                        // exact all-free/full queue capability consumed by terminal release. No
+                        // page access follows this call.
+                        unsafe {
+                            let full_queue = FullPageQueue::new_unchecked(queue);
+                            let _ = all_free.free_from_full(full_queue);
+                        }
                     }
-                } else {
-                    // SAFETY: the stable non-full, non-retired classification and exact owning queue
-                    // refine the sole local-page capability without duplicating it.
-                    let active = unsafe { local_page.into_active_after_classification() };
-                    let Ok(all_free) = active.try_mark_all_free() else {
-                        alloc_debug_assert!(false);
-                        return;
-                    };
-                    // SAFETY: the repeated zero-used refinement and stable active classification prove
-                    // the exact all-free/source queue capability consumed by terminal release. No page
-                    // access follows this call.
-                    unsafe {
-                        let normal_queue = NormalPageQueue::new_unchecked(queue);
-                        let _ = all_free.free_from_normal(normal_queue);
+                    LocalClass::Active(active) => {
+                        let Ok(all_free) = active.try_mark_all_free() else {
+                            alloc_debug_assert!(false);
+                            return;
+                        };
+                        // SAFETY: the zero-used refinement and the active classification prove the
+                        // exact all-free/source queue capability consumed by terminal release. No
+                        // page access follows this call.
+                        unsafe {
+                            let normal_queue = NormalPageQueue::new_unchecked(queue);
+                            let _ = all_free.free_from_normal(normal_queue);
+                        }
                     }
                 }
             }
         } else if collect == CollectMode::Abandon {
-            // SAFETY: the retained non-all-free page remains live and locally owned with its initialized
-            // full flag stable until the corresponding capability transition consumes `local_page`.
-            let is_full = unsafe { page_ptr.is_in_full() };
-            let page_for_abandon = if is_full {
-                // SAFETY: the stable full classification and exact owning queue refine the sole local
-                // capability before packaging it for the abandon transition.
-                unsafe { local_page.into_full_after_classification() }.into_abandon_candidate()
-            } else {
-                // SAFETY: the stable active/non-full classification and exact owning queue refine the
-                // sole local capability before packaging it for the abandon transition.
-                unsafe { local_page.into_active_after_classification() }.into_abandon_candidate()
+            let page_for_abandon = match local_page.classify() {
+                LocalClass::Full(full) => full.into_abandon_candidate(),
+                LocalClass::Active(active) => active.into_abandon_candidate(),
             };
             // SAFETY: the consumed active/full capability and exact owning queue remain live under the
             // exclusive local epoch. Abandon may retain or terminally release the page; neither this

@@ -46,14 +46,14 @@ pub(crate) use model::{
     FreePathKind, Page, PageBlockLayout, PageBlockRange, PageOwnerId, PagePtr, ThreadId,
 };
 pub(crate) use queues::{
-    FullPageQueue, FullQueue, HugePageQueue, LocalNormalQueue, NormalPageQueue, NormalQueue,
-    PageQueue, PageQueueKind, PageQueuePtr, QueuedPage,
+    FullPageQueue, HugePageQueue, LocalNormalQueue, NormalPageQueue, PageQueue, PageQueueKind,
+    PageQueuePtr,
 };
 pub(crate) use states::{
     AbandonedDisposition, AbandonedPage, Active, ActivePage, AllFreePage, ArenaClaimed,
-    AvailablePage, DestroyedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage, LocalPage,
-    OwnedAbandonedPage, PageAbandonOutcome, PageForAbandon, PageFreeListOwner, PageHandle,
-    RemoteFreeTransition, Uninit,
+    AvailablePage, DestroyedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage, LocalClass,
+    LocalPage, OwnedAbandonedPage, PageAbandonOutcome, PageForAbandon, PageFreeListOwner,
+    PageHandle, RemoteFreeTransition, Uninit,
 };
 #[cfg(test)]
 mod tests;
@@ -97,17 +97,14 @@ impl<'h> FullPage<'h> {
             // C asserts the theap cannot abandon; here a full page may also have been kept while
             // the process had one thread (`PROCESS_MULTI_THREADED`).
             let theap_ptr = page.theap();
-            let pqfull = theap_ptr.page_queue(Bin::FULL);
             let target_bin = if page.is_huge() {
                 Bin::HUGE
             } else {
                 bin_from_block_size(page.block_size())
             };
             let pq = theap_ptr.page_queue(target_bin);
-            let from = FullPageQueue::new_unchecked(pqfull);
-            let queued = QueuedPage::<FullQueue>::new_unchecked(self, from);
             let to = NormalPageQueue::new_unchecked(pq);
-            queued.unfull(to)
+            self.into_queued().unfull(to)
         }
     }
 }
@@ -191,9 +188,10 @@ impl PagePtr {
             unsafe {
                 let full_queue = theap_ptr.page_queue(Bin::FULL);
                 let active = ActivePage::new_unchecked(self);
-                let normal_queue = NormalPageQueue::new_unchecked(pq);
-                let queued = QueuedPage::<NormalQueue>::new_unchecked(active, normal_queue);
-                let full = queued.into_full(FullPageQueue::new_unchecked(full_queue));
+                alloc_debug_assert!(pq == active.page().queue());
+                let full = active
+                    .into_queued()
+                    .into_full(FullPageQueue::new_unchecked(full_queue));
                 full.page().collect_free_lists(false);
             }
         }
@@ -980,8 +978,8 @@ impl HeapToken<'_> {
 
         let queued = unsafe {
             let active = ActivePage::new_unchecked(page_ptr);
-            let queued = QueuedPage::<NormalQueue>::new_unchecked(active, queue);
-            let queued = queued.move_to_front(self.local());
+            alloc_debug_assert!(queue.ptr() == active.page().queue());
+            let queued = active.into_queued().move_to_front(self.local());
             queued.page().reset_retire_expire();
             model_event!(@lpage LSelect, queued.page());
             model_event!(@lqueue self.ptr(), queue.ptr());

@@ -29,6 +29,19 @@ fn heap_owner() -> ThreadHeapLocal<'static> {
     }
 }
 
+fn expect_full(page: LocalPage<'_>) -> FullPage<'_> {
+    match page.classify() {
+        LocalClass::Full(full) => full,
+        LocalClass::Active(_) => panic!("the page's flag says it is not full"),
+    }
+}
+
+fn expect_active(page: LocalPage<'_>) -> ActivePage<'_> {
+    match page.classify() {
+        LocalClass::Active(active) => active,
+        LocalClass::Full(_) => panic!("the page's flag says it is full"),
+    }
+}
 #[test]
 fn uninit_initialize_yields_active_page() {
     with_page(0, |page| unsafe {
@@ -348,7 +361,7 @@ fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
         page_ptr.set_queue_next(None);
         page_ptr.set_queue_prev(None);
 
-        let full = LocalPage::new_unchecked(page_ptr).into_full_after_classification();
+        let full = expect_full(LocalPage::new_unchecked(page_ptr));
         ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
         let active = full.into_active_after_detach();
         assert_eq!(active.page().as_ptr(), page_raw);
@@ -361,7 +374,7 @@ fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
         let active_raw = active_page.as_mut_ptr();
         ptr::addr_of_mut!((*active_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
         let active_ptr = PagePtr::new_unchecked(active_raw);
-        let active = LocalPage::new_unchecked(active_ptr).into_active_after_classification();
+        let active = expect_active(LocalPage::new_unchecked(active_ptr));
         assert_eq!(active.page().as_ptr(), active_raw);
     }
 }
@@ -383,8 +396,7 @@ fn local_active_classification_refines_all_free_without_duplicating_identity() {
         let empty_raw = empty_page.as_mut_ptr();
         ptr::addr_of_mut!((*empty_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
         ptr::addr_of_mut!((*empty_raw).used).write(0);
-        let empty = LocalPage::new_unchecked(PagePtr::new_unchecked(empty_raw))
-            .into_active_after_classification()
+        let empty = expect_active(LocalPage::new_unchecked(PagePtr::new_unchecked(empty_raw)))
             .try_mark_all_free()
             .expect("zero-used local page refines to all-free");
         assert_eq!(empty.page().as_ptr(), empty_raw);
@@ -392,8 +404,7 @@ fn local_active_classification_refines_all_free_without_duplicating_identity() {
         let used_raw = used_page.as_mut_ptr();
         ptr::addr_of_mut!((*used_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
         ptr::addr_of_mut!((*used_raw).used).write(1);
-        let active = LocalPage::new_unchecked(PagePtr::new_unchecked(used_raw))
-            .into_active_after_classification()
+        let active = expect_active(LocalPage::new_unchecked(PagePtr::new_unchecked(used_raw)))
             .try_mark_all_free()
             .expect_err("nonzero-used local page retains its active capability");
         assert_eq!(active.page().as_ptr(), used_raw);
@@ -401,8 +412,7 @@ fn local_active_classification_refines_all_free_without_duplicating_identity() {
         let full_raw = full_page.as_mut_ptr();
         ptr::addr_of_mut!((*full_raw).xthread_id).write(AtomicPageThreadId::new(full.raw()));
         ptr::addr_of_mut!((*full_raw).used).write(0);
-        let full_all_free = LocalPage::new_unchecked(PagePtr::new_unchecked(full_raw))
-            .into_full_after_classification()
+        let full_all_free = expect_full(LocalPage::new_unchecked(PagePtr::new_unchecked(full_raw)))
             .try_mark_all_free()
             .expect("zero-used full page refines to all-free");
         ptr::addr_of_mut!((*full_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));

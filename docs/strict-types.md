@@ -59,6 +59,12 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   uninitialized sentinel there) and `direct_available_page` on the fast path,
   where minting a token would add a load. An abandoned page's `AllFreePage` is
   `'static`: it belongs to no heap.
+- Proofs the page-queue invariants imply are derived, not trusted:
+  `LocalPage::classify` reads the in-full flag to give an `ActivePage` or a
+  `FullPage` (the flag is set exactly for pages in the full queue,
+  `in_full_iff`), and `ActivePage::into_queued` / `FullPage::into_queued`
+  compute the queue the page is in. `QueuedPage::new_unchecked` is private to
+  `page/queues.rs`, whose pushes are the only other source.
 - `OwnedAbandonedPage<S>` records how the caller came to own an abandoned
   page. `Held` (the default) won its thread-free owner bit, so if the page is
   mapped in its arena's abandoned bitmap the bit is set or being restored,

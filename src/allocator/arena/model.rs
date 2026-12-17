@@ -65,11 +65,15 @@ pub struct Arena {
 /// A published arena: initialized and registered in its subprocess (or set up
 /// by the code about to register it, which writes nothing more). Arenas are
 /// freed only by exit teardown (`Subproc::destroy_all_arenas`), and once set up
-/// only their atomics change, so a published arena is a `&'static Arena` and its
-/// accessors are safe. Compared by address.
-#[derive(Clone, Copy)]
+/// only their atomics change, so a published arena's header is a
+/// `&'static Arena` and its accessors are safe. Compared by address.
+///
+/// It holds the pointer the arena was set up through, not that reference: the
+/// header sits at the start of the arena's memory, and a reference to the
+/// header may only reach the header's own bytes, not the slices after it.
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
-pub(crate) struct ArenaRef(&'static Arena);
+pub(crate) struct ArenaRef(NonNull<Arena>);
 
 // SAFETY: once an arena is set up only its atomics change: `purge_expire` and
 // the words of the bitmaps its pointer fields lead to. Every other field is
@@ -85,25 +89,23 @@ impl ArenaRef {
     /// non-atomic field again. It must not be freed before exit teardown.
     #[inline(always)]
     pub(crate) const unsafe fn from_published(arena: NonNull<Arena>) -> Self {
-        // SAFETY: the caller's contract.
-        Self(unsafe { arena.as_ref() })
+        Self(arena)
     }
 
-    /// The arena's address, for identity and diagnostics. Never written through.
+    /// The arena's address. The header is never written through it.
     #[inline(always)]
     pub(crate) fn as_ptr(self) -> *mut Arena {
-        ptr::from_ref(self.0).cast_mut()
+        self.0.as_ptr()
     }
-}
 
-impl PartialEq for ArenaRef {
+    /// The arena's header.
     #[inline(always)]
-    fn eq(&self, other: &Self) -> bool {
-        ptr::eq(self.0, other.0)
+    fn header(self) -> &'static Arena {
+        // SAFETY: a published arena's header is initialized, lives until exit
+        // teardown, and has only its atomics written (`from_published`).
+        unsafe { self.0.as_ref() }
     }
 }
-
-impl Eq for ArenaRef {}
 
 impl core::fmt::Debug for ArenaRef {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -125,14 +127,14 @@ impl Subproc {
 impl ArenaRef {
     #[inline(always)]
     pub(crate) fn index(self) -> ArenaIndex {
-        alloc_debug_assert!(self.0.index < MAX_ARENAS);
+        alloc_debug_assert!(self.header().index < MAX_ARENAS);
         // SAFETY: registration stores an index below `MAX_ARENAS`.
-        unsafe { ArenaIndex::new_unchecked(self.0.index as u16) }
+        unsafe { ArenaIndex::new_unchecked(self.header().index as u16) }
     }
 
     #[inline(always)]
     pub(crate) fn slice_count(self) -> SliceCount {
-        let count = self.0.slice_count;
+        let count = self.header().slice_count;
         alloc_debug_assert!(count != 0);
         SliceCount::from_usize(count).unwrap_or_else(|| {
             alloc_debug_assert!(false);
@@ -144,29 +146,29 @@ impl ArenaRef {
 
     #[inline(always)]
     pub(crate) fn info_slices(self) -> usize {
-        self.0.info_slices
+        self.header().info_slices
     }
 
     #[inline(always)]
     pub(crate) fn memid(self) -> MemId {
-        self.0.memid
+        self.header().memid
     }
 
     #[inline(always)]
     pub(crate) fn numa_node(self) -> NumaNode {
-        self.0.numa_node
+        self.header().numa_node
     }
 
     #[inline(always)]
     pub(crate) fn subproc(self) -> &'static Subproc {
-        alloc_debug_assert!(self.0.subproc.is_some());
+        alloc_debug_assert!(self.header().subproc.is_some());
         // SAFETY: setup stores the never-freed `SUBPROC_MAIN` in every arena.
-        unsafe { self.0.subproc.unwrap_unchecked().as_ref() }
+        unsafe { self.header().subproc.unwrap_unchecked().as_ref() }
     }
 
     #[inline(always)]
     pub(crate) fn purge_expire_cell(self) -> &'static AtomicPurgeExpire {
-        &self.0.purge_expire
+        &self.header().purge_expire
     }
 
     // The bitmaps live in the arena's metadata slices, which live as long as
@@ -175,7 +177,7 @@ impl ArenaRef {
     #[inline(always)]
     pub(crate) fn slices_free(self) -> BinnedBitmapRef<'static> {
         let bitmap = self
-            .0
+            .header()
             .slices_free
             .map_or(ptr::null(), |b| b.as_ptr().cast_const());
         // SAFETY: an initialized bitmap that lives as long as `self` (above).
@@ -185,7 +187,7 @@ impl ArenaRef {
     #[inline(always)]
     pub(crate) fn slices_committed(self) -> BitmapRef<'static> {
         let bitmap = self
-            .0
+            .header()
             .slices_committed
             .map_or(ptr::null(), |b| b.as_ptr().cast_const());
         // SAFETY: an initialized bitmap that lives as long as `self` (above).
@@ -195,7 +197,7 @@ impl ArenaRef {
     #[inline(always)]
     pub(crate) fn slices_dirty(self) -> BitmapRef<'static> {
         let bitmap = self
-            .0
+            .header()
             .slices_dirty
             .map_or(ptr::null(), |b| b.as_ptr().cast_const());
         // SAFETY: an initialized bitmap that lives as long as `self` (above).
@@ -205,7 +207,7 @@ impl ArenaRef {
     #[inline(always)]
     pub(crate) fn slices_purge(self) -> BitmapRef<'static> {
         let bitmap = self
-            .0
+            .header()
             .slices_purge
             .map_or(ptr::null(), |b| b.as_ptr().cast_const());
         // SAFETY: an initialized bitmap that lives as long as `self` (above).
@@ -215,13 +217,15 @@ impl ArenaRef {
     /// The arena's page metadata array, one `Page` per slice.
     #[inline(always)]
     pub(crate) fn pages_meta(self) -> *mut Page {
-        self.0.pages_meta.map_or(ptr::null_mut(), NonNull::as_ptr)
+        self.header()
+            .pages_meta
+            .map_or(ptr::null_mut(), NonNull::as_ptr)
     }
 
     /// The arena's main-heap page bitmaps, read-only after setup.
     #[inline(always)]
     pub(crate) fn pages_main_ptr(self) -> NonNull<ArenaPages> {
-        NonNull::from(&self.0.pages_main)
+        NonNull::from(&self.header().pages_main)
     }
 }
 

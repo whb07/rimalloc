@@ -262,11 +262,9 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
         ptr::addr_of_mut!((*page_raw).theap).write(NonNull::new(theap_raw));
         ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(local_id));
         ptr::addr_of_mut!((*page_raw).xthread_free).write(AtomicThreadFree::new(unowned));
-        ThreadHeapPtr::new_unchecked(theap_raw).fill_direct_pages(
-            bin,
-            bin,
-            PagePtr::new_unchecked(page_raw),
-        );
+        ThreadHeapPtr::new_unchecked(theap_raw)
+            .as_ref()
+            .fill_direct_pages(bin, bin, PagePtr::new_unchecked(page_raw));
         assert!(owner.probe().direct_available_page(bin).is_none());
 
         let free = BlockPtr::new_unchecked(ptr::addr_of_mut!(block));

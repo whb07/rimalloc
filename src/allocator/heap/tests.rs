@@ -16,8 +16,8 @@ fn with_thread_heap_ptr(heap: Option<HeapPtr>, tld: Option<TldPtr>, f: impl FnOn
     let raw = theap.as_mut_ptr();
     unsafe {
         let theap = ThreadHeapPtr::new_unchecked(raw);
-        theap.set_heap(heap);
-        theap.set_tld(tld);
+        theap.as_ref().set_heap(heap);
+        theap.as_ref().set_tld(tld);
         f(theap);
     }
 }

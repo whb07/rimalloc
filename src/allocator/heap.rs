@@ -760,13 +760,13 @@ impl HeapRef<'_> {
         // own `theap` for `self` is exclusively thread-local.
         if unsafe { thread_is_initialized() }
             && let Some(theap) = self.theap_peek()
-            && unsafe { theap.is_initialized() && theap.page_count() > 0 }
+            && unsafe { theap.as_ref().is_initialized() && theap.as_ref().page_count() > 0 }
         {
             for bin in 0..BIN_COUNT {
                 // SAFETY: `theap` is exclusively owned by the calling thread,
                 // so every page on its queues is live and cannot be unmapped
                 // concurrently.
-                let queue = unsafe { theap.page_queue(Bin::new_unchecked(bin as u16)) };
+                let queue = unsafe { theap.as_ref().page_queue(Bin::new_unchecked(bin as u16)) };
                 if unsafe { queue.contains(target_page) } {
                     return true;
                 }
@@ -802,10 +802,11 @@ impl HeapRef<'_> {
             return None;
         }
         let default_theap = default_theap_safe();
-        if !unsafe { default_theap.is_initialized() } {
+        if !unsafe { default_theap.as_ref().is_initialized() } {
             return None;
         }
-        let Some(theap) = (unsafe { create_theap(self.ptr(), default_theap.tld_local()) }) else {
+        let Some(theap) = (unsafe { create_theap(self.ptr(), default_theap.as_ref().tld_local()) })
+        else {
             error_message(
                 DiagnosticError::Corruption,
                 format_args!("unable to allocate memory for a thread local heap\n"),

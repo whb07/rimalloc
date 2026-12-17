@@ -33,7 +33,9 @@ pub(crate) unsafe fn done(theap: *mut ThreadHeap) {
         .unwrap_or_else(|| {
             let theap = unsafe { default_theap() };
             // A thread that is already released has the empty sentinel here.
-            alloc_debug_assert!(!unsafe { theap.is_initialized() } || unsafe { theap.is_main() });
+            alloc_debug_assert!(
+                !unsafe { theap.as_ref().is_initialized() } || unsafe { theap.is_main() }
+            );
             theap
         });
     unsafe { done_typed(default_theap) };
@@ -58,7 +60,7 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
 
     // The raw handle, not the proof's reference: this function frees the TLD.
     // SAFETY: a local thread heap's TLD is set until teardown, below.
-    let tld_ptr = unsafe { default_theap.ptr().tld_local() };
+    let tld_ptr = unsafe { default_theap.tld_local() };
     heap_main_stats().threads.decrease(1);
 
     // SAFETY: the TLD is live until this function frees it at the end.
@@ -111,7 +113,7 @@ impl ThreadHeapPtr {
                 GuardedSampler::from_clamped(size_min, size_max, sample_rate, sample_count);
             // SAFETY: the successful locality probe and caller contract keep the
             // heap live and its guarded sampler exclusively mutable.
-            unsafe { *theap.ptr().guarded_ptr() = sampler };
+            unsafe { *theap.guarded_ptr() = sampler };
         }
         #[cfg(not(feature = "guarded"))]
         {
@@ -141,9 +143,15 @@ impl ThreadHeapPtr {
             };
             let theap = theap.ptr();
             let policy = options::thread_heap_policy();
-            theap.set_allow_page_reclaim(policy.allow_page_reclaim());
-            theap.set_allow_page_abandon(policy.allow_page_abandon());
-            theap.set_page_full_retain(policy.page_full_retain());
+            theap
+                .as_ref()
+                .set_allow_page_reclaim(policy.allow_page_reclaim());
+            theap
+                .as_ref()
+                .set_allow_page_abandon(policy.allow_page_abandon());
+            theap
+                .as_ref()
+                .set_page_full_retain(policy.page_full_retain());
         }
     }
 }
@@ -241,7 +249,7 @@ impl TldPtr {
         alloc_debug_assert!(unsafe { default_theap() } == empty);
         // SAFETY: `empty` is the allocator's live sentinel and its initialized-state
         // probe is valid after all thread heaps have been removed.
-        alloc_debug_assert!(!unsafe { empty.is_initialized() });
+        alloc_debug_assert!(!unsafe { empty.as_ref().is_initialized() });
     }
 }
 
@@ -256,7 +264,7 @@ pub(crate) fn default_safe() -> ThreadHeapPtr {
     let theap = unsafe { default_theap() };
     // SAFETY: the allocator-owned TLS value is a static sentinel or live
     // current-thread heap whose heap-pointer field is readable for this probe.
-    if unsafe { theap.is_initialized() } {
+    if unsafe { theap.as_ref().is_initialized() } {
         return theap;
     }
     // Initialize this thread before repeating the allocator-owned TLS lookup.
@@ -268,7 +276,7 @@ pub(crate) fn default_safe() -> ThreadHeapPtr {
     // SAFETY: the post-initialization TLS value is either the live current-thread
     // default heap or the static empty sentinel, and its heap-pointer field is
     // readable for this assertion.
-    alloc_debug_assert!(unsafe { theap.is_initialized() });
+    alloc_debug_assert!(unsafe { theap.as_ref().is_initialized() });
     theap
 }
 
@@ -305,7 +313,7 @@ pub(super) fn init_default() -> Option<ThreadHeapPtr> {
     let theap = unsafe { default_theap() };
     // SAFETY: the TLS lookup returns live allocator metadata or the static
     // sentinel, whose initialized heap-pointer field is readable for this probe.
-    if unsafe { theap.is_initialized() } {
+    if unsafe { theap.as_ref().is_initialized() } {
         return Some(theap);
     }
     // The statically allocated thread heap serves one thread lifetime: the
@@ -324,7 +332,7 @@ pub(super) fn init_default() -> Option<ThreadHeapPtr> {
     // SAFETY: `None`, or the static, which is always readable and whose heap
     // pointer is only ever cleared, atomically.
     let theap = if let Some(static_theap) = static_theap
-        && unsafe { static_theap.is_initialized() }
+        && unsafe { static_theap.as_ref().is_initialized() }
     {
         static_theap
     } else {

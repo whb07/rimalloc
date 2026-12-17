@@ -209,11 +209,11 @@ impl PagePtr {
         }
 
         let theap = unsafe { default_theap() };
-        if !unsafe { theap.is_initialized() } {
+        if !unsafe { theap.as_ref().is_initialized() } {
             return;
         }
 
-        let stats = unsafe { &mut *theap.stats() };
+        let stats = unsafe { &mut *theap.as_ref().stats() };
         let bsize = unsafe { self.usable_block_size() };
         if bsize.get() <= LARGE_MAX_OBJ_SIZE {
             stats.malloc_normal.decrease(bsize.get());

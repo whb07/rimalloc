@@ -18,11 +18,15 @@ fn generic_allocations_keep_c_maintenance_cadence() {
         let warm = malloc_generic(None, 16, false).expect("warmup alloc");
         crate::allocator::free::free(warm.as_c_void());
         let theap = crate::allocator::init::default_theap();
-        assert!(theap.is_initialized());
+        assert!(theap.as_ref().is_initialized());
         let theap_raw = theap.as_ptr();
         let interval = crate::allocator::policy::CompatPolicy::generic_maintenance_interval().get();
-        let mut expected = ThreadHeapPtr::new_unchecked(theap_raw).generic_count();
-        let mut collect_count = ThreadHeapPtr::new_unchecked(theap_raw).generic_collect_count();
+        let mut expected = ThreadHeapPtr::new_unchecked(theap_raw)
+            .as_ref()
+            .generic_count();
+        let mut collect_count = ThreadHeapPtr::new_unchecked(theap_raw)
+            .as_ref()
+            .generic_collect_count();
         for i in 1..=2500usize {
             let size = [8192, 16384, 3000, 0, 4096, 1500, 65536][i % 7];
             let zero = i % 11 == 0;
@@ -61,11 +65,15 @@ fn generic_allocations_keep_c_maintenance_cadence() {
                 expected = 0;
             }
             assert_eq!(
-                ThreadHeapPtr::new_unchecked(theap_raw).generic_count(),
+                ThreadHeapPtr::new_unchecked(theap_raw)
+                    .as_ref()
+                    .generic_count(),
                 expected,
                 "generic count after allocation {i}"
             );
-            let now = ThreadHeapPtr::new_unchecked(theap_raw).generic_collect_count();
+            let now = ThreadHeapPtr::new_unchecked(theap_raw)
+                .as_ref()
+                .generic_collect_count();
             assert_eq!(
                 now != collect_count,
                 wrapped,
@@ -77,11 +85,11 @@ fn generic_allocations_keep_c_maintenance_cadence() {
             crate::allocator::free::free(p);
         }
         let empty = crate::allocator::init::empty_theap();
-        let before = empty.generic_count();
+        let before = empty.as_ref().generic_count();
         let p = malloc_generic(Some(empty), 8192, false).expect("empty sentinel alloc");
         crate::allocator::free::free(p.as_c_void());
         assert_eq!(
-            empty.generic_count(),
+            empty.as_ref().generic_count(),
             before,
             "the empty sentinel must not be counted"
         );
@@ -120,7 +128,10 @@ fn owner_frees_are_reused_first_and_calloc_still_zeroes() {
             #[cfg(feature = "guarded")]
             {
                 crate::allocator::init::thread_init();
-                (*crate::allocator::init::default_theap().guarded_ptr()).set_sample_rate(0);
+                (*crate::allocator::init::default_theap()
+                    .as_ref()
+                    .guarded_ptr())
+                .set_sample_rate(0);
             }
             let live: [*mut c_void; 8] =
                 core::array::from_fn(|_| crate::allocator::alloc::malloc(48));
@@ -183,7 +194,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         );
 
         let block_size = crate::allocator::scalar::BlockSize::new_unchecked(64);
-        let normal_queue = owner.ptr().page_queue(bin_from_block_size(block_size));
+        let normal_queue = owner.page_queue(bin_from_block_size(block_size));
         assert!(page_queue_is_valid(owner, normal_queue));
 
         let thread_id = crate::allocator::page::ThreadId::new(0x1000)
@@ -209,7 +220,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         assert_eq!(owner.ptr().page_queue_of(normal), normal_queue);
         assert_eq!(normal.queue(), normal_queue);
 
-        let huge_queue = owner.ptr().page_queue(Bin::HUGE);
+        let huge_queue = owner.page_queue(Bin::HUGE);
         let huge_block_size = crate::allocator::scalar::BlockSize::new_unchecked(
             LARGE_MAX_OBJ_SIZE + size_of::<usize>(),
         );
@@ -235,7 +246,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         assert_eq!(owner.ptr().page_queue_of(huge), huge_queue);
         assert_eq!(huge.queue(), huge_queue);
 
-        let full_queue = owner.ptr().page_queue(Bin::FULL);
+        let full_queue = owner.page_queue(Bin::FULL);
         let full_raw = full_page.as_mut_ptr();
         (*full_raw).theap = NonNull::new(theap_raw);
         (*full_raw).reserved = 1;
@@ -268,14 +279,15 @@ fn const_bin_sizes_and_direct_cache_ranges_partition_small_bins() {
             Some(bins::bin_block_size(bin)),
             unsafe {
                 empty
+                    .as_ref()
                     .page_queue(Bin::new_unchecked(bin as u16))
                     .block_size()
             }
             .map(crate::allocator::scalar::BlockSize::get)
         );
     }
-    assert!(unsafe { empty.page_queue(Bin::HUGE).is_huge() });
-    assert!(unsafe { empty.page_queue(Bin::FULL).is_full() });
+    assert!(unsafe { empty.as_ref().page_queue(Bin::HUGE).is_huge() });
+    assert!(unsafe { empty.as_ref().page_queue(Bin::FULL).is_full() });
 
     let max_direct = SMALL_SIZE_MAX / core::mem::size_of::<usize>();
     let mut covered = [false; crate::allocator::config::PAGES_DIRECT];

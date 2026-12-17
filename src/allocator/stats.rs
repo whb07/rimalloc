@@ -83,10 +83,10 @@ pub(crate) fn subproc_snapshot() -> LocalStats {
             let heap_stats = heap.stats();
             if thread_initialized
                 && let Some(theap) = heap.theap_peek()
-                && let Some(theap_heap) = theap.heap()
+                && let Some(theap_heap) = theap.as_ref().heap()
             {
                 alloc_debug_assert!(theap_heap == heap.ptr());
-                heap_stats.merge_local(&mut *theap.stats());
+                heap_stats.merge_local(&mut *theap.as_ref().stats());
             }
             stats.add_atomic(heap_stats);
         });
@@ -185,10 +185,10 @@ pub(crate) fn summary() -> StatsSummary {
             summary.merge(StatsSummary::from_atomic(heap.stats()));
             if thread_initialized
                 && let Some(theap) = heap.theap_peek()
-                && theap.is_initialized()
+                && theap.as_ref().is_initialized()
             {
                 // SAFETY: `theap` belongs exclusively to the calling thread.
-                summary.merge(StatsSummary::from_local(&*theap.stats()));
+                summary.merge(StatsSummary::from_local(&*theap.as_ref().stats()));
             }
         });
     }

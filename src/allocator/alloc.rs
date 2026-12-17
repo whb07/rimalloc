@@ -159,7 +159,6 @@ impl ThreadHeapLocal<'_> {
         padded: PaddedSize,
         zeroed: Zeroed,
     ) -> AllocatedBlock {
-        let theap_ptr = self.ptr();
         let page_ptr = available.page();
         let size = padded.get();
         #[cfg(debug_assertions)]
@@ -229,7 +228,7 @@ impl ThreadHeapLocal<'_> {
             // SAFETY: `self` grants exclusive current-thread access to its
             // live local statistics for this allocation.
             unsafe {
-                let stats = &mut *theap_ptr.stats();
+                let stats = &mut *self.stats();
                 stats.malloc_normal.increase(bsize);
                 stats.malloc_normal_count.increase(1);
                 let bin = bin_from_usable(usable_size).as_usize();
@@ -446,7 +445,7 @@ impl ThreadHeapProbe<'_> {
             // stable; preserve the original thread-id check.
             unsafe {
                 let tid = current_thread_id();
-                let owner_tid = self.ptr().tld_local().as_ref().thread_id();
+                let owner_tid = self.tld_local().as_ref().thread_id();
                 alloc_debug_assert!(owner_tid == 0 || owner_tid == tid);
             }
         }
@@ -522,7 +521,8 @@ impl ThreadHeapPtr {
             // small path reads but never writes.
             alloc_debug_assert!(
                 // SAFETY: the contract keeps `self` readable for the probe.
-                unsafe { self.is_initialized() } || ptr::eq(self.as_ptr(), THEAP_EMPTY.as_ptr())
+                unsafe { self.as_ref().is_initialized() }
+                    || ptr::eq(self.as_ptr(), THEAP_EMPTY.as_ptr())
             );
             // SAFETY: `self` under this contract is a live current-thread heap or a
             // sentinel, which a probe accepts; the request is bounded.
@@ -621,7 +621,7 @@ pub(crate) unsafe fn try_alloc_local_fast(
     // SAFETY: direct cache lookup touches only this thread heap's local page
     // pointer and its local `free` head, never taking locks or calling OS hooks.
     let (local_theap, available) = unsafe { probe.available_small_page(padded_lookup) }?;
-    alloc_debug_assert!(unsafe { theap_ptr.is_initialized() });
+    alloc_debug_assert!(unsafe { theap_ptr.as_ref().is_initialized() });
     // Verify alignment of the head free block (covers both `align > MAX_ALIGN_SIZE`
     // naturally-aligned classes like `(64, 64)` and padded classes where bin size may
     // exceed a power of two).

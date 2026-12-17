@@ -176,7 +176,7 @@ impl ThreadHeapProbe<'_> {
         // which the read-only sentinel never has.
         #[cfg(feature = "guarded")]
         let rate = unsafe {
-            let guarded_ptr = theap_ptr.guarded_ptr();
+            let guarded_ptr = theap_ptr.as_ref().guarded_ptr();
             let rate = (&*guarded_ptr).sample_rate();
             if rate != 0 {
                 (*guarded_ptr).set_sample_rate(0);
@@ -186,7 +186,7 @@ impl ThreadHeapProbe<'_> {
         let block = unsafe { theap_alloc(theap_ptr, size, zero) };
         #[cfg(feature = "guarded")]
         if rate != 0 {
-            unsafe { (*theap_ptr.guarded_ptr()).set_sample_rate(rate) };
+            unsafe { (*theap_ptr.as_ref().guarded_ptr()).set_sample_rate(rate) };
         }
         block
     }
@@ -503,7 +503,7 @@ impl ThreadHeapPtr {
             && (shrink == ShrinkPolicy::KeepInPlace || newsize >= size.div_ceil(2))
             && newsize > 0
             && p.addr().wrapping_add(offset).is_multiple_of(alignment)
-            && unsafe { Some(old.page().heap()) == theap_ptr.heap() }
+            && unsafe { Some(old.page().heap()) == theap_ptr.as_ref().heap() }
         {
             return Some(ReallocOutcome::InPlace {
                 block: AllocatedBlock::new(old.ptr().as_non_null(), size),

@@ -203,7 +203,9 @@ static MAIN_RANDOM_REINIT: ReentrantOnce = ReentrantOnce::new();
 unsafe fn reinit_main_random_if_weak() {
     // SAFETY: `THEAP_MAIN` is a live `'static` `SyncCell`.
     let theap = unsafe { ThreadHeapPtr::new_unchecked(THEAP_MAIN.as_ptr()) };
-    if MAIN_RANDOM_REINIT.is_done() || !is_main_thread_fast() || !unsafe { theap.is_initialized() }
+    if MAIN_RANDOM_REINIT.is_done()
+        || !is_main_thread_fast()
+        || !unsafe { theap.as_ref().is_initialized() }
     {
         return;
     }
@@ -212,7 +214,7 @@ unsafe fn reinit_main_random_if_weak() {
         // `THEAP_MAIN` is initialized, so mutating `THEAP_MAIN.random` cannot
         // race with concurrent worker threads.
         unsafe {
-            if !(*theap.random_ptr()).reinit_if_weak() {
+            if !(*theap.as_ref().random_ptr()).reinit_if_weak() {
                 warning_message(format_args!("unable to use secure randomness\n"));
             }
         }
@@ -417,11 +419,18 @@ mod tests {
         // SAFETY: process initialization has completed; these reads observe settled fields.
         unsafe {
             let theap = super::THEAP_MAIN.as_ptr();
-            assert!(ThreadHeapPtr::new_unchecked(theap).memid().is_static());
-            assert!((*ThreadHeapPtr::new_unchecked(theap).random_ptr()).is_initialized());
+            assert!(
+                ThreadHeapPtr::new_unchecked(theap)
+                    .as_ref()
+                    .memid()
+                    .is_static()
+            );
+            assert!((*ThreadHeapPtr::new_unchecked(theap).as_ref().random_ptr()).is_initialized());
             let retain = crate::allocator::options::thread_heap_policy().page_full_retain();
             assert_eq!(
-                ThreadHeapPtr::new_unchecked(theap).page_full_retain(),
+                ThreadHeapPtr::new_unchecked(theap)
+                    .as_ref()
+                    .page_full_retain(),
                 retain
             );
         }

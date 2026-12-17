@@ -279,7 +279,7 @@ pub(crate) mod recorder {
             let index = theap.queue_index(queue);
             let direct = match queue.block_size() {
                 Some(size) if size.get() <= SMALL_SIZE_MAX => {
-                    let page = theap.direct_page(direct_bin_from_size(size.get()));
+                    let page = theap.as_ref().direct_page(direct_bin_from_size(size.get()));
                     if page == empty_page() {
                         0
                     } else {
@@ -294,7 +294,7 @@ pub(crate) mod recorder {
                 queue.count(),
                 queue.first().map_or(0, |p| p.as_ptr().addr()),
                 direct,
-                theap.page_count(),
+                theap.as_ref().page_count(),
             ]
         };
         record(Op::LObs, &args);

@@ -242,7 +242,7 @@ impl OwnedAbandonedPage {
             // size selects its matching live queue, whose count remains stable under exclusive
             // local access.
             let within_limit = unsafe {
-                let pq = owner.ptr().page_queue(bin_from_block_size(block_size));
+                let pq = owner.page_queue(bin_from_block_size(block_size));
                 pq.count() <= max_reclaim
             };
             if !within_limit {
@@ -260,7 +260,9 @@ impl OwnedAbandonedPage {
         let active = unsafe {
             self.unabandon_from_arena(Some(owner));
             let active = self.reclaim_for(owner);
-            (*associated.stats()).pages_reclaim_on_free.increase(1);
+            (*associated.as_ref().stats())
+                .pages_reclaim_on_free
+                .increase(1);
             active
         };
         #[cfg(feature = "bench-diagnostics")]

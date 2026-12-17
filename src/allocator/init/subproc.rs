@@ -117,7 +117,7 @@ impl HeapPtr {
 impl ThreadHeapPtr {
     #[inline(never)]
     pub(crate) unsafe fn is_main(self) -> bool {
-        unsafe { self.heap() }.is_some_and(HeapPtr::is_main)
+        unsafe { self.as_ref().heap() }.is_some_and(HeapPtr::is_main)
     }
 }
 

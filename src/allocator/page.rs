@@ -161,7 +161,7 @@ impl PagePtr {
         let theap_ptr = unsafe { self.theap() };
         // SAFETY: the captured owner remains live and its local abandonment policy is stable under
         // the caller's exclusive heap mutation epoch.
-        let allow_page_abandon = unsafe { theap_ptr.allow_page_abandon() }
+        let allow_page_abandon = unsafe { theap_ptr.as_ref().allow_page_abandon() }
             && PROCESS_MULTI_THREADED.load(core::sync::atomic::Ordering::Relaxed);
         if allow_page_abandon {
             // SAFETY: the active page remains linked in the exact source queue with stable owner,
@@ -277,12 +277,14 @@ impl<'h> AllFreePage<'h, Active> {
             // is one of its queues.
             unsafe {
                 if STATS_ENABLED {
-                    (*theap_ptr.stats()).pages_retire.increase(1);
+                    (*theap_ptr.as_ref().stats()).pages_retire.increase(1);
                 }
                 let index = theap_ptr.queue_index(queue);
                 alloc_debug_assert!(index < BIN_FULL);
-                let (min, max) = theap_ptr.retired_bounds();
-                theap_ptr.set_retired_bounds(min.min(index), max.max(index));
+                let (min, max) = theap_ptr.as_ref().retired_bounds();
+                theap_ptr
+                    .as_ref()
+                    .set_retired_bounds(min.min(index), max.max(index));
             }
             alloc_debug_assert!(page_ptr.all_free());
             return;
@@ -389,7 +391,6 @@ impl HeapToken<'_> {
     // `&mut` is the token's exclusivity: it may free the heap's pages.
     #[allow(clippy::needless_pass_by_ref_mut)]
     pub(crate) fn collect_retired_pages(&mut self, force: bool) {
-        let theap_ptr = self.ptr();
         let (retired_min, retired_max) = self.retired_bounds();
         alloc_debug_assert!(retired_min <= BIN_FULL);
         alloc_debug_assert!(retired_max < BIN_FULL);
@@ -435,7 +436,7 @@ impl HeapToken<'_> {
         // SAFETY: the caller exclusively owns these live heap fields. All page epochs are complete, so
         // publishing the recomputed bounded range cannot access any page released during the scan.
         unsafe {
-            theap_ptr.set_retired_bounds(min, max);
+            self.set_retired_bounds(min, max);
         }
     }
 }
@@ -822,7 +823,7 @@ impl ThreadHeapPtr {
         // queue table with it rather than recomputing the bin.
         // SAFETY: the bin is bounded by `PagePtr::bin`, and the caller keeps the complete
         // initialized queue table live through its exact address projection.
-        let pq = unsafe { self.page_queue(bin) };
+        let pq = unsafe { self.as_ref().page_queue(bin) };
         // SAFETY: the caller keeps the page and selected queue classification metadata stable. Keeping
         // every repeated read in this assertion operand preserves its block-size, huge, then full
         // short-circuit order and assertion-only evaluation.
@@ -848,7 +849,6 @@ impl HeapToken<'_> {
     ) -> Option<ActivePage<'h>> {
         let queue = local_queue.queue();
         let block_size = local_queue.block_size();
-        let theap_ptr = self.ptr();
         let mut count = 0usize;
         let mut candidate_limit = 0usize;
         let mut page_full_retain =
@@ -919,7 +919,7 @@ impl HeapToken<'_> {
         }
 
         unsafe {
-            let stats = &mut *theap_ptr.stats();
+            let stats = &mut *self.stats();
             stats.page_searches.increase(count);
             stats.page_searches_count.increase(1);
         }
@@ -1055,9 +1055,8 @@ impl HeapToken<'_> {
         layout: LayoutRequest,
         page_alignment: Option<HugeAlignment>,
     ) -> Option<AvailablePage<'_>> {
-        let theap_ptr = self.ptr();
         // SAFETY: the proof keeps this heap's queue table initialized.
-        let Some(queue) = (unsafe { HugePageQueue::new(theap_ptr.page_queue(Bin::HUGE)) }) else {
+        let Some(queue) = (unsafe { HugePageQueue::new(self.page_queue(Bin::HUGE)) }) else {
             alloc_debug_assert!(false);
             return None;
         };
@@ -1080,7 +1079,7 @@ impl HeapToken<'_> {
             // returned page metadata stable. Preserve the second block-size read and bytes update before
             // the count update in one coherent statistics epoch.
             unsafe {
-                let stats = &mut *theap_ptr.stats();
+                let stats = &mut *self.stats();
                 stats.malloc_huge.increase(page.block_size().get());
                 stats.malloc_huge_count.increase(1);
             }
@@ -1360,7 +1359,7 @@ pub(crate) unsafe fn malloc_generic_entry(
     // SAFETY: an initialized heap is live and current-thread owned; the empty and wrong-thread
     // sentinels fail the check and take the full path below, which initializes the thread.
     if let Some(theap) = theap
-        && unsafe { theap.is_initialized() }
+        && unsafe { theap.as_ref().is_initialized() }
     {
         let scope = ThreadScope::new();
         // SAFETY: an initialized heap passed here is the current thread's, and the contract
@@ -1441,7 +1440,7 @@ pub(crate) unsafe fn resolve_theap_or_default(
     // SAFETY: the input contract limits `theap` to `None`, static allocator sentinels, or live
     // readable allocator metadata, so the initialization probe may read its heap pointer field.
     if let Some(theap) = theap
-        && unsafe { theap.is_initialized() }
+        && unsafe { theap.as_ref().is_initialized() }
     {
         return Some(theap);
     }
@@ -1451,7 +1450,7 @@ pub(crate) unsafe fn resolve_theap_or_default(
     let theap = unsafe { default_theap() };
     // SAFETY: the default lookup returns a static sentinel or live allocator thread heap, so
     // its heap pointer field is readable for this post-initialization check.
-    if !unsafe { theap.is_initialized() } {
+    if !unsafe { theap.as_ref().is_initialized() } {
         return None;
     }
     // SAFETY: preserve the original assertion-conditional second default-slot read after

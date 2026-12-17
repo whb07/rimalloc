@@ -880,7 +880,7 @@ impl HeapToken<'_> {
                 heap_ptr
                     .abandoned_count_cell(bin)
                     .fetch_sub(1, Ordering::Relaxed);
-                let stats = &mut *self.ptr().stats();
+                let stats = &mut *self.stats();
                 stats.pages_reclaim_on_alloc.increase(1);
                 stats.pages_abandoned.decrease(1);
                 OwnedAbandonedPage::arena_claimed_unchecked(page)
@@ -1214,7 +1214,7 @@ impl HeapToken<'_> {
         // registration now stabilizes the initialized page metadata used to select
         // and increment its exact page-bin counters.
         unsafe {
-            let stats = &mut *self.ptr().stats();
+            let stats = &mut *self.stats();
             stats.pages.increase(1);
             let stats_bin = page_ptr.stats_bin();
             stats.page_bins[stats_bin].increase(1);
@@ -1489,7 +1489,7 @@ impl<'h, S> AllFreePage<'h, S> {
             // SAFETY: the supplied current-thread stats owner remains live and
             // exclusively mutable; preserve bin-before-pages decrement order.
             unsafe {
-                let stats = &mut *current_theap.ptr().stats();
+                let stats = &mut *current_theap.stats();
                 stats.page_bins[stats_bin].decrease(1);
                 stats.pages.decrease(1);
             }
@@ -1621,7 +1621,7 @@ impl OwnedAbandonedPage {
                 return Err(self);
             };
 
-            let stats = &mut *theap_ptr.stats();
+            let stats = &mut *theap_ptr.as_ref().stats();
             stats.pages_reabandon_full.increase(1);
             stats.pages_abandoned.adjust_decrease(1);
             // Consume claimed ownership through publication or terminal release.

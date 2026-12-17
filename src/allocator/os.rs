@@ -227,7 +227,7 @@ unsafe fn aligned_hint(try_alignment: usize, size: usize) -> Option<NonNull<u8>>
             let theap = unsafe { default_theap() };
             // SAFETY: the lookup returned the current default-heap slot, whose
             // initialized-state field remains readable during this operation.
-            if !unsafe { theap.is_initialized() } {
+            if !unsafe { theap.as_ref().is_initialized() } {
                 return None;
             }
             // SAFETY: the initialized default heap is current-thread owned and

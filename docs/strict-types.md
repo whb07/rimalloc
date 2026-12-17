@@ -51,12 +51,20 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   is that heap's normal queue and carries its block size, and `HugeAlignment`
   (an `Alignment` above `PAGE_MAX_OVERALLOC_ALIGN`) is the only form a
   huge-page alignment takes, so neither is a caller obligation.
-- `ThreadHeapLocal<'t>` also reads the heap's own fields safely (owning heap,
-  retire bounds, collection counters, reclaim and abandon policy, queue
-  addresses): only the owner writes those fields, and heap destroy, the one
-  other writer, cannot run while the thread uses the heap
-  (`formal/Rimalloc/Proofs/HeapAccess.lean`). Counters that only steer
-  collection are written through the token.
+- A thread heap is read as `&ThreadHeap`: its fields are atomics, cells, or
+  fixed once it is published, so its accessors are ordinary `&self` methods.
+  Cells hold what only the owning thread writes (page count, retire bounds,
+  collection counters, policy, the direct page cache, each queue's links and
+  count); heap destroy, the one other writer, cannot run while the thread uses
+  the heap (`formal/Rimalloc/Proofs/HeapAccess.lean`). The list links, which
+  other threads rewire under the list locks, are cells only the lists reach.
+  `ThreadHeapLocal<'t>` and `ThreadHeapProbe<'t>` dereference to
+  `&ThreadHeap`; they keep the raw handle and lend the reference. Writes that
+  other code trusts stay `unsafe` (`set_page_count`, `fill_direct_pages`,
+  `set_retired_bounds`, `set_heap`, `set_tld`); policy and the collection
+  counters have safe setters. Code that holds only a `ThreadHeapPtr` (TLS
+  lookups, initialization, teardown) makes the one promise
+  `ThreadHeapPtr::as_ref` asks for.
 - A thread's local data is a plain `&'t Tld` from `ThreadHeapLocal::tld()`.
   Once a TLD is published only its thread-heap list (under its lock) and the
   main thread's id (an atomic) change, so its accessors are ordinary `&self`

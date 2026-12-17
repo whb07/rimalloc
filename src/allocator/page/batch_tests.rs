@@ -292,8 +292,9 @@ impl SamePageBlocks {
                 // filling a full 4096-block page never diverts a sampled block onto
                 // a separate guarded page mid-fill.
                 let theap = heap_ptr.theap().expect("heap has a thread heap").as_ptr();
-                *crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap).guarded_ptr() =
-                    crate::allocator::alloc::GuardedSampler::DISABLED;
+                *crate::allocator::thread_heap::ThreadHeapPtr::new_unchecked(theap)
+                    .as_ref()
+                    .guarded_ptr() = crate::allocator::alloc::GuardedSampler::DISABLED;
             }
             let first = heap_ptr
                 .alloc_with_usable(16, false)

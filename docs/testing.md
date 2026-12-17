@@ -93,4 +93,10 @@ scripts/check-docs.sh
   threads. Under Miri the platform layer serves OS memory from plain
   allocations (`src/pal/miri_memory.rs`), so a use of released memory, or of a
   reference that outlived what it points to, is reported.
+- `scripts/verify-commit.sh <commit>` verifies a commit on a snapshot worktree
+  under `target/verify/`, with the stages in parallel (tests, check scripts,
+  cross-target and trace builds, release feature tests, hot-path assembly
+  against the last verified commit, Miri under both borrow models, the Loom
+  models, trace replay and the Lean build), so the working tree stays free.
+  `--quick` checks the working tree itself in a few minutes.
 - `scripts/check-local.sh` runs the full local validation pipeline end to end.

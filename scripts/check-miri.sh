@@ -98,5 +98,13 @@ for filter in "${filters[@]}"; do
     exit 1
   fi
   printf 'selected %s runnable Miri tests for %s\n' "${selected_count}" "${filter}"
-  run env MIRIFLAGS="${MIRIFLAGS}" cargo +"${toolchain}" miri test --features std --lib "${filter}"
+  if [[ "${MIRI_ONE_RUN:-0}" == "0" ]]; then
+    run env MIRIFLAGS="${MIRIFLAGS}" cargo +"${toolchain}" miri test --features std --lib "${filter}"
+  fi
 done
+
+# One interpreter launch for every group: the same tests, several times faster.
+if [[ "${MIRI_ONE_RUN:-0}" != "0" ]]; then
+  run env MIRIFLAGS="${MIRIFLAGS}" \
+    cargo +"${toolchain}" miri test --features std --lib -- "${filters[@]}"
+fi

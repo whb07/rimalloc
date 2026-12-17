@@ -99,4 +99,8 @@ scripts/check-docs.sh
   against the last verified commit, Miri under both borrow models, the Loom
   models, trace replay and the Lean build), so the working tree stays free.
   `--quick` checks the working tree itself in a few minutes.
+- `scripts/verify-linux.sh <arm64|amd64>` runs the Linux tests and release
+  artifact checks in Docker on that snapshot. A change to the layout of `Page`
+  or `ThreadHeap` needs the amd64 run: the release interposition assembly that
+  hard-codes their offsets only builds there.
 - `scripts/check-local.sh` runs the full local validation pipeline end to end.

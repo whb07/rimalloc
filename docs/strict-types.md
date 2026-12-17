@@ -61,8 +61,10 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   `ThreadHeapLocal<'t>` and `ThreadHeapProbe<'t>` dereference to
   `&ThreadHeap`; they keep the raw handle and lend the reference. Writes that
   other code trusts stay `unsafe` (`set_page_count`, `fill_direct_pages`,
-  `set_retired_bounds`, `set_heap`, `set_tld`); policy and the collection
-  counters have safe setters. Code that holds only a `ThreadHeapPtr` (TLS
+  `set_heap`, `set_tld`); policy, the collection counters and the retire
+  bounds have safe setters. The retire bounds are a hint:
+  `collect_retired_pages` checks each bin they name, so no value can lead it
+  outside the normal queues. Code that holds only a `ThreadHeapPtr` (TLS
   lookups, initialization, teardown) makes the one promise
   `ThreadHeapPtr::as_ref` asks for.
 - A thread's local data is a plain `&'t Tld` from `ThreadHeapLocal::tld()`.

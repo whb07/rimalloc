@@ -479,11 +479,10 @@ impl ThreadHeap {
         (self.page_retired_min.get(), self.page_retired_max.get())
     }
 
-    /// # Safety
-    /// The bounds must cover normal bins only: `collect_retired_pages` indexes
-    /// the queue table with them unchecked.
+    /// The range of bins that may hold a page counting down to retirement. A
+    /// hint: `collect_retired_pages` checks each bin it names.
     #[inline(always)]
-    pub(crate) unsafe fn set_retired_bounds(&self, min: usize, max: usize) {
+    pub(crate) fn set_retired_bounds(&self, min: usize, max: usize) {
         self.page_retired_min.set(min);
         self.page_retired_max.set(max);
     }

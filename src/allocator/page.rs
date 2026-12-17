@@ -391,17 +391,21 @@ impl HeapToken<'_> {
     // `&mut` is the token's exclusivity: it may free the heap's pages.
     #[allow(clippy::needless_pass_by_ref_mut)]
     pub(crate) fn collect_retired_pages(&mut self, force: bool) {
+        // The bounds are a hint: a bin outside the normal queues holds no
+        // counting-down page (`AllFreePage::retire`) and is skipped.
         let (retired_min, retired_max) = self.retired_bounds();
-        alloc_debug_assert!(retired_min <= BIN_FULL);
-        alloc_debug_assert!(retired_max < BIN_FULL);
 
         let mut min = BIN_FULL;
         let mut max = 0usize;
         let local = self.local();
-        for bin in retired_min..=retired_max {
-            // SAFETY: only a normal queue's sole page counts down, so the
-            // retired bounds cover normal bins only (`AllFreePage::retire`).
-            let queue = unsafe { local.normal_queue_unchecked(bin) };
+        for bin in retired_min..=retired_max.min(BIN_FULL) {
+            let Some(queue) = u16::try_from(bin)
+                .ok()
+                .and_then(Bin::new)
+                .and_then(|bin| local.normal_queue(bin))
+            else {
+                continue;
+            };
             // SAFETY: the front page's capability ends with this iteration, and
             // the loop releases no page but it.
             let Some(front) = (unsafe { queue.pages() }).next() else {
@@ -433,11 +437,7 @@ impl HeapToken<'_> {
             max = max.max(bin);
         }
 
-        // SAFETY: the caller exclusively owns these live heap fields. All page epochs are complete, so
-        // publishing the recomputed bounded range cannot access any page released during the scan.
-        unsafe {
-            self.set_retired_bounds(min, max);
-        }
+        self.set_retired_bounds(min, max);
     }
 }
 

@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Report where production `unsafe` lives, module by module.
 
-`unsafe` is meant to live only in the trusted kernels listed in `KERNELS`
-(docs/unsafe-audit.md); every other module should reach zero and then carry
-`#![deny(unsafe_code)]`, which the compiler enforces. This script only
-reports: lexical counts are a guide to the remaining work, not a safety
-result.
+`unsafe` is meant to live only at the boundary (`BOUNDARY`: entry points, the
+OS and FFI, which cannot lose it) and in the trusted kernels listed in
+`KERNELS` (docs/unsafe-audit.md); every other module should reach zero and
+then carry `#![deny(unsafe_code)]`, which the compiler enforces. This script
+only reports: lexical counts are a guide to the remaining work, not a safety
+result. The figures that track what callers still have to promise are the
+allocator's own `unsafe fn` count (everything but the boundary), the places a
+capability is minted unchecked, and the places a capability is turned back
+into a raw handle (`.ptr().`).
 
     scripts/unsafe-report.py            per-module table, then totals
     scripts/unsafe-report.py --summary  totals only (for commit messages)
@@ -29,29 +33,17 @@ _layers = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_layers)
 production_source = _layers.production_source
 
-# Path prefixes (relative to the repository root) where `unsafe` is expected
-# to stay: where a fact enters the system or a proved protocol is encoded.
-KERNELS = (
-    # Page metadata: the `Page` struct, its field cells and page proofs.
-    "src/allocator/page/model.rs",
-    "src/allocator/page/cell.rs",
-    # Arena metadata, OS memory and the page map.
-    "src/allocator/arena/model.rs",
-    "src/allocator/arena/metadata.rs",
+# Path prefixes (relative to the repository root) where `unsafe` cannot go
+# away: a fact enters the system from outside it.
+BOUNDARY = (
+    # OS memory and the platform layer.
     "src/allocator/os.rs",
     "src/allocator/os/",
-    "src/allocator/page_map.rs",
     "src/pal/",
     # Process and thread initialization, TLS, token minting.
     "src/allocator/init.rs",
     "src/allocator/init/",
     "src/allocator/thread_local.rs",
-    # Blocks and free lists, and low-level containers.
-    "src/allocator/block.rs",
-    "src/allocator/block/",
-    "src/allocator/free/padding.rs",
-    "src/allocator/page/batch.rs",
-    "src/internal/",
     # Entry points: C ABI, the Rust API, platform exports, bench fixtures.
     "src/lib.rs",
     "src/safe/",
@@ -59,6 +51,35 @@ KERNELS = (
     "src/allocator/bench_diagnostics",
     "capi/src/",
 )
+
+# The allocator's own kernels: where a proved protocol is encoded.
+KERNELS = (
+    # Page metadata: the `Page` struct, the page proofs and their reads.
+    "src/allocator/page/model.rs",
+    "src/allocator/page/states.rs",
+    "src/allocator/page/access.rs",
+    # Arena metadata and the page map.
+    "src/allocator/arena/model.rs",
+    "src/allocator/arena/metadata.rs",
+    "src/allocator/page_map.rs",
+    # Blocks and free lists, and low-level containers.
+    "src/allocator/block.rs",
+    "src/allocator/block/",
+    "src/allocator/free/padding.rs",
+    "src/allocator/page/batch.rs",
+    "src/internal/",
+)
+
+# Capabilities whose unchecked constructors move an obligation to the caller.
+CAPABILITIES = (
+    "ThreadHeapLocal", "ThreadHeapProbe", "ActivePage", "LocalPage", "FullPage",
+    "AvailablePage", "AllFreePage", "OwnedAbandonedPage", "QueuedPage", "HeldPage",
+    "PageRef", "NormalPageQueue", "FullPageQueue", "LocalNormalQueue", "PageHandle",
+)  # fmt: skip
+MINT = re.compile(
+    rf"\b(?:{'|'.join(CAPABILITIES)})(?:::<[^>]*>)?::new_unchecked\(|\bHeapToken::new\("
+)
+RAW_ESCAPE = re.compile(r"\.ptr\(\)\s*\.")
 
 PATTERNS = {
     "fn": re.compile(r"\bunsafe\s+fn\b"),
@@ -79,6 +100,12 @@ def is_test_file(path: pathlib.Path) -> bool:
 
 def is_kernel(relative: str) -> bool:
     return relative.startswith(KERNELS)
+
+
+def side_of(relative: str) -> str:
+    if relative.startswith(BOUNDARY):
+        return "boundary"
+    return "kernel" if is_kernel(relative) else "outside"
 
 
 def module_files(path: pathlib.Path) -> list[pathlib.Path]:
@@ -102,6 +129,7 @@ def denies_unsafe(path: pathlib.Path) -> bool:
 def main() -> int:
     summary = "--summary" in sys.argv[1:]
     rows = []
+    mints = escapes = 0
     for source in SOURCES:
         for path in sorted(source.rglob("*.rs")):
             if is_test_file(path):
@@ -111,12 +139,14 @@ def main() -> int:
             counts = {name: len(p.findall(prod)) for name, p in PATTERNS.items()}
             relative = path.relative_to(ROOT).as_posix()
             rows.append((relative, counts, denies_unsafe(path)))
+            if side_of(relative) != "boundary":
+                mints += len(MINT.findall(prod))
+                escapes += len(RAW_ESCAPE.findall(prod))
 
-    totals = {"kernel": dict.fromkeys(PATTERNS, 0), "outside": dict.fromkeys(PATTERNS, 0)}
+    totals = {side: dict.fromkeys(PATTERNS, 0) for side in ("boundary", "kernel", "outside")}
     for relative, counts, _ in rows:
-        side = "kernel" if is_kernel(relative) else "outside"
         for name, n in counts.items():
-            totals[side][name] += n
+            totals[side_of(relative)][name] += n
 
     if not summary:
         print(f"{'module':58} {'fn':>5} {'block':>6} {'impl':>5}  kind")
@@ -125,7 +155,8 @@ def main() -> int:
         ):
             if not any(counts.values()) and not denied:
                 continue
-            kind = "kernel" if is_kernel(relative) else "deny" if denied else ""
+            side = side_of(relative)
+            kind = side if side != "outside" else "deny" if denied else ""
             print(
                 f"{relative:58} {counts['fn'] + counts['extern fn']:5d} "
                 f"{counts['block']:6d} {counts['impl/trait']:5d}  {kind}"
@@ -134,17 +165,21 @@ def main() -> int:
 
     def line(label: str, c: dict) -> str:
         return (
-            f"{label:8} unsafe fn {c['fn']:4d} (+{c['extern fn']} extern), "
+            f"{label:9} unsafe fn {c['fn']:4d} (+{c['extern fn']} extern), "
             f"blocks {c['block']:5d}, impl/trait {c['impl/trait']:3d}"
         )
 
-    every = {k: totals["kernel"][k] + totals["outside"][k] for k in PATTERNS}
+    every = {k: sum(totals[side][k] for side in totals) for k in PATTERNS}
+    own = {k: totals["kernel"][k] + totals["outside"][k] for k in PATTERNS}
     print(line("all", every))
+    print(line("boundary", totals["boundary"]))
     print(line("kernel", totals["kernel"]))
     print(line("outside", totals["outside"]))
+    print(line("allocator", own) + "  (kernel + outside)")
+    print(f"capability mints {mints}, raw `.ptr().` escapes {escapes}  (allocator)")
     denied = [r for r, _, d in rows if d]
     zero_outside = [
-        r for r, c, d in rows if not is_kernel(r) and not d and not any(c.values())
+        r for r, c, d in rows if side_of(r) == "outside" and not d and not any(c.values())
     ]
     print(f"deny(unsafe_code): {len(denied)} modules; "
           f"{len(zero_outside)} non-kernel modules already at zero without it")

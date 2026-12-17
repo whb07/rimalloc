@@ -25,14 +25,22 @@ value, not by wrapping and immediately reconstructing raw state.
 
 ## Kernels and `deny(unsafe_code)`
 
-Unsafe code belongs in a small set of kernel modules, where a fact enters the
-system or a protocol proved in `formal/` is encoded: page metadata, arena and
-OS memory with the page map, initialization and thread-local state, blocks and
-free lists, and the entry points. `KERNELS` in `scripts/unsafe-report.py`
-lists them. Every other module reaches zero unsafe and then carries
-`#![deny(unsafe_code)]`, so the compiler keeps it there; test modules that
-build fixtures may `#[allow(unsafe_code)]`. `scripts/unsafe-report.py` shows
-what remains outside the kernels.
+Unsafe code belongs in two places. The boundary is where a fact enters the
+system from outside and unsafe cannot go away: OS memory and the platform
+layer, initialization and thread-local state, and the entry points. The
+kernels are where a protocol proved in `formal/` is encoded: page metadata
+with its proofs, arena metadata and the page map, blocks and free lists.
+`BOUNDARY` and `KERNELS` in `scripts/unsafe-report.py` list them. Every other
+module reaches zero unsafe and then carries `#![deny(unsafe_code)]`, so the
+compiler keeps it there; test modules that build fixtures may
+`#[allow(unsafe_code)]`.
+
+`scripts/unsafe-report.py` shows what remains, and three figures for what
+callers still have to promise: the `unsafe fn` count of everything but the
+boundary, the unchecked capability constructors called, and the places a
+capability is turned back into a raw handle. `scripts/compare-release-assembly.py`
+compares two builds function by function when a refactor has to show what
+machine code moved.
 
 ## Safety documentation
 

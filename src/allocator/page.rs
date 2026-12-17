@@ -626,16 +626,15 @@ impl HeapToken<'_> {
             .map(HeapRef::ptr)
             .filter(|&heap| !heap.is_main());
         let page_ptr = page_uninit.ptr();
+        let page = page_uninit.held();
         // SAFETY: `page_uninit` is the sole capability for this live detached page. Publish the selected
         // heap field before its thread-heap owner, preserving the initialization order exactly.
         unsafe {
             page_ptr.set_heap(page_heap);
-            page_ptr.as_held().set_theap(Some(self.ptr()));
+            page.set_theap(Some(self.ptr()));
         }
 
-        // SAFETY: the registered fresh page's initialized start, reserved count, block size, and backing
-        // remain stable for this checked area projection after owner publication.
-        let Some(area) = (unsafe { page_ptr.as_live().area() }) else {
+        let Some(area) = page.area() else {
             alloc_debug_assert!(false);
             return Err(page_uninit);
         };
@@ -645,12 +644,9 @@ impl HeapToken<'_> {
             tracking::mem_noaccess(area.start().as_ptr(), area.byte_len());
         }
         #[cfg(debug_assertions)]
-        // SAFETY: the caller keeps the fresh page's initialized geometry and reserved count stable.
-        unsafe {
-            alloc_debug_assert!(
-                area.byte_len() / page_ptr.as_live().block_size().get() < (1usize << 16)
-            );
-            alloc_debug_assert!(page_ptr.as_live().reserved().get() > 0);
+        {
+            alloc_debug_assert!(area.byte_len() / page.block_size().get() < (1usize << 16));
+            alloc_debug_assert!(page.reserved().get() > 0);
         }
 
         if PADDING_ENABLED || ENCODE_FREELIST {
@@ -667,24 +663,22 @@ impl HeapToken<'_> {
         // SAFETY: the caller holds the sole fresh-page capability with all metadata and keys
         // initialized above; protocol publication is excluded until activation.
         unsafe {
-            alloc_debug_assert!(!page_ptr.as_held().theap_raw().is_null());
-            alloc_debug_assert!(
-                page_ptr.as_held().theap_raw() == page_ptr.as_held().theap().as_ptr()
-            );
-            alloc_debug_assert!(page_ptr.as_held().capacity().get() == 0);
-            alloc_debug_assert!(page_ptr.as_held().free().is_empty());
-            alloc_debug_assert!(page_ptr.as_held().used().get() == 0);
-            alloc_debug_assert!(page_ptr.as_live().is_owned());
+            alloc_debug_assert!(!page.theap_raw().is_null());
+            alloc_debug_assert!(page.theap_raw() == page.theap().as_ptr());
+            alloc_debug_assert!(page.capacity().get() == 0);
+            alloc_debug_assert!(page.free().is_empty());
+            alloc_debug_assert!(page.used().get() == 0);
+            alloc_debug_assert!(page.is_owned());
             alloc_debug_assert!(
                 page_ptr.thread_free_cell().load_relaxed()
                     == ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned,)
             );
             alloc_debug_assert!(page_ptr.queue_next().is_none());
             alloc_debug_assert!(page_ptr.queue_prev().is_none());
-            alloc_debug_assert!(page_ptr.as_held().retire_expire().is_none());
-            alloc_debug_assert!(!page_ptr.as_live().has_interior_pointers());
+            alloc_debug_assert!(page.retire_expire().is_none());
+            alloc_debug_assert!(!page.has_interior_pointers());
             if ENCODE_FREELIST || PADDING_ENABLED {
-                let keys = page_ptr.as_live().keys();
+                let keys = page.keys();
                 alloc_debug_assert!(keys.as_raw()[0] != 0);
                 alloc_debug_assert!(keys.as_raw()[1] != 0);
             }
@@ -693,7 +687,7 @@ impl HeapToken<'_> {
         // SAFETY: the caller exclusively owns the current-thread page's capacity/free-list mutation;
         // backing and commit callback state remain valid. Failure leaves the same Uninit capability.
         model_event!(@record_init page_ptr);
-        if unsafe { self.extend_page_free(page_ptr.as_held()) }.is_err() {
+        if unsafe { self.extend_page_free(page) }.is_err() {
             return Err(page_uninit);
         }
         // Successful extension established the initialized available list; the typed transition

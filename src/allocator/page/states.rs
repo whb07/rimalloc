@@ -84,12 +84,20 @@ impl<S> PageHandle<S> {
     pub(crate) fn ptr(&self) -> PagePtr {
         self.ptr
     }
+
+    /// The page, held by this capability while it is borrowed.
+    #[inline(always)]
+    pub(crate) fn held(&self) -> HeldPage<'_> {
+        // SAFETY: the handle's page is set up and exclusively held.
+        unsafe { HeldPage::new_unchecked(self.ptr) }
+    }
 }
 
 impl PageHandle<Uninit> {
     /// # Safety
-    /// `ptr` must identify exclusively held page metadata that has not yet been
-    /// initialized and is not represented by another page-state witness.
+    /// `ptr` must identify exclusively held page metadata whose geometry is set
+    /// up, that has no owner or free list yet, and that is not represented by
+    /// another page-state witness.
     #[inline(always)]
     pub(crate) unsafe fn new_unchecked(ptr: PagePtr) -> Self {
         Self {

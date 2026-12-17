@@ -106,7 +106,7 @@ impl ClaimedArenaSlices {
         let arena_slices = arena.slice_count();
         let Ok(range) = SliceRange::new(start, count, arena_slices) else {
             alloc_debug_assert!(false);
-            // SAFETY: the successful bitmap claim above owns this exact range,
+            // The successful bitmap claim above owns this exact range,
             // so failure to represent it must return those bits before exit.
             slices_free.set_range(start, count);
             return None;
@@ -825,23 +825,9 @@ impl HeapRef<'_> {
 impl<'t> HeapToken<'t> {
     /// Search the current heap's suitable arenas for a matching abandoned page and
     /// return its claimed ownership capability.
-    ///
-    /// # Safety
-    /// `self` must identify the current thread's live initialized thread heap, with
-    /// its heap/TLD association and heap arena-page table stable for this operation.
-    /// The heap, subprocess arena registry, matching arena metadata/backing, page
-    /// metadata, encoding keys, abandoned counters, and local stats must remain
-    /// live; the current thread must exclusively own local `theap` and stats
-    /// mutation. Teardown or non-protocol relinking must not race. Every page
-    /// selectable from the chosen abandoned bitmap must have this `block_size` and
-    /// a live arena MemId range of exactly `slice_count`; the abandoned, free,
-    /// committed, and dirty bitmaps must be initialized and cover that range.
-    /// Competing abandoned claims and remote frees may proceed only through their
-    /// atomic protocols. Callbacks and diagnostics reached while collecting the
-    /// claimed page must remain valid, non-reentrant for these objects, and
-    /// non-unwinding. A successful return is the sole ownership capability for the
-    /// claimed page; `None` retains no claim.
-    unsafe fn try_find_abandoned_page(
+    /// The pages of a bin all have its block size, which is at least
+    /// `block_size`; `slice_count` is only checked against in debug builds.
+    fn try_find_abandoned_page(
         &mut self,
         slice_count: SliceCount,
         block_size: BlockSize,
@@ -912,15 +898,12 @@ impl<'t> HeapToken<'t> {
         None
     }
 
-    /// # Safety
-    /// `self` must identify the current thread's live initialized thread heap, with exclusive local
-    /// access to its heap/TLD association and arena-page table. Its heap, TLD, subprocess arena registry,
-    /// page map, and any allocated arena or OS backing must remain live and stable through construction;
-    /// teardown or non-protocol relinking must not race. Stored arena commit and primitive OS callbacks,
-    /// including their opaque arguments, must remain valid for synchronous invocation and must not unwind.
-    /// `slice_count` must describe a nonzero page allocation, and `block_alignment` must be zero or a
-    /// valid allocator alignment; its value alone determines arena versus OS-aligned policy.
-    unsafe fn alloc_fresh_page_backing(
+    /// Arena slices when the request fits an arena (claimed from one of this
+    /// heap's arenas, reserving a new arena if needed), else an OS allocation
+    /// aligned for `block_alignment`. The page bit is set in the heap's table.
+    // `&mut` is the token's exclusivity: it changes the heap's page tables.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    fn alloc_fresh_page_backing(
         &mut self,
         slice_count: SliceCount,
         block_alignment: Option<Alignment>,
@@ -1042,17 +1025,9 @@ pub(super) fn page_block_start_offset_with(
 
 impl HeapToken<'_> {
     /// Allocate, initialize, register, and publish one fresh uninitialized page.
-    ///
-    /// # Safety
-    /// `self` must identify the current thread's live initialized thread heap, with
-    /// exclusive local access to page metadata initialization and stats publication.
-    /// `slice_count` must describe a nonzero allocation large enough for the requested
-    /// nonzero `block_size`; `block_alignment` must be zero or a valid allocator
-    /// alignment. The heap/TLD association, arena registry and page tables, page map,
-    /// allocator OS state, backing memory, and stored callbacks/arguments must remain
-    /// live and stable through rollback or publication. Synchronous callbacks must
-    /// not unwind; teardown and non-protocol metadata mutation must not race.
-    unsafe fn alloc_fresh_page(
+    /// The page's geometry is checked against `slice_count`: a request whose
+    /// blocks do not fit gives `None`.
+    fn alloc_fresh_page(
         &mut self,
         slice_count: SliceCount,
         block_size: BlockSize,
@@ -1064,10 +1039,7 @@ impl HeapToken<'_> {
         let os_align = block_alignment_raw > PAGE_MAX_OVERALLOC_ALIGN;
         let slice_count_usize = slice_count.get() as usize;
         let alloc_size = size_of_slices(slice_count_usize);
-        // SAFETY: the fresh-page contract is forwarded unchanged to the backing
-        // transaction, which returns sole rollback ownership on success.
-        let mut pending =
-            (unsafe { self.alloc_fresh_page_backing(slice_count, block_alignment, commit) })?;
+        let mut pending = self.alloc_fresh_page_backing(slice_count, block_alignment, commit)?;
         let slice_start = pending.start();
         let mut memid = pending.memid();
 
@@ -1091,6 +1063,21 @@ impl HeapToken<'_> {
                 unsafe { PagePtr::new_unchecked(slice_start.cast::<Page>()) },
                 page_block_start_offset(block_size, os_align),
             )
+        };
+
+        // The blocks must fit the slices: `slice_count` is the caller's.
+        let reserved = if os_align {
+            1
+        } else {
+            alloc_size.saturating_sub(block_start) / block_size_raw
+        };
+        let fits = block_size_raw
+            .checked_mul(reserved)
+            .and_then(|bytes| bytes.checked_add(block_start))
+            .is_some_and(|end| end <= alloc_size);
+        let Some(reserved) = u16::try_from(reserved).ok().filter(|&r| r > 0 && fits) else {
+            alloc_debug_assert!(false);
+            return None;
         };
 
         let mut commit_size = CommittedBytes::new(0);
@@ -1142,19 +1129,13 @@ impl HeapToken<'_> {
                 };
             }
         }
-        let reserved = if os_align {
-            1
-        } else {
-            (alloc_size - block_start) / block_size_raw
-        };
-        alloc_debug_assert!(reserved > 0 && u16::try_from(reserved).is_ok());
 
         // SAFETY: the pending transaction exclusively owns this live page metadata
         // location. The checked layout values initialize its coupled reserved,
         // start, block-size, commit, MemId, and zero-state fields before registration.
         unsafe {
             page_ptr.set_up_geometry(
-                ReservedBlockCount::new(reserved as u16),
+                ReservedBlockCount::new(reserved),
                 slice_start.add(block_start),
                 block_size_raw,
                 NonZeroUsize::new(commit_size.get()),
@@ -1273,9 +1254,7 @@ impl HeapToken<'_> {
         slice_count: SliceCount,
         block_size: BlockSize,
     ) -> Option<ArenaPageAllocation<'h>> {
-        // SAFETY: the regular-allocation contract supplies the live thread heap,
-        // registry, arena backing, and atomic abandoned-page claim epoch.
-        if let Some(page) = unsafe { self.try_find_abandoned_page(slice_count, block_size) } {
+        if let Some(page) = self.try_find_abandoned_page(slice_count, block_size) {
             return Some(ArenaPageAllocation::Claimed(page));
         }
 
@@ -1284,11 +1263,7 @@ impl HeapToken<'_> {
             // Allocator OS configuration is initialized and stable for this
             // policy read during fresh-page selection.
             || options::page_commit_on_demand().commits_up_front(os::has_overcommit());
-        // SAFETY: the regular-allocation contract keeps the current thread heap,
-        // backing transaction, page map, and callbacks live; zero alignment selects
-        // ordinary page geometry for this checked size-class slice count.
-        let page_uninit =
-            (unsafe { self.alloc_fresh_page(slice_count, block_size, None, commit) })?;
+        let page_uninit = self.alloc_fresh_page(slice_count, block_size, None, commit)?;
         alloc_debug_assert!(
             page_uninit
                 .held()
@@ -1320,11 +1295,7 @@ impl HeapToken<'_> {
         let full_size = info_size.checked_add(block_size_raw)?;
         let slice_count = slices_for_size(full_size);
         let slice_count = SliceCount::from_usize(slice_count)?;
-        // SAFETY: the singleton-allocation contract keeps the current thread heap,
-        // backing transaction, page map, and callbacks live for this derived slice
-        // count and caller-validated optional alignment.
-        let page_uninit =
-            (unsafe { self.alloc_fresh_page(slice_count, block_size, block_alignment, true) })?;
+        let page_uninit = self.alloc_fresh_page(slice_count, block_size, block_alignment, true)?;
         alloc_debug_assert!(page_uninit.held().reserved().get() == 1);
         // SAFETY: the singleton-allocation contract keeps the current thread heap
         // and returned registered page stable through consuming init-or-cleanup.
@@ -1432,8 +1403,6 @@ impl AllFreePage<'_, Abandoned> {
             stats.pages.decrease(1);
         }
 
-        // SAFETY: the page's initialized full flag remains stable; short circuiting
-        // preserves the original debug-gate-before-full-read order.
         if DEBUG_MODE
             && !page_ptr.is_full()
             && let Some(membership) = arena_membership.as_ref()

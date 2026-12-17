@@ -225,10 +225,8 @@ impl ThreadHeapLocal<'_> {
         unsafe { tracking::mem_undefined(block, track_size) };
 
         if STATS_ENABLED && bsize <= LARGE_MAX_OBJ_SIZE {
-            // SAFETY: `self` grants exclusive current-thread access to its
-            // live local statistics for this allocation.
-            unsafe {
-                let stats = &mut *self.stats();
+            {
+                let stats = self.stats();
                 stats.malloc_normal.increase(bsize);
                 stats.malloc_normal_count.increase(1);
                 let bin = bin_from_usable(usable_size).as_usize();

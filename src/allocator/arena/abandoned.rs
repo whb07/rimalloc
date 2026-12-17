@@ -246,9 +246,7 @@ impl OwnedAbandonedPage {
             // `Heap::owns` never miss or leak OS pages.
             unsafe { heap_ptr.push_os_abandoned(page_ptr.ptr()) };
         }
-        // SAFETY: current_theap is the live current-thread stats owner and this
-        // transition has exclusive non-atomic access to its counter.
-        unsafe { (*current_theap.stats()).pages_abandoned.increase(1) };
+        current_theap.stats().pages_abandoned.increase(1);
         // SAFETY: active claimed page ownership is carried through all bitmap,
         // list, and stats publication; competing mutation is excluded and
         // current_theap remains live for release.
@@ -329,9 +327,7 @@ impl OwnedAbandonedPage {
         }
 
         if let Some(current_theap) = current_theap {
-            // SAFETY: `current_theap` is the live current-thread stats owner and this
-            // transition exclusively updates its non-atomic abandoned count.
-            unsafe { (*current_theap.stats()).pages_abandoned.decrease(1) };
+            current_theap.stats().pages_abandoned.decrease(1);
         } else {
             // Without a current local owner, the heap's shared counter.
             heap_ptr.stats().pages_abandoned.decrease(1);

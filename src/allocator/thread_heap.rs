@@ -24,7 +24,7 @@ use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{
     Bin, DiagnosticError, DirectBin, EffectiveSize, NumaNode, PaddedSize, PageFullRetain,
 };
-use crate::allocator::stats::{AtomicStatCounter, LocalStats};
+use crate::allocator::stats::{AtomicStatCounter, ThreadStats};
 use crate::internal::alloc_debug_assert;
 use crate::internal::atomic::AllocMutex;
 use crate::internal::intrusive::{IntrusiveLinks, IntrusiveList, Link};
@@ -75,7 +75,7 @@ pub struct ThreadHeap {
     pages_free_direct: Cell<[Option<NonNull<Page>>; PAGES_DIRECT]>,
     pages: [PageQueue; BIN_COUNT],
     memid: MemId,
-    stats: UnsafeCell<LocalStats>,
+    stats: ThreadStats,
 }
 
 impl Tld {
@@ -163,7 +163,7 @@ impl ThreadHeap {
             pages_free_direct: Cell::new([Some(empty_page); PAGES_DIRECT]),
             pages: crate::allocator::init::page_queues_empty(),
             memid: MemId::static_mem(),
-            stats: UnsafeCell::new(LocalStats::new()),
+            stats: ThreadStats::new(),
         }
     }
 }
@@ -410,11 +410,10 @@ impl ThreadHeap {
         }
     }
 
-    /// The thread's statistics; only its owner (or teardown) may use the
-    /// pointer.
+    /// The thread's own statistics, which it updates through this reference.
     #[inline(always)]
-    pub(crate) fn stats(&self) -> *mut LocalStats {
-        self.stats.get()
+    pub(crate) fn stats(&self) -> &ThreadStats {
+        &self.stats
     }
 
     #[inline(always)]
@@ -1103,7 +1102,7 @@ impl ThreadHeapPtr {
             };
             heap.as_ref()
                 .stats()
-                .merge_local(&mut *self.as_ref().stats());
+                .merge_local(&mut self.as_ref().stats().take());
         }
     }
 
@@ -1308,7 +1307,7 @@ impl ThreadHeapPtr {
                     page_ptr.set_queue_prev(None);
                     page_ptr.set_in_full(false);
                     page_ptr.set_theap(None);
-                    (*self.as_ref().stats()).pages_abandoned.increase(1);
+                    self.as_ref().stats().pages_abandoned.increase(1);
                     if !page_ptr.memid().is_arena() {
                         heap_ptr.as_ref().push_os_abandoned(page_ptr);
                     }
@@ -1408,7 +1407,7 @@ impl ThreadHeapPtr {
         unsafe {
             heap.as_ref()
                 .stats()
-                .merge_local(&mut *self.as_ref().stats());
+                .merge_local(&mut self.as_ref().stats().take());
             heap_list.unlink(self.as_non_null());
             tld_list.unlink(self.as_non_null());
             self.as_ref().set_tld(None);

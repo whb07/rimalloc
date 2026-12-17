@@ -260,7 +260,9 @@ impl OwnedAbandonedPage {
         let active = unsafe {
             self.unabandon_from_arena(Some(owner));
             let active = self.reclaim_for(owner);
-            (*associated.as_ref().stats())
+            associated
+                .as_ref()
+                .stats()
                 .pages_reclaim_on_free
                 .increase(1);
             active

@@ -162,9 +162,7 @@ impl HeapToken<'_> {
         // SAFETY: tracking observes the live initialized guarded allocation before
         // it is published to the caller.
         unsafe { tracking::malloc(p, obj_size, zero) };
-        // SAFETY: the token is this thread's exclusive use of its live heap, so
-        // this epoch exclusively updates its guarded stats.
-        let stats = unsafe { &mut *self.stats() };
+        let stats = self.stats();
         stats.malloc_guarded_count.increase(1);
         if STATS_ENABLED {
             // `ThreadHeapLocal::alloc_from_page` only accounts `malloc_requested`

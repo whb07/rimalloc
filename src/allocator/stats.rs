@@ -58,7 +58,7 @@ mod counters;
 #[cfg(rimalloc_os_process)]
 mod render;
 
-pub(crate) use counters::{AtomicStatCounter, AtomicStats, LocalStats};
+pub(crate) use counters::{AtomicStatCounter, AtomicStats, LocalStats, ThreadStats};
 #[cfg(rimalloc_os_process)]
 pub(crate) use counters::{StatCount, StatCounter};
 #[cfg(rimalloc_os_process)]
@@ -86,7 +86,7 @@ pub(crate) fn subproc_snapshot() -> LocalStats {
                 && let Some(theap_heap) = theap.as_ref().heap()
             {
                 alloc_debug_assert!(theap_heap == heap.ptr());
-                heap_stats.merge_local(&mut *theap.as_ref().stats());
+                heap_stats.merge_local(&mut theap.as_ref().stats().take());
             }
             stats.add_atomic(heap_stats);
         });
@@ -188,7 +188,7 @@ pub(crate) fn summary() -> StatsSummary {
                 && theap.as_ref().is_initialized()
             {
                 // SAFETY: `theap` belongs exclusively to the calling thread.
-                summary.merge(StatsSummary::from_local(&*theap.as_ref().stats()));
+                summary.merge(StatsSummary::from_local(&theap.as_ref().stats().snapshot()));
             }
         });
     }

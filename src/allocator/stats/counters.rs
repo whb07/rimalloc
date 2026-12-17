@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+use core::cell::Cell;
 use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
@@ -93,6 +94,79 @@ impl StatCounter {
         if src.total != 0 {
             self.total += src.total;
         }
+    }
+}
+
+/// A [`StatCount`] its one thread updates through a shared reference: a
+/// thread heap's own statistics.
+#[derive(Debug, Default)]
+#[repr(transparent)]
+pub(crate) struct CellCount(Cell<StatCount>);
+
+impl CellCount {
+    pub(crate) const fn new() -> Self {
+        Self(Cell::new(StatCount::ZERO))
+    }
+
+    #[inline]
+    pub(crate) fn increase(&self, amount: usize) {
+        let mut count = self.0.get();
+        count.increase(amount);
+        self.0.set(count);
+    }
+
+    #[inline]
+    pub(crate) fn decrease(&self, amount: usize) {
+        let mut count = self.0.get();
+        count.decrease(amount);
+        self.0.set(count);
+    }
+
+    #[inline]
+    pub(crate) fn adjust_decrease(&self, amount: usize) {
+        let mut count = self.0.get();
+        count.adjust_decrease(amount);
+        self.0.set(count);
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> StatCount {
+        self.0.get()
+    }
+
+    /// The count so far, leaving zero.
+    #[inline]
+    pub(crate) fn take(&self) -> StatCount {
+        self.0.replace(StatCount::ZERO)
+    }
+}
+
+/// A [`StatCounter`] its one thread updates through a shared reference.
+#[derive(Debug, Default)]
+#[repr(transparent)]
+pub(crate) struct CellCounter(Cell<StatCounter>);
+
+impl CellCounter {
+    pub(crate) const fn new() -> Self {
+        Self(Cell::new(StatCounter::ZERO))
+    }
+
+    #[inline]
+    pub(crate) fn increase(&self, amount: usize) {
+        let mut counter = self.0.get();
+        counter.increase(amount);
+        self.0.set(counter);
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> StatCounter {
+        self.0.get()
+    }
+
+    /// The count so far, leaving zero.
+    #[inline]
+    pub(crate) fn take(&self) -> StatCounter {
+        self.0.replace(StatCounter::ZERO)
     }
 }
 
@@ -294,6 +368,51 @@ macro_rules! define_stats_structs {
             }
         }
 
+        /// A thread heap's own statistics: the fields of [`LocalStats`] as
+        /// cells, which the owning thread updates through a shared reference.
+        #[derive(Debug)]
+        pub(crate) struct ThreadStats {
+            $(pub $field: define_stats_structs!(@cell_ty $kind),)*
+            pub malloc_bins: [CellCount; BIN_HUGE + 1],
+            pub page_bins: [CellCount; BIN_HUGE + 1],
+        }
+
+        impl ThreadStats {
+            pub(crate) const fn new() -> Self {
+                Self {
+                    $($field: define_stats_structs!(@cell_zero $kind),)*
+                    malloc_bins: [const { CellCount::new() }; BIN_HUGE + 1],
+                    page_bins: [const { CellCount::new() }; BIN_HUGE + 1],
+                }
+            }
+
+            /// The statistics so far.
+            pub(crate) fn snapshot(&self) -> LocalStats {
+                let mut out = LocalStats::new();
+                $(out.$field = self.$field.get();)*
+                for (dst, src) in out.malloc_bins.iter_mut().zip(self.malloc_bins.iter()) {
+                    *dst = src.get();
+                }
+                for (dst, src) in out.page_bins.iter_mut().zip(self.page_bins.iter()) {
+                    *dst = src.get();
+                }
+                out
+            }
+
+            /// The statistics so far, leaving zeroes.
+            pub(crate) fn take(&self) -> LocalStats {
+                let mut out = LocalStats::new();
+                $(out.$field = self.$field.take();)*
+                for (dst, src) in out.malloc_bins.iter_mut().zip(self.malloc_bins.iter()) {
+                    *dst = src.take();
+                }
+                for (dst, src) in out.page_bins.iter_mut().zip(self.page_bins.iter()) {
+                    *dst = src.take();
+                }
+                out
+            }
+        }
+
         /// Shared interior-mutable atomic statistics stored on subprocesses and heaps.
         #[derive(Debug)]
         pub(crate) struct AtomicStats {
@@ -359,6 +478,10 @@ macro_rules! define_stats_structs {
     (@local_ty counter) => { StatCounter };
     (@local_zero count) => { StatCount::ZERO };
     (@local_zero counter) => { StatCounter::ZERO };
+    (@cell_ty count) => { CellCount };
+    (@cell_ty counter) => { CellCounter };
+    (@cell_zero count) => { CellCount::new() };
+    (@cell_zero counter) => { CellCounter::new() };
     (@atomic_ty count) => { AtomicStatCount };
     (@atomic_ty counter) => { AtomicStatCounter };
     (@atomic_zero count) => { AtomicStatCount::new() };

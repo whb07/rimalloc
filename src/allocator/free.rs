@@ -213,7 +213,7 @@ impl PagePtr {
             return;
         }
 
-        let stats = unsafe { &mut *theap.as_ref().stats() };
+        let stats = unsafe { theap.as_ref().stats() };
         let bsize = unsafe { self.usable_block_size() };
         if bsize.get() <= LARGE_MAX_OBJ_SIZE {
             stats.malloc_normal.decrease(bsize.get());

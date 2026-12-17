@@ -58,6 +58,9 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   count); heap destroy, the one other writer, cannot run while the thread uses
   the heap (`formal/Rimalloc/Proofs/HeapAccess.lean`). The list links, which
   other threads rewire under the list locks, are cells only the lists reach.
+  A thread's own statistics are cell counters (`ThreadStats`), updated
+  through `ThreadHeap::stats()` without `unsafe`; `take` and `snapshot` turn
+  them into a plain `LocalStats` for merging and reporting.
   `ThreadHeapLocal<'t>` and `ThreadHeapProbe<'t>` dereference to
   `&ThreadHeap`; they keep the raw handle and lend the reference. Writes that
   other code trusts stay `unsafe` (`set_page_count`, `fill_direct_pages`,

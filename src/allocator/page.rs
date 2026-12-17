@@ -277,7 +277,7 @@ impl<'h> AllFreePage<'h, Active> {
             // is one of its queues.
             unsafe {
                 if STATS_ENABLED {
-                    (*theap_ptr.as_ref().stats()).pages_retire.increase(1);
+                    theap_ptr.as_ref().stats().pages_retire.increase(1);
                 }
                 let index = theap_ptr.queue_index(queue);
                 alloc_debug_assert!(index < BIN_FULL);
@@ -918,11 +918,9 @@ impl HeapToken<'_> {
             }
         }
 
-        unsafe {
-            let stats = &mut *self.stats();
-            stats.page_searches.increase(count);
-            stats.page_searches_count.increase(1);
-        }
+        let stats = self.stats();
+        stats.page_searches.increase(count);
+        stats.page_searches_count.increase(1);
 
         let page = page_candidate.and_then(|candidate| {
             if !candidate.held().has_immediate_free() {
@@ -1075,14 +1073,9 @@ impl HeapToken<'_> {
         alloc_debug_assert!(page.is_huge());
         alloc_debug_assert!(page.is_singleton());
         if STATS_ENABLED {
-            // SAFETY: the caller exclusively owns the live current-thread heap statistics and keeps the
-            // returned page metadata stable. Preserve the second block-size read and bytes update before
-            // the count update in one coherent statistics epoch.
-            unsafe {
-                let stats = &mut *self.stats();
-                stats.malloc_huge.increase(page.block_size().get());
-                stats.malloc_huge_count.increase(1);
-            }
+            let stats = self.stats();
+            stats.malloc_huge.increase(page.block_size().get());
+            stats.malloc_huge_count.increase(1);
         }
         active.try_available().ok()
     }

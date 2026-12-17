@@ -217,9 +217,7 @@ impl ThreadHeapLocal<'_> {
         }
 
         if STATS_ENABLED {
-            // SAFETY: the caller exclusively owns this live current-thread heap's statistics. Preserve
-            // the pages-extended counter update before any free-list or capacity publication.
-            unsafe { (*self.stats()).pages_extended.increase(1) };
+            self.stats().pages_extended.increase(1);
         }
 
         if extend < MIN_SLICES || !SECURE_MODE {
@@ -246,11 +244,7 @@ impl ThreadHeapLocal<'_> {
             crate::allocator::model_trace::capacity(page_ptr)
         );
         if STATS_ENABLED {
-            // SAFETY: capacity publication is complete and the caller still exclusively owns the live
-            // heap statistics. Preserve the page-committed byte update after capacity.
-            unsafe {
-                (*self.stats()).page_committed.increase(extend * bsize);
-            }
+            self.stats().page_committed.increase(extend * bsize);
         }
 
         // No area-wide tracking here: page initialization already marked the whole

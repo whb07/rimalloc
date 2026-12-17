@@ -110,8 +110,8 @@ impl PageHandle<Uninit> {
     /// The returned proof is not tied to a heap token: the caller must not use it
     /// past its own borrow of `_owner`'s token.
     #[inline(always)]
-    pub(crate) unsafe fn initialize<'h>(self, _owner: ThreadHeapLocal) -> ActivePage<'h> {
-        unsafe { ActivePage::new_unchecked(self.ptr) }
+    pub(crate) unsafe fn initialize<'h>(self, _owner: ThreadHeapLocal) -> DetachedPage<'h> {
+        unsafe { DetachedPage::new_unchecked(self.ptr) }
     }
 
     /// Consume a fresh page whose initialization failed after its owner was
@@ -139,6 +139,9 @@ pub(crate) enum Active {}
 pub(crate) enum Full {}
 #[derive(Debug)]
 pub(crate) enum Abandoned {}
+/// Owned by a thread heap of this thread and linked in no queue.
+#[derive(Debug)]
+pub(crate) enum Detached {}
 
 macro_rules! define_page_witness {
     // A proof about a page of the current thread's heap, valid while the heap
@@ -153,6 +156,12 @@ macro_rules! define_page_witness {
         impl $name<'_> {
             /// # Safety
             #[doc = $doc]
+            ///
+            /// For as long as the proof lives, what [`HeapToken::new`] asks
+            /// for must hold for the page's heap, whether or not a token was
+            /// made: the operations on a proof rely on it.
+            ///
+            /// [`HeapToken::new`]: crate::allocator::thread_heap::HeapToken::new
             #[inline(always)]
             pub(crate) unsafe fn new_unchecked(page: PagePtr) -> Self {
                 Self(page, PhantomData)
@@ -220,6 +229,11 @@ macro_rules! define_page_witness {
 define_page_witness!(
     ActivePage<'h>,
     "`page` must be live, initialized, exclusively thread-owned, in its own (normal or huge) queue, and not currently full, destroyed, or abandoned. It may be counting down to retirement."
+);
+
+define_page_witness!(
+    DetachedPage<'h>,
+    "`page` must be live and set up, owned by a live thread heap of the current thread (the one its thread-heap field names), linked in no queue, and have its in-full flag clear."
 );
 
 /// A [`LocalPage`] classified by its in-full flag ([`LocalPage::classify`]).
@@ -314,10 +328,13 @@ impl<S> OwnedAbandonedPage<S> {
     /// non-full active metadata ready for insertion. The page must not yet be
     /// linked in a target queue, and concurrent teardown must remain excluded.
     #[inline(always)]
-    pub(crate) unsafe fn into_reclaimed<'h>(self, _target: ThreadHeapLocal<'_>) -> ActivePage<'h> {
+    pub(crate) unsafe fn into_reclaimed<'h>(
+        self,
+        _target: ThreadHeapLocal<'_>,
+    ) -> DetachedPage<'h> {
         // SAFETY: the caller completed the pre-enqueue ownership/list transfer;
-        // the page is exclusively active and ready for target-queue insertion.
-        unsafe { ActivePage::new_unchecked(self.page()) }
+        // the page is owned by `_target` and ready for target-queue insertion.
+        unsafe { DetachedPage::new_unchecked(self.page()) }
     }
 }
 define_page_witness!(
@@ -400,7 +417,9 @@ impl<'h> ActivePage<'h> {
             Err(self)
         }
     }
+}
 
+impl<'h> DetachedPage<'h> {
     /// Complete the externally performed detach-and-owner-clear transition.
     ///
     /// # Safety
@@ -426,19 +445,6 @@ impl<'h> FullPage<'h> {
         } else {
             Err(self)
         }
-    }
-
-    /// Complete a raw full-queue removal that cleared the page's full flag.
-    ///
-    /// # Safety
-    /// This page must remain live, initialized, and current-thread owned after being removed from
-    /// its full queue. Its queue links must be empty, its full flag must be clear, and the caller
-    /// must exclusively own the detach/state transition while excluding relink or teardown.
-    #[inline(always)]
-    pub(crate) unsafe fn into_active_after_detach(self) -> ActivePage<'h> {
-        // SAFETY: raw queue removal completed the full-to-detached-active metadata transition;
-        // consuming Full leaves one replacement Active capability for the same page.
-        unsafe { ActivePage::new_unchecked(self.page()) }
     }
 }
 
@@ -700,6 +706,21 @@ impl OwnedAbandonedPage {
     }
 }
 
+impl<'h> AllFreePage<'h, Detached> {
+    /// # Safety
+    /// `page` must have no block in use.
+    #[inline(always)]
+    pub(super) unsafe fn detached_unchecked(page: DetachedPage<'h>) -> Self {
+        Self {
+            page: PageHandle {
+                ptr: page.page(),
+                _state: PhantomData,
+            },
+            _heap: PhantomData,
+        }
+    }
+}
+
 impl<'h> AllFreePage<'h, Full> {
     /// # Safety
     /// `page` must be a full-queue page whose blocks are all free.
@@ -712,21 +733,6 @@ impl<'h> AllFreePage<'h, Full> {
             },
             _heap: PhantomData,
         }
-    }
-
-    /// Complete a raw full-queue removal that cleared the page's full flag.
-    ///
-    /// # Safety
-    /// This all-free page must remain live, initialized, and current-thread owned after being
-    /// removed from its full queue. Its queue links must be empty, its full flag must be clear,
-    /// and the caller must exclusively own the detach/state transition while excluding relink or
-    /// teardown.
-    #[inline(always)]
-    pub(crate) unsafe fn into_active_after_detach(self) -> AllFreePage<'h, Active> {
-        // SAFETY: raw queue removal completed the full-to-detached-active metadata transition;
-        // consuming the full all-free witness leaves one active all-free capability for the same
-        // live page.
-        unsafe { AllFreePage::active_unchecked(ActivePage::new_unchecked(self.page())) }
     }
 }
 

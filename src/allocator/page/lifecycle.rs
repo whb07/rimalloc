@@ -6,7 +6,7 @@ use crate::allocator::model_trace::model_event;
 use crate::allocator::options::error_message;
 use crate::allocator::page::detach_local_free_batch;
 use crate::allocator::page::{
-    BatchValidationError, FullPage, LocalPage, OwnedAbandonedPage, PageFreeListOwner, PagePtr,
+    BatchValidationError, FullPage, LocalPage, OwnedAbandonedPage, PageFreeListOwner,
 };
 use crate::allocator::scalar::DiagnosticError;
 use crate::internal::alloc_debug_assert;
@@ -121,19 +121,6 @@ impl<'h> FullPage<'h> {
     pub(crate) fn collect_free_lists(&self, force: bool) {
         // SAFETY: a full page is held by the current thread's heap.
         unsafe { LocalPage::new_unchecked(self.page()) }.collect_free_lists(force);
-    }
-}
-
-impl PagePtr {
-    /// # Safety
-    /// `self` must point to page metadata owned by the current thread heap. Owned
-    /// abandoned pages must use `OwnedAbandonedPage::collect_free_lists` instead.
-    #[inline(never)]
-    pub(crate) unsafe fn collect_free_lists(self, force: bool) {
-        unsafe {
-            let local_page = LocalPage::new_unchecked(self);
-            local_page.collect_free_lists(force);
-        }
     }
 }
 

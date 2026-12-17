@@ -13,8 +13,8 @@ use super::heap::{HeapMeta, HeapPtr, MainHeap, OwnedHeap, Subproc};
 use super::layout::AllocatedBlock;
 use super::memid::{self, MemId};
 use super::page::{
-    self, AtomicPageThreadId, DestroyedPage, FullPageQueue, NormalPageQueue, OwnedAbandonedPage,
-    Page, PagePtr, PageQueue, PageQueueKind, PageQueuePtr, PageStart, PageThreadId, queues, states,
+    self, AtomicPageThreadId, DestroyedPage, NormalPageQueue, OwnedAbandonedPage, Page, PagePtr,
+    PageQueue, PageQueueKind, PageQueuePtr, PageStart, PageThreadId, queues, states,
 };
 use super::ptr::{OsMemPtr, SliceStart, UserPtr};
 use super::scalar::{
@@ -139,8 +139,7 @@ fn witness_wrappers_match_pointer_layout() {
     assert_layout!(MainHeap, HeapPtr);
     assert_layout!(OwnedHeap, HeapPtr);
     assert_layout!(NormalPageQueue, PageQueuePtr);
-    assert_layout!(queues::HugePageQueue, PageQueuePtr);
-    assert_layout!(FullPageQueue, PageQueuePtr);
+    assert_layout!(queues::FullPageQueue, PageQueuePtr);
 }
 
 #[test]

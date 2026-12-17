@@ -348,11 +348,11 @@ fn detach_and_owner_clear_transitions_preserve_one_page_capability() {
 
         let full = expect_full(LocalPage::new_unchecked(page_ptr));
         ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
-        let active = full.into_active_after_detach();
-        assert_eq!(active.page().as_ptr(), page_raw);
+        assert_eq!(full.page().as_ptr(), page_raw);
+        let detached = DetachedPage::new_unchecked(page_ptr);
 
         ptr::addr_of_mut!((*page_raw).xthread_id).write(AtomicPageThreadId::new(abandoned.raw()));
-        let owned = active.into_owned_abandoned_after_owner_clear();
+        let owned = detached.into_owned_abandoned_after_owner_clear();
         assert_eq!(owned.page().as_ptr(), page_raw);
 
         let mut active_page = MaybeUninit::<Page>::zeroed();
@@ -400,9 +400,7 @@ fn local_active_classification_refines_all_free_without_duplicating_identity() {
         let full_all_free = expect_full(LocalPage::new_unchecked(PagePtr::new_unchecked(full_raw)))
             .try_mark_all_free()
             .expect("zero-used full page refines to all-free");
-        ptr::addr_of_mut!((*full_raw).xthread_id).write(AtomicPageThreadId::new(local.raw()));
-        let active_all_free = full_all_free.into_active_after_detach();
-        assert_eq!(active_all_free.page().as_ptr(), full_raw);
+        assert_eq!(full_all_free.page().as_ptr(), full_raw);
     }
 }
 

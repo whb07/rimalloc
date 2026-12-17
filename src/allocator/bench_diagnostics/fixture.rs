@@ -174,7 +174,7 @@ impl PageBatchBenchFixture {
     pub(super) unsafe fn run(&self) -> bool {
         let page = self.page();
         if self.kind == PageBatchKind::Force {
-            unsafe { page.collect_free_lists(true) };
+            unsafe { LocalPage::new_unchecked(page) }.collect_free_lists(true);
             return true;
         }
         let owner = unsafe { LocalPage::new_unchecked(page) };

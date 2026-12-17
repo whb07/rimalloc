@@ -19,7 +19,7 @@ use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{self, error_message};
 use crate::allocator::os::{self, OsAllocation};
 use crate::allocator::page::{
-    AbandonedDisposition, ActivePage, AllFreePage, ArenaClaimed, DestroyedPage, HeldPage,
+    AbandonedDisposition, AllFreePage, ArenaClaimed, DestroyedPage, DetachedPage, HeldPage,
     LARGE_MAX_OBJ_SIZE, LARGE_PAGE_SIZE, MEDIUM_MAX_OBJ_SIZE, MEDIUM_PAGE_SIZE, OwnedAbandonedPage,
     PAGE_OSPAGE_BLOCK_ALIGN2, Page, PageAbandonOutcome, PageHandle, PagePtr, SMALL_MAX_OBJ_SIZE,
     SMALL_PAGE_SIZE, Uninit, bin_from_block_size,
@@ -1235,7 +1235,7 @@ impl HeapToken<'_> {
 #[must_use = "the page-state capability must be consumed by the page allocator"]
 pub(crate) enum ArenaPageAllocation<'h> {
     Claimed(OwnedAbandonedPage<ArenaClaimed>),
-    Active(ActivePage<'h>),
+    Fresh(DetachedPage<'h>),
 }
 
 impl<'h> ArenaPageAllocation<'h> {
@@ -1244,7 +1244,7 @@ impl<'h> ArenaPageAllocation<'h> {
     fn held(&self) -> HeldPage<'_> {
         match self {
             Self::Claimed(page) => page.held(),
-            Self::Active(page) => page.held(),
+            Self::Fresh(page) => page.held(),
         }
     }
 }
@@ -1261,7 +1261,10 @@ impl HeapToken<'_> {
     /// teardown state must remain stable through initialization or cleanup.
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
-    unsafe fn finish_fresh_page<'h>(&mut self, page: PageHandle<Uninit>) -> Option<ActivePage<'h>> {
+    unsafe fn finish_fresh_page<'h>(
+        &mut self,
+        page: PageHandle<Uninit>,
+    ) -> Option<DetachedPage<'h>> {
         // SAFETY: the caller proves `self` is the live current-thread owner and
         // `page` is its registered uninitialized-page capability.
         match unsafe { self.init_page(page) } {
@@ -1325,7 +1328,7 @@ impl HeapToken<'_> {
         );
         // SAFETY: the regular-allocation contract keeps the current thread heap
         // and returned registered page stable through consuming init-or-cleanup.
-        unsafe { self.finish_fresh_page(page_uninit) }.map(ArenaPageAllocation::Active)
+        unsafe { self.finish_fresh_page(page_uninit) }.map(ArenaPageAllocation::Fresh)
     }
 
     /// The token carries the rest of what it needs: an exclusive current-thread
@@ -1355,7 +1358,7 @@ impl HeapToken<'_> {
         alloc_debug_assert!(page_uninit.held().reserved().get() == 1);
         // SAFETY: the singleton-allocation contract keeps the current thread heap
         // and returned registered page stable through consuming init-or-cleanup.
-        unsafe { self.finish_fresh_page(page_uninit) }.map(ArenaPageAllocation::Active)
+        unsafe { self.finish_fresh_page(page_uninit) }.map(ArenaPageAllocation::Fresh)
     }
 
     /// The token carries the rest of what it needs: an exclusive current-thread

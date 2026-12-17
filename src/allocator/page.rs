@@ -48,15 +48,14 @@ pub(crate) use model::{
     FreePathKind, Page, PageBlockLayout, PageBlockRange, PageOwnerId, PagePtr, ThreadId, empty_page,
 };
 pub(crate) use queues::{
-    FullPageQueue, HugePageQueue, LocalNormalQueue, NormalPageQueue, PageQueue, PageQueueKind,
-    PageQueuePtr,
+    LocalNormalQueue, NormalPageQueue, PageQueue, PageQueueKind, PageQueuePtr,
 };
 use queues::{NormalQueue, QueuedPage};
 pub(crate) use states::{
     AbandonedDisposition, AbandonedPage, Active, ActivePage, AllFreePage, ArenaClaimed,
-    AvailablePage, DestroyedPage, ForeignPage, FreeRouteSnapshot, Full, FullPage, LocalClass,
-    LocalPage, OwnedAbandonedPage, PageAbandonOutcome, PageFreeListOwner, PageHandle,
-    RemoteFreeTransition, Uninit,
+    AvailablePage, DestroyedPage, Detached, DetachedPage, ForeignPage, FreeRouteSnapshot, Full,
+    FullPage, LocalClass, LocalPage, OwnedAbandonedPage, PageAbandonOutcome, PageFreeListOwner,
+    PageHandle, RemoteFreeTransition, Uninit,
 };
 #[cfg(test)]
 mod tests;
@@ -79,28 +78,11 @@ pub const MAX_ALLOC_SIZE: usize = isize::MAX as usize;
 
 impl<'h> FullPage<'h> {
     /// Move a full page back to its owning heap's normal block-size queue.
-    ///
-    /// # Safety
-    /// `self` must identify a live initialized current-thread page linked in its owning heap's
-    /// full queue and marked full. The heap must disallow page abandonment and its association,
-    /// full queue, target block-size queue, page geometry, and direct-page cache must remain live
-    /// and stable. The caller must exclusively own local queue links, counts, cache entries, and
-    /// the full-flag transition, excluding relink, non-protocol metadata mutation, and page/heap
-    /// teardown. Protocol atomic remote-free publication remains permitted.
     #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn move_from_full_queue(self) -> ActivePage<'h> {
-        // SAFETY: the caller-proven full-page epoch keeps the page, owner, source/target queues,
-        // and direct cache live under exclusive local mutation. The temporary flag clear is
-        // restored before constructing the linked-full witness; consuming it moves the page and
-        // clears the flag once.
-        unsafe {
-            let page = self.held();
-            alloc_debug_assert!(page.is_in_full());
-            // C asserts the theap cannot abandon; here a full page may also have been kept while
-            // the process had one thread (`PROCESS_MULTI_THREADED`).
-            self.into_queued().unfull()
-        }
+    pub(crate) fn move_from_full_queue(self) -> ActivePage<'h> {
+        alloc_debug_assert!(self.held().is_in_full());
+        self.into_queued().unfull()
     }
 }
 
@@ -127,65 +109,38 @@ impl HeapToken<'_> {
         unsafe {
             while let Some(first) = full_queue.as_ref().first() {
                 let full = FullPage::new_unchecked(first);
-                let _ = LocalClass::Full(full).abandon(full_queue, true);
+                let _ = LocalClass::Full(full).abandon(true);
             }
         }
     }
 }
 
-impl PagePtr {
-    /// Move an unavailable active page to the full queue or abandon it according to heap policy.
-    ///
-    /// # Safety
-    /// `self` must identify a live initialized active current-thread page linked in `pq`, its
-    /// owning source queue (the matching normal block-size queue or huge-page queue). The page
-    /// must have no immediately available blocks. The heap, source/full queues, page geometry,
-    /// free-list metadata, direct cache, statistics, and arena backing must remain live and
-    /// stable. The caller must exclusively own local queue/page/heap mutation, excluding relink,
-    /// non-protocol mutation, and teardown; protocol atomic remote-free publication remains
-    /// permitted. If abandonment is enabled, stored arena callbacks and arguments reached
-    /// synchronously must remain valid, must not incompatibly reenter these page/heap queues, and
-    /// must not unwind.
+impl ActivePage<'_> {
+    /// Move this page, which has no block available now, to its heap's full
+    /// queue, or abandon it when the heap's policy says so.
     #[inline]
-    unsafe fn move_to_full_queue(self, pq: PageQueuePtr) {
-        // SAFETY: the caller keeps this live active page and exact source queue stable. Preserve
-        // the source-queue, immediate-availability, then first full-state assertion reads exactly.
-        unsafe {
-            alloc_debug_assert!(pq == self.queue());
-            alloc_debug_assert!(!self.as_held().has_immediate_free());
-            alloc_debug_assert!(!self.as_live().is_in_full());
-        }
-
-        // SAFETY: the caller-proven current-thread ownership keeps the page association live and
-        // stable for this owner snapshot after the assertion-only reads.
-        let theap_ptr = unsafe { self.as_held().theap() };
-        // SAFETY: the captured owner remains live and its local abandonment policy is stable under
-        // the caller's exclusive heap mutation epoch.
-        let allow_page_abandon = unsafe { theap_ptr.as_ref().allow_page_abandon() }
+    pub(crate) fn move_to_full_queue(self) {
+        let page = self.held();
+        alloc_debug_assert!(!page.has_immediate_free());
+        alloc_debug_assert!(!page.is_in_full());
+        // SAFETY: an active page is owned, and its owning thread heap is live.
+        let allow_page_abandon = unsafe { page.theap().as_ref() }.allow_page_abandon()
             && PROCESS_MULTI_THREADED.load(core::sync::atomic::Ordering::Relaxed);
         if allow_page_abandon {
-            // SAFETY: the active page remains linked in the exact source queue with stable owner,
-            // geometry, backing, and remote-free state. Consume Active through the complete abandon
-            // or terminal-release transition, then do not access the page again in this branch.
-            unsafe {
-                let active = ActivePage::new_unchecked(self);
-                let _ = LocalClass::Active(active).abandon(pq, true);
-            }
-        } else if !unsafe {
-            // SAFETY: only the non-abandon path performs this original second full-state read; the
-            // live current-thread page remains stable under exclusive local queue mutation.
-            self.as_live().is_in_full()
-        } {
-            // SAFETY: the non-full active page remains linked in its exact compatible normal or
-            // huge source queue. Consume the linked Active capability through the move to the
-            // owner's full queue, then collect only through the returned Full capability.
-            unsafe {
-                let active = ActivePage::new_unchecked(self);
-                alloc_debug_assert!(pq == active.page().queue());
-                let full = active.into_queued().into_full();
-                full.collect_free_lists(false);
-            }
+            // SAFETY: callbacks reached by abandonment follow the heap
+            // token's contract (`HeapToken::new`), which this page proof borrows.
+            let _ = unsafe { LocalClass::Active(self).abandon(true) };
+        } else {
+            self.into_queued().into_full().collect_free_lists(false);
         }
+    }
+
+    /// [`Self::move_to_full_queue`], out of line: the generic fast path moves
+    /// a large-block page it just filled, as C's generic path does.
+    #[cold]
+    #[inline(never)]
+    fn move_to_full_cold(self) {
+        self.move_to_full_queue();
     }
 }
 
@@ -193,41 +148,21 @@ impl QueuedPage<'_, NormalQueue> {
     /// Move this page, which has no block available now, to its heap's full
     /// queue, or abandon it when the heap's policy says so.
     pub(crate) fn move_to_full_queue(self) {
-        // SAFETY: the page is an active page of the current heap linked in its
-        // normal queue; callbacks reached by abandonment follow the heap
-        // token's contract (`HeapToken::new`).
-        unsafe { self.page().move_to_full_queue(self.normal_queue().ptr()) };
+        self.into_active().move_to_full_queue();
     }
 }
 
 impl<'h> AllFreePage<'h, Active> {
-    /// Detach an all-free active page from its owning source queue and release it terminally.
+    /// Unlink an all-free active page from its queue and release it.
     ///
     /// # Safety
-    /// `self` must represent a live initialized registered current-thread page with zero used
-    /// blocks, linked in `queue`, with a stable owner association, geometry, MemId, page-map/arena
-    /// registration, backing, keys, free lists, and thread-free claim. `queue` must be the owning
-    /// compatible normal or huge source queue. The caller must exclusively own local queue links,
-    /// counts, direct cache, page metadata, heap statistics, and release, excluding competing
-    /// claim, relink, non-protocol mutation, and page/heap/TLD/subprocess/arena teardown; protocol
-    /// atomic remote-free publication remains permitted. Stored release, purge, or commit
-    /// callbacks and their arguments reached synchronously must remain valid and must not unwind.
-    /// The page capability is consumed and the returned identity must not be used to access
-    /// released metadata.
-    pub(crate) unsafe fn free_from_normal(self, queue: NormalPageQueue) -> DestroyedPage {
-        // SAFETY: the caller-proven all-free page remains linked in this exact live source queue
-        // under exclusive local mutation. Clear auxiliary classification, detach once, then consume
-        // the sole all-free capability through terminal arena release without later page access.
-        unsafe {
-            let page_ptr = self.held();
-            alloc_debug_assert!(queue.ptr().contains(page_ptr.ptr()));
-            alloc_debug_assert!(page_ptr.all_free());
-
-            page_ptr.set_has_interior_pointers(false);
-            queue.ptr().remove(page_ptr.ptr());
-
-            self.free_detached()
-        }
+    /// As for [`AllFreePage::free_detached`].
+    pub(crate) unsafe fn free_from_normal(self) -> DestroyedPage {
+        alloc_debug_assert!(self.held().all_free());
+        // SAFETY: no block of an all-free page is in use, interior or not.
+        unsafe { self.held().set_has_interior_pointers(false) };
+        // SAFETY: forwarded from the caller.
+        unsafe { self.unlink().free_detached() }
     }
 
     /// Retire a sole all-free normal page, or release it immediately when it cannot be retained.
@@ -291,52 +226,28 @@ impl<'h> AllFreePage<'h, Active> {
             return;
         }
 
-        // SAFETY: preflight kept the live queue and all-free page stable; this branch consumes the
-        // original witness through queue removal and terminal release, with no later page access.
-        unsafe {
-            let queue = NormalPageQueue::new_unchecked(queue);
-            let _ = self.free_from_normal(queue);
-        }
+        // SAFETY: forwarded from the caller.
+        let _ = unsafe { self.free_from_normal() };
     }
 }
 
 impl<'h> AllFreePage<'h, Full> {
-    /// Detach an all-free full page from its owning full queue and release it terminally.
+    /// Unlink an all-free full page from the full queue and release it.
     ///
     /// # Safety
-    /// `self` must represent a live initialized registered current-thread page with zero used
-    /// blocks, linked in `queue` and marked full, with a stable owner association, geometry,
-    /// MemId, page-map/arena registration, backing, keys, free lists, and thread-free claim.
-    /// `queue` must be its owning heap's live full queue. The caller must exclusively own local
-    /// queue links, counts, direct cache, full flag, page metadata, heap statistics, and release,
-    /// excluding competing claim, relink, non-protocol mutation, and
-    /// page/heap/TLD/subprocess/arena teardown; protocol atomic remote-free publication remains
-    /// permitted. Stored release, purge, or commit callbacks and their arguments reached
-    /// synchronously must remain valid and must not unwind. The page capability is consumed and
-    /// the returned identity must not be used to access released metadata.
+    /// As for [`AllFreePage::free_detached`].
     #[cold]
     #[inline(never)]
-    pub(crate) unsafe fn free_from_full(self, queue: FullPageQueue) -> DestroyedPage {
-        // SAFETY: the caller-proven all-free full page remains linked in this exact live full
-        // queue under exclusive local mutation. Clear auxiliary classification, detach the original
-        // witness once, then consume it through terminal arena release without constructing an
-        // alias or later accessing the page.
-        unsafe {
-            let page_ptr = self.held();
-            alloc_debug_assert!(queue.ptr() == page_ptr.ptr().queue());
-            alloc_debug_assert!(page_ptr.all_free());
-
-            page_ptr.set_has_interior_pointers(false);
-            queue.ptr().remove(page_ptr.ptr());
-
-            // SAFETY: the raw full-queue removal above cleared both queue links and the full flag
-            // while retaining current-thread ownership and the original all-free capability.
-            self.into_active_after_detach().free_detached()
-        }
+    pub(crate) unsafe fn free_from_full(self) -> DestroyedPage {
+        alloc_debug_assert!(self.held().all_free());
+        // SAFETY: no block of an all-free page is in use, interior or not.
+        unsafe { self.held().set_has_interior_pointers(false) };
+        // SAFETY: forwarded from the caller.
+        unsafe { self.unlink().free_detached() }
     }
 }
 
-impl<'h, S> AllFreePage<'h, S> {
+impl<'h> AllFreePage<'h, Detached> {
     /// Consume a queue-detached all-free page through terminal arena release.
     ///
     /// # Safety
@@ -427,7 +338,7 @@ impl HeapToken<'_> {
                 }
                 if let Ok(all_free) = front.into_active().try_mark_all_free() {
                     // SAFETY: the all-free page is linked in `queue`, its own normal queue.
-                    let _ = unsafe { all_free.free_from_normal(queue.queue()) };
+                    let _ = unsafe { all_free.free_from_normal() };
                 } else {
                     alloc_debug_assert!(false);
                 }
@@ -443,114 +354,73 @@ impl HeapToken<'_> {
 }
 
 impl<'h> LocalClass<'h> {
-    /// Detach and abandon a current-thread page, or terminally release it when collection makes every
-    /// block free.
+    /// Unlink and abandon a current-thread page, or release it when collection
+    /// finds every block free.
     ///
     /// # Safety
-    /// `self` must identify a live initialized current-thread page linked in `queue`, whose
-    /// variant matches its active/full state. The caller must exclusively own local queue links, page
-    /// lists and metadata, owner association, heap statistics, and the abandon transition. Page
-    /// geometry, backing, keys, MemId, page-map/arena publication, the owning heap, and its nonnull TLD
-    /// must remain live and stable. Protocol atomic remote-free publication is permitted, but competing
-    /// claim, queue relink, non-protocol mutation, and page/heap/TLD/subprocess/arena teardown must not
-    /// race this call. Stored release, purge, or commit callbacks and their arguments must remain valid
-    /// for synchronous invocation, must not incompatibly reenter and mutate this page, queue, or heap,
-    /// and must not unwind. The input capability is consumed; the result reports whether arena abandon
-    /// publication retained the page or terminal release destroyed it.
-    pub(crate) unsafe fn abandon(
-        self,
-        queue: PageQueuePtr,
-        retain_theap_hint: bool,
-    ) -> PageAbandonOutcome {
+    /// As for [`AllFreePage::free_detached`]. With `retain_theap_hint`, the
+    /// page's former thread heap must outlive the page's abandoned state.
+    pub(crate) unsafe fn abandon(self, retain_theap_hint: bool) -> PageAbandonOutcome {
         let scope = ThreadScope::new();
         let page_ptr = match &self {
             Self::Active(page) => page.page(),
             Self::Full(page) => page.page(),
         };
-        // SAFETY: the caller keeps this live locally owned page and its free-list metadata stable
-        // while protocol remote frees are collected and the terminal all-free decision is
-        // snapshotted.
-        let all_free = unsafe {
-            page_ptr.collect_free_lists(false);
-            page_ptr.as_held().all_free()
+        // SAFETY: either class is a page of the current thread's heap.
+        unsafe { LocalPage::new_unchecked(page_ptr) }.collect_free_lists(false);
+        let detached = match self {
+            Self::Full(page) => match page.try_mark_all_free() {
+                Ok(all_free) => {
+                    // SAFETY: forwarded from the caller.
+                    let _ = unsafe { all_free.free_from_full() };
+                    return PageAbandonOutcome::Destroyed;
+                }
+                Err(page) => page.unlink(),
+            },
+            Self::Active(page) => match page.try_mark_all_free() {
+                Ok(all_free) => {
+                    // SAFETY: forwarded from the caller.
+                    let _ = unsafe { all_free.free_from_normal() };
+                    return PageAbandonOutcome::Destroyed;
+                }
+                Err(page) => page.unlink(),
+            },
         };
-        if all_free {
-            // SAFETY: the caller-proven queue/page epoch remains exclusive. Each arm consumes the
-            // all-free capability through queue removal and terminal release, with no later page
-            // use.
-            unsafe {
-                let _ = match self {
-                    Self::Full(page) => {
-                        let Ok(all_free) = page.try_mark_all_free() else {
-                            alloc_debug_assert!(false);
-                            return PageAbandonOutcome::Abandoned;
-                        };
-                        let queue = FullPageQueue::new_unchecked(queue);
-                        all_free.free_from_full(queue)
-                    }
-                    Self::Active(page) => {
-                        let Ok(all_free) = page.try_mark_all_free() else {
-                            alloc_debug_assert!(false);
-                            return PageAbandonOutcome::Abandoned;
-                        };
-                        if let Some(queue) = NormalPageQueue::new_non_full(queue) {
-                            all_free.free_from_normal(queue)
-                        } else {
-                            queue.remove(all_free.page());
-                            all_free.free_detached()
-                        }
-                    }
-                };
-                PageAbandonOutcome::Destroyed
+        let detached_page = detached.held();
+        // SAFETY: a detached page is owned by a live thread heap of this thread.
+        // Snapshot it and its TLD before the owner is cleared and the page is
+        // possibly released.
+        let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, detached_page.theap()) };
+        let tld = owner.tld();
+        // SAFETY: the page is detached and exclusively locally owned. Clearing its owner
+        // publishes abandoned state while retaining the claimed thread-free bit. Restore the
+        // same-thread reclaim hint only when `owner` itself remains alive
+        // (`retain_theap_hint`); when `owner` is abandoning pages for thread exit, leave
+        // `page->theap` null so no dangling `ThreadHeap` pointer survives `theaps_done`.
+        let owned = unsafe {
+            detached_page.set_theap(None);
+            model_event!(Abandon, detached_page.ptr().as_ptr().addr());
+            if retain_theap_hint {
+                detached_page.set_theap_raw(owner.ptr().as_ptr());
             }
-        } else {
-            // SAFETY: the input capability and live queue still describe the same
-            // exclusively owned page. `queue.remove` unlinks it and
-            // clears the in-full flag before converting the classified page to Active.
-            let detached = unsafe {
-                alloc_debug_assert!(queue.contains(page_ptr));
-                queue.remove(page_ptr);
-                match self {
-                    Self::Full(page) => page.into_active_after_detach(),
-                    Self::Active(page) => page,
-                }
-            };
-            let detached_page = detached.held();
-            // SAFETY: the detached page retains its live current-thread association. Snapshot the
-            // matching local heap and nonnull TLD before owner mutation and possible terminal
-            // release.
-            let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, detached_page.theap()) };
-            let tld = owner.tld();
-            // SAFETY: the page is detached and exclusively locally owned. Clearing its owner
-            // publishes abandoned state while retaining the claimed thread-free bit. Restore the
-            // same-thread reclaim hint only when `owner` itself remains alive
-            // (`retain_theap_hint`); when `owner` is abandoning pages for thread exit, leave
-            // `page->theap` null so no dangling `ThreadHeap` pointer survives `theaps_done`.
-            let owned = unsafe {
-                detached_page.set_theap(None);
-                model_event!(Abandon, detached_page.ptr().as_ptr().addr());
-                if retain_theap_hint {
-                    detached_page.set_theap_raw(owner.ptr().as_ptr());
-                }
-                detached.into_owned_abandoned_after_owner_clear()
-            };
-            // SAFETY: the typed owned-abandoned page and matching current-thread heap cover
-            // synchronous arena publication/unown; the outcome consumes the page capability.
-            let outcome = unsafe { owned.abandon_to_arena(owner) };
-            // SAFETY: the captured TLD and subprocess association remain live independently of a
-            // possibly destroyed page; collection does not access the consumed page capability.
-            unsafe { tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial) };
-            outcome
-        }
+            detached.into_owned_abandoned_after_owner_clear()
+        };
+        // SAFETY: the typed owned-abandoned page and matching current-thread heap cover
+        // synchronous arena publication/unown; the outcome consumes the page capability.
+        let outcome = unsafe { owned.abandon_to_arena(owner) };
+        // SAFETY: the captured TLD and subprocess association remain live independently of a
+        // possibly destroyed page; collection does not access the consumed page capability.
+        unsafe { tld.collect_arenas(PurgeMode::Scheduled, VisitScope::Partial) };
+        outcome
     }
 }
 
 impl HeapToken<'_> {
-    /// Allocate, reclaim if needed, and publish one page into its target queue.
+    /// Allocate, reclaim if needed, and publish one page into its home queue:
+    /// the queue of this heap that `block_size` selects, or the huge queue.
     ///
     /// # Safety
-    /// `self` must identify the live current-thread heap that owns `queue`, which must remain a live
-    /// initialized normal or huge queue for `block_size`. The heap, TLD, subprocess arena registry,
+    /// `self` must identify the live current-thread heap. The heap, TLD, subprocess arena registry,
     /// page-map and arena backing, page metadata, OS configuration, and stored release, purge, and
     /// commit callbacks and their opaque arguments must remain stable throughout the synchronous
     /// allocation/reclaim/queue epoch. Callbacks must not unwind or incompatibly reenter allocator
@@ -562,7 +432,6 @@ impl HeapToken<'_> {
     #[inline(never)]
     unsafe fn alloc_fresh_page_for_queue<'h>(
         &mut self,
-        queue: PageQueuePtr,
         block_size: BlockSize,
         page_alignment: Option<Alignment>,
     ) -> Option<ActivePage<'h>> {
@@ -586,14 +455,7 @@ impl HeapToken<'_> {
                 }
                 page
             }
-            ArenaPageAllocation::Active(page) => {
-                // SAFETY: the active page and owning heap remain live and exclusively locally
-                // mutable; publishing directly into `queue` works uniformly for normal and huge queues.
-                unsafe {
-                    self.push_page_front(queue, page.page());
-                }
-                page
-            }
+            ArenaPageAllocation::Fresh(page) => page.push_front(),
         };
         // SAFETY: either publication path returned a live Active page owned by this heap. Preserve the
         // final block-size assertion before the expensive validity assertion, with metadata stable.
@@ -620,7 +482,7 @@ impl HeapToken<'_> {
     pub(crate) unsafe fn init_page<'h>(
         &mut self,
         page_uninit: PageHandle<Uninit>,
-    ) -> Result<ActivePage<'h>, PageHandle<Uninit>> {
+    ) -> Result<DetachedPage<'h>, PageHandle<Uninit>> {
         let page_heap = self
             .heap()
             .map(HeapRef::ptr)
@@ -693,9 +555,9 @@ impl HeapToken<'_> {
         // Successful extension established the initialized available list; the typed transition
         // consumes the sole Uninit capability exactly once with its matching owner.
         // SAFETY: the proof goes to this function's caller, whose contract ties it.
-        let active = unsafe { page_uninit.initialize(self.local()) };
-        alloc_debug_assert!(active.held().has_immediate_free());
-        Ok(active)
+        let fresh = unsafe { page_uninit.initialize(self.local()) };
+        alloc_debug_assert!(fresh.held().has_immediate_free());
+        Ok(fresh)
     }
 }
 
@@ -732,11 +594,7 @@ impl<S> OwnedAbandonedPage<S> {
             model_event!(Reclaim, page_ptr.ptr().as_ptr().addr());
 
             self.collect_free_lists(false);
-            let pq = target.ptr().page_queue_of(page_ptr.ptr());
-            target.push_page_back(
-                NormalPageQueue::new_unchecked(pq),
-                self.into_reclaimed(target),
-            )
+            self.into_reclaimed(target).push_back()
         };
         queued.into_active()
     }
@@ -884,7 +742,7 @@ impl HeapToken<'_> {
                         unsafe {
                             let all_free =
                                 prev.into_active().try_mark_all_free().unwrap_unchecked();
-                            let _ = all_free.free_from_normal(queue);
+                            let _ = all_free.free_from_normal();
                         }
                         true
                     }
@@ -935,7 +793,7 @@ impl HeapToken<'_> {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::page_queue_search(count, false, failed_extend);
             self.collect_retired_pages(false);
-            let fresh = unsafe { self.alloc_fresh_page_for_queue(queue.ptr(), block_size, None) }?;
+            let fresh = unsafe { self.alloc_fresh_page_for_queue(block_size, None) }?;
             alloc_debug_assert!(
                 block_size.get() == unsafe { fresh.page().as_live().block_size().get() }
             );
@@ -946,9 +804,8 @@ impl HeapToken<'_> {
         };
 
         alloc_debug_assert!(queue.ptr() == unsafe { candidate.page().queue() });
-        // SAFETY: the candidate is linked in this heap's `queue`.
-        let queued = unsafe {
-            let queued = candidate.move_to_front(self.local());
+        let queued = {
+            let queued = candidate.move_to_front();
             queued.held().reset_retire_expire();
             model_event!(@lpage LSelect, queued.page());
             model_event!(@record_queue self.ptr(), queue.ptr());
@@ -1044,16 +901,10 @@ impl HeapToken<'_> {
         layout: LayoutRequest,
         page_alignment: Option<HugeAlignment>,
     ) -> Option<AvailablePage<'_>> {
-        // SAFETY: the proof keeps this heap's queue table initialized.
-        let Some(queue) = (unsafe { HugePageQueue::new(self.page_queue(Bin::HUGE)) }) else {
-            alloc_debug_assert!(false);
-            return None;
-        };
-        // SAFETY: `queue` is this heap's huge queue, which takes any block size,
-        // and the return type ties the proof to the token.
+        // SAFETY: the return type ties the proof to the token. A page for a
+        // huge request is a huge page, so its home queue is the huge queue.
         let active = unsafe {
             self.alloc_fresh_page_for_queue(
-                queue.ptr(),
                 BlockSize::from_padded(layout.padded()),
                 page_alignment.map(HugeAlignment::get),
             )
@@ -1254,7 +1105,9 @@ impl HeapToken<'_> {
             alloc_debug_assert!(page_map::lookup(page.as_live().start().as_ptr()) == Some(page));
             let block = local_theap.alloc_from_page(available, padded, Zeroed::No);
             if page.as_live().block_size().get() > SMALL_MAX_OBJ_SIZE && page.as_held().is_full() {
-                page.move_to_full_cold();
+                // The page was just allocated from, so it is still an active
+                // page of this heap.
+                ActivePage::new_unchecked(page).move_to_full_cold();
             }
             GenericFast::Hit(block)
         }
@@ -1321,7 +1174,8 @@ impl HeapToken<'_> {
             let block = local_theap.alloc_from_page(available, layout.padded(), zeroed);
 
             if page.as_live().block_size().get() > SMALL_MAX_OBJ_SIZE && page.as_held().is_full() {
-                page.move_to_full_queue(page.queue());
+                // As in the fast path above.
+                ActivePage::new_unchecked(page).move_to_full_queue();
             }
             Some(block)
         }
@@ -1451,18 +1305,4 @@ enum GenericFast {
     Counted,
     /// Not eligible or maintenance due; nothing was written.
     NotCounted,
-}
-
-impl PagePtr {
-    /// Move a large-block page that the fast path just filled to the full queue, as C's generic
-    /// path does after allocating.
-    ///
-    /// # Safety
-    /// `self` must belong to the current thread's heap and have just been allocated from.
-    #[cold]
-    #[inline(never)]
-    unsafe fn move_to_full_cold(self) {
-        // SAFETY: forwarded contract; the page's queue is the current thread heap's.
-        unsafe { self.move_to_full_queue(self.queue()) }
-    }
 }

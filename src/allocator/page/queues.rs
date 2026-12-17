@@ -6,6 +6,7 @@ use core::ptr::NonNull;
 
 use super::bins::{bin_from_block_size, direct_bin_from_size};
 use super::model::{Page, PagePtr};
+use super::states::{Active, AllFreePage, Detached, DetachedPage, Full};
 use super::{ActivePage, FullPage};
 use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_SIZE, SMALL_SIZE_MAX};
 use crate::allocator::model_trace::model_event;
@@ -351,19 +352,6 @@ impl NormalPageQueue {
             .then_some(Self(ptr))
     }
 
-    /// Construct a witness for any non-full queue (normal or huge sentinel).
-    ///
-    /// # Safety
-    /// `ptr` must point to initialized page queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn new_non_full(ptr: PageQueuePtr) -> Option<Self> {
-        matches!(
-            unsafe { ptr.as_ref().kind() },
-            PageQueueKind::Normal(_) | PageQueueKind::Huge
-        )
-        .then_some(Self(ptr))
-    }
-
     /// # Safety
     /// `ptr` must point to an initialized non-full queue (normal or huge
     /// sentinel, never the full queue).
@@ -378,25 +366,6 @@ impl NormalPageQueue {
         self.0
     }
 }
-
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(crate) struct HugePageQueue(PageQueuePtr);
-
-impl HugePageQueue {
-    /// # Safety
-    /// `ptr` must point to initialized page queue metadata.
-    #[inline(always)]
-    pub(crate) unsafe fn new(ptr: PageQueuePtr) -> Option<Self> {
-        matches!(unsafe { ptr.as_ref().kind() }, PageQueueKind::Huge).then_some(Self(ptr))
-    }
-
-    #[inline(always)]
-    pub(crate) fn ptr(self) -> PageQueuePtr {
-        self.0
-    }
-}
-
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub(crate) struct FullPageQueue(PageQueuePtr);
@@ -455,6 +424,95 @@ impl<'h, K> QueuedPage<'h, K> {
     }
 }
 
+impl<'h, K> QueuedPage<'h, K> {
+    /// Unlink the page from its queue, clearing its in-full flag.
+    #[inline]
+    pub(crate) fn unlink(self) -> DetachedPage<'h> {
+        // SAFETY: the capability says the page is linked in `self.queue`, a
+        // queue of the thread heap that owns it, which this thread owns.
+        // Unlinked, the page is still owned and its in-full flag is clear.
+        unsafe {
+            self.queue.remove(self.page);
+            DetachedPage::new_unchecked(self.page)
+        }
+    }
+}
+
+impl<'h> ActivePage<'h> {
+    /// Unlink the page from its queue.
+    #[inline]
+    pub(crate) fn unlink(self) -> DetachedPage<'h> {
+        self.into_queued().unlink()
+    }
+}
+
+impl<'h> FullPage<'h> {
+    /// Unlink the page from the full queue, clearing its in-full flag.
+    #[inline]
+    pub(crate) fn unlink(self) -> DetachedPage<'h> {
+        self.into_queued().unlink()
+    }
+}
+
+impl<'h> AllFreePage<'h, Active> {
+    /// Unlink the page from its queue.
+    #[inline]
+    pub(crate) fn unlink(self) -> AllFreePage<'h, Detached> {
+        // SAFETY: an all-free active page is an active page, and unlinking it
+        // leaves every block free.
+        unsafe {
+            let detached = ActivePage::new_unchecked(self.page()).unlink();
+            AllFreePage::detached_unchecked(detached)
+        }
+    }
+}
+
+impl<'h> AllFreePage<'h, Full> {
+    /// Unlink the page from the full queue, clearing its in-full flag.
+    #[inline]
+    pub(crate) fn unlink(self) -> AllFreePage<'h, Detached> {
+        // SAFETY: an all-free full page is a full page, and unlinking it
+        // leaves every block free.
+        unsafe {
+            let detached = FullPage::new_unchecked(self.page()).unlink();
+            AllFreePage::detached_unchecked(detached)
+        }
+    }
+}
+
+impl<'h> DetachedPage<'h> {
+    /// Link the page into its home queue: the normal or huge queue, by its
+    /// block size, of the thread heap that owns it.
+    #[inline]
+    fn push(self, at_end: bool) -> QueuedPage<'h, NormalQueue> {
+        let scope = ThreadScope::new();
+        // SAFETY: a detached page is owned by a live thread heap of this
+        // thread and is linked nowhere. Its in-full flag is clear, so the queue
+        // its owner computes for it is the normal or huge queue of its size.
+        unsafe {
+            let theap = ThreadHeapLocal::new_unchecked(&scope, self.held().theap());
+            let queue = theap.ptr().page_queue_of(self.page());
+            theap.push_page_internal(queue, self.page(), at_end);
+            QueuedPage::<NormalQueue>::new_unchecked(
+                ActivePage::new_unchecked(self.page()),
+                NormalPageQueue::new_unchecked(queue),
+            )
+        }
+    }
+
+    /// Link the page at the front of its home queue.
+    #[inline]
+    pub(crate) fn push_front(self) -> ActivePage<'h> {
+        self.push(false).into_active()
+    }
+
+    /// Link the page at the back of its home queue.
+    #[inline]
+    pub(crate) fn push_back(self) -> QueuedPage<'h, NormalQueue> {
+        self.push(true)
+    }
+}
+
 impl<'h> QueuedPage<'h, NormalQueue> {
     #[inline(always)]
     pub(crate) fn normal_queue(&self) -> NormalPageQueue {
@@ -507,12 +565,11 @@ impl<'h> QueuedPage<'h, NormalQueue> {
     }
 
     /// Move the page to its heap's full queue.
-    ///
-    /// # Safety
-    /// `self` must remain linked in its live normal queue. The caller must exclusively own the
-    /// move, adjacent links, queue metadata, and in-full flag transition.
     #[inline(always)]
-    pub(crate) unsafe fn into_full(self) -> FullPage<'h> {
+    pub(crate) fn into_full(self) -> FullPage<'h> {
+        // SAFETY: the capability says the page is linked in `self.queue`, a
+        // queue of the thread heap that owns it, which this thread owns. The
+        // move keeps it linked exactly once and sets its flag to match.
         unsafe {
             let to = self.page.as_held().theap().as_ref().page_queue(Bin::FULL);
             to.enqueue_from(self.queue, self.page);
@@ -563,12 +620,11 @@ impl<'h> QueuedPage<'h, FullQueue> {
     }
 
     /// Move the page back to the (normal or huge) queue its block size selects.
-    ///
-    /// # Safety
-    /// `self` must remain linked in its live full queue. The caller must exclusively own the
-    /// move, adjacent links, queue metadata, and in-full flag transition.
     #[inline(always)]
-    pub(crate) unsafe fn unfull(self) -> ActivePage<'h> {
+    pub(crate) fn unfull(self) -> ActivePage<'h> {
+        // SAFETY: the capability says the page is linked in the full queue of
+        // the thread heap that owns it, which this thread owns. The move keeps
+        // it linked exactly once and clears its flag to match.
         unsafe {
             let page = self.page;
             let bin = if page.as_live().is_huge() {
@@ -705,7 +761,7 @@ impl PageQueuePtr {
     /// detached, its links and full flag are cleared, the queue and heap counts are decremented,
     /// and any changed normal-queue front has been published to the direct cache.
     #[inline]
-    pub(crate) unsafe fn remove(self, page_ptr: PagePtr) {
+    unsafe fn remove(self, page_ptr: PagePtr) {
         // SAFETY: the contract keeps the live page, owning heap, source queue, classification,
         // count, and existing topology stable while this read-only preflight verifies the removal
         // domain and snapshots the heap association used by the subsequent publication epoch.
@@ -755,7 +811,7 @@ impl PageQueuePtr {
     /// after this helper returns. Allocator diagnostics must not unwind or incompatibly reenter
     /// page, queue, or heap mutation. This helper leaves the heap page count and the page's
     /// full-queue flag unchanged.
-    pub(crate) unsafe fn enqueue_from(self, from: PageQueuePtr, page_ptr: PagePtr) {
+    unsafe fn enqueue_from(self, from: PageQueuePtr, page_ptr: PagePtr) {
         // SAFETY: the caller supplies two live compatible queues and their exactly
         // linked live page under exclusive local ownership. The initialized page
         // geometry, owning-heap association, and adjacent links remain stable
@@ -879,63 +935,6 @@ impl ThreadHeapLocal<'_> {
         }
     }
 
-    /// Link one detached page at the front of an owning heap queue.
-    #[inline]
-    pub(super) unsafe fn push_page_front(self, queue: PageQueuePtr, page: PagePtr) {
-        unsafe { self.push_page_internal(queue, page, false) };
-    }
-
-    /// Link `page` at the end of its live normal queue and return the exact membership capability.
-    ///
-    /// # Safety
-    /// `self` must be the live current-thread owner of `queue` and `page`, with exclusive local queue,
-    /// direct-cache, page-count, and page-flag mutation. `queue` must be the live initialized normal
-    /// queue in `self` compatible with the live active `page`; the page must be detached from every
-    /// queue and absent from `queue`. Existing links/counts and all participating metadata and backing
-    /// must remain live, initialized, and stable, and both counts must permit one increment. Protocol
-    /// atomic remote-free publication is permitted. Diagnostics must not unwind or incompatibly
-    /// reenter mutation of the participating page, queue, or heap.
-    #[inline]
-    pub(super) unsafe fn push_page_back(
-        self,
-        queue: NormalPageQueue,
-        page: ActivePage<'_>,
-    ) -> QueuedPage<'_, NormalQueue> {
-        // SAFETY: the typed inputs and caller contract establish the unique detached active page and
-        // its exact owning normal queue. The insertion completes before that capability is consumed
-        // into the resulting queued-page witness.
-        unsafe {
-            self.push_page_internal(queue.ptr(), page.page(), true);
-            QueuedPage::<NormalQueue>::new_unchecked(page, queue)
-        }
-    }
-
-    /// Link `page` at the front of its live normal queue and return the exact membership capability.
-    ///
-    /// # Safety
-    /// `self` must be the live current-thread owner of `queue` and `page`, with exclusive local queue,
-    /// direct-cache, page-count, and page-flag mutation. `queue` must be the live initialized normal
-    /// queue in `self` compatible with the live active `page`; the page must be detached from every
-    /// queue and absent from `queue`. Existing links/counts and all participating metadata and backing
-    /// must remain live, initialized, and stable, and both counts must permit one increment. Protocol
-    /// atomic remote-free publication is permitted. Diagnostics must not unwind or incompatibly
-    /// reenter mutation of the participating page, queue, or heap.
-    #[cfg(test)]
-    #[inline]
-    unsafe fn push_page(
-        self,
-        queue: NormalPageQueue,
-        page: ActivePage<'_>,
-    ) -> QueuedPage<'_, NormalQueue> {
-        // SAFETY: the typed inputs and caller contract establish the unique detached active page and
-        // its exact owning normal queue. The insertion completes before that capability is consumed
-        // into the resulting queued-page witness.
-        unsafe {
-            self.push_page_front(queue.ptr(), page.page());
-            QueuedPage::<NormalQueue>::new_unchecked(page, queue)
-        }
-    }
-
     /// Refresh the direct-page cache entries represented by a normal queue's current front; an
     /// empty queue is represented by the empty page.
     #[inline]
@@ -1020,50 +1019,28 @@ impl ThreadHeapPtr {
 }
 
 impl<'h> QueuedPage<'h, NormalQueue> {
-    /// # Safety
-    /// `theap` must identify the live initialized locally owned heap that owns `self.page()`, under
-    /// current-thread ownership or exclusive collection access. The page must be live, initialized,
-    /// linked exactly once in its normal queue, not marked full, and block-size compatible with it.
-    /// The queue's initialized block size and first/last links, every adjacent page link, the
-    /// owning heap's complete page-queue array and direct cache, and the page's owner, class, flag,
-    /// and link metadata must remain live, initialized, and internally consistent. Any preceding
-    /// queue entries inspected to derive the direct-cache range must retain their initialized block
-    /// sizes and array positions.
-    ///
-    /// The caller must exclusively own local queue-link and direct-cache mutation throughout the
-    /// operation, and concurrent local relinking, cache mutation, and heap teardown are excluded;
-    /// protocol atomic remote-free publication is permitted. Allocator diagnostics must remain
-    /// valid, must not unwind, and must not incompatibly reenter page, queue, or heap mutation. If
-    /// the page is already first, it is returned unchanged. Otherwise it is relinked at the front
-    /// and the direct cache is updated; queue and heap page counts and the page's full flag are
-    /// unchanged.
+    /// Move the page to the front of its queue and publish it to the direct
+    /// cache. Counts and the in-full flag do not change.
     #[inline]
-    pub(super) unsafe fn move_to_front(self, theap: ThreadHeapLocal<'_>) -> Self {
+    pub(super) fn move_to_front(self) -> Self {
         let page_ptr = self.held();
         let queue = self.normal_queue();
         let queue_ptr = queue.ptr();
+        let scope = ThreadScope::new();
 
-        // SAFETY: the contract keeps the live page, its exact owning normal queue, heap
-        // association, queue endpoints, and link metadata stable while this read-only preflight
-        // verifies identity and snapshots the current queue front.
-        let first = unsafe {
-            alloc_debug_assert!(page_ptr.theap() == theap.ptr());
-            queue_ptr.as_ref().first()
-        };
-        let Some(first) = first else {
-            alloc_debug_assert!(false);
-            return self;
-        };
-        if first == page_ptr.ptr() {
-            return self;
-        }
-
-        // SAFETY: the successful preflight and function contract give exclusive local ownership of
-        // the page, both affected adjacent links, the queue endpoints, and the owning heap's direct
-        // cache. This single mutation epoch preserves the original unlink, tail repair, front-link,
-        // front publication, then cache-publication order without changing either count or the full
-        // flag. The typed witness remains the sole membership capability for the same page and queue.
+        // SAFETY: the capability says the page is linked in `queue`, a normal
+        // queue of the thread heap that owns it, which this thread owns. That
+        // gives this thread the queue's endpoints, the links of every page in
+        // it and the heap's direct cache.
         unsafe {
+            let theap = ThreadHeapLocal::new_unchecked(&scope, page_ptr.theap());
+            let Some(first) = queue_ptr.as_ref().first() else {
+                alloc_debug_assert!(false);
+                return self;
+            };
+            if first == page_ptr.ptr() {
+                return self;
+            }
             alloc_debug_assert!(first.queue_prev().is_none());
             if page_ptr.ptr().queue_prev().is_none() {
                 alloc_debug_assert!(false);
@@ -1261,10 +1238,8 @@ mod tests {
             let [front_first, front_second, tail_first, tail_second] = page_ptrs;
 
             let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
-            let front_queue = NormalPageQueue::new_unchecked(front);
-            let tail_queue = NormalPageQueue::new_unchecked(tail);
 
-            let _ = owner.push_page(front_queue, ActivePage::new_unchecked(front_first));
+            let _ = DetachedPage::new_unchecked(front_first).push_front();
             assert_eq!(front.as_ref().first(), Some(front_first));
             assert_eq!(front.as_ref().last(), Some(front_first));
             assert_eq!(front.as_ref().count(), 1);
@@ -1277,7 +1252,7 @@ mod tests {
             );
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 1);
 
-            let _ = owner.push_page(front_queue, ActivePage::new_unchecked(front_second));
+            let _ = DetachedPage::new_unchecked(front_second).push_front();
             assert_eq!(front.as_ref().first(), Some(front_second));
             assert_eq!(front.as_ref().last(), Some(front_first));
             assert_eq!(front.as_ref().count(), 2);
@@ -1292,7 +1267,7 @@ mod tests {
             );
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 2);
 
-            let _ = owner.push_page_back(tail_queue, ActivePage::new_unchecked(tail_first));
+            let _ = DetachedPage::new_unchecked(tail_first).push_back();
             assert_eq!(tail.as_ref().first(), Some(tail_first));
             assert_eq!(tail.as_ref().last(), Some(tail_first));
             assert_eq!(tail.as_ref().count(), 1);
@@ -1305,7 +1280,7 @@ mod tests {
             );
             assert_eq!(ThreadHeapPtr::new_unchecked(theap).as_ref().page_count(), 3);
 
-            let _ = owner.push_page_back(tail_queue, ActivePage::new_unchecked(tail_second));
+            let _ = DetachedPage::new_unchecked(tail_second).push_back();
             assert_eq!(tail.as_ref().first(), Some(tail_first));
             assert_eq!(tail.as_ref().last(), Some(tail_second));
             assert_eq!(tail.as_ref().count(), 2);
@@ -1463,7 +1438,7 @@ mod tests {
             let queued = QueuedPage::try_queue(active, normal)
                 .expect("middle page is linked in the normal queue");
             let owner = ThreadHeapLocal::new_unchecked(&scope, ThreadHeapPtr::new_unchecked(theap));
-            let _ = queued.move_to_front(owner);
+            let _ = queued.move_to_front();
 
             assert_eq!(queue.as_ref().first(), Some(middle));
             assert_eq!(queue.as_ref().last(), Some(last));
@@ -1483,7 +1458,7 @@ mod tests {
             let active = ActivePage::new_unchecked(last);
             let queued = QueuedPage::try_queue(active, normal)
                 .expect("last page remains linked in the normal queue");
-            let _ = queued.move_to_front(owner);
+            let _ = queued.move_to_front();
 
             assert_eq!(queue.as_ref().first(), Some(last));
             assert_eq!(queue.as_ref().last(), Some(first));
@@ -1503,7 +1478,7 @@ mod tests {
             let active = ActivePage::new_unchecked(last);
             let queued = QueuedPage::try_queue(active, normal)
                 .expect("front page remains linked in the normal queue");
-            let _ = queued.move_to_front(owner);
+            let _ = queued.move_to_front();
 
             assert_eq!(queue.as_ref().first(), Some(last));
             assert_eq!(queue.as_ref().last(), Some(first));
@@ -1565,7 +1540,6 @@ mod tests {
             let normal = unsafe { NormalPageQueue::new(queue) }
                 .expect("ordinary block-size queue should be normal");
             assert_eq!(normal.ptr().as_ptr(), queue.as_ptr());
-            assert!(unsafe { HugePageQueue::new(queue) }.is_none());
             assert!(unsafe { FullPageQueue::new(queue) }.is_none());
         });
     }
@@ -1574,16 +1548,11 @@ mod tests {
     fn special_queue_constructors_accept_only_matching_queue_kinds() {
         with_queue(PageQueueKind::Huge, |queue| {
             assert!(unsafe { NormalPageQueue::new(queue) }.is_none());
-            assert!(unsafe { NormalPageQueue::new_non_full(queue) }.is_some());
-            let huge = unsafe { HugePageQueue::new(queue) }.expect("huge queue should be huge");
-            assert_eq!(huge.ptr().as_ptr(), queue.as_ptr());
             assert!(unsafe { FullPageQueue::new(queue) }.is_none());
         });
 
         with_queue(PageQueueKind::Full, |queue| {
             assert!(unsafe { NormalPageQueue::new(queue) }.is_none());
-            assert!(unsafe { NormalPageQueue::new_non_full(queue) }.is_none());
-            assert!(unsafe { HugePageQueue::new(queue) }.is_none());
             let full = unsafe { FullPageQueue::new(queue) }.expect("full queue should be full");
             assert_eq!(full.ptr().as_ptr(), queue.as_ptr());
         });

@@ -87,6 +87,17 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   a page. Code that has only a `PagePtr` makes one promise, with
   `PagePtr::as_held` or `PagePtr::as_live`. The empty-page sentinel is not a
   set-up page and is reached only as a `PagePtr`.
+- A page of the current thread's heap is in one of three queue states, and the
+  moves between them are safe methods of the proofs: `DetachedPage` (owned,
+  linked nowhere: fresh, reclaimed or just unlinked), `ActivePage` (linked in
+  its home queue) and `FullPage` (linked in the full queue). `push_front` and
+  `push_back` link a detached page into the queue its own thread heap and
+  block size select; `unlink` gives a detached page back; `into_full`,
+  `unfull` and `move_to_front` relink a queued one. None takes a queue or a
+  heap from its caller, so a page cannot be linked where its owner would not
+  look for it. The link writes themselves (`unlink_node`, `push_front_node`,
+  `push_back_node`) are private to `page/queues.rs` and are checked against a
+  `Vec` model in every state of a four-page queue.
 - A thread's local data is a plain `&'t Tld` from `ThreadHeapLocal::tld()`.
   Once a TLD is published only its thread-heap list (under its lock) and the
   main thread's id (an atomic) change, so its accessors are ordinary `&self`

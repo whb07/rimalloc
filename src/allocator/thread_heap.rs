@@ -17,8 +17,8 @@ use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::page::{
-    AvailablePage, FullPageQueue, LocalClass, LocalPage, NormalPageQueue, Page, PagePtr, PageQueue,
-    PageQueuePtr, ThreadId, direct_bin_from_padded, empty_page,
+    AvailablePage, LocalClass, LocalPage, Page, PagePtr, PageQueue, PageQueuePtr, ThreadId,
+    direct_bin_from_padded, empty_page,
 };
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{
@@ -981,7 +981,7 @@ impl ThreadHeapPtr {
 }
 
 impl HeapToken<'_> {
-    unsafe fn collect_page(&mut self, queue: PageQueuePtr, page: PagePtr, collect: CollectMode) {
+    unsafe fn collect_page(&mut self, page: PagePtr, collect: CollectMode) {
         // SAFETY: the live local heap/page/queue relation and exclusive mutation
         // epoch permit validation, construction of the sole local capability, and
         // collection of the remote list into local page state in this exact order.
@@ -1008,10 +1008,8 @@ impl HeapToken<'_> {
                         // SAFETY: the zero-used refinement and the full classification prove the
                         // exact all-free/full queue capability consumed by terminal release. No
                         // page access follows this call.
-                        unsafe {
-                            let full_queue = FullPageQueue::new_unchecked(queue);
-                            let _ = all_free.free_from_full(full_queue);
-                        }
+                        // SAFETY: forwarded from the caller.
+                        let _ = unsafe { all_free.free_from_full() };
                     }
                     LocalClass::Active(active) => {
                         let Ok(all_free) = active.try_mark_all_free() else {
@@ -1021,10 +1019,8 @@ impl HeapToken<'_> {
                         // SAFETY: the zero-used refinement and the active classification prove the
                         // exact all-free/source queue capability consumed by terminal release. No
                         // page access follows this call.
-                        unsafe {
-                            let normal_queue = NormalPageQueue::new_unchecked(queue);
-                            let _ = all_free.free_from_normal(normal_queue);
-                        }
+                        // SAFETY: forwarded from the caller.
+                        let _ = unsafe { all_free.free_from_normal() };
                     }
                 }
             }
@@ -1033,7 +1029,7 @@ impl HeapToken<'_> {
             // exclusive local epoch. Abandon may retain or terminally release the page; neither this
             // function nor its caller accesses the consumed page afterward.
             unsafe {
-                let _ = local_page.classify().abandon(queue, false);
+                let _ = local_page.classify().abandon(false);
             }
         }
     }
@@ -1047,11 +1043,13 @@ impl HeapToken<'_> {
         // SAFETY: retired collection has completed and the caller exclusively owns
         // the live queues and pages during synchronous page collection.
         unsafe {
-            let _ =
-                theap_ptr.visit_pages(collect != CollectMode::Normal, |_theap_ptr, queue, page| {
-                    self.collect_page(queue, page, collect);
+            let _ = theap_ptr.visit_pages(
+                collect != CollectMode::Normal,
+                |_theap_ptr, _queue, page| {
+                    self.collect_page(page, collect);
                     ControlFlow::Continue(())
-                });
+                },
+            );
         }
 
         // SAFETY: page traversal has returned and its callbacks preserve the live

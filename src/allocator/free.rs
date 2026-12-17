@@ -32,7 +32,7 @@ use crate::allocator::os;
 #[cfg(rimalloc_c_malloc_fast)]
 use crate::allocator::page::OwnedAbandonedPage;
 use crate::allocator::page::{
-    ForeignPage, FreeRouteSnapshot, FullPageQueue, LocalClass, LocalPage, Page, PagePtr, PageRef,
+    ForeignPage, FreeRouteSnapshot, LocalClass, LocalPage, Page, PagePtr, PageRef,
     RemoteFreeTransition, bin_from_usable,
 };
 use crate::allocator::page_map;
@@ -282,11 +282,8 @@ impl<'h> LocalPage<'h> {
                     alloc_debug_assert!(false);
                     return;
                 };
-                unsafe {
-                    let pq = page_ptr.queue();
-                    let full_queue = FullPageQueue::new_unchecked(pq);
-                    let _ = all_free.free_from_full(full_queue);
-                }
+                // SAFETY: forwarded from the caller.
+                let _ = unsafe { all_free.free_from_full() };
             }
             LocalClass::Active(active) => {
                 if unsafe { page_ptr.as_held().retire_expire().is_some() } {
@@ -344,7 +341,7 @@ impl<'h> LocalPage<'h> {
         if used.get() == 0 {
             unsafe { local_page.free_block_empty() };
         } else if check_full && let LocalClass::Full(full_page) = local_page.classify() {
-            let _ = unsafe { full_page.move_from_full_queue() };
+            let _ = full_page.move_from_full_queue();
         }
     }
 }

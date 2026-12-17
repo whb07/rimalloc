@@ -72,12 +72,36 @@ pub(crate) unsafe fn mem_is_zero(p: *const u8, size: usize) -> bool {
     if size == 0 {
         return true;
     }
-    unsafe { core::slice::from_raw_parts(p, size) }
-        .iter()
-        .all(|&b| b == 0)
+    let bytes = unsafe { core::slice::from_raw_parts(p, size) };
+    // All zero when the first byte is zero and every byte equals the one
+    // before it: one `memcmp`, where a byte loop is slow in debug builds and
+    // far slower under Miri, which runs this for every fresh page.
+    bytes[0] == 0 && bytes[..size - 1] == bytes[1..]
 }
 
 #[inline]
 pub(crate) const fn words_for_bytes(size: usize) -> usize {
     size.div_ceil(size_of::<usize>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mem_is_zero;
+
+    #[test]
+    fn mem_is_zero_finds_a_nonzero_byte_anywhere() {
+        for len in [1usize, 2, 7, 64, 4097] {
+            let mut bytes = vec![0u8; len];
+            // SAFETY: each call reads the `len` bytes of `bytes`.
+            unsafe {
+                assert!(mem_is_zero(bytes.as_ptr(), 0));
+                assert!(mem_is_zero(bytes.as_ptr(), len));
+                for at in [0, len / 2, len - 1] {
+                    bytes[at] = 1;
+                    assert!(!mem_is_zero(bytes.as_ptr(), len), "len {len}, byte {at}");
+                    bytes[at] = 0;
+                }
+            }
+        }
+    }
 }

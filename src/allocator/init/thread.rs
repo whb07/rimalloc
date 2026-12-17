@@ -56,10 +56,13 @@ unsafe fn done_typed(default_theap: ThreadHeapPtr) {
     };
     thread_local::thread_done();
 
-    let tld_ptr = default_theap.tld().ptr();
+    // The raw handle, not the proof's reference: this function frees the TLD.
+    // SAFETY: a local thread heap's TLD is set until teardown, below.
+    let tld_ptr = unsafe { default_theap.ptr().tld_local() };
     heap_main_stats().threads.decrease(1);
 
-    if unsafe { tld_ptr.thread_id() } != current.get() {
+    // SAFETY: the TLD is live until this function frees it at the end.
+    if unsafe { tld_ptr.as_ref() }.thread_id() != current.get() {
         return;
     }
 
@@ -149,7 +152,7 @@ pub(super) fn tld_main_init() {
     // SAFETY: called strictly once inside `HEAP_MAIN_INIT` before any reader
     // observes `MAIN_THREAD_ID != 0`.
     let tid = crate::pal::thread_id().get();
-    unsafe { TldPtr::new_unchecked(TLD_MAIN.as_ptr()).set_thread_id(tid) };
+    unsafe { (*TLD_MAIN.as_ptr()).set_thread_id(tid) };
     MAIN_THREAD_ID.store(tid, Ordering::Release);
 }
 
@@ -195,7 +198,8 @@ impl TldPtr {
         // SAFETY: `self` must point to a valid local `Tld`.
         unsafe {
             if !ptr::eq(self.as_ptr(), TLD_MAIN.as_ptr()) {
-                meta::free(self.as_ptr().cast::<u8>(), size_of::<Tld>(), self.memid());
+                let memid = self.as_ref().memid();
+                meta::free(self.as_ptr().cast::<u8>(), size_of::<Tld>(), memid);
             }
         }
     }

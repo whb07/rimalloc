@@ -446,7 +446,7 @@ impl ThreadHeapProbe<'_> {
             // stable; preserve the original thread-id check.
             unsafe {
                 let tid = current_thread_id();
-                let owner_tid = self.ptr().tld_local().thread_id();
+                let owner_tid = self.ptr().tld_local().as_ref().thread_id();
                 alloc_debug_assert!(owner_tid == 0 || owner_tid == tid);
             }
         }

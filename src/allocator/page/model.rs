@@ -1145,7 +1145,7 @@ impl PagePtr {
             self.set_theap_raw(theap.map_or(ptr::null_mut(), ThreadHeapPtr::as_ptr));
             let owner = match theap {
                 Some(theap) => {
-                    let tid = theap.tld_local().thread_id();
+                    let tid = theap.tld_local().as_ref().thread_id();
                     let thread_id = ThreadId::new(tid).unwrap_or_else(|| {
                         alloc_debug_assert!(false);
                         // SAFETY: local thread-heap ownership requires TLD initialization

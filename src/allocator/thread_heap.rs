@@ -30,10 +30,14 @@ use crate::internal::intrusive::{IntrusiveLinks, IntrusiveList, Link};
 use crate::internal::random::RandomCtx;
 use crate::pal::memcpy_fast;
 
-/// Per-thread local data.
+/// Per-thread local data. Once a TLD is published only its thread-heap list
+/// (under its lock) and, for the main thread's, `thread_id` change, so a live
+/// TLD is read through `&Tld`.
 #[repr(C)]
 pub struct Tld {
-    thread_id: usize,
+    /// Atomic for the main thread's TLD alone: a static whose id is filled in
+    /// during process initialization.
+    thread_id: AtomicUsize,
     thread_seq: usize,
     numa_node: NumaNode,
     subproc: Option<NonNull<Subproc>>,
@@ -78,7 +82,7 @@ impl Tld {
         theaps: Option<NonNull<ThreadHeap>>,
     ) -> Self {
         Self {
-            thread_id: 0,
+            thread_id: AtomicUsize::new(0),
             thread_seq: 0,
             numa_node: NumaNode::Node(0),
             subproc: Some(subproc),
@@ -98,7 +102,7 @@ impl Tld {
         memid: MemId,
     ) -> Self {
         Self {
-            thread_id: crate::pal::thread_id().get(),
+            thread_id: AtomicUsize::new(crate::pal::thread_id().get()),
             thread_seq,
             numa_node: crate::allocator::os::current_numa_node(),
             subproc: Some(NonNull::from(subproc)),
@@ -169,68 +173,66 @@ define_ptr_wrapper!(
 );
 
 impl TldPtr {
+    /// The TLD this handle points to.
+    ///
     /// # Safety
-    /// The TLD pointer must refer to initialized thread-local metadata.
+    /// The TLD must be initialized and stay live for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn subproc(self) -> Option<&'static Subproc> {
-        let raw = self.as_ptr();
-        // SAFETY: the caller keeps the initialized TLD live and its subprocess
-        // association stable; that subprocess is the never-freed `SUBPROC_MAIN`.
-        unsafe { ptr::read(ptr::addr_of!((*raw).subproc)).map(|s| s.as_ref()) }
+    pub(crate) unsafe fn as_ref<'a>(self) -> &'a Tld {
+        // SAFETY: the caller's contract.
+        unsafe { &*self.as_ptr() }
+    }
+}
+
+impl Tld {
+    /// The subprocess, which every TLD is created with: the never-freed
+    /// `SUBPROC_MAIN`.
+    #[inline(always)]
+    pub(crate) fn subproc(&self) -> &'static Subproc {
+        alloc_debug_assert!(self.subproc.is_some());
+        // SAFETY: both constructors set the subprocess, which is never freed.
+        unsafe { self.subproc.unwrap_unchecked().as_ref() }
     }
 
+    /// Fills in the main thread's id.
+    ///
     /// # Safety
-    /// The TLD pointer must refer to writable thread-local metadata that no
-    /// other thread reads yet.
+    /// Only for the main thread's TLD, once, during process initialization:
+    /// the id decides which thread may use this TLD's heaps as its own.
     #[inline(always)]
-    pub(crate) unsafe fn set_thread_id(self, thread_id: usize) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).thread_id), thread_id) };
+    pub(crate) unsafe fn set_thread_id(&self, thread_id: usize) {
+        self.thread_id.store(thread_id, Ordering::Relaxed);
     }
 
     /// The TLD's thread-heap list, under its lock.
-    ///
-    /// # Safety
-    /// The TLD pointer must refer to live thread-local metadata for `'a`.
     #[inline(always)]
-    pub(crate) unsafe fn thread_heaps_list<'a>(
-        self,
-    ) -> &'a AllocMutex<IntrusiveList<TldThreadLinks>> {
-        unsafe { &(*self.as_ptr()).theaps }
+    pub(crate) fn thread_heaps_list(&self) -> &AllocMutex<IntrusiveList<TldThreadLinks>> {
+        &self.theaps
     }
 
-    /// # Safety
-    /// The TLD pointer must refer to initialized thread-local metadata.
     #[inline(always)]
-    pub(crate) unsafe fn thread_id(self) -> usize {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).thread_id)) }
+    pub(crate) fn thread_id(&self) -> usize {
+        self.thread_id.load(Ordering::Relaxed)
     }
 
-    /// # Safety
-    /// The TLD pointer must refer to initialized thread-local metadata.
     #[inline(always)]
-    pub(crate) unsafe fn thread_seq(self) -> usize {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).thread_seq)) }
+    pub(crate) fn thread_seq(&self) -> usize {
+        self.thread_seq
     }
 
-    /// # Safety
-    /// The TLD pointer must refer to initialized thread-local metadata.
     #[inline(always)]
-    pub(crate) unsafe fn numa_node(self) -> NumaNode {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).numa_node)) }
+    pub(crate) fn numa_node(&self) -> NumaNode {
+        self.numa_node
     }
 
-    /// # Safety
-    /// The TLD pointer must refer to initialized thread-local metadata.
     #[inline(always)]
-    pub(crate) unsafe fn is_in_threadpool(self) -> bool {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).is_in_threadpool)) }
+    pub(crate) fn is_in_threadpool(&self) -> bool {
+        self.is_in_threadpool
     }
 
-    /// # Safety
-    /// The TLD pointer must refer to initialized thread-local metadata.
     #[inline(always)]
-    pub(crate) unsafe fn memid(self) -> MemId {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).memid)) }
+    pub(crate) fn memid(&self) -> MemId {
+        self.memid
     }
 }
 
@@ -645,15 +647,13 @@ impl<'t> ThreadHeapLocal<'t> {
         unsafe { self.theap.heap() }
     }
 
-    /// This thread's local data, live for `'t`.
+    /// This thread's local data: live for `'t`, since a TLD is freed only
+    /// when its thread exits.
     #[inline(always)]
-    pub(crate) fn tld(self) -> TldRef<'t> {
-        TldRef {
-            // SAFETY: a local thread heap's TLD is set before the heap is
-            // published to its thread and cleared only at teardown.
-            tld: unsafe { self.theap.tld_local() },
-            _scope: PhantomData,
-        }
+    pub(crate) fn tld(self) -> &'t Tld {
+        // SAFETY: a local thread heap's TLD is set before the heap is
+        // published to its thread and cleared only at teardown.
+        unsafe { self.theap.tld_local().as_ref() }
     }
 
     #[inline(always)]
@@ -713,56 +713,6 @@ impl HeapToken<'_> {
     pub(crate) fn set_generic_collect_count(&mut self, count: u64) {
         // SAFETY: as for `set_generic_count`.
         unsafe { self.ptr().set_generic_collect_count(count) }
-    }
-}
-
-/// The current thread's local data, live while the borrowed [`ThreadScope`]
-/// is: a TLD is freed only when its thread exits. Its fields are set before
-/// the TLD is published (the main thread's id is set during process
-/// initialization, before any other thread can see it).
-#[repr(transparent)]
-#[derive(Clone, Copy)]
-pub(crate) struct TldRef<'t> {
-    tld: TldPtr,
-    _scope: PhantomData<&'t ThreadScope>,
-}
-
-impl<'t> TldRef<'t> {
-    #[inline(always)]
-    pub(crate) fn ptr(self) -> TldPtr {
-        self.tld
-    }
-
-    #[inline(always)]
-    pub(crate) fn thread_id(self) -> usize {
-        // SAFETY: the TLD is live for `'t` and this field is fixed once published.
-        unsafe { self.tld.thread_id() }
-    }
-
-    #[inline(always)]
-    pub(crate) fn thread_seq(self) -> usize {
-        // SAFETY: as for `thread_id`.
-        unsafe { self.tld.thread_seq() }
-    }
-
-    #[inline(always)]
-    pub(crate) fn numa_node(self) -> NumaNode {
-        // SAFETY: as for `thread_id`.
-        unsafe { self.tld.numa_node() }
-    }
-
-    #[inline(always)]
-    pub(crate) fn is_in_threadpool(self) -> bool {
-        // SAFETY: as for `thread_id`.
-        unsafe { self.tld.is_in_threadpool() }
-    }
-
-    /// The subprocess, which every initialized TLD names.
-    #[inline(always)]
-    pub(crate) fn subproc(self) -> &'static Subproc {
-        // SAFETY: as for `thread_id`; both static TLDs and every thread's TLD
-        // are created with their subprocess set.
-        unsafe { self.tld.subproc().unwrap_unchecked() }
     }
 }
 
@@ -921,7 +871,8 @@ impl ThreadHeapPtr {
         let Some(tld) = (unsafe { self.tld() }) else {
             return Err(self);
         };
-        let tld_thread_id = unsafe { tld.thread_id() };
+        // SAFETY: the caller keeps the heap's TLD from being torn down.
+        let tld_thread_id = unsafe { tld.as_ref() }.thread_id();
         if tld_thread_id == 0 || tld_thread_id == current.get() {
             Ok(unsafe { ThreadHeapLocal::new_unchecked(scope, self) })
         } else {
@@ -964,17 +915,16 @@ impl IntrusiveLinks for TldThreadLinks {
     }
 }
 
-impl TldPtr {
+impl Tld {
     /// Links `theap` at the front of the TLD's thread-heap list and, if another
     /// thread heap was already there, splits its RNG state while still holding
     /// the lock, so a concurrent `heap::destroy` cannot free that thread heap
     /// before the split reads it.
     ///
     /// # Safety
-    /// `self` must own initialized TLD metadata, and `theap` must be initialized
-    /// with clear TLD-list links.
+    /// `theap` must be initialized with clear TLD-list links.
     unsafe fn push_theap_front_and_split_random(
-        self,
+        &self,
         theap: ThreadHeapPtr,
         nonce: u64,
     ) -> Option<RandomCtx> {
@@ -1204,9 +1154,7 @@ impl HeapToken<'_> {
             VisitScope::Partial
         };
         unsafe {
-            theap_ptr
-                .tld_local()
-                .collect_arenas(purge_mode, visit_scope);
+            self.tld().collect_arenas(purge_mode, visit_scope);
             theap_ptr.merge_stats();
         }
     }
@@ -1323,7 +1271,7 @@ impl ThreadHeapPtr {
             // storage plus any diagnostic callback/argument remain valid and
             // non-unwinding for this synchronous snapshot.
             self.init_options();
-            if tld.is_in_threadpool() {
+            if tld.as_ref().is_in_threadpool() {
                 self.set_page_full_retain(self.page_full_retain().for_thread_pool());
             }
         }
@@ -1332,7 +1280,7 @@ impl ThreadHeapPtr {
         // clear template links. Splitting the former head's RNG under the TLD list lock
         // prevents a concurrent `heap::destroy` from freeing that head before the split.
         let nonce = unsafe { self.random_ptr() }.addr() as u64;
-        let split_random = unsafe { tld.push_theap_front_and_split_random(self, nonce) };
+        let split_random = unsafe { tld.as_ref().push_theap_front_and_split_random(self, nonce) };
 
         // SAFETY: after TLD publication the caller still excludes concurrent use.
         // Subprocess/configuration state stay live while random, guarded state, and
@@ -1495,7 +1443,8 @@ impl ThreadHeapPtr {
                 let Some(tld) = (unsafe { self.tld() }) else {
                     return DetachOutcome::AlreadyDetached;
                 };
-                let Some(mut tld_list) = (unsafe { tld.thread_heaps_list() }).try_lock() else {
+                let Some(mut tld_list) = (unsafe { tld.as_ref() }).thread_heaps_list().try_lock()
+                else {
                     return DetachOutcome::Contended;
                 };
                 unsafe { self.detach_locked(heap_list, &mut tld_list) }
@@ -1705,11 +1654,13 @@ impl TldPtr {
     /// `self` must belong to the current thread during exclusive thread teardown,
     /// with its non-null subprocess association and all linked thread heaps live.
     pub(crate) unsafe fn abandon_and_drain_theaps(self) {
+        // SAFETY: the TLD outlives this call: its thread frees it afterwards.
+        let tld = unsafe { self.as_ref() };
         // SAFETY: exclusive thread teardown lets this thread abandon all pages of
         // its linked thread heaps while holding its thread-heap list lock; abandonment
         // preserves `tnext` links.
         unsafe {
-            let theaps = self.thread_heaps_list().lock();
+            let theaps = tld.thread_heaps_list().lock();
             for theap in theaps.iter().map(ThreadHeapPtr::from_non_null) {
                 theap.collect_with_mode(CollectMode::Abandon);
                 alloc_debug_assert!(theap.page_count() == 0);
@@ -1717,8 +1668,10 @@ impl TldPtr {
         }
 
         unsafe {
-            let subproc = self.subproc().unwrap_unchecked();
-            drain_theaps_with_retry(self.thread_heaps_list(), &subproc.stats().heaps_delete_wait);
+            drain_theaps_with_retry(
+                tld.thread_heaps_list(),
+                &tld.subproc().stats().heaps_delete_wait,
+            );
         }
     }
 }

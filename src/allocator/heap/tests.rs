@@ -83,7 +83,7 @@ fn thread_heap_converts_to_local_only_for_matching_thread() {
     assert!(!owned_raw.is_null());
     let mut tld = MaybeUninit::<Tld>::zeroed();
     let tld_raw = tld.as_mut_ptr();
-    unsafe { TldPtr::new_unchecked(tld_raw).set_thread_id(16) };
+    unsafe { (*tld_raw).set_thread_id(16) };
 
     let owned_ptr = unsafe { HeapPtr::new_unchecked(owned_raw) };
     let tld_ptr = unsafe { TldPtr::new_unchecked(tld_raw) };

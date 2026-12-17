@@ -113,7 +113,7 @@ impl PagePtr {
             Some(heap) => unsafe { heap.theap_peek() },
         };
         alloc_debug_assert!(theap.is_none_or(|theap| {
-            current_thread_id() == unsafe { theap.tld_local().thread_id() }
+            current_thread_id() == unsafe { theap.tld_local().as_ref() }.thread_id()
         }));
         theap
     }
@@ -164,8 +164,8 @@ impl ThreadHeapPtr {
     pub(crate) unsafe fn set_as_default(self) {
         let theap_old = ThreadHeapPtr::new(unsafe { default_theap_raw() });
         alloc_debug_assert!(
-            unsafe { self.tld_local().thread_id() } == 0
-                || unsafe { self.tld_local().thread_id() } == current_thread_id()
+            unsafe { self.tld_local().as_ref() }.thread_id() == 0
+                || unsafe { self.tld_local().as_ref() }.thread_id() == current_thread_id()
         );
         let new_heap = unsafe { self.heap() };
         pal::tls_set::<{ ThreadSlot::THEAP_DEFAULT }>(self.as_ptr().cast());

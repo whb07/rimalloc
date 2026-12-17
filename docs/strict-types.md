@@ -53,11 +53,16 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   huge-page alignment takes, so neither is a caller obligation.
 - `ThreadHeapLocal<'t>` also reads the heap's own fields safely (owning heap,
   retire bounds, collection counters, reclaim and abandon policy, queue
-  addresses), and its `tld()` is a `TldRef<'t>` that reads the thread's local
-  data: only the owner writes those fields, and heap destroy, the one other
-  writer, cannot run while the thread uses the heap
+  addresses): only the owner writes those fields, and heap destroy, the one
+  other writer, cannot run while the thread uses the heap
   (`formal/Rimalloc/Proofs/HeapAccess.lean`). Counters that only steer
   collection are written through the token.
+- A thread's local data is a plain `&'t Tld` from `ThreadHeapLocal::tld()`.
+  Once a TLD is published only its thread-heap list (under its lock) and the
+  main thread's id (an atomic) change, so its accessors are ordinary `&self`
+  methods. `TldPtr` remains for the stored field, for creation, and for the
+  thread-exit code that frees the TLD, which keeps the raw handle; code that
+  holds only a `TldPtr` makes the one promise `TldPtr::as_ref` asks for.
 - A heap proof does not prove that a page proof is still valid: being `Copy`,
   `ThreadHeapLocal` cannot stop one from being held across a call that
   allocates from, retires, frees or abandons that page. `HeapToken<'t>` can.

@@ -354,7 +354,7 @@ impl<'h, S> AllFreePage<'h, S> {
         // live and stable. Snapshot both owner capabilities before the terminal page transition
         // begins.
         let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, page_ptr.theap()) };
-        let tld = owner.tld().ptr();
+        let tld = owner.tld();
         // SAFETY: the captured owner and caller-proven page state cover this coherent terminal
         // epoch: clear the page association, then consume the all-free page exactly once through
         // arena release.
@@ -517,7 +517,7 @@ impl<'h> LocalClass<'h> {
             // matching local heap and nonnull TLD before owner mutation and possible terminal
             // release.
             let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, detached_page.theap()) };
-            let tld = owner.tld().ptr();
+            let tld = owner.tld();
             // SAFETY: the page is detached and exclusively locally owned. Clearing its owner
             // publishes abandoned state while retaining the claimed thread-free bit. Restore the
             // same-thread reclaim hint only when `owner` itself remains alive

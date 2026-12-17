@@ -15,7 +15,7 @@ use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{arena_purge_delay, error_message};
 use crate::allocator::os;
 use crate::allocator::scalar::{DiagnosticError, PurgeDelay, PurgeExpire};
-use crate::allocator::thread_heap::TldPtr;
+use crate::allocator::thread_heap::Tld;
 use crate::allocator::tracking;
 use crate::internal::alloc_debug_assert;
 use crate::internal::bitmap::BCHUNK_BITS;
@@ -388,18 +388,13 @@ impl Subproc {
     }
 }
 
-impl TldPtr {
+impl Tld {
     /// # Safety
-    /// `self` must identify live initialized current-thread TLD metadata. Its
-    /// subprocess association/registry and thread sequence must remain stable;
-    /// teardown or arena destruction/relink must not race this synchronous
-    /// collection.
-    pub(crate) unsafe fn collect_arenas(self, mode: PurgeMode, scope: VisitScope) {
-        // SAFETY: the wrapper contract keeps TLD fields readable and its associated subprocess live;
-        // the extracted association and sequence satisfy the synchronous guarded traversal.
+    /// Callbacks reached by the purges must remain valid and must not unwind.
+    pub(crate) unsafe fn collect_arenas(&self, mode: PurgeMode, scope: VisitScope) {
+        // SAFETY: the caller's contract.
         unsafe {
             self.subproc()
-                .unwrap_unchecked()
                 .try_purge_arenas(mode, scope, self.thread_seq())
         };
     }

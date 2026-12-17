@@ -1701,4 +1701,103 @@ mod tests {
             });
         });
     }
+
+    /// Every link operation from every queue state four pages can be in,
+    /// against a `Vec` model of the queue. A state is fully described by the
+    /// order of its pages (the check below compares every link and both
+    /// endpoints), so covering each state covers every sequence of operations.
+    #[test]
+    fn link_operations_match_a_vec_model_in_every_state_of_four_pages() {
+        const PAGES: usize = 4;
+        let mut storage = [const { MaybeUninit::<Page>::zeroed() }; PAGES];
+        // SAFETY: the address of an array element is not null.
+        let pages = storage
+            .each_mut()
+            .map(|page| unsafe { PagePtr::new_unchecked(page.as_mut_ptr()) });
+        let storage = PageQueue::empty(PageQueueKind::Full);
+        // SAFETY: as above; the queue's fields are cells.
+        let queue = unsafe { PageQueuePtr::new_unchecked(ptr::from_ref(&storage).cast_mut()) };
+
+        // Lays the queue out as `model` says, without the operations under test.
+        // SAFETY (all three closures): the pages and the queue are this test's own.
+        let rebuild = |model: &[usize]| unsafe {
+            for page in pages {
+                page.set_queue_prev(None);
+                page.set_queue_next(None);
+            }
+            for pair in model.windows(2) {
+                pages[pair[0]].set_queue_next(Some(pages[pair[1]]));
+                pages[pair[1]].set_queue_prev(Some(pages[pair[0]]));
+            }
+            queue.as_ref().set_first(model.first().map(|&i| pages[i]));
+            queue.as_ref().set_last(model.last().map(|&i| pages[i]));
+        };
+        let check = |model: &[usize]| unsafe {
+            assert_eq!(queue.as_ref().first(), model.first().map(|&i| pages[i]));
+            assert_eq!(queue.as_ref().last(), model.last().map(|&i| pages[i]));
+            let forward: Vec<PagePtr> = queue.iter().collect();
+            let expected: Vec<PagePtr> = model.iter().map(|&i| pages[i]).collect();
+            assert_eq!(forward, expected);
+            for (at, &i) in model.iter().enumerate() {
+                let before = at.checked_sub(1).map(|at| pages[model[at]]);
+                let after = model.get(at + 1).map(|&i| pages[i]);
+                assert_eq!(
+                    (pages[i].queue_prev(), pages[i].queue_next()),
+                    (before, after)
+                );
+            }
+            for (i, page) in pages.iter().enumerate() {
+                if !model.contains(&i) {
+                    assert_eq!((page.queue_prev(), page.queue_next()), (None, None));
+                }
+            }
+        };
+
+        let mut seen = vec![Vec::<usize>::new()];
+        let mut next = 0;
+        let mut transitions = 0;
+        while next < seen.len() {
+            let model = seen[next].clone();
+            next += 1;
+            for (i, &page) in pages.iter().enumerate() {
+                let mut results = Vec::new();
+                if let Some(at) = model.iter().position(|&queued| queued == i) {
+                    rebuild(&model);
+                    // SAFETY: the page is linked in the queue.
+                    let first_changed = unsafe { queue.unlink_node(page) };
+                    assert_eq!(first_changed, at == 0);
+                    let mut after = model.clone();
+                    after.remove(at);
+                    check(&after);
+                    results.push(after);
+                } else {
+                    rebuild(&model);
+                    // SAFETY: the page is linked nowhere.
+                    unsafe { queue.push_front_node(page) };
+                    let mut after = model.clone();
+                    after.insert(0, i);
+                    check(&after);
+                    results.push(after);
+
+                    rebuild(&model);
+                    // SAFETY: as above.
+                    let first_changed = unsafe { queue.push_back_node(page) };
+                    assert_eq!(first_changed, model.is_empty());
+                    let mut after = model.clone();
+                    after.push(i);
+                    check(&after);
+                    results.push(after);
+                }
+                for after in results {
+                    transitions += 1;
+                    if !seen.contains(&after) {
+                        seen.push(after);
+                    }
+                }
+            }
+        }
+        // Ordered selections of 0 to 4 pages out of 4: 1 + 4 + 12 + 24 + 24.
+        assert_eq!(seen.len(), 65);
+        assert_eq!(transitions, 324);
+    }
 }

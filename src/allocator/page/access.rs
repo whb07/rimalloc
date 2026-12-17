@@ -154,3 +154,26 @@ reads!(HeldPage:
     fn is_mostly_used() -> bool;
     fn queue() -> PageQueuePtr;
 );
+
+// The retire countdown only decides when an empty page is released, and a
+// release still needs every block free, so its holder may set it to anything.
+impl HeldPage<'_> {
+    #[inline(always)]
+    pub(crate) fn set_retire_expire(self, expire: Option<NonZeroU8>) {
+        // SAFETY: a held page's countdown is this thread's to change; any
+        // value is memory-safe (above).
+        unsafe { self.ptr().set_retire_expire(expire) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn reset_retire_expire(self) {
+        // SAFETY: as for `set_retire_expire`.
+        unsafe { self.ptr().reset_retire_expire() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn decrement_retire_expire(self) -> Option<NonZeroU8> {
+        // SAFETY: as for `set_retire_expire`.
+        unsafe { self.ptr().decrement_retire_expire() }
+    }
+}

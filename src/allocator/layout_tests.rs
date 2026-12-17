@@ -128,7 +128,6 @@ fn witness_wrappers_match_pointer_layout() {
     assert_layout!(GuardedBlock, BlockPtr);
     assert_layout!(states::ActivePage, PagePtr);
     assert_layout!(states::FullPage, PagePtr);
-    assert_layout!(states::RetiredPage, PagePtr);
     assert_layout!(states::AvailablePage, PagePtr);
     assert_layout!(states::LocalPage, PagePtr);
     assert_layout!(states::ForeignPage, PagePtr);

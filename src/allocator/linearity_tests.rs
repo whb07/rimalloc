@@ -11,7 +11,7 @@ use crate::allocator::page::queues::{NormalQueue, QueuedPage};
 use crate::allocator::page::states::{
     AbandonedMappedPage, AbandonedPage, Active, ActivePage, AllFreePage, ArenaClaimed,
     AvailablePage, DestroyedPage, ForeignPage, FreeRouteSnapshot, FullPage, LocalClass, LocalPage,
-    OwnedAbandonedPage, PageAbandonOutcome, PageHandle, RetiredPage, Uninit,
+    OwnedAbandonedPage, PageAbandonOutcome, PageHandle, Uninit,
 };
 
 assert_not_impl_any!(GuardedBlock: Copy, Clone);
@@ -32,7 +32,6 @@ assert_not_impl_any!(LocalFreeBatch: Copy, Clone);
 assert_not_impl_any!(PageHandle<Uninit>: Copy, Clone);
 assert_not_impl_any!(ActivePage<'_>: Copy, Clone);
 assert_not_impl_any!(FullPage<'_>: Copy, Clone);
-assert_not_impl_any!(RetiredPage<'_>: Copy, Clone);
 assert_not_impl_any!(AvailablePage<'_>: Copy, Clone);
 assert_not_impl_any!(LocalPage<'_>: Copy, Clone);
 assert_not_impl_any!(ForeignPage: Copy, Clone);

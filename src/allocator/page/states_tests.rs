@@ -281,25 +281,20 @@ fn direct_available_page_decodes_sentinel_and_free_head_states() {
 }
 
 #[test]
-fn all_free_and_retire_preserve_page_identity() {
+fn all_free_preserves_page_identity() {
     let flags = PageFlags::new(0).expect("zero page flags are valid");
     let current = crate::pal::thread_id();
     let owner = PageThreadId::from_parts(PageOwnerId::Thread(current), flags).raw();
-    // SAFETY: the stack-local page is current-thread owned and initialized with the exact used and
-    // countdown states needed to exercise all-free, retired, and countdown-cleared transitions.
+    // SAFETY: the stack-local page is current-thread owned and initialized with the exact used
+    // states needed to exercise the all-free refinement both ways.
     with_page(owner, |page| unsafe {
         ptr::addr_of_mut!((*page.as_ptr()).used).write(0);
         let active = ActivePage::new_unchecked(page);
         let all_free = active.try_mark_all_free().expect("used == 0");
-        let retired = all_free.into_retired();
-        assert_eq!(retired.page().as_ptr(), page.as_ptr());
-        ptr::addr_of_mut!((*page.as_ptr()).retire_expire).write(1);
-        ptr::addr_of_mut!((*page.as_ptr()).retire_expire).write(0);
-        let active = retired.into_active_after_countdown_cleared();
-        assert_eq!(active.page().as_ptr(), page.as_ptr());
+        assert_eq!(all_free.page().as_ptr(), page.as_ptr());
 
         ptr::addr_of_mut!((*page.as_ptr()).used).write(1);
-        let active = active
+        let active = ActivePage::new_unchecked(page)
             .try_mark_all_free()
             .expect_err("used page remains active");
         assert_eq!(active.page().as_ptr(), page.as_ptr());

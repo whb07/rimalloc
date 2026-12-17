@@ -208,7 +208,7 @@ macro_rules! define_page_witness {
 
 define_page_witness!(
     ActivePage<'h>,
-    "`page` must be live, initialized, exclusively thread-owned, in its own (normal or huge) queue, and not currently full, destroyed, or abandoned. It may be counting down to retirement (`RetiredPage` refines that)."
+    "`page` must be live, initialized, exclusively thread-owned, in its own (normal or huge) queue, and not currently full, destroyed, or abandoned. It may be counting down to retirement."
 );
 
 /// A [`LocalPage`] classified by its in-full flag ([`LocalPage::classify`]).
@@ -221,10 +221,6 @@ pub(crate) enum LocalClass<'h> {
 define_page_witness!(
     FullPage<'h>,
     "`page` must be live, initialized, thread-owned, and currently present in its stable full queue."
-);
-define_page_witness!(
-    RetiredPage<'h>,
-    "`page` must be initialized, thread-owned, and in the retired countdown state."
 );
 define_page_witness!(
     AvailablePage<'h>,
@@ -623,28 +619,6 @@ impl<'h> LocalPage<'h> {
         };
         model_event!(Free, page.ptr().as_ptr().addr(), index, used.get());
         (used, self)
-    }
-}
-
-impl<'h> AllFreePage<'h, Active> {
-    #[inline(always)]
-    pub(crate) fn into_retired(self) -> RetiredPage<'h> {
-        unsafe { RetiredPage::new_unchecked(self.page()) }
-    }
-}
-
-impl<'h> RetiredPage<'h> {
-    /// Leave the retired state after its countdown has been cleared.
-    ///
-    /// # Safety
-    /// This page must remain live, initialized, locally owned, and not full. Its retirement
-    /// countdown must already be zero, and the caller must exclusively own the countdown/state
-    /// transition while preventing queue relink or teardown.
-    #[inline(always)]
-    pub(crate) unsafe fn into_active_after_countdown_cleared(self) -> ActivePage<'h> {
-        // SAFETY: the caller has completed the external countdown-clear mutation; consuming the
-        // retired witness leaves exactly one active capability for the same live queued page.
-        unsafe { ActivePage::new_unchecked(self.page()) }
     }
 }
 

@@ -25,7 +25,6 @@ use crate::allocator::scalar::{
 use crate::allocator::thread_heap::{HeapToken, ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
 use crate::allocator::tracking;
 use crate::internal::{SECURE_MODE, alloc_debug_assert};
-use states::RetiredPage;
 
 pub(crate) use crate::allocator::config::PADDING_SIZE;
 
@@ -266,26 +265,23 @@ impl<'h> AllFreePage<'h, Active> {
         };
 
         if is_sole {
-            let retired = self.into_retired();
-            let retired_page = retired.held();
-            // SAFETY: the consumed all-free witness established this live sole-page retirement
-            // state; all subsequent metadata reads and writes use the replacement RetiredPage
-            // capability.
+            // The sole page stays in its queue and counts down;
+            // `collect_retired_pages` releases it if it is still all free then.
+            let theap_ptr = page_ptr.theap();
+            page_ptr.set_retire_expire(Some(CompatPolicy::retire_expire(page_ptr.block_size())));
+            // SAFETY: the page's owner is the current, live thread heap, whose
+            // statistics and retirement bounds this thread alone changes; `queue`
+            // is one of its queues.
             unsafe {
-                let theap_ptr = retired_page.theap();
                 if STATS_ENABLED {
                     (*theap_ptr.stats()).pages_retire.increase(1);
                 }
-                let block_size = retired_page.block_size();
-                retired_page
-                    .ptr()
-                    .set_retire_expire(Some(CompatPolicy::retire_expire(block_size)));
                 let index = theap_ptr.queue_index(queue);
                 alloc_debug_assert!(index < BIN_FULL);
                 let (min, max) = theap_ptr.retired_bounds();
                 theap_ptr.set_retired_bounds(min.min(index), max.max(index));
-                alloc_debug_assert!(retired_page.all_free());
             }
+            alloc_debug_assert!(page_ptr.all_free());
             return;
         }
 
@@ -403,55 +399,34 @@ impl HeapToken<'_> {
 
         let mut min = BIN_FULL;
         let mut max = 0usize;
+        let local = self.local();
         for bin in retired_min..=retired_max {
-            // SAFETY: the bounded bin belongs to the caller-owned live heap, whose initialized queue
-            // array remains stable while its exact queue is projected.
-            let queue_ptr = unsafe { theap_ptr.page_queue(Bin::new_unchecked(bin as u16)) };
-            // SAFETY: exclusive queue ownership keeps the initialized head link stable for this read.
-            let Some(page_ptr) = (unsafe { queue_ptr.first() }) else {
+            // SAFETY: only a normal queue's sole page counts down, so the
+            // retired bounds cover normal bins only (`AllFreePage::retire`).
+            let queue = unsafe { local.normal_queue_unchecked(bin) };
+            // SAFETY: the front page's capability ends with this iteration, and
+            // the loop releases no page but it.
+            let Some(front) = (unsafe { queue.pages() }).next() else {
                 continue;
             };
-            // SAFETY: the selected live queue-front page and its initialized countdown remain stable
-            // under the caller's exclusive retired-page epoch.
-            if unsafe { page_ptr.retire_expire() }.is_none() {
+            let page = front.held();
+            if page.retire_expire().is_none() {
                 continue;
             }
-            // SAFETY: the live current-thread normal-queue front has the required nonzero
-            // retirement countdown, and the caller excludes relink, conflicting mutation, and
-            // teardown.
-            let retired = unsafe { RetiredPage::new_unchecked(page_ptr) };
-            // SAFETY: the caller keeps the retired page metadata live and stable while its
-            // used-count predicate is snapshotted before any countdown or state transition.
-            if !unsafe { page_ptr.all_free() } {
-                // SAFETY: the caller exclusively owns the non-all-free retired page. Clear its
-                // countdown, then consume the retired witness into the matching active state
-                // without accessing the old capability afterward.
-                unsafe {
-                    page_ptr.reset_retire_expire();
-                    let _ = retired.into_active_after_countdown_cleared();
-                }
+            if !page.all_free() {
+                page.reset_retire_expire();
                 continue;
             }
-            // SAFETY: the countdown was observed nonzero above and remains exclusively
-            // mutable; preserve the original decrement-before-force-decision order.
-            let expire = unsafe { page_ptr.decrement_retire_expire() };
+            let expire = page.decrement_retire_expire();
             if expire.is_none() || force {
-                // SAFETY: the caller owns this coherent reset-and-terminal-transition epoch.
-                // A forced nonzero countdown is cleared before consuming RetiredPage into
-                // Active; the all-free refinement then consumes the sole active capability
-                // into terminal queue removal and release, with no subsequent access through
-                // `page_ptr` or `retired`.
-                unsafe {
-                    if expire.is_some() {
-                        page_ptr.reset_retire_expire();
-                    }
-                    let active = retired.into_active_after_countdown_cleared();
-                    if let Ok(all_free) = active.try_mark_all_free() {
-                        let queue = NormalPageQueue::new_unchecked(queue_ptr);
-                        let _ = all_free.free_from_normal(queue);
-                    } else {
-                        alloc_debug_assert!(false);
-                    }
+                if expire.is_some() {
+                    page.reset_retire_expire();
+                }
+                if let Ok(all_free) = front.into_active().try_mark_all_free() {
+                    // SAFETY: the all-free page is linked in `queue`, its own normal queue.
+                    let _ = unsafe { all_free.free_from_normal(queue.queue()) };
+                } else {
+                    alloc_debug_assert!(false);
                 }
                 continue;
             }

@@ -383,7 +383,7 @@ commit model (`Model/Commit.lean`) covers it.
   | `destroy`, `abandon` | `PageQueuePtr::remove` from `free_from_normal`, `free_from_full`, `LocalClass::abandon` (`page.rs`) |
   | `retire`, `tick`, `unretire` | `set_retire_expire` (`page/model.rs`) from `AllFreePage::retire`, `collect_retired_pages` and the resets |
   | `teardown` | `detach_pages_for_teardown` (`thread_heap.rs`) |
-  | `Proof` | `ActivePage`, `FullPage`, `QueuedPage<NormalQueue>`, `QueuedPage<FullQueue>`, `RetiredPage`, `OwnedAbandonedPage` |
+  | `Proof` | `ActivePage`, `FullPage`, `QueuedPage<NormalQueue>`, `QueuedPage<FullQueue>`, `ActivePage` with a countdown (retired), `OwnedAbandonedPage` |
 
 - `Spec/Arith.lean` (64-bit arithmetic; values checked by
   `src/allocator/spec_tables_tests.rs`):

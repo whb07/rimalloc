@@ -363,6 +363,21 @@ impl<'t> ThreadHeapLocal<'t> {
             _scope: PhantomData,
         })
     }
+
+    /// This heap's queue for `bin`, which the caller knows to be a normal
+    /// size-class queue, without checking.
+    ///
+    /// # Safety
+    /// `bin` must be the index of one of this heap's normal queues.
+    #[inline(always)]
+    pub(crate) unsafe fn normal_queue_unchecked(self, bin: usize) -> LocalNormalQueue<'t> {
+        // SAFETY: the caller's normal bin index is in range of the queue table.
+        let queue = unsafe { self.ptr().page_queue(Bin::new_unchecked(bin as u16)) };
+        LocalNormalQueue {
+            queue: NormalPageQueue(queue),
+            _scope: PhantomData,
+        }
+    }
 }
 
 #[derive(Debug)]

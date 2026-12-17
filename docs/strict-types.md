@@ -55,7 +55,7 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   `find_page_for_size`, `collect_local`, `collect_retired_pages`,
   `abandon_kept_full_pages`, `collect`) take it mutably and are safe. The page
   proofs (`ActivePage<'h>`, `AvailablePage<'h>`, `FullPage<'h>`, `LocalPage<'h>`,
-  `RetiredPage<'h>`, `AllFreePage<'h, S>`, `QueuedPage<'h, K>`) carry the
+  `AllFreePage<'h, S>`, `QueuedPage<'h, K>`) carry the
   lifetime of a borrow of it, so none of those methods compiles while one is
   live. `formal/Rimalloc/Proofs/Lifecycle.lean` (`proofs_survive`) shows that
   rule suffices: an operation on one page keeps every proof of every other

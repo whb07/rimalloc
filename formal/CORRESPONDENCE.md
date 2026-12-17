@@ -279,6 +279,15 @@ orders every access to `.fields p` and `.hdr p` after the writes it depends
 on. `held` fields in the model include the queue links and flags rimalloc
 keeps in the page (the model's `fields` location stands for all of them).
 
+Writes to a page's lists and counters (`free`, `local_free`, `used`,
+`capacity`, `free_is_zero`) happen only inside the page kernel's transitions
+(`src/allocator/page/`): allocation pops, frees, collects, local-list moves and
+extension, each the Rust form of a one-page operation of `Model/Page.lean`
+(`PageOp`), fed from the page itself or from a block of that page. So no list,
+block or count of one page is written into another (`page_changes_by_ops`,
+`freed_block_of_page`), and the raw setters on `PagePtr` stay private to the
+page module.
+
 ## Metadata lifetimes the models assume
 
 The models treat the subprocess, its arenas and the page map as always present:

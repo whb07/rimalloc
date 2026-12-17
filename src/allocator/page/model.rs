@@ -1,5 +1,6 @@
 //! Page metadata layout (`Page`), pointer wrapper (`PagePtr`), geometry, and owner/flag words.
 
+use core::cell::{Cell, UnsafeCell};
 use core::num::{NonZeroU8, NonZeroUsize};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -105,25 +106,39 @@ macro_rules! kernel_writer {
 /// goes through [`PagePtr`]. Nullable pointers are `Option<NonNull<_>>`, which
 /// has the same layout as a raw pointer with `None` as null, so the offsets the
 /// release assembly relies on are unchanged.
+///
+/// A field's type says who writes it once the page is published:
+///
+/// * plain fields (`reserved`, `block_size`, `start`, `keys`, `heap`, `memid`)
+///   are written only while the page is set up or released;
+/// * atomic fields (`xthread_id`, `xthread_free`) are written by any thread;
+/// * `Cell` fields are written by the thread that holds the page (its owner,
+///   or the thread that claimed it), and read by no other;
+/// * the `next` and `prev` links are also written by the neighbours' holders
+///   under the lock of a heap's list of abandoned OS-backed pages, so they are
+///   `UnsafeCell` slots that only the queue and list kernels touch.
+///
+/// The cells make `Page` `!Sync`, as it should be: a page is shared between
+/// threads only through `PagePtr` and the capabilities built on it.
 #[repr(C)]
 pub struct Page {
     pub(in crate::allocator::page) xthread_id: AtomicPageThreadId,
-    pub(in crate::allocator::page) free: Option<NonNull<Block>>,
-    pub(in crate::allocator::page) used: u16,
-    pub(in crate::allocator::page) capacity: u16,
+    pub(in crate::allocator::page) free: Cell<Option<NonNull<Block>>>,
+    pub(in crate::allocator::page) used: Cell<u16>,
+    pub(in crate::allocator::page) capacity: Cell<u16>,
     pub(in crate::allocator::page) reserved: u16,
-    pub(in crate::allocator::page) retire_expire: u8,
-    pub(in crate::allocator::page) free_is_zero: bool,
-    pub(in crate::allocator::page) local_free: Option<NonNull<Block>>,
+    pub(in crate::allocator::page) retire_expire: Cell<u8>,
+    pub(in crate::allocator::page) free_is_zero: Cell<bool>,
+    pub(in crate::allocator::page) local_free: Cell<Option<NonNull<Block>>>,
     pub(in crate::allocator::page) xthread_free: AtomicThreadFree,
     pub(in crate::allocator::page) block_size: usize,
     pub(in crate::allocator::page) start: Option<NonNull<u8>>,
     pub(in crate::allocator::page) keys: PageKeysSlot,
-    pub(in crate::allocator::page) theap: Option<NonNull<ThreadHeap>>,
+    pub(in crate::allocator::page) theap: Cell<Option<NonNull<ThreadHeap>>>,
     pub(in crate::allocator::page) heap: Option<NonNull<HeapMeta>>,
-    pub(in crate::allocator::page) next: Option<NonNull<Page>>,
-    pub(in crate::allocator::page) prev: Option<NonNull<Page>>,
-    pub(in crate::allocator::page) slice_committed: usize,
+    pub(in crate::allocator::page) next: UnsafeCell<Option<NonNull<Page>>>,
+    pub(in crate::allocator::page) prev: UnsafeCell<Option<NonNull<Page>>>,
+    pub(in crate::allocator::page) slice_committed: Cell<usize>,
     pub(in crate::allocator::page) memid: MemId,
 }
 
@@ -133,22 +148,22 @@ impl Page {
     pub(crate) const fn empty() -> Self {
         Self {
             xthread_id: AtomicPageThreadId::new(0),
-            free: None,
-            used: 0,
-            capacity: 0,
+            free: Cell::new(None),
+            used: Cell::new(0),
+            capacity: Cell::new(0),
             reserved: 0,
-            retire_expire: 0,
-            free_is_zero: false,
-            local_free: None,
+            retire_expire: Cell::new(0),
+            free_is_zero: Cell::new(false),
+            local_free: Cell::new(None),
             xthread_free: AtomicThreadFree::empty(),
             block_size: 0,
             start: None,
             keys: PageKeysSlot::ZERO,
-            theap: None,
+            theap: Cell::new(None),
             heap: None,
-            next: None,
-            prev: None,
-            slice_committed: ARENA_SLICE_SIZE,
+            next: UnsafeCell::new(None),
+            prev: UnsafeCell::new(None),
+            slice_committed: Cell::new(ARENA_SLICE_SIZE),
             memid: MemId::static_mem(),
         }
     }
@@ -186,6 +201,13 @@ pub(crate) mod offsets {
 pub(crate) struct PageLinkSlots {
     pub(crate) prev: *mut Option<NonNull<Page>>,
     pub(crate) next: *mut Option<NonNull<Page>>,
+}
+
+/// A cell field of the page behind `$page`, without a reference to the page.
+macro_rules! cell {
+    ($page:expr, $field:ident) => {
+        &(*$page.as_ptr()).$field
+    };
 }
 
 /// Reads a nullable pointer field as a raw pointer, null for `None`.
@@ -461,7 +483,7 @@ impl PagePtr {
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn used(self) -> UsedBlockCount {
-        UsedBlockCount::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).used)) })
+        UsedBlockCount::new(unsafe { cell!(self, used) }.get())
     }
 
     /// Lay out a fresh page: its block geometry, committed bytes, memory
@@ -498,7 +520,7 @@ impl PagePtr {
         /// current initialized, stable capacity.
         #[inline(always)]
         unsafe fn set_used(self, used: UsedBlockCount) {
-            unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).used), used.get()) };
+            unsafe { cell!(self, used) }.set(used.get());
         }
     }
 
@@ -507,7 +529,7 @@ impl PagePtr {
     /// `used <= capacity <= reserved`.
     #[inline(always)]
     pub(crate) unsafe fn capacity(self) -> PageCapacity {
-        let capacity = unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).capacity)) };
+        let capacity = unsafe { cell!(self, capacity) }.get();
         alloc_debug_assert!(unsafe {
             self.used().get() <= capacity && capacity <= self.reserved().get()
         });
@@ -529,7 +551,7 @@ impl PagePtr {
                 // SAFETY: fallback preserves existing wrapping behavior if violated.
                 unsafe { PageCapacity::new_unchecked(current.get().wrapping_add(extend)) }
             });
-            unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).capacity), capacity.get()) };
+            unsafe { cell!(self, capacity) }.set(capacity.get());
             capacity
         }
     }
@@ -564,7 +586,7 @@ impl PagePtr {
     #[cfg(any(test, feature = "bench-diagnostics"))]
     #[inline(always)]
     pub(crate) unsafe fn set_capacity_raw(self, capacity: u16) {
-        unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).capacity), capacity) };
+        unsafe { cell!(self, capacity) }.set(capacity);
     }
 
     /// # Safety
@@ -586,20 +608,18 @@ impl PagePtr {
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn free(self) -> AvailableFreeList {
-        let raw = self.as_ptr();
         // SAFETY: the caller owns or otherwise stabilizes the live page's
         // initialized available-list head for this raw-pointer snapshot.
-        unsafe { AvailableFreeList::from_raw(read_raw(ptr::addr_of!((*raw).free))) }
+        unsafe { AvailableFreeList::from_raw(read_raw(cell!(self, free).as_ptr())) }
     }
 
     /// # Safety
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn free_raw(self) -> *mut Block {
-        let raw = self.as_ptr();
         // SAFETY: the caller keeps the page and its available-list head live
         // and stable while the raw head value is copied.
-        unsafe { read_raw(ptr::addr_of!((*raw).free)) }
+        unsafe { read_raw(cell!(self, free).as_ptr()) }
     }
 
     kernel_writer! {
@@ -607,11 +627,10 @@ impl PagePtr {
         /// The page pointer must refer to writable page metadata.
         #[inline(always)]
         unsafe fn set_free(self, free: AvailableFreeList) {
-            let raw = self.as_ptr();
             let head = free.as_raw();
             // SAFETY: the caller exclusively owns publication of the live page's
             // available-list head, and `free` supplies its initialized value.
-            unsafe { write_raw(ptr::addr_of_mut!((*raw).free), head) };
+            unsafe { write_raw(cell!(self, free).as_ptr(), head) };
         }
     }
 
@@ -628,10 +647,9 @@ impl PagePtr {
         /// be null (address zero) or a free block of this page.
         #[inline(always)]
         unsafe fn set_free_raw(self, head: *mut Block) {
-            let raw = self.as_ptr();
             // SAFETY: the caller exclusively owns publication of the live page's
             // available-list head and supplies a valid link value.
-            unsafe { write_raw(ptr::addr_of_mut!((*raw).free), head) };
+            unsafe { write_raw(cell!(self, free).as_ptr(), head) };
         }
     }
 
@@ -639,10 +657,9 @@ impl PagePtr {
     /// The page pointer must refer to initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn local_free(self) -> LocalFreeList {
-        let raw = self.as_ptr();
         // SAFETY: the caller has local ownership of the live page and keeps
         // its initialized local-list head stable for this snapshot.
-        unsafe { LocalFreeList::from_raw(read_raw(ptr::addr_of!((*raw).local_free))) }
+        unsafe { LocalFreeList::from_raw(read_raw(cell!(self, local_free).as_ptr())) }
     }
 
     kernel_writer! {
@@ -650,11 +667,10 @@ impl PagePtr {
         /// The page pointer must refer to writable page metadata.
         #[inline(always)]
         unsafe fn set_local_free(self, local_free: LocalFreeList) {
-            let raw = self.as_ptr();
             let head = local_free.as_raw();
             // SAFETY: the caller has exclusive local ownership of this page field,
             // and `local_free` is the initialized head to publish.
-            unsafe { write_raw(ptr::addr_of_mut!((*raw).local_free), head) };
+            unsafe { write_raw(cell!(self, local_free).as_ptr(), head) };
         }
     }
 
@@ -668,8 +684,8 @@ impl PagePtr {
         let raw = self.as_ptr();
         unsafe {
             PageLinkSlots {
-                prev: ptr::addr_of_mut!((*raw).prev),
-                next: ptr::addr_of_mut!((*raw).next),
+                prev: UnsafeCell::raw_get(ptr::addr_of!((*raw).prev)),
+                next: UnsafeCell::raw_get(ptr::addr_of!((*raw).next)),
             }
         }
     }
@@ -682,7 +698,7 @@ impl PagePtr {
         let raw = self.as_ptr();
         // SAFETY: the queue protocol keeps this live page linked and its
         // initialized `next` field stable during the read.
-        unsafe { ptr::read(ptr::addr_of!((*raw).next)) }.map(PagePtr::from_non_null)
+        unsafe { *UnsafeCell::raw_get(ptr::addr_of!((*raw).next)) }.map(PagePtr::from_non_null)
     }
 
     /// # Safety
@@ -696,7 +712,7 @@ impl PagePtr {
         // transition; the destination field is exclusive and `next` is not dereferenced.
         unsafe {
             ptr::write(
-                ptr::addr_of_mut!((*raw).next),
+                UnsafeCell::raw_get(ptr::addr_of!((*raw).next)),
                 next.map(PagePtr::as_non_null),
             )
         };
@@ -710,7 +726,7 @@ impl PagePtr {
         let raw = self.as_ptr();
         // SAFETY: the queue protocol keeps this live page linked and its
         // initialized `prev` field stable during the read.
-        unsafe { ptr::read(ptr::addr_of!((*raw).prev)) }.map(PagePtr::from_non_null)
+        unsafe { *UnsafeCell::raw_get(ptr::addr_of!((*raw).prev)) }.map(PagePtr::from_non_null)
     }
 
     /// # Safety
@@ -724,7 +740,7 @@ impl PagePtr {
         // transition; the destination field is exclusive and `prev` is not dereferenced.
         unsafe {
             ptr::write(
-                ptr::addr_of_mut!((*raw).prev),
+                UnsafeCell::raw_get(ptr::addr_of!((*raw).prev)),
                 prev.map(PagePtr::as_non_null),
             )
         };
@@ -773,19 +789,14 @@ impl PagePtr {
     /// The page pointer must refer to valid page metadata.
     #[inline(always)]
     pub(crate) unsafe fn slice_committed(self) -> Option<NonZeroUsize> {
-        NonZeroUsize::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).slice_committed)) })
+        NonZeroUsize::new(unsafe { cell!(self, slice_committed) }.get())
     }
 
     /// # Safety
     /// The page pointer must refer to writable page metadata.
     #[inline(always)]
     pub(crate) unsafe fn set_slice_committed(self, committed: Option<NonZeroUsize>) {
-        unsafe {
-            ptr::write(
-                ptr::addr_of_mut!((*self.as_ptr()).slice_committed),
-                committed.map_or(0, NonZeroUsize::get),
-            );
-        }
+        unsafe { cell!(self, slice_committed) }.set(committed.map_or(0, NonZeroUsize::get));
     }
 
     /// Returns `None` when the page is not pending retirement, or `Some(countdown)`
@@ -795,19 +806,14 @@ impl PagePtr {
     /// The page pointer must refer to valid page metadata.
     #[inline(always)]
     pub(crate) unsafe fn retire_expire(self) -> Option<NonZeroU8> {
-        NonZeroU8::new(unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).retire_expire)) })
+        NonZeroU8::new(unsafe { cell!(self, retire_expire) }.get())
     }
 
     /// # Safety
     /// The page pointer must refer to writable page metadata.
     #[inline(always)]
     pub(crate) unsafe fn set_retire_expire(self, expire: Option<NonZeroU8>) {
-        unsafe {
-            ptr::write(
-                ptr::addr_of_mut!((*self.as_ptr()).retire_expire),
-                expire.map_or(0, NonZeroU8::get),
-            );
-        }
+        unsafe { cell!(self, retire_expire) }.set(expire.map_or(0, NonZeroU8::get));
         model_event!(@lpage LRetire, self);
     }
 
@@ -827,7 +833,7 @@ impl PagePtr {
     #[inline(always)]
     pub(crate) unsafe fn decrement_retire_expire(self) -> Option<NonZeroU8> {
         unsafe {
-            let current = ptr::read(ptr::addr_of!((*self.as_ptr()).retire_expire));
+            let current = cell!(self, retire_expire).get();
             alloc_debug_assert!(current > 0);
             let next = NonZeroU8::new(current - 1);
             self.set_retire_expire(next);
@@ -1050,7 +1056,7 @@ impl PagePtr {
     /// The page pointer must refer to live initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn free_is_zero(self) -> bool {
-        unsafe { ptr::read(ptr::addr_of!((*self.as_ptr()).free_is_zero)) }
+        unsafe { cell!(self, free_is_zero) }.get()
     }
 
     kernel_writer! {
@@ -1058,7 +1064,7 @@ impl PagePtr {
         /// The page pointer must refer to live exclusively writable page metadata.
         #[inline(always)]
         unsafe fn set_free_is_zero(self, value: bool) {
-            unsafe { ptr::write(ptr::addr_of_mut!((*self.as_ptr()).free_is_zero), value) };
+            unsafe { cell!(self, free_is_zero) }.set(value);
         }
     }
 
@@ -1116,14 +1122,14 @@ impl PagePtr {
     /// The page pointer must refer to live initialized page metadata.
     #[inline(always)]
     pub(crate) unsafe fn theap_raw(self) -> *mut ThreadHeap {
-        unsafe { read_raw(ptr::addr_of!((*self.as_ptr()).theap)) }
+        unsafe { read_raw(cell!(self, theap).as_ptr()) }
     }
 
     /// # Safety
     /// The page pointer must refer to live writable page metadata.
     #[inline(always)]
     pub(crate) unsafe fn set_theap_raw(self, theap: *mut ThreadHeap) {
-        unsafe { write_raw(ptr::addr_of_mut!((*self.as_ptr()).theap), theap) };
+        unsafe { write_raw(cell!(self, theap).as_ptr(), theap) };
     }
 
     /// # Safety

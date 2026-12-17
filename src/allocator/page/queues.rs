@@ -1146,7 +1146,7 @@ mod tests {
                 .page_queue(Bin::new_unchecked((BIN_FULL) as u16));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
-                (*page).theap = NonNull::new(theap);
+                (*page).theap.set(NonNull::new(theap));
                 (*page).block_size = block_size.get();
                 let page_ptr = PagePtr::new_unchecked(page);
                 page_ptr.thread_id_cell().store_raw(thread_id);
@@ -1270,7 +1270,7 @@ mod tests {
                 ));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
-                (*page).theap = NonNull::new(theap);
+                (*page).theap.set(NonNull::new(theap));
                 let page_ptr = PagePtr::new_unchecked(page);
                 page_ptr.thread_id_cell().store_raw(thread_id);
                 page_ptr
@@ -1377,7 +1377,7 @@ mod tests {
                 .page_queue(Bin::new_unchecked((BIN_FULL) as u16));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
-                (*page).theap = NonNull::new(theap);
+                (*page).theap.set(NonNull::new(theap));
                 (*page).block_size = block_size.get();
                 let page_ptr = PagePtr::new_unchecked(page);
                 page_ptr.thread_id_cell().store_raw(thread_id);
@@ -1462,7 +1462,7 @@ mod tests {
                 .page_queue(Bin::new_unchecked((bin.as_usize()) as u16));
             let page_ptrs = pages.each_mut().map(|page| {
                 let page = page.as_mut_ptr();
-                (*page).theap = NonNull::new(theap);
+                (*page).theap.set(NonNull::new(theap));
                 (*page).block_size = block_size.get();
                 let page_ptr = PagePtr::new_unchecked(page);
                 page_ptr.thread_id_cell().store_raw(thread_id);
@@ -1654,7 +1654,7 @@ mod tests {
         let page_huge_size = LARGE_MAX_OBJ_SIZE + 1;
         with_page_in_queue(PageQueueKind::Huge, page_huge_size, true, |page, queue| {
             unsafe {
-                (*page.as_ptr()).capacity = 1;
+                (*page.as_ptr()).capacity.set(1);
                 (*page.as_ptr()).reserved = 1;
             }
             let active = unsafe { ActivePage::new_unchecked(page) };
@@ -1680,7 +1680,7 @@ mod tests {
                 .page_queue(Bin::new_unchecked(BIN_FULL as u16))
                 .as_ptr();
             let page_ptr = PagePtr::new_unchecked(page_raw);
-            (*page_raw).theap = NonNull::new(theap_raw);
+            (*page_raw).theap.set(NonNull::new(theap_raw));
             page_ptr
                 .thread_id_cell()
                 .store_raw(fixture_page_thread_id(PageFlags::IN_FULL_QUEUE));

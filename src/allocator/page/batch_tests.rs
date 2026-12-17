@@ -39,8 +39,8 @@ impl SyntheticPage {
         let raw_page = self.page_storage;
         let page = unsafe { PagePtr::new_unchecked(raw_page) };
         unsafe {
-            (*raw_page).used = self.used;
-            (*raw_page).capacity = SYNTHETIC_CAPACITY as u16;
+            (*raw_page).used.set(self.used);
+            (*raw_page).capacity.set(SYNTHETIC_CAPACITY as u16);
             (*raw_page).reserved = SYNTHETIC_CAPACITY as u16;
             (*raw_page).block_size = core::mem::size_of::<Block>();
             (*raw_page).start = NonNull::new(self.blocks.cast());
@@ -623,7 +623,7 @@ fn full_collection_matches_c_local_list_cases() {
         empty
             .page()
             .set_free(AvailableFreeList::from_head(empty.block(3)));
-        (*empty.page_storage).free_is_zero = true;
+        (*empty.page_storage).free_is_zero.set(true);
         let links = empty.next_snapshot();
         let owner = LocalPage::new_unchecked(empty.page());
         owner.collect_free_lists(false);
@@ -631,7 +631,7 @@ fn full_collection_matches_c_local_list_cases() {
         assert!(empty.page().local_free().is_empty());
         assert_eq!(empty.page().used().get(), 4);
         assert_eq!(empty.page().capacity().get(), SYNTHETIC_CAPACITY as u16);
-        assert!((*empty.page_storage).free_is_zero);
+        assert!((*empty.page_storage).free_is_zero.get());
         assert_eq!(empty.next_snapshot(), links);
     }
 
@@ -643,7 +643,7 @@ fn full_collection_matches_c_local_list_cases() {
         transfer
             .page()
             .set_local_free(LocalFreeList::from_head(transfer.block(0)));
-        (*transfer.page_storage).free_is_zero = true;
+        (*transfer.page_storage).free_is_zero.set(true);
         let links = transfer.next_snapshot();
         let owner = LocalPage::new_unchecked(transfer.page());
         owner.collect_free_lists(false);
@@ -652,7 +652,7 @@ fn full_collection_matches_c_local_list_cases() {
         assert_eq!(transfer.next_snapshot(), links);
         assert_eq!(transfer.page().used().get(), 4);
         assert_eq!(transfer.page().capacity().get(), SYNTHETIC_CAPACITY as u16);
-        assert!(!(*transfer.page_storage).free_is_zero);
+        assert!(!(*transfer.page_storage).free_is_zero.get());
     }
 
     // A nonempty destination is untouched unless force is requested.
@@ -668,7 +668,7 @@ fn full_collection_matches_c_local_list_cases() {
             fixture
                 .page()
                 .set_free(AvailableFreeList::from_head(fixture.block(3)));
-            (*fixture.page_storage).free_is_zero = true;
+            (*fixture.page_storage).free_is_zero.set(true);
             let owner = LocalPage::new_unchecked(fixture.page());
             owner.collect_free_lists(force);
             if force {
@@ -677,7 +677,7 @@ fn full_collection_matches_c_local_list_cases() {
                     fixture.order_from(fixture.page().free().head()),
                     ListOrder::from_slices(&[0, 1, 2], &[3, 4])
                 );
-                assert!(!(*fixture.page_storage).free_is_zero);
+                assert!(!(*fixture.page_storage).free_is_zero.get());
             } else {
                 assert_eq!(
                     fixture.order_from(fixture.page().local_free().head()),
@@ -687,7 +687,7 @@ fn full_collection_matches_c_local_list_cases() {
                     fixture.order_from(fixture.page().free().head()),
                     ListOrder::from_slices(&[3, 4], &[])
                 );
-                assert!((*fixture.page_storage).free_is_zero);
+                assert!((*fixture.page_storage).free_is_zero.get());
             }
             assert_eq!(fixture.page().used().get(), 4);
             assert_eq!(fixture.page().capacity().get(), SYNTHETIC_CAPACITY as u16);
@@ -719,7 +719,7 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
                     crate::allocator::block::ThreadFreeOwner::Owned,
                 ),
             );
-            (*fixture.page_storage).free_is_zero = true;
+            (*fixture.page_storage).free_is_zero.set(true);
 
             if abandoned {
                 let owner = OwnedAbandonedPage::new_unchecked(fixture.page());
@@ -736,7 +736,7 @@ fn full_collection_preserves_local_and_abandoned_owner_state() {
             assert!(fixture.page().thread_free_cell().load_relaxed().is_owned());
             assert_eq!(fixture.head_index(fixture.page().free().head()), Some(0));
             assert!(fixture.page().local_free().is_empty());
-            assert!(!(*fixture.page_storage).free_is_zero);
+            assert!(!(*fixture.page_storage).free_is_zero.get());
         }
     }
 }
@@ -757,7 +757,7 @@ fn empty_available_transfer_preserves_secure_encoded_links() {
         fixture
             .page()
             .set_local_free(LocalFreeList::from_head(fixture.block(0)));
-        (*fixture.page_storage).free_is_zero = true;
+        (*fixture.page_storage).free_is_zero.set(true);
         let encoded_links = fixture.next_snapshot();
         let owner = LocalPage::new_unchecked(fixture.page());
         owner.collect_free_lists(false);
@@ -766,7 +766,7 @@ fn empty_available_transfer_preserves_secure_encoded_links() {
             fixture.order_from(fixture.page().free().head()),
             ListOrder::from_slices(&[0, 1, 2], &[])
         );
-        assert!(!(*fixture.page_storage).free_is_zero);
+        assert!(!(*fixture.page_storage).free_is_zero.get());
     }
 }
 
@@ -785,7 +785,7 @@ fn local_page_ensure_available_preserves_or_clears_zero_status_with_publication(
         available
             .page()
             .set_local_free(LocalFreeList::from_head(available.block(2)));
-        (*available.page_storage).free_is_zero = true;
+        (*available.page_storage).free_is_zero.set(true);
         let available_head = available.page().free().head();
         let local_head = available.page().local_free().head();
         let owner = LocalPage::new_unchecked(available.page());
@@ -793,20 +793,20 @@ fn local_page_ensure_available_preserves_or_clears_zero_status_with_publication(
         assert!(result.is_ok());
         assert_eq!(available.page().free().head(), available_head);
         assert_eq!(available.page().local_free().head(), local_head);
-        assert!((*available.page_storage).free_is_zero);
+        assert!((*available.page_storage).free_is_zero.get());
     }
 
     // Empty lists report no availability and preserve the zero-status promise.
     let mut empty = SyntheticPage::new(3);
     empty.initialize();
     unsafe {
-        (*empty.page_storage).free_is_zero = true;
+        (*empty.page_storage).free_is_zero.set(true);
         let owner = LocalPage::new_unchecked(empty.page());
         let result = owner.try_ensure_available();
         assert!(result.is_err());
         assert!(empty.page().free().is_empty());
         assert!(empty.page().local_free().is_empty());
-        assert!((*empty.page_storage).free_is_zero);
+        assert!((*empty.page_storage).free_is_zero.get());
     }
 
     // A recycled local list becomes the exact available head and invalidates
@@ -818,13 +818,13 @@ fn local_page_ensure_available_preserves_or_clears_zero_status_with_publication(
         transfer
             .page()
             .set_local_free(LocalFreeList::from_head(transfer.block(0)));
-        (*transfer.page_storage).free_is_zero = true;
+        (*transfer.page_storage).free_is_zero.set(true);
         let owner = LocalPage::new_unchecked(transfer.page());
         let result = owner.try_ensure_available();
         assert!(result.is_ok());
         assert_eq!(transfer.head_index(transfer.page().free().head()), Some(0));
         assert!(transfer.page().local_free().is_empty());
-        assert!(!(*transfer.page_storage).free_is_zero);
+        assert!(!(*transfer.page_storage).free_is_zero.get());
     }
 }
 

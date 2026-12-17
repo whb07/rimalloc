@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn encoded_pointer_round_trips_block_and_null() {
-        let mut page = MaybeUninit::<Page>::uninit();
+        let mut page = MaybeUninit::<Page>::zeroed();
         let mut block = Block::default();
         unsafe {
             let raw_page = page.as_mut_ptr();
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn available_pop_consumes_available_page_witness() {
-        let mut page = MaybeUninit::<Page>::uninit();
+        let mut page = MaybeUninit::<Page>::zeroed();
         let mut block = Block::default();
         unsafe {
             let raw_page = page.as_mut_ptr();
@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn owner_push_requires_free_block_witness() {
-        let mut page = MaybeUninit::<Page>::uninit();
+        let mut page = MaybeUninit::<Page>::zeroed();
         let mut block = Block::default();
         unsafe {
             let raw_page = page.as_mut_ptr();
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn block_next_derives_provenance_from_page_start() {
-        let mut page = MaybeUninit::<Page>::uninit();
+        let mut page = MaybeUninit::<Page>::zeroed();
         let mut blocks = [Block::default(), Block::default()];
         unsafe {
             let raw_page = page.as_mut_ptr();

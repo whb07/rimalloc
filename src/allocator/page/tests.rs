@@ -200,7 +200,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
         let thread_id = crate::allocator::page::ThreadId::new(0x1000)
             .expect("fixture thread id must not overlap page flag bits");
         let normal_raw = normal_page.as_mut_ptr();
-        (*normal_raw).theap = NonNull::new(theap_raw);
+        (*normal_raw).theap.set(NonNull::new(theap_raw));
         (*normal_raw).block_size = block_size.get();
         let normal = PagePtr::new_unchecked(normal_raw);
         normal.thread_id_cell().store_raw(
@@ -225,7 +225,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
             LARGE_MAX_OBJ_SIZE + size_of::<usize>(),
         );
         let huge_raw = huge_page.as_mut_ptr();
-        (*huge_raw).theap = NonNull::new(theap_raw);
+        (*huge_raw).theap.set(NonNull::new(theap_raw));
         (*huge_raw).reserved = 1;
         (*huge_raw).block_size = huge_block_size.get();
         let huge = PagePtr::new_unchecked(huge_raw);
@@ -248,7 +248,7 @@ fn queue_validator_and_selector_cover_normal_huge_and_full_queues() {
 
         let full_queue = owner.page_queue(Bin::FULL);
         let full_raw = full_page.as_mut_ptr();
-        (*full_raw).theap = NonNull::new(theap_raw);
+        (*full_raw).theap.set(NonNull::new(theap_raw));
         (*full_raw).reserved = 1;
         (*full_raw).block_size = huge_block_size.get();
         let full = PagePtr::new_unchecked(full_raw);

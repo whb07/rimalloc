@@ -427,7 +427,7 @@ mod tests {
         let mut block = Block::default();
         let block = unsafe { BlockPtr::new_unchecked(ptr::addr_of_mut!(block)) };
         let initial = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned);
-        let mut page = MaybeUninit::<Page>::uninit();
+        let mut page = MaybeUninit::<Page>::zeroed();
         let raw_page = page.as_mut_ptr();
         let page = unsafe { PagePtr::new_unchecked(raw_page) };
         unsafe { page.init_thread_free(AtomicThreadFree::new(initial)) };
@@ -462,7 +462,7 @@ mod tests {
         let block = unsafe { BlockPtr::new_unchecked(ptr::addr_of_mut!(raw_block)) };
         let live = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned);
         let stale = ThreadFreeWord::from_parts(None, ThreadFreeOwner::Unowned);
-        let mut page = MaybeUninit::<Page>::uninit();
+        let mut page = MaybeUninit::<Page>::zeroed();
         let raw_page = page.as_mut_ptr();
         let page = unsafe { PagePtr::new_unchecked(raw_page) };
         unsafe { page.init_thread_free(AtomicThreadFree::new(live)) };
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn empty_remote_free_list_collects_through_detached_atomic_path() {
-        let mut page = MaybeUninit::<Page>::uninit();
+        let mut page = MaybeUninit::<Page>::zeroed();
         let mut local = Block::default();
         unsafe {
             let raw_page = page.as_mut_ptr();

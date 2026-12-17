@@ -119,8 +119,7 @@ impl<'h> FullPage<'h> {
     /// Collect free lists for this full page of the current thread heap.
     #[inline]
     pub(crate) fn collect_free_lists(&self, force: bool) {
-        // SAFETY: a full page is held by the current thread's heap.
-        unsafe { LocalPage::new_unchecked(self.page()) }.collect_free_lists(force);
+        self.local().collect_free_lists(force);
     }
 }
 

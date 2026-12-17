@@ -9,7 +9,7 @@ use crate::allocator::model_trace::model_event;
 use crate::allocator::page::access::{HeldPage, PageRef};
 use crate::allocator::page::model::PagePtr;
 use crate::allocator::scalar::UsedBlockCount;
-use crate::allocator::thread_heap::ThreadHeapLocal;
+use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadScope};
 use core::marker::PhantomData;
 
 /// Common statically dispatched capability for page owners that can collect
@@ -124,13 +124,7 @@ impl PageHandle<Uninit> {
     /// links. No competing mutation, relink, claim, or teardown may occur.
     #[inline(always)]
     pub(crate) unsafe fn into_all_free_after_failed_init<'h>(self) -> AllFreePage<'h, Abandoned> {
-        AllFreePage {
-            page: PageHandle {
-                ptr: self.ptr,
-                _state: PhantomData,
-            },
-            _heap: PhantomData,
-        }
+        unsafe { AllFreePage::new_unchecked(self.ptr) }
     }
 }
 
@@ -245,6 +239,19 @@ define_page_witness!(
 pub(crate) enum LocalClass<'h> {
     Active(ActivePage<'h>),
     Full(FullPage<'h>),
+}
+
+impl LocalClass<'_> {
+    /// The page as one of the current thread's heap's pages.
+    #[inline(always)]
+    pub(crate) fn local(&self) -> LocalPage<'_> {
+        let page = match self {
+            Self::Active(page) => page.page(),
+            Self::Full(page) => page.page(),
+        };
+        // SAFETY: either class is a page of the current thread's heap.
+        unsafe { LocalPage::new_unchecked(page) }
+    }
 }
 define_page_witness!(
     FullPage<'h>,
@@ -391,6 +398,19 @@ pub(crate) struct AllFreePage<'h, S> {
 }
 
 impl<'h, S> AllFreePage<'h, S> {
+    /// # Safety
+    /// The caller holds `page`, which is in state `S` and has no block in use.
+    #[inline(always)]
+    unsafe fn new_unchecked(page: PagePtr) -> Self {
+        Self {
+            page: PageHandle {
+                ptr: page,
+                _state: PhantomData,
+            },
+            _heap: PhantomData,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn page(&self) -> PagePtr {
         self.page.ptr()
@@ -399,9 +419,7 @@ impl<'h, S> AllFreePage<'h, S> {
     /// The page, held by this capability while it is borrowed.
     #[inline(always)]
     pub(crate) fn held(&self) -> HeldPage<'_> {
-        // SAFETY: an all-free page stays held until it is released, which
-        // consumes this capability.
-        unsafe { HeldPage::new_unchecked(self.page.ptr()) }
+        self.page.held()
     }
 
     /// Consume the all-free proof after the arena released this page's raw
@@ -424,13 +442,7 @@ impl<'h> AllFreePage<'h, Active> {
     /// `page` must be an active page whose blocks are all free.
     #[inline(always)]
     pub(super) unsafe fn active_unchecked(page: ActivePage<'h>) -> Self {
-        Self {
-            page: PageHandle {
-                ptr: page.page(),
-                _state: PhantomData,
-            },
-            _heap: PhantomData,
-        }
+        unsafe { Self::new_unchecked(page.page()) }
     }
 }
 
@@ -460,6 +472,14 @@ impl<'h> ActivePage<'h> {
 }
 
 impl<'h> DetachedPage<'h> {
+    /// The thread heap that owns the page: the current thread's, which lives
+    /// for as long as `scope`.
+    #[inline(always)]
+    pub(crate) fn owner<'s>(&self, scope: &'s ThreadScope) -> ThreadHeapLocal<'s> {
+        // SAFETY: a detached page belongs to the current thread's heap.
+        unsafe { ThreadHeapLocal::new_unchecked(scope, self.held().theap()) }
+    }
+
     /// Clear the page's owner. The page becomes an abandoned page whose claim
     /// this thread holds and that is in no abandoned set yet.
     ///
@@ -485,6 +505,13 @@ impl<'h> DetachedPage<'h> {
 }
 
 impl<'h> FullPage<'h> {
+    /// The page as one of the current thread's heap's pages.
+    #[inline(always)]
+    pub(crate) fn local(&self) -> LocalPage<'_> {
+        // SAFETY: a full page belongs to the current thread's heap.
+        unsafe { LocalPage::new_unchecked(self.page()) }
+    }
+
     /// Refine this owned full page when its stable used count is zero.
     #[inline(always)]
     pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<'h, Full>, FullPage<'h>> {
@@ -507,13 +534,9 @@ impl OwnedAbandonedPage<Unpublished> {
     pub(crate) unsafe fn into_all_free_for_destroy(self) -> AllFreePage<'static, Abandoned> {
         // SAFETY: the claim gives exclusive access to the count; the caller
         // ensures no block still counted is used again.
-        unsafe { self.held().set_used(UsedBlockCount::new(0)) };
-        AllFreePage {
-            page: PageHandle {
-                ptr: self.page(),
-                _state: PhantomData,
-            },
-            _heap: PhantomData,
+        unsafe {
+            self.held().set_used(UsedBlockCount::new(0));
+            AllFreePage::new_unchecked(self.page())
         }
     }
 }
@@ -740,13 +763,8 @@ impl OwnedAbandonedPage<Unpublished> {
     pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<'static, Abandoned>, Self> {
         let page = self.held();
         if page.all_free() {
-            Ok(AllFreePage {
-                _heap: PhantomData,
-                page: PageHandle {
-                    ptr: page.ptr(),
-                    _state: PhantomData,
-                },
-            })
+            // SAFETY: the claim holds the page, which has no block in use.
+            Ok(unsafe { AllFreePage::new_unchecked(page.ptr()) })
         } else {
             Err(self)
         }
@@ -758,13 +776,15 @@ impl<'h> AllFreePage<'h, Detached> {
     /// `page` must have no block in use.
     #[inline(always)]
     pub(super) unsafe fn detached_unchecked(page: DetachedPage<'h>) -> Self {
-        Self {
-            page: PageHandle {
-                ptr: page.page(),
-                _state: PhantomData,
-            },
-            _heap: PhantomData,
-        }
+        unsafe { Self::new_unchecked(page.page()) }
+    }
+
+    /// The thread heap that owns the page: the current thread's, which lives
+    /// for as long as `scope`.
+    #[inline(always)]
+    pub(crate) fn owner<'s>(&self, scope: &'s ThreadScope) -> ThreadHeapLocal<'s> {
+        // SAFETY: a detached page belongs to the current thread's heap.
+        unsafe { ThreadHeapLocal::new_unchecked(scope, self.held().theap()) }
     }
 }
 
@@ -778,13 +798,8 @@ impl AllFreePage<'_, Detached> {
         // page must be.
         unsafe { self.held().set_theap(None) };
         model_event!(Abandon, self.page().as_ptr().addr());
-        AllFreePage {
-            page: PageHandle {
-                ptr: self.page(),
-                _state: PhantomData,
-            },
-            _heap: PhantomData,
-        }
+        // SAFETY: still held and all free; ownerless now, so abandoned.
+        unsafe { AllFreePage::new_unchecked(self.page()) }
     }
 }
 
@@ -793,13 +808,7 @@ impl<'h> AllFreePage<'h, Full> {
     /// `page` must be a full-queue page whose blocks are all free.
     #[inline(always)]
     pub(super) unsafe fn full_unchecked(page: FullPage<'h>) -> Self {
-        Self {
-            page: PageHandle {
-                ptr: page.page(),
-                _state: PhantomData,
-            },
-            _heap: PhantomData,
-        }
+        unsafe { Self::new_unchecked(page.page()) }
     }
 }
 

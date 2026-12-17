@@ -1206,13 +1206,13 @@ impl<'h> ArenaPageAllocation<'h> {
 impl HeapToken<'_> {
     /// Complete fresh-page initialization or release the still-uninitialized page
     /// through its matching allocation identity.
+    /// The token carries the rest of what it needs: an exclusive current-thread
+    /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
     ///
     /// # Safety
-    /// `self` must be the live current-thread owner of the registered `page`, with
-    /// local ownership of its metadata and stats. The page must be detached, have
-    /// no used blocks, and retain its claimed thread-free owner bit. Its backing,
-    /// initialized MemId and geometry, page map, heap/TLD association, and allocator
-    /// teardown state must remain stable through initialization or cleanup.
+    /// `page` must be a fresh page registered in the page map, with its MemId,
+    /// geometry and backing set up, no used blocks, empty lists and links, and
+    /// its thread-free owner bit claimed.
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     unsafe fn finish_fresh_page<'h>(
@@ -1222,7 +1222,7 @@ impl HeapToken<'_> {
         // SAFETY: the caller proves `self` is the live current-thread owner and
         // `page` is its registered uninitialized-page capability.
         match unsafe { self.init_page(page) } {
-            Ok(active) => Some(active),
+            Ok(detached) => Some(detached),
             Err(page) => {
                 // SAFETY: failed initialization returns the same live, registered,
                 // detached page with no used blocks; returning its owner to the
@@ -1233,20 +1233,17 @@ impl HeapToken<'_> {
                 // and geometry, has no used blocks or queue links, and the owner
                 // transition above established abandoned claimed ownership.
                 let all_free = unsafe { page.into_all_free_after_failed_init() };
-                let destroyed = all_free.release_to_arena(Some(self.local()));
-                let _ = destroyed.page();
+                let _ = all_free.release_to_arena(Some(self.local()));
                 None
             }
         }
     }
 
+    /// A claimed abandoned page, or a fresh one from this heap's arenas.
+    /// The token carries the rest of what it needs: an exclusive current-thread
+    /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
+    ///
     /// # Safety
-    /// `self` must identify the current thread's live initialized thread heap with
-    /// local access to its heap/TLD association and page initialization.
-    /// Its heap, TLD, subprocess arena registry, page map, arena metadata/backing,
-    /// and allocation callbacks must remain live and stable; callbacks invoked
-    /// synchronously must not unwind. Teardown and non-protocol relinking must not
-    /// race, while abandoned claims and remote frees may use their atomic protocols.
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     unsafe fn alloc_regular_page<'h>(
@@ -1365,11 +1362,7 @@ impl AllFreePage<'_, Abandoned> {
         // arena page, still holds its slices and its heap's page bit. Each is
         // given up exactly once here, in the order the protocol requires.
 
-        // SAFETY: the claimed page keeps its initialized slice geometry live for
-        // this assertion-only alignment check.
         #[cfg(debug_assertions)]
-        // SAFETY: the all-free capability keeps this detached, abandoned, owned page's geometry,
-        // registration, counts, and links stable before publication removal.
         unsafe {
             alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
             alloc_debug_assert!(

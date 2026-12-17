@@ -217,14 +217,12 @@ impl ThreadHeapLocal<'_> {
         unsafe { tracking::mem_undefined(block, track_size) };
 
         if STATS_ENABLED && bsize <= LARGE_MAX_OBJ_SIZE {
-            {
-                let stats = self.stats();
-                stats.malloc_normal.increase(bsize);
-                stats.malloc_normal_count.increase(1);
-                let bin = bin_from_usable(usable_size).as_usize();
-                stats.malloc_bins[bin].increase(1);
-                stats.malloc_requested.increase(req_size);
-            }
+            let stats = self.stats();
+            stats.malloc_normal.increase(bsize);
+            stats.malloc_normal_count.increase(1);
+            let bin = bin_from_usable(usable_size).as_usize();
+            stats.malloc_bins[bin].increase(1);
+            stats.malloc_requested.increase(req_size);
         }
 
         if zeroed == Zeroed::No {

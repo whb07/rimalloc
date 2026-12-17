@@ -348,13 +348,18 @@ pub mod __capi {
     }
 
     /// # Safety
+    /// `heap` must be null or a live heap returned by `heap_new`, live for `'a`.
+    #[inline(always)]
+    unsafe fn heap_ref<'a>(heap: *mut RawHeap) -> Option<crate::allocator::heap::HeapRef<'a>> {
+        crate::allocator::heap::HeapPtr::new(heap.cast())
+            .map(|heap| unsafe { crate::allocator::heap::HeapRef::new_unchecked(heap) })
+    }
+
+    /// # Safety
     /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
     pub unsafe fn heap_alloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
-        // SAFETY: a non-null `heap` is live for this call, by the caller's contract.
-        match crate::allocator::heap::HeapPtr::new(heap.cast())
-            .map(|heap| unsafe { crate::allocator::heap::HeapRef::new_unchecked(heap) })
-        {
+        match unsafe { heap_ref(heap) } {
             Some(heap) => unsafe { alloc_in(Some(heap), size, align, false) },
             None => ptr::null_mut(),
         }
@@ -364,10 +369,7 @@ pub mod __capi {
     /// `heap` must be null or a live heap returned by `heap_new`.
     #[inline]
     pub unsafe fn heap_zalloc(heap: *mut RawHeap, size: usize, align: usize) -> *mut c_void {
-        // SAFETY: a non-null `heap` is live for this call, by the caller's contract.
-        match crate::allocator::heap::HeapPtr::new(heap.cast())
-            .map(|heap| unsafe { crate::allocator::heap::HeapRef::new_unchecked(heap) })
-        {
+        match unsafe { heap_ref(heap) } {
             Some(heap) => unsafe { alloc_in(Some(heap), size, align, true) },
             None => ptr::null_mut(),
         }
@@ -383,10 +385,7 @@ pub mod __capi {
         new_size: usize,
         align: usize,
     ) -> *mut c_void {
-        // SAFETY: a non-null `heap` is live for this call, by the caller's contract.
-        match crate::allocator::heap::HeapPtr::new(heap.cast())
-            .map(|heap| unsafe { crate::allocator::heap::HeapRef::new_unchecked(heap) })
-        {
+        match unsafe { heap_ref(heap) } {
             Some(heap) => unsafe { realloc_in(Some(heap), p, new_size, align) },
             None => ptr::null_mut(),
         }

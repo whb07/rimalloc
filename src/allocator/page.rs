@@ -153,9 +153,6 @@ impl QueuedPage<'_, NormalQueue> {
 impl<'h> AllFreePage<'h, Active> {
     /// Unlink an all-free active page from its queue and release it.
     pub(crate) fn free_from_normal(self) -> DestroyedPage {
-        alloc_debug_assert!(self.held().all_free());
-        // SAFETY: no block of an all-free page is in use, interior or not.
-        unsafe { self.held().set_has_interior_pointers(false) };
         self.unlink().free_detached()
     }
 
@@ -166,15 +163,13 @@ impl<'h> AllFreePage<'h, Active> {
         let page_ptr = self.held();
         // SAFETY: the caller keeps this all-free page, its current queue, and adjacent queue
         // metadata live and stable under exclusive local ownership. This preflight validates the
-        // page, clears the interior-pointer flag, and snapshots whether it is the sole non-special
-        // queue member.
+        // page and snapshots whether it is the sole non-special queue member.
         let (queue, is_sole) = unsafe {
             alloc_debug_assert!(page_ptr.all_free());
 
             if page_ptr.retire_expire().is_some() {
                 return;
             }
-            page_ptr.set_has_interior_pointers(false);
 
             let queue = page_ptr.ptr().queue();
             let is_sole = !queue.as_ref().is_special()
@@ -186,8 +181,12 @@ impl<'h> AllFreePage<'h, Active> {
         if is_sole {
             // The sole page stays in its queue and counts down;
             // `collect_retired_pages` releases it if it is still all free then.
-            // SAFETY: a page linked in a queue is not abandoned.
-            let theap_ptr = unsafe { page_ptr.theap() };
+            // SAFETY: no block of an all-free page is in use, interior or not;
+            // a page linked in a queue is not abandoned.
+            let theap_ptr = unsafe {
+                page_ptr.set_has_interior_pointers(false);
+                page_ptr.theap()
+            };
             page_ptr.set_retire_expire(Some(CompatPolicy::retire_expire(page_ptr.block_size())));
             // SAFETY: the page's owner is the current, live thread heap, whose
             // statistics and retirement bounds this thread alone changes; `queue`
@@ -216,9 +215,6 @@ impl<'h> AllFreePage<'h, Full> {
     #[cold]
     #[inline(never)]
     pub(crate) fn free_from_full(self) -> DestroyedPage {
-        alloc_debug_assert!(self.held().all_free());
-        // SAFETY: no block of an all-free page is in use, interior or not.
-        unsafe { self.held().set_has_interior_pointers(false) };
         self.unlink().free_detached()
     }
 }
@@ -226,9 +222,11 @@ impl<'h> AllFreePage<'h, Full> {
 impl<'h> AllFreePage<'h, Detached> {
     /// Release a detached all-free page to its arena.
     fn free_detached(self) -> DestroyedPage {
+        alloc_debug_assert!(self.held().all_free());
+        // SAFETY: no block of an all-free page is in use, interior or not.
+        unsafe { self.held().set_has_interior_pointers(false) };
         let scope = ThreadScope::new();
-        // SAFETY: a detached page is owned by a live thread heap of this thread.
-        let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, self.held().theap()) };
+        let owner = self.owner(&scope);
         let tld = owner.tld();
         let destroyed = self.abandon().release_to_arena(Some(owner));
         // The TLD is the thread's, not the released page's.
@@ -304,6 +302,20 @@ impl HeapToken<'_> {
 }
 
 impl<'h> LocalClass<'h> {
+    /// Release the page if every block is free, or give it back.
+    pub(crate) fn try_release(self) -> Result<DestroyedPage, Self> {
+        match self {
+            Self::Full(page) => page
+                .try_mark_all_free()
+                .map(AllFreePage::free_from_full)
+                .map_err(Self::Full),
+            Self::Active(page) => page
+                .try_mark_all_free()
+                .map(AllFreePage::free_from_normal)
+                .map_err(Self::Active),
+        }
+    }
+
     /// Unlink and abandon a current-thread page, or release it when collection
     /// finds every block free.
     /// With `retain_theap_hint` the abandoned page keeps its former thread
@@ -311,32 +323,15 @@ impl<'h> LocalClass<'h> {
     /// may outlive that heap.
     pub(crate) fn abandon(self, retain_theap_hint: bool) -> PageAbandonOutcome {
         let scope = ThreadScope::new();
-        let page_ptr = match &self {
-            Self::Active(page) => page.page(),
-            Self::Full(page) => page.page(),
+        self.local().collect_free_lists(false);
+        let detached = match self.try_release() {
+            Ok(_) => return PageAbandonOutcome::Destroyed,
+            Err(Self::Full(page)) => page.unlink(),
+            Err(Self::Active(page)) => page.unlink(),
         };
-        // SAFETY: either class is a page of the current thread's heap.
-        unsafe { LocalPage::new_unchecked(page_ptr) }.collect_free_lists(false);
-        let detached = match self {
-            Self::Full(page) => match page.try_mark_all_free() {
-                Ok(all_free) => {
-                    let _ = all_free.free_from_full();
-                    return PageAbandonOutcome::Destroyed;
-                }
-                Err(page) => page.unlink(),
-            },
-            Self::Active(page) => match page.try_mark_all_free() {
-                Ok(all_free) => {
-                    let _ = all_free.free_from_normal();
-                    return PageAbandonOutcome::Destroyed;
-                }
-                Err(page) => page.unlink(),
-            },
-        };
-        // SAFETY: a detached page is owned by a live thread heap of this thread.
-        // Snapshot it and its TLD before the owner is cleared and the page is
-        // possibly released.
-        let owner = unsafe { ThreadHeapLocal::new_unchecked(&scope, detached.held().theap()) };
+        // Snapshot the owner and its TLD before the owner is cleared and the
+        // page is possibly released.
+        let owner = detached.owner(&scope);
         let tld = owner.tld();
         // Keep the same-thread reclaim hint only when `owner` stays alive; a
         // thread that is exiting leaves none.
@@ -349,15 +344,10 @@ impl<'h> LocalClass<'h> {
 impl HeapToken<'_> {
     /// Allocate, reclaim if needed, and publish one page into its home queue:
     /// the queue of this heap that `block_size` selects, or the huge queue.
+    /// The token carries the rest of what it needs: an exclusive current-thread
+    /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
     ///
     /// # Safety
-    /// `self` must identify the live current-thread heap. The heap, TLD, subprocess arena registry,
-    /// page-map and arena backing, page metadata, OS configuration, and stored release, purge, and
-    /// commit callbacks and their opaque arguments must remain stable throughout the synchronous
-    /// allocation/reclaim/queue epoch. Callbacks must not unwind or incompatibly reenter allocator
-    /// operations that mutate the participating heap, queue, page, arena, or backing. Teardown and
-    /// non-protocol queue/page relinking must not race; atomic abandoned claims and remote-free
-    /// publication remain permitted by their protocols.
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     #[inline(never)]
@@ -386,23 +376,19 @@ impl HeapToken<'_> {
             }
             ArenaPageAllocation::Fresh(page) => page.push_front(),
         };
-        {
-            alloc_debug_assert!(page.held().block_size().get() >= block_size.get());
-        }
+        alloc_debug_assert!(page.held().block_size().get() >= block_size.get());
         Some(page)
     }
 
+    /// Give `page_uninit` this heap as its owner, and its keys, or hand it
+    /// back when its geometry is unusable.
+    /// The token carries the rest of what it needs: an exclusive current-thread
+    /// heap, callbacks that neither unwind nor re-enter, and no racing teardown.
+    ///
     /// # Safety
-    /// `self` must be the live current-thread owner selected for the registered detached fresh page
-    /// carried exclusively by `page_uninit`. The page's initialized MemId, geometry, backing,
-    /// thread-free owner bit, empty links/lists, zero counts, and page-map registration must remain live
-    /// and stable through initialization or failure return. The owner's heap/TLD association, random
-    /// state, statistics, and relevant tracking and OS commit configuration must remain live, with
-    /// exclusive local mutation and no concurrent teardown or non-protocol page mutation. Tracking
-    /// hooks and any commit or diagnostic callback and opaque argument reached synchronously must remain
-    /// valid; callbacks must not incompatibly reenter the participating heap/page state and must not
-    /// unwind. No other page-state witness may exist; failure returns the same `PageHandle<Uninit>`
-    /// capability, while success consumes it exactly once into `ActivePage`.
+    /// `page_uninit` must be a fresh page registered in the page map, with its MemId,
+    /// geometry and backing set up, no used blocks, empty lists and links, and
+    /// its thread-free owner bit claimed.
     /// The returned proof is not tied to the token: the caller must not use it past
     /// its own borrow of the token.
     #[inline(never)]
@@ -728,13 +714,10 @@ impl HeapToken<'_> {
         };
 
         alloc_debug_assert!(queue.ptr() == unsafe { candidate.page().queue() });
-        let queued = {
-            let queued = candidate.move_to_front();
-            queued.held().reset_retire_expire();
-            model_event!(@lpage LSelect, queued.page());
-            model_event!(@record_queue self.ptr(), queue.ptr());
-            queued
-        };
+        let queued = candidate.move_to_front();
+        queued.held().reset_retire_expire();
+        model_event!(@lpage LSelect, queued.page());
+        model_event!(@record_queue self.ptr(), queue.ptr());
         #[cfg(feature = "bench-diagnostics")]
         {
             bench_diagnostics::page_queue_search(count, true, failed_extend);

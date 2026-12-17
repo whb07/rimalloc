@@ -17,7 +17,7 @@ use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::page::{
-    AvailablePage, LocalClass, LocalPage, Page, PagePtr, PageQueue, PageQueuePtr, ThreadId,
+    AvailablePage, LocalPage, Page, PagePtr, PageQueue, PageQueuePtr, ThreadId,
     direct_bin_from_padded, empty_page,
 };
 use crate::allocator::ptr::define_ptr_wrapper;
@@ -936,9 +936,8 @@ impl ThreadHeapPtr {
     /// geometry value, and backing allocation must be live and initialized when it
     /// is read, and each visited chain must be finite.
     /// Protocol remote-free publication may continue only through allocator
-    /// atomics. If present, `state.visitor` must have the declared ABI, and it and
-    /// both opaque arguments must remain valid for every synchronous invocation and
-    /// must not unwind or incompatibly reenter traversal. After `next` is captured,
+    /// atomics. `visitor` must not unwind or incompatibly reenter traversal.
+    /// After `next` is captured,
     /// the callback may detach and terminally consume the current page, including
     /// updating the owning queue's links/endpoints/count, the captured successor's
     /// predecessor link, and the heap page count. It must not relink the current
@@ -987,32 +986,13 @@ fn collect_page(local_page: LocalPage<'_>, collect: CollectMode) {
     let page_ptr = local_page.held();
 
     if page_ptr.all_free() {
-        let force = collect >= CollectMode::Force;
-        // Preserve the original short circuit: forced collection does not read
-        // the retirement countdown.
-        let release = force || { page_ptr.retire_expire().is_none() };
-        if release {
-            match local_page.classify() {
-                LocalClass::Full(full) => {
-                    let Ok(all_free) = full.try_mark_all_free() else {
-                        alloc_debug_assert!(false);
-                        return;
-                    };
-                    let _ = all_free.free_from_full();
-                }
-                LocalClass::Active(active) => {
-                    let Ok(all_free) = active.try_mark_all_free() else {
-                        alloc_debug_assert!(false);
-                        return;
-                    };
-                    let _ = all_free.free_from_normal();
-                }
-            }
+        // Forced collection does not read the retirement countdown.
+        let release = collect >= CollectMode::Force || page_ptr.retire_expire().is_none();
+        if release && local_page.classify().try_release().is_err() {
+            alloc_debug_assert!(false);
         }
     } else if collect == CollectMode::Abandon {
-        {
-            let _ = local_page.classify().abandon(false);
-        }
+        let _ = local_page.classify().abandon(false);
     }
 }
 
@@ -1057,7 +1037,7 @@ impl HeapToken<'_> {
         // Arena collection first, then the stats merge, which resets the
         // thread's counters.
         if let Some(heap) = self.heap() {
-            heap.stats().merge_local(&mut self.stats().take());
+            heap.stats().merge_thread(self.stats());
         } else {
             alloc_debug_assert!(false);
         }
@@ -1373,9 +1353,7 @@ impl ThreadHeapPtr {
         // SAFETY: the successful detach exclusively owns this source stats reset,
         // and the heap's atomic destination stats remain live for the merge.
         unsafe {
-            heap.as_ref()
-                .stats()
-                .merge_local(&mut self.as_ref().stats().take());
+            heap.as_ref().stats().merge_thread(self.as_ref().stats());
             heap_list.unlink(self.as_non_null());
             tld_list.unlink(self.as_non_null());
             self.as_ref().set_tld(None);

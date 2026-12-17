@@ -343,11 +343,6 @@ macro_rules! define_stats_structs {
                 }
             }
 
-            #[inline]
-            pub(crate) fn reset(&mut self) {
-                *self = Self::new();
-            }
-
             #[cfg(any(test, rimalloc_os_process, feature = "bench-diagnostics"))]
             pub(crate) fn add_atomic(&mut self, src: &AtomicStats) {
                 $(self.$field.add(src.$field.snapshot());)*
@@ -398,19 +393,6 @@ macro_rules! define_stats_structs {
                 }
                 out
             }
-
-            /// The statistics so far, leaving zeroes.
-            pub(crate) fn take(&self) -> LocalStats {
-                let mut out = LocalStats::new();
-                $(out.$field = self.$field.take();)*
-                for (dst, src) in out.malloc_bins.iter_mut().zip(self.malloc_bins.iter()) {
-                    *dst = src.take();
-                }
-                for (dst, src) in out.page_bins.iter_mut().zip(self.page_bins.iter()) {
-                    *dst = src.take();
-                }
-                out
-            }
         }
 
         /// Shared interior-mutable atomic statistics stored on subprocesses and heaps.
@@ -443,18 +425,17 @@ macro_rules! define_stats_structs {
                 out
             }
 
-            /// Folds `from` into `self` atomically and resets `from` to zero.
-            pub(crate) fn merge_local(&self, from: &mut LocalStats) {
-                $(self.$field.add(from.$field);)*
+            /// Folds `from` into `self` atomically and zeroes `from`.
+            pub(crate) fn merge_thread(&self, from: &ThreadStats) {
+                $(self.$field.add(from.$field.take());)*
                 if STATS_ENABLED {
-                    for (dst, &src) in self.malloc_bins.iter().zip(from.malloc_bins.iter()) {
-                        dst.add(src);
+                    for (dst, src) in self.malloc_bins.iter().zip(from.malloc_bins.iter()) {
+                        dst.add(src.take());
                     }
                 }
-                for (dst, &src) in self.page_bins.iter().zip(from.page_bins.iter()) {
-                    dst.add(src);
+                for (dst, src) in self.page_bins.iter().zip(from.page_bins.iter()) {
+                    dst.add(src.take());
                 }
-                from.reset();
             }
 
             /// Drains `from` atomically into `self`, leaving `from` zeroed.
@@ -494,7 +475,7 @@ for_each_stat_field!(define_stats_structs);
 mod tests {
     use std::sync::Arc;
 
-    use super::{AtomicStatCount, AtomicStats, LocalStats, StatCount};
+    use super::{AtomicStatCount, AtomicStats, LocalStats, StatCount, ThreadStats};
 
     #[test]
     fn mt_stat_updates_share_atomic_fields() {
@@ -550,15 +531,15 @@ mod tests {
     }
 
     #[test]
-    fn merge_local_folds_and_resets_source() {
+    fn merge_thread_folds_and_resets_source() {
         let dest = AtomicStats::new();
-        let mut local = LocalStats::new();
+        let local = ThreadStats::new();
         local.pages.increase(5);
         local.page_bins[2].increase(3);
 
-        dest.merge_local(&mut local);
+        dest.merge_thread(&local);
 
-        assert_eq!(local, LocalStats::new());
+        assert_eq!(local.snapshot(), LocalStats::new());
         let snap = dest.snapshot();
         assert_eq!(snap.pages.current, 5);
         assert_eq!(snap.pages.peak, 5);

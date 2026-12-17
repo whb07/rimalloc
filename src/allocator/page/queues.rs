@@ -489,8 +489,8 @@ impl<'h> DetachedPage<'h> {
         // SAFETY: a detached page is owned by a live thread heap of this
         // thread and is linked nowhere. Its in-full flag is clear, so the queue
         // its owner computes for it is the normal or huge queue of its size.
+        let theap = self.owner(&scope);
         unsafe {
-            let theap = ThreadHeapLocal::new_unchecked(&scope, self.held().theap());
             let queue = theap.ptr().page_queue_of(self.page());
             theap.push_page_internal(queue, self.page(), at_end);
             QueuedPage::<NormalQueue>::new_unchecked(
@@ -675,6 +675,7 @@ impl PageQueuePtr {
     #[must_use = "a changed first page must be published to the direct cache"]
     unsafe fn unlink_node(self, page: PagePtr) -> bool {
         unsafe {
+            let queue = self.as_ref();
             let prev = page.queue_prev();
             let next = page.queue_next();
             if let Some(prev) = prev {
@@ -683,12 +684,12 @@ impl PageQueuePtr {
             if let Some(next) = next {
                 next.set_queue_prev(prev);
             }
-            if self.as_ref().last() == Some(page) {
-                self.as_ref().set_last(prev);
+            if queue.last() == Some(page) {
+                queue.set_last(prev);
             }
-            let first_changed = self.as_ref().first() == Some(page);
+            let first_changed = queue.first() == Some(page);
             if first_changed {
-                self.as_ref().set_first(next);
+                queue.set_first(next);
             }
             page.set_queue_next(None);
             page.set_queue_prev(None);
@@ -700,16 +701,17 @@ impl PageQueuePtr {
     #[inline(always)]
     unsafe fn push_front_node(self, page: PagePtr) {
         unsafe {
-            let first = self.as_ref().first();
+            let queue = self.as_ref();
+            let first = queue.first();
             page.set_queue_next(first);
             page.set_queue_prev(None);
             if let Some(first) = first {
                 alloc_debug_assert!(first.queue_prev().is_none());
                 first.set_queue_prev(Some(page));
-                self.as_ref().set_first(Some(page));
+                queue.set_first(Some(page));
             } else {
-                self.as_ref().set_first(Some(page));
-                self.as_ref().set_last(Some(page));
+                queue.set_first(Some(page));
+                queue.set_last(Some(page));
             }
         }
     }
@@ -720,17 +722,18 @@ impl PageQueuePtr {
     #[must_use = "a changed first page must be published to the direct cache"]
     unsafe fn push_back_node(self, page: PagePtr) -> bool {
         unsafe {
-            let last = self.as_ref().last();
+            let queue = self.as_ref();
+            let last = queue.last();
             page.set_queue_prev(last);
             page.set_queue_next(None);
             if let Some(last) = last {
                 alloc_debug_assert!(last.queue_next().is_none());
                 last.set_queue_next(Some(page));
-                self.as_ref().set_last(Some(page));
+                queue.set_last(Some(page));
                 false
             } else {
-                self.as_ref().set_first(Some(page));
-                self.as_ref().set_last(Some(page));
+                queue.set_first(Some(page));
+                queue.set_last(Some(page));
                 // The broken build skips one sync that matters: a small size
                 // class's queue, which the direct cache publishes.
                 #[cfg(rimalloc_model_trace_mutant = "skip-direct-sync")]
@@ -877,8 +880,7 @@ impl PagePtr {
     #[inline]
     pub(crate) unsafe fn queue(self) -> PageQueuePtr {
         // SAFETY: the caller keeps the non-abandoned page, its owner heap, selected queue, and
-        // complete finite link topology live and stable. Resolve the owner, derive the queue, then
-        // validate exact membership in that order as one coherent non-owning lookup epoch.
+        // complete finite link topology live and stable. Resolve the owner, then derive the queue.
         unsafe {
             let theap = self.as_held().theap();
             theap.page_queue_of(self)

@@ -604,8 +604,7 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     unsafe {
         unguard_remaining_page_blocks(owned.held());
         let all_free = owned.into_all_free_for_destroy();
-        let destroyed = all_free.release_to_arena(None);
-        let _ = destroyed.page();
+        let _ = all_free.release_to_arena(None);
     }
 }
 

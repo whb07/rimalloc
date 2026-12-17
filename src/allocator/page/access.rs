@@ -30,8 +30,8 @@
 //! Reads are safe. So is a write whose value nothing unsafe relies on (the
 //! retirement countdown). Other writes are `unsafe` methods of [`Page`] with a
 //! contract about the value alone: a free list must belong to its page, `used`
-//! must count its blocks. Whether the page is live and held is no longer part
-//! of any of them.
+//! must count its blocks. Whether the page is live and held is part of none of
+//! them.
 
 use core::marker::PhantomData;
 use core::ops::Deref;

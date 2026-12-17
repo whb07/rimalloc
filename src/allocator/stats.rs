@@ -86,7 +86,7 @@ pub(crate) fn subproc_snapshot() -> LocalStats {
                 && let Some(theap_heap) = theap.as_ref().heap()
             {
                 alloc_debug_assert!(theap_heap == heap.ptr());
-                heap_stats.merge_local(&mut theap.as_ref().stats().take());
+                heap_stats.merge_thread(theap.as_ref().stats());
             }
             stats.add_atomic(heap_stats);
         });

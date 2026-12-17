@@ -70,8 +70,7 @@ impl OwnedAbandonedPage<Published> {
                 }
                 self = match self.unpublish_if_all_free(Some(current_theap)) {
                     Ok(all_free) => {
-                        let destroyed = all_free.release_to_arena(Some(current_theap));
-                        let _ = destroyed.page();
+                        let _ = all_free.release_to_arena(Some(current_theap));
                         return PageAbandonOutcome::Destroyed;
                     }
                     Err(page) => page,

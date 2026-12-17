@@ -24,12 +24,12 @@ arch="${1:-}"
 case "$arch" in
   arm64 | amd64) ;;
   *)
-    sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    usage "${BASH_SOURCE[0]}"
     exit 2
     ;;
 esac
 
-state="${RIMALLOC_VERIFY_DIR:-$(pwd)/target/verify}"
+state="$verify_state"
 wt="$state/wt"
 [[ -e "$wt/.git" ]] || {
   echo "no snapshot at $wt: run scripts/verify-commit.sh <commit> first" >&2
@@ -44,6 +44,11 @@ rsync -a --delete --exclude target --exclude vtarget --exclude .git --exclude 'm
 # build, or cargo may take the previous snapshot's artifacts as fresh.
 find "$src" -name '*.rs' -exec touch {} +
 
+toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$wt/rust-toolchain.toml")
+[[ -n "$toolchain" ]] || {
+  echo "no toolchain channel in $wt/rust-toolchain.toml" >&2
+  exit 2
+}
 echo "linux/$arch at $sha"
 docker run --rm --platform "linux/$arch" \
   -v "$src":/work -w /work \
@@ -51,7 +56,7 @@ docker run --rm --platform "linux/$arch" \
   -v "rimalloc-cargo-bin-$arch":/usr/local/cargo/bin \
   -v "rimalloc-rustup-$arch":/usr/local/rustup \
   -v "rimalloc-target-$arch":/work/target \
-  rust:1.92.0 bash -c '
+  "rust:$toolchain" bash -c '
     set -u
     # The release scripts record the commit, so the copy needs one.
     git config --global --add safe.directory /work

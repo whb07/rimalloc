@@ -2,12 +2,15 @@
 """Compare two builds of the library function by function.
 
     scripts/compare-release-assembly.py BASE_LIB HEAD_LIB [NAME_REGEX]
+    scripts/compare-release-assembly.py --hot NAME_REGEX BASE_LIB HEAD_LIB
 
 Each function is reported as identical, changed (with instruction counts),
 renamed with an identical body, or present on one side only. Rust hash
 suffixes, branch targets and static-data offsets are normalized and the
 padding after a function is dropped, so a function that only moved does not
-count as changed.
+count as changed. With `--hot`, the whole library is reported, then the
+functions NAME_REGEX selects on their own; the exit status is 3 if any of those
+changed.
 
 `scripts/check-hot-path-assembly.py` gates the hot entry points; this is the
 wider report a refactor quotes to show what else moved. Build the two
@@ -93,13 +96,8 @@ def demangle(name: str) -> str:
     return path.replace("::_<", "::<") or name
 
 
-def main() -> int:
-    if len(sys.argv) not in (3, 4):
-        print(__doc__, file=sys.stderr)
-        return 2
-    base, head = functions(sys.argv[1]), functions(sys.argv[2])
-    name_filter = re.compile(sys.argv[3]) if len(sys.argv) == 4 else None
-
+def report(base: dict[str, list[str]], head: dict[str, list[str]], name_filter) -> bool:
+    """Print how the functions `name_filter` selects changed; whether none did."""
     same, changed = 0, []
     only_base: dict[str, list[str]] = {}
     only_head: dict[str, list[str]] = {}
@@ -147,8 +145,25 @@ def main() -> int:
             print(f"\n{title}:")
             for name, body in side.items():
                 print(f"  {len(body):5d}  {demangle(name)[:150]}")
-    return 0
+    return not (changed or only_base or only_head)
 
+
+def main() -> int:
+    args = sys.argv[1:]
+    hot = None
+    if args[:1] == ["--hot"] and len(args) >= 2:
+        hot = re.compile(args[1])
+        args = args[2:]
+    if len(args) not in (2, 3) or (hot and len(args) != 2):
+        print(__doc__, file=sys.stderr)
+        return 2
+    base, head = functions(args[0]), functions(args[1])
+    report(base, head, re.compile(args[2]) if len(args) == 3 else None)
+    if hot:
+        print("--- hot path")
+        if not report(base, head, hot):
+            return 3
+    return 0
 
 if __name__ == "__main__":
     sys.exit(main())

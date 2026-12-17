@@ -24,7 +24,6 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SOURCES = (ROOT / "src", ROOT / "capi" / "src")
 
 _spec = importlib.util.spec_from_file_location(
     "layer_boundaries", ROOT / "scripts" / "check-layer-boundaries.py"
@@ -32,7 +31,7 @@ _spec = importlib.util.spec_from_file_location(
 assert _spec is not None and _spec.loader is not None
 _layers = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_layers)
-production_source = _layers.production_source
+production_files = _layers.production_files
 
 # Path prefixes (relative to the repository root) where `unsafe` cannot go
 # away: a fact enters the system from outside it.
@@ -74,15 +73,20 @@ KERNELS = (
     "src/internal/",
 )
 
-# Capabilities whose unchecked constructors move an obligation to the caller.
+# Capabilities whose unchecked constructors (`new_unchecked`, any other
+# `*_unchecked`, `assume_*`) move an obligation to the caller.
 CAPABILITIES = (
-    "ThreadHeapLocal", "ThreadHeapProbe", "ActivePage", "DetachedPage", "LocalPage", "FullPage",
-    "AvailablePage", "AllFreePage", "OwnedAbandonedPage", "QueuedPage", "HeldPage",
-    "PageRef", "NormalPageQueue", "FullPageQueue", "LocalNormalQueue", "PageHandle",
-    "LivePtr", "LiveBlock", "LocatedPtr", "ValidatedFree",
+    "ThreadHeapLocal", "ThreadHeapProbe", "HeapRef", "OwnedHeap", "MainHeap",
+    "ActivePage", "DetachedPage", "LocalPage", "FullPage", "AvailablePage", "AllFreePage",
+    "ForeignPage", "AbandonedPage", "AbandonedMappedPage", "DestroyedPage",
+    "OwnedAbandonedPage", "QueuedPage", "HeldPage", "PageRef", "PageHandle",
+    "NormalPageQueue", "FullPageQueue", "LocalNormalQueue",
+    "LivePtr", "LiveBlock", "LocatedPtr", "ValidatedFree", "BlockForFree", "PoppedBlock",
+    "FreeBlock",
 )  # fmt: skip
 MINT = re.compile(
-    rf"\b(?:{'|'.join(CAPABILITIES)})(?:::<[^>]*>)?::new_unchecked\(|\bHeapToken::new\("
+    rf"\b(?:{'|'.join(CAPABILITIES)})(?:::<[^>]*>)?::(?:\w+_unchecked|assume_\w+)\("
+    r"|\bHeapToken::new\("
 )
 RAW_ESCAPE = re.compile(r"\.ptr\(\)\s*\.")
 RAW_VIEW = re.compile(r"\.as_(?:held|live)\(\)")
@@ -96,22 +100,10 @@ PATTERNS = {
 DENY = re.compile(r"#!\[(?:deny|forbid)\([^)]*\bunsafe_code\b")
 
 
-def is_test_file(path: pathlib.Path) -> bool:
-    return (
-        "tests" in path.name
-        or path.name.endswith("_tests.rs")
-        or "/tests/" in path.as_posix()
-    )
-
-
-def is_kernel(relative: str) -> bool:
-    return relative.startswith(KERNELS)
-
-
 def side_of(relative: str) -> str:
     if relative.startswith(BOUNDARY):
         return "boundary"
-    return "kernel" if is_kernel(relative) else "outside"
+    return "kernel" if relative.startswith(KERNELS) else "outside"
 
 
 def module_files(path: pathlib.Path) -> list[pathlib.Path]:
@@ -136,19 +128,13 @@ def main() -> int:
     summary = "--summary" in sys.argv[1:]
     rows = []
     mints = escapes = views = 0
-    for source in SOURCES:
-        for path in sorted(source.rglob("*.rs")):
-            if is_test_file(path):
-                continue
-            text = path.read_text()
-            prod = production_source(text)
-            counts = {name: len(p.findall(prod)) for name, p in PATTERNS.items()}
-            relative = path.relative_to(ROOT).as_posix()
-            rows.append((relative, counts, denies_unsafe(path)))
-            if side_of(relative) != "boundary":
-                mints += len(MINT.findall(prod))
-                escapes += len(RAW_ESCAPE.findall(prod))
-                views += len(RAW_VIEW.findall(prod))
+    for relative, prod in production_files(("src", "capi/src")):
+        counts = {name: len(p.findall(prod)) for name, p in PATTERNS.items()}
+        rows.append((relative, counts, denies_unsafe(ROOT / relative)))
+        if side_of(relative) != "boundary":
+            mints += len(MINT.findall(prod))
+            escapes += len(RAW_ESCAPE.findall(prod))
+            views += len(RAW_VIEW.findall(prod))
 
     totals = {side: dict.fromkeys(PATTERNS, 0) for side in ("boundary", "kernel", "outside")}
     for relative, counts, _ in rows:

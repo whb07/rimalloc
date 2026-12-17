@@ -27,21 +27,21 @@
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 set +e
 cd_repo_root
-repo=$(pwd)
-state="${RIMALLOC_VERIFY_DIR:-$repo/target/verify}"
+state="$verify_state"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 
 if (($# != 1)); then
-  sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  usage "${BASH_SOURCE[0]}"
   exit 2
 fi
 
-# stage <name> <function>: run in the background, record the outcome.
+# stage <name> <command> [<arg>...]: run in the background, record the outcome.
 stage() {
-  local name=$1 fn=$2
+  local name=$1
+  shift
   (
     start=$(date +%s)
-    if "$fn" >"$out/$name.log" 2>&1; then result=ok; else result=FAIL; fi
+    if "$@" >"$out/$name.log" 2>&1; then result=ok; else result=FAIL; fi
     printf '%-14s %-4s %4ss\n' "$name" "$result" "$(($(date +%s) - start))" >>"$out/summary.txt"
   ) &
 }
@@ -91,7 +91,7 @@ if [[ $1 == --quick ]]; then
   mkdir -p "$out"
   T="$state/quick-target"
   debug() {
-    cargo fmt --all -- --check || return 1
+    scripts/check-fmt.sh || return 1
     cargo clippy -q --workspace --all-targets --all-features || return 1
     cargo test -q --features std --lib || return 1
   }
@@ -101,13 +101,11 @@ if [[ $1 == --quick ]]; then
     cargo check -q --release -p rimalloc-capi --features c-abi || return 1
     cargo check -q --lib --release || return 1
   }
-  cross() { cross_builds "$T"; }
-  trace() { trace_builds "$T"; }
   : >"$out/summary.txt"
   stage debug debug
   stage release release
-  stage cross cross
-  stage trace trace
+  stage cross cross_builds "$T"
+  stage trace trace_builds "$T"
   finish quick
   exit $?
 fi
@@ -130,21 +128,14 @@ cd "$wt" || exit 2
 T="$wt/vtarget" # target directories kept between runs
 
 lint_test() {
-  cargo fmt --all -- --check || return 1
-  local unformatted
-  unformatted=$(find src -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024 --check -l 2>&1 | sort -u)
-  [[ -z $unformatted ]] || {
-    echo "unformatted: $unformatted"
-    return 1
-  }
+  scripts/check-fmt.sh || return 1
   cargo clippy -q --workspace --all-targets --all-features || return 1
   cargo test --workspace --all-targets --all-features || return 1
 }
 
 check_scripts() {
   local rc=0 script
-  for script in check-api-inventory.py check-layer-boundaries.py check-ffi-boundary.py \
-    check-strict-types.py check-policy-boundaries.py check-doc-links.py; do
+  for script in "${static_checks[@]}" check-doc-links.py; do
     "scripts/$script" || {
       echo "FAIL $script"
       rc=1
@@ -154,13 +145,10 @@ check_scripts() {
   return $rc
 }
 
-cross() {
+cross() { # the C ABI release build is the asm stage's
   cross_builds "$T" || return 1
-  cargo check -q --release -p rimalloc-capi --features c-abi --target-dir "$T/x" || return 1
   cargo check -q --lib --release --target-dir "$T/x" || return 1
 }
-
-trace_stage() { trace_builds "$T"; }
 
 release_features() {
   local features
@@ -176,7 +164,7 @@ release_features() {
 hot_path='^_?rimalloc_(alloc|zalloc|free)$|::route_free$|::theap_alloc$'
 
 asm() {
-  MIMALLOC_ASM_OUT_DIR="$T/asm" scripts/capture-release-assembly.sh || return 1
+  # This builds the release library and captures its assembly too.
   MIMALLOC_ASM_OUT_DIR="$T/asm" scripts/check-hot-path-assembly.py || return 1
   local lib
   lib=$(sed -n 's/^artifact=//p' "$T/asm/manifest.txt")
@@ -190,32 +178,32 @@ asm() {
     return 0
   fi
   echo "--- against the last verified commit ($(cat "$state/last/sha"))"
-  scripts/compare-release-assembly.py "$state/last/library" "$out/library" || return 1
-  local hot
-  hot=$(scripts/compare-release-assembly.py "$state/last/library" "$out/library" "$hot_path") || return 1
-  echo "--- hot path"
-  echo "$hot"
-  if ! grep -q 'changed 0, only base 0, only head 0' <<<"$hot"; then
-    echo "hot path DIFFERENT"
-    [[ ${VERIFY_ALLOW_HOT_PATH_CHANGE:-0} != 0 ]] || return 1
-  fi
+  scripts/compare-release-assembly.py --hot "$hot_path" "$state/last/library" "$out/library"
+  case $? in
+    0) ;;
+    3)
+      echo "hot path DIFFERENT"
+      [[ ${VERIFY_ALLOW_HOT_PATH_CHANGE:-0} != 0 ]] || return 1
+      ;;
+    *) return 1 ;;
+  esac
 }
 
-miri_stacked() { MIRI_ONE_RUN=1 MIRI_BORROW_MODEL=stacked CARGO_TARGET_DIR="$T/miri-stacked" scripts/check-miri.sh; }
-miri_tree() { MIRI_ONE_RUN=1 MIRI_BORROW_MODEL=tree CARGO_TARGET_DIR="$T/miri-tree" scripts/check-miri.sh; }
-loom() { scripts/check-concurrency-models.sh; }
+miri() { # miri <borrow model>
+  MIRI_ONE_RUN=1 MIRI_BORROW_MODEL="$1" CARGO_TARGET_DIR="$T/miri-$1" scripts/check-miri.sh
+}
 trace_formal() { scripts/check-model-trace.sh && scripts/check-formal.sh; }
 
 : >"$out/summary.txt"
 stage lint+test lint_test
 stage scripts check_scripts
 stage cross cross
-stage trace-builds trace_stage
+stage trace-builds trace_builds "$T"
 stage release-feat release_features
 stage asm asm
-stage miri-stacked miri_stacked
-stage miri-tree miri_tree
-stage loom loom
+stage miri-stacked miri stacked
+stage miri-tree miri tree
+stage loom scripts/check-concurrency-models.sh
 stage trace+formal trace_formal
 if finish "$sha"; then
   mkdir -p "$state/last"

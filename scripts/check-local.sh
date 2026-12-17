@@ -6,11 +6,9 @@ cd_repo_root
 run scripts/check-fmt.sh
 run cargo test --quiet --features std
 run cargo check --examples --features std
-run scripts/check-api-inventory.py
-run scripts/check-layer-boundaries.py
-run scripts/check-ffi-boundary.py
-run scripts/check-strict-types.py
-run scripts/check-policy-boundaries.py
+for check in "${static_checks[@]}"; do
+  run "scripts/$check"
+done
 run scripts/check-features.sh
 run scripts/check-lints.sh
 run scripts/check-symbols.py

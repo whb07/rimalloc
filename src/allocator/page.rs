@@ -38,7 +38,7 @@ pub(crate) mod model;
 pub(crate) mod queues;
 pub(crate) mod states;
 
-pub(crate) use access::HeldPage;
+pub(crate) use access::{HeldPage, PageRef};
 pub(crate) use batch::{BatchValidationError, RemoteFreeBatch, detach_local_free_batch};
 #[cfg(any(test, rimalloc_c_malloc_fast))]
 pub(crate) use model::offsets;

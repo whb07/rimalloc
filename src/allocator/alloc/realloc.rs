@@ -52,7 +52,7 @@ impl AllocatedBlock {
                 return;
             };
             let user = unsafe { UserPtr::new_unchecked(self.as_ptr()) };
-            let usable = unsafe { page_ptr.usable_size_typed(user) }.get();
+            let usable = unsafe { page_ptr.as_live().usable_size_typed(user) }.get();
             if preserved >= usable {
                 return;
             }
@@ -233,7 +233,7 @@ pub(crate) unsafe fn resolve_realloc_target(p: *mut c_void) -> ReallocTarget {
     // supplies the block location derived by the validation boundary. The
     // caller keeps that geometry live and stable through the returned witness.
     unsafe {
-        let usable = page.usable_size_at(location);
+        let usable = page.as_live().usable_size_at(location);
         ReallocTarget::Existing(OldAllocation::from_validated_parts(user, usable, page))
     }
 }

@@ -116,7 +116,7 @@ fn free_validation_covers_interior_pointer_lookup() {
     unsafe {
         let page = fixture.page();
         let user = UserPtr::new_unchecked(fixture.user(0).as_ptr().cast::<u8>().add(1).cast());
-        let lookup = page.validate_block(user);
+        let lookup = page.as_live().validate_block(user);
 
         match lookup {
             PointerLookup::Valid { location, .. } => match location {
@@ -143,7 +143,7 @@ fn free_validation_covers_guarded_pointer_lookup() {
         let user =
             UserPtr::new_unchecked(fixture.user(0).as_ptr().add(core::mem::size_of::<Block>()));
 
-        let lookup = page.validate_block(user);
+        let lookup = page.as_live().validate_block(user);
         match lookup {
             PointerLookup::Valid { location, .. } => {
                 assert!(location.is_guarded());
@@ -199,6 +199,7 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     unsafe {
         let validated = local
             .page()
+            .as_live()
             .validate_block(local.user(0))
             .prepare_free()
             .expect("local free validates");
@@ -227,6 +228,7 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     unsafe {
         let validated = remote
             .page()
+            .as_live()
             .validate_block(remote.user(0))
             .prepare_free()
             .expect("remote free validates");
@@ -249,6 +251,7 @@ fn free_route_covers_local_remote_and_abandoned_owners() {
     unsafe {
         let validated = abandoned
             .page()
+            .as_live()
             .validate_block(abandoned.user(0))
             .prepare_free()
             .expect("abandoned free validates");
@@ -318,7 +321,7 @@ fn free_checks_cover_double_free_detection() {
         let page = fixture.page();
         let block = fixture.block(0);
         page.as_held().set_free(AvailableFreeList::from_head(block));
-        assert!(page.scan_lists_for_double_free(block));
+        assert!(page.as_live().scan_lists_for_double_free(block));
     }
 }
 

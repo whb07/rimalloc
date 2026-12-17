@@ -5,7 +5,7 @@ use crate::allocator::config::{
     DEBUG_PADDING_BYTE, MAX_ALIGN_SIZE, PADDING_CHECK, PADDING_ENABLED,
 };
 use crate::allocator::options::error_message;
-use crate::allocator::page::PagePtr;
+use crate::allocator::page::PageRef;
 use crate::allocator::scalar::{DiagnosticError, UsableSize};
 use crate::allocator::tracking;
 use crate::internal::alloc_debug_assert;
@@ -22,7 +22,7 @@ struct PaddingFailure {
     wrong_offset: usize,
 }
 
-impl PagePtr {
+impl PageRef<'_> {
     /// Decode one allocated block's padding trailer into its stored delta and page
     /// usable block size, or `Err(block_size)` if the canary or delta is invalid.
     ///
@@ -31,15 +31,15 @@ impl PagePtr {
     /// aligned start of a live allocated block owned by that page.
     pub(super) unsafe fn decode_padding(self, block: BlockPtr) -> Result<DecodedPadding, usize> {
         let (block_size, delta, canary_ok) = unsafe {
-            let usable_size = self.as_live().usable_block_size();
+            let usable_size = self.usable_block_size();
             let padding = PaddingPtr::from_block_usable(block, usable_size);
             let padding_ptr = padding.as_ptr();
             tracking::mem_defined(padding_ptr, PaddingPtr::SIZE);
             let metadata = padding.read();
             let delta = metadata.delta().get() as usize;
-            let keys = self.as_live().keys();
+            let keys = self.keys();
             let canary_ok =
-                PaddingCanary::from_page_block_keys(self, block, keys) == metadata.canary();
+                PaddingCanary::from_page_block_keys(self.ptr(), block, keys) == metadata.canary();
             tracking::mem_noaccess(padding_ptr, PaddingPtr::SIZE);
             (usable_size.get(), delta, canary_ok)
         };
@@ -113,7 +113,7 @@ impl PagePtr {
         alloc_debug_assert!(bsize >= delta);
         let size = bsize - delta;
         unsafe {
-            if !self.as_live().is_huge() {
+            if !self.is_huge() {
                 let fill = block.as_ptr().cast::<u8>().add(size);
                 let maxpad = delta.min(MAX_ALIGN_SIZE);
                 tracking::mem_defined(fill, maxpad);

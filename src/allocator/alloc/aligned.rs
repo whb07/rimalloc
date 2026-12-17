@@ -272,7 +272,7 @@ impl ThreadHeapProbe<'_> {
                 BlockTag::write_aligned_to(block_ptr);
             }
         }
-        unsafe { page_ptr.shrink_padding(block_ptr, adjust + size) };
+        unsafe { page_ptr.as_live().shrink_padding(block_ptr, adjust + size) };
 
         alloc_debug_assert!(
             unsafe { page_ptr.as_live().usable_block_size() }.get() >= adjust + size
@@ -288,7 +288,7 @@ impl ThreadHeapProbe<'_> {
             unsafe { free::usable_size(p) } == unsafe { free::usable_size(aligned_p) } + adjust
         );
 
-        let usable_size = unsafe { page_ptr.usable_size_of(block_ptr, false) }
+        let usable_size = unsafe { page_ptr.as_live().usable_size_of(block_ptr, false) }
             .get()
             .saturating_sub(adjust);
         unsafe { tracking::mem_noaccess(p, adjust) };

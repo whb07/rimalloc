@@ -80,6 +80,7 @@ allows at any time, the program's hand-off of a block between threads).
 | Thread-id word | `Proofs/ThreadId.lean`, `Proofs/HeapThreadId.lean` | `free_local_owner`: a thread whose relaxed load of `xthread_id` returns its own id holds the page, in its theap, so `free`'s local path is safe; `holder_reads_exact` / `holder_mapped_iff`: the holder's relaxed load gives the page's current owner and (for non-claimed pages) abandoned-mapped state; with heaps, `hfree_local_owner` holds for every live page outside a currently-destroying heap (no post-destroy barrier needed) |
 | L3 arena | `Model/Arena.lean`, `Proofs/Arena.lean`, `Proofs/Slices.lean` | `owns_disjoint`, `owner_stable`: slice claims are exclusive even though they clear and roll back one bit at a time; `committed_only_owner`: committing within a claimed range only ever touches slices owned by that agent (derived from `Inv`, not a ghost guard); `arena_refines`, `init_claims`, `release_frees`: the bit-by-bit claim implements the atomic slice claims the page model uses |
 | L3b commit and purge | `Model/Commit.lean`, `Proofs/Commit.lean` | For every arena configuration (overcommit, pinned, zeroed, committed at reserve, purges that decommit or reset) and any number of slices and agents: `committed_sound`: a slice marked committed is committed by the OS; `free_marked`: a free slice is committed by the OS exactly when marked, so no commit leaks and no decommit is lost; `use_accessible`: a page only writes memory the OS has committed, including pages that commit on demand; `toPage_zero`: a range setup reports zero (`initially_zero`) is all zero bytes, if the OS reports zeroed commits truthfully; `changes_only_own`: only a slice's holder changes whether it is committed, so a purge decommits only slices it claimed; `stat_balanced`: `stats.committed` equals the committed slices (with overcommit, those in use); `commit_refines_slices`: its slice ownership changes by the atomic claims `Proofs/Slices.lean` shows the arena implements |
+| L3c bitmap words and chunkmap | `Model/Bitmap.lean`, `Proofs/Bitmap.lean` | For any chunk size and number of agents, with chunk words' full modification orders, relaxed re-reads, and views: `claim_takes_free`: a claim (including a two-word claim that rolls back) takes only set bits, never one someone holds; `published`: every set bit is published by the chunkmap word or owed a chunkmap write by an agent mid-operation; `quiescent_marked`: at rest, a chunk with a set bit has its chunkmap bit set, so the empty check (`try_mark_chunk_empty`) never hides a set bit from the searches. Chunk word operations synchronize nothing in the model; the chunkmap word's must be `AcqRel`. |
 | Heaps (`rimalloc` v2) | `Model/Heap.lean`, `Proofs/Heap.lean`, `Proofs/HeapThreadId.lean` | `hreachable_inv`, `hreachable_raceFree`: `heap::destroy` keeps every invariant and never races for both arena and OS-backed pages (including `freeLocal` decided by `xthread_id` alone), under the destroy precondition stated as guards; `destroy_progress`: the walk can always take a step or finish (with zero live arena or OS pages left); `destroy_claim_unowned`: its claim of an abandoned page never fails; `hlinearizes`: `delDestroy` frees each page's live blocks in one step |
 
 The invariants also give:
@@ -113,13 +114,16 @@ The invariants also give:
   (`PageMapSliceSpan` / `PagePtr::register_in_page_map`), so this is an obligation on the huge-alignment
   path, not a theorem.
 - `requiredOrders` relaxes six bitmap ordering halves (`mapSet`, `findClear`,
-  `rearm`, `unmapClear`, `pageFree`, `pageAlloc`) relative to `AcqRel`, but the
-  model treats each bit independently and omits shared 64-bit `bfield` words,
-  and the bitmap `chunkmap` Dekker synchronisation (`src/internal/bitmap/chunkmap.rs`).
-  Do not treat those six bitmap relaxations as proved safe for rimalloc
-  without modelling the real bitmap and chunkmap protocol. (Purge,
-  `slices_committed` and `slices_dirty` are modelled in `Model/Commit.lean`,
-  which keeps rimalloc's `AcqRel` claims.)
+  `rearm`, `unmapClear`, `pageFree`, `pageAlloc`) relative to `AcqRel`. The
+  page model treats each bit on its own; `Model/Bitmap.lean` adds the shared
+  64-bit words and the chunkmap, and its proofs need no synchronization from
+  chunk word operations, only `AcqRel` on the chunkmap word's (the explorer
+  shows a relaxed chunkmap clear hides a bit). The six relaxations are about
+  chunk word operations, so they are consistent with both models; rimalloc
+  keeps `AcqRel` everywhere regardless, and relaxing any site would still
+  need the page model's ordering argument redone at word granularity for the
+  page protocol's other locations. (Purge, `slices_committed` and
+  `slices_dirty` are modelled in `Model/Commit.lean`.)
 - `stat_balanced` covers the configurations where the code means
   `stats.committed` to balance. In an overcommitting arena whose memory was
   not zeroed (memory the embedder provides, for example), `try_alloc_at`

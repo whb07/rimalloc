@@ -18,3 +18,19 @@ fi
 printf 'selected %d concurrency model tests\n' "$model_count"
 run env LOOM_MAX_PREEMPTIONS="${LOOM_MAX_PREEMPTIONS:-3}" \
   cargo test --quiet --lib "$model_filter"
+
+# The real bitmap code, built on loom atomics (`--cfg loom`), in its own
+# target directory so the cfg never reuses the normal build.
+bitmap_filter="internal::bitmap::loom_models"
+printf '+ RUSTFLAGS=--cfg loom cargo test --quiet --lib %q -- --list\n' "$bitmap_filter"
+bitmap_list="$(RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR=target/loom \
+  cargo test --quiet --lib --features std "$bitmap_filter" -- --list)"
+bitmap_count="$(printf '%s\n' "$bitmap_list" | awk '/: test$/ { count++ } END { print count + 0 }')"
+if ((bitmap_count == 0)); then
+  printf 'error: bitmap model filter %q selected zero tests\n' "$bitmap_filter" >&2
+  exit 1
+fi
+printf 'selected %d bitmap model tests\n' "$bitmap_count"
+run env RUSTFLAGS='--cfg loom' CARGO_TARGET_DIR=target/loom \
+  LOOM_MAX_PREEMPTIONS="${LOOM_MAX_PREEMPTIONS:-3}" \
+  cargo test --quiet --lib --features std "$bitmap_filter"

@@ -17,3 +17,5 @@ import Rimalloc.Proofs.ThreadId
 import Rimalloc.Proofs.HeapThreadId
 import Rimalloc.Model.Commit
 import Rimalloc.Proofs.Commit
+import Rimalloc.Model.Bitmap
+import Rimalloc.Proofs.Bitmap

@@ -9,12 +9,19 @@
 
 use core::ops::ControlFlow;
 use core::ptr;
+// `--cfg loom` test builds run the real bitmap code under loom
+// (`loom_models.rs`, `scripts/check-concurrency-models.sh`).
+#[cfg(not(all(test, loom)))]
 use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(all(test, loom))]
+use loom::sync::atomic::{AtomicUsize, Ordering};
 
 use super::alloc_debug_assert;
 
 mod bfield;
 mod chunkmap;
+#[cfg(all(test, loom))]
+mod loom_models;
 
 use bfield::{
     ChunkSlices, ClearOutcome, CycleBits, FieldMasks, SetBits, atomic_clear_mask,

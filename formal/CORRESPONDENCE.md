@@ -312,6 +312,17 @@ can always take a step and finish with zero live pages remaining.
   be caught: clearing committed bits without decommitting (d952a0d6), not
   reconciling a page's on-demand commits when it is given back (97b9bb3b),
   and accounting off from arena creation (6ea87c89).
+- `Model/Bitmap.lean` (L3c, words and chunkmap):
+
+  | Act | rimalloc (`src/internal/bitmap.rs`, `bitmap/chunkmap.rs`, `bitmap/bfield.rs`) |
+  |---|---|
+  | `free`, `freeMark` | `BitmapRef::set_range` / `BinnedBitmapRef::set_range`: `BitChunk::set_range` (`atomic_set_mask`), then `mark_chunk_nonempty` |
+  | `check`, `read`, `clearMark`, `restore` | `BitmapRef::try_mark_chunk_empty`: `all_clear_relaxed`, `chunkmap.clear_bit`, `all_clear_relaxed`, `chunkmap.set_bit` |
+  | `claim1`, `claim2`, `remark` | `BitChunk::try_clear_up_to_field` (`atomic_try_clear_mask` on each word, `atomic_set_mask` roll-back) and `BinnedBitmapRef::try_clear_in_chunk`'s `RolledBack` → `mark_chunk_nonempty` |
+
+  The real code runs under loom in `src/internal/bitmap/loom_models.rs`
+  (`--cfg loom`, from `scripts/check-concurrency-models.sh`), with copies of
+  the three broken protocols the explorer also catches.
 - `Proofs/Slices.lean`: the page model's `init` and `release` are exactly
   atomic claims and frees of slice runs, and `arena_refines` shows the
   bit-by-bit claim of `Model/Arena.lean` implements those.

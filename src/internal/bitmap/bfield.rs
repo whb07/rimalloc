@@ -1,7 +1,12 @@
 //! Atomic word-level bitfield operations and range iterators for bitmaps.
 
 use core::hint::spin_loop;
+// `--cfg loom` test builds run the real bitmap code under loom
+// (`loom_models.rs`, `scripts/check-concurrency-models.sh`).
+#[cfg(not(all(test, loom)))]
 use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(all(test, loom))]
+use loom::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{BCHUNK_BITS, BCHUNK_FIELDS, BFIELD_BITS};
 use crate::internal::alloc_debug_assert;

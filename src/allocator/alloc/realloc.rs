@@ -62,11 +62,13 @@ impl AllocatedBlock {
         // for the word that linked the block in the free list — and guarded
         // blocks when padding fills write `0xDE` into slack overlapping the user
         // buffer before `GuardedBlock::guard_ptr` places `p`.
-        let rest = if unsafe {
-            page_ptr.as_held().free_is_zero()
-                && !page_ptr.needs_debug_fill()
-                && !(PADDING_CHECK && GUARDED_MODE && page_ptr.as_live().has_interior_pointers())
-        } {
+        // SAFETY: the block was just allocated by this thread from one of its
+        // own pages, and holds that page until it is freed.
+        let page = unsafe { page_ptr.as_held() };
+        let rest = if page.free_is_zero()
+            && !page.needs_debug_fill()
+            && !(PADDING_CHECK && GUARDED_MODE && page.has_interior_pointers())
+        {
             size_of::<Block>().min(usable).saturating_sub(preserved)
         } else {
             usable - preserved

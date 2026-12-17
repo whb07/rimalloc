@@ -17,6 +17,9 @@ use core::marker::PhantomData;
 pub(crate) trait PageFreeListOwner {
     fn page(&self) -> PagePtr;
 
+    /// The page, which every owner holds.
+    fn held(&self) -> HeldPage<'_>;
+
     /// Publish a recycled local list as the page's available list.
     ///
     /// # Safety
@@ -25,17 +28,17 @@ pub(crate) trait PageFreeListOwner {
     /// write access to both page-local list fields and `free_is_zero`.
     #[inline(always)]
     unsafe fn transfer_local_to_available(&self, local: LocalFreeList) {
-        let page = self.page();
-        // SAFETY: the caller proves exclusive access, that `local` is this page's
-        // current non-empty local list, and that the current available list is
-        // empty. Preserve the allocator publication order: publish free, clear
+        let page = self.held();
+        // SAFETY: the caller proves that `local` is this page's current
+        // non-empty local list, and that the current available list is empty.
+        // Preserve the allocator publication order: publish free, clear
         // local_free, then clear zero status.
         unsafe {
-            page.as_held().set_free(local.into_available());
-            page.as_held().set_local_free(LocalFreeList::empty());
-            page.as_held().set_free_is_zero(false);
+            page.set_free(local.into_available());
+            page.set_local_free(LocalFreeList::empty());
+            page.set_free_is_zero(false);
         }
-        model_event!(MoveLocal, page.as_ptr().addr());
+        model_event!(MoveLocal, page.ptr().as_ptr().addr());
     }
 
     /// Publish an already-spliced recycled list as the page's available list.
@@ -46,12 +49,12 @@ pub(crate) trait PageFreeListOwner {
     /// and `free_is_zero`.
     #[inline(always)]
     unsafe fn publish_recycled_available(&self, available: AvailableFreeList) {
-        let page = self.page();
-        // SAFETY: the caller proves exclusive access and that `available` is this
-        // page's new non-empty recycled list. Preserve free-before-flag ordering.
+        let page = self.held();
+        // SAFETY: the caller proves that `available` is this page's new
+        // non-empty recycled list. Preserve free-before-flag ordering.
         unsafe {
-            page.as_held().set_free(available);
-            page.as_held().set_free_is_zero(false);
+            page.set_free(available);
+            page.set_free_is_zero(false);
         }
     }
 
@@ -459,10 +462,13 @@ impl<'h> AvailablePage<'h> {
     pub(crate) fn pop_free_block(self) -> (PoppedBlock, ActivePage<'h>) {
         let page = self.page();
         let (block, next) = unsafe { AvailableFreeList::pop_one_raw(self) };
+        // SAFETY: the pop consumed the capability, but this thread still holds
+        // the page, as the `ActivePage` returned below says. `next` is the rest
+        // of the page's free list, and one more of its blocks is now allocated.
         unsafe {
-            page.as_held().set_free_raw(next);
-            page.as_held()
-                .set_used(page.as_held().used().increment_wrapping());
+            let held = page.as_held();
+            held.set_free_raw(next);
+            held.set_used(held.used().increment_wrapping());
         }
         model_event!(
             Alloc,
@@ -479,12 +485,22 @@ impl PageFreeListOwner for LocalPage<'_> {
     fn page(&self) -> PagePtr {
         self.0
     }
+
+    #[inline(always)]
+    fn held(&self) -> HeldPage<'_> {
+        LocalPage::held(self)
+    }
 }
 
 impl<S> PageFreeListOwner for OwnedAbandonedPage<S> {
     #[inline(always)]
     fn page(&self) -> PagePtr {
         self.0
+    }
+
+    #[inline(always)]
+    fn held(&self) -> HeldPage<'_> {
+        OwnedAbandonedPage::held(self)
     }
 }
 

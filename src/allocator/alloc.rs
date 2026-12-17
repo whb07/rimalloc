@@ -16,7 +16,8 @@ use crate::allocator::layout::{LayoutRequest, Zeroed};
 use crate::allocator::options::error_message;
 #[cfg(debug_assertions)]
 use crate::allocator::page::DEFAULT_OS_PAGE_SIZE;
-use crate::allocator::page::{AvailablePage, PagePtr, malloc_generic};
+use crate::allocator::page::model::SharedPage;
+use crate::allocator::page::{AvailablePage, malloc_generic};
 use crate::allocator::page::{bin_from_usable, resolve_theap_or_default};
 #[cfg(debug_assertions)]
 use crate::allocator::page_map;
@@ -163,25 +164,14 @@ impl ThreadHeapLocal<'_> {
         let size = padded.get();
         #[cfg(debug_assertions)]
         let block_size = {
-            // SAFETY: `available` witnesses initialized live page metadata, including
-            // its block-size field, for the duration of this allocation.
-            let block_size = unsafe { page_ptr.block_size_raw() };
-            if block_size != 0 {
-                alloc_debug_assert!(block_size >= size);
-                alloc_debug_assert!(ptr_is_aligned(
-                    // SAFETY: the caller keeps the page metadata and backing live for
-                    // this assertion-only slice-start projection.
-                    unsafe { page_ptr.as_live().slice_start() },
-                    DEFAULT_OS_PAGE_SIZE
-                ));
-                alloc_debug_assert!(
-                    // SAFETY: the caller keeps the page metadata and backing live for
-                    // these assertion-only start and page-map projections.
-                    unsafe {
-                        page_map::lookup(page_ptr.as_live().start().as_ptr()) == Some(page_ptr)
-                    }
-                );
-            }
+            let held = available.held();
+            let block_size = held.block_size().get();
+            alloc_debug_assert!(block_size >= size);
+            alloc_debug_assert!(ptr_is_aligned(held.slice_start(), DEFAULT_OS_PAGE_SIZE));
+            alloc_debug_assert!(
+                // SAFETY: the page's block area is registered while the page lives.
+                unsafe { page_map::lookup(held.start().as_ptr()) == Some(page_ptr) }
+            );
 
             // SAFETY: `available` witnesses a nonempty initialized free list whose
             // head remains readable until the single pop below.
@@ -196,7 +186,8 @@ impl ThreadHeapLocal<'_> {
             block_size
         };
 
-        let (allocated, _) = available.pop_free_block();
+        let (allocated, active) = available.pop_free_block();
+        let page = active.held();
         let block_ptr = allocated.into_ptr();
         let block = block_ptr.as_ptr();
         #[cfg(debug_assertions)]
@@ -216,8 +207,7 @@ impl ThreadHeapLocal<'_> {
             );
         }
 
-        // SAFETY: the page remains live with initialized block-size metadata.
-        let usable_size = unsafe { page_ptr.as_live().usable_block_size() };
+        let usable_size = page.usable_block_size();
         let bsize = usable_size.get();
         let req_size = size - PADDING_SIZE;
         let track_size = if PADDING_ENABLED { req_size } else { bsize };
@@ -241,8 +231,7 @@ impl ThreadHeapLocal<'_> {
             // SAFETY: the popped block pointer is nonnull, aligned, and exclusively
             // writable, so its allocation tag may be initialized.
             unsafe { BlockTag::write_aligned_to(block_ptr) };
-            // SAFETY: the page remains live with initialized huge-page metadata.
-            if unsafe { page_ptr.needs_debug_fill() } {
+            if page.needs_debug_fill() {
                 // SAFETY: the popped non-huge block is exclusively writable for
                 // its full usable size, which remains within the live page backing;
                 // tracking marked it undefined immediately above.
@@ -250,9 +239,7 @@ impl ThreadHeapLocal<'_> {
                     ptr::write_bytes(block.cast::<u8>(), DEBUG_UNINIT_BYTE, bsize);
                 }
             }
-        // SAFETY: this deliberately performs the second ordered read of the live
-        // page's initialized zero-state metadata after the nonzero policy branch.
-        } else if !unsafe { page_ptr.as_held().free_is_zero() } {
+        } else if !page.free_is_zero() {
             // SAFETY: the popped block is aligned and exclusively writable for its
             // full usable size. Under tracking, unpoison the slack only while
             // zeroing and re-poison it immediately after.
@@ -286,9 +273,7 @@ impl ThreadHeapLocal<'_> {
             unsafe {
                 tracking::mem_defined(padding_ptr, PaddingPtr::SIZE);
             }
-            // SAFETY: the page remains live and its initialized key array is stable
-            // throughout padding-canary construction.
-            let keys = unsafe { page_ptr.as_live().keys() };
+            let keys = page.keys();
             // SAFETY: the page/block witnesses refer to the same live allocation,
             // and the derived padding metadata remains exclusively writable.
             unsafe {
@@ -298,10 +283,7 @@ impl ThreadHeapLocal<'_> {
                 ));
                 tracking::mem_noaccess(padding_ptr, PaddingPtr::SIZE);
             }
-            if PADDING_CHECK
-                // SAFETY: the page remains live with initialized huge-page metadata.
-                && !unsafe { page_ptr.as_live().is_huge() }
-            {
+            if PADDING_CHECK && !page.is_huge() {
                 // SAFETY: `delta` was derived from the block and its padding
                 // boundary, so the selected trailing bytes remain within the
                 // exclusively writable non-huge block.
@@ -369,15 +351,12 @@ impl HeapToken<'_> {
     }
 }
 
-impl PagePtr {
+impl SharedPage {
     /// Whether a block of `self` that is handed out without zeroing is filled with
     /// `DEBUG_UNINIT_BYTE`.
-    ///
-    /// # Safety
-    /// `self` must be live initialized page metadata.
     #[inline(always)]
-    pub(super) unsafe fn needs_debug_fill(self) -> bool {
-        cfg!(debug_assertions) && !TRACK_ENABLED && !unsafe { self.as_live().is_huge() }
+    pub(super) fn needs_debug_fill(&self) -> bool {
+        cfg!(debug_assertions) && !TRACK_ENABLED && !self.is_huge()
     }
 }
 

@@ -190,16 +190,14 @@ impl RemoteFreeBatch {
         owner: &O,
         current: LocalFreeList,
     ) {
-        let owner = owner.page();
-        alloc_debug_assert!(owner == self.0.page);
-        unsafe { self.0.tail.set_next(owner, current.head()) };
+        let owner = owner.held();
+        alloc_debug_assert!(owner.ptr() == self.0.page);
+        unsafe { self.0.tail.set_next(owner.ptr(), current.head()) };
         unsafe {
-            owner
-                .as_held()
-                .set_local_free(LocalFreeList::from_head(self.0.head));
-            let used = owner.as_held().used();
+            owner.set_local_free(LocalFreeList::from_head(self.0.head));
+            let used = owner.used();
             alloc_debug_assert!(used.get() >= self.0.len.get());
-            owner.as_held().set_used(UsedBlockCount::new(
+            owner.set_used(UsedBlockCount::new(
                 used.get().wrapping_sub(self.0.len.get()),
             ));
         }
@@ -230,16 +228,18 @@ impl LocalFreeBatch {
 pub(crate) unsafe fn detach_local_free_batch<O: PageFreeListOwner>(
     owner: &O,
 ) -> Result<Option<LocalFreeBatch>, BatchValidationError> {
-    let page = owner.page();
-    let local = unsafe { page.as_held().local_free() };
+    let page = owner.held();
+    let local = page.local_free();
     let Some(head) = local.head() else {
         return Ok(None);
     };
-    let capacity = unsafe { page.as_held().capacity() };
-    let core = unsafe { scan_detached_chain_impl::<VALIDATE_BATCH_BLOCKS>(page, head, capacity) }?;
+    let capacity = page.capacity();
+    let core =
+        unsafe { scan_detached_chain_impl::<VALIDATE_BATCH_BLOCKS>(page.ptr(), head, capacity) }?;
     #[cfg(feature = "bench-diagnostics")]
     bench_diagnostics::local_tail_scan(core.len.get() as usize);
-    unsafe { page.as_held().set_local_free(LocalFreeList::empty()) };
+    // SAFETY: the list just scanned is detached as a batch; the page keeps none.
+    unsafe { page.set_local_free(LocalFreeList::empty()) };
     Ok(Some(LocalFreeBatch(core)))
 }
 

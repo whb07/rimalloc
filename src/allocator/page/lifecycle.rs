@@ -61,15 +61,15 @@ unsafe fn collect_page_free_lists<O: PageFreeListOwner>(owner: &O, force: bool) 
     if !remote.is_empty() {
         #[cfg(rimalloc_model_trace)]
         let collect = crate::allocator::model_trace::CollectStamp::new(page_ptr);
-        let local = unsafe { page_ptr.as_held().local_free() };
+        let local = owner.held().local_free();
         unsafe { owner.collect_remote(remote, local) };
         #[cfg(rimalloc_model_trace)]
         collect.finish();
     }
 
-    let local = unsafe { page_ptr.as_held().local_free() };
+    let local = owner.held().local_free();
     if !local.is_empty() {
-        let available = unsafe { page_ptr.as_held().free() };
+        let available = owner.held().free();
         if available.is_empty() {
             unsafe { owner.transfer_local_to_available(local) };
             #[cfg(feature = "bench-diagnostics")]
@@ -99,7 +99,7 @@ unsafe fn collect_page_free_lists<O: PageFreeListOwner>(owner: &O, force: bool) 
         bench_diagnostics::page_free_collect_local_empty();
     }
 
-    alloc_debug_assert!(!force || unsafe { page_ptr.as_held().local_free() }.is_empty());
+    alloc_debug_assert!(!force || owner.held().local_free().is_empty());
 }
 
 impl<'h> LocalPage<'h> {

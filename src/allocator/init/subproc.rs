@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(rimalloc_os_process)]
 use crate::allocator::heap::{self, MainHeap};
-use crate::allocator::heap::{HeapPtr, Subproc};
+use crate::allocator::heap::{HeapPtr, HeapRef, Subproc};
 use crate::allocator::options;
 #[cfg(rimalloc_os_process)]
 use crate::allocator::page_map;
@@ -92,20 +92,19 @@ pub(crate) fn subproc_stats() -> &'static AtomicStats {
 
 /// Returns the process-main subprocess's main heap, performing lazy one-time
 /// main-heap initialization when needed.
-pub(crate) fn heap_main() -> HeapPtr {
+pub(crate) fn heap_main() -> HeapRef<'static> {
     init_main_heap();
-    // SAFETY: `HEAP_MAIN` is a live `'static` `SyncCell`.
-    unsafe { HeapPtr::new_unchecked(super::HEAP_MAIN.as_ptr()) }
+    // SAFETY: `HEAP_MAIN` is an initialized static.
+    unsafe { HeapRef::new_unchecked(HeapPtr::new_unchecked(super::HEAP_MAIN.as_ptr())) }
 }
 
 /// Returns shared atomic statistics for the process-main heap, performing lazy
 /// one-time main-heap initialization when needed.
 #[inline]
 pub(crate) fn heap_main_stats() -> &'static AtomicStats {
-    let heap = heap_main();
-    // SAFETY: `HEAP_MAIN` is a live `'static` `SyncCell` never accessed via
-    // `&mut`, and `AtomicStats` is interior-mutable `Sync`.
-    unsafe { heap.as_ref().stats() }
+    init_main_heap();
+    // SAFETY: `HEAP_MAIN` is an initialized static never accessed via `&mut`.
+    unsafe { (*super::HEAP_MAIN.as_ptr()).stats() }
 }
 
 impl HeapPtr {
@@ -127,7 +126,7 @@ impl ThreadHeapPtr {
 ///
 /// # Safety
 /// `visit` must not take the heap-list lock or unwind.
-pub(crate) unsafe fn visit_heaps(visit: impl FnMut(HeapPtr)) {
+pub(crate) unsafe fn visit_heaps(visit: impl FnMut(HeapRef<'_>)) {
     main_init();
     if SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire) {
         return;

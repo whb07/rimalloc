@@ -4,7 +4,7 @@
 use core::ptr;
 
 use crate::allocator::config::THREADID_ABANDONED_MAPPED;
-use crate::allocator::heap::HeapPtr;
+use crate::allocator::heap::{HeapPtr, HeapRef};
 use crate::allocator::page::PagePtr;
 use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr};
 use crate::internal::alloc_debug_assert;
@@ -72,33 +72,30 @@ pub(crate) unsafe fn thread_is_initialized() -> bool {
         .is_some_and(|theap| unsafe { theap.is_initialized() })
 }
 
-impl HeapPtr {
+impl HeapRef<'_> {
     #[inline(always)]
-    unsafe fn cached_theap(self) -> Option<ThreadHeapPtr> {
+    fn cached_theap(self) -> Option<ThreadHeapPtr> {
+        // SAFETY: the cached thread heap, if any, is the calling thread's and live.
         let theap = unsafe { cached_theap() }?;
-        (unsafe { theap.heap() } == Some(self)).then_some(theap)
+        (unsafe { theap.heap() } == Some(self.ptr())).then_some(theap)
     }
 
-    /// # Safety
-    ///
-    /// `self` must point to a live heap object managed by this allocator.
+    /// The calling thread's thread heap for this heap, created on first use.
     #[inline]
-    pub(crate) unsafe fn theap(self) -> Option<ThreadHeapPtr> {
-        if let Some(theap) = unsafe { self.cached_theap() } {
+    pub(crate) fn theap(self) -> Option<ThreadHeapPtr> {
+        if let Some(theap) = self.cached_theap() {
             return Some(theap);
         }
-        unsafe { self.get_or_init_theap() }
+        self.get_or_init_theap()
     }
 
-    /// # Safety
-    ///
-    /// `self` must point to a live heap object managed by this allocator.
+    /// The calling thread's thread heap for this heap, if it has one.
     #[inline]
-    pub(crate) unsafe fn theap_peek(self) -> Option<ThreadHeapPtr> {
-        if let Some(theap) = unsafe { self.cached_theap() } {
+    pub(crate) fn theap_peek(self) -> Option<ThreadHeapPtr> {
+        if let Some(theap) = self.cached_theap() {
             return Some(theap);
         }
-        unsafe { self.peek_theap() }
+        self.peek_theap()
     }
 }
 
@@ -110,7 +107,8 @@ impl PagePtr {
     pub(crate) unsafe fn associated_theap_peek(self) -> Option<ThreadHeapPtr> {
         let theap = match unsafe { self.explicit_heap() } {
             None => main_theap_tls_peek(),
-            Some(heap) => unsafe { heap.theap_peek() },
+            // SAFETY: a valid page's heap is live.
+            Some(heap) => unsafe { HeapRef::new_unchecked(heap) }.theap_peek(),
         };
         alloc_debug_assert!(theap.is_none_or(|theap| {
             current_thread_id() == unsafe { theap.tld_local().as_ref() }.thread_id()
@@ -250,7 +248,7 @@ mod tests {
         // SAFETY: `main_heap` asks for the main heap's thread heap;
         // `THEAP_MAIN` holds `local_main` so `main_theap_safe` returns it
         // directly without running OS init.
-        let got = unsafe { main_heap.theap_peek() };
+        let got = unsafe { HeapRef::new_unchecked(main_heap) }.theap_peek();
 
         pal::tls_set::<{ ThreadSlot::THEAP_CACHED }>(prev_cached);
         pal::tls_set::<{ ThreadSlot::THEAP_DEFAULT }>(prev_default);

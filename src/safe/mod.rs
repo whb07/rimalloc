@@ -11,7 +11,7 @@ use core::ptr::{self, NonNull};
 use crate::allocator::alloc::{self, aligned};
 use crate::allocator::arena;
 use crate::allocator::free;
-use crate::allocator::heap::{self, HeapPtr};
+use crate::allocator::heap::{self, HeapPtr, HeapRef};
 use crate::allocator::init;
 use crate::allocator::layout::{AllocatedBlock, ReallocOutcome, ShrinkPolicy, Zeroed};
 use crate::allocator::options;
@@ -65,7 +65,7 @@ unsafe fn finish_slice(block: AllocatedBlock, min_size: usize) -> NonNull<[u8]> 
 /// `heap`, if any, must be a live heap that the calling thread may allocate from.
 #[inline]
 pub(crate) unsafe fn alloc_routed<R: alloc::AllocResult>(
-    heap: Option<HeapPtr>,
+    heap: Option<HeapRef<'_>>,
     size: usize,
     align: usize,
     zero: bool,
@@ -83,7 +83,7 @@ pub(crate) unsafe fn alloc_routed<R: alloc::AllocResult>(
 
 #[inline]
 fn allocate_in(
-    heap_ptr: Option<HeapPtr>,
+    heap_ptr: Option<HeapRef<'_>>,
     layout: Layout,
     zero: bool,
 ) -> Result<NonNull<[u8]>, AllocError> {
@@ -118,7 +118,7 @@ fn is_aligned_pow2(ptr: *const u8, align: usize) -> bool {
 /// `ptr_aligned` is `true`, `ptr` must already be aligned to `new_align`.
 #[inline]
 pub(crate) unsafe fn realloc_in(
-    heap_ptr: Option<HeapPtr>,
+    heap_ptr: Option<HeapRef<'_>>,
     ptr: *mut u8,
     new_size: usize,
     new_align: usize,
@@ -149,7 +149,7 @@ pub(crate) unsafe fn realloc_in(
 
 #[inline]
 unsafe fn alloc_copy_dealloc(
-    heap_ptr: Option<HeapPtr>,
+    heap_ptr: Option<HeapRef<'_>>,
     ptr: NonNull<u8>,
     old_layout: Layout,
     new_layout: Layout,
@@ -167,7 +167,7 @@ unsafe fn alloc_copy_dealloc(
 
 #[inline]
 unsafe fn resize_in(
-    heap_ptr: Option<HeapPtr>,
+    heap_ptr: Option<HeapRef<'_>>,
     ptr: NonNull<u8>,
     old_layout: Layout,
     new_layout: Layout,
@@ -212,7 +212,7 @@ unsafe fn resize_in(
 
 #[inline]
 unsafe fn grow_zeroed_in(
-    heap_ptr: Option<HeapPtr>,
+    heap_ptr: Option<HeapRef<'_>>,
     ptr: NonNull<u8>,
     old_layout: Layout,
     new_layout: Layout,
@@ -549,16 +549,24 @@ impl Heap {
         })
     }
 
+    /// This heap, live for as long as the handle is borrowed: only dropping the
+    /// handle destroys it.
+    #[inline(always)]
+    fn heap(&self) -> HeapRef<'_> {
+        // SAFETY: `self.ptr` is the initialized heap this handle owns.
+        unsafe { HeapRef::new_unchecked(self.ptr) }
+    }
+
     /// Allocates a block satisfying `layout` from this heap.
     #[inline]
     pub fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        allocate_in(Some(self.ptr), layout, false)
+        allocate_in(Some(self.heap()), layout, false)
     }
 
     /// Allocates a zero-initialized block satisfying `layout` from this heap.
     #[inline]
     pub fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        allocate_in(Some(self.ptr), layout, true)
+        allocate_in(Some(self.heap()), layout, true)
     }
 
     /// Deallocates a block previously allocated from this heap.
@@ -590,7 +598,7 @@ impl Heap {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new_layout.size() >= old_layout.size());
-        unsafe { resize_in(Some(self.ptr), ptr, old_layout, new_layout) }
+        unsafe { resize_in(Some(self.heap()), ptr, old_layout, new_layout) }
     }
 
     /// Like [`grow`](Self::grow), zero-initializing newly added bytes.
@@ -606,7 +614,7 @@ impl Heap {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new_layout.size() >= old_layout.size());
-        unsafe { grow_zeroed_in(Some(self.ptr), ptr, old_layout, new_layout) }
+        unsafe { grow_zeroed_in(Some(self.heap()), ptr, old_layout, new_layout) }
     }
 
     /// Shrinks an existing allocation from this heap to `new_layout`.
@@ -623,7 +631,7 @@ impl Heap {
         new_layout: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new_layout.size() <= old_layout.size());
-        unsafe { resize_in(Some(self.ptr), ptr, old_layout, new_layout) }
+        unsafe { resize_in(Some(self.heap()), ptr, old_layout, new_layout) }
     }
 
     /// Returns `true` if `ptr` maps to a registered allocator page slice
@@ -635,18 +643,15 @@ impl Heap {
     #[inline]
     #[must_use]
     pub fn owns(&self, ptr: *const u8) -> bool {
-        // SAFETY: `self.ptr` is live, `Heap` is `!Send`/`!Sync` so any active
-        // thread heap belongs exclusively to the calling thread, and
-        // `contains_ptr` accepts arbitrary `ptr` without dereferencing
-        // foreign page metadata.
-        unsafe { self.ptr.contains_ptr(ptr.cast()) }
+        self.heap().contains_ptr(ptr.cast())
     }
 
     /// Collects unused memory belonging to this heap.
     #[inline]
     pub fn collect(&self, force: bool) {
-        // SAFETY: `self.ptr` is a live heap owned by the calling thread.
-        unsafe { self.ptr.collect(force) };
+        // SAFETY: the caller is outside the allocator, so it holds no token or
+        // page proof of this heap's thread heap.
+        unsafe { self.heap().collect(force) };
     }
 }
 

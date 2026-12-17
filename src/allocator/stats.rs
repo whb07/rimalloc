@@ -4,7 +4,7 @@
 use core::sync::atomic::{AtomicI64, Ordering};
 
 #[cfg(rimalloc_os_process)]
-use crate::allocator::heap::HeapPtr;
+use crate::allocator::heap::HeapMeta;
 use crate::allocator::init::{subproc_stats, thread_is_initialized, visit_heaps};
 #[cfg(any(rimalloc_os_process, feature = "bench-diagnostics"))]
 use crate::internal::alloc_debug_assert;
@@ -65,13 +65,10 @@ pub(crate) use counters::{StatCount, StatCounter};
 use render::print;
 
 #[cfg(rimalloc_os_process)]
-impl HeapPtr {
-    /// # Safety
-    /// `self` must identify a live initialized heap with a live associated subprocess.
-    pub(crate) unsafe fn merge_stats_to_subproc(self) {
-        // SAFETY: the caller keeps the heap live.
-        let heap = unsafe { self.as_ref() };
-        heap.subproc().stats().merge_atomic(heap.stats());
+impl HeapMeta {
+    /// Folds this heap's statistics into its subprocess's.
+    pub(crate) fn merge_stats_to_subproc(&self) {
+        self.subproc().stats().merge_atomic(self.stats());
     }
 }
 
@@ -83,12 +80,12 @@ pub(crate) fn subproc_snapshot() -> LocalStats {
     let thread_initialized = unsafe { thread_is_initialized() };
     unsafe {
         visit_heaps(|heap| {
-            let heap_stats = heap.as_ref().stats();
+            let heap_stats = heap.stats();
             if thread_initialized
                 && let Some(theap) = heap.theap_peek()
                 && let Some(theap_heap) = theap.heap()
             {
-                alloc_debug_assert!(theap_heap == heap);
+                alloc_debug_assert!(theap_heap == heap.ptr());
                 heap_stats.merge_local(&mut *theap.stats());
             }
             stats.add_atomic(heap_stats);
@@ -185,8 +182,7 @@ pub(crate) fn summary() -> StatsSummary {
     let thread_initialized = unsafe { thread_is_initialized() };
     unsafe {
         visit_heaps(|heap| {
-            // SAFETY: the walk keeps `heap` live; its counters are read atomically.
-            summary.merge(StatsSummary::from_atomic(heap.as_ref().stats()));
+            summary.merge(StatsSummary::from_atomic(heap.stats()));
             if thread_initialized
                 && let Some(theap) = heap.theap_peek()
                 && theap.is_initialized()

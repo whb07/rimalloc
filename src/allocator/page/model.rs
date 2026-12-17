@@ -852,7 +852,7 @@ impl PagePtr {
     /// The page pointer must refer to live page metadata owned by this allocator.
     #[inline]
     pub(crate) unsafe fn heap(self) -> HeapPtr {
-        unsafe { self.explicit_heap() }.unwrap_or_else(heap_main)
+        unsafe { self.explicit_heap() }.unwrap_or_else(|| heap_main().ptr())
     }
 
     /// # Safety

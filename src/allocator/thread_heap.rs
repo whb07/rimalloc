@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use crate::allocator::alloc::GuardedSampler;
 use crate::allocator::arena::{PurgeMode, VisitScope, meta};
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, PAGES_DIRECT};
-use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
+use crate::allocator::heap::{HeapMeta, HeapPtr, HeapRef, Subproc};
 use crate::allocator::init::{default_theap, empty_page, empty_theap, subproc_stats};
 use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
@@ -640,11 +640,12 @@ impl<'t> ThreadHeapLocal<'t> {
 // `formal/Rimalloc/Proofs/HeapAccess.lean`); heap destroy is the one other
 // writer and cannot run while a thread uses the heap (`ThreadScope`).
 impl<'t> ThreadHeapLocal<'t> {
-    /// The owning heap; `None` only before initialization completes.
+    /// The owning heap; `None` only before initialization completes. It is
+    /// live for `'t`: a heap cannot be destroyed while a thread is using it.
     #[inline(always)]
-    pub(crate) fn heap(self) -> Option<HeapPtr> {
-        // SAFETY: the proof keeps the thread heap live for `'t`.
-        unsafe { self.theap.heap() }
+    pub(crate) fn heap(self) -> Option<HeapRef<'t>> {
+        // SAFETY: the proof keeps the thread heap, and so its heap, live for `'t`.
+        unsafe { self.theap.heap().map(|heap| HeapRef::new_unchecked(heap)) }
     }
 
     /// This thread's local data: live for `'t`, since a TLD is freed only
@@ -938,14 +939,13 @@ impl Tld {
     }
 }
 
-impl HeapPtr {
+impl HeapMeta {
     /// # Safety
-    /// `self` must own initialized heap metadata, and `theap` must be initialized
-    /// with clear heap-list links.
-    unsafe fn push_theap_front(self, theap: ThreadHeapPtr) {
+    /// `theap` must be initialized with clear heap-list links.
+    unsafe fn push_theap_front(&self, theap: ThreadHeapPtr) {
+        // SAFETY: the caller's contract.
         unsafe {
             let _ = self
-                .as_ref()
                 .thread_heaps_list()
                 .lock()
                 .push_front(theap.as_non_null());
@@ -1302,7 +1302,7 @@ impl ThreadHeapPtr {
 
         // SAFETY: initialization and accounting are complete; the caller owns the
         // live heap list and `self` has clear heap-list links for final publication.
-        unsafe { heap.push_theap_front(self) };
+        unsafe { heap.as_ref().push_theap_front(self) };
     }
 
     /// Add one live reference to refcounted thread-heap metadata.
@@ -1393,7 +1393,7 @@ impl ThreadHeapPtr {
                     page_ptr.set_theap(None);
                     (*self.stats()).pages_abandoned.increase(1);
                     if !page_ptr.memid().is_arena() {
-                        heap_ptr.push_os_abandoned(page_ptr);
+                        heap_ptr.as_ref().push_os_abandoned(page_ptr);
                     }
                 }
             }
@@ -1508,18 +1508,22 @@ pub(crate) unsafe fn collect(force: bool) {
     }
 }
 
-impl HeapPtr {
-    /// # Safety
+impl HeapRef<'_> {
+    /// Collects the calling thread's thread heap for this heap.
     ///
-    /// `self` must point to a live heap managed by this allocator.
+    /// # Safety
+    /// No token or page proof of that thread heap may be live on this thread,
+    /// and the callbacks collection reaches must remain valid and not unwind.
     pub(crate) unsafe fn collect(self, force: bool) {
-        unsafe {
-            if let Some(theap) = self.theap() {
-                theap.collect(force);
-            }
+        if let Some(theap) = self.theap() {
+            // SAFETY: the lookup returns the calling thread's live thread heap;
+            // the rest is the caller's contract.
+            unsafe { theap.collect(force) };
         }
     }
+}
 
+impl HeapPtr {
     /// Drain and free every thread heap currently attached to `self`.
     ///
     /// # Safety

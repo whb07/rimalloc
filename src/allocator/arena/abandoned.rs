@@ -11,7 +11,7 @@ use super::model::PageArenaMembership;
 use crate::allocator::arena::{ArenaPages, ArenaRef};
 #[cfg(debug_assertions)]
 use crate::allocator::config::PAGE_ALIGN;
-use crate::allocator::heap::HeapPtr;
+use crate::allocator::heap::HeapRef;
 #[cfg(debug_assertions)]
 use crate::allocator::init::current_thread_id;
 use crate::allocator::model_trace::model_event;
@@ -128,46 +128,31 @@ impl ArenaRef {
     }
 }
 
-impl HeapPtr {
-    /// # Safety
-    /// `self` and `arena` must remain live in one subproc, and `arena` must have a
-    /// stable registered index. The heap arena-page cell and lock must be
-    /// initialized; competing initialization must follow the same lock and
-    /// release-publication protocol. Concurrent heap/arena teardown is excluded.
-    pub(super) unsafe fn ensure_arena_pages(self, arena: ArenaRef) -> Option<NonNull<ArenaPages>> {
-        // SAFETY: the caller keeps the matching heap/arena/table live and stable
-        // while the existing atomic table pointer is acquired.
-        if let Some(arena_pages) = unsafe { self.arena_pages(arena) } {
+impl HeapRef<'_> {
+    /// This heap's page table for `arena`, created on first use. The table is
+    /// published once, under the heap's lock, and lives as long as the heap.
+    pub(super) fn ensure_arena_pages(self, arena: ArenaRef) -> Option<NonNull<ArenaPages>> {
+        if let Some(arena_pages) = self.arena_pages(arena) {
             return Some(arena_pages);
         }
 
-        // SAFETY: the caller keeps this heap's initialized arena-pages lock live;
-        // holding it serializes table allocation and publication.
-        let _lock = unsafe { self.as_ref().arena_pages_lock() }.lock();
-        // SAFETY: under the live heap lock, recheck the matching atomic table
-        // cell after acquiring prior publication.
-        if let Some(arena_pages) = unsafe { self.arena_pages(arena) } {
+        // Holding the lock serializes table allocation and publication.
+        let _lock = self.arena_pages_lock().lock();
+        if let Some(arena_pages) = self.arena_pages(arena) {
             return Some(arena_pages);
         }
 
-        let arena_idx = arena.index();
-        // SAFETY: the caller keeps the initialized heap identity stable;
-        // this predicate only compares it with the live main heap.
         let arena_pages = if self.is_main() {
             Some(arena.pages_main_ptr())
         } else {
             // SAFETY: lock ownership grants exclusive allocation/publication.
             unsafe { arena.alloc_pages_table() }
         };
-        // SAFETY: this locked heap owns the initialized cell selected by
-        // the matching registered index; release-store publishes null or
-        // the fully initialized table exactly as the existing protocol.
-        unsafe {
-            self.as_ref().arena_pages_slot(arena_idx).store(
-                arena_pages.map_or(ptr::null_mut(), NonNull::as_ptr),
-                Ordering::Release,
-            );
-        }
+        // The release store publishes null or the fully initialized table.
+        self.arena_pages_slot(arena.index()).store(
+            arena_pages.map_or(ptr::null_mut(), NonNull::as_ptr),
+            Ordering::Release,
+        );
         if self.is_main() {
             alloc_debug_assert!(arena_pages.is_some());
         }
@@ -252,14 +237,9 @@ impl OwnedAbandonedPage {
                 unsafe { ArenaPages::abandoned_bitmap(arena_pages, bin) }.set_bit(slice_index);
             let _ = was_clear;
             alloc_debug_assert!(was_clear);
-            // SAFETY: heap and checked bin remain live; this atomic field is the
-            // matching per-heap mapped-abandoned counter.
-            unsafe {
-                heap_ptr
-                    .as_ref()
-                    .abandoned_count_cell(bin)
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            heap_ptr
+                .abandoned_count_cell(bin)
+                .fetch_add(1, Ordering::Relaxed);
         } else if !is_arena {
             // SAFETY: `heap` owns this live detached non-arena page; tracking
             // every OS-backed abandoned page guarantees `Heap::drop` and
@@ -338,14 +318,10 @@ impl OwnedAbandonedPage {
             // stable; clearing mapped state preserves its abandoned ownership.
             unsafe { page_ptr.ptr().clear_abandoned_mapped() };
             model_event!(Unmap, page_ptr.ptr().as_ptr().addr());
-            // SAFETY: the live heap and checked bin select the matching atomic
-            // mapped-abandoned counter decremented after bitmap removal.
-            unsafe {
-                heap_ptr
-                    .as_ref()
-                    .abandoned_count_cell(bin)
-                    .fetch_sub(1, Ordering::Relaxed);
-            }
+            // Decremented after the bitmap removal above.
+            heap_ptr
+                .abandoned_count_cell(bin)
+                .fetch_sub(1, Ordering::Relaxed);
         } else if !is_arena {
             // SAFETY: `heap` owns this live claimed non-arena page; the helper
             // serializes removal from its OS-abandoned list before claim release.
@@ -357,9 +333,8 @@ impl OwnedAbandonedPage {
             // transition exclusively updates its non-atomic abandoned count.
             unsafe { (*current_theap.ptr().stats()).pages_abandoned.decrease(1) };
         } else {
-            // SAFETY: without a current local owner, the live heap's aligned shared
-            // abandoned counter is updated only through the MT atomic helper.
-            unsafe { heap_ptr.as_ref().stats().pages_abandoned.decrease(1) };
+            // Without a current local owner, the heap's shared counter.
+            heap_ptr.stats().pages_abandoned.decrease(1);
         }
     }
 }

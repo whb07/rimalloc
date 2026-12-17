@@ -11,7 +11,7 @@ use crate::allocator::config::{
     ARENA_MAX_SIZE, ARENA_MIN_OBJ_SIZE, BIN_COUNT, MIB, PAGE_ALIGN, PAGE_MAX_OVERALLOC_ALIGN,
     PAGE_MAX_START_BLOCK_ALIGN2, PAGE_MIN_COMMIT_SIZE,
 };
-use crate::allocator::heap::{HeapPtr, Subproc};
+use crate::allocator::heap::{HeapRef, Subproc};
 use crate::allocator::init::is_preloading;
 use crate::allocator::layout::{LayoutRequest, Zeroed};
 use crate::allocator::memid::{ArenaMemId, CommittedBytes, InitiallyZero, MemId, ReservedBytes};
@@ -613,13 +613,8 @@ impl ArenaRingIter {
 
     /// Iterate `heap`'s subprocess arenas in allocation preference order
     /// (cycling `0..count-1` from `arena_start_index`, followed by `count-1`).
-    ///
-    /// # Safety
-    /// `heap` must remain live and initialized with a stable subprocess
-    /// association and registry for the lifetime of the iterator.
-    pub(super) unsafe fn for_heap(heap: HeapPtr, tseq: usize) -> Self {
-        // SAFETY: the caller keeps the heap live for the iterator's lifetime.
-        let heap = unsafe { heap.as_ref() };
+    /// The iterator keeps the subprocess, not the heap.
+    pub(super) fn for_heap(heap: HeapRef<'_>, tseq: usize) -> Self {
         let subproc = heap.subproc();
         let (hseq, hcount) = (
             heap.heap_seq(),
@@ -684,11 +679,8 @@ impl Iterator for ArenaRingIter {
 }
 
 /// Iterate arenas matching the requested pinned and NUMA policy.
-///
-/// # Safety
-/// Same requirements as [`ArenaRingIter::for_heap`].
-unsafe fn suitable_arenas(
-    heap: HeapPtr,
+fn suitable_arenas(
+    heap: HeapRef<'_>,
     tseq: usize,
     match_numa: bool,
     numa_node: NumaNode,
@@ -696,17 +688,14 @@ unsafe fn suitable_arenas(
 ) -> impl Iterator<Item = ArenaRef> {
     let match_numa = MatchNuma::new(match_numa);
     let allow_pinned = AllowPinned::new(allow_large);
-    unsafe { ArenaRingIter::for_heap(heap, tseq) }
+    ArenaRingIter::for_heap(heap, tseq)
         .filter(move |&arena| arena.matches_request(match_numa, numa_node, allow_pinned))
 }
 
-impl HeapPtr {
+impl HeapRef<'_> {
     /// # Safety
-    /// `self` must remain live and initialized with a stable subprocess association. The heap/subprocess,
-    /// arena registry, every visited arena, and its bitmap/backing storage must remain live; teardown or
-    /// registry relinking must not race. Concurrent slice claims and registry growth are permitted
-    /// through their allocator protocols. When `commit` is true, any stored commit callback and opaque
-    /// argument must remain valid for synchronous invocation and the callback must not unwind.
+    /// When `commit` is true, any stored commit callback and opaque argument must
+    /// remain valid for synchronous invocation and the callback must not unwind.
     unsafe fn try_find_free_arena(
         self,
         slice_count: SliceCount,
@@ -715,23 +704,22 @@ impl HeapPtr {
         tseq: usize,
         numa_node: NumaNode,
     ) -> Option<(NonNull<u8>, ArenaAllocation)> {
-        let found = unsafe { suitable_arenas(self, tseq, true, numa_node, allow_large) }
+        // SAFETY: the caller's contract covers the commit callback.
+        let found = suitable_arenas(self, tseq, true, numa_node, allow_large)
             .find_map(|arena| unsafe { arena.try_alloc_at(slice_count, commit, tseq) });
         if found.is_some() || numa_node.is_any() {
             return found;
         }
 
-        unsafe { suitable_arenas(self, tseq, false, numa_node, allow_large) }
+        // SAFETY: as above.
+        suitable_arenas(self, tseq, false, numa_node, allow_large)
             .find_map(|arena| unsafe { arena.try_alloc_at(slice_count, commit, tseq) })
     }
 
     /// # Safety
-    /// `self` must remain live and initialized with a stable subprocess association. The heap/subprocess,
-    /// arena registry, and visited arena metadata/backing must remain live; teardown and registry
-    /// relinking must not race.
-    /// Concurrent arena claims and registry growth remain permitted through their allocator protocols.
-    /// When `commit` is true, any stored commit callback and opaque argument must remain valid for
-    /// synchronous invocation and the callback must not unwind.
+    /// When `commit` is true, any stored commit callback and opaque argument must
+    /// remain valid for synchronous invocation and the callback must not unwind;
+    /// so must the callbacks reserving a new arena reaches.
     unsafe fn try_alloc_arena(
         self,
         slice_count: SliceCount,
@@ -743,9 +731,7 @@ impl HeapPtr {
         if (slice_count.get() as usize).saturating_mul(ARENA_SLICE_SIZE) > ARENA_MAX_SIZE {
             return None;
         }
-        // SAFETY: the allocator call contract keeps the borrowed heap, its subprocess registry, and
-        // visited arenas live; the returned allocation value is initialized only after a successful
-        // bitmap claim.
+        // SAFETY: the caller's contract covers the commit callback.
         if let Some((p, allocation)) =
             unsafe { self.try_find_free_arena(slice_count, commit, allow_large, tseq, numa_node) }
         {
@@ -758,8 +744,7 @@ impl HeapPtr {
             return None;
         }
 
-        // SAFETY: the caller keeps this heap live.
-        let subproc = unsafe { self.as_ref() }.subproc();
+        let subproc = self.subproc();
         let arena_count = subproc.arena_count(Ordering::Relaxed);
         {
             let _lock = subproc.arena_reserve_lock().lock();
@@ -780,18 +765,14 @@ impl HeapPtr {
             }
         }
 
-        // SAFETY: after reserve growth, the allocator contract still keeps the heap registry and arenas
-        // live for a second synchronous claim attempt.
+        // SAFETY: the caller's contract covers the commit callback.
         unsafe { self.try_find_free_arena(slice_count, commit, allow_large, tseq, numa_node) }
     }
 
     /// # Safety
-    /// `size` must be nonzero. `self` must be a live initialized
-    /// borrowed heap with a stable subprocess association. Allocator OS state and
-    /// every stored arena commit or primitive allocation callback and opaque argument
-    /// must remain valid for synchronous invocation and must not unwind. Heap,
-    /// subprocess, arena registry, and backing teardown must not race; concurrent
-    /// arena claims and growth may proceed through their atomic protocols.
+    /// `size` must be nonzero. Allocator OS state and every stored arena commit or
+    /// primitive allocation callback and opaque argument must remain valid for
+    /// synchronous invocation and must not unwind.
     #[inline(never)]
     pub(crate) unsafe fn alloc_aligned_from_arenas(
         self,
@@ -811,8 +792,7 @@ impl HeapPtr {
                 && req_align_raw <= ARENA_SLICE_ALIGN
                 && let Some(slice_count) = SliceCount::from_usize(slices_for_size(req_size.get()))
             {
-                // SAFETY: the function contract keeps the heap association, registry, and
-                // visited arena backing live while the allocation result is produced.
+                // SAFETY: the caller's contract covers the callbacks.
                 if let Some((p, allocation)) = unsafe {
                     self.try_alloc_arena(slice_count, commit, allow_large, 0, NumaNode::Any)
                 } {
@@ -873,23 +853,13 @@ impl HeapToken<'_> {
 
         let bin = bin_from_block_size(block_size);
         alloc_debug_assert!(bin.as_usize() < BIN_COUNT);
-        // SAFETY: the live heap prefix contains this bin's initialized atomic
-        // abandoned count; concurrent updates use the same atomic protocol.
-        if unsafe {
-            heap_ptr
-                .as_ref()
-                .abandoned_count_cell(bin)
-                .load(Ordering::Relaxed)
-        } == 0
-        {
+        if heap_ptr.abandoned_count_cell(bin).load(Ordering::Relaxed) == 0 {
             return None;
         }
 
         let any_numa = NumaNode::Any;
-        for arena in unsafe { suitable_arenas(heap_ptr, tseq, true, any_numa, true) } {
-            // SAFETY: the iterator keeps the registered arena and heap stable while
-            // loading this arena's published page table.
-            let Some(arena_pages) = (unsafe { heap_ptr.arena_pages(arena) }) else {
+        for arena in suitable_arenas(heap_ptr, tseq, true, any_numa, true) {
+            let Some(arena_pages) = heap_ptr.arena_pages(arena) else {
                 continue;
             };
             // SAFETY: the non-null published table contains the initialized
@@ -908,7 +878,6 @@ impl HeapToken<'_> {
                 alloc_debug_assert!(page.is_abandoned());
                 alloc_debug_assert!(heap_ptr.has_page(arena, page));
                 heap_ptr
-                    .as_ref()
                     .abandoned_count_cell(bin)
                     .fetch_sub(1, Ordering::Relaxed);
                 let stats = &mut *self.ptr().stats();
@@ -993,7 +962,7 @@ impl HeapToken<'_> {
                 // SAFETY: the owned arena allocation preserves its registered arena
                 // identity and exact range; the live heap table is ensured before
                 // the page start bit becomes visible.
-                if let Some(arena_pages) = unsafe { heap_ptr.ensure_arena_pages(arena) }
+                if let Some(arena_pages) = heap_ptr.ensure_arena_pages(arena)
                     && unsafe { pending.install_heap_page_bit(arena_pages, range.start_usize()) }
                 {
                     Some(pending)
@@ -1525,14 +1494,11 @@ impl<'h, S> AllFreePage<'h, S> {
                 stats.pages.decrease(1);
             }
         } else {
+            // Bin before pages, as the multi-threaded protocol orders them.
             let heap = page_ptr.heap();
-            // SAFETY: the owning heap's atomic statistics remain live; preserve
-            // bin-before-pages decrement order under the MT protocol.
-            unsafe {
-                let stats = heap.as_ref().stats();
-                stats.page_bins[stats_bin].decrease(1);
-                stats.pages.decrease(1);
-            }
+            let stats = heap.stats();
+            stats.page_bins[stats_bin].decrease(1);
+            stats.pages.decrease(1);
         }
 
         // SAFETY: the page's initialized full flag remains stable; short circuiting

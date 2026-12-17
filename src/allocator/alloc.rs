@@ -9,7 +9,7 @@ use crate::allocator::config::{
     DEBUG_UNINIT_BYTE, LARGE_MAX_OBJ_SIZE, MAX_ALIGN_SIZE, PADDING_CHECK, PADDING_ENABLED,
     PADDING_SIZE, SMALL_SIZE_MAX, STATS_ENABLED,
 };
-use crate::allocator::heap::HeapPtr;
+use crate::allocator::heap::HeapRef;
 use crate::allocator::init::{THEAP_EMPTY, current_thread_id, default_theap};
 use crate::allocator::layout::AllocatedBlock;
 use crate::allocator::layout::{LayoutRequest, Zeroed};
@@ -728,19 +728,22 @@ pub(crate) unsafe fn alloc_with_usable<R: AllocResult>(size: usize, zero: bool) 
     unsafe { default_theap().alloc_fast(size, zero) }
 }
 
-impl HeapPtr {
+impl HeapRef<'_> {
     /// Internal isolated-heap fast-path allocation returning both pointer and block
     /// usable size without a secondary page-map lookup.
     ///
     /// # Safety
-    /// `self` must be a live initialized heap owned by the calling thread.
+    /// No token or page proof of this heap's thread heap may be live on the
+    /// calling thread.
     #[inline]
     pub(crate) unsafe fn alloc_with_usable(
         self,
         size: usize,
         zero: bool,
     ) -> Option<AllocatedBlock> {
-        let theap = unsafe { self.theap() }?;
+        let theap = self.theap()?;
+        // SAFETY: the lookup returns the calling thread's live thread heap; the
+        // rest is the caller's contract.
         unsafe { theap.alloc_fast(size, zero) }
     }
 }

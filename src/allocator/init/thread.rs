@@ -337,7 +337,7 @@ pub(super) fn init_default() -> Option<ThreadHeapPtr> {
         // incompatible callback reentry or unwind. Failure publishes nothing
         // and leaves the fresh TLD exclusively owned here; success transfers
         // that TLD into the newly linked thread heap.
-        let Some(new_theap) = (unsafe { create_theap(heap_main(), tld) }) else {
+        let Some(new_theap) = (unsafe { create_theap(heap_main().ptr(), tld) }) else {
             // `create_theap` published nothing, so the fresh TLD still has
             // no heap-list consumers. Roll back its initialized lock, subproc
             // thread count, and metadata backing exactly once.

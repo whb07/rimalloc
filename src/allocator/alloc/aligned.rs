@@ -15,7 +15,7 @@ use crate::allocator::config::{
     SMALL_SIZE_MAX,
 };
 use crate::allocator::free;
-use crate::allocator::heap::HeapPtr;
+use crate::allocator::heap::HeapRef;
 use crate::allocator::init::default_theap;
 use crate::allocator::layout::{
     AllocatedBlock, LayoutRequest, ReallocOutcome, ShrinkPolicy, Zeroed,
@@ -549,13 +549,13 @@ pub(crate) unsafe fn alloc_aligned_raw(size: usize, alignment: usize, zero: bool
         .map_or(core::ptr::null_mut(), AllocatedBlock::as_c_void)
 }
 
-impl HeapPtr {
+impl HeapRef<'_> {
     /// Internal isolated-heap aligned allocation returning both pointer and block
     /// usable size without a secondary page-map lookup.
     ///
     /// # Safety
-    /// `self` must be a live initialized heap owned by the calling thread, and
-    /// `alignment` must be a non-zero power of two.
+    /// `alignment` must be a non-zero power of two, and no token or page proof
+    /// of this heap's thread heap may be live on the calling thread.
     #[inline]
     pub(crate) unsafe fn alloc_aligned_with_usable(
         self,
@@ -563,16 +563,18 @@ impl HeapPtr {
         alignment: usize,
         zero: bool,
     ) -> Option<AllocatedBlock> {
-        let theap = unsafe { self.theap() }?;
+        let theap = self.theap()?;
+        // SAFETY: the lookup returns the calling thread's live thread heap; the
+        // rest is the caller's contract.
         unsafe { theap.alloc_aligned_at(size, alignment, 0, zero) }
     }
 
     /// Internal isolated-heap aligned reallocation returning pre/post usable sizes.
     ///
     /// # Safety
-    /// `self` must be a live initialized heap owned by the calling thread, `p` must
-    /// be null or a live allocation belonging to `self`, and `alignment` must be a
-    /// non-zero power of two.
+    /// `p` must be null or a live allocation belonging to `self`, `alignment`
+    /// must be a non-zero power of two, and no token or page proof of this
+    /// heap's thread heap may be live on the calling thread.
     #[inline]
     pub(crate) unsafe fn realloc_aligned_with_usable(
         self,
@@ -582,7 +584,9 @@ impl HeapPtr {
         zeroed: Zeroed,
         shrink: ShrinkPolicy,
     ) -> Option<ReallocOutcome> {
-        let theap = unsafe { self.theap() }?;
+        let theap = self.theap()?;
+        // SAFETY: the lookup returns the calling thread's live thread heap; the
+        // rest is the caller's contract.
         unsafe { theap.realloc_aligned_at(p, newsize, alignment, 0, zeroed, shrink) }
     }
 }

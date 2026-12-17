@@ -11,6 +11,7 @@ use crate::allocator::block::{ThreadFreeOwner, ThreadFreeWord};
 use crate::allocator::config::{
     BIN_FULL, ENCODE_FREELIST, KIB, PADDING_ENABLED, PAGE_ALIGN, STATS_ENABLED,
 };
+use crate::allocator::heap::HeapRef;
 use crate::allocator::init::{default_theap, thread_init};
 use crate::allocator::layout::{AllocatedBlock, LayoutRequest, Zeroed};
 use crate::allocator::model_trace::model_event;
@@ -624,7 +625,10 @@ impl HeapToken<'_> {
         &mut self,
         page_uninit: PageHandle<Uninit>,
     ) -> Result<ActivePage<'h>, PageHandle<Uninit>> {
-        let page_heap = self.heap().filter(|&heap| !heap.is_main());
+        let page_heap = self
+            .heap()
+            .map(HeapRef::ptr)
+            .filter(|&heap| !heap.is_main());
         let page_ptr = page_uninit.ptr();
         // SAFETY: `page_uninit` is the sole capability for this live detached page. Publish the selected
         // heap field before its thread-heap owner, preserving the initialization order exactly.

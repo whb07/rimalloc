@@ -2,6 +2,7 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ops::ControlFlow;
 use core::ptr::{self, NonNull};
@@ -294,6 +295,49 @@ impl HeapMeta {
     }
 }
 
+/// A heap that stays live for `'a`: the main heap (`'static`), the heap behind
+/// a current-thread heap proof or a held page, or a public `Heap` while it is
+/// borrowed. It keeps the heap's own pointer, to store and compare, and reads
+/// the heap's metadata as `&HeapMeta`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeapRef<'a> {
+    heap: HeapPtr,
+    _live: PhantomData<&'a HeapMeta>,
+}
+
+impl HeapRef<'_> {
+    /// # Safety
+    /// `heap` must be initialized and stay live for the returned lifetime.
+    #[inline(always)]
+    pub(crate) const unsafe fn new_unchecked(heap: HeapPtr) -> Self {
+        Self {
+            heap,
+            _live: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn ptr(self) -> HeapPtr {
+        self.heap
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_main(self) -> bool {
+        self.heap.is_main()
+    }
+}
+
+impl core::ops::Deref for HeapRef<'_> {
+    type Target = HeapMeta;
+
+    #[inline(always)]
+    fn deref(&self) -> &HeapMeta {
+        // SAFETY: the heap is live for this handle's lifetime.
+        unsafe { self.heap.as_ref() }
+    }
+}
+
 #[cfg(any(test, rimalloc_os_process))]
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -360,7 +404,7 @@ impl OwnedHeap {
 mod subproc_heaps {
     use core::sync::atomic::Ordering;
 
-    use super::{HeapPtr, Subproc};
+    use super::{HeapPtr, HeapRef, Subproc};
 
     impl Subproc {
         /// # Safety
@@ -384,32 +428,34 @@ mod subproc_heaps {
             }
         }
 
-        /// Calls `visit` for each heap in the subprocess heap list, under its lock.
+        /// Calls `visit` for each heap in the subprocess heap list, under its
+        /// lock, which keeps each listed heap live for the call.
         ///
         /// # Safety
         /// `visit` must not lock the heap list or unwind.
-        pub(crate) unsafe fn visit_heaps(&self, visit: impl FnMut(HeapPtr)) {
-            unsafe {
-                let heaps = self.heaps_list().lock();
-                heaps.iter().map(HeapPtr::from_non_null).for_each(visit);
-            }
+        pub(crate) unsafe fn visit_heaps(&self, visit: impl FnMut(HeapRef<'_>)) {
+            let heaps = self.heaps_list().lock();
+            // SAFETY: a heap leaves the list, under this lock, before it is freed.
+            unsafe { heaps.iter() }
+                .map(|heap| unsafe { HeapRef::new_unchecked(HeapPtr::from_non_null(heap)) })
+                .for_each(visit);
         }
     }
 }
 
 mod os_abandoned {
-    use super::{HeapPtr, OsAbandonedLinks};
+    use super::{HeapMeta, OsAbandonedLinks};
     use crate::allocator::page::PagePtr;
     use crate::internal::intrusive;
 
-    impl HeapPtr {
+    impl HeapMeta {
         /// # Safety
-        /// `self` must wrap valid heap metadata, and `page` must be an abandoned non-arena
-        /// page whose list links are currently clear.
-        pub(crate) unsafe fn push_os_abandoned(self, page: PagePtr) {
+        /// `page` must be an abandoned non-arena page whose list links are
+        /// currently clear.
+        pub(crate) unsafe fn push_os_abandoned(&self, page: PagePtr) {
+            // SAFETY: the caller's contract.
             unsafe {
                 let _ = self
-                    .as_ref()
                     .os_abandoned_list()
                     .lock()
                     .push_front(page.as_non_null());
@@ -417,15 +463,11 @@ mod os_abandoned {
         }
 
         /// # Safety
-        /// `self` must wrap valid heap metadata, and `page` must be linked in that
-        /// heap's OS abandoned-page list or have already-clear list links.
-        pub(crate) unsafe fn remove_os_abandoned(self, page: PagePtr) {
-            unsafe {
-                self.as_ref()
-                    .os_abandoned_list()
-                    .lock()
-                    .unlink(page.as_non_null())
-            };
+        /// `page` must be linked in this heap's OS abandoned-page list or have
+        /// already-clear list links.
+        pub(crate) unsafe fn remove_os_abandoned(&self, page: PagePtr) {
+            // SAFETY: the caller's contract.
+            unsafe { self.os_abandoned_list().lock().unlink(page.as_non_null()) };
         }
 
         /// Iterates the list as it stood when the lock was briefly taken, without
@@ -433,30 +475,26 @@ mod os_abandoned {
         /// yielded, so the caller may unlink and release the yielded page.
         ///
         /// # Safety
-        /// `self` must wrap valid heap metadata, and the caller must exclude
-        /// concurrent list mutation for the lifetime of the returned iterator
-        /// (heap destruction holds the destroy epoch).
-        pub(super) unsafe fn iter_os_abandoned_snapshot(self) -> impl Iterator<Item = PagePtr> {
-            let head = unsafe { self.as_ref().os_abandoned_list() }.lock().head();
+        /// The caller must exclude concurrent list mutation for the lifetime of
+        /// the returned iterator (heap destruction holds the destroy epoch).
+        pub(super) unsafe fn iter_os_abandoned_snapshot(
+            &self,
+        ) -> impl Iterator<Item = PagePtr> + use<> {
+            let head = self.os_abandoned_list().lock().head();
+            // SAFETY: the caller's contract.
             unsafe { intrusive::iter::<OsAbandonedLinks>(head) }.map(PagePtr::from_non_null)
         }
 
-        /// # Safety
-        /// `self` must wrap valid heap metadata.
-        pub(super) unsafe fn os_abandoned_is_empty(self) -> bool {
-            unsafe { self.as_ref().os_abandoned_list() }
-                .lock()
-                .is_empty()
+        pub(super) fn os_abandoned_is_empty(&self) -> bool {
+            self.os_abandoned_list().lock().is_empty()
         }
 
-        /// # Safety
-        /// `self` must wrap valid heap metadata. `target` is treated strictly as an
-        /// opaque address identity and is never dereferenced.
-        pub(super) unsafe fn os_abandoned_contains(self, target: PagePtr) -> bool {
-            unsafe {
-                let pages = self.as_ref().os_abandoned_list().lock();
-                pages.iter().any(|node| node == target.as_non_null())
-            }
+        /// Whether `target` is in the list; `target` is only compared, never
+        /// dereferenced.
+        pub(super) fn os_abandoned_contains(&self, target: PagePtr) -> bool {
+            let pages = self.os_abandoned_list().lock();
+            // SAFETY: the held lock keeps the list's pages linked for the walk.
+            unsafe { pages.iter() }.any(|node| node == target.as_non_null())
         }
     }
 }
@@ -581,11 +619,12 @@ impl OwnedHeap {
     /// synchronous traversal.
     #[inline(never)]
     pub(crate) unsafe fn destroy_pages(&self) {
-        let heap_ptr = self.ptr();
-        for arena in unsafe { ArenaRingIter::for_heap(heap_ptr, 0) } {
-            // SAFETY: the destroy epoch keeps this registered arena and the heap's published table
-            // for it live; the page bitmap is traversed synchronously.
-            if let Some(arena_pages) = unsafe { heap_ptr.arena_pages(arena) } {
+        // SAFETY: the heap is freed only after this walk, by `free_meta`.
+        let heap_ptr = unsafe { HeapRef::new_unchecked(self.ptr()) };
+        for arena in ArenaRingIter::for_heap(heap_ptr, 0) {
+            // SAFETY: the destroy epoch keeps the heap's published table for this
+            // arena live; the page bitmap is traversed synchronously.
+            if let Some(arena_pages) = heap_ptr.arena_pages(arena) {
                 let pages = unsafe { ArenaPages::pages_bitmap(arena_pages) };
                 let _ = pages.for_each_set(|slice_index| {
                     // SAFETY: bitmap traversal keeps the registered arena and page metadata live, and
@@ -605,30 +644,23 @@ impl OwnedHeap {
 
         if DEBUG_MODE {
             for arena_idx in ArenaIndex::iter_up_to(MAX_ARENAS) {
-                if let Some(arena_pages) = NonNull::new(unsafe {
-                    heap_ptr
-                        .as_ref()
-                        .arena_pages_slot(arena_idx)
-                        .load(Ordering::Acquire)
-                }) {
+                if let Some(arena_pages) =
+                    NonNull::new(heap_ptr.arena_pages_slot(arena_idx).load(Ordering::Acquire))
+                {
                     alloc_debug_assert!(
                         unsafe { ArenaPages::pages_bitmap(arena_pages) }.is_all_clear()
                     );
                 }
             }
-            alloc_debug_assert!(unsafe { heap_ptr.os_abandoned_is_empty() });
+            alloc_debug_assert!(heap_ptr.os_abandoned_is_empty());
             for i in 0..BIN_COUNT {
                 let Some(bin) = Bin::new(i as u16) else {
                     alloc_debug_assert!(false);
                     continue;
                 };
-                alloc_debug_assert!(unsafe {
-                    heap_ptr
-                        .as_ref()
-                        .abandoned_count_cell(bin)
-                        .load(Ordering::Relaxed)
-                        == 0
-                });
+                alloc_debug_assert!(
+                    heap_ptr.abandoned_count_cell(bin).load(Ordering::Relaxed) == 0
+                );
             }
         }
     }
@@ -690,26 +722,19 @@ impl OwnedHeap {
     }
 }
 
-impl HeapPtr {
+impl HeapRef<'_> {
     /// Checks whether `target_page` belongs to `self` without ever dereferencing
-    /// `target_page`.
+    /// `target_page`: it is used solely as an address.
     ///
     /// This makes ownership queries immune to concurrent unmapping or reuse of
     /// foreign pages returned by a lockless page-map lookup.
-    ///
-    /// # Safety
-    /// `self` must be a live initialized heap whose active thread heap (if any) is
-    /// exclusively owned by the calling thread (as guaranteed by Rust's `!Send`/
-    /// `!Sync` `Heap`), and process teardown must not race this call. `target_page`
-    /// is used solely as an address identity and is never dereferenced.
-    unsafe fn contains_page_local(self, target_page: PagePtr) -> bool {
+    fn contains_page_local(self, target_page: PagePtr) -> bool {
         let target_addr = target_page.as_ptr() as usize;
 
         // 1. Check all arena-backed pages registered to this heap via its per-arena
         // bitmaps (atomic reads; never touches `target_page`).
-        for arena in unsafe { ArenaRingIter::for_heap(self, 0) } {
-            // SAFETY: `self` and every registered arena remain live for this lookup.
-            let Some(arena_pages) = (unsafe { self.arena_pages(arena) }) else {
+        for arena in ArenaRingIter::for_heap(self, 0) {
+            let Some(arena_pages) = self.arena_pages(arena) else {
                 continue;
             };
             let (slice_count, base) = (
@@ -731,10 +756,10 @@ impl HeapPtr {
 
         // 2. Check active (potentially OS-backed) pages on the calling thread's
         // local thread heap for `self` without initializing a new thread heap.
-        // SAFETY: reading thread-initialization state and peeking the current
-        // thread's own `theap` for `self` is exclusively thread-local.
+        // SAFETY: reading thread-initialization state and the current thread's
+        // own `theap` for `self` is exclusively thread-local.
         if unsafe { thread_is_initialized() }
-            && let Some(theap) = unsafe { self.theap_peek() }
+            && let Some(theap) = self.theap_peek()
             && unsafe { theap.is_initialized() && theap.page_count() > 0 }
         {
             for bin in 0..BIN_COUNT {
@@ -749,30 +774,22 @@ impl HeapPtr {
         }
 
         // 3. Check abandoned OS-backed pages under `self`'s OS-abandoned lock.
-        // SAFETY: `self` is live and `os_abandoned_contains` holds the list lock
-        // while comparing pointer identities without dereferencing `target_page`.
-        unsafe { self.os_abandoned_contains(target_page) }
+        self.os_abandoned_contains(target_page)
     }
 
-    /// Checks whether `p` maps to a registered page slice currently owned by `self`.
-    ///
-    /// # Safety
-    /// `self` must remain live for this call, and any active thread heap for
-    /// `self` must be exclusively owned by the calling thread. `p` may be null or
-    /// arbitrary.
-    pub(crate) unsafe fn contains_ptr(self, p: *const c_void) -> bool {
+    /// Checks whether `p`, which may be null or arbitrary, maps to a registered
+    /// page slice currently owned by `self`.
+    pub(crate) fn contains_ptr(self, p: *const c_void) -> bool {
+        // SAFETY: the lookup takes any address.
         let Some(target_page) = (unsafe { page_map::lookup_registered(p) }) else {
             return false;
         };
-        // SAFETY: `self` is live and `contains_page_local` never dereferences `target_page`.
-        unsafe { self.contains_page_local(target_page) }
+        self.contains_page_local(target_page)
     }
 
     /// # Safety
-    ///
-    /// `self` must be a nonnull live initialized non-main heap whose reserved TLS
-    /// key `key` is currently unset for this thread. Its subprocess association,
-    /// locks, and list metadata must remain live and stable through the call.
+    /// `self` must be a non-main heap whose reserved TLS key `key` is currently
+    /// unset for this thread.
     #[inline(never)]
     unsafe fn init_theap_slot(self, key: ThreadLocalKey) -> Option<ThreadHeapPtr> {
         // Reserve this current-thread slot before allocating the thread heap
@@ -788,7 +805,7 @@ impl HeapPtr {
         if !unsafe { default_theap.is_initialized() } {
             return None;
         }
-        let Some(theap) = (unsafe { create_theap(self, default_theap.tld_local()) }) else {
+        let Some(theap) = (unsafe { create_theap(self.ptr(), default_theap.tld_local()) }) else {
             error_message(
                 DiagnosticError::Corruption,
                 format_args!("unable to allocate memory for a thread local heap\n"),
@@ -801,35 +818,30 @@ impl HeapPtr {
         Some(theap)
     }
 
-    /// # Safety
-    ///
-    /// `self` must point to a live heap. Non-main heaps must have a valid
-    /// thread-local slot and must not be concurrently destroyed.
+    /// The calling thread's thread heap for this heap, if it has one.
     #[inline(never)]
-    pub(crate) unsafe fn peek_theap(self) -> Option<ThreadHeapPtr> {
-        unsafe {
-            if self.is_main() {
-                Some(main_theap_safe())
-            } else {
-                self.as_ref().theap_key().and_then(ThreadLocalKey::load)
-            }
+    pub(crate) fn peek_theap(self) -> Option<ThreadHeapPtr> {
+        if self.is_main() {
+            Some(main_theap_safe())
+        } else {
+            self.theap_key().and_then(ThreadLocalKey::load)
         }
     }
 
-    /// # Safety
-    ///
-    /// `self` must point to a live heap. Non-main heaps must have a valid
-    /// thread-local slot and must not be concurrently destroyed.
+    /// The calling thread's thread heap for this heap, created on first use.
     #[inline(never)]
-    pub(crate) unsafe fn get_or_init_theap(self) -> Option<ThreadHeapPtr> {
+    pub(crate) fn get_or_init_theap(self) -> Option<ThreadHeapPtr> {
         let theap = if self.is_main() {
             main_theap_safe()
         } else {
-            let Some(key) = (unsafe { self.as_ref().theap_key() }) else {
+            let Some(key) = self.theap_key() else {
                 alloc_debug_assert!(false);
                 error_message(
                     DiagnosticError::Corruption,
-                    format_args!("no thread-local reserved for heap ({:p})\n", self.as_ptr()),
+                    format_args!(
+                        "no thread-local reserved for heap ({:p})\n",
+                        self.ptr().as_ptr()
+                    ),
                 );
                 return None;
             };
@@ -878,7 +890,7 @@ pub(crate) unsafe fn create() -> *mut HeapMeta {
     // projection. Initialize identity, counter, policy, stats, and lock fields
     // in their original order before publication.
     let subproc = unsafe {
-        let subproc = heap_main_ptr.as_ref().subproc();
+        let subproc = heap_main_ptr.subproc();
         heap_ptr.set_theap_key(Some(theap_slot));
         heap_ptr.set_subproc(subproc);
         (*heap).heap_seq = subproc

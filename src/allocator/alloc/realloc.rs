@@ -8,7 +8,7 @@ use crate::allocator::config::PADDING_CHECK;
 use crate::allocator::config::PADDING_ENABLED;
 use crate::allocator::free::free;
 use crate::allocator::free::{PointerLookup, validate_pointer};
-use crate::allocator::heap::HeapPtr;
+use crate::allocator::heap::HeapRef;
 use crate::allocator::init::default_theap;
 use crate::allocator::layout::{
     AllocatedBlock, LayoutRequest, OldAllocation, ReallocOutcome, ShrinkPolicy, Zeroed,
@@ -177,7 +177,7 @@ impl HeapToken<'_> {
                 && newsize > 0
                 // SAFETY: numeric checks above short-circuit before the old-page
                 // metadata read; the caller keeps it stable.
-                && Some(unsafe { old.page().heap() }) == self.heap()
+                && Some(unsafe { old.page().heap() }) == self.heap().map(HeapRef::ptr)
             {
                 let block = AllocatedBlock::new(old.ptr().as_non_null(), size);
                 return Some(ReallocOutcome::InPlace { block });
@@ -317,12 +317,13 @@ pub(crate) unsafe fn realloc_with_usable(
     unsafe { default_theap().realloc_layout(p, layout, shrink) }
 }
 
-impl HeapPtr {
+impl HeapRef<'_> {
     /// Internal isolated-heap reallocation returning pre/post usable block sizes.
     ///
     /// # Safety
-    /// `self` must be a live heap owned by the calling thread, and `p` must be null
-    /// or a live allocation belonging to `self`.
+    /// `p` must be null or a live allocation belonging to `self`, and no token
+    /// or page proof of this heap's thread heap may be live on the calling
+    /// thread.
     #[inline]
     pub(crate) unsafe fn realloc_with_usable(
         self,
@@ -332,7 +333,9 @@ impl HeapPtr {
         shrink: ShrinkPolicy,
     ) -> Option<ReallocOutcome> {
         let layout = malloc_layout_or_report(newsize, zeroed)?;
-        let theap = unsafe { self.theap() }?;
+        let theap = self.theap()?;
+        // SAFETY: the lookup returns the calling thread's live thread heap; the
+        // rest is the caller's contract.
         unsafe { theap.realloc_layout(p, layout, shrink) }
     }
 }

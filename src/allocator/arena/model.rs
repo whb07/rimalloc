@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 
 use super::{ARENA_SLICE_SIZE, size_of_slices};
 use crate::allocator::config::{ARENA_BIN_COUNT, MAX_ARENAS};
-use crate::allocator::heap::{HeapPtr, Subproc};
+use crate::allocator::heap::{HeapMeta, Subproc};
 use crate::allocator::memid::{InitiallyCommitted, InitiallyZero, MemId, Pinned, ReservedBytes};
 use crate::allocator::page::{Page, PagePtr};
 use crate::allocator::ptr::{OsMemPtr, SliceStart};
@@ -441,23 +441,12 @@ impl ArenaRef {
     }
 }
 
-impl HeapPtr {
-    /// # Safety
-    /// `self` and `arena` must remain live and belong to the same subproc. The arena
-    /// must have a stable registered index in bounds for the heap's initialized
-    /// atomic arena-page table. A non-null loaded result remains only a raw snapshot.
-    pub(crate) unsafe fn arena_pages(
-        self,
-        arena: ArenaRef,
-    ) -> Option<core::ptr::NonNull<ArenaPages>> {
-        let arena_idx = arena.index();
-        // SAFETY: the borrowed heap remains live and owns the initialized atomic
-        // cell at the checked arena index; acquire pairs with table publication.
-        NonNull::new(unsafe {
-            self.as_ref()
-                .arena_pages_slot(arena_idx)
-                .load(Ordering::Acquire)
-        })
+impl HeapMeta {
+    /// This heap's page table for `arena`, if it has one yet. The result is a
+    /// raw snapshot of a table that lives as long as the heap.
+    pub(crate) fn arena_pages(&self, arena: ArenaRef) -> Option<core::ptr::NonNull<ArenaPages>> {
+        // Acquire pairs with the release store that publishes the table.
+        NonNull::new(self.arena_pages_slot(arena.index()).load(Ordering::Acquire))
     }
 
     /// # Safety
@@ -465,8 +454,8 @@ impl HeapPtr {
     /// registered index and the page's initialized MemId must remain stable. Any
     /// published arena-page table and bitmap must remain live and atomically
     /// accessible for the lookup; concurrent destruction is excluded.
-    pub(super) unsafe fn has_page(self, arena: ArenaRef, page: PagePtr) -> bool {
-        let Some(arena_pages) = (unsafe { self.arena_pages(arena) }) else {
+    pub(super) unsafe fn has_page(&self, arena: ArenaRef, page: PagePtr) -> bool {
+        let Some(arena_pages) = self.arena_pages(arena) else {
             return false;
         };
         // SAFETY: the caller keeps this live page's initialized MemId stable for
@@ -508,7 +497,7 @@ impl PageArenaMembership {
         let arena = arena_mem.arena();
         // SAFETY: the caller stabilizes the page's live initialized heap field;
         // the decoded arena belongs to that heap's subproc and stays registered.
-        let arena_pages = unsafe { page.heap().arena_pages(arena) }?;
+        let arena_pages = unsafe { page.heap().as_ref().arena_pages(arena) }?;
         let range = arena_mem.range();
         // SAFETY: the non-null table and its published bitmap remain live; the
         // decoded typed range supplies its checked in-table start bit.
@@ -584,7 +573,7 @@ mod tests {
         assert_eq!(offset_of!(Arena, purge_expire), 64);
     }
     use crate::allocator::arena::Arena;
-    use crate::allocator::heap::HeapMeta;
+    use crate::allocator::heap::{HeapMeta, HeapPtr};
     use core::{mem::MaybeUninit, ptr, sync::atomic::Ordering};
 
     #[test]

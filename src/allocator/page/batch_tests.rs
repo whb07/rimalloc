@@ -283,8 +283,9 @@ impl SamePageBlocks {
     fn full_page() -> Self {
         unsafe {
             let heap = crate::allocator::heap::create();
-            let heap_ptr =
-                crate::allocator::heap::HeapPtr::new(heap).expect("heap::create succeeded");
+            let heap_ptr = crate::allocator::heap::HeapRef::new_unchecked(
+                crate::allocator::heap::HeapPtr::new(heap).expect("heap::create succeeded"),
+            );
             #[cfg(feature = "guarded")]
             {
                 // Disable guarded sampling on this fixture's private thread heap so

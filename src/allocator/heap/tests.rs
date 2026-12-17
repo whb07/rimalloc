@@ -35,7 +35,7 @@ fn heap_witnesses_preserve_heap_pointer() {
 
 #[test]
 fn main_heap_checked_constructor_accepts_only_main_heap() {
-    let main_ptr = heap_main();
+    let main_ptr = heap_main().ptr();
     let main = unsafe { MainHeap::new(main_ptr) }.expect("main heap should be accepted");
     assert_eq!(main.ptr(), main_ptr);
 
@@ -51,7 +51,7 @@ fn main_heap_checked_constructor_accepts_only_main_heap() {
 
 #[test]
 fn owned_heap_checked_constructor_rejects_main_heap() {
-    let main_ptr = heap_main();
+    let main_ptr = heap_main().ptr();
     assert!(
         unsafe { OwnedHeap::new(main_ptr) }.is_none(),
         "main heap must not produce an OwnedHeap witness"
@@ -67,7 +67,7 @@ fn owned_heap_checked_constructor_rejects_main_heap() {
 
 #[test]
 fn main_heap_cannot_create_owned_delete_witness() {
-    let main_ptr = heap_main();
+    let main_ptr = heap_main().ptr();
 
     assert!(unsafe { MainHeap::new(main_ptr) }.is_some());
     assert!(
@@ -123,7 +123,7 @@ mod regression_tests {
 
     use crate::allocator::alloc::{malloc, realloc_with_usable};
     use crate::allocator::free::{free, usable_size};
-    use crate::allocator::heap::{HeapMeta, HeapPtr, create, destroy};
+    use crate::allocator::heap::{HeapMeta, HeapPtr, HeapRef, create, destroy};
     use crate::allocator::init::{process_init, thread_done, thread_init};
 
     #[test]
@@ -196,7 +196,7 @@ mod regression_tests {
                 unsafe {
                     let heap = create();
                     let heap_ptr = HeapPtr::new(heap).expect("heap::create succeeded");
-                    let p = heap_ptr
+                    let p = HeapRef::new_unchecked(heap_ptr)
                         .alloc_with_usable(100, false)
                         .expect("heap alloc should succeed")
                         .as_ptr();
@@ -224,6 +224,7 @@ mod regression_tests {
                     thread::spawn(move || {
                         let heap = HeapPtr::new(heap_addr as *mut HeapMeta).unwrap();
                         unsafe {
+                            let heap = HeapRef::new_unchecked(heap);
                             let p = heap
                                 .alloc_with_usable(64, false)
                                 .expect("heap alloc should succeed")
@@ -252,7 +253,8 @@ mod regression_tests {
         let heap_addr = heap as usize;
         for round in 0..32usize {
             thread::spawn(move || unsafe {
-                let heap = HeapPtr::new(heap_addr as *mut HeapMeta).unwrap();
+                let heap =
+                    HeapRef::new_unchecked(HeapPtr::new(heap_addr as *mut HeapMeta).unwrap());
                 let mut live = Vec::with_capacity(16);
                 for i in 0..16usize {
                     let size = 16 + ((round * 37 + i * 131) % 2048);

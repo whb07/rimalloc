@@ -32,7 +32,7 @@ use core::ops::Deref;
 use super::model::{Page, PagePtr, PageStart};
 use super::queues::PageQueuePtr;
 use crate::allocator::block::{AvailableFreeList, Block, BlockPtr, LocalFreeList, PageKeys};
-use crate::allocator::heap::HeapPtr;
+use crate::allocator::heap::{HeapPtr, HeapRef};
 use crate::allocator::memid::MemId;
 use crate::allocator::scalar::{BlockSize, PageCapacity, ReservedBlockCount, UsedBlockCount};
 use crate::allocator::thread_heap::{ThreadHeap, ThreadHeapPtr};
@@ -88,6 +88,14 @@ impl<'a> HeldPage<'a> {
     #[inline(always)]
     pub(crate) const fn ptr(self) -> PagePtr {
         self.page.ptr()
+    }
+
+    /// The page's heap, live while the page is held: a heap is destroyed only
+    /// when none of its pages is in use.
+    #[inline(always)]
+    pub(crate) fn heap(self) -> HeapRef<'a> {
+        // SAFETY: above.
+        unsafe { HeapRef::new_unchecked(self.page.heap()) }
     }
 }
 

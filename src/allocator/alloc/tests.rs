@@ -207,7 +207,9 @@ fn destroying_a_heap_with_guarded_blocks_leaves_its_pages_writable() {
         (*crate::allocator::init::default_theap().guarded_ptr()).set_sample_rate(0);
 
         let heap = crate::allocator::heap::create();
-        let heap_ptr = HeapPtr::new(heap).expect("heap::create succeeded");
+        let heap_ptr = crate::allocator::heap::HeapRef::new_unchecked(
+            crate::allocator::heap::HeapPtr::new(heap).expect("heap::create succeeded"),
+        );
         // The first allocation creates the heap's thread heap.
         assert!(heap_ptr.alloc_with_usable(3000, false).is_some());
         let theap = heap_ptr.theap_peek().expect("heap has theap");

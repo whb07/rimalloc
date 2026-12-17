@@ -70,6 +70,17 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   heap is in use. The main heap names its subprocess from compile time.
   `HeapPtr` remains the stored and compared handle, with `HeapPtr::as_ref` as
   the one promise of liveness.
+- `HeapRef<'a>` is a heap known to stay live for `'a`: the main heap
+  (`heap_main()`, `'static`), the heap of a `ThreadHeapLocal<'t>`, the heap of
+  a held page (`HeldPage::heap`), each heap visited under the subprocess heap
+  list's lock, and a public `Heap` while it is borrowed. It keeps the heap's
+  own pointer (`ptr()`, for storing and comparing) and dereferences to
+  `&HeapMeta`. Thread-heap lookup (`theap`, `theap_peek`), ownership checks
+  (`contains_ptr`), the per-arena page tables and arena iteration take it and
+  are safe. Allocation, reallocation and collection through a `HeapRef` stay
+  `unsafe` for one remaining reason: no token or page proof of that heap's
+  thread heap may be live on the calling thread. The C entry points make a
+  `HeapRef` from the caller's pointer in one place.
 - A heap proof does not prove that a page proof is still valid: being `Copy`,
   `ThreadHeapLocal` cannot stop one from being held across a call that
   allocates from, retires, frees or abandons that page. `HeapToken<'t>` can.

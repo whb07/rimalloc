@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Check the Lean model in formal/: every theorem builds, and nothing is assumed.
 #
-#   scripts/check-formal.sh            lake build + no sorry/admit/axiom
+#   scripts/check-formal.sh            lake build + no sorry/admit/axiom + spec tables current
 #   scripts/check-formal.sh --explore  also the bounded explorer (its four parts in parallel)
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -25,13 +25,26 @@ fi
 
 cd formal
 run lake build
-run lake build explore replay
+run lake build explore replay tables
 
 # A proof that relies on `sorry`, `admit` or a new `axiom` proves nothing.
 if grep -rnwE 'sorry|admit|axiom' --include='*.lean' Rimalloc Rimalloc.lean; then
   printf 'error: formal/ uses sorry, admit or axiom (listed above)\n' >&2
   exit 1
 fi
+
+# src/allocator/spec_tables.txt holds what the proved arithmetic computes, for
+# src/allocator/spec_tables_tests.rs to compare with the Rust functions.
+tables="$(mktemp)"
+run lake exe tables "$tables"
+if ! cmp -s "$tables" ../src/allocator/spec_tables.txt; then
+  { diff ../src/allocator/spec_tables.txt "$tables" || true; } | head -20 >&2
+  rm -f "$tables"
+  printf 'error: src/allocator/spec_tables.txt is stale; run: (cd formal && lake exe tables ../src/allocator/spec_tables.txt)
+' >&2
+  exit 1
+fi
+rm -f "$tables"
 
 if ((explore)); then
   core_log="$(mktemp)"

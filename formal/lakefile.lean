@@ -12,3 +12,6 @@ lean_exe explore where
 
 lean_exe replay where
   root := `Rimalloc.ReplayMain
+
+lean_exe tables where
+  root := `Rimalloc.TablesMain

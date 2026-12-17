@@ -268,6 +268,20 @@ struct PageMapSliceSpan {
     slices: SliceCount,
 }
 
+/// The slices the map registers for a page `byte_len` bytes long that starts
+/// `first_slice_offset` bytes into its first slice: all of it, except that a
+/// page bigger than a large page registers `LARGE_PAGE_SIZE - ARENA_SLICE_SIZE`
+/// bytes (`registeredEnd` in `formal/Rimalloc/Spec/Arith.lean`, whose
+/// `huge_prefix_covers` shows every pointer an allocation returns is covered).
+pub(super) fn registered_slices(first_slice_offset: usize, byte_len: usize) -> Option<usize> {
+    let page_size = if byte_len > LARGE_PAGE_SIZE {
+        LARGE_PAGE_SIZE - ARENA_SLICE_SIZE
+    } else {
+        byte_len
+    };
+    Some(slices_for_size(first_slice_offset.checked_add(page_size)?))
+}
+
 /// # Safety
 /// `page` must identify live initialized page metadata whose allocation area, slice start, size, and
 /// backing remain readable and stable through coordinate derivation. Its area and slice start must
@@ -278,13 +292,8 @@ unsafe fn slice_range(page: PagePtr) -> Option<PageMapSliceSpan> {
     // registered block-area range.
     let area = unsafe { page.area()? };
     let page_start = area.start();
-    let mut page_size = area.byte_len();
-    if page_size > LARGE_PAGE_SIZE {
-        page_size = LARGE_PAGE_SIZE - ARENA_SLICE_SIZE;
-    }
     let first_slice_offset = page_start.as_ptr().addr() % ARENA_SLICE_SIZE;
-    let covered = first_slice_offset.checked_add(page_size)?;
-    let slices = SliceCount::from_usize(slices_for_size(covered))?;
+    let slices = SliceCount::from_usize(registered_slices(first_slice_offset, area.byte_len())?)?;
     let location = PageMapLocation::from_ptr(page_start.as_ptr())?;
     Some(PageMapSliceSpan {
         index: location.index(),

@@ -11,8 +11,8 @@ orderings.
 ## Checking it
 
 ```sh
-scripts/check-formal.sh            # lake build; fails on any error or on sorry/admit/axiom
-scripts/check-formal.sh --explore  # also the bounded explorer, core and heap parts in parallel (~11 min)
+scripts/check-formal.sh            # lake build; fails on any error, on sorry/admit/axiom, or on stale spec tables
+scripts/check-formal.sh --explore  # also the bounded explorer, its four parts in parallel (~11 min)
 scripts/check-model-trace.sh       # replay recorded runs of rimalloc through the model (~2 min)
 ```
 
@@ -81,6 +81,7 @@ allows at any time, the program's hand-off of a block between threads).
 | L3 arena | `Model/Arena.lean`, `Proofs/Arena.lean`, `Proofs/Slices.lean` | `owns_disjoint`, `owner_stable`: slice claims are exclusive even though they clear and roll back one bit at a time; `committed_only_owner`: committing within a claimed range only ever touches slices owned by that agent (derived from `Inv`, not a ghost guard); `arena_refines`, `init_claims`, `release_frees`: the bit-by-bit claim implements the atomic slice claims the page model uses |
 | L3b commit and purge | `Model/Commit.lean`, `Proofs/Commit.lean` | For every arena configuration (overcommit, pinned, zeroed, committed at reserve, purges that decommit or reset) and any number of slices and agents: `committed_sound`: a slice marked committed is committed by the OS; `free_marked`: a free slice is committed by the OS exactly when marked, so no commit leaks and no decommit is lost; `use_accessible`: a page only writes memory the OS has committed, including pages that commit on demand; `toPage_zero`: a range setup reports zero (`initially_zero`) is all zero bytes, if the OS reports zeroed commits truthfully; `changes_only_own`: only a slice's holder changes whether it is committed, so a purge decommits only slices it claimed; `stat_balanced`: `stats.committed` equals the committed slices (with overcommit, those in use); `commit_refines_slices`: its slice ownership changes by the atomic claims `Proofs/Slices.lean` shows the arena implements |
 | L3c bitmap words and chunkmap | `Model/Bitmap.lean`, `Proofs/Bitmap.lean` | For any chunk size and number of agents, with chunk words' full modification orders, relaxed re-reads, and views: `claim_takes_free`: a claim (including a two-word claim that rolls back) takes only set bits, never one someone holds; `published`: every set bit is published by the chunkmap word or owed a chunkmap write by an agent mid-operation; `quiescent_marked`: at rest, a chunk with a set bit has its chunkmap bit set, so the empty check (`try_mark_chunk_empty`) never hides a set bit from the searches. Chunk word operations synchronize nothing in the model; the chunkmap word's must be `AcqRel`. |
+| Arithmetic (64-bit) | `Spec/Arith.lean` | Size classes: `bin_fits` / `bytes_fit` (a request fits its bin's block size), `bin_tight` (above eight words, the bin before does not), `bin_in_table` (a normal request never reaches the huge or full bin). Over-alignment: `adjust_lt`, `adjust_aligned`, `adjust_fits` (the moved pointer is aligned and still in the over-allocated block). `blockOffset_eq`, `blockStart_of_interior`: `block_start_for` finds the start of the block holding any byte, mask or `%` (`isPow2_iff`: Rust's `is_power_of_two` test means a power of two). `decode_encode`: decoding inverts free-list encoding for every key. `huge_prefix_covers` with `blockStart_le`: every pointer an allocation returns lies in the page map's registered prefix of a huge page. `lake exe tables` writes the functions' values to `src/allocator/spec_tables.txt`, and `src/allocator/spec_tables_tests.rs` checks rimalloc's functions match them (bins for every word count). |
 | Heaps (`rimalloc` v2) | `Model/Heap.lean`, `Proofs/Heap.lean`, `Proofs/HeapThreadId.lean` | `hreachable_inv`, `hreachable_raceFree`: `heap::destroy` keeps every invariant and never races for both arena and OS-backed pages (including `freeLocal` decided by `xthread_id` alone), under the destroy precondition stated as guards; `destroy_progress`: the walk can always take a step or finish (with zero live arena or OS pages left); `destroy_claim_unowned`: its claim of an abandoned page never fails; `hlinearizes`: `delDestroy` frees each page's live blocks in one step |
 
 The invariants also give:
@@ -106,13 +107,16 @@ The invariants also give:
 - An allocation is served from a page whose blocks fit the request: the size
   is at most the block size, and the alignment divides the page's start and
   the block size, or the pointer is moved into the block to an aligned
-  address (`mi_heap_malloc_zero_aligned_at`). Choosing that page (size
-  classes, page queues) and the over-allocation that makes room for the
-  move are not modelled.
+  address (`mi_heap_malloc_zero_aligned_at`). The protocol model takes that
+  as given; `Spec/Arith.lean` proves the size classes and the over-allocation
+  provide it, but the page queues that pick the page are not modelled.
 - An allocation's pointer must lie in the slices the page map registers
   (`alloc`'s guard). For huge pages the map registers only a prefix
-  (`PageMapSliceSpan` / `PagePtr::register_in_page_map`), so this is an obligation on the huge-alignment
-  path, not a theorem.
+  (`page_map::registered_slices`); `Spec/Arith.lean`'s `huge_prefix_covers`
+  proves the pointer lies in it, given the two bounds it rests on: the first
+  block starts at most 64 KiB in (`blockStart_le`, for OS page sizes dividing
+  64 KiB and a page header under 64 KiB) and alignments above 64 KiB take an
+  OS-aligned page whose block needs no move.
 - `requiredOrders` relaxes six bitmap ordering halves (`mapSet`, `findClear`,
   `rearm`, `unmapClear`, `pageFree`, `pageAlloc`) relative to `AcqRel`. The
   page model treats each bit on its own; `Model/Bitmap.lean` adds the shared

@@ -331,6 +331,21 @@ can always take a step and finish with zero live pages remaining.
   (`pmap`, registered on `init` for `min(n, regSlices)` slices and cleared on
   release and destroy) and `PagePtr::block_start_for` (C:
   `_mi_page_ptr_unalign`) resolve every pointer the program holds to its block.
+- `Spec/Arith.lean` (64-bit arithmetic; values checked by
+  `src/allocator/spec_tables_tests.rs`):
+
+  | Lean | rimalloc |
+  |---|---|
+  | `wordSizes`, `binOfWords`, `size` | `PAGE_QUEUE_WORD_SIZES`, `bin_index_for_wsize`, `bin_block_size` (`src/allocator/page/bins.rs`) |
+  | `alignAdjust` | `align_adjust` (`src/allocator/alloc/aligned.rs`) |
+  | `blockOffset` | `block_offset`, used by `PagePtr::block_start_for` (`src/allocator/free.rs`) |
+  | `encode`, `decode` | `EncodedWord::encode_block`, `decode_raw` (`src/allocator/block.rs`) |
+  | `registeredLen`, `registeredEnd` | `registered_slices`, used by `slice_range` (`src/allocator/page_map.rs`) |
+  | `pageBlockStartOffset`, `alignUp` | `page_block_start_offset_with` (`src/allocator/arena.rs`), `align_up` |
+
+  `direct_cache_start` has no Lean counterpart: its domain is finite and
+  `const_bin_sizes_and_direct_cache_ranges_partition_small_bins`
+  (`src/allocator/page/tests.rs`) checks all of it.
 - `Proofs/Reuse.lean`: whoever has seen a page's memory has seen every access
   to the pages that held its slices before. Together with the slice
   invariant, this covers reuse of freed slices by pages of any size.

@@ -1079,24 +1079,39 @@ const fn page_info_size() -> usize {
 }
 
 fn page_block_start_offset(block_size: BlockSize, os_align: bool) -> usize {
-    let block_size = block_size.get();
+    page_block_start_offset_with(
+        block_size.get(),
+        os_align,
+        os::page_size(),
+        page_info_size(),
+    )
+}
+
+/// `page_block_start_offset` for a given OS page size and page header size
+/// (`pageBlockStartOffset` in `formal/Rimalloc/Spec/Arith.lean`, whose
+/// `blockStart_le` bounds it by `PAGE_ALIGN`).
+pub(super) fn page_block_start_offset_with(
+    block_size: usize,
+    os_align: bool,
+    os_page_size: usize,
+    info_size: usize,
+) -> usize {
     if os_align {
         return PAGE_ALIGN;
     }
-    let os_page_size = os::page_size();
     if block_size.is_multiple_of(os_page_size)
         && (os_page_size <= PAGE_ALIGN / 4
             || (cfg!(feature = "guarded")
                 && os_page_size <= PAGE_ALIGN
                 && block_size > os_page_size))
     {
-        align_up(page_info_size(), os_page_size)
+        align_up(info_size, os_page_size)
     } else if block_size.is_power_of_two() && block_size <= PAGE_MAX_START_BLOCK_ALIGN2 {
-        align_up(page_info_size(), block_size)
+        align_up(info_size, block_size)
     } else if block_size.is_multiple_of(PAGE_OSPAGE_BLOCK_ALIGN2) {
-        align_up(page_info_size(), PAGE_OSPAGE_BLOCK_ALIGN2)
+        align_up(info_size, PAGE_OSPAGE_BLOCK_ALIGN2)
     } else {
-        page_info_size()
+        info_size
     }
 }
 

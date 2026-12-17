@@ -19,3 +19,5 @@ import Rimalloc.Model.Commit
 import Rimalloc.Proofs.Commit
 import Rimalloc.Model.Bitmap
 import Rimalloc.Proofs.Bitmap
+import Rimalloc.Spec.Arith
+import Rimalloc.Spec.Tables

@@ -44,6 +44,18 @@ use crate::pal;
 
 use padding::DecodedPadding;
 
+/// How far a byte `diff` bytes past a page's first block lies from the start
+/// of its block (`blockOffset` in `formal/Rimalloc/Spec/Arith.lean`, which
+/// proves it is `diff % block_size`).
+#[inline(always)]
+pub(super) const fn block_offset(diff: usize, block_size: usize) -> usize {
+    if block_size.is_power_of_two() {
+        diff & (block_size - 1)
+    } else {
+        diff % block_size
+    }
+}
+
 impl PagePtr {
     /// # Safety
     /// - Pointer validity: `self` must be non-null and point to live initialized
@@ -84,11 +96,7 @@ impl PagePtr {
         let user_addr = user.as_ptr().addr();
         let diff = user_addr.wrapping_sub(start.as_ptr().addr());
         let block_size = unsafe { self.block_size().get() };
-        let adjust = if block_size.is_power_of_two() {
-            diff & (block_size - 1)
-        } else {
-            diff % block_size
-        };
+        let adjust = block_offset(diff, block_size);
         // SAFETY: the block start is a page block, so its address is nonzero.
         unsafe { start.block_at(user_addr.wrapping_sub(adjust)) }
     }

@@ -34,6 +34,20 @@ use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapProbe, ThreadHeap
 use crate::allocator::tracking;
 use crate::internal::{DEBUG_MODE, GUARDED_MODE, alloc_debug_assert};
 
+/// How far a block at `addr` moves so that `addr + adjust + offset` is a
+/// multiple of the power-of-two `alignment` (`alignAdjust` in
+/// `formal/Rimalloc/Spec/Arith.lean`, which proves the result aligned, below
+/// `alignment`, and within the over-allocated block).
+#[inline]
+pub(in crate::allocator) const fn align_adjust(
+    addr: usize,
+    offset: usize,
+    alignment: usize,
+) -> usize {
+    let poffset = addr.wrapping_add(offset) & (alignment - 1);
+    if poffset == 0 { 0 } else { alignment - poffset }
+}
+
 /// Whether plain `malloc` of `size` bytes is aligned to `alignment`.
 ///
 /// Size classes of at least `MAX_ALIGN_SIZE` bytes are aligned to it, but
@@ -228,13 +242,7 @@ impl ThreadHeapProbe<'_> {
         };
         let p = block.as_c_void();
 
-        let align_mask = alignment_raw - 1;
-        let poffset = p.addr().wrapping_add(offset) & align_mask;
-        let adjust = if poffset == 0 {
-            0
-        } else {
-            alignment_raw - poffset
-        };
+        let adjust = align_adjust(p.addr(), offset, alignment_raw);
         alloc_debug_assert!(adjust < alignment_raw);
         if adjust == 0 {
             alloc_debug_assert!(

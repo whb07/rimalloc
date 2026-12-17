@@ -26,3 +26,5 @@ pub(crate) mod tracking;
 mod layout_tests;
 #[cfg(test)]
 mod linearity_tests;
+#[cfg(all(test, target_pointer_width = "64"))]
+mod spec_tables_tests;

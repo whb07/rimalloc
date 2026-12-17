@@ -59,6 +59,9 @@ KERNELS = (
     "src/allocator/page/model.rs",
     "src/allocator/page/states.rs",
     "src/allocator/page/access.rs",
+    # Page queues: a queue's own fields, the link operations, and the typed
+    # moves of a page between queue states.
+    "src/allocator/page/queues.rs",
     # Arena metadata and the page map.
     "src/allocator/arena/model.rs",
     "src/allocator/arena/metadata.rs",
@@ -73,7 +76,7 @@ KERNELS = (
 
 # Capabilities whose unchecked constructors move an obligation to the caller.
 CAPABILITIES = (
-    "ThreadHeapLocal", "ThreadHeapProbe", "ActivePage", "LocalPage", "FullPage",
+    "ThreadHeapLocal", "ThreadHeapProbe", "ActivePage", "DetachedPage", "LocalPage", "FullPage",
     "AvailablePage", "AllFreePage", "OwnedAbandonedPage", "QueuedPage", "HeldPage",
     "PageRef", "NormalPageQueue", "FullPageQueue", "LocalNormalQueue", "PageHandle",
 )  # fmt: skip

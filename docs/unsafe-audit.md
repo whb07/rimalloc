@@ -29,16 +29,26 @@ Unsafe code belongs in two places. The boundary is where a fact enters the
 system from outside and unsafe cannot go away: OS memory and the platform
 layer, initialization and thread-local state, and the entry points. The
 kernels are where a protocol proved in `formal/` is encoded: page metadata
-with its proofs, arena metadata and the page map, blocks and free lists.
+with its proofs, the page queues with their link operations, arena metadata
+and the page map, blocks and free lists.
 `BOUNDARY` and `KERNELS` in `scripts/unsafe-report.py` list them. Every other
 module reaches zero unsafe and then carries `#![deny(unsafe_code)]`, so the
 compiler keeps it there; test modules that build fixtures may
 `#[allow(unsafe_code)]`.
 
-`scripts/unsafe-report.py` shows what remains, and three figures for what
+`scripts/unsafe-report.py` shows what remains, and four figures for what
 callers still have to promise: the `unsafe fn` count of everything but the
-boundary, the unchecked capability constructors called, and the places a
-capability is turned back into a raw handle. `scripts/compare-release-assembly.py`
+boundary, the unchecked capability constructors called, the places a raw page
+handle is read as a held or live page on the caller's word, and the places a
+capability is turned back into a raw handle.
+
+Two obligations are deliberately nobody's to repeat at each call. That
+platform callbacks stay valid and neither unwind nor re-enter the allocator is
+the contract of the platform itself (`unsafe trait Platform` for the hooks
+backend). That no teardown races a heap's use and no second page proof of it
+is live is what `HeapToken::new` asks for, and every page proof's constructor
+includes it. A function whose contract comes to nothing more than these, plus
+what its argument types already say, is a safe function. `scripts/compare-release-assembly.py`
 compares two builds function by function when a refactor has to show what
 machine code moved.
 

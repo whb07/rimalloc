@@ -103,9 +103,12 @@ fn aligned_layout_or_report(
 }
 
 impl ThreadHeapLocal<'_> {
-    /// Needs only the thread-heap proof plus the allocator-wide invariants:
-    /// registered callbacks do not unwind or reenter, and no teardown races it.
-    fn alloc_guarded_aligned(
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
+    unsafe fn alloc_guarded_aligned(
         self,
         layout: LayoutRequest,
         alignment: Alignment,
@@ -126,7 +129,8 @@ impl ThreadHeapLocal<'_> {
             return None;
         }
         let oversize = size + alignment - 1;
-        let base_block = self.alloc_guarded(oversize, zero)?;
+        // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+        let base_block = unsafe { self.alloc_guarded(oversize, zero) }?;
         let base = base_block.as_c_void();
         let p = ptr_align_up(base, alignment);
         unsafe {
@@ -145,8 +149,14 @@ impl ThreadHeapProbe<'_> {
     /// Allocates with guarded sampling paused, so an over-allocated aligned
     /// block is never itself a guarded one. The sentinel's sampling rate is zero,
     /// so it is never written.
+    ///
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
     #[inline]
-    fn alloc_unguarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
+    unsafe fn alloc_unguarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
         let theap_ptr = self.ptr();
         // The caller has already decided this request is not guarded. Its inner
         // allocation is larger and must not be sampled again: the caller aligns
@@ -170,7 +180,12 @@ impl ThreadHeapProbe<'_> {
         block
     }
 
-    fn alloc_aligned_by_overallocating(
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
+    unsafe fn alloc_aligned_by_overallocating(
         self,
         layout: LayoutRequest,
         alignment: Alignment,
@@ -207,7 +222,8 @@ impl ThreadHeapProbe<'_> {
             );
             alloc_debug_assert!(size < usize::MAX - alignment_raw);
             let oversize = usize::max(size, MAX_ALIGN_SIZE) + alignment_raw - 1;
-            self.alloc_unguarded(oversize, zero)?
+            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+            unsafe { self.alloc_unguarded(oversize, zero) }?
         };
         let p = block.as_c_void();
 
@@ -262,8 +278,13 @@ impl ThreadHeapProbe<'_> {
     /// Out of line, so the over-allocating path stays out of
     /// [`ThreadHeapProbe::alloc_aligned_request`]'s fast path.
     ///
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
     #[inline(never)]
-    fn alloc_aligned_slow(
+    unsafe fn alloc_aligned_slow(
         self,
         layout: LayoutRequest,
         alignment: Alignment,
@@ -283,7 +304,8 @@ impl ThreadHeapProbe<'_> {
 
         if offset == 0 && malloc_is_naturally_aligned(layout.requested(), alignment) {
             let zero = layout.zeroed().as_bool();
-            let block = self.alloc_unguarded(size, zero)?;
+            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+            let block = unsafe { self.alloc_unguarded(size, zero) }?;
             let p = block.as_c_void();
             alloc_debug_assert!(p.addr().is_multiple_of(alignment_raw));
             if (p.addr() & (alignment_raw - 1)) == 0 {
@@ -293,10 +315,16 @@ impl ThreadHeapProbe<'_> {
             unsafe { free::free(p) };
         }
 
-        self.alloc_aligned_by_overallocating(layout, alignment, offset)
+        // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+        unsafe { self.alloc_aligned_by_overallocating(layout, alignment, offset) }
     }
 
-    fn alloc_aligned_request(
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
+    unsafe fn alloc_aligned_request(
         self,
         layout: LayoutRequest,
         alignment: Alignment,
@@ -330,7 +358,8 @@ impl ThreadHeapProbe<'_> {
                 alloc_debug_assert!(false);
                 return None;
             };
-            return local.alloc_guarded_aligned(layout, alignment);
+            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+            return unsafe { local.alloc_guarded_aligned(layout, alignment) };
         }
 
         if size <= SMALL_SIZE_MAX && alignment_raw <= size {
@@ -358,7 +387,9 @@ impl ThreadHeapProbe<'_> {
             }
         }
 
-        theap.alloc_aligned_slow(layout, alignment, offset)
+        // SAFETY: forwarded from this function's contract; the direct-cache proof, if any,
+        // was consumed or dropped above.
+        unsafe { theap.alloc_aligned_slow(layout, alignment, offset) }
     }
 }
 
@@ -382,7 +413,8 @@ impl ThreadHeapPtr {
         let (layout, alignment) =
             aligned_layout_or_report(size, alignment, offset, Zeroed::from_bool(zero))?;
         let theap = unsafe { ThreadHeapProbe::new_unchecked(&scope, self) };
-        theap.alloc_aligned_request(layout, alignment, offset)
+        // SAFETY: no page proof of this heap is live here.
+        unsafe { theap.alloc_aligned_request(layout, alignment, offset) }
     }
 }
 
@@ -441,7 +473,9 @@ impl ThreadHeapPtr {
         let old = match unsafe { resolve_realloc_target(p) } {
             ReallocTarget::Fresh => {
                 let theap = unsafe { ThreadHeapProbe::new_unchecked(&scope, self) };
-                let block = theap.alloc_aligned_request(layout, alignment_typed, offset)?;
+                // SAFETY: no page proof of this heap is live here.
+                let block =
+                    unsafe { theap.alloc_aligned_request(layout, alignment_typed, offset) }?;
                 return Some(ReallocOutcome::Moved {
                     block,
                     old_usable: 0,

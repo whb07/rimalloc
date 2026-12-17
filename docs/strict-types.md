@@ -33,16 +33,24 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   heap or the read-only uninitialized sentinel) are `Copy`, like `&'t T`, and
   `!Send`. Their lifetime borrows a `ThreadScope` created by the function that
   makes the proof, so a proof cannot outlive that function; the unsafe
-  constructor's contract covers the scope's lifetime. Methods whose only
-  precondition is the proof are safe, and finding an available page in a
-  probe's direct cache yields the `ThreadHeapLocal` it implies.
+  constructor's contract covers the scope's lifetime. Finding an available page
+  in a probe's direct cache yields the `ThreadHeapLocal` it implies.
   `LocalNormalQueue<'t>` (from `ThreadHeapLocal::normal_queue`) proves a queue
-  is that heap's normal queue and carries its block size, so the page search
-  (`find_free_page_*`) and the direct-cache refresh take it and are safe.
-  `HugeAlignment` (an `Alignment` above `PAGE_MAX_OVERALLOC_ALIGN`) is the only
-  form a huge-page alignment takes, so the generic allocation path
-  (`alloc_request`, `alloc_generic`, `find_page_for_size`, `alloc_huge_page`)
-  and the aligned path (`alloc_aligned_request` and its slow paths) are safe.
+  is that heap's normal queue and carries its block size, and `HugeAlignment`
+  (an `Alignment` above `PAGE_MAX_OVERALLOC_ALIGN`) is the only form a
+  huge-page alignment takes, so neither is a caller obligation.
+- A heap proof does not prove that a page proof is still valid. Being `Copy`,
+  it cannot stop a page proof (`AvailablePage`, `ActivePage`, ...) from being
+  held across a call that allocates from, retires, frees or abandons that page.
+  Methods that can do so (`alloc_request`, `alloc_generic`, `find_page_for_size`,
+  `find_free_page_*`, `collect_local`, `collect_retired_pages`,
+  `abandon_kept_full_pages`, the guarded and aligned allocation paths) are
+  `unsafe fn` whose contract is that no page proof of the heap is live, and
+  `direct_available_page` is `unsafe` because its proof must be consumed before
+  any of them runs. Methods that only read the heap, or only create and touch a
+  new page (`alloc_page_from_arenas`, `alloc_huge_page`), are safe. Making the
+  rest safe needs a non-`Copy` heap token that mutating methods borrow mutably
+  and page proofs borrow shared.
 - Fallible state transitions return the original capability on failure.
 - Raw compatibility entry points validate or classify input once before
   entering typed internal operations.

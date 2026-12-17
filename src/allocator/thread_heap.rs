@@ -673,8 +673,13 @@ impl<'t> ThreadHeapProbe<'t> {
     /// the local proof that finding one establishes: the sentinel's cache only
     /// holds the empty page, which never has a free block. The empty page and
     /// ordinary pages with an empty `free` head are both fast misses.
+    ///
+    /// # Safety
+    /// No other page proof for this heap may be live, and the returned `AvailablePage`
+    /// must be consumed before any call that can allocate from, retire, free or abandon
+    /// one of the heap's pages.
     #[inline(always)]
-    pub(crate) fn direct_available_page(
+    pub(crate) unsafe fn direct_available_page(
         self,
         bin: DirectBin,
     ) -> Option<(ThreadHeapLocal<'t>, AvailablePage)> {
@@ -801,12 +806,16 @@ impl<'t> ThreadHeapProbe<'t> {
     /// # Safety
     /// `padded` must derive from a normalized request no larger than
     /// `SMALL_SIZE_MAX`, so its direct bin is in range.
+    /// [`Self::direct_available_page`]'s rule applies: no other page proof for this heap
+    /// may be live, and the returned one must be consumed first.
     #[inline]
     pub(crate) unsafe fn available_small_page(
         self,
         padded: PaddedSize,
     ) -> Option<(ThreadHeapLocal<'t>, AvailablePage)> {
-        self.direct_available_page(direct_bin_from_padded(padded))
+        // SAFETY: forwarded from this function's contract: no other page proof of the heap is live
+        // and the caller consumes the returned one first.
+        unsafe { self.direct_available_page(direct_bin_from_padded(padded)) }
     }
 
     /// Whether to serve an allocation of `size` from a guarded page, counting
@@ -982,13 +991,17 @@ impl ThreadHeapLocal<'_> {
         }
     }
 
-    /// Needs only the thread-heap proof plus the allocator-wide invariants:
-    /// registered callbacks do not unwind or reenter, and no teardown races it.
-    fn collect_local(self, collect: CollectMode) {
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
+    unsafe fn collect_local(self, collect: CollectMode) {
         let theap_ptr = self.ptr();
 
         let force = collect >= CollectMode::Force;
-        self.collect_retired_pages(force);
+        // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+        unsafe { self.collect_retired_pages(force) };
 
         // SAFETY: retired collection has completed and the caller exclusively owns
         // the live queues and pages during synchronous page collection.

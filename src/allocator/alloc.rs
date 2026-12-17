@@ -319,9 +319,12 @@ impl ThreadHeapLocal<'_> {
 
     /// Allocates through the generic page path (or a guarded page).
     ///
-    /// Needs only the thread-heap proof plus the allocator-wide invariants:
-    /// registered callbacks do not unwind or reenter, and no teardown races it.
-    fn alloc_generic(
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
+    unsafe fn alloc_generic(
         self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
@@ -344,7 +347,8 @@ impl ThreadHeapLocal<'_> {
             // live current-thread heap; `layout` supplies the validated effective size.
             && self.probe().should_guard(layout.effective())
         {
-            return self.alloc_guarded(size, zero);
+            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+            return unsafe { self.alloc_guarded(size, zero) };
         }
 
         // SAFETY: the proof makes `self` the current thread's initialized heap; a
@@ -362,9 +366,12 @@ impl ThreadHeapLocal<'_> {
     /// Allocates a checked request: small ones from the direct pages, the rest
     /// (and anything needing a huge alignment) through the generic path.
     ///
-    /// Needs only the thread-heap proof plus the allocator-wide invariants:
-    /// registered callbacks do not unwind or reenter, and no teardown races it.
-    pub(super) fn alloc_request(
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
+    pub(super) unsafe fn alloc_request(
         self,
         layout: LayoutRequest,
         huge_alignment: Option<HugeAlignment>,
@@ -375,7 +382,8 @@ impl ThreadHeapLocal<'_> {
             // SAFETY: an initialized heap is a valid probe, and the request is small.
             unsafe { self.probe().alloc_small(requested, layout.zeroed()) }
         } else {
-            self.alloc_generic(layout, huge_alignment)
+            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+            unsafe { self.alloc_generic(layout, huge_alignment) }
         }
     }
 }
@@ -438,7 +446,8 @@ impl ThreadHeapProbe<'_> {
     /// written (debug builds assert this), so it misses into `malloc_generic`,
     /// which initializes the thread or returns null. The caller
     /// must hold exclusive current-thread mutation rights over its direct-page cache, local
-    /// page queues and free lists, guarded-sampling state, and local statistics;
+    /// page queues and free lists, guarded-sampling state, and local statistics, so no
+    /// page proof of this heap may be live across the call;
     /// protocol atomic remote-free publication is permitted. `size` must not exceed
     /// `SMALL_SIZE_MAX`. The page map, backing metadata, guarded configuration,
     /// and allocator lifecycle must remain stable. Heap collection, deferred-free,
@@ -475,7 +484,8 @@ impl ThreadHeapProbe<'_> {
                 alloc_debug_assert!(false);
                 return R::from_block(None);
             };
-            return R::from_block(local.alloc_guarded(size, zero));
+            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+            return R::from_block(unsafe { local.alloc_guarded(size, zero) });
         }
 
         // Compute the padded size once via the typed `PaddedSize` boundary so both
@@ -569,7 +579,8 @@ impl ThreadHeapPtr {
         let theap = unsafe { resolve_theap_or_default(Some(self)) }?;
         // SAFETY: resolution returns the current thread's initialized heap.
         let local = unsafe { ThreadHeapLocal::new_unchecked(&scope, theap) };
-        local.alloc_request(layout, huge_alignment)
+        // SAFETY: no page proof of this heap is live here.
+        unsafe { local.alloc_request(layout, huge_alignment) }
     }
 
     /// [`theap_alloc`] for entry points that return a bare pointer; see

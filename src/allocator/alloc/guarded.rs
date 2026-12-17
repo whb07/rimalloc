@@ -109,9 +109,12 @@ impl GuardedBlock {
 }
 
 impl ThreadHeapLocal<'_> {
-    /// Needs only the thread-heap proof plus the allocator-wide invariants:
-    /// registered callbacks do not unwind or reenter, and no teardown races it.
-    pub(crate) fn alloc_guarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
+    pub(crate) unsafe fn alloc_guarded(self, size: usize, zero: bool) -> Option<AllocatedBlock> {
         if !GUARDED_MODE {
             // SAFETY: the caller supplies the supported current-thread heap lifecycle; the
             // disabled guarded path delegates unchanged size/zero policy.

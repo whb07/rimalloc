@@ -120,9 +120,12 @@ pub(crate) static PROCESS_MULTI_THREADED: core::sync::atomic::AtomicBool =
 impl ThreadHeapLocal<'_> {
     /// Abandon the full pages a theap kept while the process had one thread, as C would have when they
     /// filled, once another thread exists to reclaim them.
-    /// Needs only the thread-heap proof plus the allocator-wide invariants:
-    /// registered callbacks do not unwind or reenter, and no teardown races it.
-    pub(crate) fn abandon_kept_full_pages(self) {
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
+    pub(crate) unsafe fn abandon_kept_full_pages(self) {
         // SAFETY: the caller owns the live theap and its queues; each iteration abandons (or frees)
         // the first full-queue page, removing it from the queue.
         unsafe {
@@ -389,9 +392,12 @@ pub(crate) unsafe fn retire_page(page: *mut Page) {
 }
 
 impl ThreadHeapLocal<'_> {
-    /// Needs only the thread-heap proof plus the allocator-wide invariants:
-    /// registered callbacks do not unwind or reenter, and no teardown races it.
-    pub(crate) fn collect_retired_pages(self, force: bool) {
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
+    pub(crate) unsafe fn collect_retired_pages(self, force: bool) {
         let theap_ptr = self.ptr();
         // SAFETY: the caller keeps the live current-thread heap stable and exclusively owns its
         // initialized retirement bounds while they are snapshotted for this scan.
@@ -855,8 +861,17 @@ impl ThreadHeapPtr {
 
 impl ThreadHeapLocal<'_> {
     /// Single scan-and-allocate pass over `queue` for [`Self::find_free_page_in_queue`].
+    ///
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
     #[inline(never)]
-    fn find_free_page_in_queue_once(self, local_queue: LocalNormalQueue<'_>) -> Option<ActivePage> {
+    unsafe fn find_free_page_in_queue_once(
+        self,
+        local_queue: LocalNormalQueue<'_>,
+    ) -> Option<ActivePage> {
         let queue = local_queue.queue();
         let block_size = local_queue.block_size();
         let theap_ptr = self.ptr();
@@ -946,7 +961,8 @@ impl ThreadHeapLocal<'_> {
         let Some(page_ptr) = page else {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::page_queue_search(count, false, failed_extend);
-            self.collect_retired_pages(false);
+            // SAFETY: no candidate page proof is live once the search found nothing.
+            unsafe { self.collect_retired_pages(false) };
             let fresh = unsafe { self.alloc_fresh_page_for_queue(queue.ptr(), block_size, None) }?;
             alloc_debug_assert!(block_size.get() == unsafe { fresh.page().block_size().get() });
             alloc_debug_assert!(unsafe { queue.ptr() == self.ptr().page_queue_of(fresh.page()) });
@@ -973,31 +989,53 @@ impl ThreadHeapLocal<'_> {
     /// Search a normal queue for an available page, extending, retiring, releasing, or allocating a
     /// page as required (retrying once if the first pass fails to allocate or extend). A successful
     /// result is the sole active capability returned from this search.
+    ///
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
     #[inline]
-    fn find_free_page_in_queue(self, queue: LocalNormalQueue<'_>) -> Option<ActivePage> {
-        if let Some(page) = self.find_free_page_in_queue_once(queue) {
+    unsafe fn find_free_page_in_queue(self, queue: LocalNormalQueue<'_>) -> Option<ActivePage> {
+        // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+        if let Some(page) = unsafe { self.find_free_page_in_queue_once(queue) } {
             return Some(page);
         }
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::page_queue_retry();
-        self.find_free_page_in_queue_once(queue)
+        // SAFETY: as above; the first pass returned no proof.
+        unsafe { self.find_free_page_in_queue_once(queue) }
     }
 
     /// Return an available page from the front of a normal queue or from the complete queue-search
     /// and fresh-page fallback.
+    ///
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
     #[inline]
-    fn find_free_page_for_size(self, queue: LocalNormalQueue<'_>) -> Option<AvailablePage> {
-        if let Some(available) = self.find_free_page_at_front(queue) {
+    unsafe fn find_free_page_for_size(self, queue: LocalNormalQueue<'_>) -> Option<AvailablePage> {
+        // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+        if let Some(available) = unsafe { self.find_free_page_at_front(queue) } {
             return Some(available);
         }
-        self.find_free_page_in_queue(queue)
+        // SAFETY: as above; the front probe returned no proof.
+        unsafe { self.find_free_page_in_queue(queue) }
             .and_then(|active| active.try_available().ok())
     }
 
     /// Fast case for `find_free_page_for_size`: the queue's first page after a quick local collect.
     /// A miss writes nothing.
+    ///
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
     #[inline(always)]
-    fn find_free_page_at_front(self, queue: LocalNormalQueue<'_>) -> Option<AvailablePage> {
+    unsafe fn find_free_page_at_front(self, queue: LocalNormalQueue<'_>) -> Option<AvailablePage> {
         // SAFETY: the caller keeps the exact live queue and its initialized head stable under
         // exclusive local ownership for this single front-page snapshot.
         if let Some(page) = unsafe { queue.ptr().first() } {
@@ -1080,10 +1118,13 @@ impl ThreadHeapLocal<'_> {
     /// Select an available page for a padded allocation request; an oversized
     /// request is reported and fails.
     ///
-    /// Needs only the thread-heap proof plus the allocator-wide invariants:
-    /// registered callbacks do not unwind or reenter, and no teardown races it.
+    /// # Safety
+    /// No page proof for a page of this heap (`AvailablePage`, `ActivePage`, `FullPage`,
+    /// `LocalPage`, `AllFreePage`) may be live across the call: it can allocate from,
+    /// retire, free or abandon any of the heap's pages. Registered callbacks must not
+    /// unwind or reenter, and no teardown may race it.
     #[inline(always)]
-    fn find_page_for_size<const EXACT_HUGE: bool>(
+    unsafe fn find_page_for_size<const EXACT_HUGE: bool>(
         self,
         size: PaddedSize,
         huge_alignment: Option<HugeAlignment>,
@@ -1121,7 +1162,8 @@ impl ThreadHeapLocal<'_> {
                 alloc_debug_assert!(false);
                 return None;
             };
-            self.find_free_page_for_size(queue)
+            // SAFETY: forwarded from this function's contract: no page proof of the heap is live.
+            unsafe { self.find_free_page_for_size(queue) }
         }
     }
 }

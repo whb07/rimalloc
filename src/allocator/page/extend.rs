@@ -11,7 +11,7 @@ use crate::allocator::block::{AvailableFreeList, BlockPtr};
 use crate::allocator::config::{PAGE_MIN_COMMIT_SIZE, STATS_ENABLED};
 use crate::allocator::model_trace::model_event;
 use crate::allocator::os;
-use crate::allocator::page::{PageBlockLayout, PageBlockRange, PagePtr};
+use crate::allocator::page::{HeldPage, PageBlockLayout, PageBlockRange};
 use crate::allocator::policy::CompatPolicy;
 use crate::allocator::thread_heap::ThreadHeapLocal;
 use crate::internal::{SECURE_MODE, align_up, alloc_debug_assert};
@@ -29,26 +29,17 @@ impl ThreadHeapLocal<'_> {
     /// aligned block headers in writable committed backing, and extending current capacity without
     /// exceeding reserved blocks. Existing local/free heads and link words must remain stable except
     /// for this publication epoch, and tracking state must permit the balanced link accesses.
-    unsafe fn extend_free_list_secure(self, page: PagePtr, block_range: PageBlockRange) {
+    unsafe fn extend_free_list_secure(self, page: HeldPage<'_>, block_range: PageBlockRange) {
         let bsize = block_range.block_size().get();
         let extend = block_range.block_count();
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::free_list_extend(block_range.block_count());
         if !SECURE_MODE {
-            // SAFETY: the caller exclusively stabilizes the initialized available-list head. Keeping
-            // this read in the assertion operand preserves assertion-only evaluation and read order.
-            alloc_debug_assert!(unsafe { page.as_held().free().is_empty() });
-            // SAFETY: the same live page's local-list head remains stable and is read only after the
-            // available-list assertion, exactly as required by the secure builder preflight.
-            alloc_debug_assert!(unsafe { page.as_held().local_free().is_empty() });
+            alloc_debug_assert!(page.free().is_empty());
+            alloc_debug_assert!(page.local_free().is_empty());
         }
-        // SAFETY: the caller keeps the live initialized page counts stable through partition setup.
-        let capacity = unsafe { page.as_held().capacity() };
-        // SAFETY: the same stable count snapshot permits the assertion-only reserved read after
-        // capacity; the caller guarantees the extension stays within the page's reserved range.
-        alloc_debug_assert!(
-            capacity.as_usize() + extend <= unsafe { page.as_live().reserved().as_usize() }
-        );
+        let capacity = page.capacity();
+        alloc_debug_assert!(capacity.as_usize() + extend <= page.reserved().as_usize());
         let shift = (extend.ilog2() as usize).min(MAX_SLICE_SHIFT);
         let slice_count = 1usize << shift;
         let slice_extend = extend / slice_count;
@@ -95,26 +86,23 @@ impl ThreadHeapLocal<'_> {
             // `blocks[next]` is the next same-page partition head. Exclusive list mutation, stable page
             // keys, and tracking access permit this one encoded-link publication.
             unsafe {
-                BlockPtr::new_unchecked(block).set_next(page, BlockPtr::new(blocks[next]));
+                BlockPtr::new_unchecked(block).set_next(page.ptr(), BlockPtr::new(blocks[next]));
             }
             current = next;
         }
         // SAFETY: the selected terminal partition retains a nonnull in-range block after the loop.
         // Materialize it before the intentionally late read of the prior page head.
         let tail = unsafe { BlockPtr::new_unchecked(blocks[current]) };
-        // SAFETY: the caller keeps the initialized prior available-list head stable until the new
-        // terminal link is installed; this remains the algorithm's late `page.free` read.
-        let prior_head = unsafe { page.as_held().free().head() };
+        let prior_head = page.free().head();
         // SAFETY: `tail` is writable committed same-page backing, `prior_head` is null or in the same
         // encoded-list domain, and exclusive mutation plus stable keys permit terminal link publication.
-        unsafe { tail.set_next(page, prior_head) };
+        unsafe { tail.set_next(page.ptr(), prior_head) };
         // SAFETY: `free_start` was selected from the first nonempty partition and is nonnull, aligned,
         // and linked through `tail`; publish the new page head only after every link is initialized.
         unsafe {
-            page.as_held()
-                .set_free(AvailableFreeList::from_head(BlockPtr::new_unchecked(
-                    free_start,
-                )));
+            page.set_free(AvailableFreeList::from_head(BlockPtr::new_unchecked(
+                free_start,
+            )));
         }
     }
 
@@ -136,27 +124,19 @@ impl ThreadHeapLocal<'_> {
     #[inline(never)]
     pub(super) unsafe fn extend_page_free(
         self,
-        page_ptr: PagePtr,
+        page_ptr: HeldPage<'_>,
     ) -> Result<(), crate::AllocError> {
         if !SECURE_MODE {
-            // SAFETY: the caller exclusively owns the live page's initialized available-list head. This
-            // remains the first list read before the assertion and local-list check.
-            let free_empty = unsafe { page_ptr.as_held().free().is_empty() };
+            let free_empty = page_ptr.free().is_empty();
             alloc_debug_assert!(free_empty);
-            // SAFETY: the same page's initialized local-list head remains stable. Keeping this read in
-            // the assertion operand preserves its original assertion-only evaluation.
-            alloc_debug_assert!(unsafe { page_ptr.as_held().local_free().is_empty() });
+            alloc_debug_assert!(page_ptr.local_free().is_empty());
             if !free_empty {
                 return Ok(());
             }
         }
-        // SAFETY: the caller keeps the page's initialized capacity stable for this first count read.
-        let capacity = unsafe { page_ptr.as_held().capacity() };
-        // SAFETY: the initialized reserved count remains stable and is read after capacity exactly as
-        // required by the extension policy.
-        let reserved = unsafe { page_ptr.as_live().reserved() };
-        // SAFETY: the initialized nonzero block size remains stable and is read after both counts.
-        let block_size = unsafe { page_ptr.as_live().block_size() };
+        let capacity = page_ptr.capacity();
+        let reserved = page_ptr.reserved();
+        let block_size = page_ptr.block_size();
         if capacity.get() >= reserved.get() {
             return Ok(());
         }
@@ -171,11 +151,7 @@ impl ThreadHeapLocal<'_> {
         alloc_debug_assert!(extend + capacity.as_usize() <= reserved.as_usize());
         alloc_debug_assert!(u16::try_from(extend).is_ok());
 
-        // SAFETY: the caller keeps the initialized page start/block-size/reserved geometry and backing
-        // stable; `block_size` is the value snapshotted from this same page.
-        let Some(block_layout) =
-            (unsafe { PageBlockLayout::from_page(&page_ptr.as_live(), block_size) })
-        else {
+        let Some(block_layout) = PageBlockLayout::from_page(&page_ptr, block_size) else {
             alloc_debug_assert!(false);
             return Err(crate::AllocError);
         };
@@ -183,14 +159,12 @@ impl ThreadHeapLocal<'_> {
             alloc_debug_assert!(false);
             return Err(crate::AllocError);
         };
-        // SAFETY: the caller keeps this live page's initialized committed boundary stable for this
-        // first read, before any possible commit or boundary publication.
-        if let Some(committed) = unsafe { page_ptr.as_held().slice_committed() } {
+        if let Some(committed) = page_ptr.slice_committed() {
             let needed_size = (capacity.as_usize() + extend) * bsize;
             // SAFETY: the page-slice start and stable geometry place `needed_size` within this page's
             // allocation; this computes the same page-relative extent used by the commit policy.
             let needed_commit = align_up(
-                unsafe { page_ptr.as_live().slice_offset_of(needed_size) },
+                page_ptr.live().slice_offset_of(needed_size),
                 PAGE_MIN_COMMIT_SIZE,
             );
             if needed_commit > committed.get() {
@@ -205,7 +179,7 @@ impl ThreadHeapLocal<'_> {
                 // are excluded. The committed boundary is published only after a successful callback.
                 if unsafe {
                     os::commit(
-                        page_ptr.as_live().slice_start().add(committed.get()),
+                        page_ptr.slice_start().add(committed.get()),
                         needed_commit - committed.get(),
                     )
                 }
@@ -213,11 +187,9 @@ impl ThreadHeapLocal<'_> {
                 {
                     return Err(crate::AllocError);
                 }
-                model_event!(@record_extend page_ptr, needed_commit - committed.get());
+                model_event!(@record_extend page_ptr.ptr(), needed_commit - committed.get());
                 unsafe {
-                    page_ptr
-                        .as_held()
-                        .set_slice_committed(core::num::NonZeroUsize::new(needed_commit));
+                    page_ptr.set_slice_committed(core::num::NonZeroUsize::new(needed_commit));
                 }
             }
         }
@@ -242,12 +214,12 @@ impl ThreadHeapLocal<'_> {
                 self.extend_free_list_secure(page_ptr, block_range);
             }
         }
-        unsafe { page_ptr.as_held().add_capacity(extend as u16) };
+        unsafe { page_ptr.add_capacity(extend as u16) };
         model_event!(
             Extend,
-            page_ptr.as_ptr().addr(),
+            page_ptr.ptr().as_ptr().addr(),
             extend,
-            crate::allocator::model_trace::capacity(page_ptr)
+            crate::allocator::model_trace::capacity(page_ptr.ptr())
         );
         if STATS_ENABLED {
             self.stats().page_committed.increase(extend * bsize);
@@ -261,7 +233,7 @@ impl ThreadHeapLocal<'_> {
     }
 }
 
-impl PagePtr {
+impl HeldPage<'_> {
     #[inline(never)]
     /// # Safety
     /// `self` must be live and initialized, locally owned for exclusive free-list mutation, and
@@ -275,12 +247,8 @@ impl PagePtr {
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::free_list_extend(block_range.block_count());
         if !SECURE_MODE {
-            // SAFETY: the caller exclusively stabilizes the initialized available-list head. Keeping
-            // this read in the assertion operand preserves assertion-only evaluation and read order.
-            alloc_debug_assert!(unsafe { self.as_held().free().is_empty() });
-            // SAFETY: the same live page's local-list head remains stable and is read only after the
-            // available-list assertion, exactly as required by the sequential builder preflight.
-            alloc_debug_assert!(unsafe { self.as_held().local_free().is_empty() });
+            alloc_debug_assert!(self.free().is_empty());
+            alloc_debug_assert!(self.local_free().is_empty());
         }
         let start = block_range.first();
         let last = block_range.last();
@@ -289,20 +257,18 @@ impl PagePtr {
             for next in blocks {
                 // SAFETY: `prev` and `next` are distinct aligned blocks in the
                 // caller-provided committed same-page range.
-                unsafe { prev.set_next(self, Some(next)) };
+                unsafe { prev.set_next(self.ptr(), Some(next)) };
                 prev = next;
             }
         }
-        // SAFETY: the caller keeps the initialized prior available-list head stable until the new
-        // terminal link is installed; this remains the algorithm's intentionally late head read.
-        let prior_head = unsafe { self.as_held().free().head() };
+        let prior_head = self.free().head();
         // SAFETY: `last` is the writable final block in the committed same-page range, and `prior_head`
         // is null or in the same encoded-list domain. Publish the terminal link before the page head.
-        unsafe { last.set_next(self, prior_head) };
+        unsafe { last.set_next(self.ptr(), prior_head) };
         // SAFETY: `start` is nonnull and now heads the completely initialized sequential chain; the
         // caller exclusively owns the live page's available-head publication.
         unsafe {
-            self.as_held().set_free(AvailableFreeList::from_head(start));
+            self.set_free(AvailableFreeList::from_head(start));
         }
     }
 }

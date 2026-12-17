@@ -132,6 +132,12 @@ impl<'a> HeldPage<'a> {
         self.page.ptr()
     }
 
+    /// This page as a thread that only keeps it live sees it.
+    #[inline(always)]
+    pub(crate) const fn live(self) -> PageRef<'a> {
+        self.page
+    }
+
     /// The page's heap, live while the page is held: a heap is destroyed only
     /// when none of its pages is in use.
     #[inline(always)]

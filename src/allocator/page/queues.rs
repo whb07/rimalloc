@@ -449,6 +449,14 @@ impl<'h, K> QueuedPage<'h, K> {
     pub(crate) fn page(&self) -> PagePtr {
         self.page
     }
+
+    /// The page, held by this capability while it is borrowed.
+    #[inline(always)]
+    pub(crate) fn held(&self) -> super::HeldPage<'_> {
+        // SAFETY: a queued page is held by its heap's thread for as long as
+        // this capability lives.
+        unsafe { super::HeldPage::new_unchecked(self.page) }
+    }
 }
 
 impl<'h> QueuedPage<'h, NormalQueue> {
@@ -471,7 +479,7 @@ impl<'h> QueuedPage<'h, NormalQueue> {
         queue: NormalPageQueue,
     ) -> Result<Self, ActivePage<'h>> {
         let queue_ptr = queue.ptr();
-        let page_ptr = page.page();
+        let page_ptr = page.held();
         let kind_matches = unsafe {
             match queue_ptr.kind() {
                 PageQueueKind::Normal(size) => page_ptr.block_size().get() == size.get() as usize,
@@ -479,9 +487,9 @@ impl<'h> QueuedPage<'h, NormalQueue> {
                 PageQueueKind::Full => false,
             }
         };
-        if unsafe { queue_ptr.contains(page_ptr) && !page_ptr.is_in_full() } && kind_matches {
+        if unsafe { queue_ptr.contains(page_ptr.ptr()) && !page_ptr.is_in_full() } && kind_matches {
             Ok(Self {
-                page: page_ptr,
+                page: page_ptr.ptr(),
                 queue: queue_ptr,
                 _kind: PhantomData,
             })
@@ -1024,7 +1032,7 @@ impl<'h> QueuedPage<'h, NormalQueue> {
     /// unchanged.
     #[inline]
     pub(super) unsafe fn move_to_front(self, theap: ThreadHeapLocal<'_>) -> Self {
-        let page_ptr = self.page();
+        let page_ptr = self.held();
         let queue = self.normal_queue();
         let queue_ptr = queue.ptr();
 
@@ -1039,7 +1047,7 @@ impl<'h> QueuedPage<'h, NormalQueue> {
             alloc_debug_assert!(false);
             return self;
         };
-        if first == page_ptr {
+        if first == page_ptr.ptr() {
             return self;
         }
 
@@ -1055,11 +1063,11 @@ impl<'h> QueuedPage<'h, NormalQueue> {
                 return self;
             }
             // The page moves to the front, so the cache is synced unconditionally below.
-            let _ = queue_ptr.unlink_node(page_ptr);
-            queue_ptr.push_front_node(page_ptr);
+            let _ = queue_ptr.unlink_node(page_ptr.ptr());
+            queue_ptr.push_front_node(page_ptr.ptr());
             theap.sync_direct_cache_typed(LocalNormalQueue::new_unchecked(theap, queue));
 
-            alloc_debug_assert!(queue_ptr.first() == Some(page_ptr));
+            alloc_debug_assert!(queue_ptr.first() == Some(page_ptr.ptr()));
             self
         }
     }

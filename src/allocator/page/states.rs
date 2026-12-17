@@ -6,6 +6,7 @@ use crate::allocator::block::{AvailableFreeList, BlockPtr, LocalFreeList};
 use crate::allocator::block::{DetachedRemoteList, set_block_next_with_keys};
 use crate::allocator::free::validation::{FreeBlock, PoppedBlock};
 use crate::allocator::model_trace::model_event;
+use crate::allocator::page::access::{HeldPage, PageRef};
 use crate::allocator::page::model::PagePtr;
 use crate::allocator::scalar::UsedBlockCount;
 use crate::allocator::thread_heap::ThreadHeapLocal;
@@ -150,6 +151,37 @@ macro_rules! define_page_witness {
             pub(crate) fn page(&self) -> PagePtr {
                 self.0
             }
+
+            /// The page, held by this capability while it is borrowed.
+            #[inline(always)]
+            pub(crate) fn held(&self) -> HeldPage<'_> {
+                // SAFETY: this capability holds its page for as long as it lives.
+                unsafe { HeldPage::new_unchecked(self.0) }
+            }
+        }
+    };
+    // A proof that keeps a page live (a page another thread holds, or an
+    // abandoned one) without holding it.
+    ($name:ident, live, $doc:expr) => {
+        #[repr(transparent)]
+        #[derive(Debug)]
+        #[must_use = "allocator state capabilities must be consumed or explicitly returned"]
+        pub(crate) struct $name(PagePtr);
+
+        impl $name {
+            /// # Safety
+            #[doc = $doc]
+            #[inline(always)]
+            pub(crate) unsafe fn new_unchecked(page: PagePtr) -> Self {
+                Self(page)
+            }
+
+            /// The page, kept live while this capability is borrowed.
+            #[inline(always)]
+            pub(crate) fn page_ref(&self) -> PageRef<'_> {
+                // SAFETY: this capability keeps its page live for as long as it lives.
+                unsafe { PageRef::new_unchecked(self.0) }
+            }
         }
     };
     ($name:ident, $doc:expr) => {
@@ -204,10 +236,12 @@ define_page_witness!(
 );
 define_page_witness!(
     ForeignPage,
+    live,
     "`page` must be owned by another thread for the operation being performed."
 );
 define_page_witness!(
     AbandonedPage,
+    live,
     "`page` must be live and initialized, marked abandoned, have a live aligned thread-free atomic governed by the remote-free protocol, and not be owned by a live thread heap."
 );
 define_page_witness!(
@@ -260,6 +294,13 @@ impl<S> OwnedAbandonedPage<S> {
         self.0
     }
 
+    /// The page, held by this claim while it is borrowed.
+    #[inline(always)]
+    pub(crate) fn held(&self) -> HeldPage<'_> {
+        // SAFETY: the claim holds its page for as long as it lives.
+        unsafe { HeldPage::new_unchecked(self.0) }
+    }
+
     /// # Safety
     /// The caller must have reassigned this live page's heap owner to `target`,
     /// collected its abandoned lists into local state, and established exclusive,
@@ -289,6 +330,14 @@ impl<'h, S> AllFreePage<'h, S> {
     #[inline(always)]
     pub(crate) fn page(&self) -> PagePtr {
         self.page.ptr()
+    }
+
+    /// The page, held by this capability while it is borrowed.
+    #[inline(always)]
+    pub(crate) fn held(&self) -> HeldPage<'_> {
+        // SAFETY: an all-free page stays held until it is released, which
+        // consumes this capability.
+        unsafe { HeldPage::new_unchecked(self.page.ptr()) }
     }
 
     /// Consume the all-free proof after the arena released this page's raw
@@ -326,19 +375,19 @@ impl<'h> ActivePage<'h> {
     /// The consumed active witness carries local ownership and metadata stability.
     #[inline(always)]
     pub(crate) fn try_available(self) -> Result<AvailablePage<'h>, ActivePage<'h>> {
-        let page = self.page();
-        if unsafe { page.free_raw().is_null() } {
+        let page = self.held();
+        if page.free_raw().is_null() {
             Err(self)
         } else {
-            Ok(unsafe { AvailablePage::new_unchecked(page) })
+            Ok(unsafe { AvailablePage::new_unchecked(page.ptr()) })
         }
     }
 
     /// Refine this locally owned active page when its stable used count is zero.
     #[inline(always)]
     pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<'h, Active>, ActivePage<'h>> {
-        let page = self.page();
-        if unsafe { page.all_free() } {
+        let page = self.held();
+        if page.all_free() {
             Ok(unsafe { AllFreePage::active_unchecked(self) })
         } else {
             Err(self)
@@ -364,8 +413,8 @@ impl<'h> FullPage<'h> {
     /// Refine this owned full page when its stable used count is zero.
     #[inline(always)]
     pub(crate) fn try_mark_all_free(self) -> Result<AllFreePage<'h, Full>, FullPage<'h>> {
-        let page = self.page();
-        if unsafe { page.all_free() } {
+        let page = self.held();
+        if page.all_free() {
             Ok(unsafe { AllFreePage::full_unchecked(self) })
         } else {
             Err(self)
@@ -393,7 +442,7 @@ impl<'h> AllFreePage<'h, Abandoned> {
     pub(crate) unsafe fn from_abandoned_unchecked(page: AbandonedPage) -> Self {
         Self {
             page: PageHandle {
-                ptr: page.page(),
+                ptr: page.page_ref().ptr(),
                 _state: PhantomData,
             },
             _heap: PhantomData,
@@ -460,12 +509,12 @@ impl ForeignPage {
     /// exclusive write permission on its link word until CAS publication succeeds.
     #[inline]
     pub(crate) unsafe fn push_remote_free(self, block: BlockPtr) -> RemoteFreeTransition {
-        let page_ptr = self.page();
-        let keys = unsafe { page_ptr.keys() };
-        let atomic_tf = unsafe { page_ptr.thread_free_cell() };
+        let page_ptr = self.page_ref();
+        let keys = page_ptr.keys();
+        let atomic_tf = unsafe { page_ptr.ptr().thread_free_cell() };
         let mut expected = atomic_tf.load_relaxed();
         let (previous, published) = loop {
-            unsafe { set_block_next_with_keys(page_ptr, block, expected.head(), keys) };
+            unsafe { set_block_next_with_keys(page_ptr.ptr(), block, expected.head(), keys) };
             match atomic_tf.try_push(expected, block) {
                 RemotePushResult::Published { previous, head } => break (previous, head),
                 RemotePushResult::Retry { observed } => expected = observed,
@@ -473,8 +522,8 @@ impl ForeignPage {
         };
         model_event!(
             Push,
-            page_ptr.as_ptr().addr(),
-            crate::allocator::model_trace::block_index(page_ptr, block.as_ptr().cast()),
+            page_ptr.ptr().as_ptr().addr(),
+            crate::allocator::model_trace::block_index(page_ptr.ptr(), block.as_ptr().cast()),
             !previous.is_owned()
         );
         if !previous.is_owned() {
@@ -482,7 +531,7 @@ impl ForeignPage {
                 // SAFETY: the CAS above atomically flipped `xthread_free`'s
                 // ownership bit from unowned (0) to owned (1), proving exclusive
                 // temporary ownership of this abandoned page.
-                page: unsafe { OwnedAbandonedPage::new_unchecked(page_ptr) },
+                page: unsafe { OwnedAbandonedPage::new_unchecked(page_ptr.ptr()) },
                 head: published,
             }
         } else {
@@ -499,15 +548,13 @@ impl<'h> LocalPage<'h> {
     /// trace replay).
     #[inline(always)]
     pub(crate) fn classify(self) -> LocalClass<'h> {
-        let page = self.page();
-        // SAFETY: the proof keeps this heap-owned page's metadata live; only
-        // this thread writes its flag.
-        if unsafe { page.is_in_full() } {
+        let page = self.held();
+        if page.is_in_full() {
             // SAFETY: an owned page whose flag is set is in the full queue.
-            LocalClass::Full(unsafe { FullPage::new_unchecked(page) })
+            LocalClass::Full(unsafe { FullPage::new_unchecked(page.ptr()) })
         } else {
             // SAFETY: an owned page whose flag is clear is in its own queue.
-            LocalClass::Active(unsafe { ActivePage::new_unchecked(page) })
+            LocalClass::Active(unsafe { ActivePage::new_unchecked(page.ptr()) })
         }
     }
 
@@ -520,17 +567,13 @@ impl<'h> LocalPage<'h> {
     /// and `free_is_zero` if a local-list transfer is required.
     #[inline(always)]
     pub(crate) unsafe fn try_ensure_available(self) -> Result<AvailablePage<'h>, LocalPage<'h>> {
-        let page = self.page();
-        // SAFETY: the local owner proves the page metadata and its available
-        // list are live for this exclusive page-local operation.
-        if unsafe { page.has_immediate_free() } {
+        let page = self.held();
+        if page.has_immediate_free() {
             // SAFETY: the observed non-empty available list establishes the
             // available-page witness for the same locally owned page.
-            return Ok(unsafe { AvailablePage::new_unchecked(page) });
+            return Ok(unsafe { AvailablePage::new_unchecked(page.ptr()) });
         }
-        // SAFETY: the local owner proves the page metadata and local list are
-        // live for this exclusive page-local operation.
-        let local = unsafe { page.local_free() };
+        let local = page.local_free();
         if local.is_empty() {
             return Err(self);
         }
@@ -539,7 +582,7 @@ impl<'h> LocalPage<'h> {
         unsafe { self.transfer_local_to_available(local) };
         // SAFETY: the ordered transfer just published a non-empty available
         // list for this same locally owned page.
-        Ok(unsafe { AvailablePage::new_unchecked(page) })
+        Ok(unsafe { AvailablePage::new_unchecked(page.ptr()) })
     }
 
     /// Push a block freed by the owner onto the available list (LIFO reuse),
@@ -553,11 +596,11 @@ impl<'h> LocalPage<'h> {
     /// used-count transition.
     #[inline(always)]
     pub(crate) unsafe fn push_free_block(self, block: FreeBlock) -> (UsedBlockCount, Self) {
-        let page = self.page();
+        let page = self.held();
         #[cfg(rimalloc_model_trace)]
         let index =
-            crate::allocator::model_trace::block_index(page, block.as_ptr().as_ptr().cast());
-        let free = unsafe { page.free() };
+            crate::allocator::model_trace::block_index(page.ptr(), block.as_ptr().as_ptr().cast());
+        let free = page.free();
         let new_free = unsafe { free.push(&self, block) };
         let used = unsafe {
             self.publish_recycled_available(new_free);
@@ -569,10 +612,10 @@ impl<'h> LocalPage<'h> {
             } else {
                 used
             };
-            page.set_used(used);
+            page.ptr().set_used(used);
             used
         };
-        model_event!(Free, page.as_ptr().addr(), index, used.get());
+        model_event!(Free, page.ptr().as_ptr().addr(), index, used.get());
         (used, self)
     }
 }
@@ -604,12 +647,12 @@ impl AbandonedPage {
     /// The consumed abandoned witness carries the live atomic-field protocol.
     #[inline(always)]
     pub(crate) fn try_claim_ownership(self) -> Result<OwnedAbandonedPage, AbandonedPage> {
-        let page = self.page();
-        let atomic = unsafe { page.thread_free_cell() };
+        let page = self.page_ref();
+        let atomic = unsafe { page.ptr().thread_free_cell() };
         // SAFETY: the consumed abandoned witness keeps this atomic field live
         // and permits only its atomic ownership transition.
         if atomic.claim_ownership() {
-            Ok(unsafe { OwnedAbandonedPage::new_unchecked(page) })
+            Ok(unsafe { OwnedAbandonedPage::new_unchecked(page.ptr()) })
         } else {
             Err(self)
         }
@@ -617,7 +660,7 @@ impl AbandonedPage {
 
     #[inline(always)]
     pub(crate) fn remote_free_page(self) -> ForeignPage {
-        unsafe { ForeignPage::new_unchecked(self.page()) }
+        unsafe { ForeignPage::new_unchecked(self.page_ref().ptr()) }
     }
 }
 
@@ -634,12 +677,12 @@ impl OwnedAbandonedPage {
     pub(crate) fn try_mark_all_free(
         self,
     ) -> Result<AllFreePage<'static, Abandoned>, OwnedAbandonedPage> {
-        let page = self.page();
-        if unsafe { page.all_free() } {
+        let page = self.held();
+        if page.all_free() {
             Ok(AllFreePage {
                 _heap: PhantomData,
                 page: PageHandle {
-                    ptr: page,
+                    ptr: page.ptr(),
                     _state: PhantomData,
                 },
             })
@@ -713,7 +756,7 @@ impl<'h> AbandonedDisposition<'h> {
         match self {
             Self::StillAbandoned | Self::Mapped => {}
             Self::Reclaimed(page) => {
-                let _ = page.page();
+                let _ = page.held();
             }
             Self::Destroyed(page) => {
                 let _ = page.page();

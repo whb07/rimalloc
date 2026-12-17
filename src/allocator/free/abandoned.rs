@@ -58,33 +58,25 @@ impl OwnedAbandonedPage {
     unsafe fn try_reabandon_mapped<'h>(self) -> Result<AbandonedDisposition<'h>, Self> {
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::reabandon_attempt();
-        let page_ptr = self.page();
-        // SAFETY: the unique claimed witness keeps the initialized used/reserved
-        // fields live and stable while protocol remote publication may continue.
-        if unsafe { page_ptr.is_mostly_used() } {
+        let page_ptr = self.held();
+        if page_ptr.is_mostly_used() {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::reabandon_fail_mostly_used();
             return Err(self);
         }
-        // SAFETY: the contract keeps this claimed page's MemId field initialized,
-        // readable, and stable through the classification and possible transition.
-        let memid = unsafe { page_ptr.memid() };
+        let memid = page_ptr.memid();
         let Some(arena_memid) = memid.as_arena() else {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::reabandon_fail_non_arena();
             return Err(self);
         };
-        // SAFETY: the unique claim keeps the atomic owner/flag word live; protocol
-        // remote-head publication does not change its mapped-abandoned flag.
-        if unsafe { page_ptr.is_abandoned_mapped() } {
+        if page_ptr.is_abandoned_mapped() {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::reabandon_fail_already_mapped();
             return Err(self);
         }
 
-        // SAFETY: the claimed page is initialized and count-stable. The preceding
-        // mostly-used rejection excludes a full page.
-        alloc_debug_assert!(!unsafe { page_ptr.is_full() });
+        alloc_debug_assert!(!page_ptr.is_full());
         // SAFETY: the retained unique claim, decoded matching arena MemId, stable
         // backing/map/heap state, and callback obligations establish the complete
         // consuming reabandon transaction. Failure returns the same witness.
@@ -126,11 +118,11 @@ impl OwnedAbandonedPage {
         // initialized state and atomic thread-free field live. Snapshot the atomic
         // field only after validating the exact abandoned, owned, non-all-free state.
         let atomic_tf = unsafe {
-            let page_ptr = self.page();
+            let page_ptr = self.held();
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
             alloc_debug_assert!(!page_ptr.all_free());
-            page_ptr.thread_free_cell()
+            page_ptr.ptr().thread_free_cell()
         };
 
         #[cfg(feature = "bench-diagnostics")]
@@ -195,10 +187,8 @@ impl OwnedAbandonedPage {
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::abandoned_reclaim_attempt();
 
-        // SAFETY: the unique claimed page remains live with stable owner, used count, geometry,
-        // MemId, and associated-heap metadata while this epoch validates its invariants.
-        let page_ptr = unsafe {
-            let page_ptr = self.page();
+        let page_ptr = {
+            let page_ptr = self.held();
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
             alloc_debug_assert!(!page_ptr.all_free());
@@ -218,7 +208,7 @@ impl OwnedAbandonedPage {
         // SAFETY: the claimed page's associated-heap field remains live and stable. A returned
         // heap remains initialized and current-thread local through the reclaim decision and
         // transition.
-        let Some(associated) = (unsafe { page_ptr.associated_theap_peek() }) else {
+        let Some(associated) = (unsafe { page_ptr.ptr().associated_theap_peek() }) else {
             #[cfg(feature = "bench-diagnostics")]
             bench_diagnostics::abandoned_reclaim_fail_no_theap();
             return Err(self);
@@ -318,11 +308,8 @@ impl OwnedAbandonedPage {
         self,
         published: PublishedRemoteHead,
     ) -> AbandonedDisposition<'h> {
-        // SAFETY: the unique claim keeps this page's initialized state, backing,
-        // owner word, and block-size field live and stable while protocol remote
-        // pushes may prepend to the published chain.
-        let (page_ptr, block_size_typed) = unsafe {
-            let page_ptr = self.page();
+        let (page_ptr, block_size_typed) = {
+            let page_ptr = self.held();
             let block_size = page_ptr.block_size();
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.is_abandoned());
@@ -358,15 +345,11 @@ impl OwnedAbandonedPage {
 
         let reclaim_on_free = options::reclaim_on_free_mode();
         if DEBUG_MODE {
-            // SAFETY: the retained unique claim keeps the page's initialized flags
-            // and counts readable for these debug-only consistency checks.
-            unsafe {
-                if page_ptr.is_singleton() {
-                    alloc_debug_assert!(page_ptr.all_free());
-                }
-                if page_ptr.is_full() {
-                    alloc_debug_assert!(page_ptr.is_mostly_used());
-                }
+            if page_ptr.is_singleton() {
+                alloc_debug_assert!(page_ptr.all_free());
+            }
+            if page_ptr.is_full() {
+                alloc_debug_assert!(page_ptr.is_mostly_used());
             }
         }
 

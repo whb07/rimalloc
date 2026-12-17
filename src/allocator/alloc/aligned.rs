@@ -380,8 +380,8 @@ impl ThreadHeapProbe<'_> {
             let padded = layout.padded();
             let available = unsafe { theap.available_small_page(padded) };
             if let Some((local, available)) = available {
-                let page_ptr = available.page();
-                let free = unsafe { page_ptr.free_raw() };
+                let page_ptr = available.held();
+                let free = page_ptr.free_raw();
                 if free.addr().wrapping_add(offset) & align_mask == 0 {
                     // SAFETY: `available` came from `theap`'s direct cache in
                     // this exclusive local allocation epoch; its padded size fits the

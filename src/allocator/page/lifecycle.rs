@@ -158,7 +158,7 @@ impl<S> OwnedAbandonedPage<S> {
     pub(crate) unsafe fn collect_remote_tail(&self, remote_head: PublishedRemoteHead) {
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::page_free_collect_partly_call(false);
-        let page_ptr = self.page();
+        let page_ptr = self.held();
         let head = remote_head.head();
 
         // SAFETY: the claimed abandoned owner and exact published head exclude a
@@ -181,8 +181,8 @@ impl<S> OwnedAbandonedPage<S> {
         };
         model_event!(
             Partly,
-            page_ptr.as_ptr().addr(),
-            crate::allocator::model_trace::used(page_ptr)
+            page_ptr.ptr().as_ptr().addr(),
+            crate::allocator::model_trace::used(page_ptr.ptr())
         );
 
         remote_head.leave_published();
@@ -194,7 +194,7 @@ impl<S> OwnedAbandonedPage<S> {
         unsafe {
             if page_ptr.used().get() == 1 {
                 alloc_debug_assert!(page_ptr.thread_free_head() == Some(head));
-                alloc_debug_assert!(block_next(page_ptr, head).is_null());
+                alloc_debug_assert!(block_next(page_ptr.ptr(), head).is_null());
                 #[cfg(feature = "bench-diagnostics")]
                 bench_diagnostics::page_free_collect_partly_final_collect();
                 self.collect_free_lists(false);

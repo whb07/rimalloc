@@ -912,7 +912,7 @@ impl HeapToken<'_> {
                 stats.pages_abandoned.decrease(1);
                 OwnedAbandonedPage::arena_claimed_unchecked(page)
             };
-            let page_ptr = owned_page.page();
+            let page_ptr = owned_page.held();
             // SAFETY: the owned claim keeps this abandoned page's local and
             // remote free-list metadata live through collection.
             unsafe { owned_page.collect_free_lists(false) };
@@ -921,9 +921,7 @@ impl HeapToken<'_> {
                     .slices_free()
                     .all_clear(slice_index, slice_count_usize)
             );
-            // SAFETY: claimed ownership stabilizes the initialized page
-            // commitment field for this assertion-only snapshot.
-            let committed = unsafe { page_ptr.slice_committed() };
+            let committed = page_ptr.slice_committed();
             alloc_debug_assert!(
                 committed.is_some()
                     || arena
@@ -935,7 +933,9 @@ impl HeapToken<'_> {
             // backing through these assertion-only metadata reads.
             unsafe {
                 alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
-                alloc_debug_assert!(page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr));
+                alloc_debug_assert!(
+                    page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr.ptr())
+                );
                 alloc_debug_assert!(page_ptr.block_size().get() == block_size.get());
                 alloc_debug_assert!(!page_ptr.is_full());
             }
@@ -1495,7 +1495,7 @@ impl<'h, S> AllFreePage<'h, S> {
         self,
         current_theap: Option<ThreadHeapLocal<'_>>,
     ) -> DestroyedPage {
-        let page_ptr = self.page();
+        let page_ptr = self.held();
 
         // SAFETY: the claimed page keeps its initialized slice geometry live for
         // this assertion-only alignment check.
@@ -1504,26 +1504,27 @@ impl<'h, S> AllFreePage<'h, S> {
         // registration, counts, and links stable before publication removal.
         unsafe {
             alloc_debug_assert!(ptr_is_aligned(page_ptr.slice_start(), PAGE_ALIGN));
-            alloc_debug_assert!(page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr));
+            alloc_debug_assert!(
+                page_map::lookup(page_ptr.start().as_ptr()) == Some(page_ptr.ptr())
+            );
             alloc_debug_assert!(page_ptr.is_owned());
             alloc_debug_assert!(page_ptr.all_free());
             alloc_debug_assert!(page_ptr.is_abandoned());
-            alloc_debug_assert!(page_ptr.queue_next().is_none() && page_ptr.queue_prev().is_none());
+            alloc_debug_assert!(
+                page_ptr.ptr().queue_next().is_none() && page_ptr.queue_prev().is_none()
+            );
         }
-        // SAFETY: the page's initialized MemId remains stable through this arena
-        // classification before any publication is removed.
-        let arena_membership = if unsafe { page_ptr.memid().is_arena() } {
+        let arena_membership = if page_ptr.memid().is_arena() {
             // SAFETY: the caller-proven arena page retains its live heap, MemId,
             // arena table, and published start bit through the operation snapshot.
-            let membership = unsafe { PageArenaMembership::from_page(page_ptr).unwrap_unchecked() };
+            let membership =
+                unsafe { PageArenaMembership::from_page(page_ptr.ptr()).unwrap_unchecked() };
             Some(membership)
         } else {
             None
         };
 
-        // SAFETY: the claimed initialized page keeps its block-size classification
-        // stable while selecting the accounting bin before publication removal.
-        let stats_bin = unsafe { page_ptr.stats_bin() };
+        let stats_bin = page_ptr.stats_bin();
         if let Some(current_theap) = current_theap {
             // SAFETY: the supplied current-thread stats owner remains live and
             // exclusively mutable; preserve bin-before-pages decrement order.
@@ -1533,9 +1534,7 @@ impl<'h, S> AllFreePage<'h, S> {
                 stats.pages.decrease(1);
             }
         } else {
-            // SAFETY: the page's initialized heap association remains live and
-            // stable while selecting the atomic statistics owner.
-            let heap = unsafe { page_ptr.heap() };
+            let heap = page_ptr.heap();
             // SAFETY: the owning heap's atomic statistics remain live; preserve
             // bin-before-pages decrement order under the MT protocol.
             unsafe {
@@ -1548,12 +1547,10 @@ impl<'h, S> AllFreePage<'h, S> {
         // SAFETY: the page's initialized full flag remains stable; short circuiting
         // preserves the original debug-gate-before-full-read order.
         if DEBUG_MODE
-            && !unsafe { page_ptr.is_full() }
+            && !page_ptr.is_full()
             && let Some(membership) = arena_membership.as_ref()
         {
-            // SAFETY: the live page's initialized block size remains stable while
-            // selecting the debug abandoned-bitmap bin.
-            let bin = bin_from_block_size(unsafe { page_ptr.block_size() });
+            let bin = bin_from_block_size(page_ptr.block_size());
             let arena = membership.arena();
             let range = membership.range();
             let slice_index = range.start_usize();
@@ -1578,10 +1575,10 @@ impl<'h, S> AllFreePage<'h, S> {
 
         // SAFETY: the page is still registered and the caller owns this terminal
         // transition; unregister it before clearing arena publication or backing.
-        model_event!(Release, page_ptr.as_ptr().addr());
-        unsafe { page_ptr.unregister_from_page_map() };
+        model_event!(Release, page_ptr.ptr().as_ptr().addr());
+        unsafe { page_ptr.ptr().unregister_from_page_map() };
         if crate::pal::HAS_TRANSPARENT_HUGE_PAGES && arena_membership.is_some() {
-            thp_pages_removed(unsafe { page_ptr.full_size() }.get());
+            thp_pages_removed(unsafe { page_ptr.ptr().full_size() }.get());
         }
         if let Some(membership) = arena_membership {
             let arena = membership.arena();
@@ -1592,10 +1589,8 @@ impl<'h, S> AllFreePage<'h, S> {
             // SAFETY: the validated membership identifies this live heap table and
             // published start bit; this is its single terminal clear.
             unsafe { ArenaPages::pages_bitmap(arena_pages) }.clear_bit(slice_index);
-            model_event!(@record_release_page page_ptr);
-            // SAFETY: the page metadata remains live after unregister and before
-            // backing release; preserve the committed-size read after page-bit clear.
-            if let Some(committed) = unsafe { page_ptr.slice_committed() } {
+            model_event!(@record_release_page page_ptr.ptr());
+            if let Some(committed) = page_ptr.slice_committed() {
                 // SAFETY: the decoded arena range bounds `committed`; publish
                 // committed coverage and reconcile tail stats after clearing the page bit.
                 // Negative control for the trace replay: forget the on-demand commits.
@@ -1610,7 +1605,7 @@ impl<'h, S> AllFreePage<'h, S> {
             }
             // SAFETY: every arena page stores separated metadata in `pages_meta`;
             // clear its block size immediately before releasing the backing.
-            unsafe { page_ptr.set_block_size_raw(0) };
+            unsafe { page_ptr.ptr().set_block_size_raw(0) };
         }
         // SAFETY: all registration and arena publication has been removed in the
         // required order. Materialize slice start, full size, then MemId in the
@@ -1619,7 +1614,7 @@ impl<'h, S> AllFreePage<'h, S> {
         unsafe {
             free_slices(
                 page_ptr.slice_start(),
-                page_ptr.full_size().get(),
+                page_ptr.ptr().full_size().get(),
                 page_ptr.memid(),
             );
             self.into_destroyed_after_arena_free()

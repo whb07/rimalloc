@@ -426,7 +426,7 @@ fn abandoned_claim_ownership_uses_thread_free_ownership_bit() {
         let abandoned = abandoned
             .try_claim_ownership()
             .expect_err("owned thread-free word returns the abandoned capability");
-        assert_eq!(abandoned.page().as_ptr(), page.as_ptr());
+        assert_eq!(abandoned.page_ref().ptr().as_ptr(), page.as_ptr());
     });
 }
 
@@ -455,7 +455,7 @@ fn abandoned_mapped_classification_remains_distinct() {
     with_page(abandoned.raw(), |page| unsafe {
         match page.snapshot_free_route(current) {
             FreeRouteSnapshot::Abandoned(abandoned_page) => {
-                assert_eq!(abandoned_page.page().as_ptr(), page.as_ptr());
+                assert_eq!(abandoned_page.page_ref().ptr().as_ptr(), page.as_ptr());
             }
             FreeRouteSnapshot::AbandonedMapped(_) => {
                 panic!("abandoned classified as abandoned-mapped")

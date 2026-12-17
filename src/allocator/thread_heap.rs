@@ -980,19 +980,13 @@ impl HeapToken<'_> {
             local_page.collect_free_lists(collect >= CollectMode::Force);
             local_page
         };
-        let page_ptr = local_page.page();
+        let page_ptr = local_page.held();
 
-        // SAFETY: collection has completed and the caller-owned page metadata and
-        // used/free-list state remain stable for this release predicate.
-        if unsafe { page_ptr.all_free() } {
+        if page_ptr.all_free() {
             let force = collect >= CollectMode::Force;
             // Preserve the original short circuit: forced collection does not read
             // the retirement countdown.
-            let release = force || {
-                // SAFETY: the page remains live and exclusively locally owned,
-                // so its initialized retirement countdown is stable here.
-                unsafe { page_ptr.retire_expire().is_none() }
-            };
+            let release = force || { page_ptr.retire_expire().is_none() };
             if release {
                 match local_page.classify() {
                     LocalClass::Full(full) => {

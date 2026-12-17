@@ -314,19 +314,23 @@ impl<'h> LocalPage<'h> {
     /// incompatible reentry that mutates this page or heap, and must not unwind.
     #[inline(always)]
     unsafe fn free_block(self, block_wrapper: BlockForFree, mode: LocalFreeMode) {
-        let page_ptr = self.page();
+        let page_ptr = self.held();
         let block_ptr = block_wrapper.block();
         let block = block_ptr.as_ptr();
         let was_guarded = block_wrapper.is_guarded();
         let check_full = mode.check_full();
 
-        let is_double_free = unsafe { page_ptr.check_double_free(block_ptr) };
+        let is_double_free = unsafe { page_ptr.ptr().check_double_free(block_ptr) };
         if is_double_free {
             return;
         }
-        unsafe { page_ptr.account_and_track_free(block_ptr, was_guarded) };
+        unsafe {
+            page_ptr
+                .ptr()
+                .account_and_track_free(block_ptr, was_guarded)
+        };
         if !TRACK_ENABLED && DEBUG_MODE && !was_guarded {
-            let block_size = unsafe { page_ptr.block_size().get() };
+            let block_size = page_ptr.block_size().get();
             unsafe {
                 pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, block_size);
             }
@@ -358,14 +362,14 @@ impl ForeignPage {
     /// reentry that mutates this block or page, and must not unwind.
     #[inline]
     pub(crate) unsafe fn free_block(self, block_wrapper: BlockForFree) {
-        let page_ptr = self.page();
+        let page_ptr = self.page_ref();
         let bp = block_wrapper.block();
         let block = bp.as_ptr();
         let was_guarded = block_wrapper.is_guarded();
 
-        unsafe { page_ptr.account_and_track_free(bp, was_guarded) };
+        unsafe { page_ptr.ptr().account_and_track_free(bp, was_guarded) };
         if !TRACK_ENABLED && DEBUG_MODE && !was_guarded {
-            let usable = unsafe { page_ptr.usable_size_of(bp, false).get() };
+            let usable = unsafe { page_ptr.ptr().usable_size_of(bp, false).get() };
             let dbgsize = usable.min(MIB);
             unsafe {
                 pal::memset_fast(block.cast::<u8>(), DEBUG_FREED_BYTE, dbgsize);
@@ -375,7 +379,9 @@ impl ForeignPage {
         match unsafe { self.push_remote_free(bp) } {
             RemoteFreeTransition::Published => {}
             RemoteFreeTransition::ClaimedAbandoned { page: owned, head } => {
-                alloc_debug_assert!(unsafe { page_ptr.is_abandoned() });
+                // The push ended this thread's use of the page as a remote
+                // freer; it now reads the page through the claim it won.
+                alloc_debug_assert!(owned.held().is_abandoned());
                 unsafe { owned.collect_after_remote_free(head).discard() };
             }
         }
@@ -751,10 +757,10 @@ impl ValidatedFree {
                 // Negative control for the trace replay: free one block of an abandoned page as if
                 // this thread owned it (on a page with other live blocks, so nothing else runs).
                 #[cfg(rimalloc_model_trace_mutant = "abandoned-local-free")]
-                if crate::allocator::model_trace::used(abandoned_page.page()) > 2
+                if crate::allocator::model_trace::used(abandoned_page.page_ref().ptr()) > 2
                     && crate::allocator::model_trace::mutate_once()
                 {
-                    let local = unsafe { LocalPage::new_unchecked(abandoned_page.page()) };
+                    let local = unsafe { LocalPage::new_unchecked(abandoned_page.page_ref().ptr()) };
                     unsafe { local.free_block(block, LocalFreeMode::TrackOnly) };
                     return;
                 }

@@ -2,7 +2,7 @@
 # Check the Lean model in formal/: every theorem builds, and nothing is assumed.
 #
 #   scripts/check-formal.sh            lake build + no sorry/admit/axiom + spec tables current
-#   scripts/check-formal.sh --explore  also the bounded explorer (its four parts in parallel)
+#   scripts/check-formal.sh --explore  also the bounded explorer (its five parts in parallel)
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd_repo_root
@@ -51,8 +51,9 @@ if ((explore)); then
   heap_log="$(mktemp)"
   commit_log="$(mktemp)"
   bitmap_log="$(mktemp)"
-  trap 'rm -f "$core_log" "$heap_log" "$commit_log" "$bitmap_log"' EXIT
-  printf '+ lake exe explore --core-only & --heap-only & --commit-only & --bitmap-only\n'
+  lifecycle_log="$(mktemp)"
+  trap 'rm -f "$core_log" "$heap_log" "$commit_log" "$bitmap_log" "$lifecycle_log"' EXIT
+  printf '+ lake exe explore --core-only & --heap-only & --commit-only & --bitmap-only & --lifecycle-only\n'
   lake exe explore --core-only >"$core_log" 2>&1 &
   core_pid=$!
   lake exe explore --heap-only >"$heap_log" 2>&1 &
@@ -61,16 +62,19 @@ if ((explore)); then
   commit_pid=$!
   lake exe explore --bitmap-only >"$bitmap_log" 2>&1 &
   bitmap_pid=$!
+  lake exe explore --lifecycle-only >"$lifecycle_log" 2>&1 &
+  lifecycle_pid=$!
   status=0
   wait "$core_pid" || status=1
   wait "$heap_pid" || status=1
   wait "$commit_pid" || status=1
   wait "$bitmap_pid" || status=1
+  wait "$lifecycle_pid" || status=1
   # One line per check; the traces under each are left in the full logs.
-  grep -hE '^\s*\[' "$core_log" "$heap_log" "$commit_log" "$bitmap_log"
+  grep -hE '^\s*\[' "$core_log" "$heap_log" "$commit_log" "$bitmap_log" "$lifecycle_log"
   if ((status)); then
     printf 'error: the explorer failed; full logs:\n' >&2
-    cat "$core_log" "$heap_log" "$commit_log" "$bitmap_log" >&2
+    cat "$core_log" "$heap_log" "$commit_log" "$bitmap_log" "$lifecycle_log" >&2
     exit 1
   fi
 fi

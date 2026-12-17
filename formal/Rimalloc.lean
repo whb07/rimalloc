@@ -21,3 +21,5 @@ import Rimalloc.Model.Bitmap
 import Rimalloc.Proofs.Bitmap
 import Rimalloc.Spec.Arith
 import Rimalloc.Spec.Tables
+import Rimalloc.Model.Lifecycle
+import Rimalloc.Proofs.Lifecycle

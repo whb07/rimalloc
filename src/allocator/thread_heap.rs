@@ -13,6 +13,7 @@ use crate::allocator::config::{BIN_COUNT, BIN_FULL, PAGES_DIRECT};
 use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc, SubprocPtr};
 use crate::allocator::init::{default_theap, empty_page, empty_theap, subproc_stats};
 use crate::allocator::memid::MemId;
+use crate::allocator::model_trace::model_event;
 use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::page::{
     AvailablePage, FullPageQueue, LocalPage, NormalPageQueue, Page, PagePtr, PageQueue,
@@ -1275,6 +1276,7 @@ impl ThreadHeapPtr {
             }
             self.set_page_count(0);
             self.set_retired_bounds(BIN_FULL, 0);
+            model_event!(LTeardown, theap.addr());
         }
     }
 

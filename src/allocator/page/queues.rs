@@ -8,6 +8,7 @@ use super::model::{Page, PagePtr};
 use super::{ActivePage, FullPage};
 use crate::allocator::config::{BIN_FULL, LARGE_MAX_OBJ_SIZE, SMALL_SIZE_MAX};
 use crate::allocator::init::empty_page;
+use crate::allocator::model_trace::model_event;
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{BlockSize, DirectBin};
 use crate::allocator::thread_heap::{ThreadHeapLocal, ThreadHeapPtr, ThreadScope};
@@ -510,6 +511,9 @@ impl QueuedPage<NormalQueue> {
         unsafe {
             to.ptr().enqueue_from(self.queue, self.page);
             self.page.set_in_full(true);
+            model_event!(@lpage LToFull, self.page);
+            model_event!(@lqueue self.page.theap(), self.queue);
+            model_event!(@lqueue self.page.theap(), to.ptr());
             FullPage::new_unchecked(self.page)
         }
     }
@@ -561,6 +565,9 @@ impl QueuedPage<FullQueue> {
         unsafe {
             to.ptr().enqueue_from(self.queue, self.page);
             self.page.set_in_full(false);
+            model_event!(@lpage LUnfull, self.page);
+            model_event!(@lqueue self.page.theap(), self.queue);
+            model_event!(@lqueue self.page.theap(), to.ptr());
             ActivePage::new_unchecked(self.page)
         }
     }
@@ -629,6 +636,16 @@ impl PageQueuePtr {
             } else {
                 self.set_first(Some(page));
                 self.set_last(Some(page));
+                // The broken build skips one sync that matters: a small size
+                // class's queue, which the direct cache publishes.
+                #[cfg(rimalloc_model_trace_mutant = "skip-direct-sync")]
+                if self
+                    .block_size()
+                    .is_some_and(|size| size.get() <= SMALL_SIZE_MAX)
+                    && crate::allocator::model_trace::mutate_once()
+                {
+                    return false;
+                }
                 true
             }
         }
@@ -676,6 +693,8 @@ impl PageQueuePtr {
             theap_ptr.dec_page_count();
             self.decrement_count();
             page_ptr.set_in_full(false);
+            model_event!(@lpage LRemove, page_ptr);
+            model_event!(@lqueue theap_ptr, self);
         }
     }
 
@@ -809,6 +828,8 @@ impl ThreadHeapLocal<'_> {
                 self.ptr().sync_direct_cache(queue);
             }
             self.ptr().inc_page_count();
+            model_event!(@lpage LPush, page, self.ptr().queue_index(queue), at_end);
+            model_event!(@lqueue self.ptr(), queue);
         }
     }
 

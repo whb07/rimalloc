@@ -1,5 +1,6 @@
 import Rimalloc.Trace
 import Rimalloc.CommitTrace
+import Rimalloc.LifecycleTrace
 
 /-!
 # `lake exe replay`
@@ -57,7 +58,8 @@ def run (lines : Array String) (checkNormalize : Bool) : Except String Nat := do
   let evs ← parse lines
   let n ← replay evs checkNormalize
   let m ← (Rimalloc.CommitTrace.replay evs).mapError (s!"commit model: " ++ ·)
-  return n + m
+  let k ← (Rimalloc.LifecycleTrace.replay evs).mapError (s!"queue model: " ++ ·)
+  return n + m + k
 
 /-- Commit-model traces: one the model must accept, and broken ones. -/
 def goodCommit : List String := [
@@ -91,6 +93,34 @@ def badCommit : List (String × List String) := [
     "4 0 crelease 0x9000 1 0", "5 0 csched 0x9000 1 2 2", "6 0 cfree 0x9000 1 2",
     "7 0 cclaim 0x9000 1 2 1", "8 0 csetup 0x9000 1 1 0", "9 1 cpclaim 0x9000 1 2"])]
 
+/-- Page-queue traces (`l…` events): one the model must accept, and broken
+ones. Heap 0x5000; queue 1 is a small size class, 74 the full queue. -/
+def goodQueues : List String := [
+  "1 0 lpush 0x5000 0xA000 0 0 1 0", "2 0 lobs 0x5000 1 1 0xA000 0xA000 1",
+  "3 0 lpush 0x5000 0xB000 0 0 1 1", "4 0 lobs 0x5000 1 2 0xA000 0xA000 2",
+  "5 0 lselect 0x5000 0xB000 0 0", "6 0 lobs 0x5000 1 2 0xB000 0xB000 2",
+  "7 0 ltofull 0x5000 0xB000 1 0", "8 0 lobs 0x5000 1 1 0xA000 0xA000 2",
+  "9 0 lobs 0x5000 74 1 0xB000 0 2",
+  "10 0 lunfull 0x5000 0xB000 0 0", "11 0 lobs 0x5000 74 0 0 0 2",
+  "12 0 lobs 0x5000 1 2 0xA000 0xA000 2",
+  "13 0 lremove 0x5000 0xA000 0 0", "14 0 lobs 0x5000 1 1 0xB000 0xB000 1",
+  "15 0 lretire 0x5000 0xB000 0 16", "16 0 lretire 0x5000 0xB000 0 15",
+  "17 0 lretire 0x5000 0xB000 0 0", "18 0 lremove 0x5000 0xB000 0 0",
+  "19 0 lobs 0x5000 1 0 0 0 0", "20 0 lteardown 0x5000"]
+
+def badQueues : List (String × List String) := [
+  ("the in-full flag stays set after unfull", [
+    "1 0 lpush 0x5000 0xA000 0 0 1 0", "2 0 ltofull 0x5000 0xA000 1 0",
+    "3 0 lunfull 0x5000 0xA000 1 0"]),
+  ("a page that joins an empty queue is not in the direct cache", [
+    "1 0 lpush 0x5000 0xA000 0 0 1 1", "2 0 lobs 0x5000 1 1 0xA000 0 1"]),
+  ("a queue count that disagrees with the model", [
+    "1 0 lpush 0x5000 0xA000 0 0 1 0", "2 0 lobs 0x5000 1 2 0xA000 0xA000 1"]),
+  ("selecting a page the heap does not own", ["1 0 lselect 0x5000 0xA000 0 0"]),
+  ("retiring a page that shares its queue", [
+    "1 0 lpush 0x5000 0xA000 0 0 1 0", "2 0 lpush 0x5000 0xB000 0 0 1 0",
+    "3 0 lretire 0x5000 0xA000 0 16"])]
+
 def selfTest : IO UInt32 := do
   let mut failed := false
   match run good.toArray true with
@@ -103,7 +133,12 @@ def selfTest : IO UInt32 := do
   | .error msg =>
     failed := true
     IO.println s!"  [FAIL] the good commit trace is rejected:\n{msg}"
-  for (why, lines) in bad ++ badCommit do
+  match run goodQueues.toArray false with
+  | .ok n => IO.println s!"  [ok] the good page-queue trace replays ({n} model steps)"
+  | .error msg =>
+    failed := true
+    IO.println s!"  [FAIL] the good page-queue trace is rejected:\n{msg}"
+  for (why, lines) in bad ++ badCommit ++ badQueues do
     match run lines.toArray true with
     | .ok _ =>
       failed := true

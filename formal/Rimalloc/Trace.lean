@@ -115,6 +115,9 @@ def arity : String → Option Nat
   | "cclaim" | "csetup" | "csched" => some 4
   | "crun" => some 5
   | "cextend" | "crelease" | "cfree" | "cpclaim" | "cpfree" => some 3
+  | "lpush" | "lobs" => some 6
+  | "lretire" | "lselect" | "ltofull" | "lunfull" | "lremove" => some 4
+  | "lteardown" => some 1
   | "init" => some 7
   | "alloc" | "free" | "adjust" | "push" => some 3
   | "collect" | "extend" => some 3
@@ -554,10 +557,14 @@ def isCommitOp (op : String) : Bool :=
   op ∈ ["carena", "cclaim", "crun", "csetup", "cextend", "crelease", "csched", "cfree",
         "cpclaim", "cpfree"]
 
+/-- Whether an event belongs to the queue model (`Rimalloc.LifecycleTrace`). -/
+def isLifecycleOp (op : String) : Bool :=
+  op ∈ ["lpush", "lselect", "ltofull", "lunfull", "lremove", "lretire", "lteardown", "lobs"]
+
 /-- Replay a whole trace's page-protocol events. On success, the number of
 model actions taken. -/
 def replay (evs : Array Ev) (checkNormalize : Bool) : Except String Nat := do
-  let evs := evs.filter fun e => !isCommitOp e.op
+  let evs := evs.filter fun e => !isCommitOp e.op && !isLifecycleOp e.op
   let sh := shape evs
   let inst := sh.inst
   let init := tabulate inst State.init

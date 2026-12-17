@@ -30,6 +30,18 @@ macro_rules! model_event {
         #[cfg(rimalloc_model_trace)]
         $crate::allocator::model_trace::record_release($memid, $committed);
     };
+    (@lpage $op:ident, $page:expr $(, $arg:expr)* $(,)?) => {
+        #[cfg(rimalloc_model_trace)]
+        $crate::allocator::model_trace::record_page_event(
+            $crate::allocator::model_trace::Op::$op,
+            $page,
+            &[$(($arg) as usize),*],
+        );
+    };
+    (@lqueue $theap:expr, $queue:expr) => {
+        #[cfg(rimalloc_model_trace)]
+        $crate::allocator::model_trace::record_queue($theap, $queue);
+    };
     ($op:ident $(, $arg:expr)* $(,)?) => {
         #[cfg(rimalloc_model_trace)]
         $crate::allocator::model_trace::record(
@@ -48,7 +60,8 @@ pub(crate) mod recorder {
     use core::fmt;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use crate::allocator::page::{PageBlockLayout, PagePtr};
+    use crate::allocator::page::{PageBlockLayout, PagePtr, PageQueuePtr};
+    use crate::allocator::thread_heap::ThreadHeapPtr;
 
     /// The model operations, named as in the trace format.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,10 +97,18 @@ pub(crate) mod recorder {
         CFree,
         CPClaim,
         CPFree,
+        LPush,
+        LSelect,
+        LToFull,
+        LUnfull,
+        LRemove,
+        LRetire,
+        LTeardown,
+        LObs,
     }
 
     impl Op {
-        const ALL: [Self; 30] = [
+        const ALL: [Self; 38] = [
             Self::Init,
             Self::Release,
             Self::Alloc,
@@ -118,6 +139,14 @@ pub(crate) mod recorder {
             Self::CFree,
             Self::CPClaim,
             Self::CPFree,
+            Self::LPush,
+            Self::LSelect,
+            Self::LToFull,
+            Self::LUnfull,
+            Self::LRemove,
+            Self::LRetire,
+            Self::LTeardown,
+            Self::LObs,
         ];
 
         const fn name(self) -> &'static str {
@@ -152,6 +181,14 @@ pub(crate) mod recorder {
                 Self::CFree => "cfree",
                 Self::CPClaim => "cpclaim",
                 Self::CPFree => "cpfree",
+                Self::LPush => "lpush",
+                Self::LSelect => "lselect",
+                Self::LToFull => "ltofull",
+                Self::LUnfull => "lunfull",
+                Self::LRemove => "lremove",
+                Self::LRetire => "lretire",
+                Self::LTeardown => "lteardown",
+                Self::LObs => "lobs",
             }
         }
     }
@@ -173,7 +210,8 @@ pub(crate) mod recorder {
     /// (`rimalloc_model_trace_mutant`) break one operation, once.
     #[cfg(any(
         rimalloc_model_trace_mutant = "abandoned-local-free",
-        rimalloc_model_trace_mutant = "lost-free-count"
+        rimalloc_model_trace_mutant = "lost-free-count",
+        rimalloc_model_trace_mutant = "skip-direct-sync"
     ))]
     pub(crate) fn mutate_once() -> bool {
         static DONE: AtomicBool = AtomicBool::new(false);
@@ -267,6 +305,56 @@ pub(crate) mod recorder {
                 ],
             );
         }
+    }
+
+    /// Record a page-queue event (`l…`) for `page`: its heap, the page, its
+    /// in-full flag and retire countdown after the operation, then `extra`.
+    pub(crate) fn record_page_event(op: Op, page: PagePtr, extra: &[usize]) {
+        let mut args = [0usize; MAX_ARGS];
+        // SAFETY: trace builds call this only on live page metadata, right
+        // after a queue operation of its owning heap.
+        unsafe {
+            args[0] = page.theap_raw().addr();
+            args[2] = usize::from(page.is_in_full());
+            args[3] = page.retire_expire().map_or(0, |r| usize::from(r.get()));
+        }
+        args[1] = page.as_ptr().addr();
+        args[4..4 + extra.len()].copy_from_slice(extra);
+        record(op, &args[..4 + extra.len()]);
+    }
+
+    /// Record `lobs`: queue `queue` of `theap` as Rust sees it (count, first
+    /// page, direct-cache page; 0 for none or the empty page), and the heap's
+    /// page count.
+    pub(crate) fn record_queue(theap: ThreadHeapPtr, queue: PageQueuePtr) {
+        use crate::allocator::config::SMALL_SIZE_MAX;
+        use crate::allocator::init::empty_page;
+        use crate::allocator::page::bins::direct_bin_from_size;
+        // SAFETY: trace builds call this only on the live owning heap and one
+        // of its queues, right after a queue operation.
+        let args = unsafe {
+            let index = queue.as_ptr().offset_from(theap.page_queues_base()) as usize;
+            let direct = match queue.block_size() {
+                Some(size) if size.get() <= SMALL_SIZE_MAX => {
+                    let page = theap.direct_page(direct_bin_from_size(size.get()));
+                    if page == empty_page() {
+                        0
+                    } else {
+                        page.as_ptr().addr()
+                    }
+                }
+                _ => 0,
+            };
+            [
+                theap.as_ptr().addr(),
+                index,
+                queue.count(),
+                queue.first().map_or(0, |p| p.as_ptr().addr()),
+                direct,
+                theap.page_count(),
+            ]
+        };
+        record(Op::LObs, &args);
     }
 
     /// Record `crelease` for a page given back to its arena.
@@ -379,6 +467,9 @@ pub(crate) mod recorder {
     const fn arity(op: Op) -> usize {
         match op {
             Op::CArena => 8,
+            Op::LPush | Op::LObs => 6,
+            Op::LSelect | Op::LToFull | Op::LUnfull | Op::LRemove | Op::LRetire => 4,
+            Op::LTeardown => 1,
             Op::CClaim | Op::CSetup | Op::CSched => 4,
             Op::CRun => 5,
             Op::CExtend | Op::CRelease | Op::CFree | Op::CPClaim | Op::CPFree => 3,

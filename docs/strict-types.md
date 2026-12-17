@@ -50,7 +50,10 @@ domain's model; the sealed public C surface lives in `include/rimalloc.h` and
   any of them runs. Methods that only read the heap, or only create and touch a
   new page (`alloc_page_from_arenas`, `alloc_huge_page`), are safe. Making the
   rest safe needs a non-`Copy` heap token that mutating methods borrow mutably
-  and page proofs borrow shared.
+  and page proofs borrow shared. `formal/Rimalloc/Proofs/Lifecycle.lean`
+  states the rule such a token enforces (`proofs_survive`): an operation on
+  one page keeps every page proof of every other page, so only operations
+  that may act on any page need exclusive access.
 - Fallible state transitions return the original capability on failure.
 - Raw compatibility entry points validate or classify input once before
   entering typed internal operations.

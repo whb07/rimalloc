@@ -331,6 +331,21 @@ can always take a step and finish with zero live pages remaining.
   (`pmap`, registered on `init` for `min(n, regSlices)` slices and cleared on
   release and destroy) and `PagePtr::block_start_for` (C:
   `_mi_page_ptr_unalign`) resolve every pointer the program holds to its block.
+- `Model/Lifecycle.lean` (L1.5, a thread heap's page queues; replayed by
+  `Rimalloc/LifecycleTrace.lean`):
+
+  | Lean | rimalloc (`src/allocator/page/queues.rs` unless noted) |
+  |---|---|
+  | `State.unlink`, `pushBack`, `pushFront`, `sync` | `unlink_node`, `push_back_node`, `push_front_node` with their callers' `sync_direct_cache` |
+  | `State.move` | `PageQueuePtr::enqueue_from` |
+  | `fresh`, `reclaim` | `push_page_front` (`alloc_fresh_page_for_queue`), `push_page_back` (`OwnedAbandonedPage::reclaim_for`) |
+  | `select` | `QueuedPage::move_to_front` and `reset_retire_expire` in `find_free_page` (`page.rs`) |
+  | `toFull`, `unfull` | `QueuedPage::into_full`, `QueuedPage::unfull` |
+  | `destroy`, `abandon` | `PageQueuePtr::remove` from `free_from_normal`, `free_from_full`, `PageForAbandon::abandon` (`page.rs`) |
+  | `retire`, `tick`, `unretire` | `set_retire_expire` (`page/model.rs`) from `AllFreePage::retire`, `collect_retired_pages` and the resets |
+  | `teardown` | `detach_pages_for_teardown` (`thread_heap.rs`) |
+  | `Proof` | `ActivePage`, `FullPage`, `QueuedPage<NormalQueue>`, `QueuedPage<FullQueue>`, `RetiredPage`, `OwnedAbandonedPage` |
+
 - `Spec/Arith.lean` (64-bit arithmetic; values checked by
   `src/allocator/spec_tables_tests.rs`):
 

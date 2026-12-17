@@ -397,7 +397,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(rimalloc_model_trace)");
     println!("cargo:rustc-check-cfg=cfg(loom)");
     println!(
-        "cargo:rustc-check-cfg=cfg(rimalloc_model_trace_mutant, values(\"abandoned-local-free\", \"lost-free-count\", \"skip-reconcile\"))"
+        "cargo:rustc-check-cfg=cfg(rimalloc_model_trace_mutant, values(\"abandoned-local-free\", \"lost-free-count\", \"skip-reconcile\", \"skip-direct-sync\"))"
     );
     println!("cargo:rustc-check-cfg=cfg(rimalloc_osx_interpose)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_export_libc_aliases)");

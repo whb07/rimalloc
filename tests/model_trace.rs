@@ -4,7 +4,7 @@
 //! `scripts/check-model-trace.sh` builds it that way, runs it, and replays the
 //! trace it writes with `lake exe replay` (`formal/Rimalloc/Trace.lean`).
 //!
-//! It allocates only blocks of at least 1 KiB, so pages have few blocks and
+//! It allocates only blocks of at least 896 bytes, so pages have few blocks and
 //! the model instance stays small, and only through `Rimalloc` (heap destroy
 //! is not traced). All scenarios run in one test, in order, because the trace
 //! records the whole process.
@@ -19,7 +19,9 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rimalloc::Rimalloc;
 
-const SIZES: [usize; 6] = [1024, 1500, 2048, 4096, 8192, 24_000];
+/// The first size is a small size class (at most `SMALL_SIZE_MAX` = 1 KiB with
+/// debug padding), which the direct cache publishes.
+const SIZES: [usize; 6] = [896, 1500, 2048, 4096, 8192, 24_000];
 
 #[derive(Clone, Copy)]
 struct Block {

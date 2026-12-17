@@ -6,8 +6,9 @@
 # trace through the model with `lake exe replay` (formal/Rimalloc/Trace.lean):
 #
 # * the replayer's self-test, and its normalization check on a short trace;
-# * debug runs under several arena configurations and a release run, which
-#   must replay through the page protocol model and the commit model;
+# * debug runs under several configurations and a release run, which must
+#   replay through the page protocol model, the commit model and the
+#   page-queue model;
 # * deliberately broken builds (`rimalloc_model_trace_mutant`), whose traces
 #   must be rejected. Each runs in the profile where its bug is reached and
 #   not first stopped by rimalloc's own debug assertions.
@@ -23,14 +24,18 @@ fi
 target_root="${CARGO_TARGET_DIR:-target}/model-trace"
 mkdir -p "$target_root"
 target_root="$(cd "$target_root" && pwd)"
-# Arena configurations each debug run is replayed under: committed up front
-# (the default here), reserved uncommitted, pages that commit on demand, and
-# immediate purges.
-configs=("" MIMALLOC_ARENA_EAGER_COMMIT=0 MIMALLOC_PAGE_COMMIT_ON_DEMAND=1 MIMALLOC_PURGE_DELAY=0)
+# Configurations each debug run is replayed under: arenas committed up front
+# (the default here), reserved uncommitted, pages that commit on demand,
+# immediate purges, and full pages kept in the full queue rather than
+# abandoned.
+configs=("" MIMALLOC_ARENA_EAGER_COMMIT=0 MIMALLOC_PAGE_COMMIT_ON_DEMAND=1 MIMALLOC_PURGE_DELAY=0
+  MIMALLOC_PAGE_FULL_RETAIN=-1)
 # mutant:profile:environment. `abandoned-local-free` changes the slow free
 # path, which release builds bypass; debug assertions catch `lost-free-count`
-# first; `skip-reconcile` needs pages that commit on demand.
-mutants=(abandoned-local-free:debug: lost-free-count:release: skip-reconcile:debug:MIMALLOC_PAGE_COMMIT_ON_DEMAND=1)
+# first; `skip-reconcile` needs pages that commit on demand; `skip-direct-sync`
+# leaves a page that joined an empty queue out of the direct cache.
+mutants=(abandoned-local-free:debug: lost-free-count:release: skip-reconcile:debug:MIMALLOC_PAGE_COMMIT_ON_DEMAND=1
+  skip-direct-sync:debug:)
 
 (cd formal && run lake build replay && run lake exe replay --self-test)
 

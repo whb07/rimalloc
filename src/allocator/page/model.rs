@@ -15,6 +15,7 @@ use crate::allocator::config::{
 use crate::allocator::heap::{HeapMeta, HeapPtr};
 use crate::allocator::init::heap_main;
 use crate::allocator::memid::MemId;
+use crate::allocator::model_trace::model_event;
 use crate::allocator::ptr::{define_ptr_wrapper, ptr_align_down, ptr_is_aligned};
 use crate::allocator::scalar::{
     BlockSize, PageCapacity, ReservedBlockCount, UsableSize, UsedBlockCount,
@@ -753,6 +754,7 @@ impl PagePtr {
                 expire.map_or(0, NonZeroU8::get),
             );
         }
+        model_event!(@lpage LRetire, self);
     }
 
     /// # Safety

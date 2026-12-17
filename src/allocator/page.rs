@@ -984,6 +984,8 @@ impl ThreadHeapLocal<'_> {
             let queued = QueuedPage::<NormalQueue>::new_unchecked(active, queue);
             let queued = queued.move_to_front(self);
             queued.page().reset_retire_expire();
+            model_event!(@lpage LSelect, queued.page());
+            model_event!(@lqueue self.ptr(), queue.ptr());
             queued
         };
         #[cfg(feature = "bench-diagnostics")]

@@ -760,7 +760,8 @@ impl ValidatedFree {
                 if crate::allocator::model_trace::used(abandoned_page.page_ref().ptr()) > 2
                     && crate::allocator::model_trace::mutate_once()
                 {
-                    let local = unsafe { LocalPage::new_unchecked(abandoned_page.page_ref().ptr()) };
+                    let local =
+                        unsafe { LocalPage::new_unchecked(abandoned_page.page_ref().ptr()) };
                     unsafe { local.free_block(block, LocalFreeMode::TrackOnly) };
                     return;
                 }

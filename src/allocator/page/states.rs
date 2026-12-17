@@ -435,14 +435,20 @@ impl<'h> FullPage<'h> {
     }
 }
 
-impl<'h> AllFreePage<'h, Abandoned> {
+impl OwnedAbandonedPage {
+    /// For heap destroy: count the blocks still in use as freed and treat the
+    /// page as all free, to release it with those blocks.
+    ///
     /// # Safety
-    /// `page` must be an abandoned page whose blocks are all free.
-    #[inline(always)]
-    pub(crate) unsafe fn from_abandoned_unchecked(page: AbandonedPage) -> Self {
-        Self {
+    /// The caller holds the exclusive heap-destroy epoch for this detached,
+    /// abandoned, owned page, and no block of the page is used again.
+    pub(crate) unsafe fn into_all_free_for_destroy(self) -> AllFreePage<'static, Abandoned> {
+        // SAFETY: the claim gives exclusive access to the count; the caller
+        // ensures no block still counted is used again.
+        unsafe { self.page().set_used(UsedBlockCount::new(0)) };
+        AllFreePage {
             page: PageHandle {
-                ptr: page.page_ref().ptr(),
+                ptr: self.page(),
                 _state: PhantomData,
             },
             _heap: PhantomData,

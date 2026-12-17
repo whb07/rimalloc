@@ -913,9 +913,7 @@ impl HeapToken<'_> {
                 OwnedAbandonedPage::arena_claimed_unchecked(page)
             };
             let page_ptr = owned_page.held();
-            // SAFETY: the owned claim keeps this abandoned page's local and
-            // remote free-list metadata live through collection.
-            unsafe { owned_page.collect_free_lists(false) };
+            owned_page.collect_free_lists(false);
             alloc_debug_assert!(
                 arena
                     .slices_free()
@@ -1215,12 +1213,13 @@ impl HeapToken<'_> {
         // location. The checked layout values initialize its coupled reserved,
         // start, block-size, commit, MemId, and zero-state fields before registration.
         unsafe {
-            page_ptr.set_reserved(ReservedBlockCount::new(reserved as u16));
-            page_ptr.set_start_raw(slice_start.add(block_start));
-            page_ptr.set_block_size_raw(block_size_raw);
-            page_ptr.set_slice_committed(NonZeroUsize::new(commit_size.get()));
-            page_ptr.set_memid(memid);
-            page_ptr.set_free_is_zero(memid.initially_zero());
+            page_ptr.set_up_geometry(
+                ReservedBlockCount::new(reserved as u16),
+                slice_start.add(block_start),
+                block_size_raw,
+                NonZeroUsize::new(commit_size.get()),
+                memid,
+            );
         };
         // SAFETY: the freshly initialized page's available-list head is readable
         // and remains transaction-exclusive before registration.

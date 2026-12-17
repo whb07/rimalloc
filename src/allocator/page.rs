@@ -180,7 +180,7 @@ impl PagePtr {
                 let active = ActivePage::new_unchecked(self);
                 alloc_debug_assert!(pq == active.page().queue());
                 let full = active.into_queued().into_full();
-                full.page().collect_free_lists(false);
+                full.collect_free_lists(false);
             }
         }
     }

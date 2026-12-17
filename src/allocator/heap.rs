@@ -15,11 +15,11 @@ use crate::allocator::init::{
 };
 use crate::allocator::options::{error_message, warning_message};
 use crate::allocator::os;
-use crate::allocator::page::{AbandonedPage, AllFreePage, OwnedAbandonedPage, Page, PagePtr};
+use crate::allocator::page::{AbandonedPage, OwnedAbandonedPage, Page, PagePtr};
 use crate::allocator::page_map;
 use crate::allocator::ptr::define_ptr_wrapper;
 use crate::allocator::scalar::{
-    ArenaIndex, AtomicPurgeExpire, Bin, DiagnosticError, ThreadLocalKey, UsedBlockCount,
+    ArenaIndex, AtomicPurgeExpire, Bin, DiagnosticError, ThreadLocalKey,
 };
 use crate::allocator::stats::AtomicStats;
 use crate::allocator::thread_heap::HeapThreadLinks;
@@ -548,9 +548,9 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
             OwnedAbandonedPage::new_unchecked(page_ptr)
         }
     };
-    // SAFETY: drain remote frees published before the epoch under the claimed abandoned
-    // witness, so the page's free lists are consistent when it is released.
-    unsafe { owned.collect_free_lists(false) };
+    // Drain remote frees published before the epoch, so the page's free lists
+    // are consistent when it is released.
+    owned.collect_free_lists(false);
     #[cfg(debug_assertions)]
     // SAFETY: both branches above leave the page abandoned and exclusively owned.
     unsafe {
@@ -563,9 +563,7 @@ unsafe fn destroy_heap_page(page_ptr: PagePtr) {
     // then goes through the null current-thread release path.
     unsafe {
         unguard_remaining_page_blocks(page_ptr);
-        page_ptr.set_used(UsedBlockCount::new(0));
-        let abandoned = AbandonedPage::new_unchecked(owned.page());
-        let all_free = AllFreePage::from_abandoned_unchecked(abandoned);
+        let all_free = owned.into_all_free_for_destroy();
         let destroyed = all_free.release_to_arena(None);
         let _ = destroyed.page();
     }

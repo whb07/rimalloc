@@ -140,10 +140,7 @@ impl OwnedAbandonedPage {
             while tf_expect.head().is_some() {
                 #[cfg(feature = "bench-diagnostics")]
                 bench_diagnostics::ownership_release_nested_collection();
-                // SAFETY: the retained unique claim keeps the page, encoded links,
-                // keys, counts, and backing stable while the observed remote head is
-                // collected into its abandoned-page free lists.
-                unsafe { self.collect_free_lists(false) };
+                self.collect_free_lists(false);
                 // SAFETY: after collection the same unique claim and terminal
                 // lifecycle contract permit freeing an all-free page. Success
                 // consumes it, so this function returns without further page use.
@@ -333,12 +330,7 @@ impl OwnedAbandonedPage {
             }
             RemoteCollectMode::FullDetach => {
                 published.leave_published();
-                // SAFETY: the unique abandoned-page claim keeps the complete
-                // published chain, page-local lists, counts, keys, and backing live
-                // while this full collection atomically detaches and consumes it.
-                unsafe {
-                    self.collect_free_lists(false);
-                }
+                self.collect_free_lists(false);
                 ThreadFreeWord::from_parts(None, ThreadFreeOwner::Owned)
             }
         };

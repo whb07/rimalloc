@@ -6,7 +6,7 @@ use crate::allocator::model_trace::model_event;
 use crate::allocator::options::error_message;
 use crate::allocator::page::detach_local_free_batch;
 use crate::allocator::page::{
-    BatchValidationError, LocalPage, OwnedAbandonedPage, PageFreeListOwner, PagePtr,
+    BatchValidationError, FullPage, LocalPage, OwnedAbandonedPage, PageFreeListOwner, PagePtr,
 };
 use crate::allocator::scalar::DiagnosticError;
 use crate::internal::alloc_debug_assert;
@@ -103,15 +103,24 @@ unsafe fn collect_page_free_lists<O: PageFreeListOwner>(owner: &O, force: bool) 
 }
 
 impl<'h> LocalPage<'h> {
-    /// Collect free lists for a page owned by the current thread heap.
-    ///
-    /// # Safety
-    /// `self` must remain the unique local collection owner for the call.
+    /// Collect free lists for a page owned by the current thread heap
+    /// (`Model/Page.lean`: `collectFrom`, then `moveLocal`).
     #[inline]
-    pub(crate) unsafe fn collect_free_lists(&self, force: bool) {
+    pub(crate) fn collect_free_lists(&self, force: bool) {
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::page_free_collect_local_call(force);
+        // SAFETY: the capability holds its page for the current thread, so
+        // this thread is its only collector.
         unsafe { collect_page_free_lists(self, force) };
+    }
+}
+
+impl<'h> FullPage<'h> {
+    /// Collect free lists for this full page of the current thread heap.
+    #[inline]
+    pub(crate) fn collect_free_lists(&self, force: bool) {
+        // SAFETY: a full page is held by the current thread's heap.
+        unsafe { LocalPage::new_unchecked(self.page()) }.collect_free_lists(force);
     }
 }
 
@@ -130,13 +139,11 @@ impl PagePtr {
 
 impl<S> OwnedAbandonedPage<S> {
     /// Collect free lists for a page whose abandoned ownership bit is claimed.
-    ///
-    /// # Safety
-    /// `self` must remain the unique abandoned collection owner for the call.
     #[inline]
-    pub(crate) unsafe fn collect_free_lists(&self, force: bool) {
+    pub(crate) fn collect_free_lists(&self, force: bool) {
         #[cfg(feature = "bench-diagnostics")]
         bench_diagnostics::page_free_collect_abandoned_call(force);
+        // SAFETY: the claim holds its page, so this thread is its only collector.
         unsafe { collect_page_free_lists(self, force) };
     }
 

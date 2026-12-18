@@ -16,44 +16,43 @@ pub(crate) use typed::*;
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OptionId {
-    ShowErrors = 0,
-    ShowStats = 1,
-    Verbose = 2,
-    ArenaEagerCommit = 3,
-    PurgeDecommits = 4,
-    AllowLargeOsPages = 5,
-    PurgeDelay = 6,
-    UseNumaNodes = 7,
-    DisallowOsAlloc = 8,
-    OsTag = 9,
-    MaxErrors = 10,
-    MaxWarnings = 11,
-    DestroyOnExit = 12,
-    ArenaReserve = 13,
-    ArenaPurgeMult = 14,
-    DisallowArenaAlloc = 15,
-    GuardedMin = 16,
-    GuardedMax = 17,
-    GuardedPrecise = 18,
-    GuardedSampleRate = 19,
-    GuardedSampleSeed = 20,
-    GenericCollect = 21,
-    PageReclaimOnFree = 22,
-    PageFullRetain = 23,
-    PageMaxCandidates = 24,
-    MaxVaBits = 25,
-    PageMapCommit = 26,
-    PageCommitOnDemand = 27,
-    PageMaxReclaim = 28,
-    PageCrossThreadMaxReclaim = 29,
-    AllowThp = 30,
-    MinimalPurgeSize = 31,
-    ArenaMaxObjectSize = 32,
-    ArenaIsNumaLocal = 33,
+    ShowErrors,
+    ShowStats,
+    Verbose,
+    ArenaEagerCommit,
+    PurgeDecommits,
+    AllowLargeOsPages,
+    PurgeDelay,
+    UseNumaNodes,
+    DisallowOsAlloc,
+    OsTag,
+    MaxErrors,
+    MaxWarnings,
+    DestroyOnExit,
+    ArenaReserve,
+    DisallowArenaAlloc,
+    GuardedMin,
+    GuardedMax,
+    GuardedPrecise,
+    GuardedSampleRate,
+    GuardedSampleSeed,
+    GenericCollect,
+    PageReclaimOnFree,
+    PageFullRetain,
+    PageMaxCandidates,
+    MaxVaBits,
+    PageMapCommit,
+    PageCommitOnDemand,
+    PageMaxReclaim,
+    PageCrossThreadMaxReclaim,
+    AllowThp,
+    MinimalPurgeSize,
+    ArenaMaxObjectSize,
+    ArenaIsNumaLocal,
 }
 
 impl OptionId {
-    pub(crate) const COUNT: usize = 34;
+    pub(crate) const COUNT: usize = 33;
 
     #[inline(always)]
     pub(crate) const fn index(self) -> usize {
@@ -63,18 +62,23 @@ impl OptionId {
 
 #[inline(never)]
 pub(crate) fn init() {
+    // Configure warning throttle before parsing other options (including
+    // `MaxErrors`, whose env parsing can emit a warning) so `max_warnings = 0`
+    // suppresses startup env-parsing warnings.
+    diagnostics::configure_warning_limit(OptionId::MaxWarnings.get());
+    diagnostics::configure_error_limit(OptionId::MaxErrors.get());
+
     for option in storage::all_options() {
         let _ = option.get();
     }
 
-    diagnostics::configure_error_limits(OptionId::MaxErrors.get(), OptionId::MaxWarnings.get());
-
     // Only a guarded build places guard pages, so only it needs small OS pages.
+    // `options::effective_allow_large_os_pages()` enforces the runtime suppression
+    // uniformly for both startup env and later `Config::set_allow_large_os_pages`.
     if crate::internal::GUARDED_MODE
         && OptionId::GuardedSampleRate.get() > 0
         && OptionId::AllowLargeOsPages.is_enabled()
     {
-        OptionId::AllowLargeOsPages.disable();
         warning_message(format_args!(
             "option 'allow_large_os_pages' is disabled to allow for guarded objects\n"
         ));
@@ -127,5 +131,30 @@ mod tests {
         );
         #[cfg(unix)]
         assert_eq!(status.signal(), Some(6), "expected SIGABRT from child");
+    }
+
+    #[test]
+    fn effective_allow_large_os_pages_enforces_platform_and_guarded_capability() {
+        let mut options = OptionOverrides::lock();
+        options.set_enabled(OptionId::AllowLargeOsPages, true);
+        assert!(allow_large_os_pages());
+
+        if !crate::pal::EXPLICIT_LARGE_OS_PAGES {
+            assert!(!effective_allow_large_os_pages());
+            return;
+        }
+
+        #[cfg(feature = "guarded")]
+        {
+            options.set(OptionId::GuardedSampleRate, 1);
+            assert!(!effective_allow_large_os_pages());
+            options.set(OptionId::GuardedSampleRate, 0);
+            assert!(effective_allow_large_os_pages());
+        }
+
+        #[cfg(not(feature = "guarded"))]
+        {
+            assert!(effective_allow_large_os_pages());
+        }
     }
 }

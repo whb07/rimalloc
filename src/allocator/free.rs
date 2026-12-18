@@ -556,7 +556,7 @@ pub(crate) unsafe fn validate_pointer<'a>(p: *mut c_void, msg: &'static str) -> 
     if (DEBUG_MODE || cfg!(feature = "secure"))
         && !p.addr().is_multiple_of(INTPTR_SIZE)
         && !unsafe { page_ptr.as_live().has_interior_pointers() }
-        && !options::guarded_precise()
+        && !(crate::internal::GUARDED_MODE && options::guarded_precise())
     {
         error_message(
             DiagnosticError::InvalidInput,

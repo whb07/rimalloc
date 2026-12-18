@@ -52,7 +52,6 @@ impl MessageThrottle {
     fn configure(&self, raw_limit: i64) {
         let limit = usize::try_from(raw_limit).unwrap_or(usize::MAX);
         self.limit.store(limit, Ordering::Release);
-        self.count.store(0, Ordering::Release);
     }
 
     /// Always show when verbose; otherwise only when `show_errors` is enabled
@@ -65,13 +64,16 @@ impl MessageThrottle {
             return false;
         }
         let limit = self.limit.load(Ordering::Acquire);
+        if limit == 0 {
+            return false;
+        }
         let count = self.count.fetch_add(1, Ordering::AcqRel);
-        count <= limit
+        count < limit
     }
 }
 
-static ERROR_THROTTLE: MessageThrottle = MessageThrottle::new(16);
-static WARNING_THROTTLE: MessageThrottle = MessageThrottle::new(16);
+static ERROR_THROTTLE: MessageThrottle = MessageThrottle::new(32);
+static WARNING_THROTTLE: MessageThrottle = MessageThrottle::new(32);
 
 fn out_buf(msg: &[u8]) {
     let mut n = msg.len();
@@ -232,7 +234,7 @@ pub(crate) fn print() {
         None,
         format_args!("mem tracking: {}\n", crate::internal::TRACK_ENABLED),
     );
-    if OptionId::GuardedSampleRate.get() != 0 {
+    if crate::internal::GUARDED_MODE && OptionId::GuardedSampleRate.get() > 0 {
         write_fmt(None, format_args!("guarded build: enabled\n"));
     } else {
         write_fmt(None, format_args!("guarded build: disabled\n"));
@@ -258,9 +260,12 @@ pub(crate) fn assert_fail(assertion: &str, file: &str, line: u32, func: Option<&
     pal::abort();
 }
 
-pub(super) fn configure_error_limits(max_errors: i64, max_warnings: i64) {
-    ERROR_THROTTLE.configure(max_errors);
+pub(super) fn configure_warning_limit(max_warnings: i64) {
     WARNING_THROTTLE.configure(max_warnings);
+}
+
+pub(super) fn configure_error_limit(max_errors: i64) {
+    ERROR_THROTTLE.configure(max_errors);
 }
 
 /// Writes delayed startup messages to stderr and switches subsequent messages
@@ -279,4 +284,70 @@ pub(super) fn add_stderr_output() {
         out_stderr(&delayed.buf[..count]);
     }
     OUT_TO_STDERR.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_throttle_zero_suppresses_and_positive_caps_exact_count() {
+        let mut options = super::storage::OptionOverrides::lock();
+        options.set_enabled(OptionId::Verbose, false);
+        options.set_enabled(OptionId::ShowErrors, true);
+
+        let suppressed = MessageThrottle::new(0);
+        assert!(!suppressed.should_show());
+        assert!(!suppressed.should_show());
+
+        let capped = MessageThrottle::new(2);
+        assert!(capped.should_show());
+        // Reconfiguring the limit preserves the already-emitted count.
+        capped.configure(2);
+        assert!(capped.should_show());
+        assert!(!capped.should_show());
+        assert!(!capped.should_show());
+
+        let unlimited = MessageThrottle::new(1);
+        unlimited.configure(-1);
+        for _ in 0..8 {
+            assert!(unlimited.should_show());
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn startup_max_warnings_zero_suppresses_invalid_env_warnings() {
+        const CHILD_ENV: &str = "RIMALLOC_MAX_WARNINGS_ZERO_CHILD";
+        const TEST_NAME: &str = "allocator::options::diagnostics::tests::startup_max_warnings_zero_suppresses_invalid_env_warnings";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            crate::allocator::options::init();
+            crate::allocator::options::post_init();
+            return;
+        }
+
+        let current_exe = std::env::current_exe().expect("current test executable path");
+        let output = std::process::Command::new(current_exe)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env("MIMALLOC_SHOW_ERRORS", "1")
+            .env("MIMALLOC_MAX_WARNINGS", "0")
+            .env("MIMALLOC_MAX_ERRORS", "bogus")
+            .env("MIMALLOC_PURGE_DELAY", "bogus")
+            .output()
+            .expect("run max_warnings=0 child process");
+        assert!(
+            output.status.success(),
+            "max_warnings=0 child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "expected zero stderr warnings when MIMALLOC_MAX_WARNINGS=0, got: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::allocator::config::{BIN_COUNT, BIN_FULL, BIN_HUGE};
 use crate::allocator::heap::{HeapMeta, HeapPtr, Subproc};
-use crate::allocator::options::{self, OptionId, warning_message};
+use crate::allocator::options::{self, warning_message};
 use crate::allocator::os;
 use crate::allocator::page::{PageQueue, PageQueueKind, bins::bin_block_size_const, empty_page};
 use crate::allocator::page_map;
@@ -97,7 +97,7 @@ static THEAP_MAIN: SyncCell<ThreadHeap> = SyncCell::new(ThreadHeap::new_static(
             ptr::addr_of!(HEAP_MAIN).cast::<HeapMeta>().cast_mut(),
         )),
         random: RandomCtx::MAIN_INIT,
-        page_full_retain: PageFullRetain::DEFAULT_MAIN,
+        page_full_retain: PageFullRetain::NONE,
         allow_page_reclaim: true,
     },
     empty_page().as_non_null(),
@@ -157,10 +157,6 @@ unsafe fn process_init_inner() {
             #[cfg(rimalloc_os_process)]
             stats::init();
             os::init();
-            if !crate::pal::os_alloc_available() {
-                // Nothing to ask for memory: serve only from what was donated.
-                OptionId::DisallowOsAlloc.enable();
-            }
             init_main_heap();
             // With no page allocator the page map is carved from the first
             // donated region, when one arrives.

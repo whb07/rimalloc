@@ -80,8 +80,7 @@ impl OsMemConfigCell {
     #[inline(never)]
     fn init_slow(&self) {
         self.once.call_once(|| {
-            let allow_thp = options::thp_policy().is_enabled();
-            let cfg = pal::mem_init(allow_thp);
+            let cfg = pal::mem_init();
             // SAFETY: initializing a stack-local copy avoids any aliasing
             // hazard if initialization ever re-enters; the single write below
             // happens before `ReentrantOnce` publishes completion.
@@ -696,7 +695,7 @@ unsafe fn alloc_raw(
             hint,
             overcommit: cfg.has_overcommit,
             large_pages: LargePageRequest {
-                explicit_hugetlb: large_page_eligible && options::allow_large_os_pages(),
+                explicit_hugetlb: large_page_eligible && options::effective_allow_large_os_pages(),
                 transparent_huge_pages: large_page_eligible && options::thp_policy().is_enabled(),
             },
             os_tag: options::os_tag(),

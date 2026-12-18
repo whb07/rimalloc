@@ -524,7 +524,7 @@ impl ThreadHeapPtr {
         let theap_ptr = unsafe { resolve_theap_or_default(Some(self)) }?;
         let size = old.usable().get();
         if newsize <= size
-            && (shrink == ShrinkPolicy::KeepInPlace || newsize >= size.div_ceil(2))
+            && (shrink == ShrinkPolicy::KeepInPlace || newsize >= (size / 2))
             && newsize > 0
             && p.addr().wrapping_add(offset).is_multiple_of(alignment)
             && unsafe { Some(old.page().as_live().heap()) == theap_ptr.as_ref().heap() }

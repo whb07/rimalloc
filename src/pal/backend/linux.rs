@@ -132,13 +132,14 @@ pub(crate) struct Os;
 #[cfg(not(miri))]
 impl contract::Memory for Os {
     const TRANSPARENT_HUGE_PAGES: bool = true;
+    const EXPLICIT_LARGE_OS_PAGES: bool = true;
     const ALLOW_THP_BY_DEFAULT: bool = cfg!(not(target_os = "android"));
 
-    fn mem_init(allow_thp: bool) -> OsMemConfig {
+    fn mem_init() -> OsMemConfig {
         OsMemConfig {
             large_page_size: LARGE_PAGE_SIZE,
             has_overcommit: detect_overcommit(),
-            has_transparent_huge_pages: allow_thp && detect_thp(),
+            has_transparent_huge_pages: detect_thp(),
             ..posix::mem_init_config()
         }
     }
@@ -207,16 +208,14 @@ impl contract::Memory for Os {
         unsafe { posix::protect(start, size, access) }
     }
 
-    unsafe fn thp_enable(addr: NonNull<u8>, size: usize, allow_thp: bool) {
+    unsafe fn thp_enable(addr: NonNull<u8>, size: usize) {
         THP_ARMED.store(true, Ordering::Relaxed);
-        if allow_thp {
-            // Best effort, invisible to the caller: a range that cannot take huge pages (memory the
-            // application handed to the allocator, or a kernel before 6.1 for the collapse) leaves
-            // `errno` as it was, because `posix::madvise` restores it.
-            let _ = unsafe { posix::madvise(addr, size, sys::MADV_HUGEPAGE) };
-            // Also turn what is already resident into huge pages.
-            let _ = unsafe { posix::madvise(addr, size, sys::MADV_COLLAPSE) };
-        }
+        // Best effort, invisible to the caller: a range that cannot take huge pages (memory the
+        // application handed to the allocator, or a kernel before 6.1 for the collapse) leaves
+        // `errno` as it was, because `posix::madvise` restores it.
+        let _ = unsafe { posix::madvise(addr, size, sys::MADV_HUGEPAGE) };
+        // Also turn what is already resident into huge pages.
+        let _ = unsafe { posix::madvise(addr, size, sys::MADV_COLLAPSE) };
     }
 }
 

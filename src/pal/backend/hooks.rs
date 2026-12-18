@@ -338,6 +338,7 @@ impl contract::Memory for Os {
     /// The null pointer and anything else outside the configured span reach
     /// page lookups, which must therefore check.
     const FOREIGN_POINTERS: bool = true;
+    const HAS_VIRTUAL_RESERVE: bool = false;
 
     #[inline(always)]
     fn can_decommit() -> bool {
@@ -349,7 +350,7 @@ impl contract::Memory for Os {
         config().min_arena_size
     }
 
-    fn mem_init(_allow_thp: bool) -> OsMemConfig {
+    fn mem_init() -> OsMemConfig {
         let config = config();
         OsMemConfig {
             page_size: config.page_size,

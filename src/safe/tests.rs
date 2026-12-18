@@ -190,7 +190,15 @@ fn config_setters_and_reserve_os_memory_bounds() {
 
     let prev_eager = Config::eager_commit();
     Config::set_eager_commit(!prev_eager);
-    assert_eq!(Config::eager_commit(), !prev_eager);
+    if crate::pal::can_decommit() && crate::allocator::os::has_virtual_reserve() {
+        assert_eq!(Config::eager_commit(), !prev_eager);
+    } else {
+        assert!(Config::eager_commit());
+        assert_eq!(
+            crate::allocator::options::arena_eager_commit().is_enabled(|| false),
+            !prev_eager
+        );
+    }
     Config::set_eager_commit(prev_eager);
 
     let prev_large = Config::allow_large_os_pages();
@@ -532,7 +540,7 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
     }
 
     // 3. Extreme `purge_delay_ms` values with `collect(true)` must never
-    // overflow `arena_purge_delay_ms()` or wedge `purge_expire`.
+    // overflow `purge_delay()` or wedge `purge_expire`.
     let prev = Config::purge_delay_ms();
     Config::set_purge_delay_ms(i64::MAX);
     Rimalloc.collect(true);
@@ -542,7 +550,8 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
     Rimalloc.collect(true);
 
     // 4. Memory queued for purging under a positive delay stays counted as
-    // committed, and is purged by a forced collect once the delay is zero.
+    // committed, drains on `collect(false)` once switched to immediate (`0`),
+    // and tightens its deadline when `purge_delay_ms` is lowered.
     // The block's range mixes a slice purged above with slices never used
     // before, which are counted on first use.
     #[cfg(not(rimalloc_pal = "hooks"))]
@@ -563,8 +572,10 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
         let queued = Stats::capture().committed_bytes;
         assert!(queued >= idle + (7 << 20), "{idle} -> {queued}");
         let purged_before = purged_bytes();
+        // Switching from a long delay to `0` (`Immediate`) tightens deadlines and
+        // drains previously queued slices without requiring `collect(true)`.
         Config::set_purge_delay_ms(0);
-        Rimalloc.collect(true);
+        Rimalloc.collect(false);
         assert!(purged_bytes() - purged_before >= 8 << 20);
         // A decommit lowers the committed count only where the memory then
         // has to be committed again before use: debug and `secure` builds.
@@ -580,6 +591,35 @@ fn committed_bytes_and_purge_delay_regressions_isolated() {
             );
         } else {
             assert_eq!(committed, queued);
+        }
+
+        // Lowering a long positive delay to a short positive delay tightens
+        // already-scheduled arena deadlines so `collect(false)` drains once
+        // the shorter delay elapses.
+        if crate::pal::clock_now_ms().is_some() {
+            Config::set_purge_delay_ms(60_000);
+            let block2 = Rimalloc.allocate(big).unwrap();
+            unsafe {
+                block2.as_ptr().cast::<u8>().write_bytes(0x5b, 8 << 20);
+                Rimalloc.deallocate(block2.cast(), big);
+            }
+            let purged_before = purged_bytes();
+            Rimalloc.collect(false);
+            assert_eq!(
+                purged_bytes(),
+                purged_before,
+                "60s purge delay must not drain immediately"
+            );
+            Config::set_purge_delay_ms(1);
+            let tightened_at = crate::pal::clock_now_ms().unwrap();
+            while crate::pal::clock_now_ms().is_some_and(|now| now <= tightened_at + 2) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Rimalloc.collect(false);
+            assert!(
+                purged_bytes() - purged_before >= 8 << 20,
+                "tightening purge delay from 60s to 1ms must drain on collect(false)"
+            );
         }
     }
     Config::set_purge_delay_ms(prev);

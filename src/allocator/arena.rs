@@ -73,7 +73,7 @@ pub(crate) use model::{
 pub(crate) use os_memory::manage_os_memory;
 use os_memory::{ArenaOsAllocRequest, arena_os_alloc_aligned};
 pub(crate) use os_memory::{eager_commit_enabled, reserve_os_memory};
-pub(crate) use purge::{PurgeMode, VisitScope, free_slices};
+pub(crate) use purge::{PurgeMode, VisitScope, free_slices, on_purge_delay_changed};
 
 fn arena_max_object_size() -> usize {
     let max_size = align_up(options::arena_max_object_size(), ARENA_SLICE_SIZE);
@@ -1532,30 +1532,56 @@ static ARENA_PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static THP_ARMED: AtomicBool = AtomicBool::new(false);
 
 impl Subproc {
+    /// Arm transparent huge pages on all existing arenas and future reservations.
+    fn arm_thp_arenas(&'static self) {
+        let count = self.arena_count(Ordering::Acquire);
+        if count == 0 || THP_ARMED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: registered arenas stay live, and each arena's header starts its mapping.
+        unsafe {
+            for idx in ArenaIndex::iter_up_to(count) {
+                if let Some(arena) = self.arena_at(idx) {
+                    let slices = arena.slice_count().get() as usize;
+                    crate::pal::thp_enable(arena.start().as_non_null(), size_of_slices(slices));
+                }
+            }
+        }
+    }
+
     /// Count `bytes` of arena pages handed out, and arm huge pages on first crossing the threshold.
     fn thp_pages_added(&'static self, bytes: usize) {
         // Once armed the count is no longer needed.
         if THP_ARMED.load(Ordering::Relaxed) {
             return;
         }
-        let total = ARENA_PAGE_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if total < THP_ARENA_THRESHOLD || THP_ARMED.swap(true, Ordering::AcqRel) {
+        let total = ARENA_PAGE_BYTES.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        if total < THP_ARENA_THRESHOLD {
             return;
         }
-        let allow_thp = options::thp_policy().is_enabled();
-        // SAFETY: registered arenas stay live, and each arena's header starts its mapping.
-        unsafe {
-            let count = self.arena_count(Ordering::Relaxed);
-            for arena in ArenaRingIter::for_subproc(self, count, 0) {
-                let slices = arena.slice_count().get() as usize;
-                crate::pal::thp_enable(
-                    arena.start().as_non_null(),
-                    size_of_slices(slices),
-                    allow_thp,
-                );
-            }
+        // Order the `ARENA_PAGE_BYTES` update before checking `AllowThp` against
+        // a concurrent `Config::set_allow_thp(true)` -> `on_thp_enabled()`.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if !options::thp_policy().is_enabled() {
+            return;
         }
+        self.arm_thp_arenas();
     }
+}
+
+/// Arm transparent huge pages immediately if THP is enabled after live arena
+/// usage has already crossed [`THP_ARENA_THRESHOLD`].
+pub(crate) fn on_thp_enabled() {
+    if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES || THP_ARMED.load(Ordering::Relaxed) {
+        return;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if !options::thp_policy().is_enabled()
+        || ARENA_PAGE_BYTES.load(Ordering::Acquire) < THP_ARENA_THRESHOLD
+    {
+        return;
+    }
+    crate::allocator::init::current_subproc().arm_thp_arenas();
 }
 
 /// Count `bytes` of arena pages returned.
@@ -1834,6 +1860,8 @@ mod claim_tests {
         if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES {
             return;
         }
+        let mut options = crate::allocator::options::OptionOverrides::lock();
+        options.set_enabled(crate::allocator::options::OptionId::AllowThp, true);
         // SAFETY: each block is allocated and freed once on this thread.
         unsafe {
             let blocks: [_; 16] =
@@ -1844,5 +1872,56 @@ mod claim_tests {
                 crate::allocator::free::free(p);
             }
         }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn thp_armed_waits_for_allow_thp_and_arms_when_enabled() {
+        if !crate::pal::HAS_TRANSPARENT_HUGE_PAGES {
+            return;
+        }
+        const CHILD_ENV: &str = "RIMALLOC_THP_LATCH_TEST_CHILD";
+        const TEST_NAME: &str =
+            "allocator::arena::claim_tests::thp_armed_waits_for_allow_thp_and_arms_when_enabled";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            options::init();
+            assert!(!options::thp_policy().is_enabled());
+            assert!(!THP_ARMED.load(Ordering::Acquire));
+
+            // Ensure at least one real arena exists before crossing the threshold
+            // so `arm_thp_arenas()` invokes `pal::thp_enable` on a live mapping.
+            let layout = core::alloc::Layout::from_size_align(64, 8).unwrap();
+            let block = crate::Rimalloc.allocate(layout).unwrap();
+            let subproc = crate::allocator::init::current_subproc();
+            assert!(subproc.arena_count(Ordering::Acquire) > 0);
+
+            // Crossing the threshold while `allow_thp == 0` must not latch `THP_ARMED`.
+            subproc.thp_pages_added(THP_ARENA_THRESHOLD);
+            assert!(!THP_ARMED.load(Ordering::Acquire));
+
+            // Enabling THP afterwards must arm immediately because live arena bytes
+            // already reached the threshold.
+            crate::Config::set_allow_thp(true);
+            assert!(THP_ARMED.load(Ordering::Acquire));
+
+            // SAFETY: `block` was allocated above with `layout`.
+            unsafe { crate::Rimalloc.deallocate(block.cast(), layout) };
+            return;
+        }
+
+        let current_exe = std::env::current_exe().expect("current test executable path");
+        let status = std::process::Command::new(current_exe)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env("MIMALLOC_ALLOW_THP", "0")
+            .status()
+            .expect("run THP latch child process");
+        assert!(
+            status.success(),
+            "THP latch child process failed with status {status}"
+        );
     }
 }

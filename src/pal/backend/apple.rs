@@ -62,7 +62,7 @@ impl contract::Memory for Os {
     const FOREIGN_POINTERS: bool = true;
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
 
-    fn mem_init(_allow_thp: bool) -> OsMemConfig {
+    fn mem_init() -> OsMemConfig {
         posix::mem_init_config()
     }
 

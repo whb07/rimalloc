@@ -751,6 +751,7 @@ impl Config {
     #[inline]
     pub fn set_purge_delay_ms(delay_ms: i64) {
         options::OptionId::PurgeDelay.set(delay_ms);
+        arena::on_purge_delay_changed();
     }
 
     /// Whether newly reserved memory is eagerly committed.
@@ -798,6 +799,9 @@ impl Config {
     #[inline]
     pub fn set_allow_thp(enable: bool) {
         options::OptionId::AllowThp.set_enabled(enable);
+        if enable {
+            arena::on_thp_enabled();
+        }
     }
 
     /// Whether allocator errors are printed to diagnostic output.

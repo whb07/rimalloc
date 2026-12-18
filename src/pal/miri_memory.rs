@@ -23,12 +23,12 @@ static LIVE: Mutex<Vec<(usize, Layout)>> = Mutex::new(Vec::new());
 
 impl contract::Memory for Os {
     const SUPPORTS_ALIGNED_HINT: bool = false;
+    const HAS_VIRTUAL_RESERVE: bool = false;
     // Keeps the interpreter's footprint small: an arena is one zeroed block.
     const ARENA_RESERVE_KIB_BY_DEFAULT: usize = 64 * 1024;
-    const ALLOW_THP_BY_DEFAULT: bool = false;
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = true;
 
-    fn mem_init(_allow_thp: bool) -> OsMemConfig {
+    fn mem_init() -> OsMemConfig {
         OsMemConfig {
             page_size: PAGE_SIZE,
             alloc_granularity: PAGE_SIZE,

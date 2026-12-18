@@ -48,6 +48,20 @@ pub(crate) fn allow_large_os_pages() -> bool {
     OptionId::AllowLargeOsPages.is_enabled()
 }
 
+/// Whether explicit large OS pages (`MAP_HUGETLB`) are supported by the
+/// backend, permitted by active guarded sampling, and enabled by options.
+#[inline]
+pub(crate) fn effective_allow_large_os_pages() -> bool {
+    if !crate::pal::EXPLICIT_LARGE_OS_PAGES {
+        return false;
+    }
+    #[cfg(feature = "guarded")]
+    if guarded_sample_rate() > 0 {
+        return false;
+    }
+    allow_large_os_pages()
+}
+
 #[inline]
 pub(crate) fn thp_policy() -> ThpPolicy {
     ThpPolicy::from_raw(OptionId::AllowThp.get())
@@ -59,9 +73,11 @@ pub(crate) fn os_tag() -> i64 {
     OptionId::OsTag.get()
 }
 
+/// Whether automatic OS allocation is effectively disallowed (either because
+/// the platform has no OS page allocator or `disallow_os_alloc` is set).
 #[inline]
 pub(crate) fn disallow_os_alloc() -> bool {
-    OptionId::DisallowOsAlloc.is_enabled()
+    !crate::pal::os_alloc_available() || OptionId::DisallowOsAlloc.is_enabled()
 }
 
 /// A configured NUMA node count, or `None` to ask the OS.
@@ -91,20 +107,10 @@ pub(crate) fn purge_delay_ms() -> i64 {
     OptionId::PurgeDelay.get()
 }
 
-/// The purge delay for OS-level purges, without the arena multiplier.
+/// The canonical purge delay used by both OS-level and arena purging.
 #[inline]
 pub(crate) fn purge_delay() -> PurgeDelay {
     PurgeDelay::from_raw(OptionId::PurgeDelay.get())
-}
-
-/// The purge delay for arena slices: the purge delay times `arena_purge_mult`.
-#[inline]
-pub(crate) fn arena_purge_delay() -> PurgeDelay {
-    PurgeDelay::from_raw(
-        OptionId::PurgeDelay
-            .get()
-            .saturating_mul(OptionId::ArenaPurgeMult.get()),
-    )
 }
 
 /// Whether a purge decommits memory (`true`) or only resets it.

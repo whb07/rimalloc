@@ -114,6 +114,28 @@ fn free_validation_covers_null_invalid_and_bad_alignment() {
     }
 }
 
+#[cfg(not(feature = "guarded"))]
+#[test]
+fn guarded_precise_does_not_bypass_alignment_check_outside_guarded_builds() {
+    if !(DEBUG_MODE || cfg!(feature = "secure")) {
+        return;
+    }
+    let mut options = quiet_expected_errors();
+    options.set_enabled(crate::allocator::options::OptionId::GuardedPrecise, true);
+    let layout = core::alloc::Layout::from_size_align(64, 8).unwrap();
+    let ptr = crate::Rimalloc.allocate(layout).unwrap();
+    // SAFETY: `ptr` is a live 64-byte block; `byte_add(1)` stays within the block
+    // so page-map lookup succeeds and reaches the alignment check.
+    unsafe {
+        let unaligned = ptr.as_ptr().cast::<u8>().byte_add(1).cast();
+        assert!(matches!(
+            validate_pointer(unaligned, "free-test"),
+            PointerLookup::Invalid
+        ));
+        crate::Rimalloc.deallocate(ptr.cast(), layout);
+    }
+}
+
 #[test]
 fn free_validation_covers_interior_pointer_lookup() {
     let mut fixture = FreeFixture::new(current_thread_owner(), PageFlags::HAS_INTERIOR_POINTERS);

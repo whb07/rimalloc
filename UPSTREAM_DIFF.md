@@ -301,3 +301,14 @@ crate quiesces its locks around `fork` (see `docs/ffi-linking.md`), and under
 macOS interposition it does so from `force_lock`, `force_unlock` and
 `reinit_lock` rather than from `pthread_atfork` handlers. The interposition
 consumer in `tests/macos/interpose.c` forks while other threads allocate.
+
+### `arena_purge_mult` option removed (C 3.3.2: defaults to 1, multiplies `purge_delay`)
+
+Adopted 2026-12-18. Upstream mimalloc keeps `arena_purge_mult` (default `1` in
+3.3.2) as a v2 holdover from when segments and arenas had separate purge delays.
+Because this crate purges only arenas (and direct OS allocations directly),
+`purge_delay` is the single canonical purge-delay control; `arena_purge_mult`
+and its `MIMALLOC_ARENA_PURGE_MULT` environment variable are removed. Changing
+`purge_delay` downwards or to `0` (`Immediate`) also tightens already-scheduled
+arena purge deadlines so previously queued slices drain without requiring a
+forced `collect(true)`.

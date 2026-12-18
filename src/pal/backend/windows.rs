@@ -85,7 +85,7 @@ fn filetime_ms(time: sys::FILETIME) -> i64 {
 pub(crate) struct Os;
 
 impl contract::Memory for Os {
-    fn mem_init(_allow_thp: bool) -> OsMemConfig {
+    fn mem_init() -> OsMemConfig {
         // Anchor this CGU's loader/CRT callback tables so multi-CGU `rlib` and
         // `staticlib` links always pull in the `.drectve` `/INCLUDE:` entries.
         #[cfg(not(miri))]

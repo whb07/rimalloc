@@ -9,8 +9,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
-use rimalloc::Rimalloc;
 use rimalloc::hooks::{self, OsAllocation};
+use rimalloc::{Config, Rimalloc};
 
 #[path = "support/hooks_embedder.rs"]
 mod embedder;
@@ -211,4 +211,27 @@ fn os_decommit_reclaims_idle_slices_and_os_commit_restores_them() {
     for p in ptrs {
         unsafe { Rimalloc.deallocate(p, layout) };
     }
+
+    // Clockless Delayed -> Immediate -> Delayed toggle must not wedge
+    // `subproc.purge_expire` at a finite `At(...)` deadline when `clock_ms()` is `None`.
+    // Use a singleton arena allocation (> 512 KiB `LARGE_MAX_OBJ_SIZE`) so freeing it
+    // immediately queues slices in `slices_purge` in both debug and release builds.
+    let prev_delay = Config::purge_delay_ms();
+    Rimalloc.collect(true);
+    Config::set_purge_delay_ms(100);
+    let singleton = Layout::from_size_align(768 * 1024, 16).unwrap();
+    let block = Rimalloc.allocate(singleton).expect("allocate singleton");
+    unsafe {
+        block.as_ptr().cast::<u8>().write_bytes(0x33, 768 * 1024);
+        Rimalloc.deallocate(block.cast(), singleton);
+    }
+    let before = DECOMMIT_CALLS.load(Ordering::Relaxed);
+    Config::set_purge_delay_ms(0);
+    Config::set_purge_delay_ms(100);
+    Rimalloc.collect(false);
+    assert!(
+        DECOMMIT_CALLS.load(Ordering::Relaxed) > before,
+        "clockless Delayed->Immediate->Delayed must drain DUE_NOW arenas on collect(false)"
+    );
+    Config::set_purge_delay_ms(prev_delay);
 }

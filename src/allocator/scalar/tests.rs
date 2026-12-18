@@ -226,6 +226,7 @@ fn purge_expire_keeps_the_stored_word_and_its_sentinels() {
         assert_eq!(PurgeExpire::from_raw(raw).into_raw(), raw);
     }
 
+    assert_eq!(PurgeExpire::schedule(Some(0), 0), PurgeExpire::At(1));
     assert_eq!(PurgeExpire::schedule(Some(100), 10), PurgeExpire::At(110));
     // A deadline that saturates, or one set without a clock, waits for a forced collection.
     assert_eq!(
@@ -233,6 +234,10 @@ fn purge_expire_keeps_the_stored_word_and_its_sentinels() {
         PurgeExpire::Deferred
     );
     assert_eq!(PurgeExpire::schedule(None, 10), PurgeExpire::Deferred);
+
+    assert!(PurgeExpire::DUE_NOW.is_due_at(0));
+    assert!(!PurgeExpire::DUE_NOW.is_pending_at(0));
+    assert!(PurgeExpire::DUE_NOW.is_due_at(i64::MAX));
 }
 
 #[test]
@@ -268,6 +273,34 @@ fn atomic_purge_expire_schedules_only_while_unscheduled() {
     expire.clear(Ordering::Relaxed);
     assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Unscheduled);
     assert!(expire.try_schedule(PurgeExpire::At(60)));
+}
+
+#[test]
+fn atomic_purge_expire_try_tighten_never_resurrects_or_loosens() {
+    let expire = AtomicPurgeExpire::unscheduled();
+    assert!(!expire.try_tighten(PurgeExpire::At(10)));
+    assert!(!expire.try_tighten(PurgeExpire::DUE_NOW));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::Unscheduled);
+
+    assert!(expire.try_schedule(PurgeExpire::At(100)));
+    assert!(!expire.try_tighten(PurgeExpire::At(200)));
+    assert!(!expire.try_tighten(PurgeExpire::At(100)));
+    assert!(!expire.try_tighten(PurgeExpire::Deferred));
+    assert!(!expire.try_tighten(PurgeExpire::Unscheduled));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::At(100));
+
+    assert!(expire.try_tighten(PurgeExpire::At(50)));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::At(50));
+    assert!(expire.try_tighten(PurgeExpire::DUE_NOW));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::DUE_NOW);
+
+    expire.set_deadline(PurgeExpire::Deferred, Ordering::Relaxed);
+    assert!(expire.try_tighten(PurgeExpire::At(50)));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::At(50));
+
+    expire.set_deadline(PurgeExpire::Deferred, Ordering::Relaxed);
+    assert!(expire.try_tighten(PurgeExpire::DUE_NOW));
+    assert_eq!(expire.load(Ordering::Relaxed), PurgeExpire::DUE_NOW);
 }
 
 #[test]

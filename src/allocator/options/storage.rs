@@ -133,7 +133,6 @@ const OPTION_SPECS: [OptionSpec; OptionId::COUNT] = [
         DEFAULT_ARENA_RESERVE,
         "arena_reserve",
     ),
-    OptionSpec::raw(OptionId::ArenaPurgeMult, 1, "arena_purge_mult"),
     OptionSpec::raw(
         OptionId::DisallowArenaAlloc,
         DEFAULT_DISALLOW_ARENA_ALLOC,
@@ -509,16 +508,6 @@ impl OptionId {
     #[inline]
     pub(crate) fn set_enabled(self, enable: bool) {
         self.set(i64::from(enable));
-    }
-
-    #[inline]
-    pub(crate) fn enable(self) {
-        self.set_enabled(true);
-    }
-
-    #[inline]
-    pub(crate) fn disable(self) {
-        self.set_enabled(false);
     }
 }
 

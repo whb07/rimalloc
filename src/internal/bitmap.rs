@@ -60,6 +60,17 @@ pub(crate) enum ClaimDecision {
     DeclineAndRestore,
 }
 
+/// Action returned by a [`BitmapRef::drain_aligned_ranges`] visitor for a
+/// drained bit run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainAction {
+    /// Keep the visited run cleared.
+    Consumed,
+    /// Restore the visited run (and keep its chunk marked non-empty) so a later
+    /// pass can retry it.
+    Retain,
+}
+
 /// One 64-byte cache-line-aligned chunk of `BCHUNK_BITS` atomic bits.
 #[repr(C, align(64))]
 #[derive(Debug)]
@@ -1027,17 +1038,25 @@ impl BitmapRef<'_> {
         })
     }
 
-    /// Atomically drains aligned runs of `min_slices` contiguous set bits
-    /// (falling back to [`Self::drain_set_ranges`] when `min_slices <= 1`).
+    /// Atomically drains aligned power-of-two runs of at least `min_slices`
+    /// contiguous set bits (`min_slices >= 2`).
+    ///
+    /// `min_slices` is normalized to a power of two in `2..=BFIELD_BITS` so the
+    /// stride always divides [`BFIELD_BITS`] evenly and never strands trailing
+    /// bits of a word. Call [`Self::drain_set_ranges`] when `min_slices <= 1`.
     pub(crate) fn drain_aligned_ranges(
         &self,
         min_slices: usize,
-        mut visit: impl FnMut(usize, usize) -> ControlFlow<()>,
+        mut visit: impl FnMut(usize, usize) -> ControlFlow<(), DrainAction>,
     ) -> ControlFlow<()> {
-        if min_slices <= 1 {
-            return self.drain_set_ranges(visit);
-        }
-        let stride = min_slices.min(BFIELD_BITS);
+        alloc_debug_assert!(min_slices >= 2);
+        // `clamped - 1` is in `1..=63`, so `ilog2() + 1` is in `1..=6` and
+        // `stride` is a power of two in `2..=BFIELD_BITS` (never zero).
+        let stride_log2 =
+            ((min_slices.clamp(2, BFIELD_BITS) - 1).ilog2() + 1).min(BFIELD_BITS.trailing_zeros());
+        let stride = 1usize << stride_log2;
+        alloc_debug_assert!(BFIELD_BITS.is_multiple_of(stride));
+        let base_mask = field_mask(stride, 0);
         self.for_each_nonempty_chunk(|chunk_idx, chunk| {
             let mut any_skipped = false;
             for (j, field) in chunk.bfields.iter().enumerate() {
@@ -1050,32 +1069,36 @@ impl BitmapRef<'_> {
                     continue;
                 }
                 let mut skipped = 0usize;
-                for shift in (0..=BFIELD_BITS - stride).step_by(stride) {
-                    let rngmask = field_mask(stride, shift);
+                let mut shift = 0usize;
+                while shift < BFIELD_BITS {
+                    let rngmask = base_mask << shift;
                     if (b & rngmask) == rngmask {
-                        if visit(base_idx + shift, stride).is_break() {
-                            let notyet_visited = if shift + stride < BFIELD_BITS {
-                                b & (!0usize << (shift + stride))
-                            } else {
-                                0
-                            };
-                            alloc_debug_assert!((notyet_visited & skipped) == 0);
-                            let restore = notyet_visited | skipped;
-                            if restore != 0 {
-                                field.fetch_or(restore, Ordering::AcqRel);
+                        match visit(base_idx + shift, stride) {
+                            ControlFlow::Continue(DrainAction::Consumed) => {}
+                            ControlFlow::Continue(DrainAction::Retain) => {
+                                skipped |= rngmask;
                             }
-                            if restore != 0 || any_skipped {
-                                self.mark_chunk_nonempty(chunk_idx);
+                            ControlFlow::Break(()) => {
+                                let notyet_visited = if shift + stride < BFIELD_BITS {
+                                    b & (!0usize << (shift + stride))
+                                } else {
+                                    0
+                                };
+                                alloc_debug_assert!((notyet_visited & skipped) == 0);
+                                let restore = notyet_visited | skipped;
+                                if restore != 0 {
+                                    field.fetch_or(restore, Ordering::AcqRel);
+                                }
+                                if restore != 0 || any_skipped {
+                                    self.mark_chunk_nonempty(chunk_idx);
+                                }
+                                return ControlFlow::Break(());
                             }
-                            return ControlFlow::Break(());
                         }
                     } else {
                         skipped |= b & rngmask;
                     }
-                }
-                let covered = (BFIELD_BITS / stride) * stride;
-                if covered < BFIELD_BITS {
-                    skipped |= b & (!0usize << covered);
+                    shift += stride;
                 }
                 if skipped != 0 {
                     any_skipped = true;
@@ -1629,7 +1652,7 @@ mod tests {
 
     #[test]
     fn drain_ranges_restore_only_unvisited_bits_and_clear_empty_chunkmap() {
-        for min_slices in [1usize, 2] {
+        for aligned in [false, true] {
             let storage = TestBitmap::<2>::zeroed();
             let bitmap = storage.init(BCHUNK_BITS * 2);
             // Set two disjoint aligned runs in chunk 0.
@@ -1638,10 +1661,17 @@ mod tests {
             assert!(bitmap.chunkmap.all_in_state(0, 1, true));
 
             let mut visited = std::vec::Vec::new();
-            let flow = bitmap.drain_aligned_ranges(min_slices, |idx, len| {
-                visited.push((idx, len));
-                ControlFlow::Break(())
-            });
+            let flow = if aligned {
+                bitmap.drain_aligned_ranges(2, |idx, len| {
+                    visited.push((idx, len));
+                    ControlFlow::Break(())
+                })
+            } else {
+                bitmap.drain_set_ranges(|idx, len| {
+                    visited.push((idx, len));
+                    ControlFlow::Break(())
+                })
+            };
             assert!(flow.is_break());
             assert_eq!(visited, std::vec![(0, 2)]);
             // The already-visited range [0..2) must remain cleared; the unvisited
@@ -1650,18 +1680,79 @@ mod tests {
             assert!(bitmap.all_set(4, 2));
 
             let mut rest = std::vec::Vec::new();
-            let flow = bitmap.drain_aligned_ranges(min_slices, |idx, len| {
-                rest.push((idx, len));
-                ControlFlow::Continue(())
-            });
+            let flow = if aligned {
+                bitmap.drain_aligned_ranges(2, |idx, len| {
+                    rest.push((idx, len));
+                    ControlFlow::Continue(DrainAction::Consumed)
+                })
+            } else {
+                bitmap.drain_set_ranges(|idx, len| {
+                    rest.push((idx, len));
+                    ControlFlow::Continue(())
+                })
+            };
             assert!(flow.is_continue());
             assert_eq!(rest, std::vec![(4, 2)]);
             assert!(bitmap.all_clear(0, BCHUNK_BITS));
             assert!(
                 !bitmap.chunkmap.all_in_state(0, 1, true),
-                "draining chunk 0 empty (min_slices={min_slices}) must clear chunkmap bit"
+                "draining chunk 0 empty (aligned={aligned}) must clear chunkmap bit"
             );
         }
+    }
+
+    #[test]
+    fn drain_aligned_ranges_normalizes_non_power_of_two_without_stranding_or_dropping_retained() {
+        for min_slices in [3usize, 5, 33, 63, 65] {
+            let expected_stride = min_slices.min(BFIELD_BITS).next_power_of_two();
+            let storage = TestBitmap::<1>::zeroed();
+            let bitmap = storage.init(BCHUNK_BITS);
+            bitmap.set_range(0, BFIELD_BITS);
+
+            let mut visited = std::vec::Vec::new();
+            let flow = bitmap.drain_aligned_ranges(min_slices, |idx, len| {
+                visited.push((idx, len));
+                ControlFlow::Continue(DrainAction::Consumed)
+            });
+            assert!(flow.is_continue());
+            assert_eq!(visited.len(), BFIELD_BITS / expected_stride);
+            for (k, &(idx, len)) in visited.iter().enumerate() {
+                assert_eq!(idx, k * expected_stride);
+                assert_eq!(len, expected_stride);
+            }
+            assert!(bitmap.all_clear(0, BFIELD_BITS));
+            assert!(!bitmap.chunkmap.all_in_state(0, 1, true));
+        }
+
+        // Retaining a contended 2 MiB (32-slice) run preserves its bits and
+        // chunkmap bit while consuming the adjacent run.
+        let storage = TestBitmap::<1>::zeroed();
+        let bitmap = storage.init(BCHUNK_BITS);
+        bitmap.set_range(0, BFIELD_BITS);
+        let mut first_pass = std::vec::Vec::new();
+        let flow = bitmap.drain_aligned_ranges(32, |idx, len| {
+            first_pass.push((idx, len));
+            if idx == 0 {
+                ControlFlow::Continue(DrainAction::Retain)
+            } else {
+                ControlFlow::Continue(DrainAction::Consumed)
+            }
+        });
+        assert!(flow.is_continue());
+        assert_eq!(first_pass, std::vec![(0, 32), (32, 32)]);
+        assert!(bitmap.all_set(0, 32));
+        assert!(bitmap.all_clear(32, 32));
+        assert!(bitmap.chunkmap.all_in_state(0, 1, true));
+
+        let mut second_pass = std::vec::Vec::new();
+        let flow = bitmap.drain_aligned_ranges(32, |idx, len| {
+            second_pass.push((idx, len));
+            ControlFlow::Continue(DrainAction::Consumed)
+        });
+        assert!(flow.is_continue());
+        assert_eq!(second_pass, std::vec![(0, 32)]);
+        assert!(bitmap.all_clear(0, BFIELD_BITS));
+        assert!(!bitmap.chunkmap.all_in_state(0, 1, true));
     }
 
     /// Property test: randomized `set_range`, `clear_range`, `drain_set_ranges`, and
@@ -1725,7 +1816,8 @@ mod tests {
                         });
                     }
                     _ => {
-                        let min_slices = [1usize, 2, 4, 8, 16][rng.gen_range(0..5)];
+                        let min_slices = [2usize, 3, 4, 5, 8, 16, 33][rng.gen_range(0..7)];
+                        let expected_stride = min_slices.min(BFIELD_BITS).next_power_of_two();
                         let break_after = if rng.gen_bool(0.5) {
                             Some(rng.gen_range(0..=4usize))
                         } else {
@@ -1733,17 +1825,24 @@ mod tests {
                         };
                         let mut seen = 0usize;
                         let _ = bitmap.drain_aligned_ranges(min_slices, |idx, len| {
-                            assert!(len >= min_slices);
-                            for (off, slot) in model[idx..idx + len].iter_mut().enumerate() {
-                                assert!(*slot, "drained clear bit {}", idx + off);
-                                *slot = false;
-                            }
+                            assert_eq!(len, expected_stride);
                             seen += 1;
-                            if break_after.is_some_and(|limit| seen > limit) {
+                            let action = if break_after.is_some_and(|limit| seen > limit) {
                                 ControlFlow::Break(())
+                            } else if rng.gen_bool(0.25) {
+                                ControlFlow::Continue(DrainAction::Retain)
                             } else {
-                                ControlFlow::Continue(())
+                                ControlFlow::Continue(DrainAction::Consumed)
+                            };
+                            let retain =
+                                matches!(action, ControlFlow::Continue(DrainAction::Retain));
+                            for (off, slot) in model[idx..idx + len].iter_mut().enumerate() {
+                                assert!(*slot, "visited clear bit {}", idx + off);
+                                if !retain {
+                                    *slot = false;
+                                }
                             }
+                            action
                         });
                     }
                 }

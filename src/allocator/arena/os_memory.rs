@@ -334,8 +334,11 @@ impl Subproc {
 ///
 /// The OS configuration this reads is final once the process is initialized.
 pub(crate) fn eager_commit_enabled() -> bool {
+    if !crate::pal::can_decommit() || !crate::pal::HAS_VIRTUAL_RESERVE {
+        return true;
+    }
     options::arena_eager_commit()
-        .is_enabled(|| os::has_overcommit() || options::allow_large_os_pages())
+        .is_enabled(|| os::has_overcommit() || options::effective_allow_large_os_pages())
 }
 
 /// Reserve OS memory and register it in the active subprocess arena registry.

@@ -644,3 +644,53 @@ fn prop_os_free_backing_range_tracks_uncommitted_tail_pages() {
         }
     }
 }
+
+#[test]
+fn allow_thp_dynamic_toggle_updates_minimal_purge_size() {
+    #[cfg(not(miri))]
+    {
+        const CHILD_ENV: &str = "RIMALLOC_THP_PROBE_TEST_CHILD";
+        const EXPECT_THP_ENV: &str = "RIMALLOC_THP_PROBE_EXPECT_HOST";
+        const TEST_NAME: &str =
+            "allocator::os::tests::allow_thp_dynamic_toggle_updates_minimal_purge_size";
+
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let host_has_thp = mem_config().has_transparent_huge_pages;
+            let current_exe = std::env::current_exe().expect("current test executable path");
+            let status = std::process::Command::new(current_exe)
+                .arg("--exact")
+                .arg(TEST_NAME)
+                .arg("--nocapture")
+                .env(CHILD_ENV, "1")
+                .env(EXPECT_THP_ENV, if host_has_thp { "1" } else { "0" })
+                .env("MIMALLOC_ALLOW_THP", "0")
+                .status()
+                .expect("run THP probe child process");
+            assert!(
+                status.success(),
+                "THP probe child process failed with status {status}"
+            );
+            return;
+        }
+
+        // Fresh process with `MIMALLOC_ALLOW_THP=0`: `pal::mem_init()` must still
+        // probe host THP support so toggling `AllowThp` later takes effect.
+        assert!(!crate::allocator::options::thp_policy().is_enabled());
+        let expected_host_thp = std::env::var_os(EXPECT_THP_ENV).as_deref() == Some("1".as_ref());
+        let cfg = mem_config();
+        assert_eq!(cfg.has_transparent_huge_pages, expected_host_thp);
+    }
+
+    let cfg = mem_config();
+    let mut options = crate::allocator::options::OptionOverrides::lock();
+    options.set(crate::allocator::options::OptionId::MinimalPurgeSize, 0);
+    options.set(crate::allocator::options::OptionId::AllowThp, 0);
+    assert_eq!(minimal_purge_size(), cfg.page_size);
+
+    options.set(crate::allocator::options::OptionId::AllowThp, 2);
+    if cfg.has_transparent_huge_pages && cfg.large_page_size != 0 {
+        assert_eq!(minimal_purge_size(), cfg.large_page_size);
+    } else {
+        assert_eq!(minimal_purge_size(), cfg.page_size);
+    }
+}

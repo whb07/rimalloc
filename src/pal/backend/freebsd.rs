@@ -41,7 +41,7 @@ pub(crate) use posix::thread_exit_key;
 pub(crate) struct Os;
 
 impl contract::Memory for Os {
-    fn mem_init(_allow_thp: bool) -> OsMemConfig {
+    fn mem_init() -> OsMemConfig {
         posix::mem_init_config()
     }
 

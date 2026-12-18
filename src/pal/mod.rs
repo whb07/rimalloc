@@ -233,8 +233,8 @@ pub(crate) fn address_span() -> usize {
 }
 
 #[inline(always)]
-pub(crate) fn mem_init(allow_thp: bool) -> OsMemConfig {
-    <Os as Memory>::mem_init(allow_thp)
+pub(crate) fn mem_init() -> OsMemConfig {
+    <Os as Memory>::mem_init()
 }
 
 #[inline(always)]
@@ -298,6 +298,10 @@ pub(crate) unsafe fn protect(
 pub(crate) const SUPPORTS_ALIGNED_HINT: bool = <Os as Memory>::SUPPORTS_ALIGNED_HINT;
 /// See [`Memory::TRANSPARENT_HUGE_PAGES`].
 pub(crate) const HAS_TRANSPARENT_HUGE_PAGES: bool = <Os as Memory>::TRANSPARENT_HUGE_PAGES;
+/// See [`Memory::EXPLICIT_LARGE_OS_PAGES`].
+pub(crate) const EXPLICIT_LARGE_OS_PAGES: bool = <Os as Memory>::EXPLICIT_LARGE_OS_PAGES;
+/// See [`Memory::HAS_VIRTUAL_RESERVE`].
+pub(crate) const HAS_VIRTUAL_RESERVE: bool = <Os as Memory>::HAS_VIRTUAL_RESERVE;
 /// See [`Memory::ADDRESS_BASE`].
 pub(crate) const HAS_ADDRESS_BASE: bool = <Os as Memory>::ADDRESS_BASE;
 /// See [`Memory::can_decommit`].
@@ -330,8 +334,8 @@ pub(crate) const RANDOM_BUF_DURING_HEAP_INIT: bool = <Os as Services>::RANDOM_BU
 ///
 /// `addr..addr + size` must be memory this allocator manages.
 #[inline(always)]
-pub(crate) unsafe fn thp_enable(addr: NonNull<u8>, size: usize, allow_thp: bool) {
-    unsafe { <Os as Memory>::thp_enable(addr, size, allow_thp) }
+pub(crate) unsafe fn thp_enable(addr: NonNull<u8>, size: usize) {
+    unsafe { <Os as Memory>::thp_enable(addr, size) }
 }
 
 // Threads.

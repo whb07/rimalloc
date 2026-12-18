@@ -232,6 +232,14 @@ pub(crate) trait Memory {
     /// accounting that decides when to call it.
     const TRANSPARENT_HUGE_PAGES: bool = false;
 
+    /// True if [`Memory::alloc`] can request explicit OS large pages (e.g.
+    /// Linux/Android `MAP_HUGETLB`).
+    const EXPLICIT_LARGE_OS_PAGES: bool = false;
+
+    /// True if the backend can reserve uncommitted virtual address space
+    /// separately from committing it.
+    const HAS_VIRTUAL_RESERVE: bool = true;
+
     /// True if pointers this allocator did not allocate can reach it, as on
     /// systems that route every allocator's frees through one entry point.
     /// Pointer-to-page lookups then check the page map instead of trusting it.
@@ -261,15 +269,16 @@ pub(crate) trait Memory {
     /// an arena reserves at a time.
     const ARENA_RESERVE_KIB_BY_DEFAULT: usize = 1024 * 1024;
 
-    /// Default of the `allow_thp` option.
-    const ALLOW_THP_BY_DEFAULT: bool = true;
+    /// Default of the `allow_thp` option: false except on backends that support
+    /// transparent huge pages.
+    const ALLOW_THP_BY_DEFAULT: bool = false;
 
     /// Default of the `pagemap_commit` option: true where committing the page
     /// map on demand costs more than committing it up front.
     const PAGEMAP_COMMIT_BY_DEFAULT: bool = false;
 
     /// Queries host memory geometry and capabilities.
-    fn mem_init(allow_thp: bool) -> OsMemConfig;
+    fn mem_init() -> OsMemConfig;
 
     /// False if `alloc` can never succeed, so the core serves only from
     /// memory it has been given.
@@ -302,7 +311,7 @@ pub(crate) trait Memory {
 
     /// Asks for transparent huge pages on an existing mapping, and on every
     /// mapping made from now on. Best effort.
-    unsafe fn thp_enable(_addr: NonNull<u8>, _size: usize, _allow_thp: bool) {}
+    unsafe fn thp_enable(_addr: NonNull<u8>, _size: usize) {}
 }
 
 /// Thread lifecycle. A thread's heap is created lazily on its first

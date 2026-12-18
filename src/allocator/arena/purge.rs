@@ -12,13 +12,13 @@ use crate::allocator::heap::Subproc;
 use crate::allocator::init::is_preloading;
 use crate::allocator::memid::MemId;
 use crate::allocator::model_trace::model_event;
-use crate::allocator::options::{arena_purge_delay, error_message};
+use crate::allocator::options::{error_message, purge_delay};
 use crate::allocator::os;
 use crate::allocator::scalar::{DiagnosticError, PurgeDelay, PurgeExpire};
 use crate::allocator::thread_heap::Tld;
 use crate::allocator::tracking;
 use crate::internal::alloc_debug_assert;
-use crate::internal::bitmap::BCHUNK_BITS;
+use crate::internal::bitmap::{BCHUNK_BITS, DrainAction};
 
 impl ArenaRef {
     /// # Safety
@@ -31,7 +31,7 @@ impl ArenaRef {
             model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 0);
             return;
         }
-        let delay_ms = match arena_purge_delay() {
+        let delay_ms = match purge_delay() {
             PurgeDelay::Disabled => {
                 model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 0);
                 return;
@@ -54,15 +54,20 @@ impl ArenaRef {
         // A purge that is already scheduled takes these slices too, so skip the
         // clock read and the compare-and-swap: as if the swap had run, and
         // failed, at this load.
+        let _ = self.slices_purge().set_range(slice_index, slice_count);
         let arena_expire = self.purge_expire_cell();
         if arena_expire.load(Ordering::Acquire) == PurgeExpire::Unscheduled {
             let expire = PurgeExpire::schedule(crate::pal::clock_now_ms(), delay_ms);
             if arena_expire.try_schedule(expire) {
                 let subproc = self.subproc();
                 let _ = subproc.purge_expire_cell().try_schedule(expire);
+                // Re-check against a concurrent `Config::set_purge_delay_ms`
+                // that ran while this arena was still `Unscheduled`.
+                if purge_delay() != PurgeDelay::DelayedMs(delay_ms) {
+                    on_purge_delay_changed();
+                }
             }
         }
-        let _ = self.slices_purge().set_range(slice_index, slice_count);
         model_event!(CSched, self.as_ptr().addr(), slice_index, slice_count, 2);
     }
 }
@@ -228,7 +233,6 @@ impl ArenaRef {
             false
         }
     }
-
     /// [`Self::try_purge_range`] for the whole range, or failing that for each
     /// of its slices.
     fn try_purge_visit(self, range: SliceRange) -> bool {
@@ -279,35 +283,58 @@ impl ArenaRef {
     /// Purge this arena's scheduled ranges that are due (all of them when
     /// forced). Allocation attempts may race it: each range is claimed in the
     /// free bitmap before it is purged.
-    fn try_purge(self, now: i64, mode: PurgeMode) -> PurgeOutcome {
+    fn try_purge(self, now: i64, mode: PurgeMode, ignore_deadline: bool) -> PurgeOutcome {
         if self.memid().is_pinned() {
             return PurgeOutcome::Idle;
         }
 
-        let expire = self.purge_expire_cell().load(Ordering::Relaxed);
         if mode == PurgeMode::Scheduled {
+            let expire = self.purge_expire_cell().load(Ordering::Acquire);
             if expire == PurgeExpire::Unscheduled {
                 return PurgeOutcome::Idle;
             }
-            if expire.is_pending_at(now) {
+            if !ignore_deadline && expire.is_pending_at(now) {
                 return PurgeOutcome::Pending;
             }
         }
 
         self.purge_expire_cell().clear(Ordering::Release);
         let mut any_purged = false;
-        // SAFETY: OS purge configuration is initialized and stable during arena collection.
-        let minslices = slices_for_size(os::minimal_purge_size());
+        let minslices = if mode == PurgeMode::Force {
+            1
+        } else {
+            slices_for_size(os::minimal_purge_size())
+        };
         let arena_slices = self.slice_count();
         let purge_map = self.slices_purge();
-        let _ = purge_map.drain_aligned_ranges(minslices, |slice_index, slice_count| {
-            if let Ok(range) = SliceRange::new(slice_index, slice_count, arena_slices) {
-                any_purged |= self.try_purge_visit(range);
-            } else {
-                alloc_debug_assert!(false);
-            }
-            core::ops::ControlFlow::Continue(())
-        });
+        if minslices <= 1 {
+            let _ = purge_map.drain_set_ranges(|slice_index, slice_count| {
+                if let Ok(range) = SliceRange::new(slice_index, slice_count, arena_slices) {
+                    any_purged |= self.try_purge_visit(range);
+                } else {
+                    alloc_debug_assert!(false);
+                }
+                core::ops::ControlFlow::Continue(())
+            });
+        } else {
+            let _ = purge_map.drain_aligned_ranges(minslices, |slice_index, slice_count| {
+                let action =
+                    if let Ok(range) = SliceRange::new(slice_index, slice_count, arena_slices) {
+                        if self.try_purge_range(range) {
+                            any_purged = true;
+                            DrainAction::Consumed
+                        } else {
+                            // Aligned multi-slice claim lost a race: retain its purge bits
+                            // without splitting the run into single-slice purges.
+                            DrainAction::Retain
+                        }
+                    } else {
+                        alloc_debug_assert!(false);
+                        DrainAction::Consumed
+                    };
+                core::ops::ControlFlow::Continue(action)
+            });
+        }
 
         if any_purged {
             PurgeOutcome::Purged
@@ -326,24 +353,21 @@ impl Subproc {
         if is_preloading() {
             return;
         }
-        let delay_ms = match arena_purge_delay() {
-            // With a zero delay nothing is scheduled any more, but slices scheduled
-            // under an earlier positive delay may still be queued: a forced purge
-            // releases those. A negative delay disables purging altogether.
+        let (delay_ms, immediate_drain) = match purge_delay() {
             PurgeDelay::Disabled => return,
-            PurgeDelay::Immediate if !force => return,
-            PurgeDelay::Immediate => 0,
-            PurgeDelay::DelayedMs(ms) => ms,
+            PurgeDelay::Immediate => (0, true),
+            PurgeDelay::DelayedMs(ms) => (ms, false),
         };
 
-        let now = crate::pal::clock_now();
         let arenas_expire = self.purge_expire_cell().load(Ordering::Acquire);
-        if !visit_all && !force && !arenas_expire.is_due_at(now) {
+        // Fast exit before reading the clock: under `Immediate`, newly freed
+        // slices purge in `schedule_purge`, so nothing remains once `Unscheduled`.
+        if !force && (immediate_drain || !visit_all) && arenas_expire == PurgeExpire::Unscheduled {
             return;
         }
-
-        let max_arena = self.arena_count(Ordering::Relaxed);
-        if max_arena == 0 {
+        let now_ms = crate::pal::clock_now_ms();
+        let now = now_ms.unwrap_or(0);
+        if !force && !immediate_drain && !visit_all && !arenas_expire.is_due_at(now) {
             return;
         }
 
@@ -363,31 +387,42 @@ impl Subproc {
             return;
         };
 
-        // At most one pass per tenth of the delay. C's version of this store
-        // runs only when the deadline is still ahead (`arenas_expire > now`),
-        // which the due check above rules out unless forced: a due deadline then
-        // stayed due while any arena's purge was pending, and every page release
-        // on every thread ran a pass. A schedule only fills an empty deadline,
-        // so slices queued meanwhile wait for the next pass.
-        if let PurgeExpire::At(_) = arenas_expire {
+        // Under `Immediate`, clear `subproc.purge_expire` before loading
+        // `max_arena` and scanning arenas so a racing `schedule_purge` can
+        // re-arm it without being overwritten at the end of this pass; if this
+        // pass stops early on `purge_budget`, re-arm `DUE_NOW` below.
+        // Under `DelayedMs` with a monotonic clock, throttle passes to at most
+        // one per tenth of the delay (clockless backends never install a finite
+        // `At(...)` deadline because `clock_now()` stays `0`).
+        if immediate_drain {
+            self.purge_expire_cell().clear(Ordering::Release);
+        } else if let (Some(now_val), PurgeExpire::At(_)) = (now_ms, arenas_expire) {
             self.purge_expire_cell().set_deadline(
-                PurgeExpire::from_raw(now.saturating_add((delay_ms / 10).max(1))),
+                PurgeExpire::schedule(Some(now_val), (delay_ms / 10).max(1)),
                 Ordering::Release,
             );
         }
+
+        let max_arena = self.arena_count(Ordering::Acquire);
+        if max_arena == 0 {
+            return;
+        }
+
         let mut purge_budget = (max_arena / 4) + 1;
+        let mut visited = 0usize;
         let mut all_visited = true;
         let mut any_purged = false;
         let mut any_pending = false;
         for arena in ArenaRingIter::for_subproc(self, max_arena, tseq) {
-            match arena.try_purge(now, mode) {
+            visited += 1;
+            match arena.try_purge(now, mode, immediate_drain) {
                 PurgeOutcome::Idle => {}
                 PurgeOutcome::Pending => any_pending = true,
                 PurgeOutcome::Purged => {
                     any_purged = true;
                     if !visit_all {
                         if purge_budget <= 1 {
-                            all_visited = false;
+                            all_visited = visited >= max_arena;
                             break;
                         }
                         purge_budget -= 1;
@@ -395,10 +430,42 @@ impl Subproc {
                 }
             }
         }
-        if all_visited && !any_pending && (!any_purged || arenas_expire == PurgeExpire::Deferred) {
+        if immediate_drain {
+            if !all_visited || any_pending {
+                let _ = self.purge_expire_cell().try_schedule(PurgeExpire::DUE_NOW);
+            }
+        } else if all_visited
+            && !any_pending
+            && (!any_purged || now_ms.is_none() || arenas_expire == PurgeExpire::Deferred)
+        {
             self.purge_expire_cell().clear(Ordering::Release);
+        } else if purge_delay() != PurgeDelay::DelayedMs(delay_ms) {
+            on_purge_delay_changed();
         }
     }
+}
+
+/// Tightens already-scheduled arena and subprocess purge deadlines when
+/// `PurgeDelay` is reduced or switched to immediate purging.
+#[inline(never)]
+pub(crate) fn on_purge_delay_changed() {
+    let subproc = crate::allocator::init::current_subproc();
+    let count = subproc.arena_count(Ordering::Acquire);
+    if count == 0 {
+        return;
+    }
+    let target = match purge_delay() {
+        PurgeDelay::Disabled => return,
+        PurgeDelay::Immediate => PurgeExpire::DUE_NOW,
+        PurgeDelay::DelayedMs(ms) => match PurgeExpire::schedule(crate::pal::clock_now_ms(), ms) {
+            PurgeExpire::At(ms) => PurgeExpire::At(ms),
+            PurgeExpire::Unscheduled | PurgeExpire::Deferred => return,
+        },
+    };
+    for arena in ArenaRingIter::for_subproc(subproc, count, 0) {
+        let _ = arena.purge_expire_cell().try_tighten(target);
+    }
+    let _ = subproc.purge_expire_cell().try_tighten(target);
 }
 
 impl Tld {
@@ -406,5 +473,117 @@ impl Tld {
     pub(crate) fn collect_arenas(&self, mode: PurgeMode, scope: VisitScope) {
         self.subproc()
             .try_purge_arenas(mode, scope, self.thread_seq());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::MaybeUninit;
+    use core::ptr::{self, NonNull};
+
+    use super::*;
+    use crate::allocator::arena::Arena;
+    use crate::allocator::options::{OptionId, OptionOverrides};
+    use crate::allocator::scalar::AtomicPurgeExpire;
+    use crate::internal::bitmap::{BinnedBitmap, TestBinnedBitmap, TestBitmap};
+
+    fn with_purge_fixture(test: impl FnOnce(ArenaRef)) {
+        let mut free_storage = TestBinnedBitmap::<1>::zeroed();
+        let mut committed_storage = TestBitmap::<1>::zeroed();
+        let mut purge_storage = TestBitmap::<1>::zeroed();
+        let free_ptr = free_storage.as_mut_ptr();
+        // SAFETY: stack bitmaps and arena header stay live throughout `test`, and
+        // `slices_committed` remains all clear so `purge_range` never touches OS memory.
+        unsafe {
+            BinnedBitmap::init_in_place(free_ptr, 64);
+            let _ = committed_storage.init(64);
+            let _ = purge_storage.init(64);
+            let committed_ptr = committed_storage.as_mut_ptr();
+            let purge_ptr = purge_storage.as_mut_ptr();
+
+            let mut arena = MaybeUninit::<Arena>::zeroed();
+            let arena_raw = arena.as_mut_ptr();
+            ptr::addr_of_mut!((*arena_raw).memid).write(MemId::None);
+            ptr::addr_of_mut!((*arena_raw).slice_count).write(64);
+            ptr::addr_of_mut!((*arena_raw).purge_expire).write(AtomicPurgeExpire::unscheduled());
+            ptr::addr_of_mut!((*arena_raw).slices_free).write(NonNull::new(free_ptr));
+            ptr::addr_of_mut!((*arena_raw).slices_committed).write(NonNull::new(committed_ptr));
+            ptr::addr_of_mut!((*arena_raw).slices_purge).write(NonNull::new(purge_ptr));
+            let arena = ArenaRef::from_published(NonNull::new_unchecked(arena_raw));
+            test(arena);
+        }
+    }
+
+    #[test]
+    fn contended_aligned_purge_retains_purge_bits_without_splitting() {
+        let mut options = OptionOverrides::lock();
+        // 2 MiB = 32 slices; forces aligned stride 32 with `preserve_alignment = true`.
+        options.set(OptionId::MinimalPurgeSize, 2048);
+        with_purge_fixture(|arena| {
+            // Queue slices [0..32), with slice 0 still allocated (clear in `slices_free`)
+            // and slices [1..32) free.
+            arena.slices_purge().set_range(0, 32);
+            arena.slices_free().set_range(1, 31);
+            assert!(arena.purge_expire_cell().try_schedule(PurgeExpire::At(1)));
+
+            // Scheduled purge must not split [1..32) into single-slice purges and must
+            // retain all 32 purge bits for when slice 0 is freed.
+            assert_eq!(
+                arena.try_purge(10, PurgeMode::Scheduled, false),
+                PurgeOutcome::Idle
+            );
+            assert!(arena.slices_purge().all_set(0, 32));
+
+            // Once slice 0 is freed and rescheduled, the whole 2 MiB run purges cleanly.
+            arena.slices_free().set_range(0, 1);
+            assert!(arena.purge_expire_cell().try_schedule(PurgeExpire::At(11)));
+            assert_eq!(
+                arena.try_purge(20, PurgeMode::Scheduled, false),
+                PurgeOutcome::Purged
+            );
+            assert!(arena.slices_purge().all_clear(0, 32));
+        });
+    }
+
+    #[test]
+    fn force_purge_and_immediate_drain_clear_sub_stride_queued_slices() {
+        let mut options = OptionOverrides::lock();
+        // 192 KiB = 3 slices, normalized to power-of-two stride 4 (256 KiB).
+        options.set(OptionId::MinimalPurgeSize, 192);
+        with_purge_fixture(|arena| {
+            arena.slices_free().set_range(0, 3);
+            arena.slices_purge().set_range(0, 3);
+            assert!(arena.purge_expire_cell().try_schedule(PurgeExpire::At(1)));
+
+            // Scheduled purge leaves the 3-slice sub-stride run queued.
+            assert_eq!(
+                arena.try_purge(10, PurgeMode::Scheduled, false),
+                PurgeOutcome::Idle
+            );
+            assert!(arena.slices_purge().all_set(0, 3));
+
+            // Forced purge uses `minslices = 1` and drains it even after deadline cleared.
+            assert_eq!(
+                arena.try_purge(10, PurgeMode::Force, false),
+                PurgeOutcome::Purged
+            );
+            assert!(arena.slices_purge().all_clear(0, 3));
+
+            // Switching to immediate purge (`ignore_deadline = true`) drains a
+            // pending future deadline while still honoring `minslices` alignment
+            // (4 slices for 192 KiB normalized to stride 4).
+            arena.slices_free().set_range(0, 4);
+            arena.slices_purge().set_range(0, 4);
+            assert!(
+                arena
+                    .purge_expire_cell()
+                    .try_schedule(PurgeExpire::At(10_000))
+            );
+            assert_eq!(
+                arena.try_purge(10, PurgeMode::Scheduled, true),
+                PurgeOutcome::Purged
+            );
+            assert!(arena.slices_purge().all_clear(0, 4));
+        });
     }
 }

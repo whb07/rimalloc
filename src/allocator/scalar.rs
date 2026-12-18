@@ -316,7 +316,6 @@ pub(crate) struct PageFullRetain(i64);
 
 impl PageFullRetain {
     pub(crate) const NONE: Self = Self(0);
-    pub(crate) const DEFAULT_MAIN: Self = Self(2);
 
     #[inline(always)]
     pub(crate) const fn new(value: i64) -> Self {
@@ -504,6 +503,11 @@ pub(crate) enum PurgeExpire {
 }
 
 impl PurgeExpire {
+    /// Sentinel deadline that is immediately due for any non-negative monotonic
+    /// clock reading (including `now == 0` and clockless backends), while
+    /// staying distinct from `Unscheduled` (`0`) and `Deferred` (`i64::MAX`).
+    pub(crate) const DUE_NOW: Self = Self::At(-1);
+
     #[inline(always)]
     pub(crate) const fn from_raw(raw: i64) -> Self {
         match raw {
@@ -525,7 +529,12 @@ impl PurgeExpire {
     #[inline(always)]
     pub(crate) const fn schedule(now: Option<i64>, delay_ms: i64) -> Self {
         match now {
-            Some(now) => Self::from_raw(now.saturating_add(delay_ms)),
+            Some(now) => {
+                let raw = now.saturating_add(delay_ms);
+                // Keep finite scheduled deadlines distinct from `0` (`Unscheduled`);
+                // saturation at `i64::MAX` maps to `Deferred`.
+                Self::from_raw(if raw <= 0 { 1 } else { raw })
+            }
             None => Self::Deferred,
         }
     }
@@ -578,6 +587,29 @@ impl AtomicPurgeExpire {
         self.0
             .compare_exchange(0, deadline.into_raw(), Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    /// Tightens an already-scheduled deadline (`At` or `Deferred`) to `target`
+    /// when `target` is strictly earlier. Never overwrites `Unscheduled`.
+    #[inline]
+    pub(crate) fn try_tighten(&self, target: PurgeExpire) -> bool {
+        let PurgeExpire::At(target_raw) = target else {
+            return false;
+        };
+        let mut cur = self.0.load(Ordering::Acquire);
+        // Never resurrect an `Unscheduled` (`0`) slot, and only tighten when
+        // `target_raw` is strictly earlier than `cur` (`-1` `DUE_NOW` <
+        // `1..i64::MAX` `At` < `i64::MAX` `Deferred`).
+        while cur != 0 && cur > target_raw {
+            match self
+                .0
+                .compare_exchange_weak(cur, target_raw, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
+        }
+        false
     }
 }
 

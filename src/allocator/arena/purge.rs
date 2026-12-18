@@ -347,20 +347,31 @@ impl Subproc {
             return;
         }
 
+        // One thread purges at a time. Check for it with a load first: every
+        // thread that frees a page while a purge is due gets here, and entering
+        // the fork gate and failing the lock were two contended
+        // read-modify-writes each.
+        static PURGE_GUARD: crate::internal::atomic::AtomicTryLock =
+            crate::internal::atomic::AtomicTryLock::new();
+        if PURGE_GUARD.is_locked() {
+            return;
+        }
         let Some(_fork_gate) = crate::internal::atomic::ForkGateGuard::try_enter() else {
             return;
         };
-        static PURGE_GUARD: crate::internal::atomic::AtomicTryLock =
-            crate::internal::atomic::AtomicTryLock::new();
         let Some(_purge_guard) = PURGE_GUARD.try_lock() else {
             return;
         };
 
-        if let PurgeExpire::At(ms) = arenas_expire
-            && ms > now
-        {
+        // At most one pass per tenth of the delay. C's version of this store
+        // runs only when the deadline is still ahead (`arenas_expire > now`),
+        // which the due check above rules out unless forced: a due deadline then
+        // stayed due while any arena's purge was pending, and every page release
+        // on every thread ran a pass. A schedule only fills an empty deadline,
+        // so slices queued meanwhile wait for the next pass.
+        if let PurgeExpire::At(_) = arenas_expire {
             self.purge_expire_cell().set_deadline(
-                PurgeExpire::from_raw(now.saturating_add(delay_ms / 10)),
+                PurgeExpire::from_raw(now.saturating_add((delay_ms / 10).max(1))),
                 Ordering::Release,
             );
         }

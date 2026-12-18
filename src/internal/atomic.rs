@@ -190,12 +190,23 @@ impl AtomicTryLock {
         Self(AtomicBool::new(false))
     }
 
+    /// Takes the lock if it is free. A held lock is seen with a load, so
+    /// threads that lose write nothing to its cache line.
     #[inline]
     pub(crate) fn try_lock(&self) -> Option<AtomicTryLockGuard<'_>> {
+        if self.is_locked() {
+            return None;
+        }
         self.0
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
             .map(|_| AtomicTryLockGuard { lock: self })
+    }
+
+    /// Whether another thread holds the lock (a hint: it may change at once).
+    #[inline]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 

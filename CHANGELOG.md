@@ -170,6 +170,14 @@ All notable changes to this repository should be recorded here.
   2-5.6 KiB -25% (level with glibc's memset), `rptestN` -6.0%. Only where
   `DCZID_EL0` allows it with 64-byte blocks; not on bare metal, where memory
   may be device memory.
+- An arena purge pass that starts on a due deadline moves it a tenth of the
+  purge delay ahead (at least 1 ms), as C's comment intends ("at most one purge
+  per delay cycle"); C's store sits behind a condition the due check rules out,
+  so while any arena's purge was pending, every page release on every thread
+  ran a pass. Threads that find a pass running now see it with a load before
+  the fork gate and the lock, and `AtomicTryLock::try_lock` tests before its
+  compare-and-swap. Google Axion `rptestN`: -4.8%; `collect_arenas` samples
+  1,135 -> 51.
 - `free` has no null test, as in C mimalloc: the page map finds no page for
   null, through a static empty map before initialization and after a
   destroying teardown. The x86-64 assembly `free` is 20 instructions (C: 19)

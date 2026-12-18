@@ -290,6 +290,17 @@ impl contract::Services for Os {
         posix::write_stderr(msg);
     }
 
+    /// The repository's Cargo configuration builds Linux arm64 with LSE.
+    #[cfg(all(target_arch = "aarch64", target_feature = "lse", not(miri)))]
+    fn missing_cpu_feature() -> Option<&'static str> {
+        // SAFETY: `getauxval` has no preconditions.
+        let hwcap = unsafe { sys::getauxval(sys::AT_HWCAP) };
+        (hwcap & sys::HWCAP_ATOMICS == 0).then_some(
+            "rimalloc: this library was built for the ARMv8.1 atomic instructions (LSE), \
+             which this CPU lacks; rebuild it with RUSTFLAGS=\"-C target-feature=-lse\"\n",
+        )
+    }
+
     #[cfg(target_os = "linux")]
     fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
         posix::getenv(name, result)

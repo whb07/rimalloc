@@ -10,6 +10,8 @@
 // their bindings unused.
 #![cfg_attr(miri, allow(dead_code))]
 
+#[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
+use core::ffi::c_ulong;
 use core::ffi::{c_char, c_int, c_long, c_void};
 
 // The combinations every fact below has been checked for. A new one adds its
@@ -65,6 +67,12 @@ pub(crate) const CLOCK_MONOTONIC: clockid_t = 1;
 #[cfg(target_os = "linux")]
 pub(crate) const GRND_NONBLOCK: core::ffi::c_uint = 1;
 pub(crate) const RUSAGE_SELF: c_int = 0;
+
+// Kernel: auxiliary vector, for builds that need a CPU feature checked.
+#[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
+pub(crate) const AT_HWCAP: c_ulong = 16;
+#[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
+pub(crate) const HWCAP_ATOMICS: c_ulong = 1 << 8;
 
 // Kernel: futex operations.
 pub(crate) const FUTEX_WAIT_PRIVATE: c_int = 128;
@@ -167,6 +175,8 @@ unsafe extern "C" {
     pub(crate) fn clock_gettime(clk_id: clockid_t, tp: *mut timespec) -> c_int;
     pub(crate) fn getrusage(who: c_int, usage: *mut rusage) -> c_int;
     pub(crate) fn sched_yield() -> c_int;
+    #[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
+    pub(crate) fn getauxval(kind: c_ulong) -> c_ulong;
     pub(crate) fn syscall(num: c_long, ...) -> c_long;
 
     pub(crate) fn pthread_key_create(

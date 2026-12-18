@@ -215,6 +215,12 @@ unsafe fn reinit_main_random_if_weak() {
 /// Process-global initialization entry point (also invoked by the loader attach hook).
 #[inline(never)]
 pub(crate) unsafe fn process_init() {
+    // Before the first atomic read-modify-write: a build that uses an
+    // instruction this CPU lacks stops here with a message, not on a fault.
+    if let Some(message) = crate::pal::missing_cpu_feature() {
+        crate::pal::write_stderr(message.as_bytes());
+        crate::pal::abort();
+    }
     OS_PRELOADING.store(false, Ordering::Relaxed);
     unsafe { process_init_inner() };
     init_main_heap();

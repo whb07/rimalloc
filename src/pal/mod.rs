@@ -402,6 +402,12 @@ pub(crate) fn write_stderr(msg: &[u8]) {
     <Os as Services>::write_stderr(msg);
 }
 
+/// See [`Services::missing_cpu_feature`].
+#[inline(always)]
+pub(crate) fn missing_cpu_feature() -> Option<&'static str> {
+    <Os as Services>::missing_cpu_feature()
+}
+
 #[inline(always)]
 pub(crate) fn getenv(name: &CStr, result: &mut [u8]) -> Option<usize> {
     <Os as Services>::getenv(name, result)

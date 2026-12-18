@@ -154,6 +154,15 @@ All notable changes to this repository should be recorded here.
   after a teardown under `destroy_on_exit` uses the destroyed heaps (freeing
   an earlier block already did on every platform). On arm64 Linux this took
   the native Rust/C geomean from +15% to about +5%.
+- Linux arm64 builds made in this repository use the ARMv8.1 atomic
+  instructions (LSE) inline (`.cargo/config.toml`), as C mimalloc's default
+  `-march=armv8.1-a` does, instead of a call per atomic operation into a
+  run-time dispatch helper. On Google Axion, 13 scenarios: `malloc-large`
+  -3.9%, `sh6benchN` -3.4%, `larsonN` -2.1%, `xmalloc-testN` -1.8%, geomean
+  -0.5%; `rptestN` (+2.0%) and `glibc-thread` (+1.5%) lost time only outside
+  the allocator's own code (profiled). On an ARMv8.0 CPU the library stops at
+  initialization with a message; `RUSTFLAGS="-C target-feature=-lse"` builds
+  for it. See `docs/platforms.md`.
 - `free` has no null test, as in C mimalloc: the page map finds no page for
   null, through a static empty map before initialization and after a
   destroying teardown. The x86-64 assembly `free` is 20 instructions (C: 19)

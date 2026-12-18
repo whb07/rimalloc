@@ -40,6 +40,11 @@ const _: () = {
     #[cfg(target_os = "linux")]
     assert!(sys::GRND_NONBLOCK == libc::GRND_NONBLOCK);
     assert!(sys::RUSAGE_SELF == libc::RUSAGE_SELF);
+    #[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
+    {
+        assert!(sys::AT_HWCAP == libc::AT_HWCAP);
+        assert!(sys::HWCAP_ATOMICS == libc::HWCAP_ATOMICS);
+    }
     assert!(sys::FUTEX_WAIT_PRIVATE == libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG);
     assert!(sys::FUTEX_WAKE_PRIVATE == libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG);
     assert!(sys::SYS_futex == libc::SYS_futex);

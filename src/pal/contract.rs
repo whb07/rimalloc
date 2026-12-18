@@ -345,6 +345,13 @@ pub(crate) trait Services {
     /// Writes a diagnostic message slice to the platform diagnostic sink.
     fn write_stderr(_msg: &[u8]) {}
 
+    /// A message naming an instruction-set extension this build was compiled
+    /// to use and this CPU lacks, or `None`. The core asks before its first
+    /// atomic read-modify-write and stops the process with the message.
+    fn missing_cpu_feature() -> Option<&'static str> {
+        None
+    }
+
     /// False if [`Services::getenv`] must not be called while the process is
     /// still loading.
     const GETENV_DURING_PRELOAD: bool = true;

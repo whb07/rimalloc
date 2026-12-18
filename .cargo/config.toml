@@ -1,2 +1,10 @@
 [alias]
 clippy-strict = ["clippy", "--all-targets", "--all-features"]
+
+# Linux arm64 builds made in this repository use the ARMv8.1 atomic
+# instructions (LSE) inline, as C mimalloc's default `-march=armv8.1-a` does.
+# On an ARMv8.0 CPU such a library stops at start-up with a message. Setting
+# RUSTFLAGS replaces these flags: build for ARMv8.0 with
+# RUSTFLAGS="-C target-feature=-lse". Android keeps the generic baseline.
+[target.'cfg(all(target_arch = "aarch64", target_os = "linux"))']
+rustflags = ["-C", "target-feature=+lse"]

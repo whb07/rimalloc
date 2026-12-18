@@ -23,6 +23,32 @@ Platform Abstraction Layer in `src/pal/`; any other target fails with a single
 `scripts/check-compile-matrix.py` compiles every target above and verifies that
 unsupported targets are rejected with a single `compile_error!`.
 
+## arm64 Linux: ARMv8.1 Atomics (LSE)
+
+Builds for `aarch64` Linux (GNU and musl) made in this repository, including
+the release libraries, use the ARMv8.1 atomic instructions (LSE) inline:
+`.cargo/config.toml` adds `-C target-feature=+lse`, as C mimalloc's default
+build adds `-march=armv8.1-a`. Without it every atomic read-modify-write is a
+call into a helper that picks LSE or the older instructions at run time; on
+Google Axion that cost page-heavy workloads 2-7% (`malloc-large` 3.9%).
+
+Such a library needs an ARMv8.1 or later CPU (every Graviton, Ampere, Axion,
+Apple, and Cortex-A55/A76 or later). On an ARMv8.0 CPU (Raspberry Pi 3 and 4,
+Cortex-A53/A72) it stops when it initializes, with a message saying how to
+rebuild, instead of faulting later. To build for ARMv8.0, set `RUSTFLAGS`,
+which replaces the configured flags:
+
+```bash
+RUSTFLAGS="-C target-feature=-lse" cargo build --release -p rimalloc-capi --features interpose
+```
+
+Any `RUSTFLAGS` setting drops the configured flag, so a build that sets it
+for another reason (`MIMALLOC_BENCH_BOLT=1`, sanitizers) gets the run-time
+helpers unless it adds `-C target-feature=+lse` too. A crate that depends on
+rimalloc is built with its own configuration; it gets LSE inline only from its
+own target settings (for example `-C target-cpu=neoverse-v2`). Android keeps the
+generic baseline.
+
 ## Freestanding / Kernel Backend (`hooks`)
 
 On `target_os = "none"` targets (or on a hosted target with `--cfg rimalloc_pal="hooks"`),

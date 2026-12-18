@@ -144,8 +144,8 @@ mod c_fast_aliases {
         ".p2align 4",
         "free:",
         "endbr64",
-        "test rdi, rdi",
-        "je 3f",
+        // No null test: the page map finds no page for null (`EMPTY_TOP`
+        // before initialization), and the page test below returns.
         "mov rax, qword ptr [rip + {page_map}]",
         "mov rdx, rdi",
         "mov rsi, rdi",
@@ -220,7 +220,9 @@ mod c_fast_aliases {
         ".globl _ZdaPvmSt11align_val_t",
         ".type _ZdaPvmSt11align_val_t,@function",
         ".set _ZdaPvmSt11align_val_t, free",
-        ".fill 0x520,1,0x90",
+        // 5 bytes more than before the null test went, so `malloc` and all
+        // after it keep their addresses.
+        ".fill 0x525,1,0x90",
         ".p2align 6",
         ".globl malloc",
         ".type malloc,@function",
@@ -416,10 +418,8 @@ mod unix_alloc {
     // branch they save.
     #[inline]
     pub(super) unsafe fn unix_free(p: *mut c_void) {
+        // Null needs no test: see `route_free_inline`.
         unsafe {
-            if p.is_null() {
-                return;
-            }
             #[cfg(not(rimalloc_no_bootstrap))]
             if bootstrap::any_live() {
                 return unix_free_bootstrap(p);

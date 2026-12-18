@@ -754,7 +754,10 @@ pub(crate) unsafe fn route_free(p: *mut c_void) {
 /// As for [`route_free`].
 #[inline(always)]
 pub(crate) unsafe fn route_free_inline(p: *mut c_void) {
-    if p.is_null() {
+    // The page map finds no page for null, as C's does, so null needs no test
+    // here; it reaches `route_free_validated`, which returns. A map with an
+    // address base has no location for null at all.
+    if pal::HAS_ADDRESS_BASE && p.is_null() {
         return;
     }
     // SAFETY: the caller supplies the live allocation/page/owner epoch required by the coherent

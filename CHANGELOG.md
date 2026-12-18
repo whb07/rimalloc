@@ -154,6 +154,10 @@ All notable changes to this repository should be recorded here.
   after a teardown under `destroy_on_exit` uses the destroyed heaps (freeing
   an earlier block already did on every platform). On arm64 Linux this took
   the native Rust/C geomean from +15% to about +5%.
+- `free` has no null test, as in C mimalloc: the page map finds no page for
+  null, through a static empty map before initialization and after a
+  destroying teardown. The x86-64 assembly `free` is 20 instructions (C: 19)
+  and arm64's 23 (C: 21); sh8benchN on x86-64 runs 2.8% fewer instructions.
 - Benchmark and profiling policy is documented in `docs/performance.md`.
 - Release notes must attach or link a performance summary covering geomean
   Rust/C ratios, hot-path deltas, noisy watch items, release-blocking

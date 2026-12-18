@@ -91,6 +91,10 @@ fn free_validation_covers_null_invalid_and_bad_alignment() {
             validate_pointer(ptr::null_mut(), "free-test"),
             PointerLookup::Null
         ));
+        // With no null test of its own, `free(NULL)` goes through the page
+        // lookup and the validated path, which both let it go.
+        route_free(ptr::null_mut());
+        route_free_inline(ptr::null_mut());
 
         // Addresses outside the heap are only accepted where the page
         // lookup is checked. Other release builds require an allocator

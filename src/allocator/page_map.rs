@@ -128,8 +128,8 @@ unsafe fn submap_at(idx: PageMapIndex) -> Submap {
 }
 
 /// # Safety
-/// `p` must be null (after page-map initialization is visible to this thread)
-/// or a live pointer allocated by this allocator whose page-map entries
+/// `p` must be null (the map finds no page for it, initialized or not; see
+/// [`EMPTY_TOP`]) or a live pointer allocated by this allocator whose page-map entries
 /// (`PAGE_MAP`, top-level submap slot, and submap entry) already happen-before
 /// this lookup via allocation and program hand-off.
 #[inline(always)]
@@ -239,7 +239,23 @@ impl PageMapCommitStatus {
     }
 }
 
-pub(crate) static PAGE_MAP: AtomicPtr<TopSlot> = AtomicPtr::new(ptr::null_mut());
+/// The page map before [`init`] and after [`destroy`]: one top-level entry,
+/// whose submap is empty. Every pointer that entry covers, null among them,
+/// finds no page, so `free(NULL)` needs no check of its own at any time.
+static EMPTY_SUBMAP: [SubmapSlot; PAGE_MAP_SUB_COUNT] =
+    [const { AtomicPtr::new(ptr::null_mut()) }; PAGE_MAP_SUB_COUNT];
+static EMPTY_TOP: [TopSlot; 1] = [AtomicPtr::new(
+    ptr::addr_of!(EMPTY_SUBMAP).cast::<SubmapSlot>().cast_mut(),
+)];
+
+#[inline(always)]
+fn empty_top() -> *mut TopSlot {
+    ptr::addr_of!(EMPTY_TOP).cast::<TopSlot>().cast_mut()
+}
+
+/// The top-level table: [`EMPTY_TOP`] until [`init`] maps the real one.
+pub(crate) static PAGE_MAP: AtomicPtr<TopSlot> =
+    AtomicPtr::new(ptr::addr_of!(EMPTY_TOP).cast::<TopSlot>().cast_mut());
 
 struct PageMapMeta {
     memid: MemId,
@@ -363,7 +379,7 @@ pub(crate) fn reserve_bound(len: usize) -> usize {
     // Each request is rounded as the platform layer rounds it, and may start
     // on the next page boundary.
     let request = |size: usize| align_up(os::round_up_alloc_size(size), os_page_size);
-    let top = if PAGE_MAP.load(Ordering::Acquire).is_null() {
+    let top = if PAGE_MAP.load(Ordering::Acquire) == empty_top() {
         request(top_level_size(address_bits()) + PAGE_MAP_SUB_SIZE)
     } else {
         0
@@ -507,8 +523,8 @@ pub(crate) unsafe fn ensure_range(start: *const u8, len: usize) -> bool {
 #[inline(never)]
 pub(crate) unsafe fn destroy(subproc: &Subproc) {
     let base = PAGE_MAP.load(Ordering::Acquire);
-    alloc_debug_assert!(!base.is_null());
-    if base.is_null() {
+    alloc_debug_assert!(base != empty_top());
+    if base == empty_top() {
         return;
     }
 
@@ -553,7 +569,7 @@ pub(crate) unsafe fn destroy(subproc: &Subproc) {
         }
     };
     let commit_mask = PAGE_MAP_COMMIT.swap(0, Ordering::AcqRel);
-    PAGE_MAP.store(ptr::null_mut(), Ordering::Release);
+    PAGE_MAP.store(empty_top(), Ordering::Release);
     PAGE_MAP_COUNT.store(0, Ordering::Release);
     meta.memid = MemId::none();
     drop(meta);
@@ -697,7 +713,7 @@ impl PagePtr {
         if PAGE_MAP_COMMIT.load(Ordering::Acquire) == 0 && !unsafe { init() } {
             return false;
         }
-        alloc_debug_assert!(!PAGE_MAP.load(Ordering::Acquire).is_null());
+        alloc_debug_assert!(PAGE_MAP.load(Ordering::Acquire) != empty_top());
         let Some(span) = (unsafe { slice_range(self) }) else {
             alloc_debug_assert!(false);
             return false;
@@ -716,9 +732,9 @@ impl PagePtr {
     #[inline(never)]
     pub(crate) unsafe fn unregister_from_page_map(self) {
         let base = PAGE_MAP.load(Ordering::Acquire);
-        alloc_debug_assert!(!base.is_null());
+        alloc_debug_assert!(base != empty_top());
         alloc_debug_assert!(unsafe { ptr_is_aligned(self.as_live().slice_start(), PAGE_ALIGN) });
-        if base.is_null() {
+        if base == empty_top() {
             return;
         }
         let Some(span) = (unsafe { slice_range(self) }) else {
@@ -755,6 +771,26 @@ mod tests {
     use super::*;
     use crate::allocator::scalar::PageMapIndex;
     use core::mem::size_of;
+
+    // `free(NULL)` has no null test: the map must find no page for null when it
+    // is the empty stub (before `init`, after `destroy`) and when it is real.
+    #[test]
+    fn null_finds_no_page_in_the_empty_map_or_the_real_one() {
+        if pal::HAS_ADDRESS_BASE {
+            return; // No location for null at all; `free` tests it there.
+        }
+        let location = PageMapLocation::from_ptr(ptr::null::<u8>()).expect("null has a location");
+        assert_eq!(location.index().get(), 0);
+        // SAFETY: the stub's only entry points at the static empty submap,
+        // which has an entry for every sub-index.
+        let page = unsafe {
+            let sub = (*empty_top()).load(Ordering::Relaxed);
+            (*sub.add(location.sub_index().get())).load(Ordering::Relaxed)
+        };
+        assert!(page.is_null());
+        // SAFETY: null may be looked up at any time.
+        assert!(unsafe { lookup_unchecked(ptr::null::<u8>()) }.is_none());
+    }
 
     #[test]
     fn commit_status_maps_chunk_edges_and_commit_words() {

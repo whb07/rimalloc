@@ -66,19 +66,34 @@ impl contract::Tls for Tls {
                 slot = const SLOT * 8,
                 options(nostack, preserves_flags, readonly),
             );
+            // Slot 0 (the thread heap, read by every `malloc`) needs no add:
+            // one register-offset load, as C's initial-exec access.
             #[cfg(target_arch = "aarch64")]
-            asm!(
-                "adrp {offset}, :gottprel:__rimalloc_tls_v1",
-                "ldr {offset}, [{offset}, :gottprel_lo12:__rimalloc_tls_v1]",
-                "mrs {tp}, tpidr_el0",
-                "add {tp}, {tp}, {offset}",
-                "ldr {value}, [{tp}, #{slot}]",
-                offset = out(reg) _,
-                tp = out(reg) _,
-                value = lateout(reg) value,
-                slot = const SLOT * 8,
-                options(nostack, preserves_flags, readonly),
-            );
+            if SLOT == 0 {
+                asm!(
+                    "adrp {offset}, :gottprel:__rimalloc_tls_v1",
+                    "ldr {offset}, [{offset}, :gottprel_lo12:__rimalloc_tls_v1]",
+                    "mrs {tp}, tpidr_el0",
+                    "ldr {value}, [{tp}, {offset}]",
+                    offset = out(reg) _,
+                    tp = out(reg) _,
+                    value = lateout(reg) value,
+                    options(nostack, preserves_flags, readonly),
+                );
+            } else {
+                asm!(
+                    "adrp {offset}, :gottprel:__rimalloc_tls_v1",
+                    "ldr {offset}, [{offset}, :gottprel_lo12:__rimalloc_tls_v1]",
+                    "mrs {tp}, tpidr_el0",
+                    "add {tp}, {tp}, {offset}",
+                    "ldr {value}, [{tp}, #{slot}]",
+                    offset = out(reg) _,
+                    tp = out(reg) _,
+                    value = lateout(reg) value,
+                    slot = const SLOT * 8,
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
             #[cfg(target_arch = "riscv64")]
             asm!(
                 "la.tls.ie {offset}, __rimalloc_tls_v1",

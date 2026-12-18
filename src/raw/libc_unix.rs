@@ -328,7 +328,7 @@ mod unix_alloc {
     #[cfg(not(rimalloc_c_malloc_fast))]
     #[cold]
     #[inline(never)]
-    fn bootstrap_alloc_cold(
+    pub(super) fn bootstrap_alloc_cold(
         state: crate::allocator::init::InterposedAlloc,
         alloc: impl FnOnce() -> *mut c_void,
     ) -> Option<*mut c_void> {
@@ -344,23 +344,22 @@ mod unix_alloc {
         }
     }
 
-    /// Serves an allocation from the bootstrap allocator while the main
-    /// allocator cannot be used for it, and says so by returning `Some`.
+    /// `malloc` while the main allocator cannot serve it: from the bootstrap
+    /// allocator, or from the main allocator once the bootstrap table is full.
     ///
-    /// Callers then allocate from the main allocator themselves. Keeping that
-    /// path out of a shared generic helper lets each export inline the
-    /// allocator fast path; this check must inline too, so it is `always`.
+    /// A tail call, so the export it is reached from saves no registers: a
+    /// call the export continued after would give its fast path a frame.
     #[cfg(not(rimalloc_c_malloc_fast))]
-    #[inline(always)]
-    pub(super) unsafe fn bootstrap_alloc(
-        alloc: impl FnOnce() -> *mut c_void,
-    ) -> Option<*mut c_void> {
-        use crate::allocator::init::{InterposedAlloc, interposed_alloc};
-        let state = interposed_alloc();
-        if state == InterposedAlloc::Allocator {
-            return None;
+    #[cold]
+    #[inline(never)]
+    unsafe fn unix_malloc_bootstrap(
+        state: crate::allocator::init::InterposedAlloc,
+        size: usize,
+    ) -> *mut c_void {
+        match bootstrap_alloc_cold(state, || unsafe { bootstrap::malloc(size) }) {
+            Some(p) => p,
+            None => alloc_malloc_errno(size),
         }
-        bootstrap_alloc_cold(state, alloc)
     }
 
     // `always`: each export (`malloc`, `__libc_malloc`) should carry the fast
@@ -369,8 +368,12 @@ mod unix_alloc {
     #[inline(always)]
     pub(super) unsafe fn unix_malloc(size: usize) -> *mut c_void {
         #[cfg(not(rimalloc_c_malloc_fast))]
-        if let Some(p) = unsafe { bootstrap_alloc(|| bootstrap::malloc(size)) } {
-            return p;
+        {
+            use crate::allocator::init::{InterposedAlloc, interposed_alloc};
+            let state = interposed_alloc();
+            if state != InterposedAlloc::Allocator {
+                return unsafe { unix_malloc_bootstrap(state, size) };
+            }
         }
         alloc_malloc_errno(size)
     }
@@ -408,6 +411,9 @@ mod unix_alloc {
         }
     }
 
+    // Not `always`: `free`, `cfree` and `__libc_free` share one copy. Inlined
+    // into each, the copies cost alloc-testN about 4% on aarch64 for the one
+    // branch they save.
     #[inline]
     pub(super) unsafe fn unix_free(p: *mut c_void) {
         unsafe {
@@ -415,7 +421,26 @@ mod unix_alloc {
                 return;
             }
             #[cfg(not(rimalloc_c_malloc_fast))]
-            if bootstrap::free(p) {
+            if bootstrap::any_live() {
+                return unix_free_bootstrap(p);
+            }
+            crate::allocator::free::route_free_inline(p);
+        }
+    }
+
+    /// `free` while some bootstrap block is live. A tail call, as for
+    /// [`unix_malloc_bootstrap`].
+    ///
+    /// The page map is asked first: a block it knows is the allocator's, and
+    /// bootstrap blocks are mappings of their own. A process that keeps a
+    /// bootstrap block for good then pays a page-map lookup per `free`, not a
+    /// scan of the bootstrap table.
+    #[cfg(not(rimalloc_c_malloc_fast))]
+    #[cold]
+    #[inline(never)]
+    unsafe fn unix_free_bootstrap(p: *mut c_void) {
+        unsafe {
+            if crate::allocator::page_map::lookup_registered(p).is_none() && bootstrap::free(p) {
                 return;
             }
             crate::allocator::free::free(p);
@@ -451,13 +476,30 @@ mod libc_aliases {
 
         use crate::raw::bootstrap;
 
-        use super::super::unix_alloc::{bootstrap_alloc, unix_free, unix_malloc};
+        use super::super::unix_alloc::{bootstrap_alloc_cold, unix_free, unix_malloc};
+
+        /// `calloc` while the main allocator cannot serve it; see
+        /// `unix_malloc_bootstrap`.
+        #[cold]
+        #[inline(never)]
+        unsafe fn unix_calloc_bootstrap(
+            state: crate::allocator::init::InterposedAlloc,
+            count: usize,
+            size: usize,
+        ) -> *mut c_void {
+            match bootstrap_alloc_cold(state, || unsafe { bootstrap::calloc(count, size) }) {
+                Some(p) => p,
+                None => crate::raw::errno_alloc::alloc_calloc_errno(count, size),
+            }
+        }
 
         // `always`, as for `unix_malloc`.
         #[inline(always)]
         pub(super) unsafe fn unix_calloc(count: usize, size: usize) -> *mut c_void {
-            if let Some(p) = unsafe { bootstrap_alloc(|| bootstrap::calloc(count, size)) } {
-                return p;
+            use crate::allocator::init::{InterposedAlloc, interposed_alloc};
+            let state = interposed_alloc();
+            if state != InterposedAlloc::Allocator {
+                return unsafe { unix_calloc_bootstrap(state, count, size) };
             }
             crate::raw::errno_alloc::alloc_calloc_errno(count, size)
         }

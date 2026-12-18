@@ -26,8 +26,9 @@ use crate::pal;
 
 /// # Safety
 ///
-/// `p` may be null or arbitrary. The page map must be initialized and not
-/// concurrently destroyed while this lookup runs.
+/// `p` may be null or arbitrary. The page map must not be concurrently
+/// destroyed while this lookup runs. It need not be initialized yet: until
+/// then no chunk is committed and the lookup finds nothing.
 #[inline(always)]
 pub(crate) unsafe fn lookup_registered<T>(p: *const T) -> Option<PagePtr> {
     if p.is_null() {

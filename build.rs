@@ -408,9 +408,15 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(rimalloc_sanitizer_runtime)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno_get)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_atomic_calls)");
 
     if target_os == "none" && !hooks_backend {
         println!("cargo:rustc-cfg=rimalloc_pal=\"hooks\"");
+    }
+    // `rimalloc_atomic_calls`: an atomic read-modify-write is a call to a
+    // helper, not an instruction (aarch64 below v8.1, without LSE).
+    if target_arch == "aarch64" && !target_features.split(',').any(|feature| feature == "lse") {
+        println!("cargo:rustc-cfg=rimalloc_atomic_calls");
     }
     // `rimalloc_os_process`: the allocator runs in an ordinary OS process, so it has
     // process teardown, exit statistics and process information, and tests may

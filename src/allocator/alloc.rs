@@ -16,6 +16,7 @@ use crate::allocator::layout::{LayoutRequest, Zeroed};
 use crate::allocator::options::error_message;
 #[cfg(debug_assertions)]
 use crate::allocator::page::DEFAULT_OS_PAGE_SIZE;
+use crate::allocator::page::bins::{direct_bin_from_padded, direct_bin_from_size};
 use crate::allocator::page::model::SharedPage;
 use crate::allocator::page::{AvailablePage, malloc_generic};
 use crate::allocator::page::{bin_from_usable, resolve_theap_or_default};
@@ -458,9 +459,17 @@ impl ThreadHeapProbe<'_> {
         // SAFETY: `size <= SMALL_SIZE_MAX` and `size > 0`, so `size + PADDING_SIZE`
         // is strictly positive and cannot overflow.
         let padded = unsafe { RequestedSize::new(size).padded_unchecked() };
+        // Without padding or guard pages, a request for 0 bytes looks up direct-cache
+        // slot 0, which the cache keeps on the 8-byte page, as C does: the size is
+        // rounded up only where it is used, not on the way to the page.
+        let bin = if PADDING_ENABLED || GUARDED_MODE {
+            direct_bin_from_padded(padded)
+        } else {
+            direct_bin_from_size(requested_size)
+        };
         // SAFETY: the caller keeps the live current-thread heap's initialized direct
-        // cache locally owned; `padded` derives from the bounded normalized request.
-        let available = unsafe { self.available_small_page(padded) };
+        // cache locally owned; `bin` is the slot for the bounded request.
+        let available = unsafe { self.direct_available_page(bin) };
         let block = if let Some((local, available)) = available {
             // SAFETY: `available` came from this heap's direct cache for `padded`;
             // its page/free-list metadata remains valid through this terminal fast allocation.

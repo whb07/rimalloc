@@ -290,7 +290,11 @@ impl ForeignPage {
     /// nothing else frees or reallocates, and the calling thread must not be
     /// inside another allocator operation: a claimed page may be reclaimed into
     /// its heap.
-    #[inline]
+    // Where an atomic read-modify-write is a call (`rimalloc_atomic_calls`), the
+    // push's compare-and-swap is one. Inlined, that call would make `route_free`
+    // save registers on every free, the local ones too.
+    #[cfg_attr(not(rimalloc_atomic_calls), inline)]
+    #[cfg_attr(rimalloc_atomic_calls, inline(never))]
     pub(crate) unsafe fn free_block(self, block_wrapper: BlockForFree) {
         let page_ptr = self.page_ref();
         let bp = block_wrapper.block();
@@ -739,6 +743,17 @@ unsafe fn free_fast_page(p: *mut c_void, page_ptr: PagePtr) {
 /// may occur only through allocator atomics. Registered callbacks and opaque arguments must be
 /// synchronously valid, exclude incompatible reentry, and must not unwind.
 pub(crate) unsafe fn route_free(p: *mut c_void) {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { route_free_inline(p) }
+}
+
+/// [`route_free`]'s body, for an export that is the whole of `free`: inlined,
+/// the export needs no jump and checks for null once.
+///
+/// # Safety
+/// As for [`route_free`].
+#[inline(always)]
+pub(crate) unsafe fn route_free_inline(p: *mut c_void) {
     if p.is_null() {
         return;
     }

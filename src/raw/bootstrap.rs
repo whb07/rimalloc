@@ -47,6 +47,18 @@ fn register(p: *mut c_void) -> bool {
     false
 }
 
+/// Whether any bootstrap block may be live, for `free` to check inline.
+///
+/// `Relaxed` suffices: a block's registration happens before the `malloc`
+/// that returns it, and a program frees a block only after that `malloc`
+/// (on another thread, after synchronizing with it), so this load sees the
+/// registration or a later count. Each live block holds the count above 0
+/// until its own `unregister`.
+#[inline(always)]
+pub(super) fn any_live() -> bool {
+    BOOTSTRAP_COUNT.load(Ordering::Relaxed) != 0
+}
+
 pub(super) fn contains(p: *const c_void) -> bool {
     if p.is_null() || BOOTSTRAP_COUNT.load(Ordering::Acquire) == 0 {
         return false;

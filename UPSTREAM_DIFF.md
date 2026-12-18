@@ -45,7 +45,11 @@ nothing), and moves the rest to the full queue, which abandons them once other
 threads exist. Rust moves such a page to the end of its queue instead, keeping
 at most `page_full_retain` full pages waiting there; past that, the one that
 filled first is abandoned (the one least likely to get blocks back from its
-owner soon), and the walk stops at the first page it moved. X16's 0 avoided
+owner soon), and the walk stops at the first page it moved. A waiting page
+stays where it is, and a search that already has a candidate stops at one that
+no other thread has freed into instead of collecting it again (a page's free
+list is extended a few blocks at a time, so searches come every few
+allocations). X16's 0 avoided
 C's repeated walks but abandoned every full page at once: on `rptestN` pages
 were abandoned and reclaimed 4.4 times as often as in C (uprobe counts:
 645,294 against 134,212 for the same work).

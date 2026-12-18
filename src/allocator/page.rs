@@ -636,6 +636,26 @@ impl HeapToken<'_> {
             candidate_limit = candidate_limit.saturating_sub(1);
 
             let mut immediate_available = current.held().has_immediate_free();
+            // With a candidate in hand the walk stops at a waiting page that no
+            // other thread has freed into, rather than collect it again: a
+            // page's free list is extended a few blocks at a time, so a search
+            // comes every few allocations. One with remote frees is collected,
+            // so freed memory is reused; with no candidate, all are looked at
+            // before a fresh page is taken.
+            if !immediate_available && page_candidate.is_some() && !current.held().is_expandable() {
+                // SAFETY: the capability is used here, under the token's borrow.
+                let (_, _, waiting) =
+                    unsafe { local_queue.waiting_full_pages::<'h>(retain, current.page()) };
+                // SAFETY: a page linked in this heap's queue.
+                if waiting
+                    && unsafe { current.page().thread_free_cell() }
+                        .load_relaxed()
+                        .head_raw()
+                        .is_null()
+                {
+                    break;
+                }
+            }
             if !immediate_available {
                 current.collect_free_lists(false);
                 immediate_available = current.held().has_immediate_free();
@@ -644,8 +664,13 @@ impl HeapToken<'_> {
             if !immediate_available && !current.held().is_expandable() {
                 let here = current.page();
                 // SAFETY: the capability is used here, under the token's borrow.
-                let (waiting, first_filled) =
+                let (waiting, first_filled, already_waiting) =
                     unsafe { local_queue.waiting_full_pages::<'h>(retain, here) };
+                // A page already waiting stays put: moving it again on every
+                // search cost a fill-and-drain loop half its instructions.
+                if already_waiting {
+                    continue;
+                }
                 // The walk has already read the page after this one, so that
                 // page stays where it is.
                 // SAFETY: a page linked in this heap's queue.

@@ -180,7 +180,9 @@ All notable changes to this repository should be recorded here.
   1,135 -> 51.
 - A page-queue search moves a full small-block page to the end of its queue,
   keeping at most `page_full_retain` (now 2, C's default; it was 0) waiting
-  there and abandoning the one that filled first beyond that, instead of
+  there (left in place; a search that already has a candidate stops at
+  one no other thread freed into) and abandoning the one that filled first
+  beyond that, instead of
   abandoning every full page at once: `rptestN` abandoned and reclaimed pages
   4.4 times as often as C. Upstream mimalloc-bench geomean -1.6% to -2.3% on
   arm64, AMD and Intel; `larsonN` -8% to -18%; peak RSS unchanged within a

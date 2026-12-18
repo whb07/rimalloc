@@ -297,9 +297,10 @@ impl<'t> LocalNormalQueue<'t> {
     }
 
     /// The full pages waiting at the end of this queue, looking at no more than
-    /// the last `cap` pages and skipping `except`: how many there are, and the
-    /// one furthest from the end, the first of them to have filled (pages wait
-    /// in the order they filled, newest last).
+    /// the last `cap` pages and skipping `except`: how many there are, the one
+    /// furthest from the end, the first of them to have filled (pages wait in
+    /// the order they filled, newest last), and whether `except` is itself
+    /// among them.
     ///
     /// # Safety
     /// As for [`Self::pages`]: the returned capability must not be used past the
@@ -310,10 +311,11 @@ impl<'t> LocalNormalQueue<'t> {
         self,
         cap: usize,
         except: PagePtr,
-    ) -> (usize, Option<QueuedPage<'h, NormalQueue>>) {
+    ) -> (usize, Option<QueuedPage<'h, NormalQueue>>, bool) {
         let mut waiting = 0;
         let mut first_filled = None;
         let mut seen = 0;
+        let mut holds_except = false;
         // SAFETY: one of the current heap's queues; its links and its pages'
         // free lists are this thread's to read.
         unsafe {
@@ -322,6 +324,7 @@ impl<'t> LocalNormalQueue<'t> {
                 let Some(current) = page else { break };
                 page = current.queue_prev();
                 if current == except {
+                    holds_except = true;
                     continue;
                 }
                 seen += 1;
@@ -338,7 +341,7 @@ impl<'t> LocalNormalQueue<'t> {
                     self.queue,
                 )
             });
-            (waiting, first_filled)
+            (waiting, first_filled, holds_except)
         }
     }
 

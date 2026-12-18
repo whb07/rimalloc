@@ -268,7 +268,8 @@ fn free_routes_flagged_pages_through_generic_free() {
             free(p);
         }
 
-        // A filled page goes to the full queue, or is abandoned once other threads exist.
+        // A filled page goes to the full queue, waits at the end of its own
+        // queue (`page_full_retain`), or is abandoned once other threads exist.
         let blocks: std::vec::Vec<_> = (0..512).map(|_| malloc(1024)).collect();
         let page_ptr = page_map::lookup(blocks[0]).expect("allocated page");
         if page_ptr.as_live().is_in_full() {
@@ -276,9 +277,13 @@ fn free_routes_flagged_pages_through_generic_free() {
             free(blocks[0]);
             assert_eq!(page_ptr.as_held().used().get(), used - 1);
             assert!(!page_ptr.as_live().is_in_full());
-        } else {
-            assert!(page_ptr.as_live().is_abandoned());
+        } else if page_ptr.as_live().is_abandoned() {
             free(blocks[0]);
+        } else {
+            // Waiting: still this thread's, so the free is a local one.
+            let used = page_ptr.as_held().used().get();
+            free(blocks[0]);
+            assert_eq!(page_ptr.as_held().used().get(), used - 1);
         }
         for p in blocks.into_iter().skip(1) {
             free(p);

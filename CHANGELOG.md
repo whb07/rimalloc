@@ -178,6 +178,13 @@ All notable changes to this repository should be recorded here.
   the fork gate and the lock, and `AtomicTryLock::try_lock` tests before its
   compare-and-swap. Google Axion `rptestN`: -4.8%; `collect_arenas` samples
   1,135 -> 51.
+- A page-queue search moves a full small-block page to the end of its queue,
+  keeping at most `page_full_retain` (now 2, C's default; it was 0) waiting
+  there and abandoning the one that filled first beyond that, instead of
+  abandoning every full page at once: `rptestN` abandoned and reclaimed pages
+  4.4 times as often as C. Upstream mimalloc-bench geomean -1.6% to -2.3% on
+  arm64, AMD and Intel; `larsonN` -8% to -18%; peak RSS unchanged within a
+  point. See `UPSTREAM_DIFF.md`.
 - Aligned allocation that over-allocates takes `alloc_fast`, malloc's inline
   route (direct pages, else the generic path), instead of `theap_alloc`'s two
   framed calls: `alloc_request` and `theap_alloc` drop out of the `rptestN`

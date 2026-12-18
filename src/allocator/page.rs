@@ -615,8 +615,11 @@ impl HeapToken<'_> {
         let block_size = local_queue.block_size();
         let mut count = 0usize;
         let mut candidate_limit = 0usize;
-        let mut page_full_retain =
-            CompatPolicy::initial_full_retain(block_size, self.page_full_retain());
+        // Full pages the search meets wait at the end of the queue, at most
+        // `retain` of them (`UPSTREAM_DIFF.md`); the walk stops when it reaches
+        // the first one it moved there.
+        let retain = CompatPolicy::initial_full_retain(block_size, self.page_full_retain());
+        let mut first_moved: Option<PagePtr> = None;
         let mut page_candidate: Option<QueuedPage<'h, NormalQueue>> = None;
         #[cfg(feature = "bench-diagnostics")]
         let mut failed_extend = false;
@@ -626,6 +629,9 @@ impl HeapToken<'_> {
         // SAFETY: the capabilities stay within this call, under the caller's
         // borrow of the token; the loop changes only the pages it holds.
         for current in unsafe { local_queue.pages::<'h>() } {
+            if first_moved == Some(current.page()) {
+                break;
+            }
             count += 1;
             candidate_limit = candidate_limit.saturating_sub(1);
 
@@ -636,8 +642,23 @@ impl HeapToken<'_> {
             }
 
             if !immediate_available && !current.held().is_expandable() {
-                if let Some(remaining) = page_full_retain.checked_sub(1) {
-                    page_full_retain = remaining;
+                let here = current.page();
+                // SAFETY: the capability is used here, under the token's borrow.
+                let (waiting, first_filled) =
+                    unsafe { local_queue.waiting_full_pages::<'h>(retain, here) };
+                // The walk has already read the page after this one, so that
+                // page stays where it is.
+                // SAFETY: a page linked in this heap's queue.
+                let ahead = unsafe { here.queue_next() };
+                let evict = first_filled.filter(|page| Some(page.page()) != ahead);
+                if waiting < retain || evict.is_some() {
+                    // At the cap, the page that filled first gives way: it is
+                    // the least likely to get blocks back from its owner soon.
+                    if let Some(evict) = evict.filter(|_| waiting >= retain) {
+                        evict.move_to_full_queue();
+                    }
+                    first_moved.get_or_insert(here);
+                    let _ = current.move_to_back();
                 } else {
                     alloc_debug_assert!(
                         !current.held().is_in_full() && !current.held().has_immediate_free()

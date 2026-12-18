@@ -296,6 +296,52 @@ impl<'t> LocalNormalQueue<'t> {
         }
     }
 
+    /// The full pages waiting at the end of this queue, looking at no more than
+    /// the last `cap` pages and skipping `except`: how many there are, and the
+    /// one furthest from the end, the first of them to have filled (pages wait
+    /// in the order they filled, newest last).
+    ///
+    /// # Safety
+    /// As for [`Self::pages`]: the returned capability must not be used past the
+    /// caller's borrow of its heap token, and the loop may change no page but
+    /// those already yielded or the one returned.
+    #[inline]
+    pub(crate) unsafe fn waiting_full_pages<'h>(
+        self,
+        cap: usize,
+        except: PagePtr,
+    ) -> (usize, Option<QueuedPage<'h, NormalQueue>>) {
+        let mut waiting = 0;
+        let mut first_filled = None;
+        let mut seen = 0;
+        // SAFETY: one of the current heap's queues; its links and its pages'
+        // free lists are this thread's to read.
+        unsafe {
+            let mut page = self.queue.ptr().as_ref().last();
+            while seen < cap {
+                let Some(current) = page else { break };
+                page = current.queue_prev();
+                if current == except {
+                    continue;
+                }
+                seen += 1;
+                let held = current.as_held();
+                if held.has_immediate_free() || held.is_expandable() {
+                    break;
+                }
+                waiting += 1;
+                first_filled = Some(current);
+            }
+            let first_filled = first_filled.map(|page| {
+                QueuedPage::<NormalQueue>::new_unchecked(
+                    ActivePage::new_unchecked(page),
+                    self.queue,
+                )
+            });
+            (waiting, first_filled)
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn queue(self) -> NormalPageQueue {
         self.queue
@@ -1021,6 +1067,16 @@ impl ThreadHeapPtr {
 }
 
 impl<'h> QueuedPage<'h, NormalQueue> {
+    /// Move the page to the back of its queue, where a search reaches it last.
+    #[inline]
+    pub(crate) fn move_to_back(self) -> Self {
+        // SAFETY: the capability says the page is linked in its heap's queue.
+        if unsafe { self.normal_queue().ptr().as_ref().last() } == Some(self.page) {
+            return self;
+        }
+        self.unlink().push_back()
+    }
+
     /// Move the page to the front of its queue and publish it to the direct
     /// cache. Counts and the in-full flag do not change.
     #[inline]

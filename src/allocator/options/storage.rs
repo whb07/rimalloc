@@ -155,7 +155,7 @@ const OPTION_SPECS: [OptionSpec; OptionId::COUNT] = [
         "page_reclaim_on_free",
         "abandoned_reclaim_on_free",
     ),
-    OptionSpec::raw(OptionId::PageFullRetain, 0, "page_full_retain"),
+    OptionSpec::raw(OptionId::PageFullRetain, 2, "page_full_retain"),
     OptionSpec::raw(OptionId::PageMaxCandidates, 4, "page_max_candidates"),
     OptionSpec::raw(OptionId::MaxVaBits, 0, "max_vabits"),
     OptionSpec::raw(

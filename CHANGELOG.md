@@ -163,6 +163,13 @@ All notable changes to this repository should be recorded here.
   the allocator's own code (profiled). On an ARMv8.0 CPU the library stops at
   initialization with a message; `RUSTFLAGS="-C target-feature=-lse"` builds
   for it. See `docs/platforms.md`.
+- Zero fills of 256 bytes or more on hosted arm64 (`calloc`, zeroed
+  reallocation, metadata) use `DC ZVA`, which zeroes a cache line without
+  reading it, laid out as glibc's `__memset_zva64`; `faststrings`' memset
+  stored every byte. Google Axion: zeroed allocation of 256 B - 1 KiB -26%,
+  2-5.6 KiB -25% (level with glibc's memset), `rptestN` -6.0%. Only where
+  `DCZID_EL0` allows it with 64-byte blocks; not on bare metal, where memory
+  may be device memory.
 - `free` has no null test, as in C mimalloc: the page map finds no page for
   null, through a static empty map before initialization and after a
   destroying teardown. The x86-64 assembly `free` is 20 instructions (C: 19)

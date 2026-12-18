@@ -203,6 +203,39 @@ fn memcpy_and_memset_accept_null_and_dangling_for_zero_length() {
 }
 
 #[test]
+fn memset_fast_zero_fills_large_ranges_at_every_alignment() {
+    #[repr(C, align(64))]
+    struct Buf([u8; 4096 + 192]);
+    let mut buf = Buf([0; 4096 + 192]);
+    // Around every length the `DC ZVA` path treats differently: its threshold,
+    // one, two and three blocks, and lengths that end just before or after a
+    // block boundary.
+    let lens = [
+        0, 64, 128, 255, 256, 257, 300, 319, 320, 321, 383, 384, 385, 447, 448, 511, 512, 513,
+        1000, 1023, 1024, 1025, 2047, 4033, 4095, 4096,
+    ];
+    for len in lens {
+        for off in 0..64 {
+            buf.0.fill(0xa5);
+            // SAFETY: `off + len <= 63 + 4096 < buf.0.len()`.
+            unsafe { super::memset_fast(buf.0.as_mut_ptr().add(off), 0, len) };
+            assert!(
+                buf.0[..off].iter().all(|&b| b == 0xa5),
+                "before: len {len} off {off}"
+            );
+            assert!(
+                buf.0[off..off + len].iter().all(|&b| b == 0),
+                "inside: len {len} off {off}"
+            );
+            assert!(
+                buf.0[off + len..].iter().all(|&b| b == 0xa5),
+                "after: len {len} off {off}"
+            );
+        }
+    }
+}
+
+#[test]
 fn prop_memcpy_and_memset_preserve_neighbors_across_sizes_and_alignments() {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};

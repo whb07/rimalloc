@@ -55,6 +55,12 @@ All notable changes to this repository should be recorded here.
 
 ### Fixed
 
+- A free from another thread no longer adopts an abandoned page into a queue
+  of its size that holds no pages, which C 3.3.2 does under every
+  `page_reclaim_on_free` mode that reclaims at all, past the cross-thread
+  checks (mostly used, threadpool, arena). Under the default mode only the
+  page's own thread reclaims it on free, as documented. See `UPSTREAM_DIFF.md`.
+
 - The main thread can call `mi_thread_done` and allocate again. Before, as in
   C mimalloc 3.3.2, that dereferenced null, and so did a thread reusing the
   main thread's id. Calling `mi_thread_done` twice no longer fails a debug

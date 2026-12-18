@@ -126,6 +126,27 @@ full 5000 times) 11 to 13% in short runs while its steady state is unchanged.
 Compatibility: an arena reserved by another thread at the moment the request is
 armed may miss it and run without huge pages.
 
+### A free from another thread adopts an abandoned page only when the mode allows it (C 3.3.2: also into an empty queue)
+
+Fixed 2026-12-18. When a thread frees a block into an abandoned page, C's
+`mi_abandoned_page_try_reclaim` starts from `long max_reclaim = 0` and keeps
+that value whenever the page came from another thread and cross-thread reclaim
+is not allowed, or the page fails its checks (mostly used, threadpool, arena).
+The test that follows, `count <= max_reclaim`, then passes whenever the freeing
+thread holds no page of that size, so the page is adopted anyway: under the
+default `page_reclaim_on_free` 0, documented as "only reclaim into the
+originating theap", and past every check that the cross-thread branch applies.
+Rust refuses there instead; the page stays abandoned until a thread that
+allocates its size takes it (`try_find_abandoned_page`). The originating
+thread's reclaim and the cross-thread branch are unchanged.
+
+Evidence: a thread with no page of a size used to adopt another thread's
+abandoned page on free, with mode 0 and with mode 1 for a mostly used page
+(`cross_thread_free_does_not_adopt_an_abandoned_page_into_an_empty_queue`).
+Upstream mimalloc-bench on Google Axion, 15 processes each, geomean -0.64%
+[-1.10, +0.27] over 8 tests, `xmalloc-testN` -2.1%; within noise on two Intel
+Xeon VMs.
+
 ### The main thread's heap is initialized (C 3.3.2: never)
 
 Fixed 2026-10-15 by owner decision (experiment X30). C declares

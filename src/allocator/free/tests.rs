@@ -381,3 +381,74 @@ fn validate_pointer_accepts_odd_offset_aligned_allocation() {
         free(p);
     }
 }
+
+/// Under the default reclaim-on-free mode, a free from another thread leaves an
+/// abandoned page abandoned even when that thread holds no page of its size;
+/// the page's own thread still reclaims it. C 3.3.2 adopts it into the empty
+/// queue there (`UPSTREAM_DIFF.md`).
+#[test]
+fn cross_thread_free_does_not_adopt_an_abandoned_page_into_an_empty_queue() {
+    use crate::allocator::alloc::malloc;
+    use crate::allocator::options::reclaim_on_free_mode;
+    use crate::allocator::scalar::PageReclaimOnFree;
+    use std::sync::mpsc;
+    if reclaim_on_free_mode() != PageReclaimOnFree::SameThreadOnly {
+        return;
+    }
+    let (page_tx, page_rx) = mpsc::channel::<Option<(usize, usize)>>();
+    let (freed_tx, freed_rx) = mpsc::channel::<()>();
+    let owner = std::thread::spawn(move || unsafe {
+        // Fill pages of one size until one is abandoned (none is under a
+        // configuration that never abandons: then there is nothing to test).
+        let blocks: std::vec::Vec<usize> = (0..64 * 16).map(|_| malloc(1000) as usize).collect();
+        let on_abandoned: std::vec::Vec<usize> = blocks
+            .iter()
+            .copied()
+            .filter(|&b| {
+                page_map::lookup(b as *mut c_void)
+                    .unwrap()
+                    .as_live()
+                    .is_abandoned()
+            })
+            .take(2)
+            .collect();
+        page_tx
+            .send((on_abandoned.len() == 2).then(|| (on_abandoned[0], on_abandoned[1])))
+            .unwrap();
+        freed_rx.recv().unwrap();
+        // The page's own thread frees into it: that reclaims it.
+        if let [_, second] = on_abandoned[..] {
+            let page = page_map::lookup(second as *mut c_void).unwrap();
+            free(second as *mut c_void);
+            assert!(!page.as_live().is_abandoned());
+            assert_eq!(
+                page.as_held().theap(),
+                crate::allocator::init::default_theap()
+            );
+        }
+    });
+    let Some((first, _)) = page_rx.recv().unwrap() else {
+        freed_tx.send(()).unwrap();
+        owner.join().unwrap();
+        return;
+    };
+    std::thread::spawn(move || unsafe {
+        // An initialized thread that holds no page of that size.
+        let other = malloc(64);
+        let p = first as *mut c_void;
+        let page = page_map::lookup(p).unwrap();
+        let me = crate::allocator::init::default_theap();
+        let bin = crate::allocator::page::bin_from_block_size(page.as_live().block_size());
+        assert_eq!(me.as_ref().page_queue(bin).as_ref().count(), 0);
+        free(p);
+        assert!(
+            page.as_live().is_abandoned(),
+            "another thread's free adopted the page"
+        );
+        free(other);
+    })
+    .join()
+    .unwrap();
+    freed_tx.send(()).unwrap();
+    owner.join().unwrap();
+}

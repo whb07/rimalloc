@@ -196,12 +196,37 @@ impl PublishedSubmap {
         unsafe { NonNull::new_unchecked(self.0.as_ptr().add(index.get())) }
     }
 
+    /// Points the entries `slots` at `page`, with release ordering: a reader
+    /// that loads one of them with `Acquire` sees what was written before.
+    ///
+    /// Where release stores cost more than plain ones (aarch64's `stlr`), one
+    /// release fence covers a run of relaxed stores, so a large page's run of
+    /// up to hundreds of entries pays one barrier; a single entry keeps its
+    /// release store, which costs less than a fence. Under total store order
+    /// (`rimalloc_tso`) every store is a release store already.
+    ///
+    /// # Safety
+    /// `slots` must lie below `PAGE_MAP_SUB_COUNT`.
     #[inline(always)]
-    unsafe fn store_release(&self, index: PageMapSubIndex, page: Option<PagePtr>) {
+    unsafe fn store_range_release(&self, slots: core::ops::Range<usize>, page: Option<PagePtr>) {
         let raw = page.map_or(ptr::null_mut(), PagePtr::as_ptr);
-        // SAFETY: submap slots are read concurrently without a lock by
-        // `lookup_registered`.
-        unsafe { (*self.slot_ptr(index).as_ptr()).store(raw, Ordering::Release) };
+        // SAFETY (both loops): the caller keeps every slot below
+        // `PAGE_MAP_SUB_COUNT`; submap slots are read concurrently without a
+        // lock by `lookup_registered`.
+        let slot =
+            |s: usize| unsafe { &*self.slot_ptr(PageMapSubIndex::new_unchecked(s)).as_ptr() };
+        if cfg!(rimalloc_tso) {
+            for s in slots {
+                slot(s).store(raw, Ordering::Release);
+            }
+        } else if slots.len() == 1 {
+            slot(slots.start).store(raw, Ordering::Release);
+        } else {
+            core::sync::atomic::fence(Ordering::Release);
+            for s in slots {
+                slot(s).store(raw, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -670,11 +695,8 @@ unsafe fn publish_range(page: PagePtr, span: PageMapSliceSpan) -> bool {
         let Some(sub) = (unsafe { ensure_submap_at(idx) }) else {
             return ControlFlow::Break(());
         };
-        for s in slots {
-            // SAFETY: a segment never extends past `PAGE_MAP_SUB_COUNT`.
-            let slot = unsafe { PageMapSubIndex::new_unchecked(s) };
-            unsafe { sub.store_release(slot, Some(page)) };
-        }
+        // SAFETY: a segment never extends past `PAGE_MAP_SUB_COUNT`.
+        unsafe { sub.store_range_release(slots, Some(page)) };
         ControlFlow::Continue(())
     })
     .is_continue()
@@ -692,11 +714,8 @@ unsafe fn clear_range(span: PageMapSliceSpan) {
             // SAFETY: the committed top-level slot holds null or a live submap.
             && let Some(sub) = unsafe { PublishedSubmap::from_raw(submap_at(idx)) }
         {
-            for s in slots {
-                // SAFETY: a segment never extends past `PAGE_MAP_SUB_COUNT`.
-                let slot = unsafe { PageMapSubIndex::new_unchecked(s) };
-                unsafe { sub.store_release(slot, None) };
-            }
+            // SAFETY: a segment never extends past `PAGE_MAP_SUB_COUNT`.
+            unsafe { sub.store_range_release(slots, None) };
         }
         ControlFlow::Continue(())
     });

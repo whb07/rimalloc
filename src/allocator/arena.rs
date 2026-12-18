@@ -1147,7 +1147,7 @@ impl HeapToken<'_> {
                 slice_start.add(block_start),
                 block_size_raw,
                 NonZeroUsize::new(commit_size.get()),
-                memid,
+                &memid,
             );
         };
         // SAFETY: the page's geometry is set up above, and this transaction

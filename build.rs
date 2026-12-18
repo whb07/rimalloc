@@ -410,9 +410,15 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno_get)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_atomic_calls)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_no_bootstrap)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_tso)");
 
     if target_os == "none" && !hooks_backend {
         println!("cargo:rustc-cfg=rimalloc_pal=\"hooks\"");
+    }
+    // `rimalloc_tso`: every store has release ordering (x86's total store
+    // order), so a release store costs nothing over a plain one.
+    if matches!(target_arch.as_str(), "x86_64" | "x86") {
+        println!("cargo:rustc-cfg=rimalloc_tso");
     }
     // `rimalloc_atomic_calls`: an atomic read-modify-write is a call to a
     // helper, not an instruction (aarch64 below v8.1, without LSE).

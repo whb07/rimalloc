@@ -983,7 +983,7 @@ impl PagePtr {
         start: *mut u8,
         block_size: usize,
         slice_committed: Option<NonZeroUsize>,
-        memid: MemId,
+        memid: &MemId,
     ) {
         let raw = self.as_ptr();
         // SAFETY: the caller's exclusive, unpublished page and described backing.
@@ -992,7 +992,11 @@ impl PagePtr {
             write_raw(ptr::addr_of_mut!((*raw).start), start);
             self.set_block_size_raw(block_size);
             cell!(self, slice_committed).set(slice_committed.map_or(0, NonZeroUsize::get));
-            ptr::write(ptr::addr_of_mut!((*raw).memid), memid);
+            // A byte copy of the whole value. Written as `ptr::write(.., *memid)`,
+            // the enum was split into tag, flags and a 22-byte rest staged in a
+            // second stack temporary, whose overlapping, misaligned reload missed
+            // store-to-load forwarding on every fresh page.
+            ptr::copy_nonoverlapping(memid, ptr::addr_of_mut!((*raw).memid), 1);
             cell!(self, free_is_zero).set(memid.initially_zero());
         }
     }

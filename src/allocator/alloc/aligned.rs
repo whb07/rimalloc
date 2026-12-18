@@ -88,6 +88,30 @@ fn malloc_is_naturally_aligned(requested: RequestedSize, alignment: Alignment) -
     ok
 }
 
+// The two reports are out of line: formatted inline, their arguments gave
+// every aligned allocation a stack frame, the hits too.
+#[cold]
+#[inline(never)]
+fn report_alignment_not_power_of_two(size: usize, alignment: usize) {
+    error_message(
+        DiagnosticError::Overflow,
+        format_args!(
+            "aligned allocation requires the alignment to be a power-of-two (size {size}, alignment {alignment})\n"
+        ),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn report_aligned_too_large(size: usize, alignment: usize) {
+    error_message(
+        DiagnosticError::Overflow,
+        format_args!(
+            "aligned allocation request is too large (size {size}, alignment {alignment})\n"
+        ),
+    );
+}
+
 fn aligned_layout_or_report(
     size: usize,
     alignment: usize,
@@ -96,25 +120,14 @@ fn aligned_layout_or_report(
 ) -> Option<(LayoutRequest, Alignment)> {
     let Some(alignment) = Alignment::new(alignment) else {
         if DEBUG_MODE {
-            error_message(
-                DiagnosticError::Overflow,
-                format_args!(
-                    "aligned allocation requires the alignment to be a power-of-two (size {size}, alignment {alignment})\n"
-                ),
-            );
+            report_alignment_not_power_of_two(size, alignment);
         }
         return None;
     };
     match LayoutRequest::aligned_at(size, alignment.get(), offset, zeroed) {
         Ok(layout) => Some((layout, alignment)),
         Err(_) => {
-            error_message(
-                DiagnosticError::Overflow,
-                format_args!(
-                    "aligned allocation request is too large (size {size}, alignment {})\n",
-                    alignment.get()
-                ),
-            );
+            report_aligned_too_large(size, alignment.get());
             None
         }
     }

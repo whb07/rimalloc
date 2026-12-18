@@ -517,6 +517,15 @@ impl ThreadHeapPtr {
                     .alloc_small(RequestedSize::new(size), Zeroed::from_bool(zero))
             };
         }
+        // Above the small sizes, go straight to the generic path, as C's `mi_malloc`
+        // and the x86-64 assembly `malloc` do: it initializes the thread if needed
+        // and takes any size. Its size is padded, so only without padding; guarded
+        // sampling and tracking are on `theap_alloc`'s path.
+        if !PADDING_ENABLED && !GUARDED_MODE && !TRACK_ENABLED {
+            // SAFETY: forwarded from this function's contract; with no padding the
+            // padded size is the requested one.
+            return unsafe { R::malloc_generic(self, size, zero) };
+        }
         // SAFETY: forwarded from this function's contract.
         unsafe { R::theap_alloc(self, size, zero) }
     }

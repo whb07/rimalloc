@@ -202,7 +202,10 @@ fn memcpy_and_memset_accept_null_and_dangling_for_zero_length() {
     assert_eq!(byte, 0x5a);
 }
 
+// Not under Miri, which has no `DC ZVA` path and spent ten minutes interpreting
+// these fills.
 #[test]
+#[cfg(not(miri))]
 fn memset_fast_zero_fills_large_ranges_at_every_alignment() {
     #[repr(C, align(64))]
     struct Buf([u8; 4096 + 192]);

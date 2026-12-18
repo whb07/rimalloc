@@ -52,13 +52,21 @@ impl BitmapRef<'_> {
         self.chunkmap.set_bit(chunk_idx);
     }
 
-    #[inline(never)]
+    /// Clear the chunk's summary bit if the chunk is empty. Most chunks a claim
+    /// or clear touches are not, so that test is inline at the caller, as in C,
+    /// and only an empty chunk calls out.
+    #[inline]
     pub(super) fn try_mark_chunk_empty(&self, chunk_idx: usize) -> bool {
         alloc_debug_assert!(chunk_idx < self.chunks.len());
-        let chunk = &self.chunks[chunk_idx];
-        if !chunk.all_clear_relaxed() {
+        if !self.chunks[chunk_idx].all_clear_relaxed() {
             return false;
         }
+        self.mark_chunk_empty(chunk_idx)
+    }
+
+    #[inline(never)]
+    fn mark_chunk_empty(&self, chunk_idx: usize) -> bool {
+        let chunk = &self.chunks[chunk_idx];
         self.chunkmap.clear_bit(chunk_idx);
         if !chunk.all_clear_relaxed() {
             self.chunkmap.set_bit(chunk_idx);
@@ -100,7 +108,7 @@ impl BinnedBitmapRef<'_> {
         self.record_max_accessed(chunk_idx);
     }
 
-    #[inline(never)]
+    #[inline]
     pub(super) fn try_mark_chunk_empty(&self, chunk_idx: usize) -> bool {
         if self.base.try_mark_chunk_empty(chunk_idx) {
             self.record_max_accessed(chunk_idx);

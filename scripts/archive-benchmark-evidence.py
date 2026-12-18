@@ -43,7 +43,7 @@ ASSEMBLY_SYMBOLS = {
     "rimalloc_free.asm",
     "route_free.asm",
     "free_block_local.asm",
-    "theap_alloc.asm",
+    "malloc_generic.asm",
 }
 
 

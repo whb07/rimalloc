@@ -161,7 +161,7 @@ release_features() {
 }
 
 # The release entry points and the helpers they call out of line.
-hot_path='^_?rimalloc_(alloc|zalloc|free)$|::route_free$|::theap_alloc$'
+hot_path='^_?rimalloc_(alloc|zalloc|free)$|::route_free$|::malloc_generic$'
 
 asm() {
   # This builds the release library and captures its assembly too.

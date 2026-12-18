@@ -113,7 +113,7 @@ capture_symbol rimalloc_free
 capture_symbol route_free
 capture_symbol route_free free_block_local \
   'LocalPage::free_block is inlined into this emitted caller'
-capture_symbol theap_alloc theap_alloc \
-  'ThreadHeapPtr::alloc_ex and its typed implementation are inlined into this emitted allocation dispatch owner'
+capture_symbol malloc_generic malloc_generic \
+  'the out-of-line path of allocations above the small sizes (`alloc_fast` calls it directly)'
 
 printf 'manifest -> %s\n' "$out_dir/manifest.txt"

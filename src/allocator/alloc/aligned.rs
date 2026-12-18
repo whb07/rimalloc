@@ -5,10 +5,7 @@ use core::mem::size_of;
 
 #[cfg(rimalloc_export_msvc_aliases)]
 use super::calloc_layout_or_report;
-use super::{
-    ReallocTarget, finish_realloc_move, malloc_layout_or_report, resolve_realloc_target,
-    theap_alloc,
-};
+use super::{ReallocTarget, finish_realloc_move, malloc_layout_or_report, resolve_realloc_target};
 use crate::allocator::block::{Block, BlockPtr, BlockTag};
 use crate::allocator::config::{
     MAX_ALIGN_SIZE, PAGE_ALIGN, PAGE_MAX_OVERALLOC_ALIGN, PAGE_MAX_START_BLOCK_ALIGN2,
@@ -197,7 +194,11 @@ impl ThreadHeapProbe<'_> {
             }
             rate
         };
-        let block = unsafe { theap_alloc(theap_ptr, size, zero) };
+        // `alloc_fast`, not `theap_alloc`: small sizes pop from the direct pages
+        // inline and the rest go straight to the generic path, as C's
+        // over-allocation does, without `theap_alloc`'s framed calls.
+        // SAFETY: forwarded from this function's contract.
+        let block = unsafe { theap_ptr.alloc_fast::<Option<AllocatedBlock>>(size, zero) };
         #[cfg(feature = "guarded")]
         if rate != 0 {
             unsafe { (*theap_ptr.as_ref().guarded_ptr()).set_sample_rate(rate) };

@@ -178,6 +178,10 @@ All notable changes to this repository should be recorded here.
   the fork gate and the lock, and `AtomicTryLock::try_lock` tests before its
   compare-and-swap. Google Axion `rptestN`: -4.8%; `collect_arenas` samples
   1,135 -> 51.
+- Aligned allocation that over-allocates takes `alloc_fast`, malloc's inline
+  route (direct pages, else the generic path), instead of `theap_alloc`'s two
+  framed calls: `alloc_request` and `theap_alloc` drop out of the `rptestN`
+  profile (589 samples), -0.6%.
 - `free` has no null test, as in C mimalloc: the page map finds no page for
   null, through a static empty map before initialization and after a
   destroying teardown. The x86-64 assembly `free` is 20 instructions (C: 19)

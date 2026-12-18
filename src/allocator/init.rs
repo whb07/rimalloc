@@ -249,7 +249,7 @@ pub(crate) unsafe fn auto_process_done() {
 /// How an interposed C allocation entry point is served.
 #[cfg(all(
     rimalloc_os_process,
-    any(test, all(rimalloc_export_libc_aliases, not(rimalloc_c_malloc_fast)))
+    any(test, all(rimalloc_export_libc_aliases, not(rimalloc_no_bootstrap)))
 ))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InterposedAlloc {
@@ -268,7 +268,7 @@ pub(crate) enum InterposedAlloc {
 
 #[cfg(all(
     rimalloc_os_process,
-    any(test, all(rimalloc_export_libc_aliases, not(rimalloc_c_malloc_fast)))
+    any(test, all(rimalloc_export_libc_aliases, not(rimalloc_no_bootstrap)))
 ))]
 pub(crate) fn interposed_alloc() -> InterposedAlloc {
     if !OS_PRELOADING.load(Ordering::Relaxed) {

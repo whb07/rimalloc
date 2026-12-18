@@ -409,6 +409,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_errno_get)");
     println!("cargo:rustc-check-cfg=cfg(rimalloc_atomic_calls)");
+    println!("cargo:rustc-check-cfg=cfg(rimalloc_no_bootstrap)");
 
     if target_os == "none" && !hooks_backend {
         println!("cargo:rustc-cfg=rimalloc_pal=\"hooks\"");
@@ -435,6 +436,17 @@ fn main() {
     }
     if default_fast_override {
         println!("cargo:rustc-cfg=rimalloc_c_malloc_fast");
+    }
+    // `rimalloc_no_bootstrap`: the exported allocator needs no bootstrap
+    // allocator. With ELF thread-local storage (Linux, FreeBSD) the first
+    // `malloc` can read its thread heap, find it empty and initialize the
+    // allocator, as C does; the x86-64 assembly entries already work so.
+    // Android keeps it: its thread-local storage is a pthread key, created
+    // during initialization.
+    if default_fast_override
+        || (export_libc_aliases && matches!(target_os.as_str(), "linux" | "freebsd"))
+    {
+        println!("cargo:rustc-cfg=rimalloc_no_bootstrap");
     }
     if apple && c_abi {
         write_apple_cdylib_exports(bench_diagnostics);

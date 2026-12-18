@@ -3,7 +3,7 @@
 
 #[cfg(all(
     rimalloc_os_process,
-    not(rimalloc_c_malloc_fast),
+    not(rimalloc_no_bootstrap),
     any(
         test,
         all(rimalloc_export_libc_aliases, not(rimalloc_sanitizer_runtime))

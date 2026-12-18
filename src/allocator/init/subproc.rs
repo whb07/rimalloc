@@ -43,7 +43,7 @@ pub(super) fn main_init() {
 /// Whether [`unsafe_destroy_all`] has run.
 #[cfg(all(
     rimalloc_os_process,
-    any(test, all(rimalloc_export_libc_aliases, not(rimalloc_c_malloc_fast)))
+    any(test, all(rimalloc_export_libc_aliases, not(rimalloc_no_bootstrap)))
 ))]
 pub(super) fn main_destroyed() -> bool {
     SUBPROC_MAIN_DESTROYED.load(Ordering::Acquire)

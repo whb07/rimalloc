@@ -319,13 +319,13 @@ mod c_fast_aliases {
 mod unix_alloc {
     use core::ffi::c_void;
 
-    #[cfg(not(rimalloc_c_malloc_fast))]
+    #[cfg(not(rimalloc_no_bootstrap))]
     use crate::raw::bootstrap;
-    #[cfg(not(rimalloc_c_malloc_fast))]
+    #[cfg(not(rimalloc_no_bootstrap))]
     use crate::raw::errno_alloc::oom_null;
     use crate::raw::errno_alloc::{alloc_malloc_errno, finish_alloc};
 
-    #[cfg(not(rimalloc_c_malloc_fast))]
+    #[cfg(not(rimalloc_no_bootstrap))]
     #[cold]
     #[inline(never)]
     pub(super) fn bootstrap_alloc_cold(
@@ -349,7 +349,7 @@ mod unix_alloc {
     ///
     /// A tail call, so the export it is reached from saves no registers: a
     /// call the export continued after would give its fast path a frame.
-    #[cfg(not(rimalloc_c_malloc_fast))]
+    #[cfg(not(rimalloc_no_bootstrap))]
     #[cold]
     #[inline(never)]
     unsafe fn unix_malloc_bootstrap(
@@ -367,7 +367,7 @@ mod unix_alloc {
     // out of line and every export becomes a jump to it.
     #[inline(always)]
     pub(super) unsafe fn unix_malloc(size: usize) -> *mut c_void {
-        #[cfg(not(rimalloc_c_malloc_fast))]
+        #[cfg(not(rimalloc_no_bootstrap))]
         {
             use crate::allocator::init::{InterposedAlloc, interposed_alloc};
             let state = interposed_alloc();
@@ -384,7 +384,7 @@ mod unix_alloc {
             if p.is_null() {
                 return unix_malloc(newsize);
             }
-            #[cfg(not(rimalloc_c_malloc_fast))]
+            #[cfg(not(rimalloc_no_bootstrap))]
             if let Some(oldsize) = bootstrap::usable_size(p) {
                 let newp = unix_malloc(newsize);
                 if !newp.is_null() {
@@ -420,7 +420,7 @@ mod unix_alloc {
             if p.is_null() {
                 return;
             }
-            #[cfg(not(rimalloc_c_malloc_fast))]
+            #[cfg(not(rimalloc_no_bootstrap))]
             if bootstrap::any_live() {
                 return unix_free_bootstrap(p);
             }
@@ -435,7 +435,7 @@ mod unix_alloc {
     /// bootstrap blocks are mappings of their own. A process that keeps a
     /// bootstrap block for good then pays a page-map lookup per `free`, not a
     /// scan of the bootstrap table.
-    #[cfg(not(rimalloc_c_malloc_fast))]
+    #[cfg(not(rimalloc_no_bootstrap))]
     #[cold]
     #[inline(never)]
     unsafe fn unix_free_bootstrap(p: *mut c_void) {
@@ -474,12 +474,16 @@ mod libc_aliases {
     mod non_fast {
         use core::ffi::c_void;
 
+        #[cfg(not(rimalloc_no_bootstrap))]
         use crate::raw::bootstrap;
 
-        use super::super::unix_alloc::{bootstrap_alloc_cold, unix_free, unix_malloc};
+        #[cfg(not(rimalloc_no_bootstrap))]
+        use super::super::unix_alloc::bootstrap_alloc_cold;
+        use super::super::unix_alloc::{unix_free, unix_malloc};
 
         /// `calloc` while the main allocator cannot serve it; see
         /// `unix_malloc_bootstrap`.
+        #[cfg(not(rimalloc_no_bootstrap))]
         #[cold]
         #[inline(never)]
         unsafe fn unix_calloc_bootstrap(
@@ -496,10 +500,13 @@ mod libc_aliases {
         // `always`, as for `unix_malloc`.
         #[inline(always)]
         pub(super) unsafe fn unix_calloc(count: usize, size: usize) -> *mut c_void {
-            use crate::allocator::init::{InterposedAlloc, interposed_alloc};
-            let state = interposed_alloc();
-            if state != InterposedAlloc::Allocator {
-                return unsafe { unix_calloc_bootstrap(state, count, size) };
+            #[cfg(not(rimalloc_no_bootstrap))]
+            {
+                use crate::allocator::init::{InterposedAlloc, interposed_alloc};
+                let state = interposed_alloc();
+                if state != InterposedAlloc::Allocator {
+                    return unsafe { unix_calloc_bootstrap(state, count, size) };
+                }
             }
             crate::raw::errno_alloc::alloc_calloc_errno(count, size)
         }
@@ -529,7 +536,7 @@ mod libc_aliases {
     #[inline]
     unsafe fn unix_malloc_size(p: *const c_void) -> usize {
         unsafe {
-            #[cfg(not(rimalloc_c_malloc_fast))]
+            #[cfg(not(rimalloc_no_bootstrap))]
             if let Some(size) = crate::raw::bootstrap::usable_size(p) {
                 return size;
             }
@@ -728,7 +735,7 @@ mod libc_aliases {
     test,
     target_family = "unix",
     rimalloc_os_process,
-    not(rimalloc_c_malloc_fast)
+    not(rimalloc_no_bootstrap)
 ))]
 mod tests {
     use crate::raw::bootstrap;

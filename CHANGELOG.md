@@ -92,9 +92,10 @@ All notable changes to this repository should be recorded here.
 - Refuse an arena too large for its own metadata (about 15.7 GiB) before
   mapping it, and split a larger `hooks::add_region` donation into several
   arenas.
-- After process teardown that destroyed the allocator, interposed `malloc`
-  returns to the bootstrap allocator; after an ordinary teardown it keeps using
-  the allocator, not a 256-slot bootstrap table.
+- On Android, after process teardown that destroyed the allocator, interposed
+  `malloc` returns to the bootstrap allocator; after an ordinary teardown it
+  keeps using the allocator, not a 256-slot bootstrap table. (Linux and FreeBSD
+  builds have no bootstrap allocator; see Performance.)
 - A zeroing `realloc` that moves the block zeroes only the bytes past the old
   contents, and none that the new page already knows are zero.
 - Arena allocation follows the calling thread's NUMA node for every heap. The
@@ -146,6 +147,13 @@ All notable changes to this repository should be recorded here.
   persistent remote-free topologies, explicit public/raw facade labels,
   fresh-process resource records, provenance manifests, and a reviewed
   artifact-aware median/p95 baseline.
+- Interposed `malloc` and `free` on Linux and FreeBSD outside the x86-64
+  assembly build (aarch64, riscv64) save no registers on the fast path and
+  keep no bootstrap allocator, as the x86-64 assembly entries and C mimalloc
+  do: the first `malloc` initializes the allocator. As there, an allocation
+  after a teardown under `destroy_on_exit` uses the destroyed heaps (freeing
+  an earlier block already did on every platform). On arm64 Linux this took
+  the native Rust/C geomean from +15% to about +5%.
 - Benchmark and profiling policy is documented in `docs/performance.md`.
 - Release notes must attach or link a performance summary covering geomean
   Rust/C ratios, hot-path deltas, noisy watch items, release-blocking
